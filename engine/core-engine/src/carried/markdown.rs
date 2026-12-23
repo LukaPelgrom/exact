@@ -1,4 +1,4 @@
-//! Apple hosts and the inline solver lay out the reader’s Markdown runs (LLP 1186.005 D1).
+//! Native hosts and the inline solver lay out the reader’s Markdown runs (LLP 1186.005 D1).
 use exact_core::layout_seam::{font_size, run_decorations, LayoutKind, OwnedTextRun};
 use exact_core::style_ir::ComputedStyle;
 
@@ -50,7 +50,7 @@ fn styled(pieces: Vec<exact_markdown::Piece>, style: &ComputedStyle) -> Vec<Owne
         .collect()
 }
 
-#[cfg(exact_apple_markdown)]
+#[cfg(exact_markdown_labels)]
 pub(crate) fn publish(
     pieces: Vec<exact_markdown::Piece>,
     core: &exact_core::CoreSession,

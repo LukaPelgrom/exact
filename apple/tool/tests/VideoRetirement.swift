@@ -1,3 +1,24 @@
+struct ExactSceneVideoMedia { let flags, fit: UInt32, volume, rate, position: Float }
+enum SceneTable: UInt32 { case videomedia }
+
+/// A scene with one video, whose source the probe installs itself.
+struct Snapshot {
+  let raw: UnsafeRawPointer? = nil
+  let media: ExactSceneVideoMedia
+  func row(_ id: UInt32, _ table: SceneTable) -> ExactSceneVideoMedia? { media }
+  func name(_ id: UInt32) -> String { "" }
+}
+
+func exact_snapshot_side_text(
+  _ raw: UnsafeRawPointer?, _ table: UInt32, _ node: UInt64, _ count: UnsafeMutablePointer<Int>
+) -> UnsafePointer<UInt8>? { nil }
+func stringBytes(_ read: (UnsafeMutablePointer<Int>) -> UnsafePointer<UInt8>?) -> String { "" }
+
+@MainActor final class SessionView {
+  var snapshot: Snapshot?
+  var views: [UInt32: UIView] = [:]
+}
+
 extension SceneVideoView {
   private func waitFor(_ message: String, _ ready: () -> Bool) {
     let deadline = Date(timeIntervalSinceNow: 10)
@@ -16,6 +37,129 @@ extension SceneVideoView {
     precondition(
       foregroundObserver == nil && currentItemObserver == nil && presentationSizeObserver == nil
         && statusObserver == nil, "outgoing video still observes changes")
+  }
+
+  fileprivate func checkPlayback(_ url: URL) {
+    installPlayer(url, seekTo: nil)
+    guard let player else { fatalError("missing player") }
+    waitFor("the clip did not load") { player.currentItem?.status == .readyToPlay }
+    let session = SessionView()
+    session.views[1] = self
+    func author(_ flags: UInt32, _ volume: Float, _ rate: Float, _ position: Float) {
+      session.snapshot = Snapshot(
+        media: ExactSceneVideoMedia(
+          flags: flags, fit: 0, volume: volume, rate: rate, position: position))
+      session.syncVideoFace(1)
+    }
+    author(1 | 4, 0.5, 2, 4)
+    precondition(player.volume == 0.5 && player.rate == 0, "a new speed started a paused video")
+    waitFor("a paused video did not seek") { abs(player.currentTime().seconds - 4) < 0.05 }
+    author(4, 0.5, 2, 4)
+    precondition(player.rate == 2, "the video did not start at its speed")
+    author(4, 0.5, 0.5, 1)
+    precondition(player.rate == 0.5, "the speed did not change during playback")
+    waitFor("a playing video did not seek") { player.currentTime().seconds < 3 }
+    waitFor("the video did not play on") { player.currentTime().seconds > 1.3 }
+    // One update changes only the volume, and the next one drops `currentTime`.
+    for position: Float in [1, -1] {
+      author(4, 0.2, 0.5, position)
+      let later = Date(timeIntervalSinceNow: 0.2)
+      waitFor("the main loop did not run") { Date() > later }
+      precondition(player.currentTime().seconds > 1.3, "an unchanged time moved the playhead")
+    }
+    // The clip has 8 seconds. Play starts at a frame just before the end. The app can clear the
+    // time before it starts playback or in the same update.
+    for cleared: UInt32 in [1, 0] {
+      author(1 | 4, 1, 1, 7.96)
+      waitFor("no seek to the last frame") { abs(player.currentTime().seconds - 7.96) < 0.01 }
+      author(cleared | 4, 1, 1, -1)
+      author(4, 1, 1, -1)
+      waitFor("the video did not end") {
+        precondition(player.currentTime().seconds > 7, "Play went back to the start")
+        return player.rate == 0
+      }
+    }
+    author(4, 1, 1, 2)
+    waitFor("an ended video did not seek") { abs(player.currentTime().seconds - 2) < 0.01 }
+    NotificationCenter.default.post(
+      name: UIApplication.willEnterForegroundNotification, object: nil)
+    precondition(player.rate == 0, "the foreground started a video that had ended")
+    // The system transport starts it, and the next update hides the controls.
+    player.play()
+    author(4, 0.5, 1, 2)
+    player.pause()
+    NotificationCenter.default.post(
+      name: UIApplication.willEnterForegroundNotification, object: nil)
+    precondition(player.rate == 1, "the foreground forgot a Play from the controls")
+    author(1 | 4, 1, 1, 2)
+    author(4, 1, 1, 2)
+    precondition(player.rate == 1, "the next Play did not start")
+    // The system pauses a video in the background, here just before its end. It has not finished.
+    player.pause()
+    player.seek(
+      to: CMTime(seconds: 7.96, preferredTimescale: 600), toleranceBefore: .zero,
+      toleranceAfter: .zero)
+    waitFor("no time near the end") { abs(player.currentTime().seconds - 7.96) < 0.01 }
+    author(4, 1, 1, 3)
+    NotificationCenter.default.post(
+      name: UIApplication.willEnterForegroundNotification, object: nil)
+    precondition(player.rate == 1, "the foreground did not resume playback")
+    author(4, 1, 1, 7.9)
+    waitFor("the video did not end again") { player.rate == 0 }
+    // Play arrives during a slow seek from the end. The player still reports the end.
+    author(1 | 4, 1, 1, 8)
+    waitFor("no seek to the end") { isAtEnd() && resumeAt == nil }
+    requested = CMTime(seconds: 2, preferredTimescale: 600)
+    (position, resumeAt) = (2, requested)
+    author(4, 1, 1, 2)
+    let later = Date(timeIntervalSinceNow: 0.2)
+    waitFor("the main loop did not run again") { Date() > later }
+    precondition(isAtEnd(), "Play lost the seek before it")
+    resumeAt = nil
+    // From the end, the app goes back a little. The system transport plays to the end again
+    // before the next update.
+    author(1 | 4, 1, 1, 8)
+    waitFor("no seek to the end before the controls") { isAtEnd() && resumeAt == nil }
+    author(1 | 4, 1, 1, 7.9)
+    waitFor("the video did not go back a little") { !isAtEnd() && resumeAt == nil }
+    player.play()
+    waitFor("the video did not end once more") { player.rate == 0 }
+    author(4, 1, 1, 7.9)
+    waitFor("Play did not start over after the controls") { player.currentTime().seconds < 1 }
+    author(4, 1, 1, 7.8)
+    waitFor("the video did not end for the last time") { player.rate == 0 }
+    author(1 | 4, 1, 1, -1)
+    author(4, 1, 1, -1)
+    waitFor("Play did not start a finished video over") { player.currentTime().seconds < 1 }
+    resetRecycledVideo()
+    // The looper adds its first item after `configure` returns.
+    for next: UInt32 in [2, 0] {
+      for loop in [2, next] {
+        configure(
+          source: url.lastPathComponent, flags: 1 | 4 | 16 | loop, fit: 0, label: "", volume: 0.2,
+          rate: 2, position: 4)
+      }
+      precondition(
+        self.player?.volume == 0.2 && self.player?.defaultRate == 2, "a new player has old levels")
+      waitFor("a looping video lost its first position") {
+        self.player?.currentTime().seconds ?? 0 > 3.9
+      }
+      resetRecycledVideo()
+    }
+    // `loop` changes before the player arrives at a new time.
+    func show(_ loop: UInt32, _ position: Float) {
+      configure(
+        source: url.lastPathComponent, flags: 1 | 4 | 16 | loop, fit: 0, label: "",
+        position: position)
+    }
+    show(0, 4)
+    waitFor("the clip did not load again") { self.player?.currentItem?.status == .readyToPlay }
+    show(0, 6)
+    show(2, 6)
+    waitFor("a change to loop lost the seek before it") {
+      self.player?.currentTime().seconds ?? 0 > 5.9
+    }
+    resetRecycledVideo()
   }
 
   fileprivate func checkRetirement(_ url: URL) -> AVQueuePlayer {
@@ -56,15 +200,38 @@ extension SceneVideoView {
     guard let player, player.currentItem != nil else { fatalError("missing outgoing item") }
     return player
   }
+
+  /// A video the app keeps plays from its folders, and its name cannot leave them.
+  fileprivate func checkKeptFile(_ clip: URL) {
+    let folder = URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent("tmp")
+    try! FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+    let kept = folder.appendingPathComponent("\(UUID().uuidString).mp4")
+    defer { try? FileManager.default.removeItem(at: kept) }
+    try! FileManager.default.copyItem(at: clip, to: kept)
+    configure(source: "app:/tmp/\(kept.lastPathComponent)", flags: 6, fit: 0, label: "")
+    guard let queue = player else { fatalError("no player for saved video") }
+    waitFor("saved video did not play") {
+      queue.currentItem?.status == .readyToPlay && queue.rate > 0 && playerLayer.isReadyForDisplay
+    }
+    // The empty source leaves the view as the next check expects it.
+    for name in [
+      "app:/tmp/\(UUID().uuidString).mp4", "app:/tmp/../tmp/\(kept.lastPathComponent)",
+      "app:/tmp/", "",
+    ] {
+      configure(source: name, flags: 5, fit: 0, label: "")
+      precondition(player == nil, "\(name) opened a file")
+    }
+  }
 }
 
 @main
 struct VideoRetirement {
   @MainActor static func main() throws {
-    let clip = FileManager.default.temporaryDirectory.appendingPathComponent(
-      UUID().uuidString + ".mp4")
+    // The assets of this program are beside it.
+    let assets = Bundle.main.bundleURL.appendingPathComponent("assets")
+    try FileManager.default.createDirectory(at: assets, withIntermediateDirectories: true)
+    let clip = assets.appendingPathComponent("clip.mp4")
     try Data(CLIP_BYTES).write(to: clip)
-    defer { try? FileManager.default.removeItem(at: clip) }
     weak var retired: SceneVideoView?
     let queue = autoreleasepool {
       let view = SceneVideoView(frame: CGRect(x: 0, y: 0, width: 64, height: 48))
@@ -78,7 +245,9 @@ struct VideoRetirement {
         view.removeFromSuperview()
         window.isHidden = true
       }
+      view.checkKeptFile(clip)
       retired = view
+      view.checkPlayback(clip)
       return view.checkRetirement(clip)
     }
     precondition(retired == nil && queue.currentItem == nil, "dismissal did not release the video")

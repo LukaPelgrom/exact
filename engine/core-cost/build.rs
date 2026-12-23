@@ -15,30 +15,17 @@ fn main() {
     for path in [hello, rows, notes, "src/sources.rs"] {
         println!("cargo:rerun-if-changed={path}");
     }
-    let read = |path: &str| fs::read_to_string(path).unwrap();
+    let hello = fs::read_to_string(hello).unwrap();
+    let rows = fs::read_to_string(rows).unwrap();
+    let compile = |source: &str| contract::compile(source).unwrap();
     let plans = [
-        ("hello", contract::compile(&read(hello)).unwrap()),
-        (
-            "press",
-            contract::compile(&sources::press(&read(hello))).unwrap(),
-        ),
-        ("rows", contract::compile(&read(rows)).unwrap()),
-        (
-            "scroll",
-            contract::compile(&sources::scroll(&read(rows))).unwrap(),
-        ),
-        (
-            "parent",
-            contract::compile(&sources::parent(&read(rows))).unwrap(),
-        ),
-        (
-            "list",
-            contract::compile(&sources::list(&read(rows), false)).unwrap(),
-        ),
-        (
-            "window",
-            contract::compile(&sources::list(&read(rows), true)).unwrap(),
-        ),
+        ("hello", compile(&hello)),
+        ("press", compile(&sources::press(&hello))),
+        ("rows", compile(&rows)),
+        ("scroll", compile(&sources::scroll(&rows))),
+        ("parent", compile(&sources::parent(&rows))),
+        ("list", compile(&sources::list(&rows, false))),
+        ("window", compile(&sources::list(&rows, true))),
         (
             "notes",
             contract::compile_path(std::path::Path::new(notes)).unwrap(),

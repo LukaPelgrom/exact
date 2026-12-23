@@ -130,3 +130,83 @@ component MovingEdge:
           text `Adjusted  ${measured(reading)}` testId="moving-edge-adjusted"
           for n in range(30) key=n:
             text `Row ${n + 1}` padding=12 background-color="-exact-secondary-background" testId=`moving-edge-row-${n + 1}`
+
+type PageMargins = { systemMinimumLayoutMargins: Edges?, layoutMargins: Edges? }
+type PlainMargins = { layoutMargins: Edges?, layoutMarginsCorners: Edges? }
+type InheritedMargins = { layoutMargins: Edges? }
+type ReadableMargins = { readableContent: Edges?, readableContentGuide: Edges? }
+type PageBox = { observations: PageMargins? }
+type PlainBox = { observations: PlainMargins? }
+type InheritedBox = { observations: InheritedMargins? }
+type ReadableBox = { observations: ReadableMargins? }
+
+fn sideCheck(value: Edges?, left: number, right: number) -> string = match value { case some(v) => (closeTo(v.left, left) && closeTo(v.right, right) ? "as expected" : "sides differ"), case none => "unavailable" }
+fn readableCheck(region: Edges?, guide: Edges) -> string = sideCheck(region, max(guide.left, (guide.left + guide.right) / 2), max(guide.right, (guide.left + guide.right) / 2))
+fn cornerCheck(plain: Edges, corners: Edges) -> string = corners.left + 0.5 < plain.left || corners.right + 0.5 < plain.right ? "less than plain" : (corners.left > plain.left + 0.5 || corners.right > plain.right + 0.5 ? "as expected" : "no extra inset")
+
+style OwnMargins:
+  padding-top="var(--exact-layout-margins-inset-top, 16px)"
+  padding-bottom="var(--exact-layout-margins-inset-bottom, 16px)"
+  padding-left="var(--exact-layout-margins-inset-left, 16px)"
+  padding-right="var(--exact-layout-margins-inset-right, 16px)"
+
+component MarginReading:
+  props:
+    name: string
+    title: string
+    value: Edges?
+    result: string
+  view:
+    row gap=8 align-items="center":
+      column gap=2 flex=1:
+        text title
+        if result != "":
+          text result font-size=13 color="-exact-secondary-label" testId=`sa-margins-${name}-verdict`
+      text measured(value) font-variant-numeric="tabular-nums" testId=`sa-margins-${name}-value`
+
+component Margins:
+  props:
+    routeKey: string
+  state swapped = false
+  action swap:
+    swapped = !swapped
+  resource chain = exactNativeChain("sa-margins-route") as shape Hierarchy
+  resource page = exactGeometry("sa-margins-route") as shape PageBox
+  resource plain = exactGeometry("sa-margins-plain") as shape PlainBox
+  resource inherited = exactGeometry("sa-margins-preserving") as shape InheritedBox
+  resource columnBox = exactGeometry("sa-margins-readable") as shape ReadableBox
+  derive raw = routeEdges(chain)
+  derive minimum = match page.observations { case some(p) => p.systemMinimumLayoutMargins, case none => none }
+  derive route = match page.observations { case some(p) => p.layoutMargins, case none => none }
+  derive own = match plain.observations { case some(p) => p.layoutMargins, case none => none }
+  derive corners = match plain.observations { case some(p) => p.layoutMarginsCorners, case none => none }
+  derive preserved = match inherited.observations { case some(p) => p.layoutMargins, case none => none }
+  derive readable = match columnBox.observations { case some(p) => p.readableContent, case none => none }
+  derive guide = match columnBox.observations { case some(p) => p.readableContentGuide, case none => none }
+  derive routeCheck = match raw { case some(r) => match minimum { case some(m) => sideCheck(route, r.left + m.left, r.right + m.right), case none => "unavailable" }, case none => "unavailable" }
+  derive ownCheck = match raw { case some(r) => match own { case some(o) => sideCheck(own, r.left + o.top - r.top, r.right + o.top - r.top), case none => "unavailable" }, case none => "unavailable" }
+  derive inheritedCheck = match route { case some(r) => match own { case some(o) => sideCheck(preserved, max(r.left, o.left), max(r.right, o.right)), case none => "unavailable" }, case none => "unavailable" }
+  derive adaptedCheck = match own { case some(o) => match corners { case some(c) => cornerCheck(o, c), case none => "unavailable" }, case none => "unavailable" }
+  derive columnCheck = match guide { case some(g) => readableCheck(readable, g), case none => "unavailable" }
+  view:
+    column navigationKey=routeKey navigationScroll="sa-margins-scroll" id="sa-margins-route" testId="sa-margins-route" position="absolute" inset=0 gap=12 -exact-safe-area-ignore="container" -exact-preserves-superview-layout-margins="true":
+      header:
+        text "Margins" role="heading" aria-level=1
+      column id="sa-margins-plain" testId="sa-margins-plain" class=OwnMargins background-color="-exact-secondary-background":
+        text "This view adds its own margins to the safe area." testId="sa-margins-plain-text"
+      column id="sa-margins-preserving" testId="sa-margins-preserving" class=OwnMargins -exact-preserves-superview-layout-margins="true" background-color="-exact-secondary-background":
+        text "This view keeps the page margins." testId="sa-margins-preserving-text"
+      column id="sa-margins-readable" testId="sa-margins-readable" -exact-directional-layout-margins=(swapped ? "0 5 0 30" : "0 30 0 5") padding-left="var(--exact-readable-content-inset-left, 16px)" padding-right="var(--exact-readable-content-inset-right, 16px)":
+        text (swapped ? "Readable region with 5 points leading and 30 trailing." : "Readable region with 30 points leading and 5 trailing.") testId="sa-margins-readable-text"
+      scroll id="sa-margins-scroll" testId="sa-margins-scroll" flex=1 min-height=0:
+        column padding=16 gap=12:
+          button "Swap margins" press=swap buttonStyle="bordered" aria-pressed=swapped testId="sa-margins-swap"
+          text "Top, right, bottom, left in points" color="-exact-secondary-label"
+          MarginReading(name="safe", title="Safe area", value=raw, result="")
+          MarginReading(name="minimum", title="System minimum", value=minimum, result="")
+          MarginReading(name="route", title="Page", value=route, result=routeCheck)
+          MarginReading(name="plain", title="Own margins", value=own, result=ownCheck)
+          MarginReading(name="corners", title="With corners", value=corners, result=adaptedCheck)
+          MarginReading(name="preserving", title="Inherited", value=preserved, result=inheritedCheck)
+          MarginReading(name="readable", title="Readable region", value=readable, result=columnCheck)
+          MarginReading(name="guide", title="Readable guide", value=guide, result="")

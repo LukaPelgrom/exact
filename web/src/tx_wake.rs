@@ -7,8 +7,10 @@
 //! leaving only a single-entry `<script type="importmap">` in `<head>` and a ~1.1 KB inline
 //! Wake-Up Door that loads and adopts the live single session on first interaction or SPA
 //! navigation while preserving typed drafts and replaying the triggering gesture in order.
-use crate::{plan::Plan, region_tx::TxDoc, regions};
-use std::collections::BTreeMap;
+use crate::{events::unique_hook, plan::Plan, region_tx::TxDoc, regions, routes::external_guard};
+use std::collections::{BTreeMap, BTreeSet};
+
+const ADOPT_ROW: &str = "fresh=false;node._k=row.key;";
 
 /// Result of deferring a cold `tx_split` document's activation script into an SRI-verified
 /// wake-up module `regions/<boot-hash>.js`.
@@ -61,14 +63,10 @@ pub(crate) fn maybe_defer_boot(
     let Some(mut boot_body) = boot.body(raw_body, false) else {
         return Ok(None);
     };
-    let end = boot
-        .split
-        .and_then(|n| boot_body.len().checked_sub(n))
-        .ok_or("Missing region loader offset")?;
     let loader = inline_loader();
-    if !boot_body.get(..end).is_some_and(|s| s.ends_with(loader)) {
-        return Err("Missing inline region loader".into());
-    }
+    let end = boot.split.and_then(|n| boot_body.len().checked_sub(n));
+    let before = end.and_then(|end| boot_body.get(..end)?.strip_suffix(loader));
+    let start = before.ok_or("Missing inline region loader")?.len();
     let hashes_json = serde_json::to_string(integrity).unwrap();
     let load_region_merkle = format!(
         "{INTEGRITY}const regionHashes={hashes_json};\
@@ -76,24 +74,36 @@ const loadRegion=path=>{{const i=regionIntegrity()?.['/'+path]||regionHashes['/'
 if(!i)return Promise.reject(Error('Region integrity check failed: '+path));\
 return verifiedRegion(path,i);}};"
     );
-    boot_body.replace_range(end - loader.len()..end, &load_region_merkle);
+    boot_body.replace_range(start..start + loader.len(), &load_region_merkle);
     boot_body.push_str("return {runLink:regionRunLink,onEntryChange:regionEntryChange};");
+    // This page's markup lacks most static keys. The router finds focus and scroll boxes by them.
+    // Only the guard at the adoption site belongs to the patcher. App text can contain it too,
+    // and a page with the text of that site stays awake.
+    let at = unique_hook(&boot_body, ADOPT_ROW)?.end;
+    let guard = crate::tx_patch::repeated_key_guard(plan);
+    if boot_body[at..].starts_with(guard) {
+        boot_body.replace_range(at..at + guard.len(), "");
+    } else {
+        boot_body.insert_str(at, crate::resource::range_rows::WRITE_KEY.0);
+    }
+    // The nodes inside a static block have no key at all. The full view of another page writes
+    // its rows for them, so each has to be found, and removed, as itself.
+    let old = "n._k??n.dataset.k";
+    let end = boot_body[..at].rfind(old).ok_or("Missing old row keys")? + old.len();
+    boot_body.insert_str(end, "??n");
     let boot_src = format!("export default function(r,verifiedRegion,initUrl){{{boot_body}}}");
     let boot_path = regions::chunk(files, boot_src);
     let boot_integrity = BTreeMap::from([(format!("/{boot_path}"), regions::sri_of(&boot_path))]);
     let door = plan.facts.wake_door.get_or_init(|| build_wake_door(plan));
     let mut out = String::with_capacity(patched.len() - (script_end - script_start) + door.len());
     let prefix = &patched[..script_start];
-    let (a, b) = prefix
-        .find(EARLY_RECORDER_HEAD)
-        .and_then(|s| {
-            prefix[s..]
-                .find(EARLY_RECORDER_TAIL)
-                .map(|e| (&prefix[..s], &prefix[s + e + EARLY_RECORDER_TAIL.len()..]))
-        })
+    let (before, after) = prefix
+        .split_once(EARLY_RECORDER_HEAD)
+        .and_then(|(a, b)| Some((a, b.split_once(EARLY_RECORDER_TAIL)?.1)))
         .unwrap_or((prefix, ""));
-    push_stripped_cold_data_k(a, &mut out);
-    push_stripped_cold_data_k(b, &mut out);
+    let kept = crate::route_scroll::path_sites(plan);
+    push_stripped_cold_data_k(before, &kept, &mut out);
+    push_stripped_cold_data_k(after, &kept, &mut out);
     out.push_str(door);
     out.push_str(&patched[script_end..]);
     Ok(Some(DeferredBoot {
@@ -112,32 +122,29 @@ fn eligible(plan: &Plan, boot: &crate::tx_lazy::Boot, doc: &TxDoc) -> bool {
         && plan.resources.is_empty()
         && crate::tx_lazy::can_wait_for_input(plan)
         && !crate::events::root_capture(plan)
+        && !plan.strings.iter().any(|text| text.contains(ADOPT_ROW))
 }
 
 /// Append `html` with ` data-k="n<digits>"` stripped inside opening HTML tags.
 /// When the session wakes, `coldPatch` adopts children by index and stamps `node.dataset.k = row.key`.
-fn push_stripped_cold_data_k(html: &str, out: &mut String) {
+/// A static block has one row, so nothing inside it is stamped. The `kept` nodes keep their keys.
+fn push_stripped_cold_data_k(html: &str, kept: &BTreeSet<u32>, out: &mut String) {
     let (bytes, mut i, mut copied, mut in_tag, mut quote) = (html.as_bytes(), 0, 0, false, None);
     while i < bytes.len() {
         let b = bytes[i];
         if !in_tag {
             in_tag = b == b'<';
         } else if let Some(q) = quote {
-            if b == q {
-                quote = None;
-            }
+            quote = (b != q).then_some(q);
         } else if b == b'"' || b == b'\'' {
             quote = Some(b);
         } else if b == b'>' {
             in_tag = false;
         } else if b == b' ' && html[i..].starts_with(" data-k=\"n") {
-            let mut j = i + 10;
-            while j < bytes.len() && bytes[j].is_ascii_digit() {
-                j += 1;
-            }
-            if j > i + 10 && bytes.get(j) == Some(&b'"') {
+            let (site, _) = html[i + 10..].split_once('"').unwrap_or_default();
+            if site.parse().is_ok_and(|id| !kept.contains(&id)) {
                 out.push_str(&html[copied..i]);
-                i = j + 1;
+                i += site.len() + 11;
                 copied = i;
                 continue;
             }
@@ -147,6 +154,17 @@ fn push_stripped_cold_data_k(html: &str, out: &mut String) {
     out.push_str(&html[copied..]);
 }
 
+/// Notes each event a field receives while the page sleeps.
+pub(crate) const NOTE_EDIT: &str = "(dirty.get(t)??dirty.set(t,new Map()).get(t)).set(e.type,e);";
+
+/// Reads the fields before the session replaces their values.
+pub(crate) const HELD_EDITS: &str = "const vs=[...dirty].map(([n,k])=>{const p=n.type==='checkbox'||n.type==='radio'?'checked':'value';return[n,k,p,n[p]];});dirty.clear();";
+
+/// Gives each field its value back. A session that does not hold that value yet gets the events
+/// the field received. The event that woke the page can still be on its way to the field, and
+/// is not sent twice.
+pub(crate) const REPLAY_EDITS: &str = "for(const[n,k,p,v]of vs){if(!r.contains(n))continue;if(n[p]!==v)n[p]=v;if(n.model!==v)for(const[t,e]of k)e.eventPhase||ev(n,t);}";
+
 fn build_wake_door(plan: &Plan) -> String {
     let mouse = plan.takes_mouse_record();
     let script = "(()=>{const s=document.currentScript,r=s.parentElement,iu=location.pathname+location.search;s.remove();\
@@ -155,7 +173,7 @@ const q=await fetch('/'+p,{integrity:i,mode:'same-origin'});\
 if(!q.ok)throw Error(p);\
 const u=URL.createObjectURL(new Blob([await q.arrayBuffer()],{type:'text/javascript'}));\
 try{return await import(u);}finally{URL.revokeObjectURL(u);}}\
-let mp,api,aw=0;const dirty=new Set(),q=[],ac=new AbortController(),sig={capture:1,signal:ac.signal},\
+let mp,api,aw=0;const dirty=new Map(),q=[],ac=new AbortController(),sig={capture:1,signal:ac.signal},\
 on=(t,e,f)=>t.addEventListener(e,f,sig),\
 inp='input,textarea,select',btn='button,[role=\"button\"],[role=\"tab\"]',\
 ev=(n,t)=>n.dispatchEvent(new Event(t,{bubbles:1,cancelable:1})),\
@@ -164,17 +182,15 @@ const load=()=>mp??=(async()=>{const m=document.querySelector('script[type=\"imp
 e=m&&Object.entries(JSON.parse(m.textContent).integrity||{})[0];\
 if(!e)throw Error('SRI');return(await verifiedRegion(e[0].slice(1),e[1])).default;})().catch(e=>{mp=0;throw e;});\
 const wake=()=>api?Promise.resolve(api):load().then(fn=>{if(api)return api;aw=1;ac.abort();\
-const vs=[...dirty].map(n=>[n,n.type==='checkbox'||n.type==='radio'?n.checked:n.value]);dirty.clear();\
+/*held*/\
 api=fn(r,verifiedRegion,iu);\
-for(const[n,v]of vs){if(!r.contains(n))continue;\
-if(n.type==='checkbox'||n.type==='radio'){if(n.checked!==v)n.checked=v;if(n.model!==v)ev(n,'change');}\
-else{if(n.value!==v)n.value=v;if(n.model!==v)ev(n,n.localName==='select'?'change':'input');}}\
+/*replay*/\
 for(const[k,t,e]of q.splice(0)){if(!r.contains(t)||t.disabled||t.closest('[inert]'))continue;\
 if(k)ev(t,'submit');else if(t._door&&t._press)t._door(e);else t./*click*/;}\
 return api;});\
-on(r,'pointerdown',e=>{/*warm*/if(e.target?.closest?.('a,'+btn+','+inp))load().catch(()=>{});});\
+on(r,'pointerdown',e=>{/*out*/if(e.target?.closest?.('a,'+btn+','+inp))load().catch(()=>{});});\
 on(r,'focusin',e=>{if(e.target?.matches?.(inp))load().catch(()=>{});});\
-const mk=e=>{const t=e.target;if(t?.matches?.(inp)){dirty.add(t);go();}};\
+const mk=e=>{const t=e.target;if(t?.matches?.(inp)){/*note*/go();}};\
 on(r,'input',mk);on(r,'change',mk);\
 on(r,'click',e=>{const t=e.target?.closest?.(btn);if(!t||t.disabled||t.closest('a'))return;e.preventDefault();e.stopPropagation();q.push([0,t,e]);go();});\
 on(r,'submit',e=>{if(!e.target)return;e.preventDefault();e.stopPropagation();q.push([1,e.target,e]);go();});\
@@ -183,18 +199,19 @@ if(nv){\
 on(nv,'navigate',e=>{if(aw||!r.isConnected||!e.canIntercept||e.hashChange||e.downloadRequest!==null||!/^push|replace$/.test(e.navigationType))return;\
 const a=e.sourceElement?.closest('a');if(a?.matches('/*native-link*/'))return;\
 const u=new URL(e.destination.url);if(u.origin!==location.origin)return;/*external*/\
-e.intercept({focusReset:'manual',scroll:'manual',async handler(){try{const b=await wake();e.signal.throwIfAborted();await b.runLink(e,u,a);}catch{if(!e.signal.aborted)location.assign(e.destination.url);}}});});\
+e.intercept({focusReset:'manual',scroll:/*scroll*/,async handler(){/*leave*/try{const b=await wake();e.signal.throwIfAborted();await b.runLink(e,u,a);}catch{if(!e.signal.aborted)location.reload();}}});});\
 on(nv,'currententrychange',e=>{if(!aw&&e.navigationType==='traverse')wake().then(b=>b.onEntryChange(e),()=>location.reload());});\
 }else on(self,'popstate',()=>{if(!aw)wake().then(b=>b.onEntryChange({navigationType:'traverse'}),()=>location.reload());});\
 })();";
     let script = script
+        .replace("/*held*/", HELD_EDITS)
+        .replace("/*replay*/", REPLAY_EDITS)
+        .replace("/*note*/", NOTE_EDIT)
         .replace("/*native-link*/", crate::routes::NATIVE_LINK)
         .replace("/*click*/", crate::active::events::replay_click(mouse))
-        .replace(
-            "/*warm*/",
-            &crate::routes::external_guard(plan, "e.target?.closest?.('a')"),
-        )
-        .replace("/*external*/", &crate::routes::external_guard(plan, "a"));
-    let body = crate::sanitize::escape_inline_script(&script);
-    format!("<script>{body}</script>")
+        .replace("/*out*/", &external_guard(plan, "e.target?.closest?.('a')"))
+        .replace("/*external*/", &external_guard(plan, "a"))
+        .replace("/*scroll*/", &crate::route_scroll::link_scroll(plan, "u"))
+        .replace("/*leave*/", &crate::route_scroll::leave(plan, "e"));
+    "<script>".to_owned() + &crate::sanitize::escape_inline_script(&script) + "</script>"
 }

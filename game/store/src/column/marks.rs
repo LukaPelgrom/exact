@@ -97,7 +97,7 @@ impl Column {
         let whole = side.floor.get() > since;
         let every = self.work().fault(Fault::ProbeEveryMark) || since < side.from[1].get();
         let older = since < side.from[0].get();
-        for (w, marks) in side.marks.chunks_exact(64).enumerate().take(8) {
+        for (w, marks) in side.marks.as_chunks::<64>().0.iter().enumerate().take(8) {
             let mut candidates = match older {
                 true => now[w].get() | before[w].get(),
                 false => now[w].get(),

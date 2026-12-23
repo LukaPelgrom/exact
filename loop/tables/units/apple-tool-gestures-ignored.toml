@@ -1,6 +1,6 @@
 check = "cargo test -p exact-apple-tool --test gestures -- --ignored --nocapture"
 measured_ms = 125000
-budget_ms = 300000
+budget_ms = 600000
 
 exclusive = ["simulator"]
 
@@ -15,4 +15,4 @@ paths = ["apple", "scene", "motion", "engine", "apps/apple-gestures"]
 
 requires = ["xcrun --find simctl"]
 
-reason = "Builds apps/apple-gestures for iOS Simulator in both development and release flavors and drives real UIKit swipe commit, swipe-to-delete list row removal, photo-transform commit + reset, height-drag commit + two-way height spring, and detent sheet snap + Close Sheet two-way spring through XCTest."
+reason = "Builds apps/apple-gestures for iOS Simulator in both development and release flavors and drives real UIKit swipe commit, swipe-to-delete list row removal, photo-transform commit + reset, height-drag commit + two-way height spring, and detent sheet snap + Close Sheet two-way spring through XCTest. Builds the settling-pager fixture and its seeded twin and interrupts coasting pagers with real touches."

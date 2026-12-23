@@ -84,6 +84,8 @@ pub(crate) struct List {
     /// measured heights were measured under.
     port: Option<(f64, f64, exact_core::style_ir::BodyFont)>,
     offset: f64,
+    /// Row offset at the last measurement while the reader moves within its buffer.
+    quiet_origin: Option<f64>,
     /// Last accepted position in host coordinates, including leading padding.
     /// Preparing a new anchor or padding must not move this reading.
     observed_offset: f64,
@@ -107,6 +109,7 @@ pub(crate) struct List {
     /// driven by recent scroll delta so steady high-speed flings (48k–96k pt/s) stay ahead
     /// of the leading edge without enlarging trailing overscan (`LLP 1250.001`).
     lead_mult: [f64; 2],
+    nearby_images: core::cell::OnceCell<bool>,
     /// A clipped buffer or a jump may keep adjacent mounted rows.
     retain_rows: bool,
     #[cfg(test)]
@@ -387,7 +390,6 @@ const FNS: rows::Fns = rows::Fns {
     },
     staged: |patch| patch.downcast_ref::<Patch>().map(|p| &p.live),
     reads_any: |stored, cells| list(stored).reads_any(cells),
-    reads_index: rows::reads_index,
     #[cfg(test)]
     rendered: |patch| {
         patch
@@ -516,6 +518,7 @@ impl List {
             mounted: Default::default(),
             port: None,
             offset: 0.,
+            quiet_origin: None,
             observed_offset: 0.,
             anchor_shift: 0.,
             placement,
@@ -527,6 +530,7 @@ impl List {
             opening_reserve: None,
             jump_buffer: None,
             lead_mult: [1.0, 1.0],
+            nearby_images: Default::default(),
             retain_rows: false,
             #[cfg(test)]
             whole_invalidations: 0,
@@ -621,6 +625,7 @@ impl List {
             || !writes.is_empty() && next.enclosing_reads(self.subject.iter().copied(), writes);
         // Mounted indices name the previous rows until the slot exchange.
         if subject_changed || body_changed {
+            next.quiet_origin = None;
             next.retain_rows = false;
         }
         let index_turn = (subject_changed || body_changed).then(|| IndexTurn::arm(self));
@@ -921,24 +926,13 @@ impl List {
             visits += kept.len() as u64;
             items.extend(kept.map(|i| self.row(i).clone()));
         }
-        let survived = index
+        let summary = index
             .replace_key_strs(items.iter().map(|r| r.identity.as_str()), anchor.as_mut())
             .map_err(corrupt)?;
+        let survived = summary.survived;
         let position = |i| index.position(&self.row(i).identity);
-        let new_between = |range: Range<usize>| {
-            !(0..old_len)
-                .filter_map(position)
-                .any(|i| range.contains(&i))
-        };
-        // A new page precedes the first row or follows a header that stays first.
-        let start_paged = survived > 0
-            && position(0).is_some_and(|first| match first {
-                0 if old_len == 1 => items.len() > 1,
-                0 => position(1).is_some_and(|s| s > 1 && new_between(1..s)),
-                _ => new_between(0..first),
-            });
         let old_last = old_len.checked_sub(1).and_then(position);
-        self.start_armed |= items.is_empty() || start_paged;
+        self.start_armed |= items.is_empty() || summary.start_paged;
         self.edge_armed |= items.is_empty()
             || old_last.is_some_and(|i| i + 1 < items.len() || items.len() > old_len);
         let prefix_same =
@@ -947,21 +941,14 @@ impl List {
             self.invalidate(&mut index).map_err(corrupt)?;
         } else if survived == 0 {
             self.zeroes.borrow_mut().take();
-        } else {
-            for i in 0..old_len {
-                let old = self.row(i);
-                let new_idx = if prefix_same {
-                    Some(i)
-                } else {
-                    index.position(&old.identity)
-                };
-                if let Some(new_idx) = new_idx {
-                    if !exact_core_eval::equivalent(&old.item, &items[new_idx].item) {
-                        self.invalidate_row(&mut index, &old.identity)
-                            .map_err(corrupt)?;
-                        if prefix_same {
-                            self.measured_reads.forget(i);
-                        }
+        } else if !summary.survived_measured.is_empty() {
+            for (old_idx, new_idx) in summary.survived_measured {
+                let old = self.row(old_idx);
+                if !exact_core_eval::equivalent(&old.item, &items[new_idx].item) {
+                    self.invalidate_row(&mut index, &old.identity)
+                        .map_err(corrupt)?;
+                    if prefix_same {
+                        self.measured_reads.forget(old_idx);
                     }
                 }
             }
@@ -1163,6 +1150,9 @@ impl List {
         let mut item_comparisons = 0;
         let mut children = Vec::with_capacity(window.len());
         let mut scratch = exact_core_eval::Scratch::default();
+        let selected = (!self.duplicates && self.subject.is_disjoint(changed))
+            .then(|| program.forest()?.selected_keys(p, self.site.region, scope))
+            .flatten();
         for child in window {
             let prior = prior_mount(child);
             let held = prior.map(|at| &old.mounted[at]);
@@ -1193,6 +1183,9 @@ impl List {
                         || enclosing_changed
                         || self.row_written(b, writes)
                         || (!changed.is_empty()
+                            && selected
+                                .as_ref()
+                                .is_none_or(|keys| keys.contains(&self.row(b).identity))
                             && held.is_some_and(|m| {
                                 m.facts.changed(self, b, p, scope, &mut scratch, changed)
                             }))
@@ -1366,7 +1359,7 @@ impl List {
             crate::held,
             program.publish,
             None::<fn(&str, SlotId) -> bool>,
-            Some(crate::baked::scalar),
+            program.literals,
         )?;
         if !inserted.is_empty() || !dropped.is_empty() || !updated.is_empty() {
             let mounts = Rc::make_mut(&mut self.mounts);

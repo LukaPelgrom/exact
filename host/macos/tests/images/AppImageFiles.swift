@@ -1,3 +1,5 @@
+func macTemplateIcon(_ name: String, _ points: CGFloat, tint: NSColor? = nil) -> NSImage? { nil }
+
 extension MacImageLoader {
   @MainActor static func checkAppFiles() throws {
     let manager = FileManager.default
@@ -20,7 +22,7 @@ extension MacImageLoader {
     let alias = base.appendingPathComponent("alias")
     try manager.createSymbolicLink(
       at: alias, withDestinationURL: base.appendingPathComponent("tmp"))
-    loader.appFiles = ImagePixels.AppFiles(home: base.path, mac: (id, alias.path))
+    loader.appFiles = ExactAppFiles(home: base.path, mac: (id, alias.path))
     let pixels = CGSize(width: 10, height: 10)
     func load(_ name: String) -> Result<MacLoadedImage, Error> {
       var result: Result<MacLoadedImage, Error>?
@@ -40,7 +42,7 @@ extension MacImageLoader {
       else { preconditionFailure("\(name) was not refused with \(domain) \(code)") }
     }
     for invalid in ["", ".", "..", "a/b"] {
-      let files = ImagePixels.AppFiles(home: base.path, mac: (invalid, alias.path))
+      let files = ExactAppFiles(home: base.path, mac: (invalid, alias.path))
       precondition(files.root("tmp") == nil, "invalid bundle identifier")
     }
     for root in ["data", "cache", "tmp"] {
@@ -49,6 +51,7 @@ extension MacImageLoader {
         preconditionFailure("could not load \(name)")
       }
       precondition(image.natural == CGSize(width: 40, height: 20) && !image.decodedOnMain)
+      precondition(loader.appFiles.url(name)?.lastPathComponent == "a b.png")
       precondition(image.cgImage.width == 10 && image.cgImage.height == 5)
     }
     precondition(!loader.hasPendingLoads && loader.decoded.isEmpty && loader.session == nil)
@@ -92,6 +95,7 @@ extension MacImageLoader {
     try large.truncate(atOffset: 16 * 1024 * 1024 + 1)
     try large.close()
     refused(name, NSCocoaErrorDomain, CocoaError.fileReadCorruptFile.rawValue)
+    precondition(loader.appFiles.url(name) != nil, "a player has the size limit of an image")
     try Data().write(to: path)
     refused(name, NSCocoaErrorDomain, CocoaError.fileReadCorruptFile.rawValue)
     try Data("invalid".utf8).write(to: path)
@@ -106,6 +110,7 @@ extension MacImageLoader {
       "\(dir)//a", "\(dir)/a\\b", "\(dir)/a\0b", "\(dir)/%252e%252e%2fa", "\(dir)/%5ca",
     ] {
       refused(invalid, NSCocoaErrorDomain, CocoaError.fileReadInvalidFileName.rawValue)
+      precondition(loader.appFiles.url(invalid) == nil, "a player can open \(invalid)")
     }
     try manager.createSymbolicLink(
       at: path, withDestinationURL: outside.appendingPathComponent("a b.png"))
@@ -113,9 +118,10 @@ extension MacImageLoader {
       at: support.appendingPathComponent("link"), withDestinationURL: outside)
     for escaped in [name, "\(dir)/link/a b.png"] {
       refused(escaped, NSCocoaErrorDomain, CocoaError.fileReadNoPermission.rawValue)
+      precondition(loader.appFiles.url(escaped) == nil, "a player can open \(escaped)")
     }
 
-    let container = ImagePixels.AppFiles(home: base.path, mac: nil)
+    let container = ExactAppFiles(home: base.path, mac: nil)
     for (root, path) in [
       ("data", "/Library/Application Support/data/"), ("cache", "/Library/Caches/cache/"),
       ("tmp", "/tmp/"),

@@ -1,6 +1,45 @@
 use super::*;
 
 #[test]
+fn frame_health_needs_a_passive_update_source() {
+    let app = App::new();
+    app.write(
+        "app.contract",
+        "component App:\n  view:\n    text \"Hello\"\n",
+    );
+    let mut manifest = json!({
+        "app": {"id": "example.health", "name": "Health"},
+        "host": {"ios": {"minimumOS": "18.0"}},
+        "frame_health": {"mode": "core"}
+    });
+    app.manifest(&manifest);
+    contract::preflight(&app.0, Some("ios")).unwrap();
+    for host in ["macos", "web", "android", "linux", "windows"] {
+        let errors = contract::preflight(&app.0, Some(host)).unwrap_err();
+        assert!(
+            errors.iter().any(|e| e.pointer == "/frame_health/mode"
+                && e.remedy.contains(host)
+                && e.remedy.contains("off")),
+            "{errors:?}"
+        );
+    }
+    manifest["host"]["ios"]["minimumOS"] = json!("17.4");
+    app.manifest(&manifest);
+    let errors = contract::preflight(&app.0, Some("ios")).unwrap_err();
+    assert!(
+        errors
+            .iter()
+            .any(|e| e.remedy.contains("host.ios.minimumOS") && e.remedy.contains("18.0")),
+        "{errors:?}"
+    );
+    manifest["frame_health"]["mode"] = json!("off");
+    app.manifest(&manifest);
+    for host in ["ios", "web", "android", "macos"] {
+        contract::preflight(&app.0, Some(host)).unwrap();
+    }
+}
+
+#[test]
 fn ios_refuses_launch_modules_before_selecting_a_host() {
     let app = App::new();
     app.write(

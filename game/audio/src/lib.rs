@@ -36,8 +36,10 @@ mod sound;
 mod voice;
 mod wire;
 
-pub use command::{AudioCommand, AudioKind, Batch, Commands, Stream, VoiceKey, VoiceState};
-pub use facts::{AudioExpect, AudioFacts};
+pub use command::{
+    tick_length, AudioCommand, AudioKind, Batch, Commands, Stream, VoiceKey, VoiceState,
+};
+pub use facts::{AudioExpect, AudioFacts, BandLevel};
 pub use ledger::{Ledger, LEDGER};
 pub use mixer::{Late, Level, Mixer, Rendered, SoundKey, Span};
 pub use modal::{

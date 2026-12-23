@@ -40,3 +40,25 @@ fn physical_hairline_selects_the_uikit_grid_only_with_border_widths() {
         assert_eq!(swift.contains("displayScale"), selected, "{row}");
     }
 }
+
+#[test]
+fn only_a_painted_container_with_opacity_selects_group_paint() {
+    for (body, grouped) in [
+        (
+            "column background-color=\"blue\" opacity=0.5\n      text \"label\"",
+            true,
+        ),
+        (
+            "column background-color=\"blue\"\n      text \"label\" opacity=0.5",
+            false,
+        ),
+        (
+            "column opacity=0.5\n      text \"label\" background-color=\"blue\"",
+            false,
+        ),
+        ("column opacity=0.5 background-color=\"blue\"", false),
+    ] {
+        let plan = contract::compile(&format!("component App:\n  view:\n    {body}\n")).unwrap();
+        assert_eq!(group_opacity(&plan), grouped, "{body}");
+    }
+}

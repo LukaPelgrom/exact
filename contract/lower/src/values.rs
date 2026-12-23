@@ -14,7 +14,8 @@ mod style_syntax;
 pub(crate) use prop_syntax::{prop_syntax, PropSyntax};
 use style_syntax::row_syntax;
 pub(crate) use style_syntax::{
-    enum_argument, grid_tokens, style_binding, style_input, style_syntax, StyleSyntax,
+    additional, enum_argument, grid_tokens, safe_area_padding, style_binding, style_input,
+    style_syntax, StyleSyntax,
 };
 
 /// A literal, as an author wrote it, for a message.
@@ -401,6 +402,12 @@ pub(crate) fn check_style_value(
     scope: &Scope,
     shapes: &Shapes,
 ) -> Result<(), LowerError> {
+    if a.name == "-exact-additional-safe-area" {
+        return additional(&a.value, None, false).map(|_| ());
+    }
+    if a.name == "-exact-safe-area-padding" {
+        return safe_area_padding(&a.value).map(|_| ());
+    }
     if a.name == "-exact-safe-area-ignore" {
         return safe_area_ignore(&a.value).map(|_| ());
     }
@@ -460,15 +467,8 @@ fn style_value(
                     span: a.span,
                     written: a.written,
                 };
-                check_style_value(
-                    cx,
-                    &side,
-                    std::slice::from_ref(row),
-                    ty,
-                    fonts,
-                    scope,
-                    shapes,
-                )?;
+                let rows = std::slice::from_ref(row);
+                check_style_value(cx, &side, rows, ty, fonts, scope, shapes)?;
             }
             return Ok(());
         }
@@ -777,6 +777,10 @@ fn style_value(
                         continue;
                     }
                     if let Err(e) = cache.check(*row, &v) {
+                        let span = match a.name.as_str() {
+                            "border-width" | "z-index" => value.span(),
+                            _ => span,
+                        };
                         // @ref LLP 1116.014 D1 — the edit leads when the fix is one.
                         if let Some(edit) = edits::value_edit(&a.name, value, rows, &e) {
                             return err("lower-attr-value", edit, span);

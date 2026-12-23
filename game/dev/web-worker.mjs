@@ -66,6 +66,11 @@ function callWasm(name, ...args) {
   if (rc !== 0) throw new Error(msgText() || `${name} refused (${rc})`);
 }
 
+function position() {
+  callWasm('hash');
+  return { tick: Number(wasm.next_tick(ptr)), hash: dec.decode(outBytes()) };
+}
+
 function pixels() {
   const o = outBytes();
   const v = new DataView(o.buffer, o.byteOffset, 8);
@@ -326,33 +331,19 @@ const handlers = {
   async show() {
     callWasm('commit_staged');
     staged = false;
+    return handlers.resume();
+  },
+
+  resume() {
     held = false;
     device?.hold?.(false);
     callWasm('clock', 2);
     scheduleTick();
-    callWasm('hash');
-    return { tick: Number(wasm.next_tick(ptr)), hash: dec.decode(outBytes()) };
+    return position();
   },
 
-  async resume() {
-    held = false;
-    device?.hold?.(false);
-    callWasm('clock', 2);
-    scheduleTick();
-    callWasm('hash');
-    return { tick: Number(wasm.next_tick(ptr)), hash: dec.decode(outBytes()) };
-  },
-
-  async status() {
-    callWasm('hash');
-    return {
-      generation,
-      tick: Number(wasm.next_tick(ptr)),
-      hash: dec.decode(outBytes()),
-      surface: Boolean(device),
-      held,
-      staged,
-    };
+  status() {
+    return { ...position(), generation, surface: Boolean(device), held, staged };
   },
 
   async forked() {

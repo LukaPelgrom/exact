@@ -118,7 +118,7 @@ impl Producer for Probe {
     fn sync(&mut self, c: &Changes<'_>, out: &mut Records<'_>) {
         for (owner, _) in c.of::<Emit>() {
             let effect = out.payloads(4);
-            for (at, bytes) in self.effect.chunks_exact(48).enumerate() {
+            for (at, bytes) in self.effect.as_chunks::<48>().0.iter().enumerate() {
                 out.payload_at(effect, at as u32, bytes);
             }
             let ring = self.ring.as_ref().map(|r| {
@@ -131,7 +131,7 @@ impl Producer for Probe {
             });
             let bytes = self.look.payload(owner, ring).unwrap();
             let generation = out.payloads(2);
-            for (at, bytes) in bytes.chunks_exact(48).enumerate() {
+            for (at, bytes) in bytes.as_chunks::<48>().0.iter().enumerate() {
                 out.payload_at(generation, at as u32, bytes);
             }
             out.set(
@@ -225,7 +225,7 @@ fn expected(p: Option<exact_game_fx::Particle>) -> [u32; 12] {
 }
 fn compare(actual: &[u8], want: &[[u32; 12]], reach: f32) -> Check {
     ensure!(actual.len() == want.len() * 48, "readback length");
-    for (slot, (bytes, want)) in actual.chunks_exact(48).zip(want).enumerate() {
+    for (slot, (bytes, want)) in actual.as_chunks::<48>().0.iter().zip(want).enumerate() {
         let got: [u32; 12] = std::array::from_fn(|i| {
             u32::from_le_bytes(bytes[i * 4..i * 4 + 4].try_into().unwrap())
         });

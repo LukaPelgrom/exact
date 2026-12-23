@@ -4,6 +4,7 @@ use super::{literal, Document};
 use crate::control_emission::pick;
 use crate::events::Template;
 use crate::routes::codec::{emit_codec, CodecSpec, RouteSpec};
+use crate::routes::{first_root, stack_parent};
 use crate::{active, census::Census, plan::Plan, projection, resource};
 use exact_core_engine::DevStyleSnapshot;
 use exact_plan::Opcode;
@@ -235,17 +236,16 @@ pub(super) fn attach_stack(
 
 fn ancestors(plan: &Plan, index: usize) -> Vec<usize> {
     let row = &plan.routes[index];
+    let parent = stack_parent(plan);
     let mut next = if row.notfound {
-        plan.routes
-            .iter()
-            .position(|r| !r.notfound && r.parent.is_none())
+        first_root(plan)
     } else {
-        row.parent.map(|id| id.0 as usize)
+        parent(row).map(|id| id as usize)
     };
     let mut chain = Vec::new();
     while let Some(i) = next {
         chain.push(i);
-        next = plan.routes[i].parent.map(|id| id.0 as usize);
+        next = parent(&plan.routes[i]).map(|id| id as usize);
     }
     chain
 }
@@ -271,10 +271,11 @@ pub(super) fn capture(plan: &Plan) -> Result<String, String> {
     let mut script = format!("const scopeKey={};", resource::quote(&key));
     let tabs = expanded(plan);
     if tabs {
+        let parent = stack_parent(plan);
         let roots: Vec<_> = plan
             .routes
             .iter()
-            .filter(|r| !r.notfound && r.parent.is_none())
+            .filter(|r| !r.notfound && parent(r).is_none())
             .map(|r| {
                 (
                     plan.str(r.name),
@@ -399,11 +400,6 @@ pub(super) fn dynamic(
 ) -> Result<(ColdScript, bool), String> {
     let mut cold_plan = plan.select_timers(timers);
     crate::control::admission::hand(plan, &cold_plan);
-    cold_plan.facts.route_arms = plan.facts.route_arms.clone();
-    cold_plan
-        .facts
-        .authored_tab_keys
-        .clone_from(&plan.facts.authored_tab_keys);
     cold_plan.facts.cold_region = Some(crate::plan::ColdRegion {
         prelude: String::new(),
         has_url: dynamic_url || census.literal_regions,
@@ -472,19 +468,11 @@ pub(super) fn dynamic(
     cold.has_url = has_url || census.literal_regions;
     cold.module_url = module_url;
     cold.slots = reached.into_iter().collect();
-    let mut local = Census::default();
-    #[cfg(test)]
-    {
-        local.publication_work = census.publication_work.clone();
-    }
-    local.length_stops = census.length_stops.clone();
+    let mut local = census.region_view();
     local.title.clone_from(&census.title);
     local.literal_regions = census.literal_regions;
-    local.sdui_document = census.sdui_document;
     // Both openings share the continuation, so empty route guards have no cold work.
     local.shared_region_url = shared_route.is_some() && reads_url;
-    local.row_markup.clone_from(&census.row_markup);
-    local.scheme_cookie.clone_from(&census.scheme_cookie);
     let mut page = projection::Page::default();
     page.cold = document.cold;
     page.deferred_href = document.deferred_href;

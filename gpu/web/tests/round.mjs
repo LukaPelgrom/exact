@@ -8,11 +8,16 @@ const wait = async (predicate, why) => {
 };
 const canvas = (side = 256) => Object.assign(document.createElement('canvas'), { width: side, height: side });
 async function checked() { const m = await import('./check/exact_gpu_web.js'); await m.default(); return m; }
-async function drain(d, id) {
+async function drain(d, id, expectedRefusal) {
   const replies = [];
   await wait(() => { replies.push(...decodeReplies(d.poll())); return replies.some(r => r.id === BigInt(id) && [0, 6].includes(r.tag)); }, 'submission deadline');
-  assert(!replies.some(r => r.tag === 1 || r.tag === 6), 'unexpected refusal or fault');
-  return replies;
+  assert(!replies.some(r => r.tag === 1), 'unexpected fault');
+  const refusal = replies.find(r => r.tag === 6);
+  if (expectedRefusal) {
+    assert(refusal?.id === BigInt(id) && expectedRefusal.test(refusal.reason), `expected ${expectedRefusal}, got ${refusal?.reason ?? 'commit'}`);
+  } else {
+    assert(!refusal, refusal?.reason);
+  }
 }
 export async function recovery(seed) {
   const { WebDevice, fixture } = await checked(), d = await WebDevice.make(canvas());
@@ -126,14 +131,15 @@ export async function surfaces(seed) {
   await d.attach(1, a); await d.attach(2, b);
   for (const [id, side] of [[1, 256], [2, 128]]) { d.submit(BigInt(id), fixtureSurface(1, id, side, id)); await drain(d, id); }
   if (window.snapshotSurfaces) await window.snapshotSurfaces('attached', [256, 128]);
+  const smaller = fixtureSurface(1, 1, 128, 3);
+  d.submit(3n, smaller);
+  await drain(d, 3, /^cannot copy texture to canvas; fix: present a canvas-sized RGBA8 texture with COPY_SRC$/);
   if (seed === 'resize-ignored') d.resize = async () => {};
-  await d.resize(1, 128, 128); d.submit(3n, fixtureSurface(1, 1, 128, 3)); await drain(d, 3);
+  await d.resize(1, 128, 128); d.submit(4n, smaller); await drain(d, 4);
   if (window.snapshotSurfaces) await window.snapshotSurfaces('resized', [128, 128]);
   if (seed === 'detach-ignored') d.detach = () => {};
-  await d.detach(2); d.submit(4n, fixtureSurface(1, 2, 128, 4));
-  let refused;
-  await wait(() => { refused = decodeReplies(d.poll()).find(r => r.id === 4n && r.tag === 6); return refused; }, 'detached surface accepted');
-  assert(/surface 2.*attach/i.test(refused.reason), 'detached refusal must name surface and fix');
+  await d.detach(2); d.submit(5n, fixtureSurface(1, 2, 128, 4));
+  await drain(d, 5, /surface 2.*attach/i);
   await d.attach(2, b); d.destroy(); await wait(() => decodeReplies(d.poll()).some(r => r.tag === 5), 'surface loss');
   d.failRecoveryOnce();
   if (seed === 'lost-attachments') { const recover = d.recover.bind(d); d.recover = async () => { await recover(); d.detach(1); }; }
@@ -141,10 +147,10 @@ export async function surfaces(seed) {
   assert(d.generation() === 1, 'failed configuration changed the session');
   await d.recover();
 
-  for (const id of [1, 2]) { d.submit(BigInt(id + 4), fixtureSurface(2, id, 128, id)); await drain(d, id + 4); }
+  for (const id of [1, 2]) { d.submit(BigInt(id + 5), fixtureSurface(2, id, 128, id)); await drain(d, id + 5); }
   if (window.snapshotSurfaces) await window.snapshotSurfaces('recovered', [128, 128]);
   adapters.push(d.adapter());
-  return {result:'two attached; resized; detached refusal; both recovered', adapters};
+  return {result:'Two canvases recovered. The mismatched frame committed only after resize. The detached surface refused presentation.', adapters};
 }
 export async function measurement() {
   const { WebDevice, fixture } = await checked(), d = await WebDevice.make(canvas());

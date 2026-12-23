@@ -32,7 +32,7 @@ source showcaseScreen(section: string) as remote X3RS:
 From the repository root, start the demo server:
 
 ```sh
-cargo run -p exact-sdui-server --example sdui_demo_server
+cargo run --locked -p exact-sdui-server --example sdui_demo_server
 ```
 
 It builds the web app and prints its addresses. Open `http://127.0.0.1:8787/`
@@ -41,7 +41,7 @@ the server from a device on your network, pass the address and port after
 `--`:
 
 ```sh
-cargo run -p exact-sdui-server --example sdui_demo_server -- --bind 0.0.0.0 --port 8787
+cargo run --locked -p exact-sdui-server --example sdui_demo_server -- --bind 0.0.0.0 --port 8787
 ```
 
 `exact --static-web build apps/sdui-demo --out dist` also builds the web app,

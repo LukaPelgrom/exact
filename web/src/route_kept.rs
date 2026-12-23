@@ -61,33 +61,25 @@ fn arm_frame<'p>(
         #[cfg(test)]
         crate::census::record_visit(&plan.facts.publication_work.owner_paths);
         let (path_depth, path_routes) = path_frame(plan, &path)?;
-        if *depth.get_or_insert(path_depth) != path_depth
-            || path_routes.into_iter().any(|route| !routes.insert(route))
-        {
-            return None;
-        }
+        (*depth.get_or_insert(path_depth) == path_depth
+            && path_routes.into_iter().all(|route| routes.insert(route)))
+        .then_some(())?;
     }
     Some((depth?, routes.into_iter().collect()))
 }
 
 fn path_frame<'p>(plan: &'p Plan, path: &[ArmsId]) -> Option<(usize, Vec<&'p str>)> {
-    let mut idx = 0;
-    let stack = loop {
-        let a = *path.get(idx)?;
-        let id = plan.arm(a).region;
-        if plan.region(id).kind == RegionKind::Each {
-            break id;
-        }
-        idx += 1;
-    };
+    let mut loops = path
+        .iter()
+        .map(|&a| plan.arm(a).region)
+        .enumerate()
+        .filter(|&(_, id)| plan.region(id).kind == RegionKind::Each);
+    let (idx, stack) = loops.next()?;
     let tabs = entry_tabs(plan, stack)?;
     let mut allowed = tabs;
-    for &a in &path[idx + 1..] {
-        let id = plan.arm(a).region;
-        if plan.region(id).kind == RegionKind::Each && allowed.take() != Some(id) {
-            return None;
-        }
-    }
+    loops
+        .all(|(_, id)| allowed.take() == Some(id))
+        .then_some(())?;
     let depth = 1 + usize::from(tabs.is_some());
     let mut routes: Vec<_> = plan.routes.iter().map(|r| plan.str(r.name)).collect();
     for &a in &path[..idx] {
@@ -100,13 +92,9 @@ fn path_frame<'p>(plan: &'p Plan, path: &[ArmsId]) -> Option<(usize, Vec<&'p str
 
 fn route_guard<'p>(plan: &'p Plan, arm: ArmsId, stack: RegionsId) -> Option<(&'p str, bool)> {
     let region = plan.region(plan.arm(arm).region);
-    if region.kind != RegionKind::When {
-        return None;
-    }
+    (region.kind == RegionKind::When).then_some(())?;
     let code = crate::plan::decode(plan, region.subject).ok()?;
-    let [first, second, third, compare, end] = code.as_slice() else {
-        return None;
-    };
+    let [first, second, third, compare, end] = code.as_array()?;
     let (item, field, name) = if first.op == Opcode::Str {
         (second, third, first)
     } else {
@@ -222,13 +210,9 @@ pub(crate) fn build_note(
     map: &contract::SourceMap,
     app: &Path,
 ) -> Option<exact_diag::Diagnostic> {
-    if plan.router.is_none() || !plan.slots.iter().any(|slot| slot.owner.is_some()) {
-        return None;
-    }
+    (plan.router.is_some() && plan.slots.iter().any(|slot| slot.owner.is_some())).then_some(())?;
     let site = visit_writes::first_sensitive_field(plan)?;
-    if eligible(plan, false).ok()?.is_empty() {
-        return None;
-    }
+    (!eligible(plan, false).ok()?.is_empty()).then_some(())?;
     let id = exact_diag::Id {
         name: "web.kept-values-disabled",
         class: exact_diag::Class::Finding,
@@ -252,10 +236,18 @@ fn restore_bounds(plan: &Plan, slots: &[OwnSlot<'_>]) -> String {
         .enumerate()
         .filter_map(|(position, slot)| {
             let ty = plan.slot(SlotsId(reached[slot.index])).ty;
-            if !crate::list_maximum::contains(plan, ty) {
-                return None;
-            }
             let value = format!("row[{position}]");
+            let guard = match plan.type_(ty).kind {
+                exact_plan::TypeKind::Number => Some(format!(
+                    "typeof {value}!=='number'||!Number.isFinite({value})"
+                )),
+                exact_plan::TypeKind::Bool => Some(format!("typeof {value}!=='boolean'")),
+                _ => None,
+            };
+            if let Some(bad) = guard {
+                return Some(format!("if({position} in row&&({bad}))delete {value};"));
+            }
+            crate::list_maximum::contains(plan, ty).then_some(())?;
             let check = crate::list_maximum::admit(plan, ty, value.clone(), "kept value");
             Some(format!(
                 "if({position} in row)try{{{check};}}catch{{delete {value};}}"

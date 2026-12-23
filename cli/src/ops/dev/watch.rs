@@ -4,12 +4,17 @@
 
 use std::{
     collections::BTreeSet,
+    ffi::OsStr,
     fs,
+    io::ErrorKind,
     path::{Path, PathBuf},
-    time::SystemTime,
+    time::{Duration, SystemTime},
 };
 
 type Stamp = (u64, Option<SystemTime>, (u64, u64));
+
+/// Leave room for filesystems that round timestamps to two seconds.
+const TIME_STEP: Duration = Duration::from_secs(2);
 
 #[derive(Default, PartialEq, Eq)]
 struct Snapshot {
@@ -26,12 +31,15 @@ pub enum SourceTarget {
 
 pub struct InputWatch {
     root: PathBuf,
+    app_dirs: Option<Vec<(u64, u64)>>,
     surface_path: PathBuf,
     web: BTreeSet<PathBuf>,
     macos: BTreeSet<PathBuf>,
     seen: Snapshot,
     scratch: Snapshot,
     ts_imports: Option<Vec<(PathBuf, Option<Stamp>)>>,
+    /// The last capture began before the build read any inputs.
+    captured: SystemTime,
 }
 
 impl Snapshot {
@@ -55,16 +63,19 @@ impl InputWatch {
     pub fn new(app: &Path) -> Self {
         let root = app.canonicalize().unwrap_or_else(|_| app.to_owned());
         let surface_path = root.join(contract::SURFACE_ARGUMENTS_FILE);
+        let captured = SystemTime::now();
         let mut seen = Snapshot::default();
         seen.capture_into(&root, &surface_path, std::iter::empty());
         Self {
             seen,
             scratch: Snapshot::default(),
+            app_dirs: directory_ids(&root),
             root,
             surface_path,
             web: BTreeSet::new(),
             macos: BTreeSet::new(),
             ts_imports: None,
+            captured,
         }
     }
 
@@ -93,15 +104,40 @@ impl InputWatch {
                 && p != &self.surface_path
                 && self.seen.files.binary_search_by(|(k, _)| k.cmp(p)).is_err()
         }));
-        // A retired edge cannot race the build that removed it. A newly discovered
-        // edge has no pre-build stamp, so the next capture reconciles it once.
-        self.seen
-            .imports
-            .retain(|(p, _)| self.web.contains(p) || self.macos.contains(p));
+        // A retired edge cannot race the build that removed it.
+        let imports = &mut self.seen.imports;
+        imports.retain(|(p, _)| self.web.contains(p) || self.macos.contains(p));
+        if self.app_dirs.is_none() || imports.len() == self.web.len() + self.macos.len() {
+            return;
+        }
+        // A new input has no pre-build stamp. Sample it before checking for changes
+        // so the next poll can still detect a save during the check.
+        let known = imports.len();
+        for path in self.web.union(&self.macos) {
+            if imports[..known]
+                .binary_search_by(|(p, _)| p.cmp(path))
+                .is_err()
+            {
+                let stamp = probe(path);
+                if unchanged(path, &self.root, self.captured - TIME_STEP) {
+                    imports.push((path.clone(), stamp));
+                }
+            }
+        }
+        if imports.len() == known {
+            return;
+        }
+        if directory_ids(&self.root) != self.app_dirs {
+            imports.truncate(known);
+            self.app_dirs = None;
+        } else if known > 0 {
+            imports.sort_unstable_by(|(a, _), (b, _)| a.cmp(b));
+        }
     }
 
     pub fn rebuild(&mut self, mut manual: bool, mut build: impl FnMut(&mut Self)) {
         loop {
+            self.captured = SystemTime::now();
             self.scratch
                 .capture_into(&self.root, &self.surface_path, self.web.union(&self.macos));
             if !manual
@@ -115,6 +151,9 @@ impl InputWatch {
             }
             if self.ts_imports.is_some() {
                 self.watch_typescript();
+            }
+            if self.app_dirs.is_none() {
+                self.app_dirs = directory_ids(&self.root);
             }
             std::mem::swap(&mut self.seen, &mut self.scratch);
             manual = false;
@@ -148,6 +187,73 @@ fn probe(path: &Path) -> Option<Stamp> {
     Some(stamp(path, fs::metadata(path).ok()?, true))
 }
 
+// Creating the build cache or writing a sibling changes a shared directory's time.
+// Check its identity instead, since replacing it can install an older package tree.
+fn directory_ids(root: &Path) -> Option<Vec<(u64, u64)>> {
+    if !cfg!(unix) {
+        return None;
+    }
+    root.ancestors()
+        .map(|path| {
+            let meta = fs::symlink_metadata(path).ok()?;
+            meta.is_dir().then(|| stamp(path, meta, false).2)
+        })
+        .collect()
+}
+
+/// Check each file, directory and link beyond the shared app directories.
+/// A missing entry also requires a stable parent, even in a shared directory.
+fn unchanged(path: &Path, root: &Path, time: SystemTime) -> bool {
+    let older = |meta: &fs::Metadata| changed(meta).is_some_and(|at| at < time);
+    let names = |path: &Path| path.iter().rev().map(OsStr::to_owned).collect::<Vec<_>>();
+    // `at` holds no link, so `..` leads to the folder above it. `rest` ends with the next name.
+    let (mut at, mut rest, mut links) = (PathBuf::new(), names(path), 0);
+    while let Some(name) = rest.pop() {
+        if name == ".." {
+            at.pop();
+            continue;
+        }
+        at.push(name);
+        if root.starts_with(&at) {
+            continue;
+        }
+        match fs::symlink_metadata(&at) {
+            Ok(meta) if !older(&meta) => return false,
+            Ok(meta) if meta.is_symlink() => {
+                let target = fs::read_link(&at);
+                at.pop();
+                links += 1;
+                match target {
+                    Ok(target) if links <= 40 => rest.extend(names(&target)),
+                    _ => return false,
+                }
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == ErrorKind::NotFound => {
+                at.pop();
+                return fs::symlink_metadata(&at).is_ok_and(|meta| older(&meta));
+            }
+            Err(_) => return false,
+        }
+    }
+    true
+}
+
+/// Unix change time covers renames and copies that preserve the write time.
+fn changed(_meta: &fs::Metadata) -> Option<SystemTime> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let since = Duration::new(
+            _meta.ctime().try_into().ok()?,
+            _meta.ctime_nsec().try_into().ok()?,
+        );
+        SystemTime::UNIX_EPOCH.checked_add(since)
+    }
+    #[cfg(not(unix))]
+    None
+}
+
 fn walk(dir: &Path, entries: &mut Vec<(PathBuf, Stamp)>) {
     let Ok(read) = fs::read_dir(dir) else { return };
     for entry in read.flatten() {
@@ -170,195 +276,6 @@ fn walk(dir: &Path, entries: &mut Vec<(PathBuf, Stamp)>) {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::ops::dev::server::DevServer;
-
-    #[test]
-    fn seeded_macos_dev_watch_tracks_only_reachable_package_inputs() {
-        let root = tempfile::tempdir().unwrap();
-        let app = root.path().join("apps/notes");
-        let modules = root.path().join("node_modules");
-        let package = modules.join("@shared/notes");
-        fs::create_dir_all(&app).unwrap();
-        fs::create_dir_all(&package).unwrap();
-        fs::write(app.join("app.ts"), "export { answer } from './helper';").unwrap();
-        let helper = app.join("helper.ts");
-        fs::write(&helper, "export { answer } from '@shared/notes';").unwrap();
-        let manifest = package.join("package.json");
-        fs::write(&manifest, r#"{"main":"index.ts"}"#).unwrap();
-        let entry = package.join("index.ts");
-        fs::write(&entry, "export { answer } from './value';").unwrap();
-        let value = package.join("value.ts");
-        fs::write(&value, "export const answer = 1;").unwrap();
-        let mut inputs = InputWatch::new(&app);
-        inputs.watch_typescript();
-        fs::write(package.join("unused.ts"), "unreachable").unwrap();
-        fs::create_dir_all(modules.join("unrelated")).unwrap();
-        fs::create_dir_all(app.join("node_modules/@shared/unrelated")).unwrap();
-        inputs.rebuild(false, |_| panic!("unrelated dependency triggered a reload"));
-
-        let mut builds = 0;
-        fs::write(&value, "export const answer = 100;").unwrap();
-        inputs.rebuild(false, |_| builds += 1);
-        assert_eq!(builds, 1);
-        fs::write(&manifest, r#"{"main":"next.ts"}"#).unwrap();
-        inputs.rebuild(false, |_| builds += 1);
-        assert_eq!(builds, 2);
-        fs::write(&value, "retired").unwrap();
-        inputs.rebuild(false, |_| panic!("retired transitive dependency"));
-        let next = package.join("next.ts");
-        fs::write(&next, "export const answer = 2;").unwrap();
-        inputs.rebuild(false, |_| {
-            builds += 1;
-            if builds == 3 {
-                fs::write(&next, "export const answer = 30;").unwrap();
-            }
-        });
-        assert_eq!(builds, 4);
-        fs::remove_file(&next).unwrap();
-        inputs.rebuild(false, |_| builds += 1);
-        assert_eq!(builds, 5);
-        let local = app.join("node_modules/@shared/notes");
-        fs::create_dir_all(&local).unwrap();
-        fs::write(local.join("index.ts"), "export const answer = 6;").unwrap();
-        inputs.rebuild(false, |_| builds += 1);
-        assert_eq!(builds, 6);
-        fs::write(&next, "export const answer = 60;").unwrap();
-        inputs.rebuild(false, |_| panic!("shadowed hoisted dependency"));
-        fs::remove_dir_all(&local).unwrap();
-        inputs.rebuild(false, |_| builds += 1);
-        assert_eq!(builds, 7);
-        fs::write(&helper, "export const answer = 4;").unwrap();
-        inputs.rebuild(false, |_| builds += 1);
-        fs::write(&next, "export const answer = 500;").unwrap();
-        inputs.rebuild(false, |_| panic!("dependency is no longer imported"));
-    }
-    #[test]
-    fn discovered_imports_follow_edits_refusals_and_removed_edges() {
-        let temp = tempfile::tempdir().unwrap();
-        let app = temp.path().canonicalize().unwrap();
-        fs::write(
-            app.join("app.json"),
-            r#"{"name":"Watcher","lang":"en","app":{"id":"org.example.watch","name":"Watcher"}}"#,
-        )
-        .unwrap();
-        let entry = app.join("app.contract");
-        let first = app.join(".parts/first.contract");
-        let next = app.join(".parts/next.contract");
-        fs::create_dir(first.parent().unwrap()).unwrap();
-        let use_card = |file: &str| {
-            format!("use {{ Card }} from \"./.parts/{file}.contract\"\ncomponent App:\n  view:\n    Card()\n")
-        };
-        let card = |text: &str| format!("component Card:\n  view:\n    text \"{text}\"\n");
-        fs::write(&entry, use_card("first")).unwrap();
-        #[cfg(target_os = "macos")]
-        {
-            let mut paths = Vec::new();
-            let native = exact_macos::build::build_dev_generation_observing(
-                &app,
-                temp.path(),
-                Some(1),
-                Some(&mut paths),
-            );
-            assert!(
-                native.is_err() && paths.contains(&first),
-                "the native refusal must report the missing import"
-            );
-        }
-        let mut inputs = InputWatch::new(&app);
-        let mut server = DevServer::bind(app.clone(), Some(0), false).unwrap();
-        let publish = |watch: &mut InputWatch, server: &mut DevServer| {
-            let outcome = server.rebuild();
-            watch.observe(SourceTarget::Web, outcome.source_paths, outcome.passed);
-            outcome.passed
-        };
-        let mut results = Vec::new();
-        inputs.rebuild(true, |watch| results.push(publish(watch, &mut server)));
-        assert_eq!(
-            results,
-            [false, false],
-            "reconcile the newly discovered missing import once"
-        );
-        inputs.rebuild(false, |_| panic!("unchanged refusal rebuilt"));
-
-        fs::write(&first, card("First")).unwrap();
-        results.clear();
-        inputs.rebuild(false, |watch| results.push(publish(watch, &mut server)));
-        assert_eq!(
-            results,
-            [true],
-            "creating the missing import repairs the preview"
-        );
-        let staged = first.with_file_name("replacement");
-        fs::write(&staged, card("Other")).unwrap();
-        crate::ops::dev::dev_tests::replace_preserving_time(&staged, &first);
-        results.clear();
-        inputs.rebuild(false, |watch| results.push(publish(watch, &mut server)));
-        assert_eq!(
-            results,
-            [true],
-            "a replacement can keep the size and write time"
-        );
-        let (_, _, html) = crate::ops::dev::dev_tests::http_get(server.port(), "/");
-        assert!(html.contains("Other"));
-
-        fs::remove_file(&first).unwrap();
-        results.clear();
-        inputs.rebuild(false, |watch| results.push(publish(watch, &mut server)));
-        assert_eq!(results, [false]);
-
-        fs::write(&next, card("Discovered")).unwrap();
-        fs::write(&entry, use_card("next")).unwrap();
-        results.clear();
-        inputs.rebuild(false, |watch| {
-            results.push(publish(watch, &mut server));
-            if results.len() == 1 {
-                fs::write(&next, card("Saved during discovery")).unwrap();
-            }
-        });
-        assert_eq!(
-            results,
-            [true, true],
-            "reconcile a save before the new import was watched"
-        );
-        let (status, _, html) = crate::ops::dev::dev_tests::http_get(server.port(), "/");
-        assert_eq!(status, 200);
-        assert!(html.contains("Saved during discovery"));
-
-        fs::write(&first, card("Retired")).unwrap();
-        inputs.rebuild(false, |_| panic!("removed dependency rebuilt"));
-        fs::write(&entry, "component App:\n  view:\n    text \"Standalone\"\n").unwrap();
-        results.clear();
-        inputs.rebuild(false, |watch| results.push(publish(watch, &mut server)));
-        assert_eq!(
-            results,
-            [true],
-            "retiring the final imported edge needs no follow-up"
-        );
-        fs::remove_file(&next).unwrap();
-        inputs.rebuild(false, |_| panic!("retired import removal rebuilt"));
-    }
-    #[test]
-    fn unavailable_inputs_remain_watched_until_each_target_retires_them() {
-        let temp = tempfile::tempdir().unwrap();
-        let root = temp.path().canonicalize().unwrap();
-        let hidden = root.join(".shared.contract");
-        let mut inputs = InputWatch::new(&root);
-        inputs.observe(SourceTarget::Web, vec![hidden.clone()], false);
-        inputs.observe(SourceTarget::Macos, vec![hidden.clone()], true);
-        inputs.rebuild(false, |_| {});
-        inputs.observe(SourceTarget::Web, Vec::new(), false);
-        inputs.observe(SourceTarget::Macos, Vec::new(), true);
-        fs::write(&hidden, "repaired").unwrap();
-        let mut builds = 0;
-        inputs.rebuild(false, |_| builds += 1);
-        assert_eq!(builds, 1);
-        inputs.observe(SourceTarget::Web, Vec::new(), true);
-        fs::remove_file(hidden).unwrap();
-        inputs.rebuild(false, |_| panic!("both targets retired this path"));
-    }
-}
-
-#[cfg(test)]
 mod publisher_tests;
+#[cfg(test)]
+mod tests;

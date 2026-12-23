@@ -10,8 +10,6 @@ mod presentation;
 #[path = "../tests/support/thread_probe.rs"]
 mod probe;
 
-use directory::Directory;
-
 use exact_apple_session::links::FixedRegistry;
 use exact_collection_door::{CollectionReply, CollectionWork, Collections};
 use exact_engine_api::{StyledPlatform, Verdict, Viewport};
@@ -22,7 +20,7 @@ use exact_origin_start::{Collection, Launched, ProductLinks, StartRefused, Start
 use exact_origin_state::Draws;
 use exact_partition_writer::ProjectedOrigin;
 use exact_plan::collection::{Admission, CollectionPlan};
-use exact_store_file_host::{collection_partition, NativeDirectory};
+use exact_store_file_host::collection_partition;
 use std::{ffi::c_void, path::PathBuf, time::Duration};
 
 type OriginRegistry = FixedRegistry;
@@ -57,11 +55,7 @@ pub extern "C" fn create_links(clock: u8) -> *mut c_void {
 #[no_mangle]
 pub unsafe extern "C" fn exact_origin_links_projected(links: *mut c_void) {
     let product = &mut *links.cast::<Product>();
-    product.read = CollectionPlan::decode;
-    product.product_links = ProductLinks {
-        collection: CollectionLinks::FLAT.with_projected_order(),
-        writer: ProjectedOrigin::LINKS,
-    };
+    product.select_projected(CollectionLinks::FLAT.with_projected_order());
 }
 
 /// Select the account envelope around an ascending-key origin.
@@ -147,47 +141,35 @@ pub(crate) struct Product {
 const _: () = assert!(std::mem::offset_of!(Product, links) == 0);
 
 impl Product {
-    fn selected(links: OriginRegistry, clock: ClockEntries, wakes: bool) -> Self {
-        #[cfg(not(feature = "projected-order"))]
-        let (read, product_links): (
-            fn(&[u8], Admission) -> Result<CollectionPlan, exact_plan::collection::Error>,
-            ProductLinks<CollectionLinks>,
-        ) = (
-            CollectionPlan::decode_flat,
-            ProductLinks {
-                collection: CollectionLinks::FLAT,
-                writer: None,
-            },
-        );
-        #[cfg(all(feature = "projected-order", not(feature = "notebook-write-stamps")))]
-        let (read, product_links): (
-            fn(&[u8], Admission) -> Result<CollectionPlan, exact_plan::collection::Error>,
-            ProductLinks<CollectionLinks>,
-        ) = (
-            CollectionPlan::decode,
-            ProductLinks {
-                collection: CollectionLinks::FLAT.with_projected_order(),
-                writer: ProjectedOrigin::LINKS,
-            },
-        );
-        #[cfg(feature = "notebook-write-stamps")]
-        let (read, product_links): (
-            fn(&[u8], Admission) -> Result<CollectionPlan, exact_plan::collection::Error>,
-            ProductLinks<CollectionLinks>,
-        ) = (
-            CollectionPlan::decode,
-            ProductLinks {
-                collection: CollectionLinks::NOTEBOOK,
-                writer: ProjectedOrigin::LINKS,
-            },
-        );
+    fn flat(links: OriginRegistry, clock: ClockEntries, wakes: bool) -> Self {
         Self {
             links,
             clock,
             wakes,
-            read,
-            product_links,
+            read: CollectionPlan::decode_flat,
+            product_links: ProductLinks {
+                collection: CollectionLinks::FLAT,
+                writer: None,
+            },
         }
+    }
+
+    fn selected(links: OriginRegistry, clock: ClockEntries, wakes: bool) -> Self {
+        let mut product = Self::flat(links, clock, wakes);
+        if cfg!(feature = "notebook-write-stamps") {
+            product.select_projected(CollectionLinks::NOTEBOOK);
+        } else if cfg!(feature = "projected-order") {
+            product.select_projected(CollectionLinks::FLAT.with_projected_order());
+        }
+        product
+    }
+
+    fn select_projected(&mut self, collection: CollectionLinks) {
+        self.read = CollectionPlan::decode;
+        self.product_links = ProductLinks {
+            collection,
+            writer: ProjectedOrigin::LINKS,
+        };
     }
 
     /// A product with these typed links that binds `clock`, from an archive that wakes
@@ -201,31 +183,18 @@ impl Product {
     pub(crate) fn for_plan(plan: &CollectionPlan, links: OriginRegistry) -> Self {
         let clock = ClockEntries::for_plan(plan);
         let collection = CollectionLinks::for_admitted_plan(plan);
-        let projected = plan.projected_order().is_some();
-        Self {
-            links,
-            clock,
-            wakes: clock.wake,
-            read: if projected {
-                CollectionPlan::decode
-            } else {
-                CollectionPlan::decode_flat
-            },
-            product_links: ProductLinks {
-                collection,
-                writer: projected.then_some(ProjectedOrigin::LINKS).flatten(),
-            },
+        let mut product = Self::flat(links, clock, clock.wake);
+        if plan.projected_order().is_some() {
+            product.select_projected(collection);
+        } else {
+            product.product_links.collection = collection;
         }
+        product
     }
 
     #[cfg(test)]
-    pub(crate) fn as_flat(mut self) -> Self {
-        self.read = CollectionPlan::decode_flat;
-        self.product_links = ProductLinks {
-            collection: CollectionLinks::FLAT,
-            writer: None,
-        };
-        self
+    pub(crate) fn as_flat(self) -> Self {
+        Self::flat(self.links, self.clock, self.wakes)
     }
 
     pub(crate) fn into_raw(self) -> *mut c_void {
@@ -237,34 +206,6 @@ impl Product {
     unsafe fn take(raw: *mut c_void) -> Self {
         *Box::from_raw(raw.cast())
     }
-}
-
-/// Refuse, before the lease, a product whose collection entries, clock entries or typed links
-/// differ from what the admitted plan needs, or whose wake entry differs from the archive's.
-#[cfg(test)]
-fn select_product(
-    selection: Result<exact_engine_origin::SelectedCollection, String>,
-    name: &str,
-    path: &std::path::Path,
-    product: Product,
-) -> Result<exact_engine_origin::SelectedCollection, StartRefused> {
-    let refused = |why| StartRefused {
-        name: name.into(),
-        path: path.into(),
-        why,
-    };
-    let selected = selection
-        .ok()
-        .filter(|selected| product.clock == ClockEntries::for_plan(selected.plan()))
-        .filter(|_| product.clock.wake == product.wakes)
-        .ok_or_else(|| refused(Why::product_links(name)))?;
-    product
-        .links
-        .check_origin_plan(selected.plan().plan(), || {
-            selected.plan().needs_account_classification()
-        })
-        .map_err(|reason| refused(Why::Engine(reason)))?;
-    Ok(selected)
 }
 
 /// Select requests with account classification, for a plan that needs it.
@@ -349,7 +290,9 @@ pub fn exact_apple_origin_start(
     )
 }
 
-#[allow(clippy::too_many_arguments, dead_code)]
+/// Refuse, before the lease, a product whose collection entries, clock entries or typed links
+/// differ from what the admitted plan needs, or whose wake entry differs from the archive's.
+#[allow(clippy::too_many_arguments)]
 fn start_with_registry(
     envelope: Vec<u8>,
     path: PathBuf,
@@ -394,10 +337,11 @@ fn start_with_registry(
         product_links,
         path,
         move || {
-            let native = NativeDirectory::new(partition, Default::default());
-            #[cfg(feature = "startup-probe")]
-            let native = probe::MeasuredDirectory(native, probe);
-            Directory(native)
+            directory::native(
+                partition,
+                #[cfg(feature = "startup-probe")]
+                probe,
+            )
         },
         descriptor,
         silent,

@@ -53,6 +53,12 @@ fn texels(side: u32) -> u32 {
     (side * side * 4 - 1) / 3 * 4
 }
 
+/// `len` bytes whose texels each hold their own index, so a texel written to
+/// the wrong place reads differently.
+fn pattern(len: u32) -> Vec<u8> {
+    (0..len / 4).flat_map(u32::to_le_bytes).collect()
+}
+
 /// Two models of one and three triangles, and with `textured` a picture of `side`
 /// on a side, with its mips, which they name in the normal slot.
 fn records_with(textured: bool, side: u32) -> (Vec<u8>, Vec<(u64, Vec<u8>)>) {
@@ -99,7 +105,7 @@ fn records_with(textured: bool, side: u32) -> (Vec<u8>, Vec<(u64, Vec<u8>)>) {
         records.push((digest(&bytes), bytes));
     }
     if textured {
-        let pixels = vec![255; texels(side) as usize];
+        let pixels = pattern(texels(side));
         let bytes = exact_game_asset::model_picture::write(side, false, &pixels).unwrap();
         entries.push(Entry {
             handle: 3,
@@ -365,6 +371,131 @@ fn seeded_picture_written_a_row_a_step_is_refused() {
     let refused = bounded(Some(ArrivalFault::RowAStep));
     if cfg!(debug_assertions) {
         assert!(refused.unwrap_err().contains("steps for a picture of 256"));
+    }
+}
+
+/// Count writes and reconstruct the mip chain from upload commands on arrival
+/// and again after a device rebuild.
+fn device(side: u32, bound: u32, layer: u32, fault: Option<ArrivalFault>) -> [(u32, Vec<u8>); 2] {
+    use exact_gpu_device::Command::{CreateMipTexture, WriteTexture, WriteTextureMip};
+    let (catalogue, records) = records_with(true, side);
+    let assets = ModelAssets::new(Shelf::default(), &catalogue).unwrap();
+    let mut solids = Solids::new();
+    solids.models(assets.clone());
+    let mut r = Renderer::new(Default::default(), 1, 1);
+    r.add(solids);
+    r.layer_bound(layer);
+    let mut arrival = assets.group("start", bound).unwrap();
+    if let Some(fault) = fault {
+        arrival.inject(fault);
+    }
+    loop {
+        let Some(digest) = arrival.wanted().next() else {
+            break;
+        };
+        let bytes = records.iter().find(|v| v.0 == digest).unwrap().1.clone();
+        arrival.record(digest, bytes).unwrap();
+    }
+    let levels: Vec<u32> = (0..side.trailing_zeros() + 1).map(|m| side >> m).collect();
+    let mut read = [(0, Vec::new()), (0, Vec::new())];
+    for (n, out) in read.iter_mut().enumerate() {
+        if n == 1 {
+            r.rebuild(2);
+        }
+        let mut chain: Vec<Vec<u8>> = levels
+            .iter()
+            .map(|s| vec![0; (s * s * 4) as usize])
+            .collect();
+        let mut pool = None;
+        let mut done = n == 1;
+        let mut writes = vec![0; levels.len()];
+        loop {
+            done = done || arrival.step(&mut r).unwrap();
+            assert!(arrival.written() <= bound);
+            let frame = r.upload();
+            let mut frame_bytes = 0;
+            writes.fill(0);
+            for c in &frame.commands {
+                let (texture, region, bytes, pitch, mip) = match c {
+                    CreateMipTexture(t, desc, _) if desc.size.width == side => {
+                        pool = Some(*t);
+                        continue;
+                    }
+                    WriteTexture(t, region, b, pitch, _) => (*t, region, b, *pitch, 0),
+                    WriteTextureMip(t, region, b, pitch, _, mip) => (*t, region, b, *pitch, *mip),
+                    _ => continue,
+                };
+                if Some(texture) != pool {
+                    continue;
+                }
+                out.0 += 1;
+                frame_bytes += bytes.length;
+                writes[mip as usize] += 1;
+                let s = levels[mip as usize];
+                for row in 0..region.height {
+                    let from = (bytes.offset + row * pitch) as usize;
+                    let at = (((region.y + row) * s + region.x) * 4) as usize;
+                    let len = (region.width * 4) as usize;
+                    chain[mip as usize][at..at + len]
+                        .copy_from_slice(&frame.bytes[from..from + len]);
+                }
+            }
+            assert!(frame_bytes <= layer);
+            // When the step fits in a frame, each mip needs at most a row
+            // tail, one rectangle of whole rows and the next row's start.
+            if n == 0 && bound <= layer {
+                assert!(
+                    writes.iter().all(|&count| count <= 3),
+                    "{side} at {bound} bytes per step wrote {writes:?} rectangles by mip"
+                );
+            }
+            if done && !r.writing() {
+                break;
+            }
+        }
+        out.1 = chain.concat();
+    }
+    read
+}
+
+/// A chain that fits takes one write per mip. Smaller steps and frames must
+/// preserve every texel, including when a step ends partway through a row.
+fn fits(fault: Option<ArrivalFault>) -> Result<(), String> {
+    for side in [256u32, 512, 1024] {
+        let mips = side.trailing_zeros() + 1;
+        let texels = pattern(texels(side));
+        for (bound, layer) in [
+            (8 << 20, 8 << 20),
+            (65_536, 65_536),
+            (10_000, 6_000),
+            (4_100, 1 << 20),
+            (4_095, 1 << 20),
+            (2_048, 1 << 20),
+        ] {
+            let [(writes, arrived), (_, rebuilt)] = device(side, bound, layer, fault);
+            if arrived != texels || rebuilt != texels {
+                return Err(format!("texels of {side} at {bound} and {layer}"));
+            }
+            if bound == 8 << 20 && writes != mips {
+                return Err(format!("{writes} writes of a picture of {side}"));
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn a_picture_that_fits_is_written_a_mip_a_write() {
+    fits(None).unwrap();
+}
+
+#[test]
+fn seeded_picture_written_a_row_a_write_is_refused() {
+    let refused = fits(Some(ArrivalFault::RowAStep));
+    if cfg!(debug_assertions) {
+        assert_eq!(refused.unwrap_err(), "511 writes of a picture of 256");
+    } else {
+        refused.unwrap();
     }
 }
 

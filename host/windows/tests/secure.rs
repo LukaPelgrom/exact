@@ -290,7 +290,7 @@ fn password_is_private_and_ordinary_input_returns() -> Result<()> {
         return read_from_client(&target);
     }
     let plan = contract::compile(include_str!("password.contract")).unwrap();
-    let mut host: Host = Host::boot(plan, "/", (), (), (480, 120)).unwrap();
+    let mut host: Host = Host::boot(plan, "/", (), Default::default(), (480, 120)).unwrap();
     let node = host.find("passphrase").unwrap();
     host.set_focus(Some(node));
     host.frame().unwrap();

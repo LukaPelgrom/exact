@@ -7,8 +7,10 @@ action, as in the [number field](number-field.md) recipe.
 Here Return adds a guest and leaves the field ready for another name. The **Done**
 button in the header dismisses the keyboard.
 
+**Targets** iOS, Android
+
 ```contract
-routes nav
+routes nav:
   home "/"
 
 type Guest = {
@@ -16,49 +18,59 @@ type Guest = {
   name: string,
 }
 
-component Guests
+component Guests:
   state draft = ""
   state adding = false
   state guests: Guest[] = []
-  action began
+  action began:
     adding = true
-  action ended
+  action ended:
     adding = false
-  action done
+  action done:
     blur()
-  action edit(v: string)
+  action edit(v: string):
     draft = v
-  action add
-    if draft.trim() != ""
+  action add:
+    if draft.trim() != "":
       guests = guests.concat([Guest(id=(guests.length + 1).toString(), name=draft.trim())])
       draft = ""
-  action startAdding
+  action startAdding:
     focus("draft")
-  view
-    main navigationKey=`${top(nav).id}` testId="app" width="100%" height="100%"
-      for e in stack(nav) key=e.id
-        column navigationKey=`${e.id}` navigationScroll="guests" position="absolute" inset=0
-          header display="flex" align-items="center" padding="8px 16px"
+  view:
+    main navigationKey=`${top(nav).id}` testId="app" width="100%" height="100%":
+      for e in stack(nav) key=e.id:
+        column navigationKey=`${e.id}` navigationScroll="guests" position="absolute" inset=0:
+          header display="flex" align-items="center" padding="8px 16px":
             text "Guests" role="heading" aria-level=1 flex=1
-            if adding
-              button press=done testId="done"
+            if adding:
+              button press=done testId="done":
                 text "Done"
-            else
-              button press=startAdding aria-label="Add Guest" testId="start-adding"
+            else:
+              button press=startAdding aria-label="Add Guest" testId="start-adding":
                 image "symbol:add"
-          list id="guests" listStyle="inset-grouped" flex=1 min-height=0
-            section
-              row
-                input id="draft" value=draft input=edit submit=add enterkeyhint="enter" focus=began blur=ended
-                  placeholder="Add a guest" aria-label="New guest" testId="draft" flex=1 min-width=0
-            section
-              for g in guests key=g.id
-                row
+          list id="guests" listStyle="inset-grouped" flex=1 min-height=0:
+            section:
+              row:
+                input id="draft"
+                  value=draft
+                  input=edit
+                  submit=add
+                  enterkeyhint="enter"
+                  focus=began
+                  blur=ended
+                  placeholder="Add a guest"
+                  aria-label="New guest"
+                  testId="draft"
+                  flex=1
+                  min-width=0
+            section:
+              for g in guests key=g.id:
+                row:
                   text g.name testId=`guest-${g.id}`
 ```
 
 ```contract-test
-test "The header shows Done while the guest field has focus"
+test "The header shows Done while the guest field has focus":
   tap "draft"
   expect focused "draft"
   expect tree has "done"

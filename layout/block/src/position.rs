@@ -4,33 +4,6 @@ use super::*;
 use crate::no_std_prelude::*;
 
 impl MeasuredBlockFrame {
-    pub(super) fn place_positioned(
-        &mut self,
-        ctx: &StepContext<'_>,
-        id: FragmentId,
-        offset: LayoutPoint,
-    ) {
-        let owner_vertical = ctx.tree.style(ctx.node).writing.mode.is_vertical();
-        if !owner_vertical {
-            self.place(ctx, id, offset);
-            return;
-        }
-        let placed = PlacedChild {
-            fragment: id,
-            offset,
-        };
-        self.children.extend([(ctx.arena, placed)]);
-        let has_oof = ctx.arena.with(id, |f| !f.out_of_flow.is_empty());
-        if has_oof {
-            let f = ctx.arena.get(id);
-            for oof in f.out_of_flow.iter() {
-                self.extras()
-                    .pending_oof
-                    .push_back(oof.forwarded(offset, &f, ctx.tree));
-            }
-        }
-    }
-
     pub(super) fn position_step(&mut self, ctx: &StepContext<'_>) -> FrameStep {
         if !PositionedBox::waiting(&self.extras().position) {
             let Some(e) = self.extras().pending_oof.pop_front() else {
@@ -50,12 +23,20 @@ impl MeasuredBlockFrame {
                 self.extras().exported.push(e);
                 return FrameStep::Continue;
             }
-            let (cb, cl) = PositionedBox::containing_block(
+            let (mut cb, cl) = PositionedBox::containing_block(
                 e,
                 style,
                 style.padding_edge_inset(),
                 self.border_box_size(style.writing),
             );
+            // The viewport scrolls, except under a fixed box.
+            if ctx.tree.parent(ctx.node).is_none()
+                && e.containing_block.is_none()
+                && child.position != Position::Fixed
+            {
+                cb.scrolls
+                    .get_or_insert(style.writing.reversed_physical_axes());
+            }
             #[cfg(debug_assertions)]
             let e = self.seeded_static_entry(e, cb);
             match PositionedBox::new_with_clearance(
@@ -79,7 +60,7 @@ impl MeasuredBlockFrame {
         match self.extras().position.as_mut().unwrap().step(ctx) {
             PositionedStep::Ask(question) => FrameStep::Ask(question),
             PositionedStep::Place(id, offset) => {
-                self.place_positioned(ctx, id, offset);
+                self.place(ctx, id, offset);
                 FrameStep::Continue
             }
         }
@@ -121,11 +102,12 @@ impl MeasuredBlockFrame {
         let collapsing = !self.separate && !self.has_content && self.metrics.empty();
         let end = if collapsing {
             join(self.leading, self.pending)
+        } else if self.margin_probe() {
+            self.leading
         } else if !self.separate
             && !self.cleared_end_margin
             && self.metrics.can_collapse_end()
-            && (self.metrics.min[1] == self.metrics.edges[1]
-                || self.cursor.saturate_to_unit() >= self.metrics.min[1])
+            && self.metrics.ends_at(self.height, self.cursor)
         {
             self.pending
         } else {
@@ -155,14 +137,7 @@ impl MeasuredBlockFrame {
                 content.finish(style, size, reverse)
             });
             if scroll.is_none() {
-                self.include_overflow(
-                    LayoutRect {
-                        width: size.width,
-                        height: size.height,
-                        ..Default::default()
-                    },
-                    LayoutPoint::default(),
-                );
+                self.include_overflow(border_box(size), LayoutPoint::default());
             }
             let overflow = scroll
                 .as_deref()
@@ -186,7 +161,10 @@ impl MeasuredBlockFrame {
             baselines: self.baselines,
             overflow,
             scroll,
-            bfc_block_offset: Some(self.space.bfc_offset.map_or(self.resolved_leading, |p| p.y)),
+            bfc_block_offset: Some(match (self.space.bfc_offset, &self.kind) {
+                (Some(at), QuestionTag::Layout) => at.y,
+                _ => self.resolved_leading,
+            }),
             self_collapsing: collapsing,
             end_margin_strut: end,
             exclusions_out: out,

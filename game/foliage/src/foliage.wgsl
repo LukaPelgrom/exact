@@ -40,11 +40,14 @@ fn fol_cross4(a: vec4f, b: vec4f, c: vec4f) -> vec4f {
     );
 }
 
-fn fol_eye() -> vec3f {
+// The camera, from the pass's matrix: the point clip x, y and w all vanish at,
+// as `lit_eye` finds it. Its w is zero for an orthographic lens, and its xyz
+// then points at the camera.
+fn fol_toward_eye(world: vec3f) -> vec3f {
     let m = transpose(exact_globals.view_proj);
-    let p = fol_cross4(m[0], m[1], m[2]);
-    let q = select(p, -p, dot(m[3], p) < 0.0);
-    return q.xyz / max(abs(q.w), 1e-6) * select(1.0, -1.0, q.w < 0.0);
+    let p = fol_cross4(m[0], m[1], m[3]);
+    let e = select(p, -p, dot(m[2], p) < 0.0);
+    return normalize(e.xyz - world * e.w);
 }
 
 struct BladeGeom {
@@ -278,8 +281,7 @@ fn fol_shade(in: FoliageOut, front: bool, shadow_sunlit: f32) -> vec4f {
 
     let raw_n = normalize(in.normal);
     let n = select(-raw_n, raw_n, front);
-    let eye = fol_eye();
-    let v = normalize(eye - in.world);
+    let v = fol_toward_eye(in.world);
 
     let tick_hz = max(cs2.z, 1.0);
     let time_s = (f32(exact_globals.time.x) + f32(exact_globals.time.z) / 256.0) / tick_hz;

@@ -52,7 +52,11 @@ fn step_site(units: &Units, step: &str, package: Option<&str>) -> Option<(String
         };
         package.targets.iter().collect()
     };
-    let targets: Vec<_> = targets.into_iter().filter(|t| t.test).collect();
+    // Cargo runs a target with `test = false` when `--test` names it.
+    let targets: Vec<_> = targets
+        .into_iter()
+        .filter(|t| t.test || test.is_some_and(|name| t.name == name && t.kind == ["test"]))
+        .collect();
     let is_lib = |t: &&&units::Target| t.kind.iter().any(|k| k.ends_with("lib"));
     let target = if lib {
         targets.iter().find(is_lib)

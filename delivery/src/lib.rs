@@ -448,6 +448,7 @@ pub fn verify_head(
 }
 
 fn check_envelope(manifest: &BundleManifest, envelope: &BinaryEnvelope) -> Result<()> {
+    let mac = envelope.linked_capabilities.get(MAC_HOST);
     if manifest.target != envelope.target {
         return Err(Error::Envelope(format!(
             "manifest target {:?}",
@@ -472,7 +473,8 @@ fn check_envelope(manifest: &BundleManifest, envelope: &BinaryEnvelope) -> Resul
     if let Some(cap) = manifest
         .linked_capabilities
         .difference(&envelope.linked_capabilities)
-        .next()
+        .find(|cap| mac.is_none() || !cap.starts_with(MAC_PLAN))
+        .or(mac.filter(|host| !manifest.linked_capabilities.contains(*host)))
     {
         return Err(Error::Envelope(format!("capability {cap}")));
     }
@@ -576,3 +578,7 @@ fn validated_blobs(assets: &BTreeMap<String, Blob>) -> Result<Vec<&Blob>> {
     paths?;
     Ok(seen)
 }
+
+/// Mac host features a build linked. Its updates carry the list; the signer checks the plan entry.
+pub const MAC_HOST: &str = "host.macos.v1";
+pub const MAC_PLAN: &str = "host.macos.v1.plan:";

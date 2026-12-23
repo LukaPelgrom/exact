@@ -34,8 +34,9 @@ pub(crate) fn unhex(s: &str) -> Result<Vec<u8>, Error> {
     if !s.len().is_multiple_of(2) {
         return Err(refusal::half_byte());
     }
-    s.as_bytes()
-        .chunks_exact(2)
+    let (pairs, _) = s.as_bytes().as_chunks::<2>();
+    pairs
+        .iter()
         .map(|p| {
             let s = std::str::from_utf8(p).map_err(utf8)?;
             u8::from_str_radix(s, 16).map_err(|e| refusal::text_cause(cause::int(e)))

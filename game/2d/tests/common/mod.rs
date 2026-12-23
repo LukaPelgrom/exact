@@ -191,7 +191,9 @@ pub mod gpu {
             .insert(present, Command::ReadTexture { texture, into: 1 });
         let bytes = submit(device, &frame)?.ok_or("the frame read nothing back")?;
         Ok(bytes
-            .chunks_exact(4)
+            .as_chunks::<4>()
+            .0
+            .iter()
             .map(|p| [p[0], p[1], p[2], p[3]])
             .collect())
     }

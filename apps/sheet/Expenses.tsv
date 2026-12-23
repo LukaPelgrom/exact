@@ -1,0 +1,6 @@
+Expense	Cost	Detail	Group	Entries	Total
+Travel	24	Train	Travel	=COUNTIF($A$2:$A$6,D2)	=SUMIF($A$2:$A$6,D2,$B$2:$B$6)
+Food	8.5	Lunch	Food	=COUNTIF($A$2:$A$6,D3)	=SUMIF($A$2:$A$6,D3,$B$2:$B$6)
+Supplies	6	Pens	Supplies	=COUNTIF($A$2:$A$6,D4)	=SUMIF($A$2:$A$6,D4,$B$2:$B$6)
+Food	3	Tea	Total	=SUM(E2:E4)	=SUM(F2:F4)
+travel	-4	Refund	All rows	=COUNT(B2:B6)	=SUM(B2:B6)

@@ -1,5 +1,6 @@
 //! CoreEngine-backed companion image/vector scene publisher for Apple image archives.
 use exact_apple_session::CoreEngine;
+use exact_apple_session::{let_or_return, return_if};
 use exact_engine_api::*;
 use exact_image_api::ImageSize;
 use exact_scene as scene;
@@ -84,9 +85,7 @@ impl CoreImageScene {
     }
 
     pub fn project_live(&self, engine: &CoreEngine) -> Result<Option<scene::Tables>, String> {
-        let Some(core_tables) = engine.project_tables()? else {
-            return Ok(None);
-        };
+        let_or_return!(Some(core_tables) = engine.project_tables()? => Ok(None));
         let (images, vectors) = engine.image_and_vector_rows()?;
         let tables = exact_core_scene::project_image_tables!(core_tables, scene);
         Ok(Some(with_image_rows(tables, images, &vectors, true)))
@@ -115,9 +114,7 @@ impl CoreImageScene {
         accessible: bool,
         paired: bool,
     ) -> Result<Option<scene::Revision>, String> {
-        if self.producer.taken {
-            return Ok(None);
-        }
+        return_if!(self.producer.taken => Ok(None));
         let (delta, image_edits) = engine.take_image_update()?;
         let inner = delta.as_ref().map(|rev| {
             let h = rev.header;
@@ -187,9 +184,7 @@ impl CoreImageScene {
     ) -> Result<Option<scene::Revision>, String> {
         use exact_core_scene::{Header, Table};
         let producer = &mut self.producer.inner;
-        let Some(held) = producer.acknowledged_tables() else {
-            return Ok(None);
-        };
+        let_or_return!(Some(held) = producer.acknowledged_tables() => Ok(None));
         if delta.header.whole != 0
             || delta.header.tables != Header::table_bit(Table::Node as u32)
             || !delta.removals.is_empty()
@@ -200,12 +195,8 @@ impl CoreImageScene {
         }
         let mut edits = Vec::with_capacity(delta.nodes.len());
         for row in &delta.nodes {
-            let Some((index, core)) = engine.companion_item(row.node) else {
-                return Ok(None);
-            };
-            let Some(old) = held.items.get(index) else {
-                return Ok(None);
-            };
+            let_or_return!(Some((index, core)) = engine.companion_item(row.node) => Ok(None));
+            let_or_return!(Some(old) = held.items.get(index) => Ok(None));
             if old.node.key() != row.key()
                 || core.node.key() != row.key()
                 || old.children != core.children
@@ -213,9 +204,7 @@ impl CoreImageScene {
                 return Ok(None);
             }
             let item = exact_core_scene::project_image_tables!(@item core.clone(), scene);
-            if old.node.kind != item.node.kind {
-                return Ok(None);
-            }
+            return_if!(old.node.kind != item.node.kind => Ok(None));
             if old.node != item.node {
                 edits.push((index, item));
             }
@@ -237,16 +226,13 @@ impl CoreImageScene {
     }
 
     fn check_flight(&self, a: Acknowledgement) -> Result<(), Verdict> {
-        if a.session != self.session() {
-            return Err(Verdict::WrongSession);
-        }
+        return_if!(a.session != self.session() => Err(Verdict::WrongSession));
         let h = self.producer.snapshot().header;
         let generation = self
             .inner_flight
             .map_or(h.generation, |inner| inner.generation);
-        if !self.producer.taken || a.revision != h.revision || a.generation != generation {
-            return Err(Verdict::OutOfOrder);
-        }
+        let current = self.producer.taken && a.revision == h.revision && a.generation == generation;
+        return_if!(!current => Err(Verdict::OutOfOrder));
         Ok(())
     }
 
@@ -302,9 +288,7 @@ impl CoreImageScene {
         }
         if let Some(inner) = self.inner_flight {
             let v = engine.refuse(inner);
-            if v != Verdict::Accepted {
-                return v;
-            }
+            return_if!(v != Verdict::Accepted => v);
             self.inner_flight = None;
         }
         self.producer.inner.refused();
@@ -317,13 +301,9 @@ impl CoreImageScene {
         engine: &mut CoreEngine,
         sizes: &[ImageSize],
     ) -> Verdict {
-        if sizes.is_empty() {
-            return Verdict::Idle;
-        }
+        return_if!(sizes.is_empty() => Verdict::Idle);
         let header = self.producer.snapshot().header;
-        if sizes.iter().any(|s| s.session != header.session) {
-            return Verdict::WrongSession;
-        }
+        return_if!(sizes.iter().any(|s| s.session != header.session) => Verdict::WrongSession);
         let verdict =
             engine.image_sizes_for_scene(header.session, header.revision, header.generation, sizes);
         if verdict == Verdict::Accepted {
@@ -347,9 +327,7 @@ impl CoreImageScene {
         event: Event,
         #[cfg(exact_native)] secure: bool,
     ) -> Verdict {
-        if shown.construction.session != self.session() {
-            return Verdict::WrongSession;
-        }
+        return_if!(shown.construction.session != self.session() => Verdict::WrongSession);
         let held = scene::Target::new(target.revision, target.node, target.generation);
         let live_ok = self.producer.snapshot().resolve(&held).is_ok()
             && engine.node_generation(target.node) == Some(target.generation);
@@ -362,26 +340,17 @@ impl CoreImageScene {
         #[cfg(not(exact_native))]
         let use_shown = matches!(event, Event::Observed { .. });
         if !use_shown {
-            if engine.posted_len() != 0 {
-                return Verdict::OutOfOrder;
-            }
-            if !live_ok {
-                return Verdict::Dropped;
-            }
-            let posted = engine.post(event);
-            if posted != Verdict::Queued {
-                return posted;
-            }
-            return engine.run();
+            return engine.dispatch_published_shown(shown, target, event, |_, _| live_ok);
         }
-        let Some(inner_rev) = self.inner_revision(target.revision) else {
-            return Verdict::Dropped;
-        };
+        let_or_return!(Some(inner_rev) = self.inner_revision(target.revision) => Verdict::Dropped);
         #[cfg(exact_native)]
         let mut event = event;
         #[cfg(exact_native)]
-        if let Event::Native { target, .. } | Event::Submit { target } = &mut event {
-            target.revision = inner_rev;
+        if let Event::Native { target: input, .. } | Event::Submit { target: input } = &mut event {
+            if *input != target {
+                return Verdict::Dropped;
+            }
+            input.revision = inner_rev;
         }
         #[cfg(exact_native)]
         let input: ShownInput = match event {
@@ -397,9 +366,7 @@ impl CoreImageScene {
         #[cfg(not(exact_native))]
         let input = ShownInput::from(event);
         let posted = engine.post_shown(shown, inner_rev, target.generation, input);
-        if posted != Verdict::Queued {
-            return posted;
-        }
+        return_if!(posted != Verdict::Queued => posted);
         engine.run()
     }
 
@@ -423,12 +390,8 @@ impl CoreImageScene {
         {
             return Ok(false);
         }
-        if ALLOW_OLD {
-            return Ok(true);
-        }
-        if !engine.image_scroll_visible(t.node, t.generation) {
-            return Ok(false);
-        }
+        return_if!(ALLOW_OLD => Ok(true));
+        return_if!(!engine.image_scroll_visible(t.node, t.generation) => Ok(false));
         // Image and core revisions can advance independently. Match the displayed
         // image frame to the core rows that produced it, including during a take.
         if engine.current_image_frame().is_some_and(|core| {
@@ -438,9 +401,7 @@ impl CoreImageScene {
         }) {
             return Ok(true);
         }
-        let Some(core_tables) = engine.project_tables()? else {
-            return Ok(false);
-        };
+        let_or_return!(Some(core_tables) = engine.project_tables()? => Ok(false));
         // Earlier actions in this flush can change an unrelated label. Check
         // the scroller and its rows in preorder without rebuilding image tables.
         let mut items = core_tables
@@ -449,12 +410,8 @@ impl CoreImageScene {
             .skip_while(|item| item.node.node != t.node);
         let mut remaining = 1;
         while remaining != 0 {
-            let Some(item) = items.next() else {
-                return Ok(false);
-            };
-            let Some(presented) = shown.item(item.node.node) else {
-                return Ok(false);
-            };
+            let_or_return!(Some(item) = items.next() => Ok(false));
+            let_or_return!(Some(presented) = shown.item(item.node.node) => Ok(false));
             if item.node.generation != presented.node.generation
                 || item.children != presented.children
                 || item.node.width != presented.node.width

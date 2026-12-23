@@ -1,4 +1,64 @@
 #if SCROLL
+  final class SearchEditor: UISearchTextField {
+    var editingNow = true
+    var marked: UITextRange?
+    override var markedTextRange: UITextRange? { marked }
+    var attempts = 0
+    override var isFirstResponder: Bool { editingNow }
+    override func becomeFirstResponder() -> Bool {
+      attempts += 1
+      editingNow = true
+      return true
+    }
+    var dismissed = false
+    override func endEditing(_ force: Bool) -> Bool {
+      dismissed = true
+      return true
+    }
+  }
+  final class EditorContainer: UIView {
+    override var isFirstResponder: Bool { subviews.first?.isFirstResponder == true }
+  }
+  final class CommandField: UITextField, TextInputView {
+    weak var textInputHost: SessionView?
+    var mockEditing = false
+    override var isFirstResponder: Bool { mockEditing }
+    override func endEditing(_ force: Bool) -> Bool {
+      textInputHost?.calls.append(force ? "forced" : "editor blur")
+      return true
+    }
+    var textInputIsEnabled: Bool { isEnabled }
+    override var canBecomeFirstResponder: Bool { true }
+    override func becomeFirstResponder() -> Bool {
+      textInputHost?.calls.append("focus")
+      return true
+    }
+  }
+
+  extension SessionView {
+    struct Insets {
+      struct Contribution {
+        var keyboard = true
+        var credit = UIEdgeInsets.zero
+      }
+      var applied: [UInt32: Contribution] = [:]
+    }
+  }
+
+  class ViewportScroll: UIScrollView {
+    var animatedReveal = CGRect.null
+  }
+
+  private final class GuideSheet: UIView {
+    var reports: [CGRect] = []
+  }
+
+  @MainActor func keyboardGuideMoved(_ screen: ScreenController) {
+    for case let sheet as GuideSheet in screen.viewIfLoaded?.subviews ?? [] {
+      if let (_, frame) = KeyboardHost.keyboardGuide(in: sheet) { sheet.reports.append(frame) }
+    }
+  }
+
   extension KeyboardResizeMain {
     static func checkGuides(_ root: FakeRootView, openRect: CGRect) {
       let sheet = UIView(frame: CGRect(x: 20, y: 120, width: 280, height: 410))
@@ -12,6 +72,13 @@
       check(
         docked?.0 == 2 && docked?.1 == openRect.offsetBy(dx: -20, dy: -120),
         "a nested guide retains the portion below the sheet")
+      let pane = UIView(frame: CGRect(x: 40, y: 0, width: 210, height: 410))
+      let embedded = UIView(frame: pane.bounds)
+      sheet.addSubview(pane)
+      pane.addSubview(embedded)
+      check(
+        openKeyboardMinY(in: pane) == 388 && FoldHost.sampleKeyboardHeight(of: embedded) == 22,
+        "embedded session lost the local docked overlap")
       let prior = root.fakeKeyboard.overrideFrame
       let floated = CGRect(x: 40, y: 310, width: 290, height: 220)
       root.fakeKeyboard.overrideFrame = floated
@@ -19,6 +86,10 @@
       check(
         KeyboardHost.keyboardGuide(in: sheet)?.0 == 3 && openKeyboardMinY(in: root) == nil,
         "a settled floating guide inherited the old docked height")
+      check(
+        openKeyboardMinY(in: pane) == nil && FoldHost.sampleKeyboardHeight(of: embedded) == 0
+          && KeyboardHost.keyboardGuide(in: pane)?.1 == floated.offsetBy(dx: -60, dy: -120),
+        "floating keyboard spanning a child reserved its bottom edge")
       postKeyboard(UIResponder.keyboardWillChangeFrameNotification, screenRect: floated)
       postKeyboard(UIResponder.keyboardWillHideNotification, screenRect: floated)
       postKeyboard(UIResponder.keyboardDidChangeFrameNotification, screenRect: floated)
@@ -55,6 +126,119 @@
       check(KeyboardHost.keyboardGuide(in: sheet) == nil, "detached guide must be absent")
     }
 
+    static func checkGuideReports(_ root: FakeRootView) {
+      let sheet = GuideSheet(frame: CGRect(x: 20, y: 120, width: 280, height: 410))
+      root.addSubview(sheet)
+      defer { sheet.removeFromSuperview() }
+      let floated = CGRect(x: 40, y: 310, width: 290, height: 220)
+      let line = CGRect(x: 0, y: root.bounds.maxY, width: root.bounds.width, height: 0)
+      postKeyboard(UIResponder.keyboardWillChangeFrameNotification, screenRect: line)
+      // The reported line stays put through a drag and a return to rest.
+      sheet.reports.removeAll()
+      root.fakeKeyboard.overrideFrame = floated
+      postKeyboard(UIResponder.keyboardDidChangeFrameNotification, screenRect: line)
+      let local = floated.offsetBy(dx: -20, dy: -120)
+      check(sheet.reports == [local], "the sheet missed the floating guide")
+      let rest = CGRect(
+        x: 0, y: root.safeAreaLayoutGuide.layoutFrame.maxY,
+        width: root.bounds.width, height: root.safeAreaInsets.bottom)
+      root.fakeKeyboard.overrideFrame = rest
+      for _ in 0..<2 {
+        postKeyboard(UIResponder.keyboardDidChangeFrameNotification, screenRect: line)
+      }
+      check(sheet.reports == [local, .zero], "the sheet kept a withdrawn floating guide")
+      root.fakeKeyboard.overrideFrame = floated
+      postKeyboard(UIResponder.keyboardDidChangeFrameNotification, screenRect: line)
+      postKeyboard(UIResponder.keyboardWillHideNotification, screenRect: floated)
+      check(
+        sheet.reports == [local, .zero, local] && KeyboardHost.keyboardGuide(in: sheet)?.1 == local,
+        "a pinch dismissed the last live guide before the frame caught up")
+      root.fakeKeyboard.overrideFrame = rest
+      postKeyboard(UIResponder.keyboardWillHideNotification, screenRect: floated)
+      check(
+        sheet.reports == [local, .zero, local, .zero], "a real dismissal kept a floating guide")
+    }
+
+    static func checkBackSwipe(_ root: FakeRootView, _ body: SessionView, _ shown: CGRect) {
+      let sheet = GuideSheet(frame: CGRect(x: 12, y: 70, width: 300, height: 500))
+      root.addSubview(sheet)
+      let outgoing = KeyboardField()
+      let returning = KeyboardField()
+      body.addSubview(outgoing)
+      body.addSubview(returning)
+      let prior = root.fakeKeyboard.overrideFrame
+      defer {
+        root.fakeKeyboard.overrideFrame = prior
+        sheet.removeFromSuperview()
+        outgoing.removeFromSuperview()
+        returning.removeFromSuperview()
+        postKeyboard(UIResponder.keyboardWillHideNotification, screenRect: nil)
+      }
+      let top = shown.minY + 42
+      let side = CGRect(
+        x: root.bounds.maxX, y: top, width: shown.width, height: root.bounds.maxY - top)
+      func sample(_ y: CGFloat, _ phase: String) {
+        root.layoutIfNeeded()
+        check(
+          body.lastResize.maxY == y,
+          "\(phase): content ends at \(body.lastResize.maxY), expected \(y)")
+        check(openKeyboardMinY(in: root) == y, "\(phase): viewport lost the guide")
+        check(
+          FoldHost.sampleKeyboardHeight(of: body) == Float(root.bounds.maxY - y),
+          "\(phase): fold host disagreed with the viewport")
+        let local = KeyboardHost.keyboardGuide(in: body)
+        check(
+          local?.0 == 2
+            && local?.1 == CGRect(x: 0, y: y, width: shown.width, height: root.bounds.maxY - y),
+          "\(phase): controller read a different docked rectangle")
+      }
+      outgoing.mockEditing = true
+      root.fakeKeyboard.overrideFrame = shown
+      postKeyboard(UIResponder.keyboardWillChangeFrameNotification, screenRect: shown)
+      sample(shown.minY, "outgoing editor")
+      outgoing.mockEditing = false
+      returning.mockEditing = true
+      root.fakeKeyboard.overrideFrame = side
+      postKeyboard(UIResponder.keyboardWillChangeFrameNotification, screenRect: shown)
+      sample(top, "back swipe handoff")
+      check(sheet.reports.last?.minY == top - 70, "handoff missed the local guide change")
+      let reports = sheet.reports.count
+      let layouts = body.resizeCount
+      postKeyboard(UIResponder.keyboardWillChangeFrameNotification, screenRect: shown)
+      check(
+        sheet.reports.count == reports && body.resizeCount == layouts,
+        "repeating the handoff caused work")
+      returning.mockEditing = false
+      outgoing.mockEditing = true
+      root.fakeKeyboard.overrideFrame = shown
+      postKeyboard(UIResponder.keyboardWillChangeFrameNotification, screenRect: shown)
+      sample(shown.minY, "cancelled back swipe")
+      outgoing.mockEditing = false
+      returning.mockEditing = true
+      root.fakeKeyboard.overrideFrame = side.offsetBy(dx: -2 * shown.width, dy: 0)
+      postKeyboard(UIResponder.keyboardWillChangeFrameNotification, screenRect: shown)
+      sample(top, "completed back swipe")
+      for end in [shown.offsetBy(dx: shown.width, dy: 0), shown.offsetBy(dx: 0, dy: shown.height)] {
+        postKeyboard(UIResponder.keyboardWillChangeFrameNotification, screenRect: end)
+        check(
+          openKeyboardMinY(in: root) == nil && KeyboardHost.keyboardGuide(in: body)?.0 == 1,
+          "departing notification reused an active editor")
+      }
+      postKeyboard(UIResponder.keyboardWillChangeFrameNotification, screenRect: shown)
+      returning.mockEditing = false
+      let foreign = KeyboardField()
+      root.addSubview(foreign)
+      foreign.mockEditing = true
+      check(openKeyboardMinY(in: root) == nil, "a foreign editor claimed the sideways guide")
+      foreign.removeFromSuperview()
+      postKeyboard(UIResponder.keyboardWillChangeFrameNotification, screenRect: shown)
+      root.layoutIfNeeded()
+      check(
+        openKeyboardMinY(in: root) == nil && body.lastResize == root.bounds,
+        "a departing guide beside the window held space after resignation")
+      check(KeyboardHost.keyboardGuide(in: body)?.0 == 1, "departing guide appeared to float")
+    }
+
     static func checkCarets(_ root: FakeRootView, openRect: CGRect) {
       // A tall editor can straddle both edges. UIKit owns the insertion point.
       let noteController = ScreenController()
@@ -68,12 +252,13 @@
       panel.addSubview(body)
       noteController.sessions = [body]
       checkGuides(panel, openRect: openRect)
+      checkBackSwipe(panel, body, openRect)
       final class ActiveNote: UITextView {
         var selecting = false
         override var isTracking: Bool { selecting || super.isTracking }
         override var isFirstResponder: Bool { true }
       }
-      final class NoteList: UIScrollView {
+      final class NoteList: ViewportScroll {
         var simulatedDrag = false
         var simulatedDeceleration = false
         override var isDecelerating: Bool { simulatedDeceleration }
@@ -98,15 +283,25 @@
       postKeyboard(UIResponder.keyboardWillChangeFrameNotification, screenRect: openRect)
       postKeyboard(UIResponder.keyboardDidChangeFrameNotification, screenRect: openRect)
       // The native keyboard can settle before the port receives its inset.
+      func changeInset(_ scroll: UIScrollView, from prior: CGFloat?, to bottom: CGFloat) {
+        let reveal = KeyboardHost.prepareCaretReveal(
+          in: scroll, owner: body, previous: prior, clearance: bottom)
+        scroll.contentInset.bottom = bottom
+        reveal?()
+      }
+      let firstReveal = KeyboardHost.prepareCaretReveal(
+        in: list, owner: body, previous: nil, clearance: 336)
       list.contentInset = UIEdgeInsets(top: 78, left: 0, bottom: 336, right: 0)
       check(!caretVisible(), "the new inset must cover the caret")
-      KeyboardHost.revealCaret(in: list, owner: body, previous: nil, clearance: 336)
+      firstReveal?()
       check(caretVisible(), "docked keyboard left the insertion point covered")
       let visible = list.bounds.inset(by: list.adjustedContentInset)
       check(visible.contains(note.frame), "a short editor must fit above the keyboard")
-      list.contentOffset = .zero
-      list.contentInset.bottom = 662
-      KeyboardHost.revealCaret(in: list, owner: body, previous: 336, clearance: 662)
+      check(
+        KeyboardHost.prepareCaretReveal(in: list, owner: body, previous: 336, clearance: 336)
+          == nil,
+        "unchanged keyboard reclaimed a manual scroll")
+      changeInset(list, from: 336, to: 662)
       let clip = list.bounds.inset(by: list.adjustedContentInset)
       check(
         caretVisible() && note.frame.intersection(clip).height == clip.height,
@@ -153,17 +348,19 @@
       page.simulatedDrag = true
       KeyboardHost.revealInsertionPoint(note, in: body)
       check(unchanged(), "the docked editor moved during its parent's drag")
-      KeyboardHost.revealCaret(in: list, owner: body, previous: 336, clearance: 662)
+      changeInset(list, from: 336, to: 662)
       check(unchanged(), "a keyboard resize interrupted the parent's drag")
       page.simulatedDrag = false
       body.scrollInsets.applied[8] = nil
       list.simulatedDeceleration = true
       KeyboardHost.revealInsertionPoint(note, in: body)
       check(unchanged(), "a selection moved the page during inner deceleration")
-      KeyboardHost.revealCaret(in: page, owner: body, previous: nil, clearance: 662)
+      page.contentInset.bottom = 0
+      changeInset(page, from: nil, to: 662)
       check(unchanged(), "a keyboard resize interrupted inner deceleration")
       list.simulatedDeceleration = false
-      KeyboardHost.revealCaret(in: page, owner: body, previous: nil, clearance: 662)
+      page.contentInset.bottom = 0
+      changeInset(page, from: nil, to: 662)
       check(page.contentOffset != offset, "the outer list failed to resume")
       page.contentOffset = offset
       body.scrollInsets.applied[8] = .init()
@@ -195,8 +392,13 @@
       panel.layoutIfNeeded()
       postKeyboard(UIResponder.keyboardWillChangeFrameNotification, screenRect: openRect)
       postKeyboard(UIResponder.keyboardDidChangeFrameNotification, screenRect: openRect)
-      KeyboardHost.revealCaret(in: list, owner: body, previous: 662, clearance: 662)
+      changeInset(list, from: 662, to: 662)
       check(list.contentOffset == .zero, "unchanged keyboard reclaimed a manual scroll")
+      // Changing the keyboard height alone must not undo a manual scroll.
+      changeInset(list, from: 662, to: 612)
+      check(list.contentOffset == .zero, "a shorter keyboard reclaimed a manual scroll")
+      changeInset(list, from: 612, to: 662)
+      check(list.contentOffset == .zero, "a taller keyboard reclaimed a manual scroll")
       // Document padding can pay part of the obstruction. The adjusted
       // inset then describes more travel than the keyboard leaves visible.
       list.contentInset.bottom -= 40
@@ -209,6 +411,99 @@
         list.bounds.inset(by: list.adjustedContentInset).maxY - 40 >= last.maxY,
         "credited padding left the caret under the keyboard")
       check(list.contentInset.bottom == 622, "revealing the caret rewrote the signed range")
+      // Growing a header shrinks the list from above. The keyboard stays
+      // put and the bottom inset remains the same.
+      body.scrollInsets.applied[8]?.credit.bottom = 0
+      list.contentInset.bottom = 336
+      list.contentOffset.y = last.maxY - openRect.minY + 12
+      check(caretVisible(), "the caret must start above the fixed keyboard")
+      let selection = note.selectedRange
+      let insetResize = followVisibleCaret(in: body, framing: [8])
+      list.frame = list.frame.inset(by: UIEdgeInsets(top: 140, left: 0, bottom: 0, right: 0))
+      check(!caretVisible(), "the growing header must cover the caret")
+      insetResize?()
+      check(caretVisible(), "a shorter inset list left the caret covered")
+      check(
+        list.contentInset.bottom == 336 && note.selectedRange == selection,
+        "revealing the resized editor changed its inset or selection")
+      if #available(iOS 17.4, *) {
+        let frame = list.frame
+        let size = list.contentSize
+        let editor = note.frame
+        for (matches, y) in [(false, 356), (true, 356), (false, 150), (true, 150)] {
+          list.frame.size = CGSize(width: 653, height: 556)
+          list.contentSize = CGSize(width: 653, height: 943)
+          list.contentInset = UIEdgeInsets(top: 0, left: 0, bottom: 230, right: 0)
+          list.contentOffset.y = 483
+          note.frame = CGRect(x: 36, y: 858, width: 180, height: 40)
+          list.animatedReveal = note.frame.offsetBy(dx: matches ? 0 : 32, dy: 0)
+          list.scrollRectToVisible(list.animatedReveal, animated: true)
+          check(list.isScrollAnimating, "the field reveal must start before reflow")
+          let reflow = followVisibleCaret(in: body, framing: [8])
+          list.frame.size = CGSize(width: 280, height: 564)
+          list.contentSize = CGSize(width: 280, height: 690)
+          note.frame = CGRect(x: 40, y: 604, width: 180, height: 40)
+          list.bounds.origin.y = CGFloat(y)
+          reflow?()
+          check(
+            list.contentOffset.y == (matches ? 310 : CGFloat(y)),
+            "reflow lost the animated field target")
+          list.stopScrollingAndZooming()
+        }
+        for (gap, enabled) in [(0.0, true), (12.0, true), (0.0, false)] {
+          list.isScrollEnabled = enabled
+          list.frame.size = CGSize(width: 653, height: 556)
+          list.contentSize = CGSize(width: 653, height: 943)
+          note.frame = CGRect(x: 36, y: 858, width: 180, height: 40)
+          list.contentOffset.y = 572 + gap
+          let reflow = followVisibleCaret(in: body, framing: [8])
+          list.frame.size = CGSize(width: 280, height: 564)
+          list.contentSize = CGSize(width: 280, height: 690)
+          note.frame = CGRect(x: 40, y: 604, width: 180, height: 40)
+          list.bounds.origin.y = 356
+          reflow?()
+          check(
+            list.contentOffset.y == (gap == 0 && enabled ? 310 : 356),
+            "a docked field lost its lower edge")
+        }
+        list.isScrollEnabled = true
+        // Closing the display wraps text above a visible editor. The port grows taller.
+        list.frame.size = CGSize(width: 951, height: 669)
+        list.contentSize = CGSize(width: 951, height: 720)
+        list.contentInset = UIEdgeInsets(top: 82, left: 0, bottom: 264, right: 0)
+        list.contentOffset.y = 315
+        note.frame = CGRect(x: 16, y: 664, width: 300, height: 40)
+        note.selectedRange = NSRange(location: 0, length: 0)
+        note.layoutIfNeeded()
+        note.contentOffset = .zero
+        check(caretVisible(), "the editor must start above the inner keyboard")
+        let narrow = followVisibleCaret(in: body, framing: [8])
+        list.frame.size = CGSize(width: 466, height: 678)
+        list.contentSize = CGSize(width: 466, height: 830)
+        list.contentInset.bottom = 304
+        note.frame.origin.y += 110
+        check(!caretVisible(), "the cover must wrap the rows above the editor")
+        narrow?()
+        check(caretVisible(), "a narrower list left the visible caret behind the keyboard")
+        note.selectedRange = selection
+        list.frame = frame
+        list.contentSize = size
+        list.contentInset = UIEdgeInsets(top: 78, left: 0, bottom: 336, right: 0)
+        note.frame = editor
+        note.layoutIfNeeded()
+      }
+      // The reader may have left the first few lines in view.
+      for partial in [false, true] {
+        list.contentOffset.y = partial ? note.frame.midY - list.bounds.height + 336 : 0
+        let opening = list.bounds.inset(by: list.adjustedContentInset)
+        check(opening.intersects(note.frame) == partial, "wrong editor exposure")
+        check(!caretVisible(), "the reader must start away from the editor")
+        let reading = list.contentOffset
+        let readingResize = followVisibleCaret(in: body, framing: [8])
+        list.frame = list.frame.inset(by: UIEdgeInsets(top: 24, left: 0, bottom: 0, right: 0))
+        readingResize?()
+        check(list.contentOffset == reading, "a shorter list reclaimed a manual scroll")
+      }
       // A content resize spends the keyboard clearance in the frame.
       body.scrollInsets.applied.removeAll()
       list.contentInset = .zero
@@ -219,13 +514,38 @@
       list.frame.size.height = 104
       KeyboardHost.revealInsertionPoint(note, in: body)
       check(caretVisible(), "an edit stayed below the resized viewport")
+      list.frame = panel.bounds
       list.contentOffset = .zero
-      revealResizedEditor(list, in: body)
+      check(caretVisible(), "the last line must fit before the frame shrinks")
+      let frameResize = followVisibleCaret(in: body, framing: [8])
+      list.frame = CGRect(x: 0, y: 404, width: 390, height: 104)
+      frameResize?()
       check(
         caretVisible() && list.contentInset == .zero,
         "a shorter port must reveal the caret without a second inset")
       // An undocked keyboard can move over a stationary caret. Only the
       // enclosing list should move, even without a settled-height listener.
+      postKeyboard(UIResponder.keyboardWillHideNotification, screenRect: nil)
+      list.frame = panel.bounds
+      list.contentOffset = .zero
+      KeyboardHost.revealInsertionPoint(note, in: body)
+      check(caretVisible(), "the editor must fit with the keyboard hidden")
+      let hiddenResize = followVisibleCaret(in: body, framing: [8])
+      list.frame = list.frame.inset(by: UIEdgeInsets(top: 180, left: 0, bottom: 0, right: 0))
+      check(!caretVisible(), "the header must hide the last line without a keyboard")
+      hiddenResize?()
+      check(caretVisible(), "a shorter list clipped the editor without a software keyboard")
+      // Typing with hardware keys brings the insertion point back.
+      list.contentOffset = .zero
+      check(!caretVisible(), "the last line must start below the shorter list")
+      KeyboardHost.revealInsertionPoint(note, in: body)
+      check(caretVisible(), "typing with no software keyboard left the caret hidden")
+      list.contentOffset = .zero
+      let outside = CGRect(x: 0, y: panel.bounds.maxY + 44, width: 390, height: 220)
+      postKeyboard(UIResponder.keyboardWillChangeFrameNotification, screenRect: outside)
+      check(list.contentOffset == .zero, "an offscreen keyboard reclaimed a manual scroll")
+      KeyboardHost.revealInsertionPoint(note, in: body)
+      check(caretVisible(), "typing with an offscreen keyboard left the caret hidden")
       postKeyboard(UIResponder.keyboardWillHideNotification, screenRect: nil)
       list.frame = panel.bounds
       list.contentOffset = .zero
@@ -435,7 +755,9 @@
       list.contentSize = CGSize(width: 900, height: 1200)
       note.frame.origin.x = 400
       let opening = mask.convert(mask.bounds, to: panel)
-      for (dx, dy): (CGFloat, CGFloat) in [(0, -1), (0, 1), (-1, 0), (1, 0)] {
+      let edges: [(CGFloat, CGFloat)] = [(0, -1), (0, 1), (-1, 0), (1, 0)]
+      let corners: [(CGFloat, CGFloat)] = [(-1, -1), (-1, 1), (1, -1), (1, 1)]
+      for (dx, dy) in edges + corners {
         let target = CGPoint(
           x: opening.midX + dx * (opening.width - hidden.width) / 2,
           y: opening.midY + dy * (opening.height - hidden.height) / 2)
@@ -452,8 +774,38 @@
         check(
           opening.contains(cursor()) && abs(cursor().midX - target.x) < 1
             && abs(cursor().midY - target.y) < 1 && outer.contentOffset == anchor,
-          "the caret stopped inside the clipped band")
+          dx * dy == 0
+            ? "the caret stopped inside the clipped band"
+            : "the caret stayed outside the clip corner")
       }
+      // Put the caret 50 points past both trailing edges. The keyboard covers
+      // the nearest corner, so one axis must travel farther than 50 points.
+      let start = cursor()
+      list.contentOffset = CGPoint(
+        x: list.contentOffset.x + start.maxX - opening.maxX - 50,
+        y: list.contentOffset.y + start.maxY - opening.maxY - 50)
+      let corner = CGRect(x: opening.maxX - 10, y: opening.maxY - 20, width: 200, height: 112)
+      check(corner.contains(cursor()), "invalid keyboard corner")
+      let right = list.bounds.maxX
+      list.contentSize.width = right + 40
+      let cornerOffset = list.contentOffset
+      floatKeys(corner)
+      check(
+        list.contentOffset == cornerOffset && outer.contentOffset == anchor,
+        "an unreachable corner moved the editor")
+      list.contentSize.width = right + 51
+      KeyboardHost.revealInsertionPoint(note, in: body)
+      check(
+        abs(cursor().maxX - opening.maxX) < 1 && abs(cursor().maxY - corner.minY) < 1,
+        "the caret missed the only reachable corner exit")
+      list.contentSize.width = 900
+      list.contentOffset = cornerOffset
+      KeyboardHost.revealInsertionPoint(note, in: body)
+      check(
+        abs(cursor().maxX - corner.minX) < 1 && abs(cursor().maxY - opening.maxY) < 1
+          && outer.contentOffset == anchor,
+        "the caret missed the shorter corner exit")
+      checkGuideReports(panel)
       phone.isHidden = true
       phone.rootViewController = nil
     }

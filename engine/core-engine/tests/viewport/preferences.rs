@@ -170,6 +170,31 @@ component App:
 }
 
 #[test]
+fn a_preference_report_does_not_measure_the_keyboard() {
+    let plan = compile(
+        r#"
+type Keys = { occupancy: Rect? }
+type Rect = { height: number }
+type Box = { keyboard: Keys? }
+component App
+  resource box = exactGeometry("target") as shape Box
+  view
+    column id="target" width=80 height=50
+      text (match box.keyboard { case some(k) => "measured", case none => "absent" }) testId="answer"
+"#,
+    );
+    let sample = sample_at(402., 874.);
+    let mut engine = CoreEngine::new(&plan, 1, host(sample.viewport())).unwrap();
+    engine.resize_preferences(1);
+    engine.open("/").unwrap();
+    engine.resize_preferences(0);
+    let mut scene = Snapshot::default();
+    sync_snapshot(&mut engine, &mut scene);
+    assert_eq!(engine.viewport_sample(), sample);
+    assert_eq!(node_text(&mut engine, &scene, "answer"), "absent");
+}
+
+#[test]
 fn arrangement_availability_follows_the_linked_host_across_preference_changes() {
     let plan = compile(
         r#"

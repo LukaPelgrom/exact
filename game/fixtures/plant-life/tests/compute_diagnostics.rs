@@ -92,7 +92,7 @@ fn synthetic_garden_picture(width: u32, height: u32) -> Vec<u8> {
 
 fn reference_histogram(rgba: &[u8]) -> [u32; HISTOGRAM_BINS] {
     let mut bins = [0u32; HISTOGRAM_BINS];
-    for px in rgba.chunks_exact(4) {
+    for px in rgba.as_chunks::<4>().0 {
         let luma8 = (u32::from(px[0]) * 54 + u32::from(px[1]) * 183 + u32::from(px[2]) * 19) >> 8;
         let bin = (luma8 >> 4).min((HISTOGRAM_BINS - 1) as u32) as usize;
         bins[bin] += 1;

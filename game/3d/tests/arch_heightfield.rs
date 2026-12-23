@@ -6,7 +6,7 @@ use exact_game_core::math::{sin_cos, Vec3};
 
 fn signed_volume(shape: &Shape) -> f32 {
     let mut sum = 0.0f32;
-    for tri in shape.indices.chunks_exact(3) {
+    for tri in shape.indices.as_chunks::<3>().0 {
         let a = shape.vertices[tri[0] as usize].position;
         let b = shape.vertices[tri[1] as usize].position;
         let c = shape.vertices[tri[2] as usize].position;

@@ -343,6 +343,9 @@ export function validate(value, node, at, root) {
     if (!matches.length || (exactlyOne && matches.length !== 1)) problems.push(`${where}: use a value allowed by the manifest schema`);
     return problems;
   }
+  if (node.if && node.then && !validate(value, node.if, at, root).length) {
+    problems.push(...validate(value, node.then, at, root));
+  }
   if (node.not && !validate(value, node.not, at, root).length) problems.push(`${where}: ${node['x-hint'] ?? 'use a value allowed by the manifest schema'}`);
   if (Object.hasOwn(node, 'const') && node.const !== value) problems.push(`${where}: expected ${JSON.stringify(node.const)}`);
   const types = node.type ? [].concat(node.type) : null;

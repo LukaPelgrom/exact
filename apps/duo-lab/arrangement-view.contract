@@ -205,7 +205,7 @@ component ArrangementView:
           )
       column hatch="arranged-panes" data-pane-layout=(native ? settings.layout : "css") data-title-display=settings.titleDisplay data-bar-minimization=settings.barMinimization data-safe-area-adjustment=settings.safeAreaAdjustment data-content-scroll=settings.contentScroll testId=`${prefix}-container` flex=1 min-height=0 flex-direction=paneDirection(viewport):
         ArrangementPane(
-          id=`${key}-primary`,
+          suffix=`${routeKey}-primary`,
           name=`${prefix}-primary`,
           label="Primary",
           ground="pane.primary",
@@ -213,7 +213,7 @@ component ArrangementView:
           band="pane.primary.band"
         )
         ArrangementPane(
-          id=`${key}-secondary`,
+          suffix=`${routeKey}-secondary`,
           name=`${prefix}-secondary`,
           label="Secondary",
           ground="pane.secondary",
@@ -245,14 +245,14 @@ component Submenu:
 
 component ArrangementPane:
   props:
-    id: string
+    suffix: string
     name: string
     label: string
     ground: string
     stripe: string
     band: string
   view:
-    scroll id=id hatch="arrangement-pane" testId=name flex="1 1 0%" width="100%" height="100%" min-width=0 min-height=0 background-color=ground:
+    scroll id=`arrangement-${suffix}` hatch="arrangement-pane" testId=name flex="1 1 0%" width="100%" height="100%" min-width=0 min-height=0 background-color=ground:
       for i in range(150) key=i:
         column gap=4 padding="16px 20px" background-color=((i + 1) % 2 == 0 ? stripe : band) testId=`${name}-row-${i + 1}`:
           text `${label} ${rowNumber(i + 1)}` font="-exact-body"

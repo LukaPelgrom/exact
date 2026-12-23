@@ -350,10 +350,7 @@ impl Parser<'_> {
                 p.item_end()?;
                 return Ok(());
             }
-            if matches!(
-                (p.peek_kind(), p.peek2()),
-                (TokenKind::Ident(_), TokenKind::Punct("="))
-            ) {
+            if p.at_continuation() {
                 if saw_child {
                     return Err(syntax_err(
                         "syntax-route-clause-order",

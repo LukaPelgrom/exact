@@ -7,17 +7,16 @@
 //! (`MAX_SUBSCRIBER_QUEUE = 32`), and `Frame::Done`-delimited cold checkpoints guaranteeing
 //! state equivalence after arbitrary rollover or server restart.
 
-use crate::template::{ScreenSession, TemplateError};
+use crate::template::{encode_checkpoint_deltas, ScreenSession, TemplateError};
 use exact_engine_wire::DecodeBudget;
 use exact_sdui_wire::{
-    decode_x3rs, encode_stream_frame, try_encode_frame, Frame, Profile, ScalarValue,
-    KEEPALIVE_PING, MAX_SLOT_DELTA_PATCHES,
+    decode_x3rs, encode_stream_frame, try_encode_frame, Frame, Profile, ScalarValue, KEEPALIVE_PING,
 };
 use std::collections::hash_map::RandomState;
 use std::collections::{BTreeMap, VecDeque};
 use std::hash::{BuildHasher, Hasher};
 use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const MAX_HISTORY: usize = 64;
@@ -43,23 +42,25 @@ fn mint_nonzero_epoch(salt: u64) -> u64 {
 #[derive(Clone, Debug)]
 struct DeltaEntry {
     seq: u64,
-    wire_framed: Vec<u8>,
+    wire_framed: Arc<[u8]>,
 }
 
 struct ChannelState {
     epoch: u64,
     skeleton_id: u64,
     has_skeleton: bool,
-    init_framed: Vec<u8>,
-    skeleton_framed: Vec<u8>,
-    done_framed: Vec<u8>,
+    init_framed: Arc<[u8]>,
+    skeleton_framed: Arc<[u8]>,
+    done_framed: Arc<[u8]>,
+    /// The current slot values as frames, encoded for the first cold client after a change.
+    checkpoint: Option<Vec<Arc<[u8]>>>,
     latest_seq: u64,
     /// Single-owner ScreenSession when attached via `attach_session` (`P12`).
     session: Option<ScreenSession>,
     /// Materialized slot overrides for legacy unattached channels (`publish_skeleton` / `publish_delta`).
     unattached_overrides: BTreeMap<u16, ScalarValue>,
     history: VecDeque<DeltaEntry>,
-    subscribers: Vec<SyncSender<Vec<u8>>>,
+    subscribers: Vec<SyncSender<Arc<[u8]>>>,
 }
 
 impl ChannelState {
@@ -68,9 +69,10 @@ impl ChannelState {
             epoch: epoch.max(1),
             skeleton_id: 0,
             has_skeleton: false,
-            init_framed: Vec::new(),
-            skeleton_framed: Vec::new(),
-            done_framed: Vec::new(),
+            init_framed: Arc::default(),
+            skeleton_framed: Arc::default(),
+            done_framed: Arc::default(),
+            checkpoint: None,
             latest_seq: 0,
             session: None,
             unattached_overrides: BTreeMap::new(),
@@ -79,77 +81,66 @@ impl ChannelState {
         }
     }
 
-    fn broadcast(&mut self, wire_framed: &[u8]) {
+    fn broadcast(&mut self, wire_framed: &Arc<[u8]>) {
         self.subscribers
-            .retain(|tx| match tx.try_send(wire_framed.to_vec()) {
+            .retain(|tx| match tx.try_send(Arc::clone(wire_framed)) {
                 Ok(()) => true,
                 // Disconnect/evict slow or closed subscribers cleanly (no unbounded growth).
                 Err(TrySendError::Full(_)) | Err(TrySendError::Disconnected(_)) => false,
             });
     }
 
-    fn cold_catchup_frames(&self) -> Vec<Vec<u8>> {
-        if !self.has_skeleton {
-            return Vec::new();
+    /// Record an applied delta in the bounded ring and send it to live subscribers.
+    fn publish(&mut self, seq: u64, wire_framed: Arc<[u8]>) {
+        self.broadcast(&wire_framed);
+        if self.history.len() >= MAX_HISTORY {
+            self.history.pop_front();
         }
-        let mut catchup = Vec::new();
-        catchup.push(self.init_framed.clone());
-        catchup.push(self.skeleton_framed.clone());
-        if let Some(session) = &self.session {
-            match session.checkpoint_deltas() {
-                Ok(deltas) => {
-                    for d in deltas {
-                        catchup.push(encode_stream_frame(&d));
-                    }
-                }
-                // Fail closed rather than emitting a `Done`-terminated cold checkpoint that
-                // silently omits modified slots (`LLP 1222.001` D2).
-                Err(_) => return Vec::new(),
-            }
-        } else if !self.unattached_overrides.is_empty() {
-            let diffs: Vec<(u16, ScalarValue)> = self
-                .unattached_overrides
-                .iter()
-                .map(|(&k, v)| (k, v.clone()))
-                .collect();
-            let chunks: Vec<&[(u16, ScalarValue)]> = diffs.chunks(MAX_SLOT_DELTA_PATCHES).collect();
-            let k = chunks.len() as u64;
-            let base_seq = self.latest_seq.saturating_sub(k).saturating_add(1);
-            for (idx, chunk) in chunks.into_iter().enumerate() {
-                let chunk_seq = base_seq.saturating_add(idx as u64).min(self.latest_seq);
-                if let Ok(raw) = try_encode_frame(
-                    Profile::FirstParty,
-                    &Frame::SlotDelta {
-                        skeleton_id: self.skeleton_id,
-                        seq: chunk_seq,
-                        patches: chunk.to_vec(),
-                    },
-                ) {
-                    catchup.push(encode_stream_frame(&raw));
-                }
-            }
-        } else if self.latest_seq > 0 {
-            if let Ok(raw) = try_encode_frame(
-                Profile::FirstParty,
-                &Frame::SlotDelta {
-                    skeleton_id: self.skeleton_id,
-                    seq: self.latest_seq,
-                    patches: Vec::new(),
-                },
-            ) {
-                catchup.push(encode_stream_frame(&raw));
-            }
+        self.history.push_back(DeltaEntry { seq, wire_framed });
+        self.latest_seq = seq;
+        self.checkpoint = None;
+    }
+
+    /// Never send `Done` for a checkpoint that failed to encode (LLP 1222.001 D2).
+    fn cold_catchup_frames(&mut self) -> Option<Vec<Arc<[u8]>>> {
+        if self.checkpoint.is_none() {
+            self.checkpoint = self.encode_checkpoint();
         }
-        catchup.push(self.done_framed.clone());
-        catchup
+        let checkpoint = self.checkpoint.as_ref()?;
+        let mut catchup = Vec::with_capacity(checkpoint.len() + 3);
+        catchup.push(Arc::clone(&self.init_framed));
+        catchup.push(Arc::clone(&self.skeleton_framed));
+        catchup.extend(checkpoint.iter().cloned());
+        catchup.push(Arc::clone(&self.done_framed));
+        Some(catchup)
+    }
+
+    fn encode_checkpoint(&self) -> Option<Vec<Arc<[u8]>>> {
+        let deltas = match &self.session {
+            Some(session) => session.checkpoint_deltas(),
+            None => encode_checkpoint_deltas(
+                self.skeleton_id,
+                self.latest_seq,
+                self.unattached_overrides
+                    .iter()
+                    .map(|(&slot, value)| (slot, value.clone())),
+            ),
+        }
+        .ok()?;
+        Some(
+            deltas
+                .into_iter()
+                .map(|d| encode_stream_frame(&d).into())
+                .collect(),
+        )
     }
 }
 
 /// Subscription handle returned by [`PushHub::subscribe`].
 pub struct PushSubscription {
     pub epoch: u64,
-    pub catchup_frames: Vec<Vec<u8>>,
-    pub rx: Receiver<Vec<u8>>,
+    pub catchup_frames: Vec<Arc<[u8]>>,
+    pub rx: Receiver<Arc<[u8]>>,
 }
 
 /// Session-owned multi-channel binary `X3RS` push broadcaster (`P12`).
@@ -191,9 +182,9 @@ impl PushHub {
     pub fn attach_session(&self, channel: &str, session: ScreenSession) -> u64 {
         let compiled = session.compiled();
         let skel_id = compiled.skeleton_id;
-        let init_framed = encode_stream_frame(&compiled.init_bytes);
-        let skel_framed = encode_stream_frame(&compiled.skeleton_bytes);
-        let done_framed = encode_stream_frame(&compiled.done_bytes);
+        let init_framed = encode_stream_frame(&compiled.init_bytes).into();
+        let skel_framed = encode_stream_frame(&compiled.skeleton_bytes).into();
+        let done_framed = encode_stream_frame(&compiled.done_bytes).into();
         let seq = session.seq();
 
         let mut map = self.channels.lock().unwrap();
@@ -249,16 +240,7 @@ impl PushHub {
             return Ok((st.epoch, None));
         };
         let seq = session.seq();
-        let wire_framed = encode_stream_frame(&delta_raw);
-        if st.history.len() >= MAX_HISTORY {
-            st.history.pop_front();
-        }
-        st.history.push_back(DeltaEntry {
-            seq,
-            wire_framed: wire_framed.clone(),
-        });
-        st.latest_seq = seq;
-        st.broadcast(&wire_framed);
+        st.publish(seq, encode_stream_frame(&delta_raw).into());
         Ok((st.epoch, Some((seq, delta_raw))))
     }
 
@@ -276,10 +258,9 @@ impl PushHub {
         client_last_seq: Option<u64>,
         latest_delta: Option<&[u8]>,
     ) -> Option<(u64, Vec<u8>)> {
-        let map = self.channels.lock().unwrap();
-        let st = map.get(channel)?;
-        let session = st.session.as_ref()?;
-        let compiled = session.compiled();
+        let mut map = self.channels.lock().unwrap();
+        let st = map.get_mut(channel)?;
+        let compiled = st.session.as_ref()?.compiled();
         if let Some(delta) = latest_delta {
             if client_epoch == Some(st.epoch)
                 && client_skeleton_id == Some(compiled.skeleton_id)
@@ -289,8 +270,10 @@ impl PushHub {
                 return Some((st.epoch, compiled.encode_delta_stream(delta)));
             }
         }
-        let deltas = session.checkpoint_deltas().ok()?;
-        Some((st.epoch, compiled.encode_stream_with_deltas(&deltas)))
+        let epoch = st.epoch;
+        let frames = st.cold_catchup_frames()?;
+        drop(map);
+        Some((epoch, frames.concat()))
     }
 
     /// Return the current channel epoch (or hub epoch if uninitialized).
@@ -313,11 +296,11 @@ impl PushHub {
         init_frame: &[u8],
         skeleton_frame: &[u8],
     ) {
-        let init_framed = encode_stream_frame(init_frame);
-        let skel_framed = encode_stream_frame(skeleton_frame);
+        let init_framed = encode_stream_frame(init_frame).into();
+        let skel_framed = encode_stream_frame(skeleton_frame).into();
         let done_raw =
             try_encode_frame(Profile::FirstParty, &Frame::Done { skeleton_id }).unwrap_or_default();
-        let done_framed = encode_stream_frame(&done_raw);
+        let done_framed = encode_stream_frame(&done_raw).into();
         let mut map = self.channels.lock().unwrap();
         let next_epoch = match map.get(channel) {
             Some(prev) if prev.has_skeleton => {
@@ -332,9 +315,9 @@ impl PushHub {
         let mut st = ChannelState::new(next_epoch);
         st.skeleton_id = skeleton_id;
         st.has_skeleton = true;
-        st.init_framed = init_framed.clone();
-        st.skeleton_framed = skel_framed.clone();
-        st.done_framed = done_framed.clone();
+        st.init_framed = init_framed;
+        st.skeleton_framed = skel_framed;
+        st.done_framed = done_framed;
         st.latest_seq = seq;
         st.session = None;
         // Replacing an existing incarnation rotates the channel epoch and closes prior subscribers
@@ -365,7 +348,7 @@ impl PushHub {
         if decoded_skel != skeleton_id || decoded_seq != seq {
             return false;
         }
-        let wire_framed = encode_stream_frame(delta_frame);
+        let wire_framed = encode_stream_frame(delta_frame).into();
         let mut map = self.channels.lock().unwrap();
         let Some(st) = map.get_mut(channel) else {
             return false;
@@ -379,23 +362,15 @@ impl PushHub {
         for (slot_idx, val) in patches {
             st.unattached_overrides.insert(slot_idx, val);
         }
-        if st.history.len() >= MAX_HISTORY {
-            st.history.pop_front();
-        }
-        st.history.push_back(DeltaEntry {
-            seq,
-            wire_framed: wire_framed.clone(),
-        });
-        st.latest_seq = seq;
-        st.broadcast(&wire_framed);
+        st.publish(seq, wire_framed);
         true
     }
 
     /// Send a 4-byte `0x0000_0000` keepalive ping to all active subscribers on `channel`.
     pub fn send_keepalive(&self, channel: &str) {
         let mut map = self.channels.lock().unwrap();
-        if let Some(st) = map.get_mut(channel) {
-            st.broadcast(&KEEPALIVE_PING);
+        if let Some(st) = map.get_mut(channel).filter(|st| !st.subscribers.is_empty()) {
+            st.broadcast(&Arc::from(KEEPALIVE_PING));
         }
     }
 
@@ -432,11 +407,11 @@ impl PushHub {
             if can_resume {
                 for entry in &st.history {
                     if entry.seq > client_last_seq {
-                        catchup.push(entry.wire_framed.clone());
+                        catchup.push(Arc::clone(&entry.wire_framed));
                     }
                 }
             } else {
-                catchup = st.cold_catchup_frames();
+                catchup = st.cold_catchup_frames().unwrap_or_default();
             }
         }
         st.subscribers.push(tx);

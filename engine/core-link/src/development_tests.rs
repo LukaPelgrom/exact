@@ -43,6 +43,17 @@ fn admission_builds_the_theme_once_and_releases_it_between_plans() {
     THEME_BUILDS.set(0);
     dynamic(StyleColumn::Ios).admit(&plain).unwrap();
     assert_eq!(THEME_BUILDS.get(), 0);
+    let themed = plan("#124578");
+    for check in [
+        (|p| crate::emit_appkit(p, false, false, true, false).map(drop))
+            as fn(&Plan) -> Result<(), String>,
+        |p| crate::emit_uikit(p, false, false, true, false).map(drop),
+        |p| crate::admit_appkit(p, false, true, false),
+    ] {
+        THEME_BUILDS.set(0);
+        check(&themed).unwrap();
+        assert_eq!(THEME_BUILDS.get(), 1);
+    }
 }
 
 #[test]

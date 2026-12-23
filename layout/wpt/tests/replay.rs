@@ -106,6 +106,8 @@ mod seeds {
         r#"<script src="/resources/testharnessreport.js"></script>"#,
         r#"<script src="/resources/check-layout-th.js"></script>"#,
     );
+    const WIDE: &str = "css/css-flexbox/support/40x20-green.png";
+    const SQUARE: &str = "css/support/60x60-green.png";
     const AHEM: &str = r#"<link rel="stylesheet" href="/fonts/ahem.css">"#;
     const READY: &str = "document.fonts.ready.then(()=>checkLayout('#t'))";
 
@@ -135,6 +137,17 @@ mod seeds {
             edit: None,
             status,
         };
+        let percentage = format!(
+            "<!doctype html>{HARNESS}{}",
+            crate::findings::image_load::PERCENTAGE.replace("images/wide.png", WIDE)
+        );
+        let row = format!(
+            "<!doctype html>{HARNESS}{}",
+            crate::findings::image_load::growing_row()
+                .replace("images/wide.png", &format!("/{WIDE}"))
+                .replace("width=\"60\"", "width=\"40\"")
+                .replace("height=\"30\"", "height=\"20\"")
+        );
         let control = simple(
             "",
             r#"<div id="t" style="width:20px;height:10px" data-expected-width="20"></div>"#,
@@ -148,6 +161,14 @@ mod seeds {
                     <div style="display:grid;grid-template-columns:subgrid;font-size:30px" data-offset-x="48">Y</div>
                 </div>
             </div>"#
+        );
+        let area = simple("", crate::findings::grid_position::AREA);
+        let aligned = page("", AHEM, crate::findings::grid_position::ALIGNED, READY);
+        let clamped = page(
+            "",
+            AHEM,
+            &format!("<p>Label</p>{}", crate::findings::grid_position::LINES),
+            READY,
         );
         let lines = simple("", crate::findings::first_line::GRID);
         let resized = format!(
@@ -166,6 +187,10 @@ mod seeds {
                 <span style="writing-mode:vertical-rl;line-height:22px">Some text</span>
             </div>"#,
         );
+        let relative = format!(
+            "<!doctype html>{HARNESS}{AHEM}{}",
+            crate::findings::flex_lines::RELATIVE_INLINE
+        );
         let flex_after_break = simple(
             "",
             r#"First<br>Second<box-row id="t" style="display:flex;width:240px">
@@ -178,8 +203,42 @@ mod seeds {
         let ratio = quirks(crate::findings::flex_percentages::RATIO);
         let limits = quirks(crate::findings::flex_percentages::LIMITS);
         let wrappers = quirks(crate::findings::flex_percentages::WRAPPERS);
-        let flex_edit = |body: &str| format!("<!doctype html>{HARNESS}{body}");
-        let auto_height = flex_edit(crate::findings::flex_relayout::AUTO);
+        let scripted = |body: &str| format!("<!doctype html>{HARNESS}{body}");
+        let absolute = scripted(crate::findings::flex_relayout::ABSOLUTE);
+        let field = scripted(crate::findings::flex_text_fields::CHANGE);
+        let auto_height = scripted(crate::findings::flex_relayout::AUTO);
+        let resized_column = scripted(crate::findings::flex_relayout::RESIZED_COLUMN);
+        let columns = page(
+            "",
+            "",
+            r#"<div id="log"></div>"#,
+            &crate::findings::flex_lines::COLUMNS.replace(r#", "column-reverse""#, ""),
+        );
+        let minimums = scripted(crate::findings::flex_basis::MINIMUMS);
+        let groups = scripted(&format!(
+            "{}{}",
+            crate::findings::block_in_inline::TEMPLATE,
+            crate::findings::block_in_inline::COPY,
+        ));
+        let lost_edge = |name, class: &str| Seed {
+            believed: groups.replace(
+                "</style>",
+                &format!(".{class} span {{ border-left-width:3px !important }}</style>"),
+            ),
+            ..same(name, groups.clone(), "reading-differs")
+        };
+        let clones = page(
+            "",
+            "",
+            &crate::findings::flex_basis::CASES.replace(".unit {", ".unit { width:17px;"),
+            &crate::findings::flex_basis::CLONES
+                .replace(r#", "tall""#, "")
+                .replace("false, ", "")
+                .replace(r#""auto", "#, ""),
+        );
+        let empty_grid = scripted(crate::findings::grid_position::EMPTY);
+        let lists = scripted(crate::findings::containment::LISTS);
+        let copies = scripted(crate::findings::containment_copies::COPIES);
         let graphic = simple(
             "",
             r#"<div style="width:240px"><svg id="t" viewBox="0 0 6 1"
@@ -247,14 +306,148 @@ mod seeds {
         let pair = r#"<div class="t" style="height:10px" data-expected-height="10"></div><div class="t" id="u" data-expected-height="0"></div>"#;
         vec![
             same("control", control.clone(), "pass"),
-            same("flex-padding-before-load", flex_edit(crate::findings::flex_relayout::PADDING), "pass"),
-            same("remove-flex-items", flex_edit(crate::findings::flex_relayout::REMOVE), "pass"),
+            same(
+                "late-body",
+                format!("<!doctype html>{HARNESS}{}", crate::findings::LATE_BODY),
+                "pass",
+            ),
+            same("loaded-ratio", percentage.clone(), "pass"),
+            Seed {
+                edit: Some((WIDE, SQUARE)),
+                ..same("changed-natural-ratio", percentage, "reading-differs")
+            },
+            same("loaded-flex-item", row.clone(), "pass"),
+            Seed {
+                edit: Some(("&nbsp;", " ")),
+                ..same("missing-anonymous-item", row, "reading-differs")
+            },
+            same("flex-minimums", minimums.clone(), "pass"),
+            Seed {
+                edit: Some(("width:32px;", "width:40px;")),
+                ..same("changed-flex-offer", minimums, "reading-differs")
+            },
+            same("split-inline-copy", groups.clone(), "pass"),
+            lost_edge("original-inline-edge", "frame"),
+            lost_edge("copied-inline-edge", "line"),
+            Seed {
+                edit: Some((
+                    "body>:nth-child(3)>:nth-child(2)>:nth-child(1)>:nth-child(1){all:revert!important;",
+                    "body>:nth-child(3)>:nth-child(2)>:nth-child(1)>:nth-child(1){all:revert!important;max-height:35px!important;",
+                )),
+                ..same("clamped-copy", groups, "reading-differs")
+            },
+            same("content-basis-clones", clones.clone(), "pass"),
+            Seed {
+                edit: Some(("flex-basis:content!important;", "flex-basis:auto!important;")),
+                ..same("lost-content-basis", clones, "reading-differs")
+            },
+            same("constructed-columns", columns.clone(), "pass"),
+            Seed {
+                edit: Some((
+                    "</head>",
+                    r#"<script>window.addEventListener("load", () => {
+                        const output = document.createElement("style");
+                        output.textContent = "html{}\n";
+                        document.head.appendChild(output);
+                    });</script></head>"#,
+                )),
+                ..same("harness-output-styles", columns.clone(), "pass")
+            },
+            Seed {
+                edit: Some((
+                    "min-height:min-content!important;",
+                    "min-height:min-content!important;width:bogus!important;",
+                )),
+                ..same("dropped-column-width", columns.clone(), "reading-differs")
+            },
+            Seed {
+                edit: Some(("<style>body>", "<style>body>:nth-child(X){}body>")),
+                ..same("dropped-column-rule", columns.clone(), "reading-differs")
+            },
+            Seed {
+                name: "constructed-column-minimum",
+                original: columns.clone(),
+                believed: columns,
+                edit: Some(("min-height:min-content!important;", "min-height:0px!important;")),
+                status: "reading-differs",
+            },
+            same("flex-padding-before-load", scripted(crate::findings::flex_relayout::PADDING), "pass"),
+            same("input-value", field.clone(), "pass"),
+            Seed {
+                edit: Some((".value = 'word'", ".value = ''")),
+                ..same("lost-input-value", field, "reading-differs")
+            },
+            same("remove-flex-items", scripted(crate::findings::flex_relayout::REMOVE), "pass"),
+            same("absolute-border", absolute.clone(), "pass"),
+            Seed {
+                edit: Some((r#"borderWidth = "7px""#, r#"borderWidth = "6px""#)),
+                ..same("stale-absolute-border", absolute, "reading-differs")
+            },
             same("flex-auto-height", auto_height.clone(), "pass"),
             Seed {
                 edit: Some(("body.fit>.frame{height:auto!important}", "")),
                 ..same("stale-flex-height", auto_height, "reading-differs")
             },
+            same("resized-column", resized_column.clone(), "pass"),
+            same("unclipped-column", scripted(&crate::findings::flex_relayout::unclipped_column()), "pass"),
+            Seed {
+                edit: Some(("'70px'", "'24px'")),
+                ..same("stale-column-height", resized_column.clone(), "reading-differs")
+            },
+            Seed {
+                edit: Some((r#"Two</li><li style="display:list-item;"#, r#"Two</li><li style="display:block;"#)),
+                ..same("lost-list-marker", resized_column.clone(), "reading-differs")
+            },
+            Seed {
+                edit: Some(("padding-left:40px;", "padding-left:0px;")),
+                ..same("lost-list-indent", resized_column, "reading-differs")
+            },
             same("subgrid-at-load", subgrid, "pass"),
+            same("absolute-grid-area", area.clone(), "pass"),
+            Seed {
+                edit: Some(("grid-column-end:1;", "grid-column-end:auto;")),
+                ..same("lost-grid-end", area, "reading-differs")
+            },
+            same("absolute-grid-alignment", aligned.clone(), "pass"),
+            Seed {
+                edit: Some(("justify-self:center;", "justify-self:end;")),
+                ..same("wrong-grid-alignment", aligned, "reading-differs")
+            },
+            same("absolute-grid-height", clamped.clone(), "pass"),
+            Seed {
+                edit: Some(("max-height:52px;", "max-height:none;")),
+                ..same("lost-grid-maximum", clamped, "reading-differs")
+            },
+            same("temporary-grid-item", empty_grid.clone(), "pass"),
+            Seed {
+                edit: Some(("host.removeChild(item);", "")),
+                ..same("retained-grid-item", empty_grid, "reading-differs")
+            },
+            same("skipped-contents", simple("", crate::findings::containment::HIDDEN), "pass"),
+            Seed {
+                edit: Some(("content-visibility:hidden;", "contain:size;")),
+                ..same(
+                    "laid-out-contents",
+                    simple("", r#"<style>#t::before{content:'';display:block;width:73px;height:40px}</style>
+                        <div id="t" style="content-visibility:hidden;width:max-content;height:max-content;
+                            contain-intrinsic-size:15px" data-expected-client-width="15"></div>"#),
+                    "reading-differs",
+                )
+            },
+            same("measured-copies", copies.clone(), "pass"),
+            Seed {
+                believed: copies.replace("size:43px 27px", "size:41px 27px"),
+                ..same("changed-template-width", copies, "reading-differs")
+            },
+            same("select-rows", lists.clone(), "pass"),
+            Seed {
+                edit: Some(("= across;", "= across + 1;")),
+                ..same("changed-select-width", lists.clone(), "reading-differs")
+            },
+            Seed {
+                edit: Some(("test.size || 4", "test.size || 2")),
+                ..same("stale-select-rows", lists, "reading-differs")
+            },
             same("empty-columns", simple("", crate::findings::containment::COLUMNS), "pass"),
             Seed {
                 edit: Some(("column-count:3;", "column-count:2;")),
@@ -315,6 +508,12 @@ mod seeds {
                 ..same("lost-quirks-mode", wrappers, "reading-differs")
             },
             same("first-line-grid", lines.clone(), "pass"),
+            same("relative-inline-at-load", relative.clone(), "pass"),
+            Seed {
+                // Removing one line preserves the top of the first fragment.
+                edit: Some(("XXX XXX XXX", "XXX XXX")),
+                ..same("missing-inline-line", relative, "reading-differs")
+            },
             same("vertical-flex-line", vertical.clone(), "pass"),
             Seed {
                 // The width still passes, but the browser must catch the shorter line.
@@ -367,6 +566,15 @@ mod seeds {
                         r#"<style>.box::before {content:'';display:block;width:10px;height:20px}</style>"#,
                         r#"<div style="width:40px;height:40px;position:relative"><div id="t" class="box" style="display:table;position:absolute;inset:5px;justify-self:stretch" data-expected-width="30" data-expected-height="20"></div></div>"#,
                     ),
+                    "reading-differs",
+                )
+            },
+            same("centered-caption-block", simple("", crate::findings::STRETCHED_CAPTION), "pass"),
+            Seed {
+                edit: Some(("justify-items:center;", "justify-items:start;")),
+                ..same(
+                    "shifted-caption-block",
+                    simple("", crate::findings::STRETCHED_CAPTION),
                     "reading-differs",
                 )
             },
@@ -777,7 +985,11 @@ mod seeds {
         let verified = input::load().unwrap_or_else(|reason| panic!("{reason}"));
         let mut files: Files = verified
             .into_iter()
-            .filter(|(path, _)| path.starts_with("resources/") || path.starts_with("fonts/"))
+            .filter(|(path, _)| {
+                path.starts_with("resources/")
+                    || path.starts_with("fonts/")
+                    || matches!(path.as_str(), WIDE | SQUARE)
+            })
             .collect();
         let face = files["fonts/Ahem.ttf"].clone();
         let font = Font::read(Some(&face)).unwrap();

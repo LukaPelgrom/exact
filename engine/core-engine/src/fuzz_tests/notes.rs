@@ -79,7 +79,6 @@ struct Notes<'p> {
     config: Config,
     host: Host,
     held: Option<Revision>,
-    work: Vec<Work<Capability>>,
     /// Each outstanding request's place in release order.
     ordinals: Vec<usize>,
     /// Every request the engine released, in order.
@@ -99,6 +98,26 @@ fn verdict_text<T: std::fmt::Debug, E: std::fmt::Debug>(r: &Result<T, E>) -> Str
     }
 }
 
+fn find(e: &mut CoreEngine, test_id: &str) -> Option<Node> {
+    match e.sync(Question::Find {
+        test_id: test_id.into(),
+    }) {
+        Ok(Answered::Node(node)) => node,
+        _ => None,
+    }
+}
+
+fn input(e: &mut CoreEngine, id: &str, text: Option<&str>) -> Option<Event> {
+    let node = find(e, id)?;
+    Some(match text {
+        Some(t) => Event::Text {
+            node,
+            text: t.into(),
+        },
+        None => Event::Press { node },
+    })
+}
+
 /// Run one committed turn on `e`, returning its verdict as text, or `None` when it names
 /// something `e` does not hold.
 fn apply(
@@ -106,12 +125,6 @@ fn apply(
     released: &mut Vec<Work<Capability>>,
     turn: &Committed,
 ) -> Option<String> {
-    let find = |e: &mut CoreEngine, test_id: &str| match e.sync(Question::Find {
-        test_id: test_id.into(),
-    }) {
-        Ok(Answered::Node(node)) => node,
-        _ => None,
-    };
     let send = |e: &mut CoreEngine, event: Event| {
         let posted = e.post(event);
         if posted != Verdict::Queued {
@@ -120,20 +133,8 @@ fn apply(
         format!("{:?}", e.run())
     };
     let verdict = match turn {
-        Committed::Press(id) => {
-            let node = find(e, id)?;
-            send(e, Event::Press { node })
-        }
-        Committed::Type(text) => {
-            let node = find(e, "title")?;
-            send(
-                e,
-                Event::Text {
-                    node,
-                    text: text.clone(),
-                },
-            )
-        }
+        Committed::Press(id) => input(e, id, None).map(|event| send(e, event))?,
+        Committed::Type(text) => input(e, "title", Some(text)).map(|event| send(e, event))?,
         Committed::Back => send(e, Event::Back),
         Committed::Open(url) => verdict_text(&e.open(url).map_err(|r| r.reason)),
         Committed::Deliver(ordinal, method, url, reply) => {
@@ -165,7 +166,6 @@ impl<'p> Notes<'p> {
             config: config.clone(),
             host,
             held: None,
-            work: vec![],
             ordinals: vec![],
             released: vec![],
             spent: vec![],
@@ -176,7 +176,6 @@ impl<'p> Notes<'p> {
             stats: Stats::default(),
         };
         n.released.extend(n.host.engine.take_work());
-        n.work.extend(n.released.iter().cloned());
         n.ordinals.extend(0..n.released.len());
         n.exec(&NotesStep::Settle);
         n
@@ -207,10 +206,27 @@ impl<'p> Notes<'p> {
     }
 
     fn pick(&self, pick: usize, suffix: Option<&str>) -> Option<usize> {
-        let matching: Vec<usize> = (0..self.work.len())
-            .filter(|&i| suffix.is_none_or(|s| kind(&self.work[i]) == s))
+        let matching: Vec<usize> = self
+            .ordinals
+            .iter()
+            .copied()
+            .filter(|&i| suffix.is_none_or(|s| kind(&self.released[i]) == s))
             .collect();
         matching.get(pick % matching.len().max(1)).copied()
+    }
+
+    fn reply(
+        &mut self,
+        pick: usize,
+        suffix: Option<&str>,
+        make: impl FnOnce() -> Reply,
+    ) -> Option<Committed> {
+        let ordinal = self.pick(pick, suffix)?;
+        let w = &self.released[ordinal];
+        let turn = Committed::Deliver(ordinal, w.method.clone(), w.url.clone(), make());
+        self.spent.push(w.capability.clone());
+        self.ordinals.retain(|&o| o != ordinal);
+        Some(turn)
     }
 
     fn exec(&mut self, step: &NotesStep) {
@@ -237,14 +253,10 @@ impl<'p> Notes<'p> {
             NotesStep::Type(t) => Some(Committed::Type(t.clone())),
             NotesStep::Back => Some(Committed::Back),
             NotesStep::Open(url) => Some(Committed::Open(url.clone())),
-            NotesStep::Reply(pick, suffix, body, _) => self.pick(*pick, Some(suffix)).map(|i| {
-                let (w, o) = (&self.work[i], self.ordinals[i]);
-                Committed::Deliver(o, w.method.clone(), w.url.clone(), response(body.clone()))
-            }),
-            NotesStep::Fail(pick) => self.pick(*pick, None).map(|i| {
-                let w = &self.work[i];
-                Committed::Deliver(self.ordinals[i], w.method.clone(), w.url.clone(), offline())
-            }),
+            NotesStep::Reply(pick, suffix, body, _) => {
+                self.reply(*pick, Some(suffix), || response(body.clone()))
+            }
+            NotesStep::Fail(pick) => self.reply(*pick, None, offline),
             NotesStep::Again(pick) => (!self.spent.is_empty()).then(|| {
                 let cap = self.spent[pick % self.spent.len()].clone();
                 Committed::Again(cap)
@@ -284,17 +296,8 @@ impl<'p> Notes<'p> {
             }
         };
         if let Some(turn) = turn {
-            if let Committed::Deliver(ordinal, ..) = &turn {
-                let i = (self.ordinals.iter())
-                    .position(|o| o == ordinal)
-                    .expect("a picked request");
-                self.ordinals.remove(i);
-                let w = self.work.remove(i);
-                self.spent.push(w.capability);
-            }
             let from = self.released.len();
             let verdict = apply(&mut self.host.engine, &mut self.released, &turn);
-            self.work.extend(self.released[from..].iter().cloned());
             self.ordinals.extend(from..self.released.len());
             if let Some(verdict) = verdict {
                 self.stats.turns += 1;
@@ -509,15 +512,6 @@ impl<'p> Notes<'p> {
     }
 }
 
-/// A root slot's value by the name it ends with.
-fn slot_named<'a>(e: &'a CoreEngine, name: &str) -> Option<&'a exact_plan::Value> {
-    let session = e.session.as_ref()?;
-    (0..e.plan.slots.len())
-        .map(|i| exact_plan::SlotsId(i as u32))
-        .find(|&id| e.plan.str(e.plan.slot(id).name).ends_with(name))
-        .and_then(|id| session.slot(id))
-}
-
 /// A resource's value by its name.
 fn resource_named<'a>(e: &'a CoreEngine, name: &str) -> Option<&'a exact_plan::Value> {
     let i = (e.plan.resources.iter()).position(|r| e.plan.str(r.name).ends_with(name))?;
@@ -567,7 +561,9 @@ fn canonical(plan: &Plan, state: &mut Host) -> Result<Option<Host>, String> {
     };
     // The draft is a record: its variant's name, then the note and the text of `Editing`,
     // both empty in `Clean`.
-    let Some(exact_plan::Value::Record(fields)) = slot_named(e, "draft") else {
+    let Some(exact_plan::Value::Record(fields)) =
+        checks::slot_value(e, |name| name.ends_with("draft"))
+    else {
         return Err("no draft".into());
     };
     let [variant, draft_of, draft] = &fields[..] else {
@@ -601,15 +597,18 @@ fn canonical(plan: &Plan, state: &mut Host) -> Result<Option<Host>, String> {
         .collect::<Option<_>>()
         .ok_or("a listed note is not a note")?;
     let body = format!("[{}]", rows.join(",")).into_bytes();
-    let get = (work.iter())
+    let answer = |h: &mut Host, work: Work<Capability>, name: &str, body| match h
+        .engine
+        .deliver(&work.capability, response(body))
+    {
+        Verdict::Accepted => Ok(()),
+        v => Err(format!("the {name} reply: {v:?}")),
+    };
+    let get = work
+        .iter()
         .position(|w| kind(w) == "list")
         .ok_or("no list request")?;
-    let v = h
-        .engine
-        .deliver(&work.remove(get).capability, response(body));
-    if v != Verdict::Accepted {
-        return Err(format!("the list reply: {v:?}"));
-    }
+    answer(&mut h, work.remove(get), "list", body)?;
     if h.engine.set_router(router) != Verdict::Accepted {
         return Err("setting the router".into());
     }
@@ -620,19 +619,9 @@ fn canonical(plan: &Plan, state: &mut Host) -> Result<Option<Host>, String> {
         .as_ref()
         .and_then(note_of)
         .filter(|_| !open.is_empty());
-    let send = |h: &mut Host, test_id: &str, text: Option<&str>| {
-        let Ok(Answered::Node(Some(node))) = h.engine.sync(Question::Find {
-            test_id: test_id.into(),
-        }) else {
-            return Err(format!("{test_id} is not shown"));
-        };
-        let event = match text {
-            Some(t) => Event::Text {
-                node,
-                text: t.into(),
-            },
-            None => Event::Press { node },
-        };
+    let send = |h: &mut Host, test_id: &str, text| {
+        let event =
+            input(&mut h.engine, test_id, text).ok_or_else(|| format!("{test_id} is not shown"))?;
         h.engine.post(event);
         match h.engine.run() {
             Verdict::Accepted => Ok(()),
@@ -644,13 +633,12 @@ fn canonical(plan: &Plan, state: &mut Host) -> Result<Option<Host>, String> {
         let get = (work.iter())
             .position(|w| w.method == "GET" && w.url.ends_with(&path))
             .ok_or("no request for the open note")?;
-        let body = json_body(id, title).into_bytes();
-        let v = h
-            .engine
-            .deliver(&work.remove(get).capability, response(body));
-        if v != Verdict::Accepted {
-            return Err(format!("the note reply: {v:?}"));
-        }
+        answer(
+            &mut h,
+            work.remove(get),
+            "note",
+            json_body(id, title).into_bytes(),
+        )?;
     }
     // Both reads keep the last value on failure. Refresh after restoring that value.
     for (target, retry, request) in [
@@ -684,10 +672,7 @@ fn canonical(plan: &Plan, state: &mut Host) -> Result<Option<Host>, String> {
     // A draft typed into a covered note column while no note is open belongs to no note
     // and is typed again into that column.
     if editing {
-        let shown = h.engine.sync(Question::Find {
-            test_id: "title".into(),
-        });
-        if !matches!(shown, Ok(Answered::Node(Some(_)))) {
+        if find(&mut h.engine, "title").is_none() {
             return Ok(None);
         }
         send(&mut h, "title", Some(&draft))?;
@@ -724,7 +709,7 @@ fn note_body(id: &str, title: &str) -> Vec<u8> {
 /// The next step, chosen against what the live engine holds.
 fn propose(rng: &mut Rng, n: &Notes<'_>, basis: &mut Vec<Row>, ids: &mut i64) -> NotesStep {
     let ids_shown: Vec<i64> = basis.iter().map(|r| r.0).collect();
-    let released = |k: &str| n.work.iter().any(|w| kind(w) == k);
+    let released = |k: &str| n.ordinals.iter().any(|&i| kind(&n.released[i]) == k);
     loop {
         return match rng.below(100) {
             0..=13 if !ids_shown.is_empty() => {
@@ -748,7 +733,7 @@ fn propose(rng: &mut Rng, n: &Notes<'_>, basis: &mut Vec<Row>, ids: &mut i64) ->
                 NotesStep::Reply(rng.below(3), "list", list_body(&rows), rule)
             }
             53..=60 if released("note") => {
-                let w = &n.work[n.pick(rng.below(3), Some("note")).unwrap()];
+                let w = &n.released[n.pick(rng.below(3), Some("note")).unwrap()];
                 let id = w.url.rsplit('/').next().unwrap_or("0").to_string();
                 let title = basis
                     .iter()
@@ -975,10 +960,7 @@ fn the_cost_probe_counts_every_row_and_numbers_none() {
     let mut s = Notes::new(&plan, &Config::default());
     s.run(&NotesStep::Reply(0, "list", list_body(&rows), "probe"));
     assert_eq!(s.shown_rows(), 1000);
-    let config = Config {
-        oracles: ["revision"].into_iter().collect(),
-        defect: Some("misnumbered"),
-    };
+    let config = Config::new(["revision"], Some("misnumbered"));
     // The third list's rows reuse the first's slots, so the take issues their numbers.
     let fresh: Vec<Row> = (4..=6).map(|i| (i, format!("Note {i}"))).collect();
     let steps = [
@@ -1008,10 +990,7 @@ fn the_cost_probe_counts_every_row_and_numbers_none() {
 #[ignore = "a probe"]
 fn probe_press_and_back() {
     let plan = plan();
-    let quiet = Config {
-        oracles: BTreeSet::new(),
-        defect: None,
-    };
+    let quiet = Config::new([], None);
     for n in [10i64, 1000, 10_000] {
         let mut s = Notes::new(&plan, &quiet);
         let rows: Vec<Row> = (1..=n).map(|i| (i, format!("Note {i}"))).collect();

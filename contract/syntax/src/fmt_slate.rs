@@ -235,6 +235,7 @@ fn rewrite_declarations_and_blocks_slate(
     let mut paren_depth: i32 = 0;
     let mut bracket_depth: i32 = 0;
     let mut multiline_start = 0;
+    let mut in_routes = false;
 
     while i < lines.len() {
         boundary(out.len(), i, 0);
@@ -299,6 +300,13 @@ fn rewrite_declarations_and_blocks_slate(
             continue;
         }
         multiline_start = i;
+        if indent == 0 {
+            in_routes = code_trimmed
+                .trim_start_matches('\u{feff}')
+                .split_whitespace()
+                .next()
+                == Some("routes");
+        }
 
         // Top-level `shape Name` (indented or braced) -> `type Name = { ... }`
         if indent == 0 && code_trimmed.starts_with("shape ") {
@@ -385,8 +393,7 @@ fn rewrite_declarations_and_blocks_slate(
             }
         }
 
-        // Keep inline `use { ... }`, `type X = { ... }`, test JSON lines (`expect request ... { ... }`),
-        // and inline `match x { ... }` (single-line or multi-line expression `match`) braced!
+        // Braces in imports, types, test payloads and match expressions are part of the syntax.
         let is_inline_match_expr = code_trimmed.ends_with('{')
             && next_line_has_fat_arrow(&lines[i + 1..])
             && scan_raw(code_trimmed)
@@ -396,6 +403,7 @@ fn rewrite_declarations_and_blocks_slate(
             || code_trimmed.starts_with("type ")
             || code_trimmed.starts_with("expect ")
             || code_trimmed.starts_with("respond ")
+            || is_json_step(code_trimmed)
             || (code_trimmed.contains("match ")
                 && !code_trimmed.starts_with("else if ")
                 && code_trimmed.contains('{')
@@ -446,22 +454,17 @@ fn rewrite_declarations_and_blocks_slate(
             continue;
         }
 
-        // Check if the current line is inside an element's continued attribute block
-        // (e.g. a previous line had `k=v` attributes, and THIS line is also `k=v` followed by children).
-        if is_attr_assignment_line(code_trimmed)
-            && !code_trimmed.ends_with('{')
-            && next_non_blank_indent(&lines, i + 1) > indent
-        {
-            // Never put `:` on a continued attribute line!
+        // A route named `collection` or `style` can continue its fields just like any
+        // other route. The declaration rules for those names apply outside `routes`.
+        let route_fields = in_routes && indent > 0 && next_is_assignment(&lines[i + 1..], indent);
+        let continued =
+            is_attr_assignment_line(code_trimmed) && next_non_blank_indent(&lines, i + 1) > indent;
+        if (continued || route_fields) && !code_trimmed.ends_with('{') {
             out.push_str(raw_line);
             out.push('\n');
             i += 1;
             continue;
         }
-        // Also check lines inside a `view` element's continued attribute block: if the
-        // line starts with `attr=value` and is NOT inside a style/theme/provide/chrome block,
-        // never rewrite it as a block header even when followed by deeper children!
-        let _ = code_trimmed;
 
         let rewritten = rewrite_single_line_header(
             code_trimmed,
@@ -622,6 +625,20 @@ fn rewrite_block_head_text(head: &str) -> String {
     h.to_string()
 }
 
+// A route named `answer` or `request` goes straight to its quoted path.
+// A test step has a source kind or HTTP method before the first quote.
+fn is_json_step(code: &str) -> bool {
+    let Some((prefix, _)) = code.split_once('"') else {
+        return false;
+    };
+    let mut words = prefix.split_ascii_whitespace();
+    matches!(words.next(), Some("answer" | "request"))
+        && words
+            .next()
+            .is_some_and(|word| word.bytes().all(|b| b.is_ascii_alphabetic()))
+        && words.next().is_none()
+}
+
 fn strip_block_case_prefix(line: &str) -> Option<&str> {
     let rest = line.strip_prefix("case ")?;
     if rest.contains("=>") {
@@ -718,8 +735,11 @@ fn next_is_continued_attr_only(lines: &[&str], start: usize, parent_indent: usiz
     {
         return false;
     }
-    // Look at the first non-blank, non-comment line inside the child block.
-    for &l in &lines[start..] {
+    next_is_assignment(&lines[start..], parent_indent)
+}
+
+fn next_is_assignment(lines: &[&str], parent_indent: usize) -> bool {
+    for &l in lines {
         let t = l.trim();
         if t.is_empty() || t.starts_with("//") {
             continue;

@@ -4,6 +4,7 @@
 
 use exact_vector::record::{
     try_encode, validate_runtime_wire, Align, Cap, Geometry, Join, Node, Paint, Record, Seg, Shape,
+    RUNTIME_MAX_COMPUTED_DASHES, RUNTIME_MAX_SEGMENTS,
 };
 use std::collections::{BTreeMap, VecDeque};
 
@@ -248,6 +249,24 @@ fn layout_sequence(
     let mut vnodes = Vec::new();
     let mut labels = Vec::new();
     let mut cx = vec![0.0f32; n];
+    // Apple counts a dashed path after it is cut into dashes, two elements
+    // each, against the record's segments. A label box takes ten, a message
+    // five and a message to its own actor four; the lifelines divide the rest. When 6/4 dashes would take more,
+    // lengthen them in the same 3:2, leaving room for a partial dash.
+    let lifeline = (height - pad) - (pad + actor_h);
+    let messages: usize = spec
+        .edges
+        .iter()
+        .map(|e| 4 + usize::from(e.from != e.to))
+        .sum();
+    let taken = 10 * n + messages;
+    let share =
+        (RUNTIME_MAX_SEGMENTS.saturating_sub(taken) / n.max(1)).min(RUNTIME_MAX_COMPUTED_DASHES);
+    let stretch = if 2.0 * (lifeline / 10.0).ceil() <= share as f32 {
+        1.0
+    } else {
+        lifeline / 5.0 / share.saturating_sub(2).max(1) as f32
+    };
 
     for (i, actor) in spec.nodes.iter().enumerate() {
         let x = pad + (i as f32) * (actor_w + col_gap);
@@ -260,7 +279,7 @@ fn layout_sequence(
             ],
             stroke,
             1.0,
-            vec![6.0, 4.0],
+            vec![6.0 * stretch, 4.0 * stretch],
         ));
         labels.push(DiagramTextLabel {
             x,

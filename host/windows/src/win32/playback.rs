@@ -6,8 +6,8 @@ mod audio;
 mod video;
 
 use crate::{AudioEvent, AudioTrack, MediaFiles};
-pub(crate) use audio::Status;
 pub(super) use audio::{button, media_key};
+pub(crate) use audio::{Admission, Status};
 use audio::{Sample, State};
 use std::{
     sync::{mpsc, Arc, Mutex},
@@ -27,7 +27,7 @@ use windows::{
 
 pub(super) struct Playback {
     state: Arc<Mutex<State>>,
-    signal: mpsc::SyncSender<()>,
+    signal: Arc<mpsc::SyncSender<()>>,
 }
 
 impl Playback {
@@ -40,6 +40,9 @@ impl Playback {
         publish: impl Fn(Option<bool>) + Send + 'scope,
     ) -> Self {
         let (signal, incoming) = mpsc::sync_channel(1);
+        let signal = Arc::new(signal);
+        // The open callback must not keep the worker alive after the window closes.
+        let opened = Arc::downgrade(&signal);
         let state = Arc::new(Mutex::new(State::default()));
         let shared = state.clone();
         let wake = Arc::new(wake);
@@ -91,12 +94,12 @@ impl Playback {
                 let latest =
                     |state: &State| state.load == load && state.track.as_ref() == Some(&track);
                 let result = match &mut current {
-                    Some(active) => active.update(&shared, track.paused),
+                    Some(active) => active.update(&shared, wake.as_ref()),
                     None if track.paused => Ok(()),
                     None => runtime.clone().and_then(|_| {
                         let source = files
                             .source(&track.source, video, || shared.lock().unwrap().reader(load))?;
-                        let active = Player::open(load, source, finish.clone(), |player| {
+                        let mut active = Player::open(load, source, finish.clone(), |player| {
                             if timed {
                                 listen(player, load, &shared, &wake, seekable)?;
                             }
@@ -109,12 +112,32 @@ impl Playback {
                                     finish.clone(),
                                 )?;
                             }
+                            if video || shared.lock().unwrap().pending_rate(load).is_some() {
+                                let signal = opened.clone();
+                                let opening = shared.clone();
+                                let reject = finish.clone();
+                                let ready = TypedEventHandler::<MediaPlayer, IInspectable>::new(
+                                    move |sender, _| {
+                                        if video
+                                            && sender
+                                                .as_ref()
+                                                .is_none_or(|p| video::dimensions(p).is_err())
+                                        {
+                                            reject(AudioEvent::Error);
+                                        } else if opening.lock().unwrap().validated(load) {
+                                            if let Some(tx) = signal.upgrade() {
+                                                let _ = tx.try_send(());
+                                            }
+                                        }
+                                        Ok(())
+                                    },
+                                );
+                                player.MediaOpened(&ready)?;
+                            }
                             Ok(())
                         })?;
-                        if latest(&shared.lock().unwrap()) {
-                            active.player.Play()?;
-                            current = Some(active);
-                        }
+                        active.update(&shared, wake.as_ref())?;
+                        current = Some(active);
                         Ok(())
                     }),
                 };
@@ -150,17 +173,24 @@ impl Playback {
     pub(super) fn update(
         &self,
         next: Option<&AudioTrack>,
+        volume: Option<f64>,
+        rate: Option<f64>,
         video: bool,
         minimized: bool,
-        idle: bool,
+        admission: Option<&Admission>,
+        idle: impl FnOnce() -> bool,
     ) -> Option<AudioEvent> {
         let mut state = self.state.lock().unwrap();
         state.video = video;
         state.minimized = minimized;
-        if state.update(next) || state.ready() {
+        let changed = state.request_rate(rate);
+        if state.update_playback(next, volume) || changed || state.ready() {
             let _ = self.signal.try_send(());
         }
-        state.take_event(idle)
+        match admission {
+            Some(gate) => gate.next(&mut state, idle),
+            None => state.take_event(idle()),
+        }
     }
 }
 
@@ -264,15 +294,49 @@ struct Player {
     player: MediaPlayer,
     source: MediaSource,
     paused: bool,
+    volume: Option<f64>,
+    released: bool,
 }
 
 impl Player {
-    fn update(&mut self, shared: &Mutex<State>, paused: bool) -> Result<()> {
+    fn update(&mut self, shared: &Mutex<State>, wake: &dyn Fn()) -> Result<()> {
+        let desired = || shared.lock().unwrap().playback(self.load);
+        let Some(settings @ (paused, volume, validated)) = desired() else {
+            return Ok(());
+        };
+        if self.volume != volume {
+            self.player.SetVolume(volume.unwrap_or(1.))?;
+            self.volume = volume;
+        }
+        // Waiting for MediaOpened also keeps the first Play at the requested speed.
+        let pending = shared.lock().unwrap().pending_rate(self.load);
+        if let Some(speed) = pending {
+            if !validated {
+                return Ok(());
+            }
+            let session = self.player.PlaybackSession()?;
+            let matches = || session.PlaybackRate().ok() == Some(speed);
+            let accepted = matches() || session.SetPlaybackRate(speed).is_ok() && matches();
+            if shared
+                .lock()
+                .unwrap()
+                .rate_result(self.load, speed, accepted)
+            {
+                wake();
+            }
+        }
+        // Recheck after native calls. A changed level or load has its own wake.
+        if validated && !self.released && desired() == Some(settings) {
+            self.player.SetIsMuted(false)?;
+            self.released = true;
+        }
         if self.paused != paused {
             if paused {
                 self.player.Pause()?;
-            } else {
+            } else if desired() == Some(settings) {
                 self.player.Play()?;
+            } else {
+                return Ok(());
             }
             self.paused = paused;
         }
@@ -297,7 +361,9 @@ impl Player {
             load,
             player: MediaPlayer::new()?,
             source,
-            paused: false,
+            paused: true,
+            volume: None,
+            released: false,
         };
         let player = &active.player;
         player.SetAutoPlay(false)?;

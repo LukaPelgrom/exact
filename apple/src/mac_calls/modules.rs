@@ -1,7 +1,7 @@
 //! The VM stays on the worker while an imported operation awaits the UI.
 //! Ordinary operations retain their caller. Shared promises belong to the actor.
 use super::{Answers, Batch, Engine, Interim, Request, Runtime, Ticket};
-use crate::app_modules::Nested;
+use crate::app_modules::{ModuleResult, Nested};
 use exact_js_ibex::LocalCall;
 use std::{collections::BTreeMap, sync::mpsc};
 
@@ -20,9 +20,9 @@ pub(super) struct Dispatch {
 pub(super) struct Completion {
     #[cfg(feature = "data-actor")]
     actor: Option<(ActorOperation, Lease, Ticket)>,
-    ticket: u64,
+    pub(super) ticket: u64,
     id: u64,
-    result: Option<Result<Vec<u8>, String>>,
+    result: Option<ModuleResult>,
 }
 
 impl Dispatch {
@@ -90,7 +90,7 @@ impl Jobs {
                 answers.push((call.capability, reply));
                 continue;
             }
-            let Some(ibex) = runtime.ibex.as_ref().ok().and_then(|vm| vm.carrier()) else {
+            let Ok(ibex) = &runtime.ibex else {
                 answers.push((
                     call.capability,
                     Runtime::unavailable("app worker did not start"),
@@ -102,6 +102,8 @@ impl Jobs {
                 answers.extend(self.actor.start(ibex, call, &lease, &self.dispatch));
                 continue;
             }
+            #[cfg(any(exact_app_http, test))]
+            super::Calls::enter(&runtime.http, Interim::info(&call.capability).ticket);
             let job = ibex.start_local_answer(&call, call.capability.info().kind());
             self.resume(call.capability, job, &mut answers);
         }
@@ -119,7 +121,7 @@ impl Jobs {
         };
         if done
             .result
-            .is_some_and(|result| job.complete(done.id, result).is_ok())
+            .is_some_and(|result| job.complete_reply(done.id, result).is_ok())
         {
             self.resume(capability, job, &mut answers);
         } else {

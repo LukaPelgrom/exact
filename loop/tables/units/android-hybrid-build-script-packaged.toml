@@ -1,0 +1,8 @@
+check = "cargo test -p exact-android --test build_script packaged"
+gate = false
+paths = [
+    "android/hybrid/Cargo.toml",
+    "android/hybrid/build.sh",
+    "android/hybrid/tests/build_script.rs",
+]
+reason = "The package and class cache checks need about 6 s of processor time, more than a blocking unit may measure."

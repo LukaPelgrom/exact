@@ -107,6 +107,33 @@ fn opened(source: &str, draws: Draws) -> World {
     world
 }
 
+#[test]
+fn bounded_state_leaves_the_collection_window_unbounded() {
+    for element in ["string", "Note"] {
+        let source = once(
+            NOTES,
+            "component Notes:",
+            &format!("component Notes:\n  state seen: {element}[1] = []"),
+        );
+        let source = once(
+            &source,
+            "    column:",
+            "    column:\n      text `${seen.length}`",
+        );
+        let mut world = World::with_rows(&source, counting(1), 2);
+        world.open();
+        assert_eq!(world.serve(), [Verdict::Accepted, Verdict::Accepted]);
+        assert_eq!(world.window().len(), 2);
+        let plan = world.engine.engine().plan();
+        let seen = plan
+            .slots
+            .iter()
+            .find(|s| plan.str(s.name) == "seen")
+            .unwrap();
+        assert_eq!(plan.list_maximum(seen.ty), std::num::NonZeroU32::new(1));
+    }
+}
+
 fn held_edit(world: &mut World) -> CollectionWork<exact_engine_origin::CollectionCapability> {
     assert_eq!(world.take(), 1);
     let work = world.held.pop_front().unwrap();

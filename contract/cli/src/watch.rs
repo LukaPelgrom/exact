@@ -253,6 +253,32 @@ pub fn check(file: &File) -> Result<(), Vec<CompileError>> {
     }
 }
 
+/// The watch session has no carrier for the phone's TypeScript calls (LLP 1172.016 E2).
+pub(crate) fn check_app_sources(
+    file: &File,
+    plan: &Plan,
+    sources: &crate::sources::Sources,
+) -> Result<(), Vec<CompileError>> {
+    let sites =
+        std::cell::LazyCell::new(|| contract_syntax::scope::source_sites(&mut file.clone()));
+    let errors: Vec<_> = exact_core_plan::app_source_names(plan)
+        .map(|name| {
+            let site = sites.get(name).copied().unwrap_or(file.components[0].span);
+            let span = file.names.sources.get(&site).copied().unwrap_or(site);
+            sources.resolve(refusal(
+                "contract-typescript-unsupported",
+                format!("The watch entry cannot run `app.ts` to answer `{name}`. Move this call to the phone or use Contract state or bundled data on the watch."),
+                span,
+            ))
+        })
+        .collect();
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(errors)
+    }
+}
+
 /// Compile an app's watch entry (LLP 1126.002 D4): its own file, whose first
 /// component is the root, refused by the watch's admission (D9) and then
 /// compiled as a whole live plan with the main plan's checks, as a terminal

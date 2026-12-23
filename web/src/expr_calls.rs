@@ -1,9 +1,118 @@
 //! Refusal effects of the runner's standard calls, over admitted arguments
 //! and linked capabilities. The plan roster supplies the exhaustive domain.
 
+use super::Disposition;
 use exact_core_eval::{Scope, Step, Trap};
 use exact_plan::bytecode::{stdlib_checks_string_extent, stdlib_list_stepped};
-use exact_plan::{SlotsId, Stdlib, Value};
+use exact_plan::{Opcode, SlotsId, Stdlib, Value};
+
+const ACTION: &str = "an action's parameter or effect, lowered into the page's turn; compared by the press, feed and saves fixtures";
+const GEOMETRY: &str = "an action's layout read; the page carries no layout reader";
+const INTL: &str =
+    "the runner's format tables; the page's Intl output is not yet compared with them";
+const NATIVE: &str = "a native host's command or attributes, with no web carrier";
+
+/// The disposition of operation `op`.
+#[rustfmt::skip]
+pub(crate) const fn opcode(op: Opcode) -> Disposition {
+    use Disposition::*;
+    use Opcode as O;
+    match op {
+        O::Number | O::Bool | O::Str => Lowered("a literal"),
+        O::None => Lowered("null"),
+        O::Some => Lowered("its value; an option inside an option is refused"),
+        O::Unit => Lowered("undefined"),
+        O::LoadSlot => Lowered("the page's state variable"),
+        O::LoadDerive => Lowered("a kept derive slot, pulled from its declared inputs"),
+        O::LoadResource => Lowered("resources[i].value"),
+        O::LoadItem | O::LoadIndex | O::LoadBound => Lowered("the name its enclosing row or arm binds, by depth"),
+        O::Field => Lowered("{0}[i]"),
+        O::Record | O::List => Lowered("[{0},{1}]"),
+        O::Add | O::Concat => Lowered("({0}+{1})"),
+        O::Sub => Lowered("({0}-{1})"),
+        O::Mul => Lowered("({0}*{1})"),
+        O::Div => Lowered("({0}/{1})"),
+        O::Rem => Lowered("({0}%{1})"),
+        O::Neg => Lowered("(-{0})"),
+        O::Eq | O::Ne => Lowered("({0}==={1}) beside a scalar, else equal({0},{1})"),
+        O::Lt => Lowered("({0}<{1})"),
+        O::Le => Lowered("({0}<={1})"),
+        O::Gt => Lowered("({0}>{1})"),
+        O::Ge => Lowered("({0}>={1})"),
+        O::Not => Lowered("(!{0})"),
+        O::Jump | O::JumpIfFalse | O::JumpIfNone => Lowered("a conditional expression or statements, with equal arm stack shapes"),
+        O::Unwrap | O::Pop | O::BindLocal | O::DropLocal | O::Return => Lowered("the stack discipline it states"),
+        O::LoadLocal => Lowered("the local, by its index from the first"),
+        O::Call => Lowered("by the function's own disposition"),
+        O::Map => Lowered("{0}.map((x,i)=>body)"),
+        O::Filter => Lowered("{0}.filter((x,i)=>body)"),
+        O::PendingResource => Lowered("resources[i].pending"),
+        O::FailedResource => Lowered("resources[i].failed"),
+        O::FailureResource => Lowered("resources[i].failure"),
+        O::LoadParam | O::StoreSlot | O::Send | O::Refresh | O::PendingMutation | O::FailedMutation
+        | O::FailureMutation => Elsewhere(ACTION),
+        O::HasMoreResource | O::CappedResource | O::FailedMoreResource | O::PendingMoreResource
+        | O::FailureMoreResource | O::MoreResource | O::RetryResource
+        | O::CurrentResource => Elsewhere("the paginated source schedule and its host differential"),
+        O::Command => Elsewhere("the declared browser command table, released after commit"),
+        O::CallActionProp => Elsewhere("the component factory callback, checked by the framed press fixture"),
+        O::NativeProps => Refused(NATIVE),
+    }
+}
+
+/// The disposition of standard function `f`.
+#[rustfmt::skip]
+pub(crate) const fn function(f: Stdlib) -> Disposition {
+    use Disposition::*;
+    use Stdlib as F;
+    match f {
+        F::Length => Lowered("{0}.length"),
+        F::IsEmpty => Lowered("({0}.length===0)"),
+        F::ToString => Lowered("String({0})"),
+        F::Floor => Lowered("Math.floor({0})"),
+        F::Ceil => Lowered("Math.ceil({0})"),
+        F::Round => Lowered("Math.round({0})"),
+        F::Max => Lowered("Math.max({0},{1})"),
+        F::Min => Lowered("Math.min({0},{1})"),
+        F::Includes => Lowered("{0}.includes({1})"),
+        F::IndexOf => Lowered("{0}.indexOf({1})"),
+        F::StartsWith => Lowered("{0}.startsWith({1})"),
+        F::EndsWith => Lowered("{0}.endsWith({1})"),
+        F::Trim => Lowered("{0}.trim()"),
+        F::ToLowerCase => Lowered("{0}.toLowerCase()"),
+        F::ToUpperCase => Lowered("{0}.toUpperCase()"),
+        F::EncodeURIComponent => Lowered("encodeURIComponent({0})"),
+        F::Join => Lowered("{0}.join({1})"),
+        F::Concat => Lowered("{0}.concat({1})"),
+        F::Flat => Lowered("{0}.flat()"),
+        F::Sum => Lowered("{0}.reduce((s,x)=>s+x,0)"),
+        F::First => Lowered("({0}[0]??null)"),
+        F::At => Lowered("({0}.at({1})??null)"),
+        F::EscapeHtml => Lowered("$escapeHtml({0})"),
+        F::ReplaceAll => Lowered("{0}.replaceAll({1},{2}).toWellFormed()"),
+        F::Split => Lowered("{0}.split({1}).map(p=>p.toWellFormed())"),
+        F::Slice => Lowered("$slice({0},{1},{2})"),
+        F::ParseNumber => Lowered("$num({0})"),
+        F::ToFixed => Lowered("$fixed({0},{1})"),
+        F::Range => Lowered("$range({0})"),
+        F::SortBy => Lowered("$sort({0},{1},{2})"),
+        F::Sin | F::Cos => Refused("Math.sin and Math.cos may differ in the last bits, and Chrome's do from the runner's (sin(2.5)); the page would need the runner's routine"),
+        F::Map | F::Filter => Refused("never a call: the compiler writes the Map and Filter operations"),
+        F::Push | F::Replace | F::Go | F::Open | F::Reset | F::Stack | F::Top | F::Depth | F::SearchParam | F::EncodeRouteSegment
+        | F::Fragment | F::Back | F::Select => Elsewhere("a route function, lowered by routes::call where the page carries a router; compared by the routes check"),
+        F::Params => Refused("the route shell does not collect parameter values across visits"),
+        F::FormatTime => Lowered("$time({0},{1},{2})"),
+        F::FormatDate => Lowered("$date({0},{1},{2})"),
+        F::FormatDay => Lowered("$day({0},{1},{2},{3})"),
+        F::FormatNumber => Lowered("$decimal({0})"),
+        F::FormatDecimal | F::CalendarDiff => Refused(INTL),
+        F::T => Lowered("$t({0},{1},{2})"),
+        F::PerformanceNow => Elsewhere("the elapsed time sampled once for an admitted timer action"),
+        F::Frame | F::Measure | F::RangeFrame | F::ElementFromPoint | F::ElementsFromPoint => Refused(GEOMETRY),
+        F::QuerySelectorAll => Elsewhere("a mounted data selector scoped to the action root"),
+        F::SharedFiles => Refused("a received share's files, which the web host does not receive"),
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum CallCheck {
@@ -69,76 +178,5 @@ impl Scope for CallScope<'_> {
 }
 
 #[cfg(test)]
-#[test]
-fn runner_refusals_are_ordered_standard_calls() {
-    use exact_core_eval::{lower, run};
-    use exact_plan::{asm::Asm, builder::PlanBuilder};
-
-    let mut builder = PlanBuilder::new(exact_kernel_style::SCHEMA_DIGEST, 1);
-    let programs = Stdlib::ALL.map(|function| {
-        let mut code = Asm::new();
-        for i in 0..function.arity() {
-            code.load_param(i as u16);
-        }
-        code.call(function);
-        (function, builder.code(code))
-    });
-    let plan = builder.finish().unwrap();
-    const MAX_LIST_STEPS: usize = 65_536;
-    let large = MAX_LIST_STEPS + 1;
-    let number = Value::Number(1.);
-    let numbers = Value::list(vec![number.clone(); large]);
-    let words = Value::list(vec![Value::str("a"); large]);
-    let nested = Value::list(vec![numbers.clone()]);
-    let text = Value::str(&"a".repeat(large));
-    let variants = [&numbers, &words, &nested];
-    let mut refuses = Vec::new();
-    for (function, code) in programs {
-        let Ok(steps) = lower(plan.code(code)) else {
-            continue;
-        };
-        for (variant, list) in variants.into_iter().enumerate() {
-            let mut args = function
-                .params()
-                .iter()
-                .enumerate()
-                .map(|(i, ty)| match *ty {
-                    "any" | "list<number>" if i == 0 => list.clone(),
-                    "any" if variant == 0 => Value::list(Vec::new()),
-                    "any" => Value::str("missing"),
-                    "number" => Value::Number(if i == 1 { 0. } else { large as f64 }),
-                    "string" if i == 0 && variant == 0 => Value::str(""),
-                    "string" if i == 0 => text.clone(),
-                    _ => Value::str(""),
-                })
-                .collect::<Vec<_>>();
-            if function.localized() {
-                args.push(Value::str(""));
-            }
-            let mut scope = CallScope { params: &args };
-            if matches!(run(&steps, &plan, &mut scope), Err(error) if !matches!(error, Trap::TypeMismatch { .. } | Trap::MissingCapability { .. }))
-            {
-                refuses.push(function);
-                break;
-            }
-        }
-    }
-    let unordered = |classified: fn(Stdlib) -> bool| {
-        refuses
-            .iter()
-            .copied()
-            .filter(|f| !classified(*f))
-            .collect::<Vec<_>>()
-    };
-    println!(
-        "{} standard calls, {} observed runner refusals: {refuses:?}",
-        Stdlib::ALL.len(),
-        refuses.len()
-    );
-    assert!(refuses.len() >= 8);
-    assert_eq!(unordered(can_refuse), []);
-    assert_eq!(
-        unordered(|f| f != Stdlib::EncodeRouteSegment && can_refuse(f)),
-        [Stdlib::EncodeRouteSegment],
-    );
-}
+#[path = "expr_calls_tests.rs"]
+mod tests;

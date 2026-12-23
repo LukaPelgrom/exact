@@ -1,9 +1,14 @@
+<!-- Published on exact.expo.dev. Keep contributor notes, LLPs, and checklists in README.md or issues/. -->
+
 # Recipe: data the app ships
 
-Pure-Contract apps declare build-time static `.json`, `.md`, or `.txt` files directly with top-level
-`data <name>: <Type> from "./path"` (`LLP 1234`): strictly validated against Contract types at
-compile time, zero JavaScript runtime, works on every host and `--static-web` (including 0-JS
-`render=build pages=…` prerendering, `LLP 1235`).
+Ship a JSON, Markdown or text file with the app and read it in Contract, with its types checked at build time.
+
+**Targets** Web, iOS, Android, macOS, Linux
+
+Declare a `.json`, `.md` or `.txt` file with a top-level `data <name>: <Type> from "./path"`. The
+build checks it against its Contract type, and reading it needs no JavaScript. On the web it also
+works on pages rendered at build time (`render=build pages=…`).
 
 ```contract
 type City = {
@@ -23,19 +28,18 @@ component Cities:
           text(c.country, color="-exact-secondary-label")
 ```
 
-`cities.json`, beside `app.contract` (relative path inside the app root, <= 16 MiB; unknown and
-duplicate JSON keys are refused at compile time):
+Put `cities.json` beside `app.contract`. The path is relative and stays inside the app's folder. A
+file can be up to 16 MiB. The build refuses unknown and duplicate JSON keys.
 
 ```json cities.json
 [{ "id": "1", "name": "Lyon", "country": "France" }, { "id": "2", "name": "Osaka", "country": "Japan" }]
 ```
 
 - Share static data across `.contract` files via `use cities from "./cities.contract"`.
-- An edit to the JSON or Markdown file invalidates `SourceGraph` and `inputs_sha256` automatically.
-- When an app already has an `app.ts` data module that transforms or indexes JSON dynamically,
-  `import cities from './cities.json'` in `app.ts` still works with no grant.
-- A file read by path at run time (large, binary, or opened by a native module) is
-  app.json's `host.ios.resources` (and `.macos`), read with `fs.read bundle:/Resources/…`
-  ([files and grants](files-and-grants.md)). Its `from` is a directory of its own
-  (`data-files/`), never one Exact owns: `assets/` `deck/` `gpu/` `fonts/` `strings/`
-  `web/` `apple/` `linux/` `src/` `data/` `modules/` `node_modules/` `target/` `dist/`.
+- To transform or index the data in TypeScript, pass it to a function in `app.ts`:
+  `resource names = cityNames(cities) as shape string[] else empty()`. It needs no grant. The
+  web refuses a function that imports the JSON file itself.
+- For a file that a native module opens at run time, list it in `host.ios.resources` or
+  `host.macos.resources` in `app.json` and read it in Swift with `Bundle.main`
+  ([files and grants](files-and-grants.md)). `from` is any file or folder in the app except
+  secrets and signing keys.

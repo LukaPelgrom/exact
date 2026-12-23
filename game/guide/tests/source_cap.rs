@@ -37,7 +37,10 @@ fn every_chapter_counts_toward_the_source_ceiling() {
     let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
     let total = source_lines(&src, None);
     assert!(counts_every_chapter(total));
-    assert!(total <= 1300, "{total} guide source lines exceed 1,300. A chapter that needs more raises the ceiling in the same change.");
+    assert!(
+        total <= 1300,
+        "{total} guide source lines exceed 1,300. A chapter that needs more raises the ceiling in the same change."
+    );
 }
 
 #[test]

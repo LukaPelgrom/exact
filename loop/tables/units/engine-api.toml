@@ -7,6 +7,7 @@ gate = true
 
 paths = [
   "engine/api",
+  "engine/core/src/forward.rs",
   "apps/navigation-forms/app.contract",
   "apps/navigation-forms/data/item.json",
   "apps/navigation-forms/data/item-2.json",

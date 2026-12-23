@@ -150,8 +150,10 @@ fn page(baked: &Path) -> Vec<Vec<u8>> {
     );
     let wanted: Vec<u64> = s
         .output
-        .chunks_exact(8)
-        .map(|d| u64::from_le_bytes(d.try_into().unwrap()))
+        .as_chunks::<8>()
+        .0
+        .iter()
+        .map(|d| u64::from_le_bytes(*d))
         .collect();
     for digest in wanted {
         s.bytes = read(&format!("records/{digest:016x}"));

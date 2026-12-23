@@ -14,15 +14,17 @@ pub enum Format {
     Italic,
     Code,
     Strike,
+    Link,
     Task,
     ToggleTask,
     Heading(u8),
     Bullet,
     Ordered,
     Quote,
+    Indent,
+    Outdent,
 }
 
-#[cfg(windows)]
 pub(super) struct Formatting {
     pub at: Range<usize>,
     pub text: String,
@@ -308,13 +310,33 @@ fn restarts(source: &str, count: usize) -> String {
         .collect()
 }
 
+// Join the shared command's edits into one undoable replacement.
+fn splice(rope: &Rope, base: usize, edit: md::Edit) -> Option<Formatting> {
+    let mut parts = edit.replacements.into_iter();
+    let (first, mut text) = parts.next()?;
+    let start = base + first.start as usize;
+    let mut end = base + first.end as usize;
+    for (span, replacement) in parts {
+        let from = rope.utf16_cu_to_char(end);
+        let to = rope.utf16_cu_to_char(base + span.start as usize);
+        text.extend(rope.slice(from..to).chars());
+        text.push_str(&replacement);
+        end = base + span.end as usize;
+    }
+    Some(Formatting {
+        at: start..end,
+        text,
+        selection: base + edit.selection.start as usize..base + edit.selection.end as usize,
+    })
+}
+
 impl Document {
     pub fn with_markdown(mut self) -> Self {
         self.markdown = Some(Index::new(&self.text));
         self
     }
 
-    /// A complete list continuation or exit. Other positions use a literal break.
+    /// Split, continue or exit one list item. Other positions use a literal break.
     pub fn list_break(&self) -> Option<(Range<usize>, String)> {
         let index = self.markdown.as_ref()?;
         if self.marked.is_some() || !self.selection.is_empty() {
@@ -328,23 +350,27 @@ impl Document {
         // Limit parsing before copying. A contiguous list can span the file.
         let line = crate::content(self.text.line(row));
         let start = self.text.char_to_utf16_cu(self.text.line_to_char(row));
-        if line.len_bytes() > 4096 || start + line.len_utf16_cu() != caret {
+        if line.len_bytes() > 4096 || start + line.len_utf16_cu() < caret {
             return None;
         }
         let source = line.to_string();
         if !md::starts_list_item(&source) {
             return None;
         }
-        let end = (caret - start) as u32;
-        let edit = md::edit(&source, md::Range::caret(end), md::Command::Newline);
-        let [(span, text)] = edit.replacements.as_slice() else {
-            return None;
-        };
-        if span.end == end && span.start == 0 && text.is_empty() {
-            return Some((start..caret, String::new()));
+        let pos = md::Range::caret((caret - start) as u32);
+        let edit = md::edit(&source, pos, md::Command::Newline);
+        let Formatting {
+            at,
+            text,
+            selection,
+        } = splice(&self.text, start, edit)?;
+        if text.is_empty() {
+            return (at == (start..caret)).then_some((at, text));
         }
-        (span.start == end && span.end == end && self.fits(0, text.encode_utf16().count()))
-            .then(|| (caret..caret, text.clone()))
+        let inserted = text.encode_utf16().count();
+        // The host places the caret at the end of a replacement.
+        (text != "\n" && selection.end == at.start + inserted && self.fits(at.len(), inserted))
+            .then_some((at, text))
     }
 
     pub fn markdown(&self) -> Option<Markdown> {
@@ -366,7 +392,96 @@ pub struct Markdown {
     styled: md::Styled,
 }
 
+/// The heading destinations for one immutable Markdown snapshot.
+pub struct Outline {
+    text: Rope,
+    rows: Vec<(u32, Option<std::num::NonZeroU32>)>,
+}
+
+/// Line numbers start at one. Parents are zero-based outline indices.
+pub struct Heading<'a> {
+    pub line: usize,
+    pub level: u8,
+    pub caret: usize,
+    pub parent: Option<usize>,
+    text: RopeSlice<'a>,
+}
+
+impl Heading<'_> {
+    pub fn title(&self) -> impl Iterator<Item = char> + '_ {
+        self.text.chars()
+    }
+}
+
+impl Outline {
+    pub fn len(&self) -> usize {
+        self.rows.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.rows.is_empty()
+    }
+
+    /// Section containing the UTF-16 caret, including its marker.
+    pub fn current(&self, caret: usize) -> Option<usize> {
+        let at = self.text.try_utf16_cu_to_char(caret).ok()?;
+        let line = self.text.char_to_line(at);
+        let end = self.text.line_to_char(line) + crate::content(self.text.line(line)).len_chars();
+        self.rows
+            .partition_point(|&(start, _)| start as usize <= end)
+            .checked_sub(1)
+    }
+
+    pub fn heading(&self, item: usize) -> Option<Heading<'_>> {
+        let &(start, parent) = self.rows.get(item)?;
+        let at = start as usize;
+        let line = self.text.char_to_line(at);
+        let source = crate::content(self.text.line(line));
+        // Three spaces, six hashes and a separator determine the level.
+        let (level, _) = md::heading_bytes(source.bytes().take(10))?;
+        Some(Heading {
+            line: line + 1,
+            level,
+            caret: self.text.char_to_utf16_cu(at),
+            parent: parent.map(|p| p.get() as usize - 1),
+            text: source.slice(at - self.text.line_to_char(line)..),
+        })
+    }
+}
+
 impl Markdown {
+    fn heading_marker(&self, row: usize, line: RopeSlice<'_>) -> Option<(u8, usize)> {
+        if !matches!(line.get_byte(0), Some(b'#' | b' ')) {
+            return None;
+        }
+        let marker = md::heading_bytes(crate::content(line).bytes())?;
+        (!self.index.in_code_or_table(row)).then_some(marker)
+    }
+
+    /// Build an outline off the UI thread. Retain offsets and parents,
+    /// so titles and the rest of the source stay in the shared rope.
+    pub fn outline(&self, mut cancelled: impl FnMut() -> bool) -> Option<Outline> {
+        let mut rows = Vec::new();
+        let mut parents = [None; 6];
+        let mut start = 0;
+        for (i, line) in self.text.lines().enumerate() {
+            if i % 256 == 0 && cancelled() {
+                return None;
+            }
+            if let Some((level, marker)) = self.heading_marker(i, line) {
+                let depth = level as usize;
+                // Document positions fit in a signed 32-bit UTF-16 offset.
+                rows.push(((start + marker) as u32, parents[depth - 1]));
+                parents[depth..].fill(std::num::NonZeroU32::new(rows.len() as u32));
+            }
+            start += line.len_chars();
+        }
+        Some(Outline {
+            text: self.text.clone(),
+            rows,
+        })
+    }
+
     /// Find the next or previous heading's text in UTF-16 units.
     /// Wrap once, skipping the line containing the caret.
     pub fn heading_from(&self, caret: usize, back: bool) -> Option<usize> {
@@ -400,11 +515,10 @@ impl Markdown {
                     }
                     let at = offset + i;
                     let n = text.byte_to_line(at);
-                    if at - text.line_to_byte(n) > 3 || self.index.in_code_or_table(n) {
+                    if at - text.line_to_byte(n) > 3 {
                         return None;
                     }
-                    let line = crate::content(text.line(n));
-                    let (_, marker) = md::heading(&line.to_string())?;
+                    let (_, marker) = self.heading_marker(n, text.line(n))?;
                     Some(text.char_to_utf16_cu(text.line_to_char(n)) + marker)
                 };
                 let mut hashes = chunk.match_indices('#');
@@ -424,8 +538,7 @@ impl Markdown {
         None
     }
 
-    // Parse from a known restart. Fold the two delimiters and the text
-    // between them into one undoable splice, leaving both margins intact.
+    // Parse from a known restart without touching the margins.
     #[cfg(windows)]
     pub(super) fn format(&self, at: Range<usize>, format: Format) -> Option<Formatting> {
         let block = |p| {
@@ -442,30 +555,18 @@ impl Markdown {
             Format::Italic => md::Command::Italic,
             Format::Code => md::Command::Code,
             Format::Strike => md::Command::Strike,
+            Format::Link => md::Command::Link(String::new()),
             Format::Task => md::Command::Task,
             Format::ToggleTask => md::Command::ToggleTask,
             Format::Heading(level) => md::Command::Heading(level),
             Format::Bullet => md::Command::Bullet,
             Format::Ordered => md::Command::Ordered,
             Format::Quote => md::Command::Quote,
+            Format::Indent => md::Command::Indent,
+            Format::Outdent => md::Command::Outdent,
         };
         let local = md::Range::new((at.start - base) as u32, (at.end - base) as u32);
-        let edit = md::edit(&source, local, command);
-        let start = base + edit.replacements.first()?.0.start as usize;
-        let mut end = start;
-        let mut text = String::new();
-        for (span, replacement) in edit.replacements {
-            let from = self.text.utf16_cu_to_char(end);
-            let to = self.text.utf16_cu_to_char(base + span.start as usize);
-            text.extend(self.text.slice(from..to).chars());
-            text.push_str(&replacement);
-            end = base + span.end as usize;
-        }
-        Some(Formatting {
-            at: start..end,
-            text,
-            selection: base + edit.selection.start as usize..base + edit.selection.end as usize,
-        })
+        splice(&self.text, base, md::edit(&source, local, command))
     }
 
     /// Search the same UTF-16 runs that DirectWrite receives. A caret

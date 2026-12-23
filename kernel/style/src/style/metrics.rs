@@ -254,7 +254,7 @@ mod tests {
         assert_eq!(card.resolve(false), crate::style::Color(0xf9f9_f9ff));
         assert_eq!(card.resolve(true), crate::style::Color(0x2727_27ff));
         assert!(matches!(card, crate::ColorValue::Platform(_)));
-        // The web shares iOS metrics except for heading emphasis and the
+        // The web shares iOS metrics except for list closing space, heading emphasis and the
         // grouped header's font, which uses the weighted face on iOS.
         for m in METRICS {
             let emphasis = match m.name {
@@ -274,6 +274,12 @@ mod tests {
                     [Number(weight); 3],
                     "{}",
                     m.name
+                );
+            } else if m.name == "grouped-list-bottom" {
+                assert_eq!(m.ios, Number(20.0));
+                assert_eq!(
+                    [m.macos, m.web, m.neutral, m.material, m.terminal],
+                    [Number(0.0); 5]
                 );
             } else if m.name == "grouped-header-font" {
                 assert_eq!(m.ios, Text("1rem"));
@@ -389,6 +395,7 @@ mod tests {
             "header-top" => &[Top],
             n if n.ends_with("-color") => &[TextColor],
             n if n.ends_with("-tint") => &[TintColor],
+            "grouped-list-bottom" => &[PaddingBottom],
             "grouped-section-width" => &[Width],
             "grouped-section-max-width" => &[MaxWidth],
             "grouped-header-font" | "grouped-footer-font" => &[FontSize],
@@ -414,7 +421,7 @@ mod tests {
     }
 
     /// The length properties among [`written_on`]'s.
-    const LENGTH_ROWS: [StyleId; 14] = {
+    const LENGTH_ROWS: [StyleId; 15] = {
         use StyleId::*;
         [
             Top,
@@ -428,6 +435,7 @@ mod tests {
             BorderWidthTop,
             BorderWidthBottom,
             PaddingTop,
+            PaddingBottom,
             PaddingLeft,
             MarginTop,
             MarginLeft,
@@ -446,7 +454,7 @@ mod tests {
             assert_eq!(m.length, by_name, "{}", m.name);
             marked += usize::from(m.length);
         }
-        assert_eq!(marked, 58);
+        assert_eq!(marked, 59);
         // A `length` row is a length too; a `number` row is not.
         assert!(METRICS
             .iter()

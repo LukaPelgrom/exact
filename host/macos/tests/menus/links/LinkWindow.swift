@@ -148,6 +148,69 @@ extension ExactMacAppDelegate {
     precondition(registry.liveCount == 4)
     precondition(registry.findWindow(sessionId: 6, targetId: nil) === compose)
     checkMinimum(compose)
+    window.resignKey()
+    compose.becomeKey()
+    let share = NSEvent.keyEvent(
+      with: .keyDown, location: .zero, modifierFlags: [.command, .shift], timestamp: 0,
+      windowNumber: compose.windowNumber, context: nil, characters: "S",
+      charactersIgnoringModifiers: "S", isARepeat: false, keyCode: 1)!
+    let bar = NSApp.mainMenu!
+    guard let archive = bar.items.compactMap({ $0.submenu?.item(withTitle: "Archive") }).first,
+      let target = archive.target as? MacMenuHost, let action = archive.action
+    else { fatalError("missing Archive command") }
+    archive.menu?.update()
+    precondition(!archive.isEnabled && !target.validateMenuItem(archive))
+    _ = target.perform(action, with: archive)
+    guard bar.performKeyEquivalent(with: share), let panel = compose.sessionView?.snapshot,
+      panel.order.contains(where: { panel.text($0) == "Shared 1" })
+    else { fatalError("the menu bar missed the toolbar shortcut") }
+    _ = bar.performKeyEquivalent(with: share)
+    guard !compose.performKeyEquivalent(with: share),
+      panel.order.contains(where: { panel.text($0) == "Shared 1" })
+    else { fatalError("disabled toolbar shortcut fired") }
+    guard let root = compose.sessionView else { fatalError("missing command host") }
+    let editor = NSTextView(frame: NSRect(x: 0, y: 0, width: 200, height: 60))
+    root.addSubview(editor)
+    editor.string = "abcd"
+    precondition(compose.makeFirstResponder(editor))
+    func moved(_ count: Int) -> Bool {
+      guard let scene = root.snapshot else { return false }
+      return scene.order.contains { scene.text($0) == "Moved \(count)" }
+    }
+    precondition(moved(0), "covered item without a shortcut fired")
+    func arrow(_ value: Int, _ code: UInt16, _ shift: Bool) -> NSEvent {
+      let key = String(UnicodeScalar(value)!)
+      var flags: NSEvent.ModifierFlags = [.command, .numericPad, .function]
+      if shift { flags.insert(.shift) }
+      return NSEvent.keyEvent(
+        with: .keyDown, location: .zero, modifierFlags: flags, timestamp: 0,
+        windowNumber: compose.windowNumber, context: nil, characters: key,
+        charactersIgnoringModifiers: key, isARepeat: false, keyCode: code)!
+    }
+    let arrows = [
+      (NSLeftArrowFunctionKey, UInt16(123)), (NSRightArrowFunctionKey, 124),
+      (NSUpArrowFunctionKey, 126), (NSDownArrowFunctionKey, 125),
+    ]
+    for (value, code) in arrows {
+      for shift in [false, true] {
+        let event = arrow(value, code, shift)
+        editor.setSelectedRange(NSRange(location: 2, length: 0))
+        precondition(!bar.performKeyEquivalent(with: event), "menu took the editor's arrow")
+        compose.sendEvent(event)
+        precondition(moved(0), "window took the editor's arrow")
+        let start = code == 123 || code == 126
+        let range = NSRange(location: start ? 0 : (shift ? 2 : 4), length: shift ? 2 : 0)
+        precondition(editor.selectedRange() == range, "wrong selection for \(event)")
+      }
+    }
+    precondition(compose.makeFirstResponder(root))
+    editor.removeFromSuperview()
+    precondition(bar.performKeyEquivalent(with: arrow(NSLeftArrowFunctionKey, 123, false)))
+    precondition(moved(1))
+    compose.sendEvent(arrow(NSRightArrowFunctionKey, 124, true))
+    precondition(moved(2))
+    compose.resignKey()
+    window.becomeKey()
     compose.styleMask = [.borderless, .resizable]
     checkMinimum(compose)
     let settingsBefore = app.items.first { $0.keyEquivalent == "," }!

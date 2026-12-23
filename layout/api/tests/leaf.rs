@@ -268,6 +268,96 @@ fn cached_leaf_follows_its_current_formatting_context() {
 }
 
 #[test]
+fn size_containment_replaces_both_natural_dimensions_and_the_host_ratio() {
+    let mut tree = SimpleTree::default();
+    let mut style = BoxStyle {
+        leaf_sizing: LeafSizing::Replaced {
+            ratio_from_host: true,
+        },
+        aspect_ratio: Some(AspectRatio::new(2., 1.)),
+        padding: [LengthValue::Px(2.); 4],
+        ..Default::default()
+    };
+    let original = style.clone();
+    let node = tree.insert(None, style.clone());
+    let mut image = LeafMetrics::fixed([px(80), px(40)]);
+    image.ratio = Some(2.);
+    post(&mut tree, node, Rc::new(image));
+    let releases = LayoutReleases::default();
+    let mut job = releases.job(1, 1, tree, registry());
+    let size = |job: &mut LayoutJob| {
+        let id = layout(job, node).unwrap();
+        let size = job.arena().get(id).size;
+        [size.width, size.height]
+    };
+    assert_eq!(size(&mut job), [px(84), px(44)]);
+    let resize = |job: &mut LayoutJob, next: BoxStyle| {
+        job.begin_txn();
+        job.txn_set_style(node, next);
+        while !job.commit_txn(&mut Budget::new(1)) {}
+        size(job)
+    };
+    for (inline, block, expected) in [
+        (None, None, [4, 4]),
+        (Some(px(37)), None, [41, 4]),
+        (None, Some(px(23)), [4, 27]),
+        (Some(px(37)), Some(px(23)), [41, 27]),
+    ] {
+        *style.size_containment_mut() = SizeContainment { inline, block };
+        assert_eq!(resize(&mut job, style.clone()), expected.map(px));
+    }
+    let mut authored = style.clone();
+    authored.leaf_sizing = LeafSizing::Replaced {
+        ratio_from_host: false,
+    };
+    authored.size[0] = LengthValue::Px(30.);
+    assert_eq!(resize(&mut job, authored), [px(34), px(19)]);
+    style.size = [LengthValue::Keyword(SizeKeyword::MaxContent); 2];
+    style.max_size[0] = LengthValue::Px(31.);
+    style.min_size[1] = LengthValue::Px(29.);
+    assert_eq!(resize(&mut job, style), [px(35), px(33)]);
+    assert_eq!(resize(&mut job, original), [px(84), px(44)]);
+}
+
+#[test]
+fn a_contained_object_waits_for_its_host() {
+    struct Refuses;
+    impl MeasureLeaf for Refuses {
+        fn measure(&self, _: [Option<LayoutUnit>; 2]) -> Result<LeafMetrics, LeafFailure> {
+            Err(LeafFailure::Unavailable)
+        }
+    }
+    let unavailable = Err(LayoutRefusal::Leaf(LeafFailure::Unavailable));
+    let mut tree = SimpleTree::default();
+    let mut style = BoxStyle {
+        leaf_sizing: LeafSizing::Replaced {
+            ratio_from_host: true,
+        },
+        ..Default::default()
+    };
+    *style.size_containment_mut() = SizeContainment {
+        inline: Some(px(37)),
+        block: Some(px(23)),
+    };
+    let node = tree.insert(None, style);
+    let image = Rc::new(LeafMetrics::fixed([px(80), px(40)]));
+    post(&mut tree, node, image.clone());
+    let releases = LayoutReleases::default();
+    let mut job = releases.job(1, 1, tree, registry());
+    assert_eq!(width(&mut job, node), px(37));
+    job.write(move |tree| {
+        let mut text = TextStyle::default();
+        text.font.size = 20.;
+        tree.set_text_style(node, text);
+    });
+    assert_eq!(layout(&mut job, node), unavailable);
+    job.write(move |tree| post(tree, node, Rc::new(Refuses)));
+    assert_eq!(layout(&mut job, node), unavailable);
+    job.write(move |tree| post(tree, node, image));
+    assert_eq!(width(&mut job, node), px(37));
+}
+
+#[test]
 fn a_leaf_answers_intrinsic_offers_on_both_axes() {
     let mut tree = SimpleTree::default();
     let node = tree.insert(None, BoxStyle::default());

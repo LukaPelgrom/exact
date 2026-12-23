@@ -221,7 +221,7 @@ fn indexed_png(w: u32, h: u32, rgba: &[u8]) -> Option<Vec<u8>> {
     let mut rows = Vec::new();
     for row in rgba.chunks_exact(w as usize * 4) {
         rows.push(0);
-        for p in row.chunks_exact(4) {
+        for p in row.as_chunks::<4>().0 {
             rows.push(sorted[sorted.binary_search_by(|s| s.0[..].cmp(p)).ok()?].1);
         }
     }

@@ -415,6 +415,7 @@ fn fixed(width: i32, m: Measurement) -> LeafMetrics {
     let u = LayoutUnit::from_raw;
     let mut out = LeafMetrics::fixed([u(width), u(m.height)]);
     out.baseline = Some(u(m.baseline).min(u(m.height)));
+    out.widest_line = u(m.width);
     out.contributions[0] = MinMaxSizes {
         min_content: u(width),
         max_content: u(width),

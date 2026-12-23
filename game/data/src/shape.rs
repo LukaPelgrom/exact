@@ -153,6 +153,20 @@ pub struct Variant {
     pub planned: Planned,
 }
 
+/// The first field of a build's type that a saved shape does not fit.
+#[doc(hidden)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Reshaped {
+    pub ty: &'static str,
+    /// The field's name, after its variant's in an enum: `gold`, `Hit.by`.
+    pub field: String,
+    pub tag: u32,
+    /// Whether a record declares more fields than were saved. It is false for a
+    /// variant, and below an enum that gained or lost one: a variant added or moved
+    /// gives the saved value another's fields, which defaults would accept.
+    pub grew: bool,
+}
+
 /// The id under which one variant's fields are recorded, as a record's are.
 pub const fn variant_id(enum_id: u64, tag: u32) -> u64 {
     let mut h = Hasher::new();
@@ -430,6 +444,60 @@ impl Shape {
             }
             (a, b) if a == b => Ok(()),
             _ => Err(DecodeError::Reshaped { ty }),
+        }
+    }
+
+    /// Where a value saved in this shape first stops fitting `current`, a build's
+    /// shape with its names, once [`Shape::evolved`] has refused it as reshaped.
+    /// `None` where the difference is in no field.
+    #[doc(hidden)]
+    pub fn reshaped(&self, current: &Shape) -> Option<Reshaped> {
+        fn within(
+            saved: &[Field],
+            now: &[Field],
+            by_tag: bool,
+            name: impl FnOnce(&Field) -> Reshaped,
+        ) -> Option<Reshaped> {
+            for f in saved {
+                let Some(n) = now.iter().find(|n| n.tag == f.tag) else {
+                    continue;
+                };
+                let wire = &mut Wire::default();
+                if f.shape.evolved(&n.shape, 0, wire).is_err() {
+                    return f.shape.reshaped(&n.shape).or_else(|| Some(name(n)));
+                }
+            }
+            let mut tags = saved.iter().map(|f| f.tag);
+            let moved = now.iter().find(|n| tags.next() != Some(n.tag));
+            moved.filter(|_| by_tag).map(name)
+        }
+        match (self, current) {
+            (Shape::Seq(a, _), Shape::Seq(b, _)) | (Shape::Option(a), Shape::Option(b)) => {
+                a.reshaped(b)
+            }
+            (Shape::Array(a, n), Shape::Array(b, m)) if n == m => a.reshaped(b),
+            (Shape::Record(a), Shape::Record(b)) if a.id == b.id => {
+                within(&a.fields, &b.fields, false, |n| Reshaped {
+                    ty: b.name,
+                    field: n.name.to_string(),
+                    tag: n.tag,
+                    grew: b.fields.len() > a.fields.len(),
+                })
+            }
+            (Shape::Enum(a), Shape::Enum(b)) if a.id == b.id => {
+                let mut at = a.variants.iter().find_map(|v| {
+                    let now = b.variants.iter().find(|n| n.tag == v.tag)?;
+                    within(&v.fields, &now.fields, !now.planned.0, |n| Reshaped {
+                        ty: b.name,
+                        field: format!("{}.{}", now.name, n.name),
+                        tag: n.tag,
+                        grew: false,
+                    })
+                })?;
+                at.grew &= a.variants.len() == b.variants.len();
+                Some(at)
+            }
+            _ => None,
         }
     }
 

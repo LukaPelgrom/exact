@@ -1,5 +1,8 @@
 # A game in a canvas
 
+To host a game on a page, read [Host a game on the web](../guide/WEB.md). These
+are notes for people who change this host.
+
 LLP 1183 D9 to D13 and LLP 1183.000 F3, F5, F8 govern this host.
 Acceptance: `bun game/web/check.mjs`. Each name in `tests/browser.mjs` is a
 retained mutation, run with `--seed NAME`; that command must fail its behaviour.
@@ -205,27 +208,20 @@ generated `protocol.mjs`; unknown fields and invalid types are refused.
 `next_tick` reads the core's admission index: the number of completed ticks,
 before the next tick increments it. The host keeps no duplicate tick counter.
 
-Set `frameRate: true` in `page.mjs` to measure how often the canvas worker
-submits a picture. A delivery leaves out the listener and its messages by
-default. Development pages always offer the listener.
+For `frameRate: true` and `game.onFrame`, see
+[Measure the frame rate](../guide/WEB.md#measure-the-frame-rate). The first
+`Presentation` reply starts the clock, each subsequent picture adds one
+interval, and commits without a picture do not count. Changing the clock,
+suspending, losing the device or replacing the listener starts a fresh sample.
 
-With an `<output id="rate">` beside the canvas, display the rate like this.
-
-```js
-const counter = document.querySelector('#rate')
-await game.onFrame(({ frames, fps }) => {
-  counter.textContent = `${fps.toFixed(1)} fps over ${frames} intervals`
-})
-```
-
-The first `Presentation` reply starts the clock. Each subsequent picture
-adds one interval. After at least 500 ms the worker sends `{ frames, fps }`
-and uses the last picture to start the next sample. `frames` counts intervals
-and `fps` divides that count by elapsed seconds. A commit without a picture
-doesn't count. This measures submissions independently of display scanout
-and the page's animation callbacks. The listener never starts a draw.
-Changing the clock, suspending, losing the device or replacing the listener
-starts a fresh sample. Call `await game.onFrame(null)` to stop measuring.
+A development sample also reports `progress` as `{ ticks, spanMs }`. It compares
+the simulation tick after the first and last live turns in the window, even if
+a turn drew nothing. Adjacent windows share their last reading. After rest or a
+reload, the next live turn starts a new span. Without two distinct clock readings
+`progress` is null. Divide `ticks * 1000` by `spanMs` to check the tick rate. For
+example a game can advance 60 ticks per second while showing 18 pictures per
+second. A low rate can also mean the game paused. The span uses the game clock,
+so it cannot tell you when the screen updated or how long a pending turn will take.
 
 Development pages also include each interval in milliseconds in `intervals`.
 `gpuFrames` counts the pictures whose pass timings arrived before the sample
@@ -273,7 +269,18 @@ are separate bounded steps. Each group ends before the next browser starts.
 The visibility check uses its own browser without automation focus emulation.
 Each invocation serves a private build directory on an assigned loopback port, so
 concurrent development and delivery builds cannot replace a page's files.
-`GAME_WEB_DIST` selects the build output directory; its default is `game/web/dist`.
+By default each page writes to its own output directory. Set `GAME_WEB_DIST`
+to choose a different one. A rebuild clears earlier outputs before compilation.
+To keep a playable build available during a revision, leave its server running
+and build the candidate in a separate directory. From the engine checkout run
+
+```sh
+candidate=$(mktemp -d) && GAME_WEB_DIST="$candidate" bun game/web/build.mjs --game drift --development
+```
+
+Serve `"$candidate"` only after the command succeeds. Check movement before
+switching the link you share. An interrupted build can leave a directory with only a partial
+`bytes.json`.
 
 `bun game/web/tests/deadlines.test.mjs` runs four retained nonsettling steps through
 `check.mjs`: launch, page navigation, acceptance and close. Each has a one-second
@@ -281,95 +288,20 @@ seeded deadline; the close seed withholds completion after the child has exited.
 The parent gives each invocation 15 seconds and verifies its
 nonzero exit, named refusal, dead browser PID, closed port and removed directory.
 
-## Sharing the keyboard with a page
+## Touch ownership
 
-Pass the element around the canvas and its controls as `keyTarget` on a
-bridge or device page. A movement key stays down across a click on a HUD
-button. Focusing a text field, an editable region or a select releases
-the game's keys. A button held through `game.press` keeps its action down.
+A null result from `touch` on down leaves that finger to the game's single
+pointer. Every other finger owns its controls until up, cancel or lost capture.
+Its `motion` adds rightward and downward travel to the same tick sum as captured
+mouse motion and needs no mouse grant. The binding applies its scale and
+reverses Y once. Ending a finger keeps its submitted displacement.
 
-Put a modal dialog outside that element. When `showModal()` moves focus
-into the dialog, the game releases its inputs and keys in the dialog
-stay there. With `document.body` as the target, those keys would still
-reach the game.
+## The Chromium check
 
-To reserve a browser shortcut, stop its keydown on the way to the game.
-For example, this leaves Alt+Left available for browser history even
-when the game binds ArrowLeft. Let keyup through so a key pressed
-before Alt can still end its action.
-
-```js
-const keyTarget = document.querySelector('#game-keys');
-keyTarget.addEventListener('keydown', event => {
-  if (event.altKey && event.code === 'ArrowLeft') event.stopPropagation();
-}, { capture: true });
-const game = await open(canvas, { keyTarget });
-```
-
-## Simultaneous touch controls
-
-On a `devices: true` page, add `exact_game_web::export_virtual_controls!();` beside
-`export_devices!(bindings(), motion)` or `export_devices!(bindings(), pointer)`.
-Bind `PointerMotion` to your look axis. Set `touch-action: none` on the canvas so
-the browser leaves drags to the game. Pass a synchronous `touch` function to
-`open`. This example keeps Grey Box's stick on the left, turns in the middle
-and puts two buttons on the right.
-
-```js
-const game = await open(canvas, {
-  touch({ startX, startY, width, height, dx, dy }) {
-    if (startX < width * 0.4) return null
-    if (startX < width * 0.8) return { motion: [dx, dy] }
-    return { actions: [startY < height / 2 ? 'jump' : 'act'] }
-  },
-})
-```
-
-The page calls `touch` on down and move with the pointer `id`, canvas-local
-`x` and `y`, the start point, canvas size and displacement since the previous
-sample, all in CSS pixels. A null result on down leaves that finger to the
-game's single pointer. Every other finger owns its controls until up, cancel
-or lost capture. Return its complete list of held actions on each sample.
-For a directional pad, choose names from the signs of `x - startX` and
-`y - startY`. A bridge page declares those names in its `actions` schema.
-An action stays down while another finger, a page button or a bound device
-holds it.
-
-`motion` adds rightward and downward travel to the same tick sum as captured
-mouse motion. It needs no mouse grant. The binding applies its scale and
-reverses Y once. Ending a finger keeps its submitted displacement. Losing
-focus, suspending or replacing the world forgets all fingers and pending
-motion. A fresh down starts a new contact.
-
-## Include files in a custom page
-
-The build writes the game's HTML as `index.html` at the root of the output directory (`web/dist` by default). It doesn't follow links or imports. List each extra file in `page.mjs`, including files that a script or stylesheet loads. For example, add these fields to the page description.
-
-```js
-html: 'web/index.html',
-files: ['web/theme.css', 'web/app.mjs', 'web/extra.js'],
-```
-
-Paths in `files` start beside `page.mjs`. The build copies each file to the same relative path under the output directory and counts its bytes toward the release budget. In this example, `index.html` links to `./web/theme.css` and loads `./web/app.mjs`, which imports `./extra.js`. Check the file list in `bytes.json` and open the page with only the output directory served.
-
-## Check a release in Chromium
-
-Native rendering can accept WGSL that Dawn rejects in a browser. For example, WGSL requires parentheses when mixing `&&` and `||`. Write `(a && b) || c` if the conjunction should run first.
-
-From the game's directory, choose a release check for your machine.
-
-```sh
-./game ship --webgpu hardware   # Require a hardware adapter
-./game ship --webgpu software   # Use SwiftShader, including on CPU-only CI
-```
-
-Both modes need full Chromium. Use the browser the engine's Playwright version pins or set `CHROME` to its executable. A missing browser or unavailable adapter fails the requested check. Plain `./game ship` runs without a browser and reports that WebGPU was unchecked.
-
-Software mode runs both WebGPU and the canvas through SwiftShader. Leave Chromium's GPU process enabled. A launcher that adds `--disable-gpu` can lose the device on presentation.
-
-The check runs after each release build, before its first byte record and before the next build can replace the files. It opens the production host, worker and Wasm on a bare canvas with the defaults in `page.mjs`, holds the clock and requests a draw. The build report includes `webgpu.adapter` and `webgpu.digest`. A refusal stops shipment and names the profile. For a shader error, read Dawn's line, column and excerpt from the assembled WGSL.
-
-`webgpu.digest` is the SHA-256 hash of the GPU commands and data recorded for that draw. Two games can draw different pictures with the same digest if they uploaded different textures at startup and reuse them in the same commands. Check the game's own HTML and visible pixels separately, including later scenes and pipelines created on demand. Software rendering checks the submission without proving hardware support or performance.
+The check runs after each release build, before its first byte record and before
+the next build can replace the files. A refusal stops shipment and names the
+profile. The build report includes `webgpu.adapter` and `webgpu.digest`, the
+SHA-256 hash of the GPU commands and data recorded for the draw.
 
 To check existing records separately on hardware, run the following from a standalone game. This rebuilds both pinned releases in a temporary directory. Add `--toolchain nightly` or `--toolchain stable` to select one.
 
@@ -383,30 +315,16 @@ game_dir="$PWD"
 )
 ```
 
-## Preparing lazy pipelines
+## Pipeline warmup
 
-A game can ask the web worker to prepare one likely next producer. Put
-the following beside `exact_game_web::export!` in the Wasm module.
-
-```rust
-exact_game_web::export_pipeline_warmup!("weather", "cloud_vs");
-```
-
-The first argument is the name passed to `Registrar::name`. The second is
-the vertex entry to try first. The renderer describes any remaining lazy
-default pipelines of that producer in registration order. Missing producers
-give no work. Alternate pass variants still compile on demand.
-
-Once the first playing frame commits, the worker reads the hints once for
-that device generation. It starts at most two speculative compilations at a
-time. Holding the device pauses new requests. A real draw takes precedence
-and may wait for an unfinished compilation. A rejected prediction leaves
-the draw to try again under its own error scopes. Only a submitted frame
-can publish a pipeline. Device loss drops the predictions.
-
-Choose a producer likely to draw soon. Unused predictions still cost GPU
-memory and compiler work. Omit the export to leave the worker and ring
-warmup code out of the page.
+Once the first playing frame commits, the worker reads the hints from
+`export_pipeline_warmup!` once for that device generation. The renderer
+describes the producer's remaining lazy default pipelines in registration order.
+The worker starts at most two speculative compilations at a time. Holding the
+device pauses new requests. A real draw takes precedence and may wait for an
+unfinished compilation. A rejected prediction leaves the draw to try again under
+its own error scopes. Only a submitted frame can publish a pipeline. Device loss
+drops the predictions.
 
 ## Sound
 
@@ -459,20 +377,11 @@ worklet copies into a buffer it reserved and transfers. The page reads the
 sentence from the sidecar, once a page session, and names each id from the
 sounding game's `refusals.json` (`sounding/examples/sounds.rs`).
 
-On a page with sound, `await game.volume('master', 350)` sets this session to
-35% output gain. Use an integer from 0 (mute) to 1000 (the default). You can
-set it before the first gesture, while held or while suspended. A live change
-ramps over five milliseconds, including sounds already playing. A suspended
-output resumes at the chosen level from its first sample. Muting a running
-game lets its voices advance. Suspending it stops playback.
-
-The level survives a new audio device. With a page store it also survives
-reloads, and a failed settings write leaves the previous level in effect.
-Other bus names remain settings for the game. The player applies master
-volume after computing the mix digest, outside the world's tick, hash and save.
-For the same control on a native host, call `World::volume` with
-`exact_game_audio::BusId::MASTER.0`, or use `AudioRenderNode::set_master_volume`
-on a mobile output. Leave game cues and loop gains unchanged.
+`game.volume` ramps a live change over five milliseconds. The level survives a
+new audio device. With a page store it also survives reloads, and a failed
+settings write leaves the previous level in effect. Other bus names remain
+settings for the game. The player applies master volume after computing the mix
+digest, outside the world's tick, hash and save.
 
 The audio thread's clock is the player's (`game/audio/web/src/lib.rs`): two ticks
 behind the newest tick it holds, measured as the smallest delay that covers the
@@ -509,62 +418,12 @@ modules a page loads (`game/audio/web`) is `tests/banks.mjs`'s: it builds the
 sounding page with its sounds registered and decoded from bytes that set a filter
 or a distance model, and runs each with no browser to its pinned digest.
 
-## The page schema
-
-For a page without a bridge, call `exact_game_web::schema::print::<TheGame>(SEED)`
-in `examples/schema.rs`. If the game calls `exact_game_web::export_bridge!()`,
-use the same declarations the game uses to publish its HUD. For example, a game
-with `pub const HUD: Publication<[u32; 8]> = Publication::named("route");`
-and a list of actions can write its entire schema with this example.
-
-```rust
-use my_game::{TheGame, ACTIONS, HUD, SEED};
-
-fn main() {
-    exact_game_web::schema::Bridge::new(&ACTIONS)
-        .publication(HUD)
-        .print::<TheGame>(SEED);
-}
-```
-
-`ACTIONS` lists the names the page can press and release. Pass `&[]` for none.
-Keyboard bindings belong in `page.mjs`. For each message the page sends, add
-`.message_in(TOPIC)` before `.print`. For events it receives, add
-`.message_out(TOPIC)` and export `exact_game_web::export_messages!()` in the game.
-Declare each topic with `Publication::<Payload>::named("topic")`.
-The [counter example](../fixtures/bridge/examples/schema.rs) uses both directions.
+## Schema refusals
 
 The generator derives the packet layout and nested limits from the Rust types.
-`Vec` defaults to 256 items and `String` to 4,096 UTF-8 bytes. `Seq` and `Str`
-keep their declared capacities. Use an enum for the three states of
-`Option<Option<T>>`. A variant's `name` key identifies the variant, so give its
-fields other names. Names must be unique within each table. Names sent to the
-page must fit in a refusal packet (65,506 UTF-8 bytes) and have no leading
-byte order mark.
-Use `.render::<TheGame>(SEED)` to handle a refusal before printing.
+Names sent to the page must fit in a refusal packet (65,506 UTF-8 bytes) and
+have no leading byte order mark. Use `.render::<TheGame>(SEED)` in place of
+`.print` to handle a refusal before printing.
 
-## Animate with a still camera
-
-Suppose the waves on a lake freeze when you release an arrow key. Once the
-camera stops moving, the live clock can rest if nothing else needs a frame.
-Changing a saved counter or publishing its value each tick does not request
-the next frame.
-
-In your custom producer, call `r.deadline()` in `register` alongside the existing
-look and pipeline declarations. If every view shows the lake, update a
-`moving` flag in `sync` and add this method to the same `Producer` implementation.
-
-```rust
-fn until(&self, _: ViewId) -> Option<Tick> {
-    self.moving.then_some(Tick(u64::MAX))
-}
-```
-
-`Tick` and `ViewId` come from `exact_game_core`. A permanent deadline keeps the
-unpaused game drawing even when the picture is unchanged. Return `None` for
-views without motion. For a finite effect, return its last tick instead.
-
-To check the animation, leave the camera still in live mode and compare the
-waves in two frames without sending input or calling `advance`. The
-[session test](../session/tests/publications.rs) checks that the counter keeps
-publishing with a deadline and that the clock can rest without one.
+The [session test](../session/tests/publications.rs) checks that a counter keeps
+publishing with a producer's deadline and that the clock can rest without one.

@@ -6,6 +6,7 @@ import importlib.util
 import json
 from pathlib import Path
 import plistlib
+import re
 import shutil
 import subprocess
 import sys
@@ -24,10 +25,11 @@ NAME = "Apple Development: José Test (ABC1234567)"
 PHONE = "TEST-PHONE"
 ID = "org.example.test"
 DOMAIN = "com.apple.developer.associated-domains"
+SIGN_IN = "com.apple.developer.applesignin"
 GROUPS = "keychain-access-groups"
 TASK = "get-task-allow"
 REQUIRED = {dev.APP: dev.PREFIX + ID, dev.TEAM: "$(TeamIdentifier)", TASK: True,
-            GROUPS: [dev.PREFIX + ID], DOMAIN: ["applinks:example.org"]}
+            GROUPS: [dev.PREFIX + ID], DOMAIN: ["applinks:example.org"], SIGN_IN: ["Default"]}
 
 
 def tool(name, *args, data=b""):
@@ -97,6 +99,7 @@ extendedKeyUsage = codeSigning
             "Entitlements": {
                 dev.APP: PREFIX + ".org.example.*", GROUPS: [PREFIX + ".*", "com.apple.token"],
                 TASK: True, dev.TEAM: TEAM, DOMAIN: "*", "aps-environment": "development",
+                SIGN_IN: ["Default"],
             },
             "ExpirationDate": cls.now + datetime.timedelta(days=2),
             "Name": "Test", "ProvisionedDevices": [PHONE], "TeamIdentifier": [TEAM],
@@ -170,7 +173,16 @@ class Publication(Identity):
             refusal = build(*args)
             self.assertIn(field, refusal["findings"][0]["message"])
             self.assertTrue(files(signed) == prior)
-        (template / "image.png").write_bytes(b"#!/bin/sh")
+        script = template / "image.png"
+        script.write_bytes(b"#!/bin/sh")
+        message = build(*pair)["findings"][0]["message"]
+        self.assertIn("stamp.signed-template-refused", message)
+        self.assertIn(f"Remove `{script}`", message)
+        self.assertTrue(files(signed) == prior)
+        self.assertTrue(files(unsigned) == before)
+        assets = self.root / "assets"
+        assets.mkdir()
+        script.rename(assets / script.name)
         self.assertIn("bundle: supply only unsigned", build(*pair)["findings"][0]["message"])
         self.assertTrue(files(signed) == prior)
         self.assertTrue(files(unsigned) == before)
@@ -202,6 +214,32 @@ class Signing(Identity):
             self.assertIn(field, result["findings"][0]["message"])
             self.assertEqual(prior, (files(unsigned), files(signed)))
             self.assertFalse(list(signed.parent.glob(".exact-ios-stage-*")))
+
+        module = app_dir / "modules/probe"
+        (module / "ios").mkdir(parents=True)
+        (module / "ios/Probe.swift").write_text("// provider")
+        (module / "module.contract").write_text("module:\n  requires signin.apple\n  async read() -> string\n")
+        (app_dir / "app.json").write_text(json.dumps({
+            "app": {"name": "Test", "id": ID}, "grants": ["signin.apple"], "packages": ["local/probe"]
+        }))
+        (app_dir / "app.contract").write_text("""use read from "local/probe"
+component App:
+  mutation answer as shape string
+  action start:
+    send answer = read()
+  view:
+    button "Read" press=start
+""")
+        grants = self.profile["Entitlements"].copy()
+        del grants[SIGN_IN]
+        missing = self.root / "missing.mobileprovision"
+        missing.write_bytes(self.cms(plistlib.dumps(dict(self.profile, Entitlements=grants))))
+        finding = build("--sign-identity", self.pin, "--provisioning-profile", missing)["findings"][0]
+        self.assertIn("Enable Sign in with Apple for the App ID. Regenerate the development "
+                      f'provisioning profile with {SIGN_IN} = ["Default"] and build again. '
+                      "Use --unsigned if this build does not need to sign in.", finding["message"])
+        self.assertEqual(finding["fixes"][0]["action"]["argv"], ["exact", "build", "ios", "--unsigned"])
+        self.assertEqual(prior, (files(unsigned), files(signed)))
 
     def test_snapshot(self):
         self.assertTrue(dev.read_profile(self.path) == (self.path.read_bytes(), self.profile))
@@ -252,7 +290,8 @@ class Signing(Identity):
         for key, value in [(TASK, False), (TASK, 1), (dev.TEAM, PREFIX), (dev.APP, TEAM + ".*"),
                            (dev.APP, PREFIX + ".org.other.*"), (dev.APP, "*"),
                            (GROUPS, [TEAM + ".*"]), (GROUPS, "*"), (DOMAIN, ["example.org"]),
-                           (DOMAIN, {"unknown": True}), (DOMAIN, ["*", 1])]:
+                           (DOMAIN, {"unknown": True}), (DOMAIN, ["*", 1]),
+                           (SIGN_IN, "Default"), (SIGN_IN, ["*"]), (SIGN_IN, [])]:
             for replacement in [{key: value}, {}]:
                 allowed = self.profile["Entitlements"].copy()
                 del allowed[key]
@@ -352,12 +391,127 @@ class Signing(Identity):
                         self.assertEqual((app / "embedded.mobileprovision").read_bytes(), self.path.read_bytes())
 
 
+class Domains(Identity):
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        cls.binary = cls.root / "device"
+        compile_ios(cls.binary)
+
+    def make_app(self, parent):
+        app = parent / "Test.app"
+        app.mkdir(parents=True)
+        info = dict(CFBundleIdentifier=ID, CFBundleExecutable="Test", CFBundlePackageType="APPL")
+        (app / "Info.plist").write_bytes(plistlib.dumps(info))
+        shutil.copy2(self.binary, app / "Test")
+        return app
+
+    def assert_signed(self, app, expected):
+        tool("codesign", "--verify", "--strict", app)
+        read = partial(tool, "codesign", "-d", "--entitlements", "-")
+        self.assertEqual(plistlib.loads(read("--xml", app)), expected)
+        der = read("--der", app)
+        self.assertEqual(plistlib.loads(tool("derq", "query", "--xml", data=der)), expected)
+
+    def test_simulator(self):
+        expected = {DOMAIN: domains}
+        self.assertEqual(plistlib.loads(inputs["simulator"].encode()), expected)
+        binary = self.root / "simulator"
+        tool("xcrun", "--sdk", "iphonesimulator", "clang", "-x", "c", "-arch", "arm64",
+             "-mios-simulator-version-min=17", *inputs["link"], "-", "-o", binary,
+             data=b"int main(void) {return 0;}")
+        tool("codesign", "--force", "--sign", "-", binary)
+        self.assertFalse(tool("codesign", "-d", "--entitlements", "-", "--xml", binary))
+        headers = tool("xcrun", "otool", "-l", binary).decode()
+        image = binary.read_bytes()
+        for name in ("__entitlements", "__ents_der"):
+            section = re.search(rf"sectname {name}\s+segname __TEXT\s+addr \S+\s+size (\S+)\s+offset (\d+)", headers)
+            self.assertIsNotNone(section, name)
+            size, offset = (int(value, 0) for value in section.groups())
+            data = image[offset:offset + size]
+            if name == "__ents_der":
+                data = tool("derq", "query", "--xml", data=data)
+            self.assertEqual(plistlib.loads(data), expected)
+
+    def test_device(self):
+        app = self.make_app(self.root)
+        with patch.object(dev, "run", partial(private_tools, self.chain)):
+            snapshot = dev.prepare(self.root / "signed", self.root / "unsigned", self.path,
+                                   self.pin, inputs["device"], PHONE)
+            dev.sign(app, [], snapshot)
+        self.assert_signed(app, {dev.APP: PREFIX + "." + ID, dev.TEAM: TEAM, TASK: True, DOMAIN: domains})
+        for allowed in (None, domains[:1], ["*", 1]):
+            with patch.dict(self.profile["Entitlements"], {DOMAIN: allowed}), \
+                 self.assertRaises(dev.Refusal) as failure:
+                dev.grants(self.profile, inputs["device"], PHONE, self.now)
+            self.assertIn("Enable Associated Domains", failure.exception.fix)
+
+    def test_store(self):
+        sys.path.insert(0, str(source.parents[3] / "toolchain"))
+        import mobile_release as release
+
+        self.assertEqual(plistlib.loads(inputs["release"].encode()), {DOMAIN: domains})
+        src, worker = self.root / "source", self.root / "worker"
+        src.mkdir()
+        (src / "app.contract").write_text('component Test:\n  view:\n    text "Test"\n')
+        archive = worker / "App.xcarchive"
+        app = self.make_app(archive / "Products/Applications")
+        (archive / "Info.plist").write_bytes(plistlib.dumps({"ApplicationProperties": {}}))
+        meta = dict(id=ID, name="Test", product="ios", platform="ios", version="1", build="1",
+                    compiler="a" * 40, plan="b" * 64, rehearsal=False,
+                    native=self.profile["UUID"])
+        meta[GROUPS] = []
+        expected = {dev.APP: TEAM + "." + ID, dev.TEAM: TEAM, TASK: False, DOMAIN: domains}
+        permissions = {**expected, DOMAIN: "*"}
+        profile = dict(self.profile, Entitlements=permissions)
+        del profile["ProvisionedDevices"]
+        env = dict(EXACT_APPLE_TEAM=TEAM, EXACT_APPLE_PROFILE=profile["UUID"], EXACT_STORE_CERT_SHA256=self.pin)
+
+        def approve(value):
+            with patch.dict(inputs["manifest"]["host"]["ios"], associatedDomains=value):
+                (src / "app.json").write_bytes(release.encode(inputs["manifest"]))
+            receipt = release.seal(worker, dict(meta, source=release.source_id(src)))
+            return release.approve(src, worker, receipt, "ios", "", "")
+
+        with patch.dict(release.os.environ, env, clear=True):
+            for empty in (False, True, []):
+                self.assertNotIn(DOMAIN, release.profile_grants(profile, approve(empty)))
+                (worker / "input.json").unlink()
+            approved = approve(domains)
+            for allowed in ("*", ["*"], domains + ["applinks:other.example"]):
+                with patch.dict(permissions, {DOMAIN: allowed}):
+                    self.assertEqual(release.profile_grants(profile, approved), expected)
+            for allowed in (None, domains[:1], ["*", 1]):
+                with patch.dict(permissions, {DOMAIN: allowed}), \
+                     self.assertRaisesRegex(ValueError, "Enable Associated Domains"):
+                    release.profile_grants(profile, approved)
+            path = self.root / "store.mobileprovision"
+            path.write_bytes(self.cms(plistlib.dumps(profile)))
+            identity = path, profile, release.profile_grants(profile, approved), self.sha1, NAME
+            with patch.object(release, "apple_identity", return_value=identity), \
+                 patch.object(release, "run", side_effect=lambda cmd, *args, **kw:
+                              tool(cmd, "--keychain", self.chain, *args) if cmd == "codesign"
+                              else tool(cmd, *args)):
+                release.sign_archive(archive, approved, self.root)
+            self.assert_signed(app, expected)
+            for product in ("ios", "ios-archive"):
+                with patch.dict(approved, product=product), patch.object(release, "check_distribution_leaf"):
+                    release.distribution(app, approved)
+                    with patch.dict(approved, associated_domains=domains[:1]), \
+                         self.assertRaisesRegex(ValueError, DOMAIN):
+                        release.distribution(app, approved)
+
+
 if __name__ == "__main__":
     if sys.argv[1] == "sign":
         with patch.object(dev, "run", partial(private_tools, sys.argv[2])):
             dev.main()
         sys.exit()
-    if sys.argv[1] == "publish":
+    if sys.argv[1] == "domains":
+        inputs = json.loads(sys.argv[2])
+        domains = inputs["manifest"]["host"]["ios"]["associatedDomains"]
+        suite = "Domains"
+    elif sys.argv[1] == "publish":
         suite = "Publication"
     else:
         exact, app_dir, pack = map(Path, sys.argv[1:])

@@ -794,15 +794,13 @@ impl Flow {
     /// Whether a source text item continues between these two characters.
     /// Even equal computed styles can belong to distinct text fragments.
     pub(crate) fn same_text_item(&self, left: usize, right: usize) -> bool {
-        if self.style(left) != self.style(right) {
-            return false;
-        }
-        let edge = self
-            .edges
-            .partition_point(|edge| edge.bytes.start <= self.byte(left));
-        self.edges
-            .get(edge)
-            .is_none_or(|edge| edge.bytes.start > self.byte(right))
+        self.style(left) == self.style(right)
+            && self.last_edge(self.byte(left) + 1, self.byte(right)).is_none()
+            // An atomic or a place between them ends the item.
+            && self
+                .atomics
+                .get(self.atomics.partition_point(|&(i, _)| (i as usize) < left))
+                .is_none_or(|&(i, _)| i as usize > right)
     }
 
     pub fn styles_valid(&self, styles: &[TextStyle]) -> bool {

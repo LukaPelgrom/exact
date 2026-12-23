@@ -62,11 +62,11 @@ component App:
   view:
     main navigationBack="back" width="100%" height="100%":
       column navigationKey="1" navigationBar="auto":
-        header font-weight=800:
+        header font-weight=800 text-align="start":
           button press=advance:
             text "Before"
           if phase < 2:
-            text "Build" role="heading" aria-level=2 font-weight=(phase == 0 ? 500 : 700)
+            text "Build" role="heading" aria-level=2 text-align=(phase == 0 ? "start" : "center") font-weight=(phase == 0 ? 500 : 700)
           else:
             text "Build" role="heading" aria-level=2
           button press=advance:
@@ -106,6 +106,7 @@ component Reserved:
             .expect("header");
         assert_eq!(title, "Build");
         assert_eq!(chrome.title_weight, weight);
+        assert_eq!(chrome.title_mode, if step % 3 == 0 { 2 } else { 0 });
         assert_eq!(chrome.subtitle == 0, subtitle.is_none());
         assert_eq!(
             h.scene
@@ -189,7 +190,7 @@ component App:
         assert_eq!(chrome.header != 0, projects, "{before}");
         if projects {
             assert_eq!(title, "Sections");
-            assert_eq!(chrome.large, 1);
+            assert_eq!(chrome.title_mode, 1);
             assert!(h.scene.row::<exact_scene::Covered>(chrome.header).is_some());
         }
     }

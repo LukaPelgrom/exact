@@ -56,6 +56,7 @@ Each extracted crate has one narrow responsibility, zero dependency on any JS en
 
 1. **`fs/` (`exact-fs`, ceiling ≤ 3,900 lines, extracted from exact2 `9c0431fd5`):**
    - Distinct from `filesystem/` (`exact-filesystem`), which stays tooling-only for owned-directory build/publish locks (`LLP 1030.002`).
+   - Windows document pickers can [list a selected local directory and open a direct child](../fs/src/documents.rs) from the same handle. Return sorted names within the filesystem result limit or fail the listing. Reject links and files requiring recall. [Check the selection after a rename](../fs/tests/seeded.rs).
    - Carries Unix (`O_DIRECTORY | O_NOFOLLOW`, symlink checks) and Windows (`windows_directory.rs`, `windows_fs.rs`, `windows_path.rs`, `app_fs_windows.rs`, `fs_known_windows.rs`) confinement, `Staged::publish_if`, `DocumentLease` (`LLP 1069.010.000`), and `fs_more` stateless ops + streaming `digest`.
    - Exposes a typed `FsError` enum (`NotFound`, `IsDirectory`, `PermissionDenied`, `Locked`, `OutsideRoot`, `Unavailable`, `Io`; `LLP 1172.009` E11), eliminating string-regex error parsing, and adds crash-point hooks (`LLP 1172.009` E13).
 2. **`process/` (`exact-process`, ceiling ≤ 1,700 lines, extracted from exact2 `9c0431fd5`):**

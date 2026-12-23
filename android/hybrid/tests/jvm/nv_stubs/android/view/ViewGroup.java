@@ -49,6 +49,7 @@ public class ViewGroup extends View implements ViewParent {
     public int indexOfChild(View child) { return children.indexOf(child); }
 
     public void addView(View child) { addView(child, children.size(), child.getLayoutParams()); }
+    public void addView(View child, int index) { addView(child, index, child.getLayoutParams()); }
     public void addView(View child, LayoutParams lp) { addView(child, children.size(), lp); }
     public void addView(View child, int index, LayoutParams lp) {
         if (child.getParent() != null) throw new IllegalStateException("child already has a parent");
@@ -90,9 +91,20 @@ public class ViewGroup extends View implements ViewParent {
         if (target == null) return;
         MotionEvent cancel = MotionEvent.obtain(down, now, MotionEvent.ACTION_CANCEL, 0f, 0f, 0);
         try {
-            target.dispatchTouchEvent(cancel);
+            dispatchToChild(target, cancel);
         } finally {
             cancel.recycle();
+        }
+    }
+
+    private boolean dispatchToChild(View child, MotionEvent event) {
+        float x = event.getX();
+        float y = event.getY();
+        event.offsetLocation(-child.getLeft(), -child.getTop());
+        try {
+            return child.dispatchTouchEvent(event);
+        } finally {
+            event.setLocation(x, y);
         }
     }
 
@@ -103,7 +115,7 @@ public class ViewGroup extends View implements ViewParent {
             cancelTouchTarget(ev.getDownTime(), ev.getEventTime());
             for (int i = children.size() - 1; i >= 0; i--) {
                 View c = children.get(i);
-                if (c.getVisibility() == VISIBLE && c.dispatchTouchEvent(ev)) {
+                if (c.getVisibility() == VISIBLE && dispatchToChild(c, ev)) {
                     firstTouchTarget = c;
                     return true;
                 }
@@ -112,7 +124,7 @@ public class ViewGroup extends View implements ViewParent {
         }
         View target = firstTouchTarget;
         if (target == null) return false;
-        boolean handled = target.dispatchTouchEvent(ev);
+        boolean handled = dispatchToChild(target, ev);
         if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
             firstTouchTarget = null;
         }

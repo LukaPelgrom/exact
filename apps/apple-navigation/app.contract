@@ -10,6 +10,9 @@ component App:
     nav = back(nav)
   action reload:
     loading = !loading
+  state takeBottom = false
+  action toggleBottom:
+    takeBottom = !takeBottom
   state sheetClear = false
   action sheetBar:
     sheetClear = !sheetClear
@@ -81,7 +84,7 @@ component App:
                   button press=reload testId="sheet-reload":
                     text "Hide list"
         if e.name == "fit":
-          column navigationKey=`${e.id}` position="absolute" left=0 top=0 width="100%" navigationBar=(sheetClear ? "none" : "auto"):
+          column navigationKey=`${e.id}` position="absolute" left=0 top=0 width="100%" -exact-safe-area-ignore=(takeBottom ? "container bottom" : "none") navigationBar=(sheetClear ? "none" : "auto"):
             header:
               h1 "Fitted sheet"
             column height=(padded ? 288 : 240):
@@ -91,5 +94,7 @@ component App:
                 text "Toggle sheet bar"
               button press=cover:
                 text "Cover window"
+              button press=toggleBottom:
+                text "Toggle bottom edge"
               button press=closeFit position="absolute" bottom=0:
                 text "Close sheet"

@@ -69,18 +69,27 @@ fn authored_refusals_name_the_fix() {
         "type-match-subject",
         "exhaustive `match` needs a declared `enum`, string `enum<...>`, `string`, or `resource`/`mutation` outcome, given `number`",
     );
-    let not_a_switch = |found: &str| {
-        format!("a `match` case is `some(x)` or `none`, found {found}: `match` takes an option; to choose by a value, compare it: `if x == \"a\"` in a view or an action, `x == \"a\" ? a : b` in an expression")
-    };
     says(
         "component App\n  state f = 1\n  view\n    match f\n      case 1\n        text \"one\"\n      case none\n        text \"none\"\n",
         "syntax-expected",
-        &not_a_switch("number 1"),
+        "expected a `match` case, found number 1: write `some(x)` or `none` for an option, a name for an enum or a resource, a quoted string, or `_`; compare any other value with `==`",
     );
     says(
         "component App\n  state f = \"a\"\n  state n = 0\n  action go\n    match f\n      case some(x)\n        n = 1\n      case _\n        n = 2\n  view\n    button \"go\" press=go\n",
+        "type-match-subject",
+        "`match` needs an option, given `string`",
+    );
+    for case in ["_", "\"a\"", "Some(x)"] {
+        says(
+            &format!("component App:\n  state f: string? = none\n  view:\n    column:\n      match f:\n        {case}:\n          text \"a\"\n"),
+            "type-match-subject",
+            "`match` on `option<string>` needs `case some(x)` or `case none`",
+        );
+    }
+    says(
+        "component App:\n  state f: string? = none\n  derive d = match f { case some(x) => x, case \"a\" | \"b\" => \"c\" }\n  view:\n    text(d)\n",
         "syntax-expected",
-        &not_a_switch("`_`"),
+        "this `match` reads an option, whose cases are `some(x)`, `none` and `_`, found `\"a\" | \"b\"`",
     );
     let idiom = |call: &str| {
         refused(&format!("component App\n  state s = \"a\"\n  state xs = []\n  action go\n    xs = {call}\n  view\n    text s\n"))

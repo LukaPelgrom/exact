@@ -429,7 +429,7 @@ fn generated_standalone_handlers_match_the_runner() {
             &plan,
             NodesId(input_node),
             "input",
-            false,
+            None,
             false,
             &mut census,
         );

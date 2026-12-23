@@ -37,7 +37,7 @@ impl Registrar<'_> {
                 } else {
                     (phase * 256.0) as u32
                 };
-                for (bytes, word) in out.chunks_exact_mut(4).zip([
+                for (bytes, word) in out.as_chunks_mut::<4>().0.iter_mut().zip([
                     displayed as u32,
                     (displayed >> 32) as u32,
                     phase,

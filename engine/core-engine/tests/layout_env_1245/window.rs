@@ -685,7 +685,7 @@ component App
     }
 }
 
-const CHAIN: &str = r#"
+pub(super) const CHAIN: &str = r#"
 type Insets = { top: number, right: number, bottom: number, left: number }
 type Rect = { x: number, y: number, width: number, height: number }
 type ChainEntry = { number: number?, relation: string?, kinds: string[], frame: Rect?, insets: Insets? }
@@ -891,7 +891,6 @@ fn native_chain_tracks_raw_parents_without_reusing_layout_clearance() {
 
 #[test]
 fn native_chain_reads_the_window_even_without_styles_and_follows_a_move() {
-    use exact_engine_api::WindowFrames;
     let plan = compile(
         r#"
 type Rect = { x: number, y: number, width: number, height: number }
@@ -914,12 +913,13 @@ component App
     let mut scene = Snapshot::default();
     sync_snapshot(&mut engine, &mut scene);
     let rect = SegmentRect::new(0., 0., 720., 620.);
-    let mut frames = WindowFrames {
+    let mut frames = exact_engine_api::WindowFrames {
         session: rect,
         content: rect,
         display: SegmentRect::new(-100., 0., 1440., 900.),
         content_safe: insets(51.),
         page_zoom: 1.,
+        ..Default::default()
     };
     for (x, screen, expected) in [
         (-100., Some(0.), "88 51 44 0 -100"),

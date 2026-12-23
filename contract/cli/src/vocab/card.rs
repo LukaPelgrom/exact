@@ -210,7 +210,7 @@ pub fn card() -> String {
     for (_, call) in part_calls() {
         out += &format!("  {call}\n");
     }
-    out += "\ntest steps (app.test.contract; every other form: contract/reference/docs/contract-grammar.md)\n";
+    out += "\ntest steps (app.test.contract, see contract/reference/docs/contract-grammar.md)\n";
     for s in steps() {
         out += &format!("  {s}\n");
     }
@@ -347,10 +347,8 @@ mod tests {
     #[test]
     fn every_function_every_part_every_step_and_the_operations_are_on_it() {
         let (lines, intrinsics) = function_lines();
-        let standard: Vec<_> = functions::functions()
-            .into_iter()
-            .filter(|f| f.signature.is_some())
-            .collect();
+        let functions = functions::functions();
+        let standard: Vec<_> = functions.iter().filter(|f| f.signature.is_some()).collect();
         assert_eq!(lines.len(), standard.len());
         for f in &standard {
             assert!(
@@ -367,10 +365,13 @@ mod tests {
         for l in &lines {
             assert!(!l.contains("-> any"), "{l}: give it a line in card.md");
         }
-        for f in functions::functions()
-            .iter()
-            .filter(|f| f.signature.is_none())
-        {
+        for &name in contract_syntax::scope::STATUS_CALLS {
+            assert!(
+                functions.iter().any(|f| f.name == name),
+                "contract vocab has no entry for `{name}`"
+            );
+        }
+        for f in functions.iter().filter(|f| f.signature.is_none()) {
             assert!(intrinsics.contains(&format!("{}(", f.name)), "{}", f.name);
         }
         // Each override names a function there is.

@@ -17,6 +17,8 @@ enum ButtonImageKey: Equatable {
 }
 
 struct ButtonFaceOverride: Equatable {
+  static let borderedProminent: UInt32 = 8
+
   var style: UInt32 = 0
   var controlSize: UInt32 = 0
   var imagePlacement: UInt32 = 0
@@ -101,7 +103,7 @@ private func platformConfiguration(_ style: UInt32) -> UIButton.Configuration {
   case 5: return .borderless()
   case 6: return .bordered()
   case 7: return .borderedTinted()
-  case 8: return .borderedProminent()
+  case ButtonFaceOverride.borderedProminent: return .borderedProminent()
   case 9:
     if #available(iOS 26.0, *) { return .glass() }
     return .bordered()
@@ -281,7 +283,8 @@ func applyButtonTitleAttributes(
     _ config: inout UIButton.Configuration, on button: UIButton,
     style: UInt32, isSelected: Bool, isGlassStyle: Bool, hasSymbolTint: Bool
   ) {
-    let keepFill = style == 4 || style == 8 || (isSelected && !isGlassStyle)
+    let keepFill =
+      style == 4 || style == ButtonFaceOverride.borderedProminent || (isSelected && !isGlassStyle)
     if keepFill { config.background.backgroundColor = config.baseBackgroundColor }
     let foreground = config.baseForegroundColor
     guard foreground != nil || keepFill || !isGlassStyle else { return }

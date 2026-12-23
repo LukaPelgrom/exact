@@ -1,8 +1,13 @@
 // A Presentation follows a commit with a picture. Only development joins late timings by submission.
 export function frameMeter(report) {
-  let last, start, count = 0;
+  let last, start, begin, end, count = 0;
+  function observe(next) {
+    if (!end || !next || next.tick < end.tick || next.now < end.now) begin = next;
+    end = next;
+  }
   const frames = MARKS ? new Map() : null;
   function reset(at) {
+    if (MARKS) begin = end = at === undefined ? undefined : end;
     start = last = at;
     count = 0;
     frames?.clear();
@@ -24,10 +29,10 @@ export function frameMeter(report) {
     reset(last);
   }
   function details() {
-    const intervals = Array.from(frames.values(), frame => frame.interval);
-    const passes = {};
+    const intervals = [], passes = {};
     let gpuFrames = 0, total = 0;
     for (const frame of frames.values()) {
+      intervals.push(frame.interval);
       if (!frame.passes.length || frame.passes.some(p => p.nanos === null)) continue;
       gpuFrames++;
       for (const { pass, nanos } of frame.passes) {
@@ -37,7 +42,9 @@ export function frameMeter(report) {
       }
     }
     for (const pass in passes) passes[pass] /= gpuFrames;
-    return { intervals, gpuFrames, gpuMs: gpuFrames ? total / gpuFrames : null, passes };
+    const spanMs = end && end.now - begin.now;
+    const progress = spanMs ? { spanMs, ticks: Number(end.tick - begin.tick) } : null;
+    return { progress, intervals, gpuFrames, gpuMs: gpuFrames ? total / gpuFrames : null, passes };
   }
-  return { read, reset };
+  return MARKS ? { read, reset, observe } : { read, reset };
 }

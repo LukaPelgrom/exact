@@ -20,10 +20,10 @@ const pick = (o, keys) => Object.fromEntries(keys.filter((k) => o && k in o).map
 const pathAndQuery = (address) => address.split('#', 1)[0];
 const refusal = (reason) => Object.assign(new Error(reason), { refusal: true });
 
-// ---- The routes table. A row is [name, pattern, parent]; a row without a parent is a tab root.
+// ---- The routes table. A root has no parent. Identity queries carry their declared defaults.
 export function table(rows) {
-  const routes = rows.map(([name, pattern, parent = null]) => ({
-    name, pattern, parent, parts: pattern === '/' ? [] : pattern.slice(1).split('/'),
+  const routes = rows.map(([name, pattern, parent = null, identity = {}]) => ({
+    name, pattern, parent, identity, parts: pattern === '/' ? [] : pattern.slice(1).split('/'),
   }));
   const named = (name) => routes.find((r) => r.name === name);
   const bind = (r, params) => '/' + r.parts.map((p) => (p[0] === ':' ? params[p.slice(1)] : p)).join('/');
@@ -90,7 +90,9 @@ export function move(T, nav, op, raw, destination) {
     const old = tab.stack.at(-1);
     const oldPath = old.url.split('?', 1)[0];
     const newPath = d.url.split('?', 1)[0];
-    const sameEntity = old.route === d.route.name && oldPath === newPath;
+    const value = (url, key, fallback) => new URLSearchParams(url.split('?')[1]).get(key) ?? fallback;
+    const sameEntity = old.route === d.route.name && oldPath === newPath &&
+      Object.entries(d.route.identity).every(([key, fallback]) => value(old.url, key, fallback) === value(d.url, key, fallback));
     tab.stack[tab.stack.length - 1] = { ...old, id: sameEntity ? old.id : out.next++, route: d.route.name, url: d.url };
   } else {
     const found = op === 'go' ? tab.stack.findLastIndex((v) => v.url === d.url) : -1;
@@ -331,7 +333,8 @@ function commit(w, traversing) {
   if (byOwner(w) && w.rules.seed === 'change-live-kept' && prev?.id === top.id && w.ownKeys.length)
     writeSlot(w, w.ownKeys[0], 'changed without a write');
   const tabChanged = pub?.tab !== nav.tab;
-  const changed = tabChanged || prev?.id !== top.id || prev?.url !== top.url;
+  const moved = tabChanged || prev?.id !== top.id;
+  const changed = moved || prev?.url !== top.url;
   const popped = pub && !tabChanged && now.length < old.length;
   if (pub && prev !== undefined && prev.id !== top.id && (traversing === true || popped)) w.screen.focus = null;
   const target = popped && !traversing && changed && (s.awaited || targetOf(w, top));
@@ -352,8 +355,10 @@ function commit(w, traversing) {
     s.awaited = null;
     stamp(w);
   }
-  if (pub && changed && !traversing && !target) freshScroll(w, tabChanged, top);
-  const moved = prev && (prev.id !== top.id || prev.url.split('?')[0] !== top.url.split('?')[0]);
+  if (pub && changed && traversing !== true && !target) {
+    if (moved) freshScroll(w, tabChanged, top);
+    else w.screen.waiting = null;
+  }
   const lands = w.tabFocus ? !tabChanged && now.length >= old.length && moved : tabChanged || (now.length >= old.length && moved);
   if (pub && changed && traversing !== true && lands) w.screen.landing = { visit: top.id, key: current(w).key };
   if (!target) s.left[nav.tab] = top.id;
@@ -660,7 +665,7 @@ export function apply(w, [kind, a, b]) {
     capture(w);
     const hash = a.indexOf('#'), path = pathAndQuery(a);
     pushState(w, w.T.match(path).url + (hash < 0 ? '' : a.slice(hash)));
-    turn(w, () => { s.nav = move(w.T, s.nav, 'go', path); }, 'link');
+    turn(w, () => { s.nav = move(w.T, s.nav, b ?? 'go', path); }, 'link');
     if (hash >= 0) note(w, 'fragment', a.slice(hash + 1));
   } else if (kind === 'traverse') { // Toolbar Back and Forward, and history.go(n).
     if (!b0.entries[b0.at + a]) return w;

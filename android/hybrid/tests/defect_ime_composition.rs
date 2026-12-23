@@ -32,7 +32,7 @@ component App:
   action toggle:
     shown = !shown
   action edit(value: string):
-    query = value
+    query = value.slice(0, 2)
   action onEdit(v: string):
     draft = v
     edits = edits + 1
@@ -269,7 +269,7 @@ fn dump_tree(serial: &str) -> Vec<AxNode> {
 fn wait_for_tree(
     serial: &str,
     timeout: Duration,
-    pred: impl Fn(&[AxNode]) -> bool,
+    mut pred: impl FnMut(&[AxNode]) -> bool,
 ) -> Result<Vec<AxNode>, Vec<AxNode>> {
     let deadline = Instant::now() + timeout;
     let mut last = Vec::new();
@@ -294,6 +294,85 @@ fn tap(serial: &str, x: i32, y: i32) {
     let ys = y.to_string();
     let (ok, out, err) = adb(serial, &["shell", "input", "tap", &xs, &ys]);
     assert!(ok, "adb input tap {x} {y} failed: {out} {err}");
+}
+
+fn capture(serial: &str) -> Vec<u8> {
+    let out = Command::new("adb")
+        .args(["-s", serial, "exec-out", "screencap"])
+        .output()
+        .expect("capture the display");
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    out.stdout
+}
+
+// Raw screencap is tightly packed RGBA_8888, with an optional color-space word.
+fn rgba_rows(raw: &[u8]) -> Option<(usize, &[u8])> {
+    let words = raw.as_chunks::<4>().0;
+    let [width, height, format] = words
+        .first_chunk::<3>()?
+        .map(|b| u32::from_le_bytes(b) as usize);
+    let stride = width.checked_mul(4)?;
+    if width == 0 || height == 0 || format != 1 {
+        return None;
+    }
+    let header = raw.len().checked_sub(stride.checked_mul(height)?)?;
+    matches!(header, 12 | 16).then(|| (stride, &raw[header..]))
+}
+
+fn sheet_bar_matches(raw: &[u8], bounds: (i32, i32, i32, i32), white: bool) -> bool {
+    let (stride, pixels) = rgba_rows(raw).expect("expected a complete RGBA_8888 screencap");
+    let (left, _, right, bottom) = bounds;
+    assert!(0 <= left && left < right && right as usize <= stride / 4);
+    assert!(0 < bottom && bottom as usize <= pixels.len() / stride);
+    let expected = if white { [255; 3] } else { [32, 48, 64] };
+    let inset = (right - left) / 4;
+    let middle = (left + inset) as usize * 4..(right - inset) as usize * 4;
+    let row = &pixels[pixels.len() - stride..];
+    let bar = &pixels[bottom as usize * stride..];
+    row[middle.clone()]
+        .chunks_exact(4)
+        .all(|p| p[..3] == expected)
+        && (bar.is_empty()
+            || bar.chunks_exact(stride).any(|row| {
+                row[middle.clone()]
+                    .chunks_exact(4)
+                    .any(|p| if white { p[0] < 140 } else { p[0] > 160 })
+            }))
+}
+
+#[test]
+fn sample_inside_a_narrow_sheet_on_a_wide_display() {
+    let mut raw = [2000u32, 3, 1, 0].map(u32::to_le_bytes).concat();
+    raw.resize(16 + 3 * 8000, 0);
+    for row in raw[16..].chunks_exact_mut(8000) {
+        row[840 * 4..1160 * 4].fill(255);
+    }
+    let sheet = (840, 0, 1160, 1);
+    assert!(!sheet_bar_matches(&raw, sheet, true));
+    raw[16 + 8000 + 1000 * 4] = 0;
+    assert!(sheet_bar_matches(&raw, sheet, true));
+    raw[16 + 16000 + 1000 * 4] = 0;
+    assert!(!sheet_bar_matches(&raw, sheet, true));
+    for len in [0, 8, 16, raw.len() - 1] {
+        assert!(rgba_rows(&raw[..len]).is_none());
+    }
+    raw[8] = 4;
+    assert!(rgba_rows(&raw).is_none());
+    raw[8] = 1;
+    raw.extend_from_slice(&[0; 32]);
+    assert!(rgba_rows(&raw).is_none());
+}
+
+fn wait_for_frame(serial: &str, description: &str, matches: impl Fn(&[u8]) -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !matches(&capture(serial)) {
+        assert!(Instant::now() < deadline, "{description}");
+        thread::sleep(Duration::from_millis(100));
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -365,6 +444,28 @@ fn field_width_follows_the_published_reset() -> Result<(), String> {
     assert_eq!(scene.nodes[&field].text, "server-reset");
     assert_eq!(scene.nodes[&field].frame[2..], [168., 56.]);
     Ok(())
+}
+
+#[test]
+fn unchanged_bound_value_settles_after_the_last_edit() {
+    let mut field = FieldReconcileState::default();
+    assert!(field.on_engine_text("abcd"));
+    assert!(field.on_user_type("abcde"));
+    assert!(field.on_post_complete(false));
+    assert_eq!(field.live_text, "abcd");
+
+    // A later edit returns to the original value while an earlier reply is held.
+    assert!(field.on_user_type("abcde"));
+    assert!(field.on_user_type("abcdef"));
+    assert!(!field.on_engine_text("other"));
+    assert!(!field.on_post_complete(true));
+    assert!(!field.on_engine_text("abcd"));
+    field.composing = true;
+    assert!(!field.on_post_complete(false));
+    assert_eq!(field.live_text, "abcdef");
+    assert!(field.on_composition_ended());
+    assert_eq!(field.live_text, "abcd");
+    assert!(!field.on_user_type("abcd"));
 }
 
 fn run_e9_composition_journey(seed: CompositionSeed) -> Result<(), String> {
@@ -510,7 +611,8 @@ fn android_real_ime_composition_and_seeded_regressions() {
     let app = IME_PROBE_APP
         .replace(
             "  action toggle:",
-            r#"  action mountBlur:
+            r#"  state dark = false
+  action mountBlur:
     shown = true
     blur()
   action blurSearch:
@@ -526,24 +628,29 @@ fn android_real_ime_composition_and_seeded_regressions() {
     blur("query")
   action done:
     close("editor")
+    dark = true
     focus("compose")
   action toggle:"#,
         )
         .replace("input value=query", "input id=\"search\" value=query")
         .replace("input value=draft", "input id=\"compose\" value=draft")
-        + r#"      row:
+        + r##"      row:
         button "Blur" press=mountBlur testId="mount-blur"
         button "Blur search" press=blurSearch testId="blur-search"
-      button "Open editor" press=openEditor testId="open-editor"
-      dialog id="editor" closedby="any" width=320 height=200:
+      row:
+        button "Open editor" press=openEditor testId="open-editor"
+        button "Menu" commandfor="menu" command="show-popover" testId="menu-open"
+      dialog id="menu" popover="auto" aria-label="Menu" width=240 height=160 background-color="#203040":
+        button "Close" commandfor="menu" command="hide-popover" testId="menu-close"
+      dialog id="editor" testId="sheet" aria-label="Editor" closedby="any" width=320 height=200 background-color=(dark ? "#203040" : "#ffffff"):
         column:
           input id="other" aria-label="Other" height=48
-          input id="query" aria-label="Query" testId="query" height=48
+          input id="query" input=edit aria-label="Query" testId="query" height=48
           row:
             button "Hide keyboard" press=dismissKeyboard testId="hide-keyboard"
             button "Blur query" press=blurQuery testId="blur-query"
           button "Done" press=done testId="done"
-"#;
+"##;
     fs::write(app_dir.join("app.contract"), app).expect("write app.contract");
 
     let apk = stage.path().join("ime-probe-app.apk");
@@ -593,7 +700,20 @@ fn android_real_ime_composition_and_seeded_regressions() {
         panic!("timed out waiting for initial IME probe tree on {serial}: {last:#?}")
     });
 
-    let mut tree = initial;
+    let page = capture(&serial);
+    let (x, y) = find_by_id(&initial, "menu-open").unwrap().center();
+    tap(&serial, x, y);
+    let menu = wait_for_tree(&serial, Duration::from_secs(10), |nodes| {
+        find_by_id(nodes, "menu-close").is_some()
+    })
+    .expect("the popover opened");
+    let popover = capture(&serial);
+    let (x, y) = find_by_id(&menu, "menu-close").unwrap().center();
+    tap(&serial, x, y);
+    let mut tree = wait_for_tree(&serial, Duration::from_secs(10), |nodes| {
+        find_by_id(nodes, "mount-blur").is_some()
+    })
+    .expect("the popover closed");
     for button in ["mount-blur", "blur-search"] {
         let (x, y) = find_by_id(&tree, button).unwrap().center();
         tap(&serial, x, y);
@@ -628,6 +748,16 @@ fn android_real_ime_composition_and_seeded_regressions() {
             find_by_id(nodes, "search").is_some_and(|n| n.text == expected && n.focused)
         })
         .expect("the newly mounted Search field should receive typing");
+        if expected == "77" {
+            let (ok, out, err) = adb(&serial, &["shell", "input", "keyevent", "KEYCODE_MOVE_END"]);
+            assert!(ok, "move to the end of the remounted field: {out} {err}");
+            let (ok, out, err) = adb(&serial, &["shell", "input", "text", "89"]);
+            assert!(ok, "adb input text failed: {out} {err}");
+            wait_for_tree(&serial, Duration::from_secs(10), |nodes| {
+                find_by_id(nodes, "search").is_some_and(|n| n.text == "77" && n.focused)
+            })
+            .expect("Search must discard the suffix even when the action leaves query unchanged");
+        }
         let (x, y) = find_by_id(&shown, "toggle").unwrap().center();
         tap(&serial, x, y);
         tree = wait_for_tree(&serial, Duration::from_secs(10), |nodes| {
@@ -637,6 +767,7 @@ fn android_real_ime_composition_and_seeded_regressions() {
     }
 
     // A command may arrive before the opening or uncovered window has input focus.
+    let mut bar_top = None;
     for (button, editor, focused) in [
         ("open-editor", "query", true),
         ("hide-keyboard", "query", false),
@@ -645,22 +776,60 @@ fn android_real_ime_composition_and_seeded_regressions() {
         ("blur-query", "query", false),
         ("done", "ime-field", true),
     ] {
+        if button == "hide-keyboard" {
+            let (ok, out, err) = adb(&serial, &["shell", "input", "text", "123"]);
+            assert!(ok, "adb input text failed: {out} {err}");
+        }
         let (x, y) = find_by_id(&tree, button)
             .expect("missing dialog action")
             .center();
         tap(&serial, x, y);
-        tree = wait_for_tree(&serial, Duration::from_secs(10), |nodes| {
-            find_by_id(nodes, editor).is_some_and(|n| n.focused == focused)
+        // Android reports focus before the sheet moves. A tap at the old
+        // button position can type a letter on the keyboard instead.
+        let mut previous = None;
+        let ime = format!("mInputShown={focused}");
+        tree = wait_for_tree(&serial, Duration::from_secs(20), |nodes| {
+            let Some(field) = find_by_id(nodes, editor) else {
+                return false;
+            };
+            field.focused == focused
                 && adb(&serial, &["shell", "dumpsys", "input_method"])
                     .1
-                    .contains(if focused {
-                        "mInputShown=true"
-                    } else {
-                        "mInputShown=false"
-                    })
+                    .contains(&ime)
+                && (editor != "query" || previous.replace(field.bounds) == Some(field.bounds))
         })
         .unwrap_or_else(|last| panic!("focus and keyboard after {button}: {last:#?}"));
+        if !focused {
+            let sheet = find_by_id(&tree, "sheet").expect("editor sheet").bounds;
+            wait_for_frame(
+                &serial,
+                "missing sheet background or contrasting navigation icon",
+                |raw| sheet_bar_matches(raw, sheet, button == "hide-keyboard"),
+            );
+            bar_top = Some(sheet.3 as usize);
+        }
+        if button == "hide-keyboard" {
+            assert_eq!(
+                find_by_id(&tree, editor).unwrap().text,
+                "123",
+                "the same action must leave an unbound editor alone"
+            );
+        }
     }
+
+    let (stride, screen) = rgba_rows(&page).expect("activity screencap");
+    let bar = &screen[bar_top.unwrap() * stride..];
+    let restored = |raw: &[u8]| {
+        let (width, pixels) = rgba_rows(raw).expect("navigation screencap");
+        width == stride && pixels.len() == screen.len() && pixels.ends_with(bar)
+    };
+    assert!(restored(&popover), "popover changed navigation");
+    assert!(adb(&serial, &["shell", "input", "keyevent", "BACK"]).0);
+    wait_for_frame(
+        &serial,
+        "activity navigation did not return after dismissal",
+        restored,
+    );
 
     let field = find_by_id(&tree, "ime-field").expect("ime-field EditText");
     assert_eq!(

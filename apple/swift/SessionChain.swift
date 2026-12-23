@@ -61,9 +61,14 @@ struct SessionBands {
     _ host: SessionView, window: UIWindow?, insets: ExactSafeAreaInsets? = nil,
     rootInsets: ExactSafeAreaInsets? = nil
   ) {
-    session = nativeBand(host, relation: 2, insets: insets)
+    let captured = nativeBand(host, relation: 2, insets: insets)
+    session = captured
     root = window?.rootViewController.map {
-      nativeBand($0.viewIfLoaded, relation: 3, insets: rootInsets)
+      let view = $0.viewIfLoaded
+      guard view === host else { return nativeBand(view, relation: 3, insets: rootInsets) }
+      var shared = captured
+      shared.relation = 3
+      return shared
     }
     self.window = nativeBand(window, relation: 4)
   }
@@ -86,12 +91,14 @@ struct SessionBands {
 // large top inset. Use the session's own bounds for the numbered entry.
 @MainActor
 func documentBands(
-  _ host: SessionView, insets: ExactSafeAreaInsets, matching previous: [ExactNativeBand]?
+  _ host: SessionView, insets: ExactSafeAreaInsets, reserved: Bool = false,
+  matching previous: [ExactNativeBand]?
 ) -> [ExactNativeBand]? {
   let hierarchy = readsNativeHierarchy(host)
-  guard hierarchy || readsOwnerBand else { return nil }
+  guard hierarchy || readsOwnerBand || reserved else { return nil }
   let bands = hierarchy ? SessionBands(host, window: host.window, insets: insets) : nil
-  let owner = ownerBand(host, bands?.session)
+  var owner = ownerBand(host, bands?.session)
+  if reserved { owner.available = 1 }
   if let previous, let first = previous.first, sameBand(first, owner),
     bands?.matches(previous) ?? true
   {

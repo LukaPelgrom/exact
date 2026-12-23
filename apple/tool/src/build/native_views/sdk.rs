@@ -18,9 +18,7 @@ pub(super) struct Graph {
 
 pub(super) fn entries(dir: &Path) -> Result<Vec<PathBuf>, String> {
     reject_if!(dir.is_symlink() => "{} may not be a symlink", dir.display());
-    if !dir.try_exists().map_err(|e| e.to_string())? {
-        return Ok(Vec::new());
-    }
+    return_if!(!dir.try_exists().map_err(|e| e.to_string())? => Ok(Vec::new()));
     let mut result = Vec::new();
     for entry in fs::read_dir(dir).map_err(|e| format!("{}: {e}", dir.display()))? {
         let path = entry.map_err(|e| e.to_string())?.path();
@@ -60,17 +58,12 @@ impl Graph {
         for package in entries(&provider.join("SDK"))? {
             let manifest = package.join("Package.swift");
             let name = package.file_name().unwrap().to_string_lossy();
-            if !manifest.is_file()
+            reject_if!(!manifest.is_file()
                 || manifest.is_symlink()
                 || !name
                     .chars()
-                    .all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
-            {
-                return Err(format!(
-                    "{} needs SDK/<LibraryName>/Package.swift",
-                    provider.display()
-                ));
-            }
+                    .all(|ch| ch.is_ascii_alphanumeric() || ch == '_') =>
+                format!("{} needs SDK/<LibraryName>/Package.swift", provider.display()));
             unique(&mut self.packages, &package, "Swift package")?;
         }
         self.resources(&provider.join("Resources"))
@@ -138,9 +131,7 @@ impl Graph {
         lock: &Path,
         links: &mut Vec<String>,
     ) -> Result<Vec<String>, String> {
-        if self.packages.is_empty() {
-            return Ok(vec![]);
-        }
+        return_if!(self.packages.is_empty() => Ok(vec![]));
         let root = ctx.out.join("AppSDK");
         let sources = root.join("Sources/ExactAppSDK");
         fs::create_dir_all(&sources).map_err(|e| e.to_string())?;

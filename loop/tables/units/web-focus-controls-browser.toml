@@ -24,6 +24,7 @@ paths = [
     "web/tests/fixtures/dialog-shared-button.contract",
     "web/tests/support/browser.mjs",
     "web/tests/support/dialog-regressions.mjs",
+    "web/tests/support/published-rows.mjs",
     "web/tests/support/selection-regressions.mjs",
     "tools/browser",
     "package.json",

@@ -4,9 +4,10 @@
 
 use exact_game_core::{Game, Player};
 use exact_game_native::{shared, Command, Display, Event, Gpu, Note, Options};
-use exact_game_native::{Renderer, Renewal, Screen, Seed, Shared, Shown, Start, Time};
+use exact_game_native::{Presents, Renderer, Renewal, Screen, Seed, Shared, Shown, Start};
+use exact_game_native::{Summary, Time};
 use exact_gpu_device::{Capabilities, Command as Do, Device, Frame, PresentTarget, Reply};
-use exact_gpu_device::{ReplyBody, Span, SubmissionId};
+use exact_gpu_device::{Presentation, ReplyBody, Span, SubmissionId};
 use exact_gpu_wgpu::Presented;
 use std::collections::VecDeque;
 use std::future::Future;
@@ -155,6 +156,8 @@ pub struct Count {
     pub carried: Arc<Mutex<Vec<(Duration, i64)>>>,
     /// Times the surface was configured again.
     pub configured: Arc<AtomicU64>,
+    /// Times the world asked what its presents became.
+    pub asked: Arc<AtomicU64>,
 }
 
 /// The value a frame carries: what [`Marked`] spawned.
@@ -261,6 +264,10 @@ impl Display for Count {
         self.drawable.lock().unwrap().1 = false;
         Ok(())
     }
+    fn presents(&mut self, _: bool) -> Option<Presents<'_>> {
+        self.asked.fetch_add(1, Ordering::SeqCst);
+        None
+    }
     fn describe(&self) -> String {
         "a count".into()
     }
@@ -362,7 +369,8 @@ impl Time for Simulated {
 /// What a [`Panel`] was asked to do, and what it answers.
 #[derive(Default)]
 pub struct Board {
-    /// What each present becomes, in turn; shown when none is queued.
+    /// What each present becomes, in turn, even to a texture held, which a real
+    /// window always shows; shown when none is queued.
     pub outcomes: VecDeque<Presented>,
     /// Submissions that presented; those shown; surfaces renewed.
     pub presents: u64,
@@ -384,6 +392,13 @@ pub struct Board {
     pub steps: Vec<(Duration, Step)>,
     /// The value each frame shown carries ([`carried`]).
     pub carried: Vec<i64>,
+    /// What the display says of each present, in turn; `NotReported`, which
+    /// comes at once, when none is queued. Any other is late, as a drawable's
+    /// is: with the next present, a lost device's notice, or the second poll in
+    /// a row that finds nothing else, so the end of a run must wait for it.
+    pub answers: VecDeque<Presentation>,
+    pub late: Option<Reply>,
+    pub quiet: u32,
 }
 
 /// A step of a [`Panel`].
@@ -414,12 +429,11 @@ impl Board {
 }
 
 /// A device double that executes nothing. It answers each submission by its own
-/// identity: committed, with four zero bytes where it reads a texture back, and
-/// with its present's outcome: shown into a texture held, else the next one
-/// queued. A present to a lost surface not yet renewed is a fault. A resize and
-/// a renewal discard the texture held. A device lost at an acquire queues its
-/// notice, refuses every submission until restored, and is restored into the
-/// next generation; a present of a texture of another generation is a fault.
+/// identity, with four zero bytes where it reads a texture back and the next
+/// queued outcome for each present. A present to a lost surface before renewal
+/// is a fault. A resize or renewal discards the held texture. A device lost at
+/// acquire queues its notice and refuses submissions until restored into the
+/// next generation. Presenting a texture from another generation is a fault.
 pub struct Panel<S> {
     pub board: Arc<Mutex<Board>>,
     pub surface: Option<S>,
@@ -491,13 +505,8 @@ impl<S> Device for Panel<S> {
                     return;
                 }
                 Do::Present { .. } => {
-                    let outcome = match std::mem::take(&mut board.held) {
-                        true => Presented::Shown,
-                        false => {
-                            board.unheld += 1;
-                            board.outcomes.pop_front().unwrap_or(Presented::Shown)
-                        }
-                    };
+                    board.unheld += u64::from(!std::mem::take(&mut board.held));
+                    let outcome = board.outcomes.pop_front().unwrap_or(Presented::Shown);
                     let step =
                         [Step::Unheld, Step::Present][usize::from(outcome == Presented::Shown)];
                     board.step(step);
@@ -505,6 +514,18 @@ impl<S> Device for Panel<S> {
                         board.carried.push(carried(frame));
                     }
                     board.presents += 1;
+                    // An immediate answer can overtake a previous drawable's callback.
+                    let late = board.late.take();
+                    let answer = board.answers.pop_front();
+                    let answer = answer.unwrap_or(Presentation::NotReported);
+                    let now = answer == Presentation::NotReported;
+                    let answer = reply(ReplyBody::Presentation(answer));
+                    if now {
+                        self.replies.push(answer);
+                    } else {
+                        board.late = Some(answer);
+                    }
+                    self.replies.extend(late);
                     board.shown += u64::from(outcome == Presented::Shown);
                     board.lost = outcome == Presented::Lost;
                     self.last = Some((id, outcome));
@@ -526,6 +547,12 @@ impl<S> Device for Panel<S> {
         self.replies.push(reply(ReplyBody::Committed));
     }
     fn poll(&mut self) -> Vec<Reply> {
+        let mut board = self.board.lock().unwrap();
+        board.quiet = [0, board.quiet + 1][usize::from(self.replies.is_empty())];
+        if board.quiet == 2 {
+            board.quiet = 0;
+            self.replies.extend(board.late.take());
+        }
         std::mem::take(&mut self.replies)
     }
 }
@@ -553,11 +580,13 @@ impl<S: Send + 'static> Screen for Panel<S> {
         if outcome == Presented::Device {
             let generation = board.generation();
             board.device_lost = true;
+            let late = board.late.take();
             self.replies.push(Reply {
                 submission: SubmissionId(0),
                 generation,
                 body: ReplyBody::DeviceLost { generation },
             });
+            self.replies.extend(late);
         }
         Ok(outcome)
     }
@@ -642,7 +671,9 @@ pub fn example(name: &str) -> PathBuf {
     } else {
         deps.parent().unwrap()
     };
-    let path = profile.join("examples").join(name);
+    let path = profile
+        .join("examples")
+        .join(format!("{name}{}", std::env::consts::EXE_SUFFIX));
     assert!(
         path.exists(),
         "{} is not built; fix: run `cargo test -p exact-game-native`, which builds the examples",
@@ -925,4 +956,25 @@ impl<const HZ: u32> Game for Marked<HZ> {
 pub fn mark(n: usize) -> Event {
     use exact_game_core::PointerPhase::{Down, Move};
     Event::Pointer([n as f64, 0.0], [Move, Down][usize::from(n == 0)])
+}
+
+/// How many turns presented no frame for this reason.
+pub fn skipped(summary: &Summary, why: &str) -> u64 {
+    summary.skipped.get(why).copied().unwrap_or(0)
+}
+
+/// Checks that every turn of a timing run presented a frame or was counted
+/// once, under one reason.
+pub fn accounted(summary: &Summary) -> Result<(), String> {
+    let counted: u64 = summary.skipped.values().sum();
+    if summary.times.len() as u64 != summary.frames || summary.frames + counted != summary.turns {
+        return Err(format!(
+            "{} frame times for {} frames and {:?} in {} turns",
+            summary.times.len(),
+            summary.frames,
+            summary.skipped,
+            summary.turns
+        ));
+    }
+    Ok(())
 }

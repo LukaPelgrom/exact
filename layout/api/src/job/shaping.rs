@@ -448,6 +448,7 @@ impl JobState {
                 work.cold_obs.records.shrink_to(64);
                 work.cold_obs.bookmarks.shrink_to(32);
                 work.frame_pool = Default::default();
+                core::mem::take(&mut work.intrinsic_memos).retire(&self.arena);
             }
             core::mem::take(&mut self.leaf_memos).retire(&self.arena);
             self.trim_idle_shaping();

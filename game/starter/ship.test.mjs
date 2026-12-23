@@ -60,8 +60,10 @@ describe.skipIf(process.env.GAME_COPIES !== 'ship')('a backdated edit to a sound
     cpSync(join(ENGINE, 'game/web/bytes-recorded.json'), join(dir, 'page-records.json'));
     symlinkSync(ENGINE, join(dir, 'engine'), 'dir');
     cpSync(join(ENGINE, 'rust-toolchain.toml'), join(dir, 'rust-toolchain.toml'));
+    // Exercise the native host's feature probe in both examples without building the GPU stack.
     const manifest = read(fixture, 'Cargo.toml')
-      .replace('exact-game-web-sounding', 'chimes').replaceAll('path = "..', 'path = "engine/game/web');
+      .replace('exact-game-web-sounding', 'chimes').replaceAll('path = "..', 'path = "engine/game/web')
+      + `\n[target.'cfg(not(target_arch = "wasm32"))'.dependencies]\nthiserror = "2"\n`;
     writeFileSync(join(dir, 'Cargo.toml'), ownManifest(manifest, Bun.TOML.parse(read(ENGINE, 'game/Cargo.toml')), commit));
     writeFileSync(join(dir, 'page.mjs'), read(fixture, 'page.mjs').replace("package: 'exact-game-web-sounding'", "package: 'chimes', seed: 1"));
     writeFileSync(join(dir, 'examples/schema.rs'), 'fn main() { exact_game_web::schema::print::<chimes::Sounding>(1); }');

@@ -6,15 +6,31 @@ use super::*;
 pub(super) struct DialogState {
     pub(super) selected: bool,
     pending: Vec<DialogCommand>,
+    #[cfg(exact_invokers)]
+    pub(super) openers: Vec<(u32, u32)>,
     pub(super) in_flight: Option<(Acknowledgement, Vec<DialogCommand>)>,
     pub(super) presented: Vec<Node>,
+    #[cfg(all(exact_canvas_pans, exact_dialogs))]
+    pub(super) pan_interrupted: bool,
+    #[cfg(all(exact_canvas_pans, exact_dialogs))]
+    pub(super) invoker_shows: Vec<Node>,
+    #[cfg(all(exact_canvas_pans, exact_dialogs))]
+    pub(super) live_request: Option<u64>,
 }
 
 impl DialogState {
     pub(super) fn clear_open(&mut self) {
         self.pending.clear();
+        #[cfg(exact_invokers)]
+        self.openers.clear();
         self.in_flight = None;
         self.presented.clear();
+        #[cfg(all(exact_canvas_pans, exact_dialogs))]
+        {
+            self.pan_interrupted = false;
+            self.invoker_shows.clear();
+            self.live_request = None;
+        }
     }
 }
 
@@ -48,6 +64,21 @@ where
         if let Some(session) = self.session.as_mut().filter(|_| self.view.dialogs.selected) {
             session.set_validate_dialog_commands(true);
         }
+    }
+
+    // Only a button without an invocation at activation can acquire one on this press.
+    #[cfg(exact_invokers)]
+    pub(super) fn idle_invoker(&self, id: exact_core::SlotId) -> Option<(u32, u32)> {
+        if !self.view.sites.invokers {
+            return None;
+        }
+        let node = self.view.numbers.held(id)?;
+        self.view.last.as_ref()?.dialogs.invoker(node)?;
+        let scene = self.view.scene.snapshot();
+        if scene.row::<exact_scene::Invocation>(node).is_some() {
+            return None;
+        }
+        Some((node, scene.item(node)?.node.generation))
     }
 
     pub(super) fn collect_dialog_commands(&mut self) {
@@ -98,6 +129,35 @@ where
     pub(super) fn resolve_dialog_commands(&mut self) {
         use DialogAction::{Close, Hide, Show};
         self.collect_dialog_commands();
+        #[cfg(exact_invokers)]
+        if !self.view.dialogs.openers.is_empty() {
+            use DialogAction::{ShowModal, Toggle};
+            let scene = self.view.scene.snapshot();
+            let dialogs = &mut self.view.dialogs;
+            for source in dialogs.openers.drain(..) {
+                let Some((inv, _)) = scene.row::<exact_scene::Invocation>(source.0) else {
+                    continue;
+                };
+                let is = |action| inv.command == exact_scene::dialog_command(action);
+                if !(is(ShowModal) || is(Show) || is(Toggle))
+                    || scene.item(source.0).map(|s| s.node.generation) != Some(source.1)
+                    || dialogs.pending.iter().any(|c| c.target == inv.target)
+                {
+                    continue;
+                }
+                let Some(target) = scene.item(inv.target) else {
+                    continue;
+                };
+                dialogs.pending.push(DialogCommand {
+                    target: inv.target,
+                    action: if is(ShowModal) { ShowModal } else { Show },
+                    popover: (!is(ShowModal)).then_some(PopoverTarget {
+                        generation: target.node.generation,
+                        source: Some(source),
+                    }),
+                });
+            }
+        }
         if !self.has_pending_dialog_commands() {
             return;
         }
@@ -167,6 +227,110 @@ where
     /// Does this revision carry commands even if a companion projects no table changes?
     pub fn has_in_flight_commands(&self) -> bool {
         self.window.in_flight_host_commands.is_some() || self.has_in_flight_dialog_commands()
+    }
+
+    /// A close followed by a reopen can leave both the final stack and mount unchanged.
+    #[cfg(all(exact_canvas_pans, exact_dialogs))]
+    pub fn interrupt_dialog_pan(&mut self) {
+        self.view.dialogs.pan_interrupted = self.receiver.pan.is_some();
+    }
+
+    /// A pending invoker uses the policy that will be projected after due work.
+    #[cfg(all(exact_canvas_pans, exact_dialogs))]
+    pub fn check_live_request(&mut self, request: u64) {
+        self.view.dialogs.live_request = Some(request);
+    }
+
+    /// If an earlier transition wins after due work, leave the request in the host
+    /// queue. It must run in order when that transition is presented.
+    #[cfg(all(exact_canvas_pans, exact_dialogs))]
+    pub fn take_waiting_request(&mut self) -> bool {
+        self.view.dialogs.live_request.take().is_some()
+    }
+
+    /// The Android host supplies unprojected shows before a request or pan sample.
+    #[cfg(all(exact_canvas_pans, exact_dialogs))]
+    pub fn set_pan_shows(&mut self, shows: &[Node]) {
+        shows.clone_into(&mut self.view.dialogs.invoker_shows);
+    }
+
+    /// The host applies a projected show to the frozen snapshot, even when
+    /// a later input has already changed the live target.
+    #[cfg(all(exact_canvas_pans, exact_dialogs))]
+    pub fn dialog_can_open(&self, target: Node, projected: bool) -> bool {
+        let eligible = |scene: &exact_scene::Snapshot| {
+            scene
+                .row::<exact_scene::Dialog>(target)
+                .is_some_and(|(row, _)| row.commanded != 0)
+                && !scene.inert(target)
+        };
+        if projected {
+            eligible(self.view.scene.snapshot())
+        } else {
+            self.with_input_scene(eligible).unwrap_or(false)
+        }
+    }
+
+    #[cfg(all(exact_canvas_pans, exact_dialogs))]
+    pub(super) fn dialog_interrupts_pan(&self, target: Target) -> bool {
+        self.view.dialogs.pan_interrupted
+            && self
+                .finishing_pan(target, exact_scene::NativeEvent::PanRelease)
+                .is_some()
+            || self.dialog_transition_pending(false)
+    }
+
+    /// A redundant show before a deferred close must not replay after the close.
+    /// Remove redundant shows from the checked batches before cancel or close
+    /// handlers can append a new show.
+    #[cfg(all(exact_canvas_pans, exact_dialogs))]
+    pub fn begin_pan_request(&mut self, projected_only: bool) -> bool {
+        if self.dialog_transition_pending(projected_only) {
+            return false;
+        }
+        let d = &mut self.view.dialogs;
+        let keep = |c: &DialogCommand| {
+            !matches!(c.action, DialogAction::ShowModal | DialogAction::Show)
+                || !d.presented.contains(&c.target)
+        };
+        if let Some((_, commands)) = &mut d.in_flight {
+            commands.retain(keep);
+        }
+        if !projected_only {
+            d.pending.retain(keep);
+        }
+        true
+    }
+
+    /// The first effective transition interrupts even if later commands restore the stack.
+    /// A projected request follows only the commands in the same frozen revision.
+    #[cfg(all(exact_canvas_pans, exact_dialogs))]
+    fn dialog_transition_pending(&self, projected_only: bool) -> bool {
+        let d = &self.view.dialogs;
+        let changes = |c: DialogCommand, projected| {
+            let open = d.presented.contains(&c.target);
+            match c.action {
+                DialogAction::ShowModal | DialogAction::Show => {
+                    !open && self.dialog_can_open(c.target, projected)
+                }
+                DialogAction::Toggle => open || self.dialog_can_open(c.target, projected),
+                _ => open,
+            }
+        };
+        if d.in_flight
+            .iter()
+            .flat_map(|(_, batch)| batch)
+            .any(|&c| changes(c, true))
+        {
+            return true;
+        }
+        if projected_only {
+            return false;
+        }
+        d.pending.iter().copied().any(|c| changes(c, false))
+            || d.invoker_shows
+                .iter()
+                .any(|&id| self.dialog_can_open(id, false))
     }
 
     /// True when an imperative `showModal` command is staged or in flight to the host.

@@ -36,7 +36,7 @@ impl Diagnostic {
 #[derive(Debug)]
 pub(super) struct Worker {
     send: SyncSender<Diagnostic>,
-    #[cfg(test)]
+    #[cfg(all(test, target_os = "linux"))]
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
@@ -70,7 +70,7 @@ impl Worker {
             .ok()?;
         Some(Self {
             send,
-            #[cfg(test)]
+            #[cfg(all(test, target_os = "linux"))]
             thread: Some(_thread),
         })
     }

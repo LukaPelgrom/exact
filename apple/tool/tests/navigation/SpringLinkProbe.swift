@@ -65,9 +65,11 @@ final class Snapshot {
   var offer: ExactSceneDragOffer? = ExactSceneDragOffer()
   func row(_ id: UInt32, _ table: SceneTable) -> ExactSceneDragOffer? { offer }
   var observeDrops = false
+  var dropTargetReads = 0
   var dropBytes = Data("x-exact/test".utf8) as NSData
   func row(_ id: UInt32, _ table: SceneTable) -> ExactSceneDropTarget? {
-    id == 9
+    dropTargetReads += 1
+    return id == 9
       ? ExactSceneDropTarget(
         node: id, drag_leave: observeDrops ? 1 : 0, drag_over: observeDrops ? 1 : 0) : nil
   }
@@ -165,7 +167,10 @@ enum Probe {
       drop.point = card.convert(CGPoint(x: 35, y: 18), to: window)
     }
     func preview(_ expected: CGPoint) {
+      let scene = host.snapshot!
+      scene.dropTargetReads = 0
       precondition(host.dropInteraction(destination, sessionDidUpdate: drop).operation == .copy)
+      precondition(scene.dropTargetReads == 1, "one receiver took \(scene.dropTargetReads) reads")
       check(expected, .localover)
     }
 

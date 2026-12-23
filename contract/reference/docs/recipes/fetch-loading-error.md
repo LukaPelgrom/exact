@@ -1,4 +1,10 @@
+<!-- Published on exact.expo.dev. Keep contributor notes, LLPs, and checklists in README.md or issues/. -->
+
 # Recipe: fetch with loading, error and retry
+
+Load a feed from a server with a loading state, an error with a retry button and a message for an empty list.
+
+**Targets** Web, iOS, Android, macOS, Linux
 
 Declare the endpoint and its response in `app.contract`. Point the URL at a
 feed service that returns the requested account and its post titles, for
@@ -45,6 +51,9 @@ owner, so a new account shows no posts until its own reply arrives. A failed
 refresh keeps the current account’s rows visible alongside Retry. A valid
 reply with an empty list clears them. A missing field or the wrong field type
 puts the feed in its failure state.
+
+Android does not draw the `progress` spinner yet. Show a line of text beside it if the
+app ships there.
 
 For private data, gate retained answers by the authorized principal and
 authentication generation. That distinction matters when a reader signs out

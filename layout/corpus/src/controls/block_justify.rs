@@ -5,15 +5,10 @@
 //! box of the other direction, an automatic width that fits its content,
 //! margins and auto margins, and a positioned box with automatic insets and
 //! with one inset.
+use super::inline::sized;
 use crate::document::Node;
 use crate::property::{Justify, JustifySelf, Length, Place, Property as P, Size};
 use exact_layout::{Direction, Position};
-
-fn sized(width: u16, height: u16) -> Node {
-    Node::default()
-        .with(P::Width(Size::Px(width)))
-        .with(P::Height(Size::Px(height)))
-}
 
 fn place(place: Place, safe: bool) -> Justify {
     Justify::Position { place, safe }

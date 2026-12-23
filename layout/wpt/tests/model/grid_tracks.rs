@@ -1,9 +1,40 @@
 use super::{
     grid, values, BoxStyle, CalcTable, ConstraintSpace, Display, Document, GridLine, GridStyle,
-    GridTrackSize, LengthValue, QuestionKind, Resolved,
+    GridTrackSize, LengthValue, Position, QuestionKind, Resolved,
 };
 use crate::mutations::{ElementRef, ScriptAction};
 use exact_layout_grid::{auto_repeat_count, GridLineNames};
+
+#[derive(Default)]
+pub(super) struct AxisLines {
+    names: GridLineNames,
+    repeat_needs_layout: bool,
+}
+
+pub(super) fn named(lines: &[String; 2]) -> bool {
+    lines
+        .iter()
+        .flat_map(|v| v.split_ascii_whitespace())
+        .any(|t| !matches!(t, "auto" | "span") && t.parse::<i32>().is_err())
+}
+
+/// CSS Grid §10.1 resolves an absolute box's lines in the grid that
+/// establishes its containing block, even across static grid items.
+pub(crate) fn grid_area_parent<'a>(
+    doc: &Document<'_>,
+    index: usize,
+    position: Position,
+    style: impl Fn(usize) -> &'a BoxStyle,
+) -> Option<usize> {
+    let parent = match position {
+        Position::Fixed => return None,
+        Position::Absolute => doc
+            .ancestors(index)
+            .find(|&p| style(p).position != Position::Static),
+        Position::Static | Position::Relative | Position::Sticky => doc.elements[index].parent,
+    };
+    parent.filter(|&p| grid(style(p).display))
+}
 
 pub(super) fn validate_placement_edits(
     doc: &Document<'_>,
@@ -42,11 +73,13 @@ impl Resolved {
         parent: &Self,
         tracks: &GridStyle,
     ) -> Result<[[GridLine; 2]; 2], String> {
-        let unnamed = GridLineNames::default();
         let resolve = |axis: usize, count| {
-            let names = parent.grid_line_names[axis].as_ref().unwrap_or(&unnamed);
+            let lines = &parent.grid_lines[axis];
+            if lines.repeat_needs_layout && named(&self.grid_placement_raw[axis]) {
+                return Err("grid repeat constraint");
+            }
             let edges = self.grid_placement_raw[axis].each_ref().map(String::as_str);
-            names.resolve_pair(edges, count, true)
+            lines.names.resolve_pair(edges, count, true)
         };
         Ok([
             resolve(0, tracks.columns.len())?,
@@ -67,7 +100,7 @@ impl Resolved {
                     values::parse_track_list(raw, calc, None)?;
                 continue;
             }
-            let (sizes, mut names) = GridLineNames::split_repeated_template(raw, 1)?;
+            let (sizes, names) = GridLineNames::split_repeated_template(raw, 1)?;
             let tracks = values::parse_track_list(
                 &sizes,
                 calc,
@@ -78,13 +111,31 @@ impl Resolved {
             } else {
                 style.grid.rows = tracks;
             }
-            if raw.contains('[') && style.grid_container.auto_repeat[axis].is_some() {
-                let copies = named_repeat_count(style, axis, parent, calc)?;
+            self.grid_lines[axis].names = names;
+        }
+        for (axis, lines) in self.grid_lines.iter_mut().enumerate() {
+            let Some(repeat) = &style.grid_container.auto_repeat[axis] else {
+                continue;
+            };
+            let copies = named_repeat_count(style, axis, parent, calc);
+            if let Some(raw) = self.track_lists[axis]
+                .as_deref()
+                .filter(|s| s.contains('['))
+            {
+                let copies = copies?;
                 if copies != 1 {
-                    names = GridLineNames::split_repeated_template(raw, copies)?.1;
+                    lines.names = GridLineNames::split_repeated_template(raw, copies)?.1;
                 }
+            } else if let Ok(copies) = copies {
+                // Even without bracketed names, an unknown name counts from
+                // the expanded explicit grid's edge (CSS Grid 2 §8.3.1).
+                let fixed = [style.grid.columns.len(), style.grid.rows.len()][axis];
+                lines
+                    .names
+                    .set_explicit_tracks(fixed + copies * repeat.tracks.len());
+            } else {
+                lines.repeat_needs_layout = true;
             }
-            self.grid_line_names[axis] = Some(names);
         }
         if let Some(rows) = &self.grid_areas {
             let refs: Vec<&str> = rows.iter().map(String::as_str).collect();
@@ -94,10 +145,7 @@ impl Resolved {
                 .into_iter()
                 .enumerate()
             {
-                match &mut self.grid_line_names[axis] {
-                    Some(existing) => existing.merge(&area_names),
-                    None => self.grid_line_names[axis] = Some(area_names),
-                }
+                self.grid_lines[axis].names.merge(&area_names);
                 let explicit = if axis == 0 {
                     &mut style.grid.columns
                 } else {

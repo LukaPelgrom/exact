@@ -4,88 +4,102 @@ mod account;
 use crate::Result;
 use exact_module_schema::{local, BundleContribution, ModuleSchema, Target, TypeRef};
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs;
 use std::path::Path;
+use std::process::Command;
 
 const API: &str = "package exact.android.app\n\nimport exact.android.*\n\n";
 
-fn package(id: &str) -> Result<String> {
-    Ok(local::kotlin_package(local::slug(id)?))
-}
-
-fn kotlin_type(t: &TypeRef) -> Result<String> {
+/// The Kotlin type, reader and writer for one wire value.
+fn codec(t: &TypeRef, value: &str, depth: usize) -> Result<(String, String, String)> {
     use TypeRef::*;
+    let scalar = |ty: &str, method: &str| {
+        (
+            ty.into(),
+            format!("args.{method}()"),
+            format!("out.{method}({value})"),
+        )
+    };
+    let var = format!("item{depth}");
     Ok(match t {
-        Unit => "Unit".into(),
-        Bool => "Boolean".into(),
-        Int { .. } => "Long".into(),
-        Float { .. } => "Double".into(),
-        String { .. } => "String".into(),
-        Bytes { .. } => "ByteArray".into(),
+        Unit => scalar("Unit", "unit"),
+        Bool => scalar("Boolean", "boolean"),
+        Int { .. } => scalar("Long", "integer"),
+        Float { .. } => scalar("Double", "number"),
+        String { .. } => scalar("String", "text"),
+        Bytes { .. } => scalar("ByteArray", "bytes"),
+        Handle { .. } => return Err("Android local calls cannot encode handles".into()),
+        Named { name } => (
+            format!("`{name}`"),
+            format!("get_{name}(args)"),
+            format!("put_{name}(out, {value})"),
+        ),
         Option { inner } => {
             if matches!(**inner, Option { .. }) {
                 return Err("Android providers cannot distinguish nested options".into());
             }
-            format!("{}?", kotlin_type(inner)?)
+            let (ty, read, write) = codec(inner, &var, depth + 1)?;
+            (
+                format!("{ty}?"),
+                format!("args.option {{ {read} }}"),
+                format!("out.option({value}) {{ {var} -> {write} }}"),
+            )
         }
-        List { item, .. } => format!("List<{}>", kotlin_type(item)?),
-        Named { name } => format!("`{name}`"),
-        Handle { .. } => return Err("Android local calls cannot encode handles".into()),
+        List { item, max_len } => {
+            let limit = max_len.unwrap_or(u32::MAX).min(i32::MAX as u32);
+            let (ty, read, write) = codec(item, &var, depth + 1)?;
+            (
+                format!("List<{ty}>"),
+                format!("args.list({limit}) {{ {read} }}"),
+                format!("out.list({value}, {limit}) {{ {var} -> {write} }}"),
+            )
+        }
     })
 }
 
-fn bound(max: Option<u32>) -> i32 {
-    max.and_then(|v| i32::try_from(v).ok()).unwrap_or(i32::MAX)
-}
-
-/// Emit typed Kotlin expressions instead of converting through a dynamically typed map.
-fn codec(t: &TypeRef, value: Option<&str>, depth: usize) -> String {
-    let item_var = format!("item{depth}");
-    match t {
-        TypeRef::Option { inner } => match value {
-            Some(v) => format!(
-                "out.option({v}) {{ {item_var} -> {} }}",
-                codec(inner, Some(&item_var), depth + 1)
-            ),
-            None => format!("args.option {{ {} }}", codec(inner, None, depth + 1)),
-        },
-        TypeRef::List { item, max_len } => match value {
-            Some(v) => format!(
-                "out.list({v}, {}) {{ {item_var} -> {} }}",
-                bound(*max_len),
-                codec(item, Some(&item_var), depth + 1)
-            ),
-            None => format!(
-                "args.list({}) {{ {} }}",
-                bound(*max_len),
-                codec(item, None, depth + 1)
-            ),
-        },
-        TypeRef::Named { name } => match value {
-            Some(v) => format!("put_{name}(out, {v})"),
-            None => format!("get_{name}(args)"),
-        },
-        _ => {
-            let method = match t {
-                TypeRef::Unit => "unit",
-                TypeRef::Bool => "boolean",
-                TypeRef::Int { .. } => "integer",
-                TypeRef::Float { .. } => "number",
-                TypeRef::String { .. } => "text",
-                TypeRef::Bytes { .. } => "bytes",
-                _ => unreachable!("non-scalar type"),
-            };
-            match value {
-                Some(v) => format!("out.{method}({v})"),
-                None => format!("args.{method}()"),
-            }
+fn bindings(schema: &ModuleSchema, pkg: &str) -> Result<Option<String>> {
+    // Generate the whole selected slice in wire name order, including unused operations.
+    fn arg(f: &exact_module_schema::FieldDecl) -> (&str, &TypeRef) {
+        (&f.name, &f.ty)
+    }
+    let mut calls = BTreeMap::new();
+    for op in &schema.operations {
+        let args = op.args.iter().map(arg).collect();
+        calls.insert(op.name.clone(), (args, &op.result, None));
+    }
+    for value in &schema.published_values {
+        calls.insert(value.name.clone(), (Vec::new(), &value.ty, None));
+    }
+    for stream in &schema.streams {
+        let name = &stream.name;
+        let (ty, _, encode) = codec(&stream.item, "sample", 0)?;
+        use exact_module_schema::StreamContract;
+        let latest = matches!(stream.contract, StreamContract::LatestValue { .. });
+        let call = format!("{pkg}.`{name}`(context) {{ sample: {ty} ->\n            val out = Answer()\n            {encode}\n            emit(out.finish(), {latest})\n        }}");
+        calls.insert(name.clone(), (Vec::new(), &stream.item, Some(call)));
+    }
+    for view in &schema.views {
+        let tag = local::view_tag(&schema.package_id, &view.name);
+        for cmd in &view.commands {
+            let mut fields: Vec<_> = cmd.args.iter().map(arg).collect();
+            let pairs = fields
+                .iter()
+                .enumerate()
+                .map(|(i, (key, _))| format!("\"{key}\" to a{i}"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let operation = &cmd.name;
+            let target = fields.len();
+            let call = format!("command(\"{tag}\", a{target}, \"{operation}\", mapOf({pairs}))");
+            fields.push(("target", &TypeRef::String { max_bytes: None }));
+            let name = format!("{}.{}", view.name, cmd.name);
+            calls.insert(name, (fields, &TypeRef::Unit, Some(call)));
         }
     }
-}
-
-fn bindings(schema: &ModuleSchema, names: &BTreeSet<String>) -> Result<String> {
-    let pkg = package(&schema.package_id)?;
+    if calls.is_empty() {
+        return Ok(None);
+    }
     let mut src = format!("package {pkg}\n\nimport exact.android.ExactModuleContext\nimport exact.android.ExactCommand\nimport exact.android.app.Arguments\nimport exact.android.app.Answer\n\n");
     for shape in &schema.shapes {
         let name = &shape.name;
@@ -96,99 +110,59 @@ fn bindings(schema: &ModuleSchema, names: &BTreeSet<String>) -> Result<String> {
         let mut wire_fields = shape.fields.iter().collect::<Vec<_>>();
         wire_fields.sort_by_key(|f| &f.name);
         for f in wire_fields {
-            fields.push(format!("val `{}`: {}", f.name, kotlin_type(&f.ty)?));
-            read.push(codec(&f.ty, None, 0));
-            write.push(codec(&f.ty, Some(&format!("v.`{}`", f.name)), 0));
+            let (ty, get, put) = codec(&f.ty, &format!("v.`{}`", f.name), 0)?;
+            fields.push(format!("val `{}`: {ty}", f.name));
+            read.push(get);
+            write.push(put);
         }
-        let class = if fields.is_empty() {
-            "class"
-        } else {
-            "data class"
-        };
+        let class = if count == 0 { "class" } else { "data class" };
         src.push_str(&format!(
             "{class} `{name}`({})\nprivate fun get_{name}(args: Arguments) = args.record({count}) {{ `{name}`({}) }}\nprivate fun put_{name}(out: Answer, v: `{name}`) = out.record({count}) {{\n    {}\n}}\n",
             fields.join(", "), read.join(", "), write.join("\n    ")
         ));
     }
     src.push_str("internal suspend fun invokeExact(context: ExactModuleContext, operation: String, bytes: ByteArray, command: ExactCommand, emit: suspend (ByteArray, Boolean) -> Unit): ByteArray {\n    val args = Arguments(bytes)\n    val out = Answer()\n    when (operation) {\n");
-    for name in names {
-        let mut command = None;
-        let (args, result) = if let Some(op) = schema.operations.iter().find(|op| &op.name == name)
-        {
-            (op.args.clone(), op.result.clone())
-        } else if let Some(value) = schema
-            .published_values
-            .iter()
-            .find(|value| &value.name == name)
-        {
-            (Vec::new(), value.ty.clone())
-        } else if let Some(stream) = schema.streams.iter().find(|s| &s.name == name) {
-            let encode = codec(&stream.item, Some("sample"), 0);
-            let latest = matches!(
-                stream.contract,
-                exact_module_schema::StreamContract::LatestValue { .. }
-            );
-            command = Some(format!("{pkg}.`{name}`(context) {{ sample: {} ->\n            val out = Answer()\n            {encode}\n            emit(out.finish(), {latest})\n        }}", kotlin_type(&stream.item)?));
-            (Vec::new(), stream.item.clone())
-        } else if let Some((view, operation)) = name.split_once('.') {
-            let cmd = schema
-                .views
-                .iter()
-                .find(|v| v.name == view)
-                .and_then(|v| v.commands.iter().find(|c| c.name == operation))
-                .ok_or_else(|| format!("{} has no command {name}", schema.package_id))?;
-            let mut fields = cmd.args.clone();
-            let tag = local::view_tag(&schema.package_id, view);
-            let pairs = fields
-                .iter()
-                .enumerate()
-                .map(|(i, f)| format!("\"{}\" to a{i}", f.name))
-                .collect::<Vec<_>>()
-                .join(", ");
-            command = Some(format!(
-                "command(\"{tag}\", a{}, \"{operation}\", mapOf({pairs}))",
-                fields.len()
-            ));
-            fields.push(exact_module_schema::FieldDecl {
-                name: "target".into(),
-                ty: TypeRef::String { max_bytes: None },
-                optional: false,
-                doc: String::new(),
-            });
-            (fields, TypeRef::Unit)
-        } else {
-            bail!("{} has no Android operation {name}", schema.package_id);
-        };
+    for (name, (args, result, command)) in calls {
+        let count = args.len();
         src.push_str(&format!(
-            "        \"{name}\" -> {{\n            args.start({})\n",
-            args.len()
+            "        \"{name}\" -> {{\n            args.start({count})\n"
         ));
         let mut params = vec!["context".to_string()];
         // Contract lowers keyword arguments to one record, ordered by public field name.
         let mut wire = args.iter().enumerate().collect::<Vec<_>>();
-        wire.sort_by_key(|(_, f)| &f.name);
-        for (i, f) in wire {
-            src.push_str(&format!(
-                "            val a{i}: {} = {}\n",
-                kotlin_type(&f.ty)?,
-                codec(&f.ty, None, 0)
-            ));
+        wire.sort_by_key(|(_, (name, _))| *name);
+        for (i, (_, field)) in wire {
+            let (ty, read, _) = codec(field, "", 0)?;
+            src.push_str(&format!("            val a{i}: {ty} = {read}\n"));
         }
         params.extend((0..args.len()).map(|i| format!("a{i}")));
         let invoke = command.unwrap_or_else(|| format!("{pkg}.`{name}`({})", params.join(", ")));
+        let (ty, _, put) = codec(result, "value", 0)?;
         src.push_str(&format!(
-            "            args.end()\n            val value: {} = {invoke}\n            {}\n        }}\n",
-            kotlin_type(&result)?, codec(&result, Some("value"), 0)
+            "            args.end()\n            val value: {ty} = {invoke}\n            {put}\n        }}\n"
         ));
     }
     src.push_str(
         "        else -> error(\"Unknown local operation\")\n    }\n    return out.finish()\n}\n",
     );
-    Ok(src)
+    Ok(Some(src))
+}
+
+fn output(cmd: &mut Command, label: &str) -> Result<Vec<u8>> {
+    let output = cmd.output().map_err(|e| format!("{label}: {e}"))?;
+    if !output.status.success() {
+        bail!("{label}: {}", String::from_utf8_lossy(&output.stderr));
+    }
+    Ok(output.stdout)
 }
 
 fn write(dir: &Path, name: &str, src: &str) -> Result<()> {
     fs::write(dir.join(name), src).map_err(|e| format!("staging {name}: {e}"))
+}
+
+fn kotlin_literals<'a>(values: impl IntoIterator<Item = &'a String>) -> Result<String> {
+    let names = values.into_iter().map(|s| protocol::literal(s));
+    Ok(names.collect::<Result<Vec<_>>>()?.join(", "))
 }
 
 fn needs_window_extensions(plan: &exact_plan::Plan) -> bool {
@@ -238,12 +212,35 @@ fn needs_window_extensions(plan: &exact_plan::Plan) -> bool {
     false
 }
 
+/// Inspect selected modules without running Gradle or publishing provider files.
+pub fn check_manifests(plan: &exact_plan::Plan, app: &Path, min_sdk: u32) -> Result<()> {
+    let root = app.canonicalize().map_err(|e| e.to_string())?;
+    let mut libraries = libraries::Libraries::default();
+    let packages = plan.package_extensions();
+    for id in packages.into_values().filter(|id| id.starts_with("local/")) {
+        let module = root.join("modules").join(local::slug(id)?);
+        let mut schema = local::load(&root, id, Target::Android)?;
+        if let Err(error) = libraries.inspect(&root, &module, None, &mut schema, min_sdk) {
+            libraries.refusals.push(error);
+        }
+    }
+    libraries.check()
+}
+
 /// Stage a fresh directory outside the app. Publish it only after every provider passed.
 pub fn stage_android_native_views(
     plan: &exact_plan::Plan,
     app: &Path,
     out: &Path,
 ) -> Result<usize> {
+    stage_hybrid(plan, app, out).map(|(count, _)| count)
+}
+
+/// Return the API used to admit providers so the remaining build steps use the same minimum.
+pub fn stage_hybrid(plan: &exact_plan::Plan, app: &Path, out: &Path) -> Result<(usize, u32)> {
+    let config = crate::hybrid_verify::app_config(app)?;
+    let world = crate::world_table::parse_worlds_value(&config)?;
+    let min_sdk = crate::hybrid_verify::minimum_sdk(&config, world.is_some())?;
     let packages = plan.package_extensions();
     let mut providers = String::new();
     let mut views = String::new();
@@ -262,7 +259,7 @@ pub fn stage_android_native_views(
     let folds = needs_window_extensions(plan);
     let needs_activity = orientation.is_some() || open_url.is_some() || folds;
     if !has_account && !has_views && !has_local && routes.is_empty() && !needs_activity {
-        return Ok(0);
+        return Ok((0, min_sdk));
     }
     let root = app.canonicalize().map_err(|e| e.to_string())?;
     let parent = out
@@ -291,8 +288,9 @@ pub fn stage_android_native_views(
             bail!("invalid local Android binding for {id}");
         }
         let mut schema = local::load(&root, id, Target::Android)?;
-        let module = root.join("modules").join(local::slug(id)?);
-        let pkg = package(id)?;
+        let slug = local::slug(id)?;
+        let module = root.join("modules").join(slug);
+        let pkg = local::kotlin_package(slug);
         let paths = schema.slices[0]
             .adapter_sources(Target::Android)
             .ok_or_else(|| format!("missing Android source for {id}"))?;
@@ -302,46 +300,29 @@ pub fn stage_android_native_views(
             write(dir, &format!("provider_{idx}_{sources}.kt"), &src)?;
             sources += 1;
         }
-        let approved = match libraries.stage(&root, &module, dir, &mut schema) {
+        let approved = match libraries.inspect(&root, &module, Some(dir), &mut schema, min_sdk) {
             Ok(names) => names,
             Err(error) => {
                 libraries.refusals.push(error);
                 continue;
             }
         };
-        for op in schema
-            .operations
-            .iter()
-            .filter(|op| op.requires_user_activation)
-        {
-            let names = approved
-                .iter()
-                .map(|p| format!("\"{p}\""))
-                .collect::<Vec<_>>()
-                .join(", ");
-            presentations.push_str(&format!(
-                "        \"{id}/{}\" -> setOf<String>({names})\n",
-                op.name
-            ));
+        let names = kotlin_literals(&approved)?;
+        for op in &schema.operations {
+            if op.requires_user_activation {
+                let name = &op.name;
+                presentations.push_str(&format!(
+                    "        \"{id}/{name}\" -> setOf<String>({names})\n"
+                ));
+            }
         }
         permissions.extend(approved);
-        // A selected slice grants updates the whole public surface recorded in the APK.
-        let mut operations = schema
-            .operations
-            .iter()
-            .map(|op| op.name.clone())
-            .chain(schema.published_values.iter().map(|v| v.name.clone()))
-            .chain(schema.streams.iter().map(|s| s.name.clone()))
-            .collect::<BTreeSet<_>>();
         for view in &schema.views {
             let tag = local::view_tag(id, &view.name);
             views.push_str(&format!(
                 "            \"{tag}\" to ExactNativeFactory.bind(m{idx}, \"{}\"),\n",
                 view.name
             ));
-            for command in &view.commands {
-                operations.insert(format!("{}.{}", view.name, command.name));
-            }
         }
         if !schema.views.is_empty() {
             providers.push_str(&format!(
@@ -349,17 +330,14 @@ pub fn stage_android_native_views(
             ));
             destroy.push_str(&format!("            if (m{idx}.isInitialized()) runCatching {{ m{idx}.value.destroy() }}\n"));
         }
-        if !operations.is_empty() {
-            let src = bindings(&schema, &operations)?;
+        if let Some(src) = bindings(&schema, &pkg)? {
             write(dir, &format!("bindings_{idx}.kt"), &src)?;
             calls.push_str(&format!(
                 "        \"{id}\" -> {pkg}.invokeExact(context, operation, arguments, command) {{ bytes, latest -> emitSample(context, bytes, latest) }}\n"
             ));
         }
     }
-    if !libraries.refusals.is_empty() {
-        return Err(libraries.refusals.join("\n"));
-    }
+    libraries.check()?;
     if has_views && views.is_empty() {
         return Err("A native view tag alone has no Android implementation. Import the view from local/<slug> and add its provider under modules/<slug>/android/".into());
     }
@@ -385,9 +363,9 @@ pub fn stage_android_native_views(
             xml: include_str!("native_views/window-extensions.xml").into(),
         });
     }
-    let base = include_str!("../../hybrid/app/src/main/AndroidManifest.xml");
+    let base = crate::hybrid_verify::hybrid_manifest(min_sdk);
     let mut manifest =
-        exact_module_schema::android::assemble_android_manifest(base, &contributions)?;
+        exact_module_schema::android::assemble_android_manifest(&base, &contributions)?;
     if let Some((name, _)) = orientation {
         let launch = r#"android:name="exact.android.ExactActivity""#;
         let (before, after) = manifest
@@ -402,19 +380,12 @@ pub fn stage_android_native_views(
         // Direct startActivity needs no package queries, even on Android 11+.
         // Only registered inbound protocols also get a VIEW filter.
         let schemes = grants.iter().chain(routes.keys()).collect::<BTreeSet<_>>();
-        let names = schemes
-            .into_iter()
-            .map(|s| protocol::literal(s))
-            .collect::<Result<Vec<_>>>()?;
+        let names = kotlin_literals(schemes)?;
+        let grants = format!(
+            "package exact.android\n\ninternal val openUrlGrants: Set<String> = setOf({names})\n"
+        );
         fs::create_dir(dir.join("url")).map_err(|e| e.to_string())?;
-        write(
-            dir,
-            "url/OpenUrlGrants.kt",
-            &format!(
-                "package exact.android\n\ninternal val openUrlGrants: Set<String> = setOf({})\n",
-                names.join(", ")
-            ),
-        )?;
+        write(dir, "url/OpenUrlGrants.kt", &grants)?;
     }
     let manifest = protocol::stage(dir, manifest, &routes)?;
     write(dir, "AndroidManifest.xml", &manifest)?;
@@ -423,15 +394,12 @@ pub fn stage_android_native_views(
             .ok_or("missing release record for local Android providers")?;
         let inventory = libraries.resources.link(dir, &release)?;
         let marker = release_class(&release, inventory.as_deref());
-        write(
-            dir,
-            "release.kt",
-            &format!("package exact.android.app\n\ninternal class {marker}\n"),
-        )?;
+        let class = format!("package exact.android.app\n\ninternal class {marker}\n");
+        write(dir, "release.kt", &class)?;
         fs::write(dir.join("ExactModules.json"), release).map_err(|e| e.to_string())?;
     }
     fs::rename(dir, out).map_err(|e| format!("cannot publish Android sources: {e}"))?;
-    Ok(sources)
+    Ok((sources, min_sdk))
 }
 
 // The APK must contain the carrier compiled for these native inputs, even when a

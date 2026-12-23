@@ -58,9 +58,10 @@ impl Loader<'_, '_> {
     pub(super) fn load_data_packages(
         &mut self,
         module: &Path,
+        target: Option<&str>,
     ) -> Result<(), Vec<crate::CompileError>> {
         let directory = module.parent().unwrap_or(self.app_root);
-        let names = imported(module, directory, &mut self.sources.fetch_grants)?;
+        let names = imported(module, directory, &mut self.sources.fetch_grants, target)?;
         self.load_packages(names)
     }
 
@@ -107,7 +108,7 @@ impl Loader<'_, '_> {
                     self.sources.manifest_bytes = bytes;
                 }
                 if let Some(module) = ts_file(&self.app_root.join("app")) {
-                    self.load_data_packages(&module)?;
+                    self.load_data_packages(&module, None)?;
                 }
             }
             let tags = self
@@ -396,6 +397,7 @@ fn imported(
     module: &Path,
     app: &Path,
     grants: &mut Option<Box<crate::grants::FetchGrants>>,
+    target: Option<&str>,
 ) -> Result<BTreeMap<(PathBuf, String), ImportedNames>, Vec<crate::CompileError>> {
     let mut names = BTreeMap::<_, ImportedNames>::new();
     let mut seen = BTreeSet::new();
@@ -416,6 +418,16 @@ fn imported(
         });
         for (spec, bindings) in imports {
             if spec == "exact:http" {
+                if target == Some("android") {
+                    let mut error = super::name_error(
+                        "contract-module-target-unsupported",
+                        "Android cannot load `exact:http`. Use a Contract HTTP source instead."
+                            .into(),
+                        Span::default(),
+                    );
+                    error.file = Some(file.into());
+                    return Err(vec![error]);
+                }
                 *grants = None;
             } else if spec.starts_with('.') {
                 next.extend(ts_file(&lexical(&dir.join(&spec))));
@@ -435,6 +447,7 @@ fn imported(
     module: &Path,
     _app: &Path,
     _grants: &mut Option<Box<crate::grants::FetchGrants>>,
+    _target: Option<&str>,
 ) -> Result<BTreeMap<(PathBuf, String), ImportedNames>, Vec<crate::CompileError>> {
     match std::fs::metadata(module) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(BTreeMap::new()),

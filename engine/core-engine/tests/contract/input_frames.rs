@@ -1,6 +1,8 @@
 use super::*;
+#[cfg(all(exact_native, not(exact_core_no_std)))]
 use exact_scene::{NativeEvent, Target};
 
+#[cfg(all(exact_native, not(exact_core_no_std)))]
 #[test]
 fn native_actions_read_the_most_recently_displayed_frame() {
     let plan = contract::compile(r#"component App:
@@ -70,4 +72,64 @@ fn native_actions_read_the_most_recently_displayed_frame() {
             "{id}"
         );
     }
+}
+
+#[test]
+fn seeded_mouse_press_replays_only_the_shown_target_and_retains_the_release() {
+    let source = r#"component App:
+  state result = ""
+  action pick(id: string, e: MouseEvent):
+    result = `${id} ${e.clientX} ${e.clientY} ${e.shiftKey} ${e.ctrlKey}`
+  view:
+    button "Open" testId="open" press=pick("day")
+"#;
+    let plan = contract::compile(source).unwrap();
+    let boot = || {
+        let mut engine = exact_core_engine::CoreEngine::new(&plan, 1, host(VIEWPORT)).unwrap();
+        engine.open("/").unwrap();
+        let mut scene = Snapshot::default();
+        present(&mut engine, &mut scene);
+        (engine, scene)
+    };
+    let (mut engine, scene) = boot();
+    let node = find(&mut engine, "open").unwrap();
+    let generation = scene.item(node).unwrap().node.generation;
+    let mouse = |x, y, modifiers| Event::MousePress {
+        node,
+        x,
+        y,
+        modifiers,
+    };
+    let shown = |generation, event| Event::Shown {
+        revision: scene.header.revision,
+        generation,
+        input: Box::new(event),
+    };
+    for bad in [
+        mouse(f32::NAN, 0., 0),
+        mouse(1., f32::INFINITY, 0),
+        mouse(0., 1., 16),
+    ] {
+        assert_eq!(engine.post(shown(generation, bad)), Verdict::AppRefused);
+    }
+    let event = mouse(12.5, 18., 1);
+    assert_eq!(
+        engine.post(shown(generation + 1, event.clone())),
+        Verdict::Queued
+    );
+    assert_eq!(engine.run(), Verdict::Dropped);
+    assert!(engine.turns(1).is_empty());
+    let input = shown(generation, event);
+    assert_eq!(engine.post(input.clone()), Verdict::Queued);
+    assert_eq!(engine.run(), Verdict::Accepted);
+    let turn = engine.turns(1).pop().unwrap();
+    assert_eq!(turn.cause, exact_engine_api::Cause::Event(input));
+    assert!(!turn.writes.is_empty());
+    let exact_engine_api::Cause::Event(recorded) = turn.cause else {
+        unreachable!()
+    };
+    let (mut replay, _) = boot();
+    assert_eq!(replay.post(recorded), Verdict::Queued);
+    assert_eq!(replay.run(), Verdict::Accepted);
+    assert_eq!(replay.turns(1)[0].writes, turn.writes);
 }

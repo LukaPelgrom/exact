@@ -281,7 +281,7 @@ impl Compiled {
         }
         result
     }
-    /// 192 bytes, little endian words. See `layout.md` for every offset.
+    /// 192 bytes, little endian words. See `game/guide/EFFECTS.md` for every offset.
     pub const fn payload(&self) -> [u8; 192] {
         let e = self.effect;
         let (cell, frames) = match e.picture {

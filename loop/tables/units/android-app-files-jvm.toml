@@ -6,6 +6,7 @@ daily = true
 package = "exact-android"
 paths = [
     "android/hybrid/app/src/main/java/exact/android/images/AppFiles.kt",
+    "android/hybrid/app/src/main/java/exact/android/images/AppImages.kt",
     "android/hybrid/tests/jvm/AppFilesTest.kt",
     "android/hybrid/tests/jvm/tools.rs",
     "android/hybrid/tests/jvm_regressions.rs",

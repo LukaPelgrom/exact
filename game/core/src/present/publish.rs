@@ -222,8 +222,7 @@ impl Present<'_> {
             let run = &mut self.scopes.staging[i];
             let mut delta = Delta::default();
             departures += usize::from(!run.live);
-            for r in 0..run.used {
-                let (key, _, resolved) = &run.rows[r];
+            for (key, _, resolved) in &run.rows[..run.used] {
                 self.looks.record_declaration(
                     key,
                     resolved,

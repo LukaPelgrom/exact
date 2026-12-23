@@ -299,11 +299,11 @@ component Choice(id: string, choose: action):
         let one = live.target("one").unwrap();
         let two = live.target("two").unwrap();
         for (flags, expected) in [(9, "oneMS17.5/9/2"), (6, "oneCA17.5/9/2")] {
-            let record = mouse_record(flags, 17.5, 9., 2.);
-            live.dispatch(one, EventKind::Press, Some(record.clone()))
+            live.dispatch_press_at(one, None, &|| mouse_record(flags, 17.5, 9., 2.))
                 .unwrap();
             assert_eq!(live.slot_by_name("chosen"), Some(&Value::str(expected)));
-            live.dispatch(two, EventKind::Press, Some(record)).unwrap();
+            live.dispatch_press_at(two, None, &|| panic!("plain action built a record"))
+                .unwrap();
             assert_eq!(live.slot_by_name("chosen"), Some(&Value::str("two")));
         }
         live.dispatch(one, EventKind::Press, None).unwrap();
@@ -547,7 +547,7 @@ component Panel(id: string, select: action(number)):
   state count = 0
   action add(n: number):
     count = n
-    select(n)
+    select(id == "a" ? 0 / 0 : n)
   view:
     column:
       text count.toString() testId=`${id}-count`
@@ -566,6 +566,11 @@ component Key(id: string, hit: action(number)):
     let plan = contract::compile_at_tier(source, contract::ComponentTier::Frames).unwrap();
     assert_eq!(plan.component_defs.len(), 2);
     let mut live = boot_components(&plan);
+    let before = live.core().outcomes().len();
+    let refused = live.dispatch(live.target("a").unwrap(), EventKind::Press, None);
+    assert!(matches!(refused, Err(ActionError::Trap(_))));
+    assert_eq!(live.core().outcomes().len(), before + 1);
+    assert_eq!(live.slot_by_name("chosen"), Some(&Value::str("")));
     for expected in ["two:1", "two:2"] {
         live.dispatch(live.target("b").unwrap(), EventKind::Press, None)
             .unwrap();

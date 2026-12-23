@@ -1,4 +1,8 @@
-# Recipe: authenticate a WebSocket with a single-use ticket
+<!-- Published on exact.expo.dev. Keep contributor notes, LLPs, and checklists in README.md or issues/. -->
+
+# Recipe: a WebSocket with a single-use ticket
+
+Choose a live-data transport for Exact 3, and open a WebSocket with a single-use ticket from a trusted browser source.
 
 Exact 3 has no built-in ticket-to-WebSocket flow. The Exact 2
 `fetch(url, { exactStream })` example and its reconnect fixture do not
@@ -8,8 +12,8 @@ It cannot add a socket client to an app source.
 ## Choose a transport
 
 - **Web, server to app.** For a one-way feed, use a declared HTTP GET
-  with [`event_streams`](../../../../web/DATA.md#follow-a-declared-stream)
-  (LLP 1016.000 D1–D3). It reads server-sent events. Refresh explicitly
+  with [`event_streams`](../../../../web/DATA.md#follow-a-declared-stream).
+  It reads server-sent events. Refresh explicitly
   to reconnect. A WebSocket endpoint needs a different client.
 - **Web, two-way.** The default `app.ts` build refuses `fetch` and
   `WebSocket`. A [trusted browser source](../../../../web/DATA.md#trusted-browser-sources)
@@ -19,9 +23,6 @@ It cannot add a socket client to an app source.
 - **iOS, Android, macOS and Linux.** Named TypeScript sources have no
   built-in WebSocket client. These hosts also refuse `event_streams`.
   Use declared HTTP requests if the service supports them.
-- **Planned.** LLP 1209.001 D3 covers WebSocket clients in stateful
-  data actors on the web, iOS and Android. It makes no commitment to
-  the Exact 2 `exactStream` API.
 
 ## Use a ticket in a trusted browser source
 

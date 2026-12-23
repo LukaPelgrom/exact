@@ -13,7 +13,7 @@ Write a control in Contract with its HTML name, such as `button`, `select` or `i
 | Checkbox (`input type="checkbox"`) | Yes | Refused | Yes | Not yet | Yes |
 | Radio button (`input type="radio"`) | Refused | Refused | Refused | Not yet | Refused |
 | Picker (`select`) | Yes | Yes | Yes | Not yet | Yes |
-| Slider (`input type="range"`) | Yes | Yes | Yes | Not yet | Yes |
+| Slider (`input type="range"`) | Yes | Yes | Yes | Refused | Yes |
 | Date or time (`input type="date"`, `type="time"`) | Yes | Yes | Yes | Not yet | Yes |
 | Date and time (`input type="datetime-local"`) | Yes | Refused | Refused | Not yet | Refused |
 | Colour (`input type="color"`) | Yes | Not yet | Refused | Not yet | Not yet |
@@ -142,7 +142,7 @@ component App:
       progress aria-label="Loading"
 ```
 
-This app passes `exact check` on the web, iOS, Android, macOS and Linux. A range and a progress bar fill the width they are given. `width="auto"`, or a parent that shrinks to fit its content, gives them their own width instead. A `select` is no wider than the element that holds it.
+This app passes `exact check` on the web, iOS, macOS and Linux. Android refuses the range (`input.range`): use buttons that set the value or change it by one step. A range and a progress bar fill the width they are given. `width="auto"`, or a parent that shrinks to fit its content, gives them their own width instead. A `select` is no wider than the element that holds it.
 
 ## Accessible names and roles
 
@@ -180,11 +180,11 @@ component App:
       input type="range" min=0 max=10 value=5 aria-label="Level"
 ```
 
-With `"host": {"ios": {"minimumOS": "17.0"}, "macos": {"minimumOS": "14.0"}}` in `app.json`, this app passes `exact check` on the web, iOS, Android, macOS and Linux, with a warning that macOS draws the switch and the slider in the system accent. Without the `host` keys, `exact check` does not warn.
+With `"host": {"ios": {"minimumOS": "17.0"}, "macos": {"minimumOS": "14.0"}}` in `app.json`, this app passes `exact check` on the web, iOS, macOS and Linux, with a warning that macOS draws the switch and the slider in the system accent. Android refuses the slider (`input.range`). Without the `host` keys, `exact check` does not warn.
 
 ## Content helpers
 
-`exact:content` is a library of Contract components for an app's content that comes with Exact. Import a part by name with `use`, and call it with parentheses and every prop. Props have no defaults: pass `none` for an option you leave out.
+`exact:content` is a library of Contract components for an app's content that comes with Exact. Import a part by name with `use`, and call it with parentheses. Pass every prop, with `none` for an option you don't need. Only `Badge`'s `ink` has a default, `none`, so you can leave it out.
 
 ```contract
 use EmptyState from "exact:content"
@@ -202,4 +202,23 @@ component App:
         text (count == 1 ? "1 habit" : `${count} habits`)
 ```
 
-This app passes `exact check` on the web, iOS, Android, macOS and Linux. `EmptyState` draws a centred symbol, a title and a message, with the `button` you indent under it. The library's other parts, `Badge`, `StatBar`, `RowText`, `AnswerTile`, `SummaryCard`, `RingProgress`, `DoneMark` and `RoundButton`, do not pass `exact check` on every host yet.
+This app passes `exact check` on the web, iOS, Android, macOS and Linux. `EmptyState` draws a centred symbol, a title and a message, with the `button` you indent under it.
+
+### Props of the other parts
+
+Wrap an optional value in `some`, as in `tint=some("AccentColor")`. The last column lists the hosts where a call inside a `column` with every option set to `none` passes `exact check`. Keep `AnswerTile` and `RoundButton` inside a parent element. Both choose what to draw with a conditional, which cannot be the root of a view.
+
+| Part | Props | Passes `exact check` on |
+| --- | --- | --- |
+| `Badge` | `label: string`, `tint: string?`, `ink: string? = none` | All five |
+| `RowText` | `title: string`, `detail: string`, `value: string?` | Web, Android, macOS, Linux |
+| `StatBar` | `label: string`, `value: string`, `fraction: number`, `tint: string?` | Web, Android, macOS |
+| `AnswerTile` | `label: string`, `status: string`, `press: action`, `testId: string` | Web, iOS, Android, macOS |
+| `RoundButton` | `label: string`, `tint: string?`, `press: action`, `disabled: bool`, `testId: string` | iOS, Android, macOS |
+| `SummaryCard` | `label: string`, `value: string`, `detail: string`, `progress: number?`, `symbol: string?` | None yet |
+| `RingProgress` | `label: string`, `value: string`, `fraction: number`, `tint: string?` | None yet |
+| `DoneMark` | `caption: string`, `done: bool` | None yet |
+
+- **`fraction` and `progress`** run from 0 to 1.
+- **`status`** is `"idle"`, `"selected"`, `"correct"`, `"wrong"`, `"dimmed"` or `"chosen"`.
+- **`ink`** sets the label colour of a `Badge`. iOS accepts `none` and refuses a `some(...)` value.

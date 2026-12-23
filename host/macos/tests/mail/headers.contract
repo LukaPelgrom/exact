@@ -1,6 +1,12 @@
 component App:
   state pinned = true
   state big = false
+  state tinted = false
+  action tint:
+    tinted = !tinted
+  state tall = false
+  action expand:
+    tall = !tall
   action resize:
     big = !big
   state hovering = false
@@ -14,7 +20,9 @@ component App:
       button press=toggle testId="switch":
         text (pinned ? "Release" : "Pin")
       button "Resize" press=resize testId="resize"
-      list listStyle="inset-grouped" width=300 height=150 flex-shrink=0 background-color="#e4ecf8" testId="groups":
+      button "Tint" press=tint testId="tint"
+      button "Expand" press=expand testId="expand"
+      list listStyle="inset-grouped" width=300 height=(tall ? 209 : 150) flex-shrink=0 background-color=(tinted ? "#fde4d9" : "#e4ecf8") testId="groups":
         section:
           header position=(pinned ? "sticky" : "static") top=0:
             text "Peaks" testId="first"

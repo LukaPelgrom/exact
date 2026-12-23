@@ -4,6 +4,20 @@ use contract_syntax::Span;
 use exact_kernel_style::StyleId;
 
 impl SourceMap {
+    /// The authored attribute and its range, before shorthand expansion.
+    pub(crate) fn binding_location(
+        &self,
+        node: usize,
+        binding: &exact_plan::BindingsRow,
+    ) -> Option<(&str, exact_diag::Range)> {
+        let (file, span) = self.binding_source(node, binding.kind, binding.id)?;
+        let (_, text, _) = self.source_at(span)?;
+        let (start, end) = crate::edits::span_byte_range(text, span)?;
+        let file = file.strip_prefix(self.compiled_app_root()).ok()?.to_str()?;
+        let range = exact_diag::Range::in_text(file, text, start, end);
+        Some((text.get(start..end)?, range))
+    }
+
     /// The spelling and source count for a style with its own longhand.
     /// The parser records one extent per declaration before components and
     /// classes expand, including declarations in imported editor buffers.

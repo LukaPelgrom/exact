@@ -1,0 +1,12 @@
+check = "cargo test -p exact-static-web --lib --bins -- output:: hello_ closure_ratchet hoisting_ratchets brotli byte_row item_resource_helper_bytes sanitize::tests::seeded_ source_to_document_and_provenance routes::tests::publication_work:: --skip list_maximum_tests --skip length_tests --skip routed_helpers_hold"
+measured_ms = 2876
+budget_ms = 5800
+readings_ms = [2876, 2287, 2066, 1935, 1996]
+
+gate = true
+
+package = "exact-static-web"
+
+paths = ["web", "apps", "contract/corpus", "contract/reference/docs/recipes/corner-overlay.md", "engine", "model", "bun.lock", "contract", "kernel", "location", "modules/packages", "modules/web", "package.json", "plan", "route", "toolchain/web-bake", "tools/browser", "semantics/corpus/timers/reconnect.contract", "semantics/corpus/views/labelled-controls.contract"]
+
+reason = "Output checks and byte limits with the Hello and Counter fixtures, and the work of publishing routes."

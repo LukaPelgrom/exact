@@ -1,43 +1,61 @@
 use exact_windows_form::FormPlan;
 use std::{ffi::OsString, os::windows::ffi::OsStringExt, path::PathBuf};
 use windows::Win32::{Foundation::HWND, UI::Controls::Dialogs::*};
-use windows_core::{w, PWSTR};
+use windows_core::{w, HSTRING, PCWSTR, PWSTR};
 
 #[cfg(test)]
 #[path = "../tests/desktop/files.rs"]
 mod tests;
 
-pub fn companion() -> Result<Option<FormPlan>, String> {
-    let path = std::env::current_exe()
-        .map_err(|e| e.to_string())?
-        .with_extension("plan");
-    match std::fs::read(&path) {
-        Ok(bytes) => FormPlan::decode(&bytes).map(Some),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(format!("{}: {e}", path.display())),
-    }
+pub enum Document {
+    Open(PathBuf),
+    New(PathBuf),
+    #[cfg(feature = "note-search")]
+    Selected(exact_windows_form::SelectedNote, usize),
+    #[cfg(feature = "note-search")]
+    Named(crate::collection::Names, String),
 }
 
 pub fn launch(plan: FormPlan) -> Result<(), String> {
+    let mut paths: Vec<_> = std::env::args_os().skip(1).map(PathBuf::from).collect();
+    #[cfg(feature = "note-search")]
+    let mode = match paths.as_slice() {
+        [arg] => arg.to_str(),
+        _ => None,
+    };
+    #[cfg(feature = "note-search")]
+    if let Some(mode @ ("--find-notes" | "--notes-folder")) = mode {
+        let Some(file) = crate::collection::choose(mode == "--notes-folder")? else {
+            return Ok(());
+        };
+        return unsafe {
+            exact_windows::with_window(Some(crate::desktop::root), |raw| {
+                crate::desktop::run(HWND(raw), plan, Some(file))
+            })
+        };
+    }
     unsafe {
         exact_windows::with_window(Some(crate::desktop::root), |raw| {
             let hwnd = HWND(raw);
-            let mut paths: Vec<_> = std::env::args_os().skip(1).map(PathBuf::from).collect();
-            if paths.is_empty() {
-                paths = choose(hwnd, false)?;
-            }
-            let Some(path) = distribute(paths, |path| {
-                std::process::Command::new(std::env::current_exe()?)
-                    .arg(path)
-                    .spawn()?;
-                Ok(())
-            })?
-            else {
-                return Ok(());
+            let file = if matches!(paths.as_slice(), [arg] if arg.as_os_str() == "--new") {
+                new_note(hwnd, None)?
+            } else {
+                if paths.is_empty() {
+                    paths = choose(hwnd, None, None)?;
+                }
+                distribute(paths, |path| open_window(Some(path.as_os_str())))?.map(Document::Open)
             };
-            crate::desktop::run(hwnd, plan, Some(path))
+            let Some(file) = file else { return Ok(()) };
+            crate::desktop::run(hwnd, plan, Some(file))
         })
     }
+}
+
+pub fn open_window(arg: Option<&std::ffi::OsStr>) -> std::io::Result<()> {
+    std::process::Command::new(std::env::current_exe()?)
+        .args(arg)
+        .spawn()?;
+    Ok(())
 }
 
 fn distribute(
@@ -82,15 +100,27 @@ fn selection(buffer: &[u16]) -> Vec<PathBuf> {
     }
 }
 
-pub unsafe fn save_as(hwnd: HWND) -> Result<Option<PathBuf>, String> {
-    Ok(choose(hwnd, true)?.pop())
+pub(super) fn new_note(
+    hwnd: HWND,
+    folder: Option<&std::path::Path>,
+) -> Result<Option<Document>, String> {
+    let mut paths = unsafe { choose(hwnd, Some(w!("Create a new note")), folder)? };
+    Ok(paths.pop().map(Document::New))
 }
 
-unsafe fn choose(hwnd: HWND, save: bool) -> Result<Vec<PathBuf>, String> {
+pub unsafe fn save_as(hwnd: HWND) -> Result<Option<PathBuf>, String> {
+    Ok(choose(hwnd, Some(w!("Save note under a new name")), None)?.pop())
+}
+
+unsafe fn choose(
+    hwnd: HWND,
+    save: Option<PCWSTR>,
+    folder: Option<&std::path::Path>,
+) -> Result<Vec<PathBuf>, String> {
     let mut name = vec![0u16; 32768];
-    let (title, flags) = if save {
+    let (title, flags) = if let Some(title) = save {
         (
-            w!("Save note under a new name"),
+            title,
             OFN_DONTADDTORECENT | OFN_NODEREFERENCELINKS | OFN_NOTESTFILECREATE,
         )
     } else {
@@ -99,10 +129,14 @@ unsafe fn choose(hwnd: HWND, save: bool) -> Result<Vec<PathBuf>, String> {
             OFN_ALLOWMULTISELECT | OFN_CREATEPROMPT,
         )
     };
+    let initial = folder.map(HSTRING::from);
     let mut request = OPENFILENAMEW {
         lStructSize: std::mem::size_of::<OPENFILENAMEW>() as u32,
         hwndOwner: hwnd,
         lpstrTitle: title,
+        lpstrInitialDir: initial
+            .as_ref()
+            .map_or(PCWSTR::null(), |s| PCWSTR(s.as_ptr())),
         lpstrFilter: w!("Markdown (*.md)\0*.md\0"),
         lpstrDefExt: w!("md"),
         lpstrFile: PWSTR(name.as_mut_ptr()),
@@ -110,7 +144,7 @@ unsafe fn choose(hwnd: HWND, save: bool) -> Result<Vec<PathBuf>, String> {
         Flags: flags | OFN_EXPLORER | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR | OFN_HIDEREADONLY,
         ..Default::default()
     };
-    let accepted = if save {
+    let accepted = if save.is_some() {
         GetSaveFileNameW(&mut request)
     } else {
         GetOpenFileNameW(&mut request)

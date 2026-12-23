@@ -37,6 +37,7 @@ fn offset_edits_keep_the_solver_style_and_rollback() {
         .flush_sync(&TextSource::default(), &mut |_| Ok(()))
         .unwrap();
     while !driver.commit() {}
+    driver.settle();
     let before = driver.state_text();
 
     for mixed in [false, true] {
@@ -179,6 +180,7 @@ fn repeated_rows_share_computed_and_solver_styles() {
     driver.begin();
     assert!(driver.mount(slot(0), None, kind, &style, "", None).unwrap());
     while !driver.commit() {}
+    driver.settle();
     let before = driver.state_text();
 
     let mount_rows = |driver: &mut CoreLayoutDriver| {
@@ -282,6 +284,7 @@ fn compact_driver_records_preserve_deltas_and_rollback_equivalence() {
         })
         .unwrap();
     while !driver.commit() {}
+    driver.settle();
     assert_eq!(initial.len(), 17);
     let settled = driver.state_text();
 

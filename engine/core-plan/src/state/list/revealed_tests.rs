@@ -1354,9 +1354,9 @@ fn virtual_window_keeps_the_top_and_visible_row_when_padding_changes() {
     settle(&mut s, id, 144.);
     s.action(exact_plan::ActionsId(0), &[]).unwrap();
     drain(&mut s);
-    assert_eq!(s.unmeasured_window_offset(id), Some(144.));
+    assert_eq!(s.window_preparation(id).unwrap().0, 144.);
     settle(&mut s, id, 144.);
-    assert_eq!(s.unmeasured_window_offset(id), None);
+    assert!(s.window_preparation(id).is_none());
     assert_eq!(s.window_position(id), Some((168., 948.)));
     assert_eq!(s.first_visible_row(id, 173., 96.).unwrap().1, 5.);
     assert!(s.first_visible_row(id, 1008., 96.).is_none());

@@ -54,6 +54,10 @@ component App:
     .unwrap()
 }
 
+fn open_sends(path: &Path, plan: &Plan, notices: UnboundedSender<Notice>) -> Result<Sends, String> {
+    Service::open(path, plan)?.window(1, notices, Arc::default(), || {})
+}
+
 fn save(host: &mut Host<(), Sends>) {
     host.frame().unwrap();
     host.press(host.find("save").unwrap()).unwrap();
@@ -65,8 +69,8 @@ fn seeded_submission_rechecks_the_lease_after_a_held_send() {
     let plan = plan(&server);
     let root = tempfile::tempdir().unwrap();
     let (tx, mut notices) = futures_channel::mpsc::unbounded();
-    let sends = Sends::open(root.path(), &plan, tx.clone()).unwrap();
-    assert!(Sends::open(root.path(), &plan, tx).is_err());
+    let sends = open_sends(root.path(), &plan, tx.clone()).unwrap();
+    assert!(open_sends(root.path(), &plan, tx).is_err());
     let mut host: Host<(), Sends> = Host::boot(plan, "/", (), sends, (400, 480)).unwrap();
     save(&mut host);
     let mut first = receive(&server, "1");
@@ -133,14 +137,14 @@ fn seeded_guarded_windows_reset_retires_a_waiting_submission() {
     let window = |id| {
         let (tx, _) = futures_channel::mpsc::unbounded();
         let sends = service.window(id, tx, Arc::default(), || {}).unwrap();
-        let host: Host<(), Sends> = Host::boot_window(
+        let host: Host<(), Sends> = Host::boot_window_measured(
             &app,
-            id,
-            "/note",
+            (id, "/note"),
             ((), sends),
             (540, 480),
             exact_linux_api::desktop_links(),
             || {},
+            Box::new(crate::font::Measurer),
         )
         .unwrap();
         host
@@ -225,7 +229,7 @@ fn seeded_submission_windows_share_one_marker_and_transfer_the_warning() {
     drop(closing);
     drop(service);
     let (tx, mut notices) = futures_channel::mpsc::unbounded();
-    let sends = Sends::open(root.path(), &plan, tx).unwrap();
+    let sends = open_sends(root.path(), &plan, tx).unwrap();
     let mut restored: Host<(), Sends> = Host::boot(plan, "/", (), sends, (400, 480)).unwrap();
     restored.settle().unwrap();
     assert!(notices.try_recv().unwrap().detail.contains("attempt 3"));

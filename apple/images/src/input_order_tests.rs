@@ -157,13 +157,19 @@ fn order(input: Input, rows: usize, overtakes: bool) -> Result<(), String> {
         else {
             unreachable!("the key fixture constructs a typed key");
         };
-        let oversized = Event::Native {
-            target,
-            kind,
-            request,
-            value: "x".repeat(MAX_NATIVE_KEY_BYTES + 1),
-        };
-        assert!(!session.post_native(shown, target, oversized, &mut queued));
+        let oversized = vec![b'x'; MAX_NATIVE_KEY_BYTES + 1];
+        assert!(!unsafe {
+            exact_images_native(
+                raw,
+                &target,
+                &shown,
+                kind as u32,
+                request,
+                oversized.as_ptr(),
+                oversized.len(),
+                &mut queued,
+            )
+        });
         assert!(!queued && session.pending.is_empty());
     }
     let value = b"foreign".to_vec();
@@ -238,6 +244,52 @@ fn an_image_press_retires_the_later_edit_key_and_hover_before_they_run() {
             );
         }
     }
+}
+
+#[test]
+fn image_callbacks_must_match_the_published_target() {
+    let plan = contract::compile(
+        r#"component App:
+  state count = 0
+  action accept:
+    count = count + 1
+  view:
+    column:
+      image "symbol:star"
+      button "Confirm" press=accept testId="button"
+      probe-view submit=accept testId="probe" width=80 height=40
+"#,
+    )
+    .unwrap()
+    .encode();
+    let mut session = test_session(&plan, |_| {});
+    session.publish();
+    let shown = unsafe { *Box::from_raw(capture(&mut session)) };
+    let button = session.test_target("button");
+    let probe = session.test_target("probe");
+    let engine = &mut session.base.engine().unwrap().engine;
+    let press = Event::Press { node: button.node };
+    let submit = Event::Native {
+        target: probe,
+        kind: NativeEvent::Submit,
+        request: 0,
+        value: String::new(),
+    };
+    for (event, target, other) in [(press, button, probe), (submit, probe, button)] {
+        assert_eq!(
+            session
+                .images
+                .dispatch_shown(engine, shown, other, event.clone(), false),
+            Verdict::Dropped
+        );
+        assert_eq!(
+            session
+                .images
+                .dispatch_shown(engine, shown, target, event, false),
+            Verdict::Accepted
+        );
+    }
+    assert_eq!(engine.state(&["count".into()]).unwrap(), ["2"]);
 }
 
 #[test]
@@ -528,4 +580,238 @@ fn unchanged_images_still_deliver_dialog_commands_once() {
             images.set_presented_dialogs(engine, &[dialog]);
         }
     }
+}
+
+#[test]
+fn viewport_sample_runs_the_earlier_image_press_exactly_once() {
+    let plan = contract::compile(
+        r#"type Window = {
+  safeAreaTop: number,
+}
+component App:
+  resource viewport = exactViewport() as shape Window
+  state taps = 0
+  action tap:
+    taps = taps + 1
+  view:
+    main viewport-fit="cover":
+      if viewport.safeAreaTop < 100:
+        button "Tap" testId="tap" press=tap
+      text `${taps}`
+      image "symbol:sf/star.fill" width=1 height=1
+"#,
+    )
+    .unwrap()
+    .encode();
+    for path in ["insets", "placed", "native", "equal", "bypass"] {
+        let mut session = test_session(&plan, |_| {});
+        session.publish();
+        let shown = unsafe { *Box::from_raw(capture(&mut session)) };
+        let target = session.test_target("tap");
+        let raw = (&mut session as *mut ImageSession).cast();
+        let mut queued = false;
+        assert!(unsafe { exact_images_press(raw, &target, &shown, &mut queued) } && queued);
+        let mut sample = ViewportSample::default();
+        sample.safe_area.top = 162.;
+        let result = unsafe {
+            match path {
+                "insets" | "equal" => {
+                    if path == "equal" {
+                        sample.safe_area.top = 0.;
+                    }
+                    exact_session_resize_with_insets(
+                        raw,
+                        sample.width,
+                        sample.height,
+                        sample.font,
+                        sample.safe_area,
+                    )
+                }
+                "placed" => exact_session_resize_placed(raw, &sample, 0.),
+                "native" => {
+                    exact_session_resize_native(raw, &sample, 0., ptr::null(), 0, ptr::null())
+                }
+                // Bypassing the publisher lets the sample retire the target first.
+                _ => session.base.report_layout(None, |engine| {
+                    engine.resize_with_insets(sample.viewport(), sample.safe_area)
+                }),
+            }
+        };
+        assert_eq!(result, 1, "{path}");
+        session.publish();
+        let (verdict, recorded) = session.run_next::<0>().unwrap();
+        let engine = &mut session.base.engine().unwrap().engine;
+        let taps = engine.state(&["taps".into()]).unwrap();
+        if path == "bypass" {
+            assert_eq!(taps, ["0"]);
+        } else {
+            assert_eq!(taps, ["1"], "{path}");
+            assert_eq!((verdict, recorded), (Verdict::Idle, false), "{path}");
+        }
+    }
+}
+
+#[test]
+fn a_queued_image_press_reads_the_presented_controller_inset() {
+    let plan = contract::compile(
+        r#"type Insets = { top: number, right: number, bottom: number, left: number }
+type Observed = { safeArea: Insets? }
+type Box = { observations: Observed? }
+fn inset(b: Box) -> number = match b.observations { case some(o) => match o.safeArea { case some(i) => i.top, case none => -1 }, case none => -2 }
+routes nav
+  home "/"
+component App
+  resource page = exactGeometry("page") as shape Box
+  state observed = -3
+  action save
+    observed = inset(page)
+  view
+    main viewport-fit="cover" width="100%" height="100%"
+      for e in stack(nav) key=e.id
+        column navigationKey=`${e.id}` id="page" position="absolute" inset=0 testId="owner"
+          button "Save" testId="save" press=save
+          text `${observed} / ${inset(page)}` testId="reading"
+          image "symbol:sf/star.fill" width=1 height=1
+"#,
+    )
+    .unwrap()
+    .encode();
+    for path in ["owner", "keyboard", "controller", "invalid", "bypass"] {
+        let mut s = test_session(&plan, |_| {});
+        s.publish();
+        let target = s.test_target("owner");
+        let id = ContentOwnerId {
+            node: target.node,
+            generation: target.generation,
+        };
+        let mut sample = OwnerSample {
+            width: 360.,
+            height: 700.,
+            cover: 1,
+            ..Default::default()
+        };
+        sample.safe_area.top = 24.;
+        assert_eq!(
+            s.base
+                .report_layout(Some(id), |engine| engine.update_owner(id, Some(sample))),
+            1
+        );
+        s.publish();
+        let shown = unsafe { *Box::from_raw(capture(&mut s)) };
+        let button = s.test_target("save");
+        let raw = (&mut s as *mut ImageSession).cast();
+        let mut queued = false;
+        assert!(unsafe { exact_images_press(raw, &button, &shown, &mut queued) } && queued);
+        sample.safe_area.top = 88.;
+        if path == "invalid" {
+            sample.width = 0.;
+            assert_eq!(unsafe { exact_session_update_owner(raw, id, &sample) }, -1);
+            assert!(String::from_utf8_lossy(s.base.error_output()).contains("AppRefused"));
+            continue;
+        }
+        let result = unsafe {
+            match path {
+                "owner" => exact_session_update_owner(raw, id, &sample),
+                "keyboard" => exact_session_update_owner_with_keyboard(raw, id, &sample, 0.),
+                "controller" => exact_session_update_controller(
+                    raw,
+                    id,
+                    &sample,
+                    ControllerMargins::default(),
+                    ptr::null(),
+                ),
+                _ => s
+                    .base
+                    .report_layout(Some(id), |engine| engine.update_owner(id, Some(sample))),
+            }
+        };
+        assert_eq!(result, 1, "{path}");
+        s.publish();
+        let (verdict, _) = s.run_next::<0>().unwrap();
+        let observed = s
+            .base
+            .engine()
+            .unwrap()
+            .engine
+            .state(&["observed".into()])
+            .unwrap();
+        let label = s.test_target("reading");
+        let displayed = &s
+            .images
+            .producer
+            .snapshot()
+            .row::<scene::Text>(label.node)
+            .unwrap()
+            .1;
+        if path == "bypass" {
+            assert_eq!(observed, ["88"]);
+            assert_eq!(displayed, "-3 / 88");
+        } else {
+            assert_eq!(observed, ["24"], "{path}");
+            assert_eq!(displayed, "24 / 88", "{path}");
+            assert_eq!(verdict, Verdict::Idle);
+        }
+    }
+}
+
+#[test]
+fn queued_dismissal_retires_the_sheet_before_its_controller_report() {
+    let plan = contract::compile(
+        r#"
+routes nav
+  home "/"
+    edit "/edit" modal detents="large"
+component App
+  action open
+    nav = push(nav, "/edit")
+  action close
+    nav = back(nav)
+  view
+    main viewport-fit="cover" width="100%" height="100%"
+      for e in stack(nav) key=e.id
+        if e.name == "home"
+          column navigationKey=`${e.id}` position="absolute" inset=0
+            button "Open" press=open testId="open"
+            image "symbol:sf/star.fill" width=1 height=1
+        else
+          column navigationKey=`${e.id}` position="absolute" inset=0 testId="sheet"
+            button "Close" press=close testId="close"
+"#,
+    )
+    .unwrap()
+    .encode();
+    let mut s = test_session(&plan, |_| {});
+    let raw = (&mut s as *mut ImageSession).cast();
+    let press = |s: &mut ImageSession, name: &str| {
+        let shown = unsafe { *Box::from_raw(capture(s)) };
+        let target = s.test_target(name);
+        let mut queued = false;
+        assert!(unsafe { exact_images_press(raw, &target, &shown, &mut queued) } && queued);
+    };
+    s.publish();
+    press(&mut s, "open");
+    assert_eq!(s.run_next::<0>().unwrap().0, Verdict::Accepted);
+    s.publish();
+    let sheet = s.test_target("sheet");
+    let id = ContentOwnerId {
+        node: sheet.node,
+        generation: sheet.generation,
+    };
+    press(&mut s, "close");
+    let sample = OwnerSample {
+        width: 380.,
+        height: 620.,
+        ..Default::default()
+    };
+    let result = unsafe {
+        exact_session_update_controller(raw, id, &sample, ControllerMargins::default(), ptr::null())
+    };
+    assert_eq!(
+        result,
+        1,
+        "{}",
+        String::from_utf8_lossy(s.base.error_output())
+    );
+    s.publish();
+    assert_eq!(s.base.engine().unwrap().url(), "/");
 }

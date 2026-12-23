@@ -111,6 +111,67 @@ impl<E: Carries + crate::Resolved + crate::Provenance> State<E> {
         }
     }
 
+    pub fn hold_browser(&mut self, ticket: Ticket) -> bool {
+        let target = &self.books.held[&ticket].1.target;
+        let plan = self.engine.read_engine().plan();
+        plan.mutations.iter().any(|m| plan.str(m.name) == target) && self.browsers.insert(ticket)
+    }
+
+    pub(super) fn dismiss_browser(&mut self) -> Verdict {
+        let mut live = self.browsers.intersection(&self.books.outstanding);
+        let Some(&ticket) = live.next() else {
+            return Verdict::Dropped;
+        };
+        if live.next().is_some() {
+            return Verdict::AppRefused;
+        }
+        self.browsers.remove(&ticket);
+        let value = exact_plan::Value::record(vec![exact_plan::Value::str("dismissed")]);
+        self.answer(
+            self.books.held[&ticket].1.capability.clone(),
+            Reply::Called(Ok(value.to_bytes())),
+        )
+    }
+
+    pub fn waiting_for_calls(&self) -> bool {
+        self.deferred.is_none()
+            && self
+                .books
+                .outstanding
+                .iter()
+                .any(|t| self.books.is_call(t) && !self.browsers.contains(t))
+    }
+
+    /// Deliver only to the verified release the carrier was asked for.
+    pub fn called(&mut self, epoch: u64, ticket: Ticket, reply: Reply) -> bool {
+        let Some((capability, seen)) = self.books.held.get(&ticket) else {
+            return false;
+        };
+        if seen.capability.generation != epoch
+            || seen.method != CALL
+            || !self.dispatched_calls.contains(&ticket)
+        {
+            return false;
+        }
+        let live = self.books.outstanding.contains(&ticket);
+        #[cfg(test)]
+        let live = live || self.seed == Some(crate::calls_tests::Seed::AppliesLate);
+        if !live {
+            if self.books.retired.contains(&ticket) {
+                // This is the carrier's completed execution. Keep its outcome for a
+                // rewind of that release. A retired answer has no delivery journal entry.
+                self.saved_calls.entry(ticket).or_insert(reply);
+            }
+            return false;
+        }
+        if let Some(pending) = &mut self.deferred {
+            pending.push((seen.capability.clone(), reply));
+            return false;
+        }
+        self.land(ticket, capability.clone(), reply);
+        true
+    }
+
     pub fn release_data(&mut self, until: &Until, faults: &Faults) {
         match until {
             Until::TestData => {}

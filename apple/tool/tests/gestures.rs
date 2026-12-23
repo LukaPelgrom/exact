@@ -6,6 +6,74 @@ use exact_apple_tool::{
 };
 use std::{fs, time::Instant};
 
+#[path = "support/ui.rs"]
+mod ui;
+
+#[test]
+#[ignore = "interrupts settling pagers with real touches on an owned simulator"]
+fn a_list_keeps_a_drag_that_starts_while_its_pager_settles() -> Result<()> {
+    let name = format!("settling-pager-{}", std::process::id());
+    let source = root().join("apple/tool/tests/gestures/settling-pager/app.contract");
+    let mut device = Simulator::named_for_automation(&name)?;
+    let result = (|| -> Result<()> {
+        for (development, test) in [
+            (false, "testListKeepsItsDrag"),
+            (true, "testSeededListLosesItsDrag"),
+        ] {
+            let options = Options {
+                simulator: true,
+                development,
+                reference: false,
+            };
+            let product = build::build_app_core_from(options, "settling-pager", &source)?;
+            device.install(&product)?;
+            let observer = include_str!("gestures/SettlingPager.swift")
+                .replace("PRODUCT_IDENTIFIER", &product.identifier);
+            let outcome = ui::run_xctest(&device, test, &observer);
+            if !development {
+                outcome?;
+            } else {
+                let refusal = outcome
+                    .expect_err("the seeded pager keeps the drag")
+                    .to_string();
+                for case in [
+                    "paged",
+                    "snapped",
+                    "dismissing",
+                    "refreshing",
+                    "resized",
+                    "diagonal",
+                ] {
+                    let lost = format!("the wrong scroller took the drag: {case}:");
+                    assert!(refusal.contains(&lost), "{lost}\n{refusal}");
+                }
+            }
+        }
+        Ok(())
+    })();
+    let deleted = device.delete();
+    result?;
+    deleted
+}
+
+#[test]
+#[ignore = "links the UIKit reorder bridge against image snapshots"]
+fn reorder_with_row_images_builds_in_both_flavors() -> Result<()> {
+    let source = root().join("apple/tool/tests/list/row_recycle/reorder.contract");
+    for development in [false, true] {
+        build::build_app_from(
+            Options {
+                simulator: true,
+                development,
+                reference: false,
+            },
+            "reorder-images",
+            &source,
+        )?;
+    }
+    Ok(())
+}
+
 #[test]
 #[ignore = "drives gesture commits, two-way sync and a spring-loaded drop and map panning on iOS Simulator through XCTest"]
 fn apple_gestures_commit_and_two_way_sync_in_uikit() -> Result<()> {

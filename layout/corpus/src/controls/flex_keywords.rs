@@ -152,7 +152,7 @@ fn unread_flex_item_keywords_are_refused() {
             "flex-keyword-context\tabsolute width min-content\trefused: MisplacedFlexItemKeywords"
         )
     );
-    for dimension in [Dimension::Width, Dimension::Height, Dimension::Basis] {
+    for dimension in [Dimension::Width, Dimension::Height] {
         let item = C::div()
             .x(Extra::FlexIntrinsic(dimension, K::FitContent))
             .text("XX XXX");

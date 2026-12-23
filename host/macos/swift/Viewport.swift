@@ -17,6 +17,7 @@ final class AppViewport {
   private var last: Sample?
   private var fitting = false
   private(set) var opening = false
+  private(set) var cover = false
 
   func start(_ view: SessionView, _ session: UnsafeMutableRawPointer) {
     opening = false
@@ -47,7 +48,12 @@ final class AppViewport {
   }
 
   private func fit(_ view: SessionView, cover: Bool) {
-    guard let window = view.window else { return }
+    // An embedded document can change fit while the window style stays fixed.
+    if self.cover != cover {
+      self.cover = cover
+      view.routeOwners.fitChanged()
+    }
+    guard let window = view.window, window.contentView === view else { return }
     guard window.styleMask.contains(.fullSizeContentView) != cover else { return }
     // AppKit lays out synchronously while changing the style mask.
     fitting = true
@@ -59,7 +65,6 @@ final class AppViewport {
     // An opaque title bar takes the hit before AppKit can ask the pressed view about dragging.
     window.titlebarAppearsTransparent = cover
     fitting = false
-    view.routeOwners.fitChanged()
     view.needsLayout = true
   }
 

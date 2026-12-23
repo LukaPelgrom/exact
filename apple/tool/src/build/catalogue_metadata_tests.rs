@@ -122,6 +122,71 @@ fn root_manifest_input_excludes_only_workspace_member_lists() {
     assert_ne!(project(&edited), baseline);
 }
 
+#[test]
+fn simulator_metadata_respects_an_empty_offline_cache() {
+    const CHILD: &str = "EXACT_TEST_EMPTY_CARGO_HOME";
+    if std::env::var_os(CHILD).is_none() {
+        let cache = tempfile::tempdir().unwrap();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                std::thread::current().name().unwrap(),
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .env("CARGO_HOME", cache.path())
+            .env("CARGO_NET_OFFLINE", "true")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+        return;
+    }
+    let catalogue = cargo_metadata(&[], &compiler_loader()).err().unwrap();
+    let resident = prebuilt::key().unwrap_err();
+    for error in [catalogue, resident] {
+        let Failure::Environment(message) = error else {
+            panic!("{error:?}");
+        };
+        let command = message.lines().next().unwrap();
+        assert!(command.starts_with("cargo metadata --locked "), "{message}");
+        assert!(
+            !command.contains("--offline") && !command.contains("--frozen"),
+            "{message}"
+        );
+        assert!(message.contains("cargo fetch --locked"), "{message}");
+    }
+}
+
+#[test]
+fn broken_lockfile_is_not_a_cache_miss() {
+    let dir = tempfile::tempdir().unwrap();
+    let manifest = dir.path().join("Cargo.toml");
+    fs::write(dir.path().join("lib.rs"), "").unwrap();
+    fs::write(
+        &manifest,
+        "[workspace]\n[package]\nname='probe'\nversion='0.1.0'\n[lib]\npath='lib.rs'\n",
+    )
+    .unwrap();
+    let recipe = super::super::tests::fixture_manifest(&manifest);
+    for (lock, reason) in [
+        ("[bad lock", "failed to parse lock file"),
+        ("version = 4", "cannot update the lock file"),
+    ] {
+        fs::write(dir.path().join("Cargo.lock"), lock).unwrap();
+        let error = cargo_metadata(&recipe, &compiler_loader()).err().unwrap();
+        let Failure::Internal(message) = error else {
+            panic!("{error:?}");
+        };
+        assert!(message.contains(reason), "{message}");
+        assert!(!message.contains("cargo fetch"), "{message}");
+    }
+}
+
 fn lock_fixture(manifest: &Path) -> Vec<String> {
     let recipe = super::super::tests::fixture_manifest(manifest);
     let mut lock = strings(&["generate-lockfile", "--offline"]);

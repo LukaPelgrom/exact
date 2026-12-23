@@ -4,6 +4,8 @@ use super::diagnostics::{diagnostics, App};
 use std::fs;
 const BUNDLE: &str = "app.bundle.mjs";
 const MANIFEST: &str = "app.bundle.json";
+const TS_MAP: &str = "app.bundle.mjs.map";
+const PLAIN: &[&str] = &["app.contract", "--json", "-o", "out.plan"];
 const BUILD: &[&str] = &["app.contract", "--json", "-o", "out.plan", "--map"];
 const MAP: &str = "out.plan.map.json";
 
@@ -33,10 +35,37 @@ fn typescript_requires_tools_and_names_the_entry_that_refuses_the_module() {
     let msg = errors[0]["message"].as_str().unwrap();
     assert!(msg.contains("EXACT_TS_TOOLS_DIR") && msg.contains("bin/exact-ts-build"));
     assert!(!msg.contains("toolchain install"));
+    // A widget whose kind happens to be "watch" is still a snapshot.
+    app.write(
+        "app.contract",
+        r#"type Props = { value: string }
+component App:
+  view:
+    text "hello"
+
+component Card:
+  props:
+    value: string
+  view:
+    text value
+"#,
+    );
     for kind in ["watch", "widget"] {
+        app.write(
+            "app.json",
+            &serde_json::json!({
+                "app":{"id":"dev.exact.test","name":"Test"},
+                "widgets":[{"kind":kind,"component":"Card","props":"Props","refresh":"read",
+                    "families":["systemSmall"],"preview":{"value":"hello"}}]
+            })
+            .to_string(),
+        );
         let output = app.run(&["app.contract", "--json", "--entry", kind, "-o", "out.plan"]);
         let errors = diagnostics(&output, 1);
-        assert_eq!(errors[0]["id"], "contract-typescript-unsupported");
+        assert_eq!(
+            errors[0]["id"], "contract-typescript-unsupported",
+            "{errors:?}"
+        );
         let message = errors[0]["message"].as_str().unwrap();
         assert!(message.contains(&format!("{kind} entry")), "{message}");
         assert!(!app.0.join("out.plan").exists());
@@ -55,7 +84,85 @@ fn typescript_requires_tools_and_names_the_entry_that_refuses_the_module() {
 }
 
 #[test]
+fn watch_entry_needs_no_phone_code_and_refuses_app_calls_before_publishing() {
+    let app = App::new("watch-typescript");
+    let mut manifest = serde_json::json!({
+        "app": {"id": "dev.exact.test", "name": "Test"},
+        "watch": {"source": "wrist.contract", "component": "Wrist"}
+    });
+    app.write("app.json", &manifest.to_string());
+    app.write(
+        "app.contract",
+        r#"component Phone:
+  resource count = getCount() as shape number
+  view:
+    text `${count}`
+"#,
+    );
+    let module = app.write("app.ts", "export function getCount() { return 5; }");
+    let wrist = "use SetLabel from \"./set.contract\"\ncomponent Wrist:\n  view:\n    SetLabel()\n";
+    app.write("wrist.contract", wrist);
+    app.write(
+        "set.contract",
+        "component SetLabel:\n  view:\n    text \"Done\"\n",
+    );
+    let run = || {
+        app.run(&[
+            "app.contract",
+            "--json",
+            "--entry",
+            "watch",
+            "-o",
+            "watch.plan",
+        ])
+    };
+    let plan = app.0.join("watch.plan");
+    let sidecar = contract::package_admission_path(&plan);
+    let product = || [fs::read(&plan).unwrap(), fs::read(&sidecar).unwrap()];
+    assert!(diagnostics(&run(), 0).is_empty());
+    let before = product();
+    assert!(!app.0.join("app.ibc").exists());
+    assert!(!app.0.join(BUNDLE).exists());
+    fs::remove_file(&module).unwrap();
+    assert!(diagnostics(&run(), 0).is_empty());
+    assert_eq!(product(), before);
+    fs::write(module, "export function getCount() { return 8; }").unwrap();
+    manifest["dataActor"] = serde_json::json!({"scope": "session-reset", "sources": ["getCount"]});
+    app.write("app.json", &manifest.to_string());
+    assert!(diagnostics(&run(), 0).is_empty());
+    assert_eq!(product(), before);
+
+    app.write(
+        "set.contract",
+        r#"component SetLabel:
+  resource count = getCount() as shape number
+  mutation saved as shape number
+  action finish:
+    send saved = saveCount(count)
+  view:
+    button press=finish:
+      text `${count}`
+"#,
+    );
+    let errors = diagnostics(&run(), 1);
+    assert_eq!(errors.len(), 2, "{errors:?}");
+    for (name, line) in [("getCount", 2), ("saveCount", 5)] {
+        let error = errors.iter().find(|error| error["line"] == line).unwrap();
+        assert_eq!(error["id"], "contract-typescript-unsupported");
+        let message = error["message"].as_str().unwrap();
+        assert!(
+            message.contains("watch entry") && message.contains(name),
+            "{message}"
+        );
+        assert!(error["file"].as_str().unwrap().ends_with("set.contract"));
+    }
+    assert_eq!(product(), before);
+}
+
+#[test]
 fn typescript_declared_grant_and_publication_are_checked_through_the_cli() {
+    use sha2::{Digest, Sha256};
+
     if std::env::var_os("EXACT_TS_TOOLS_DIR").is_none() {
         eprintln!("SKIP: set EXACT_TS_TOOLS_DIR to the native TypeScript tool pack");
         return;
@@ -79,8 +186,21 @@ fn typescript_declared_grant_and_publication_are_checked_through_the_cli() {
     );
     assert!(diagnostics(&app.run(BUILD), 0).is_empty());
     let read = |file| fs::read(app.0.join(file)).unwrap();
-    let files = ["out.plan", BUNDLE, MANIFEST];
+    let files = ["out.plan", BUNDLE, MANIFEST, "app.ibc", TS_MAP];
     let before = files.map(read);
+    let map: serde_json::Value = serde_json::from_slice(&before[4]).unwrap();
+    assert_eq!(map["version"], 3);
+    assert_eq!(map["sources"], serde_json::json!(["app.ts"]));
+    assert!(map.get("sourcesContent").is_none());
+    assert!(!map["mappings"].as_str().unwrap().is_empty());
+    let manifest: serde_json::Value = serde_json::from_slice(&before[2]).unwrap();
+    for (field, bytes) in [
+        ("bundle_sha256", &before[1]),
+        ("bytecode_sha256", &before[3]),
+        ("source_map_sha256", &before[4]),
+    ] {
+        assert_eq!(manifest[field], format!("{:x}", Sha256::digest(bytes)));
+    }
 
     app.write(
         "app.ts",
@@ -110,6 +230,13 @@ fn typescript_declared_grant_and_publication_are_checked_through_the_cli() {
     assert!(diagnostics(&app.run(BUILD), 0).is_empty());
     assert_ne!(read(BUNDLE), before[1]);
     assert!(map.is_file());
+    let product = ["out.plan", BUNDLE, "app.ibc"];
+    let mapped = product.map(read);
+    assert!(diagnostics(&app.run(PLAIN), 0).is_empty());
+    assert_eq!(product.map(read), mapped);
+    assert!(!app.0.join(TS_MAP).exists());
+    let plain: serde_json::Value = serde_json::from_slice(&read(MANIFEST)).unwrap();
+    assert!(plain.get("source_map_sha256").is_none());
 }
 
 #[test]
@@ -229,40 +356,78 @@ fn typescript_driver_publishes_and_rolls_back_app_ibc_atomically() {
     let tools = install_driver(&app);
     let driver = tools.join("bin/exact-ts-build");
 
-    let run = || {
+    let run = |args: &[&str]| {
         std::process::Command::new(env!("CARGO_BIN_EXE_contract"))
             .arg("build")
-            .args(BUILD)
+            .args(args)
             .env("EXACT_TS_TOOLS_DIR", &tools)
             .current_dir(&app.0)
             .output()
             .unwrap()
     };
 
-    assert!(diagnostics(&run(), 0).is_empty());
+    // older drivers can build without a map but must not silently omit one.
+    assert!(diagnostics(&run(PLAIN), 0).is_empty());
+    let missing = diagnostics(&run(BUILD), 1);
+    assert_eq!(missing[0]["id"], "contract-ts-driver");
+    assert!(missing[0]["message"]
+        .as_str()
+        .unwrap()
+        .contains("source map"));
     assert_eq!(fs::read(app.0.join("app.ibc")).unwrap(), b"IBC0\x02\x00ok");
 
-    // Block publication on the map destination and verify app.ibc rolls back cleanly.
-    let map = app.0.join(MAP);
-    fs::remove_file(&map).unwrap();
-    fs::create_dir(&map).unwrap();
-    fs::write(
-        &driver,
-        "#!/bin/sh\ncat >/dev/null\nprintf '{\"Ok\":[\"export { countLetters };\\\\n\",\"{}\",\"4942433002006e6f\"]}'\n",
-    )
-    .unwrap();
-    let refused = diagnostics(&run(), 1);
-    assert_eq!(refused[0]["id"], "contract-output-write");
-    assert_eq!(fs::read(app.0.join("app.ibc")).unwrap(), b"IBC0\x02\x00ok");
+    use sha2::{Digest, Sha256};
+    let bundle = "export { countLetters };\n";
+    let map = r#"{"version":3,"sources":["app.ts"],"names":[],"mappings":"AAAA"}"#;
+    let respond = |payload: &str, expected_map: &str| {
+        let manifest = serde_json::json!({
+            "bundle_sha256": format!("{:x}", Sha256::digest(bundle)),
+            "bytecode_sha256": format!("{:x}", Sha256::digest(b"IBC0\x02\x00no")),
+            "source_map_sha256": format!("{:x}", Sha256::digest(expected_map)),
+        });
+        let result = serde_json::json!({"Ok": [
+            bundle, manifest.to_string(), "4942433002006e6f", payload
+        ]});
+        fs::write(
+            &driver,
+            format!("#!/bin/sh\ncat >/dev/null\nprintf '%s' '{result}'\n"),
+        )
+        .unwrap();
+    };
+    let embedded = map.replace(
+        "\"sources\":",
+        "\"sourcesContent\":[\"private\"],\"sources\":",
+    );
+    app.write(TS_MAP, "previous");
+    for (payload, expected) in [
+        ("not-a-map", "not-a-map"),
+        (map, "different"),
+        (&embedded, &embedded),
+    ] {
+        respond(payload, expected);
+        let bad = diagnostics(&run(BUILD), 1);
+        assert_eq!(bad[0]["id"], "contract-ts-driver");
+        assert_eq!(fs::read(app.0.join(TS_MAP)).unwrap(), b"previous");
+        assert_eq!(fs::read(app.0.join("app.ibc")).unwrap(), b"IBC0\x02\x00ok");
+    }
+    fs::remove_file(app.0.join(TS_MAP)).unwrap();
+    respond(map, map);
+    for name in [MAP, TS_MAP] {
+        let map = app.0.join(name);
+        fs::create_dir(&map).unwrap();
+        let refused = diagnostics(&run(BUILD), 1);
+        assert_eq!(refused[0]["id"], "contract-output-write");
+        assert_eq!(fs::read(app.0.join("app.ibc")).unwrap(), b"IBC0\x02\x00ok");
+        fs::remove_dir(&map).unwrap();
+    }
 
     // Seed: a stale cached ts-tools driver emitting IBC v1 is refused before publication.
-    fs::remove_dir(&map).unwrap();
     fs::write(
         &driver,
         "#!/bin/sh\ncat >/dev/null\nprintf '{\"Ok\":[\"export { countLetters };\\\\n\",\"{}\",\"4942433001006f6b\"]}'\n",
     )
     .unwrap();
-    let stale = diagnostics(&run(), 1);
+    let stale = diagnostics(&run(BUILD), 1);
     assert_eq!(stale[0]["id"], "contract-ts-driver");
     let msg = stale[0]["message"].as_str().unwrap_or("");
     assert!(

@@ -7,6 +7,6 @@ gate = true
 
 package = "exact-sdui-wire"
 
-paths = ["sdui/wire"]
+paths = ["sdui/wire", "layout/api/tests/support/allocations.rs"]
 
 reason = "The SDUI wire codec, cell graph, formula evaluator, and math box layout tests run offline with seeded decoder and bounds refusals."

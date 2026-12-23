@@ -85,7 +85,7 @@ pub fn draw(device: &mut WgpuDevice, frame: Frame, n: u32) -> Result<Vec<[u8; 4]
 }
 
 pub fn pixels(bytes: &[u8]) -> Vec<[u8; 4]> {
-    let pixels = bytes.chunks_exact(4);
+    let pixels = bytes.as_chunks::<4>().0.iter();
     pixels.map(|p| [p[0], p[1], p[2], p[3]]).collect()
 }
 

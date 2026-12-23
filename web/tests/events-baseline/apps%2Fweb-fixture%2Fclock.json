@@ -2,7 +2,7 @@
   "apps/web-fixture/clock": {
     "404.html": "3c9e95f3f7df10e7f11e778a3ec07f11c265615fbbb81c15eccf2624fcde1aff",
     "away/index.html": "85dfe235eb6ddc93b438d2b37a6e2c26480236714fea29eeeb01cf080c41f9f4",
-    "index.html": "ba2e2e5f8afa5815e81fcffa5e9a053633c49131bad121ebd97091609f391add",
+    "index.html": "76180ab7b2b3bd1f496b4772eb6fad1d207297e0461f78ef13496cf0665e3f6c",
     "routes.json": "2bda412b48b8db38144cf3d6f4466b17b591fed7d68791fbcbb9ef182d3b3967"
   }
 }

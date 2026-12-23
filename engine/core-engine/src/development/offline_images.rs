@@ -1,7 +1,6 @@
 //! Offline image results for authored tests (LLP 1172.025.000).
 use super::*;
-use exact_core::scene_delta::{Text, TextNode};
-use exact_core::SlotId;
+use exact_core::scene_delta::Text;
 
 type Source = (u32, Text);
 
@@ -11,11 +10,9 @@ pub(super) struct Images {
     reported: BTreeMap<SlotId, Source>,
 }
 
-fn source(reader: &exact_core_plan::paint::Reader<'_>, row: &TextNode) -> Option<Source> {
+fn source(reader: &Reader<'_>, row: &TextNode) -> Option<Source> {
     let url = row.properties.string(StringProperty::ImageSource)?;
-    let generation = reader
-        .list_generation(row.id)
-        .unwrap_or(row.mount_generation);
+    let (_, generation) = mount(row, reader);
     Some((generation, url))
 }
 
@@ -68,7 +65,7 @@ where
         &mut self,
         writes: &mut Vec<Write>,
         rounds: &mut usize,
-    ) -> Verdict {
+    ) -> Result<(), Verdict> {
         // A resize can mount another image. Count fallback rounds across the whole turn.
         while let Some(pending) = self.pending_images() {
             if *rounds == 64 {
@@ -77,7 +74,7 @@ where
                 self.log
                     .refused
                     .push((self.recorded(), refusal::Reason::Message(message.into())));
-                return Verdict::CommitRefused;
+                return Err(Verdict::CommitRefused);
             }
             *rounds += 1;
             for (id, expected) in pending {
@@ -97,10 +94,10 @@ where
                     writes,
                 );
                 if verdict != Verdict::Accepted {
-                    return verdict;
+                    return Err(verdict);
                 }
             }
         }
-        Verdict::Accepted
+        Ok(())
     }
 }

@@ -1,7 +1,7 @@
 //! Failure boundaries for the optional Win32 tally presenter (LLP 1197 D4).
 #[path = "../src/win32/retained.rs"]
 mod retained;
-use exact_windows::{Animation, Sources};
+use exact_windows::{Animation, Host, Sources};
 use retained::{pitch, submit};
 use std::cell::Cell;
 
@@ -14,6 +14,7 @@ fn seeded_invalid_surface_cannot_reach_an_upload() {
         (1, 2, 1),
         (1, 2, 3),
         (1 << 30, 1, 1 << 30),
+        (1, 1 << 31, 1 << 31),
     ] {
         assert!(pitch(w, h, n).is_err());
     }
@@ -138,7 +139,8 @@ fn seeded_edges_and_holes_survive_a_solid_backdrop() {
 fn seeded_animation_and_timer_keep_clocked_presentation() {
     let boot = |source| {
         let plan = contract::compile(source).unwrap();
-        let mut host = exact_windows::Host::boot(plan, "/", (), (), (64, 64)).unwrap();
+        let mut host =
+            exact_windows::Host::boot(plan, "/", (), Default::default(), (64, 64)).unwrap();
         host.lend_clock(Box::new(|| 0.)).unwrap();
         host
     };

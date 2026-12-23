@@ -590,11 +590,11 @@ fn image_sources_refuse_unsafe_constant_urls_by_name() {
     ] {
         assert!(
             props::attribute(
+                None,
                 PropId::ImageSource,
                 &PropValue::Str(source.into()),
                 "img",
-                nodes::HTML,
-                &[]
+                nodes::HTML
             )
             .is_err(),
             "{source}"
@@ -608,11 +608,11 @@ fn image_sources_refuse_unsafe_constant_urls_by_name() {
         "HTTP:relative.svg",
     ] {
         props::attribute(
+            None,
             PropId::ImageSource,
             &PropValue::Str(source.into()),
             "img",
             nodes::HTML,
-            &[],
         )
         .unwrap();
     }
@@ -620,19 +620,43 @@ fn image_sources_refuse_unsafe_constant_urls_by_name() {
 
 #[test]
 fn seeded_symbol_hook_refuses_absent_and_duplicate_contents() {
-    let plan = contract::compile(include_str!(
-        "../../apps/web-fixture/wprops/symbols-live.contract"
-    ))
-    .unwrap();
+    let plan = exact_plan::Plan::default();
     let plan = crate::plan::Plan::new(&plan);
     plan.facts.live_rows.borrow_mut().artwork = true;
     let html = include_str!("resource.js").to_owned();
     nodes::runtime(&plan, &mut html.clone()).unwrap();
     let anchor = "else patch(node,row.children);";
     assert_eq!(html.matches(anchor).count(), 1);
-    for replacement in [String::new(), format!("{anchor}{anchor}")] {
-        assert!(nodes::runtime(&plan, &mut html.replacen(anchor, &replacement, 1)).is_err());
+    let guarded = "else patchRows(node,row.children);";
+    for replacement in [
+        String::new(),
+        format!("{anchor}{anchor}"),
+        format!("{guarded}{guarded}"),
+        format!("{anchor}{guarded}"),
+    ] {
+        let mut broken = html.replacen(anchor, &replacement, 1);
+        let error = nodes::runtime(&plan, &mut broken).unwrap_err();
+        assert!(
+            error.contains("symbol contents"),
+            "{replacement:?}: {error}"
+        );
     }
+}
+
+#[test]
+fn symbol_hook_finds_the_guarded_child_descent() {
+    let plan = exact_plan::Plan::default();
+    let plan = crate::plan::Plan::new(&plan);
+    plan.facts.live_rows.borrow_mut().artwork = true;
+    let mut guarded = crate::events::guard_patch(include_str!("resource.js")).unwrap();
+    assert!(!guarded.contains("else patch(node,row.children);"));
+    nodes::runtime(&plan, &mut guarded).unwrap();
+    assert_eq!(
+        guarded.matches("else if(row.attrs['data-symbol'])").count(),
+        1
+    );
+    assert!(guarded
+        .contains("node.innerHTML=row.attrs['data-symbol'];}else patchRows(node,row.children);"));
 }
 
 #[test]
@@ -699,7 +723,7 @@ fn href_refuses_unsafe_constant_and_svg_urls_by_name() {
             ("image", nodes::SVG),
         ] {
             assert!(
-                props::attribute(PropId::Href, &PropValue::Str(bad.into()), tag, ns, &[]).is_err(),
+                props::attribute(None, PropId::Href, &PropValue::Str(bad.into()), tag, ns).is_err(),
                 "{tag} should refuse {bad:?}"
             );
         }
@@ -714,7 +738,7 @@ fn href_refuses_unsafe_constant_and_svg_urls_by_name() {
         "relative.html",
     ] {
         for (tag, ns) in [("a", nodes::HTML), ("use", nodes::SVG)] {
-            props::attribute(PropId::Href, &PropValue::Str(ok.into()), tag, ns, &[]).unwrap();
+            props::attribute(None, PropId::Href, &PropValue::Str(ok.into()), tag, ns).unwrap();
         }
     }
 }
@@ -740,11 +764,11 @@ fn chrome_properties_without_a_presenter_refuse_with_the_mechanism_and_fix() {
             "{reason}"
         );
         let result = props::attribute(
+            None,
             id,
             &exact_kernel_style::PropValue::Bool(true),
             "button",
             nodes::HTML,
-            &[],
         );
         assert!(
             result.is_err(),
@@ -758,11 +782,11 @@ fn chrome_properties_without_a_presenter_refuse_with_the_mechanism_and_fix() {
 #[test]
 fn grouped_separator_uses_its_site_presentation() {
     let emission = props::attribute(
+        None,
         P::GroupedRowSeparator,
         &exact_kernel_style::PropValue::Bool(true),
         "div",
         nodes::HTML,
-        &[],
     );
     assert!(
         emission.is_err(),

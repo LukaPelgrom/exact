@@ -1,6 +1,7 @@
 import UIKit
 
 enum Table { case formcontrol }
+enum SceneFlag { static let disabled: UInt32 = 1 }
 struct ExactSceneFormControl {
   var flags: UInt32
   var min: Float
@@ -18,6 +19,8 @@ final class Snapshot {
   var day = ""
   var blocked = false
   var limits: ExactSceneFormControl?
+  func node(_ id: UInt32) -> Snapshot? { self }
+  let flags: UInt32 = 0
   func row(_ id: UInt32, _ table: Table) -> ExactSceneFormControl? { limits }
   func inert(_ id: UInt32) -> Bool { blocked }
   func text(_ id: UInt32) -> String { day }
@@ -27,16 +30,22 @@ final class Snapshot {
   }
   func acceptsTarget(_ id: UInt32, generation: UInt32) -> Bool { generation == self.generation }
 }
-enum SceneNativeEvent { case controlinput, controlchange }
+enum SceneNativeEvent { case controlinput, controlchange, filecancel }
+func linksFileCancel() -> Bool { true }
 final class SessionView {
   var snapshot: Snapshot?
   var views = [UInt32: UIView]()
   var events = [String]()
+  var turns = 0
   func postNativeInput(_ target: NativeTarget, _ kind: SceneNativeEvent, value: String) -> Bool {
-    events.append("\(kind) \(value)")
+    precondition(target.target.generation == snapshot?.generation)
+    events.append(value.isEmpty ? "\(kind)" : "\(kind) \(value)")
     return true
   }
-  func runPosted(shown: Bool) { precondition(shown && events.count == 2) }
+  func runPosted(shown: Bool) {
+    turns += 1
+    precondition(shown && (events == ["filecancel"] || events.count == 2))
+  }
 }
 
 @MainActor final class Delegate: UIResponder, UIApplicationDelegate {
@@ -89,6 +98,46 @@ final class SessionView {
   func update(_ day: String) {
     scene.day = day
     picker.apply(host, 7)
+  }
+  func checkFileCancellation() async {
+    let file = SceneFilePicker()
+    file.tag = 8
+    host.views[8] = file
+    owner.view.addSubview(file)
+    file.frame = picker.frame
+    host.events.removeAll()
+    func openFile() async -> UIDocumentPickerViewController {
+      await wait { self.owner.presentedViewController == nil }
+      file.apply(host, 8)
+      file.sendActions(for: .touchUpInside)
+      await wait { self.owner.presentedViewController?.isBeingPresented == false }
+      return owner.presentedViewController as! UIDocumentPickerViewController
+    }
+    let before = host.turns
+    scene.limits = .init(flags: 32, min: 0, max: 0)
+    let plain = await openFile()
+    plain.dismiss(animated: false)
+    file.documentPickerWasCancelled(plain)
+    precondition(
+      host.events.isEmpty && host.turns == before,
+      "Engine turns without a cancel handler = \(host.turns - before)")
+    scene.generation += 1
+    scene.limits = .init(flags: 64, min: 0, max: 0)
+    let old = await openFile()
+    scene.generation += 1
+    file.apply(host, 8)
+    let current = await openFile()
+    file.documentPickerWasCancelled(old)
+    precondition(host.events.isEmpty)
+    current.dismiss(animated: false)
+    file.documentPickerWasCancelled(current)
+    file.documentPickerWasCancelled(current)
+    precondition(host.events == ["filecancel"] && host.turns == before + 1)
+    let stale = await openFile()
+    scene.generation += 1
+    file.documentPickerWasCancelled(stale)
+    stale.dismiss(animated: false)
+    precondition(host.events == ["filecancel"])
   }
   func run() async {
     await wait { self.picker.window != nil }
@@ -176,6 +225,7 @@ final class SessionView {
     let far = await open()
     precondition(far.selectedDate?.year == 9999)
     await cancel()
+    await checkFileCancellation()
     print("Calendar checks passed")
     fflush(stdout)
     exit(0)

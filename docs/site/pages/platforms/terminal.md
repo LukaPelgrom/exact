@@ -46,4 +46,86 @@ exact tui build terminal.contract app.ts -o my-app
 
 `exact tui dev` takes over the terminal and reloads in place after you save either file, then shows `Reloaded gen 1` and the time the reload took. Pass `--mode inline` to draw below the prompt and keep the terminal's scrollback, instead of the default full screen. Press Ctrl+C to quit. `exact tui build` writes one executable at the `-o` path.
 
-The [live harness example](https://github.com/expo/exact/tree/main/host/tui-stub/examples/tui-live-harness) is a larger terminal app. It edits its own files while it runs and keeps TypeScript values across reloads with `tui.hot.state`.
+## Read what a person types
+
+A terminal app reads text with `input`, as other apps do. An exported function in `app.ts` answers a `resource` or a `send`, and `tui.invalidate` asks for a resource again. This app keeps a list and adds a line to it when you press Enter:
+
+```contract
+type Ack = { ok: bool }
+
+component App:
+  resource items = getItems() as shape string[]
+  mutation added as shape Ack
+  state draft = ""
+
+  action write(value: string):
+    draft = value
+  action onKey(key: string):
+    if key == "Enter" && draft != "":
+      send added = addItem(draft)
+      draft = ""
+
+  view:
+    column padding="0 1ch":
+      for item in items key=item:
+        text `- ${item}`
+      row gap="1ch":
+        text ">"
+        input value=draft input=write keydown=onKey flex=1 aria-label="New item"
+```
+
+```ts
+const store = tui.hot.state("items", () => ({ items: ["Milk"] }));
+
+export function getItems(): string[] {
+  return store.items;
+}
+
+export function addItem(item: string): { ok: boolean } {
+  store.items = [...store.items, item];
+  tui.invalidate("getItems");
+  return { ok: true };
+}
+```
+
+`tui.hot.state` keeps its value when `exact tui dev` reloads `app.ts`, so an edit does not empty the list. The second argument makes the first value. In a built app it runs once, at launch. To stop a timer before the next version starts, pass a function to `tui.hot.dispose`.
+
+## Control reloads
+
+`exact tui dev` accepts these flags:
+
+| Flag | What it does |
+| --- | --- |
+| `--mode inline` | Draws below the prompt instead of filling the screen |
+| `--reload manual` | Holds each edit until you press Ctrl+Alt+R |
+| `--overlay errors-only` | Hides normal reload messages while still showing error and rollback banners |
+| `--overlay off` | Hides all automatic overlays, including error banners (`Ctrl+Alt+D` still opens them) |
+| `--emit-dts <file>` | Writes the types that `terminal.contract` expects from `app.ts` |
+| `--watch <path>` | Also reloads when this file or directory changes |
+| `--no-watch` | Runs the app without watching its files |
+| `-- <arguments>` | Passes the rest of the line to the app |
+
+If a new version fails as it starts, the last working one returns and shows the error. Ctrl+Alt+D shows the details, and Ctrl+Alt+Z goes back one version.
+
+## Package files and types
+
+`exact tui build` accepts these flags:
+
+| Flag | What it does |
+| --- | --- |
+| `--mode inline` | Makes the built app draw below the prompt |
+| `--embed <path>` | Adds a file or directory to the executable. Use `--embed <path>=<mount>` to pick its mount path, and repeat for more |
+| `--emit-dts <file>` | Writes the types that `terminal.contract` expects from `app.ts` |
+| `--stub <path>` | Uses this copy of `exact-tui-stub` as the runner |
+
+`app.ts` reads an added file under `/$ibex/`, by the file's own name. For example, after `--embed note.txt`:
+
+```ts
+import { readFileSync } from "node:fs";
+
+export function readNote(): string {
+  return readFileSync("/$ibex/note.txt", "utf8");
+}
+```
+
+The [terminal harness](../terminal-harness.md) is a larger terminal app. It edits its own files while it runs and keeps TypeScript values across reloads with `tui.hot.state`.

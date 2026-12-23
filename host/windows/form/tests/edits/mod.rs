@@ -1,6 +1,68 @@
 use super::*;
 use exact_windows_editor::Document;
 
+#[cfg(feature = "note-search")]
+#[test]
+fn seeded_save_files_stay_out_of_markdown_search() {
+    use std::fs;
+    let folder = tempfile::tempdir().unwrap();
+    let root = folder.path();
+    let pending = document::draft(root).unwrap();
+    let previous = document::displaced(pending.path());
+    fs::write(pending.path(), "In progress").unwrap();
+    fs::write(&previous, "Old version").unwrap();
+    for path in [pending.path(), previous.as_path()] {
+        assert_eq!(path.parent(), Some(root));
+        assert!(SelectedNote::read(path).is_err(), "indexed {path:?}");
+    }
+    let real = root.join("Draft-notes.md");
+    fs::write(&real, "Published").unwrap();
+    assert_eq!(SelectedNote::read(&real).unwrap().text(), "Published");
+}
+
+#[test]
+fn seeded_theme_change_keeps_the_mounted_draft_and_recolors_native_text() {
+    let src = include_str!("../../letter.contract")
+        .replace("-exact-secondary-label", "light-dark(#123456, #fedcba)")
+        .replace(
+            "text \"Message\"",
+            "text \"Message\" color-scheme=\"light\"",
+        )
+        .replace(
+            "text \"Subject\" color=\"-exact-label\"",
+            "text \"Subject\" color=\"#00000000\"",
+        );
+    let plan = contract::compile(&src).unwrap();
+    let mut form = FormPlan::decode(&plan.encode())
+        .unwrap()
+        .open((640, 480))
+        .unwrap();
+    let light = form.stage().unwrap();
+    let field = light.fields[0].field;
+    let mut doc = Document::new(field, light.revision, &light.fields[0].initial).unwrap();
+    assert_eq!(light.fields[0].colors, None);
+    assert_eq!(light.labels[0].color, 0x123456ff);
+    form.present(light.painted).unwrap();
+    form.edit(doc.replace(0..doc.units(), "New draft").unwrap().unwrap())
+        .unwrap();
+    form.set_dark(true);
+    let dark = form.stage().unwrap();
+    assert_eq!(dark.labels[0].color, 0xfedcbaff);
+    assert_eq!(dark.labels[1].text, "New draft");
+    assert_ne!(dark.labels[1].color, light.labels[1].color);
+    assert_eq!(dark.labels[2].color, 0);
+    assert_eq!(dark.labels[3].color, light.labels[3].color);
+    assert_eq!(dark.fields[0].field, field);
+    assert!(dark.fields.iter().all(|face| face.colors.is_some()));
+    form.present(dark.painted).unwrap();
+    form.set_dark(false);
+    let restored = form.stage().unwrap();
+    assert_eq!(restored.labels[1].color, light.labels[1].color);
+    assert_eq!(restored.fields[0].colors, None);
+    assert_eq!(restored.fields[0].field, field);
+    assert_eq!(form.host.field_text(field.node), "New draft");
+}
+
 #[test]
 fn seeded_local_edits_never_rescan_the_prefix() {
     for lines in [2048, 16384] {

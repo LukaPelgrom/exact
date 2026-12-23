@@ -60,6 +60,9 @@ pub enum Input {
     Open {
         url: String,
     },
+    Reveal {
+        target: String,
+    },
     Enter {
         target: String,
     },
@@ -193,6 +196,7 @@ impl Display for Input {
                     points.as_deref().unwrap_or("clear")
                 )
             }
+            Input::Reveal { target } => write!(f, "scroll {target}"),
             Input::Enter { target } => write!(f, "enter {target}"),
             Input::Pick { target, cancel } => {
                 write!(f, "pick {target}{}", if *cancel { " cancel" } else { "" })

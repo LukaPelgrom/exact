@@ -1,58 +1,8 @@
 {
-  "PRODUCT": {
-    "An authored write leaves a native text draft in a list": [
-      ["rebuild after activation / value","text-list-open-input","release","pair:g:write",2],
-      ["rebuild after activation / value","text-list-open-none","development","repeat:write:g:write",3],
-      ["rebuild after activation / value","text-list-open-none","release","pair:g:write",2],
-      ["rebuild after activation / value","text-list-static-open-input","release","pair:g:write",2],
-      ["rebuild after activation / value","text-list-static-open-none","release","pair:g:write",2],
-      ["rebuild before activation / value","text-list-open-input","release","pair:g:write",2],
-      ["rebuild before activation / value","text-list-open-none","development","repeat:write:g:write",3],
-      ["rebuild before activation / value","text-list-open-none","release","pair:g:write",2],
-      ["rebuild before activation / value","text-list-static-open-input","release","pair:g:write",2],
-      ["rebuild before activation / value","text-list-static-open-none","release","pair:g:write",2],
-      ["value","text-list-open-input","release","pair:g:write",2],
-      ["value","text-list-open-none","development","repeat:write:g:write",3],
-      ["value","text-list-open-none","release","pair:g:write",2],
-      ["value","text-list-static-open-input","release","pair:g:write",2],
-      ["value","text-list-static-open-none","release","pair:g:write",2]
-    ],
-    "An unrelated accepted action leaves an unread text draft visible": [
-      ["rebuild after activation / value","text-plain-open-none","release","pair:input:bump",2],
-      ["rebuild after activation / value","text-plain-open-none-64","release","pair:input:bump",2],
-      ["rebuild after activation / value","text-plain-open-none-8","release","pair:input:bump",2],
-      ["rebuild before activation / value","text-plain-open-none","release","pair:input:bump",2],
-      ["rebuild before activation / value","text-plain-open-none-64","release","pair:input:bump",2],
-      ["rebuild before activation / value","text-plain-open-none-8","release","pair:input:bump",2],
-      ["value","text-plain-open-none","release","pair:input:bump",2],
-      ["value","text-plain-open-none-64","release","pair:input:bump",2],
-      ["value","text-plain-open-none-8","release","pair:input:bump",2]
-    ],
-    "Retiring a range reads the same observation twice": [
-      ["reads","range-conditional-open-both-decimal","development","pair:down:toggle",2],
-      ["reads","range-conditional-open-both-decimal","release","pair:down:toggle",2]
-    ]
-  },
   "UNDECIDED": {
     "Synthetic text input reaches a closed gate": [
-      ["reads","text-list-disabled-input","development","single:input",1],
-      ["reads","text-list-disabled-input","release","single:input",1],
-      ["reads","text-list-inert-input","development","single:input",1],
-      ["reads","text-list-inert-input","release","single:input",1],
-      ["reads","text-plain-disabled-input","development","single:input",1],
-      ["reads","text-plain-disabled-input","release","single:input",1],
-      ["reads","text-plain-inert-input","development","single:input",1],
-      ["reads","text-plain-inert-input","release","single:input",1],
       ["reads","text-virtual-fieldset-input","development","single:input",1],
       ["reads","text-virtual-fieldset-input","release","single:input",1],
-      ["turns","text-list-disabled-input","development","single:input",1],
-      ["turns","text-list-disabled-input","release","single:input",1],
-      ["turns","text-list-inert-input","development","single:input",1],
-      ["turns","text-list-inert-input","release","single:input",1],
-      ["turns","text-plain-disabled-input","development","single:input",1],
-      ["turns","text-plain-disabled-input","release","single:input",1],
-      ["turns","text-plain-inert-input","development","single:input",1],
-      ["turns","text-plain-inert-input","release","single:input",1],
       ["turns","text-virtual-fieldset-input","development","single:input",1],
       ["turns","text-virtual-fieldset-input","release","single:input",1]
     ]

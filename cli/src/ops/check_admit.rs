@@ -1,6 +1,6 @@
 //! Target-host plan-admission diagnostics with source ranges for native checks and builds.
 
-use exact_core_plan::AdmissionSite;
+use exact_core_plan::{native_action_entries, AdmissionHost::AppKit, AdmissionSite};
 use exact_diag::{ids, Applicability, Diagnostic, Fix, Range};
 use exact_op::Outcome;
 use exact_plan::{bytecode::Instruction, ActionsId, BindingKind, Opcode, Plan};
@@ -71,9 +71,11 @@ pub(super) fn source_finding(host: &str, message: String) -> Outcome {
 /// A target may supply a more specific repair for the same binding.
 fn binding_repair(key: &str) -> Option<&'static str> {
     Some(match key {
+        "command.showModal.target" => "Give this id to a `dialog` for `showModal`. To open this popover, use a button with `popovertarget`.",
         "style.field_sizing" => "Omit `field-sizing`. For a fixed-height textarea set `rows` to the desired line count.",
         "value.style.control_size" => exact_apple_tool::admit::CONTROL_SIZE_HINT,
         "style.control_size" => "Omit `-exact-control-size` to use the default size for this control.",
+        "handlers.event.paste" => "Use `input` or `change` to read the updated field value, including pasted text.",
         "prop.wakelock" => "Omit `wakelock`. This target cannot keep the screen awake on request.",
         "prop.orientationlock" => "Omit `orientationlock`. This target cannot change the orientation policy for a mounted view.",
         _ => return exact_core_plan::lists::repair_for(key),
@@ -153,6 +155,44 @@ fn module_consequence(
         .is_some_and(|row| missing(plan.sources[row.source.0 as usize].name))
 }
 
+fn occurrences(n: usize) -> String {
+    let plural = if n == 1 { "" } else { "s" };
+    format!("{n} occurrence{plural}")
+}
+
+fn push_percentage_repair(
+    ctx: &AdmissionContext<'_>,
+    key: &str,
+    repair: contract::percentages::Repair,
+    findings: &mut Vec<Diagnostic>,
+) {
+    let (hint, mut ranges) = repair.advice();
+    for r in &mut ranges {
+        let file = ctx.map.compiled_app_root().join(&r.file);
+        r.file = rel_display(ctx.cwd, &file.to_string_lossy());
+    }
+    let host = ctx.host;
+    let uses = occurrences(ranges.len().max(1));
+    let message = format!("The percentage is too precise for `{host}` ({uses}). {hint}");
+    let mut finding = host_finding(message, Some(key.to_owned()), Some(hint), ranges);
+    // Literal shorthands have a separate capability key for each side.
+    if let Some(root) = findings.iter_mut().find(|d| {
+        d.range.is_some()
+            && d.range == finding.range
+            && d.related
+                .iter()
+                .map(|r| &r.range)
+                .eq(finding.related.iter().map(|r| &r.range))
+            && d.expected == finding.expected
+    }) {
+        finding.message = format!("The same declaration also sets `{key}`.");
+        finding.expected = None;
+        root.consequences.push(finding);
+    } else {
+        findings.push(finding);
+    }
+}
+
 /// Emit ranged per-construct diagnostics for a `core-plan` admission refusal.
 pub(super) fn push_admission_missing(
     ctx: &AdmissionContext<'_>,
@@ -169,21 +209,34 @@ pub(super) fn push_admission_missing(
             let ranges = mapped_ranges(ctx, &sources, ids);
             (ids, ios_module_refusal(ctx.plan, ids, ranges))
         });
-    for (key, &count) in missing {
+    for (key, &total) in missing {
+        let mut count = total;
         if key == "modules.send" && module.is_some() {
             continue;
         }
-        let ranges = match admission_sites.get(key) {
+        let host = ctx.host;
+        let mut sites = admission_sites.get(key);
+        let remaining;
+        if let Some(ids) = sites.filter(|_| contract::percentages::applies(key)) {
+            if let Some(repair) = contract::percentages::repair(ctx.plan, ctx.map, ids) {
+                count -= repair.covered.len();
+                remaining = ids - &repair.covered;
+                push_percentage_repair(ctx, key, repair, findings);
+                if count == 0 {
+                    continue;
+                }
+                sites = Some(&remaining);
+            }
+        }
+        let ranges = match sites {
             Some(ids) => mapped_ranges(ctx, &sources, ids),
             None => ranges_for_key(ctx, &sources, key),
         };
-        let host = ctx.host;
-        let plural = if count == 1 { "" } else { "s" };
-        let uses = format_args!("{count} occurrence{plural}");
+        let uses = occurrences(count);
         let (msg, hint) = if host == "ios" && key == "handlers.event.paste" {
-            let repair = r#"Use `input` or `change` to read the updated field value, including pasted text. For attachments from Files, use a separate image picker (`input type="file" accept="image/*" change=picked`)."#;
+            let repair = format!("{} For attachments from Files, use a separate image picker (`input type=\"file\" accept=\"image/*\" change=picked`).", binding_repair(key).unwrap_or_default());
             let message = format!("iOS does not support `paste=` handlers ({uses}). {repair}");
-            (message, Some(repair.into()))
+            (message, Some(repair))
         } else {
             let hint = if key == "regions.container"
                 && !ranges.is_empty()
@@ -299,10 +352,7 @@ fn ranges_for_key(
     key: &str,
 ) -> Vec<Range> {
     let to_range = |(file, span)| span_to_range(ctx.cwd, sources, file, span);
-    if key == "host.macos.collection" {
-        let Some(mut range) = exact_apple_tool::build::collection_declaration_range(ctx.map) else {
-            return Vec::new();
-        };
+    if let Some(mut range) = exact_macos::admit::declaration_range(ctx.map, key) {
         range.file = rel_display(ctx.cwd, &range.file);
         return vec![range];
     }
@@ -332,23 +382,22 @@ fn ranges_for_key(
             .collect();
     }
     if let Some(name) = key.strip_prefix("command.") {
+        let clipboard = name == "copyText" && ctx.plan.module_named(name).is_none();
         let command = |ins: Instruction, id| {
             let called = ctx.plan.str(id);
+            let arity = ins.args[1];
             ins.op == Opcode::Command
                 && match name {
-                    "openURL.reply" => called == "openURL" && ins.args[1] == 2,
+                    _ if clipboard => exact_core_plan::clipboard_command(ctx.plan, called),
+                    "openURL.reply" => called == "openURL" && arity == 2,
+                    _ if ctx.host == "macos" && AppKit.is_text_export(ctx.plan, called, arity) => {
+                        name == "saveFile.text"
+                    }
                     _ => called == name,
                 }
         };
-        let sites = if name == "copyText" && ctx.plan.module_named(name).is_none() {
-            call_sites(
-                ctx,
-                exact_core_plan::native_action_entries(ctx.plan),
-                |ins, id| {
-                    ins.op == Opcode::Command
-                        && exact_core_plan::clipboard_command(ctx.plan, ctx.plan.str(id))
-                },
-            )
+        let sites = if clipboard || name == "saveFile.text" {
+            call_sites(ctx, native_action_entries(ctx.plan), command)
         } else {
             call_sites(ctx, all_actions(ctx.plan), command)
         };

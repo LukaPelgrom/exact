@@ -102,6 +102,75 @@ fn seeded_service_write_reaches_contract_without_a_key() {
     }
 }
 
+unsafe fn check_settings(
+    window: &Window,
+    form: &mut Form,
+    show: impl Fn(&mut Form, Page, Viewport, bool) -> bool,
+) -> Result<()> {
+    let settings = window.settings.as_ref().unwrap();
+    assert!(settings.scale.is_some(), "missing text size subscription");
+    assert!(settings.colors.is_some(), "missing color subscription");
+    let system_dark = exact_windows::app_dark_mode(&settings.source).unwrap();
+    assert_eq!(Viewport::read(window.hwnd)?.dark, system_dark);
+    let actual = settings.source.TextScaleFactor()? as f32;
+    assert_eq!(Viewport::read(window.hwnd)?.text_scale, actual);
+    let fields = &window.children().fields;
+    let (subject, message) = (&fields[0], &fields[1]);
+    window.change_text_size(1.)?;
+    window.activate(1);
+    let store = message.store();
+    let start = store.value()?;
+    store.select_span(0..0)?;
+    store.insert("Hi ")?;
+    store.select_span(0..3)?;
+    for dark in [!system_dark, system_dark] {
+        window.change_theme(dark)?;
+        let view = Viewport::read(window.hwnd)?;
+        assert_eq!(view.dark, dark);
+        form.set_dark(view.dark);
+        let page = form.stage().unwrap();
+        let expected = view.contrast.or_else(|| page.fields[1].contrast());
+        assert_eq!(expected.is_some(), dark || view.contrast.is_some());
+        show(form, page, view, true);
+        assert!(message.line.contrast() == expected);
+        assert_eq!(GetFocus(), message.hwnd);
+        assert_eq!(store.selection(), 0..3);
+        assert_eq!(store.value()?, format!("Hi {start}"));
+        UpdateWindow(message.hwnd).ok()?;
+    }
+    let original = store.selection_bounds()?;
+    for scale in [2., 2.25, 1.] {
+        window.change_text_size(scale)?;
+        assert!(store.selection_bounds().is_err(), "stale text bounds");
+        UpdateWindow(message.hwnd).ok()?;
+        assert_eq!(GetFocus(), message.hwnd);
+        assert_eq!(store.selection(), 0..3);
+        assert_eq!(store.value()?, format!("Hi {start}"));
+        let bounds = store.selection_bounds()?;
+        let height = bounds.bottom - bounds.top;
+        let expected = ((original.bottom - original.top) as f32 * scale).round();
+        assert!((height as f32 - expected).abs() <= 2.);
+        if scale == 1. {
+            assert_eq!(bounds, original);
+        }
+    }
+    assert!(store.undo()?);
+    assert_eq!(store.value()?, start);
+
+    window.activate(0);
+    UpdateWindow(subject.hwnd).ok()?;
+    let before = caret(subject.hwnd)?;
+    window.change_text_size(2.25)?;
+    UpdateWindow(subject.hwnd).ok()?;
+    let after = caret(subject.hwnd)?;
+    let field = subject.area.get();
+    assert!(after.bottom - after.top > before.bottom - before.top);
+    assert!(after.top >= 2 && after.bottom <= field.bottom - field.top - 2);
+    SendMessageW(window.hwnd, SETTINGS_CHANGED, None, None);
+    assert_eq!(Viewport::read(window.hwnd)?.text_scale, actual);
+    Ok(())
+}
+
 unsafe fn caret(field: HWND) -> Result<RECT> {
     let mut info = GUITHREADINFO {
         cbSize: size_of::<GUITHREADINFO>() as u32,
@@ -426,7 +495,10 @@ unsafe fn check_form(hwnd: HWND, plan: FormPlan, trial: Trial<'_>) -> Result<()>
     let mut form = plan.open(view.size()).unwrap();
     #[cfg(feature = "documents")]
     let saves = match trial {
-        Trial::Save(path) => Some(save::Saves::open(&mut form, Some(path.to_owned())).unwrap()),
+        Trial::Save(path) => {
+            let file = crate::files::Document::Open(path.to_owned());
+            Some(save::Saves::open(&mut form, Some(file)).unwrap())
+        }
         _ => None,
     };
     let reply = |form: &mut Form, page: Page, view, requested| {
@@ -465,7 +537,7 @@ unsafe fn check_form(hwnd: HWND, plan: FormPlan, trial: Trial<'_>) -> Result<()>
             let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
             return reflow::check_recovery(&window);
         }
-        Trial::TextSize => return reflow::check_text_size(&window),
+        Trial::TextSize => return check_settings(&window, &mut form, show),
         Trial::Contrast => return reflow::check_contrast(&window, form.stage().unwrap()),
         #[cfg(feature = "markdown")]
         Trial::Markdown(check) => return check(&window),

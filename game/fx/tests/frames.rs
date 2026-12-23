@@ -41,9 +41,9 @@ fn frame_runs(seed: bool) {
             .effect(Id(0))
             .unwrap()
             .payload()
-            .chunks_exact(48)
-            .map(|p| p.try_into().unwrap())
-            .collect();
+            .as_chunks::<48>()
+            .0
+            .to_vec();
         let mut visits = 0;
         let mut resolve = |_| {
             visits += 1;

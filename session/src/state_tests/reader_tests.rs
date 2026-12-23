@@ -198,7 +198,7 @@ component App:
 }
 
 #[test]
-fn a_test_preference_needs_an_authored_session_and_replays_at_its_checkpoint() {
+fn seeded_test_operations_require_an_authored_session_and_preferences_replay() {
     let (_app, mut state) = clock_fixture(
         "preferences",
         r#"type Media = { prefersReducedMotion: bool }
@@ -220,6 +220,8 @@ component App:
     };
     for op in [
         prefer.clone(),
+        Op::TestPointerMount(1),
+        Op::TestDismissBrowser,
         Op::TestViewport(size, None, false, None, Default::default()),
     ] {
         assert_eq!(wired_verdict(&mut state, op), Verdict::AppRefused);
@@ -285,4 +287,44 @@ fn input_replies_leave_state_writes_in_the_session() {
     assert!(refused.findings[0].message.contains(&cause));
     let result = cli_command(&app, &mut state, "clock", "+3", clock);
     assert_eq!(result.result["now_ms"], 10.);
+}
+
+#[test]
+fn seeded_reopening_before_a_browser_call_releases_its_ticket() {
+    let (_app, mut state) = clock_fixture(
+        "browser-rewind",
+        r#"type BrowserResult = { action: string }
+component App:
+  mutation result as shape BrowserResult
+  action launch:
+    send result = openBrowser("https://example.org")
+  action save:
+    send result = saveItem("Tea")
+  view:
+    column:
+      button "Open" press=launch testId="open"
+      button "Save" press=save testId="save"
+"#,
+    );
+    state.enable_test_work(&Default::default());
+    let before = state.checkpoint();
+    let press = |state: &mut State<CapturedEngine>, target| {
+        let node = state.test_node(target).unwrap();
+        assert_eq!(
+            wired_verdict(state, Op::Input(Event::Press { node })),
+            Verdict::Accepted
+        );
+        state.take_asked().pop().unwrap()
+    };
+    let browser = press(&mut state, "open");
+    assert_eq!(browser.source, "openBrowser");
+    assert!(state.hold_browser(browser.ticket));
+    assert!(!state.waiting_for_calls());
+    state.handle(Op::Reopen(before)).unwrap();
+    let save = press(&mut state, "save");
+    assert_eq!(save.source, "saveItem");
+    assert_eq!(save.ticket, browser.ticket);
+    let waiting = state.waiting_for_calls();
+    let dismissal = wired_verdict(&mut state, Op::TestDismissBrowser);
+    assert_eq!((waiting, dismissal), (true, Verdict::Dropped));
 }

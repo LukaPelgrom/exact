@@ -1,0 +1,7 @@
+data reps: number[] from "./routine.json"
+
+component App:
+  resource total = totalReps(reps) as shape number
+  view:
+    column padding=16:
+      text `Reps today: ${total}`

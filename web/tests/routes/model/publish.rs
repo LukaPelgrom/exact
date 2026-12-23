@@ -29,7 +29,7 @@ fn publish(work: &Path, prepare: &str) {
                 fragment: None,
             });
             publications += 1;
-            let expected_note = matches!(name.as_ref(), "kept-25" | "kept-26");
+            let expected_note = name.starts_with("kept-private-");
             let findings_match = match result.findings.as_slice() {
                 [] => !expected_note,
                 [finding] => expected_note && finding.id == "web.kept-values-disabled",

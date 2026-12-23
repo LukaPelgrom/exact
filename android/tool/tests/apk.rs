@@ -3,7 +3,7 @@
 
 // Share the private build and verification paths with the library.
 include!("../src/tool.rs");
-#[path = "../src/delivery_fixture.rs"]
+#[path = "fixtures/delivery.rs"]
 mod delivery_fixture;
 #[path = "fixtures/modules.rs"]
 mod modules_fixture;

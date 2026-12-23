@@ -2,6 +2,9 @@ type Rect = { x: number, y: number, width: number, height: number }
 type Insets = { top: number, right: number, bottom: number, left: number }
 type ChainEntry = { number: number?, relation: string?, kinds: string[], frame: Rect?, insets: Insets? }
 type Chain = { available: bool, generation: number, entries: ChainEntry[]? }
+type Areas = { auxiliaryTopLeftArea: Rect? }
+type WindowReading = { chrome: Areas? }
+fn origin(box: WindowReading) -> string = match box.chrome { case some(c) => match c.auxiliaryTopLeftArea { case some(r) => `${round(r.x * 2)},${round(r.y * 2)}`, case none => "missing" }, case none => "absent" }
 fn raw(e: ChainEntry) -> number = match e.insets { case some(i) => i.top, case none => -1 }
 fn entriesOf(c: Chain) -> ChainEntry[] = match c.entries { case some(list) => list, case none => [] }
 fn related(c: Chain, kind: string) -> ChainEntry? = entriesOf(c).filter(e => match e.relation { case some(r) => r == kind, case none => false }).at(0)
@@ -13,6 +16,7 @@ routes nav:
       info "/detail/info" detents="large"
 component App:
   resource chain = exactNativeChain("inspector-probe") as shape Chain
+  resource area = exactGeometry("inspector-probe") as shape WindowReading
   state rows = range(80)
   state selection = "Map"
   state horizontal = 0
@@ -63,7 +67,7 @@ component App:
             text selection testId="selection"
             button "Close" press=pop testId="close-panel"
             column id="inspector-probe" width=4 height=8
-            text `${round(firstTop(chain))},${round(relationTop(chain, "window"))}` testId="reported"
+            text `${round(firstTop(chain))},${round(relationTop(chain, "window"))}/${origin(area)}` testId="reported"
             button "Trade" press=trade testId="trade" position="absolute" top=0 right=0
             button "Jump" press=jump testId="jump" position="absolute" top=30 right=0
             button "Shift" press=shift testId="shift" position="absolute" top=60 right=0

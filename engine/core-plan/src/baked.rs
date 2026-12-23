@@ -234,6 +234,15 @@ impl Baked for Values {
 /// The named styles' link a product's style unit holds.
 type Names = Option<exact_core::style_ir::named::NamedStyles>;
 
+pub(crate) const fn row_literals<const SELECT: u32>(
+) -> Option<exact_core::keyed::tree::StyleOf<Value>> {
+    if SELECT & crate::STYLE_MASK != 0 {
+        Some(scalar)
+    } else {
+        None
+    }
+}
+
 pub(crate) fn scalar(p: StylePropId, v: &Value, names: Names) -> Option<StyleValue> {
     let literal = match v {
         Value::Number(n) => Literal::Number(*n),
@@ -295,13 +304,12 @@ pub(crate) fn region_value(
     b: &BindingsRow,
     prop: StylePropId,
     v: &Value,
-    unit: Option<&crate::StyleUnit>,
+    styles: Option<crate::regions::RegionStyles<'_>>,
 ) -> Option<()> {
-    let names = unit.and_then(|unit| unit.named);
-    if scalar(prop, v, names).is_some() {
+    let (unit, read) = styles?;
+    if read(prop, v, unit.named).is_some() {
         return Some(());
     }
-    let unit = unit?;
     match (unit.parse)(p, b, v)? {
         Declaration::Set(value) if unit.missing_environment(prop, value).is_some() => None,
         Declaration::Clear if table_clear(v).is_none() => Some(()),
@@ -375,7 +383,7 @@ pub fn prepare_with<const SELECT: u32>(p: &Plan, links: Links) -> Option<Box<dyn
                 let mut store = |v: &Value| table.store((prop, b.written), v, typed);
                 if let Some(theme) = links.theme {
                     let field = exact_core::scene_delta::Field::Style(prop, b.written);
-                    let themed = (theme.themed)(p, field, raw.clone());
+                    let themed = (theme.themed)(p, &[], field, raw.clone());
                     if themed != raw {
                         store(&themed)?;
                     }

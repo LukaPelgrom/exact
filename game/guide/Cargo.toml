@@ -1,7 +1,8 @@
 [package]
 name = "exact-game-guide"
 version.workspace = true
-edition.workspace = true
+# Rust 2024 lets rustdoc compile the spatial guide examples together.
+edition = "2024"
 license.workspace = true
 
 [lib]

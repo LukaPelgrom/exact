@@ -6,7 +6,7 @@
 //! either engine), and a control laid out as the job's own root.
 use super::{Control, Part, C};
 use crate::document::{viewport, Node, VIEWPORT};
-use crate::engine::{browser_pixels, face_metrics, line_extent, overflow_directions};
+use crate::engine::{axis_extent, browser_pixels, face_metrics, line_extent, overflow_directions};
 use crate::geometry::{Frame, Frames};
 use exact_layout::*;
 use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -297,33 +297,6 @@ fn project(
         return Err(format!("box {node} has {} fragments", seen[node]));
     }
     Ok((frames, intervals))
-}
-
-/// As `engine::axis_extent`.
-fn axis_extent(
-    reversed: bool,
-    size: i32,
-    [start_border, end_border]: [i32; 2],
-    [overflow_start, overflow_end]: [i32; 2],
-    content: Option<(i32, i32)>,
-) -> i32 {
-    if reversed {
-        let start = if overflow_start < 0 {
-            overflow_start
-        } else {
-            content.map_or(start_border, |(low, _)| low.clamp(0, start_border))
-        };
-        size - end_border - start
-    } else {
-        let end = if overflow_end > size {
-            overflow_end
-        } else {
-            content.map_or(size - end_border, |(_, high)| {
-                high.clamp(size - end_border, size)
-            })
-        };
-        end - start_border
-    }
 }
 
 struct Ahem;

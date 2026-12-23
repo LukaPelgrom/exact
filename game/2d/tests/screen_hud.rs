@@ -344,6 +344,7 @@ fn check_lit_hud(multi_post: bool, yaw: f32, fault: Option<RenderFault>, surface
     if let Some(f) = fault {
         r.inject(f);
     }
+    let _ = fault;
     r.advance(&mut sim, &mut [&mut v], 1, &Settings::default());
     let pixels = render_once(&mut device, &mut r, &sim, &v, surface, true);
     // HudRect at (4, 4) size (24, 20) -> center (16, 14) must be bright RED on top of 3D box.

@@ -97,7 +97,7 @@ fn provisional_scope(c: &Component, types: &Types, routes: bool) -> Scope {
     // readers in this scope, where even duplicate declarations have a winner.
     let mut readers = vec![Vec::new(); c.derives.len()];
     for (i, d) in c.derives.iter().enumerate() {
-        crate::component::first_free(&d.expr, &|_| false, &mut |name| {
+        crate::component::first_free(&d.expr, &|_, _| false, &mut |name| {
             if let Some((Ref::Derive(j), _)) = scope.lookup(name) {
                 readers[j as usize].push(i);
             }

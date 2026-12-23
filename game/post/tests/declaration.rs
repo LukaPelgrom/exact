@@ -52,6 +52,18 @@ declaration!(
 declaration!(DepthFlagMissingRead, &[OUTPUT], true);
 declaration!(DepthReadMissingFlag, &[DEPTH_OUTPUT], false);
 declaration!(
+    DepthReadTwice,
+    &[EffectStep {
+        reads: [
+            &["post.scene", "post.depth"],
+            &["post.a", "post.depth"],
+            &["post.b", "post.depth", "post.depth"],
+        ],
+        ..DEPTH_OUTPUT
+    }],
+    true
+);
+declaration!(
     DepthFilteredStep,
     &[EffectStep {
         filtered: true,
@@ -79,6 +91,7 @@ components! {
         ScratchOnly,
         DepthFlagMissingRead,
         DepthReadMissingFlag,
+        DepthReadTwice,
         DepthFilteredStep,
         TooManyReads,
         ValidDepthSteps,
@@ -114,6 +127,11 @@ fn depth_steps_without_depth_read_are_refused_at_registration() {
 #[test]
 fn depth_read_without_depth_flag_is_refused_at_registration() {
     refused::<DepthReadMissingFlag>("DEPTH = true");
+}
+
+#[test]
+fn duplicate_depth_in_one_source_variant_is_refused_at_registration() {
+    refused::<DepthReadTwice>("more than once");
 }
 
 #[test]

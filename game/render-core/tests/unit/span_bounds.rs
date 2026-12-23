@@ -1,6 +1,7 @@
 //! Full batches use chunk endpoints; partial batches still select exact entries.
 use super::*;
 
+#[cfg_attr(not(debug_assertions), allow(clippy::needless_update))]
 fn list(size: u32, seed: bool) -> List {
     let owner = |i| {
         Owner::Entity(exact_game_core::Entity {

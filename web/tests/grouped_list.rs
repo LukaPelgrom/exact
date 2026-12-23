@@ -336,6 +336,42 @@ fn grouped_list_browser_products() {
                 ),
             );
         }
+        // Two routes enable updates limited to the old and new selections.
+        // A repeated header would require scoped IDs and disable that path.
+        emit(
+            format!("retained-{development}"),
+            r#"type Window = { width: number }
+routes nav:
+  home "/"
+  detail "/detail"
+component App:
+  resource viewport = exactViewport() as shape Window
+  state rows = [1]
+  state selected = 1
+  action more:
+    rows = rows.length == 1 ? [1, 2] : []
+  action toggle:
+    selected = selected == 1 ? 2 : 1
+  view:
+    column:
+      text `${viewport.width}` testId="width"
+      button "More" press=more testId="more"
+      button "Toggle" press=toggle testId="toggle"
+      list listStyle="inset-grouped" role=(selected == 1 ? "list" : "group"):
+        section:
+          header:
+            text "Selection"
+          for entry in rows key=entry:
+            row:
+              text (entry == selected ? "Selected" : "Other")
+        for prefix in ["Row"] key=prefix:
+          section:
+            for entry in rows key=entry:
+              row:
+                text `${prefix} ${entry}`
+"#
+            .into(),
+        );
         emit(
             format!("id-loop-{development}"),
             r#"component App:

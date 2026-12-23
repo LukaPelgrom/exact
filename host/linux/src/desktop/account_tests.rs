@@ -134,7 +134,7 @@ fn session(
         let font = text::Font {
             row: 20.,
             round: true,
-            description: "Sans 12".into(),
+            theme: Some(pango::FontDescription::from_string("Sans 12")),
         };
         let (store, size) = open_at_size(&channels.events, || Ok(worker_store))?.unwrap();
         #[cfg(feature = "script")]
@@ -781,7 +781,7 @@ fn seeded_retry_only_opens_the_refused_partition_after_release() {
                 text::Font {
                     row: 20.,
                     round: true,
-                    description: "Sans 12".into(),
+                    theme: Some(pango::FontDescription::from_string("Sans 12")),
                 },
                 channels,
                 (540, 480),

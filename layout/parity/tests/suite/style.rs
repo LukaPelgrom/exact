@@ -200,6 +200,7 @@ fn grid_line(value: &str, names: Option<&GridLineNames>, end: bool) -> Result<Gr
 
 fn grid_alignment(value: &str) -> Result<GridAlignment, Missing> {
     let safe = value.starts_with("safe ");
+    let is_unsafe = value.starts_with("unsafe ");
     let value = value
         .strip_prefix("safe ")
         .or_else(|| value.strip_prefix("unsafe "))
@@ -215,6 +216,8 @@ fn grid_alignment(value: &str) -> Result<GridAlignment, Missing> {
     };
     Ok(if safe {
         GridAlignment::Safe(align)
+    } else if is_unsafe {
+        GridAlignment::Unsafe(align)
     } else {
         GridAlignment::Standard(align)
     })

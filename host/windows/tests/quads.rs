@@ -62,7 +62,14 @@ const BOXES: &str = r##"component App:
 "##;
 
 fn boot(source: &str) -> Host {
-    Host::boot(contract::compile(source).unwrap(), "/", (), (), (64, 64)).unwrap()
+    Host::boot(
+        contract::compile(source).unwrap(),
+        "/",
+        (),
+        Default::default(),
+        (64, 64),
+    )
+    .unwrap()
 }
 
 fn replay(mut frame: Frame, quads: &[Quad]) -> Frame {
@@ -611,7 +618,7 @@ fn seeded_static_scroll_reuses_only_clipped_rows_and_keeps_every_target() {
 }
 
 #[test]
-fn seeded_static_scroll_preserves_overflow_and_falls_back_with_nested_boxes() {
+fn seeded_static_scroll_preserves_overflow_and_falls_back_with_nested_clips() {
     let source = r##"component App
   state seen = false
   action choose
@@ -626,7 +633,23 @@ fn seeded_static_scroll_preserves_overflow_and_falls_back_with_nested_boxes() {
         "text \"a b c d e f g h\"",
         "box width=32\n            text \"nested\"",
     );
-    for (app, eligible) in [(source, true), (&nested, false)] {
+    let clipped = nested.replace("box width=32", r#"box width=32 overflow="hidden""#);
+    let wrapped = source.replace(
+        r#""a b c d e f g h""#,
+        r#""WWWWWWWWWWWW" overflow-wrap="break-word""#,
+    );
+    // Layout measures three lines here. The snapped box is a pixel wider and would fit two.
+    let fractional = wrapped.replace("WWWWWWWWWWWW", "wwwwwwwwww").replace(
+        "width=20 height=10",
+        r#"width=43.4 height=10 margin="0px 0px 0px 0.4px""#,
+    );
+    for (app, eligible) in [
+        (source, true),
+        (&wrapped, true),
+        (&fractional, true),
+        (&nested, true),
+        (&clipped, false),
+    ] {
         let mut host = boot(app);
         let mut batch = Vec::new();
         for input in [

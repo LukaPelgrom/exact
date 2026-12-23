@@ -14,6 +14,7 @@
 //! the web; the replayer draws with the same engine, so what was measured is
 //! what is drawn.
 
+use exact_color::calc::{self, number as num, Kind, Quantity};
 use std::fmt::Write as _;
 use std::str::Chars;
 
@@ -389,7 +390,7 @@ impl<'a> Tokens<'a> {
     }
 }
 
-fn tokens(mut s: &str) -> Option<Tokens<'_>> {
+fn tokens<'a>(mut s: &'a str, values: &mut Vec<(usize, Quantity)>) -> Option<Tokens<'a>> {
     let mut out = Tokens::new();
     while !s.is_empty() {
         let bytes = s.as_bytes();
@@ -422,6 +423,13 @@ fn tokens(mut s: &str) -> Option<Tokens<'_>> {
                         end += 1;
                         break;
                     }
+                    b'(' if quote.is_none() => {
+                        // An oblique angle, weight and size can all inspect the same token.
+                        let (value, len) = font_math(s)?;
+                        values.push((out.as_slice().len(), value));
+                        end = len;
+                        break;
+                    }
                     b' ' | b'\n' | b'\t' | b'/' | b',' | b'"' | b'\'' if quote.is_none() => break,
                     _ => end += 1,
                 }
@@ -431,21 +439,6 @@ fn tokens(mut s: &str) -> Option<Tokens<'_>> {
         s = &s[end..];
     }
     Some(out)
-}
-
-/// Chrome bounds CSS numbers to the float range before applying units.
-pub(crate) fn num(t: &str) -> Option<f64> {
-    if !exact_num::is_css_number(t) {
-        return None;
-    }
-    let (value, _) = exact_num::scan_decimal(t.as_bytes())?;
-    Some(value.clamp(f64::from(f32::MIN), f64::from(f32::MAX)))
-}
-
-fn strip_suffix_ci<'a>(s: &'a str, suffix: &str) -> Option<&'a str> {
-    let split = s.len().checked_sub(suffix.len())?;
-    let (number, unit) = s.split_at_checked(split)?;
-    unit.eq_ignore_ascii_case(suffix).then_some(number)
 }
 
 /// A CSS length in px, with relative units against [`BASE_SIZE`].
@@ -463,6 +456,32 @@ pub fn length_px(t: &str, allow_percent: bool) -> Option<f64> {
     Some(value * scale)
 }
 
+fn literal(t: &str) -> Option<Quantity> {
+    if let Some(n) = t.strip_suffix('%') {
+        return Some((num(n)?, Kind::PERCENT));
+    }
+    if let Some(n) = num(t) {
+        return Some((n, Kind::NUMBER));
+    }
+    if let Some((value, scale)) = exact_color::angle_unit(t) {
+        return Some((num(value)? * scale, Kind::ANGLE));
+    }
+    length_px(t, false).map(|px| (px, Kind::LENGTH))
+}
+
+/// Resolve a percentage against the initial size only when the result
+/// is a percentage or a sum or comparison needs a common length unit.
+fn font_math(text: &str) -> Option<(Quantity, usize)> {
+    match calc::math(text, literal) {
+        Some(((v, Kind::PERCENT), len)) => Some(((v * BASE_SIZE / 100.0, Kind::LENGTH), len)),
+        None if text.contains('%') => calc::math(text, |t| match t.strip_suffix('%') {
+            Some(n) => Some((num(n)? * BASE_SIZE / 100.0, Kind::LENGTH)),
+            None => literal(t),
+        }),
+        result => result,
+    }
+}
+
 pub(crate) enum Unit {
     Px(f64),
     Em(f64),
@@ -478,21 +497,14 @@ pub(crate) fn length_parts(t: &str) -> Option<(&str, f64, Unit)> {
     key.copy_from_slice(unit.as_bytes());
     key.make_ascii_lowercase();
     let scale = match &*key {
-        b"px" => Unit::Px(1.),
-        b"pt" => Unit::Px(4. / 3.),
-        b"pc" => Unit::Px(16.),
-        b"in" => Unit::Px(96.),
-        b"cm" => Unit::Px(96. / 2.54),
-        b"mm" => Unit::Px(96. / 25.4),
-        b"q" => Unit::Px(96. / 101.6),
         b"em" | b"rem" => Unit::Em(1.),
         b"ex" | b"ch" => Unit::Em(0.5),
-        _ => return None,
+        _ => Unit::Px(calc::absolute_scale(key)?),
     };
     Some((unit, value, scale))
 }
 
-fn font_size(t: &str) -> Option<f64> {
+fn font_size(t: &str, computed: Option<Quantity>) -> Option<f64> {
     const KEYWORDS: [(&str, f64); 10] = [
         ("xx-small", 9.0),
         ("x-small", 10.0),
@@ -505,6 +517,9 @@ fn font_size(t: &str) -> Option<f64> {
         ("larger", BASE_SIZE * 1.2),
         ("smaller", BASE_SIZE / 1.2),
     ];
+    if let Some((v, kind)) = computed {
+        return (kind == Kind::LENGTH).then_some(v.max(0.0));
+    }
     // A zero needs no unit.
     if t.as_bytes().last().is_some_and(u8::is_ascii_digit) && num(t) == Some(0.0) {
         return Some(0.0);
@@ -574,32 +589,48 @@ pub fn parse(input: &str) -> Option<Font> {
     } else {
         input
     };
-    let toks_storage = tokens(input)?;
+    let mut values = Vec::new();
+    let toks_storage = tokens(input, &mut values)?;
+    let math = |i| {
+        values
+            .iter()
+            .find_map(|&(at, value)| (at == i).then_some(value))
+    };
     let toks = toks_storage.as_slice();
     let mut font = Font::with_families(Vec::new());
-    let (mut style, mut variant, mut weight, mut stretch) = (false, false, false, false);
+    let (mut variant, mut weight, mut stretch) = (false, false, false);
     let mut i = 0;
-    // Up to four optional properties, in any order, each at most once.
-    while i < toks.len() && i < 4 {
-        let t = toks[i];
+    // An oblique angle belongs to the style, so it takes no extra property slot.
+    for _ in 0..4 {
+        let t = *toks.get(i)?;
         if t.eq_ignore_ascii_case("normal") {
             i += 1;
             continue;
         }
-        if !style && (t.eq_ignore_ascii_case("italic") || t.eq_ignore_ascii_case("oblique")) {
-            style = true;
-            let is_italic = t.eq_ignore_ascii_case("italic");
-            font.style = if is_italic { 1 } else { 2 };
+        if font.style == 0
+            && (t.eq_ignore_ascii_case("italic") || t.eq_ignore_ascii_case("oblique"))
+        {
+            font.style = 1;
             i += 1;
-            // `oblique <angle>`.
-            if !is_italic {
-                if let Some(&next) = toks.get(i) {
-                    if ["deg", "grad", "rad", "turn"]
-                        .iter()
-                        .any(|u| strip_suffix_ci(next, u).and_then(num).is_some())
-                    {
-                        i += 1;
+            if t.eq_ignore_ascii_case("oblique") {
+                let &t = toks.get(i)?;
+                let slant = if let Some((value, scale)) = exact_color::angle_unit(t) {
+                    // Chrome checks the range before converting the unit.
+                    let value = num(value)?;
+                    if !(-90.0..=90.0).contains(&value) {
+                        return None;
                     }
+                    Some(value * scale)
+                } else {
+                    // A computed angle is held to the range instead.
+                    math(i).and_then(|(v, kind)| (kind == Kind::ANGLE).then_some(v))
+                };
+                if let Some(degrees) = slant {
+                    // Chrome stores the default 14deg as italic at quarter-degree precision.
+                    if !(14.0..14.25).contains(&degrees) {
+                        font.style = 2;
+                    }
+                    i += 1;
                 }
             }
             continue;
@@ -615,6 +646,8 @@ pub fn parse(input: &str) -> Option<Font> {
                 Some(700.0)
             } else if t.eq_ignore_ascii_case("lighter") {
                 Some(100.0)
+            } else if let Some((v, Kind::NUMBER)) = math(i) {
+                Some(v.clamp(1.0, 1000.0))
             } else {
                 num(t).filter(|v| (1.0..=1000.0).contains(v))
             };
@@ -636,11 +669,16 @@ pub fn parse(input: &str) -> Option<Font> {
         }
         break;
     }
-    font.size = font_size(*toks.get(i)?)?.min(MAX_SIZE);
+    font.size = font_size(*toks.get(i)?, math(i))?.min(MAX_SIZE);
     i += 1;
     if toks.get(i).copied() == Some("/") {
         let &lh = toks.get(i + 1)?;
-        if !lh.eq_ignore_ascii_case("normal") && num(lh).or_else(|| length_px(lh, true))? < 0.0 {
+        let reads = if let Some((_, kind)) = math(i + 1) {
+            matches!(kind, Kind::NUMBER | Kind::LENGTH)
+        } else {
+            lh.eq_ignore_ascii_case("normal") || num(lh).or_else(|| length_px(lh, true))? >= 0.0
+        };
+        if !reads {
             return None;
         }
         i += 2;
@@ -953,6 +991,8 @@ mod tests {
             Some("12px sans-serif")
         );
         assert_eq!(s("oblique 10deg 12px x").as_deref(), Some("12px x"));
+        assert_eq!(s("oblique 12px x").as_deref(), Some("italic 12px x"));
+        assert_eq!(s("oblique 14deg 12px x").as_deref(), Some("italic 12px x"));
         assert_eq!(
             s("normal normal 400 normal 12px a").as_deref(),
             Some("12px a")

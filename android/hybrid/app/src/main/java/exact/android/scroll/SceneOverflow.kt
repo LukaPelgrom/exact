@@ -60,9 +60,9 @@ internal class SceneOverflowIndex {
         }
     }
 
-    private fun refreshNode(scene: SceneState, c: SceneNode) {
+    internal fun refreshNode(scene: SceneState, c: SceneNode) {
         val pid = c.parentId
-        val p = if (pid != 0) scene.nodes[pid] else null
+        val p = if (pid != 0) scene.nodeById(pid) else null
         val overflows = p != null && !p.isScrollable && !p.clipEnabled && c.width > 0f && c.height > 0f && run {
             val cx0 = c.x + (scene.columnOf(c.id)?.colX ?: 0f)
             val cy0 = c.y
@@ -71,7 +71,8 @@ internal class SceneOverflowIndex {
         val changed = if (overflows) {
             (overflowingNodes ?: HashSet<Int>(4).also { overflowingNodes = it }).add(c.id)
         } else {
-            overflowingNodes?.remove(c.id) == true
+            val ov = overflowingNodes
+            ov != null && ov.isNotEmpty() && ov.remove(c.id)
         }
         if (changed) ancestorsDirty = true
     }
@@ -128,6 +129,10 @@ internal fun sceneOverflowMarkDirtyOnTopology(
 
 internal fun sceneOverflowBeginDelta(scene: SceneState) {
     ensureOverflowIndex(scene).beginDelta()
+}
+
+internal fun sceneOverflowRefreshNode(scene: SceneState, node: SceneNode) {
+    ensureOverflowIndex(scene).refreshNode(scene, node)
 }
 
 internal fun sceneOverflowFinishDelta(

@@ -597,9 +597,17 @@ fn link_menu() -> Probe {
         r#"
 import UIKit
 
+@MainActor
+func linkLiftParameters(_ scene: Snapshot, _ id: UInt32, _ view: UIView) -> UIDragPreviewParameters? {
+  guard scene.hasOffer && id == 8 else { return nil }
+  let parameters = UIDragPreviewParameters()
+  parameters.backgroundColor = .secondarySystemGroupedBackground
+  parameters.visiblePath = UIBezierPath(roundedRect: view.bounds.insetBy(dx: -4, dy: -4), cornerRadius: 16)
+  return parameters
+}
+
 enum SceneTable { case invocation, authored, dialogpart, contextmenu }
-enum SceneKind: UInt32 { case text = 1 }
-enum SceneRole { case menu, none }
+enum SceneRole { case menu, separator, none }
 final class SceneButton: UIButton {}
 enum SceneFlag { static let disabled: UInt32 = 1, authoredInert: UInt32 = 2 }
 enum SceneState { static let displayNone: UInt32 = 1, checked: UInt32 = 2 }
@@ -611,11 +619,13 @@ struct ExactSceneInvocation {
 }
 struct ExactSceneContextMenu { var target: UInt32 }
 struct ExactSceneDialogPart { var owner: UInt32, part: UInt32 = 4, style: UInt32 = 0 }
+enum SceneKind: UInt32 { case button, text }
 struct ExactSceneNode { var node: UInt32, generation: UInt32 = 1, flags: UInt32 = 0, kind: UInt32 = 0 }
 struct ExactSceneEntry { var visit: UInt64 }
 
 final class Snapshot {
   var header = (session: 1, generation: 1, revision: 1)
+  var hasOffer = false
   var submenu: UInt32? = 4
   var binding: UInt32 = 2
   var covered = false
@@ -627,20 +637,28 @@ final class Snapshot {
   var enabled = true
   var checked = false
   func hrefValue(_ id: UInt32) -> String { destination }
-  func role(_ id: UInt32) -> SceneRole { id == 2 || id == 4 ? .menu : .none }
+  var detail: String?
+  func role(_ id: UInt32) -> SceneRole {
+    if id == 11 { return .separator }
+    return id == 2 || id == 4 ? .menu : .none
+  }
   func node(_ id: UInt32) -> ExactSceneNode? {
     let flags: UInt32 = id == 2 && menuInert ? SceneFlag.authoredInert : 0
     return ExactSceneNode(node: id, generation: id == 3 ? generation : 1,
-      flags: id == 3 && !enabled ? SceneFlag.disabled : flags)
+      flags: id == 3 && !enabled ? SceneFlag.disabled : flags, kind: id >= 12 ? 1 : 0)
   }
-  func children(_ id: UInt32) -> [UInt32] { id == 2 ? [3, 4] : [5] }
+  func children(_ id: UInt32) -> [UInt32] {
+    if id == 2 { return [3, 4] }
+    if id == 4 { return detail == nil ? [5] : [11, 5, 11, 11, 6, 11] }
+    return id == 5 && detail != nil ? [12, 13] : []
+  }
+  func text(_ id: UInt32) -> String { id == 12 ? "Lake" : detail ?? "" }
   func parent(_ id: UInt32) -> Int64 {
     if id == 2 { return menuParent }
     if id == 4 { return groupParent }
     return id == 5 ? 4 : 2
   }
   func name(_ id: UInt32) -> String { id == 3 ? "Collections" : "Trip" }
-  func text(_ id: UInt32) -> String { "" }
   func inert(_ id: UInt32) -> Bool { covered }
   func acceptsTarget(_ id: UInt32, generation: UInt32) -> Bool {
     !inert(id) && node(id)?.generation == generation
@@ -799,6 +817,18 @@ final class SessionView: UIView {
     check(button.showsMenuAsPrimaryAction && button.menu?.children.first is UIDeferredMenuElement,
           "the page button has no deferred pull-down")
     func pageChoice() -> UIAction { buttonMenuElements(host, button).first as! UIAction }
+    scene.detail = "Day trip"
+    let sections = buttonMenuElements(host, button).compactMap { $0 as? UIMenu }
+    check(sections.count == 2 && sections.allSatisfy {
+      $0.options.contains(.displayInline) && $0.children.count == 1
+    }, "menu lost a section or kept an empty one")
+    let rich = sections[0].children[0] as! UIAction
+    check(rich.title == "Lake" && rich.subtitle == "Day trip" && rich.accessibilityLabel == "Trip",
+          "rich choice lost its text or accessible name")
+    scene.detail = "Overnight"
+    UIButton(primaryAction: rich).sendActions(for: .primaryActionTriggered)
+    check(host.presses.isEmpty, "a changed subtitle dispatched its old choice")
+    scene.detail = nil
     let original = pageChoice()
     let choiceButton = UIButton(primaryAction: original)
     scene.checked = true
@@ -914,6 +944,14 @@ final class SessionView: UIView {
           && lift?.target.transform == strip.transform, "the menu lift lost the live card position")
     check(lift?.parameters.backgroundColor == .clear && card.superview === strip && strip.clipsToBounds,
           "the menu lift changed the card background or row")
+    scene.hasOffer = true
+    let row = highlight()
+    check(row?.parameters.backgroundColor == .secondarySystemGroupedBackground
+          && row?.parameters.visiblePath?.bounds == card.bounds.insetBy(dx: -4, dy: -4)
+          && row?.target.center == lift?.target.center, "the menu lost the row's drag appearance")
+    scene.hasOffer = false
+    check(highlight()?.parameters.backgroundColor == .clear && highlight()?.parameters.visiblePath == nil,
+          "a withdrawn offer still styled the menu")
     // Move the live row into a child page after configuration. The card fits the
     // row exactly. Its measured 3x lift adds 15 pixels above and below the row.
     let page = UIViewController()
@@ -938,6 +976,22 @@ final class SessionView: UIView {
     check(page.view.bounds.contains(lifted) && strip.clipsToBounds
           && lifted.minY < strip.frame.minY && lifted.maxY > strip.frame.maxY,
           "the lifted card must clear both edges inside its page")
+    // A partially visible card keeps its full center in the page as the sidebar changes.
+    card.frame = CGRect(x: 148, y: 0, width: 196, height: 140)
+    let hidden: CGFloat = 77
+    for sidebar: CGFloat in [320, 0, 320] {
+      let width: CGFloat = sidebar == 0 ? 466 : 631
+      let top: CGFloat = sidebar == 0 ? 382 : 378
+      page.view.frame = CGRect(x: sidebar, y: 0, width: width, height: sidebar == 0 ? 678 : 669)
+      strip.frame = CGRect(x: 0, y: top, width: width, height: card.bounds.height)
+      strip.contentOffset = CGPoint(x: card.frame.minX + hidden, y: 0)
+      let center = CGPoint(x: card.bounds.midX - hidden, y: strip.frame.midY)
+      let partial = highlight()
+      check(partial?.view === card && partial?.target.container === page.view
+            && partial?.target.center == center
+            && partial?.target.transform.isIdentity == true && strip.clipsToBounds,
+            "the partial card lost its full preview anchor")
+    }
     scene.destination = "/city"
     check(highlight() == nil, "a recycled link supplied the new destination for an old highlight")
     scene.destination = "/lake"
@@ -1020,6 +1074,12 @@ final class SessionView: UIView {
             },
             Mutation {
                 file: "ButtonMenu.swift",
+                anchor: "menuItemLabels(live, child) == (title, subtitle)",
+                replacement: "($active || menuItemLabels(live, child) == (title, subtitle))",
+                failure: "a changed subtitle dispatched its old choice",
+            },
+            Mutation {
+                file: "ButtonMenu.swift",
                 anchor: "menuState(live) == state",
                 replacement: "($active || menuState(live) == state)",
                 failure: "the page button delivered an outdated checkmark",
@@ -1050,8 +1110,14 @@ final class SessionView: UIView {
             },
             Mutation {
                 file: "LinkMenu.swift",
-                anchor: "let parameters = UIPreviewParameters()",
-                replacement: "if $active { return UITargetedPreview(view: view) }\n    let parameters = UIPreviewParameters()",
+                anchor: "if let lift = linkLiftParameters(scene, link.id, view)",
+                replacement: "if !$active, let lift = linkLiftParameters(scene, link.id, view)",
+                failure: "the menu lost the row's drag appearance",
+            },
+            Mutation {
+                file: "LinkMenu.swift",
+                anchor: "let parameters: UIPreviewParameters",
+                replacement: "if $active { return UITargetedPreview(view: view) }\n    let parameters: UIPreviewParameters",
                 failure: "the menu lift was clipped to the scrolling row",
             },
             Mutation {
@@ -1059,6 +1125,12 @@ final class SessionView: UIView {
                 anchor: "while !(container.next is UIViewController)",
                 replacement: "while !(container.next is UIViewController) || ($active && (container.next as? UIViewController)?.parent != nil)",
                 failure: "the menu lift escaped the child controller",
+            },
+            Mutation {
+                file: "LinkPreview.swift",
+                anchor: "let middle = CGPoint(x: view.bounds.midX, y: view.bounds.midY)",
+                replacement: "let visible = $active ? view.bounds.intersection(view.convert(container.bounds, from: container)) : view.bounds\n  let middle = CGPoint(x: visible.midX, y: visible.midY)",
+                failure: "the partial card lost its full preview anchor",
             },
             Mutation {
                 file: "LinkMenu.swift",

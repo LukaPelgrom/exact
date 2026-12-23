@@ -16,7 +16,8 @@ use exact_core::keyed::tree::{Node, Placed};
 use exact_core_eval::equivalent;
 pub(super) use exact_core_eval::same as identical;
 use exact_core_regions::template::{
-    Enclosing, Forest, Fresh, Keyed, Occurrence, Occurrences, Rendered, Sole, SoleSite,
+    address as prefix, Enclosing, Forest, Fresh, Keyed, Occurrence, Occurrences, Rendered, Sole,
+    SoleSite,
 };
 
 /// A staged order shares the existing index until it changes a position.
@@ -49,6 +50,8 @@ pub(crate) struct Kept {
 /// The kept occurrences of a keyed region.
 #[derive(Default)]
 pub(crate) struct Rows {
+    #[cfg(exact_positions)]
+    column: Option<Box<positions::Column>>,
     projection: Option<Box<leaves::Projection>>,
     region: u32,
     /// The region's site, which prefixes its frame addresses, and its enclosing context.
@@ -68,8 +71,6 @@ pub(crate) struct Rows {
     positions: bool,
     /// Whether any kept occurrence carries a numbered duplicate identity (`d<n>:...`).
     duplicates: bool,
-    /// Whether the occurrences keep the regions nested in them.
-    nest: bool,
     /// The most bytes the region may charge; a unit test lowers it.
     limit: usize,
     /// Seed: each replacement is checked against the limit while later rows' superseded
@@ -137,11 +138,12 @@ pub(crate) struct Program<'a> {
         &'a BTreeMap<usize, exact_core_data::Question>,
     )>,
     pub page_append: Option<append::Link>,
-    pub theme: Option<crate::ThemeLink>,
+    pub theme: Option<&'a crate::theme::SessionTheme>,
     /// Some body of the plan reads an occurrence's index.
     pub positions: bool,
     /// The publisher of a row's field.
     pub publish: &'a crate::Repeated<'a>,
+    pub literals: Option<exact_core::keyed::tree::StyleOf<Value>>,
     pub hook: Option<&'a dyn WindowHook>,
     pub enclosing: &'a [Enclosing],
 }
@@ -176,16 +178,6 @@ impl<S: Placement> WindowHook for core::cell::RefCell<S> {
     }
 }
 
-/// Whether any body of the plan reads an occurrence's index.
-pub(crate) fn reads_index(p: &Plan) -> bool {
-    crate::code::any_instruction(p, |ins| ins.op == Opcode::LoadIndex)
-}
-
-/// The frame address of an occurrence of the region at `path`, as its render names it.
-fn prefix(path: &str, identity: &str) -> String {
-    exact_core_regions::template::address(path, identity)
-}
-
 /// The occurrence identity and the remaining path below it. Keys may contain delimiters.
 fn owner<'a>(path: &str, address: &'a str) -> Option<(&'a str, &'a str)> {
     let rest = address.strip_prefix(path)?.strip_prefix(':')?;
@@ -208,7 +200,6 @@ pub(crate) struct Fns {
     /// The instances a patch leaves, when they differ from those that stand.
     pub staged: fn(&dyn Any) -> Option<&Instances<Value>>,
     pub reads_any: fn(&dyn Any, &BTreeSet<usize>) -> bool,
-    pub reads_index: fn(&Plan) -> bool,
     /// The nodes a patch rendered, for the unit tests' work checks.
     #[cfg(test)]
     pub rendered: fn(&dyn Any) -> usize,
@@ -248,19 +239,10 @@ pub(crate) const FNS: Fns = Fns {
     whole: |program, p, region, scope, previous, writes, live| {
         let root = Context::default();
         let at = (region, "/0", &root);
-        let (nodes, rows) = program.whole(
-            p,
-            at,
-            true,
-            scope,
-            previous,
-            writes,
-            live,
-            program.positions,
-        )?;
+        let (nodes, rows) = program.whole(p, at, scope, previous, writes, live)?;
         Ok((nodes, Box::new(rows)))
     },
-    placed: |kept, turn, parent| rows_mut(kept).placed(turn, parent, None),
+    placed: |kept, turn, parent| rows_mut(kept).placed(turn, parent),
     turn: |kept, program, p, turn, parent, scope, changed, previous, writes| {
         let patch = rows(kept).turn(program, p, turn, parent, scope, changed, previous, writes)?;
         Ok(patch.map(|mut patch| {
@@ -274,7 +256,6 @@ pub(crate) const FNS: Fns = Fns {
     },
     staged: |patch| patch.downcast_ref::<Patch>()?.staged_instances(),
     reads_any: |kept, changed| rows(kept).reads_any(changed.iter()),
-    reads_index,
     #[cfg(test)]
     rendered: |patch| patch.downcast_ref::<Patch>().map_or(0, |p| p.rendered),
     #[cfg(debug_assertions)]
@@ -287,11 +268,10 @@ struct Nest<'a> {
     previous: &'a Instances<Value>,
     writes: &'a LocalWrites<Value>,
     found: Vec<Nested>,
-    nest: bool,
 }
 impl Sole for Nest<'_> {
     fn keeps(&self, _: &Plan, region: u32, needs_parent: bool) -> bool {
-        self.nest && !needs_parent || self.keeps_window(region)
+        !needs_parent || self.keeps_window(region)
     }
 
     fn keeps_window(&self, region: u32) -> bool {
@@ -352,16 +332,7 @@ impl Sole for Nest<'_> {
             enclosing: &enclosing,
             ..*self.program
         };
-        let result = program.whole(
-            p,
-            at,
-            true,
-            scope,
-            self.previous,
-            self.writes,
-            live,
-            self.program.positions,
-        );
+        let result = program.whole(p, at, scope, self.previous, self.writes, live);
         if let (Some(now), Some(earlier)) = (scope.reads(), earlier) {
             *now = earlier;
         }
@@ -406,7 +377,11 @@ fn reading_with<T>(
 }
 
 impl<'a> Program<'a> {
-    pub(super) fn new(
+    pub(super) fn forest(&self) -> Option<&Forest> {
+        crate::tabs::forest(crate::lists::cells::authored(self.program)).ok()
+    }
+
+    pub(super) fn new<const SELECT: u32>(
         state: &'a State,
         links: crate::KeptLinks,
         program: &'a dyn Any,
@@ -418,8 +393,9 @@ impl<'a> Program<'a> {
             program,
             positions,
             publish,
+            literals: crate::baked::row_literals::<SELECT>(),
             bodies: &state.bodies,
-            theme: state.theme,
+            theme: state.theme.as_ref(),
             member_questions: None,
             page_append: None,
             hook: None,
@@ -446,7 +422,7 @@ impl<'a> Program<'a> {
         if let Some(h) = &mut hook {
             h.replaced(replaced);
         }
-        exact_core::keyed::tree::place_with(
+        exact_core::keyed::tree::place_prepared(
             turn,
             parent,
             edits,
@@ -457,11 +433,11 @@ impl<'a> Program<'a> {
             self.publish,
             hook.as_mut()
                 .map(|h| move |key: &str, id| h.placed(key, id)),
+            self.literals,
         )
     }
 
-    /// One occurrence of `rows`' region; a region that is a node's only content inside
-    /// it is kept when `nest` is set, and returned with it.
+    /// Render one occurrence and keep its nested regions.
     #[allow(clippy::too_many_arguments)]
     fn render(
         &self,
@@ -473,7 +449,6 @@ impl<'a> Program<'a> {
         live: &mut Instances<Value>,
         keyed: &Keyed,
         index: usize,
-        nest: bool,
     ) -> Result<(Rendered, Vec<Nested>), Trap> {
         let row = Occurrence {
             plan: p,
@@ -488,31 +463,24 @@ impl<'a> Program<'a> {
             previous,
             writes,
             found: Vec::new(),
-            nest,
         };
-        let mut sole: exact_core_regions::template::Hook<'_> =
-            (nest || self.hook.is_some()).then_some(&mut hook as _);
-        let mut r = (self.links.occurrence)(self.program, &row, scope, live, &mut sole)?;
-        drop(sole);
+        let mut r = (self.links.occurrence)(self.program, &row, scope, live, &mut Some(&mut hook))?;
         if let Some(theme) = self.theme {
-            (theme.rows)(p, &mut r.nodes);
+            theme.rows(p, &mut r.nodes);
         }
         Ok((r, hook.found))
     }
 
     /// Render every occurrence, as a whole render does, and keep each; the rows' slots
     /// are kept by [`Rows::placed`] once the nodes are reconciled.
-    #[allow(clippy::too_many_arguments)]
-    pub fn whole(
+    fn whole(
         &self,
         p: &Plan,
         at: (u32, &str, &Context<Value>),
-        nest: bool,
         scope: &mut dyn Scope,
         previous: &Instances<Value>,
         writes: &LocalWrites<Value>,
         live: &mut Instances<Value>,
-        positions: bool,
     ) -> Result<(Vec<Node<Value>>, Rows), Trap> {
         let (region, path, context) = at;
         let (items, subject) = reading(scope, |scope| self.occurrences(p, region, scope, &Fresh))?;
@@ -522,8 +490,7 @@ impl<'a> Program<'a> {
             context: context.clone(),
             kept: Vec::with_capacity(items.len),
             subject,
-            positions,
-            nest,
+            positions: self.positions,
             limit: exact_plan::strings::MAX_STRING,
             ..Rows::default()
         };
@@ -534,8 +501,7 @@ impl<'a> Program<'a> {
         let mut inner = readers::Edits::default();
         let mut prev_reads = None;
         for (index, keyed) in items.keyed {
-            let (r, nested) =
-                self.render(p, at, scope, previous, writes, live, &keyed, index, nest)?;
+            let (r, nested) = self.render(p, at, scope, previous, writes, live, &keyed, index)?;
             rows.bytes = charge(rows.bytes, r.bytes)
                 .map_err(|e| e.at(exact_core_eval::ReadSite::Region(rows.region)))?;
             let width = r.nodes.len();
@@ -543,7 +509,9 @@ impl<'a> Program<'a> {
             nodes.extend(r.nodes);
             let identity: Rc<str> = Rc::from(keyed.identity);
             readers.change(&identity, &BTreeSet::new(), &r.reads);
-            inner.change(&identity, &BTreeSet::new(), &nested_cells(&nested));
+            if !nested.is_empty() {
+                inner.change(&identity, &BTreeSet::new(), &nested_cells(&nested));
+            }
             let reads = share_reads(&mut prev_reads, r.reads);
             rows.duplicates |= identity.starts_with('d');
             rows.at.insert(identity.clone(), index);
@@ -651,14 +619,15 @@ impl Rows {
     }
 
     /// Keep each occurrence's row slots after a whole render was reconciled at `parent`.
-    pub fn placed(&mut self, turn: &Turn<'_>, parent: SlotId, widths: Option<usize>) {
+    pub fn placed(&mut self, turn: &Turn<'_>, parent: SlotId) {
         let Some(c) = turn.collection(parent) else {
             return;
         };
         let mut slots = c.iter();
-        let width = widths.or(self.width).unwrap_or(0);
+        let width = self.width.unwrap_or(0);
         for kept in &mut self.kept {
-            kept.slots = slots.by_ref().take(width).collect();
+            kept.slots.clear();
+            kept.slots.extend(slots.by_ref().take(width));
             nested_placed(turn, parent, &kept.slots, &mut kept.nested);
         }
     }
@@ -704,19 +673,50 @@ impl Rows {
         let Some(width) = self.width else {
             return Ok(None);
         };
-        let all_readers_dirty = !self.kept.is_empty()
+        let subject_changed = !self.subject.is_disjoint(changed);
+        let selected = (!self.duplicates && !subject_changed && self.projection.is_none())
+            .then(|| program.forest()?.selected_keys(p, self.region, scope))
+            .flatten();
+        let all_readers_dirty = selected.is_none()
+            && !self.kept.is_empty()
             && changed
                 .iter()
                 .any(|&cell| self.readers.count(cell) == self.kept.len());
+        let mut patch = Patch {
+            bytes: self.bytes,
+            ..Patch::default()
+        };
+        let subject_changed = changed.iter().any(|c| self.subject.contains(c));
+        #[cfg(exact_positions)]
+        if let Some(column) = &self.column {
+            let stationary = !subject_changed && writes.is_empty() && program.hook.is_none();
+            let next = (stationary && all_readers_dirty)
+                .then(|| column.refresh(self, program, p, scope))
+                .flatten();
+            return Ok(next.map(|values| {
+                turn.stage_positions(&column.base, values);
+                patch
+            }));
+        }
         let mut dirty = BTreeSet::new();
         // Occurrences whose nested regions a change reaches, with the writes under them.
         let mut inner: BTreeMap<&str, LocalWrites<Value>> = BTreeMap::new();
-        for &cell in changed {
-            if !all_readers_dirty {
-                dirty.extend(self.readers.ids(cell));
+        if let Some(keys) = selected {
+            for row in keys.iter().filter_map(|key| self.get(key)) {
+                if !row.reads.is_disjoint(changed) {
+                    dirty.insert(&*row.identity);
+                } else if !row.nested.is_empty() {
+                    inner.entry(&row.identity).or_default();
+                }
             }
-            for id in self.inner.ids(cell) {
-                inner.entry(id).or_default();
+        } else {
+            for &cell in changed {
+                if !all_readers_dirty {
+                    dirty.extend(self.readers.ids(cell));
+                }
+                for id in self.inner.ids(cell) {
+                    inner.entry(id).or_default();
+                }
             }
         }
         for (address, write) in writes {
@@ -738,10 +738,6 @@ impl Rows {
                 dirty.insert(id);
             }
         }
-        let mut patch = Patch {
-            bytes: self.bytes,
-            ..Patch::default()
-        };
         // Which occurrences render again, move or go is decided before any nested region
         // turns, so that a nested region of an occurrence rebuilt or removed is not placed.
         let mut render: Vec<(Keyed, usize)> = Vec::new();
@@ -755,7 +751,6 @@ impl Rows {
             }
         };
         let (mut first, mut order_edits) = (Vec::new(), Vec::new());
-        let subject_changed = changed.iter().any(|c| self.subject.contains(c));
         let items = program.member_questions.and_then(|(data, questions)| {
             if subject_changed {
                 data.indexed_changes(p, self.region, questions)
@@ -791,6 +786,13 @@ impl Rows {
                                 self.publish_styles(updates, turn, previous, program, &mut patch)?;
                             }
                             return Ok(Some(patch));
+                        }
+                    }
+                    if whole && previous.len() == 0 && program.enclosing.is_empty() {
+                        if let Some(labels) =
+                            self.labels(program, forest, p, turn, parent, scope, previous)?
+                        {
+                            return Ok(Some(labels));
                         }
                     }
                     if let Some(updates) = self.retained_host_styles(
@@ -1009,7 +1011,6 @@ impl Rows {
                 &mut patch.live,
                 &keyed,
                 index,
-                self.nest,
             )?;
             #[cfg(test)]
             {
@@ -1224,7 +1225,7 @@ fn nested_placed(turn: &Turn<'_>, parent: SlotId, slots: &[SlotId], nested: &mut
     for n in nested {
         n.parent = find(turn, parent, slots, &n.node);
         if let Some(at) = n.parent {
-            n.rows.placed(turn, at, None);
+            n.rows.placed(turn, at);
         }
     }
 }
@@ -1285,6 +1286,8 @@ fn subtree(turn: &Turn<'_>, id: SlotId, out: &mut Vec<SlotId>) {
 
 mod install;
 mod leaves;
+#[cfg(exact_positions)]
+mod positions;
 mod remade;
 mod runs;
 #[cfg(test)]

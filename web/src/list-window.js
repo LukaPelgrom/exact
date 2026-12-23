@@ -29,7 +29,7 @@ function windowRows(node,row){
       }
       queue();
     };
-    state={rail,node,port,pitch,slots:new Map(),keys:new Map(),first:0,end:0,offset:0,lead:1,queue,/*control.item-selection*//*control.recycle-selection*//*control.padding-selection*/
+    state={rail,node,port,pitch,slots:new Map(),keys:new Map(),first:0,end:0,offset:0,lead:1,queue,/*control.item-selection*//*control.image-selection*//*control.recycle-selection*//*control.padding-selection*/
       /*control.make-extent*//*control.scroll-record*//*control.edge-margin*/
       close(){/*control.keep-leading*//*control.close-scopes*/abort.abort();observer.disconnect();cancelAnimationFrame(state.frame);/*control.fragment-close*/}
     };
@@ -166,7 +166,7 @@ function windowBand(node,state/*control.fragment-argument*//*control.placement-a
   }
   state.first=first;
   state.end=end;
-  /*control.save-pins*/
+  /*control.fetch-images*//*control.save-pins*/
   if(/*control.fragment-write*/offset!==actual)/*control.scroll-owner*/
 }
 function windowDropTree(node){/*control.disconnect-intersection*//*control.drop-node-scope*/

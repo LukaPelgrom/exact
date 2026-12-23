@@ -548,6 +548,7 @@ impl<'a> Lowerer<'a> {
                     .map_err(|mut errs| errs.remove(0))?;
             }
             let outer_arm_owners = std::mem::take(&mut self.sharing.svg_arm_owners);
+            let view = self.scene_view(&view);
             self.nodes(&view, None, Some(def.arm), &scope, 0, None)?;
             self.sharing.svg_arm_owners = outer_arm_owners;
             self.swap_mappings(&mut tables);

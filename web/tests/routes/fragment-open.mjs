@@ -5,6 +5,7 @@ import {join} from 'node:path';
 import {chromium, suiteBrowser} from '../../../tools/browser/launch.mjs';
 import {documentFor} from '../routes-publication.mjs';
 import {once} from '../support/differential.mjs';
+import {inlineDevelopment, routeScripts} from '../support/route-scripts.mjs';
 
 function source(variant) {
   const control = variant.endsWith('-control');
@@ -143,7 +144,7 @@ function publish(root, variant, profile) {
   });
   assert.equal(result.exitCode, 0, result.stdout.toString() + result.stderr.toString());
   if (/^pane-(retained|split)/.test(variant) && !variant.endsWith('-control')) {
-    const html = readFileSync(join(dir, 'index.html'), 'utf8');
+    const html = inlineDevelopment(dir, readFileSync(join(dir, 'index.html'), 'utf8'));
     assert.match(html, /function routeScrollConfirm\(/, 'the fixture selects retained-scroll');
     assert.equal(html.includes('function routeScrollFinishList('), variant.startsWith('pane-split'),
       'only the declared split selects split-top');
@@ -153,20 +154,21 @@ function publish(root, variant, profile) {
 
 function documentHost(dir, seed, cache) {
   const rows = JSON.parse(readFileSync(join(dir, 'routes.json'), 'utf8'));
-  const home = readFileSync(join(dir, 'index.html'), 'utf8');
-  const side = seed?.side && seed.side(readFileSync(join(dir, documentFor(rows, '/side').document), 'utf8'));
-  const missing = seed?.missing && seed.missing(readFileSync(join(dir, documentFor(rows, '/missing').document), 'utf8'));
-  const patchedHome = seed?.home && seed.home(home);
-  const seeded = typeof seed === 'function' && seed(home);
+  const scripts = routeScripts();
+  const edit = (file, change) => scripts.edit(dir, readFileSync(join(dir, file), 'utf8'), change);
+  const home = edit('index.html', typeof seed === 'function' ? seed : seed?.home);
+  const side = seed?.side && edit(documentFor(rows, '/side').document, seed.side);
+  const missing = seed?.missing && edit(documentFor(rows, '/missing').document, seed.missing);
   let blocked = false;
   const server = Bun.serve({hostname:'127.0.0.1', port:0, fetch(request) {
     const url = new URL(request.url);
+    if (url.pathname.startsWith('/regions/')) return scripts.region(dir, url.pathname);
     const headers = {'content-type':'text/html', 'cache-control':cache ? 'max-age=60' : 'no-store'};
     if (blocked) headers['content-security-policy'] = "script-src 'none'";
     if (url.pathname === '/outside') return new Response('<p>Outside</p>', {headers});
     const row = documentFor(rows, url.pathname + url.search);
     if (row.redirect) return Response.redirect(new URL(row.redirect, url), row.status);
-    const html = row.document === 'index.html' ? seeded || patchedHome || home : side && url.pathname === '/side'
+    const html = row.document === 'index.html' ? home : side && url.pathname === '/side'
       ? side : missing && url.pathname === '/missing' ? missing : readFileSync(join(dir, row.document), 'utf8');
     return new Response(html, {headers, status:row.status ?? 200});
   }});
@@ -580,8 +582,7 @@ async function paneOpenWork({context, page, open}, panes) {
   });
 }
 
-const resetUnrecordedPane = html => once(html, '&&place)routeScrollRestore(!published&&!foreign)',
-  ')routeScrollRestore(!published&&!foreign)');
+const resetUnrecordedPane = html => once(html, 'place=published||current()!==fresh', 'place=true');
 
 async function cacheReturn({page, open}) {
   const initial = await open('/#x');

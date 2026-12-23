@@ -71,12 +71,8 @@ impl Boot {
                 platform: Box::new(Plain(measure)),
                 column: StyleColumn::Web,
             };
-            let mut engine = CoreEngine::<false, EDITS, ROUTES, SELECT>::product(
-                app.plan().clone(),
-                id,
-                host,
-                links,
-            )?;
+            let mut engine =
+                CoreEngine::<false, EDITS, ROUTES, SELECT>::product(&app.plan, id, host, links)?;
             engine.open("/").map_err(|why| why.to_string())?;
             Ok(Box::new(engine) as Box<dyn Erased>)
         };

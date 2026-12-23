@@ -282,15 +282,14 @@ extension SessionView {
         if queue.outstanding == 0 { state.pending[id] = nil }
         guard accepted else { return }
         if canSettle {
-          pending.start.value = value
+          let live = field.textInputText
+          let baseline = live == value ? live : value
+          pending.start.value = baseline
           if ownsDraft, let draft {
-            let capture =
-              draft.capture.isSecure
-              ? draft.capture : self.changeDrafts[id]?.capture ?? draft.capture
-            self.changeDrafts[id] =
-              pending.ended
-              ? nil
-              : FieldChangeDraft(original: value, owner: draft.owner, capture: capture)
+            var capture = draft.capture
+            if !capture.isSecure { capture = self.changeDrafts[id]?.capture ?? capture }
+            let next = FieldChangeDraft(original: baseline, owner: draft.owner, capture: capture)
+            self.changeDrafts[id] = pending.ended ? nil : next
           }
         }
         if let generation = pending.returnGeneration, let current = self.snapshot,

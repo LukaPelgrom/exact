@@ -105,7 +105,7 @@ impl CoreLayoutDriver {
     fn grouped_length(
         &mut self,
         value: StyleValue,
-        mounted: impl FnOnce([i32; 2]) -> i32,
+        mounted: impl FnOnce([i32; 3]) -> i32,
     ) -> Result<LengthValue, CoreFault> {
         let (fallback, inset) = match value {
             StyleValue::ControllerMargin(x) => (x, 0),
@@ -151,13 +151,13 @@ impl CoreLayoutDriver {
         style: &ComputedStyle,
     ) -> Result<BoxStyle, CoreFault> {
         let uniform_border = style.border.length(0)?.unwrap_or(0).max(0);
-        let painted = style.painted_border();
-        let border = if uniform_border == 0 && painted == [0.0; 4] {
+        let sides = style.layout_border();
+        let border = if uniform_border == 0 && sides == [0.0; 4] {
             LayoutSides::default()
         } else {
             let border_side = |i: usize| -> Result<LayoutUnit, CoreFault> {
                 let sum = uniform_border
-                    .checked_add(exact_core::layout_seam::point_units(painted[i])?)
+                    .checked_add(exact_core::layout_seam::point_units(sides[i])?)
                     .ok_or(CoreFault::IntegerOverflow)?;
                 Ok(LayoutUnit::from_raw(sum))
             };
@@ -193,8 +193,7 @@ impl CoreLayoutDriver {
         };
         let (ar_auto, ar_pair) = style.aspect_ratio();
         let mut aspect_ratio = ar_pair.and_then(|[w, h]| {
-            let r = w / h;
-            (w > 0. && h > 0. && r.is_finite() && r > 0.).then(|| AspectRatio::new(w, h))
+            exact_core::style_ir::valid_aspect_ratio([w, h]).then(|| AspectRatio::new(w, h))
         });
         let aspect_ratio_content_box = ar_auto && aspect_ratio.is_some();
         let leaf_sizing = match kind {
@@ -212,6 +211,13 @@ impl CoreLayoutDriver {
             },
             _ => LeafSizing::Intrinsic,
         };
+        if (LeafSizing::Replaced {
+            ratio_from_host: true,
+        }) == leaf_sizing
+        {
+            // The leaf answers with the natural ratio, or else with this one.
+            aspect_ratio = None;
+        }
         // A block or grid parent also reads preferred sizes. Only the basis
         // belongs to the flex item and requires a flex parent.
         let mut preferred = |value| match value {
@@ -267,6 +273,13 @@ impl CoreLayoutDriver {
                 Align::Start => AlignItems::Start,
                 Align::Center => AlignItems::Center,
                 Align::End => AlignItems::End,
+                // The initial value is `normal`, which a grid does not stretch
+                // images or boxes with a ratio for (CSS Grid 2 §6.2).
+                Align::Stretch
+                    if display == Display::Grid && !style.written(StylePropId::ALIGN) =>
+                {
+                    AlignItems::Normal
+                }
                 Align::Stretch => AlignItems::Stretch,
                 Align::FlexStart => AlignItems::FlexStart,
                 Align::FlexEnd => AlignItems::FlexEnd,
@@ -283,8 +296,7 @@ impl CoreLayoutDriver {
         };
         if style.margin != [StyleValue::Length(0); 4] {
             out.margin = [
-                // A headerless first section starts at the controller’s list origin.
-                self.grouped_length(style.margin[0], |_| 0)?,
+                self.grouped_length(style.margin[0], |m| m[2])?,
                 self.grouped_length(style.margin[1], |m| m[1])?,
                 self.box_length(style.margin[2], true, LengthValue::Px(0.))?,
                 self.grouped_length(style.margin[3], |m| m[0])?,
@@ -371,7 +383,7 @@ impl CoreLayoutDriver {
         if kind == LayoutKind::TableCell {
             crate::table::apply_cell_padding(style, self.terminal_tables, &mut out);
         }
-        if out.is_scroll_container() && self.math.is_some() {
+        if self.math.is_some() && (out.is_scroll_container() || kind == LayoutKind::TextArea) {
             if let Some((slot, _)) = self.math_slot {
                 self.record_padding(slot, limits);
             }
@@ -395,7 +407,7 @@ const OVERFLOW: [Overflow; 5] = [
     Overflow::Clip,
 ];
 
-const POSITION: [Position; 4] = [
+pub(crate) const POSITION: [Position; 4] = [
     Position::Static,
     Position::Relative,
     Position::Absolute,

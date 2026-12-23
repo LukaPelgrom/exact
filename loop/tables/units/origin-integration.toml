@@ -4,4 +4,6 @@ gate = false
 
 package = "exact-engine-origin"
 
+paths = ["engine/api/src/forward.rs", "engine/api/src/wrap.rs", "engine/core/src/forward.rs"]
+
 reason = "Origin collection and engine integration run hourly. The separate device graph check blocks."

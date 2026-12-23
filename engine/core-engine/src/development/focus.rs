@@ -1,18 +1,7 @@
 //! Keyboard focus in an authored test (LLP 1172.025.000).
 use super::*;
-use exact_core::{scene_delta::TextNode, SlotId};
-use exact_core_plan::paint::Reader;
 use exact_scene::flag::{DISABLED, FOCUSABLE};
 use exact_schema::PropId;
-
-pub(super) type Mount = (SlotId, u32);
-
-fn mount(row: &TextNode, style: &Reader<'_>) -> Mount {
-    let generation = style
-        .list_generation(row.id)
-        .unwrap_or(row.mount_generation);
-    (row.id, generation)
-}
 
 #[derive(Clone, Default)]
 pub(super) struct Autofocus {

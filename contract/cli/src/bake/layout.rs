@@ -86,6 +86,7 @@ impl MeasureLeaf for TextLeaf {
             contributions,
             ratio: None,
             baseline,
+            widest_line: LayoutUnit::ZERO,
         })
     }
 }
@@ -116,6 +117,7 @@ impl MeasureLeaf for FixedLeaf {
             ratio: (self.has_ratio && self.width > 0.0 && self.height > 0.0)
                 .then(|| f64::from(self.width) / f64::from(self.height)),
             baseline: Some(h),
+            widest_line: LayoutUnit::ZERO,
         })
     }
 }

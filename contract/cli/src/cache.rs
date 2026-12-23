@@ -28,6 +28,7 @@ pub(crate) struct LoweredKey {
     pub(crate) capture: contract_lower::CaptureSites,
     pub(crate) profile: contract_lower::Profile,
     pub(crate) tier: contract_lower::ComponentTier,
+    pub(crate) android_target: bool,
     pub(crate) declared_views: std::collections::BTreeMap<String, contract_lower::DeclaredView>,
 }
 
@@ -287,4 +288,44 @@ fn evict_lru<K: Eq + std::hash::Hash + Clone, V>(
         .min_by_key(|(_, entry)| entry.last_used)
         .map(|(k, _)| k.clone())?;
     map.remove_entry(&oldest)
+}
+
+#[test]
+fn route_detents_reuse_only_the_selected_target() {
+    let path = Path::new("app.contract");
+    let mut session = crate::CompileSession::new();
+    session.set_contract_overlay(
+        path,
+        r#"routes nav:
+  home "/"
+  sheet "/sheet" modal detents="389,large" android.detents="50%,large"
+component App:
+  view:
+    text top(nav).name
+"#,
+    );
+    // Hold capture mode and the collection port fixed so only the target changes.
+    let android = Some("android");
+    for (target, stops, hits) in [
+        (android, "50%,large", 0),
+        (android, "50%,large", 1),
+        (None, "389,large", 1),
+        (None, "389,large", 2),
+        (android, "50%,large", 2),
+    ] {
+        let compiled = session.with_cx(|cx| {
+            crate::collection::compile_in(
+                cx,
+                path,
+                contract_lower::CaptureSites::Admission,
+                false,
+                target,
+            )
+        });
+        let crate::PortCompiled::Ordinary(plan, _) = compiled.unwrap() else {
+            panic!("expected an ordinary plan");
+        };
+        assert_eq!(plan.str(plan.routes[1].detents), stops);
+        assert_eq!(session.cache_stats().plan_hits, hits);
+    }
 }

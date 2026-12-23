@@ -28,11 +28,35 @@ mod action_bodies;
 #[path = "behavior/duo_lab.rs"]
 mod duo_lab;
 
+#[path = "behavior/route_detents.rs"]
+mod route_detents;
+
 #[test]
 fn watch_buttons_can_disable_reset_at_zero() {
     let source = include_str!("../../../host/trials/watchos/Counter.contract");
     let counter = contract_syntax::parse(source).unwrap();
     contract::watch::check(&counter).unwrap();
+}
+
+#[test]
+fn only_the_phone_calls_the_workouts_typescript_source() {
+    let app = std::path::Path::new("../../host/trials/watchos/workout");
+    let phone = contract::compile_path(&app.join("app.contract")).unwrap();
+    assert_eq!(exact_core_plan::app_sources(&phone), ["totalReps"]);
+
+    let (manifest, entries) =
+        contract::snapshot::compile_entries_for_build(app, "watch", None).unwrap();
+    let entries = entries.unwrap();
+    let watch = &entries["watch"].plan;
+    assert_eq!(watch.app_id, phone.app_id);
+    assert!(!exact_core_plan::has_app_sources(watch));
+
+    let mut entry = manifest.watch().unwrap().unwrap();
+    entry.source = "app.contract".into();
+    entry.component = "App".into();
+    let errors = contract::compile_watch(app, &entry).unwrap_err();
+    assert_eq!(errors[0].id, "contract-typescript-unsupported");
+    assert!(errors[0].message.contains("totalReps"));
 }
 
 #[test]
@@ -150,6 +174,61 @@ fn the_scene_runner_needs_a_presenter_for_computed_outlines() {
 }
 
 #[test]
+fn apple_shares_refuse_literal_paths_at_the_file_entry() {
+    let path = std::path::Path::new("app.contract");
+    let source = r##"component App:
+  state file = "app:/data/notes.txt"
+  action send:
+    share(text="Notes", files=["app:/data/notes.txt"])
+    share(files=["#card", file, "app:/cache/export.txt"])
+    share(files=[`app:/data/notes.txt`])
+  view:
+    button "Share" id="card" press=send
+"##;
+    let (plan, map) = contract::compile_path_source_mapped(path, source).unwrap();
+    let mut session = contract::CompileSession::new();
+    session.set_contract_overlay(path, source);
+    for host in ["ios", "macos"] {
+        let errors = session
+            .check_target(path, Some(host), &mut Default::default())
+            .err()
+            .expect("a share with a literal file path cannot run");
+        let build = contract::check_plan_target(&plan, host, Some(&map), path).unwrap_err();
+        assert_eq!(errors, build);
+        assert_eq!(errors.len(), 3);
+        for (error, line) in errors.iter().zip(4..=6) {
+            assert_eq!(error.span.line, line);
+            let text = source.lines().nth(line as usize - 1).unwrap();
+            let start = error.span.col as usize - 1;
+            let entry = &text[start..error.span.end_col as usize - 1];
+            assert!(
+                entry.starts_with("\"app:/") || entry.starts_with("`app:/"),
+                "{entry}"
+            );
+            for word in [
+                host,
+                "cannot share files yet",
+                "canShareFiles",
+                "text",
+                "picture",
+            ] {
+                assert!(error.message.contains(word), "{error}");
+            }
+        }
+    }
+    let fixed = source
+        .replace(r#", files=["app:/data/notes.txt"]"#, "")
+        .replace(r#", "app:/cache/export.txt""#, "")
+        .replace("`app:/data/notes.txt`", "`${file}`");
+    session.set_contract_overlay(path, fixed);
+    for host in ["ios", "macos"] {
+        session
+            .check_target(path, Some(host), &mut Default::default())
+            .unwrap();
+    }
+}
+
+#[test]
 fn backdrop_requires_a_dialog_and_a_host_that_paints_it() {
     let path = std::path::Path::new("app.contract");
     let source = r#"style Editor:
@@ -240,4 +319,49 @@ component Panel(shown: bool)
         .expect("UIKit cannot paint a dialog backdrop");
     assert_eq!(errors[0].span.line, 10);
     assert!(errors[0].message.contains("::backdrop"));
+}
+
+#[test]
+fn labelled_controls_follow_their_row_titles() {
+    use exact_engine_api::{Engine, Event, Verdict, Viewport};
+    use exact_scene::{Acknowledgement, Snapshot};
+
+    let source = include_str!("../../../semantics/corpus/views/labelled-controls.contract");
+    let plan = contract::compile(source).unwrap();
+    let viewport = Viewport {
+        width: 390.,
+        height: 844.,
+        font: 16.,
+    };
+    let mut engine = exact_runner::from_plan_viewport(plan, 1, viewport).unwrap();
+    engine.open("/").unwrap();
+    let mut scene = Snapshot::default();
+    let first = engine.take_revision().unwrap().unwrap();
+    scene.apply(&first).unwrap();
+    let tree = engine.style_snapshot().unwrap();
+    let node = |id: &str| tree.find_by_test_id(id).unwrap();
+    let check = |scene: &Snapshot, switch: &str, field: &str| {
+        for (id, expected) in [
+            ("switch", switch),
+            ("menu", "Units"),
+            ("edit", "Notifications"),
+            ("field", field),
+            ("slider", "Volume"),
+        ] {
+            assert_eq!(scene.name(node(id)).as_deref(), Some(expected), "{id}");
+        }
+    };
+    check(&scene, "Reminders", "Name Profile");
+
+    let h = first.header;
+    assert_eq!(
+        engine.acknowledge(Acknowledgement::new(h.session, h.revision, h.generation)),
+        Verdict::Accepted
+    );
+    let edit = Event::Press { node: node("edit") };
+    assert_eq!(engine.post(edit), Verdict::Queued);
+    assert_eq!(engine.run(), Verdict::Accepted);
+    let update = engine.take_revision().unwrap().unwrap();
+    scene.apply(&update).unwrap();
+    check(&scene, "Daily reminders", "Name");
 }

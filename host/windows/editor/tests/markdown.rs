@@ -8,6 +8,36 @@ const FIELD: Field = Field {
     node: 3,
 };
 
+#[cfg(windows)]
+#[test]
+fn seeded_link_target_and_undo_use_the_selected_utf16_range() -> windows_core::Result<()> {
+    use exact_windows_editor::{tsf::Store, Format};
+    use windows::Win32::Foundation::HWND;
+    let before = "🌳\n\nTea 🍵 now";
+    let doc = Document::new(FIELD, 1, before).unwrap().with_markdown();
+    let store = Store::multiline(HWND::default(), doc);
+    store.enable_history();
+    store.select_span(4..10)?;
+    assert!(store.format(Format::Link)?);
+    assert_eq!(store.value()?, "🌳\n\n[Tea 🍵]() now");
+    assert_eq!(store.selection(), 13..13);
+    assert_eq!(store.take_edits().len(), 1);
+    assert!(store.undo()?);
+    assert_eq!(store.value()?, before);
+    assert_eq!(store.selection(), 4..10);
+    assert!(store.redo()?);
+    store.insert("menu.md")?;
+    let linked = "🌳\n\n[Tea 🍵](menu.md) now";
+    assert_eq!(store.value()?, linked);
+    store.select_span(6..6)?;
+    assert!(store.format(Format::Link)?);
+    assert_eq!(store.value()?, before);
+    assert_eq!(store.selection(), 5..5);
+    assert!(store.undo()?);
+    assert_eq!(store.value()?, linked);
+    Ok(())
+}
+
 #[test]
 fn seeded_heading_navigation_wraps_at_the_active_line_and_tracks_edits() {
     let source = format!(
@@ -40,7 +70,63 @@ fn seeded_heading_navigation_wraps_at_the_active_line_and_tracks_edits() {
 }
 
 #[test]
-fn seeded_enter_continues_only_the_current_complete_item() {
+fn seeded_heading_crosses_rope_leaves_without_counting_the_title() {
+    let gap = "\t ".repeat(3000);
+    let title = "朝🦊".repeat(4000);
+    let source = format!("#\r\n   ######{gap}{title}\r\nend");
+    let doc = Document::new(FIELD, 1, &source).unwrap().with_markdown();
+    let layout = doc.markdown().unwrap();
+    let at = 3 + 9 + gap.len();
+    assert_eq!(layout.heading_from(0, false), Some(at));
+    assert_eq!(layout.heading_from(doc.units(), true), Some(at));
+    assert_eq!(layout.heading_from(at, true), Some(1));
+}
+
+#[test]
+fn seeded_outline_tracks_sections_across_pages_and_edits() {
+    let mut source = String::from(
+        "Intro 🦊\r\n# 北\r\n### Map\n~~~\n# Code\n~~~\n\nA | B\n--- | ---\n# Row | C\n\n",
+    );
+    source.push_str(&"## Stop\n".repeat(1600));
+    source.push_str("   # 南\n### Map\r\n####\t");
+    let mut doc = Document::new(FIELD, 1, &source).unwrap().with_markdown();
+    let layout = doc.markdown().unwrap();
+    let old = layout.outline(|| false).unwrap();
+    let at = source[..source.rfind("Map").unwrap()]
+        .encode_utf16()
+        .count();
+    assert_eq!(old.len(), 1605);
+    assert_eq!(old.current(0), None);
+    assert_eq!(old.current(at - 4), Some(1603));
+    assert_eq!(old.current(doc.units()), Some(1604));
+    let map = old.heading(1603).unwrap();
+    assert_eq!(map.title().collect::<String>(), "Map");
+    assert_eq!((map.line, map.level, map.caret), (1613, 3, at));
+    assert_eq!(old.heading(1).unwrap().parent, Some(0));
+    assert_eq!(map.parent, Some(1602));
+    let parent = old.heading(1602).unwrap();
+    assert_eq!(parent.title().collect::<String>(), "南");
+    assert_eq!(parent.parent, None);
+    assert_eq!(old.heading(1604).unwrap().title().next(), None);
+    assert!(old.heading(old.len()).is_none());
+    assert_eq!(layout.heading_from(at, true), Some(parent.caret));
+    assert_eq!(layout.heading_from(parent.caret, false), Some(at));
+    doc.replace(at - 4..at, "").unwrap();
+    let changed = doc.markdown().unwrap().outline(|| false).unwrap();
+    assert_eq!(changed.len(), old.len() - 1);
+    assert_eq!(changed.heading(1603).unwrap().parent, Some(1602));
+    assert_eq!(old.heading(1604).unwrap().parent, Some(1603));
+    let mut polls = 0;
+    assert!(layout
+        .outline(|| {
+            polls += 1;
+            polls == 2
+        })
+        .is_none());
+}
+
+#[test]
+fn seeded_enter_splits_or_continues_only_the_current_item() {
     let at_end = |text: &str| {
         let mut doc = Document::new(FIELD, 1, text).unwrap().with_markdown();
         doc.select(doc.units()..doc.units()).unwrap();
@@ -61,7 +147,29 @@ fn seeded_enter_continues_only_the_current_complete_item() {
     ordered.select(6..6).unwrap();
     assert_eq!(ordered.list_break(), Some((6..6, "\n10. ".into())));
     ordered.select(5..5).unwrap();
-    assert_eq!(ordered.list_break(), None);
+    assert_eq!(ordered.list_break(), Some((5..5, "\n10. ".into())));
+    for (line, at, insert) in [
+        ("- [X] 茶🦊cake\r\n- next", 9, "\n- [ ] "),
+        ("  * **bold**", 8, "**\n  * **"),
+        ("- [fox](kit)", 4, "](kit)\n- ["),
+    ] {
+        let mut item = at_end(line);
+        item.select(at..at).unwrap();
+        assert_eq!(item.list_break(), Some((at..at, insert.into())), "{line}");
+    }
+    let mut spaced = at_end("- **one two**");
+    spaced.select(8..8).unwrap();
+    assert_eq!(spaced.list_break(), Some((7..8, "** \n- **".into())));
+    for (line, at) in [
+        ("- [x] todo", 4),
+        ("-    ", 3),
+        ("1. item", 1),
+        ("- a\r\n", 4),
+    ] {
+        let mut item = at_end(line);
+        item.select(at..at).unwrap();
+        assert_eq!(item.list_break(), None, "{line}");
+    }
     let mut task = at_end("- [ ] tea");
     task.set_limit(task.units() + 6);
     assert_eq!(task.list_break(), None);

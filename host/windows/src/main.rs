@@ -11,8 +11,7 @@ fn main() -> Result<(), String> {
     let url = args.next().unwrap_or_else(|| "/".into());
     let url = url.to_str().ok_or("expected a Unicode URL")?;
     let bytes = std::fs::read(&path).map_err(|e| format!("cannot read {path:?}: {e}"))?;
-    let plan = exact_windows::Program::decode(&bytes, url).map_err(|e| format!("{path:?}: {e}"))?;
-    exact_windows::run_program(plan)
+    exact_windows::run_preview(&bytes, url).map_err(|e| format!("{path:?}: {e}"))
 }
 
 #[cfg(not(windows))]

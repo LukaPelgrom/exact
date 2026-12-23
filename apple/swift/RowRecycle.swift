@@ -58,6 +58,8 @@ extension SessionView {
     resetRecycledScrollEdge(self, id, view)
     resetRecycledRefreshHook(self, id, view)
     resetRecycledMotion(self, id, view)
+    if view.backgroundColor != nil { view.backgroundColor = nil }
+    if view.layer.backgroundColor != nil { view.layer.backgroundColor = nil }
     cancelFoldViewAnimations(self, view)
   }
   func poolRemovedView(_ id: UInt32, _ view: UIView) -> Bool {
@@ -69,7 +71,7 @@ extension SessionView {
     resetRecycledCommon(id, view)
     (view as? UIControl)?.isEnabled = true
     (view.isHidden, view.alpha) = (false, 1)
-    (view.layer.zPosition, view.layer.mask, view.layer.backgroundColor) = (0, nil, nil)
+    (view.layer.zPosition, view.layer.mask) = (0, nil)
     if view.layer.cornerRadius != 0 { view.layer.cornerRadius = 0 }
     view.removeFromSuperview()
     pool.views[k, default: []].append(view)

@@ -13,6 +13,7 @@ extension SessionView {
     guard pane.belongs(to: window, owner: id) else { return false }
     let old = placement(id.node, in: snapshot)
     routeOwners.mounts[id.node] = .init(generation: id.generation, pane: pane)
+    pane.applyAdjustment(snapshot.row(id.node, .controllermargins))
     placeRoute(page, id.node, snapshot, from: old)
     return true
   }
@@ -24,6 +25,7 @@ extension SessionView {
     else { return false }
     let old = placement(id.node, in: snapshot)
     routeOwners.mounts[id.node] = nil
+    pane.applyAdjustment(nil)
     placeRoute(page, id.node, snapshot, from: old)
     return true
   }
@@ -43,5 +45,22 @@ extension SessionView {
     if old.grid.scale != grid.scale || grid.snap(x) != x || grid.snap(y) != y {
       resnapDescendants(id, in: snapshot)
     }
+  }
+}
+
+extension AppRoutePane {
+  func applyAdjustment(_ policy: ExactSceneControllerMargins?) {
+    let next = NSEdgeInsets(
+      top: CGFloat(policy?.additional_top ?? 0), left: CGFloat(policy?.additional_left ?? 0),
+      bottom: CGFloat(policy?.additional_bottom ?? 0), right: CGFloat(policy?.additional_right ?? 0)
+    )
+    guard !NSEdgeInsetsEqual(next, routeAdjustment) else { return }
+    var total = additionalSafeAreaInsets
+    total.top += next.top - routeAdjustment.top
+    total.left += next.left - routeAdjustment.left
+    total.bottom += next.bottom - routeAdjustment.bottom
+    total.right += next.right - routeAdjustment.right
+    routeAdjustment = next
+    additionalSafeAreaInsets = total
   }
 }

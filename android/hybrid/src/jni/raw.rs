@@ -25,6 +25,22 @@ pub(super) unsafe fn find_class(env: JNIEnv, name: &[u8]) -> JClass {
     f(env, name.as_ptr().cast())
 }
 
+/// Whether the system animators are off. The session reads this before it opens.
+#[cfg(exact_reduced_motion)]
+pub(super) unsafe fn reduced_motion(env: JNIEnv) -> bool {
+    const FN_GET_STATIC_METHOD_ID: usize = 113;
+    const FN_CALL_STATIC_BOOLEAN_METHOD_A: usize = 119;
+    type Method = *mut std::ffi::c_void;
+    let find: extern "C" fn(JNIEnv, JClass, *const c_char, *const c_char) -> Method =
+        std::mem::transmute(env_fn(env, FN_GET_STATIC_METHOD_ID));
+    let call: extern "C" fn(JNIEnv, JClass, Method, *const std::ffi::c_void) -> JBoolean =
+        std::mem::transmute(env_fn(env, FN_CALL_STATIC_BOOLEAN_METHOD_A));
+    let animator = find_class(env, b"android/animation/ValueAnimator\0");
+    let name = b"areAnimatorsEnabled\0".as_ptr().cast();
+    let enabled = find(env, animator, name, b"()Z\0".as_ptr().cast());
+    call(env, animator, enabled, ptr::null()) == 0
+}
+
 /// Whether a Java exception is pending in this thread.
 pub(super) unsafe fn exception_pending(env: JNIEnv) -> bool {
     let f: extern "C" fn(JNIEnv) -> JBoolean = std::mem::transmute(env_fn(env, FN_EXCEPTION_CHECK));
@@ -38,6 +54,8 @@ pub(super) unsafe fn throw_refusal(env: JNIEnv, message: &str) {
     if exception_pending(env) {
         return;
     }
+    #[cfg(exact_android_diagnostics)]
+    crate::log_warning(crate::style_warning("launch", message));
     let cls = find_class(env, b"java/lang/IllegalStateException\0");
     if cls.is_null() {
         return;

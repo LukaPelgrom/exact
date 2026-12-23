@@ -302,6 +302,39 @@ fn seeded_a_save_loaded_without_its_content_is_refused() {
     assert!(refused.contains("E0"), "{refused}");
 }
 
+#[test]
+fn a_kept_world_with_pictures_is_restored() {
+    let out = baked("kept", false, "grid 4 1\n", Seeds::default());
+    let dir = temp("kept-store");
+    let options = |stop: bool| {
+        let mut options = window(out.clone());
+        options.start = options.start.store(dir.clone());
+        if stop {
+            options.start = options.start.stop_on_refused_save();
+        }
+        options
+    };
+    let ten = Command {
+        held: true,
+        ticks: 10,
+        ..Command::default()
+    };
+    let (mut world, drawn) = held::run(&options(false), &ten).expect("a held run");
+    held::write(&ten, &mut world, &drawn).expect("kept");
+    let hash = world.sim().hash();
+    drop(world);
+    let next = Command { ticks: 0, ..ten };
+    for stop in [true, false] {
+        let (world, _) = held::run(&options(stop), &next).expect("the kept world");
+        assert_eq!(
+            (world.sim().tick().0, world.sim().hash()),
+            (10, hash),
+            "stop_on_refused_save = {stop}"
+        );
+    }
+    std::fs::remove_dir_all(dir).expect("remove the store");
+}
+
 /// A capsule of 24 ticks recorded on the window's host: its bytes.
 fn capsule(baked: PathBuf) -> Vec<u8> {
     let mut session = window(baked).start.session(None).expect("a session");

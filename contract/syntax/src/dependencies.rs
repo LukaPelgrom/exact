@@ -7,12 +7,12 @@ use std::collections::HashMap;
 /// `match` or arrow parameter hides a name only inside its body.
 pub fn first_free(
     e: &Expr,
-    calls: &dyn Fn(&str) -> bool,
+    calls: &dyn Fn(&str, Span) -> bool,
     hit: &mut dyn FnMut(&str) -> bool,
 ) -> Option<(String, Span)> {
     fn walk<'a>(
         e: &'a Expr,
-        calls: &dyn Fn(&str) -> bool,
+        calls: &dyn Fn(&str, Span) -> bool,
         hit: &mut dyn FnMut(&str) -> bool,
         bound: &mut Vec<&'a str>,
     ) -> Option<(String, Span)> {
@@ -21,7 +21,7 @@ pub fn first_free(
                 return (!bound.contains(&name.as_str()) && hit(name))
                     .then(|| (name.clone(), *span));
             }
-            Expr::Call(name, _, span) if !bound.contains(&name.as_str()) && calls(name) => {
+            Expr::Call(name, _, span) if !bound.contains(&name.as_str()) && calls(name, *span) => {
                 return Some((name.clone(), *span));
             }
             _ => {}
@@ -61,7 +61,7 @@ impl BindingDependencies {
             .iter()
             .map(|b| {
                 let mut out = Vec::new();
-                first_free(&b.expr, &|_| false, &mut |name| {
+                first_free(&b.expr, &|_, _| false, &mut |name| {
                     if let Some(&i) = index.get(name) {
                         out.push(i);
                     }
@@ -144,7 +144,7 @@ pub(crate) fn order_states(c: &mut Component) {
     for (i, state) in c.states.iter().enumerate().rev() {
         if !forward && !index.is_empty() {
             let mut later = |name: &str| index.contains_key(name);
-            forward = first_free(&state.expr, &|_| false, &mut later).is_some();
+            forward = first_free(&state.expr, &|_, _| false, &mut later).is_some();
         }
         index.insert(state.name.as_str(), i);
     }

@@ -253,7 +253,7 @@ extension SessionView {
       guard let node = snapshot.node(id), snapshot.acceptsTarget(id, generation: node.generation),
         node.flags & (SceneFlag.pressable | SceneFlag.disabled) == SceneFlag.pressable
       else { return nil }
-      if hasCommandLayout(node, in: snapshot) { return node }
+      if hasCommandLayout(node, in: snapshot) || macTableHeaderAction(self, id) { return node }
       guard MacInlineRuns.enabled, macosHasHrefs, let link = views[id] as? SceneLinkTextView
       else { return nil }
       if let mouse { return contentHit(at: mouse.locationInWindow) === link ? node : nil }
@@ -270,7 +270,7 @@ extension SessionView {
     guard ready else { return shortcut }
     guard stillEligible() else { return false }
     var mouseValue = ""
-    if macMouseActivation != nil, let mouse {
+    if macMouseValues, let mouse {
       let p = pointerRoot.convert(mouse.locationInWindow, from: nil)
       mouseValue = "\(p.x),\(p.y),\(macMouseModifiers(mouse)),\(mouse.clickCount)"
     }
@@ -278,10 +278,12 @@ extension SessionView {
     if macosHasHrefs && followAppHref(self, id, snapshot) { return true }
     let target = ExactSceneTarget(
       revision: snapshot.header.revision, node: id, generation: node.generation)
-    if shortcut {
-      guard shortcutInput.post(session, target, snapshot) else { return false }
-    } else if let kind = macMouseActivation, !mouseValue.isEmpty {
-      guard postAppNativeEvent(session, target, kind, mouseValue, snapshot) else { return false }
+    let activation = editorData.textExport.activation(self)
+    if shortcut && (activation == 0 || macOrderedKeys) {
+      guard shortcutInput.post(session, target, snapshot, activation) else { return false }
+    } else if let kind = macMouseActivation, !mouseValue.isEmpty || activation != 0 {
+      guard postAppNativeEventWithRequest(session, target, kind, activation, mouseValue, snapshot)
+      else { return false }
     } else if !postAppPress(session, target, snapshot) {
       return false
     }

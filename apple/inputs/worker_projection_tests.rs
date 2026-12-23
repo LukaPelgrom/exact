@@ -9,6 +9,70 @@ unsafe fn settle_ack(s: *mut c_void) {
     session.worker.as_ref().unwrap().turns(0).unwrap();
 }
 
+#[cfg(all(exact_host_appkit, exact_native))]
+#[test]
+fn a_dropped_click_after_a_probe_group_is_not_a_missed_repeat() {
+    let plan = contract::compile(
+        r#"component App:
+  state done = false
+  action finish:
+    done = true
+  view:
+    button "Once" press=finish disabled=done
+"#,
+    )
+    .unwrap()
+    .encode();
+    unsafe {
+        let guard = WorkerGuard(grid_worker(&plan, 14, 16.));
+        let s = guard.0;
+        let wake = attach_wake(s);
+        let frame = wait_revision(s, &wake);
+        let button = node(&frame, exact_scene::flag::PRESSABLE);
+        let target = Target::new(frame.header.revision, button.node, button.generation);
+        let shown = visible(s).shown.unwrap();
+        let press = || assert!(exact_worker_press(s, &target, &shown, ptr::null_mut()));
+        assert_eq!(exact_worker_take_dropped_presses(s, true), 0);
+        press();
+        press();
+        let early = exact_worker_take_dropped_presses(s, false);
+        // The old frame can still receive an ordinary click before AppKit takes the revision.
+        press();
+        settle_ack(s);
+        assert_eq!(early + exact_worker_take_dropped_presses(s, false), 1);
+    }
+}
+
+#[cfg(all(exact_host_appkit, exact_native))]
+#[test]
+fn a_probe_counts_a_back_press_refused_by_the_history_policy() {
+    let plan = contract::compile(
+        r#"routes nav:
+  home "/"
+  page "/page"
+component App:
+  view:
+    main navigationKey="root" navigationHistory="none":
+      for e in stack(nav) key=e.id:
+        column navigationKey=`${e.id}`:
+          text e.name
+"#,
+    )
+    .unwrap()
+    .encode();
+    unsafe {
+        let guard = WorkerGuard(grid_worker(&plan, 15, 16.));
+        let s = guard.0;
+        let wake = attach_wake(s);
+        wait_revision(s, &wake);
+        assert_eq!(exact_worker_take_dropped_presses(s, true), 0);
+        assert!(exact_worker_back(s));
+        let early = exact_worker_take_dropped_presses(s, false);
+        settle_ack(s);
+        assert_eq!(early + exact_worker_take_dropped_presses(s, false), 1);
+    }
+}
+
 #[cfg(all(exact_host_appkit, exact_native, not(exact_mac_replacements)))]
 #[test]
 fn seeded_dialog_worker_drains_updates_without_inspecting_replacements() {

@@ -187,11 +187,12 @@ pub struct ImageData {
     pub height: u32,
     /// `width × height × 4` bytes.
     pub data: Vec<u8>,
-    /// The pixels' space: the canvas's for `createImageData`, else sRGB.
+    /// The pixels' color space.
     pub color_space: ColorSpace,
 }
 
-fn dimension(v: f64, which: &str) -> Result<u32, DomException> {
+/// A `long` argument that must be in range, its fraction dropped.
+fn long(v: f64) -> Result<f64, DomException> {
     if !v.is_finite() {
         return throw("TypeError", "The provided double value is non-finite.");
     }
@@ -199,14 +200,7 @@ fn dimension(v: f64, which: &str) -> Result<u32, DomException> {
     if whole < i32::MIN as f64 || whole > i32::MAX as f64 {
         return throw("TypeError", "Value is outside the 'long' value range.");
     }
-    let n = whole.abs();
-    if n == 0.0 {
-        return throw(
-            "IndexSizeError",
-            format!("The source {which} is zero or not a number."),
-        );
-    }
-    Ok(n as u32)
+    Ok(whole)
 }
 
 impl ImageData {
@@ -549,23 +543,24 @@ impl Context2d {
         sw: f64,
         sh: f64,
     ) -> Result<ImageData, DomException> {
-        let image = ImageData::new_with_sw(dimension(sw, "width")?, dimension(sh, "height")?)
-            .map_err(|mut error| {
-                if error.name == "IndexSizeError" {
-                    error.name = "RangeError";
-                    error.message = "Out of memory at ImageData creation.".into();
-                }
-                error
-            })?;
+        let width = long(sw)?.abs() as u32;
+        let height = long(sh)?.abs() as u32;
+        let image = ImageData::new_with_sw(width, height).map_err(|mut error| {
+            if width != 0 && height != 0 && error.name == "IndexSizeError" {
+                error.name = "RangeError";
+                error.message = "Out of memory at ImageData creation.".into();
+            }
+            error
+        })?;
         Ok(image.with_color_space(self.color_space()))
     }
 
-    /// `createImageData(imagedata)`: the same size, transparent black.
+    /// `createImageData(imagedata)` returns transparent black in the same size and color space.
     pub fn create_image_data_with_imagedata(
         &self,
         data: &ImageData,
     ) -> Result<ImageData, DomException> {
-        Ok(ImageData::new_with_sw(data.width, data.height)?.with_color_space(self.color_space()))
+        Ok(ImageData::new_with_sw(data.width, data.height)?.with_color_space(data.color_space))
     }
 
     /// The canvas's space (LLP 1100 D12a): HTML's `getContextAttributes().colorSpace`.
@@ -604,11 +599,9 @@ impl Context2d {
         dirty_width: f64,
         dirty_height: f64,
     ) -> Result<(), DomException> {
-        let all = [dx, dy, dirty_x, dirty_y, dirty_width, dirty_height];
-        if !all.iter().all(|v| v.is_finite()) {
-            return throw("TypeError", "Value is not of type 'long'.");
-        }
-        let [dx, dy, mut x, mut y, mut w, mut h] = all.map(|v| v.trunc());
+        let (dx, dy) = (long(dx)?, long(dy)?);
+        let (mut x, mut y) = (long(dirty_x)?, long(dirty_y)?);
+        let (mut w, mut h) = (long(dirty_width)?, long(dirty_height)?);
         if w < 0.0 {
             x += w;
             w = -w;

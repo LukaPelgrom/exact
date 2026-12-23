@@ -59,8 +59,10 @@ const server = Bun.serve({
 const profile = await mkdtemp(join(tmpdir(), "wpt-browser-"));
 const child = spawn(executable, [
   ...chromiumSandboxArgs(),
-  // The pinned profile reserves no scrollbar space. Linux headless Chrome
-  // otherwise reserves 15 CSS px on each scrolling axis.
+  // The pinned profile reserves no scrollbar space. macOS preferences can
+  // select classic scrollbars. Hiding them still leaves a stable root gutter.
+  ...(process.platform === "darwin" ? ["--enable-features=OverlayScrollbar:mode/overlay"] : []),
+  // Linux headless Chrome otherwise reserves 15 CSS px on each scrolling axis.
   ...(process.platform === "linux" ? ["--hide-scrollbars"] : []),
   "--no-first-run",
   "--disable-background-networking",
@@ -121,8 +123,8 @@ try {
   await send("Emulation.setDeviceMetricsOverride", {
     width: 800, height: 600, deviceScaleFactor: 1, mobile: false,
   });
-  // Each checker call records the viewport and, for every node it will visit
-  // (each selected node's parent, then its subtree), what the checker can read.
+  // At each call, record the viewport and the geometry of every node the
+  // checker visits (each selected node's parent, then its subtree).
   await send("Page.addScriptToEvaluateOnNewDocument", { source: `
     (() => {
       let checker;
@@ -133,12 +135,18 @@ try {
         if (!(node instanceof Element)) return null;
         const r = node.getBoundingClientRect();
         const s = getComputedStyle(node);
+        // A block between inline fragments can hide a changed edge in their union.
+        const fragments = s.display === "inline"
+          ? Array.from(node.getClientRects(), box => [box.x, box.y, box.width, box.height])
+          : null;
         return [node.localName, node.offsetWidth, node.offsetHeight, node.offsetLeft, node.offsetTop,
           node.clientWidth, node.clientHeight, node.clientLeft, node.clientTop,
           node.scrollWidth, node.scrollHeight, r.x, r.y, r.width, r.height, s.display,
           s.paddingTop, s.paddingRight, s.paddingBottom, s.paddingLeft,
           s.marginTop, s.marginRight, s.marginBottom, s.marginLeft,
-          node.getAttribute("data-expected-width"), node.getAttribute("data-expected-height")];
+          node.getAttribute("data-expected-width"), node.getAttribute("data-expected-height"),
+          node.getAttribute("data-expected-client-width"), node.getAttribute("data-expected-client-height"),
+          node.localName === "input" ? node.value : null, fragments];
       };
       Object.defineProperty(window, "checkLayout", {
         configurable: true,
@@ -165,6 +173,8 @@ try {
       });
       document.addEventListener("DOMContentLoaded", () => {
         if (typeof add_completion_callback === "function") {
+          // The harness appends its own results stylesheet after load.
+          const sheets = document.querySelectorAll("head > style");
           add_completion_callback((tests, harness) => {
             window.wptResult = {
               tests: tests.length,
@@ -174,17 +184,39 @@ try {
               viewports,
               calls,
             };
+            Object.defineProperty(window.wptResult, "sheets", { value: sheets });
           });
         }
       });
     })();` });
 
   // A declaration the browser drops is one the reading states and the browser does not use.
-  const DROPPED = `[...document.querySelectorAll("*")].flatMap((element) =>
-    (element.getAttribute("style") ?? "").split(";").map((s) => s.trim()).filter(Boolean)
-      .map((declaration) => declaration.slice(0, declaration.indexOf(":")).trim())
-      .filter((name) => element.style.getPropertyValue(name) === "")
-      .map((name) => element.localName + " " + name))`;
+  const DROPPED = `(() => {
+    const dropped = [...document.querySelectorAll("*")].flatMap((element) =>
+      (element.getAttribute("style") ?? "").split(";").map((s) => s.trim()).filter(Boolean)
+        .map((declaration) => declaration.slice(0, declaration.indexOf(":")).trim())
+        .filter((name) => element.style.getPropertyValue(name) === "")
+        .map((name) => element.localName + " " + name));
+    // The reading emits flat rules. Parse each declaration alone because
+    // all:revert can give a discarded longhand a nonempty CSSOM value.
+    const probe = document.createElement("div").style;
+    for (const element of window.wptResult.sheets) {
+      if (!element.textContent.includes("{")) continue;
+      const rules = element.textContent.split("}");
+      if (rules.pop() !== "" || rules.length !== element.sheet?.cssRules.length) {
+        dropped.push("stylesheet rule");
+        continue;
+      }
+      for (const rule of rules) {
+        const [selector, body] = rule.split("{");
+        for (const declaration of body.split(";").filter(Boolean)) {
+          probe.cssText = declaration;
+          if (!probe.length) dropped.push(selector + " " + declaration);
+        }
+      }
+    }
+    return dropped;
+  })()`;
 
   const run = async (relative, extra) => {
     const url = new URL(relative.split("/").map(encodeURIComponent).join("/"), server.url).href;

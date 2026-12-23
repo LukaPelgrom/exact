@@ -6,7 +6,7 @@ use super::{
     push_tri, smooth_normals,
 };
 use crate::shapes::{Shape, Vertex};
-use exact_game_core::math::{Lerp, Vec3, sin_cos, sqrt};
+use exact_game_core::math::{sin_cos, sqrt, Lerp, Vec3};
 use std::f32::consts::PI;
 
 /// Minimal-rotation parallel transport of `w` from unit tangent `from` to unit `to`.
@@ -21,14 +21,14 @@ fn transport_vec(w: Vec3, from: Vec3, to: Vec3) -> Vec3 {
 /// normal from the quad diagonal cross product oriented toward `hint`.
 fn push_oriented_quad(shape: &mut Shape, p0: Vec3, p1: Vec3, p2: Vec3, p3: Vec3, hint: Vec3) {
     let raw = (p2 - p0).cross(p3 - p1);
-    let n = if raw.length_squared() > 1e-10 {
-        let unit = raw.normalize_or_zero();
-        if unit.dot(hint) < 0.0 { -unit } else { unit }
+    let unit = if raw.length_squared() > 1e-10 {
+        raw.normalize_or_zero()
     } else if hint.length_squared() > 1e-10 {
         hint.normalize_or_zero()
     } else {
         return;
     };
+    let n = if unit.dot(hint) < 0.0 { -unit } else { unit };
     if (p1 - p0).cross(p2 - p0).length_squared() > 1e-12
         || (p2 - p0).cross(p3 - p0).length_squared() > 1e-12
     {

@@ -63,14 +63,9 @@ func mountImageEdges(_ box: SceneImageView, _ edges: UInt32) -> (EdgeView, EdgeP
   func band(_ bit: UInt32, _ gap: NSLayoutDimension, _ inset: NSLayoutDimension)
     -> NSLayoutConstraint
   {
-    guard edges & bit != 0 else { return gap.constraint(equalToConstant: 0) }
-    let constraint = gap.constraint(equalTo: inset)
-    // Reparenting an ancestor detaches all constraints crossing the old owner.
-    // Any one requested band lets the image detect this on the next layout.
-    box.edgeBinding = constraint
-    return constraint
+    edges & bit == 0 ? gap.constraint(equalToConstant: 0) : gap.constraint(equalTo: inset)
   }
-  NSLayoutConstraint.activate([
+  box.edgeBindings = [
     band(
       1, background.topAnchor.anchorWithOffset(to: box.topAnchor),
       top.anchorWithOffset(to: safe.topAnchor)),
@@ -87,6 +82,7 @@ func mountImageEdges(_ box: SceneImageView, _ edges: UInt32) -> (EdgeView, EdgeP
     photo.rightAnchor.constraint(equalTo: box.rightAnchor),
     photo.bottomAnchor.constraint(equalTo: box.bottomAnchor),
     photo.leftAnchor.constraint(equalTo: box.leftAnchor),
-  ])
+  ]
+  NSLayoutConstraint.activate(box.edgeBindings)
   return (background, photo)
 }

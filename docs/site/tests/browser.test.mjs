@@ -7,6 +7,7 @@ import { extname, resolve } from 'node:path';
 import { networkInterfaces } from 'node:os';
 import { suiteBrowser } from '../../../tools/browser/launch.mjs';
 import { serveStatic } from '../../../web/serve/serve.mjs';
+import { sections } from '../constants/navigation.ts';
 import { site } from '../constants/site.ts';
 import { markdownHeadings } from '../tools/markdown-headings.ts';
 import { registerFragmentLinkTests } from './fragment-links.mjs';
@@ -509,11 +510,7 @@ test('copying delivers the agent prompt and the current article after navigation
 }));
 
 test('copying a prompt again restarts its confirmation and restores the label', () => withPage({}, async page => {
-  await page.addInitScript(() => {
-    Object.defineProperty(navigator, 'clipboard', {
-      value: { writeText: async text => { window.copiedText = text; } },
-    });
-  });
+  await captureCopy(page);
   await page.clock.install({ time: 0 });
   await visit(page, '/docs/agents');
   await page.clock.pauseAt(60000);
@@ -578,7 +575,9 @@ test('small labels have at least 4.5:1 contrast in light and dark (WCAG 1.4.3)',
     await page.getByTestId('search-open').click();
     await page.locator('#search-hits a.exact-search-hit').first().waitFor();
     const inDialog = await ratios(['Get started', 'Navigate', 'Open', 'Close', 'Search by'].map(text => ['dialog', text]));
-    expect([colorScheme, [...onPage, ...inDialog].filter(([, ratio]) => !(ratio >= 4.5))]).toEqual([colorScheme, []]);
+    await visit(page, '/');
+    const landing = await ratios([['#landing-actions', 'Learn more'], ['.metrics', 'Minimum'], ['thead', 'Median LCP'], ['tbody', 'Home']]);
+    expect([colorScheme, [...onPage, ...inDialog, ...landing].filter(([, ratio]) => !(ratio >= 4.5))]).toEqual([colorScheme, []]);
   });
 });
 
@@ -697,18 +696,40 @@ test('published Markdown feedback follows the app policy', async () => {
   expect(archivedInstructions).toContain('EXACT_FEEDBACK=0');
 });
 
-function readSetupPrompt() {
-  const markdown = readFileSync(resolve(import.meta.dir, '../pages/home.md'), 'utf8');
-  return markdown.match(/^```prompt [^\n]*\n([\s\S]*?)\n```$/m)[1];
+function readPrompt(file) {
+  const markdown = readFileSync(file, 'utf8');
+  const prompt = markdown.match(/^```prompt [^\n]*\n([\s\S]*?)\n```$/m);
+  if (!prompt) throw new Error(`No prompt in ${file}`);
+  return prompt[1];
 }
 
-test('the home page copies the start prompt, and the whole setup prompt from its collapsed frame', () => withPage({}, async page => {
+async function captureCopy(page) {
   await page.addInitScript(() => {
     Object.defineProperty(navigator, 'clipboard', {
       configurable: true,
       value: { writeText: text => { window.copiedText = text; return Promise.resolve(); } },
     });
   });
+}
+
+for (const guide of ['start', 'start-site']) {
+  test(`/docs/${guide} copies its full Markdown prompt with the lookup card and checks`, () => withPage({}, async page => {
+    const prompt = readPrompt(resolve(dist, `docs/${guide}.md`));
+    for (const step of ['/docs/agents/contract-card.md', 'exact check', 'exact test', 'exact verify']) {
+      expect(prompt).toContain(step);
+    }
+    await captureCopy(page);
+    await visit(page, `/docs/${guide}`);
+    await page.getByTestId('agent-prompt-copy').click();
+    await page.waitForFunction(() => typeof window.copiedText === 'string');
+    expect(await page.evaluate(() => window.copiedText)).toBe(prompt);
+  }));
+}
+
+const homeSource = resolve(import.meta.dir, '../pages/home.md');
+
+test('the home page copies the start prompt, and the whole setup prompt from its collapsed frame', () => withPage({}, async page => {
+  await captureCopy(page);
   await visit(page, '/docs');
   await page.getByTestId('agent-pill').click();
   await page.waitForFunction(() => typeof window.copiedText === 'string');
@@ -716,7 +737,7 @@ test('the home page copies the start prompt, and the whole setup prompt from its
   expect(guide).toContain('https://exact.expo.dev/docs/start.md');
 
   const setup = page.getByTestId('setup');
-  const setupPrompt = readSetupPrompt();
+  const setupPrompt = readPrompt(homeSource);
   expect(await setup.getByTestId('setup-prompt').isVisible()).toBe(true);
   expect(await setup.getByTestId('setup-prompt').textContent()).toBe(setupPrompt.split('\n\n').slice(0, 3).join('\n\n'));
   expect(await setup.getByTestId('setup-prompt-full').isVisible()).toBe(false);
@@ -737,7 +758,7 @@ test("without JavaScript the setup prompt links to the home page's Markdown, whi
   await page.getByTestId('setup').getByRole('link', { name: 'View markdown' }).click();
   const markdown = await opened;
   await markdown.waitForURL(origin + '/docs.md');
-  expect(await markdown.locator('body').innerText()).toContain(readSetupPrompt());
+  expect(await markdown.locator('body').innerText()).toContain(readPrompt(homeSource));
 }));
 
 test('the prompt follows every introductory paragraph', () => withPage({}, async page => {
@@ -830,7 +851,7 @@ test('search suggests guides and agent resources until the first letter', () => 
   const guide = paths.indexOf('/docs/learn/contract-for-humans');
   expect(paths.slice(guide, guide + 3)).toEqual(['/docs/learn/contract-for-humans', '/docs/packages', '/docs/learn/testing']);
   expect(await hits.getByText('For AI agents', { exact: true }).isVisible()).toBe(true);
-  expect(paths.at(-1)).toBe('/docs/agents');
+  expect(paths.slice(-2)).toEqual(['/docs/agents', '/docs/agents/contract-card']);
   expect(await page.getByTestId('search-dialog').innerText()).toContain('Search by');
   await page.clock.pauseAt(60000);
   const input = page.getByTestId('search-input');
@@ -873,14 +894,22 @@ test("a page offers its tools to a browser's agent, and each tool answers a call
   expect(await call('search_docs', { query: 'routes with parameters', limit: 3 })).toMatchObject({
     outcome: 'ok', value: searchAnswer });
   expect((await call('get_page_markdown', { path: '', section: '' })).value).toStartWith('# Run your first Exact app');
-  expect((await call('get_page_markdown', { path: `${site.origin || origin}/docs/start-site.md`, section: 'routes with parameters' })).value).toStartWith('# Build a website\n## Routes with parameters');
+  const byText = await call('get_page_markdown', { path: `${site.origin || origin}/docs/start-site.md`, section: 'routes with parameters' });
+  expect(byText.value).toStartWith('# Build a website\n## Routes with parameters');
+  const bySlug = await call('get_page_markdown', { path: '/docs/start-site', section: ' #routes-with-parameters ' });
+  expect(bySlug.outcome).toBe('ok');
+  expect(bySlug.value).toBe(byText.value);
+  const movedChapter = await call('get_page_markdown', { path: '/docs/learn/games', section: '14-a-page' });
+  expect(movedChapter).toMatchObject({ outcome: 'ok', value: expect.stringMatching(/^# A page\n/) });
+  const movedSubheading = await call('get_page_markdown', { path: '/docs/reference/web', section: 'box-shadows' });
+  expect(movedSubheading).toMatchObject({ outcome: 'ok', value: expect.stringMatching(/^# Lengths and paint\n## Box shadows\n/) });
   expect(JSON.parse((await call('get_page_info', { path: '/docs/start-site/' })).value)).toMatchObject({
     path: '/docs/start-site', title: 'Build a website', modificationDate: expect.stringMatching(/^\d{4}-\d{2}-\d{2}$/),
-    headings: expect.arrayContaining([{ level: 2, text: 'Routes with parameters' }]) });
+    headings: expect.arrayContaining([{ level: 2, text: 'Routes with parameters', section: 'routes-with-parameters' }]) });
   expect((await call('get_site_overview', {})).value).toBe(readFileSync(resolve(dist, 'llms.txt'), 'utf8'));
   expect(JSON.parse((await call('list_sections', { area: '', section: '' })).value)).toEqual([
     { area: 'home', sections: ['Get started', 'For AI agents'] },
-    { area: 'learn', sections: ['Core', 'Platforms', 'Modules', 'Games', 'Examples', 'Delivery'] },
+    { area: 'learn', sections: sections.filter(group => group.tab === 'learn').map(group => group.title) },
     { area: 'reference', sections: ['CLI & config', 'Language & UI', 'Web & games'] },
   ]);
   expect(JSON.parse((await call('list_sections', { area: 'home', section: 'Get started' })).value)[0]).toEqual({
@@ -933,6 +962,7 @@ test('WebMCP search and section tools explain invalid inputs', () => withPage({}
   expect(await call('search_docs', { query: 'tabs', limit: 21 })).toMatchObject({ outcome: 'failed', message: 'limit must be a whole number from 1 to 20.' });
   expect(await call('list_sections', { area: 'unknown', section: '' })).toMatchObject({ outcome: 'failed', message: expect.stringContaining('No area is "unknown".') });
   expect(await call('list_sections', { area: 'home', section: 'unknown' })).toMatchObject({ outcome: 'failed', message: expect.stringContaining('No section of home is "unknown".') });
+  expect(await call('list_sections', { area: '', section: 'Games' })).toMatchObject({ outcome: 'failed', message: expect.stringContaining('section needs an area.') });
 }));
 
 test('WebMCP reads headings after an inline code span that starts with three backticks', () => withPage({}, async page => {
@@ -940,7 +970,7 @@ test('WebMCP reads headings after an inline code span that starts with three bac
   const call = await visitWithTools(page, path);
   const info = await call('get_page_info', { path });
   const section = await call('get_page_markdown', { path, section: 'What a data module can use' });
-  expect(JSON.parse(info.value).headings).toContainEqual({ level: 2, text: 'What a data module can use' });
+  expect(JSON.parse(info.value).headings).toContainEqual({ level: 2, text: 'What a data module can use', section: 'what-a-data-module-can-use' });
   expect(section).toMatchObject({ outcome: 'ok', value: expect.stringContaining('\n## What a data module can use\n') });
   await page.getByRole('heading', { level: 2, name: 'What a data module can use', exact: true }).waitFor();
   expect(await page.getByTestId('toc').getByRole('link', { name: 'What a data module can use', exact: true }).getAttribute('href')).toBe(`${path}#what-a-data-module-can-use`);
@@ -959,7 +989,7 @@ test('WebMCP page info uses metadata and headings from one build', () => withPag
   expect(result.outcome).toBe('ok');
   expect(JSON.parse(result.value)).toMatchObject({
     title, description, modificationDate: updated,
-    headings: expect.arrayContaining([{ level: 2, text: 'Routes with parameters' }]),
+    headings: expect.arrayContaining([{ level: 2, text: 'Routes with parameters', section: 'routes-with-parameters' }]),
   });
 }));
 
@@ -1143,6 +1173,7 @@ test('landing page links and copy control have no underline at rest or hover and
   const controls = page.locator('#landing-header a[href], #landing-actions a[href], #landing-actions button');
   expect(await controls.evaluateAll(items => items.map(item => item.getAttribute('href') ?? item.innerText))).toEqual([
     'https://github.com/expo/exact', '/docs', 'https://github.com/expo/exact/stargazers', '/docs', 'Try it',
+    '#design-principles',
   ]);
   for (const link of await controls.all()) {
     const label = await link.innerText();

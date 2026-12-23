@@ -187,6 +187,31 @@ pub fn span_ranges(text: &str) -> impl FnMut(Span) -> Option<(usize, usize)> + '
     move |span| indexed_range(text, &mut breaks, span)
 }
 
+/// Resolve a file's byte spans to diagnostic ranges with character columns.
+pub fn diagnostic_ranges(
+    file: String,
+    text: &str,
+) -> impl FnMut(Span) -> Option<exact_diag::Range> + '_ {
+    let mut lookup = span_ranges(text);
+    move |span| {
+        let Some((start, end)) = lookup(span) else {
+            // The lexer places EOF on the next line even without a final newline.
+            return (span.col == 1
+                && span.end_col == 1
+                && span.line as usize == text.lines().count() + 1)
+                .then(|| exact_diag::Range::in_text(&file, text, text.len(), text.len()));
+        };
+        let prefix = text[..start].rsplit('\n').next().unwrap();
+        Some(exact_diag::Range {
+            file: file.clone(),
+            start,
+            end,
+            line: span.line as usize,
+            column: prefix.chars().count() + 1,
+        })
+    }
+}
+
 fn indexed_range(text: &str, breaks: &mut Vec<usize>, span: Span) -> Option<(usize, usize)> {
     let line = span.line.checked_sub(1)? as usize;
     while breaks.len() <= line {
@@ -411,9 +436,7 @@ fn fixes_for_error_with_hole(
             | "syntax-method-call"
     ) {
         if let Some((start, end)) = range {
-            if let Some((rs, re, rep, title)) =
-                rewrite_exact_idiom(text, start, end, &error.message)
-            {
+            if let Some((rs, re, rep, title)) = rewrite_exact_idiom(text, start, end) {
                 push(title, FixApplicability::MachineApplicable, (rs, re), rep);
                 return fixes;
             }
@@ -1178,52 +1201,35 @@ fn rewrite_exact_idiom(
     text: &str,
     start: usize,
     end: usize,
-    message: &str,
 ) -> Option<(usize, usize, String, String)> {
-    let line_start = text[..start].rfind('\n').map_or(0, |i| i + 1);
-    let line_end = text[end..].find('\n').map_or(text.len(), |r| end + r);
-    let line = &text[line_start..line_end];
-
-    // Check `Math.floor` / `Math.ceil` / `Math.round`.
-    for (needle, m) in [
-        ("Math.floor", "floor"),
-        ("Math.ceil", "ceil"),
-        ("Math.round", "round"),
-    ] {
-        if let Some(pos) = line.find(needle) {
-            let abs = line_start + pos;
-            if abs + needle.len() >= start && abs <= end + 6 {
-                return Some((
-                    abs,
-                    abs + needle.len(),
-                    m.to_string(),
-                    format!("Replace `{needle}` with `{m}`"),
-                ));
-            }
-        }
+    // Only rename the diagnosed call. A name elsewhere on the line may
+    // belong to an argument or a string. An optional call needs a match.
+    let receiver = text[..start].strip_suffix('.')?;
+    if receiver.ends_with('?') || !text[end..].starts_with('(') {
+        return None;
     }
-
-    // Check `.contains(` -> `.includes(`, `.replace(` -> `.replaceAll(`, `.substring(` -> `.slice(`.
-    for (needle, old, new) in [
-        (".contains(", "contains", "includes"),
-        (".replace(", "replace", "replaceAll"),
-        (".substring(", "substring", "slice"),
-    ] {
-        if let Some(pos) = line.find(needle) {
-            let abs = line_start + pos + 1;
-            if message.contains(old)
-                || (abs <= end + 2 && abs + old.len() >= start.saturating_sub(2))
-            {
-                return Some((
-                    abs,
-                    abs + old.len(),
-                    new.to_string(),
-                    format!("Replace `.{old}` with `.{new}`"),
-                ));
-            }
+    let name = &text[start..end];
+    if matches!(name, "floor" | "ceil" | "round") {
+        let prefix = receiver.strip_suffix("Math")?;
+        if prefix.ends_with(|c: char| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
+            || prefix.trim_end().ends_with('.')
+        {
+            return None;
         }
+        return Some((
+            prefix.len(),
+            end,
+            name.into(),
+            format!("Replace `Math.{name}` with `{name}`"),
+        ));
     }
-    None
+    let new = contract_syntax::idioms::method_replacement(name)?;
+    Some((
+        start,
+        end,
+        new.into(),
+        format!("Replace `.{name}` with `.{new}`"),
+    ))
 }
 
 fn needs_argument_comma(prefix: &str) -> bool {

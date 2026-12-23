@@ -1,5 +1,9 @@
 //! `diag/REFERENCE.md` is what the diagnostic table generates (P15).
 
+#[path = "support/citations.rs"]
+mod citations;
+use citations::has_llp_citation;
+
 #[test]
 fn the_reference_page_is_current() {
     every_id_is_in_one_section();
@@ -58,5 +62,27 @@ fn every_id_is_in_one_section() {
             "`{}` matches {matches} `[[section]]` prefixes in diag/tables/diagnostics.toml; give exactly one a prefix it starts with",
             entry.id.name
         );
+    }
+}
+
+#[test]
+fn non_governs_rules_omit_llp_citations() {
+    let violations: Vec<&str> = exact_diag::catalog::ENTRIES
+        .iter()
+        .filter(|entry| !entry.id.name.starts_with("governs."))
+        .filter(|entry| has_llp_citation(entry.rule))
+        .map(|entry| entry.id.name)
+        .collect();
+    assert!(
+        violations.is_empty(),
+        "diag/tables/diagnostics.toml rules outside governs.* must not cite internal LLPs: {violations:?}"
+    );
+}
+
+#[test]
+fn design_references_match_the_docs_cases() {
+    let cases = include_str!("../../docs/site/tests/llp-citations.json");
+    for (text, internal) in serde_json::from_str::<Vec<(String, bool)>>(cases).unwrap() {
+        assert_eq!(has_llp_citation(&text), internal, "{text:?}");
     }
 }

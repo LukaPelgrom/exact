@@ -211,6 +211,8 @@ fn a_release_store_carries_no_fault_word() {
         + size_of::<Chunks>()
         + 2 * size_of::<Mirror>()
         + size_of::<Payloads>()
+        + size_of::<Option<Box<crate::clip::ClipTable>>>()
+        + size_of::<Option<&crate::clip::ClipHooks>>()
         + 3 * size_of::<bool>()
         + size_of::<Vec<OwnerChange>>()
         + size_of::<&OrderHooks>()
@@ -226,9 +228,9 @@ fn a_release_store_carries_no_fault_word() {
 }
 
 /// The release store's size where a pointer is eight bytes: with its revision,
-/// which a blended phase's kept order reads.
+/// which a blended phase's kept order reads, and its clip table and hooks.
 #[cfg(all(not(debug_assertions), target_pointer_width = "64"))]
 #[test]
-fn a_release_store_takes_1_152_bytes_where_a_pointer_is_eight() {
-    assert_eq!(std::mem::size_of::<super::Store>(), 1_152);
+fn a_release_store_takes_1_168_bytes_where_a_pointer_is_eight() {
+    assert_eq!(std::mem::size_of::<super::Store>(), 1_168);
 }

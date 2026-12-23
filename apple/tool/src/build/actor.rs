@@ -11,19 +11,13 @@ pub fn check(plan: &exact_plan::Plan, map: &contract::SourceMap) -> Result<(), S
 pub fn link(request: &Request) -> super::Result<Outcome> {
     let (sdk, mut outcome) =
         exact_apple_stamp::classify::standalone_plan(request).map_err(Failure::check)?;
-    if request.flag("plan") {
-        return Ok(outcome);
-    }
+    return_if!(request.flag("plan") => Ok(outcome));
     let simulator = sdk == SdkTarget::Simulator;
     let out = request
         .string("out")
         .map(|p| request.cwd.join(p))
         .unwrap_or_else(|| request.cwd.join(".exact/build/ios").join(sdk.as_str()));
-    let options = Options {
-        simulator,
-        development: true,
-        reference: false,
-    };
+    let options = Options::development(simulator);
     let product = options.link_standalone(
         "actor",
         &request.cwd.join("app.contract"),

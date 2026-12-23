@@ -300,8 +300,7 @@ fn contract_hud_single_source_parity_and_bag_cache_invariants() {
     let carried = session
         .read(|sim| {
             let farm = *sim.world().resource::<Farm>();
-            let k = balance::order(farm.orders).map_or(0, |(k, _, _)| farm.bag_kinds[k as usize]);
-            k
+            balance::order(farm.orders).map_or(0, |(k, _, _)| farm.bag_kinds[k as usize])
         })
         .unwrap();
     assert!(

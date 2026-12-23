@@ -50,7 +50,10 @@ private class RowReveal(
         val steps = ArrayList<ListStep>()
         val attached = scene.walkScrollChain(row, root) { node ->
             if (node !== row) {
-                if (node.isScrollable && (offset == null || steps.isEmpty())) {
+                if (node.isScrollable && node.inert) {
+                    x -= node.scrollX
+                    y -= node.scrollY
+                } else if (node.isScrollable && (offset == null || steps.isEmpty())) {
                     if (node.width <= 0f || node.height <= 0f) return emptyList()
                     val padding = edges[node.id]
                     val across = node.canScrollX && !node.canScrollY
@@ -146,4 +149,4 @@ internal fun startListScroll(scroller: OverScroller, node: SceneNode, x: Float, 
 
 // A new window can remove the destination row while its owner stays visible.
 internal fun SceneState.glideOwner(hit: CanvasHitResult?, id: Int, root: Int): SceneNode? =
-    nodes[id]?.takeIf { hit?.live(this, id) == true && canReplayScroll(it, root) }
+    nodes[id]?.takeIf { hit?.live(this, id, root) == true }

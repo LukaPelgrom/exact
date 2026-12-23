@@ -30,6 +30,18 @@ fn resolve(
     });
     scopes.is_empty()
 }
+fn buffer_kind(usage: BufferUsage) -> &'static str {
+    [
+        (BufferUsage::VERTEX, "vertex buffer"),
+        (BufferUsage::INDEX, "index buffer"),
+        (BufferUsage::STORAGE, "storage buffer"),
+        (BufferUsage::UNIFORM, "uniform buffer"),
+        (BufferUsage::INDIRECT, "indirect buffer"),
+    ]
+    .into_iter()
+    .find_map(|(flag, kind)| usage.contains(flag).then_some(kind))
+    .unwrap_or("buffer")
+}
 impl WgpuDevice {
     #[cfg(not(target_arch = "wasm32"))]
     fn has_window(&self, surface: &SurfaceId) -> bool {
@@ -40,11 +52,22 @@ impl WgpuDevice {
         self.windows.contains_key(surface)
     }
     pub(crate) fn check_limits(&self, frame: &Frame, limits: &wgpu::Limits) -> Result<(), Refusal> {
+        let max_bytes = limits.max_buffer_size;
         let mut textures = BTreeMap::new();
         for (index, c) in frame.commands.iter().enumerate() {
-            let fits = match c {
-                Command::CreateBuffer(_, d) => d.size <= limits.max_buffer_size,
-                Command::ReadBuffer { size, .. } => *size <= limits.max_buffer_size,
+            let refused = match c {
+                Command::CreateBuffer(_, d) => (d.size > max_bytes).then(|| {
+                    format!(
+                        "{} of {} bytes exceeds the device's limit of {max_bytes} bytes; fix: put at most {max_bytes} bytes in one buffer, counting everything that shares it",
+                        buffer_kind(d.usage),
+                        d.size
+                    )
+                }),
+                Command::ReadBuffer { size, .. } => (*size > max_bytes).then(|| {
+                    format!(
+                        "buffer readback of {size} bytes exceeds the device's limit of {max_bytes} bytes; fix: read at most {max_bytes} bytes at a time"
+                    )
+                }),
                 Command::CreateTexture(h, d) | Command::CreateMipTexture(h, d, _) => {
                     textures.insert(h.index, d);
                     let limit = limits.max_texture_array_layers;
@@ -70,8 +93,13 @@ impl WgpuDevice {
                                 .into(),
                         });
                     }
-                    d.size.width <= limits.max_texture_dimension_2d
-                        && d.size.height <= limits.max_texture_dimension_2d
+                    let Size { width, height } = d.size;
+                    let side = limits.max_texture_dimension_2d;
+                    (width.max(height) > side).then(|| {
+                        format!(
+                            "texture of {width}x{height} pixels exceeds the device's limit of {side} pixels per side; fix: make each side at most {side} pixels"
+                        )
+                    })
                 }
                 Command::ReadTexture { texture, .. } => {
                     let d = textures
@@ -79,11 +107,18 @@ impl WgpuDevice {
                         .copied()
                         .or_else(|| self.resources.textures.get(&texture.index).map(|(_, d)| d))
                         .expect("validated texture");
-                    (u64::from(d.size.width) * u64::from(d.format.bytes_per_pixel()))
-                        .div_ceil(256)
-                        .checked_mul(256)
-                        .and_then(|pitch| pitch.checked_mul(u64::from(d.size.height)))
-                        .is_some_and(|bytes| bytes <= limits.max_buffer_size)
+                    let Size { width, height } = d.size;
+                    let pitch = (u64::from(width) * u64::from(d.format.bytes_per_pixel()))
+                        .next_multiple_of(256);
+                    match pitch.checked_mul(u64::from(height)) {
+                        Some(bytes) if bytes <= max_bytes => None,
+                        Some(bytes) => Some(format!(
+                            "readback of a {width}x{height} texture needs {bytes} bytes ({pitch} per row with 256-byte alignment), above the device's limit of {max_bytes} bytes; fix: read a smaller texture"
+                        )),
+                        None => Some(format!(
+                            "readback of a {width}x{height} texture at {pitch} bytes per row exceeds the device's limit of {max_bytes} bytes; fix: read a smaller texture"
+                        )),
+                    }
                 }
                 #[cfg(target_arch = "wasm32")]
                 Command::Present {
@@ -98,11 +133,16 @@ impl WgpuDevice {
                         .copied()
                         .or_else(|| self.resources.textures.get(&h.index).map(|(_, d)| d))
                         .expect("validated texture");
-                    self.surfaces
+                    let copies = self
+                        .surfaces
                         .get(surface)
                         .is_some_and(|(_, size)| *size == d.size)
                         && d.format == Format::Rgba8Unorm
-                        && d.usage.contains(TextureUsage::COPY_SRC)
+                        && d.usage.contains(TextureUsage::COPY_SRC);
+                    (!copies).then(|| {
+                        "cannot copy texture to canvas; fix: present a canvas-sized RGBA8 texture with COPY_SRC"
+                            .into()
+                    })
                 }
                 #[cfg(not(target_arch = "wasm32"))]
                 Command::Present {
@@ -125,19 +165,14 @@ impl WgpuDevice {
                             });
                         }
                     }
-                    true
+                    None
                 }
-                _ => true,
+                _ => None,
             };
-            if !fits {
-                let reason = if cfg!(target_arch = "wasm32") {
-                    "resource exceeds device limit or canvas copy contract; fix: reduce dimensions or use canvas-sized RGBA8 COPY_SRC"
-                } else {
-                    "resource exceeds device limit; fix: reduce dimensions or readback buffer size"
-                };
+            if let Some(reason) = refused {
                 return Err(Refusal {
                     command_index: index as u32,
-                    reason: reason.into(),
+                    reason,
                 });
             }
         }

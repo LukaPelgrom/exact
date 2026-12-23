@@ -1,14 +1,4 @@
-use super::{Model, ONE};
-use std::time::{Duration, Instant};
-use wayland_client::globals::{registry_queue_init, GlobalList, GlobalListContents};
-use wayland_client::protocol::{
-    wl_buffer, wl_callback, wl_compositor, wl_keyboard, wl_pointer, wl_registry, wl_seat, wl_shm,
-    wl_shm_pool, wl_surface, wl_touch,
-};
-use wayland_client::{delegate_noop, Connection, Dispatch, EventQueue, QueueHandle, WEnum};
-use wayland_protocols::wp::cursor_shape::v1::client::{
-    wp_cursor_shape_device_v1, wp_cursor_shape_manager_v1,
-};
+use super::{Model, Rect, ONE};
 use wayland_protocols::wp::text_input::zv3::client::{
     zwp_text_input_manager_v3, zwp_text_input_v3,
 };
@@ -16,21 +6,13 @@ use wayland_protocols::wp::{
     fractional_scale::v1::client::{wp_fractional_scale_manager_v1, wp_fractional_scale_v1},
     viewporter::client::{wp_viewport, wp_viewporter},
 };
-use wayland_protocols::xdg::shell::client::{xdg_surface, xdg_toplevel, xdg_wm_base};
 
 #[path = "../../wayland/wire.rs"]
 mod wire;
-use wire::dispatch;
-
-// Wait for the worker or one frame callback, whichever comes first.
-// Only combine focus with activation when the entire click arrived together.
-fn defer_focus(click: bool, waiting: usize, immediate: bool, reply: bool) -> bool {
-    click && waiting == 0 && !immediate && !reply
-}
-
-fn ready(waiting: usize, wheel: bool, feedback: bool, reply: bool) -> bool {
-    waiting == 0 || waiting == 1 && (wheel || feedback && reply)
-}
+pub(in crate::desktop) use wire::Display;
+use wire::*;
+#[cfg(feature = "wayland-fields")]
+mod clipboard;
 
 /// What the seat reported, in the order it did, until the loop gives it to the session.
 pub(super) enum Input {
@@ -40,156 +22,187 @@ pub(super) enum Input {
     Compose(Box<zwp_text_input_v3::Event>),
     Modifiers(u32, u32, u32, u32),
     WindowFocus(bool),
-    KeyDown(u32),
+    KeyDown(u32, u32),
+    #[cfg(feature = "wayland-fields")]
+    Selection(
+        Option<wayland_client::protocol::wl_data_offer::WlDataOffer>,
+        Option<String>,
+    ),
     PointerDown(f32, f32),
     PointerUp(f32, f32),
     PointerLeave,
     PointerMove(f32, f32),
-    Wheel(f32, f32, f32),
+    Scroll(f32, f32, f32, bool),
     TouchDown(i32, f32, f32),
     TouchMove(i32, f32, f32),
     TouchUp(i32),
     TouchCancel,
 }
 
+pub(super) struct Contact {
+    down: (f32, f32),
+    last: (f32, f32),
+    dragging: bool,
+}
+
+impl Contact {
+    fn new(x: f32, y: f32) -> Self {
+        Self {
+            down: (x, y),
+            last: (x, y),
+            dragging: false,
+        }
+    }
+    fn motion(&mut self, x: f32, y: f32) -> Option<f32> {
+        let (_, old) = std::mem::replace(&mut self.last, (x, y));
+        if self.dragging {
+            return Some(old - y);
+        }
+        let (dx, dy) = (x - self.down.0, y - self.down.1);
+        self.dragging = dx.hypot(dy) > crate::TOUCH_SLOP;
+        self.dragging.then_some(-dy)
+    }
+}
+
 /// A third slot lets one input frame follow a pending commit without reusing busy storage.
 struct Buffers {
+    edit: u64,
     pages: memmap2::MmapMut,
     last: Option<(usize, i32)>,
+    controls: Option<Footprint>,
     size: (u32, u32),
     each: [(wl_buffer::WlBuffer, bool); 3],
 }
 
-struct Surface {
-    surface: wl_surface::WlSurface,
-    shm: wl_shm::WlShm,
+type Footprint = ((usize, u64, (u32, u32)), Rect);
+fn span(a: Rect, b: Rect) -> Rect {
+    let (x, y) = (a.x.min(b.x), a.y.min(b.y));
+    Rect::new(
+        x,
+        y,
+        (a.x + a.w).max(b.x + b.w) - x,
+        (a.y + a.h).max(b.y + b.h) - y,
+    )
+}
+fn redraw(last: Option<Footprint>, next: Option<Footprint>, size: (u32, u32)) -> Option<Rect> {
+    let (before, old) = last?;
+    let (key @ (_, _, view), new) = next?;
+    let area = (before == key).then(|| span(old, new))?;
+    // Grid rounds to the nearest pixel. Include both sides of a scaled edge.
+    let pixels = crate::frame::Grid::new(view, size).rect(area);
+    Some(pixels.inset([-i32::from(view != size); 4]))
+}
+
+fn controls(views: &[super::Placed], header: Rect) -> Option<Rect> {
+    views
+        .iter()
+        .map(|p| p.clip)
+        .chain([header])
+        .filter(|r| !r.is_empty())
+        .reduce(span)
+}
+
+impl Model {
+    // Every control, including focus and scroll indicators, paints inside its clip.
+    fn footprint(&self, page: usize) -> Option<Footprint> {
+        let header = Rect::new(0, 0, self.viewport.0 as i32, self.bar_height());
+        let key = (page, self.ground_revision, self.viewport);
+        let area = controls(&self.placed, header)?;
+        self.first.is_none().then_some((key, area))
+    }
+}
+
+struct Output {
+    #[cfg(feature = "wayland-fields")]
+    clipboard: Option<Box<clipboard::Clipboard>>,
     viewport: Option<wp_viewport::WpViewport>,
-    buffers: Option<Buffers>,
-    /// Pair the proposed size with its configure event before applying it.
-    asked: Option<(u32, u32)>,
-    configured: bool,
-    /// A `xdg_surface::Configure` was acknowledged and needs a `wl_surface.commit()`.
-    pending_configure: bool,
     /// A frame is with the compositor, which has not yet asked for the next.
     waiting: usize,
     urgent: bool,
-    feedback: bool,
-    input: Vec<Input>,
-    /// The seat's devices, each while the seat has one.
-    keyboard: Option<wl_keyboard::WlKeyboard>,
-    mouse: Option<wl_pointer::WlPointer>,
-    touch: Option<wl_touch::WlTouch>,
-    /// Where the pointer is on the surface.
-    pointer: (f32, f32),
-    /// What gives the pointer its image, where the compositor has it.
-    shapes: Option<wp_cursor_shape_manager_v1::WpCursorShapeManagerV1>,
-    cursor: Option<wp_cursor_shape_device_v1::WpCursorShapeDeviceV1>,
-    /// The key held down, by its code, and when it next repeats.
-    held: Option<(u32, Instant)>,
-    /// The compositor's repeat: how long a key is held before its first, and between each.
-    repeat: Option<(Duration, Duration)>,
-    closed: bool,
+    parallel: bool,
 }
 
-pub(in crate::desktop) struct Display {
-    globals: GlobalList,
-    queue: EventQueue<Surface>,
-    compositor: wl_compositor::WlCompositor,
-    shm: wl_shm::WlShm,
-    base: xdg_wm_base::XdgWmBase,
+impl Output {
+    // The first worker frame replaces the parallel opening. Let the next
+    // input draw without waiting for either of those two submissions.
+    fn request_frame(&mut self, opening: bool) -> bool {
+        let pace = !self.parallel && self.waiting < 2;
+        self.parallel &= opening;
+        pace
+    }
+
+    // Only combine focus with activation when the entire click arrived together.
+    fn defer_focus(&self, click: bool, configure: bool, reply: bool) -> bool {
+        click && self.waiting == 0 && !self.urgent && !configure && !reply
+    }
+
+    fn ready(&self, holding_focus: bool, reply: bool) -> bool {
+        self.waiting == 0 && (!holding_focus || reply) || self.urgent && self.waiting < 2
+    }
+
+    fn on_reply(&mut self, previous_edit: u64, edit: u64, busy: bool) {
+        self.urgent |= edit > previous_edit && !busy;
+    }
 }
 
-// Decide before starting the worker. Retain the negotiated objects so
-// presenting the first surface never needs another registry round trip.
 pub(in crate::desktop) fn prepare(connection: Connection) -> Option<Display> {
-    let (globals, queue) = registry_queue_init(&connection).ok()?;
-    let handle = queue.handle();
-    Some(Display {
-        compositor: globals.bind(&handle, 4..=6, ()).ok()?,
-        shm: globals.bind(&handle, 1..=1, ()).ok()?,
-        base: globals.bind(&handle, 1..=1, ()).ok()?,
-        globals,
-        queue,
-    })
+    Display::connect(connection).ok()
 }
 
 pub(super) fn run(
-    display: Display,
+    Display(globals, mut queue, shell): Display,
     host: &mut Model,
-    name: &str,
+    app_id: &str,
     text_input: bool,
 ) -> Result<(), String> {
-    let Display {
-        globals,
-        mut queue,
-        compositor,
-        shm,
-        base,
-    } = display;
     let handle = queue.handle();
     // A display with no seat shows the app and sends it no input. From version 3 a
     // device that leaves the seat can be let go.
     let seat: Option<wl_seat::WlSeat> = globals.bind(&handle, 3..=5, ()).ok();
-    // Some compositors send enter only at surface focus. Bind before mapping,
-    // but enable only for the lifetime of a focused editor.
-    let mut method = seat.filter(|_| text_input).and_then(|seat| {
+    // Bind before mapping. Some compositors send enter only at surface focus.
+    let editor = seat.as_ref().filter(|_| text_input);
+    #[cfg(feature = "wayland-fields")]
+    let clipboard = editor.and_then(|s| clipboard::Clipboard::bind(&globals, s, &handle));
+    let mut method = editor.and_then(|seat| {
         let manager: zwp_text_input_manager_v3::ZwpTextInputManagerV3 =
             globals.bind(&handle, 1..=1, ()).ok()?;
-        Some(super::composition::Method::new(manager.get_text_input(
-            &seat,
-            &handle,
-            (),
-        )))
+        let input = manager.get_text_input(seat, &handle, ());
+        Some(super::composition::Method::new(input))
     });
-    let shapes = globals.bind(&handle, 1..=1, ()).ok();
-    let surface = compositor.create_surface(&handle, ());
+    let surface = shell.compositor.create_surface(&handle, ());
     let fractions: Option<wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1> =
         globals.bind(&handle, 1..=1, ()).ok();
     let viewports: Option<wp_viewporter::WpViewporter> = globals.bind(&handle, 1..=1, ()).ok();
-    let units = fractions.zip(viewports).map(|(manager, views)| {
-        let density = manager.get_fractional_scale(&surface, &handle, ());
-        (views.get_viewport(&surface, &handle, ()), density)
+    let viewport = fractions.zip(viewports).map(|(manager, views)| {
+        let _density = manager.get_fractional_scale(&surface, &handle, ());
+        views.get_viewport(&surface, &handle, ())
     });
-    let shell = base.get_xdg_surface(&surface, &handle, ());
-    let window = shell.get_toplevel(&handle, ());
-    window.set_title(name.into());
-    window.set_app_id(name.into());
-    surface.commit();
-    let mut state = Surface {
-        surface,
-        shm,
-        viewport: units.map(|(view, _)| view),
-        buffers: None,
-        asked: None,
-        configured: false,
-        pending_configure: false,
+    let output = Output {
+        #[cfg(feature = "wayland-fields")]
+        clipboard,
+        viewport,
         waiting: 0,
         urgent: false,
-        feedback: false,
-        input: Vec::new(),
-        keyboard: None,
-        mouse: None,
-        touch: None,
-        pointer: (0.0, 0.0),
-        shapes,
-        cursor: None,
-        held: None,
-        repeat: None,
-        closed: false,
+        parallel: host.first.as_ref().is_some_and(|f| f.table.live),
     };
+    let mut state = Surface::open(&host.name, app_id, shell, surface, output, &handle);
 
+    let mut focus_until = None;
     loop {
         host.receive()?;
-        if state.configured
-            && (state.pending_configure
-                || ready(
-                    state.waiting,
-                    state.urgent,
-                    state.feedback,
-                    host.ack.is_some(),
-                ))
-        {
+        let output = &mut state.output;
+        if let Some(b) = &state.buffers {
+            output.on_reply(b.edit, host.frame.edit, b.each[0].1);
+        }
+        #[cfg(feature = "wayland-fields")]
+        if let Some(c) = &mut output.clipboard {
+            c.pump(host)
+        }
+        focus_until = focus_until.filter(|&at| at > Instant::now());
+        let ready = output.ready(focus_until.is_some(), host.ack.is_some());
+        if state.configured && (state.pending_configure || ready) {
             if host.dirty {
+                focus_until = None;
                 state.show(host, &handle)?;
             } else if state.pending_configure {
                 state.pending_configure = false;
@@ -200,19 +213,17 @@ pub(super) fn run(
             m.sync(host.editor.as_mut());
         }
         queue.flush().map_err(wire::lost)?;
-        let deadline = state
-            .held
-            .map(|(_, at)| at)
+        let repeat = state.held.map(|(_, at)| at);
+        let deadlines = [repeat, host.access_deadline(), focus_until]
             .into_iter()
-            .chain(host.access_deadline())
-            .min();
-        let wait = deadline.map(|at| {
-            let left = at.saturating_duration_since(Instant::now());
-            rustix::time::Timespec {
-                tv_sec: left.as_secs() as _,
-                tv_nsec: left.subsec_nanos() as _,
-            }
-        });
+            .flatten();
+        #[cfg(feature = "wayland-fields")]
+        let deadlines = deadlines.chain(state.output.clipboard.as_ref().and_then(|c| c.deadline()));
+        let wait = deadlines
+            .min()
+            .map(|at| at.saturating_duration_since(Instant::now()).try_into())
+            .transpose()
+            .map_err(wire::lost)?;
         state.wait(&mut queue, &host.woken, wait)?;
         if state.closed {
             return Ok(());
@@ -224,6 +235,7 @@ pub(super) fn run(
         let mut pressed = false;
         let mut click = false;
         for event in state.input.drain(..) {
+            focus_until = None;
             if host.first.is_some() && !matches!(event, Input::Resize(..) | Input::Scale(_)) {
                 if host.delayed.len() >= 512 {
                     return Err("input overflow before startup".into());
@@ -234,6 +246,12 @@ pub(super) fn run(
             match event {
                 Input::Resize(w, h) => host.resize(w, h, host.scale)?,
                 Input::Scale(scale) => host.resize(0, 0, scale)?,
+                // A finger owns the press and the scroll thumb until it lifts.
+                Input::PointerDown(..)
+                | Input::PointerUp(..)
+                | Input::PointerMove(..)
+                | Input::PointerLeave
+                    if host.touch.is_some() => {}
                 Input::PointerDown(x, y) => {
                     pressed = !host.dirty;
                     host.press(x, y, true);
@@ -243,84 +261,133 @@ pub(super) fn run(
                     pressed = false;
                     host.press(x, y, false);
                 }
-                Input::Wheel(x, y, dy) => {
-                    host.wheel(x, y, dy);
-                    state.urgent = host.dirty;
+                Input::Scroll(x, y, dy, finger) => {
+                    host.scroll_by(x, y, dy, finger);
+                    state.output.urgent = host.dirty;
                 }
                 Input::PointerLeave => {
                     host.held = None;
                     host.thumb = None;
                 }
-                Input::PointerMove(x, y) => {
-                    if host.thumb.is_some() {
-                        host.drag_thumb(y);
-                    } else if host.held.is_some() {
-                        host.point_field(x, true);
+                Input::PointerMove(_, y) if host.thumb.is_some() => host.drag_thumb(y),
+                Input::PointerMove(x, _) if host.held.is_some() => host.point_field(x, true),
+                Input::KeyDown(code, _serial) => {
+                    #[cfg(feature = "wayland-fields")]
+                    if let Some(c) = &mut state.output.clipboard {
+                        if c.shortcut(host, code, _serial, &handle) {
+                            continue;
+                        }
+                    }
+                    host.key(code, false);
+                }
+                #[cfg(feature = "wayland-fields")]
+                Input::Selection(offer, mime) => {
+                    if let Some(c) = &mut state.output.clipboard {
+                        c.select(offer, mime)
                     }
                 }
-                Input::KeyDown(code) => host.key(code),
                 Input::Compose(event) => {
                     if let Some(m) = &mut method {
                         m.receive(host, *event);
                     }
                 }
-                Input::Map(map) => host.keyboard = map,
+                Input::Map(map) => {
+                    if let Some(e) = &mut host.editor {
+                        e.compose = Default::default();
+                    }
+                    host.keyboard = map;
+                }
                 Input::Modifiers(d, l, k, g) => {
                     if let Some(map) = &mut host.keyboard {
                         map.masks(d, l, k, g)
                     }
                 }
-                Input::WindowFocus(active) => host.window_focus(active),
+                Input::WindowFocus(active) => {
+                    #[cfg(feature = "wayland-fields")]
+                    if let Some(c) = state.output.clipboard.as_mut().filter(|_| !active) {
+                        c.select(None, None)
+                    }
+                    host.window_focus(active);
+                }
                 Input::TouchDown(id, x, y) if host.touch.is_none() => {
-                    host.touch = Some((id, x, y));
+                    host.touch = Some((id, Contact::new(x, y)));
                     host.press(x, y, true);
                 }
-                Input::TouchMove(id, x, y) if host.touch.is_some_and(|t| t.0 == id) => {
-                    let (_, _, old) = host.touch.replace((id, x, y)).unwrap();
-                    if (y - old).abs() > 1. || host.held.is_none() {
+                Input::TouchMove(id, x, y) => {
+                    let Some((_, touch)) = host.touch.as_mut().filter(|t| t.0 == id) else {
+                        continue;
+                    };
+                    if host.thumb.is_some() {
+                        host.drag_thumb(y);
+                    } else if let Some(dy) = touch.motion(x, y) {
+                        let (x, y) = touch.down;
                         host.held = None;
-                        host.wheel(x, y, old - y);
+                        host.scroll_by(x, y, dy, true);
                     }
                 }
-                Input::TouchUp(id) if host.touch.is_some_and(|t| t.0 == id) => {
-                    let (_, x, y) = host.touch.take().unwrap();
-                    host.press(x, y, false);
+                Input::TouchUp(id) => {
+                    if let Some((_, touch)) = host.touch.take_if(|t| t.0 == id) {
+                        host.press(touch.down.0, touch.down.1, false);
+                    }
                 }
                 Input::TouchCancel => {
                     host.touch = None;
                     host.held = None;
+                    host.thumb = None;
                 }
                 _ => {}
             }
         }
         if host.dirty
-            && defer_focus(
-                click,
-                state.waiting,
-                state.pending_configure || state.urgent,
-                host.ack.is_some(),
-            )
+            && state
+                .output
+                .defer_focus(click, state.pending_configure, host.ack.is_some())
         {
-            // Request a callback without attaching a second full-size buffer.
-            // Even a no-op action must leave focus visible.
-            state.surface.frame(&handle, ());
-            state.waiting = 1;
-            state.feedback = true;
-            state.surface.commit();
+            // An idle compositor can answer an empty commit before the worker.
+            // Let the reply wake us, with a deadline for slow or no-op actions.
+            focus_until = Some(Instant::now() + Duration::from_millis(4));
         }
         if let (Some((code, at)), Some((_, period))) = (state.held, state.repeat) {
             if Instant::now() >= at {
-                host.key(code);
+                host.key(code, true);
                 state.held = Some((code, Instant::now() + period));
             }
         }
     }
 }
 impl Input {
+    const AXIS: fn(f32, f32, f32, bool) -> Self = Self::Scroll;
+    const KEY_DOWN: fn(u32, u32) -> Self = Self::KeyDown;
+    const RESIZE: Option<fn(u32, u32) -> Self> = Some(Self::Resize);
+    const KEY_UP: Option<fn(u32) -> Self> = None;
+    fn repeats(code: u32) -> bool {
+        !matches!(
+            code,
+            15 | 28 | 29 | 42 | 54 | 56 | 58 | 96 | 97 | 100 | 125 | 126
+        )
+    }
     const KEYBOARD_LEFT: Self = Self::WindowFocus(false);
 }
 
 impl Surface {
+    fn keyboard_event(&mut self, event: wl_keyboard::Event) {
+        use wl_keyboard::{Event, KeymapFormat};
+        self.input.push(match event {
+            Event::Keymap { fd, format, size } => Input::Map(match format {
+                WEnum::Value(KeymapFormat::XkbV1) => super::keyboard::Keyboard::read(fd, size),
+                _ => None,
+            }),
+            Event::Modifiers {
+                mods_depressed: depressed,
+                mods_latched: latched,
+                mods_locked: locked,
+                group,
+                ..
+            } => Input::Modifiers(depressed, latched, locked, group),
+            Event::Enter { .. } => Input::WindowFocus(true),
+            _ => return,
+        });
+    }
     fn motion(&mut self, x: f32, y: f32) {
         self.pointer = (x, y);
         self.input.push(Input::PointerMove(x, y));
@@ -332,16 +399,18 @@ impl Surface {
         let size = host.physical()?;
         let bytes = (size.0 * size.1 * 4) as usize;
         if self.buffers.as_ref().map(|b| b.size) != Some(size) {
-            let (file, each) = self.pool(size, handle)?;
+            let (file, each) = self.pool(size, wl_shm::Format::Xrgb8888, handle)?;
             // SAFETY: this pool owns a fresh file of fixed length. Write only
             // released buffers. Replacing the pool also replaces the mapping.
             let pages = unsafe { memmap2::MmapMut::map_mut(&file) }
                 .map_err(|e| format!("could not map the window buffers: {e}"))?;
             if let Some(old) = self.buffers.replace(Buffers {
+                edit: 0,
                 pages,
                 size,
                 each,
                 last: None,
+                controls: None,
             }) {
                 for (buffer, _) in old.each {
                     buffer.destroy();
@@ -357,24 +426,30 @@ impl Surface {
         let prior = buffers.last.and_then(|(index, top)| {
             (free == index && host.passive_scroll && host.ack.is_none()).then_some(top)
         });
-        buffers.last = host.write(page, prior)?.map(|top| (free, top));
+        let next = host.footprint(free);
+        let full = Rect::new(0, 0, size.0 as i32, size.1 as i32);
+        let damage = redraw(buffers.controls, next, size)
+            .map(|r| r.intersect(full))
+            .filter(|r| !r.is_empty() && *r != full);
+        buffers.last = host.write(page, prior, damage)?.map(|top| (free, top));
+        buffers.controls = next;
+        buffers.edit = host.frame.edit;
         buffers.each[free].1 = true;
-        if let Some(view) = &self.viewport {
+        if let Some(view) = &self.output.viewport {
             view.set_destination(host.viewport.0 as i32, host.viewport.1 as i32);
         } else {
             self.surface.set_buffer_scale((host.scale / ONE) as i32);
         }
         self.surface.attach(Some(&buffers.each[free].0), 0, 0);
-        self.surface
-            .damage_buffer(0, 0, size.0 as i32, size.1 as i32);
-        if self.waiting < 2 {
+        let r = damage.unwrap_or(full);
+        self.surface.damage_buffer(r.x, r.y, r.w, r.h);
+        if self.output.request_frame(host.first.is_some()) {
             self.surface.frame(handle, ());
-            self.waiting += 1;
+            self.output.waiting += 1;
         }
         self.surface.commit();
         self.pending_configure = false;
-        self.urgent = false;
-        self.feedback = false;
+        self.output.urgent = false;
         host.present()
     }
 }
@@ -389,7 +464,7 @@ dispatch!(
 );
 dispatch!(wl_surface::WlSurface, (), |state, _, event, _| {
     if let wl_surface::Event::PreferredBufferScale { factor } = event {
-        if state.viewport.is_none() {
+        if state.output.viewport.is_none() {
             state
                 .input
                 .push(Input::Scale((factor.max(1) as u32).saturating_mul(ONE)));
@@ -410,87 +485,7 @@ dispatch!(
 );
 dispatch!(wl_callback::WlCallback, (), |state, _, event, _| {
     if let wl_callback::Event::Done { .. } = event {
-        state.waiting -= 1;
-    }
-});
-
-dispatch!(xdg_surface::XdgSurface, (), |state, shell, event, _| {
-    if let xdg_surface::Event::Configure { serial } = event {
-        shell.ack_configure(serial);
-        if let Some((w, h)) = state.asked.take() {
-            state.input.push(Input::Resize(w, h));
-        }
-        state.configured = true;
-        state.pending_configure = true;
-    }
-});
-
-dispatch!(xdg_toplevel::XdgToplevel, (), |state, _, event, _| {
-    match event {
-        // A zero dimension leaves that choice to the app.
-        xdg_toplevel::Event::Configure { width, height, .. } if width >= 0 && height >= 0 => {
-            state.asked = Some((width as u32, height as u32));
-        }
-        xdg_toplevel::Event::Close => state.closed = true,
-        _ => {}
-    }
-});
-
-dispatch!(wl_keyboard::WlKeyboard, (), |state, _, event, _| {
-    match event {
-        wl_keyboard::Event::Keymap { fd, format, size } => {
-            let keyboard = match format {
-                WEnum::Value(wl_keyboard::KeymapFormat::XkbV1) => {
-                    super::keyboard::Keyboard::read(fd, size)
-                }
-                _ => None,
-            };
-            state.input.push(Input::Map(keyboard));
-        }
-        wl_keyboard::Event::Modifiers {
-            mods_depressed,
-            mods_latched,
-            mods_locked,
-            group,
-            ..
-        } => {
-            state.input.push(Input::Modifiers(
-                mods_depressed,
-                mods_latched,
-                mods_locked,
-                group,
-            ));
-        }
-        wl_keyboard::Event::Key {
-            key: code,
-            state: WEnum::Value(wl_keyboard::KeyState::Pressed),
-            ..
-        } => {
-            state.input.push(Input::KeyDown(code));
-            // A modifier does not repeat, and does not end the repeat of the key held.
-            if !matches!(
-                code,
-                15 | 28 | 29 | 42 | 54 | 56 | 58 | 96 | 97 | 100 | 125 | 126
-            ) {
-                let first = state.repeat.map(|(first, _)| first);
-                state.held = first.map(|first| (code, Instant::now() + first));
-            }
-        }
-        wl_keyboard::Event::Key { key: code, .. } => {
-            if state.held.is_some_and(|(held, _)| held == code) {
-                state.held = None;
-            }
-        }
-        // A rate of none turns repeat off.
-        wl_keyboard::Event::RepeatInfo { rate, delay } => {
-            state.repeat = crate::wayland::repeat_info(rate, delay, &mut state.held);
-        }
-        wl_keyboard::Event::Enter { .. } => state.input.push(Input::WindowFocus(true)),
-        wl_keyboard::Event::Leave { .. } => {
-            state.held = None;
-            state.input.push(Input::KEYBOARD_LEFT);
-        }
-        _ => {}
+        state.output.waiting -= 1;
     }
 });
 

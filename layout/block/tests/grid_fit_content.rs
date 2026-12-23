@@ -171,6 +171,39 @@ fn positioned_margins_credit_clearance_only_at_padding_edges() {
 }
 
 #[test]
+fn a_nested_absolute_box_fits_from_its_static_position_in_the_grid_area() {
+    use GridLine::Line;
+    use LengthValue::Px;
+    for budget in [1, u32::MAX] {
+        for (column, padding, start) in [(2, 0, 100), (1, 50, 50)] {
+            let mut tree = SimpleTree::default();
+            let mut grid = BoxStyle {
+                display: Display::Grid,
+                position: Position::Relative,
+                ..sized(200., 40.)
+            };
+            grid.grid.columns = vec![GridTrackSize::Length(Px(100.)); 2];
+            grid.padding[3] = Px(padding as f32);
+            let root = tree.insert(None, grid);
+            let mut item = block();
+            item.grid_item.placement[0] = [Line(column), Line(column + 1)];
+            let parent = tree.insert(Some(root), item.clone());
+            item.position = Position::Absolute;
+            let child = tree.insert(Some(parent), item);
+            tree.set_text(child, "XX XX".into());
+            let mut job = session(tree);
+            job.start(root, space(200 + padding), Solver::Grid).unwrap();
+            let id = finish(&mut job, budget).root;
+            let grid = job.arena().get(id);
+            let placed = grid.children.get(1).unwrap();
+            let f = job.arena().get(placed.fragment);
+            assert_eq!(f.node, child);
+            assert_eq!((placed.offset.x, f.size.width), (px(start), px(80)));
+        }
+    }
+}
+
+#[test]
 fn positioned_stretch_fits_the_space_left_by_insets() {
     use LengthValue::{Auto, Keyword, Percent, Px};
     let stretch = Keyword(SizeKeyword::Stretch);
@@ -1162,6 +1195,123 @@ fn stretch_subtracts_the_margins_kept_inside_the_parent_at_both_budgets() {
             canonicalize_fragment_tree(job.arena(), id)
         };
         assert_eq!(layout(1), layout(u32::MAX));
+    }
+}
+
+#[test]
+fn a_float_can_stop_margin_collapse_without_changing_the_stretch_fit() {
+    use LengthValue::{Keyword, Px};
+    for budget in [1, u32::MAX] {
+        let positions = |display, width, clear| {
+            let mut tree = SimpleTree::default();
+            let root = tree.insert(None, block());
+            let parent = tree.insert(Some(root), sized(100., 100.));
+            tree.insert(
+                Some(parent),
+                BoxStyle {
+                    float: FloatSide::Left,
+                    ..sized(30., 30.)
+                },
+            );
+            tree.insert(
+                Some(parent),
+                BoxStyle {
+                    display,
+                    clear,
+                    size: [Px(width), Keyword(SizeKeyword::Stretch)],
+                    margin: [Px(50.), Px(0.), Px(0.), Px(0.)],
+                    ..block()
+                },
+            );
+            let mut job = session(tree);
+            let id = run(&mut job, root, 100, budget).root;
+            let root = job.arena().get(id);
+            let parent = root.children.get(0).unwrap();
+            let outer = job.arena().get(parent.fragment);
+            let child = outer.children.get(1).unwrap();
+            let height = job.arena().get(child.fragment).size.height;
+            [parent.offset.y, child.offset.y, height]
+        };
+        let beside = [px(50), px(0), px(100)];
+        let below = [px(0), px(30), px(100)];
+        assert_eq!(
+            [
+                positions(Display::Block, 71., ClearSide::Right),
+                positions(Display::Block, 71., ClearSide::Both),
+                positions(Display::FlowRoot, 70., ClearSide::None),
+                positions(Display::FlowRoot, 71., ClearSide::None),
+            ],
+            [beside, below, beside, below],
+            "budget {budget}"
+        );
+    }
+}
+
+#[test]
+fn a_collapsing_margin_can_take_the_next_group_past_an_earlier_float() {
+    for (width, margin, y, float_x, float_y, item_y) in [
+        (70., 11., 18, 30, 0, 30),
+        (70., 12., 30, 0, 0, 0),
+        (70., -34., -16, 30, 16, 0),
+        (80., -34., -16, 30, 16, 0),
+    ] {
+        let mut tree = SimpleTree::default();
+        let root = tree.insert(None, block());
+        let float = BoxStyle {
+            float: FloatSide::Left,
+            ..sized(30., 30.)
+        };
+        tree.insert(Some(root), float.clone());
+        tree.insert(Some(root), sized(100., 18.));
+        let group = tree.insert(Some(root), block());
+        tree.insert(Some(group), float);
+        let mut item = sized(width, 16.);
+        item.display = Display::FlowRoot;
+        item.margin[0] = LengthValue::Px(margin);
+        tree.insert(Some(group), item);
+        let mut job = session(tree);
+        let id = run(&mut job, root, 100, 1).root;
+        let root = job.arena().get(id);
+        let group = root.children.get(2).unwrap();
+        assert_eq!(group.offset.y, px(y));
+        let placed = job.arena().get(group.fragment);
+        assert_eq!(placed.children.get(0).unwrap().offset.x, px(float_x));
+        assert_eq!(placed.children.get(0).unwrap().offset.y, px(float_y));
+        assert_eq!(placed.children.get(1).unwrap().offset.y, px(item_y));
+    }
+}
+
+#[test]
+fn the_hypothetical_cleared_edge_keeps_a_negative_sibling_margin() {
+    for (margin, y, inside) in [(11., 17, 13), (13., 30, 0)] {
+        let mut tree = SimpleTree::default();
+        let root = tree.insert(None, block());
+        tree.insert(
+            Some(root),
+            BoxStyle {
+                float: FloatSide::Left,
+                ..sized(30., 30.)
+            },
+        );
+        let mut earlier = sized(100., 20.);
+        earlier.margin[2] = LengthValue::Px(-3.);
+        tree.insert(Some(root), earlier);
+        let group = tree.insert(Some(root), block());
+        let mut cleared = block();
+        cleared.clear = ClearSide::Both;
+        cleared.margin[0] = LengthValue::Px(8.);
+        let child = tree.insert(Some(group), cleared);
+        let mut inner = sized(12., 9.);
+        inner.margin[0] = LengthValue::Px(margin);
+        tree.insert(Some(child), inner);
+        let mut job = session(tree);
+        let root = run(&mut job, root, 100, 1).root;
+        let outer = job.arena().get(root);
+        let placed = outer.children.get(2).unwrap();
+        assert_eq!(placed.offset.y, px(y));
+        let group = job.arena().get(placed.fragment);
+        assert_eq!(group.size.height, px(inside + 9));
+        assert_eq!(group.children.get(0).unwrap().offset.y, px(inside));
     }
 }
 

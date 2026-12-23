@@ -41,7 +41,7 @@
   ([a REST server](rest-backend.md)). **`host.web.head`**: [a website](website.md).
 - **`host.ios.appClip`** `{}`: an App Clip too (`id` `<app id>.Clip` by default; each
   `applinks:` domain is its `appclips:` one).
-- **Apple metadata:** grants derive keys ([permissions](permissions.md)), including
+- **Apple metadata:** grants derive keys, including
   `device.photos-add purpose.savePhoto` for `NSPhotoLibraryAddUsageDescription`.
   `host.ios` and `host.macos` dictionaries `infoPlist` and `entitlements` refuse
   every key; see [bundle metadata](../reference.md#apple-bundle-metadata).

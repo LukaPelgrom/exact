@@ -1,4 +1,5 @@
 use super::*;
+use std::fmt::Write as _;
 
 #[allow(dead_code)]
 #[path = "../tests/support/activation.rs"]
@@ -106,6 +107,40 @@ fn seeded_plain_heading_hooks_refuse_missing_and_duplicate_anchors() {
     }
     assert_route_hook_seeds(&source, HEADING_CHILD, &[(HEADING_CHILD, "")]);
 }
+
+#[test]
+fn a_box_in_the_slot_of_a_shared_component_is_found_by_its_use() {
+    let lines = "      text \"Line\"\n".repeat(80);
+    let source = format!(
+        r#"routes nav:
+  home "/"
+component App:
+  view:
+    column:
+      Pane()
+      Pane()
+component Pane:
+  view:
+    column:
+      Card():
+        column overflow-y="auto":
+          text "Top"
+{lines}component Card:
+  slot
+  view:
+    column:
+      children
+"#
+    );
+    let plan = contract::compile(&source).unwrap();
+    let plan = Plan::new(&plan);
+    let boxes = scroll_kinds(&plan);
+    assert!(boxes[0] * 10 < plan.nodes.len(), "{boxes:?}");
+    let selector = crate::route_scroll::scroll_selector(&plan, &boxes, false);
+    let uses = format!(r#"[data-k^="n{}:"]"#, boxes[0]);
+    assert!(selector.contains(&uses), "{selector}");
+}
+
 #[test]
 fn route_source_stays_within_its_ceiling() {
     crate::recorded::assert_route_source(&crate::recorded::ratchets());
@@ -346,9 +381,7 @@ fn a_live_single_stack_uses_the_open_branch_only_for_open() {
     }
 }
 
-#[test]
-fn route_projection_lowers_a_viewport_derive_chain_on_workers() {
-    use std::fmt::Write as _;
+fn project_viewport_on_workers(derives: &str, view: &str) -> String {
     let mut source = String::from(
         r#"type View = { width: number }
 routes nav:
@@ -365,9 +398,7 @@ component App:
   state d0 = 0
 ",
     );
-    for n in 1..=32 {
-        writeln!(source, "  derive d{n} = d{} + screen.width", n - 1).unwrap();
-    }
+    source.push_str(derives);
     source.push_str(
         r#"  action follow(url: string):
     nav = go(nav, url)
@@ -378,25 +409,89 @@ component App:
       for e in stack(nav) key=e.id:
         column(navigationKey=`${e.id}`):
           button("Add", press=inc)
-          text(`${d32}`)
 "#,
     );
-    let (_dir, mut request) = crate::regressions_tests::fixture(&source);
-    request.development = false;
-    let mut census = Census::default();
-    std::rc::Rc::get_mut(&mut census.publication_work)
-        .unwrap()
-        .available_threads = Some(4);
-    let site = crate::prepare_recorded(&request, &mut census).unwrap();
-    assert_eq!(census.publication_work.projection_threads.borrow().len(), 4);
-    let page = std::str::from_utf8(&site.files["p15/index.html"]).unwrap();
-    for id in 0..32 {
-        assert_eq!(
-            page.matches(&format!("function d{id}(")).count(),
-            1,
-            "d{id}"
-        );
+    source.push_str(view);
+    let publish = || {
+        let (_dir, mut request) = crate::regressions_tests::fixture(&source);
+        request.development = false;
+        let mut census = Census::default();
+        std::rc::Rc::get_mut(&mut census.publication_work)
+            .unwrap()
+            .available_threads = Some(4);
+        let mut site = crate::prepare_recorded(&request, &mut census).unwrap();
+        assert_eq!(census.publication_work.projection_threads.borrow().len(), 4);
+        String::from_utf8(site.files.remove("p15/index.html").unwrap()).unwrap()
+    };
+    // Publish on Rust's default 2 MiB thread stack, which a session worker has,
+    // whatever `RUST_MIN_STACK` gives the test's own thread.
+    let caller = std::thread::Builder::new().stack_size(2 << 20);
+    std::thread::scope(|scope| caller.spawn_scoped(scope, publish).unwrap().join().unwrap())
+}
+
+#[test]
+fn route_projection_lowers_a_viewport_derive_chain_on_workers() {
+    let mut derives = String::new();
+    for n in 1..=32 {
+        writeln!(derives, "  derive d{n} = d{} + screen.width", n - 1).unwrap();
     }
+    let page = project_viewport_on_workers(&derives, "          text(`${d32}`)\n");
+    for id in 0..32 {
+        let declaration = format!("function d{id}(");
+        assert_eq!(page.matches(&declaration).count(), 1, "{declaration}");
+    }
+}
+
+fn check_conditional_columns(depth: usize, leaf: &str) {
+    let mut view = String::new();
+    let mut indent = "          ".to_owned();
+    for n in 1..=depth {
+        writeln!(view, "{indent}if d0 < {n}:\n{indent}  column:").unwrap();
+        indent.push_str("    ");
+    }
+    writeln!(view, "{indent}{leaf}").unwrap();
+    let page = project_viewport_on_workers("", &view);
+    let (markup, script) = page.split_once("</main>").unwrap();
+    assert!(markup.contains(">390</div>"));
+    assert!(script.contains(&format!("s0<{depth}")));
+    assert!(script.contains("s0+resources[0].value[0]"));
+}
+
+/// The longest chain a view may inline: 32 components that each pass `value` on.
+fn forwarding_components() -> String {
+    let mut view = String::from("C0(value=d0 + screen.width)\n");
+    for n in 0..32 {
+        writeln!(view, "component C{n}(value: number):").unwrap();
+        writeln!(view, "  view:\n    if value > {n}:").unwrap();
+        if n == 31 {
+            view.push_str("      text(`${value}`)\n");
+        } else {
+            writeln!(view, "      C{}(value=value)", n + 1).unwrap();
+        }
+    }
+    view
+}
+
+#[test]
+fn route_projection_lowers_conditional_columns_on_workers() {
+    check_conditional_columns(80, "text(`${d0 + screen.width}`)");
+}
+
+#[test]
+fn route_projection_forwards_props_on_workers() {
+    check_conditional_columns(1, &forwarding_components());
+}
+
+#[test]
+#[ignore = "hourly: 126 conditional columns publish on workers"]
+fn route_projection_lowers_nested_conditionals_on_workers() {
+    check_conditional_columns(126, "text(`${d0 + screen.width}`)");
+}
+
+#[test]
+#[ignore = "hourly: the forwarding components publish under 110 conditional columns"]
+fn route_projection_forwards_props_through_conditional_components() {
+    check_conditional_columns(110, &forwarding_components());
 }
 
 #[test]
@@ -591,3 +686,6 @@ fn seeded_workspace_tables_agree_on_canonical_paths() {
 
 #[path = "publication_work_tests.rs"]
 mod publication_work;
+
+#[path = "router_read_tests.rs"]
+mod router_reads;

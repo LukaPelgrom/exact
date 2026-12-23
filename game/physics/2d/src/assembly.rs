@@ -16,21 +16,6 @@ pub(super) type Solid = (u32, Moment);
 /// first refusal on its path.
 pub(super) type Walk = (Entity, Result<Pose, StepError>);
 
-/// Locate the owning root and the child pose in that root's local frame.
-pub(super) fn owner(w: &World, e: Entity) -> Result<Option<(Entity, Pose)>, StepError> {
-    let mut local = Ok(Pose::IDENTITY);
-    let mut root = e;
-    while !w.has::<RigidBody2D>(root) {
-        let Some(parent) = w.parent(root) else {
-            return Ok(None);
-        };
-        let pose = w.get::<Transform>(root).map_or(Pose::IDENTITY, |p| p.0);
-        local = local.and_then(|local| planar(pose).map(|pose| pose.compose(local)));
-        root = parent;
-    }
-    Ok(Some((root, local?)))
-}
-
 /// Derive the mass once per dirty root (LLP 1188 D1). Sensors and surfaces
 /// have no area. Each solid's moment is taken in its collider's own frame,
 /// its centroid carried into the root frame by the collider offset and the

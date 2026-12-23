@@ -1,6 +1,41 @@
 use super::*;
 
 #[test]
+fn ios_once_reports_the_stamped_target_and_discards_the_bundle() {
+    let app = tempfile::tempdir().unwrap();
+    let sim = HumanSimulator {
+        udid: "probe".into(),
+        name: "iPhone".into(),
+        runtime: "SimRuntime.iOS-18-0".into(),
+        state: "Shutdown".into(),
+        device_type: "iPhone".into(),
+    };
+    let mut output = None;
+    let outcome = stamp_ios_once(app.path(), &sim, true, |dir| {
+        output = Some(dir.to_owned());
+        fs::create_dir(dir.join("Hello.app"))?;
+        assert_eq!(interactive::read_remembered(app.path()), None);
+        Ok(())
+    });
+    assert!(!output.unwrap().exists());
+    assert_eq!(
+        interactive::read_remembered(app.path()).as_deref(),
+        Some("probe")
+    );
+    assert_eq!(Verdict::of(&outcome.findings, false).exit_code(), 0);
+    assert_eq!(
+        outcome.result,
+        json!({
+            "host": "ios", "url": null, "interactive": false, "rebuilds": 1,
+            "simulator": {"name": "iPhone", "runtime": "SimRuntime.iOS-18-0", "udid": "probe"}
+        })
+    );
+    assert!(outcome
+        .text
+        .contains("iOS build passed for iPhone (iOS 18.0, probe)"));
+}
+
+#[test]
 fn only_interactive_ios_refuses_an_http_source() {
     let temp = tempfile::tempdir().unwrap();
     let dir = temp.path();
@@ -34,6 +69,10 @@ component App:
         "{error}"
     );
     assert!(!error.contains("example.org"), "{error}");
+
+    let once = crate::run(&["dev", "ios", "--once"].map(String::from), dir);
+    assert_eq!(once.exit_code, 3);
+    assert_eq!(once.findings[0].message, error);
 
     fs::write(app, "component App:\n  view:\n    text \"Ready\"").unwrap();
     Resident::preflight_interactive(DEV_SESSION, dir).unwrap();

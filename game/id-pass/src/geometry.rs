@@ -626,7 +626,7 @@ fn rasterize_items(
 
     for item in items {
         let encoded = encode_id(item.id)?;
-        for tri in item.indices.chunks_exact(3) {
+        for tri in item.indices.as_chunks::<3>().0 {
             let verts = [
                 item.vertices[tri[0] as usize],
                 item.vertices[tri[1] as usize],

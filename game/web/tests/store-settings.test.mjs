@@ -22,7 +22,7 @@ async function host(make = page, blobs = new Map()) {
   const launch = async () => {
     const keeper = await make({ KeyA: 'left' }, config, storage);
     const controls = keeper.controls({
-      request: async () => Uint8Array.of(4), release() {}, held: new Set(), contacts: new Map(), stop() {},
+      request: async () => Uint8Array.of(4), release() {}, stop() {},
     });
     return { keeper, ...controls };
   };

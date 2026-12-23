@@ -1,0 +1,10 @@
+check = "cargo test -p exact-android-tool --lib native_views::"
+measured_ms = 2629
+budget_ms = 5300
+readings_ms = [2629, 2445, 2385, 2368, 2484]
+
+gate = true
+
+paths = ["android/hybrid/app/src/main/AndroidManifest.xml", "android/hybrid/app/src/main/java/exact/android", "android/hybrid/build.sh", "android/hybrid/compile/plan.rs", "android/hybrid/compile/windows.rs", "android/hybrid/tests/fixtures/account", "android/session/java/dev/exact/core/ExactDelivery.java", "android/tool", "modules/packages/notifications/android/AndroidManifest.xml", "modules/schema", "piece-table/src", "pieces.toml", "rust-toolchain.toml", "toolchain/android", "toolchain/device"]
+
+reason = "Library archives, resources, permissions and provider sources are staged for an app's native views with seeded inputs and no SDK."

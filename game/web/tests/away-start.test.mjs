@@ -139,7 +139,7 @@ for (const assets of [false, true]) test(`exhausted recovery leaves the last kee
 });
 
 for (const assets of [false, true]) for (const [name, before, after, refusal] of [
-  ['telling at show', 'if (away && returning) waking = true;', 'if (away && returning) { waking = true; tellAway(); }', /show: wake tells nothing yet/],
+  ['telling at show', 'if (away && suspended && !data.value) waking = true;', 'if (away && suspended && !data.value) { waking = true; tellAway(); }', /show: wake tells nothing yet/],
   ['telling after a rejected acquisition', 'enqueue(recover); return;', 'tellAway(); enqueue(recover); return;', /first replacement reject: wake tells nothing yet/],
 ]) test(`wake check refuses ${name}, assets=${assets}`, async () => {
   const worker = source.replace(before, after); assert.notEqual(worker, source);

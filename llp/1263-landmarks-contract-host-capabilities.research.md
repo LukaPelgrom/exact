@@ -342,7 +342,11 @@ On the foldable simulator, launch Map expanded, close the device and reopen it. 
 
 Measure the active window. The default screenshot API returned the cover size rotated while the app occupied the expanded display. In the 951 by 669 window the badge button ended 50 points above the bottom, and in the 466 by 678 window it ended 48 points above it. Its right edge stayed 113 points from the window edge. Showing and hiding the badges changed the accessible label and preserved the button frame. With the badges visible, drag 108 points to the right across the exposed map. Two markers moved 98 points while the button and first badge stayed fixed (LLP 1263.000 D1).
 
-In a 900 by 700 AppKit window, hiding and restoring the toolbar changed the map’s top safe inset from 52 to 32 points and back. The map retained its 580 by 700 frame. Its center and span changed and returned to their original values. The badge group stayed 16 points from the bottom and right. MapKit resolved 21 places. In the separate Info sheet, resizing from 900 by 700 to 390 by 620 and back changed the map width from 820 to 310 points and back. The sheet’s top inset stayed zero and the map stayed centered on the selected place. The measurements cover native geometry and annotations. Tile rendering on macOS remains unverified.
+On macOS 27.0.1, open Map with the badges visible. Resize the content view from 900 by 700 points to 840 by 540 and back. The map measured 580 by 700, then 520 by 540, then 580 by 700. With the default window style the map began below the toolbar and reported a zero top safe inset. With `viewport-fit="cover"` on the root it extended behind the toolbar and reported 52 points at all three sizes. Both runs kept 21 annotations and showed the badges below the toolbar. The Mount Fuji map in the Info sheet reported a zero top inset in both configurations.
+
+In a 900 by 700 AppKit window with content under the toolbar, hiding and restoring the toolbar changed the map’s top safe inset from 52 to 32 points and back. The map retained its 580 by 700 frame. Its center and span changed and returned to their original values. The badge group stayed 16 points from the bottom and right. MapKit resolved 21 places. In the separate Info sheet, resizing from 900 by 700 to 390 by 620 and back changed the map width from 820 to 310 points and back. The sheet’s top inset stayed zero and the map stayed centered on the selected place.
+
+Check imagery and markers separately in the visible window. In one run MapKit reported a fully rendered map with zero annotations. The first window capture showed terrain, and the next showed place markers after 21 annotations arrived. The Info sheet showed the selected place on the map. An immediate AppKit bitmap showed a grid. After ten seconds the offscreen bitmap was blank and the foreground bitmap showed terrain and labels but omitted marker icons visible in the window. A bitmap alone cannot establish that the live map failed to draw.
 
 ### R50. Back and Clear on the expanded display
 
@@ -407,6 +411,8 @@ In a release UIKit app, change the session fit from cover to contain and back. T
 Open a sheet in a visible `WKWebView` and read all four `exactViewport()` edges inside the sheet. The document field selection originally refused the top, right and left edges. With those fields admitted, move 14 points of additional clearance from right to left and then 12 from bottom to top. In a 951 × 669 Duo simulator view the document reported 11, 115, 57, 17 points in top, right, bottom, left order, then 11, 101, 57, 31 and finally 23, 101, 45, 31. The centered sheet kept zero local edges. In a 375 × 667 SE simulator view, the bottom sheet cleared the top band and kept the other three document edges.
 
 On Duo, UIKit reported 2⅔ points at the top of the web view. CSS supplied 2.6666667461395264 pixels. Reading the laid out box returned 2.65625. Using the box to observe changes and reading the CSS input directly preserved the CSS value (LLP 1263.000 D2).
+
+In Chromium 159, mount Duo Lab’s Native Views web provider in a 951 × 320 viewport. Hold its 375 × 160 frame at (250, 80), entirely inside the safe region. Override the document’s top, right, bottom and left insets with 11, 84, 34 and 0 CSS pixels, then move the 84 pixels from right to left. The embedded page’s computed padding and readout followed all four document edges. Its bounds and time origin stayed fixed. A page’s `env()` reading can therefore be nonzero even when the frame has no local overlap. Measure the containing box separately for local clearance (LLP 1263.000 D2).
 
 ### R60. A local AppKit reader under an obstruction
 
@@ -496,6 +502,10 @@ On the Duo simulator, scroll the 658-point row to its end, fold the display, swi
 
 Repeat from 58 points inside the row without another swipe. The port held 58 points throughout. The earlier app returned to 27 on reopening. Check both cases. Always aligning to the last card would break the second one.
 
+Start folded and scroll to 190 points. Opening the Duo leaves 111 points of travel. Fold again without scrolling, then repeat with a pull past the last card. In both cases the row should return to 190 points. On a third run, swipe back into the row and return to 111 before folding. The last card should now follow the end to 276. The position at the end of the gesture alone cannot distinguish these cases.
+
+On some unfolds the window offered 867 points before the sidebar arrived. The measured row shortened to 644, then returned to 658. UIKit moved the offset from zero to 111 during the frame change to 547. Treating that move as a swipe discarded the saved 190 and the inset exchange restored zero. Sample the native offset inside the frame change whenever the whole row fit, including when it had spare room.
+
 Fold during a drag, too. Drag left at 110 points per second and switch displays during travel or while holding at the end. For the reverse case, reach the end first, then drag right. Measure the final visible gap between cards before the switch. After the switch, subtract the first card’s leading coordinate from the row’s leading coordinate plus 28 points of padding. Repeat on reopening.
 
 On the Duo simulator the port kept offsets of 63 and 69 points during forward drags and 43⅓ points during a reverse drag, through both switches. Holding at the end still gave 14 points of trailing space. The earlier app kept 67 points in one forward run but reset from 65 to zero in another and from 41⅓ to zero on reversal. A previous visit to the end must stop controlling the row as soon as the user moves away.
@@ -571,11 +581,13 @@ On the iOS 27.2 Duo simulator, open `card-1016`, tap Info and leave Map selected
 | Distance in points | First sheet | After scrolling | Open inspector | Second sheet |
 |---|---:|---:|---:|---:|
 | Reference at `7fdeb616b` | −50.7 | 60.7 | 46.7 | −50.7 |
-| Port at `dd90767a4b` | −50.0 | 58.3 | 80.3 | 58.3 |
+| Port at `dd90767a4b` and `8d93c1b072` | −50.0 | 58.3 | 80.3 | 58.3 |
 
 The reference returned to the start. The port kept the reader at the end in both presentations. To distinguish restoration from following the end, repeat with a 69 point scroll. The inspector could show 33 points of travel. Folding restored all 69. Repeat once more and scroll back 26 points in the inspector. Both the sheet and inspector then showed 7 points of travel. A new choice supersedes the saved distance (LLP 1263.001 D1).
 
 On a 3× Duo simulator running iOS 27.2, start 69 points down the sheet and open a column with 49⅔ points of travel. Fold without scrolling and the sheet returns to 69. Repeat and scroll back one physical pixel in the column. The map starts six points below the list’s top in both the column and the returning sheet. Relative to the resting position of 55⅓ points, that retains 49⅓ points of scroll. Treating half a point as rounding restored 69 and put the map 13⅔ points above the top.
+
+Repeat the one-pixel drag, then scroll back to the column’s end before folding. The map now starts 5⅔ points below the list’s top. At `3a786032cb`, folding restored the earlier 69 points. At `8d93c1b072`, folding kept the chosen 49⅔ points. Leaving the column untouched still restored 69. Both runs end at the same position in the column. To distinguish them, observe the movement while the reader scrolls (LLP 1245.000 S3).
 
 The picker in the port measured 44 points high in both presentations, compared with 34.3 in the reference. Tap 21 points above and below the center of each segment before folding, in the sheet and after reopening. Each tap switched the visible list. These checks cover settled positions and touch targets on the simulator. They do not measure the transition on hardware.
 
@@ -748,7 +760,9 @@ In R97 the page was 951 points wide. Its safe area excluded 320 points on the le
 | 0 | 867 | 340 | 527 | 20 |
 | 326 | 525 | 326 | 525 | 20 |
 
-The narrower list already clears the controller margin (R87). Let the results column extend under the sides as well as the top with `-exact-safe-area-ignore="container top left right"`. Give the border-box list and the stationary empty column left and right padding from their local `--exact-safe-area-inset-left` and `--exact-safe-area-inset-right`. Keep the empty column’s top padding. This leaves the card and section label on automatic margins (LLP 1263.004 D6).
+The narrower list already clears the controller margin (R87). Let the results column extend under the sides as well as the top with `-exact-safe-area-ignore="container top left right"`. The grouped list takes its side padding from the local safe area automatically (LLP 1245.000 S3). Give the stationary empty column its own local left, right and top padding. This leaves the card and section label on automatic margins (LLP 1263.004 D6).
+
+On the iOS 27.2 Duo simulator, leave both list sides unspecified. With the field focused, type `e`, fold, type `u`, reopen and type `r`. The first result moves from x = 340 to 20 and back to 340. Its width changes from 527 to 362 and back to 527. Its top stays 40⅓ points below the visible list edge. The query ends at `eur` without refocusing.
 
 In the R97 sequence, the port and reference both placed the first result at x = 340 with width 527 before and after Clear. Result 1004 travelled 230 points. With no matches the message started at (320, 82) and spanned 547 points. On an SE simulator running iOS 26.5 both first results started at (16, 60½) and spanned 343 points. The empty message containers differed in height by 1½ points there and 1⅔ on the open Duo.
 
@@ -849,6 +863,232 @@ With LLP 1258.002 D3, the signed release opened both the main map and the map in
 On a 440 by 956 point iOS 27.2 simulator, hold Mount Fuji for 1.1 seconds at the initial position, then repeat after two upward drags. At rest the three top edges were at pixel rows 1470, 1012 and 497. Each photo was 553 pixels tall. During each lift, with the left edge at pixel 63, the photo reached 583 pixels. Both ends cleared the strip by 15 pixels. The menu opened above the photo at the first position and below it at the other two.
 
 Dismiss by tapping outside the menu. Each time, both the card and the stationary badge button returned to their original frames. Open the card from the third position and go back. The card returned to y = 165⅔ points and the badge button to y = 860. These measurements cover geometry. The automation waited for an animation notification while the menu was open, so its elapsed time does not measure interaction latency.
+
+### R112. What happens to a partially visible card when the menu closes on a fold?
+
+On the iOS 27.2 Duo simulator, scroll the Asia row left by 105 points. Mount Fuji starts 28 points inside the page, so 77 of its 196 points now lie outside it. Hold the visible part for 1.1 seconds. In both postures UIKit lifted the complete photo. With the sidebar visible it extended over the sidebar. Folded, it moved in from the screen edge.
+
+Change posture while the menu is open. UIKit dismissed it. The card started at x = 243 with the 320-point sidebar and x = −77 without it. Tap the visible part, check the Mount Fuji title and go back. The card returned to the same frame in both directions. Repeat without scrolling. The corresponding origins were 348 and 28. These checks cover the menu and the settled frame after transfer. They do not measure every frame of the display switch.
+
+### R113. Where does a heading go as the next section pins?
+
+On the expanded Duo simulator with iOS 27.2, place a plain UIKit table under a navigation bar. Give each section a 36-point header, five 50-point rows and zero header top padding. The adjusted top inset is 82 points. Compare both headings in document coordinates with a scroll view carrying the same section frames and adjustment.
+
+At an adjusted edge of 285 the headings start at 250 and 286. At 286 they stay there. At 287 the second moves to 287 while the first stays at 250. At 341 the first still occupies the last 36 points of its section under the bar. Jump forward to 596 and back to 290. The visible headings return to 250 and 290. Returning the first to zero when the second takes over would expose a row through the bar. Use the physical clip top as well as the adjusted edge to preserve the outgoing heading (LLP 1263.004 D2).
+
+### R114. What can matching gallery and detail frames miss?
+
+On the open Duo simulator with iOS 27.2, start in the gallery, tap Mount Fuji and return with Back. The card starts and ends at (348, 377⅔) with size 196 by 140. The detail title begins at (346, 331⅔) and Info at (884, 361). Both runs matched these frames even when only one showed a press.
+
+Record the display at 3×. Before the incoming page moves the gallery, sample one pixel per point over a 128 by 83 rectangle starting at (374, 408). Average the distance of each RGB channel from 255. Repeat 206 points to the right on the next card. On a tap the reference reading was 98 against 151 at rest. Without feedback it stayed at 151. With UIKit highlighting the link it reached 98 while the next card stayed at 144. Back restored the card at its original position and it accepted hits. These samples check feedback and placement at the start of the push and after the return. They do not establish identical animation timing.
+
+### R115. When does a grouped list omit the space above its first card?
+
+On iOS 27.2, put two sections with one row each and no headings in a UIKit table and a collection list. Use grouped and inset-grouped appearances. Read the first row’s origin in content coordinates and the distance between the rows. Repeat with the list starting 71 points down, then present the same controller in a sheet. The second gap stayed at 35 points.
+
+On the SE simulator, the first gap was 35 with an inline title and zero with a large title. Both lists had three points of adjusted top inset in the same frame. Setting the item’s large title mode to never restored 35. On the open Duo the visible vertical bar gave zero even with that item setting. Hiding the bar restored 35 while the vertical edge trait stayed the same. A sheet with a hidden bar also gave 35. Neither the inset nor the edge trait alone decides the gap.
+
+Open Mount Fuji and tap Info on the SE. Turn to landscape, choose Activities, return to portrait and choose Map. The sheet’s list starts at 71 points in landscape and 91 in portrait. Its Map heading carries its own space. The Activities card starts at 106 and 126, exactly 35 points from the list origin. The reference list and card each start half a point lower. The Map card returns to 131½ points. Changing the owner’s first margin at fixed size must leave an authored margin and the second gap alone. A repeated report must skip layout (LLP 1245.000 S3).
+
+Check a native split separately. On the open Duo an inline primary column 320 points wide gave an inset-grouped collection list 35 points and a sidebar collection list zero. Keep the first sidebar row at (20, 82) through selection (R29). On the SE the ordinary list opens at 74 and the first row begins at (16, 109). Giving both lists 35 points would move the sidebar row to 117.
+
+Push a page with an automatic title after a page that sets `largeTitleDisplayMode` to `.never`. With large titles enabled on the navigation bar, the SE kept a 35-point opening gap in both a table and a collection list. The gap stayed at 35 with one or two automatic pages between them. A nearer large title removed it. On the open Duo the vertical bar kept the gap at zero throughout.
+
+On each simulator, vary the bar preference, the four display modes of each of the first and last items, zero to two intervening automatic items and two text sizes (Large and Accessibility Extra Extra Extra Large). Of the 192 combinations, assuming every automatic title was large when the bar allowed it missed six on the SE. Reading the nearest preceding explicit request on the same bar matched both list types in all cases. The second gap stayed at 35 points.
+
+Turn the SE from 375 by 667 to 667 by 375 points and back. With the same title settings and text sizes, omit the intervening items. In landscape the horizontal bar kept the first gap at 35 even when it allowed a large title and the item requested one. Using the bar preference alone missed 22 of 64 landscape cases. The compact height check matched the table and collection list in all 128 cases. Varying the vertical size class without rotating gave the same result on the SE. The open Duo kept its vertical bar and a zero first gap in both size classes. Later gaps stayed at 35.
+
+Override only the page’s height class on the SE. A compact page under a regular bar kept its large title and zero gap. Then give the navigation controller and its bar opposite height classes. Across the same 128 cases the gap followed the bar in both directions. Read the bar’s trait directly.
+
+The measurement above mounts each list separately. Keep a table and a collection list together through two round trips on the SE. With a large title in portrait, the first mounted list opened at zero and the other at 35. Reversing their order exchanged those gaps. Selecting the second list with `setContentScrollView(_:for:)` for the top edge gave both zero in portrait. In landscape the selected list opened at 35 and the table kept zero. A single controller margin cannot describe both lists in those cases.
+
+On the SE and open Duo, give each of two lists half the width of the controller. Try all four pairings of tables and collection lists. Set the top scroll view before presentation. Whenever the title removes the opening gap, the chosen list gets zero and its sibling 35 even though their adjusted top insets agree. Without a selection, the first child gets zero through a wrapper. Put an ordinary view or a different scroll view before the pair and both get 35. Hiding the first list, disabling its scrolling or turning off automatic inset adjustment did not pass the zero gap to its sibling.
+
+Setting the second list after presentation can leave the first flush even after a data reload. The rule in LLP 1245.000 S3 follows the current selection as on a fresh presentation. It does not retain the previous list’s gap. In `only_the_primary_grouped_list_takes_the_title_gap`, move the binding from the second list to the first and back without changing the owner’s allocation. Check both gaps and the projected bar before repeating the controller report. The repeated report must cause no layout.
+
+Check a release build with two 176-point inset-grouped lists under a native heading. Give each list two sections and name the right list as the top scroll view. Use no custom inset policy. Without a controller report, both first rows appeared 35½ points below their list origins on the SE. With the report, the rows began at 109 and 74 on the SE and at 117 and 82 on the open Duo. Switching to the left list exchanged the two positions. Switching back restored them. Both second gaps stayed at 35 through all three readings on each simulator.
+
+### R116. Which window receives a click in the landmark picker?
+
+On macOS 27.0.1, edit collection 1002 and open the picker. Deliver a mouse down and up at the center of Deadvlei through the active sheet. Choose Done and wait for the sheet to close. The editor stayed open with the new tile at 390 by 550, 540 by 420, 900 by 700 and 1100 by 840 points.
+
+In a 900 by 700 window, add 23 points above the sheet content, 31 on the left, 17 below and 11 on the right. The center moved from (450, 372) to (460, 349) in sheet coordinates. At 540 by 320 the center started at (280, −31). Asking AppKit to reveal the row brought it to (280, 51). Both clicks added the tile.
+
+In the nested sheets of R102, hit test row 5 in the front sheet at every stop. Deliver the mouse events to the hit view and check the sequence of selected row numbers. Scroll down 1600 points and select row 45. Using the document as the root of the hit test passed the inset checks but missed row 5 at (463, 389) on the first click.
+
+### R117. Why can a search result disappear during a hold?
+
+On the open Duo simulator with iOS 27.2, type `e` in Search. Hold Alps for 1.25 seconds, then drag it to the search field. Record the active display and follow the blue thumbnail and the dark label through the hold. Before the drag moves, the row occupies (340, 122⅓, 527, 78). On the SE it occupies (16, 60½, 343, 78).
+
+With the results root one level above the controller’s normal content, both the thumbnail and the label disappeared for 705 ms on the Duo. A menu without a drag offer still lost them for 698 ms on the SE. Removing press dimming or using the default drag preview left the gap. A UIKit control with the same two interactions kept its contents visible. The settled menu alone missed the problem.
+
+Keep the controller-relative target of R107. Stop inheriting paint order at the result controller (LLP 1263.002 D1). The thumbnail remained visible throughout the hold on both displays. Use the same rounded background for the menu and drag. With the card’s transfer on the result, dropping Alps into the field changed `e` to `e Alps` on both. Without the offer, the field kept `e`. Share, Favorite and Collections appeared on the Duo. The simulator did not offer Ask Siri.
+
+### R118. Can the last badge scroll into view without moving the map button?
+
+Open Map in the active window on macOS 27.0.1 and click Show Badges. Start with 900 by 700 points of content. Add 13 points of clearance at the top, 31 at the left and bottom, and 23 at the right. Shrink the content to 320 by 240 with the toolbar hidden. The native map’s safe area measured 266 by 196. The button ended 29 points from its right edge and 16 from its bottom. The strip was 98 points tall, with 16 points above it and 20 between it and the button.
+
+Send a wheel event to the view hit at the center of the strip. The vertical scroll offset moved from 258 to 338 points. All 76 points of the last badge came into view. A hit 55 points left of the center went to MapKit. Remove the extra insets and restore the toolbar and window. The same map occupied the 580-point detail pane and all five badges fit. Window captures showed tiles and markers in both sizes.
+
+In the AppKit navigation tests, reduce the safe height to 196 by changing only the bottom inset. Giving the badge group the full safe height lets the strip extend 16 points above the safe area. Check both ends of the strip, the button after scrolling and the hit beside the strip (LLP 1263.000 D1).
+
+Check visibility by intersecting the item’s bounds with its AppKit `visibleRect`. Before scrolling, AppKit reported a 76 by 98 rectangle starting at y = −360 in the last item’s coordinates. That rectangle is nonempty and lies entirely outside the item.
+
+### R119. Does a long hold start a drag or select a menu action?
+
+On the open Duo simulator with iOS 27.2, add Mount Fuji to Favorites and scroll to the trailing end of the strip in Collections. The card occupied (657, 132, 196, 140) and the empty 2023 Trip tile occupied (606⅔, 330, 246⅓, 297⅔) in window points. Repeat with a plain UIKit control in a horizontal scroll view at the same position. Attach a drag interaction and a context menu with Share, Unfavorite and a Collections submenu. Give the tile a drop interaction. Record the menu action and the drag and drop callbacks separately.
+
+Set the XCTest drag velocity to 360. Each path produced the same visible outcome in Landmarks and the UIKit control.
+
+| Hold | Path and time at destination | UIKit control | Landmarks |
+|---|---|---|---|
+| 0.5 s | Center to center, 0.3 s | Drag began and the receiver got a drop. | The trip gained Mount Fuji. Repeating the drop left one tile. |
+| 1.1 s | Center to center, 0.2 s | The menu stayed open without a drag. | The menu covered the empty tile. |
+| 1.1 s | From (90%, 65%) of the card to (10%, 14%) of the tile, 0.2 s | The menu invoked Unfavorite without a drag. | Unfavorite highlighted, Mount Fuji left Favorites and the trip remained empty. |
+
+For a drop check, confirm that a drag began before attributing a missing item to the receiver. Preserve the native menu’s tracking after a long hold (LLP 1263.003 D1). The times above describe these gestures on this simulator. UIKit chooses when to open the menu.
+
+### R120. Which row takes the opening gap after insertion?
+
+Start a grouped table and a grouped collection list with two headerless sections of one row each. Insert a section at index zero without animation, then delete it. Repeat with both inset styles, a large visible title and a hidden bar on the SE and open Duo simulators with iOS 27.2. Across 48 readings the first row started at zero under the large title and at 35 points with the bar hidden. Each later gap measured 35 points.
+
+An opening margin attached only to the first section in source order put the first repeated row 35 points too low. Resolve the position in the mounted list instead (LLP 1245.000 S3). In `opening_gap_follows_the_first_visible_section` skip a hidden section, toggle a section before 64 repeated ones and retain the final authored margin. Move the safe edge by eight points after each change. The move requires at most four layout child visits and no host measurements.
+
+Check the rows as well as the sections. The native full-width card occupied 52 points including one point at either end for the separators. Reserving those points again put two 52-point rows at 75 and 164 in the SE window. With the separators inside the card (LLP 1263.004 D5), the release app put them at 74 and 161 on the SE and 82 and 169 on the open Duo. Inserting a leading row moved both down by 87 points. Deleting it restored the original pixels on each display.
+
+### R121. Does Increase Contrast change a grouped list in place?
+
+Show two headerless sections with one 52-point row each in a grouped table and a grouped collection list. On the SE and open Duo simulators running iOS 27.2, change contrast in each appearance without replacing the controller. Read the system colours in that controller’s traits. Sample the centre of each row, the space between sections and both edges away from the labels.
+
+The light ground changed from RGB (242, 242, 247) to (235, 235, 240). The dark card changed from (28, 28, 30) to (36, 36, 38). A stored light and dark pair kept both surfaces at normal contrast. With UIKit resolving the generated colours, the release build followed both changes on each simulator. Both light edges measured (232, 232, 232). The dark edges changed from (56, 56, 59) to (60, 60, 63). The card still occupied 52 points including its two lines, with 35 points between cards.
+
+### R122. Does a system sheet use its own colours through the safe area?
+
+Present two grouped sections in a large sheet without an authored colour scheme. On the SE and open Duo simulators running iOS 27.2, compare a grouped table and a collection list with the release build. Read the colours in the presented page’s traits. Sample the card away from its label, the gap, the top band and the bottom of the page. Repeat with increased contrast and launch directly in dark mode.
+
+In dark appearance the window gave black behind a card at RGB (28, 28, 30). The sheet requested (28, 28, 30) behind (44, 44, 46), rising to (36, 36, 38) behind (54, 54, 56) at high contrast. In light appearance the controller’s white bands interrupted the grouped ground. Reading the layer owner’s traits and giving the sheet controller the generated dynamic page colour matched the native samples in both appearances on both simulators.
+
+Check the frame before comparing automatic insets. In the Duo sheet a scroll view ending 17 points above the bottom received 17 points of automatic adjustment. A scroll view filling the page received all 34. A short document and a long one gave the same readings. Leave that calculation to UIKit.
+
+### R123. What sets the opening height of a sheet title?
+
+In the same large sheet, give the root a large title and nominate its grouped list. On the open Duo, replacing an empty stack placed the first row at window y = 82. Giving UIKit its root at initialization or pushing it without animation put the row at 134. Forcing layout before the sheet joined a window reproduced the 52-point loss even with the root initializer.
+
+On the SE the presenting window contributed 20 points before the sheet had bounds. UIKit already adjusted the list by 122 points. Applying both contributions could collapse the title as the list moved to its final safe frame. Ignore the provisional window overlap while the sheet is detached. The opening adjustment then comes entirely from UIKit. Once the frame meets the safe top, the adjustment falls to zero.
+
+In the release probe the first row began at 142 on the SE and 134 on the open Duo in both appearances with Increase Contrast off and on. These match the grouped table and collection list. Opening the sheet with a button also placed both the bar’s lower edge and the first row at those coordinates. The navigation probe rejects a replaced root, forced layout while detached, skipped layout on attachment and loss of the distinction between window and sheet measurements.
+
+### R124. Does the sheet move a row twice as its title collapses?
+
+Present a large sheet with a large title and 32 grouped rows of 52 points. On the iOS 27.2 simulators drag up 180 points at 120 points per second and hold before releasing. Drag back 86 and then 190 points. Compare the fifth row in window points with a grouped UIKit table at each stop.
+
+| Host | Open | Up | Partway back | Top |
+|---|---:|---:|---:|---:|
+| SE, native table and release list | 350 | 180 | 256 | 350 |
+| Open Duo, native table and release list | 342 | 172 | 248 | 342 |
+
+A scroll view fitted to the moving safe rectangle shifted the row 222 points on the first drag. UIKit shifted it 170. The other 52 points came from moving the scroll view as the title collapsed. Extending just the list through its parent recovered the travel but lost the top clearance. The first row appeared 122 points too high on the SE and 126 on the Duo.
+
+When the route paints the ground around its sole list, extend the native route and list together. The controller supplies automatic clearance to both. Keep the scene’s safe frame for the document and the accessible viewport. A separate control above the list needs its own space. Leave authored boundaries, explicit inset policies and ordinary scroll views in place.
+
+Use the same pixel placement for the route and its list. A difference of 0.01 point before snapping can otherwise give them different backing heights. In the default window fit, insert a 60-point control above the list and remove it without closing the sheet. The fifth row moved down 60 points, returned to its opening position, then travelled 170 points on the next upward drag on both simulators.
+
+### R125. Does the first drag match the second after a restore or a push?
+
+Restore a stack with a grouped list on top. Use the rows and gestures from R124, then drag up 180 and back 235 points. Repeat by tapping a button that pushes the list from a page with a hidden bar. Compare each path to a native grouped table. On the iOS 27.2 simulators both paths gave a 106-point opening bar on the SE and a 58-point bar on the open Duo.
+
+| Fifth row in window points | Open | Up | Partway back | Top | Up again | Top |
+|---|---:|---:|---:|---:|---:|---:|
+| SE, UIKit and release list | 334 | 164 | 240 | 334 | 164 | 334 |
+| Open Duo, UIKit and release list | 290 | 120 | 196 | 290 | 120 | 290 |
+
+Installing the stack before setting the large title put the SE row at 282 until the first return to the top. Setting the item’s mode before an animated push but enabling large titles on the bar afterward gave the same opening error. Set both before UIKit begins the transition. Without the stable frames, the next upward drag moved the row 222 points. On Duo the visible top moved from 82 to 24 and the row moved 228 points. Keep a stable native frame for both the route’s ground and the list. The accessible viewport still follows the safe edge. Both drags then moved the row 170 points. In the placement probe, change the route’s children, the list’s size and its inset policy separately. An unrelated row change must leave both frames alone.
+
+Check motion inside a sheet separately from the stops in R124. Record an upward drag of 115 points at 65 points per second. In the first 50 points of collapse compare the displacement of the large title with that of the row text. The difference in the release build stayed within a quarter point over 43 sampled frames on the SE and 42 on the open Duo. This measures alignment while both texts are visible, not rendering time.
+
+### R126. Does a cancelled Back swipe preserve the reading position?
+
+Push the list from R125 from a page with a hidden bar. Scroll it up 180 points and begin a swipe two points from the window’s leading edge. Use the displayed list’s coordinates. On the open Duo the application reported a width of 669 while the window was 951 points wide. Drag across 22 percent of the bar, hold for 0.45 seconds and release. In the recording the previous page appeared over 70 points on the SE and 195 on the open Duo before sliding back. Both UIKit and the release list left row five at 164 and 120 respectively. Complete a second swipe and reopen. Row five starts at 334 and 290.
+
+Repeat with a grouped list as the first page. Scroll it up 180 points before opening the second. On the SE, row six on the first page stayed at 216 after Back by swipe or tap. On the open Duo use 11 percent for cancellation. Both native and release lists moved row five from 120 to 178 as the bar returned. On a completed swipe the first page’s sixth row moved from 172 to 230. Preserve UIKit’s change in clearance. Subtracting 58 points again would put the row under the bar.
+
+### R127. Where does a grouped list end?
+
+In a window and a sheet on iOS 27.2, compare one row with 32. Measure from the final section footer to the end of the document, before the scroll view’s adjusted bottom inset. Grouped and inset-grouped tables left 20 points with or without footer text. A grouped collection list without a footer left the same 20 points after the last item. Both plain appearances left zero. The table’s own empty footer occupied another 17½ points on the SE and 17⅓ on the open Duo. The controller supplied zero and 34 points of bottom clearance respectively.
+
+Push the 32-row grouped list from R126 and scroll to the end. Omitting the closing space placed row 32 at 597½ points on the SE and 565⅔ on the open Duo. With the list default from LLP 1245.000 S3 the release build and the table both placed it at 577½ and 545⅔. Cancel Back at the end and check the same row again. Reverse by 86 points and check row 30 at 549½ and 517⅔. Count the space once even with repeated sections and leave authored padding in control.
+
+
+### R128. What if only one class computes the closing space?
+
+Use the release list from R127. Let the first class omit bottom padding. Derive the second from it with `padding-bottom=(6 + 6)`. When the linker kept only inset expressions alongside a computed number, it lost the first class’s fixed length. The app built, but the list did not appear in the accessibility tree within five seconds of opening it on either simulator.
+
+Keep the fixed length when the choice returns it. Scroll to the end, switch classes, then switch back. After each switch drag to the end again. Row 32 moved from 577½ to 585½ and back on the SE and from 545⅔ to 553⅔ and back on the open Duo. In the Mac layout test the gap after the last card went from 10 to 22 points and back. The extra 20 points belong to iOS alone.
+
+### R129. Does the closing space survive selection in a sheet?
+
+Open collection 1002 in the release app on iOS 27.2. Choose Edit and Select landmarks. Scroll to the end of the inset-grouped list, tap Uyuni Salt Flat twice, then choose Done. Measure the top of the 78-point row in window coordinates and check for a return to the editor.
+
+| Simulator | First row at opening | Last row without the closing space | Last row with the closing space | Distance from row bottom to window bottom |
+|---|---:|---:|---:|---:|
+| SE | 130½ | 571½ | 551½ | 37½ |
+| Open Duo | 122⅓ | 539⅔ | 519⅔ | 71⅓ |
+
+Only the last stop changed. The row held its frame as the checkmark appeared. The distance includes the empty footer and the 20 points from R127. The open Duo also has 34 points below the safe edge. Check the sheet on the active display. An attachment from the other display can be black even when the test reads the correct frames.
+
+### R130. Does a long wait in the menu test measure the lift?
+
+On the SE simulator, put a 196 by 140 point photo in a horizontal UIKit scroll view. Add a context menu with three actions and target the controller’s view for the highlight as in R107. Press for 1.1 seconds, read the menu, tap outside and check the card’s return. With only the menu interaction, the XCTest case finished in 8.8 seconds.
+
+Add an enabled `UIDragInteraction` to the same view and offer a single string. The menu was visible while XCTest waited for an animation completion notification. XCTest waited 60 seconds after the press and another 60 before delivering the outside tap. The case finished in 128 seconds. The release app on both simulators showed the same two waits.
+
+Measure the release lift at a photo width of 210 points, before the menu appears. The photo cleared both edges by ten pixels on the SE and fifteen on the open Duo. On the SE the menu was visible within 0.82 seconds of that frame. The photo returned to its original frame on both displays.
+
+Check the animation in the recording and the return in the final frame. A missing notification in this test can occur in UIKit alone. The total test duration cannot establish how long the user waited for the menu.
+
+### R131. Can an editor disappear while the keyboard stays still?
+
+On the open Duo simulator with iOS 27.2, add a 180 by 40 point input to the last metadata row in the Info inspector. Let the list handle the keyboard inset. Scroll to the end, tap the input and type a digit. Add 140 points below the controls above the list. Keep the same field, selection and keyboard.
+
+The visible list began at 71 points and ended at 405. Growing the header moved the top to 211. The keyboard’s accessibility frame began at 449, below the suggestion strip. Measure clearance at 405. With only an inset-change check, the field moved from 319⅔–359⅔ to 459⅔–499⅔ and could no longer receive a tap. Checking the caret when the list shrank put the field at 365–405. Removing the extra height returned the field to 319⅔–359⅔. The next digit reached the same editor.
+
+On the SE simulator, the field accepted text with no software keyboard visible. Its accessibility tree still contained a keyboard starting at 711 points, below the 667-point screen. After the same resize, checking only lists that reserve keyboard space left the field at 721½–761½. Following the focused editor placed it at 627–667. Shrinking the header returned it to 581½–621½.
+
+On Duo, use a 160-point multiline editor in the last row and the ordinary header. Type nine lines, fold into the sheet and reopen the column. Before typing again, check the insertion point on the last line. The editor ended at 405 points in the column and 374 in the sheet. The caret and keyboard stayed visible in both directions.
+
+### R132. Should a shorter list bring back an editor the reader scrolled past?
+
+Use the release test from R131 on the open Duo simulator with iOS 27.2. Type a digit and scroll back to the first rows without dismissing the keyboard. Grow the header by 140 points. Measure the top of the input relative to the top of the list. Revealing every focused field moved it from 604⅓ to 154 points. The reader lost 450⅓ points of position.
+
+Check the opening before resizing. The top of the list moved from 71 to 211 points and its lower edge stayed at 405. The field remained 604⅓ points below the top, outside the opening. Type another digit without tapping the field. Its value advanced from A1 to A12 and its frame returned to 365–405. This distinguishes an edit from a change of available space.
+
+On the SE simulator the keyboard frame began at 711 points, below the 667-point window. The field held its distance of 651½ points below the list top as the list moved from 91 to 231. Limiting reveals to lists with keyboard clearance accepted the next digit but left the field at 882½–922½. Checking the adjusted opening on the edit brought the field back to 627–667 without another tap.
+
+### R133. How far should a list scroll when the keyboard covers its last field?
+
+Compare the Landmarks test from R132 with a UIKit scroll view and a single text field on the Duo simulator running iOS 27.2. In one control, end the scroll view at the keyboard layout guide. In the other, use the overlap as a content inset. Neither control requests a scroll. Type a digit, scroll back to the map, fold into the sheet and reopen the column.
+
+Both controls brought the field back on the fold. The bottom of the field reached 405 points in the column, 374 in the sheet and 405 on reopening. Pinning the end of the document left 45⅓ points below the field in the column. Letting the visible field set the distance matched both controls in three release runs. The next digit reached the same field without a tap.
+
+Isolate the inset change from the presentation change. In an 844-point list with 1,500 points of content, a field ends at 1,455. Start at the end of the document and add 336 points of keyboard clearance. The field needs an offset of 947. Following the footer moves to 992. Separately, scroll away from a multiline editor and change the inset from 662 to 612 points and back. Neither change should request a scroll.
+
+Repeat without scrolling away. Both controls reached the same edges. On one return to the column, UIKit began revealing a field ending at 898 points while the list was 653 points wide. The width then fell to 280, the field moved up and the list stopped at the document end. The field ended 45⅓ points above the opening’s lower edge.
+
+Exercise that sequence with a 690-point document and a 564-point list. The 230-point inset leaves 334 points visible. A field ending at 644 needs an offset of 310. Clamping to the document end leaves 356. Repeat at 356 and while the animation is still at 150. Require 310 for a reveal aimed at the field and the unchanged offset for a request 32 points to its right. Repeat with the field already on the clear lower edge and the keyboard docked throughout. Require 310 again. Leave 356 alone if the field had a 12-point gap or the list was disabled. In the separate inset test, repeat after a 1,900-point document shrinks to 1,500. The old end offset of 1,056 must give way to the live offset before revealing the field.
+
+### R134. What covers the detail as the inspector returns to its column?
+
+Record the inner display as the Duo simulator opens from 466 to 951 points on iOS 27.2. Open Info on Mount Fuji and fold the inspector into a sheet first. Repeat with the field from R133 focused. In three release recordings, an empty sheet covered the detail for 159 milliseconds with the keyboard closed and 160 and 155 milliseconds while editing. A separate trace showed the navigation stack already empty while its presentation container remained in the window for another 278 milliseconds.
+
+Check the outgoing container when the inspector takes the page, before waiting for the split transition to finish. Leaving that container visible failed the check on both the SE and Duo simulators. With the dismissing surface hidden, all three repeat recordings showed the detail as soon as the inner display lit up. Both edits kept 44 points of clearance and accepted another digit without a tap.
+
+### R135. Which page owns a fold during search over Map?
+
+On the Duo simulator with iOS 27.2, open Map, show badges and type `e` in the sidebar. Fold from 951 points to 466, then reopen. With the selected visit on top, the fold lost the field, keyboard and results. Keeping the list visible alone still left the input gate on Map. Projecting the search source for input and keeping the primary in the split let the field accept `u` while folded and `r` on reopening without another tap. The field measured 362 and 587 points respectively. Alps began 40⅓ points below the list origin in each size.
+
+Test both orders of the bounds and entry changes. UIKit can still own the secondary after its parent disappears. Restoring Map on that outgoing stack can give two navigation bars the same item. Moving the primary out of the collapsed split can lose the keyboard or turn the return to the source into Back.
+
+In separate release runs, tapping Alps while folded opened its detail and reopening kept it in front. Closing search while folded returned to Map with badges open. The map filled the window after reopening. Its button stayed 29 points from the safe right edge and 16 from the safe bottom edge in both sizes.
 
 ## Confidence and exit criteria
 

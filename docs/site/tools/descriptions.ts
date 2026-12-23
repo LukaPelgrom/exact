@@ -17,6 +17,11 @@ export function plain(tokens: Token[] | undefined, code = (text: string) => text
   }).join('');
 }
 
+export function headingSlug(text: string, fallback = 'section'): string {
+  const slug = text.toLowerCase().replace(/[^\p{L}\p{N}\s_-]/gu, '').trim().replace(/\s/g, '-');
+  return /[\p{L}\p{N}]/u.test(slug) ? slug : fallback;
+}
+
 function sentencesOf(tokens: Token[], proseOnly = false): string[] {
   const spans: string[] = [];
   const text = plain(tokens, code => `\u0000${spans.push(code) - 1}\u0000`);

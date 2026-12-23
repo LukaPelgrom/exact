@@ -132,6 +132,7 @@ impl LayoutRow {
             && style.position == 2
             && style.insets[0] == Auto
             && style.insets[2] != Auto;
+        let measure = ANDROID_IMAGE_SIZES && self.kind == LayoutKind::Image;
         LayoutOutput {
             precise: None,
             #[cfg(exact_typography)]
@@ -141,11 +142,8 @@ impl LayoutRow {
                 | (u8::from(style.appearance != 0 && style.written(StylePropId::APPEARANCE)) << 3)
                 | (u8::from(style.position == 3) << 4)
                 | (u8::from(sticky_top) << 5)
-                | if pinned_bottom {
-                    LayoutOutput::PINNED_BOTTOM
-                } else {
-                    0
-                },
+                | (u8::from(pinned_bottom) * LayoutOutput::PINNED_BOTTOM)
+                | (u8::from(measure && style.needs_image_size()) * LayoutOutput::IMAGE_SIZE),
             relative: style.relative,
             parent: self.parent,
             rect: self.rect,
@@ -170,6 +168,11 @@ impl LayoutRow {
         borders: Option<BorderReader>,
         body: BodyFont,
     ) -> Option<Extended> {
+        let (waivers, _, route) = if cfg!(exact_native) {
+            style.safe_area_policy()
+        } else {
+            Default::default()
+        };
         let e = Extended {
             paint_body: if self.reads_body {
                 body.points().to_bits()
@@ -183,6 +186,8 @@ impl LayoutRow {
                     let mut bounds = ScrollBounds::default();
                     if let Some([LayoutInterior::FieldInsets(edges)]) = interior {
                         bounds.padding = *edges;
+                    } else {
+                        bounds.padding = route.map(i32::from);
                     }
                     #[cfg(all(exact_native, exact_android_canvas))]
                     if matches!(self.kind, LayoutKind::Field | LayoutKind::TextArea) {
@@ -196,7 +201,7 @@ impl LayoutRow {
             #[cfg(exact_typography)]
             decoration: style.effective_decoration(),
             snap: style.snap(),
-            scroll_flags: self.scroll_flags(),
+            edge_flags: self.edge_flags(style) | u8::from(waivers & 4 != 0) * IGNORES_BOTTOM,
         };
         (e.bits() != 0 || e.has_extra()).then_some(e)
     }
@@ -374,6 +379,8 @@ pub struct TextSource {
     buttons: Option<Rc<ButtonMetrics>>,
     #[cfg(exact_switch_control)]
     pub switch_size: Option<[i32; 2]>,
+    #[cfg(all(exact_host_appkit, exact_select_control))]
+    pub popup_font: BodyFont,
 }
 
 impl TextSource {
@@ -412,7 +419,6 @@ pub(crate) struct LayoutLinks {
     pub(crate) borders: Option<BorderReader>,
     pub(crate) driver: Option<Box<dyn LayoutDriver>>,
     native_button_sizing: bool,
-    portable_symbols: bool,
     retiring: Option<Box<LinkedList<LayoutRetirement>>>,
 }
 
@@ -432,13 +438,6 @@ impl LayoutLinks {
             owners.pop_front();
         }
         owners.is_empty()
-    }
-
-    pub(crate) fn with_borders(borders: Option<BorderReader>) -> Self {
-        Self {
-            borders,
-            ..Default::default()
-        }
     }
 }
 
@@ -470,8 +469,6 @@ pub struct SessionInputs {
     pub driver: Option<LayoutDriverFactory>,
     /// Opt-in native button caption sizing policy (`LLP 1258.003` D1).
     pub native_button_sizing: bool,
-    /// Opt-in font-size intrinsic sizing for standalone `symbol:` images on path-drawing hosts.
-    pub portable_symbols: bool,
     #[cfg(exact_tier2_text)]
     pub driver_instance: Option<Box<dyn LayoutDriver>>,
     #[cfg(exact_tier2_text)]
@@ -497,7 +494,6 @@ impl From<u64> for SessionInputs {
             border_grid: None,
             driver: None,
             native_button_sizing: false,
-            portable_symbols: false,
             #[cfg(exact_tier2_text)]
             driver_instance: None,
             #[cfg(exact_tier2_text)]
@@ -512,19 +508,16 @@ impl SessionInputs {
             ..Self::from(id)
         })
     }
-    /// A session with every link: the border reader and the named styles' reader.
     pub fn session(self) -> CoreSession {
         self.with_links(Some(read_border), Some(named::NAMED_STYLES))
     }
-    /// A session with the links its product selected: the border reader where its plan
-    /// declares a border style, and the named styles' reader where it can name a text
-    /// style.
+    /// Link only the readers for the plan's borders and named text styles.
     pub fn with_links(
         self,
         borders: Option<BorderReader>,
         styles: Option<named::NamedStyles>,
     ) -> CoreSession {
-        let mut result = CoreSession::with_borders(self.id, borders);
+        let mut result = CoreSession::unlinked(self.id);
         result.layout.link(self.column, styles);
         result.layout.body = self.body;
         #[cfg(exact_markdown_runs)]
@@ -532,17 +525,18 @@ impl SessionInputs {
             result.layout.markdown_runs = self.markdown_runs;
         }
         result.layout.border_grid = self.border_grid;
+        let platform = |f| Rc::new(HostText::Platform(points::PlatformText(f)));
         result.layout_links.text = TextSource {
-            host: self
-                .measure
-                .map(|f| Rc::new(HostText::Platform(points::PlatformText(f)))),
+            host: self.measure.map(platform),
             #[cfg(exact_button_metrics)]
             buttons: self.buttons,
             #[cfg(exact_switch_control)]
             switch_size: self.switch_size,
+            #[cfg(all(exact_host_appkit, exact_select_control))]
+            popup_font: self.body,
         };
+        result.layout_links.borders = borders;
         result.layout_links.native_button_sizing = self.native_button_sizing;
-        result.layout_links.portable_symbols = self.portable_symbols;
         result.set_layout_factory(self.driver);
         result
     }
@@ -572,14 +566,6 @@ impl CoreSession {
         }
     }
 
-    /// Set portable symbol intrinsic sizing for current and future layout drivers.
-    pub fn set_portable_symbols(&mut self, enabled: bool) {
-        self.layout_links.portable_symbols = enabled;
-        if let Some(driver) = self.layout_links.driver.as_mut() {
-            driver.set_portable_symbols(enabled);
-        }
-    }
-
     /// Detach the current and displaced layout drivers so a closing host can poll their storage.
     pub fn take_layout_retirement(&mut self) -> Option<LayoutRetirement> {
         let links = &mut self.layout_links;
@@ -598,7 +584,6 @@ impl CoreSession {
     pub fn set_layout_driver(&mut self, mut driver: Option<Box<dyn LayoutDriver>>) {
         if let Some(driver) = &mut driver {
             driver.set_native_button_sizing(self.layout_links.native_button_sizing);
-            driver.set_portable_symbols(self.layout_links.portable_symbols);
             driver.set_text_source(&self.layout_links.text);
             driver
                 .set_root_font(self.layout.body)
@@ -641,6 +626,11 @@ impl CoreSession {
     /// A node's settled layout record, as the next revision would publish it.
     pub fn layout_output(&self, id: SlotId) -> Option<LayoutOutput> {
         self.layout.output(id)
+    }
+    /// A top-layer box uses document coordinates while retaining its logical parent.
+    pub fn geometry_box(&self, id: SlotId) -> Option<(Rect, Option<SlotId>)> {
+        let row = self.layout.row(id).ok()?;
+        Some((row.rect, row.parent.filter(|_| !row.kind.is_top_layer())))
     }
     /// The border paint and scroll bounds settled beside a node's layout record, where it
     /// has either.
@@ -783,8 +773,8 @@ impl CoreSession {
         Ok(())
     }
 
-    /// The menu shows a value when an option lacks a label or the selection has no match.
-    #[cfg(exact_select_control)]
+    /// UIKit can show a raw value. AppKit always presents a menu item.
+    #[cfg(all(exact_select_control, not(exact_host_appkit)))]
     pub(crate) fn reserve_select_value(
         &mut self,
         id: SlotId,
@@ -1050,6 +1040,10 @@ impl Turn<'_> {
                 s.layout.edit(id, j)?.kind = kind;
                 if let Some(driver) = s.layout_links.driver.as_mut() {
                     driver.set_kind(id, kind)?;
+                }
+                // A computed href can change the alignment inherited by the label.
+                if off == LayoutKind::ButtonBox {
+                    s.layout.restyle(id, j, &mut s.layout_links.driver)?;
                 }
                 s.layout
                     .sync_paragraph_runs(id, None, &mut s.layout_links.driver)?;

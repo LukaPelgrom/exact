@@ -25,9 +25,30 @@ fn open(source: &str) -> Result<exact_core_engine::CoreEngine, String> {
     } else {
         exact_core_plan::StyleColumn::Ios
     };
-    let mut engine = exact_core_engine::CoreEngine::new(&plan, 1, inputs)?;
+    let mut links = exact_core_link::dynamic(inputs.column);
+    // The metric column alone does not select UIKit on an Android host.
+    if !cfg!(exact_host_appkit) {
+        links.native = Some(&exact_core_plan::native_tables::NativeTables::UIKIT_TEST);
+    }
+    let mut engine = exact_core_engine::CoreEngine::selected(&plan, 1, inputs, links)?;
     engine.open("/").unwrap();
     Ok(engine)
+}
+
+#[test]
+fn android_does_not_admit_apple_selection_handlers() {
+    use exact_core_plan::{AdmissionHost, StyleColumn};
+
+    let plan = contract::compile(EDITOR).unwrap();
+    for column in [StyleColumn::Web, StyleColumn::Ios] {
+        let report = exact_core_link::dynamic(column)
+            .admit_on(AdmissionHost::AndroidCanvas, &plan, |_, _| {})
+            .unwrap();
+        assert_eq!(
+            report.missing.get("handlers.event.selectionchange"),
+            Some(&2)
+        );
+    }
 }
 
 fn show(engine: &mut impl Engine, scene: &mut Snapshot) {
@@ -53,8 +74,13 @@ fn select(
 }
 
 #[test]
-fn textarea_selection_reports_source_offsets_only_to_its_editor() {
-    let mut engine = open(EDITOR).unwrap();
+fn field_selection_reports_source_offsets_only_to_its_editor() {
+    check_selection(EDITOR);
+    check_selection(&EDITOR.replace("textarea", "input"));
+}
+
+fn check_selection(source: &str) {
+    let mut engine = open(source).unwrap();
     let mut scene = Snapshot::default();
     show(&mut engine, &mut scene);
     let kids = &scene.item(scene.tables().roots[0]).unwrap().children;
@@ -127,8 +153,7 @@ fn malformed_or_stale_selection_produces_no_revision() {
 
 #[test]
 #[cfg(not(exact_host_appkit))]
-fn selection_requires_multiline_editor() {
-    let input = EDITOR.replace("textarea", "input");
+fn uikit_selection_requires_a_text_editor() {
     let reader = r#"component App:
   state changed = false
   action moved(e: Selection):
@@ -136,8 +161,6 @@ fn selection_requires_multiline_editor() {
   view:
     text "Rain" selectionchange=moved
 "#;
-    for source in [input.as_str(), reader] {
-        let err = open(source).err().expect("unsupported target admitted");
-        assert!(err.contains("handlers.selectionchange-target"), "{err}");
-    }
+    let err = open(reader).err().expect("unsupported target admitted");
+    assert!(err.contains("handlers.selectionchange-target"), "{err}");
 }

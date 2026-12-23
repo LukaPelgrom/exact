@@ -49,6 +49,16 @@ final class SceneSwitch: UISwitch {
 extension SessionView {
   func syncSwitchFace(_ id: UInt32) {
     guard let snapshot, let toggle = views[id] as? SceneSwitch else { return }
+    // A recycled switch can gain or lose the press that follows valueChanged.
+    let control: ExactSceneFormControl? = snapshot.row(id, .formcontrol)
+    let listensForPress = (control?.flags ?? 0) & (1 << 7) != 0
+    if listensForPress != toggle.allControlEvents.contains(.touchUpInside) {
+      if listensForPress {
+        toggle.addTarget(self, action: #selector(press(_:)), for: .touchUpInside)
+      } else {
+        toggle.removeTarget(self, action: #selector(press(_:)), for: .touchUpInside)
+      }
+    }
     let authored: ExactSceneAuthored? = snapshot.row(id, .authored)
     let on = (authored?.state ?? 0) & SceneState.checked != 0
     if toggle.isOn != on { toggle.setOn(on, animated: toggle.node == id && toggle.window != nil) }

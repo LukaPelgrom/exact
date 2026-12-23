@@ -1,9 +1,15 @@
 use crate::sites::{node_bindings, BindingKey};
 use crate::vocab::{NodeType, PropId, StyleId};
-use crate::{support, AdmissionHost, Mounts};
+use crate::{
+    support, Admission, AdmissionHost, Counts, Declaration, Links, Mounts, StyleColumn, StyleLink,
+    StyleUnit,
+};
 use alloc::{format, string::String, vec, vec::Vec};
 use exact_core::layout_seam::eligibility::BoxSummary;
-use exact_plan::{BindingKind, BindingsId, BindingsRow, NodesRow, Plan};
+use exact_core::layout_seam::MAX_LAYOUT_DEPTH;
+use exact_plan::{
+    ArmsId, BindingKind, BindingsId, BindingsRow, NodesId, NodesRow, Plan, SlotsId, Value,
+};
 
 /// The core operand for a schema style row, from the same table admission and mount read.
 pub fn style_operand(id: StyleId) -> Option<exact_core::style_ir::StylePropId> {
@@ -67,14 +73,14 @@ fn flow_box(p: &Plan, node: &NodesRow) -> bool {
 fn local_display<const OPTIONAL: bool>(
     p: &Plan,
     b: &BindingsRow,
-    column: Option<crate::StyleColumn>,
+    column: Option<StyleColumn>,
 ) -> bool {
     use exact_plan::{Opcode, SlotsId, Value};
     let Some(slot) = crate::direct(&p.code_at(b.expr), Opcode::LoadSlot).map(SlotsId) else {
         return crate::code::local_display_guard::<OPTIONAL>(p, b);
     };
     // Terminal reload can carry a keyword outside the new plan's choices.
-    column != Some(crate::StyleColumn::Terminal)
+    column != Some(StyleColumn::Terminal)
         && !crate::code::external_slot(p, slot)
         && p.route_hold_slot() != Some(slot)
         // A decoded enum can admit the initial keyword and reject the next assignment.
@@ -87,7 +93,7 @@ fn local_display<const OPTIONAL: bool>(
 pub fn unsupported_blocks<const OPTIONAL: bool>(
     p: &Plan,
     choice: &dyn Fn(BindingsId) -> Option<bool>,
-    column: Option<crate::StyleColumn>,
+    column: Option<StyleColumn>,
     refuse: &mut dyn FnMut(BindingsId),
 ) {
     let block_token = crate::theme::any_token(p, "block").is_some();
@@ -110,7 +116,7 @@ pub fn unsupported_blocks<const OPTIONAL: bool>(
                 .any(|o| o != id && p.binding(o).is_style(StyleId::Display))
             && local_display::<OPTIONAL>(p, &p.binding(id), column)
             && flow_box(p, &node);
-        panels.push((exact_plan::NodesId(index as u32), id, safe));
+        panels.push((NodesId(index as u32), id, safe));
     }
     if panels.is_empty() {
         return;
@@ -259,16 +265,12 @@ pub fn uses_selection_group(p: &Plan) -> bool {
 }
 
 pub fn uses_selectable_paragraph(p: &Plan) -> bool {
-    (0..p.nodes.len()).any(|i| selectable_text::<{ u32::MAX }>(p, exact_plan::NodesId(i as u32)))
+    (0..p.nodes.len()).any(|i| selectable_text::<{ u32::MAX }>(p, NodesId(i as u32)))
 }
 
-impl crate::Links {
+impl Links {
     /// A presenter can also load a plan that uses only passive exclusions.
-    pub fn publishes_selectable_text<const SELECT: u32>(
-        &self,
-        p: &Plan,
-        used: &crate::Counts,
-    ) -> bool {
+    pub fn publishes_selectable_text<const SELECT: u32>(&self, p: &Plan, used: &Counts) -> bool {
         support::unread_style::<SELECT>(StyleId::UserSelect as u16)
             && self.native.is_some_and(|n| n.selectable_paragraphs)
             && used.contains_key("style.user_select")
@@ -276,7 +278,7 @@ impl crate::Links {
     }
 }
 
-pub fn selectable_group(p: &Plan, id: exact_plan::NodesId, b: &BindingsRow) -> bool {
+pub fn selectable_group(p: &Plan, id: NodesId, b: &BindingsRow) -> bool {
     let node = p.node(id);
     selection_binding(p, b)
         && node.node_type == NodeType::View as u8
@@ -301,7 +303,7 @@ pub(super) fn selection_boundary(p: &Plan, node: &NodesRow) -> Option<bool> {
 }
 
 /// Whether a native text row should present a read-only selectable paragraph.
-pub fn selectable_text<const SELECT: u32>(p: &Plan, id: exact_plan::NodesId) -> bool {
+pub fn selectable_text<const SELECT: u32>(p: &Plan, id: NodesId) -> bool {
     support::unread_style::<SELECT>(StyleId::UserSelect as u16) && {
         let node = p.node(id);
         node.node_type == NodeType::Text as u8
@@ -346,8 +348,8 @@ fn grid_binding(b: &BindingsRow) -> bool {
 /// Whether a grid or list binding can read the frame that owns its guard.
 pub fn grid_guard_in_scope<const COMPONENTS: bool>(
     p: &Plan,
-    arm: Option<exact_plan::ArmsId>,
-    owner: exact_plan::ArmsId,
+    arm: Option<ArmsId>,
+    owner: ArmsId,
 ) -> bool {
     if COMPONENTS {
         crate::display_scope::guard_in_scope(p, arm, owner)
@@ -390,8 +392,8 @@ pub fn grid_templates<'a, const CHOICES: bool>(
     } else if CHOICES {
         let fixed = |&(_, word): &(u32, &str)| crate::theme::any_token(p, word).is_none();
         crate::code::string_choice(p, b)
-            .filter(|arms| arms.iter().all(fixed))
-            .map_or([None, None], |arms| arms.map(Some))
+            .filter(|(_, arms)| arms.iter().all(fixed))
+            .map_or([None, None], |(_, arms)| arms.map(Some))
     } else {
         [None, None]
     };
@@ -421,7 +423,6 @@ pub(super) fn centered_caption<'a>(
 ) -> bool {
     use crate::translate::Binding;
     use exact_core::style_ir::{StylePropId as P, StyleValue as V};
-    use exact_plan::NodesId;
 
     let caption = p.node(NodesId(text as u32));
     caption.parent == Some(NodesId(button as u32))
@@ -440,9 +441,63 @@ pub(super) fn centered_caption<'a>(
             })
 }
 
+pub fn position_choices(p: &Plan) -> u32 {
+    let bound = p
+        .bindings
+        .iter()
+        .any(|b| b.is_style(StyleId::PositionType) && crate::literal_value(p, &b).is_none());
+    u32::from(bound) * (crate::POSITION_CHOICES | crate::STATEFUL)
+}
+
+// Each keyword occupies bit 1 << keyword. A direct boolean test also
+// records which keyword each arm supplies, in true, false order.
+#[derive(Clone, Copy)]
+pub(super) struct Positions {
+    pub(super) mask: u8,
+    guard: Option<(SlotsId, [u8; 2])>,
+}
+
+impl Positions {
+    pub(super) fn of<const SELECT: u32>(
+        p: &Plan,
+        b: &BindingsRow,
+        styles: Option<&StyleUnit>,
+    ) -> Option<Self> {
+        use crate::{Declaration, StyleValue};
+        let parse = styles?.parse;
+        let keyword = |value: &Value| match parse(p, b, value)? {
+            Declaration::Set(StyleValue::Keyword(k @ 0..=3)) => Some(1u8 << k),
+            Declaration::Clear => Some(1),
+            _ => None,
+        };
+        if let Some((Some(slot), [(_, yes), (_, no)])) = crate::code::string_choice(p, b) {
+            let a = keyword(&Value::str(yes))?;
+            let b = keyword(&Value::str(no))?;
+            return Some(Self {
+                mask: a | b,
+                guard: Some((slot, [a, b])),
+            });
+        }
+        let mut mask = 0;
+        crate::code::guarded_values::<SELECT>(p, b, |v| {
+            mask |= keyword(&v)?;
+            Some(())
+        })?;
+        Some(Self { mask, guard: None })
+    }
+
+    fn possible(self, guard: Option<(SlotsId, usize)>) -> u8 {
+        match (self.guard, guard) {
+            (Some((a, arms)), Some((b, i))) if a == b => arms[i],
+            _ => self.mask,
+        }
+    }
+}
+
 pub(super) fn solver_gaps(
+    positions: impl Fn(usize) -> Option<u8>,
     plan: &Plan,
-    styles: Option<&crate::StyleUnit>,
+    styles: Option<&StyleUnit>,
     boxes: &[BoxSummary],
     parent: impl Fn(usize) -> Option<usize>,
     gap: impl FnMut(&'static str),
@@ -452,10 +507,11 @@ pub(super) fn solver_gaps(
         parent,
         |node| {
             let grid = styles?.grid?;
-            let n = plan.node(exact_plan::NodesId(node as u32));
+            let n = plan.node(NodesId(node as u32));
             let binding = node_bindings(plan, &n).filter(grid_binding).last()?;
             (grid.columns)(plan, &binding)
         },
+        positions,
         gap,
     );
 }
@@ -498,7 +554,7 @@ pub(super) fn stacking_style(b: &BindingsRow) -> bool {
 pub(super) fn percent_block_offset<const SELECT: u32>(
     p: &Plan,
     b: &BindingsRow,
-    style: Option<&crate::StyleUnit>,
+    style: Option<&StyleUnit>,
 ) -> bool {
     use exact_core::style_ir::StyleValue;
     if !(b.is_style(StyleId::Top) || b.is_style(StyleId::Bottom)) {
@@ -506,7 +562,7 @@ pub(super) fn percent_block_offset<const SELECT: u32>(
     }
     let mut percent = false;
     let proven = crate::code::guarded_values::<SELECT>(p, b, |v| {
-        if let crate::Declaration::Set(value) = (style?.parse)(p, b, &v)? {
+        if let Declaration::Set(value) = (style?.parse)(p, b, &v)? {
             percent |= matches!(value, StyleValue::Percent(_))
                 || matches!(value, StyleValue::Calc(v) if v.basis_points != 0);
         }
@@ -517,14 +573,14 @@ pub(super) fn percent_block_offset<const SELECT: u32>(
 
 const OFFSET_BASIS_KEY: &str = "layout.computed-offset-basis";
 
-pub fn needs_offset_bases(used: &crate::Counts) -> bool {
+pub fn needs_offset_bases(used: &Counts) -> bool {
     used.contains_key(OFFSET_BASIS_KEY)
 }
 
 /// A product without percentage offsets omits the checks and their root count.
 pub struct OffsetLink {
-    pub(crate) covers: fn(&mut OffsetBases, &Plan, &NodesRow, crate::StyleLink, bool) -> bool,
-    pub(crate) record: fn(OffsetBases, &mut crate::Admission),
+    pub(crate) covers: fn(&mut OffsetBases, &Plan, &NodesRow, StyleLink, bool) -> bool,
+    pub(crate) record: fn(OffsetBases, &mut Admission),
 }
 
 pub const OFFSET_BASES: OffsetLink = OffsetLink {
@@ -532,7 +588,7 @@ pub const OFFSET_BASES: OffsetLink = OffsetLink {
     record: OffsetBases::record,
 };
 
-fn offset_input(p: &Plan, b: &BindingsRow, parse: crate::StyleLink, terminal: bool) -> bool {
+fn offset_input(p: &Plan, b: &BindingsRow, parse: StyleLink, terminal: bool) -> bool {
     use exact_core::style_ir::{StylePropId as P, StyleValue};
     let property = match StyleId::from_bit(b.id.into()) {
         Some(StyleId::Top) => P::TOP,
@@ -545,23 +601,17 @@ fn offset_input(p: &Plan, b: &BindingsRow, parse: crate::StyleLink, terminal: bo
         // accept other spellings or round a length through f32.
         let exact = crate::baked::scalar(property, v, None)?;
         let ok = (property != P::HEIGHT || matches!(exact, StyleValue::Length(_)))
-            && parse(p, b, v)? == crate::Declaration::Set(exact);
+            && parse(p, b, v)? == Declaration::Set(exact);
         ok.then_some(())
     })
 }
 
 /// Siblings share one proof, including the scan of all writes to a bound height.
 #[derive(Default)]
-pub(super) struct OffsetBases(alloc::collections::BTreeMap<exact_plan::NodesId, bool>);
+pub(super) struct OffsetBases(alloc::collections::BTreeMap<NodesId, bool>);
 
 impl OffsetBases {
-    fn covers(
-        &mut self,
-        p: &Plan,
-        node: &NodesRow,
-        parse: crate::StyleLink,
-        terminal: bool,
-    ) -> bool {
+    fn covers(&mut self, p: &Plan, node: &NodesRow, parse: StyleLink, terminal: bool) -> bool {
         let Some(parent) = node
             .parent
             .filter(|_| node.surface.is_none() && node.arm.is_none())
@@ -603,7 +653,7 @@ impl OffsetBases {
                 .or_insert_with(|| definite_root_height(p, parent, parse, terminal))
     }
 
-    fn record(self, admission: &mut crate::Admission) {
+    fn record(self, admission: &mut Admission) {
         let roots = self.0.values().filter(|&&fixed| fixed).count();
         if roots != 0 {
             admission.count(OFFSET_BASIS_KEY.into(), roots, true);
@@ -626,12 +676,7 @@ fn root_view(root: &NodesRow) -> bool {
 }
 
 /// Only block flow is proven here. A grid item resolves against its grid area.
-fn definite_root_height(
-    p: &Plan,
-    parent: exact_plan::NodesId,
-    parse: crate::StyleLink,
-    terminal: bool,
-) -> bool {
+fn definite_root_height(p: &Plan, parent: NodesId, parse: StyleLink, terminal: bool) -> bool {
     let root = p.node(parent);
     if !root_view(&root) {
         return false;
@@ -652,7 +697,7 @@ fn definite_root_height(
     height.is_some_and(|b| offset_input(p, &b, parse, terminal))
 }
 
-pub(super) fn paint_order_key<const SELECT: u32>(links: crate::Links) -> &'static str {
+pub(super) fn paint_order_key<const SELECT: u32>(links: Links) -> &'static str {
     if SELECT & links.property_mask & crate::PAINT_ORDER != 0 {
         "layout.positioned-paint-order"
     } else {
@@ -660,7 +705,7 @@ pub(super) fn paint_order_key<const SELECT: u32>(links: crate::Links) -> &'stati
     }
 }
 
-pub fn needs_paint_order(counts: &crate::Counts) -> bool {
+pub fn needs_paint_order(counts: &Counts) -> bool {
     [
         "layout.positioned-paint-order",
         "layout.image-paint-order",
@@ -692,8 +737,8 @@ pub(super) fn ordinal(kind: &str, rows: &[(u16, &'static str)], id: u16) -> Stri
     }
 }
 
-fn is_terminal_dialog(p: &Plan, links: crate::Links, declaration: exact_plan::NodesId) -> bool {
-    links.style_column == Some(crate::StyleColumn::Terminal)
+fn is_terminal_dialog(p: &Plan, links: Links, declaration: NodesId) -> bool {
+    links.style_column == Some(StyleColumn::Terminal)
         && node_bindings(p, &p.node(declaration)).any(|b| {
             b.is_prop(PropId::SemanticTag)
                 && matches!(
@@ -705,14 +750,14 @@ fn is_terminal_dialog(p: &Plan, links: crate::Links, declaration: exact_plan::No
 
 pub const POSITIONED_VIEWPORT_GEOMETRY: &str = "layout.positioned-viewport-geometry";
 
-fn unthemed_literal(p: &Plan, b: &BindingsRow) -> Option<exact_plan::Value> {
+fn unthemed_literal(p: &Plan, b: &BindingsRow) -> Option<Value> {
     crate::literal_value(p, b).filter(|v| {
         v.as_str()
             .is_none_or(|s| crate::theme::any_token(p, s).is_none())
     })
 }
 
-fn plain_viewport_root(p: &Plan, id: exact_plan::NodesId) -> bool {
+fn plain_viewport_root(p: &Plan, id: NodesId) -> bool {
     use exact_core::layout_seam::eligibility::viewport_edge;
     use exact_core::style_ir::{literal, StylePropId as P};
     let root = p.node(id);
@@ -789,16 +834,16 @@ fn viewport_roots(p: &Plan, boxes: &[BoxSummary]) -> Vec<bool> {
         }
     }
     for (i, c) in fixed.iter_mut().enumerate() {
-        *c = *c
-            && boxes[i].viewport_with_zero_minima()
-            && plain_viewport_root(p, exact_plan::NodesId(i as u32));
+        *c =
+            *c && boxes[i].viewport_with_zero_minima() && plain_viewport_root(p, NodesId(i as u32));
     }
     fixed
 }
 
 pub(super) fn positioned_gaps<const SELECT: u32>(
+    choices: &[Option<Positions>],
     p: &Plan,
-    links: crate::Links,
+    links: Links,
     boxes: &[BoxSummary],
     children: &[usize],
     layout_parent: impl Fn(usize) -> Option<usize>,
@@ -807,8 +852,8 @@ pub(super) fn positioned_gaps<const SELECT: u32>(
     use exact_core::layout_seam::eligibility::{paint_gaps, PositionedGap};
     let mut zero_minima = 0;
     let mut roots = None;
-    paint_gaps(boxes, layout_parent, |node, reason| {
-        let declaration = exact_plan::NodesId(node as u32);
+    let mut report = |node: usize, reason| {
+        let declaration = NodesId(node as u32);
         // Terminal and native modal dialogs are anchored against the viewport
         // out of flow, independent of the document root's containing block.
         if matches!(reason, PositionedGap::ViewportGeometry { .. })
@@ -842,7 +887,7 @@ pub(super) fn positioned_gaps<const SELECT: u32>(
         // A region inside the window cannot create a sibling of its ancestors.
         if p.regions.is_empty() || window_children {
             let mut at = p.node(declaration).parent;
-            for _ in 0..exact_core::layout_seam::MAX_LAYOUT_DEPTH {
+            for _ in 0..MAX_LAYOUT_DEPTH {
                 let Some(parent) = at else { break };
                 at = p.node(parent).parent;
                 if at.is_none() {
@@ -857,6 +902,49 @@ pub(super) fn positioned_gaps<const SELECT: u32>(
             PositionedGap::ViewportGeometry { .. } => POSITIONED_VIEWPORT_GEOMETRY,
             PositionedGap::PaintOrder => paint_order_key::<SELECT>(links),
         })
-    });
+    };
+    if !const { crate::links::positions(SELECT) } || choices.is_empty() {
+        paint_gaps(boxes.iter().enumerate(), boxes, layout_parent, report);
+    } else {
+        // Inspect the child once per guard value. On its ancestor path a
+        // different guard may be static, but the same slot has the same value.
+        let mut projected = boxes.to_vec();
+        let choice = |i: usize| choices.get(i).copied().flatten();
+        for node in 0..boxes.len() {
+            let child = choice(node);
+            let guard = child.and_then(|c| c.guard);
+            // A finding counts a box once, even when both arms expose it.
+            let mut previous = None;
+            for arm in 0..if guard.is_some() { 2 } else { 1 } {
+                let key = guard.map(|(slot, _)| (slot, arm));
+                if let Some(c) = child {
+                    let mask = c.possible(key);
+                    if mask == 1 {
+                        continue;
+                    }
+                    projected[node].set_position(if mask & 4 != 0 { 2 } else { 1 });
+                }
+                let mut at = layout_parent(node);
+                for _ in 0..=MAX_LAYOUT_DEPTH {
+                    let Some(id) = at else { break };
+                    if let Some(c) = choice(id) {
+                        projected[id].set_position(u8::from(c.possible(key) & 1 == 0));
+                    }
+                    at = layout_parent(id);
+                }
+                paint_gaps(
+                    core::iter::once((node, &projected[node])),
+                    &projected,
+                    &layout_parent,
+                    |node, reason| {
+                        let kind = core::mem::discriminant(&reason);
+                        if previous.replace(kind) != Some(kind) {
+                            report(node, reason);
+                        }
+                    },
+                );
+            }
+        }
+    }
     zero_minima
 }

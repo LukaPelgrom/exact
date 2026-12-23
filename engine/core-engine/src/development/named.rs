@@ -9,8 +9,7 @@ where
 {
     /// Read the scene's name even when a control is disabled or has no press action.
     pub fn control_name(&self, node: u32) -> Result<Option<String>, String> {
-        let (session, producer) = self.read_scene()?;
-        let scene = producer.snapshot();
+        let (session, scene) = self.read_scene()?;
         let hidden = std::iter::successors(Some(node), |&n| scene.parent(n))
             .filter_map(|n| scene.row::<Authored>(n))
             .any(|(role, _)| role.state & state::HIDDEN != 0);
@@ -31,8 +30,7 @@ where
     /// outside what `inert` or a cover keeps from input. A disabled control is among them:
     /// the press on one is the engine's to refuse.
     pub fn named_controls(&self, name: &str) -> Result<Vec<u32>, String> {
-        let (session, producer) = self.read_scene()?;
-        let scene = producer.snapshot();
+        let (session, scene) = self.read_scene()?;
         let reader = session.reader();
         let shown = crate::wake::Shown::new(session.open_modals().unwrap_or(&[]));
         let order = scene.reading_order().into_iter();

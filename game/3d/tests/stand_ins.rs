@@ -155,7 +155,7 @@ fn kinds(report: &LookReport, owner: u32) -> Vec<Drawn> {
 /// and the placeholder's magenta.
 fn colours(picture: &[u8]) -> [usize; 3] {
     let mut counts = [0; 3];
-    for p in picture.chunks_exact(4) {
+    for p in picture.as_chunks::<4>().0 {
         let (low, high) = (p[..3].iter().min().unwrap(), p[..3].iter().max().unwrap());
         let [r, g, b] = [p[0], p[1], p[2]].map(u16::from);
         if r > 30 && r.abs_diff(b) * 8 < r && g * 8 < r * 7 {
@@ -597,7 +597,7 @@ fn written(faults: &[SolidsFault]) -> u64 {
 }
 
 /// The encoded frames for a model look with neither a stand-in nor a metal override.
-const WRITTEN: u64 = 0xdbac_630a_c2e4_0f72;
+const WRITTEN: u64 = 0x4a4b_cef2_6915_4bf5;
 
 #[test]
 fn a_look_with_no_stand_in_and_no_metal_writes_what_it_wrote() {

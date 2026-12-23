@@ -139,6 +139,44 @@ impl Program<'_> {
 const INITIAL: &str = "  state s = \"\"\n  state n = 1\n";
 
 #[test]
+#[ignore = "Chrome edits and clears a field with a computed initial value."]
+fn standalone_action_edits_a_computed_default() {
+    let root = tempfile::tempdir().unwrap();
+    let records = [
+        ("standalone", ""),
+        ("routed", crate::expr_tests::days::BUILD_ROUTE),
+    ]
+    .map(|(name, route)| {
+        let source = format!(
+            r#"{route}component App:
+  state draft = "Row " + formatNumber(-1234, "decimal")
+  action edit(value: string):
+    draft = value
+  view:
+    column:
+      input value=draft input=edit aria-label="Draft" testId="run"
+      text draft testId="out"
+"#
+        );
+        let mut record = read_case(
+            root.path(),
+            Case {
+                name,
+                source: &source,
+                control: "run",
+                event: Some(Event::Input("new".into())),
+                plan: None,
+                browser_event: json!({"kind":"edit","value":"new","edits":[""]}),
+                reads: &["run", "out"],
+            },
+        );
+        record["compact"] = json!(route.is_empty());
+        record
+    });
+    drive_browser(root.path(), &json!({"locale":"de-DE", "records":records}));
+}
+
+#[test]
 #[ignore = "Chrome compares generated apps with the runner through both standalone publications."]
 fn standalone_action_generated_apps_match_the_runner() {
     let root = tempfile::tempdir().unwrap();

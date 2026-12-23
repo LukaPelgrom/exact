@@ -59,18 +59,11 @@ extension FrameObserver {
         // The sheet scales in window coordinates. Both edges belong to the moving page.
         let guide = layer.bounds.inset(by: page.safeAreaInsets)
         let frame = port.convert(port.bounds, to: layer)
-        let checkpoint = walk.count - 1
-        if awaitingDrag, steps[checkpoint]["in-content"] != nil {
-          let y = abs(port.bounds.minY + scroll.adjustedContentInset.top)
-          let peak = walk[checkpoint]["peakSheetScrollY"] as? CGFloat ?? 0
-          walk[checkpoint]["peakSheetScrollY"] = max(peak, y)
-        }
-        var samples = walk[checkpoint]["sheetFrames"] as? [[[Double]]] ?? []
-        let sample = [rect(guide), rect(frame)]
-        if sample != samples.last {
-          samples.append(sample)
-          walk[checkpoint]["sheetFrames"] = samples
-        }
+        sampleSheetMotion(
+          layer, window, h, guide, frame,
+          scroll: awaitingDrag && steps[walkNext]["in-content"] != nil
+            ? port.bounds.minY + scroll.adjustedContentInset.top : nil,
+          trackPage: awaitingDrag && steps[walkNext]["page-drag"] != nil)
       }
       if walk.count > walkNext {
         let permit = document("\(name).\(walkNext).advance")
@@ -80,24 +73,40 @@ extension FrameObserver {
         walkNext += 1
         walkStart = CACurrentMediaTime()
         try drive(step, controller, h, window)
-        if let offset = step["scroll"].flatMap(Double.init) {
-          scroll?.setContentOffset(CGPoint(x: 0, y: offset), animated: false)
-        }
+        if let name = step["press-bar"] { try pressBarItem(name, nav) }
+        moveWalkScroll(step, scroll, h)
         if let id = step["check-safe-frame"] {
           let checkpoint = walkNext - 1
           var positions: [[[Double]]] = []
+          var presenters: [[String: Any]] = []
           func sample() {
-            guard self.walk.count == checkpoint + 1 else { return }
+            // A display tick can record the checkpoint before UIKit commits its layout.
+            let observing = step["check-presenter"] != nil && self.walkNext == checkpoint + 1
+            guard self.walk.count == checkpoint + 1 || (observing && self.walk.count <= steps.count)
+            else { return }
             afterFrameCommit(sample)
             let view = h.views.first { h.testIdentifier($0.key) == id }?.value
             guard let v = view, v.window === window,
-              let top = h.hostViewController(for: v)?.viewIfLoaded
+              let page = h.hostViewController(for: v), let top = page.viewIfLoaded
             else { return }
             let guide = top.safeAreaLayoutGuide.layoutFrame
             let position = [rect(guide), rect(v.convert(v.bounds, to: top))]
             if positions.last != position {
               positions.append(position)
               self.walk[checkpoint]["safeFrames"] = positions
+            }
+            if let key = step["check-presenter"],
+              let p = page.presentingViewController?.viewIfLoaded?.safeAreaInsets
+            {
+              let label = h.views.first { h.testIdentifier($0.key) == key }?.value as? UILabel
+              let text = label?.window === window ? label?.text ?? "" : ""
+              let edges = [p.top, p.right, p.bottom, p.left]
+              if presenters.last?["insets"] as? [CGFloat] != edges
+                || presenters.last?["text"] as? String != text
+              {
+                presenters.append(["insets": edges, "text": text])
+                self.walk[checkpoint]["presenterFrames"] = presenters
+              }
             }
           }
           afterFrameCommit(sample)
@@ -308,6 +317,13 @@ extension FrameObserver {
           reading["sheetIdentity"] = String(describing: ObjectIdentifier(stack))
           reading["sheetFrame"] = rect(page.convert(page.bounds, to: window))
           reading["windowBounds"] = rect(window.bounds)
+          reading["windowGuide"] = rect(window.safeAreaLayoutGuide.layoutFrame)
+          reading["compactHeight"] = window.traitCollection.verticalSizeClass == .compact
+          if walkNext > 0, steps[walkNext - 1]["sheet-note"] != nil {
+            let root = controller.view!
+            reading["windowKeyboard"] = rect(
+              root.convert(root.keyboardLayoutGuide.layoutFrame, to: window))
+          }
           reading["windowBottom"] = window.safeAreaInsets.bottom
           reading["sheetBottom"] = page.safeAreaInsets.bottom
           reading["formSheet"] = stack.modalPresentationStyle == .formSheet
@@ -386,24 +402,10 @@ extension FrameObserver {
         ]
       }
       reading["scroll"] = scroll.map { rect($0.convert($0.bounds, to: window)) }
-      readWalkFields(h, window, steps, into: &reading)
-      #if DEVELOPMENT
-        if walkNext > 0, steps[walkNext - 1]["field-turns"] != nil {
-          reading["fieldTurns"] = try turns(h)
-        }
-        if walkNext > 0, let secret = steps[walkNext - 1]["edit-secure-field"] {
-          let rows = try turns(h)
-          let encoded = try JSONSerialization.data(withJSONObject: rows)
-          let captured = String(decoding: encoded, as: UTF8.self)
-          let octets = secret.utf8.map(String.init).joined(separator: ",")
-          reading["secureCapture"] =
-            !rows.isEmpty && !captured.contains(secret) && !captured.contains(octets)
-        }
-        if walk.count > 0, steps[walk.count - 1]["field-generation"] != nil {
-          let previous = walk[walk.count - 1]["turnsBefore"] as! Int
-          reading["editTurns"] = Array(try turns(h).dropFirst(previous))
-        }
-      #endif
+      try readWalkFields(h, window, steps, into: &reading)
+      if steps.first?["check-sheet-access"] != nil {
+        reading["access"] = walkSheetAccess(h, sheets.last)
+      }
       reading["hits"] = Dictionary(
         h.views.values.compactMap { view -> (String, String)? in
           guard let c = view as? UIControl, let name = c.accessibilityLabel, c.window === window
@@ -759,8 +761,18 @@ extension FrameObserver {
   }
 
   #if NAV_POP_ACCEPTANCE
+    private final class RetiredPop: UINavigationController {
+      var original: UINavigationController?
+      weak var destination: UIViewController?
+      override var topViewController: UIViewController? { destination }
+    }
+
+    private var retiredPop: RetiredPop {
+      acceptanceObject(RetiredPop.self) { RetiredPop() }
+    }
+
     private func deliverRetiredPop(_ h: SessionView) throws -> [String: Any] {
-      guard let retired = retiredNavigation, let snapshot = h.snapshot,
+      guard let retired = retiredPop.original, let snapshot = h.snapshot,
         h.navigation.count == 1, let live = h.navigation.values.first, live !== retired,
         let previous = live.viewControllers.dropLast().last, live.topViewController !== previous
       else {
@@ -779,6 +791,11 @@ extension FrameObserver {
         h.navigationController(retired, willShow: previous, animated: true)
       #endif
       h.navigationController(retired, didShow: previous, animated: true)
+      if retired.topViewController !== previous {
+        // Exercise the outlet check with a matching top without reparenting the live page.
+        retiredPop.destination = previous
+        h.navigationController(retiredPop, didShow: previous, animated: true)
+      }
       var sample: [String: Any] = [
         "turnsBefore": turnsBefore, "revisionBefore": revisionBefore,
         "milliseconds": (CACurrentMediaTime() - start) * 1000,
@@ -793,6 +810,7 @@ extension FrameObserver {
   private func drive(
     _ step: [String: String], _ controller: ScreenController, _ h: SessionView, _ window: UIWindow
   ) throws {
+    changeCaptureTop(step, h)
     let outer = controller.presentedViewController
     if let extra = step["outer-insets"].flatMap(Double.init) {
       outer?.additionalSafeAreaInsets = .init(top: extra, left: 0, bottom: 2 * extra, right: 0)
@@ -806,7 +824,7 @@ extension FrameObserver {
         else {
           throw NSError(domain: "retired pop needs one outlet with a previous entry", code: 1)
         }
-        retiredNavigation = nav
+        retiredPop.original = nav
       }
       if step["retired-pop"] != nil {
         walk[walk.count - 1]["retiredPop"] = try deliverRetiredPop(h)
@@ -1013,7 +1031,7 @@ extension FrameObserver {
             revision: snapshot.header.revision, node: node.node, generation: node.generation)
           for text in ["a", "ab"] {
             edit.text = text
-            h.dirtyFields[node.node] = text
+            h.dirtyFields[node.node] = (text, .input)
             var queued = false
             let accepted = Array(text.utf8).withUnsafeBufferPointer {
               exact_session_text(session, &target, shown.raw, $0.baseAddress, $0.count, &queued)
@@ -1476,21 +1494,3 @@ extension FrameObserver {
     }
   #endif
 }
-
-#if NAV_POP_ACCEPTANCE
-  private final class RetiredNavigationBox {
-    var controller: UINavigationController?
-  }
-
-  extension FrameObserver {
-    var retiredNavigation: UINavigationController? {
-      get {
-        acceptanceObject(RetiredNavigationBox.self, create: RetiredNavigationBox.init).controller
-      }
-      set {
-        acceptanceObject(RetiredNavigationBox.self, create: RetiredNavigationBox.init).controller =
-          newValue
-      }
-    }
-  }
-#endif

@@ -2,6 +2,42 @@ use exact_plan::{asm::Asm, Code, EventKind, Opcode, Stdlib};
 use std::{fs, process::Command};
 
 #[test]
+fn controls_mounted_after_entry_keep_their_styles_in_both_route_views() {
+    let source = r##"routes nav:
+  home "/"
+  second "/second/:id" render=request
+component App:
+  state n = 0
+  action step:
+    n = n + 1
+  view:
+    column:
+      if top(nav).name == "home":
+        link "Second" href="/second/item"
+      if top(nav).name == "second":
+        link "Home" href="/"
+        if n > 0:
+          button "Tool" appearance="none":
+            :hover:
+              background-color="#ff0000"
+      button `Step ${n}` press=step
+"##;
+    let (dir, built) = crate::tests::build_app(
+        r#"{"app":{"id":"test.store","name":"Store"}}"#,
+        source,
+        false,
+    );
+    assert_eq!(built.exit_code, 0, "{:?}", built.findings);
+    let regions = &built.result["regions"];
+    assert!(regions["continuation"].is_string());
+    let template = regions["templates"]["second"].as_str().unwrap();
+    for path in ["routes/1.html", template.trim_start_matches('/')] {
+        let script = fs::read_to_string(dir.path().join("out").join(path)).unwrap();
+        assert!(script.contains("'data-exact-control'"), "{path}");
+    }
+}
+
+#[test]
 fn cold_timers_use_the_full_route_table_for_parameter_positions() {
     let source = r#"routes nav
   home "/" render=build
@@ -173,6 +209,7 @@ fn typed_navigate_handlers_publish_the_selected_route() {
                     crate::ColdEntries::CompareDeferred,
                     crate::drawing::Transport::Worker,
                     Some(&checked),
+                    None,
                     &mut std::path::Path::canonicalize,
                 )
                 .unwrap_or_else(|findings| panic!("{shape}: {findings:?}"));

@@ -321,8 +321,7 @@ fn safe_area_insets_reach_world_view_facts_and_survive_resize() {
             seen_safe
                 .lock()
                 .unwrap()
-                .iter()
-                .any(|s| *s == [47.0, 0.0, 34.0, 0.0])
+                .contains(&[47.0, 0.0, 34.0, 0.0])
                 .then_some(())
         })
         .is_some(),

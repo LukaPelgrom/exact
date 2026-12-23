@@ -1,3 +1,4 @@
+#[path = "../tests/fixtures/delivery.rs"]
 mod delivery_fixture;
 mod delivery_tests;
 #[cfg(unix)]

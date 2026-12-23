@@ -45,9 +45,10 @@ template and nested code list in `product.json`.
 Override bundle metadata without mutating `app.json` via `--bundle-id`,
 `--version`, and `--build-number`.
 
+On Windows, `EXACT_REMOTE_IOS_HOST` affects planning only. Run iOS builds on a Mac with Xcode.
+
 **iOS release builds** cannot stamp prebuilt development hosts: `--release`
-requires per-app dead-stripped catalogue linking on macOS with Xcode (or a
-configured `EXACT_REMOTE_IOS_HOST`), and produces the privacy manifest and
+requires per-app dead-stripped catalogue linking on macOS with Xcode and produces the privacy manifest and
 sidecar symbol archive (`exact symbolicate <fault.json> --symbols <archive.json>`).
 
 **Android builds**

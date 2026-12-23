@@ -1,6 +1,8 @@
 use super::*;
+use crate::{Due, PAGINATED, SCHEDULED, TIMERS};
 use exact_core_data::{
-    cell, Capability, Events, Issued, IssuedHttp, MutationEffects, Question, TicketState,
+    cell, Answer, Book, Capability, Events, Failure, Issued, IssuedHttp, MutationEffects, Question,
+    RootReads, TicketState, PAGE_CELLS,
 };
 use exact_core_eval::ResourcePart::{self, Current, Failed, Pending};
 
@@ -85,7 +87,7 @@ pub(super) fn root_reads<'a>(
     graph: &'a Bindings<Value, (), Destination>,
     candidate: Option<&'a Candidate<Value>>,
     index: usize,
-) -> Option<exact_core_data::RootReads<'a>> {
+) -> Option<RootReads<'a>> {
     let binding = graph.bindings.get(index)?;
     let derive = match binding.target {
         Destination::Derive(slot, _, id) => Some((slot.0 as usize, id.0 as usize)),
@@ -94,7 +96,7 @@ pub(super) fn root_reads<'a>(
     };
     let cells = candidate.map_or(&binding.reads, |c| c.reads(graph, index));
     let clock = graph.clock_source();
-    Some(exact_core_data::RootReads {
+    Some(RootReads {
         cells,
         derive,
         after_alias: derive.is_some() && graph.slots.len() < clock && cells.contains(&(clock - 1)),
@@ -141,9 +143,9 @@ pub(super) fn sources<const SELECT: u32>(
                 source(Value::Bool(false))?;
             }
         }
-        if SELECT & crate::PAGINATED != 0 {
+        if SELECT & PAGINATED != 0 {
             for _ in 0..pages {
-                for _ in 1..exact_core_data::PAGE_CELLS {
+                for _ in 1..PAGE_CELLS {
                     source(Value::Bool(false))?;
                 }
                 source(Value::NONE)?;
@@ -184,10 +186,8 @@ pub(super) fn ask(
     )
 }
 
-fn tail_flags<const SELECT: u32>(
-    question: &Question,
-) -> Option<[Value; exact_core_data::PAGE_CELLS]> {
-    if SELECT & crate::PAGINATED != 0 {
+fn tail_flags<const SELECT: u32>(question: &Question) -> Option<[Value; PAGE_CELLS]> {
+    if SELECT & PAGINATED != 0 {
         question.page_flags()
     } else {
         None
@@ -224,8 +224,7 @@ pub(super) fn boot_question<const SELECT: u32>(
             }
         }
         if let Some(index) = state.failure_cell(resource) {
-            state.graph.slots[index].value =
-                exact_core_data::Failure::option(data.cause(resource, &question));
+            state.graph.slots[index].value = Failure::option(data.cause(resource, &question));
         }
         if !state.route_guards.is_empty()
             && matches!(
@@ -284,7 +283,7 @@ impl Staging<'_> {
         for (index, pending, failure) in &mutations.flags {
             for (is_failed, value) in [
                 (false, Value::Bool(*pending)),
-                (true, exact_core_data::Failure::option(failure.as_ref())),
+                (true, Failure::option(failure.as_ref())),
             ] {
                 let cell = mutation_cell(self.state.mutation_start, *index, is_failed);
                 self.stage(turn, cell, value)?;
@@ -339,7 +338,7 @@ impl Staging<'_> {
             }
         }
         if let Some(index) = self.state.failure_cell(resource) {
-            let cause = exact_core_data::Failure::option(data.cause(resource, &question));
+            let cause = Failure::option(data.cause(resource, &question));
             self.stage(turn, index, cause)?;
         }
         let value = match &question {
@@ -358,7 +357,7 @@ impl Staging<'_> {
         }
         if question.list_changed() {
             let index = cell(self.plan, resource, ResourcePart::Value);
-            let lengths = if const { SELECT & crate::PAGINATED != 0 } {
+            let lengths = if const { SELECT & PAGINATED != 0 } {
                 question.page_lengths()
             } else {
                 None
@@ -387,7 +386,7 @@ impl Staging<'_> {
         &mut self,
         turn: &mut Turn<'_>,
         resource: usize,
-        answer: exact_core_data::Answer,
+        answer: Answer,
     ) -> Result<(), CoreFault> {
         let current = answer.is_ok()
             || self
@@ -397,7 +396,7 @@ impl Staging<'_> {
                 .is_some_and(|d| d.is_current(resource));
         self.flags(turn, resource, false, answer.is_err(), current)?;
         if let Some(index) = self.state.failure_cell(resource) {
-            let cause = exact_core_data::Failure::option(answer.as_ref().err());
+            let cause = Failure::option(answer.as_ref().err());
             self.stage(turn, index, cause)?;
         }
         if let Ok(value) = answer {
@@ -480,10 +479,6 @@ impl<const SELECT: u32> Session<true, SELECT> {
             .map_or_else(Vec::new, |d| d.take_cancelled())
     }
 
-    pub fn work_events(&mut self) -> Events {
-        self.take_work_events()
-    }
-
     /// The result type from the issuing record of a live app call.
     pub fn call_type(&self, cap: Capability) -> Option<exact_plan::TypesId> {
         let data = self.data()?;
@@ -494,7 +489,7 @@ impl<const SELECT: u32> Session<true, SELECT> {
     /// A live module call can fill only the space left by the retained pages.
     #[inline]
     pub fn call_page_budget(&self, cap: Capability) -> Option<(u64, usize)> {
-        (SELECT & crate::PAGINATED != 0).then(|| self.data()?.page_budget(cap))?
+        (SELECT & PAGINATED != 0).then(|| self.data()?.page_budget(cap))?
     }
 
     /// Waiting sends exclude the in-flight head.
@@ -511,11 +506,8 @@ impl<const SELECT: u32> Session<true, SELECT> {
         cap: Capability,
         value: Option<Value>,
     ) -> Result<Vec<SlotsId>, ActionError> {
-        let receipt = self.settle_reply(
-            cap,
-            value.ok_or_else(exact_core_data::Failure::unspecified),
-            |_, _| Ok(()),
-        )?;
+        let receipt =
+            self.settle_reply(cap, value.ok_or_else(Failure::unspecified), |_, _| Ok(()))?;
         receipt.refused.map_or(Ok(receipt.writes), |(_, e)| Err(e))
     }
 
@@ -527,20 +519,16 @@ impl<const SELECT: u32> Session<true, SELECT> {
         value: Option<Value>,
         now: Option<f64>,
     ) -> Result<Delivered, ActionError> {
-        self.deliver_answer_at(
-            cap,
-            value.ok_or_else(exact_core_data::Failure::unspecified),
-            now,
-        )
+        self.deliver_answer_at(cap, value.ok_or_else(Failure::unspecified), now)
     }
 
     pub fn deliver_answer_at(
         &mut self,
         cap: Capability,
-        value: exact_core_data::Answer,
+        value: Answer,
         now: Option<f64>,
     ) -> Result<Delivered, ActionError> {
-        if SELECT & crate::SCHEDULED != 0 && self.state.as_ref().is_some_and(|s| s.schedule) {
+        if SELECT & SCHEDULED != 0 && self.state.as_ref().is_some_and(|s| s.schedule) {
             return scheduled::deliver(self, cap, value, now);
         }
         self.deliver_answer_unlanded(cap, value, now)
@@ -551,7 +539,7 @@ impl<const SELECT: u32> Session<true, SELECT> {
     pub fn deliver_answer_unlanded(
         &mut self,
         cap: Capability,
-        value: exact_core_data::Answer,
+        value: Answer,
         now: Option<f64>,
     ) -> Result<Delivered, ActionError> {
         self.sampled(now, ActionError::MissingRouter, |s| {
@@ -623,7 +611,7 @@ impl<const SELECT: u32> Session<true, SELECT> {
     pub(super) fn settle_reply(
         &mut self,
         cap: Capability,
-        mut value: exact_core_data::Answer,
+        mut value: Answer,
         before_settlement: impl FnOnce(&mut Turn<'_>, &State) -> Result<(), CoreFault>,
     ) -> Result<Delivered, ActionError> {
         let (before, landed) = self.show(cap, &mut value);
@@ -668,10 +656,10 @@ impl<const SELECT: u32> Session<true, SELECT> {
 }
 
 impl<const DATA: bool, const SELECT: u32> Session<DATA, SELECT> {
-    pub(super) fn data(&self) -> Option<&dyn exact_core_data::Book> {
+    pub(super) fn data(&self) -> Option<&dyn Book> {
         DATA.then(|| self.state.as_ref()?.data.as_deref()).flatten()
     }
-    pub(super) fn data_mut(&mut self) -> Option<&mut dyn exact_core_data::Book> {
+    pub(super) fn data_mut(&mut self) -> Option<&mut dyn Book> {
         DATA.then(|| self.state.as_mut()?.data.as_deref_mut())
             .flatten()
     }
@@ -717,20 +705,20 @@ impl<const DATA: bool, const SELECT: u32> Session<DATA, SELECT> {
         }
     }
 
-    pub fn due(&self) -> Option<(f64, crate::Due)> {
+    pub fn due(&self) -> Option<(f64, Due)> {
         self.due_for_clock(false)
     }
 
     /// A live update wait joins an outstanding publication. A virtual clock
     /// has no presenter and observes the timer's nominal beat.
-    pub fn due_for_clock(&self, live: bool) -> Option<(f64, crate::Due)> {
+    pub fn due_for_clock(&self, live: bool) -> Option<(f64, Due)> {
         let live_time = self
             .state
             .as_ref()?
             .live_times
             .as_deref()
             .and_then(|lt| lt.due())
-            .map(|at| (at, crate::Due::LiveTime));
+            .map(|at| (at, Due::LiveTime));
         [self.task_due(live), live_time]
             .into_iter()
             .flatten()
@@ -738,10 +726,10 @@ impl<const DATA: bool, const SELECT: u32> Session<DATA, SELECT> {
     }
 
     /// First deadline that can run application work during a seek.
-    pub fn task_due(&self, live: bool) -> Option<(f64, crate::Due)> {
+    pub fn task_due(&self, live: bool) -> Option<(f64, Due)> {
         let state = self.state.as_ref()?;
         let data = self.data().and_then(|d| d.due());
-        let timer = if const { SELECT & crate::TIMERS != 0 } {
+        let timer = if const { SELECT & TIMERS != 0 } {
             let pending = live && self.core.awaiting_presentation();
             let root = timers::due(&state.timers, &self.plan, pending);
             // An instance's timer is due as its row: the step runs the earliest instance.
@@ -750,7 +738,7 @@ impl<const DATA: bool, const SELECT: u32> Session<DATA, SELECT> {
                 .into_iter()
                 .flatten()
                 .min_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)))
-                .map(|(at, i)| (at, crate::Due::Timer(i)))
+                .map(|(at, i)| (at, Due::Timer(i)))
         } else {
             None
         };
@@ -765,22 +753,12 @@ impl<const DATA: bool, const SELECT: u32> Session<DATA, SELECT> {
     pub fn visit_due(
         &mut self,
         through: f64,
-        visit: impl FnMut(&mut Self, f64, crate::Due) -> bool,
+        visit: impl FnMut(&mut Self, f64, Due) -> bool,
     ) -> bool {
-        self.visit_due_bounded(through, true, visit)
+        self.visit_clock_due(through, true, false, visit)
     }
 
-    /// Like [`Self::visit_due`], capping either total fires (`limit_total = true`, live clock)
-    /// or consecutive fires at the same timestamp (`limit_total = false`, seek clock).
-    pub fn visit_due_bounded(
-        &mut self,
-        through: f64,
-        limit_total: bool,
-        visit: impl FnMut(&mut Self, f64, crate::Due) -> bool,
-    ) -> bool {
-        self.visit_clock_due(through, limit_total, false, visit)
-    }
-
+    /// Cap total fires for a live clock or consecutive fires at one timestamp for a seek.
     /// Recheck publication after each action. Even a timer in this batch
     /// can create a new update before the next timer is considered.
     pub fn visit_clock_due(
@@ -788,26 +766,21 @@ impl<const DATA: bool, const SELECT: u32> Session<DATA, SELECT> {
         through: f64,
         limit_total: bool,
         live: bool,
-        mut visit: impl FnMut(&mut Self, f64, crate::Due) -> bool,
+        mut visit: impl FnMut(&mut Self, f64, Due) -> bool,
     ) -> bool {
-        self.visit_clock_batch(through, limit_total, live, 0, |session, at, due, _| {
-            visit(session, at, due)
-        })
+        Self::visit_clock_batch_on(
+            self,
+            |s| s,
+            through,
+            limit_total,
+            live,
+            0,
+            |session, at, due, _| visit(session, at, due),
+        )
     }
 
     /// A host can shorten the cutoff to finish the current deadline, then
     /// resume with the fires already charged to the same advance.
-    pub fn visit_clock_batch(
-        &mut self,
-        through: f64,
-        limit_total: bool,
-        live: bool,
-        fires: usize,
-        visit: impl FnMut(&mut Self, f64, crate::Due, &mut f64) -> bool,
-    ) -> bool {
-        Self::visit_clock_batch_on(self, |s| s, through, limit_total, live, fires, visit)
-    }
-
     /// Lend the caller its entire engine between firings so it can present
     /// each turn and deliver the layout observations the next action reads.
     pub fn visit_clock_batch_on<T>(
@@ -817,7 +790,7 @@ impl<const DATA: bool, const SELECT: u32> Session<DATA, SELECT> {
         limit_total: bool,
         live: bool,
         mut fires: usize,
-        mut visit: impl FnMut(&mut T, f64, crate::Due, &mut f64) -> bool,
+        mut visit: impl FnMut(&mut T, f64, Due, &mut f64) -> bool,
     ) -> bool {
         let mut deferred = Vec::new();
         let mut last_at = None;
@@ -837,9 +810,7 @@ impl<const DATA: bool, const SELECT: u32> Session<DATA, SELECT> {
             fires += 1;
             if !visit(owner, at, due, &mut through) {
                 match due {
-                    crate::Due::Queue(i) | crate::Due::Then(i) | crate::Due::Completion(i, _)
-                        if DATA =>
-                    {
+                    Due::Queue(i) | Due::Then(i) | Due::Completion(i, _) if DATA => {
                         if session(owner).defer_due_mutation(i, true) {
                             deferred.push(i);
                         }
@@ -899,11 +870,11 @@ impl<const DATA: bool, const SELECT: u32> Session<DATA, SELECT> {
             return Ok(vec![]);
         };
         match due {
-            crate::Due::LiveTime => self.tick_live_times(),
-            crate::Due::Timer(index) if const { SELECT & crate::TIMERS != 0 } => {
+            Due::LiveTime => self.tick_live_times(),
+            Due::Timer(index) if const { SELECT & TIMERS != 0 } => {
                 timers::step(self, index, live, cutoff)
             }
-            crate::Due::Poll(index) if DATA => {
+            Due::Poll(index) if DATA => {
                 let (old_key, resource) = {
                     let state = self.state.as_mut().ok_or(ActionError::MissingRouter)?;
                     let old_key = state.change_key;
@@ -922,7 +893,7 @@ impl<const DATA: bool, const SELECT: u32> Session<DATA, SELECT> {
                 res
             }
             due if DATA
-                && SELECT & crate::SCHEDULED != 0
+                && SELECT & SCHEDULED != 0
                 && self.state.as_ref().is_some_and(|s| s.schedule) =>
             {
                 scheduled::step(self, at, due)
@@ -934,7 +905,7 @@ impl<const DATA: bool, const SELECT: u32> Session<DATA, SELECT> {
     }
 
     /// Drained work events for turn records; empty on products without data links.
-    pub fn take_work_events(&mut self) -> Events {
+    pub fn work_events(&mut self) -> Events {
         self.data_mut()
             .map_or_else(Events::default, |d| d.take_events())
     }

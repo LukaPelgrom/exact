@@ -62,6 +62,10 @@ fn settle(engine: &mut CoreEngine) {
 }
 
 fn open(source: &str) -> CoreEngine {
+    open_for(source, exact_kernel_style::style::metrics::Column::Web)
+}
+
+fn open_for(source: &str, column: exact_kernel_style::style::metrics::Column) -> CoreEngine {
     let plan = contract::compile(source).unwrap();
     let host = HostInputs {
         viewport: Viewport {
@@ -70,7 +74,7 @@ fn open(source: &str) -> CoreEngine {
             font: 16.,
         },
         platform: Box::new(Fixed),
-        column: exact_kernel_style::style::metrics::Column::Web,
+        column,
     };
     let mut engine = CoreEngine::new(&plan, 7, host).unwrap();
     engine.open("/").unwrap();
@@ -332,6 +336,68 @@ fn packing_a_list_change_adds_only_arena_storage_to_the_cost_of_applying_it() {
     assert_eq!(base.items[0].children.as_ptr(), children);
     assert_eq!(*base, expected);
     assert_eq!(consumer.tables(), expected);
+}
+
+#[cfg(exact_native)]
+#[test]
+fn moving_keyed_boxes_share_the_scene_diff_storage() {
+    let mut engine = open(
+        r#"component App:
+  state t = 0
+  action move:
+    t = 1 - t
+  view:
+    column position="relative":
+      button press=move testId="move":
+        text "Move"
+      for i in range(257) key=i:
+        box position="absolute" left=0 top=0 width=4 height=4 background-color="red" translate=`${i + t}px ${-t}px`
+"#,
+    );
+    settle(&mut engine);
+    let node = find(&mut engine, "move");
+    let mut order = Vec::new();
+    for t in [1, 0, 1] {
+        assert_eq!(engine.post(Event::Press { node }), Verdict::Queued);
+        assert_eq!(engine.run(), Verdict::Accepted);
+        ALLOCATIONS.with(|c| c.set(Some(0)));
+        let rev = engine.take_revision().unwrap().unwrap();
+        let made = ALLOCATIONS.with(|c| c.replace(None)).unwrap();
+        assert!(rev.nodes.is_empty() && rev.paints.is_empty());
+        #[cfg(exact_positions)]
+        {
+            assert_eq!(rev.positions.len(), 257);
+            assert!(rev.transforms.is_empty() && rev.removals.is_empty());
+            if order.is_empty() {
+                order.extend(rev.positions.iter().map(|p| p.node));
+            }
+            for (i, p) in rev.positions.iter().enumerate() {
+                assert_eq!(p.node, order[i]);
+                assert_eq!((p.tx, p.ty), (i as f32 + t as f32, -(t as f32)));
+            }
+        }
+        #[cfg(not(exact_positions))]
+        {
+            assert_eq!(rev.transforms.len() + rev.removals.len(), 257);
+            assert_eq!(rev.removals.len(), usize::from(t == 0));
+            if order.is_empty() {
+                order.extend(rev.transforms.iter().map(|row| row.node));
+            }
+            if t == 0 {
+                assert_eq!(rev.removals[0].key, u64::from(order[0]));
+            }
+            for (i, row) in rev.transforms.iter().enumerate() {
+                assert_eq!(row.node, order[i + rev.removals.len()]);
+                assert_eq!((row.tx, row.ty), ((i + 1) as f32, -(t as f32)));
+            }
+        }
+        let h = rev.header;
+        assert_eq!(
+            engine.acknowledge(Acknowledgement::new(h.session, h.revision, h.generation)),
+            Verdict::Accepted
+        );
+        assert!(made < 257, "{made} allocations for 257 updates");
+    }
 }
 
 #[cfg(exact_native)]
@@ -614,5 +680,262 @@ fn windows_reuse_validation_only_for_the_decoded_table_mask() {
         window.view().validated::<{ table_id::ALL_MASK }>().unwrap();
         assert_eq!(ALLOCATIONS.take(), Some(0));
         assert!(window.view().validated::<0>().is_err());
+    }
+}
+
+#[cfg(all(exact_native, exact_positions))]
+#[test]
+fn position_block_keeps_the_published_base_through_retry_and_resize() {
+    let mut engine = open(
+        r#"component App:
+  state t = 0
+  state n = 5
+  action move:
+    t = 1 - t
+  action resize:
+    n = 7
+  view:
+    column position="relative":
+      button press=move testId="move":
+        text "Move"
+      button press=resize testId="resize":
+        text "Resize"
+      for i in range(n) key=i:
+        box position="absolute" left=1 top=2 width=9 height=8 background-color="red" translate=`${i + t}px ${-t}px`
+"#,
+    );
+    let mut scene = exact_scene::Snapshot::default();
+    let take = |engine: &mut CoreEngine| engine.take_revision().unwrap().unwrap();
+    let receipt = |r: &exact_scene::Revision| {
+        let h = r.header;
+        Acknowledgement::new(h.session, h.revision, h.generation)
+    };
+    let press = |engine: &mut CoreEngine, node| {
+        assert_eq!(engine.post(Event::Press { node }), Verdict::Queued);
+        assert_eq!(engine.run(), Verdict::Accepted);
+    };
+    let initial = take(&mut engine);
+    scene.apply(&initial).unwrap();
+    assert_eq!(engine.acknowledge(receipt(&initial)), Verdict::Accepted);
+    let ranks = scene.rows::<exact_scene::PaintOrder>().clone();
+    assert!(!ranks.is_empty());
+    let step = find(&mut engine, "move");
+    let resize = find(&mut engine, "resize");
+    press(&mut engine, step);
+    let moved = take(&mut engine);
+    assert_eq!(moved.positions.len(), 5);
+    assert!(moved.transforms.is_empty() && moved.removals.is_empty());
+    press(&mut engine, step);
+    assert!(engine.take_revision().unwrap().is_none());
+    scene.apply(&moved).unwrap();
+    for (i, row) in moved.positions.iter().enumerate() {
+        let t = scene.row::<exact_scene::Transform>(row.node).unwrap().0;
+        assert_eq!((t.tx, t.ty), (i as f32 + 1., -1.));
+    }
+    assert_eq!(engine.acknowledge(receipt(&moved)), Verdict::Accepted);
+    let reset = take(&mut engine);
+    assert_eq!(reset.positions[0].tx, 0.);
+    assert_eq!(engine.refuse(receipt(&reset)), Verdict::Accepted);
+    let retry = take(&mut engine);
+    assert_ne!(retry.header.whole, 0);
+    scene.apply(&retry).unwrap();
+    assert_eq!(scene.rows::<exact_scene::PaintOrder>(), &ranks);
+    assert!(scene
+        .row::<exact_scene::Transform>(reset.positions[0].node)
+        .is_none());
+    assert_eq!(engine.acknowledge(receipt(&retry)), Verdict::Accepted);
+    press(&mut engine, step);
+    let refused = take(&mut engine);
+    assert_eq!(engine.refuse(receipt(&refused)), Verdict::Accepted);
+    let retry = take(&mut engine);
+    assert_ne!(retry.header.whole, 0);
+    scene.apply(&retry).unwrap();
+    assert_eq!(scene.rows::<exact_scene::PaintOrder>(), &ranks);
+    let node = moved.positions[0].node;
+    assert_eq!(scene.row::<exact_scene::Transform>(node).unwrap().0.tx, 1.);
+    let tables = scene.tables();
+    let n = &scene.item(node).unwrap().node;
+    let placement = tables.sides.placement(None, n, [1., 2.]).unwrap();
+    assert_eq!(placement.frame(9., 8.), [2., 1., 9., 8.]);
+    assert_eq!(engine.acknowledge(receipt(&retry)), Verdict::Accepted);
+    press(&mut engine, resize);
+    let mixed = take(&mut engine);
+    assert!(mixed.positions.is_empty());
+    scene.apply(&mixed).unwrap();
+    assert_eq!(scene.rows::<exact_scene::Transform>().len(), 7);
+    assert_eq!(engine.acknowledge(receipt(&mixed)), Verdict::Accepted);
+    press(&mut engine, step);
+    press(&mut engine, step);
+    assert!(engine.take_revision().unwrap().is_none());
+}
+
+#[cfg(all(exact_native, exact_positions))]
+#[test]
+fn position_block_skips_unchanged_slots_and_yields_to_other_styles() {
+    for extra in [
+        "",
+        "rotate=30",
+        "width=`${5 + t}px`",
+        "transition=\"translate 200ms\"",
+        "gesture=\"detents(translate, 0, 200)\"",
+        "data-a=\"exact-gesture\" gesture=\"detents(translate, 0, 200)\"",
+    ] {
+        let mut engine = open_for(
+            &r#"component App:
+  state t = 0
+  action move:
+    t = t + 1
+  view:
+    column:
+      button press=move testId="move":
+        text "Move"
+      for i in range(4) key=i:
+        box height=5 background-color="blue" EXTRA translate=`${i * t}px`
+"#
+            .replace("EXTRA", extra),
+            exact_kernel_style::style::metrics::Column::Ios,
+        );
+        settle(&mut engine);
+        let node = find(&mut engine, "move");
+        assert_eq!(engine.post(Event::Press { node }), Verdict::Queued);
+        assert_eq!(engine.run(), Verdict::Accepted);
+        let delta = engine.take_revision().unwrap().unwrap();
+        if extra.is_empty() {
+            let changed: Vec<_> = delta.positions.iter().map(|p| p.tx).collect();
+            assert_eq!(changed, [1., 2., 3.]);
+        } else {
+            assert!(delta.positions.is_empty(), "{extra}");
+            let moved = |tx: f32| tx == 3.;
+            let transform = delta.transforms.iter().any(|t| moved(t.tx));
+            assert!(
+                transform || delta.gestures.iter().any(|g| moved(g.tx)),
+                "{extra}"
+            );
+        }
+    }
+}
+
+#[cfg(all(exact_native, exact_positions))]
+#[test]
+fn mixed_turn_and_relative_translation_materialize_the_latest_offsets() {
+    let mut engine = open(
+        r#"component App:
+  state t = 0
+  state label = "First"
+  action step:
+    t = t + 1
+  action both:
+    t = t + 1
+    label = "Second"
+  view:
+    column:
+      button press=step testId="step":
+        text "Step"
+      button press=both testId="both":
+        text label
+      for i in range(3) key=i:
+        box width=20 height=5 background-color="red" translate=(t == 3 ? "25%" : `${t + i}px`)
+"#,
+    );
+    let mut scene = exact_scene::Snapshot::default();
+    let mut first = 0;
+    for (step, id) in ["", "step", "both", "step", "step"].iter().enumerate() {
+        if step > 0 {
+            let node = find(&mut engine, id);
+            assert_eq!(engine.post(Event::Press { node }), Verdict::Queued);
+            assert_eq!(engine.run(), Verdict::Accepted);
+        }
+        let r = engine.take_revision().unwrap().unwrap();
+        scene.apply(&r).unwrap();
+        if step == 1 {
+            first = r.positions[0].node;
+        }
+        if step == 2 || step == 3 {
+            assert!(r.positions.is_empty());
+        }
+        if step > 0 {
+            let row = scene.row::<exact_scene::Transform>(first).unwrap().0;
+            let expected = if step == 3 {
+                (0., 25.)
+            } else {
+                (step as f32, 0.)
+            };
+            assert_eq!((row.tx, row.tx_pct), expected);
+        }
+        let h = r.header;
+        let ack = Acknowledgement::new(h.session, h.revision, h.generation);
+        assert_eq!(engine.acknowledge(ack), Verdict::Accepted);
+    }
+}
+
+#[cfg(all(exact_native, exact_positions))]
+#[test]
+fn position_blocks_wait_for_composition_and_its_release() {
+    use exact_scene::{Observed, Phase};
+
+    let mut engine = open(
+        r#"component App:
+  state t = 0
+  action move:
+    t = t + 1
+  view:
+    column:
+      input value="held" aria-label="Name" submit=move testId="field"
+      button "Move" press=move testId="move"
+      for i in range(2) key=i:
+        box width=8 height=8 background-color="red" translate=`${t}px`
+"#,
+    );
+    let mut scene = exact_scene::Snapshot::default();
+    let identity = engine.shown_identity();
+    for (step, phase) in [None, Some(Phase::Began), Some(Phase::Cancelled), None]
+        .into_iter()
+        .enumerate()
+    {
+        if let Some(phase) = phase {
+            let h = scene.header;
+            let field = find(&mut engine, "field");
+            let generation = scene.item(field).unwrap().node.generation;
+            let observation = Observation::new(
+                h.session,
+                h.revision,
+                h.generation,
+                field,
+                generation,
+                1,
+                Observed::Composition as u32,
+                phase as u32,
+            );
+            let input = ShownInput::observation(observation, vec![], false);
+            assert_eq!(
+                engine.post_shown(identity, h.revision, generation, input),
+                Verdict::Queued
+            );
+            assert_eq!(engine.run(), Verdict::Accepted);
+        }
+        if step > 0 {
+            let node = find(&mut engine, "move");
+            assert_eq!(engine.post(Event::Press { node }), Verdict::Queued);
+            assert_eq!(engine.run(), Verdict::Accepted);
+        }
+        let r = engine.take_revision().unwrap().unwrap();
+        scene.apply(&r).unwrap();
+        if step > 0 {
+            assert_eq!(
+                r.positions.len(),
+                if phase.is_some() { 0 } else { 2 },
+                "step {step}"
+            );
+            assert_eq!(scene.rows::<exact_scene::Transform>().len(), 2);
+            assert!(scene
+                .rows::<exact_scene::Transform>()
+                .iter()
+                .all(|(_, (t, _))| t.tx == step as f32));
+            let field = find(&mut engine, "field");
+            assert_eq!(scene.row::<Text>(field).unwrap().1, "held");
+        }
+        let h = r.header;
+        let ack = Acknowledgement::new(h.session, h.revision, h.generation);
+        assert_eq!(engine.acknowledge(ack), Verdict::Accepted);
     }
 }

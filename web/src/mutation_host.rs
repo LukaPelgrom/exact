@@ -3,30 +3,34 @@
 use super::*;
 use crate::control_emission::{choose, pick};
 use crate::events::Template;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
 const MEMBER_TARGET: &str = "hostTargets[0][e.resource]";
 pub(super) fn mutation_sends(plan: &Plan) -> Checked<(bool, bool)> {
-    use exact_plan::{bytecode::instructions, StrId};
+    use exact_plan::{bytecode::instructions, SlotsId, StrId};
     let (module, mut any_send, mut app_send) = (&plan.facts.app_module, false, false);
     for action in &plan.actions {
-        let (mut has_send, mut has_app, mut has_mut) = (false, false, false);
+        let mut sent = BTreeSet::new();
+        let mut written = BTreeSet::new();
         for step in instructions(plan.code(action.body)) {
             let op = step.map_err(|error| format!("{error:?}"))?;
             if op.op == Opcode::Send {
-                has_send = true;
-                has_app |=
+                any_send = true;
+                let Some(mutation) = plan.mutations.get(op.args[0] as usize) else {
+                    return Err("unknown mutation".into());
+                };
+                sent.insert(mutation.slot);
+                app_send |=
                     module.enabled() && module.has_source(plan.str(StrId(op.args[1] as u32)));
-            } else if op.op == Opcode::StoreSlot {
-                has_mut |= plan.mutations.iter().any(|m| m.slot.0 == op.args[0] as u32);
+            } else if op.op == Opcode::StoreSlot && !plan.mutations.is_empty() {
+                written.insert(SlotsId(op.args[0] as u32));
             }
         }
-        if has_send {
-            any_send = true;
-            app_send |= has_app;
-            if has_mut {
-                return Err("mutation actions cannot mix sends and mutation assignments; put the assignment in a separate action".into());
-            }
+        if let Some(slot) = sent.intersection(&written).next() {
+            let name = plan.str(plan.slot(*slot).name);
+            return Err(format!(
+                "An action cannot send and assign the same mutation (`{name}`). Move the assignment to a separate action."
+            ));
         }
     }
     Ok((any_send, app_send))
@@ -109,6 +113,11 @@ pub(super) fn host_runtime(plan: &Plan, census: &Census, reply_cause: bool) -> C
         !plan.theme.is_empty() || census.paint.is_some(),
     );
     runtime.push_str(&style_js);
+    let module = &plan.facts.app_module;
+    runtime.push_if(
+        census.session_selection && !module.asset_path.is_empty() && !module.has_owned_sources(),
+        "  async waitForAppModule(){await $appModP;},\n",
+    );
     runtime.push_str(if census.session_selection {
         "  mounted:(sites,elements=[...r.querySelectorAll('[data-site]')])=>elements."
     } else {
@@ -161,13 +170,7 @@ pub(super) fn host_runtime(plan: &Plan, census: &Census, reply_cause: bool) -> C
             include_str!("host-edit-layout.js"),
         );
     }
-    let mut compact = String::with_capacity(runtime.len());
-    runtime
-        .lines()
-        .map(str::trim)
-        .filter(|l| !l.starts_with("//"))
-        .for_each(|l| compact.push_str(l));
-    Ok(compact)
+    Ok(crate::events::compact_script(&runtime))
 }
 
 const STYLE_LOOKUP: &str = "const nodes=[...r.querySelectorAll('[data-site]')],number=n=>nodes.indexOf(n),numeric=/^(?:node )?([0-9]+)$/.exec(id);\n    const first=numeric&&Number(numeric[1])<=0xffffffff?nodes[Number(numeric[1])]:this.node(id);";
@@ -513,7 +516,7 @@ pub(super) fn route_turn(
     plan: &Plan,
     mut runtime: String,
     local: bool,
-    data_module: bool,
+    keep_rows: bool,
 ) -> Checked<String> {
     let (prepare_hook, gates) = if local {
         ("/*route.prepare*/", "")
@@ -554,10 +557,7 @@ pub(super) fn route_turn(
     }
     // History can refuse a write after the new rows are visible. The platform
     // sampler already repaints on refusal unless a field can join the turn.
-    let snapshot = if blur
-        || crate::routes::defers_until_stamp(plan, data_module)
-            && !crate::resource::sources::platforms(plan)
-    {
+    let snapshot = if blur || keep_rows && !crate::resource::sources::platforms(plan) {
         // A refused change must leave the field mounted for the following blur.
         let restore_rows = if blur {
             "if(saved?.rows&&prepared!==saved.rows){prepared=saved.rows;if(!routeBlur.field)patch(r,saved.rows);}"

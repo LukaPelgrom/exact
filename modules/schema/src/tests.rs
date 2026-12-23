@@ -11,7 +11,7 @@ use crate::support::{DeclaredSupportStatus, HostSupportTable};
 use crate::*;
 use std::collections::{BTreeMap, BTreeSet};
 
-fn all_targets(supported: &[Target]) -> Vec<TargetSupport> {
+pub(crate) fn all_targets(supported: &[Target]) -> Vec<TargetSupport> {
     Target::ALL
         .into_iter()
         .map(|t| {
@@ -843,6 +843,16 @@ fn seeded_unreached_and_foreign_types_in_a_slice_file_are_refused() {
         ]
     );
     println!("seed refused: {refused:?}");
+}
+
+#[test]
+fn swift_initializers_default_only_fields_the_schema_allows_callers_to_omit() {
+    let schema = two_slice_schema();
+    let swift =
+        codegen::generate_swift6_package(&schema, &["left", "right"], "ExactModules").unwrap();
+    let types = &swift[0].content;
+    assert!(types.contains("public init(items: [Inner], tag: LeftOnly? = nil)"));
+    assert!(types.contains("public init(mode: Shared?)"));
 }
 
 #[test]

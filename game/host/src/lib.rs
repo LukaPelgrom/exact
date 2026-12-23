@@ -211,7 +211,7 @@ pub fn rgba_readback(format: Format, bytes: &mut [u8]) -> Result<(), Refusal> {
         return Err(Refusal("supply whole RGBA8 or BGRA8 unorm pixels".into()));
     }
     if format == Format::Bgra8Unorm {
-        for p in bytes.chunks_exact_mut(4) {
+        for p in bytes.as_chunks_mut::<4>().0 {
             p.swap(0, 2);
         }
     }

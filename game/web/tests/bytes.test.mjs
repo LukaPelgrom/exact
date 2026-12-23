@@ -65,6 +65,7 @@ import {
   pageSeams,
   games,
 } from '../build.mjs';
+import { stablePage } from '../../dev/place.mjs';
 import { pictureCheck } from './inject.mjs';
 
 test('the shared walk preserves the separate embed and tagged feature rules', () => {
@@ -605,6 +606,41 @@ describe('the delivery toolchain', () => {
   test('refuses a seeded build whose native commands inherit RUSTUP_TOOLCHAIN', () => {
     const inherits = (toolchain, env) => ({ native: env, wasm: toolchainEnv(toolchain, env).wasm });
     assert.deepEqual(held(inherits), ['stable native', 'nightly native']);
+  });
+
+  // A dependency's build script probes the compiler with the inherited bootstrap and the encoded
+  // Rust flags, and never sees the feature list Cargo gives rustc.
+  test('a page example builds over a dependency that probes for an unstable feature', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'page-example-'));
+    try {
+      for (const name of ['src', 'examples']) await mkdir(join(dir, name));
+      await writeFile(join(dir, 'Cargo.toml'), '[package]\nname = "probing"\nversion = "0.0.0"\nedition = "2024"\n[workspace]\n');
+      await writeFile(join(dir, 'probe.rs'), '#![feature(rustc_attrs)]');
+      await writeFile(join(dir, 'build.rs'), `use std::{env::var, process::Command};
+fn main() {
+    println!("cargo::rustc-check-cfg=cfg(unstable)");
+    let flags = var("CARGO_ENCODED_RUSTFLAGS").unwrap();
+    let mut probe = Command::new(var("RUSTC").unwrap());
+    probe.args(["--crate-type=lib", "--emit=metadata", "--out-dir", &var("OUT_DIR").unwrap(), "probe.rs"]);
+    if probe.args(flags.split('\\x1f').filter(|flag| !flag.is_empty())).status().unwrap().success() {
+        println!("cargo::rustc-cfg=unstable");
+    }
+}
+`);
+      await writeFile(join(dir, 'src/lib.rs'), '#![cfg_attr(unstable, feature(rustc_attrs))]');
+      await writeFile(join(dir, 'examples/schema.rs'), 'use probing as _;\nfn main() { print!("schema"); }');
+      const { native } = toolchainEnv({ nightly: false }, { ...process.env, CARGO_ENCODED_RUSTFLAGS: '' });
+      const { flags, env } = await stablePage(native);
+      const run = env => Bun.spawnSync(
+        ['cargo', 'run', ...flags, '--manifest-path', join(dir, 'Cargo.toml'), '--example', 'schema', '--quiet'],
+        { env: { ...env, CARGO_TARGET_DIR: join(dir, 'target') } });
+      const hidden = run({ ...env, CARGO_ENCODED_RUSTFLAGS: '' });
+      assert.notEqual(hidden.exitCode, 0, 'a probe that cannot see the list turns the feature on');
+      assert.match(hidden.stderr.toString(), /E0725/);
+      const built = run(env);
+      assert.equal(built.exitCode, 0, built.stderr.toString());
+      assert.equal(built.stdout.toString(), 'schema');
+    } finally { await rm(dir, { recursive: true, force: true }); }
   });
 
   test('a seed that names no seeded failure is refused, naming the known ones', async () => {

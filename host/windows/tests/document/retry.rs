@@ -11,7 +11,7 @@ pub struct Interrupted {
 impl Sources for Interrupted {
     const NAMES: &'static [&'static str] = App::NAMES;
     const MANIFEST: Option<&'static str> = App::MANIFEST;
-    const SINGLE_INPUT: bool = App::SINGLE_INPUT;
+    const INPUTS: usize = App::INPUTS;
     const TEXT_EXPORT: bool = App::TEXT_EXPORT;
     #[cfg(feature = "embedded-pictures")]
     fn preview(&self) -> Option<&exact_windows::PicturePreview> {

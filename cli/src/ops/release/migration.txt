@@ -1,0 +1,14 @@
+Ready means the rewriter can update the syntax. Run `exact migrate <file.contract> --write` on a copy, then `exact check <host>` for each target.
+data-layer: on all five hosts, replace `answer` with one named export per app source in `app.ts`. Declare HTTP requests in Contract `source` blocks. Standalone iOS supports TypeScript and images in an account app. iOS and single-window macOS account builds fill `{secret:name}` headers. Linux allows only GET /api/me at the issuer. Android can read the current identity for the life of the activity with a browser Auth Tab and UserInfo.
+For cookie sessions, set `auth.web.origin` only when the account server uses another origin. For browser PKCE, set it to the API origin.
+For two APIs at one issuer, give each a distinct origin. Configure the second client in `auth.web.additionalClients` for browser PKCE or `auth.apple.additionalClients` for iOS and macOS.
+collection: macOS and Linux admit local rows. iOS, single-window macOS and Linux admit account rows. Web and Android refuse collections. Local iOS rows require a qualification build.
+tests: replace hold fetch by omitting its answer and checking expect request. Test completion separately with answer fetch before the trigger. Replace scroll with an action calling scrollIntoView and assert the position with expect layout.
+streams: web supports declared SSE via `event_streams` (LLP 1016.000). WebSocket actors are planned for web, iOS and Android (LLP 1209.001 D3).
+packages: run `exact check <host>` for each target. Web supports selected standard package calls. Native hosts support the `writeText` statement. Standalone iOS supports audio recording through `@exact/media` and push registration through `@exact/notifications`.
+The beta has no Contract sampler, transport, MIDI, sequence playback or timed sound. Neither `@exact/media-capture` nor the `pcmTap` stream in `@exact/media` is available to Contract.
+persist: declare root settings on web, iOS, Android and macOS. Linux resets them at launch. Exact 2 migration by declaration is planned (LLP 1209.008 D4).
+secret.keep: allow for sign-in again. Preserving Exact 2 credentials under the same app ID in Apple Keychain and Android Keystore is planned (LLP 1209.008 D4).
+storage.fs: use `exact module install storage` on iOS, macOS or Android and `import.meta.storage.fs` on the web. For an in-place upgrade with the app-owned Apple storage module, call AppFiles.importIfAbsent before opening the files. See modules/AUTHORING.md.
+storage.sqlite: no host ships an importer. The native `@exact/migrate-v2` reader and web export scripts are planned (LLP 1209.008 D4).
+ota: ship a new mobile binary. The iOS standalone build can bundle `delivery.json`. The Android hybrid builder omits it. Automatic trust handoff and cleanup of Exact 2 updates are planned (LLP 1209.008 D4).

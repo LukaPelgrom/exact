@@ -1,0 +1,6 @@
+Table	Guests	Bill	Party	Tables	Mean bill
+Window	2	28	<=2	=COUNTIF($B$2:$B$6,D2)	=ROUND(AVERAGEIF($B$2:$B$6,D2,$C$2:$C$6),2)
+Patio	4	60	>=3	=COUNTIF($B$2:$B$6,D3)	=ROUND(AVERAGEIF($B$2:$B$6,D3,$C$2:$C$6),2)
+Booth	1	14	>=5	=COUNTIF($B$2:$B$6,D4)	=ROUND(AVERAGEIF($B$2:$B$6,D4,$C$2:$C$6),2)
+Garden	6	108	<>2	=COUNTIF($B$2:$B$6,D5)	=ROUND(AVERAGEIF($B$2:$B$6,D5,$C$2:$C$6),2)
+Bar	2	24	All	=COUNT(B2:B6)	=ROUND(AVERAGE(C2:C6),2)

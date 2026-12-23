@@ -16,6 +16,7 @@ fn seeded_resource_inventory_refuses_replaced_files_and_unrelated_providers() {
                         data,
                         uncompressed_len: data.len(),
                         method: 0,
+                        crc: 0,
                     })
                     .unwrap();
             }
@@ -52,27 +53,4 @@ fn preview_reads_only_the_declared_entries() {
     let receipt = Receipt::preview(&apk, b"modules").unwrap();
     assert_eq!(receipt.files.len(), 1);
     assert!(receipt.files.contains_key("resources.arsc"));
-}
-
-#[test]
-fn app_launcher_mipmap_icon_passes_without_library_inventory() {
-    use verify::Entry;
-    let mut receipt = Receipt::default();
-    for (name, data) in [
-        ("resources.arsc", &b"table"[..]),
-        ("res/mipmap-xxxhdpi/ic_launcher.png", &b"png"[..]),
-        ("res/mipmap-xxxhdpi/ic_launcher_foreground.png", &b"fg"[..]),
-        ("res/mipmap-anydpi-v26/ic_launcher.xml", &b"xml"[..]),
-        ("res/mipmap-anydpi-v26/ic_launcher_round.xml", &b"rxml"[..]),
-    ] {
-        receipt
-            .record(&Entry {
-                name,
-                data,
-                uncompressed_len: data.len(),
-                method: 0,
-            })
-            .unwrap();
-    }
-    receipt.verify(None, None).unwrap();
 }

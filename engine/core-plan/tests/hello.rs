@@ -462,7 +462,10 @@ fn viewport_zero_minima_require_a_full_static_root() {
     assert_eq!(admission.used.get(key), Some(&2));
     assert_eq!(admission.missing.get(key), Some(&1));
     let computed = mixed(r#"(wide ? "absolute" : "relative")"#);
-    assert_eq!(computed.missing.get(key), Some(&1));
+    // The nested badge can be absolute and its position can change.
+    // That also rules out the root's zero-minimum proof for the direct child.
+    assert_eq!(computed.used.get(key), Some(&2));
+    assert_eq!(computed.missing.get(key), Some(&2));
     assert!(mixed(r#""static""#).missing.is_empty());
 }
 
@@ -816,6 +819,9 @@ fn gap_separates_flex_children_only() {
 
 #[path = "hello/display_guards.rs"]
 mod display_guards;
+
+#[path = "hello/rotation_guards.rs"]
+mod rotation_guards;
 
 #[test]
 fn layout_depth_boundary_is_admitted_before_boot() {

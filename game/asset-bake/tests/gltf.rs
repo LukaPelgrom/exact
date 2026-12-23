@@ -214,7 +214,7 @@ fn float_rgb_colours_are_clamped_and_gain_alpha() {
     let baked =
         exact_game_asset_bake::gltf::bake(&models::float_colours(), "triangle.glb").unwrap();
     let r = ModelRecord::read(&baked.record).unwrap();
-    for v in r.vertices().chunks_exact(36) {
+    for v in r.vertices().as_chunks::<36>().0 {
         assert_eq!(&v[24..28], &[0, 255, 128, 255]);
     }
 }
@@ -272,8 +272,10 @@ fn mirrored_nodes_reverse_winding_and_use_the_inverse_normal_transform() {
     );
     let indices: Vec<_> = r
         .indices()
-        .chunks_exact(4)
-        .map(|v| u32::from_le_bytes(v.try_into().unwrap()))
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|v| u32::from_le_bytes(*v))
         .collect();
     assert_eq!(indices, [0, 2, 1]);
     let matrix = models::triangle("", ",\"matrix\":[-2,0,0,0,0,3,0,0,0,0,4,0,1,2,3,1]");
@@ -283,8 +285,13 @@ fn mirrored_nodes_reverse_winding_and_use_the_inverse_normal_transform() {
         "",
         ",\"matrix\":[0,-2,0,0,-3,0,0,0,0,0,4,0,1,2,3,1]",
     ));
-    for row in bin[36..72].chunks_exact_mut(12) {
-        for (chunk, value) in row.chunks_exact_mut(4).zip([2.0f32, 3.0, 4.0]) {
+    for row in bin[36..72].as_chunks_mut::<12>().0 {
+        for (chunk, value) in row
+            .as_chunks_mut::<4>()
+            .0
+            .iter_mut()
+            .zip([2.0f32, 3.0, 4.0])
+        {
             chunk.copy_from_slice(&value.to_le_bytes());
         }
     }
@@ -297,7 +304,7 @@ fn mirrored_nodes_reverse_winding_and_use_the_inverse_normal_transform() {
         .into_iter()
         .flat_map(f32::to_le_bytes)
         .collect();
-    for vertex in r.vertices().chunks_exact(36) {
+    for vertex in r.vertices().as_chunks::<36>().0 {
         assert_eq!(&vertex[12..24], expected);
     }
 }

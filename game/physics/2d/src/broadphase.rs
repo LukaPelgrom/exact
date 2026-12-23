@@ -297,7 +297,7 @@ impl Derived {
                 .entity(index)
                 .filter(|&e| w.has::<Collider>(e) && !w.has::<RigidBody2D>(e))
             {
-                match assembly::owner(w, e) {
+                match inputs::owner(w, e) {
                     Ok(root) => old.extend(root.map(|(root, _)| root.index)),
                     Err(err) => refused = refused.and(Err(err)),
                 }
@@ -361,7 +361,7 @@ impl Derived {
                 if w.has::<Collider>(c) {
                     let key = EntityKey::from_entity(c);
                     let read = self.get(c.index).filter(|p| p.id == key);
-                    let placed = read.zip(assembly::owner(w, c).ok().flatten()).is_some_and(
+                    let placed = read.zip(inputs::owner(w, c).ok().flatten()).is_some_and(
                         |(p, (root, local))| {
                             p.body.id == EntityKey::from_entity(root) && local == p.inputs.relative
                         },
@@ -663,7 +663,7 @@ impl Derived {
             }
             let Some((e, root, local)) = entity(id)
                 .map(|e| {
-                    assembly::owner(w, e).map(|owner| owner.map(|(root, local)| (e, root, local)))
+                    inputs::owner(w, e).map(|owner| owner.map(|(root, local)| (e, root, local)))
                 })
                 .transpose()?
                 .flatten()
@@ -769,7 +769,7 @@ impl Derived {
             else {
                 continue;
             };
-            let Some((root, local)) = assembly::owner(w, e)? else {
+            let Some((root, local)) = inputs::owner(w, e)? else {
                 continue;
             };
             let automatic = match !w.has::<MassProps2D>(root)

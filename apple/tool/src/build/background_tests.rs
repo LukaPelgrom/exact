@@ -857,8 +857,14 @@ final class RevokingInitModule: ExactModule {
   case "local/probe.grant":
     _ = try provider.context.sdk(context, grant: "media.camera")
     return Data("true".utf8)
+  case "local/probe.busy":
+    throw ModuleCallError.busy(resource: "/private/WAKE_PATH/db")
+  case "local/probe.invalid":
+    throw ModuleCallError.invalidArgument(field: "WAKE_FIELD", detail: "SELECT WAKE_SQL")
   case "local/probe.custom":
-    throw ModuleCallError.custom(code: "E_NET", message: "custom-boom")
+    throw ModuleCallError.custom(code: "busy", message: "/private/WAKE_PATH/db SELECT WAKE_SQL")
+  case "local/probe.unknown":
+    throw NSError(domain: "probe", code: 1, userInfo: [NSLocalizedDescriptionKey: "SELECT WAKE_SQL"])
   case "local/probe.selfcancel_throw":
     withUnsafeCurrentTask { $0?.cancel() }
     try Task.checkCancellation()
@@ -928,19 +934,15 @@ func runOffMain(_ name: String, _ ctx: ExactBackgroundWakeContext) async -> Exac
     check(ctxs[0].sessionId != 0 && ctxs[0].sessionId != ctxs[1].sessionId, "consecutive wakes must have distinct sessionIds")
     check(ctxs[0].origin == .app && !ctxs[0].userActivation && !ctxs[0].foreground, "background CallContext mismatch")
 
-    // 3. Presentation refusal, grant denial, and ModuleCallError.custom propagate clear errors.
-    check(await runOffMain("present", ExactBackgroundWakeContext()) == .retry, "present must fail")
-    check(lastReply.value?.1 == false && (lastReply.value?.2.contains("foreground") ?? false), "present error mismatch: \(String(describing: lastReply.value))")
-    check(await runOffMain("grant", ExactBackgroundWakeContext()) == .retry, "missing grant must fail")
-    check(lastReply.value?.1 == false && (lastReply.value?.2.contains("media.camera") ?? false), "grant error mismatch: \(String(describing: lastReply.value))")
-    check(await runOffMain("custom", ExactBackgroundWakeContext()) == .retry, "custom error must fail")
-    check(lastReply.value?.1 == false && lastReply.value?.2 == "custom-boom", "custom error mismatch: \(String(describing: lastReply.value))")
-
-    // 4. Self-cancelled provider (throwing or returning) must reject to Rust instead of stranding.
-    check(await runOffMain("selfcancel_throw", ExactBackgroundWakeContext()) == .retry, "self-cancel throw must fail")
-    check(lastReply.value?.1 == false, "self-cancel throw must deliver rejection")
-    check(await runOffMain("selfcancel_return", ExactBackgroundWakeContext()) == .retry, "self-cancel return must fail")
-    check(lastReply.value?.1 == false && lastReply.value?.2 == "operation cancelled", "self-cancel return must deliver rejection")
+    // 3–4. Only a public category may cross the bridge, even for a custom error named "busy".
+    for (name, code) in [
+      ("busy", "busy"), ("invalid", "invalidArgument"), ("custom", ""), ("unknown", ""),
+      ("present", ""), ("grant", ""), ("selfcancel_throw", ""), ("selfcancel_return", ""),
+    ] {
+      check(await runOffMain(name, ExactBackgroundWakeContext()) == .retry, "\(name) must fail")
+      check(lastReply.value?.1 == false && lastReply.value?.2 == code,
+            "unexpected refusal for \(name): \(String(describing: lastReply.value))")
+    }
 
     // 5. Revocation (isExpired flipped before onExpire hooks run) prevents a queued MainActor call from starting.
     let startsBeforeRevoke = providerStarts.value

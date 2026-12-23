@@ -342,23 +342,9 @@ fn build_split_empty_nodes(
             span,
         );
         let cond = if tabbed {
-            let tab_matches = Expr::Binary(
-                BinOp::Eq,
-                Box::new(Expr::Member(
-                    Box::new(Expr::Ident(ROUTE_TAB_VAR.into(), span)),
-                    "name".into(),
-                    span,
-                )),
-                Box::new(Expr::Member(
-                    Box::new(Expr::Ident(routes.slot.clone(), span)),
-                    "tab".into(),
-                    span,
-                )),
-                span,
-            );
             Expr::Binary(
                 BinOp::And,
-                Box::new(tab_matches),
+                Box::new(compare_tab(BinOp::Eq, routes, span)),
                 Box::new(top_is_row),
                 span,
             )
@@ -512,6 +498,19 @@ fn build_pending_outlet_node(routes: &RoutesDecl, span: Span) -> Node {
     }
 }
 
+/// Compare a panel's tab with the selected one.
+fn compare_tab(op: BinOp, routes: &RoutesDecl, span: Span) -> Expr {
+    let member = |of: &str, name: &str| {
+        Box::new(Expr::Member(
+            Box::new(Expr::Ident(of.into(), span)),
+            name.into(),
+            span,
+        ))
+    };
+    let tab = member(ROUTE_TAB_VAR, "name");
+    Expr::Binary(op, tab, member(&routes.slot, "tab"), span)
+}
+
 fn build_outlet_inner(file: &File, routes: &RoutesDecl, span: Span) -> Vec<Node> {
     let tabbed = routes.rows.iter().any(|r| r.tab);
     let settled_guards = has_settled_route_guards(file);
@@ -543,38 +542,49 @@ fn build_outlet_inner(file: &File, routes: &RoutesDecl, span: Span) -> Vec<Node>
             body: arms,
             span,
         };
+        let mut attrs = vec![
+            Attr {
+                name: "role".into(),
+                value: Expr::Str("tabpanel".into(), span),
+                span,
+                written: false,
+            },
+            Attr {
+                name: "id".into(),
+                value: panel_id,
+                span,
+                written: false,
+            },
+            Attr {
+                name: "position".into(),
+                value: Expr::Str("absolute".into(), span),
+                span,
+                written: false,
+            },
+            Attr {
+                name: "inset".into(),
+                value: Expr::Number(0.0, span),
+                span,
+                written: false,
+            },
+        ];
+        if !empty_nodes.is_empty() {
+            // An empty detail is no visit, so the panel cannot take its
+            // inertness from its visits.
+            attrs.push(Attr {
+                name: "inert".into(),
+                value: compare_tab(BinOp::Ne, routes, span),
+                span,
+                written: false,
+            });
+        }
         let mut panel_children = Vec::with_capacity(1 + empty_nodes.len());
         panel_children.push(stack_each);
         panel_children.extend(empty_nodes);
         let panel = Node::Element {
             tag: "column".into(),
             positional: Vec::new(),
-            attrs: vec![
-                Attr {
-                    name: "role".into(),
-                    value: Expr::Str("tabpanel".into(), span),
-                    span,
-                    written: false,
-                },
-                Attr {
-                    name: "id".into(),
-                    value: panel_id,
-                    span,
-                    written: false,
-                },
-                Attr {
-                    name: "position".into(),
-                    value: Expr::Str("absolute".into(), span),
-                    span,
-                    written: false,
-                },
-                Attr {
-                    name: "inset".into(),
-                    value: Expr::Number(0.0, span),
-                    span,
-                    written: false,
-                },
-            ],
+            attrs,
             children: panel_children,
             span,
             instance: 0,

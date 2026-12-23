@@ -2,13 +2,13 @@ import UIKit
 
 final class ScopedPaintLayer: CALayer {
   weak var traitOwner: UIView?
-  var paintedScheme: UIUserInterfaceStyle?
+  var paintedTraits: UITraitCollection?
 }
 
 func resetPooledLayerScope(_ layer: CALayer) {
   if let scoped = layer as? ScopedPaintLayer {
     scoped.traitOwner = nil
-    scoped.paintedScheme = nil
+    scoped.paintedTraits = nil
   }
 }
 
@@ -16,18 +16,23 @@ extension SceneBox {
   // A sheet can finish applying its appearance after its controller repaints.
   func refreshScopedPaint(after previous: UITraitCollection?) {
     let id = UInt32(truncatingIfNeeded: tag)
-    guard previous?.userInterfaceStyle != traitCollection.userInterfaceStyle, let host,
-      host.views[id] === self, let layer = host.layers[id] as? ScopedPaintLayer,
-      layer.traitOwner === self
+    guard traitCollection.hasDifferentColorAppearance(comparedTo: previous), let host,
+      host.views[id] === self
     else { return }
-    host.refreshScopedPaint(id, layer, for: self)
+    if let layer = host.layers[id] as? ScopedPaintLayer, layer.traitOwner === self {
+      host.refreshScopedPaint(id, layer, for: self)
+    } else if host.layers[id] == nil {
+      host.refreshDirectPaint(id)
+    }
   }
 }
 
 extension SessionView {
   // UIKit can deliver the owner's new traits before or after the scope walk.
   func refreshScopedPaint(_ id: UInt32, _ layer: ScopedPaintLayer, for owner: UIView) {
-    guard layer.paintedScheme != owner.traitCollection.userInterfaceStyle else { return }
+    guard owner.traitCollection.hasDifferentColorAppearance(comparedTo: layer.paintedTraits) else {
+      return
+    }
     worked("scope-paint", id)
     style(id)
   }
@@ -131,6 +136,11 @@ extension SessionView {
       worked("scope-visit", id)
       if let view = views[id] { refreshGradient(view) }
       guard let layer = layers[id] as? ScopedPaintLayer, layer.traitOwner != nil else {
+        if let box = views[id] as? SceneBox, layers[id] == nil {
+          if #available(iOS 17, *) { box.updateTraitsIfNeeded() }
+          refreshDirectPaint(id)
+          if mountedRoots.first == id { updateViewportGround() }
+        }
         refreshScopedShadow(self, id)
         continue
       }
@@ -140,6 +150,10 @@ extension SessionView {
     }
     refreshScopedHatches(self, ids)
   }
+}
+
+@MainActor func sheetGroundTraits(_ host: SessionView, _ content: UIView) -> UITraitCollection {
+  content.traitCollection
 }
 
 @inline(__always) private func refreshScopedShadow<T: UIView>(_: T, _: UInt32) {}

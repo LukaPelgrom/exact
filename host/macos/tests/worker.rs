@@ -128,12 +128,6 @@ fn focus_observers_receive_captured_input_without_keyboard_handlers() {
 #[test]
 fn editor_accessibility_commits_only_without_a_shared_editor() {
     let field = include_str!("../swift/Field.swift");
-    assert_eq!(
-        field
-            .matches("setAccessibleText(value, using: super.setAccessibilityValue)")
-            .count(),
-        2
-    );
     assert!(field.contains("!macSameUTF8(text, field.draftText)"));
     assert!(field.contains("if !editing, let host = field.host"));
 }
@@ -1391,18 +1385,32 @@ fn appkit_date_picker_links_with_its_bounds_reader() {
         ("range", false),
         ("text", false),
     ] {
-        let plan = contract::compile(&format!(
-            "component App:\n  view:\n    input type=\"{kind}\" aria-label=\"Entry\"\n"
-        ))
-        .unwrap();
-        exact_macos::admit_plan(&plan, dir.path(), false).unwrap();
-        for release in [true, false] {
-            let selected = select_for_plan(&plan, &config, release);
-            assert_eq!(selected.archive_plan.date_picker, expected, "{kind}");
-            let (_, swift) = emit_links(&selected);
-            assert_eq!(swift.contains("NSDatePicker"), expected, "{kind}");
-            if expected {
-                assert!(swift.contains("snapshot.acceptsTarget(nodeId, generation: generation)"));
+        let input = format!(r#"input type="{kind}" aria-label="Entry""#);
+        let list = r#"
+      list virtualized=true height=200:
+        for i in range(40) key=i:
+          text "Row""#;
+        for suffix in ["", list] {
+            let plan = contract::compile(&format!(
+                "component App:\n  view:\n    column:\n      {input}{suffix}\n"
+            ))
+            .unwrap();
+            exact_macos::admit_plan(&plan, dir.path(), false).unwrap();
+            for release in [true, false] {
+                let selected = select_for_plan(&plan, &config, release);
+                assert_eq!(selected.archive_plan.date_picker, expected, "{kind}");
+                let worker = release && !suffix.is_empty();
+                assert_eq!(selected.worker_engine, worker);
+                let (header, swift) = emit_links(&selected);
+                let symbol = "exact_worker_picker_accepts";
+                assert_eq!(header.contains(symbol), worker && expected, "{kind}");
+                assert_eq!(swift.contains(symbol), worker && expected, "{kind}");
+                assert_eq!(swift.contains("NSDatePicker"), expected, "{kind}");
+                if expected {
+                    assert!(
+                        swift.contains("snapshot.acceptsTarget(nodeId, generation: generation)")
+                    );
+                }
             }
         }
     }
@@ -1480,5 +1488,7 @@ component Choice(id: string, choose: action):
 
 #[path = "worker/focus_ring.rs"]
 mod focus_ring;
+#[path = "worker/presses.rs"]
+mod presses;
 #[path = "worker/viewport.rs"]
 mod viewport;

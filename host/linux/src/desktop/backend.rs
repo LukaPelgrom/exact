@@ -6,6 +6,7 @@ use exact_image_api::ImageSize;
 
 pub(super) struct Surface<'a> {
     pub view: View<'a>,
+    pub sampling: crate::frame::Sampling,
     pub media: Option<&'a crate::host::Media>,
     #[cfg(all(feature = "commands", feature = "origin"))]
     pub collection_modal: Option<u64>,
@@ -17,6 +18,14 @@ pub(super) struct Surface<'a> {
 }
 
 impl Surface<'_> {
+    pub fn ground(&self, palette: crate::paint::Palette) -> crate::Frame {
+        crate::Frame {
+            width: self.view.size.0,
+            height: self.view.size.1,
+            pixels: vec![crate::frame::opaque(palette.canvas())],
+        }
+    }
+
     pub fn inert(&self, node: u32) -> bool {
         let scene = self.view.snapshot;
         self.nav.covered(scene, node)
@@ -161,6 +170,7 @@ impl<C: crate::Calls, H: Http> Backend for Host<C, H> {
     fn surface(&self) -> Surface<'_> {
         Surface {
             view: self.view(),
+            sampling: self.sampling,
             #[cfg(all(feature = "commands", feature = "origin"))]
             collection_modal: None,
             media: self.media.as_deref(),

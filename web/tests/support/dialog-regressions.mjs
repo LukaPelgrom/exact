@@ -291,6 +291,38 @@ component Shell
   };
 
   for (const mode of modes) {
+    test(`${mode} nested modal and popover read viewport edges while open`, async () => {
+      const edges = 'padding-top="var(--exact-safe-area-inset-top)" padding-right="var(--exact-safe-area-inset-right)" padding-bottom="var(--exact-safe-area-inset-bottom)" padding-left="var(--exact-safe-area-inset-left)"';
+      const source = `component App
+  view
+    column
+      dialog id="outer" aria-label="Page" --exact-safe-area-inset-top="0px" --exact-safe-area-inset-right="0px" --exact-safe-area-inset-bottom="0px" --exact-safe-area-inset-left="0px"
+        box id="parentEdges" ${edges}
+        dialog id="inner" aria-label="Details"
+          box id="detailEdges" ${edges} margin-left="var(--exact-safe-area-inset-start)" margin-top="var(--exact-safe-area-corners-inset-top)"
+        column id="choices" popover="auto" --exact-safe-area-inset-bottom="7px"
+          box id="choiceEdges" ${edges}
+`;
+      await page(mode, source, async ({evaluate, send}) => {
+        const read = () => evaluate(`['parentEdges','detailEdges','choiceEdges'].map(id =>
+          getComputedStyle(document.getElementById(id)).padding)`);
+        await send('Emulation.setSafeAreaInsetsOverride', {insets:{top:11, right:13, bottom:17, left:19}});
+        await evaluate("document.getElementById('outer').showModal()");
+        expect(await read()).toEqual(['0px', '0px', '0px 0px 7px']);
+        await evaluate("document.getElementById('inner').show()");
+        expect(await read()).toEqual(['0px', '0px', '0px 0px 7px']);
+        await evaluate("document.getElementById('inner').close(); document.getElementById('inner').showModal()");
+        expect(await read()).toEqual(['0px', '11px 13px 17px 19px', '0px 0px 7px']);
+        await send('Emulation.setSafeAreaInsetsOverride', {insets:{top:17, right:19, bottom:11, left:13}});
+        expect(await read()).toEqual(['0px', '17px 19px 11px 13px', '0px 0px 7px']);
+        expect(await evaluate("getComputedStyle(document.getElementById('detailEdges')).margin")).toBe('17px 0px 0px 13px');
+        await evaluate("document.getElementById('inner').close(); document.getElementById('choices').showPopover()");
+        expect(await read()).toEqual(['0px', '0px', '17px 19px 7px 13px']);
+        await evaluate("document.getElementById('choices').hidePopover()");
+        expect(await read()).toEqual(['0px', '0px', '0px 0px 7px']);
+      });
+    });
+
     test(`${mode} a native dialog close reaches its owning action after dismissal or a successful save`, async () => {
       const source = readFileSync('web/tests/fixtures/dialog-closure.contract','utf8');
       await page(mode, source, async p => {

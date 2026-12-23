@@ -3,8 +3,20 @@
 pub use exact_schema::{
     material,
     metrics::{column_index, Column},
+    outside_paint_order,
+    paint_order::button_policy,
     NodeType, Overflow, PropId, ScrollEdgeEffect, StyleId, WhiteSpace, MATERIALS,
 };
+
+/// Apple presenters can use the web column for ordinary styles. Keep
+/// their measured safeAreaPadding default in either case (LLP 1123 D11).
+pub fn safe_area_padding(column: Column) -> f32 {
+    use crate::AdmissionHost::{self, AppKit, UIKit};
+    match (AdmissionHost::CURRENT, column) {
+        (AppKit | UIKit, _) | (_, Column::Ios | Column::Mac) => 16.,
+        _ => 0.,
+    }
+}
 
 pub fn list_row_inset(column: Column) -> Option<f32> {
     exact_schema::metrics::length_in(exact_schema::metric::LIST_ROW_INSET, column, 0., 0.)

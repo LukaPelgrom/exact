@@ -3,7 +3,6 @@ package exact.android
 import android.content.Context
 import android.graphics.Canvas
 import android.graphics.Rect
-import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
 import android.view.ViewTreeObserver
@@ -79,7 +78,6 @@ internal class ExactNativeViewHost private constructor(
     private val lastVisibleOrder = ArrayList<Int>(4)
     private val occlusionCache = OcclusionSyncCache()
     private val punchClipScratch = BackdropClipOutScratch()
-    private val canvasScreenLoc = IntArray(2)
     private var destroyed = false
     private var hardwareLayerAcquired = false
     private var syncDeferredWhileDeferring = false
@@ -664,17 +662,6 @@ internal class ExactNativeViewHost private constructor(
         }
     }
 
-    private fun forwardTouchInCanvasCoords(ev: MotionEvent): Boolean {
-        canvasView.getLocationOnScreen(canvasScreenLoc)
-        val mapped = MotionEvent.obtain(ev)
-        return try {
-            mapped.setLocation(ev.rawX - canvasScreenLoc[0], ev.rawY - canvasScreenLoc[1])
-            canvasView.dispatchNativeViewHandoffTouch(mapped)
-        } finally {
-            mapped.recycle()
-        }
-    }
-
     private fun createAndConfigureBinding(
         id: Int,
         node: SceneNode,
@@ -690,8 +677,9 @@ internal class ExactNativeViewHost private constructor(
             clipChildren = true
             clipToPadding = false
             bgColor = node.bgColor
-            ancestorScrollAxes = { scrollableAncestorAxes(scene, id, canvasView.renderRootOverride) }
-            forwardTouchToCanvas = ::forwardTouchInCanvasCoords
+            val route = NativeHandoff(scene, canvasView, id)
+            handoff = route
+            forwardTouchToCanvas = route::forward
         }
         val binding = NativeBinding(nodeId = id, container = container, generation = node.generation).apply {
             this.isHidden = startHidden
@@ -1022,7 +1010,6 @@ internal class ExactNativeViewHost private constructor(
             isVideoUnderlay = canvasView.videoLiveSpecCheck ?: { true },
             transformFor = canvasView::gestureTransform,
         )
-        val uniformBorderRadiusPx = if (rTL > 0f && rTL == rTR && rTR == rBR && rBR == rBL) rTL else -1f
         binding.container.setBorder(
             btPx = node.borderTop * density,
             brPx = node.borderRight * density,
@@ -1032,7 +1019,6 @@ internal class ExactNativeViewHost private constructor(
             cRight = node.borderColorRight,
             cBottom = node.borderColorBottom,
             cLeft = node.borderColorLeft,
-            uniformRadiusPx = uniformBorderRadiusPx,
         )
         val prevExcl = binding.canvasPunchExclusions
         val nextExcl = backdropPlan.canvasPunchExclusions

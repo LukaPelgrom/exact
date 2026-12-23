@@ -256,82 +256,15 @@ fn emit(
             Ty::List(Box::new(item))
         }
         Expr::Some(inner, _) => {
+            if let Some(chain) = l.types.shapes.expand_optional_chain(inner) {
+                return compile(l, asm, &chain, scope, locals);
+            }
             let t = compile(l, asm, inner, scope, locals)?;
             asm.simple(Opcode::Some);
             Ty::Option(Box::new(t))
         }
         Expr::Template(parts, _) => compile_template(l, asm, parts, scope, locals)?,
-        Expr::Ident(name, span) => match scope.lookup(name) {
-            Some((Ref::Slot(i), t)) => {
-                asm.load_slot(l.slots[i as usize]);
-                t.clone()
-            }
-            Some((Ref::Derive(i), t)) => {
-                asm.load_derive(l.derives[i as usize]);
-                t.clone()
-            }
-            Some((Ref::Resource(i), t)) => {
-                asm.load_resource(l.resources[i as usize]);
-                t.clone()
-            }
-            Some((Ref::Mutation(i), t)) => {
-                asm.load_slot(l.mutation_slots[i as usize]);
-                t.clone()
-            }
-            Some((Ref::Param(i), t)) => {
-                asm.load_param(crate::operand(i as usize, *span, |most| {
-                    format!("`{name}` is parameter {i}, past the {most} an instruction reads: give the action fewer parameters, or pass a record")
-                })?);
-                t.clone()
-            }
-            Some((Ref::Item(d), t)) => {
-                asm.load_item(d as u16);
-                t.clone()
-            }
-            Some((Ref::Index(d), t)) => {
-                asm.load_index(d as u16);
-                t.clone()
-            }
-            Some((Ref::Bound(d), t)) => {
-                asm.load_bound(d as u16);
-                t.clone()
-            }
-            Some((Ref::Local(i), t)) => {
-                asm.load_local(i as u16);
-                t.clone()
-            }
-            Some((Ref::Prop(i), t)) => match l.components.active_props.get(i as usize).copied().flatten() {
-                Some(id) => {
-                    asm.load_derive(id);
-                    t.clone()
-                }
-                None => {
-                    return err(
-                        "lower-prop-in-root",
-                        format!("`{name}` is a prop; props are inlined away"),
-                        *span,
-                    )
-                }
-            },
-            Some((Ref::Action(_), _)) => {
-                return err(
-                    "lower-action-as-value",
-                    format!("`{name}` is an action, not a value"),
-                    *span,
-                )
-            }
-            None => {
-                if l.types.shapes.static_data.contains_key(name) {
-                    l.emit_static_data_ref(asm, name, *span)?
-                } else {
-                    return err(
-                        "lower-unknown-name",
-                        format!("unknown name `{name}`"),
-                        *span,
-                    );
-                }
-            }
-        },
+        Expr::Ident(name, span) => return compile_name(l, asm, name, *span, scope),
         Expr::Member(obj, field, span) => {
             if let Some(site) = l.types.shapes.write_id_site(e) {
                 let Some(local) = scope.write_id(site) else {
@@ -459,6 +392,44 @@ fn emit(
     })
 }
 
+// Keep name diagnostics off the recursive path through binary expressions and derives.
+#[inline(never)]
+fn compile_name(
+    l: &mut Lowerer<'_>,
+    asm: &mut Asm,
+    name: &str,
+    span: Span,
+    scope: &Scope,
+) -> Result<Ty, LowerError> {
+    let Some((reference, ty)) = scope.lookup(name) else {
+        if l.types.shapes.data(name).is_some() {
+            return l.emit_static_data_ref(asm, name, span);
+        }
+        return err("lower-unknown-name", format!("unknown name `{name}`"), span);
+    };
+    match reference {
+        Ref::Slot(i) => asm.load_slot(l.slots[i as usize]),
+        Ref::Derive(i) => asm.load_derive(l.derives[i as usize]),
+        Ref::Resource(i) => asm.load_resource(l.resources[i as usize]),
+        Ref::Mutation(i) => asm.load_slot(l.mutation_slots[i as usize]),
+        Ref::Param(i) => asm.load_param(crate::operand(i as usize, span, |most| {
+            format!("`{name}` is parameter {i}, past the {most} an instruction reads: give the action fewer parameters, or pass a record")
+        })?),
+        Ref::Item(d) => asm.load_item(d as u16),
+        Ref::Index(d) => asm.load_index(d as u16),
+        Ref::Bound(d) => asm.load_bound(d as u16),
+        Ref::Local(i) => asm.load_local(i as u16),
+        Ref::Prop(i) => {
+            let Some(id) = l.components.active_props.get(i as usize).copied().flatten() else {
+                return err("lower-prop-in-root", format!("`{name}` is a prop; props are inlined away"), span);
+            };
+            asm.load_derive(id)
+        }
+        Ref::Action(_) => return err("lower-action-as-value", format!("`{name}` is an action, not a value"), span),
+    };
+    Ok(ty.clone())
+}
+
 // Keep `compile`'s stack frame small for deeply nested expression trees in debug builds.
 #[inline(never)]
 fn compile_template(
@@ -577,7 +548,7 @@ fn compile_call(
     if name == "path" && !l.fns.contains_key(name) {
         return l.compile_path(asm, args, span, scope, locals);
     }
-    if !l.fns.contains_key(name) && contract_types::strings::is_text_call(name, scope) {
+    if contract_types::strings::is_text_call(name, span, scope, &l.types.shapes) {
         return l.text_call(asm, args, span, scope, locals);
     }
     if let Some(ty) = l.origin_status(asm, name, args, scope) {

@@ -14,6 +14,11 @@ use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::vec::Vec;
 
+mod reevaluate;
+
+pub use reevaluate::WidgetGraphUndo;
+use reevaluate::{evaluate_calc, evaluate_series, Inputs, ReplacedCells, SeriesValue};
+
 pub const MAX_CELLS: usize = 32;
 pub const MAX_STRING_BYTES: usize = 1_024;
 pub const MAX_CALCS: usize = 64;
@@ -321,13 +326,16 @@ impl AssignOp {
 /// Reclaimable per-widget reactive state cell, formula DAG, table, and series engine.
 #[derive(Clone, Debug, Default)]
 pub struct WidgetCellGraph {
-    pub cells: Vec<CellDef>,
+    cells: Vec<CellDef>,
     values: Vec<ScalarValue>,
-    pub tables: Vec<StaticTable>,
-    pub calcs: Vec<CalcDef>,
+    tables: Vec<StaticTable>,
+    calcs: Vec<CalcDef>,
+    calc_inputs: Vec<Inputs>,
     calc_values: Vec<ScalarValue>,
-    pub series: Vec<SeriesDef>,
-    series_values: Vec<Vec<SeriesPoint>>,
+    calc_ops: Vec<usize>,
+    series: Vec<SeriesDef>,
+    series_inputs: Vec<Inputs>,
+    series_values: Vec<SeriesValue>,
     pub last_turn_ops: usize,
 }
 
@@ -337,14 +345,9 @@ pub struct WidgetCellGraph {
 pub struct WidgetGraphMutableState {
     values: Vec<ScalarValue>,
     calc_values: Vec<ScalarValue>,
-    series_values: Vec<Vec<SeriesPoint>>,
+    calc_ops: Vec<usize>,
+    series_values: Vec<SeriesValue>,
     last_turn_ops: usize,
-}
-
-impl WidgetGraphMutableState {
-    pub fn cell_values(&self) -> &[ScalarValue] {
-        &self.values
-    }
 }
 
 impl WidgetCellGraph {
@@ -377,13 +380,21 @@ impl WidgetCellGraph {
     ) -> Result<Self, WireError> {
         validate_graph_defs(&cells, &tables, &calcs, &series)?;
         let values = cells.iter().map(|c| c.init.clone()).collect();
+        let calc_inputs = calcs.iter().map(|c| Inputs::of(&[&c.expr])).collect();
+        let series_inputs = series
+            .iter()
+            .map(|s| Inputs::of(&[&s.from, &s.to, &s.x_expr, &s.y_expr]))
+            .collect();
         let mut graph = Self {
             cells,
             values,
             tables,
             calcs,
+            calc_inputs,
             calc_values: Vec::new(),
+            calc_ops: Vec::new(),
             series,
+            series_inputs,
             series_values: Vec::new(),
             last_turn_ops: 0,
         };
@@ -400,7 +411,15 @@ impl WidgetCellGraph {
     }
 
     pub fn series_points(&self, idx: u16) -> Option<&[SeriesPoint]> {
-        self.series_values.get(usize::from(idx)).map(Vec::as_slice)
+        let value = self.series_values.get(usize::from(idx))?;
+        Some(&value.points)
+    }
+
+    /// Hash of a series' points, or `0` when there is no such series (`LLP 1222.000` D3).
+    pub fn series_hash(&self, idx: u16) -> u64 {
+        self.series_values
+            .get(usize::from(idx))
+            .map_or(0, |value| value.hash)
     }
 
     pub fn series_name(&self, idx: u16) -> Option<&str> {
@@ -412,6 +431,7 @@ impl WidgetCellGraph {
         WidgetGraphMutableState {
             values: self.values.clone(),
             calc_values: self.calc_values.clone(),
+            calc_ops: self.calc_ops.clone(),
             series_values: self.series_values.clone(),
             last_turn_ops: self.last_turn_ops,
         }
@@ -421,6 +441,7 @@ impl WidgetCellGraph {
     pub fn restore_mutable_state(&mut self, snap: WidgetGraphMutableState) {
         self.values = snap.values;
         self.calc_values = snap.calc_values;
+        self.calc_ops = snap.calc_ops;
         self.series_values = snap.series_values;
         self.last_turn_ops = snap.last_turn_ops;
     }
@@ -464,6 +485,16 @@ impl WidgetCellGraph {
     /// Write a single scalar control value directly (e.g. slider/input/switch) and recompute.
     /// Returns `Ok(false)` on a canonical no-op (`P1`), and rolls back state atomically on error (`P13`).
     pub fn set_cell(&mut self, cell_idx: u16, value: ScalarValue) -> Result<bool, WireError> {
+        Ok(self.stage_cell(cell_idx, value)?.is_some())
+    }
+
+    /// Like [`Self::set_cell`], returning what the write replaced so that the caller can still
+    /// [`undo`](Self::undo) it, or `None` on a canonical no-op.
+    pub fn stage_cell(
+        &mut self,
+        cell_idx: u16,
+        value: ScalarValue,
+    ) -> Result<Option<WidgetGraphUndo>, WireError> {
         let i = usize::from(cell_idx);
         let cur = self.values.get(i).ok_or(WireError::InvalidTag)?;
         if cur.kind() != value.kind() {
@@ -480,21 +511,22 @@ impl WidgetCellGraph {
         };
         if self.values[i] == next {
             self.last_turn_ops = 0;
-            return Ok(false);
+            return Ok(None);
         }
-        let old_value = core::mem::replace(&mut self.values[i], next);
-        match self.recompute() {
-            Ok(()) => Ok(true),
-            Err(e) => {
-                self.values[i] = old_value;
-                Err(e)
-            }
-        }
+        let mut replaced: ReplacedCells = [const { None }; MAX_ASSIGNMENTS_PER_EVENT];
+        replaced[0] = Some((i, core::mem::replace(&mut self.values[i], next)));
+        self.reevaluate(replaced, MAX_EVAL_OPS_PER_TURN).map(Some)
     }
 
     /// Execute <= 4 simultaneous pure assignments against the pre-event snapshot (`P13`).
     /// Duplicate `target_cell` indices are refused before any mutation.
     pub fn apply_assignments(&mut self, ops: &[AssignOp]) -> Result<(), WireError> {
+        self.stage_assignments(ops).map(drop)
+    }
+
+    /// Like [`Self::apply_assignments`], returning what the event replaced so that the caller
+    /// can still [`undo`](Self::undo) it.
+    pub fn stage_assignments(&mut self, ops: &[AssignOp]) -> Result<WidgetGraphUndo, WireError> {
         if ops.len() > MAX_ASSIGNMENTS_PER_EVENT {
             return Err(WireError::BudgetExceeded);
         }
@@ -515,8 +547,7 @@ impl WidgetCellGraph {
             )?;
         }
         let mut budget = MAX_EVAL_OPS_PER_TURN;
-        let mut staged: [Option<(usize, ScalarValue)>; MAX_ASSIGNMENTS_PER_EVENT] =
-            [const { None }; MAX_ASSIGNMENTS_PER_EVENT];
+        let mut staged: ReplacedCells = [const { None }; MAX_ASSIGNMENTS_PER_EVENT];
         for (slot, op) in staged.iter_mut().zip(ops.iter()) {
             let val = eval_expr(
                 &op.expr,
@@ -550,18 +581,7 @@ impl WidgetCellGraph {
         for (idx, value) in staged.iter_mut().flatten() {
             core::mem::swap(&mut self.values[*idx], value);
         }
-        match self.recompute_with_budget(&mut budget) {
-            Ok(()) => {
-                self.last_turn_ops = MAX_EVAL_OPS_PER_TURN - budget;
-                Ok(())
-            }
-            Err(e) => {
-                for (idx, old) in staged.into_iter().flatten() {
-                    self.values[idx] = old;
-                }
-                Err(e)
-            }
-        }
+        self.reevaluate(staged, budget)
     }
 
     /// Evaluate an arbitrary read-only expression (e.g. `when` visibility or `emit` payload).
@@ -577,24 +597,17 @@ impl WidgetCellGraph {
         )
     }
 
-    pub fn recompute(&mut self) -> Result<(), WireError> {
+    fn recompute(&mut self) -> Result<(), WireError> {
         let mut budget = MAX_EVAL_OPS_PER_TURN;
-        self.recompute_with_budget(&mut budget)?;
-        self.last_turn_ops = MAX_EVAL_OPS_PER_TURN - budget;
-        Ok(())
-    }
-
-    fn recompute_with_budget(&mut self, budget: &mut usize) -> Result<(), WireError> {
-        let (next_calcs, next_series) = evaluate_graph(
+        (self.calc_values, self.calc_ops, self.series_values) = evaluate_graph(
             &self.values,
             &self.tables,
             &self.calcs,
             &self.series,
-            budget,
+            &mut budget,
             true,
         )?;
-        self.calc_values = next_calcs;
-        self.series_values = next_series;
+        self.last_turn_ops = MAX_EVAL_OPS_PER_TURN - budget;
         Ok(())
     }
 }
@@ -668,61 +681,34 @@ fn validate_graph_defs(
     Ok(())
 }
 
+/// Calc values, the ops each calc spent, and series.
+type Evaluated = (Vec<ScalarValue>, Vec<usize>, Vec<SeriesValue>);
+
 fn evaluate_graph(
     values: &[ScalarValue],
     tables: &[StaticTable],
     calcs: &[CalcDef],
     series: &[SeriesDef],
     budget: &mut usize,
-    keep_series: bool,
-) -> Result<(Vec<ScalarValue>, Vec<Vec<SeriesPoint>>), WireError> {
-    let mut next_calcs = Vec::with_capacity(calcs.len());
+    keep_results: bool,
+) -> Result<Evaluated, WireError> {
+    let mut calc_values = Vec::with_capacity(calcs.len());
+    let mut calc_ops = Vec::with_capacity(if keep_results { calcs.len() } else { 0 });
     for calc in calcs {
-        let v = eval_expr(&calc.expr, values, &next_calcs, tables, None, budget)?;
-        next_calcs.push(v);
+        let (value, ops) = evaluate_calc(calc, values, &calc_values, tables, budget)?;
+        calc_values.push(value);
+        if keep_results {
+            calc_ops.push(ops);
+        }
     }
-    let mut next_series = if keep_series {
-        Vec::with_capacity(series.len())
-    } else {
-        Vec::new()
-    };
-    let mut total_points = 0usize;
+    let mut series_values = Vec::with_capacity(if keep_results { series.len() } else { 0 });
     for s in series {
-        let start = eval_f64(&s.from, values, &next_calcs, tables, None, budget)?;
-        let end = eval_f64(&s.to, values, &next_calcs, tables, None, budget)?;
-        let mut pts = Vec::new();
-        if start.is_finite() && end.is_finite() && end >= start {
-            let cap = usize::from(s.max_points).min(MAX_SERIES_POINTS_PER);
-            let span = libm::floor(end - start);
-            let count = if !span.is_finite() || span >= (cap as f64) {
-                cap
-            } else {
-                (span as usize).saturating_add(1).min(cap)
-            };
-            if keep_series && total_points.saturating_add(count) <= MAX_SERIES_POINTS_TOTAL {
-                pts.reserve_exact(count);
-            }
-            for k in 0..count {
-                total_points += 1;
-                if total_points > MAX_SERIES_POINTS_TOTAL {
-                    return Err(WireError::BudgetExceeded);
-                }
-                let var = start + (k as f64);
-                let x = eval_f64(&s.x_expr, values, &next_calcs, tables, Some(var), budget)?;
-                let y = eval_f64(&s.y_expr, values, &next_calcs, tables, Some(var), budget)?;
-                if keep_series {
-                    pts.push(SeriesPoint {
-                        x: canonical_f64(x),
-                        y: canonical_f64(y),
-                    });
-                }
-            }
-        }
-        if keep_series {
-            next_series.push(pts);
+        let value = evaluate_series(s, values, &calc_values, tables, budget, keep_results)?;
+        if keep_results {
+            series_values.push(value);
         }
     }
-    Ok((next_calcs, next_series))
+    Ok((calc_values, calc_ops, series_values))
 }
 
 pub fn validate_expr(

@@ -6,10 +6,16 @@ final class SessionView {
   var generation: UInt32 = 1
   var settled = true
   let isDarkAppearance = false
-  func deliverFieldText(nodeId: UInt32, value: String) { changes.append(value) }
+  @discardableResult func deliverFieldText(nodeId: UInt32, value: String) -> Bool {
+    changes.append(value)
+    return true
+  }
+  func prepareFieldTraversal(_ command: Selector, editor: NSTextView) {}
+  func deliverFieldSubmit(nodeId: UInt32) {}
   func flushPendingFocusOut() {}
   func deliverFieldFocus(nodeId: UInt32, focused: Bool) {}
   func noteFieldBlur(_ node: UInt32) {}
+  func readsField(_ id: UInt32) -> Bool { true }
 }
 _ = NSApplication.shared
 let host = SessionView()
@@ -96,5 +102,19 @@ MainActor.assumeIsolated {
   view.setSelectedRange(NSRange(location: 1, length: 1))
   send([(61, 1), (64, 0x1F334), (65, 0)])
   precondition(view.string == "a🌴z" && view.selectedRange() == NSRange(location: 1, length: 2))
+  for (input, inserted) in [("a\r\nb", "a\nb"), ("a\r\n\u{0301}b", "a\n\u{0301}b")] {
+    view.applyControlledValue("XY")
+    view.setSelectedRange(NSRange(location: 1, length: 0))
+    let before = host.changes.count
+    let start: [(UInt32, UInt32)] = [(61, 1), (62, 1), (63, 1)]
+    send(start + input.unicodeScalars.map { (64, $0.value) } + [(65, 1)])
+    let value = "X\(inserted)Y"
+    precondition(Array(host.changes.dropFirst(before)) == [value], view.string.debugDescription)
+    view.applyControlledValue(value)
+    precondition(
+      view.string == value
+        && view.selectedRange() == NSRange(location: 1, length: inserted.utf16.count))
+    precondition((view.string as NSString).substring(with: view.selectedRange()) == inserted)
+  }
   print("AppKit replacement passed")
 }

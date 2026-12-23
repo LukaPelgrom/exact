@@ -12,10 +12,11 @@ Simulator, or drive a deterministic iOS session with `exact open ios /`,
 `exact press ios <test-id>`, `exact type ios <test-id> --text <value>`, and
 `exact show ios` ([driving iOS](ios-driving.md)).
 
+On Windows, `EXACT_REMOTE_IOS_HOST` affects planning only. Run iOS builds on a Mac with Xcode.
+
 **What ships.** `exact build ios --release --plan --json` inspects release build
 requirements and native blockers without downloading hosts; release iOS builds
-use per-app dead-stripped catalogue linking on macOS with Xcode (or a configured
-`EXACT_REMOTE_IOS_HOST`), and emit `PrivacyInfo.xcprivacy` and a sidecar symbol
+use per-app dead-stripped catalogue linking on macOS with Xcode and emit `PrivacyInfo.xcprivacy` and a sidecar symbol
 archive (`exact symbolicate <fault.json> --symbols <archive.json>`). For
 development-flavor simulator or device bundles, `exact build ios --sdk simulator`
 or `exact build ios --sdk device --unsigned` stamps a prebuilt host.
@@ -35,10 +36,10 @@ for k in AutomationEnabled AccessibilityEnabled ApplicationAccessibilityEnabled;
 Time the installed bundle directly with `xcrun simctl launch --console-pty <udid> <bundle id>`
 after building with `exact build ios --sdk simulator`.
 
-**Contract's sampler, MIDI and transport** ([guide](../contract-for-agents.md#sound-midi-and-media)):
-do not replace them in a native module. Continuous or synthesized sound Contract lacks may use
-a GPU/audio crate on the native game track, with session and lifecycle handling and no
-Contract sound journal.
+**Porting music apps.** Keep the [sequencer](sequencer.md), sampler,
+transport, MIDI and timed playback on Exact 2. No beta target runs them.
+A `device.midi` grant only clears a warning. Contract cannot import
+`@exact/media-capture` or the live `pcmTap` stream from `@exact/media`.
 
 **Splitting a port among helpers:** commit the seam between the halves first (the shared types,
 the package or source interface), then run helpers in parallel from that commit,

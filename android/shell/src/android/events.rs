@@ -187,6 +187,7 @@ pub(crate) fn decode_pad_axes(
 pub(crate) use {decode_key, decode_motion, decode_world_key};
 
 #[cfg(target_os = "android")]
+#[allow(unsafe_code)]
 mod java {
     use jni::errors::{Error, Result};
     use jni::objects::JObject;

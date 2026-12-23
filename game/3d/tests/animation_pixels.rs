@@ -165,7 +165,9 @@ fn a_refused_version_two_record_keeps_the_stand_in() {
     let pixels = device::draw(&mut device::device().expect("adapter"), &[frame]).remove(0);
     assert!(
         pixels
-            .chunks_exact(4)
+            .as_chunks::<4>()
+            .0
+            .iter()
             .any(|p| p[0] > 20 && p[2] > 20 && p[1] < p[0] / 2),
         "magenta stand-in absent"
     );

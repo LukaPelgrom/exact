@@ -82,15 +82,13 @@ fn request(input: &mut impl BufRead, header: &[u8]) -> Result<Request, (&'static
         texts.push(text.to_string());
         at += count;
     }
+    let (files, _) = texts[3..].as_chunks::<2>();
     Ok(Request {
         op: words[0].into(),
         description: texts[0].clone(),
         path: texts[1].clone(),
         value: (words[3] != "-").then(|| texts[2].clone()),
-        files: texts[3..]
-            .chunks_exact(2)
-            .map(|p| (p[0].clone(), p[1].clone()))
-            .collect(),
+        files: files.iter().map(|p| (p[0].clone(), p[1].clone())).collect(),
     })
 }
 

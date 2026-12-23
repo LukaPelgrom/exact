@@ -20,7 +20,7 @@ use exact_apple_tool::{
 use std::fs;
 #[cfg(target_os = "macos")]
 #[test]
-fn navigation_observers_visit_only_loaded_modules_of_the_live_session() {
+fn navigation_modules_use_the_live_session_and_original_mount() {
     use std::{path::Path, process::Command};
 
     let apple = root().join("apple");
@@ -57,6 +57,7 @@ fn navigation_observers_visit_only_loaded_modules_of_the_live_session() {
         .arg(links)
         .arg(root().join("modules/apple-runtime/ExactAppModules.swift"))
         .arg(apple.join("native-views/NativeProviders.swift"))
+        .arg(apple.join("native-views/PresentationOwner.swift"))
         .arg(apple.join("tool/tests/navigation/Observers.swift"))
         .arg("-o")
         .arg(&probe)
@@ -397,7 +398,7 @@ fn cover_with_native_bar_counts_safe_area_once() -> Result<()> {
                 ("reader", 12),
                 ("near", 11),
                 ("end", 12),
-                ("sheet-fit", 71),
+                ("sheet-fit", 83),
                 ("sheet-reader", 22),
                 ("sheet-end", 23),
                 ("sheet-clear", 31),
@@ -920,8 +921,16 @@ fn pinned_heading_tracks_native_clearance() -> Result<()> {
             let stages = row["geometry"]
                 .as_array()
                 .ok_or("missing heading readings")?;
-            assert_eq!(stages.len(), 7, "{row}");
+            assert_eq!(stages.len(), 10, "{row}");
             let number = |i: usize, key: &str| stages[i][key].as_f64().unwrap();
+            assert_eq!(number(9, "height"), number(7, "height"), "{row}");
+            assert!(number(7, "height") < number(6, "height") - 10., "{row}");
+            assert_eq!(number(8, "height"), number(6, "height"), "{row}");
+            for i in 7..=9 {
+                for key in ["marker", "offset"] {
+                    assert!((number(i, key) - number(6, key)).abs() <= 0.5, "{row}");
+                }
+            }
             let credit = number(0, "inset") - number(1, "inset");
             assert!(
                 credit > 0. && (credit - number(1, "window")).abs() <= 0.5,
@@ -946,6 +955,29 @@ fn pinned_heading_tracks_native_clearance() -> Result<()> {
                     (number(0, "inset") - number(i, "inset")).abs() <= 0.5,
                     "{row}"
                 );
+            }
+            // Compare the first commit and the settled position at each inset.
+            let credited = stages[5]["motion"]
+                .as_array()
+                .ok_or("missing padded motion")?;
+            let native = stages[6]["motion"]
+                .as_array()
+                .ok_or("missing automatic motion")?;
+            assert_eq!((credited.len(), native.len()), (10, 10), "{row}");
+            for (padded, auto) in credited.iter().zip(native) {
+                let value = |sample: &serde_json::Value, key: &str| sample[key].as_f64().unwrap();
+                assert_eq!(padded["extra"], auto["extra"]);
+                assert!(value(padded, "inset").abs() <= 0.5, "{padded}");
+                assert!(
+                    (value(auto, "inset") - value(auto, "safe")).abs() <= 0.5,
+                    "{auto}"
+                );
+                for key in ["top", "marker"] {
+                    assert!(
+                        (value(padded, key) - value(auto, key)).abs() <= 0.5,
+                        "{padded} {auto}"
+                    );
+                }
             }
             Ok(())
         },
@@ -1100,4 +1132,100 @@ fn check_scroll_clearance(
     let deleted = device.delete();
     result?;
     deleted
+}
+
+#[test]
+#[ignore = "presents a UIKit picker from a nested route and retires the draft"]
+fn sheet_picker_respects_the_originating_action() -> Result<()> {
+    let dir = tempfile::tempdir_in(root().join("target")).unwrap();
+    let app = dir.path();
+    let module = app.join("modules/cropper");
+    fs::create_dir_all(module.join("ios")).unwrap();
+    let badge = root().join("apps/badge");
+    fs::copy(badge.join("app.json"), app.join("app.json")).unwrap();
+    fs::copy(
+        badge.join("modules/cropper/module.contract"),
+        module.join("module.contract"),
+    )
+    .unwrap();
+    fs::copy(
+        root().join("apple/tool/tests/navigation/Cropper.swift"),
+        module.join("ios/Cropper.swift"),
+    )
+    .unwrap();
+    let source = include_str!("navigation/nested-sheet.contract")
+        .replace("type Rect =", "use { edit, Crop } from \"local/cropper\"\ntype Rect =")
+        .replace("  action open:", r#"  state draft = 0
+  state outcome = "new"
+  mutation result as shape Crop then finish
+  mutation covered as shape Crop
+  derive errorCode = match failure(result) { case some(f) => f.code, case none => "" }
+  action change:
+    draft = draft + 1
+    outcome = "new"
+  action attach:
+    send result = edit()
+  action leave:
+    send result = edit()
+    nav = back(nav)
+  action finish:
+    match result:
+      some(value):
+        outcome = value.token == "" ? "cancelled" : value.size
+      none:
+        outcome = "empty"
+  action replace:
+    draft = 2
+    outcome = "new"
+  action open:
+    send covered = edit()"#)
+        .replace("            button press=open:", r#"            button "Banner" popovertarget="banner"
+            button press=open:"#)
+        .replace("            button press=options:", r#"            text (failed(covered) ? "Root refused" : "Root waiting")
+            text errorCode
+            button press=options:"#)
+        .replace("            column id=", r#"            column height=40
+            button "Change" press=change
+            if draft < 2:
+              button "Attach" disabled=pending(result) press=attach
+              button "Replace" press=replace
+            else:
+              button "Leave" press=leave
+            text `Draft ${draft} ${pending(result) ? "pending" : failed(result) ? "failed" : outcome}`
+            button "Dialog" commandfor="editor" command="show-modal"
+            dialog id="editor" aria-label="Editor" width=300 height=260:
+              column height=50
+              if !pending(result):
+                row:
+                  button "Add" press=attach
+              button "Close" commandfor="editor" command="close"
+            column id="#)
+        + r#"      column id="banner" popover="manual" position="absolute" top=180 left=0 right=0 background-color="white" padding=16:
+        button "Pick" press=attach
+        text outcome
+"#;
+    let path = app.join("app.contract");
+    fs::write(&path, source).unwrap();
+    let product = build::build_path(
+        Options {
+            simulator: true,
+            development: true,
+            reference: false,
+        },
+        "apple-navigation",
+        &path,
+        true,
+    )?;
+    let mut device = Simulator::named("sheet-picker")?;
+    let result = (|| -> Result<_> {
+        device.install(&product)?;
+        read_navigation(&mut device, &product, &["--nested-sheet", "picker"])
+    })();
+    let deleted = device.delete();
+    let row = result?;
+    deleted?;
+    eprintln!("{row}");
+    assert_eq!(row["failures"], serde_json::json!([]), "{row}");
+    assert_eq!(row["geometry"].as_array().unwrap().len(), 2, "{row}");
+    Ok(())
 }

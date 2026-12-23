@@ -27,6 +27,9 @@ pub(crate) struct Launch {
     pub sources: BTreeSet<usize>,
     constant: bool,
     pub eager: bool,
+    /// Whether the session can move to its own file. A built page keeps it inline, so a saved
+    /// copy and a visit that sends no early request still start.
+    pub external: bool,
 }
 
 /// A constant launch and an adjacent inline turn can share one classic script.
@@ -272,6 +275,7 @@ pub(crate) fn document(
         preconnect,
         sources,
         eager,
+        external: plan.routes[route].render != RenderPolicy::Build,
         constant: set.rows.iter().all(|row| {
             matches!(row.gate, Term::Literal(_))
                 && row
@@ -285,7 +289,8 @@ pub(crate) fn document(
 fn entry_matches(plan: &Plan, row: &exact_plan::RoutesRow, name: &str) -> bool {
     !row.notfound
         && plan.str(row.name) == name
-        && matches!(row.render, RenderPolicy::Request | RenderPolicy::Client)
+        && (matches!(row.render, RenderPolicy::Request | RenderPolicy::Client)
+            || row.render == RenderPolicy::Build && mutation::large_view(plan))
 }
 
 /// The places in the route table's parameter record of route `route`'s own path parameters,
@@ -365,8 +370,7 @@ fn at<'t>(t: &'t Term, name: &str, held: &mut Vec<(&'t Term, bool)>) -> Option<V
 /// spells it.
 fn js(t: &Term) -> String {
     match t {
-        Term::Literal(Value::Number(n)) if n.is_sign_negative() => format!("({n})"),
-        Term::Literal(Value::Number(n)) => n.to_string(),
+        Term::Literal(Value::Number(n)) => exact_plan::bytecode::js_number_expr(*n),
         Term::Literal(Value::Bool(b)) => b.to_string(),
         Term::Literal(v) => quote(v.as_str().unwrap_or_default()),
         Term::RouteName => "routeTop()[1]".into(),
@@ -494,9 +498,8 @@ const LAUNCH_TAKE_KEYED: &str = "const {request,forced=false}=entry,held=launch?
 
 // A visible document can outlive a navigation whose signal never aborts.
 const STARTUP_BOUNDARY: &str = concat!(
-    "let adoption,cold;function startupBoundary(activate){",
+    "let adoption=true,cold;function startupBoundary(activate){",
     "if(document.hidden||document.prerendering)return;",
-    "if(activate)adoption=true;",
     "/*control.entry*/let resume=activate;let timer=setTimeout(open);let held;",
     "const listener=new AbortController(),options={signal:listener.signal,capture:true};",
     "/*control.wake*/function open(event){",
@@ -583,9 +586,9 @@ pub(crate) fn startup_activation(
     js.push_str("function activate(){try{if(routeOpen())return;");
     js.push_if(guards, "routeGuardEnforce();");
     js.push_if(scroll, "startupScroll=startupScroll?.();");
-    if cold_patch {
-        js.push_str("adoption=undefined;");
-    } else {
+    // The browser owns links until the view has been prepared. The cold patch
+    // prepares it inside the first turn, which can still refuse.
+    if !cold_patch {
         js.push_str(adoption);
         js.push_str("adoption=undefined;");
     }
@@ -605,22 +608,21 @@ pub(crate) fn startup_activation(
             js.push_str("coldPatch=true;try{");
         }
     }
-    if controls.ordinary {
+    if controls.ordinary || !early {
         js.push_str("if(turn(()=>{})==='CommitRefused')throw turn.error;");
+        js.push_if(cold_patch, "adoption=undefined;");
         js.push_if(early, "controlActivate();");
         js.push_if(restore_controls, "if(controlRestored)controlSnapshot();");
-    } else if early {
+    } else {
         crate::control::admission::writer();
         js.push_str("const refused=turn(()=>{})==='CommitRefused';");
+        js.push_if(cold_patch, "if(!refused)adoption=undefined;");
         js.push_if(
             restore_controls,
             "if(!refused&&controlRestored)controlSnapshot();",
         );
         controls.finish_adoption(js, cold_press, "refused");
         js.push_str("if(refused)throw turn.error;");
-    } else {
-        js.push_str("if(turn(()=>{})==='CommitRefused')throw turn.error;");
-        js.push_if(restore_controls, "if(controlRestored)controlSnapshot();");
     }
     js.push_if(cold_patch, "}finally{coldPatch=false;}");
     js.push_str("}finally{cold=null;");

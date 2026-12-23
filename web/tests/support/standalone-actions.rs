@@ -1120,6 +1120,12 @@ fn standalone_action_updates_text_test_labels() {
 }
 
 #[test]
+#[ignore = "Chrome compares labels that start from constant expressions with the runner."]
+fn standalone_action_updates_state_from_a_constant_expression() {
+    compare_routes(crate::lowering::tests::CONSTANT_BUTTON, &["math", "text"]);
+}
+
+#[test]
 #[ignore = "Chrome compares both timestamp labels before and after a press in both publications."]
 fn standalone_action_updates_timestamp_bindings_with_and_without_a_route() {
     compare_routes(crate::expr_tests::days::TIMESTAMP_BUTTON, &["time", "date"]);

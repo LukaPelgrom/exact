@@ -8,6 +8,8 @@ use std::hash::{Hash, Hasher};
 
 /// Maximum cached styled text measurement entries per session.
 const MEASURE_CACHE_CAP: usize = 4096;
+const LENGTH_SHIFT: u32 = 33 + cfg!(any(exact_text_box, not(exact_native))) as u32;
+const ALPHABETIC_END: u32 = 1 << 31;
 // The requests kept at capacity leave at least three quarters of the table free.
 const RECENT: u32 = MEASURE_CACHE_CAP as u32 / 4;
 
@@ -60,7 +62,8 @@ pub trait AndroidMeasure: 'static {
         )
     }
 
-    /// Device layouts apply the limit while shaping. Hostless adapters use one line of the same style.
+    /// JNI takes a 31-bit line limit with the high bit set for an alphabetic end.
+    /// The device reads the last visible baseline. Doubles use one line of the same style.
     fn measure_lines(
         &self,
         text: &str,
@@ -69,10 +72,17 @@ pub trait AndroidMeasure: 'static {
         max_width: f32,
         max_lines: u32,
     ) -> Metrics {
+        let alphabetic_end = max_lines & ALPHABETIC_END != 0;
+        let max_lines = max_lines & !ALPHABETIC_END;
         let mut metrics = self.measure_paragraph(text, style, runs, max_width);
-        if max_lines > 1 {
+        if max_lines > 1 || alphabetic_end {
             let line = self.measure_paragraph("M", style, &[], f32::INFINITY);
-            metrics.height = metrics.height.min(line.height * max_lines as f32);
+            if max_lines > 1 {
+                metrics.height = metrics.height.min(line.height * max_lines as f32);
+            }
+            if alphabetic_end {
+                metrics.height = (metrics.height - (line.height - line.baseline)).max(0.);
+            }
             metrics.baseline = metrics.baseline.min(metrics.height);
         }
         metrics
@@ -102,27 +112,18 @@ impl AndroidMeasure for FixedMeasure {
         } else {
             (natural, line_h)
         };
-        let raw = font_size
-            + if explicit {
-                (line_h - font_size * 1.25) * 0.5
-            } else {
-                0.0
-            };
-        let baseline = if raw.is_finite() && height.is_finite() && height > 0.0 {
-            raw.clamp(0.0, height)
-        } else {
-            0.0
-        };
+        let raw = font_size + (line_h - font_size * 1.25) * 0.5;
+        let baseline = (raw.is_finite() && height.is_finite() && height > 0.0)
+            .then(|| raw.clamp(0.0, height))
+            .unwrap_or_default();
         Metrics::new(width, height, baseline)
     }
 }
 
 pub(crate) fn line_limit(whitespace: u32, clamp: u32) -> u32 {
-    if whitespace == WhiteSpace::Nowrap as u32 {
-        1
-    } else {
-        clamp.min(i32::MAX as u32)
-    }
+    (whitespace == WhiteSpace::Nowrap as u32)
+        .then_some(1)
+        .unwrap_or_else(|| clamp.min(i32::MAX as u32))
 }
 
 #[derive(PartialEq, Eq)]
@@ -143,13 +144,13 @@ struct MeasureKey<'a> {
 
 impl Hash for MeasureKey<'_> {
     fn hash<H: Hasher>(&self, state: &mut H) {
-        // The line limit fits 31 bits. Hash every text byte even when the length exceeds 31 bits.
+        // The upper bit of the line limit selects the last baseline. Hash every text byte.
         let width = self.width_bits ^ self.spacing_bits.rotate_left(16);
         state.write_u64(u64::from(self.size_bits) << 32 | u64::from(width));
         state.write_u64(
             u64::from(self.line_bits) << 32 | u64::from(self.family) << 16 | u64::from(self.weight),
         );
-        let counts = (self.text.len() as u64) << 33 | u64::from(self.max_lines) << 2;
+        let counts = (self.text.len() as u64) << LENGTH_SHIFT | u64::from(self.max_lines) << 2;
         state.write_u64(counts | u64::from(self.italic) << 1 | u64::from(self.tabular));
         state.write(self.text.as_bytes());
         #[cfg(any(feature = "inline-text", not(exact_native)))]
@@ -195,16 +196,21 @@ impl<M: AndroidMeasure> CachedMeasure<M> {
                     runs.extend_from_slice(&style.letter_spacing.to_le_bytes());
                 }
                 (Cow::Owned(combined), r.paragraph.strut)
+            } else if let Some(run) = r.runs.first() {
+                (Cow::Borrowed(run.text.as_ref()), run.style)
             } else {
-                r.runs.first().map_or_else(
-                    || (Cow::Borrowed(""), r.paragraph.strut),
-                    |run| (Cow::Borrowed(run.text.as_ref()), run.style),
-                )
+                (Cow::Borrowed(""), r.paragraph.strut)
             };
         // Preserve the UTF-16 offsets already recorded for inline runs.
         if max_lines == 1 && combined.contains(['\n', '\r']) {
             combined = Cow::Owned(combined.replace(['\n', '\r'], " "));
         }
+        #[cfg(any(exact_text_box, not(exact_native)))]
+        let max_lines = max_lines
+            | (r.paragraph.text_box_trim.end()
+                && r.paragraph.text_box_edge.under() == exact_schema::UnderEdge::Alphabetic)
+                .then_some(ALPHABETIC_END)
+                .unwrap_or_default();
         let key = MeasureKey {
             text: combined,
             #[cfg(any(feature = "inline-text", not(exact_native)))]

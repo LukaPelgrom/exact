@@ -2,6 +2,22 @@ use super::*;
 use crate::delivery::ASSET;
 use crate::verify::verify;
 
+#[test]
+fn assets_that_fit_fill_the_library_alignment_gap() {
+    let dir = tempfile::tempdir().unwrap();
+    let stage = dir.path();
+    let files = ["classes.dex", "codec.so", "index.bin", "icons.bin"];
+    for name in ["unsigned.apk", "classes.dex", "index.bin", "icons.bin"] {
+        std::fs::write(stage.join(name), [0; 1024]).unwrap();
+    }
+    assert_eq!(
+        build::archive_order(stage, &files).unwrap(),
+        ["classes.dex", "index.bin", "icons.bin", "codec.so"]
+    );
+    std::fs::write(stage.join("icons.bin"), [0; PAGE as usize]).unwrap();
+    assert_eq!(build::archive_order(stage, &files).unwrap(), files);
+}
+
 pub(crate) fn elf(alignment: u64) -> Vec<u8> {
     let mut bytes = vec![0; 177];
     bytes[..7].copy_from_slice(b"\x7fELF\x02\x01\x01");
@@ -588,4 +604,19 @@ fn manifest_write_precedes_resource_compilation() {
         .unwrap_err()
         .starts_with("compile Android resources:"));
     assert_eq!(fs::read(manifest).unwrap(), b"manifest");
+}
+
+#[test]
+fn only_a_read_of_the_offset_selects_its_wake() {
+    for (whole, text, expected) in [
+        ("", "`${t.epochAtZero}`", false),
+        ("", "(current(t) ? t.timeZone : \"\")", false),
+        ("", "`${t.epochAtZero} ${t.utcOffset}`", true),
+        ("  derive whole = t\n", "`${whole.utcOffset}`", true),
+    ] {
+        let source =
+            format!("component App\n  resource t = exactTime()\n{whole}  view\n    text {text}");
+        let plan = contract::compile(&source).unwrap();
+        assert_eq!(reads_utc_offset(&plan), expected, "{source}");
+    }
 }

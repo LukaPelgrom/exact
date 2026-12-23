@@ -4,7 +4,7 @@
 //! wgpu, and WebGPU on both `Bgra8Unorm` and `Rgba8Unorm`).
 #![forbid(unsafe_code)]
 
-use crate::{Color, SparseStripMask};
+use crate::SparseStripMask;
 use exact_gpu_device::Rect;
 use std::collections::VecDeque;
 
@@ -91,8 +91,6 @@ pub(crate) struct BlurTile {
     pub halo_size: [u32; 2],
     /// Interior tile rectangle in canvas coordinates (vertical pass destination).
     pub interior: Rect,
-    /// Clipped scissor rectangle in canvas coordinates.
-    pub scissor: Rect,
     /// Offset of `interior.x` inside `BLUR_TEX_A`.
     pub halo_left: u32,
     /// Offset of `interior.y` inside `BLUR_TEX_A`.
@@ -127,33 +125,6 @@ pub fn gaussian_weights(sigma: f32) -> (u32, [f32; 36]) {
         out[k] = (raw[k] / sum) as f32;
     }
     (radius, out)
-}
-
-/// Convert a straight RGBA `Color` into premultiplied `[r, g, b, a]` floats.
-pub(crate) fn premul_color(c: Color) -> [f32; 4] {
-    let a = f32::from(c.a) / 255.0;
-    [
-        f32::from(c.r) / 255.0 * a,
-        f32::from(c.g) / 255.0 * a,
-        f32::from(c.b) / 255.0 * a,
-        a,
-    ]
-}
-
-fn intersect_rect(a: &Rect, b: &Rect) -> Option<Rect> {
-    let x0 = a.x.max(b.x);
-    let y0 = a.y.max(b.y);
-    let x1 = (a.x + a.width).min(b.x + b.width);
-    let y1 = (a.y + a.height).min(b.y + b.height);
-    if x1 <= x0 || y1 <= y0 {
-        return None;
-    }
-    Some(Rect {
-        x: x0,
-        y: y0,
-        width: x1 - x0,
-        height: y1 - y0,
-    })
 }
 
 /// Tight bounding box of non-zero coverage spans inside `mask`, or `None` when empty.
@@ -236,48 +207,24 @@ pub(crate) fn plan_tiles(op: &BlurOp<'_>, canvas_w: u32, canvas_h: u32) -> VecDe
     if !op.sigma.is_finite() || op.sigma <= 0.0 || canvas_w == 0 || canvas_h == 0 {
         return VecDeque::new();
     }
-    let canvas = Rect {
-        x: 0,
-        y: 0,
-        width: canvas_w,
-        height: canvas_h,
-    };
-    let Some(clamped_region) = intersect_rect(&op.region, &canvas) else {
+    // The clip stack has already intersected the scissor with the canvas.
+    let mut visible = crate::clip::intersect(&op.region, &op.scissor);
+    if visible.width == 0 || visible.height == 0 {
         return VecDeque::new();
-    };
-    let Some(mut visible) = intersect_rect(&clamped_region, &op.scissor) else {
-        return VecDeque::new();
-    };
+    }
     if let Some(clip) = op.clip_mask {
         let Some(bounds) = mask_bounds(clip) else {
             return VecDeque::new();
         };
-        let Some(clipped) = intersect_rect(&visible, &bounds) else {
+        visible = crate::clip::intersect(&visible, &bounds);
+        if visible.width == 0 || visible.height == 0 {
             return VecDeque::new();
-        };
-        visible = clipped;
+        }
     }
 
     let (radius, weights) = gaussian_weights(op.sigma);
     let step = BLUR_TILE_DIM.saturating_sub(2 * radius).max(1);
     let mut tiles = VecDeque::new();
-
-    if visible.width <= BLUR_ROW_HALO_W {
-        plan_stripe(
-            &visible,
-            canvas_w,
-            canvas_h,
-            radius,
-            step,
-            weights,
-            op.tint,
-            op.clip_mask,
-            false,
-            false,
-            &mut tiles,
-        );
-        return tiles;
-    }
 
     // When `visible.width > BLUR_ROW_HALO_W`, split into vertical stripes of width
     // `<= BLUR_ROW_HALO_W` so each stripe's row-seam halo fits in `BLUR_ROW_HALO`.
@@ -285,16 +232,19 @@ pub(crate) fn plan_tiles(op: &BlurOp<'_>, canvas_w: u32, canvas_h: u32) -> VecDe
     // `BLUR_STRIPE_HALO` (delaying the bottom `r` rows until `row + 1` reloads them from
     // `BLUR_ROW_HALO`), so stripe `k` never overwrites the `>= ty + th - r` rows that
     // `row + 1` of stripe `k` still needs to read from stripe `k - 1`.
-    let max_stripe_w = BLUR_ROW_HALO_W;
-    let max_band_h = BLUR_STRIPE_HALO_H;
+    // A single stripe needs only row halos, so it can span the full height.
+    let max_band_h = if visible.width <= BLUR_ROW_HALO_W {
+        visible.height
+    } else {
+        BLUR_STRIPE_HALO_H
+    };
     let mut by = visible.y;
     while by < visible.y + visible.height {
         let bh = max_band_h.min(visible.y + visible.height - by);
         let mut sx = visible.x;
-        let mut stripe_idx = 0u32;
         while sx < visible.x + visible.width {
-            let sw = max_stripe_w.min(visible.x + visible.width - sx);
-            let has_prev_stripe = stripe_idx > 0;
+            let sw = BLUR_ROW_HALO_W.min(visible.x + visible.width - sx);
+            let has_prev_stripe = sx > visible.x;
             let has_next_stripe = sx + sw < visible.x + visible.width;
             let stripe = Rect {
                 x: sx,
@@ -316,7 +266,6 @@ pub(crate) fn plan_tiles(op: &BlurOp<'_>, canvas_w: u32, canvas_h: u32) -> VecDe
                 &mut tiles,
             );
             sx += sw;
-            stripe_idx += 1;
         }
         by += bh;
     }
@@ -343,13 +292,11 @@ fn plan_stripe(
     let y_end = stripe.y + stripe.height;
 
     let mut ty = y_start;
-    let mut row_idx = 0u32;
     while ty < y_end {
         let th = step.min(y_end - ty);
         let has_next_row = ty + th < y_end;
 
         let mut tx = x_start;
-        let mut col_idx = 0u32;
         while tx < x_end {
             let tw = step.min(x_end - tx);
             let has_next_col = tx + tw < x_end;
@@ -371,9 +318,14 @@ fn plan_stripe(
 
             debug_assert!(halo_w <= BLUR_TILE_DIM && halo_h <= BLUR_TILE_DIM);
 
-            // Step 1: Assemble the full unblurred halo into BLUR_TEX_A.
-            // Start by copying the whole halo rect from canvas (handles untouched bottom/right/outer halo).
-            let mut assemble = vec![HaloCopy {
+            // Start with the unblurred canvas. A preceding row spans the tile's
+            // full width. A preceding column or stripe spans its full height.
+            let previous_row = ty > y_start;
+            let previous_col = tx > x_start;
+            let mut assemble = Vec::with_capacity(
+                1 + usize::from(previous_row) + usize::from(previous_col || has_prev_stripe),
+            );
+            assemble.push(HaloCopy {
                 source: HaloSource::Canvas,
                 src_rect: Rect {
                     x: hx0,
@@ -383,32 +335,30 @@ fn plan_stripe(
                 },
                 dst_x: 0,
                 dst_y: 0,
-            }];
+            });
 
             // Overlay the top `r` rows from BLUR_ROW_HALO where they overlap the previous
             // tile row `[x_start .. x_end) × [ty - r .. ty)`.
-            if row_idx > 0 && halo_top > 0 {
+            if previous_row {
                 let ov_x0 = hx0.max(x_start);
                 let ov_x1 = hx1.min(x_end);
-                if ov_x1 > ov_x0 {
-                    assemble.push(HaloCopy {
-                        source: HaloSource::RowHalo,
-                        src_rect: Rect {
-                            x: ov_x0 - x_start,
-                            y: 0,
-                            width: ov_x1 - ov_x0,
-                            height: halo_top,
-                        },
-                        dst_x: ov_x0 - hx0,
-                        dst_y: 0,
-                    });
-                }
+                assemble.push(HaloCopy {
+                    source: HaloSource::RowHalo,
+                    src_rect: Rect {
+                        x: ov_x0 - x_start,
+                        y: 0,
+                        width: ov_x1 - ov_x0,
+                        height: halo_top,
+                    },
+                    dst_x: ov_x0 - hx0,
+                    dst_y: 0,
+                });
             }
 
             // Overlay the left `r` columns from BLUR_COL_HALO for the previous tile in this row
             // covering `[tx - r .. tx) × [hy0 .. hy1)` (note: BLUR_COL_HALO already holds the
             // unblurred pixels from the previous tile's BLUR_TEX_A, INCLUDING its top row halo!).
-            if col_idx > 0 && halo_left > 0 {
+            if previous_col {
                 assemble.push(HaloCopy {
                     source: HaloSource::ColHalo,
                     src_rect: Rect {
@@ -420,30 +370,30 @@ fn plan_stripe(
                     dst_x: 0,
                     dst_y: 0,
                 });
-            } else if col_idx == 0 && has_prev_stripe && halo_left > 0 {
+            } else if has_prev_stripe {
                 // First column of stripe `k >= 1`: read the unblurred right edge of stripe `k - 1`
                 // covering `[y_start..y_end)` from `BLUR_STRIPE_HALO` (rows outside `[y_start..y_end)`
                 // were never overwritten by stripe `k - 1` and remain valid on the canvas).
                 let ov_y0 = hy0.max(y_start);
                 let ov_y1 = hy1.min(y_end);
-                if ov_y1 > ov_y0 {
-                    assemble.push(HaloCopy {
-                        source: HaloSource::StripeHalo,
-                        src_rect: Rect {
-                            x: 0,
-                            y: ov_y0 - y_start,
-                            width: halo_left,
-                            height: ov_y1 - ov_y0,
-                        },
-                        dst_x: 0,
-                        dst_y: ov_y0 - hy0,
-                    });
-                }
+                assemble.push(HaloCopy {
+                    source: HaloSource::StripeHalo,
+                    src_rect: Rect {
+                        x: 0,
+                        y: ov_y0 - y_start,
+                        width: halo_left,
+                        height: ov_y1 - ov_y0,
+                    },
+                    dst_x: 0,
+                    dst_y: ov_y0 - hy0,
+                });
             }
 
             // Step 2: Before this tile's vertical pass overwrites `interior` on canvas, save
             // unblurred strips from `BLUR_TEX_A` for future neighbor tiles!
-            let mut saves = Vec::new();
+            let mut saves = Vec::with_capacity(
+                usize::from(has_next_col || has_next_stripe) + usize::from(has_next_row),
+            );
             // Save right `r` columns of this tile's interior (full halo height `halo_h`, so
             // the next column gets both its left interior edge AND its top-left corner intact!).
             if has_next_col {
@@ -468,11 +418,7 @@ fn plan_stripe(
                 // while `row + 1` reloads `[ty + th - r .. ty + th)` via `BLUR_ROW_HALO` and saves them.
                 let save_w = radius.min(halo_left + tw);
                 let src_x = halo_left + tw - save_w;
-                let save_y0 = if row_idx == 0 {
-                    y_start
-                } else {
-                    ty.saturating_sub(radius).max(y_start)
-                };
+                let save_y0 = hy0.max(y_start);
                 let save_y1 = if has_next_row {
                     (ty + th).saturating_sub(radius).max(save_y0)
                 } else {
@@ -537,7 +483,6 @@ fn plan_stripe(
                     }
                     Err(()) => {
                         tx += tw;
-                        col_idx += 1;
                         continue;
                     }
                 },
@@ -548,8 +493,7 @@ fn plan_stripe(
                 assemble,
                 saves,
                 halo_size: [halo_w, halo_h],
-                interior: interior.clone(),
-                scissor: interior,
+                interior,
                 halo_left,
                 halo_top,
                 radius,
@@ -558,10 +502,8 @@ fn plan_stripe(
                 clip_mask: tile_mask,
             });
             tx += tw;
-            col_idx += 1;
         }
         ty += th;
-        row_idx += 1;
     }
 }
 

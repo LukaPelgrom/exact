@@ -1,0 +1,22 @@
+component App:
+  state step = 0
+  action toggle:
+    step = step == 7 ? 0 : step + 1
+  derive open = step % 2 == 1
+  view:
+    column:
+      button "Toggle" press=toggle
+      list height=96:
+        for i in range(60) key=i:
+          text "Row"
+      column background-color="green":
+        view width=70 height=24 background-color="pink"
+        column background-color=(open ? none : "red"):
+          row background-color="orange":
+            view:
+              row background-color="yellow":
+                column gap=8 glassGroup=(step == 0 || step == 6 ? "auto" : (step == 4 || step == 7 ? 5 : 4)):
+                  view width=24 height=24 background-color=(open ? "blue" : none)
+                  button appearance="none" press=toggle width=200 height=80 backgroundMaterial="glass":
+                    button "Inner" press=toggle width=100 height=44
+                  button aria-label="Other" appearance="none" press=toggle width=200 height=80 backgroundMaterial="glass"

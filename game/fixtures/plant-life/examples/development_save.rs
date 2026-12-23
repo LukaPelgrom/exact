@@ -17,10 +17,9 @@ fn apply() {
         hex.trim().len().is_multiple_of(2),
         "write complete hex bytes"
     );
-    let bytes: Vec<u8> = hex
-        .trim()
-        .as_bytes()
-        .chunks_exact(2)
+    let (pairs, _) = hex.trim().as_bytes().as_chunks::<2>();
+    let bytes: Vec<u8> = pairs
+        .iter()
         .map(|pair| u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap())
         .collect();
     let mut sim = Sim::load::<Drawn>(&bytes).unwrap();

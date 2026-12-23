@@ -28,6 +28,11 @@ pub(crate) fn when(enabled: bool) -> impl Fn(&str) -> &str {
 const AUDIT: bool = option_env!("EXACT_CONTROL_AUDIT").is_some();
 pub(crate) const ROW_PLACEMENT: &str =
     "if(node!==cursor)parent.insertBefore(node,cursor);else cursor=cursor.nextElementSibling;";
+/// A browser drops focus from a node that is moved. Leave the row that holds focus in
+/// place and move the others around it.
+pub(crate) const FOCUSED_PLACEMENT: &str =
+    "if(node===cursor||!fresh&&node.contains(focus===undefined?focus=document.activeElement:focus))cursor=node.nextElementSibling;else parent.insertBefore(node,cursor);";
+pub(crate) const FOCUSED_CURSOR: &str = "let cursor=parent.firstElementChild,focus;";
 pub(crate) const PAYLOAD: &str = if AUDIT {
     "e.target./*control*/value"
 } else {
@@ -69,10 +74,6 @@ pub(crate) fn owned(template: &str) -> Cow<'_, str> {
     out.into()
 }
 
-pub(crate) fn routed_payload(index: u32, body: &str) -> String {
-    format!("{{const p{index}={PAYLOAD};{body}}}")
-}
-
 // A plain row needs its input guard and press handler even when no control is managed.
 macro_rules! row_hooks {
     ($($(#[$doc:meta])* $field:ident: $ty:ty = $plain:expr,)+) => {
@@ -100,6 +101,7 @@ row_hooks! {
     retire: String = String::new(),
     retired_events: bool = false,
     root_capture: bool = false,
+    modal_keys: bool = false,
     client_shell: bool = false,
     menu_pointer: bool = false,
     layout_pan: bool = false,
@@ -134,7 +136,7 @@ row_hooks! {
 impl RowHooks {
     pub(crate) fn placement(&self) -> &'static str {
         if self.stable_focus {
-            "if(node===cursor||!fresh&&node.contains(focus===undefined?focus=document.activeElement:focus))cursor=node.nextElementSibling;else parent.insertBefore(node,cursor);"
+            FOCUSED_PLACEMENT
         } else {
             ROW_PLACEMENT
         }

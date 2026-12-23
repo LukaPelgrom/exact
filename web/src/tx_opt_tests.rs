@@ -309,6 +309,41 @@ fn seeded_tx_tx_wake_floor_interactive_vs_content() {
 }
 
 #[test]
+fn a_page_waits_only_for_events_it_can_deliver() {
+    for (part, waits) in [
+        ("input value=name input=edit aria-label=\"Name\"", true),
+        ("image \"/a.png\" alt=\"A\" load=add", false),
+        ("scroll height=40 scroll=moved\n        text \"Row\"", false),
+        (
+            "column keydown=edit tabindex=0\n        text \"Keys\"",
+            false,
+        ),
+        ("row contextmenu=add\n        text \"Menu\"", false),
+        ("input keycapture=edit aria-label=\"Name\"", false),
+        ("input value=name focus=add aria-label=\"Name\"", false),
+    ] {
+        let source = format!(
+            concat!(
+                "component App\n",
+                "  state n = 0\n",
+                "  state name = \"\"\n",
+                "  action add\n    n = n + 1\n",
+                "  action edit(v: string)\n    name = v\n",
+                "  action moved(x: number, y: number)\n    n = y\n",
+                "  view\n",
+                "    column\n",
+                "      button press=add\n        text `${{n}} ${{name}}`\n",
+                "      {}\n",
+            ),
+            part
+        );
+        let compiled = contract::compile(&source).unwrap();
+        let plan = crate::plan::Plan::new(&compiled);
+        assert_eq!(crate::tx_lazy::can_wait_for_input(&plan), waits, "{part}");
+    }
+}
+
+#[test]
 fn defer_nav_and_tx_wake_admit_static_pages_param_routes() {
     let dir = tempfile::tempdir().unwrap();
     let out = dir.path().join("dist");
@@ -412,6 +447,149 @@ component App:
         order_html.contains("urlEncode") && order_html.contains("/locations/downtown"),
         "cold /order must include urlEncode and static pages in regionUrlMap"
     );
+}
+
+/// The router arrives with the first link, in an app with scroll boxes too. The page then only
+/// remembers the entry that the link leaves.
+fn paragraphs(page: &str) -> String {
+    (0..45)
+        .map(|i| format!("        text \"{page} paragraph {i}, long enough for a file.\"\n"))
+        .collect()
+}
+
+#[test]
+fn a_split_page_waits_for_its_first_link_to_load_the_router() {
+    let rows = concat!(
+        "        input type=\"password\" autocomplete=\"new-password\" aria-label=\"Secret\"\n",
+        "        column:\n",
+        "          column:\n",
+        "            scroll height=120 testId=\"public\":\n",
+        "              text \"Public\"\n",
+        "        column:\n",
+        "          column:\n",
+        "            for name in [\"a\", \"b\"] key=name:\n",
+        "              scroll height=200:\n",
+        "                column:\n",
+        "                  for i in range(40) key=i:\n",
+        "                    text `Row ${i}`\n",
+    );
+    let manifest = r#"{"name":"Store","app":{"id":"test.store","name":"Store"}}"#;
+    let publish_text = |example: &str, visit: &str, scroller: &str| {
+        let pages = [
+            "      if page == \"home\":\n",
+            "        link \"About\" href=\"/about\"\n",
+            "        text example\n",
+            scroller,
+            &paragraphs("Home"),
+            "      if page == \"about\":\n",
+            "        link \"Home\" href=\"/\"\n",
+            &paragraphs("About"),
+        ]
+        .concat();
+        let source = [
+            "routes nav:\n  home \"/\"\n  about \"/about\"\n",
+            "component App:\n",
+            &format!("  state example = \"{example}\"\n"),
+            "  derive page = top(nav).name\n",
+            "  action follow(url: string):\n",
+            "    nav = go(nav, url)\n",
+            "  view:\n",
+            "    column navigationKey=`${top(nav).id}` navigate=follow:\n",
+            visit,
+            &if visit.is_empty() {
+                pages
+            } else {
+                pages.lines().map(|line| format!("    {line}\n")).collect()
+            },
+        ]
+        .concat();
+        let (dir, built) = build_app(manifest, &source, false);
+        assert_eq!(built.exit_code, 0, "{:?}", built.findings);
+        let out = dir.path().join("out");
+        let chunks: Vec<_> = std::fs::read_dir(out.join("regions"))
+            .unwrap()
+            .map(|file| std::fs::read_to_string(file.unwrap().path()).unwrap())
+            .collect();
+        let routers = chunks.iter().filter(|js| js.contains("async handleLink("));
+        let [router] = routers.collect::<Vec<_>>()[..] else {
+            panic!("expected one router");
+        };
+        let page = |file: &str| std::fs::read_to_string(out.join(file)).unwrap();
+        let (home, about) = (page("index.html"), page("about/index.html"));
+        (home, about, router.clone(), chunks.concat())
+    };
+    let publish = |visit, scroller| publish_text("if(row.key.includes('['))", visit, scroller);
+    for (scroller, boxes) in [("", false), (rows, true)] {
+        let (page, about, router, chunks) = publish("", scroller);
+        assert!(!page.contains("function routeMove("));
+        // The outer column gets a row. Only its inner column and static box need keys
+        // in the markup. Repeated boxes get distinct keys when their rows are adopted.
+        let keys = page.matches(" data-k=\"n").count();
+        assert_eq!(keys, if boxes { 2 } else { 0 });
+        assert!(!about.contains(" data-k=\"n"));
+        // A string that resembles the row guard must survive activation.
+        assert!(chunks.contains(r#""if(row.key.includes('['))""#));
+        assert!(chunks.contains("fresh=false;node._k=row.key;node.dataset.k=row.key;"));
+        // With a password, the router keeps private rows out of history by rules of its own.
+        assert_eq!(router.contains("entryPaths="), boxes);
+        // Another link can come before the page wakes, so the sleeping page notes the entry too.
+        assert_eq!(page.contains("r._left??from"), boxes);
+        let all = page + &chunks;
+        assert_eq!(all.matches("r._left??from").count() > 1, boxes);
+        // The browser goes to the part that a link names. The commit places the others, and
+        // every page of an app with scroll boxes.
+        assert_eq!(all.contains("focusReset:'manual',scroll:'manual'"), boxes);
+        assert_eq!(all.contains("scroll:u.hash?undefined:'manual'"), !boxes);
+    }
+    // The row keys of a looped visit have its number. Back can give the visit another one.
+    let (.., router, _) = publish(
+        "      for visit in [top(nav)] key=visit.id:\n        column navigationKey=`${visit.id}`:\n",
+        rows,
+    );
+    assert!(router.contains("n.scrollTop,routeOwner(n)]"));
+    assert!(!router.contains("n.scrollTop,null]"));
+    // Text that matches the adoption site leaves the page awake instead of stopping the build.
+    let (page, ..) = publish_text("fresh=false;node._k=row.key;", "", "");
+    assert!(page.contains("\"fresh=false;node._k=row.key;\""));
+}
+
+#[test]
+fn a_split_page_that_keeps_its_panes_keeps_its_router() {
+    let source = [
+        "routes nav:\n  tab home \"/\"\n  tab about \"/about\"\n  notfound render=build\n",
+        "component App:\n  state count = 0\n  action add():\n    count = count + 1\n",
+        "  action follow(url: string):\n",
+        "    nav = go(nav, url)\n",
+        "  view:\n",
+        "    column navigationKey=`${top(nav).id}` navigate=follow:\n",
+        "      button \"Count\" press=add\n      text `${count}`\n",
+        "      for tab in nav.tabs key=tab.name:\n",
+        "        for visit in tab.stack key=visit.id:\n",
+        "          column navigationKey=`${visit.id}`:\n",
+        "            scroll height=200:\n",
+        "              text visit.name\n",
+        "      if top(nav).name == \"home\":\n",
+        "        link \"About\" href=\"/about\"\n",
+        &paragraphs("Home"),
+        "      if top(nav).name == \"about\":\n",
+        &paragraphs("About"),
+    ]
+    .concat();
+    let manifest = r#"{"name":"Panes","app":{"id":"test.panes","name":"Panes"}}"#;
+    let (dir, built) = build_app(manifest, &source, false);
+    assert_eq!(built.exit_code, 0, "{:?}", built.findings);
+    let out = dir.path().join("out");
+    let page = std::fs::read_to_string(out.join("index.html")).unwrap();
+    let regions = std::fs::read_dir(out.join("regions")).unwrap();
+    let files: Vec<_> = regions
+        .map(|file| std::fs::read_to_string(file.unwrap().path()).unwrap())
+        .chain([page])
+        .collect();
+    let holds = |text: &str| files.iter().filter(|js| js.contains(text)).count();
+    assert!(holds("routeScrollAdd(node)") > 0);
+    assert!(holds("row.attrs?.['data-route-frame']") > 0);
+    // A router in a file of its own would come after the boxes that register with it.
+    assert_eq!(holds("async handleLink("), 0);
 }
 
 #[test]
@@ -740,5 +918,53 @@ fn seeded_large_range_shares_the_parent_binding_cache() {
                 "{count} rows, development={development}, live={live}, {step}"
             );
         }
+    }
+}
+
+/// A document that answers several addresses can open with other values than the ones in its
+/// markup. Its first patch compares every value instead of taking the markup as it is.
+#[test]
+fn a_page_that_reads_its_address_compares_its_first_values() {
+    let fill = |page: &str| -> String {
+        (0..45)
+            .map(|i| format!("        text \"{page} paragraph {i}, long enough for a file.\"\n"))
+            .collect()
+    };
+    let source = [
+        "routes nav:\n",
+        "  home \"/\"\n",
+        "  item \"/item/:id\"\n",
+        "  search \"/search\"\n",
+        "  about \"/about\"\n",
+        "component App:\n",
+        "  derive page = top(nav).name\n",
+        "  action follow(url: string):\n",
+        "    nav = go(nav, url)\n",
+        "  view:\n",
+        "    column navigationKey=`${top(nav).id}` navigate=follow:\n",
+        "      if page == \"home\":\n",
+        "        link \"Item 7\" href=\"/item/7\"\n",
+        &fill("Home"),
+        "      if page == \"item\":\n",
+        "        text `Item ${top(nav).params.id}`\n",
+        &fill("Item"),
+        "      if page == \"search\":\n",
+        "        text `Query ${searchParam(top(nav), \"q\")}`\n",
+        &fill("Search"),
+        "      if page == \"about\":\n",
+        "        text `Section ${fragment(top(nav))}`\n",
+        &fill("About"),
+    ]
+    .concat();
+    let manifest = r#"{"name":"Store","app":{"id":"test.store","name":"Store"}}"#;
+    let (dir, built) = build_app(manifest, &source, false);
+    assert_eq!(built.exit_code, 0, "{:?}", built.findings);
+    let takes_markup = |file: &str| {
+        let (_, script) = doc_script(dir.path(), file);
+        script.contains("coldPatch=true") || script.contains("keep:1")
+    };
+    assert!(takes_markup("index.html"));
+    for file in ["routes/1.html", "search/index.html", "about/index.html"] {
+        assert!(!takes_markup(file), "{file}");
     }
 }

@@ -29,7 +29,8 @@ public struct RowRasterBorderSide: Equatable, Sendable {
 
 /// Styled typography attributes captured from `Table::TextStyle` (`LLP 1250.002` D1).
 public struct RowRasterTextStyle: Equatable, Sendable {
-  public let weight, clamp: UInt32
+  public internal(set) var weight: UInt32
+  public let clamp: UInt32
   public let italic, ellipsis, tabularNums, rtl, monospace: Bool
   /// CSS `WhiteSpace` enum ordinal matching `kernel/tables/schema.json`:
   /// `0 = normal`, `1 = pre-wrap`, `2 = nowrap`, `3 = pre-line`, `4 = pre`.
@@ -74,14 +75,6 @@ public struct RowRasterSnapshot: Sendable {
   public let scale: CGFloat
   public let isOpaque: Bool
   public let items: [RowRasterDrawItem]
-
-  public init(
-    key: RowRasterKey, sizePt: CGSize, scale: CGFloat, isOpaque: Bool, items: [RowRasterDrawItem]
-  ) {
-    (self.key, self.sizePt, self.scale, self.isOpaque, self.items) = (
-      key, sizePt, scale, isOpaque, items
-    )
-  }
 }
 
 /// Immutable Core Text attributes shared by a session’s raster workers.
@@ -447,27 +440,25 @@ public enum RowRasterPainter {
     default: ctAlign = .natural
     }
     var baseDir: CTWritingDirection = style.rtl ? .rightToLeft : .natural
-    var (minLH, maxLH): (CGFloat, CGFloat) = (style.lineHeight ?? 0, style.lineHeight ?? 0)
+    var lineHeight = style.lineHeight ?? 0
     return withUnsafePointer(to: &ctAlign) { alignPtr in
       withUnsafePointer(to: &baseDir) { dirPtr in
-        withUnsafePointer(to: &minLH) { minPtr in
-          withUnsafePointer(to: &maxLH) { maxPtr in
-            var settings = [
-              CTParagraphStyleSetting(
-                spec: .alignment, valueSize: MemoryLayout<CTTextAlignment>.size, value: alignPtr),
-              CTParagraphStyleSetting(
-                spec: .baseWritingDirection, valueSize: MemoryLayout<CTWritingDirection>.size,
-                value: dirPtr),
-            ]
-            if style.lineHeight != nil {
-              let sz = MemoryLayout<CGFloat>.size
-              settings.append(
-                CTParagraphStyleSetting(spec: .minimumLineHeight, valueSize: sz, value: minPtr))
-              settings.append(
-                CTParagraphStyleSetting(spec: .maximumLineHeight, valueSize: sz, value: maxPtr))
-            }
-            return CTParagraphStyleCreate(settings, settings.count)
+        withUnsafePointer(to: &lineHeight) { heightPtr in
+          var settings = [
+            CTParagraphStyleSetting(
+              spec: .alignment, valueSize: MemoryLayout<CTTextAlignment>.size, value: alignPtr),
+            CTParagraphStyleSetting(
+              spec: .baseWritingDirection, valueSize: MemoryLayout<CTWritingDirection>.size,
+              value: dirPtr),
+          ]
+          if style.lineHeight != nil {
+            let sz = MemoryLayout<CGFloat>.size
+            settings.append(
+              CTParagraphStyleSetting(spec: .minimumLineHeight, valueSize: sz, value: heightPtr))
+            settings.append(
+              CTParagraphStyleSetting(spec: .maximumLineHeight, valueSize: sz, value: heightPtr))
           }
+          return CTParagraphStyleCreate(settings, settings.count)
         }
       }
     }
@@ -478,80 +469,47 @@ public enum RowRasterPainter {
   /// `0 = normal`, `1 = pre-wrap`, `2 = nowrap`, `3 = pre-line`, `4 = pre`).
   private static func normalizeWhitespace(_ raw: String, whiteSpace: UInt8) -> String {
     guard !raw.isEmpty else { return raw }
-    if whiteSpace == 1 || whiteSpace == 4 {
+    let preserve = whiteSpace == 1 || whiteSpace == 4
+    let keepBreaks = preserve || whiteSpace == 3
+    if preserve {
       guard raw.utf8.contains(0x0D) else { return raw }
-      var out = ""
-      out.reserveCapacity(raw.utf8.count)
-      var prevCR = false
-      for scalar in raw.unicodeScalars {
-        if scalar == "\r" {
-          out.append("\n")
-          prevCR = true
-        } else if scalar == "\n" && prevCR {
-          prevCR = false
-        } else {
-          prevCR = false
-          out.unicodeScalars.append(scalar)
-        }
-      }
-      return out
-    }
-    let isPreLine = whiteSpace == 3
-    var needsCollapse = false
-    var prevSpace = true
-    for b in raw.utf8 {
-      if b == 0x20 || (isPreLine && b == 0x0A) {
-        if prevSpace {
-          needsCollapse = true
+    } else {
+      var prevSpace = true
+      var clean = true
+      for byte in raw.utf8 {
+        let space = byte == 0x20 || (keepBreaks && byte == 0x0A)
+        if space ? prevSpace : (byte == 0x09 || byte == 0x0A || byte == 0x0C || byte == 0x0D) {
+          clean = false
           break
         }
-        prevSpace = true
-      } else if b == 0x09 || b == 0x0A || b == 0x0C || b == 0x0D {
-        needsCollapse = true
-        break
-      } else {
-        prevSpace = false
+        prevSpace = space
       }
+      if clean && !prevSpace { return raw }
     }
-    if !needsCollapse && !prevSpace { return raw }
-    // Normalize CRLF/CR and collapse whitespace using Unicode scalars so Swift does not fuse
-    // "\r\n" into a single grapheme cluster Character.
+
+    // Swift treats CRLF as a single Character. Walk scalars and only emit a
+    // collapsed space once it separates two runs on the same line.
     var out = ""
     out.reserveCapacity(raw.utf8.count)
-    var inSpace = false
-    var prevWasCR = false
+    var pendingSpace = false
+    var afterCR = false
     for scalar in raw.unicodeScalars {
-      if scalar == "\n" && prevWasCR {
-        prevWasCR = false
-        continue
-      }
-      if scalar == "\r" || scalar == "\n" {
-        if isPreLine {
-          if out.unicodeScalars.last == " " { out.unicodeScalars.removeLast() }
-          out.append("\n")
-          inSpace = true
-        } else if !inSpace && !out.isEmpty {
-          out.append(" ")
-          inSpace = true
-        }
-        prevWasCR = scalar == "\r"
-      } else if scalar == " " || scalar == "\t" || scalar == "\u{0C}" {
-        prevWasCR = false
-        if !inSpace && !out.isEmpty {
-          out.append(" ")
-          inSpace = true
-        }
+      let newline = scalar == "\r" || scalar == "\n"
+      if keepBreaks && newline {
+        if scalar != "\n" || !afterCR { out.append("\n") }
+        pendingSpace = false
+      } else if !preserve && (newline || scalar == " " || scalar == "\t" || scalar == "\u{0C}") {
+        pendingSpace = true
       } else {
-        prevWasCR = false
+        if pendingSpace, let last = out.unicodeScalars.last, last != "\n" { out.append(" ") }
         out.unicodeScalars.append(scalar)
-        inSpace = false
+        pendingSpace = false
       }
+      afterCR = scalar == "\r"
     }
-    if out.unicodeScalars.last == " " { out.unicodeScalars.removeLast() }
     return out
   }
 
-  @inline(__always)
   private static func horizontalOffset(
     style: RowRasterTextStyle, rectWidth: CGFloat, lineWidth: Double
   ) -> CGFloat {
@@ -611,72 +569,68 @@ public enum RowRasterPainter {
       !text.utf8.contains(0x0A) && (style.clamp == 1 || isPre || rect.height <= naturalLineH * 1.45)
 
     let extraLeading = style.lineHeight.map { ($0 - ascent - descent) * 0.5 } ?? 0
-    func drawLine(_ line: CTLine, width lineWidth: Double, baselineY: CGFloat) {
-      let dx = horizontalOffset(style: style, rectWidth: rect.width, lineWidth: lineWidth)
+
+    // Single lines and preformatted text need no framesetter (LLP 1250.002 D1).
+    func layoutLine(_ segment: String, ellipsis: Bool, hidesMore: Bool) -> (CTLine, Double)? {
+      func makeLine(_ value: String) -> CTLine? {
+        guard let attr = CFAttributedStringCreate(nil, value as CFString, resolved.attrs)
+        else { return nil }
+        return CTLineCreateWithAttributedString(attr)
+      }
+      guard !segment.isEmpty || hidesMore,
+        var line = makeLine(segment.isEmpty ? "…" : segment)
+      else { return nil }
+      var width = CTLineGetTypographicBounds(line, nil, nil, nil)
+      if ellipsis {
+        let limit = rect.width + 0.5
+        if hidesMore && !segment.isEmpty, let extended = makeLine(segment + "…") {
+          let extendedWidth = CTLineGetTypographicBounds(extended, nil, nil, nil)
+          if extendedWidth <= limit {
+            line = extended
+            width = extendedWidth
+          } else if let shortened = truncate(extended) {
+            line = shortened
+            width = CTLineGetTypographicBounds(line, nil, nil, nil)
+          }
+        } else if width > limit, let shortened = truncate(line) {
+          line = shortened
+          width = CTLineGetTypographicBounds(line, nil, nil, nil)
+        }
+      }
+      return (line, width)
+    }
+
+    func drawLine(_ line: CTLine, width: Double, at y: CGFloat) {
+      let dx = horizontalOffset(style: style, rectWidth: rect.width, lineWidth: width)
       context.textMatrix = CGAffineTransform(
-        a: 1, b: 0, c: 0, d: -1, tx: rect.minX + dx, ty: baselineY)
+        a: 1, b: 0, c: 0, d: -1, tx: rect.minX + dx, ty: y + ascent + extraLeading)
       CTLineDraw(line, context)
     }
 
-    // Fast single-line CTLineDraw path (zero CTFramesetter allocation, LLP 1250.002 D1).
     if isSingleLine {
-      guard
-        let attributed = CFAttributedStringCreate(
-          kCFAllocatorDefault, text as CFString, resolved.attrs)
+      guard let (line, width) = layoutLine(text, ellipsis: style.ellipsis, hidesMore: false)
       else { return }
-      var line = CTLineCreateWithAttributedString(attributed)
-      var lineWidth = CTLineGetTypographicBounds(line, nil, nil, nil)
-      if style.ellipsis && lineWidth > rect.width + 0.5, let truncated = truncate(line) {
-        line = truncated
-        lineWidth = CTLineGetTypographicBounds(line, nil, nil, nil)
-      }
-      let baselineY = rect.minY + ascent + extraLeading
       // Typographic bounds omit glyph overhang and the offset from positive leading.
       context.saveGState()
       context.clip(to: rect)
-      drawLine(line, width: lineWidth, baselineY: baselineY)
+      drawLine(line, width: width, at: rect.minY)
       context.restoreGState()
       return
     }
-
-    // Multi-line `white-space: pre` (no soft wrapping; explicit `\n` breaks only, clipped to `rect`).
+    // Preformatted text breaks only at explicit newlines. Clip overflow without wrapping.
     if isPre {
       let stepH = style.lineHeight ?? naturalLineH
-      let rawLines = text.split(separator: "\n", omittingEmptySubsequences: false)
-      let maxLines = style.clamp > 0 ? min(Int(style.clamp), rawLines.count) : rawLines.count
+      let lines = text.split(separator: "\n", omittingEmptySubsequences: false)
+      let count = style.clamp > 0 ? min(Int(style.clamp), lines.count) : lines.count
       context.saveGState()
       context.clip(to: rect)
-      for i in 0..<maxLines {
-        let segment = String(rawLines[i])
-        let hidesMoreLines =
-          style.ellipsis && style.clamp > 0 && i == maxLines - 1 && rawLines.count > maxLines
-        if segment.isEmpty && !hidesMoreLines { continue }
+      for i in 0..<count {
+        let ellipsis = style.ellipsis && style.clamp > 0 && i == count - 1
         guard
-          let attributed = CFAttributedStringCreate(
-            kCFAllocatorDefault, (segment.isEmpty ? "…" : segment) as CFString, resolved.attrs)
+          let (line, width) = layoutLine(
+            String(lines[i]), ellipsis: ellipsis, hidesMore: ellipsis && lines.count > count)
         else { continue }
-        var line = CTLineCreateWithAttributedString(attributed)
-        var lineWidth = CTLineGetTypographicBounds(line, nil, nil, nil)
-        let truncatesWidth =
-          style.ellipsis && style.clamp > 0 && i == maxLines - 1 && lineWidth > rect.width + 0.5
-        if hidesMoreLines && !segment.isEmpty,
-          let ellipAttr = CFAttributedStringCreate(
-            kCFAllocatorDefault, (segment + "…") as CFString, resolved.attrs)
-        {
-          let ellipLine = CTLineCreateWithAttributedString(ellipAttr)
-          let ellipWidth = CTLineGetTypographicBounds(ellipLine, nil, nil, nil)
-          if ellipWidth <= rect.width + 0.5 {
-            (line, lineWidth) = (ellipLine, ellipWidth)
-          } else if let truncated = truncate(ellipLine) {
-            line = truncated
-            lineWidth = CTLineGetTypographicBounds(line, nil, nil, nil)
-          }
-        } else if truncatesWidth, let truncated = truncate(line) {
-          line = truncated
-          lineWidth = CTLineGetTypographicBounds(line, nil, nil, nil)
-        }
-        drawLine(
-          line, width: lineWidth, baselineY: rect.minY + CGFloat(i) * stepH + ascent + extraLeading)
+        drawLine(line, width: width, at: rect.minY + CGFloat(i) * stepH)
       }
       context.restoreGState()
       return

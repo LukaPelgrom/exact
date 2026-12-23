@@ -731,3 +731,69 @@ fn world_canvas_sites_are_independent_of_accessible_names() {
         assert_eq!(plan.str(plan.surface(surface).name), name);
     }
 }
+
+#[test]
+fn sheet_opener_follows_the_control_through_a_list_window() {
+    use super::*;
+    use crate::failure_tests::{Host, Op};
+
+    let plan = contract::compile(
+        r#"component App:
+  state count = 200
+  action remove:
+    count = 0
+  view:
+    column:
+      button "Remove" press=remove testId="remove"
+      list listStyle="none" virtualized=true estimated-item-height=48 width=320 height=160:
+        for i in range(4) key=i:
+          row height=48:
+            button "Details"
+            button "Details"
+      list listStyle="none" virtualized=true estimated-item-height=48 width=320 height=160 testId="feed":
+        for i in range(count) key=i:
+          row height=48:
+            button "Details"
+            button "Details" testId=`open-${i}`
+"#,
+    ).unwrap();
+    let mut host = Host::new(&plan);
+    host.engine.open("/").unwrap();
+    host.apply(&Op::Present);
+    let button = host.node("open-1");
+    let generation = host.scene.item(button).unwrap().node.generation;
+    let original = Target::new(host.scene.header.revision, button, generation);
+    let anchor = host.engine.list_anchor(original).unwrap();
+    assert_eq!(
+        host.engine.resolve_list_anchor(&anchor),
+        Some((original, None))
+    );
+    host.apply(&Op::Scroll("feed"));
+    host.apply(&Op::Present);
+    let list = host.node("feed");
+    let (owner, top) = host.engine.resolve_list_anchor(&anchor).unwrap();
+    assert_eq!(owner.node, list);
+    assert_eq!(top, Some(48.));
+    host.engine.post(Event::Scroll {
+        node: list,
+        motion: ScrollMotion::Start,
+        position: None,
+    });
+    host.engine.run();
+    host.apply(&Op::Present);
+    let current = host.node("open-1");
+    let remount = Target::new(
+        host.scene.header.revision,
+        current,
+        host.scene.item(current).unwrap().node.generation,
+    );
+    assert_ne!((button, generation), (current, remount.generation));
+    assert_eq!(
+        host.engine.resolve_list_anchor(&anchor),
+        Some((remount, None))
+    );
+    assert!(host.engine.list_anchor(original).is_none());
+    host.apply(&Op::Press("remove"));
+    host.apply(&Op::Present);
+    assert!(host.engine.resolve_list_anchor(&anchor).is_none());
+}

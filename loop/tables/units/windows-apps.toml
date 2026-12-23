@@ -5,5 +5,5 @@ readings_ms = [2359, 2233, 2197, 2172, 2152]
 
 gate = true
 package = "exact-windows"
-paths = ["host/windows", "host/linux/src", "host/linux/Cargo.toml", "host/linux/tests/split.contract", "apps/files", "apps/sheet", "apps/player", "apps/chat", "apps/local-chat", "apps/hello/app.contract", "apps/web-fixture/requests/scalar.contract", "apps/web-fixture/routes/links/app.contract"]
+paths = ["host/windows", "host/linux/src", "host/linux/Cargo.toml", "host/linux/tests/split.contract", "host/linux/tests/support/panes.rs", "apps/files", "apps/sheet", "apps/player", "apps/chat", "apps/local-chat", "apps/hello/app.contract", "apps/web-fixture/requests/scalar.contract", "apps/web-fixture/routes/links/app.contract"]
 reason = "Run the scripted Windows applications against their Contract plans, compiled scripts and desktop adapters."

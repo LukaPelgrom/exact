@@ -1,6 +1,6 @@
 //! Native adoption on pages with interfering control bindings.
 use super::{pick, Hooks};
-use crate::control_emission::optional;
+use crate::control_emission::{optional, when};
 
 // Firefox can restore fields during parsing without an input event. Capture
 // edits before the first field and release the listener at activation.
@@ -14,24 +14,6 @@ pub(super) const RELOAD_EDITS: &str = "<script>{const s=document.currentScript,r
 impl Hooks {
     pub(crate) fn ordinary_inputs_only(&self) -> bool {
         self.ordinary && self.text_reader_only() && self.all_read()
-    }
-
-    pub(super) fn ordinary_paint(&self, values: bool, shown: &str) -> String {
-        let text_only = self.text_reader_only();
-        let bound = pick(self.unbound_text, "n.model!==undefined&&");
-        let write_value = self.write_value();
-        let range = self.range_paint();
-        if text_only && self.text_writer && !self.unbound_text {
-            write_value.to_owned()
-        } else if text_only && self.text_writer {
-            format!("if({bound}(write||n.value!==n.model)){{{write_value}}}")
-        } else if text_only {
-            format!("if({bound}(write||n.value!==n.model))n.value=n.model;")
-        } else if values {
-            format!("if({bound}(write||n.value!==(n._painted??n.model))){{{write_value}{range}{shown}}}")
-        } else {
-            String::new()
-        }
     }
 
     pub(super) fn ordinary_adoption(&self) -> String {
@@ -58,12 +40,9 @@ impl Hooks {
             "else if(n._change){n._edit=(n._edit||0)+1;p.edit=n._edit;controlOffer(n,p);}",
         );
         let bound_val = pick(self.unbound_text, "value!==undefined&&");
-        let reload = pick(self.persisted_text, "const edited=r._draftEdits?.();");
-        let untouched = if self.persisted_text {
-            "edited&&n.hasAttribute('data-exact-persist')?!edited.has(n):cur===cold"
-        } else {
-            "cur===cold"
-        };
+        let persisted = when(self.persisted_text);
+        let reload = persisted("const edited=r._draftEdits?.();");
+        let restored = persisted("edited&&n.hasAttribute('data-exact-persist')?!edited.has(n):");
         let discrete = pick(
             self.checked || self.range || self.calendar || self.select,
             "if(n._control!==2){controlPublish(n,value,shape);continue;}",
@@ -86,11 +65,12 @@ impl Hooks {
                for(const [n,value,shape,p]of reads){{\
                  {discrete}\
                  n.model=value;const cur=p.value,cold=n.defaultValue;\
-                 if({untouched}){{if({bound_val}cur!==value)controlRepair(n,true);continue;}}\
+                 if({restored}cur===cold){{if({bound_val}cur!==value)controlRepair(n,true);continue;}}\
                  {editable_guard}\
                  {unread}\
-                 if(n===active){{n._hold=true;n.addEventListener('keyup',e=>{{if(!e.isComposing)controlRelease(n);}});n.addEventListener('blur',()=>controlRelease(n));if(cur!==value){{{focused}{hold_offer}}}continue;}}\
-                 if(cur===value)continue;\
+                 const seen=cur===value||r._ed?.target===n&&(r._ed.type==='input'||r._ed.type==='change'&&n._change);\
+                 if(n===active){{n._hold=true;n.addEventListener('keyup',e=>{{if(!e.isComposing)controlRelease(n);}});n.addEventListener('blur',()=>controlRelease(n));if(!seen){{{focused}{hold_offer}}}continue;}}\
+                 if(seen)continue;\
                  deliveries.push({queued});\
                }}\
                if(last)deliveries.push(last);\

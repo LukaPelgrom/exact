@@ -1119,7 +1119,7 @@ impl<P: Into<Motion> + 'static> Session<P> {
         if let Some(attempt) = &mut self.attempt {
             attempt.drawn |= !frame.drawings.is_empty();
         }
-        self.nav = Navigation::read(&self.scene, &self.display, None);
+        self.nav = Navigation::read(&self.scene, &self.display, None, Default::default());
         self.ack = Some(frame.acknowledgement);
         self.dirty = true;
         Ok(())
@@ -1154,6 +1154,10 @@ impl<P: Into<Motion> + 'static> Backend for Session<P> {
                 pictures: &self.pictures,
                 size: self.size,
             },
+            sampling: Default::default(),
+            joins_press: false,
+            #[cfg(all(feature = "commands", feature = "origin"))]
+            collection_modal: None,
             nav: &self.nav,
             media: self.media.as_deref(),
             engine: &self.engine,
@@ -1308,6 +1312,14 @@ impl<P: Into<Motion> + 'static> Backend for Session<P> {
         // document grants before the worker collects the frame's controls.
         self.publish()?;
         Ok(None)
+    }
+    #[cfg(feature = "commands")]
+    fn pick_files(&mut self, target: Target, wire: &str) -> Result<bool, String> {
+        let delivered = self.engine.pick_files(target.node, wire)?;
+        if delivered {
+            self.settle()?;
+        }
+        Ok(delivered)
     }
     fn input(&mut self, action: Action) -> Result<(), String> {
         match action {

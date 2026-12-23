@@ -342,12 +342,16 @@ fn read(device: &mut WgpuDevice, mut frame: Frame, n: u32) -> Result<Drawn, Stri
     Ok(Drawn {
         colour: colour
             .unwrap()
-            .chunks_exact(4)
+            .as_chunks::<4>()
+            .0
+            .iter()
             .map(|p| [p[0], p[1], p[2], p[3]])
             .collect(),
         depth: depths
             .unwrap()
-            .chunks_exact(4)
+            .as_chunks::<4>()
+            .0
+            .iter()
             .map(|p| f32::from_le_bytes([p[0], p[1], p[2], p[3]]))
             .collect(),
     })

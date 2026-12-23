@@ -6,6 +6,8 @@ fn rebuild(watch: &mut InputWatch, server: &mut DevServer, manual: bool) -> Vec<
     watch.rebuild(manual, |watch| {
         let out = server.rebuild();
         results.push(out.passed);
+        // As if every input changed after the build began.
+        watch.captured = SystemTime::UNIX_EPOCH;
         watch.observe(SourceTarget::Web, out.source_paths, out.passed);
     });
     results

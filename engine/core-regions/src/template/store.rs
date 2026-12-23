@@ -4,10 +4,12 @@ use alloc::rc::Rc;
 use alloc::{string::String, vec::Vec};
 use exact_core::keyed::tree::{FieldEntry, FieldRun};
 use exact_core_eval::{op, ResourcePart, Scope, Step, Trap};
-use exact_plan::{BindingsId, Code, NodesId, Opcode, Plan, RegionKind, SlotsId, Value};
+use exact_plan::{
+    ArmsId, BindingsId, Code, ComponentUsesId, NodesId, Opcode, Plan, RegionKind, SlotsId, Value,
+};
 
 use super::components::ComponentScope;
-use super::Lower;
+use super::{selectors::Deferred, Group, Lower, Site};
 
 pub(super) const LITERAL_BODY: u32 = u32::MAX;
 
@@ -60,62 +62,129 @@ pub(super) fn check_bindings<E: From<&'static str>>(
     )
 }
 
-/// Validate every distinct bytecode body reachable in the forest, including closed arms,
-/// without retaining any lowered step vectors or maps after lowering completes.
-pub(super) fn validate_bodies(
-    template: &super::Template,
-    p: &Plan,
-    lower: Lower,
-) -> Result<(), String> {
-    let mut checked_strings: Vec<u64> = Vec::new();
-    let mut seen_bodies = exact_plan::code_pool::CodeInterner::new(p);
-    let mut validate = |code: Code| -> Result<(), String> {
-        if code.len == 6 {
-            let bytes = p.code_at(code);
-            if let Some((Opcode::Str, id)) = literal(&bytes) {
-                let index = id as usize;
-                if index < p.strings.len() {
-                    if mark_bit(&mut checked_strings, p.strings.len(), index)
-                        && lower(&bytes)?.len() != 2
-                    {
-                        return Err("regions.arm-bindings".into());
+impl super::Forest {
+    pub(super) fn check_arm(&self, p: &Plan, arm: u32) -> Result<(), Trap> {
+        if !self.checked(arm) {
+            self.validate_bodies(p, Group::Arm(arm)).map_err(|reason| {
+                let trap = match reason.as_str() {
+                    "regions.depth" => {
+                        Trap::Constraint("regions.depth. Reduce nesting to 128 levels.")
                     }
-                    return Ok(());
+                    _ => Trap::ArmBindings(reason),
+                };
+                trap.at(exact_core_eval::ReadSite::Region(
+                    p.arms[arm as usize].region.0,
+                ))
+            })?;
+        }
+        Ok(())
+    }
+
+    /// The selector and key belong to the enclosing group. Stop at each choice
+    /// and slot outlet until the renderer knows which arm or fill to enter.
+    pub(super) fn validate_bodies(&self, p: &Plan, group: Group) -> Result<(), String> {
+        let mut seen = exact_plan::code_pool::CodeInterner::new(p);
+        let lower = self.bodies.borrow().lower;
+        self.check_group(p, group, 0, None, &mut |code, _| {
+            seen.get_or_try_insert(code, |bytes| {
+                let steps = lower(bytes)?;
+                if matches!(literal(bytes), Some((Opcode::Str, _))) && steps.len() != 2 {
+                    return Err("regions.arm-bindings".into());
                 }
+                Ok(())
+            })
+        })
+    }
+
+    // Mount validates the arms it enters. Selection also visits the other
+    // arms and late arguments without marking them as mounted.
+    pub(super) fn check_group(
+        &self,
+        p: &Plan,
+        group: Group,
+        depth: usize,
+        mut all: Option<&mut Deferred>,
+        check: &mut dyn FnMut(Code, Option<ArmsId>) -> Result<(), String>,
+    ) -> Result<(), String> {
+        if depth > 128 {
+            return Err("regions.depth".into());
+        }
+        if let Group::Arm(id) = group {
+            if all.is_none() && self.checked(id) {
+                return Ok(());
+            }
+            for &(_, slot) in self.arm_slots(id) {
+                check(p.slot(slot).init, Some(ArmsId(id)))?;
             }
         }
-        seen_bodies.get_or_try_insert(code, |bytes| lower(bytes).map(drop))
-    };
-    check_bindings(
-        p,
-        &template.tree,
-        &template.scopes,
-        |_| Ok(()),
-        |binding| {
-            // Admission checks the literal shape of rows with no runtime reader.
-            if !template.unread.is_some_and(|unread| unread(binding)) {
-                validate(binding.expr)?;
+        for child in self.tree.children(group) {
+            match child.unpack() {
+                Site::Node(id) => {
+                    let node = p.node(NodesId(id));
+                    for id in node.bindings.iter() {
+                        let binding = p.binding(id);
+                        if all.is_some() || !self.unread.is_some_and(|skip| skip(&binding)) {
+                            check(binding.expr, node.arm)?;
+                        }
+                    }
+                    if let Some(all) = all.as_deref_mut() {
+                        if node.surface.is_some() {
+                            return Err("surface arguments".into());
+                        }
+                        for h in node.handlers.iter() {
+                            for a in p.handler(h).args.iter() {
+                                all.args.push((p.arg(a).expr, node.arm));
+                            }
+                        }
+                    }
+                    self.check_group(p, Group::Node(id), depth + 1, all.as_deref_mut(), check)?;
+                }
+                Site::Branch(id) => {
+                    let r = &p.regions[id as usize];
+                    check(r.subject, r.arm)?;
+                    if r.kind == RegionKind::Each {
+                        check(r.key, Some(ArmsId(r.arms.start)))?;
+                    }
+                    if let Some(all) = all.as_deref_mut() {
+                        for arm in r.arms.iter() {
+                            if self.checked(arm.0) {
+                                all.entered.push(arm.0);
+                            } else {
+                                all.cold.push(arm.0);
+                            }
+                        }
+                    }
+                }
+                Site::Use(id) => {
+                    let call = &p.component_uses[id as usize];
+                    for arg in call.args.iter() {
+                        check(p.arg(arg).expr, call.arm)?;
+                    }
+                    if let Some(all) = all.as_deref_mut() {
+                        if let Some(frame) = p.use_frame(ComponentUsesId(id)) {
+                            for action in frame.action_args.iter() {
+                                for a in p.component_use_action(action).curried.iter() {
+                                    all.args.push((p.arg(a).expr, call.arm));
+                                }
+                            }
+                        }
+                        // Arguments belong to each call. Check the shared body once.
+                        if !all.defs.insert(call.def.0) {
+                            continue;
+                        }
+                    }
+                    let body = Group::Arm(p.component_def(call.def).arm.0);
+                    self.check_group(p, body, depth + 1, all.as_deref_mut(), check)?;
+                }
+                Site::Slot(_) if all.is_some() => return Err("caller slot".into()),
+                Site::Slot(_) => {}
             }
-            Ok::<_, String>(())
-        },
-    )?;
-    for r in &p.regions {
-        validate(r.subject)?;
-        if r.kind == RegionKind::Each {
-            validate(r.key)?;
         }
-    }
-    for s in &p.slots {
-        if s.owner.is_some() {
-            validate(s.init)?;
+        if let (Group::Arm(id), None) = (group, all) {
+            self.arms.mark(id as usize, super::ArmFlags::CHECKED);
         }
+        Ok(())
     }
-    for caller in &p.component_uses {
-        for arg in caller.args.iter() {
-            validate(p.arg(arg).expr)?;
-        }
-    }
-    Ok(())
 }
 
 /// Inspect the literal without allocating a value or a step vector.
@@ -213,15 +282,8 @@ fn direct_op(p: &Plan, bytes: &[u8]) -> Option<ExecBody> {
                 Opcode::LoadDerive if !p.derives.get(id as usize)?.unsettled => Derive(id),
                 Opcode::LoadDerive if p.component_prop(id).is_some() => Prop(id),
                 _ if id as usize >= p.resources.len() => return None,
-                Opcode::LoadResource => Resource(id, ResourcePart::Value),
-                Opcode::PendingResource => Resource(id, ResourcePart::Pending),
-                Opcode::FailedResource => Resource(id, ResourcePart::Failed),
-                Opcode::CurrentResource => Resource(id, ResourcePart::Current),
-                Opcode::HasMoreResource => Resource(id, ResourcePart::HasMore),
-                Opcode::CappedResource => Resource(id, ResourcePart::Capped),
-                Opcode::PendingMoreResource => Resource(id, ResourcePart::PendingMore),
-                Opcode::FailedMoreResource => Resource(id, ResourcePart::FailedMore),
-                _ => return None,
+                Opcode::FailureMoreResource => return None,
+                op => Resource(id, ResourcePart::from_opcode(op)?),
             }
         }
         _ => return None,
@@ -238,6 +300,14 @@ pub(crate) enum ExecBody {
 }
 
 impl ExecBody {
+    #[inline]
+    pub(crate) fn direct_item0(&self) -> Option<Option<u16>> {
+        match self {
+            Self::Direct(DirectOp::Item(0), field) => Some(*field),
+            _ => None,
+        }
+    }
+
     #[inline]
     pub(crate) fn return_pc(&self) -> usize {
         match self {
@@ -392,7 +462,7 @@ impl super::Forest {
             .evaluate(entry, id, key, |fe| evaluate(fe, bodies.entry(fe.body)))
     }
 
-    pub(super) fn region_exec(&self, p: &Plan, region: u32) -> Result<crate::Region, Trap> {
+    pub(crate) fn region_exec(&self, p: &Plan, region: u32) -> Result<crate::Region, Trap> {
         let r = &p.regions[region as usize];
         let mut regions = self.regions.borrow_mut();
         let entry = regions.get_or_try_insert(region, || {

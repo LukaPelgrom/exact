@@ -109,7 +109,7 @@ impl Mirror {
                         }
                         if extended {
                             let which = r.take(1)?[0];
-                            for (bit, size) in [49, 20, 11, 1].into_iter().enumerate() {
+                            for (bit, size) in [49, 7 * 4, 11, 1].into_iter().enumerate() {
                                 if which & (1 << bit) != 0 {
                                     r.take(size)?;
                                 }

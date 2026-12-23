@@ -9,15 +9,15 @@
 //! generated product binds, is refused before the lease.
 pub(crate) use super::start_with_registry as start;
 
-#[cfg(test)]
-use {super::*, exact_origin_start::ProductLinks, exact_partition_writer::ProjectedOrigin};
+#[cfg(all(test, not(feature = "startup-probe")))]
+use super::*;
 
 /// The projected selection's entries, read and checked as the engine and writer read them.
-#[cfg(test)]
+#[cfg(all(test, not(feature = "startup-probe")))]
 pub(crate) const PROJECTED: CollectionLinks = CollectionLinks::FLAT.with_projected_order();
 
 /// [`super::start_with_registry`] for a product whose plan declares a projected order.
-#[cfg(test)]
+#[cfg(all(test, not(feature = "startup-probe")))]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn projected(
     selection: CollectionLinks,
@@ -29,37 +29,27 @@ pub(crate) fn projected(
     silent: Duration,
     wake: Box<dyn Fn() + Send + Sync>,
     registry: impl FnOnce() -> Product,
-    #[cfg(feature = "startup-probe")] probe: std::sync::Arc<probe::Probe>,
 ) -> Result<Starting<OriginEngine>, StartRefused> {
-    #[cfg(feature = "startup-probe")]
-    probe.begin();
     let plan = selection
         .decode(&envelope, Admission::Open)
         .map_err(|error| StartRefused::envelope(&path, error))?;
     let name = plan.declaration().name.clone();
-    let product = registry();
-    let row_pairs = product.links.row_pairs;
-    let selected = select_product(selection.select(plan), &name, &path, product)?;
-    let partition = collection_partition(&selected.plan().plan().app_id, &name);
-    exact_origin_start::start_reading(
-        CollectionPlan::decode,
-        |_| ProductLinks {
-            collection: selection,
-            writer: ProjectedOrigin::LINKS,
-        },
-        &envelope,
+    let mut product = registry();
+    // A mismatched selection takes precedence over missing registry entries.
+    selection.select(plan).map_err(|_| StartRefused {
+        why: Why::product_links(&name),
+        name,
+        path: path.clone(),
+    })?;
+    product.select_projected(selection);
+    start_with_registry(
+        envelope,
         path,
-        move || {
-            let native = NativeDirectory::new(partition, Default::default());
-            #[cfg(feature = "startup-probe")]
-            let native = probe::MeasuredDirectory(native, probe);
-            Directory(native)
-        },
-        descriptor,
+        session,
+        platform,
+        viewport,
         silent,
         wake,
-        move |launched, selection| {
-            open_styled(selection, session, platform, viewport, launched, row_pairs)
-        },
+        || product,
     )
 }

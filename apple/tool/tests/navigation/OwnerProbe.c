@@ -24,21 +24,23 @@ int32_t exact_session_update_owner_with_keyboard(void *s, ExactContentOwnerId id
     g_owner_keyboard = keyboard;
     return exact_session_update_owner(s, id, sample);
 }
-static float g_min_left = -1, g_min_right = -1;
+static float g_min_left = -1, g_min_right = -1, g_first_top = -1;
+float probe_first_top(void) { return g_first_top; }
 float probe_min_left(void) { return g_min_left; }
 float probe_min_right(void) { return g_min_right; }
-int32_t exact_session_update_controller(void *s, ExactContentOwnerId id, const ExactOwnerSample *sample, float left, float right, const float *keyboard) {
-    g_min_left = left;
-    g_min_right = right;
+int32_t exact_session_update_controller(void *s, ExactContentOwnerId id, const ExactOwnerSample *sample, ExactControllerMargins margins, const float *keyboard) {
+    g_min_left = margins.left;
+    g_min_right = margins.right;
+    g_first_top = margins.first_section_top;
     g_owner_keyboard = keyboard ? *keyboard : -1;
     return exact_session_update_owner(s, id, sample);
 }
 static ExactLayoutRegions g_regions;
 ExactLayoutRegions probe_regions(void) { return g_regions; }
-int32_t exact_session_update_controller_regions(void *s, ExactContentOwnerId id, const ExactOwnerSample *sample, float left, float right, const float *keyboard, const ExactLayoutRegions *regions) {
+int32_t exact_session_update_controller_regions(void *s, ExactContentOwnerId id, const ExactOwnerSample *sample, ExactControllerMargins margins, const float *keyboard, const ExactLayoutRegions *regions) {
     if (!regions) return -1;
     g_regions = *regions;
-    return exact_session_update_controller(s, id, sample, left, right, keyboard);
+    return exact_session_update_controller(s, id, sample, margins, keyboard);
 }
 
 static ExactNativeBand g_chain[16];
@@ -46,11 +48,11 @@ static size_t g_count;
 ExactNativeBand probe_band(size_t i) {
     return i < g_count ? g_chain[i] : (ExactNativeBand){0};
 }
-int32_t exact_session_update_controller_chain(void *s, ExactContentOwnerId id, const ExactOwnerSample *sample, float left, float right, const float *keyboard, const ExactLayoutRegions *regions, const ExactNativeBand *chain, size_t count) {
+int32_t exact_session_update_controller_chain(void *s, ExactContentOwnerId id, const ExactOwnerSample *sample, ExactControllerMargins margins, const float *keyboard, const ExactLayoutRegions *regions, const ExactNativeBand *chain, size_t count) {
     if (count > 16 || !chain || !count) return -1;
     g_count = count;
     memcpy(g_chain, chain, count * sizeof(*chain));
-    return exact_session_update_controller_regions(s, id, sample, left, right, keyboard, regions);
+    return exact_session_update_controller_regions(s, id, sample, margins, keyboard, regions);
 }
 
 int32_t exact_session_resize_placed_chain(void *s, const ExactViewportSample *sample, float gap, const ExactNativeBand *chain, size_t count) {
@@ -113,4 +115,12 @@ int32_t exact_session_update_scroll_geometry(void *s, uint64_t rev, ExactContent
     g_scroll_measured = sample != NULL;
     g_scroll = sample ? *sample : (ExactScrollMeasurement){0};
     return 1;
+}
+
+int32_t exact_session_resize_native(void *s, const ExactViewportSample *sample, float gap, const ExactNativeBand *chain, size_t count, const ExactReservedRegions *reserved) {
+    return -1;
+}
+
+int32_t exact_session_update_controller_native(void *s, ExactContentOwnerId id, const ExactOwnerSample *sample, ExactControllerMargins margins, const float *keyboard, const ExactLayoutRegions *regions, const ExactNativeBand *chain, size_t count, const ExactReservedRegions *reserved) {
+    return -1;
 }

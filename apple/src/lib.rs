@@ -361,6 +361,22 @@ impl<E: Engine> SessionState<E> {
     }
 
     #[doc(hidden)]
+    pub fn run_recorded(
+        &mut self,
+        run: impl FnOnce(&mut SessionLoader<E>) -> Verdict,
+    ) -> Result<(Verdict, bool), String> {
+        let settle = self.settler();
+        let loaded = self.engine()?;
+        let before = loaded.engine.next_turn_index();
+        let verdict = run(loaded);
+        let recorded = loaded.engine.next_turn_index() != before;
+        if recorded {
+            settle(loaded);
+        }
+        Ok((verdict, recorded))
+    }
+
+    #[doc(hidden)]
     pub fn settler(&self) -> impl FnOnce(&mut SessionLoader<E>) + use<E> {
         let (turns, hook) = (self.turns, self.settle);
         move |loaded| turns.settle(loaded, hook)
@@ -977,8 +993,8 @@ mod mac_markdown;
 mod native;
 mod viewport;
 pub use exact_engine_api::{
-    ContentOwnerId, LayoutRegions, NavigationClearance, OwnerSample, ScrollClearance,
-    ScrollMeasurement, ScrollTerms, ViewportSample,
+    ContentOwnerId, ControllerMargins, LayoutRegions, NavigationClearance, OwnerSample,
+    ScrollClearance, ScrollMeasurement, ScrollTerms, ViewportSample,
 };
 pub use viewport::*;
 
@@ -1025,6 +1041,7 @@ pub fn bundled_plan(bytes: &[u8]) -> Option<&'static [u8]> {
 
 #[doc(hidden)]
 pub type CoreEngine = core_product::Interim;
+pub const ROUTES_LINKED: bool = cfg!(exact_apple_canvas) || core_product::ROUTES_LINKED;
 #[cfg(exact_host_appkit)]
 pub use core_product::PAGE_LINKED;
 
@@ -1070,7 +1087,7 @@ pub unsafe extern "C" fn exact_mac_window_page(
 pub use exact_core_engine::RowPairConfig;
 #[cfg(not(exact_core_no_std))]
 #[doc(hidden)]
-pub use exact_core_engine::{ImageNodeRow, VectorNodeRow};
+pub use exact_core_engine::{ImageNodeRow, ListAnchor, VectorNodeRow};
 
 /// Default Apple list row-pair matcher callback (`LLP 1251.000`).
 #[cfg(not(target_os = "android"))]
@@ -1186,6 +1203,8 @@ pub mod ibex_carrier;
 pub mod mac_calls;
 #[cfg(all(feature = "tier2-text", exact_core_product, exact_tier2_text))]
 pub mod tier2_text;
+#[cfg(all(feature = "ibex-carrier", any(exact_app_http, test)))]
+mod url_session;
 
 macro_rules! selected_session {
     ($engine:ty) => {

@@ -19,7 +19,7 @@ The source snapshot for this inventory is exact2
 `3ff4608c9ec9538a639d0df5b39ff49fbf5367ad`. Native hosts switched to content
 roots in `1131a8318a`. The safe-area smoke suite arrived in `89fa14b886`.
 The design reference is LLP 1123 at `c7d8e9962a28d2ca92757d7063f445793e6cd57b`
-in its design repository. The local LLP 1123 is a stub. The
+in its design repository. The local [LLP 1123](../llp/1123-content-owners-and-local-safe-areas.rfc.md) maps cases to checks. The
 [commit index](closed/20261212-duo-commit-index.md) lists the focused checks
 and the remaining work. Full screen comparisons are pending.
 
@@ -30,6 +30,399 @@ only `/safe-areas/scroll-policies` is in its route table. On the closed
 iOS 27.1 Duo simulator, opening `/safe-areas/status-bar` keeps that URL
 but shows “Page not found”. The two Contract driver checks pass with
 those routes missing. The adapted C3 test below uses a separate app.
+
+On 2026-12-23, Duo Lab declares 39 of the 40 screen URLs.
+`native-views` still needs a route in the shipping app. A route
+counts here even when some cases still need comparison.
+
+## Bars (C37)
+
+Open Bars in Combos. Expand the filter, hide the second bottom bar
+and move the rail to the trailing edge. The remaining toolbar stays
+against the guide. Switch to Opaque, then Translucent. The filter
+keeps its space in both modes. Only the translucent one asks UIKit
+for a scroll edge effect. Restore the rail and the second bar, then
+collapse the filter. Scroll and expand it again.
+
+The screen uses flow for the stacked bars and rail. The filter
+reads its height from the local top reservation. The wrapper reaches
+into that band, leaving the list to consume it. Putting the ignore
+on the list instead gives it zero clearance. The iOS hatch keeps
+the transparent filter mounted and associates it with the page’s
+named scroll view. The screen does not parse `-exact-safe-area-bar`
+or infer the arrangement from tree order.
+
+`duo_bars_follow_the_controller_and_list` compares the visible port,
+first and last rows, indicator clearance and control frames with
+UIKit. It also checks the native interaction, list identity and
+reading position. The leading rail is 12 points wide. The trailing
+rail is 36. The centered bar leaves 8 points above it.
+
+## Reach (C39)
+
+In Combos, open Reach. The colors below the buttons belong to
+noninteractive backgrounds. Teal and indigo use
+`-exact-safe-area-ignore="container bottom"`. Orange uses the
+ordinary bounds. The example selects these behaviors explicitly.
+It does not implement automatic background selection or the old
+`-exact-safe-area-reach` property.
+
+On the iOS 27.2 simulators the three buttons end at 644 points on
+the folded Duo, 635 on the open Duo and 584 on the SE. Each button
+is 56 points high and reads zero bottom overlap. Teal and indigo
+paint another 34 points on both Duo configurations and 83 on the SE.
+Open gap lifts the row by 16 points and both fills stop at the row.
+Stop paint removes the extra color without moving the buttons.
+
+`duo_reach_keeps_paint_out_of_hit_targets_and_geometry` checks the
+caption pixels, the fills and the hit targets. XCTest reads each
+button’s frame. The native scroll view starts under the header.
+Its accessible viewport starts below the header and ends above
+the buttons.
+
+## Feedback (C44)
+
+In Combos, open Feedback. Press Wrap, then Reset. The orange strip
+reads the top band on the first line. When 64% of the line is taken,
+even its minimum width of 40% no longer fits. On the second line
+it reads zero. The panel pads itself by its own top inset. Its inner
+text stays in place.
+
+The Apple input test changes the occupied width from zero to 50%.
+The strip fits only when it reads zero. That moves it back under the
+bar, so the next pass makes it wrap again. The diagnostic identifies
+the test name and the top change from 0 to 62 points. The unrelated
+right overlap changes by 17 points. Neither that edge nor the panel
+belongs in the report. Two repeated attempts publish no revision.
+After clearing the top band, the same action succeeds.
+
+The app shows the stable positions. The test exercises the refusal.
+The diagnostic reports the final changing readers. A live list in the
+app and a complete dependency graph remain outside this comparison.
+
+## Captures (C41)
+
+In Combos, open Captures and choose Read in sheet. The first teal bar
+keeps the strip’s reading. The second follows the page’s navigation
+controller. The last follows the sheet. A measured zero hides the bar
+and leaves its label visible.
+
+The iPhone simulator restored the navigation inset from 85 to 62
+points while the sheet still displayed 85. On the folded Duo, the
+navigation inset went from 0 to 23 and back while the strip stayed
+at 82 and the sheet at 17. With the stack callback, the sheet tracks
+both changes. Close and reopen it to check the restored readings.
+
+The screen passes live values as typed props. Arbitrary CSS custom
+properties and their cycle fallback remain outside this comparison.
+
+## Extended layout (C38)
+
+In Combos, open Extended layout. Switch between All, None and Top.
+Toggle Under opaque bars. The bars here are translucent, so the toggle
+changes the preference without moving the text. A visibly opaque bar
+still needs a separate comparison.
+
+On the folded Duo simulator, the page occupied 0–678, 82–595 and
+0–595 points in the window. The first line stayed at 98. On the open
+Duo the page occupied 0–669, 82–586 and 0–586. The line stayed at 98.
+On the SE the line stayed at 90 as the page changed between 0–667,
+74–584 and 0–584. The iPhone test checks page and scroll identity,
+the guide, the reported bounds and a second settled sample. Ignoring
+the settings leaves the page under both bars when None is selected.
+
+## Image extension (C39)
+
+In Combos, open Extend. The sharp photos start at the top safe edge
+and end at the bottom safe edge. The upper photo stays 160 points tall
+and the lower one stays 120 points tall. Only the reflected paint
+reaches the bars. Open Edge Art and return. Check both edges again.
+
+`duo_extension_keeps_the_photo_inside_the_safe_guide` checks the
+two frames against UIKit, the single bitmap at each edge and the
+upper photo’s accessibility frame. One point beyond either image is
+outside the target. The lower example uses a photo. Extension of
+a gradient containing a scrolling list remains open.
+
+## Native popover on 2026-12-22 (C24b)
+
+Open Popover in Combos. Open below, close the panel and open above.
+The popover must follow the current button and keep its content clear
+of the arrow. Compare the panel with the popover controller and compare
+the presenter reading with the controller UIKit chose to present it.
+The panel releases both readings when dismissed.
+
+On the iOS 27.2 Duo simulator the panel measures 320 × 288 both folded
+and flat. Its four insets are zero. The presenter has 84 points at the
+right and 34 at the bottom. On the SE the presenter has 20 points at
+the top. The panel stays a popover on both devices.
+
+Choose Open adaptive panel. The medium sheet on the folded Duo has a
+450 × 390 allocation and a 374 × 356 safe rectangle. The right inset
+is 76 and the bottom inset is 34. On opening flat it becomes a
+320 × 457 popover with zero insets. At 130° the popover is 320 × 480.
+Folding back restores the sheet. The same controller and opener survive
+throughout. The SE sheet measures 375 × 362.5 and has no bottom inset.
+Check the mounted guide at each step since the system can change these
+sizes. Close the sheet and open the fixed panel again.
+
+## Document dialog and banner (C24b)
+
+In Combos, choose Top layer. Open the centered dialog. Its vertical
+insets should both be zero. Close it and show the banner. Compare its
+top edge with the session, including on a phone with a status bar.
+Hide the banner, open it again and tap its opener a second time.
+The modal blocks that button while the banner leaves it usable.
+`duo_document_dialog_and_banner_follow_the_session` checks these
+positions and taps against the mounted views.
+
+The iOS 27.2 SE simulator reports a 20-point top inset on the banner.
+The folded Duo reports 84 points on its right. Both report zero on
+the bottom of the banner and on every edge of the centered dialog.
+
+## Geometry on 2026-12-22 (C35)
+
+Open Geometry in Combinations. The teal box takes half the page width
+and a tenth of its height. At a fixed window size, set the page width
+to 584 and change the right inset from 84 to 85. The box shrinks from
+250 to 249.5. The labels switch from a row to a column without a remount.
+Check `duo_geometry_reads_the_content_root_and_stops_self_measurement`.
+
+On the iOS 27.2 Duo simulator, open the same page from folded to flat
+and return. The content width goes from 382 to 867 points and back.
+At 130 degrees the division is active. Flat, its record remains with
+`active` false. Compare the rendered box with the controller's safe
+rectangle within half a point. On the SE, collapse the title and tap
+Measure positions again. The box can be above the visible area while
+the controller reading stays positive. The tap samples the viewport
+and the label inside the box. It does not subscribe to every scroll.
+
+On the 17 Pro simulator the page initially fits. Selecting the scroll
+view can collapse the large title and put the box under the bar before
+the first scroll. Check the initial 16-point gap against UIKit and the
+separate controller-selected position in
+`chrome_nominates_lone_native_root_scroll_and_refuses_drop_seed`.
+
+“Start growing” adds one point to the last reading. The first batch
+stops at a reading of 8 and a width of 9. Continue reaches 16 and 17.
+Check the stable revision and zero clock wakes in
+`duo_geometry_uses_the_mounted_page_and_settles`. This exercises the
+committed geometry feedback limit. For local insets that fail to
+settle within a single turn, see Feedback (C44).
+
+## Ancestors on 2026-12-22 (C41)
+
+In Combinations, open Ancestors and tap Show sheet. Read the page and
+sheet through separate `exactNativeChain` resources. Each row gives
+four raw edges in clockwise order from the top. A bar takes the top
+value as its width. Only a missing measurement uses one point.
+
+| iOS 27.2 simulator | Numbered page controllers | Page top | Sheet top | Presenter top | Sheet right | Presenter right |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Closed Duo | 5 | 82 | 74 | 0 | 76 | 84 |
+| Open Duo | 5 | 82 | 74 | 0 | 0 | 84 |
+| SE | 6 | 126 | 70 | 20 | 0 | 0 |
+
+The sheet has two numbered controllers. Its presenter is a relation
+outside that chain. A live fold changes the sheet’s right inset from
+76 to 0 and back to 76 while its presenter keeps 84. The page has no
+presenter. Its bar for the presenter is one point wide even when the
+sheet’s presenter reads zero. Neither a split nor a column appears.
+
+Add 17 points above and 34 below on the presented navigation controller.
+On the closed Duo its bottom changes from 34 to 68 and back. On the SE
+it changes from 0 to 34 and back. The presenter’s edges stay fixed.
+Compare the mounted bar widths and all four edges with UIKit in
+`check_ancestors`. The app uses bound lengths from the native chain.
+This case does not implement arbitrary custom property capture.
+
+## View margins on 2026-12-22 (C34)
+
+Open Margins in Combinations. The first view touches the top of the
+page. The next view preserves its parent’s margins. The third view
+asks for 30 points on the leading edge and 5 on the trailing edge.
+Compare its text with the readable region, and read the guide separately.
+
+| iOS 27.2 simulator | Plain left | Left with corners | Inherited left | Readable left and right | Guide left and right |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Closed Duo | 0 | 2.3 | 20 | 59.5, 89 | 30, 89 |
+| Open Duo | 0 | 15 | 20 | 59.5, 89 | 30, 89 |
+| SE | 8 | 8 | 16 | 30, 17.5 | 30, 5 |
+
+The Duo’s right safe area is 84 points. The SE shows no extra corner
+inset. The reference case assumes at least one corner adds clearance.
+Require agreement with the mounted view on both axes, including an
+unchanged edge. A missing observation cannot satisfy either comparison.
+
+Tap Swap margins twice. On the Duo, the right side of the readable
+region moves from 89 to 114 and back. Its left side stays at 59.5.
+On the SE its sides exchange 30 and 17.5 points. During a live fold,
+the corner adjustment on the left changes from 2.3 to 15 and back
+while the chosen directional margins persist. After each swap at a
+fixed width, four seconds pass without a change in view measurements,
+layout revision or clock wake count.
+
+## Fitted panes on 2026-12-22 (C24c)
+
+The default split on a closed Duo gave the lower pane 339 points for
+200 points of content. Fitted panes requests UIKit’s intrinsic height
+for the secondary pane. Its scroll content has a 265-point maximum.
+The safe area sits outside that maximum.
+
+| iOS 27.2 simulator | Content heights | Lower pane heights | Bottom inset, upper and lower |
+| --- | --- | --- | --- |
+| Closed Duo | 200 → 250 → 200 | 234 → 284 → 234 | 0, 34 |
+| SE | 200 → 250 → 200 | 200 → 250 → 200 | 0, 0 |
+
+The mounted controller frames met at 444 → 394 → 444 on the Duo.
+Both labels ended at 366, leaving 16 points before the side strip.
+Two live open and close cycles kept the 250-point selection. On the
+inner display UIKit showed just the upper pane. The page checks the
+allocation only while the controller frames form a vertical split.
+
+The native walk reads each scroll view’s content size and its parent’s
+frame and safe area. The engine test also holds the old allocation
+while the child changes size, then replays the final owner sample
+and requires an idle result. These checks cover the observed sizes
+and repeated reports. The original unsettled-box counter remains open.
+
+## Controller regions on 2026-12-22 (C14a, C15)
+
+On the iOS 27.2 Duo simulator, Camera showed a 40-point division,
+an inactive 58 × 37 occlusion and an active 84 × 124 occlusion on the
+open display. The SE also reported an active occlusion. UIKit gives
+the kind, frame, margins and activity. A camera activation on hardware
+still needs observation.
+
+Segments measures two widths derived from the controller’s regions
+and compares them with the document edges in local coordinates.
+At 951 × 669 the readings changed from 7 and 7 to 455.5 and 495.5
+when the hinge moved from 180 to 100 degrees. At 669 × 951 the split
+ran across the screen and both values held. Unfolding restored both
+fallbacks. All four content edges matched the guide in each posture.
+
+The engine check moves the owner 20 points, confines it to one side,
+and supplies stale local activity while the document is folded. Only
+the stale sample fails the comparison. These screens use the typed
+region list in LLP 1263.000 D5. The original segment variable syntax
+remains untested here.
+
+## Side clearance on 2026-12-22 (C13, C14, C33)
+
+On the closed Duo the carousel’s layout checks passed while its native
+frame stopped at 382 points. The page was 466 points wide. A standalone
+rail now uses the local page’s safe area when it spans the safe width.
+The list already reached both edges. Its rows use the narrower document
+width and need no extra inset.
+
+| iOS 27.2 simulator | Native list and rail widths | Accessible width | Rail left and right insets | Last card’s right edge |
+| --- | ---: | ---: | ---: | ---: |
+| Closed Duo | 466 | 382 | 0, 84 | 382 |
+| Open Duo | 951 | 867 | 0, 84 | 867 |
+| SE | 375 | 375 | 0, 0 | 375 |
+
+The carousel row needs its intrinsic width. With a viewport-wide row,
+XCTest could see the last label after a swipe but could not hit it.
+Check the rail’s native frame, the accessible area and both end cards
+independently of the six layout verdicts on each page.
+
+On a live fold, the page could shrink before the rail. Restoring the
+intermediate end moved the offset to 1677. The second report treated
+that move as a swipe and left the last card 401 points beyond the safe
+edge. Track the restored offset through that report. From Card 12,
+open and close the Duo repeatedly. At rest the label should stay
+hittable and end 12 points inside the accessible width in both poses.
+
+## Vertical bar on 2026-12-22 (C12a)
+
+At `/safe-areas/vertical-bar` the Duo page initially reported disabled
+while UIKit still held an 84-point trailing inset. Updating the page
+alone left that space intact. Forwarding through the window and tab
+slot lets UIKit change the bar layout.
+
+| iOS 27.2 simulator | Automatic content width | Disabled width | Restored width |
+| --- | ---: | ---: | ---: |
+| Duo closed | 382 | 466 | 382 |
+| Duo open | 867 | 951 | 867 |
+| SE | 375 | 375 | 375 |
+
+On Duo, disabling clears the trailing inset and changes the bottom
+from 34 to 83 points. The named scroller and its first row follow
+the guide in both layouts. Back from disabled restores the trailing
+bar on Combinations. A standalone navigation item on the SE reads
+automatic after all three compression requests. On Duo it preserves
+all three. Check the native readback separately from the request.
+
+## Bottom toolbar on 2026-12-22 (C11b)
+
+At `/safe-areas/nav-toolbar`, the last row ends 16 points above the
+controller’s bottom guide. The offset is the document’s padding.
+The last row observes zero bottom inset. The controller and adjusted
+scroll insets agree before and after scrolling.
+
+| Simulator | Bottom inset | Guide bottom | Last row bottom |
+| --- | ---: | ---: | ---: |
+| iOS 26.5 phone | 86 | 788 | 772 |
+| iOS 27.2 SE | 86 | 581 | 565 |
+| iOS 27.2 Duo closed | 58 | 620 | 604 |
+| iOS 27.2 Duo open | 58 | 611 | 595 |
+
+On the three iOS 27.2 runs, tapping Press, cancelling an edge swipe and
+tapping again gives counts 1 and 2. The button keeps its frame. Back
+removes the button and returns to Combinations. A collapsed split and
+a change of posture during the gesture still need comparison.
+
+## Navigation bars on 2026-12-22 (C7–C10, C12)
+
+On the iOS 27.2 Duo simulator the vertical bar took 84 points on the
+right. Before the route named a literal scroll target, a 466-point page
+gave the introductory text 434 points. After the change its width was
+350 points inside a 382-point guide. Open, the text took 835 points
+inside a 867-point guide. Each side kept its 16 points of padding.
+
+Launching directly into Header search left the search controller attached
+and its editor outside the window. The mounted editor now ends at 126
+points against a guide starting at 136 on closed Duo. On the SE the
+corresponding edges are 170 and 180. On open Duo the editor sits in the
+bar. Check typing and returning from the pushed inline page separately.
+
+When the scroll view reattached, replacing the edge readings with a
+single line moved Row 6 by 40 points before it returned. Keep all four
+columns in place while the host supplies the current measurement.
+On closed Duo, drag Back from the leading edge about a quarter of the
+window width and hold. The moving inline page exposed the large title
+behind it. On cancellation the intro returned to (16, 98, 350, 41).
+Completing Back restored Row 6 at the same 186⅓-point origin as before
+the push. If an upward swipe hides Next, drag down a short distance
+to reveal the bar. Activating search and entering text moved the first
+row from 152 to 94 points. The field ended at 68 points.
+
+## Fitted sheet on 2026-12-22 (C24)
+
+Open Fitted sheet in Combinations. With the keyboard hidden, the release
+simulator build gave these controller heights in points. The same sheet
+stayed mounted through both edits. Done restored the opening control.
+
+| Simulator | Two rows | Four rows | Two again | Right inset | Bottom inset |
+|---|---:|---:|---:|---:|---:|
+| iPhone 17 Pro, iOS 26.5 | 509 | 565 | 509 | 0 | 34 |
+| iPhone SE, iOS 27.2 | 455 | 512 | 455 | 0 | 0 |
+| Duo open, iOS 27.2 | 488 | 545 | 488 | 0 | 34 |
+| Duo closed, iOS 27.2 | 489 | 546 | 489 | 76 | 34 |
+
+On the SE the sheet occupied 435.6 points in the window at a local height
+of 455. Use local bounds for the allocation. On the 17 Pro the bottom
+inset changed from 24 to 34 during presentation. Sample after presentation,
+then check for movement on subsequent frames.
+
+On the SE and closed Duo, add rows up to ten. Scroll to the last row,
+remove rows back to two and tap Done. The row list scrolls after reaching
+24 percent of the viewport height. The bottom checks remain visible.
+
+The original settlement check reads `exactSafeAreaUnsettled`. Duo Lab
+checks whether the next detent calculation gives the same height.
+The native test also requires one stable pair of guide and content frames
+after each edit. These checks leave the global pending count unverified.
 
 ## Measurements on 2026-12-12
 
@@ -134,10 +527,10 @@ native screen parity.
 | Ignore | Full box reads the strip. Side and bottom probes read 84 and 34 respectively. The aligned 44-point child ends at 874. | The same Duo row test checks the full allocation, local readings and aligned child as the strip appears and disappears. The route narrows to 318 while the side row spans 402. |
 | Safe-area padding | Minimum 16 leaves 84 on the strip side. Parent and cleared child read zero. A child that reaches back sees 20. | Core checks reentry and a narrower strip in `owners::nested_padding_only_charges_the_strip_a_child_reenters`. |
 | Additional inset | Removing the addition leaves both boxes at 874 and both readings at 34. | Pending the removal and both readings. |
-| Attribute lowering | Keep keyboard-bottom/top alignment distinct from both regions/center. Expand the addition to 0 above and 20 below and padding to auto above and 0 left. | Pending the alignment and shorthand comparisons. |
+| Attribute lowering | Keep keyboard-bottom/top alignment distinct from both regions/center. Expand the addition to 0 above and 20 below and padding to auto above and 0 left. | The padding shorthand is covered by `box_padding_uses_the_session_default_only_on_auto_edges`. Compare alignment and addition separately. |
 | Keyboard variables | Lower docked, undocked and fallback forms. Refuse an unknown nested variable. | Core checks fallback substitution in `owners::keyboard_remains_live_after_environment_fallback_substitution`. The undocked and invalid forms remain pending. |
 | Outside overlay | Reads 62 above, then 62 on each side after rotation, with no bottom overlap. | Core compares the bar and page in `local_regions::outside_overlay_reads_only_the_session_edges_it_overlaps`. The bar follows the top and side insets through rotation and a strip change. Only the page reads the bottom inset. |
-| Owner segments, partial | Endpoints 7/7 → 455.5/495.5 → 7/7 at fixed size. Document folds work. Local owner segments remain open. | Document segments run in `duo_fold_tab_keeps_the_selected_detail_through_close_and_reopen`. The two local fallback probes remain pending. |
+| Owner segments | Endpoints 7/7 → 455.5/495.5 → 7/7 at fixed size. | `duo_uses_the_routes_own_regions_through_fixed_size_folds` checks the page probes in both orientations. `regions_follow_the_controller` compares the region list with UIKit. |
 | Moving edge | Both start at 168. Collapsing the title moves the live edge to 116 and keeps the held one at 168. | Pending the held edge comparison during collapse. |
 
 The app inputs are retained separately from the shipping lab. The
@@ -170,8 +563,41 @@ points at the first bend and to 374 when closed. The presenter's safe
 width was 867 when wide and 382 when closed. In portrait the two safe
 widths were 653 and 669. Every sampled edge differed by less than 0.01
 point. These comparisons use settled positions between posture changes.
-They cover the adapted route, leaving the full lab's native chain readouts
-and physical device checks open.
+These sheet samples cover the adapted route.
+
+The shipping lab also exercises C3. Open Combinations → Status bar or
+launch `/safe-areas/status-bar` directly. On a phone, use More to reach
+Combinations. Check the first frame before tapping. More owns Back at the
+root and the stack owns it on the detail. Counting both bars on launch
+left 54 extra points until the first status bar change. Go back to Combinations, scroll
+the button above the tab bar, push the detail and repeat the check.
+
+On iOS 27.2 simulators, the SE scroll view’s top moved 74 → 64 → 74
+points as the bar hid and returned. Its bottom inset stayed at 83. The
+Duo reported 82, 84, 34 and 0 points clockwise from the top when closed,
+open and bent to 130°. The scroll width was 382 points on the cover and
+867 on the inner display. All four local comparisons held in each state.
+The 17 Pro simulator on iOS 26.5 also checked the scroll edges against
+UIKit at each sampled commit during both changes. Run
+`cargo test -p exact-apple-tool --test navigation_phase system_bars_follow -- --ignored`.
+Physical device checks remain open.
+
+## Controller insets on 2026-12-22 (C11, C41)
+
+Open Combinations → Controller insets. The page reads each controller by
+kind and displays its position and raw insets. In the three-entry fixture,
+navigation and tab are entries 2 and 3. The app also has a tab slot. On
+the iOS 27.2 SE simulator, More adds a second navigation controller.
+The nearest navigation controller was entry 2 and the tab controller was
+entry 5. Both top insets went from 20 points to zero and back. Their
+bottom insets stayed at 83 and zero respectively.
+
+On the Duo simulator the tab controller was entry 4. With the status bar
+hidden, its right inset changed from zero on the inner display to 84 on
+the cover and back to zero at 130 and 180 degrees. The navigation
+controller kept 84 points throughout. Check both controllers separately
+while folding. All four content edges and both pairs of layout probes
+held across the change. A device run remains open.
 
 ## Scroll Policies on 2026-12-18 (C40)
 
@@ -194,6 +620,190 @@ pair. On the iPhone 17 Pro, forcing automatic indicators in the app
 left the verdict at “as expected”. The native comparison rejected the
 first toggle. The open display, folds and paired reference runs remain
 pending.
+
+## Indicator movement during a fold on 2026-12-22 (C40)
+
+In `s1_fold_host`, place a 951-point page in a 466-point window with a
+172-point right safe area on the page alone. Before the correction both
+indicator tracks took 172 points. The controlled sample now gives both
+tracks zero on the right and 140 at the top. Content keeps all 172 on
+the right. A 12-point window band with 5 already cleared by UIKit leaves
+7. The test also checks the left side, independent margins, fixed tracks,
+smaller and larger reservations, repeated writes and the settled width.
+The `stale_indicator_band` mutation restores the failure.
+
+On the iOS 27.2 Duo simulator, launch Scroll Policies on the inner
+display. Select Never, add 20 points per edge and fix the indicators.
+Close the device, bend it to 130 degrees and open it flat. The adjusted
+top and bottom stayed at 102 and 54. Returning to automatic adjustment
+and removing the margin restored 82 and 34. These samples check the
+settled content. The controlled test exercises the intermediate width
+and checks both native indicator properties.
+
+## Edge Art and Ignore Edges on 2026-12-22 (C30 and C31)
+
+In Duo Lab, open Combinations and choose Edge Art or Ignore Edges.
+These two pages use automatic window fit. Their children can take one
+edge without releasing it for the rest of the page. Going back restores
+the prior fit. Check the original scroll frame, adjusted insets and
+offset in `duo_art_and_edge_choices_follow_the_page`.
+
+| iOS 27.2 simulator | Picture width × height | Body width | Top label y | Footer height | Aligned height |
+|---|---|---|---|---|---|
+| Duo cover | 466 × 282 | 382 | 90 | 58 | 44 |
+| Duo inner | 951 × 282 | 867 | 90 | 58 | 44 |
+| SE | 375 × 326 | 375 | 134 | 107 | 44 |
+
+The photo starts at the window origin. Only the area behind the title
+gets a translucent background. The body starts 200 points below the
+top guide. The 24-point footer extends through the bottom inset. On
+Ignore Edges the top label starts 8 points below the guide and the side
+label stays 16 points inside both safe edges. The bottom fill grows.
+The aligned block moves to the window edge without growing. Repeat
+with each page visible while opening and closing the Duo.
+
+## Padding on 2026-12-22 (C32 and part of C36)
+
+Open Padding in Combinations. The top row keeps at least 16 points
+on each side. The right gap was 84 on the Duo cover and inner display,
+and 16 on the SE. Remove the padding and add it back. The label box
+moves from (20, 20) to (0, 0) and back. The teal strip reaches the
+sides and bottom of the outer box in each state. Its height goes from
+44 to 24 and back to 44. The outer box and label box both report zero.
+Only the strip reads 20 on the sides and bottom when padding is active.
+
+On the SE, check the first box before touching the screen. The
+scroll view shrinks from 610 to 401 points as the bars appear.
+The 470.5-point document should still start at the top. The first
+box begins 16 points below the clip on opening and after both taps.
+
+Compare the layout against `duo_padding_is_local_and_reversible`.
+The scroll view consumes the controller band. Nested boxes can still
+reserve their own edges. The second box uses `auto 0`. Its label
+moves down 16 points with both horizontal edges unchanged. The iOS
+test compares all four gaps with a view using `safeAreaPadding(.vertical)`.
+The same modifier on macOS 27 gave 16 points above and below at
+both Large and Accessibility 3.
+
+## Signed native insets on 2026-12-22 (part of C36)
+
+In a child controller, set the additional top inset to 0, 20, 20,
+−20, −200 and 0 points. Read the view, its safe rectangle and the
+automatic scroll inset after each change. On iOS 27.2 all three read
+68, 88, 88, 48, 0 and 68 on the Duo simulator and 81, 101, 101, 61,
+0 and 81 on the SE simulator. On macOS the view and its safe rectangle
+read 39, 59, 59, 19, −161 and 39. The scroll view reached zero at −200.
+
+Keep signed AppKit measurements available to hierarchy readers. Check
+that the window, sheet and zoomed split column release the previous
+gap and recover on removal.
+
+## Additional Insets on 2026-12-22 (C36)
+
+Open Additional Insets under Safe Areas. Add 20 points, subtract 20
+and remove the adjustment. Compare the bottom values for the controller,
+the box and the child. Only the child changes. Its teal line ends
+8 points above its local bottom band. The box extends to the controller
+edge even when the child reads zero.
+
+Under Controller top, add 20, subtract 20 and remove the adjustment.
+The upper tick follows the controller’s safe edge once. The lower box
+remains at the screen edge. Check the mounted controller separately.
+Start with an independent 9 points, add 20, then let another
+writer add 4. Replace the 20 with −20, then −200, then zero. The native
+additional inset must end at 13. Repeat the addition and removal and
+check that the same 13 points remain.
+
+## Keyboard List and Resizes Content on 2026-12-22 (C25, C27–C29)
+
+Open Keyboard List in Combinations. Tap Show Keyboard, type a note,
+open the Duo and close it again. On iOS 27.2 the inner field ended at
+389 points from the top of the window, 16 points above the keyboard.
+Closing moved the keyboard from 405 to 374. The list gained 9 points of height but narrowed by 485, wrapping
+the text above the note. With the same app plan the field ended at 511
+before the width check and 374 with it. Focus and text survived. The
+native list still fills the page and its adjusted bottom inset changes
+from 264 to 304. Hide restores the 34-point bottom inset.
+
+In Resizes Content, the columns ignore neither region, the container,
+the keyboard and both, in that order. The document keeps its size while
+the keyboard moves. These are bottom edges in window points.
+
+| Simulator | Document | At rest and after Hide | With software keyboard |
+|---|---|---|---|
+| Duo cover | 466 × 678 | 644, 678, 644, 678 | 374, 374, 644, 678 |
+| Duo inner | 951 × 669 | 635, 669, 635, 669 | 405, 405, 635, 669 |
+| SE | 375 × 667 | 584, 667, 584, 667 | No software keyboard |
+
+The SE accepted input and kept its 83-point bottom clearance.
+`duo_keyboard_list_reveals_the_note_and_resize_preserves_the_document`
+compares the mounted field and scroll view with UIKit before and after
+editing. `keyboard_narrower_list` removes width tracking for a visible
+caret away from the edge. The keyboard probe also exercises floating
+and hardware input with controlled frames. An iPad with a floating
+keyboard and physical input still need separate runs.
+
+## Keyboard Tracking and Composer on 2026-12-22 (C29a, C33a)
+
+In Duo Lab, open Combinations and choose Keyboard Tracking. Focus the
+field, type and tap Hide. The field uses the local keyboard inset and
+returns to 8 points above the safe bottom. In Composer the route resizes
+instead. Type, tap Mine, scroll to the end and tap Send. The draft clears
+and focus stays in the field until Done. The list alone reaches under
+the side strip. The last row ends 12 points above the composer.
+
+| iOS 27.2 simulator | Field bottom at rest | Keyboard top and field bottom | Composer bottom at rest | List right | Accessible right |
+|---|---|---|---|---|---|
+| Duo cover | 636 | 374 | 644 | 466 | 382 |
+| Duo inner | 627 | 405 | 635 | 951 | 867 |
+
+Open and close the Duo with each field focused. The text and focus
+survived both round trips. The SE accepted text without a software
+keyboard. Its field stayed at 576 and its composer at 584. Floating
+keyboards and physical devices still need separate runs.
+
+The ignored navigation test `duo_composers_follow_the_keyboard_guide`
+needs a software keyboard. It compares the displayed guide and tracking
+flags with UIKit and checks the mounted controls against the page’s safe
+area. The two focused regression tests reject stale placement, a second
+inset, a lost gap and a list that clips its surface or exposes its text.
+
+## Keyboard handoff during Back on 2026-12-22 (C25, C29, C29a)
+
+A UIKit navigation stack with two native fields exercised the keyboard
+host on iOS 27.2 simulators. The returning field had a 42-point accessory.
+Hold the pop at 42 percent and move focus. The docked guide began at the
+window’s right edge. Both hosts cleared it when UIKit supplied a fresh
+end frame. Replaying the previous editor’s notification while keeping
+the live guide in place exposed the difference below. Values are content
+bottoms in points from the top of a full-window session.
+
+| Simulator | Previous host with replay | Live guide and corrected host | Cancel | Completed pop | Dismiss |
+|---|---|---|---|---|---|
+| Duo cover | 374 | 332 | 374 | 332 | 678 |
+| Duo inner | 405 | 363 | 405 | 363 | 669 |
+| iPhone 18 Pro | 546 | 504 | 546 | 504 | 874 |
+
+The focused keyboard test also moves the guide to the left, resigns
+the editor and checks an unrelated first responder. The transition
+comparison exercises the host with native fields.
+
+On the Duo cover, choose “Open editor; return focus here”. Type in
+the editor, cancel a Back swipe and type again. The editor received
+both edits. Complete the next swipe and type without tapping. The
+returning field received the edit and the keyboard remained visible
+at each stop. Plain Back and explicit dismissal both left it hidden.
+The simulator test `duo_keyboard_handoff` checks input delivery at
+each stop of the handoff. Physical devices still need a separate check.
+
+On an iPhone 17 Pro running iOS 26.5, Keyboard Check opens under More.
+The editor bar started 62 points below the window top. Cancelling a
+Back swipe exposed the outer bar too, moving the editor bar to 116
+points and leaving two Back buttons. Keep the outer bar hidden while
+the inner stack is interactive. The editor bar stayed at 62 after
+cancellation and the editor kept the next keystroke. Completing Back
+restored the More button at the root. Check the button count and the
+editor position within half a point in `duo_keyboard_handoff`.
 
 ## S3 acceptance case
 
@@ -226,7 +836,7 @@ already clear. Both cases keep the original keyboard height available.
 Combining a document fallback and a keyboard read with `max()` tracks
 34 → 328 → 34 as the keyboard moves.
 
-Stacked bar reservations, local owner segments, automatic web tab and
+Stacked bar reservations, automatic web tab and
 sheet overrides, the remaining scroll transitions and device checks for
 `nav-large` and `sheet-page` remain open.
 Use `kernel/src/kernel/content_root_tests.rs` and `observe_tests.rs`

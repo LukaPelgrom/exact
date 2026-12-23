@@ -151,55 +151,37 @@ internal class OwnerHttpCoordinator(
         priority: Int = HTTP_PRIORITY_NORMAL,
         scheduleOwner: (() -> Unit) -> Unit,
         onAfterReply: () -> Unit,
+        preload: CompletableFuture<HttpReply>? = null,
     ) {
         tracker.noteInitialHttp()
-        tracker.register(id)
-        try {
-            transport.execute(
-                id = id,
-                method = method,
-                url = url,
-                headers = headers,
-                body = body,
-                maxBytes = maxBytes,
-                priority = priority,
-            ) { reply ->
+        tracker.register(id, preload)
+        fun deliver(reply: HttpReply) {
+            scheduleOwner { if (deliverOnOwner(id, reply)) onAfterReply() }
+        }
+
+        if (preload == null) {
+            try {
+                transport.execute(id, method, url, headers, body, maxBytes, priority, ::deliver)
+            } catch (_: RuntimeException) {
+                deliver(refusedHttpRequest())
+            }
+            return
+        }
+
+        preload.whenComplete { answer, err ->
+            if (preload.isCancelled) {
+                // An abort already retired the ID. A failed send still owes the session a request.
                 scheduleOwner {
-                    if (deliverOnOwner(id, reply)) {
-                        onAfterReply()
+                    if (tracker.complete(id)) {
+                        dispatch(id, method, url, headers, body, maxBytes, priority, scheduleOwner, onAfterReply)
                     }
                 }
-            }
-        } catch (_: RuntimeException) {
-            val refused = refusedHttpRequest()
-            scheduleOwner {
-                if (deliverOnOwner(id, refused)) {
-                    onAfterReply()
-                }
-            }
-        }
-    }
-
-    fun dispatchPreloaded(
-        id: Long,
-        future: CompletableFuture<HttpReply>,
-        scheduleOwner: (() -> Unit) -> Unit,
-        onAfterReply: () -> Unit,
-    ) {
-        tracker.noteInitialHttp()
-        tracker.register(id, future)
-        future.whenComplete { answer, err ->
-            val reply = if (err != null || answer == null) {
+            } else if (err != null || answer == null) {
                 val category = classifyHttpFailureCategory(err)
                 val kind = if (category == HTTP_FAIL_CATEGORY_TIMEOUT) HTTP_FAIL_TIMEOUT else HTTP_FAIL_NETWORK
-                HttpReply(0, emptyList(), null, kind, category, category)
+                deliver(HttpReply(0, emptyList(), null, kind, category, category))
             } else {
-                answer
-            }
-            scheduleOwner {
-                if (deliverOnOwner(id, reply)) {
-                    onAfterReply()
-                }
+                deliver(answer)
             }
         }
     }
@@ -306,7 +288,9 @@ interface HttpBackend {
  * (`E18`), enforces streaming `maxBytes` (`E15`), and drains `errorStream` to keep HTTP/1.1
  * sockets reusable.
  */
-class PooledUrlConnectionBackend : HttpBackend {
+class PooledUrlConnectionBackend internal constructor(parallelism: Int) : HttpBackend {
+    constructor() : this(32)
+
     init {
         // Android's HttpURLConnection keep-alive pool defaults to 5 connections/host unless
         // raised before first use; lift to 32 for API 29-30 fallback parity with HttpEngine.
@@ -319,8 +303,8 @@ class PooledUrlConnectionBackend : HttpBackend {
     }
 
     private val pool: ExecutorService = ThreadPoolExecutor(
-        32,
-        32,
+        parallelism,
+        parallelism,
         30L,
         TimeUnit.SECONDS,
         LinkedBlockingQueue(),
@@ -418,11 +402,11 @@ class PooledUrlConnectionBackend : HttpBackend {
             if (body.isNotEmpty()) {
                 conn.doOutput = true
                 conn.setFixedLengthStreamingMode(body.size)
+                // disconnect() can have no effect until outputStream opens the connection.
+                if (cancelled.get()) return cancelledReply()
                 conn.outputStream.use { it.write(body) }
             }
-            if (cancelled.get()) {
-                return HttpReply(0, emptyList(), null, HTTP_FAIL_REFUSED, "cancelled", HTTP_FAIL_CATEGORY_CANCELLED)
-            }
+            if (cancelled.get()) return cancelledReply()
             val code = conn.responseCode
             if (code in 300..399 && code != 304) {
                 drainQuietly(conn)
@@ -458,16 +442,7 @@ class PooledUrlConnectionBackend : HttpBackend {
             var total = 0
             stream.use { input ->
                 while (true) {
-                    if (cancelled.get()) {
-                        return HttpReply(
-                            0,
-                            emptyList(),
-                            null,
-                            HTTP_FAIL_REFUSED,
-                            "cancelled",
-                            HTTP_FAIL_CATEGORY_CANCELLED,
-                        )
-                    }
+                    if (cancelled.get()) return cancelledReply()
                     val n = input.read(tmp)
                     if (n <= 0) break
                     total += n
@@ -499,6 +474,9 @@ class PooledUrlConnectionBackend : HttpBackend {
             }
         }
     }
+
+    private fun cancelledReply() =
+        HttpReply(0, emptyList(), null, HTTP_FAIL_REFUSED, "cancelled", HTTP_FAIL_CATEGORY_CANCELLED)
 
     private fun drainQuietly(conn: HttpURLConnection) {
         try {

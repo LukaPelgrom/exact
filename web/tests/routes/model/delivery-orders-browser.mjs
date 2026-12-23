@@ -6,6 +6,7 @@ import {chromium, firefox, webkit} from 'playwright-core';
 import {abc, action, arrive, back, fragment, history, redirectOrders} from './delivery-orders-schedules.mjs';
 import {namedOrders} from './delivery-orders-named.mjs';
 import {once} from '../../support/differential.mjs';
+import {routeScripts} from '../../support/route-scripts.mjs';
 
 const burst = {name:'native Back, two pushes and toolbar Back', fixture:'order-tabs',
   events:[...['push-a','push-b','push-c','back','push-x','push-y'].map(id => ['action',id]), ['toolbar',-1]]};
@@ -31,7 +32,7 @@ const scrollCases = {
   'receipt before the next frame carries the shared scroll reset': {before:[arrive()], scroll:0},
   'wheel after the receipt cancels the shared scroll reset': {before:[arrive(), ['wheel']]},
   'fragment changes the entry before the frame': {before:[fragment]},
-  'tab changes the entry before the frame': {before:[['checkpoint-frames'], action('other')], scroll:180},
+  'tab changes the entry before the frame': {before:[['checkpoint-frames'], action('other')], scroll:0},
 };
 const arrivalOrders = [
   {name:newerGo, fixture:'order-presentation',
@@ -257,13 +258,17 @@ function setup({controlled, holdFrames, redirect}) {
 }
 
 function serve(publication, seed) {
+  const scripts = routeScripts();
   const rows = JSON.parse(readFileSync(join(publication, 'routes.json'), 'utf8'));
   return Bun.serve({hostname:'127.0.0.1', port:0, async fetch(request) {
     const {pathname} = new URL(request.url);
+    if (pathname.startsWith('/regions/')) return scripts.region(publication, pathname);
     const row = rows.find(row => row.pattern === pathname);
     if (!row) return new Response(null, {status:404});
-    const document = Bun.file(join(publication, row.document));
-    return new Response(seed ? once(await document.text(), seed[0], seed[1]) : document,
+    const document = await Bun.file(join(publication, row.document)).text();
+    const body = !seed ? document : seed[0] === '</body>' ? once(document, ...seed)
+      : scripts.edit(publication, document, source => once(source, ...seed));
+    return new Response(body,
       {headers:{'content-type':'text/html'}});
   }});
 }
@@ -285,6 +290,8 @@ async function run(browser, engine, tree, root, profile, walk, controlled) {
   try {
     await page.addInitScript(setup, {controlled, holdFrames, redirect:walk.redirect});
     await page.goto(server.url.href, {waitUntil:'domcontentloaded', timeout:5000});
+    const ready = () => page.waitForFunction(() => !!navigation.currentEntry.getState()?.router, null, {polling:10, timeout:5000});
+    await ready();
     assert.equal(await page.locator('[data-testid=top]').textContent({timeout:2000}), '/');
     const steps = [];
     const play = async () => trace.push(await within(
@@ -293,11 +300,13 @@ async function run(browser, engine, tree, root, profile, walk, controlled) {
       if (step[0] === 'reload') {
         await play();
         await page.reload({waitUntil:'domcontentloaded', timeout:5000});
+        await ready();
       } else if (step[0] === 'wheel') {
         const bounds = await page.locator('[data-testid=shared-scroll]').boundingBox();
         await page.mouse.move(bounds.x + bounds.width / 2, bounds.y + bounds.height / 2);
+        assert.equal(trace.at(-1).scroll, 0, 'the new visit resets the shared pane in the task');
         await page.mouse.wheel(0, 60);
-        await page.waitForFunction(() => deliveryProbe.read().scroll > 180, null, {polling:10, timeout:2000});
+        await page.waitForFunction(() => deliveryProbe.read().scroll > 0, null, {polling:10, timeout:2000});
         await play();
       } else if (step[0] !== 'carrier') {
         steps.push(step);
@@ -361,6 +370,7 @@ async function run(browser, engine, tree, root, profile, walk, controlled) {
       assert.equal(settled.scroll, scrollCases[walk.name].scroll ?? trace.at(-2).scroll, 'the settled shared scroller has the expected position');
       if (walk.name.startsWith('fragment') || walk.name.startsWith('tab')) {
         const beforeFrame = trace.at(-2);
+        assert.equal(settled.scroll, beforeFrame.scroll, 'the canceled frame leaves the pane alone');
         assert.deepEqual([settled.focus, settled.focusCalls], [beforeFrame.focus, beforeFrame.focusCalls],
           'the canceled frame does not land focus');
       }

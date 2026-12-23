@@ -7,12 +7,14 @@
 //! so a same-height edit re-lays out the whole list. The decoder calibration measures
 //! `exact_core_fetch::listing` standalone on the exact bodies each reply turn decodes,
 //! checking gross action against `decoder_envelope(N) + 1.25 * max(4, diff(10))`.
+include!("../../core/src/forward.rs");
+
 use crate::judge::{growths, Law, Reading, FLAT, SIZES};
 use exact_core::layout_seam::{
     Constraints, DriverStats, LayoutDelta, LayoutDriver, LayoutDriverFactory, LayoutFlush,
     LayoutKind, LayoutRetirement, TextSource,
 };
-use exact_core::style_ir::ComputedStyle;
+use exact_core::style_ir::{BodyFont, ComputedStyle};
 use exact_core::{CoreFault, SlotId};
 use exact_engine_cost::law;
 use exact_plan::{Plan, TypeKind, Value};
@@ -37,14 +39,6 @@ pub fn start_layout_capture() {
 pub fn stop_layout_capture() -> u64 {
     LAYOUT_ACTIVE.with(|a| a.set(false));
     LAYOUT_INSNS.with(Cell::get)
-}
-
-/// Run `f` while any wrapped [`LayoutDriver::flush`] records retired instructions,
-/// returning `(result, layout_instructions)`.
-pub fn capture_layout<T>(f: impl FnOnce() -> T) -> (T, u64) {
-    start_layout_capture();
-    let out = f();
-    (out, stop_layout_capture())
 }
 
 struct MeasuredFuture<'a> {
@@ -81,15 +75,12 @@ impl<const DIRTY_ALL: bool> LayoutDriver for MeasuredDriver<DIRTY_ALL> {
     fn retire(self: Box<Self>) -> LayoutRetirement {
         self.inner.retire()
     }
-    fn begin(&mut self) {
-        self.inner.begin();
+    forward_methods!(layout MeasuredDriver);
+    forward_methods! { MeasuredDriver;
+        fn set_style(&mut self, id: SlotId, style: &ComputedStyle) -> Result<(), CoreFault>;
+        fn set_kind(&mut self, id: SlotId, kind: LayoutKind) -> Result<(), CoreFault>;
     }
-    fn commit(&mut self) -> bool {
-        self.inner.commit()
-    }
-    fn rollback(&mut self) -> Option<u64> {
-        self.inner.rollback()
-    }
+
     fn mount(
         &mut self,
         id: SlotId,
@@ -106,35 +97,7 @@ impl<const DIRTY_ALL: bool> LayoutDriver for MeasuredDriver<DIRTY_ALL> {
         }
         self.inner.mount(id, parent, kind, style, text, root_space)
     }
-    fn unmount(&mut self, id: SlotId) -> Result<bool, CoreFault> {
-        self.inner.unmount(id)
-    }
-    fn place_before(
-        &mut self,
-        id: SlotId,
-        parent: SlotId,
-        before: Option<SlotId>,
-    ) -> Result<(), CoreFault> {
-        self.inner.place_before(id, parent, before)
-    }
-    fn set_style(&mut self, id: SlotId, style: &ComputedStyle) -> Result<(), CoreFault> {
-        self.inner.set_style(id, style)
-    }
-    fn set_text(&mut self, id: SlotId, text: &str) -> Result<bool, CoreFault> {
-        self.inner.set_text(id, text)
-    }
-    fn set_root_font(
-        &mut self,
-        body: exact_core::style_ir::BodyFont,
-    ) -> Result<bool, exact_core::CoreFault> {
-        self.inner.set_root_font(body)
-    }
-    fn set_text_source(&mut self, source: &TextSource) {
-        self.inner.set_text_source(source);
-    }
-    fn set_kind(&mut self, id: SlotId, kind: LayoutKind) -> Result<(), CoreFault> {
-        self.inner.set_kind(id, kind)
-    }
+
     fn constrain_root(&mut self, id: SlotId, space: Constraints) -> Result<(), CoreFault> {
         if DIRTY_ALL {
             self.root = Some((id, space));
@@ -160,15 +123,19 @@ impl<const DIRTY_ALL: bool> LayoutDriver for MeasuredDriver<DIRTY_ALL> {
     }
 }
 
+fn measured<const DIRTY_ALL: bool>(base: LayoutDriverFactory) -> Box<dyn LayoutDriver> {
+    Box::new(MeasuredDriver::<DIRTY_ALL> {
+        inner: base(),
+        root: None,
+    })
+}
+
 /// Layout driver factory for the Rows product, instrumented for layout-only measurement.
 pub fn rows_layout<const DIRTY_ALL: bool>() -> Box<dyn LayoutDriver> {
     let base: LayoutDriverFactory = crate::product::rows::LINKS
         .layout
         .expect("rows product has a layout driver");
-    Box::new(MeasuredDriver::<DIRTY_ALL> {
-        inner: base(),
-        root: None,
-    })
+    measured::<DIRTY_ALL>(base)
 }
 
 /// Layout driver factory for the Notes product, instrumented for layout-only measurement.
@@ -176,10 +143,7 @@ pub fn notes_layout<const DIRTY_ALL: bool>() -> Box<dyn LayoutDriver> {
     let base: LayoutDriverFactory = crate::product::notes::LINKS
         .layout
         .expect("notes product has a layout driver");
-    Box::new(MeasuredDriver::<DIRTY_ALL> {
-        inner: base(),
-        root: None,
-    })
+    measured::<DIRTY_ALL>(base)
 }
 
 /// Judge a reply operation's gross input against an independently calibrated standalone

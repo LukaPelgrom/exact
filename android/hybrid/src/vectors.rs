@@ -229,60 +229,26 @@ pub struct VectorTail {
 
 /// Decode an `EXVC` tail starting at its 4-byte magic. Returns `None` on mismatch or truncation.
 pub fn decode_vector_tail(bytes: &[u8]) -> Option<VectorTail> {
-    if bytes.len() < 13 {
-        return None;
-    }
-    let mut at = 0usize;
-    let take_u8 = |at: &mut usize| -> Option<u8> {
-        let b = *bytes.get(*at)?;
-        *at += 1;
-        Some(b)
-    };
-    let take_u32 = |at: &mut usize| -> Option<u32> {
-        let slice: [u8; 4] = bytes.get(*at..*at + 4)?.try_into().ok()?;
-        *at += 4;
-        Some(u32::from_le_bytes(slice))
-    };
-    if take_u32(&mut at)? != VECTOR_TAIL_MAGIC {
-        return None;
-    }
-    let whole = take_u8(&mut at)? != 0;
-    let rem_count = take_u32(&mut at)? as usize;
-    let mut removals = Vec::with_capacity(rem_count.min(bytes.len() / 4));
-    for _ in 0..rem_count {
-        removals.push(take_u32(&mut at)?);
-    }
-    let upsert_count = take_u32(&mut at)? as usize;
-    let mut upserts = Vec::with_capacity(upsert_count.min(bytes.len() / 17));
-    for _ in 0..upsert_count {
-        let node = take_u32(&mut at)?;
-        let site = take_u32(&mut at)?;
-        let flags = take_u8(&mut at)?;
-        let current_argb = take_u32(&mut at)?;
-        let ov_count = take_u32(&mut at)? as usize;
-        let mut overrides = Vec::with_capacity(ov_count.min(bytes.len() / 17));
-        for _ in 0..ov_count {
-            let rel_site = take_u32(&mut at)?;
-            let pflags = take_u8(&mut at)?;
-            let fill_argb = take_u32(&mut at)?;
-            let stroke_argb = take_u32(&mut at)?;
-            let cur_argb = take_u32(&mut at)?;
-            overrides.push(VectorPartOverride {
-                rel_site,
-                flags: pflags,
-                fill_argb,
-                stroke_argb,
-                current_argb: cur_argb,
-            });
-        }
-        upserts.push(VectorTailRow {
-            node,
-            site,
-            flags,
-            current_argb,
-            overrides,
-        });
-    }
+    let mut reader = crate::wire::tagged(bytes, VECTOR_TAIL_MAGIC)?;
+    let whole = reader.u8().ok()? != 0;
+    let removals = crate::wire::rows(&mut reader, 4, usize::MAX, |row| row.u32().ok())?;
+    let upserts = crate::wire::rows(&mut reader, 17, usize::MAX, |row| {
+        Some(VectorTailRow {
+            node: row.u32().ok()?,
+            site: row.u32().ok()?,
+            flags: row.u8().ok()?,
+            current_argb: row.u32().ok()?,
+            overrides: crate::wire::rows(row, 17, usize::MAX, |part| {
+                Some(VectorPartOverride {
+                    rel_site: part.u32().ok()?,
+                    flags: part.u8().ok()?,
+                    fill_argb: part.u32().ok()?,
+                    stroke_argb: part.u32().ok()?,
+                    current_argb: part.u32().ok()?,
+                })
+            })?,
+        })
+    })?;
     Some(VectorTail {
         whole,
         removals,

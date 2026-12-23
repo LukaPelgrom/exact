@@ -1,0 +1,32 @@
+component App:
+  state note = ""
+  state line = ""
+  state log = ""
+  state count = 0
+  state paths: string[] = []
+  action pasted(e: ClipboardEvent):
+    log = `${log}[${e.text}|${e.files.length}|${note}${line}]`
+    paths = e.files
+  action counted:
+    count = count + 1
+  action failed:
+    count = 1 / (count - count)
+  view:
+    column gap=8 padding=20:
+      textarea bind=note paste=pasted aria-label="Message" testId="note" height=80
+      input bind=line paste=pasted aria-label="Title" testId="line"
+      input value="" paste=counted aria-label="Counted" testId="counted"
+      input value="" paste=failed aria-label="Failed" testId="failed"
+      input value="" aria-label="Other" testId="other"
+      text log testId="log"
+      text note testId="noteState"
+      text line testId="lineState"
+      text `${count}` testId="count"
+      for path in paths key=path:
+        row gap=8:
+          image path aria-label="Preview" width=20 height=20
+          text path testId=`file ${path}`
+      list virtualized=true listStyle="none" width=320 height=60 estimated-item-height=20:
+        for word in ["one", "two"] key=word:
+          li:
+            text word

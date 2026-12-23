@@ -3,7 +3,12 @@ use super::*;
 #[allow(unused_imports)]
 use crate::no_std_prelude::*;
 
+const FLOAT_SIDES: u8 = 0b11;
+const CLEARED_START: u8 = 1 << 2;
+
+#[derive(Default)]
 enum Stage {
+    #[default]
     Clear,
     Intrinsic,
     Band,
@@ -11,7 +16,9 @@ enum Stage {
     Receive,
     Export,
 }
+#[derive(Default)]
 enum InlineFit {
+    #[default]
     Child,
     /// A definite block size asks for the automatic content minimum only.
     Measure(Option<U>),
@@ -20,8 +27,7 @@ enum InlineFit {
     FitContent(U),
     Stretch,
 }
-type Assumption = (U, Option<ExclusionSpaceId>, bool);
-
+#[derive(Default)]
 pub(super) struct Child {
     node: NodeKey,
     stage: Stage,
@@ -30,23 +36,25 @@ pub(super) struct Child {
     strut: MarginStrut,
     bfc: bool,
     float: bool,
-    adjoins: bool,
     clearance: Option<U>,
-    /// The box clears a float on its side, whether or not it moves.
-    clears: bool,
+    /// Clearance separates an empty block's margins or a float from
+    /// the adjoining margin that would otherwise move it.
+    separates: bool,
+    margin_probes: usize,
+    previous_origin: Option<U>,
+    inherited_bottom: Option<U>,
     base: U,
     y: U,
     x: U,
     scan: usize,
     l: U,
     r: U,
+    band_closed: bool,
     next: Option<U>,
     required: U,
     inline_fit: InlineFit,
     inline_limits: [U; 2],
     probe_height: U,
-    assumed: Option<Assumption>,
-    attempts: usize,
     export_origin: LayoutPoint,
     exports: Vec<ExclusionRect>,
     /// The box's inline alignment and whether it is safe (CSS Box
@@ -142,7 +150,7 @@ pub(super) fn alignment_offset((position, safe): (SelfPosition, bool), spare: U)
 /// refuses it by name.
 #[inline(never)]
 pub fn requests_alignment(child: &BoxStyle, parent: &BoxStyle) -> bool {
-    !child.rendered_legend
+    child.part != Some(BoxPart::RenderedLegend)
         && (!plain_align(child.grid_item.justify_self)
             || !plain_align(parent.grid_container.justify_items)
             || positioned(child) && !plain_align(child.grid_item.align_self))
@@ -176,7 +184,7 @@ pub(super) fn self_position(
     let same = parent_rev == child_rev;
     let side = |start: bool| if start { Start } else { End };
     Some(match alignment {
-        G::Standard(a) | G::Safe(a) => (
+        G::Standard(a) | G::Safe(a) | G::Unsafe(a) => (
             match a {
                 AlignSelf::Start | AlignSelf::FlexStart | AlignSelf::Baseline => Start,
                 AlignSelf::End | AlignSelf::FlexEnd | AlignSelf::LastBaseline => End,
@@ -206,6 +214,17 @@ fn resolved_alignment(child: &BoxStyle, parent: &BoxStyle) -> GridAlignment {
 fn aligned(s: &BoxStyle, text: &TextStyle, justify: Option<(SelfPosition, bool)>) -> bool {
     justify.is_some() || !plain_align(s.grid_item.align_self) || text.text_align != TextAlign::Start
 }
+fn has_children(ctx: &StepContext<'_>, node: NodeKey) -> bool {
+    !ctx.tree.children(node).is_empty() || !ctx.tree.text(node).is_empty()
+}
+impl MeasuredBlockFrame {
+    pub(super) fn margin_probe(&self) -> bool {
+        self.space.leading_margin_only && matches!(self.kind, QuestionTag::Measure)
+    }
+    fn hypothetical(&self) -> bool {
+        self.margin_probe() && self.space.bfc_offset.is_none()
+    }
+}
 impl Child {
     pub fn new(
         f: &MeasuredBlockFrame,
@@ -213,7 +232,6 @@ impl Child {
         node: NodeKey,
     ) -> Result<Self, UnitDiagnostic> {
         let s = ctx.tree.style(node);
-        let has_content = || !ctx.tree.children(node).is_empty() || !ctx.tree.text(node).is_empty();
         let mut space = f.child_space(ctx, node);
         let parent_style = ctx.tree.style(ctx.node);
         let parent_writing = parent_style.writing;
@@ -225,10 +243,9 @@ impl Child {
         } else {
             margin(f.pending, lm.block_start)
         };
-        let adjoins = f.adjoins && !float;
         let base = f.cursor();
-        let y = if adjoins { base } else { base + sum(strut) };
-        let justify = if s.rendered_legend {
+        let y = if f.adjoins { base } else { base + sum(strut) };
+        let justify = if s.part == Some(BoxPart::RenderedLegend) {
             // Chrome uses the legend's text-align, ignoring justify-self
             // and the fieldset's justify-items. Overflow keeps inline-start.
             let rtl = parent_writing.direction == Direction::Rtl;
@@ -256,6 +273,9 @@ impl Child {
             || !f.applies(BlockRule::AlignedBlockMargins)
                 && aligned(s, ctx.tree.text_style(node), justify);
         space.new_formatting_context = bfc;
+        if !bfc {
+            space.clearance_floor = f.space.clearance_floor;
+        }
         let shrink = float || justify.is_some();
         let band = bfc && !float && !f.rects().is_empty() && s.uses_stretch(0);
         let automatic = !orthogonal && s.size[0] == LengthValue::Auto;
@@ -322,9 +342,7 @@ impl Child {
                     InlineFit::Child
                 } else if !float
                     && metrics.grows[0]
-                    && s.uses_stretch(1)
-                    && !ctx.tree.has_measured_leaf(node)
-                    && has_content()
+                    && (has_children(ctx, node) || ctx.tree.has_measured_leaf(node))
                 {
                     InlineFit::Measure(metrics.size[1])
                 } else {
@@ -343,33 +361,21 @@ impl Child {
             };
         let mut child = Self {
             node,
-            stage: Stage::Clear,
             space,
             m,
             strut,
             bfc,
             float,
-            adjoins,
-            clearance: None,
-            clears: false,
             base,
             y,
-            x: Z,
-            scan: 0,
-            l: Z,
-            r: Z,
-            next: None,
             required,
             inline_fit,
             inline_limits,
             probe_height,
-            assumed: None,
-            attempts: 0,
-            export_origin: LayoutPoint::default(),
-            exports: vec![],
             justify,
+            ..Self::default()
         };
-        if matches!(child.inline_fit, InlineFit::MeasureAlignment) && !has_content() {
+        if matches!(child.inline_fit, InlineFit::MeasureAlignment) && !has_children(ctx, node) {
             child.align_ratio(ctx, None)?;
         }
         Ok(child)
@@ -425,7 +431,6 @@ impl Child {
         }
     }
     fn reset_band(&mut self, f: &MeasuredBlockFrame) {
-        self.scan = 0;
         self.l = f.metrics.start.x;
         self.r = self.l + f.metrics.inner(0).unwrap_or(U::MAX);
         self.next = None;
@@ -454,6 +459,12 @@ impl Child {
         let high = low + f.metrics.inner(0).unwrap_or(U::MAX);
         self.l = l.map_or(low, |v| low.max(v - origin.x));
         self.r = r.map_or(high, |v| high.min(v - origin.x));
+        // An overflowing float leaves a point at the inline start.
+        // Only a later edge on the opposite side closes that band.
+        let [left, right] = ex.band_top;
+        self.band_closed = !self.float
+            && self.r < self.l
+            && (self.l > low && right > Some(self.y) || self.r < high && left > Some(self.y));
         if l.is_some() || r.is_some() {
             self.next = bands.next_bottom(y).map(|end| end - origin.y + start);
         }
@@ -534,36 +545,86 @@ impl Child {
             self.l + start
         }
     }
+    // Clearance starts a new margin group. Keep any extra distance the
+    // preceding margin already put between the content and the cleared edge.
+    fn separate_margin(&mut self, start: U) {
+        let advance = (sum(self.space.margin_strut) - start).max(Z);
+        self.space.margin_origin = self.space.margin_origin + advance;
+        self.space.margin_strut = margin(MarginStrut::default(), start);
+    }
+    // A child's start margin can include descendants. Test it before
+    // adding the child's end margin or the next sibling's start margin.
+    fn resolve_clearance(
+        &mut self,
+        f: &mut MeasuredBlockFrame,
+        lead: U,
+        start_margin: U,
+        through: Option<MarginStrut>,
+    ) -> Option<Stage> {
+        if self.bfc || self.clearance.is_some() {
+            return None;
+        }
+        let y = f.origin().y;
+        if !f.adjoins {
+            // An empty block can lose the preceding margin even when
+            // earlier content puts its border edge below the float.
+            let end = through?;
+            let edge = self.space.clearance_floor?;
+            if !self.separates || y + sum(end) >= edge {
+                return None;
+            }
+            self.clearance = Some(edge - y);
+            self.separate_margin(start_margin);
+            return (self.space.margin_strut != self.strut).then_some(Stage::Layout);
+        }
+        let start = f.space.margin_origin;
+        let empty = through.is_some();
+        if let Some(bottom) = self.inherited_bottom.take() {
+            let moving = f.extras().adjoining_floats & FLOAT_SIDES != 0;
+            let anchored = moving && !f.margin_probe() && sum(f.leading) != Z;
+            let fixed = f.space.adjoining_floats & CLEARED_START != 0;
+            // During a leading-margin measurement the parent's own
+            // position is provisional. It cannot limit a descendant's top.
+            let top = if empty || f.margin_probe() || !self.space.leading_margin_only {
+                start + lead
+            } else {
+                y.min(start + lead.max(sum(self.strut)))
+            };
+            if top < bottom && (!(anchored || fixed) || y < bottom) {
+                self.y = bottom - y;
+                self.clearance = Some(self.y);
+                self.separates = !anchored;
+                return (!f.margin_probe()).then_some(Stage::Band);
+            }
+        }
+        if let Some(floor) = f.space.clearance_floor {
+            if !empty && start + lead < floor && start + sum(f.leading) >= floor {
+                self.y = floor - y;
+                self.clearance = Some(self.y);
+            }
+        }
+        None
+    }
     fn answer(&mut self, f: &mut MeasuredBlockFrame, ctx: &StepContext<'_>) -> FrameStep {
         let FrameAnswer::Layout(id) = ctx.child.unwrap().expect("completed block child answer")
         else {
             unreachable!()
         };
-        let (
-            frag_size,
-            frag_bfc_block_offset,
-            frag_exclusions_out,
-            frag_self_collapsing,
-            frag_proof,
-            frag_baselines,
-            frag_end_margin_strut,
-        ) = ctx.arena.with(id, |frag| {
-            (
-                frag.size,
-                frag.bfc_block_offset,
-                frag.exclusions_out,
-                frag.self_collapsing,
-                frag.proof,
-                frag.baselines,
-                frag.end_margin_strut,
-            )
-        });
+        let Fragment {
+            size,
+            bfc_block_offset,
+            exclusions_out,
+            self_collapsing,
+            proof,
+            baselines,
+            end_margin_strut,
+            ..
+        } = *ctx.arena.borrow(id);
         let style = ctx.tree.style(self.node);
         let parent_writing = ctx.tree.style(ctx.node).writing;
         let lm = logical::LogicalMargins::from_physical(parent_writing, self.m);
-        let [child_inline, child_block] = logical::logical_size(parent_writing, frag_size);
-        let has_rects = !f.rects().is_empty();
-        if self.bfc && child_block > self.probe_height && has_rects {
+        let [child_inline, child_block] = logical::logical_size(parent_writing, size);
+        if self.bfc && child_block > self.probe_height && !f.rects().is_empty() {
             let previous = (self.l, self.r);
             self.probe_height = child_block;
             self.fit_band(f, lm);
@@ -585,11 +646,11 @@ impl Child {
         if let Some(next) = self.next {
             let start = f.metrics.start.x;
             let end = start + f.metrics.inner(0).unwrap_or(U::MAX);
+            let inverted = self.r < self.l;
             if child_inline > self.band_capacity(lm)
                 || !self.float
-                    && ((self.l > start && x < self.l)
-                        || (self.r < end || self.r < self.l)
-                            && x + child_inline > self.r.max(self.l))
+                    && ((self.l > start || inverted) && x < self.l.min(self.r)
+                        || (self.r < end || inverted) && x + child_inline > self.r.max(self.l))
             {
                 self.required = self.required.max(child_inline);
                 self.y = next;
@@ -598,52 +659,77 @@ impl Child {
             }
         }
         let origin = f.origin();
-        let mut lead = sum(self.strut);
-        if !self.bfc && self.assumed.is_none() {
-            lead = frag_bfc_block_offset.unwrap_or(lead)
+        let probing = self.space.leading_margin_only;
+        let placed = self.space.bfc_offset.filter(|_| !probing);
+        let lead = bfc_block_offset
+            .filter(|_| !self.bfc)
+            .unwrap_or_else(|| sum(self.strut));
+        let collapsed = self_collapsing.then_some(end_margin_strut);
+        if let Some(stage) = self.resolve_clearance(f, lead, lm.block_start, collapsed) {
+            self.stage = stage;
+            return FrameStep::Continue;
         }
-        let mut offset = if self.bfc {
-            self.y
-        } else if self.adjoins {
+        // An independent box can clear an inherited float at the collapsed
+        // origin. Dropping to a later band for width ends that collapse.
+        let adjoins = f.adjoins
+            && !self.float
+            && match self.clearance {
+                Some(edge) => self.bfc && !self.separates && self.y == edge,
+                None => self.y == self.base || f.hypothetical(),
+            };
+        let through = f.adjoins && self_collapsing && !self.separates;
+        let mut offset = if through {
             self.base
-        } else if self.assumed.is_some() {
-            frag_bfc_block_offset.expect("resolved float placement") - origin.y
+        } else if self.bfc || f.adjoins {
+            self.y
+        } else if let Some(at) = placed {
+            at.y - origin.y
+        } else if let Some(edge) = self.clearance {
+            // Both signs can reach the first content, even when they sum to zero.
+            let top = if self_collapsing || probing {
+                join(f.pending, end_margin_strut)
+            } else {
+                self.strut
+            };
+            edge.max(self.base + sum(top))
         } else {
-            (self.base + lead).max(self.clearance.unwrap_or(U::MIN))
+            self.base + lead
         };
-        if !self.bfc {
+        if !self.bfc && !through {
             if let (Some(floor), Some(at)) = (f.space.clearance_floor, f.space.bfc_offset) {
                 offset = offset.max(floor - at.y);
             }
         }
-        if !self.bfc && has_rects {
-            let empty_leaf = ctx.tree.children(self.node).is_empty()
-                && ctx.tree.text(self.node).is_empty()
-                && !ctx.tree.has_measured_leaf(self.node);
-            if !empty_leaf {
-                let produced = (origin.y + offset, frag_exclusions_out, frag_self_collapsing);
-                if self.assumed != Some(produced) {
-                    self.attempts += 1;
-                    let bands = f
-                        .extras
-                        .as_deref()
-                        .map_or(0, |e| e.rects.len().saturating_mul(2))
-                        + 1;
-                    let limit = bands + 2;
-                    debug_assert!(self.attempts < limit, "float layout did not converge");
-                    if self.attempts < limit {
-                        if self.adjoins && self.assumed.is_none() {
-                            f.resolved_leading = lead
-                        }
-                        self.assumed = Some(produced);
-                        self.space.bfc_offset = Some(point(origin.x + self.x, produced.0));
-                        self.stage = Stage::Layout;
-                        return FrameStep::Continue;
-                    }
-                }
+        if adjoins && placed.is_none() {
+            f.resolved_leading = lead;
+            if f.margin_probe() && !self_collapsing {
+                f.leading = if probing {
+                    end_margin_strut
+                } else {
+                    self.strut
+                };
             }
         }
-        let (block_offset, advance) = if style.rendered_legend {
+        if probing && !f.margin_probe() {
+            let mut y = origin.y + offset;
+            if let Some(at) = self.space.bfc_offset {
+                // Losing a margin can expose another float. If the box now
+                // fits above a float, restoring that margin would undo the fit.
+                if self.previous_origin == Some(y) {
+                    y = at.y;
+                }
+                self.space.leading_margin_only = y < at.y && self.margin_probes < f.rects().len();
+                self.previous_origin = Some(at.y);
+                self.margin_probes += 1;
+            }
+            if self_collapsing && self.clearance.is_some() && !self.space.leading_margin_only {
+                self.separate_margin(lm.block_start);
+            }
+            self.space.bfc_offset = Some(point(origin.x + self.x, y));
+            self.stage = Stage::Layout;
+            return FrameStep::Continue;
+        }
+        let (block_offset, advance) = if style.part == Some(BoxPart::RenderedLegend) {
             let border = ctx.tree.style(ctx.node).border;
             let start = logical::physical_axis_sides(parent_writing, border)[1][0];
             f.metrics.reserve_legend(start, child_block)
@@ -664,10 +750,12 @@ impl Child {
         f.place(ctx, id, visual);
         let parent_padding = f.metrics.padding;
         if let Some(scroll) = f.scroll_content_mut() {
-            let mut margin = logical::flow_sides(parent_writing, self.m);
-            if frag_self_collapsing && !self.float {
-                margin.top = Z;
-                margin.bottom = Z;
+            let mut sides = logical::flow_sides(parent_writing, self.m);
+            if self_collapsing && !self.float {
+                sides.top = Z;
+                sides.bottom = Z;
+            } else {
+                sides.bottom = sum(margin(end_margin_strut, sides.bottom));
             }
             scroll.include_flow(
                 p,
@@ -675,7 +763,7 @@ impl Child {
                     width: child_inline,
                     height: child_block,
                 },
-                margin,
+                sides,
                 logical::flow_sides(parent_writing, parent_padding),
                 logical::flow_reverse(parent_writing),
             );
@@ -690,20 +778,12 @@ impl Child {
                 width: (child_inline + lm.inline_low + lm.inline_high).max(Z),
                 height: (child_block + lm.block_start + lm.block_end).max(Z),
             };
-            let ex = f.extras();
             let side = if left(style.float, parent_writing.direction) {
                 FloatSide::Left
             } else {
                 FloatSide::Right
             };
-            let side_idx = usize::from(side != FloatSide::Left);
-            let bottom = rect.y + rect.height;
-            ex.clear_bottom[side_idx] =
-                Some(ex.clear_bottom[side_idx].map_or(bottom, |b| b.max(bottom)));
-            ex.rects.push(ExclusionRect { rect, side });
-            ex.float_bottom = ex.float_bottom.max(rect.y + rect.height - origin.y);
-            ex.float_top = Some(rect.y - origin.y);
-            ex.dirty_exclusions = true;
+            f.extras().add_float(ExclusionRect { rect, side }, origin.y);
         } else {
             if f.independent {
                 let inner_w = f.metrics.inner(0).unwrap_or(Z);
@@ -712,25 +792,20 @@ impl Child {
                     super::resume::child_placed_ok(frag, style, self.m, x, inner_w, left_edge)
                 });
             }
-            f.measured &= frag_proof != HeightProof::Unproved;
-            if !style.rendered_legend && parent_writing.mode == style.writing.mode {
-                let last = super::alignment_baseline(style.display, frag_baselines);
-                f.baseline(frag_baselines.first, last, visual.y);
+            f.measured &= proof != HeightProof::Unproved;
+            if style.part != Some(BoxPart::RenderedLegend)
+                && parent_writing.mode == style.writing.mode
+            {
+                let last = super::alignment_baseline(style.display, baselines);
+                f.baseline(baselines.first, last, p.y);
             }
-            // A self-collapsing box that clears a float, moved or not, ends
-            // the collapse at its border edge (the pinned browser's margins
-            // seeds 10142 and 10374).
-            let cleared = self.clearance.is_some() || self.clears;
-            if frag_self_collapsing && !cleared {
-                f.pending = margin(join(self.strut, frag_end_margin_strut), lm.block_end);
-                if self.adjoins {
+            if self_collapsing && !self.separates {
+                f.pending = margin(join(self.strut, end_margin_strut), lm.block_end);
+                if adjoins {
                     f.leading = f.pending;
                     f.resolved_leading = sum(f.leading);
                 }
             } else {
-                if self.adjoins && self.assumed.is_none() {
-                    f.resolved_leading = lead;
-                }
                 f.has_content = true;
                 f.adjoins = false;
                 // A self-collapsing box with clearance has its border edge at
@@ -739,26 +814,30 @@ impl Child {
                 // they and its bottom margin follow it collapsed together
                 // (CSS 2 §8.3.1; the pinned browser's cleared-empty-block
                 // controls and margins seed 10094).
-                f.cleared_end_margin = frag_self_collapsing && cleared;
+                f.cleared_end_margin = self_collapsing;
                 f.cursor = f
                     .cursor
                     .add_unit(offset - self.base)
                     .add_unit(advance)
                     .sub_unit(if f.cleared_end_margin {
-                        sum(frag_end_margin_strut)
+                        sum(end_margin_strut)
                     } else {
                         Z
                     });
-                f.pending = margin(frag_end_margin_strut, lm.block_end);
+                f.pending = margin(end_margin_strut, lm.block_end);
             }
-            if !self.bfc && frag_exclusions_out != self.space.exclusions {
-                if let Some(e) = frag_exclusions_out {
+            if self_collapsing {
+                let end = f.cursor.add_unit(sum(f.pending));
+                let padding_end =
+                    logical::physical_axis_sides(parent_writing, parent_padding)[1][1];
+                if let Some(scroll) = f.scroll_content_mut() {
+                    scroll.include_block_flow_end(end.add_unit(padding_end));
+                }
+            }
+            if !self.bfc && exclusions_out != self.space.exclusions {
+                if let Some(e) = exclusions_out {
                     self.exports = ctx.arena.exclusions(e).rects.into_vec();
-                    self.scan = if self.space.exclusions.is_some() {
-                        f.rects().len()
-                    } else {
-                        0
-                    };
+                    self.scan = self.space.exclusions.map_or(0, |_| f.rects().len());
                     self.export_origin = translate(origin, p);
                     self.stage = Stage::Export;
                     return FrameStep::Continue;
@@ -790,36 +869,41 @@ impl Child {
                     self.x = self.l + lm.inline_low;
                     if !self.bfc {
                         self.space.exclusions = f.exclusion_id(ctx);
-                        self.space.clearance_floor = f.space.clearance_floor;
                         self.space.margin_strut = self.strut;
                     }
                     self.stage = Stage::Receive;
-                    return f.ask_box(ctx, self.node, self.space.clone());
+                    return f.ask_box(ctx, self.node, self.space);
                 }
-                if s.clear != ClearSide::None {
-                    if let Some(ex) = f.extras.as_deref() {
-                        let clear_left = clears(s.clear, true, parent_writing.direction);
-                        let clear_right = clears(s.clear, false, parent_writing.direction);
-                        for (want, max_bottom) in [
-                            (clear_left, ex.clear_bottom[0]),
-                            (clear_right, ex.clear_bottom[1]),
-                        ] {
-                            if want {
-                                if let Some(abs_bottom) = max_bottom {
-                                    self.clears = true;
-                                    let bottom = abs_bottom - origin.y;
-                                    if bottom > self.y {
-                                        self.clearance =
-                                            Some(self.clearance.map_or(bottom, |v| v.max(bottom)));
-                                    }
-                                }
-                            }
+                if let Some(ex) = f.extras.as_deref().filter(|_| s.clear != ClearSide::None) {
+                    let mut bottom = f.space.clearance_floor;
+                    let mut local = false;
+                    for (i, edge) in ex.clear_bottom.into_iter().enumerate() {
+                        if clears(s.clear, i == 0, parent_writing.direction) {
+                            bottom = bottom.max(edge);
+                            local |= f.adjoins && ex.adjoining_floats & (1 << i) != 0;
                         }
                     }
-                }
-                if let Some(clear) = self.clearance {
-                    self.y = clear;
-                    self.adjoins = false;
+                    if let Some(bottom) = bottom {
+                        // Even a zero-height float moves with its adjoining margin.
+                        self.separates = local || !self.bfc && !f.adjoins;
+                        // Defer the floor only while a float on the other
+                        // side can still move with the adjoining margins.
+                        if !self.bfc && (self.separates || ex.adjoining_floats & FLOAT_SIDES == 0) {
+                            self.space.clearance_floor = Some(bottom);
+                        }
+                        // Once the parent's start clears its float, a child
+                        // with a negative margin tests its own clearance.
+                        let parent_fits = f
+                            .space
+                            .clearance_floor
+                            .is_some_and(|floor| f.space.margin_origin + sum(f.leading) >= floor);
+                        if !self.bfc && f.adjoins && !local && (!f.hypothetical() || parent_fits) {
+                            self.inherited_bottom = Some(bottom);
+                        } else if local || !f.hypothetical() && bottom > origin.y + self.y {
+                            self.y = bottom - origin.y;
+                            self.clearance = Some(self.y);
+                        }
+                    }
                 }
                 if self.float {
                     let float_top = f.extras.as_deref().and_then(|e| e.float_top);
@@ -899,15 +983,7 @@ impl Child {
                         required = required.max(available);
                     }
                 }
-                // A later float can close an inverted band. A gap of exactly
-                // zero still accepts a box whose fitted width is zero.
-                let closed = !self.float
-                    && self.r < self.l
-                    && f.extras
-                        .as_deref()
-                        .and_then(|e| e.float_top)
-                        .is_some_and(|top| top > self.y);
-                if closed || required > self.band_capacity(lm) {
+                if self.band_closed || required > self.band_capacity(lm) {
                     if let Some(next) = self.next {
                         self.y = next;
                         self.reset_band(f);
@@ -936,31 +1012,39 @@ impl Child {
                 self.offer_width(s, ctx.tree.style(ctx.node), width);
                 self.x = self.l + low;
                 if !self.bfc {
-                    let empty_leaf = !f.rects().is_empty()
-                        && ctx.tree.children(self.node).is_empty()
-                        && ctx.tree.text(self.node).is_empty()
-                        && !ctx.tree.has_measured_leaf(self.node);
-                    self.space.exclusions = if empty_leaf {
-                        None
-                    } else {
-                        f.exclusion_id(ctx)
-                    };
-                    self.space.clearance_floor = if let Some(clearance) = self.clearance {
-                        Some((origin.y + clearance).max(f.space.clearance_floor.unwrap_or(U::MIN)))
-                    } else {
-                        f.space.clearance_floor
-                    };
-                    self.space.margin_strut = if self.clearance.is_some() {
-                        margin(MarginStrut::default(), lm.block_start)
-                    } else {
-                        self.strut
-                    };
+                    self.space.margin_strut = self.strut;
+                    if !f.rects().is_empty() && has_children(ctx, self.node) {
+                        self.space.exclusions = f.exclusion_id(ctx);
+                        self.space.leading_margin_only = true;
+                        let sides = f.extras().adjoining_floats;
+                        if !f.adjoins {
+                            self.space.margin_origin = origin.y + self.base;
+                        } else if self.clearance.is_none() {
+                            self.space.margin_origin = f.space.margin_origin;
+                            self.space.adjoining_floats = sides;
+                        } else {
+                            // Clearing a moving float fixes the edge for
+                            // the whole chain, including empty descendants.
+                            self.space.margin_origin = f.space.margin_origin.min(origin.y);
+                            self.space.adjoining_floats = if sides & FLOAT_SIDES != 0 {
+                                CLEARED_START
+                            } else {
+                                0
+                            };
+                        }
+                        if !f.hypothetical() && (self.clearance.is_some() || f.adjoins) {
+                            self.space.bfc_offset =
+                                Some(point(origin.x + self.x, origin.y + self.y));
+                        }
+                    } else if self.clearance.is_some() {
+                        self.space.margin_strut = margin(MarginStrut::default(), lm.block_start);
+                    }
                 }
                 self.stage = Stage::Layout
             }
             Stage::Layout => {
                 self.stage = Stage::Receive;
-                return f.ask_box(ctx, self.node, self.space.clone());
+                return f.ask_box(ctx, self.node, self.space);
             }
             Stage::Receive => return self.answer(f, ctx),
             Stage::Export => {
@@ -971,15 +1055,7 @@ impl Child {
                         e.rect.x = e.rect.x + p.x;
                         e.rect.y = e.rect.y + p.y;
                     }
-                    let ex = f.extras();
-                    ex.float_bottom = ex.float_bottom.max(e.rect.y + e.rect.height - origin.y);
-                    ex.float_top = Some(ex.float_top.unwrap_or(U::MIN).max(e.rect.y - origin.y));
-                    let side_idx = usize::from(e.side != FloatSide::Left);
-                    let bottom = e.rect.y + e.rect.height;
-                    ex.clear_bottom[side_idx] =
-                        Some(ex.clear_bottom[side_idx].map_or(bottom, |b| b.max(bottom)));
-                    ex.rects.push(e);
-                    ex.dirty_exclusions = true;
+                    f.extras().add_float(e, origin.y);
                 } else {
                     f.phase = Phase::Children;
                 }
@@ -990,8 +1066,9 @@ impl Child {
 }
 
 #[cfg(all(test, debug_assertions))]
-mod work_seed {
+mod rescan {
     use super::*;
+    use crate::work_seed;
     use alloc::rc::Rc;
 
     /// Restarts a linear scan of every exclusion at each band probe, as a
@@ -1003,8 +1080,6 @@ mod work_seed {
 
     impl SolverFrame for Rescan {
         fn step(&mut self, ctx: &mut StepContext<'_>, budget: &mut Budget) -> FrameStep {
-            let held = budget.remaining.saturating_sub(1);
-            budget.remaining -= held;
             let probing = matches!(self.frame.flow.phase, Phase::Flow)
                 && self
                     .frame
@@ -1020,30 +1095,15 @@ mod work_seed {
                 }
                 self.frame.flow.exclusion_visits += visits;
             }
-            let step = self.frame.step(ctx, budget);
-            budget.remaining += held;
-            step
+            work_seed::step_once(&mut self.frame, ctx, budget)
         }
     }
 
     fn leaf() -> LeafMetrics {
         let px = |v: i32| U::from_raw(v * 64);
-        LeafMetrics {
-            size: [px(80), px(10)],
-            has_natural_size: true,
-            contributions: [
-                MinMaxSizes {
-                    min_content: px(20),
-                    max_content: px(80),
-                },
-                MinMaxSizes {
-                    min_content: px(10),
-                    max_content: px(10),
-                },
-            ],
-            ratio: None,
-            baseline: None,
-        }
+        let mut leaf = LeafMetrics::fixed([px(80), px(10)]);
+        leaf.contributions[0].min_content = px(20);
+        leaf
     }
 
     /// Exclusion probes of `n` stacked floats followed by `n` measured blocks
@@ -1079,38 +1139,11 @@ mod work_seed {
             tree.set_measured_leaf(node, tree.epoch(node), Some(Rc::new(leaf())))
                 .unwrap();
         }
-        let mut registry = SolverRegistry::new(block_factory);
-        registry.register_measured_leaves();
-        let registry = registry.with_configured_factory(move |q| {
-            let frame = BlockFrame::new(&q.kind);
-            let rescan = Rescan { frame, seeded };
-            (q.solver == Solver::Block).then(|| Ok(Box::new(rescan) as Box<dyn SolverFrame>))
-        });
-        let releases = LayoutReleases::default();
-        let mut job = releases.job(1, 1, tree, registry);
-        let available = [
-            Available::Definite(U::from_raw(100 * 64)),
-            Available::MaxContent,
-        ];
-        job.start(
-            root,
-            ConstraintSpace::root(available, EnvRevision(1)),
-            Solver::Block,
-        )
-        .unwrap();
         let mut visits = 0;
-        loop {
-            let mut budget = Budget::new(8);
-            let poll = job.step(&mut budget);
-            visits += budget.layout_work.exclusion_visits;
-            match poll {
-                Poll::Done(accepted) => {
-                    return (visits, job.arena().get(accepted.root).size.height);
-                }
-                Poll::Yielded => (),
-                other => panic!("{other:?}"),
-            }
-        }
+        let frame = move |frame| -> Box<dyn SolverFrame> { Box::new(Rescan { frame, seeded }) };
+        let record = |work: &LayoutWork| visits += work.exclusion_visits;
+        let height = work_seed::run((tree, root), (100, 8), frame, record, |_, f| f.size.height);
+        (visits, height)
     }
 
     /// Each float and each measured block probes the index at most twice,

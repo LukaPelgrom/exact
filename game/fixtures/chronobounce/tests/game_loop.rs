@@ -191,6 +191,10 @@ fn chronobounce_exercises_migration_foresight_rewind_audio_png_and_autosave() {
     AudioFacts::from_rendered(&rendered)
         .check(&AudioExpect::clean_audible())
         .expect("modal impacts audible and non-clipping");
+    // The bumper's 580 Hz body, 200 ms from tick 6, keeps its level on a device that
+    // averages the two channels.
+    let body = rendered.band(6 * 800..6 * 800 + 9_600, 500.0..=700.0);
+    assert!(body.stereo > 0.05 && body.mono == body.stereo, "{body:?}");
 
     // 6. Incremental dirty-page autosave parity (LLP 1183.019).
     let mut store = MemStore::default();

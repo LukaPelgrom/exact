@@ -16,7 +16,7 @@ component App:
           column navigationKey=`${e.id}` position="absolute" inset=0 navigationBar="auto" navigationScroll="places":
             header:
               h1 "Places"
-            list id="places" listStyle="inset-grouped" width="100%" height="100%" box-sizing="border-box" padding-top=(step == 1 ? "env(safe-area-inset-top)" : step == 2 || step == 4 ? "140px" : step == 3 ? "max(140px, var(--exact-safe-area-inset-top, 0px))" : step == 5 ? "max(16px, var(--exact-safe-area-inset-top, 0px))" : "0px"):
+            list id="places" listStyle="inset-grouped" width="100%" height=(step == 7 || step == 9 ? "90%" : "100%") background-color=(step == 9 ? "#ff0000" : "#e4ecf8") box-sizing="border-box" padding-top=(step == 1 ? "env(safe-area-inset-top)" : step == 2 || step == 4 ? "140px" : step == 3 ? "max(140px, var(--exact-safe-area-inset-top, 0px))" : step == 5 ? "max(16px, var(--exact-safe-area-inset-top, 0px))" : "0px"):
               section:
                 header position="sticky" top=0:
                   text "Peaks"

@@ -4,7 +4,7 @@ use crate::world::{Display, Event, Shown, Time, World, VIEW};
 use crate::{Command, Options, Run, Seed};
 use exact_game_core::Tick;
 use exact_game_core::{data, Game, InputEvent, InputKind, Owner, Player, PointerPhase as Phase};
-use exact_game_input::PointerButton;
+use exact_game_input::{Control, PointerButton};
 use exact_game_render_core::LookReport;
 use exact_game_session::{GamepadAxis as Axis, GamepadButton as PadButton, Held, Pad};
 use exact_gpu_device::{Command as GpuCommand, Frame, Span};
@@ -25,15 +25,27 @@ pub enum Line {
 
 const GRAMMAR: &str = "write `<tick> key <Code> down|up`, `button <Name> down|up`, `pointer <x> <y> down|move|up|cancel`, `lock granted|lost`, `motion <x> <y>`, `wheel <x> <y>`, `pad <index> joined <player>|left`, `pad <index> button <Name> down|up`, `pad <index> axis <Name> <value>`, `focus lost|gained`, `size <W>x<H> <scale>`, `args <hex>` or `draw <phase>`. At the first tick, before any steps, you can also write `held key <Code>`, `held button <Name>`, `held pad <index> joined <player>`, `held pad <index> button <Name>` or `held pad <index> axis <Name> <value>`";
 
-fn control(words: &[&str]) -> Option<Held> {
-    Some(match *words {
-        ["key", code] => Held::Key(code.into()),
+const KEY: &str = "use a case-sensitive key code such as `KeyA`, `Digit1`, `ArrowLeft` or `Space`";
+
+fn held_line(line: usize, words: &[&str]) -> Option<Line> {
+    let control = match *words {
+        ["key", code] => Held::Key(key(code)?),
         ["button", name] => Held::Button(PointerButton::parse(name)?),
         ["pad", i, "joined", p] => Held::Pad(i.parse().ok()?, Player(p.parse().ok()?)),
         ["pad", i, "button", b] => Held::PadButton(i.parse().ok()?, PadButton::parse(b)?),
         ["pad", i, "axis", a, v] => Held::PadAxis(i.parse().ok()?, Axis::parse(a)?, axis(v)?),
         _ => return None,
-    })
+    };
+    Some(Line::Held { line, control })
+}
+
+/// A live keyboard can send codes that no binding accepts. In a script they
+/// would silently leave the game unchanged.
+fn key(code: &str) -> Option<String> {
+    match Control::parse(code) {
+        Ok(Control::Key(code)) => Some(code),
+        _ => None,
+    }
 }
 
 fn line(n: usize, words: &[&str]) -> Option<Line> {
@@ -43,7 +55,7 @@ fn line(n: usize, words: &[&str]) -> Option<Line> {
     let names = ["down", "move", "up", "cancel"];
     let phase = |w| names.iter().position(|n| *n == w);
     let event = match *words {
-        ["key", code, d] => Event::Key(code.into(), down(d)?),
+        ["key", code, d] => Event::Key(key(code)?, down(d)?),
         ["lock", "granted"] => Event::PointerLock(true),
         ["lock", "lost"] => Event::PointerLock(false),
         ["motion", x, y] => Event::Motion([signed(x)?, signed(y)?]),
@@ -61,12 +73,7 @@ fn line(n: usize, words: &[&str]) -> Option<Line> {
             let pixels = |v: &str| number(v).map(|v| (v * scale).round() as u32);
             Event::Size([pixels(w)?, pixels(h)?], scale)
         }
-        ["held", ref words @ ..] => {
-            return Some(Line::Held {
-                line: n,
-                control: control(words)?,
-            })
-        }
+        ["held", ref words @ ..] => return held_line(n, words),
         ["draw", phase] => return Some(Line::Draw(number(phase)? as f32)),
         ["args", hex] if hex.len() % 2 == 0 => {
             let byte = |at: usize| u8::from_str_radix(hex.get(at..at + 2)?, 16).ok();
@@ -105,7 +112,11 @@ pub fn script(text: &str) -> Result<Vec<(u64, Line)>, String> {
         };
         let Some((tick, line)) = tick.parse().ok().zip(line(n + 1, words)) else {
             let (n, text) = (n + 1, text.trim());
-            return Err(format!("script line {n}: `{text}` refused; fix: {GRAMMAR}"));
+            let fix = match *words {
+                ["key", code, _] | ["held", "key", code] if key(code).is_none() => KEY,
+                _ => GRAMMAR,
+            };
+            return Err(format!("script line {n}: `{text}` refused; fix: {fix}"));
         };
         if out.last().is_some_and(|(last, _)| *last > tick) {
             return Err(format!("script line {}: fix: order lines by tick", n + 1));
@@ -280,6 +291,42 @@ impl Display for () {
 /// the script, drawing at each `draw` and at phase 1 after the last tick. The
 /// picture is drawn on the GPU when a screenshot or a report asks for it. A world
 /// that stays paused is refused with how to resume it.
+///
+/// Returns the [`World`] and [`Drawn`] in memory. To write the requested
+/// `screenshot`, `report`, `frames` and `save` files, pass both to [`write()`]
+/// as the command line does. `write` also keeps the world in the game's store,
+/// if it has one, and returns the text for `hash`.
+///
+/// ```
+/// use exact_game_native::{held, Command};
+/// # use exact_game_native::{Options, Start};
+/// # use exact_game_web_fixture::{Args, Drift, IDENTITY};
+///
+/// # fn main() -> Result<(), String> {
+/// # let options = Options::<Drift> {
+/// #     title: "Drift",
+/// #     start: Start::new(IDENTITY, Args::default()),
+/// #     bindings: None,
+/// #     size: [544.0, 544.0],
+/// # };
+/// let save = std::env::temp_dir().join(format!("held-run-{}.save", std::process::id()));
+/// # let _ = std::fs::remove_file(&save); // left by a failed run with this process id
+/// let command = Command { ticks: 30, save: Some(save.clone()), ..Command::default() };
+/// let (mut world, drawn) = held::run(&options, &command)?;
+/// assert!(!save.exists());
+/// held::write(&command, &mut world, &drawn)?;
+///
+/// let resume = Command { load: Some(save.clone()), ..Command::default() };
+/// let (_, resumed) = held::run(&options, &resume)?;
+/// assert_eq!(resumed.hash, drawn.hash);
+/// # std::fs::remove_file(save).map_err(|e| e.to_string())
+/// # }
+/// ```
+///
+/// In a development build, a grouped inspection (`--capture-at`) makes `run`
+/// write each earlier shot's screenshot and report itself, with the tick as an
+/// added extension (`shot.png.45`), and print its tick and hash on standard
+/// output. Call `write` for the final shot.
 #[cfg(feature = "wgpu")]
 pub fn run<G: Game>(options: &Options<G>, command: &Command) -> Result<(World, Drawn), String> {
     run_with::<crate::Wgpu, G>(options, command)
@@ -328,12 +375,7 @@ pub(crate) fn run_on_by<G: Game>(
     offscreen: &mut dyn FnMut([u32; 2]) -> Result<Box<dyn Display>, String>,
 ) -> Result<(World, Drawn), String> {
     let (display, events) = window.unzip();
-    let lines = command
-        .input
-        .as_deref()
-        .map(read_script)
-        .transpose()?
-        .unwrap_or_default();
+    let lines = command.input.as_deref().map_or(Ok(vec![]), read_script)?;
     #[cfg(debug_assertions)]
     if !command.capture_at.is_empty() && options.start.keeps_saves() {
         return Err("a persistent game can start each shot from a different save; fix: omit --grouped or use an inspect example without a store".into());
@@ -353,9 +395,10 @@ pub(crate) fn run_on_by<G: Game>(
         } else {
             &stored
         };
-        match options.start.supplies() && !seeded(Seed::LoadsBare) {
-            true => session.load(&session.with_content(bytes))?,
-            false => session.load(bytes)?,
+        if seeded(Seed::LoadsBare) {
+            session.load(bytes)?;
+        } else {
+            options.start.load_save(&mut session, bytes)?;
         }
     }
     let (size, scale) = (
@@ -406,11 +449,9 @@ pub(crate) fn run_on_by<G: Game>(
         held.push((line, control));
     }
     resume(&mut world, held)?;
-    let consumes = options.start.consumes();
-    if let Some(make) = consumes {
-        let reader = world.reader();
-        let consumer = world.session.read(|_| make(Run::Held, reader.clone()))?;
-        world.consume(reader, consumer);
+    let setup = options.start.consumer_setup();
+    if let Some(attach) = setup {
+        attach(&mut world, Run::Held, None)?;
         world.serve()?;
     }
     if let Some((at, _)) = lines.next_if(|(at, _)| *at < start) {
@@ -485,7 +526,7 @@ pub(crate) fn run_on_by<G: Game>(
                 break;
             }
             // A consumer is served each tick, as a live loop serves it each turn.
-            let step = if consumes.is_some() { 1 } else { next - at };
+            let step = if setup.is_some() { 1 } else { next - at };
             world.session.advance(step)?;
             world.serve()?;
             if now(&world) == at && !world.is(Seed::PausedEndsQuietly) {
@@ -499,8 +540,9 @@ pub(crate) fn run_on_by<G: Game>(
         }
         // An earlier shot leaves the remaining events for the shots after it.
         if let Some((at, _)) = lines.next_if(|_| stop == end) {
+            let ticks = lines.next_back().map_or(at, |(last, _)| last) - start;
             return Err(format!(
-                "script tick {at} is past the run's end at {end}; fix: raise --ticks"
+                "script tick {at} is past the run's end at {end}; fix: raise --ticks to {ticks}"
             ));
         }
         let (picture, render_workload) = draw(&mut world, 1.0, true, frames)?;
@@ -584,7 +626,7 @@ fn resume(world: &mut World, lines: Vec<(usize, Held)>) -> Result<(), String> {
 
 const MAX_REPORT_SEEN: usize = 4096;
 
-fn json_escape(text: &str) -> String {
+pub(super) fn json_escape(text: &str) -> String {
     let mut out = String::with_capacity(text.len() + 2);
     out.push('"');
     for ch in text.chars() {
@@ -636,7 +678,7 @@ fn format_owner(owner: &Owner) -> String {
 /// `Reported::each` are omitted.
 pub fn json(drawn: &Drawn) -> String {
     let mut counts = BTreeMap::new();
-    for p in drawn.picture.iter().flat_map(|p| p.chunks_exact(4)) {
+    for p in drawn.picture.iter().flat_map(|p| p.as_chunks::<4>().0) {
         *counts.entry([p[0], p[1], p[2], p[3]]).or_insert(0u64) += 1;
     }
     let join = |items: Vec<String>| items.join(",");
@@ -866,7 +908,8 @@ pub fn png(pixels: &[u8], [width, height]: [u32; 2], flipped: bool) -> Vec<u8> {
     out
 }
 
-/// Writes what a held command asks for; returns what goes to standard output.
+/// Writes the files requested by `command` and returns the text for standard
+/// output. Pass the world and result from the same held run.
 pub fn write(command: &Command, world: &mut World, drawn: &Drawn) -> Result<String, String> {
     write_with(
         command,

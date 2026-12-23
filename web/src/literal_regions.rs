@@ -29,6 +29,15 @@ fn scalar_read(plan: &Plan, i: &Instruction) -> bool {
     i.op == Op::LoadSlot && !load_router(plan, i)
 }
 
+fn string_choice(ops: &[Instruction]) -> bool {
+    shape(ops, &[Op::JumpIfFalse, Op::Str, Op::Jump, Op::Str])
+}
+
+fn string_test(ops: &[Instruction]) -> bool {
+    matches!(ops, [_, literal, test, choice @ .., end]
+        if literal.op == Op::Str && test.op == Op::Eq && string_choice(choice) && end.op == Op::Return)
+}
+
 fn entry_field(plan: &Plan, ops: &[Instruction], index: u64) -> bool {
     let Some((field, entry)) = ops.split_last() else {
         return false;
@@ -87,74 +96,6 @@ pub(crate) fn admitted(
             && matches!(code(plan, d.body).as_slice(),
             [input, top, end] if load_router(plan, input) && call(top, Stdlib::Top) && end.op == Op::Return)
     };
-    let forward = |a: &exact_plan::ActionsRow, ops: &[Instruction]| {
-        a.params.len == 1
-            && a.writes.len == 1
-            && plan
-                .type_(plan.param(a.params.iter().next().unwrap()).ty)
-                .kind
-                == TypeKind::String
-            && shape(
-                ops,
-                &[
-                    Op::LoadSlot,
-                    Op::LoadParam,
-                    Op::Call,
-                    Op::StoreSlot,
-                    Op::Return,
-                ],
-            )
-            && load_router(plan, &ops[0])
-            && ops[1].args[0] == 0
-            && call(&ops[2], Stdlib::Go)
-            && ops[3].args[0] == u64::from(router.0)
-    };
-    let press = |a: &exact_plan::ActionsRow, ops: &[Instruction]| {
-        a.params.is_empty()
-            && a.writes.len == 1
-            && !ops.iter().any(|i| load_router(plan, i))
-            && (shape(
-                ops,
-                &[Op::LoadSlot, Op::Number, Op::Add, Op::StoreSlot, Op::Return],
-            ) || matches!(ops, [value, store, end] if
-                    matches!(value.op, Op::Str | Op::Bool | Op::Number)
-                        && store.op == Op::StoreSlot && end.op == Op::Return)
-                || shape(
-                    ops,
-                    &[
-                        Op::LoadSlot,
-                        Op::Call,
-                        Op::Str,
-                        Op::Eq,
-                        Op::StoreSlot,
-                        Op::Return,
-                    ],
-                ) && call(&ops[1], Stdlib::Trim)
-                || shape(
-                    ops,
-                    &[
-                        Op::LoadSlot,
-                        Op::Call,
-                        Op::Call,
-                        Op::Number,
-                        Op::Gt,
-                        Op::JumpIfFalse,
-                        Op::Str,
-                        Op::Jump,
-                        Op::Str,
-                        Op::StoreSlot,
-                        Op::Return,
-                    ],
-                ) && call(&ops[1], Stdlib::Trim)
-                    && call(&ops[2], Stdlib::Length))
-    };
-    let input = |a: &exact_plan::ActionsRow, ops: &[Instruction]| {
-        a.params.len == 1
-            && a.writes.len == 1
-            && shape(ops, &[Op::LoadParam, Op::StoreSlot, Op::Return])
-            && ops[0].args[0] == 0
-            && slot_kind(plan, SlotsId(ops[1].args[0] as u32)) == TypeKind::String
-    };
     let validation = |a: &exact_plan::ActionsRow, ops: &[Instruction]| {
         a.params.is_empty()
             && (2..=7).contains(&a.writes.len)
@@ -196,17 +137,56 @@ pub(crate) fn admitted(
     };
     let action = |a: &exact_plan::ActionsRow, event: Option<EventKind>| {
         let ops = code(plan, a.body);
-        if event == Some(EventKind::Navigate) {
-            return forward(a, &ops);
+        let navigate = event == Some(EventKind::Navigate)
+            || a.writes.iter().any(|id| plan.write(id).slot == router);
+        let press = matches!(event, None | Some(EventKind::Press | EventKind::Submit));
+        if a.writes.len != 1 {
+            return !navigate && press && validation(a, &ops);
         }
-        if a.writes.iter().any(|id| plan.write(id).slot == router) {
-            return event.is_none() && forward(a, &ops);
+        let [value @ .., store, end] = ops.as_slice() else {
+            return false;
+        };
+        if store.op != Op::StoreSlot || end.op != Op::Return {
+            return false;
         }
-        match event {
-            Some(EventKind::Input) => input(a, &ops),
-            Some(EventKind::Press | EventKind::Submit) | None => {
-                press(a, &ops) || validation(a, &ops) || event.is_none() && input(a, &ops)
-            }
+        if navigate {
+            let [load, param, go] = value else {
+                return false;
+            };
+            return matches!(event, None | Some(EventKind::Navigate))
+                && a.params.len == 1
+                && plan
+                    .type_(plan.param(a.params.iter().next().unwrap()).ty)
+                    .kind
+                    == TypeKind::String
+                && load_router(plan, load)
+                && param.op == Op::LoadParam
+                && param.args[0] == 0
+                && call(go, Stdlib::Go)
+                && store.args[0] == u64::from(router.0);
+        }
+        if a.params.len == 1 && matches!(event, None | Some(EventKind::Input)) {
+            return matches!(value, [param] if param.op == Op::LoadParam && param.args[0] == 0)
+                && slot_kind(plan, SlotsId(store.args[0] as u32)) == TypeKind::String;
+        }
+        if !press || !a.params.is_empty() {
+            return false;
+        }
+        match value {
+            [literal] => matches!(literal.op, Op::Str | Op::Bool | Op::Number),
+            [slot, tail @ ..] if scalar_read(plan, slot) => match tail {
+                [trim, length, number, test, choice @ ..] => {
+                    call(trim, Stdlib::Trim)
+                        && call(length, Stdlib::Length)
+                        && number.op == Op::Number
+                        && test.op == Op::Gt
+                        && string_choice(choice)
+                }
+                [trim, text, test] => {
+                    call(trim, Stdlib::Trim) && text.op == Op::Str && test.op == Op::Eq
+                }
+                _ => shape(tail, &[Op::Number, Op::Add]),
+            },
             _ => false,
         }
     };
@@ -224,19 +204,8 @@ pub(crate) fn admitted(
         if b.kind == BindingKind::Style {
             // The compiler derives a link tint from its baked address.
             return b.id == StyleId::TextColor as u16
-                && shape(
-                    &ops,
-                    &[
-                        Op::Str,
-                        Op::Str,
-                        Op::Eq,
-                        Op::JumpIfFalse,
-                        Op::Str,
-                        Op::Jump,
-                        Op::Str,
-                        Op::Return,
-                    ],
-                )
+                && string_test(&ops)
+                && ops[0].op == Op::Str
                 && ["inherit", "LinkText"].iter().all(|value| {
                     [4, 6]
                         .iter()
@@ -248,31 +217,18 @@ pub(crate) fn admitted(
             return matches!(ops.split_last_chunk::<2>(), Some((entry, [convert, end]))
                 if entry_field(plan, entry, 0) && call(convert, Stdlib::ToString) && end.op == Op::Return);
         }
-        if prop == PropId::Text as u16 || prop == PropId::Value as u16 {
-            return matches!(ops.as_slice(),
-                [input, end] if end.op == Op::Return
-                    && (scalar_read(plan, input) || prop == PropId::Text as u16 && input.op == Op::LoadItem))
-                || prop == PropId::Text as u16
-                    && matches!(ops.as_slice(),
-                    [input, convert, end] if scalar_read(plan, input) && call(convert, Stdlib::ToString) && end.op == Op::Return);
+        let text = prop == PropId::Text as u16;
+        let invalid = prop == PropId::AccessibilityInvalid as u16;
+        match ops.as_slice() {
+            [input, end] if end.op == Op::Return => {
+                text && input.op == Op::LoadItem
+                    || (text || invalid || prop == PropId::Value as u16) && scalar_read(plan, input)
+            }
+            [input, convert, end] if end.op == Op::Return => {
+                (text || invalid) && scalar_read(plan, input) && call(convert, Stdlib::ToString)
+            }
+            _ => invalid && string_test(&ops) && scalar_read(plan, &ops[0]),
         }
-        prop == PropId::AccessibilityInvalid as u16
-            && (matches!(ops.as_slice(), [input, end] if scalar_read(plan, input) && end.op == Op::Return)
-                || matches!(ops.as_slice(), [input, convert, end]
-                    if scalar_read(plan, input) && call(convert, Stdlib::ToString) && end.op == Op::Return)
-                || shape(
-                    &ops,
-                    &[
-                        Op::LoadSlot,
-                        Op::Str,
-                        Op::Eq,
-                        Op::JumpIfFalse,
-                        Op::Str,
-                        Op::Jump,
-                        Op::Str,
-                        Op::Return,
-                    ],
-                ) && scalar_read(plan, &ops[0]))
     };
     let table = plan.route_table();
     let links = |(site, node): (usize, exact_plan::NodesRow)| {

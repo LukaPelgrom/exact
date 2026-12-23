@@ -260,14 +260,14 @@ fn missing_or_malformed_zone_locale_and_time_keep_safe_defaults() {
         assert_eq!(read_text(&mirror, "resolved"), "en-US");
     }
 
-    // Out-of-range or non-finite time fields are ignored without corrupting valid place fields.
-    for (epoch, offset) in [
-        (f64::NAN, 480.0),
-        (-1.0, 480.0),
-        (f64::INFINITY, 480.0),
-        (1_700_000_000_000.0, 1081.0),
-        (1_700_000_000_000.0, -1081.0),
-        (1_700_000_000_000.0, f64::NAN),
+    // An out-of-range or non-finite time field keeps its default and leaves the others alone.
+    for (epoch, offset, shown) in [
+        (f64::NAN, 480.0, ("0", "480")),
+        (-1.0, 480.0, ("0", "480")),
+        (f64::INFINITY, 480.0, ("0", "480")),
+        (1_700_000_000_000.0, 1081.0, ("1700000000000", "0")),
+        (1_700_000_000_000.0, -1081.0, ("1700000000000", "0")),
+        (1_700_000_000_000.0, f64::NAN, ("1700000000000", "0")),
     ] {
         let mut session = Session::boot_with_inputs(
             &plan,
@@ -280,8 +280,8 @@ fn missing_or_malformed_zone_locale_and_time_keep_safe_defaults() {
         .unwrap();
         let mut mirror = Mirror::default();
         mirror.apply(&session.take_and_acknowledge_delta().expect("initial delta"));
-        assert_eq!(read_text(&mirror, "epoch"), "0");
-        assert_eq!(read_text(&mirror, "offset"), "0");
+        assert_eq!(read_text(&mirror, "epoch"), shown.0);
+        assert_eq!(read_text(&mirror, "offset"), shown.1);
         assert_eq!(read_text(&mirror, "zone"), "Asia/Tokyo");
         assert_eq!(read_text(&mirror, "locale"), "ja-JP");
     }
@@ -368,6 +368,15 @@ fn runtime_refresh_updates_exact_time_subtracts_elapsed_and_suppresses_jitter() 
         15_000,
     ));
     assert!(session.take_and_acknowledge_delta().is_none());
+
+    // A sample without a time moves the offset and keeps the launch time.
+    assert!(session.refresh_wall_clock(
+        sample(f64::NAN, -150.0, "America/St_Johns", "fr-CA", "en-CA"),
+        20_000,
+    ));
+    mirror.apply(&session.take_and_acknowledge_delta().expect("offset delta"));
+    assert_eq!(read_text(&mirror, "epoch"), "1765883820000");
+    assert_eq!(read_text(&mirror, "offset"), "-150");
 
     // Static plan without exactTime() ignores launch seed and runtime refresh cleanly.
     let static_plan = compile_plan(STATIC_APP);
@@ -566,11 +575,14 @@ fn android_wall_clock_kotlin_and_build_script_contracts_hold() {
     assert!(build_sh.contains("--cfg exact_wall_clock"));
     assert!(build_sh.contains("ExactWallClockStub.kt"));
     assert!(build_sh.contains("clock/ExactWallClock.kt"));
+    assert!(build_sh.contains("clock/OffsetWake.kt"));
+    assert!(build_sh.contains("clock/OffsetWakeStub.kt"));
     assert!(build_sh.contains("--has-bundle-version"));
     assert!(build_sh.contains("clock/InstalledVersion.kt"));
     assert!(build_sh.contains("clock/InstalledVersionStub.kt"));
     assert!(build_sh.contains("Java_exact_android_WallClockNative_*;"));
     assert!(build_sh.contains("ExactWallClockStubKt.class"));
+    assert!(build_sh.contains("OffsetWakeStubKt.class"));
     assert!(proguard.contains("exact.android.WallClockNative"));
     assert!(jni_rs.contains("Java_exact_android_WallClockNative_create"));
     assert!(jni_rs.contains("Java_exact_android_WallClockNative_refresh"));

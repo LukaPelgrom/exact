@@ -27,6 +27,25 @@ fn seeded_non_rust_files_cannot_hide_added_conflicts() {
     }
 }
 
+/// Git writes a name with a byte past ASCII C-quoted unless told not to
+/// (`core.quotePath`); such a name, added or edited, is read like any other.
+#[test]
+fn seeded_non_ascii_names_cannot_hide_added_conflicts() {
+    let repo = Repo::new();
+    let edited = "leaf/Tokens \u{2014} Dark.md";
+    repo.write(edited, "title\n");
+    repo.commit();
+    let found = markers(&repo, |r| {
+        r.write(edited, &format!("title\n{BLOCK}"));
+        r.write("leaf/caf\u{e9}.json", &format!("title\n{BLOCK}"));
+        r.write("leaf/with space \u{e9}.txt", &format!("title\n{BLOCK}"));
+    });
+    assert_eq!(found.len(), 9, "{found:?}");
+    for file in [edited, "leaf/caf\u{e9}.json", "leaf/with space \u{e9}.txt"] {
+        assert!(found.iter().any(|f| f.reason.starts_with(&format!("{file}:2:"))), "{found:?}");
+    }
+}
+
 #[test]
 fn seeded_old_lines_cannot_make_this_changes_markers() {
     let repo = Repo::new();

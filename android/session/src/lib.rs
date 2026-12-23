@@ -17,8 +17,8 @@ mod handles;
 pub mod jni;
 /// Application state shared by its handles.
 pub struct App {
-    plan: Plan,
-    #[allow(dead_code)]
+    plan: Arc<Plan>,
+    #[cfg(feature = "ibex-carrier")]
     bytes: Box<[u8]>,
     files_dir: PathBuf,
     cache_dir: PathBuf,
@@ -44,10 +44,19 @@ pub fn app_create(
     files_dir: PathBuf,
     cache_dir: PathBuf,
 ) -> Result<Arc<App>, String> {
-    let plan =
-        Plan::decode(bytes).map_err(|error| format!("load the app's baked plan: {error}"))?;
+    app_create_product::<{ exact_plan::table_id::ALL_MASK }, false>(bytes, files_dir, cache_dir)
+}
+
+fn app_create_product<const TABLES: u128, const PAGED: bool>(
+    bytes: &[u8],
+    files_dir: PathBuf,
+    cache_dir: PathBuf,
+) -> Result<Arc<App>, String> {
+    let plan = Plan::decode_product::<TABLES, PAGED>(bytes)
+        .map_err(|error| format!("load the app's baked plan: {error}"))?;
     Ok(Arc::new(App {
-        plan,
+        plan: Arc::new(plan),
+        #[cfg(feature = "ibex-carrier")]
         bytes: bytes.into(),
         files_dir,
         cache_dir,

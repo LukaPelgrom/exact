@@ -129,8 +129,9 @@ pub(super) fn refusals_with(
     work: &crate::work::Work,
     tools: &[(&str, &Path)],
 ) -> Result<Vec<(String, usize, &'static str, String)>, String> {
-    let diff =
-        ["git", "diff-tree", "-r", "-p", "-U0", "--no-renames", "--no-color", base, tree, "--"];
+    // `core.quotepath=0`: names past ASCII come unquoted, as `additions` reads them.
+    let diff = ["git", "-c", "core.quotepath=0", "diff-tree", "-r", "-p", "-U0", "--no-renames"];
+    let diff = [&diff[..], &["--no-color", base, tree, "--"]].concat();
     let diff = work.capture_lossy(root, &diff, &[], deadline)?;
     let added = additions(&diff)?;
     let mut refusals = Vec::new();

@@ -51,16 +51,6 @@ fn migrated_load(
         continued,
     )
 }
-macro_rules! refusals {
-    ($( $name:ident ($($arg:ident : $ty:ty),*) = $code:literal : $message:literal; )*) => {
-        $(pub(crate) fn $name($($arg: $ty),*) -> crate::data::refusal::Fragment {
-            #[cfg(not(all(target_arch = "wasm32", not(debug_assertions))))]
-            { crate::data::refusal::Fragment::new(format!($message), $code, vec![$($arg.into()),*]) }
-            #[cfg(all(target_arch = "wasm32", not(debug_assertions)))]
-            { crate::data::refusal::Fragment::delivery($code, vec![$($arg.into()),*]) }
-        })*
-    };
-}
 refusals! {
     invalid_continuation(old_logic: u64, old_content: u64, current_logic: u64, current_content: u64, expected_logic: u64, expected_content: u64) = "E0138": "identity ({old_logic:#018x}, {old_content:#018x}) continues into ({current_logic:#018x}, {current_content:#018x}), conflicting with ({expected_logic:#018x}, {expected_content:#018x}); list each earlier identity once, directly under the build identity, with every step needed to reach it";
     invalid_chain(logic: u64, content: u64, target_logic: u64, target_content: u64) = "E0139": "chained migration from ({logic:#018x}, {content:#018x}) toward ({target_logic:#018x}, {target_content:#018x}) is invalid (cycle, fork, unreachable target, duplicate source, or incompatible typed hop); provide a single acyclic chain converging to the build identity";
@@ -407,7 +397,7 @@ impl<'a> Plan<'a> {
             }
             let mut wire = Wire::default();
             if let Some((shape, _)) = step.shapes() {
-                p.now.evolved(shape, p.id, &mut wire)?;
+                evolved(&p.now, shape, p.id, &mut wire)?;
             }
             p.steps.push((step, wire));
             let Some(id) = step.destination() else {
@@ -426,9 +416,9 @@ impl<'a> Plan<'a> {
         }
         Ok(p)
     }
-    fn finish<const REPORT: bool>(&mut self, now: Shape) -> Result<Wire, DecodeError> {
+    fn finish<const REPORT: bool>(&mut self, now: Shape) -> Result<Wire, LoadError> {
         let mut wire = Wire::default();
-        self.now.evolved(&now, self.id, &mut wire)?;
+        evolved(&self.now, &now, self.id, &mut wire)?;
         if REPORT {
             self.convert = Some(std::mem::replace(&mut self.now, now));
         }

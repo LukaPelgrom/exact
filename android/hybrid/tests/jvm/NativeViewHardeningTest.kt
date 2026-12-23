@@ -1257,7 +1257,7 @@ internal object NativeViewHardeningTest {
         )
         for ((x, y) in probes) {
             val base = CanvasAccessibility.hitVirtualAt(s, x, y, 300f, 400f, nativeViewsEnabled = false)
-            val nv = hitVirtualAtNativeViews(
+            val nv = hitVirtualAtWithTransforms(
                 scene = s,
                 xDp = x,
                 yDp = y,
@@ -1275,7 +1275,7 @@ internal object NativeViewHardeningTest {
             val baseDlg = CanvasAccessibility.hitVirtualAt(
                 s, x, y, 160f, 120f, renderRootOverride = 9, nativeViewsEnabled = false,
             )
-            val nvDlg = hitVirtualAtNativeViews(
+            val nvDlg = hitVirtualAtWithTransforms(
                 scene = s,
                 xDp = x,
                 yDp = y,

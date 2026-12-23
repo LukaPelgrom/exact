@@ -224,11 +224,15 @@ component Home
     text "Home"
 
 component Edit
+  state count = 0
+  action increment
+    count = count + 1
   view
     column width="100%" height="100%"
       scroll flex=1 min-height=0 padding-top="max(16px, var(--exact-safe-area-inset-top, 0px))" padding-bottom="var(--exact-safe-area-inset-bottom, 0px)"
         column height=960
-          text "Sheet"
+          button press=increment
+            text `Sheet ${count}`
 
 component NotFound
   view
@@ -408,6 +412,55 @@ component NotFound
             assert_eq!(exact_session_update_owner(session, owner, sample), 0);
             assert!(exact_session_take(session).is_null());
         }
+        // The sheet can lay out between a press and its scheduled input callback.
+        let controller = || {
+            exact_apple_session::exact_session_update_controller(
+                session,
+                owner,
+                &report,
+                Default::default(),
+                ptr::null(),
+            )
+        };
+        assert_eq!(controller(), 1);
+        let present = |expected: &[u8]| {
+            let revision = exact_session_take(session);
+            assert!(!revision.is_null());
+            assert!(exact_snapshot_apply(snap, revision));
+            let h = *exact_revision_header(revision);
+            assert!(exact_session_acknowledge(
+                session,
+                &Acknowledgement::new(h.session, h.revision, h.generation)
+            ));
+            exact_revision_release(revision);
+            let mut count = 0;
+            let nodes = exact_snapshot_all(snap, &mut count);
+            assert!(core::slice::from_raw_parts(nodes, count).iter().any(|&id| {
+                let mut len = 0;
+                let text = exact_apple_session::exact_snapshot_text(snap, id, &mut len);
+                core::slice::from_raw_parts(text, len) == expected
+            }));
+            h.revision
+        };
+        let shown = present(b"Sheet 0");
+        assert_eq!(controller(), 0);
+        let nodes = exact_snapshot_all(snap, &mut count);
+        let button = core::slice::from_raw_parts(nodes, count)
+            .iter()
+            .map(|&id| &*exact_snapshot_node(snap, id))
+            .find(|node| node.flags & exact_scene::flag::PRESSABLE != 0)
+            .unwrap();
+        let target = exact_scene::Target::new(shown, button.node, button.generation);
+        assert!(exact_apple_session::exact_session_press(session, &target));
+        assert_eq!(
+            controller(),
+            1,
+            "publish the press drained by an idle report"
+        );
+        present(b"Sheet 1");
+        assert_eq!(controller(), 0);
+        assert!(exact_session_take(session).is_null());
+
         // Invalid bounds return -1 (refused, P13).
         assert_eq!(
             exact_session_set_modal_bounds(session, modal.modal_group, -1.0, 385.0),

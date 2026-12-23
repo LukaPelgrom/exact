@@ -570,7 +570,9 @@ func rulingChecks(_ fixture: [String: Any], _ host: SessionView) -> [String] {
   }
   for sample in fixture["webPixels"] as? [[Any]] ?? [] {
     let id = (sample[0] as! NSNumber).uint32Value
-    guard let layer = host.layers[id], layer.bounds.width > 0, layer.bounds.height > 0 else {
+    guard let layer = host.layers[id] ?? host.views[id]?.layer,
+      layer.bounds.width > 0, layer.bounds.height > 0
+    else {
       failures.append("web paint has no platform drawing")
       continue
     }

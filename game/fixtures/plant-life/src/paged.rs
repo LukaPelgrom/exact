@@ -54,9 +54,13 @@ macro_rules! map {
 
 map!(
     /// The schedule's events by when they are due.
-    Queue, QueueEntry(due: crate::schedule::Due, event: crate::schedule::Event), "plant-life.queue-entry"
+    Queue,
+    QueueEntry(due: crate::schedule::Due, event: crate::schedule::Event),
+    "plant-life.queue-entry"
 );
 map!(
     /// The plant on each occupied plot, by the plot's key.
-    Tiles, TileEntry(key: u32, plant: exact_game_core::Entity), "plant-life.tile-entry"
+    Tiles,
+    TileEntry(key: u32, plant: exact_game_core::Entity),
+    "plant-life.tile-entry"
 );

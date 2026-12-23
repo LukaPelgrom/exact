@@ -61,6 +61,9 @@ pub struct Admitted<const DATA: bool, const SELECT: u32> {
     /// A development reload supplies its visits before guards and initial tasks run.
     #[cfg(not(exact_core_product))]
     pub reload_router: Option<Box<exact_core_eval::routes::Router>>,
+    /// Keep the latest arguments and send count for authored test assertions.
+    #[cfg(not(exact_core_product))]
+    pub watch_sends: bool,
     #[cfg(not(exact_core_no_std))]
     pub(super) settings: Option<alloc::sync::Arc<dyn hooks::RootSettings>>,
 }
@@ -77,6 +80,8 @@ impl<const DATA: bool, const SELECT: u32> Admitted<DATA, SELECT> {
             used: admission.used,
             #[cfg(not(exact_core_product))]
             reload_router: None,
+            #[cfg(not(exact_core_product))]
+            watch_sends: false,
             #[cfg(not(exact_core_no_std))]
             settings: None,
         })

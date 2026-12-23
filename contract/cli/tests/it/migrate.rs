@@ -12,6 +12,18 @@ fn migrate(file: &std::path::Path) {
     assert!(output.status.success(), "{output:?}");
 }
 
+fn refused(app: &App, source: &str) -> String {
+    let path = app.write("app.contract", source);
+    let output = Command::new(env!("CARGO_BIN_EXE_contract"))
+        .args(["migrate", "app.contract"])
+        .current_dir(&app.0)
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(std::fs::read_to_string(path).unwrap(), source);
+    String::from_utf8(output.stderr).unwrap()
+}
+
 #[test]
 fn migration_distinguishes_a_conditional_mutation_from_a_misplaced_task() {
     let app = App::new("migrate-child-tasks");
@@ -55,6 +67,21 @@ component Clock:
     let warnings = contract::CompileSession::new().migration_task_warnings(&path, []);
     assert_eq!(warnings.len(), 1, "{warnings:?}");
     assert!(warnings[0].contains("`task refresh`"), "{warnings:?}");
+
+    // The converted `shape` takes a line more than the authored one.
+    let before = format!("shape Note\n  id: string\n{source}");
+    let after = contract::migrate_source(&before).unwrap();
+    let line = 1 + before
+        .lines()
+        .position(|l| l == "  task refresh mount:")
+        .unwrap();
+    let edit = (path.clone(), before, after);
+    let warnings = contract::CompileSession::new().migration_task_warnings(&path, [edit]);
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert!(
+        warnings[0].starts_with(&format!("app.contract:{line}:3: ")),
+        "{warnings:?}"
+    );
 }
 
 #[test]
@@ -555,19 +582,27 @@ fn migration_refuses_properties_whose_value_or_read_would_move() {
             "{source}: {errors:?}"
         );
     }
-    let source = "component App:\n  state v = \"blue\"\n  view:\n    column --first=\"red\":\n      column --second=v\n";
+    let source = "component App:\n  state v = \"blue\"\n  view:\n    column --first=\"red\":\n      text \"été\" --second=v\n";
     let legacy = format!("shape Meal\n  title: string\n\n{source}");
     let refusal = contract::migrate_source(&legacy).unwrap_err().remove(0);
-    assert_eq!((refusal.span.line, refusal.span.col), (8, 14));
-    let path = app.write("app.contract", source);
-    let output = Command::new(env!("CARGO_BIN_EXE_contract"))
-        .arg("migrate")
-        .arg(&path)
-        .output()
-        .unwrap();
-    assert!(!output.status.success());
-    assert!(String::from_utf8_lossy(&output.stderr).contains("5:14"));
-    assert_eq!(std::fs::read_to_string(path).unwrap(), source);
+    assert_eq!((refusal.span.line, refusal.span.col), (8, 20));
+    let error = refused(&app, source);
+    assert!(
+        error.starts_with("app.contract:5:18 [migrate-scoped-property]"),
+        "{error}"
+    );
+}
+
+#[test]
+fn migration_omits_the_source_position_for_a_converted_error() {
+    let app = App::new("migrate-converted");
+    let error = refused(
+        &app,
+        "component App:\n  view:\n    column(--pad=4, gap=2)\n",
+    );
+    assert!(error.starts_with(
+        "app.contract: [syntax-expected-expression] At line 3, column 12 after the syntax conversion, "
+    ), "{error}");
 }
 
 #[test]
@@ -594,4 +629,135 @@ fn press_feedback_keeps_block_children_and_trailing_attributes() {
         assert_eq!(contract::migrate_source(&after).unwrap(), after);
         assert_eq!(contract::compile(&after).unwrap().encode(), expected);
     }
+}
+
+#[test]
+fn migration_reports_each_inset_capture_at_its_original_declaration() {
+    let source = r#"shape Place
+  title: string
+
+component App
+  view
+    main --top="var(--exact-safe-area-inset-top, 0px)"
+      Child()
+      column --top="var(--exact-safe-area-inset-top)" --right="var(--exact-safe-area-inset-right)"
+        --left="var(--exact-safe-area-inset-left)" --bottom="max(0px, var(--exact-safe-area-inset-bottom))"
+        --ink="red" --resolved="var(--ink, var(--exact-safe-area-inset-top))"
+        text "Corner" top="var(--top)" color="var(--resolved)"
+
+component Child
+  view
+    text "Title"
+"#;
+    let errors = contract::migrate_source(source).unwrap_err();
+    let expected = [
+        (6, "top"),
+        (8, "top"),
+        (8, "right"),
+        (9, "left"),
+        (9, "bottom"),
+    ];
+    assert_eq!(errors.len(), expected.len(), "{errors:?}");
+    for (issue, (line, edge)) in errors.iter().zip(expected) {
+        let row = source.lines().nth(line - 1).unwrap();
+        let col = row.find(&format!("--{edge}=")).unwrap() + 1;
+        assert_eq!(issue.id, "migrate-scoped-property");
+        assert!(issue.message.contains(&format!("--{edge}")));
+        assert_eq!(
+            (issue.span.line as usize, issue.span.col as usize),
+            (line, col)
+        );
+        assert!(issue
+            .message
+            .contains(&format!("env(safe-area-inset-{edge})")));
+    }
+}
+
+#[test]
+fn migration_limits_inset_diagnostics_and_keeps_the_original_file() {
+    let app = App::new("inset-captures");
+    let mut source = String::from("component App\n  view\n    column --ink=\"red\"\n");
+    for _ in 0..=contract::MAX_DIAGNOSTICS {
+        source.push_str("      column --gap=\"var(--exact-safe-area-inset-bottom)\"\n");
+    }
+    let errors = refused(&app, &source);
+    assert_eq!(
+        errors.matches("[migrate-scoped-property]").count(),
+        contract::MAX_DIAGNOSTICS
+    );
+}
+
+#[test]
+fn migration_places_a_refusal_on_its_own_occurrence_of_repeated_or_rewritten_text() {
+    // `@` surrounds the reported text, which also stands elsewhere in the converted file.
+    for body in [
+        r##"
+    column width=`${wide}`
+      column --pad="4px"
+        column width=@`${wide}`@
+      column width=`${wide}`
+"##,
+        r##"
+    text "a" color=(on and wide == "1px" ? "red" : wide)
+    column --pad="4px"
+      text `${on and off}` color=(on and off ? "red" : @wide@)
+"##,
+        r##"
+    text "a" color=(wide + "b")
+    column --pad="4px"
+      text "a" color=@(@wide +
+        "b")
+"##,
+        r##"
+    text "a" color=length(trim(wide))
+    column --pad="4px"
+      text "é" opacity=@length(trim(wide))@
+"##,
+        r##"
+    text "a" color=length(trim(wide))
+    column --pad="4px"
+      text "é" opacity=@length@(
+        trim(wide)
+      )
+"##,
+        r##"
+    button press=go -exact-press-color=wide
+      text wide
+    column --pad="4px"
+      button press=go -exact-press-color=@wide@ padding=4
+        text wide
+"##,
+    ] {
+        let marked = format!(
+            "shape Note\n  id: string\n\ncomponent App\n  state wide = \"1px\"\n  view{body}"
+        );
+        let source = marked.replace('@', "");
+        let parts: Vec<_> = marked.split('@').collect();
+        let line = parts[0].matches('\n').count() + 1;
+        let col = parts[0].len() - parts[0].rfind('\n').unwrap();
+        let errors = contract::migrate_source(&source).unwrap_err();
+        let [error] = errors.as_slice() else {
+            panic!("{errors:?}");
+        };
+        assert_eq!(error.id, "migrate-scoped-property");
+        assert!(
+            error.message.starts_with("make the computed style"),
+            "{error:?}"
+        );
+        let span = error.span;
+        assert_eq!(
+            [span.line, span.col, span.end_col],
+            [line, col, col + parts[1].len()].map(|n| n as u32),
+            "{source}"
+        );
+    }
+}
+
+#[test]
+fn migration_writes_an_inlined_control_character_as_an_escape_contract_reads() {
+    let source = "component App:\n  view:\n    column --pad=\"a\\u{8}b\":\n      text \"a\" font-family=\"var(--pad)\"\n";
+    assert_eq!(
+        contract::migrate_source(source).unwrap(),
+        "component App:\n  view:\n    column:\n      text \"a\" font-family=\"a\\u{8}b\"\n"
+    );
 }

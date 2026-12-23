@@ -51,10 +51,37 @@ component App
         assert_eq!(selection::viewport(&plan), needs_insets);
         assert_eq!(selection::appkit_viewport(&plan), needs_insets);
         assert_eq!(owner_policy(&plan).enabled, needs_insets);
-        assert!(!owner_policy(&plan).inset_padding);
-        assert!(!owner_policy(&plan).regions);
+        assert!(!owner_policy(&plan).insets.padding);
+        assert!(!owner_policy(&plan).insets.regions);
         let margins = contract::compile(&source.replace("safeArea:", "layoutMargins:")).unwrap();
-        assert_eq!(owner_policy(&margins).regions, needs_insets);
+        assert_eq!(owner_policy(&margins).insets.regions, needs_insets);
+    }
+}
+
+#[test]
+fn geometry_insets_combine_independent_targets_in_either_order() {
+    let source = r#"
+type Insets = { top: number }
+type Region = { active: bool }
+type Corners = { safeAreaCorners: Insets? }
+type Edges = { safeArea: Insets? }
+type Card = { observations: Corners? }
+type Page = { observations: Edges?, regions: Region[]? }
+component App
+  resource card = exactGeometry("card") as shape FIRST
+  resource page = exactGeometry("page") as shape SECOND
+  view
+    column id="page"
+      text "Contents" id="card"
+"#;
+    for (first, second) in [("Card", "Page"), ("Page", "Card")] {
+        let plan =
+            contract::compile(&source.replace("FIRST", first).replace("SECOND", second)).unwrap();
+        let fixed = owner_policy(&plan);
+        let loaded = exact_apple_session::inset_readers::inset_readers(&plan);
+        assert!(fixed.enabled && fixed.insets.regions && fixed.insets.reserved);
+        assert!(loaded.controller && loaded.regions && loaded.reserved);
+        assert!(!fixed.view_geometry && !fixed.insets.padding && !loaded.padding);
     }
 }
 
@@ -75,7 +102,7 @@ component App
     .unwrap();
     assert!(owner_policy(&plan).chain);
     assert!(owner_policy(&plan).enabled);
-    assert!(!owner_policy(&plan).regions);
+    assert!(!owner_policy(&plan).insets.regions);
     assert_eq!(selection::appkit_window_insets(&plan), (true, true));
     let plain = contract::compile("component App\n  view\n    text \"Plain\"\n").unwrap();
     assert!(!owner_policy(&plain).chain);
@@ -135,7 +162,7 @@ component App
         assert_eq!(out.contains("KeyboardHost.keyboardGuide(in:"), followed);
         assert_eq!(out.contains("activeWhenNearEdge:"), tracking, "{field}");
         assert_eq!(out.contains("activeWhenAwayFrom:"), tracking, "{field}");
-        assert!(!policy.regions && !policy.chain && !policy.inset_padding);
+        assert!(!policy.insets.regions && !policy.chain && !policy.insets.padding);
     }
 }
 
@@ -282,7 +309,7 @@ component App
         assert_eq!(policy.sidebar, sidebar);
         assert!(!policy.bar_width);
         assert!(!policy.chain);
-        assert!(!policy.owner_keyboard && !policy.regions && !policy.inset_padding);
+        assert!(!policy.owner_keyboard && !policy.insets.regions && !policy.insets.padding);
         assert!(!selection::native_chain(&plan));
         assert_eq!(selection::appkit_window_insets(&plan), (false, false));
     }
@@ -322,10 +349,13 @@ fn a_reloaded_plan_can_start_reading_native_view_guides() {
             hooks.emit(&mut out);
             for entry in [
                 "exact_session_reads_native_hierarchy",
+                "func wantsReserved(_ view: SessionView) -> Bool { loadedRoutes(view)?.insets.reserved == true }",
+                "func usesOwnerRegions(_ view: SessionView) -> Bool { loadedRoutes(view)?.insets.regions == true }",
+                "func usesScrollPadding(_ view: SessionView) -> Bool { loadedRoutes(view)?.insets.padding == true }",
                 "route != 0 && usesLoadedOwners(view)",
                 "func usesOwnerViewport(_ view: SessionView) -> Bool { usesLoadedOwners(view, routed: true) }",
                 "func usesScrollTerms(_ view: SessionView) -> Bool { usesLoadedOwners(view) }",
-                "view.scheduleOwnerReport(c)",
+                "view.scheduleOwnerReport(c, layout: layout)",
                 "exact_session_next_view_geometry(",
                 "exact_session_update_view_geometry(",
                 "FoldHost.sampleRegions(of: view",
@@ -350,6 +380,7 @@ fn a_reloaded_plan_can_start_reading_native_view_guides() {
 fn view_observations_select_only_requested_native_measurements() {
     for (field, selected) in [
         ("safeArea", false),
+        ("safeAreaCorners", false),
         ("systemMinimumLayoutMargins", false),
         ("layoutMargins", true),
         ("layoutMarginsCorners", true),
@@ -371,6 +402,11 @@ component App
             .replace("FIELD", field),
         )
         .unwrap();
+        let regions = field == "safeAreaCorners" || selected && field != "readableContentGuide";
+        let loaded = exact_apple_session::inset_readers::inset_readers(&plan);
+        assert!(loaded.controller, "{field}");
+        assert_eq!(loaded.regions, regions, "{field}");
+        assert_eq!(owner_policy(&plan).insets.regions, regions, "{field}");
         let hooks = crate::build::swift_hooks::SwiftHooks {
             owner: owner_policy(&plan),
             viewport: true,
@@ -472,6 +508,11 @@ fn controller_minimum_selects_only_the_controller_writer() {
     for (input, enabled) in [
         ("", false),
         (r#"-exact-layout-margins="2""#, false),
+        (r#"-exact-additional-safe-area="20px""#, false),
+        (
+            r#"navigationKey="route" -exact-additional-safe-area="20px""#,
+            true,
+        ),
         (
             r#"-exact-respects-system-minimum-layout-margins="false""#,
             true,
@@ -486,7 +527,7 @@ fn controller_minimum_selects_only_the_controller_writer() {
         ),
     ] {
         let plan = contract::compile(&format!(
-            "component App\n  view\n    column {input}\n      text \"Body\"\n"
+            "component App\n  view\n    main navigationKey=\"root\"\n      column {input}\n        text \"Body\"\n"
         ))
         .unwrap();
         let hooks = crate::build::swift_hooks::SwiftHooks {
@@ -603,7 +644,7 @@ component App
     let policy = owner_policy(&plan);
     assert!(policy.enabled && policy.bar_width && policy.samples_bands());
     assert!(!policy.chain && !policy.sidebar && !policy.keyboard_guide);
-    assert!(!policy.regions && !policy.inset_padding);
+    assert!(!policy.insets.regions && !policy.insets.padding);
 }
 
 #[test]
@@ -623,7 +664,7 @@ component App
         let policy = owner_policy(&plan);
         assert!(policy.enabled && policy.bar_width && policy.samples_bands());
         assert!(!policy.chain && !policy.sidebar && !policy.keyboard_guide);
-        assert!(!policy.regions && !policy.inset_padding);
+        assert!(!policy.insets.regions && !policy.insets.padding);
     }
 }
 
@@ -641,16 +682,39 @@ component App
 "#;
         let plan = contract::compile(&source.replace("SPACE", space)).unwrap();
         let policy = owner_policy(&plan);
-        assert!(policy.enabled && policy.inset_padding);
-        assert!(policy.view_geometry && policy.regions);
+        assert!(policy.enabled && policy.insets.padding);
+        assert!(policy.view_geometry && policy.insets.regions);
         assert!(!policy.chain && !policy.bar_width && !policy.keyboard_guide);
         assert_eq!(selection::appkit_window_insets(&plan), expected);
     }
 }
 
 #[test]
+fn only_navigation_hierarchy_readers_observe_stack_insets() {
+    for (window, chain, live, observes) in [
+        (true, true, false, true),
+        (true, false, true, true),
+        (true, false, false, false),
+        (false, true, false, false),
+    ] {
+        let mut hooks = crate::build::swift_hooks::SwiftHooks::default();
+        hooks.window_host = window;
+        hooks.owner.enabled = true;
+        hooks.owner.chain = chain;
+        hooks.owner.reloadable = live;
+        let mut out = String::new();
+        hooks.emit(&mut out);
+        assert_eq!(out.contains("class RouteStack:"), observes);
+        assert_eq!(
+            out.contains("typealias RouteStack = UINavigationController"),
+            !observes
+        );
+    }
+}
+
+#[test]
 fn route_bar_settings_link_without_arranged_panes() {
-    for enabled in [false, true] {
+    for (route, bar) in [(false, false), (true, false), (false, true), (true, true)] {
         let source = r#"
 routes nav
   home "/"
@@ -665,15 +729,28 @@ component App
             text "Moving Edge" role="heading" aria-level=1
           scroll height=200
             text "Body"
+          row BAR
+            text "Filters"
 "#;
-        let plan = contract::compile(&source.replace(
-            "HATCH",
-            if enabled {
-                r#"hatch="navigation-bar""#
-            } else {
-                ""
-            },
-        ))
+        let plan = contract::compile(
+            &source
+                .replace(
+                    "BAR",
+                    if bar {
+                        r#"hatch="scroll-edge-bar" data-edge="top""#
+                    } else {
+                        ""
+                    },
+                )
+                .replace(
+                    "HATCH",
+                    if route {
+                        r#"hatch="navigation-bar""#
+                    } else {
+                        ""
+                    },
+                ),
+        )
         .unwrap();
         let mut out = String::new();
         crate::build::swift_hooks::SwiftHooks {
@@ -684,7 +761,75 @@ component App
             ..Default::default()
         }
         .emit(&mut out);
-        assert_eq!(out.contains("func syncRouteBarSettings("), enabled);
+        assert_eq!(out.contains("func syncRouteBarSettings("), route);
+        assert_eq!(out.contains("UIScrollEdgeElementContainerInteraction"), bar);
         assert!(!out.contains("UIArrangementViewController"));
     }
+}
+
+#[test]
+fn reserved_regions_select_the_allocation_without_the_hierarchy() {
+    let source = r#"
+type Region = { active: bool }
+type Box = { available: bool, regions: Region[]? }
+component App
+  resource box = exactGeometry("probe") as shape Box
+  view
+    text `${box.available}` id="probe"
+"#;
+    for enabled in [true, false] {
+        let source = source.replace(
+            ", regions: Region[]?",
+            if enabled { ", regions: Region[]?" } else { "" },
+        );
+        let policy = owner_policy(&contract::compile(&source).unwrap());
+        assert_eq!(policy.insets.reserved, enabled);
+        assert_eq!(policy.samples_bands(), enabled);
+        assert_eq!(policy.enabled, enabled);
+        assert!(!policy.chain && !policy.keyboard_guide && !policy.insets.regions);
+    }
+}
+
+#[test]
+fn routed_grouped_lists_read_controller_margins_without_custom_insets() {
+    for (style, section, expected) in [
+        ("plain", "", false),
+        ("grouped", "", true),
+        ("grouped", "loop", true),
+        ("inset-grouped", "", true),
+        ("inset-grouped", "margin-top=12", true),
+    ] {
+        let source = r#"
+routes nav:
+  home "/"
+component App:
+  action back:
+    nav = back(nav)
+  view:
+    main navigationKey=`${top(nav).id}` navigationBack="back" width="100%" height="100%":
+      for e in stack(nav) key=e.id:
+        column navigationKey=`${e.id}` navigationScroll="places" position="absolute" inset=0:
+          header:
+            text "Places" role="heading" aria-level=1
+          list id="places" listStyle="STYLE" height=300:
+            BODY
+"#;
+        let body = if section == "loop" {
+            "for n in range(2) key=n:\n              section:\n                row height=52".into()
+        } else {
+            format!("section {section}:\n              row height=52")
+        };
+        let plan =
+            contract::compile(&source.replace("STYLE", style).replace("BODY", &body)).unwrap();
+        let fixed = owner_policy(&plan);
+        let loaded = exact_apple_session::inset_readers::inset_readers(&plan);
+        assert_eq!(fixed.reports_owners(), expected, "{style}");
+        assert_eq!(loaded.controller, expected, "{style}");
+        assert!(!loaded.scroll_credit && !loaded.padding && !loaded.regions);
+    }
+    let standalone = contract::compile(
+        "component App:\n  view:\n    list listStyle=\"inset-grouped\":\n      section:\n        row height=52\n",
+    ).unwrap();
+    assert!(!owner_policy(&standalone).reports_owners());
+    assert!(!exact_apple_session::inset_readers::inset_readers(&standalone).controller);
 }

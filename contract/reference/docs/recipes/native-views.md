@@ -70,6 +70,8 @@ In `app.contract`, accept only newer edits from the current epoch. Update
 `(epoch, ack)` with the request. Show the result only if both numbers
 still match when it returns.
 
+**Targets** iOS
+
 ```contract app.contract
 use Edit, query-field from "local/search"
 
@@ -170,6 +172,92 @@ The first update restores the text and both numbers on a new mount.
 If your editor tracks phonetic readings, add a `reading` field to `Edit`
 and call `edited()` when only the reading changes. Return the reading
 alongside `query` so a new mount can restore both.
+
+## Matching delayed events to a page load
+
+The [hosted page](../../../../modules/AUTHORING.md#show-a-hosted-page-on-ios)
+can start loading B while WebKit still has a callback for A. Exact drops
+events from retired mounts, but a change of URL can reuse the same widget.
+In `navigationFailed=showError(selectedID)`, Contract reads
+`selectedID` when it dispatches the event. By then it can be B, even if
+Swift emitted the event while A was current.
+
+Give each load its own number. Add `"local/hosted-page"` to `packages` in
+`app.json`. In `modules/hosted-page/module.contract`, send the number to
+Swift as a prop and return it with the failure.
+
+```contract modules/hosted-page/module.contract
+type PageFailure = { reason: string, requestID: number }
+
+module:
+  view hosted-page:
+    prop url: string
+    prop requestID: number
+    event navigationFailed(failure: PageFailure)
+```
+
+This excerpt requires an existing Swift implementation of `hosted-page`.
+The fragments below do not form a standalone app.
+
+In `app.contract`, increment the number on every selection or retry,
+including a return to the same URL. Leave it alone for a tint change.
+Check the number before applying the event.
+
+```fragment app.contract
+use hosted-page, PageFailure from "local/hosted-page"
+
+component App:
+  state pageURL = "https://example.com/a"
+  state requestID = 1
+  state message = ""
+  action openPage(url: string):
+    pageURL = url
+    requestID = requestID + 1
+    message = ""
+  action reportFailure(failure: PageFailure):
+    if failure.requestID == requestID:
+      message = failure.reason
+  view:
+    column:
+      hosted-page url=pageURL
+        requestID=requestID
+        navigationFailed=reportFailure
+        width="100%"
+        height=300
+      text message
+      button "A" press=openPage("https://example.com/a")
+      button "B" press=openPage("https://example.com/b")
+```
+
+In the Swift widget, keep the number with the `WKNavigation` returned by
+`load`. Apply appearance changes before the guard in `update`. Here
+`page` is the widget's `WKWebView`. Supply a `checkedRequest(for:)`
+helper that returns a `URLRequest` only for origins your app allows.
+
+```swift
+private var requestID: Double?
+private var navigation: WKNavigation?
+
+override func update(_ props: Props) throws {
+  guard props.requestID != requestID else { return }
+  navigation = nil
+  page.stopLoading()
+  requestID = props.requestID
+  navigation = page.load(try checkedRequest(for: props.url))
+}
+
+func reportFailure(_ callback: WKNavigation?, reason: String) throws {
+  guard let callback, callback === navigation, let requestID else { return }
+  navigation = nil
+  try emitNavigationFailed(PageFailure(reason: reason, requestID: requestID))
+}
+```
+
+Pass the navigation from both `didFailProvisionalNavigation` and
+`didFail` to `reportFailure`. Clear `navigation` before stopping the load
+in `destroy()`. The identity check rejects a callback from the first A
+after a switch to B and back to A. The Contract check catches a failure
+that already left Swift. Use the same two checks for delayed success events.
 
 ## Activating an iOS settings row
 

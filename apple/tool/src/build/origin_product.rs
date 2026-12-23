@@ -29,15 +29,11 @@ pub(super) struct Probe<'a> {
 /// Build simulator-only instrumentation with the release flags and a separate bundle identity.
 #[doc(hidden)]
 pub fn build_probe(name: &str, source: &Path) -> Result<Product> {
-    if name.is_empty()
+    reject_if!(name.is_empty()
         || !name
             .bytes()
-            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
-    {
-        return Err(
-            "choose a nonempty probe name with lowercase letters, digits or hyphens".into(),
-        );
-    }
+            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-') =>
+        "choose a nonempty probe name with lowercase letters, digits or hyphens".into());
     link_notebook(
         Options::release(true),
         BuildAction::LinkOriginProbe(Probe { name, source }),
@@ -52,28 +48,6 @@ fn link_notebook(options: Options, action: BuildAction<'_>) -> Result<Product> {
 /// Build the `exact-apple-origin` staticlib archive for a specific target triple (`aarch64-apple-darwin`
 /// on macOS) with the plan's selected scene catalogue (`vectors`, `images`, `native_hints`,
 /// `typography`, `scene_admission`) and return its path (`LLP 1252` Slice 2).
-#[allow(clippy::too_many_arguments)]
-pub fn build_target_origin_archive(
-    out: &Path,
-    target: &str,
-    deployment_target: Option<&str>,
-    envelope: &[u8],
-    timer: bool,
-    catalogue: &str,
-    images: bool,
-    literal_colours: bool,
-) -> Result<(PathBuf, String, String)> {
-    let plan = CoreArchivePlan {
-        target: target.into(),
-        deployment_target: deployment_target.map(str::to_owned),
-        catalogue: catalogue.into(),
-        images,
-        literal_colours,
-        ..Default::default()
-    };
-    build_target_origin_archive_with_options(out, envelope, timer, &plan)
-}
-
 pub fn build_target_origin_archive_with_options(
     out: &Path,
     envelope: &[u8],
@@ -83,44 +57,30 @@ pub fn build_target_origin_archive_with_options(
     let selected = OriginArchive::for_envelope(envelope)?;
     let mut flags = Vec::new();
     catalogue_flags(&mut flags, &plan.catalogue, plan.images);
-    if plan.literal_colours {
-        flags.extend(["--cfg", "exact_no_scene_colours"]);
-    }
-    if plan.appkit_host {
-        flags.extend(["--cfg", "exact_host_appkit"]);
-        if flags.contains(&"exact_native") {
-            flags.extend(["--cfg", "exact_apple_markdown"]);
-        }
-    }
-    if plan.geometry_observers {
-        flags.extend(["--cfg", "exact_geometry_observers"]);
-    }
-    let dir_suffix = if flags.is_empty() && !plan.debug_info {
-        String::new()
-    } else {
-        format!(
-            "-{}{}{}{}{}{}",
-            plan.catalogue,
-            if plan.images { "-img" } else { "" },
-            if plan.literal_colours { "-lit" } else { "" },
-            if plan.appkit_host { "-mac" } else { "" },
-            if plan.geometry_observers {
-                "-geometry"
-            } else {
-                ""
-            },
-            if plan.debug_info { "-dbg" } else { "" }
-        )
-    };
+    let markdown = plan.appkit_host && flags.contains(&"exact_native");
+    flags.extend(cfgs([
+        (plan.literal_colours, "exact_no_scene_colours"),
+        (plan.appkit_host, "exact_host_appkit"),
+        (markdown, "exact_apple_markdown"),
+        (plan.geometry_observers, "exact_geometry_observers"),
+        (plan.button_hints, "exact_advisory"),
+    ]));
     let private = std::env::var_os("EXACT_HOURLY_PRIVATE_TARGET").map(PathBuf::from);
     let mut directory =
         archive_directory(out, private.as_deref(), false, (selected.collection, timer));
-    if !dir_suffix.is_empty() {
-        let name = directory
-            .file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or("rust-origin");
-        directory.set_file_name(format!("{name}{dir_suffix}"));
+    if !flags.is_empty() || plan.debug_info {
+        let suffix: String = super::selected([
+            (plan.images, "-img"),
+            (plan.literal_colours, "-lit"),
+            (plan.appkit_host, "-mac"),
+            (plan.geometry_observers, "-geometry"),
+            (plan.button_hints, "-advisory"),
+            (plan.debug_info, "-dbg"),
+        ])
+        .collect();
+        directory
+            .as_mut_os_string()
+            .push(format!("-{}{suffix}", plan.catalogue));
     }
     let dir_str = directory
         .to_str()
@@ -142,7 +102,7 @@ pub fn build_target_origin_archive_with_options(
         args.push("--config".into());
         args.push("profile.release.debug=\"line-tables-only\"".into());
     }
-    flags.extend_from_slice(macos_release_flags(&plan.target, plan.development));
+    flags.extend_from_slice(release_size_flags(&plan.target, plan.development));
     push_rustflags(&mut args, &flags);
     args.push("--message-format=json-render-diagnostics".into());
     let mut cargo = catalogue::device_cargo(&root(), Path::new(dir_str), &mut args)?;
@@ -150,12 +110,8 @@ pub fn build_target_origin_archive_with_options(
     if let Some(deploy) = &plan.deployment_target {
         cargo.env("MACOSX_DEPLOYMENT_TARGET", deploy);
     }
-    let messages = catalogue::run_recipe_command(&root(), cargo, "cargo", &args)?;
-    let archive_path = core_product::artifact_archive(&messages, library)
-        .ok_or_else(|| "Cargo reported no origin archive")?;
-    if account {
-        return Ok((archive_path, String::new(), String::new()));
-    }
+    let archive_path = core_product::run_archive(cargo, &args, library)?;
+    return_if!(account => Ok((archive_path, String::new(), String::new())));
     let ((reg_h, reg_swift), _) = crate::selection::swift_origin_registry(envelope)?;
     let reg_swift = reg_swift
         .replace("import UIKit\n", "import AppKit\n")
@@ -173,11 +129,12 @@ pub(super) fn product_archive(
     target: &str,
     catalogue: &str,
     piece: &str,
-    (probe, origin, timer): (bool, &origin::Origin, bool),
+    (probe, origin, hooks): (bool, &origin::Origin, &swift_hooks::SwiftHooks),
     updates: bool,
     development: bool,
 ) -> Result<PathBuf> {
     let selected = origin.archive.with_updates(updates);
+    let timer = hooks.clock;
     match origin.account {
         Some(_) => delivery::build_archive(
             target,
@@ -185,11 +142,8 @@ pub(super) fn product_archive(
             Some(delivery::AccountArchive {
                 catalogue,
                 paged: selected.paged_code,
-                images: origin.account_images,
-                sources: origin.account_sources,
-                files: origin.account_files,
-                clipboard: origin.account_clipboard,
-                gestures: origin.account_gestures,
+                origin,
+                button_hints: hooks.button_hints,
             }),
             development,
         ),
@@ -205,9 +159,7 @@ pub(super) fn archive(
     selection: (bool, OriginArchive, bool),
 ) -> Result<PathBuf> {
     let (cargo, args) = command(out, target, (catalogue, piece), selection)?;
-    let messages = catalogue::run_recipe_command(&root(), cargo, "cargo", &args)?;
-    core_product::artifact_archive(&messages, ARCHIVE)
-        .ok_or_else(|| "Cargo reported no origin archive".into())
+    core_product::run_archive(cargo, &args, ARCHIVE)
 }
 
 pub(super) fn command(
@@ -267,7 +219,7 @@ pub(super) fn link(args: &mut Vec<String>, bundle: &Path, origin: &origin::Origi
         None => START,
     };
     args.extend(strings(&["-Xlinker", "-u", "-Xlinker", start]));
-    fs::write(bundle.join(RESOURCE), &origin.envelope).map_err(|error| error.to_string().into())
+    fs::write(bundle.join(RESOURCE), &origin.envelope).map_err(Into::into)
 }
 
 pub fn identifiers(header: &mut String, swift: &mut String) {

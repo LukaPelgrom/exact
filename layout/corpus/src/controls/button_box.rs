@@ -5,17 +5,12 @@
 //! displays, and a positioned button with a positioned child. The browser
 //! gives a button's text its own font, which the writers do not model, so
 //! the controls' content is boxes.
+use super::inline::sized;
 use crate::{
     document::{Element, Node},
     property::{Extent, Length, Property as P, Size},
 };
 use exact_layout::{AlignItems, Display, FlexWrap, Position};
-
-fn sized(width: u16, height: u16) -> Node {
-    Node::default()
-        .with(P::Width(Size::Px(width)))
-        .with(P::Height(Size::Px(height)))
-}
 
 fn button(children: Vec<Node>) -> Node {
     Node {

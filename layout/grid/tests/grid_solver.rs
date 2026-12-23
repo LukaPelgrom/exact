@@ -1291,8 +1291,10 @@ fn an_interior_auto_fit_hole_retains_one_gutter() {
     assert_eq!(geometry(&job, id)[1].0.x, px(60));
 }
 
+/// The empty items give the grid no width, in which one column fits. The maximum would give
+/// two.
 #[test]
-fn percentage_auto_repeat_counts_against_a_definite_maximum() {
+fn a_percentage_auto_repeat_does_not_count_against_a_definite_maximum() {
     let mut grid = source(vec![], vec![length(10.); 2]);
     grid.display = Display::InlineGrid;
     grid.max_size[0] = LengthValue::Px(5000.);
@@ -1307,7 +1309,7 @@ fn percentage_auto_repeat_counts_against_a_definite_maximum() {
     let children = geometry(&job, id);
     assert_eq!(
         [children[0].0.y, children[1].0.y, children[2].0.y],
-        [px(0), px(0), px(10)]
+        [px(0), px(10), px(20)]
     );
 }
 
@@ -1487,6 +1489,8 @@ mod empty_baseline;
 mod fractional_tracks;
 #[path = "grid_solver/incremental_patch.rs"]
 mod incremental_patch;
+#[path = "grid_solver/overflowing_insets.rs"]
+mod overflowing_insets;
 #[path = "grid_solver/repeated_lines.rs"]
 mod repeated_lines;
 #[path = "grid_solver/table.rs"]

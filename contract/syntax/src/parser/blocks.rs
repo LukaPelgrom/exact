@@ -1,6 +1,7 @@
 //! Shared Option A′/B block combinators, side-table-isolated slashdash discarding,
 //! and zero-cost parser CST event recording (`LLP 1223.000` D2–D4).
 
+use super::enums::Cases;
 use super::*;
 use crate::cst::SyntaxKind;
 
@@ -73,12 +74,11 @@ impl Parser<'_> {
         sink.record(start, end, kind);
     }
 
-    /// Deterministic sequential binder for `??` / `?.` (`__opt_0`, `__opt_1`, ...),
-    /// invariant to line/column shifts during formatting (`LLP 1223.000` D1/D5).
+    /// Sequential names survive line and column shifts during formatting (LLP 1223.000).
     pub(super) fn fresh_opt_var(&mut self) -> String {
         let id = self.opt_seq;
         self.opt_seq += 1;
-        format!("__opt_{id}")
+        format!("{}{id}", Expr::OPT_BINDER)
     }
 
     /// Consume zero or more physical `Newline` tokens.
@@ -301,111 +301,36 @@ impl Parser<'_> {
         result
     }
 
-    /// Parse action `match` supporting both Option A′ indent and Option B `{ ... }`,
-    /// dispatching Option `some`/`none` to `Stmt::Match` and multi-arm `Outcome`/enum
-    /// patterns to `Stmt::MatchArms` (`LLP 1223.001` D1/D6).
+    /// Parse action `match`: an option's cases to `Stmt::Match`, any others to
+    /// `Stmt::MatchArms` (`LLP 1223.001` D1/D6).
     pub(super) fn stmt_match(&mut self, action: Span) -> R<Stmt> {
         let span = self.expect_word("match")?;
         let subject = self.expr()?;
-        if self.is_enum_match_ahead() {
-            let arms = self.block_or_brace(|p| {
-                let case_span = if p.at_ident("case") {
-                    p.next().span
-                } else {
-                    p.peek().span
-                };
-                let pattern = p.parse_match_pattern(case_span)?;
-                let body = if p.at_punct("{") {
-                    return p.err(
-                        "syntax-legacy-brace-block",
-                        "braced `{ ... }` match arms were retired in Contract Slate v1 (LLP 1248): write `Pattern:` with an indented body",
-                    );
-                } else {
-                    p.eat_block_colon();
-                    p.case_end(None, "statements")?;
-                    p.block(|q| q.stmt(action))?
-                };
-                Ok(StmtMatchArm {
-                    pattern,
-                    body,
-                    span: case_span,
-                })
-            })?;
-            if arms.is_empty() {
-                return Err(SyntaxError {
-                    id: "syntax-enum-match",
-                    message: "`match` must have at least one `case` arm".into(),
-                    span,
-                });
-            }
-            return Ok(Stmt::MatchArms {
+        let cases = self.block_or_brace(|p| {
+            let (pattern, at) = p.match_case(span)?;
+            p.case_end(&pattern, "statements")?;
+            Ok((pattern, p.block(|q| q.stmt(action))?, at))
+        })?;
+        Ok(match Self::match_cases(cases, None, span)? {
+            Cases::Option(some, none) => Stmt::Match {
+                subject,
+                some,
+                none,
+                span,
+            },
+            Cases::Listed(cases) => Stmt::MatchArms {
                 subject,
                 outcome: None,
-                arms,
+                arms: cases
+                    .into_iter()
+                    .map(|(pattern, body, span)| StmtMatchArm {
+                        pattern,
+                        body,
+                        span,
+                    })
+                    .collect(),
                 span,
-            });
-        }
-        let mut some = None;
-        let mut none = None;
-        self.block_or_brace(|p| {
-            let case_span = if p.at_ident("case") {
-                p.next().span
-            } else {
-                p.peek().span
-            };
-            if p.at_ident("some") {
-                if some.is_some() {
-                    return duplicate("match arm", "some", case_span, span);
-                }
-                p.next();
-                p.expect_punct("(")?;
-                let var = p.named_ident(span)?;
-                p.expect_punct(")")?;
-                let arm_body = if p.at_punct("{") {
-                    return p.err(
-                        "syntax-legacy-brace-block",
-                        "braced `{ ... }` match arms were retired in Contract Slate v1 (LLP 1248): write `some(x):` with an indented body",
-                    );
-                } else {
-                    p.eat_block_colon();
-                    p.case_end(Some(&var), "statements")?;
-                    p.block(|q| q.stmt(action))?
-                };
-                some = Some((var, arm_body));
-            } else {
-                p.case_word("none")?;
-                if none.is_some() {
-                    return duplicate("match arm", "none", case_span, span);
-                }
-                let arm_body = if p.at_punct("{") {
-                    return p.err(
-                        "syntax-legacy-brace-block",
-                        "braced `{ ... }` match arms were retired in Contract Slate v1 (LLP 1248): write `none:` with an indented body",
-                    );
-                } else {
-                    p.eat_block_colon();
-                    p.case_end(None, "statements")?;
-                    p.block(|q| q.stmt(action))?
-                };
-                none = Some(arm_body);
-            }
-            Ok(())
-        })?;
-        let some = some.ok_or(SyntaxError {
-            id: "contract-match-arms",
-            message: "`match` needs `case some(x)`".into(),
-            span,
-        })?;
-        let none = none.ok_or(SyntaxError {
-            id: "contract-match-arms",
-            message: "`match` needs `case none`".into(),
-            span,
-        })?;
-        Ok(Stmt::Match {
-            subject,
-            some,
-            none,
-            span,
+            },
         })
     }
 }

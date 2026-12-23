@@ -549,7 +549,7 @@ fn release_index_has_no_work_counter_storage() {
     assert_eq!(std::mem::size_of::<Axis>(), 112);
     assert_eq!(
         std::mem::size_of::<Index>() - std::mem::size_of::<[Axis; 3]>(),
-        672
+        624
     );
 }
 

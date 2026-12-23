@@ -140,8 +140,12 @@ pub(crate) fn div_ceil_u64(mut n: u128, d: u64) -> u128 {
     quotient + u128::from(remainder != 0)
 }
 
-/// A tick's length in samples.
-pub(crate) fn tick_length(tick: Tick, rate: u32, hz: u32) -> u128 {
+/// A tick's length in samples of each channel, at `rate` samples and `hz` ticks a
+/// second. Where the rates do not divide evenly, lengths differ from tick to tick.
+///
+/// # Panics
+/// When `hz` is zero.
+pub fn tick_length(tick: Tick, rate: u32, hz: u32) -> u128 {
     let tick = tick.0 as u128;
     first_sample(tick + 1, rate, hz) - first_sample(tick, rate, hz)
 }

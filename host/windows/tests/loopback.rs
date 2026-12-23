@@ -1,5 +1,9 @@
 #![cfg(feature = "local-chat")]
 
+#[path = "../src/win32/attention.rs"]
+mod attention;
+#[path = "../build_input.rs"]
+mod build_input;
 #[path = "../chat/service.rs"]
 mod service;
 use exact_windows::{Display, Held, Input, LocalForm, LocalGet, Program};
@@ -11,6 +15,45 @@ use std::time::Duration;
 
 const UI: &str = include_str!("../../../apps/local-chat/app.contract");
 const ORIGIN: &str = "http://127.0.0.1:11434";
+
+#[test]
+fn seeded_build_diagnostic_names_the_authored_file_and_contract_span() {
+    let path = "../../apps/local-chat/app.contract";
+    let source = "component App\n  view\n    text missingValue\n";
+    let error = contract::compile(source).err().expect("unknown binding");
+    let message = build_input::diagnostic(path, &error);
+    assert!(
+        message.starts_with("apps/local-chat/app.contract:3:10 [type-unknown-name] "),
+        "{message}"
+    );
+    assert!(message.contains("missingValue"));
+    build_input::require(
+        path,
+        contract::compile(&source.replace("missingValue", "42")),
+    );
+}
+
+#[test]
+fn seeded_restore_retires_a_queued_taskbar_request() {
+    let mut window = attention::Attention::default();
+    assert!(!window.request(0));
+    window.resize(true);
+    let first = window.epoch();
+    assert!(window.request(first));
+    assert!(!window.request(first));
+    assert!(!window.resize(false));
+    window.resize(true);
+    assert!(!window.take(false));
+    assert!(!window.request(first));
+    assert!(window.request(window.epoch()));
+    assert!(!window.take(true));
+    assert!(!window.take(false));
+    assert!(window.request(window.epoch()));
+    assert!(window.take(false));
+    assert!(!window.take(false));
+    assert!(window.resize(false));
+    assert!(!window.resize(false));
+}
 
 fn service(origin: &str) -> LocalForm {
     LocalForm {
@@ -37,6 +80,12 @@ fn seeded_only_the_declared_origin_and_path_can_connect() {
         matches!(Display::with_calls(dynamic, calls, (440,360),96, || {}), Err(why) if why.contains("scrollFollowEnd"))
     );
     let plan = contract::compile(UI).unwrap();
+    let enabled =
+        contract::compile(&UI.replace("state flash = false", "state flash = true")).unwrap();
+    let local = Session::new(&enabled, service(ORIGIN)).unwrap();
+    assert!(
+        matches!(Display::with_calls(enabled, local, (440,360),96, || {}), Err(why) if why.contains("start false"))
+    );
     let refused = |endpoint| {
         let local = Session::new(&plan, endpoint).unwrap();
         Display::with_calls(plan.clone(), local, (440, 360), 96, || {}).is_err()
@@ -319,36 +368,79 @@ fn seeded_send_posts_one_confirmed_draft_and_keeps_the_next_edit() {
             app.host.find("waiting").is_none() && app.host.find("pending").is_none()
         });
     };
-    app.dispatch(Input::Expose, |f, _| Ok(f)).unwrap();
-    press(&mut app, "connect");
+    let show = |frame, _| Ok(frame);
+    let watch = app.targets().watch_buttons();
+    let command = |name: &str| {
+        watch
+            .current()
+            .iter()
+            .find(|button| button.name == name)
+            .map(|button| button.id)
+            .expect(name)
+    };
+    let invoke = |name: &str| watch.invoke(command(name)).expect(name);
+    app.dispatch(Input::Expose, show).unwrap();
+    app.deliver(invoke("Connect"), show).unwrap();
     reply(
         &mut app,
         receive(&listener),
         r#"{"models":[{"name":"cedar","size":32000000},{"name":"tea","size":12000000}]}"#,
     );
-    press(&mut app, "model-1");
+    let model = command("Use tea");
+    app.deliver(watch.invoke(model).unwrap(), show).unwrap();
+    assert!(watch.invoke(model).is_none());
+    assert!(watch.invoke(command("Review")).is_none(), "empty draft");
     let (face, shown) = app.input_face().unwrap();
     let mut draft = exact_windows_editor::Document::new(face.field, shown, "").unwrap();
     let first = draft.replace(0..0, "old").unwrap().unwrap();
     app.deliver(app.targets().edit(first), |f, _| Ok(f))
         .unwrap();
-    let show = |frame, _| Ok(frame);
     assert!(
         app.dispatch(Input::Close, show).unwrap(),
         "lost unsent text"
     );
     assert_eq!(app.host.focus(), Some(app.host.find("stay").unwrap()));
+    assert!(saved.try_recv().is_err());
+    let save_draft = invoke("Save draft…");
+    app.deliver(invoke("Save draft…"), show).unwrap();
+    assert_eq!(saved.try_recv().unwrap(), ("Draft.md".into(), "old".into()));
+    assert!(
+        app.host.find("discard").is_some(),
+        "cancel must leave the choice open"
+    );
     assert!(app
         .dispatch(Input::Stroke("Escape", Held::default(), false), show)
         .unwrap());
     assert!(app.host.find("discard").is_none());
     assert_eq!(app.host.field_text(face.field.node), "old");
-    press(&mut app, "review");
+    app.deliver(invoke("Review"), show).unwrap();
+    let confirm = "Send once to tea, 1 message";
+    let prior = command(confirm);
+    let queued = watch.invoke(prior).unwrap();
+    app.deliver(invoke("Turn on taskbar flash"), show).unwrap();
+    command("Turn off taskbar flash");
+    assert!(watch.invoke(prior).is_none());
+    app.deliver(queued, show).unwrap();
+    let send = command(confirm);
+    let pending = watch.invoke(send).unwrap();
+    assert!(app.host.find("flash-note").is_some());
     let question = "How do you say “tea”?\nお茶";
     let edit = draft.replace(0..3, question).unwrap().unwrap();
     app.deliver(app.targets().edit(edit), |f, _| Ok(f)).unwrap();
     assert!(app.host.find("send").is_none());
+    assert!(watch.invoke(send).is_none());
+    assert!(app.dispatch(Input::Close, show).unwrap());
+    app.deliver(save_draft, show).unwrap();
+    assert!(saved.try_recv().is_err(), "saved a replacement draft");
+    press(&mut app, "save-draft");
+    assert_eq!(
+        saved.try_recv().unwrap(),
+        ("Draft.md".into(), question.into())
+    );
+    press(&mut app, "stay");
     press(&mut app, "review");
+    app.deliver(pending, show).unwrap();
+    assert!(app.host.find("flash-note").is_none());
     assert_eq!(app.host.text("outgoing").as_deref(), Some(question));
     assert_eq!(
         listener.accept().unwrap_err().kind(),
@@ -356,7 +448,11 @@ fn seeded_send_posts_one_confirmed_draft_and_keeps_the_next_edit() {
     );
     let button = app.host.find("send").unwrap();
     let (send_x, send_y) = point(&app, "send");
-    press(&mut app, "send");
+    let once = command(confirm);
+    let duplicate = watch.invoke(once).unwrap();
+    app.deliver(invoke(confirm), show).unwrap();
+    app.deliver(duplicate, show).unwrap();
+    assert!(watch.invoke(once).is_none());
     app.host.press(button).unwrap();
     assert!(app.host.find("send").is_none());
     assert_eq!(app.host.title(), Some("Replying — Local Chat"));
@@ -378,6 +474,7 @@ fn seeded_send_posts_one_confirmed_draft_and_keeps_the_next_edit() {
         r#"{"done":true,"message":{"role":"assistant","content":"Ocha"}}"#,
     );
     assert_eq!(app.host.title(), Some("Reply ready — Local Chat"));
+    assert!(!app.host.take_post_attention());
     assert_eq!(app.host.text("reply").as_deref(), Some("Ocha"));
     assert!(
         app.host.find("new-message").is_none(),
@@ -396,7 +493,18 @@ fn seeded_send_posts_one_confirmed_draft_and_keeps_the_next_edit() {
     assert!(app.host.find("save-reply").is_none());
     assert_eq!(app.host.title(), Some("Local Chat"));
     assert!(app.host.find("previous").is_none());
-    press(&mut app, "include");
+    for option in ["attention", "attention", "stream", "stream", "include"] {
+        let (x, y) = point(&app, "send");
+        app.dispatch(Input::Down(x, y), show).unwrap();
+        press(&mut app, option);
+        app.dispatch(Input::Up(x, y), show).unwrap();
+        assert!(
+            app.host.find("send").is_some(),
+            "sent after changing {option}"
+        );
+    }
+    command("Send once to tea, 3 messages");
+    drop(watch);
     assert_eq!(app.host.text("previous").as_deref(), Some(question));
     assert_eq!(app.host.text("context").as_deref(), Some("Ocha"));
     press(&mut app, "include");
@@ -426,6 +534,7 @@ fn seeded_send_posts_one_confirmed_draft_and_keeps_the_next_edit() {
         std::io::ErrorKind::WouldBlock
     );
     let button = app.host.find("send").unwrap();
+    press(&mut app, "attention");
     press(&mut app, "send");
     app.host.press(button).unwrap();
     let (peer, body) = request(&listener, "POST /api/chat HTTP/1.1");
@@ -446,14 +555,21 @@ fn seeded_send_posts_one_confirmed_draft_and_keeps_the_next_edit() {
         peer,
         r#"{"done":true,"message":{"role":"assistant","content":"Green tea"}}"#,
     );
+    assert!(app.host.take_post_attention());
+    assert!(!app.host.take_post_attention());
     press(&mut app, "older");
     assert_eq!(app.host.text("question").as_deref(), Some(question));
     assert_eq!(app.host.text("reply").as_deref(), Some("Ocha"));
     press(&mut app, "switch-part");
     assert!(app.host.find("reply").is_none());
     assert!(app.host.find("save-reply").is_none());
+    assert!(
+        app.host.find("reuse-question").is_none(),
+        "keep the edited draft"
+    );
     press(&mut app, "latest");
     assert_eq!(app.host.text("reply").as_deref(), Some("Green tea"));
+    assert!(!app.host.take_post_attention());
     press(&mut app, "older");
     for name in ["copy-reply", "save-reply"] {
         let (x, y) = point(&app, name);
@@ -525,6 +641,59 @@ fn seeded_send_posts_one_confirmed_draft_and_keeps_the_next_edit() {
     assert_eq!(app.host.field_text(face.field.node), "Third");
     assert_eq!(app.host.text("reply").as_deref(), Some("Green tea"));
     press(&mut app, "older");
+    preview(&mut app, "save-chat");
+    let (x, y) = point(&app, "save-chat");
+    app.dispatch(Input::Down(x, y), show).unwrap();
+    press(&mut app, "export-scope");
+    wait(&mut app, "one exchange", &|app| {
+        app.host.find("save-chat").is_some() && app.host.find("answer-1").is_none()
+    });
+    app.dispatch(Input::Up(x, y), show).unwrap();
+    assert!(saved.try_recv().is_err());
+    assert_eq!(app.host.text("prompt-0").as_deref(), Some(question));
+    assert_eq!(app.host.text("answer-0").as_deref(), Some("Ocha"));
+    let (x, y) = point(&app, "save-chat");
+    for event in [Input::Down(x, y), Input::Up(x, y)] {
+        app.dispatch(event, show).unwrap();
+    }
+    let (name, text) = saved.try_recv().unwrap();
+    assert_eq!(name, "Exchange.json");
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&text).unwrap(),
+        serde_json::json!({"messages": [
+            {"role":"user", "content": question},
+            {"role":"assistant", "content":"Ocha"}
+        ]})
+    );
+    let (x, y) = point(&app, "save-chat");
+    app.dispatch(Input::Down(x, y), show).unwrap();
+    press(&mut app, "export-format");
+    let note_ready = |app: &Display<Session>| app.host.find("save-markdown").is_some();
+    wait(&mut app, "one note", &note_ready);
+    app.dispatch(Input::Up(x, y), show).unwrap();
+    assert!(saved.try_recv().is_err(), "held press changed format");
+    let save_note = |app: &mut Display<Session>| {
+        let (x, y) = point(app, "save-markdown");
+        for event in [Input::Down(x, y), Input::Up(x, y)] {
+            app.dispatch(event, show).unwrap();
+        }
+        saved.try_recv().unwrap()
+    };
+    let first = format!("## You\n\n{question}\n\n## Assistant\n\nOcha\n");
+    assert_eq!(save_note(&mut app), ("Exchange.md".into(), first.clone()));
+    press(&mut app, "export-scope");
+    wait(&mut app, "all messages in a note", &note_ready);
+    let both = format!("{first}\n## You\n\nSay more\n\n## Assistant\n\nGreen tea\n");
+    assert_eq!(save_note(&mut app), ("Conversation.md".into(), both));
+    press(&mut app, "cancel-export");
+    preview(&mut app, "save-chat");
+    assert_eq!(app.host.text("answer-1").as_deref(), Some("Green tea"));
+    press(&mut app, "cancel-export");
+    assert_eq!(app.host.field_text(face.field.node), "Third");
+    assert_eq!(
+        listener.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
     press(&mut app, "review");
     assert!(app.host.find("older").is_none());
     assert_eq!(app.host.text("outgoing").as_deref(), Some("Third"));
@@ -539,6 +708,10 @@ fn seeded_send_posts_one_confirmed_draft_and_keeps_the_next_edit() {
     assert_eq!(app.host.text("context").as_deref(), Some("Green tea"));
     press(&mut app, "back");
     assert!(app.dispatch(Input::Close, show).unwrap());
+    assert!(
+        app.host.find("save-draft").is_none(),
+        "switch keeps the draft"
+    );
     press(&mut app, "discard");
     assert_eq!(app.host.field_text(face.field.node), "Third");
     press(&mut app, "model-1");
@@ -549,13 +722,39 @@ fn seeded_send_posts_one_confirmed_draft_and_keeps_the_next_edit() {
     app.deliver(app.targets().edit(edit), |f, _| Ok(f)).unwrap();
     press(&mut app, "review");
     assert_eq!(app.host.text("outgoing").unwrap(), prompt);
+    let pane = |app: &Display<Session>| app.host.presented().unwrap().scrollers[0];
+    let stroke = |app: &mut Display<Session>, key| {
+        app.dispatch(Input::Stroke(key, Held::default(), false), show)
+            .unwrap();
+    };
+    let clear_of_focus = |app: &Display<Session>, label| {
+        let id = app.host.find(label).unwrap();
+        let text = app.host.snapshot().item(id).unwrap().node;
+        assert!(
+            text.width + 8. <= pane(app).port.w as f32,
+            "focus covers {label}"
+        );
+    };
+    clear_of_focus(&app, "outgoing");
+    stroke(&mut app, "PageDown");
+    assert!(pane(&app).offset > 0., "cannot read the rest of the draft");
+    stroke(&mut app, "Escape");
+    assert_eq!(app.host.focus(), Some(face.field.node));
+    assert!(app.host.find("send").is_none());
+    assert_eq!(
+        listener.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+    press(&mut app, "review");
+    assert_eq!(pane(&app).offset, 0.);
+    stroke(&mut app, "End");
+    assert!(pane(&app).offset + pane(&app).port.h as f32 >= pane(&app).content - 1.);
     press(&mut app, "send");
     let (peer, body) = request(&listener, "POST /api/chat HTTP/1.1");
     assert_eq!(
         serde_json::from_slice::<serde_json::Value>(&body).unwrap()["messages"][0]["content"],
         prompt
     );
-    let pane = |app: &Display<Session>| app.host.presented().unwrap().scrollers[0];
     let port = pane(&app).port;
     app.dispatch(Input::Wheel(port.x + 10, port.y + 10, 96.), |f, _| Ok(f))
         .unwrap();
@@ -587,6 +786,57 @@ fn seeded_send_posts_one_confirmed_draft_and_keeps_the_next_edit() {
     assert_eq!(pane(&app).offset, 0.);
     assert_eq!(app.host.text("reply").as_deref(), Some("The newest two."));
     assert_eq!(app.host.field_text(face.field.node), "Third");
+
+    preview(&mut app, "save-chat");
+    let transcript = app.host.find("transcript").unwrap();
+    for _ in 0..app.host.presented().unwrap().controls.len() {
+        if app.host.focus() == Some(transcript) {
+            break;
+        }
+        stroke(&mut app, "Tab");
+    }
+    assert_eq!(app.host.focus(), Some(transcript));
+    clear_of_focus(&app, "prompt-0");
+    stroke(&mut app, "PageDown");
+    assert!(pane(&app).offset > 0.);
+    stroke(&mut app, "Escape");
+    assert!(app.host.find("save-chat").is_none());
+    assert!(saved.try_recv().is_err());
+    assert_eq!(app.host.focus(), app.host.find("export-chat"));
+
+    press(&mut app, "review");
+    press(&mut app, "include");
+    let review = app.host.find("review-text").unwrap();
+    assert_eq!(app.host.focus(), Some(review));
+    assert_eq!(pane(&app).offset, 0.);
+    stroke(&mut app, "End");
+    assert!(pane(&app).offset > 0.);
+    press(&mut app, "include");
+    assert_eq!(pane(&app).offset, 0.);
+    press(&mut app, "send");
+    let (peer, _) = request(&listener, "POST /api/chat HTTP/1.1");
+    // An oversized answer must leave the earlier exchange available for export.
+    let answer =
+        serde_json::json!({"done":true,"message":{"role":"assistant","content":"a".repeat(16385)}});
+    reply(&mut app, peer, &answer.to_string());
+    assert!(app.host.find("format-reply").is_none());
+    assert!(app.host.find("copy-reply").is_some());
+    press(&mut app, "older");
+    preview(&mut app, "export-limit");
+    assert!(app.host.find("save-chat").is_none());
+    press(&mut app, "export-scope");
+    wait(&mut app, "shorter preview", &|app| {
+        app.host.find("save-chat").is_some()
+    });
+    assert_eq!(
+        app.host.text("answer-0").as_deref(),
+        Some("The newest two.")
+    );
+    assert!(app.host.find("answer-1").is_none());
+    press(&mut app, "export-scope");
+    assert!(app.host.find("save-chat").is_none());
+    assert!(app.host.find("export-limit").is_some());
+    press(&mut app, "cancel-export");
     press(&mut app, "back");
     press(&mut app, "discard");
     press(&mut app, "model-1");
@@ -705,6 +955,7 @@ fn seeded_send_posts_one_confirmed_draft_and_keeps_the_next_edit() {
 
     // Fill the history, then lose the reply that displaces its oldest pair.
     for i in 1..=9 {
+        let area = app.input_face().unwrap().0.area;
         press(&mut app, "review");
         press(&mut app, "send");
         let (peer, _) = request(&listener, "POST /api/chat HTTP/1.1");
@@ -713,10 +964,27 @@ fn seeded_send_posts_one_confirmed_draft_and_keeps_the_next_edit() {
             peer,
             &format!(r#"{{"done":true,"message":{{"role":"assistant","content":"reply {i}"}}}}"#),
         );
+        assert_eq!(
+            app.input_face().unwrap().0.area,
+            area,
+            "reply must not rewrap the draft"
+        );
         assert!(
             app.host.find("new-message").is_some(),
             "offer a fresh draft"
         );
+        if i == 3 {
+            press(&mut app, "older");
+            press(&mut app, "switch-part");
+            let (x, y) = point(&app, "reuse-question");
+            app.dispatch(Input::Down(x, y), |f, _| Ok(f)).unwrap();
+            press(&mut app, "older");
+            press(&mut app, "switch-part");
+            assert_eq!(point(&app, "reuse-question"), (x, y));
+            app.dispatch(Input::Up(x, y), |f, _| Ok(f)).unwrap();
+            assert!(app.take_replacement().is_none());
+            press(&mut app, "latest");
+        }
         if i == 2 {
             press(&mut app, "older");
             assert!(app.host.find("new-message").is_none());
@@ -735,7 +1003,25 @@ fn seeded_send_posts_one_confirmed_draft_and_keeps_the_next_edit() {
                 listener.accept().unwrap_err().kind(),
                 std::io::ErrorKind::WouldBlock
             );
-            let edit = draft.replace(0..0, "Next").unwrap().unwrap();
+            press(&mut app, "older");
+            assert!(app.host.find("reuse-question").is_none());
+            press(&mut app, "switch-part");
+            let expected = app.host.text("question").unwrap();
+            press(&mut app, "reuse-question");
+            let (revision, reuse) = app.take_replacement().unwrap();
+            assert_eq!(revision, draft.revision());
+            assert_eq!(reuse.range, Some([0, 4096]));
+            assert_eq!(reuse.text, expected);
+            let edit = draft.replace(0..0, &reuse.text).unwrap().unwrap();
+            app.deliver(app.targets().edit(edit), |f, _| Ok(f)).unwrap();
+            assert!(app.host.find("reuse-question").is_none());
+            assert!(app.host.find("send").is_none());
+            assert_eq!(
+                listener.accept().unwrap_err().kind(),
+                std::io::ErrorKind::WouldBlock
+            );
+            press(&mut app, "latest");
+            let edit = draft.replace(0..draft.units(), "Next").unwrap().unwrap();
             app.deliver(app.targets().edit(edit), |f, _| Ok(f)).unwrap();
         }
     }
@@ -751,6 +1037,29 @@ fn seeded_send_posts_one_confirmed_draft_and_keeps_the_next_edit() {
     assert_eq!(app.host.text("answer-7").as_deref(), Some("reply 9"));
     assert!(app.host.find("answer-8").is_none());
     press(&mut app, "cancel-export");
+    let ctrl = Held {
+        control: true,
+        ..Held::default()
+    };
+    app.dispatch(Input::Stroke("h", ctrl, false), show).unwrap();
+    assert_eq!(app.host.text("excerpt-0").as_deref(), Some("reply 2"));
+    assert_eq!(app.host.text("excerpt-7").as_deref(), Some("reply 9"));
+    assert!(app.host.find("excerpt-8").is_none());
+    assert!(app.host.find("uncertain").is_some());
+    assert!(app.host.find("save-reply").is_none());
+    app.dispatch(Input::Stroke("Escape", Held::default(), false), show)
+        .unwrap();
+    assert!(app.host.find("excerpt-0").is_none());
+    assert_eq!(app.host.text("position").as_deref(), Some("Latest"));
+    app.dispatch(Input::Stroke("h", ctrl, false), show).unwrap();
+    for _ in 0..8 {
+        app.dispatch(Input::Stroke("Tab", Held::default(), false), show)
+            .unwrap();
+    }
+    app.dispatch(Input::Stroke("Enter", Held::default(), false), show)
+        .unwrap();
+    assert_eq!(app.host.text("reply").as_deref(), Some("reply 9"));
+    press(&mut app, "latest");
     for i in (2..=9).rev() {
         press(&mut app, "older");
         assert_eq!(app.host.text("reply").unwrap(), format!("reply {i}"));
@@ -764,8 +1073,16 @@ fn seeded_send_posts_one_confirmed_draft_and_keeps_the_next_edit() {
     let edit = draft.replace(0..draft.units(), "Fresh").unwrap().unwrap();
     app.deliver(app.targets().edit(edit), |f, _| Ok(f)).unwrap();
     assert_eq!(app.host.text("reply").as_deref(), Some("reply 3"));
+    press(&mut app, "history");
+    assert!(app.host.find("copy-reply").is_none());
+    press(&mut app, "exchange-5");
+    assert_eq!(app.host.text("reply").as_deref(), Some("reply 7"));
+    assert_eq!(app.host.field_text(face.field.node), "Fresh");
     assert!(app.host.find("uncertain").is_some());
+    press(&mut app, "history");
     press(&mut app, "review");
+    assert!(app.host.find("history").is_none());
+    assert!(app.host.find("excerpt-0").is_none());
     assert!(app.host.find("uncertain").is_some());
     assert!(app.host.find("include").is_none());
     assert_eq!(app.host.text("outgoing").as_deref(), Some("Fresh"));
@@ -787,6 +1104,7 @@ fn seeded_send_posts_one_confirmed_draft_and_keeps_the_next_edit() {
     press(&mut app, "model-1");
     let start = |app: &mut Display<Session>, toggle| {
         press(app, "review");
+        press(app, "attention");
         if toggle {
             press(app, "stream");
         }
@@ -827,13 +1145,20 @@ fn seeded_send_posts_one_confirmed_draft_and_keeps_the_next_edit() {
         assert!(app.deliver(message, show).unwrap());
     }
     assert!(app.host.find("discard").is_none());
-    fragment(&mut live, "茶", false);
+    fragment(&mut live, "**茶**", false);
     fragment(&mut live, "!", true);
     wait(&mut app, "last fragment", &|app| {
-        app.host.text("partial").as_deref() == Some("お茶!")
+        app.host.text("partial").as_deref() == Some("お**茶**!")
     });
+    assert!(!app.host.take_post_attention());
     assert_eq!(app.host.title(), Some("Replying — Local Chat"));
-    for name in ["reply", "save-reply", "copy-reply", "export-chat"] {
+    for name in [
+        "reply",
+        "save-reply",
+        "copy-reply",
+        "export-chat",
+        "format-reply",
+    ] {
         assert!(app.host.find(name).is_none());
     }
     drop(live);
@@ -841,7 +1166,23 @@ fn seeded_send_posts_one_confirmed_draft_and_keeps_the_next_edit() {
         app.host.find("reply").is_some()
     });
     assert_eq!(app.host.title(), Some("Reply ready — Local Chat"));
-    keep(&mut app, "お茶!");
+    assert!(app.host.take_post_attention());
+    let raw = "お**茶**!";
+    assert_eq!(app.host.text("reply").as_deref(), Some(raw));
+    let (x, y) = point(&app, "copy-reply");
+    app.dispatch(Input::Down(x, y), show).unwrap();
+    press(&mut app, "format-reply");
+    app.dispatch(Input::Up(x, y), show).unwrap();
+    assert!(copied.try_recv().is_err());
+    assert_eq!(app.host.text("reply").as_deref(), Some("お茶!"));
+    keep(&mut app, raw);
+    press(&mut app, "format-reply");
+    assert_eq!(app.host.text("reply").as_deref(), Some(raw));
+    press(&mut app, "format-reply");
+    press(&mut app, "switch-part");
+    assert!(app.host.find("format-reply").is_none());
+    press(&mut app, "switch-part");
+    assert_eq!(app.host.text("reply").as_deref(), Some(raw));
     assert_eq!(app.host.field_text(face.field.node), "Next draft");
     let mut live = start(&mut app, false);
     fragment(&mut live, "Incomplete", false);
@@ -853,6 +1194,7 @@ fn seeded_send_posts_one_confirmed_draft_and_keeps_the_next_edit() {
         app.host.find("uncertain").is_some()
     });
     assert_eq!(app.host.title(), Some("Reply incomplete — Local Chat"));
+    assert!(!app.host.take_post_attention());
     assert_eq!(app.host.text("partial").as_deref(), Some("Incomplete"));
     drop(live);
     for suffix in [false, true] {
@@ -866,10 +1208,11 @@ fn seeded_send_posts_one_confirmed_draft_and_keeps_the_next_edit() {
             app.host.find("uncertain").is_some()
         });
         assert!(app.host.find("copy-reply").is_none());
+        assert!(app.host.find("format-reply").is_none());
         assert_eq!(app.host.text("partial").as_deref(), Some("Incomplete"));
         assert_eq!(app.host.title(), Some("Reply incomplete — Local Chat"));
         preview(&mut app, "save-chat");
-        assert_eq!(app.host.text("answer-0").as_deref(), Some("お茶!"));
+        assert_eq!(app.host.text("answer-0").as_deref(), Some(raw));
         assert!(app.host.find("answer-1").is_none());
         press(&mut app, "cancel-export");
     }
@@ -987,6 +1330,10 @@ fn seeded_send_posts_one_confirmed_draft_and_keeps_the_next_edit() {
     assert_eq!(pane(&app).offset, 0., "a clamp cannot repin the reader");
     press(&mut app, "stop");
     assert!(app.dispatch(Input::Close, show).unwrap());
+    assert!(
+        app.host.find("save-draft").is_none(),
+        "untouched sent question"
+    );
     assert!(app
         .dispatch(Input::Stroke("Tab", Held::default(), false), show)
         .unwrap());

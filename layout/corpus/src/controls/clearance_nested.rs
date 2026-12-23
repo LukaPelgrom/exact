@@ -3,7 +3,7 @@
 //! float's edge stops there, and one that stays below keeps its margin
 //! (CSS 2.2 §§8.3.1 and 9.5.2). The child between them is already past the
 //! floor by its own padding or border in most of these controls.
-use super::inline::{browser_matches_capture, compare};
+use super::inline::{browser_matches_capture, compare, matches_browser};
 use crate::{
     document::Node,
     property::{Border, Extent, Length, Property as P, Size},
@@ -73,33 +73,9 @@ fn browser_cleared_nested_negative_descendant_matches_capture() {
     browser_matches_capture(FAMILY, &controls());
 }
 
-/// Where the cleared box has padding and its child adjoins the grandchild,
-/// the pinned browser stops the grandchild at the float's edge and leaves the
-/// child at the cleared box's content edge; the engine moves the child up
-/// with the grandchild. These eight are awaited by name
-/// (`layout/parity/AWAITED.md`); every other control matches, including each
-/// grandchild already below the floor, which keeps its negative margin.
-fn awaited() -> Vec<String> {
-    let mut names = Vec::new();
-    for direction in ["Ltr", "Rtl"] {
-        for prior in [0, 23] {
-            for (top, height) in [(-97, 19), (-179, 251)] {
-                names.push(format!(
-                    "{direction} {prior}px prior 7px padding plain grandchild {top}px top {height}px"
-                ));
-            }
-        }
-    }
-    names
-}
-
 #[test]
 fn cleared_nested_negative_descendant_matches_browser() {
-    let differing: Vec<_> = compare(FAMILY, &controls(), |_| {})
-        .into_iter()
-        .map(|(name, _)| name)
-        .collect();
-    assert_eq!(differing, awaited());
+    matches_browser(FAMILY, &controls());
 }
 
 /// Seed: a grandchild below the floor whose negative margin is dropped.

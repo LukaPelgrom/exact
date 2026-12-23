@@ -27,7 +27,12 @@ pub fn node_ids(table: &Value, swift: &mut String) {
             removals.push(format!("SceneTable.{}.rawValue", name.to_lowercase()));
         }
         let array = s(&row["rows"]).replace('_', "");
-        let read = format!("collect(.{array}, MemoryLayout<ExactScene{name}>.stride)");
+        let mut read = format!("collect(.{array}, MemoryLayout<ExactScene{name}>.stride)");
+        if let Some(arena) = row["exclusive_arena"].as_str() {
+            read = format!(
+                "if !{arena}.isEmpty {{ return {arena}.map(\\.node) }}\n                    {read}"
+            );
+        }
         // Bit 63 covers several tables, each with its own presentation and tier rules.
         match (index, is_presented, raises) {
             (0..63, _, _) => w!(cases, "                case {index}: {read}\n"),

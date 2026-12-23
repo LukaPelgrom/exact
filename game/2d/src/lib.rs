@@ -579,7 +579,8 @@ impl Sprites {
         let faults = self.faults();
         // The shader's selection: whether the atlas cuts out, each kind's part as
         // it registers, the layers' and the seeds a development build was given.
-        let cutout = CUTOUT && self.atlas.rgba.chunks_exact(4).any(|p| p[3] != 255);
+        let (pixels, _) = self.atlas.rgba.as_chunks::<4>();
+        let cutout = CUTOUT && pixels.iter().any(|p| p[3] != 255);
         r.shader_part(1, &[u32::from(cutout)]);
         #[cfg(debug_assertions)]
         if faults != 0 || self.debug.depth_seed.is_some() {

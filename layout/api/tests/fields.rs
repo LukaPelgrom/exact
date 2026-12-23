@@ -61,6 +61,9 @@ fn all_constraint_fields_survive_interning() {
         auto_inline: AutoInline::FitContent => AutoInline::Stretch,
         layout_root: true => false,
         new_formatting_context: true => false,
+        leading_margin_only: true => false,
+        margin_origin: u(3) => u(4),
+        adjoining_floats: 1 => 2,
         margin_strut: MarginStrut{negative: u(-1), positive: u(2)} => MarginStrut{negative: u(-2), positive: u(2)},
         bfc_offset: Some(point(-4)) => Some(point(-5)),
         clearance_floor: Some(u(6)) => Some(u(7)),
@@ -145,7 +148,7 @@ fn all_fragment_fields_survive_canonical_serialization() {
         end_margin_strut: MarginStrut{positive: u(1), negative: u(-1)} => MarginStrut{positive: u(1), negative: u(-2)},
         exclusions_out: Some(exclusions[0]) => Some(exclusions[1]),
         break_token: Some(breaks[0]) => Some(breaks[1]),
-        out_of_flow: vec![OutOfFlow{node: key(5), static_position: point(1), ..Default::default()}].into() => vec![OutOfFlow{node: key(5), static_position: point(2), static_writing: Writing { direction: Direction::Rtl, ..Default::default() }, static_rect: Some(StaticPositionRect {size: size(3), align: [StaticAlignment::Near, StaticAlignment::Center]}), containing_block: Some(PositioningContainer { padding_box: rect(4), writing: Writing::default() })}].into(),
+        out_of_flow: vec![OutOfFlow{node: key(5), static_position: point(1), ..Default::default()}].into() => vec![OutOfFlow{node: key(5), static_position: point(2), static_writing: Writing { direction: Direction::Rtl, ..Default::default() }, static_rect: Some(StaticPositionRect {size: size(3), align: [StaticAlignment::Near, StaticAlignment::Center]}), containing_block: Some(PositioningContainer { padding_box: rect(4), writing: Writing::default(), scrolls: Some([false, true]) })}].into(),
         proof: HeightProof::Measured => HeightProof::Definite,
         provisional: Some(EstimateRevision(1)) => Some(EstimateRevision(2))
     });

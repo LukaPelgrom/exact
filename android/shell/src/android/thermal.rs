@@ -2,8 +2,7 @@
 use crate::android::NativeWindow;
 use crate::boundary::handlers::{LaunchStatus, Surface};
 use crate::crossing::{Diagnostic, MainSide};
-use crate::LaunchClock;
-use crate::{FrameHandle, Lifecycle, MainHandle};
+use crate::{FrameHandle, LaunchClock, Lifecycle, MainHandle};
 use std::ffi::c_void;
 use std::ptr::NonNull;
 use std::sync::{mpsc, Arc, Weak};

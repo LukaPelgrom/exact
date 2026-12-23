@@ -75,7 +75,7 @@ extension ExactMacAppDelegate {
       guard let poster = view.layer?.sublayers?.first, let still = poster.contents,
         CFGetTypeID(still as CFTypeRef) == CGImage.typeID
       else {
-        fatalError("bundled clip did not decode")
+        fatalError("clip \(index) did not decode")
       }
       for (layer, gravity) in [(poster, "contentsGravity"), (surface, "videoGravity")] {
         for key in ["position", "bounds", gravity] {

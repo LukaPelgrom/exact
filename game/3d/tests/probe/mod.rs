@@ -152,7 +152,7 @@ pub fn draw(
     read_scene(&mut frame, target);
     let mut read = device::draw(&mut gpu, &[frame]);
     let float = read.pop().unwrap();
-    let float = float.chunks_exact(2);
+    let float = float.as_chunks::<2>().0.iter();
     let float = float.map(|h| device::half(u16::from_le_bytes([h[0], h[1]])));
     Some((read.pop().unwrap(), float.collect()))
 }

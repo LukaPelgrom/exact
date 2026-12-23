@@ -39,6 +39,7 @@ component Landing:
                   image "/assets/landing/check.svg" testId="landing-check-icon" aria-hidden=true width=16 height=16 loading="eager"
                 text "" testId="landing-copy-feedback" role="status" aria-live="polite" aria-atomic=true data-markdown-ignore="true"
               text prompt.text testId="agent-prompt-text" display="none"
+          link "Learn more" id="landing-more" href="#design-principles" color="inherit"
           row id="landing-platforms" align-items="center" gap=12 role="group" aria-label="Build for":
             image "/assets/landing/web.svg" alt="Web" tabindex=0 aria-controls="platform-web-hint" width=16 height=16
             image "/assets/landing/apple.svg" alt="iOS" tabindex=0 aria-controls="platform-ios-hint" width=16 height=16
@@ -66,3 +67,4 @@ component Landing:
             text "Maintained by"
             link href="https://expo.dev" color="inherit":
               image "/assets/landing/expo.svg" alt="Expo" width=39.078 height=11
+      view testId="article-body"

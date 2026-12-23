@@ -10,7 +10,9 @@ On a Mac with Apple silicon, follow [Install Exact](../start.md#install-exact), 
 rustup target add aarch64-apple-ios-sim
 ```
 
-`exact setup` reports `ios ready` when it finds `/Applications/Xcode.app`. It does not check the Simulator runtime. Run `xcrun simctl list devices available` to see which simulators you can use.
+`exact setup` reports `ios ready` when it finds the iOS SDK in the selected developer directory. If it reports `ios unavailable` and Xcode is installed, [select Xcode](macos.md#install-the-tools). `exact dev ios` needs the same selection.
+
+`exact setup` does not check the Simulator runtime. Run `xcrun simctl list devices available` to see which simulators you can use.
 
 ## Run the app in the Simulator
 
@@ -22,6 +24,8 @@ The first run compiles the Simulator host, which can take several minutes. Later
 
 While it runs, press `I` to pick another Simulator, `l` to show the app's logs, `w` to open the web build and `q` to quit. The Simulator you pick is saved in `.exact/simulator` in the app's directory.
 
+Use `exact dev ios --once` to check that the app builds for the development host. It selects a Simulator and builds a temporary iOS app without booting the Simulator, installing the app or building the web preview. With `--sim <udid>`, Exact saves the selection only if the build succeeds.
+
 The development host cannot do everything a built app can. `exact dev ios` stops with `dev.refused` for features the interactive Simulator host does not link, such as:
 
 - An HTTP data source: `The interactive iOS simulator host cannot send requests for HTTP source`.
@@ -31,7 +35,7 @@ The development host cannot do everything a built app can. `exact dev ios` stops
 
 For an HTTP data source or an `app.ts`, build a standalone Simulator app from the clone. Install the [TypeScript tools](../start.md#typescript-tools) first if the app uses `app.ts`.
 
-From the root of a fresh clone, prebuild the Simulator catalogue of Rust libraries. The first run can take several minutes.
+From the root of a fresh clone, prebuild the Simulator catalogue of Rust libraries. The first run can take several minutes. Cargo can download missing packages when it resolves the catalogue’s locked dependencies. For offline work, run `cargo fetch --locked` from the clone while online.
 
 ```sh
 cargo run --locked -p exact-apple-tool -- prebuild simulator
@@ -56,10 +60,12 @@ If `apple.environment` reports a missing catalogue or a stale stamp, rerun the p
 | `short_name`, then `name` | The name under the icon | The app's name |
 | `app.version` | The version | `1.0.0` |
 | `host.ios.buildNumber`, then `app.buildNumber` | The build number | `1` |
-| `host.ios.minimumOS` | The oldest iOS the app supports | `17.0` |
+| `host.ios.minimumOS` | The oldest iOS version the app supports | `"16.0"` for linked apps, the [host's minimum](../../../@main/contract/reference/APP-JSON.md#identity-and-install) for stamped apps |
 | `host.ios.deviceFamily` | Array of `iphone`, `ipad` or both (for example `["iphone"]`) | `["iphone", "ipad"]` |
 
 The build derives the app's privacy manifest (`PrivacyInfo.xcprivacy`) from the compiled Contract plan and host APIs. It refuses raw `host.ios.infoPlist` and `host.ios.entitlements` dictionaries: an app asks for access through grants and [packages](../../../@main/modules/AUTHORING.md#ask-for-access) instead.
+
+To play your own haptic patterns, bind cues to AHAP files under `apple.haptics`, as in [Core Haptics patterns on iOS](../ios-haptics.md). The [host settings](../../../@main/contract/reference/APP-JSON.md#hosts-and-release) reference lists the keys that `host` takes for each platform.
 
 ## Build the app
 
@@ -77,7 +83,7 @@ xcrun simctl install booted .exact/build/ios/simulator/MyApp.app
 xcrun simctl launch booted com.example.myapp
 ```
 
-Replace `MyApp.app` with the bundle name the build prints and `com.example.myapp` with the bundle identifier (`host.ios.bundleId` or, by default, `app.id`). The prebuilt Simulator host cannot send HTTP requests. For an HTTP data source, [build a standalone Simulator app](#run-the-app-in-the-simulator).
+Replace `MyApp.app` with the bundle name the build prints and `com.example.myapp` with the bundle identifier (`host.ios.bundleId` or, by default, `app.id`). The prebuilt Simulator host (`dev-sim`) sends requests for HTTP data sources through `URLSession`. The interactive host used by `exact dev ios` refuses them.
 
 For a device preview archive (`.ipa`), start in the clone on a Mac with Xcode. Pack the device host, then switch to the app directory you [created from Hello](../start.md#create-an-app).
 
@@ -92,9 +98,56 @@ This writes the stamped device bundle and `<AppName>.ipa` to `.exact/build/ios/d
 
 To [sign a development build for your iPhone](../../../@main/modules/AUTHORING.md#sign-a-development-build-for-your-iphone), replace `--profile app-drop --unsigned` with `--sign-identity <fingerprint> --provisioning-profile <path>`. The signed copy goes to `.exact/build/ios/device-signed/`. Physical iPhone verification is pending. Keep `--unsigned` for an external signer.
 
-The prebuilt host cannot take every app: features such as an `app.ts`, custom Swift files, collections, canvas worlds, gestures, `wakelock`, `copyText` or `delivery.json` require a native build. When stamping is refused, `exact build ios` stops with `build.stamp-refused` and names the blockers; run `exact build ios --plan --json` to inspect them in advance.
+The device and Simulator templates support gestures, layout pans, built-in haptic cues, SVG, images and custom fonts. Older packs may lack these features. If your app combines a module such as the clipboard writer with gestures, layout pans, images or custom fonts, build it from source. This includes fonts bundled under `assets/fonts`. An `app.ts`, custom Swift files, collections, canvas worlds, `wakelock`, `copyText` or `delivery.json` can still require a native build. When stamping is refused, `exact build ios` stops with `build.stamp-refused` and names the blockers. Run `exact build ios --plan --json` to inspect them in advance.
+
+A stamped app keeps one scene on iPad. When a button calls `openWindow`, the route opens in the current window. To try a second scene in the iPad Simulator, build a standalone `core` app from the root of the clone.
+
+```sh
+cargo run --locked -p exact-apple-tool -- build simulator --app ../my-app/app.contract core
+```
 
 To package the app for phones, the App Store or EAS Submit, follow [Export a mobile package](../../../@main/toolchain/guides/store.md#prepare-on-a-mac).
+
+## Export a prepared file
+
+`exact check ios` and `exact check macos` both refuse `saveFile("export", "app:/data/prepared.zip", "Vocabulary.zip")`, which requests a copy of an existing file, and `showSaveFilePicker`, which asks only for a destination. iOS also refuses the [text form of `saveFile` available on macOS](macos.md#export-a-text-file). The iOS [file input](../controls.md#which-control-each-host-draws) imports files.
+
+For **Save As**, let an [app-owned module](../../../@main/modules/AUTHORING.md#choose-the-public-interface) keep the prepared ZIP and present the picker. Run `exact module new deck` in the app directory and replace `modules/deck/module.contract` with this declaration.
+
+```contract modules/deck/module.contract
+module:
+  present exportDeck(suggestedName: string) -> bool
+```
+
+Implement `exportDeck` in `modules/deck/ios/Deck.swift` and [build a standalone app](#build-the-app) to include your Swift code. To suggest `Vocabulary.zip`, prepare the file under that name or stage a copy with that name. Pass its local URL to `UIDocumentPickerViewController(forExporting: [url], asCopy: true)`.
+
+Present the picker with [`self.context.present`](../../../@main/modules/AUTHORING.md#build-a-widget) and return its `Bool` result. Keep the delegate alive until the picker replies.
+
+- When [the delegate receives the exported copy’s URL](https://developer.apple.com/documentation/uikit/uidocumentpickerdelegate/documentpicker%28_%3Adidpickdocumentsat%3A%29), call `reply.send(true)`. Only then can you release the prepared file.
+- In `documentPickerWasCancelled`, call `reply.send(false)` and keep the ZIP for another try.
+- If the provider catches a write error, throw it or call `reply.fail(error)`. Keep the ZIP. UIKit has no separate delegate callback for write errors it handles in the picker.
+
+Use the same `app.contract` on iOS and [macOS](macos.md#export-a-prepared-file). Before the first press, `copied` is `none`. A reply of `false` means the user cancelled. A thrown error sets `failed(copied)`. Both leave the button available for another try.
+
+```contract app.contract
+use exportDeck from "local/deck"
+
+component App:
+  mutation copied as shape bool
+  action save:
+    send copied = exportDeck(suggestedName="Vocabulary.zip")
+  view:
+    column padding=24 gap=12:
+      button "Export" press=save disabled=(pending(copied) || (copied ?? false)) testId="export"
+      if pending(copied):
+        text "Saving…"
+      elif failed(copied):
+        text "Export failed. Try again."
+      elif copied ?? false:
+        text "Saved"
+      elif copied != none:
+        text "Cancelled. Try again."
+```
 
 ## Foldable layouts
 

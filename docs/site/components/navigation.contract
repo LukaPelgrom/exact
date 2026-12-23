@@ -2,10 +2,13 @@ use Page, Nav, Link, NavTab, NavGroup, NavItem, VersionNav from "./shapes.contra
 
 data site: Nav from "../content/nav.json"
 data latestPages: Page[] from "../content/pages-latest.json"
+data recipePages: Page[] from "../content/pages-recipes.json"
 data archivedLearnPages: Page[] from "../content/pages-archived-learn.json"
 data archivedRecipePages: Page[] from "../content/pages-archived-recipes.json"
 data archivedRefPages: Page[] from "../content/pages-archived-reference.json"
 data archivedOtherPages: Page[] from "../content/pages-archived-other.json"
+
+fn recipeSlug(path: string) -> string = path.startsWith("/docs/recipes/") ? path.slice(14) : ""
 
 fn stripHash(url: string) -> string = match first(url.split("#")) { case some(p) => p, case none => url }
 
@@ -65,7 +68,9 @@ fn emptyPage() -> Page = Page(
 )
 
 members App:
-  derive matchedPage = (current.name.startsWith("docsExact2Learn")
+  derive matchedPage = (current.name == "recipe"
+    ? recipePages.find(p => recipeSlug(p.path) == current.params.slug)
+    : current.name.startsWith("docsExact2Learn")
     ? archivedLearnPages.find(p => p.slug == current.name)
     : (current.name.startsWith("docsExact2Recipes") || current.name.startsWith("exact2Recipe"))
       ? archivedRecipePages.find(p => p.slug == current.name)

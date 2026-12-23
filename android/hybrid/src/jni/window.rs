@@ -3,10 +3,10 @@
 
 use super::raw::{exception_pending, new_byte_array, read_byte_array, throw_refusal};
 use super::{
-    call_void_method_a, clear_exception, delete_global_ref, delete_local_ref, env_fn,
-    get_method_id, get_object_class, new_global_ref, new_string_array, read_jstring,
+    call_void_method_a, clear_exception, create_jni, delete_global_ref, delete_local_ref, env_fn,
+    get_method_id, get_object_class, new_global_ref, new_string_array, read_jstring, safe_area,
     try_read_jstring, JBoolean, JByteArray, JClass, JFloat, JInt, JLong, JMethodId, JNIEnv,
-    JObject, JObjectArray, JString, JavaVM, ScopedEnv, FN_GET_JAVA_VM, JNI_OK,
+    JObject, JObjectArray, JString, JWindowFont, JavaVM, ScopedEnv, FN_GET_JAVA_VM, JNI_OK,
 };
 use crate::Session;
 use exact_engine_api::{SafeAreaInsets, Viewport};
@@ -232,93 +232,9 @@ pub unsafe extern "C" fn Java_exact_android_Native_appAuthEpoch(
     app.auth_epoch() as JLong
 }
 
-#[no_mangle]
-#[allow(clippy::too_many_arguments)]
-pub unsafe extern "C" fn Java_exact_android_Native_createInApp(
-    env: JNIEnv,
-    _class: JClass,
-    app_handle: JLong,
-    session_id: JLong,
-    is_primary: JBoolean,
-    rooted: JBoolean,
-    initial_url: JString,
-    saved_nav: JByteArray,
-    kept_bytes: JByteArray,
-    width: JFloat,
-    height: JFloat,
-    font: super::JWindowFont,
-    inset_top: JFloat,
-    inset_right: JFloat,
-    inset_bottom: JFloat,
-    inset_left: JFloat,
-    measurer: JObject,
-    wake_obj: JObject,
-) -> JLong {
-    create_in_app_with_kept_and_ibc_inner(
-        env,
-        app_handle,
-        session_id,
-        is_primary,
-        rooted,
-        initial_url,
-        saved_nav,
-        kept_bytes,
-        None,
-        #[cfg(exact_wall_clock)]
-        None,
-        width,
-        height,
-        font,
-        super::safe_area(inset_top, inset_right, inset_bottom, inset_left),
-        measurer,
-        wake_obj,
-    )
-}
-
+create_jni!(window Java_exact_android_Native_createInApp);
 #[cfg(feature = "ibex-carrier")]
-#[no_mangle]
-#[allow(clippy::too_many_arguments)]
-pub unsafe extern "C" fn Java_exact_android_IbexNative_createInAppWithIbc(
-    env: JNIEnv,
-    _class: JClass,
-    app_handle: JLong,
-    session_id: JLong,
-    is_primary: JBoolean,
-    rooted: JBoolean,
-    initial_url: JString,
-    saved_nav: JByteArray,
-    kept_bytes: JByteArray,
-    ibc_bytes: JByteArray,
-    width: JFloat,
-    height: JFloat,
-    font: super::JWindowFont,
-    inset_top: JFloat,
-    inset_right: JFloat,
-    inset_bottom: JFloat,
-    inset_left: JFloat,
-    measurer: JObject,
-    wake_obj: JObject,
-) -> JLong {
-    create_in_app_with_kept_and_ibc_inner(
-        env,
-        app_handle,
-        session_id,
-        is_primary,
-        rooted,
-        initial_url,
-        saved_nav,
-        kept_bytes,
-        Some(ibc_bytes),
-        #[cfg(exact_wall_clock)]
-        None,
-        width,
-        height,
-        font,
-        super::safe_area(inset_top, inset_right, inset_bottom, inset_left),
-        measurer,
-        wake_obj,
-    )
-}
+create_jni!(window Java_exact_android_IbexNative_createInAppWithIbc, ibc_bytes);
 
 #[allow(clippy::too_many_arguments)]
 pub(super) unsafe fn create_in_app_with_kept_and_ibc_inner(
@@ -334,7 +250,7 @@ pub(super) unsafe fn create_in_app_with_kept_and_ibc_inner(
     #[cfg(exact_wall_clock)] wall_clock: Option<crate::WallClockSample>,
     width: JFloat,
     height: JFloat,
-    font: super::JWindowFont,
+    font: JWindowFont,
     insets: SafeAreaInsets,
     measurer: JObject,
     wake_obj: JObject,

@@ -249,3 +249,114 @@ fn an_untitled_tab_shows_its_icon_and_speaks_its_label() {
         );
     }
 }
+
+#[test]
+fn a_docked_keyboard_covers_the_tab_bar_and_shortens_its_pages() {
+    let tab_src = fs::read_to_string(repo_root().join("apple/tabs/TabBarHost.swift")).unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    let compile = |src: &str, name: &str| {
+        compile_tab_bar_host(
+            tmp.path(),
+            src,
+            include_str!("TabKeyboard.swift"),
+            name,
+            &["NAVIGATION", "NATIVE_HINTS", "VIEWPORT"],
+        )
+    };
+    let bin = compile(&tab_src, "tab_keyboard");
+    let seeds = [
+        (
+            "lifts-bar",
+            "guard let root = session.superview, let top",
+            "guard false, let root = session.superview, let top",
+            "inset: behind the keyboard the bar ends at",
+        ),
+        (
+            "ignores-cover",
+            "if session.viewportCover || usesOwnerViewport(session) { area",
+            "if usesOwnerViewport(session) { area",
+            "cover: behind the keyboard the bar ends at",
+        ),
+        (
+            "ignores-owners",
+            "if session.viewportCover || usesOwnerViewport(session) { area",
+            "if session.viewportCover { area",
+            "owners: behind the keyboard the bar ends at",
+        ),
+        (
+            "moves-inner-tabs",
+            "tbc.view.superview === session ? keyboardCover(session) : 0",
+            "keyboardCover(session)",
+            "the inner tabs end at",
+        ),
+        (
+            "stretches-on-sync",
+            "fitPage(nav.view, in: container.view)\n      }\n      adoptedNav",
+            "nav.view.frame = container.view.bounds\n      }\n      adoptedNav",
+            "times a sync resized the page",
+        ),
+        (
+            "forgets-hidden-tabs",
+            "for slot in slotControllers where slot !== container && slot !== split {",
+            "for slot in slotControllers where slot === container {",
+            "beside a page a hidden tab gives up",
+        ),
+        (
+            "forgets-tabs-beside-columns",
+            "for slot in slotControllers where slot !== container && slot !== split {",
+            "for slot in slotControllers\n        where slot !== container && session.splitColumnCount(outletNode) < 2 {",
+            "beside columns a hidden tab gives up",
+        ),
+        (
+            "widens-column",
+            "for slot in slotControllers where slot !== container && slot !== split {",
+            "for slot in slotControllers where slot !== container {",
+            "before its tab is selected a column is as wide as",
+        ),
+        (
+            "covers-first-visit",
+            "fitPage(nav.view, in: slot.view)",
+            "nav.view.frame = slot.view.bounds",
+            "a first visit gives up",
+        ),
+        (
+            "covers-page",
+            "max(0, frame.height - underKeyboard)",
+            "frame.height",
+            "above the keyboard the page ends at",
+        ),
+        (
+            "covers-columns",
+            "whole.size.height -= underKeyboard",
+            "whole.size.height -= 0",
+            "owners: above the keyboard the columns end at",
+        ),
+    ];
+    let seeded: Vec<_> = seeds
+        .iter()
+        .map(|(n, old, new, fail)| {
+            let src = tab_src.replacen(old, new, 1);
+            assert_ne!(src, tab_src, "seed {n}: anchor missing");
+            (*n, compile(&src, &format!("tab_keyboard_{n}")), *fail)
+        })
+        .collect();
+    let Some(sim) = acquire_simulator() else {
+        eprintln!("no simulator runtime; verified compilation only");
+        return;
+    };
+    let res = run_on_sim(&sim, &bin);
+    let stdout = String::from_utf8_lossy(&res.stdout);
+    assert!(
+        res.status.success() && stdout.contains("TAB_KEYBOARD_PASSED"),
+        "{stdout}\n{}",
+        String::from_utf8_lossy(&res.stderr)
+    );
+    for (name, bin, failure) in seeded {
+        let res = run_on_sim(&sim, &bin);
+        let stderr = String::from_utf8_lossy(&res.stderr);
+        assert!(
+            !res.status.success() && stderr.contains(failure),
+            "seed {name}: {stderr}"
+        );
+    }
+}

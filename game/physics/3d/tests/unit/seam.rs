@@ -241,6 +241,8 @@ fn a_split_crease_keeps_the_entry_through_its_vertex() {
 /// The projected path passes through the open end of the crease at 3/5
 /// of a tick. Changing only the normal velocity leaves that entry unchanged.
 #[test]
+// The literals are the recorded values, written in full.
+#[allow(clippy::excessive_precision)]
 fn a_path_through_the_rim_keeps_its_edge_witness() {
     let mesh = surface(
         vec![
@@ -342,6 +344,8 @@ fn a_slightly_warped_cluster_keeps_the_incident_fold_direction() {
 /// The band ends less than one binary32 step after the crease. A slightly
 /// faster descent is already below the band on entry.
 #[test]
+// The literals are the recorded values, written in full.
+#[allow(clippy::excessive_precision)]
 fn a_short_contact_band_still_overlaps_the_face() {
     let Kind::Mesh(fold) = flat_fold(Some(0.02), Split::None).kind else {
         unreachable!()

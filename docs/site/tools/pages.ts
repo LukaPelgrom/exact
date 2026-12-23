@@ -1,12 +1,13 @@
 import { execFileSync } from 'node:child_process';
 import { cpSync, existsSync, readFileSync, readdirSync, renameSync, rmSync, rmdirSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
+import { redirects } from '../constants/redirects.ts';
 import { archivedVersions } from '../constants/versions.ts';
 
 // Makes the tree Cloudflare Pages serves from the one `bun run build` writes: bun tools/pages.ts [dist] [dist.pages].
-// Pages answers /docs/start from docs/start/index.html with a redirect to /docs/start/, and _redirects sends
-// /docs/start/ back to /docs/start, so a page loops. It answers /docs/start from docs/start.html directly, and
-// still redirects /docs/start/ and /docs/start.html to /docs/start. Pages also reads at most 100 _headers rules
+// Pages answers /docs/start from docs/start/index.html with a redirect to /docs/start/, and the worker sends
+// /docs/start/ back to /docs/start, so a page would loop. It answers /docs/start from docs/start.html directly, and
+// still redirects /docs/start.html to /docs/start. Pages also reads at most 100 _headers rules
 // (developers.cloudflare.com/pages/platform/limits), fewer than the rule for each page that postbuild.ts writes.
 // Those rules give a page text/html, which a .html file has without one. The tree also gets the worker
 // (worker/index.ts) as _worker.js, and _routes.json, which names the requests that reach it.
@@ -57,6 +58,8 @@ const missing = pages.filter(p => !existsSync(join(OUT, p.path === '/' ? 'index.
 if (missing.length) throw new Error(`no page file for ${missing.map(p => p.path).join(', ')}`);
 const dotted = pages.filter(p => p.path.includes('.'));
 if (dotted.length) throw new Error(`the worker reads a path with a "." as a file's: ${dotted.map(p => p.path).join(', ')}`);
+const unreachable = Object.keys(redirects).filter(from => from.includes('.') || from.startsWith('/assets/'));
+if (unreachable.length) throw new Error(`the worker redirects a moved page, and a request for a file does not reach it: ${unreachable.join(', ')}. Use nonPageRules in constants/redirects.ts`);
 
 // The MCP server's version (worker/mcp.ts): the date and commit the site was built from, as semantic versioning
 // reads it (2026.12.5+<commit>).

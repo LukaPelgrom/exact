@@ -75,6 +75,7 @@ budget_ms = 400
 measured_ms = 194
 # Processor readings_ms = [154, 140, 175, 141, 194]
 package = "exact-canvas"
+block_on_dependency_change = true
 warm_wall_seconds = 0.133
 warm_exit_status = 0
 warm_result = "23 passed"

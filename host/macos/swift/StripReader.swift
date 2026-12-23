@@ -27,7 +27,9 @@ struct MacStripReader {
     let x = clip.scrollPosition.x
     let limit = clip.scrollRange.width
     let tolerance = clip.scrollPixel / 2
-    guard x >= -tolerance, x <= limit + tolerance else { return }
+    // The animator already knows the destination before the clip starts moving.
+    guard x >= -tolerance, x <= limit + tolerance, clip.animator().bounds.minX == clip.bounds.minX
+    else { return }
     if x >= limit - tolerance {
       held = saved ?? (x > tolerance ? .end : nil)
     } else if x > tolerance {

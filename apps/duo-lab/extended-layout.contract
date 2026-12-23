@@ -1,0 +1,33 @@
+use Hierarchy, Port, FirstRow, entries, NavigationReadings from "./safe-areas.contract"
+
+component ExtendedLayout:
+  props:
+    routeKey: string
+  state edges = "all"
+  state opaque = false
+  action choose(value: string):
+    edges = value
+  action toggle:
+    opaque = !opaque
+  resource chain = exactNativeChain("extended-scroll") as shape Hierarchy
+  resource port = exactGeometry("extended-scroll") as shape Port
+  resource first = exactGeometry("extended-first") as shape FirstRow
+  derive bounds = match entries(chain).at(0) { case some(b) => b.frame, case none => none }
+  view:
+    column navigationKey=routeKey navigationScroll="extended-scroll" hatch="navigation-bar" data-vertical-bar="disabled" data-extended-layout=edges data-extend-under-opaque-bars=(opaque ? "true" : "false") position="absolute" inset=0 background-color="-exact-grouped-background" testId="extended-page":
+      header:
+        text "Extended layout" role="heading" aria-level=2
+      scroll id="extended-scroll" testId="extended-scroll" flex=1 min-height=0:
+        column id="extended-first" testId="extended-first" padding=16 gap=12:
+          text "This line should stay in place as the page moves under the bars." testId="extended-line"
+          row gap=8:
+            button "All" press=choose("all") aria-pressed=(edges == "all") buttonStyle=(edges == "all" ? "filled" : "bordered") testId="extended-all"
+            button "None" press=choose("none") aria-pressed=(edges == "none") buttonStyle=(edges == "none" ? "filled" : "bordered") testId="extended-none"
+            button "Top" press=choose("top") aria-pressed=(edges == "top") buttonStyle=(edges == "top" ? "filled" : "bordered") testId="extended-top"
+          button "Under opaque bars" press=toggle aria-pressed=opaque buttonStyle=(opaque ? "filled" : "bordered") testId="extended-opaque"
+          match bounds:
+            case some(f):
+              text `Page in window   ${round(f.y)} to ${round(f.y + f.height)} pt` testId="extended-bounds"
+            case none:
+              text "Page bounds unavailable"
+          NavigationReadings(name="extended", chain=chain, port=port, first=first)

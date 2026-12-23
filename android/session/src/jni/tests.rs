@@ -13,6 +13,7 @@ const CORE_LINKS: Links = Links {
     routes: None,
     data: None,
     fetches: None,
+    property_mask: exact_core_link::DYNAMIC.property_mask & !exact_core_plan::DECODE_COMPONENTS,
     ..exact_core_link::DYNAMIC
 };
 
@@ -104,6 +105,39 @@ fn packed_control_record_carries_optional_ticket_and_ordered_notices() {
 fn jvm_reads_the_lent_header_and_rejects_late_or_wrong_handles() {
     let vm = JavaVM::new(InitArgsBuilder::new().build().unwrap()).unwrap();
     vm.attach_current_thread(|env| -> Result<()> {
+        #[cfg(not(feature = "delivery"))]
+        {
+            let routed = contract::compile(
+                r#"routes nav:
+  home "/" Home
+  item "/items/:id: uint" Item
+component App:
+  view:
+    column:
+      outlet
+component Home:
+  view:
+    text "Home"
+component Item(id: number):
+  view:
+    text `${id}`
+"#,
+            )
+            .unwrap();
+            assert!(routed.uses_components_format());
+            let handle = unsafe {
+                Java_dev_exact_core_ExactJni_appCreate(
+                    EnvUnowned::from_raw(env.get_raw()),
+                    JClass::null(),
+                    env.byte_array_from_slice(&routed.encode())?,
+                    env.new_string("files")?,
+                    env.new_string("cache")?,
+                )
+            };
+            assert_eq!(handle, 0, "a product without routes accepted a route table");
+            assert!(env.exception_check());
+            env.exception_clear();
+        }
         let bytes = env.byte_array_from_slice(&static_text_plan())?;
         let file = env.new_string("files")?;
         let cache = env.new_string("cache")?;
@@ -172,7 +206,10 @@ fn jvm_reads_the_lent_header_and_rejects_late_or_wrong_handles() {
         assert!(!header.is_null());
         let header = unsafe { JObject::from_raw(env, header) };
         let header = JByteBuffer::cast_local(env, header)?;
-        assert_eq!(env.get_direct_buffer_capacity(&header)?, 44);
+        assert_eq!(
+            env.get_direct_buffer_capacity(&header)?,
+            Header::LENT_EXTENT
+        );
         assert!(env
             .call_method(&header, jni_str!("isReadOnly"), jni_sig!("()Z"), &[])?
             .z()?);

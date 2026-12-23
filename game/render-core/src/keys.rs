@@ -147,10 +147,8 @@ impl ShaderKeys {
             let length = word(take(4)?) as usize;
             let name = String::from_utf8(take(length)?.to_vec()).map_err(|_| refused())?;
             let count = word(take(4)?) as usize;
-            let words = take(count.checked_mul(4).ok_or_else(refused)?)?
-                .chunks_exact(4)
-                .map(word)
-                .collect();
+            let (bytes, _) = take(count.checked_mul(4).ok_or_else(refused)?)?.as_chunks::<4>();
+            let words = bytes.iter().map(|b| u32::from_le_bytes(*b)).collect();
             let key = ShaderKey(take(32)?.try_into().expect("32 bytes"));
             let text = u64::from_le_bytes(take(8)?.try_into().expect("eight bytes"));
             let selection = Selection { name, words };

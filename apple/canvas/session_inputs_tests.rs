@@ -33,7 +33,7 @@ fn canvas_return_survives_a_taken_text_publication() {
     }
 }
 
-fn canvas_text_then_return(take_between_runs: bool, drawn: bool) -> (bool, String, u64) {
+fn acknowledged_canvas() -> (Session, Snapshot, u64) {
     let plan = contract::compile(
         r#"component App
   state value = "A"
@@ -84,6 +84,69 @@ fn canvas_text_then_return(take_between_runs: bool, drawn: bool) -> (bool, Strin
             .acknowledge_canvas(&publication.acknowledgement),
         Verdict::Accepted
     );
+    (session, snapshot, publication.scene.header.revision)
+}
+
+fn target(engine: &mut Interim, snapshot: &Snapshot, id: &str) -> Target {
+    let Ok(Answered::Node(Some(node))) = engine.sync(Question::Find { test_id: id.into() }) else {
+        panic!("missing {id}");
+    };
+    Target::new(
+        snapshot.header.revision,
+        node,
+        snapshot.item(node).unwrap().node.generation,
+    )
+}
+
+#[test]
+fn canvas_posts_read_the_payload_before_writing_an_overlapping_flag() {
+    use exact_scene::NativeEvent;
+    use shown_native::*;
+
+    let (mut session, snapshot, _) = acknowledged_canvas();
+    let engine = &mut session.engine().unwrap().engine;
+    let field = target(engine, &snapshot, "field");
+    let shown = engine.shown_identity();
+    let raw = (&raw mut session).cast();
+    let mut queued = true;
+    let flag = &raw mut queued;
+    let value = flag.cast::<u8>();
+    let kind = NativeEvent::Key;
+    // SAFETY: The session is exclusive and each post copies the bool byte before borrowing the flag.
+    unsafe {
+        assert!(exact_canvas_post_text(raw, &field, &shown, value, 1, flag) && queued);
+        assert!(
+            exact_canvas_post_text_with_capture(raw, &field, &shown, value, 1, false, flag)
+                && queued
+        );
+        assert!(
+            exact_canvas_post_native(raw, &field, &shown, kind as u32, 0, value, 1, flag) && queued
+        );
+    }
+    let text = Event::Text {
+        node: field.node,
+        text: "\x01".into(),
+    };
+    let key = Event::Native {
+        target: field,
+        kind,
+        request: 0,
+        value: "\x01".into(),
+    };
+    let expected = [text.clone(), text, key].map(|event| Event::Shown {
+        revision: field.revision,
+        generation: field.generation,
+        input: Box::new(event),
+    });
+    assert_eq!(
+        session.engine().unwrap().engine.take_posted_events(),
+        expected
+    );
+}
+
+fn canvas_text_then_return(take_between_runs: bool, drawn: bool) -> (bool, String, u64) {
+    let (mut session, mut snapshot, original) = acknowledged_canvas();
+    let engine = session.engine().unwrap();
     // A drawing-only frame advances the displayed revision without a core turn.
     if drawn {
         let canvas = &mut engine.engine;
@@ -109,25 +172,13 @@ fn canvas_text_then_return(take_between_runs: bool, drawn: bool) -> (bool, Strin
     }
     let h = snapshot.header;
     let first = engine.engine.next_turn_index();
-    let target = |engine: &mut Interim, id: &str| {
-        let Ok(Answered::Node(Some(node))) = engine.sync(Question::Find { test_id: id.into() })
-        else {
-            panic!("missing {id}");
-        };
-        Target::new(
-            h.revision,
-            node,
-            snapshot.item(node).unwrap().node.generation,
-        )
-    };
-    let field = target(&mut engine.engine, "field");
+    let field = target(&mut engine.engine, &snapshot, "field");
     assert!(snapshot.field_accepts_submit(field.node));
-    let button = target(&mut engine.engine, "button");
-    let read = target(&mut engine.engine, "read").node;
+    let button = target(&mut engine.engine, &snapshot, "button");
+    let read = target(&mut engine.engine, &snapshot, "read").node;
     if drawn {
         let canvas = &mut engine.engine;
         let shown = canvas.shown_identity();
-        let original = publication.scene.header.revision;
         for (outer, target_revision, generation) in [
             (h.revision, original, field.generation),
             (original, original, field.generation),

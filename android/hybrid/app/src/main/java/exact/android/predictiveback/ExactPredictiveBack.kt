@@ -686,15 +686,9 @@ internal class PredictiveBackController {
         swipeInvalidated = false
         swipeActive = false
         swipeExpectedVisit = ExactPredictiveBack.UNSET_VISIT
-        if (hasOpenDialog) {
-            // A swipe started on the Activity while a native dialog is open/opening must not
-            // release as an unqualified Activity Back if the dialog dismisses mid-gesture.
-            swipeInvalidated = true
-            resetPreviewOnly()
-            this.reducedMotion = reducedMotion
-            return false
-        }
-        val topVisit = ExactPredictiveBack.resolveBackTopVisit(scene)
+        // A Back that starts in a dialog cannot later dismiss the underlying route.
+        this.reducedMotion = reducedMotion
+        val topVisit = if (hasOpenDialog) ExactPredictiveBack.UNSET_VISIT else ExactPredictiveBack.resolveBackTopVisit(scene)
         if (topVisit < 0L) {
             swipeInvalidated = true
             resetPreviewOnly()
@@ -704,13 +698,12 @@ internal class PredictiveBackController {
         // an unmounted, zero-sized, or covered top route skips only the preview and never drops Back.
         swipeActive = true
         swipeExpectedVisit = topVisit
-        val resolved = if (reducedMotion || renderConflict) null else ExactPredictiveBack.resolveStackTarget(scene)
+        val preview = swipeEdge != BackEvent.EDGE_NONE && !reducedMotion && !renderConflict
+        val resolved = if (preview) ExactPredictiveBack.resolveStackTarget(scene) else null
         if (resolved == null) {
             resetPreviewOnly()
-            this.reducedMotion = reducedMotion
             return false
         }
-        this.reducedMotion = false
         this.target = resolved
         this.swipeEdge = swipeEdge
         this.startTouchYPx = touchYPx

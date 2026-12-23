@@ -52,6 +52,7 @@ struct Slot {
     align: VerticalAlign,
     attachment: Attachment,
     measured: bool,
+    trimmed: bool,
     fits_line: bool,
 }
 pub(super) fn extents(m: FontMetrics, s: &TextStyle) -> Extent {
@@ -204,11 +205,7 @@ pub(super) struct PaintJob {
     #[cfg(test)]
     pub(super) steps: usize,
     #[cfg(test)]
-    piece_steps: usize,
-    #[cfg(test)]
-    alignment_lookups: usize,
-    #[cfg(test)]
-    justification_corrections: usize,
+    work: tests::PieceWork,
     /// Each step of the line-end search reads at most one cell.
     ends: Option<Ends>,
     /// White space trails before the places that end the line.
@@ -246,11 +243,7 @@ impl PreparedRef<'_> {
     ) -> (Line, f64) {
         let mut job = PaintJob::new(self, start, b, block, origin, available);
         job.synchronous = true;
-        loop {
-            if let Poll::Ready(line) = job.poll(self, shaper, &mut Budget::new(u32::MAX)) {
-                return line;
-            }
-        }
+        finish_steps(|budget| job.poll(self, shaper, budget))
     }
 }
 
@@ -276,9 +269,7 @@ impl PaintJob {
         job.fit_end = fit_end;
         job.places = fit_end;
         job.ink_end = end;
-        job.run = p
-            .runs
-            .partition_point(|r| r.run.bytes.end <= p.flow.byte(first));
+        job.run = run_of(p, first);
         job.releases = p.runs.releases.clone();
         job.needs_alignment = !p.itemization.boxes.is_empty();
         job.ascent = root.above;
@@ -302,15 +293,14 @@ impl PaintJob {
         job
     }
 
-    pub(super) fn with_scratch(mut self, mut scratch: PaintScratch) -> Self {
+    pub(super) fn with_scratch(mut self, scratch: PaintScratch) -> Self {
         self.slots = scratch.slots;
         self.order = scratch.order;
         self.order_levels = scratch.order_levels;
         self.spills = scratch.spills;
-        self.alignment = self
-            .needs_alignment
-            .then(|| scratch.alignment.take())
-            .flatten();
+        if self.needs_alignment {
+            self.alignment = scratch.alignment;
+        }
         self
     }
 
@@ -376,16 +366,7 @@ impl PaintJob {
     /// Each step visits one cell, glyph, or visual-order entry, or starts a shaping request.
     fn step(&mut self, p: PreparedRef<'_>, shaper: &mut dyn Shaper) -> Poll<bool> {
         #[cfg(test)]
-        if matches!(
-            self.phase,
-            Phase::Observe
-                | Phase::ObserveBox { .. }
-                | Phase::Attach
-                | Phase::EmitBox { .. }
-                | Phase::EmitPieces
-        ) {
-            self.piece_steps += 1;
-        }
+        self.work.observe(&self.phase);
         match &mut self.phase {
             Phase::Trim => {
                 if self.ink_end > self.fit_end && p.trims_ink(self.ink_end - 1, self.end) {
@@ -570,9 +551,7 @@ impl PaintJob {
                 let sets = sets || self.lookup_every_cell;
                 let piece_baseline = sets.then(|| {
                     #[cfg(test)]
-                    {
-                        self.alignment_lookups += 1;
-                    }
+                    self.work.alignment_lookup();
                     self.alignment.as_ref().map_or(*baseline, |a| {
                         unit(self.ascent + a.box_offset(*index), Rounding::Trunc)
                     })
@@ -877,6 +856,15 @@ impl PaintJob {
                 self.x -= p.prefix[i] - p.prefix[cut] - edges;
             }
         }
+        if ew.1 < 0.
+            && i > self.first
+            && i < self.fit_end
+            && p.trims_between_edges(i, self.x - self.origin, self.available)
+        {
+            slot.glyphs = SlotGlyphs::Empty;
+            slot.trimmed = true;
+            slot.advance = 0.;
+        }
         slot.advance += ew.0 + ew.1;
         let advance = slot.advance;
         self.x += advance;
@@ -902,8 +890,7 @@ impl PaintJob {
             let cell = p.flow.cells[i];
             if !matches!(self.b.kind, BreakKind::Soft | BreakKind::Emergency)
                 || !cell.is_text()
-                || cell.ch() != ' '
-                || p.styles[p.flow.style(i)].white_space != WhiteSpace::BreakSpaces
+                || !p.kept_space(i)
                 || !p.settings.applies(PlaceRule::BreakSpacesLevel)
             {
                 return false;
@@ -914,7 +901,8 @@ impl PaintJob {
             let bsi = p.break_space_items();
             let at = bsi.partition_point(|item| item.end <= i);
             let item = &bsi[at];
-            let through = self.used + (p.prefix[item.end] - p.prefix[i + 1]);
+            let through = self.used + (p.prefix[item.end] - p.prefix[i + 1])
+                - p.edge_width_at(item.end - 1).1.min(0.);
             if item.end <= i + 1 || fits(through, self.available) {
                 return false;
             }
@@ -969,7 +957,6 @@ impl PaintJob {
             && self.spaces > 0
         {
             self.share = spare / self.spaces as f64;
-            self.used = self.available;
         }
         self.aligned = self.origin
             + match align {
@@ -1055,9 +1042,7 @@ impl PaintJob {
         let expansion = self.expansion(p, i);
         let range_end = self.justification_end(i);
         #[cfg(test)]
-        {
-            self.justification_corrections += usize::from(range_end.is_some());
-        }
+        self.work.justification(range_end.is_some());
         let slot = &mut self.slots[i - self.start];
         let offset = self.ascent
             + self
@@ -1269,6 +1254,7 @@ impl PaintJob {
     fn justifiable_space(&self, p: PreparedRef<'_>, i: usize) -> bool {
         (self.first..self.fit_end).contains(&i)
             && i != self.skipped_space
+            && !self.slots[i - self.start].trimmed
             // A no-break space separates words too (CSS Text 3 §7.1).
             && matches!(p.flow.cells[i].ch(), ' ' | '\u{a0}')
     }
@@ -1292,7 +1278,14 @@ impl PaintJob {
         } else {
             (self.ascent + self.descent, self.ascent)
         };
-        let typed = line_width(self.used, self.available);
+        // Refit at the natural width, before justification adds space.
+        let painted = if self.share > 0. {
+            self.available
+        } else {
+            self.used
+        };
+        let typed = line_width(painted, self.available);
+        let wraps = matches!(self.b.kind, BreakKind::Soft | BreakKind::Emergency);
         let scrollable_width = self
             .justification_edges
             .map_or(typed, |[_, end]| unit(end - self.aligned, Rounding::Trunc));
@@ -1328,12 +1321,7 @@ impl PaintJob {
                 pieces: core::mem::take(&mut self.placed_pieces),
                 shape_failure: self.shape_failure,
             },
-            self.used
-                - p.overflow_edges(
-                    self.fit_end,
-                    self.end,
-                    matches!(self.b.kind, BreakKind::Soft | BreakKind::Emergency),
-                ),
+            self.used - p.overflow_edges(self.fit_end, self.end, wraps),
         )
     }
 }

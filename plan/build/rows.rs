@@ -86,11 +86,16 @@ mod rows {
 
     impl Bindings {
         #[inline]
-        fn probes(row: BindingsRow, len: usize) -> impl Iterator<Item = usize> {
+        fn bucket(row: BindingsRow, len: usize) -> usize {
             let key = row.expr.offset
                 ^ row.expr.len.rotate_left(16)
                 ^ u32::from(row.id).rotate_left(8);
-            let hash = (key.wrapping_mul(0x9e37_79b9) >> (32 - len.ilog2())) as usize;
+            (key.wrapping_mul(0x9e37_79b9) >> (32 - len.ilog2())) as usize
+        }
+
+        #[inline]
+        fn probes(row: BindingsRow, len: usize) -> impl Iterator<Item = usize> {
+            let hash = Self::bucket(row, len);
             (0..32).map(move |probe| (hash + probe) & (len - 1))
         }
 
@@ -211,7 +216,47 @@ mod rows {
         }
     }
 
+    /// Scratch facts for one pass over an immutable plan. Flat binding tables
+    /// can repeat hot rows even when their full dictionary would be too large.
+    pub struct BindingCache<T>(Box<[Option<(BindingsRow, T)>]>);
+
+    impl<T: Copy> BindingCache<T> {
+        /// A collision only costs a miss. Zero slots bypass the cache.
+        pub fn new(count: usize) -> Self {
+            let slots = if count == 0 { 0 } else { count.clamp(2, 4096).next_power_of_two() };
+            Self(vec![None; slots].into_boxed_slice())
+        }
+
+        /// Forget positions when a pass moves to the next page.
+        pub fn clear(&mut self) {
+            self.0.fill(None);
+        }
+
+        /// Reuse a fact only for the same property, written bit and expression range.
+        pub fn get_or_insert_with(&mut self, row: BindingsRow, make: impl FnOnce() -> T) -> T {
+            if self.0.is_empty() {
+                return make();
+            }
+            let pos = Bindings::bucket(row, self.0.len());
+            if let Some((_, value)) = self.0[pos].filter(|(cached, _)| *cached == row) {
+                return value;
+            }
+            let value = make();
+            self.0[pos] = Some((row, value));
+            value
+        }
+    }
+
     impl Rows<BindingsRow> {
+        /// Small tables need no scratch space. Indexed tables already share facts.
+        pub fn cacheable_len(&self) -> usize {
+            if self.len() < 128 || matches!(self.storage, Storage::Indexed(_)) {
+                0
+            } else {
+                self.len()
+            }
+        }
+
         /// Size and index for a parallel table of facts that depend only on
         /// a binding's contents. Slots are dense in first occurrence order.
         pub fn fact_slots(&self) -> (usize, impl Fn(super::BindingsId) -> usize + '_) {
@@ -382,7 +427,7 @@ mod rows {
         }
     }
 }
-pub use rows::{Rows, RowsIter};
+pub use rows::{BindingCache, Rows, RowsIter};
 "#,
     );
 }

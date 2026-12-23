@@ -820,7 +820,10 @@ impl Emitter<'_> {
                     .collect::<Result<Vec<_>, _>>()?;
                 format!("(.list [{}])", items.join(", "))
             }
-            Expr::Some(inner, _) => format!("(.some {})", self.expr(inner)?),
+            Expr::Some(inner, _) => match shapes.expand_optional_chain(inner) {
+                Some(chain) => self.expr(&chain)?,
+                None => format!("(.some {})", self.expr(inner)?),
+            },
             Expr::Template(parts, _) => {
                 let ps = parts
                     .iter()

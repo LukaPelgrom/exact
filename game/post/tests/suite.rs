@@ -38,3 +38,5 @@ mod no_naga_or_wgsl;
 mod scale;
 #[path = "scratch.rs"]
 mod scratch;
+#[path = "world_ray.rs"]
+mod world_ray;

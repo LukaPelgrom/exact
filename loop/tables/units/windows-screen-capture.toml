@@ -1,0 +1,17 @@
+check = "cargo.exe test --locked --release -p exact-pkg-screen-capture -p exact-windows --features exact-windows/screen-capture --lib --test screen_capture -- --include-ignored --test-threads=1"
+
+builds = "Run Windows Cargo from the Linux subsystem on a Windows host with hardware graphics."
+exclusive = ["build-directory", "windows-desktop"]
+
+gate = false
+daily = true
+platform = "linux"
+paths = ["host/windows", "modules/packages/screen-capture"]
+requires = [
+    'test "$EXACT_WINDOWS_DESKTOP" = 1',
+    'test "$EXACT_WINDOWS_GPU" = 1',
+    "command -v cargo.exe",
+    "rustc.exe -vV | grep -q 'host: .*windows-msvc'",
+]
+
+reason = "Check one-use consent, teardown during a capture and display mapping, refuse a host without the grant, then capture only a window created by the test on the dedicated GPU desktop."

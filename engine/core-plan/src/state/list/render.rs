@@ -170,7 +170,7 @@ impl List {
                 }
                 let mut r = result?;
                 if let Some(theme) = program.theme {
-                    (theme.rows)(p, &mut r.nodes)
+                    theme.rows(p, &mut r.nodes)
                 }
                 (r.nodes, r.reads, r.bytes)
             }

@@ -19,7 +19,7 @@ final class MacWorkspace: NSObject, NSSplitViewDelegate {
   private let names: Set<String>
   private var bindings: [String: UInt32] = [:], initialWidths: [String: CGFloat] = [:]
   private let split = MacDividers()
-  private var table: MacDataTable?
+  fileprivate var table: MacDataTable?
   private let preferences: UserDefaults?
   private var layout: MacWorkspaceLayout
   private var lastWidths: [CGFloat] = [], paneFrames: [NSRect] = []
@@ -89,7 +89,7 @@ final class MacWorkspace: NSObject, NSSplitViewDelegate {
       let dirty = resolve(indicator, in: host).flatMap { snapshot.node($0) } != nil
       if window.isDocumentEdited != dirty { window.isDocumentEdited = dirty }
     }
-    let panes = options.panes.compactMap { resolve($0, in: host) }.compactMap { host.views[$0] }
+    let panes = options.panes.compactMap { resolve($0, in: host).flatMap { host.views[$0] } }
     if panes.count == options.panes.count, let first = panes.first, let last = panes.last,
       first.window != nil, first.window === last.window
     {
@@ -116,7 +116,8 @@ final class MacWorkspace: NSObject, NSSplitViewDelegate {
       split.isHidden = true
     }
     guard showingTable else { return }
-    guard let root = resolve(options.rows, in: host), let scroll = host.views[root],
+    guard let root = resolve(options.rows, in: host), let port = macTableScroll(root, snapshot),
+      let scroll = host.views[port],
       let parent = scroll.superview
     else {
       table?.detach()
@@ -275,39 +276,12 @@ private final class MacDividers: NSSplitView {
   }
 }
 
-/// A vibrant header may be composited over a dark sidebar or a plain scroll background.
-/// Resolve both surfaces using the view's current appearance on each AppKit draw.
-private final class MacTableHeading: NSTableHeaderCell {
-  override func draw(withFrame frame: NSRect, in controlView: NSView) {
-    controlView.effectiveAppearance.performAsCurrentDrawingAppearance {
-      NSColor.windowBackgroundColor.setFill()
-      frame.fill()
-      NSColor.separatorColor.setFill()
-      NSRect(x: frame.maxX - 1, y: frame.minY, width: 1, height: frame.height).fill()
-      NSRect(x: frame.minX, y: frame.maxY - 1, width: frame.width, height: 1).fill()
-      let label = NSAttributedString(
-        string: stringValue,
-        attributes: [
-          .foregroundColor: NSColor.labelColor,
-          .font: NSFont.systemFont(ofSize: NSFont.smallSystemFontSize, weight: .medium),
-        ])
-      label.draw(at: NSPoint(x: frame.minX + 9, y: frame.midY - label.size().height / 2))
-    }
-  }
-}
-
 struct MacTableWork { var pageReads = 0, rowReads = 0, reloads = 0, patches = 0, selections = 0 }
 
 /// Only the current page is projected. AppKit owns column geometry and keyboard selection.
 /// The row action is always sent to its current scene identity.
 @MainActor
 private final class MacDataTable: NSObject, NSTableViewDataSource, NSTableViewDelegate {
-  struct Row: Equatable {
-    let id, generation: UInt32
-    let title, detail: String
-    var selected: Bool
-  }
-
   let container = NSScrollView(), table = NSTableView()
   private weak var host: SessionView?, replaced: NSView?
   private(set) var work = MacTableWork()
@@ -317,7 +291,7 @@ private final class MacDataTable: NSObject, NSTableViewDataSource, NSTableViewDe
   init(host: SessionView, autosaveName: String?) {
     self.host = host
     super.init()
-    for title in ["Title", "Details"] {
+    for title in macTableIDs {
       let column = NSTableColumn(identifier: NSUserInterfaceItemIdentifier(title))
       column.headerCell = MacTableHeading(textCell: title)
       (column.width, column.minWidth) = (title == "Title" ? 148 : 112, 70)
@@ -375,13 +349,14 @@ private final class MacDataTable: NSObject, NSTableViewDataSource, NSTableViewDe
       container.frame = scroll.frame
       table.sizeToFit()
     }
+    guard let body = page(root, snapshot, force ? nil : changed) else { return detach() }
     if force || childLists.isEmpty || removed.contains(where: { childLists[$0] != nil }) {
-      rebuild(snapshot, root: root)
+      rebuild(snapshot, root: body)
       return
     }
     guard let revision else { return }
     if revision.nodes.contains(where: { structureChanged($0, snapshot) }) {
-      rebuild(snapshot, root: root)
+      rebuild(snapshot, root: body)
       return
     }
     guard changed.contains(where: { childLists[$0] != nil }) else { return }
@@ -398,7 +373,7 @@ private final class MacDataTable: NSObject, NSTableViewDataSource, NSTableViewDe
       let parent = snapshot.parent(id)
       return parent >= 0 && childLists[UInt32(parent)] != nil
     }
-    if let index = indices[id] {
+    if let index = indices[id], rows[index].owner != id {
       if !visibleRow(node) || rows[index].generation != node.generation { return true }
     } else if visibleRow(node) {
       return true
@@ -412,17 +387,6 @@ private final class MacDataTable: NSObject, NSTableViewDataSource, NSTableViewDe
     return (authored?.state ?? 0) & macTableSelectionMask != 0
   }
 
-  private func content(_ id: UInt32, _ generation: UInt32, _ snapshot: Snapshot) -> Row {
-    work.rowReads += 1
-    let parts = snapshot.subtree([id]).map { snapshot.text($0) }.filter { !$0.isEmpty }
-    let name = snapshot.name(id)
-    let title = name.isEmpty ? parts.first ?? "" : name
-    return Row(
-      id: id, generation: generation, title: title,
-      detail: parts.filter { $0 != title }.joined(separator: "  "),
-      selected: isSelected(id, snapshot))
-  }
-
   private func rebuild(_ snapshot: Snapshot, root: UInt32) {
     work.pageReads += 1
     childLists.removeAll(keepingCapacity: true)
@@ -434,6 +398,7 @@ private final class MacDataTable: NSObject, NSTableViewDataSource, NSTableViewDe
       guard let node = snapshot.node(id), visibleRow(node) else { continue }
       let row = content(id, node.generation, snapshot)
       indices[id] = next.count
+      if let owner = row.owner { indices[owner] = next.count }
       if row.selected { selected.insert(next.count) }
       next.append(row)
     }
@@ -451,7 +416,6 @@ private final class MacDataTable: NSObject, NSTableViewDataSource, NSTableViewDe
     var contentIndices = IndexSet()
     var stateIndices = IndexSet()
     func markText(_ id: UInt32) {
-      guard childLists[id] != nil else { return }
       var current = Int64(id)
       while current >= 0 && childLists[UInt32(current)] != nil {
         if let index = indices[UInt32(current)] { contentIndices.insert(index) }
@@ -511,7 +475,7 @@ private final class MacDataTable: NSObject, NSTableViewDataSource, NSTableViewDe
     -> Any?
   {
     guard rows.indices.contains(index) else { return nil }
-    return column?.identifier.rawValue == "Title" ? rows[index].title : rows[index].detail
+    return rows[index][column?.identifier.rawValue]
   }
   func tableView(_ tableView: NSTableView, shouldSelectRow index: Int) -> Bool {
     guard rows.indices.contains(index), let snapshot = host?.snapshot else { return false }

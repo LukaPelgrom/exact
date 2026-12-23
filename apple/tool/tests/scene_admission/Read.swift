@@ -1,5 +1,26 @@
 import UIKit
 
+// The old container is sometimes reused before UIKit moves the row. Check
+// the insertion order even when the pool happens to return a different view.
+private final class MaterialSibling: UIView {
+  weak var row: UIView?
+  weak var destination: UIView?
+  var movedInOrder: Bool?
+  var detached = false
+
+  override func didMoveToWindow() {
+    super.didMoveToWindow()
+    if window == nil, movedInOrder != nil { detached = true }
+  }
+
+  override func didMoveToSuperview() {
+    super.didMoveToSuperview()
+    if superview != nil, movedInOrder == nil, let row {
+      movedInOrder = row.superview === destination
+    }
+  }
+}
+
 final class SceneAdmissionObserver {
   private var deliveryRevision: UInt64?
   private var rotating = false
@@ -12,6 +33,10 @@ final class SceneAdmissionObserver {
   private var headOrder: [String] = []
   private var backTitles: [[String]] = []
   private var firstHeadDepths: [Int] = []
+  private var materialViews: [UInt32: UIView] = [:]
+  private var materialChanges = 0
+  private var groupReads = 0
+  private var innerHits = [Bool]()
   private var openedAlert = false
   private var settledScope = false
   private var showingPlain = false
@@ -71,6 +96,85 @@ final class SceneAdmissionObserver {
         if #available(iOS 17, *) { window.updateTraitsIfNeeded() }
       }
     #endif
+    if #available(iOS 26, *), CommandLine.arguments.contains("--glass-group"),
+      let session = controller.sessions.first, let button = control("Toggle", in: session)
+    {
+      let views = session.views
+      let open = groupReads % 2 == 1
+      guard (views[12] != nil) == open else { return true }
+      func effect(_ id: UInt32) -> UIVisualEffectView? {
+        views[id]?.subviews.first { $0 is UIVisualEffectView } as? UIVisualEffectView
+      }
+      func hit(_ view: UIView) -> UIView? {
+        let point = CGPoint(x: view.bounds.midX, y: view.bounds.midY)
+        return window.hitTest(view.convert(point, to: window), with: nil)
+      }
+      let spacing: [CGFloat] = [8, 4, 4, 4, 5, 4, 8, 5]
+      // Box 7 can be recycled as 12 while row 8 still contains the group.
+      if let group = effect(11),
+        observer.glassSpacing(group.effect) == spacing[groupReads % spacing.count],
+        views[8]?.superview === views[open ? 5 : 7],
+        group.contentView.subviews.map(\.tag) == (open ? [12, 13, 16] : [13, 16]),
+        let inner = views[14], inner.superview === effect(13)?.contentView, hit(inner) === inner,
+        let other = views[16], let target = effect(16)?.contentView.subviews.first as? UIControl,
+        hit(other) === target, !target.isAccessibilityElement,
+        groupReads == 0 || [8, 11, 13, 14, 16].allSatisfy({ views[$0] === materialViews[$0] })
+      {
+        if groupReads == 0 { materialViews = views }
+        groupReads += 1
+        if groupReads <= 16 * spacing.count {
+          (open ? button : target).sendActions(for: .touchUpInside)
+          return true
+        }
+      }
+      observer.write(name, controller)
+      observer.link?.invalidate()
+      return true
+    }
+    if CommandLine.arguments.contains("--material-row"), let session = controller.sessions.first,
+      let scroll = session.views[4] as? UIScrollView, let button = control("Toggle", in: session),
+      let inner = session.views[15] as? UIControl
+    {
+      let open = !materialViews.isEmpty && materialChanges == 0
+      guard (session.views[12] != nil) == open else { return true }
+      let point = CGPoint(x: inner.bounds.midX, y: inner.bounds.midY)
+      let hit = window.hitTest(inner.convert(point, to: window), with: nil)
+      let glass =
+        session.views[14]?.subviews.first { $0 is UIVisualEffectView } as? UIVisualEffectView
+      innerHits.append(hit === inner && (glass != nil) == open)
+      if materialViews.isEmpty {
+        scroll.contentOffset.y = 48
+        let sibling = MaterialSibling()
+        sibling.tag = 13
+        session.views[13]?.removeFromSuperview()
+        session.views[11]?.addSubview(sibling)
+        session.views[13] = sibling
+        sibling.row = session.views[8]
+        sibling.destination = session.views[5]
+      } else {
+        let views = session.views
+        let effect = views[11]?.subviews.first { $0 is UIVisualEffectView } as? UIVisualEffectView
+        let content = effect?.contentView ?? views[11]
+        let valid =
+          (effect != nil) == open && (views[7] == nil) == open
+          && views[5]?.subviews.map(\.tag) == (open ? [6, 8] : [6, 7])
+          && views[8]?.superview === views[open ? 5 : 7] && views[10]?.superview === views[8]
+          && views[11]?.superview === views[10]
+          && content?.subviews.map(\.tag) == (open ? [12, 13] : [13])
+          && [4, 5, 6, 8, 10, 11, 13, 14, 15, 17].allSatisfy({ views[$0] === materialViews[$0] })
+          && (views[17] as? UILabel)?.text == "Row" && scroll.contentOffset.y == 48
+          && (views[13] as? MaterialSibling)?.movedInOrder == true
+        if valid { materialChanges += 1 }
+        if !valid || !open {
+          observer.write(name, controller)
+          observer.link?.invalidate()
+          return true
+        }
+      }
+      materialViews = session.views
+      button.sendActions(for: .touchUpInside)
+      return true
+    }
     if CommandLine.arguments.contains("--head-order"), let session = controller.sessions.first {
       let buttons = ["Remove title", "Push detail", "Pop detail", "Clear title"]
       let step = headOrder.count
@@ -299,6 +403,13 @@ final class SceneAdmissionObserver {
     var row: [String: Any] = [
       "admission": session.admissionObservation(window), "rotationError": rotationError as Any,
     ]
+    if CommandLine.arguments.contains("--glass-group") {
+      row["groupChanges"] = groupReads - 1
+    } else if !materialViews.isEmpty {
+      row["materialChanges"] = materialChanges
+      row["innerHits"] = innerHits
+      row["detached"] = (session.views[13] as? MaterialSibling)?.detached
+    }
     if CommandLine.arguments.contains("--safe-area-check"),
       let scroll = session.views.values.first(where: { $0 is UIScrollView }) as? UIScrollView,
       let marker = session.views.first(where: { $0.value.accessibilityLabel == "Scroll content" })?
@@ -326,17 +437,42 @@ final class SceneAdmissionObserver {
         } ?? []
       }
     }
-    if CommandLine.arguments.contains("--literal-colour-fixture") {
+    func fixture(_ name: String) throws -> Revision? {
       let directory = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
-      row["fixtureAccepted"] = ["literal", "role"].map { name in
-        guard let bytes = try? Data(contentsOf: directory.appendingPathComponent(name + ".json"))
-        else { return "missing" }
-        let raw = bytes.withUnsafeBytes {
-          exact_revision_fixture($0.bindMemory(to: UInt8.self).baseAddress, $0.count)
+      let bytes = try Data(contentsOf: directory.appendingPathComponent(name + ".json"))
+      let raw = bytes.withUnsafeBytes {
+        exact_revision_fixture($0.bindMemory(to: UInt8.self).baseAddress, $0.count)
+      }
+      guard let raw else { return nil }
+      return Revision(raw)
+    }
+    if CommandLine.arguments.contains("--move-row") {
+      let list = SessionView(frame: session.bounds, holding: Snapshot())
+      session.addSubview(list)
+      defer { list.removeFromSuperview() }
+      do {
+        guard let whole = try fixture("list"), let delta = try fixture("move") else {
+          throw NSError(domain: "cannot decode row move", code: 1)
         }
-        guard let raw else { return "refused" }
-        _ = Revision(raw)
-        return "accepted"
+        try list.apply(whole)
+        let old = list.views
+        try list.apply(delta)
+        row["rowMove"] =
+          [
+            "reused": old[3] != nil && list.views[9] === old[3],
+            "retained": [1, 2, 4, 6, 7, 8].allSatisfy {
+              old[$0] != nil && list.views[$0] === old[$0]
+            },
+            "scroll": list.views[1]?.subviews.filter { $0.tag > 0 }.map(\.tag) ?? [],
+            "nested": list.views[6]?.superview === list.views[4]
+              && list.views[7]?.superview === list.views[6] && list.views[5] == nil,
+            "control": list.views[7]?.subviews.map(\.tag) ?? [],
+          ] as [String: Any]
+      } catch { row["rowMove"] = String(describing: error) }
+    }
+    if CommandLine.arguments.contains("--literal-colour-fixture") {
+      row["fixtureAccepted"] = ["literal", "role"].map { name in
+        do { return try fixture(name) == nil ? "refused" : "accepted" } catch { return "missing" }
       }
     }
     #if IMAGES
@@ -447,6 +583,7 @@ final class SceneAdmissionObserver {
     let light: UInt32 = 1
     let dark: UInt32 = 2
     let painted: UInt32 = 3
+    let direct: UInt32 = 4
     func scope(_ id: UInt32, _ scheme: SceneScopeScheme, accent: UInt32 = 0) -> [String: UInt32] {
       [
         "node": id, "scheme": scheme.rawValue,
@@ -473,13 +610,29 @@ final class SceneAdmissionObserver {
       var rows: [[String: UInt32]] = []
       for id in roots
       where old == nil || (moved && (old?.paintParent == id || shape.paintParent == id)) {
-        rows.append(node(id, shape.paintParent == id ? [painted] : []))
+        let kids: [UInt32] =
+          shape.paintParent == id ? (shape.button ? [painted] : [painted, direct]) : []
+        rows.append(node(id, kids))
       }
       if shape.paintParent != nil && (old == nil || moved || replaced) {
         rows.append(node(painted, [], shape.paintGeneration))
+        if !shape.button { rows.append(node(direct, [], shape.paintGeneration)) }
       }
+      // Keep node 3 bordered so it exercises ScopedPaintLayer mounts and the mount seed,
+      // while node 4 is borderless so it exercises direct UIView.backgroundColor mounts.
       let paint: [String: UInt32] = [
         "node": painted, "background_light": 0x1122_33ff, "background_dark": 0xddee_ffff,
+        "top": shape.button ? 0 : 1, "right": shape.button ? 0 : 1,
+        "bottom": shape.button ? 0 : 1, "left": shape.button ? 0 : 1,
+        "top_light": 0x1122_33ff, "top_dark": 0xddee_ffff,
+        "right_light": 0x1122_33ff, "right_dark": 0xddee_ffff,
+        "bottom_light": 0x1122_33ff, "bottom_dark": 0xddee_ffff,
+        "left_light": 0x1122_33ff, "left_dark": 0xddee_ffff,
+        "top_left_x": 0, "top_left_y": 0, "top_right_x": 0, "top_right_y": 0,
+        "bottom_left_x": 0, "bottom_left_y": 0, "bottom_right_x": 0, "bottom_right_y": 0,
+      ]
+      let directPaint: [String: UInt32] = [
+        "node": direct, "background_light": 0x1122_33ff, "background_dark": 0xddee_ffff,
         "top": 0, "right": 0, "bottom": 0, "left": 0,
         "top_light": 0, "top_dark": 0, "right_light": 0, "right_dark": 0,
         "bottom_light": 0, "bottom_dark": 0, "left_light": 0, "left_dark": 0,
@@ -489,6 +642,7 @@ final class SceneAdmissionObserver {
       var removals = [
         old?.keepsDarkScope == true && !shape.keepsDarkScope ? (dark, UInt32(1)) : nil,
         replaced ? (painted, old!.paintGeneration) : nil,
+        replaced && !shape.button ? (direct, old!.paintGeneration) : nil,
       ].compactMap { $0 }.map { id, generation in
         ["key": UInt64(generation) << 32 | UInt64(id), "table": UInt64(SceneTable.node.rawValue)]
       }
@@ -515,7 +669,8 @@ final class SceneAdmissionObserver {
       if shape.overrides { scopes.append(scope(painted, .dark, accent: 0xaa22_11ff)) }
       fixture["scopes"] = scopes
       fixture["paints"] =
-        shape.paintParent != nil && (old?.paintParent == nil || replaced) ? [paint] : []
+        shape.paintParent != nil && (old?.paintParent == nil || replaced)
+        ? (shape.button ? [paint] : [paint, directPaint]) : []
       fixture["removals"] = removals
       let data = try JSONSerialization.data(withJSONObject: fixture)
       guard
@@ -599,13 +754,19 @@ final class SceneAdmissionObserver {
         ],
       ]
     }
-    func colour(_ shape: Shape, after old: Shape?) throws -> [Int] {
+    func colour(_ shape: Shape, after old: Shape?) throws -> ([Int], [Int]) {
       let branch = mounted()
       defer { branch.removeFromSuperview() }
       if let old { try branch.apply(revision(old)) }
       try branch.apply(revision(shape, after: old))
-      return branch.layers[painted]?.backgroundColor?.components?.map { Int(($0 * 255).rounded()) }
-        ?? []
+      let layerRgb =
+        branch.layers[painted]?.backgroundColor?.components?.map { Int(($0 * 255).rounded()) } ?? []
+      let directRgb =
+        branch.layers[direct] == nil
+        ? (branch.views[direct]?.layer.backgroundColor?.components?.map {
+          Int(($0 * 255).rounded())
+        } ?? []) : []
+      return (layerRgb, directRgb)
     }
     var results: [String: Any] = [:]
     for (name, old, new) in [
@@ -614,7 +775,11 @@ final class SceneAdmissionObserver {
       ("outlives-dark", Shape(paintParent: dark), Shape(paintParent: light, keepsDarkScope: false)),
       ("new-generation", Shape(paintParent: dark), Shape(paintParent: dark, paintGeneration: 2)),
     ] {
-      results[name] = ["live": try colour(new, after: old), "cold": try colour(new, after: nil)]
+      let (live, directLive) = try colour(new, after: old)
+      let (cold, directCold) = try colour(new, after: nil)
+      results[name] = [
+        "live": live, "cold": cold, "directLive": directLive, "directCold": directCold,
+      ]
     }
     return results
   }
@@ -677,7 +842,7 @@ extension SessionView {
     func backing(_ name: String) -> [Int] {
       #if APPEARANCE
         byName[name].flatMap { view in
-          layers[UInt32(clamping: view.tag)]?.backgroundColor.map {
+          (layers[UInt32(clamping: view.tag)] ?? view.layer).backgroundColor.map {
             rgba(UIColor(cgColor: $0), on: view)
           }
         } ?? []

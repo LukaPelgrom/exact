@@ -121,6 +121,13 @@ fn inspect(
                 }
                 markdown = true;
             }
+            Some(Autofocus) if field && matches!(surface, Surface::Display) => {
+                if code.first() != Some(&(Opcode::Bool as u8))
+                    || !exact_plan::is_literal(plan, code)
+                {
+                    return Err("use autofocus=true or autofocus=false on an input".into());
+                }
+            }
             Some(Spellcheck) if field => {
                 if !constant_spellcheck(plan, code) {
                     return Err("use a constant spellcheck flag".into());
@@ -225,7 +232,7 @@ fn inspect(
             }
             Surface::Display if !resets(plan, body, &assign, slot) => {
                 return Err(format!(
-                    "first assign the input argument directly to `{}`. Use only literals to reset other local, nonpersistent state",
+                    "first assign the input argument directly to `{}`. Use only number, boolean or string literals or [] to reset other transient state",
                     plan.str(state.name)
                 ));
             }
@@ -249,6 +256,7 @@ fn resets(plan: &Plan, body: &[u8], assign: &[u8], field: SlotsId) -> bool {
         match value.op {
             Opcode::Return => return ops.next().is_none(),
             Opcode::Number | Opcode::Bool | Opcode::Str => (),
+            Opcode::List if value.args[0] == 0 => (),
             _ => return false,
         }
         let Some(Ok(store)) = ops.next() else {
@@ -293,22 +301,107 @@ pub fn check_writers(
     Ok(())
 }
 
-pub(crate) fn single(plan: &Plan) -> Result<(), String> {
-    let mut fields = plan
-        .nodes
-        .iter()
-        .filter(|n| n.node_type == NodeType::TextInput as u8);
-    let node = fields.next().ok_or("include one input or textarea")?;
-    if fields.next().is_some() || node.arm.is_some() {
-        return Err("use one permanent input".into());
-    }
-    let mut parent = node.parent;
-    while let Some(id) = parent {
-        let row = plan.node(id);
-        if row.arm.is_some() || row.node_type != NodeType::View as u8 {
-            return Err("place the input outside lists and scrolling containers".into());
+fn scroll_only(plan: &Plan, action: exact_plan::ActionsId) -> bool {
+    use Opcode::{LoadDerive, LoadSlot, Number, Str};
+    let mut ops =
+        exact_plan::bytecode::instructions(plan.code(plan.action(action).body)).peekable();
+    while let Some(Ok(op)) = ops.next() {
+        match op.op {
+            Number if matches!(ops.peek(), Some(Ok(next)) if next.op == Opcode::Neg) => {
+                ops.next();
+            }
+            Str | Number | Opcode::None | LoadSlot | LoadDerive => continue,
+            Opcode::Command => {
+                return plan.str(exact_plan::StrId(op.args[0] as u32)) == "scrollIntoView"
+                    && matches!(ops.next(), Some(Ok(i)) if i.op == Opcode::Return)
+                    && ops.next().is_none()
+            }
+            _ => return false,
         }
-        parent = row.parent;
+    }
+    false
+}
+
+pub(crate) fn inputs(plan: &Plan, count: usize, find_keys: bool) -> Result<(), String> {
+    let fields = || {
+        plan.nodes
+            .iter()
+            .filter(|n| n.node_type == NodeType::TextInput as u8)
+    };
+    if count > super::LIMIT {
+        return Err("use one input or enable paired-fields for two permanent inputs".into());
+    }
+    if fields().count() != count {
+        let expected = if count == 1 {
+            "one input"
+        } else {
+            "two permanent inputs"
+        };
+        return Err(format!("use {expected} in this display"));
+    }
+    for node in fields() {
+        if node.arm.is_some() {
+            if count != 1 || find_keys {
+                return Err(
+                    "keep paired inputs and an input with FIND_KEYS outside branches and tabs"
+                        .into(),
+                );
+            }
+            check_hidden(plan, node)?;
+        }
+        check_field(plan, node)?;
+    }
+    Ok(())
+}
+
+/// Check what opening the branch would otherwise be the first to discover.
+fn check_hidden(plan: &Plan, node: NodesRow) -> Result<(), String> {
+    let literal = |prop: PropId| {
+        node.bindings
+            .iter()
+            .map(|id| plan.binding(id))
+            .find(|b| b.kind == BindingKind::Prop && b.id == prop as u16)
+            .map(|b| plan.code(b.expr))
+    };
+    let number = |code: &[u8]| match exact_plan::bytecode::instructions(code).next() {
+        Some(Ok(op)) if op.op == Opcode::Number => Some(op.number),
+        _ => None,
+    };
+    if literal(PropId::Maxlength)
+        .is_some_and(|code| !number(code).is_some_and(|n| (1. ..=4096.).contains(&n)))
+    {
+        return Err("set maxlength between 1 and 4096 on the input".into());
+    }
+    if !literal(PropId::AccessibilityLabel)
+        .and_then(|code| direct(code, Opcode::Str))
+        .is_some_and(|id| !plan.str(exact_plan::StrId(id)).trim().is_empty())
+    {
+        return Err("label the input with aria-label".into());
+    }
+    Ok(())
+}
+
+fn check_field(plan: &Plan, node: NodesRow) -> Result<(), String> {
+    let mut site = (node.parent, node.arm);
+    loop {
+        site = match site {
+            (Some(id), _) => {
+                let row = plan.node(id);
+                if row.node_type != NodeType::View as u8 {
+                    return Err("place the input outside lists and scrolling containers".into());
+                }
+                (row.parent, row.arm)
+            }
+            (None, Some(arm)) => {
+                let id = plan.arm(arm).region;
+                if plan.is_component_region(id) {
+                    return Err("place the input in the app's root component".into());
+                }
+                let region = &plan.regions[id.0 as usize];
+                (region.parent, region.arm)
+            }
+            (None, None) => break,
+        };
     }
     let mut computed = Vec::new();
     let slot = inspect(plan, node, false, false, Surface::Display, &mut computed)?
@@ -322,16 +415,17 @@ pub(crate) fn single(plan: &Plan) -> Result<(), String> {
         .map(|id| plan.handler(id))
         .find(|h| h.event == EventKind::Input)
         .ok_or("supply an input action")?;
-    if plan
-        .handlers
-        .iter()
-        .filter(|h| h.action == handler.action)
-        .count()
-        != 1
-        || !plan.timers.is_empty()
+    let callers = plan.handlers.iter().filter(|h| h.action == handler.action);
+    if callers.count() != 1
+        || plan.timers.iter().any(|t| t.action == handler.action)
         || !plan.sequences.is_empty()
     {
         return Err("only the input can call its input action".into());
+    }
+    for task in &plan.timers {
+        if !task.change || !scroll_only(plan, task.action) {
+            return Err("a display with an input supports only change tasks with one scrollIntoView command using literals or direct reads".into());
+        }
     }
     let others = (0..plan.actions.len() as u32)
         .map(exact_plan::ActionsId)

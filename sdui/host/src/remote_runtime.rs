@@ -6,7 +6,7 @@
 //! caching (`LLP 1210.000`, `LLP 1219.001`, `LLP 1222.000`, `LLP 1222.001`).
 
 use crate::scene_project::{
-    build_remote_nodes, commit_projected_scene, visit_remote_nodes, ProjectedScene,
+    build_remote_nodes, commit_projected_scene, slot_field, ProjectedScene,
 };
 use exact_core::sub_arena::{SubArenaId, SubArenaProfile, SubArenaQuota, SubArenaTable};
 use exact_core::{CoreSession, SlotId};
@@ -62,7 +62,9 @@ pub struct RemoteRegion {
     pub arena_id: SubArenaId,
     pub local_envelope_digest: u64,
     pub canonical_url: Option<String>,
-    pub registered_components: BTreeSet<String>,
+    pub(crate) registered_components: BTreeSet<String>,
+    /// A component was registered after `projected` was built.
+    pub(crate) components_changed: bool,
     pub allowed_actions: BTreeSet<String>,
     pub has_skeleton: bool,
     pub skeleton_id: u64,
@@ -76,6 +78,9 @@ pub struct RemoteRegion {
     pub degraded_islands: Vec<String>,
     pub mounted_slots: BTreeMap<u16, SlotId>,
     pub projected: ProjectedScene,
+    /// Positions in `projected` that the last frame or push chunk changed; `None` once it
+    /// rebuilt the scene.
+    pub(crate) changed_nodes: Option<BTreeSet<usize>>,
     pub last_seq: u64,
     pub push_epoch: u64,
     pub active_stream_id: u64,
@@ -99,6 +104,7 @@ impl RemoteRegion {
             local_envelope_digest,
             canonical_url: None,
             registered_components: registered_components.into_iter().collect(),
+            components_changed: false,
             allowed_actions: allowed_actions.into_iter().collect(),
             has_skeleton: false,
             skeleton_id: 0,
@@ -118,6 +124,7 @@ impl RemoteRegion {
                 revision: 0,
                 nodes: Vec::new(),
             },
+            changed_nodes: None,
             last_seq: 0,
             push_epoch: 0,
             active_stream_id: 1,
@@ -193,6 +200,11 @@ impl RemoteRegion {
         }
     }
 
+    /// Register a Client `ComponentDef` name; mounted islands follow at the next commit.
+    pub fn register_component(&mut self, name: impl Into<String>) {
+        self.components_changed |= self.registered_components.insert(name.into());
+    }
+
     /// Mutate local state inside a mounted Client `ComponentDef` island (must survive server refresh).
     pub fn set_island_local_state(
         &mut self,
@@ -237,19 +249,31 @@ impl RemoteRegion {
         arenas: &mut SubArenaTable,
         stream_id: u64,
         frame_bytes: &[u8],
-        mut next_rev: impl FnMut() -> u32,
+        next_rev: impl FnMut() -> u32,
     ) -> Result<Vec<String>, WireError> {
+        self.apply_frame(session, arenas, stream_id, frame_bytes, next_rev)?;
+        Ok(self.visible_texts())
+    }
+
+    pub(crate) fn apply_frame(
+        &mut self,
+        session: &mut CoreSession,
+        arenas: &mut SubArenaTable,
+        stream_id: u64,
+        frame_bytes: &[u8],
+        mut next_rev: impl FnMut() -> u32,
+    ) -> Result<(), WireError> {
         let mut budget = DecodeBudget::first_party_remote().track();
         let frame = decode_x3rs(frame_bytes, &mut budget)?;
-        let (texts, _) = self.apply_decoded_frame(
+        self.changed_nodes = Some(BTreeSet::new());
+        self.apply_decoded_frame(
             session,
             arenas,
             stream_id,
             frame,
             frame_bytes,
             &mut next_rev,
-        )?;
-        Ok(texts)
+        )
     }
 
     /// Decode and apply a bounded finite length-prefixed `[u32_le len][frame]` `X3RS` stream
@@ -419,11 +443,7 @@ impl RemoteRegion {
             self.slot_values = sv;
         }
         self.last_seq = last_seq;
-        self.islands = next_islands;
-        self.degraded_islands = next_degraded;
-        self.revision = rev;
-        self.mounted_slots = slots;
-        self.projected = projected;
+        self.adopt_projection(rev, next_islands, next_degraded, slots, projected);
         Ok(texts)
     }
 
@@ -488,6 +508,7 @@ impl RemoteRegion {
             return Err(WireError::InvalidTag);
         }
 
+        self.changed_nodes = Some(BTreeSet::new());
         let decoded = self.push_decoder.push(chunk)?;
         *out_keepalives = decoded.keepalives;
         for (frame, raw) in decoded.frames {
@@ -554,7 +575,7 @@ impl RemoteRegion {
                             }
                         }
                     } else {
-                        let (_, advanced) = self.apply_live_slot_delta(
+                        let advanced = self.apply_live_slot_delta(
                             session,
                             arenas,
                             skeleton_id,
@@ -602,11 +623,7 @@ impl RemoteRegion {
                         if self.pending_push_epoch != 0 {
                             self.push_epoch = self.pending_push_epoch;
                         }
-                        self.islands = next_islands;
-                        self.degraded_islands = next_degraded;
-                        self.revision = rev;
-                        self.mounted_slots = slots;
-                        self.projected = projected;
+                        self.adopt_projection(rev, next_islands, next_degraded, slots, projected);
                         *out_applied += 1;
                     } else if !self.has_skeleton || skeleton_id != self.skeleton_id {
                         return Err(WireError::InvalidTag);
@@ -618,63 +635,6 @@ impl RemoteRegion {
         Ok(())
     }
 
-    fn apply_live_slot_delta(
-        &mut self,
-        session: &mut CoreSession,
-        arenas: &mut SubArenaTable,
-        skeleton_id: u64,
-        seq: u64,
-        patches: Vec<(u16, ScalarValue)>,
-        next_rev: &mut impl FnMut() -> u32,
-    ) -> Result<(Vec<String>, bool), WireError> {
-        if !self.has_skeleton || skeleton_id != self.skeleton_id {
-            return Err(WireError::InvalidTag);
-        }
-        if patches.len() > MAX_SLOT_DELTA_PATCHES {
-            return Err(WireError::BudgetExceeded);
-        }
-        if seq <= self.last_seq {
-            return Ok((self.visible_texts(), false));
-        }
-        for (slot_idx, _) in &patches {
-            validate_patchable_slot(&self.nodes, *slot_idx)?;
-        }
-        if patches
-            .iter()
-            .all(|(idx, val)| self.slot_values.get(idx) == Some(val))
-        {
-            self.last_seq = seq;
-            return Ok((self.visible_texts(), true));
-        }
-        let mut next_slot_values = self.slot_values.clone();
-        next_slot_values.extend(patches);
-        let rev = next_rev();
-        let (next_islands, next_degraded) = reconcile_islands_pure(
-            &self.islands,
-            &self.registered_components,
-            &self.nodes,
-            &next_slot_values,
-        );
-        let (slots, projected) = self.stage_commit_projection(
-            session,
-            arenas,
-            self.skeleton_id,
-            rev,
-            &self.nodes,
-            &next_slot_values,
-            &self.style_presets,
-        )?;
-        let texts = projected.visible_texts();
-        self.last_seq = seq;
-        self.slot_values = next_slot_values;
-        self.islands = next_islands;
-        self.degraded_islands = next_degraded;
-        self.revision = rev;
-        self.mounted_slots = slots;
-        self.projected = projected;
-        Ok((texts, true))
-    }
-
     fn apply_decoded_frame(
         &mut self,
         session: &mut CoreSession,
@@ -683,12 +643,12 @@ impl RemoteRegion {
         frame: Frame,
         frame_bytes: &[u8],
         next_rev: &mut impl FnMut() -> u32,
-    ) -> Result<(Vec<String>, bool), WireError> {
+    ) -> Result<(), WireError> {
         if self.rejected_stream_gen == Some(stream_id) {
             return Err(WireError::ProfileMismatch);
         }
         if stream_id <= self.closed_stream_gen || stream_id < self.active_stream_gen {
-            return Ok((self.visible_texts(), false));
+            return Ok(());
         }
         match frame {
             Frame::Init {
@@ -701,7 +661,7 @@ impl RemoteRegion {
                 if self.rejected_stream_gen.is_some_and(|g| g < stream_id) {
                     self.rejected_stream_gen = None;
                 }
-                Ok((self.visible_texts(), false))
+                Ok(())
             }
             Frame::Skeleton {
                 skeleton_id,
@@ -734,7 +694,6 @@ impl RemoteRegion {
                     &next_slot_values,
                     &style_presets,
                 )?;
-                let texts = projected.visible_texts();
                 self.has_skeleton = true;
                 self.skeleton_id = skeleton_id;
                 self.skeleton_version = version;
@@ -743,23 +702,21 @@ impl RemoteRegion {
                 self.style_presets = style_presets;
                 self.slot_values = next_slot_values;
                 self.last_seq = next_last_seq;
-                self.islands = next_islands;
-                self.degraded_islands = next_degraded;
-                self.revision = rev;
-                self.mounted_slots = slots;
-                self.projected = projected;
-                Ok((texts, true))
+                self.adopt_projection(rev, next_islands, next_degraded, slots, projected);
+                Ok(())
             }
             Frame::SlotDelta {
                 skeleton_id,
                 seq,
                 patches,
-            } => self.apply_live_slot_delta(session, arenas, skeleton_id, seq, patches, next_rev),
+            } => self
+                .apply_live_slot_delta(session, arenas, skeleton_id, seq, patches, next_rev)
+                .map(|_| ()),
             Frame::Done { skeleton_id } => {
                 if !self.has_skeleton || skeleton_id != self.skeleton_id {
                     return Err(WireError::InvalidTag);
                 }
-                Ok((self.visible_texts(), false))
+                Ok(())
             }
             _ => Err(WireError::ProfileMismatch),
         }
@@ -864,28 +821,34 @@ impl RemoteRegion {
         self.pending_push_epoch = 0;
         self.pending_cold_sync = None;
         self.slot_values = snap.slot_values.clone();
-        self.islands = next_islands;
-        self.degraded_islands = next_degraded;
-        self.revision = rev;
-        self.mounted_slots = slots;
-        self.projected = projected;
+        self.adopt_projection(rev, next_islands, next_degraded, slots, projected);
         Ok(texts)
     }
 
     pub fn visible_texts(&self) -> Vec<String> {
-        let mut out = Vec::with_capacity(self.nodes.len());
-        visit_remote_nodes(
-            &self.nodes,
-            &self.registered_components,
-            &self.slot_values,
-            &self.style_presets,
-            |node| node.append_visible_texts(&mut out),
-        );
-        out
+        self.projected.visible_texts()
+    }
+
+    /// Take a committed full projection.
+    pub(crate) fn adopt_projection(
+        &mut self,
+        revision: u32,
+        islands: BTreeMap<(String, String), ClientIslandInstance>,
+        degraded_islands: Vec<String>,
+        mounted_slots: BTreeMap<u16, SlotId>,
+        projected: ProjectedScene,
+    ) {
+        self.revision = revision;
+        self.islands = islands;
+        self.degraded_islands = degraded_islands;
+        self.mounted_slots = mounted_slots;
+        self.projected = projected;
+        self.changed_nodes = None;
+        self.components_changed = false;
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn stage_commit_projection(
+    pub(crate) fn stage_commit_projection(
         &self,
         session: &mut CoreSession,
         arenas: &mut SubArenaTable,
@@ -922,10 +885,7 @@ fn node_display_text(
     node: &WireNode,
     slot_values: &BTreeMap<u16, ScalarValue>,
 ) -> Option<String> {
-    if matches!(
-        node.kind,
-        NodeKind::DeferredSlot | NodeKind::Text | NodeKind::Kpi | NodeKind::Button
-    ) {
+    if slot_field(node.kind).is_some() {
         if let Some(val) = slot_values.get(&(idx as u16)) {
             return Some(val.to_display());
         }
@@ -942,7 +902,7 @@ fn node_display_text(
     None
 }
 
-fn reconcile_islands_pure(
+pub(crate) fn reconcile_islands_pure(
     existing: &BTreeMap<(String, String), ClientIslandInstance>,
     registered_components: &BTreeSet<String>,
     nodes: &[WireNode],
@@ -996,17 +956,12 @@ fn reconcile_islands_pure(
     (next_islands, degraded_islands)
 }
 
-fn validate_patchable_slot(nodes: &[WireNode], slot_idx: u16) -> Result<(), WireError> {
-    let Some(node) = nodes.get(usize::from(slot_idx)) else {
-        return Err(WireError::InvalidTag);
-    };
-    if !matches!(
-        node.kind,
-        NodeKind::DeferredSlot | NodeKind::Text | NodeKind::Kpi | NodeKind::Button
-    ) {
-        return Err(WireError::InvalidTag);
-    }
-    Ok(())
+pub(crate) fn validate_patchable_slot(nodes: &[WireNode], slot_idx: u16) -> Result<(), WireError> {
+    nodes
+        .get(usize::from(slot_idx))
+        .and_then(|node| slot_field(node.kind))
+        .map(|_| ())
+        .ok_or(WireError::InvalidTag)
 }
 
 fn decode_optional_spt1(style_ir: &[u8]) -> Result<StylePresetTable, WireError> {

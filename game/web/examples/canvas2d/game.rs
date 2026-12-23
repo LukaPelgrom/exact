@@ -1,8 +1,7 @@
 use exact_game_core::*;
 use exact_game_web::{Renderer, WebGame};
 
-pub const SEED: u64 = 7;
-pub const ACTIONS: &[&str] = &["left", "right"];
+pub const ACTIONS: [&str; 2] = ["left", "right"];
 pub const SPRITE: Publication<Sprite> = Publication::named("sprite");
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Data)]
@@ -32,7 +31,8 @@ impl Game for Walk {
 
     fn tick(world: &mut World, input: &Input, _: &()) {
         let player = input.player(Player(0));
-        let step = i8::from(player.pressed("right")) - i8::from(player.pressed("left"));
+        let [left, right] = ACTIONS;
+        let step = i8::from(player.pressed(right)) - i8::from(player.pressed(left));
         if step != 0 {
             let mut sprite = world.resource_mut::<Sprite>();
             let x = sprite.x.saturating_add_signed(step).min(7);

@@ -1,5 +1,6 @@
 //! Offline reference signer for app delivery (LLP 1172.014 E5).
 use exact_delivery::{host::SignedUpdateMetadata, verify_head, DeliveryBootstrap, Schema};
+use exact_delivery::{BundleManifest, MAC_HOST, MAC_PLAN};
 use exact_trust::*;
 use ring::signature::{Ed25519KeyPair, KeyPair};
 use std::fs;
@@ -135,6 +136,7 @@ pub(crate) fn sign(
             "manifest exceeds the metadata bound or differs from the approved digest".into(),
         );
     }
+    check_mac_plan(&app, &manifest)?;
     let lock = fs::File::open(dir.join("targets.pk8"))?;
     lock.try_lock()?;
     let sequence = dir.join("sequence");
@@ -209,6 +211,28 @@ pub(crate) fn sign(
     save(&path.with_file_name("update.json"), &update)
 }
 
+/// A Mac build's host features describe the `plan.bin` it built (LLP 1172.014 E2).
+fn check_mac_plan(app: &DeliveryBootstrap, manifest: &str) -> Result<()> {
+    if !app.linked_capabilities.contains(MAC_HOST) {
+        return Ok(());
+    }
+    let manifest: BundleManifest = serde_json::from_str(manifest)?;
+    if !manifest.linked_capabilities.contains(MAC_HOST) {
+        return Err(format!(
+            "copy linked_capabilities, with {MAC_HOST}, from the build of this plan.bin"
+        )
+        .into());
+    }
+    let digest = |blob: &exact_delivery::Blob| exact_delivery::encode_hex(blob.sha256);
+    let plan = manifest.assets.get("plan.bin").map(digest);
+    let caps = manifest.linked_capabilities.iter();
+    let mut named = caps.filter_map(|cap| cap.strip_prefix(MAC_PLAN));
+    match (named.next(), named.next(), plan) {
+        (Some(named), None, Some(plan)) if named == plan => Ok(()),
+        _ => Err("the host features describe another plan.bin; copy linked_capabilities from the build of this plan.bin".into()),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -273,6 +297,59 @@ mod tests {
         assert_eq!(host.stage_metadata_json(&update, now)?.0.sequence, 1);
         fs::remove_file(path.with_file_name("update.json"))?;
         assert!(issue(&digest).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn a_mac_update_names_the_plan_its_host_features_describe() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let config = temp.path().join("input.json");
+        let host = format!(r#""{MAC_HOST}","{MAC_HOST}.field""#);
+        fs::write(
+            &config,
+            format!(
+                r#"{{"domain":"example.app","channel":"stable","origin":"https://example.com","target":"macos-arm64","runtime_abi":1,"plan_format":7,"schema_version":1,"linked_capabilities":[{host}]}}"#
+            ),
+        )?;
+        let now = 10000;
+        let dir = temp.path().join("private");
+        keys(&dir, &config, now)?;
+        let path = temp.path().join("manifest.json");
+        let plan = sha256_bytes(b"plan");
+        let bound = |digests: &[[u8; 32]]| {
+            let names = digests
+                .iter()
+                .map(|d| format!(r#","{MAC_PLAN}{}""#, encode_hex(*d)));
+            let blob = format!(r#"{{"sha256":{:?},"bytes":4}}"#, plan.to_vec());
+            format!(
+                r#"{{"target":"macos-arm64","runtime_abi":1,"plan_format":7,"grants":[],"linked_capabilities":[{host}{}],"schema":{{"min_read":1,"max_read":1,"writes":1}},"assets":{{"plan.bin":{blob}}}}}"#,
+                names.collect::<String>()
+            )
+        };
+        let mut seq = 0;
+        let mut issue = |manifest: String| {
+            fs::write(&path, &manifest)?;
+            seq += 1;
+            let digest = encode_hex(sha256_bytes(manifest.as_bytes()));
+            sign(
+                &dir.join("release"),
+                &dir.join("delivery.json"),
+                &path,
+                &digest,
+                seq,
+                "r",
+                now,
+            )
+        };
+        let other = sha256_bytes(b"other");
+        for refused in [&[][..], &[other], &[plan, other]] {
+            let error = issue(bound(refused)).unwrap_err().to_string();
+            assert!(error.contains("another plan.bin"), "{error}");
+        }
+        let unlisted = bound(&[plan]).replace(&format!(r#""{MAC_HOST}","#), "");
+        let error = issue(unlisted).unwrap_err().to_string();
+        assert!(error.contains("with host.macos.v1"), "{error}");
+        issue(bound(&[plan]))?;
         Ok(())
     }
 }

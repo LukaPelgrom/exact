@@ -114,8 +114,10 @@ pub(crate) fn encode(sfnt: &[u8]) -> Result<Vec<u8>, String> {
                 Some(1) => true,
                 _ => return Err("its `loca` format is invalid".into()),
             };
-            let loca_len = (usize::from(glyphs) + 1) * if long { 4 } else { 2 };
-            Some((transform_glyf(glyf, loca, glyphs, long)?, loca_len))
+            let glyf = transform_glyf(glyf, loca, glyphs, long)?;
+            // Its header names the `loca` format a decoder rebuilds (§5.1).
+            let loca_len = (usize::from(glyphs) + 1) * if glyf[7] == 1 { 4 } else { 2 };
+            Some((glyf, loca_len))
         }
         (None, None) => None,
         _ => return Err("it has a `glyf` table without `loca`, or `loca` without `glyf`".into()),
@@ -138,6 +140,10 @@ pub(crate) fn encode(sfnt: &[u8]) -> Result<Vec<u8>, String> {
                 // Bit 11 marks a lossless modifying transform (§5).
                 if tag == b"head" {
                     stream[at + 16] |= 0x08;
+                    // `head` names the same `loca` format.
+                    if let Some((glyf, _)) = &outlines {
+                        stream[at + 51] = glyf[7];
+                    }
                 }
             }
         }
@@ -245,6 +251,7 @@ fn triplet(flags: &mut Vec<u8>, glyph: &mut Vec<u8>, on_curve: bool, dx: i32, dy
 }
 
 /// The transformed `glyf` table (§5.1), from the font's `glyf` and `loca`.
+/// Short offsets become long when the glyphs a decoder rebuilds need them.
 fn transform_glyf(glyf: &[u8], loca: &[u8], glyphs: u16, long: bool) -> Result<Vec<u8>, String> {
     let offset = |i: usize| {
         if long {
@@ -259,6 +266,9 @@ fn transform_glyf(glyf: &[u8], loca: &[u8], glyphs: u16, long: bool) -> Result<V
     let mut bbox_bitmap = vec![0u8; 4 * count.div_ceil(32)];
     let mut overlap = vec![0u8; count.div_ceil(8)];
     let mut overlaps = false;
+    // A decoder writes each glyph its own way and pads it to 4 bytes (§5.1):
+    // past 128 KiB, short offsets wrap.
+    let mut rebuilt = 0;
     for g in 0..count {
         let bad = || format!("its glyph {g} is malformed");
         let (start, end) = (offset(g).ok_or_else(bad)?, offset(g + 1).ok_or_else(bad)?);
@@ -299,6 +309,8 @@ fn transform_glyf(glyf: &[u8], loca: &[u8], glyphs: u16, long: bool) -> Result<V
                 u255(&mut glyph, len);
                 instructions.extend_from_slice(at.take(len.into()).ok_or_else(bad)?);
             }
+            // A composite glyph is rebuilt as it is stored.
+            rebuilt += at.at.next_multiple_of(4);
             continue;
         }
         contours.extend(n.to_be_bytes());
@@ -355,7 +367,25 @@ fn transform_glyf(glyf: &[u8], loca: &[u8], glyphs: u16, long: bool) -> Result<V
         let dy = deltas(0x04, 0x20).ok_or_else(bad)?;
         let (mut x, mut y) = (0i32, 0i32);
         let mut bounds = [i32::MAX, i32::MAX, i32::MIN, i32::MIN];
-        for ((flag, dx), dy) in point_flags.iter().zip(dx).zip(dy) {
+        // The decoder's flags, a repeat count after one the next ones share,
+        // and its coordinates: none when unchanged, a byte when short.
+        let (mut size, mut last, mut repeats) = (12 + 2 * n as usize + hints.len(), 0x100, 0);
+        for (i, ((flag, dx), dy)) in point_flags.iter().zip(dx).zip(dy).enumerate() {
+            let mut kept = (flag & 0x01) | if i == 0 { flag & 0x40 } else { 0 };
+            for (d, short, same) in [(dx, 0x02, 0x10), (dy, 0x04, 0x20)] {
+                kept |= match d {
+                    0 => same,
+                    -255..=255 => short | if d > 0 { same } else { 0 },
+                    _ => 0,
+                };
+                size += usize::from(d != 0) + usize::from(!(-255..=255).contains(&d));
+            }
+            if u16::from(kept) == last && repeats < 255 {
+                repeats += 1;
+            } else {
+                size += 1 + usize::from(repeats > 0);
+                (last, repeats) = (kept.into(), 0);
+            }
             triplet(&mut flags, &mut glyph, flag & 0x01 != 0, dx, dy);
             (x, y) = (x + dx, y + dy);
             bounds = [
@@ -365,6 +395,7 @@ fn transform_glyf(glyf: &[u8], loca: &[u8], glyphs: u16, long: bool) -> Result<V
                 bounds[3].max(y),
             ];
         }
+        rebuilt += (size + usize::from(repeats > 0)).next_multiple_of(4);
         u255(&mut glyph, hints.len() as u16);
         instructions.extend_from_slice(hints);
         let written: Vec<u8> = bounds
@@ -380,6 +411,7 @@ fn transform_glyf(glyf: &[u8], loca: &[u8], glyphs: u16, long: bool) -> Result<V
             overlaps = true;
         }
     }
+    let long = long || rebuilt >= 1 << 17;
     let mut out = vec![0, 0, 0, u8::from(overlaps)];
     out.extend(glyphs.to_be_bytes());
     out.extend([0, u8::from(long)]);
@@ -412,3 +444,7 @@ fn transform_glyf(glyf: &[u8], loca: &[u8], glyphs: u16, long: bool) -> Result<V
     }
     Ok(out)
 }
+
+#[cfg(test)]
+#[path = "woff2_tests.rs"]
+mod tests;

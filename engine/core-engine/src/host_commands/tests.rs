@@ -66,3 +66,43 @@ fn only_sharing_requires_a_unique_command_target() {
     assert_eq!(commands[2], HostCommand::Share(None));
     assert!(matches!(&commands[3], HostCommand::Share(Some(item)) if item.pictures == [anchor]));
 }
+
+#[test]
+fn seeded_text_export_checks_the_overload_name_and_utf8_byte_limit() {
+    let export = |name: &str, body: &str| {
+        text_export(&[
+            Value::str("copy"),
+            Value::Option(None),
+            Value::str(name),
+            Value::str(body),
+        ])
+    };
+    let full = "🍵".repeat(16 * 1024);
+    for name in ["Tea.tsv", "Read.md", "Tea.TXT", "茶.json"] {
+        let result = export(name, &full).unwrap();
+        assert_eq!(result.0, name);
+        assert_eq!(result.1.as_bytes(), full.as_bytes());
+    }
+    for bad in [
+        "dir/name.txt",
+        "app:/a.md",
+        ".tsv",
+        "a\0.txt",
+        "a.pdf",
+        "file",
+        "a\\b.md",
+        "playlist.m3u8",
+    ] {
+        assert!(export(bad, "x").is_none(), "{bad:?}");
+    }
+    assert!(export("Tea.txt", "").is_some());
+    assert!(export("Tea.txt", "x\0y").is_none());
+    assert!(export("Tea.txt", &(full + "!")).is_none());
+    assert!(text_export(&[
+        Value::str("copy"),
+        Value::str("app:/a.md"),
+        Value::str("a.md"),
+        Value::str("data")
+    ])
+    .is_none());
+}

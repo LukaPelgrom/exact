@@ -91,7 +91,7 @@ fn attributes(file: &File) -> io::Result<FILE_ATTRIBUTE_TAG_INFO> {
     }
     Ok(info)
 }
-fn known_identity(file: &File) -> io::Result<(u64, [u8; 16])> {
+pub(crate) fn known_identity(file: &File) -> io::Result<(u64, [u8; 16])> {
     let mut info = FILE_ID_INFO::default();
     // SAFETY: a live handle and correctly sized output remain valid for the query.
     if unsafe {
@@ -105,7 +105,7 @@ fn known_identity(file: &File) -> io::Result<(u64, [u8; 16])> {
     {
         let id = info.FileId.Identifier;
         if id == [0; 16] || id == [0xff; 16] {
-            return Err(refuse("filesystem did not identify the placeholder"));
+            return Err(refuse("filesystem did not identify the file"));
         }
         return Ok((info.VolumeSerialNumber, id));
     }

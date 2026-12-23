@@ -79,7 +79,7 @@ impl Display for Losing {
     }
 }
 
-fn repeated_loss(n: u32) -> Result<(String, u32), String> {
+fn arriving(n: u32, display: impl Display + 'static) -> Result<World, String> {
     let options = Options {
         title: "arrival",
         start: Start::<Drift>::new(exact_game_web_fixture::IDENTITY, DriftArgs::default()),
@@ -94,11 +94,15 @@ fn repeated_loss(n: u32) -> Result<(String, u32), String> {
     }
     session.attach(VIEW, [64.0; 2], 1.0)?;
     session.layer_bound(SIDE * 4)?;
+    World::new(session, options.bindings, Box::new(display))
+}
+
+fn repeated_loss(n: u32) -> Result<(String, u32), String> {
     let attempts = Arc::new(AtomicU32::new(0));
     let display = Losing {
         attempts: attempts.clone(),
     };
-    let mut world = World::new(session, options.bindings, Box::new(display))?;
+    let mut world = arriving(n, display)?;
     let error = world.arrive().expect_err("repeated loss was not refused");
     Ok((error, attempts.load(Ordering::SeqCst)))
 }
@@ -113,4 +117,26 @@ fn seeded_repeated_device_loss_during_arrival_is_refused_in_five_attempts() {
         );
         assert_eq!(attempts, 5, "{pictures} pictures took {attempts} attempts");
     }
+}
+
+#[test]
+fn a_timing_run_counts_turns_while_loading_the_start() -> Result<(), String> {
+    let mut world = arriving(64, Count::default())?;
+    world.timing = true;
+    let tick = std::time::Duration::from_nanos(16_666_667);
+    for turn in 1..=3 {
+        world.turn(tick * turn)?;
+        assert!(
+            !world.session.arrived(),
+            "the start arrived in {turn} turns"
+        );
+    }
+    let (events, rx) = std::sync::mpsc::channel();
+    events.send(exact_game_native::Event::Close).unwrap();
+    let exact_game_native::Note::Closed(summary) = world.run(rx) else {
+        panic!("the world did not close");
+    };
+    assert_eq!((summary.frames, summary.turns), (0, 3));
+    assert_eq!(summary.skipped, [("start arriving", 3)].into());
+    Ok(())
 }

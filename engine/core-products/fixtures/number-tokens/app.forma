@@ -1,0 +1,15 @@
+forma sample
+
+dials
+  strength: number = 0.6 in 0..1
+
+theme
+  fade.dim = strength
+  fade.faint = 0.25
+  fade.low = 0.2
+  fade.high = 0.8
+  share.large = 4
+  share.small = 1
+  share.wide = 3
+  press.small = 0.9
+  weight.heavy = 700

@@ -1,0 +1,57 @@
+use Insets, Hierarchy, Reading, RootChecks, entries, related, insets, reading, compare from "./safe-areas.contract"
+
+type Observation = { safeArea: Insets? }
+type DocumentBox = { observations: Observation? }
+
+fn overlap(box: DocumentBox) -> Insets? = match box.observations { case some(o) => o.safeArea, case none => none }
+
+component DocumentScreen:
+  props:
+    routeKey: string
+  resource page = exactGeometry("dialog-root") as shape Reading
+  resource owner = exactNativeChain("dialog-root") as shape Hierarchy
+  view:
+    column navigationKey=routeKey id="dialog-root" position="absolute" inset=0 testId="screen-dialog":
+      header:
+        text "Top layer" role="heading" aria-level=1
+      column flex=1 padding=16 gap=12:
+        text "The dialog sits in the middle of the screen. The banner touches the top edge. Each reads only the part of the document’s safe area that overlaps it."
+        RootChecks(name="dialog", box=page, chain=owner)
+        button "Open the centered dialog" command="show-modal" commandfor="dialog-centred" buttonStyle="bordered" testId="dialog-open-centred"
+        button "Show the banner" popovertarget="dialog-banner" buttonStyle="bordered" testId="dialog-open-banner"
+
+component DocumentLayers:
+  resource card = exactGeometry("dialog-centred") as shape DocumentBox
+  resource banner = exactGeometry("dialog-banner") as shape DocumentBox
+  resource chain = exactNativeChain("dialog-banner") as shape Hierarchy
+  derive session = insets(entries(chain).find(b => related(b, "session")))
+  view:
+    dialog id="dialog-centred" aria-label="Centered dialog" position="absolute" inset=0 margin="auto" width="100%" max-width=280 height="fit-content" box-sizing="border-box" padding=20 background-color="-exact-secondary-background" border-radius=16 testId="dialog-centred":
+      column gap=10:
+        text "Centered dialog" role="heading" aria-level=2
+        text `Insets  ${reading(overlap(card))}` testId="dialog-centred-insets"
+        match overlap(card):
+          case some(i):
+            row gap=6:
+              text "Top"
+              text (compare(i.top, 0)) testId="dialog-centred-top-verdict"
+              text "Bottom"
+              text (compare(i.bottom, 0)) testId="dialog-centred-bottom-verdict"
+          case none:
+            text "Waiting for geometry"
+        button "Close dialog" command="close" commandfor="dialog-centred" buttonStyle="bordered" testId="dialog-centred-close"
+    column id="dialog-banner" popover="manual" position="absolute" top=0 left=0 right=0 background-color="-exact-secondary-background" padding=16 padding-top="calc(var(--exact-safe-area-inset-top) + 16px)" padding-right="calc(var(--exact-safe-area-inset-right) + 16px)" gap=8 testId="dialog-banner":
+      text `Document  ${reading(session)}` testId="dialog-session"
+      text `Banner  ${reading(overlap(banner))}` testId="dialog-banner-insets"
+      match session:
+        case some(s):
+          match overlap(banner):
+            case some(i):
+              row gap=6:
+                text "Top"
+                text (compare(i.top, s.top)) testId="dialog-banner-top-verdict"
+            case none:
+              text "Waiting for geometry"
+        case none:
+          text "Document unavailable"
+      button "Hide banner" popovertarget="dialog-banner" popovertargetaction="hide" buttonStyle="bordered" testId="dialog-banner-close"

@@ -73,7 +73,7 @@ fn build_engine(
     }
     let column = exact_kernel_style::style::metrics::column();
     let mut links = exact_core_link::dynamic(column);
-    if native.is_none() && !plan.keyframes.is_empty() {
+    if native.is_none() && inspect_styles {
         links.styles = Some(test_kernel::snapshot_styles(column));
     }
     links.native = native.or(if inspect_styles {

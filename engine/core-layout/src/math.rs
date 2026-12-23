@@ -788,6 +788,9 @@ impl CoreLayoutDriver {
         }
         if sources.local_edges != 0 || sources.region_edges != 0 {
             let slot = slot.ok_or(CoreFault::InvalidPlan)?;
+            exact_core::layout_diagnostics! {
+                self.inset_changes.reads |= sources.local_edges;
+            }
             self.observe_reader(slot, sources.region_edges != 0, sources.view_edges);
         }
         let mut limit = 0;

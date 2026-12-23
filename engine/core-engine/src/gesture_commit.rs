@@ -1,4 +1,5 @@
-use exact_plan::Value;
+use super::*;
+use exact_scene::NativeEvent;
 
 /// Recheck the mounted branch at action delivery. A queued release can outlive an id or style change.
 pub(super) fn height_release_allowed<const DATA: bool, const SELECT: u32>(
@@ -85,22 +86,15 @@ pub(super) fn parse_core_gesture_commit(
                 PointerUp if buttons == 0.0 => 0.0,
                 _ => return None,
             };
-            let modifier = |mask: u8| Value::Bool(flags as u8 & mask != 0);
-            let record = Value::record(vec![
-                Value::Number(x),
-                Value::Number(y),
-                Value::Number(button),
-                Value::Number(buttons),
-                Value::Number(pressure),
-                Value::str("mouse"),
-                Value::Number(1.0),
-                Value::Number(client_x),
-                Value::Number(client_y),
-                modifier(1),
-                modifier(2),
-                modifier(4),
-                modifier(8),
-            ]);
+            let record = super::pointer_record(
+                "mouse",
+                [x, y],
+                [client_x, client_y],
+                button,
+                buttons,
+                pressure,
+                flags as u8,
+            );
             vec![record]
         }
         _ => {
@@ -132,3 +126,134 @@ pub(super) fn parse_core_gesture_commit(
 #[cfg(test)]
 #[path = "gesture_commit_tests.rs"]
 mod tests;
+
+impl<const DATA: bool, const EDITS: bool, const ROUTES: bool, const SELECT: u32>
+    CoreEngine<DATA, EDITS, ROUTES, SELECT>
+where
+    Self: DataPath,
+{
+    /// A release can follow a movement which covered or disabled its own target
+    /// before the canvas received the resulting scene.
+    #[cfg(all(exact_native, exact_canvas_pans))]
+    pub(crate) fn finishing_pan(
+        &self,
+        target: Target,
+        kind: exact_scene::NativeEvent,
+    ) -> Option<exact_core::SlotId> {
+        use exact_scene::NativeEvent as E;
+        let (start, slot) = self.receiver.pan?;
+        if !matches!(kind, E::PanCancel | E::PanRelease)
+            || (start.node, start.generation) != (target.node, target.generation)
+            || target.revision < start.revision
+        {
+            return None;
+        }
+        self.displayed(target, |scene, t| Self::mounted_item(scene, t).is_some())
+            .filter(|id| *id == slot)
+    }
+
+    /// Before resolving deferred dialog commands, reject malformed or stale pan input.
+    /// Only the original captured lift can become a cancellation when the stack changes.
+    #[cfg(all(exact_native, exact_canvas_pans, exact_dialogs))]
+    pub fn pan_before_dialog(
+        &self,
+        target: Target,
+        kind: exact_scene::NativeEvent,
+        value: &str,
+    ) -> Option<bool> {
+        use exact_scene::NativeEvent::{Pan, PanRelease};
+        parse_core_gesture_commit(kind, value)?;
+        if kind == PanRelease && self.finishing_pan(target, kind).is_some() {
+            return Some(true);
+        }
+        let session = self.session.as_ref()?;
+        let id = self.live_native_slot(target, true)?;
+        if !matches!(kind, Pan | PanRelease)
+            || self.navigable(target, kind) != Some(id)
+            || session
+                .reader()
+                .extended(id)
+                .and_then(|ext| ext.interactive)
+                == Some(false)
+            || (kind == PanRelease && session.handler(id, EventKind::Pan).is_some())
+        {
+            return None;
+        }
+        session.handler(id, native_kind(kind)?).map(|_| false)
+    }
+
+    pub(super) fn dispatch_gesture(
+        &mut self,
+        target: Target,
+        kind: NativeEvent,
+        event_kind: EventKind,
+        value: &str,
+        writes: &mut Vec<Write>,
+    ) -> Verdict {
+        let session = self.session.as_ref().expect("mounted target");
+        let Some(args) = parse_core_gesture_commit(kind, value) else {
+            return Verdict::AppRefused;
+        };
+        let slot = self.live_native_slot(target, true);
+        #[cfg(exact_canvas_pans)]
+        let slot = slot.filter(|&id| {
+            use exact_scene::NativeEvent::{Pan, PanCancel, PanRelease};
+            if !matches!(kind, Pan | PanCancel | PanRelease) {
+                return true;
+            }
+            let reader = session.reader();
+            // Host checks precede due work. A timer or the last move can open or
+            // close a surface before the corresponding dialog tail is acknowledged.
+            #[cfg(all(exact_dialogs, not(exact_core_no_std)))]
+            if self.dialog_interrupts_pan(target) {
+                return false;
+            }
+            reader.extended(id).and_then(|ext| ext.interactive) != Some(false)
+                && self.navigable(target, kind) == Some(id)
+        });
+        #[cfg(exact_canvas_pans)]
+        if let Some(id) = self.finishing_pan(target, kind) {
+            use exact_plan::EventKind::{Pancancel, Panrelease};
+            self.receiver.pan = None;
+            let (event, values) = if slot.is_some() && event_kind != Pancancel {
+                (event_kind, args)
+            } else if session.handler(id, Pancancel).is_some() {
+                (Pancancel, Vec::new())
+            } else {
+                (Panrelease, vec![Value::Number(0.); 2])
+            };
+            return if session.handler(id, event).is_some() {
+                self.deliver_action_args(id, event, &values, writes)
+            } else {
+                Verdict::Accepted
+            };
+        }
+        let Some(id) = slot else {
+            return Verdict::Dropped;
+        };
+        // A gesture program can commit a release on its own. A layout
+        // listener can only finish a contact whose movement was accepted.
+        #[cfg(exact_canvas_pans)]
+        if kind == NativeEvent::PanCancel
+            || (kind == NativeEvent::PanRelease
+                && session.handler(id, exact_plan::EventKind::Pan).is_some())
+        {
+            return Verdict::Dropped;
+        }
+        if session.handler(id, event_kind).is_none()
+            || (kind == NativeEvent::HeightRelease && !height_release_allowed(session, id))
+        {
+            return Verdict::Dropped;
+        }
+        let result = self.deliver_action_args(id, event_kind, &args, writes);
+        #[cfg(exact_canvas_pans)]
+        if kind == NativeEvent::Pan && result == Verdict::Accepted {
+            self.receiver.pan = Some((target, id));
+            #[cfg(all(exact_dialogs, not(exact_core_no_std)))]
+            {
+                self.view.dialogs.pan_interrupted = false;
+            }
+        }
+        result
+    }
+}

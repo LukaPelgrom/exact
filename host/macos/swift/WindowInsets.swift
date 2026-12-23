@@ -9,6 +9,8 @@ struct WindowSample: Equatable {
   struct Frames: Equatable {
     let session, content, display: CGRect
     let safe: SIMD4<Float>
+    var left = CGRect.zero
+    var right = CGRect.zero
   }
 
   func edges(_ value: SIMD4<Float>?) -> ExactSafeAreaInsets {
@@ -28,7 +30,8 @@ struct WindowSample: Equatable {
     guard let frames else { return send(session, width, height, font, insets, nil) }
     var sample = ExactWindowFrames(
       session: rect(frames.session), content: rect(frames.content),
-      display: rect(frames.display), content_safe: edges(frames.safe), page_zoom: pageZoom)
+      display: rect(frames.display), content_safe: edges(frames.safe), page_zoom: pageZoom,
+      auxiliary: (rect(frames.left), rect(frames.right)), reads_auxiliary: readsAuxiliary)
     return send(session, width, height, font, insets, &sample)
   }
 }
@@ -85,6 +88,7 @@ final class WindowSource: NSObject {
     guard let window else { return result }
     // A hierarchy report carries raw edges and the scale for layout together.
     let zoom = readsNativeChain ? MacPageZoom() : pageZoom
+    let display = readsScreen ? window.screen : nil
     if readsWindowContent, let content = window.contentView {
       let root = frame(content)
       let rect = window.contentLayoutRect
@@ -99,15 +103,26 @@ final class WindowSource: NSObject {
           content === host ? hostSafe : (macSessionInsets(content) ?? content.safeAreaInsets)
         let bounds = topDown(root, in: window)
         result.pageZoom = pageZoom.factor
-        result.frames = WindowSample.Frames(
-          session: content === host ? bounds : topDown(frame(host), in: window),
+        let session = content === host ? bounds : topDown(frame(host), in: window)
+        var frames = WindowSample.Frames(
+          session: session,
           content: bounds,
-          display: window.screen.map { topDown(window.convertFromScreen($0.frame), in: window) }
+          display: display.map { topDown(window.convertFromScreen($0.frame), in: window) }
             ?? .zero,
           safe: SIMD4(Float(edges.top), Float(edges.right), Float(edges.bottom), Float(edges.left)))
+        if readsAuxiliary, let display {
+          func local(_ area: CGRect?) -> CGRect {
+            guard let area else { return .zero }
+            return topDown(window.convertFromScreen(area), in: window)
+              .offsetBy(dx: -session.minX, dy: -session.minY)
+          }
+          frames.left = local(display.auxiliaryTopLeftArea)
+          frames.right = local(display.auxiliaryTopRightArea)
+        }
+        result.frames = frames
       }
     }
-    if readsScreen, let display = window.screen {
+    if let display {
       let safe = zoom.insets(display.safeAreaInsets)
       result.screen = SIMD4(
         Float(safe.top), Float(safe.right), Float(safe.bottom), Float(safe.left))

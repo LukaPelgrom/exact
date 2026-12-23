@@ -83,6 +83,38 @@ fn readout_applier_lifecycle_and_refuses_seeds() -> Result<()> {
     // mode: 0=base, 1=hidden, 2=status
     let seeds: &[(&str, usize, u8, &str, &str, &str)] = &[
         (
+            "rewrite-stable-route-index",
+            0,
+            0,
+            "if whole || !revision.entries.isEmpty || !removedEntries.isEmpty {",
+            "if true {",
+            "a header update rewrote the route index",
+        ),
+        (
+            "ignore-covering-route",
+            0,
+            0,
+            "if whole || !revision.entries.isEmpty || !removedEntries.isEmpty {",
+            "if whole || !removedEntries.isEmpty {",
+            "missing covering route",
+        ),
+        (
+            "ignore-retired-route",
+            0,
+            0,
+            "if whole || !revision.entries.isEmpty || !removedEntries.isEmpty {",
+            "if whole || !revision.entries.isEmpty {",
+            "retained a retired covering route",
+        ),
+        (
+            "ignore-empty-scene",
+            0,
+            0,
+            "if whole || !revision.entries.isEmpty || !removedEntries.isEmpty {",
+            "if !revision.entries.isEmpty || !removedEntries.isEmpty {",
+            "a full scene kept the previous routes",
+        ),
+        (
             "reparent-owned-readout",
             0,
             0,

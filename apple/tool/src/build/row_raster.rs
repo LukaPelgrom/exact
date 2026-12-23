@@ -1,4 +1,4 @@
-use super::{LayoutPan, SwiftFiles, SwiftHooks};
+use super::{SwiftFiles, SwiftHooks, SwiftSource};
 use std::path::{Path, PathBuf};
 
 /// C header declarations for the opt-in `ibex3` app carrier (`exact-apple-session --features ibex-carrier`).
@@ -212,22 +212,30 @@ impl SwiftHooks {
         &mut self,
         app_dir: &Path,
         simulator: bool,
+        plan: &exact_plan::Plan,
+        reloadable: bool,
         header: &mut String,
         sources: &mut Vec<PathBuf>,
     ) {
-        let root = crate::root();
-        sources.swift(self.layout_pan != LayoutPan::None, "transform/LayoutPan");
-        sources.swift(
-            self.layout_pan == LayoutPan::Axis,
-            "transform/AxisLayoutPan",
-        );
-        if self.ibex_carrier {
-            header.push_str(IBEX_CARRIER_C_HEADER);
-            sources.push(root.join("apple/swift/IbexCarrier.swift"));
+        if let Some(pan) = self.layout_pan {
+            sources.swift(true, "transform/LayoutPan");
+            sources.swift(pan.axis, "transform/AxisLayoutPan");
+            sources.swift(pan.selection, "transform/PanSelection");
         }
+        header.when(self.ibex_carrier, IBEX_CARRIER_C_HEADER);
+        sources.swift(self.ibex_carrier, "native-views/AppWorker");
+        sources.swift(self.ibex_carrier, "swift/IbexCarrier");
+        header.when(self.app_http, super::super::APP_HTTP_HEADER);
+        sources.swift(self.app_http, "native-views/HttpSender");
+        header.when(self.gestures, super::GESTURE_BRIDGE_C_HEADER);
         if self.gestures {
-            header.push_str(super::GESTURE_BRIDGE_C_HEADER);
-            sources.push(root.join("apple/swift/GestureBridge.swift"));
+            sources.swift(true, "motion/GestureEvents");
+            if reloadable || exact_apple_stamp::gesture::needs_reorder(plan) {
+                sources.group("motion", &["AppleReorder", "ReorderGesture"]);
+            } else {
+                sources.swift(true, "motion/NoReorder");
+            }
+            sources.swift(true, "swift/GestureBridge");
         }
         self.row_raster = self.row_recycle
             && enabled(
@@ -237,6 +245,7 @@ impl SwiftHooks {
                 !self.development && !simulator,
             );
         if self.row_raster {
+            let root = crate::root();
             sources.extend([
                 root.join("apple/row-raster/RowRasterShelf.swift"),
                 root.join("apple/row-raster/RowRasterPainter.swift"),

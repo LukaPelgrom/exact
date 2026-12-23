@@ -1,0 +1,43 @@
+use Hierarchy, Reading, Probe, RootChecks, EdgeChecks, PresenterChecks, entries, insets, distances, compare, dimensions from "./safe-areas.contract"
+
+component PopoverScreen:
+  props:
+    routeKey: string
+  resource page = exactGeometry("popover-root") as shape Reading
+  resource owner = exactNativeChain("popover-root") as shape Hierarchy
+  view:
+    column navigationKey=routeKey id="popover-root" position="absolute" inset=0 testId="screen-popover":
+      header:
+        text "Popover" role="heading" aria-level=1
+      column flex=1 padding=16 gap=12:
+        button "Open below" popovertarget="popover-content" buttonStyle="bordered" testId="popover-open-stays"
+        button "Open adaptive panel" popovertarget="popover-adaptive" buttonStyle="bordered" testId="popover-open-adapts"
+        text "Open above or below to keep the arrow. The adaptive panel can become a sheet in compact spaces."
+        RootChecks(name="popover", box=page, chain=owner)
+        column flex=1
+        button "Open above" popovertarget="popover-content" buttonStyle="bordered" testId="popover-open-above"
+
+component PopoverPanel:
+  resource box = exactGeometry("popover-content") as shape Reading
+  resource chain = exactNativeChain("popover-content") as shape Hierarchy
+  resource probe = exactGeometry("popover-content-probe") as shape Probe
+  view:
+    column id="popover-content" popover="manual" width=320 height=288 box-sizing="border-box" padding=16 gap=8 testId="popover-content":
+      button "Close panel" popovertarget="popover-content" popovertargetaction="hide" buttonStyle="bordered" testId="popover-done"
+      row gap=8:
+        text (match box.frame { case some(f) => `Panel  ${dimensions(f.width, f.height)}`, case none => "Waiting" }) flex=1 testId="popover-size"
+        text (match box.frame { case some(f) => compare(f.width, 320), case none => "…" }) testId="popover-stays-width-verdict"
+      column testId="popover-content-root":
+        EdgeChecks(prefix="popover-content-root", label="Content edges", actual=distances(box), reference=insets(entries(chain).at(0)))
+      PresenterChecks(name="popover-content", title="Panel", chain=chain, probe=probe)
+
+component AdaptivePanel:
+  resource box = exactGeometry("popover-adaptive") as shape Reading
+  resource chain = exactNativeChain("popover-adaptive") as shape Hierarchy
+  resource probe = exactGeometry("popover-adaptive-probe") as shape Probe
+  view:
+    column id="popover-adaptive" popover="manual" navigationDetent="medium large" width="100%" height="100%" box-sizing="border-box" padding=16 gap=8 testId="popover-adaptive":
+      button "Close adaptive panel" popovertarget="popover-adaptive" popovertargetaction="hide" buttonStyle="bordered" testId="popover-adaptive-done"
+      text (match box.ownerSize { case some(s) => `Allocation  ${dimensions(s.width, s.height)}`, case none => "Waiting" }) font-weight=600 testId="popover-adaptive-size"
+      RootChecks(name="popover-adaptive", box=box, chain=chain)
+      PresenterChecks(name="popover-adaptive", title="Panel", chain=chain, probe=probe)

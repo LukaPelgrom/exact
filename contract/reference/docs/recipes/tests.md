@@ -2,11 +2,11 @@
 
 `app.test.contract` drives `testId`s in fresh hostless sessions (`exact test`,
 `exact verify`). Each test starts with empty storage after its
-first data lands. Against
-[Start here](../start-here.md)'s Groceries:
+first data lands. For example, against a groceries list app (see
+[Test an app](../../../../docs/site/pages/testing.md)):
 
 ```contract-test
-test "a repeat is refused and keeps its text; the list survives a relaunch"
+test "a repeat is refused and keeps its text; the list survives a relaunch":
   type "draft" "Eggs"
   type "draft" key "Enter"
   clock data
@@ -39,7 +39,7 @@ To share a response across `exact test` cases, place it before the first test.
 This fixture serves every matching GET as soon as the app issues it.
 
 ```contract-test
-answer fetch "https://api.example.com/meals" method GET with 200 {"title":"Breakfast"}
+answer fetch "https://api.example.com/meals" method GET with 200 { "title": "Breakfast" }
 
 test "shows the saved meal":
   expect request GET "https://api.example.com/meals"

@@ -56,7 +56,7 @@ impl Renderer {
                 }
                 #[cfg(not(target_arch = "wasm32"))]
                 for (k, (pose, out)) in poses
-                    .zip(dst.chunks_exact_mut(crate::poses::POSE_BYTES))
+                    .zip(dst.as_chunks_mut::<{ crate::poses::POSE_BYTES }>().0)
                     .enumerate()
                 {
                     if notify {

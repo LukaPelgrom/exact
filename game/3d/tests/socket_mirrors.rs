@@ -180,7 +180,9 @@ fn agreement(pairs: impl IntoIterator<Item = (Vec3, Vec3)>) {
         let images = device::draw(&mut gpu, &[host, socket]);
         let mask = |image: &[u8]| {
             image
-                .chunks_exact(4)
+                .as_chunks::<4>()
+                .0
+                .iter()
                 .map(|p| p[0] > 100 && p[1] < 10)
                 .collect::<Vec<_>>()
         };
@@ -229,4 +231,63 @@ fn host_and_socket_mirror_all_scale_signs() {
             .iter()
             .flat_map(|a| scales.iter().map(move |b| (*a, *b))),
     );
+}
+
+/// Between two ticks whose scales differ in handedness, the host is drawn in
+/// the later tick's class (`lit_pose`), and its report says where it is
+/// drawn, as the socket's and a rigid solid's reports do.
+#[test]
+fn the_host_is_reported_where_it_is_drawn_across_a_flip() {
+    let (mut r, _, refusal) = animation_scene::renderer_options::<false, true>(
+        animation_scene::Args::default(),
+        models(),
+        true,
+        2,
+        4,
+    );
+    assert!(refusal.is_none());
+    let (before, now) = (Vec3::ONE, Vec3::new(-1.0, 1.0, 1.0));
+    let mut sim = Sim::new::<Scene>(Scales { now, socket: false }, 1, Identity::default()).unwrap();
+    sim.edit(|w| w.require_mut::<Transform>(entity(0)).0.scale = before);
+    let size = (96usize, 64usize);
+    let mut view = View::new(
+        ViewId(0),
+        Size {
+            width: size.0 as f32,
+            height: size.1 as f32,
+        },
+        1.0,
+    )
+    .lit();
+    let mut gpu = device::device().expect("adapter");
+    r.advance(&mut sim, &mut [&mut view], 0, &Settings::default());
+    r.advance(&mut sim, &mut [&mut view], 1, &Settings::default());
+    for (n, phase) in [0.25, 0.5, 0.75].into_iter().enumerate() {
+        let frame = animation_scene::frame(&sim, &view, &mut r, phase, n == 0);
+        let image = &device::draw(&mut gpu, &[frame])[0];
+        let mut drawn = [f32::MAX, f32::MAX, 0.0, 0.0];
+        for (i, p) in image.as_chunks::<4>().0.iter().enumerate() {
+            if p[0] > 100 && p[1] < 10 {
+                let (x, y) = ((i % size.0) as f32, (i / size.0) as f32);
+                drawn = [
+                    drawn[0].min(x),
+                    drawn[1].min(y),
+                    drawn[2].max(x + 1.0),
+                    drawn[3].max(y + 1.0),
+                ];
+            }
+        }
+        assert!(drawn[2] > drawn[0], "phase {phase}: the host is drawn");
+        let report = r.report(&sim, &view, phase);
+        let host = report
+            .seen
+            .iter()
+            .find(|seen| seen.owner == Owner::Entity(entity(0)))
+            .expect("the host is reported");
+        let rect = host.placed.rect;
+        assert!(
+            rect.iter().zip(drawn).all(|(r, d)| (r - d).abs() <= 1.5),
+            "phase {phase}: reported {rect:?}, drawn {drawn:?}"
+        );
+    }
 }

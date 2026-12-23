@@ -300,110 +300,28 @@ impl Parser<'_> {
         }
         self.next(); // Indent
 
-        let is_option_arm = self.at_ident("some") || self.at_ident("none");
-        if is_option_arm {
-            let mut some = None;
-            let mut none = None;
-            while self.block_more() {
-                if self.at_ident("some") {
-                    let arm_span = self.next().span;
-                    self.expect_punct("(")?;
-                    let var = self.named_ident(span)?;
-                    self.expect_punct(")")?;
-                    self.expect_punct(":")?;
-                    let body = self.expr()?;
-                    below = below.max(self.last);
-                    self.newline()?;
-                    if some.is_some() {
-                        return duplicate("match arm", "some", arm_span, span);
-                    }
-                    some = Some((var, body));
-                } else if self.at_ident("none") {
-                    let arm_span = self.next().span;
-                    self.next();
-                    self.expect_punct(":")?;
-                    let body = self.expr()?;
-                    below = below.max(self.last);
-                    self.newline()?;
-                    if none.is_some() {
-                        return duplicate("match arm", "none", arm_span, span);
-                    }
-                    none = Some(body);
-                } else {
-                    return self.err(
-                        "syntax-expected",
-                        format!(
-                            "expected `some(x):` or `none:` in `match` expression, found {}",
-                            describe(self.peek_kind())
-                        ),
-                    );
-                }
+        let read_case = |p: &mut Self| -> R<_> {
+            let (pattern, at) = p.match_case(span)?;
+            if !p.eat_punct(":") {
+                p.expect_punct("=>")?;
             }
-            let (var, some_expr) = some.ok_or(SyntaxError {
-                id: "contract-match-arms",
-                message: "`match` needs a `some(x):` arm".into(),
-                span,
-            })?;
-            let none_expr = none.ok_or(SyntaxError {
-                id: "contract-match-arms",
-                message: "`match` needs a `none:` arm".into(),
-                span,
-            })?;
-            self.built(below, span)?;
-            return Ok(Expr::Match {
-                subject: Box::new(subject),
-                var,
-                some: Box::new(some_expr),
-                none: Box::new(none_expr),
-                span,
-            });
-        }
-
+            let body = p.expr()?;
+            p.newline()?;
+            Ok((pattern, body, at))
+        };
         let mut arms = Vec::new();
         while self.block_more() {
             if self.at_slashdash() {
                 let sm = self.mark();
                 self.next();
-                let _ = self.discarding(|p| {
-                    let sp = p.peek().span;
-                    let _ = p.parse_match_pattern(sp)?;
-                    p.expect_punct(":")?;
-                    let _ = p.expr()?;
-                    p.newline()
-                })?;
+                self.discarding(read_case)?;
                 self.finish(sm, crate::cst::SyntaxKind::SlashdashItem);
                 continue;
             }
-            let arm_span = self.peek().span;
-            if self.at_ident("case") {
-                self.next();
-            }
-            let pattern = self.parse_match_pattern(arm_span)?;
-            if !self.eat_punct(":") {
-                self.expect_punct("=>")?;
-            }
-            let body = self.expr()?;
+            arms.push(read_case(self)?);
             below = below.max(self.last);
-            self.newline()?;
-            arms.push(EnumMatchArm {
-                pattern,
-                body,
-                span: arm_span,
-            });
-        }
-        if arms.is_empty() {
-            return Err(SyntaxError {
-                id: "syntax-enum-match",
-                message: "`match` must have at least one arm".into(),
-                span,
-            });
         }
         self.built(below, span)?;
-        Ok(Expr::EnumMatch {
-            subject: Box::new(subject),
-            outcome: None,
-            arms,
-            span,
-        })
+        Self::match_value(subject, arms, span)
     }
 }

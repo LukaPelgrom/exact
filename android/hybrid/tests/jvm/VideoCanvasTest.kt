@@ -438,6 +438,24 @@ object VideoCanvasTest {
         requireTrue(!donePlan.shouldStart) { "completed non-looping video must not restart on scroll-back" }
         requireTrue(donePlan.completed) { "completed flag preserved" }
 
+        // A new `currentTime` replaces the saved position. The same one, or none, keeps it.
+        fun asks(second: Float) = ExactVideoHost.VideoSpec(1 or (1 shl 4), 0, srcA, position = second)
+        store.save(nodeId, gen, srcA, bundled = true, positionMs = 30_000, completed = true, authoredPosition = 4f)
+        store.reconcileSpec(nodeId, asks(4f))
+        store.reconcileSpec(nodeId, asks(-1f))
+        requireEquals(30_000, store.peek(nodeId, gen, srcA, bundled = true)!!.positionMs, "no new currentTime")
+        store.reconcileSpec(nodeId, asks(12.5f))
+        val moved = store.consume(nodeId, gen, srcA, bundled = true)!!
+        requireEquals(12_500, moved.positionMs, "the new currentTime replaces the saved position")
+        requireTrue(!moved.completed) { "a new currentTime leaves the end" }
+        // One update can change `currentTime` and take the video off screen.
+        store.save(
+            nodeId, gen, srcA, bundled = true, positionMs = 5_000, completed = false,
+            authoredPosition = 0f, current = asks(30f),
+        )
+        val leaving = store.consume(nodeId, gen, srcA, bundled = true)!!
+        requireEquals(30_000, leaving.positionMs, "the update that hides the video moves it")
+
         // 5. Changing src or generation discards saved position.
         store.save(nodeId, gen, srcA, bundled = true, positionMs = 12_000, completed = false)
         requireEquals(null, store.consume(nodeId, gen, srcB, bundled = true), "src change must invalidate saved position")

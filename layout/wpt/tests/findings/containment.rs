@@ -1,6 +1,253 @@
 use super::*;
 use crate::seeds::HARNESS;
 
+pub(crate) const HIDDEN: &str = r#"<style>
+    .box {content-visibility:hidden;width:max-content;height:max-content;
+        contain-intrinsic-width:23px;border:1px solid}
+    .box::before {content:"";display:block;width:90px;height:80px}
+    </style><div id="t"><div class="box" data-expected-client-width="23"
+        data-expected-client-height="0"></div>
+    <fieldset class="box" data-expected-client-width="47" data-expected-client-height="16"></fieldset>
+    <canvas class="box" data-expected-client-width="23"
+        data-expected-client-height="0"></canvas>
+    <svg class="box" viewBox="0 0 2 1" data-expected-client-width="23"
+        data-expected-client-height="0"></svg>
+    <iframe class="box" data-expected-client-width="23" data-expected-client-height="0"></iframe>
+    <button class="box" data-expected-client-width="35" data-expected-client-height="2"></button>
+    <select class="box" data-expected-client-width="23" data-expected-client-height="17">
+        <option>Wide label</option></select>
+    <select class="box" multiple data-expected-client-width="23" data-expected-client-height="64">
+        <option>Wide label</option></select></div>"#;
+
+#[test]
+fn skipped_contents_keep_intrinsic_overrides_and_native_edges() {
+    for kind in ["content-visibility:hidden", "contain:size"] {
+        let page = HIDDEN.replace("content-visibility:hidden", kind);
+        admit(&page, CHECK);
+        let higher = page.replace("width:23px", "size:23px 13px");
+        assert!(matches!(fixture(&higher, CHECK, HARNESS).outcome,
+            Outcome::Differs(d) if d.attribute == "data-expected-client-height" && d.got == "13"));
+        let empty = page.replace("23px", "none");
+        assert!(matches!(fixture(&empty, CHECK, HARNESS).outcome,
+            Outcome::Differs(d) if d.attribute == "data-expected-client-width" && d.got == "0"));
+    }
+}
+
+#[test]
+fn hidden_contents_skip_generated_overflow_but_size_containment_keeps_it() {
+    let page = r#"<style>#t {content-visibility:hidden;width:max-content;height:max-content;
+        contain-intrinsic-size:15px 20px}
+        #t::before {content:'';display:block;width:870px;height:32px}</style>
+        <div id="t" data-expected-client-width="15" data-expected-client-height="20"></div>"#;
+    admit(page, CHECK);
+    refuse(
+        &page.replace("content-visibility:hidden", "contain:size"),
+        CHECK,
+        "scrollbar geometry",
+    );
+}
+
+#[test]
+fn contained_client_sizes_exclude_ratio_hints_and_dependent_checks() {
+    refuse(
+        r#"<iframe id="t" data-expected-client-height="150"></iframe>"#,
+        CHECK,
+        "element iframe",
+    );
+    for edit in [
+        HIDDEN.replace("<canvas ", r#"<canvas width="72" height="36" "#),
+        HIDDEN.replace("<iframe ", r#"<iframe src="child.html" "#),
+        HIDDEN.replace("<option>", r#"<option data-expected-width="23">"#),
+        HIDDEN.replace("multiple", "multiple size=1"),
+        HIDDEN.replace("height:max-content", "height:auto"),
+        HIDDEN.replace("border:", "aspect-ratio:2;border:"),
+        HIDDEN.replace("border:", "writing-mode:vertical-lr;border:"),
+        HIDDEN.replace("border:", "padding:1em;border:"),
+        HIDDEN.replace("data-expected-client-width", "data-offset-x"),
+        HIDDEN.replace("data-expected-client-height", "data-expected-scroll-height"),
+        HIDDEN.replace("</fieldset>", "<legend>Text</legend></fieldset>"),
+        HIDDEN.replace("id=\"t\"", "id=\"t\" style=\"display:flex\""),
+        format!("<style>option {{padding:8px}}</style>{HIDDEN}"),
+    ] {
+        assert!(
+            matches!(
+                fixture(&edit, CHECK, HARNESS).outcome,
+                Outcome::Unsupported(_)
+            ),
+            "{edit}"
+        );
+    }
+}
+
+#[test]
+fn empty_selects_keep_the_native_size_only_on_unspecified_axes() {
+    let menu = r#"<select id="t" style="contain:size;contain-intrinsic-size:0px none;
+        padding:3px;border:2px solid" data-expected-client-width="6"
+        data-expected-client-height="23" data-expected-height="27"></select>"#;
+    admit(menu, CHECK);
+    let natural = fixture(&menu.replace("0px none", "none"), CHECK, HARNESS);
+    assert!(matches!(natural.outcome,
+        Outcome::Differs(d) if d.attribute == "data-expected-client-width" && d.got == "22"));
+
+    let list = r#"<select multiple id="t" style="contain:size;contain-intrinsic-width:37px;
+        padding:0" data-expected-client-width="37" data-expected-client-height="64"></select>"#;
+    admit(list, CHECK);
+    let shorter = fixture(&list.replace("multiple", r#"size="3""#), CHECK, HARNESS);
+    assert!(matches!(shorter.outcome,
+        Outcome::Differs(d) if d.attribute == "data-expected-client-height" && d.got == "48"));
+    let empty = list.replace("37px;", "37px;contain-intrinsic-height:0px;");
+    assert!(matches!(fixture(&empty, CHECK, HARNESS).outcome,
+        Outcome::Differs(d) if d.attribute == "data-expected-client-height" && d.got == "0"));
+}
+
+#[test]
+fn native_select_sizes_require_an_empty_control_and_its_default_font() {
+    let list = r#"<select id="t" multiple size="3" style="padding:0"
+        data-expected-client-height="48"></select>"#;
+    admit(list, CHECK);
+    for edit in [
+        list.replace("</select>", "Label</select>"),
+        list.replace("multiple", "multiple disabled"),
+        list.replace("padding:0", "font-size:20px"),
+        list.replace("padding:0", "padding:1em"),
+        list.replace("padding:0", "display:none"),
+        list.replace(r#"size="3""#, r#"size="1""#),
+        list.replace(r#"size="3""#, r#"size="3x""#),
+        list.replace("data-expected-client-height", "data-offset-y"),
+        format!("<div>{list}</div>"),
+    ] {
+        assert!(
+            matches!(
+                fixture(&edit, CHECK, HARNESS).outcome,
+                Outcome::Unsupported(_)
+            ),
+            "{edit}"
+        );
+    }
+}
+
+pub(crate) const LISTS: &str = r#"<style>
+    select {padding:1px 3px;border:2px solid}
+    .case {contain:size}
+    .width {contain-intrinsic-width:37px}
+    .height {contain-intrinsic-height:27px}
+    </style>
+    <select id="sample" multiple size="2"></select>
+    <select multiple class="case width" data-expected-client-width="43"></select>
+    <select multiple class="case width" size="3" data-expected-client-width="43"></select>
+    <select multiple class="case height" data-expected-client-height="29"></select>
+    <select multiple class="case fixed" style="contain-intrinsic-size:37px 27px" data-expected-client-height="29"
+        data-expected-client-width="43"></select>
+    <script>
+    const gauge = document.getElementById('sample');
+    const across = gauge.clientWidth;
+    for (let test of document.querySelectorAll('.case.width')) {
+        gauge.size = test.size || 4;
+        test.dataset.expectedClientHeight = gauge.clientHeight;
+    }
+    for (let box of document.querySelectorAll('.height')) {
+        box.dataset.expectedClientWidth = across;
+    }
+    checkLayout('.case');
+    </script>"#;
+
+#[test]
+fn select_client_heights_follow_each_change_to_the_reference_row_count() {
+    let run = fixture(LISTS, "", HARNESS);
+    assert!(matches!(run.outcome, Outcome::Matched), "{:?}", run.outcome);
+    let reading = run.reading;
+    assert_eq!(
+        (reading.calls, reading.harness_tests, reading.expectations),
+        (1, 4, 8)
+    );
+    let stale = LISTS.replace("test.size || 4", "test.size || 2");
+    assert!(matches!(fixture(&stale, "", HARNESS).outcome,
+        Outcome::Differs(d) if d.attribute == "data-expected-client-height"
+            && d.expected == "34" && d.got == "66"));
+    let changed = LISTS.replace("37px", "41px");
+    assert!(matches!(fixture(&changed, "", HARNESS).outcome,
+        Outcome::Differs(d) if d.attribute == "data-expected-client-width" && d.got == "47"));
+    // Switching the reference from a menu to a list changes its width.
+    // The second loop still uses the width saved before that change.
+    let menu = LISTS
+        .replace(r#"multiple size="2""#, "")
+        .replace(r#"multiple class="case height""#, r#"class="case height""#);
+    admit(&menu, "");
+}
+
+#[test]
+fn the_select_action_limit_counts_size_writes_reads_and_expectations() {
+    use crate::{document::Document, seeds::fixture_files};
+    let (_, script) = LISTS.split_once("<script>").unwrap();
+    let accepts = |n| {
+        let rows = r#"<select class="case width"></select>"#.repeat(84);
+        let widths = r#"<select class="case height"></select>"#.repeat(n);
+        let source = format!(
+            r#"<!doctype html>{HARNESS}<select id="sample"></select>{rows}{widths}<script>{script}"#
+        );
+        let html = scraper::Html::parse_document(&source);
+        Document::parse(&html, &source, "seed.html", &fixture_files()).is_ok()
+    };
+    assert!(accepts(2));
+    assert!(!accepts(3));
+}
+
+#[test]
+fn a_menu_can_copy_both_client_sizes_from_an_uncontained_select() {
+    let page = r#"<select id="sample" style="padding:0"></select>
+        <select class="case" style="contain:size;padding:0"
+            data-expected-client-width="default" data-expected-client-height="default"></select>
+        <script>
+        const reference = document.getElementById("sample");
+        const w = reference.clientWidth;
+        const h = reference.clientHeight;
+        for (let el of document.querySelectorAll(".case")) {
+            el.dataset.expectedClientWidth = w;
+        }
+        for (let el of document.querySelectorAll(".case")) {
+            el.dataset.expectedClientHeight = h;
+        }
+        checkLayout(".case");
+        </script>"#;
+    admit(page, "");
+    for (edge, attr, expected, got) in [
+        ("left", "data-expected-client-width", "19", "16"),
+        ("top", "data-expected-client-height", "20", "17"),
+    ] {
+        let edit = page.replacen("padding:0", &format!("padding:0;padding-{edge}:3px"), 1);
+        assert!(matches!(fixture(&edit, "", HARNESS).outcome,
+            Outcome::Differs(d) if d.attribute == attr && d.expected == expected && d.got == got));
+    }
+}
+
+#[test]
+fn select_measurements_require_stable_targets_and_an_independent_reference() {
+    for edit in [
+        LISTS.replace("gauge", "window"),
+        LISTS.replace("across", "gauge"),
+        LISTS.replace("let test", "let gauge"),
+        LISTS.replace("test.size || 4", "test.size || 04"),
+        LISTS.replace("= gauge.clientHeight", "= 66"),
+        LISTS.replace("= across", "= gauge.clientHeight"),
+        LISTS.replace(".case.width'", ".case[size]'"),
+        LISTS.replace("checkLayout('.case')", "checkLayout('.width')"),
+        LISTS.replace("checkLayout", "gauge.remove(); checkLayout"),
+        LISTS.replace("id=\"sample\"", "id=\"sample\" class=\"case\""),
+        LISTS.replace("id=\"sample\"", "id=\"sample\" style=\"contain:size\""),
+        LISTS.replace("'.case.width'", "'.case.width, #sample'"),
+        LISTS.replace("size=\"3\"", "size=\"3\" id=\"sample\""),
+        LISTS.replace("select {", "select[size] {"),
+        LISTS.replace("select {", "select:last-child {"),
+        LISTS.replace("data-expected-client-width", "data-offset-x"),
+        LISTS.replacen("</select>", "Text</select>", 1),
+    ] {
+        assert!(
+            matches!(fixture(&edit, "", HARNESS).outcome, Outcome::Unsupported(_)),
+            "{edit}"
+        );
+    }
+}
+
 pub(crate) const BOX: &str = r#"<style>#t::before{content:'';display:block;width:83px;height:42px}</style>
     <div id="t" style="display:inline-block;contain:size;contain-intrinsic-size:37px 19px;
         padding:3px 5px;border:2px solid;box-sizing:border-box;min-height:32px"
@@ -13,6 +260,17 @@ fn size_containment_changes_the_content_contribution_before_box_limits() {
     let wider = BOX.replace("37px", "52px");
     assert!(matches!(fixture(&wider, CHECK, HARNESS).outcome,
         Outcome::Differs(d) if d.attribute == "data-expected-width" && d.got == "66"));
+}
+
+#[test]
+fn max_content_inline_blocks_keep_their_box_and_column_checks() {
+    for page in [BOX.to_owned(), COLUMNS.replace("div", "span")] {
+        let sized = page.replace(
+            "display:inline-block",
+            "display:inline-block;width:max-content;height:max-content",
+        );
+        admit(&sized, CHECK);
+    }
 }
 
 #[test]

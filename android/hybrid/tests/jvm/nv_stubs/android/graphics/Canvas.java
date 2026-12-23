@@ -1,6 +1,7 @@
 package android.graphics;
 
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 
 /** Recording Canvas stub for JVM compositing and layer-order verification. */
@@ -12,6 +13,7 @@ public class Canvas {
         public final int alpha;
         public final boolean isClear;
         public final boolean isStroke;
+        public float[] radii;
 
         public DrawOp(String op, float l, float t, float r, float b, int color, int alpha, boolean isClear, boolean isStroke) {
             this.op = op;
@@ -29,7 +31,8 @@ public class Canvas {
         public String toString() {
             return op + "(" + l + "," + t + "," + r + "," + b + ",color=0x" +
                 Integer.toHexString(color) + ",alpha=" + alpha +
-                (isClear ? ",CLEAR" : "") + (isStroke ? ",STROKE" : "") + ")";
+                (isClear ? ",CLEAR" : "") + (isStroke ? ",STROKE" : "") +
+                (radii != null ? ",radii=" + Arrays.toString(radii) : "") + ")";
         }
     }
 
@@ -121,9 +124,11 @@ public class Canvas {
 
     public void drawPath(Path path, Paint p) {
         RectF rr = path != null ? path.lastRoundRect : null;
-        ops.add(new DrawOp("drawPath", rr != null ? rr.left : 0, rr != null ? rr.top : 0,
+        DrawOp op = new DrawOp("drawPath", rr != null ? rr.left : 0, rr != null ? rr.top : 0,
             rr != null ? rr.right : 0, rr != null ? rr.bottom : 0,
             p != null ? p.getColor() : 0, 255,
-            isClearPaint(p), p != null && p.getStyle() == Paint.Style.STROKE));
+            isClearPaint(p), p != null && p.getStyle() == Paint.Style.STROKE);
+        op.radii = path != null ? path.lastRadii : null;
+        ops.add(op);
     }
 }

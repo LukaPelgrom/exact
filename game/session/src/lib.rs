@@ -154,6 +154,8 @@ macro_rules! call {
         let $s = &mut *$session;
         $s.call_driver()?;
         #[cfg(target_arch = "wasm32")]
+        // A return or ? in the body must still reach the assignment that clears poisoned.
+        #[allow(clippy::redundant_closure_call)]
         let done: Result<_, Refusal> = (|| $body)();
         #[cfg(not(target_arch = "wasm32"))]
         let done: Result<_, Refusal> = match catch_unwind(AssertUnwindSafe(|| $body)) {

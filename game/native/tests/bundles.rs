@@ -155,7 +155,7 @@ fn a_native_example_with_no_bundle_refuses_to_draw_and_never_stays_on_wgpu() {
             .unwrap();
         let logged = String::from_utf8_lossy(&out.stderr);
         let refused = [
-            "the game gave no shader bundle; fix: ",
+            "the game gave no shader bundle; fix: open game/tools/gpu-census/README.md",
             "the Metal executor",
             "the Vulkan executor",
         ];

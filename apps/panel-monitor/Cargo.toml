@@ -24,3 +24,6 @@ exact-plan = { path = "../../plan" }
 
 [build-dependencies]
 contract = { path = "../../contract/cli" }
+
+[dev-dependencies]
+contract = { path = "../../contract/cli" }

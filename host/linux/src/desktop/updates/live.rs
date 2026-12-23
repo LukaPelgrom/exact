@@ -59,18 +59,23 @@ pub(super) fn stage(
         .map_err(detail)
 }
 
+fn candidate_bytes(generation: &Generation, subject: &str) -> Result<Vec<u8>, String> {
+    let mut bytes = Vec::new();
+    generation
+        .open_asset(ASSET)
+        .map_err(detail)?
+        .take(BUNDLE_JSON_LIMIT as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(detail)?;
+    if bytes.len() > BUNDLE_JSON_LIMIT {
+        return Err(format!("{subject} exceeds the package limit."));
+    }
+    Ok(bytes)
+}
+
 impl Installation {
     fn candidate(&self, id: ReleaseId, generation: &Generation) -> Result<Content, String> {
-        let mut bytes = Vec::new();
-        generation
-            .open_asset(ASSET)
-            .map_err(detail)?
-            .take(BUNDLE_JSON_LIMIT as u64 + 1)
-            .read_to_end(&mut bytes)
-            .map_err(detail)?;
-        if bytes.len() > BUNDLE_JSON_LIMIT {
-            return Err("Live GTK update exceeds the package limit.".into());
-        }
+        let bytes = candidate_bytes(generation, "Live GTK update")?;
         self.mounted(&bytes, ActiveRelease::Staged(id))
     }
 }
@@ -157,31 +162,48 @@ impl Owner {
             host.settle()?;
             Ok(host)
         });
-        let host = match host {
-            Ok(v) => v,
-            Err(e) => {
-                session.mark_abnormal_exit(0).map_err(detail)?;
-                return Err(e);
-            }
-        };
-        Ok((
-            Self {
-                install,
-                session,
-                app,
-                facts,
-                retired: None,
-                offer: None,
-                check_pending: false,
-                first: None,
-                stable: false,
-            },
-            host,
-        ))
+        let host = health::started(host, &mut session)?;
+        Ok((Self::new(install, session, app, facts), host))
     }
 }
 
 impl<A, H> Owner<A, H> {
+    fn new(install: Installation, session: HostSession, app: A, facts: DeliveryFacts) -> Self {
+        Self {
+            install,
+            session,
+            app,
+            facts,
+            retired: None,
+            offer: None,
+            check_pending: false,
+            first: None,
+            stable: false,
+        }
+    }
+
+    fn previous(&mut self, at: Instant, kind: &str) -> Result<Option<Retired<A, H>>, String> {
+        let Some(retired) = self.retired.take() else {
+            return Ok(None);
+        };
+        let ms = self
+            .first
+            .map_or(0, |(_, start)| at.duration_since(start).as_millis() as u64);
+        if ms >= STABILITY_MS {
+            return Ok(None);
+        }
+        let selection = self
+            .session
+            .report_unhealthy("presentation", ms)
+            .map_err(detail)?;
+        if selection != retired.release {
+            return Err(format!(
+                "Reopen the {kind} to load the selected recovery release."
+            ));
+        }
+        Ok(Some(retired))
+    }
+
     fn painted(&mut self, receipt: u64, at: Instant) -> Result<(), String> {
         if let Some((id, _)) = &mut self.first {
             // A drawing reload changes the receipt but keeps its signed boot.
@@ -331,22 +353,9 @@ impl Handoff<Host> for Owner {
     }
 
     fn recover(&mut self, host: &mut Host, at: Instant) -> Result<bool, String> {
-        let Some(retired) = self.retired.take() else {
+        let Some(retired) = self.previous(at, "app")? else {
             return Ok(false);
         };
-        let ms = self
-            .first
-            .map_or(0, |(_, start)| at.duration_since(start).as_millis() as u64);
-        if ms >= STABILITY_MS {
-            return Ok(false);
-        }
-        let selection = self
-            .session
-            .report_unhealthy("presentation", ms)
-            .map_err(detail)?;
-        if selection != retired.release {
-            return Err("Reopen the app to load the selected recovery release.".into());
-        }
         self.facts = retired.facts;
         self.facts.staged = false;
         self.app = retired.app;
@@ -525,13 +534,7 @@ impl Installation {
                     Some(session) => session,
                     None => self.launch()?,
                 };
-                let mut content = match self.load(&session) {
-                    Ok(content) => content,
-                    Err(e) => {
-                        session.mark_abnormal_exit(0).map_err(detail)?;
-                        return Err(e);
-                    }
-                };
+                let mut content = health::started(self.load(&session), &mut session)?;
                 let routed = content.plan.router.is_some();
                 let catalogue = std::mem::take(&mut content.catalogue);
                 let images = content.app.images.clone();
@@ -565,20 +568,9 @@ impl Installation {
                 let ms = owner
                     .first
                     .map_or(0, |(_, at)| at.elapsed().as_millis() as u64);
-                let mark = if result.is_ok() {
-                    owner.session.mark_clean_exit()
-                } else if (owner.first.is_some() || owner.retired.is_some()) && ms < STABILITY_MS {
-                    owner
-                        .session
-                        .report_unhealthy("presentation", ms)
-                        .map(|_| ())
-                } else {
-                    owner.session.mark_abnormal_exit(ms)
-                };
-                match mark {
-                    Ok(()) | Err(Error::StaleBoot) => result,
-                    Err(e) => Err(detail(e)),
-                }
+                let presenting = owner.first.is_some() || owner.retired.is_some();
+                health::finish(&mut owner.session, result.is_ok(), ms, presenting)?;
+                result
             },
         )
     }

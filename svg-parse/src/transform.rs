@@ -248,7 +248,7 @@ fn number(text: &str) -> Option<f32> {
 }
 
 /// CSS Values 4 §5.4 makes unit identifiers ASCII case-insensitive.
-fn strip_unit<'a>(text: &'a str, unit: &str) -> Option<&'a str> {
+pub fn strip_unit<'a>(text: &'a str, unit: &str) -> Option<&'a str> {
     let (number, found) = text.split_at_checked(text.len().checked_sub(unit.len())?)?;
     found.eq_ignore_ascii_case(unit).then_some(number)
 }

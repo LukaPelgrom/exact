@@ -34,7 +34,7 @@ func buttonMenuElements(_ host: SessionView?, _ button: SceneButton?) -> [UIMenu
     let target = menuTarget(snapshot, id), let menu = snapshot.node(target)
   else { return [] }
   let opening = snapshot.header
-  return menuElements(host, snapshot, menu) { [weak host, weak button] live in
+  return menuElements(host, snapshot, menu, allowsGroup: false) { [weak host, weak button] live in
     guard let host, let button, button.isEnabled, host.views[id] === button,
       live.header.session == opening.session, live.header.generation == opening.generation
     else { return false }
@@ -42,16 +42,14 @@ func buttonMenuElements(_ host: SessionView?, _ button: SceneButton?) -> [UIMenu
   }
 }
 
-typealias MenuSelection =
-  @MainActor (SessionView, @escaping @MainActor (SessionView) -> Void) -> Void
-
 @MainActor
 private func menuItemLabels(_ snapshot: Snapshot, _ child: UInt32) -> (String, String?) {
   var texts: [String] = []
   for id in snapshot.children(child) {
-    guard let node = snapshot.node(id), node.kind == SceneKind.text.rawValue else { continue }
-    let role: ExactSceneAuthored? = snapshot.row(id, .authored)
-    if (role?.state ?? 0) & SceneState.displayNone != 0 { continue }
+    guard let node = snapshot.node(id), node.kind == SceneKind.text.rawValue,
+      ((snapshot.row(id, .authored) as ExactSceneAuthored?)?.state ?? 0) & SceneState.displayNone
+        == 0
+    else { continue }
     let value = snapshot.text(id)
     if !value.isEmpty { texts.append(value) }
   }
@@ -61,6 +59,9 @@ private func menuItemLabels(_ snapshot: Snapshot, _ child: UInt32) -> (String, S
   return (snapshot.name(child), nil)
 }
 
+typealias MenuSelection =
+  @MainActor (SessionView, @escaping @MainActor (SessionView) -> Void) -> Void
+
 @MainActor
 func menuElements(
   _ host: SessionView, _ snapshot: Snapshot, _ menu: ExactSceneNode,
@@ -69,24 +70,24 @@ func menuElements(
 ) -> [UIMenuElement] {
   var sections: [[UIMenuElement]] = [[]]
   for child in snapshot.children(menu.node) {
-    guard let row = snapshot.node(child),
-      let part: ExactSceneDialogPart = snapshot.row(child, .dialogpart),
-      part.owner == menu.node
-    else { continue }
     func menuState(_ scene: Snapshot) -> UInt32 {
       let role: ExactSceneAuthored? = scene.row(child, .authored)
       return (role?.state ?? 0) & (SceneState.displayNone | SceneState.checked)
     }
     let state = menuState(snapshot)
     if state & SceneState.displayNone != 0 { continue }
-    if part.part == 5 {
+    if snapshot.role(child) == .separator {
       if !sections[sections.count - 1].isEmpty { sections.append([]) }
       continue
     }
-    guard part.part == 4 else { continue }
+    guard let row = snapshot.node(child),
+      let part: ExactSceneDialogPart = snapshot.row(child, .dialogpart),
+      part.owner == menu.node, part.part == 4
+    else { continue }
     let enabled =
       row.flags & SceneFlag.disabled == 0 && (row.flags | menu.flags) & SceneFlag.authoredInert == 0
       && (pop != nil || snapshot.acceptsTarget(child, generation: row.generation))
+    let name = snapshot.name(child)
     let (title, subtitle) = menuItemLabels(snapshot, child)
     let image = menuSymbol(host, snapshot, child)
     @MainActor func current(_ live: Snapshot) -> Bool {
@@ -97,13 +98,13 @@ func menuElements(
         live.acceptsTarget(child, generation: row.generation),
         let node = live.node(child), node.flags & SceneFlag.disabled == 0
       else { return false }
-      return menuState(live) == state && menuItemLabels(live, child) == (title, subtitle)
+      return menuState(live) == state && live.name(child) == name
+        && menuItemLabels(live, child) == (title, subtitle)
     }
-    let element: UIMenuElement
     if let binding: ExactSceneInvocation = snapshot.row(child, .invocation) {
       guard allowsGroup, binding.command == 6, let inner = snapshot.node(binding.target)
       else { continue }
-      // A link nests its group. A bar or card can own sibling popovers in the same visit.
+      // A link nests its group. A bar can own sibling popovers in the same visit.
       let owner = snapshot.parent(menu.node)
       let groupOwner = snapshot.parent(inner.node)
       guard groupOwner == Int64(menu.node) || (owner >= 0 && groupOwner == owner)
@@ -114,31 +115,32 @@ func menuElements(
           valid(live) && current(live) && live.parent(menu.node) == owner
             && live.parent(inner.node) == groupOwner && menuTarget(live, child) == inner.node
         } : []
-      element = UIMenu(title: title, subtitle: subtitle, image: image, children: items)
-    } else {
-      var attributes: UIMenuElement.Attributes = enabled ? [] : .disabled
-      if part.style == 2 { attributes.insert(.destructive) }
-      let checked = state & SceneState.checked != 0
-      @MainActor func deliver(_ host: SessionView) {
-        guard let live = host.snapshot, valid(live), current(live),
-          live.row(child, .invocation) as ExactSceneInvocation? == nil,
-          let target = live.nativeTarget(child)
-        else { return }
-        host.nativeInput(target, .activate)
-      }
-      element = UIAction(
-        title: title, subtitle: subtitle, image: image, attributes: attributes,
-        state: checked ? .on : .off
-      ) {
-        [weak host] _ in
-        guard enabled, let host else { return }
-        if let pop { return pop(host, deliver) }
-        deliver(host)
-      }
+      sections[sections.count - 1].append(UIMenu(title: title, image: image, children: items))
+      continue
     }
-    sections[sections.count - 1].append(element)
+    var attributes: UIMenuElement.Attributes = enabled ? [] : .disabled
+    if part.style == 2 { attributes.insert(.destructive) }
+    let checked = state & SceneState.checked != 0
+    @MainActor func deliver(_ host: SessionView) {
+      guard let live = host.snapshot, valid(live), current(live),
+        live.row(child, .invocation) as ExactSceneInvocation? == nil,
+        let target = live.nativeTarget(child)
+      else { return }
+      host.nativeInput(target, .activate)
+    }
+    let action = UIAction(
+      title: title, subtitle: subtitle, image: image, attributes: attributes,
+      state: checked ? .on : .off
+    ) {
+      [weak host] _ in
+      guard enabled, let host else { return }
+      if let pop { return pop(host, deliver) }
+      deliver(host)
+    }
+    action.accessibilityLabel = name
+    sections[sections.count - 1].append(action)
   }
   let nonEmpty = sections.filter { !$0.isEmpty }
   if nonEmpty.count <= 1 { return nonEmpty.first ?? [] }
-  return nonEmpty.map { UIMenu(options: .displayInline, children: $0) }
+  return nonEmpty.map { UIMenu(title: "", options: .displayInline, children: $0) }
 }

@@ -197,6 +197,8 @@ pub unsafe extern "C" fn exact_ibex_carrier_pump_session(
 #[cfg(feature = "app-modules")]
 mod local_background {
     use super::AppleIbexCarrier;
+    use crate::app_modules;
+    use exact_engine_api::CallFailure;
     use exact_js_value::Shape;
     use std::collections::{BTreeMap, VecDeque};
     use std::ffi::c_void;
@@ -397,7 +399,7 @@ mod local_background {
                     completed_inline = true;
                     continue;
                 };
-                let (body, shape) = match crate::app_modules::wire(plan, row, &req.args) {
+                let (body, shape) = match app_modules::wire(plan, row, &req.args) {
                     Ok(wired) => wired,
                     Err(message) => {
                         let _ = job.complete(req.id, Err(message));
@@ -432,17 +434,11 @@ mod local_background {
                     let Some(shape) = pending.remove(&id) else {
                         continue;
                     };
-                    let decoded = if !ok {
-                        let msg = std::str::from_utf8(&body)
-                            .ok()
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
-                            .unwrap_or("native provider declined the request");
-                        Err(msg.into())
-                    } else {
-                        crate::app_modules::decode_value(&shape, &body).map_err(|(_, msg)| msg)
-                    };
-                    let _ = job.complete(id, decoded);
+                    let decoded = app_modules::provider_reply(ok, &body).and_then(|bytes| {
+                        app_modules::decode_value(&shape, bytes)
+                            .map_err(|(kind, message)| CallFailure::new(kind, message))
+                    });
+                    let _ = job.complete_reply(id, decoded);
                 }
             }
         }

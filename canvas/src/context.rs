@@ -130,6 +130,16 @@ impl Env {
     }
 }
 
+/// Round only on readback. Display P3 drawing needs the full precision.
+fn shown(text: &str) -> String {
+    let Some(exact_color::Parsed::Wide(mut w)) = exact_color::parse(text) else {
+        return text.to_string();
+    };
+    // Chrome omits alpha if it is opaque before decimal rounding.
+    w.alpha = f64::from(w.alpha as f32);
+    w.css_with(|v, out| crate::font::push_number(out, v))
+}
+
 /// `DOMMatrix`'s 2D members, detached: what `get_transform` returns.
 pub type DomMatrix = Matrix;
 
@@ -715,14 +725,11 @@ impl Context2d {
         Ok(())
     }
 
-    /// `setTransform(DOMMatrix2DInit)`: the matrix, already validated
-    /// finite by the caller's init dictionary (a non-finite entry throws
-    /// `TypeError`, as the dictionary conversion does).
+    /// `setTransform(DOMMatrix2DInit)` ignores a matrix with a non-finite entry.
     pub fn set_transform_with_dom_matrix_2d_init(&self, m: &DomMatrix) -> Result<(), DomException> {
-        if !m.operands().iter().all(|v| v.is_finite()) {
-            return throw("TypeError", "The matrix has non-finite entries.");
+        if m.operands().iter().all(|v| v.is_finite()) {
+            self.g().replace_transform(*m);
         }
-        self.g().replace_transform(*m);
         Ok(())
     }
 
@@ -902,17 +909,17 @@ impl Context2d {
         radius: f64,
     ) -> Result<(), DomException> {
         finite_ok!(x1, y1, x2, y2, radius);
-        let mut g = self.g();
-        if !g.paints() {
-            return Ok(());
-        }
-        g.ensure(x1, y1);
         if radius < 0.0 {
             return throw(
                 "IndexSizeError",
                 format!("The radius provided ({radius}) is negative."),
             );
         }
+        let mut g = self.g();
+        if !g.paints() {
+            return Ok(());
+        }
+        g.ensure(x1, y1);
         let last = g.subpath.map(|s| s.1).unwrap_or((0.0, 0.0));
         let inv = g.state.transform.invert().unwrap_or_default();
         let p0 = inv.apply(last.0, last.1);
@@ -953,7 +960,6 @@ impl Context2d {
         h: f64,
         radii: &[Radius],
     ) -> Result<(), DomException> {
-        finite_ok!(x, y, w, h);
         if radii.is_empty() || radii.len() > 4 {
             return throw(
                 "RangeError",
@@ -963,6 +969,7 @@ impl Context2d {
                 ),
             );
         }
+        finite_ok!(x, y, w, h);
         for r in radii {
             finite_ok!(r.x, r.y);
             if r.x < 0.0 || r.y < 0.0 {
@@ -1208,7 +1215,7 @@ impl Context2d {
     fn style(&self, fill: bool) -> Style {
         let g = self.g();
         match if fill { &g.state.fill } else { &g.state.stroke } {
-            Paint::Color(_, Some(text)) => Style::Color(text.to_string()),
+            Paint::Color(_, Some(text)) => Style::Color(shown(text)),
             Paint::Color(c, None) => Style::Color(c.serialize()),
             Paint::Gradient(id) => Style::Gradient(CanvasGradient {
                 id: *id,
@@ -1371,7 +1378,7 @@ impl Context2d {
     pub fn shadow_color(&self) -> String {
         let g = self.g();
         match &g.state.shadow_color {
-            (_, Some(text)) => text.to_string(),
+            (_, Some(text)) => shown(text),
             (c, None) => c.serialize(),
         }
     }

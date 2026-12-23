@@ -43,7 +43,10 @@ func sidebarSplit(
 }
 
 @MainActor
-func readAdjacentBar(_ owner: UIViewController, _ band: inout ExactNativeBand) {
+func readAdjacentBar(
+  _ owner: UIViewController, _ band: inout ExactNativeBand, guide: TabGuide?,
+  captured: (UIViewController) -> ExactSafeAreaInsets?
+) {
   guard #available(iOS 18.0, *), let view = owner.viewIfLoaded, let window = view.window else {
     return
   }
@@ -57,9 +60,13 @@ func readAdjacentBar(_ owner: UIViewController, _ band: inout ExactNativeBand) {
   let content: CGRect
   let rail: CGRect
   if root.traitCollection.userInterfaceIdiom == .pad, tabs.mode != .tabBar, !tabs.sidebar.isHidden {
+    func sides(_ page: UIViewController, _ view: UIView) -> UIEdgeInsets {
+      guard let edges = captured(page) else { return view.safeAreaInsets }
+      return UIEdgeInsets(top: 0, left: CGFloat(edges.left), bottom: 0, right: CGFloat(edges.right))
+    }
     let split = sidebarSplit(
       root.bounds, child: child.convert(child.bounds, to: root),
-      inherited: root.safeAreaInsets, safe: child.safeAreaInsets,
+      inherited: sides(tabs, root), safe: sides(selected, child),
       extra: selected.additionalSafeAreaInsets)
     content = split.remainder
     rail = split.slice.intersection(visibleRect(root, in: root))
@@ -70,7 +77,11 @@ func readAdjacentBar(_ owner: UIViewController, _ band: inout ExactNativeBand) {
     guard bar.window === window, FoldHost.verticalBarEdgeCode(of: bar) >= 2,
       bar.bounds.height > bar.bounds.width
     else { return }
-    content = tabs.contentLayoutGuide.layoutFrame
+    if let guide, guide.controller === tabs {
+      content = guide.frame
+    } else {
+      content = tabs.contentLayoutGuide.layoutFrame
+    }
     rail = visibleRect(bar, in: root)
   } else {
     return

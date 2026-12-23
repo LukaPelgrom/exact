@@ -427,7 +427,8 @@ fn seeded_backdrop_matches_two_opaque_mattes_for_text_and_translucent_layers() {
     );
     let marker = host.find("material").unwrap();
     let mut companion = host.companion().clone();
-    companion.nodes.entry(marker).or_default().image_source = Some("matte".into());
+    std::sync::Arc::make_mut(companion.nodes.entry(marker).or_default()).image_source =
+        Some("matte".into());
     for dark in [false, true] {
         let render = |backdrop, pictures: &HashMap<String, Picture>| {
             paint_native(

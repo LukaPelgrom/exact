@@ -3,6 +3,12 @@ import UIKit
 @main
 struct ArrangementChecks {
   @MainActor static func main() {
+    let prefix = "navigation-bar\0"
+    let options = ArrangementSettings.decode(
+      prefix + #"{"vertical-bar":"disabled","vertical-bar-compression":"prefers-tab-bar"}"#,
+      prefix: prefix)
+    precondition(options?.vertical == "disabled" && options?.compression == "prefers-tab-bar")
+    precondition(ArrangementSettings.decode("arranged-panes\0{}", prefix: prefix) == nil)
     guard #available(iOS 27.1, *) else {
       print("Requires iOS 27.1")
       return
@@ -61,7 +67,7 @@ struct ArrangementChecks {
     for (mode, adjusts) in [("disabled", false), ("enabled", true)] {
       let data = Data(
         #"{"bar-minimization":"on-scroll-down","safe-area-adjustment":"\#(mode)"}"#.utf8)
-      let options = try! JSONDecoder().decode(NavigationBarSettings.self, from: data)
+      let options = try! JSONDecoder().decode(ArrangementSettings.self, from: data)
       options.apply(to: item)
       let native = item.navigationBarMinimization
       precondition(native.minimizationBehavior == .onScrollDown)

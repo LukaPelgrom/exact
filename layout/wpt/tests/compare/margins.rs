@@ -37,7 +37,7 @@ pub(super) fn automatic(
     let block = |s: &BoxStyle| {
         matches!(s.display, Display::Block | Display::FlowRoot)
             && !s.leaf_sizing.is_replaced()
-            && !s.rendered_legend
+            && s.part != Some(BoxPart::RenderedLegend)
             && s.block.is_none()
     };
     if frame.parent != Some(parent)

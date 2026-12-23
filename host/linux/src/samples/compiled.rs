@@ -355,14 +355,9 @@ impl Pane for Quiz {
         self.root.clone()
     }
     fn present(&mut self, _revision: u64, data: &[u8]) -> bool {
-        let path = self.dir.join("quiz-ledger");
-        let mut host = WidgetHost::with_quarantine_path(3, path);
-        let Ok(quiz) = mounted(&mut host, 3, data) else {
+        let Some((host, quiz)) = panes::open_widget(&self.dir, "quiz-ledger", 3, data) else {
             return false;
         };
-        if !matches!(quiz.state, WidgetRenderState::Mounted { .. }) {
-            return false;
-        }
         Self::draw(&self.view, Rc::new(RefCell::new((host, quiz))), None);
         true
     }

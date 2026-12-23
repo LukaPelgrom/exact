@@ -545,6 +545,7 @@ fn autosave_refuses_stale_incremental_after_uncertain_recovery_and_corrupt_compa
     let mut t_old = AutosaveTracker::open("slot2", &store).unwrap();
     assert!(t_old.adopt_loaded_sim(&sim_old));
     sim_old.step(1);
+    #[cfg_attr(not(debug_assertions), allow(unused_variables))]
     let d_old = t_old.capture_delta(&sim_old);
 
     // Advance sim with Weather { wind: 2 } and induce CommitButError on root put so gen 2 lands on disk

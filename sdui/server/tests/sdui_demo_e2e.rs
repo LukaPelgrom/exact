@@ -515,8 +515,8 @@ fn sdui_demo_runs_all_three_routes_live_in_chromium_with_zero_csp_errors() {
                         s.write_all(b"\r\n")?;
                         s.flush()
                     };
-                    for frame in &sub.catchup_frames {
-                        if send_chunk(&mut stream, frame).is_err() {
+                    for frame in sub.catchup_frames {
+                        if send_chunk(&mut stream, &frame).is_err() {
                             return;
                         }
                     }

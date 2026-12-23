@@ -56,7 +56,7 @@ async function check(worker, development) {
   const [sample] = reports();
   const rate = { frames: 3, fps: 6 };
   assert.deepEqual(sample, development ? {
-    ...rate, intervals: [100, 200, 200], passes: { 0: 1, 1: 2 }, gpuMs: 3, gpuFrames: 1,
+    ...rate, progress: null, intervals: [100, 200, 200], passes: { 0: 1, 1: 2 }, gpuMs: 3, gpuFrames: 1,
   } : rate);
   await tick(1510, picture(7n), picture(8n));
   assert.equal(reports()[1].fps, 4, 'both pictures share the poll and the previous window endpoint');
@@ -109,7 +109,7 @@ test('subscribing to frame rates never enables development commands or timing co
   }
   const { main } = await bundleJs('./frames.mjs', { './frames.mjs': meter });
   assert.match(main.code, /Presentation/);
-  assert.doesNotMatch(main.code, /Map|PassTime|gpuMs|intervals|nanos|MARKS/);
+  assert.doesNotMatch(main.code, /Map|PassTime|gpuMs|intervals|nanos|MARKS|progress|spanMs|observe/);
 });
 
 test('the host forwards samples only to an active listener on a page that opts in', async () => {
@@ -144,5 +144,58 @@ test('the host forwards samples only to an active listener on a page that opts i
       assert.deepEqual(requests.filter(m => m.type === 'watchFrames').map(m => m.value), [true, false]);
     } else assert.equal(game.onFrame, undefined);
     await game.close();
+  }
+});
+
+async function progress(worker) {
+  let now = 0, next = 1n << 54n, batch = [], flags = 1;
+  const h = gameWorker(worker, {
+    refusalSource, nextTick: () => next,
+    env: { MARKS: true, performance: { now: () => now, mark() {} } },
+    wasm: (_, out) => ({ live() { const bytes = new Uint8Array(9); bytes[0] = flags; bytes[5] = 4; out(bytes); return 0; } }),
+  });
+  h.device.pending = () => batch.length > 0;
+  h.device.poll = () => batch.splice(0);
+  const turn = async (ms, ticks, bits, ...pictures) => {
+    now = ms;
+    next += BigInt(ticks);
+    flags = bits;
+    batch = pictures.map(picture);
+    h.frame(ms);
+    await turns();
+  };
+  const samples = () => h.messages.filter(m => m.type === 'frameStats').map(m => m.value.progress);
+  await h.start();
+  h.send('watchFrames', { value: true });
+  await turns();
+  await turn(0, 0, 0);
+  await turn(10, 0, 1, 1n);
+  await turn(60, 1, 0);
+  await turn(510, 3, 1, 2n, 3n);
+  assert.deepEqual(samples(), [{ spanMs: 510, ticks: 4 }]);
+  await turn(1010, 0, 1, 4n);
+  assert.deepEqual(samples()[1], { spanMs: 500, ticks: 0 });
+  await turn(1020, 1, 2);
+  h.send('input', { kind: { name: 'Pressed', 0: 'jump' } });
+  await turns();
+  await turn(2010, 0, 1, 5n);
+  assert.equal(samples()[2], null);
+  await turn(2510, 3, 1, 6n);
+  assert.deepEqual(samples()[3], { spanMs: 500, ticks: 3 });
+  await h.stop();
+}
+
+test('development measures live progress independently of pictures and admitted time', async () => {
+  const worker = meter + page(true)['./worker.mjs'];
+  await progress(worker);
+  for (const [from, to] of [
+    ['Number(end.tick - begin.tick)', 'count'],
+    ['Number(end.tick - begin.tick)', 'Number(end.tick) - Number(begin.tick)'],
+    ['turned.rest', 'false'],
+    ['meter?.observe(', '(turned.draw || turned.rest) && meter?.observe('],
+  ]) {
+    const seeded = worker.replace(from, to);
+    assert.notEqual(seeded, worker);
+    await assert.rejects(progress(seeded), assert.AssertionError);
   }
 });

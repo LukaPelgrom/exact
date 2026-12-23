@@ -1,6 +1,6 @@
 --- a/delivery/src/lib.rs
 +++ b/delivery/src/lib.rs
-@@ -554,8 +554,5 @@
+@@ -556,8 +556,5 @@
          Err(error) => return Err(error.into()),
          Ok(()) => return Err(Error::BlobLength),
      }

@@ -85,7 +85,9 @@ fn signature(text: &str) -> Result<(&str, Vec<FieldDecl>, &str), String> {
     let (name, rest) = text.split_once('(').ok_or("expected name(arguments)")?;
     let (args, end) = rest.split_once(')').ok_or("missing closing parenthesis")?;
     if !is_ident(name) {
-        return Err(format!("invalid name {name:?}"));
+        return Err(format!(
+            "invalid name {name:?}. Use an identifier starting with an ASCII letter, such as `readItem`"
+        ));
     }
     Ok((name, fields(args)?, end.trim()))
 }

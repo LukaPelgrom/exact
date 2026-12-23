@@ -56,11 +56,58 @@ final class KeyWindow: UIWindow {
     #else
       guard responder == nil else { return }
     #endif
-    guard isKeyWindow, screen.presentedViewController == nil, screen.sessions.count == 1,
-      let host = screen.sessions.first, host.window === self, let scene = host.snapshot,
-      let id = host.keyListener(responder == nil ? source as? UIView : nil, scene)
+    guard isKeyWindow, let host = screen.soleSession, let scene = host.snapshot,
+      let id = keyListener(responder == nil ? source as? UIView : nil, in: host, scene: scene)
     else { return }
     host.receiveKey(key, id, scene, composing: false)
+  }
+
+  private func keyListener(_ responder: UIView?, in host: SessionView, scene: Snapshot) -> UInt32? {
+    func eligible(_ id: UInt32) -> Bool {
+      guard let node = scene.node(id), node.kind != SceneKind.field.rawValue,
+        node.flags & (SceneFlag.fieldKey | SceneFlag.disabled) == SceneFlag.fieldKey
+      else { return false }
+      return !scene.inert(id)
+    }
+    var view = responder
+    var boundary: UInt32?
+    #if NAVIGATION
+      if let group = host.modals.order.last {
+        // A full-screen presentation can detach the session view from the window.
+        guard let nav = host.modals.navigation[group], host.presentedAlone(nav),
+          let page = host.settledTop(nav), let content = page.viewIfLoaded,
+          content.window === self, let id = UInt32(exactly: content.tag),
+          let entry = host.entryByNode[id], entry.modal_group == group,
+          host.controllers[entry.visit] === page
+        else { return nil }
+        boundary = id
+        if view?.isDescendant(of: content) != true { view = nil }
+      }
+      // Visit controllers own their content views outside the ordinary view table.
+      func pageView(_ id: UInt32) -> UIView? {
+        host.entryByNode[id].flatMap { host.controllers[$0.visit] }?.viewIfLoaded
+      }
+    #else
+      func pageView(_ id: UInt32) -> UIView? { nil }
+    #endif
+    guard
+      boundary != nil
+        || (rootViewController?.presentedViewController == nil && host.window === self)
+    else { return nil }
+    while let current = view, current !== host {
+      view = current.superview
+      guard current.window === self, let id = UInt32(exactly: current.tag),
+        host.views[id] === current || pageView(id) === current
+      else { continue }
+      for node in scene.keyPath(from: id) {
+        if node == boundary { break }
+        if eligible(node) { return node }
+      }
+      break
+    }
+    if let boundary { return eligible(boundary) ? boundary : nil }
+    guard !scene.hasModal else { return nil }
+    return host.mountedRoots.first(where: eligible)
   }
 }
 
@@ -71,25 +118,6 @@ extension Snapshot {
 }
 
 extension SessionView {
-  fileprivate func keyListener(_ responder: UIView?, _ scene: Snapshot) -> UInt32? {
-    func eligible(_ id: UInt32) -> Bool {
-      guard let node = scene.node(id), node.kind != SceneKind.field.rawValue,
-        node.flags & (SceneFlag.fieldKey | SceneFlag.disabled) == SceneFlag.fieldKey
-      else { return false }
-      return !scene.inert(id)
-    }
-    var view = responder
-    while let current = view, current !== self {
-      if let id = UInt32(exactly: current.tag), views[id] === current {
-        if let target = scene.keyPath(from: id).first(where: eligible) { return target }
-        break
-      }
-      view = current.superview
-    }
-    guard !scene.hasModal else { return nil }
-    return mountedRoots.first(where: eligible)
-  }
-
   fileprivate func receiveKey(_ key: UIKey, _ id: UInt32, _ scene: Snapshot, composing: Bool) {
     guard let target = scene.nativeTarget(id) else { return }
     let repeated = heldKeys[key.keyCode] == id

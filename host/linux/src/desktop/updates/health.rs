@@ -88,6 +88,35 @@ pub(super) fn after_stability(
     })
 }
 
+pub(super) fn started<T>(
+    result: Result<T, String>,
+    session: &mut HostSession,
+) -> Result<T, String> {
+    if result.is_err() {
+        session.mark_abnormal_exit(0).map_err(detail)?;
+    }
+    result
+}
+
+pub(super) fn finish(
+    session: &mut HostSession,
+    clean: bool,
+    ms: u64,
+    presenting: bool,
+) -> Result<(), String> {
+    let result = if clean {
+        session.mark_clean_exit()
+    } else if presenting && ms < STABILITY_MS {
+        session.report_unhealthy("presentation", ms).map(|_| ())
+    } else {
+        session.mark_abnormal_exit(ms)
+    };
+    match result {
+        Ok(()) | Err(Error::StaleBoot) => Ok(()),
+        Err(e) => Err(detail(e)),
+    }
+}
+
 pub(super) fn observe(
     session: &mut HostSession,
     events: mpsc::Receiver<Event>,
@@ -105,22 +134,8 @@ pub(super) fn observe(
             if retired {
                 return Ok(());
             }
-            let result = if clean {
-                session.mark_clean_exit()
-            } else if let Some(start) = pixel {
-                let ms = at.duration_since(start).as_millis() as u64;
-                if ms < STABILITY_MS {
-                    session.report_unhealthy("presentation", ms).map(|_| ())
-                } else {
-                    session.mark_abnormal_exit(ms)
-                }
-            } else {
-                session.mark_abnormal_exit(0)
-            };
-            return match result {
-                Ok(()) | Err(Error::StaleBoot) => Ok(()),
-                Err(e) => Err(detail(e)),
-            };
+            let ms = pixel.map_or(0, |start| at.duration_since(start).as_millis() as u64);
+            return finish(session, clean, ms, pixel.is_some());
         }
         if retired {
             continue;
@@ -217,13 +232,7 @@ impl Installation {
         let notify = self.online.then(|| events.clone());
         let owner = thread::spawn(move || {
             let mut session = self.launch()?;
-            let content = match load(&self, &session) {
-                Ok(content) => content,
-                Err(e) => {
-                    session.mark_abnormal_exit(0).map_err(detail)?;
-                    return Err(e);
-                }
-            };
+            let content = started(load(&self, &session), &mut session)?;
             let leased = session.boot_id().is_some();
             #[cfg(feature = "signed-network")]
             let leased = leased || self.online;

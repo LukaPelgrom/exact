@@ -93,17 +93,17 @@ pub(super) fn record_expressions(
 ) -> Result<()> {
     let path = product.bundle.with_file_name(EXPRESSION_RECORD);
     let Some(bodies) = bodies else {
-        if path.try_exists().map_err(|e| e.to_string())? {
-            fs::remove_file(path).map_err(|e| e.to_string())?;
+        if path.try_exists()? {
+            fs::remove_file(path)?;
         }
         return Ok(());
     };
-    let executable = fs::read(&product.executable).map_err(|e| e.to_string())?;
+    let executable = fs::read(&product.executable)?;
     let record = LinkedExpressions::new(&executable, bootstrap, bodies);
     let dir = path.parent().unwrap();
-    let temp = tempfile::NamedTempFile::new_in(dir).map_err(|e| e.to_string())?;
+    let temp = tempfile::NamedTempFile::new_in(dir)?;
     let mut writer = std::io::BufWriter::new(temp);
-    serde_json::to_writer(&mut writer, &record).map_err(|e| e.to_string())?;
+    serde_json::to_writer(&mut writer, &record)?;
     let temp = writer.into_inner().map_err(|e| e.to_string())?;
     temp.persist(path).map_err(|e| e.to_string())?;
     Ok(())
@@ -121,12 +121,9 @@ pub fn prepare(
     sources: &mut Vec<PathBuf>,
     packages: &native_views::local::Packages,
 ) -> Result<Option<Vec<u8>>> {
-    let Some(mut cfg) = read(app_dir)? else {
-        return Ok(None);
-    };
+    let_or_return!(Some(mut cfg) = read(app_dir)? => Ok(None));
     if let Some(bytes) = &packages.receipt {
-        let release: exact_module_schema::local::Release =
-            serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
+        let release: exact_module_schema::local::Release = serde_json::from_slice(bytes)?;
         cfg.linked_capabilities
             .extend(release.delivery_capabilities());
     }
@@ -140,23 +137,42 @@ pub fn prepare(
 
 fn read(app_dir: &Path) -> Result<Option<exact_delivery::DeliveryBootstrap>> {
     let path = app_dir.join("delivery.json");
-    if !path.is_file() {
-        return Ok(None);
-    }
+    return_if!(!path.is_file() => Ok(None));
     let file = path.display();
     let raw = fs::read(&path)
         .map_err(|e| format!("read {file}: {e}; supply a readable delivery.json"))?;
     let (cfg, _) = exact_delivery::DeliveryBootstrap::parse_and_validate(&raw)
         .map_err(|e| format!("invalid {file}: {e}; fix the signed root or delivery.json fields"))?;
     use exact_module_schema::local::Release;
-    if cfg
+    reject_if!(cfg
         .linked_capabilities
         .iter()
-        .any(|item| item.starts_with(Release::CAPABILITY_PREFIX))
-    {
-        return Err("delivery.json cannot grant native module capabilities; these come from the linked providers".into());
-    }
+        .any(|item| item.starts_with(Release::CAPABILITY_PREFIX)) =>
+        "delivery.json cannot grant native module capabilities; these come from the linked providers".into());
     Ok(Some(cfg))
+}
+
+/// Records the Mac host features a build linked in its bundled `delivery.json`, bound to the
+/// `plan.bin` it ships. The installed app and the signer refuse an update whose list names a
+/// feature the installed executable lacks (LLP 1172.014 E2).
+pub fn record_mac_host<'a>(
+    bootstrap: &[u8],
+    linked: impl IntoIterator<Item = &'a str>,
+    plan: &[u8],
+) -> Result<Vec<u8>> {
+    use exact_delivery::{DeliveryBootstrap, MAC_HOST, MAC_PLAN};
+    let mut cfg: DeliveryBootstrap = serde_json::from_slice(bootstrap)?;
+    let caps = &mut cfg.linked_capabilities;
+    if caps.iter().any(|cap| cap.starts_with("host.macos.")) {
+        return Err("delivery.json cannot declare host.macos capabilities; the Mac build records the features it links".into());
+    }
+    caps.insert(MAC_HOST.into());
+    caps.extend(linked.into_iter().map(|name| format!("{MAC_HOST}.{name}")));
+    caps.insert(format!("{MAC_PLAN}{:x}", Sha256::digest(plan)));
+    let bytes = serde_json::to_vec(&cfg).map_err(|e| format!("serialize delivery.json: {e}"))?;
+    DeliveryBootstrap::parse_and_validate(&bytes)
+        .map_err(|e| format!("generated delivery.json: {e}"))?;
+    Ok(bytes)
 }
 
 pub(crate) fn check_ios(
@@ -229,11 +245,11 @@ pub(super) fn stage_bundle_assets(
 ) -> Result<()> {
     let exls = exact_loader::exls::encode_for_plan(plan);
     write_bundle(bundle, canonical, origin, plan, ibc, exls.as_deref())?;
-    fs::write(bundle.join("hello.plan"), plan).map_err(|e| e.to_string())?;
+    fs::write(bundle.join("hello.plan"), plan)?;
     for (name, bytes) in [("launch.exls", exls.as_deref()), ("app.ibc", ibc)] {
         let path = bundle.join(name);
         if let Some(bytes) = bytes {
-            fs::write(&path, bytes).map_err(|e| e.to_string())?;
+            fs::write(&path, bytes)?;
         } else if let Err(error) = fs::remove_file(&path) {
             reject_if!(error.kind() != std::io::ErrorKind::NotFound =>
                 "could not remove stale {name} ({error})");
@@ -268,10 +284,8 @@ pub fn record(
     ibc: Option<&[u8]>,
     exls: Option<&[u8]>,
 ) -> Result<()> {
-    let Some(canonical) = canonical else {
-        return Ok(());
-    };
-    fs::write(bundle.join("delivery.json"), canonical).map_err(|e| e.to_string())?;
+    let_or_return!(Some(canonical) = canonical => Ok(()));
+    fs::write(bundle.join("delivery.json"), canonical)?;
     let blob = |bytes: &[u8]| exact_delivery::Blob {
         sha256: Sha256::digest(bytes).into(),
         bytes: bytes.len() as u64,
@@ -284,7 +298,7 @@ pub fn record(
     }
     let assets =
         serde_json::to_vec(&map).map_err(|e| format!("serialize delivery-assets.json: {e}"))?;
-    fs::write(bundle.join("delivery-assets.json"), assets).map_err(|e| e.to_string().into())
+    fs::write(bundle.join("delivery-assets.json"), assets).map_err(Into::into)
 }
 
 /// Appends the delivery link unit beside the archive the app already selected, so delivery
@@ -306,11 +320,8 @@ pub fn target_archive(plan: &CoreArchivePlan) -> Result<PathBuf> {
 pub(super) struct AccountArchive<'a> {
     pub catalogue: &'a str,
     pub paged: bool,
-    pub images: bool,
-    pub sources: bool,
-    pub files: bool,
-    pub clipboard: bool,
-    pub gestures: bool,
+    pub origin: &'a origin::Origin,
+    pub button_hints: bool,
 }
 
 /// Builds the opt-in link unit `exact-apple-<unit>` (`delivery`, `auth` or `account-origin`)
@@ -339,25 +350,24 @@ pub(super) fn build_archive(
     let directory = target_dir.to_str().ok_or("the archive path is not UTF-8")?;
     let mut args = rust_archive_in(target, directory, &package);
     let mut flags = Vec::new();
-    catalogue_flags(&mut flags, catalogue, account.is_some_and(|a| a.images));
-    if account.is_some_and(|a| a.clipboard) {
-        args.extend(strings(&[
-            "--features",
-            "exact-apple-session/clipboard-writer",
-        ]));
-    }
-    if account.is_some_and(|a| a.gestures) {
-        args.extend(strings(&["--features", "exact-apple-session/gestures"]));
-    }
-    if account.is_some_and(|a| a.files) {
-        args.extend(strings(&["--features", "account-files"]));
-    } else if account.is_some_and(|a| a.sources) {
-        args.extend(strings(&["--features", "app-sources"]));
+    if let Some(account) = account {
+        let app = account.origin;
+        catalogue_flags(&mut flags, catalogue, app.account_images);
+        flags.extend(cfgs([(account.button_hints, "exact_advisory")]));
+        let clipboard = app.account_clipboard;
+        for feature in selected([
+            (clipboard, "exact-apple-session/clipboard-writer"),
+            (app.account_gestures, "exact-apple-session/gestures"),
+            (app.account_files, "account-files"),
+            (app.account_sources && !app.account_files, "app-sources"),
+        ]) {
+            args.extend(strings(&["--features", feature]));
+        }
     }
     if development && !target.ends_with("-darwin") {
         flags.extend(["--cfg", IOS_DEVELOPMENT]);
     } else {
-        flags.extend_from_slice(macos_release_flags(target, development));
+        flags.extend_from_slice(release_size_flags(target, development));
     }
     push_rustflags(&mut args, &flags);
     args.push("--message-format=json".into());
@@ -365,10 +375,8 @@ pub(super) fn build_archive(
     if let Some(account) = account {
         origin_product::select_code(&mut cargo, account.paged);
     }
-    let output = catalogue::run_recipe_command(&root, cargo, "cargo", &args)
-        .map_err(|e| format!("{package} build failed for {target}: {e}"))?;
-    core_product::artifact_archive(&output, &library)
-        .ok_or_else(|| format!("Cargo did not report the {package} archive").into())
+    core_product::run_archive(cargo, &args, &library)
+        .map_err(|e| format!("{package} build failed for {target}: {e}").into())
 }
 
 #[cfg(test)]

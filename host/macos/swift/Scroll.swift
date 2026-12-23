@@ -165,10 +165,7 @@ final class SceneScrollView: NSScrollView, MacAccessibilityLeaf {
         setAppScrollActive(session, isLiveScrolling)
       }
       rowImages?.active = isLiveScrolling
-      if isLiveScrolling {
-        inspectorReader = MacInspectorReader()
-        stripReader.cancel()
-      } else {
+      if !isLiveScrolling {
         wheelLive = false
         pendingRest = nil
         settleTimer?.invalidate()
@@ -446,22 +443,24 @@ final class SceneScrollView: NSScrollView, MacAccessibilityLeaf {
 
   // Keep the document's toolbar credit independent of authored indicator margins.
   private var scrollPolicy: MacScrollPolicy?
-  private var policyPending = false
+  private enum PolicyChange { case none, tracks, content }
+  private var pendingPolicy = PolicyChange.none
   private var policyCredit: NSEdgeInsets?
   var documentCredit: NSEdgeInsets { policyCredit ?? scrollerInsets }
 
   func setScrollPolicy(_ next: MacScrollPolicy?, placing: Bool = false) {
-    guard next != scrollPolicy || (!placing && policyPending) else { return }
-    // Wait for primary padding so a smaller inset cannot clamp the old document.
-    policyPending =
-      placing && primary
-      && !NSEdgeInsetsEqual(
+    guard next != scrollPolicy || (!placing && pendingPolicy != .none) else { return }
+    // Wait for the matching padding. Only content changes rebase the reader.
+    let contentChanged =
+      pendingPolicy == .content || (scrollPolicy?.manual == true) != (next?.manual == true)
+      || !NSEdgeInsetsEqual(
         scrollPolicy?.content ?? NSEdgeInsets(), next?.content ?? NSEdgeInsets())
     scrollPolicy = next
-    if policyPending { return }
+    pendingPolicy = placing && primary ? (contentChanged ? .content : .tracks) : .none
+    if pendingPolicy != .none { return }
     geometryDepth += 1
     defer { geometryDepth -= 1 }
-    applyNavigationInsets(previous: documentPadding, replacingPolicy: true)
+    applyNavigationInsets(previous: documentPadding, replacingPolicy: contentChanged)
     refreshReportedRange()
   }
 
@@ -555,7 +554,8 @@ final class SceneScrollView: NSScrollView, MacAccessibilityLeaf {
       y: self.creditLimit.top != creditLimit.top || self.creditLimit.bottom != creditLimit.bottom
     )
     guard
-      policyPending || self.primary != primary || self.readsInset != readsInset || creditChanged.x
+      pendingPolicy != .none || self.primary != primary || self.readsInset != readsInset
+        || creditChanged.x
         || creditChanged.y
         || (beforeResize != nil && !automaticallyAdjustsContentInsets)
         || !NSEdgeInsetsEqual(documentPadding, padding)
@@ -566,8 +566,8 @@ final class SceneScrollView: NSScrollView, MacAccessibilityLeaf {
     self.readsInset = readsInset
     self.creditLimit = creditLimit
     documentPadding = padding
-    let replacing = policyPending
-    policyPending = false
+    let replacing = pendingPolicy == .content
+    pendingPolicy = .none
     applyNavigationInsets(
       previous: previous, replacingPolicy: replacing, creditChanged: creditChanged)
     refreshReportedRange()
@@ -596,7 +596,7 @@ final class SceneScrollView: NSScrollView, MacAccessibilityLeaf {
     geometryDepth += 1
     defer { geometryDepth -= 1 }
     let automatic = primary && automaticallyAdjustsContentInsets
-    let fixed = automatic && !policyPending && scrollPolicy?.automaticIndicators == false
+    let fixed = automatic && pendingPolicy == .none && scrollPolicy?.automaticIndicators == false
     let safe = fixed ? safeAreaInsets : nil
     if automatic, geometryDepth == 1, beforeResize == nil {
       inspectorReader.beforeInsetChange(self, to: safe)
@@ -645,7 +645,7 @@ final class SceneScrollView: NSScrollView, MacAccessibilityLeaf {
     previous: NSEdgeInsets?, replacingPolicy: Bool = false,
     creditChanged: (x: Bool, y: Bool) = (false, false)
   ) {
-    guard !policyPending else { return }
+    guard pendingPolicy == .none else { return }
     defer { sectionHeaders.position(self) }
     // Keep manual control while padding reads an inset, even at zero.
     let extra = scrollPolicy?.content ?? NSEdgeInsets()
@@ -766,6 +766,12 @@ final class SceneScrollView: NSScrollView, MacAccessibilityLeaf {
     wheelLive = notification == nil
     let event = NSApp.currentEvent
     knob = event?.type == .leftMouseDown ? KnobPosition(self, event: event) : nil
+  }
+
+  // A request selects the specified position even when AppKit already clamped to it.
+  func acceptScrollRequest(_ axes: UInt32) {
+    if axes & 1 != 0 { stripReader.cancel() }
+    if axes & 2 != 0 { inspectorReader = MacInspectorReader() }
   }
 
   // Key repeat and wheel steps have no matching live-scroll end notification.
@@ -1314,7 +1320,10 @@ extension SessionView {
     // Clip scaling can leave subpixel roundoff at the constrained edge.
     if abs(delta) > 1e-7 && !scroll.adjustingGeometry && scroll.movedGeneration == nil {
       scroll.movedGeneration = node.generation
-      if !axis.across && !scroll.isLiveScrolling {
+      // Relative commands can move the clip outside a live gesture.
+      if axis.across {
+        scroll.stripReader.cancel()
+      } else {
         scroll.inspectorReader.moved(scroll.contentView)
       }
     }
@@ -1396,17 +1405,22 @@ extension SessionView {
         snapshot.node(id)?.generation == report.target.generation
       else { return }
       var (offset, maximum, across) = (report.offset, report.maximum, report.across)
-      // After a revision, send changed ranges and finish reported gestures. Drop stale jumps.
       let revised = snapshot.header.revision != report.target.revision
       let rangeChanged = scroll.reportedRange.map { $0 != (across, maximum) } ?? false
       let owesPosition = rangeChanged || scroll.movementNoticed
-      guard !revised || report.interactive || owesPosition else { return }
       var target = ExactSceneTarget(
         revision: snapshot.header.revision, node: id, generation: report.target.generation)
       // Several resizes can share one revision without moving the clip.
       if revised || rangeChanged || !report.interactive {
         let axis = scroll.mainAxis()
         guard axis.valid else { return }
+        // A new scene can arrive before a relative scroll is reported. Keep a
+        // still-current movement, but never carry its completion across revisions.
+        if revised && !report.interactive && !owesPosition
+          && (axis.across != across || axis.offset != offset || offset == scroll.lastReportedOffset)
+        {
+          return
+        }
         (offset, maximum, across) = (axis.offset, axis.maximum, axis.across)
       }
       setAppScrollInteractive(session, report.interactive)
@@ -1419,7 +1433,7 @@ extension SessionView {
         scroll.lastReportedOffset = offset
         scroll.reportedRange = (across, maximum)
         reports.postedCount += 1
-      } else if macCoreOffMain && (!report.completed || owesPosition) {
+      } else if macCoreOffMain && (!report.completed || owesPosition || revised) {
         // A refused jump may still owe the worker its new range.
         var retry = report
         retry.completed = false

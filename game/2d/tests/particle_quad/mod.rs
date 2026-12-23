@@ -57,11 +57,11 @@ pub(super) fn frames(seed: u8) -> Vec<(Frame, Frame, [u32; 4])> {
 pub(super) fn compare(bytes: &[u8], bounds: [u32; 4]) -> Check {
     let [left, top, right, bottom] = bounds;
     ensure!(bytes.len() == 64 * 64 * 4, "quad readback length");
-    for (i, pixel) in bytes.chunks_exact(4).enumerate() {
+    for (i, pixel) in bytes.as_chunks::<4>().0.iter().enumerate() {
         let (x, y) = (i as u32 % 64, i as u32 / 64);
         let covered = left <= x && x < right && top <= y && y < bottom;
         ensure!(
-            (pixel == [255, 0, 0, 255]) == covered,
+            (*pixel == [255, 0, 0, 255]) == covered,
             "quad corners at ({x}, {y}): {pixel:?}, bounds={bounds:?}"
         );
     }

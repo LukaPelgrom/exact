@@ -28,19 +28,6 @@ pub(super) fn attach(
 ) -> Result<()> {
     player.SetIsVideoFrameServerEnabled(true)?;
     player.SetIsMuted(true)?;
-    let reject = finish.clone();
-    player.MediaOpened(&TypedEventHandler::<MediaPlayer, IInspectable>::new(
-        move |sender, _| {
-            if sender.as_ref().is_none_or(|player| {
-                dimensions(player)
-                    .and_then(|_| player.SetIsMuted(false))
-                    .is_err()
-            }) {
-                reject(AudioEvent::Error);
-            }
-            Ok(())
-        },
-    ))?;
     let reader = Mutex::new(None);
     player.VideoFrameAvailable(&TypedEventHandler::<MediaPlayer, IInspectable>::new(
         move |sender, _| {
@@ -86,7 +73,7 @@ pub(super) fn attach(
     Ok(())
 }
 
-fn dimensions(player: &MediaPlayer) -> Result<(u32, u32)> {
+pub(super) fn dimensions(player: &MediaPlayer) -> Result<(u32, u32)> {
     let session = player.PlaybackSession()?;
     let w = session.NaturalVideoWidth()?;
     let h = session.NaturalVideoHeight()?;

@@ -1,0 +1,51 @@
+use FirstRow, Port, positionSaid, Hierarchy, EdgeReading, entries, insets, reading, measuredHeight, measuredTop from "./safe-areas.contract"
+
+component Bars:
+  props:
+    routeKey: string
+  state expanded = false
+  state stacked = true
+  state glass = true
+  state wide = false
+  action resize:
+    expanded = !expanded
+  action stackBar:
+    stacked = !stacked
+  action effect:
+    glass = !glass
+  action rail:
+    wide = !wide
+  resource chain = exactNativeChain("bars-list") as shape Hierarchy
+  resource top = exactGeometry("bars-filters") as shape FirstRow
+  resource bottom = exactGeometry("bars-toolbar") as shape FirstRow
+  resource list = exactGeometry("bars-list") as shape Port
+  derive visible = match list.frame { case some(f) => match list.scroll { case some(s) => some(f.height - s.adjustedContentInset.top - s.adjustedContentInset.bottom), case none => none }, case none => none }
+  view:
+    column navigationKey=routeKey navigationScroll="bars-list" position="absolute" inset=0 testId="screen-bars":
+      header:
+        text "Bars" role="heading" aria-level=2
+      row flex=1 min-height=0 flex-direction=(wide ? "row-reverse" : "row") position="relative" -exact-safe-area-padding=(expanded ? "88px 0 0" : "52px 0 0"):
+        column width=(wide ? 36 : 12) background-color="-exact-system-teal" aria-hidden=true testId="bars-side"
+        column flex=1 min-width=0 -exact-safe-area-ignore="container top":
+          scroll flex=1 min-width=0 min-height=0 id="bars-list" testId="bars-list":
+            column padding=16 gap=14:
+              text "Scroll under the filters. Expand them or hide the lower bar to change the visible height." testId="bars-first"
+              EdgeReading(label="Controller insets", value=reading(insets(entries(chain).at(0))), name="bars-raw")
+              EdgeReading(label="Filter height", value=measuredHeight(top), name="bars-height")
+              EdgeReading(label="Visible list height", value=positionSaid(visible), name="bars-port")
+              EdgeReading(label="Toolbar top", value=measuredTop(bottom), name="bars-bottom")
+              for n in range(18) key=n:
+                text `Row ${n + 1}` padding=10 background-color="-exact-secondary-background" border-radius=10
+              text "End of list" testId="bars-last"
+        column id="bars-filters" testId="bars-filters" position="absolute" top=0 left=0 right=0 height="var(--exact-safe-area-inset-top)" justify-content="center" align-items="center" gap=8 hatch="scroll-edge-bar" data-edge=(glass ? "top" : "none") background-color=(glass ? "transparent" : "-exact-secondary-background"):
+          row gap=8:
+            button (expanded ? "Collapse" : "Expand") press=resize buttonStyle="bordered" testId="bars-expand"
+            button (glass ? "Opaque" : "Translucent") press=effect buttonStyle="bordered" testId="bars-toggle"
+          if expanded:
+            text "Filters above the list" font-weight=600 testId="bars-detail"
+      if stacked:
+        row align-self="center" padding=8 margin-top=8 background-color="-exact-tertiary-fill" border-radius=12 testId="bars-second":
+          text "8 points from the list"
+      row id="bars-toolbar" testId="bars-toolbar" padding=8 justify-content="space-between" background-color="-exact-secondary-fill":
+        button (stacked ? "Hide bar" : "Show bar") press=stackBar buttonStyle="bordered" testId="bars-stack"
+        button (wide ? "Leading rail" : "Trailing rail") press=rail buttonStyle="bordered" testId="bars-rail"

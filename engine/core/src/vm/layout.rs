@@ -78,7 +78,13 @@ impl<'a> LayoutProgram<'a> {
             }));
         Ok(())
     }
+    /// Encode mounted text constants and layout descriptors into a validated mini-plan.
     pub fn compile(self) -> Result<Vec<u8>, CoreFault> {
+        fn word(n: usize) -> Result<[u8; 4], CoreFault> {
+            Ok(u32::try_from(n)
+                .map_err(|_| CoreFault::OutOfBounds)?
+                .to_le_bytes())
+        }
         let descriptors = self
             .nodes
             .iter()
@@ -89,7 +95,37 @@ impl<'a> LayoutProgram<'a> {
                 style,
             })
             .collect::<Vec<_>>();
-        compile_text_layout(&self.texts, &self.refs, &descriptors)
+        let count = self.nodes.len();
+        let pool = self
+            .texts
+            .iter()
+            .try_fold(0usize, |n, text| n.checked_add(5)?.checked_add(text.len()))
+            .ok_or(CoreFault::OutOfBounds)?;
+        let code = count.checked_mul(10).ok_or(CoreFault::OutOfBounds)?;
+        let header = [word(1)?, word(pool)?, word(count)?, word(code)?];
+        let total = [20, pool, count, code]
+            .into_iter()
+            .try_fold(0usize, usize::checked_add)
+            .ok_or(CoreFault::OutOfBounds)?;
+        let mut bytes = Vec::new();
+        bytes.try_reserve_exact(total)?;
+        bytes.extend(b"X3MP");
+        for n in header {
+            bytes.extend(n);
+        }
+        for text in &self.texts {
+            bytes.push(1);
+            bytes.extend(word(text.len())?);
+            bytes.extend(text.as_bytes());
+        }
+        bytes.resize(bytes.len() + count, 1);
+        for (index, &constant) in self.refs.iter().enumerate() {
+            bytes.push(0);
+            bytes.extend(word(constant)?);
+            bytes.push(1);
+            bytes.extend(word(index)?);
+        }
+        compile_layout_plan(&bytes, &super::text_opcode_table(), &descriptors)
     }
 }
 
@@ -106,7 +142,7 @@ pub fn compile_layout_plan(
     nodes: &[LayoutDescriptor<'_>],
 ) -> Result<Vec<u8>, CoreFault> {
     let plan = PlanLoader::load(v1, table)?;
-    if v1[4..8] != 1u32.to_le_bytes() || nodes.len() != plan.nodes.len() {
+    if v1[4..8] != 1u32.to_le_bytes() || nodes.len() != plan.node_count {
         return Err(CoreFault::InvalidPlan);
     }
     let mut out = Vec::new();
@@ -116,6 +152,11 @@ pub fn compile_layout_plan(
     let extended = nodes.iter().any(|n| n.kind as u32 > 1);
     out.extend_from_slice(if extended { b"LAY2" } else { b"LAY1" });
     let codec = BinaryCodec::default();
+    let dimension = |value: i32| {
+        u32::try_from(value)
+            .map(FieldValue::U32)
+            .map_err(|_| CoreFault::InvalidPlan)
+    };
     for (i, node) in nodes.iter().enumerate() {
         if node
             .parent
@@ -133,18 +174,8 @@ pub fn compile_layout_plan(
                     FieldValue::Bool(node.kind == LayoutKind::Text)
                 },
                 FieldValue::U32(node.parent.unwrap_or(u32::MAX)),
-                FieldValue::U32(
-                    node.space
-                        .width
-                        .try_into()
-                        .map_err(|_| CoreFault::InvalidPlan)?,
-                ),
-                FieldValue::U32(
-                    node.space
-                        .height
-                        .try_into()
-                        .map_err(|_| CoreFault::InvalidPlan)?,
-                ),
+                dimension(node.space.width)?,
+                dimension(node.space.height)?,
                 FieldValue::Bytes(&style),
             ],
         )?;
@@ -167,11 +198,10 @@ fn record<'a>(
     desc: &'static TypeDesc,
 ) -> Result<BorrowedNode<'a>, CoreFault> {
     use FieldValue::*;
-    let (length, rest) = input
-        .split_at_checked(4)
+    let n = super::loader::word(input).map_err(|_| CoreFault::MalformedRecord)?;
+    let bytes = input
+        .split_off(..n as usize)
         .ok_or(CoreFault::MalformedRecord)?;
-    let n = u32::from_le_bytes(length.try_into().map_err(|_| CoreFault::MalformedRecord)?) as usize;
-    let (bytes, tail) = rest.split_at_checked(n).ok_or(CoreFault::MalformedRecord)?;
     let view = BinaryCodec::validate(desc, bytes)?;
     let mut f = view.fields();
     let (Some(tag), Some(U32(p)), Some(U32(w)), Some(U32(h)), Some(Bytes(style))) =
@@ -187,7 +217,6 @@ fn record<'a>(
         i32::try_from(w).map_err(|_| CoreFault::InvalidPlan)?,
         i32::try_from(h).map_err(|_| CoreFault::InvalidPlan)?,
     );
-    *input = tail;
     Ok(BorrowedNode {
         kind: match tag {
             Bool(text) => LayoutKind::wire(u32::from(text)),
@@ -231,49 +260,4 @@ pub(super) fn load(input: &[u8], count: usize) -> Result<Vec<NodeLayout>, CoreFa
         });
     }
     Ok(nodes)
-}
-
-/// Encode mounted text constants and layout descriptors into a validated mini-plan.
-pub fn compile_text_layout(
-    texts: &[&str],
-    constants: &[usize],
-    nodes: &[LayoutDescriptor<'_>],
-) -> Result<Vec<u8>, CoreFault> {
-    fn word(n: usize) -> Result<[u8; 4], CoreFault> {
-        Ok(u32::try_from(n)
-            .map_err(|_| CoreFault::OutOfBounds)?
-            .to_le_bytes())
-    }
-    if constants.len() != nodes.len() {
-        return Err(CoreFault::InvalidPlan);
-    }
-    let pool = texts
-        .iter()
-        .try_fold(0usize, |n, text| n.checked_add(5)?.checked_add(text.len()))
-        .ok_or(CoreFault::OutOfBounds)?;
-    let code = nodes.len().checked_mul(10).ok_or(CoreFault::OutOfBounds)?;
-    let header = [word(1)?, word(pool)?, word(nodes.len())?, word(code)?];
-    let total = [20, pool, nodes.len(), code]
-        .into_iter()
-        .try_fold(0usize, usize::checked_add)
-        .ok_or(CoreFault::OutOfBounds)?;
-    let mut bytes = Vec::new();
-    bytes.try_reserve_exact(total)?;
-    bytes.extend(b"X3MP");
-    for n in header {
-        bytes.extend(n);
-    }
-    for text in texts {
-        bytes.push(1);
-        bytes.extend(word(text.len())?);
-        bytes.extend(text.as_bytes());
-    }
-    bytes.resize(bytes.len() + nodes.len(), 1);
-    for (index, &constant) in constants.iter().enumerate() {
-        bytes.push(0);
-        bytes.extend(word(constant)?);
-        bytes.push(1);
-        bytes.extend(word(index)?);
-    }
-    compile_layout_plan(&bytes, &super::text_opcode_table(), nodes)
 }

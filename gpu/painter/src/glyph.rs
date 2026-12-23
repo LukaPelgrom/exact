@@ -2,7 +2,7 @@
 //! shelf-packing glyph cache (alpha R8 + color RGBA8) with in-flight eviction safety.
 #![forbid(unsafe_code)]
 
-use crate::{Color, SparseStripMask};
+use crate::{Color, Ink, SparseStripMask};
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 
@@ -292,8 +292,6 @@ pub struct CachedGlyph {
     pub atlas_y: u16,
     pub width: u16,
     pub height: u16,
-    pub bearing_x: i16,
-    pub bearing_y: i16,
     shelf: usize,
 }
 
@@ -326,15 +324,14 @@ pub(crate) enum CacheOutcome {
         /// Bytes queued for texture upload (`0` when the glyph was already resident).
         upload_bytes: u32,
     },
-    /// Atlas shelves are all referenced by currently in-flight submissions; caller
-    /// must finish the current submission / wait for a slot before retrying.
+    /// Staging is full or all suitable shelves are pinned. Retry in a later submission.
     Busy,
     /// Glyph exceeds the atlas dimension even with gutter.
     TooLarge,
 }
 
 /// Padded staging bytes a texture upload of `bitmap` requires (256-byte row alignment).
-pub(crate) fn glyph_upload_staging_bytes(bitmap: &GlyphBitmap) -> u32 {
+fn glyph_upload_staging_bytes(bitmap: &GlyphBitmap) -> u32 {
     let bpp = match bitmap.format {
         GlyphFormat::Alpha8 => 1u32,
         GlyphFormat::Rgba8 => 4u32,
@@ -407,16 +404,6 @@ impl ShelfAtlas {
         s.last_use = self.use_clock;
     }
 
-    fn contains(&self, key: GlyphKey) -> bool {
-        self.entries.contains_key(&key)
-    }
-
-    fn get(&mut self, key: GlyphKey, submission: u64) -> Option<CachedGlyph> {
-        let entry = *self.entries.get(&key)?;
-        self.touch(entry.shelf, submission);
-        Some(entry)
-    }
-
     fn insert(
         &mut self,
         key: GlyphKey,
@@ -424,12 +411,18 @@ impl ShelfAtlas {
         submission: u64,
         in_flight: &[u64],
         uploads: &mut Vec<GlyphUpload>,
+        upload_budget: u32,
     ) -> CacheOutcome {
-        if let Some(cached) = self.get(key, submission) {
+        if let Some(&cached) = self.entries.get(&key) {
+            self.touch(cached.shelf, submission);
             return CacheOutcome::Hit {
                 cached,
                 upload_bytes: 0,
             };
+        }
+        let upload_bytes = glyph_upload_staging_bytes(bitmap);
+        if upload_bytes > upload_budget {
+            return CacheOutcome::Busy;
         }
         let max_glyph = self.dim.saturating_sub(2 * GUTTER);
         if bitmap.width == 0 || bitmap.height == 0 {
@@ -553,14 +546,12 @@ impl ShelfAtlas {
             atlas_y: y as u16,
             width: bitmap.width as u16,
             height: bitmap.height as u16,
-            bearing_x: bitmap.bearing_x,
-            bearing_y: bitmap.bearing_y,
             shelf: shelf_idx,
         };
         self.entries.insert(key, cached);
         CacheOutcome::Hit {
             cached,
-            upload_bytes: glyph_upload_staging_bytes(bitmap),
+            upload_bytes,
         }
     }
 }
@@ -602,25 +593,8 @@ impl GlyphAtlasCache {
         self.color.rebind_submission(old, new);
     }
 
-    pub fn cached_count(&self) -> usize {
-        self.alpha.entries.len() + self.color.entries.len()
-    }
-
     pub fn take_uploads(&mut self) -> Vec<GlyphUpload> {
         std::mem::take(&mut self.pending_uploads)
-    }
-
-    /// Staging bytes that placing `key`/`bitmap` would queue (`0` when already resident).
-    pub(crate) fn planned_upload_bytes(&self, key: GlyphKey, bitmap: &GlyphBitmap) -> u32 {
-        let atlas = match bitmap.format {
-            GlyphFormat::Alpha8 => &self.alpha,
-            GlyphFormat::Rgba8 => &self.color,
-        };
-        if atlas.contains(key) {
-            0
-        } else {
-            glyph_upload_staging_bytes(bitmap)
-        }
     }
 
     /// Look up or pack a glyph for `submission`, never evicting shelves referenced by `in_flight`.
@@ -630,6 +604,7 @@ impl GlyphAtlasCache {
         bitmap: &GlyphBitmap,
         submission: u64,
         in_flight: &[u64],
+        upload_budget: u32,
     ) -> CacheOutcome {
         let atlas = match bitmap.format {
             GlyphFormat::Alpha8 => &mut self.alpha,
@@ -641,57 +616,13 @@ impl GlyphAtlasCache {
             submission,
             in_flight,
             &mut self.pending_uploads,
+            upload_budget,
         )
     }
-
-    /// Public helper to pack a glyph directly via a `GlyphRasterizer` for tests or hosts.
-    pub fn insert_with(
-        &mut self,
-        key: GlyphKey,
-        rasterizer: &mut dyn GlyphRasterizer,
-        submission: u64,
-        in_flight: &[u64],
-    ) -> Option<CachedGlyph> {
-        if let Some(hit) = self.alpha.get(key, submission) {
-            return Some(hit);
-        }
-        if let Some(hit) = self.color.get(key, submission) {
-            return Some(hit);
-        }
-        let bmp = rasterizer.rasterize(key.face_index, key.gid, key.size_bits)?;
-        match self.place(key, &bmp, submission, in_flight) {
-            CacheOutcome::Hit { cached, .. } => Some(cached),
-            CacheOutcome::Busy | CacheOutcome::TooLarge => None,
-        }
-    }
-}
-
-/// Unpack a run's `color_rgba` (packed `0xRRGGBBAA`, falling back to `default_color` when 0)
-/// into premultiplied linear-channel `[r, g, b, a]` floats in `0..=1`.
-pub(crate) fn run_premul_color(color_rgba: u32, default_color: Color) -> [f32; 4] {
-    let c = if color_rgba == 0 {
-        default_color
-    } else {
-        Color {
-            r: ((color_rgba >> 24) & 0xff) as u8,
-            g: ((color_rgba >> 16) & 0xff) as u8,
-            b: ((color_rgba >> 8) & 0xff) as u8,
-            a: (color_rgba & 0xff) as u8,
-        }
-    };
-    let a = f32::from(c.a) / 255.0;
-    [
-        f32::from(c.r) / 255.0 * a,
-        f32::from(c.g) / 255.0 * a,
-        f32::from(c.b) / 255.0 * a,
-        a,
-    ]
 }
 
 /// Compute horizontal span `[x0, x1]` for a run's decoration line.
 pub(crate) fn decoration_span(line: &ExglLine, run: &ExglRun, origin_x: f32) -> Option<(f32, f32)> {
-    let first = run.glyphs.first()?;
-    let last = run.glyphs.last()?;
     let mut x0 = f32::INFINITY;
     let mut x1 = f32::NEG_INFINITY;
     for g in &run.glyphs {
@@ -704,7 +635,6 @@ pub(crate) fn decoration_span(line: &ExglLine, run: &ExglRun, origin_x: f32) -> 
         x0 = x0.min(gx);
         x1 = x1.max(gx + adv);
     }
-    let _ = (first, last);
     if !x0.is_finite() || !x1.is_finite() || x1 <= x0 {
         return None;
     }
@@ -733,7 +663,14 @@ pub(crate) fn prepare_doc(
     for line in &doc.lines {
         let base_y = origin[1] + line.origin_y + line.baseline;
         for run in &line.runs {
-            let color = run_premul_color(run.color_rgba, default_color);
+            let color = if run.color_rgba == 0 {
+                default_color
+            } else {
+                let [r, g, b, a] = run.color_rgba.to_be_bytes();
+                Color { r, g, b, a }
+            }
+            .premultiplied(1.);
+
             if color[3] <= 0.0 {
                 continue;
             }
@@ -770,26 +707,20 @@ pub(crate) fn prepare_doc(
             if run.decorations != 0
                 && let Some((x0, x1)) = decoration_span(line, run, origin[0])
             {
-                let thick = (font_px / 14.0).clamp(1.0, 4.0).round();
-                if run.decorations & EXGL_DECO_UNDERLINE != 0 {
-                    let uy = (base_y + (font_px * 0.12).max(1.0)).round();
+                let mut decorate = |y: f32| {
                     decos.push(DecoRect {
                         x: x0.floor(),
-                        y: uy,
+                        y: y.round(),
                         w: (x1 - x0).ceil(),
-                        h: thick,
+                        h: (font_px / 14.0).clamp(1.0, 4.0).round(),
                         color,
                     });
+                };
+                if run.decorations & EXGL_DECO_UNDERLINE != 0 {
+                    decorate(base_y + (font_px * 0.12).max(1.0));
                 }
                 if run.decorations & EXGL_DECO_LINE_THROUGH != 0 {
-                    let sy = (base_y - font_px * 0.30).round();
-                    decos.push(DecoRect {
-                        x: x0.floor(),
-                        y: sy,
-                        w: (x1 - x0).ceil(),
-                        h: thick,
-                        color,
-                    });
+                    decorate(base_y - font_px * 0.30);
                 }
             }
         }
@@ -797,26 +728,14 @@ pub(crate) fn prepare_doc(
     (prepared, decos)
 }
 
-/// Composite a positioned glyph against a nonrectangular clip mask by
-/// modulating its pixels with the clip coverage, emitting either:
-/// - a sparse span mask (`Alpha8` glyph) drawn through the ordinary coverage pipeline, or
-/// - a per-pixel premultiplied shade (`Rgba8` color glyph) drawn through the shaded path.
-pub(crate) enum ClippedGlyph {
-    Alpha {
-        mask: SparseStripMask,
-        color: [f32; 4],
-    },
-    Color {
-        mask: SparseStripMask,
-        shade: Arc<ClippedColorGlyph>,
-    },
+fn rgba_at(pixels: &[u8], base: usize) -> [u8; 4] {
+    std::array::from_fn(|i| pixels.get(base + i).copied().unwrap_or(0))
 }
 
 #[derive(Debug)]
-pub(crate) struct ClippedColorGlyph {
+struct ClippedColorGlyph {
     origin_x: i64,
     origin_y: i64,
-    width: u32,
     alpha: f32,
     bitmap: Arc<GlyphBitmap>,
 }
@@ -825,30 +744,19 @@ impl crate::Shade for ClippedColorGlyph {
     fn sample(&self, x: u32, y: u32) -> [f32; 4] {
         let lx = (i64::from(x) - self.origin_x) as u32;
         let ly = (i64::from(y) - self.origin_y) as u32;
-        let i = ((ly * self.width + lx) * 4) as usize;
-        let p = [
-            self.bitmap.pixels.get(i).copied().unwrap_or(0),
-            self.bitmap.pixels.get(i + 1).copied().unwrap_or(0),
-            self.bitmap.pixels.get(i + 2).copied().unwrap_or(0),
-            self.bitmap.pixels.get(i + 3).copied().unwrap_or(0),
-        ];
-        [
-            f32::from(p[0]) / 255.0 * self.alpha,
-            f32::from(p[1]) / 255.0 * self.alpha,
-            f32::from(p[2]) / 255.0 * self.alpha,
-            f32::from(p[3]) / 255.0 * self.alpha,
-        ]
+        let i = ((ly * self.bitmap.width + lx) * 4) as usize;
+        rgba_at(&self.bitmap.pixels, i).map(|v| f32::from(v) / 255.0 * self.alpha)
     }
 }
 
-/// Convert one `PreparedGlyph` under a `ClipState::Mask` into clipped span batches so
-/// nonrectangular and anti-aliased clip edges modulate glyph coverage pixel-for-pixel.
+/// Alpha glyphs modulate clip coverage. Color glyphs keep the clip's
+/// coverage and supply their premultiplied color through the shader input.
 pub(crate) fn clip_glyph_to_mask(
     g: &PreparedGlyph,
     clip: &SparseStripMask,
     canvas_w: u32,
     canvas_h: u32,
-) -> Option<ClippedGlyph> {
+) -> Option<(SparseStripMask, Ink)> {
     let gx0 = g.screen_x.floor() as i64;
     let gy0 = g.screen_y.floor() as i64;
     let gx1 = gx0 + i64::from(g.bitmap.width);
@@ -865,80 +773,49 @@ pub(crate) fn clip_glyph_to_mask(
     // Jump directly to the first clip span that can intersect `[y0, y1)`.
     let start = clip.spans.partition_point(|s| s.y < y0);
     let mut out = SparseStripMask::default();
-    match g.bitmap.format {
-        GlyphFormat::Alpha8 => {
-            for c in &clip.spans[start..] {
-                if c.y >= y1 {
-                    break;
-                }
-                let a = c.x.max(x0);
-                let b = c.end().min(x1);
-                if a >= b {
-                    continue;
-                }
-                let ly = (i64::from(c.y) - gy0) as usize;
-                let row = ly * bw;
-                for x in a..b {
-                    let lx = (i64::from(x) - gx0) as usize;
-                    let ga = pixels.get(row + lx).copied().unwrap_or(0);
-                    if ga == 0 {
-                        continue;
-                    }
-                    let ca = c.at(x);
-                    let cov = ((u32::from(ga) * u32::from(ca) + 127) / 255) as u8;
-                    out.run(x, c.y, 1, cov);
-                }
-            }
-            if out.spans.is_empty() {
-                None
-            } else {
-                Some(ClippedGlyph::Alpha {
-                    mask: out,
-                    color: g.color,
-                })
-            }
+    for c in &clip.spans[start..] {
+        if c.y >= y1 {
+            break;
         }
-        GlyphFormat::Rgba8 => {
-            for c in &clip.spans[start..] {
-                if c.y >= y1 {
-                    break;
-                }
-                let a = c.x.max(x0);
-                let b = c.end().min(x1);
-                if a >= b {
-                    continue;
-                }
-                let ly = (i64::from(c.y) - gy0) as usize;
-                let row = ly * bw * 4;
+        let a = c.x.max(x0);
+        let b = c.end().min(x1);
+        if a >= b {
+            continue;
+        }
+        let row = (i64::from(c.y) - gy0) as usize * bw;
+        let index = |x| row + (i64::from(x) - gx0) as usize;
+        match g.bitmap.format {
+            GlyphFormat::Alpha8 => {
                 for x in a..b {
-                    let lx = (i64::from(x) - gx0) as usize;
-                    let base = row + lx * 4;
-                    let px = [
-                        pixels.get(base).copied().unwrap_or(0),
-                        pixels.get(base + 1).copied().unwrap_or(0),
-                        pixels.get(base + 2).copied().unwrap_or(0),
-                        pixels.get(base + 3).copied().unwrap_or(0),
-                    ];
-                    if px == [0, 0, 0, 0] {
-                        continue;
+                    let ga = pixels.get(index(x)).copied().unwrap_or(0);
+                    if ga != 0 {
+                        let cov = (u32::from(ga) * u32::from(c.at(x)) + 127) / 255;
+                        out.run(x, c.y, 1, cov as u8);
                     }
-                    out.run(x, c.y, 1, c.at(x));
                 }
             }
-            if out.spans.is_empty() {
-                None
-            } else {
-                let shade = Arc::new(ClippedColorGlyph {
-                    origin_x: gx0,
-                    origin_y: gy0,
-                    width: g.bitmap.width,
-                    alpha: g.color[3],
-                    bitmap: g.bitmap.clone(),
-                });
-                Some(ClippedGlyph::Color { mask: out, shade })
+            GlyphFormat::Rgba8 => {
+                for x in a..b {
+                    if rgba_at(pixels, index(x) * 4) != [0; 4] {
+                        out.run(x, c.y, 1, c.at(x));
+                    }
+                }
             }
         }
     }
+    if out.spans.is_empty() {
+        return None;
+    }
+    let ink = match g.bitmap.format {
+        GlyphFormat::Alpha8 => Ink::Solid(g.color),
+        GlyphFormat::Rgba8 => Ink::Shaded(Arc::new(ClippedColorGlyph {
+            origin_x: gx0,
+            origin_y: gy0,
+            alpha: g.color[3],
+            bitmap: g.bitmap.clone(),
+        })),
+    };
+    Some((out, ink))
 }
 
 #[cfg(test)]
@@ -1025,28 +902,34 @@ mod tests {
             gid: 3,
             size_bits: 16.0f32.to_bits(),
         };
+        let padded = 29 * 256;
+        assert_eq!(
+            cache.place(k1, &bmp, 1, &[], padded - 1),
+            CacheOutcome::Busy
+        );
+        assert!(cache.take_uploads().is_empty());
         assert!(matches!(
-            cache.place(k1, &bmp, 1, &[]),
-            CacheOutcome::Hit { upload_bytes, .. } if upload_bytes > 0
+            cache.place(k1, &bmp, 1, &[], padded),
+            CacheOutcome::Hit { upload_bytes, .. } if upload_bytes == padded
         ));
         assert!(matches!(
-            cache.place(k2, &bmp, 1, &[]),
-            CacheOutcome::Hit { upload_bytes, .. } if upload_bytes > 0
+            cache.place(k2, &bmp, 1, &[], padded),
+            CacheOutcome::Hit { upload_bytes, .. } if upload_bytes == padded
         ));
         // Warm hit produces zero upload bytes.
         assert!(matches!(
-            cache.place(k1, &bmp, 1, &[]),
+            cache.place(k1, &bmp, 1, &[], 0),
             CacheOutcome::Hit {
                 upload_bytes: 0,
                 ..
             }
         ));
         // While submission 1 is in flight, placing k3 for submission 2 must report Busy.
-        assert_eq!(cache.place(k3, &bmp, 2, &[1]), CacheOutcome::Busy);
+        assert_eq!(cache.place(k3, &bmp, 2, &[1], padded), CacheOutcome::Busy);
         // Once submission 1 retires, eviction succeeds cleanly.
         assert!(matches!(
-            cache.place(k3, &bmp, 2, &[]),
-            CacheOutcome::Hit { upload_bytes, .. } if upload_bytes > 0
+            cache.place(k3, &bmp, 2, &[], padded),
+            CacheOutcome::Hit { upload_bytes, .. } if upload_bytes == padded
         ));
     }
 

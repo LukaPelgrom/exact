@@ -25,6 +25,25 @@ pub struct OwnerSample {
     pub cover: u32,
 }
 
+/// Physical controller minimums and the opening gap of a headerless grouped list, in points.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct ControllerMargins {
+    pub left: f32,
+    pub right: f32,
+    pub first_section_top: f32,
+}
+
+impl From<[f32; 2]> for ControllerMargins {
+    fn from([left, right]: [f32; 2]) -> Self {
+        Self {
+            left,
+            right,
+            first_section_top: 0.,
+        }
+    }
+}
+
 /// One observation of a mounted scroll port, in native points.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -64,25 +83,13 @@ pub struct NavigationClearance {
 
 /// Session-owned document layout environment in CSS points (`LLP 1245.000` S1).
 #[repr(C)]
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct LayoutEnv {
     pub safe_area: [f32; 4],
     pub viewport: [f32; 2],
     pub regions: LayoutRegions,
     pub fold: ViewportFold,
     pub keyboard_height: f32,
-}
-
-impl Default for LayoutEnv {
-    fn default() -> Self {
-        Self {
-            safe_area: [0.0; 4],
-            viewport: [0.0; 2],
-            regions: LayoutRegions::none(),
-            fold: ViewportFold::continuous(),
-            keyboard_height: 0.0,
-        }
-    }
 }
 
 /// Complete atomic host viewport sample (`LLP 1245.000` S1).

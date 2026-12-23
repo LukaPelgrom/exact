@@ -18,9 +18,9 @@ pub mod vocab;
 pub use cells::{
     AssignOp, BinaryOp, CalcDef, CellDef, FormulaExpr, InterpPart, MathFn, ScalarKind, ScalarValue,
     SeriesDef, SeriesPoint, StaticTable, UnaryOp, WidgetCellGraph, WidgetGraphMutableState,
-    MAX_ASSIGNMENTS_PER_EVENT, MAX_CALCS, MAX_CELLS, MAX_COUNT_NODES, MAX_EVAL_OPS_PER_TURN,
-    MAX_EXPR_DEPTH, MAX_INTERP_BYTES, MAX_SERIES, MAX_SERIES_POINTS_PER, MAX_SERIES_POINTS_TOTAL,
-    MAX_STRING_BYTES, MAX_TABLES, MAX_TABLE_ROWS_TOTAL,
+    WidgetGraphUndo, MAX_ASSIGNMENTS_PER_EVENT, MAX_CALCS, MAX_CELLS, MAX_COUNT_NODES,
+    MAX_EVAL_OPS_PER_TURN, MAX_EXPR_DEPTH, MAX_INTERP_BYTES, MAX_SERIES, MAX_SERIES_POINTS_PER,
+    MAX_SERIES_POINTS_TOTAL, MAX_STRING_BYTES, MAX_TABLES, MAX_TABLE_ROWS_TOTAL,
 };
 pub use codec::{
     compute_skeleton_id, decode_x3rs, decode_x3wd, encode_frame, try_encode_frame, Frame,

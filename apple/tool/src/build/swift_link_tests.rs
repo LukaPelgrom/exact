@@ -1,24 +1,24 @@
 use super::super::swift_hooks::SwiftHooks;
+use super::native_views::{calls, local};
 use super::{entitle_simulator, select_opt_in_hosts};
 use exact_apple_stamp::{plist::Entitlements, SdkTarget};
 use std::fs;
 use std::path::Path;
 
-fn requirements(packages: &super::native_views::local::Packages, account: bool) -> Entitlements {
-    Entitlements::new(
+fn requirements(packages: &local::Packages, account: bool) -> Entitlements {
+    packages.ios_entitlements(
         &Default::default(),
         "dev.exact.vault",
         SdkTarget::Simulator,
         true,
-        packages.views || packages.calls,
         account,
     )
 }
 
 #[test]
 fn macos_release_keeps_reflection_for_swift_compiled_with_the_host() {
-    let mut packages = super::native_views::local::Packages::default();
-    let trims_fields = |packages: &super::native_views::local::Packages, launch| {
+    let mut packages = local::Packages::default();
+    let trims_fields = |packages: &local::Packages, launch| {
         let compile = super::macos_release_swift_flags(super::has_app_swift(packages, launch));
         compile
             .windows(2)
@@ -51,11 +51,11 @@ fn macos_release_passes_options_to_the_right_driver_stage() {
         for flag in [
             "-dead_strip_dylibs",
             "-no_exported_symbols",
-            "-objc_stubs_small",
             "-no_function_starts",
         ] {
             assert!(passes(flag), "{link:?}");
         }
+        assert!(!passes("-objc_stubs_small"), "{link:?}");
         assert_eq!(passes("-no_adhoc_codesign"), !unsigned);
         // Preserve DWARF for dsymutil and the Rust thread-local zero-fill layout.
         assert!(!link
@@ -173,18 +173,17 @@ public func deadModuleHelper() -> Int32 { 88 }
 
 #[test]
 fn the_module_worker_wake_forwards_imports_before_requesting_a_take() {
-    use super::native_views::calls::{HEADER, WORKER};
-
-    assert!(WORKER.contains("bool exact_mac_calls_transfer(void *, void *);"));
-    assert!(!HEADER.contains("exact_mac_calls_transfer"));
+    assert!(calls::WORKER.contains("bool exact_mac_calls_transfer(void *, void *);"));
+    assert!(!calls::HEADER.contains("exact_mac_calls_transfer"));
     let imports = include_str!("../../../native-views/ModuleCarrier.swift");
     let (guard, forward) = imports.split_once("exact_mac_calls_transfer(").unwrap();
     assert!(guard.contains("acknowledgement != nil"));
     assert!(forward.contains("pumpAppModules()"));
     let carrier = include_str!("../../../swift/IbexCarrier.swift");
-    let wake = carrier.split_once("func schedule(").unwrap().1;
+    let wake = carrier.split_once("func workerDidWake(").unwrap().1;
     let (guard, transfer) = wake.split_once("owner.transferIbexImports(").unwrap();
-    assert!(guard.contains("carrier.wake === self"));
+    assert!(guard.contains("Self.attached(to: owner) === self"));
+    assert!(guard.contains("worker.wake === wake"));
     let (forward, _) = transfer.split_once("owner.take()").unwrap();
     assert!(forward.contains("owner.dispatchIbexImports()"));
     assert!(!forward.contains("exact_mac_calls_pump("));
@@ -199,7 +198,7 @@ fn simulator_embeds_one_keychain_group_for_modules_and_account_origins() {
         (false, false, true),
         (true, true, true),
     ] {
-        let mut packages = super::native_views::local::Packages::default();
+        let mut packages = local::Packages::default();
         packages.views = views;
         packages.calls = calls;
         let required = requirements(&packages, account);
@@ -233,12 +232,12 @@ fn call_only_swift_module_embeds_and_cleans_simulator_keychain_entitlements() {
     fs::write(module_dir.join("ios/Vault.swift"), "").unwrap();
     fs::write(
         module_dir.join("module.contract"),
-        "module:\n  async probe() -> string\n",
+        "module:\n  requires signin.apple\n  async probe() -> string\n",
     )
     .unwrap();
     fs::write(
         root.join("app.json"),
-        r#"{"name":"Vault","app":{"name":"Vault","id":"dev.exact.vault"},"packages":["local/vault"]}"#,
+        r#"{"name":"Vault","app":{"name":"Vault","id":"dev.exact.vault"},"packages":["local/vault"],"grants":["signin.apple"]}"#,
     )
     .unwrap();
     let entry = root.join("app.contract");
@@ -265,13 +264,21 @@ component App:
     assert!(!hosts.native_views);
     assert!(!own.packages.views);
     assert!(own.packages.calls);
-    let packed = super::native_views::local::ios(&plan, root).unwrap();
+    let packed = local::ios(&plan, root).unwrap();
     assert!(!packed.views);
     assert!(packed.calls);
     assert_eq!(
         requirements(&packed, false),
         requirements(&own.packages, false)
     );
+    let entitlements = requirements(&own.packages, false);
+    assert_eq!(
+        serde_json::to_value(&entitlements).unwrap()["com.apple.developer.applesignin"],
+        serde_json::json!(["Default"])
+    );
+    assert!(entitlements
+        .plist(true)
+        .contains("com.apple.developer.applesignin"));
 
     if !Path::new("/usr/bin/derq").exists() {
         eprintln!("skipped: /usr/bin/derq not present on this host");
@@ -339,7 +346,7 @@ fn simulator_sections_skip_plain_hello_and_device_builds() {
     assert!(!hosts.native_views);
     assert!(!own.packages.views);
     assert!(!own.packages.calls);
-    let hello_packed = super::native_views::local::ios(&hello_plan, &hello_dir).unwrap();
+    let hello_packed = local::ios(&hello_plan, &hello_dir).unwrap();
     assert!(!hello_packed.views);
     assert!(!hello_packed.calls);
 
@@ -415,13 +422,19 @@ fn status_bar_declarations_select_only_the_optional_controller_source() {
 
 #[test]
 fn blur_links_only_the_renderers_the_product_can_use() {
+    let active = r#"(q.trim().isEmpty() ? "none" : "blur(2px)")"#;
+    let quiet = r#"(q.trim().isEmpty() ? "none" : "blur(0px)")"#;
     for (filter, tier2, label, glyph) in [
-        ("none", false, false, false),
-        ("blur(0px)", true, false, false),
-        ("blur(2px)", false, true, false),
-        ("blur(2px)", true, true, true),
+        (r#""none""#, false, false, false),
+        (r#""blur(0px)""#, true, false, false),
+        (r#""blur(2px)""#, false, true, false),
+        (r#""blur(2px)""#, true, true, true),
+        (quiet, true, false, false),
+        (active, true, true, true),
     ] {
-        let source = format!("component App:\n  view:\n    text \"Meal\" filter=\"{filter}\"\n");
+        let source = format!(
+            "component App:\n  state q = \" \"\n  view:\n    text \"Meal\" filter={filter}\n"
+        );
         let plan = contract::compile(&source).unwrap();
         let mut sources = Vec::new();
         let hooks = super::swift_hooks::SwiftHooks {
@@ -451,17 +464,21 @@ fn blur_links_only_the_renderers_the_product_can_use() {
     }
 }
 
+fn emitted(hooks: SwiftHooks) -> String {
+    let mut out = String::new();
+    hooks.emit(&mut out);
+    out
+}
+
 #[test]
 fn video_retirement_forwards_the_departure_only_when_video_is_linked() {
     let applier = include_str!("../../../swift/ApplierApply.swift");
     assert!(applier.contains("retireVideo(self, view, keepingDisplay: departing)"));
     for video in [false, true] {
-        let mut out = String::new();
-        SwiftHooks {
+        let out = emitted(SwiftHooks {
             video,
             ..SwiftHooks::default()
-        }
-        .emit(&mut out);
+        });
         let hook = out.lines().find(|line| line.contains("func retireVideo("));
         assert_eq!(hook.is_some(), video);
         if let Some(hook) = hook {
@@ -472,17 +489,14 @@ fn video_retirement_forwards_the_departure_only_when_video_is_linked() {
 
 #[test]
 fn list_and_symbol_hooks_follow_grouped_rows_and_images() {
-    use super::super::swift_hooks::SwiftHooks;
     for images in [false, true] {
         for grouped_rows in [false, true] {
-            let mut out = String::new();
-            SwiftHooks {
+            let out = emitted(SwiftHooks {
                 images,
                 appearance: true,
                 grouped_rows,
                 ..SwiftHooks::default()
-            }
-            .emit(&mut out);
+            });
             assert_eq!(
                 out.contains("func listSymbolConfiguration"),
                 images && !grouped_rows
@@ -495,16 +509,13 @@ fn list_and_symbol_hooks_follow_grouped_rows_and_images() {
 
 #[test]
 fn colour_scopes_use_loaded_controllers_only_for_routed_apps() {
-    use super::super::swift_hooks::SwiftHooks;
     for colour_scopes in [false, true] {
         for window_host in [false, true] {
-            let mut out = String::new();
-            SwiftHooks {
+            let out = emitted(SwiftHooks {
                 colour_scopes,
                 window_host,
                 ..SwiftHooks::default()
-            }
-            .emit(&mut out);
+            });
             let root = out
                 .lines()
                 .find(|line| line.contains("func routeScopeRoot"));
@@ -518,18 +529,28 @@ fn colour_scopes_use_loaded_controllers_only_for_routed_apps() {
             }
         }
     }
+    for (colour_scopes, owner) in [(false, "host"), (true, "content")] {
+        let mut hooks = SwiftHooks {
+            window_host: true,
+            modal_sheets: true,
+            appearance: true,
+            colour_scopes,
+            route_detents: vec![(3, vec!["fit-content".into()])],
+            ..SwiftHooks::default()
+        };
+        hooks.owner.enabled = true;
+        assert!(emitted(hooks).contains(&format!("traits: {owner}.traitCollection")));
+    }
 }
 
 #[test]
 fn button_and_select_construct_only_their_own_system_controls() {
     for (button, select_control) in [(true, false), (false, true), (true, true), (false, false)] {
-        let mut links = String::new();
-        SwiftHooks {
+        let links = emitted(SwiftHooks {
             button,
             select_control,
             ..SwiftHooks::default()
-        }
-        .emit(&mut links);
+        });
         for (class, enabled) in [("Button", button), ("Select", select_control)] {
             assert_eq!(
                 links.contains(&format!("return Scene{class}.self")),
@@ -546,14 +567,8 @@ fn button_and_select_construct_only_their_own_system_controls() {
 
 #[test]
 fn only_a_product_with_a_switch_reaches_scene_switch() {
-    use super::super::swift_hooks::SwiftHooks;
-    let links = |hooks: SwiftHooks| {
-        let mut out = String::new();
-        hooks.emit(&mut out);
-        out
-    };
-    assert!(!links(SwiftHooks::default()).contains("SceneSwitch"));
-    let switch = links(SwiftHooks {
+    assert!(!emitted(SwiftHooks::default()).contains("SceneSwitch"));
+    let switch = emitted(SwiftHooks {
         switch_control: true,
         ..SwiftHooks::default()
     });
@@ -561,7 +576,7 @@ fn only_a_product_with_a_switch_reaches_scene_switch() {
         switch.contains("let control = SceneSwitch()") && switch.contains("syncSwitchFace(id)")
     );
     assert!(!switch.contains(".colourscope"));
-    let accented = links(SwiftHooks {
+    let accented = emitted(SwiftHooks {
         switch_control: true,
         colour_scopes: true,
         ..SwiftHooks::default()
@@ -888,13 +903,11 @@ fn simulator_provider_retains_file_id_and_line() {
 fn navigation_observers_follow_module_selection_without_pulling_in_views() {
     for (native_views, app_modules) in [(false, false), (false, true), (true, false), (true, true)]
     {
-        let mut swift = String::new();
-        SwiftHooks {
+        let swift = emitted(SwiftHooks {
             native_views,
             app_modules,
             ..SwiftHooks::default()
-        }
-        .emit(&mut swift);
+        });
         assert_eq!(
             swift.matches("func projectNativeNavigationItem(").count(),
             usize::from(native_views || app_modules),
@@ -1290,8 +1303,7 @@ fn forma_accent_reaches_the_window_only_for_themed_or_stampable_hosts() {
         assert!(hosts.radio_segments);
         assert_eq!(hosts.app_accent, accent);
         let expected = resident || dynamic || accent.is_some();
-        let mut links = String::new();
-        hosts.emit(&mut links);
+        let links = emitted(hosts);
         for read in [
             "ExactAccentColor",
             "window.tintColor =",
@@ -1306,6 +1318,8 @@ fn forma_accent_reaches_the_window_only_for_themed_or_stampable_hosts() {
         }
     }
 }
+
+const HELLO: &str = include_str!("../../../../apps/hello/app.contract");
 
 #[test]
 fn radio_segments_follow_the_plan_and_reloadable_host() {
@@ -1335,13 +1349,11 @@ fn radio_segments_follow_the_plan_and_reloadable_host() {
         .unwrap();
         let selected = sources.iter().any(|s| s.ends_with("RadioSegments.swift"));
         assert_eq!(selected, hosts.radio_segments);
-        let mut links = String::new();
-        SwiftHooks {
+        let links = emitted(SwiftHooks {
             radio_segments: selected,
             scroll_touch: true,
             ..Default::default()
-        }
-        .emit(&mut links);
+        });
         assert_eq!(links.contains("struct RadioGroups"), !selected);
         assert_eq!(
             links.contains("extension RadioSegments: SceneTapTarget"),
@@ -1363,48 +1375,50 @@ fn radio_segments_follow_the_plan_and_reloadable_host() {
     let plain = source.replace("radiogroup", "group");
     assert!(!selects(&plain, false));
     assert!(selects(&plain, true));
-    assert!(!selects(
-        include_str!("../../../../apps/hello/app.contract"),
-        false
-    ));
+    assert!(!selects(HELLO, false));
 }
 
 #[test]
-fn only_observed_textareas_link_selection_beside_a_search_field() {
-    for (handler, observed) in [("", false), ("selectionchange=moved", true)] {
-        let plan = contract::compile(&format!(
-            r#"component App:
+fn only_observed_editors_link_selection_beside_a_search_field() {
+    for editor in ["input", "textarea"] {
+        for (handler, observed) in [("", false), ("selectionchange=moved", true)] {
+            let source = format!(
+                r#"component App:
   state report = ""
   action moved(e: InputEvent):
     report = e.value
   view:
     column:
       input type="search" aria-label="Search"
-      textarea aria-label="Draft" {handler}
+      {editor} aria-label="Draft" {handler}
 "#
-        ))
-        .unwrap();
-        let mut hooks = SwiftHooks {
-            field: true,
-            textarea: crate::selection::textarea(&plan),
-            textarea_selection: crate::selection::textarea_selection(&plan),
-            ..Default::default()
-        };
-        hooks.configure_window_hosts(&plan, false, false, false, false, false);
-        let mut sources = Vec::new();
-        hooks.select_editors(false, true, &mut sources);
-        let linked = |name: &str| sources.iter().any(|p| p.ends_with(name));
-        assert!(linked("SearchField.swift") && linked("TextArea.swift"));
-        assert_eq!(linked("TextAreaSelection.swift"), observed);
-        let mut links = String::new();
-        hooks.emit(&mut links);
-        assert_eq!(links.contains("struct TextAreaSelections"), !observed);
+            );
+            let plan = contract::compile(&source).unwrap();
+            let mut hooks = SwiftHooks {
+                field: true,
+                textarea: crate::selection::textarea(&plan),
+                field_selection: crate::selection::field_selection(&plan),
+                native_hints: true,
+                ..Default::default()
+            };
+            hooks.configure_window_hosts(&plan, true, false, false, false, false);
+            let mut sources = Vec::new();
+            hooks.select_editors(true, true, &mut sources);
+            let linked = |name: &str| sources.iter().any(|p| p.ends_with(name));
+            assert!(linked("SearchField.swift"));
+            assert_eq!(linked("TextArea.swift"), editor == "textarea");
+            assert_eq!(linked("TextAreaSelection.swift"), observed);
+            let links = emitted(hooks);
+            assert_eq!(links.contains("struct TextAreaSelections"), !observed);
+            assert_eq!(links.contains("extension SearchClear"), observed);
+            assert_eq!(links.contains("r.selection_change"), observed);
+        }
     }
 }
 
 #[test]
 fn only_search_inputs_select_the_search_editor() {
-    let hello = contract::compile(include_str!("../../../../apps/hello/app.contract")).unwrap();
+    let hello = contract::compile(HELLO).unwrap();
     let mut sources = Vec::new();
     let mut hello_hooks = SwiftHooks {
         field: crate::selection::native(&hello, "Field"),
@@ -1440,8 +1454,7 @@ fn only_search_inputs_select_the_search_editor() {
         let mut sources = Vec::new();
         hooks.configure_window_hosts(&plan, false, false, false, false, reloadable);
         hooks.select_editors(false, true, &mut sources);
-        let mut links = String::new();
-        hooks.emit(&mut links);
+        let links = emitted(hooks);
         let linked = |name: &str| sources.iter().any(|path| path.ends_with(name));
         assert!(links.contains("func applyTextInputHints("));
         assert_eq!(linked("SearchField.swift"), selected, "{ty}");

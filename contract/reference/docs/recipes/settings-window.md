@@ -1,41 +1,52 @@
+<!-- Published on exact.expo.dev. Keep contributor notes, LLPs, and checklists in README.md or issues/. -->
+
 # Recipe: a Settings window
 
-A `link` to a route whose shortcut is `Meta+,` is the app menu's Settings…
-(LLP 1030.004 D5). On the Mac it opens the window named `settings` at that
+Open a Settings window from the Mac's app menu, and show each choice in the main window at once.
+
+**Targets** Web, iOS, Android, macOS, Linux
+
+A `link` to a route whose shortcut is `Meta+,` is the app menu's Settings….
+On the Mac it opens the window named `settings` at that
 route, as `target="settings"` would, without your writing `target`: the route
 alone, no minimize or zoom, never a tab, its title the shown pane's heading,
 its frame kept. It reopens at the pane last shown, and ⌘, brings it forward as
-it stands. ⌘W closes it; Escape does not. On the web and other hosts the link
-navigates in place, as any link does.
+it stands. ⌘W closes it; Escape does not. This example uses the macOS window menu.
 
 ```contract
-routes nav
-  home "/"
+routes nav:
+  home "/":
     settings "/settings"
+  notfound render=build
 
-component App
+component App:
   state units = "C" persist
-  action follow(url: string)
+  action follow(url: string):
     nav = go(nav, url)
-  action unit(u: string)
+  action unit(u: string):
     units = u
-  view
-    main testId="root" navigationKey=`${top(nav).id}` navigate=follow width="100%" height="100%"
-      link href="/settings" aria-keyshortcuts="Meta+," aria-label="Settings" testId="open-settings"
+  view:
+    main testId="root" navigationKey=`${top(nav).id}` navigate=follow width="100%" height="100%":
+      link href="/settings" aria-keyshortcuts="Meta+," aria-label="Settings" testId="open-settings":
         image "symbol:settings"
-      for e in stack(nav) key=e.id
-        if e.name == "home"
-          column navigationKey=`${e.id}` position="absolute" inset=0 padding=16
+      for e in stack(nav) key=e.id:
+        if e.name == "home":
+          column navigationKey=`${e.id}` position="absolute" inset=0 padding=16:
             text (units == "C" ? "21 °C" : "70 °F") testId="reading"
-        if e.name == "settings"
-          column navigationKey=`${e.id}` position="absolute" inset=0 padding=16 gap=12
-            header display="flex" align-items="center"
+        if e.name == "settings":
+          column navigationKey=`${e.id}` position="absolute" inset=0 padding=16 gap=12:
+            header display="flex" align-items="center":
               text "General" role="heading" aria-level=1 flex=1
-            row role="radiogroup" aria-label="Temperature"
-              button role="radio" aria-checked=(units == "C") press=unit("C") testId="unit-c" flex=1
+            row role="radiogroup" aria-label="Temperature":
+              button role="radio" aria-checked=(units == "C") press=unit("C") testId="unit-c" flex=1:
                 text "°C"
-              button role="radio" aria-checked=(units == "F") press=unit("F") testId="unit-f" flex=1
+              button role="radio" aria-checked=(units == "F") press=unit("F") testId="unit-f" flex=1:
                 text "°F"
+        if e.name == "notfound":
+          column navigationKey=`${e.id}` position="absolute" inset=0:
+            header padding="8px 16px":
+              text "Page not found" role="heading" aria-level=1
+            link "Go home" href=path("home") padding=16 testId="not-found-home"
 ```
 
 A choice made in Settings reaches `main` at once: the windows share one store.
@@ -44,6 +55,7 @@ route and persisted state with `exact test`.
 
 What to know:
 
+- **`notfound`.** The web needs this route to build a page for an unknown URL.
 - **An authored `target` wins.** `target="_self"` on the link keeps Settings in
   the window it was chosen from.
 - **A command that runs an action** (`button press=… aria-keyshortcuts="Meta+,"`)

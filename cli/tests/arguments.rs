@@ -188,6 +188,90 @@ fn installed(args: &[impl AsRef<std::ffi::OsStr>]) -> (i32, Value) {
 }
 
 #[test]
+#[cfg(all(windows, target_arch = "x86_64", target_env = "msvc"))]
+fn seeded_windows_hello_plan_requires_a_source_build() {
+    let out = tempfile::tempdir().unwrap();
+    let mut command = Command::new(env!("CARGO_BIN_EXE_exact"));
+    command
+        .current_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/../apps/hello"))
+        .env_remove("EXACT_TOOLCHAIN_ROOT")
+        .args(["build", "windows", "--plan", "--json", "--out"])
+        .arg(out.path());
+    let plan = |cmd: &mut Command| {
+        let output = cmd.output().unwrap();
+        let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert!(output.status.success(), "{value}");
+        value["result"].clone()
+    };
+    let result = plan(&mut command);
+    assert_eq!(result["state"], "prepared", "{result}");
+    assert_eq!(result["distributable"], false);
+    assert_eq!(result["signed"], false);
+    assert_eq!(result["permits_native_code_ota"], false);
+    assert!(result["plan_digest"]
+        .as_str()
+        .is_some_and(|s| s.len() == 64));
+    command.arg("--release");
+    assert_eq!(plan(&mut command)["state"], "blocked");
+    assert_eq!(out.path().read_dir().unwrap().count(), 0);
+}
+
+#[test]
+#[cfg(all(windows, target_arch = "x86_64", target_env = "msvc"))]
+#[ignore = "requires an offline Windows source build with Cargo and MSVC"]
+fn windows_hello_runs_alone_with_the_admitted_plan() {
+    let out = tempfile::tempdir().unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_exact"))
+        .current_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/../apps/hello"))
+        .env_remove("EXACT_TOOLCHAIN_ROOT")
+        .args(["build", "windows", "--json", "--out"])
+        .arg(out.path())
+        .output()
+        .unwrap();
+    let receipt: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert!(output.status.success(), "{receipt}");
+    let exe = out.path().join("Hello.exe");
+    assert_eq!(out.path().read_dir().unwrap().count(), 1);
+    let image = std::fs::read(&exe).unwrap();
+    assert_eq!(
+        receipt["artifacts"][0]["revision"],
+        exact_toolchain::digest(&image)
+    );
+    assert_eq!(receipt["artifacts"][0]["bytes"], image.len());
+    let elsewhere = tempfile::tempdir().unwrap();
+    std::fs::write(elsewhere.path().join("app.plan"), b"stale").unwrap();
+    let verify = Command::new(exe)
+        .current_dir(elsewhere.path())
+        .arg("--verify")
+        .output()
+        .unwrap();
+    assert!(verify.status.success());
+    assert_eq!(
+        verify.stdout,
+        contract::compile(include_str!("../../apps/hello/app.contract"))
+            .unwrap()
+            .encode()
+    );
+}
+
+#[test]
+fn seeded_windows_installed_build_never_publishes() {
+    let (code, plan) = installed(&["build", "windows", "--plan"]);
+    assert_eq!(code, 0, "{plan}");
+    assert_eq!(plan["result"]["state"], "blocked");
+    assert!(plan["result"]["blockers"][0]
+        .as_str()
+        .unwrap()
+        .contains("Installed"));
+    let (code, refusal) = installed(&["build", "windows"]);
+    assert_eq!(code, 1, "{refusal}");
+    assert_eq!(refusal["artifacts"], serde_json::json!([]));
+    for option in [["--profile", "enterprise"], ["--sign-identity", "test"]] {
+        assert_eq!(installed(&["build", "windows", option[0], option[1]]).0, 2);
+    }
+}
+
+#[test]
 fn an_installed_web_build_plan_needs_no_browser() {
     let (code, plan) = installed(&["build", "web", "--plan"]);
     assert_eq!(code, 0, "{plan}");

@@ -197,6 +197,7 @@ impl ColumnWorld {
             .layout()
             .unwrap_or_else(|e| panic!("{kind:?} {seed:#x}: {e:?}"));
         assert!(this.world.job.commit_txn(&mut Budget::new(u32::MAX)));
+        this.world.job.settle();
         this
     }
     fn add(&mut self, parent: NodeKey, style: BoxStyle) -> NodeKey {

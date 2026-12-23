@@ -15,11 +15,25 @@ import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { dirname, join, relative, resolve, sep } from 'node:path';
 
 export const rules = {
-  // Crates whose code may hold `unsafe`: the store's is checked under Miri; the other
-  // two are measurements that no game links.
+  // Miri checks the store. No game links the benchmarks.
   exempt: ['exact-game-store', 'exact-game-bench', 'exact-game-compare'],
   // An allowed item: its file, then its whole attribute list and header, whitespace collapsed.
   deny: {
+    'exact-android-shell': [
+      '../android/shell/src/android.rs: #[allow(unsafe_code)] pub unsafe fn register<P: Product>(raw: *mut RawJavaVm) -> jint',
+      '../android/shell/src/android.rs: #[allow(unsafe_code)] mod world_surface',
+      '../android/shell/src/android/events.rs: #[cfg(target_os = "android")] #[allow(unsafe_code)] mod java',
+      '../android/shell/src/lib.rs: #[cfg(any(target_os = "android", all(test, target_os = "linux")))] #[allow(unsafe_code)] #[path = "android/thermal.rs"] mod thermal',
+      '../android/shell/src/android/view_reports/tests.rs: #[path = "../../../tests/jvm/jdk.rs"] #[allow(unsafe_code)] mod jdk',
+      '../android/shell/src/crossing/diagnostics.rs: #[cfg(all(test, target_os = "linux"))] #[allow(unsafe_code)] mod tests',
+    ],
+    'exact-game-linux-trial': [
+      'trials/linux/src/lib.rs: #[allow(unsafe_code)] mod ffi',
+    ],
+    'exact-apple-world': [
+      '../apple/world/src/lib.rs: #[allow(unsafe_code)] pub mod ffi',
+      '../apple/world/src/clocks.rs: #[cfg(target_vendor = "apple")] #[allow(unsafe_code)] fn continuous_ns() -> u64',
+    ],
     'exact-game-core': [
       'core/src/pose.rs: #[allow(unsafe_code)] pub(crate) fn bind_fallback(store: &mut exact_game_store::Store)',
       'core/src/sim.rs: #[doc(hidden)] #[cfg(debug_assertions)] #[allow(unsafe_code)] pub unsafe fn inject_unsound(&self, fault: Fault)',
@@ -34,6 +48,11 @@ export const rules = {
       'os-text/src/apple_ffi.rs: #[allow(unsafe_code)] fn postscript_name(font_ptr: CFTypeRef) -> String',
       'os-text/src/wasm_ffi.rs: #[allow(unsafe_code)] fn shape_line(&self, text: &str, size_px: f32, bold: bool) -> Option<Vec<u8>>',
       'os-text/src/wasm_ffi.rs: #[allow(unsafe_code)] fn rasterize_glyph(&self, face_index: u32, gid: u16, size_px: f32) -> Option<Vec<u8>>',
+    ],
+    'exact-game-native': [
+      'native/src/world/xinput.rs: #[cfg(not(test))] #[allow(unsafe_code)] mod system',
+      // Neither std nor signal-hook exposes the inherited SIGHUP disposition.
+      'native/src/signals.rs: #[allow(unsafe_code)] fn hangup_ignored() -> std::io::Result<bool>',
     ],
     'exact-game-vector-swarm-contract-web': [
       'fixtures/vector-swarm-contract-web/src/lib.rs: #[no_mangle] #[allow(unsafe_code)] pub extern "C" fn session_new(generation: u32, identity: u64) -> *mut SwarmSession',
@@ -79,13 +98,16 @@ export const rules = {
       'fixtures/lantern-field/src/lib.rs: #[cfg(all(target_arch = "wasm32", exact_architecture))] #[no_mangle] #[allow(unsafe_code)] pub unsafe extern "C" fn exact_scenario_drive_free_words(ptr: u32, len: u32)',
     ],
   },
-  // Macros whose expansion may hold `unsafe` or an unsafe attribute: the web exports,
-  // which every game page expands, the sound's, which a page that sounds expands, a
-  // hostless game's wasm drive, and the player's, which each mixer module expands.
-  // Examples a page loads as a module of its own, by crate: each is held as a library's
-  // root is. A crate listed here lists every `cdylib` example it has.
+  // A page loads these examples as libraries. List every cdylib example of each named crate.
   modules: { 'exact-game-audio-web': ['mixer', 'mixer_plain'] },
-  macros: ['web/src/exports.rs: calls', 'web/src/exports.rs: export', 'web/sound/src/lib.rs: sound_calls', 'scenario/src/wasm.rs: drive_exports', 'audio/web/src/exports.rs: exports'],
+  macros: [
+    'web/src/exports.rs: calls',
+    'web/src/exports.rs: export',
+    'web/sound/src/lib.rs: sound_calls',
+    'scenario/src/wasm.rs: drive_exports',
+    'audio/web/src/exports.rs: exports',
+    '../apple/world/src/lib.rs: world_table',
+  ],
 };
 
 const SHIPPED = new Set(['lib', 'rlib', 'dylib', 'cdylib', 'staticlib', 'proc-macro', 'bin', 'custom-build']);

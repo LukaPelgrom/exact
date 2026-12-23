@@ -49,7 +49,7 @@ func exact_session_dismiss_modal(
 func exact_session_back(_ raw: UnsafeMutableRawPointer?) -> Bool { true }
 
 @MainActor @inline(__always)
-func sceneContentDidLayoutHook(_ view: SessionView, _ content: UIView) {
+func sceneContentDidLayoutHook(_ view: SessionView, _ content: UIView, layout: Bool = false) {
   if let c = content as? SceneContent { view.sceneContentDidLayout(c) }
 }
 @MainActor @inline(__always)

@@ -52,7 +52,7 @@ fn frames_recording(
     };
     let mut glb: Vec<u8> = source
         .lines()
-        .flat_map(|line| line.as_bytes().chunks_exact(2))
+        .flat_map(|line| line.as_bytes().as_chunks::<2>().0)
         .map(|byte| u8::from_str_radix(std::str::from_utf8(byte).unwrap(), 16).unwrap())
         .collect();
     // The generator orders the GLB buffer views as positions, normals, UVs and indices.
@@ -61,15 +61,15 @@ fn frames_recording(
     match surface {
         Surface::Front | Surface::Tilted | Surface::Overridden => {}
         Surface::Back => {
-            for normal in bin[72..144].chunks_exact_mut(12) {
+            for normal in bin[72..144].as_chunks_mut::<12>().0 {
                 normal[8..12].copy_from_slice(&(-1.0f32).to_le_bytes());
             }
-            for triangle in bin[192..204].chunks_exact_mut(6) {
+            for triangle in bin[192..204].as_chunks_mut::<6>().0 {
                 triangle.swap(2, 4);
             }
         }
         Surface::ConstantUv => {
-            for component in bin[144..192].chunks_exact_mut(4) {
+            for component in bin[144..192].as_chunks_mut::<4>().0 {
                 component.copy_from_slice(&0.25f32.to_le_bytes());
             }
         }
@@ -243,7 +243,7 @@ fn five_pictures_match_the_processor() {
     }
     let pin: Vec<_> = include_str!("material_maps/frame.hex")
         .lines()
-        .flat_map(|line| line.as_bytes().chunks_exact(2))
+        .flat_map(|line| line.as_bytes().as_chunks::<2>().0)
         .map(|b| u8::from_str_radix(std::str::from_utf8(b).unwrap(), 16).unwrap())
         .collect();
     assert_eq!(images[0].len(), pin.len());
@@ -401,7 +401,7 @@ fn absent_slots_by_branch_and_by_pipeline() {
     for cmd in &setup.commands {
         if let Command::WriteBuffer { bytes, .. } = cmd {
             let range = bytes.offset as usize..(bytes.offset + bytes.length) as usize;
-            for record in setup.bytes[range].chunks_exact_mut(128) {
+            for record in setup.bytes[range].as_chunks_mut::<128>().0 {
                 if record[96..100] == 0.65f32.to_le_bytes()
                     && record[100..104] == 0.7f32.to_le_bytes()
                 {

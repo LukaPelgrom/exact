@@ -97,8 +97,8 @@ impl Game for Two {
 fn kept() -> Vec<u8> {
     let text = include_str!("fixtures/paged-map-before.save.hex");
     let digits: Vec<u8> = text.bytes().filter(u8::is_ascii_hexdigit).collect();
-    let hex = |b: &[u8]| u8::from_str_radix(std::str::from_utf8(b).unwrap(), 16).unwrap();
-    digits.chunks_exact(2).map(hex).collect()
+    let hex = |b: &[u8; 2]| u8::from_str_radix(std::str::from_utf8(b).unwrap(), 16).unwrap();
+    digits.as_chunks::<2>().0.iter().map(hex).collect()
 }
 
 #[test]

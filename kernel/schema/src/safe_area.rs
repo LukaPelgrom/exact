@@ -81,6 +81,62 @@ impl Ignore {
     }
 }
 
+/// Local reservations share the safe-area policy row. Keep them distinct
+/// from the controller's waiver bits, including in admission.
+#[derive(Clone, Copy)]
+pub enum Policy {
+    /// Waive the selected incoming edges.
+    Ignore(Ignore),
+    /// Add a band inside the box, in 1/64 point units.
+    Padding([u16; 4]),
+    /// Signed change passed to descendants, independent of the box's own waiver.
+    Additional(Ignore, [i16; 4]),
+    /// Native contribution. Only the host's resulting measurement reaches layout.
+    Controller(Ignore, [i16; 4]),
+}
+
+impl Policy {
+    /// Decode a validated policy without changing legacy edge lists.
+    pub fn from_plan(value: &str, auto: f32) -> Option<Self> {
+        if let Some((declaration, waiver)) = value.split_once(" / ") {
+            let (target, edges) = declaration.split_once(' ')?;
+            let waiver = Ignore::from_plan(waiver)?;
+            let edges = additional(edges)?;
+            return match target {
+                "additional" => Some(Self::Additional(waiver, edges)),
+                "controller" => Some(Self::Controller(waiver, edges)),
+                _ => None,
+            };
+        }
+        match value.strip_prefix("padding ") {
+            Some(lengths) => padding(lengths, auto).map(Self::Padding),
+            None => Ignore::from_plan(value).map(Self::Ignore),
+        }
+    }
+}
+
+/// Signed physical lengths at layout precision. Never truncate an overflowing edge.
+pub fn additional(value: &str) -> Option<[i16; 4]> {
+    let mut edges = [0; 4];
+    for (edge, n) in edges.iter_mut().zip(lengths(value, false, None)?) {
+        *edge = i16::try_from((n * 64. + n.signum() * 0.5) as i32).ok()?;
+    }
+    Some(edges)
+}
+
+/// Nonnegative physical lengths in layout units. A reservation cannot
+/// depend on its own observed depth.
+pub fn padding(value: &str, auto: f32) -> Option<[u16; 4]> {
+    let mut edges = [0; 4];
+    for (edge, n) in edges.iter_mut().zip(lengths(value, false, Some(auto))?) {
+        if n < 0. {
+            return None;
+        }
+        *edge = u16::try_from((n * 64. + 0.5) as u32).ok()?;
+    }
+    Some(edges)
+}
+
 /// The per-port properties that share the native inset writer (LLP 1123 D14).
 pub const SCROLL_PROPERTIES: [crate::PropId; 5] = [
     crate::PropId::ScrollInsetAdjustment,
@@ -138,26 +194,38 @@ pub fn inset_value(prop: crate::PropId, value: &str) -> Option<InsetValue> {
         | ScrollVerticalIndicatorInsets
         | ScrollHorizontalIndicatorInsets => {
             let points = matches!(prop, LayoutMargins | DirectionalLayoutMargins);
-            let mut edges = [0.; 4];
-            let mut count = 0;
-            for token in value.split_ascii_whitespace() {
-                let number = token.strip_suffix("px").unwrap_or(token);
-                let length = number.parse::<f32>().ok()?;
-                if !length.is_finite() || (!points && length != 0. && number == token) {
-                    return None;
-                }
-                *edges.get_mut(count)? = length;
-                count += 1;
-            }
-            let [t, r, b, l] = edges;
-            Some(InsetValue::Edges(match count {
-                1 => [t; 4],
-                2 => [t, r, t, r],
-                3 => [t, r, b, r],
-                4 => [t, r, b, l],
-                _ => return None,
-            }))
+            lengths(value, points, None).map(InsetValue::Edges)
         }
         _ => None,
     }
+}
+
+fn lengths(value: &str, points: bool, auto: Option<f32>) -> Option<[f32; 4]> {
+    let mut edges = [0.; 4];
+    let mut count = 0;
+    for token in value.split_ascii_whitespace() {
+        let length = if token == "auto" {
+            auto?
+        } else {
+            let number = token.strip_suffix("px").unwrap_or(token);
+            let n = number.parse::<f32>().ok()?;
+            if !points && n != 0. && number == token {
+                return None;
+            }
+            n
+        };
+        if !length.is_finite() {
+            return None;
+        }
+        *edges.get_mut(count)? = length;
+        count += 1;
+    }
+    let [t, r, b, l] = edges;
+    Some(match count {
+        1 => [t; 4],
+        2 => [t, r, t, r],
+        3 => [t, r, b, r],
+        4 => [t, r, b, l],
+        _ => return None,
+    })
 }

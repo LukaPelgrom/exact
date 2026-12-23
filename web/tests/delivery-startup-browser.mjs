@@ -39,8 +39,9 @@ const seeds = {
     'cold.then(()=>{', 'new Promise(done=>setTimeout(done)).then(()=>{'),
   http: html => once(html, badStatus, 'if(reply.status<200||reply.status>=600)'),
   retireEarly: html => once(html, 'launchScript.remove();', 'launchScript.remove();launch.retire();'),
-  activationThrow: html => once(html, 'adopt(r,view());adoption=undefined;',
-    'adopt(r,(()=>{throw Error("view preparation failed")})());adoption=false;'),
+  // Both positional adoption and the first cold patch prepare their rows here.
+  activationThrow: html => once(html, 'const view=()=>{',
+    'const view=()=>{throw Error("view preparation failed");'),
   interceptEarly: html => once(html, 'if(adoption||publishing||!r.isConnected',
     'if(publishing||!r.isConnected'),
   staleEntry: html => {
@@ -84,7 +85,8 @@ function refuseFirst(html) {
   return once(html, /function turn\(body(?:,retry)?\)\{/,
     '$&const change=body;body=()=>{change();if(startup.refuse)throw Error("first turn refused");};');
 }
-const activationTag = /<script>(?=[({]|if\(!document\.currentScript)/;
+// The early press recorder also starts with a block. Only the loader declares open.
+const activationTag = /<script>(?=\(|\{[^;]*,open=|if\(!document\.currentScript)/;
 function gapPublication(html) {
   // Let the browser parse and operate on the trunk document before its inline script runs.
   expect(html.split(activationTag)).toHaveLength(2);
@@ -308,6 +310,40 @@ describe('cold shell', () => {
   }
 
   const engines = ['chromium', 'firefox', ...(process.platform === 'darwin' ? ['webkit'] : [])];
+  for (const engine of engines) {
+    test(engine + ' release cold patch enables session navigation before reading restored input', async () => {
+      const observeSnapshot = html => once(html, 'function controlSnapshot(e){',
+        '$&(startup.snapshots??=[]).push([e?.type??"restore",!!adoption]);');
+      await platformJourney(engine, 'release', {variant:'cold-input', seed:observeSnapshot}, async ({page, address, wait}) => {
+        const field = page.getByTestId('key');
+        await field.fill('from history');
+        await page.goto(new URL('/outside', address).href);
+        await page.goBack();
+        await wait('recreated document', 'startup.shown.length === 1 && !!startup.resume');
+        expect(await field.inputValue()).toBe('from history');
+        await page.evaluate('startup.resume()');
+        await wait('live field', `!!${read('key')}?.oninput`);
+        expect(await page.evaluate('startup.snapshots')).toEqual([['pageshow', true], ['restore', false]]);
+        expect(await field.inputValue()).toBe('from history');
+      });
+    }, 25000);
+
+    test(engine + ' release cold patch keeps links in the session after an early press', async () => {
+      await platformJourney(engine, 'release', {variant:'cold-press'}, async ({page, wait}) => {
+        const identity = await page.evaluate('startup.identity');
+        await page.getByTestId('mark').click();
+        await page.evaluate('startup.resume()');
+        await wait('live button', `!!${read('mark')}?.onclick`);
+        await page.getByTestId('mark').click();
+        expect(await page.getByTestId('marked').textContent()).toBe('2');
+        await page.getByTestId('away').click();
+        await page.waitForURL('**/other');
+        expect(await page.evaluate('startup.identity')).toBe(identity);
+        expect(await page.getByTestId('other-pane').count()).toBe(1);
+      });
+    }, 25000);
+  }
+
   for (const engine of engines) for (const mode of modes) {
     const gap = (options, run) => platformJourney(engine, mode, {gap:true, variant:'gap', ...options}, run);
     const gapSeeds = (...seeds) => process.env.EXACT_STARTUP_BASELINE ? [undefined] : [undefined, ...seeds];
@@ -1303,11 +1339,12 @@ describe('cold shell', () => {
     }, 25000);
 
     test(`${mode} claims the request from the first script and applies an early reply once`, async () => {
-      for (const seed of [undefined, 'unclaimed', 'swallowed', 'doubled']) {
-        await journey(mode, {hold:true, path:'/arrivals/7', seed},
+      const pages = [{path:'/arrivals/7', read:'/arrival/7'}, {path:'/', variant:'early', read:'/inventory'}];
+      for (const {read:sent, ...at} of pages) for (const seed of [undefined, 'unclaimed', 'swallowed', 'doubled']) {
+        await journey(mode, {hold:true, ...at, seed},
           async ({page, received, receipt, wait, settle}) => {
             const first = await receipt(0);
-            expect(await page.evaluate('startup.requests')).toEqual([['/arrival/7', true]]);
+            expect(await page.evaluate('startup.requests')).toEqual([[sent, true]]);
             const aborts = await page.evaluate('startup.aborts');
             checkOrSeed(() => expect(aborts, 'first request was claimed').toEqual([]),
               seed === 'unclaimed', 'first request was claimed');

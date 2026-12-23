@@ -10,6 +10,7 @@ extension ExactMacAppDelegate {
     let background = ProcessInfo.processInfo.arguments.contains("--exact-background")
     precondition((Bundle.main.infoDictionary?["LSBackgroundOnly"] as? Bool ?? false) == background)
     if background {
+      NSApp.appearance = NSAppearance(named: .aqua)
       applicationDidFinishLaunching(
         Notification(name: NSApplication.didFinishLaunchingNotification))
     } else {
@@ -668,7 +669,12 @@ extension ExactMacAppDelegate {
     MacMarkdownEditor.configure(plain, face, .labelColor, enabled: false)
     precondition(inserted.isEqual(to: plain.textStorage!), "plain style replaced inserted runs")
     scratch.applyPlaceholder("Title", colour: nil)
+    precondition(scratch.placeholderField?.superview == nil, "nonempty text attached its prompt")
     scratch.applyControlledValue("")
+    precondition(
+      scratch.placeholderField?.superview === scratch
+        && scratch.placeholderField?.isHidden == false,
+      "clearing text did not reveal the prompt")
     precondition(scratch.placeholderField?.font == face, "prompt inherited a hidden marker's font")
     for literal in [
       "`" + picture + "`", "![bad](data:image/png;base64,AA==)",
@@ -761,6 +767,12 @@ extension ExactMacAppDelegate {
         html.contains("<strong>Bring</strong>")
           && html.contains("<img alt=\"Shore\" src=\"data:image/png;base64,"))
       precondition(!html.contains("**") && board.string(forType: .string) == annotated)
+      let service = NSPasteboard.PasteboardType("NSStringPboardType")
+      board.clearContents()
+      precondition(
+        editor.validRequestor(forSendType: service, returnType: service) != nil
+          && editor.writeSelection(to: board, types: [service])
+          && board.string(forType: .string) == annotated, "a service lost the Markdown source")
       board.clearContents()
       precondition(board.setData(bytes, forType: .png))
       editor.setSelectedRange(NSRange(location: compact.utf16.count, length: 0))
@@ -880,8 +892,39 @@ extension ExactMacAppDelegate {
       edited.pageReads == initial.pageReads && edited.reloads == initial.reloads
         && edited.rowReads == initial.rowReads + 1 && edited.patches == initial.patches + 1,
       "title edit rebuilt the note list")
+    // Let TextKit commit marked text before the copy gets its permanent ID.
+    pauseMacDraft(host, true)
     press("duplicate-btn")
-    until { restored.numberOfRows == 2 && restored.selectedRow >= 0 && !window.isDocumentEdited }
+    until { window.isDocumentEdited }
+    let copyID = find("editor-body")!
+    let copyEditor = (host.views[copyID] as! SceneTextAreaScroll).textArea
+    precondition(copyEditor !== editor && !copyEditor.editorUndo.canUndo)
+    precondition(window.makeFirstResponder(copyEditor))
+    let end = NSRange(location: compact.utf16.count, length: 0)
+    copyEditor.setMarkedText(
+      "うみ", selectedRange: NSRange(location: 2, length: 0), replacementRange: end)
+    precondition(copyEditor.hasMarkedText() && host.snapshot?.text(copyID) == annotated)
+    let suffix = "海🌊 Cafe\u{301}"
+    copyEditor.insertText(suffix, replacementRange: copyEditor.markedRange())
+    let typedCopy = annotated + suffix
+    until { macSameUTF8(host.snapshot!.text(copyID), typedCopy) }
+    let caret = copyEditor.selectedRange()
+    precondition(caret.location == compact.utf16.count + suffix.utf16.count)
+    precondition(copyEditor.editorUndo.canUndo)
+    pauseMacDraft(host, false)
+    until { macDraftReady(host) && menuHost.shortcutIndex[chord] != nil }
+    precondition(find("save-error") == nil && window.isDocumentEdited)
+    guard window.firstResponder === copyEditor, copyEditor.selectedRange() == caret else {
+      fatalError("The first save moved focus or the caret in the duplicate")
+    }
+    precondition(macSameUTF8(host.snapshot!.text(copyID), typedCopy))
+    precondition(window.performKeyEquivalent(with: key("z", 6)), "copy lost Undo on save")
+    until { host.snapshot?.text(copyID) == annotated && macDraftReady(host) }
+    precondition(window.performKeyEquivalent(with: key("s", 1)))
+    until {
+      macDraftReady(host) && !window.isDocumentEdited && restored.numberOfRows == 2
+        && restored.selectedRow >= 0
+    }
     let oldTitle = workspace.text(workspace.options.documentTitle)
     let other = 1 - restored.selectedRow
     let before = workspace.tableWork

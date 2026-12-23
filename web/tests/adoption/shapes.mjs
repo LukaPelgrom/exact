@@ -27,7 +27,7 @@ export function shapeActs({field, next, transition}) {
 
 export const shapeName = ({field,next,transition}) => [field,next,transition].join('-');
 
-export function contract({field,next,transition}, publication) {
+export function contract({field,next,transition,single}, publication) {
   const lines = [];
   const add = (s,indent=0) => lines.push(' '.repeat(6+indent)+s);
   const control = line => {
@@ -66,8 +66,7 @@ export function contract({field,next,transition}, publication) {
   const platform = ['none','conditional'].includes(field) && next === 'none';
   return `routes nav:
   tab start "/" render=${publication === 'request' ? 'request' : 'build'}
-  tab away "/away" render=request
-  notfound render=request
+${single ? '' : '  tab away "/away" render=request\n  notfound render=request'}
 ${platform ? 'type Window = { width: number }\n' : ''}
 component App:
   state started = false
@@ -94,8 +93,7 @@ ${next === 'clear' ? '    draft = ""\n' : ''}  action check(value: bool):
     nav = go(nav, url)
   view:
     main navigationKey=\`\${top(nav).id}\` navigate=follow:
-      link href="/away":
-        text "Away"
+${single ? '' : '      link href="/away":\n        text "Away"'}
       text \`\${started}\` testId="started"
       text draft testId="model"
       text \`\${checked}/\${choice}\` testId="choices"

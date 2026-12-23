@@ -10,11 +10,11 @@ pub type Result<T> = std::result::Result<T, String>;
 
 /// Check the hybrid APK verifier's tools. A source build also needs the
 /// workspace's pinned Rust toolchain and Android target.
-pub fn hybrid_preflight(from_source: bool) -> Result<()> {
+pub fn hybrid_preflight(from_source: bool, _app: Option<&Path>) -> Result<()> {
     let _tools = hybrid_sdk(from_source)?;
     #[cfg(windows)]
     if let (sdk, Some(root)) = &_tools {
-        windows_host::check_source(root, sdk)?;
+        windows_host::check_source(root, sdk, _app)?;
     }
     Ok(())
 }

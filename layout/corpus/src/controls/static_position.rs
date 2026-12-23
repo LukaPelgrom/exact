@@ -6,7 +6,7 @@
 //! before a block, with automatic insets on one side and on both, under the
 //! container's own `text-align`, and in a nested right-to-left static
 //! parent inside a containing block of either direction.
-use super::inline::{browser_matches_capture, compare, span};
+use super::inline::{block, browser_matches_capture, compare, parent, span};
 use crate::{
     document::{Element, Node},
     property::{Border, Extent, Length, Property as P, Size},
@@ -15,17 +15,19 @@ use exact_layout::{ClearSide, Direction, FloatSide, Position, TextAlign};
 
 pub(super) const STATIC: &str = "rtl-static-positions";
 
-fn block(width: Size, height: u16) -> Node {
-    Node::default()
-        .with(P::Width(width))
-        .with(P::Height(Size::Px(height)))
-}
-
-fn parent(children: Vec<Node>) -> Node {
-    Node {
-        children,
+/// A 40 by 10 absolutely positioned box with the insets and margins of `rules`.
+fn positioned(element: Element, rules: &[P]) -> Node {
+    let mut positioned = Node {
+        element,
         ..Node::default()
     }
+    .with(P::Position(Position::Absolute))
+    .with(P::Width(Size::Px(40)))
+    .with(P::Height(Size::Px(10)));
+    for rule in rules {
+        positioned.set(rule.clone());
+    }
+    positioned
 }
 
 pub(super) fn static_positions() -> Vec<(String, Node)> {
@@ -92,16 +94,7 @@ pub(super) fn static_positions() -> Vec<(String, Node)> {
                     };
                     for &own in owns {
                         let (text, mut children, into_span) = content();
-                        let mut positioned = Node {
-                            element,
-                            ..Node::default()
-                        }
-                        .with(P::Position(Position::Absolute))
-                        .with(P::Width(Size::Px(40)))
-                        .with(P::Height(Size::Px(10)));
-                        for rule in rules {
-                            positioned.set(rule.clone());
-                        }
+                        let mut positioned = positioned(element, rules);
                         if let Some(own) = own {
                             positioned.set(P::Direction(own));
                         }
@@ -146,16 +139,7 @@ pub(super) fn static_positions() -> Vec<(String, Node)> {
             ] {
                 for (inset_name, rules) in [&insets[0], &insets[3]] {
                     let (text, mut children, _) = content();
-                    let mut positioned = Node {
-                        element,
-                        ..Node::default()
-                    }
-                    .with(P::Position(Position::Absolute))
-                    .with(P::Width(Size::Px(40)))
-                    .with(P::Height(Size::Px(10)));
-                    for rule in rules {
-                        positioned.set(rule.clone());
-                    }
+                    let positioned = positioned(element, rules);
                     children.push(positioned);
                     children.push(block(Size::Auto, 7));
                     let root = Node {
@@ -191,16 +175,7 @@ pub(super) fn static_positions() -> Vec<(String, Node)> {
         ] {
             for element in [Element::Div, Element::Span] {
                 for (inset_name, rules) in &insets {
-                    let mut positioned = Node {
-                        element,
-                        ..Node::default()
-                    }
-                    .with(P::Position(Position::Absolute))
-                    .with(P::Width(Size::Px(40)))
-                    .with(P::Height(Size::Px(10)));
-                    for rule in rules {
-                        positioned.set(rule.clone());
-                    }
+                    let positioned = positioned(element, rules);
                     let mut children = vec![];
                     if cleared {
                         children.push(block(Size::Px(30), 15).with(P::Float(FloatSide::Right)));

@@ -21,6 +21,7 @@ pub unsafe extern "C" fn Java_exact_android_power_WakeNative_takeDelta(
         Some(bytes) => {
             let array = new_byte_array(env, bytes);
             if array.is_null() {
+                session.rollback_failed_take();
                 return array;
             }
             array

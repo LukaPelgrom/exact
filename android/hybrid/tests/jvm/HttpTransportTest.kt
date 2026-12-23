@@ -3,9 +3,11 @@ package exact.android
 import android.net.http.HttpException
 import android.net.http.NetworkException
 import java.io.IOException
+import java.net.InetSocketAddress
 import java.net.ProtocolException
 import java.net.SocketTimeoutException
 import java.net.UnknownHostException
+import java.nio.channels.ServerSocketChannel
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
@@ -59,8 +61,12 @@ object HttpTransportTest {
         testOwnerCoordinatorCatchesSyncBackendThrowWithoutWedging()
         testPlatformUrlValidationAndRequestTimeoutGuard()
         testAbortAdoptedLaunchRequest()
-        testPreloadStartRefusalDoesNotBlockLaunch()
+        testSecondSendLeavesOtherRowsAlone()
+        testClaimDuringBackendStartup()
+        testAdoptedRowsSurviveBackendError()
+        testManifestWorkerRefusal()
         testLaunchCleanup()
+        testCancelDuringSetupSendsNoBody()
         if (args.isNotEmpty()) testShopPost(args.single())
         println("HttpTransportTest: all cases passed")
     }
@@ -95,6 +101,7 @@ object HttpTransportTest {
         val cancelled = mutableListOf<String>()
         val replies = mutableMapOf<String, (HttpReply) -> Unit>()
         var reject: String? = null
+        var sentBody: ByteArray? = null
         var onStart: () -> Unit = {}
 
         override fun execute(
@@ -107,6 +114,7 @@ object HttpTransportTest {
             onDone: (HttpReply) -> Unit,
         ): HttpCallHandle {
             calls.add(url)
+            sentBody = body
             onStart()
             if (url == reject) throw IllegalArgumentException("cannot start $url")
             replies[url] = onDone
@@ -119,22 +127,110 @@ object HttpTransportTest {
         }
     }
 
-    private fun testPreloadStartRefusalDoesNotBlockLaunch() {
-        val other = "$launchUrl/second"
-        val backend = LaunchBackend().apply { reject = launchUrl }
-        val transport = HttpTransport(backend, ownsBackend = false)
+    private fun testSecondSendLeavesOtherRowsAlone() {
+        val second = "$launchUrl/second"
+        val third = "$launchUrl/third"
+        val cache = launchCache(launchUrl, second, third)
+        val backend = LaunchBackend().apply { reject = second }
+        val transport = HttpTransport(backend, false)
+        fun take(url: String) = cache.take("POST", url, launchHeaders, requestBody)
+        lateinit var adopted: CompletableFuture<HttpReply>
+        backend.onStart = {
+            backend.onStart = {}
+            adopted = take(launchUrl)!!
+        }
+        check(cache.startExlsPreload(transport) { it(); true }.isDone)
+        requireEquals(listOf(launchUrl, second, third), backend.calls, "send past a failed row")
+        requireEquals(null, take(second), "the session must send the failed row")
+        val last = take(third)!!
+        cache.finishLaunch()
+        check(backend.cancelled.isEmpty())
+        for ((url, future) in listOf(launchUrl to adopted, third to last)) {
+            val reply = HttpReply(200, emptyList(), byteArrayOf(2))
+            backend.replies.getValue(url)(reply)
+            requireEquals(reply, future.getNow(null), "sibling request completed")
+        }
+    }
+
+    private fun testAdoptedRowsSurviveBackendError() {
+        val other = "$launchUrl/next"
         val cache = launchCache(launchUrl, other)
-        val ready = cache.startExlsPreload(transport) { it(); true }
-        requireTrue(ready.isDone) { "owner stuck before session creation" }
-        requireEquals(2, ready.get()?.preUrlRows?.size, "both launch rows decoded")
-        requireEquals(listOf(launchUrl, other), backend.calls, "second row still starts")
-        val first = cache.take("POST", launchUrl, launchHeaders, requestBody)!!
-        val refused = first.get(2, TimeUnit.SECONDS)
-        requireEquals(HTTP_FAIL_REFUSED, refused.failureKind, "startup refusal reaches loader")
-        requireTrue(!refused.failureMessage.orEmpty().contains(launchUrl)) { "launch URL leaked" }
-        backend.replies.getValue(other)(HttpReply(200, emptyList(), byteArrayOf(2)))
-        val second = cache.take("POST", other, launchHeaders, requestBody)!!
-        requireEquals(200, second.get(2, TimeUnit.SECONDS).status, "other row answered")
+        val backend = LaunchBackend()
+        val transport = HttpTransport(backend, false)
+        val queue = ArrayDeque<() -> Unit>()
+        val delivered = mutableListOf<Long>()
+        val owner = OwnerHttpCoordinator(
+            transport, { error(it) }, { id, _ -> delivered.add(id) }, { _, _, _ -> error("failed") },
+        )
+        lateinit var second: CompletableFuture<HttpReply>
+        backend.onStart = {
+            backend.onStart = {}
+            val first = cache.take("POST", launchUrl, launchHeaders, requestBody)!!
+            second = cache.take("POST", other, launchHeaders, requestBody)!!
+            cache.finishLaunch()
+            owner.dispatch(
+                1L, "POST", launchUrl, launchHeaders, requestBody,
+                scheduleOwner = { queue.add(it) }, onAfterReply = {}, preload = first,
+            )
+            throw LinkageError("backend unavailable")
+        }
+        check(cache.startExlsPreload(transport) { it(); true }.isDone)
+        queue.removeFirst().invoke()
+        requireEquals(listOf(launchUrl, other, launchUrl), backend.calls, "only the unsent row retried")
+        val reply = HttpReply(200, emptyList(), byteArrayOf(2))
+        backend.replies.getValue(other)(reply)
+        requireEquals(reply, second.getNow(null), "next adopted row completed")
+        backend.replies.getValue(launchUrl)(reply)
+        queue.removeFirst().invoke()
+        requireEquals(listOf(1L), delivered, "ordinary dispatch completed once")
+        check(owner.tracker.isSettled(false))
+    }
+
+    private fun testManifestWorkerRefusal() {
+        val backend = LaunchBackend()
+        val transport = HttpTransport(backend, false)
+        val cache = launchCache(launchUrl)
+        check(cache.startExlsPreload(transport) { throw LinkageError() }.isDone)
+        check(cache.startExlsPreload(transport) { false }.isDone)
+
+        fun noPreload(open: () -> java.io.InputStream) {
+            val preload = ExactPreloadCache { name ->
+                if (name != "launch.exls") throw IOException()
+                open()
+            }
+            check(preload.startExlsPreload(transport) { it(); true }.isDone)
+            check(preload.take("POST", launchUrl, launchHeaders, requestBody) == null)
+        }
+        noPreload { throw java.io.FileNotFoundException() }
+        noPreload { throw IOException() }
+        noPreload { throw LinkageError() }
+        noPreload { "broken".byteInputStream() }
+        val deferred = "EXLS".toByteArray() + byteArrayOf(1, 0, 2, 0) + ByteArray(9)
+        noPreload { deferred.inputStream() }
+        check(backend.calls.isEmpty())
+    }
+
+    private fun testClaimDuringBackendStartup() {
+        val second = "$launchUrl/second"
+        val cache = launchCache(launchUrl, second, "$launchUrl/unused")
+        val backend = LaunchBackend()
+        lateinit var runIo: () -> Unit
+        val ready = cache.startExlsPreload(HttpTransport(backend, false)) { runIo = it; true }
+        lateinit var adopted: CompletableFuture<HttpReply>
+        backend.onStart = {
+            backend.onStart = {}
+            requireTrue(ready.isDone) { "session boot waits for backend startup" }
+            val first = cache.take("POST", launchUrl, launchHeaders, requestBody)!!
+            first.cancel(false)
+            adopted = cache.take("POST", second, launchHeaders, requestBody.copyOf())!!
+            cache.finishLaunch()
+        }
+        runIo()
+        requireEquals(listOf(launchUrl, second), backend.calls, "skip unclaimed row after first drain")
+        requireEquals(listOf(launchUrl), backend.cancelled, "cancel during handle installation")
+        val reply = HttpReply(200, emptyList(), byteArrayOf(2))
+        backend.replies.getValue(second)(reply)
+        requireEquals(reply, adopted.getNow(null), "adoption before dispatch survives first drain")
     }
 
     private fun testAbortAdoptedLaunchRequest() {
@@ -143,6 +239,7 @@ object HttpTransportTest {
         val cache = launchCache(launchUrl, launchUrl)
         cache.startExlsPreload(transport) { it(); true }.get(2, TimeUnit.SECONDS)
         requireEquals(listOf(launchUrl), backend.calls, "duplicate launch row coalesced")
+        backend.sentBody!!.fill(0)
         requireEquals(null, cache.take("POST", launchUrl, launchHeaders, byteArrayOf(0)), "distinct query")
         val adopted = cache.take("POST", launchUrl, launchHeaders, requestBody)!!
         requireEquals(null, cache.take("POST", launchUrl, launchHeaders, requestBody), "single adoption")
@@ -151,11 +248,15 @@ object HttpTransportTest {
             { _, _, _ -> error("late failure") },
         )
         val tasks = ArrayDeque<() -> Unit>()
-        coordinator.dispatchPreloaded(41L, adopted, { tasks.addLast(it) }, { error("late drain") })
+        coordinator.dispatch(
+            41L, "POST", launchUrl, launchHeaders, requestBody,
+            scheduleOwner = { tasks.addLast(it) }, onAfterReply = { error("late drain") }, preload = adopted,
+        )
         requireTrue(coordinator.abortOnOwner(41L)) { "abort did not retire adopted loading state" }
         requireTrue(!coordinator.abortOnOwner(41L)) { "repeated abort retired twice" }
         requireEquals(listOf(launchUrl), backend.cancelled, "abort reached actual launch request")
         while (tasks.isNotEmpty()) tasks.removeFirst().invoke()
+        requireEquals(listOf(launchUrl), backend.calls, "no retry after abort")
         requireTrue(coordinator.tracker.isSettled(false)) { "launch still waiting for cancelled POST" }
     }
 
@@ -181,12 +282,59 @@ object HttpTransportTest {
         requireEquals(late.calls, late.cancelled, "teardown during dispatch cancels late handle")
     }
 
+    private fun testCancelDuringSetupSendsNoBody() {
+        // One worker means the control POST cannot start until the cancelled task has exited.
+        val backend = PooledUrlConnectionBackend(parallelism = 1)
+        val loopback = InetSocketAddress("127.0.0.1", 0)
+        val server = com.sun.net.httpserver.HttpServer.create(loopback, 0)
+        val cancelled = ServerSocketChannel.open().bind(loopback)
+        val replies = AtomicInteger()
+        server.createContext("/") {
+            it.use { exchange ->
+                val valid = exchange.requestMethod == "POST" &&
+                    exchange.requestBody.readBytes().contentEquals(requestBody)
+                exchange.sendResponseHeaders(if (valid) 204 else 400, -1)
+            }
+        }
+        server.start()
+        try {
+            val inSetup = CountDownLatch(1)
+            val headers = object : AbstractList<Pair<String, String>>() {
+                override val size = 1
+                override fun get(index: Int): Pair<String, String> {
+                    inSetup.countDown()
+                    // Taking the monitor preserves the interrupt from cancel().
+                    return synchronized(this) { "X-Fixture" to "local" }
+                }
+            }
+            synchronized(headers) {
+                val url = "http://127.0.0.1:${cancelled.socket().localPort}/cancelled"
+                val handle = backend.execute("POST", url, headers, requestBody, 1024, HTTP_PRIORITY_NORMAL) {
+                    replies.incrementAndGet()
+                }
+                requireTrue(inSetup.await(5, TimeUnit.SECONDS)) { "worker never reached header setup" }
+                handle.cancel()
+            }
+            val control = CompletableFuture<HttpReply>()
+            val url = "http://127.0.0.1:${server.address.port}/control"
+            backend.execute("POST", url, emptyList(), requestBody, 1024, HTTP_PRIORITY_NORMAL) { control.complete(it) }
+            requireEquals(204, control.get(5, TimeUnit.SECONDS).status, "control POST status")
+            cancelled.configureBlocking(false)
+            cancelled.accept()?.use { throw AssertionError("cancelled POST opened a connection") }
+            requireEquals(0, replies.get(), "replies delivered after cancel()")
+        } finally {
+            backend.shutdown()
+            cancelled.close()
+            server.stop(0)
+        }
+    }
+
     /** Pass the output of gen-launch-exls for apps/shop to replay its real launch request. */
     private fun testShopPost(path: String) {
         val bytes = java.io.File(path).readBytes()
-        val home = ExlsReader.decode(bytes, allowCleartextHttp = false)!!.preUrlRows.single()
+        val home = ExlsReader.decode(bytes, allowCleartextHttp = false)!!.single()
         requireEquals("https://shop.example/api", home.url, "Shop origin before loopback rewrite")
-        val server = com.sun.net.httpserver.HttpServer.create(java.net.InetSocketAddress("127.0.0.1", 0), 0)
+        val server = com.sun.net.httpserver.HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
         val transport = HttpTransport(PooledUrlConnectionBackend(), ownsBackend = true)
         val requests = AtomicInteger()
         val received = CompletableFuture<ByteArray>()
@@ -210,8 +358,8 @@ object HttpTransportTest {
                     else -> throw IOException()
                 }
             }
-            val launch = cache.startExlsPreload(transport) { it(); true }.get(2, TimeUnit.SECONDS)!!
-            val row = launch.preUrlRows.single()
+            check(cache.startExlsPreload(transport) { it(); true }.isDone)
+            val row = home
             val future = cache.take(row.method, row.url, row.headers, row.body)!!
             cache.finishLaunch()
             val delivered = CompletableFuture<HttpReply>()
@@ -220,7 +368,10 @@ object HttpTransportTest {
                 { _, _, _ -> error("Shop launch failed") },
             )
             val queue = java.util.concurrent.LinkedBlockingQueue<() -> Unit>()
-            coordinator.dispatchPreloaded(1L, future, { queue.add(it) }, {})
+            coordinator.dispatch(
+                1L, row.method, cache.rewriteOrigin(row.url), row.headers, row.body,
+                scheduleOwner = { queue.add(it) }, onAfterReply = {}, preload = future,
+            )
             queue.poll(5, TimeUnit.SECONDS)?.invoke() ?: error("missing Shop reply")
             requireTrue(received.get(2, TimeUnit.SECONDS).contentEquals(row.body)) { "changed POST body" }
             val reply = delivered.get(2, TimeUnit.SECONDS)
@@ -454,9 +605,9 @@ object HttpTransportTest {
         )
 
         val preload = CompletableFuture<HttpReply>()
-        coordinator.dispatchPreloaded(
-            id = 20L,
-            future = preload,
+        coordinator.dispatch(
+            20L, "POST", launchUrl, launchHeaders, requestBody,
+            preload = preload,
             scheduleOwner = { ownerQueue.addLast(it) },
             onAfterReply = {},
         )
@@ -546,9 +697,9 @@ object HttpTransportTest {
         )
         val failedFuture = CompletableFuture<HttpReply>()
         failedFuture.completeExceptionally(SocketTimeoutException(rawExceptionMessage))
-        preloadCoordinator.dispatchPreloaded(
-            id = 43L,
-            future = failedFuture,
+        preloadCoordinator.dispatch(
+            43L, "POST", launchUrl, launchHeaders, requestBody,
+            preload = failedFuture,
             scheduleOwner = { it() },
             onAfterReply = {},
         )

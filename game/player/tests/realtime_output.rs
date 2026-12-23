@@ -599,7 +599,7 @@ fn master_volume_survives_silent_interruptions_and_route_changes() {
         assert_eq!(full.render_interleaved_realtime(&mut stereo, rate), 0);
         assert_eq!(quiet.render_planar_realtime(&mut left, &mut right, rate), 0);
         assert!(stereo.iter().any(|&s| s.abs() > 0.01));
-        for (i, pair) in stereo.chunks_exact(2).enumerate() {
+        for (i, pair) in stereo.as_chunks::<2>().0.iter().enumerate() {
             assert_eq!([left[i], right[i]], [pair[0] * gain, pair[1] * gain]);
         }
         assert_eq!(

@@ -22,14 +22,20 @@ fn missing_and_invalid_state_paths_never_match_none() {
     let s = script::scripted("paths", source, None).unwrap().remove(0);
     let plan = compile(&s.case).unwrap();
     let (lines, _) = observe::run(plan.clone(), Oracle::for_case(&plan, &s.case), &[]);
-    assert_eq!(
-        crate::state_path::value(&plan, &lines, "gateway.matrix.0.1"),
-        Some(observe::number(2.0).as_str())
-    );
-    assert_eq!(
-        crate::state_path::value(&plan, &lines, "gateway.rows.1.absent"),
-        Some(observe::number(9.0).as_str())
-    );
+    for (path, number) in [
+        ("gateway.matrix.0.1", 2.0),
+        ("gateway.rows.1.absent", 9.0),
+        // A final `length` on a list is its count (LLP 1172.025.000).
+        ("gateway.rows.length", 2.0),
+        ("gateway.matrix.1.length", 1.0),
+        ("held.rows.length", 2.0),
+    ] {
+        assert_eq!(
+            crate::state_path::value(&plan, &lines, path).as_deref(),
+            Some(observe::number(number).as_str()),
+            "{path}"
+        );
+    }
     assert!(crate::state_path::value(&plan, &lines, "remote.state").is_some());
     for path in [
         "unknown",
@@ -40,7 +46,8 @@ fn missing_and_invalid_state_paths_never_match_none() {
         "gateway.rows.-1",
         "gateway.rows.+0",
         "gateway.rows.01",
-        "gateway.rows.length",
+        "gateway.rows.length.count",
+        "gateway.phase.note.length",
         "gateway.matrix.0.9",
         "gateway.phase.state.field",
         "gateway.phase.absent.field",
@@ -117,7 +124,7 @@ fn state_paths_match_on_runner_and_lean_observations() {
             crate::expectations_on(s, &plan, &lines).unwrap();
             let last = crate::chunks(&lines).last().copied().unwrap();
             assert_eq!(
-                crate::state_path::value(&plan, last, "held.phase.state"),
+                crate::state_path::value(&plan, last, "held.phase.state").as_deref(),
                 Some(
                     observe::quote(if s.delivery.until_met == 0 {
                         "idle"
@@ -946,5 +953,54 @@ test "values":
             test.delivery.stopped
         );
         assert_eq!(crate::expectations(&test).is_ok(), passes, "{expect}");
+    }
+}
+
+#[test]
+fn state_expectations_count_lists_and_compare_numbers_as_the_session_does() {
+    let source = r#"component App:
+  state rows = [1, 2]
+  state blank: string[] = []
+  state z = 0
+  derive held = some(z)
+  derive scores = [some(z), some(1)]
+  action flip:
+    z = -z
+  view:
+    button "flip" testId="flip" press=flip
+test "counts and signed zero":
+  expect state rows.length == 2
+  expect state rows.length in 2 3
+  expect state rows.length >= 1
+  expect state blank.length <= 0
+  clock until state rows.length == 2 within 100
+  tap "flip"
+  expect state z == 0
+  expect state z in 0 1
+  expect state z == -0
+  clock until state z == 0 within 100
+  expect state rows.0 == 1
+  expect state held == some(0)
+  expect state scores in [] [some(0), some(1)]
+test "wrong count":
+  expect state rows.length == 3
+test "wrong number":
+  tap "flip"
+  expect state z == 1
+test "past the count":
+  expect state rows.length.0 == 2
+test "missing wrapper":
+  tap "flip"
+  expect state scores == [0, some(1)]
+"#;
+    let scripts = script::scripted("state", source, None).unwrap();
+    assert_eq!(scripts.len(), 5);
+    for s in &scripts {
+        assert_eq!(s.delivery.stopped, None, "{}", s.case.name);
+    }
+    assert_eq!(scripts[0].delivery.until_met, 2);
+    crate::expectations(&scripts[0]).unwrap();
+    for s in &scripts[1..] {
+        assert!(crate::expectations(s).is_err(), "{}", s.case.name);
     }
 }

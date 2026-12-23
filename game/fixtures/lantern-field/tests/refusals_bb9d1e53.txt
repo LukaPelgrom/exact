@@ -64,7 +64,8 @@ clips.no_clip	ClipId(42) is of no clip in the library, which holds 0; take an id
 clips.no_space	SpaceId(42) is of no blend space in the library, which holds 0; take an id from `Library::space_id` or `SpaceId::of`
 clips.fade_missing	Entity { index: 3, generation: 1 } has no `Playing` to fade from; insert one, or insert `to` itself
 clips.blend_fraction	a blend at fraction 0x100000001, past one (0x100000000); seek to at most one
-clips.play_phase	a run of `walk` is at phase 0xb0000, past the clip's 10 ticks; seek to at most its clip's length in 16.16 fixed point
+clips.play_phase	a run of `walk` is at tick 10.75, past the clip's 10 ticks; seek to at most its clip's length in 16.16 fixed point
+clips.play_phase_just_past	a run of `walk` is at tick 10.000015258789063, past the clip's 10 ticks; seek to at most its clip's length in 16.16 fixed point
 clips.missing_transform	Entity { index: 0, generation: 0 } runs `move`, whose root channel moves its entity, and has no `Transform`: give it a `Transform`, or run a clip without a root
 clips.channel_kind	channel `speed` of clip `walk` holds a Number, read as a Vec3; read it as the kind it holds
 clips.blend_param_step	blend space `loco` at [NaN, 0.0]: give it a finite parameter

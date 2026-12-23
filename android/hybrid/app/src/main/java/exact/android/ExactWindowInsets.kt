@@ -15,6 +15,11 @@ internal data class WindowSample(
     val bottom: Float, val left: Float, val keyboard: Float,
 )
 
+internal fun keyboardHeight(imeBottom: Int, navigationBottom: Int, height: Float, top: Float, density: Float): Float {
+    val available = ((height - top) * density).roundToInt()
+    return if (imeBottom > navigationBottom && imeBottom < available) imeBottom / density else 0f
+}
+
 /** UI-thread window measurements. Only immutable samples cross to the session owner. */
 internal class ExactWindowInsets(
     private val activity: Activity,
@@ -25,7 +30,8 @@ internal class ExactWindowInsets(
     private var right = 0f
     private var bottom = 0f
     private var left = 0f
-    private var keyboard = 0f
+    private var imeBottom = 0
+    private var navigationBottom = 0
     private val safeTypes: Int
         get() = WindowInsets.Type.systemBars() or WindowInsets.Type.displayCutout()
 
@@ -66,7 +72,9 @@ internal class ExactWindowInsets(
         root.setOnApplyWindowInsetsListener { view, insets ->
             if (Build.VERSION.SDK_INT >= 30) {
                 readSafeArea(insets.getInsets(safeTypes))
-                keyboard = insets.getInsets(WindowInsets.Type.ime()).bottom / density
+                val ime = WindowInsets.Type.ime()
+                imeBottom = if (insets.isVisible(ime)) insets.getInsets(ime).bottom else 0
+                navigationBottom = insets.getInsets(WindowInsets.Type.navigationBars()).bottom
             } else {
                 readLegacyInsets(insets)
             }
@@ -89,6 +97,7 @@ internal class ExactWindowInsets(
 
     private fun sample(width: Float, height: Float, previous: WindowSample? = null): WindowSample {
         val font = windowFont(activity.resources.displayMetrics, previous)
+        val keyboard = keyboardHeight(imeBottom, navigationBottom, height, top, density)
         return WindowSample(width, height, font, top, right, bottom, left, keyboard)
     }
 

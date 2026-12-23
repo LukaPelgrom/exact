@@ -8,6 +8,16 @@ use exact_core_plan::{literal_value, presentation};
 use exact_plan::{Plan, Value};
 use exact_schema::{NodeType, PropId, StyleId};
 
+pub fn single_list_reorder(plan: &Plan) -> bool {
+    super::native_property(plan, &[PropId::ReorderFor])
+        && plan.nodes.iter().any(|node| {
+            exact_core_plan::handles(plan, &node, exact_plan::EventKind::Reorderdrop)
+                && crate::admit::last_prop(plan, &node, PropId::ReorderGroup)
+                    .and_then(|b| b.direct_text(plan))
+                    .is_none_or(str::is_empty)
+        })
+}
+
 pub fn plan_uses_form_controls(plan: &Plan) -> bool {
     plan.nodes.iter().any(|n| {
         n.node_type == NodeType::Control as u8
@@ -22,9 +32,7 @@ pub fn plan_uses_form_controls(plan: &Plan) -> bool {
 // The scene carries the role and selection, but no per-node appearance override.
 // A custom face excludes only its own family, so custom radios can coexist with plain tabs.
 pub fn plan_uses_segments(plan: &Plan, group: &str, item: &str, state: PropId) -> bool {
-    if !super::native_property(plan, &[state]) {
-        return false;
-    }
+    return_if!(!super::native_property(plan, &[state]) => false);
     let mut has_group = false;
     for node in plan.nodes.iter() {
         for role in node_props(plan, &node).filter(|b| b.id == PropId::AccessibilityRole as u16) {
@@ -34,9 +42,7 @@ pub fn plan_uses_segments(plan: &Plan, group: &str, item: &str, state: PropId) -
                     b.id == StyleId::Appearance as u16
                         && super::literal_string(plan, b.expr) != Some("auto")
                 });
-                if custom {
-                    return false;
-                }
+                return_if!(custom => false);
                 has_group |= name != Some(item);
             }
         }
@@ -75,13 +81,9 @@ pub fn worker_font_weights(plan: &Plan) -> Vec<u32> {
         .iter()
         .filter(|b| b.is_style(StyleId::FontWeight))
     {
-        let Some(choices) = exact_core_plan::literal_numbers(plan, &b) else {
-            return Vec::new();
-        };
+        let_or_return!(Some(choices) = exact_core_plan::literal_numbers(plan, &b) => Vec::new());
         weights.extend(choices.into_iter().map(|n| (n as u32).clamp(100, 900)));
-        if weights.len() > 9 {
-            return Vec::new();
-        }
+        return_if!(weights.len() > 9 => Vec::new());
     }
     weights.into_iter().collect()
 }

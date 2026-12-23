@@ -75,6 +75,80 @@ fn an_image_shows_the_picture_given_for_its_source() {
 }
 
 #[test]
+#[cfg(feature = "smooth-pictures")]
+fn seeded_still_provider_filters_coverage_before_opacity_and_keeps_the_crop() {
+    let (mut host, _) = boot(
+        r#"component App
+  view
+    column
+      image "scope" width=5 height=3 object-fit="fill" aria-label="Wide"
+      column width=3 height=3 overflow="hidden"
+        image "scope" width=5 height=3 object-fit="fill" aria-label="Cut"
+      image "scope" width=3 height=1 opacity=0.5 object-fit="fill" aria-label="Half"
+      image "scope" width=2 height=1 aria-label="Exact"
+      image "scope" width=1 height=1 object-fit="fill" aria-label="Small"
+"#,
+    );
+    let provide = || {
+        Some(Picture {
+            width: 2,
+            height: 1,
+            pixels: vec![0xff00_00ff, 0x00ff_0000],
+        })
+    };
+    host.smooth_pictures_with(Box::new(move |_| provide()));
+    let frame = host.frame().unwrap();
+    let pixel = |x, y| frame.pixel(x, y).unwrap() & 0xff_ffff;
+    assert_eq!(pixel(0, 0), 0xff_0000);
+    assert_eq!(pixel(2, 1), 0xff_7f7f);
+    assert_eq!(pixel(4, 2), 0xff_ffff);
+    for x in 0..3 {
+        assert_eq!(pixel(x, 4), pixel(x, 1));
+    }
+    assert_eq!(pixel(3, 4), 0xff_ffff);
+    assert_eq!(pixel(1, 6), 0xff_bfbf);
+    assert_eq!([pixel(0, 7), pixel(1, 7)], [0xff_0000, 0xff_ffff]);
+    assert_eq!(pixel(0, 8), 0xff_7f7f);
+    let mut expected = frame.pixels.clone();
+    host.pictures_with(Box::new(move |_| provide()));
+    assert_eq!(at(&mut host, 2, 1), 0xff_0000);
+    if !cfg!(feature = "smooth-view-pictures") {
+        expected.clone_from(&host.frame().unwrap().pixels);
+    }
+    let view = host.view();
+    let native = paint_native(&view, Surface::default(), &mut |_, _, _| false);
+    assert_eq!(native.frame.pixels, expected);
+    assert_eq!(exact_linux::paint::paint(&view).frame.pixels, expected);
+}
+
+#[test]
+#[cfg(feature = "smooth-pictures")]
+fn seeded_still_provider_blends_both_axes_inside_a_rounded_mask() {
+    let (mut host, _) = boot(
+        r#"component App
+  view
+    image "scope" width=7 height=5 object-fit="fill" border-radius=2 aria-label="Corners"
+"#,
+    );
+    host.smooth_pictures_with(Box::new(|_| {
+        Some(Picture {
+            width: 2,
+            height: 2,
+            pixels: vec![0xff00_00ff, 0x00ff_00ff, 0x0000_ffff, 0x0000_00ff],
+        })
+    }));
+    let frame = host.frame().unwrap();
+    let pixel = |x, y| frame.pixel(x, y).unwrap() & 0xff_ffff;
+    assert_eq!(pixel(0, 0), 0xff_ffff);
+    assert_eq!(pixel(3, 0), 0x80_8000);
+    assert_eq!(pixel(0, 2), 0x80_0080);
+    assert_eq!(pixel(3, 2), 0x40_4040);
+    assert_eq!(pixel(6, 2), 0x00_8000);
+    assert_eq!(pixel(3, 4), 0x00_0080);
+    assert_eq!(pixel(6, 4), 0xff_ffff);
+}
+
+#[test]
 fn the_same_picture_fits_each_box_and_stays_inside_it() {
     let (mut host, drawn) = boot(
         r#"component App

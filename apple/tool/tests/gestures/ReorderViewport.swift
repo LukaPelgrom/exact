@@ -15,13 +15,14 @@
 }
 
 @MainActor final class ResetHost {
-  var reorderContact = ReorderContact()
+  @MainActor struct State { var contact = ReorderContact() }
+  var reorder = State()
   var raw: ResetHost? { self }
   var sample: (() -> Bool)!
   var cancelled = false
 
   func refreshReorder(now: Double, inputHandle: UInt64) -> Bool {
-    precondition(reorderContact.allowsAction && inputHandle == 42)
+    precondition(reorder.contact.allowsAction && inputHandle == 42)
     return sample()
   }
 }
@@ -125,7 +126,7 @@
       let host = ResetHost()
       grip.hostSession = host
       grip.activeTouch = UITouch()
-      precondition(host.reorderContact.pointer(for: grip, begin: true) != nil)
+      precondition(host.reorder.contact.pointer(for: grip, begin: true) != nil)
       var sampled = false
       host.sample = {
         sampled = true
@@ -139,7 +140,7 @@
       grip.reset()
       precondition(sampled, "reset skipped the last viewport sample")
       precondition(host.cancelled != covered, "reset cancelled a second time")
-      precondition(grip.activeTouch == nil && host.reorderContact.allowsAction)
+      precondition(grip.activeTouch == nil && host.reorder.contact.allowsAction)
     }
     checkClipping(root, parent, list, row)
     let first = ProbeGrip(target: nil, action: nil)

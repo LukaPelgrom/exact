@@ -341,7 +341,9 @@ func hasRefreshControl(_: SessionView, _: UIScrollView) -> Bool { false }
 @MainActor func applyTextSelection(
   _ host: SessionView, _ id: UInt32, _ view: UIView, _ enabled: Bool
 ) {}
-@MainActor func refreshFitDetents(_ host: SessionView, _ geometry: [UInt32]) {}
+@MainActor func refreshFitDetents(
+  _ host: SessionView, _ frames: Set<UInt32>, _ touched: Set<UInt32>
+) {}
 @MainActor func addVectorTouched(_ touched: inout Set<UInt32>, _ rev: Revision, _ snap: Snapshot) {}
 @MainActor func addGlyphTextTouched(_ touched: inout Set<UInt32>, _ rev: Revision) {}
 @MainActor func bindSpringLink(_ host: SessionView, _ view: UIView, _ node: ExactSceneNode?) {}
@@ -390,6 +392,7 @@ final class SessionView: UIView {
   func poolRemovedView(_ id: UInt32, _ view: UIView) -> Bool { false }
   func takePooledView(_ type: UIView.Type) -> UIView? { nil }
   func isNonInteractiveTextView(_ view: UIView) -> Bool { view is UILabel }
+  func updateShortcutMenu(_: Revision, _: Bool, _: [UInt32]) {}
   func updateDocumentTitle(contextChanged: Bool, revision: SceneRevision) {}
   func mountOrder(_ ids: [UInt32]) -> [UInt32] { ids }
   func syncReorderScene() {}
@@ -437,6 +440,9 @@ final class SessionView: UIView {
   func baseAccessibility(_ root: UInt32?, forAutomation: Bool) -> [Any] { [] }
   func headingFont(_ id: UInt32) -> UIFont? { nil }
   func clearDepartingLayers() {}
+  func applyViewlessHint(_: ExactSceneNode, _: Snapshot) {}
+  func applyControlHint(_ view: UIView, _ node: ExactSceneNode, _ scene: Snapshot) {}
+  func retireAccess(_ id: UInt32) {}
   func presentAccess(_ view: UIView, _ id: UInt32, inert: Bool? = nil) {}
   func announceModal() {}
   func frameView(_ view: UIView, _ frame: CGRect) { view.frame = frame }

@@ -1,5 +1,6 @@
 //! Authored fields retained with one node. A text-only node has no field allocation.
 use super::{columns, CoreFault, Handle, Pool, Text};
+use crate::{scene_names::Names, style_ir::StylePropId, SlotId, SplitSites, Turn};
 use alloc::{boxed::Box, rc::Rc, vec::Vec};
 #[path = "scene_delta_styles.rs"]
 mod styles;
@@ -479,7 +480,7 @@ pub enum Field {
     Text,
     Role,
     Heading,
-    Style(crate::style_ir::StylePropId, bool),
+    Style(StylePropId, bool),
     String(StringProperty),
     /// A carried column: its property ordinal in the kernel schema and its kind.
     Column(u16, columns::Kind),
@@ -491,19 +492,14 @@ impl Field {
     /// A controlled editor projects its value and placeholder into layout only
     /// after its literal sizing mode is known, in both static and keyed mounts.
     pub fn push_binding<T>(self, fields: &mut Vec<T>, binding: T) {
-        if cfg!(exact_native)
-            && matches!(
-                self,
-                Self::Style(crate::style_ir::StylePropId::FIELD_SIZING, _)
-            )
-        {
+        if cfg!(exact_native) && matches!(self, Self::Style(StylePropId::FIELD_SIZING, _)) {
             fields.insert(0, binding);
         } else {
             fields.push(binding);
         }
     }
 
-    pub fn border(ordinal: u16, p: crate::style_ir::StylePropId, written: bool) -> Option<Self> {
+    pub fn border(ordinal: u16, p: StylePropId, written: bool) -> Option<Self> {
         if p.border_width_side().is_none() && p.border_style_side().is_none() {
             return None;
         }
@@ -521,8 +517,8 @@ impl Field {
 
     pub fn set_string(
         self,
-        turn: &mut crate::Turn<'_>,
-        id: crate::SlotId,
+        turn: &mut Turn<'_>,
+        id: SlotId,
         text: &str,
         roles: &[(&str, u32)],
     ) -> Result<(), CoreFault> {
@@ -566,9 +562,9 @@ pub enum Operand<'a> {
 impl Field {
     pub fn publish(
         self,
-        turn: &mut crate::Turn<'_>,
-        names: &mut crate::scene_names::Names,
-        id: crate::SlotId,
+        turn: &mut Turn<'_>,
+        names: &mut Names,
+        id: SlotId,
         value: Option<Operand<'_>>,
         roles: &[(&str, u32)],
     ) -> Result<(), CoreFault> {
@@ -576,19 +572,16 @@ impl Field {
     }
     pub fn publish_selected<const STYLES: bool>(
         self,
-        turn: &mut crate::Turn<'_>,
-        names: &mut crate::scene_names::Names,
-        id: crate::SlotId,
+        turn: &mut Turn<'_>,
+        names: &mut Names,
+        id: SlotId,
         value: Option<Operand<'_>>,
         roles: &[(&str, u32)],
     ) -> Result<(), CoreFault> {
         // The name index changes only after the property write has accepted the node.
         let (field, edge) = match self {
             Self::Border { ordinal, property } if STYLES => (
-                Self::Style(
-                    crate::style_ir::StylePropId(u16::from(property & 127)),
-                    property & 128 != 0,
-                ),
+                Self::Style(StylePropId(u16::from(property & 127)), property & 128 != 0),
                 Some(ordinal),
             ),
             field => (field, None),
@@ -804,12 +797,6 @@ impl super::TextNode {
             face: layout.text.face,
         })
     }
-    pub fn paint_position(&self) -> Option<(bool, bool)> {
-        self.paint_position_with_tint(false)
-    }
-    pub fn paint_position_with_tint(&self, tinted_image: bool) -> Option<(bool, bool)> {
-        self.paint_position_for(tinted_image, true)
-    }
     #[inline]
     pub fn paint_position_for(
         &self,
@@ -851,12 +838,12 @@ pub struct Typography {
     pub face: crate::style_ir::TextFace,
 }
 
-impl crate::Turn<'_> {
+impl Turn<'_> {
     /// Collect mounted and in-turn staged split-pane sites (`NavigationKey` panes,
     /// `navigationSplit="placeholder"` boxes, and `NavigationBack` outlets) before
     /// `flush_layout()` so per-column width constraints apply in one layout turn
     /// (`LLP 1212.003` D1, `P1`).
-    pub fn split_sites(&self, split_prop: u16, presentation: u16) -> crate::SplitSites {
+    pub fn split_sites(&self, split_prop: u16, presentation: u16) -> SplitSites {
         use crate::{journal::Write, SlotId};
         use alloc::collections::{BTreeMap, BTreeSet};
         use columns::Value as ColValue;
@@ -935,7 +922,7 @@ impl crate::Turn<'_> {
                 _ => {}
             }
         }
-        crate::SplitSites {
+        SplitSites {
             keyed: keyed.into_iter().collect(),
             presentations,
             placeholders: placeholders.into_iter().collect(),

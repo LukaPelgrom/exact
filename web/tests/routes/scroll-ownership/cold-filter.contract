@@ -1,0 +1,19 @@
+routes nav:
+  home "/" ?filter: string = "" render=build
+  item "/items/:id" render=request
+
+component Filter:
+  state count = 0
+  action increment:
+    count = count + 1
+  action follow(url: string):
+    nav = replace(nav, url)
+  view:
+    column navigationKey="main" navigate=follow:
+      text top(nav).url testId="route"
+      link "Filter" href="/?filter=new" testId="filter"
+      button press=increment:
+        text count.toString()
+      if top(nav).name == "item":
+        text "Item"
+      text "Page extent" height=2400 min-height=2400

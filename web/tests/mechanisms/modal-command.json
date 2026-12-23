@@ -8,6 +8,6 @@
     "read": "text",
     "selection": "commands.rs:enabled; commands.rs:ROWS(showModal)",
     "value": "Modal",
-    "view": "      button press=reveal@\n        text \"Reveal\"\n      dialog id=\"dialog@\"\n        text \"Modal\" testId=\"@\"\n"
+    "view": "      button press=reveal@\n        text \"Reveal\"\n      dialog id=\"dialog@\" aria-label=\"Modal\"\n        text \"Modal\" testId=\"@\"\n"
   }
 }

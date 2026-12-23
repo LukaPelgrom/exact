@@ -17,6 +17,11 @@ pub(crate) const MAX_TREE_DEPTH: usize = 100;
 impl Parser<'_> {
     #[inline(never)]
     pub(super) fn record_expression(&mut self, start: usize, expr: &mut Expr) {
+        // `.toggle(x)` without a cap desugars to a `let`, which takes no id,
+        // as the one inside a capped toggle's `slice` takes none.
+        if matches!(expr, Expr::Let { .. } | Expr::Typed(..)) {
+            return;
+        }
         let range = (self.tokens[start].span, self.tokens[self.pos - 1].span);
         if let Some(id) = expr.expression_id() {
             self.expression_ranges[id.get() as usize - 1] = range;
@@ -182,6 +187,10 @@ impl Parser<'_> {
                 unreachable!();
             }
             if self.at_punct("/-") {
+                // A braced match can omit the comma before the next case.
+                if matches!(self.peek2(), TokenKind::Ident(word) if word == "case") {
+                    break;
+                }
                 return self.err(
                     "syntax-slashdash-placement",
                     "`/-` disables a whole declaration, member, view node, or list item — not a binary operand",
@@ -316,6 +325,7 @@ impl Parser<'_> {
             }
             if self.eat_punct("?.") {
                 let (field, span) = self.field_name()?;
+                self.refuse_optional_call(&field, span)?;
                 self.built(self.last, span)?;
                 e = self.build_optional_member(e, field, span);
                 self.record_expression(start, &mut e);
@@ -697,39 +707,7 @@ impl Parser<'_> {
             return self.slate_indented_match_expr(subject, below, span);
         }
         self.expect_punct("{")?;
-        self.skip_newlines();
-        if self.at_ident("else") || self.is_enum_match_ahead() {
-            return self.enum_match_expr(subject, below, span);
-        }
-        self.expect_word("case")?;
-        self.case_word("some")?;
-        self.expect_punct("(")?;
-        let var = self.named_ident(span)?;
-        self.expect_punct(")")?;
-        self.expect_punct("=>")?;
-        self.skip_newlines();
-        let some = self.expr()?;
-        let below = below.max(self.last);
-        self.skip_newlines();
-        self.expect_punct(",")?;
-        self.skip_newlines();
-        self.expect_word("case")?;
-        self.case_word("none")?;
-        self.expect_punct("=>")?;
-        self.skip_newlines();
-        let none = self.expr()?;
-        self.built(below.max(self.last), span)?;
-        self.skip_newlines();
-        self.eat_punct(",");
-        self.skip_newlines();
-        self.expect_punct("}")?;
-        Ok(Expr::Match {
-            subject: Box::new(subject),
-            var,
-            some: Box::new(some),
-            none: Box::new(none),
-            span,
-        })
+        self.braced_match_expr(subject, below, span)
     }
 
     #[inline(never)]

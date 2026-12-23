@@ -40,7 +40,7 @@ impl IosAdmissionRefusal {
     }
 }
 
-const ROTATION_HINT: &str = "On macOS, use a literal rotation around z. On iOS, use one rotate declaration with a literal angle or a Boolean choice between literal angles. If the guard reads a component prop, rotate a wrapper in the caller. Give the dataset literal keys and vary only their values. On a gesture node, rotate around the z axis. Move nonzero rotations off the transformDragFor handle and its ancestors.";
+const ROTATION_HINT: &str = "Use one `rotate` declaration with a literal angle or a Boolean choice between literal angles. On macOS and on iOS gesture nodes, rotate around the z axis. If the guard reads a component prop, rotate a wrapper in the caller. Give the dataset literal keys and vary only their values. Move nonzero rotations off the transformDragFor handle and its ancestors.";
 
 const TRANSITION_HINT: &str = "Use a literal transition list or `none`. On iOS, you can choose among literal lists with the same properties and delay per property. Vary only duration and supported easing, such as `linear` or `ease-out`.";
 
@@ -66,13 +66,11 @@ pub fn format_refusal_guidance(raw: &str) -> (Option<String>, Option<String>) {
         ("handlers.refresh-target", "attach `refresh=` only on `<scroll>` or `<list>` nodes"),
         ("value.prop.navigationDetent", "use ascending space-separated sheet heights such as `medium large`, `45% large`, `300 large` or `fit-content large` in every branch"),
         ("value.prop.navigationGrabber", "choose `visible`, `hidden` or `auto` in every branch"),
-        ("prop.navigationDetent", "set `navigationDetent` on a dialog sheet or declare `detents` on the modal route"),
-        ("prop.navigationGrabber", "set `navigationGrabber` on a dialog sheet or the keyed root of a sheet route"),
+        ("prop.navigationDetent", "set `navigationDetent` on a dialog sheet or named panel, or declare `detents` on a modal route. An adaptive panel needs explicit sheet heights without fit-content"),
+        ("prop.navigationGrabber", "set `navigationGrabber` on a dialog sheet, an adaptive panel with explicit heights or a keyed sheet route"),
         ("prop.refreshing-target", "attach `refreshing=` only on `<scroll>` or `<list>` nodes"),
     ] {
-        if raw.contains(key) {
-            return (Some(key.into()), Some(hint.into()));
-        }
+        return_if!(raw.contains(key) => (Some(key.into()), Some(hint.into())));
     }
     (None, None)
 }
@@ -81,21 +79,43 @@ pub fn format_refusal_guidance(raw: &str) -> (Option<String>, Option<String>) {
 #[cfg(test)]
 pub(crate) use link::emit_uikit as ios_links;
 
-pub(crate) fn paint_sites(
+fn paint_sites(
     plan: &Plan,
-    gaps: &[exact_plan::BindingsId],
+    gaps: &[exact_core_plan::AdmissionSite],
 ) -> Vec<(NodesId, exact_plan::BindingsId)> {
+    use exact_core_plan::AdmissionSite::{Binding, NodeBinding};
     let gaps: BTreeSet<_> = gaps.iter().copied().collect();
     plan.nodes
         .iter()
         .enumerate()
-        .flat_map(|(i, node)| {
-            node.bindings
-                .iter()
-                .filter(|id| gaps.contains(id))
-                .map(move |id| (NodesId(i as u32), id))
-        })
+        .flat_map(|(i, node)| node.bindings.iter().map(move |id| (NodesId(i as u32), id)))
+        .filter(|&(node, id)| gaps.contains(&Binding(id)) || gaps.contains(&NodeBinding(node, id)))
         .collect()
+}
+
+pub(crate) fn paint_failure(
+    plan: &Plan,
+    map: &contract::SourceMap,
+    gaps: &[exact_core_plan::AdmissionSite],
+    reason: &str,
+) -> Option<crate::Failure> {
+    return_if!(gaps.is_empty() => None);
+    let sources: BTreeMap<_, _> = map.compiled_sources().collect();
+    let findings: Vec<_> = paint_sites(plan, gaps)
+        .into_iter()
+        .filter_map(|(node, id)| {
+            let binding = plan.binding(id);
+            let (file, span) = map.binding_source(node.0 as usize, binding.kind, binding.id)?;
+            let text = sources.get(file)?;
+            let (start, end) = contract::edits::span_byte_range(text, span)?;
+            let mut finding = crate::failure::check_failed(reason, &["exact", "check", "ios"])
+                .range(Range::in_text(file.to_string_lossy(), text, start, end));
+            finding.actual = Some("style-binding.computed".into());
+            finding.expected = Some(link::uikit_paint_repair(&binding).into());
+            Some(finding)
+        })
+        .collect();
+    (!findings.is_empty()).then_some(crate::Failure::Admission(findings))
 }
 
 fn minute_picker_supported(plan: &Plan, node: &NodesRow) -> bool {
@@ -137,9 +157,7 @@ pub(crate) fn canvas_conflict(name: &str) -> String {
 }
 
 pub(crate) fn canvas_refusals(plan: &Plan, has_canvas: bool) -> Vec<String> {
-    if !has_canvas {
-        return Vec::new();
-    }
+    return_if!(!has_canvas => Vec::new());
     exact_apple_stamp::vectors::needed(plan)
         .then(|| CANVAS_SVG.to_owned())
         .into_iter()
@@ -167,19 +185,13 @@ pub(crate) fn fresh_entry(
     plan: &Plan,
     manifest: &serde_json::Value,
 ) -> Result<Option<String>, String> {
-    let Some(raw) = manifest["start_url"].as_str() else {
-        return Ok(None);
-    };
-    if plan.router.is_none() || matches!(raw, "" | "/") {
-        return Ok(None);
-    }
-    if !raw.starts_with('/')
+    let_or_return!(Some(raw) = manifest["start_url"].as_str() => Ok(None));
+    return_if!(plan.router.is_none() || matches!(raw, "" | "/") => Ok(None));
+    reject_if!(!raw.starts_with('/')
         || raw.starts_with("//")
         || raw.contains('\\')
-        || raw.chars().any(char::is_control)
-    {
-        return Err("/start_url must be a same-origin path beginning with one slash".into());
-    }
+        || raw.chars().any(char::is_control) =>
+        "/start_url must be a same-origin path beginning with one slash".into());
     exact_core_route::canonical_url(plan, Some(raw))
         .map(Some)
         .map_err(|error| format!("/start_url {error}"))
@@ -190,12 +202,9 @@ pub(crate) fn audio(
     manifest: &serde_json::Value,
     standalone: bool,
 ) -> Result<bool, &'static str> {
-    let Some((_, unlinked)) = exact_apple_stamp::classify::unlinked_audio(plan) else {
-        return Ok(false);
-    };
-    if !standalone {
-        return Err(unlinked);
-    }
+    let_or_return!(Some((_, unlinked)) = exact_apple_stamp::classify::unlinked_audio(plan) =>
+        Ok(false));
+    reject_if!(!standalone => unlinked);
     if manifest["host"]["ios"]["backgroundModes"]
         .as_array()
         .is_some_and(|modes| modes.iter().any(|mode| mode == "audio"))
@@ -412,9 +421,7 @@ pub fn check_ios_plan(
     {
         refusals.push(app_error(None, message, None));
     }
-    if is_origin || !check_links {
-        return refusals.is_empty().then_some(omitted).ok_or(refusals);
-    }
+    return_if!(is_origin || !check_links => refusals.is_empty().then_some(omitted).ok_or(refusals));
     let vectors = selection::native(plan, "Svg");
     let images = selection::native(plan, "Image") || vectors;
     let scene_admission = selection::native(plan, "Head")
@@ -457,17 +464,18 @@ pub fn check_ios_plan(
         &mut paint_gaps,
     ) {
         if !paint_gaps.is_empty() {
+            let before = refusals.len();
             for (node, id) in paint_sites(plan, &paint_gaps) {
                 refusals.push(IosAdmissionRefusal {
                     range: None,
                     key: Some("style-binding.computed".into()),
                     message: err.clone(),
-                    guidance: Some(link::UIKIT_PAINT_REPAIR.into()),
+                    guidance: Some(link::uikit_paint_repair(&plan.binding(id)).into()),
                     nodes: vec![node],
                     binding: Some(id),
                 });
             }
-            return Err(refusals);
+            reject_if!(refusals.len() > before => refusals);
         }
         let raw = err.to_string();
         let (key, guidance) = format_refusal_guidance(&raw);
@@ -525,9 +533,7 @@ fn inspect_scene(plan: &Plan, canvas: bool, has_world: bool) -> SceneAdmission {
         let node_id = NodesId(idx as u32);
         let role_binding = last_prop(plan, &node, PropId::AccessibilityRole);
         let mut refuse = |key: String, message: String, guidance: &str| {
-            if inactive_site(plan, node_id) {
-                return;
-            }
+            return_if!(inactive_site(plan, node_id));
             if let Some(r) = refusals
                 .iter_mut()
                 .find(|r| r.key.as_ref() == Some(&key) && r.guidance.as_deref() == Some(guidance))
@@ -628,6 +634,12 @@ fn inspect_scene(plan: &Plan, canvas: bool, has_world: bool) -> SceneAdmission {
         }
         if let Some(ref rb) = role_binding {
             let presented = |role| match role {
+                Role::Toolbar => {
+                    last_prop(plan, &node, PropId::ToolbarPlacement)
+                        .and_then(|b| single_constant_word(plan, &b))
+                        .as_deref()
+                        == Some("bottom")
+                }
                 Role::Combobox | Role::Slider => native_role == Some(role),
                 Role::Menu | Role::Menuitem | Role::Menuitemradio | Role::Menuitemcheckbox => {
                     role.presented(Host::Uikit) && popovers.menus.contains(&node_id)

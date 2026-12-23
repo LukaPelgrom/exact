@@ -1,5 +1,6 @@
 [package]
 name = "exact-windows-form"
+default-run = "exact-windows-form"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -14,7 +15,17 @@ name = "exact-windows-form"
 path = "src/main.rs"
 bench = false
 
+[[bin]]
+name = "exact-notes"
+path = "src/notes.rs"
+required-features = ["note-search", "format-bar"]
+test = false
+bench = false
+
 [features]
+note-search = ["documents", "dep:exact-fs", "exact-windows/file-picker", "exact-windows/picker-result", "exact-windows/button-access", "exact-windows/list-seek", "exact-windows/system-theme"]
+field-drop = ["documents", "exact-windows/field-drop"]
+format-bar = ["documents"]
 apps = []
 documents = ["markdown", "dep:tempfile", "windows/Win32_UI_Controls_Dialogs", "windows/Win32_Storage_FileSystem"]
 markdown = ["exact-windows/field-markdown"]
@@ -24,6 +35,7 @@ gpu-fields = ["exact-windows-editor/gpu-fields", "windows/Win32_System_RemoteDes
 contract = { path = "../../../contract/cli" }
 
 [dev-dependencies]
+display = { package = "exact-linux", path = "../../linux", features = ["bitmap-wrap"] }
 contract = { path = "../../../contract/cli" }
 
 [dependencies]
@@ -33,12 +45,12 @@ exact-core-plan = { path = "../../../engine/core-plan" }
 exact-core-link = { path = "../../../engine/core-link" }
 display = { package = "exact-linux", path = "../../linux" }
 exact-scene = { path = "../../../scene" }
-exact-schema = { path = "../../../kernel/schema" }
 exact-windows-editor = { path = "../editor" }
 exact-windows = { path = "..", features = ["fields"] }
 
 [target.'cfg(windows)'.dependencies]
-exact-windows = { path = "..", features = ["directwrite"] }
+exact-fs = { path = "../../../fs", optional = true }
+exact-windows = { path = "..", features = ["directwrite", "system-theme"] }
 windows-core = "0.62.2"
 windows = { version = "0.62.2", features = [
     "UI_ViewManagement",

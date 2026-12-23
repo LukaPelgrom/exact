@@ -2,7 +2,31 @@ use exact_layout::*;
 use std::{collections::BTreeMap, ops::Range, rc::Rc};
 use ttf_parser::Face;
 
+pub const AHEM_FACE: FontId = FontId::custom_stack(0, false);
 pub const DEFAULT_SERIF: FontId = FontId::generic(1, false);
+
+// Chrome truncates the face size to hundredths of a pixel. The CSS
+// font size still supplies em lengths and unitless line heights.
+pub fn face_size(css_px: f32) -> f32 {
+    (css_px * 100.).trunc() / 100.
+}
+
+// The browser keys the face by whole hundredths of its truncated size.
+// In f32 both 16.87 and 16.88 give key 1687. The first face used wins,
+// even across layout flushes, so different sizes at one key are ambiguous.
+#[derive(Default)]
+pub struct FaceSizes(BTreeMap<u32, f32>);
+
+impl FaceSizes {
+    pub fn record(&mut self, css_px: f32) -> Result<FontId, String> {
+        let size = face_size(css_px);
+        let key = (size * 100.) as u32;
+        if *self.0.entry(key).or_insert(size) != size {
+            return Err("font".into());
+        }
+        Ok(AHEM_FACE)
+    }
+}
 
 pub fn line_metrics(font: FontId) -> FontMetrics {
     // The font key includes size. For regular 16 px serif, the pinned
@@ -97,7 +121,11 @@ impl Ahem {
 
 impl Shaper for Ahem {
     fn shape(&mut self, request: &ShapeRequest<'_>) -> ShapedRun {
-        let size = request.font.size();
+        let size = if request.font.0 == AHEM_FACE.0 {
+            face_size(request.font.size())
+        } else {
+            request.font.size()
+        };
         let mut glyphs: Vec<_> = request.paragraph[request.target.clone()]
             .char_indices()
             .map(|(offset, ch)| {
@@ -111,7 +139,13 @@ impl Shaper for Ahem {
                 };
                 Glyph {
                     id: glyph.id,
-                    advance: glyph.advance * size,
+                    // The pinned 16 px serif face advances by 4 px for
+                    // both a space and a nonbreaking space.
+                    advance: if matches!(ch, ' ' | '\u{a0}') && request.font == DEFAULT_SERIF {
+                        4.
+                    } else {
+                        glyph.advance * size
+                    },
                     x_offset: 0.,
                     y_offset: 0.,
                     cluster: (request.target.start + offset).try_into().unwrap(),
@@ -131,7 +165,15 @@ impl Shaper for Ahem {
     }
 
     fn metrics(&mut self, font: FontId) -> FontMetrics {
-        line_metrics(font)
+        if font.0 != AHEM_FACE.0 {
+            return line_metrics(font);
+        }
+        // Ascent and descent round separately, with ties down, before leading.
+        let size = face_size(font.size());
+        let mut metrics = line_metrics(font.at_size(size));
+        metrics.ascent = (metrics.ascent - 0.5).ceil();
+        metrics.descent = (metrics.descent - 0.5).ceil();
+        metrics
     }
 
     fn fallback(&mut self, text: &str, style: &FontStyle, _: Lang) -> Vec<(Range<usize>, FontId)> {

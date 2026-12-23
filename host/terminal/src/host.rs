@@ -558,8 +558,7 @@ where
 
     fn clamp_scroll_offsets(&mut self) {
         self.scroll.retain(|&nid, off| {
-            let Some((_, max_off)) =
-                scroll_port(&self.snapshot, nid, self.companion.nodes.get(&nid))
+            let Some((_, max_off)) = scroll_port(&self.snapshot, nid, self.companion.node(nid))
             else {
                 return false;
             };
@@ -607,7 +606,7 @@ where
                         .unwrap_or(0.0);
                     if let Some(node) = self.find_by_id(id).or_else(|| self.find_by_test_id(id)) {
                         let Some((_, max_off)) =
-                            scroll_port(&self.snapshot, node, self.companion.nodes.get(&node))
+                            scroll_port(&self.snapshot, node, self.companion.node(node))
                         else {
                             return;
                         };
@@ -647,7 +646,7 @@ where
                 .is_some_and(|i| i.node.flags & exact_scene::flag::SCROLLS != 0)
             {
                 if let Some((port, max_off)) =
-                    scroll_port(&self.snapshot, p, self.companion.nodes.get(&p))
+                    scroll_port(&self.snapshot, p, self.companion.node(p))
                 {
                     let Some((_, py, _, _)) = self.snapshot.window_frame(p) else {
                         return;

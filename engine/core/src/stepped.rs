@@ -168,6 +168,10 @@ impl CoreSession {
             yield_checkpoint().await;
         }
         let mut changed = false;
+        #[cfg(exact_positions)]
+        {
+            changed |= self.prepare_positions(reader, pending);
+        }
         let mut needs_order_recompose = false;
         for i in 0..splice_count {
             if i != 0 && i % 32 == 0 {
@@ -244,13 +248,39 @@ impl CoreSession {
         {
             self.counters.settlement_row_visits += 1;
         }
-        let (layout, extended) = match self
-            .layout
-            .output_and_extended(id, self.layout_links.borders)
-        {
-            Some((l, e)) => (Some(l), e),
-            None => (None, None),
-        };
+        let mut new = self.nodes.get(id).map(|(text, properties)| TextNode {
+            id,
+            number: self.arena.number(id),
+            mount_generation: self.arena.mount(id),
+            text: text.clone(),
+            properties: properties.clone(),
+            layout: None,
+        });
+        // Only a full layout inverse can change the published box. A text
+        // inverse alone leaves the last accepted layout and paint intact.
+        let changed = self.scratch.journal.layout_rows_len() != 0;
+        let mut extended = None;
+        if let Some(node) = new.as_mut() {
+            if changed {
+                if let Some((layout, extra)) = self
+                    .layout
+                    .output_and_extended(id, self.layout_links.borders)
+                {
+                    node.layout = Some(layout);
+                    extended = extra;
+                }
+            } else {
+                extended = self.scene.reader.extended(id);
+            }
+        }
+        let same = self.scene.reader.prior_row(id, |prior| {
+            new.as_mut().is_some_and(|node| {
+                if !changed {
+                    node.layout = prior.layout;
+                }
+                *node == *prior
+            })
+        });
         #[cfg(test)]
         let extended = extended.and_then(|mut e| {
             let seeds = &self.seeds;
@@ -262,53 +292,26 @@ impl CoreSession {
             }
             (e.bits() != 0 || e.has_extra()).then_some(e)
         });
-        let node_entry = self.nodes.get(id);
-        let extended = node_entry.and(extended);
-        let (same_row, ids) = match node_entry {
-            Some((text, properties)) => {
-                let mount_generation = self.arena.mount(id);
-                let number = self.arena.number(id);
-                (
-                    self.scene.reader.matches_row(
-                        id,
-                        mount_generation,
-                        number,
-                        text,
-                        properties,
-                        layout,
-                    ),
-                    Some((mount_generation, number)),
-                )
-            }
-            None => (self.scene.reader.row_absent(id), None),
-        };
-        if same_row && extended == self.scene.reader.extended(id) {
+        if same.unwrap_or(new.is_none()) && extended == self.scene.reader.extended(id) {
             return Ok(false);
         }
-        let new = node_entry
-            .zip(ids)
-            .map(|((text, properties), (mg, num))| TextNode {
-                properties: properties.clone(),
-                mount_generation: mg,
-                number: num,
-                id,
-                text: text.clone(),
-                layout,
-            });
         let directed = new.as_ref().and_then(|n| n.layout?.parent).is_some();
-        reader.set_directed(
-            id,
-            directed,
-            #[cfg(debug_assertions)]
-            &mut self.counters,
-        )?;
+        if changed || same.is_none() || new.is_none() {
+            reader.set_directed(
+                id,
+                directed,
+                #[cfg(debug_assertions)]
+                &mut self.counters,
+            )?;
+            reader.set_extended(id, extended);
+        }
         let new = reader.set(
             id.slot,
             new,
             #[cfg(debug_assertions)]
             &mut self.counters,
         )?;
-        reader.set_extended(id, extended);
+
         pending.compose(
             &self.scene.reader,
             id,

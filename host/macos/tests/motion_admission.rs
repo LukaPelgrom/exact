@@ -9,7 +9,7 @@ fn macos_refuses_press_feedback_and_unsupported_keyframes_even_with_opacity_and_
         text "Tap"
 "#;
     let anim_src = r#"keyframes fadeIn:
-  from scale=0.5
+  from background-color="blue"
   to opacity=1
 
 component App:
@@ -113,8 +113,10 @@ component App:
         assert_eq!(swift.contains("enum MotionWire"), expected);
         assert_eq!(swift.contains("CAKeyframeAnimation"), expected);
     }
-    let bad =
-        contract::compile(&source.replace("from opacity=0", "from opacity=0 scale=0.5")).unwrap();
+    let bad = contract::compile(
+        &source.replace("from opacity=0", "from opacity=0 background-color=\"blue\""),
+    )
+    .unwrap();
     let errors = exact_macos::admit::admit_plan(&bad, dir.path(), false).unwrap_err();
     assert!(errors
         .iter()
@@ -122,19 +124,19 @@ component App:
 }
 
 #[test]
-fn macos_admits_planar_rotate_and_translate_keyframes_only() {
+fn macos_admits_scale_alongside_planar_rotate_and_translate_keyframes() {
     use exact_macos::{
         build::{emit_links, select_for_plan},
         MacosAppConfig,
     };
     let source = r#"keyframes spin:
-  from rotate="0deg"
+  from rotate="0deg" scale=0.5
   to rotate="360deg"
 keyframes toast:
   from opacity=0 translate="0px 8px"
   to opacity=1 translate="0px 0px"
 keyframes away:
-  to opacity=0 translate="0% 50%"
+  to opacity=0 translate="0% 50%" scale=0
 component App:
   view:
     column:
@@ -144,7 +146,7 @@ component App:
     let dir = tempfile::tempdir().unwrap();
     let plan = contract::compile(source).unwrap();
     exact_macos::admit::admit_plan(&plan, dir.path(), false)
-        .expect("planar rotate and translate keyframes must be admitted on macOS");
+        .expect("scale, planar rotate and translate keyframes must be admitted on macOS");
     let (_, swift) = emit_links(&select_for_plan(
         &plan,
         &MacosAppConfig::defaults_for("Motion"),
@@ -154,7 +156,7 @@ component App:
         swift.contains("CAValueFunction(name: .rotateZ)") && swift.contains("CAKeyframeAnimation")
     );
     for unsupported in [
-        source.replace("from rotate=\"0deg\"", "from rotate=\"0deg\" scale=0.5"),
+        source.replace("scale=0.5", "background-color=\"green\""),
         source.replace("to opacity=0", "to opacity=0 background-color=\"red\""),
     ] {
         let plan = contract::compile(&unsupported).unwrap();

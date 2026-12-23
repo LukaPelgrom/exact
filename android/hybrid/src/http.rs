@@ -3,7 +3,6 @@
 use exact_engine_api::FailureKind;
 use exact_loader::{Exchange, Request, Transport};
 use exact_plan::launch_set::LaunchSet;
-use exact_plan::Plan;
 use std::collections::BTreeMap;
 
 /// Outbound HTTP request emitted by the engine loader for Android's transport, with the
@@ -178,8 +177,7 @@ pub fn failure_kind_from_wire(kind: u32) -> FailureKind {
 }
 
 /// Whether a bare preload stands in for a request: a GET whose only header is the
-/// `Accept: application/json` every bare-URL preload sends. Retained for legacy callers;
-/// full header/body-preserving preloads use [`launch_requests`].
+/// `Accept: application/json` every bare-URL preload sends. Retained for legacy callers.
 pub fn preload_stands_in(method: &str, headers: &[(String, String)]) -> bool {
     let accept = |(name, value): &(String, String)| {
         name.eq_ignore_ascii_case("accept") && value == "application/json"
@@ -189,13 +187,14 @@ pub fn preload_stands_in(method: &str, headers: &[(String, String)]) -> bool {
 
 /// Derive bare unconditional launch `GET` URLs directly from a compiled plan before boot.
 pub fn launch_urls(plan_bytes: &[u8], url: &str) -> Vec<String> {
-    let Ok(plan) = Plan::decode(plan_bytes) else {
+    let Ok(input) = crate::core_engine::decode(plan_bytes) else {
         return Vec::new();
     };
-    let set = LaunchSet::derive(&plan);
+    let plan = input.plan();
+    let set = LaunchSet::derive(plan);
     let mut out = Vec::new();
     for row in &set.rows {
-        if let Some(req) = exact_loader::launch::resolve(&plan, row, url) {
+        if let Some(req) = exact_loader::launch::resolve(plan, row, url) {
             if req.body.is_empty()
                 && preload_stands_in(&req.method, &req.headers)
                 && !out.contains(&req.url)
@@ -203,28 +202,6 @@ pub fn launch_urls(plan_bytes: &[u8], url: &str) -> Vec<String> {
                 out.push(req.url);
             }
         }
-    }
-    out
-}
-
-/// Derive full header- and body-preserving launch requests (`GET` and verified read-only GraphQL
-/// `POST`, honoring route guards) from an encoded plan (`LLP 1240.002` D1–D2).
-pub fn launch_requests(plan_bytes: &[u8], url: &str) -> Vec<PendingHttp> {
-    let mut out = Vec::new();
-    for (idx, req) in exact_loader::launch::requests(plan_bytes, url)
-        .into_iter()
-        .enumerate()
-    {
-        if req.method != "GET" && req.method != "POST" {
-            continue;
-        }
-        out.push(PendingHttp {
-            id: (idx + 1) as u64,
-            method: req.method,
-            url: req.url,
-            headers: req.headers,
-            body: req.body,
-        });
     }
     out
 }

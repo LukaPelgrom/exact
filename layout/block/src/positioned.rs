@@ -80,6 +80,7 @@ impl PositionedBox {
             PositioningContainer {
                 padding_box,
                 writing,
+                scrolls: parent.scrolls_to_low_edge(),
             },
             cl,
         )
@@ -188,6 +189,7 @@ impl PositionedBox {
                     height: far + far + size.height,
                 },
                 writing: self.entry.static_writing,
+                scrolls: None,
             };
         }
         self.containing
@@ -218,8 +220,12 @@ impl PositionedBox {
                     (_, LengthValue::Auto) => Z,
                     _ => {
                         let align = abspos_self_alignment(style, axis ^ inline);
-                        abspos_alignment_shift(align, axis, spare, writing, style.writing)
-                            .unwrap_or(if reverse { spare } else { Z })
+                        let shift =
+                            abspos_alignment_shift(align, axis, spare, writing, style.writing)
+                                .unwrap_or(if reverse { spare } else { Z });
+                        let outside = [lo, bound - lo - available];
+                        let scrolls = self.containing.scrolls.map(|low| low[axis]);
+                        abspos_overflow_shift(align, shift, spare, outside, reverse, scrolls)
                     }
                 };
                 origin + lo + ms + shift

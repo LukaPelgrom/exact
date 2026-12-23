@@ -5,8 +5,8 @@ routes nav:
 component App:
   state saved = false
   provide:
-    saved = saved
-    save = save
+    saved
+    save
   action save:
     saved = true
     nav = go(nav, path("home"))

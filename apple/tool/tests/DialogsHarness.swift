@@ -27,7 +27,7 @@ enum SceneNativeEvent: UInt32 {
 struct ExactSceneHeader {
   var session: UInt64 = 1
   var revision: UInt64 = 1
-  var generation: UInt64 = 1
+  var generation: UInt32 = 1
 }
 struct ExactSceneTarget {
   var revision: UInt64
@@ -88,6 +88,7 @@ final class Snapshot {
   var all: [UInt32] = [1, 2, 3, 4]
   var dialogs: [UInt32: ExactSceneDialog] = [:]
   var parts: [UInt32: ExactSceneDialogPart] = [:]
+  var invocations: [UInt32: ExactSceneInvocation] = [:]
   var nodes: [UInt32: ExactSceneNode] = [:]
   var names: [UInt32: String] = [:]
   var texts: [UInt32: String] = [:]
@@ -107,7 +108,7 @@ final class Snapshot {
     switch table {
     case .dialog: return dialogs[id] as? T
     case .dialogpart: return parts[id] as? T
-    case .invocation: return nil
+    case .invocation: return invocations[id] as? T
     }
   }
 }
@@ -118,6 +119,10 @@ final class SessionView: UIView {
   var snapshot: Snapshot? = Snapshot()
   var views: [UInt32: UIView] = [:]
   var departingLayers = Set<CALayer>()
+  var trace: [[String]] = []
+  var acknowledgement: Bool?
+  var fill: (() -> Void)?
+  func flushReports(finishedOnly: Bool) { fill?() }
   var refusals: [String] = []
   var events: [(UInt32, SceneNativeEvent)] = []
   lazy var dialogues = DialogHost(self)
@@ -136,7 +141,9 @@ extension DialogHost {
   func allowsRetiredAlertHandler() -> Bool { false }
   func auditDialogDetached(_ host: SessionView) {}
   func auditDialogInnerCover(_ content: SceneContent) {}
-  func auditDialogFocus(_ phase: String, _ labels: [String]) {}
+  func auditDialogFocus(_ phase: String, _ labels: [String]) {
+    host?.trace.append([phase] + labels)
+  }
 }
 
 final class TransitioningOwner: UIViewController {

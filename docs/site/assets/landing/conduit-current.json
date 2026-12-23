@@ -1,0 +1,2424 @@
+{
+  "schemaVersion": 1,
+  "startedAt": "2026-12-18T03:42:26.032Z",
+  "status": "complete",
+  "config": {
+    "homePath": "/",
+    "articlePath": "/article/article-1",
+    "viewport": {
+      "width": 1440,
+      "height": 900
+    },
+    "warmups": 2,
+    "samples": 15,
+    "heapSamples": 5,
+    "timeoutMs": 20000,
+    "headless": true,
+    "phases": ["cold", "interaction", "heap", "bytes"],
+    "name": "Exact current compiler, recovered Conduit application",
+    "origin": "http://127.0.0.1:5286",
+    "resetUrl": "http://127.0.0.1:5280/__reset",
+    "readyHome": "[data-testid=\"open-article-1\"]",
+    "readyArticle": "[data-testid=\"article-body\"]",
+    "homeReadyExpression": "document.querySelectorAll('[data-testid^=\"preview-\"]').length === 20 && !!document.querySelector('[data-testid=\"open-article-1\"]') && !!document.querySelector('[data-testid=\"tag-testing\"]') && !!document.querySelector('[data-testid=\"nav-profile\"]')",
+    "articleReadyExpression": "document.querySelector('[data-testid=\"article-body\"]')?.textContent.includes('predictable application ownership') && [...document.querySelectorAll('[data-testid^=\"comment-\"]')].some(element => element.textContent.includes('Benchmark comment 10'))",
+    "favourite": "[data-testid=\"favorite-article-1\"]",
+    "articleLink": "[data-testid=\"open-article-1\"]",
+    "homeLink": "[data-testid=\"brand\"]",
+    "localStorage": {
+      "realworld.jwt": "benchmark-token"
+    },
+    "repositoryRevision": "69dc90b8e57ea441b170fff56c67d088e5e31e00",
+    "compilerRevision": "cb6896b0f06dd1d21b8fd8db14120d101a0b1ab8"
+  },
+  "environment": {
+    "browser": "159.0.8154.108",
+    "chromeExecutable": "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+    "os": "Darwin 25.6.0",
+    "arch": "arm64",
+    "cpu": "Apple M4 Pro",
+    "logicalCPUs": 14,
+    "memoryBytes": 51539607552,
+    "loadStart": [3.875, 2.998046875, 3.23486328125],
+    "harnessSha256": "88fac8fd5d17376bfcd7d8f0b38116d098e328c866411e8214d7e269ecb51e59",
+    "loadEnd": [5.33447265625, 3.392578125, 3.3642578125],
+    "macOS": "26.6.2 (25G83)",
+    "launchPolicy": "taskpolicy -a; headless browser on a shared desktop"
+  },
+  "method": {
+    "loads": "Authenticated fixture reset before each fresh context; browser cache disabled, service workers blocked, no CPU/network throttling; readiness, fonts and visible images followed by two animation frames.",
+    "lcp": "Direct cold navigation; final browser LCP timestamp after readiness/assets and four stable post-render task turns. Candidate history retained; settling time is not added to LCP.",
+    "cls": "Maximum unexpected layout-shift session window, gap <1 s and length <5 s; observed through the LCP settling endpoint.",
+    "interaction": "Trusted pointerdown timestamp to semantic outcome followed by two requestAnimationFrame callbacks; an observation bound, not compositor presentation proof or INP.",
+    "heap": "Runtime.getHeapUsage.usedSize after HeapProfiler.collectGarbage; home then five article/home link cycles (10 navigations); decimal MB. JS isolate only.",
+    "bytes": "Separate cold-home sample; sum of response bodies each recompressed with Brotli quality 11. Not measured transfer bytes; headers excluded. JS is external script decoded bodies plus UTF-8 inline executable script contents parsed from delivered HTML; data blocks, import maps and nomodule scripts excluded. HTTP requests counted with CDP through readiness, including CORS preflights and redirect hops.",
+    "aggregation": "Median, minimum, maximum and all raw samples; failed samples retained. No complete-run claim when any measured sample fails."
+  },
+  "warmups": [
+    {
+      "metric": "cold-home",
+      "index": 0,
+      "startedAt": "2026-12-18T03:42:26.033Z",
+      "reading": {
+        "lcp": {
+          "value": 64,
+          "size": 11648,
+          "element": "DIV",
+          "testId": null,
+          "text": "conduit"
+        },
+        "candidates": [
+          {
+            "value": 64,
+            "size": 11648,
+            "element": "DIV",
+            "testId": null,
+            "text": "conduit"
+          }
+        ],
+        "cls": 0.06684180390785752,
+        "shifts": [
+          {
+            "startTime": 108.90000003576279,
+            "value": 0.003508470574524177
+          },
+          {
+            "startTime": 155.60000002384186,
+            "value": 0.06333333333333334
+          }
+        ],
+        "unsupported": [],
+        "observedThrough": 269.7000000476837,
+        "url": "http://127.0.0.1:5286/",
+        "title": "Home \u2014 Conduit"
+      }
+    },
+    {
+      "metric": "cold-article",
+      "index": 0,
+      "startedAt": "2026-12-18T03:42:26.440Z",
+      "reading": {
+        "lcp": {
+          "value": 164,
+          "size": 266564,
+          "element": "DIV",
+          "testId": "article-body",
+          "text": "A paragraph about predictable application ownership.\n\nA paragraph about predictable application ownership.\n\nA paragraph about predictable application ownership."
+        },
+        "candidates": [
+          {
+            "value": 76,
+            "size": 5715,
+            "element": "DIV",
+            "testId": null,
+            "text": "An interactive learning project. Code & design licensed under MIT."
+          },
+          {
+            "value": 164,
+            "size": 266564,
+            "element": "DIV",
+            "testId": "article-body",
+            "text": "A paragraph about predictable application ownership.\n\nA paragraph about predictable application ownership.\n\nA paragraph about predictable application ownership."
+          }
+        ],
+        "cls": 0.06561420456372172,
+        "shifts": [
+          {
+            "startTime": 127,
+            "value": 0.0022808712303883745
+          },
+          {
+            "startTime": 160.19999998807907,
+            "value": 0.06333333333333334
+          }
+        ],
+        "unsupported": [],
+        "observedThrough": 272.0999999642372,
+        "url": "http://127.0.0.1:5286/article/article-1",
+        "title": "Article 1 \u2014 Conduit"
+      }
+    },
+    {
+      "metric": "interaction-favourite",
+      "index": 0,
+      "startedAt": "2026-12-18T03:42:26.793Z",
+      "reading": {
+        "kind": "favourite",
+        "start": 1797565347133.2,
+        "observedAt": 1797565347180.0999,
+        "endedAt": 1797565347213.5,
+        "duration": 80.300048828125,
+        "semanticDuration": 46.89990234375,
+        "trusted": true,
+        "startURL": "http://127.0.0.1:5286/",
+        "endURL": "http://127.0.0.1:5286/"
+      }
+    },
+    {
+      "metric": "interaction-article",
+      "index": 0,
+      "startedAt": "2026-12-18T03:42:27.219Z",
+      "reading": {
+        "kind": "article",
+        "start": 1797565347555.2998,
+        "observedAt": 1797565347606.7,
+        "endedAt": 1797565347636.5999,
+        "duration": 81.300048828125,
+        "semanticDuration": 51.400146484375,
+        "trusted": true,
+        "startURL": "http://127.0.0.1:5286/",
+        "endURL": "http://127.0.0.1:5286/article/article-1"
+      }
+    },
+    {
+      "metric": "cold-home",
+      "index": 1,
+      "startedAt": "2026-12-18T03:42:27.642Z",
+      "reading": {
+        "lcp": {
+          "value": 72,
+          "size": 11648,
+          "element": "DIV",
+          "testId": null,
+          "text": "conduit"
+        },
+        "candidates": [
+          {
+            "value": 72,
+            "size": 11648,
+            "element": "DIV",
+            "testId": null,
+            "text": "conduit"
+          }
+        ],
+        "cls": 0.06684180390785752,
+        "shifts": [
+          {
+            "startTime": 124.89999997615814,
+            "value": 0.003508470574524177
+          },
+          {
+            "startTime": 172.5,
+            "value": 0.06333333333333334
+          }
+        ],
+        "unsupported": [],
+        "observedThrough": 286,
+        "url": "http://127.0.0.1:5286/",
+        "title": "Home \u2014 Conduit"
+      }
+    },
+    {
+      "metric": "cold-article",
+      "index": 1,
+      "startedAt": "2026-12-18T03:42:28.010Z",
+      "reading": {
+        "lcp": {
+          "value": 176,
+          "size": 266564,
+          "element": "DIV",
+          "testId": "article-body",
+          "text": "A paragraph about predictable application ownership.\n\nA paragraph about predictable application ownership.\n\nA paragraph about predictable application ownership."
+        },
+        "candidates": [
+          {
+            "value": 72,
+            "size": 5715,
+            "element": "DIV",
+            "testId": null,
+            "text": "An interactive learning project. Code & design licensed under MIT."
+          },
+          {
+            "value": 176,
+            "size": 266564,
+            "element": "DIV",
+            "testId": "article-body",
+            "text": "A paragraph about predictable application ownership.\n\nA paragraph about predictable application ownership.\n\nA paragraph about predictable application ownership."
+          }
+        ],
+        "cls": 0.06561420456372172,
+        "shifts": [
+          {
+            "startTime": 123.90000003576279,
+            "value": 0.0022808712303883745
+          },
+          {
+            "startTime": 172.5,
+            "value": 0.06333333333333334
+          }
+        ],
+        "unsupported": [],
+        "observedThrough": 285,
+        "url": "http://127.0.0.1:5286/article/article-1",
+        "title": "Article 1 \u2014 Conduit"
+      }
+    },
+    {
+      "metric": "interaction-favourite",
+      "index": 1,
+      "startedAt": "2026-12-18T03:42:28.378Z",
+      "reading": {
+        "kind": "favourite",
+        "start": 1797565348724.8,
+        "observedAt": 1797565348773,
+        "endedAt": 1797565348806.3,
+        "duration": 81.5,
+        "semanticDuration": 48.199951171875,
+        "trusted": true,
+        "startURL": "http://127.0.0.1:5286/",
+        "endURL": "http://127.0.0.1:5286/"
+      }
+    },
+    {
+      "metric": "interaction-article",
+      "index": 1,
+      "startedAt": "2026-12-18T03:42:28.811Z",
+      "reading": {
+        "kind": "article",
+        "start": 1797565349166.7,
+        "observedAt": 1797565349216.5,
+        "endedAt": 1797565349248.0999,
+        "duration": 81.39990234375,
+        "semanticDuration": 49.800048828125,
+        "trusted": true,
+        "startURL": "http://127.0.0.1:5286/",
+        "endURL": "http://127.0.0.1:5286/article/article-1"
+      }
+    }
+  ],
+  "samples": [
+    {
+      "metric": "cold-home",
+      "index": 0,
+      "startedAt": "2026-12-18T03:42:29.252Z",
+      "reading": {
+        "lcp": {
+          "value": 72,
+          "size": 11648,
+          "element": "DIV",
+          "testId": null,
+          "text": "conduit"
+        },
+        "candidates": [
+          {
+            "value": 72,
+            "size": 11648,
+            "element": "DIV",
+            "testId": null,
+            "text": "conduit"
+          }
+        ],
+        "cls": 0.06684180390785752,
+        "shifts": [
+          {
+            "startTime": 127,
+            "value": 0.003508470574524177
+          },
+          {
+            "startTime": 159.9000000357628,
+            "value": 0.06333333333333334
+          }
+        ],
+        "unsupported": [],
+        "observedThrough": 270.7000000476837,
+        "url": "http://127.0.0.1:5286/",
+        "title": "Home \u2014 Conduit"
+      }
+    },
+    {
+      "metric": "cold-article",
+      "index": 0,
+      "startedAt": "2026-12-18T03:42:29.595Z",
+      "reading": {
+        "lcp": {
+          "value": 164,
+          "size": 266564,
+          "element": "DIV",
+          "testId": "article-body",
+          "text": "A paragraph about predictable application ownership.\n\nA paragraph about predictable application ownership.\n\nA paragraph about predictable application ownership."
+        },
+        "candidates": [
+          {
+            "value": 76,
+            "size": 5715,
+            "element": "DIV",
+            "testId": null,
+            "text": "An interactive learning project. Code & design licensed under MIT."
+          },
+          {
+            "value": 164,
+            "size": 266564,
+            "element": "DIV",
+            "testId": "article-body",
+            "text": "A paragraph about predictable application ownership.\n\nA paragraph about predictable application ownership.\n\nA paragraph about predictable application ownership."
+          }
+        ],
+        "cls": 0.06561420456372172,
+        "shifts": [
+          {
+            "startTime": 127.60000002384186,
+            "value": 0.0022808712303883745
+          },
+          {
+            "startTime": 159.69999998807907,
+            "value": 0.06333333333333334
+          }
+        ],
+        "unsupported": [],
+        "observedThrough": 272.4000000357628,
+        "url": "http://127.0.0.1:5286/article/article-1",
+        "title": "Article 1 \u2014 Conduit"
+      }
+    },
+    {
+      "metric": "interaction-favourite",
+      "index": 0,
+      "startedAt": "2026-12-18T03:42:29.941Z",
+      "reading": {
+        "kind": "favourite",
+        "start": 1797565350266,
+        "observedAt": 1797565350314.0999,
+        "endedAt": 1797565350346.9,
+        "duration": 80.89990234375,
+        "semanticDuration": 48.099853515625,
+        "trusted": true,
+        "startURL": "http://127.0.0.1:5286/",
+        "endURL": "http://127.0.0.1:5286/"
+      }
+    },
+    {
+      "metric": "interaction-article",
+      "index": 0,
+      "startedAt": "2026-12-18T03:42:30.352Z",
+      "reading": {
+        "kind": "article",
+        "start": 1797565350675.8,
+        "observedAt": 1797565350726.9,
+        "endedAt": 1797565350757.8,
+        "duration": 82,
+        "semanticDuration": 51.099853515625,
+        "trusted": true,
+        "startURL": "http://127.0.0.1:5286/",
+        "endURL": "http://127.0.0.1:5286/article/article-1"
+      }
+    },
+    {
+      "metric": "cold-home",
+      "index": 1,
+      "startedAt": "2026-12-18T03:42:30.764Z",
+      "reading": {
+        "lcp": {
+          "value": 76,
+          "size": 11648,
+          "element": "DIV",
+          "testId": null,
+          "text": "conduit"
+        },
+        "candidates": [
+          {
+            "value": 76,
+            "size": 11648,
+            "element": "DIV",
+            "testId": null,
+            "text": "conduit"
+          }
+        ],
+        "cls": 0.06684180390785752,
+        "shifts": [
+          {
+            "startTime": 129.30000001192093,
+            "value": 0.003508470574524177
+          },
+          {
+            "startTime": 159.89999997615814,
+            "value": 0.06333333333333334
+          }
+        ],
+        "unsupported": [],
+        "observedThrough": 273.89999997615814,
+        "url": "http://127.0.0.1:5286/",
+        "title": "Home \u2014 Conduit"
+      }
+    },
+    {
+      "metric": "cold-article",
+      "index": 1,
+      "startedAt": "2026-12-18T03:42:31.110Z",
+      "reading": {
+        "lcp": {
+          "value": 168,
+          "size": 266564,
+          "element": "DIV",
+          "testId": "article-body",
+          "text": "A paragraph about predictable application ownership.\n\nA paragraph about predictable application ownership.\n\nA paragraph about predictable application ownership."
+        },
+        "candidates": [
+          {
+            "value": 72,
+            "size": 5715,
+            "element": "DIV",
+            "testId": null,
+            "text": "An interactive learning project. Code & design licensed under MIT."
+          },
+          {
+            "value": 168,
+            "size": 266564,
+            "element": "DIV",
+            "testId": "article-body",
+            "text": "A paragraph about predictable application ownership.\n\nA paragraph about predictable application ownership.\n\nA paragraph about predictable application ownership."
+          }
+        ],
+        "cls": 0.06561420456372172,
+        "shifts": [
+          {
+            "startTime": 127.19999998807907,
+            "value": 0.0022808712303883745
+          },
+          {
+            "startTime": 161.4000000357628,
+            "value": 0.06333333333333334
+          }
+        ],
+        "unsupported": [],
+        "observedThrough": 271.10000002384186,
+        "url": "http://127.0.0.1:5286/article/article-1",
+        "title": "Article 1 \u2014 Conduit"
+      }
+    },
+    {
+      "metric": "interaction-favourite",
+      "index": 1,
+      "startedAt": "2026-12-18T03:42:31.460Z",
+      "reading": {
+        "kind": "favourite",
+        "start": 1797565351794.7,
+        "observedAt": 1797565351842.9,
+        "endedAt": 1797565351876,
+        "duration": 81.300048828125,
+        "semanticDuration": 48.199951171875,
+        "trusted": true,
+        "startURL": "http://127.0.0.1:5286/",
+        "endURL": "http://127.0.0.1:5286/"
+      }
+    },
+    {
+      "metric": "interaction-article",
+      "index": 1,
+      "startedAt": "2026-12-18T03:42:31.880Z",
+      "reading": {
+        "kind": "article",
+        "start": 1797565352213.2998,
+        "observedAt": 1797565352278.7998,
+        "endedAt": 1797565352311.4,
+        "duration": 98.10009765625,
+        "semanticDuration": 65.5,
+        "trusted": true,
+        "startURL": "http://127.0.0.1:5286/",
+        "endURL": "http://127.0.0.1:5286/article/article-1"
+      }
+    },
+    {
+      "metric": "cold-home",
+      "index": 2,
+      "startedAt": "2026-12-18T03:42:32.316Z",
+      "reading": {
+        "lcp": {
+          "value": 64,
+          "size": 11648,
+          "element": "DIV",
+          "testId": null,
+          "text": "conduit"
+        },
+        "candidates": [
+          {
+            "value": 64,
+            "size": 11648,
+            "element": "DIV",
+            "testId": null,
+            "text": "conduit"
+          }
+        ],
+        "cls": 0.06684180390785752,
+        "shifts": [
+          {
+            "startTime": 115.5,
+            "value": 0.003508470574524177
+          },
+          {
+            "startTime": 163.30000001192093,
+            "value": 0.06333333333333334
+          }
+        ],
+        "unsupported": [],
+        "observedThrough": 276.60000002384186,
+        "url": "http://127.0.0.1:5286/",
+        "title": "Home \u2014 Conduit"
+      }
+    },
+    {
+      "metric": "cold-article",
+      "index": 2,
+      "startedAt": "2026-12-18T03:42:32.672Z",
+      "reading": {
+        "lcp": {
+          "value": 168,
+          "size": 266564,
+          "element": "DIV",
+          "testId": "article-body",
+          "text": "A paragraph about predictable application ownership.\n\nA paragraph about predictable application ownership.\n\nA paragraph about predictable application ownership."
+        },
+        "candidates": [
+          {
+            "value": 76,
+            "size": 5715,
+            "element": "DIV",
+            "testId": null,
+            "text": "An interactive learning project. Code & design licensed under MIT."
+          },
+          {
+            "value": 168,
+            "size": 266564,
+            "element": "DIV",
+            "testId": "article-body",
+            "text": "A paragraph about predictable application ownership.\n\nA paragraph about predictable application ownership.\n\nA paragraph about predictable application ownership."
+          }
+        ],
+        "cls": 0.06561420456372172,
+        "shifts": [
+          {
+            "startTime": 127,
+            "value": 0.0022808712303883745
+          },
+          {
+            "startTime": 161.69999998807907,
+            "value": 0.06333333333333334
+          }
+        ],
+        "unsupported": [],
+        "observedThrough": 271.5999999642372,
+        "url": "http://127.0.0.1:5286/article/article-1",
+        "title": "Article 1 \u2014 Conduit"
+      }
+    },
+    {
+      "metric": "interaction-favourite",
+      "index": 2,
+      "startedAt": "2026-12-18T03:42:33.029Z",
+      "reading": {
+        "kind": "favourite",
+        "start": 1797565353355.4,
+        "observedAt": 1797565353403.0999,
+        "endedAt": 1797565353436.5,
+        "duration": 81.10009765625,
+        "semanticDuration": 47.699951171875,
+        "trusted": true,
+        "startURL": "http://127.0.0.1:5286/",
+        "endURL": "http://127.0.0.1:5286/"
+      }
+    },
+    {
+      "metric": "interaction-article",
+      "index": 2,
+      "startedAt": "2026-12-18T03:42:33.440Z",
+      "reading": {
+        "kind": "article",
+        "start": 1797565353764.5,
+        "observedAt": 1797565353816.4,
+        "endedAt": 1797565353845.4,
+        "duration": 80.89990234375,
+        "semanticDuration": 51.89990234375,
+        "trusted": true,
+        "startURL": "http://127.0.0.1:5286/",
+        "endURL": "http://127.0.0.1:5286/article/article-1"
+      }
+    },
+    {
+      "metric": "cold-home",
+      "index": 3,
+      "startedAt": "2026-12-18T03:42:33.851Z",
+      "reading": {
+        "lcp": {
+          "value": 76,
+          "size": 11648,
+          "element": "DIV",
+          "testId": null,
+          "text": "conduit"
+        },
+        "candidates": [
+          {
+            "value": 76,
+            "size": 11648,
+            "element": "DIV",
+            "testId": null,
+            "text": "conduit"
+          }
+        ],
+        "cls": 0.06684180390785752,
+        "shifts": [
+          {
+            "startTime": 126.59999996423721,
+            "value": 0.003508470574524177
+          },
+          {
+            "startTime": 174.39999997615814,
+            "value": 0.06333333333333334
+          }
+        ],
+        "unsupported": [],
+        "observedThrough": 288.0999999642372,
+        "url": "http://127.0.0.1:5286/",
+        "title": "Home \u2014 Conduit"
+      }
+    },
+    {
+      "metric": "cold-article",
+      "index": 3,
+      "startedAt": "2026-12-18T03:42:34.219Z",
+      "reading": {
+        "lcp": {
+          "value": 164,
+          "size": 266564,
+          "element": "DIV",
+          "testId": "article-body",
+          "text": "A paragraph about predictable application ownership.\n\nA paragraph about predictable application ownership.\n\nA paragraph about predictable application ownership."
+        },
+        "candidates": [
+          {
+            "value": 72,
+            "size": 5715,
+            "element": "DIV",
+            "testId": null,
+            "text": "An interactive learning project. Code & design licensed under MIT."
+          },
+          {
+            "value": 164,
+            "size": 266564,
+            "element": "DIV",
+            "testId": "article-body",
+            "text": "A paragraph about predictable application ownership.\n\nA paragraph about predictable application ownership.\n\nA paragraph about predictable application ownership."
+          }
+        ],
+        "cls": 0.06561420456372172,
+        "shifts": [
+          {
+            "startTime": 124.59999996423721,
+            "value": 0.0022808712303883745
+          },
+          {
+            "startTime": 161.29999995231628,
+            "value": 0.06333333333333334
+          }
+        ],
+        "unsupported": [],
+        "observedThrough": 269.39999997615814,
+        "url": "http://127.0.0.1:5286/article/article-1",
+        "title": "Article 1 \u2014 Conduit"
+      }
+    },
+    {
+      "metric": "interaction-favourite",
+      "index": 3,
+      "startedAt": "2026-12-18T03:42:34.571Z",
+      "reading": {
+        "kind": "favourite",
+        "start": 1797565354913.3,
+        "observedAt": 1797565354961.5,
+        "endedAt": 1797565354994.8,
+        "duration": 81.5,
+        "semanticDuration": 48.199951171875,
+        "trusted": true,
+        "startURL": "http://127.0.0.1:5286/",
+        "endURL": "http://127.0.0.1:5286/"
+      }
+    },
+    {
+      "metric": "interaction-article",
+      "index": 3,
+      "startedAt": "2026-12-18T03:42:35.000Z",
+      "reading": {
+        "kind": "article",
+        "start": 1797565355343.7,
+        "observedAt": 1797565355396.0999,
+        "endedAt": 1797565355424.5,
+        "duration": 80.800048828125,
+        "semanticDuration": 52.39990234375,
+        "trusted": true,
+        "startURL": "http://127.0.0.1:5286/",
+        "endURL": "http://127.0.0.1:5286/article/article-1"
+      }
+    },
+    {
+      "metric": "cold-home",
+      "index": 4,
+      "startedAt": "2026-12-18T03:42:35.431Z",
+      "reading": {
+        "lcp": {
+          "value": 76,
+          "size": 11648,
+          "element": "DIV",
+          "testId": null,
+          "text": "conduit"
+        },
+        "candidates": [
+          {
+            "value": 76,
+            "size": 11648,
+            "element": "DIV",
+            "testId": null,
+            "text": "conduit"
+          }
+        ],
+        "cls": 0.06684180390785752,
+        "shifts": [
+          {
+            "startTime": 126.60000002384186,
+            "value": 0.003508470574524177
+          },
+          {
+            "startTime": 159.60000002384186,
+            "value": 0.06333333333333334
+          }
+        ],
+        "unsupported": [],
+        "observedThrough": 270.60000002384186,
+        "url": "http://127.0.0.1:5286/",
+        "title": "Home \u2014 Conduit"
+      }
+    },
+    {
+      "metric": "cold-article",
+      "index": 4,
+      "startedAt": "2026-12-18T03:42:35.771Z",
+      "reading": {
+        "lcp": {
+          "value": 176,
+          "size": 266564,
+          "element": "DIV",
+          "testId": "article-body",
+          "text": "A paragraph about predictable application ownership.\n\nA paragraph about predictable application ownership.\n\nA paragraph about predictable application ownership."
+        },
+        "candidates": [
+          {
+            "value": 72,
+            "size": 5715,
+            "element": "DIV",
+            "testId": null,
+            "text": "An interactive learning project. Code & design licensed under MIT."
+          },
+          {
+            "value": 176,
+            "size": 266564,
+            "element": "DIV",
+            "testId": "article-body",
+            "text": "A paragraph about predictable application ownership.\n\nA paragraph about predictable application ownership.\n\nA paragraph about predictable application ownership."
+          }
+        ],
+        "cls": 0.06561420456372172,
+        "shifts": [
+          {
+            "startTime": 123.70000004768372,
+            "value": 0.0022808712303883745
+          },
+          {
+            "startTime": 172.9000000357628,
+            "value": 0.06333333333333334
+          }
+        ],
+        "unsupported": [],
+        "observedThrough": 285.7000000476837,
+        "url": "http://127.0.0.1:5286/article/article-1",
+        "title": "Article 1 \u2014 Conduit"
+      }
+    },
+    {
+      "metric": "interaction-favourite",
+      "index": 4,
+      "startedAt": "2026-12-18T03:42:36.131Z",
+      "reading": {
+        "kind": "favourite",
+        "start": 1797565356462.6,
+        "observedAt": 1797565356510.3,
+        "endedAt": 1797565356544.2002,
+        "duration": 81.60009765625,
+        "semanticDuration": 47.699951171875,
+        "trusted": true,
+        "startURL": "http://127.0.0.1:5286/",
+        "endURL": "http://127.0.0.1:5286/"
+      }
+    },
+    {
+      "metric": "interaction-article",
+      "index": 4,
+      "startedAt": "2026-12-18T03:42:36.550Z",
+      "reading": {
+        "kind": "article",
+        "start": 1797565356892.7,
+        "observedAt": 1797565356944.7,
+        "endedAt": 1797565356974.1,
+        "duration": 81.400146484375,
+        "semanticDuration": 52,
+        "trusted": true,
+        "startURL": "http://127.0.0.1:5286/",
+        "endURL": "http://127.0.0.1:5286/article/article-1"
+      }
+    },
+    {
+      "metric": "cold-home",
+      "index": 5,
+      "startedAt": "2026-12-18T03:42:36.981Z",
+      "reading": {
+        "lcp": {
+          "value": 76,
+          "size": 11648,
+          "element": "DIV",
+          "testId": null,
+          "text": "conduit"
+        },
+        "candidates": [
+          {
+            "value": 76,
+            "size": 11648,
+            "element": "DIV",
+            "testId": null,
+            "text": "conduit"
+          }
+        ],
+        "cls": 0.06684180390785752,
+        "shifts": [
+          {
+            "startTime": 129.30000001192093,
+            "value": 0.003508470574524177
+          },
+          {
+            "startTime": 159.5,
+            "value": 0.06333333333333334
+          }
+        ],
+        "unsupported": [],
+        "observedThrough": 272.80000001192093,
+        "url": "http://127.0.0.1:5286/",
+        "title": "Home \u2014 Conduit"
+      }
+    },
+    {
+      "metric": "cold-article",
+      "index": 5,
+      "startedAt": "2026-12-18T03:42:37.334Z",
+      "reading": {
+        "lcp": {
+          "value": 168,
+          "size": 266564,
+          "element": "DIV",
+          "testId": "article-body",
+          "text": "A paragraph about predictable application ownership.\n\nA paragraph about predictable application ownership.\n\nA paragraph about predictable application ownership."
+        },
+        "candidates": [
+          {
+            "value": 64,
+            "size": 5715,
+            "element": "DIV",
+            "testId": null,
+            "text": "An interactive learning project. Code & design licensed under MIT."
+          },
+          {
+            "value": 168,
+            "size": 266564,
+            "element": "DIV",
+            "testId": "article-body",
+            "text": "A paragraph about predictable application ownership.\n\nA paragraph about predictable application ownership.\n\nA paragraph about predictable application ownership."
+          }
+        ],
+        "cls": 0.06561420456372172,
+        "shifts": [
+          {
+            "startTime": 113.5,
+            "value": 0.0022808712303883745
+          },
+          {
+            "startTime": 161.89999997615814,
+            "value": 0.06333333333333334
+          }
+        ],
+        "unsupported": [],
+        "observedThrough": 274.89999997615814,
+        "url": "http://127.0.0.1:5286/article/article-1",
+        "title": "Article 1 \u2014 Conduit"
+      }
+    },
+    {
+      "metric": "interaction-favourite",
+      "index": 5,
+      "startedAt": "2026-12-18T03:42:37.693Z",
+      "reading": {
+        "kind": "favourite",
+        "start": 1797565358025.9001,
+        "observedAt": 1797565358073.9001,
+        "endedAt": 1797565358107.9001,
+        "duration": 82,
+        "semanticDuration": 48,
+        "trusted": true,
+        "startURL": "http://127.0.0.1:5286/",
+        "endURL": "http://127.0.0.1:5286/"
+      }
+    },
+    {
+      "metric": "interaction-article",
+      "index": 5,
+      "startedAt": "2026-12-18T03:42:38.112Z",
+      "reading": {
+        "kind": "article",
+        "start": 1797565358434.4,
+        "observedAt": 1797565358486.2998,
+        "endedAt": 1797565358517.0999,
+        "duration": 82.699951171875,
+        "semanticDuration": 51.89990234375,
+        "trusted": true,
+        "startURL": "http://127.0.0.1:5286/",
+        "endURL": "http://127.0.0.1:5286/article/article-1"
+      }
+    },
+    {
+      "metric": "cold-home",
+      "index": 6,
+      "startedAt": "2026-12-18T03:42:38.523Z",
+      "reading": {
+        "lcp": {
+          "value": 76,
+          "size": 11648,
+          "element": "DIV",
+          "testId": null,
+          "text": "conduit"
+        },
+        "candidates": [
+          {
+            "value": 76,
+            "size": 11648,
+            "element": "DIV",
+            "testId": null,
+            "text": "conduit"
+          }
+        ],
+        "cls": 0.06684180390785752,
+        "shifts": [
+          {
+            "startTime": 112.39999997615814,
+            "value": 0.003508470574524177
+          },
+          {
+            "startTime": 158.39999997615814,
+            "value": 0.06333333333333334
+          }
+        ],
+        "unsupported": [],
+        "observedThrough": 272.5999999642372,
+        "url": "http://127.0.0.1:5286/",
+        "title": "Home \u2014 Conduit"
+      }
+    },
+    {
+      "metric": "cold-article",
+      "index": 6,
+      "startedAt": "2026-12-18T03:42:38.880Z",
+      "reading": {
+        "lcp": {
+          "value": 164,
+          "size": 266564,
+          "element": "DIV",
+          "testId": "article-body",
+          "text": "A paragraph about predictable application ownership.\n\nA paragraph about predictable application ownership.\n\nA paragraph about predictable application ownership."
+        },
+        "candidates": [
+          {
+            "value": 72,
+            "size": 5715,
+            "element": "DIV",
+            "testId": null,
+            "text": "An interactive learning project. Code & design licensed under MIT."
+          },
+          {
+            "value": 164,
+            "size": 266564,
+            "element": "DIV",
+            "testId": "article-body",
+            "text": "A paragraph about predictable application ownership.\n\nA paragraph about predictable application ownership.\n\nA paragraph about predictable application ownership."
+          }
+        ],
+        "cls": 0.06561420456372172,
+        "shifts": [
+          {
+            "startTime": 126.30000001192093,
+            "value": 0.0022808712303883745
+          },
+          {
+            "startTime": 160.69999998807907,
+            "value": 0.06333333333333334
+          }
+        ],
+        "unsupported": [],
+        "observedThrough": 270.60000002384186,
+        "url": "http://127.0.0.1:5286/article/article-1",
+        "title": "Article 1 \u2014 Conduit"
+      }
+    },
+    {
+      "metric": "interaction-favourite",
+      "index": 6,
+      "startedAt": "2026-12-18T03:42:39.230Z",
+      "reading": {
+        "kind": "favourite",
+        "start": 1797565359556.4,
+        "observedAt": 1797565359604.7998,
+        "endedAt": 1797565359638.2998,
+        "duration": 81.89990234375,
+        "semanticDuration": 48.39990234375,
+        "trusted": true,
+        "startURL": "http://127.0.0.1:5286/",
+        "endURL": "http://127.0.0.1:5286/"
+      }
+    },
+    {
+      "metric": "interaction-article",
+      "index": 6,
+      "startedAt": "2026-12-18T03:42:39.644Z",
+      "reading": {
+        "kind": "article",
+        "start": 1797565359974.6,
+        "observedAt": 1797565360040.9001,
+        "endedAt": 1797565360072.9001,
+        "duration": 98.300048828125,
+        "semanticDuration": 66.300048828125,
+        "trusted": true,
+        "startURL": "http://127.0.0.1:5286/",
+        "endURL": "http://127.0.0.1:5286/article/article-1"
+      }
+    },
+    {
+      "metric": "cold-home",
+      "index": 7,
+      "startedAt": "2026-12-18T03:42:40.079Z",
+      "reading": {
+        "lcp": {
+          "value": 76,
+          "size": 11648,
+          "element": "DIV",
+          "testId": null,
+          "text": "conduit"
+        },
+        "candidates": [
+          {
+            "value": 76,
+            "size": 11648,
+            "element": "DIV",
+            "testId": null,
+            "text": "conduit"
+          }
+        ],
+        "cls": 0.06684180390785752,
+        "shifts": [
+          {
+            "startTime": 126.30000001192093,
+            "value": 0.003508470574524177
+          },
+          {
+            "startTime": 159.80000001192093,
+            "value": 0.06333333333333334
+          }
+        ],
+        "unsupported": [],
+        "observedThrough": 270.89999997615814,
+        "url": "http://127.0.0.1:5286/",
+        "title": "Home \u2014 Conduit"
+      }
+    },
+    {
+      "metric": "cold-article",
+      "index": 7,
+      "startedAt": "2026-12-18T03:42:40.430Z",
+      "reading": {
+        "lcp": {
+          "value": 164,
+          "size": 266564,
+          "element": "DIV",
+          "testId": "article-body",
+          "text": "A paragraph about predictable application ownership.\n\nA paragraph about predictable application ownership.\n\nA paragraph about predictable application ownership."
+        },
+        "candidates": [
+          {
+            "value": 72,
+            "size": 5715,
+            "element": "DIV",
+            "testId": null,
+            "text": "An interactive learning project. Code & design licensed under MIT."
+          },
+          {
+            "value": 164,
+            "size": 266564,
+            "element": "DIV",
+            "testId": "article-body",
+            "text": "A paragraph about predictable application ownership.\n\nA paragraph about predictable application ownership.\n\nA paragraph about predictable application ownership."
+          }
+        ],
+        "cls": 0.06561420456372172,
+        "shifts": [
+          {
+            "startTime": 126.09999996423721,
+            "value": 0.0022808712303883745
+          },
+          {
+            "startTime": 160.69999998807907,
+            "value": 0.06333333333333334
+          }
+        ],
+        "unsupported": [],
+        "observedThrough": 270.5,
+        "url": "http://127.0.0.1:5286/article/article-1",
+        "title": "Article 1 \u2014 Conduit"
+      }
+    },
+    {
+      "metric": "interaction-favourite",
+      "index": 7,
+      "startedAt": "2026-12-18T03:42:40.786Z",
+      "reading": {
+        "kind": "favourite",
+        "start": 1797565361120.7,
+        "observedAt": 1797565361168.7,
+        "endedAt": 1797565361202,
+        "duration": 81.300048828125,
+        "semanticDuration": 48,
+        "trusted": true,
+        "startURL": "http://127.0.0.1:5286/",
+        "endURL": "http://127.0.0.1:5286/"
+      }
+    },
+    {
+      "metric": "interaction-article",
+      "index": 7,
+      "startedAt": "2026-12-18T03:42:41.208Z",
+      "reading": {
+        "kind": "article",
+        "start": 1797565361538.0999,
+        "observedAt": 1797565361590.8,
+        "endedAt": 1797565361619.5,
+        "duration": 81.400146484375,
+        "semanticDuration": 52.7001953125,
+        "trusted": true,
+        "startURL": "http://127.0.0.1:5286/",
+        "endURL": "http://127.0.0.1:5286/article/article-1"
+      }
+    },
+    {
+      "metric": "cold-home",
+      "index": 8,
+      "startedAt": "2026-12-18T03:42:41.625Z",
+      "reading": {
+        "lcp": {
+          "value": 76,
+          "size": 11648,
+          "element": "DIV",
+          "testId": null,
+          "text": "conduit"
+        },
+        "candidates": [
+          {
+            "value": 76,
+            "size": 11648,
+            "element": "DIV",
+            "testId": null,
+            "text": "conduit"
+          }
+        ],
+        "cls": 0.06684180390785752,
+        "shifts": [
+          {
+            "startTime": 126.69999998807907,
+            "value": 0.003508470574524177
+          },
+          {
+            "startTime": 158.10000002384186,
+            "value": 0.06333333333333334
+          }
+        ],
+        "unsupported": [],
+        "observedThrough": 272,
+        "url": "http://127.0.0.1:5286/",
+        "title": "Home \u2014 Conduit"
+      }
+    },
+    {
+      "metric": "cold-article",
+      "index": 8,
+      "startedAt": "2026-12-18T03:42:41.977Z",
+      "reading": {
+        "lcp": {
+          "value": 164,
+          "size": 266564,
+          "element": "DIV",
+          "testId": "article-body",
+          "text": "A paragraph about predictable application ownership.\n\nA paragraph about predictable application ownership.\n\nA paragraph about predictable application ownership."
+        },
+        "candidates": [
+          {
+            "value": 72,
+            "size": 5715,
+            "element": "DIV",
+            "testId": null,
+            "text": "An interactive learning project. Code & design licensed under MIT."
+          },
+          {
+            "value": 164,
+            "size": 266564,
+            "element": "DIV",
+            "testId": "article-body",
+            "text": "A paragraph about predictable application ownership.\n\nA paragraph about predictable application ownership.\n\nA paragraph about predictable application ownership."
+          }
+        ],
+        "cls": 0.06561420456372172,
+        "shifts": [
+          {
+            "startTime": 126.19999998807907,
+            "value": 0.0022808712303883745
+          },
+          {
+            "startTime": 158.60000002384186,
+            "value": 0.06333333333333334
+          }
+        ],
+        "unsupported": [],
+        "observedThrough": 287.30000001192093,
+        "url": "http://127.0.0.1:5286/article/article-1",
+        "title": "Article 1 \u2014 Conduit"
+      }
+    },
+    {
+      "metric": "interaction-favourite",
+      "index": 8,
+      "startedAt": "2026-12-18T03:42:42.340Z",
+      "reading": {
+        "kind": "favourite",
+        "start": 1797565362666.4001,
+        "observedAt": 1797565362714.4001,
+        "endedAt": 1797565362747.9001,
+        "duration": 81.5,
+        "semanticDuration": 48,
+        "trusted": true,
+        "startURL": "http://127.0.0.1:5286/",
+        "endURL": "http://127.0.0.1:5286/"
+      }
+    },
+    {
+      "metric": "interaction-article",
+      "index": 8,
+      "startedAt": "2026-12-18T03:42:42.753Z",
+      "reading": {
+        "kind": "article",
+        "start": 1797565363097.4001,
+        "observedAt": 1797565363150.4001,
+        "endedAt": 1797565363179.4001,
+        "duration": 82,
+        "semanticDuration": 53,
+        "trusted": true,
+        "startURL": "http://127.0.0.1:5286/",
+        "endURL": "http://127.0.0.1:5286/article/article-1"
+      }
+    },
+    {
+      "metric": "cold-home",
+      "index": 9,
+      "startedAt": "2026-12-18T03:42:43.185Z",
+      "reading": {
+        "lcp": {
+          "value": 76,
+          "size": 11648,
+          "element": "DIV",
+          "testId": null,
+          "text": "conduit"
+        },
+        "candidates": [
+          {
+            "value": 76,
+            "size": 11648,
+            "element": "DIV",
+            "testId": null,
+            "text": "conduit"
+          }
+        ],
+        "cls": 0.06684180390785752,
+        "shifts": [
+          {
+            "startTime": 127.20000004768372,
+            "value": 0.003508470574524177
+          },
+          {
+            "startTime": 158.20000004768372,
+            "value": 0.06333333333333334
+          }
+        ],
+        "unsupported": [],
+        "observedThrough": 271,
+        "url": "http://127.0.0.1:5286/",
+        "title": "Home \u2014 Conduit"
+      }
+    },
+    {
+      "metric": "cold-article",
+      "index": 9,
+      "startedAt": "2026-12-18T03:42:43.535Z",
+      "reading": {
+        "lcp": {
+          "value": 168,
+          "size": 266564,
+          "element": "DIV",
+          "testId": "article-body",
+          "text": "A paragraph about predictable application ownership.\n\nA paragraph about predictable application ownership.\n\nA paragraph about predictable application ownership."
+        },
+        "candidates": [
+          {
+            "value": 80,
+            "size": 5715,
+            "element": "DIV",
+            "testId": null,
+            "text": "An interactive learning project. Code & design licensed under MIT."
+          },
+          {
+            "value": 168,
+            "size": 266564,
+            "element": "DIV",
+            "testId": "article-body",
+            "text": "A paragraph about predictable application ownership.\n\nA paragraph about predictable application ownership.\n\nA paragraph about predictable application ownership."
+          }
+        ],
+        "cls": 0.06561420456372172,
+        "shifts": [
+          {
+            "startTime": 131.80000001192093,
+            "value": 0.0022808712303883745
+          },
+          {
+            "startTime": 163.19999998807907,
+            "value": 0.06333333333333334
+          }
+        ],
+        "unsupported": [],
+        "observedThrough": 276.30000001192093,
+        "url": "http://127.0.0.1:5286/article/article-1",
+        "title": "Article 1 \u2014 Conduit"
+      }
+    },
+    {
+      "metric": "interaction-favourite",
+      "index": 9,
+      "startedAt": "2026-12-18T03:42:43.892Z",
+      "reading": {
+        "kind": "favourite",
+        "start": 1797565364221.2,
+        "observedAt": 1797565364269.5999,
+        "endedAt": 1797565364303,
+        "duration": 81.800048828125,
+        "semanticDuration": 48.39990234375,
+        "trusted": true,
+        "startURL": "http://127.0.0.1:5286/",
+        "endURL": "http://127.0.0.1:5286/"
+      }
+    },
+    {
+      "metric": "interaction-article",
+      "index": 9,
+      "startedAt": "2026-12-18T03:42:44.308Z",
+      "reading": {
+        "kind": "article",
+        "start": 1797565364635.4001,
+        "observedAt": 1797565364687.4001,
+        "endedAt": 1797565364717.8,
+        "duration": 82.39990234375,
+        "semanticDuration": 52,
+        "trusted": true,
+        "startURL": "http://127.0.0.1:5286/",
+        "endURL": "http://127.0.0.1:5286/article/article-1"
+      }
+    },
+    {
+      "metric": "cold-home",
+      "index": 10,
+      "startedAt": "2026-12-18T03:42:44.723Z",
+      "reading": {
+        "lcp": {
+          "value": 76,
+          "size": 11648,
+          "element": "DIV",
+          "testId": null,
+          "text": "conduit"
+        },
+        "candidates": [
+          {
+            "value": 76,
+            "size": 11648,
+            "element": "DIV",
+            "testId": null,
+            "text": "conduit"
+          }
+        ],
+        "cls": 0.06684180390785752,
+        "shifts": [
+          {
+            "startTime": 128.89999997615814,
+            "value": 0.003508470574524177
+          },
+          {
+            "startTime": 159.0999999642372,
+            "value": 0.06333333333333334
+          }
+        ],
+        "unsupported": [],
+        "observedThrough": 273.0999999642372,
+        "url": "http://127.0.0.1:5286/",
+        "title": "Home \u2014 Conduit"
+      }
+    },
+    {
+      "metric": "cold-article",
+      "index": 10,
+      "startedAt": "2026-12-18T03:42:45.071Z",
+      "reading": {
+        "lcp": {
+          "value": 168,
+          "size": 266564,
+          "element": "DIV",
+          "testId": "article-body",
+          "text": "A paragraph about predictable application ownership.\n\nA paragraph about predictable application ownership.\n\nA paragraph about predictable application ownership."
+        },
+        "candidates": [
+          {
+            "value": 76,
+            "size": 5715,
+            "element": "DIV",
+            "testId": null,
+            "text": "An interactive learning project. Code & design licensed under MIT."
+          },
+          {
+            "value": 168,
+            "size": 266564,
+            "element": "DIV",
+            "testId": "article-body",
+            "text": "A paragraph about predictable application ownership.\n\nA paragraph about predictable application ownership.\n\nA paragraph about predictable application ownership."
+          }
+        ],
+        "cls": 0.06561420456372172,
+        "shifts": [
+          {
+            "startTime": 126.80000001192093,
+            "value": 0.0022808712303883745
+          },
+          {
+            "startTime": 161.80000001192093,
+            "value": 0.06333333333333334
+          }
+        ],
+        "unsupported": [],
+        "observedThrough": 271.5,
+        "url": "http://127.0.0.1:5286/article/article-1",
+        "title": "Article 1 \u2014 Conduit"
+      }
+    },
+    {
+      "metric": "interaction-favourite",
+      "index": 10,
+      "startedAt": "2026-12-18T03:42:45.415Z",
+      "reading": {
+        "kind": "favourite",
+        "start": 1797565365745.7998,
+        "observedAt": 1797565365793.0999,
+        "endedAt": 1797565365827,
+        "duration": 81.2001953125,
+        "semanticDuration": 47.300048828125,
+        "trusted": true,
+        "startURL": "http://127.0.0.1:5286/",
+        "endURL": "http://127.0.0.1:5286/"
+      }
+    },
+    {
+      "metric": "interaction-article",
+      "index": 10,
+      "startedAt": "2026-12-18T03:42:45.833Z",
+      "reading": {
+        "kind": "article",
+        "start": 1797565366165.9,
+        "observedAt": 1797565366217.2998,
+        "endedAt": 1797565366247.4,
+        "duration": 81.5,
+        "semanticDuration": 51.39990234375,
+        "trusted": true,
+        "startURL": "http://127.0.0.1:5286/",
+        "endURL": "http://127.0.0.1:5286/article/article-1"
+      }
+    },
+    {
+      "metric": "cold-home",
+      "index": 11,
+      "startedAt": "2026-12-18T03:42:46.261Z",
+      "reading": {
+        "lcp": {
+          "value": 72,
+          "size": 11648,
+          "element": "DIV",
+          "testId": null,
+          "text": "conduit"
+        },
+        "candidates": [
+          {
+            "value": 72,
+            "size": 11648,
+            "element": "DIV",
+            "testId": null,
+            "text": "conduit"
+          }
+        ],
+        "cls": 0.06684180390785752,
+        "shifts": [
+          {
+            "startTime": 127.5,
+            "value": 0.003508470574524177
+          },
+          {
+            "startTime": 157.80000001192093,
+            "value": 0.06333333333333334
+          }
+        ],
+        "unsupported": [],
+        "observedThrough": 271.80000001192093,
+        "url": "http://127.0.0.1:5286/",
+        "title": "Home \u2014 Conduit"
+      }
+    },
+    {
+      "metric": "cold-article",
+      "index": 11,
+      "startedAt": "2026-12-18T03:42:46.612Z",
+      "reading": {
+        "lcp": {
+          "value": 176,
+          "size": 266564,
+          "element": "DIV",
+          "testId": "article-body",
+          "text": "A paragraph about predictable application ownership.\n\nA paragraph about predictable application ownership.\n\nA paragraph about predictable application ownership."
+        },
+        "candidates": [
+          {
+            "value": 68,
+            "size": 5715,
+            "element": "DIV",
+            "testId": null,
+            "text": "An interactive learning project. Code & design licensed under MIT."
+          },
+          {
+            "value": 176,
+            "size": 266564,
+            "element": "DIV",
+            "testId": "article-body",
+            "text": "A paragraph about predictable application ownership.\n\nA paragraph about predictable application ownership.\n\nA paragraph about predictable application ownership."
+          }
+        ],
+        "cls": 0.06561420456372172,
+        "shifts": [
+          {
+            "startTime": 122.19999998807907,
+            "value": 0.0022808712303883745
+          },
+          {
+            "startTime": 170.30000001192093,
+            "value": 0.06333333333333334
+          }
+        ],
+        "unsupported": [],
+        "observedThrough": 283.30000001192093,
+        "url": "http://127.0.0.1:5286/article/article-1",
+        "title": "Article 1 \u2014 Conduit"
+      }
+    },
+    {
+      "metric": "interaction-favourite",
+      "index": 11,
+      "startedAt": "2026-12-18T03:42:46.977Z",
+      "reading": {
+        "kind": "favourite",
+        "start": 1797565367314.7,
+        "observedAt": 1797565367363.2,
+        "endedAt": 1797565367395.5999,
+        "duration": 80.89990234375,
+        "semanticDuration": 48.5,
+        "trusted": true,
+        "startURL": "http://127.0.0.1:5286/",
+        "endURL": "http://127.0.0.1:5286/"
+      }
+    },
+    {
+      "metric": "interaction-article",
+      "index": 11,
+      "startedAt": "2026-12-18T03:42:47.401Z",
+      "reading": {
+        "kind": "article",
+        "start": 1797565367730.8,
+        "observedAt": 1797565367783.3,
+        "endedAt": 1797565367813.1,
+        "duration": 82.300048828125,
+        "semanticDuration": 52.5,
+        "trusted": true,
+        "startURL": "http://127.0.0.1:5286/",
+        "endURL": "http://127.0.0.1:5286/article/article-1"
+      }
+    },
+    {
+      "metric": "cold-home",
+      "index": 12,
+      "startedAt": "2026-12-18T03:42:47.819Z",
+      "reading": {
+        "lcp": {
+          "value": 64,
+          "size": 11648,
+          "element": "DIV",
+          "testId": null,
+          "text": "conduit"
+        },
+        "candidates": [
+          {
+            "value": 64,
+            "size": 11648,
+            "element": "DIV",
+            "testId": null,
+            "text": "conduit"
+          }
+        ],
+        "cls": 0.06684180390785752,
+        "shifts": [
+          {
+            "startTime": 115.30000001192093,
+            "value": 0.003508470574524177
+          },
+          {
+            "startTime": 163.10000002384186,
+            "value": 0.06333333333333334
+          }
+        ],
+        "unsupported": [],
+        "observedThrough": 276.69999998807907,
+        "url": "http://127.0.0.1:5286/",
+        "title": "Home \u2014 Conduit"
+      }
+    },
+    {
+      "metric": "cold-article",
+      "index": 12,
+      "startedAt": "2026-12-18T03:42:48.176Z",
+      "reading": {
+        "lcp": {
+          "value": 168,
+          "size": 266564,
+          "element": "DIV",
+          "testId": "article-body",
+          "text": "A paragraph about predictable application ownership.\n\nA paragraph about predictable application ownership.\n\nA paragraph about predictable application ownership."
+        },
+        "candidates": [
+          {
+            "value": 76,
+            "size": 5715,
+            "element": "DIV",
+            "testId": null,
+            "text": "An interactive learning project. Code & design licensed under MIT."
+          },
+          {
+            "value": 168,
+            "size": 266564,
+            "element": "DIV",
+            "testId": "article-body",
+            "text": "A paragraph about predictable application ownership.\n\nA paragraph about predictable application ownership.\n\nA paragraph about predictable application ownership."
+          }
+        ],
+        "cls": 0.06561420456372172,
+        "shifts": [
+          {
+            "startTime": 129.69999998807907,
+            "value": 0.0022808712303883745
+          },
+          {
+            "startTime": 161.39999997615814,
+            "value": 0.06333333333333334
+          }
+        ],
+        "unsupported": [],
+        "observedThrough": 274.19999998807907,
+        "url": "http://127.0.0.1:5286/article/article-1",
+        "title": "Article 1 \u2014 Conduit"
+      }
+    },
+    {
+      "metric": "interaction-favourite",
+      "index": 12,
+      "startedAt": "2026-12-18T03:42:48.530Z",
+      "reading": {
+        "kind": "favourite",
+        "start": 1797565368872.4001,
+        "observedAt": 1797565368921,
+        "endedAt": 1797565368954.3,
+        "duration": 81.89990234375,
+        "semanticDuration": 48.599853515625,
+        "trusted": true,
+        "startURL": "http://127.0.0.1:5286/",
+        "endURL": "http://127.0.0.1:5286/"
+      }
+    },
+    {
+      "metric": "interaction-article",
+      "index": 12,
+      "startedAt": "2026-12-18T03:42:48.960Z",
+      "reading": {
+        "kind": "article",
+        "start": 1797565369296.5999,
+        "observedAt": 1797565369350,
+        "endedAt": 1797565369378,
+        "duration": 81.400146484375,
+        "semanticDuration": 53.400146484375,
+        "trusted": true,
+        "startURL": "http://127.0.0.1:5286/",
+        "endURL": "http://127.0.0.1:5286/article/article-1"
+      }
+    },
+    {
+      "metric": "cold-home",
+      "index": 13,
+      "startedAt": "2026-12-18T03:42:49.384Z",
+      "reading": {
+        "lcp": {
+          "value": 76,
+          "size": 11648,
+          "element": "DIV",
+          "testId": null,
+          "text": "conduit"
+        },
+        "candidates": [
+          {
+            "value": 76,
+            "size": 11648,
+            "element": "DIV",
+            "testId": null,
+            "text": "conduit"
+          }
+        ],
+        "cls": 0.06684180390785752,
+        "shifts": [
+          {
+            "startTime": 128,
+            "value": 0.003508470574524177
+          },
+          {
+            "startTime": 158.80000001192093,
+            "value": 0.06333333333333334
+          }
+        ],
+        "unsupported": [],
+        "observedThrough": 272.19999998807907,
+        "url": "http://127.0.0.1:5286/",
+        "title": "Home \u2014 Conduit"
+      }
+    },
+    {
+      "metric": "cold-article",
+      "index": 13,
+      "startedAt": "2026-12-18T03:42:49.736Z",
+      "reading": {
+        "lcp": {
+          "value": 164,
+          "size": 266564,
+          "element": "DIV",
+          "testId": "article-body",
+          "text": "A paragraph about predictable application ownership.\n\nA paragraph about predictable application ownership.\n\nA paragraph about predictable application ownership."
+        },
+        "candidates": [
+          {
+            "value": 76,
+            "size": 5715,
+            "element": "DIV",
+            "testId": null,
+            "text": "An interactive learning project. Code & design licensed under MIT."
+          },
+          {
+            "value": 164,
+            "size": 266564,
+            "element": "DIV",
+            "testId": "article-body",
+            "text": "A paragraph about predictable application ownership.\n\nA paragraph about predictable application ownership.\n\nA paragraph about predictable application ownership."
+          }
+        ],
+        "cls": 0.06561420456372172,
+        "shifts": [
+          {
+            "startTime": 127,
+            "value": 0.0022808712303883745
+          },
+          {
+            "startTime": 159.30000001192093,
+            "value": 0.06333333333333334
+          }
+        ],
+        "unsupported": [],
+        "observedThrough": 271.5,
+        "url": "http://127.0.0.1:5286/article/article-1",
+        "title": "Article 1 \u2014 Conduit"
+      }
+    },
+    {
+      "metric": "interaction-favourite",
+      "index": 13,
+      "startedAt": "2026-12-18T03:42:50.087Z",
+      "reading": {
+        "kind": "favourite",
+        "start": 1797565370415.9001,
+        "observedAt": 1797565370465.1,
+        "endedAt": 1797565370498.4001,
+        "duration": 82.5,
+        "semanticDuration": 49.199951171875,
+        "trusted": true,
+        "startURL": "http://127.0.0.1:5286/",
+        "endURL": "http://127.0.0.1:5286/"
+      }
+    },
+    {
+      "metric": "interaction-article",
+      "index": 13,
+      "startedAt": "2026-12-18T03:42:50.503Z",
+      "reading": {
+        "kind": "article",
+        "start": 1797565370839.7002,
+        "observedAt": 1797565370889.5,
+        "endedAt": 1797565370921.6,
+        "duration": 81.89990234375,
+        "semanticDuration": 49.7998046875,
+        "trusted": true,
+        "startURL": "http://127.0.0.1:5286/",
+        "endURL": "http://127.0.0.1:5286/article/article-1"
+      }
+    },
+    {
+      "metric": "cold-home",
+      "index": 14,
+      "startedAt": "2026-12-18T03:42:50.932Z",
+      "reading": {
+        "lcp": {
+          "value": 76,
+          "size": 11648,
+          "element": "DIV",
+          "testId": null,
+          "text": "conduit"
+        },
+        "candidates": [
+          {
+            "value": 76,
+            "size": 11648,
+            "element": "DIV",
+            "testId": null,
+            "text": "conduit"
+          }
+        ],
+        "cls": 0.06684180390785752,
+        "shifts": [
+          {
+            "startTime": 127.80000001192093,
+            "value": 0.003508470574524177
+          },
+          {
+            "startTime": 175.60000002384186,
+            "value": 0.06333333333333334
+          }
+        ],
+        "unsupported": [],
+        "observedThrough": 288.89999997615814,
+        "url": "http://127.0.0.1:5286/",
+        "title": "Home \u2014 Conduit"
+      }
+    },
+    {
+      "metric": "cold-article",
+      "index": 14,
+      "startedAt": "2026-12-18T03:42:51.297Z",
+      "reading": {
+        "lcp": {
+          "value": 164,
+          "size": 266564,
+          "element": "DIV",
+          "testId": "article-body",
+          "text": "A paragraph about predictable application ownership.\n\nA paragraph about predictable application ownership.\n\nA paragraph about predictable application ownership."
+        },
+        "candidates": [
+          {
+            "value": 76,
+            "size": 5715,
+            "element": "DIV",
+            "testId": null,
+            "text": "An interactive learning project. Code & design licensed under MIT."
+          },
+          {
+            "value": 164,
+            "size": 266564,
+            "element": "DIV",
+            "testId": "article-body",
+            "text": "A paragraph about predictable application ownership.\n\nA paragraph about predictable application ownership.\n\nA paragraph about predictable application ownership."
+          }
+        ],
+        "cls": 0.06561420456372172,
+        "shifts": [
+          {
+            "startTime": 127.59999996423721,
+            "value": 0.0022808712303883745
+          },
+          {
+            "startTime": 159.0999999642372,
+            "value": 0.06333333333333334
+          }
+        ],
+        "unsupported": [],
+        "observedThrough": 271.7999999523163,
+        "url": "http://127.0.0.1:5286/article/article-1",
+        "title": "Article 1 \u2014 Conduit"
+      }
+    },
+    {
+      "metric": "interaction-favourite",
+      "index": 14,
+      "startedAt": "2026-12-18T03:42:51.657Z",
+      "reading": {
+        "kind": "favourite",
+        "start": 1797565371990.9,
+        "observedAt": 1797565372038.3,
+        "endedAt": 1797565372071.7,
+        "duration": 80.800048828125,
+        "semanticDuration": 47.400146484375,
+        "trusted": true,
+        "startURL": "http://127.0.0.1:5286/",
+        "endURL": "http://127.0.0.1:5286/"
+      }
+    },
+    {
+      "metric": "interaction-article",
+      "index": 14,
+      "startedAt": "2026-12-18T03:42:52.078Z",
+      "reading": {
+        "kind": "article",
+        "start": 1797565372424,
+        "observedAt": 1797565372476.9001,
+        "endedAt": 1797565372506.2002,
+        "duration": 82.2001953125,
+        "semanticDuration": 52.900146484375,
+        "trusted": true,
+        "startURL": "http://127.0.0.1:5286/",
+        "endURL": "http://127.0.0.1:5286/article/article-1"
+      }
+    },
+    {
+      "metric": "heap",
+      "index": 0,
+      "startedAt": "2026-12-18T03:42:52.512Z",
+      "reading": {
+        "before": {
+          "usedSize": 2276164,
+          "totalSize": 3227648,
+          "embedderHeapUsedSize": 1463728,
+          "backingStorageSize": 533856
+        },
+        "after": {
+          "usedSize": 3697228,
+          "totalSize": 4620288,
+          "embedderHeapUsedSize": 1732400,
+          "backingStorageSize": 547433
+        },
+        "usedMB": 3.697228,
+        "journey": [
+          "http://127.0.0.1:5286/article/article-1",
+          "http://127.0.0.1:5286/",
+          "http://127.0.0.1:5286/article/article-1",
+          "http://127.0.0.1:5286/",
+          "http://127.0.0.1:5286/article/article-1",
+          "http://127.0.0.1:5286/",
+          "http://127.0.0.1:5286/article/article-1",
+          "http://127.0.0.1:5286/",
+          "http://127.0.0.1:5286/article/article-1",
+          "http://127.0.0.1:5286/"
+        ]
+      }
+    },
+    {
+      "metric": "heap",
+      "index": 1,
+      "startedAt": "2026-12-18T03:42:53.519Z",
+      "reading": {
+        "before": {
+          "usedSize": 2275948,
+          "totalSize": 3227648,
+          "embedderHeapUsedSize": 1463464,
+          "backingStorageSize": 533856
+        },
+        "after": {
+          "usedSize": 3697656,
+          "totalSize": 4096000,
+          "embedderHeapUsedSize": 1732248,
+          "backingStorageSize": 547433
+        },
+        "usedMB": 3.697656,
+        "journey": [
+          "http://127.0.0.1:5286/article/article-1",
+          "http://127.0.0.1:5286/",
+          "http://127.0.0.1:5286/article/article-1",
+          "http://127.0.0.1:5286/",
+          "http://127.0.0.1:5286/article/article-1",
+          "http://127.0.0.1:5286/",
+          "http://127.0.0.1:5286/article/article-1",
+          "http://127.0.0.1:5286/",
+          "http://127.0.0.1:5286/article/article-1",
+          "http://127.0.0.1:5286/"
+        ]
+      }
+    },
+    {
+      "metric": "heap",
+      "index": 2,
+      "startedAt": "2026-12-18T03:42:54.509Z",
+      "reading": {
+        "before": {
+          "usedSize": 2275932,
+          "totalSize": 3227648,
+          "embedderHeapUsedSize": 1463200,
+          "backingStorageSize": 533856
+        },
+        "after": {
+          "usedSize": 3697856,
+          "totalSize": 4358144,
+          "embedderHeapUsedSize": 1732712,
+          "backingStorageSize": 547433
+        },
+        "usedMB": 3.697856,
+        "journey": [
+          "http://127.0.0.1:5286/article/article-1",
+          "http://127.0.0.1:5286/",
+          "http://127.0.0.1:5286/article/article-1",
+          "http://127.0.0.1:5286/",
+          "http://127.0.0.1:5286/article/article-1",
+          "http://127.0.0.1:5286/",
+          "http://127.0.0.1:5286/article/article-1",
+          "http://127.0.0.1:5286/",
+          "http://127.0.0.1:5286/article/article-1",
+          "http://127.0.0.1:5286/"
+        ]
+      }
+    },
+    {
+      "metric": "heap",
+      "index": 3,
+      "startedAt": "2026-12-18T03:42:55.500Z",
+      "reading": {
+        "before": {
+          "usedSize": 2276044,
+          "totalSize": 2965504,
+          "embedderHeapUsedSize": 1464112,
+          "backingStorageSize": 533856
+        },
+        "after": {
+          "usedSize": 3696828,
+          "totalSize": 4358144,
+          "embedderHeapUsedSize": 1732400,
+          "backingStorageSize": 547433
+        },
+        "usedMB": 3.696828,
+        "journey": [
+          "http://127.0.0.1:5286/article/article-1",
+          "http://127.0.0.1:5286/",
+          "http://127.0.0.1:5286/article/article-1",
+          "http://127.0.0.1:5286/",
+          "http://127.0.0.1:5286/article/article-1",
+          "http://127.0.0.1:5286/",
+          "http://127.0.0.1:5286/article/article-1",
+          "http://127.0.0.1:5286/",
+          "http://127.0.0.1:5286/article/article-1",
+          "http://127.0.0.1:5286/"
+        ]
+      }
+    },
+    {
+      "metric": "heap",
+      "index": 4,
+      "startedAt": "2026-12-18T03:42:56.492Z",
+      "reading": {
+        "before": {
+          "usedSize": 2275960,
+          "totalSize": 3227648,
+          "embedderHeapUsedSize": 1463200,
+          "backingStorageSize": 533856
+        },
+        "after": {
+          "usedSize": 3698424,
+          "totalSize": 4096000,
+          "embedderHeapUsedSize": 1732248,
+          "backingStorageSize": 547433
+        },
+        "usedMB": 3.698424,
+        "journey": [
+          "http://127.0.0.1:5286/article/article-1",
+          "http://127.0.0.1:5286/",
+          "http://127.0.0.1:5286/article/article-1",
+          "http://127.0.0.1:5286/",
+          "http://127.0.0.1:5286/article/article-1",
+          "http://127.0.0.1:5286/",
+          "http://127.0.0.1:5286/article/article-1",
+          "http://127.0.0.1:5286/",
+          "http://127.0.0.1:5286/article/article-1",
+          "http://127.0.0.1:5286/"
+        ]
+      }
+    },
+    {
+      "metric": "bytes",
+      "index": 0,
+      "startedAt": "2026-12-18T03:42:57.486Z",
+      "reading": {
+        "requestCount": 12,
+        "requests": [
+          {
+            "url": "http://127.0.0.1:5286/",
+            "type": "Document",
+            "method": "GET"
+          },
+          {
+            "url": "http://127.0.0.1:5286/exact-modules.mjs",
+            "type": "Script",
+            "method": "GET"
+          },
+          {
+            "url": "http://127.0.0.1:5286/exact-app-modules/index.mjs",
+            "type": "Script",
+            "method": "GET"
+          },
+          {
+            "url": "http://127.0.0.1:5280/api/user",
+            "type": "Other",
+            "method": "OPTIONS"
+          },
+          {
+            "url": "http://127.0.0.1:5280/api/tags",
+            "type": "Other",
+            "method": "OPTIONS"
+          },
+          {
+            "url": "http://127.0.0.1:5280/api/articles?limit=20&offset=0",
+            "type": "Other",
+            "method": "OPTIONS"
+          },
+          {
+            "url": "http://127.0.0.1:5280/api/user",
+            "type": "Fetch",
+            "method": "GET"
+          },
+          {
+            "url": "http://127.0.0.1:5280/api/tags",
+            "type": "Fetch",
+            "method": "GET"
+          },
+          {
+            "url": "http://127.0.0.1:5280/api/articles?limit=20&offset=0",
+            "type": "Fetch",
+            "method": "GET"
+          },
+          {
+            "url": "http://127.0.0.1:5280/api/articles?limit=20&offset=0",
+            "type": "Other",
+            "method": "OPTIONS"
+          },
+          {
+            "url": "http://127.0.0.1:5280/api/articles?limit=20&offset=0",
+            "type": "Fetch",
+            "method": "GET"
+          },
+          {
+            "url": "http://127.0.0.1:5280/avatar.svg",
+            "type": "Image",
+            "method": "GET"
+          }
+        ],
+        "pageBrotliBytes": 111983,
+        "jsRawBytes": 515512,
+        "externalJSRawBytes": 23735,
+        "inlineJSRawBytes": 491777,
+        "inlineScripts": [
+          {
+            "index": 0,
+            "type": "",
+            "src": false,
+            "nomodule": false,
+            "url": "http://127.0.0.1:5286/",
+            "rawBytes": 491777,
+            "sha256": "87666c129231c0fdf78ce6e62e917d96edae067ad8579711f85a643d359562e6"
+          }
+        ],
+        "resources": [
+          {
+            "url": "http://127.0.0.1:5286/",
+            "status": 200,
+            "type": "document",
+            "rawBytes": 498625,
+            "brotliBytes": 104476,
+            "sha256": "9542b4714b9150e696c15f69266ed02aa339f3343b350ee5915936da3b89fcde"
+          },
+          {
+            "url": "http://127.0.0.1:5286/exact-modules.mjs",
+            "status": 200,
+            "type": "script",
+            "rawBytes": 11556,
+            "brotliBytes": 3173,
+            "sha256": "7a00325117f6a038a958b95c6dbf949780466fa990284a08fb50ae6b0e1d6438"
+          },
+          {
+            "url": "http://127.0.0.1:5286/exact-app-modules/index.mjs",
+            "status": 200,
+            "type": "script",
+            "rawBytes": 12179,
+            "brotliBytes": 3521,
+            "sha256": "0befafe2829b106690985d7b8caa848deb7d0ff2be2015801a16c11127656c7c"
+          },
+          {
+            "url": "http://127.0.0.1:5280/api/user",
+            "status": 200,
+            "type": "fetch",
+            "rawBytes": 148,
+            "brotliBytes": 109,
+            "sha256": "a756e434e08694d2edbedeee3112f438d5db6c5ca0fe7c763bea29846e112cda"
+          },
+          {
+            "url": "http://127.0.0.1:5280/api/tags",
+            "status": 200,
+            "type": "fetch",
+            "rawBytes": 33,
+            "brotliBytes": 37,
+            "sha256": "043940a68968884b91ccb14f9e9f456f08874bba7710af393953b1b3d6e30cbd"
+          },
+          {
+            "url": "http://127.0.0.1:5280/api/articles?limit=20&offset=0",
+            "status": 200,
+            "type": "fetch",
+            "rawBytes": 7176,
+            "brotliBytes": 290,
+            "sha256": "8e3a983de5cb50a411a3801be5adb43deee290d41a1b907e92c9893a9ebc9189"
+          },
+          {
+            "url": "http://127.0.0.1:5280/avatar.svg",
+            "status": 200,
+            "type": "image",
+            "rawBytes": 114,
+            "brotliBytes": 87,
+            "sha256": "083527e6cad719b1b9199ee1b94319545815ceedc6c8c40686a713682c307e4a"
+          },
+          {
+            "url": "http://127.0.0.1:5280/api/articles?limit=20&offset=0",
+            "status": 200,
+            "type": "fetch",
+            "rawBytes": 7176,
+            "brotliBytes": 290,
+            "sha256": "8e3a983de5cb50a411a3801be5adb43deee290d41a1b907e92c9893a9ebc9189"
+          }
+        ]
+      }
+    }
+  ],
+  "failures": [],
+  "summary": {
+    "lcpHomeMs": {
+      "median": 76,
+      "min": 64,
+      "max": 76,
+      "samples": 15
+    },
+    "lcpArticleMs": {
+      "median": 168,
+      "min": 164,
+      "max": 176,
+      "samples": 15
+    },
+    "clsHome": {
+      "median": 0.06684180390785752,
+      "min": 0.06684180390785752,
+      "max": 0.06684180390785752,
+      "samples": 15
+    },
+    "favouriteObservedMs": {
+      "median": 81.5,
+      "min": 80.800048828125,
+      "max": 82.5,
+      "samples": 15
+    },
+    "articleObservedMs": {
+      "median": 82,
+      "min": 80.800048828125,
+      "max": 98.300048828125,
+      "samples": 15
+    },
+    "heapAfterTenPagesMB": {
+      "median": 3.697656,
+      "min": 3.696828,
+      "max": 3.698424,
+      "samples": 5
+    },
+    "pageBrotliBytes": {
+      "median": 111983,
+      "min": 111983,
+      "max": 111983,
+      "samples": 1
+    },
+    "jsRawBytes": {
+      "median": 515512,
+      "min": 515512,
+      "max": 515512,
+      "samples": 1
+    },
+    "requests": {
+      "median": 12,
+      "min": 12,
+      "max": 12,
+      "samples": 1
+    }
+  },
+  "finishedAt": "2026-12-18T03:42:58.202Z",
+  "provenance": {
+    "publicAppSource": {
+      "repository": "https://github.com/expo/exact",
+      "commit": "a3c3170bc5fadf910d883e1959493c0b7d20b15f",
+      "path": "apps/realworld"
+    },
+    "compilerRevision": "cb6896b0f06dd1d21b8fd8db14120d101a0b1ab8",
+    "api": "http://127.0.0.1:5280/api",
+    "pageSize": 20,
+    "files": {
+      "app.contract": "e3e4b8477ab9f99123b6a430e91302137aeca7dd5a25923f693485ed388dbd1a",
+      "app.json": "c32c44abbf7c9c3c23c8d916e11c6c19a03b07c0314c2388967f512bdef8eabc",
+      "modules/web/index.mjs": "0befafe2829b106690985d7b8caa848deb7d0ff2be2015801a16c11127656c7c",
+      "assets/default-avatar.svg": "aca1167e9408087bcf853c0c5177de5519735c49acb19e2a4045122705db90de"
+    },
+    "differences": [
+      "Contract Slate canonical syntax and encoded path() routes.",
+      "Source module uses current app-sources implementation() interface, with original mutable cache and state scoped to its session.",
+      "Client-rendered route shell replaces historical cached server rendering.",
+      "Only the active route is mounted; current web publisher refused dynamic Markdown under an entry of the old cached router stack.",
+      "The current live Markdown reader renders the full article body.",
+      "stack(nav).length replaces the unsupported depth(nav) function.",
+      "Page size is 20 instead of 10 to match the public deterministic fixture.",
+      "Favorite writes update visible count only after server response. The retired Exact2 optimistic overlay hook is not used."
+    ],
+    "repositoryRevision": "69dc90b8e57ea441b170fff56c67d088e5e31e00",
+    "fixture": {
+      "repository": "https://api.github.com/repositories/1404560359",
+      "delayMs": 40,
+      "commit": "00dc2c8e469f3d62470b1a63a66ff9892eb3fdff",
+      "path": "benchmarks/realworld/server.mjs",
+      "changes": [
+        "Serve current Exact on port 5286 with JavaScript module MIME type.",
+        "Add authenticated fixture user and resettable favourite POST/DELETE state with 40 ms delay."
+      ]
+    },
+    "fixtureSha256": "8824a2ef75b464f60e449bb2e4520f5a2d2baf845faf02ac2f06483607752e65",
+    "compilerSha256": "606a469d23fd75424527f9e5c1d83e6092df8be70f2c0f50a799d32f9267350e"
+  }
+}

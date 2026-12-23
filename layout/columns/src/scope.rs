@@ -34,11 +34,7 @@ pub(super) fn column_item(tree: &dyn LayoutTree, node: NodeKey) -> Result<(), La
         && s.column_style().fill == ColumnFill::Auto
         && tree.parent(node).is_some_and(|p| {
             let s = tree.style(p);
-            s.display == Display::Flex
-                && matches!(
-                    s.flex_direction,
-                    FlexDirection::Column | FlexDirection::ColumnReverse
-                )
+            s.display == Display::Flex && s.flex_direction.is_column()
         })
     {
         let children = tree.children(node);
@@ -154,10 +150,7 @@ pub(super) fn column_baseline(
     };
     let row = ctx.tree.style(parent);
     if row.display != Display::Flex
-        || !matches!(
-            row.flex_direction,
-            FlexDirection::Row | FlexDirection::RowReverse
-        )
+        || row.flex_direction.is_column()
         || !(style.align_self == AlignSelf::Baseline
             || style.align_self == AlignSelf::Auto && row.align_items == AlignItems::Baseline)
     {

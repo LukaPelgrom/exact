@@ -931,3 +931,26 @@ fn repeated_selector_and_inline_writes_skip_the_layout_preimage() {
     assert_eq!(s.reader().epoch(), epoch);
     assert_eq!(count, 0);
 }
+
+#[test]
+fn signed_adjustment_round_trips_without_changing_legacy_padding() {
+    for value in [
+        V::SafePadding([0, 1, 1024, u16::MAX]),
+        V::SafeAdjustment(4, [i16::MIN, 0, -1280, i16::MAX]),
+        V::ControllerAdjustment(4, [i16::MIN, 0, -1280, i16::MAX]),
+    ] {
+        let ir = StyleIr::compile(&[declaration(P::SAFE_AREA, value)]).unwrap();
+        let encoded = ir.encode().unwrap();
+        assert_eq!(StyleIr::decode(&encoded).unwrap(), ir);
+        for n in 0..encoded.len() {
+            assert_eq!(
+                StyleIr::decode(&encoded[..n]),
+                Err(CoreFault::MalformedStyle)
+            );
+        }
+        assert!(StyleIr::compile(&[declaration(P::PAD_BOTTOM, value)]).is_err());
+    }
+    let invalid = declaration(P::SAFE_AREA, V::SafeAdjustment(64, [0; 4]));
+    assert!(StyleIr::compile(&[invalid]).is_err());
+    assert!(core::mem::size_of::<V>() <= 12);
+}

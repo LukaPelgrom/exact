@@ -87,7 +87,7 @@ fn z1_pure_integer_astc4x4_matches_cross_arch_digest_and_roundtrips() {
 
     // Full mip chain transcoding reduces size by 4x at large mips and produces valid Encoding::Astc4x4.
     let mut mip_rgba = vec![0u8; Encoding::Rgba8.chain_bytes(256)];
-    for (i, px) in mip_rgba.chunks_exact_mut(4).enumerate() {
+    for (i, px) in mip_rgba.as_chunks_mut::<4>().0.iter_mut().enumerate() {
         px.copy_from_slice(&[(i % 251) as u8, ((i * 7) % 251) as u8, 90, 255]);
     }
     let rgba_rec = model_picture::write(256, true, &mip_rgba).unwrap();

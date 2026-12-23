@@ -323,54 +323,6 @@ pub(super) unsafe fn check_scroll(
     Ok(())
 }
 
-pub(super) unsafe fn check_text_size(window: &Window) -> Result<()> {
-    let settings = window.settings.as_ref().unwrap();
-    assert!(settings.token.is_some(), "missing text size subscription");
-    let actual = settings.source.TextScaleFactor()? as f32;
-    assert_eq!(Viewport::read(window.hwnd)?.text_scale, actual);
-    let fields = &window.children().fields;
-    let (subject, message) = (&fields[0], &fields[1]);
-    window.change_text_size(1.)?;
-    window.activate(1);
-    let store = message.store();
-    let start = store.value()?;
-    store.select_span(0..0)?;
-    store.insert("Hi ")?;
-    store.select_span(0..3)?;
-    UpdateWindow(message.hwnd).ok()?;
-    let original = store.selection_bounds()?;
-    for scale in [2., 2.25, 1.] {
-        window.change_text_size(scale)?;
-        assert!(store.selection_bounds().is_err(), "stale text bounds");
-        UpdateWindow(message.hwnd).ok()?;
-        assert_eq!(GetFocus(), message.hwnd);
-        assert_eq!(store.selection(), 0..3);
-        assert_eq!(store.value()?, format!("Hi {start}"));
-        let bounds = store.selection_bounds()?;
-        let height = bounds.bottom - bounds.top;
-        let expected = ((original.bottom - original.top) as f32 * scale).round();
-        assert!((height as f32 - expected).abs() <= 2.);
-        if scale == 1. {
-            assert_eq!(bounds, original);
-        }
-    }
-    assert!(store.undo()?);
-    assert_eq!(store.value()?, start);
-
-    window.activate(0);
-    UpdateWindow(subject.hwnd).ok()?;
-    let before = caret(subject.hwnd)?;
-    window.change_text_size(2.25)?;
-    UpdateWindow(subject.hwnd).ok()?;
-    let after = caret(subject.hwnd)?;
-    let field = subject.area.get();
-    assert!(after.bottom - after.top > before.bottom - before.top);
-    assert!(after.top >= 2 && after.bottom <= field.bottom - field.top - 2);
-    SendMessageW(window.hwnd, TEXT_SIZE, None, None);
-    assert_eq!(Viewport::read(window.hwnd)?.text_scale, actual);
-    Ok(())
-}
-
 #[cfg(feature = "gpu-fields")]
 #[test]
 #[ignore = "run alone in a signed-in Windows session with hardware Direct2D"]

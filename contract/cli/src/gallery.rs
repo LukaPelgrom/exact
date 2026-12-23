@@ -956,18 +956,32 @@ fn source(
                 let args =
                     args(p.component, file, shapes, compiler, inert, &c.values).unwrap_or_default();
                 let _ = writeln!(s, "          {}({})", c.component, args.join(", "));
-                // A slot's sample: a tinted block that says so, so a component whose slot is its
-                // whole content (a menu's group) shows something inside its frame.
+                // Give each slot visible content even when it fills the entire component.
+                let mut sample = |slot: Option<&str>| {
+                    let (pad, sample_id) = match slot {
+                        Some(name) => {
+                            let _ = writeln!(s, "            @{name}:");
+                            ("              ", format!("{id}-slot-{name}"))
+                        }
+                        None => ("            ", format!("{id}-slot")),
+                    };
+                    let name = slot.unwrap_or("slot");
+                    let _ = writeln!(
+                        s,
+                        "{pad}column testId={} min-width=24 min-height=24 background-color=\"-exact-fill\" align-items=\"center\" justify-content=\"center\"",
+                        literal(&sample_id)
+                    );
+                    let _ = writeln!(
+                        s,
+                        "{pad}  text {} font=\"-exact-caption2\" color=\"-exact-secondary-label\"",
+                        literal(name)
+                    );
+                };
                 if p.component.slot {
-                    let _ = writeln!(
-                        s,
-                        "            column testId={} min-width=24 min-height=24 background-color=\"-exact-fill\" align-items=\"center\" justify-content=\"center\"",
-                        literal(&format!("{id}-slot"))
-                    );
-                    let _ = writeln!(
-                        s,
-                        "              text \"slot\" font=\"-exact-caption2\" color=\"-exact-secondary-label\""
-                    );
+                    sample(None);
+                }
+                for slot in file.named_slots(&p.component.name) {
+                    sample(Some(&slot.name));
                 }
             }
         }
@@ -1209,7 +1223,7 @@ fn needed(c: &Component, file: &File) -> Vec<String> {
 }
 
 /// `s` as a Contract string literal.
-fn literal(s: &str) -> String {
+pub(crate) fn literal(s: &str) -> String {
     let mut out = String::from('"');
     for c in s.chars() {
         match c {

@@ -19,7 +19,7 @@ fn provider_plan(app: &Path, selected: &[&str], route: &str) -> Plan {
         plan.add_view(&tag, (&package, &package), false, &[], "");
         let module = app.join("modules").join(slug);
         fs::create_dir_all(module.join("macos")).unwrap();
-        let op = if *slug == "one" { "read" } else { "lookup" };
+        let op = if *slug == "one" { "read" } else { "init" };
         let name = codegen::pascal_slug(slug);
         let args = codegen::pascal_slug(op);
         fs::write(module.join("module.contract"),format!("module:\n  async {op}() -> string\n  stream samples: string lossless(2)\n  view order-card:\n    prop label: string\n    command focus() once\n")).unwrap();
@@ -29,7 +29,7 @@ fn provider_plan(app: &Path, selected: &[&str], route: &str) -> Plan {
                 r#"import ExactAppModules
 import struct ExactModules.CallContext
 final class {name}Module: ExactModule {{
-  func {op}(context: CallContext, args: Local{name}_{args}Args) async throws -> String {{
+  func `{op}`(context: CallContext, args: Local{name}_{args}Args) async throws -> String {{
     try await self.context.withSDKResult(context, facility: "orders") {{ reply in
       _ = reply.send("{slug}")
       return {{}}
@@ -63,7 +63,7 @@ extension ExactSDKHost: ModuleServiceLifetime {}
     let services = ExactSDKHost(anchor: owner)
     manager.services = services
     let context = CallContext(sessionId: 1, generation: 1, owner: 1, requestId: 1, origin: .app, userActivation: false, foreground: true)
-    for (name, method) in [("one","read"), ("two","lookup")] {
+    for (name, method) in [("one","read"), ("two","init")] {
       let id = "local/" + name
       let active = CommandLine.arguments.dropFirst(2).contains(name)
       let tag = "local-s3-" + name + "-order-card"

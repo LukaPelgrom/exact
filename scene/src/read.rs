@@ -333,12 +333,17 @@ impl Snapshot {
             .any(|(row, _)| self.modals.contains(&row.node) && !row.presenter_live())
     }
 
+    /// A disabled bar control remains discoverable until its presenter is covered.
+    pub fn native_chrome_control_exposed(&self, id: u32) -> bool {
+        self.is_native_chrome_item(id, None, true)
+    }
+
     /// Whether `node` is an active tab control projected onto a native `UITabBarController`
     /// item (`Table::TabBarItem` under a visible `Table::TabBar`), or an active header bar
     /// button projected onto a native `UINavigationBar` `UIBarButtonItem` (`Table::ChromeItem`
     /// under a visible `Table::Chrome`). Skips ONLY the bar's own native-chrome cover while
     /// preserving authored `inert`, open modals, and any other cover.
-    fn is_native_chrome_item(&self, id: u32, facts: Option<&Facts>) -> bool {
+    fn is_native_chrome_item(&self, id: u32, facts: Option<&Facts>, allow_disabled: bool) -> bool {
         #[cfg(exact_native)]
         {
             if let Some((item, _)) = input_read(facts, || self.row::<crate::TabBarItem>(id)) {
@@ -346,7 +351,7 @@ impl Snapshot {
                     let bar_visible = bar.hidden == 0;
                     let enabled = item.flags & (1 << 1) == 0;
                     let modal_open = self.presenter_blocked();
-                    if !bar_visible || !enabled || modal_open {
+                    if !bar_visible || (!enabled && !allow_disabled) || modal_open {
                         return false;
                     }
                     return !self.inert_reading_skipping(
@@ -362,10 +367,16 @@ impl Snapshot {
                 if let Some((chrome, _)) =
                     input_read(facts, || self.row::<crate::Chrome>(item.route))
                 {
-                    let bar_visible = chrome.bar != 2 && chrome.header == item.header;
+                    let bar_visible = if item.flags & (1 << 6) != 0 {
+                        item.flags & (1 << 7) == 0
+                            && input_read(facts, || self.parent(item.header)) == Some(item.route)
+                            && input_read(facts, || self.role(item.header)) == Some(Role::Toolbar)
+                    } else {
+                        chrome.bar != 2 && chrome.header == item.header
+                    };
                     let enabled = item.flags & (1 << 1) == 0;
                     let readout = item.flags & (1 << 5) != 0;
-                    if !bar_visible || !enabled || readout {
+                    if !bar_visible || (!enabled && !allow_disabled) || readout {
                         return false;
                     }
                     if self.presenter_blocked() && !self.modals.contains(&item.route) {
@@ -380,47 +391,8 @@ impl Snapshot {
                     );
                 }
             }
-            if self.has_covered() {
-                let mut at = input_read(facts, || self.parent(id));
-                let mut saw_covered_header: Option<u32> = None;
-                while let Some(ancestor) = at {
-                    if saw_covered_header.is_none()
-                        && input_read(facts, || self.row::<crate::Covered>(ancestor))
-                            .is_some_and(|(r, _)| r.whole != 0)
-                    {
-                        saw_covered_header = Some(ancestor);
-                    }
-                    if let Some((chrome, _)) =
-                        input_read(facts, || self.row::<crate::Chrome>(ancestor))
-                    {
-                        if chrome.back == id
-                            && chrome.bar != 2
-                            && chrome.header != 0
-                            && saw_covered_header == Some(chrome.header)
-                        {
-                            let enabled = input_read(facts, || self.item(id))
-                                .is_some_and(|it| it.node.flags & flag::DISABLED == 0);
-                            if !enabled {
-                                return false;
-                            }
-                            if self.presenter_blocked() && !self.modals.contains(&ancestor) {
-                                return false;
-                            }
-                            return !self.inert_reading_skipping(
-                                id,
-                                facts,
-                                self.authored_inert != 0,
-                                self.has_coverage(),
-                                Some(chrome.header),
-                            );
-                        }
-                        break;
-                    }
-                    at = input_read(facts, || self.parent(ancestor));
-                }
-            }
         }
-        let _ = (id, facts);
+        let _ = (id, facts, allow_disabled);
         false
     }
 
@@ -628,8 +600,8 @@ impl Snapshot {
         self.row::<PaintOrder>(node).map_or(0, |(r, _)| r.rank)
     }
 
-    // Keep the structural order when it already matches paint order.
-    fn rank_children<'a>(
+    /// Stable sibling ranks and IDs, or `None` when the caller can use the child list directly.
+    pub fn rank_children<'a>(
         &self,
         children: &[u32],
         inline: &'a mut [(i64, u32); 16],
@@ -799,7 +771,7 @@ impl Snapshot {
             }
             Some(_)
                 if self.inert_reading(node, facts, self.authored_inert != 0)
-                    && !self.is_native_chrome_item(node, facts) =>
+                    && !self.is_native_chrome_item(node, facts, false) =>
             {
                 Some(TargetRefusal::Inert)
             }
@@ -1013,7 +985,7 @@ mod authored_inert_tests {
         for bar in [Bar::Back, Bar::Hidden, Bar::Header] {
             scene.sides.chrome.insert(
                 1,
-                (Chrome::new(1, bar as u32, 0, 0, 0, 3, 0, 0, 0, 0, 0, 0, 0, 0), String::new()),
+                (Chrome::new(1, bar as u32, 0, 0, 0, 3, 0, 0, 0, 0, 0, 0, 0), String::new()),
             );
             if bar != Bar::Header {
                 assert_eq!(scene.document_title(unique), Some("Fallback"));

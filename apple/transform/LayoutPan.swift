@@ -1,7 +1,7 @@
 import UIKit
 
 @MainActor
-final class LayoutPan: ScrollPolicyPan {
+final class LayoutPan: PanSelection {
   enum Sample {
     case move(CGPoint)
     case release(CGPoint)
@@ -26,6 +26,7 @@ final class LayoutPan: ScrollPolicyPan {
     guard contact == nil else { return }
     contact = point
     touchedView = view
+    captureSelection(at: view)
   }
 
   override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent) {
@@ -41,6 +42,7 @@ final class LayoutPan: ScrollPolicyPan {
   }
 
   private func clearContact() {
+    captureSelection(at: nil)
     touchedView = nil
     contact = nil
     previous = nil
@@ -61,7 +63,7 @@ final class LayoutPan: ScrollPolicyPan {
   func track(_ phase: UIGestureRecognizer.State, translation point: CGPoint, velocity: CGPoint) {
     if phase == .began { previous = contact ?? .zero }
     guard let last = previous else { return }
-    let cancelled = phase == .cancelled || phase == .failed
+    let cancelled = phase == .cancelled || phase == .failed || selecting
     let finished = cancelled || phase == .ended
     previous = finished ? nil : point
     if !cancelled && point != last {
@@ -80,8 +82,12 @@ final class LayoutPan: ScrollPolicyPan {
   }
 
   override func accepts(_ direction: CGPoint) -> Bool {
+    if selecting { return false }
     if policy & 3 == 0 { return layoutPanCanBegin(direction, at: touchedView, within: view) }
-    return super.accepts(scrollDirection(direction))
+    let delta = scrollDirection(direction)
+    guard super.accepts(delta) else { return false }
+    guard policy & 3 == 3, contact != nil else { return true }
+    return layoutPanCanBegin(delta, at: touchedView, within: view, includingHandle: false)
   }
 
   func gestureRecognizer(

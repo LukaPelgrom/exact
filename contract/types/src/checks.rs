@@ -1464,7 +1464,7 @@ pub(crate) fn option_field_error(
 ) -> TypeError {
     let fix = match inner {
         Ty::Record(shape) if shapes.field(shape, field).is_some() => format!(
-            "; unwrap the optional value first with `match <expr>:` / `case some(v): v.{field}` / `case none:` (or `match` on a mutation reply)"
+            "; read it with `<expr>?.{field}`, which gives an option, or unwrap the optional value first with `match <expr>:` / `case some(v): v.{field}` / `case none:` (or `match` on a mutation reply)"
         ),
         _ => String::new(),
     };

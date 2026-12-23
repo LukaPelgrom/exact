@@ -1,15 +1,22 @@
 # Recipe: tools for agents and system callers
 
+Declare an app's actions as tools, with the names and descriptions an agent would read.
+
+**Targets** Web
+
+No Exact 3 host offers these tools to a caller yet: the web build does not register them with
+the browser's [WebMCP](https://webmachinelearning.github.io/webmcp/) API, and iOS cannot run
+them through Siri or Shortcuts. `exact check web` checks the declarations. iOS, Android, macOS
+and Linux refuse them.
+
 Declare a root action as a `tool`. Its entry under `intents.tools` in `app.json` is its
-*face*. The compiler uses it to describe the tool to callers such as a browser's agent
-([WebMCP](https://webmachinelearning.github.io/webmcp/)). The prebuilt iOS host cannot
-run these tools through Siri or Shortcuts.
+*face*, which describes the tool to callers.
 
 ```contract
-routes nav
+routes nav:
   home "/" render=build
 
-component App
+component App:
   state items: string[] = []
   state lastFailed = false
   tool listItems reads "The shopping list, one item per line." = listItems
@@ -21,17 +28,17 @@ component App
   tool clearList destroys "Remove every item." = clearList
     available when items.length > 0
   action listItems
-  action addItem(name: string, aisle: enum<"produce", "dairy", "other">, quantity: number)
+  action addItem(name: string, aisle: enum<"produce", "dairy", "other">, quantity: number):
     let refused = name.trim() == ""
     lastFailed = refused
-    if !refused
+    if !refused:
       items = items.concat([`${quantity} × ${name.trim()} (${aisle})`])
-  action clearList
+  action clearList:
     items = []
-  view
-    main
+  view:
+    main:
       text "Shopping" role="heading" aria-level=1
-      for i in items key=i
+      for i in items key=i:
         text i
 ```
 
@@ -64,19 +71,11 @@ Add this `intents` entry to `app.json`.
   never overwrites), `idempotent` (a repeat changes nothing), `closed` (touches only
   the app's data).
 - **Clauses**, in this order: `returns` (a faced tool's is a string, number or bool, else
-  `intents-face-type`), `fails when` (true after the action: `outcome: failed`), `available when`
-  (a false condition refuses the call with `reason: unavailable`). An `enum` outside its
-  list gives `reason: arguments`.
+  `intents-face-type`), `fails when` (true after the action when it failed), `available when`
+  (false when the tool cannot be called).
 - **The face** requires a `title`. A string parameter's `entity` names a kind in
   `intents.entities`. Only a number can specify `"type": "integer"`. The default
   `doors` are `apple`, `android` and `web`. A `destroys` tool can use only `apple`.
-- **On the web** a page registers its faced tools with `document.modelContext` once its script
-  runs. A route with no `activate=` that would otherwise wait for the reader is `idle` in an app
-  with a faced tool on the web door, so the tools are registered after load; a route that says
-  `activate=interaction` registers them only when its script starts (the pitfall's triggers).
-  `document.modelContext` exists only in a secure context: `https`, `localhost` or `127.0.0.1`,
-  not a LAN address over `http`. Chrome: `chrome://flags/#enable-webmcp-testing`, or
-  `--enable-features=WebMCPTesting`; without it the page runs as before.
 - **Check the declarations and manifest** with `exact check`. Use `exact test` for
   in-app actions (`call` is not an authored test step).
 

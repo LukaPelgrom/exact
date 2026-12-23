@@ -123,9 +123,6 @@ impl CompletionDoor {
             writer: false,
         }
     }
-    pub fn lifecycle(&self) -> SessionLifecycle {
-        self.lifecycle
-    }
     pub fn set_lifecycle(&mut self, state: SessionLifecycle) {
         self.lifecycle = state;
     }

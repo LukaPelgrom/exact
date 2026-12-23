@@ -4,7 +4,10 @@
 //! resolving on the left (CSS 2.2 §10.3.3), in a container with and without
 //! unequal inline padding and borders, a child of either direction, and
 //! nested under every combination of three directions.
-use super::inline::{browser_matches_capture, matches_browser};
+use super::{
+    inline::{block, browser_matches_capture, matches_browser, parent},
+    rtl_overflow::edged,
+};
 use crate::{
     document::Node,
     property::{Border, Extent, Length, Property as P, Size},
@@ -12,32 +15,6 @@ use crate::{
 use exact_layout::Direction;
 
 pub(super) const PLACEMENT: &str = "rtl-block-placement";
-
-fn block(width: Size, height: u16) -> Node {
-    Node::default()
-        .with(P::Width(width))
-        .with(P::Height(Size::Px(height)))
-}
-
-fn parent(children: Vec<Node>) -> Node {
-    Node {
-        children,
-        ..Node::default()
-    }
-}
-
-/// The edges a right-to-left container may carry: none, or unequal padding
-/// and borders on its two inline sides and a fractional width.
-fn edged(node: Node, edges: bool, width: u16) -> Node {
-    if !edges {
-        return node.with(P::Width(Size::Px(width)));
-    }
-    node.with(P::Width(Size::Units(width * 64 - 32)))
-        .with(P::PaddingLeft(Extent::Px(3)))
-        .with(P::PaddingRight(Extent::Px(11)))
-        .with(P::BorderLeft(Border(2)))
-        .with(P::BorderRight(Border(5)))
-}
 
 pub(super) fn placement() -> Vec<(String, Node)> {
     let widths = [

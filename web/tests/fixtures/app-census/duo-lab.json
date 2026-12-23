@@ -1521,7 +1521,7 @@
         "actual": "a resource answer or refresh",
         "class": "finding",
         "consequences": [],
-        "doc": "web/README.md#refusals",
+        "doc": "web/REFERENCE.md#refusals",
         "expected": "A route whose complete state settles at build time",
         "fixes": [
           {

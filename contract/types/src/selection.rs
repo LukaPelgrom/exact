@@ -306,8 +306,8 @@ pub(super) fn declare(shapes: &mut Shapes) {
         ],
     );
     // DOM's `ClipboardEvent`, its data as plain text (`getData("text/plain")`)
-    // and its `clipboardData.files` as the `doc:` handles the host minted for
-    // them (LLP 1069.010 D1), image data with no file among them as a PNG:
+    // and its `clipboardData.files` as `app:/tmp/picked/` paths of copies the
+    // host made, image data with no file or text among them as a PNG:
     // what a paste carries; empty on copy and cut, as the DOM's is until a
     // listener sets it — the action writes the clipboard with `copyText`.
     shapes.map.insert(

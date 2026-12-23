@@ -891,16 +891,14 @@ impl CompiledScreen {
         out
     }
 
-    /// Encode a length-prefixed `[u32_le len][frame]` binary stream: `[Init, Skeleton, deltas..., Done]`.
+    /// Encode a complete screen followed by the supplied deltas and `Done`.
     pub fn encode_stream_with_deltas(&self, deltas: &[Vec<u8>]) -> Vec<u8> {
-        let mut frames: Vec<&[u8]> = Vec::with_capacity(3 + deltas.len());
-        frames.push(self.init_bytes.as_slice());
-        frames.push(self.skeleton_bytes.as_slice());
-        for d in deltas {
-            frames.push(d.as_slice());
-        }
-        frames.push(self.done_bytes.as_slice());
-        encode_stream(frames)
+        encode_stream(
+            [self.init_bytes.as_slice(), self.skeleton_bytes.as_slice()]
+                .into_iter()
+                .chain(deltas.iter().map(Vec::as_slice))
+                .chain([self.done_bytes.as_slice()]),
+        )
     }
 
     /// Encode a length-prefixed `[u32_le len][frame]` binary stream: `[Init, Skeleton, SlotDelta?, Done]`.
@@ -1075,51 +1073,34 @@ impl ScreenSession {
                 diffs.push((*slot_idx, val.clone()));
             }
         }
-        if diffs.is_empty() {
-            if self.seq == 0 {
-                return Ok(Vec::new());
-            }
-            let empty = try_encode_frame(
-                Profile::FirstParty,
-                &Frame::SlotDelta {
-                    skeleton_id: self.compiled.skeleton_id,
-                    seq: self.seq,
-                    patches: Vec::new(),
-                },
-            )
-            .map_err(|e| TemplateError {
-                code: "WIRE_LIMIT",
-                message: format!("checkpoint frame failed encoding: {e:?}"),
-                fix: None,
-            })?;
-            return Ok(vec![empty]);
-        }
-        let chunk_count = diffs.len().div_ceil(MAX_SLOT_DELTA_PATCHES);
-        let base_seq = self
-            .seq
-            .saturating_sub(chunk_count as u64)
-            .saturating_add(1);
-        let mut out = Vec::with_capacity(chunk_count);
-        let mut iter = diffs.into_iter();
-        for idx in 0..chunk_count {
-            let chunk_seq = base_seq.saturating_add(idx as u64).min(self.seq);
-            let patches: Vec<(u16, ScalarValue)> =
-                iter.by_ref().take(MAX_SLOT_DELTA_PATCHES).collect();
-            let bytes = try_encode_frame(
-                Profile::FirstParty,
-                &Frame::SlotDelta {
-                    skeleton_id: self.compiled.skeleton_id,
-                    seq: chunk_seq,
-                    patches,
-                },
-            )
-            .map_err(|e| TemplateError {
-                code: "WIRE_LIMIT",
-                message: format!("checkpoint chunk failed encoding: {e:?}"),
-                fix: None,
-            })?;
-            out.push(bytes);
-        }
-        Ok(out)
+        encode_checkpoint_deltas(self.compiled.skeleton_id, self.seq, diffs.into_iter())
     }
+}
+
+/// End the checkpoint at the current sequence even when every override has reverted.
+pub(crate) fn encode_checkpoint_deltas(
+    skeleton_id: u64,
+    seq: u64,
+    mut overrides: impl ExactSizeIterator<Item = (u16, ScalarValue)>,
+) -> Result<Vec<Vec<u8>>, TemplateError> {
+    if seq == 0 {
+        return Ok(Vec::new());
+    }
+    let count = overrides.len().div_ceil(MAX_SLOT_DELTA_PATCHES).max(1);
+    let mut out = Vec::with_capacity(count);
+    // Each accepted delta advances the sequence and adds at most one frame of overrides.
+    for remaining in (0..count).rev() {
+        let frame = Frame::SlotDelta {
+            skeleton_id,
+            seq: seq - remaining as u64,
+            patches: overrides.by_ref().take(MAX_SLOT_DELTA_PATCHES).collect(),
+        };
+        let bytes = try_encode_frame(Profile::FirstParty, &frame).map_err(|e| TemplateError {
+            code: "WIRE_LIMIT",
+            message: format!("checkpoint frame failed encoding: {e:?}"),
+            fix: None,
+        })?;
+        out.push(bytes);
+    }
+    Ok(out)
 }

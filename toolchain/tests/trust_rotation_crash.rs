@@ -1,3 +1,5 @@
+#![cfg(unix)]
+
 //! Regression tests for origin trust rotation crash recovery, targets-signed
 //! active checkpoints, freshness-policy round-trip floors, SignedHead replay
 //! protection, and interrupted-refresh rotation recovery (LLP 1193 S2).

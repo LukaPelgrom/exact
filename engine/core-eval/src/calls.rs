@@ -57,6 +57,14 @@ impl Args<'_> {
     }
 }
 macro_rules! roster {
+    (pure { $($pure:ident => $step:ident,)+ } $($rest:tt)*) => {
+        /// Whether a library entry's answer is its arguments' alone.
+        #[inline]
+        pub fn pure(call: Stdlib) -> bool {
+            matches!(call, $(Stdlib::$pure)|+)
+        }
+        roster!($($pure => $step,)+ $($rest)*);
+    };
     ($($id:ident => $name:ident),+ $(,)?) => {
         pub(crate) fn resolve_call(f: Stdlib) -> Option<(Handler, &'static str)> {
             match f {
@@ -120,49 +128,52 @@ fn keep_list(items: Vec<Value>, pc: usize) -> Result<Value, Trap> {
     Ok(v)
 }
 roster! {
+    pure {
+        ToFixed => to_fixed, FormatTime => format_time,
+        ToString => to_string,
+        Length => length,
+        Range => range,
+        EncodeRouteSegment => encode_route_segment,
+        Join => join,
+        Slice => slice,
+        Includes => includes,
+        ParseNumber => parse_number,
+        Concat => concat,
+        At => at,
+        First => first,
+        Max => max,
+        Trim => trim,
+        Min => min,
+        Floor => floor,
+        IsEmpty => is_empty,
+        IndexOf => index_of,
+        Round => round,
+        Ceil => ceil,
+        StartsWith => starts_with,
+        ReplaceAll => replace_all,
+        EscapeHtml => escape_html,
+        SortBy => sort_by,
+        Split => split,
+        EncodeURIComponent => encode_uri_component,
+        EndsWith => ends_with,
+        Flat => flat,
+        Sum => sum,
+        ToLowerCase => to_lower_case,
+        ToUpperCase => to_upper_case,
+        Sin => sin,
+        Cos => cos,
+        CalendarDiff => calendar_diff,
+        FormatDecimal => format_decimal,
+        FormatDate => format_date,
+        FormatNumber => format_number,
+        FormatDay => format_day,
+    }
     Top => top, Push => push, Go => go, Select => select, Stack => stack, Open => open,
     Back => back, SearchParam => search_param, Replace => replace, Reset => reset,
-    ToFixed => to_fixed, FormatTime => format_time, PerformanceNow => performance_now,
-    ToString => to_string,
-    Length => length,
-    Range => range,
-    EncodeRouteSegment => encode_route_segment,
-    Join => join,
-    Slice => slice,
-    Includes => includes,
-    ParseNumber => parse_number,
-    Concat => concat,
-    At => at,
-    First => first,
-    Max => max,
-    Trim => trim,
-    Min => min,
-    Floor => floor,
-    IsEmpty => is_empty,
-    IndexOf => index_of,
-    Round => round,
-    Ceil => ceil,
-    StartsWith => starts_with,
-    ReplaceAll => replace_all,
-    EscapeHtml => escape_html,
-    SortBy => sort_by,
-    Split => split,
-    EncodeURIComponent => encode_uri_component,
-    EndsWith => ends_with,
-    Flat => flat,
-    Sum => sum,
+    PerformanceNow => performance_now,
     Depth => depth,
     Params => params,
     Fragment => fragment,
-    ToLowerCase => to_lower_case,
-    ToUpperCase => to_upper_case,
-    Sin => sin,
-    Cos => cos,
-    CalendarDiff => calendar_diff,
-    FormatDecimal => format_decimal,
-    FormatDate => format_date,
-    FormatNumber => format_number,
-    FormatDay => format_day,
     Frame => frame,
     RangeFrame => range_frame,
     Measure => measure,

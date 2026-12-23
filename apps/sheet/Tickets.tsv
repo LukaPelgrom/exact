@@ -1,0 +1,5 @@
+Show	Tickets	Price	Sales	Fee 4.5%	Net
+Matinee	2	6.5	=B2*C2	=ROUND(D2*4.5%,2)	=D2-E2
+Evening	2	8.5	=B3*C3	=ROUND(D3*4.5%,2)	=D3-E3
+Refund	-1	4	=B4*C4	=ROUND(D4*4.5%,2)	=D4-E4
+Total	=SUM(B2:B4)		=SUM(D2:D4)	=SUM(E2:E4)	=SUM(F2:F4)

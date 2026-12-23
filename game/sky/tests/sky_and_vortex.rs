@@ -358,16 +358,13 @@ fn vortex_fragment_entries_keep_nothing_in_scratch_memory() {
                 if let naga::Expression::Access { base, .. } = expr {
                     let inner = finfo[*base].ty.inner_with(&module.types);
                     let is_agg = match inner {
-                        naga::TypeInner::Pointer { base, space }
-                            if matches!(
-                                space,
+                        naga::TypeInner::Pointer {
+                            base,
+                            space:
                                 naga::AddressSpace::Function
-                                    | naga::AddressSpace::Private
-                                    | naga::AddressSpace::WorkGroup
-                            ) =>
-                        {
-                            aggregate(&module.types[*base].inner)
-                        }
+                                | naga::AddressSpace::Private
+                                | naga::AddressSpace::WorkGroup,
+                        } => aggregate(&module.types[*base].inner),
                         other => aggregate(other),
                     };
                     if is_agg {

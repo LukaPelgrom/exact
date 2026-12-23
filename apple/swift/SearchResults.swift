@@ -9,7 +9,17 @@ private final class ResultPane: ContentPane {
   weak var search: UISearchController?
   let outlet: UInt32
   let route: UInt32
-  var base: UInt64?
+  let field: ExactContentOwnerId
+  var base: UInt64? {
+    didSet {
+      guard base != oldValue, let visit = base ?? oldValue, visit != 0, let host,
+        let session = host.session
+      else { return }
+      let result = exact_session_set_search_selection(session, visit, field, base != nil)
+      if result < 0 { host.refuse(host.sessionError()) }
+      if result > 0 { DispatchQueue.main.async { [weak host] in host?.take() } }
+    }
+  }
   private weak var obscured: UIView?
   private var priorBar: (large: Bool, hidden: Bool)?
   private var blank: UIViewController?
@@ -21,8 +31,9 @@ private final class ResultPane: ContentPane {
 
   init(
     _ host: SessionView, _ source: UIViewController, _ search: UISearchController,
-    _ entry: ExactSceneEntry
+    _ entry: ExactSceneEntry, _ field: ExactContentOwnerId
   ) {
+    self.field = field
     self.source = source
     self.search = search
     self.outlet = entry.outlet
@@ -78,6 +89,7 @@ private final class ResultPane: ContentPane {
     // Dismissal can finish while UIKit still owns the outgoing view.
     // Keep the subtree offscreen until the next presentation.
     guard search.isActive else {
+      if search.isBeingDismissed { return }
       base = nil
       return detach()
     }
@@ -87,6 +99,15 @@ private final class ResultPane: ContentPane {
       return detach()
     }
     let projected = frames.count == 2
+    // UIKit can unparent a column or publish compact bounds before the
+    // entries collapse. Keep the covered page off the outgoing stack.
+    if top != 0, base == top, let nav = parent as? UINavigationController,
+      nav.topViewController === self,
+      !projected
+        || source.navigationController?.splitViewController?.viewController(for: .secondary) === nav
+    {
+      return
+    }
     let secondary = projected ? host.splitColumnNav(outlet, 1) : nil
     let show = !projected || base == top
     if let secondary, let split = secondary.parent as? UISplitViewController,
@@ -170,6 +191,16 @@ private final class SearchPanes {
   }
 }
 
+// The router retains the covered selection. Mounting it above the source
+// in a compact stack would dismiss the search that still covers it.
+@MainActor
+func searchCoversSelection(_ host: SessionView, _ entries: [ExactSceneEntry]) -> Bool {
+  guard entries.count > 1, let source = entries.last,
+    let pane = SearchPanes.installed(host)?.panes[source.visit]
+  else { return false }
+  return entries[entries.count - 2].visit == pane.base
+}
+
 @MainActor
 func searchDetailRoot(_ nav: UINavigationController) -> UIViewController? {
   nav.viewControllers.first as? ResultPane
@@ -217,16 +248,20 @@ func bindSearchPanes(_ host: SessionView, _ scene: Snapshot, _ geometry: inout [
         scene.row($0, .chromeitem) as ExactSceneChromeItem?
       }).first(where: { $0.route == entry.node && $0.flags & 4 != 0 })
     else { continue }
+    guard let node = scene.node(row.node) else { continue }
     let root = row.results
     let generation = scene.node(root)?.generation ?? 0
     let pane: ResultPane
     if let previous = old[entry.visit], previous.source === source, previous.search === search,
-      previous.route == entry.node, previous.outlet == entry.outlet
+      previous.route == entry.node, previous.outlet == entry.outlet,
+      previous.field.node == row.node, previous.field.generation == node.generation
     {
       old[entry.visit] = nil
       pane = previous
     } else {
-      pane = ResultPane(host, source, search, entry)
+      pane = ResultPane(
+        host, source, search, entry,
+        ExactContentOwnerId(node: row.node, generation: node.generation))
     }
     // The search owns the selection even while its list is absent or replaced.
     if pane.root != root || pane.generation != generation {
@@ -306,7 +341,7 @@ func revealSearchResults(_ host: SessionView, _ bar: UISearchBar) {
     let pane = state.panes.values.first(where: { $0.search?.searchBar === bar }),
     pane.root == 0 || !pane.visible
   else { return }
-  pane.base = nil
+  if let detail = pane.detail { pane.base = detail.visit }
   pane.layout(state.frames(host))
 }
 

@@ -244,12 +244,7 @@ impl Parser<'_> {
                             self.bump();
                             if matches!(self.peek_kind(), TokenKind::Ident(_)) {
                                 let (sname, _) = self.ident()?;
-                                self.names
-                                    .vnext_mut()
-                                    .named_slots
-                                    .entry(c.name.clone())
-                                    .or_default()
-                                    .push(sname);
+                                self.names.vnext_mut().declare_slot(&c.name, sname, false);
                             }
                             self.newline()?;
                             c.slot = true;

@@ -30,6 +30,9 @@ pub fn check(
         let requests = test_driver::checks_requests(&test.steps);
         let run = || {
             let (result, _) = app.authored(test)?;
+            if let Some((_, reason)) = result.unknown {
+                return Err(reason);
+            }
             let checkpoint = result.checkpoint.ok_or("the test has no checkpoint")?;
             let turns = result.turns;
             if !result.failures.is_empty() {

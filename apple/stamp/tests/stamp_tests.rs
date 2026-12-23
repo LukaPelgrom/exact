@@ -1,7 +1,7 @@
 //! W1 seeded refusal, portability, plist, and empirical LLP 1172.010 Q1 corpus tests
 //! for `exact-apple-stamp` (`LLP 1242` D2–D4, D6).
 
-use exact_apple_stamp::classify::{classify, ClassifyRequest, DevelopmentHost};
+use exact_apple_stamp::classify::{classify, ClassifyRequest, DevelopmentHost, PlanClassification};
 use exact_apple_stamp::host_manifest::{
     current_kernel_schema_digest, HostPackManifest, HostTemplate, PlanFormatContract,
     RequiredPrivacyApi, SdkMetadata, HOST_MANIFEST_REL_PATH, HOST_MANIFEST_SCHEMA_VERSION,
@@ -19,6 +19,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use tempfile::TempDir;
 
+#[path = "stamp_tests/admission.rs"]
+mod admission;
 #[path = "stamp_tests/delivery.rs"]
 mod delivery;
 #[path = "stamp_tests/fields.rs"]
@@ -51,6 +53,60 @@ fn write_hello_app(dir: &Path, app_json: serde_json::Value) {
     .unwrap();
 }
 
+#[test]
+fn seeded_world_and_canvas_block_stamping_independently() {
+    let app = TempDir::new().unwrap();
+    for sdk in [SdkTarget::Device, SdkTarget::Simulator] {
+        let host = HostPackManifest::default_for(sdk);
+        let request = ClassifyRequest {
+            app_dir: app.path(),
+            overrides: Default::default(),
+            sdk,
+            host_target: Target::LinuxX64,
+            host_env: HostEnvironment::default(),
+            development_host: Some(DevelopmentHost {
+                manifest: &host,
+                part_pin: None,
+            }),
+        };
+        for (worlds, declared) in [
+            (serde_json::json!({}), false),
+            (serde_json::json!({"world": "chronobounce"}), true),
+            (serde_json::json!({"world": "exact-game-plant-life"}), true),
+        ] {
+            write_hello_app(
+                app.path(),
+                serde_json::json!({
+                    "app": {"id": "org.example.game", "name": "Game"}, "worlds": worlds
+                }),
+            );
+            let plain = classify(&request).unwrap();
+            assert_eq!(plain.stampable, !declared, "{sdk:?} {worlds}");
+            assert!(!plain.module_link);
+            fs::write(
+                app.path().join("app.contract"),
+                "component Game:\n  view:\n    canvas surface=world() width=100 height=100\n",
+            )
+            .unwrap();
+            let canvas = classify(&request).unwrap();
+            assert!(!canvas.stampable && !canvas.module_link);
+            for (plan, has_canvas) in [(plain, false), (canvas, true)] {
+                let reasons = plan.native_reasons;
+                assert_eq!(
+                    reasons.iter().any(|r| r.kind == "canvas_surface"),
+                    has_canvas
+                );
+                let world = reasons.iter().find(|r| r.key.as_deref() == Some("/worlds"));
+                assert_eq!(
+                    world.map(|r| (r.kind.as_str(), r.path.as_deref())),
+                    declared.then_some(("world_unlinked", Some("app.json"))),
+                    "{sdk:?} {worlds} {reasons:?}"
+                );
+            }
+        }
+    }
+}
+
 fn build_host_pack(dir: &Path, sdk: SdkTarget, commit: &str, engine: &str) -> HostPackManifest {
     let host_id = match sdk {
         SdkTarget::Device => "dev-device",
@@ -59,7 +115,7 @@ fn build_host_pack(dir: &Path, sdk: SdkTarget, commit: &str, engine: &str) -> Ho
     let bundle_rel = format!("apple/{host_id}/Hello.app");
     let bundle_dir = dir.join(&bundle_rel);
     fs::create_dir_all(&bundle_dir).unwrap();
-    let exec_bytes = b"\xcf\xfa\xed\xfeunsigned-dev-host-template-binary";
+    let exec_bytes = &admission::executable(sdk, &["__text"], false);
     let exec_path = bundle_dir.join("Hello");
     fs::write(&exec_path, exec_bytes).unwrap();
     #[cfg(unix)]
@@ -99,6 +155,10 @@ fn build_host_pack(dir: &Path, sdk: SdkTarget, commit: &str, engine: &str) -> Ho
             scroll_policy: false,
             view_margins: false,
             system_bars: false,
+            gesture_bridge: false,
+            svg_vectors: false,
+            images: false,
+            custom_fonts: false,
             surface_set: ArtifactSurfaceSet {
                 artifact_kind: ArtifactKind::MainExecutable,
                 artifact_id: host_id.into(),
@@ -241,18 +301,7 @@ fn seeded_native_blockers_and_raw_plist_entitlements_refused() {
     for (app_json, want_kind) in cases {
         let tmp = TempDir::new().unwrap();
         write_hello_app(tmp.path(), app_json);
-        let res = classify(&ClassifyRequest {
-            app_dir: tmp.path(),
-            overrides: Default::default(),
-            sdk: SdkTarget::Device,
-            host_target: Target::LinuxX64,
-            host_env: HostEnvironment::default(),
-            development_host: Some(DevelopmentHost {
-                manifest: &manifest,
-                part_pin: None,
-            }),
-        })
-        .unwrap();
+        let res = classify_template(tmp.path(), SdkTarget::Device, &manifest);
         assert!(!res.stampable, "expected {want_kind} to block stamping");
         assert!(
             res.native_reasons.iter().any(|r| r.kind == want_kind),
@@ -306,6 +355,113 @@ fn plan_grants_include_only_reachable_clipboard_writes() {
     }
 }
 
+fn classify_template(
+    app_dir: &Path,
+    sdk: SdkTarget,
+    manifest: &HostPackManifest,
+) -> PlanClassification {
+    classify(&ClassifyRequest {
+        app_dir,
+        overrides: Default::default(),
+        sdk,
+        host_target: Target::LinuxX64,
+        host_env: HostEnvironment::default(),
+        development_host: Some(DevelopmentHost {
+            manifest,
+            part_pin: None,
+        }),
+    })
+    .unwrap()
+}
+
+#[test]
+fn seeded_module_link_reports_missing_readers_on_current_and_older_hosts() {
+    let app = TempDir::new().unwrap();
+    write_hello_app(
+        app.path(),
+        serde_json::json!({"app":{"id":"org.example.copy","name":"Copy"},"grants":["clipboard.write"]}),
+    );
+    let check = |view: &str, missing: Option<&str>| {
+        let source = format!(
+            r#"component App:
+  action copy:
+    copyText("Diary")
+  action move(dx: number, dy: number):
+    copyText("Diary")
+  view:
+    {view}
+"#
+        );
+        fs::write(app.path().join("app.contract"), source).unwrap();
+        for sdk in [SdkTarget::Device, SdkTarget::Simulator] {
+            let mut host = HostPackManifest::default_for(sdk);
+            for current in [true, false] {
+                host.hosts[0].gesture_bridge = current;
+                host.hosts[0].images = current;
+                host.hosts[0].custom_fonts = current;
+                let result = classify_template(app.path(), sdk, &host);
+                assert!(!result.stampable);
+                assert_eq!(
+                    result.module_link,
+                    missing.is_none(),
+                    "{sdk:?} {current} {view}"
+                );
+                let mut gaps = result
+                    .native_reasons
+                    .iter()
+                    .filter(|r| r.detail.contains("module SDK"));
+                let gap = gaps.next();
+                assert_eq!(
+                    gap.map(|r| r.kind.as_str()),
+                    missing,
+                    "{:?}",
+                    result.native_reasons
+                );
+                assert!(gap.is_none_or(|r| r.detail.contains("source")));
+                assert!(gaps.next().is_none());
+            }
+        }
+    };
+    let button = r#"button "Copy" press=copy"#;
+    let gesture = Some("gesture_bridge_unsupported");
+    let fonts = Some("custom_fonts_unsupported");
+    check(button, None);
+    check(
+        r#"view gesture="swipe(both, knee=28, commit=56)" swiperight=copy"#,
+        gesture,
+    );
+    check("view pan=move", gesture);
+    check(
+        r#"column:
+      button "Copy" press=copy
+      Card(active=false)
+component Card:
+  props:
+    active: bool
+  action roll:
+    haptic("success")
+  view:
+    if active:
+      view gesture="swipe(both, knee=28, commit=56)" swiperight=roll
+    else:
+      text "Static""#,
+        gesture,
+    );
+    check(
+        r#"column:
+      button "Copy" press=copy
+      image "assets/sample.png" aria-label="Die""#,
+        Some("images_unsupported"),
+    );
+    check(
+        r#"button "Copy" press=copy font-family="DejaVu Sans""#,
+        fonts,
+    );
+    fs::create_dir_all(app.path().join("assets/fonts")).unwrap();
+    fs::write(app.path().join("assets/fonts/Local.ttf"), b"font").unwrap();
+    check(button, fonts);
+}
+
 #[test]
 fn loaded_scroll_policies_require_a_capable_template() {
     let app = TempDir::new().unwrap();
@@ -324,17 +480,6 @@ fn loaded_scroll_policies_require_a_capable_template() {
                 data["hosts"][0].as_object_mut().unwrap().remove(key);
             }
             let manifest = &serde_json::from_value(data).unwrap();
-            let request = ClassifyRequest {
-                app_dir: app.path(),
-                overrides: Default::default(),
-                sdk,
-                host_target: Target::LinuxX64,
-                host_env: HostEnvironment::default(),
-                development_host: Some(DevelopmentHost {
-                    manifest,
-                    part_pin: None,
-                }),
-            };
             for (required, declaration) in [
                 ("", ""),
                 ("", r#"status-bar-animation="fade""#),
@@ -368,7 +513,7 @@ fn loaded_scroll_policies_require_a_capable_template() {
             ] {
                 let source = format!("component App\n  view\n    scroll height=200 {declaration}\n      text \"Row\"\n");
                 fs::write(app.path().join("app.contract"), source).unwrap();
-                let result = classify(&request).unwrap();
+                let result = classify_template(app.path(), sdk, manifest);
                 let accepted = missing != Some(required);
                 assert_eq!(
                     result.stampable, accepted,
@@ -396,17 +541,6 @@ fn seeded_end_placement_and_wakelock_require_a_per_app_host() {
     );
     for sdk in [SdkTarget::Device, SdkTarget::Simulator] {
         let manifest = HostPackManifest::default_for(sdk);
-        let request = ClassifyRequest {
-            app_dir: app.path(),
-            overrides: Default::default(),
-            sdk,
-            host_target: Target::LinuxX64,
-            host_env: HostEnvironment::default(),
-            development_host: Some(DevelopmentHost {
-                manifest: &manifest,
-                part_pin: None,
-            }),
-        };
         for (start, extra, refusal) in [
             ("start", "", None),
             ("end", "", Some("list_placement_unlinked")),
@@ -427,7 +561,7 @@ fn seeded_end_placement_and_wakelock_require_a_per_app_host() {
 "#
             );
             fs::write(app.path().join("app.contract"), source).unwrap();
-            let result = classify(&request).unwrap();
+            let result = classify_template(app.path(), sdk, &manifest);
             assert_eq!(
                 result.stampable,
                 refusal.is_none(),
@@ -447,7 +581,7 @@ fn seeded_end_placement_and_wakelock_require_a_per_app_host() {
             "component App\n  view\n    audio \"app:/assets/song.mp3\" paused=true\n",
         )
         .unwrap();
-        let audio = classify(&request).unwrap();
+        let audio = classify_template(app.path(), sdk, &manifest);
         assert!(!audio.stampable);
         assert!(audio
             .native_reasons
@@ -457,7 +591,7 @@ fn seeded_end_placement_and_wakelock_require_a_per_app_host() {
 }
 
 #[test]
-fn seeded_gesture_feedback_needs_a_per_app_host() {
+fn seeded_legacy_templates_refuse_gestures_but_allow_haptic_cues() {
     let app = TempDir::new().unwrap();
     write_hello_app(
         app.path(),
@@ -537,6 +671,13 @@ fn seeded_gesture_feedback_needs_a_per_app_host() {
         column transformDragFor="photo" transformgeometry=geometry transformrelease=release
           text "Move"
 "#,
+            r#"component App:
+  state x = 0
+  action shift(dx: number, dy: number):
+    x = x + dx
+  view:
+    view pan=shift
+"#,
             reorder,
         ] {
             fs::write(&source, text).unwrap();
@@ -561,18 +702,7 @@ fn seeded_release_flavor_always_refuses_stamping_on_minimal_app() {
         }),
     );
     let manifest = HostPackManifest::default_for(SdkTarget::Device);
-    let dev = classify(&ClassifyRequest {
-        app_dir: tmp.path(),
-        overrides: Default::default(),
-        sdk: SdkTarget::Device,
-        host_target: Target::LinuxX64,
-        host_env: HostEnvironment::default(),
-        development_host: Some(DevelopmentHost {
-            manifest: &manifest,
-            part_pin: None,
-        }),
-    })
-    .unwrap();
+    let dev = classify_template(tmp.path(), SdkTarget::Device, &manifest);
     assert!(dev.stampable);
     assert_eq!(dev.build_mode, Some(HostBuildMode::LocalStampPrebuiltHost));
 
@@ -1310,20 +1440,7 @@ fn seeded_unused_local_packages_leave_the_template_unchanged() {
     let meta = serde_json::json!({"app":{"id":"com.example.scan","name":"Scan"}});
     write_hello_app(app.path(), meta.clone());
     let manifest = HostPackManifest::default_for(SdkTarget::Device);
-    let inspect = || {
-        classify(&ClassifyRequest {
-            app_dir: app.path(),
-            overrides: Default::default(),
-            sdk: SdkTarget::Device,
-            host_target: Target::LinuxX64,
-            host_env: HostEnvironment::default(),
-            development_host: Some(DevelopmentHost {
-                manifest: &manifest,
-                part_pin: None,
-            }),
-        })
-        .unwrap()
-    };
+    let inspect = || classify_template(app.path(), SdkTarget::Device, &manifest);
     let before = inspect();
     assert!(before.stampable && !before.module_link);
     let mut listed = meta.clone();

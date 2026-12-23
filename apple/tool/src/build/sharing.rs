@@ -32,28 +32,22 @@ pub(super) fn select(
         directed |= name == "setSelectionRange" && n == 4;
         name == "openURL" && n == 2
     });
-    if unsupported_reply {
-        return Err((
-            "command.openURL.reply",
-            "UIKit cannot report whether openURL(url, id) opened; call openURL(url)",
-        ));
-    }
-    if directed {
-        return Err((
-            "command.setSelectionRange.direction",
-            "UIKit cannot set the selection direction. Call setSelectionRange(id, start, end).",
-        ));
-    }
+    reject_if!(unsupported_reply => (
+        "command.openURL.reply",
+        "UIKit cannot report whether openURL(url, id) opened; call openURL(url)",
+    ));
+    reject_if!(directed => (
+        "command.setSelectionRange.direction",
+        "UIKit cannot set the selection direction. Call setSelectionRange(id, start, end).",
+    ));
     let share = captured || uses_share(plan);
     let open_url = captured || uses_open_url(plan);
     let field = reloadable || crate::selection::native(plan, "Field");
     let field_drain = field && (reloadable || exact_core_link::plan_uses_field_commands(plan));
-    if limited && crate::selection::scroll_drag_start(plan) {
-        return Err((
-            "handlers.event.scrolldragstart",
-            "scrolldragstart requires the captured UIKit session",
-        ));
-    }
+    reject_if!(limited && crate::selection::scroll_drag_start(plan) => (
+        "handlers.event.scrolldragstart",
+        "scrolldragstart requires the captured UIKit session",
+    ));
     macro_rules! captured_only {
         ($name:literal) => {
             (
@@ -67,22 +61,15 @@ pub(super) fn select(
         (replace_text, captured_only!("setRangeText")),
         (range, captured_only!("setSelectionRange")),
     ] {
-        if used && limited {
-            return Err(refusal);
-        }
-        if used && !field_drain {
-            return Err((
-                refusal.0,
-                "Add an input or textarea so UIKit can deliver editor commands to a field.",
-            ));
-        }
+        reject_if!(used && limited => refusal);
+        reject_if!(used && !field_drain => (
+            refusal.0,
+            "Add an input or textarea so UIKit can deliver editor commands to a field.",
+        ));
     }
-    if limited && share && (canvas || plan.account_call().is_none()) {
-        return Err(captured_only!("share"));
-    }
-    if limited && open_url {
-        return Err(captured_only!("openURL"));
-    }
+    reject_if!(limited && share && (canvas || plan.account_call().is_none()) =>
+        captured_only!("share"));
+    reject_if!(limited && open_url => captured_only!("openURL"));
     let mut editor_sources = Vec::new();
     if replace_text {
         editor_sources.push("apple/selection/TextReplacement.swift");

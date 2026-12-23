@@ -32,9 +32,7 @@ pub(super) fn job_limit() -> Result<usize> {
 }
 
 pub(super) fn jobs_for(cores: usize, value: &str) -> Result<usize> {
-    if value == "default" {
-        return Ok(cores);
-    }
+    return_if!(value == "default" => Ok(cores));
     match value.parse::<i32>() {
         Ok(jobs) if jobs > 0 => Ok(cores.min(jobs as usize)),
         Ok(jobs) if jobs < 0 => Ok(cores.saturating_sub(jobs.unsigned_abs() as usize).max(1)),
@@ -51,9 +49,8 @@ pub(super) fn run<T: Send>(
     jobs: usize,
     execute: impl Fn(&Entry, usize) -> Result<T> + Sync,
 ) -> Result<Vec<T>> {
-    if jobs == 1 || entries.len() <= 1 {
-        return entries.iter().map(|entry| execute(entry, jobs)).collect();
-    }
+    return_if!(jobs == 1 || entries.len() <= 1 =>
+        entries.iter().map(|entry| execute(entry, jobs)).collect());
     let mut by_directory = BTreeMap::new();
     let mut groups = Vec::<Vec<&Entry>>::new();
     for entry in entries {
@@ -65,9 +62,7 @@ pub(super) fn run<T: Send>(
             });
         groups[index].push(entry);
     }
-    if groups.len() == 1 {
-        return entries.iter().map(|entry| execute(entry, jobs)).collect();
-    }
+    return_if!(groups.len() == 1 => entries.iter().map(|entry| execute(entry, jobs)).collect());
     // Cargo serializes calls into one target directory. Its fingerprints can reuse
     // dependencies there, so keep those calls in their declared order.
     groups.sort_by_key(|group| Reverse(group.len()));
@@ -82,13 +77,9 @@ pub(super) fn run<T: Send>(
                 scope.spawn(move || -> Result<Vec<T>> {
                     let mut results = Vec::new();
                     loop {
-                        let Some(group) = pending.lock().unwrap().next() else {
-                            return Ok(results);
-                        };
+                        let_or_return!(Some(group) = pending.lock().unwrap().next() => Ok(results));
                         for entry in group {
-                            if failed.load(Relaxed) {
-                                return Ok(results);
-                            }
+                            return_if!(failed.load(Relaxed) => Ok(results));
                             execute(entry, jobs)
                                 .map(|result| results.push(result))
                                 .inspect_err(|_| failed.store(true, Relaxed))?;

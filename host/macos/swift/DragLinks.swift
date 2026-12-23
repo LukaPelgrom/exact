@@ -225,19 +225,13 @@ final class LinkDrag: NSPanGestureRecognizer {
     self.origin = nil
     control.setPressed(false)
     guard hit(origin) != nil else { return }
-    func previewRect() -> NSRect {
-      guard let window = control.window else { return .zero }
-      // An unclipped view can see past its bounds, including behind a toolbar.
-      let content = control.convert(window.contentLayoutRect, from: nil)
-      return control.bounds.intersection(control.visibleRect).intersection(content)
-    }
-    let rect = previewRect()
+    let rect = control.visibleContentBounds
     guard !rect.isEmpty, let rep = control.bitmapImageRepForCachingDisplay(in: rect) else { return }
     control.cacheDisplay(in: rect, to: rep)
     let image = NSImage(size: rect.size)
     image.addRepresentation(rep)
     // Drawing can run application code. Recheck the original window hit at handoff.
-    guard previewRect() == rect, let source = source(at: origin) else { return }
+    guard control.visibleContentBounds == rect, let source = source(at: origin) else { return }
     let (frame, preview) = source.preview(image, in: rect, on: control)
     let items = source.writers.enumerated().map { index, writer in
       let item = NSDraggingItem(pasteboardWriter: writer)

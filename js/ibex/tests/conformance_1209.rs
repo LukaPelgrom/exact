@@ -176,6 +176,104 @@ fn each_native_realm(
 }
 
 #[test]
+fn seeded_url_search_updates_the_same_params_and_both_serializations() {
+    let module = compile_module(
+        "query.js",
+        r#"
+        const url = new URL("https://example.test/items?old=1#part");
+        const params = url.searchParams;
+        export function assign() {
+            url.search = "page=2";
+            return [url.search, url.href, url.toString(), params === url.searchParams,
+                    params.get("page"), params.has("old")].join("|");
+        }
+        export function edit() {
+            const saved = Object.freeze(params);
+            url.href = "https://example.test/new?q=a%20b";
+            saved.append("page", "2");
+            url.hash = "end";
+            const changed = url.href;
+            url.search = { toString() { url.pathname = "/next"; return "??key=value"; } };
+            return [changed, url.href, saved.get("?key")].join("|");
+        }
+        export function refused() {
+            url.href = "https://example.test/items?page=2#part";
+            try {
+                url.search = "a=b&".repeat(65537);
+                return "accepted";
+            } catch (error) {
+                return [error.name, url.href, params.get("page")].join("|");
+            }
+        }
+        export function replace() {
+            url.search = "?q=a b#c&q=+";
+            const before = [url.search, params.getAll("q").join(",")];
+            url.search = "?";
+            const empty = [url.search, url.href, params.size];
+            url.search = "";
+            return [...before, ...empty, url.href, params.size].join("|");
+        }
+        "#,
+    )
+    .unwrap();
+    each_native_realm(&module, |call| {
+        let href = "https://example.test/items?page=2#part";
+        assert_eq!(
+            call("assign").unwrap(),
+            Value::str(&format!("?page=2|{href}|{href}|true|2|false"))
+        );
+        assert_eq!(
+            call("edit").unwrap(),
+            Value::str(concat!(
+                "https://example.test/new?q=a+b&page=2#end|",
+                "https://example.test/next??key=value#end|value"
+            ))
+        );
+        assert_eq!(
+            call("refused").unwrap(),
+            Value::str(&format!("RangeError|{href}|2"))
+        );
+        assert_eq!(
+            call("replace").unwrap(),
+            Value::str(concat!(
+                "?q=a%20b%23c&q=+|a b#c, ||https://example.test/items?#part|0|",
+                "https://example.test/items#part|0"
+            ))
+        );
+    });
+}
+
+#[test]
+fn seeded_url_keeps_query_bytes_until_params_change() {
+    let module = compile_module(
+        "encoding.js",
+        r#"
+        export function read() {
+            const url = new URL("https://example.test/items?q=a%20b%2Bc~&flag&empty=");
+            const params = url.searchParams;
+            const before = [url.href, url.toString(), params.toString(), url.toJSON()];
+            params.set("empty", "a b");
+            const after = [url.href, url.toString(), url.search];
+            params.delete("empty");
+            params.delete("q");
+            params.delete("flag");
+            return [...before, ...after, url.href].join("|");
+        }
+        "#,
+    )
+    .unwrap();
+    let base = "https://example.test/items";
+    let original = format!("{base}?q=a%20b%2Bc~&flag&empty=");
+    let form = "q=a+b%2Bc%7E&flag=&empty=";
+    let changed = format!("{base}?{form}a+b");
+    let expected =
+        format!("{original}|{original}|{form}|{original}|{changed}|{changed}|?{form}a+b|{base}");
+    each_native_realm(&module, |call| {
+        assert_eq!(call("read").unwrap(), Value::str(&expected));
+    });
+}
+
+#[test]
 fn ibex3_beta_sdk_pkce_sha256_and_validation_run_deterministically() {
     let module = compile_module(
         "beta_sdk.js",
@@ -563,4 +661,69 @@ fn seeded_local_dates_follow_the_device_clock() {
         );
         assert_eq!(engine.template_captures(), 1);
     }
+}
+
+#[test]
+fn seeded_url_keeps_the_authority_when_components_change() {
+    let module = compile_module(
+        "authority.js",
+        r#"
+        export function check() {
+            const out = [];
+            for (const href of ["https://xn--/", "http://a.b.c.xn--pokxncvks/"]) {
+                out.push(URL.canParse(href));
+                try { out.push(new URL(href).href); } catch (e) { out.push(e.name); }
+            }
+            const drive = new URL("/C:/", "file://host/");
+            out.push(drive.href, drive.host);
+            const u = new URL("https://a.test:8443/items");
+            u.port = "\n\t";
+            out.push(u.href, u.port);
+            u.protocol = "file:";
+            out.push(u.protocol);
+            u.port = "";
+            u.hostname = "xn--";
+            out.push(u.hostname, u.origin);
+            u.host = "xn--";
+            u.protocol = "file:";
+            out.push(u.protocol, u.href, u.origin);
+            const path = new URL("foo:/p");
+            path.pathname = "//p";
+            out.push(path.href, path.host, path.pathname);
+            const opaque = new URL("data:space ?query");
+            opaque.search = "";
+            out.push(opaque.href, new URL("///a", "https://b/").href);
+            return out.join("|");
+        }
+        "#,
+    )
+    .unwrap();
+    each_native_realm(&module, |call| {
+        assert_eq!(
+            call("check").unwrap(),
+            Value::str(concat!(
+            "true|https://xn--/|true|http://a.b.c.xn--pokxncvks/|file://host/C:/|host|",
+            "https://a.test:8443/items|8443|https:|xn--|https://xn--|file:|file://xn--/items|null|",
+            "foo:/.//p||//p|data:space%20|https://a/"
+        ))
+        );
+    });
+}
+
+#[test]
+fn seeded_url_links_cover_indirect_global_access() {
+    use exact_plan::code_links;
+    let selected = |body: &str| {
+        let source = format!("export function check(key) {{ {body} }}");
+        let module = compile_module("use.js", &source).unwrap();
+        exact_js_ibex::links::for_module(&module.bytes) != code_links::NO_URL
+    };
+    assert!(!selected("return String(key)"));
+    assert_eq!(exact_js_ibex::links::for_module(b""), "");
+    assert!(selected("return new URL(key).href"));
+    assert!(selected("return new URLSearchParams(key).size"));
+    assert!(selected(r"return new U\u0052L(key).href"));
+    assert!(selected(
+        "const scope = globalThis; return new scope[key]('a')"
+    ));
 }

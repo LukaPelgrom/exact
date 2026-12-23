@@ -1,3 +1,4 @@
+use exact_core_plan::ActionError;
 use exact_kernel_style::style_tree::{StyleNodeRef as NodeRef, StyleTree as Kernel};
 use exact_kernel_style::PropId;
 use serde::Deserialize;
@@ -22,6 +23,7 @@ struct Fixture {
     reader: String,
     routed: bool,
     siblings: usize,
+    change_result: Option<String>,
     source: String,
     base_app: Option<String>,
 }
@@ -194,6 +196,7 @@ impl<'a> Model<'a> {
     }
 
     fn step(&mut self, step: &Step) {
+        let mut pressed = false;
         for e in &step.events {
             match e.kind.as_str() {
                 "blur" => self.observation = None,
@@ -204,13 +207,18 @@ impl<'a> Model<'a> {
                 }
                 "abort" => {}
                 "input" | "change" => self.observe(e),
-                "write" | "bump" | "refuse" | "toggle" if e.kind != step.op => self.press(&e.kind),
-                "write" | "bump" | "refuse" | "toggle" | "away" => {}
+                // Chromium can send a change while the press removes the control, so the
+                // press keeps its place among the events.
+                "write" | "bump" | "refuse" | "toggle" => {
+                    self.press(&e.kind);
+                    pressed |= e.kind == step.op;
+                }
+                "away" => {}
                 other => panic!("unknown observation {other}"),
             }
         }
         match step.op.as_str() {
-            "write" | "bump" | "refuse" | "toggle" => self.press(&step.op),
+            "write" | "bump" | "refuse" | "toggle" if !pressed => self.press(&step.op),
             "away" if self.fixture.routed && self.url == "/" => {
                 self.runner.host_go("/away").unwrap().unwrap();
                 self.route_commit();
@@ -230,14 +238,35 @@ impl<'a> Model<'a> {
         self.native = None;
     }
 
+    fn deliver(&mut self, id: u32, kind: &str, event: Event) -> bool {
+        let result = self.runner.dispatch(id, event);
+        let f = self.fixture;
+        let refuses =
+            kind == "refuse" || (kind == "change" && f.change_result.as_deref() == Some("refuse"));
+        let expected = match &result {
+            Ok(()) => !refuses,
+            // An invalid choice never enters an action.
+            Err(error) if error.starts_with("InvalidValue:") => return false,
+            // Direct dispatches can share a turn index. The dispatch itself returns the
+            // action error, bare for a checked argument and wrapped for a payload.
+            Err(error) => {
+                let write = ActionError::NonFiniteValue {
+                    name: "count".into(),
+                };
+                refuses && error.contains(&format!("{write:?}"))
+            }
+        };
+        assert!(expected, "{} {kind}: {result:?}", f.id);
+        self.turns += 1;
+        result.is_ok()
+    }
+
     fn press(&mut self, kind: &str) {
         let id = node(self.runner.kernel(), kind).unwrap().id;
-        self.turns += 1;
         // A change reader still owns the offered value until delivery or a different model value.
         let pending_change = self.fixture.reader == "change" && self.native.is_some();
         let previous = pending_change.then(|| self.slot("value"));
-        let accepted = self.runner.dispatch(id, Event::Press).is_ok();
-        assert_eq!(accepted, kind != "refuse", "{kind}");
+        let accepted = self.deliver(id, kind, Event::Press);
         if accepted && previous.is_none_or(|value| value != self.slot("value")) {
             self.native = None;
         }
@@ -290,15 +319,7 @@ impl<'a> Model<'a> {
             } else {
                 Event::Change(raw)
             };
-            // The runner validates and sanitizes the payload before dispatch.
-            // An invalid choice never enters an action.
-            let result = self.runner.dispatch(id, event);
-            if !result
-                .as_ref()
-                .is_err_and(|e| e.starts_with("InvalidValue"))
-            {
-                self.turns += 1;
-            }
+            self.deliver(id, &e.kind, event);
             self.native = None;
         } else if input {
             self.native = Some(raw);

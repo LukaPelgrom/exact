@@ -132,7 +132,7 @@ impl DataSource for StubData {
 #[derive(Debug)]
 enum Outcome {
     Accepted(Plan),
-    Refused(&'static str),
+    Refused(String),
 }
 
 /// Both paths' lowering of one checked program, each run on its own.
@@ -143,7 +143,7 @@ fn lower_both(
     let analysis = contract_analyze::check(checked).map_err(|e| format!("{e:?}"))?;
     let outcome = |lowered: Result<Plan, contract_lower::LowerError>| match lowered {
         Ok(plan) => Outcome::Accepted(plan),
-        Err(e) => Outcome::Refused(e.id),
+        Err(e) => Outcome::Refused(e.id.into()),
     };
     Ok((
         outcome(contract_lower::lower(checked, &analysis, asset_root)),
@@ -153,6 +153,25 @@ fn lower_both(
 
 /// `Err` when the front end refuses: before the paths part, so both refuse alike.
 fn compile_both_path(path: &Path) -> Result<(Outcome, Outcome), String> {
+    // Local modules enter the name table through the app manifest. Raw
+    // lowering would reject their calls on both paths before comparing plans.
+    if path.ends_with("app.contract") && path.with_file_name("modules").is_dir() {
+        let results = [
+            contract::compile_path_all(path, false),
+            contract::compile_path_all_inline(path, false),
+        ];
+        // Only a shared front-end refusal can skip the comparison.
+        if let [Err(a), Err(b)] = &results {
+            if a[0].pass != "lower" && a[0].pass == b[0].pass && a[0].id == b[0].id {
+                return Err(a[0].to_string());
+            }
+        }
+        let [compiled, inline] = results.map(|result| match result {
+            Ok((plan, _)) => Outcome::Accepted(plan),
+            Err(mut errors) => Outcome::Refused(errors.swap_remove(0).id),
+        });
+        return Ok((compiled, inline));
+    }
     let (file, _) = contract::load_program(path).map_err(|e| format!("{e:?}"))?;
     let checked = contract_types::check(&file, contract_lower::is_module_tag)
         .map_err(|e| format!("{e:?}"))?;
@@ -172,6 +191,15 @@ fn accepted(src: &str) -> (Plan, Plan) {
         (Outcome::Accepted(a), Outcome::Accepted(b)) => (a, b),
         other => panic!("both paths must accept: {other:?}"),
     }
+}
+
+#[track_caller]
+fn assert_both_refused(outcomes: (Outcome, Outcome), id: &str) {
+    let (Outcome::Refused(a), Outcome::Refused(b)) = outcomes else {
+        panic!("both paths must refuse with {id}");
+    };
+    assert_eq!(a, id);
+    assert_eq!(b, id);
 }
 
 fn boot(plan: Plan) -> Result<Runner<StubData>, String> {
@@ -623,7 +651,6 @@ fn component_def_matches_inline_expansion() {
     for path in files.iter().filter(|p| has_components(p)) {
         let rel = path.strip_prefix(&root).unwrap().display().to_string();
         let started = std::time::Instant::now();
-        // The front end runs once for both paths: its refusal is both paths'.
         let Ok(outcomes) = compile_both_path(path) else {
             front += 1;
             continue;
@@ -670,6 +697,12 @@ fn component_def_matches_inline_expansion() {
         compiled_once.len() >= 3 && replayed >= 6,
         "expected at least 3 inputs using component_defs and 6 replayed steps, got {compiled_once:?} and {replayed}"
     );
+    assert!(
+        compiled_once
+            .iter()
+            .any(|f| Path::new(f) == Path::new("apps/duo-lab/app.contract")),
+        "Duo Lab must exercise shared components with its local module loaded"
+    );
     // Typing in the root still reaches two compiled uses.
     assert!(
         compiled_once
@@ -683,6 +716,26 @@ fn component_def_matches_inline_expansion() {
 }
 
 #[test]
+fn local_module_comparison_keeps_front_end_and_lowering_refusals_distinct() {
+    let dir = std::env::temp_dir().join(format!("contract-module-parity-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    std::fs::create_dir(dir.join("modules")).unwrap();
+    let path = dir.join("app.contract");
+    let check = |attr| {
+        let app = format!(
+            "component App\n  view\n    Badge()\ncomponent Badge\n  view\n    text \"x\" {attr}\n"
+        );
+        std::fs::write(&path, app).unwrap();
+        compile_both_path(&path)
+    };
+    let front = check("color=");
+    let lower = check("animation=\"missing 1s\"");
+    std::fs::remove_dir_all(dir).unwrap();
+    assert!(front.unwrap_err().contains("syntax-expected-expression"));
+    assert_both_refused(lower.unwrap(), "lower-animation-name");
+}
+
+#[test]
 fn seeded_one_sided_refusal_fails_oracle_parity() {
     // W1 seed, in tree: what `scroll` in a compiled body gave before eligibility left it
     // out (a refusal the inline path does not make, LLP 1191 S4a). The check refuses it.
@@ -693,7 +746,7 @@ fn seeded_one_sided_refusal_fails_oracle_parity() {
         .1;
     let (_, inline) = accepted(src);
     let seeded = (
-        Outcome::Refused("lower-scroll-unbounded"),
+        Outcome::Refused("lower-scroll-unbounded".into()),
         Outcome::Accepted(inline),
     );
     let err = compare("seeded-scroll", seeded, &[]).expect_err("a one-sided refusal must fail");
@@ -702,7 +755,7 @@ fn seeded_one_sided_refusal_fails_oracle_parity() {
     let (compiled, _) = accepted(src);
     let seeded = (
         Outcome::Accepted(compiled),
-        Outcome::Refused("lower-menu-remove"),
+        Outcome::Refused("lower-menu-remove".into()),
     );
     assert!(compare("seeded-menu", seeded, &[])
         .unwrap_err()
@@ -1029,4 +1082,63 @@ component Field(id: string):
             );
         }
     }
+}
+
+#[test]
+fn a_shared_body_can_inline_a_helper_beside_a_device_reader() {
+    let source = r#"type Viewport = { width: number }
+component App:
+  view:
+    column:
+      Card(label="first")
+      Card(label="second")
+      Width()
+component Card(label: string):
+  view:
+    row:
+      Caption(label=label)
+component Caption(label: string):
+  view:
+    if label != "":
+      text label
+component Width:
+  resource vp = exactViewport() as shape Viewport
+  view:
+    text `${vp.width}`
+"#;
+    let (compiled, inline) = accepted(source);
+    assert_eq!(compiled.component_defs.len(), 1);
+    assert_eq!(compiled.str(compiled.component_defs[0].name), "Card");
+    assert_eq!(compiled.resources.len(), 1);
+    compare(
+        "shared card",
+        (Outcome::Accepted(compiled), Outcome::Accepted(inline)),
+        &[],
+    )
+    .unwrap();
+}
+
+#[test]
+fn inline_fallback_omits_the_same_dead_arms_as_explicit_inlining() {
+    let source = format!(
+        r#"component App:
+  view:
+    column:
+{}component Counter(show: bool):
+  state count = 0
+  view:
+    row:
+      if show:
+        text `${{count}}`
+      else:
+        text "unreachable"
+"#,
+        "      Counter(show=true)\n".repeat(8)
+    );
+    // The checker keeps this body shared. The display tier must inline its state.
+    let fallback = contract::compile_at_tier(&source, contract::ComponentTier::Defs).unwrap();
+    let inline = contract::compile_inline(&source).unwrap();
+    assert!(fallback.component_defs.is_empty());
+    assert!(!inline.strings.iter().any(|s| s == "unreachable"));
+    assert_eq!(fallback.encode(), inline.encode());
 }

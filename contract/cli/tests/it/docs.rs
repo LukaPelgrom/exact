@@ -4,38 +4,19 @@
 //! Recipes must also compile without warnings (LLP 1116 D3). The async lane
 //! verifies an `exact new` app with each starter pattern (LLP 1116.001 D3).
 
+use contract_syntax::fmt::format_canonical;
 use std::path::{Path, PathBuf};
 
-/// One fenced block: its document, the line of its opening fence, its info
-/// string, its body, and the nearest `contract` block before it in the same
-/// section (the one a `ts` block's types come from).
-pub(crate) struct Block {
-    pub(crate) doc: PathBuf,
-    pub(crate) line: usize,
-    pub(crate) info: String,
-    pub(crate) body: String,
-    pub(crate) contract: Option<String>,
-    /// The nearest `forma` block before it in the same section: the app's
-    /// design (`app.forma`, LLP 1121 D2), which a `contract` block names.
-    pub(crate) design: Option<String>,
-    /// The `<!-- check: … -->` marker on the line before the fence, if any:
-    /// `app`, `route <name>` or `file`. Marked blocks are parts of one app
-    /// and are compiled assembled, not one by one.
-    pub(crate) check: Option<String>,
+mod examples;
+use examples::{assemble, Block};
+
+fn site_page(file: &str) -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../docs/site/pages")
+        .join(file)
 }
 
-impl Block {
-    pub(crate) fn at(&self) -> String {
-        format!("{}:{}", self.doc.display(), self.line)
-    }
-}
-
-const TESTING_GUIDE: &str = concat!(
-    env!("CARGO_MANIFEST_DIR"),
-    "/../../docs/site/pages/testing.md"
-);
-
-/// The Contract reference, its recipes and the testing guide.
+/// Guides with examples checked by the Contract test suite.
 pub(crate) fn documents() -> Vec<PathBuf> {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../reference");
     let mut docs: Vec<PathBuf> = ["docs", "docs/recipes"]
@@ -44,7 +25,9 @@ pub(crate) fn documents() -> Vec<PathBuf> {
         .map(|entry| entry.unwrap().path())
         .filter(|path| path.extension().is_some_and(|ext| ext == "md"))
         .collect();
-    docs.push(TESTING_GUIDE.into());
+    docs.push(site_page("contract-grammar.md"));
+    docs.push(site_page("testing.md"));
+    docs.push(site_page("platforms/ios.md"));
     docs.sort();
     docs
 }
@@ -59,89 +42,20 @@ fn copied(doc: &Path) -> bool {
             .is_some_and(|name| name.to_string_lossy().starts_with("start-here"))
 }
 
-/// The fenced blocks of every document, in order. A heading outside a fence
-/// ends a section, so a `ts` block never pairs with an earlier section's
-/// Contract. A `ts` block after a split app's marked blocks pairs with the
-/// app they assemble, not with the last fragment.
 pub(crate) fn blocks() -> Vec<Block> {
     let mut out = Vec::new();
     for doc in documents() {
-        let text = std::fs::read_to_string(&doc).unwrap();
         let shown = doc
             .strip_prefix(Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."))
-            .unwrap_or(&doc)
-            .to_path_buf();
-        let mut open: Option<(usize, String, String)> = None;
-        let mut contract: Option<String> = None;
-        let mut design: Option<String> = None;
-        let mut marker: Option<String> = None;
-        let mut pending: Option<String> = None;
-        let mut split: Vec<(String, String)> = Vec::new();
-        let mut after_split = false;
-        for (index, line) in text.lines().enumerate() {
-            match &mut open {
-                Some((start, info, body)) => {
-                    if line.trim() == "```" {
-                        let mut block = Block {
-                            doc: shown.clone(),
-                            line: *start,
-                            info: std::mem::take(info),
-                            body: std::mem::take(body),
-                            contract: contract.clone(),
-                            design: design.clone(),
-                            check: pending.take(),
-                        };
-                        if block.info == "ts" && after_split {
-                            let parts: Vec<(&str, &str)> = split
-                                .iter()
-                                .map(|(c, b)| (c.as_str(), b.as_str()))
-                                .collect();
-                            block.contract = Some(assemble(&parts).0);
-                        }
-                        if block.info == "forma" {
-                            design = Some(block.body.clone());
-                        }
-                        if block.info == "contract" {
-                            contract = Some(block.body.clone());
-                            after_split = block.check.is_some();
-                            if let Some(check) = &block.check {
-                                split.push((check.clone(), block.body.clone()));
-                            }
-                        }
-                        out.push(block);
-                        open = None;
-                    } else {
-                        body.push_str(line);
-                        body.push('\n');
-                    }
-                }
-                None => {
-                    if let Some(info) = line.strip_prefix("```") {
-                        pending = marker.take();
-                        open = Some((index + 1, info.trim().to_string(), String::new()));
-                    } else {
-                        marker = line
-                            .trim()
-                            .strip_prefix("<!-- check:")
-                            .and_then(|rest| rest.strip_suffix("-->"))
-                            .map(|m| m.trim().to_string());
-                        if line.starts_with('#') {
-                            contract = None;
-                            design = None;
-                            after_split = false;
-                        }
-                    }
-                }
-            }
-        }
-        assert!(open.is_none(), "{}: unclosed fence", shown.display());
+            .unwrap_or(&doc);
+        out.extend(examples::read(&doc, shown));
     }
     out
 }
 
 #[test]
 fn testing_guide_covers_hostless_steps_and_each_example_parses() {
-    let guide = std::fs::read_to_string(TESTING_GUIDE).unwrap();
+    let guide = std::fs::read_to_string(site_page("testing.md")).unwrap();
     let section = guide.split_once("## Steps\n").unwrap().1;
     let examples: Vec<_> = section
         .lines()
@@ -178,6 +92,52 @@ fn testing_guide_covers_hostless_steps_and_each_example_parses() {
 }
 
 #[test]
+fn number_field_guides_explain_when_to_supply_stepper_buttons() {
+    use crate::exact_runner::from_plan_viewport;
+    use crate::vocab::{stdout, vocab};
+    use exact_engine_api::{Engine, DEFAULT_VIEWPORT};
+    use exact_plan::{EventKind, Value};
+
+    let output = stdout(&vocab(&[
+        "--json",
+        "stepper",
+        "number-field",
+        "grouped-form",
+    ]));
+    let entries: serde_json::Value = serde_json::from_str(&output).unwrap();
+    let stepper = &entries[0]["concept"];
+    let answer = stepper["answer"].as_str().unwrap();
+    for guide in [
+        answer,
+        entries[1]["recipe"]["text"].as_str().unwrap(),
+        entries[2]["recipe"]["text"].as_str().unwrap(),
+    ] {
+        assert!(
+            guide.contains("iOS and macOS") && guide.contains("without a stepper"),
+            "{guide}"
+        );
+        assert!(!guide.contains("native.stepper"), "{guide}");
+    }
+    assert!(
+        answer.contains("spin buttons") && answer.contains("appearance=\"textfield\""),
+        "{answer}"
+    );
+
+    let plan = contract::compile(stepper["contract"][0].as_str().unwrap()).unwrap();
+    let mut app = from_plan_viewport(plan, 1, DEFAULT_VIEWPORT).unwrap();
+    app.open("/").unwrap();
+    for (button, expected) in [("more", "15"), ("less", "10")] {
+        app.dispatch_test_id_event(button, EventKind::Press, None)
+            .unwrap();
+        assert_eq!(
+            app.style_snapshot().unwrap().slot("qty"),
+            Some(&Value::str(expected))
+        );
+        assert!(app.take_host_commands().is_empty());
+    }
+}
+
+#[test]
 fn keyboard_recipes_keep_typing_or_dismiss_on_submit() {
     use crate::exact_runner::from_plan_viewport;
     use exact_core_engine::{CoreEngine, HostCommand};
@@ -188,7 +148,7 @@ fn keyboard_recipes_keep_typing_or_dismiss_on_submit() {
     let boot = |recipe: &str| {
         let example = examples
             .iter()
-            .find(|b| b.doc.ends_with(recipe) && b.info == "contract")
+            .find(|b| b.doc.ends_with(recipe) && b.is_app())
             .unwrap_or_else(|| panic!("missing example in {recipe}"));
         let plan = contract::compile(&example.body).unwrap();
         let mut engine = from_plan_viewport(plan, 1, DEFAULT_VIEWPORT).unwrap();
@@ -228,29 +188,90 @@ fn keyboard_recipes_keep_typing_or_dismiss_on_submit() {
     assert_eq!(guests.take_host_commands(), [HostCommand::Blur]);
 }
 
+fn compile_module_example(doc: &str, package: &str, files: &[&str]) -> exact_plan::Plan {
+    let app = super::diagnostics::App::new(package);
+    let manifest = serde_json::json!({
+        "app": {"name": package, "id": format!("org.example.{package}")},
+        "packages": [format!("local/{package}")],
+    });
+    app.write("app.json", &manifest.to_string());
+    // A guide can show several apps. Read each app.contract after its own module.
+    let mut examples = blocks().into_iter().filter(|b| b.doc.ends_with(doc));
+    for &file in files {
+        let block = examples
+            .by_ref()
+            .find(|b| b.info == file)
+            .unwrap_or_else(|| panic!("missing {file} in {doc}"));
+        app.write(file.split_once(' ').unwrap().1, &block.body);
+    }
+    contract::compile_path(&app.0.join("app.contract")).unwrap()
+}
+
+#[test]
+fn apple_export_guide_allows_retry_until_the_copy_succeeds() {
+    use crate::exact_runner::{DataError, DataSource, Event, Kernel, Runner};
+    use exact_kernel_style::PropId;
+    use exact_plan::Value;
+
+    struct Deck(Option<bool>);
+    impl DataSource for Deck {
+        fn query(&mut self, _: &str, args: &[Value]) -> Result<Value, DataError> {
+            assert_eq!(args, [Value::record(vec![Value::str("Vocabulary.zip")])]);
+            self.0
+                .map(Value::Bool)
+                .ok_or_else(|| DataError::Unavailable("write".into()))
+        }
+    }
+
+    let plan = compile_module_example(
+        "platforms/ios.md",
+        "deck",
+        &[
+            "contract modules/deck/module.contract",
+            "contract app.contract",
+        ],
+    );
+    let mut runner = Runner::boot(
+        plan,
+        Deck(None),
+        Kernel::with_monospace(),
+        Default::default(),
+        "/",
+    )
+    .unwrap();
+    let button = runner.kernel().find_by_test_id("export")[0];
+    for (result, message, disabled) in [
+        (Some(false), "Cancelled. Try again.", false),
+        (None, "Export failed. Try again.", false),
+        (Some(true), "Saved", true),
+    ] {
+        runner.data().0 = result;
+        runner.dispatch(button, Event::Press).unwrap();
+        let nodes = runner.kernel().tree().preorder_nodes();
+        let texts: Vec<_> = nodes
+            .iter()
+            .filter_map(|n| n.props.str(PropId::Text))
+            .collect();
+        assert_eq!(texts, ["Export", message]);
+        let node = runner.kernel().node(button).unwrap();
+        assert_eq!(node.props.bool(PropId::Disabled), Some(disabled));
+    }
+}
+
 #[test]
 fn native_editor_recipe_tracks_equal_edits_and_rejects_late_ones() {
     use crate::exact_runner::{Kernel, Runner};
     use exact_plan::Value;
 
-    let app = super::diagnostics::App::new("native-editor");
-    app.write(
-        "app.json",
-        r#"{"app":{"name":"Search","id":"org.example.search"},"packages":["local/search"]}"#,
+    let plan = compile_module_example(
+        "recipes/native-views.md",
+        "search",
+        &[
+            "contract modules/search/module.contract",
+            "contract app.contract",
+            "swift modules/search/ios/Search.swift",
+        ],
     );
-    let examples = blocks();
-    for file in [
-        "contract modules/search/module.contract",
-        "swift modules/search/ios/Search.swift",
-        "contract app.contract",
-    ] {
-        let block = examples
-            .iter()
-            .find(|b| b.doc.ends_with("recipes/native-views.md") && b.info == file)
-            .unwrap_or_else(|| panic!("missing {file} in native-views.md"));
-        app.write(file.split_once(' ').unwrap().1, &block.body);
-    }
-    let plan = contract::compile_path(&app.0.join("app.contract")).unwrap();
     let mut runner =
         Runner::boot(plan, (), Kernel::with_monospace(), Default::default(), "/").unwrap();
     let edit = |epoch, serial, text: &str| {
@@ -276,6 +297,37 @@ fn native_editor_recipe_tracks_equal_edits_and_rejects_late_ones() {
     assert_eq!(runner.slot("query"), Some(&Value::str("")));
     runner.act("accept", edit(2., 1., "new")).unwrap();
     assert_eq!(runner.slot("query"), Some(&Value::str("new")));
+}
+
+#[test]
+fn hosted_page_recipe_rejects_late_failures_after_returning_to_the_same_url() {
+    use crate::exact_runner::{Kernel, Runner};
+    use exact_plan::Value;
+
+    let plan = compile_module_example(
+        "recipes/native-views.md",
+        "hosted-page",
+        &[
+            "contract modules/hosted-page/module.contract",
+            "fragment app.contract",
+        ],
+    );
+    let mut app =
+        Runner::boot(plan, (), Kernel::with_monospace(), Default::default(), "/").unwrap();
+    let failure = |id| {
+        vec![Value::record(vec![
+            Value::str("Cancelled"),
+            Value::Number(id),
+        ])]
+    };
+    let first = app.slot("pageURL").unwrap().clone();
+    for url in [Value::str("https://example.com/b"), first] {
+        app.act("openPage", vec![url]).unwrap();
+        app.act("reportFailure", failure(1.)).unwrap();
+        assert_eq!(app.slot("message"), Some(&Value::str("")));
+    }
+    app.act("reportFailure", failure(3.)).unwrap();
+    assert_eq!(app.slot("message"), Some(&Value::str("Cancelled")));
 }
 
 #[test]
@@ -331,8 +383,8 @@ fn paging_columns() -> String {
         .into_iter()
         .find(|block| {
             block.doc.ends_with("recipes/responsive-columns.md")
-                && block.info == "contract"
-                && block.body.starts_with("component Feed\n")
+                && block.is_app()
+                && block.body.starts_with("component Feed:\n")
         })
         .expect("paging columns example")
         .body
@@ -417,7 +469,7 @@ fn the_long_list_recipe_appends_pages_and_stops_at_the_last() {
     }
     let source = blocks()
         .into_iter()
-        .find(|b| b.doc.ends_with("recipes/long-lists.md") && b.info == "contract")
+        .find(|b| b.doc.ends_with("recipes/long-lists.md") && b.is_app())
         .expect("long list example")
         .body;
     let mut runner = Runner::boot(
@@ -443,6 +495,27 @@ fn the_long_list_recipe_appends_pages_and_stops_at_the_last() {
     assert_eq!(runner.data().0, [0, 1, 1, 2]);
 }
 
+// The CLI test also runs the web publisher and the native presenters.
+fn check_recipe_plan(block: &Block, plan: &exact_plan::Plan, failures: &mut Vec<String>) {
+    if block
+        .doc
+        .parent()
+        .is_some_and(|dir| dir.ends_with("recipes"))
+    {
+        for host in block
+            .targets
+            .iter()
+            .filter(|h| matches!(h.as_str(), "ios" | "macos" | "android"))
+        {
+            let (links, target) = contract::target_links(host, plan);
+            let missing = links.admit_on(target, plan, |_, _| {}).unwrap().missing;
+            if !missing.is_empty() {
+                failures.push(format!("{} on {host}: {missing:?}", block.at()));
+            }
+        }
+    }
+}
+
 #[test]
 fn every_contract_example_in_the_guides_compiles_and_every_test_parses() {
     let dir = std::env::temp_dir().join(format!("exact-docs-{}", std::process::id()));
@@ -452,65 +525,29 @@ fn every_contract_example_in_the_guides_compiles_and_every_test_parses() {
     let mut failures = Vec::new();
     let mut termination = std::collections::BTreeMap::new();
     let all_blocks = blocks();
+    examples::write_data(&dir, &all_blocks);
     for block in &all_blocks {
-        // Materialize named companion data files (e.g. ```json cities.json) beside
-        // `app.contract` so `data ... from "./cities.json"` recipe examples compile
-        // against their exact documented fixtures.
-        if let Some(file_name) = block
-            .info
-            .strip_prefix("json ")
-            .or_else(|| block.info.strip_prefix("md "))
-            .or_else(|| block.info.strip_prefix("txt "))
-            .map(str::trim)
-            .filter(|name| !name.is_empty() && !name.contains(".."))
-        {
-            let file = dir.join(file_name);
-            if let Some(parent) = file.parent() {
-                std::fs::create_dir_all(parent).unwrap();
-            }
-            std::fs::write(&file, &block.body).unwrap();
-        }
-    }
-    for block in all_blocks {
         // A diagnostic's line is the block's, so the document line is the
         // fence's plus it.
         let at = |line: u32| format!("{}:{}", block.doc.display(), block.line + line as usize);
-        match block.info.as_str() {
-            "contract" if block.check.is_some() => {}
-            "contract" => {
+        match block.language() {
+            "contract" if block.is_app() && block.check.is_none() => {
                 compiled += 1;
-                // A declared sound the example names is a short WAV here
-                // (LLP 1096 D1: the compiler reads it).
-                for line in block.body.lines() {
-                    if let Some(src) = line
-                        .strip_prefix("sound \"")
-                        .and_then(|r| r.strip_suffix('"'))
-                    {
-                        let file = dir.join(src);
-                        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
-                        std::fs::write(&file, wav()).unwrap();
-                    }
+                block.write_assets(&dir, &block.body);
+                let packages = block.write_modules(&dir, &all_blocks, &block.body);
+                if !packages.is_empty() {
+                    let manifest = serde_json::json!({
+                        "app": {"id": "org.example.recipe", "name": "Recipe"},
+                        "packages": packages,
+                    });
+                    examples::write(&dir, "app.json", manifest.to_string());
                 }
-                // A design shown before it in its section is the app's.
-                let forma = dir.join("app.forma");
-                match &block.design {
-                    Some(design) => {
-                        std::fs::write(&forma, design).unwrap();
-                        // An icon's SVG the design names is a one-colour
-                        // triangle here (the compiler reads it).
-                        for src in design.split("svg \"").skip(1) {
-                            let file = dir.join("assets").join(src.split('"').next().unwrap());
-                            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
-                            std::fs::write(&file, ICON_SVG).unwrap();
+                match contract::compile_path_source_all(&path, &block.body, false) {
+                    Ok((plan, _)) => check_recipe_plan(block, &plan, &mut failures),
+                    Err(all) => {
+                        for e in all {
+                            failures.push(format!("{}: [{}] {}", at(e.span.line), e.id, e.message));
                         }
-                    }
-                    None => {
-                        let _ = std::fs::remove_file(&forma);
-                    }
-                }
-                if let Err(all) = contract::compile_path_source_all(&path, &block.body, false) {
-                    for e in all {
-                        failures.push(format!("{}: [{}] {}", at(e.span.line), e.id, e.message));
                     }
                 }
                 // `verify` counts a warning as a problem, so an example a
@@ -532,6 +569,9 @@ fn every_contract_example_in_the_guides_compiles_and_every_test_parses() {
                             failures.push(format!("{}: [{}] {}", at(e.span.line), e.id, e.message));
                         }
                     }
+                }
+                if !packages.is_empty() {
+                    std::fs::remove_file(dir.join("app.json")).unwrap();
                 }
             }
             "forma" => {
@@ -559,7 +599,7 @@ fn every_contract_example_in_the_guides_compiles_and_every_test_parses() {
             ("edit-sheet.md", 2),
             ("editable-rows.md", 3),
             ("keyboard-and-focus.md", 1),
-            ("list-rows.md", 2),
+            ("list-rows.md", 4),
             ("motion.md", 1),
             ("random-and-shuffle.md", 1),
             ("responsive-columns.md", 4),
@@ -582,7 +622,7 @@ fn every_contract_example_in_the_guides_compiles_and_every_test_parses() {
 /// Blocks marked `<!-- check: app -->`, `<!-- check: route <name> -->` and
 /// `<!-- check: file -->` are one app split across a guide (LLP 1115 D7;
 /// docs/recipes/navigation-stack.md): the `app` blocks in order, each `route` block in
-/// place of the placeholder under `if e.name == "<name>"`, and each `file`
+/// place of the placeholder under `if e.name == "<name>":`, and each `file`
 /// block appended. The assembled app compiles with no diagnostics.
 #[test]
 fn every_split_app_in_the_guides_compiles_assembled() {
@@ -591,27 +631,9 @@ fn every_split_app_in_the_guides_compiles_assembled() {
     let path = dir.join("app.contract");
     let mut docs: Vec<(PathBuf, Vec<Block>)> = Vec::new();
     let all_blocks = blocks();
-    for block in &all_blocks {
-        // Materialize named companion data files (e.g. ```json cities.json) beside
-        // `app.contract` so `data ... from "./cities.json"` recipe examples compile
-        // against their exact documented fixtures.
-        if let Some(file_name) = block
-            .info
-            .strip_prefix("json ")
-            .or_else(|| block.info.strip_prefix("md "))
-            .or_else(|| block.info.strip_prefix("txt "))
-            .map(str::trim)
-            .filter(|name| !name.is_empty() && !name.contains(".."))
-        {
-            let file = dir.join(file_name);
-            if let Some(parent) = file.parent() {
-                std::fs::create_dir_all(parent).unwrap();
-            }
-            std::fs::write(&file, &block.body).unwrap();
-        }
-    }
+    examples::write_data(&dir, &all_blocks);
     for block in all_blocks {
-        if block.info != "contract" || block.check.is_none() {
+        if !block.is_app() || block.check.is_none() {
             continue;
         }
         match docs.last_mut() {
@@ -633,21 +655,25 @@ fn every_split_app_in_the_guides_compiles_assembled() {
         for (i, why) in wrong {
             failures.push(format!("{}: {why}", list[i].at()));
         }
-        if let Err(all) = contract::compile_path_source_all(&path, &app, false) {
-            let lines: Vec<&str> = app.lines().collect();
-            for e in all {
-                let at = lines
-                    .get(e.span.line.saturating_sub(1) as usize)
-                    .copied()
-                    .unwrap_or("");
-                failures.push(format!(
-                    "{} (assembled line {}: `{}`): [{}] {}",
-                    doc.display(),
-                    e.span.line,
-                    at.trim(),
-                    e.id,
-                    e.message
-                ));
+        list[0].write_assets(&dir, &app);
+        match contract::compile_path_source_all(&path, &app, false) {
+            Ok((plan, _)) => check_recipe_plan(&list[0], &plan, &mut failures),
+            Err(all) => {
+                let lines: Vec<&str> = app.lines().collect();
+                for e in all {
+                    let at = lines
+                        .get(e.span.line.saturating_sub(1) as usize)
+                        .copied()
+                        .unwrap_or("");
+                    failures.push(format!(
+                        "{} (assembled line {}: `{}`): [{}] {}",
+                        doc.display(),
+                        e.span.line,
+                        at.trim(),
+                        e.id,
+                        e.message
+                    ));
+                }
             }
         }
     }
@@ -655,6 +681,66 @@ fn every_split_app_in_the_guides_compiles_assembled() {
     assert!(
         failures.is_empty(),
         "{} failures in assembled guide apps:\n{}",
+        failures.len(),
+        failures.join("\n")
+    );
+}
+
+fn recipe_sources() -> Vec<(String, String)> {
+    let mut sources = Vec::new();
+    let mut split: Vec<(PathBuf, Vec<Block>)> = Vec::new();
+    for block in blocks() {
+        let recipe = block
+            .doc
+            .parent()
+            .is_some_and(|dir| dir.ends_with("recipes"));
+        let slate = block.is_app() || block.language() == "contract-test";
+        if !recipe || !slate {
+            continue;
+        }
+        if block.check.is_none() {
+            sources.push((block.at(), block.body));
+            continue;
+        }
+        match split.last_mut() {
+            Some((doc, parts)) if *doc == block.doc => parts.push(block),
+            _ => split.push((block.doc.clone(), vec![block])),
+        }
+    }
+    for (doc, list) in split {
+        let parts: Vec<(&str, &str)> = list
+            .iter()
+            .map(|b| (b.check.as_deref().unwrap_or(""), b.body.as_str()))
+            .collect();
+        sources.push((format!("{} (assembled)", doc.display()), assemble(&parts).0));
+    }
+    sources
+}
+
+#[test]
+fn every_recipe_example_is_canonical_slate() {
+    let sources = recipe_sources();
+    assert!(!sources.is_empty(), "no recipe examples found");
+    let failures: Vec<String> = sources
+        .iter()
+        .filter_map(|(at, source)| match format_canonical(source) {
+            Ok(canonical) if canonical == *source => None,
+            Ok(canonical) => {
+                let line = source
+                    .lines()
+                    .zip(canonical.lines())
+                    .find(|(written, wanted)| written != wanted)
+                    .map_or(String::new(), |(written, wanted)| {
+                        format!("`{}` should be `{}`", written.trim(), wanted.trim())
+                    });
+                Some(format!("{at}: {line}"))
+            }
+            Err(e) => Some(format!("{at}: [{}] {}", e.id, e.message)),
+        })
+        .collect();
+    assert!(
+        failures.is_empty(),
+        "{} recipe examples are not canonical Slate; write them as `contract fmt --canonical` does:\n{}",
         failures.len(),
         failures.join("\n")
     );
@@ -717,101 +803,6 @@ fn every_pattern_compiles_with_expected_diagnostics() {
     );
 }
 
-/// The app a guide's marked blocks make, in order: the `app` blocks, each
-/// `route <name>` block in place of its placeholder, each `file` block
-/// appended; and what is wrong with a part, by its index.
-pub(crate) fn assemble(parts: &[(&str, &str)]) -> (String, Vec<(usize, String)>) {
-    let mut wrong = Vec::new();
-    let mut app = String::new();
-    for (_, body) in parts.iter().filter(|(check, _)| *check == "app") {
-        app.push_str(body);
-    }
-    let mut filled = std::collections::HashSet::new();
-    for (i, (check, body)) in parts.iter().enumerate() {
-        let known = *check == "app"
-            || *check == "file"
-            || check
-                .strip_prefix("route ")
-                .is_some_and(|n| !n.trim().is_empty());
-        if !known {
-            wrong.push((
-                i,
-                format!("unknown check marker `{check}` (use `app`, `file` or `route <name>`)"),
-            ));
-            continue;
-        }
-        if let Some(name) = check.strip_prefix("route ") {
-            let name = name.trim();
-            if !filled.insert(name.to_string()) {
-                wrong.push((i, format!("route `{name}` is filled twice")));
-                continue;
-            }
-            match fill_route(&app, name, body) {
-                Some(filled) => app = filled,
-                None => wrong.push((
-                    i,
-                    format!("no `if e.name == \"{name}\"` placeholder in the app blocks"),
-                )),
-            }
-        }
-    }
-    for (_, body) in parts.iter().filter(|(check, _)| *check == "file") {
-        app.push('\n');
-        app.push_str(body);
-    }
-    (app, wrong)
-}
-
-/// The app with the route's block in place of the lines under
-/// `if e.name == "<name>"` (the placeholder screen and its comment).
-fn fill_route(app: &str, name: &str, route: &str) -> Option<String> {
-    let lines: Vec<&str> = app.lines().collect();
-    let head = format!("if e.name == \"{name}\"");
-    let at = lines.iter().position(|l| l.trim() == head)?;
-    let depth = lines[at].len() - lines[at].trim_start().len();
-    let mut end = at + 1;
-    while end < lines.len() {
-        let l = lines[end];
-        if !l.trim().is_empty() && l.len() - l.trim_start().len() <= depth {
-            break;
-        }
-        end += 1;
-    }
-    let pad = " ".repeat(depth + 2);
-    let mut out: Vec<String> = lines[..=at].iter().map(|l| l.to_string()).collect();
-    for l in route.lines() {
-        out.push(if l.trim().is_empty() {
-            String::new()
-        } else {
-            format!("{pad}{l}")
-        });
-    }
-    out.extend(lines[end..].iter().map(|l| l.to_string()));
-    let mut s = out.join("\n");
-    s.push('\n');
-    Some(s)
-}
-
-/// A one-colour icon: one filled path under its viewBox.
-const ICON_SVG: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M8 5v14l11-7z"/></svg>"#;
-
-/// A 10 ms, 48 kHz, 16-bit mono WAV of silence.
-fn wav() -> Vec<u8> {
-    let data = 480u32 * 2;
-    let mut b = b"RIFF".to_vec();
-    b.extend_from_slice(&(36 + data).to_le_bytes());
-    b.extend_from_slice(b"WAVEfmt ");
-    b.extend_from_slice(&16u32.to_le_bytes());
-    b.extend_from_slice(&[1, 0, 1, 0]);
-    b.extend_from_slice(&48_000u32.to_le_bytes());
-    b.extend_from_slice(&96_000u32.to_le_bytes());
-    b.extend_from_slice(&[2, 0, 16, 0]);
-    b.extend_from_slice(b"data");
-    b.extend_from_slice(&data.to_le_bytes());
-    b.resize(b.len() + data as usize, 0);
-    b
-}
-
 #[test]
 fn readout_examples_pass_native_admission_without_width_warnings() {
     let examples = blocks();
@@ -826,7 +817,7 @@ fn readout_examples_pass_native_admission_without_width_warnings() {
     .map(|recipe| {
         let block = examples
             .iter()
-            .find(|b| b.doc.ends_with(recipe) && b.info == "contract")
+            .find(|b| b.doc.ends_with(recipe) && b.is_app())
             .expect(recipe);
         std::fs::write(&path, &block.body).unwrap();
         (recipe, contract::compile_path_all_warned(&path, false))

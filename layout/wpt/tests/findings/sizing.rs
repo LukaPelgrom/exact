@@ -1,6 +1,50 @@
 use super::*;
 
 #[test]
+fn percentage_min_width_allows_inline_formatting_prose() {
+    let page = r#"
+        <p>Test passes if there is a filled green square and <strong>no red</strong>.</p>
+        <div id="t" data-expected-width="100"
+             style="width:fit-content;min-width:100px;height:100px;background:red">
+          <div data-expected-width="100"
+               style="width:fit-content;min-width:100%;height:100px;background:green"></div>
+        </div>"#;
+    let run = fixture(page, CHECK, crate::seeds::HARNESS);
+    assert!(matches!(run.outcome, Outcome::Matched), "{:?}", run.outcome);
+    assert_eq!((run.reading.elements, run.reading.expectations), (2, 2));
+    let html = run.html.unwrap();
+    let (_, strong) = html.split_once("and <strong ").unwrap();
+    let (style, _) = strong.split_once(">no red</strong>.</p>").unwrap();
+    assert!(style.contains("font-weight:700;"), "{style}");
+
+    let half = page.replace("min-width:100%", "min-width:50%");
+    assert!(
+        matches!(fixture(&half, CHECK, crate::seeds::HARNESS).outcome,
+        Outcome::Differs(d) if d.attribute == "data-expected-width" && d.got == "50")
+    );
+    for dependent in [
+        page.replace("<p>", "<p data-expected-height='18'>"),
+        page.replace("<p>", "<p style='width:150px'>"),
+        page.replace("<strong>", "<strong data-expected-width='44'>"),
+        page.replace("<strong>", "<strong style='font-size:50px'>"),
+        page.replace("no red", "no red<br>"),
+        page.replace("id=\"t\"", "id=\"t\" data-offset-y='50'"),
+        format!("<body style='width:fit-content'>{page}"),
+    ] {
+        refuse(&dependent, CHECK, "font");
+    }
+    let edit = "<script>t.style.width = '120px'; checkLayout('#t')</script>";
+    refuse(page, edit, "font");
+}
+
+#[test]
+fn strong_text_can_size_a_descendant_through_fit_content() {
+    let page = r#"<p>Some <strong style="display:block;width:fit-content">no red<span
+        id="t" style="display:block;width:100%" data-expected-width="0"></span></strong>.</p>"#;
+    refuse(page, CHECK, "font");
+}
+
+#[test]
 fn calc_size_keeps_the_auto_basis_for_a_cyclic_percentage() {
     let page = r#"<div id="t" style="float:left;aspect-ratio:1;width:calc-size(auto, size)"
         data-expected-width="37" data-expected-height="37">

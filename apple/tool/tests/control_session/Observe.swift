@@ -156,98 +156,114 @@ final class ControlSession: XCTestCase {
     }
   }
 
-    func testUnreadEditorPolicy() {
-        continueAfterFailure = false
-        for flavor in ["release", "development", "field-ignores-policy"] {
-            let seeded = flavor == "field-ignores-policy"
-            let publication = seeded ? "development" : flavor
-            let app = XCUIApplication(bundleIdentifier: "org.exact.skeleton.native-controls.\(publication)")
-            if seeded { app.launchArguments = ["--applier-seed", flavor] }
-            app.launch()
-            defer { app.terminate() }
-            let page = app.buttons["Native readers"]
-            XCTAssertTrue(page.waitForExistence(timeout: 10), app.debugDescription)
-            page.tap()
-            for (label, expected, seedValue) in [
-                ("Unread literal", "Initial", "InitialX"),
-                ("Unread unbound", "", "X"),
-                ("Authored editable", "InitialX", "InitialX"),
-            ] {
-                let field = app.textFields[label]
-                XCTAssertTrue(field.waitForExistence(timeout: 5))
-                field.tap()
-                field.typeText("X")
-                XCTAssertEqual(field.value as? String ?? "", seeded ? seedValue : expected, "\(flavor) \(label)")
-            }
-        }
+  func testUnreadEditorPolicy() {
+    continueAfterFailure = false
+    for flavor in ["release", "development", "field-ignores-policy"] {
+      let seeded = flavor == "field-ignores-policy"
+      let publication = seeded ? "development" : flavor
+      let app = XCUIApplication(
+        bundleIdentifier: "org.exact.skeleton.native-controls.\(publication)")
+      if seeded { app.launchArguments = ["--applier-seed", flavor] }
+      app.launch()
+      defer { app.terminate() }
+      let page = app.buttons["Native readers"]
+      XCTAssertTrue(page.waitForExistence(timeout: 10), app.debugDescription)
+      page.tap()
+      for (label, expected, seedValue) in [
+        ("Unread literal", "InitialX", "InitialX"),
+        ("Unread unbound", "X", "X"),
+        ("Unread computed", "0", "0X"),
+        ("Authored editable", "InitialX", "InitialX"),
+      ] {
+        let field = app.textFields[label]
+        XCTAssertTrue(field.waitForExistence(timeout: 5))
+        field.tap()
+        field.typeText("X")
+        XCTAssertEqual(
+          field.value as? String ?? "", seeded ? seedValue : expected, "\(flavor) \(label)")
+      }
+      // The next scene resizes every field and replaces only the computed value.
+      app.buttons["Below hover"].tap()
+      XCTAssertTrue(app.staticTexts["Touch 1"].waitForExistence(timeout: 5))
+      for (label, expected) in [
+        ("Unread literal", "InitialX"),
+        ("Unread unbound", "X"),
+        ("Unread computed", "1"),
+        ("Authored editable", "InitialX"),
+      ] {
+        let value = app.textFields[label].value as? String ?? ""
+        XCTAssertEqual(value, expected, "\(flavor) \(label) after a new scene")
+      }
     }
+  }
 
-    private func observe(_ sequence: ControlCase, in app: XCUIApplication, flavor: String) throws {
-        var steps: [[String: Any]] = []
-        var mark: String?
-        for (index, step) in sequence.steps.enumerated() {
-            let field = app.textFields["Field " + (step.target ?? "")]
-            switch step.kind {
-            case "activate": break
-            case "focus": if field.isEnabled { field.tap() }
-            case "blur": app.textFields["Blur field"].tap()
-            case "type":
-                if field.exists && field.isEnabled {
-                    let value = try XCTUnwrap(step.value)
-                    try selectKeyboard(.english, in: app, field: field)
-                    field.typeKey("a", modifierFlags: .command)
-                    if value.isEmpty {
-                        field.typeKey(XCUIKeyboardKey.delete, modifierFlags: [])
-                    } else if value.utf8.count == 1 {
-                        field.typeKey(value, modifierFlags: [])
-                    } else {
-                        UIPasteboard.general.string = value
-                        field.typeKey("v", modifierFlags: .command)
-                    }
-                }
-            case "compose":
-                let value = try XCTUnwrap(step.value)
-                let mode = try XCTUnwrap(sequence.keyboard)
-                if mark == nil { try selectKeyboard(mode, in: app, field: field) }
-                if mode == .romaji {
-                    field.typeKey(value == "k" ? "k" : "a", modifierFlags: [])
-                } else {
-                    app.keyboards.firstMatch.keys[value].tap()
-                }
-                XCTAssertTrue(app.staticTexts[value].exists, "the input method did not offer \(value)")
-                mark = value
-            case "commit":
-                let candidate = app.staticTexts[try XCTUnwrap(mark)]
-                candidate.tap()
-                XCTAssertFalse(candidate.exists, "the input method still holds its marked text")
-                mark = nil
-            case "abandon":
-                let candidate = app.staticTexts[try XCTUnwrap(mark)]
-                app.keyboards.firstMatch.keys["delete"].tap()
-                XCTAssertFalse(candidate.exists, "the input method still holds its marked text")
-                mark = nil
-            case "turn", "mount", "remove", "disable", "enable":
-                app.buttons["Step \(index)"].tap()
-            default:
-                XCTFail("No UIKit driver for \(step.kind)")
-            }
-            let read = app.staticTexts.matching(NSPredicate(format: "label BEGINSWITH %@", "Read")).firstMatch
-            let actualRead = read.label
-            var host: [String: String] = [:]
-            for name in sequence.controls {
-                let editor = app.textFields["Field " + name]
-                if editor.exists { host[name] = editor.value as? String ?? "" }
-            }
-            steps.append([
-                "kind": step.kind, "host": host, "app": actualRead,
-                "expectedHost": step.host, "expectedApp": step.read,
-                "agrees": actualRead == step.read && host == step.host,
-            ])
+  private func observe(_ sequence: ControlCase, in app: XCUIApplication, flavor: String) throws {
+    var steps: [[String: Any]] = []
+    var mark: String?
+    for (index, step) in sequence.steps.enumerated() {
+      let field = app.textFields["Field " + (step.target ?? "")]
+      switch step.kind {
+      case "activate": break
+      case "focus": if field.isEnabled { field.tap() }
+      case "blur": app.textFields["Blur field"].tap()
+      case "type":
+        if field.exists && field.isEnabled {
+          let value = try XCTUnwrap(step.value)
+          try selectKeyboard(.english, in: app, field: field)
+          field.typeKey("a", modifierFlags: .command)
+          if value.isEmpty {
+            field.typeKey(XCUIKeyboardKey.delete, modifierFlags: [])
+          } else if value.utf8.count == 1 {
+            field.typeKey(value, modifierFlags: [])
+          } else {
+            UIPasteboard.general.string = value
+            field.typeKey("v", modifierFlags: .command)
+          }
         }
-        let row: [String: Any] = ["flavor": flavor, "id": sequence.id, "steps": steps]
-        let data = try JSONSerialization.data(withJSONObject: row, options: [.sortedKeys])
-        print("CONTROL-CENSUS " + String(decoding: data, as: UTF8.self))
+      case "compose":
+        let value = try XCTUnwrap(step.value)
+        let mode = try XCTUnwrap(sequence.keyboard)
+        if mark == nil { try selectKeyboard(mode, in: app, field: field) }
+        if mode == .romaji {
+          field.typeKey(value == "k" ? "k" : "a", modifierFlags: [])
+        } else {
+          app.keyboards.firstMatch.keys[value].tap()
+        }
+        XCTAssertTrue(app.staticTexts[value].exists, "the input method did not offer \(value)")
+        mark = value
+      case "commit":
+        let candidate = app.staticTexts[try XCTUnwrap(mark)]
+        candidate.tap()
+        XCTAssertFalse(candidate.exists, "the input method still holds its marked text")
+        mark = nil
+      case "abandon":
+        let candidate = app.staticTexts[try XCTUnwrap(mark)]
+        app.keyboards.firstMatch.keys["delete"].tap()
+        XCTAssertFalse(candidate.exists, "the input method still holds its marked text")
+        mark = nil
+      case "turn", "mount", "remove", "disable", "enable":
+        app.buttons["Step \(index)"].tap()
+      default:
+        XCTFail("No UIKit driver for \(step.kind)")
+      }
+      let read = app.staticTexts.matching(NSPredicate(format: "label BEGINSWITH %@", "Read"))
+        .firstMatch
+      let actualRead = read.label
+      var host: [String: String] = [:]
+      for name in sequence.controls {
+        let editor = app.textFields["Field " + name]
+        if editor.exists { host[name] = editor.value as? String ?? "" }
+      }
+      steps.append([
+        "kind": step.kind, "host": host, "app": actualRead,
+        "expectedHost": step.host, "expectedApp": step.read,
+        "agrees": actualRead == step.read && host == step.host,
+      ])
     }
+    let row: [String: Any] = ["flavor": flavor, "id": sequence.id, "steps": steps]
+    let data = try JSONSerialization.data(withJSONObject: row, options: [.sortedKeys])
+    print("CONTROL-CENSUS " + String(decoding: data, as: UTF8.self))
+  }
 
     func testUnavailableKeyboardIsRefused() {
         continueAfterFailure = false

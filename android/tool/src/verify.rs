@@ -150,6 +150,7 @@ fn measure(bytes: &[u8], product: Product, delivery: bool) -> Result<Sizes> {
 pub(crate) struct Entry<'a> {
     pub(crate) name: &'a str,
     pub(crate) method: u16,
+    pub(crate) crc: u32,
     pub(crate) uncompressed_len: usize,
     pub(crate) data: &'a [u8],
 }
@@ -187,19 +188,29 @@ pub(crate) fn zip_directory(mut apk: impl Read + Seek) -> Option<Directory> {
     let end = apk.seek(SeekFrom::End(-(record.len() as i64))).ok()?;
     let end = usize::try_from(end).ok()?;
     apk.read_exact(record).ok()?;
+    directory_record(record, end, false)
+}
+
+fn directory_record(record: &[u8], end: usize, aar: bool) -> Option<Directory> {
     let offset = word(record, 16) as usize;
     let size = word(record, 12) as usize;
     let count = half(record, 10) as usize;
     (record.starts_with(b"PK\x05\x06\0\0\0\0")
         && half(record, 8) as usize == count
-        && half(record, 20) == 0
+        && half(record, 20) as usize == record.len() - 22
         && offset.checked_add(size)? == end
         // Each central directory entry needs at least its 46-byte fixed header.
         && count * 46 <= size)
-        .then_some(Directory { end, offset, count })
+        .then_some(Directory {
+            end,
+            offset,
+            count,
+            aar,
+        })
 }
 
 pub(crate) struct Directory {
+    aar: bool,
     end: usize,
     offset: usize,
     pub(crate) count: usize,
@@ -227,10 +238,10 @@ impl Directory {
         signed: Option<(usize, &'static str)>,
         invalid: &'static str,
     ) -> impl Iterator<Item = Result<Entry<'a>>> {
-        let &Self { end, offset, count } = self;
-        let mut index = offset;
+        let mut index = self.offset;
+        let (end, count, aar) = (self.end, self.count, self.aar);
         let (signature, descriptor_error) = signed.unzip();
-        let payload_end = offset - signature.unwrap_or_default();
+        let payload = &bytes[..self.offset - signature.unwrap_or_default()];
         (0..=count).map_while(move |number| {
             if number == count {
                 return (index != end).then(|| Err(invalid.into()));
@@ -244,7 +255,7 @@ impl Directory {
             if let Some(error) = descriptor_error.filter(|_| half(row, 8) & 8 != 0) {
                 return Some(Err(error.into()));
             }
-            let Some((item, length)) = entry(bytes, payload_end, row) else {
+            let Some((item, length)) = entry(payload, row, aar) else {
                 return Some(Err(invalid.into()));
             };
             index += length;
@@ -253,11 +264,11 @@ impl Directory {
     }
 }
 
-fn entry<'a>(bytes: &'a [u8], payload_end: usize, central: &'a [u8]) -> Option<(Entry<'a>, usize)> {
+fn entry<'a>(bytes: &'a [u8], central: &'a [u8], aar: bool) -> Option<(Entry<'a>, usize)> {
     let name_len = half(central, 28) as usize;
     let name_end = 46 + name_len;
     let next = name_end + half(central, 30) as usize + half(central, 32) as usize;
-    let local = bytes.get(word(central, 42) as usize..payload_end)?;
+    let local = bytes.get(word(central, 42) as usize..)?;
     if local.len() < 30 || !local.starts_with(b"PK\x03\x04") || next > central.len() {
         return None;
     }
@@ -271,7 +282,7 @@ fn entry<'a>(bytes: &'a [u8], payload_end: usize, central: &'a [u8]) -> Option<(
         || method == 0 && len != uncompressed_len
         || half(local, 6) != flags
         || half(local, 8) != method
-        || local[14..26] != central[16..28]
+        || !(aar && flags & 8 != 0) && local[14..26] != central[16..28]
         || half(local, 26) as usize != name_len
         || local.get(30..30 + name_len)? != name
     {
@@ -282,6 +293,7 @@ fn entry<'a>(bytes: &'a [u8], payload_end: usize, central: &'a [u8]) -> Option<(
         Entry {
             name: std::str::from_utf8(name).ok()?,
             method,
+            crc: word(central, 16),
             uncompressed_len,
             data: local.get(start..start.checked_add(len)?)?,
         },
@@ -289,7 +301,42 @@ fn entry<'a>(bytes: &'a [u8], payload_end: usize, central: &'a [u8]) -> Option<(
     ))
 }
 
-pub(crate) fn elf(bytes: &[u8]) -> Result<()> {
+pub(crate) fn aar_manifest(bytes: &[u8]) -> Result<Vec<u8>> {
+    let invalid = "File is not a zip file. Supply a valid JAR or AAR.";
+    let missing = "expected unique Android library entries and manifest. Supply a valid AAR with AndroidManifest.xml.";
+    // Unlike the SDK's APKs, library ZIPs can carry a comment and data descriptors.
+    let end = bytes
+        .windows(22)
+        .rposition(|r| r.starts_with(b"PK\x05\x06"))
+        .ok_or(invalid)?;
+    let dir = directory_record(&bytes[end..], end, true).ok_or(invalid)?;
+    let entries = dir
+        .entries(bytes, None, invalid)
+        .map(|item| item.map(|e| (e.name, e)))
+        .collect::<Result<std::collections::HashMap<_, _>>>()?;
+    let entry = entries
+        .get("AndroidManifest.xml")
+        .filter(|_| entries.len() == dir.count)
+        .ok_or(missing)?;
+    let mut data = Vec::new();
+    if entry.method == 8 {
+        flate2::read::DeflateDecoder::new(entry.data)
+            .take(entry.uncompressed_len as u64 + 1)
+            .read_to_end(&mut data)
+            .map_err(|_| invalid)?;
+    } else {
+        data.extend_from_slice(entry.data);
+    }
+    let mut crc = flate2::Crc::new();
+    crc.update(&data);
+    if crc.sum() != entry.crc || data.len() != entry.uncompressed_len {
+        bail!("Bad CRC-32 for file 'AndroidManifest.xml'. Supply a valid AAR.");
+    }
+    Ok(data)
+}
+
+/// Return the checked program header table for callers that also need ELF notes.
+pub(crate) fn elf(bytes: &[u8]) -> Result<&[u8]> {
     let invalid = "native library must be an ELF64 AArch64 shared object; rebuild with NDK clang";
     if bytes.len() < 64
         || !bytes.starts_with(b"\x7fELF\x02\x01\x01")
@@ -330,7 +377,7 @@ pub(crate) fn elf(bytes: &[u8]) -> Result<()> {
     if loads == 0 {
         return Err("native library has no PT_LOAD segments; rebuild the shared object".into());
     }
-    Ok(())
+    Ok(headers)
 }
 
 fn half(bytes: &[u8], at: usize) -> u16 {
@@ -341,11 +388,11 @@ pub(crate) fn take_word(input: &mut &[u8]) -> Option<u32> {
     Some(u32::from_le_bytes(input.split_off(..4)?.try_into().ok()?))
 }
 
-fn word(bytes: &[u8], at: usize) -> u32 {
+pub(crate) fn word(bytes: &[u8], at: usize) -> u32 {
     u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap())
 }
 
-fn wide(bytes: &[u8], at: usize) -> u64 {
+pub(crate) fn wide(bytes: &[u8], at: usize) -> u64 {
     u64::from_le_bytes(bytes[at..at + 8].try_into().unwrap())
 }
 

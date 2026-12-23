@@ -27,6 +27,7 @@ impl CoreLayoutDriver {
             txn_active,
             rollback_count: _,
             releafed,
+            root_specs: _, // Empty between flushes.
             undo,
             meta_saved,
             text_saved,
@@ -45,13 +46,13 @@ impl CoreLayoutDriver {
             covered: _,
             math,
             math_slot: _,
+            inset_changes: _,
             observations: _,
             observations_before: _,
             tables,
             tables_before,
             terminal_tables: _,
             native_button_sizing: _,
-            portable_symbols: _,
             dirty_buttons: _,
             unmounting: _, // Complete before any other call.
             columns: _,

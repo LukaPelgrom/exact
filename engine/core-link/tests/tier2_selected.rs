@@ -1,6 +1,54 @@
 //! Per-plan Tier-2 driver selection and shared Tier-2 promotion checks (`LLP 1236.000` D1).
 
 #[test]
+fn android_selects_layout_pan_only_for_a_plan_with_a_listener() {
+    use std::io::Write;
+    struct PlanFile(std::path::PathBuf);
+    impl Drop for PlanFile {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let name = format!("android-pan-{}-{stamp}.plan", std::process::id());
+    for (body, expected) in [
+        ("text \"Hello\"", "0"),
+        ("view touch-action=\"pan-y\"", "0"),
+        ("view pan=moveBy", "1"),
+    ] {
+        let plan = contract::compile(&format!(
+            r#"component App:
+  state x = 0
+  action moveBy(dx: number, dy: number):
+    x = x + dx
+  view:
+    {body}
+"#
+        ))
+        .unwrap();
+        let path = std::env::temp_dir().join(&name);
+        let mut file = std::fs::File::create_new(&path).unwrap();
+        let scratch = PlanFile(path);
+        file.write_all(&plan.encode()).unwrap();
+        drop(file);
+        let run = std::process::Command::new(env!("CARGO_BIN_EXE_exact-core-link"))
+            .arg("--has-pan")
+            .arg(&scratch.0)
+            .output()
+            .unwrap();
+        assert!(run.status.success(), "{run:?}");
+        assert_eq!(
+            String::from_utf8(run.stdout).unwrap().trim(),
+            expected,
+            "{body}"
+        );
+    }
+}
+
+#[test]
 fn rotation_keeps_its_presenter_across_tiers_and_development_builds() {
     use exact_core_link as link;
     use exact_core_plan::AdmissionHost;
@@ -1323,4 +1371,48 @@ fn custom_font_stacks_write_escaped_names_and_faces_into_one_buffer() {
         br#"{"stacks":{"8":["A\"B","serif"],"9":["A\"B"]},"faces":{"A\"B":[{"source":"assets/b.ttf","weight":300,"weightMax":700,"italic":true}]}}"#
     );
     assert_eq!(count, 1);
+}
+
+#[test]
+fn grouped_list_bottom_in_a_class_choice_links_on_both_apple_hosts() {
+    use exact_core_plan::AdmissionHost;
+
+    let computed = "style Partial = Normal with:\n  padding-bottom=(6 + 6)";
+    for (style, choice) in [
+        ("style Flush:\n  padding-bottom=0", "flush ? Flush : Normal"),
+        (computed, "flush ? Partial : Normal"),
+        (computed, "flush ? Normal : Partial"),
+    ] {
+        let source = format!(
+            r#"
+style Normal:
+  background-color="white"
+{style}
+component App:
+  state flush = false
+  view:
+    list listStyle="grouped" class=({choice}):
+      section:
+        row height=52
+"#
+        );
+        let plan = contract::compile(&source).unwrap();
+        for (host, units) in [(AdmissionHost::UIKit, 20 * 64), (AdmissionHost::AppKit, 0)] {
+            let (code, _) = exact_core_link::emit_apple_with_sites(
+                &plan,
+                false,
+                true,
+                host,
+                Some(true),
+                false,
+                &mut Vec::new(),
+            )
+            .unwrap();
+            let padding = format!(
+                r#"v.as_str() == Some("-exact-grouped-list-bottom") => Some(Set(Length({units})))"#
+            );
+            assert!(code.contains(&padding), "{choice} missing {padding}");
+        }
+        exact_core_link::emit(&plan).unwrap();
+    }
 }

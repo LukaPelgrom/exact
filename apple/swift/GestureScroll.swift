@@ -33,21 +33,20 @@ func sheetScroll(
     if let scroll = view as? UIScrollView, gestureScrollAxes(scroll) & axis != 0, ownsPan(scroll) {
       return scroll
     }
-    if view === root { break }
-    current = view.superview
+    current = view === root ? nil : view.superview
   }
   return nil
 }
 
 @MainActor
-func layoutPanCanBegin(_ direction: CGPoint, at touched: UIView?, within handle: UIView?) -> Bool {
-  guard let touched, let handle, touched.isDescendant(of: handle), direction != .zero else {
-    return false
-  }
-  if abs(direction.x) >= abs(direction.y) {
-    return sheetScroll(at: touched, within: handle, axis: 1) == nil
-  }
-  return sheetScroll(at: touched, within: handle) { direction.y < 0 || !$0.panTop.reached } == nil
+func layoutPanCanBegin(
+  _ delta: CGPoint, at hit: UIView?, within handle: UIView?, includingHandle: Bool = true
+) -> Bool {
+  guard let hit, let handle, hit.isDescendant(of: handle), delta != .zero else { return false }
+  let horizontal = abs(delta.x) >= abs(delta.y)
+  return sheetScroll(at: hit, within: handle, axis: horizontal ? 1 : 2) {
+    (includingHandle || $0 !== handle) && (horizontal || delta.y < 0 || !$0.panTop.reached)
+  } == nil
 }
 
 @MainActor

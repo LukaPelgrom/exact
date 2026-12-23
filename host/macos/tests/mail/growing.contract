@@ -9,6 +9,9 @@ component App:
   state draft = ""
   state edits = 0
   state narrow = false
+  state short = false
+  action shorten:
+    short = !short
   action edit(v: string):
     edits = edits + 1
     draft = v
@@ -33,12 +36,13 @@ component App:
         border-width=0
         font-size=14
         line-height="20px"
-        max-height=90
+        max-height=(short ? 50 : 90)
         flex="none"
       text(`Edits ${edits}`, testId="count")
+      button "Height" press=shorten testId="height"
       button "Width" press=toggle testId="width"
       button "Clear" press=clear testId="clear"
-      textarea aria-label="Fixed" testId="fixed" height=44 width=200
+      textarea aria-label="Fixed" testId="fixed" value="One\nTwo\nThree\nFour\nFive\nSix\nSeven\nEight" height=44 width=200
       button "Open" press=open testId="open"
       if visible:
         textarea id="message" testId="message" aria-label="Message body" value=saved input=save field-sizing="content" rows=1 resize="none" width="100%" box-sizing="border-box" flex="none" padding=0 border-width=0 font-size=13 line-height="16px"

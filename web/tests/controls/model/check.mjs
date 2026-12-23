@@ -23,6 +23,7 @@ export const controlled = (plan) => plan.controls.some((c) => TEXT(c) ? reads(c)
 export function needs(c, turns, writes = controlled({ controls: [c], turns })) {
   const on = new Set(c.on ?? []), reader = on.has('input') || on.has('change'), bound = c.bound === true;
   if (!(bound || on.size)) return [];                       // the platform's alone
+  if (TEXT(c) && !bound && !reader && (c.constant || !writes)) return [];
   const out = [];
   if (bound && turns) out.push('writer');                   // the record and moment 1
   if (on.size) out.push('settle');                          // moment 2
@@ -39,6 +40,7 @@ export const selects = (plan) => [...new Set(plan.controls.flatMap((c) => needs(
 const selections = [
   ['a page with no control ships nothing', { controls: [], turns: true }, []],
   ['a constant control with no handler ships nothing', { controls: [{ constant: true }, { kind: 'checkbox', constant: true }], turns: true }, []],
+  ['a key handler on a constant field adds no control work beside a bound field', { controls: [{ constant: true, on: ['key'] }, { bound: true }], turns: true }, ['readonly', 'writer']],
   ['a page whose every edit an input reader takes keeps no offer', { controls: [{ bound: true, on: ['input'] }, { kind: 'checkbox', bound: true, on: ['input'] }], turns: true }, ['composition', 'early', 'hold', 'settle', 'writer']],
   ['a bound field on a route with no local turn ships no writer and stays editable', { controls: [{ bound: true }], turns: false }, []],
   ['an unread bound field in a window stays readonly with no turn', { controls: [{ bound: true, windowed: true }], turns: false }, ['readonly']],

@@ -9,8 +9,7 @@ mod service;
 mod widgets;
 
 pub use applications::installed;
-use exact_core::sub_arena::SubArenaId;
-use exact_sdui_host::{RemoteRegion, WidgetHost, WidgetRegion, WidgetRenderState};
+use exact_sdui_host::{RemoteRegion, WidgetHost, WidgetRegion};
 use exact_sdui_wire::ScalarValue;
 use frames::Request;
 use gtk4::{glib, prelude::*};

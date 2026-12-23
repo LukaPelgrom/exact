@@ -94,6 +94,75 @@ fn projected_subgrid_edges_do_not_supply_the_parents_baselines() {
     }
 }
 
+#[test]
+fn auto_placed_projected_subgrids_export_child_baselines_after_edits() {
+    // A trailing empty row must not add to the height of a restored wrapper.
+    for (packing, rows) in [
+        (GridPacking::Sparse, 1),
+        (GridPacking::Sparse, 2),
+        (GridPacking::Dense, 2),
+    ] {
+        for budget in [1, u32::MAX] {
+            let mut style = source(vec![length(45.); 4], vec![length(30.); rows]);
+            style.size[0] = LengthValue::Px(180.);
+            style.grid_container.auto_flow.packing = packing;
+            let (mut tree, root, items) = fixture(style, 4);
+            // In dense placement the third item reaches the last row.
+            let (last, peer, span) = match packing {
+                GridPacking::Sparse => (3, 2, 1),
+                GridPacking::Dense => (2, 3, 2),
+            };
+            let mut wrapper = source(vec![], vec![]);
+            wrapper.grid_container.projected_subgrid = true;
+            let mut child = source(vec![], vec![]);
+            child.size[1] = LengthValue::Px(13.);
+            tree.set_style(items[0], wrapper.clone());
+            tree.set_style(items[1], child.clone());
+            tree.set_style(items[peer], child.clone());
+            wrapper.grid_item.placement[1] = place(None, span);
+            tree.set_style(items[last], wrapper);
+            let mut job = LayoutReleases::default().into_job(1, 1, tree, registry());
+            let wrapper_height = 30 * span as i32;
+            let check = |job: &mut LayoutJob, first_line, last_line| {
+                let (id, _, spent) = run(job, root, budget);
+                assert!(spent <= budget);
+                let grid = job.arena().get(id);
+                let wrapper = grid.children.get(last).unwrap().fragment;
+                assert_eq!(job.arena().get(wrapper).size.height, px(wrapper_height));
+                assert_eq!(
+                    [grid.baselines.first, grid.baselines.last],
+                    [Some(px(first_line)), Some(px(last_line))],
+                    "{packing:?}, {rows} rows, budget {budget}"
+                );
+            };
+            check(&mut job, 13, 13);
+            let second = items[1];
+            child.size[1] = LengthValue::Px(17.);
+            assert_eq!(
+                job.write(move |tree| tree.set_style(second, child)),
+                WriteDisposition::Applied
+            );
+            check(&mut job, 17, 13);
+            let wrappers = [items[0], items[last]];
+            for projected in [false, true] {
+                let write = job.write(move |tree| {
+                    for item in wrappers {
+                        let mut style = tree.style(item).clone();
+                        style.grid_container.projected_subgrid = projected;
+                        tree.set_style(item, style);
+                    }
+                });
+                assert_eq!(write, WriteDisposition::Applied);
+                if projected {
+                    check(&mut job, 17, 13);
+                } else {
+                    check(&mut job, 30, wrapper_height);
+                }
+            }
+        }
+    }
+}
+
 /// W1 verification: empty grid items synthesize a baseline at their border-box
 /// block-end edge (`size[1]`) across contribution (`record_contribution`), shared
 /// row ascent (`record_layout`), and placement (`place_child`), matching Chrome 156

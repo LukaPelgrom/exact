@@ -1,11 +1,11 @@
 //! ActionHook bridge connecting `CoreEngine` marked-action execution to `OriginState`.
+extern crate alloc;
 use exact_core_engine::ActionHook;
-use exact_core_eval::{ResourcePart, Scope, Step, Trap};
+use exact_core_eval::{Scope, Step, Trap};
 use exact_engine_api::Ticket;
 use exact_origin_state::OriginState;
-use exact_plan::{ActionsId, Plan, SlotsId, StrId, Value};
-use std::collections::{BTreeMap, BTreeSet};
-use std::rc::Rc;
+use exact_plan::{ActionsId, Plan, SlotsId, Value};
+use std::collections::BTreeMap;
 
 pub(crate) type CaptureFn = fn(
     &mut OriginState,
@@ -98,90 +98,16 @@ struct SnapshotScope<'a> {
 }
 
 impl Scope for SnapshotScope<'_> {
-    fn routes(&self) -> Option<&exact_core_eval::routes::Routes> {
-        self.inner.routes()
-    }
-    fn note_route_reset(&mut self) {
-        self.inner.note_route_reset();
-    }
-    fn clock(&mut self) -> Option<f64> {
-        self.inner.clock()
-    }
-    fn geometry(
-        &mut self,
-        op: exact_plan::Stdlib,
-        args: &[Value],
-        pc: usize,
-    ) -> Result<Value, Trap> {
-        self.inner.geometry(op, args, pc)
-    }
+    exact_core_eval::forward_scope!(inner;
+        routes, note_route_reset, clock, geometry, derive, resource, executable, cut,
+        param, index, bound, item, store, demand, mutation, resource_failure,
+        mutation_failure, send, command, refuse, reads,
+    );
     fn slot(&mut self, slot: SlotsId, pc: usize) -> Result<Value, Trap> {
         if let Some((_, val)) = self.overrides.iter().find(|(id, _)| *id == slot) {
             return Ok(val.clone());
         }
         self.inner.slot(slot, pc)
-    }
-    fn derive(&mut self, index: u32, pc: usize) -> Result<Value, Trap> {
-        self.inner.derive(index, pc)
-    }
-    fn resource(&mut self, index: u32, part: ResourcePart, pc: usize) -> Result<Value, Trap> {
-        self.inner.resource(index, part, pc)
-    }
-    fn executable(&self, id: u32) -> Option<Rc<[Step]>> {
-        self.inner.executable(id)
-    }
-    fn cut(&self, region: Option<u32>) -> Option<u16> {
-        self.inner.cut(region)
-    }
-    fn param(&self, index: u16, pc: usize) -> Result<Value, Trap> {
-        self.inner.param(index, pc)
-    }
-    fn index(&self, depth: u16, pc: usize) -> Result<Value, Trap> {
-        self.inner.index(depth, pc)
-    }
-    fn bound(&self, depth: u16, pc: usize) -> Result<Value, Trap> {
-        self.inner.bound(depth, pc)
-    }
-    fn item(&self, depth: u16, pc: usize) -> Result<Value, Trap> {
-        self.inner.item(depth, pc)
-    }
-    fn store(&mut self, slot: SlotsId, value: Value, pc: usize) -> Result<(), Trap> {
-        self.inner.store(slot, value, pc)
-    }
-    fn demand(
-        &mut self,
-        resource: usize,
-        demand: exact_core_eval::Demand,
-        pc: usize,
-    ) -> Result<(), Trap> {
-        self.inner.demand(resource, demand, pc)
-    }
-    fn mutation(&mut self, index: usize, failed: bool, pc: usize) -> Result<Value, Trap> {
-        self.inner.mutation(index, failed, pc)
-    }
-    fn resource_failure(&mut self, index: usize, pc: usize) -> Result<Value, Trap> {
-        self.inner.resource_failure(index, pc)
-    }
-    fn mutation_failure(&mut self, index: usize, pc: usize) -> Result<Value, Trap> {
-        self.inner.mutation_failure(index, pc)
-    }
-    fn send(
-        &mut self,
-        index: usize,
-        source: StrId,
-        args: Vec<Value>,
-        pc: usize,
-    ) -> Result<(), Trap> {
-        self.inner.send(index, source, args, pc)
-    }
-    fn command(&mut self, name: StrId, args: Vec<Value>, pc: usize) -> Result<(), Trap> {
-        self.inner.command(name, args, pc)
-    }
-    fn refuse(&mut self, intent: &str, message: &str) {
-        self.inner.refuse(intent, message);
-    }
-    fn reads(&mut self) -> Option<&mut BTreeSet<usize>> {
-        self.inner.reads()
     }
 }
 

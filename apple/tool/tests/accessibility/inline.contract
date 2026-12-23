@@ -1,13 +1,17 @@
 component App:
   state count = 0
+  state enabled = true
+  state name = "Draft"
+  state hint = "Uses the default time"
   action increment:
+    hint = count == 0 ? "Uses your chosen time" : ""
     count = count + 1
   view:
     column padding=32 gap=16:
       scroll testId="reader" width=280 height=36 overflow-y="scroll":
         text testId="line" width=280 font-size=17:
           text (count == 0 ? "Read the   " : "See ")
-          text "guide" href="https://example.com/" testId="guide"
+          text "guide" href="https://example.com/" testId="guide" aria-description=hint
           text " or "
           text "add one" role="button" press=increment testId="inline"
       column user-select="text":
@@ -32,9 +36,24 @@ component App:
       text testId="partial" width=116 font-size=17 line-clamp=1 text-overflow="ellipsis":
         text "Go "
         text "along the entire route" href="https://example.com/route" testId="route"
-      button press=increment testId="standalone":
-        text "Advance"
+      button press=increment testId="standalone" aria-description=(count == 0 ? "Shows only favorites" : "Shows all items"):
+        text "Favorites"
+      button "Advance" press=increment testId="advance" appearance="none" title="Next" aria-description=(count == 0 ? "Adds one" : "")
       text `Count: ${count}` testId="counter"
-      column role="img" aria-label="Chart":
+      column role="img" aria-label="Chart" aria-description=hint:
         text "Example"
+      input type="checkbox" switch bind=enabled aria-label="Daily reminder" aria-description=hint testId="reminder"
+      input bind=name aria-label="Name" title="Editor" aria-description=hint testId="name"
+      image "symbol:star" alt="Star" aria-description=hint width=32 height=32 testId="star"
+      column role="link" aria-label="Details" aria-description=hint height=16
+      text "Forecast" role=(count == 0 ? "img" : "heading") aria-description="Details" testId="forecast"
+      column role=(count == 0 ? "link" : "group") aria-label="Report" aria-description="Read" height=12
+      column role="img" aria-label="Plot" aria-description=hint height=12 box-shadow="0 1px 2px #112233" background-color=(count == 1 ? "#112233" : "transparent")
+      list virtualized=true width=180 height=32 estimated-item-height=32:
+        for row in [count] key=row:
+          row height=32:
+            if row == 0:
+              text "Trend" role="img" aria-description=hint testId="metric"
+            else:
+              text "Total" testId="metric"
       text "Decoration" aria-hidden=true

@@ -394,7 +394,7 @@ impl Shape {
         check_positive("a heightfield's extents", &[size_x, size_z]);
         let hx = size_x * 0.5;
         let hz = size_z * 0.5;
-        build_heightfield_inner([-hx, -hz], [hx, hz], cols, rows, 0.0, |x, z| height(x, z))
+        build_heightfield_inner([-hx, -hz], [hx, hz], cols, rows, 0.0, &height)
             .unwrap_or_else(|e| panic!("{}", e.into_string()))
     }
 }

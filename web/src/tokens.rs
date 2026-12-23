@@ -307,36 +307,37 @@ impl Design {
             seed: Default::default(),
         }
     }
-    /// Recompile the source and design from the last launch in an isolated publication.
-    pub fn launch_copy(&self) -> Self {
+
+    fn fresh(
+        &self,
+        source: &str,
+        design: &str,
+        imported: &Arc<BTreeMap<PathBuf, String>>,
+        assets: &Option<Arc<crate::assets::Cache>>,
+    ) -> Self {
         Self {
             fragment: self.fragment.clone(),
             selection: self.selection,
-            assets: self.assets.clone(),
+            assets: assets.clone(),
             ..Self::from_sources(
                 self.app.clone(),
-                self.launched.1.clone(),
+                source.to_owned(),
                 self.design_path.clone(),
-                self.launched.0.clone(),
-                self.launched_imported.clone(),
+                design.to_owned(),
+                imported.clone(),
             )
         }
     }
 
+    /// Recompile the source and design from the last launch in an isolated publication.
+    pub fn launch_copy(&self) -> Self {
+        let (design, source) = &self.launched;
+        self.fresh(source, design, &self.launched_imported, &self.assets)
+    }
+
     /// Rebuild a refused document from the edits this session accepted.
     pub fn accepted_copy(&self) -> Self {
-        Self {
-            fragment: self.fragment.clone(),
-            selection: self.selection,
-            assets: self.assets.clone(),
-            ..Self::from_sources(
-                self.app.clone(),
-                self.source.clone(),
-                self.design_path.clone(),
-                self.current.clone(),
-                self.imported.clone(),
-            )
-        }
+        self.fresh(&self.source, &self.current, &self.imported, &self.assets)
     }
 
     /// Prepare a fresh page with the token edit's checked inputs.
@@ -346,18 +347,12 @@ impl Design {
                 "The replacement needs the current checked token edit; prepare it again".into(),
             );
         }
-        Ok(Self {
-            fragment: self.fragment.clone(),
-            selection: self.selection,
-            assets: checked.assets.clone(),
-            ..Self::from_sources(
-                self.app.clone(),
-                self.source.clone(),
-                self.design_path.clone(),
-                checked.design.clone(),
-                self.imported.clone(),
-            )
-        })
+        Ok(self.fresh(
+            &self.source,
+            &checked.design,
+            &self.imported,
+            &checked.assets,
+        ))
     }
     /// The resident browser's development publication admits session selection.
     pub fn read_session(

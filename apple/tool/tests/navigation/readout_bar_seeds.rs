@@ -50,6 +50,8 @@ pub(crate) fn run_seeds(
         if (from == "touched.contains(title.subtitle)"
             || from.starts_with("(touched != nil")
             || from.starts_with("projectNativeNavigationItem")
+            || from.starts_with("applyBarProminence")
+            || from.starts_with(", item.customView")
             || from == "guard item.customView == nil else { return }")
             && !stdout.contains("CHROME_NATIVE_SUBTITLE")
         {

@@ -1,9 +1,16 @@
+<!-- Published on exact.expo.dev. Keep contributor notes, LLPs, and checklists in README.md or issues/. -->
+
 # Recipe: files and grants
+
+Pass values to a function in `app.ts`, and choose where an app keeps settings, files and records.
+
+**Targets** Web, iOS, Android, macOS, Linux
 
 A named function in `app.ts` receives exactly the arguments in its Contract
 call. To keep a small value across launches, mark root state with `persist`
-and pass the value to the function. On iOS and Android, set `app.id` in
-`app.json` and keep each encoded value within 256 KiB.
+and pass the value to the function. Set `app.id` in
+`app.json`. Keep each encoded value within 256 KiB on iOS, Android and macOS,
+or 65,536 UTF-16 code units on the web. Linux does not save it.
 
 ```contract
 component Journal:
@@ -25,7 +32,7 @@ export function summarize(draft: string): string {
 
 This example needs no grant. Use a literal `export const grants` in
 `app.ts` for capabilities the host supplies, such as `clock` for
-`Date.now()` on native hosts. Put each grant on its own line.
+`Date.now()`. Put each grant on its own line.
 
 ## Choose where to keep data
 
@@ -39,7 +46,6 @@ This example needs no grant. Use a literal `export const grants` in
   and expose each transaction as one async operation. On iOS and in the
   hostless runner, each named call starts with fresh TypeScript module state.
 
-`Storage` and `Database` in `app.contract.d.ts` describe interfaces. The host
-does not pass a `Storage` object to a named source. Native builds and the
-hostless runner refuse `sqlite.open` in `app.ts`. Export the function
-Contract calls by name. An `answer` dispatcher cannot supply `summarize`.
+The host does not pass a `Storage` object to a named source. Native builds and
+the hostless runner refuse `sqlite.open` in `app.ts`. Export each function that
+Contract calls by its own name, as `summarize` is here.

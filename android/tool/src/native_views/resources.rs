@@ -7,44 +7,16 @@ use std::fs;
 use std::path::Path;
 use std::process::Command;
 
-#[derive(Deserialize)]
-pub(super) struct Archive {
-    namespace: String,
-    digest: String,
-    archive: String,
-}
-
 #[derive(Default)]
-pub(super) struct Resources(BTreeMap<String, Archive>);
+pub(super) struct Resources(pub(super) BTreeMap<String, super::libraries::Pin>);
 
 impl Resources {
-    pub(super) fn add(&mut self, owner: &str, mut archive: Archive) -> Result<()> {
-        archive.archive = format!("{owner} -> {}", archive.archive);
-        if let Some(first) = self.0.get(&archive.namespace) {
-            if first.digest != archive.digest {
-                bail!(
-                    "conflicting Android namespace {} in {} and {}",
-                    archive.namespace,
-                    first.archive,
-                    archive.archive
-                );
-            }
-        } else {
-            self.0.insert(archive.namespace.clone(), archive);
-        }
-        Ok(())
-    }
-
     pub(super) fn link(&self, dir: &Path, release: &[u8]) -> Result<Option<Vec<u8>>> {
         if self.0.is_empty() {
             return Ok(None);
         }
-        let names = self
-            .0
-            .values()
-            .map(|a| a.archive.as_str())
-            .collect::<Vec<_>>()
-            .join(", ");
+        let origins = self.0.values().map(|a| a.via.as_str());
+        let names = origins.collect::<Vec<_>>().join(", ");
         self.build(dir, release)
             .map(Some)
             .map_err(|e| format!("Android resources in {names}: {e}"))
@@ -96,12 +68,7 @@ impl Resources {
         fs::write(&xml, manifest.replace("EXACT_PACKAGE", &package)).map_err(io)?;
         let preview = tmp.join("preview.apk");
         let java = tmp.join("java");
-        let packages = self
-            .0
-            .keys()
-            .map(String::as_str)
-            .collect::<Vec<_>>()
-            .join(":");
+        let packages = self.0.keys().cloned().collect::<Vec<_>>().join(":");
         let mut link = Command::new(aapt2);
         link.args(["link", "-I"])
             .arg(android)
@@ -147,17 +114,7 @@ fn io(e: std::io::Error) -> String {
 }
 
 fn run(cmd: &mut Command) -> Result<()> {
-    let output = cmd
-        .output()
-        .map_err(|e| format!("{:?}: {e}", cmd.get_program()))?;
-    if !output.status.success() {
-        bail!(
-            "{:?}: {}",
-            cmd.get_program(),
-            String::from_utf8_lossy(&output.stderr)
-        );
-    }
-    Ok(())
+    super::output(cmd, &format!("{:?}", cmd.get_program())).map(drop)
 }
 
 fn digest(bytes: &[u8]) -> String {
@@ -228,11 +185,7 @@ impl Receipt {
 
     pub(crate) fn verify(mut self, manifest: Option<&[u8]>, modules: Option<&[u8]>) -> Result<()> {
         let Some(bytes) = manifest else {
-            if self
-                .files
-                .keys()
-                .any(|k| k != "resources.arsc" && !is_app_launcher_icon(k))
-            {
+            if self.files.len() > 1 {
                 return Err("Android library resources require ExactResources.json".into());
             }
             return Ok(());
@@ -245,23 +198,6 @@ impl Receipt {
         }
         Ok(())
     }
-}
-
-fn is_app_launcher_icon(name: &str) -> bool {
-    name.strip_prefix("res/").is_some_and(|rest| {
-        let Some((folder, file)) = rest.split_once('/') else {
-            return false;
-        };
-        folder.starts_with("mipmap-")
-            && matches!(
-                file,
-                "ic_launcher.png"
-                    | "ic_launcher_round.png"
-                    | "ic_launcher_foreground.png"
-                    | "ic_launcher.xml"
-                    | "ic_launcher_round.xml"
-            )
-    })
 }
 
 #[cfg(test)]

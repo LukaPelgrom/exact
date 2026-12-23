@@ -1,0 +1,6 @@
+Job	Status	Billed	Deposit	Due	Past due
+Lettering	Paid	480	120	=IF(B2="Paid",0,C2-D2)	=IF(B2="Late",E2,0)
+Posters	Late	320	80	=IF(B3="Paid",0,C3-D3)	=IF(B3="Late",E3,0)
+Menu	Sent	150	50	=IF(B4="Paid",0,C4-D4)	=IF(B4="Late",E4,0)
+Window	Late	260	100	=IF(B5="Paid",0,C5-D5)	=IF(B5="Late",E5,0)
+Total		=SUM(C2:C5)	=SUM(D2:D5)	=SUM(E2:E5)	=SUM(F2:F5)

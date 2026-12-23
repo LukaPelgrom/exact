@@ -1,22 +1,24 @@
 //! Resolve named paths in the positional values both evaluators print (LLP 1151 D1).
 
 use exact_plan::{Plan, TypeKind};
+use std::borrow::Cow;
 
 const MAX_DEPTH: usize = exact_plan::bytecode::MAX_VALUE_DEPTH as usize;
 
 /// Missing roots, fields and indices, and paths through scalars or `none`, have no value.
-pub(crate) fn value<'a>(plan: &Plan, step: &'a [String], path: &str) -> Option<&'a str> {
+pub(crate) fn value<'a>(plan: &Plan, step: &'a [String], path: &str) -> Option<Cow<'a, str>> {
     resolve(plan, step, path, false)
 }
 
 /// An explicit some(...) assertion needs the terminal wrapper. A path through
-/// an optional parent still follows the value it contains.
+/// an optional parent still follows the value it contains. Only a list's
+/// terminal `length` needs a value absent from the trace (LLP 1172.025.000).
 pub(crate) fn resolve<'a>(
     plan: &Plan,
     step: &'a [String],
     path: &str,
     keep_option: bool,
-) -> Option<&'a str> {
+) -> Option<Cow<'a, str>> {
     let mut parts = path.split('.').peekable();
     let name = parts.next()?;
     let (kind, mut ty) = plan
@@ -41,7 +43,7 @@ pub(crate) fn resolve<'a>(
     let mut depth = 0;
     loop {
         if keep_option && parts.peek().is_none() {
-            return Some(text);
+            return Some(Cow::Borrowed(text));
         }
         while plan.type_(ty).kind == TypeKind::Option {
             depth += 1;
@@ -49,13 +51,13 @@ pub(crate) fn resolve<'a>(
                 return None;
             }
             if text == "none" {
-                return parts.next().is_none().then_some(text);
+                return parts.next().is_none().then_some(Cow::Borrowed(text));
             }
-            text = text.strip_prefix("some(")?.strip_suffix(')')?;
+            text = some_value(text)?;
             ty = plan.type_(ty).elem?;
         }
         let Some(part) = parts.next() else {
-            return Some(text);
+            return Some(Cow::Borrowed(text));
         };
         if part.is_empty() {
             return None;
@@ -75,6 +77,15 @@ pub(crate) fn resolve<'a>(
                     .find(|(_, f)| plan.str(f.name) == part)?;
                 (index, field.ty, '{', '}')
             }
+            TypeKind::List if part == "length" && parts.peek().is_none() => {
+                let mut rest = list(text)?;
+                let mut count = 0usize;
+                while !rest.is_empty() {
+                    take_item(&mut rest)?;
+                    count += 1;
+                }
+                return Some(Cow::Owned(crate::observe::number(count as f64)));
+            }
             TypeKind::List => {
                 let index = part.parse::<usize>().ok()?;
                 if index.to_string() != part {
@@ -89,17 +100,57 @@ pub(crate) fn resolve<'a>(
     }
 }
 
+pub(crate) fn some_value(text: &str) -> Option<&str> {
+    text.strip_prefix("some(")?.strip_suffix(')')
+}
+
+fn list(text: &str) -> Option<&str> {
+    text.strip_prefix('[')?.strip_suffix(']')
+}
+
+fn take_item<'a>(rest: &mut &'a str) -> Option<&'a str> {
+    let (value, tail) = rest.split_at(value_len(rest, 0)?);
+    *rest = match tail {
+        "" => "",
+        "," => return None,
+        _ => tail.strip_prefix(',')?,
+    };
+    Some(value)
+}
+
 fn item(text: &str, index: usize, open: char, close: char) -> Option<&str> {
     let mut rest = text.strip_prefix(open)?.strip_suffix(close)?;
-    for i in 0..=index {
-        let len = value_len(rest, 0)?;
-        if i == index {
-            return (rest.len() == len || rest.as_bytes().get(len) == Some(&b','))
-                .then_some(&rest[..len]);
-        }
-        rest = rest[len..].strip_prefix(',')?;
+    for _ in 0..index {
+        take_item(&mut rest)?;
     }
-    None
+    take_item(&mut rest)
+}
+
+/// Numeric equality applies inside lists and explicit options too. Keep the
+/// printed bits intact for the comparison between the runner and Lean.
+pub(crate) fn matches_literal(got: &str, want: &str) -> bool {
+    use crate::property::number;
+    if let Some(n) = number(want) {
+        return number(got) == Some(n);
+    }
+    if got == want {
+        return true;
+    }
+    if let Some(inner) = some_value(want) {
+        return some_value(got).is_some_and(|v| matches_literal(v, inner));
+    }
+    let (Some(mut got), Some(mut want)) = (list(got), list(want)) else {
+        return false;
+    };
+    while !want.is_empty() {
+        let (Some(a), Some(b)) = (take_item(&mut got), take_item(&mut want)) else {
+            return false;
+        };
+        if !matches_literal(a, b) {
+            return false;
+        }
+    }
+    got.is_empty()
 }
 
 /// Skip one canonical value without allocating a tree or splitting inside strings.

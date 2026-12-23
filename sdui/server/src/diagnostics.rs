@@ -2,8 +2,11 @@
 //! Damerau-Levenshtein spelling repair, compact `<= 1,500 B` schema card, and headless
 //! `< 1 ms` `dry_run_widget()` verifier (`LLP 1219.000` D4, `P13`, `P15`).
 
-use crate::diagram::{layout_diagram, DiagramEdge, DiagramKind, DiagramNode, DiagramSpec};
-use crate::expr_parser::{parse_formula, ParseCtx};
+use crate::diagram::{
+    layout_diagram, DiagramEdge, DiagramKind, DiagramNode, DiagramSpec, MAX_DIAGRAM_EDGES,
+    MAX_DIAGRAM_NODES,
+};
+use crate::expr_parser::{checked_formula, FormulaError, ParseCtx, ParseError};
 use crate::jsonl::JsonlCompiler;
 use exact_engine_wire::DecodeBudget;
 use exact_sdui_wire::{
@@ -342,26 +345,24 @@ pub fn is_within_one_edit(a: &str, b: &str) -> bool {
     true
 }
 
-/// Find the closest 1-edit candidate (case-insensitive fallback, exact-case preferred).
+/// Find the closest candidate: one edit away, then the same name in another case,
+/// then one edit away in another case. The first of equals wins.
 pub fn suggest_closest<'a>(
     needle: &str,
     candidates: impl IntoIterator<Item = &'a str>,
 ) -> Option<String> {
     let lower = needle.to_ascii_lowercase();
-    let mut ci_match: Option<&'a str> = None;
-    for cand in candidates {
-        if cand == needle {
-            return Some(cand.to_owned());
-        }
-        if is_within_one_edit(needle, cand) {
-            return Some(cand.to_owned());
-        }
-        let cand_lower = cand.to_ascii_lowercase();
-        if ci_match.is_none() && (cand_lower == lower || is_within_one_edit(&lower, &cand_lower)) {
-            ci_match = Some(cand);
-        }
-    }
-    ci_match.map(str::to_owned)
+    let distance = |cand: &str| match () {
+        _ if cand == needle => Some(0),
+        _ if is_within_one_edit(needle, cand) => Some(1),
+        _ if cand.eq_ignore_ascii_case(needle) => Some(2),
+        _ if is_within_one_edit(&lower, &cand.to_ascii_lowercase()) => Some(3),
+        _ => None,
+    };
+    let near = candidates
+        .into_iter()
+        .filter_map(|c| Some((distance(c)?, c)));
+    near.min_by_key(|(d, _)| *d).map(|(_, c)| c.to_owned())
 }
 
 pub fn format_did_you_mean(suggestion: Option<String>) -> Option<String> {
@@ -955,17 +956,7 @@ pub(crate) fn json_to_expr(
     } else if let Some(b) = v.as_bool() {
         Ok(FormulaExpr::Lit(ScalarValue::Bool(b)))
     } else if let Some(s) = v.as_str() {
-        parse_formula(s, ctx).map_err(|e| {
-            let fix = suggest_formula_fix(&e.0, ctx);
-            JsonlDiagnostic::new(
-                line_no,
-                op,
-                field,
-                "UNKNOWN_REF",
-                format!("invalid formula in '{field}': {e:?}"),
-                fix,
-            )
-        })
+        checked_formula(s, ctx).map_err(|e| e.diagnostic(line_no, op, field, ctx))
     } else {
         Err(JsonlDiagnostic::new(
             line_no,
@@ -975,6 +966,29 @@ pub(crate) fn json_to_expr(
             format!("field '{field}' must be a number, bool, or formula string"),
             None,
         ))
+    }
+}
+
+impl FormulaError {
+    pub(crate) fn diagnostic(
+        self,
+        line: usize,
+        op: &str,
+        field: impl Into<String>,
+        ctx: &ParseCtx<'_>,
+    ) -> JsonlDiagnostic {
+        let (code, fix) = match &self {
+            Self::Syntax(e) => ("UNKNOWN_REF", suggest_formula_fix(&e.0, ctx)),
+            Self::Depth => (
+                "BUDGET_EXCEEDED",
+                Some("split the formula into earlier calcs".into()),
+            ),
+            Self::Nesting => (
+                "BUDGET_EXCEEDED",
+                Some("reduce nested calls or parentheses".into()),
+            ),
+        };
+        JsonlDiagnostic::new(line, op, field, code, ParseError::from(self).0, fix)
     }
 }
 
@@ -1133,6 +1147,37 @@ pub(crate) fn parse_diagram_attrs(
         })
         .transpose()?
         .unwrap_or_default();
+    // Within the layout's bounds, a missing node list or an edge naming no
+    // node is reported on its field, with the closest node id as the fix.
+    if dnodes.len() <= MAX_DIAGRAM_NODES && dedges.len() <= MAX_DIAGRAM_EDGES {
+        if dnodes.is_empty() {
+            return Err(JsonlDiagnostic::new(
+                line_no,
+                op,
+                "nodes",
+                "MISSING_FIELD",
+                "diagram requires at least one node",
+                None,
+            ));
+        }
+        let ids = || dnodes.iter().map(|n| n.id.as_str());
+        for e in &dedges {
+            for (field, id) in [("edges.from", &e.from), ("edges.to", &e.to)] {
+                if !ids().any(|n| n == id) {
+                    // The layout refuses an empty id, so it is no fix.
+                    let near = suggest_closest(id, ids().filter(|n| !n.is_empty()));
+                    return Err(JsonlDiagnostic::new(
+                        line_no,
+                        op,
+                        field,
+                        "UNKNOWN_REF",
+                        format!("diagram edge {field} '{id}' names no node"),
+                        format_did_you_mean(near),
+                    ));
+                }
+            }
+        }
+    }
     let lowered = layout_diagram(&DiagramSpec {
         kind: dkind,
         nodes: dnodes,

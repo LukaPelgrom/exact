@@ -144,6 +144,42 @@ fn bootstrap(root_text: &str) -> serde_json::Value {
 }
 
 #[test]
+fn mac_builds_record_their_host_features_and_authors_cannot() {
+    use exact_delivery::{DeliveryBootstrap, MAC_HOST, MAC_PLAN};
+    let mut config = bootstrap(&signed_root());
+    config["linked_capabilities"] = serde_json::json!(["host.macos.v1.tooltips"]);
+    let err = record_mac_host(config.to_string().as_bytes(), [], b"plan").unwrap_err();
+    assert!(
+        err.to_string().contains("cannot declare host.macos"),
+        "{err}"
+    );
+
+    config["linked_capabilities"] = serde_json::json!(["scanner"]);
+    let bytes = record_mac_host(
+        config.to_string().as_bytes(),
+        ["field", "tooltips"],
+        b"plan",
+    )
+    .unwrap();
+    let (cfg, _) = DeliveryBootstrap::parse_and_validate(&bytes).unwrap();
+    let plan = format!("{MAC_PLAN}{}", hex(&Sha256::digest(b"plan")));
+    let expected = [
+        "scanner",
+        MAC_HOST,
+        "host.macos.v1.field",
+        "host.macos.v1.tooltips",
+        &plan,
+    ];
+    assert_eq!(cfg.linked_capabilities, expected.map(String::from).into());
+
+    // The bootstrap limit applies to the generated file.
+    let many: Vec<_> = (0..2_000).map(|i| format!("feature_{i:04}")).collect();
+    let names = many.iter().map(String::as_str);
+    let err = record_mac_host(config.to_string().as_bytes(), names, b"plan").unwrap_err();
+    assert!(err.to_string().contains("exceeds"), "{err}");
+}
+
+#[test]
 fn prepare_selects_delivery_only_for_a_valid_signed_bootstrap() {
     let tmp = tempfile::tempdir().unwrap();
     let (mut header, mut sources) = (String::new(), Vec::new());

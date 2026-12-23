@@ -189,6 +189,8 @@ Run `exact check ios` or `exact check macos` first. For the unsigned device buil
 
 For a release app or a client that publishes a stream to Contract, keep the client in an instance property of an [app-owned Swift module](../../@main/modules/AUTHORING.md). Exact creates one instance per session on first use. A second session starts fresh, even in the same process.
 
+On macOS, two windows can [share a Swift store](platforms/macos.md#share-a-swift-store-across-mac-windows). Open one SQLiteData database per login and keep each window’s subscription on its own module.
+
 A standalone [iOS account app](sign-in.md#keep-records-per-account) can run TypeScript and display images. It starts a fresh runtime at each login. Keep private records in the account collection. The Swift counter below uses an app-owned module in an ordinary standalone app.
 
 Try it with a counter. Put these five files in a new app directory.
@@ -319,11 +321,27 @@ The web and ibex give `app.ts` different sets of globals. This table lists what 
 
 The web refuses each "No" when it builds the app, with `web.static-required`. The native build refuses `Math.random()`, `setTimeout`, and `Date` and `crypto` without their grants, with `contract-ts-admission`, and `window`, `document`, `navigator` and `self` as forbidden globals. ibex has no global `fetch` or `Intl`. In an ordinary app a call that uses either fails. If the app declares `dataActor`, the build rejects both global `fetch` and the `exact:http` import.
 
-For HTTP reads, use a Contract source with a `url`. The standard hosts do not install a transport for `import { fetch } from "exact:http"`.
+For HTTP reads, use a Contract source with a `url`. In a standalone iOS or macOS app with neither a collection nor `dataActor`, you can use `import { fetch } from "exact:http"` for a mutation. Android rejects this import at check time.
 
 On a native host that installs a transport, `fetch(url, method?, body?)` returns response text. The URL must match a `net.fetch` grant in `app.ts`. Only a non-durable mutation issued by a Contract action with `send` can make a request. Module initialization and resource reads cannot send requests, even when the resource calls the same function as the mutation.
 
-If you lose a reply, the server outcome is unknown. The engine does not retry the write. Check what the server applied and reconcile your app’s state before retrying. For a two-step upload, make sure you can find or abandon a session the first request may have created, even if its reply never arrives.
+The app worker checks the original URL and every redirect before connecting. Grant each origin, including its scheme and port. For a name such as `localhost`, the worker also checks every resolved address. Each non-public address needs its own matching IP grant or a matching `net.fetch local-network` grant. The latter covers private and link-local addresses and includes loopback only with `development`. Cloud metadata addresses are always denied.
+
+A 301 or 302 redirect changes POST to GET. A 303 changes every method to GET, including HEAD. When the method changes to GET, the worker drops the body. A 307 or 308 keeps the method and body. The grant for the destination must allow the resulting method.
+
+Use HTTPS. URLSession applies system certificate checks and App Transport Security. Only a granted loopback address can use plain HTTP, and only when the platform allows it. For local HTTPS on macOS, grant and use a loopback IP with a matching certificate. The worker refuses `https://localhost` there because the system can bypass the selected address.
+
+The request body must fit in the VM's remaining heap budget. The response has one limit for the status, headers and body together. The worker counts three bytes for the status code and the UTF-8 bytes of every header name and value reported by URLSession, including `Location`. Only the remaining bytes can go to the body. The worker cancels the transfer if it exceeds the available heap or the grant’s response limit. Replacing the mutation or closing the session cancels its pending request.
+
+On iOS and macOS, Exact opens at most one upstream connection per admitted hop. Each allowed redirect starts a new hop. If the connection is lost or times out, Exact never reconnects or resends the request. The app receives the error.
+
+Time spent waiting for `fetch` counts toward the TypeScript call’s default two-second deadline. The deadline does not interrupt URLSession. When control returns to JavaScript, the call can fail with `[js:timeout]` even if the server completed the write.
+
+On HTTP/2, the system may send the request again on the same connection when the server reports `REFUSED_STREAM`. A conforming server has not processed the first copy. Request bytes can therefore cross the wire twice on one connection. After receiving `GOAWAY`, the system cannot open another stream on that connection. A retry would require a new connection, which Exact does not open. See [RFC 9113 §8.7](https://www.rfc-editor.org/rfc/rfc9113.html#section-8.7) and [§6.8](https://www.rfc-editor.org/rfc/rfc9113.html#section-6.8).
+
+Exact does not guarantee exactly-once execution. After a lost reply, the app cannot know whether the server acted.
+
+Check what the server applied and reconcile your app’s state before retrying. For a two-step upload, make sure you can find or abandon a session the first request may have created, even if its reply never arrives.
 
 The native build admits one use of a forbidden global: a single property read directly behind a `typeof` test that the same name exists, joined by `&&` or `?`. Examples are `typeof navigator !== "undefined" ? navigator.userAgent : ""` and `typeof window === "object" && window.name`. The read can itself be under `typeof`, as in `typeof navigator !== "undefined" && typeof navigator.userAgent === "string"`. ibex defines none of these globals, so the read never runs and the expression gives its other value. Every other use is checked as before, including a call, a longer chain such as `navigator.userAgent.length`, a write, the reversed test `typeof navigator === "undefined" ? "" : navigator.userAgent`, and a read inside an `if` block. So is `typeof navigator.userAgent` with no test before it: unlike `typeof navigator`, it reads `navigator`, and the native build refuses it in app code.
 

@@ -104,3 +104,124 @@ fn burst_trim_releases_row_capacity_and_keeps_subscriptions() {
     s.action(ActionsId(1), &[]).unwrap();
     assert_eq!(s.reader().get(slot).unwrap().text, "yes");
 }
+
+#[test]
+fn mounting_keyed_rows_leaves_unrelated_action_pages_cold() {
+    let mut p = contract::compile(
+        r#"component App:
+  state items = ["a", "b"]
+  action swap:
+    items = ["b", "a"]
+  view:
+    column:
+      for item in items key=item:
+        text item
+"#,
+    )
+    .unwrap();
+    let body = p.code(p.actions[0].body).to_vec();
+    p.code.to_mut().resize(64 * 1024, 0);
+    p.actions[0].body.offset = p.code_len() as u32;
+    p.code.to_mut().extend(body);
+    p.code.to_mut().resize(80 * 1024, 0);
+    let mut admitted = Admitted::<true, { u32::MAX }>::new(&p, crate::tests::DYNAMIC).unwrap();
+    // Reopen the same bytes with a cold page cache to isolate mount from admission.
+    let cold = Plan::decode_admitted::<{ exact_plan::table_id::ALL_MASK }>(&p.encode()).unwrap();
+    assert!(cold.is_code_paged());
+    admitted.plan = crate::PlanRef::new(cold);
+    let session = admitted.boot(1, Default::default(), "/", 0.).unwrap();
+    assert_eq!(installed_rows(&session).0.kept.len(), 2);
+    assert_eq!(admitted.plan().code_cache_pages(), 1);
+}
+
+#[test]
+fn placing_rows_reuses_the_reserved_slots() {
+    let plan = contract::compile(
+        r#"component App:
+  state ids = [1,2,3]
+  view:
+    column:
+      for i in ids key=i:
+        text i.toString()
+"#,
+    )
+    .unwrap();
+    let mut s = crate::boot(&plan, 1, Default::default()).unwrap();
+    let region = s.state.as_mut().unwrap().region.as_mut().unwrap();
+    let rows = rows_mut(region.rows.as_mut().unwrap().1.as_mut());
+    let parent = region.position.parent;
+    let ids: Vec<_> = rows.kept.iter().map(|k| k.slots[0]).collect();
+    assert_eq!(ids.len(), 3);
+    s.core
+        .turn(|turn| {
+            let count = crate::state::work_tests::allocations(|| rows.placed(turn, parent));
+            assert_eq!(count, 0);
+            assert!(rows.kept.iter().zip(&ids).all(|(k, id)| k.slots == [*id]));
+            Ok(())
+        })
+        .unwrap();
+}
+
+#[cfg(exact_positions)]
+#[test]
+fn replacing_moving_rows_retires_their_positions() {
+    use exact_scene::{flag, Item, Node, Producer, Tables};
+    let source = r#"component App:
+  state t = 0
+  state count = 3
+  action move:
+    t = t + 1
+  action shrink:
+    count = 1
+    t = 7
+  view:
+    column:
+      for i in range(count) key=i:
+        box width=8 height=8 background-color="red" translate=`${t * (i + 1)}px`
+"#;
+    let plan = contract::compile(source).unwrap();
+    for design in [true, false] {
+        let mut s = crate::boot(&plan, 1, Default::default()).unwrap();
+        let rows = installed_rows(&s).0;
+        let slot = rows.kept[0].slots[0];
+        let mut tables = Tables::default();
+        for row in &rows.kept {
+            let node = row.slots[0].slot + 1;
+            tables.roots.push(node);
+            tables.items.push(Item {
+                node: Node {
+                    node,
+                    flags: flag::FOCUSABLE,
+                    ..Node::default()
+                },
+                children: vec![],
+            });
+        }
+        let mut producer = Producer::new(1, 1).unwrap();
+        producer.walked(tables).unwrap();
+        s.mount_positions(producer.snapshot()).unwrap();
+        s.action(ActionsId(0), &[]).unwrap();
+        assert_eq!(s.core.position(slot), Some([1., 0.]));
+        if design {
+            let edited =
+                contract::compile(&source.replace("${t * (i + 1)}px", "${t + 5}px")).unwrap();
+            let roots = &[SlotId::initial(0)];
+            assert!(s
+                .replace_design_plan(crate::PlanRef::new(edited), crate::DYNAMIC, roots)
+                .is_err());
+            assert_eq!(s.core.position(slot), Some([1., 0.]));
+            s.replace_design_plan(crate::PlanRef::new(plan.clone()), crate::DYNAMIC, roots)
+                .unwrap();
+        } else {
+            s.state.as_mut().unwrap().force_whole = true;
+            s.action(ActionsId(1), &[]).unwrap();
+            assert_eq!(installed_rows(&s).0.kept.len(), 1);
+        }
+        assert_eq!(s.core.position(slot), None, "design={design}");
+        assert!(installed_rows(&s).0.column.is_none());
+        let row = s.reader().get(slot).unwrap();
+        let declaration = s.node_site(slot).unwrap().0;
+        let paint = s.style_reader().paint(declaration, &row, [0.; 2]).unwrap();
+        assert_eq!(paint.translate, Some([if design { 1. } else { 7. }, 0.]));
+    }
+}

@@ -47,16 +47,11 @@ extension SessionView {
       let owner =
         (current as? SceneBoxView)?.nodeId
         ?? macScrollDocumentContainer(current).flatMap(macScrollDocumentNode)
-      if let id = owner, views[id] === current,
-        scene.row(id, .droptarget) as ExactSceneDropTarget? != nil
-      {
-        let local = current.convert(point, from: nil)
-        let bounds = current.bounds
-        let offset = NSPoint(
-          x: local.x - bounds.minX,
-          y: current.isFlipped ? local.y - bounds.minY : bounds.maxY - local.y)
-        path.include(
-          id, scene, item, client: client, offset: offset, inside: bounds.contains(local))
+      if let id = owner, views[id] === current {
+        path.include(id, scene, item, client: client) {
+          DropPath.offset(
+            current.convert(point, from: nil), in: current.bounds, flipped: current.isFlipped)
+        }
       }
       hit = current.superview
     }

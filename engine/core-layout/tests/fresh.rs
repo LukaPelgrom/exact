@@ -173,6 +173,46 @@ fn a_promoted_child_publishes_its_rectangle_in_its_own_viewport() {
     );
 }
 
+/// The positioned box holds its size and is laid out before the box around it goes, so the
+/// change inside it is reported first.
+#[test]
+fn a_box_changed_in_the_turn_that_hides_it_is_gone() {
+    use exact_core::layout_seam::{Constraints, LayoutKind::Container};
+    use exact_core::style_ir::{Display, StylePropId as P, StyleValue as V};
+    let (mut s, _) = generated::session(Seed::None, 0);
+    let display = |display| generated::site(&[(P::DISPLAY, V::Display(display))]);
+    let sized =
+        |width| generated::site(&[(P::WIDTH, V::Length(width)), (P::HEIGHT, V::Length(640))]);
+    let (around, inside) = s
+        .turn(|t| {
+            let bounds = Constraints::new(20480, 20480);
+            let positioned = [
+                (P::POSITION, V::Keyword(2)),
+                (P::WIDTH, V::Length(12800)),
+                (P::HEIGHT, V::Length(1280)),
+            ];
+            let mut node = |parent, style| t.layout_node("", parent, Container, bounds, style);
+            let root = node(None, Default::default())?;
+            let around = node(Some(root), display(Display::Grid))?;
+            let holder = node(Some(around), generated::site(&positioned))?;
+            Ok((around, node(Some(holder), sized(6400))?))
+        })
+        .unwrap();
+    assert_eq!(s.layout_output(inside).unwrap().rect.width, 6400);
+    s.turn(|t| {
+        t.set_layout_style(inside, sized(9600))?;
+        t.set_layout_style(around, display(Display::None))
+    })
+    .unwrap();
+    assert_eq!(s.layout_output(inside).unwrap().rect, Default::default());
+    s.turn(|t| {
+        t.set_layout_style(inside, sized(3200))?;
+        t.set_layout_style(around, display(Display::Grid))
+    })
+    .unwrap();
+    assert_eq!(s.layout_output(inside).unwrap().rect.width, 3200);
+}
+
 #[test]
 fn a_dialog_tracks_only_its_own_root() {
     use exact_core::{

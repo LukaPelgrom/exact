@@ -2,15 +2,28 @@ use super::{css_whitespace, flex, grid, inline, parity, Build, Child, Document, 
 use exact_layout::*;
 use std::collections::BTreeMap;
 
-pub(super) fn validate_positioned(doc: &Document<'_>, styles: &[Resolved]) -> Result<(), String> {
-    // Overflow alignment can move a positioned table past its insets.
-    // Its border-box sizes are independent of that final translation.
-    if styles
-        .iter()
-        .any(|s| s.display == Display::Table && s.positioned)
-        && (!doc.actions.is_empty()
-            || !crate::compare::only_local_geometry(doc, |_| true, |_| false))
-    {
+pub(super) fn validate_positioned(
+    doc: &Document<'_>,
+    styles: &[Resolved],
+    computed: &[parity::Computed],
+) -> Result<(), String> {
+    let positioned_table = computed.iter().any(|node| {
+        node.style.display == Display::Table
+            && matches!(node.style.position, Position::Absolute | Position::Fixed)
+    });
+    if !positioned_table {
+        return Ok(());
+    }
+    // Automatic margins take precedence over overflow alignment. When the
+    // insets extend the available space, Chrome can divide a smaller span.
+    let stable = !doc.quirks && doc.stable_when_logging();
+    let local_offset = |i: usize| {
+        let item = &computed[i].style;
+        stable
+            && super::flow::local_absolute(doc, computed, i)
+            && (item.display != Display::Table || item.margin == [LengthValue::Auto; 4])
+    };
+    if !crate::compare::only_border_boxes(doc, local_offset) {
         return Err("positioned table".into());
     }
     Ok(())
@@ -22,6 +35,7 @@ pub(super) struct TableStyle {
     pub(super) baseline: bool,
     pub(super) minimum: bool,
     bottom_caption: bool,
+    allows_stretched_parts: bool,
 }
 
 impl TableStyle {
@@ -66,7 +80,7 @@ pub(super) fn resolve(
         },
         _ => false,
     };
-    if name == "td" && rules.keys().any(|key| !cell_property(key)) {
+    if name == "td" && !rules.iter().all(|(key, value)| cell_property(key, value)) {
         return Err("table cell".into());
     }
     let minimum =
@@ -104,11 +118,31 @@ pub(super) fn resolve(
         baseline,
         minimum,
         bottom_caption,
+        allows_stretched_parts: rules.keys().all(|key| stretch_property(name, key)),
     })
 }
 
-fn cell_property(key: &str) -> bool {
-    key.starts_with("padding-")
+pub(super) fn emit_defaults(
+    name: &str,
+    rules: &BTreeMap<String, String>,
+    mut emit: impl FnMut(&str, &str),
+) {
+    if name == "td" {
+        for side in ["top", "right", "bottom", "left"] {
+            let key = format!("padding-{side}");
+            if !rules.contains_key(&key) {
+                emit(&key, "1px");
+            }
+        }
+    } else if name == "caption" && rules.get("height").is_some_and(|v| v == "stretch") {
+        // The browser's default caption alignment also centers a fixed-width block.
+        emit("justify-items", "center");
+    }
+}
+
+fn cell_property(key: &str, value: &str) -> bool {
+    (key == "height" && value == "stretch")
+        || key.starts_with("padding-")
         || key.starts_with("border-")
         || key.starts_with("font-")
         || matches!(
@@ -123,6 +157,15 @@ fn cell_property(key: &str) -> bool {
                 | "background"
                 | "background-color"
         )
+}
+
+fn stretch_property(name: &str, key: &str) -> bool {
+    match key {
+        "color" | "background" | "background-color" | "height" => true,
+        "width" => name == "div",
+        "margin-bottom" | "border-spacing" => name == "table",
+        _ => name == "td" && (key.starts_with("border-") || key.starts_with("padding-")),
+    }
 }
 
 // The line strut around fixed inline blocks affects row height. Only
@@ -160,7 +203,84 @@ enum CellLines {
     Atomic,
 }
 
+#[derive(Clone, Default)]
+struct TableColumn {
+    next_row: i32,
+    minimum: LayoutUnit,
+}
+
 impl Build<'_, '_, '_> {
+    pub(super) fn validate_stretched_parts(&self) -> Result<(), String> {
+        let nodes = &self.doc.elements;
+        let part = |i: usize| matches!(nodes[i].name.as_str(), "tbody" | "tr" | "td" | "caption");
+        if !self.computed.iter().enumerate().any(|(i, computed)| {
+            part(i)
+                && (computed.style.size.into_iter().any(LengthValue::is_stretch)
+                    || nodes[i].attrs.contains_key("rowspan"))
+        }) {
+            return Ok(());
+        }
+        let sizes = |i| part(i) || nodes[i].name == "table";
+        if self.doc.quirks
+            || !self.doc.single_static_check()
+            || !self.doc.stable_when_logging()
+            || !crate::compare::only_local_geometry(self.doc, sizes, |_| false)
+        {
+            return Err("table part geometry".into());
+        }
+        for (i, node) in nodes.iter().enumerate() {
+            let name = node.name.as_str();
+            if super::metadata(name) {
+                continue;
+            }
+            let s = &self.computed[i].style;
+            let simple = match name {
+                "html" | "body" => self.styles[i].unstyled,
+                "div" => s
+                    .size
+                    .into_iter()
+                    .all(|v| v == LengthValue::Auto || v.is_nonneg_finite_px()),
+                "table" => {
+                    s.size[0] == LengthValue::Auto
+                        && (s.size[1] == LengthValue::Auto
+                            || (s.size[1].is_stretch()
+                                && super::flow::only_child(self.doc, i)
+                                    .is_some_and(|child| nodes[child].name == "tbody")))
+                }
+                "tr" | "tbody" => self.styles[i].unstyled || s.size[1].is_stretch(),
+                "td" => self.fixed_table_content(i).is_some(),
+                "caption" => s.size[1].is_stretch() && self.fixed_table_content(i).is_some(),
+                _ => false,
+            };
+            if !simple
+                || !self.styles[i].table.allows_stretched_parts
+                || s.writing != Writing::default()
+                || self.before_boxes[i].is_some()
+                || s.border != LayoutSides::default()
+                || s.padding.iter().any(|v| !v.is_zero_px())
+            {
+                return Err("stretched table parts".into());
+            }
+        }
+        Ok(())
+    }
+
+    fn fixed_table_content(&self, part: usize) -> Option<[LayoutUnit; 2]> {
+        let block = super::flow::only_child(self.doc, part)?;
+        let node = &self.doc.elements[block];
+        let [LengthValue::Px(w), LengthValue::Px(h)] = self.computed[block].style.size else {
+            return None;
+        };
+        (node.name == "div"
+            && node
+                .children
+                .iter()
+                .all(|c| matches!(c, Child::Text(t) if css_whitespace(t)))
+            && w >= 0.
+            && h >= 0.)
+            .then(|| [parity::unit(w), parity::unit(h)])
+    }
+
     pub(super) fn table(&mut self, index: usize, key: NodeKey) -> Result<(), String> {
         let mut style = self.computed[index].style.clone();
         let element = &self.doc.elements[index];
@@ -231,6 +351,10 @@ impl Build<'_, '_, '_> {
         if columns > 0 {
             style.grid.columns = vec![GridTrackSize::Auto; columns];
             style.gap = self.styles[index].table.spacing.map(LengthValue::Px);
+        } else if self.styles[index].positioned && self.styles[index].table.spacing[0] != 0. {
+            // With no column, Chrome still includes both outer spacings
+            // in the positioned table's intrinsic width.
+            return Err("positioned table".into());
         } else if style.aspect_ratio.is_some()
             && style.size[0] == LengthValue::Auto
             && self.styles[index].table.spacing != [0.; 2]
@@ -322,34 +446,47 @@ impl Build<'_, '_, '_> {
     }
 
     fn row_box(&mut self, table: NodeKey, id: usize, row: i32, span: usize) -> Result<(), String> {
-        if (!self.styles[id].unstyled && !self.styles[id].table.baseline) || span == 0 {
+        let mut style = self.computed[id].style.clone();
+        if (!self.styles[id].unstyled
+            && !self.styles[id].table.baseline
+            && !style.size[1].is_stretch())
+            || span == 0
+        {
             return Err("table row".into());
         }
-        let mut style = self.computed[id].style.clone();
         style.grid_item.placement = full_row(row, span);
         self.nodes[id] = self.tree.insert(Some(table), style);
         Ok(())
     }
 
-    fn caption(&mut self, table: NodeKey, id: usize, line: i32) -> Result<(), String> {
+    fn caption(&mut self, table: NodeKey, id: usize, line: i32) -> Result<LayoutUnit, String> {
         let mut style = self.computed[id].style.clone();
-        if style.size[0] != LengthValue::Auto
-            || !style.size[1].is_nonneg_finite_px()
-            || !style
-                .margin
-                .into_iter()
-                .all(LengthValue::is_nonneg_finite_px)
-            || self.doc.elements[id]
-                .children
-                .iter()
-                .any(|c| matches!(c, Child::Element(_)))
-        {
-            return Err("table caption".into());
-        }
-        self.node(id, Some(table), true)?;
+        let stretched = style.size[1].is_stretch();
+        let minimum = if stretched {
+            if self.styles[id].table.spacing != [0.; 2] {
+                return Err("table caption".into());
+            }
+            self.fixed_table_content(id).ok_or("table caption")?[0]
+        } else {
+            if style.size[0] != LengthValue::Auto
+                || !style.size[1].is_nonneg_finite_px()
+                || !style
+                    .margin
+                    .into_iter()
+                    .all(LengthValue::is_nonneg_finite_px)
+                || self.doc.elements[id]
+                    .children
+                    .iter()
+                    .any(|c| matches!(c, Child::Element(_)))
+            {
+                return Err("table caption".into());
+            }
+            LayoutUnit::ZERO
+        };
+        self.node(id, Some(table), !stretched)?;
         style.grid_item.placement = full_row(line, 1);
         self.tree.set_style(self.nodes[id], style);
-        Ok(())
+        Ok(minimum)
     }
 
     fn cell_style(&self, cell: usize, lines: CellLines) -> Result<BoxStyle, String> {
@@ -393,6 +530,83 @@ impl Build<'_, '_, '_> {
         Ok(style)
     }
 
+    fn row_span(&self, cell: usize, remaining: usize) -> Result<usize, String> {
+        let Some(value) = self.doc.elements[cell].attrs.get("rowspan") else {
+            return Ok(1);
+        };
+        let n = value.parse::<u16>().map_err(|_| "attribute td.rowspan")?;
+        if n == u16::MAX || !value.bytes().all(|b| b.is_ascii_digit()) {
+            return Err("attribute td.rowspan".into());
+        }
+        // HTML §4.9.12.1 ends even a downward-growing cell at its row group.
+        Ok(if n == 0 {
+            remaining
+        } else {
+            remaining.min(usize::from(n))
+        })
+    }
+
+    fn group_cells(
+        &mut self,
+        table: NodeKey,
+        lines: CellLines,
+        first: i32,
+        rows: &[usize],
+        spacing: LayoutUnit,
+        columns: &mut Vec<TableColumn>,
+    ) -> Result<(), String> {
+        let mut required = vec![LayoutSum::ZERO; rows.len()];
+        let mut top = LayoutSum::ZERO;
+        for (r, &row) in rows.iter().enumerate() {
+            let cells = self.parts(row, &["td"])?;
+            if cells.is_empty() {
+                return Err("table columns".into());
+            }
+            if columns.is_empty() {
+                columns.resize(cells.len(), TableColumn::default());
+            }
+            let line = first + r as i32;
+            self.row_box(table, row, line, 1)?;
+            let mut bottom = top;
+            let mut free = columns
+                .iter_mut()
+                .enumerate()
+                .filter(|(_, col)| col.next_row <= line);
+            for cell in cells {
+                let (column, slot) = free.next().ok_or("table columns")?;
+                let span = self.row_span(cell, rows.len() - r)?;
+                slot.next_row = line + span as i32;
+                // Grid and table layout distribute a spanning cell's excess
+                // differently. Single-row cells must establish enough height.
+                if let Some([w, h]) = self.fixed_table_content(cell) {
+                    slot.minimum = slot.minimum.max(w);
+                    let end = top.add_unit(h);
+                    if span == 1 {
+                        bottom = bottom.max(end);
+                    } else {
+                        let need = &mut required[r + span - 1];
+                        *need = (*need).max(end);
+                    }
+                }
+                let mut style = self.cell_style(cell, lines)?;
+                self.node(cell, Some(table), false)?;
+                style.grid_item.placement = [
+                    [GridLine::Line(column as i32 + 1), GridLine::Span(1)],
+                    [GridLine::Line(line), GridLine::Span(span as u32)],
+                ];
+                self.tree.set_style(self.nodes[cell], style);
+            }
+            if free.next().is_some() {
+                return Err("table columns".into());
+            }
+            if bottom < required[r] {
+                return Err("table span height".into());
+            }
+            top = bottom.add_unit(spacing);
+        }
+        Ok(())
+    }
+
     fn native_rows(
         &mut self,
         index: usize,
@@ -403,18 +617,38 @@ impl Build<'_, '_, '_> {
         // nodes remain available to selectors and the geometry checker.
         let mut groups = Vec::new();
         let mut bottom = Vec::new();
-        let mut columns = 0;
+        let mut caption_minimum = LayoutUnit::ZERO;
+        let spacing = parity::unit(self.styles[index].table.spacing[1]);
+        let mut columns = Vec::new();
         let mut line = 1;
         for part in self.parts(index, &["caption", "tbody"])? {
             if self.doc.elements[part].name == "tbody" {
                 groups.push(part);
-            } else if lines != CellLines::Atomic {
+            } else if lines != CellLines::Atomic && !self.computed[part].style.size[1].is_stretch()
+            {
                 return Err("table caption".into());
             } else if self.styles[part].table.bottom_caption {
                 bottom.push(part);
             } else {
-                self.caption(table, part, line)?;
+                caption_minimum = caption_minimum.max(self.caption(table, part, line)?);
                 line += 1;
+            }
+        }
+        // The grid shares extra height among rows. A table divides it
+        // among groups first, even if no row or cell requests stretch.
+        if groups.len() > 1 {
+            let style = &self.computed[index].style;
+            let item = self.doc.elements[index].parent.is_some_and(|p| {
+                let display = self.styles[p].display;
+                flex(display) || grid(display)
+            });
+            if item
+                || style.aspect_ratio.is_some()
+                || [style.size[1], style.min_size[1]]
+                    .into_iter()
+                    .any(|v| v != LengthValue::Auto && !v.is_zero_px())
+            {
+                return Err("table group height".into());
             }
         }
         for group in groups {
@@ -423,33 +657,23 @@ impl Build<'_, '_, '_> {
                 return Err("table track limit".into());
             }
             self.row_box(table, group, line, rows.len())?;
-            for row in rows {
-                let cells = self.parts(row, &["td"])?;
-                if cells.is_empty() || (columns != 0 && cells.len() != columns) {
-                    return Err("table columns".into());
-                }
-                columns = cells.len();
-                self.row_box(table, row, line, 1)?;
-                for (column, cell) in cells.into_iter().enumerate() {
-                    let mut style = self.cell_style(cell, lines)?;
-                    self.node(cell, Some(table), false)?;
-                    style.grid_item.placement = [
-                        [GridLine::Line(column as i32 + 1), GridLine::Span(1)],
-                        [GridLine::Line(line), GridLine::Span(1)],
-                    ];
-                    self.tree.set_style(self.nodes[cell], style);
-                }
-                line += 1;
-            }
+            self.group_cells(table, lines, line, &rows, spacing, &mut columns)?;
+            line += rows.len() as i32;
         }
-        if columns == 0 && (line > 1 || !bottom.is_empty()) {
+        if columns.is_empty() && (line > 1 || !bottom.is_empty()) {
             return Err("table caption".into());
         }
         for id in bottom {
             self.caption(table, id, line)?;
             line += 1;
         }
-        Ok(columns)
+        let minimum = columns
+            .iter()
+            .fold(LayoutUnit::ZERO, |sum, col| sum + col.minimum);
+        if caption_minimum > minimum {
+            return Err("table caption".into());
+        }
+        Ok(columns.len())
     }
 }
 

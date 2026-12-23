@@ -22,14 +22,14 @@ impl Inputs {
     pub fn own_eq(self, _: Self) -> bool {
         true
     }
+}
 
-    pub fn child_reads_item(_: &Reader<'_>, _: &TextNode, _: Site) -> bool {
-        false
-    }
+pub(super) fn child_reads_item(_: &Reader<'_>, _: &TextNode, _: Site) -> bool {
+    false
+}
 
-    pub fn read(_: &Reader<'_>, _: &TextNode, _: Site, _: bool) -> Self {
-        Self
-    }
+pub(super) fn read(_: &Reader<'_>, _: &TextNode, _: Site, _: bool) -> Inputs {
+    Inputs
 }
 
 impl Stacking {
@@ -39,7 +39,9 @@ impl Stacking {
 
     pub fn visit(&mut self, _: Inputs) {}
 
-    pub fn publish(self, _: &mut Tables, _: &Reader<'_>) {}
+    pub fn publish(self, _: &mut Tables) -> u64 {
+        0
+    }
 }
 
 pub(super) type Written = ();

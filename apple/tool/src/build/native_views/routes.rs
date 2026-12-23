@@ -16,9 +16,8 @@ impl Packages {
         mac: bool,
         registration: Option<&mut String>,
     ) -> Option<String> {
-        if self.resident && !mac {
-            return Some([TABLE, ENCODE, IOS_HEAD, RESIDENT_GUARD, IOS_BODY].concat());
-        }
+        return_if!(self.resident && !mac =>
+            Some([TABLE, ENCODE, IOS_HEAD, RESIDENT_GUARD, IOS_BODY].concat()));
         if !self.installed_abi && self.routes.is_empty() && (mac || self.callbacks.is_empty()) {
             return None;
         }

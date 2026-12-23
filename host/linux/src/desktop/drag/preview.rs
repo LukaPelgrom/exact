@@ -147,8 +147,7 @@ fn compose(
     snapshot.push_clip(&clip);
     snapshot.push_rounded_clip(&mask);
     if let Some(rgba) = color {
-        let [r, g, b, a] = rgba.to_be_bytes().map(|c| f32::from(c) / 255.);
-        snapshot.append_color(&gdk::RGBA::new(r, g, b, a), mask.bounds());
+        snapshot.append_color(&raster::rgba(rgba), mask.bounds());
     }
     snapshot.push_clip(&crop);
     snapshot.translate(&Point::new(bounds.x(), bounds.y()));

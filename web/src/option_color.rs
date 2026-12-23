@@ -10,9 +10,7 @@ pub(crate) type Literals = Option<Rc<BTreeSet<StrId>>>;
 // A root background needs one proven payload. A swatch can select
 // among checked declarations at runtime.
 pub(crate) fn payload<'a>(plan: &'a Plan, id: u32) -> Option<&'a str> {
-    if plan.type_(plan.slots.get(id as usize)?.ty).kind != TypeKind::Option {
-        return None;
-    }
+    (plan.type_(plan.slots.get(id as usize)?.ty).kind == TypeKind::Option).then_some(())?;
     let names = literals(plan, id).filter(|names| names.len() == 1)?;
     names.first().map(|&name| plan.str(name))
 }
@@ -40,14 +38,12 @@ fn collect(plan: &Plan, id: u32) -> Option<BTreeSet<StrId>> {
     let ty = plan.type_(slot.ty);
     let optional = ty.kind == TypeKind::Option;
     let payload = if optional { plan.type_(ty.elem?) } else { ty };
-    if payload.kind != TypeKind::String
-        || slot.owner.is_some()
-        || slot.late
-        || slot.persist
-        || plan.mutations.iter().any(|row| row.slot.0 == id)
-    {
-        return None;
-    }
+    (payload.kind == TypeKind::String
+        && slot.owner.is_none()
+        && !slot.late
+        && !slot.persist
+        && !plan.mutations.iter().any(|row| row.slot.0 == id))
+    .then_some(())?;
     let mut names = BTreeSet::new();
     let init = crate::plan::decode(plan, slot.init).ok()?;
     prove(&init, |op| op.op == Opcode::Return, optional, &mut names)?;
@@ -88,9 +84,7 @@ fn prove(
             let target = ops
                 .binary_search_by_key(&(op.args[0] as usize), |op| op.pc)
                 .ok()?;
-            if target <= index {
-                return None;
-            }
+            (target > index).then_some(())?;
             before[target].push(index);
         }
         if !matches!(op.op, O::Jump | O::Return) && index + 1 < ops.len() {
@@ -104,9 +98,7 @@ fn prove(
         if !seen.insert((next, need_payload)) {
             continue;
         }
-        if before[next].is_empty() {
-            return None;
-        }
+        (!before[next].is_empty()).then_some(())?;
         for &index in &before[next] {
             let op = ops[index];
             match (op.op, need_payload) {

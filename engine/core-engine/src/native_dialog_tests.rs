@@ -1,8 +1,11 @@
 use super::*;
+use crate::failure_tests::{Host, Op};
+use exact_scene::Invocation;
 
 #[test]
 fn dialog_rows_follow_published_positions() {
     let numbers = NodeNumbers::default();
+    let core = exact_core::CoreSession::new(1);
     let mut rows = PublishedRows::default();
     let mut tables = exact_scene::Tables::default();
     let mut dialogs = Dialogs::default();
@@ -37,13 +40,7 @@ fn dialog_rows_follow_published_positions() {
     insert(&mut tables.sides, exact_scene::Text::new(3), "Inner".into());
     insert(&mut tables.sides, exact_scene::Text::new(2), "Outer".into());
     dialogs
-        .publish(
-            &mut tables,
-            None,
-            &numbers,
-            &rows,
-            &ReaderProjection::default(),
-        )
+        .publish(&mut tables, None, &numbers, &rows, &core.reader(), &core)
         .unwrap();
     assert_eq!(tables.sides.dialogs[&7].1, "Outer");
     assert_eq!(tables.sides.dialogs[&4].1, "Inner");
@@ -53,22 +50,299 @@ fn dialog_rows_follow_published_positions() {
     let title = numbers.id(2).unwrap();
     rows.place(title, 2);
     assert!(dialogs
-        .publish(
-            &mut tables,
-            None,
-            &numbers,
-            &rows,
-            &ReaderProjection::default()
-        )
+        .publish(&mut tables, None, &numbers, &rows, &core.reader(), &core)
         .is_err());
     rows.remove(title);
     assert!(dialogs
-        .publish(
-            &mut tables,
-            None,
-            &numbers,
-            &rows,
-            &ReaderProjection::default()
-        )
+        .publish(&mut tables, None, &numbers, &rows, &core.reader(), &core)
         .is_err());
+}
+
+fn presented(source: &str) -> Host {
+    let mut host = Host::new(&contract::compile(source).unwrap());
+    host.engine.select_dialog_commands().unwrap();
+    let opened = host.apply(&Op::Open("/"));
+    let taken = host.apply(&Op::Present);
+    assert!(taken.starts_with("taken"), "{opened}, {taken}");
+    host
+}
+
+#[test]
+fn a_target_without_a_command_leaves_the_press_handler_alone() {
+    let mut host = presented(
+        r#"component App
+  state done = false
+  action mark
+    done = true
+  view
+    column
+      button "Mark" commandfor="m" testId="mark" press=mark
+      column id="m" popover="auto"
+        text "Item"
+      if done
+        text "Done" testId="done"
+"#,
+    );
+    let mark = host.node("mark");
+    assert!(host.scene.row::<Invocation>(mark).is_none());
+    host.apply(&Op::Press("mark"));
+    host.apply(&Op::Present);
+    host.node("done");
+}
+
+#[test]
+fn invocations_follow_a_conditionally_mounted_dialog() {
+    let mut host = presented(
+        r#"component App
+  state mounted = false
+  action flip
+    mounted = !mounted
+  view
+    column
+      button "Mount" press=flip testId="flip"
+      button "Open" commandfor="m" command="show-modal" testId="show"
+      button "Close" commandfor="m" command="close" testId="close"
+      button "Request" commandfor="m" command="request-close" testId="request"
+      if mounted
+        dialog id="m" testId="sheet"
+          text "Item"
+"#,
+    );
+    for mounted in [false, true, false] {
+        let target = mounted.then(|| host.node("sheet"));
+        if !mounted {
+            assert!(host.apply(&Op::Press("show")).contains("Accepted"));
+        }
+        for (name, cmd) in [
+            ("show", "show-modal"),
+            ("close", "close"),
+            ("request", "request-close"),
+        ] {
+            let node = host.node(name);
+            assert_eq!(
+                host.scene
+                    .row::<Invocation>(node)
+                    .map(|(i, _)| (i.target, i.command)),
+                target.map(|id| (id, exact_scene::native_command(cmd).unwrap()))
+            );
+        }
+        host.apply(&Op::Press("flip"));
+        assert!(host.apply(&Op::Present).starts_with("taken"));
+    }
+}
+
+#[test]
+fn popover_commands_publish_the_same_invocations_as_target_actions() {
+    let mut host = presented(
+        r#"component App
+  view
+    column
+      button "Open" commandfor="m" command="show-popover" testId="show"
+      button "Toggle" commandfor="m" command="toggle-popover" testId="toggle"
+      column id="m" popover="auto" testId="panel"
+        button "Done" commandfor="m" command="hide-popover" testId="hide"
+"#,
+    );
+    let panel = host.node("panel");
+    for action in ["show", "toggle", "hide"] {
+        let button = host.node(action);
+        let inv = host.scene.row::<Invocation>(button).unwrap().0;
+        assert_eq!(inv.target, panel);
+        assert_eq!(
+            inv.command,
+            exact_scene::native_command(&format!("{action}-popover")).unwrap()
+        );
+    }
+}
+
+#[test]
+fn repeated_targets_belong_to_the_invoking_row() {
+    let mut host = presented(
+        r#"component App
+  view
+    column
+      for id in ["A", "B"] key=id
+        column
+          button "Open" popovertarget="m" testId=id
+          button "Details" commandfor="sheet" command="show-modal" testId=`show-${id}`
+          if id == "B"
+            dialog id="sheet" testId="sheet-B"
+              text "B"
+          column id="m" popover="auto" testId=`menu-${id}`
+            button "Done" commandfor="m" command="hide-popover" testId=`done-${id}`
+"#,
+    );
+    let a = host.node("show-A");
+    let b = host.node("show-B");
+    let sheet = host.node("sheet-B");
+    assert_eq!(host.scene.row::<Invocation>(a).unwrap().0.target, sheet);
+    assert_eq!(host.scene.row::<Invocation>(b).unwrap().0.target, sheet);
+    for (row, done, menu) in [("A", "done-A", "menu-A"), ("B", "done-B", "menu-B")] {
+        let target = host.node(menu);
+        for name in [row, done] {
+            let button = host.node(name);
+            assert_eq!(
+                host.scene.row::<Invocation>(button).unwrap().0.target,
+                target
+            );
+        }
+    }
+}
+
+#[test]
+fn a_press_opens_its_newly_mounted_target_once() {
+    use exact_engine_api::{DialogAction, DialogCommands, Engine};
+    for (button, target, action) in [
+        (
+            r#"commandfor="m" command="show-modal""#,
+            "dialog",
+            DialogAction::ShowModal,
+        ),
+        (
+            r#"commandfor="m" command="toggle-popover""#,
+            r#"column popover="auto""#,
+            DialogAction::Show,
+        ),
+        (
+            r#"popovertarget="m""#,
+            r#"column popover="auto""#,
+            DialogAction::Show,
+        ),
+    ] {
+        let mut host = presented(&format!(
+            r#"component App
+  state mounted = false
+  action mount
+    mounted = true
+  view
+    column
+      button "Open" press=mount {button} testId="show"
+      if mounted
+        {target} id="m" testId="sheet"
+          text "Item"
+"#
+        ));
+        host.apply(&Op::Press("show"));
+        host.apply(&Op::Take);
+        let commands = host.engine.acknowledge_dialogs(host.last.unwrap()).unwrap();
+        assert_eq!(commands.len(), 1, "{button}");
+        assert_eq!(commands[0].target, host.node("sheet"));
+        assert_eq!(commands[0].action, action);
+        if action == DialogAction::Show {
+            assert_eq!(
+                commands[0].popover.unwrap().source.unwrap().0,
+                host.node("show")
+            );
+        }
+        host.apply(&Op::Press("show"));
+        assert!(host.engine.take_revision().unwrap().is_none());
+    }
+}
+
+#[test]
+fn unique_dialog_ids_work_across_rows() {
+    let mut host = presented(
+        r#"component App:
+  view:
+    main:
+      list:
+        for i in ["A","B"] key=i:
+          row:
+            button i commandfor="B" command="show-modal" testId=i
+            dialog id=i testId=`dialog-${i}`:
+              button `One${i}` commandfor=i command="close"
+"#,
+    );
+    let button = host.node("A");
+    let target = host.node("dialog-B");
+    assert_eq!(
+        host.scene.row::<Invocation>(button).unwrap().0.target,
+        target
+    );
+}
+
+#[test]
+fn outside_buttons_resolve_repeated_ids_in_tree_order() {
+    for (button, target) in [
+        (r#"commandfor="m" command="show-modal""#, "dialog"),
+        (r#"popovertarget="m""#, r#"column popover="auto""#),
+    ] {
+        let mut host = presented(&format!(
+            r#"component App:
+  view:
+    main:
+      button "Go" {button} testId="go"
+      list:
+        for i in ["A","B"] key=i:
+          row:
+            {target} id="m" testId=i:
+              text `One${{i}}`
+"#
+        ));
+        let go = host.node("go");
+        let first = host.node("A");
+        assert_eq!(host.scene.row::<Invocation>(go).unwrap().0.target, first);
+    }
+}
+
+#[test]
+fn close_on_a_popover_is_not_a_cancel_button() {
+    let mut host = presented(
+        r#"component App:
+  view:
+    main:
+      button "Go" popovertarget="m"
+      column id="m" popover="auto":
+        button "Done" commandfor="m" command="close" testId="done"
+"#,
+    );
+    let done = host.node("done");
+    assert_eq!(
+        host.scene
+            .row::<exact_scene::DialogPart>(done)
+            .unwrap()
+            .0
+            .style,
+        0
+    );
+}
+
+#[test]
+fn commands_require_the_right_target_kind_on_mount_and_afterwards() {
+    use exact_engine_api::DialogCommands;
+    let menu = if cfg!(any(exact_host_appkit, exact_android_canvas)) {
+        r#"column popover="auto" role="menu""#
+    } else {
+        r#"column popover="auto""#
+    };
+    for (command, target) in [
+        ("show-modal", menu),
+        ("close", menu),
+        ("request-close", menu),
+        ("show-popover", "dialog"),
+        ("toggle-popover", "dialog"),
+        ("hide-popover", "dialog"),
+    ] {
+        let mut host = presented(&format!(
+            r#"component App:
+  state on = false
+  action mount:
+    on = true
+  view:
+    main:
+      button "Mount" press=mount commandfor="m" command="{command}" testId="mount"
+      button "Go" commandfor="m" command="{command}" testId="go"
+      if on:
+        {target} id="m":
+          text "Content"
+"#
+        ));
+        assert!(host.apply(&Op::Press("mount")).contains("Accepted"));
+        assert!(host.apply(&Op::Take).starts_with("taken"));
+        let commands = host.engine.acknowledge_dialogs(host.last.unwrap()).unwrap();
+        assert!(commands.is_empty(), "{command}: {commands:?}");
+        let go = host.node("go");
+        assert!(host.scene.row::<Invocation>(go).is_none(), "{command}");
+        assert!(host.apply(&Op::Press("go")).contains("Accepted"));
+    }
 }

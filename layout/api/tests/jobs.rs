@@ -483,22 +483,26 @@ fn vertical_contents_counts_only_text_that_produces_a_box() {
 }
 
 #[test]
-fn moving_a_flex_basis_keyword_between_formatting_contexts_updates_admission() {
+fn two_flex_basis_keywords_on_one_box_are_refused() {
     let mut style = BoxStyle::default();
     style
         .flex_item_keywords
         .set_basis(Some(IntrinsicSizeKeyword::FitContent));
-    check_basis_context(style.clone());
-    style.flex_basis = LengthValue::Keyword(SizeKeyword::Stretch);
-    assert_eq!(
-        style.layout_refusal("", &TextStyle::default()),
-        Some(LayoutRefusal::UnlinkedSolver("stretch"))
-    );
-    style.flex_item_keywords.set_basis(None);
-    check_basis_context(style);
+    for keyword in [SizeKeyword::Stretch, SizeKeyword::Content] {
+        style.flex_basis = LengthValue::Keyword(keyword);
+        assert_eq!(
+            style.layout_refusal("", &TextStyle::default()),
+            Some(LayoutRefusal::UnlinkedSolver(keyword.name()))
+        );
+    }
 }
 
-fn check_basis_context(style: BoxStyle) {
+#[test]
+fn moving_an_intrinsic_width_between_formatting_contexts_updates_admission() {
+    let mut style = BoxStyle::default();
+    style
+        .flex_item_keywords
+        .set_preferred(0, Some(IntrinsicSizeKeyword::FitContent));
     let flex = BoxStyle {
         display: Display::Flex,
         ..Default::default()
@@ -565,7 +569,7 @@ fn an_intrinsic_keyword_edited_in_place_updates_admission_and_undoing_restores_i
     let mut keyword = BoxStyle::default();
     keyword
         .flex_item_keywords
-        .set_basis(Some(IntrinsicSizeKeyword::FitContent));
+        .set_preferred(0, Some(IntrinsicSizeKeyword::FitContent));
     let releases = LayoutReleases::default();
     let mut job = releases.job(
         1,
@@ -737,4 +741,41 @@ fn configured_questions_bypass_only_their_own_solver_pool() {
         let root = run(&mut job).root;
         assert_eq!(job.arena().get(root).size.width, raw(value));
     }
+}
+
+/// A length grows by whole layout units and is resolved once, also where single precision
+/// holds no 1/64 px.
+#[test]
+fn a_length_grows_by_whole_layout_units() {
+    let (mut job, _) = session(1, "", 0.);
+    job.begin_txn();
+    let percent = "10".parse().unwrap();
+    for (value, added, least, sum) in [
+        (
+            LengthValue::Px(262_144.),
+            1,
+            LayoutUnit::ZERO,
+            (1 << 24) + 1,
+        ),
+        (LengthValue::Px(10.01), -768, LayoutUnit::MIN, 640 - 768),
+        (LengthValue::Px(-3.), 64, LayoutUnit::ZERO, 64),
+        (LengthValue::Px(7.), 0, LayoutUnit::ZERO, 7 * 64),
+        (LengthValue::Auto, 5, LayoutUnit::ZERO, 5),
+        (
+            LengthValue::AuthoredPercent(percent),
+            3,
+            LayoutUnit::ZERO,
+            643,
+        ),
+    ] {
+        let grown = job.add_length(value, raw(added), least);
+        let calc = job.tree().calc_table();
+        assert_eq!(
+            resolve_length(grown, Some(raw(6400)), calc),
+            Ok(Some(raw(sum))),
+            "{value:?}"
+        );
+    }
+    let keyword = LengthValue::Keyword(SizeKeyword::MinContent);
+    assert_eq!(job.add_length(keyword, raw(64), LayoutUnit::ZERO), keyword);
 }

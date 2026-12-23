@@ -39,6 +39,24 @@ impl BoxStyle {
         self.overflow[0].is_scrollable() || self.overflow[1].is_scrollable()
     }
 
+    /// Whether a scroll container's content is scrolled to past its left and past its top
+    /// edge, instead of its right and bottom ones. `None` if the box does not scroll.
+    pub fn scrolls_to_low_edge(&self) -> Option<[bool; 2]> {
+        if !self.is_scroll_container() {
+            return None;
+        }
+        let mut low = self.writing.reversed_physical_axes();
+        if self.display == Display::Flex {
+            use FlexDirection::{Column, ColumnReverse, RowReverse};
+            let vertical = self.writing.mode != WritingMode::HorizontalTb;
+            let main =
+                usize::from(matches!(self.flex_direction, Column | ColumnReverse) != vertical);
+            low[main] ^= matches!(self.flex_direction, RowReverse | ColumnReverse);
+            low[1 - main] ^= self.flex_wrap == FlexWrap::WrapReverse;
+        }
+        Some(low)
+    }
+
     /// The physical inset to the padding edge. A gutter belongs outside padding.
     pub fn padding_edge_inset(&self) -> LayoutSides {
         let b = self.border;
@@ -72,21 +90,6 @@ impl BoxStyle {
         self.box_sizing
             .border_size(length, edges - self.gutter_extent(axis))
             .max(edges)
-    }
-
-    /// Transfers a `box-sizing` length on logical axis `from` through the
-    /// ratio to the other axis, in the box the ratio relates (the content
-    /// box for `auto && <ratio>`, CSS Sizing 4 §5.1), and returns it as a
-    /// `box-sizing` length again. `edges` are each logical axis's padding,
-    /// border and gutter.
-    pub fn transfer_sized(&self, ratio: AspectRatio, length: U, from: usize, edges: [U; 2]) -> U {
-        let to = 1 - from;
-        let border = self.specified_border_size(length, from, edges[from]);
-        let border = self.transfer_border_size(ratio, edges, to, border);
-        match self.box_sizing {
-            BoxSizing::BorderBox => border,
-            BoxSizing::ContentBox => (border - (edges[to] - self.gutter_extent(to))).max(Z),
-        }
     }
 
     pub fn scrollport(&self, size: LayoutSize) -> LayoutRect {
@@ -202,29 +205,16 @@ impl ScrollContent {
         );
     }
 
-    /// An in-flow box's visual contribution wholly in the unreachable region
+    /// A visual contribution wholly in the unreachable region
     /// of either axis extends neither (CSS Overflow 3 §2.2). The region lies
     /// before the scrollport's start edge, the end edge of a reversed axis;
     /// content alignment opens no start side (the pinned browser's
     /// `scroll-content-alignment` controls). The box's flow contribution,
     /// which places end padding, is included separately.
-    pub fn include_in_flow(
+    pub fn include_reachable(
         &mut self,
         overflow: LayoutRect,
         offset: LayoutPoint,
-        port: LayoutRect,
-        reverse: [bool; 2],
-    ) {
-        self.include_positioned(overflow, offset, LayoutSize::default(), port, reverse);
-    }
-
-    /// A positioned box past the unreachable side of either axis cannot
-    /// extend overflow on the other axis (CSS Overflow 3 §2.2).
-    pub fn include_positioned(
-        &mut self,
-        overflow: LayoutRect,
-        offset: LayoutPoint,
-        size: LayoutSize,
         port: LayoutRect,
         reverse: [bool; 2],
     ) {
@@ -235,17 +225,10 @@ impl ScrollContent {
         if !has_scrollable_area(overflow) {
             return;
         }
-        // With no border area, reachability belongs to the overflow itself.
-        let (ox, oy, w, h) = if size.width > Z && size.height > Z {
-            (offset.x, offset.y, size.width, size.height)
-        } else {
-            (
-                offset.x + overflow.x,
-                offset.y + overflow.y,
-                overflow.width,
-                overflow.height,
-            )
-        };
+        // What counts is where the overflow lies, not the box: Chromium scrolls to the
+        // content of a box that is itself out of reach.
+        let (ox, oy) = (offset.x + overflow.x, offset.y + overflow.y);
+        let (w, h) = (overflow.width, overflow.height);
         for (axis, (origin, extent, start, length)) in
             [(port.x, port.width, ox, w), (port.y, port.height, oy, h)]
                 .into_iter()
@@ -274,11 +257,19 @@ impl ScrollContent {
             self.visits += 1;
         }
         let [x, y] = [raw(offset.x), raw(offset.y)];
-        let end = |a, b, reverse| if reverse { raw(a) } else { raw(b) };
-        let left = raw(margin.left) + end(padding.left, Z, reverse[0]);
-        let top = raw(margin.top) + end(padding.top, Z, reverse[1]);
-        let right = raw(margin.right) + end(Z, padding.right, reverse[0]);
-        let bottom = raw(margin.bottom) + end(Z, padding.bottom, reverse[1]);
+        // The pinned browser stops a negative margin at an end side at the box's start edge.
+        // Padding counts at the end sides too.
+        let side = |margin, padding, size: U, end: bool| {
+            if end {
+                raw(margin).max(-raw(size)) + raw(padding)
+            } else {
+                raw(margin)
+            }
+        };
+        let left = side(margin.left, padding.left, size.width, reverse[0]);
+        let top = side(margin.top, padding.top, size.height, reverse[1]);
+        let right = side(margin.right, padding.right, size.width, !reverse[0]);
+        let bottom = side(margin.bottom, padding.bottom, size.height, !reverse[1]);
         let margin_box = [
             x - left,
             y - top,

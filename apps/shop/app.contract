@@ -190,37 +190,37 @@ component App:
   derive searchFailed = failed(searchPages)
 
   provide:
-    home = home
-    homeFailed = homeFailed
-    retryHome = retryHome
-    openCollection = openCollection
-    coll = coll
-    collReady = collReady
-    collBusy = collBusy
-    collSameRowCount = collSameRowCount
-    collTailFailed = collTailFailed
-    collFailed = collFailed
-    sort = sort
-    pickSort = pickSort
-    moreCollection = moreCollection
-    retryCollection = retryCollection
-    query = query
-    typed = typed
-    enterCode = enterCode
-    found = found
-    searchReady = searchReady
+    home
+    homeFailed
+    retryHome
+    openCollection
+    coll
+    collReady
+    collBusy
+    collSameRowCount
+    collTailFailed
+    collFailed
+    sort
+    pickSort
+    moreCollection
+    retryCollection
+    query
+    typed
+    enterCode
+    found
+    searchReady
     searchEmptyAtLimit = capped(searchPages) && searchItems.length == 0
-    searchBusy = searchBusy
-    searchEmptyPage = searchEmptyPage
-    searchTailFailed = searchTailFailed
-    searchFailed = searchFailed
-    moreSearch = moreSearch
-    retrySearch = retrySearch
-    cart = cart
-    cartBusy = cartBusy
-    add = add
-    setQuantity = setQuantity
-    shop = shop
+    searchBusy
+    searchEmptyPage
+    searchTailFailed
+    searchFailed
+    moreSearch
+    retrySearch
+    cart
+    cartBusy
+    add
+    setQuantity
+    shop
 
   task debounce when query != submitted key=query:
     after(300, commitQuery)

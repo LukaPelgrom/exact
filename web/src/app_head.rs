@@ -50,7 +50,7 @@ fn share_target(
             crate::diagnostic::SHARE_TARGET,
             "The static site receives share_target text fields as GET query parameters. It cannot receive POST requests or files.",
         );
-        warning.doc = "web/README.md#refusals".into();
+        warning.doc = "web/REFERENCE.md#refusals".into();
         warnings.push(warning);
     }
     Ok(json!({

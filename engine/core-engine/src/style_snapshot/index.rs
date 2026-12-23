@@ -314,16 +314,7 @@ fn compute_const_derive(plan: &Plan, id: usize, memo: &mut [bool], state: &mut [
                 Op::LoadSlot | Op::LoadItem | Op::LoadIndex | Op::LoadBound | Op::LoadParam => {
                     false
                 }
-                Op::LoadResource
-                | Op::PendingResource
-                | Op::FailedResource
-                | Op::FailureResource
-                | Op::CurrentResource => false,
-                Op::HasMoreResource
-                | Op::CappedResource
-                | Op::PendingMoreResource
-                | Op::FailedMoreResource
-                | Op::FailureMoreResource => false,
+                op if exact_core_eval::reads_resource(op) => false,
                 Op::PendingMutation
                 | Op::FailedMutation
                 | Op::FailureMutation

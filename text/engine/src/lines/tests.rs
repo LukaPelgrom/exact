@@ -1,5 +1,54 @@
 use super::*;
 
+#[derive(Default)]
+pub(super) struct AtomicBreakWork {
+    classifications: usize,
+    candidates: usize,
+    checks: usize,
+    repeat_check: bool,
+}
+
+impl AtomicBreakWork {
+    pub(super) fn classify(&mut self) {
+        self.classifications += 1;
+    }
+
+    pub(super) fn edge_check(&mut self, overflows: impl FnOnce() -> bool) {
+        self.candidates += 1;
+        self.checks += 1;
+        if self.repeat_check {
+            self.checks += 1;
+            core::hint::black_box(overflows());
+        }
+    }
+}
+
+#[test]
+fn fitting_plain_words_only_need_the_final_break_classified() {
+    let text = "x ".repeat(64);
+    let mut shaper = DeterministicShaper { em: 1. };
+    let p = Prepared::new(
+        &Items::plain(&text),
+        &[TextStyle::default()],
+        Settings {
+            width: LayoutUnit::from_raw(150 * 64),
+            ..Settings::default()
+        },
+        &mut shaper,
+    )
+    .unwrap();
+    for step in [1, u32::MAX] {
+        let mut job = p.job();
+        let line = loop {
+            if let Poll::Ready(line) = job.next(&p, &mut shaper, None, &mut Budget::new(step)) {
+                break line.unwrap();
+            }
+        };
+        assert_eq!(line.bytes, 0..text.len());
+        assert_eq!(job.atomic_break_work.classifications, 1);
+    }
+}
+
 #[test]
 fn closing_edge_checks_each_fitting_soft_candidate_once() {
     use exact_layout::{NodeKey, VerticalAlign};

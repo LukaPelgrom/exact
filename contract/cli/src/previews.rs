@@ -10,7 +10,8 @@
 //! accessibility labels and overflows.
 
 use crate::bake::{BakedSession, BootOptions, ViewId};
-use crate::CompileError;
+use crate::{CompileError, Strings};
+use contract_lower::tags::style;
 use contract_syntax::{
     Action, Attr, Component, Expr, File, Node, Param, PreviewDecl, Span, TypeExpr,
 };
@@ -21,6 +22,7 @@ use exact_kernel_style::{Display, NodeType, PropId};
 use exact_plan_analysis::viewport::{Preferences, Viewport};
 use std::collections::BTreeSet;
 use std::path::Path;
+use std::sync::Arc;
 
 /// Inert `DataSource` for hostless preview verification: previews supply data through
 /// props and `provide { ... }` rather than live host calls.
@@ -128,10 +130,11 @@ pub fn verify_previews_path_json(
     stdin_src: Option<&str>,
 ) -> Result<serde_json::Value, Vec<CompileError>> {
     let (file, srcs, app_root) = load_multifile(path, stdin_src)?;
+    let strings = crate::strings::load(&app_root, path)?;
     let mut normalized_base = file.clone();
     let _ = contract_syntax::normalize_merged(&mut normalized_base);
     let base_checked =
-        contract_types::check_all(&normalized_base, false, contract_lower::tags::style, None).ok();
+        contract_types::check_all(&normalized_base, false, style, strings.clone()).ok();
     let base_types = base_checked.as_ref().map(|c| &c.types);
     let mut results = Vec::new();
     let mut all_ok = true;
@@ -142,7 +145,7 @@ pub fn verify_previews_path_json(
                 continue;
             }
         }
-        let item = verify_one_preview(&file, base_types, &srcs, &app_root, p);
+        let item = verify_one_preview(&file, base_types, strings.clone(), &srcs, &app_root, p);
         if item["status"].as_str() != Some("ok") {
             all_ok = false;
         }
@@ -186,8 +189,7 @@ fn load_multifile(
 
     let mut cx = crate::cx::CompileCx::empty();
     for (p, t) in overlays {
-        cx.contract_overlays
-            .insert(p, std::sync::Arc::<str>::from(t));
+        cx.contract_overlays.insert(p, Arc::<str>::from(t));
     }
     let mut refused = crate::sources::Refused::default();
     let (file, srcs) =
@@ -288,6 +290,7 @@ fn preview_diag(id: &str, message: &str, span: Span) -> serde_json::Value {
 fn verify_one_preview(
     base_file: &File,
     base_types: Option<&Types>,
+    strings: Option<Arc<Strings>>,
     srcs: &crate::sources::Sources,
     app_root: &Path,
     p: &PreviewDecl,
@@ -309,7 +312,7 @@ fn verify_one_preview(
     }
 
     let synth = build_preview_file(base_file, base_types, p);
-    let plan = match compile_preview_plan(&synth, srcs) {
+    let plan = match compile_preview_plan(&synth, srcs, strings) {
         Ok(plan) => plan,
         Err(errs) => {
             for e in errs {
@@ -739,12 +742,13 @@ fn ty_to_type_expr(ty: &Ty, span: Span) -> Option<TypeExpr> {
 fn compile_preview_plan(
     synth: &File,
     srcs: &crate::sources::Sources,
+    strings: Option<Arc<Strings>>,
 ) -> Result<exact_plan::Plan, Vec<CompileError>> {
     let mut normalized = synth.clone();
     contract_syntax::normalize_merged(&mut normalized)
         .map_err(|e| vec![srcs.resolve(CompileError::from(e))])?;
-    let checked = contract_types::check_all(&normalized, false, contract_lower::tags::style, None)
-        .map_err(|errs| {
+    let checked =
+        contract_types::check_all(&normalized, false, style, strings).map_err(|errs| {
             errs.into_iter()
                 .map(|e| srcs.resolve(CompileError::from(e)))
                 .collect::<Vec<_>>()

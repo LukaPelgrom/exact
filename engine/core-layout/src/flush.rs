@@ -176,15 +176,7 @@ impl CoreLayoutDriver {
         self.flush_dirty_buttons();
         self.summarize_measured_text(slices).await?;
         self.asked.set(0);
-        const STACK_ROOTS: usize = 4;
-        let count = self.roots.len();
-        let mut stack_roots = [(
-            NodeKey::default(),
-            ConstraintSpace::default(),
-            Solver::Block,
-        ); STACK_ROOTS];
-        let mut stack_len = 0usize;
-        let mut many_roots = Vec::with_capacity(if count > STACK_ROOTS { count } else { 0 });
+        let mut root_specs = core::mem::take(&mut self.root_specs);
         for &slot in &self.roots {
             slices.charge().await;
             let Some(meta) = self.nodes.find(&slot_key(slot)) else {
@@ -203,18 +195,8 @@ impl CoreLayoutDriver {
                 env: self.inline_env_revision(),
                 ..Default::default()
             };
-            if count > STACK_ROOTS {
-                many_roots.push((viewport, cs, Solver::Block));
-            } else {
-                stack_roots[stack_len] = (viewport, cs, Solver::Block);
-                stack_len += 1;
-            }
+            root_specs.push((viewport, cs, Solver::Block));
         }
-        let root_specs = if count > STACK_ROOTS {
-            many_roots.as_slice()
-        } else {
-            &stack_roots[..stack_len]
-        };
         let mut dirty_emit: Vec<SlotId> = core::mem::take(&mut self.releafed);
         let mut saved = dirty_emit.len()..dirty_emit.len();
         let mut dirty_seen = FlushMarks(
@@ -223,12 +205,11 @@ impl CoreLayoutDriver {
         );
         let mut stats = DriverStats::default();
         const MAX_PASSES: usize = 8;
-        let mut remaining = MAX_PASSES;
         let mut released = BTreeMap::new();
-        loop {
+        for pass in 1..=MAX_PASSES {
             let mut res = self
                 .job
-                .txn_revalidate_roots(root_specs, slices)
+                .txn_revalidate_roots(&root_specs, slices)
                 .await
                 .map_err(refused)?;
             let receipts = Receipts(core::mem::take(&mut res.receipts), self.job.arena().clone());
@@ -258,19 +239,12 @@ impl CoreLayoutDriver {
                 ReceiptOp::Remove { key } => Some(key),
                 _ => None,
             });
-            for (i, key) in res
-                .retired
-                .iter()
-                .copied()
-                .map(Some)
-                .chain(removals)
-                .enumerate()
-            {
+            let retired = res.retired.iter().copied().map(Some);
+            for (i, key) in retired.chain(removals).enumerate() {
                 if i % 32 == 0 {
                     slices.charge().await;
                 }
-                let Some(key) = key else { continue };
-                let Some(slot) = self.scene_slot(key) else {
+                let Some(slot) = key.and_then(|key| self.scene_slot(key)) else {
                     continue;
                 };
                 self.save_meta(slot);
@@ -288,6 +262,15 @@ impl CoreLayoutDriver {
             }
             for (receipt_root, is_layout_root, receipt) in &receipts.0 {
                 let (receipt_root, is_layout_root) = (*receipt_root, *is_layout_root);
+                // Removals are applied first. Where one took the boundary away, a box above it was
+                // hidden in the turn, and what changed inside is hidden too.
+                let slot = (!is_layout_root).then(|| self.scene_slot((receipt_root, 0)));
+                let boundary = slot
+                    .flatten()
+                    .and_then(|slot| self.nodes.find(&slot_key(slot)));
+                if boundary.is_some_and(|meta| !meta.participates) {
+                    continue;
+                }
                 for (i, op) in receipt.ops.iter().enumerate() {
                     if i % 32 == 0 {
                         slices.charge().await;
@@ -301,7 +284,7 @@ impl CoreLayoutDriver {
             }
             // The first pass's removals and geometry edits already saved each box.
             // Absolute boxes and observations can queue other slots after this point.
-            if remaining == MAX_PASSES {
+            if pass == 1 {
                 saved.end = dirty_emit.len();
             }
             if any_moved {
@@ -323,15 +306,14 @@ impl CoreLayoutDriver {
                 stats.measured_leaf_questions += u64::from(res.measured_leaf_questions);
             }
             if !self
-                .refresh_observations(slices, &mut dirty_emit, &mut released)
+                .refresh_observations(slices, &mut dirty_emit, &mut released, pass == MAX_PASSES)
                 .await?
             {
                 break;
             }
             // A self-moving inset can oscillate. Refuse the entire turn before emitting any frames.
-            remaining -= 1;
-            if remaining == 0 {
-                return Err(CoreFault::InvalidPlan);
+            if pass == MAX_PASSES {
+                return Err(LayoutRefusalKey::UNSTABLE_INSETS);
             }
         }
         for (i, &slot) in dirty_emit.iter().enumerate() {
@@ -375,6 +357,8 @@ impl CoreLayoutDriver {
             dirty_emit.shrink_to(64);
         }
         self.releafed = dirty_emit;
+        root_specs.clear();
+        self.root_specs = root_specs;
         stats.host_measurements = self.asked.get();
         Ok(stats)
     }

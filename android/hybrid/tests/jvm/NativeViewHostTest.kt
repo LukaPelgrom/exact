@@ -22,35 +22,6 @@ private fun requireClose(expected: Float, actual: Float, tol: Float, label: Stri
     }
 }
 
-private fun addNode(
-    scene: SceneState,
-    id: Int,
-    parentId: Int = 0,
-    kind: Int = KIND_BOX,
-    x: Float = 0f,
-    y: Float = 0f,
-    w: Float = 100f,
-    h: Float = 100f,
-    opacity: Float = 1f,
-    flags: Int = 0,
-    inert: Boolean = false,
-    children: IntArray = SceneNode.EMPTY_INTS,
-): SceneNode {
-    val n = SceneNode(id)
-    n.parentId = parentId
-    n.kind = kind
-    n.x = x
-    n.y = y
-    n.width = w
-    n.height = h
-    n.opacity = opacity
-    n.flags = flags
-    n.inert = inert
-    n.children = children
-    scene.nodes[id] = n
-    return n
-}
-
 private fun encodeExnv(
     wholeByte: Byte,
     removals: IntArray,
@@ -98,6 +69,35 @@ private fun encodeExnvStrings(
  *    `CanvasAccessibility.isExposableNode`, and privacy-safe error logs.
  */
 object NativeViewHostTest {
+    internal fun addNode(
+        scene: SceneState,
+        id: Int,
+        parentId: Int = 0,
+        kind: Int = KIND_BOX,
+        x: Float = 0f,
+        y: Float = 0f,
+        w: Float = 100f,
+        h: Float = 100f,
+        opacity: Float = 1f,
+        flags: Int = 0,
+        inert: Boolean = false,
+        children: IntArray = SceneNode.EMPTY_INTS,
+    ): SceneNode {
+        val n = SceneNode(id)
+        n.parentId = parentId
+        n.kind = kind
+        n.x = x
+        n.y = y
+        n.width = w
+        n.height = h
+        n.opacity = opacity
+        n.flags = flags
+        n.inert = inert
+        n.children = children
+        scene.nodes[id] = n
+        return n
+    }
+
     @JvmStatic
     fun main(args: Array<String>) {
         require(args.size == 10) { "Expected ten NativeEvent ordinals from Rust" }
@@ -885,6 +885,8 @@ object NativeViewHostTest {
         scrollArb.roots = intArrayOf(1)
         val axes = scrollableAncestorAxes(scrollArb, 2)
         requireEquals(SCROLL_MASK_Y, axes, "vertical scrollable ancestor detected")
+        requireTrue(!shouldHandoffToAncestorScroll(SCROLL_MASK_X, 30f, -30f, 24f, false)) { "diagonal skips the shelf" }
+        requireTrue(shouldHandoffToAncestorScroll(SCROLL_MASK_Y, 30f, -30f, 24f, false)) { "diagonal belongs to the list" }
         requireTrue(!shouldHandoffToAncestorScroll(axes, 2f, 6f, 24f, false)) { "small tap stays in native child" }
         requireTrue(shouldHandoffToAncestorScroll(axes, 4f, 32f, 24f, false)) { "vertical drag past slop hands off to canvas" }
         requireTrue(!shouldHandoffToAncestorScroll(axes, 32f, 4f, 24f, false)) { "horizontal drag does not steal Y-only scroll" }

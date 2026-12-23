@@ -128,7 +128,7 @@ fn may_be_long(plan: &Plan, id: RegionsId) -> bool {
     if let Some(count) = literal_list_count(plan, region.subject) {
         return count >= LONG_LIST_THRESHOLD;
     }
-    resource_may_be_long(plan, region.subject, &mut BTreeSet::new())
+    reads_resource(plan, region.subject, true, &mut BTreeSet::new())
 }
 
 fn type_may_be_long_list(plan: &Plan, ty: TypesId) -> bool {
@@ -140,88 +140,60 @@ fn type_may_be_long_list(plan: &Plan, ty: TypesId) -> bool {
             .is_none_or(|max| max.get() as usize >= LONG_LIST_THRESHOLD)
 }
 
-/// The type of the field a `Field` instruction reads: its operand is the field's position.
-fn field_type(plan: &Plan, ty: TypesId, position: usize) -> Option<TypesId> {
-    let row = plan.types.get(ty.0 as usize)?;
-    row.fields.iter().nth(position).map(|id| plan.field(id).ty)
-}
-
-fn resource_may_be_long(plan: &Plan, code: Code, visited: &mut BTreeSet<u32>) -> bool {
+fn reads_resource(
+    plan: &Plan,
+    code: Code,
+    require_long_list: bool,
+    visited: &mut BTreeSet<u32>,
+) -> bool {
     let Ok(ops) = crate::plan::decode(plan, code) else {
         return false;
     };
-    let mut i = 0;
-    while i < ops.len() {
-        match ops[i].op {
+    let mut ops = ops.into_iter().peekable();
+    while let Some(op) = ops.next() {
+        let id = op.args[0] as usize;
+        let (mut ty, body) = match op.op {
+            Opcode::LoadResource if !require_long_list => return true,
             Opcode::LoadResource => {
-                let Some(res) = plan.resources.get(ops[i].args[0] as usize) else {
-                    i += 1;
+                let Some(resource) = plan.resources.get(id) else {
                     continue;
                 };
-                let mut ty = res.ty;
-                while i + 1 < ops.len() && ops[i + 1].op == Opcode::Field {
-                    i += 1;
-                    let Some(next) = field_type(plan, ty, ops[i].args[0] as usize) else {
-                        break;
-                    };
-                    ty = next;
-                }
-                if type_may_be_long_list(plan, ty) {
-                    return true;
-                }
+                (resource.ty, None)
             }
             Opcode::LoadDerive => {
-                let id = ops[i].args[0] as u32;
-                let Some(derive) = plan.derives.get(id as usize) else {
-                    i += 1;
+                let Some(derive) = plan.derives.get(id) else {
                     continue;
                 };
-                let mut ty = derive.ty;
-                let mut projected = false;
-                while i + 1 < ops.len() && ops[i + 1].op == Opcode::Field {
-                    i += 1;
-                    projected = true;
-                    let Some(next) = field_type(plan, ty, ops[i].args[0] as usize) else {
-                        break;
-                    };
-                    ty = next;
-                }
-                if type_may_be_long_list(plan, ty) && visited.insert(id) {
-                    if projected {
-                        if reads_any_resource(plan, derive.body, &mut BTreeSet::new()) {
-                            return true;
-                        }
-                    } else if resource_may_be_long(plan, derive.body, visited) {
-                        return true;
-                    }
-                }
+                (derive.ty, Some(derive.body))
             }
-            _ => {}
+            _ => continue,
+        };
+        let mut projected = false;
+        if require_long_list {
+            while let Some(field) = ops.next_if(|op| op.op == Opcode::Field) {
+                projected = true;
+                let Some(next) = plan.field_type(ty, field.args[0] as usize) else {
+                    break;
+                };
+                ty = next;
+            }
+            if !type_may_be_long_list(plan, ty) {
+                continue;
+            }
         }
-        i += 1;
-    }
-    false
-}
-
-fn reads_any_resource(plan: &Plan, code: Code, visited: &mut BTreeSet<u32>) -> bool {
-    let Ok(ops) = crate::plan::decode(plan, code) else {
-        return false;
-    };
-    for op in ops {
-        match op.op {
-            Opcode::LoadResource => return true,
-            Opcode::LoadDerive => {
-                let id = op.args[0] as u32;
-                if visited.insert(id)
-                    && plan
-                        .derives
-                        .get(id as usize)
-                        .is_some_and(|d| reads_any_resource(plan, d.body, visited))
-                {
-                    return true;
-                }
-            }
-            _ => {}
+        let Some(body) = body else { return true };
+        if !visited.insert(id as u32) {
+            continue;
+        }
+        // A projected field supplies the list bound. The record's body need
+        // only read a resource, even through a previously visited derive.
+        let found = if projected {
+            reads_resource(plan, body, false, &mut BTreeSet::new())
+        } else {
+            reads_resource(plan, body, require_long_list, visited)
+        };
+        if found {
+            return true;
         }
     }
     false

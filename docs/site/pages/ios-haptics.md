@@ -79,8 +79,8 @@ From a checkout of the Exact repository, build the sample apps with
 `exact-apple-tool`:
 
 ```sh
-cargo run -p exact-apple-tool -- build device core --app plant-life
-cargo run -p exact-apple-tool -- build simulator core --app apple-gestures
+cargo run --locked -p exact-apple-tool -- build device core --app plant-life
+cargo run --locked -p exact-apple-tool -- build simulator core --app apple-gestures
 ```
 
 Use `simulator` in place of `device` to inspect the bundle on a Mac (iOS

@@ -1,0 +1,10 @@
+check = "cargo test -p exact-static-web --lib routes::tests:: -- --skip route_projection_ --skip publication_work::"
+measured_ms = 3440
+budget_ms = 6900
+readings_ms = [3417, 3118, 3260, 3134, 3440]
+
+gate = true
+
+paths = ["web", "apps/web-fixture", "contract/corpus", "contract/reference/docs/recipes/corner-overlay.md", "engine", "model", "bun.lock", "contract", "kernel", "location", "modules/packages", "modules/web", "package.json", "plan", "route", "toolchain/web-bake", "tools/browser", "semantics/corpus/timers/reconnect.contract", "semantics/corpus/views/labelled-controls.contract"]
+
+reason = "Route patterns, parameters and the documents published for them. static-web-output-subset covers the work of publishing. The projection matrices on workers run hourly in static-web-lib."

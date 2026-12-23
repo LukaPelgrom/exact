@@ -8,7 +8,7 @@ pub(crate) mod actions;
 mod cell;
 mod inputs;
 mod inset;
-pub(crate) use inset::{sheet, CARD_INSET};
+pub(crate) use inset::{list_bottom, sheet, CARD_INSET};
 mod lines;
 mod messages;
 pub(crate) use messages::folds;
@@ -251,6 +251,9 @@ pub(crate) fn list_rows(style: &'static str, span: Span, cover: bool, attrs: &[A
         m("background-color", ground, span),
         s("listStyle", style, span),
     ];
+    if let Some((_, value)) = list_bottom(Some(style), span) {
+        sheet.push(attr("padding-bottom", value, span));
+    }
     if cover {
         sheet.extend(side_rows(attrs, &[], span));
     }

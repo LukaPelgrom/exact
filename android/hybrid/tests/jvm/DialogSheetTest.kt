@@ -1,7 +1,52 @@
 package exact.android
 
+import android.view.WindowManager
+import android.widget.FrameLayout
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+
+private fun testSheetBars() {
+    val buttons = SheetBarInsets(extension = 126, bottom = 126)
+    fun bars(
+        insets: SheetBarInsets = buttons,
+        sheet: Float? = 1f,
+        padding: Int = insets.extension,
+        narrow: Boolean = true,
+        night: Boolean = true,
+        attached: Boolean = true,
+        previous: SheetBars? = null,
+    ) = sheetBars(insets, padding, sheet, narrow, night, attached, previous)
+
+    val gesture = bars(SheetBarInsets(63, 0))
+    requireHybridEquals(true, gesture.lightStatusIcons, "status stays on the dark page")
+    requireHybridEquals(false, gesture.lightNavigationIcons, "dark handle on a white sheet")
+    requireHybridEquals(0, gesture.scrimHeight, "gesture navigation needs no button scrim")
+    val narrow = bars()
+    requireHybridEquals(126, narrow.scrimHeight, "protect exposed buttons beside a narrow sheet")
+    requireHybridEquals(0, bars(narrow = false, previous = narrow).scrimHeight, "full width covers the buttons")
+    requireHybridEquals(0, bars(sheet = 0f, night = false).scrimHeight, "light buttons need no scrim")
+    requireHybridEquals(126, bars(sheet = null, night = false).scrimHeight, "translucent sheet")
+    requireHybridEquals(126, bars(padding = 0, night = false).scrimHeight, "centered modal")
+
+    val left = bars(SheetBarInsets(0, 0, left = 126))
+    val right = bars(SheetBarInsets(0, 0, right = 126), previous = left)
+    requireHybridEquals(null, left.groundLuminance, "the sheet stops before a side bar")
+    requireHybridEquals(true, left.lightNavigationIcons, "side buttons follow the dark page")
+    requireHybridEquals(126, left.left, "protect buttons on the left")
+    requireHybridEquals(126, right.right, "move protection to the right after rotation")
+    requireHybridEquals(0, right.left, "clear the old edge")
+    requireHybridEquals(0, right.scrimHeight, "no bottom scrim in landscape")
+
+    val keyboard = SheetBarInsets(sheetNavigationExtension(800, 126, 800), 126)
+    val hidden = SheetBarInsets(sheetNavigationExtension(0, 0, 0), 126)
+    val visible = bars(night = false)
+    requireHybridEquals(0, bars(keyboard, night = false, previous = visible).scrimHeight, "keyboard lifts the sheet")
+    requireHybridEquals(0, bars(hidden, night = false, previous = visible).scrimHeight, "hidden bar with stale tap inset")
+    val first = bars(hidden, attached = false)
+    val attached = bars(hidden, previous = first)
+    requireHybridEquals(false, first === attached, "retry unchanged icon colors on attachment")
+    requireHybridEquals(true, attached === bars(hidden, previous = attached), "a repeat dispatch reuses the appearance")
+}
 
 internal fun testDialogSheetDetentsAndGrabber() {
     // 1. Detent grammar parsing parity with kernel/schema/src/detents.rs.
@@ -264,6 +309,45 @@ internal fun testDialogSheetDetentsAndGrabber() {
         "first-show width excludes horizontal system bars",
     )
 
+    val window = WindowManager.LayoutParams()
+    window.configureSheet(36)
+    val drawsBars = WindowManager.LayoutParams.FLAG_DRAWS_SYSTEM_BAR_BACKGROUNDS
+    requireHybridEquals(drawsBars, window.flags and drawsBars, "the dialog draws behind navigation")
+    requireHybridEquals(0, window.fitInsetsTypes, "the full window reaches the display edge")
+
+    val legacy = WindowManager.LayoutParams().apply { configureSheet(29) }
+    requireHybridEquals(drawsBars, legacy.flags and drawsBars, "legacy drawing behind navigation")
+    @Suppress("DEPRECATION")
+    val layout = WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or WindowManager.LayoutParams.FLAG_LAYOUT_INSET_DECOR
+    requireHybridEquals(layout, legacy.flags and layout, "legacy layout behind navigation")
+    @Suppress("DEPRECATION")
+    requireHybridEquals(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE, legacy.softInputMode, "legacy IME")
+
+    val frame = FrameLayout.LayoutParams(1080, 0)
+    fun checkEdge(bottom: Int, navigation: Int, ime: Int, expectedEdge: Int) {
+        val extension = sheetNavigationExtension(bottom, navigation, ime)
+        frame.setSheetHeight(400, extension)
+        val edge = 2424 - bottom - frame.bottomMargin
+        requireHybridEquals(2424 - bottom - 400, edge - frame.height, "content clears the larger inset once")
+        requireHybridEquals(expectedEdge, edge, "the sheet stops at the keyboard or fills the navigation inset")
+        val preview = computeSheetPredictiveBackFrame(
+            1f, 0, 1080f, frame.height.toFloat(), 2f, centered = false, navigationInsetPx = extension,
+        )
+        requireHybridEquals(400f, preview.pivotYPx, "Back pivots at the content edge")
+        requireHybridEquals(48f, preview.tyPx, "Back translates by 12% of the content height")
+    }
+    checkEdge(63, 63, 0, 2424)
+    checkEdge(126, 126, 0, 2424)
+    checkEdge(800, 63, 800, 1624)
+    checkEdge(800, 126, 800, 1624)
+    checkEdge(126, 126, 126, 2298)
+    checkEdge(0, 126, 0, 2424)
+    checkEdge(0, 0, 0, 2424)
+    checkEdge(160, 0, 0, 2264)
+    checkEdge(160, 126, 0, 2424)
+    checkEdge(42, 63, 0, 2424)
+    testSheetBars()
+
     // 8. Scene revision updating sheet height cancels an in-flight settle animator.
     val settleAnim = SheetSettleAnimationController()
     requireHybridEquals(false, settleAnim.begin(400, 800, animatorsEnabled = false), "reduced motion settles immediately")
@@ -290,36 +374,4 @@ internal fun testDialogSheetDetentsAndGrabber() {
     )
     settleAnim.finish()
     requireHybridEquals(false, settleAnim.isAnimating, "finish clears animator state")
-
-    // 9. EXMN anchored menu tail decode round-trip.
-    val menuBuf = ByteBuffer.allocate(256).order(ByteOrder.LITTLE_ENDIAN)
-    fun putMenuStr(s: String) {
-        val raw = s.toByteArray(Charsets.UTF_8)
-        menuBuf.putInt(raw.size)
-        menuBuf.put(raw)
-    }
-    menuBuf.putInt(ExactDialogHost.MENU_TAIL_MAGIC)
-    menuBuf.putInt(1) // menu count
-    menuBuf.putInt(50) // menu node
-    menuBuf.putInt(3) // generation
-    menuBuf.putInt(12) // invoker
-    menuBuf.putInt(1) // item count
-    menuBuf.putInt(51) // item node
-    menuBuf.putInt(3) // item gen
-    menuBuf.putShort(1.toShort()) // groupId
-    menuBuf.put((ExactDialogHost.MENU_ITEM_ENABLED or ExactDialogHost.MENU_ITEM_DESTRUCTIVE).toByte())
-    putMenuStr("Remove")
-    putMenuStr("Now")
-    putMenuStr("act-remove")
-    menuBuf.putInt(0) // submenu children
-    menuBuf.flip()
-    val decodedMenus = decodeMenuTail(menuBuf, ExactDialogHost.MENU_TAIL_MAGIC)
-    requireHybridTrue(decodedMenus != null && decodedMenus.size == 1) { "valid EXMN decodes" }
-    val m = decodedMenus!![0]
-    requireHybridEquals(50, m.node, "menu node")
-    requireHybridEquals(12, m.invoker, "menu invoker")
-    requireHybridEquals(1, m.items.size, "menu item count")
-    requireHybridEquals("Remove", m.items[0].title, "menu item title")
-    requireHybridEquals("Now", m.items[0].subtitle, "menu item subtitle")
-    requireHybridEquals(true, m.items[0].destructive, "destructive flag")
 }

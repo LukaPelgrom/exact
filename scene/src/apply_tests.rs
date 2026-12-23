@@ -336,11 +336,16 @@ pub(super) fn populate_all_sides_for_node(
         );
         sides.gestures.insert(key, (Gesture { node, ..Gesture::default() }, String::new()));
         sides.reorders.insert(key, (Reorder { node, ..Reorder::default() }, String::new()));
-        sides.videos.insert(key, (VideoMedia { node, ..VideoMedia::default() }, String::new()));
+        let video = VideoMedia { node, rate: 1.0, ..VideoMedia::default() };
+        sides.videos.insert(key, (video, String::new()));
         sides
             .native_views
             .insert(key, (NativeViewData { node, ..NativeViewData::default() }, String::new()));
         sides.materials.insert(key, (Material { node, ..Material::default() }, String::new()));
+        sides.button_faces.insert(
+            key,
+            (ButtonFace { node, control_size: 2, ..ButtonFace::default() }, String::new()),
+        );
         sides.tab_bars.insert(key, (TabBar { node, outlet, ..TabBar::default() }, String::new()));
         sides
             .tab_bar_accessories
@@ -796,6 +801,56 @@ fn scroll_edge_appends_without_shifting_existing_catalogue_discriminants() {
 
 #[cfg(exact_native)]
 #[test]
+fn disabled_header_search_follows_sheet_coverage_without_accepting_input() {
+    let page = node_item(1, 1, 0., 0, vec![2]);
+    let header = node_item(2, 1, 0., 0, vec![3, 4]);
+    let mut search = node_item(3, 1, 0., flag::EDITABLE | flag::DISABLED, vec![]);
+    search.node.kind = Kind::Field as u32;
+    let mut inert = node_item(4, 1, 0., flag::EDITABLE | flag::AUTHOREDINERT, vec![]);
+    inert.node.kind = Kind::Field as u32;
+    let sheet = node_item(5, 1, 0., 0, vec![]);
+    let mut scene = Snapshot::default();
+    for (revision, live) in [(1, true), (2, false), (3, true)] {
+        let mut sides = Sides::default();
+        let mut entry = Entry::new(5, 5, 1, 1, Presentation::Sheet as u32, 0, 5, 0);
+        entry = entry.with_presenter_live(live);
+        sides.entries.insert(5, (entry, "/sheet".into()));
+        if revision == 1 {
+            let base = Entry::new(1, 1, 1, 0, Presentation::Push as u32, 0, 0, 0);
+            sides.entries.insert(1, (base, "/".into()));
+            sides.chrome.insert(
+                1,
+                (Chrome { node: 1, bar: 1, header: 2, ..Chrome::default() }, String::new()),
+            );
+            sides.covered.insert(2, (Covered::new(2, 1), String::new()));
+            for (id, flags) in [(3, 4 | 2), (4, 4)] {
+                sides
+                    .chrome_items
+                    .insert(u64::from(id), (ChromeItem::new(id, 1, 2, 0, flags, 0), String::new()));
+            }
+        }
+        let head = Header {
+            schema: SCHEMA,
+            session: 1,
+            generation: 1,
+            revision,
+            base: revision - 1,
+            whole: u32::from(revision == 1),
+            ..Header::default()
+        };
+        let items = [&page, &header, &search, &inert, &sheet];
+        let rev = encode(head, &[1, 5], if revision == 1 { &items } else { &[] }, &sides, vec![])
+            .unwrap();
+        scene.apply(&rev).unwrap();
+        assert!(scene.inert(3), "the authored header remains covered");
+        assert_eq!(scene.native_chrome_control_exposed(3), live);
+        assert!(!scene.native_chrome_control_exposed(4));
+        assert!(!scene.accepts_target(&Target::new(revision, 3, 1)));
+    }
+}
+
+#[cfg(exact_native)]
+#[test]
 fn passive_readout_chrome_item_is_refused_by_accepts_target() {
     let route = node_item(1, 1, 0., 0, vec![2]);
     let header = node_item(2, 1, 0., 0, vec![3, 4]);
@@ -828,42 +883,6 @@ fn passive_readout_chrome_item_is_refused_by_accepts_target() {
     assert!(
         !snap.accepts_target(&Target { revision: 1, node: 4, generation: 1 }),
         "bit-3 passive readout must fail accepts_target even on Kind::Button"
-    );
-}
-
-#[cfg(exact_native)]
-#[test]
-fn chrome_back_control_inside_covered_header_passes_accepts_target() {
-    let route = node_item(1, 1, 0., 0, vec![2]);
-    let header = node_item(2, 1, 0., 0, vec![3, 4]);
-    let mut back = node_item(3, 1, 0., flag::PRESSABLE, vec![]);
-    back.node.kind = Kind::Button as u32;
-    let mut disabled_back = node_item(4, 1, 0., flag::PRESSABLE | flag::DISABLED, vec![]);
-    disabled_back.node.kind = Kind::Button as u32;
-    let mut sides = Sides::default();
-    sides.chrome.insert(
-        1,
-        (Chrome { node: 1, bar: 1, header: 2, back: 3, ..Chrome::default() }, String::new()),
-    );
-    sides.covered.insert(2, (Covered::new(2, 1), String::new()));
-    let h = Header {
-        schema: SCHEMA,
-        session: 1,
-        generation: 1,
-        revision: 1,
-        whole: 1,
-        ..Header::default()
-    };
-    let rev = encode(h, &[1], &[&route, &header, &back, &disabled_back], &sides, vec![]).unwrap();
-    let mut snap = Snapshot::default();
-    snap.apply(&rev).unwrap();
-    assert!(
-        snap.accepts_target(&Target { revision: 1, node: 3, generation: 1 }),
-        "authored Chrome.back button inside covered header must pass accepts_target"
-    );
-    assert!(
-        !snap.accepts_target(&Target { revision: 1, node: 4, generation: 1 }),
-        "non-back button inside covered header without ChromeItem must remain refused"
     );
 }
 
@@ -1062,4 +1081,42 @@ fn an_undimmed_sheet_keeps_only_the_exposed_stack_tops_live() {
     update(5, &[(7, 5, 7, false)], &[7]);
     update(6, &[(7, 5, 7, true)], &[3, 4, 6, 7]);
     update(7, &[(5, 3, 5, false), (6, 4, 5, false), (7, 5, 7, true)], &[6, 7]);
+}
+
+#[cfg(exact_native)]
+#[test]
+fn bottom_item_crosses_only_its_own_toolbar_cover() {
+    let route = node_item(1, 1, 0., 0, vec![2]);
+    let tools = node_item(2, 1, 0., 0, vec![3]);
+    let mut action = node_item(3, 1, 0., flag::PRESSABLE, vec![]);
+    action.node.kind = Kind::Button as u32;
+    let tool = 1 << 6;
+    for (role, flags, enabled) in [
+        (Role::Toolbar, tool, true),
+        (Role::Group, tool, false),
+        (Role::Toolbar, 0, false),
+        (Role::Toolbar, tool | 2, false),
+        (Role::Toolbar, tool | (1 << 7), false),
+    ] {
+        let mut sides = Sides::default();
+        sides.chrome.insert(1, (Chrome { node: 1, bar: 2, ..Chrome::default() }, String::new()));
+        sides.roles.insert(
+            2,
+            (Authored { node: 2, role: role as u32, ..Authored::default() }, String::new()),
+        );
+        sides.covered.insert(2, (Covered::new(2, 1), String::new()));
+        sides.chrome_items.insert(3, (ChromeItem::new(3, 1, 2, 0, flags, 0), String::new()));
+        let h = Header {
+            schema: SCHEMA,
+            session: 1,
+            generation: 1,
+            revision: 1,
+            whole: 1,
+            ..Header::default()
+        };
+        let rev = encode(h, &[1], &[&route, &tools, &action], &sides, vec![]).unwrap();
+        let mut snap = Snapshot::default();
+        snap.apply(&rev).unwrap();
+        assert_eq!(snap.accepts_target(&Target { revision: 1, node: 3, generation: 1 }), enabled);
+    }
 }

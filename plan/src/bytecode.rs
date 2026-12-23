@@ -369,31 +369,29 @@ pub const fn js_binary_operator(op: Opcode) -> Option<&'static str> {
     }
 }
 
+/// JavaScript source keeps the sign of zero that `String(-0)` drops.
+pub fn js_number(n: f64) -> String {
+    if n == 0.0 && n.is_sign_negative() {
+        "-0".into()
+    } else {
+        exact_num::js(n)
+    }
+}
+
 /// Finite `f64` as a parenthesized-when-negative JavaScript number literal,
 /// keeping a leading `-` apart from any preceding unary or binary operator.
 pub fn js_number_literal(n: f64) -> Option<String> {
-    if !n.is_finite() {
-        return None;
-    }
-    if n.is_sign_negative() {
-        Some(format!("({n})"))
-    } else {
-        Some(format!("{n}"))
-    }
+    n.is_finite().then(|| js_number_expr(n))
 }
 
 /// Any `f64` (including `NaN`, `Infinity`, and `-Infinity`) as a JavaScript
 /// expression.
 pub fn js_number_expr(n: f64) -> String {
-    if let Some(literal) = js_number_literal(n) {
-        return literal;
-    }
-    if n.is_nan() {
-        String::from("NaN")
-    } else if n > 0.0 {
-        String::from("Infinity")
+    let literal = js_number(n);
+    if literal.starts_with('-') {
+        format!("({literal})")
     } else {
-        String::from("(-Infinity)")
+        literal
     }
 }
 
@@ -409,7 +407,9 @@ mod tests {
         assert_eq!(js_number_literal(-0.0).as_deref(), Some("(-0)"));
         assert_eq!(js_number_literal(-3.5).as_deref(), Some("(-3.5)"));
         assert_eq!(js_number_literal(42.0).as_deref(), Some("42"));
+        assert_eq!(js_number_literal(-1e300).as_deref(), Some("(-1e+300)"));
         assert_eq!(js_number_literal(f64::NAN), None);
+        assert_eq!(js_number(-f64::NAN), "NaN");
         assert_eq!(js_number_expr(f64::NAN), "NaN");
         assert_eq!(js_number_expr(f64::INFINITY), "Infinity");
         assert_eq!(js_number_expr(f64::NEG_INFINITY), "(-Infinity)");

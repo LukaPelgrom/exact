@@ -92,6 +92,32 @@ fn vertical_line_centers_split_odd_leading_from_the_right() {
     }
 }
 
+#[test]
+fn a_line_spanning_a_float_ignores_zero_outer_height() {
+    for solvers in [registry, all_solvers] {
+        for (height, x) in [(0., 0), (1., 30)] {
+            let mut tree = SimpleTree::default();
+            let root = tree.insert(None, block());
+            tree.insert(Some(root), sized(100., 10.));
+            let mut float = sized(30., height);
+            float.float = FloatSide::Left;
+            tree.insert(Some(root), float);
+            let mut paragraph = block();
+            paragraph.margin[0] = LengthValue::Px(-5.);
+            let paragraph = tree.insert(Some(root), paragraph);
+            tree.set_text(paragraph, "a".into());
+            let mut job = LayoutReleases::default().into_job(1, 1, tree, solvers());
+            job.start(root, space(100), Solver::Block).unwrap();
+            let root = bounded(&mut job, 1, 10_000).unwrap().root;
+            let root = job.arena().get(root);
+            let text = root.children.get(2).unwrap();
+            assert_eq!(text.offset.y, px(5));
+            let lines = line_summaries(job.arena(), &job.arena().get(text.fragment));
+            assert_eq!(lines[0].1, px(x));
+        }
+    }
+}
+
 /// A paragraph of zero width beside a float finishes, with shape
 /// exclusions enabled and disabled, and both give the same lines.
 #[test]

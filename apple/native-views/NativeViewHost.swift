@@ -254,10 +254,10 @@ extension SessionView {
 }
 
 #if canImport(UIKit)
-  // Adding, reparenting, or removing either a native view container or an ordinary
-  // scroll view can change whether a route has a lone native root scroll candidate.
+  // A text view scrolls its own text. It can sit beside a page list when
+  // a layout-only field wrapper has no UIKit view of its own.
   @MainActor func affectsNativeRootScroll(_ session: SessionView, _ view: UIView) -> Bool {
-    view is SceneNativeViewContainer || view is UIScrollView
+    view is SceneNativeViewContainer || (view is UIScrollView && !(view is UITextView))
   }
 
   // A lone native list directly under a route with no competing scroll view is
@@ -268,7 +268,7 @@ extension SessionView {
     }
     if root is UIScrollView { return nil }
     var candidate: UIScrollView?
-    for view in root?.subviews ?? [] {
+    for view in root?.subviews ?? [] where affectsNativeRootScroll(session, view) {
       if view is UIScrollView { return nil }
       guard let container = view as? SceneNativeViewContainer,
         let scroll = container.instance?.view as? UIScrollView

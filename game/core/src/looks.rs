@@ -474,8 +474,18 @@ impl Looks {
             keys.push(key);
         }
         self.prepare(self.serial);
-        for key in old.iter().filter(|key| !keys.contains(key)) {
-            self.remove(key, None, delta);
+        // Stable views and append-only changes need only one linear pass.
+        // On churn, index references rather than sorting the declarations:
+        // both publication order and the order of removals are observable.
+        let shared = old.iter().zip(&keys).take_while(|(a, b)| a == b).count();
+        if shared < old.len() {
+            let mut retained: Vec<_> = keys.iter().collect();
+            retained.sort_unstable();
+            for key in &old[shared..] {
+                if retained.binary_search(&key).is_err() {
+                    self.remove(key, None, delta);
+                }
+            }
         }
         self.reserve_publish();
         self.finish_overlay_batch();

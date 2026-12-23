@@ -14,11 +14,7 @@ use exact_auth_door::{
 };
 use exact_auth_oauth::AuthError;
 use exact_engine_api::{Engine, Reply};
-use exact_engine_origin::{Collecting, Origin};
-use exact_origin_state::{
-    time::{launching_with, WallPoll},
-    Draws,
-};
+use exact_origin_state::time::{launching_with, WallPoll};
 use exact_secrets::LeasedBackend;
 pub use product::run as run_product;
 #[cfg(feature = "script")]
@@ -474,18 +470,7 @@ fn run<B: LeasedBackend + 'static>(
     let row = font.row;
     let opener: exact_auth_door::Opener = Rc::new(move |selection, launch| {
         let links = api::account::links(selection.plan().plan());
-        Collecting::from_styled_selection(
-            selection,
-            1,
-            Box::new(font.measurer()),
-            viewport(size),
-            links,
-            Origin {
-                app_id: launch.app_id,
-                epoch: launch.epoch,
-                draws: Draws::Live(Box::new(origin::draw)),
-            },
-        )
+        origin::open_collecting(selection, &font, size, links, launch)
     });
     let tx = channels.input.clone();
     let wake = Arc::new(move || {

@@ -17,7 +17,7 @@ const CANVAS_ROTATION: &str =
 const ANDROID_DETENT: &str =
     "Remove `navigationDetent` from this element. Android applies it only to `dialog` sheets.";
 
-fn check_actor(
+fn check_standalone(
     request: &Request,
     host: &str,
     plan: &exact_plan::Plan,
@@ -25,7 +25,7 @@ fn check_actor(
 ) -> Result<(), String> {
     let Some((manifest, _)) = map
         .admitted_manifest()
-        .filter(|(m, _)| m.data_actor().is_some())
+        .filter(|(m, _)| m.data_actor().is_some() || m.frame_health_core())
     else {
         return Ok(());
     };
@@ -36,13 +36,17 @@ fn check_actor(
         && !flag("export-host-pack")
         && !flag("allow-unpinned-host-pack")
         && std::env::var_os("EXACT_TOOLCHAIN_ROOT").is_none();
-    manifest.admit_data_actor(
-        standalone,
-        !flag("release") && arg("profile").unwrap_or("direct") == "direct",
+    let release = flag("release");
+    let direct = arg("profile").unwrap_or("direct") == "direct";
+    manifest.admit_data_actor(standalone, !release && direct)?;
+    manifest.admit_frame_health_host(
+        host == "ios" && standalone && direct && arg("sign-identity").is_none(),
     )?;
-    if host == "ios" {
+    if host == "ios" && !release {
         exact_apple_stamp::classify::standalone_sdk(arg("sdk"), flag("unsigned"))?;
-        exact_apple_tool::build::actor::check(plan, map)?;
+        if manifest.data_actor().is_some() {
+            exact_apple_tool::build::actor::check(plan, map)?;
+        }
     }
     Ok(())
 }
@@ -151,24 +155,15 @@ pub(super) fn configured(request: &Request, target: &str, stdin: bool) -> Option
         .into_iter()
         .filter(|&host| manifest.json["host"][host].is_object())
         .collect::<Vec<_>>();
-    if hosts.is_empty() && manifest.data_actor().is_some() {
+    if hosts.is_empty() && (manifest.data_actor().is_some() || manifest.frame_health_core()) {
         hosts.push("ios");
     }
     if hosts.is_empty() {
         return None;
     }
-    let buffer = if stdin {
-        match read_bounded_stdin(std::io::stdin(), MAX_CHECK_STDIN_BYTES) {
-            Ok(text) => Some(text),
-            Err(e) => {
-                return Some(Outcome::refused(vec![Diagnostic::new(
-                    ids::CLI_INTERNAL,
-                    format!("cannot read stdin: {e}"),
-                )]))
-            }
-        }
-    } else {
-        None
+    let buffer = match stdin.then(check_stdin).transpose() {
+        Ok(text) => text,
+        Err(out) => return Some(out),
     };
     let run = |host| {
         let mut check = request.clone();
@@ -238,6 +233,19 @@ fn compiler_diagnostic(id: Id, err: &contract::CompileError) -> Diagnostic {
     }
 }
 
+/// Share the source index across findings for one file.
+pub(super) fn located<'a>(
+    file: &str,
+    text: &'a str,
+) -> impl FnMut(&contract::CompileError) -> Diagnostic + 'a {
+    let mut locate = contract::edits::diagnostic_ranges(file.into(), text);
+    move |err| {
+        let mut diag = compiler_diagnostic(ids::CHECK_FINDING, err);
+        diag.range = locate(err.span);
+        diag
+    }
+}
+
 pub(super) fn check_source(
     request: &Request,
     target: &str,
@@ -257,14 +265,9 @@ pub(super) fn check_source(
             None => contract::check_path(&path),
         }
     } else if stdin {
-        let buf = match read_bounded_stdin(std::io::stdin(), MAX_CHECK_STDIN_BYTES) {
+        let buf = match check_stdin() {
             Ok(s) => s,
-            Err(e) => {
-                return Outcome::refused(vec![Diagnostic::new(
-                    ids::CLI_INTERNAL,
-                    format!("cannot read stdin: {e}"),
-                )]);
-            }
+            Err(out) => return out,
         };
         contract::check_path_source(&path, &buf)
     } else {
@@ -354,21 +357,11 @@ pub(super) fn check_source(
 
     let mut ranges = std::collections::BTreeMap::<&Path, _>::new();
     let mut locate = |file, text, span: contract_syntax::Span| {
-        let (relative, lookup) = ranges.entry(file).or_insert_with_key(|path| {
-            (
-                rel_display(&request.cwd, &path.to_string_lossy()),
-                contract::edits::span_ranges(text),
-            )
+        let lookup = ranges.entry(file).or_insert_with_key(|path| {
+            let name = rel_display(&request.cwd, &path.to_string_lossy());
+            contract::edits::diagnostic_ranges(name, text)
         });
-        let (start, end) = lookup(span)?;
-        let prefix = text[..start].rsplit('\n').next().unwrap();
-        Some(Range {
-            file: relative.clone(),
-            start,
-            end,
-            line: span.line as usize,
-            column: prefix.chars().count() + 1,
-        })
+        lookup(span)
     };
     for item in &report.diagnostics {
         let err = &item.error;
@@ -430,7 +423,29 @@ pub(super) fn check_source(
             }
         }
         let app_dir = map.compiled_app_root();
-        if let Err(why) = check_actor(request, host, &plan, map) {
+        let manifest_file;
+        if let Some((manifest, bytes)) = map.admitted_manifest().filter(|_| host == "android") {
+            let world = manifest.json.pointer("/worlds/world").is_some();
+            match exact_android_tool::minimum_sdk(&manifest.json, world) {
+                // Packaging checks these alongside the libraries produced by Gradle.
+                Ok(api) if request.verb == "check" || request.flags.get("plan") == Some(&true) => {
+                    if let Err(message) = exact_android_tool::check_manifests(&plan, app_dir, api) {
+                        findings.push(Diagnostic::new(ids::CHECK_FINDING, message));
+                    }
+                }
+                Ok(_) => {}
+                Err(message) => {
+                    manifest_file = app_dir.join("app.json");
+                    let mut finding = Diagnostic::new(ids::CHECK_FINDING, message);
+                    finding.range =
+                        contract::Manifest::android_minimum_span(bytes).and_then(|span| {
+                            locate(&manifest_file, std::str::from_utf8(bytes).ok()?, span)
+                        });
+                    findings.push(finding);
+                }
+            }
+        }
+        if let Err(why) = check_standalone(request, host, &plan, map) {
             findings.push(Diagnostic::new(ids::CHECK_FINDING, why));
         }
         let ctx = admit::AdmissionContext {
@@ -525,6 +540,9 @@ pub(super) fn check_source(
                         "The preview cannot report whether a URL opened. Call openURL(url).".into(),
                     ),
                     (true, _, _) => None,
+                    (_, "ios", "style-binding.computed") => {
+                        exact_core_link::uikit_filter_repair(&plan, missing[k], sites.get(k)?)
+                    }
                     (_, "android", "command.openURL.reply") => {
                         android_url.as_ref().map(|(_, message)| message.clone())
                     }
@@ -542,7 +560,8 @@ pub(super) fn check_source(
         }
         if host == "android" && request.verb == "check" {
             for (file, text, span) in map.modal_detents() {
-                let message = "Android does not yet apply the sheet heights declared by `detents` on modal routes.";
+                let message =
+                    "Android does not yet apply the sheet heights declared on modal routes.";
                 let mut warning =
                     Diagnostic::new(ids::CHECK_WARNING, message).actual("route.detents");
                 warning.range = locate(file, text, span);
@@ -571,32 +590,28 @@ pub(super) fn check_source(
                 }
             }
         } else if host == "android" {
+            if let Err(message) = exact_js_ts_build::calls::check_android(app_dir) {
+                refuse(message, Some("exact:http".into()), None, Default::default());
+            }
             if request.verb == "build" && request.string("host-pack").is_some() {
-                for (present, feature) in [
-                    (exact_core_plan::has_app_sources(&plan), "app sources"),
-                    (
-                        exact_core_link::plan_uses_native_views(&plan),
-                        "native views",
-                    ),
-                ] {
-                    if present {
-                        refuse(
-                            format!("Android host packs do not support {feature}."),
-                            None,
-                            Some("Build this app on macOS or Linux without --host-pack.".into()),
-                            Default::default(),
-                        );
-                    }
+                let mut unsupported = |feature: &str| {
+                    refuse(
+                        format!("Android host packs do not support {feature}."),
+                        None,
+                        Some("Build this app on macOS or Linux without --host-pack.".into()),
+                        Default::default(),
+                    );
+                };
+                if exact_core_plan::has_app_sources(&plan) {
+                    unsupported("app sources");
+                }
+                if exact_core_link::plan_uses_native_views(&plan) {
+                    unsupported("native views");
                 }
             }
             if plan.account_call().is_some() {
                 if let Err(reason) = exact_android_tool::account_provider(app_dir) {
-                    refuse(
-                        reason,
-                        Some("auth.android".into()),
-                        None,
-                        Default::default(),
-                    );
+                    refuse(reason, Some("auth.android".into()), None, [].into());
                 }
             }
             for issue in exact_core_link::android_presenter_refusals(&plan) {
@@ -642,7 +657,7 @@ pub(super) fn check_source(
             }
             if let Some((key, message)) = android_url {
                 if is_origin || key != "command.openURL.reply" {
-                    refuse(message, Some(key.into()), None, Default::default());
+                    refuse(message, Some(key.into()), None, [].into());
                 }
             }
         } else if host == "macos" {
@@ -662,12 +677,7 @@ pub(super) fn check_source(
             if let Err(message) =
                 exact_core_link::app_clipboard_writer(&plan, &app_dir.join("app.json"))
             {
-                refuse(
-                    message,
-                    Some("command.copyText".into()),
-                    None,
-                    Default::default(),
-                );
+                refuse(message, Some("command.copyText".into()), None, [].into());
             }
         }
         for r in ios_refusals {
@@ -686,30 +696,33 @@ pub(super) fn check_source(
     } else {
         unmapped.join("\n")
     };
-    if let Some((message, _)) = &activities {
+    let mut result = json!({ "file": target, "ok": overall_ok, "errors": error_count, "holes": holes, "grammar": null });
+    if let Some((message, report)) = activities {
         text.push('\n');
-        text.push_str(message);
+        text.push_str(&message);
+        result["activities"] = report;
     }
     if let Some(profile) = regions {
         text.push('\n');
         text.push_str(&profile.summary());
+        result["regions"] = profile.report();
     }
-    let mut out = Outcome::new(
-        json!({ "file": target, "ok": overall_ok, "errors": error_count, "holes": holes, "grammar": null }),
-        text,
-    );
-    if let Some((_, report)) = activities {
-        out.result["activities"] = report;
-    }
-    if let Some(profile) = regions {
-        out.result["regions"] = profile.report();
-    }
+    let mut out = Outcome::new(result, text);
     out.findings = findings;
     out
 }
 
 /// Maximum bytes accepted from `stdin` for `exact check --stdin` (16 MiB).
 const MAX_CHECK_STDIN_BYTES: usize = 16 * 1024 * 1024;
+
+fn check_stdin() -> Result<String, Outcome> {
+    read_bounded_stdin(std::io::stdin(), MAX_CHECK_STDIN_BYTES).map_err(|e| {
+        Outcome::refused(vec![Diagnostic::new(
+            ids::CLI_INTERNAL,
+            format!("cannot read stdin: {e}"),
+        )])
+    })
+}
 
 fn read_bounded_stdin<R: std::io::Read>(reader: R, limit: usize) -> std::io::Result<String> {
     use std::io::Read as _;

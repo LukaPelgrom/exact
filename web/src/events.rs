@@ -3,37 +3,19 @@ use crate::control_emission::{choose, optional, pick, RowHooks};
 use exact_plan::{BindingsRow, EventKind, HandlersRow, NodesRow, Plan};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Carried {
+    /// Fixed arguments need no specialization for controls, windows or data flow.
+    Fixed(&'static [&'static str]),
     None,
     Text,
     Control,
     Selection,
-    Select,
     Checked,
     Files,
     Number,
     Key,
-    Hover,
     Scroll,
-    Wheel,
-    Resize,
-    Pointer,
-    Intersection,
     Location,
-    HeightRelease,
-    DetentRelease,
-    TransformRelease,
-    TransformGeometry,
-    PanRelease,
-    ReorderDrop,
-    MediaTime,
-    MediaDuration,
     ImageError,
-    MediaError,
-    MediaFullscreen,
-    Toggle,
-    Mouse,
-    Focus,
-    Message,
     Drag,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -66,34 +48,55 @@ pub(crate) enum Disposition {
     Lowered(Lowered),
     Refused(&'static str),
 }
+
+const POINTER_ARGS: &[&str] = &["pointerPayload(e)"];
+const INTERSECTION_ARGS: &[&str] = &["[e.isIntersecting,e.intersectionRatio]"];
+const TRANSFORM_RELEASE_ARGS: &[&str] = &[
+    "e.detail[0]",
+    "e.detail[1]",
+    "e.detail[2]",
+    "e.detail[3]",
+    "e.detail[4]",
+    "e.detail[5]",
+];
+const TRANSFORM_GEOMETRY_ARGS: &[&str] =
+    &["e.detail[0]", "e.detail[1]", "e.detail[2]", "e.detail[3]"];
+const PAN_RELEASE_ARGS: &[&str] = &["e.detail[0]", "e.detail[1]"];
+const MEDIA_TIME_ARGS: &[&str] = &["Number.isFinite(e.target?.currentTime)?e.target.currentTime:0"];
+const MEDIA_DURATION_ARGS: &[&str] = &["Number.isFinite(e.target?.duration)?e.target.duration:0"];
+const MEDIA_ERROR_ARGS: &[&str] = &["e.message??e.mediaError??mediaErrorCode(e.target)"];
+const MOUSE_ARGS: &[&str] =
+    &["[!!e.shiftKey,!!e.ctrlKey,!!e.altKey,!!e.metaKey,e.clientX??0,e.clientY??0,e.detail??0]"];
+const FOCUS_ARGS: &[&str] = &["[e.target.id??'',e.relatedTarget?.id||null]"];
+
 #[rustfmt::skip]
 #[deny(unreachable_patterns)]
 pub(crate) const fn disposition(kind: EventKind) -> Disposition {
     use EventKind as E;
     match kind {
-        E::Press => Disposition::Lowered(Lowered { dom: "click", inline: true, carried: Carried::Mouse, attachment: Attachment::Listener }),
+        E::Press => Disposition::Lowered(Lowered { dom: "click", inline: true, carried: Carried::Fixed(MOUSE_ARGS), attachment: Attachment::Listener }),
         E::Change => Disposition::Lowered(Lowered { dom: "change", inline: false, carried: Carried::Control, attachment: Attachment::Listener }),
-        E::Hover => Disposition::Lowered(Lowered { dom: "pointerenter", inline: false, carried: Carried::Hover, attachment: Attachment::Hover }),
+        E::Hover => Disposition::Lowered(Lowered { dom: "pointerenter", inline: false, carried: Carried::Fixed(&["e.type==='pointerenter'"]), attachment: Attachment::Hover }),
         E::Focus => Disposition::Lowered(Lowered { dom: "focus", inline: false, carried: Carried::None, attachment: Attachment::Listener }),
         E::Blur => Disposition::Lowered(Lowered { dom: "blur", inline: false, carried: Carried::None, attachment: Attachment::Listener }),
         E::Key => Disposition::Lowered(Lowered { dom: "keydown", inline: false, carried: Carried::Key, attachment: Attachment::Listener }),
         E::Submit => Disposition::Lowered(Lowered { dom: "submit", inline: false, carried: Carried::None, attachment: Attachment::Form }),
         E::Load => Disposition::Lowered(Lowered { dom: "load", inline: false, carried: Carried::None, attachment: Attachment::Listener }),
-        E::Message => Disposition::Lowered(Lowered { dom: "message", inline: false, carried: Carried::Message, attachment: Attachment::Listener }),
-        E::Contextmenu => Disposition::Lowered(Lowered { dom: "contextmenu", inline: false, carried: Carried::Pointer, attachment: Attachment::Listener }),
+        E::Message => Disposition::Lowered(Lowered { dom: "message", inline: false, carried: Carried::Fixed(&["e.data==null?'':String(e.data)"]), attachment: Attachment::Listener }),
+        E::Contextmenu => Disposition::Lowered(Lowered { dom: "contextmenu", inline: false, carried: Carried::Fixed(POINTER_ARGS), attachment: Attachment::Listener }),
         E::Dblclick => Disposition::Lowered(Lowered { dom: "dblclick", inline: false, carried: Carried::None, attachment: Attachment::Gesture }),
         E::Swiperight => Disposition::Lowered(Lowered { dom: "swiperight", inline: false, carried: Carried::None, attachment: Attachment::Gesture }),
         E::Scroll => Disposition::Lowered(Lowered { dom: "scroll", inline: false, carried: Carried::Scroll, attachment: Attachment::Frame }),
         E::Navigate => Disposition::Lowered(Lowered { dom: "navigate", inline: false, carried: Carried::Location, attachment: Attachment::Navigation }),
-        E::Heightrelease => Disposition::Lowered(Lowered { dom: "heightrelease", inline: false, carried: Carried::HeightRelease, attachment: Attachment::HeightDrag }),
-        E::Transformgeometry => Disposition::Lowered(Lowered { dom: "transformgeometry", inline: false, carried: Carried::TransformGeometry, attachment: Attachment::Gesture }),
-        E::Transformrelease => Disposition::Lowered(Lowered { dom: "transformrelease", inline: false, carried: Carried::TransformRelease, attachment: Attachment::Gesture }),
-        E::Reorderdrop => Disposition::Lowered(Lowered { dom: "reorderdrop", inline: false, carried: Carried::ReorderDrop, attachment: Attachment::Reorder }),
+        E::Heightrelease => Disposition::Lowered(Lowered { dom: "heightrelease", inline: false, carried: Carried::Fixed(&["e.height", "e.velocity"]), attachment: Attachment::HeightDrag }),
+        E::Transformgeometry => Disposition::Lowered(Lowered { dom: "transformgeometry", inline: false, carried: Carried::Fixed(TRANSFORM_GEOMETRY_ARGS), attachment: Attachment::Gesture }),
+        E::Transformrelease => Disposition::Lowered(Lowered { dom: "transformrelease", inline: false, carried: Carried::Fixed(TRANSFORM_RELEASE_ARGS), attachment: Attachment::Gesture }),
+        E::Reorderdrop => Disposition::Lowered(Lowered { dom: "reorderdrop", inline: false, carried: Carried::Fixed(&["e.item", "e.before", "[e.from,e.to]"]), attachment: Attachment::Reorder }),
         E::Reachstart => Disposition::Lowered(Lowered { dom: "reachstart", inline: false, carried: Carried::None, attachment: Attachment::Edge }),
         E::Reachend => Disposition::Lowered(Lowered { dom: "reachend", inline: false, carried: Carried::None, attachment: Attachment::Edge }),
         E::Loadedmetadata => Disposition::Lowered(Lowered { dom: "loadedmetadata", inline: false, carried: Carried::None, attachment: Attachment::Listener }),
-        E::Durationchange => Disposition::Lowered(Lowered { dom: "durationchange", inline: false, carried: Carried::MediaDuration, attachment: Attachment::Listener }),
-        E::Timeupdate => Disposition::Lowered(Lowered { dom: "timeupdate", inline: false, carried: Carried::MediaTime, attachment: Attachment::Listener }),
+        E::Durationchange => Disposition::Lowered(Lowered { dom: "durationchange", inline: false, carried: Carried::Fixed(MEDIA_DURATION_ARGS), attachment: Attachment::Listener }),
+        E::Timeupdate => Disposition::Lowered(Lowered { dom: "timeupdate", inline: false, carried: Carried::Fixed(MEDIA_TIME_ARGS), attachment: Attachment::Listener }),
         E::Play => Disposition::Lowered(Lowered { dom: "play", inline: false, carried: Carried::None, attachment: Attachment::Listener }),
         E::Playing => Disposition::Lowered(Lowered { dom: "playing", inline: false, carried: Carried::None, attachment: Attachment::Listener }),
         E::Pause => Disposition::Lowered(Lowered { dom: "pause", inline: false, carried: Carried::None, attachment: Attachment::Listener }),
@@ -103,40 +106,40 @@ pub(crate) const fn disposition(kind: EventKind) -> Disposition {
         E::Seeked => Disposition::Lowered(Lowered { dom: "seeked", inline: false, carried: Carried::None, attachment: Attachment::Listener }),
         E::Ratechange => Disposition::Lowered(Lowered { dom: "ratechange", inline: false, carried: Carried::None, attachment: Attachment::Listener }),
         E::Volumechange => Disposition::Lowered(Lowered { dom: "volumechange", inline: false, carried: Carried::None, attachment: Attachment::Listener }),
-        E::Error => Disposition::Lowered(Lowered { dom: "error", inline: false, carried: Carried::MediaError, attachment: Attachment::Listener }),
+        E::Error => Disposition::Lowered(Lowered { dom: "error", inline: false, carried: Carried::Fixed(MEDIA_ERROR_ARGS), attachment: Attachment::Listener }),
         E::Canplay => Disposition::Lowered(Lowered { dom: "canplay", inline: false, carried: Carried::None, attachment: Attachment::Listener }),
         E::Pancancel => Disposition::Lowered(Lowered { dom: "pancancel", inline: false, carried: Carried::None, attachment: Attachment::LayoutPan }),
-        E::Pan => Disposition::Lowered(Lowered { dom: "pan", inline: false, carried: Carried::PanRelease, attachment: Attachment::LayoutPan }),
-        E::Select => Disposition::Lowered(Lowered { dom: "select", inline: false, carried: Carried::Select, attachment: Attachment::Listener }),
+        E::Pan => Disposition::Lowered(Lowered { dom: "pan", inline: false, carried: Carried::Fixed(PAN_RELEASE_ARGS), attachment: Attachment::LayoutPan }),
+        E::Select => Disposition::Lowered(Lowered { dom: "select", inline: false, carried: Carried::Selection, attachment: Attachment::Listener }),
         E::Refresh => Disposition::Lowered(Lowered { dom: "refresh", inline: false, carried: Carried::None, attachment: Attachment::Listener }),
         E::Input => Disposition::Lowered(Lowered { dom: "input", inline: true, carried: Carried::Text, attachment: Attachment::Listener }),
         E::Cancel => Disposition::Lowered(Lowered { dom: "cancel", inline: false, carried: Carried::None, attachment: Attachment::Listener }),
-        E::Panrelease => Disposition::Lowered(Lowered { dom: "panrelease", inline: false, carried: Carried::PanRelease, attachment: Attachment::LayoutPan }),
-        E::Pointerdown => Disposition::Lowered(Lowered { dom: "pointerdown", inline: false, carried: Carried::Pointer, attachment: Attachment::Pointer }),
-        E::Pointerup => Disposition::Lowered(Lowered { dom: "pointerup", inline: false, carried: Carried::Pointer, attachment: Attachment::Pointer }),
-        E::Pointermove => Disposition::Lowered(Lowered { dom: "pointermove", inline: false, carried: Carried::Pointer, attachment: Attachment::Pointer }),
+        E::Panrelease => Disposition::Lowered(Lowered { dom: "panrelease", inline: false, carried: Carried::Fixed(PAN_RELEASE_ARGS), attachment: Attachment::LayoutPan }),
+        E::Pointerdown => Disposition::Lowered(Lowered { dom: "pointerdown", inline: false, carried: Carried::Fixed(POINTER_ARGS), attachment: Attachment::Pointer }),
+        E::Pointerup => Disposition::Lowered(Lowered { dom: "pointerup", inline: false, carried: Carried::Fixed(POINTER_ARGS), attachment: Attachment::Pointer }),
+        E::Pointermove => Disposition::Lowered(Lowered { dom: "pointermove", inline: false, carried: Carried::Fixed(POINTER_ARGS), attachment: Attachment::Pointer }),
         E::Copy => Disposition::Refused("copy needs its own web delivery mechanism"),
         E::Cut => Disposition::Refused("cut needs its own web delivery mechanism"),
-        E::Paste => Disposition::Refused("paste needs its own web delivery mechanism"),
+        E::Paste => Disposition::Refused("paste reaches no handler on the web yet. Read pasted text with input or change"),
         E::Selectionchange => Disposition::Lowered(Lowered { dom: "selectionchange", inline: false, carried: Carried::Selection, attachment: Attachment::Listener }),
         E::Beforeunload => Disposition::Lowered(Lowered { dom: "beforeunload", inline: false, carried: Carried::None, attachment: Attachment::Window }),
-        E::Wheel => Disposition::Lowered(Lowered { dom: "wheel", inline: false, carried: Carried::Wheel, attachment: Attachment::Listener }),
+        E::Wheel => Disposition::Lowered(Lowered { dom: "wheel", inline: false, carried: Carried::Fixed(&["wheelPayload(e)"]), attachment: Attachment::Listener }),
         E::Drop => Disposition::Lowered(Lowered { dom: "drop", inline: false, carried: Carried::Drag, attachment: Attachment::Listener }),
-        E::Resize => Disposition::Lowered(Lowered { dom: "resize", inline: false, carried: Carried::Resize, attachment: Attachment::Resize }),
+        E::Resize => Disposition::Lowered(Lowered { dom: "resize", inline: false, carried: Carried::Fixed(&["e.width", "e.height"]), attachment: Attachment::Resize }),
         E::Seekbackward => Disposition::Refused("seekbackward needs its own web delivery mechanism"),
         E::Seekforward => Disposition::Refused("seekforward needs its own web delivery mechanism"),
         E::Seekto => Disposition::Refused("seekto needs its own web delivery mechanism"),
         E::Previoustrack => Disposition::Refused("previoustrack needs its own web delivery mechanism"),
         E::Nexttrack => Disposition::Refused("nexttrack needs its own web delivery mechanism"),
         E::Stop => Disposition::Refused("stop needs its own web delivery mechanism"),
-        E::Fullscreenchange => Disposition::Lowered(Lowered { dom: "fullscreenchange", inline: false, carried: Carried::MediaFullscreen, attachment: Attachment::Listener }),
+        E::Fullscreenchange => Disposition::Lowered(Lowered { dom: "fullscreenchange", inline: false, carried: Carried::Fixed(&["document.fullscreenElement===e.target"]), attachment: Attachment::Listener }),
         E::Keyup => Disposition::Lowered(Lowered { dom: "keyup", inline: false, carried: Carried::Key, attachment: Attachment::Listener }),
         E::Keycapture => Disposition::Lowered(Lowered { dom: "keydown", inline: false, carried: Carried::Key, attachment: Attachment::Capture }),
-        E::Intersect => Disposition::Lowered(Lowered { dom: "intersect", inline: false, carried: Carried::Intersection, attachment: Attachment::Intersection }),
-        E::Focusin => Disposition::Lowered(Lowered { dom: "focusin", inline: false, carried: Carried::Focus, attachment: Attachment::Listener }),
-        E::Focusout => Disposition::Lowered(Lowered { dom: "focusout", inline: false, carried: Carried::Focus, attachment: Attachment::Listener }),
+        E::Intersect => Disposition::Lowered(Lowered { dom: "intersect", inline: false, carried: Carried::Fixed(INTERSECTION_ARGS), attachment: Attachment::Intersection }),
+        E::Focusin => Disposition::Lowered(Lowered { dom: "focusin", inline: false, carried: Carried::Fixed(FOCUS_ARGS), attachment: Attachment::Listener }),
+        E::Focusout => Disposition::Lowered(Lowered { dom: "focusout", inline: false, carried: Carried::Fixed(FOCUS_ARGS), attachment: Attachment::Listener }),
         E::Close => Disposition::Lowered(Lowered { dom: "close", inline: false, carried: Carried::None, attachment: Attachment::Listener }),
-        E::Toggle => Disposition::Lowered(Lowered { dom: "toggle", inline: false, carried: Carried::Toggle, attachment: Attachment::Listener }),
+        E::Toggle => Disposition::Lowered(Lowered { dom: "toggle", inline: false, carried: Carried::Fixed(&["[e.oldState,e.newState]"]), attachment: Attachment::Listener }),
         E::Keyboardgeometrychange => Disposition::Refused("keyboardgeometrychange requires a host keyboard geometry source"),
         E::Scrollend => Disposition::Lowered(Lowered { dom: "scrollend", inline: false, carried: Carried::None, attachment: Attachment::Listener }),
         E::Beforeinput => Disposition::Refused("beforeinput needs its own web delivery mechanism"),
@@ -160,7 +163,7 @@ pub(crate) const fn disposition(kind: EventKind) -> Disposition {
         E::Swipeleft => Disposition::Lowered(Lowered { dom: "swipeleft", inline: false, carried: Carried::None, attachment: Attachment::Gesture }),
         E::Scrolldragstart => Disposition::Refused("scrolldragstart needs its own web delivery mechanism"),
         E::Scrolldragend => Disposition::Refused("scrolldragend needs its own web delivery mechanism"),
-        E::Detentrelease => Disposition::Lowered(Lowered { dom: "detentrelease", inline: false, carried: Carried::DetentRelease, attachment: Attachment::Gesture }),
+        E::Detentrelease => Disposition::Lowered(Lowered { dom: "detentrelease", inline: false, carried: Carried::Fixed(&["e.target", "e.velocity"]), attachment: Attachment::Gesture }),
         E::Longpress => Disposition::Lowered(Lowered { dom: "longpress", inline: false, carried: Carried::None, attachment: Attachment::Gesture }),
     }
 }
@@ -210,7 +213,7 @@ pub(crate) fn replace_once(
     Ok([&source[..hook.start], replacement, &source[hook.end..]].concat())
 }
 
-fn unique_hook(source: &str, anchor: &str) -> Result<std::ops::Range<usize>, String> {
+pub(crate) fn unique_hook(source: &str, anchor: &str) -> Result<std::ops::Range<usize>, String> {
     let mut matches = source.match_indices(anchor);
     let (Some((at, _)), None) = (matches.next(), matches.next()) else {
         return Err(format!(
@@ -218,6 +221,18 @@ fn unique_hook(source: &str, anchor: &str) -> Result<std::ops::Range<usize>, Str
         ));
     };
     Ok(at..at + anchor.len())
+}
+
+/// For scripts whose full-line comments are for the publisher alone.
+pub(crate) fn compact_script(source: &str) -> String {
+    let mut out = String::with_capacity(source.len());
+    out.extend(
+        source
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.starts_with("//")),
+    );
+    out
 }
 
 pub(crate) trait Template {
@@ -262,7 +277,8 @@ pub(crate) fn arguments(
 ) -> Result<Vec<&'static str>, String> {
     const INPUT_DETAIL: &str = "e.selection??((v,t)=>[e.target.value??t.value,!!(e.target.checked??t.checked),t.selectionStart??0,t.selectionEnd??0,t.selectionDirection??'none',v.inputType??'',v.data??null,!!v.cancelable,!!(v.isComposing||t.composing||t._eventComposing)])(e.raw??e,e.field??e.target)";
     let values: &[&str] = match row.carried {
-        Carried::Selection | Carried::Select => &[INPUT_DETAIL],
+        Carried::Fixed(values) => values,
+        Carried::Selection => &[INPUT_DETAIL],
         Carried::None => &[],
         Carried::Location => &["e.location"],
         Carried::Text => &[crate::control_emission::PAYLOAD, INPUT_DETAIL],
@@ -274,34 +290,8 @@ pub(crate) fn arguments(
             "e.key",
             "[e.key,e.shiftKey,e.ctrlKey,e.altKey,e.metaKey,e.code,e.repeat,!!(e.isComposing||e.keyCode===229)]",
         ],
-        Carried::Hover => &["e.type==='pointerenter'"],
-        Carried::Intersection => &["[e.isIntersecting,e.intersectionRatio]"],
-        Carried::HeightRelease => &["e.height", "e.velocity"],
-        Carried::DetentRelease => &["e.target", "e.velocity"],
-        Carried::TransformRelease => &[
-            "e.detail[0]",
-            "e.detail[1]",
-            "e.detail[2]",
-            "e.detail[3]",
-            "e.detail[4]",
-            "e.detail[5]",
-        ],
-        Carried::TransformGeometry => &["e.detail[0]", "e.detail[1]", "e.detail[2]", "e.detail[3]"],
-        Carried::PanRelease => &["e.detail[0]", "e.detail[1]"],
-        Carried::ReorderDrop => &["e.item", "e.before", "[e.from,e.to]"],
-        Carried::MediaTime => &["Number.isFinite(e.target?.currentTime)?e.target.currentTime:0"],
-        Carried::MediaDuration => &["Number.isFinite(e.target?.duration)?e.target.duration:0"],
         Carried::ImageError => &["'error'"],
-        Carried::MediaError => &["e.message??e.mediaError??mediaErrorCode(e.target)"],
-        Carried::MediaFullscreen => &["document.fullscreenElement===e.target"],
-        Carried::Mouse => &["[!!e.shiftKey,!!e.ctrlKey,!!e.altKey,!!e.metaKey,e.clientX??0,e.clientY??0,e.detail??0]"],
-        Carried::Focus => &["[e.target.id??'',e.relatedTarget?.id||null]"],
-        Carried::Toggle => &["[e.oldState,e.newState]"],
-        Carried::Message => &["e.data==null?'':String(e.data)"],
         Carried::Drag => &["[e.offsetX,e.offsetY,e.picked.map(f=>f.path),e.shiftKey,e.ctrlKey,e.altKey,e.metaKey,e.clientX,e.clientY,e.types,[]]"],
-        Carried::Pointer => &["pointerPayload(e)"],
-        Carried::Wheel => &["wheelPayload(e)"],
-        Carried::Resize => &["e.width", "e.height"],
         Carried::Scroll if window && count == 3 => &[
             "e.target.scrollLeft",
             "e.target.scrollTop",
@@ -372,13 +362,15 @@ pub(crate) fn dataset(binding: &BindingsRow) -> bool {
 }
 
 pub(crate) fn dataset_mentions(plan: &Plan, binding: &BindingsRow, word: &str) -> bool {
-    dataset(binding)
-        && exact_plan::bytecode::instructions(plan.code(binding.expr)).any(|ins| {
-            ins.is_ok_and(|i| {
-                i.op == exact_plan::Opcode::Str
-                    && plan.str(exact_plan::StrId(i.args[0] as u32)) == word
-            })
+    dataset(binding) && mentions(plan, binding, word)
+}
+
+fn mentions(plan: &Plan, binding: &BindingsRow, word: &str) -> bool {
+    exact_plan::bytecode::instructions(plan.code(binding.expr)).any(|ins| {
+        ins.is_ok_and(|i| {
+            i.op == exact_plan::Opcode::Str && plan.str(exact_plan::StrId(i.args[0] as u32)) == word
         })
+    })
 }
 
 pub(crate) fn layout_pan(plan: &Plan) -> bool {
@@ -409,6 +401,15 @@ pub(crate) fn menu_record(plan: &Plan, handler: &HandlersRow) -> bool {
 
 pub(crate) fn key_record(plan: &Plan, handler: &HandlersRow) -> bool {
     keyboard(handler.event) && plan.action(handler.action).params.len > handler.args.len + 1
+}
+
+pub(crate) fn modal_keys(plan: &Plan) -> bool {
+    plan.handlers.iter().any(|h| keyboard(h.event))
+        && plan.bindings.iter().any(|b| {
+            b.kind == exact_plan::BindingKind::Prop
+                && b.id == exact_kernel_style::PropId::SemanticTag as u16
+                && mentions(plan, &b, "dialog")
+        })
 }
 
 pub(crate) fn root_capture(plan: &Plan) -> bool {
@@ -448,6 +449,7 @@ pub(crate) fn runtime_for_plan(plan: &Plan, multi: bool, input: bool) -> String 
         &RowHooks {
             retired_events: hover(plan),
             root_capture: root_capture(plan),
+            modal_keys: modal_keys(plan),
             layout_pan: layout_pan(plan),
             menu_pointer: plan.handlers.iter().any(|h| menu_record(plan, &h)),
             settle_cancelled_input: plan.router.is_none(),
@@ -589,32 +591,34 @@ fn runtime_for(
             "if(row.event[1]==='Edge'){listEdge(n,row);return;}"
         });
     }
-    let (attach, call) = if multi {
-        (
-            "if((n._eventAttached??=new Set()).has(id))return;n._eventAttached.add(id);",
-            "n._events[id]",
-        )
-    } else {
-        (
-            "if(n._eventAttached)return;n._eventAttached=true;",
-            "n._eventRun",
-        )
-    };
-    let dispatch = if hooks.text_input && controls == Some(true) {
-        format!("controlRun(n,e,{call})")
-    } else if controls == Some(true) {
-        format!("controlRun(n,e,e=>{call}(e))")
-    } else {
-        format!("{call}(e)")
-    };
-    // A consumed key can unmount its sheet before bubbling to a shortcut
-    // on the next route. Never send that key to the new view.
-    let dispatch = if routed && kinds.contains(&EventKind::Key) {
-        format!(
-            "!(e.type==='keydown'&&e.defaultPrevented&&e.target?.isConnected===false)&&{dispatch}"
-        )
-    } else {
-        dispatch
+    let attach = choose(
+        multi,
+        "if((n._eventAttached??=new Set()).has(id))return;n._eventAttached.add(id);",
+        "if(n._eventAttached)return;n._eventAttached=true;",
+    );
+    let call = choose(multi, "n._events[id]", "n._eventRun");
+    // Keep the modal boundary for this event even if a handler closes the dialog.
+    let mut guard = String::new();
+    if hooks.modal_keys {
+        // WebKit can release a key on the button that closed the dialog.
+        let selector = choose(
+            kinds.contains(&EventKind::Keyup),
+            "e.type==='keyup'?'dialog:is(:modal,:not([open],:popover-open))':'dialog:modal'",
+            "'dialog:modal'",
+        );
+        guard.push_str(&format!(
+            "(e.type!=='keydown'&&e.type!=='keyup'||(e._keyModal??=e.target?.closest?.({selector}))?.contains(n)!==false)&&"
+        ));
+    }
+    // A consumed key can unmount its sheet before bubbling to the next route.
+    guard.push_if(
+        routed && kinds.contains(&EventKind::Key),
+        "!(e.type==='keydown'&&e.defaultPrevented&&e.target?.isConnected===false)&&",
+    );
+    let dispatch = match (controls, hooks.text_input) {
+        (Some(true), true) => format!("controlRun(n,e,{call})"),
+        (Some(true), false) => format!("controlRun(n,e,e=>{call}(e))"),
+        _ => format!("{call}(e)"),
     };
     out.push_if(
         kinds.contains(&EventKind::Blur) && (retire || hooks.route_blur && !multi),
@@ -634,10 +638,10 @@ fn runtime_for(
     ];
     out.push_if(hooks.native_views && kinds.iter().any(|kind| MODULE_EVENTS.contains(kind)), "const mv=row.press.moduleEvent?'exact:event:'+row.press.moduleEvent:{click:'press',change:'change',pointerenter:'hover',focus:'focus',blur:'blur',keydown:'key',submit:'submit',load:'load',message:'message'}[row.event[0]];if(mv)(n._modEvents??={})[mv]=row.press;");
     if hooks.text_input && controls == Some(true) {
-        out.push_str(&format!("{attach}const run=e=>{dispatch};"));
+        out.push_str(&format!("{attach}const run=e=>{guard}{dispatch};"));
     } else {
         out.push_str(&format!(
-            "{attach}const run=e=>{{if(r.isConnected&&r.contains(n)&&{live}{call}){dispatch}}};"
+            "{attach}const run=e=>{{if(r.isConnected&&r.contains(n)&&{live}{call}){guard}{dispatch}}};"
         ));
     }
     if controls.is_some() && !hooks.text_input {
@@ -725,12 +729,8 @@ fn runtime_for(
     if hooks.root_capture && has(Attachment::Capture) {
         // Rows can attach before insertion. Check the current children at dispatch
         // so a removed row never leaves a listener on the document.
-        let route = if hooks.client_shell {
-            // route-keys.js already delivers body keys to the active navigation host.
-            "if(e.target!==r||!n._navigateRun)"
-        } else {
-            ""
-        };
+        // route-keys.js already delivers body keys to the active navigation host.
+        let route = pick(hooks.client_shell, "if(e.target!==r||!n._navigateRun)");
         removal.push_str(&format!(
             "if(r===document.body)document.addEventListener('keydown',e=>{{\
              if((e.target===r||e.target===document.documentElement)&&r.isConnected&&!r.querySelector('dialog:modal'))\

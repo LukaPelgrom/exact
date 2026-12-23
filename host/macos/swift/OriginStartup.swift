@@ -45,38 +45,32 @@ final class MacOriginStartup {
   private var start: OpaquePointer?
   private var deadline: DispatchWorkItem?
   private var attempt = 0
-  private lazy var wake = MacOriginWake { [weak self] token in
-    self?.pump(token)
-  }
+  private lazy var wake = MacOriginWake { [weak self] in self?.pump($0) }
 
   deinit {
     deadline?.cancel()
-    if let s = start {
-      exact_origin_drop(s)
-      start = nil
-    }
+    if let start { exact_origin_drop(start) }
   }
 
   func begin(in hostView: SessionView) {
     self.hostView = hostView
     attempt = wake.advance()
     guard let planPath = Bundle.main.path(forResource: "origin", ofType: "plan") else {
-      hostView.presentRefusal("origin refusal: missing Resources/origin.plan")
-      return
+      return hostView.presentRefusal("origin refusal: missing Resources/origin.plan")
     }
     let dirPath: String
     let args = ProcessInfo.processInfo.arguments
     if let idx = args.firstIndex(of: "--exact-origin-dir"), idx + 1 < args.count {
       dirPath = args[idx + 1]
     } else {
+      let files = FileManager.default
       let bundleId = Bundle.main.bundleIdentifier ?? "org.exact.macos"
       let appSupport =
-        (try? FileManager.default.url(
+        (try? files.url(
           for: .applicationSupportDirectory, in: .userDomainMask, appropriateFor: nil, create: true))
-        ?? FileManager.default.temporaryDirectory
+        ?? files.temporaryDirectory
       let bundleDir = appSupport.appendingPathComponent(bundleId, isDirectory: true)
-      try? FileManager.default.createDirectory(
-        at: bundleDir, withIntermediateDirectories: true, attributes: nil)
+      try? files.createDirectory(at: bundleDir, withIntermediateDirectories: true)
       dirPath = bundleDir.appendingPathComponent("Origin", isDirectory: true).path
     }
     let w = Float(max(1, hostView.bounds.width))
@@ -94,14 +88,12 @@ final class MacOriginStartup {
     guard token == attempt, let hostView else { return }
     if let raw = hostView.session {
       exact_origin_session_pump(raw)
-      hostView.take()
-      return
+      return hostView.take()
     }
     guard let start else { return }
     deadline?.cancel()
     var session: UnsafeMutableRawPointer?
-    let status = exact_origin_pump(start, &session)
-    switch status {
+    switch exact_origin_pump(start, &session) {
     case ExactOriginWaiting:
       let ns = exact_origin_deadline_ns(start)
       let clampedNs = Int(min(ns, UInt64(Int.max)))

@@ -127,7 +127,8 @@ internal fun testPickerButtons(emptyScene: () -> ByteArray) {
         str("")
         str("")
         str("")
-        buf.put(7.toByte()).putInt(packed)
+        // Bit 20 is part of the button style, even when the host supports caret colours.
+        buf.put(7.toByte()).putInt(packed or (1 shl 20))
         buf.putFloat(8f).putFloat(padTop).putFloat(0f).putFloat(0f).putFloat(0f)
         repeat(4) { buf.putInt(0) }
         return buf.array().copyOf(buf.position())
@@ -135,6 +136,9 @@ internal fun testPickerButtons(emptyScene: () -> ByteArray) {
     val btnScene = SceneState()
     btnScene.applyDelta(buttonFaceDelta(1L, true, true, FLAG_PRESSABLE, 1 shl 10, 4f))
     val btnNode = btnScene.nodes.getValue(9)
+    val face = checkNotNull(btnNode.fieldHints)
+    check(face.traits == (1 shl 10 or (1 shl 20)) && face.caretColor == null)
+    check(face.scrollMarginTop == 8f && face.top == 4f && face.scrollMarginBottom == 0f)
     btnNode.renderDirty = false
     btnScene.applyDelta(buttonFaceDelta(2L, false, false, FLAG_PRESSABLE, 2 shl 10, 4f))
     requireHybridTrue(btnNode.renderDirty) { "ButtonFace align change must mark KIND_BUTTON renderDirty" }

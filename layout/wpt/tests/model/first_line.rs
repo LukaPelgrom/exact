@@ -4,16 +4,19 @@ use super::{
     LineHeight, Resolved, Writing, DEFAULT_SERIF, VIEWPORT,
 };
 use crate::{css::Subject, document::DomNode, reading::LineStyle};
-use exact_layout::{LayoutUnit, LeafMetrics, LengthValue};
+use exact_layout::{CalcTable, LayoutUnit, LeafMetrics, LengthValue};
 use std::collections::{BTreeMap, BTreeSet};
 
 mod flex_items;
+mod grid_items;
+pub(super) use grid_items::NestedGridBox;
 
 #[derive(Default)]
 pub(super) struct Formatted {
     pub rules: BTreeMap<usize, LineStyle>,
     pub lines: BTreeMap<usize, LeafMetrics>,
     pub labels: BTreeSet<usize>,
+    pub grid_fields: BTreeSet<usize>,
 }
 
 const CONTEXT: &str = "first line context";
@@ -57,6 +60,10 @@ fn line_rules(doc: &Document<'_>, body: usize) -> Result<BTreeMap<usize, LineSty
 
 fn regular_serif(style: &Resolved) -> bool {
     style.font.family == Family::Serif && style.font.weight == 400 && style.font.size == 16.
+}
+
+fn is_log(node: &DomNode) -> bool {
+    node.attrs.get("id").is_some_and(|id| id == "log")
 }
 
 fn empty_log(node: &DomNode, style: &Resolved, body: usize) -> bool {
@@ -141,16 +148,20 @@ pub(super) fn prepare(
     styles: &[Resolved],
     computed: &[parity::Computed],
     generated: bool,
+    calc: &CalcTable,
 ) -> Result<Formatted, String> {
     let pseudo = doc.rules.iter().any(|r| r.styles_first_line());
-    if generated
-        || !styles[0].unstyled
-        || !doc.actions.is_empty()
-        || doc
+    let stable = !generated
+        && !doc
             .rules
             .iter()
-            .any(|r| r.reads_later_siblings() || r.reads_attributes())
-    {
+            .any(|r| r.reads_later_siblings() || r.reads_attributes());
+    // Only a stretched flex item proves the line width after the marker indent.
+    if doc.elements.iter().any(|e| e.name == "ul") {
+        let lines = (stable && !pseudo).then(|| flex_items::list_lines(doc, styles, computed));
+        return lines.flatten().ok_or_else(|| "list context".into());
+    }
+    if !stable || !styles[0].unstyled || !doc.actions.is_empty() {
         return if pseudo {
             Err(CONTEXT.into())
         } else {
@@ -163,7 +174,20 @@ pub(super) fn prepare(
         .position(|n| n.name == "body")
         .ok_or(CONTEXT)?;
     if !pseudo {
-        return Ok(flex_items::prepare(doc, styles, computed, body).unwrap_or_default());
+        // The harness replaces the log's contents before measuring the boxes.
+        if !styles[body].unstyled
+            || doc
+                .elements
+                .iter()
+                .zip(styles)
+                .any(|(node, style)| is_log(node) && !empty_log(node, style, body))
+        {
+            return Ok(Formatted::default());
+        }
+        return Ok(flex_items::prepare(doc, styles, computed, body)
+            .or_else(|| grid_items::nested(doc, styles, computed, body))
+            .or_else(|| grid_items::prepare(doc, styles, computed, body, calc))
+            .unwrap_or_default());
     }
     let rules = line_rules(doc, body)?;
     if rules.is_empty() {
@@ -178,7 +202,7 @@ pub(super) fn prepare(
     for (i, cascade) in doc.cascades().enumerate() {
         let node = &doc.elements[i];
         let style = &styles[i];
-        if node.attrs.get("id").is_some_and(|id| id == "log") {
+        if is_log(node) {
             if !empty_log(node, style, body) || rules.contains_key(&i) {
                 return Err(CONTEXT.into());
             }

@@ -13,7 +13,7 @@ fn seeded_signing_inventory_allows_only_sibling_frameworks() {
         unsigned_bundle(root, "App", &nested_code(root).unwrap(), |path, code| {
             (fs::read(path).unwrap() == b"binary") == code
         })
-        .unwrap()
+        .is_ok()
     };
     assert!(!check());
     fs::write(framework.join("Kit"), "binary").unwrap();
@@ -42,4 +42,38 @@ fn seeded_signing_inventory_allows_only_sibling_frameworks() {
         std::os::unix::fs::symlink(framework.join("Info.plist"), disguised).unwrap();
         assert!(!check());
     }
+}
+
+#[test]
+fn seeded_device_template_has_no_framework_inventory() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    fs::write(root.join("Hello"), "binary").unwrap();
+    let check = || unsigned_bundle(root, "Hello", &[], |_, _| true);
+    let dir = root.join("Frameworks");
+    fs::create_dir(&dir).unwrap();
+    check().unwrap();
+    for file in [
+        "note.txt",
+        ".DS_Store",
+        "Kit",
+        "Art.bundle/icon.png",
+        "Kit.framework/Kit",
+    ] {
+        let path = dir.join(file);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, "").unwrap();
+        let entry = dir.join(file.split('/').next().unwrap());
+        let relative = entry.strip_prefix(root).unwrap().display().to_string();
+        assert!(
+            check().unwrap_err().to_string().contains(&relative),
+            "{file}"
+        );
+        fs::remove_dir_all(&dir).unwrap();
+    }
+    fs::create_dir_all(dir.join("Art.bundle")).unwrap();
+    assert!(check().unwrap_err().to_string().contains("Art.bundle"));
+    fs::remove_dir_all(&dir).unwrap();
+    fs::write(dir, "").unwrap();
+    assert!(check().unwrap_err().to_string().contains("Frameworks"));
 }

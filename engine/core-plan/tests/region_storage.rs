@@ -45,8 +45,9 @@ fn cold_rows() {
     let p = PlanRef::new(plan());
     let links = dynamic(StyleColumn::Web);
     let regions = links.regions.unwrap();
+    let styles = links.region_styles::<{ u32::MAX }>();
     let (forest, forest_blocks, forest_bytes) = held("forest", || {
-        (regions.lower)(&p, links.body.lower, links.styles, links.columns, None).unwrap()
+        (regions.lower)(&p, links.body.lower, styles, links.columns, None).unwrap()
     });
     drop(forest);
     let style = links.styles.unwrap();
@@ -180,5 +181,25 @@ fn hidden_derives_are_checked_at_boot_and_run_in_their_arm() {
     assert!(
         n < 500 && bytes < 300_000,
         "boot held {n} blocks and {bytes} bytes"
+    );
+}
+
+#[test]
+fn a_conditional_label_needs_no_binding_cache() {
+    let source = r#"component App:
+  state show = true
+  view:
+    column:
+      if show:
+        text "Hi"
+"#;
+    let p = PlanRef::new(contract::compile(source).unwrap());
+    let (session, blocks, bytes) = held("conditional label", || {
+        boot(&p, 1, Default::default(), StyleColumn::Web).unwrap()
+    });
+    assert_eq!(session.reader().node_at(1).unwrap().text, "Hi");
+    assert!(
+        blocks <= 231 && bytes < 113_000,
+        "{blocks} blocks, {bytes} bytes"
     );
 }

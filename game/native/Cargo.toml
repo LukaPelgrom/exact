@@ -17,11 +17,24 @@ exact-gpu-device.workspace = true
 exact-gpu-wgpu = { workspace = true, optional = true }
 winit = "0.30.13"
 
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61.2", features = ["Win32_UI_Input_XboxController", "Win32_System_LibraryLoader"] }
+
 # The Metal screen: `metal::run`, which a binary selects at build, and on a Mac
 # the screen `run` chooses for a game that gave its bundle.
 [target.'cfg(target_os = "macos")'.dependencies]
 exact-gpu-manifest.workspace = true
 exact-gpu-metal = { path = "../../gpu/metal" }
+
+# A store is written when SIGTERM, SIGINT or SIGHUP closes the world. `libc`
+# reads whether SIGHUP is ignored.
+[target.'cfg(unix)'.dependencies]
+signal-hook = { version = "0.4", optional = true }
+libc = { version = "0.2", optional = true }
+
+[target.'cfg(unix)'.dev-dependencies]
+signal-hook = "0.4"
+libc = "0.2"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 exact-gpu-vulkan = { path = "../../gpu/vulkan" }
@@ -32,6 +45,8 @@ exact-gpu-bake = { path = "../../gpu/bake", features = ["vulkan"] }
 exact-gpu-manifest.workspace = true
 
 [dev-dependencies]
+# Use the XInput sample layout for hostless tests on every platform.
+windows-sys = { version = "0.61.2", features = ["Win32_UI_Input_XboxController"] }
 exact-game-audio.workspace = true
 exact-game-drift.workspace = true
 exact-game-lantern-field = { path = "../fixtures/lantern-field" }
@@ -51,6 +66,7 @@ exact-gpu-bake = { path = "../../gpu/bake" }
 [features]
 default = ["wgpu"]
 wgpu = ["dep:exact-gpu-wgpu"]
+save-on-signals = ["dep:signal-hook", "dep:libc"]
 
 [[example]]
 name = "drift"

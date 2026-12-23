@@ -519,3 +519,38 @@ MainActor.assumeIsolated {
     )
   }
 }
+
+// A worker can publish between a relative scroll and the run loop's flush.
+MainActor.assumeIsolated {
+  let host = SessionView()
+  let strip = SceneScrollView(nodeId: 5, frame: NSMakeRect(0, 0, 240, 60))
+  strip.host = host
+  host.views[5] = strip
+  strip.updateExtent(CGSize(width: 720, height: 60))
+  strip.revealPosition(CGPoint(x: 368, y: 0))
+  host.flushMacScrollReports()
+  host.changes.removeAll()
+  strip.revealPosition(CGPoint(x: 480, y: 0))
+  strip.revealPosition(CGPoint(x: 432, y: 0))
+  host.snapshot?.header.revision += 1
+  host.flushMacScrollReports()
+  precondition(host.changes == [432], "a revision dropped the current strip position")
+
+  strip.revealPosition(CGPoint(x: 400, y: 0))
+  let jump = host.scrollReports.pending[5]
+  strip.revealPosition(CGPoint(x: 380, y: 0))
+  host.scrollReports.pending[5] = jump
+  host.snapshot?.header.revision += 1
+  host.flushMacScrollReports()
+  precondition(host.changes == [432], "a superseded jump sent a scroll event")
+
+  strip.revealPosition(CGPoint(x: 320, y: 0))
+  host.scrollReports.pending[5]?.completed = true
+  host.snapshot?.header.revision += 1
+  host.full = true
+  host.flushMacScrollReports()
+  host.full = false
+  precondition(flushAppScrollReports(host))
+  precondition(
+    host.changes == [432, 320] && host.ends.isEmpty, "retry must send only the position")
+}

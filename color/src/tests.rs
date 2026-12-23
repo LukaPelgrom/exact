@@ -73,6 +73,26 @@ fn the_matrices_are_the_standards_primaries() {
 }
 
 #[test]
+fn only_a_canvas_colour_computes_math_functions() {
+    let nested = |n: usize| format!("rgb({}9{} 0 0)", "calc(".repeat(n), ")".repeat(n));
+    for (text, literal) in [
+        (nested(32), "rgb(9 0 0)"),
+        (
+            format!("rgb(max({}) 0 0)", ["calc(9)"; 33].join(",")),
+            "rgb(9 0 0)",
+        ),
+        ("hsl(min(9deg, 1turn) 50% 50%)".into(), "hsl(9deg 50% 50%)"),
+        ("lab(calc(50%) 0 0)".into(), "lab(50% 0 0)"),
+    ] {
+        assert_eq!(parse_canvas(&text), parse(literal), "{text}");
+        assert_eq!(parse(&text), None, "{text}");
+    }
+    for text in [&nested(33), &nested(100_000), "rgb(sin(1) 0 0)"] {
+        assert_eq!(parse_canvas(text), None);
+    }
+}
+
+#[test]
 fn every_form_parses_into_its_own_space_and_serialises() {
     assert_eq!(
         parse("red"),

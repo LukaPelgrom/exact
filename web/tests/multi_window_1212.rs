@@ -242,6 +242,60 @@ fn fixed_split_selects_only_its_list_and_authored_inertness() {
 }
 
 #[test]
+fn an_adaptive_list_keeps_focus_when_a_detail_opens() {
+    let source = include_str!("routes/declared-split.contract")
+        .replace(
+            r#"tab home "/" "#,
+            r#"tab home "/" split width=280 minWidth=600 "#,
+        )
+        .replace(
+            "navigationSplit=280",
+            r#"navigationSplit=(label == "initial" ? "none" : "collapsed")"#,
+        );
+    let (_, site) = build_site("adaptive-list", &source);
+    assert!(site.contains("[data-route-top=false]:not([data-route-list]) *"));
+    let release = "current=new Set(stack.map";
+    assert!(
+        !site.contains(release),
+        "one stack has no other list to release"
+    );
+
+    let tabs = r#"
+routes nav
+  tab one "/" split List width=240 minWidth=600 empty=Nothing
+    item "/item" List
+  tab two "/two" split List width=240 minWidth=600 empty=Nothing
+    thing "/thing" List
+  notfound NotFound
+component App
+  action two
+    nav = select(nav, "two")
+  view
+    main position="relative"
+      button "Two" press=two
+      outlet
+component List
+  view
+    text "List"
+component Nothing
+  view
+    text "Nothing"
+component NotFound
+  props
+    url: string
+  view
+    text url
+"#;
+    let (_, site) = build_site("empty-tabs", tabs);
+    assert!(site.contains(release));
+    assert!(
+        !site.contains("routeSplitAuthored"),
+        "a panel's own inertness covers no visit"
+    );
+    assert!(!site.contains("row.attrs.inert"));
+}
+
+#[test]
 fn declarative_split_emits_mobile_first_per_minwidth_foldable_rtl_and_empty_placeholder() {
     let split_app = r#"
 routes nav
@@ -328,6 +382,7 @@ component NotFound
     assert!(!out.contains("routeSplitSyncRail"));
     assert!(!out.contains("data-route-split-rail"));
     assert!(!out.contains("routeSplitKeyPrefix"));
+    assert!(!out.contains("routeSplitRestore"));
 
     // Opt-in resizable split (`minPane=`/`maxPane=`) emits accessible patch()-safe splitter.
     let resizable_app = split_app.replace(
@@ -336,6 +391,7 @@ component NotFound
     );
     let (_d_res, out_res) = build_site("resizable-split", &resizable_app);
     assert!(out_res.contains("routeSplitSyncRail"));
+    assert!(out_res.contains("routeSplitRestore(node);if(row.text"));
     assert!(out_res.contains("routeSplitKeyPrefix='exact:pane:"));
     assert!(out_res.contains("role','separator'"));
     assert!(out_res.contains("setPointerCapture"));
@@ -750,7 +806,7 @@ component NotFound
               if (idx >= 0) this.parentElement.children.splice(idx, 1);
               this.parentElement = null;
             }},
-            querySelector() {{ return null; }},
+            matches() {{ return false; }},
             contains() {{ return false; }},
           }};
           return el;

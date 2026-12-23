@@ -70,10 +70,7 @@ fn check<'a>(
             if baseline_item.is_some_and(|(outer, align)| {
                 outer == node
                     && s.display == Display::Flex
-                    && matches!(
-                        s.flex_direction,
-                        FlexDirection::Row | FlexDirection::RowReverse
-                    )
+                    && !s.flex_direction.is_column()
                     && (align == AlignSelf::Baseline
                         || align == AlignSelf::Auto && s.align_items == AlignItems::Baseline)
             }) {

@@ -8,6 +8,8 @@ enum Number {
     Unsigned(u64),
     Signed(i64),
     Real(f64),
+    /// An `f32` field, compared with its extent's ends as the field holds them.
+    Real32(f32),
 }
 impl Number {
     fn within(self, lo: f64, hi: f64) -> bool {
@@ -23,6 +25,7 @@ impl Number {
                         || (hi >= -9223372036854775808.0 && v <= hi.floor() as i64))
             }
             Self::Real(v) => v.is_finite() && v >= lo && v <= hi,
+            Self::Real32(v) => v.is_finite() && v >= lo as f32 && v <= hi as f32,
         }
     }
 }
@@ -32,6 +35,7 @@ impl fmt::Display for Number {
             Self::Unsigned(v) => v.fmt(f),
             Self::Signed(v) => v.fmt(f),
             Self::Real(v) => v.fmt(f),
+            Self::Real32(v) => v.fmt(f),
         }
     }
 }
@@ -78,7 +82,7 @@ impl Description {
             Node::Leaf(6) => Some(Number::Signed(read!(i16).into())),
             Node::Leaf(7) => Some(Number::Signed(read!(i32).into())),
             Node::Leaf(8) => Some(Number::Signed(read!(i64))),
-            Node::Leaf(9) => Some(Number::Real(read!(f32).into())),
+            Node::Leaf(9) => Some(Number::Real32(read!(f32))),
             Node::Leaf(10) => Some(Number::Real(read!(f64))),
             Node::Leaf(_) => return Err(invalid()),
             Node::Str(_) => {

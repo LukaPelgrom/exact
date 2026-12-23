@@ -8,7 +8,7 @@
 //! (LLP 1005 §2).
 
 use crate::{expr, LowerError, Lowerer};
-use contract_syntax::{Expr, Node, Span, Stmt};
+use contract_syntax::{Expr, Node, Span, Stmt, TemplatePart};
 use contract_types::{Ref, Scope, Shapes, Ty};
 use exact_plan::asm::Asm;
 use exact_plan::{ActionsId, Opcode};
@@ -334,9 +334,6 @@ impl Lowerer<'_> {
                         self.push(e);
                     }
                 }
-                if name == "share" {
-                    share_pictures(&self.root.view, args)?;
-                }
                 crate::frames::check_command(&self.root.view, name, args)?;
                 if name.starts_with("@local/") {
                     crate::native::check_command(
@@ -350,6 +347,11 @@ impl Lowerer<'_> {
                 let iframe = name == "postMessage"
                     && !matches!(args.get(1), Some(Expr::Str(target, _)) if self.canvas_targets.contains(target));
                 let args = expr::command_args(name, args);
+                if let ("share", [_, _, _, Some(Expr::List(files, _))]) =
+                    (name.as_str(), args.as_slice())
+                {
+                    share_files(&self.root.view, files, self.sites.as_mut())?;
+                }
                 if name == "scrollIntoView" {
                     crate::collection::check_reveal(self.reveal_view, &args)?;
                 }
@@ -509,27 +511,34 @@ impl Lowerer<'_> {
     }
 }
 
-/// `share(files=["#id"])` (LLP 1125 D12): a literal `#id` that no element of
-/// the whole expanded view carries is refused here. Where some element's id
-/// is computed, or a node is not expanded or draws elements of its own
-/// (Markdown's headings), any id may exist, and the runner refuses a
-/// missing one into the journal when the share runs.
-fn share_pictures(view: &[Node], args: &[Expr]) -> Result<(), LowerError> {
-    let wanted: Vec<(&str, Span)> = args
-        .iter()
-        .filter_map(|a| match a {
-            Expr::NamedArg(n, value, _) if n == "files" => match value.as_ref() {
-                Expr::List(items, _) => Some(items),
-                _ => None,
+/// Check literal picture ids only when the expanded view has a closed set
+/// of ids. Even then, only the host can tell which pictures are mounted.
+fn share_files(
+    view: &[Node],
+    files: &[Expr],
+    mut sites: Option<&mut crate::Sites>,
+) -> Result<(), LowerError> {
+    let mut wanted = Vec::new();
+    for file in files {
+        let value = match file {
+            Expr::Str(s, span) => {
+                if let Some(id) = s.strip_prefix('#') {
+                    wanted.push((id, *span));
+                }
+                s
+            }
+            Expr::Template(parts, _) => match parts.as_slice() {
+                [TemplatePart::Text(s)] => s,
+                _ => continue,
             },
-            _ => None,
-        })
-        .flatten()
-        .filter_map(|item| match item {
-            Expr::Str(s, at) => s.strip_prefix('#').map(|id| (id, *at)),
-            _ => None,
-        })
-        .collect();
+            _ => continue,
+        };
+        if value.starts_with("app:/") {
+            if let Some(sites) = &mut sites {
+                sites.share_paths.insert(file.span());
+            }
+        }
+    }
     if wanted.is_empty() {
         return Ok(());
     }

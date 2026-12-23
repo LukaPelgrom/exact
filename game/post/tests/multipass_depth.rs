@@ -30,6 +30,9 @@ enum Scene {
     SilhouetteOrthoNeg900,
     /// Concave corner + open flat surface for flat-surface variance vs crevice checks.
     VarianceCorner,
+    /// A slab half a metre thick and a block five metres thick on a wall, in an
+    /// orthographic view 100 metres high.
+    WideOrtho,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Data)]
@@ -50,7 +53,7 @@ struct Args {
 
 components! { resources: [Args], }
 
-fn box_model(colour: [u8; 4]) -> Model {
+pub(super) fn box_model(colour: [u8; 4]) -> Model {
     let corners = [
         [-0.5, -0.5, -0.5],
         [0.5, -0.5, -0.5],
@@ -93,7 +96,7 @@ fn box_model(colour: [u8; 4]) -> Model {
     }
 }
 
-fn look_at(eye: Vec3, target: Vec3) -> Pose {
+pub(super) fn look_at(eye: Vec3, target: Vec3) -> Pose {
     let back = (eye - target).normalize_or_zero();
     let right = Vec3::Y.cross(back).normalize_or_zero();
     let up = back.cross(right);
@@ -150,7 +153,7 @@ impl Game for MultiPassGame {
                     let (wall_z, pillar_z) = match args.scene {
                         Scene::SilhouettePersp => (-1.5_f32, 0.6_f32),
                         Scene::SilhouetteOrthoNeg900 => (800.0_f32, 900.0_f32),
-                        Scene::VarianceCorner => unreachable!(),
+                        Scene::VarianceCorner | Scene::WideOrtho => unreachable!(),
                     };
                     put(
                         out,
@@ -195,6 +198,15 @@ impl Game for MultiPassGame {
                         [240, 240, 240, 255],
                     );
                 }
+                Scene::WideOrtho => {
+                    let grey = [200, 200, 200, 255];
+                    let wall = Vec3::new(200.0, 200.0, 1.0);
+                    put(out, "wall", Vec3::Z * -0.5, wall, grey);
+                    for (name, x, thick) in [("slab", 20.0, 0.5), ("block", -20.0, 5.0)] {
+                        let at = Vec3::new(x, 0.0, thick * 0.5);
+                        put(out, name, at, Vec3::new(20.0, 20.0, thick), grey);
+                    }
+                }
                 Scene::VarianceCorner => {
                     put(
                         out,
@@ -223,6 +235,7 @@ impl Game for MultiPassGame {
                 Lens::perspective(0.75, 0.1),
             ),
             Scene::SilhouetteOrthoNeg900 => Camera::new(Pose::IDENTITY, Lens::orthographic(2.4)),
+            Scene::WideOrtho => Camera::new(Pose::IDENTITY, Lens::orthographic(100.0)),
             Scene::VarianceCorner => Camera::new(
                 look_at(Vec3::new(0.0, 1.8, 2.4), Vec3::new(0.0, 0.3, 0.0)),
                 Lens::perspective(0.75, 0.1),
@@ -296,7 +309,7 @@ fn mutate_shader(mut frame: Frame, pairs: &[(&str, &str)]) -> Frame {
     frame
 }
 
-fn try_submit(dev: &mut WgpuDevice, seq: &mut u64, frame: &Frame) -> Result<(), String> {
+pub(super) fn try_submit(dev: &mut WgpuDevice, seq: &mut u64, frame: &Frame) -> Result<(), String> {
     *seq += 1;
     let id = SubmissionId(*seq);
     dev.submit(id, frame);
@@ -322,7 +335,7 @@ fn try_submit(dev: &mut WgpuDevice, seq: &mut u64, frame: &Frame) -> Result<(), 
     }
 }
 
-fn readback(
+pub(super) fn readback(
     dev: &mut WgpuDevice,
     seq: &mut u64,
     tex: Handle<Texture>,
@@ -374,10 +387,16 @@ fn full_post() -> Post {
         .lit()
 }
 
-pub(super) const GENERAL_CAMERA: (&str, &str) = (
-    "let fwd = normalize(ao_project(mid, m[3]) - ao_project(near, m[3]));",
-    "let fwd = normalize(ao_world(m, vec2f(0.5), 0.5) - ao_world(m, vec2f(0.5), 1.0));",
-);
+pub(super) const GENERAL_CAMERA: [(&str, &str); 2] = [
+    (
+        "post_world_divide(post_world_meet(m[0], m[1], m[2] - m[3]), m[3])",
+        "post_world_at(m, vec2f(0.5), 1.0)",
+    ),
+    (
+        "post_world_divide(post_world_meet(m[0], m[1], m[2] - 0.5 * m[3]), m[3])",
+        "post_world_at(m, vec2f(0.5), 0.5)",
+    ),
+];
 
 /// Reusable live GPU harness sharing one `WgpuDevice` and one `Renderer` across renders.
 struct Harness {
@@ -385,6 +404,7 @@ struct Harness {
     seq: u64,
     next_tex: u32,
     renderer: Renderer,
+    #[cfg_attr(not(debug_assertions), allow(dead_code))]
     mutate: Vec<(&'static str, &'static str)>,
 }
 
@@ -497,25 +517,36 @@ fn rect_mean(
     sum / n.max(1) as f32
 }
 
+/// The slab is within reach of the wall. The block's front face is five metres away.
+#[test]
+fn a_wide_orthographic_view_keeps_the_radius_in_metres() {
+    let size = [512, 512];
+    let scene = Scene::WideOrtho;
+    let mut gpu = Harness::new(full_post(), &[]);
+    let [off, on] = [EffectMode::AoOff, EffectMode::AoOn]
+        .map(|mode| gpu.render(size, Args { scene, mode }).unwrap());
+    let kept = |image: &[[u8; 4]], xs: std::ops::Range<usize>| {
+        rect_mean(image, 512, xs.clone(), 236..276) / rect_mean(&off, 512, xs, 236..276)
+    };
+    // At 5.12 pixels per metre the slab ends at 409.6 and the block at 102.4.
+    let (slab, block) = (kept(&on, 410..412), kept(&on, 100..102));
+    assert!(slab < 0.985, "the wall beside the slab keeps {slab}");
+    assert!(block > 0.995, "the wall beside the block keeps {block}");
+    #[cfg(debug_assertions)]
+    {
+        let mut fixed = Harness::new(full_post(), &[("1e-6 * length(q.xyz)", "1e-6")]);
+        let mode = EffectMode::AoOn;
+        let image = fixed.render(size, Args { scene, mode }).unwrap();
+        assert!(kept(&image, 100..102) < 0.995);
+    }
+}
+
 #[test]
 fn multipass_depth_bilateral_silhouettes_fallbacks_and_variance() {
     let size = [64, 64];
     let mut gpu = Harness::new(full_post(), &[]);
     #[cfg(debug_assertions)]
-    let mut general = Harness::new(
-        full_post(),
-        &[
-            GENERAL_CAMERA,
-            (
-                "cs_project(cs_cross4(m[0], m[1], m[2] - m[3]), m[3])",
-                "cs_world(m, vec2f(0.5), 1.0)",
-            ),
-            (
-                "cs_project(cs_cross4(m[0], m[1], m[2] - 0.5 * m[3]), m[3])",
-                "cs_world(m, vec2f(0.5), 0.5)",
-            ),
-        ],
-    );
+    let mut general = Harness::new(full_post(), &GENERAL_CAMERA);
     #[cfg(debug_assertions)]
     let mut seeded_const_weight = Harness::new(
         full_post(),

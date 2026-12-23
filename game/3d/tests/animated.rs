@@ -30,8 +30,10 @@ fn the_arm_turns_on_a_device() {
     }
     assert!(
         images[0]
-            .chunks_exact(4)
-            .zip(images[1].chunks_exact(4))
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(images[1].as_chunks::<4>().0)
             .filter(|(a, b)| a != b)
             .count()
             > 20

@@ -29,6 +29,9 @@ component App:
   state pct = 42
   state liveMsg = "Live banner"
   state emptyAlert = ""
+  state presses = 0
+  action increment:
+    presses = presses + 1
   action onField(v: string):
     fieldText = v
   action onVisibleField(v: string):
@@ -66,6 +69,15 @@ component App:
         text "Details"
       button press=openCover width=240 height=40 background-color="#cbd5e1" testId="open-cover":
         text "Open Cover"
+      text width=116 font-size=18:
+        text "Read "
+        text role="button" press=increment testId="inline":
+          text "these "
+          text "words" font-weight=600
+        text " now"
+      text testId="links":
+        text (presses == 0 ? "Before pressing, see " : `Press ${presses}. See `)
+        text "the guide" href="https://example.com/" testId="guide"
       if covered:
         column position="absolute" inset=0 background-color="#0f172a" padding=32 testId="cover-panel":
           text "Cover Active" font-size=24 color="#f8fafc" testId="cover-label"
@@ -180,6 +192,7 @@ struct AxNode {
     checkable: bool,
     checked: bool,
     enabled: bool,
+    clickable: bool,
     bounds: Option<(i32, i32, i32, i32)>,
     parent_resource_id: String,
     parent_class: String,
@@ -278,6 +291,7 @@ fn parse_uiautomator_xml(xml: &str) -> Vec<AxNode> {
                 checkable: get("checkable") == "true",
                 checked: get("checked") == "true",
                 enabled: get("enabled") == "true",
+                clickable: get("clickable") == "true",
                 bounds: parse_bounds(&get("bounds")),
                 parent_resource_id: p_id,
                 parent_class: p_cls,
@@ -659,6 +673,45 @@ fn verify_outside_process_journey(j: &TreeJourney) -> Result<(), String> {
     Ok(())
 }
 
+fn check_inline_controls(serial: &str, nodes: &[AxNode]) {
+    for (id, label) in [("inline", "these words"), ("guide", "the guide")] {
+        let action = by_id(nodes, id).unwrap_or_else(|| panic!("missing inline control {id}"));
+        assert_eq!(action.text, label);
+        assert!(action.clickable && action.enabled, "{action:?}");
+    }
+    let (l, t, r, b) = by_id(nodes, "inline").unwrap().bounds.unwrap();
+    let dx = (r - l) / 4;
+    let dy = (b - t) / 4;
+    // The first line starts with "Read" and ends with "these". The second starts with "words".
+    let tap = |x: i32, y: i32| {
+        let (ok, _, err) = adb(
+            serial,
+            &["shell", "input", "tap", &x.to_string(), &y.to_string()],
+        );
+        assert!(ok, "tap at {x},{y} failed: {err}");
+    };
+    tap(l + dx, t + dy);
+    tap(r - dx, t + dy);
+    let moved = wait_for_tree(
+        serial,
+        Duration::from_secs(10),
+        "only the first line of the button fired",
+        |nodes| by_id(nodes, "links").is_some_and(|n| n.text == "Press 1. See the guide"),
+    );
+    let guide_left = |tree: &[AxNode]| by_id(tree, "guide").unwrap().bounds.unwrap().0;
+    assert!(
+        guide_left(&moved) < guide_left(nodes),
+        "link stayed at its old position"
+    );
+    tap(l + dx, b - dy);
+    wait_for_tree(
+        serial,
+        Duration::from_secs(10),
+        "second line of the button",
+        |nodes| by_id(nodes, "links").is_some_and(|n| n.text == "Press 2. See the guide"),
+    );
+}
+
 fn build_probe_apk(root: &Path, stage: &Path) -> PathBuf {
     let app_dir = stage.join("ax-probe-app");
     fs::create_dir_all(&app_dir).unwrap();
@@ -728,6 +781,8 @@ fn android_outside_process_assistive_tree_and_seeded_regressions() {
                 && by_id(nodes, "open-cover").is_some()
         },
     );
+
+    check_inline_controls(&serial, &initial);
 
     // Tap chk-agree at the exact screen bounds published in the outside-process accessibility tree.
     let (ax, ay) = by_id(&initial, "chk-agree").unwrap().center();
@@ -822,6 +877,7 @@ fn android_outside_process_assistive_tree_and_seeded_regressions() {
         class: "android.widget.TextView".into(),
         text: "Hidden secret".into(),
         content_desc: String::new(),
+        clickable: false,
         checkable: false,
         checked: false,
         enabled: true,
@@ -853,6 +909,7 @@ fn android_outside_process_assistive_tree_and_seeded_regressions() {
         class: "android.widget.EditText".into(),
         text: "Hidden field value".into(),
         content_desc: String::new(),
+        clickable: false,
         checkable: false,
         checked: false,
         enabled: true,

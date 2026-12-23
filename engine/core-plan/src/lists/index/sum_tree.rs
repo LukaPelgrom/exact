@@ -88,23 +88,14 @@ impl SumTree {
         })
     }
 
-    fn new(rows: &[Row], epoch_base: u64) -> Result<Self, IndexError> {
-        let mut tree = Self::empty(rows.len(), epoch_base)?;
-        tree.head = (tree.base - rows.len()) / 2;
-        tree.len = rows.len();
-        #[cfg(test)]
-        work::count(rows.len());
-        for (i, Row { size: row, .. }) in rows.iter().enumerate() {
-            let slot = tree.base + tree.head + i;
-            tree.sums[slot] = row.height;
-            tree.measured[slot] = tree.pack_epoch(row.measured_epoch);
-            tree.zeros += usize::from(row.height == 0.0);
+    // A rebuild keeps the epoch base. Undo restores a rebased tree before
+    // it restores any older leaf, so a packed epoch always travels with its base.
+    fn leaf(&self, index: usize) -> RowHeight {
+        let slot = self.base + self.head + index;
+        RowHeight {
+            height: self.sums[slot],
+            epoch: self.measured[slot],
         }
-        tree.rebuild();
-        if !tree.total().is_finite() {
-            return Err(IndexError::ExtentOverflow);
-        }
-        Ok(tree)
     }
 
     fn resize(&mut self, capacity: usize, journal: Option<&mut Journal>) -> Result<(), IndexError> {
@@ -143,7 +134,7 @@ impl SumTree {
             self.head + self.len
         };
         self.set_raw(raw, row.height, false)?;
-        self.set_epoch_raw(raw, self.pack_epoch(row.measured_epoch));
+        self.set_epoch_raw(raw, row.epoch);
         self.zeros += usize::from(row.height == 0.0);
         if front {
             self.head = raw;

@@ -204,17 +204,10 @@ fn a_signed_literal_expansion_keeps_printed_css_on_full_preparation() {
     let edited = before.replace("opacity=0", "opacity=-0");
     let table = design.prepare_source(&edited).unwrap();
     assert!(table["sites"].is_array());
-    assert_eq!(
-        table["styles"]
-            .as_object()
-            .unwrap()
-            .values()
-            .next()
-            .unwrap(),
-        "opacity:-0;"
-    );
-    let expected = super::full(&app, &edited);
-    assert_eq!(expected, table);
+    assert_eq!(table, super::full(&app, &edited));
+    let styles = table["styles"].as_object().unwrap();
+    assert_eq!(styles.len(), 1);
+    assert_eq!(styles.values().next().unwrap(), "opacity:0;");
 }
 
 #[test]

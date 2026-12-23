@@ -539,7 +539,7 @@ mod independent {
 
     fn decode_pose(bytes: &[u8]) -> Pose {
         let mut f = [0.0f32; 10];
-        for (dst, src) in f.iter_mut().zip(bytes.chunks_exact(4)) {
+        for (dst, src) in f.iter_mut().zip(bytes.as_chunks::<4>().0) {
             *dst = f32::from_le_bytes([src[0], src[1], src[2], src[3]]);
         }
         Pose {

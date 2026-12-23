@@ -110,7 +110,7 @@ impl Run {
 pub(super) struct Font {
     pub row: f32,
     pub round: bool,
-    pub description: String,
+    pub theme: Option<pango::FontDescription>,
 }
 
 type LabelKey = (u32, u32, Paragraph, ResolvedStyle);
@@ -160,8 +160,8 @@ impl Font {
                 if exact_core_plan::lists::uses_window(plan) {
                     measure.labels = Some(Box::default());
                 }
-                if let Some(face) = measure.context.font_description() {
-                    let _ = measure.context.load_font(&face);
+                if let Some(face) = &self.theme {
+                    let _ = measure.context.load_font(face);
                 }
                 measure
             })
@@ -170,9 +170,11 @@ impl Font {
     pub fn measurer(&self) -> Measurer {
         let context = pangocairo::FontMap::new().create_context();
         context.set_round_glyph_positions(self.round);
-        context.set_font_description(Some(&pango::FontDescription::from_string(
-            &self.description,
-        )));
+        let face = self
+            .theme
+            .clone()
+            .unwrap_or_else(|| pango::FontDescription::from_string("Sans 10"));
+        context.set_font_description(Some(&face));
         Measurer {
             labels: None,
             context,

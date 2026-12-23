@@ -1,12 +1,12 @@
-check = "cargo test -p exact-android-tool --lib"
-measured_ms = 163
-budget_ms = 400
-readings_ms = [163, 128, 137, 146, 142]
+check = "cargo test -p exact-android-tool --lib -- --skip native_views::"
+measured_ms = 3303
+budget_ms = 6700
+readings_ms = [3303, 2214, 2133, 2011, 1841]
 
 gate = true
 
 package = "exact-android-tool"
 
-paths = ["android/hybrid/build.sh", "android/hybrid/compile/windows.rs", "android/hybrid/compile/ImageResultsStub.kt", "android/hybrid/app/src/main/java/exact/android", "apps/apple-images/assets/sample.png", "android/hybrid/tests/fixtures/account", "android/hybrid/tests/fixtures/list-placement/app.contract", "android/tool", "android/hybrid/app/src/main/AndroidManifest.xml", "android/ledger.toml", "android/session/java/dev/exact/core/ExactDelivery.java", "engine/core-engine/tests/fixtures/nested-reveal.contract", "modules/packages/notifications/android/AndroidManifest.xml", "modules/schema", "piece-table/src", "pieces.toml", "rust-toolchain.toml", "toolchain/device"]
+paths = ["android/hybrid/build.sh", "android/hybrid/compile/child_order.rs", "android/hybrid/compile/plan.rs", "android/hybrid/compile/windows.rs", "android/hybrid/compile/ImageResultsStub.kt", "android/hybrid/app/src/main/java/exact/android", "android/hybrid/app/src/material/WindowFont.kt", "apps/apple-images/assets/sample.png", "apps/hello/app.contract", "android/hybrid/tests/fixtures/account", "android/hybrid/tests/fixtures/list-placement/app.contract", "android/tool", "android/hybrid/app/src/main/AndroidManifest.xml", "android/ledger.toml", "android/session/java/dev/exact/core/ExactDelivery.java", "engine/core-engine/tests/fixtures/nested-reveal.contract", "modules/packages/notifications/android/AndroidManifest.xml", "modules/schema", "piece-table/src", "pieces.toml", "rust-toolchain.toml", "toolchain/android", "toolchain/device"]
 
-reason = "The APK verifier checks ELF load alignment, ZIP storage, size ceilings, signing and manifest admission with seeded inputs and no SDK."
+reason = "The APK verifier checks ELF load alignment, ZIP storage, size ceilings, signing and manifest admission with seeded inputs and no SDK. android-tool-native-views runs the rest of the library suite."

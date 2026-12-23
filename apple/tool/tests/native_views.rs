@@ -267,8 +267,7 @@ final class DemoMapInstance: ExactNativeInstance {
 #[cfg(target_os = "macos")]
 #[test]
 #[ignore = "requires macOS Xcode + iOS Simulator runtime"]
-fn container_autoresizing_mask_follows_mount_update_rollback_and_teardown(
-) -> exact_apple_tool::Result<()> {
+fn native_mount_applies_changed_props_and_restores_masks() -> exact_apple_tool::Result<()> {
     let sdk_out = Command::new("xcrun")
         .args(["--sdk", "iphonesimulator", "--show-sdk-path"])
         .output()
@@ -312,6 +311,7 @@ final class MaskModule: ExactModule {
 final class MaskedInstance: ExactNativeInstance {
   private let surface = UIView()
   private var mask: UIView.AutoresizingMask = .flexibleHeight
+  private(set) var titleLengths: [Int] = []
   init(_ props: [String: String], _ events: ExactNativeEvents) {
     super.init(events: events)
     try? setProps(props)
@@ -319,6 +319,7 @@ final class MaskedInstance: ExactNativeInstance {
   override var view: ExactNativeView { surface }
   override var containerAutoresizingMask: UIView.AutoresizingMask { mask }
   override func setProps(_ props: [String: String]) throws {
+    if let title = props["title"] { titleLengths.append(title.utf16.count) }
     if props["mode"] == "both" {
       mask = [.flexibleWidth, .flexibleHeight]
     } else if props["mode"] == "none" {
@@ -436,6 +437,22 @@ struct ContainerMaskMain {
     check(container.autoresizingMask == [.flexibleWidth, .flexibleHeight], "rejected update while adopted must keep accessory mask")
     mount.setAccessoryAdopted(false, on: container)
     check(container.autoresizingMask == [], "release after rejected update must restore external empty mask")
+
+    // 10. Both spellings of が look the same but occupy different UTF-16 ranges.
+    func setTitle(_ title: String) {
+      try! mount.configure(
+        owner: owner, parent: container, node: 4, generation: 1,
+        payload: "masked\0{\"title\":\"\(title)\"}", accepted: true
+      ) { _, _ in }
+    }
+    setTitle("\u{304C}")
+    let instance = mount.instance as! MaskedInstance
+    let decomposed = "\u{304B}\u{3099}"
+    setTitle(decomposed)
+    check(instance.titleLengths == [1, 2], "expected UTF-16 lengths [1, 2], got \(instance.titleLengths)")
+    setTitle(decomposed)
+    check(mount.instance === instance && instance.titleLengths == [1, 2], "identical props must skip setProps")
+    mount.teardown()
 
     print("NATIVE_CONTAINER_MASK_PASSED")
     exit(0)
@@ -1069,6 +1086,18 @@ fn preference_links_survive_a_process_restart() -> exact_apple_tool::Result<()> 
 }
 
 #[cfg(target_os = "macos")]
+#[test]
+#[ignore = "drives a cancelled and completed Back swipe with live UIKit fields"]
+fn duo_keyboard_handoff() -> exact_apple_tool::Result<()> {
+    check_native_fixture(
+        "duo-lab",
+        "../../../apps/duo-lab/app.contract",
+        "testKeyboardHandoff",
+        include_str!("navigation/KeyboardHandoff.swift"),
+    )
+}
+
+#[cfg(target_os = "macos")]
 fn check_native_fixture(
     name: &str,
     contract: &str,
@@ -1146,8 +1175,13 @@ fn first_layout_matches_native_fields_labels_and_switches() -> exact_apple_tool:
         &source,
         r#"component App:
   state name = "Towering Peaks"
+  state automatic = true
   action edit(value: string):
     name = value
+  action setAutomatic(on: bool):
+    automatic = on
+  action mark:
+    name = "Pressed"
   view:
     main:
       column:
@@ -1159,11 +1193,11 @@ fn first_layout_matches_native_fields_labels_and_switches() -> exact_apple_tool:
         row width=300 box-sizing="border-box" padding="20px 16px" gap=12 align-items="flex-start":
           column flex=1:
             text "Automatic"
-          input type="checkbox" switch aria-label="Automatic"
+          input type="checkbox" switch checked=automatic change=setAutomatic aria-label="Automatic"
         row width=300 box-sizing="border-box" padding="20px 16px" gap=12 align-items="flex-start":
           column flex=1:
             text "Explicit"
-          input type="checkbox" switch width=63 aria-label="Explicit"
+          input type="checkbox" switch width=63 press=mark aria-label="Explicit"
 "#,
     )
     .unwrap();
@@ -1197,9 +1231,16 @@ final class FieldProbe: ExactNativeInstance {
     var fields = [UITextField]()
     var labels = [UILabel]()
     var switches = [CGRect]()
+    var failures = [String]()
     func visit(_ view: UIView) {
       if let toggle = view as? UISwitch {
         switches.append(toggle.convert(toggle.bounds, to: child))
+        let name = toggle.accessibilityLabel ?? "unnamed"
+        let events = toggle.allControlEvents
+        if !events.contains(.valueChanged) { failures.append("\(name) lost valueChanged") }
+        if events.contains(.touchUpInside) != (name == "Explicit") {
+          failures.append("\(name) has the wrong touchUpInside binding")
+        }
         return
       }
       if let field = view as? UITextField {
@@ -1211,7 +1252,6 @@ final class FieldProbe: ExactNativeInstance {
     }
     visit(window)
     fields.sort { $0.convert($0.bounds, to: window).minY < $1.convert($1.bounds, to: window).minY }
-    var failures = [String]()
     if fields.count != 3 || labels.count != 1 { failures.append("fields \(fields.count), labels \(labels.count)") }
     for (index, field) in fields.enumerated() {
       let native = UITextField()

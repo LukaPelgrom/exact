@@ -121,6 +121,8 @@ globalThis.advance = to => {
   clockNow = to;
 };
 globalThis.window = globalThis;
+globalThis.self = globalThis;
+globalThis.scrollTo = () => {};
 globalThis.structuredClone = globalThis.structuredClone || (v => new Map([...v].map(([k, val]) => [k, { ...val }])));
 // Run activation script with cold-adopt turned into a full initial patch onto `root`.
 const parts = script.split('(()=>{');

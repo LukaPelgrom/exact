@@ -40,6 +40,12 @@ pub struct Measurement<'a> {
     pub width: AxisOffer,
 }
 
+/// The width a line may take in a box of `units` sixty-fourths of a pixel: a line within one
+/// unit of its box fits (LLP 1186). Layout measures at this width and painters break lines there.
+pub const fn line_offer(units: i32) -> i32 {
+    units.saturating_add(1)
+}
+
 /// A platform that measures ordered, resolved runs and paragraph.
 pub trait StyledPlatform {
     fn measure(&self, request: &Measurement<'_>) -> crate::Metrics;

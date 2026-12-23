@@ -14,6 +14,7 @@ import { intrinsicWidths, tooltipContent, tooltipFixture } from './support/toolt
 import { dialogHints, followingHints, pointerHints, pointerPolicies, shortcutHints } from './support/shortcut-hints.mjs';
 import { componentPercent, functionIcons, imageAlternatives, symbolTests } from './support/component-values.mjs';
 import { registerPublications } from './support/publications.mjs';
+import { registerSiblingPaths } from './support/sibling-paths.mjs';
 import { appShortcuts } from './support/app-shortcuts.mjs';
 
 for (const engine of ['chromium','firefox']) for (const dev of [false,true]) {
@@ -215,6 +216,7 @@ component App:
 const read = (page, id) => page.getByTestId(id).textContent();
 
 registerPublications(build, visit, read, cli);
+registerSiblingPaths(build, visit, cli);
 for (const engine of ['chromium', 'firefox']) {
   test(`a native color well fills its cell and keeps keyboard focus in ${engine}`, async () => {
     const html = publish(`color-well-${engine}`, `component App:

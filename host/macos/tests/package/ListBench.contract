@@ -1,0 +1,28 @@
+routes nav:
+  home "/"
+  detail "/detail"
+component ListBench:
+  state cursor = 0
+  state batch = 0
+  action nextRow:
+    cursor = cursor + 1
+  action swapDataset:
+    batch = batch + 1
+  action follow(url: string):
+    nav = go(nav, url)
+    cursor = cursor + 1
+  view:
+    column width="100%" height="100%" gap=4 navigationKey=`${top(nav).id}` navigate=follow:
+      row gap=8:
+        button press=nextRow testId="next":
+          text `Cursor ${cursor}`
+        button press=swapDataset testId="swap":
+          text `Batch ${batch}`
+        button press=nextRow testId="tens" disabled=(cursor % 10 == 0):
+          text "To the next ten"
+        if top(nav).name == "home":
+          link "Detail" href="/detail" testId="detail"
+      list virtualized=true flex=1 min-height=0 width="100%" estimated-item-height=36 testId="rows":
+        for i in range(1000) key=(batch * 10000 + i):
+          row height=36 padding=6 background-color=(i == cursor ? "#dceaff" : "#ffffff"):
+            text `Batch ${batch} Row ${i} — subject line` font-size=13 color="#111111"

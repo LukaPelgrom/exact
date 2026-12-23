@@ -333,6 +333,18 @@ impl IbexCarrierWorker {
         config: EngineConfig,
         thread_name: &str,
     ) -> Result<Self, String> {
+        Self::spawn(plan_bytes, ibc_bytes, config, thread_name, |mut carrier| {
+            move |source: &str, args: &[u8]| carrier.call_reply(source, args)
+        })
+    }
+
+    fn spawn<F: FnMut(&str, &[u8]) -> Reply>(
+        plan_bytes: Vec<u8>,
+        ibc_bytes: Vec<u8>,
+        config: EngineConfig,
+        thread_name: &str,
+        dispatch: impl FnOnce(IbexAppCarrier) -> F + Send + 'static,
+    ) -> Result<Self, String> {
         let (send, recv) = mpsc::channel::<WorkerRequest>();
         let (ready_tx, ready_rx) = mpsc::sync_channel::<Result<(), String>>(1);
         let thread = thread::Builder::new()
@@ -340,9 +352,10 @@ impl IbexCarrierWorker {
             .spawn(move || {
                 let res = IbexAppCarrier::from_bytes(&plan_bytes, ibc_bytes, config);
                 let _ = ready_tx.send(res.as_ref().map(|_| ()).map_err(Clone::clone));
-                if let Ok(mut carrier) = res {
+                if let Ok(carrier) = res {
+                    let mut answer = dispatch(carrier);
                     for (source, args, reply_tx) in recv {
-                        let _ = reply_tx.send(carrier.call_reply(&source, &args));
+                        let _ = reply_tx.send(answer(&source, &args));
                     }
                 }
             })

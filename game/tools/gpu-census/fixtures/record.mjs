@@ -34,6 +34,9 @@ function run(args, options = {}) {
 const manifest = ['--manifest-path', 'game/Cargo.toml'];
 const release = profile === 'release';
 const libs = new Map();
+// Cargo can put each crate in a directory of its own, and rustc finds a crate's
+// dependencies and macros only in the `-L dependency=` directories.
+const crates = new Set();
 const search = new Set();
 const fixtures = { belfry: 'belfry', bridge: 'bridge', easel: 'easel', garden: 'plant-life',
   lantern: 'lantern-field', web_fixture: 'web-fixture', cubes: 'compare-browser',
@@ -59,6 +62,7 @@ for (const line of result.trim().split('\n')) {
   const row = JSON.parse(line);
   const lib = row.filenames?.find(f => f.endsWith('.rlib'));
   if (lib) libs.set(row.target.name.replaceAll('-', '_'), lib);
+  for (const file of row.filenames || []) crates.add(dirname(file));
   for (const path of row.linked_paths || []) search.add(path);
 }
 // Link while the libraries still have the features of this build.
@@ -97,7 +101,7 @@ function linkGuests() {
   for (const [cfg, game] of Object.entries(fixtures)) {
     run(['rustc', '--crate-name', 'fixture', '--edition=2024', '--cfg', cfg,
       '-C', 'opt-level=1', '-C', 'debug-assertions=' + (release ? 'no' : 'yes'),
-      '-C', 'strip=debuginfo', '-L', 'dependency=' + dirname(libs.get('exact_game_core')),
+      '-C', 'strip=debuginfo', ...[...crates].flatMap(dir => ['-L', 'dependency=' + dir]),
       ...[...search].flatMap(p => ['-L', p]),
       '--extern', 'game=' + libs.get('exact_game_' + game.replaceAll('-', '_')),
       ...externs.flatMap(n => ['--extern', n + '=' + libs.get(n)]),

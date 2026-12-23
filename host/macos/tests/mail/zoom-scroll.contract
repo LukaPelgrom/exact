@@ -4,8 +4,11 @@ type Port = { scroll: Reading? }
 routes nav
   home "/"
 component App
+  state fixed = false
   state rows = range(80)
   resource port = exactGeometry("items") as shape Port
+  action toggle
+    fixed = !fixed
   action zoom(n: number)
     setPageZoom(n)
   view
@@ -15,11 +18,14 @@ component App
           header
             h1 "Zoom"
           list id="items" virtualized=true listStyle="none" width="100%" height="100%" estimated-item-height=40 testId="items"
+            -exact-scroll-indicator-adjustment=(fixed ? "none" : "unset")
+            -exact-scroll-vertical-indicator-insets=(fixed ? "7px 0px 3px" : "unset")
             for i in rows key=i
               row height=40
                 text `Row ${i}`
           column position="absolute" bottom=0 right=0
             button "Larger" press=zoom(2) testId="larger"
             button "Smaller" press=zoom(0.5) testId="smaller"
+            button "Indicators" press=toggle testId="tracks"
             button "Reset" press=zoom(1) testId="reset"
             text (match port.scroll { case some(s) => `${s.adjustedContentInset.top}`, case none => "absent" }) testId="readout"

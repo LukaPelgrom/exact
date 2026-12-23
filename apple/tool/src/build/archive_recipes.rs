@@ -47,26 +47,21 @@ fn catalogue_flags(flags: &mut Vec<&str>, catalogue: &str, images: bool) {
 
 // Both flavors use Cargo's release profile. Only shipping archives trade
 // extra code generation time for a smaller executable (LLP 1258.002 D3).
-// The device wrapper exempts crates built for speed from forced outlining.
-fn macos_release_flags(target: &str, development: bool) -> &'static [&'static str] {
-    const FLAGS: &[&str] = &[
-        "-Cpasses=mergefunc",
-        "-Cllvm-args=-mergefunc-use-aliases",
-        "-Cllvm-args=-tail-merge-size=2",
-        "-Cllvm-args=-enable-machine-outliner=always",
-        "-Cllvm-args=-machine-outliner-reruns=2",
-    ];
-    match (development, target) {
-        (false, "aarch64-apple-darwin") => FLAGS,
-        (false, t) if t.ends_with("-apple-darwin") => &FLAGS[..3],
-        _ => &[],
+fn release_size_flags(target: &str, development: bool) -> &'static [&'static str] {
+    const FLAGS: &[&str] = &["-Cpasses=mergefunc", "-Cllvm-args=-mergefunc-use-aliases"];
+    if !development && (target == "aarch64-apple-ios" || target.ends_with("-apple-darwin")) {
+        FLAGS
+    } else {
+        &[]
     }
 }
 
 fn push_rustflags(args: &mut Vec<String>, flags: &[&str]) {
     if !flags.is_empty() {
-        args.push("--config".into());
-        args.push(format!("build.rustflags=['{}']", flags.join("','")));
+        args.extend([
+            "--config".into(),
+            format!("build.rustflags=['{}']", flags.join("','")),
+        ]);
     }
 }
 
@@ -84,15 +79,18 @@ fn archive_recipes(simulator: bool) -> Vec<Vec<String>> {
         for &package in packages {
             let mut args = rust_archive_in(target, &directory, &format!("exact-apple-{package}"));
             if catalogue == "rust" && package == "session" {
-                let mut fixed = Vec::new();
-                for cfg in ["exact_core_product", "exact_core_no_std", "exact_text_root"] {
-                    fixed.extend(["--cfg", cfg]);
-                }
+                let fixed: Vec<_> = cfgs([
+                    (true, "exact_core_product"),
+                    (true, "exact_core_no_std"),
+                    (true, "exact_text_root"),
+                ])
+                .collect();
                 push_rustflags(&mut args, &fixed);
             } else {
                 push_rustflags(&mut args, &flags);
             }
             push_rustflags(&mut args, &["--cfg", "exact_literal_timers"]);
+            push_rustflags(&mut args, release_size_flags(target, false));
             recipes.push(args);
         }
     };
@@ -104,36 +102,16 @@ fn archive_recipes(simulator: bool) -> Vec<Vec<String>> {
     }
     let native = [
         "transport",
+        "inputs",
         "session",
         "images",
-        "inputs",
         "image-reports",
         "shown",
         "images-shown",
     ];
     add("rust-native", &native);
     add("rust-admission", &native);
-    add(
-        "rust-typography",
-        &[
-            "session",
-            "images",
-            "image-reports",
-            "shown",
-            "images-shown",
-        ],
-    );
-    add(
-        "rust",
-        &[
-            "images",
-            "inputs",
-            "transport",
-            "session",
-            "image-reports",
-            "shown",
-            "images-shown",
-        ],
-    );
+    add("rust-typography", &native[2..]);
+    add("rust", &native);
     recipes
 }

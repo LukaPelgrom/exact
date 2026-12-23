@@ -159,10 +159,7 @@ impl Graphic {
         if defined == 0 {
             return Some(foreground);
         }
-        let [r, g, b, a] = (if dark { night } else { light })
-            .to_be_bytes()
-            .map(|c| c as f32 / 255.);
-        Some(gdk::RGBA::new(r, g, b, a))
+        Some(raster::rgba(if dark { night } else { light }))
     }
 
     pub(super) fn draw(

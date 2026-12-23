@@ -164,11 +164,7 @@ fn publish_history_commit_matrix() {
     let paths_earlier = paths.replace(initial, earlier);
     let sensitive_ready = ready.replace("input input=edit", "input type=\"password\" input=edit");
     let sensitive_many = sensitive_ready.replace(small, "range(192)");
-    let tabs = paths.replacen(
-        "  notfound render=build",
-        "  tab other \"/other\"\n  notfound render=build",
-        1,
-    );
+    let tabs = paths.replace("  notfound", "  tab other \"/other\"\n  notfound");
     let stack_loop = "        for visit in stack(nav) key=visit.id:";
     let paths_standalone_tabs = tabs.replace(
         stack_loop,
@@ -190,7 +186,9 @@ fn publish_history_commit_matrix() {
             .skip(1)
             .map(|line| format!("  {line}\n"))
             .collect::<String>(),
-    );
+    )
+    .replace("testId=\"strip\"", "scrollLeft=120 scrollTop=35 testId=\"strip\"")
+    .replace("height=16", "height=300 min-height=300");
     let paths_replacement = paths.replace(
         "  action previous:",
         "  derive query = searchParam(top(nav), \"q\")\n  action replaceHome:\n    nav = replace(nav, \"/?q=next\")\n  action previous:",

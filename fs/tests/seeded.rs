@@ -23,6 +23,34 @@ fn seeded_deep_path_returns_to_root_once() {
     ));
 }
 
+#[cfg(windows)]
+#[test]
+fn seeded_local_children_stay_with_the_selected_directory() {
+    use exact_fs::documents::{local_names, open_local_child, open_local_directory};
+    use std::{fs, io::Read};
+
+    let temp = tempfile::tempdir().unwrap();
+    let selected = temp.path().join("Notes");
+    fs::create_dir(&selected).unwrap();
+    fs::write(selected.join("Day.md"), "original").unwrap();
+    fs::write(temp.path().join("Other.md"), "outside").unwrap();
+    let root = open_local_directory(&selected).unwrap();
+    fs::rename(&selected, temp.path().join("Archive")).unwrap();
+    fs::create_dir(&selected).unwrap();
+    fs::write(selected.join("Day.md"), "replacement").unwrap();
+    fs::write(selected.join("New.md"), "another").unwrap();
+    assert_eq!(local_names(&root).unwrap(), ["Day.md"]);
+    let mut body = String::new();
+    open_local_child(&root, "Day.md")
+        .unwrap()
+        .read_to_string(&mut body)
+        .unwrap();
+    assert_eq!(body, "original");
+    for name in ["New.md", "../Other.md", r"..\Other.md"] {
+        assert!(open_local_child(&root, name).is_err());
+    }
+}
+
 fn make_app_dirs() -> (tempfile::TempDir, AppDirectories) {
     let dir = tempfile::tempdir().unwrap();
     for sub in ["data", "cache", "tmp"] {

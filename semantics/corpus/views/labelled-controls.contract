@@ -1,0 +1,30 @@
+component App:
+  state daily = false
+  action toggle:
+    daily = !daily
+  view:
+    list listStyle="inset-grouped":
+      section:
+        row:
+          text (daily ? "Daily reminders" : "Reminders") id="alerts" testId="title"
+          input type="checkbox" switch aria-labelledby="alerts" testId="switch"
+        row:
+          text "Units" id="units"
+          select value="metric" aria-labelledby="units" testId="menu":
+            option "Metric" value="metric"
+            option "Imperial" value="imperial"
+        row:
+          button "Edit" press=toggle aria-label="Fallback" aria-labelledby="action" testId="edit"
+          text "Notifications" id="action"
+        row:
+          text (daily ? "" : "Profile") id="profile"
+          text "Name" id="name"
+          input aria-labelledby="name profile" testId="field"
+        row:
+          text "Volume" id="level"
+          input type="range" aria-labelledby="level" testId="slider"
+
+test "renaming the switch":
+  expect text "title" == "Reminders"
+  tap "edit"
+  expect text "title" == "Daily reminders"

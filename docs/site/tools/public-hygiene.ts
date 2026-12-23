@@ -20,16 +20,7 @@ export const AUTO_GENERATED_MAIN_SOURCES = new Set([
   '@main/contract/reference/DIAGNOSTICS.md',
 ]);
 
-export const GOVERNANCE_REFERENCE_SOURCES = new Set([
-  '@main/cli/REFERENCE.md',
-  '@main/diag/REFERENCE.md',
-]);
-
-export const LEGACY_README_SOURCES = new Set([
-  '@main/web/README.md',
-  '@main/apps/notes/README.md',
-  '@main/apps/stocktake/README.md',
-]);
+export const APPROVED_EXAMPLE_READMES = new Set(['@main/apps/stocktake/README.md']);
 
 export type HygieneProblemKind =
   | 'todo-checkbox'
@@ -44,44 +35,23 @@ export type HygieneProblem = {
   snippet: string;
 };
 
-export const LEGACY_LEAK_CEILING: Record<string, Partial<Record<HygieneProblemKind, number>>> = {
-  '@main/apps/notes/README.md': { 'internal-harness': 1 },
-  '@main/modules/AUTHORING.md': { 'llp-citation': 1 },
-  '@main/game/GUIDE.md': { 'llp-citation': 4 },
-};
-
 const TODO_CHECKBOX = /^(?:\s*>)*\s*(?:[-*+]|\d{1,9}[.)])\s+\[\s\]/;
-const LLP_CITATION = /(?:\bLLP\s+\d+(?:\.\d+)*\b|(?:^|[\s(`"'])(?:\.\.\/)*llp\/[a-zA-Z0-9._-]+)/;
+const LLP_CITATION = /\bLLP(?:\s+|-)\d+\b/i;
+const LLP_PATH = /(?:^|[\s(`<"'])(?:\.{0,2}\/|(?:[\w.-]+\/)+\.\.\/)?llp\//i;
+const LLP_URL = /\b(?:github\.com|raw\.githubusercontent\.com)\/expo\/exact\/(?:[^)\s"']+\/)?llp\//i;
 const INTERNAL_TRACKER_LINK = /(?:^|[\s(`"'])(?:\.\.\/)*issues\/[^\s)'"]+\.md\b|\bdiary\.md\b|\bissues\.md\b/;
 const INTERNAL_HARNESS =
   /\bEXACT_BLESS\b|\bcensus_tests\b|\bpieces\.toml\b|\bowners\.toml\b|\bscripts\/gate\b|\bscripts\/queue\b|\bcargo test -p exact-/;
 const INTERNAL_RUST_LINE_LINK = /\]\([^)]*\.rs#L\d+[^)]*\)/;
+const HEADING_BOUNDARY = /^#{1,3}\s/;
+const CLI_GOVERNS_HEADING = /^###\s+`governs`\s*$/;
+const DIAG_GOVERNS_HEADING = /^###\s+`governs\.[^`]+`\s*$/;
 
 export function validatePublishedNavSource(source: string): string | null {
-  if (source.startsWith('@main/') && /(?:^|\/)README\.md$/i.test(source) && !LEGACY_README_SOURCES.has(source)) {
+  if (source.startsWith('@main/') && /(?:^|\/)README\.md$/i.test(source) && !APPROVED_EXAMPLE_READMES.has(source)) {
     return `${source}: do not publish a crate or app README.md directly on exact.expo.dev. Move user-facing docs into a dedicated guide or docs/site/pages/.`;
   }
   return null;
-}
-
-export function exceededCeilingProblems(
-  problems: HygieneProblem[],
-  ceilings: Partial<Record<HygieneProblemKind, number>>,
-): { kind: HygieneProblemKind; count: number; allowed: number; items: HygieneProblem[] }[] {
-  const byKind = new Map<HygieneProblemKind, HygieneProblem[]>();
-  for (const problem of problems) {
-    const list = byKind.get(problem.kind) ?? [];
-    list.push(problem);
-    byKind.set(problem.kind, list);
-  }
-  const exceeded: { kind: HygieneProblemKind; count: number; allowed: number; items: HygieneProblem[] }[] = [];
-  for (const [kind, items] of byKind) {
-    const allowed = ceilings[kind] ?? 0;
-    if (items.length > allowed) {
-      exceeded.push({ kind, count: items.length, allowed, items });
-    }
-  }
-  return exceeded;
 }
 
 export function findHygieneProblems(markdown: string, source: string): HygieneProblem[] {
@@ -90,22 +60,34 @@ export function findHygieneProblems(markdown: string, source: string): HygienePr
   const bannerLines = removed ? removed.split(/\r?\n/).length - 1 : 0;
   const lines = body.split(/\r?\n/);
   const proseIndexSet = new Set(proseLines(lines).indices);
-  const skipGovernancePatterns = GOVERNANCE_REFERENCE_SOURCES.has(source);
   const problems: HygieneProblem[] = [];
+  let inGovernsSection = false;
 
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i];
     const lineNumber = i + 1 + bannerLines;
     const snippet = line.trim().slice(0, 120);
+    const isProse = proseIndexSet.has(i);
 
-    if (proseIndexSet.has(i) && TODO_CHECKBOX.test(line)) {
+    if (isProse && HEADING_BOUNDARY.test(line)) {
+      if (source === '@main/cli/REFERENCE.md') {
+        inGovernsSection = CLI_GOVERNS_HEADING.test(line);
+      } else if (source === '@main/diag/REFERENCE.md') {
+        inGovernsSection = DIAG_GOVERNS_HEADING.test(line);
+      }
+    }
+
+    if (isProse && TODO_CHECKBOX.test(line)) {
       problems.push({ kind: 'todo-checkbox', line: lineNumber, snippet });
     }
-    if (skipGovernancePatterns) continue;
+    if (inGovernsSection) continue;
 
-    const compilerReport = source === '@main/contract/reference/DIAGNOSTICS.md'
-      && !proseIndexSet.has(i) && /^(?:\d+:\d+ )?\[[\w-]+\] /.test(line);
-    if (!compilerReport && LLP_CITATION.test(line)) {
+    const compilerReport =
+      !isProse &&
+      ((source === '@main/contract/reference/DIAGNOSTICS.md' && /^(?:\d+:\d+ )?\[[\w-]+\] /.test(line)) ||
+        (source === '@main/diag/REFERENCE.md' && /^ {4}\[[\w-]+\] /.test(line)));
+    const wrappedCitation = /\bLLP\s*$/i.test(line) && /^\s*\d+\b/.test(lines[i + 1] ?? '');
+    if (!compilerReport && (LLP_CITATION.test(line) || wrappedCitation || LLP_PATH.test(line) || LLP_URL.test(line))) {
       problems.push({ kind: 'llp-citation', line: lineNumber, snippet });
     }
     if (INTERNAL_TRACKER_LINK.test(line)) {

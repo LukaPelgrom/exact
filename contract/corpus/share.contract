@@ -1,7 +1,7 @@
-// `share` (LLP 1069.003): a link, text alone, a refused relative URL, and a
-// menu item, beside the `canShare` fact that decides whether to offer it;
-// and `files=` (LLP 1125 D12): an app file, a picture of the card, and a
-// file no grant covers.
+// On iOS and macOS the host check rejects all three requests with paths,
+// including the one that also names a picture. An fs.read grant does not
+// enable file sharing. To share just the card, use files=["#card"].
+// The relative URL is refused at run time.
 type Page = {
   visibilityState: string,
   onLine: bool,

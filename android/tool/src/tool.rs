@@ -6,6 +6,14 @@ macro_rules! bail {
     };
 }
 
+macro_rules! reject_if {
+    ($invalid:expr => $($message:tt)+) => {
+        if $invalid {
+            bail!($($message)+);
+        }
+    };
+}
+
 mod activity;
 mod build;
 mod delivery;
@@ -16,6 +24,9 @@ mod hybrid_fixture;
 mod hybrid_verify;
 mod ledger;
 mod native_views;
+#[path = "../../hybrid/compile/plan.rs"]
+mod plan;
+pub use plan::{needs_child_order, needs_gestures, needs_material_backdrop, read_plan};
 mod verify;
 mod world_table;
 
@@ -60,9 +71,41 @@ pub struct Sizes {
 
 pub fn preflight() -> Result<()> {
     if cfg!(windows) {
-        return hybrid_preflight(false);
+        return hybrid_preflight(false, None);
     }
     sdk::Sdk::resolve(&workspace()?, true).map(drop)
+}
+
+/// An `exactTime()` record carries `utcOffset` by default, so look for a read of that field or of the whole record.
+pub fn reads_utc_offset(plan: &exact_plan::Plan) -> bool {
+    use exact_plan::Opcode;
+    let mut found = false;
+    plan.each_code(&mut |code| {
+        let mut ops = exact_plan::bytecode::instructions_of(plan.code_at(code))
+            .flatten()
+            .peekable();
+        while let Some(op) = ops.next().filter(|_| !found) {
+            if op.op != Opcode::LoadResource {
+                continue;
+            }
+            let row = &plan.resources[op.args[0] as usize];
+            let offset = plan.field_index(row.ty, "utcOffset");
+            let field = ops.peek().filter(|next| next.op == Opcode::Field);
+            found = plan.str(row.source) == exact_origin_state::time::SOURCE
+                && offset.is_some()
+                && field.is_none_or(|field| Some(field.args[0] as usize) == offset);
+        }
+    });
+    found
+}
+
+pub fn uses_single_line_inputs(plan: &exact_plan::Plan) -> bool {
+    use exact_core_plan::{node_bindings, vocab::NodeType, vocab::PropId, BindingKey};
+    plan.nodes.iter().any(|node| {
+        node.node_type == NodeType::TextInput as u8
+            && !node_bindings(plan, &node)
+                .any(|b| b.is_prop(PropId::SemanticTag) && b.direct_text(plan) == Some("textarea"))
+    })
 }
 
 pub use build::build;
@@ -72,10 +115,10 @@ pub use game::{
 #[cfg(windows)]
 pub use hybrid_verify::{bundled_image, check_resource_plan, package_hybrid, package_hybrid_to};
 pub use hybrid_verify::{
-    check_hybrid_entries, parse_verify_hybrid_args, verify_hybrid_apk, HybridSizes,
-    HybridVerifyOptions,
+    check_hybrid_entries, check_play_input, minimum_sdk, parse_verify_hybrid_args,
+    verify_hybrid_apk, HybridSizes, HybridVerifyOptions,
 };
-pub use native_views::stage_android_native_views;
+pub use native_views::{check_manifests, stage_android_native_views, stage_hybrid};
 pub use world_table::{
     generate_world_table, parse_app_worlds, world_stem, Baker, GeneratedWorldTable, WorldSpec,
 };

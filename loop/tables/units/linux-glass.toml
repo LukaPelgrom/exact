@@ -1,0 +1,8 @@
+check = "cargo test -p exact-linux --features glass --test native --test pictures"
+measured_ms = 621
+budget_ms = 1300
+readings_ms = [621, 342, 266, 307, 328]
+
+gate = true
+paths = ["host/linux"]
+reason = "Exercise glass and the still picture filter together while the Linux host suite checks the default build."

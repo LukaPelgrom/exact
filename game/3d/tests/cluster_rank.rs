@@ -68,8 +68,7 @@ fn past_the_near_plane(gap: f32) -> (Vec<[f32; 3]>, [f32; 3], [f32; 3]) {
     // Radius one, ending `gap` before the near plane at depth 0.1.
     s.lights[0].range = 1.0;
     s.lights[0].pose.translation = Vec3::new(0.0, 0.0, 0.9 + gap);
-    for i in 1..257 {
-        let l = &mut s.lights[i];
+    for (i, l) in s.lights.iter_mut().enumerate().take(257).skip(1) {
         l.range = 0.5;
         l.pose.translation = Vec3::new(0.0, 0.0, -3.0 - i as f32 * 0.1);
     }

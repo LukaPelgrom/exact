@@ -43,7 +43,7 @@ refusals! {
     no_space(id: u64, count: usize) = "E0381": "SpaceId({id}) is of no blend space in the library, which holds {count}; take an id from `Library::space_id` or `SpaceId::of`";
     fade_missing(index: u32, gen: u32) = "E0382": "Entity {{ index: {index}, generation: {gen} }} has no `Playing` to fade from; insert one, or insert `to` itself";
     blend_fraction(fraction: u64, cycle: u64) = "E0383": "a blend at fraction {fraction:#x}, past one ({cycle:#x}); seek to at most one";
-    play_phase(name: String, phase: u32, length: u32) = "E0384": "a run of `{name}` is at phase {phase:#x}, past the clip's {length} ticks; seek to at most its clip's length in 16.16 fixed point";
+    play_phase(name: String, tick: f64, length: u32) = "E0384": "a run of `{name}` is at tick {tick}, past the clip's {length} ticks; seek to at most its clip's length in 16.16 fixed point";
     missing_transform(index: u32, gen: u32, name: String) = "E0385": "Entity {{ index: {index}, generation: {gen} }} runs `{name}`, whose root channel moves its entity, and has no `Transform`: give it a `Transform`, or run a clip without a root";
     sample_empty() = "E0386": "a sample of no clip: give it a clip that weighs";
     channel_kind(channel: String, clip: String, held: &'static str, read: &'static str) = "E0387": "channel `{channel}` of clip `{clip}` holds a {held}, read as a {read}; read it as the kind it holds";

@@ -1,0 +1,14 @@
+check = "cargo test -p exact-android --test build_script -- --skip packaged"
+measured_ms = 1816
+budget_ms = 3700
+readings_ms = [1697, 1729, 1732, 1816, 1771]
+
+gate = true
+
+paths = [
+    "android/hybrid/Cargo.toml",
+    "android/hybrid/build.sh",
+    "android/hybrid/tests/build_script.rs",
+]
+
+reason = "Runs the build script's shell functions with stand-in tools and files: linking, tool checks, flags and product selection."

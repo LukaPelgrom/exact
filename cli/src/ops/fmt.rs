@@ -16,21 +16,13 @@ pub fn run(request: &Request) -> Outcome {
         Err(e) => return io_error("read", e),
     };
     let canonical = request.flag("canonical");
-    let formatted = contract::format_source_at(&path, &src, canonical, |_| Ok(()));
-    let formatted = match formatted {
+    let formatted = match contract::format_source_at(&path, &src, canonical, |_| Ok(())) {
         Ok(out) => out,
         Err(err) => {
-            let mut diag =
-                Diagnostic::new(ids::CHECK_FINDING, format!("[{}] {}", err.id, err.message))
-                    .actual(format!("[{}]", err.id));
-            if let Some((start, end)) = err
-                .file
-                .as_deref()
-                .is_none_or(|source| source == path)
-                .then(|| contract::edits::span_byte_range(&src, err.span))
-                .flatten()
-            {
-                diag = diag.range(Range::in_text(target, &src, start, end));
+            let mut finding = super::check::located(target, &src);
+            let mut diag = finding(&err);
+            if err.file.as_deref().is_some_and(|source| source != path) {
+                diag.range = None;
             }
             let mut out = Outcome::new(
                 json!({ "file": target, "changed": false, "formatted": null }),

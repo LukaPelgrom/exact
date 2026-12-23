@@ -2,7 +2,7 @@ import UIKit
 
 extension SessionView {
   #if CANVAS
-    func imageSource(_ snapshot: Snapshot, _ id: UInt32) -> String {
+    func currentImageSource(_ snapshot: Snapshot, _ id: UInt32) -> String {
       stringBytes {
         exact_snapshot_side_text(snapshot.raw, SceneTable.imagesource.rawValue, UInt64(id), $0)
       }
@@ -11,18 +11,15 @@ extension SessionView {
     func flushCanvasImageSizes() {
       if !pendingImageSizes.isEmpty { reportImageSizes() }
     }
+  #else
+    func currentImageSource(_ snapshot: Snapshot, _ id: UInt32) -> String {
+      stringBytes { exact_images_snapshot_source(snapshot.raw, id, $0) }
+    }
   #endif
 
   func refreshImages() {
+    imageLoader.landing = nil
     for id in views.keys { imageFace(id) }
-  }
-
-  func currentImageSource(_ snapshot: Snapshot, _ id: UInt32) -> String {
-    #if CANVAS
-      imageSource(snapshot, id)
-    #else
-      stringBytes { exact_images_snapshot_source(snapshot.raw, id, $0) }
-    #endif
   }
 
   func currentImage(
@@ -37,23 +34,53 @@ extension SessionView {
 
   func queueImageSize(
     _ session: UInt64, _ revision: UInt64, _ id: UInt32, _ generation: UInt32,
-    _ source: String, _ size: CGSize?
+    _ source: String, _ size: CGSize?, buttonFace: Bool = false
   ) {
     let record = ExactSceneNaturalImageSize(
       session: session, revision: revision, node: id, generation: generation,
       width: Float(size?.width ?? 0), height: Float(size?.height ?? 0), source_offset: 0,
       source_count: 0)
     pendingImageSizes[id] = (record, source)
+    // Skip re-arming synchronous flush mid-flush; DispatchQueue.main.async still delivers it
+    if buttonFace && !flushingButtonFaceSizes { buttonFaceSizePending = true }
     guard !imageSizePosted else { return }
     imageSizePosted = true
     DispatchQueue.main.async { [weak self] in self?.reportImageSizes() }
   }
 
-  func scheduleImagePriorityRebalance() {
-    let hasDeferred = views.values.contains { ($0 as? SceneImageView)?.hasDeferredLazyLoad == true }
-    guard !imageLoader.flights.isEmpty || hasDeferred, !imageLoader.priorityRebalancePending else {
-      return
+  func reportButtonFaceSize(_ node: UInt32, _ gen: UInt32, _ source: String, _ size: CGSize?) {
+    guard let snapshot else { return }
+    let h = snapshot.header
+    if let size {
+      return queueImageSize(h.session, h.revision, node, gen, source, size, buttonFace: true)
     }
+    guard snapshot.node(node)?.generation == gen else { return }
+    let current = currentImageSource(snapshot, node)
+    let isSymbol = (snapshot.row(node, .imagesource) as ExactSceneImageSource?)?.kind == 2
+    if current.isEmpty || isSymbol {
+      queueImageSize(h.session, h.revision, node, gen, current, .zero, buttonFace: true)
+    }
+  }
+
+  func flushButtonFaceSizes() -> Bool {
+    // Leave a nested flush to the posted report, which still delivers it
+    guard buttonFaceSizePending, !flushingButtonFaceSizes, !pendingImageSizes.isEmpty else {
+      buttonFaceSizePending = false
+      return false
+    }
+    buttonFaceSizePending = false
+    flushingButtonFaceSizes = true
+    defer { flushingButtonFaceSizes = false }
+    reportImageSizes()
+    return true
+  }
+
+  func scheduleImagePriorityRebalance() {
+    guard !imageLoader.priorityRebalancePending else { return }
+    var hasDeferred: Bool {
+      views.values.contains { ($0 as? SceneImageView)?.hasDeferredLazyLoad == true }
+    }
+    guard !imageLoader.flights.isEmpty || hasDeferred else { return }
     imageLoader.priorityRebalancePending = true
     DispatchQueue.main.async { [weak self] in
       guard let self else { return }
@@ -153,13 +180,30 @@ extension SessionView {
     let initialSize =
       (view.superview == nil || view.recycledImage || (n.frame.width > 0 && n.frame.height > 0))
       ? frame.size : nil
-    view.recycledImage = false
     let lazy = n.flags & SceneFlag.imageLazy != 0
-    let frameInHost = view.window != nil ? view.convert(view.bounds, to: self) : n.frame
-    let mountPriority = classifyImagePriority(
-      frame: frameInHost, contentRect: contentRect, inWindow: true)
-    view.setImagePriority(
-      lazy ? mountPriority : (mountPriority == .visible ? .visible : .lookahead))
+    var projected: CGRect?
+    // A jump can mount a row before its recycled view moves to its new parent.
+    if !lazy && row?.kind == 0 && (view.window == nil || view.recycledImage),
+      let landing = imageLoader.landing, landing.window != nil, !landing.bounds.isEmpty,
+      view.transform.isIdentity, landing.bounds == imageLoader.landingBounds
+    {
+      var offset = n.frame
+      var next = snapshot.parent(id)
+      while let key = UInt32(exactly: next), let ancestor = snapshot.node(key) {
+        let container = views[key]
+        if container === landing {
+          projected = landing.convert(offset, to: self)
+          break
+        }
+        if container is UIScrollView || container?.transform.isIdentity == false { break }
+        offset = offset.offsetBy(dx: CGFloat(ancestor.x), dy: CGFloat(ancestor.y))
+        next = snapshot.parent(key)
+      }
+    }
+    view.recycledImage = false
+    let rect = projected ?? (view.window != nil ? view.convert(view.bounds, to: self) : n.frame)
+    let rank = classifyImagePriority(frame: rect, contentRect: contentRect, inWindow: true)
+    view.setImagePriority(lazy || rank == .visible ? rank : .lookahead)
     syncImageLoadSourceHook(self, id, n.generation, row?.kind ?? 0, source)
     let paint = row?.kind == 2 ? symbolPaint(style, tint) : nil
     if row?.kind == 2, let list = listSymbolConfiguration(snapshot, id) {
@@ -212,6 +256,7 @@ extension SessionView {
   #endif
   private func reportImageSizes(onRefusal: (String) -> Void = { _ in }) {
     imageSizePosted = false
+    buttonFaceSizePending = false
     #if CANVAS
       guard acknowledgement == nil, let snapshot else { return }
     #endif

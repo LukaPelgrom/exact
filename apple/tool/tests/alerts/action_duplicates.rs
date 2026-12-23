@@ -32,7 +32,11 @@ fn mutated_dialogs_seed(dialogs_src: &str) -> String {
 const DIRECT_APP_HARNESS: &str = r##"import Foundation
 import UIKit
 
-enum SceneTable: UInt32 { case dialog = 1, dialogpart = 2, invocation = 3 }
+enum SceneTable: UInt32 { case dialog = 1, dialogpart = 2, invocation = 3, paint = 4 }
+struct ExactScenePaint {
+  var background_light: UInt32
+  var background_dark: UInt32
+}
 enum SceneKind: UInt32 { case box = 1, text = 2, button = 3, field = 4 }
 enum SceneFlag { static let disabled: UInt32 = 1 << 0 }
 enum SceneNativeEvent: UInt32 { case activate = 1, close = 2, requestclose = 3 }
@@ -42,6 +46,7 @@ struct NativeTarget: Sendable { var target: ExactSceneTarget }
 struct ExactSceneNode {
   var node: UInt32 = 0; var generation: UInt32 = 1; var kind: UInt32 = 1; var flags: UInt32 = 0
   var width: Float = 200; var height: Float = 160
+  var frame: CGRect { CGRect(x: 0, y: 0, width: CGFloat(width), height: CGFloat(height)) }
 }
 struct ExactSceneDialog { var node: UInt32 = 0; var kind: UInt32 = 0; var commanded: UInt32 = 1; var closedby: UInt32 = 1; var has_detents: UInt32 = 0; var grabber: UInt32 = 0 }
 struct ExactSceneDialogPart { var node: UInt32 = 0; var owner: UInt32 = 0; var part: UInt32 = 0; var style: UInt32 = 0 }
@@ -123,7 +128,7 @@ final class Snapshot {
     switch table {
     case .dialog: return dialogs[id] as? T
     case .dialogpart: return parts[id] as? T
-    case .invocation: return nil
+    case .invocation, .paint: return nil
     }
   }
 }

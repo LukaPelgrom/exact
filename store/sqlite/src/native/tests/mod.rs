@@ -566,7 +566,8 @@ fn killed_writer_keeps_the_acknowledged_batches() {
         }
         let batch = Batch::new([put(3, vec![33; 16 * 1024]), put(4, vec![])]).unwrap();
         store.commit(&batch, Durability::Strict).unwrap();
-        println!("store-acknowledged");
+        // A single-threaded test runner leaves the test name on this line.
+        println!("\nstore-acknowledged");
         io::stdout().flush().unwrap();
         store.db.execute_batch("PRAGMA cache_size=8").unwrap();
         store
@@ -599,6 +600,7 @@ fn killed_writer_keeps_the_acknowledged_batches() {
             .args([
                 "--exact",
                 "native::tests::killed_writer_keeps_the_acknowledged_batches",
+                "--test-threads=1",
                 "--nocapture",
             ])
             .env(DIRECTORY, dir)
@@ -608,9 +610,15 @@ fn killed_writer_keeps_the_acknowledged_batches() {
             .stdout(Stdio::piped())
             .spawn()
             .unwrap();
-        let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
-        let acknowledged = lines.any(|line| line.unwrap() == "store-acknowledged");
-        let interrupted = lines.any(|line| line.unwrap() == "store-before-commit");
+        let mut acknowledged = false;
+        // The child waits for us at the commit. Never read past it for a missing acknowledgement.
+        let interrupted = BufReader::new(child.stdout.take().unwrap())
+            .lines()
+            .any(|line| {
+                let line = line.unwrap();
+                acknowledged |= line == "store-acknowledged";
+                line == "store-before-commit"
+            });
         let wal_length = file_bytes(dir, WAL).unwrap();
         let refused = SqliteDirectory.destroy(dir);
         let exclusive_open = exclusive::open_mode(true, dir, 1).map(drop);

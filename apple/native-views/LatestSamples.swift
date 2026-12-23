@@ -38,16 +38,16 @@ final class ExactLatestSamples<Element: Sendable> {
   }
 
   static func observe(_ input: AsyncStream<Element>, _ context: ExactModuleContext)
-    -> (AsyncStream<Element>, Task<Void, Never>)
+    -> (AsyncStream<Element>, Swift.Task<Void, Never>)
   {
     let channel = AsyncStream<Element>.makeStream(bufferingPolicy: .bufferingNewest(1))
     let latest = ExactLatestSamples(context) { channel.continuation.yield($0) }
-    let producer = Task { @MainActor in
+    let producer = Swift.Task { @MainActor in
       for await element in input {
-        if Task.isCancelled { break }
+        if Swift.Task.isCancelled { break }
         latest.offer(element)
       }
-      latest.finish(flushing: !Task.isCancelled)
+      latest.finish(flushing: !Swift.Task.isCancelled)
       channel.continuation.finish()
     }
     return (channel.stream, producer)

@@ -982,11 +982,19 @@ mod tests {
 
     /// A headless session of `row` with a seed, as `exact_world_mount` makes one.
     fn mounted(row: &WorldRow, seed: Seed, store: Option<PathBuf>) -> *mut ExactWorldHandle {
+        mount_in(AppleWindow::Headless, row, seed, store)
+    }
+
+    fn mount_in(
+        window: AppleWindow,
+        row: &WorldRow,
+        seed: Seed,
+        store: Option<PathBuf>,
+    ) -> *mut ExactWorldHandle {
         let mut sides = Sides::new(Arc::new(|| {}));
         sides.seed = seed;
         let facts = crate::view_facts([64, 64], 1.0);
-        let session =
-            WorldSession::start_row_with(row, AppleWindow::Headless, facts, sides, store).unwrap();
+        let session = WorldSession::start_row_with(row, window, facts, sides, store).unwrap();
         Box::into_raw(Box::new(ExactWorldHandle {
             inner: HandleInner::Live {
                 session,
@@ -1113,23 +1121,7 @@ mod tests {
     #[cfg(all(target_vendor = "apple", exact_world_snapshot))]
     #[test]
     fn offscreen_snapshot_captures_bgra8_frame_and_reads_on_main() {
-        let mut sides = Sides::new(Arc::new(|| {}));
-        sides.seed = Seed::None;
-        let facts = crate::view_facts([64, 64], 1.0);
-        let session =
-            WorldSession::start_row_with(&FIXTURE, AppleWindow::Standalone, facts, sides, None)
-                .unwrap();
-        let handle = Box::into_raw(Box::new(ExactWorldHandle {
-            inner: HandleInner::Live {
-                session,
-                host_layer: None,
-                _wake: Arc::new(WakeCallback {
-                    context: 0,
-                    signal: None,
-                    release: None,
-                }),
-            },
-        }));
+        let handle = mount_in(AppleWindow::Standalone, &FIXTURE, Seed::None, None);
         let mut w = 0u32;
         let mut h = 0u32;
         let mut gen = 0u64;

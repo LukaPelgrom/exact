@@ -283,10 +283,10 @@ for (const assets of [false, true]) for (const [door, events] of Object.entries(
 });
 
 const conservationSeeds = [
-  ['telling at show', 'if (away && returning) waking = true;', 'if (away && returning) { waking = true; tellAway(); }', 'second'],
+  ['telling at show', 'if (away && suspended && !data.value) waking = true;', 'if (away && suspended && !data.value) { waking = true; tellAway(); }', 'second'],
   ['telling at load', 'wall = data.bytes.wall; waking = true;', 'wall = data.bytes.wall; waking = true; tellAway();', 'load'],
   ['tick before an owed telling', '        usable();', '        advance(data.n); usable();', 'held'],
-  ['debt cleared by second show', 'if (away && returning) waking = true;', 'if (away && returning) waking = !waking;', 'second'],
+  ['debt cleared by second show', 'if (away && suspended && !data.value) waking = true;', 'if (away && suspended && !data.value) waking = !waking;', 'second'],
 ];
 for (const assets of [false, true]) for (const [seed, before, after, door] of conservationSeeds) test(`conservation alone refuses ${seed}, assets=${assets}`, async () => {
   const worker = source.replace(before, after); assert.notEqual(worker, source, 'seed changes the worker');

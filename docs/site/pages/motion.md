@@ -31,15 +31,18 @@ component Card:
 | Transition | Web | iOS | macOS | Android | Linux |
 | --- | --- | --- | --- | --- | --- |
 | `scale` | Yes | Yes | Yes | Yes | Refused |
-| `opacity`, `background-color` | Yes | Yes | Yes | Not yet | Refused |
-| `translate` | Refused | Yes | Yes | Not yet | Refused |
+| `opacity` | Yes | Yes | Yes | Refused | Refused |
+| `background-color` | Yes | Yes | Yes | Not yet | Refused |
+| `translate` | Yes | Yes | Yes | Refused | Refused |
 | `height` | Yes | Yes | Refused | Not yet | Refused |
 | A bound `rotate` | Yes | Yes | Refused | Refused | Refused |
 | `color`, `box-shadow` | Yes | Refused | Refused | Not yet | Refused |
 | `steps()` or `linear()` easing | Yes | Refused | Refused | Not yet | Refused |
 
-- The web refuses a node whose only bound styles are `opacity`, `background-color` or `color` (`web.static-required`), and accepts it when it also binds `scale`, as the card does. macOS animates `scale` only when the box keeps its size.
-- Android jumps to the new value for every property but `scale`. An entry with a property or easing it does not play ends the list: the entries after it are lost. Linux plays one transition: a literal `height` transition on a [sheet](#resize-a-sheet).
+- macOS animates `scale` only when the box keeps its size.
+- Android plays only `scale` transitions. For the card above, use `transition="scale 200ms ease"`. The box grows and its opacity changes immediately. A property such as `color` or an easing such as `steps()` can prevent the whole list from playing.
+- `exact check android` refuses any transition that would animate `translate`, `opacity` or `rotate` (`host.android.transition.<property>`). The last entry that matches each property wins, including `all`. For example, `transition="opacity 1s, opacity 0s"` passes because the change is immediate.
+- Linux plays only a literal `height` transition on a [sheet](#resize-a-sheet).
 
 ## Springs
 
@@ -70,7 +73,45 @@ component Save:
 
 - A node takes at most 8 animations, and a rule at most 32 keyframes. A computed value, such as a delay worked out from a row's index, is refused on the web, iOS, macOS and Linux.
 - Android accepts keyframes, exit animations and press feedback (`:active` or `-exact-press-opacity`) in checks and builds. It shows the resting styles and runs the press action without playing those effects.
-- The web prints CSS `@keyframes` that the browser runs, so a page with only constant animations can ship no JavaScript. iOS animates `opacity`, `translate`, `scale`, `rotate` and `background-color` tracks. macOS plays `opacity`, `translate` and planar `rotate` tracks. Linux refuses an app that declares any `keyframes`.
+- The web prints CSS `@keyframes` that the browser runs, so a page with only constant animations can ship no JavaScript. iOS animates `opacity`, `translate`, `scale`, `rotate` and `background-color` tracks. macOS plays `opacity`, `translate`, `scale` and planar `rotate` tracks. Scale keyframes on macOS use the layer center. A view with a static scale of zero stays hidden. On macOS, do not run a `scale` transition or a layout transition on a view while its `scale` keyframes play: both move the layer, and the view can leave its center. Linux refuses an app that declares any `keyframes`.
+
+### Computed animations on Android
+
+A computed `animation` can return only strings the app also spells out as literal `animation` values or as arms of a closed choice, like the two strings in the Save example. To fix an interpolated delay on one line, write `animation="wiggle 5000ms ease-in-out 1200ms infinite"`.
+
+The check and build can both pass. If Android cannot load the binding, the app crashes at launch even when the view is hidden. If Android can load the binding but cannot read its value, the app crashes when the view mounts at launch. A later press that produces an unreadable value is refused and the screen stays unchanged.
+
+In a development build, `adb logcat -s Exact:W` shows one warning per refusal. It names `launch` or the action, identifies `animation` and suggests the literal or closed choice.
+
+### Animation clocks
+
+An animation runs on the document's clock. On the web, `animation-timeline="scroll()"` ties it to the scroll position instead. iOS, macOS, Android and Linux refuse `animation-timeline`.
+
+```contract
+keyframes slide:
+  from translate="-100% 0"
+  to translate="0 0"
+
+component App:
+  view:
+    column(height=2000):
+      text(
+        "Slides in as you scroll",
+        position="sticky",
+        top=16,
+        animation="slide 1s linear both",
+        animation-timeline="scroll()"
+      )
+```
+
+Write a duration, such as `1s`, even though the scroll position sets the pace. Without one the animation has no length, so the text shows its final position and never moves.
+
+No host plays a custom clock yet. Contract has two ways to name one, and `contract build` accepts both:
+
+- `use Activity from "exact:motion"` brings in a shared clock for loading indicators, so that they keep the same beat.
+- `timeline Beat` at the top of a file declares your own.
+
+`exact check` refuses `animation-timeline=Activity` and `animation-timeline=Beat` on every host. Leave out `animation-timeline` to play the animation on the document's clock.
 
 ## Exit and layout animations
 
@@ -96,9 +137,10 @@ component Banner:
 
 | Style | Web | iOS | macOS | Android | Linux |
 | --- | --- | --- | --- | --- | --- |
-| `-exact-exit-animation` | Refused | Yes | Yes | Not yet | Refused |
-| `-exact-layout-transition` | Refused | Yes | Yes | Yes | Refused |
+| `-exact-exit-animation` | Not yet | Yes | Yes | Not yet | Refused |
+| `-exact-layout-transition` | Not yet | Yes | Yes | Yes | Refused |
 
+- `exact check web` warns about both declarations (`web.motion-ignored`). In the example above, the browser removes the text and moves the box immediately.
 - macOS supports the same tracks on entry and exit. iOS skips an exit animation under Reduce Motion, when the view is not in a window, and when the element is in a screen that is closing or under an alert.
 - Android plays a layout transition only on an element with no children, such as the `box` above, and refuses it elsewhere with `value.style.layout_transition`. `sharedElement` passes `exact check` on iOS, macOS and Android, but no host animates it yet.
 
@@ -148,7 +190,7 @@ component Welcome:
 - **Web** reports the preference. Transitions and animations keep their timing, so switch them with the resource. Gesture springs ignore it. `when env.reducedMotion:` in a `style` block also works on the web, and the other hosts refuse it with `resources.transient`.
 - **iOS** reports Reduce Motion. With it on, transitions jump to their end, keyframes and exit animations are skipped, and press feedback is instant. Gesture springs still play.
 - **macOS** always reports `false` from `exactViewport()`. With Reduce motion on, transitions jump to their end and the host skips keyframe and exit playback. A finite animation with `forwards` or `both` fill keeps its final value.
-- **Android** always reports `false`. With Remove animations on, `scale` and layout transitions jump to their end.
+- **Android** reports `true` when system animators are disabled. It checks at launch and on resume. On Android 13 and later, it also reports changes while the app is active. With Remove animations on, `scale` and layout transitions jump to their end.
 - **Linux** always reports `false`, and refuses this example for its `keyframes`. With GTK animations off, a sheet skips its settle.
 
 ## Gestures
@@ -186,6 +228,10 @@ component Photo:
 | `long-press(duration=0.4, slop=10, scroll=block)` | `longpress` | Nothing |
 | `pan(x\|y\|any, slop=4, pointers=1)` | `panrelease` | Horizontal and vertical velocity |
 | `pinch(min-delta=0.05)`, `rotate(min-deg=5)` | None yet | |
+
+With `swipe(both, knee=64)`, the matching handler runs if you release the element at least 64 logical pixels to either side of its original position. On iOS, Android and the web, add `commit=110` to leave the element 110 logical pixels from that position in the direction of the swipe.
+
+On iOS and Android, omit `commit` to let the element spring back. On the web, use `commit=0` for the same result. Without it, the element can jump to where you released it when the spring finishes. Linux restores the starting position on release regardless of `commit`.
 
 On the web, iOS and Android, `swipe(...)` yields to system Back if the drag starts 20 logical pixels or less from the viewport's leading edge (left in left-to-right layouts, right in right-to-left layouts). Even on a left-to-right web page with no navigation stack, a drag from `x = 20` yields and one from `x = 21` can trigger the handler. Extend narrow swipe targets beyond that strip.
 
@@ -253,7 +299,7 @@ For the release alone, put `gesture="photo-transform(...)"` on the moving elemen
 
 ## Haptic patterns on iOS
 
-On iOS, `apple.haptics` in `app.json` binds a cue to a Core Haptics pattern, an AHAP file under `haptics/`. The pattern plays wherever its cue plays: a `haptic` action, a press haptic, a gesture or a game. The other hosts ignore `apple.haptics`.
+On iOS, `apple.haptics` in `app.json` binds a cue to a [Core Haptics pattern](ios-haptics.md), an AHAP file under `haptics/`. The pattern plays wherever its cue plays: a `haptic` action, a press haptic, a gesture or a game. The other hosts ignore `apple.haptics`.
 
 ```json
 {
@@ -276,13 +322,15 @@ A pattern is `Version` 1.0 with at least one event. Event types are `HapticTrans
 | `lower-attr-value` | All | A `transition` names a layout property, has more than 8 entries or gives a spring a duration, or an `animation` uses a spring. |
 | `lower-gesture-spec` | All | A `gesture` string does not parse. |
 | `lower-gesture-handler` | All | A gesture handler has no matching clause, such as `swiperight` on `swipe(left)`, or `pan=` sits beside `detents(...)`. |
-| `web.static-required` | Web | An exit animation, a layout transition, an `:active` scale, a `translate` transition, or a node whose only bound styles are `opacity`, `background-color` or `color`. |
+| `web.static-required` | Web | An `:active` scale, or `animation-timeline` with a custom clock. |
+| `style.animation_timeline` | iOS, macOS, Android, Linux | `animation-timeline` with any value. |
 | `value.style.transition` | iOS, macOS | A transition property or easing the host does not animate. |
 | `value.style.layout_transition` | Android | A layout transition on an element with children. |
+| `host.android.transition.<property>` | Android | A transition would animate `translate`, `opacity` or `rotate`. |
 | `value.style.press_haptic` | macOS, Android, Linux | `-exact-press-haptic`. |
 | `style-binding.computed` | iOS, Android, Linux | A computed `animation` value on iOS, or a bound `transition` on Android and Linux. |
 | `resources.transient` | iOS, macOS, Android, Linux | `when env.reducedMotion:` in a `style` block. |
 | `table.looks` | iOS, macOS, Android, Linux | A `:hover` or `:focus-visible` style. |
-| `host.macos.keyframe-animations` | macOS | An entry or exit animation uses an unsupported track, such as `scale` or `background-color`. |
+| `host.macos.keyframe-animations` | macOS | An entry or exit animation uses an unsupported track, such as `background-color`. |
 
 An id appears in the finding's message or in its `actual` field. Linux reports some refusals as plain messages, such as "unsupported Linux style Transition".

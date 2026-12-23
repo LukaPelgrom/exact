@@ -1167,6 +1167,9 @@ mod dynamic_colour_tests {
     column width="100%" height="100%"
       button testId="flip-glass" press=flipGlass
         text "Flip"
+      column accent-color=(darkGlass ? "#000000" : "#ffffff") background-color="AccentColor"
+        column backgroundMaterial="glass" -exact-glass-tint="#ffffff40" testId="veil"
+          text "In glass" testId="veil-ink" color="AccentColorText"
       column backgroundMaterial="glass" -exact-glass-tint=(darkGlass ? "#000000" : "#FFFFFF")
         column accent-color="#00000020" background-color="AccentColor"
           text "GlassText" testId="glass-text" color="AccentColorText"
@@ -1191,6 +1194,13 @@ mod dynamic_colour_tests {
         let d0 = session.take_and_acknowledge_delta().unwrap().to_vec();
         mirror.apply(&d0);
 
+        let veil = mirror.by_test_id("veil").unwrap();
+        let ink = mirror.by_test_id("veil-ink").unwrap();
+        assert_eq!(mirror.nodes[&veil].backdrop, 20.);
+        assert_eq!(
+            (mirror.nodes[&veil].solid, mirror.nodes[&ink].text_color),
+            (0xff40_4040, 0xffff_ffff)
+        );
         let glass_text = mirror.by_test_id("glass-text").unwrap();
         let overlay_text = mirror.by_test_id("overlay-text").unwrap();
         // Opaque black glass tint behind 12.5% black accent -> white ink.
@@ -1210,6 +1220,10 @@ mod dynamic_colour_tests {
         let d1 = session.take_and_acknowledge_delta().unwrap().to_vec();
         let a1 = mirror.apply(&d1);
         assert!(!a1.whole);
+        assert_eq!(
+            (mirror.nodes[&veil].solid, mirror.nodes[&ink].text_color),
+            (0xffff_ffff, 0xff00_0000)
+        );
         assert_eq!(
             mirror.nodes[&glass_text].text_color, 0xFF00_0000,
             "flipping glass tint to white must invalidate AccentColorText incrementally to black"

@@ -61,7 +61,15 @@ fn document_regions_and_scroll_extents_keep_clipped_ports_stationary() {
             ),
         )
         .unwrap();
-        fs::write(&main_path, include_str!("ScrollRegionsProbe.swift")).unwrap();
+        fs::write(
+            &main_path,
+            [
+                include_str!("ScrollRegionsProbe.swift"),
+                include_str!("ViewportTypes.swift"),
+            ]
+            .concat(),
+        )
+        .unwrap();
 
         let build = Command::new("xcrun")
             .args([

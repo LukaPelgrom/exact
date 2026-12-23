@@ -60,9 +60,7 @@ pub(crate) fn navigation_shell(plan: &Plan, id: NodesId) -> bool {
         let (child_nodes, child_regions) = plan.children(parent, arm);
         for &ni in child_nodes {
             let node = plan.node(NodesId(ni as u32));
-            if crate::plan::first_prop(plan, &node, PropId::NavigationKey).is_none() {
-                return None;
-            }
+            crate::plan::first_prop(plan, &node, PropId::NavigationKey)?;
             found = true;
         }
         for &ri in child_regions {
@@ -96,9 +94,7 @@ pub(crate) fn outlet_key(plan: &Plan) -> Option<Code> {
 // Pane properties can read expressions declared outside the pane. Their
 // resource inputs belong to the pane even when none of its arms read them.
 pub(crate) fn pane_inputs(plan: &Plan, site: usize) -> Option<Code> {
-    if plan.resources.is_empty() || !crate::routes::split::pane(plan, site) {
-        return None;
-    }
+    (!plan.resources.is_empty() && crate::routes::split::pane(plan, site)).then_some(())?;
     outlet_key(plan).filter(|&code| {
         active::walk(plan, vec![code]).iter().any(|i| {
             i.op.operands()

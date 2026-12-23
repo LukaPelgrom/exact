@@ -289,7 +289,7 @@ fn grouped_inspect_refuses_ambiguous_targets_and_input_past_the_latest_capture()
     refused(run(&kept, &command), "persistent");
     assert!(!store.exists());
     let script = scratch("later.script");
-    std::fs::write(&script, "1 key KeyD down\n2 key KeyD up\n").unwrap();
+    std::fs::write(&script, "1 key KeyD down\n2 key KeyD up\n3 key KeyD down\n").unwrap();
     let options = drift(DriftArgs::default());
     let check = |mut command: exact_game_native::Command| {
         command.screenshot = None;
@@ -301,11 +301,20 @@ fn grouped_inspect_refuses_ambiguous_targets_and_input_past_the_latest_capture()
         "script tick 2 is past the latest shot at 1; fix: move the latest shot to the last script event or remove the later events"
     );
     check(command).unwrap();
+    // The length must reach the final event even when several events are late.
+    for (ticks, at) in [(1, 2), (2, 3)] {
+        assert_eq!(
+            check(held(ticks)).unwrap_err(),
+            format!("script tick {at} is past the run's end at {ticks}; fix: raise --ticks to 3")
+        );
+    }
+    check(held(3)).unwrap();
+    let mut resumed = held(0);
+    resumed.load = Some(saved("", 1, None).unwrap());
     assert_eq!(
-        check(held(1)).unwrap_err(),
-        "script tick 2 is past the run's end at 1; fix: raise --ticks"
+        check(resumed).unwrap_err(),
+        "script tick 2 is past the run's end at 1; fix: raise --ticks to 2"
     );
-    check(held(2)).unwrap();
 }
 
 #[cfg(debug_assertions)]
@@ -1193,6 +1202,22 @@ fn the_command_line_and_the_script_refuse_what_they_cannot_read() {
         script[0],
         (0, held::Line::Event(Event::Size([400, 200], 2.0)))
     );
+}
+
+#[test]
+fn a_script_refuses_a_key_no_binding_can_name() {
+    for step in [
+        "key Bogus down",
+        "key keyd up",
+        "key GamepadSouth down",
+        "held key Bogus",
+        "held key MouseLeft",
+    ] {
+        let why = held::script(&format!("0 held key KeyQ\n# a typo\n0 {step}")).unwrap_err();
+        let refused =
+            format!("script line 3: `0 {step}` refused; fix: use a case-sensitive key code");
+        assert!(why.starts_with(&refused) && why.contains("`KeyA`"), "{why}");
+    }
 }
 
 /// A display whose device compiles no source: it keeps each frame it is shown and

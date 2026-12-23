@@ -16,7 +16,7 @@ export const journeys = new Map([
   ['-unreachable-row', ['element']],
 ]);
 
-const templateText = '/*control.retry-before*//*control.retry-after*//*control.capture-node*//*control.retry-identity*/';
+const templateText = '/*control.retry-before*//*control.retry-after*//*control.capture-node*/';
 
 export function journeySource(source, selection, port) {
   if (!journeys.has(selection)) return source;
@@ -455,7 +455,7 @@ export function registerCaptureJourneys({ withPage, changeDocument, engine }) {
     return withPage(port, mode, journey, selection + '-probe', setup, '', dpr);
   };
   const stamp = 'if(a!==void 0)s.heights.leading=a&&[key,...a];';
-  const retry = 'i!==state.indexed&&routeScrollWaiting===historyEntry().key&&routeScrollRestore(true);';
+  const retry = 'i!==state.indexed&&retryScroll();';
   if (!readOnly) {
     for (const [name, selection, journey, anchor, replacement, reason] of [
       ['fragment capture', '-entry-pixel', page => leaveAgain(page, false), stamp, '',
@@ -480,7 +480,7 @@ export function registerCaptureJourneys({ withPage, changeDocument, engine }) {
       const counted = 'if(window.bandRetryWork&&i!==state.indexed)window.bandRetryWork.advanced++;';
       const call = 'if(window.bandRetryWork)window.bandRetryWork.retries++;routeScrollRestore(true);';
       const replacement = counted +
-        'if(i!==state.indexed&&routeScrollWaiting===historyEntry().key){' + call + (extra ? call : '') + '}';
+        'if(i!==state.indexed&&scrollWait()){' + call + (extra ? call : '') + '}';
       return run(selection, 'development', page => quietIndex(page, 4, size), 1, undefined,
         html => once(html, retry, replacement));
     };

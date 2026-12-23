@@ -628,3 +628,85 @@ fn numeric_rows_count_every_occurrence_and_check_mixed_and_deep_tails() {
         "ValueTooLarge { pc: 3 }"
     );
 }
+
+#[test]
+fn filter_enforces_value_size_limit_on_kept_items() {
+    let p = plan();
+    let half_plus = Value::str(&"x".repeat(exact_plan::strings::MAX_STRING / 2 + 1));
+    let rec = Value::record(vec![Value::Bool(true), half_plus.clone()]);
+    let filter_all = |items: Value| {
+        eval(&p, &[items], &[], |a| {
+            let end = a.label();
+            a.load_param(0)
+                .each_item(Opcode::Filter, end)
+                .bool(true)
+                .place(end);
+        })
+    };
+    let filter_first = |items: Value| {
+        eval(&p, &[items], &[], |a| {
+            let end = a.label();
+            a.load_param(0)
+                .each_item(Opcode::Filter, end)
+                .load_local(1)
+                .number(0.)
+                .simple(Opcode::Eq)
+                .place(end);
+        })
+    };
+    // Flat records and scalar strings totalling > MAX_STRING must refuse with ValueTooLarge at the Filter pc.
+    assert_eq!(
+        filter_all(Value::list(vec![rec.clone(), rec.clone()])).unwrap_err(),
+        "ValueTooLarge { pc: 3 }"
+    );
+    assert_eq!(
+        filter_all(Value::list(vec![half_plus.clone(), half_plus.clone()])).unwrap_err(),
+        "ValueTooLarge { pc: 3 }"
+    );
+    // Nested records inside a filtered list must also enforce the full value bound.
+    let nested_rec = Value::record(vec![Value::some(half_plus.clone())]);
+    assert_eq!(
+        filter_all(Value::list(vec![nested_rec.clone(), nested_rec])).unwrap_err(),
+        "ValueTooLarge { pc: 3 }"
+    );
+    // Filtering out the second copy keeps only half+1 bytes and succeeds.
+    assert!(filter_first(Value::list(vec![rec.clone(), rec])).is_ok());
+
+    // End-to-end through Session::action: an action argument list whose strings total > 64 MiB
+    // enters via check_value (which checks type, not total string bytes) and must be refused by filter.
+    const DOC: &str = r#"type Item = {
+  id: string,
+  body: string,
+}
+component App:
+  state items: Item[] = []
+  derive kept = items.filter(it => it.id != "")
+  action load(rows: Item[]):
+    items = rows
+  view:
+    text `${kept.length}`
+"#;
+    let plan = exact_plan::Plan::decode(&contract::compile(DOC).unwrap().encode()).unwrap();
+    let mut session = exact_core_link::boot(
+        &plan,
+        1,
+        Default::default(),
+        exact_core_plan::StyleColumn::Web,
+    )
+    .unwrap();
+    let row = Value::record(vec![Value::str("a"), half_plus]);
+    let err = session
+        .action(
+            exact_plan::ActionsId(0),
+            &[Value::list(vec![row.clone(), row])],
+        )
+        .unwrap_err();
+    assert!(
+        matches!(
+            err,
+            exact_core_plan::ActionError::Trap(exact_core_eval::Trap::Reader { ref cause, .. })
+                if matches!(**cause, exact_core_eval::Trap::ValueTooLarge { .. })
+        ),
+        "expected ValueTooLarge refusal on oversized action list through filter, got {err:?}"
+    );
+}

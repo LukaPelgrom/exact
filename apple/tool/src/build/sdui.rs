@@ -62,9 +62,7 @@ pub(super) fn link_if_selected(
     out_dir: &Path,
     args: &mut Vec<String>,
 ) -> Result<()> {
-    if !enabled {
-        return Ok(());
-    }
+    return_if!(!enabled => Ok(()));
     let rust_target = catalogue::target(simulator);
     let archive = build_archive(root, rust_target, out_dir)?;
     args.push(archive.display().to_string());

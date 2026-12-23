@@ -91,16 +91,7 @@ fn archive_executable(path: &Path, metadata: &fs::Metadata, target: &str) -> boo
         path.extension()
             .is_some_and(|ext| ext.eq_ignore_ascii_case("exe"))
     } else {
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            metadata.permissions().mode() & 0o111 != 0
-        }
-        #[cfg(windows)]
-        {
-            let _ = metadata;
-            false
-        }
+        macho::executable_bit(metadata)
     }
 }
 
@@ -360,6 +351,7 @@ pub fn component_entry(component: Component, target: &str) -> &'static str {
         Component::WebBake => "libexec/exact-web-bake",
         Component::IosHost | Component::IosDevHost | Component::IosSimHost => "apple/manifest.json",
         Component::AndroidHost => "android/manifest.json",
+        Component::AndroidBuilder if windows => "dex/classes.dex",
         Component::AndroidBuilder => "android/hybrid/build.sh",
         Component::MacosHost => "macos/index.json",
         Component::GameEngine => "game/manifest.json",

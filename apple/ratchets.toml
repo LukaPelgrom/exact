@@ -13,8 +13,9 @@
 # One step covers passive header status readout projection into UIKit navigation bars.
 # One step covers scroll attachment during gallery resizing and inline editor focus changes (LLP 1245.000 S3 and LLP 1263.002 D2).
 # One step covers UIKit element hatch hooks, retained editor/prompt restoration, and deferred test-identifier projection (LLP 1075.003.000).
-# One step covers leading navigation title alignment, inline menu separators, and swipe-action rows.
-applier_lines = 20000
+# One step covers whole-face UIKit symbol button measurement, generation-matched clearing, and its acknowledgement flush (LLP 1069.011.001).
+# One step covers UIKit scroll edges under overlays, list drags during paging, editor focus and insets, Back swipes, initial safe areas and pickers in sheets.
+applier_lines = 20500
 # The full Swift host also covers keyboard layout, gesture delivery and scroll reporting.
 # One step covers the share presenter and bar menus. Device product byte ceilings live in apple/ledger.toml.
 # One step covers native link context menus and their shared action reader.
@@ -33,7 +34,8 @@ applier_lines = 20000
 # One step covers inline caret placement beside floating keyboards on either scroll axis (LLP 1263.002 D2).
 # One step covers ordinary UIKit dialog measurement and shared controller reporting (LLP 1245.000 S3).
 # One step covers idempotent UIKit button face and plain disabled-appearance tracking.
-# One step covers leading navigation title alignment, inline menu separators, and swipe-action rows.
+# One step covers native UIKit popover light-dismissal and queue draining.
+# That step also covers whole-face UIKit symbol button measurement and its acknowledgement flush.
 swift_lines = 29000
 
 [device.hello]

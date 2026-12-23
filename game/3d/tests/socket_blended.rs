@@ -64,7 +64,11 @@ fn crossing_blended_sockets_are_refused_until_frame_depth_order_is_supported() {
     let images = device::draw(&mut device::device().expect("adapter"), &frames);
     for image in images {
         assert!(
-            !image.chunks_exact(4).any(|p| p[0].abs_diff(p[2]) > 20),
+            !image
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .any(|p| p[0].abs_diff(p[2]) > 20),
             "blended sockets draw with unsupported ordinary-pose ordering"
         );
     }

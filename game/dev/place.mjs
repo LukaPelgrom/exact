@@ -13,6 +13,26 @@ export function localName(root, file, paths = path) {
 
 export const pageHeaders = file => ({ 'Content-Type': file.type.split(';', 1)[0] });
 
+// Build scripts such as thiserror's run their own rustc probes. Cargo gives
+// them its resolved Rust flags, without the feature limit on Cargo itself.
+export async function stablePage(input, run, manifest) {
+  const allow = '-Zallow-features=checksum-freshness,proc_macro_span';
+  const flags = [allow, '-Zchecksum-freshness', '--config', 'build.fingerprint="content"'];
+  const env = { ...input, RUSTC_BOOTSTRAP: '1' };
+  const append = (key, flag, separator = ' ') => [input[key], flag].filter(Boolean).join(separator);
+  if (input.CARGO_ENCODED_RUSTFLAGS !== undefined) env.CARGO_ENCODED_RUSTFLAGS = append('CARGO_ENCODED_RUSTFLAGS', allow, '\x1f');
+  else if (input.RUSTFLAGS !== undefined) env.RUSTFLAGS = append('RUSTFLAGS', allow);
+  else {
+    // Target flags replace build.rustflags. Ask Cargo which applies without
+    // compiling anything or putting the marker in a real build.
+    const cfg = await run(['cargo', 'rustc', '--locked', '--manifest-path', manifest, '-Zunstable-options', '--print=cfg'],
+      { ...env, CARGO_BUILD_RUSTFLAGS: append('CARGO_BUILD_RUSTFLAGS', '--cfg=exact_game_build_flags') });
+    if (/^exact_game_build_flags$/m.test(cfg)) env.CARGO_BUILD_RUSTFLAGS = append('CARGO_BUILD_RUSTFLAGS', allow);
+    else flags.push('--config', `target.'cfg(not(exact_game_build_flags))'.rustflags=["${allow}"]`);
+  }
+  return { flags, env };
+}
+
 /** The page reads its checker outputs after the checker has released the bake lock.
  * Keep them and the generated constants together until the build has consumed them. */
 export async function withPageContent(game, place, build) {

@@ -95,3 +95,8 @@ test = true
 [[example]]
 name = "baths"
 test = true
+
+[[example]]
+name = "held_drive"
+required-features = ["native-window"]
+test = true

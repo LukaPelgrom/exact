@@ -6,7 +6,7 @@ use std::collections::VecDeque;
 
 #[path = "../../tests/support/action_queue.rs"]
 mod fixture;
-#[path = "actions/queues.rs"]
+#[path = "../../tests/support/action_queue_tests.rs"]
 mod queues;
 
 const SOURCE: &str = include_str!("../../../core-difftest/tests/fixtures/action.contract");
@@ -20,6 +20,10 @@ fn action_image(host: &Host) -> Vec<String> {
         .chain(host.engine.session.as_ref().and_then(|s| s.retained_work()))
         .collect();
     state
+}
+
+fn value(n: f64) -> Reply {
+    Reply::Called(Ok(Value::Number(n).to_bytes()))
 }
 
 #[derive(Clone, Copy)]
@@ -72,12 +76,6 @@ fn compare(
             });
         let mut next = None;
         let mut cancel = None;
-        let find = |host: &mut Host, name: &str| match host.engine.sync(Question::Find {
-            test_id: name.into(),
-        }) {
-            Ok(Answered::Node(Some(id))) => id,
-            other => panic!("{name}: {other:?}"),
-        };
         match action {
             Action::Ask | Action::Bad | Action::Clear => {
                 let (id, expected) = match action {
@@ -85,7 +83,7 @@ fn compare(
                     Action::Clear => ("clear", Verdict::Accepted),
                     _ => ("bad", Verdict::CommitRefused),
                 };
-                let node = find(&mut host, id);
+                let node = host.node(id);
                 let saved = matches!(action, Action::Bad).then(|| action_image(&host));
                 let before = host.engine.log.turns.len();
                 assert_eq!(host.engine.post(Event::Press { node }), Verdict::Queued);
@@ -151,7 +149,7 @@ fn compare(
                         if follows {
                             prev = shown;
                         }
-                        Reply::Called(Ok(Value::Number(f64::from(n)).to_bytes()))
+                        value(f64::from(n))
                     } else {
                         if current {
                             failed = true;
@@ -173,11 +171,7 @@ fn compare(
             }
             Action::Late => {
                 if let Some((cap, expected)) = &late {
-                    if host
-                        .engine
-                        .deliver(cap, Reply::Called(Ok(Value::Number(99.).to_bytes())))
-                        != *expected
-                    {
+                    if host.engine.deliver(cap, value(99.)) != *expected {
                         return Err(format!("step {i}: spent ticket"));
                     }
                 }
@@ -198,7 +192,7 @@ fn compare(
         }
         settle(&mut host)?;
         let expected = format!("{count} {prev} {shown} {} {failed}", !live.is_empty());
-        let node = find(&mut host, "state");
+        let node = host.node("state");
         let observed = host.engine.sync(Question::Text { node });
         if observed != Ok(Answered::Texts(vec![expected.clone()])) {
             return Err(format!("step {i}: text {observed:?}, expected {expected}"));
@@ -214,7 +208,6 @@ fn compare(
         {
             return Err(format!("step {i}: applied scene {delta}"));
         }
-        let session = host.engine.session.as_ref().unwrap();
         let answer = if shown == -1 {
             Value::NONE
         } else {
@@ -226,12 +219,7 @@ fn compare(
             ("answer", answer),
         ];
         for (name, value) in expected_slots {
-            let at = plan
-                .slots
-                .iter()
-                .position(|row| plan.str(row.name) == name)
-                .unwrap();
-            if session.slot(exact_plan::SlotsId(at as u32)) != Some(&value) {
+            if checks::slot_value(&host.engine, |slot| slot == name) != Some(&value) {
                 return Err(format!("step {i}: slot {name}"));
             }
         }
@@ -241,31 +229,29 @@ fn compare(
 
 pub(super) fn campaign(base: u64, sequences: u64, len: usize) {
     let mut gaps = queues::campaign(base, sequences);
-    for (mode, modifier, follows) in [
-        (MutationMode::Newest, "", false),
-        (MutationMode::Queue, " queue", false),
-        (MutationMode::Parallel, " parallel", false),
-        (MutationMode::Newest, "", true),
-        (MutationMode::Queue, " queue", true),
-        (MutationMode::Parallel, " parallel", true),
-    ] {
-        let mut source = SOURCE.replace("as shape number", &format!("as shape number{modifier}"));
-        if follows {
-            source = source
-                .replace(
-                    &format!("as shape number{modifier}"),
-                    &format!("as shape number{modifier} then finish"),
-                )
-                .replace(
+    for follows in [false, true] {
+        for (mode, modifier) in [
+            (MutationMode::Newest, ""),
+            (MutationMode::Queue, " queue"),
+            (MutationMode::Parallel, " parallel"),
+        ] {
+            let suffix = if follows { " then finish" } else { "" };
+            let mut source = SOURCE.replace(
+                "as shape number",
+                &format!("as shape number{modifier}{suffix}"),
+            );
+            if follows {
+                source = source.replace(
                     "  action ask",
                     "  action finish\n    previous = shown\n  action ask",
                 );
-        }
-        for seed in base..base + sequences {
-            if let Err(e) = compare(&source, seed, len, mode, follows) {
-                gaps.push(format!(
-                    "action seed {seed}, {modifier}, continuation {follows}: {e}"
-                ));
+            }
+            for seed in base..base + sequences {
+                if let Err(e) = compare(&source, seed, len, mode, follows) {
+                    gaps.push(format!(
+                        "action seed {seed}, {modifier}, continuation {follows}: {e}"
+                    ));
+                }
             }
         }
     }
@@ -279,7 +265,8 @@ pub(super) fn campaign(base: u64, sequences: u64, len: usize) {
 
 #[test]
 fn seeded_action_turns_disagree_with_the_snapshot_oracle() {
-    compare(SOURCE, 1, 16, MutationMode::Newest, false).unwrap();
+    let check = |source: &str| compare(source, 1, 16, MutationMode::Newest, false);
+    check(SOURCE).unwrap();
     for (old, new, why) in [
         ("previous = was", "previous = was + 1", "text"),
         (
@@ -291,14 +278,7 @@ fn seeded_action_turns_disagree_with_the_snapshot_oracle() {
         ("answer = none", "answer = some(10)", "text"),
     ] {
         assert!(SOURCE.contains(old));
-        let error = compare(
-            &SOURCE.replace(old, new),
-            1,
-            16,
-            MutationMode::Newest,
-            false,
-        )
-        .unwrap_err();
+        let error = check(&SOURCE.replace(old, new)).unwrap_err();
         assert!(error.contains(why), "{old}: {error}");
     }
     for (authored, model) in [

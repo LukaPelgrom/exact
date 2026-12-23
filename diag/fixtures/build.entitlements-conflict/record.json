@@ -1,0 +1,31 @@
+{
+  "id": "build.entitlements-conflict",
+  "class": "finding",
+  "severity": "error",
+  "message": "Exact preserved `out/Probe.entitlements.plist` because its digest record is missing. Move the plist aside and rebuild to regenerate it, or choose another `--out` directory.",
+  "range": null,
+  "lost": null,
+  "expected": null,
+  "actual": null,
+  "related": [],
+  "host_fact": null,
+  "fixes": [
+    {
+      "title": "Rebuild after moving the conflicting entries",
+      "applicability": "none",
+      "action": {
+        "kind": "command",
+        "argv": [
+          "exact",
+          "build",
+          "macos",
+          "--unsigned",
+          "--out",
+          "out"
+        ]
+      }
+    }
+  ],
+  "doc": "diag/REFERENCE.md#build.entitlements-conflict",
+  "consequences": []
+}

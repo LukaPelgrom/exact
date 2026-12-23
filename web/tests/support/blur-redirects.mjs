@@ -725,6 +725,24 @@ export function blurRedirectTests(page,once){
   });
  }
 
+ test('a settled guard replaces the held visit in release',async()=>{
+  const name='blur-guard-reader-release';
+  const entries=await page(name,async evaluate=>{
+   await evaluate("document.body.style.minHeight='2400px';click('visit')");
+   await fixtureReady({evaluate},name,"!!get('waiting')");
+   await frame(evaluate);
+   const read=()=>evaluate("[scrollY,navigation.currentEntry.getState().router.stack.map(e=>e[1]),pageErrors]");
+   await evaluate('scrollTo(0,600)');
+   const held=await read();
+   await evaluate('reply.resolve(Response.json({ok:false}))');
+   await fixtureReady({evaluate},name,"!!get('login')");
+   await frame(evaluate);
+   return [held,await read()];
+  },undefined,"!!document.querySelector('[data-testid=home]')",
+   "window.reply=Promise.withResolvers();window.fetch=()=>reply.promise");
+  expect(entries).toEqual([[600,['home','detail'],[]],[0,['home','login'],[]]]);
+ });
+
  test('an intercepted link places the scroller only after a held redirect commits',async()=>{
   const name='blur-scroll-release';
   const run=mutate=>heldRoutes(name,async(e,release)=>{
@@ -747,7 +765,7 @@ export function blurRedirectTests(page,once){
   expect(await run()).toEqual([before(230),after(0)]);
   const early=await run(s=>once(s,"regionWait(p,slot,token);","regionWait(p,slot,token);routeScrollRestore(false);"));
   expect(early).toEqual([before(0),after(0)]);
-  const stale=await run(s=>once(s,"if(changed&&traversing==='link')routeScrollRestore(false);",""));
+  const stale=await run(s=>once(s,"routeScrollRestore(!published&&!foreign);","if(traversing!=='link')routeScrollRestore(!published&&!foreign);"));
   expect(stale).toEqual([before(230),after(180)]);
  });
  test('a stalled import releases each superseded field edit and its outer action',async()=>{

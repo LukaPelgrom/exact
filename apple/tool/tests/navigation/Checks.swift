@@ -461,8 +461,8 @@ final class NavigationChecks {
       headingInset(h)
       return
     }
-    if argument("--nested-sheet") != nil {
-      nestedSheet(h)
+    if let mode = argument("--nested-sheet") {
+      mode == "picker" ? sheetPicker(h) : nestedSheet(h)
       return
     }
     if let sample = argument("--scroll-inset-limit") {
@@ -787,13 +787,12 @@ final class NavigationChecks {
         && scroll.automaticallyAdjustsScrollIndicatorInsets,
       "scroll identity or policy")
     check(edge > 0 && abs(y - edge) <= 0.5, "heading at \(y), bar ends at \(edge)")
-    if stage == 6 {
-      finish()
-      return
+    checkHeadingMotion(nav, header, marker, scroll, window, edge) {
+      if self.stage == 9 { return self.finish() }
+      marker.sendActions(for: .touchUpInside)
+      self.stage += 1
+      DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { self.next() }
     }
-    marker.sendActions(for: .touchUpInside)
-    stage += 1
-    DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { self.next() }
   }
   private func nestedSheet(_ host: SessionView) {
     let steps: [(parent: CGFloat, child: CGFloat, root: CGFloat)] = [
@@ -876,6 +875,7 @@ final class NavigationChecks {
       let safe = page.view.safeAreaLayoutGuide.layoutFrame
       let edge = close.convert(close.bounds, to: page.view).maxY
       let height: CGFloat = (3...6).contains(stage) ? 288 : 240
+      let guide = safe.maxY + (stage == 11 ? 17 : 0)
       let large = stage == 5
       check(host.viewportCover == (stage >= 9), "window fit")
       check(nav.isNavigationBarHidden == (stage == 4), "sheet bar")
@@ -885,7 +885,7 @@ final class NavigationChecks {
         abs(edge - start - height) < 0.5 && start >= safe.minY - 0.5,
         "body from \(start) to \(edge) in \(safe)")
       check(
-        large ? safe.height > height : abs(edge - safe.maxY) < 0.5,
+        large ? safe.height > height : abs(edge - guide) < 0.5,
         "guide \(safe) edge \(edge) page \(page.view.bounds) nav \(nav.view.safeAreaInsets)")
       switch stage {
       case 1: page.additionalSafeAreaInsets = .init(top: 9, left: 13, bottom: 17, right: 0)
@@ -898,9 +898,10 @@ final class NavigationChecks {
       case 7: page.additionalSafeAreaInsets.bottom = 0
       case 8: press("Cover window")
       case 9: page.additionalSafeAreaInsets.bottom = 17
-      case 10: nav.additionalSafeAreaInsets.bottom = 11
-      case 11: page.additionalSafeAreaInsets = .zero
-      case 12: nav.additionalSafeAreaInsets = .zero
+      case 10, 11: press("Toggle bottom edge")
+      case 12: nav.additionalSafeAreaInsets.bottom = 11
+      case 13: page.additionalSafeAreaInsets = .zero
+      case 14: nav.additionalSafeAreaInsets = .zero
       default:
         finish()
         return

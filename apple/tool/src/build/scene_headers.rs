@@ -10,11 +10,16 @@ impl super::core_product::Selected {
         typography: bool,
         images: bool,
     ) -> (&'static str, &'static str) {
+        use exact_scene::OptionalHeaders::{Native, Standalone};
         let tier2 = self.is_tier2();
-        let hatches = self.packages.has_hatches();
+        let hatches = self.config.hatches;
         let audio = self.config.audio;
-        if audio || hatches {
-            exact_scene::optional_headers((audio, hatches, admission, vectors, images, tier2))
+        let keys = self.config.shortcut_rows;
+        let hints = self.config.button_hints;
+        if !native && !admission && (keys || hints) {
+            Standalone(keys, hints, typography, vectors, images, tier2).headers()
+        } else if audio || hatches {
+            Native(audio, hatches, admission, vectors, images, tier2).headers()
         } else {
             scene_headers(admission, vectors, native, typography, images, tier2)
         }

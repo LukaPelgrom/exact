@@ -122,19 +122,16 @@ final class SceneAudioView: UIView {
       return url
     }
     var path = source
-    if path.hasPrefix("app:/") { path.removeFirst(5) }
+    if path.hasPrefix("app:/") {
+      path.removeFirst(5)
+      let files = ExactAppFiles(home: NSHomeDirectory(), mac: nil)
+      // A missing file must not play a bundled one with the same name.
+      let folder = String(decoding: path.utf8.prefix { $0 != UInt8(ascii: "/") }, as: UTF8.self)
+      if files.root(folder) != nil { return files.url(source) }
+    }
     while path.hasPrefix("./") { path.removeFirst(2) }
-    if path.hasPrefix("assets/") { path.removeFirst(7) }
-    guard !path.isEmpty, !path.contains(":"), !path.contains("%"), !path.contains("\\"),
-      !path.split(separator: "/", omittingEmptySubsequences: false).contains(where: {
-        $0.isEmpty || $0.hasPrefix(".")
-      })
-    else { return nil }
-    let root = bundle.appendingPathComponent("assets").resolvingSymlinksInPath()
-    let file = root.appendingPathComponent(path).resolvingSymlinksInPath()
-    guard file.path.hasPrefix(root.path + "/"), FileManager.default.fileExists(atPath: file.path)
-    else { return nil }
-    return file
+    guard !path.contains(":") else { return nil }
+    return ExactAppFiles.bundledMedia(path, in: bundle)
   }
 }
 

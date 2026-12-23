@@ -213,7 +213,7 @@ class SceneBoxView: SceneLayerNode {
         let shape = attachFill(
           (fillLayer as? CAShapeLayer) ?? MacBoxBorder.suppress(CAShapeLayer()), in: layer,
           scale: scale)
-        shape.path = border.outerPath(bounds.size)
+        shape.path = border.path(in: CGRect(origin: .zero, size: bounds.size))
         shape.fillColor = bgColor
         shape.strokeColor = nil
       } else {
@@ -250,7 +250,7 @@ class SceneBoxView: SceneLayerNode {
     guard let p = paint,
       p.top_left_x > 0 || p.top_right_x > 0 || p.bottom_right_x > 0 || p.bottom_left_x > 0
     else { return CGPath(rect: rect, transform: nil) }
-    return MacBoxBorder(p: p, dark: false).innerPath(rect)
+    return MacBoxBorder(p: p, dark: false).path(in: rect, inner: true)
   }
 
   func applyClip(_ clip: ExactSceneClipRect?) {
@@ -485,7 +485,20 @@ class SceneControlView: MacChoiceBox {
   override var focusRingMaskBounds: NSRect { bounds }
 
   override func drawFocusRingMask() {
-    NSBezierPath(roundedRect: bounds, xRadius: 5, yRadius: 5).fill()
+    let border = paint.map { MacBoxBorder(p: $0, dark: macViewIsDark(self)) }
+    let glass = macBackdropRadius(self)
+    // Fill the shape the way updateLayer paints it, so the corners have the same curve.
+    let shape = CAShapeLayer()
+    shape.frame = bounds
+    if glass == nil, let border, !border.uniform {
+      shape.path = border.path(in: CGRect(origin: .zero, size: bounds.size))
+    } else {
+      let styled = glass ?? border?.maxRadius
+      let radius = min(styled ?? 5, min(bounds.width, bounds.height) * 0.5)
+      let curve: CALayerCornerCurve = styled == nil ? .circular : .continuous
+      MacBoxBorder.paintUniform(shape, bg: .black, radius: radius, curve: curve)
+    }
+    if let context = NSGraphicsContext.current?.cgContext { shape.render(in: context) }
   }
 
   func applyNativeButton(

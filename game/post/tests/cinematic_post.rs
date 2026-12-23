@@ -8,9 +8,10 @@ use exact_game_core::*;
 use exact_game_mesh::{Mesh, Meshes, Model, ModelId, Part, Vertex};
 use exact_game_post::{
     aerial_list, agx_list, bloom_list, post, AerialPerspective, AgX, Bloom, Effect, EffectStep,
-    EffectSteps, Grade, ParameterKind, Parameters, Post, PostSeed, SnippetField, ToneCurve,
-    ToneMap, ViewPost,
+    EffectSteps, Grade, ParameterKind, Parameters, SnippetField, ToneCurve, ToneMap, ViewPost,
 };
+#[cfg(debug_assertions)]
+use exact_game_post::{Post, PostSeed};
 use exact_game_render_core::{Blend, Renderer, Shader, TARGET_FORMAT};
 use exact_gpu_device::{
     Capabilities, Command, Device, Frame, Handle, PresentTarget, ReplyBody, SampleCount,

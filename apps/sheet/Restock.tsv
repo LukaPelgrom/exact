@@ -1,0 +1,6 @@
+Item	On hand	Target	Unit price	Order	Cost
+Pencils	6	12	4	=IF(B2<C2,C2-B2,0)	=D2*E2
+Pens	4	6	5	=IF(B3<C3,C3-B3,0)	=D3*E3
+Erasers	24	16	2	=IF(B4<C4,C4-B4,0)	=D4*E4
+Notebooks	2	8	3	=IF(B5<C5,C5-B5,0)	=D5*E5
+Total				=SUM(E2:E5)	=SUM(F2:F5)

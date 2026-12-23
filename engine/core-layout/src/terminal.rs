@@ -3,6 +3,8 @@
 //! Linked only through `exact_core_link::terminal()` (`Links.layout` function pointer),
 //! costing zero bytes in non-terminal web, iOS, and Android builds (P9).
 
+include!("../../core/src/forward.rs");
+
 use crate::{templates::Track, CoreLayoutDriver};
 use alloc::{boxed::Box, collections::BTreeMap, string::String, vec::Vec};
 use exact_core::{
@@ -144,16 +146,6 @@ pub fn install_grid_templates(
     Ok(Box::new(TerminalLayoutDriver(driver.0.with_columns(rows))))
 }
 
-macro_rules! forward_driver {
-    ($(fn $name:ident(&mut self $(, $arg:ident: $ty:ty)*) $(-> $ret:ty)?;)*) => {
-        $(
-            fn $name(&mut self $(, $arg: $ty)*) $(-> $ret)? {
-                self.0.$name($($arg),*)
-            }
-        )*
-    };
-}
-
 impl LayoutDriver for TerminalLayoutDriver {
     fn retire(self: Box<Self>) -> LayoutRetirement {
         Box::new(self.0).retire()
@@ -185,28 +177,19 @@ impl LayoutDriver for TerminalLayoutDriver {
     ) -> LayoutFlush<'a> {
         self.0.flush(text, emit)
     }
-    fn flush_sync(
-        &mut self,
-        text: &TextSource,
-        emit: &mut dyn FnMut(LayoutDelta) -> Result<(), CoreFault>,
-    ) -> Result<DriverStats, CoreFault> {
-        self.0.flush_sync(text, emit)
-    }
-    forward_driver! {
-        fn begin(&mut self);
-        fn commit(&mut self) -> bool;
-        fn rollback(&mut self) -> Option<u64>;
-        fn set_text_source(&mut self, text: &TextSource);
-        fn unmount(&mut self, id: SlotId) -> Result<bool, CoreFault>;
-        fn place_before(&mut self, id: SlotId, parent: SlotId, before: Option<SlotId>) -> Result<(), CoreFault>;
-        fn set_text(&mut self, id: SlotId, text: &str) -> Result<bool, CoreFault>;
+    forward_methods!(layout TerminalLayoutDriver);
+    forward_methods! { TerminalLayoutDriver;
+        fn flush_sync(
+            &mut self,
+            text: &TextSource,
+            emit: &mut dyn FnMut(LayoutDelta) -> Result<(), CoreFault>,
+        ) -> Result<DriverStats, CoreFault>;
         fn set_text_runs(&mut self, id: SlotId, runs: Option<Box<[OwnedTextRun]>>) -> Result<(), CoreFault>;
         fn set_intrinsic_size(&mut self, id: SlotId, size: Option<(f32, f32)>) -> Result<(), CoreFault>;
         fn set_table_span(&mut self, id: SlotId, row: bool, span: Option<u32>) -> Result<(), CoreFault>;
         fn set_text_reservation(&mut self, id: SlotId, reservation: Option<&str>) -> Result<(), CoreFault>;
         fn constrain_root(&mut self, id: SlotId, space: Constraints) -> Result<(), CoreFault>;
         fn set_insets(&mut self, insets: [i32; 4]) -> Result<(), CoreFault>;
-        fn set_root_font(&mut self, body: BodyFont) -> Result<bool, CoreFault>;
         fn set_env(&mut self, env: &LayoutEnv) -> Result<(), CoreFault>;
         fn set_owner(&mut self, id: SlotId, owner: Option<OwnerBlock>, container: Option<(i32, Option<i32>)>);
         fn set_covered(&mut self, id: SlotId, covered: bool) -> Result<(), CoreFault>;

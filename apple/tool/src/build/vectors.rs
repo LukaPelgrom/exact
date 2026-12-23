@@ -22,7 +22,7 @@ pub(super) fn swift(
     if development {
         args.extend(strings(&["-D", "VECTOR_SEEDS"]));
     } else {
-        args.extend(strings(&["-Xfrontend", "-disable-reflection-metadata"]));
+        args.extend(strings(swift_link::embedded_release_flags()));
     }
     source_paths(&mut args, cache, sdk);
     super::paths::link_paths(&mut args);

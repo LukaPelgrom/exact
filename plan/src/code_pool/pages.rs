@@ -1,9 +1,9 @@
 //! Compressed storage and dispatch cache for products with owned code paging.
-use super::{CodeSlice, CACHE_SLOTS, MIN_MATCH, PAGE_SHIFT, PAGE_SIZE};
+use super::{CodeSlice, SliceInner, CACHE_SLOTS, MIN_MATCH, PAGE_SHIFT, PAGE_SIZE, SHORT_BODY};
 use alloc::{boxed::Box, vec::Vec};
-use core::fmt;
 #[cfg(not(exact_core_no_std))]
 use core::panic::RefUnwindSafe;
+use core::{fmt, ops::Range};
 
 #[cfg(not(exact_core_no_std))]
 pub(super) type SharedPage = alloc::sync::Arc<[u8]>;
@@ -25,6 +25,77 @@ type OnceBox = std::sync::OnceLock<Box<[u8]>>;
 #[cfg(exact_core_no_std)]
 type OnceBox = core::cell::OnceCell<Box<[u8]>>;
 
+/// A body of at most [`SHORT_BODY`] bytes, or a free slot when `len` is 0.
+#[derive(Clone, Copy, Default)]
+struct Short {
+    offset: u32,
+    len: u8,
+    bytes: [u8; SHORT_BODY],
+}
+
+/// The fewest slots of a table of short bodies.
+const MIN_SHORT: usize = 64;
+
+/// Short bodies by offset, in a table with linear probing. A turn reads the literals of each
+/// node it renders, and the compiler stores a literal once, where the app first uses it. One
+/// screen can therefore read a few bytes from more pages than the page cache holds.
+struct ShortBodies {
+    table: Vec<Short>,
+    used: usize,
+    /// The most slots the table may have: a power of two, or 0 to keep no bodies.
+    limit: usize,
+}
+
+impl ShortBodies {
+    /// The slot that holds the body at `offset`, or the free slot it would take.
+    fn slot(&self, offset: u32) -> usize {
+        let mask = self.table.len() - 1;
+        let mut slot = (offset.wrapping_mul(0x9e37_79b1) >> 16) as usize & mask;
+        while self.table[slot].len != 0 && self.table[slot].offset != offset {
+            slot = (slot + 1) & mask;
+        }
+        slot
+    }
+
+    fn bytes(&self) -> usize {
+        core::mem::size_of_val(&self.table[..])
+    }
+
+    fn get(&self, offset: u32, len: usize) -> Option<CodeSlice<'static>> {
+        if self.table.is_empty() {
+            return None;
+        }
+        let held = self.table[self.slot(offset)];
+        (held.len as usize >= len).then_some(CodeSlice {
+            inner: SliceInner::Short {
+                len: len as u8,
+                bytes: held.bytes,
+            },
+        })
+    }
+
+    fn insert(&mut self, body: Short) {
+        // Keep a quarter of the slots free, so that a probe is short and ends.
+        if (self.used + 1) * 4 > self.table.len() * 3 {
+            let slots = (self.table.len() * 2).clamp(MIN_SHORT, self.limit);
+            // A full table starts again: the next turn reads its own bodies back.
+            let kept = if self.table.len() == slots {
+                self.table.fill(Short::default());
+                Vec::new()
+            } else {
+                core::mem::replace(&mut self.table, alloc::vec![Short::default(); slots])
+            };
+            self.used = 0;
+            for body in kept.into_iter().filter(|b| b.len != 0) {
+                self.insert(body);
+            }
+        }
+        let slot = self.slot(body.offset);
+        self.used += usize::from(self.table[slot].len == 0);
+        self.table[slot] = body;
+    }
+}
+
 struct PageCache {
     pages: [u32; CACHE_SLOTS],
     ticks: [u64; CACHE_SLOTS],
@@ -33,10 +104,17 @@ struct PageCache {
     live_bytes: usize,
     occupied: usize,
     capacity: usize,
+    /// Whether the pages in use have outnumbered the slots, so that short bodies are kept.
+    evicted: bool,
+    short: ShortBodies,
 }
 
 impl PageCache {
-    fn new(capacity: usize) -> Self {
+    /// A cache of at most `budget` bytes, which hold a page at least. Whole pages come first,
+    /// and short bodies may take what no page can use.
+    fn new(budget: usize) -> Self {
+        let capacity = (budget / PAGE_SIZE).min(CACHE_SLOTS);
+        let spare = (budget - capacity * PAGE_SIZE) / core::mem::size_of::<Short>();
         Self {
             pages: [u32::MAX; CACHE_SLOTS],
             ticks: [0; CACHE_SLOTS],
@@ -45,17 +123,59 @@ impl PageCache {
             live_bytes: 0,
             occupied: 0,
             capacity,
+            evicted: false,
+            short: ShortBodies {
+                table: Vec::new(),
+                used: 0,
+                limit: if spare < MIN_SHORT {
+                    0
+                } else {
+                    1 << spare.ilog2()
+                },
+            },
         }
     }
 
+    /// The slot of `page`, which is now the page read last.
     #[inline]
-    fn get(&mut self, page: u32) -> Option<SharedPage> {
+    fn touch(&mut self, page: u32) -> Option<usize> {
         let idx = self.pages[..self.occupied]
             .iter()
             .position(|&id| id == page)?;
         self.clock = self.clock.wrapping_add(1);
         self.ticks[idx] = self.clock;
-        self.slots[idx].clone()
+        Some(idx)
+    }
+
+    #[inline]
+    fn get(&mut self, page: u32) -> Option<SharedPage> {
+        self.touch(page).and_then(|idx| self.slots[idx].clone())
+    }
+
+    /// The short body at `at` of its page, if the table or the page cache holds it. A page
+    /// counts as read when the table answers for it, so that the reads of one thread never
+    /// decompress more pages in total than a pool without the table would.
+    fn read_short(&mut self, offset: u32, at: Range<usize>) -> Option<CodeSlice<'static>> {
+        let idx = self.touch(offset >> PAGE_SHIFT);
+        if let Some(body) = self.short.get(offset, at.len()) {
+            return Some(body);
+        }
+        let page = self.slots[idx?].clone()?;
+        self.keep_short(&page, offset, at.clone());
+        Some(CodeSlice::from_page(page, at.start, at.end))
+    }
+
+    fn keep_short(&mut self, page: &SharedPage, offset: u32, at: Range<usize>) {
+        if !self.evicted || self.short.limit == 0 {
+            return;
+        }
+        let mut bytes = [0; SHORT_BODY];
+        bytes[..at.len()].copy_from_slice(&page[at.clone()]);
+        self.short.insert(Short {
+            offset,
+            len: at.len() as u8,
+            bytes,
+        });
     }
 
     fn insert(&mut self, page: u32, bytes: SharedPage) -> SharedPage {
@@ -67,6 +187,7 @@ impl PageCache {
             self.occupied += 1;
             empty
         } else {
+            self.evicted = true;
             let mut victim = 0;
             let mut oldest = self.ticks[0];
             for (i, &tick) in self.ticks[..self.occupied].iter().enumerate().skip(1) {
@@ -122,7 +243,24 @@ impl Pages for PagedCode {
 
     /// Borrow or reconstruct `offset..offset + len` without materializing the pool.
     fn get(&self, offset: usize, len: usize) -> Option<CodeSlice<'_>> {
-        self.get_with(offset, len, |i| self.load_page(i))
+        let (page, start) = (offset >> PAGE_SHIFT, offset & (PAGE_SIZE - 1));
+        let short = (1..=SHORT_BODY).contains(&len)
+            && start + len <= PAGE_SIZE
+            && offset.checked_add(len)? <= self.len
+            && self.stored_page(page).len() != self.raw_page_len(page);
+        if !short {
+            return self.get_with(offset, len, |i| self.load_page(i));
+        }
+        let at = start..start + len;
+        let held = self.with_cache(|c| c.read_short(offset as u32, at.clone()));
+        held.or_else(|| {
+            let bytes = self.decompress(page);
+            self.with_cache(|c| {
+                let bytes = c.insert(page as u32, bytes);
+                c.keep_short(&bytes, offset as u32, at.clone());
+                Some(CodeSlice::from_page(bytes, at.start, at.end))
+            })
+        })
     }
 
     fn validate_range(
@@ -225,12 +363,12 @@ impl fmt::Debug for PagedCode {
 
 impl PagedCode {
     pub(super) fn try_compress(raw: &[u8]) -> Option<Self> {
-        let (offsets, payload, capacity) = super::compress(raw)?;
+        let (offsets, payload, hot) = super::compress(raw)?;
         Some(Self {
             len: raw.len(),
             offsets: offsets.into_boxed_slice(),
             payload: payload.into_boxed_slice(),
-            cache: CacheLock::new(PageCache::new(capacity)),
+            cache: CacheLock::new(PageCache::new(hot)),
             materialized: OnceBox::new(),
         })
     }
@@ -262,9 +400,9 @@ impl PagedCode {
     }
 
     /// Total heap bytes currently held by compressed pages, offset table,
-    /// cached pages, and any legacy materialized buffer.
+    /// cached pages, short bodies, and any legacy materialized buffer.
     pub(crate) fn owned_bytes(&self) -> usize {
-        let cached = self.with_cache(|c| c.live_bytes);
+        let cached = self.with_cache(|c| c.live_bytes + c.short.bytes());
         let flat = self.materialized.get().map_or(0, |b| b.len());
         self.compressed_bytes() + cached + flat
     }
@@ -360,6 +498,8 @@ impl PagedCode {
     }
 
     fn decompress(&self, page_idx: usize) -> SharedPage {
+        #[cfg(test)]
+        super::tests::DECOMPRESSED.set(super::tests::DECOMPRESSED.get() + 1);
         let raw_len = self.raw_page_len(page_idx);
         let stored = self.stored_page(page_idx);
         let mut scratch = [0u8; PAGE_SIZE];

@@ -1,5 +1,4 @@
-//! The painter list's drawing builders for fixtures: each pushes one
-//! `Fill`, `Stroke` or `Clip` command. Each includer uses only some.
+//! Paint list fixtures shared by the encoder and pixel tests.
 #![allow(dead_code)]
 use super::*;
 
@@ -96,4 +95,33 @@ impl Build for PaintList {
     fn list(&mut self) -> &mut PaintList {
         self
     }
+}
+
+pub const WHITE: Color = Color {
+    r: 255,
+    g: 255,
+    b: 255,
+    a: 255,
+};
+
+pub fn copy_scene(pad: bool) -> PaintList {
+    let mut list = PaintList::default();
+    let blue = Color {
+        r: 0,
+        g: 0,
+        b: 255,
+        a: 255,
+    };
+    for _ in 0..if pad { 14_400 } else { 1 } {
+        list.fill_rect(0., 0., 64., 64., blue)
+    }
+    list.fill(
+        Path::rect(2.25, 0.125, 58.5, 63.75),
+        FillRule::NonZero,
+        Transform::identity(),
+        WHITE,
+        0.75,
+        CompositeOp::Copy,
+    );
+    list
 }

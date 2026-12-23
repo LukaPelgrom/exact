@@ -144,3 +144,45 @@ fn module_call_repairs_use_the_local_alias() {
         assert!(error.message.contains(repair), "{error:?}");
     }
 }
+
+#[test]
+fn android_refuses_the_http_import_through_a_relative_module() {
+    let app = crate::diagnostics::App::new("android-http");
+    let path = app.write(
+        "app.contract",
+        r#"component App:
+  mutation saved as shape string
+  action persist:
+    send saved = save()
+  view:
+    button "Save" press=persist
+"#,
+    );
+    app.write("api.ts", r#"export { fetch } from "exact:http";"#);
+    let mut session = contract::CompileSession::default();
+    for spec in ["exact:http", "./api"] {
+        app.write(
+            "app.ts",
+            &format!(
+                r#"import {{ fetch }} from "{spec}";
+export const grants = "net.fetch https://api.example.test";
+export function save() {{ return fetch("https://api.example.test", "POST"); }}"#
+            ),
+        );
+        for host in ["ios", "macos", "android"] {
+            let result = session.check_target(&path, Some(host), &mut Default::default());
+            if host == "android" {
+                let errors = result.err().expect("Android has no HTTP transport");
+                assert!(
+                    errors
+                        .iter()
+                        .any(|e| e.id == "contract-module-target-unsupported"
+                            && e.message.contains("exact:http")),
+                    "{errors:?}"
+                );
+            } else {
+                assert!(result.is_ok(), "{host}: {:?}", result.err());
+            }
+        }
+    }
+}

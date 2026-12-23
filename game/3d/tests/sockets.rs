@@ -71,7 +71,9 @@ fn the_socket_draws_at_the_reported_wrist() {
             .placed
             .rect;
         let lit = image
-            .chunks_exact(4)
+            .as_chunks::<4>()
+            .0
+            .iter()
             .enumerate()
             .filter(|(i, p)| {
                 let x = (i % 96) as f32 + 0.5;
@@ -86,7 +88,9 @@ fn the_socket_draws_at_the_reported_wrist() {
             .count();
         assert!(lit >= 3, "phase {phase}: {lit} socket pixels in {rect:?}");
         let red: Vec<_> = image
-            .chunks_exact(4)
+            .as_chunks::<4>()
+            .0
+            .iter()
             .enumerate()
             .filter(|(_, p)| p[0] > 100 && p[1] < 10)
             .map(|(i, _)| [(i % 96) as f32 + 0.5, (i / 96) as f32 + 0.5])
@@ -340,7 +344,9 @@ fn the_carried_light_is_clustered_and_lights_pixels_under_the_hand() {
     for (image, phase) in images.iter().zip([0.25, 0.5, 1.0]) {
         let centre = socket_scene::centre(phase);
         let lit = image
-            .chunks_exact(4)
+            .as_chunks::<4>()
+            .0
+            .iter()
             .enumerate()
             .filter(|(i, p)| {
                 let x = (i % 96) as f32 + 0.5;
@@ -382,7 +388,9 @@ fn a_socketed_model_can_play_its_own_skin() {
     for (image, phase) in images.iter().zip([0.25, 0.5]) {
         let mut actual = [f32::MAX, f32::MAX, f32::MIN, f32::MIN];
         for (i, _) in image
-            .chunks_exact(4)
+            .as_chunks::<4>()
+            .0
+            .iter()
             .enumerate()
             .filter(|(_, p)| p[0] > 100 && p[1] < 10)
         {
@@ -419,8 +427,10 @@ fn a_socketed_model_can_play_its_own_skin() {
     }
     assert!(
         images[0]
-            .chunks_exact(4)
-            .zip(images[1].chunks_exact(4))
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(images[1].as_chunks::<4>().0)
             .filter(|(a, b)| a != b)
             .count()
             > 10
@@ -564,8 +574,10 @@ fn turning_parented_socket_uses_admitted_endpoints() {
         .unwrap();
     let expected = Matrix::of(before.admitted().lerp(now.admitted(), 0.5)).times(wrist);
     let actual: Vec<_> = frame.bytes[offset..offset + 48]
-        .chunks_exact(4)
-        .map(|b| f32::from_le_bytes(b.try_into().unwrap()))
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|b| f32::from_le_bytes(*b))
         .collect();
     assert_eq!(actual, expected.0.as_flattened());
 }

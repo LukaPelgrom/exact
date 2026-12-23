@@ -10,6 +10,36 @@ import ObjectiveC
   public typealias ExactPresenter = UIViewController
 #endif
 
+// Record types and fields start with a letter, so none can shadow this type
+// in a generated binding.
+public struct _ExactUnsafeInteger: LocalizedError {
+  public let message: String
+  public var errorDescription: String? { message }
+
+  @usableFromInline
+  init(_ path: [any CodingKey]) {
+    var field = ""
+    for key in path {
+      if key.intValue == nil {
+        field += (field.isEmpty ? "" : ".") + key.stringValue
+      } else {
+        field += "[]"
+      }
+    }
+    let subject = field.isEmpty ? "The module result" : "Field \(field)"
+    message =
+      "\(subject) contains an integer outside the JavaScript safe integer range. Return a decimal string instead."
+  }
+
+  @inlinable
+  public static func checked<T>(
+    _ value: T, at path: @autoclosure () -> [any CodingKey] = [], _ valid: (T) -> Bool
+  ) throws -> T {
+    guard valid(value) else { throw Self(path()) }
+    return value
+  }
+}
+
 /// A dedicated result channel. The first valid result wins. The SDK never has
 /// to infer a destination from whichever screen is currently visible.
 @MainActor
@@ -40,6 +70,9 @@ public final class ExactSDKHost {
   private struct Request {
     let call: CallContext
     let live: () -> Bool
+    var resolve: ((_ starting: Bool) -> ExactPresenter?)?
+    var presenting = false
+    var ownsPresentation: Bool { !presenting || resolve?(false) != nil }
     var module: ObjectIdentifier?
     var grants: Set<String> = []
   }
@@ -78,9 +111,21 @@ public final class ExactSDKHost {
   public init() { self.anchor = nil }
   public init(anchor: ExactNativeView) { self.anchor = anchor }
 
-  public func begin(_ call: CallContext, live: @escaping () -> Bool) {
+  public func begin(
+    _ call: CallContext, resolve: ((Bool) -> ExactPresenter?)? = nil, live: @escaping () -> Bool
+  ) {
     guard !closed, requests[call.requestId] == nil else { return }
-    requests[call.requestId] = Request(call: call, live: live)
+    requests[call.requestId] = Request(call: call, live: live, resolve: resolve)
+  }
+
+  public func ownsPresentation(_ ticket: UInt64) -> Bool {
+    requests[ticket]?.ownsPresentation == true
+  }
+
+  public func retireDetachedPresentation() -> UInt64? {
+    guard let ticket = slots["presentation"]?.ticket, !ownsPresentation(ticket) else { return nil }
+    retire(ticket)
+    return ticket
   }
 
   public func bind(_ module: ExactModuleContext, _ call: CallContext, grants: Set<String>) {
@@ -116,7 +161,8 @@ public final class ExactSDKHost {
     throws
   {
     guard !closed, let request = requests[call.requestId], request.call == call,
-      request.module == ObjectIdentifier(module), request.live(), !Task.isCancelled
+      request.module == ObjectIdentifier(module), request.live(), request.ownsPresentation,
+      !Task.isCancelled
     else { throw ModuleCallError.cancelled(requestId: call.requestId) }
     if let grant, !request.grants.contains(grant) {
       throw ModuleCallError.grantDenied(capability: grant)
@@ -135,11 +181,14 @@ public final class ExactSDKHost {
       return window
     #else
       guard window.windowScene?.activationState == .foregroundActive,
-        let root = window.rootViewController, root.presentedViewController == nil
+        let owner = requests[call.requestId]?.resolve?(true),
+        owner.viewIfLoaded?.window === window, owner.presentedViewController == nil,
+        !owner.isBeingPresented, !owner.isBeingDismissed, owner.transitionCoordinator == nil
       else {
         throw ModuleCallError.busy(resource: "presentation")
       }
-      return root
+      requests[call.requestId]?.presenting = true
+      return owner
     #endif
   }
 
@@ -159,7 +208,9 @@ public final class ExactSDKHost {
         }
         let reply = ExactSDKReply<Value> { [weak self, weak slot] result in
           guard let self, let slot, self.slots[key] === slot else { return false }
-          guard let request = self.requests[call.requestId], request.live() else {
+          guard let request = self.requests[call.requestId], request.live(),
+            request.ownsPresentation
+          else {
             self.cancel(key, slot)
             return false
           }
@@ -174,8 +225,8 @@ public final class ExactSDKHost {
           reply.fail(error)
         }
       }
-    } onCancel: { [weak self, weak slot] in
-      Task { @MainActor in
+    } onCancel: {
+      Task { @MainActor [weak self, weak slot] in
         if let slot { self?.cancel(key, slot) }
       }
     }

@@ -17,7 +17,8 @@ mod analysis;
 mod calls;
 #[path = "expr_finite.rs"]
 mod finite_eval;
-pub(crate) use finite_eval::DeriveFacts;
+pub(crate) use finite_eval::StyleFacts;
+use finite_eval::StyleType;
 #[path = "expr_print.rs"]
 mod printer;
 #[path = "expr_script.rs"]
@@ -26,7 +27,9 @@ pub(crate) use analysis::{
     capture_thunk, constant, constant_guards, id_text, indexed, navigation_hints,
 };
 use analysis::{hint_values, reused, Navigation};
-pub(crate) use calls::{can_refuse as call_can_refuse, check as call_check, CallCheck};
+pub(crate) use calls::{
+    can_refuse as call_can_refuse, check as call_check, function, opcode, CallCheck,
+};
 use printer::{call, literal, merge_entries, optional_result};
 pub(crate) use printer::{
     can_refuse, check_format, conditional, event_arguments, fold_function, page_read, primitive,
@@ -48,114 +51,6 @@ pub(crate) enum Disposition {
     Refused(&'static str),
 }
 
-const ACTION: &str = "an action's parameter or effect, lowered into the page's turn; compared by the press, feed and saves fixtures";
-const GEOMETRY: &str = "an action's layout read; the page carries no layout reader";
-const INTL: &str =
-    "the runner's format tables; the page's Intl output is not yet compared with them";
-const NATIVE: &str = "a native host's command or attributes, with no web carrier";
-
-/// The disposition of operation `op`.
-#[rustfmt::skip]
-pub(crate) const fn opcode(op: Opcode) -> Disposition {
-    use Disposition::*;
-    use Opcode as O;
-    match op {
-        O::Number | O::Bool | O::Str => Lowered("a literal"),
-        O::None => Lowered("null"),
-        O::Some => Lowered("its value; an option inside an option is refused"),
-        O::Unit => Lowered("undefined"),
-        O::LoadSlot => Lowered("the page's state variable"),
-        O::LoadDerive => Lowered("a kept derive slot, pulled from its declared inputs"),
-        O::LoadResource => Lowered("resources[i].value"),
-        O::LoadItem | O::LoadIndex | O::LoadBound => Lowered("the name its enclosing row or arm binds, by depth"),
-        O::Field => Lowered("{0}[i]"),
-        O::Record | O::List => Lowered("[{0},{1}]"),
-        O::Add | O::Concat => Lowered("({0}+{1})"),
-        O::Sub => Lowered("({0}-{1})"),
-        O::Mul => Lowered("({0}*{1})"),
-        O::Div => Lowered("({0}/{1})"),
-        O::Rem => Lowered("({0}%{1})"),
-        O::Neg => Lowered("(-{0})"),
-        O::Eq | O::Ne => Lowered("({0}==={1}) beside a scalar, else equal({0},{1})"),
-        O::Lt => Lowered("({0}<{1})"),
-        O::Le => Lowered("({0}<={1})"),
-        O::Gt => Lowered("({0}>{1})"),
-        O::Ge => Lowered("({0}>={1})"),
-        O::Not => Lowered("(!{0})"),
-        O::Jump | O::JumpIfFalse | O::JumpIfNone => Lowered("a conditional expression or statements, with equal arm stack shapes"),
-        O::Unwrap | O::Pop | O::BindLocal | O::DropLocal | O::Return => Lowered("the stack discipline it states"),
-        O::LoadLocal => Lowered("the local, by its index from the first"),
-        O::Call => Lowered("by the function's own disposition"),
-        O::Map => Lowered("{0}.map((x,i)=>body)"),
-        O::Filter => Lowered("{0}.filter((x,i)=>body)"),
-        O::PendingResource => Lowered("resources[i].pending"),
-        O::FailedResource => Lowered("resources[i].failed"),
-        O::FailureResource => Lowered("resources[i].failure"),
-        O::LoadParam | O::StoreSlot | O::Send | O::Refresh | O::PendingMutation | O::FailedMutation
-        | O::FailureMutation => Elsewhere(ACTION),
-        O::HasMoreResource | O::CappedResource | O::FailedMoreResource | O::PendingMoreResource
-        | O::FailureMoreResource | O::MoreResource | O::RetryResource
-        | O::CurrentResource => Elsewhere("the paginated source schedule and its host differential"),
-        O::Command => Elsewhere("the declared browser command table, released after commit"),
-        O::CallActionProp => Elsewhere("the component factory callback, checked by the framed press fixture"),
-        O::NativeProps => Refused(NATIVE),
-    }
-}
-
-/// The disposition of standard function `f`.
-#[rustfmt::skip]
-pub(crate) const fn function(f: Stdlib) -> Disposition {
-    use Disposition::*;
-    use Stdlib as F;
-    match f {
-        F::Length => Lowered("{0}.length"),
-        F::IsEmpty => Lowered("({0}.length===0)"),
-        F::ToString => Lowered("String({0})"),
-        F::Floor => Lowered("Math.floor({0})"),
-        F::Ceil => Lowered("Math.ceil({0})"),
-        F::Round => Lowered("Math.round({0})"),
-        F::Max => Lowered("Math.max({0},{1})"),
-        F::Min => Lowered("Math.min({0},{1})"),
-        F::Includes => Lowered("{0}.includes({1})"),
-        F::IndexOf => Lowered("{0}.indexOf({1})"),
-        F::StartsWith => Lowered("{0}.startsWith({1})"),
-        F::EndsWith => Lowered("{0}.endsWith({1})"),
-        F::Trim => Lowered("{0}.trim()"),
-        F::ToLowerCase => Lowered("{0}.toLowerCase()"),
-        F::ToUpperCase => Lowered("{0}.toUpperCase()"),
-        F::EncodeURIComponent => Lowered("encodeURIComponent({0})"),
-        F::Join => Lowered("{0}.join({1})"),
-        F::Concat => Lowered("{0}.concat({1})"),
-        F::Flat => Lowered("{0}.flat()"),
-        F::Sum => Lowered("{0}.reduce((s,x)=>s+x,0)"),
-        F::First => Lowered("({0}[0]??null)"),
-        F::At => Lowered("({0}.at({1})??null)"),
-        F::EscapeHtml => Lowered("$escapeHtml({0})"),
-        F::ReplaceAll => Lowered("{0}.replaceAll({1},{2}).toWellFormed()"),
-        F::Split => Lowered("{0}.split({1}).map(p=>p.toWellFormed())"),
-        F::Slice => Lowered("$slice({0},{1},{2})"),
-        F::ParseNumber => Lowered("$num({0})"),
-        F::ToFixed => Lowered("$fixed({0},{1})"),
-        F::Range => Lowered("$range({0})"),
-        F::SortBy => Lowered("$sort({0},{1},{2})"),
-        F::Sin | F::Cos => Refused("Math.sin and Math.cos may differ in the last bits, and Chrome's do from the runner's (sin(2.5)); the page would need the runner's routine"),
-        F::Map | F::Filter => Refused("never a call: the compiler writes the Map and Filter operations"),
-        F::Push | F::Replace | F::Go | F::Open | F::Reset | F::Stack | F::Top | F::Depth | F::SearchParam | F::EncodeRouteSegment
-        | F::Fragment | F::Back | F::Select => Elsewhere("a route function, lowered by routes::call where the page carries a router; compared by the routes check"),
-        F::Params => Refused("the route shell does not collect parameter values across visits"),
-        F::FormatTime => Lowered("$time({0},{1},{2})"),
-        F::FormatDate => Lowered("$date({0},{1},{2})"),
-        F::FormatDay => Lowered("$day({0},{1},{2},{3})"),
-        F::FormatNumber => Lowered("$decimal({0})"),
-        F::FormatDecimal | F::CalendarDiff => Refused(INTL),
-        F::T => Lowered("$t({0},{1},{2})"),
-        F::PerformanceNow => Elsewhere("the elapsed time sampled once for an admitted timer action"),
-        F::Frame | F::Measure | F::RangeFrame | F::ElementFromPoint | F::ElementsFromPoint => Refused(GEOMETRY),
-        F::QuerySelectorAll => Elsewhere("a mounted data selector scoped to the action root"),
-        F::SharedFiles => Refused("a received share's files, which the web host does not receive"),
-    }
-}
-
 #[path = "expr_helpers.rs"]
 mod helpers;
 pub(crate) use helpers::{call_form, checked_concat, concat_fits, Helper, Helpers};
@@ -171,6 +66,7 @@ pub(crate) type RangeReads = std::rc::Rc<std::cell::RefCell<std::collections::BT
 #[derive(Clone, Default)]
 pub(crate) struct Scope {
     pub turns: bool,
+    proof_derives: Option<analysis::ProofDerives>,
     pub(crate) pending_derives: Option<crate::derive::Pending>,
     pub(crate) gesture: bool,
     pub(crate) ordered: bool,
@@ -304,7 +200,9 @@ impl Scope {
 struct Entry {
     js: String,
     template: Option<Box<finite_eval::Template>>,
-    unbounded_text: bool,
+    style_type: Option<StyleType>,
+    // This sequence has no elements on the current expression path.
+    empty: bool,
     condition_key: Option<String>,
     condition_taken: Option<bool>,
     subject: Option<std::rc::Rc<printer::Subject>>,
@@ -324,6 +222,12 @@ struct Entry {
     slot: Option<u32>,
     carried: bool,
     forwards: bool,
+    // Static UTF-8 byte upper bound for strings and scalar number/bool proof for short path segments.
+    text_bound: Option<usize>,
+    number_text: bool,
+    bool_text: bool,
+    scalar_text: bool,
+    bool_val: bool,
     data_key: Option<(usize, usize)>,
     data_words: Vec<dataset::Word>,
     lazy_derive: Option<(u32, Option<exact_plan::ArmsId>)>,
@@ -373,9 +277,15 @@ fn entry(js: String, scalar: bool) -> Entry {
     }
 }
 
+/// Maximum UTF-8 byte length for folding two literal strings at compile time.
+const FOLD_CONCAT_MAX: usize = 256;
+
 /// A value the build knows, printed as its literal.
 fn known(v: Value) -> Option<Entry> {
     let option = matches!(v, Value::Option(_));
+    let bool_val = matches!(v, Value::Bool(_));
+    let scalar_text = bool_val || matches!(v, Value::Number(_));
+    let text_bound = v.as_str().map(str::len);
     Some(Entry {
         js: literal(&v)?,
         scalar: !option,
@@ -384,6 +294,9 @@ fn known(v: Value) -> Option<Entry> {
             Value::Option(payload) => Some(payload.is_some()),
             _ => None,
         },
+        scalar_text,
+        bool_val,
+        text_bound,
         value: Some(v),
         ..Entry::default()
     })
@@ -483,7 +396,8 @@ fn lower_checked(
     traps: &mut bool,
     mut navigation: Option<&mut Navigation<'_>>,
 ) -> Checked<Entry> {
-    let (mut stack, mut locals, mut choices) = (Vec::<Entry>::new(), Vec::<Entry>::new(), vec![]);
+    let (mut stack, mut locals) = (Vec::<Entry>::new(), Vec::<Entry>::new());
+    let mut choices: Vec<(Entry, _, _, _, _)> = vec![];
     let mut statements = String::new();
     let mut callback_reads = std::collections::BTreeSet::new();
     let mut projected_record = false;
@@ -499,7 +413,7 @@ fn lower_checked(
     }
     let mut joins: Vec<Join> = vec![];
     // Open callbacks remember the caller's stack and the start of their statements.
-    let mut callbacks: Vec<(usize, Vec<Entry>, String, usize)> = vec![];
+    let mut callbacks: Vec<(usize, Vec<Entry>, String, usize, bool)> = vec![];
     let transactional = scope.turns || transactional(plan);
     let pop = |s: &mut Vec<Entry>| s.pop().ok_or("resource expression stack".to_string());
     let ops = crate::plan::decode(plan, code).map_err(|e| format!("{e:?}"))?;
@@ -518,111 +432,145 @@ fn lower_checked(
         printer::page_budget(&ops, &mut statements);
     }
     let defer_writes = action && analysis::defer_writes(plan, &ops, ordered, transactional);
+    let straight_stores = defer_writes
+        && !ops.iter().any(|i| {
+            matches!(
+                i.op,
+                Opcode::Jump
+                    | Opcode::JumpIfFalse
+                    | Opcode::JumpIfNone
+                    | Opcode::Map
+                    | Opcode::Filter
+            )
+        });
+    let mut deferred_stores: Vec<String> = Vec::new();
     let materialize = |name: String, value: &mut Entry, out: &mut String| {
         out.push_str(&format!("var {name}={};", value.js));
         value.js = name;
     };
     let prove_id_text =
         scope.prove_id_text || ops.iter().any(|i| crate::commands::dialog_command(plan, i));
+    // Keep branch, opcode and result temporaries off the stack while
+    // recursively lowering the body of an uncached derive.
     for (at, i) in ops.iter().enumerate() {
         scope.spend(stack.last().map_or(0, |e| e.js.len()))?;
-        loop {
-            if joins
-                .last()
-                .is_some_and(|j| j.end == i.pc && j.callbacks == callbacks.len())
-            {
-                let join = joins.pop().unwrap();
-                let base = join.stack.len();
-                let test = join.test;
-                let condition = test.condition();
-                let mut no_statements = statements.split_off(join.prefix);
-                let mut yes_statements = join.statements;
-                let pure = yes_statements.is_empty() && no_statements.is_empty();
-                let staged = ordered && !pure;
-                for (prefix, values, saved) in [
-                    ("l", &mut locals[..], join.locals),
-                    ("b", &mut stack[..base], join.stack),
-                ] {
-                    let name = || format!("{prefix}{}_", i.pc);
-                    let arms = staged.then(|| (&mut yes_statements, &mut no_statements, name()));
-                    merge_entries(values, saved, &condition, arms, scope)?;
-                }
-                let statement_branch = join.value.is_none();
-                match join.value {
-                    Some(mut yes) => {
-                        reject_if(stack.len() != base + 1, "resource branch result shape")?;
-                        let mut no = pop(&mut stack)?;
-                        let arms =
-                            yes_statements.len() + no_statements.len() + condition.printed_len();
-                        scope.spend(arms + yes.js.len() + no.js.len())?;
-                        let js = if staged {
-                            let name = format!("b{}", i.pc);
-                            materialize(name.clone(), &mut yes, &mut yes_statements);
-                            materialize(name.clone(), &mut no, &mut no_statements);
-                            name
-                        } else if pure {
-                            condition.select(&yes.js, &no.js)
-                        } else {
-                            let yes = format!("{yes_statements}return {};", yes.js);
-                            let no = format!("{no_statements}return {};", no.js);
-                            format!("(()=>{{{}}})()", condition.branch(&yes, &no))
-                        };
-                        let mut result = entry(js, yes.scalar && no.scalar);
-                        result.needs_resource_projection =
-                            yes.needs_resource_projection || no.needs_resource_projection;
-                        if staged {
-                            result.option = yes.option || no.option;
-                        }
-                        result.carried = yes.carried && no.carried;
-                        result.forwards = yes.forwards && no.forwards;
-                        if pure {
-                            let fold = scope.finite_items || scope.string_choices;
-                            if let (true, Some(Value::Bool(taken))) = (fold, test.value) {
-                                stack.push(if taken { yes } else { no });
-                            } else {
-                                let choice = match test.negates {
-                                    Some(positive) => (positive, no, yes),
-                                    None => (condition, yes, no),
-                                };
-                                let bounded = scope.credential_alternatives.is_some();
-                                stack.push(alternatives::choice(result, choice, bounded));
-                            }
-                            continue;
-                        }
-                        stack.push(result);
-                    }
-                    None if stack.len() == base => (),
-                    None => return Err("resource statement branch leaves a value".into()),
-                }
-                if staged || statement_branch {
-                    statements.push_str(&condition.branch(&yes_statements, &no_statements));
-                }
-            } else if callbacks.last().is_some_and(|c| c.0 == i.pc) {
-                let (_, caller, call, start) = callbacks.pop().unwrap();
-                let body = pop(&mut stack)?;
-                let at = locals.len() - 2;
-                reject_if(!stack.is_empty(), "callback result")?;
-                locals.truncate(at);
-                stack = caller;
-                let result = if !scope.page
-                    && statements.len() == start
-                    && !(ordered && call.starts_with("$range("))
+        let mut close_branches = || -> Checked<()> {
+            loop {
+                if joins
+                    .last()
+                    .is_some_and(|j| j.end == i.pc && j.callbacks == callbacks.len())
                 {
-                    format!("{call}(a{at},a{})=>{})", at + 1, body.js)
+                    let join = joins.pop().unwrap();
+                    let base = join.stack.len();
+                    let test = join.test;
+                    let condition = test.condition();
+                    let mut no_statements = statements.split_off(join.prefix);
+                    let mut yes_statements = join.statements;
+                    let pure = yes_statements.is_empty() && no_statements.is_empty();
+                    let staged = ordered && !pure;
+                    for (prefix, values, saved) in [
+                        ("l", &mut locals[..], join.locals),
+                        ("b", &mut stack[..base], join.stack),
+                    ] {
+                        let name = || format!("{prefix}{}_", i.pc);
+                        let arms =
+                            staged.then(|| (&mut yes_statements, &mut no_statements, name()));
+                        merge_entries(values, saved, &condition, arms, scope)?;
+                    }
+                    let statement_branch = join.value.is_none();
+                    match join.value {
+                        Some(mut yes) => {
+                            reject_if(stack.len() != base + 1, "resource branch result shape")?;
+                            let mut no = pop(&mut stack)?;
+                            let arms = yes_statements.len()
+                                + no_statements.len()
+                                + condition.printed_len();
+                            scope.spend(arms + yes.js.len() + no.js.len())?;
+                            let js = if staged {
+                                let name = format!("b{}", i.pc);
+                                materialize(name.clone(), &mut yes, &mut yes_statements);
+                                materialize(name.clone(), &mut no, &mut no_statements);
+                                name
+                            } else if pure {
+                                condition.select(&yes.js, &no.js)
+                            } else {
+                                let yes = format!("{yes_statements}return {};", yes.js);
+                                let no = format!("{no_statements}return {};", no.js);
+                                format!("(()=>{{{}}})()", condition.branch(&yes, &no))
+                            };
+                            let mut result = entry(js, yes.scalar && no.scalar);
+                            result.style_type = yes.join_type(&no);
+                            if scope.string_choices && (yes.empty || no.empty) {
+                                let empty = test.arm(yes.empty);
+                                result.empty = yes.empty && no.empty
+                                    || choices.iter().any(|c| c.0.arm(true) == empty)
+                                    || joins.iter().any(|j| j.test.arm(false) == empty);
+                            }
+                            result.needs_resource_projection =
+                                yes.needs_resource_projection || no.needs_resource_projection;
+                            if staged {
+                                result.option = yes.option || no.option;
+                            }
+                            result.carried = yes.carried && no.carried;
+                            result.forwards = yes.forwards && no.forwards;
+                            if pure {
+                                let fold = scope.finite_items || scope.string_choices;
+                                if let (true, Some(Value::Bool(taken))) = (fold, test.value) {
+                                    stack.push(if taken { yes } else { no });
+                                } else {
+                                    let choice = match test.negates {
+                                        Some(positive) => (positive, no, yes),
+                                        None => (condition, yes, no),
+                                    };
+                                    let bounded = scope.credential_alternatives.is_some();
+                                    stack.push(alternatives::choice(result, choice, bounded));
+                                }
+                                continue;
+                            }
+                            stack.push(result);
+                        }
+                        None if stack.len() == base => (),
+                        None => return Err("resource statement branch leaves a value".into()),
+                    }
+                    if staged || statement_branch {
+                        statements.push_str(&condition.branch(&yes_statements, &no_statements));
+                    }
+                } else if callbacks.last().is_some_and(|c| c.0 == i.pc) {
+                    let (_, caller, call, start, filter) = callbacks.pop().unwrap();
+                    let body = pop(&mut stack)?;
+                    let at = locals.len() - 2;
+                    reject_if(!stack.is_empty(), "callback result")?;
+                    let item = &locals[at];
+                    let style_type = if filter { item } else { &body }.style_type;
+                    let empty = item.empty || filter && body.value == Some(Value::Bool(false));
+                    locals.truncate(at);
+                    stack = caller;
+                    let result = if !scope.page
+                        && statements.len() == start
+                        && !(ordered && call.starts_with("$range("))
+                    {
+                        format!("{call}(a{at},a{})=>{})", at + 1, body.js)
+                    } else {
+                        let effects = statements.split_off(start);
+                        let callback =
+                            format!("(a{at},a{})=>{{{effects}return {};}}", at + 1, body.js);
+                        let call = format!("{call}{callback})");
+                        // An effectful callback runs once even if its result is discarded.
+                        let result = format!("callback{}", i.pc);
+                        statements.push_str(&format!("var {result}={call};"));
+                        result
+                    };
+                    stack.push(Entry {
+                        style_type,
+                        empty,
+                        ..entry(result, false)
+                    });
                 } else {
-                    let effects = statements.split_off(start);
-                    let callback = format!("(a{at},a{})=>{{{effects}return {};}}", at + 1, body.js);
-                    let call = format!("{call}{callback})");
-                    // An effectful callback runs once even if its result is discarded.
-                    let result = format!("callback{}", i.pc);
-                    statements.push_str(&format!("var {result}={call};"));
-                    result
-                };
-                stack.push(entry(result, false));
-            } else {
-                break;
+                    return Ok(());
+                }
             }
-        }
+        };
+        close_branches()?;
         let id = i.args[0] as u32;
         let state = || {
             slots(plan)
@@ -702,12 +650,8 @@ fn lower_checked(
                 }
                 Opcode::Unwrap => {
                     let mut value = pop(&mut stack)?;
-                    if scope.string_choices && value.lazy_derive.is_some() {
-                        if let Some(unfolded) =
-                            finite_eval::unfold_lazy_entry(plan, &value, scope, traps)?
-                        {
-                            value = unfolded;
-                        }
+                    if scope.string_choices {
+                        finite_eval::unfold(plan, &mut value, scope, traps)?;
                     }
                     value.option = false;
                     value.option_tag = None;
@@ -753,7 +697,8 @@ fn lower_checked(
                     None
                 }
                 Opcode::Map | Opcode::Filter => {
-                    let list = pop(&mut stack)?.js;
+                    let source = pop(&mut stack)?;
+                    let list = source.js;
                     // A materialized range must keep its original evaluation point.
                     let call = if scope.page {
                         format!("$each({list},{},", i.op == Opcode::Filter)
@@ -771,13 +716,21 @@ fn lower_checked(
                         format!("{list}.map(")
                     };
                     let at = locals.len();
-                    locals.push(entry(format!("a{at}"), false));
-                    locals.push(entry(format!("a{}", at + 1), true));
+                    locals.push(Entry {
+                        style_type: source.style_type,
+                        empty: source.empty,
+                        ..entry(format!("a{at}"), false)
+                    });
+                    locals.push(Entry {
+                        style_type: Some(StyleType::Number),
+                        ..entry(format!("a{}", at + 1), true)
+                    });
                     callbacks.push((
                         id as usize,
                         std::mem::take(&mut stack),
                         call,
                         statements.len(),
+                        i.op == Opcode::Filter,
                     ));
                     None
                 }
@@ -796,6 +749,9 @@ fn lower_checked(
                         }
                     }
                     let option = is_option(slot.ty);
+                    let kind = plan.type_(slot.ty).kind;
+                    let bool_val = kind == TypeKind::Bool;
+                    let scalar_text = bool_val || kind == TypeKind::Number;
                     let mut value = scope.slot(plan, id, state()?);
                     if scope.gesture
                         && crate::control::gesture_values::slots(plan)
@@ -806,7 +762,8 @@ fn lower_checked(
                     }
                     Some(Entry {
                         option,
-                        unbounded_text: plan.type_(slot.ty).kind == TypeKind::String,
+                        scalar_text,
+                        bool_val,
                         slot: (option || scope.swatch.is_some() || scope.validate_only)
                             .then_some(id),
                         ..entry(value, false)
@@ -822,7 +779,6 @@ fn lower_checked(
                     let ty = plan.derives[id as usize].ty;
                     Some(Entry {
                         option: is_option(ty),
-                        unbounded_text: plan.type_(ty).kind == TypeKind::String,
                         ..entry(format!("$p[{prop_idx}]"), false)
                     })
                 }
@@ -860,39 +816,7 @@ fn lower_checked(
                 }
                 Opcode::LoadDerive => {
                     let option = is_option(plan.derives[id as usize].ty);
-                    if let Some(lazy) =
-                        finite_eval::lazy_derive_entry(plan, id, scope, traps, option)?
-                    {
-                        return Ok(Some(lazy));
-                    }
-                    let d = &plan.derives[id as usize];
-                    let mut value = lower_checked(
-                        plan,
-                        d.body,
-                        &scope.owner(plan, d.owner)?,
-                        errors.as_deref_mut(),
-                        traps,
-                        None,
-                    )?;
-                    if scope.string_choices && value.condition_key.is_none() {
-                        value.condition_key = Some(value.js.clone());
-                    }
-                    if !capture_thunk(plan, d)
-                        && crate::active::numeric(plan, d.ty)
-                        && guarded(plan, None)
-                    {
-                        *traps = true;
-                        plan.facts.expr_finite.set(true);
-                        value.js = format!("finite({},{})", value.js, quote(plan.str(d.name)));
-                    }
-                    if plan.facts.development {
-                        value.js = format!(
-                            "($work.derives[{id}]=($work.derives[{id}]||0)+1,{})",
-                            value.js
-                        );
-                    }
-                    value.option = is_option(d.ty);
-                    Some(value)
+                    finite_eval::lazy_derive_entry(plan, id, scope, traps, option)?
                 }
                 Opcode::None => Some(Entry {
                     option: true,
@@ -940,6 +864,8 @@ fn lower_checked(
                     }
                     let items: Vec<_> = values.iter().map(|v| v.js.as_str()).collect();
                     let mut list = entry(format!("[{}]", items.join(",")), false);
+                    list.style_type = values.iter().find_map(|v| v.style_type);
+                    list.empty = i.op == Opcode::List && n == 0;
                     if scope.page && n > 0 {
                         list.js = format!("pageValue({})", list.js);
                         materialize(format!("$v{}", i.pc), &mut list, &mut statements);
@@ -1065,6 +991,8 @@ fn lower_checked(
                     }
                     let args = [a, b];
                     Some(Entry {
+                        scalar_text: true,
+                        bool_val: true,
                         condition_key: scope.string_choices.then(|| {
                             let condition_args = args.each_ref().map(Entry::condition_identity);
                             primitive(i.op, &condition_args, scalar)
@@ -1087,20 +1015,30 @@ fn lower_checked(
                     let n = primitive_arity(i.op).expect("a primitive expression");
                     let mut args = stack.split_off(stack.len().checked_sub(n).ok_or("operands")?);
                     let join_choices = scope.string_choices && i.op == Opcode::Concat;
-                    if join_choices {
-                        for arg in &mut args {
-                            if arg.lazy_derive.is_some() {
-                                if let Some(unfolded) =
-                                    finite_eval::unfold_lazy_entry(plan, arg, scope, traps)?
-                                {
-                                    *arg = unfolded;
-                                }
-                            }
-                        }
-                    }
                     let mut value = if join_choices {
+                        for arg in &mut args {
+                            finite_eval::unfold(plan, arg, scope, traps)?;
+                        }
                         finite_eval::concat_choices(&args[0], &args[1], scope)?
                             .unwrap_or_else(|| entry(primitive(i.op, &args, true), true))
+                    } else if i.op == Opcode::Concat
+                        && args[0]
+                            .value
+                            .as_ref()
+                            .and_then(Value::as_str)
+                            .zip(args[1].value.as_ref().and_then(Value::as_str))
+                            .is_some_and(|(a, b)| {
+                                a.len()
+                                    .checked_add(b.len())
+                                    .is_some_and(|n| n <= FOLD_CONCAT_MAX)
+                            })
+                    {
+                        let a = args[0].value.as_ref().unwrap().as_str().unwrap();
+                        let b = args[1].value.as_ref().unwrap().as_str().unwrap();
+                        let mut joined = String::with_capacity(a.len() + b.len());
+                        joined.push_str(a);
+                        joined.push_str(b);
+                        known(Value::str(&joined)).unwrap()
                     } else if scope.string_choices && i.op == Opcode::Not {
                         match &args[0].negates {
                             Some(positive) => Entry {
@@ -1121,17 +1059,47 @@ fn lower_checked(
                         }
                         value
                     };
+                    let short_operands = args.iter().all(|a| a.scalar_text);
+                    if matches!(
+                        i.op,
+                        Opcode::Add
+                            | Opcode::Sub
+                            | Opcode::Mul
+                            | Opcode::Div
+                            | Opcode::Rem
+                            | Opcode::Neg
+                    ) && short_operands
+                    {
+                        value.scalar_text = true;
+                    } else if matches!(
+                        i.op,
+                        Opcode::Lt | Opcode::Le | Opcode::Gt | Opcode::Ge | Opcode::Not
+                    ) {
+                        value.scalar_text = true;
+                        value.bool_val = true;
+                    }
+                    if i.op == Opcode::Concat {
+                        value.text_bound = args[0]
+                            .text_bound
+                            .zip(args[1].text_bound)
+                            .and_then(|(a, b)| a.checked_add(b));
+                    }
                     if scope.numeric_style.is_some() && i.op == Opcode::Concat {
                         value.template = finite_eval::Template::join(&args[0], &args[1]);
-                        value.unbounded_text = value.template.is_none();
                     }
                     if scope.credential_alternatives.is_some() && i.op == Opcode::Concat {
                         value =
                             alternatives::attach(value, alternatives::concat(&args[0], &args[1]));
                     }
-                    if ordered && i.op == Opcode::Concat {
+                    if ordered
+                        && i.op == Opcode::Concat
+                        && value
+                            .text_bound
+                            .is_none_or(|b| b > exact_plan::strings::MAX_STRING)
+                    {
                         Helper::CheckedConcat.require(plan);
                         *traps = true;
+                        value.value = None;
                         value.js = checked_concat(&args[0].js, &args[1].js);
                         // An immediate store evaluates its input once, at this point in the turn.
                         if !ops
@@ -1155,10 +1123,7 @@ fn lower_checked(
                     {
                         return Err("resource failure message is host-specific".into());
                     }
-                    let printed = Entry {
-                        projection: Some((record.js.clone(), id)),
-                        ..entry(format!("{}[{id}]", record.js), false)
-                    };
+                    let printed = record.project(plan, id);
                     let project = record.value.is_some() || scope.credential_alternatives.is_some();
                     Some(if project {
                         alternatives::attach(printed, alternatives::field(&record, id as usize))
@@ -1188,7 +1153,7 @@ fn lower_checked(
                 }
                 Opcode::Call if scope.numeric_style.is_some() && id == Stdlib::ToString as u32 => {
                     let arg = pop(&mut stack)?;
-                    Some(finite_eval::Template::slot(arg.js))
+                    Some(finite_eval::Template::slot(arg))
                 }
                 Opcode::Call if scope.timer_clock && id == Stdlib::PerformanceNow as u32 => {
                     Some(entry("$clockAt".into(), true))
@@ -1222,6 +1187,8 @@ fn lower_checked(
                         .is_some()
                         .then(|| alternatives::call(plan, id, &stack))
                         .flatten();
+                    let short_encode = id == Stdlib::EncodeRouteSegment as u32
+                        && stack.last().is_some_and(|a| a.number_text || a.bool_text);
                     let mut printed = Entry {
                         forwards,
                         ..call(
@@ -1239,7 +1206,11 @@ fn lower_checked(
                     let mapped = !scope.page
                         && id == Stdlib::Range as u32
                         && ops.get(at + 1).is_some_and(|next| next.op == Opcode::Map);
-                    if ordered && !mapped && printer::can_refuse(plan, i) && printed.value.is_none()
+                    if ordered
+                        && !mapped
+                        && !short_encode
+                        && printer::can_refuse(plan, i)
+                        && printed.value.is_none()
                     {
                         materialize(format!("$v{}", i.pc), &mut printed, &mut statements);
                     }
@@ -1263,7 +1234,7 @@ fn lower_checked(
                     ) {
                         (true, _) => format!("forced.add({id});"),
                         _ if !statements.is_empty() => {
-                            return Err("resource action has several effects".into())
+                            return Err("resource action has several effects".into());
                         }
                         (false, true) => format!("refresh({id},true);"),
                         (false, false) => format!("ask({id},true);"),
@@ -1284,7 +1255,12 @@ fn lower_checked(
                     }
                     if defer_writes {
                         materialize(format!("$s{}", i.pc), &mut value, &mut statements);
-                        statements.push_str(&format!("$stores.push(()=>nav={});", value.js));
+                        let store = format!("nav={};", value.js);
+                        if straight_stores {
+                            deferred_stores.push(store);
+                        } else {
+                            statements.push_str(&format!("$stores.push(()=>nav={});", value.js));
+                        }
                     } else {
                         statements.push_str(&format!("nav={};", value.js));
                     }
@@ -1317,7 +1293,11 @@ fn lower_checked(
                         true => format!("write({},{value});", state()?),
                     };
                     if defer_writes {
-                        statements.push_str(&format!("$stores.push(()=>{{{store}}});"));
+                        if straight_stores {
+                            deferred_stores.push(store);
+                        } else {
+                            statements.push_str(&format!("$stores.push(()=>{{{store}}});"));
+                        }
                     } else {
                         statements.push_str(&store);
                     }
@@ -1395,87 +1375,109 @@ fn lower_checked(
                 }
             })
         })();
+        // A derive without a component, cached or lazy read needs its body here.
         let next = match next {
-            Ok(next) => next,
-            Err(e) => match errors.as_mut() {
-                None => return Err(e),
-                Some(errors) => {
-                    errors.push(CollectedError {
-                        message: e,
-                        command_pc: (i.op == Opcode::Command).then_some(i.pc),
-                    });
-                    match i.op {
-                        Opcode::StoreSlot
-                        | Opcode::Refresh
-                        | Opcode::MoreResource
-                        | Opcode::RetryResource
-                        | Opcode::Send
-                        | Opcode::CallActionProp
-                        | Opcode::Command => {
-                            statements.push(';');
-                            None
-                        }
-                        _ => Some(Entry {
-                            option: i.op == Opcode::Some
-                                || i.op == Opcode::Call
-                                    && Stdlib::from_wire(id as u8).is_some_and(optional_result),
-                            ..entry("undefined".into(), false)
-                        }),
-                    }
-                }
-            },
-        };
-        if let Some(mut next) = next {
-            if ordered && i.op == Opcode::LoadDerive && crate::derive::read_may_refuse(plan, id) {
-                materialize(format!("$v{}", i.pc), &mut next, &mut statements);
+            Ok(None) if i.op == Opcode::LoadDerive => {
+                printer::inline_derive(plan, id, scope, errors.as_deref_mut(), traps).map(Some)
             }
-            stack.push(next);
-        } else if matches!(i.op, Opcode::Str | Opcode::Number | Opcode::Bool) {
-            return Err(unlowered());
+            other => other,
+        };
+        let push = || -> Checked<()> {
+            let next = match next {
+                Ok(next) => next,
+                Err(e) => match errors.as_mut() {
+                    None => return Err(e),
+                    Some(errors) => {
+                        errors.push(CollectedError {
+                            message: e,
+                            command_pc: (i.op == Opcode::Command).then_some(i.pc),
+                        });
+                        match i.op {
+                            Opcode::StoreSlot
+                            | Opcode::Refresh
+                            | Opcode::MoreResource
+                            | Opcode::RetryResource
+                            | Opcode::Send
+                            | Opcode::CallActionProp
+                            | Opcode::Command => {
+                                statements.push(';');
+                                None
+                            }
+                            _ => Some(Entry {
+                                option: i.op == Opcode::Some
+                                    || i.op == Opcode::Call
+                                        && Stdlib::from_wire(id as u8).is_some_and(optional_result),
+                                ..entry("undefined".into(), false)
+                            }),
+                        }
+                    }
+                },
+            };
+            if let Some(mut next) = next {
+                if scope.numeric_style.is_some() || scope.svg_length.is_some() {
+                    next.style_input(plan, scope, i);
+                }
+                if ordered && i.op == Opcode::LoadDerive && crate::derive::read_may_refuse(plan, id)
+                {
+                    materialize(format!("$v{}", i.pc), &mut next, &mut statements);
+                }
+                stack.push(next);
+            } else if matches!(i.op, Opcode::Str | Opcode::Number | Opcode::Bool) {
+                return Err(unlowered());
+            }
+            Ok(())
+        };
+        push()?;
+    }
+    let finish = || {
+        if !choices.is_empty() || !joins.is_empty() {
+            return Err("unclosed resource branch".into());
         }
-    }
-    if !choices.is_empty() || !joins.is_empty() {
-        return Err("unclosed resource branch".into());
-    }
-    if !callback_reads.is_empty() {
-        let declarations = callback_reads
-            .iter()
-            .map(|name| format!("let {name};"))
-            .collect::<String>();
-        statements.insert_str(0, &declarations);
-    }
-    match (statements.is_empty(), stack.len()) {
-        (true, 0)
-            if action
-                && ops.iter().all(|i| {
-                    matches!(
-                        i.op,
-                        Opcode::Bool
-                            | Opcode::Number
-                            | Opcode::Str
-                            | Opcode::Unit
-                            | Opcode::BindLocal
-                            | Opcode::LoadLocal
-                            | Opcode::LoadParam
-                            | Opcode::DropLocal
-                            | Opcode::Pop
-                            | Opcode::Return
-                    )
-                }) =>
-        {
-            Ok(entry(String::new(), false))
+        if !callback_reads.is_empty() {
+            let declarations = callback_reads
+                .iter()
+                .map(|name| format!("let {name};"))
+                .collect::<String>();
+            statements.insert_str(0, &declarations);
         }
-        (true, 1) => Ok(stack.pop().unwrap()),
-        (false, 0) if defer_writes => Ok(entry(
-            format!("const $stores=[];{statements}for(const $store of $stores)$store();"),
-            false,
-        )),
-        (false, 0) => Ok(entry(statements, false)),
-        (false, 1) if ordered || !callback_reads.is_empty() => {
-            let mut result = stack.pop().unwrap();
-            result.js = format!("(()=>{{{statements}return {};}})()", result.js);
-            Ok(result)
+        match (statements.is_empty(), stack.len()) {
+            (true, 0)
+                if action
+                    && ops.iter().all(|i| {
+                        matches!(
+                            i.op,
+                            Opcode::Bool
+                                | Opcode::Number
+                                | Opcode::Str
+                                | Opcode::Unit
+                                | Opcode::BindLocal
+                                | Opcode::LoadLocal
+                                | Opcode::LoadParam
+                                | Opcode::DropLocal
+                                | Opcode::Pop
+                                | Opcode::Return
+                        )
+                    }) =>
+            {
+                Ok(entry(String::new(), false))
+            }
+            (true, 1) => Ok(stack.pop().unwrap()),
+            (false, 0) if straight_stores => {
+                statements.push_str(&deferred_stores.concat());
+                Ok(entry(statements, false))
+            }
+            (false, 0) if defer_writes => Ok(entry(
+                format!("const $stores=[];{statements}for(const $store of $stores)$store();"),
+                false,
+            )),
+            (false, 0) => Ok(entry(statements, false)),
+            (false, 1) if ordered || !callback_reads.is_empty() => {
+                let mut result = stack.pop().unwrap();
+                result.js = format!("(()=>{{{statements}return {};}})()", result.js);
+                Ok(result)
+            }
+            _ => Err("resource expression result".into()),
         }
-        _ => Err("resource expression result".into()),
-    }
+    };
+    finish()
 }

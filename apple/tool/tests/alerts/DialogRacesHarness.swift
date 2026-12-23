@@ -286,10 +286,13 @@ final class SceneDelegate: UIResponder, UIWindowSceneDelegate {
         _ = d.acknowledge(host.session!, &ack)
         await waitShown(60)
         let pop = d.controllers[60]?.popoverPresentationController
+        let matched =
+          node == 0
+          ? (pop?.sourceItem == nil && pop?.sourceView === host && pop?.sourceRect == frame)
+          : (pop?.sourceItem === host.views[node] && pop?.sourceView == nil)
         check(
-          rootVC.presentedViewController === d.controllers[60] && pop?.sourceView === host
-            && pop?.sourceRect == frame,
-          "Expected source \(node) at \(frame), got \(String(describing: pop?.sourceRect))"
+          rootVC.presentedViewController === d.controllers[60] && matched,
+          "Expected source \(node) at \(frame), got item=\(String(describing: pop?.sourceItem)) rect=\(String(describing: pop?.sourceRect))"
         )
         bridge.popovers = [(60, 5, 1, 0, 0)]
         _ = d.acknowledge(host.session!, &ack)

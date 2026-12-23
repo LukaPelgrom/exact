@@ -423,7 +423,7 @@ pub(super) fn viewport_comparison(
         }
     };
     let constant = match constant {
-        Constant::Number(v) => v.to_string(),
+        Constant::Number(v) => exact_plan::bytecode::js_number(*v),
         Constant::Str(v) => quote(v),
         Constant::Bool(v) => v.to_string(),
     };

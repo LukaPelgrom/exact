@@ -845,6 +845,7 @@ fn a_route_module_and_the_library_are_the_monolithic_activation() {
             std::fs::read_to_string(site(&split_temp).join(url.trim_start_matches('/'))).unwrap()
         };
         let runtime = read(regions["continuation"].as_str().unwrap());
+        assert_eq!(runtime.contains("v[2]=!v[2]"), app == READ, "{app}");
         let library = unwrapped(statements(library_of(&runtime).unwrap()));
         let templates = regions["templates"].as_object().unwrap().values();
         let views = views(templates.map(|path| read(path.as_str().unwrap())));
@@ -1019,10 +1020,13 @@ fn shop_splits_into_authenticated_modules_and_stays_compact() {
             .unwrap()
             .trim_start_matches('/'),
     );
+    let startup = std::fs::read_to_string(&runtime).unwrap();
     assert!(
-        std::fs::read_to_string(&runtime)
-            .unwrap()
-            .contains("__exactLoaded.has("),
+        startup.contains("regionLibrary.start="),
+        "the route modules share one activation"
+    );
+    assert!(
+        startup.contains("__exactLoaded.has("),
         "Shop must defer the unopened tab panels"
     );
     let home = out.join(

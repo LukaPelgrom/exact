@@ -9,6 +9,32 @@ fn expected(test: &TestDecl) -> Result<(&str, &str, Option<Body>), String> {
 }
 
 #[test]
+fn a_timer_requesting_a_native_edit_cannot_earn_a_held_claim() {
+    let dir = crate::replay::Dir(crate::replay::fresh().unwrap());
+    std::fs::write(
+        dir.0.join("app.contract"),
+        r#"component App:
+  action replace:
+    setRangeText("draft", "New")
+  task change when true:
+    after(20, replace)
+  view:
+    input aria-label="Draft" id="draft" testId="draft"
+"#,
+    )
+    .unwrap();
+    let tests =
+        contract::tests("test \"replace\"\n  clock +20\n  expect tree has \"draft\"\n").unwrap();
+    let carrier = exact_session::built_carrier();
+    let app = super::TestApp::new(&dir.0, &carrier);
+    let claim = super::check(&tests[0], app, false, &super::Journal::default());
+    let super::Outcome::Unknown { obligation } = claim.outcome() else {
+        panic!("{claim}");
+    };
+    assert!(obligation.contains("line 2") && obligation.contains("setRangeText"), "{claim}");
+}
+
+#[test]
 fn enter_replays_the_named_field_only_as_a_complete_key() {
     use exact_session::api::Input;
     let input = Input::Enter { target: "search title".into() };
@@ -120,4 +146,42 @@ test "get null"
     assert!(!matches_request(method, url, None, &get(b"{}".to_vec())).unwrap());
     let (method, url, body) = expected(&tests[1]).unwrap();
     assert!(matches_request(method, url, body.as_ref(), &get(vec![])).unwrap());
+}
+
+#[test]
+fn seeded_unavailable_pointer_and_scroll_targets_replay_as_false() {
+    let dir = crate::replay::Dir(crate::replay::fresh().unwrap());
+    std::fs::write(
+        dir.0.join("app.contract"),
+        r#"component App:
+  state visible = true
+  action hide(e: PointerEvent):
+    visible = false
+  view:
+    column:
+      view testId="disabled" disabled=true pointerdown=hide
+      text "Hidden" testId="hidden" display="none"
+      if visible:
+        view testId="retired" pointerdown=hide
+"#,
+    )
+    .unwrap();
+    let tests = contract::tests(
+        r#"test "disabled":
+  tap "disabled" drag 0 -80
+test "retired":
+  tap "retired" drag 0 -80
+test "hidden":
+  scroll "hidden"
+test "missing":
+  scroll "missing"
+"#,
+    )
+    .unwrap();
+    let carrier = exact_session::built_carrier();
+    let app = super::TestApp::new(&dir.0, &carrier);
+    for test in tests {
+        let claim = super::check(&test, app, false, &super::Journal::default());
+        assert!(matches!(claim.outcome(), super::Outcome::False { .. }), "{claim}");
+    }
 }

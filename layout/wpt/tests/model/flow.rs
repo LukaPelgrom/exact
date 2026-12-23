@@ -67,6 +67,27 @@ pub(super) fn only_child(doc: &Document<'_>, i: usize) -> Option<usize> {
     Some(*id)
 }
 
+pub(super) fn local_absolute(
+    doc: &Document<'_>,
+    computed: &[parity::Computed],
+    i: usize,
+) -> bool {
+    let item = &computed[i].style;
+    item.position == Position::Absolute
+        && item.inset.into_iter().all(LengthValue::is_nonneg_finite_px)
+        && doc.elements[i].parent.is_some_and(|p| {
+            let parent = &computed[p].style;
+            parent.position == Position::Relative
+                && matches!(parent.display, Display::Block | Display::InlineBlock)
+                && parent
+                    .size
+                    .into_iter()
+                    .all(LengthValue::is_nonneg_finite_px)
+                && !parent.writing.mode.is_vertical()
+                && item.writing == parent.writing
+        })
+}
+
 fn text_only(children: &[Child]) -> bool {
     children.iter().all(|c| matches!(c, Child::Text(_)))
         && children
@@ -80,6 +101,10 @@ pub(super) fn labels(
     computed: &[parity::Computed],
     has_generated_boxes: bool,
 ) -> Result<BTreeSet<usize>, String> {
+    if let Some(image) = doc.loading_image() {
+        return image_labels(doc, styles, computed, has_generated_boxes, image)
+            .ok_or_else(|| "image load context".into());
+    }
     if let Some(ScriptAction::SetMeasuredSizes { probe, targets, .. }) = doc.actions.first() {
         return measured_flex_sizes(doc, styles, computed, has_generated_boxes, *probe, targets)
             .ok_or_else(|| "script".into());
@@ -88,7 +113,7 @@ pub(super) fn labels(
         return grid_labels::labels(doc, styles, computed, resize, has_generated_boxes)
             .ok_or_else(|| "grid resize context".into());
     }
-    if let [ScriptAction::ForceLayout, ScriptAction::Flex(edit), ScriptAction::Check { selectors, .. }] =
+    if let [_, ScriptAction::Flex(edit), ScriptAction::Check { selectors, .. }] =
         doc.actions.as_slice()
     {
         return flex_labels(
@@ -111,6 +136,28 @@ fn empty_log(doc: &Document<'_>, styles: &[Resolved], body: usize, i: usize) -> 
         && inline_spacing::plain_block(&styles[i])
         && log.children.is_empty()
         && doc.unique_id("log") == Some(i)
+}
+
+pub struct LineChecks {
+    pub unverified_rows: Vec<usize>,
+    pub split_runs: Vec<usize>,
+    pub plain_progress: bool,
+}
+
+pub(super) fn line_checks(doc: &Document<'_>, styles: &[Resolved], generated: bool) -> LineChecks {
+    // Later viewport checks reserve a single line of default serif text.
+    let plain_progress = doc.harness_log().is_none_or(|log| {
+        !generated
+            && inline_spacing::plain_block(&styles[0])
+            && ElementRef::Body
+                .resolve(doc)
+                .is_some_and(|body| styles[body].only_margins && empty_log(doc, styles, body, log))
+    });
+    LineChecks {
+        unverified_rows: Vec::new(),
+        split_runs: Vec::new(),
+        plain_progress,
+    }
 }
 
 fn independent_width(style: &Resolved, computed: &parity::Computed) -> bool {
@@ -272,10 +319,82 @@ fn flex_labels(
     roots: &[usize],
 ) -> Option<BTreeSet<usize>> {
     let body = doc.elements.iter().position(|e| e.name == "body")?;
-    let direct = |i: usize| doc.elements[i].parent == Some(body);
     if generated || !styles[0].unstyled || !styles[body].unstyled {
         return None;
     }
+    let direct = |i: usize| doc.elements[i].parent == Some(body);
+    let static_labels = || static_flex_labels(doc, styles, computed, body);
+    let labels = match edit {
+        Edit::Borders { items, .. } => border_labels(doc, styles, computed, body, roots, items)?,
+        Edit::AutoHeight { .. } => {
+            for &root in roots {
+                let child = &computed[only_child(doc, root)?].style;
+                let height = usize::from(!child.writing.mode.is_vertical());
+                if !direct(root)
+                    || computed[root].style.display != Display::Block
+                    || child.display != Display::Flex
+                    || !child.size[height].is_percentage()
+                {
+                    return None;
+                }
+            }
+            static_labels()?
+        }
+        Edit::Remove(items) => {
+            if roots.len() != items.len() {
+                return None;
+            }
+            // Removing a final leaf preserves every earlier sibling's index.
+            // The parser excludes selectors that look at later siblings.
+            for (&root, &item) in roots.iter().zip(items) {
+                let leaf = &doc.elements[item];
+                let last = doc.elements[root]
+                    .children
+                    .iter()
+                    .rev()
+                    .find_map(|child| match child {
+                        Child::Element(id) => Some(*id),
+                        Child::Text(_) => None,
+                    });
+                if !direct(root)
+                    || computed[root].style.display != Display::Flex
+                    || last != Some(item)
+                    || leaf.name != "div"
+                    || !leaf.children.is_empty()
+                    || leaf.attrs.keys().any(|key| key.starts_with("data-"))
+                {
+                    return None;
+                }
+            }
+            static_labels()?
+        }
+        Edit::Padding { item, .. } => {
+            let &[root] = roots else { return None };
+            if !direct(root)
+                || computed[root].style.display != Display::Flex
+                || doc.elements[*item].name != "div"
+                || doc.elements[*item].parent != Some(root)
+            {
+                return None;
+            }
+            static_labels()?
+        }
+    };
+    let local =
+        |i: usize| i > body && !labels.contains(&i) && !super::metadata(&doc.elements[i].name);
+    if !crate::compare::only_local_geometry(doc, local, |_| false) {
+        return None;
+    }
+    Some(labels)
+}
+
+fn static_flex_labels(
+    doc: &Document<'_>,
+    styles: &[Resolved],
+    computed: &[parity::Computed],
+    body: usize,
+) -> Option<BTreeSet<usize>> {
+    let direct = |i: usize| doc.elements[i].parent == Some(body);
     let mut labels = BTreeSet::new();
     for (i, node) in doc.elements.iter().enumerate() {
         if node.attrs.get("id").is_some_and(|id| id == "log") {
@@ -312,61 +431,76 @@ fn flex_labels(
             return None;
         }
     }
-    let local =
-        |i: usize| i > body && !labels.contains(&i) && !super::metadata(&doc.elements[i].name);
-    if !crate::compare::only_local_geometry(doc, local, |_| false) {
+    Some(labels)
+}
+
+// A paragraph can move the row. An absolutely positioned child supplies
+// no intrinsic contribution to it (CSS Flexbox §4.1). Neither text run
+// can affect the border-box sizes checked before and after the write.
+fn border_labels(
+    doc: &Document<'_>,
+    styles: &[Resolved],
+    computed: &[parity::Computed],
+    body: usize,
+    roots: &[usize],
+    items: &[usize],
+) -> Option<BTreeSet<usize>> {
+    let mut labels = BTreeSet::new();
+    let mut parents = BTreeSet::new();
+    for &i in items {
+        let node = &doc.elements[i];
+        if node.name != "div" || computed[i].style.position != Position::Absolute {
+            return None;
+        }
+        parents.insert(node.parent?);
+        if !node.children.is_empty() {
+            if !text_only(&node.children) {
+                return None;
+            }
+            labels.insert(i);
+        }
+    }
+    if !parents.iter().eq(roots) {
         return None;
     }
-    match edit {
-        Edit::AutoHeight { .. } => {
-            for &root in roots {
-                let child = &computed[only_child(doc, root)?].style;
-                let height = usize::from(!child.writing.mode.is_vertical());
-                if !direct(root)
-                    || computed[root].style.display != Display::Block
-                    || child.display != Display::Flex
-                    || !child.size[height].is_percentage()
-                {
-                    return None;
-                }
-            }
+    for (i, node) in doc.elements.iter().enumerate().skip(body) {
+        if super::metadata(&node.name) {
+            continue;
         }
-        Edit::Remove(items) => {
-            if roots.len() != items.len() {
-                return None;
-            }
-            // Removing a final leaf preserves every earlier sibling's index.
-            // The parser excludes selectors that look at later siblings.
-            for (&root, &item) in roots.iter().zip(items) {
-                let leaf = &doc.elements[item];
-                let last = doc.elements[root]
+        if node.name == "p"
+            && node.parent == Some(body)
+            && styles[i].only_margins
+            && text_only(&node.children)
+        {
+            labels.insert(i);
+            continue;
+        }
+        let s = &computed[i].style;
+        if (i != body && node.name != "div")
+            || styles[i].hidden
+            || s.writing != Writing::default()
+            || s.float != FloatSide::None
+            || s.overflow != [Overflow::Visible; 2]
+            || styles[i].margin_trim.is_some()
+            || computed[i].text.white_space != exact_layout::WhiteSpace::Normal
+        {
+            return None;
+        }
+        let allowed = if items.binary_search(&i).is_ok() {
+            s.display == Display::Block
+        } else if parents.contains(&i) {
+            s.position == Position::Relative && matches!(s.display, Display::Block | Display::Flex)
+        } else {
+            s.position == Position::Static && matches!(s.display, Display::Block | Display::Grid)
+        };
+        if !allowed
+            || !labels.contains(&i)
+                && node
                     .children
                     .iter()
-                    .rev()
-                    .find_map(|child| match child {
-                        Child::Element(id) => Some(*id),
-                        Child::Text(_) => None,
-                    });
-                if !direct(root)
-                    || computed[root].style.display != Display::Flex
-                    || last != Some(item)
-                    || leaf.name != "div"
-                    || !leaf.children.is_empty()
-                    || leaf.attrs.keys().any(|key| key.starts_with("data-"))
-                {
-                    return None;
-                }
-            }
-        }
-        Edit::Padding { item, .. } => {
-            let &[root] = roots else { return None };
-            if !direct(root)
-                || computed[root].style.display != Display::Flex
-                || doc.elements[*item].name != "div"
-                || doc.elements[*item].parent != Some(root)
-            {
-                return None;
-            }
+                    .any(|c| matches!(c, Child::Text(t) if !css_whitespace(t)))
+        {
+            return None;
         }
     }
     Some(labels)
@@ -388,6 +522,9 @@ fn independent_text(
     }
     if let Some(grids) = grid_labels::scroll_widths(doc, computed, body) {
         return Some(grids);
+    }
+    if let Some(labels) = grid_labels::following_text(doc, styles, computed, body) {
+        return Some(labels);
     }
     if let [ScriptAction::SetViewportSize {
         target: ElementRef::Id(target),
@@ -433,6 +570,26 @@ fn independent_text(
             }
             labels.insert(i);
             continue;
+        }
+        if node.name == "p"
+            && node.parent == Some(body)
+            && styles[i].unstyled
+            && doc.single_static_check()
+        {
+            let inlines = node.children.iter().filter_map(|child| match *child {
+                Child::Element(id) => Some(id),
+                Child::Text(_) => None,
+            });
+            let plain_strong = |id: usize| {
+                doc.elements[id].name == "strong"
+                    && styles[id].unstyled
+                    && text_only(&doc.elements[id].children)
+            };
+            if inlines.clone().next().is_some() && inlines.clone().all(plain_strong) {
+                labels.insert(i);
+                labels.extend(inlines);
+                continue;
+            }
         }
         groups[i] = node.children.iter().all(|child| match *child {
             Child::Text(ref text) => css_whitespace(text),
@@ -561,8 +718,8 @@ fn probe_text(
     Some(labels)
 }
 
-// Floats can share the outer formatting context only in a single group
-// after the text, with no later sibling whose layout they could change.
+// A float in the last group has no later sibling to displace. With several
+// groups, each float must end before the next group starts (CSS 2 §9.5).
 fn leading_float_group(
     doc: &Document<'_>,
     styles: &[Resolved],
@@ -575,20 +732,113 @@ fn leading_float_group(
         Child::Element(id) if !styles[id].hidden => Some(id),
         _ => None,
     });
-    plain(body)
-        && plain(label)
-        && !computed.iter().any(|c| {
+    if !plain(body)
+        || !plain(label)
+        || computed.iter().any(|c| {
             matches!(
                 c.style.position,
                 Position::Absolute | Position::Fixed | Position::Sticky
             )
         })
-        && children.find(|&i| !plain(i) || !doc.elements[i].children.is_empty()) == Some(label)
-        && children.next().is_some_and(|i| {
-            local_floats(doc, computed, i) || replaced_flow::height_sized_float(doc, computed, i)
-        })
-        && children.next().is_none()
+        || children.find(|&i| !plain(i) || !doc.elements[i].children.is_empty()) != Some(label)
+    {
+        return false;
+    }
+    let Some(first) = children.next() else {
+        return false;
+    };
+    let mut rest = children.peekable();
+    if rest.peek().is_none()
+        && (local_floats(doc, computed, first)
+            || replaced_flow::height_sized_float(doc, computed, first))
         && crate::compare::only_subtree_geometry(doc, |i, _| i > label, |_| false)
+    {
+        return true;
+    }
+    let group = |i: usize| i >= first && doc.elements[i].parent == Some(body) && !styles[i].hidden;
+    plain(0)
+        && !doc.quirks
+        && doc.actions.is_empty()
+        && doc.stable_when_logging()
+        && std::iter::once(first)
+            .chain(rest)
+            .all(|i| fixed_float_group(doc, computed, i))
+        && crate::compare::only_subtree_geometry(
+            doc,
+            |i, _| doc.elements[i].parent.is_some_and(group),
+            group,
+        )
+        && doc.cascades().enumerate().skip(first).all(|(i, cascade)| {
+            if super::metadata(&doc.elements[i].name) {
+                return true;
+            }
+            let item = !group(i) && styles[i].float == FloatSide::None;
+            cascade.is_ok_and(|c| {
+                c.physical(styles[i].writing)
+                    .keys()
+                    .all(|k| match k.as_str() {
+                        "width" | "height" | "display" | "position" | "float" => true,
+                        "background" | "background-color" | "color" | "outline" => true,
+                        "margin-top" | "clear" => item,
+                        _ => item && k.starts_with("border-"),
+                    })
+            })
+        })
+}
+
+fn fixed_float_group(doc: &Document<'_>, computed: &[parity::Computed], group: usize) -> bool {
+    use crate::compare::integer_px;
+    use LengthValue::Px;
+
+    let wrapper = &computed[group].style;
+    let [Px(width), Px(height)] = wrapper.size else {
+        return false;
+    };
+    let node = &doc.elements[group];
+    let mut boxes = node
+        .children
+        .iter()
+        .filter(|child| !matches!(child, Child::Text(text) if css_whitespace(text)))
+        .peekable();
+    let empty = |child: &Child| {
+        let Child::Element(i) = *child else {
+            return None;
+        };
+        let node = &doc.elements[i];
+        let s = &computed[i].style;
+        (node.name == "div"
+            && s.position == Position::Static
+            && s.writing == Writing::default()
+            && node
+                .children
+                .iter()
+                .all(|c| matches!(c, Child::Text(t) if css_whitespace(t))))
+        .then_some(s)
+    };
+    let Some(float) = boxes.next().and_then(empty) else {
+        return false;
+    };
+    node.name == "div"
+        && wrapper.display == Display::Block
+        && wrapper.writing == Writing::default()
+        && wrapper.position == Position::Relative
+        && wrapper.float == FloatSide::None
+        && wrapper.size.into_iter().all(integer_px)
+        && float.float != FloatSide::None
+        && float.display == Display::Block
+        && float.size.into_iter().all(integer_px)
+        && matches!(float.size, [Px(w), Px(h)] if w > 0. && w <= width && h > 0. && h <= height)
+        && boxes.peek().is_some()
+        && boxes.all(|child| {
+            empty(child).is_some_and(|s| {
+                s.float == FloatSide::None
+                    && matches!(s.display, Display::Block | Display::FlowRoot)
+                    && integer_px(s.size[0])
+                    && s.size[1].is_stretch()
+                    && integer_px(s.margin[0])
+                    && s.margin[0].is_nonneg_finite_px()
+            })
+        })
 }
 
 fn independent_positions(
@@ -602,6 +852,22 @@ fn independent_positions(
             && styles[i].display != Display::Inline
             && exact_layout_block::isolates_floats(&computed[i].style)
     };
+    // A body-level grid moves with its absolute descendants. The harness
+    // log may move it too, provided the log cannot supply a checked box.
+    let stable_log = grid_labels::static_checks(doc)
+        && !doc.rules.iter().any(|rule| rule.reads_later_siblings())
+        && doc.elements.iter().enumerate().all(|(i, node)| {
+            node.attrs.get("id").is_none_or(|id| id != "log")
+                || (node.attrs.len() == 1 && empty_log(doc, styles, body, i))
+        });
+    let moves_with_grid = |i| {
+        let parent = super::grid_area_parent(doc, i, Position::Absolute, |p| &computed[p].style);
+        parent.is_some_and(|p| {
+            doc.elements[p].parent == Some(body)
+                && styles[p].display == Display::Grid
+                && computed[p].style.position == Position::Relative
+        })
+    };
     computed
         .iter()
         .enumerate()
@@ -610,7 +876,9 @@ fn independent_positions(
                 item.style.float == FloatSide::None || doc.ancestors(i).any(isolates_floats)
             }
             Position::Absolute => {
-                doc.elements[i].parent == Some(body) && grid_labels::fixed_empty_grid(doc, i, item)
+                (doc.elements[i].parent == Some(body)
+                    && grid_labels::fixed_empty_grid(doc, i, item))
+                    || (stable_log && moves_with_grid(i))
             }
             Position::Sticky | Position::Fixed => false,
         })
@@ -641,4 +909,83 @@ fn local_floats(doc: &Document<'_>, computed: &[parity::Computed], group: usize)
                             ))
                 }
             })
+}
+
+// Paragraphs and harness progress can move the image. Check only sizes
+// that do not depend on their text or the position of the image line.
+fn image_labels(
+    doc: &Document<'_>,
+    styles: &[Resolved],
+    computed: &[parity::Computed],
+    generated: bool,
+    image: usize,
+) -> Option<BTreeSet<usize>> {
+    let body = ElementRef::Body.resolve(doc)?;
+    if generated
+        || !styles[0].unstyled
+        || !styles[body].unstyled
+        || doc
+            .harness_log()
+            .is_some_and(|i| !empty_log(doc, styles, body, i))
+        || !crate::compare::box_size_attributes(doc, |i, _| {
+            i == image || computed[i].style.display == Display::Flex
+        })
+    {
+        return None;
+    }
+    let mut labels = BTreeSet::new();
+    for (i, css) in doc.cascades().enumerate().skip(body) {
+        let node = &doc.elements[i];
+        if super::metadata(&node.name) {
+            continue;
+        }
+        if node.attrs.get("id").is_some_and(|id| id == "log")
+            || node.name == "p"
+                && node.parent == Some(body)
+                && styles[i].unstyled
+                && text_only(&node.children)
+        {
+            labels.insert(i);
+            continue;
+        }
+        let s = &computed[i].style;
+        let row = s.display == Display::Flex;
+        let in_row = node
+            .parent
+            .is_some_and(|p| computed[p].style.display == Display::Flex);
+        if s.writing != Writing::default()
+            || s.flex_item_keywords != exact_layout::FlexItemKeywords::default()
+            || !s
+                .size
+                .iter()
+                .all(|&v| v == LengthValue::Auto || v.is_nonneg_finite_px() || v.is_percentage())
+            || node.children.iter().any(|c| {
+                matches!(c, Child::Text(t) if !css_whitespace(t)
+                    && !(row && t.trim_matches(inline_spacing::collapsible_space) == "\u{a0}"))
+            })
+            || !css.ok()?.physical(s.writing).keys().all(|k| {
+                matches!(k.as_str(), "display" | "width" | "height")
+                    || row && in_row && k == "flex-grow"
+            })
+        {
+            return None;
+        }
+        if i == image {
+            let display = if in_row {
+                Display::Block
+            } else {
+                Display::Inline
+            };
+            if s.display != display || node.parent == Some(body) {
+                return None;
+            }
+        } else if i != body
+            && (node.name != "div"
+                || !(row || !in_row && s.display == Display::Block)
+                || !doc.ancestors(image).any(|p| p == i))
+        {
+            return None;
+        }
+    }
+    Some(labels)
 }

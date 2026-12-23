@@ -147,12 +147,11 @@ pub(crate) fn element(kind: NodeType, props: &PropList) -> Result<(&str, &'stati
             ),
         props.contains(PropId::Editable),
     )?;
-    let Disposition::Element(tag, ns) = disposition(kind) else {
-        let why = match disposition(kind) {
-            Disposition::Behaviour(why) | Disposition::NotYet(why) => why,
-            Disposition::Element(..) => unreachable!(),
-        };
-        return Err(format!("{kind:?} projection: {why}"));
+    let (tag, ns) = match disposition(kind) {
+        Disposition::Element(tag, ns) => (tag, ns),
+        Disposition::Behaviour(why) | Disposition::NotYet(why) => {
+            return Err(format!("{kind:?} projection: {why}"));
+        }
     };
     if kind == NodeType::Image {
         let source = props.str(PropId::ImageSource).unwrap_or_default();
@@ -290,11 +289,13 @@ pub(crate) fn bound_value(plan: &crate::plan::Plan, node: &NodesRow) -> bool {
     })
 }
 
-/// A text field the control writer owns: one with a bound value or a handler,
-/// on a page that links the writer.
+/// Without an input or change reader, a constant value sets only the initial
+/// text, even when another field links the writer (LLP 1172.011.000 §1).
 pub(crate) fn managed_text(plan: &crate::plan::Plan, node: &exact_plan::NodesRow) -> bool {
     node.node_type == NodeType::TextInput as u8
-        && (bound_value(plan, node) || !node.handlers.is_empty())
+        && (bound_value(plan, node)
+            || reads_control(plan, node)
+            || !node.handlers.is_empty() && !supplies_value(plan, node))
         && controlled(plan)
 }
 
@@ -504,13 +505,17 @@ pub(crate) fn split_artwork(plan: &crate::plan::Plan) -> &'static str {
 pub(crate) fn runtime(plan: &crate::plan::Plan, dom: &mut String) -> Result<(), String> {
     let artwork = plan.facts.live_rows.borrow().has_artwork();
     if artwork && !plan.facts.tx_split {
-        let children = "else patch(node,row.children);";
-        hook(
-            dom,
-            children,
-            &format!("{ART}{children}"),
-            "symbol contents",
-        )?;
+        // A focus guard renames the recursive call to patchRows.
+        let mut sites = [
+            "else patch(node,row.children);",
+            "else patchRows(node,row.children);",
+        ]
+        .into_iter()
+        .flat_map(|anchor| dom.match_indices(anchor));
+        let (Some((at, _)), None) = (sites.next(), sites.next()) else {
+            return Err(hook_error("symbol contents"));
+        };
+        dom.insert_str(at, ART);
     }
     let svg = artwork
         || plan.view_nodes().any(|(_, n)| {
@@ -620,15 +625,12 @@ pub(crate) fn plan_element_in(
             props.set(id, exact_kernel_style::PropValue::Bool(true));
         }
         if id == PropId::ImageSource {
-            if super::props::artwork::dynamic(plan, b.expr) {
+            let source = crate::lowering::text(plan, b.expr).ok().flatten();
+            if !plan.icons.is_empty() && source.is_none() {
                 return Ok(("img".into(), HTML));
             }
             let mut symbol = None;
-            if let Ok(crate::lowering::Body {
-                value: crate::lowering::Expr::Text(value),
-                ..
-            }) = crate::lowering::lower(plan, b.expr)
-            {
+            if let Some(value) = source {
                 symbol = value.starts_with("symbol:").then_some(value);
             } else if let Some(scope) = scope {
                 let mut other_source = false;
@@ -651,11 +653,8 @@ pub(crate) fn plan_element_in(
             }
         }
         if matches!(id, PropId::Type | PropId::SemanticTag) {
-            let value = match crate::lowering::lower(plan, b.expr) {
-                Ok(crate::lowering::Body {
-                    value: crate::lowering::Expr::Text(value),
-                    ..
-                }) => value,
+            let value = match crate::lowering::text(plan, b.expr) {
+                Ok(Some(value)) => value,
                 _ if id == PropId::Type
                     && node.node_type == NodeType::TextInput as u8
                     && plan.router.is_some() =>
@@ -679,10 +678,7 @@ pub(crate) fn plan_element_in(
     }
     if kind == NodeType::Image
         && props.str(PropId::ImageSource).is_none()
-        && crate::plan::bindings(plan, node).any(|b| {
-            b.kind == exact_plan::BindingKind::Style
-                && b.id == exact_kernel_style::StyleId::TintColor as u16
-        })
+        && crate::plan::first_style(plan, node, exact_kernel_style::StyleId::TintColor).is_some()
     {
         return Err(super::props::RASTER_TINT.into());
     }
@@ -702,7 +698,10 @@ pub(crate) fn plan_element_in(
 }
 
 fn hook(text: &mut String, from: &str, to: &str, name: &str) -> Result<(), String> {
-    *text = crate::active::events::replace_once(text, from, to)
-        .map_err(|_| format!("{name} needs exactly one hook; restore its runtime anchor"))?;
+    *text = crate::active::events::replace_once(text, from, to).map_err(|_| hook_error(name))?;
     Ok(())
+}
+
+fn hook_error(name: &str) -> String {
+    format!("{name} needs exactly one hook; restore its runtime anchor")
 }

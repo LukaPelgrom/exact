@@ -506,6 +506,67 @@ fn an_infinite_max_width_and_a_singular_clip_record_nothing() {
     assert!(clip.contains(&Op::FillRect), "{clip:?}");
 }
 
+/// `setTransform` and `addPath` ignore a matrix with a non-finite entry, and
+/// `putImageData` refuses a coordinate no `long` holds, as Chrome does
+/// (`untyped.txt` holds the TypeScript recorder to the same).
+#[test]
+fn matrices_and_longs_are_checked_as_the_idl_checks_them() {
+    use exact_canvas::Path2d;
+    let ctx = Context2d::new();
+    ctx.translate(3.0, 4.0).unwrap();
+    let before = ctx.get_transform().unwrap();
+    for bad in [f64::NAN, f64::INFINITY] {
+        let m = DomMatrix::new(1.0, 0.0, 0.0, 1.0, bad, 0.0);
+        assert_eq!(ctx.set_transform_with_dom_matrix_2d_init(&m), Ok(()));
+        assert_eq!(
+            ctx.get_transform().unwrap().operands(),
+            before.operands(),
+            "{bad}"
+        );
+        let path = Path2d::new();
+        let line = Path2d::new_with_path_string("M0 0 L5 5");
+        assert_eq!(path.add_path_with_transformation(&line, &m), Ok(()));
+        ctx.take_lists();
+        ctx.stroke_with_path(&path);
+        let lists = ctx.take_lists();
+        let drawn = list::records(&lists[0]).unwrap();
+        assert_eq!(drawn.len(), 1, "only the stroke: {drawn:?}");
+    }
+    // The radii are counted before the rectangle is looked at.
+    let path = Path2d::new();
+    for count in [0, 5] {
+        let radii = vec![exact_canvas::Radius { x: 1.0, y: 1.0 }; count];
+        let on_path = path.round_rect_with_radii(f64::NAN, 0.0, 1.0, 1.0, &radii);
+        assert_eq!(on_path.err().map(|e| e.name), Some("RangeError"), "{count}");
+    }
+    let data = ctx.create_image_data_with_sw_and_sh(1.0, 1.0).unwrap();
+    for (x, thrown) in [
+        (2147483647.5, None),
+        (2147483648.0, Some("TypeError")),
+        (-2147483649.0, Some("TypeError")),
+    ] {
+        let put = ctx.put_image_data(&data, x, 0.0);
+        assert_eq!(put.err().map(|e| e.name), thrown, "{x}");
+    }
+}
+
+#[test]
+fn a_rejected_arc_to_leaves_both_paths_empty() {
+    let ctx = Context2d::new();
+    let path = exact_canvas::Path2d::new();
+    for result in [
+        ctx.arc_to(1.0, 1.0, 10.0, 10.0, -1.0),
+        path.arc_to(1.0, 1.0, 10.0, 10.0, -1.0),
+    ] {
+        assert_eq!(result.unwrap_err().name, "IndexSizeError");
+    }
+    ctx.stroke_with_path(&path);
+    let lists = ctx.take_lists();
+    let records = list::records(&lists[0]).unwrap();
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0].op, list::Op::StrokePath);
+}
+
 #[test]
 fn arc_to_near_collinear_turns_record_a_line_to_the_corner() {
     use exact_canvas::{list::Op, Path2d};
@@ -618,10 +679,21 @@ fn a_display_p3_canvas_records_display_p3_bytes() {
     ctx.fill_rect(0.0, 0.0, 1.0, 1.0);
     ctx.set_fill_style_str("color(display-p3 1 0 0)");
     ctx.fill_rect(0.0, 0.0, 1.0, 1.0);
+    // Both read back as 0.5, on opposite sides of the byte boundary.
+    for red in ["0.49999999", "0.50000001"] {
+        ctx.set_fill_style_str(&format!("color(display-p3 {red} 0 0)"));
+        assert_eq!(
+            ctx.fill_style(),
+            Style::Color("color(display-p3 0.5 0 0)".into())
+        );
+        ctx.fill_rect(0.0, 0.0, 1.0, 1.0);
+    }
     let srgb =
         exact_canvas::ImageData::new_with_u8_clamped_array_and_sh(vec![255, 0, 0, 255], 1, None)
             .unwrap();
     ctx.put_image_data(&srgb, 0.0, 0.0).unwrap();
+    let copy = ctx.create_image_data_with_imagedata(&srgb).unwrap();
+    assert_eq!(copy.color_space, srgb.color_space);
     let mine = ctx.create_image_data_with_sw_and_sh(1.0, 1.0).unwrap();
     assert_eq!(mine.color_space, exact_canvas::ColorSpace::DisplayP3);
     let lists = ctx.take_lists();
@@ -633,7 +705,12 @@ fn a_display_p3_canvas_records_display_p3_bytes() {
         .collect();
     assert_eq!(
         colors,
-        [vec![234.0, 51.0, 35.0, 1.0], vec![255.0, 0.0, 0.0, 1.0]]
+        [
+            [234.0, 51.0, 35.0, 1.0],
+            [255.0, 0.0, 0.0, 1.0],
+            [127.0, 0.0, 0.0, 1.0],
+            [128.0, 0.0, 0.0, 1.0],
+        ]
     );
     let put = records
         .iter()

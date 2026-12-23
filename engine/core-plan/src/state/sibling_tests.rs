@@ -15,6 +15,14 @@ fn pair(p: &Plan, links: crate::Links) -> [Session; 2] {
 }
 
 fn compare([fast, full]: &mut [Session; 2]) {
+    compare_scene([fast, full]);
+    // Invalidate the reads and bypass the sole keyed subject's row patch.
+    let state = full.state.as_mut().unwrap();
+    state.region.as_mut().unwrap().reads.invalidate();
+    state.force_whole = true;
+}
+
+fn compare_scene([fast, full]: [&mut Session; 2]) {
     let (a, b) = (fast.reader(), full.reader());
     assert_eq!(a.len(), b.len());
     assert_eq!(a.epoch(), b.epoch());
@@ -52,10 +60,6 @@ fn compare([fast, full]: &mut [Session; 2]) {
         })
     };
     assert_eq!(take(fast), take(full));
-    // Invalidate the reads and bypass the sole keyed subject's row patch.
-    let state = full.state.as_mut().unwrap();
-    state.region.as_mut().unwrap().reads.invalidate();
-    state.force_whole = true;
 }
 
 /// The control visits every node. Check the difference as well as the encoded
@@ -1339,4 +1343,53 @@ component Wrapper:
     assert!(crate::tabs::window_link(program).is_some());
 }
 
+#[path = "sibling_tests/key_selection_tests.rs"]
+mod key_selection;
 mod local_owner_tests;
+
+#[test]
+fn a_guard_that_stays_on_the_same_arm_keeps_its_rows() {
+    let p = contract::compile(
+        r#"component App:
+  state page = 0
+  state items = [1, 2, 3]
+  action next:
+    page = page + 1
+  action replace:
+    items = [3, 1, 4]
+  action reset:
+    page = 0
+  view:
+    column:
+      if items.length > 0:
+        text "header"
+      if page == 3:
+        column:
+          button "Reset" press=reset testId="reset"
+      elif page == 4:
+        text "done"
+        text "end"
+      else:
+        column:
+          text `page ${page}`
+          for item in items key=item:
+            button press=next testId=`show-${item}`:
+              text `item ${item}`
+"#,
+    )
+    .unwrap();
+    let mut sessions = pair(&p, crate::DYNAMIC);
+    // Keep the header and all three buttons and their labels.
+    assert_eq!(action(&mut sessions, 0), 7);
+    action(&mut sessions, 1);
+    assert!(sessions[0].target("show-2").is_none());
+    assert_eq!(action(&mut sessions, 0), 7);
+    action(&mut sessions, 0);
+    assert!(sessions[0].target("show-1").is_none());
+    assert!(sessions[0].target("reset").is_some());
+    action(&mut sessions, 0);
+    assert!(sessions[0].target("reset").is_none());
+    action(&mut sessions, 2);
+    assert!(sessions[0].target("show-4").is_some());
+    assert_eq!(action(&mut sessions, 0), 7);
+}

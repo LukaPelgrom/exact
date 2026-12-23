@@ -125,7 +125,7 @@ fn a_visible_insert_survives_a_full_chunk_split_and_a_sparse_join() {
                 pixels[1] != pixels[11],
                 "the inserted cube must change the reference"
             );
-            for pair in pixels.chunks_exact(2) {
+            for pair in pixels.as_chunks::<2>().0 {
                 assert!(pair[0] == pair[1]);
             }
             assert!(pixels[19] != pixels[29], "stretching changes the picture");

@@ -215,7 +215,9 @@ fn plant_life_ambient_motes_run_compute_indirect_and_fallback_cleanly() {
     let rgba = rgba.expect("readback bytes");
     assert_eq!(rgba.len(), 256 * 256 * 4);
     assert!(
-        rgba.chunks_exact(4)
+        rgba.as_chunks::<4>()
+            .0
+            .iter()
             .any(|px| px[0] > 0 || px[1] > 0 || px[2] > 0),
         "expected non-black rendered Plant Life frame with ambient motes"
     );
@@ -359,7 +361,9 @@ fn plant_life_ambient_motes_run_compute_indirect_and_fallback_cleanly() {
         let bgra = bgra.expect("Metal readback");
         assert_eq!(bgra.len(), 256 * 256 * 4);
         assert!(bgra
-            .chunks_exact(4)
+            .as_chunks::<4>()
+            .0
+            .iter()
             .any(|px| px[0] > 0 || px[1] > 0 || px[2] > 0));
     }
 }

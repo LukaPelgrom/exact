@@ -3,43 +3,8 @@ use exact_core::style_ir::{literal, CalcExpr, StylePropId as P, StyleValue as V}
 use exact_kernel_style::{Dimension, RowValue, StyleId, StyleProps};
 
 pub(super) fn supports(p: P) -> bool {
-    p.limit().is_some()
-        || p.scroll_spacing()
-        || p.padding_side().is_some()
-        || p.margin_side().is_some()
-        || p.border_style_side().is_some()
-        || p.border_width_side().is_some()
-        || matches!(
-            p,
-            P::WIDTH
-                | P::HEIGHT
-                | P::ROW_GAP
-                | P::COLUMN_GAP
-                | P::TOP
-                | P::RIGHT
-                | P::BOTTOM
-                | P::LEFT
-                | P::FLEX_BASIS
-                | P::SHRINK
-                | P::FLEX_GROW
-                | P::BOX_SIZING
-                | P::APPEARANCE
-                | P::FLEX_DIRECTION
-                | P::WRAP
-                | P::ALIGN
-                | P::ALIGN_SELF
-                | P::JUSTIFY_ITEMS
-                | P::ALIGN_CONTENT
-                | P::JUSTIFY
-                | P::DISPLAY
-                | P::OVERFLOW_X
-                | P::POSITION
-                | P::WHITE_SPACE
-                | P::TEXT_OVERFLOW
-                | P::TEXT_DECORATION_LINE
-                | P::TEXT_TRANSFORM
-                | P::OPACITY
-        )
+    matches!(p, P::DISPLAY | P::OVERFLOW_X)
+        || (p != P::LETTER_SPACING && exact_core_plan::Declaration::supports_box_value(p))
 }
 
 fn units(n: f32, scale: f64) -> Option<i32> {

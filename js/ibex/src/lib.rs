@@ -1487,3 +1487,5 @@ impl JsEngine for IbexEngine {
 
 #[cfg(test)]
 mod tests;
+
+exact_plan::link_ibex_url! { pub mod links; }

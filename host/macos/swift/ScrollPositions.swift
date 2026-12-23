@@ -30,13 +30,11 @@ extension ScrollPositionWrites {
       var row: ExactSceneScrollPosition = host.snapshot?.row(scroll.nodeId, .scrollposition)
     else { return }
     row.axes &= axes
-    if row.axes & 1 != 0 { scroll.stripReader.cancel() }
+    scroll.acceptScrollRequest(row.axes)
     let clip = scroll.contentView
     let range = clip.scrollRange
     var next = row.target(from: clip.bounds.origin, in: range)
     if row.axes & 2 != 0 {
-      // A new top supersedes the saved row even when the whole inspector fits.
-      scroll.inspectorReader = MacInspectorReader()
       let scale =
         scroll.window.map { macRasterScale(scroll, $0.backingScaleFactor) } ?? host.textScale
       next.y = scroll.requestedTop(next.y, in: range, scale: scale)

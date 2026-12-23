@@ -6,6 +6,9 @@ component App:
   state looping = false
   state quiet = true
   state frozen = true
+  state loud = 1
+  state speed = 1
+  state at = -1
   action toggle:
     shown = !shown
   action play:
@@ -20,6 +23,12 @@ component App:
     quiet = !quiet
   action thaw:
     frozen = !frozen
+  action tune:
+    loud = loud / 2
+    speed = speed + 1
+    at = at + 3
+  action untime:
+    at = -1
   view:
     column width=320 height=640:
       button press=toggle testId="toggle":
@@ -32,6 +41,10 @@ component App:
         text "Loop"
       button press=swap testId="swap":
         text "Swap"
+      button press=tune testId="tune":
+        text "Tune"
+      button press=untime testId="untime":
+        text "Untime"
       button press=thaw testId="thaw":
         text "Thaw"
       row height=48:
@@ -47,9 +60,13 @@ component App:
           video(src="assets/clip.mp4", muted=true, controls=true, width=64, height=48, testId="frozen")
         column aria-hidden=frozen:
           video(src="assets/clip.mp4", muted=true, controls=true, width=64, height=48, testId="hidden")
-      video(src="assets/clip.mp4", muted=true, controls=false, width=160, height=90, testId="plain")
+      video(
+        src="assets/clip.mp4", muted=true, controls=false, volume=0.5, playbackRate=2, currentTime=3,
+        width=160, height=90, testId="plain"
+      )
       video(
         src="assets/clip.mp4", paused=(!playing), muted=quiet, loop=looping, controls=shown,
+        volume=loud, playbackRate=speed, currentTime=at,
         object-fit="cover",
         width=160, height=90, testId="bound"
       )

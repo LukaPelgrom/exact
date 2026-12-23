@@ -98,19 +98,7 @@ impl<'a> Startup<'a> {
                 LIMIT,
                 move || notify.wake(),
                 move |launch, selection| {
-                    Collecting::from_styled_selection(
-                        selection,
-                        1,
-                        Box::new(font.measurer()),
-                        viewport(size),
-                        api::desktop_links(),
-                        Origin {
-                            app_id: launch.app_id,
-                            epoch: launch.epoch,
-                            draws: Draws::Live(Box::new(draw)),
-                        },
-                    )
-                    .map(Local)
+                    open_collecting(selection, &font, size, api::desktop_links(), launch).map(Local)
                 },
             );
             let why = match start {

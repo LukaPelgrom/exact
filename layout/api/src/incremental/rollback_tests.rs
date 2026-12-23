@@ -187,7 +187,7 @@ fn narrow_rollback_budgets_refusal_dependency_and_keyword_ancestors() {
         style.size[0] = LengthValue::Percent(0.5);
         style
             .flex_item_keywords
-            .set_basis(Some(IntrinsicSizeKeyword::MinContent));
+            .set_preferred(1, Some(IntrinsicSizeKeyword::MinContent));
         let leaf = tree.insert(Some(tips[0]), style);
         let mut job = LayoutReleases::default().into_job(
             1,

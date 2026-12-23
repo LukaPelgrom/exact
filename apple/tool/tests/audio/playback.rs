@@ -5,8 +5,12 @@ fn foreground_audio_loops_pauses_and_releases_on_retirement() {
     let (view, _) = include_str!("../../../video/Audio.swift")
         .split_once("extension SessionView {")
         .unwrap();
+    let files = include_str!("../../../image-pipeline/ExactAppFiles.swift");
     let probe = include_str!("../AudioPlayback.swift");
-    check_simulator_probe(&format!("{view}\n{probe}"), "audio playback passed");
+    check_simulator_probe(
+        &format!("{view}\n{files}\n{probe}"),
+        "audio playback passed",
+    );
 }
 
 #[test]
@@ -33,7 +37,7 @@ fn foreground_audio_symbols_are_absent_from_hello() {
         let product = build_app_core_from(options, app, &entry).unwrap();
         let symbols =
             fs::read_to_string(product.bundle.parent().unwrap().join("symbols.txt")).unwrap();
-        for token in ["SceneAudioView", "OBJC_CLASS_$_AVPlayer"] {
+        for token in ["SceneAudioView", "OBJC_CLASS_$_AVPlayer", "ExactAppFiles"] {
             assert_eq!(symbols.contains(token), selected, "{app}: {token}");
         }
         assert!(!symbols.contains("SceneVideoView"));

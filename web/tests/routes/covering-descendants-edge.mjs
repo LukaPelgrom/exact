@@ -51,7 +51,7 @@ component App:
 `;
 
 const declarativeSplitDiscreteSource = `routes nav
-  home "/" split Home width=280 minWidth=900
+  home "/" split Home width=280 minWidth=900 minPane=200 maxPane=480
     detail "/detail" Detail
       more "/detail/more" More
   notfound NotFound
@@ -89,23 +89,33 @@ component App
 
 component Home
   inject
+    detailHits: number
     homeHits: number
     bumpHome: action
   view
-    button press=bumpHome width=220 height=72 testId="home-btn"
-      text \`\${homeHits}\` testId="home-hits"
-    column width=180 height=120 background-color="#ff00ff" testId="home-beacon"
-      text "Home beacon"
+    column
+      button press=bumpHome width=220 height=72 testId="home-btn"
+        text \`\${homeHits}\` testId="home-hits"
+      column width=180 height=120 background-color="#ff00ff" testId="home-beacon"
+        text \`Details \${detailHits}\`
 
 component Detail
   inject
     detailHits: number
+    homeHits: number
     bumpDetail: action
   view
-    button press=bumpDetail width=220 height=72 testId="detail-btn"
-      text \`\${detailHits}\` testId="detail-hits"
-    column width=180 height=120 background-color="#ff00ff" testId="detail-beacon"
-      text "Detail beacon"
+    column inert=(detailHits == 3 && homeHits != 1) opacity=(homeHits == 2 ? 0.5 : 1)
+      button press=bumpDetail width=220 height=72 testId="detail-btn"
+        text \`\${detailHits}\` testId="detail-hits"
+      input blur=bumpDetail aria-label="Name" testId="field"
+      scroll height=64 overflow-x="auto" testId="strip"
+        row min-width=680
+          text "First" min-width=600
+          button press=bumpDetail width=80 height=48 testId="last"
+            text "Last"
+      column width=180 height=120 background-color="#ff00ff" testId="detail-beacon"
+        text "Detail beacon"
 
 component More
   view
@@ -119,6 +129,14 @@ component NotFound
 export const coveringDescendantEdgeFixtures = [
   { id: 'fixed-split-discrete', entries: ['/'], source: fixedSplitDiscreteSource },
   { id: 'decl-split-discrete', entries: ['/'], source: declarativeSplitDiscreteSource },
+  { id: 'decl-split-tabs', entries: ['/'], source: declarativeSplitDiscreteSource
+    .replace('  home "/"', '  tab home "/"').replace('  notfound', '  tab other "/other" More\n  notfound')
+    .replace('      outlet', `      row role="tablist"
+        button role="tab" aria-controls="panel-home" press=goBack
+          text "Home"
+        button role="tab" aria-controls="panel-other" press=goBack
+          text "Other"
+      outlet`) },
 ];
 
 export function coveringDescendantEdgeTests({
@@ -154,49 +172,72 @@ export function coveringDescendantEdgeTests({
     return pt;
   };
 
+  const size = (page, width) => page.call('Emulation.setDeviceMetricsOverride', {
+    width, height: 480, deviceScaleFactor: 1, mobile: false,
+  });
+
+  async function visit(page, action, path) {
+    await page.evaluate(`${node(action)}.click()`);
+    await fixtureReady(page, action, `location.pathname==="${path}"`);
+    await page.evaluate(settle);
+  }
+
+  async function checkBack(page, pane, hits = '1') {
+    const { inter, vis, inside } = await clickCenter(page, node(pane + '-btn'));
+    assert.deepEqual({ inter, vis, inside }, { inter: 'auto', vis: 'visible', inside: true },
+      `${pane} cancels interactivity on Back`);
+    await fixtureReady(page, pane + ' click', `${node(pane + '-hits')}.textContent==='${hits}'`);
+  }
+
+  // The pane's authored `inert` turns on with the same style, turns off, then
+  // turns on again with a new style.
+  async function checkResized(page, label) {
+    const strip = node('strip');
+    const state = () => page.evaluate(`(() => {
+      const strip = ${strip};
+      const pane = strip.closest('[data-route-top=true]:not([role=tabpanel])');
+      return { left: strip.scrollLeft, opacity: getComputedStyle(pane).opacity };
+    })()`);
+    await page.evaluate(`document.querySelector('[role=separator]').dispatchEvent(new KeyboardEvent('keydown', {key:'End'}))`);
+    await page.evaluate(`${node('field')}.focus()`);
+    await page.evaluate(`${strip}.scrollLeft = ${strip}.scrollWidth`);
+    const { left } = await state();
+    assert.ok(left > 0, `${label} resizing leaves the last button offscreen until scrolled`);
+    assert.ok((await clickCenter(page, node('last'))).inside);
+    assert.deepEqual(await state(), { left, opacity: '1' },
+      `${label} blur and disabling the pane keep the strip in place`);
+    assert.equal(await page.evaluate(`${node('detail-hits')}.textContent`), '3', `${label} both blur and click ran`);
+    for (const [opacity, change] of [['1', 'releasing the pane'], ['0.5', 'disabling it again with a new style']]) {
+      assert.ok((await clickCenter(page, node('home-btn'))).inside);
+      assert.deepEqual(await state(), { left, opacity }, `${label} ${change} keeps the strip in place`);
+    }
+  }
+
   for (const mode of modes) {
     test(`covering cancels split-pane descendant interactivity transitions on Back (${mode})`, async () => {
       await observe('fixed-split-discrete', mode, '/', {
-        prepare: page => page.call('Emulation.setDeviceMetricsOverride', {
-          width: 1024, height: 480, deviceScaleFactor: 1, mobile: false,
-        }),
+        prepare: page => size(page, 1024),
         mutate: splitDiscreteStyle,
         check: async page => {
           await page.evaluate(settle);
-          await page.evaluate(`${node('push-detail')}.click()`);
-          await fixtureReady(page, `${mode} fixed split /detail`, 'location.pathname==="/detail"');
-          await page.evaluate(settle);
+          await visit(page, 'push-detail', '/detail');
           assert.equal(
             await page.evaluate(`getComputedStyle(${node('visit-home')}).clipPath`),
             'inset(1px)',
             `${mode} wide fixed split preserves author clip-path on visible list pane`,
           );
-          await page.evaluate(`${node('push-more')}.click()`);
-          await fixtureReady(page, `${mode} fixed split /detail/more`, 'location.pathname==="/detail/more"');
-          await page.evaluate(settle);
+          await visit(page, 'push-more', '/detail/more');
           assert.equal(
             await page.evaluate(`getComputedStyle(${node('visit-detail')}).clipPath`),
             'polygon(0px 0px)',
             `${mode} fixed split clips covered non-list pane`,
           );
-          await page.evaluate(`${node('go-back')}.click()`);
-          await fixtureReady(page, `${mode} fixed split back /detail`, 'location.pathname==="/detail"');
-          await page.evaluate(settle);
-          const pt = await clickCenter(page, node('detail-btn'));
-          assert.deepEqual(
-            { inter: pt.inter, vis: pt.vis, inside: pt.inside },
-            { inter: 'auto', vis: 'visible', inside: true },
-            `${mode} fixed split detail pane cancels interactivity on Back (${JSON.stringify(pt)})`,
-          );
-          await fixtureReady(page, `${mode} fixed split detail click`, `${node('detail-hits')}.textContent==='1'`);
+          await visit(page, 'go-back', '/detail');
+          await checkBack(page, 'detail');
 
           // Narrow viewport covers fixed-split list and detail panes completely (0 leaked magenta pixels).
-          await page.call('Emulation.setDeviceMetricsOverride', {
-            width: 640, height: 480, deviceScaleFactor: 1, mobile: false,
-          });
-          await page.evaluate(`${node('push-more')}.click()`);
-          await fixtureReady(page, `${mode} narrow fixed split /detail/more`, 'location.pathname==="/detail/more"');
-          await page.evaluate(settle);
+          await size(page, 640);
+          await visit(page, 'push-more', '/detail/more');
           const narrowFixedShot = await page.call('Page.captureScreenshot', { format: 'png' });
           assert.equal(
             countMagentaPixels(narrowFixedShot.data),
@@ -207,40 +248,25 @@ export function coveringDescendantEdgeTests({
       });
 
       await observe('decl-split-discrete', mode, '/', {
-        prepare: page => page.call('Emulation.setDeviceMetricsOverride', {
-          width: 640, height: 480, deviceScaleFactor: 1, mobile: false,
-        }),
+        prepare: page => size(page, 640),
         mutate: splitDiscreteStyle,
         check: async page => {
           await page.evaluate(settle);
           const declBeforeShot = await page.call('Page.captureScreenshot', { format: 'png' });
           assert.ok(countMagentaPixels(declBeforeShot.data) > 1000, `${mode} decl split active home beacon paints`);
-          await page.evaluate(`${node('push-detail')}.click()`);
-          await fixtureReady(page, `${mode} decl split /detail`, 'location.pathname==="/detail"');
-          await page.evaluate(`${node('push-more')}.click()`);
-          await fixtureReady(page, `${mode} decl split /detail/more`, 'location.pathname==="/detail/more"');
-          await page.evaluate(settle);
+          await visit(page, 'push-detail', '/detail');
+          await visit(page, 'push-more', '/detail/more');
           const declCoveredShot = await page.call('Page.captureScreenshot', { format: 'png' });
           assert.equal(
             countMagentaPixels(declCoveredShot.data),
             0,
             `${mode} narrow decl split suppresses explicitly visible descendants inside covered list and detail panes`,
           );
-          await page.evaluate(`${node('go-back')}.click()`);
-          await fixtureReady(page, `${mode} decl split back /detail`, 'location.pathname==="/detail"');
-          await page.evaluate(settle);
-          const detailPt = await clickCenter(page, node('detail-btn'));
-          assert.deepEqual(
-            { inter: detailPt.inter, vis: detailPt.vis, inside: detailPt.inside },
-            { inter: 'auto', vis: 'visible', inside: true },
-            `${mode} decl split detail pane cancels interactivity on Back (${JSON.stringify(detailPt)})`,
-          );
-          await fixtureReady(page, `${mode} decl split detail click`, `${node('detail-hits')}.textContent==='1'`);
+          await visit(page, 'go-back', '/detail');
+          await checkBack(page, 'detail');
 
           // Wide viewport shows decl split list pane and preserves its author clip-path.
-          await page.call('Emulation.setDeviceMetricsOverride', {
-            width: 1024, height: 480, deviceScaleFactor: 1, mobile: false,
-          });
+          await size(page, 1024);
           await page.evaluate(settle);
           const wideListState = await page.evaluate(`(() => {
             const list = document.querySelector('[data-route-list][data-route-top=false]');
@@ -251,19 +277,21 @@ export function coveringDescendantEdgeTests({
             { clip: 'inset(1px)', vis: 'visible' },
             `${mode} wide decl split preserves author clip-path and visibility on shown list pane`,
           );
-          await page.call('Emulation.setDeviceMetricsOverride', {
-            width: 640, height: 480, deviceScaleFactor: 1, mobile: false,
-          });
-          await page.evaluate(`${node('go-back')}.click()`);
-          await fixtureReady(page, `${mode} decl split back /`, 'location.pathname==="/"');
+          await checkResized(page, `${mode} decl split`);
+
+          await size(page, 640);
+          await visit(page, 'go-back', '/');
+          await checkBack(page, 'home', '3');
+        },
+      });
+
+      await observe('decl-split-tabs', mode, '/', {
+        prepare: page => size(page, 1024),
+        check: async page => {
           await page.evaluate(settle);
-          const homePt = await clickCenter(page, node('home-btn'));
-          assert.deepEqual(
-            { inter: homePt.inter, vis: homePt.vis, inside: homePt.inside },
-            { inter: 'auto', vis: 'visible', inside: true },
-            `${mode} decl split home pane cancels interactivity on Back (${JSON.stringify(homePt)})`,
-          );
-          await fixtureReady(page, `${mode} decl split home click`, `${node('home-hits')}.textContent==='1'`);
+          await visit(page, 'push-detail', '/detail');
+          await checkBack(page, 'detail');
+          await checkResized(page, `${mode} tabbed decl split`);
         },
       });
     }, 180_000);

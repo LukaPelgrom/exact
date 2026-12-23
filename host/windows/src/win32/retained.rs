@@ -4,11 +4,15 @@ pub(super) fn pitch(width: u32, height: u32, pixels: usize) -> Result<u32, Strin
     if pixels == 0 || count != Some(pixels) {
         return Err("frame dimensions do not match the pixel buffer".into());
     }
+    if height > i32::MAX as u32 {
+        return Err("frame height exceeds the upload limit".into());
+    }
     width
         .checked_mul(4)
         .ok_or_else(|| "frame row exceeds the upload limit".into())
 }
 
+#[cfg(any(test, feature = "warp"))]
 pub(super) fn submit<S, E>(
     slot: &mut Option<S>,
     mut open: impl FnMut() -> Result<S, E>,
@@ -35,6 +39,7 @@ pub(super) fn submit<S, E>(
 
 /// Retain at most two extra half-size margins and eight MiB of spare
 /// pixels across the two BGRA buffers.
+#[cfg(any(test, feature = "warp"))]
 pub(super) fn fits(capacity: (u32, u32), size: (u32, u32)) -> bool {
     let within = |have: u32, want: u32| want <= have && have - want <= want;
     let area = |(w, h): (u32, u32)| u64::from(w) * u64::from(h);
@@ -45,6 +50,7 @@ pub(super) fn fits(capacity: (u32, u32), size: (u32, u32)) -> bool {
 
 /// Origin and extent of the image to upload. If cropped, its first pixel
 /// also supplies the solid backdrop below it.
+#[cfg(any(test, feature = "warp"))]
 pub(super) fn content(width: u32, height: u32, pixels: &[u32]) -> (u32, u32, u32, u32) {
     let whole = (0, 0, width, height);
     let w = width as usize;
@@ -94,8 +100,9 @@ pub(super) fn content(width: u32, height: u32, pixels: &[u32]) -> (u32, u32, u32
     (left as u32, y as u32, size.0 as u32, size.1 as u32)
 }
 
+#[cfg(any(test, feature = "warp"))]
 pub(super) fn input_driven<C: crate::Sources>(
-    host: &mut display::Host<C>,
+    host: &mut crate::Host<C>,
     animation: Option<&super::Animation<C>>,
 ) -> bool {
     animation.is_none() && host.deadline().is_none()

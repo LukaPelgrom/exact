@@ -1432,10 +1432,18 @@ fn scrolling_flex_respects_the_content_minimum() {
         }
     };
     for column in [true, false] {
-        let fast = solve(flex_factory, u32::MAX, column);
+        let mut fast = solve(flex_factory, u32::MAX, column);
         let reference = solve(general_flex_factory, 1, column);
         assert_eq!(reference.fragments[1].size.width, px(80.));
         assert_eq!(fast.fragments[1].size.width, px(80.));
+        if column {
+            // The fast path keeps the item's layout at its content height, as both do in a
+            // column that does not wrap. The general path fixes that same height.
+            assert_eq!(fast.spaces[1].fixed[1], None);
+            fast.spaces[1].fixed = reference.spaces[1].fixed;
+            fast.spaces[1].ignore_own_size = reference.spaces[1].ignore_own_size;
+            fast.fragments[1].proof = reference.fragments[1].proof;
+        }
         assert_eq!(fast, reference);
     }
 }

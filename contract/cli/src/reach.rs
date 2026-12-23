@@ -42,7 +42,10 @@ pub(crate) fn from_manifest(
     if !manifest.declared {
         return Ok(());
     }
-    if let Some(name) = manifest.data_actor() {
+    if sources.watch_entry && app_root.join("app.ts").is_file() {
+        crate::watch::check_app_sources(file, plan, sources)?;
+    }
+    if let Some(name) = manifest.data_actor().filter(|_| !sources.watch_entry) {
         let error = |message: String| {
             let mut errors = refused("app-manifest", format!("/dataActor: {message}"));
             errors[0].file = Some(app_root.join("app.json").into());

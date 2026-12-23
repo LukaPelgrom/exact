@@ -2,7 +2,7 @@ use super::{c_void, Viewport};
 
 #[derive(Clone)]
 pub struct AppHandle {
-    pub(super) app: alloc::sync::Arc<exact_core_engine::ExactApp>,
+    pub(super) product: alloc::sync::Arc<crate::core_product::WindowProduct>,
     #[cfg(exact_host_appkit)]
     pub(super) window_name: Option<String>,
 }
@@ -23,9 +23,9 @@ pub(super) fn window(
     platform: impl crate::core_product::Measurer,
     wake: impl Fn() + Send + Sync + 'static,
 ) -> Result<crate::CoreEngine, String> {
-    let mut engine = crate::core_product::product(handle.app.plan_input(), id, platform, viewport)?;
+    let mut engine = handle.product.window(id, platform, viewport)?;
     engine.set_rooted(rooted);
-    engine.attach_app(handle.app.clone(), primary, wake);
+    engine.attach_app(handle.product.app.clone(), primary, wake);
     Ok(engine)
 }
 

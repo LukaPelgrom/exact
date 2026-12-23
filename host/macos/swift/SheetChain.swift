@@ -23,11 +23,14 @@ private final class SheetSource {
         pane_safe: report.pointee.safe_area, presenter_safe: window.edges(parentSafe),
         session_safe: window.edges(sessionSafe),
         content: window.edges(window.content), screen: window.edges(window.screen),
-        has_screen: window.screen == nil ? 0 : 1)
+        has_screen: window.screen == nil ? 0 : 1,
+        auxiliary: (window.rect(frames.left), window.rect(frames.right)),
+        reads_auxiliary: readsAuxiliary)
       if embedded {
         var document = ExactWindowFrames(
           session: geometry.session, content: window.rect(frames.content),
-          display: geometry.display, content_safe: window.edges(frames.safe), page_zoom: 1)
+          display: geometry.display, content_safe: window.edges(frames.safe), page_zoom: 1,
+          auxiliary: geometry.auxiliary, reads_auxiliary: readsAuxiliary)
         return reportColumn(handle, id, report, &geometry, &document)
       }
       return reportSheet(handle, id, report, &geometry)

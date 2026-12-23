@@ -7,7 +7,9 @@ use socket_scene::{animation_scene, entity, Args};
 
 fn red_centre(image: &[u8]) -> [f32; 2] {
     let red: Vec<_> = image
-        .chunks_exact(4)
+        .as_chunks::<4>()
+        .0
+        .iter()
         .enumerate()
         .filter(|(_, p)| p[0] > 100 && p[1] < 10)
         .map(|(i, _)| [(i % 96) as f32 + 0.5, (i / 96) as f32 + 0.5])
@@ -109,7 +111,9 @@ fn a_mirrored_host_keeps_pixels_report_and_light_at_its_wrist() {
             expected[0] = 96.0 - expected[0];
             if light {
                 let green = images[i + 1]
-                    .chunks_exact(4)
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
                     .enumerate()
                     .filter(|(n, p)| {
                         ((*n % 96) as f32 + 0.5 - expected[0]).abs() < 7.0

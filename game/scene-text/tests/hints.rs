@@ -88,3 +88,61 @@ fn seeded_dropped_and_duplicated_hints_are_refused() {
         assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| hints(&desc))).is_err());
     }
 }
+
+/// A component whose fields carry hints, or none.
+mod gauged {
+    use exact_game_core::*;
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Data)]
+    pub struct Gauge {
+        #[hint(0..=10)]
+        pub level: i8,
+        pub plain: i8,
+        #[hint(0.0..=1.0, step = 0.1)]
+        pub share: f32,
+        pub ratio: f32,
+        pub rgb: [f32; 3],
+    }
+    components! { saved: [Gauge] }
+}
+
+/// Prefab parameters whose fields carry other hints, or none.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Data)]
+struct Levels {
+    #[hint(0..=5)]
+    hinted: i8,
+    plain: i8,
+    #[hint(0.0..=8.0, step = 0.5)]
+    share: f32,
+    #[hint(colour)]
+    tint: [f32; 3],
+}
+authored! { WithLevels { params: [Levels::default], tables: [], looks: [] } }
+struct Gauges;
+impl Game for Gauges {
+    type Args = ();
+    fn registration() -> Registration {
+        Registration::new().list(gauged::list())
+    }
+    fn setup(_: &mut World, _: &()) {}
+    fn tick(_: &mut World, _: &Input, _: &()) {}
+}
+
+/// LLP 1183.012 V3: a hint is not a constraint, so a parameter fills a place
+/// of its own type whichever of them carries a hint.
+#[test]
+fn a_hint_on_either_side_leaves_a_parameter_filling_its_type() {
+    let d = describe::<Gauges, WithLevels>().unwrap();
+    let desc = Desc::read(&d.export()).unwrap();
+    let prefab = |fields: &str| {
+        let text = format!("prefab p(Levels)\n  entity\n    Gauge {{ {fields} }}\n");
+        check(&desc, &[("p.scene".into(), text)])
+    };
+    let fits = prefab("level: $hinted, plain: $hinted, share: $share, ratio: $share, rgb: $tint");
+    assert!(fits.diagnostics.is_empty(), "{:?}", fits.diagnostics);
+    let fits = prefab("level: $plain, plain: $plain, share: 0.5, ratio: 0.5, rgb: [0.0, 0.0, 0.0]");
+    assert!(fits.diagnostics.is_empty(), "{:?}", fits.diagnostics);
+    // A hint does not let a parameter fill another type.
+    let refused = prefab("level: $plain, plain: $plain, share: $hinted, ratio: 0.5, rgb: $tint");
+    let ids: Vec<_> = refused.diagnostics.iter().map(|d| d.fault.id).collect();
+    assert_eq!(ids, ["K-param"], "{:?}", refused.diagnostics);
+}

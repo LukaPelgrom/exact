@@ -19,25 +19,25 @@ icons
 ```
 
 ```contract
-component App
-  action dark
+component App:
+  action dark:
     setScheme("dark")
-  action system
+  action system:
     setScheme("system")
-  view
-    column padding=16 gap=12
-      column background-color="surface.card" padding=12 gap=4 border-radius=12 testId="card"
+  view:
+    column padding=16 gap=12:
+      column background-color="surface.card" padding=12 gap=4 border-radius=12 testId="card":
         text "Tonight" font="-exact-headline"
         text "3 patterns" color="text.muted"
-      row background-color="brand.fill" color="ink.on-brand" padding=12 gap=8 border-radius=12
+      row background-color="brand.fill" color="ink.on-brand" padding=12 gap=8 border-radius=12:
         image "symbol:icon.play" aria-label="Play"
         text "Now playing"
-      row gap=8
-        button press=dark testId="dark"
+      row gap=8:
+        button press=dark testId="dark":
           text "Dark"
-        button press=system testId="system"
+        button press=system testId="system":
           text "System"
-      column color-scheme="dark" background-color="surface.card" padding=12 testId="always-dark"
+      column color-scheme="dark" background-color="surface.card" padding=12 testId="always-dark":
         text "Always dark"
 ```
 

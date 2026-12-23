@@ -64,6 +64,18 @@ pub(crate) fn collect_record<const N: usize>(
     mut build: impl FnMut(exact_plan::FieldsId) -> Option<Value>,
 ) -> Option<Value> {
     let count = fields.len as usize;
+    // Without a scratch array, small records move straight into shared storage.
+    if N == 0 && count <= 4 {
+        let mut indices = fields.iter();
+        let mut next = || build(indices.next()?);
+        return Some(Value::Record(match count {
+            0 => Items::default(),
+            1 => [next()?].into(),
+            2 => [next()?, next()?].into(),
+            3 => [next()?, next()?, next()?].into(),
+            _ => [next()?, next()?, next()?, next()?].into(),
+        }));
+    }
     if count <= N {
         let mut stack = [const { Value::Unit }; N];
         for (slot, index) in stack.iter_mut().zip(fields.iter()) {
@@ -78,7 +90,9 @@ pub(crate) fn collect_record<const N: usize>(
     Some(Value::record(out))
 }
 
-pub(super) fn project_record<const N: usize>(
+/// Read and validate a record in declaration order. `N` bounds stack scratch.
+/// With zero scratch, up to four fields move directly into shared storage.
+pub fn project_record<const N: usize>(
     plan: &Plan,
     ty: TypesId,
     mut read: impl FnMut(&str, TypesId) -> Option<Value>,

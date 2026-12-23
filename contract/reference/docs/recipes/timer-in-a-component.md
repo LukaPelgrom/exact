@@ -1,4 +1,10 @@
+<!-- Published on exact.expo.dev. Keep contributor notes, LLPs, and checklists in README.md or issues/. -->
+
 # Recipe: a component that needs a timer
+
+Run a timer inside a child component, and stop it when the component's own condition turns false.
+
+**Targets** Web, iOS, Android, macOS, Linux
 
 Each use of a child component can run its own [timer](timers.md). Inside
 an `if` or view `match` arm, the timer runs only while the arm shows and
@@ -10,37 +16,42 @@ initializers cannot use a value bound by the arm or state that belongs
 to the arm (`syntax-child-request-state`). Pass those values and actions
 from outside the arm.
 
-Here, holding the button charges the capsule. Releasing it stops the timer.
+Here, the button starts the charge, and a second press pauses it. Android does not draw
+the `progress` bar yet.
 
 ```contract
-component App
-  view
-    column padding=16 gap=12
+component App:
+  view:
+    column padding=16 gap=12:
       Capsule()
 
-component Capsule
+component Capsule:
   state charge = 0
-  state holding = false
-  task charging when holding
+  state charging = false
+  task fill when charging:
     every(16, step)
-  action step
+  action step:
     charge = min(100, charge + 2)
-  action hold(on: bool)
-    holding = on
-  view
-    column gap=8
-      button pointerdown=hold(true) pointerup=hold(false) testId="capsule"
-        text (charge < 100 ? `Hold to charge (${charge}%)` : "Charged") testId="status"
-      progress value=charge max=100
+  action toggle:
+    charging = !charging
+  view:
+    column gap=8:
+      button press=toggle testId="capsule":
+        text (charging ? "Pause" : "Charge")
+      text (charge < 100 ? `${charge}%` : "Charged") testId="status"
+      progress value=charge max=100 aria-label="Charge"
 ```
 
 ```contract-test
-test "a hold charges the capsule, and letting go stops it"
-  tap "capsule" drag 0 0 hold 400
-  expect text "status" == "Hold to charge (50%)"
+test "the capsule charges until it is paused":
+  tap "capsule"
+  clock +400
+  expect text "status" == "50%"
+  tap "capsule"
   clock +500
-  expect text "status" == "Hold to charge (50%)"
-  tap "capsule" drag 0 0 hold 1000
+  expect text "status" == "50%"
+  tap "capsule"
+  clock +1000
   expect text "status" == "Charged"
 ```
 
@@ -51,27 +62,29 @@ This example shows how to gate a root timer and pass state and actions
 as props.
 
 ```contract
-component App
+component App:
   state charge = 0
-  state holding = false
+  state charging = false
   state open = true
-  task charging when open && holding
+  task fill when open && charging:
     every(16, step)
-  action step
+  action step:
     charge = min(100, charge + 2)
-  action hold(on: bool)
-    holding = on
-  view
-    column padding=16 gap=12
+  action toggle:
+    charging = !charging
+  view:
+    column padding=16 gap=12:
       if open:
-        Gauge(charge=charge, down=hold(true), up=hold(false))
+        Gauge(charge=charge, charging=charging, toggle=toggle)
 
-component Gauge
-  props
+component Gauge:
+  props:
     charge: number
-    down: action
-    up: action
-  view
-    button pointerdown=down pointerup=up testId="gauge"
-      text (charge < 100 ? "Hold to charge" : "Charged")
+    charging: bool
+    toggle: action
+  view:
+    column gap=8:
+      button press=toggle testId="gauge":
+        text (charging ? "Pause" : "Charge")
+      progress value=charge max=100 aria-label="Charge"
 ```

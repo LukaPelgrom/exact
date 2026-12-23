@@ -16,3 +16,16 @@ fn selection_commands_on_appkit() {
         );
     }
 }
+
+#[test]
+#[ignore = "compares a native clip and authored padding on both delivery paths"]
+fn editor_insets_on_appkit() {
+    for worker in [true, false] {
+        super::exercise_list_fixture(
+            worker,
+            "EditorInset",
+            include_str!("editor-inset.contract"),
+            include_str!("EditorInsetWindow.swift"),
+        );
+    }
+}

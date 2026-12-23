@@ -6,6 +6,12 @@ component App:
   state rows = range(80)
   state tall = false
   state covered = false
+  state shifted = false
+  state edge = false
+  action toggleEdge:
+    edge = !edge
+  action shift:
+    shifted = !shifted
   action cover:
     covered = !covered
   action open:
@@ -28,12 +34,16 @@ component App:
                 row height=40:
                   text `Message ${i}`
         if e.name == "form":
-          column navigationKey=`${e.id}` position="absolute" left=0 top=0 width="100%" testId="form":
+          column navigationKey=`${e.id}` position="absolute" left=0 top=0 margin-top=(shifted ? 22 : 0) width="100%" -exact-safe-area-ignore=(edge ? "container bottom" : "none") testId="form":
             column height=(tall ? 288 : 240):
               button press=resize testId="grow":
                 text "Change height"
               button press=cover testId="cover":
                 text "Toggle cover"
+              button press=shift testId="shift":
+                text "Move form"
+              button press=toggleEdge testId="edge":
+                text "Toggle bottom edge"
               button press=options testId="choose":
                 text "Options"
               button press=close position="absolute" bottom=0 testId="finish":

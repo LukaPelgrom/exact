@@ -314,9 +314,9 @@ mod tests {
         let mut next = Vec::new();
         inbox.take_batch(&mut next);
         assert_eq!(next.len(), MAX_POSTS);
-        for i in 0..(MAX_POSTS - 40) {
-            assert_eq!(next[i].0, 1000 + (40 + i) as u64);
-            assert_eq!(&*next[i].1, format!("cmd-{}", 40 + i));
+        for (i, post) in next[..MAX_POSTS - 40].iter().enumerate() {
+            assert_eq!(post.0, 1000 + (40 + i) as u64);
+            assert_eq!(&*post.1, format!("cmd-{}", 40 + i));
         }
         for i in 0..40 {
             assert_eq!(next[MAX_POSTS - 40 + i].0, 2000 + i as u64);

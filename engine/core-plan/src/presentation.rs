@@ -4,8 +4,9 @@ pub use crate::paint::rotates;
 pub use crate::translate::UIKIT_GROUPED_ROW_INSET;
 
 pub mod literals;
+pub use crate::code::VIEWPORT_GUARD;
 use crate::sites::{enclosing, literal_prop, node_bindings, BindingKey};
-use crate::{AdmissionHost, Declaration, StyleLink};
+use crate::{code::scalar_choice, AdmissionHost, Declaration, StyleLink, BOUND_STYLE, GUARD_CALLS};
 use exact_motion::{Easing, Property, TimingFunction, Transition, TransitionProperty, Transitions};
 use exact_plan::{
     BindingKind, BindingsId, BindingsRow, EventKind, NodesId, NodesRow, Opcode, Plan, StrId, Value,
@@ -49,31 +50,44 @@ pub fn hears_pan(plan: &Plan) -> bool {
     plan.handlers.iter().any(|h| h.event == EventKind::Pan)
 }
 
+pub(crate) fn owns_drag(plan: &Plan, node: &NodesRow) -> bool {
+    may_have_gesture(plan, node)
+        || node_bindings(plan, node).any(|b| {
+            b.is_prop(PropId::ReorderFor)
+                || b.is_prop(PropId::HeightDragFor)
+                || b.is_prop(PropId::TransformDragFor)
+        })
+}
+
+pub const ROTATION_GUARDS: u32 = BOUND_STYLE | GUARD_CALLS | VIEWPORT_GUARD;
+
 pub(crate) struct RotationChecks {
     pub binding: fn(&Plan, &BindingsRow, AdmissionHost) -> bool,
-    pub node: fn(&Plan, &NodesRow, AdmissionHost, StyleLink) -> bool,
+    pub node: fn(&Plan, &NodesRow, AdmissionHost, StyleLink, bool) -> bool,
     pub photo: Option<fn(&Plan, NodesId) -> Option<(NodesId, BindingsId)>>,
 }
 
 impl crate::paint::PaintUnit {
     /// `CHOICES` links guard checks for computed rotations. `PHOTO` links the
     /// ancestor check for a plan with a `transformDragFor` handle.
-    pub const fn with_rotation<const CHOICES: bool, const PHOTO: bool>(mut self) -> Self {
+    pub const fn with_rotation<const CHOICES: bool, const PHOTO: bool>(self) -> Self {
+        if CHOICES {
+            self.rotation_checks::<BOUND_STYLE, PHOTO>()
+        } else {
+            self.rotation_checks::<0, PHOTO>()
+        }
+    }
+
+    pub const fn rotation_checks<const SELECT: u32, const PHOTO: bool>(mut self) -> Self {
         self.rotation = Some(
             &const {
                 RotationChecks {
                     binding: |p, b, host| {
-                        rotation_choices::<CHOICES>(p, b, host == AdmissionHost::AppKit).is_some()
+                        rotation_choices::<SELECT>(p, b, host == AdmissionHost::AppKit).is_some()
                     },
-                    node: |p, node, host, parse| match host {
-                        AdmissionHost::AppKit => paired_rotations::<false>(p, node, |_| true),
-                        AdmissionHost::AndroidCanvas => paired_rotations::<CHOICES>(p, node, |b| {
-                            rotation_choices::<CHOICES>(p, b, true).is_some()
-                        }),
-                        _ => rotation_on_node_with::<CHOICES>(p, node, parse),
-                    },
+                    node: rotation_on_node_with::<SELECT>,
                     photo: if PHOTO {
-                        Some(photo_rotation::<CHOICES>)
+                        Some(photo_rotation::<SELECT>)
                     } else {
                         None
                     },
@@ -89,70 +103,104 @@ impl crate::paint::PaintUnit {
     }
 }
 
-/// Literals pair in declaration order. A computed rotation needs the
-/// mount's sole choice index and a valid guard in that mount's scope.
-fn paired_rotations<const CHOICES: bool>(
-    p: &Plan,
-    node: &NodesRow,
-    accepts: impl Fn(&BindingsRow) -> bool,
-) -> bool {
-    let fields = |style| node_bindings(p, node).filter(move |b| b.is_style(style));
-    let mut axes = fields(StyleId::RotateAxis);
-    let mut computed = false;
-    fields(StyleId::Rotate).enumerate().all(|(index, angle)| {
-        computed |= CHOICES && crate::literal_value(p, &angle).is_none();
-        axes.next()
-            .is_some_and(|axis| p.code_at(axis.expr) == p.code_at(angle.expr))
-            && (!computed || (index == 0 && crate::code::scalar_choice(p, node.arm, &angle)))
-            && accepts(&angle)
-    }) && axes.next().is_none()
+/// AppKit can take a settled Boolean directly. Other presenters also check
+/// its inputs at the mount. Select only the readers each presenter needs.
+pub fn rotation_guards(p: &Plan, host: AdmissionHost) -> u32 {
+    let mut guards = BOUND_STYLE;
+    for node in p.nodes.iter() {
+        for b in node_bindings(p, &node).filter(|b| b.is_style(StyleId::Rotate)) {
+            if host == AdmissionHost::AppKit && !crate::computed::needs_guard_calls(p, &b) {
+                continue;
+            }
+            // Omit each reader in turn so a derive can require either or both.
+            if !scalar_choice::<VIEWPORT_GUARD>(p, node.arm, &b, false) {
+                guards |= GUARD_CALLS;
+            }
+            if !p.resources.is_empty() && !scalar_choice::<GUARD_CALLS>(p, node.arm, &b, true) {
+                guards |= VIEWPORT_GUARD;
+            }
+        }
+    }
+    guards
 }
 
 /// UIKit gestures and rotation transitions need a planar pose.
 pub fn rotation_on_node<const CHOICES: bool>(p: &Plan, node: &NodesRow) -> bool {
-    rotation_on_node_with::<CHOICES>(p, node, css_declaration)
+    let check = if CHOICES {
+        rotation_on_node_with::<ROTATION_GUARDS>
+    } else {
+        rotation_on_node_with::<0>
+    };
+    check(p, node, AdmissionHost::UIKit, css_declaration, CHOICES)
 }
 
-fn rotation_on_node_with<const CHOICES: bool>(p: &Plan, node: &NodesRow, parse: StyleLink) -> bool {
-    let Some(gesture) = gesture_owner::<false>(p, node) else {
-        return false;
-    };
-    let planar = gesture != DatasetKey::Absent
-        || node_bindings(p, node).any(|b| {
-            if !b.is_style(StyleId::Transition) {
+/// Literals pair in declaration order. A computed rotation needs the
+/// mount's sole choice index and a valid guard in that mount's scope.
+fn rotation_on_node_with<const SELECT: u32>(
+    p: &Plan,
+    node: &NodesRow,
+    host: AdmissionHost,
+    parse: StyleLink,
+    calls: bool,
+) -> bool {
+    let planar = match host {
+        // AppKit checks every angle at the binding, Android only on a painted leaf.
+        AdmissionHost::AppKit => false,
+        AdmissionHost::AndroidCanvas => true,
+        _ => {
+            let Some(gesture) = gesture_owner::<false>(p, node) else {
                 return false;
-            }
-            let mut policy = Presentation::default();
-            policy.css(p, &b, parse, true).is_some() && policy.transitions & 128 != 0
-        });
-    paired_rotations::<CHOICES>(p, node, |angle| {
-        !planar || rotation_choices::<CHOICES>(p, angle, true).is_some()
-    })
+            };
+            gesture != DatasetKey::Absent
+                || node_bindings(p, node).any(|b| {
+                    if !b.is_style(StyleId::Transition) {
+                        return false;
+                    }
+                    let mut policy = Presentation::default();
+                    policy.css(p, &b, parse, true).is_some() && policy.transitions & 128 != 0
+                })
+        }
+    };
+    let fields = |style| node_bindings(p, node).filter(move |b| b.is_style(style));
+    let mut axes = fields(StyleId::RotateAxis);
+    let mut computed = false;
+    fields(StyleId::Rotate).enumerate().all(|(index, angle)| {
+        computed |= SELECT & BOUND_STYLE != 0
+            && crate::literal_value(p, &angle).is_none()
+            && (host != AdmissionHost::AppKit
+                || SELECT & GUARD_CALLS != 0 && crate::computed::needs_guard_calls(p, &angle));
+        axes.next()
+            .is_some_and(|axis| p.code_at(axis.expr) == p.code_at(angle.expr))
+            && (!computed || (index == 0 && scalar_choice::<SELECT>(p, node.arm, &angle, calls)))
+            && (!planar || rotation_choices::<SELECT>(p, &angle, true).is_some())
+    }) && axes.next().is_none()
+}
+
+fn slop_edge(id: StyleId) -> Option<usize> {
+    match id {
+        StyleId::HitSlopTop => Some(0),
+        StyleId::HitSlopRight => Some(1),
+        StyleId::HitSlopBottom => Some(2),
+        StyleId::HitSlopLeft => Some(3),
+        _ => None,
+    }
 }
 
 /// These declarations need a plan-wide presentation policy. Each mounted
 /// row supplies its rotation directly from paint.
 pub fn resolves_policy(b: &BindingsRow) -> bool {
-    match b.kind {
-        BindingKind::Prop => matches!(
-            PropId::from_wire(b.id),
-            Some(PropId::HeightDragFor | PropId::TransformDragFor)
-        ),
-        BindingKind::Style => matches!(
-            StyleId::from_bit(b.id.into()),
-            Some(
-                StyleId::CornerShape
-                    | StyleId::TouchAction
-                    | StyleId::HitSlopTop
-                    | StyleId::HitSlopRight
-                    | StyleId::HitSlopBottom
-                    | StyleId::HitSlopLeft
-                    | StyleId::Transition
-                    | StyleId::LayoutTransition
-                    | StyleId::TransformOrigin
-            )
-        ),
-    }
+    let Some(id) = b.style_id() else {
+        return b.is_prop(PropId::HeightDragFor) || b.is_prop(PropId::TransformDragFor);
+    };
+    slop_edge(id).is_some()
+        || matches!(
+            id,
+            StyleId::CornerShape
+                | StyleId::TouchAction
+                | StyleId::Transition
+                | StyleId::LayoutTransition
+                | StyleId::TransformOrigin
+        )
 }
 
 // Dynamic paint resolves token names before parsing. In a decoded plan, a
@@ -309,15 +357,7 @@ impl Presentation {
 
     fn style(&mut self, plan: &Plan, b: &BindingsRow, parse: Option<StyleLink>) -> Option<()> {
         let id = StyleId::from_bit(b.id.into())?;
-        if let Some(edge) = [
-            StyleId::HitSlopTop,
-            StyleId::HitSlopRight,
-            StyleId::HitSlopBottom,
-            StyleId::HitSlopLeft,
-        ]
-        .iter()
-        .position(|side| *side == id)
-        {
+        if let Some(edge) = slop_edge(id) {
             let value = crate::literal_value(plan, b)?;
             let length = match value {
                 Value::Number(n) => n as f32,
@@ -332,13 +372,12 @@ impl Presentation {
         if id == StyleId::Transition {
             return self.css(plan, b, parse?, true);
         }
-        let literal =
-            crate::direct(&plan.code_at(b.expr), Opcode::Str).map(|id| plan.str(StrId(id)));
+        let literal = b.direct_text(plan);
         if id == StyleId::LayoutTransition {
             if let Some(text) = literal {
                 return self.layout_transition(text);
             }
-            let mut first: Option<Presentation> = None;
+            let mut first: Option<(u32, TransitionTiming)> = None;
             crate::code::closed_values(plan, b, |value| {
                 let text = transition_text(&value)?;
                 if text == "none" {
@@ -346,19 +385,19 @@ impl Presentation {
                 }
                 let mut arm = Presentation::default();
                 arm.layout_transition(text)?;
-                if let Some(base) = first {
-                    arm.layout.duration = base.layout.duration;
-                    if arm.transitions != base.transitions || arm.layout != base.layout {
+                if let Some((bits, layout)) = first {
+                    arm.layout.duration = layout.duration;
+                    if arm.transitions != bits || arm.layout != layout {
                         return None;
                     }
                 } else {
-                    first = Some(arm);
+                    first = Some((arm.transitions, arm.layout));
                 }
                 Some(())
             })?;
-            let base = first.unwrap_or_default();
-            self.layout = base.layout;
-            self.transitions = (self.transitions & !16) | base.transitions;
+            let (bits, layout) = first.unwrap_or_default();
+            self.layout = layout;
+            self.transitions = (self.transitions & !16) | bits;
             return Some(());
         }
         let text = literal?;
@@ -386,11 +425,7 @@ impl Presentation {
 }
 
 /// Check all choices and report whether any can move the box.
-fn rotation_choices<const CHOICES: bool>(
-    plan: &Plan,
-    b: &BindingsRow,
-    planar: bool,
-) -> Option<bool> {
+fn rotation_choices<const SELECT: u32>(plan: &Plan, b: &BindingsRow, planar: bool) -> Option<bool> {
     let ty = crate::direct(&plan.code_at(b.expr), Opcode::LoadDerive)
         .map(|id| plan.derives[id as usize].ty);
     let mut moves = false;
@@ -408,13 +443,13 @@ fn rotation_choices<const CHOICES: bool>(
     };
     if let Some(value) = crate::literal_value(plan, b) {
         check(value)?;
-    } else if CHOICES {
+    } else if SELECT & BOUND_STYLE != 0 {
         // Persisted or host-supplied state can select an angle but cannot bound its values.
         let expr = crate::code::value_expr(plan, b)?;
         if crate::direct(&plan.code_at(expr), Opcode::LoadSlot).is_some() {
             return None;
         }
-        crate::code::guarded_values::<0>(plan, b, check)?;
+        crate::code::guarded_values::<SELECT>(plan, b, check)?;
     } else {
         return None;
     }
@@ -423,7 +458,7 @@ fn rotation_choices<const CHOICES: bool>(
 
 pub fn carries(plan: &Plan, binding: &BindingsRow) -> bool {
     if rotates(binding) {
-        return rotation_choices::<true>(plan, binding, false).is_some();
+        return rotation_choices::<ROTATION_GUARDS>(plan, binding, false).is_some();
     }
     binding.kind == BindingKind::Style
         && (binding.id == StyleId::Scale as u16
@@ -468,7 +503,8 @@ pub fn uses_layout_motion(plan: &Plan) -> bool {
 /// A full turn leaves the canvas at identity, even in a computed arm.
 pub fn uses_planar_rotation(plan: &Plan) -> bool {
     plan.bindings.iter().any(|b| {
-        b.is_style(StyleId::Rotate) && rotation_choices::<true>(plan, &b, true) == Some(true)
+        b.is_style(StyleId::Rotate)
+            && rotation_choices::<ROTATION_GUARDS>(plan, &b, true) == Some(true)
     })
 }
 
@@ -477,10 +513,7 @@ pub(crate) fn android_motion_refusal(
     b: &BindingsRow,
     painted_leaf: bool,
 ) -> Option<&'static str> {
-    if b.kind != BindingKind::Style {
-        return None;
-    }
-    let style = StyleId::from_bit(b.id.into())?;
+    let style = b.style_id()?;
     match style {
         StyleId::LayoutTransition => layout_policy(plan, b)
             .is_none_or(|p| !painted_leaf && p.transitions & 16 != 0)
@@ -519,18 +552,14 @@ pub(crate) fn transition_supported(
 
 fn drag(plan: &Plan, handle: NodesId, photo: bool) -> Option<(NodesId, u32)> {
     let node = plan.node(handle);
-    let prop = if photo {
-        PropId::TransformDragFor
+    let (prop, release) = if photo {
+        (PropId::TransformDragFor, EventKind::Transformrelease)
     } else {
-        PropId::HeightDragFor
+        (PropId::HeightDragFor, EventKind::Heightrelease)
     };
     let name = literal_prop(plan, &node, prop)?;
     let hears = |kind| node.handlers.iter().any(|h| plan.handler(h).event == kind);
-    if !(if photo {
-        hears(EventKind::Transformrelease) && hears(EventKind::Transformgeometry)
-    } else {
-        hears(EventKind::Heightrelease)
-    }) {
+    if !hears(release) || (photo && !hears(EventKind::Transformgeometry)) {
         return None;
     }
     let mut parent = handle;
@@ -552,23 +581,20 @@ fn drag(plan: &Plan, handle: NodesId, photo: bool) -> Option<(NodesId, u32)> {
 
 /// Photo drags use an unrotated coordinate system from the handle to the root.
 /// The target receives translation and scale from the gesture presenter.
-fn photo_rotation<const CHOICES: bool>(
+fn photo_rotation<const SELECT: u32>(
     plan: &Plan,
     handle: NodesId,
 ) -> Option<(NodesId, BindingsId)> {
     crate::ancestor_nodes(plan, Some(handle), None)
         .into_iter()
         .find_map(|node| {
-            let (id, angle) = plan
-                .node(node)
-                .bindings
+            let bindings = plan.node(node).bindings;
+            let (id, angle) = bindings
                 .iter()
-                .filter_map(|id| {
-                    let b = plan.binding(id);
-                    (b.is_style(StyleId::Rotate)).then_some((id, b))
-                })
+                .map(|id| (id, plan.binding(id)))
+                .filter(|(_, b)| b.is_style(StyleId::Rotate))
                 .last()?;
-            (rotation_choices::<CHOICES>(plan, &angle, false) == Some(true)).then_some((node, id))
+            (rotation_choices::<SELECT>(plan, &angle, false) == Some(true)).then_some((node, id))
         })
 }
 
@@ -582,24 +608,17 @@ pub fn invalid_handles(plan: &Plan) -> impl Iterator<Item = (u32, &'static str)>
             .handlers
             .iter()
             .any(|h| plan.handler(h).event == EventKind::Transformgeometry);
-        if !photo && !sheet && !geometry {
-            return None;
-        }
         let handle = NodesId(i as u32);
-        if photo == sheet || photo != geometry || drag(plan, handle, photo).is_none() {
-            return Some((
-                handle.0,
-                if photo || geometry {
-                    "transformDragFor"
-                } else {
-                    "heightDragFor"
-                },
-            ));
+        match (photo, sheet, geometry) {
+            (false, false, false) => None,
+            (false, true, false) => drag(plan, handle, false)
+                .is_none()
+                .then_some((handle.0, "heightDragFor")),
+            (true, false, true) if drag(plan, handle, true).is_some() => {
+                photo_rotation::<ROTATION_GUARDS>(plan, handle).map(|(node, _)| (node.0, "rotate"))
+            }
+            _ => Some((handle.0, "transformDragFor")),
         }
-        if photo {
-            return photo_rotation::<true>(plan, handle).map(|(node, _)| (node.0, "rotate"));
-        }
-        None
     })
 }
 
@@ -608,12 +627,12 @@ pub fn has_grouped_rows(plan: &Plan) -> bool {
 }
 
 pub fn grouped_row(b: &BindingsRow) -> bool {
-    b.kind == BindingKind::Prop && !b.written && b.id == PropId::GroupedRowSeparator as u16
+    !b.written && b.is_prop(PropId::GroupedRowSeparator)
 }
 
 // Only delete= generates a trailing action. An authored swipe can use the same id.
 fn generated_delete(b: &BindingsRow) -> bool {
-    b.kind == BindingKind::Prop && !b.written && b.id == PropId::SwipeTrailing as u16
+    !b.written && b.is_prop(PropId::SwipeTrailing)
 }
 
 pub fn has_grouped_delete(plan: &Plan) -> bool {
@@ -631,43 +650,26 @@ fn list_symbol(plan: &Plan, node: &NodesRow) -> bool {
     }
     let mut leading = false;
     for b in node_bindings(plan, node) {
-        if b.kind != BindingKind::Style {
-            continue;
-        }
-        use exact_schema::StyleId as S;
-        match StyleId::from_bit(b.id.into()) {
-            Some(S::Width | S::Height | S::FontSize | S::FontWeight | S::ObjectFit)
-                if b.written =>
-            {
-                return false
-            }
-            Some(S::Width) => {
-                leading = crate::literal_value(plan, &b)
-                    .is_some_and(|v| v.as_str() == Some("-exact-grouped-symbol-width"))
-            }
+        use exact_schema::StyleId::*;
+        match b.style_id() {
+            Some(Width | Height | FontSize | FontWeight | ObjectFit) if b.written => return false,
+            Some(Width) => leading = b.direct_text(plan) == Some("-exact-grouped-symbol-width"),
             _ => {}
         }
     }
     leading
 }
 
-fn grouped_edges(plan: &Plan, node: &NodesRow) -> u32 {
+fn grouped_edges(plan: &Plan, node: &NodesRow, uikit: bool) -> u32 {
+    use exact_schema::StyleId::*;
     let mut edges = 1;
     for b in node_bindings(plan, node) {
-        if matches!(
-            AdmissionHost::CURRENT,
-            AdmissionHost::UIKit | AdmissionHost::Portable
-        ) && generated_delete(&b)
-        {
+        if uikit && generated_delete(&b) {
             edges |= 16;
-        } else if b.written && b.kind == BindingKind::Style {
-            edges |= match StyleId::from_bit(b.id.into()) {
-                Some(StyleId::BorderWidthTop | StyleId::BorderStyleTop) => 2,
-                Some(
-                    StyleId::BorderWidthBottom
-                    | StyleId::BorderStyleBottom
-                    | StyleId::BackgroundImage,
-                ) => 4,
+        } else if b.written {
+            edges |= match b.style_id() {
+                Some(BorderWidthTop | BorderStyleTop) => 2,
+                Some(BorderWidthBottom | BorderStyleBottom | BackgroundImage) => 4,
                 _ => 0,
             };
         }
@@ -680,22 +682,36 @@ pub fn resolve(plan: &Plan) -> Policies {
 }
 
 pub(crate) fn resolve_with(plan: &Plan, parse: Option<StyleLink>) -> Policies {
+    resolve_for(plan, parse, AdmissionHost::CURRENT)
+}
+
+pub fn resolve_for(plan: &Plan, parse: Option<StyleLink>, host: AdmissionHost) -> Policies {
+    use exact_schema::StyleId::{BackgroundColor, BorderWidthTop};
+    let uikit = matches!(host, AdmissionHost::UIKit | AdmissionHost::Portable);
     let mut rows = BTreeMap::<u32, Presentation>::new();
     let selection = crate::uses_selection_group(plan);
     for (i, node) in plan.nodes.iter().enumerate() {
         let mut row = Presentation::default();
-        if matches!(
-            AdmissionHost::CURRENT,
-            AdmissionHost::UIKit | AdmissionHost::Portable
-        ) && list_symbol(plan, &node)
-        {
+        if uikit && list_symbol(plan, &node) {
             row.grouped_edges = 8;
         }
-        for b in node_bindings(plan, &node).filter(|b| resolves_policy(b) || grouped_row(b)) {
-            if b.kind == BindingKind::Style {
+        for b in node_bindings(plan, &node) {
+            if grouped_row(&b) {
+                row.grouped_edges |= grouped_edges(plan, &node, uikit);
+            } else if host == AdmissionHost::UIKit
+                && !b.written
+                && matches!(b.style_id(), Some(BackgroundColor | BorderWidthTop))
+            {
+                row.grouped_edges |= match b.direct_text(plan) {
+                    Some("-exact-grouped-ground" | "-exact-grouped-page-ground") => 32,
+                    Some("-exact-grouped-card-fill") => 64,
+                    Some("-exact-grouped-edge-width") => 128,
+                    _ => 0,
+                };
+            } else if !resolves_policy(&b) {
+                continue;
+            } else if b.kind == BindingKind::Style {
                 row.style(plan, &b, parse);
-            } else if grouped_row(&b) {
-                row.grouped_edges = grouped_edges(plan, &node);
             } else {
                 let photo = b.id == PropId::TransformDragFor as u16;
                 if let Some((target, depth)) = drag(plan, NodesId(i as u32), photo) {
@@ -742,27 +758,15 @@ pub fn scale_origin(plan: &Plan, node: &NodesRow, b: &BindingsRow) -> bool {
     b.is_style(StyleId::TransformOrigin)
         && crate::direct(&plan.code_at(b.expr), Opcode::Str).is_some()
         && !may_have_gesture(plan, node)
-        && !node_bindings(plan, node).any(|binding| {
-            binding.kind == BindingKind::Style
-                && matches!(
-                    StyleId::from_bit(binding.id.into()),
-                    Some(
-                        StyleId::Translate
-                            | StyleId::TranslatePercent
-                            | StyleId::TranslateZ
-                            | StyleId::Rotate
-                            | StyleId::RotateAxis
-                            | StyleId::LayoutTransition
-                    )
-                )
+        && !node_bindings(plan, node).any(|b| {
+            rotates(&b)
+                || b.is_style(StyleId::LayoutTransition)
+                || (b.kind == BindingKind::Style && crate::paint::translate_kind(b.id).is_some())
         })
 }
 
 pub fn has_gesture(plan: &Plan, node: &NodesRow) -> bool {
-    matches!(
-        gesture_owner::<false>(plan, node),
-        Some(DatasetKey::Optional | DatasetKey::Present)
-    )
+    gesture_owner::<false>(plan, node).is_some_and(|key| key != DatasetKey::Absent)
 }
 
 /// An opaque dataset can still publish a gesture. Keep the bridge available
@@ -786,15 +790,14 @@ pub fn uses_box_transform(plan: &Plan, node: &NodesRow, vector: bool) -> bool {
         if resolves_policy(&b) {
             return true;
         }
-        if b.kind == BindingKind::Style {
-            match StyleId::from_bit(b.id.into()) {
-                Some(StyleId::Rotate) => rotation = Some(b),
-                Some(StyleId::Scale) if !vector => scale = Some(b),
-                _ => {}
-            }
+        if b.is_style(StyleId::Rotate) {
+            rotation = Some(b);
+        } else if !vector && b.is_style(StyleId::Scale) {
+            scale = Some(b);
         }
     }
-    let moves = rotation.is_some_and(|b| rotation_choices::<true>(plan, &b, false) != Some(false))
+    let moves = rotation
+        .is_some_and(|b| rotation_choices::<ROTATION_GUARDS>(plan, &b, false) != Some(false))
         || scale.is_some_and(
             |b| !matches!(crate::literal_value(plan, &b), Some(Value::Number(n)) if n as f32 == 1.),
         );
@@ -850,7 +853,7 @@ fn dataset_key<const PRESENCE: bool>(
 pub fn uses_native_panes(dataset: &str) -> bool {
     matches!(
         exact_core_eval::native_props::string_property(dataset, "pane-layout").as_deref(),
-        None | Some("automatic" | "split" | "horizontal" | "vertical" | "overlay")
+        None | Some("automatic" | "split" | "horizontal" | "vertical" | "vertical-fit" | "overlay")
     )
 }
 
@@ -957,7 +960,6 @@ fn dataset_expression<const PRESENCE: bool>(
                 1
             }
             Op::DropLocal => continue,
-            Op::Some | Op::Unwrap | Op::Field | Op::Neg | Op::Not => 1,
             Op::Pop | Op::BindLocal => {
                 stack.pop()?;
                 continue;
@@ -965,51 +967,7 @@ fn dataset_expression<const PRESENCE: bool>(
             Op::Call => Stdlib::from_wire(id as u8)?.arity(),
             Op::List => id,
             Op::Record => plan.type_(TypesId(id as u32)).fields.len as usize,
-            Op::Add
-            | Op::Sub
-            | Op::Mul
-            | Op::Div
-            | Op::Rem
-            | Op::Eq
-            | Op::Ne
-            | Op::Lt
-            | Op::Le
-            | Op::Gt
-            | Op::Ge
-            | Op::Concat => 2,
-            Op::Return
-            | Op::Send
-            | Op::Command
-            | Op::CallActionProp
-            | Op::StoreSlot
-            | Op::Refresh
-            | Op::MoreResource
-            | Op::RetryResource => return None,
-            Op::Number
-            | Op::Bool
-            | Op::Str
-            | Op::None
-            | Op::Unit
-            | Op::LoadSlot
-            | Op::LoadDerive
-            | Op::LoadResource
-            | Op::LoadParam
-            | Op::LoadItem
-            | Op::LoadIndex
-            | Op::LoadBound
-            | Op::LoadLocal
-            | Op::PendingResource
-            | Op::FailedResource
-            | Op::CurrentResource
-            | Op::FailureResource
-            | Op::HasMoreResource
-            | Op::CappedResource
-            | Op::PendingMoreResource
-            | Op::FailedMoreResource
-            | Op::FailureMoreResource
-            | Op::PendingMutation
-            | Op::FailedMutation
-            | Op::FailureMutation => 0,
+            op => exact_core_eval::fixed_inputs(op)?,
         };
         let start = stack.len().checked_sub(pop)?;
         stack.truncate(start);

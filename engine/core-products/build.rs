@@ -1,5 +1,11 @@
-use std::{env, fs, path::PathBuf};
+use exact_core_link::{emit, emit_appkit, emit_uikit, emit_uikit_development};
+use std::{
+    env, fs,
+    path::{Path, PathBuf},
+};
 
+#[path = "tests/support/border_cases.rs"]
+mod border_cases;
 #[path = "tests/support/indexed_plans.rs"]
 mod indexed_plans;
 #[path = "tests/support/selection_cases.rs"]
@@ -32,113 +38,77 @@ fn main() {
     let themed = contract::compile(&format!("{theme}{source}")).unwrap();
     fs::write(output.join("apple-themed.plan"), themed.encode()).unwrap();
     fs::write(output.join("apple-form.plan"), form.encode()).unwrap();
+    let mac = |plan| emit_appkit(plan, false, false, false, false);
     for (name, links) in [
-        (
-            "themed",
-            exact_core_link::emit_appkit(&themed, false, false, false, false),
-        ),
-        (
-            "mac",
-            exact_core_link::emit_appkit(&form, false, false, false, false),
-        ),
-        (
-            "ios",
-            exact_core_link::emit_uikit(&form, false, false, false, false),
-        ),
+        ("themed", mac(&themed)),
+        ("mac", mac(&form)),
+        ("ios", emit_uikit(&form, false, false, false, false)),
     ] {
-        let links = links.unwrap();
-        fs::write(output.join(format!("apple-form-{name}.rs")), links).unwrap();
+        fs::write(output.join(format!("apple-form-{name}.rs")), links.unwrap()).unwrap();
     }
 
     indexed_plans::write(&output);
 
+    let engine = "../core-engine/tests/fixtures";
+    let link = "../core-link/tests/fixtures";
+    let plan = "../core-plan/tests/fixtures";
     let sources = [
-        ("hello", "../../apps/hello/app.contract"),
-        (
-            "opacity-only",
-            "../core-engine/tests/fixtures/opacity-only.contract",
-        ),
-        (
-            "line-clamp",
-            "../core-link/tests/fixtures/line-clamp.contract",
-        ),
-        ("colour", "../core-link/tests/fixtures/colour.contract"),
-        ("live-font", "fixtures/live-font.contract"),
-        ("grouped-button", "fixtures/grouped-button.contract"),
-        ("list", "fixtures/list-product.contract"),
-        (
-            "display-fill",
-            "../core-plan/tests/fixtures/display-length-fill.contract",
-        ),
-        (
-            "display-nested",
-            "../core-plan/tests/fixtures/display-length-nested.contract",
-        ),
-        ("route", "fixtures/route-product.contract"),
+        ("hello", "../../apps/hello", "app"),
+        ("opacity-only", engine, "opacity-only"),
+        ("line-clamp", link, "line-clamp"),
+        ("colour", link, "colour"),
+        ("live-font", "fixtures", "live-font"),
+        ("grouped-button", "fixtures", "grouped-button"),
+        ("list", "fixtures", "list-product"),
+        ("display-fill", plan, "display-length-fill"),
+        ("display-nested", plan, "display-length-nested"),
+        ("route", "fixtures", "route-product"),
     ];
-    let fixtures = sources.into_iter().map(|(name, source)| {
-        println!("cargo:rerun-if-changed={source}");
-        let plan = contract::compile(&fs::read_to_string(source).unwrap())
-            .unwrap_or_else(|e| panic!("{name}: {e}"));
+    let fixtures = sources.into_iter().map(|(name, dir, stem)| {
+        let path = format!("{dir}/{stem}.contract");
+        println!("cargo:rerun-if-changed={path}");
+        let source = fs::read_to_string(path).unwrap();
+        let plan = contract::compile(&source).unwrap_or_else(|e| panic!("{name}: {e}"));
         (name, plan)
     });
-    for (name, plan) in fixtures.chain(selection_cases::length_aliases(&output)) {
-        let links = match name {
-            "line-clamp" | "grouped-button" | "direct" | "alias" | "override" => {
-                exact_core_link::emit_uikit(&plan, false, false, true, false)
-            }
-            "live-font" => {
-                exact_core_link::emit_uikit_development(&plan, false, false, true, false)
-            }
-            _ => exact_core_link::emit(&plan),
+    let write = |name: &str, variant: &str, plan: exact_plan::Plan, native: bool| {
+        let links = match (name, native) {
+            ("live-font", _) => emit_uikit_development(&plan, false, false, true, false),
+            (_, true) => emit_uikit(&plan, false, false, true, false),
+            _ => emit(&plan),
         }
         .unwrap_or_else(|e| panic!("{name}: {e}"));
-        fs::write(output.join(format!("{name}.plan")), plan.encode()).unwrap();
+        fs::write(output.join(format!("{name}.{variant}.rs")), links).unwrap();
+        if variant != "without" {
+            fs::write(output.join(format!("{name}.plan")), plan.encode()).unwrap();
+        }
+    };
+    for (name, plan) in fixtures.chain(selection_cases::length_aliases(&output)) {
+        let native = matches!(
+            name,
+            "line-clamp" | "grouped-button" | "direct" | "alias" | "override"
+        );
+        write(name, "links", plan, native);
+    }
+    let tokens = Path::new("fixtures/number-tokens");
+    println!("cargo:rerun-if-changed={}", tokens.display());
+    let tokens = contract::compile_path(&tokens.join("app.contract")).unwrap();
+    let android = exact_core_link::emit_android(&tokens).unwrap();
+    fs::write(output.join("number-tokens.android.rs"), android).unwrap();
+    write("number-tokens", "links", tokens, true);
+    for (name, plan) in border_cases::products() {
+        let links = exact_core_link::emit_android(&plan).unwrap_or_else(|e| panic!("{name}: {e}"));
         fs::write(output.join(format!("{name}.links.rs")), links).unwrap();
     }
-    let cases = selection_cases::CASES.iter().map(|case| (case, false));
-    let uikit = selection_cases::UIKIT.iter().map(|case| (case, true));
-    for (&(name, source, fragment, replacement), native) in cases.chain(uikit) {
-        let without = source.replace(fragment, replacement);
-        for (variant, source) in [("with", source), ("without", without.as_str())] {
-            let mut plan = selection_cases::compile(&output, name, variant, source);
-            if name == "display-length" {
-                let mut builder = exact_plan::builder::PlanBuilder::from_plan(plan);
-                builder.theme_entry("flex", "", "#123456");
-                plan = builder.finish().unwrap();
-            }
-            if name == "metric" {
-                if variant == "with" {
-                    let at = plan
-                        .strings
-                        .iter()
-                        .position(|word| word == "0.875em")
-                        .unwrap();
-                    plan.strings.set(at, "-exact-grouped-card-inset");
-                }
-                for binding in plan.bindings.to_mut().iter_mut() {
-                    if binding.id == exact_schema::StyleId::MarginLeft as u16
-                        && binding.kind == exact_plan::BindingKind::Style
-                    {
-                        binding.written = false;
-                    }
-                }
-            }
-            if name == "offset-basis" {
-                // A sibling's token resolves to the relative child's literal inset.
-                let mut builder = exact_plan::builder::PlanBuilder::from_plan(plan);
-                builder.theme_token("25%", "", "50%", 1, &[]);
-                plan = builder.finish().unwrap();
-            }
-            let links = if native {
-                exact_core_link::emit_uikit(&plan, false, false, true, false)
-            } else {
-                exact_core_link::emit(&plan)
-            }
-            .unwrap_or_else(|e| panic!("{name}: {e}"));
-            fs::write(output.join(format!("{name}.{variant}.rs")), links).unwrap();
-            if variant == "with" {
-                fs::write(output.join(format!("{name}.plan")), plan.encode()).unwrap();
+    for (cases, native) in [
+        (selection_cases::CASES, false),
+        (selection_cases::UIKIT, true),
+    ] {
+        for &(name, source, fragment, replacement) in cases {
+            let without = source.replace(fragment, replacement);
+            for (variant, source) in [("with", source), ("without", without.as_str())] {
+                let plan = selection_cases::compile(&output, name, variant, source);
+                write(name, variant, plan, native);
             }
         }
     }

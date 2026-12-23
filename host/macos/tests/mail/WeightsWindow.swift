@@ -243,6 +243,12 @@ extension ExactMacAppDelegate {
       guard let snapshot = host.snapshot, let bar = find("bar"), let title = find("title-0"),
         macCoreOffMain == expectsWorker
       else { fatalError("missing labels or worker") }
+      for name in ["heading", "default-heading"] {
+        let font = (host.views[find(name)!] as! SceneTextView).label!.font
+        let bold = name == "heading" && heavy
+        let expected = NSFont.systemFont(ofSize: 31, weight: bold ? .bold : .regular)
+        if font != expected { fatalError("\(name) drew \(font) instead of \(expected)") }
+      }
       guard let readerID = find("reader"), let reader = host.views[readerID] as? SceneTextView,
         let paragraph = MacParagraph.reader(reader)
       else { fatalError("missing selectable label") }

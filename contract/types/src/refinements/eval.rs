@@ -72,7 +72,7 @@ impl<'a> Checker<'a, '_> {
                 if let Some(f) = self.fact(env, name) {
                     return f;
                 }
-                if let Some((ty, bytes)) = self.types.shapes.static_data.get(name) {
+                if let Some((ty, bytes)) = self.types.shapes.data(name) {
                     if let Ok(val) = exact_plan::Value::from_bytes(bytes) {
                         return match val {
                             exact_plan::Value::Number(n) if n.is_finite() => VarFact {

@@ -123,6 +123,7 @@ pub(crate) fn check_root(
     sink: &mut Sink,
 ) -> usize {
     let index = uses::component_index(file);
+    crate::slots::check(file, &index, sink);
     for (c, ct) in file.components.iter().zip(&types.components).skip(1) {
         let scope = types.component_scope(c, ct);
         uses::walk_uses(&c.view, &scope, types, file, &index, true, sink);

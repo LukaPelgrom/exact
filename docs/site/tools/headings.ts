@@ -1,6 +1,7 @@
 import { existsSync, readFileSync, statSync } from 'node:fs';
 import { isAbsolute, relative, resolve, sep } from 'node:path';
 import { marked, type Token, type Tokens } from 'marked';
+import { headingSlug } from './descriptions.ts';
 
 export type AnchorTarget = { path: string; fragment: string };
 export type DocSection = { title: string; anchor: string; tokens: Token[] };
@@ -11,8 +12,7 @@ export function slugger() {
   const used = new Set<string>();
   const next = new Map<string, number>();
   return (text: string) => {
-    const stripped = text.toLowerCase().replace(/[^\p{L}\p{N}\s_-]/gu, '').trim().replace(/\s/g, '-');
-    const base = /[\p{L}\p{N}]/u.test(stripped) ? stripped : 'section';
+    const base = headingSlug(text);
     if (!used.has(base)) {
       used.add(base);
       return base;
@@ -62,6 +62,7 @@ export function splitDocHeadings(
   plainText: (tokens: Token[] | undefined) => string,
 ) {
   const docSlug = slugger();
+  const chapterSlug = slugger();
   let pageSlug = slugger();
   const anchors = new Map<string, AnchorTarget>();
   const intro: Token[] = [];
@@ -73,10 +74,12 @@ export function splitDocHeadings(
       if (t.depth === 1) {
         if (!title) title = text;
       } else if (split && t.depth === 2) {
-        const anchor = docSlug(text);
-        parts.push({ title: text, anchor, tokens: [] });
+        const authored = docSlug(text);
+        const unnumbered = text.replace(/^\d+\.\s+/, '');
+        const anchor = chapterSlug(unnumbered === text ? authored : unnumbered);
+        parts.push({ title: unnumbered, anchor, tokens: [] });
         pageSlug = slugger();
-        anchors.set(anchor, { path: `${navPath}/${anchor}`, fragment: '' });
+        anchors.set(authored, { path: `${navPath}/${anchor}`, fragment: '' });
       } else {
         const authored = docSlug(text);
         const fragment = pageSlug(text);
@@ -101,7 +104,10 @@ export function resolveAnchor(
   if (!anchor) return { href: navPath, ok: true };
   const dest = anchors.get(anchor);
   if (!dest) return { href: `${navPath}#${anchor}`, ok: false };
-  if (split && skippedSections.has(anchor)) return { href: navPath, ok: true };
+  const section = split && dest.path.startsWith(`${navPath}/`) ? dest.path.slice(navPath.length + 1) : '';
+  if (section && skippedSections.has(section)) {
+    return dest.fragment ? { href: `${navPath}#${anchor}`, ok: false } : { href: navPath, ok: true };
+  }
   return { href: dest.fragment ? `${dest.path}#${dest.fragment}` : dest.path, ok: true };
 }
 

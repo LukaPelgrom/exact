@@ -268,66 +268,26 @@ pub(crate) fn encode_native_views_tail(
 
 /// Decode an `EXNV` tail block starting at `slice[0..]` (for hostless tests and wire checks).
 pub fn decode_native_views_tail(slice: &[u8]) -> Option<NativeViewTail> {
-    if slice.len() < 13 {
-        return None;
-    }
-    let magic = u32::from_le_bytes(slice[0..4].try_into().ok()?);
-    if magic != NATIVE_VIEW_TAIL_MAGIC {
-        return None;
-    }
-    let whole = match slice[4] {
-        0 => false,
-        1 => true,
-        _ => return None,
-    };
-    let mut off = 5usize;
-    let rem_count =
-        u32::from_le_bytes(slice.get(off..off.checked_add(4)?)?.try_into().ok()?) as usize;
-    off = off.checked_add(4)?;
-    let mut removals = Vec::with_capacity(rem_count.min(1024));
-    let mut seen_removals = BTreeSet::new();
-    for _ in 0..rem_count {
-        let next = off.checked_add(4)?;
-        let id = u32::from_le_bytes(slice.get(off..next)?.try_into().ok()?);
-        if !seen_removals.insert(id) {
+    let mut reader = crate::wire::tagged(slice, NATIVE_VIEW_TAIL_MAGIC)?;
+    let whole = reader.u8().ok().filter(|&flag| flag <= 1)? == 1;
+    // Each node may occur once across the two lists.
+    let mut seen = BTreeSet::new();
+    let removals = crate::wire::rows(&mut reader, 4, 1024, |row| {
+        let id = row.u32().ok()?;
+        seen.insert(id).then_some(id)
+    })?;
+    let upserts = crate::wire::rows(&mut reader, 12, 1024, |row| {
+        let node = row.u32().ok()?;
+        if !seen.insert(node) {
             return None;
         }
-        removals.push(id);
-        off = next;
-    }
-    let upsert_count =
-        u32::from_le_bytes(slice.get(off..off.checked_add(4)?)?.try_into().ok()?) as usize;
-    off = off.checked_add(4)?;
-    let mut upserts = Vec::with_capacity(upsert_count.min(1024));
-    let mut seen_upserts = BTreeSet::new();
-    for _ in 0..upsert_count {
-        let node = u32::from_le_bytes(slice.get(off..off.checked_add(4)?)?.try_into().ok()?);
-        off = off.checked_add(4)?;
-        if seen_removals.contains(&node) || !seen_upserts.insert(node) {
-            return None;
-        }
-        let tlen =
-            u32::from_le_bytes(slice.get(off..off.checked_add(4)?)?.try_into().ok()?) as usize;
-        off = off.checked_add(4)?;
-        let tend = off.checked_add(tlen)?;
-        let tag = std::str::from_utf8(slice.get(off..tend)?).ok()?.to_owned();
-        off = tend;
-        let plen =
-            u32::from_le_bytes(slice.get(off..off.checked_add(4)?)?.try_into().ok()?) as usize;
-        off = off.checked_add(4)?;
-        let pend = off.checked_add(plen)?;
-        let props_json = std::str::from_utf8(slice.get(off..pend)?).ok()?.to_owned();
-        off = pend;
-        upserts.push(NativeViewTailRow {
+        Some(NativeViewTailRow {
             node,
-            tag,
-            props_json,
-        });
-    }
-    if off != slice.len() {
-        return None;
-    }
-    Some(NativeViewTail {
+            tag: crate::wire::string(row)?,
+            props_json: crate::wire::string(row)?,
+        })
+    })?;
+    reader.is_empty().then_some(NativeViewTail {
         whole,
         upserts,
         removals,

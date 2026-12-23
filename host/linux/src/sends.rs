@@ -271,14 +271,6 @@ impl Writer {
 }
 
 impl Sends {
-    pub(crate) fn open(
-        path: &Path,
-        plan: &Plan,
-        notices: UnboundedSender<Notice>,
-    ) -> Result<Self, String> {
-        Service::open(path, plan)?.window(1, notices, Arc::default(), || {})
-    }
-
     fn notice(&self, leaving: bool) {
         let Ok(mut writer) = self.service.writer.lock() else {
             return;

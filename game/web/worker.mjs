@@ -70,6 +70,7 @@ const invoke = (name, ...args) => {
   if (failed || wasm.panicked(pointer)) throw poisoned();
   try { if (wasm[name](pointer, ...args) !== 0) throw refused(); }
   catch (error) { if (wasm.panicked(pointer)) throw poisoned(); throw error; }
+  if (MARKS && meter && ['rebuild', 'load', 'restore', 'rewind'].includes(name)) meter.reset();
   if (BRIDGE && ['load', 'restore', 'rewind'].includes(name)) reconcile();
 };
 const read = name => { invoke(name); return JSON.parse(new TextDecoder().decode(output())); };
@@ -176,10 +177,10 @@ async function live(now) {
   if (away) usable();
   if (held) {
     if (!away || repaint) await draw(1, false);
-    if (away) schedule();
-    return;
+    return away ? schedule() : undefined;
   }
   invoke('live', now); const turned = turn();
+  if (MARKS) meter?.observe(turned.rest ? null : { now, tick: wasm.next_tick(pointer) });
   if (turned.ticks) ran(turned.ticks);
   if (turned.draw || repaint) await draw(repaint ? 1 : turned.phase, false);
   else if (BRIDGE) publish();
@@ -300,8 +301,7 @@ async function dispatch(data) {
       stopCallback(); held = data.value === 'held'; device.hold(held || suspended); invoke('clock', 3); await recover(); schedule(); return state();
     case 'suspend':
       stopCallback();
-      const returning = suspended && !data.value;
-      if (away && returning) waking = true;
+      if (away && suspended && !data.value) waking = true;
       suspended = data.value; device.hold(held || suspended); invoke('clock', 3);
       if (!suspended && recovering) await recover();
       schedule();

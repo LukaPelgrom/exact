@@ -40,58 +40,49 @@ pub(crate) fn encode_transform_tail(
 
     if whole {
         live_transforms.clear();
-        for &(id, _) in node_entries {
+    } else if let Some(rev) = rev {
+        for changed in &rev.transforms {
+            let id = changed.node;
             if let Some((tr, _)) = snapshot.row::<Transform>(id) {
                 let row = values(tr);
-                if row != [0.; 6] {
+                if row == [0.; 6] {
+                    live_transforms.remove(&id);
+                } else {
                     live_transforms.insert(id);
-                    upserts.insert(id, row);
+                }
+                upserts.insert(id, row);
+            }
+        }
+        for r in &rev.removals {
+            if r.table == Table::Transform as u32 || r.table == Table::Node as u32 {
+                let id = r.key as u32;
+                if live_transforms.contains(&id) && snapshot.row::<Transform>(id).is_none() {
+                    live_transforms.remove(&id);
+                    removals.insert(id);
                 }
             }
         }
-        if upserts.is_empty() {
-            return;
+    }
+
+    // Whole frames start with no live transforms. A delta also sends explicit
+    // zero rows above to reset transforms that are no longer active.
+    for &(id, mask) in node_entries {
+        if !whole
+            && (upserts.contains_key(&id)
+                || (mask != crate::delta::MASK_ALL && live_transforms.contains(&id)))
+        {
+            continue;
         }
-    } else {
-        if let Some(rev) = rev {
-            for changed in &rev.transforms {
-                if let Some((tr, _)) = snapshot.row::<Transform>(changed.node) {
-                    let row = values(tr);
-                    if row != [0.; 6] {
-                        live_transforms.insert(changed.node);
-                    } else {
-                        live_transforms.remove(&changed.node);
-                    }
-                    upserts.insert(changed.node, row);
-                }
-            }
-            for r in &rev.removals {
-                if r.table == Table::Transform as u32 || r.table == Table::Node as u32 {
-                    let id = r.key as u32;
-                    if live_transforms.contains(&id) && snapshot.row::<Transform>(id).is_none() {
-                        live_transforms.remove(&id);
-                        removals.insert(id);
-                    }
-                }
+        if let Some((tr, _)) = snapshot.row::<Transform>(id) {
+            let row = values(tr);
+            if row != [0.; 6] {
+                live_transforms.insert(id);
+                upserts.insert(id, row);
             }
         }
-        for &(id, mask) in node_entries {
-            if !upserts.contains_key(&id)
-                && (mask == crate::delta::MASK_ALL || !live_transforms.contains(&id))
-            {
-                if let Some((tr, _)) = snapshot.row::<Transform>(id) {
-                    let row = values(tr);
-                    if row != [0.; 6] {
-                        live_transforms.insert(id);
-                        removals.remove(&id);
-                        upserts.insert(id, row);
-                    }
-                }
-            }
-        }
-        if upserts.is_empty() && removals.is_empty() {
-            return;
-        }
+    }
+    if upserts.is_empty() && removals.is_empty() {
+        return;
     }
 
     buf.extend_from_slice(&TRANSFORM_TAIL_MAGIC.to_le_bytes());
@@ -113,54 +104,23 @@ pub(crate) fn encode_transform_tail(
 
 /// Decode an `EXTF` tail starting at its 4-byte magic. Returns `None` on mismatch or truncation.
 pub fn decode_transform_tail(bytes: &[u8]) -> Option<TransformTail> {
-    if bytes.len() < 13 {
-        return None;
-    }
-    let mut at = 0usize;
-    let take_u8 = |at: &mut usize| -> Option<u8> {
-        let b = *bytes.get(*at)?;
-        *at += 1;
-        Some(b)
-    };
-    let take_u32 = |at: &mut usize| -> Option<u32> {
-        let s: [u8; 4] = bytes.get(*at..*at + 4)?.try_into().ok()?;
-        *at += 4;
-        Some(u32::from_le_bytes(s))
-    };
-    let take_f32 = |at: &mut usize| -> Option<f32> { Some(f32::from_bits(take_u32(at)?)) };
-    if take_u32(&mut at)? != TRANSFORM_TAIL_MAGIC {
-        return None;
-    }
-    let flags = take_u8(&mut at)?;
-    if flags > 3 {
-        return None;
-    }
-    let whole = flags & 1 != 0;
-    let angles = flags & 2 != 0;
-    let rem_count = take_u32(&mut at)? as usize;
-    let mut removals = Vec::with_capacity(rem_count.min(bytes.len() / 4));
-    for _ in 0..rem_count {
-        removals.push(take_u32(&mut at)?);
-    }
-    let upsert_count = take_u32(&mut at)? as usize;
-    let mut upserts = Vec::with_capacity(upsert_count.min(bytes.len() / 24));
-    for _ in 0..upsert_count {
-        let id = take_u32(&mut at)?;
-        let vals = [
-            take_f32(&mut at)?,
-            take_f32(&mut at)?,
-            take_f32(&mut at)?,
-            take_f32(&mut at)?,
-            take_f32(&mut at)?,
-            if angles { take_f32(&mut at)? } else { 0. },
-        ];
-        if !vals.iter().all(|v| v.is_finite()) {
-            return None;
+    let mut reader = crate::wire::tagged(bytes, TRANSFORM_TAIL_MAGIC)?;
+    let flags = reader.u8().ok().filter(|&flags| flags <= 3)?;
+    let columns = if flags & 2 == 0 { 5 } else { 6 };
+    let removals = crate::wire::rows(&mut reader, 4, usize::MAX, |row| row.u32().ok())?;
+    let upserts = crate::wire::rows(&mut reader, 4 * (columns + 1), usize::MAX, |row| {
+        let id = row.u32().ok()?;
+        let mut values = [0.; 6];
+        for value in &mut values[..columns] {
+            *value = f32::from_bits(row.u32().ok()?);
+            if !value.is_finite() {
+                return None;
+            }
         }
-        upserts.push((id, vals));
-    }
+        Some((id, values))
+    })?;
     Some(TransformTail {
-        whole,
+        whole: flags & 1 != 0,
         removals,
         upserts,
     })

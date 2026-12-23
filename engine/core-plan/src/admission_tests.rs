@@ -248,6 +248,11 @@ fn indexed_repeated_bindings_keep_exact_counts_sites_and_fail_closed_verdicts() 
         b.node(NodeType::Text as u8, Some(root), None, i, &row, &[], None);
     }
     let stateful = b.finish().unwrap();
+    let a = without_load_slot().admit(&stateful).unwrap();
+    assert_eq!(a.missing.get("evaluator.body-unlinked"), Some(&10));
+}
+
+fn without_load_slot() -> Links {
     const PROD: Product = Product {
         flex: true,
         grid: true,
@@ -264,16 +269,97 @@ fn indexed_repeated_bindings_keep_exact_counts_sites_and_fail_closed_verdicts() 
             Err("unlinked".into())
         }
     }
-    let unlinked_product = Links {
+    Links {
         product: Some(&PROD),
         body: Bodies {
             admits: Some(admit_without_load_slot),
             lower: reject_load_slot,
         },
         ..DYNAMIC
+    }
+}
+
+#[test]
+fn dormant_tab_checks_shared_styles_once_and_keeps_each_refusal() {
+    use std::cell::Cell;
+    thread_local! {
+        static BINDS: Cell<usize> = const { Cell::new(0) };
+    }
+    let mut plan = contract::compile(
+        r#"routes nav:
+  tab home "/"
+  tab archive "/archive"
+  notfound
+component App:
+  state wide = false
+  view:
+    column:
+      text "Ready"
+      if nav.tab == "archive":
+        text "Archived" width=(wide ? 100 : 20)
+"#,
+    )
+    .unwrap();
+    let mut node = plan.nodes.iter().last().unwrap();
+    assert!(node.arm.is_some());
+    let row = node
+        .bindings
+        .iter()
+        .map(|id| plan.binding(id))
+        .find(|b| b.is_style(StyleId::Width))
+        .unwrap();
+    const STYLES: StyleUnit = StyleUnit {
+        bind: Some(|p, b, parse| {
+            BINDS.set(BINDS.get() + 1);
+            bind_painted_style(p, b, parse)
+        }),
+        ..*DYNAMIC.styles.unwrap()
     };
-    let a = unlinked_product.admit(&stateful).unwrap();
-    assert_eq!(a.missing.get("evaluator.body-unlinked"), Some(&10));
+    let links = Links {
+        styles: Some(&STYLES),
+        ..DYNAMIC
+    };
+    for _ in 0..128 {
+        node.order += 1;
+        node.bindings.start = plan.bindings.len() as u32;
+        node.bindings.len = 1;
+        plan.bindings.to_mut().push(row);
+        plan.nodes.to_mut().push(node);
+    }
+    BINDS.set(0);
+    let report = links.admit(&plan).unwrap();
+    assert!(report.missing.is_empty(), "{:?}", report.missing);
+    assert_eq!(report.used["style.width"], 129);
+    assert_eq!(BINDS.get(), 1);
+
+    let unlinked = without_load_slot().admit(&plan).unwrap();
+    // The guard and all 129 widths read a slot.
+    assert_eq!(
+        unlinked.missing,
+        Counts::from([("evaluator.body-unlinked".into(), 130)])
+    );
+
+    let id = plan.bindings.len() - 1;
+    plan.bindings.to_mut()[id].id = StyleId::Display as u16;
+    let report = links.admit(&plan).unwrap();
+    assert_eq!(
+        report.missing,
+        Counts::from([
+            ("regions.style-binding.computed".into(), 1),
+            ("style-binding.computed".into(), 1),
+        ])
+    );
+
+    plan.bindings.to_mut()[id] = row;
+    let mut body = plan.code_at(row.expr).to_vec();
+    body[1..5].copy_from_slice(&u32::MAX.to_le_bytes());
+    plan.bindings.to_mut()[id].expr.offset = plan.code_len() as u32;
+    plan.code_mut().extend(body);
+    let operand = plan.validate().unwrap_err();
+    assert_eq!(
+        links.admit(&plan).unwrap_err(),
+        format!("invalid format-7 plan: {operand}")
+    );
 }
 
 #[test]
@@ -391,6 +477,50 @@ component App:
         missing(AdmissionHost::UIKit, &seeded).get("value.prop.navigationGrabber"),
         Some(&1)
     );
+}
+
+#[test]
+fn adaptive_panel_reserves_detents_for_the_uikit_sheet() {
+    let plan = |mode: &str, heights: &str, role: &str| {
+        contract::compile(&format!(
+            r#"component App:
+  view:
+    column:
+      button "Open" popovertarget="panel"
+      column id="panel" popover="{mode}" {role} {heights} navigationGrabber="visible":
+        button "Close" popovertarget="panel" popovertargetaction="hide"
+"#
+        ))
+        .unwrap()
+    };
+    let supports = |p: &Plan, host| {
+        let gaps = DYNAMIC.admit_on(host, p, |_, _| {}).unwrap().missing;
+        !gaps
+            .keys()
+            .any(|k| k.contains("navigationDetent") || k.contains("navigationGrabber"))
+    };
+    use AdmissionHost::*;
+    for mode in ["manual", "auto"] {
+        let p = plan(mode, r#"navigationDetent="medium large""#, "");
+        assert!(supports(&p, UIKit));
+        assert_eq!(supports(&p, Portable), !cfg!(exact_native));
+        for host in [AppKit, Gtk, AndroidCanvas] {
+            assert!(!supports(&p, host));
+        }
+        for invalid in [
+            "",
+            r#"navigationDetent="""#,
+            r#"navigationDetent="fit-content""#,
+        ] {
+            for host in [UIKit, Portable] {
+                assert!(!supports(&plan(mode, invalid, ""), host));
+            }
+        }
+        assert!(!supports(
+            &plan(mode, r#"navigationDetent="large""#, r#"role="menu""#),
+            UIKit
+        ));
+    }
 }
 
 #[test]
@@ -660,6 +790,28 @@ fn seeded_desktop_audio_requires_its_own_presenter() {
     assert!(admits(movies, audio));
     let video = audio.replace("audio ", "video ");
     assert!(admits(movies, &video));
+    let speed = Links {
+        native: Some(&const { native_tables::NativeTables::DESKTOP_VIDEO.with_media_rate(true) }),
+        ..DYNAMIC
+    };
+    let adjustable = Links {
+        native: Some(&const { native_tables::NativeTables::DESKTOP_VIDEO.with_media_volume(true) }),
+        ..DYNAMIC
+    };
+    assert!(!admits(speed, r#"button "Go" ratechange=finish"#));
+    for leaf in [audio, &video] {
+        let quiet = format!("{leaf} volume=0.25 muted=paused");
+        assert!(!admits(movies, &quiet));
+        assert!(admits(adjustable, &quiet));
+        assert!(!admits(adjustable, &format!("{quiet} loop=true")));
+        let fast = format!("{leaf} playbackRate=1.5");
+        assert!(!admits(adjustable, &fast));
+        assert!(admits(speed, &fast));
+        let reported = format!("{fast} ratechange=finish");
+        assert!(admits(speed, &reported));
+        assert!(!admits(adjustable, &reported));
+        assert!(!admits(speed, &quiet));
+    }
     let timed = Links {
         native: Some(&const { native_tables::NativeTables::DESKTOP_VIDEO.with_media_time(true) }),
         ..DYNAMIC
@@ -711,5 +863,68 @@ fn seeded_desktop_audio_requires_its_own_presenter() {
         r#"image "plant.png" error=reject"#,
     ] {
         assert!(!admits(links, leaf), "{leaf}");
+    }
+}
+
+#[test]
+fn android_pan_needs_one_drag_owner() {
+    let source = r#"component App:
+  state x = 0
+  action shift(dx: number, dy: number):
+    x = x + dx
+  view:
+    view pan=shift
+"#;
+    for extra in [
+        "",
+        r#" gesture="swipe(both, knee=28, commit=56)""#,
+        r#" reorderFor="items""#,
+        r#" heightDragFor="sheet""#,
+        r#" transformDragFor="photo""#,
+    ] {
+        let plan =
+            contract::compile(&source.replace("pan=shift", &format!("pan=shift{extra}"))).unwrap();
+        let check = DYNAMIC
+            .admit_on(AdmissionHost::AndroidCanvas, &plan, |_, _| {})
+            .unwrap();
+        if extra.is_empty() {
+            assert!(check.missing.is_empty(), "{:?}", check.missing);
+            assert_eq!(presentation::resolve(&plan)[0].1.touch, 4);
+        } else {
+            assert_eq!(
+                check.missing.get("handlers.pan-target"),
+                Some(&1),
+                "{extra}"
+            );
+        }
+    }
+}
+
+#[cfg(exact_native)]
+#[test]
+fn viewport_fit_can_follow_the_top_route_only_with_valid_results() {
+    let missing = |yes: &str, no: &str| {
+        let plan = contract::compile(&format!(
+            r#"routes nav
+  contained "/"
+  covered "/covered"
+component App
+  view
+    main viewport-fit=(top(nav).name == "covered" ? "{yes}" : "{no}")
+      text "Reading"
+"#
+        ))
+        .unwrap();
+        DYNAMIC
+            .admit_on(AdmissionHost::UIKit, &plan, |_, _| {})
+            .unwrap()
+            .missing
+    };
+    for fallback in ["auto", "contain"] {
+        let gaps = missing("cover", fallback);
+        assert!(gaps.is_empty(), "{gaps:?}");
+    }
+    for (yes, no) in [("unknown", "auto"), ("cover", "unknown")] {
+        assert_eq!(missing(yes, no).get("value.prop.viewportFit"), Some(&1));
     }
 }

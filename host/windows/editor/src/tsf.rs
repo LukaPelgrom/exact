@@ -516,7 +516,15 @@ impl Store {
     }
 
     pub fn submit_target(&self) -> Option<(crate::Field, u64)> {
-        if self.multiline || self.read_only {
+        if self.multiline {
+            return None;
+        }
+        self.command_target()
+    }
+
+    /// Bind an editor command to the exact unlocked draft after text services.
+    pub fn command_target(&self) -> Option<(crate::Field, u64)> {
+        if self.read_only {
             return None;
         }
         let target = self.edit_target()?;
@@ -573,6 +581,10 @@ impl Store {
         let doc = self.document.borrow();
         let range = doc.chars(&doc.selection()).map_err(position)?;
         Ok(doc.text.slice(range).into())
+    }
+
+    pub fn has_pending_edits(&self) -> bool {
+        !self.edits.try_borrow().is_ok_and(|edits| edits.is_empty())
     }
 
     pub fn take_edits(&self) -> Vec<Edit> {

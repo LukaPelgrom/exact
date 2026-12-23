@@ -14,20 +14,17 @@ impl Drop for Watch {
     }
 }
 
-fn update(settings: &UISettings, targets: &Targets) -> bool {
-    let Ok(c) = settings.GetColorValue(UIColorType::Foreground) else {
-        return false;
-    };
+pub fn app_dark_mode(settings: &UISettings) -> Option<bool> {
+    let c = settings.GetColorValue(UIColorType::Foreground).ok()?;
     // Windows uses a light foreground for dark apps.
-    let dark = 5 * u16::from(c.G) + 2 * u16::from(c.R) + u16::from(c.B) > 8 * 128;
-    targets.dark.swap(dark, Ordering::AcqRel) != dark
+    Some(5 * u16::from(c.G) + 2 * u16::from(c.R) + u16::from(c.B) > 8 * 128)
 }
 
-pub(super) unsafe fn watch(
-    hwnd: HWND,
-    targets: Targets,
-    tx: Weak<Sender<Message>>,
-) -> Option<Watch> {
+fn update(settings: &UISettings, targets: &Targets) -> bool {
+    app_dark_mode(settings).is_some_and(|dark| targets.dark.swap(dark, Ordering::AcqRel) != dark)
+}
+
+pub(super) unsafe fn watch(targets: Targets, tx: Weak<Sender<Message>>) -> Option<Watch> {
     let settings = UISettings::new().ok()?;
     let window = targets.clone();
     let changed = TypedEventHandler::<UISettings, _>::new(move |source, _| {
@@ -41,11 +38,14 @@ pub(super) unsafe fn watch(
     });
     let cookie = settings.ColorValuesChanged(&changed).ok();
     update(&settings, &targets);
+    Some(Watch(settings, cookie?))
+}
+
+pub(super) unsafe fn title_bar(hwnd: HWND) {
     DwmSetWindowAttribute(
         hwnd,
         DWMWA_USE_IMMERSIVE_DARK_MODE as u32,
         (&1i32 as *const i32).cast(),
         4,
     );
-    Some(Watch(settings, cookie?))
 }

@@ -185,7 +185,7 @@ fn drawn(baked: &Path, case: Case, add: Add) -> Option<Vec<u8>> {
 /// every byte.
 fn line(name: &str, picture: &[u8]) -> String {
     let mut found = [u32::MAX, u32::MAX, 0, 0];
-    for (i, p) in picture.chunks_exact(4).enumerate() {
+    for (i, p) in picture.as_chunks::<4>().0.iter().enumerate() {
         if p[3] != 0 && p[..3] != [0, 0, 0] {
             let (x, y) = (i as u32 % SIDE, i as u32 / SIDE);
             found = [
@@ -249,7 +249,10 @@ fn a_named_rectangle_is_drawn_about_its_stated_pivot() {
         let Some(file) = drawn(&out, case(false), add) else {
             return;
         };
-        assert!(file.chunks_exact(4).any(|p| p[..3] != [0, 0, 0]), "drawn");
+        assert!(
+            file.as_chunks::<4>().0.iter().any(|p| p[..3] != [0, 0, 0]),
+            "drawn"
+        );
         assert_eq!(
             Some(file),
             drawn(&out, case(true), add),

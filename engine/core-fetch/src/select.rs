@@ -801,17 +801,7 @@ impl<'b, P: Numbers> Reader<'b, P> {
 pub(crate) fn identical(a: &Value, b: &Value) -> bool {
     #[cfg(test)]
     crate::listed::tests::compared();
-    match (a, b) {
-        (Value::List(a), Value::List(b)) | (Value::Record(a), Value::Record(b)) => {
-            exact_plan::Items::ptr_eq(a, b)
-        }
-        (Value::Number(a), Value::Number(b)) => a.to_bits() == b.to_bits(),
-        (Value::Bool(a), Value::Bool(b)) => a == b,
-        (Value::Unit, Value::Unit) => true,
-        (Value::Option(None), Value::Option(None)) => true,
-        (Value::Option(Some(a)), Value::Option(Some(b))) => std::rc::Rc::ptr_eq(a, b),
-        _ => Value::same_str(a, b),
-    }
+    exact_core_data::same(a, b)
 }
 
 /// Sign-preserving structural equality used to resync a shifted list element to a held

@@ -1,9 +1,13 @@
+<!-- Published on exact.expo.dev. Keep contributor notes, LLPs, and checklists in README.md or issues/. -->
+
 # Recipe: a chat thread
 
-A transcript open at its newest message, over a composer.
+Show a chat transcript that opens at its newest message, with a composer that stays above the keyboard.
+
+**Targets** iOS, Android, macOS
 
 ```contract
-routes nav
+routes nav:
   home "/"
 
 type Message = {
@@ -16,62 +20,86 @@ type Reply = {
   error: string,
 }
 
-component Chat
+source loadThread() -> Message[]:
+  url "https://chat.example/messages"
+
+source sendMessage(body: string) -> Reply:
+  url "https://chat.example/messages"
+  method "POST"
+  body json
+
+component Chat:
   state draft = ""
   resource thread = loadThread() as shape Message[] else empty()
   mutation sent as shape Reply refreshes thread then toEnd
   derive lastId = match thread.at(-1) { case some(m) => m.id, case none => "" }
-  action edit(v: string)
+  action edit(v: string):
     draft = v
-  action post
-    if draft.trim() != "" && !pending(sent)
+  action post:
+    if draft.trim() != "" && !pending(sent):
       send sent = sendMessage(draft.trim())
       draft = ""
     focus("composer")
-  action toEnd
+  action toEnd:
     scrollIntoView("transcript", lastId, block="end")
-  view
-    main navigationKey=`${top(nav).id}` interactive-widget="resizes-content" width="100%" height="100%"
-      for e in stack(nav) key=e.id
-        column navigationKey=`${e.id}` navigationScroll="transcript" position="absolute" inset=0
-          header
+  view:
+    main navigationKey=`${top(nav).id}` interactive-widget="resizes-content" width="100%" height="100%":
+      for e in stack(nav) key=e.id:
+        column navigationKey=`${e.id}` navigationScroll="transcript" position="absolute" inset=0:
+          header:
             h2 "One"
-          list id="transcript" listStyle="none" virtualized=true scroll-start="end" scrollFollowEnd=true flex=1 min-height=0
-            for m in thread key=m.id
-              row justify-content=(m.mine ? "flex-end" : "flex-start") padding="3px 12px"
-                text m.body padding="8px 12px" border-radius=18 max-width="75%" white-space="pre-wrap" overflow-wrap="break-word"
-                  background-color=(m.mine ? "AccentColor" : "-exact-fill") color=(m.mine ? "AccentColorText" : "-exact-label")
+          list id="transcript" listStyle="none" virtualized=true scroll-start="end" scrollFollowEnd=true flex=1 min-height=0:
+            for m in thread key=m.id:
+              row justify-content=(m.mine ? "flex-end" : "flex-start") padding="3px 12px":
+                text m.body padding="8px 12px"
+                  border-radius=18
+                  max-width="75%"
+                  white-space="pre-wrap"
+                  overflow-wrap="break-word"
+                  background-color=(m.mine ? "AccentColor" : "-exact-fill")
+                  color=(m.mine ? "AccentColorText" : "-exact-label")
                   testId=`message-${m.id}`
-          row align-items="flex-end" margin="6px 12px" padding="0 4px 0 12px" border-radius=20
+          row align-items="flex-end"
+            margin="6px 12px"
+            padding="0 4px 0 12px"
+            border-radius=20
             border="1px solid -exact-separator"
-            textarea id="composer" value=draft input=edit rows=1 field-sizing="content" max-height=140
-              placeholder="Message" aria-label="Message" testId="composer" flex=1 min-width=0 padding="12px 0"
-              border="none" background-color="transparent"
-            button press=post disabled=(draft.trim() == "" || pending(sent)) buttonStyle="filled" margin="4px 0"
-              retainFocus=true aria-label="Send" testId="send"
+            textarea id="composer"
+              value=draft
+              input=edit
+              rows=1
+              field-sizing="content"
+              max-height=140
+              placeholder="Message"
+              aria-label="Message"
+              testId="composer"
+              flex=1
+              min-width=0
+              padding="12px 0"
+              border="none"
+              background-color="transparent"
+            button press=post
+              disabled=(draft.trim() == "" || pending(sent))
+              buttonStyle="filled"
+              margin="4px 0"
+              retainFocus=true
+              aria-label="Send"
+              testId="send"
               image "symbol:send"
 ```
 
-```ts
-import type { Message, Reply } from './app.contract.d.ts';
-
-export const grants = '';
-
-const messages: Message[] = [];
-
-export function loadThread(): Message[] {
-  return messages;
-}
-
-export function sendMessage(body: string): Reply {
-  messages.push({ id: String(messages.length + 1), body, mine: true });
-  return { error: '' };
-}
-```
+Point both sources at your chat service. The GET returns an array of messages.
+The POST sends `{"body":"…"}` and returns `{"error":""}`. The app then reads the
+thread again.
 
 ```contract-test
-test "a send lands"
+answer fetch "https://chat.example/messages" method GET with 200 []
+answer fetch "https://chat.example/messages" method POST with 200 { "error": "" }
+
+test "a send lands":
+  clock data
   type "composer" "Yes, at noon"
+  answer fetch "https://chat.example/messages" method GET with 200 [{ "id": "1", "body": "Yes, at noon", "mine": true }]
   tap "send"
   clock data
   expect text "composer" == ""
@@ -79,5 +107,5 @@ test "a send lands"
 ```
 
 - `interactive-widget` keeps the composer over the keyboard; Send keeps it up.
-- A send scrolls to the end; `scrollFollowEnd` follows only from there. Paging: [chat pattern](../patterns/chat/app.contract) (`contract vocab chat`).
+- A send scrolls to the end; `scrollFollowEnd` follows only from there.
 - `pre-wrap` keeps line breaks; `break-word` breaks a URL. Yours: no name; groups name others'.

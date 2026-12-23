@@ -352,6 +352,18 @@ impl Loader<'_, '_> {
         {
             issues.add("contract-module-target-unsupported", "/dataActor", reason);
         }
+        if let Some(host) = target.filter(|_| manifest.frame_health_core()) {
+            let minimum = manifest.json["host"]["ios"]["minimumOS"]
+                .as_str()
+                .and_then(|version| version.split('.').next()?.parse::<u32>().ok());
+            if host != "ios" || minimum.is_none_or(|major| major < 18) {
+                issues.add(
+                    "contract-module-target-unsupported",
+                    "/frame_health/mode",
+                    format!("Cannot collect frame_health on {host} with this manifest. Set frame_health.mode to \"off\" or build for iOS with host.ios.minimumOS of 18.0 or later."),
+                );
+            }
+        }
         if let (Some("ios"), Some(parts)) = (target, manifest.json["launch"].as_array()) {
             for (index, part) in parts.iter().enumerate() {
                 let Some(name) = part.as_str() else { continue };
@@ -685,7 +697,7 @@ impl Loader<'_, '_> {
             }
         }
         if let Some(module) = data_module.filter(|_| primary) {
-            if let Err(errors) = self.load_data_packages(module) {
+            if let Err(errors) = self.load_data_packages(module, target) {
                 self.edge_errors.extend(errors);
             }
         }

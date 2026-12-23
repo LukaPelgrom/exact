@@ -337,8 +337,12 @@ fn measurement_header_packs_the_line_limit_without_aliasing_text_or_flags() {
         }
     }
     let mut headers = std::collections::HashSet::new();
-    for text in ["", "A\0", "文🌱"] {
-        for max_lines in [0, 1, 2, line_limit(WhiteSpace::Normal as u32, u32::MAX)] {
+    let mut limits = vec![0, 1, 2, line_limit(WhiteSpace::Normal as u32, u32::MAX)];
+    if cfg!(any(exact_text_box, not(exact_native))) {
+        limits.extend([ALPHABETIC_END, ALPHABETIC_END | 2]);
+    }
+    for text in ["", "A", "A\0", "文🌱"] {
+        for &max_lines in &limits {
             for (italic, tabular) in [(false, false), (true, false), (false, true), (true, true)] {
                 let key = MeasureKey {
                     text: Cow::Borrowed(text),

@@ -657,8 +657,11 @@ fn applier_fix_seeds() -> Result<()> {
     .concat();
     for (seed, diagnostic) in [
         ("", ""),
-        ("lifts-stack-outside-wrapper", "point press hits"),
-        ("leaves-loose-paint-behind", "surface pixel"),
+        (
+            "lifts-stack-outside-wrapper",
+            "press node 3 has no visible centre",
+        ),
+        ("leaves-loose-paint-behind", "surface pixel node 3"),
         ("cuts-curved-border", "web paint"),
         ("misses-removed-scroll-ancestor", "fresh mount differs"),
         ("box-swallows-press", "hit:"),
@@ -692,6 +695,16 @@ fn applier_fix_seeds() -> Result<()> {
         );
         if seed.is_empty() {
             assert!(failures.is_empty(), "{}", failures.join("\n"));
+        } else if seed == "leaves-loose-paint-behind" {
+            for case in &cases {
+                let name = case["name"].as_str().unwrap();
+                assert!(
+                    failures
+                        .iter()
+                        .any(|e| e.starts_with(name) && e.contains(diagnostic)),
+                    "{seed} escaped {name}: {failures:?}"
+                );
+            }
         } else {
             assert!(
                 failures.iter().any(|e| e.contains(diagnostic)),

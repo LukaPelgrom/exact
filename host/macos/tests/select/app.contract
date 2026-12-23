@@ -2,10 +2,13 @@ component Pickup:
   state destination = "east"
   state closed = true
   state locked = false
+  state swapped = false
   action lock:
     locked = !locked
   action changeHours:
     closed = !closed
+  action swapKeys:
+    swapped = !swapped
   view:
     column width="24rem":
       select bind=destination disabled=locked aria-label="Pickup" width="16rem" height="3rem" testId="pickup":
@@ -14,8 +17,11 @@ component Pickup:
         option (closed ? "Park closed" : "Park open") value="park" disabled=closed
         option value="" "No pickup"
         option "Museum" disabled=closed
+        option value=(swapped ? "が" : "が") "A"
+        option value=(swapped ? "が" : "が") "B"
       button press=changeHours aria-label="Hours" width="12rem" height="3rem" testId="hours":
         text "Hours"
       button press=lock aria-label="Lock" width="12rem" height="3rem" testId="lock":
         text "Lock"
+      button "Swap keys" press=swapKeys aria-label="Swap keys"
       text ("Destination " + destination)

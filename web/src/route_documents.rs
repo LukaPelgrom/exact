@@ -98,6 +98,9 @@ pub(crate) fn project(
     let mut development_scripts = BTreeMap::<String, Vec<&str>>::new();
     let mut tab_cache = BTreeMap::new();
     let mut list_hint_cache = list_hint::Cache::default();
+    let can_share_url_reader =
+        census.data_regions && static_pages::has_static_pages(plan) && !routes::stateful(plan);
+    let mut last_reader: Option<(String, String)> = None;
     // Parameterized pages share derive values and handler facts by route shape.
     let mut split_facts = std::collections::HashMap::new();
     let mut session_derives = None;
@@ -118,13 +121,18 @@ pub(crate) fn project(
             .cloned()
             .collect::<std::collections::BTreeSet<_>>();
         let starting = timed();
-        let runner = plan.boot(url);
+        // Only the booted view tells us which live styles are mounted. A style
+        // in an inactive branch can still leave the page adopting rows by key.
+        let ordinals = shared.tx_split && (pattern_shell || url_inputs::needed(plan))
+            || shared.base_live && resource::adopts_by_key(plan, options.development);
+        let runner = plan.boot_document(url, ordinals);
         crate::finish_edit(
             starting,
             "boot route",
             || json!({"route":url,"nodes":plan.nodes.len()}),
         );
         let projecting = timed();
+        let mut share_url_reader = false;
         let (mut page, route_proof, route_draws, own_selection, tx_doc) = runner
             .and_then(|mut runner| {
                 if !readers.is_empty() {
@@ -251,6 +259,8 @@ pub(crate) fn project(
                 let mut tx_doc = None;
                 if split {
                     projection_plan.facts.tx_split = true;
+                    projection_plan.facts.variable_address = shared.shells.contains(file)
+                        || crate::url_inputs::in_view(&projection_plan);
                     let arms = route_arms.as_ref().unwrap();
                     let (derives, has_reactive_each, has_cold_handlers) =
                         split_facts.get(arms).cloned().unwrap_or_else(|| {
@@ -279,6 +289,11 @@ pub(crate) fn project(
                         .get_or_insert_with(|| region_tx::constant_derives(plan, &runner))
                         .clone();
                 }
+                // A shared reader cannot rely on a document's class names.
+                // Emit inline styles in both the initial markup and its patches.
+                share_url_reader = can_share_url_reader && live_page;
+                let classes = census.css_sheet.enabled;
+                census.css_sheet.enabled &= !share_url_reader;
                 let mut page = projection::project_plan(
                     projection_plan,
                     &runner,
@@ -292,6 +307,7 @@ pub(crate) fn project(
                             && (shared.development_view || activates && snapshot.is_none()),
                     ),
                 )?;
+                census.css_sheet.enabled = classes;
                 if census.shared_region_url && pattern_shell && page.activation_view.is_some() {
                     page.region_draft = Some(
                         regions::Draft::settled(plan, &runner).map_err(projection::unsupported)?,
@@ -408,11 +424,8 @@ pub(crate) fn project(
         }
         layout_css.push_str(html_css(pointer, HtmlCss::StyleElement).as_ref());
         layout_css.push_str(html_css(&page.part_style, HtmlCss::StyleElement).as_ref());
-        let sheets = if census.embed.is_none() && census.fragment.is_none() {
-            routes::split::sheet_style(plan)
-        } else {
-            ""
-        };
+        let whole = census.embed.is_none() && census.fragment.is_none();
+        let sheets = pick(whole, routes::split::sheet_style(plan));
         layout_css.push_str(sheets);
         layout_css.push_str(html_css(&page.animation_style, HtmlCss::StyleElement).as_ref());
         layout_css.push_str(html_css(&page.grouped_style, HtmlCss::StyleElement).as_ref());
@@ -460,6 +473,24 @@ pub(crate) fn project(
         if !viewport.is_empty() {
             page.html.insert_str(0, &viewport);
         }
+        // A live URL read includes the entire slug list. Share it before retaining
+        // the documents so neither memory nor published bytes grow quadratically.
+        if share_url_reader && !page.activation.is_empty() {
+            if last_reader
+                .as_ref()
+                .is_none_or(|(js, _)| js != &page.activation)
+            {
+                last_reader = output::session_asset(&page.activation).map(|(path, tag, script)| {
+                    out.files.entry(path).or_insert_with(|| script.to_vec());
+                    (page.activation.clone(), tag)
+                });
+            }
+            if let Some((_, tag)) = &last_reader {
+                page.html.truncate(page.html.len() - page.activation.len());
+                page.html.push_str(tag);
+                page.activation.clone_from(tag);
+            }
+        }
         let html = if let Some(embed) = &census.embed {
             embed_build::bundle_module(plan, &page, &root_css, embed, census.app_id.as_deref())
                 .map_err(projection::unsupported)?
@@ -468,7 +499,7 @@ pub(crate) fn project(
         } else {
             if page.boot.split.is_some() || page.boot.cold {
                 page.boot.cold &= viewport.is_empty();
-                page.boot.launch = !page.request_head.html.is_empty();
+                page.boot.launch = page.request_head.external;
                 census.boots.insert(file.clone(), page.boot);
             }
             output::open_document(
@@ -605,6 +636,15 @@ pub(crate) fn threads(
     available.min(8).min(shared.routes.len() / 4)
 }
 
+/// The stack of a projection thread: Rust's 2 MiB default, or more when `RUST_MIN_STACK`
+/// asks for more. A smaller request is not honoured, so the nesting a publication
+/// reaches does not depend on the environment (LLP 1223.001 D1).
+fn projection_stack() -> usize {
+    let asked = std::env::var("RUST_MIN_STACK").ok();
+    let asked = asked.and_then(|bytes| bytes.parse().ok());
+    asked.unwrap_or(0).max(2 << 20)
+}
+
 /// Projects the routes on `threads` threads, each over a contiguous run of routes.
 pub(crate) fn project_parallel(
     shared: &Shared<'_>,
@@ -624,6 +664,7 @@ pub(crate) fn project_parallel(
     #[cfg(all(test, debug_assertions))]
     let work = &census.publication_work.routing;
     let chunk = shared.routes.len().div_ceil(threads);
+    let stack = projection_stack();
     let results = std::thread::scope(|scope| {
         let handles = shared
             .routes
@@ -631,7 +672,8 @@ pub(crate) fn project_parallel(
             .enumerate()
             .map(|(thread, docs)| {
                 let (routing, checked_locations) = (&routing, &checked_locations);
-                scope.spawn(move || {
+                let worker = std::thread::Builder::new().stack_size(stack);
+                let run = move || {
                     let mut plan = plan::Plan::with_facts(raw, facts());
                     #[cfg(all(test, debug_assertions))]
                     if let Some(work) = work {
@@ -658,7 +700,9 @@ pub(crate) fn project_parallel(
                     let mut part = Out::default();
                     project(shared, &plan, &mut census, docs, alone, &mut part)?;
                     Ok((part, census.into_worker_delta()))
-                })
+                };
+                let handle = worker.spawn_scoped(scope, run);
+                handle.expect("a route projection thread starts")
             })
             .collect::<Vec<_>>();
         handles

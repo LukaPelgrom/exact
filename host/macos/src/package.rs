@@ -1,6 +1,7 @@
 //! Mac release publication (LLP 1258.002). All fallible packaging takes place
 //! beside the destination before any previous product is exchanged.
-use crate::MacosProduct;
+use crate::{build::APPLE_SIGN_IN_PROFILE, MacosProduct};
+use exact_apple_tool::reject_if;
 use serde::{Deserialize, Serialize};
 use std::{
     fs,
@@ -48,10 +49,8 @@ impl ReleaseOptions<'_> {
         } else {
             json!(self.host_pack)
         };
-        result["dsym_archive"] = json!(product
-            .dsym_archive
-            .as_ref()
-            .map(|p| p.display().to_string()));
+        let display = |p: &PathBuf| p.display().to_string();
+        result["dsym_archive"] = json!(product.dsym_archive.as_ref().map(display));
         result["hardened_runtime"] =
             json!(package.map_or(product.hardened_runtime, |p| p.hardened_runtime));
         if let Some(package) = package {
@@ -59,6 +58,11 @@ impl ReleaseOptions<'_> {
             result["dmg"] = json!(dmg.to_string());
             result["dmg_bytes"] = json!(package.dmg_bytes);
             summary.push_str(&format!(" + {dmg}"));
+        }
+        if let Some(path) = &product.entitlements_path {
+            result["entitlements_path"] = json!(display(path));
+            result["steps"] = json!([APPLE_SIGN_IN_PROFILE]);
+            summary.push_str(&format!(" + {}\n{APPLE_SIGN_IN_PROFILE}", path.display()));
         }
         summary
     }
@@ -77,28 +81,32 @@ pub(super) fn private_stage(dir: &Path, prefix: &str) -> Result<tempfile::TempDi
         .map_err(|e| format!("stage artifacts in {}: {e}", dir.display()))
 }
 
+// Preserve non-UTF-8 paths among the flags and check each tool's exit status.
+macro_rules! run_tool {
+    ($name:literal $(, $arg:expr)+ => $op:literal) => {
+        $crate::package::checked(
+            std::process::Command::new(concat!("/usr/bin/", $name))$(.arg($arg))+,
+            $op,
+        )
+    };
+}
+pub(super) use run_tool;
+
 pub(super) fn checked(cmd: &mut Command, op: &str) -> Result<Output, String> {
     let output = cmd
         .stdin(Stdio::null())
         .output()
         .map_err(|e| format!("{op}: {e}"))?;
-    if !output.status.success() {
-        return Err(format!(
-            "{op} ({}): {}",
-            output.status,
-            String::from_utf8_lossy(&output.stderr).trim()
-        ));
-    }
+    reject_if!(!output.status.success() =>
+        "{op} ({}): {}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr).trim());
     Ok(output)
 }
 
 pub(super) fn verify(path: &Path) -> Result<(), String> {
-    checked(
-        Command::new("/usr/bin/codesign")
-            .args(["--verify", "--deep", "--strict"])
-            .arg(path),
-        "verify signature with codesign",
-    )?;
+    run_tool!("codesign", "--verify", "--deep", "--strict", path =>
+        "verify signature with codesign")?;
     Ok(())
 }
 
@@ -110,12 +118,9 @@ fn accepted(response: &[u8]) -> Result<(), String> {
     }
     let reply: Submission = serde_json::from_slice(response)
         .map_err(|e| format!("notarytool returned no usable submission result: {e}"))?;
-    if reply.id.trim().is_empty() || reply.status != "Accepted" {
-        return Err(format!(
-            "notarization status {} for submission {}. Inspect the submission with xcrun notarytool log",
-            reply.status, reply.id
-        ));
-    }
+    reject_if!(reply.id.trim().is_empty() || reply.status != "Accepted" =>
+        "notarization status {} for submission {}. Inspect the submission with xcrun notarytool log",
+        reply.status, reply.id);
     Ok(())
 }
 
@@ -124,37 +129,16 @@ pub(super) fn notarize(item: &Path, profile: &str) -> Result<(), String> {
     let mut upload = item.to_owned();
     if is_app {
         upload.set_extension("zip");
-        checked(
-            Command::new("/usr/bin/ditto")
-                .args(["-c", "-k", "--keepParent"])
-                .arg(item)
-                .arg(&upload),
-            "prepare app for notarization",
-        )?;
+        run_tool!("ditto", "-c", "-k", "--keepParent", item, &upload =>
+            "prepare app for notarization")?;
     }
-    let result = checked(
-        Command::new("/usr/bin/xcrun")
-            .args(["notarytool", "submit"])
-            .arg(&upload)
-            .args([
-                "--keychain-profile",
-                profile,
-                "--wait",
-                "--timeout",
-                "30m",
-                "--output-format",
-                "json",
-            ]),
-        "submit for notarization",
-    )?;
+    let result = run_tool!("xcrun", "notarytool", "submit", &upload, "--keychain-profile", profile,
+        "--wait", "--timeout", "30m", "--output-format", "json" =>
+        "submit for notarization")?;
     accepted(&result.stdout)?;
     for action in ["staple", "validate"] {
-        checked(
-            Command::new("/usr/bin/xcrun")
-                .args(["stapler", action])
-                .arg(item),
-            "apply and validate notarization ticket",
-        )?;
+        run_tool!("xcrun", "stapler", action, item =>
+            "apply and validate notarization ticket")?;
     }
     verify(item)
 }
@@ -195,25 +179,29 @@ fn run_disk_image(cmd: &mut Command, workspace: &Path, timeout: Duration) -> Res
     }
 }
 
+pub(super) fn identity(value: Option<&str>) -> Option<&str> {
+    value.map(str::trim).filter(|id| !id.is_empty())
+}
+
 /// Also used by callers that already built a signed bundle.
 pub fn package_dmg(
     product: &MacosProduct,
     out_dir: &Path,
     signing_identity: Option<&str>,
 ) -> Result<MacosPackage, String> {
-    stage_image(product, out_dir, signing_identity, None)
+    stage_image(product, out_dir, identity(signing_identity), None)
 }
 
 pub(super) fn stage_image(
     product: &MacosProduct,
     out_dir: &Path,
-    signing_identity: Option<&str>,
+    identity: Option<&str>,
     notary: Option<&str>,
 ) -> Result<MacosPackage, String> {
-    if !cfg!(target_os = "macos") {
-        return Err("packaging a macOS .dmg requires macOS".into());
-    }
-    let identity = signing_identity.map(str::trim).filter(|s| !s.is_empty());
+    reject_if!(!cfg!(target_os = "macos") =>
+        "packaging a macOS .dmg requires macOS");
+    reject_if!(product.entitlements_path.is_some() && identity.is_some() =>
+        crate::build::BuildError::AppleSignIn.to_string());
     let stem = product
         .bundle
         .file_stem()
@@ -225,29 +213,15 @@ pub(super) fn stage_image(
     let stage = tmp.path().join("contents");
     fs::create_dir(&stage).map_err(|e| e.to_string())?;
     let staged_app = stage.join(format!("{stem}.app"));
-    checked(
-        Command::new("/usr/bin/ditto")
-            .arg(&product.bundle)
-            .arg(&staged_app),
-        "stage app for disk image",
-    )?;
+    run_tool!("ditto", &product.bundle, &staged_app =>
+        "stage app for disk image")?;
     if product.signed || product.hardened_runtime {
         verify(&staged_app)?;
     }
     if let Some(id) = identity.filter(|_| !product.hardened_runtime) {
-        checked(
-            Command::new("/usr/bin/codesign")
-                .args([
-                    "--force",
-                    "--options",
-                    "runtime",
-                    "--timestamp",
-                    "--sign",
-                    id,
-                ])
-                .arg(&staged_app),
-            "sign staged app",
-        )?;
+        run_tool!("codesign", "--force", "--options", "runtime", "--timestamp",
+            "--sign", id, &staged_app =>
+            "sign staged app")?;
         verify(&staged_app)?;
     }
     #[cfg(unix)]
@@ -258,34 +232,18 @@ pub(super) fn stage_image(
     // Write HFS+ without attaching a temporary volume. The usual create
     // -srcfolder needs a mount and may hang in a headless build session.
     let raw = tmp.path().join(".source.dmg");
-    run_disk_image(
-        Command::new("/usr/bin/hdiutil")
-            .args(["makehybrid", "-hfs", "-hfs-volume-name", stem, "-o"])
-            .arg(&raw)
-            .arg(&stage),
-        tmp.path(),
-        Duration::from_secs(120),
-    )?;
-    run_disk_image(
-        Command::new("/usr/bin/hdiutil")
-            .args(["convert", "-format", "UDZO", "-o"])
-            .arg(&image)
-            .arg(&raw),
-        tmp.path(),
-        Duration::from_secs(120),
-    )?;
-    run_disk_image(
-        Command::new("/usr/bin/hdiutil").arg("verify").arg(&image),
-        tmp.path(),
-        Duration::from_secs(120),
-    )?;
+    let hdiutil = |args: &[&str], paths: &[&Path]| {
+        let mut cmd = Command::new("/usr/bin/hdiutil");
+        cmd.args(args).args(paths);
+        run_disk_image(&mut cmd, tmp.path(), Duration::from_secs(120))
+    };
+    let hybrid = ["makehybrid", "-hfs", "-hfs-volume-name", stem, "-o"];
+    hdiutil(&hybrid, &[&raw, &stage])?;
+    hdiutil(&["convert", "-format", "UDZO", "-o"], &[&image, &raw])?;
+    hdiutil(&["verify"], &[&image])?;
     if let Some(id) = identity {
-        checked(
-            Command::new("/usr/bin/codesign")
-                .args(["--force", "--timestamp", "--sign", id])
-                .arg(&image),
-            "sign disk image",
-        )?;
+        run_tool!("codesign", "--force", "--timestamp", "--sign", id, &image =>
+            "sign disk image")?;
         verify(&image)?;
     }
     if let Some(profile) = notary {

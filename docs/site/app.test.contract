@@ -1,15 +1,30 @@
 // Run `bun run gen` in docs/site first. Pass the route name to the same
 // page lookup the site uses. The browser suite checks URLs and interactions.
-use site, archivedLabelOf, latestSwitchHref, archivedSwitchHref, sidebarLabel, groupHasCurrent, overviewItem, groupHeading from "./components/navigation.contract"
+use site, recipePages, archivedLabelOf, latestSwitchHref, archivedSwitchHref, sidebarLabel, groupHasCurrent, overviewItem, groupHeading from "./components/navigation.contract"
+
+type RouteParams = {
+  slug: string,
+}
+
+type RouteState = {
+  name: string,
+  params: RouteParams,
+}
 
 routes nav:
   index "/":
+    recipe "/recipes/:slug"
     lookup "/:name"
   notfound
 
 component App:
-  derive current = top(nav).params
+  derive route = top(nav)
+  derive current = RouteState(
+    name=(route.name == "lookup" ? route.params.name : route.name),
+    params=RouteParams(slug=route.params.slug)
+  )
   members "./components/navigation.contract"
+  derive nextIsFirstRecipe = match first(recipePages) { case some(p) => page.next.href == p.path, case none => false }
   view:
     column:
       text archivedLabelOf(site, page.version) testId="archive"
@@ -22,7 +37,7 @@ component App:
         text groupHeading(g, activeGroups) testId=`heading-${g.title}`
         for i in g.items key=i.id:
           text sidebarLabel(i.title) testId=`nav-${i.route}`
-          if i.children > 0 && groupHasCurrent(i, g.items, current.name):
+          if i.children > 0 && groupHasCurrent(i, g.items, page.slug):
             text overviewItem(i).href testId=`overview-${i.route}`
       for c in page.crumbs key=c.title:
         text c.href testId=`crumb-${c.title}`
@@ -217,3 +232,24 @@ test "an unknown route in a split archive group stays missing":
   expect state missing == true
   expect state page.path == ""
   expect state activeVersion == "latest"
+
+test "the recipes index sits in the Learn tab before the first recipe":
+  at "/recipes"
+  expect state tab == "learn"
+  expect state page.path == "/docs/recipes"
+  expect text "heading-Recipes" == "Recipes"
+  expect state nextIsFirstRecipe == true
+
+test "a Latest recipe resolves by slug and switches to its Exact 2 copy":
+  at "/recipes/tabs"
+  expect state missing == false
+  expect state tab == "learn"
+  expect state page.path == "/docs/recipes/tabs"
+  expect state page.slug == "recipeTabs"
+  expect text "nav-recipeTabs" == "Tabs"
+  expect text "version-exact2" == "/docs/exact2/recipes/tabs"
+
+test "an unknown recipe slug stays missing":
+  at "/recipes/absent"
+  expect state missing == true
+  expect state page.slug == "notfound"

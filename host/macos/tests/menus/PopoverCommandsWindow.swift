@@ -1,3 +1,14 @@
+private final class WatchedMenu: NSMenu {
+  var reads = 0
+  override var items: [NSMenuItem] {
+    get {
+      reads += 1
+      return super.items
+    }
+    set { super.items = newValue }
+  }
+}
+
 extension ExactMacAppDelegate {
   @MainActor func exerciseWindow() {
     applicationDidFinishLaunching(Notification(name: NSApplication.didFinishLaunchingNotification))
@@ -34,7 +45,17 @@ extension ExactMacAppDelegate {
       bar.items.first { $0.submenu?.title == "Actions" }?.submenu?.items.first
     }
     precondition(menu() == nil)
+    let watched = bar.items.prefix(2).map { item in
+      let menu = WatchedMenu(title: item.submenu!.title)
+      item.submenu = menu
+      return menu
+    }
+    // AppKit reads a submenu while attaching it.
+    for menu in watched { menu.reads = 0 }
     window.becomeKey()
+    guard watched.allSatisfy({ $0.reads == 0 }) else {
+      fatalError("read standard items for a command without a shortcut")
+    }
     guard let item = menu(), let action = item.action, let target = item.target else {
       fatalError("missing command in key window")
     }

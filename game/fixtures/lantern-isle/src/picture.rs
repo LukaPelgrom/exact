@@ -38,9 +38,9 @@ fn surface(mesh: TriMesh3D, colour: impl Fn(Vec3) -> [u8; 4]) -> Model {
 fn cargo() -> Model {
     let record = ModelRecord::read(include_bytes!(concat!(env!("OUT_DIR"), "/crate.model")))
         .expect("baked crate");
-    let vertices = record
-        .vertices()
-        .chunks_exact(VERTEX)
+    let (rows, _) = record.vertices().as_chunks::<VERTEX>();
+    let vertices = rows
+        .iter()
         .map(|row| {
             let f = |offset| f32::from_le_bytes(row[offset..offset + 4].try_into().unwrap());
             Vertex {
@@ -49,11 +49,8 @@ fn cargo() -> Model {
             }
         })
         .collect();
-    let indices = record
-        .indices()
-        .chunks_exact(4)
-        .map(|i| u32::from_le_bytes(i.try_into().unwrap()))
-        .collect();
+    let (words, _) = record.indices().as_chunks::<4>();
+    let indices = words.iter().map(|i| u32::from_le_bytes(*i)).collect();
     model(vertices, indices)
 }
 

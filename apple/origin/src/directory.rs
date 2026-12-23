@@ -1,39 +1,22 @@
 //! The native directory, optionally measured at the store boundary.
 #[cfg(feature = "startup-probe")]
-use crate::probe::MeasuredDirectory as NativeDirectory;
-use exact_store_api::{Admission, Epoch, Refusal, StoreDirectory};
-#[cfg(not(feature = "startup-probe"))]
+use crate::probe::MeasuredDirectory as Directory;
+#[cfg(all(test, not(feature = "startup-probe")))]
+use exact_store_api::Refusal;
+#[cfg(test)]
+use exact_store_api::StoreDirectory;
 use exact_store_file_host::NativeDirectory;
-use std::path::Path;
+#[cfg(not(feature = "startup-probe"))]
+use exact_store_file_host::NativeDirectory as Directory;
 
-pub(super) struct Directory(pub NativeDirectory);
-
-impl StoreDirectory for Directory {
-    type Handle = <NativeDirectory as StoreDirectory>::Handle;
-
-    fn open_next(&self, path: &Path) -> Result<(Self::Handle, Epoch), Refusal> {
-        self.0.open_next(path)
-    }
-
-    fn open_next_when(
-        &self,
-        path: &Path,
-        admit: &mut Admission<'_>,
-    ) -> Result<Option<(Self::Handle, Epoch)>, Refusal> {
-        self.0.open_next_when(path, admit)
-    }
-
-    fn open(&self, path: &Path, epoch: Epoch) -> Result<Self::Handle, Refusal> {
-        self.0.open(path, epoch)
-    }
-
-    fn close(&self, handle: Self::Handle) -> Result<(), Refusal> {
-        self.0.close(handle)
-    }
-
-    fn destroy(&self, path: &Path) -> Result<(), Refusal> {
-        self.0.destroy(path)
-    }
+pub(super) fn native(
+    partition: u128,
+    #[cfg(feature = "startup-probe")] probe: std::sync::Arc<crate::probe::Probe>,
+) -> Directory {
+    let native = NativeDirectory::new(partition, Default::default());
+    #[cfg(feature = "startup-probe")]
+    let native = Directory(native, probe);
+    native
 }
 
 #[cfg(test)]
@@ -42,18 +25,19 @@ mod tests {
     use exact_store_api::{Batch, Durability, OpenDecision, Operation, Range, Store, StoreRead};
     use std::panic::{catch_unwind, AssertUnwindSafe};
 
+    fn partition(root: &std::path::Path, name: &str) -> (std::path::PathBuf, super::Directory) {
+        let directory = native(
+            1,
+            #[cfg(feature = "startup-probe")]
+            Default::default(),
+        );
+        (root.canonicalize().unwrap().join(name), directory)
+    }
+
     #[test]
     fn refusing_a_missing_nested_path_creates_no_directories() {
         let temp = tempfile::tempdir().unwrap();
-        let path = temp
-            .path()
-            .canonicalize()
-            .unwrap()
-            .join("missing/support/partition");
-        let native = exact_store_file_host::NativeDirectory::new(1, Default::default());
-        #[cfg(feature = "startup-probe")]
-        let native = crate::probe::MeasuredDirectory(native, Default::default());
-        let directory = Directory(native);
+        let (path, directory) = partition(temp.path(), "missing/support/partition");
         let mut calls = 0;
         assert!(directory
             .open_next_when(&path, &mut |store| {
@@ -70,15 +54,7 @@ mod tests {
     #[test]
     fn checked_open_forwards_admission_before_claiming_the_epoch() {
         let temp = tempfile::tempdir().unwrap();
-        let path = temp
-            .path()
-            .canonicalize()
-            .unwrap()
-            .join("support/partition");
-        let native = exact_store_file_host::NativeDirectory::new(1, Default::default());
-        #[cfg(feature = "startup-probe")]
-        let native = crate::probe::MeasuredDirectory(native, Default::default());
-        let directory = Directory(native);
+        let (path, directory) = partition(temp.path(), "support/partition");
 
         let mut checked_empty = false;
         let (mut store, epoch) = directory
@@ -99,7 +75,7 @@ mod tests {
         let mut checks = 0;
         let mut check_saved = |committed: &dyn StoreRead| {
             #[cfg(feature = "startup-probe")]
-            let calls = directory.0 .1.byte_calls();
+            let calls = directory.1.byte_calls();
             assert_eq!(committed.read(b"row").unwrap(), saved);
             assert_eq!(committed.read_many(&[b"row"]).unwrap(), [saved.clone()]);
             let mut visited = Vec::new();
@@ -119,7 +95,7 @@ mod tests {
                 .unwrap();
             assert_eq!(visited, [(b"row".to_vec(), b"saved".to_vec())]);
             #[cfg(feature = "startup-probe")]
-            assert_eq!(directory.0 .1.byte_calls() - calls, 3);
+            assert_eq!(directory.1.byte_calls() - calls, 3);
             checks += 1;
         };
         assert!(directory
@@ -156,7 +132,7 @@ fn the_carrier_leaves_ancestor_publication_to_the_store() {
     let root = tempfile::tempdir().unwrap();
     let support = root.path().join("Application Support");
     let path = support.join("Accounts/Origin");
-    let directory = Directory(NativeDirectory::new(1, Default::default()));
+    let directory = native(1);
     assert!(!support.exists());
     let (handle, _) = directory.open_next(&path).unwrap();
     directory.close(handle).unwrap();

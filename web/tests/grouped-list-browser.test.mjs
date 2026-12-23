@@ -304,6 +304,45 @@ for (const [fixture, before, after] of [
   });
 }
 
+async function routed(fixture, check) {
+  await page.send('Network.enable');
+  try {
+    for (const development of modes) {
+      const name = `${fixture}-${development}`;
+      await page.send('Network.setExtraHTTPHeaders', { headers: { 'x-exact-grouped-product': name } });
+      await navigate(page, '');
+      await check(development, name);
+    }
+  } finally {
+    await page.send('Network.setExtraHTTPHeaders', { headers: {} });
+    await page.send('Network.disable');
+  }
+}
+
+test('retained sections and rows follow changes to list membership and role', async () => {
+  async function check(role, selection, entries) {
+    const cards = await page.evaluate(`[...document.querySelectorAll('section>div')].map(card =>
+      [card.role, [...card.children].map(row => row.innerText)])`);
+    expect(cards).toEqual([[role, selection], [role, entries]]);
+    await lists(page, role === 'list' ? [['Selection', selection.length], ['', entries.length]] : []);
+  }
+  const press = id => page.evaluate(`document.querySelector(${literal(testId(id))}).click()`);
+  await routed('retained', async () => {
+    expect(await page.evaluate("document.querySelector('[data-testid=width]').textContent")).toBe('1000');
+    await check('list', ['Selected'], ['Row 1']);
+    await press('more');
+    await check('list', ['Selected', 'Other'], ['Row 1', 'Row 2']);
+    await page.evaluate("window.savedRows = [...document.querySelectorAll('section>div>*')]");
+    await press('toggle');
+    await check('group', ['Other', 'Selected'], ['Row 1', 'Row 2']);
+    await press('toggle');
+    await check('list', ['Selected', 'Other'], ['Row 1', 'Row 2']);
+    expect(await page.evaluate("savedRows.every(row => row.isConnected)")).toBe(true);
+    await press('more');
+    await check('group', [], []);
+  });
+});
+
 test('each header names a list of rows before and after activation and insertion', async () => {
   async function check(tab, updated) {
     const roles = await lists(tab, [[updated ? 'Done' : 'Actions', 2], ['Peaks', 2], ['Lakes', 2]]);
@@ -831,35 +870,21 @@ test('a conditional leading symbol begins the separator at the shown title in li
 }, 120000);
 
 test('a route ships the sheet for a grouped list that its live arm reveals', async () => {
-  const visit = async path => {
-    const href = origin + path;
-    await page.send('Page.navigate', { url: href });
-    await fixtureReady(page, path, `location.href===${literal(href)}&&document.readyState==='complete'`);
-  };
-  await page.send('Network.enable');
-  try {
-    for (const development of modes) {
-      const name = `routes-${development}`;
-      await page.send('Network.setExtraHTTPHeaders', { headers: { 'x-exact-grouped-product': name } });
-      await visit('/');
-      expect(await page.evaluate(`document.head.textContent.includes('--exact-separator')`)).toBe(development);
-      if (development) {
-        await fixtureReady(page, 'development surface', '!!document.body.sessionHost');
-        expect(await page.evaluate("document.body.sessionHost.open('/detail')")).toEqual({ Ok: '/detail' });
-      } else {
-        await visit('/detail');
-      }
-      expect(await page.evaluate(`document.querySelector(${literal(list)})===null`)).toBe(true);
-      await page.evaluate(`document.querySelector(${literal(testId('reveal'))}).click()`);
-      await fixtureReady(page, 'visible grouped list after reveal', `!!document.querySelector(${literal(list)})`);
-      const readings = await page.evaluate(`(${rowReadings})(${literal(rows)})`);
-      const actual = await lines(page, rows);
-      expect(checkLines(readings, actual, (r, i) => i === 0 ? expectedLine(r, 16) : null, name)).toEqual([]);
+  await routed('routes', async (development, name) => {
+    expect(await page.evaluate(`document.head.textContent.includes('--exact-separator')`)).toBe(development);
+    if (development) {
+      await fixtureReady(page, 'development surface', '!!document.body.sessionHost');
+      expect(await page.evaluate("document.body.sessionHost.open('/detail')")).toEqual({ Ok: '/detail' });
+    } else {
+      await navigate(page, 'detail');
     }
-  } finally {
-    await page.send('Network.setExtraHTTPHeaders', { headers: {} });
-    await page.send('Network.disable');
-  }
+    expect(await page.evaluate(`document.querySelector(${literal(list)})===null`)).toBe(true);
+    await page.evaluate(`document.querySelector(${literal(testId('reveal'))}).click()`);
+    await fixtureReady(page, 'visible grouped list after reveal', `!!document.querySelector(${literal(list)})`);
+    const readings = await page.evaluate(`(${rowReadings})(${literal(rows)})`);
+    const actual = await lines(page, rows);
+    expect(checkLines(readings, actual, (r, i) => i === 0 ? expectedLine(r, 16) : null, name)).toEqual([]);
+  });
 }, 120000);
 
 test('the geometry check refuses a half-width button', async () => {

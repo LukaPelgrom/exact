@@ -1,4 +1,5 @@
 //! App-local files declared in `host.macos.resources`.
+use exact_apple_tool::reject_if;
 use serde::Deserialize;
 use std::{
     borrow::Cow,
@@ -40,30 +41,23 @@ pub(crate) fn plan(app_dir: &Path) -> Result<Resources, String> {
     if rows.is_empty() {
         return Ok(Resources::default());
     }
-    let app = app_dir
-        .canonicalize()
-        .map_err(|e| format!("resolve {}: {e}", app_dir.display()))?;
-    let mut result = Resources {
-        app,
-        rows: Vec::with_capacity(rows.len()),
-    };
+    let app = crate::build::resolve(app_dir)?;
+    let mut planned = Vec::with_capacity(rows.len());
     let mut destinations = BTreeMap::new();
     for (index, row) in rows.iter().enumerate() {
         let field = format!("{FIELD}[{index}]");
-        if !row.is_object() {
-            return Err(format!("{field} must be an object with from and to paths"));
-        }
+        reject_if!(!row.is_object() => "{field} must be an object with from and to paths");
         let mapping = Mapping::deserialize(row).map_err(|e| format!("{field}: {e}"))?;
-        for name in mapping.from.split('/') {
-            source_name(name).map_err(|e| format!("{field}.from {:?}: {e}", mapping.from))?;
+        let from = &mapping.from;
+        for name in from.split('/') {
+            source_name(name).map_err(|e| format!("{field}.from {from:?}: {e}"))?;
         }
         reserve(&mapping.to, &mut destinations)
             .map_err(|e| format!("{field}.to {:?}: {e}", mapping.to))?;
-        let tree = Tree::read(&result.app, &mapping.from)
-            .map_err(|e| format!("{field}.from {:?}: {e}", mapping.from))?;
-        result.rows.push((mapping, tree));
+        let tree = inspect(&app, from).map_err(|e| format!("{field}.from {from:?}: {e}"))?;
+        planned.push((mapping, tree));
     }
-    Ok(result)
+    Ok(Resources { app, rows: planned })
 }
 
 // Compare names the same way as static route outputs, including on case-sensitive volumes.
@@ -76,56 +70,29 @@ fn folded(name: &str) -> Cow<'_, str> {
     }
     let nfd = icu_normalizer::DecomposingNormalizerBorrowed::new_nfd();
     let fold = icu_casemap::CaseMapper::new();
-    Cow::Owned(
-        nfd.normalize(&fold.fold_string(&nfd.normalize(name)))
-            .into_owned(),
-    )
+    let decomposed = nfd.normalize(name);
+    Cow::Owned(nfd.normalize(&fold.fold_string(&decomposed)).into_owned())
 }
 
 fn component(name: &str) -> Result<(), &'static str> {
-    if name.is_empty()
-        || name.ends_with('.')
-        || name.starts_with('~')
-        || name.trim() != name
-        || name.contains(['\\', ':'])
-        || name.contains(char::is_control)
-    {
-        return Err("use a relative path of unambiguous names separated by /");
-    }
+    const INVALID: &str = "use a relative path of unambiguous names separated by /";
+    reject_if!(name.is_empty() || name.ends_with('.') || name.starts_with('~')
+        || name.trim() != name || name.contains(['\\', ':']) || name.contains(char::is_control) => INVALID);
     Ok(())
 }
 
 fn source_name(name: &str) -> Result<(), &'static str> {
     component(name)?;
     let key = folded(name);
-    if matches!(
-        key.as_ref(),
-        ".exact"
-            | ".git"
-            | ".git-credentials"
-            | ".ssh"
-            | ".aws"
-            | ".netrc"
-            | ".npmrc"
-            | ".env"
-            | ".secrets"
-            | "secrets"
-            | "secrets.json"
-            | "secrets.slot0.json"
-            | "secrets.slot1.json"
-            | "credentials.json"
-            | "app.json"
-    ) || key.starts_with(".env.")
-        || key.starts_with(".secrets.")
-        || matches!(
-            key.rsplit_once('.'),
-            Some((_, "key" | "pem" | "p8" | "p12" | "pfx"))
-        )
-    {
-        return Err(
-            "keep build state, private configuration and signing keys outside resource trees",
-        );
-    }
+    const PRIVATE: &str =
+        "keep build state, private configuration and signing keys outside resource trees";
+    reject_if!(matches!(key.as_ref(),
+        ".exact" | ".git" | ".git-credentials" | ".ssh" | ".aws" | ".netrc" | ".npmrc" | ".env"
+        | ".secrets" | "secrets" | "secrets.json" | "secrets.slot0.json" | "secrets.slot1.json"
+        | "credentials.json" | "app.json") => PRIVATE);
+    reject_if!(key.starts_with(".env.") || key.starts_with(".secrets.") => PRIVATE);
+    reject_if!(matches!(key.rsplit_once('.'),
+        Some((_, "key" | "pem" | "p8" | "p12" | "pfx"))) => PRIVATE);
     Ok(())
 }
 
@@ -134,39 +101,19 @@ fn reserve(to: &str, names: &mut BTreeMap<String, (String, bool)>) -> Result<(),
         .strip_prefix("Resources/")
         .ok_or("choose a path under Resources/")?;
     let root = folded(tail.split('/').next().unwrap());
-    if matches!(
-        root.as_ref(),
-        "plan.bin"
-            | "origin.plan"
-            | "app.ibc"
-            | "vectors.bin"
-            | "font-stacks.json"
-            | "assets"
-            | "webviews"
-            | "delivery.json"
-            | "delivery-assets.json"
-            | "info.plist"
-            | "infoplist.strings"
-            | "coderesources"
-            | "_codesignature"
-    ) || root.ends_with(".lproj")
-    {
-        return Err("choose a name outside the host's reserved bundle resources");
-    }
+    const RESERVED: &str = "choose a name outside the host's reserved bundle resources";
+    reject_if!(root.ends_with(".lproj") || matches!(root.as_ref(),
+        "plan.bin" | "origin.plan" | "app.ibc" | "vectors.bin" | "font-stacks.json"
+        | "assets" | "webviews" | "delivery.json" | "delivery-assets.json"
+        | "info.plist" | "infoplist.strings" | "coderesources" | "_codesignature") => RESERVED);
     tail.split('/').try_for_each(component)?;
-    for path in Path::new(tail)
-        .ancestors()
-        .filter(|p| p.file_name().is_some())
-    {
-        let prefix = path.to_str().unwrap();
+    const OVERLAP: &str = "choose distinct, non-overlapping destinations with consistent spelling";
+    let parts = Path::new(tail).ancestors();
+    for prefix in parts.filter_map(Path::to_str).filter(|p| !p.is_empty()) {
         let leaf = prefix == tail;
         let key = folded(prefix);
         if let Some((other, was_leaf)) = names.get(key.as_ref()) {
-            if *was_leaf || leaf || other != prefix {
-                return Err(
-                    "choose distinct, non-overlapping destinations with consistent spelling",
-                );
-            }
+            reject_if!(*was_leaf || leaf || other != prefix => OVERLAP);
         } else {
             names.insert(key.into_owned(), (prefix.to_owned(), leaf));
         }
@@ -187,34 +134,25 @@ impl Resources {
 
     pub(crate) fn stage(&self, contents_dir: &Path) -> Result<(), String> {
         self.check_output(contents_dir)?;
-        if self.is_empty() {
-            return Ok(());
-        }
         #[cfg(unix)]
-        {
+        if !self.is_empty() {
             self.copy_into(contents_dir)
-                .map_err(|e| format!("stage {FIELD}: {e}"))
+                .map_err(|e| format!("stage {FIELD}: {e}"))?;
         }
-        #[cfg(not(unix))]
-        Err(format!("{FIELD} requires a Unix build host"))
+        Ok(())
     }
 }
 
 #[cfg(not(unix))]
-struct Tree;
+type Tree = std::convert::Infallible;
 
 #[cfg(not(unix))]
-impl Tree {
-    fn read(_: &Path, _: &str) -> io::Result<Self> {
-        Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            "check bundle resources on a Unix host",
-        ))
-    }
+fn inspect(_: &Path, _: &str) -> io::Result<Tree> {
+    Err(io::Error::other("check bundle resources on a Unix host"))
 }
 
 #[cfg(unix)]
-use files::Tree;
+use files::{inspect, Tree};
 
 #[cfg(unix)]
 mod files {
@@ -226,31 +164,29 @@ mod files {
         os::unix::fs::{MetadataExt, PermissionsExt},
     };
 
-    const READ: OFlags = OFlags::RDONLY
-        .union(OFlags::NOFOLLOW)
-        .union(OFlags::CLOEXEC);
+    const OPEN: OFlags = OFlags::NOFOLLOW.union(OFlags::CLOEXEC);
+    const READ: OFlags = OPEN.union(OFlags::RDONLY);
     const DIR: OFlags = READ.union(OFlags::DIRECTORY);
 
     // Resolve one name at a time relative to pinned directories on both passes.
     fn source(parent: &File, name: &str) -> io::Result<File> {
         let stat = statat(parent, name, AtFlags::SYMLINK_NOFOLLOW)?;
-        match FileType::from_raw_mode(stat.st_mode) {
-            FileType::Directory => Ok(openat(parent, name, DIR, Mode::empty())?.into()),
-            FileType::RegularFile if stat.st_nlink == 1 => {
-                Ok(openat(parent, name, READ | OFlags::NONBLOCK, Mode::empty())?.into())
+        let flags = match FileType::from_raw_mode(stat.st_mode) {
+            FileType::Directory => DIR,
+            FileType::RegularFile if stat.st_nlink == 1 => READ | OFlags::NONBLOCK,
+            _ => {
+                return Err(io::Error::other(format!(
+                    "use a regular file or directory instead of a link or special file at {name:?}"
+                )))
             }
-            _ => Err(io::Error::other(format!(
-                "use a regular file or directory instead of a link or special file at {name:?}"
-            ))),
-        }
+        };
+        Ok(openat(parent, name, flags, Mode::empty())?.into())
     }
 
     fn resolve(app: &Path, from: &str) -> io::Result<File> {
-        let mut file = File::from(open(app, DIR, Mode::empty())?);
-        for name in from.split('/') {
-            file = source(&file, name)?;
-        }
-        Ok(file)
+        let root = File::from(open(app, DIR, Mode::empty())?);
+        from.split('/')
+            .try_fold(root, |dir, name| source(&dir, name))
     }
 
     fn directory(parent: &File, name: &str, create: bool) -> io::Result<File> {
@@ -269,28 +205,17 @@ mod files {
                 continue;
             }
             let key = folded(name).into_owned();
-            if names.insert(key, name.to_owned()).is_some() {
-                return Err(io::Error::other(format!(
-                    "rename colliding resource {name:?}"
-                )));
-            }
+            reject_if!(names.insert(key, name.to_owned()).is_some() =>
+                io::Error::other(format!("rename colliding resource {name:?}")));
         }
         Ok(names)
     }
 
-    #[derive(PartialEq)]
-    struct Identity {
-        file: (u64, u64),
-        changed: (i64, i64),
-        size: u64,
-    }
-
+    // Directory aliases share a device and inode. The change time and length
+    // also have to match when copying the admitted entry.
+    type Identity = ((u64, u64), i64, i64, u64);
     fn identity(m: &fs::Metadata) -> Identity {
-        Identity {
-            file: (m.dev(), m.ino()),
-            changed: (m.ctime(), m.ctime_nsec()),
-            size: m.len(),
-        }
+        ((m.dev(), m.ino()), m.ctime(), m.ctime_nsec(), m.len())
     }
 
     pub(super) struct Tree {
@@ -298,11 +223,11 @@ mod files {
         children: Vec<(String, Tree)>,
     }
 
-    impl Tree {
-        pub(super) fn read(app: &Path, from: &str) -> io::Result<Self> {
-            Self::inspect(resolve(app, from)?)
-        }
+    pub(super) fn inspect(app: &Path, from: &str) -> io::Result<Tree> {
+        Tree::inspect(resolve(app, from)?)
+    }
 
+    impl Tree {
         fn inspect(file: File) -> io::Result<Self> {
             let metadata = file.metadata()?;
             let mut children = Vec::new();
@@ -315,10 +240,8 @@ mod files {
             } else if !metadata.is_file() || metadata.nlink() != 1 {
                 return Err(io::Error::other("use ordinary files without hard links"));
             }
-            Ok(Self {
-                id: identity(&metadata),
-                children,
-            })
+            let id = identity(&metadata);
+            Ok(Self { id, children })
         }
 
         fn copy(&self, mut input: File, parent: &File, name: &str) -> io::Result<()> {
@@ -328,29 +251,19 @@ mod files {
                     "source changed for {name:?}, rebuild with stable inputs"
                 ))
             };
-            if identity(&current) != self.id {
-                return Err(changed());
-            }
+            reject_if!(identity(&current) != self.id => changed());
             if current.is_dir() {
                 let out = directory(parent, name, true)?;
                 for (child, tree) in &self.children {
                     tree.copy(source(&input, child)?, &out, child)?;
                 }
             } else {
-                let flags = OFlags::WRONLY
-                    | OFlags::CREATE
-                    | OFlags::EXCL
-                    | OFlags::NOFOLLOW
-                    | OFlags::CLOEXEC;
+                let flags = OPEN | OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL;
                 let mut out = File::from(openat(parent, name, flags, Mode::RUSR | Mode::WUSR)?);
-                if io::copy(&mut input, &mut out)? != current.len() {
-                    return Err(changed());
-                }
+                reject_if!(io::copy(&mut input, &mut out)? != current.len() => changed());
                 out.set_permissions(fs::Permissions::from_mode(current.mode() & 0o777))?;
             }
-            if identity(&input.metadata()?) != self.id {
-                return Err(changed());
-            }
+            reject_if!(identity(&input.metadata()?) != self.id => changed());
             Ok(())
         }
     }
@@ -365,24 +278,14 @@ mod files {
             let mut path = std::path::absolute(out_dir).map_err(|e| e.to_string())?;
             let resolve = |e| format!("resolve output {}: {e}", out_dir.display());
             while !path.try_exists().map_err(resolve)? {
-                if path.file_name().is_none() || path.is_symlink() || !path.pop() {
-                    return Err(format!(
-                        "choose an unambiguous build output instead of {}",
-                        out_dir.display()
-                    ));
-                }
+                reject_if!(path.file_name().is_none() || path.is_symlink() || !path.pop() =>
+                    "choose an unambiguous build output instead of {}", out_dir.display());
             }
             for dir in path.canonicalize().map_err(resolve)?.ancestors() {
                 let m = dir.metadata().map_err(resolve)?;
-                if let Some((row, _)) = self
-                    .rows
-                    .iter()
-                    .find(|(_, tree)| tree.id.file == (m.dev(), m.ino()))
-                {
-                    return Err(format!(
-                        "choose a build output outside {FIELD} source {:?}",
-                        row.from
-                    ));
+                for (row, tree) in &self.rows {
+                    reject_if!(tree.id.0 == (m.dev(), m.ino()) =>
+                        "choose a build output outside {FIELD} source {:?}", row.from);
                 }
             }
             Ok(())
@@ -394,11 +297,8 @@ mod files {
             let existing = names(&resources)?;
             for (row, _) in &self.rows {
                 let root = row.to.split('/').nth(1).unwrap();
-                if existing.contains_key(folded(root).as_ref()) {
-                    return Err(io::Error::other(format!(
-                        "choose a new destination, Resources/{root} already exists"
-                    )));
-                }
+                reject_if!(existing.contains_key(folded(root).as_ref()) => io::Error::other(
+                    format!("choose a new destination, Resources/{root} already exists")));
             }
             let mut parents = BTreeSet::new();
             for (row, tree) in &self.rows {

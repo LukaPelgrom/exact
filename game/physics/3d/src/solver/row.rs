@@ -265,9 +265,7 @@ impl Row {
         if !masses {
             return;
         }
-        for i in self.count..4 {
-            rp.points[i] = Point::default();
-        }
+        rp.points[self.count..].fill(Point::default());
         rp.coupling = [0.; 2];
         for i in 0..self.count / 2 {
             let [p, q] =
@@ -484,8 +482,7 @@ impl Row {
             v: z.v,
             spin: z.spin,
         };
-        for i in 0..self.count {
-            let p = rp.points[i];
+        for p in &mut rp.points[..self.count] {
             if !p.responded || p.approach >= -c.restitution_threshold || p.kn <= 0. {
                 continue;
             }
@@ -501,7 +498,7 @@ impl Row {
                 p.kn,
                 p.gap,
             ) {
-                rp.points[i].approach = f32::INFINITY;
+                p.approach = f32::INFINITY;
             }
         }
         (a.v, a.spin) = (va.v, va.spin);

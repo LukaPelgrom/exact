@@ -135,6 +135,63 @@ fn notebook_admits_its_origin_envelope_for_apple_selection() {
     );
 }
 
+fn health_app(name: &str, source: &str, mut manifest: serde_json::Value) -> App {
+    let app = App::new(name, source);
+    if manifest["app"].is_null() {
+        manifest["app"] = serde_json::json!({"id":"org.exact.health","name":"Health"});
+    }
+    manifest["host"] = serde_json::json!({"ios":{"minimumOS":"18.0"}});
+    manifest["frame_health"] = serde_json::json!({"mode":"core"});
+    fs::write(app.0.join("app.json"), manifest.to_string()).unwrap();
+    app
+}
+
+#[test]
+fn frame_health_refuses_shared_and_reference_hosts_before_compiling() {
+    let app = health_app(
+        "shared-health",
+        "component App:\n  view:\n    text \"Hello\"\n",
+        serde_json::json!({}),
+    );
+    for (action, reference) in [
+        (BuildAction::Link, true),
+        (BuildAction::LinkOwn(core_product::Own::DynamicCore), false),
+        (BuildAction::ModuleHost(&app.0), false),
+    ] {
+        let err = Options {
+            reference,
+            ..OPTIONS
+        }
+        .link_standalone("shared-health", &app.source(), action)
+        .unwrap_err();
+        assert!(err.to_string().contains("frame_health"), "{err}");
+    }
+}
+
+#[test]
+fn frame_health_requires_the_app_window_delegate() {
+    let fixture = root().join("contract/tests/fixtures/account");
+    let account = fs::read_to_string(fixture.join("app.contract")).unwrap();
+    let manifest = serde_json::from_slice(&fs::read(fixture.join("app.json")).unwrap()).unwrap();
+    for app in [
+        health_app("local-health", ORIGIN, serde_json::json!({})),
+        health_app("account-health", &account, manifest),
+    ] {
+        let result = origin::compile_for_build(
+            &app.source(),
+            origin::Target::Standalone(&app.0, false),
+            true,
+            |errors| contract::format_compile_errors(&errors).into(),
+        );
+        let err = result.err().expect("collection admitted frame_health");
+        let message = err.to_string();
+        assert!(
+            message.contains("frame_health") && message.contains("off"),
+            "{message}"
+        );
+    }
+}
+
 #[test]
 fn another_origin_declaration_names_the_account_partition() {
     let app = App::new("other-origin", &ORIGIN.replace("notes", "journal"));
@@ -857,8 +914,14 @@ fn search_and_arrangement_share_one_pane_controller_when_needed() {
             };
             hooks.owner.search_detail = true;
             hooks.owner.arrangement = arranged;
+            hooks.owner.route_bar = true;
             let mut links = String::new();
             hooks.emit(&mut links);
+            assert_eq!(
+                links.contains("class SecondaryPaneView:"),
+                arranged,
+                "search={search}, arranged={arranged}"
+            );
             assert_eq!(
                 links.matches("class ContentPane:").count(),
                 usize::from(search || arranged),

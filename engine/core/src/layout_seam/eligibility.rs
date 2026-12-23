@@ -164,10 +164,6 @@ impl BoxStyle {
         self.style.apply_box(property, value);
     }
 
-    pub fn sized_image(&self) -> bool {
-        matches!(self.style.width, V::Length(_)) && matches!(self.style.height, V::Length(_))
-    }
-
     // Inlining keeps products without the zero-minimum rule at their existing size.
     #[inline(always)]
     fn fills_viewport(&self) -> bool {
@@ -267,6 +263,10 @@ impl BoxStyle {
 }
 
 impl BoxSummary {
+    pub fn set_position(&mut self, keyword: u8) {
+        self.position = keyword;
+        self.flags = (self.flags & !RELATIVE) | if keyword == 0 { 0 } else { RELATIVE };
+    }
     fn has(&self, flag: u16) -> bool {
         self.flags & flag != 0
     }
@@ -322,12 +322,13 @@ pub enum PositionedGap {
     ViewportGeometry { constrained: bool },
 }
 
-pub fn paint_gaps(
+pub fn paint_gaps<'a>(
+    nodes: impl Iterator<Item = (usize, &'a BoxSummary)>,
     boxes: &[BoxSummary],
     layout_parent: impl Fn(usize) -> Option<usize>,
     mut gap: impl FnMut(usize, PositionedGap),
 ) {
-    for (node, b) in boxes.iter().enumerate() {
+    for (node, b) in nodes {
         if !b.has(RELATIVE) {
             continue;
         }
@@ -391,23 +392,27 @@ pub fn solver_gaps(
     boxes: &[BoxSummary],
     layout_parent: impl Fn(usize) -> Option<usize>,
     grid_columns: impl Fn(usize) -> Option<usize>,
+    positions: impl Fn(usize) -> Option<u8>,
     mut gap: impl FnMut(&'static str),
 ) {
     use super::driver::LayoutRefusalKey as Key;
     use crate::style_ir::Display;
-    let has_grid = boxes.iter().any(|b| b.display == Display::Grid);
+    let grid = |b: &BoxSummary| b.display == Display::Grid;
+    let has_grid = boxes.iter().any(grid);
     let mut in_flow = alloc::vec![0u32; usize::from(has_grid) * boxes.len()];
     for (node, b) in boxes.iter().enumerate() {
         let parent = layout_parent(node);
-        let absolute = b.position == 2;
-        if b.position == 1
+        let choices = positions(node);
+        let absolute = choices.map_or(b.position == 2, |mask| mask & 4 != 0);
+        if choices.map_or(b.position == 1, |mask| mask & 2 != 0)
             && b.has(BLOCK_OFFSET)
             && parent.is_some_and(|p| boxes[p].has(AUTO_HEIGHT))
         {
             gap("layout.positioned-percent-block-offset");
         }
         if has_grid {
-            if let Some(p) = parent.filter(|_| !absolute && b.display != Display::None) {
+            let may_flow = choices.map_or(!absolute, |mask| mask != 4);
+            if let Some(p) = parent.filter(|_| may_flow && b.display != Display::None) {
                 in_flow[p] += 1;
             }
         }
@@ -420,11 +425,7 @@ pub fn solver_gaps(
         }
     }
     if has_grid {
-        for (node, _) in boxes
-            .iter()
-            .enumerate()
-            .filter(|(_, b)| b.display == Display::Grid)
-        {
+        for (node, _) in boxes.iter().enumerate().filter(|(_, b)| grid(b)) {
             // The admitted grid subset auto-flows in rows and can declare columns.
             if grid_track_limit(
                 in_flow[node] as usize,
@@ -523,7 +524,7 @@ mod tests {
         parent: impl Fn(usize) -> Option<usize>,
     ) -> Vec<&'static str> {
         let mut keys = Vec::new();
-        solver_gaps(boxes, parent, |_| None, |key| keys.push(key));
+        solver_gaps(boxes, parent, |_| None, |_| None, |key| keys.push(key));
         keys
     }
 

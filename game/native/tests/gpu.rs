@@ -47,7 +47,7 @@ fn agrees(picture: &[u8], drawn: &held::Drawn, colours: &[[u8; 4]]) -> Check {
         "the picture is not the view's size {width}x{height}"
     );
     let mut counts = BTreeMap::new();
-    for pixel in picture.chunks_exact(4) {
+    for pixel in picture.as_chunks::<4>().0 {
         *counts
             .entry([pixel[0], pixel[1], pixel[2], pixel[3]])
             .or_insert(0i64) += 1;

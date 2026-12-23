@@ -39,7 +39,8 @@
 # Mobile producer and signed update refusals (LLP 1209.002.000).
 # 64: An installed Android builder can refuse module inputs (LLP 1172.008.003 D3).
 # 65: Offline release key generation and signing (LLP 1172.014 E5).
-ids = 65
+# 66: A Mac signing input needs a separate recovery step when its digest cannot be verified.
+ids = 66
 
 # The reference page's sections, in order. A section lists the ids that start
 # with each of its prefixes, in prefix order then table order. Every id matches
@@ -441,6 +442,13 @@ rule = """
 The engine answers each input, delivery and question with a verdict, and
 refuses a URL no route matches. Anything but acceptance is reported with the
 engine's verdict and its fix; a refused input commits nothing.
+
+Plain `exact test` also reports this id when a test can run without a host
+but `app.contract` or a file it imports does not compile. One finding gives
+the compiler's code, message and source range, and the tests it blocks are
+unknown, not failed. In an app with an origin collection, an error found
+after type checking instead fails each of those tests with `verify.false`.
+Run `exact check`, fix the error and run the tests again.
 """
 
 [[diagnostic]]
@@ -532,7 +540,7 @@ severity = "error"
 title = "A fact the app does not hold"
 rule = """
 `exact verify` walks the app hostless and checks the facts every app gets
-without writing them (LLP 1172.024 V4). A fact is false only with a
+without writing them. A fact is false only with a
 counterexample a fresh session replayed to the state the walk reached: its
 inputs from launch, and the checkpoint they reach. Replay them in a session
 that has no other journal, and change the app so the fact holds there.
@@ -551,7 +559,7 @@ severity = "error"
 title = "Verification coverage is incomplete"
 rule = """
 `exact verify` reports `incomplete` and exits non-zero whenever one or more
-in-scope facts or authored properties remain `unknown` (LLP 1194 D2.1).
+in-scope facts or authored properties remain `unknown`.
 Each open claim names the obligation that would decide it — such as raising
 walk depth/state bounds or narrowing unbounded state iterations. Satisfy the
 named obligations and rerun `exact verify`.
@@ -568,7 +576,7 @@ An action reads the state before it. A read after an effective assignment to
 that name is refused, directly or through transitive derives and called
 actions in statement order. A conditional write counts on every path it can
 reach. An unchanged copied field, an identity assignment and arms proved
-exclusive by an unchanged discriminator are exempt (LLP 1172.013 Q9).
+exclusive by an unchanged discriminator are exempt.
 Bind the intended value before assigning and read the binding: for the new
 value, ``let next = count + 1; count = next; label = `n=${next}` ``; for the old
 value, ``let was = count; count = count + 1; label = `n=${was}` ``.
@@ -586,8 +594,8 @@ title = "A control has no accessible name"
 rule = """
 A control (a button, link, text field, checkbox or switch, radio button,
 slider, date or time picker, file picker, picker and its rows, or any element
-with a written widget role) has a name, or the program does not compile
-(LLP 1172.024 V11). Its name is a non-empty `aria-labelledby` or `aria-label`,
+with a written widget role) has a name, or the program does not compile.
+Its name is a non-empty `aria-labelledby` or `aria-label`,
 or, for a button, a link, an option and a role named from its content, a text
 inside it that is not the empty string or an image inside it with `alt`. A
 `placeholder` is no name. A name bound to state is accepted; whether it is
@@ -605,9 +613,8 @@ title = "A control shows only an image with no name"
 rule = """
 A control whose only content is an image with no `alt` (a symbol, an `svg`
 with no text) is drawn and has no name: the web reads it by its role alone
-and VoiceOver by the symbol's own name, not by what it does (LLP 1172.024
-V11). Write `aria-label` on the control, beside its image, saying what it
-does.
+and VoiceOver by the symbol's own name, not by what it does. Write
+`aria-label` on the control, beside its image, saying what it does.
 """
 
 [[diagnostic]]
@@ -620,7 +627,7 @@ rule = """
 `press` belongs to a control: a `button`, a `link`, a form control, or an
 element with a written widget role (`role="button"`, `"tab"`, `"menuitem"`,
 …). On a box or a text it makes something a person can press that a screen
-reader does not announce as pressable (LLP 1172.024 V11). Make it a `button`
+reader does not announce as pressable. Make it a `button`
 holding the same content, or write `role="button"` on it; either is then a
 control, and named as one.
 SVG elements and hidden inputs cannot take that widget role: move their
@@ -681,7 +688,7 @@ layer = "forma"
 class = "finding"
 severity = "error"
 title = "An inherited dial supplies no value to compute with"
-rule = "An inherited dial leaves presentation unsaid. An expression cannot compute with a platform-owned value: author the dial, or use it directly (LLP 1172.020 E3)."
+rule = "An inherited dial leaves presentation unsaid. An expression cannot compute with a platform-owned value: author the dial, or use it directly."
 
 [[diagnostic]]
 id = "lower-termination-bound"
@@ -691,7 +698,7 @@ severity = "warning"
 title = "An evaluation may exceed the list-step limit"
 rule = """
 An action, derive or render evaluation with work that may exceed 65,536 list
-steps gets a warning (LLP 1172.024 V4). The warning identifies the site and
+steps gets a warning. The warning identifies the site and
 the inputs whose sizes have no established bound, the upper bound computed
 from the plan, or the analysis limit that prevented a bound. Apply the named
 caps together when an evaluation combines several kinds of work. The plan is
@@ -706,7 +713,7 @@ severity = "error"
 title = "No app.contract in the current directory"
 rule = """
 `exact dev` serves the app in the current directory, which must hold
-`app.contract`. Change to an app directory before starting it (LLP 1199 D1).
+`app.contract`. Change to an app directory before starting it.
 """
 
 [[diagnostic]]
@@ -717,8 +724,7 @@ severity = "error"
 title = "The development launcher could not start or reach its target"
 rule = """
 `exact dev` could not bind its local port, build the app, resolve an eligible
-simulator, or launch the requested host. Read the message and fix, then retry
-(LLP 1199 D1).
+simulator, or launch the requested host. Read the message and fix, then retry.
 """
 
 [[diagnostic]]
@@ -730,7 +736,7 @@ title = "Contract compiler check reported an error"
 rule = """
 `exact check` runs the full multi-file Contract compiler (`parse`, `types`,
 `analyze`, `assert`, `lower`) and reports every error with its authored range
-and structured fixes (LLP 1223.003 D2). Look up the compiler id in brackets,
+and structured fixes. Look up the compiler id in brackets,
 such as `[type-unknown-name]`, in contract/reference/DIAGNOSTICS.md for
 examples. Machine-applicable edits apply directly with
 `exact check app.contract --json | exact fix -`.
@@ -744,7 +750,7 @@ severity = "warning"
 title = "Contract compiler check reported a warning"
 rule = """
 `exact check` reported a non-fatal compiler warning that does not block a Plan
-unless `--strict` is set (LLP 1223.003 D2). The message preserves the compiler's
+unless `--strict` is set. The message preserves the compiler's
 warning id and authored range.
 """
 
@@ -755,9 +761,8 @@ class = "finding"
 severity = "error"
 title = "Contract source file is not formatted"
 rule = """
-`exact fmt --check` found that the source differs from the formatter's output
-(LLP 1223.003 D2). Run `exact fmt` or apply the machine-applicable edit fix with
-`exact fix -`.
+`exact fmt --check` found that the source differs from the formatter's output.
+Run `exact fmt` or apply the machine-applicable edit fix with `exact fix -`.
 """
 
 [[diagnostic]]
@@ -768,9 +773,9 @@ severity = "error"
 title = "Release iOS builds require per-app catalogue linking"
 rule = """
 Prebuilt iOS development hosts (`ios-dev-host`, `ios-sim-host`) serve
-development-flavor builds only (`LLP 1242` §1, D3). Every `--release` build
-across all five E7 distribution profiles uses per-app dead-stripped catalogue
-linking on macOS with Xcode or a configured remote iOS host.
+development-flavor builds only. Every `--release` build across all five
+distribution profiles uses per-app dead-stripped catalogue linking on macOS
+with Xcode. On Windows, EXACT_REMOTE_IOS_HOST affects planning only.
 """
 
 [[diagnostic]]
@@ -782,7 +787,7 @@ title = "The developer host is missing a build prerequisite"
 rule = """
 The host cannot build the requested target with its installed tools.
 The finding identifies the host-matrix refusal and the prerequisite to supply.
-Run `exact setup --check --json` to inspect `result.targets` (LLP 1209.002 D1).
+Run `exact setup --check --json` to inspect `result.targets`.
 """
 
 [[diagnostic]]
@@ -792,8 +797,9 @@ class = "environment"
 severity = "error"
 title = "Code signing is unavailable on this host"
 rule = """
-For iOS devices, pass `--unsigned` and sign a copy externally with a
-provisioning profile and the inputs in `product.json` (LLP 1242 D3).
+For iOS devices, pass `--unsigned` on macOS or Linux and sign a copy
+externally with a provisioning profile and the inputs in `product.json`.
+Windows builds no iOS bundle. Use a Mac with Xcode.
 For Simulator, macOS uses `/usr/bin/codesign`. On Linux set
 `EXACT_IOS_SIGNER` to the path of `rcodesign` or install it on `PATH`.
 """
@@ -807,8 +813,7 @@ title = "The app cannot be stamped onto the prebuilt iOS development host"
 rule = """
 Prebuilt development-host stamping refused the app because it requires a
 per-app native iOS binary, failed Contract/ABI admission, or lacked a valid
-host pack (`LLP 1242` D3/D4). Run `exact build ios --plan --json` to inspect
-each blocker.
+host pack. Run `exact build ios --plan --json` to inspect each blocker.
 """
 
 [[diagnostic]]
@@ -844,7 +849,7 @@ severity = "error"
 title = "The candidate fails OTA persisted-state compatibility"
 rule = """
 The recovery generation must be able to read the candidate's state.
-The finding identifies the incompatible surface (LLP 1209.000 D3).
+The finding identifies the incompatible surface.
 """
 
 [[diagnostic]]
@@ -856,7 +861,22 @@ title = "The Android builder could not package the app"
 rule = """
 Check the builder's report. For an app-owned module, use libraries with
 supported contributions and list only permissions the app approves in
-`app.json` under `android.permissions` (LLP 1172.008.003 D3).
+`app.json` under `android.permissions`.
+"""
+
+[[diagnostic]]
+id = "build.entitlements-conflict"
+layer = "cli"
+class = "finding"
+severity = "error"
+title = "The Mac build cannot safely publish the entitlements plist"
+rule = """
+An unsigned Mac build with Sign in with Apple writes a plist beside the app
+for external signing. If the plist differs from its recorded digest or the
+record is missing or invalid, move the plist aside. If a directory, symlink
+or other non-regular entry occupies the digest path, also move that entry
+aside. Rebuild to regenerate both files, or choose a fresh directory with
+`--out`.
 """
 
 [[diagnostic]]
@@ -866,7 +886,7 @@ class = "finding"
 severity = "error"
 title = "No package producer is installed"
 rule = """
-A successful plan can have blockers. A build requires the requested platform packager. Run `exact build android --plan` to inspect the prerequisites (LLP 1209.002.000 D2).
+A successful plan can have blockers. A build requires the requested platform packager. Run `exact build <host> --plan` with the same target and profile to inspect the prerequisites.
 """
 
 [[diagnostic]]
@@ -876,7 +896,7 @@ class = "finding"
 severity = "error"
 title = "The update comparison could not complete"
 rule = """
-Check the proposed manifest against a signed predecessor and a supplied bootstrap. Stage the same comparison with the signed candidate in a fresh directory (LLP 1209.002.000 D3).
+Check the proposed manifest against a signed predecessor and a supplied bootstrap. Stage the same comparison with the signed candidate in a fresh directory.
 """
 
 [[diagnostic]]
@@ -886,5 +906,5 @@ class = "finding"
 severity = "error"
 title = "Offline update signing could not complete"
 rule = """
-Use a new private directory for key generation. Sign the approved manifest with the matching release keys, bootstrap and a fresh sequence (LLP 1172.014 E5).
+Use a new private directory for key generation. Sign the approved manifest with the matching release keys, bootstrap and a fresh sequence.
 """

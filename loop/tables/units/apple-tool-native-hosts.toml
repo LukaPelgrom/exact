@@ -1,4 +1,4 @@
-check = "cargo test -p exact-apple-tool --test image_load --test ios_keyboard_resize --test native_views -- --ignored --test-threads=1"
+check = "cargo test -p exact-apple-tool --test image_load --test ios_keyboard_resize --test native_views --test button_face_size -- --ignored --test-threads=1"
 
 builds = "Compile the Swift probes and link the native view fixtures for the simulator."
 exclusive = ["simulator"]
@@ -12,4 +12,4 @@ package = "exact-apple-tool"
 paths = ["apple", "scene", "engine", "modules/apple-runtime"]
 requires = ["xcrun --find simctl"]
 
-reason = "Exercise image delivery and keyboard resizing in UIKit, then check the controls and accessibility tree of a native view in a running app."
+reason = "Exercise image delivery, whole-face UIButton measurement, and keyboard resizing in UIKit, then check the controls and accessibility tree of a native view in a running app."

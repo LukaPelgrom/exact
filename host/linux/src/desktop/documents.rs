@@ -30,11 +30,12 @@ pub fn run<const MOTION: bool>() -> Result<(), String> {
         path
     };
     windows::run::<MOTION, _>(app, plan, entry, dev, move |plan| {
-        open(
+        open_linked(
             library.clone(),
             plan.clone(),
             module.clone(),
             (*binding).clone(),
+            LIBRARIES,
         )
     })
 }
@@ -85,15 +86,6 @@ const LIBRARIES: &[Linked] = &[Linked {
         Ok(Box::new(move |source, args| store.call(source, args)))
     },
 }];
-
-fn open(
-    root: PathBuf,
-    plan: exact_plan::Plan,
-    module: Vec<u8>,
-    binding: api::documents::Binding,
-) -> Result<impl crate::Calls, String> {
-    open_linked(root, plan, module, binding, LIBRARIES)
-}
 
 fn open_linked(
     root: PathBuf,

@@ -90,9 +90,15 @@ fn chrome_nominates_lone_native_root_scroll_and_refuses_drop_seed() -> Result<()
             ),
             (
                 "follow-new-end",
-                "|| (fitted &&",
-                "|| (false && fitted &&",
+                "let pinned = fitted &&",
+                "let pinned = false && fitted &&",
                 "nomination pinned a previously fitting document",
+            ),
+            (
+                "miss-collapse",
+                "abs(pastEnd - collapse)",
+                "abs(pastEnd + collapse)",
+                "during title collapse",
             ),
             (
                 "interrupt-gesture",
@@ -115,7 +121,8 @@ fn chrome_nominates_lone_native_root_scroll_and_refuses_drop_seed() -> Result<()
 
         let host_path = r.join("apple/native-views/NativeViewHost.swift");
         let host_src = fs::read_to_string(&host_path).map_err(|e| e.to_string())?;
-        let old = "view is SceneNativeViewContainer || view is UIScrollView";
+        let old =
+            "view is SceneNativeViewContainer || (view is UIScrollView && !(view is UITextView))";
         assert_eq!(
             host_src.matches(old).count(),
             1,
@@ -182,6 +189,8 @@ fn pre_push_bar_items_back_guard_and_fixed_cover_insets_refuse_seeds() -> Result
         r.join("apple/swift/Chrome.swift"),
         r.join("apple/swift/ModalPresent.swift"),
         r.join("apple/tool/tests/navigation/PrePushAndInsetProbe.swift"),
+        r.join("apple/tool/tests/navigation/BackTransition.swift"),
+        r.join("apple/swift/SplitHost.swift"),
         animation,
     ];
     let defines = ["NAV_CHROME", "BACK_GUARDS", "NATIVE_HINTS", "VIEWPORT"];
@@ -190,6 +199,66 @@ fn pre_push_bar_items_back_guard_and_fixed_cover_insets_refuse_seeds() -> Result
     compile_sim_swift(&sdk, &refs, &defines, &bin)?;
 
     let seeds = [
+        (
+            "late-pushed-title",
+            "if row?.title_mode == 1, !bar.prefersLargeTitles { bar.prefersLargeTitles = true }",
+            "",
+            "pushed title was configured after the transition began",
+        ),
+        (
+            "late-restored-title",
+            "projectChromeTitle(page, top.node, in: snapshot, on: nav.navigationBar)",
+            "let _ = page",
+            "restored title was configured after installation",
+        ),
+        (
+            "replace-sheet-root",
+            "nav.pushViewController(root, animated: false)",
+            "nav.setViewControllers([root], animated: false)",
+            "a fresh sheet replaced its first controller",
+        ),
+        (
+            "force-sheet-layout",
+            "if layout { nav.view.layoutIfNeeded() }",
+            "nav.view.layoutIfNeeded()",
+            "sheet laid out at the provisional window size",
+        ),
+        (
+            "skip-sheet-layout",
+            "if layout { nav.view.layoutIfNeeded() }",
+            "if column { nav.view.layoutIfNeeded() }",
+            "attached sheet skipped bar layout",
+        ),
+        (
+            "borrow-window-inset",
+            "return modals.reportedBounds[entry.modal_group] == nil",
+            "return false",
+            "sheet borrowed the window overlap",
+        ),
+        (
+            "ignore-sheet-bounds",
+            "return modals.reportedBounds[entry.modal_group] == nil",
+            "return true",
+            "ignored reported sheet bounds",
+        ),
+        (
+            "fixed-split-bar",
+            "resizingColumns(view),",
+            "true,",
+            "fixed split push changed detail placement",
+        ),
+        (
+            "resized-split-bar",
+            "resizingColumns(view),",
+            "false,",
+            "resized detail kept the empty stack's bar",
+        ),
+        (
+            "clipped-detail",
+            "whole.intersection(window.union(content))",
+            "whole.union(window.intersection(content))",
+            "detail clipping reduced the window width",
+        ),
         (
             "drop-pre-push-items",
             "applyChromeBarItems(destination, routeNode: entry.node, chrome: row, in: snapshot)",
@@ -227,6 +296,12 @@ fn pre_push_bar_items_back_guard_and_fixed_cover_insets_refuse_seeds() -> Result
             "a leading menu bypassed disabled Back",
         ),
         (
+            "stale-pop-guard",
+            "      refreshPopGuard(controller)\n",
+            "",
+            "removing disabled Back kept UIKit's swipe blocked",
+        ),
+        (
             "ignore-back-on-title-refresh",
             "notifyNavigationObservers(controller)",
             "projectNativeNavigationItem(self, controller)",
@@ -240,8 +315,8 @@ fn pre_push_bar_items_back_guard_and_fixed_cover_insets_refuse_seeds() -> Result
         ),
         (
             "skip-unanimated-back",
-            "guard !installing else { return }\n    let stack = popStack(nav)",
-            "guard animated, !installing else { return }\n    let stack = popStack(nav)",
+            "let stack = installing ? nil : popStack(nav)",
+            "let stack = installing || !animated ? nil : popStack(nav)",
             "unanimated Back missed the destination bar",
         ),
         (
@@ -383,6 +458,18 @@ fn pre_push_bar_items_back_guard_and_fixed_cover_insets_refuse_seeds() -> Result
             "inactive tab root must not gain routeBackAction",
         ),
         (
+            "scan-outlet-entries",
+            "entryByNode[outlet] == nil ? placement(outlet) : nil",
+            "snapshot?.entries.contains(where: { $0.node == outlet }) == true ? nil : placement(outlet)",
+            "outlet layout copied the route table",
+        ),
+        (
+            "remeasure-route-outlet",
+            "host.navigation.keys where host.entryByNode[outlet] == nil",
+            "host.navigation.keys",
+            "resize measured a route as its own outlet",
+        ),
+        (
             "fixed-outlet",
             "frame == CGRect(origin: .zero, size: previous)",
             "false",
@@ -413,10 +500,13 @@ fn pre_push_bar_items_back_guard_and_fixed_cover_insets_refuse_seeds() -> Result
             "containersOnly layout must skip non-container outlet relayout",
         ),
     ];
+    let split_src = fs::read_to_string(&files[5]).map_err(|e| e.to_string())?;
     let mut mutants = Vec::new();
     for (name, old, new, failure) in seeds {
         let (index, source) = if chrome_src.contains(old) {
             (1, &chrome_src)
+        } else if split_src.contains(old) {
+            (5, &split_src)
         } else {
             (0, &nav_src)
         };

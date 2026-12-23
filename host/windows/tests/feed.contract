@@ -1,0 +1,38 @@
+// A feed that loads as it opens, with its search field inside the second tab.
+type Post = {
+  id: string,
+  title: string,
+}
+
+source posts(kind: string) -> Post[]:
+  url "http://127.0.0.1:1/posts/{kind}"
+
+routes nav:
+  tab latest "/"
+  tab search "/search"
+
+component App:
+  state query = ""
+  resource feed = posts("latest") as shape Post[] else empty()
+  action update(value: string):
+    query = value
+  action pick(name: string):
+    nav = select(nav, name)
+  view:
+    column height="100%":
+      column flex=1 min-height=0 position="relative":
+        for t in nav.tabs key=t.name:
+          column role="tabpanel" id=`panel-${t.name}` position="absolute" inset=0:
+            if t.name == "search":
+              input value=query input=update inputmode="search" aria-label="Search posts" maxlength=80 height=36 testId="query"
+              text query testId="echo"
+            else:
+              text (failed(feed) ? "Failed" : pending(feed) ? "Loading" : `${feed.length} posts`) testId="status"
+              list virtualized=true estimated-item-height=32 flex=1 min-height=0:
+                for post in feed key=post.id:
+                  text post.title height=32 testId=post.id
+      row role="tablist":
+        button role="tab" aria-controls="panel-latest" aria-selected=(nav.tab == "latest") press=pick("latest") testId="tab-latest" height=40:
+          text "Latest"
+        button role="tab" aria-controls="panel-search" aria-selected=(nav.tab == "search") press=pick("search") testId="tab-search" height=40:
+          text "Search"

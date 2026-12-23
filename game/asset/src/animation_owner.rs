@@ -84,12 +84,11 @@ mod tests {
     fn fixture(count: usize) -> Vec<u8> {
         let bytes = geometry();
         let m = ModelRecord::read(&bytes).unwrap();
+        let (words, _) = m.indices().as_chunks::<4>();
+        let indices: Vec<_> = words.iter().map(|b| u32::from_le_bytes(*b)).collect();
         let geometry = model::write(
             m.vertices(),
-            &m.indices()
-                .chunks_exact(4)
-                .map(|b| u32::from_le_bytes(b.try_into().unwrap()))
-                .collect::<Vec<_>>(),
+            &indices,
             &[m.part(0).unwrap()],
             &[m.material(0).unwrap()],
             &vec![m.node(0).unwrap(); count],

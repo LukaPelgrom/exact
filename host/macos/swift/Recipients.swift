@@ -22,40 +22,6 @@ import AppKit
   }
 }
 
-private final class SceneRecipientCell: NSTokenFieldCell, MacInsetCell {
-  var edges = NSEdgeInsets()
-  var pendingAlignment: NSTextAlignment?
-  var placeholderCache: MacPlaceholderCache?
-
-  override func endEditing(_ textObj: NSText) {
-    super.endEditing(textObj)
-    finishAlignment()
-  }
-
-  override func drawingRect(forBounds rect: NSRect) -> NSRect {
-    let box = contentRect(rect)
-    return isBezeled || isBordered ? super.drawingRect(forBounds: box) : box
-  }
-
-  override func edit(
-    withFrame rect: NSRect, in controlView: NSView, editor textObj: NSText, delegate: Any?,
-    event: NSEvent?
-  ) {
-    super.edit(
-      withFrame: contentRect(rect), in: controlView, editor: textObj, delegate: delegate,
-      event: event)
-  }
-
-  override func select(
-    withFrame rect: NSRect, in controlView: NSView, editor textObj: NSText, delegate: Any?,
-    start selStart: Int, length selLength: Int
-  ) {
-    super.select(
-      withFrame: contentRect(rect), in: controlView, editor: textObj, delegate: delegate,
-      start: selStart, length: selLength)
-  }
-}
-
 final class SceneRecipientField: NSTokenField, NSTokenFieldDelegate, MacDraftEditor,
   MacBorderSurface
 {
@@ -138,23 +104,18 @@ final class SceneRecipientField: NSTokenField, NSTokenFieldDelegate, MacDraftEdi
   }
 
   override func becomeFirstResponder() -> Bool {
-    let focused = super.becomeFirstResponder()
-    if focused {
-      writingSettings.apply(to: editor)
-      host?.deliverFieldFocus(nodeId: nodeId, focused: true)
-    }
-    return focused
+    guard super.becomeFirstResponder() else { return false }
+    writingSettings.apply(to: editor)
+    host?.deliverFieldFocus(nodeId: nodeId, focused: true)
+    return true
   }
 
   func configure(_ snapshot: Snapshot, hints: MacFieldHints?) {
     guard let host else { return }
     writingSettings = MacWritingSettings(hints)
     // Email defaults to the email content type. autocomplete="off" clears it.
-    if let row: ExactSceneFieldHints = snapshot.row(nodeId, .fieldhints), row.content != 0 {
-      history = MacRecipients.store(in: host)
-    } else {
-      history = nil
-    }
+    let row: ExactSceneFieldHints? = snapshot.row(nodeId, .fieldhints)
+    history = (row?.content ?? 0) != 0 ? MacRecipients.store(in: host) : nil
   }
 
   private func split(_ value: String) -> [String] {
@@ -191,7 +152,7 @@ final class SceneRecipientField: NSTokenField, NSTokenFieldDelegate, MacDraftEdi
   func commitDraft(to host: SessionView, id: UInt32) -> Bool {
     guard id == nodeId, host.views[nodeId] === self else { return false }
     let value = entries.flatMap(split).joined(separator: ", ")
-    guard !macSameUTF8(value, published) else { return true }
+    guard host.readsField(id), !macSameUTF8(value, published) else { return true }
     let previous = published
     let wasAwaitingEcho = awaitingEcho
     published = value

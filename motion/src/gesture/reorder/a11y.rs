@@ -233,22 +233,8 @@ impl ReorderSession {
     ) -> Option<(&'a ReorderListDesc, Option<&'a str>)> {
         let slot = &list.slots[pos];
         match action {
-            ReorderStepAction::MoveUp => {
-                let previous = list.slots.get(pos.checked_sub(1)?)?;
-                (previous.logical_index + 1 == slot.logical_index)
-                    .then_some((list, Some(previous.key.as_str())))
-            }
-            ReorderStepAction::MoveDown => {
-                let next = list.slots.get(pos + 1)?;
-                if next.logical_index != slot.logical_index + 1 {
-                    return None;
-                }
-                if next.logical_index + 1 == list.total_count {
-                    return Some((list, None));
-                }
-                let after = list.slots.get(pos + 2)?;
-                (after.logical_index == next.logical_index + 1)
-                    .then_some((list, Some(after.key.as_str())))
+            ReorderStepAction::MoveUp | ReorderStepAction::MoveDown => {
+                Some((list, action.adjacent(&list.slots, pos, list.total_count)?))
             }
             ReorderStepAction::MoveToList(node) => {
                 let group = list.group.as_deref()?;
@@ -309,16 +295,68 @@ impl ReorderSession {
         }
         let commit = GestureCommit {
             node: target.list_node,
-            kind: GestureCommitKind::ReorderDrop(Box::new(ReorderDropCommit {
-                item_key: list.slots[pos].key.clone(),
-                before_key: before.map(str::to_owned),
-                from_list_id: list.list_id.clone(),
-                to_list_id: target.list_id.clone(),
-            })),
+            kind: drop_kind(&list.slots[pos], before, &list.list_id, &target.list_id)?,
         };
-        if !commit.is_valid() {
+        Some(GestureProgramEvent::Commit(commit))
+    }
+}
+
+fn drop_kind(
+    row: &ReorderSlot,
+    before: Option<&str>,
+    from: &str,
+    to: &str,
+) -> Option<GestureCommitKind> {
+    let kind = GestureCommitKind::ReorderDrop(Box::new(ReorderDropCommit {
+        item_key: row.key.clone(),
+        before_key: before.map(str::to_owned),
+        from_list_id: from.to_owned(),
+        to_list_id: to.to_owned(),
+    }));
+    kind.is_valid().then_some(kind)
+}
+
+impl ReorderStepAction {
+    /// Resolve one move in a single list without starting an interactive gesture.
+    /// The host supplies the enabled, visible handle's row and the mounted slots
+    /// in logical order. A missing neighbor cannot stand in for the end of a list.
+    pub fn in_list(
+        self,
+        list_id: &str,
+        total_count: usize,
+        slots: &[ReorderSlot],
+        row_node: u64,
+    ) -> Option<GestureCommitKind> {
+        if has_duplicate_keys(slots) {
             return None;
         }
-        Some(GestureProgramEvent::Commit(commit))
+        let pos = slots.iter().position(|slot| slot.row_node == row_node)?;
+        let before = self.adjacent(slots, pos, total_count)?;
+        drop_kind(&slots[pos], before, list_id, list_id)
+    }
+
+    fn adjacent(self, slots: &[ReorderSlot], pos: usize, count: usize) -> Option<Option<&str>> {
+        let index = slots[pos].logical_index;
+        if index >= count {
+            return None;
+        }
+        match self {
+            Self::MoveUp => {
+                let previous = slots.get(pos.checked_sub(1)?)?;
+                (previous.logical_index == index.checked_sub(1)?).then_some(Some(&previous.key))
+            }
+            Self::MoveDown => {
+                let next = slots.get(pos + 1)?;
+                if next.logical_index != index + 1 || next.logical_index >= count {
+                    return None;
+                }
+                if next.logical_index + 1 == count {
+                    return Some(None);
+                }
+                let after = slots.get(pos + 2)?;
+                (after.logical_index == next.logical_index + 1).then_some(Some(&after.key))
+            }
+            Self::MoveToList(_) => None,
+        }
     }
 }

@@ -34,12 +34,8 @@ const DEFAULT_ENTRY: &str = "default-entry";
 /// A held run of `game` over the script, in a window or not: what it printed,
 /// its screenshot and its report.
 fn held_run(game: &str, window: bool, seed: Option<&str>) -> Result<[Vec<u8>; 3], String> {
-    let name = format!("{game}-{window}-{seed:?}");
-    let input = scratch(&format!("{name}.txt"));
-    let (png, json) = (
-        scratch(&format!("{name}.png")),
-        scratch(&format!("{name}.json")),
-    );
+    let input = scratch("script.txt");
+    let (png, json) = (scratch("shot.png"), scratch("report.json"));
     std::fs::write(&input, SCRIPT).unwrap();
     let mut command = std::process::Command::new(example(game));
     command.args(["--held", "--ticks", "60", "--hash", "--input"]);

@@ -26,7 +26,7 @@ fn summary(entry: &Entry) -> Value {
 /// check finding shows in brackets, or a static web build id.
 fn elsewhere(name: &str) -> Option<&'static str> {
     if name.starts_with("web.") {
-        return Some("the static web build's `web.*` ids are in web/README.md#refusals");
+        return Some("the static web build's `web.*` ids are in web/REFERENCE.md#refusals");
     }
     let word = |w: &str| {
         !w.is_empty()

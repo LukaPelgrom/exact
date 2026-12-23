@@ -42,53 +42,11 @@ data class SceneEntry(
     val isBackIncoming: Boolean = false,
 )
 
-internal const val CHROME_TAIL_MAGIC: Int = 0x4D524843
-internal const val CHROME_ITEM_DISABLED: Int = 1 shl 0
-internal const val CHROME_ITEM_PROMINENT: Int = 1 shl 1
-internal const val CHROME_ITEM_IS_BACK: Int = 1 shl 2
-internal const val CHROME_ITEM_HAS_TINT: Int = 1 shl 3
-internal const val CHROME_ITEM_HAS_POPUP: Int = 1 shl 4
-internal const val CHROME_BAR_LARGE: Int = 1 shl 0
-internal const val CHROME_BAR_PUSHED: Int = 1 shl 1
-
-data class ChromeItemState(
-    val nodeId: Int,
-    val generation: Int,
-    val groupId: Int,
-    val flags: Int,
-    val tintArgb: Int,
-    val title: String,
-    val iconVec: String,
-    val label: String,
-    val testId: String,
-) {
-    val disabled: Boolean get() = (flags and CHROME_ITEM_DISABLED) != 0
-    val prominent: Boolean get() = (flags and CHROME_ITEM_PROMINENT) != 0
-    val isBack: Boolean get() = (flags and CHROME_ITEM_IS_BACK) != 0
-    val hasTint: Boolean get() = (flags and CHROME_ITEM_HAS_TINT) != 0
-    val hasPopup: Boolean get() = (flags and CHROME_ITEM_HAS_POPUP) != 0
-}
-
-data class ChromeBarState(
-    val routeNodeId: Int,
-    val headerNodeId: Int,
-    val scrollNodeId: Int,
-    val backNodeId: Int,
-    val backGeneration: Int,
-    val barMode: Int,
-    val flags: Int,
-    val titleWeight: Int,
-    val title: String,
-    val titleTestId: String,
-    val subtitle: String,
-    val subtitleTestId: String,
-    val leading: List<ChromeItemState>,
-    val trailing: List<ChromeItemState>,
-) {
-    val isLarge: Boolean get() = (flags and CHROME_BAR_LARGE) != 0
-    val isPushed: Boolean get() = (flags and CHROME_BAR_PUSHED) != 0
-    val titleAlign: Int get() = (flags ushr 2) and 3
-}
+const val FIT_FILL = 0
+const val FIT_CONTAIN = 1
+const val FIT_COVER = 2
+const val FIT_NONE = 3
+const val FIT_SCALE_DOWN = 4
 
 internal fun SceneNode.readTextStyle(buf: ByteBuffer) {
     textColor = buf.int
@@ -191,7 +149,7 @@ internal data class FieldHints(
     val left: Float = 0f,
     val scrollMarginTop: Float = 0f,
     val scrollMarginBottom: Float = 0f,
-)
+) : CaretHint()
 
 internal fun ByteBuffer.readFieldHints(tag: Int): FieldHints {
     if (tag == 7) {
@@ -199,15 +157,20 @@ internal fun ByteBuffer.readFieldHints(tag: Int): FieldHints {
         val imagePadding = float
         return FieldHints(traits, 0, float, float, float, float, scrollMarginTop = imagePadding)
     }
-    val traits = int
+    val packed = int
     val color = int
+    val caretBit = 1 shl 20
+    val caret = if (CARET_COLOR && packed and caretBit != 0) int else null
+    val traits = if (caret == null) packed else packed and caretBit.inv()
     val above = if (tag >= 5) float else 0f
     val below = if (tag >= 5) float else 0f
-    return if (tag == 3 || tag == 6) {
+    val hints = if (tag == 3 || tag == 6) {
         FieldHints(traits, color, float, float, float, float, above, below)
     } else {
         FieldHints(traits, color, scrollMarginTop = above, scrollMarginBottom = below)
     }
+    if (CARET_COLOR) hints.caretColor = caret
+    return hints
 }
 
 internal fun SceneState.beginFieldMounts(whole: Boolean): Map<Int, Int>? {
@@ -300,268 +263,126 @@ internal fun SceneNode.applyScrollBounds(saved: SavedScroll?, request: ScrollReq
     return scrollX != beforeX || scrollY != beforeY
 }
 
+// A document change can reuse both the numeric ID and the generation.
+internal class ScrollOwner(node: SceneNode, val throughFade: Boolean = false, val settled: Boolean = false) {
+    val id = node.id
+    val generation = node.generation
+    val across = node.reportsScrollX
+    private val token = node.inputIdentity()
+
+    fun matches(node: SceneNode) = node.id == id && node.generation == generation &&
+        node.inputToken === token && node.reportsScrollX == across
+}
+
 // A distant write can leave all mounted rows outside the viewport. Queue
 // the owner so a reveal in this publication can still change its offset.
 internal fun SceneState.queueScrollWrites(
-    pending: LinkedHashMap<Int, Pair<Int, Boolean>>?, root: Int,
-): LinkedHashMap<Int, Pair<Int, Boolean>>? {
+    pending: LinkedHashMap<Int, ScrollOwner>?, root: Int,
+): LinkedHashMap<Int, ScrollOwner>? {
     var reports = pending
     for ((id, request) in scrollRequests ?: return reports) {
         if (!request.reportDue) continue
         val node = nodes[id] ?: continue
-        if (!canReplayScroll(node, root)) continue
+        if (node.generation != request.generation || !canReplayScroll(node, root)) continue
         request.reportDue = false
         // Placement reports authored vertical writes when it commits the mount.
         if (LIST_PLACEMENT && !node.reportsScrollX && placements.owns(node)) continue
         if (reports == null) reports = LinkedHashMap()
-        reports[id] = request.generation to node.reportsScrollX
+        reports[id] = ScrollOwner(node, settled = true)
     }
     return reports
 }
 
 // Only the canvas that presents the entire chain can settle a scroll.
-internal inline fun SceneState.walkScrollChain(start: SceneNode, root: Int, visit: (SceneNode) -> Unit): Boolean {
+internal inline fun SceneState.walkScrollChain(
+    start: SceneNode, root: Int, captured: Boolean = false, visit: (SceneNode) -> Unit,
+): Boolean {
     var node = start
     var depth = 0
+    // The captured target already carries effective inertness up to its modal boundary.
+    var aboveModal = false
     while (true) {
-        if (node.isCovered || node.inert || node.opacity <= 0f || ++depth > nodes.size) return false
+        if (node.isCovered || ++depth > nodes.size || (node === start && node.inert)) return false
+        if (!captured && (node.opacity <= 0f || (node.inert && !aboveModal))) return false
         if (node.isDialogRoot && node.id != root) return false
         visit(node)
         if (root != 0 && node.id == root) return true
+        if (!captured && !aboveModal && entryByNode.isNotEmpty()) {
+            val entry = entryByNode[node.id]
+            aboveModal = entry != null && (entry.modalGroup != 0 || entry.presentation == PRESENTATION_SHEET)
+        }
         if (node.parentId == 0) return root == 0 && node.id in roots
         node = nodes[node.parentId] ?: return false
     }
 }
 
 // An immediate send for another owner leaves the quiet drag deferred until it settles.
-internal fun MutableMap<Int, Pair<Int, Boolean>>.nextDeferred(
-    current: Int, generation: Int, across: Boolean, incoming: Int, defer: Boolean,
-): Int {
-    remove(incoming)
-    if (!defer) return if (current == incoming) 0 else current
-    if (current != incoming && current != 0) put(current, generation to across)
+internal fun MutableMap<Int, ScrollOwner>.nextDeferred(
+    current: ScrollOwner?, incoming: ScrollOwner, defer: Boolean,
+): ScrollOwner? {
+    remove(incoming.id)
+    if (!defer) return current?.takeUnless { it.id == incoming.id }
+    if (current != null && current.id != incoming.id) put(current.id, current)
     return incoming
 }
 
-internal fun SceneState.canReplayScroll(node: SceneNode, root: Int): Boolean =
-    node.isScrollable && node.width > 0f && node.height > 0f && walkScrollChain(node, root) {}
+// A captured drag may finish through a fade. Its fling requires a visible owner.
+internal fun SceneState.canReplayScroll(node: SceneNode, root: Int, captured: Boolean = false): Boolean =
+    node.isScrollable && node.width > 0f && node.height > 0f && walkScrollChain(node, root, captured) {}
 
-internal fun SceneState.takePendingScroll(pending: MutableMap<Int, Pair<Int, Boolean>>, root: Int): SceneNode? {
+internal fun SceneState.takePendingScroll(pending: MutableMap<Int, ScrollOwner>, root: Int, captured: Int = 0): SceneNode? {
     val entries = pending.entries.iterator()
     while (entries.hasNext()) {
         val (id, report) = entries.next()
         entries.remove()
         val node = nodes[id] ?: continue
-        val (generation, across) = report
-        if (node.generation == generation && node.reportsScrollX == across &&
-            !ExactCanvasView.isUnboundedQuiet(node.quietLo, node.quietHi) &&
-            canReplayScroll(node, root)
+        if (report.matches(node) &&
+            !isUnboundedQuiet(node.quietLo, node.quietHi) &&
+            canReplayScroll(node, root, report.throughFade || id == captured)
         ) return node
     }
     return null
 }
 
-data class SelectOption(val title: String, val value: String, val enabled: Boolean)
-
-data class SelectControlState(val selectedIndex: Int, val options: List<SelectOption>)
-
-internal fun SceneState.readSelectControl(buf: ByteBuffer): SelectControlState {
-    val selIdx = buf.int
-    val optCount = buf.short.toInt() and 0xFFFF
-    val opts = ArrayList<SelectOption>(optCount)
-    repeat(optCount) {
-        val title = readUtf8(buf)
-        val value = readUtf8(buf)
-        val enabled = buf.get().toInt() != 0
-        opts.add(SelectOption(title, value, enabled))
-    }
-    return SelectControlState(selIdx, opts)
+// Whole snapshots rebuild the node pool. Preserve the identities used by active input.
+internal class ObservedMount(node: SceneNode) {
+    val generation = node.generation
+    val mountedAt = node.mountedAt
+    val token = node.inputToken
 }
 
-fun SceneState.selectDisplayTitle(node: SceneNode): String {
-    val state = selectControls[node.id]
-    if (state != null) {
-        val opt = state.options.getOrNull(state.selectedIndex)
-        if (opt != null && opt.title.isNotEmpty()) return opt.title
-        if (opt != null && opt.value.isNotEmpty()) return opt.value
+internal fun SceneState.survivingMounts(removed: IntArray, renewed: IntArray): Map<Int, ObservedMount>? {
+    var observed: HashMap<Int, ObservedMount>? = null
+    for (node in nodes.values) {
+        if (node.inputToken == null) continue
+        val saved = observed ?: HashMap<Int, ObservedMount>().also { observed = it }
+        saved[node.id] = ObservedMount(node)
     }
-    return node.text
+    for (id in removed) observed?.remove(id)
+    for (id in renewed) observed?.remove(id)
+    return observed
 }
 
-/** True when any active route entry is a modal or sheet that may escape an inert ancestor. */
-fun SceneState.hasActiveModalEntry(): Boolean {
-    for (i in 0 until entries.size) {
-        val e = entries[i]
-        if (e.modalGroup != 0 || e.presentation == PRESENTATION_SHEET) return true
-    }
-    return false
-}
-
-/**
- * Resolve the unique engine-authoritative poppable stack-top visit (`isBackTop`, from
- * `CoreEngine::back_top_visit`, `P12`), excluding depth-1 roots/rooted modals, inactive tabs,
- * `empty=` split placeholders, and `FLAG_DIALOG_ROOT` nodes. Returns `-1L` when none exists.
- */
-fun SceneState.backTopVisit(): Long {
-    var top: SceneEntry? = null
-    for (i in 0 until entries.size) {
-        val e = entries[i]
-        if (!e.isBackTop) continue
-        if (top != null) return -1L
-        top = e
-    }
-    val entry = top ?: return -1L
-    if (!entry.selected || entry.isPlaceholder) return -1L
-    if (entry.nodeId != 0 && nodes[entry.nodeId]?.isDialogRoot == true) return -1L
-    return entry.visit
-}
-
-/** Engine-authoritative API 33+ Predictive Back registration predicate (`LLP 1212.003` D3). */
-fun SceneState.predictiveBackEnabled(): Boolean = backTopVisit() >= 0L
-
-/** Active top-bar chrome for the topmost visible selected route, or null when none applies. */
-fun SceneState.activeChromeBar(): ChromeBarState? {
-    if (chromeBars.isEmpty()) return null
-    if (entries.isEmpty()) return chromeBars.last()
-    var bestEntry: SceneEntry? = null
-    var bestIsModal = false
-    for (i in 0 until entries.size) {
-        val e = entries[i]
-        if (!e.selected || e.isPlaceholder || e.nodeId == 0) continue
-        val isModal = e.modalGroup != 0 || e.presentation == PRESENTATION_SHEET
-        if (bestEntry == null ||
-            (isModal && !bestIsModal) ||
-            (isModal == bestIsModal && (e.modalGroup > bestEntry.modalGroup ||
-                (e.modalGroup == bestEntry.modalGroup && e.order >= bestEntry.order)))
-        ) {
-            bestEntry = e
-            bestIsModal = isModal
-        }
-    }
-    val topRouteId = bestEntry?.nodeId ?: return chromeBars.last()
-    for (i in chromeBars.lastIndex downTo 0) {
-        if (chromeBars[i].routeNodeId == topRouteId) return chromeBars[i]
-    }
-    return null
-}
-
-internal fun SceneState.consumeChromeTail(buf: ByteBuffer) {
-    if (buf.remaining() < 4) return
-    val pos = buf.position()
-    if (buf.int == CHROME_TAIL_MAGIC) {
-        readChromeTail(buf)
-    } else {
-        buf.position(pos)
+internal fun SceneState.markAncestors(id: Int, into: MutableSet<Int> = gestureAncestors) {
+    var parent = nodes[id]?.parentId ?: 0
+    repeat(MAX_SCENE_DEPTH) {
+        if (parent == 0 || !into.add(parent)) return
+        parent = nodes[parent]?.parentId ?: 0
     }
 }
 
-private fun SceneState.readChromeTail(buf: ByteBuffer) {
-    check(buf.remaining() >= 4) { "truncated CHRM count" }
-    val count = buf.int
-    check(count >= 0 && count <= 64) { "invalid CHRM count $count" }
-    chromeBars.clear()
-    for (i in 0 until count) {
-        val routeNodeId = buf.int
-        val headerNodeId = buf.int
-        val scrollNodeId = buf.int
-        val backNodeId = buf.int
-        val backGeneration = buf.int
-        val barMode = buf.get().toInt() and 0xFF
-        val flags = buf.get().toInt() and 0xFF
-        val titleWeight = buf.short.toInt() and 0xFFFF
-        val title = readUtf8(buf)
-        val titleTestId = readUtf8(buf)
-        val subtitle = readUtf8(buf)
-        val subtitleTestId = readUtf8(buf)
-        val leadingCount = buf.short.toInt() and 0xFFFF
-        val leading = ArrayList<ChromeItemState>(leadingCount)
-        for (j in 0 until leadingCount) leading.add(readChromeItem(buf))
-        val trailingCount = buf.short.toInt() and 0xFFFF
-        val trailing = ArrayList<ChromeItemState>(trailingCount)
-        for (j in 0 until trailingCount) trailing.add(readChromeItem(buf))
-        chromeBars.add(
-            ChromeBarState(
-                routeNodeId = routeNodeId,
-                headerNodeId = headerNodeId,
-                scrollNodeId = scrollNodeId,
-                backNodeId = backNodeId,
-                backGeneration = backGeneration,
-                barMode = barMode,
-                flags = flags,
-                titleWeight = titleWeight,
-                title = title,
-                titleTestId = titleTestId,
-                subtitle = subtitle,
-                subtitleTestId = subtitleTestId,
-                leading = leading,
-                trailing = trailing,
-            ),
-        )
+internal fun SceneState.rebuildGestureAncestors() {
+    gestureAncestors.clear()
+    for (gid in gestureNodeIds) markAncestors(gid)
+    transforms.forEachNodeId { markAncestors(it) }
+    layoutMotion.forEachNode { markAncestors(it) }
+    for (id in motionIds) {
+        val m = nodes[id]?.motion ?: continue
+        if (m.hasTransform || m.kind != 0) markAncestors(id)
     }
-    chromeVersion++
-}
-
-private fun SceneState.readChromeItem(buf: ByteBuffer): ChromeItemState {
-    val nodeId = buf.int
-    val generation = buf.int
-    val groupId = buf.int
-    val flags = buf.get().toInt() and 0xFF
-    val tintArgb = buf.int
-    val title = readUtf8(buf)
-    val iconVec = readUtf8(buf)
-    val label = readUtf8(buf)
-    val testId = readUtf8(buf)
-    return ChromeItemState(
-        nodeId = nodeId,
-        generation = generation,
-        groupId = groupId,
-        flags = flags,
-        tintArgb = tintArgb,
-        title = title,
-        iconVec = iconVec,
-        label = label,
-        testId = testId,
-    )
-}
-
-/** The visit identifier of the nearest enclosing `SceneEntry` for `nodeId`, or `0L` if unrouted. */
-fun SceneState.enclosingEntryVisit(nodeId: Int): Long {
-    var cur = nodeId
-    var depth = 0
-    val maxSteps = nodes.size
-    while (cur != 0) {
-        entryByNode[cur]?.let { return it.visit }
-        val pid = nodes[cur]?.parentId ?: 0
-        if (pid == 0 || pid == cur || depth >= maxSteps) break
-        cur = pid
-        depth++
+    for (list in reorderLists) {
+        markAncestors(list.node)
+        for (slot in list.slots) markAncestors(slot.rowNode)
     }
-    return 0L
-}
-
-fun SceneState.hasEntryVisit(visit: Long): Boolean {
-    if (visit == 0L) return false
-    for (i in 0 until entries.size) {
-        if (entries[i].visit == visit) return true
-    }
-    return false
-}
-
-fun SceneState.isHiddenByCoverOrInert(nodeId: Int, rootOverride: Int = 0): Boolean {
-    var cur = nodeId
-    var depth = 0
-    val maxSteps = nodes.size
-    while (cur != 0) {
-        val n = nodes[cur] ?: return false
-        // Effective authored inertness (stopping at modal boundaries) is projected onto every
-        // node by Rust (`node.inert`), while `FLAG_COVERED` is set on the covered route root.
-        if (n.isCovered || (depth == 0 && n.inert)) return true
-        if (rootOverride != 0 && cur == rootOverride) break
-        val pid = n.parentId
-        if (pid == 0) return false
-        if (pid == cur || depth >= maxSteps) return true
-        cur = pid
-        depth++
-    }
-    return false
+    for (h in reorderHandles) markAncestors(h.handleNode)
 }

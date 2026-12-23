@@ -31,13 +31,13 @@ component App:
   mutation receipt as shape Receipt then answered
   derive status = locked ? (pending(receipt) ? `Sending ${target} ${fieldName}` : `Unknown ${target} ${fieldName}`) : result
   provide:
-    status = status
-    locked = locked
+    status
+    locked
     canResolve = locked && !pending(receipt)
-    revisionA = revisionA
-    revisionB = revisionB
-    submitEdit = submitEdit
-    resolveEdit = resolveEdit
+    revisionA
+    revisionB
+    submitEdit
+    resolveEdit
   action submitEdit(id: number, loaded: number, field: string, value: string):
     if !locked && (id == 1 || id == 2) && loaded > 0 && loaded >= (id == 1 ? revisionA : revisionB):
       locked = true

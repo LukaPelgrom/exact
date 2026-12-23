@@ -25,7 +25,7 @@ type Mounted = (Field, u64, String, RECT);
 
 fn engine(ready: SyncSender<Mounted>, release: Receiver<()>, input: Receiver<Edit>) -> Vec<String> {
     let plan = contract::compile(include_str!("edit.contract")).unwrap();
-    let mut host: Host = Host::boot(plan, "/", (), (), (480, 120)).unwrap();
+    let mut host: Host = Host::boot(plan, "/", (), Default::default(), (480, 120)).unwrap();
     let node = host.find("editor").unwrap();
     host.set_focus(Some(node));
     host.frame().unwrap();

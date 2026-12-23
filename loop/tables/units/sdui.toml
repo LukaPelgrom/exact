@@ -7,6 +7,6 @@ gate = true
 
 package = "exact-sdui-server"
 
-paths = ["sdui", "apps/notes/assistant.contract"]
+paths = ["sdui", "apps/notes/assistant.contract", "layout/api/tests/support/allocations.rs"]
 
 reason = "The SDUI wire, server, chart, math, diagram, C-ABI/JNI bridge parity, and Notes Assistant tests run offline with seeded refusals."

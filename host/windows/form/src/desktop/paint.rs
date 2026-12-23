@@ -52,7 +52,7 @@ unsafe fn label(
     let rect = D2D_RECT_F {
         left,
         top,
-        right: left + label.area.w as f32,
+        right: left + label.width as f32,
         bottom: top + label.area.h as f32,
     };
     // No-wrap still honors explicit line breaks. Keep summaries on one line.
@@ -67,12 +67,13 @@ unsafe fn label(
     target.BindDC(dc, &clip)?;
     target.SetDpi(viewport.dpi as f32, viewport.dpi as f32);
     target.BeginDraw();
+    // `rect` breaks lines at the measured width. The bound area clips them to the snapped box.
     target.DrawText(
         &text,
         &format,
         &rect,
         &brush,
-        D2D1_DRAW_TEXT_OPTIONS_CLIP | D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
+        D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
         DWRITE_MEASURING_MODE_NATURAL,
     );
     target.EndDraw(None, None)
@@ -101,33 +102,10 @@ unsafe fn compose(
         if FillRect(dc, &bounds, HBRUSH(GetStockObject(DC_BRUSH).0)) == 0 {
             return Err(E_FAIL.into());
         }
-    } else {
-        let frame = &page.painted.frame;
-        let mut data = BITMAPINFO::default();
-        data.bmiHeader.biSize = size_of::<BITMAPINFOHEADER>() as u32;
-        data.bmiHeader.biWidth = frame.width as i32;
-        data.bmiHeader.biHeight = -(frame.height as i32);
-        data.bmiHeader.biPlanes = 1;
-        data.bmiHeader.biBitCount = 32;
-        SetStretchBltMode(dc, COLORONCOLOR);
-        if StretchDIBits(
-            dc,
-            0,
-            0,
-            w,
-            h,
-            0,
-            0,
-            frame.width as i32,
-            frame.height as i32,
-            Some(frame.pixels.as_ptr().cast()),
-            &data,
-            DIB_RGB_COLORS,
-            SRCCOPY,
-        ) <= 0
-        {
-            return Err(E_FAIL.into());
-        }
+    } else if !exact_windows::draw_frame(dc.0, &page.painted.frame, (w as u32, h as u32))
+        .map_err(|_| E_FAIL)?
+    {
+        return Err(E_FAIL.into());
     }
     for item in &page.labels {
         label(dc, item, view, factory, target)?;

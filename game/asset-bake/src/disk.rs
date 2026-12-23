@@ -56,7 +56,7 @@ fn read_memo(out: &Path) -> Memo {
     let Ok(bytes) = std::fs::read(out.join("memo")) else {
         return memo;
     };
-    for row in bytes.chunks_exact(24) {
+    for row in bytes.as_chunks::<24>().0 {
         let word = |at: usize| u64::from_le_bytes(row[at..at + 8].try_into().expect("eight bytes"));
         let (key, digest, size) = (word(0), word(8), word(16));
         if let Ok(record) = std::fs::read(out.join(format!("records/{digest:016x}"))) {

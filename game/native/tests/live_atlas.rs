@@ -83,7 +83,14 @@ impl Picture {
                 x / scale == 1 + cell
             );
         }
-        let count = |color: [u8; 4]| self.bytes.chunks_exact(4).filter(|p| *p == color).count();
+        let count = |color: [u8; 4]| {
+            self.bytes
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .filter(|p| **p == color)
+                .count()
+        };
         assert_eq!(count(ink), 5 * (scale * scale) as usize);
         assert_eq!(count(LIGHT), (scale * scale) as usize);
         for shadow in [[16, 68, 84, 255], [48, 88, 28, 255]] {
@@ -96,12 +103,14 @@ fn recolored(before: &Picture, after: &Picture, old: [u8; 4], new: [u8; 4]) {
     assert_eq!((before.width, before.height), (after.width, after.height));
     for (a, b) in before
         .bytes
-        .chunks_exact(4)
-        .zip(after.bytes.chunks_exact(4))
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(after.bytes.as_chunks::<4>().0)
     {
         assert_eq!(
             b,
-            if a == old { &new[..] } else { a },
+            if *a == old { &new } else { a },
             "edit changed another pixel or lost its frame"
         );
     }

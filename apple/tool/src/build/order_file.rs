@@ -85,7 +85,7 @@ impl ValidatedOrderFile {
     /// Stages the validated bytes into an invocation-private file inside `dir` that is
     /// automatically removed on drop (closing TOCTOU and concurrent-build overwrite races).
     pub fn stage_private(&self, dir: &Path) -> Result<StagedOrderFile> {
-        fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+        fs::create_dir_all(dir)?;
         let pid = std::process::id();
         let mut opts = OpenOptions::new();
         opts.write(true).create_new(true);
@@ -175,9 +175,7 @@ pub fn stage_optional(
     out: &Path,
     args: &mut Vec<String>,
 ) -> Result<Option<StagedOrderFile>> {
-    let Some(path) = path else {
-        return Ok(None);
-    };
+    let_or_return!(Some(path) = path => Ok(None));
     reject_if!(path.as_os_str().is_empty() =>
         "{ORDER_FILE_ENV} is set to an empty path; unset it or supply a valid order file");
     let validated = ValidatedOrderFile::load(path)?;
@@ -246,25 +244,20 @@ impl<'a> LiveSymbols<'a> {
             }
             return;
         }
-        if !self.in_symbols {
-            return;
-        }
+        return_if!(!self.in_symbols);
         let mut fields = line.split(|&b| b == b'\t');
         let (Some(address), Some(_), Some(rest)) = (fields.next(), fields.next(), fields.next())
         else {
             return;
         };
-        let Some(end) = rest.iter().position(|&b| b == b']') else {
-            return;
-        };
+        let_or_return!(Some(end) = rest.iter().position(|&b| b == b']'));
         let symbol = String::from_utf8_lossy(&rest[end + 1..]);
-        let Some(slot) = self
-            .addresses
-            .get_mut(symbol.trim())
-            .filter(|slot| slot.is_none())
-        else {
-            return;
-        };
+        let_or_return!(
+            Some(slot) = self
+                .addresses
+                .get_mut(symbol.trim())
+                .filter(|slot| slot.is_none())
+        );
         let address = String::from_utf8_lossy(address);
         if let Some(hex) = address.trim().strip_prefix("0x") {
             if let Ok(value) = u64::from_str_radix(hex, 16) {

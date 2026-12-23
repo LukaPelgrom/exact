@@ -2,7 +2,7 @@
 //! The bookmark owns no fragment. The accepted observation must still own that
 //! exact answer. Independent scroll rows can follow a change of port
 //! height or padding that preserves the width available to each row.
-use super::ObservedNode;
+use super::{Held, Missed, ObservedNode};
 #[cfg(exact_core_no_std)]
 #[allow(unused_imports)]
 use crate::no_std_prelude::*;
@@ -64,6 +64,9 @@ impl Marks for Pages<Box<Bookmark>> {
         self.find_mut(node).map(|mark| &mut **mark)
     }
     fn insert(&mut self, node: NodeKey, mark: Bookmark) -> Option<Bookmark> {
+        if let Some(old) = self.find_mut(&node) {
+            return Some(core::mem::replace(old, mark));
+        }
         Pages::insert(self, node, Box::new(mark)).map(|old| *old)
     }
     fn overlay(&mut self, node: &NodeKey, child: usize) {
@@ -111,6 +114,7 @@ impl Bookmarks {
             .0
             .get_or_insert_with(|| Box::<Pages<Box<Bookmark>>>::default())
             .insert(node, mark)
+            .filter(|old| !old.overlays.is_empty())
         {
             arena.retire_values(old.overlays);
         }
@@ -261,8 +265,8 @@ impl StepContext<'_> {
         let obs = prior.caches.observation(&child)?;
         if obs.parent() != Some(self.node)
             || obs.parent_run != prior.serial
-            || obs.has_patched_descendant
-            || obs.ineligible
+            || obs.held == Held::Below
+            || obs.missed != Missed::Nothing
             || obs.standing != 0
         {
             return None;
@@ -300,7 +304,7 @@ impl SavedChildren<'_> {
         let replacement = self.state.patched_live.get(&self.node);
         if obs.accepted() != Some(mark.fragment)
             || obs.run_serial != mark.serial
-            || obs.has_patched_descendant
+            || obs.held == Held::Below
             || replacement.is_some_and(|(live, _)| *live != mark.fragment)
             || mark.first != usize::MAX
             || !mark.overlays.is_empty()
@@ -467,45 +471,54 @@ impl crate::job::JobState {
         let frame = work.stack.last_mut().expect("a frame to enter");
         let node = frame.node;
         if work.record_observations {
+            frame.joins = match &frame.caller {
+                Some(caller) => self.joins(node, caller),
+                None => work.joins,
+            };
             if let crate::job::CacheInput::Box(CacheKind::Layout, space, _) = frame.input {
-                let serial = self.bookmarks.get(&node).and_then(|mark| {
-                    let saved = SavedChildren {
+                let joins = frame.joins;
+                let mark = self.bookmarks.get(&node);
+                let mark = mark.filter(|mark| joins.is_none_or(|run| run == mark.serial));
+                let resumed = mark.filter(|mark| {
+                    frame.solver.resume(&SavedChildren {
                         tree,
                         state: self,
                         mark,
                         node,
                         space,
                         read: &work.resuming,
-                    };
-                    // Old child questions can carry the previous available height.
-                    // A later edit must re-enter the resized port before isolation.
-                    (frame.solver.resume(&saved) && mark.scroll.is_none()).then_some(mark.serial)
+                    })
                 });
+                // Old child questions can carry the previous available height.
+                // A later edit must re-enter the resized port before isolation.
+                if resumed.is_some_and(|mark| mark.scroll.is_some()) {
+                    frame.joins = None;
+                }
+                let serial = resumed.filter(|m| m.scroll.is_none()).map(|m| m.serial);
                 if work.resuming.get_mut().is_some() {
                     return;
                 }
-                frame.run_serial = serial.unwrap_or_else(|| {
+                frame.run_serial = serial.or(frame.joins).unwrap_or_else(|| {
                     self.pass_serial = self.pass_serial.wrapping_add(1).max(1);
                     self.pass_serial
                 });
             }
         }
         self.bookmarks.remove(&self.arena, &node);
-        self.txn.isolated.remove(&node);
+        if frame.joins.is_none() {
+            self.txn.isolated.remove(&node);
+        }
     }
 }
+/// How many places of a parent's layout are searched for a child, back from its index in
+/// the tree.
+const SLOTS: usize = 16;
+
 impl ObservedNode {
-    // Descendants record the questions of the accepted layout. An answer at
-    // another width can change even when the accepted layout's answer holds.
-    fn covers_descendants(&self) -> bool {
-        !self.ineligible
-            && (self.questions.len() <= 1
-                || self.questions.iter().all(|answer| match answer {
-                    super::ObservedEntry::Box(CacheKind::Layout, _, _, fragment) => {
-                        Some(*fragment) == self.accepted()
-                    }
-                    _ => true,
-                }))
+    /// Whether the box answered with another layout than the accepted one too.
+    #[inline]
+    pub(crate) fn several_layouts(&self) -> bool {
+        self.layouts().any(|id| Some(id) != self.accepted())
     }
 }
 impl LayoutJob {
@@ -516,13 +529,14 @@ impl LayoutJob {
     /// to the root finds that their questions belong to a layout no longer accepted.
     pub(super) fn asked_by_accepted_layout<'a>(
         &'a self,
-        mut node: NodeKey,
-        mut obs: &'a ObservedNode,
+        node: NodeKey,
+        obs: &'a ObservedNode,
         isolating: bool,
     ) -> bool {
+        let mut at = (node, obs, obs.several_layouts());
         loop {
-            match self.asked_above(node, obs, isolating) {
-                Ok(above) => (node, obs) = above,
+            match self.asked_above(at, isolating) {
+                Ok(above) => at = above,
                 Err(asked) => return asked,
             }
         }
@@ -530,14 +544,15 @@ impl LayoutJob {
 
     /// That walk for a box a revalidation would isolate, a charge for each `LEVELS`
     /// levels of it.
-    pub(super) async fn isolates(&self, mut node: NodeKey, slices: &LayoutCheckpoints) -> bool {
-        let Some(mut obs) = self.state.caches.observation(&node) else {
+    pub(super) async fn isolates(&self, node: NodeKey, slices: &LayoutCheckpoints) -> bool {
+        let Some(obs) = self.state.caches.observation(&node) else {
             return false;
         };
+        let mut at = (node, obs, obs.several_layouts());
         let mut walked = 0;
         loop {
-            match self.asked_above(node, obs, true) {
-                Ok(above) => (node, obs) = above,
+            match self.asked_above(at, true) {
+                Ok(above) => at = above,
                 Err(asked) => return asked,
             }
             walked += 1;
@@ -547,21 +562,17 @@ impl LayoutJob {
         }
     }
 
-    /// One level of the walk: the box above `node` and its record, where `node` last
-    /// ran when the accepted run of that box asked it, or the walk's answer where it
-    /// ends.
+    /// One level of the walk: the box above `node`, its record and whether it gave several
+    /// layouts, where `node` last ran when the accepted run of that box asked it. `Err`
+    /// is the walk's answer where it ends.
     fn asked_above<'a>(
         &'a self,
-        node: NodeKey,
-        obs: &'a ObservedNode,
+        (node, obs, several): (NodeKey, &'a ObservedNode, bool),
         isolating: bool,
-    ) -> Result<(NodeKey, &'a ObservedNode), bool> {
+    ) -> Result<(NodeKey, &'a ObservedNode, bool), bool> {
         let Some(parent) = obs.parent() else {
             return Err(self.state.accepted_roots.contains_key(&node));
         };
-        if isolating && !obs.covers_descendants() {
-            return Err(false);
-        }
         let Some(above) = self.state.caches.observation(&parent) else {
             return Err(false);
         };
@@ -572,17 +583,64 @@ impl LayoutJob {
                         self.state.arena.with(id, |f| f.key.1) == self.tree.epoch(parent)
                     })))
             || above.run_serial != obs.parent_run
+            || isolating && (obs.missed != Missed::Nothing || above.mixed)
         {
             return Err(false);
         }
-        Ok((parent, above))
+        let above_several = above.several_layouts();
+        if isolating && (several || above_several) && !self.placed(node, obs, parent, above) {
+            return Err(false);
+        }
+        Ok((parent, above, above_several))
+    }
+
+    /// Whether the accepted layout of `node` answers a recorded question, and is the one
+    /// its parent's accepted layout holds. Its last answer may be another where either box
+    /// gave several.
+    fn placed(
+        &self,
+        node: NodeKey,
+        obs: &ObservedNode,
+        parent: NodeKey,
+        above: &ObservedNode,
+    ) -> bool {
+        let (Some(layout), Some(list)) = (obs.accepted(), above.accepted()) else {
+            return false;
+        };
+        let answers = |e: &super::ObservedEntry| matches!(e, super::ObservedEntry::Box(CacheKind::Layout, .., id) if *id == layout);
+        if !obs.questions.iter().any(answers) {
+            return false;
+        }
+        let Some(at) = self
+            .tree
+            .child_index(node)
+            .filter(|_| self.tree.parent(node) == Some(parent))
+        else {
+            return false;
+        };
+        let live = self
+            .state
+            .patched_live
+            .get(&node)
+            .is_some_and(|p| p.0 == layout);
+        let arena = &self.state.arena;
+        let slot = arena.with(list, |f| {
+            // Hidden boxes before it are not in the list.
+            (0..=at.min(f.children.len()))
+                .rev()
+                .take(SLOTS)
+                .filter_map(|i| f.children.get(i))
+                .map(|c| c.fragment)
+                .find(|&c| arena.with(c, |f| f.node) == node)
+        });
+        slot.is_some_and(|held| held == layout || live)
     }
 
     // A containing block can ask a positioned descendant directly. Only a
     // change of tree parent severs the moved box's link to its previous caller.
     pub(super) fn forget_parent_run(&mut self, node: NodeKey) {
         if self.state.caches.observation(&node).is_some() {
-            self.save_observed_for_txn(node);
+            self.state.save_observed_for_txn(node);
             let obs = self.state.caches.observation_mut(&node).unwrap();
             obs.set_parent(None);
             obs.parent_run = 0;

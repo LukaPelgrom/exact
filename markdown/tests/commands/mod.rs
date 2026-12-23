@@ -46,6 +46,90 @@ fn inline_formats_leave_block_prefixes_outside_the_markers() {
 }
 
 #[test]
+fn inline_formats_join_a_format_the_selection_partly_covers() {
+    for (before, command, after) in [
+        ("|**bold** p|lain", Command::Bold, "**|bold p|**lain"),
+        ("one |**two** t|hree", Command::Bold, "one **|two t|**hree"),
+        ("**bo|ld** plain|", Command::Bold, "**|bold plain|**"),
+        ("**bold|** p|lain", Command::Bold, "**|bold p|**lain"),
+        ("🌊 **字|😀** café|", Command::Bold, "🌊 **|字😀 café|**"),
+        ("a **b|**c|**d** e", Command::Bold, "a **|bcd|** e"),
+        ("|**a**__b__ c|", Command::Bold, "**|ab c|**"),
+        ("|x *it* y|", Command::Italic, "*|x it y|*"),
+        (
+            "|- **one** two\n- three|",
+            Command::Bold,
+            "- **|one two**\n- **three|**",
+        ),
+        ("|~~a~~ b|", Command::Strike, "~~|a b|~~"),
+        ("|~~a~~**b** c|", Command::Strike, "~~|a**b** c|~~"),
+        ("__a__*x|* b|", Command::Italic, "__a__*|x b|*"),
+    ] {
+        assert_eq!(
+            run(before, command.clone()),
+            after,
+            "{before:?} {command:?}"
+        );
+    }
+    // `~~~~` at a line start would open a code fence and hide the line.
+    let source = "~~a~~ b";
+    let change = edit(source, Range::new(0, 7), Command::Strike);
+    let text = change.apply(source);
+    let selected = selection(&text, change.selection);
+    assert_eq!(
+        (selected.formats.as_str(), selected.mixed),
+        ("strike", false)
+    );
+    assert_eq!(plain(&text), "a b");
+    assert_eq!(
+        edit(&text, change.selection, Command::Strike).apply(&text),
+        "a b"
+    );
+}
+
+#[test]
+fn joining_keeps_soft_breaks_inside_the_original_format() {
+    for (before, command, after, unwrapped) in [
+        (
+            "**a `x\ny` |b** c|",
+            Command::Bold,
+            "**|a `x\ny` b c|**",
+            "|a `x\ny` b c|",
+        ),
+        (
+            "**a [x\ny](u) |b** c|",
+            Command::Bold,
+            "**|a [x\ny](u) b c|**",
+            "|a [x\ny](u) b c|",
+        ),
+        (
+            "~~a\n~~b~~ |c~~ d|",
+            Command::Strike,
+            "~~|a\nb c d|~~",
+            "|a\nb c d|",
+        ),
+    ] {
+        let joined = run(before, command.clone());
+        assert_eq!(joined, after);
+        assert_eq!(run(&joined, command), unwrapped);
+    }
+}
+
+#[test]
+fn joining_preserves_adjacent_delimiters_between_words() {
+    for (source, command, name) in [
+        ("__a__*x* b", Command::Italic, "italic"),
+        ("***a***b**c** d", Command::Italic, "italic"),
+        ("a ~~b **c**~~d", Command::Bold, "bold"),
+    ] {
+        let change = edit(source, Range::new(0, source.len() as u32), command);
+        let text = change.apply(source);
+        assert_eq!(plain(&text), plain(source), "{text}");
+        assert_eq!(selection(&text, change.selection).formats, name);
+    }
+}
+
+#[test]
 fn commands_take_the_whole_space_after_a_list_marker() {
     for (before, command, after) in [
         ("-   item|", Command::Newline, "-   item\n-   |"),

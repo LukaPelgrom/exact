@@ -18,7 +18,7 @@ async function host(make = page) {
     const keeper = await make({ KeyA: 'left' }, config, storage);
     const controls = keeper.controls({
       request: async () => { const save = Uint8Array.of(tick); asked.push(tick); if (delay) await delay; return save; },
-      release() {}, held: new Set(), contacts: new Map(), stop() {},
+      release() {}, stop() {},
     });
     return { keeper, record: keeper.stored?.resume?.page, ...controls };
   };
@@ -26,7 +26,7 @@ async function host(make = page) {
 }
 
 /** The bytes a keep with no record writes: the save's length, the save, then the resume record. */
-const UNRECORDED = [1, 0, 0, 0, 2, ...new TextEncoder().encode('{"actions":[],"contacts":[],"settings":{"keys":{"KeyA":"left"},"volumes":{}}}')];
+const UNRECORDED = [1, 0, 0, 0, 2, ...new TextEncoder().encode('{"settings":{"keys":{"KeyA":"left"},"volumes":{}}}')];
 
 async function unrecorded(make = page) {
   const h = await host(make), c = await h.launch();
@@ -94,11 +94,11 @@ async function mutated(...edits) {
   return new Function(source.replace(/^export (default )?/gm, '') + '; return page;')();
 }
 
-const RESUME = 'const resume = { ...snapshot(held, contacts), page };';
+const RESUME = 'const resume = { settings: settings(), page };';
 const KEEP = `keep: (name = config.save, record, text = JSON.stringify(record ?? null), page = record === undefined ? undefined : JSON.parse(text)) => enqueue(async () => { // the record as it is when asked: a later change to the caller's object stores nothing`;
 
 test('seeded record kept in every save, empty or not, is refused', async () => {
-  const make = await mutated([RESUME, 'const resume = { ...snapshot(held, contacts), page: page ?? null };']);
+  const make = await mutated([RESUME, 'const resume = { settings: settings(), page: page ?? null };']);
   await assert.rejects(unrecorded(make), /writes the bytes it wrote/);
 });
 

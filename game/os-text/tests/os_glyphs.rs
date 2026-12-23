@@ -87,7 +87,7 @@ impl OsTextBridge for MockAndroidBridge {
             (1, 900) => {
                 // Chromatic premultiplied RGBA8 emoji bitmap (gold + cyan).
                 let mut pixels = vec![0u8; 12 * 12 * 4];
-                for px in pixels.chunks_exact_mut(4) {
+                for px in pixels.as_chunks_mut::<4>().0 {
                     px.copy_from_slice(&[255, 190, 40, 255]);
                 }
                 Some(encode_rasterized_glyph(&GlyphBitmap {
@@ -302,7 +302,7 @@ fn fallback_shapes_and_rasterizes_both_alpha_text_and_rgba_emoji_badges() {
                             saw_alpha = true;
                         }
                         GlyphFormat::Rgba8 => {
-                            assert!(bmp.pixels.chunks_exact(4).any(|p| p[3] > 0));
+                            assert!(bmp.pixels.as_chunks::<4>().0.iter().any(|p| p[3] > 0));
                             saw_color = true;
                         }
                     }
@@ -354,7 +354,7 @@ fn coretext_shapes_and_rasterizes_mixed_utf8_and_apple_color_emoji() {
                     }
                     GlyphFormat::Rgba8 => {
                         let mut chromatic = false;
-                        for px in bmp.pixels.chunks_exact(4) {
+                        for px in bmp.pixels.as_chunks::<4>().0 {
                             let (r, g_ch, b, a) = (px[0], px[1], px[2], px[3]);
                             assert!(
                                 r <= a && g_ch <= a && b <= a,
@@ -527,7 +527,7 @@ fn coretext_renders_mixed_text_and_emoji_end_to_end_on_metal_painter() {
     // BGRA8 canvas: count bright neutral/white alpha-glyph pixels AND chromatic emoji pixels.
     let mut white_text_px = 0usize;
     let mut chromatic_emoji_px = 0usize;
-    for px in bgra.chunks_exact(4) {
+    for px in bgra.as_chunks::<4>().0 {
         let (b, g, r, a) = (px[0], px[1], px[2], px[3]);
         if a > 120 {
             let max_c = r.max(g).max(b);

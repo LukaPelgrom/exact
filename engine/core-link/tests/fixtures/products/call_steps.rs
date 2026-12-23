@@ -25,12 +25,14 @@ impl Step {
 }
 
 /// The rows `id => step` of one of the evaluator's selection tables.
+/// A group can put an arity and another arrow before its first row.
 fn rows(source: &'static str, opening: &str) -> Vec<(&'static str, &'static str)> {
     let table = source.split(opening).nth(1);
     let table = table.and_then(|t| t.split("\n}").next()).unwrap();
     let row = |pair: &'static str| {
-        let (id, step) = pair.split_once("=>")?;
-        Some((id.trim(), step.trim()))
+        let (prefix, step) = pair.rsplit_once("=>")?;
+        let id = prefix.split_whitespace().next_back()?;
+        Some((id, step.trim()))
     };
     table.split(',').filter_map(row).collect()
 }
@@ -49,7 +51,19 @@ fn selections() -> Vec<(String, Step)> {
     let mut out = Vec::new();
     for f in Stdlib::ALL {
         let Some((_, name)) = calls.iter().find(|(id, _)| format!("{f:?}") == *id) else {
+            use Stdlib::*;
             assert!(exact_core_eval::calls::handler(f).is_none(), "{f:?}");
+            assert!(
+                matches!(
+                    f,
+                    Map | Filter
+                        | SharedFiles
+                        | ElementFromPoint
+                        | ElementsFromPoint
+                        | QuerySelectorAll
+                ),
+                "missing call step for {f:?}"
+            );
             continue;
         };
         let table = "calls";
@@ -59,6 +73,7 @@ fn selections() -> Vec<(String, Step)> {
     for op in Opcode::ALL {
         let Some((_, name)) = ops.iter().find(|(id, _)| format!("{op:?}") == *id) else {
             assert!(exact_core_eval::handler(op).is_none(), "{op:?}");
+            assert_eq!(op, Opcode::Call, "missing opcode step for {op:?}");
             continue;
         };
         let table = "op";

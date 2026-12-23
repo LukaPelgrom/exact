@@ -1,7 +1,11 @@
 use super::{lower_checked, Entry, Scope};
 use crate::plan::Plan;
-use exact_plan::{ArmsId, Code, Opcode, Value};
-use std::collections::BTreeSet;
+use exact_plan::{ArmsId, Code, Opcode, RegionKind, Value};
+use std::{
+    cell::RefCell,
+    collections::{BTreeMap, BTreeSet},
+    rc::Rc,
+};
 
 // Root writes already go through the turn journal. Private rows and the router write directly,
 // so delay them when a later read (including an inlined let) can see the edit.
@@ -121,10 +125,43 @@ pub(super) fn reused(ops: &[exact_plan::bytecode::Instruction], id: usize) -> bo
     false
 }
 
+// Each derive has a lexical owner. Share only its proof within a scan.
+// Keeping the script or the choice tree would expand every path through the body.
+type Proof = (Option<Value>, Option<Box<super::IdText>>);
+pub(super) type ProofDerives = Rc<RefCell<BTreeMap<u32, Proof>>>;
+
+pub(super) fn proof_read(
+    plan: &Plan,
+    scope: &Scope,
+    cache: &ProofDerives,
+    id: u32,
+    option: bool,
+) -> super::Checked<Entry> {
+    let d = &plan.derives[id as usize];
+    let owner = scope.owner(plan, d.owner)?;
+    let cached = cache.borrow().get(&id).cloned();
+    let (value, id_text) = match cached {
+        Some(proof) => proof,
+        None => {
+            let entry = lower_checked(plan, d.body, &owner, None, &mut false, None)?;
+            let proof = (entry.value, entry.id_text);
+            cache.borrow_mut().insert(id, proof.clone());
+            proof
+        }
+    };
+    Ok(Entry {
+        value,
+        id_text,
+        option,
+        ..super::entry(format!("d{id}"), false)
+    })
+}
+
 pub(crate) fn constant(plan: &Plan, code: Code, scope: &Scope) -> Option<Value> {
     let mut scope = scope.clone();
     scope.alternatives = true;
     scope.finite_items = true;
+    scope.proof_derives.get_or_insert_default();
     // A row subject shares its caller’s budget. An unproved guard keeps both arms.
     scope.budget.get_or_insert_default();
     let lowered = lower_checked(plan, code, &scope, None, &mut false, None).ok()?;
@@ -135,6 +172,7 @@ pub(crate) fn id_text(plan: &Plan, code: Code, scope: &Scope) -> Option<super::I
     let mut scope = scope.clone();
     scope.alternatives = true;
     scope.prove_id_text = true;
+    scope.proof_derives = Some(Default::default());
     scope.string_choices = false;
     scope.finite_items = false;
     lower_checked(plan, code, &scope, None, &mut false, None)
@@ -152,13 +190,15 @@ pub(crate) fn constant_guards<'a>(plan: &'a Plan) -> &'a [(u32, usize)] {
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
         let plan = &plan.unselected();
-        let mut failures = vec![None; plan.regions.len()];
+        let guards = Scope::guards();
         plan.regions
             .iter()
             .enumerate()
-            .filter(|(_, region)| region.kind == exact_plan::RegionKind::When)
+            .filter(|(_, region)| region.kind == RegionKind::When)
             .filter_map(|(id, region)| {
-                let scope = Scope::with_arm_cache(plan, region.arm, &mut failures);
+                let scope = guards
+                    .clone()
+                    .with_arms(plan, plan.lexical_arms(region.arm));
                 let Some(Value::Bool(yes)) = constant(plan, region.subject, &scope) else {
                     return None;
                 };
@@ -169,18 +209,40 @@ pub(crate) fn constant_guards<'a>(plan: &'a Plan) -> &'a [(u32, usize)] {
 }
 
 impl Scope {
-    pub fn at_arm(plan: &Plan, arm: impl Into<Option<ArmsId>>) -> Self {
-        Self::with_arm_cache(plan, arm.into(), &mut [])
+    pub(crate) fn guards() -> Self {
+        Self {
+            proof_derives: Some(Default::default()),
+            ..Self::default()
+        }
     }
 
-    /// Sites in one analysis pass share a failure classification per match region.
-    /// Keep the cache local to the pass so script emission still selects its helpers.
-    pub(crate) fn with_arm_cache(
-        plan: &Plan,
-        arm: Option<ArmsId>,
-        failures: &mut [Option<bool>],
-    ) -> Self {
-        Self::default().with_arms(plan, plan.lexical_arms(arm), failures)
+    pub(crate) fn in_arm(mut self, plan: &Plan, arm: ArmsId) -> Self {
+        debug_assert_eq!(self.shift, 0);
+        let id = plan.arm(arm).region;
+        let region = plan.region(id);
+        let value = || self.next(self.uses_route_frames(plan));
+        let (value, index, failure) = match region.kind {
+            RegionKind::Each => {
+                let v = value();
+                let index = indexed(plan).then(|| format!("x{}", v.trim_start_matches('v')));
+                (Some(v), index, false)
+            }
+            RegionKind::Match if region.arms.iter().next() == Some(arm) => {
+                let failure = crate::plan::direct_source(plan, region.subject, region.arm)
+                    .is_some_and(|read| {
+                        matches!(read.op, Opcode::FailureResource | Opcode::FailureMutation)
+                    });
+                (Some(value()), None, failure)
+            }
+            _ => (None, None, false),
+        };
+        self.root_text = false;
+        self.frames.push((value, index, failure, Some(id.0)));
+        self
+    }
+
+    pub fn at_arm(plan: &Plan, arm: impl Into<Option<ArmsId>>) -> Self {
+        Self::default().with_arms(plan, plan.lexical_arms(arm.into()))
     }
 
     pub(crate) fn at_use(plan: &Plan, caller: &exact_plan::ComponentUsesRow) -> Self {
@@ -193,39 +255,16 @@ impl Scope {
                 scope.component_def = Some((i as u32, d.props.start, d.props.len, id.0));
             }
         }
-        scope.with_arms(plan, arms, &mut [])
+        scope.with_arms(plan, arms)
     }
 
     fn with_arms(
         mut self,
         plan: &Plan,
         arms: Vec<(exact_plan::ArmsId, exact_plan::RegionsId)>,
-        failures: &mut [Option<bool>],
     ) -> Self {
-        for (arm, id) in arms.into_iter().rev() {
-            let region = plan.region(id);
-            // Only the first match arm can bind a failure record, as in resource::nested.
-            let (value, index, failure) = match region.kind {
-                exact_plan::RegionKind::Each => {
-                    let v = self.next(self.uses_route_frames(plan));
-                    let x = indexed(plan).then(|| format!("x{}", v.trim_start_matches('v')));
-                    (Some(v), x, false)
-                }
-                exact_plan::RegionKind::Match if region.arms.iter().next() == Some(arm) => {
-                    let v = self.next(self.uses_route_frames(plan));
-                    let classify = || {
-                        super::lower(plan, region.subject, &self)
-                            .is_ok_and(|v| v.ends_with(".failure"))
-                    };
-                    let failure = match failures.get_mut(id.0 as usize) {
-                        Some(entry) => *entry.get_or_insert_with(classify),
-                        None => classify(),
-                    };
-                    (Some(v), None, failure)
-                }
-                _ => (None, None, false),
-            };
-            self.frames.push((value, index, failure, Some(id.0)));
+        for (arm, _) in arms.into_iter().rev() {
+            self = self.in_arm(plan, arm);
         }
         self
     }

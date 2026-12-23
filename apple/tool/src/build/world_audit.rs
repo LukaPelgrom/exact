@@ -210,9 +210,7 @@ fn skip_ws_and_c_comments(bytes: &[u8], mut pos: usize) -> usize {
         let rest = &bytes[pos..];
         match rest {
             [b'/', b'*', body @ ..] => {
-                let Some(end) = body.windows(2).position(|w| w == b"*/") else {
-                    return bytes.len();
-                };
+                let_or_return!(Some(end) = body.windows(2).position(|w| w == b"*/") => bytes.len());
                 pos += end + 4;
             }
             [b'/', b'/', ..] => pos += rest.iter().position(|&b| b == b'\n').unwrap_or(rest.len()),
@@ -320,9 +318,7 @@ pub(super) fn audit_archive_symbols(nm_output: &str) -> Result<usize> {
 fn extract_nm_symbol(line: &str) -> &str {
     // Handle `0000000000001234 t exact_game_core::development::event` (preserving spaces inside demangled Rust symbols).
     let bytes = line.as_bytes();
-    let Some(ws1) = bytes.iter().position(u8::is_ascii_whitespace) else {
-        return line;
-    };
+    let_or_return!(Some(ws1) = bytes.iter().position(u8::is_ascii_whitespace) => line);
     let first = &line[..ws1];
     let rest1 = line[ws1..].trim_ascii_start();
     if first.bytes().all(|b| b.is_ascii_hexdigit()) {
@@ -467,9 +463,7 @@ pub(super) fn derive_world_dev_markers(world_dirs: &[PathBuf]) -> Vec<String> {
 
 fn collect_dev_markers_in_dir(dir: &Path, buf: &mut String, out: &mut BTreeSet<String>) {
     use std::io::Read;
-    let Ok(entries) = fs::read_dir(dir) else {
-        return;
-    };
+    let_or_return!(Ok(entries) = fs::read_dir(dir));
     for entry in entries.flatten() {
         let path = entry.path();
         if path.is_dir() {
@@ -508,9 +502,7 @@ pub(super) fn require_verifier_success(
     bake_target: &str,
     dest: &Path,
 ) -> Result<()> {
-    if ok {
-        return Ok(());
-    }
+    return_if!(ok => Ok(()));
     Err(format!(
         "pre-embed Metal shader verification failed for {package} ({bake_target}) at {}",
         dest.display()

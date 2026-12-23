@@ -1097,15 +1097,9 @@ fn pan_deltas_preserve_the_scroll_axis_and_release_velocity() {
 "#,
     )
     .unwrap();
-    let mut engine = CoreEngine::new(
-        &plan,
-        1,
-        HostInputs {
-            column: exact_core_plan::StyleColumn::Ios,
-            ..host(VIEWPORT)
-        },
-    )
-    .unwrap();
+    let mut inputs = host(VIEWPORT);
+    inputs.column = exact_core_plan::StyleColumn::Ios;
+    let mut engine = CoreEngine::new(&plan, 1, inputs).unwrap();
     engine.open("/").unwrap();
     let revision = engine.take_revision().unwrap().unwrap();
     let mut snap = Snapshot::default();
@@ -1120,11 +1114,8 @@ fn pan_deltas_preserve_the_scroll_axis_and_release_velocity() {
     );
     let pan = NativeEvent::named("pan").unwrap();
     let mut send = |node, kind, value: &str| {
-        let target = Target::new(
-            snap.header.revision,
-            node,
-            snap.item(node).unwrap().node.generation,
-        );
+        let generation = snap.item(node).unwrap().node.generation;
+        let target = Target::new(snap.header.revision, node, generation);
         let posted = engine.post(Event::Native {
             target,
             kind,
@@ -1143,6 +1134,12 @@ fn pan_deltas_preserve_the_scroll_axis_and_release_velocity() {
         send(drag, NativeEvent::PanRelease, "678.5,-11"),
         Verdict::Accepted
     );
+    #[cfg(exact_canvas_pans)]
+    {
+        // Android ends a contact once. Start a second drag before cancelling.
+        assert_eq!(send(drag, NativeEvent::PanCancel, ""), Verdict::Dropped);
+        assert_eq!(send(drag, pan, "0,0"), Verdict::Accepted);
+    }
     assert_eq!(send(drag, NativeEvent::PanCancel, ""), Verdict::Accepted);
     assert_eq!(
         send(drag, NativeEvent::PanCancel, "0,0"),
@@ -1472,4 +1469,28 @@ fn markdown_links_follow_the_displayed_words_and_the_current_destination() {
             assert_eq!(links(node), None);
         }
     }
+}
+
+#[cfg(all(exact_native, not(exact_android_canvas)))]
+#[test]
+fn popover_default_closedby_follows_html_mode_unless_authored() {
+    let plan = contract::compile(
+        "component App:\n  view:\n    column:\n      column id=\"a\" popover=\"auto\" testId=\"a\":\n        text \"Auto\"\n      column id=\"m\" popover=\"manual\" testId=\"m\":\n        text \"Manual\"\n      column id=\"an\" popover=\"auto\" closedby=\"none\" testId=\"an\":\n        text \"AutoNone\"\n      column id=\"ac\" popover=\"auto\" closedby=\"closerequest\" testId=\"ac\":\n        text \"AutoCloseRequest\"\n      dialog id=\"ma\" popover=\"manual\" closedby=\"any\" testId=\"ma\":\n        text \"ManualAny\"\n",
+    )
+    .unwrap();
+    let mut engine = CoreEngine::new(&plan, 1, host(VIEWPORT)).unwrap();
+    engine.open("/").unwrap();
+    let rev = engine.take_revision().unwrap().unwrap();
+    let mut snap = Snapshot::default();
+    snap.apply(&rev).unwrap();
+    let dlg = |id| snap.row::<exact_scene::Dialog>(id).unwrap().0;
+    let mut policy = |t| {
+        let d = dlg(find_node(&mut engine, t));
+        (d.kind, d.closedby)
+    };
+    assert_eq!(policy("a"), (3, 2));
+    assert_eq!(policy("m"), (3, 0));
+    assert_eq!(policy("an"), (3, 0));
+    assert_eq!(policy("ac"), (3, 1));
+    assert_eq!(policy("ma"), (3, 2));
 }

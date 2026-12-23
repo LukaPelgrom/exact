@@ -14,7 +14,7 @@ extension SessionView {
           field.markedTextRange == nil, textInputPermitsEdit(field)
         else { return }
         focused = true
-        edit.apply(to: field)
+        edit.normalized(singleLine: field is UITextField).apply(to: field)
       }
     }
     return focused
@@ -23,19 +23,9 @@ extension SessionView {
 
 extension TextReplacement {
   @MainActor func apply(to field: any TextInputView) {
-    let origin = field.beginningOfDocument
-    guard let selected = field.selectedTextRange else { return }
-    let selection = NSRange(
-      location: field.offset(from: origin, to: selected.start),
-      length: field.offset(from: selected.start, to: selected.end))
-    func position(_ range: NSRange) -> UITextRange? {
-      guard let start = field.position(from: field.beginningOfDocument, offset: range.location),
-        let end = field.position(from: start, offset: range.length)
-      else { return nil }
-      return field.textRange(from: start, to: end)
-    }
+    guard let selection = field.textInputSelection else { return }
     guard let edit = ranges(in: field.textInputText, selected: selection),
-      let target = position(edit.target)
+      let target = field.textInputRange(edit.target)
     else { return }
     if let single = field as? UITextField {
       let source = field.textInputText as NSString
@@ -44,6 +34,6 @@ extension TextReplacement {
     } else {
       field.replace(target, withText: text)
     }
-    if let next = position(edit.selection) { field.selectedTextRange = next }
+    if let next = field.textInputRange(edit.selection) { field.selectedTextRange = next }
   }
 }

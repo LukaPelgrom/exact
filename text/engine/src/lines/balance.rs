@@ -122,7 +122,7 @@ impl BalancedLines {
                 if forced[i] != forced[j - 1] {
                     return Poll::Ready(f64::INFINITY);
                 }
-                let indent = (i == 0).then(|| p.settings.indent.to_f64()).unwrap_or(0.);
+                let indent = line_indent(p.settings.indent, i == 0);
                 let start = (i > 0)
                     .then(|| p.flow.index(candidates[i - 1].byte()))
                     .unwrap_or(0);
@@ -179,9 +179,7 @@ impl BalancedLines {
         self.chosen = Some(j);
         let b = self.candidates[j - 1];
         let job = self.paint.get_or_insert_with(|| {
-            let indent = (self.start == 0)
-                .then(|| p.settings.indent.to_f64())
-                .unwrap_or(0.);
+            let indent = line_indent(p.settings.indent, self.start == 0);
             let mut job = PaintJob::new(
                 p.as_ref(),
                 self.start,
@@ -206,16 +204,10 @@ impl BalancedLines {
 impl Prepared {
     pub fn balanced(&self, shaper: &mut dyn Shaper, policy: BalancePolicy) -> Vec<Line> {
         let mut job = BalancedLines {
-            greedy_job: self.synchronous_job(),
+            greedy_job: LineJob::synchronous(),
             ..Default::default()
         };
-        let mut lines = Vec::new();
-        loop {
-            match job.next(self, shaper, policy, &mut Budget::new(u32::MAX)) {
-                Poll::Ready(Some(line)) => lines.push(line),
-                Poll::Ready(None) => return lines,
-                Poll::Pending => (),
-            }
-        }
+        core::iter::from_fn(|| finish_steps(|budget| job.next(self, shaper, policy, budget)))
+            .collect()
     }
 }

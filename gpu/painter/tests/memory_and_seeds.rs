@@ -52,13 +52,6 @@ fn seeded_whole_area_coverage_fails_cost_law() {
     assert_eq!(bytes, 512 * 512);
     eprintln!("dense output refused: {bytes} coverage bytes instead of zero");
 }
-#[cfg(target_os = "macos")]
-const WHITE: Color = Color {
-    r: 255,
-    g: 255,
-    b: 255,
-    a: 255,
-};
 fn clips(restore: bool, ignore: bool) -> SparseStripMask {
     let p = Path::rect(0., 0., 9., 9.);
     let id = Transform::identity();
@@ -93,32 +86,15 @@ fn seeded_clip_not_restored_after_two_clips_fails_oracle() {
 mod device;
 #[cfg(target_os = "macos")]
 mod gpu {
-    use super::{build::Build, device::*, *};
+    use super::{
+        build::{Build, WHITE, copy_scene},
+        device::*,
+        *,
+    };
     use exact_gpu_device::*;
     const BASE: u32 = 16;
     fn painter() -> Painter {
         Painter::new(shader().key, BASE, SubmissionId(100))
-    }
-    fn copy_scene(pad: bool) -> PaintList {
-        let mut list = PaintList::default();
-        let blue = Color {
-            r: 0,
-            g: 0,
-            b: 255,
-            a: 255,
-        };
-        for _ in 0..if pad { 225 } else { 1 } {
-            list.fill_rect(0., 0., 64., 64., blue)
-        }
-        list.fill(
-            Path::rect(2.25, 0.125, 58.5, 63.75),
-            FillRule::NonZero,
-            Transform::identity(),
-            WHITE,
-            0.75,
-            CompositeOp::Copy,
-        );
-        list
     }
     fn recording(list: &PaintList) -> (Vec<Frame>, Vec<u8>) {
         let mut d = Recording {

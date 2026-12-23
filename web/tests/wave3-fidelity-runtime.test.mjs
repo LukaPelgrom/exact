@@ -511,7 +511,7 @@ test('route-session.js routeAncestor skips ancestor URL shadowed by an earlier l
 
 function localFixture(loader) {
   const host = modules({}, { 'local/meter': loader }, { 'meter-view': ['local/meter', 'meter'] });
-  const node = { isConnected: true, closest: () => null, getClientRects: () => [1], children: [] };
+  const node = { isConnected: true, closest: () => null, getClientRects: () => [1], checkVisibility: () => true, children: [] };
   return { host, node };
 }
 const meterApi = {

@@ -4,7 +4,7 @@
 //! element's request.
 
 use super::{LowerError, Lowerer};
-use contract_syntax::{Component, Expr, OwnedRow};
+use contract_syntax::{data_name, Component, Expr, OwnedRow};
 use contract_types::{Ref, Scope, Ty};
 
 impl Lowerer<'_> {
@@ -389,7 +389,7 @@ impl LaunchWalk<'_> {
                     Ok(())
                 }
                 Some(Ref::Resource(_) | Ref::Mutation(_)) => Err(format!("its request reads `{name}`, another answer")),
-                _ => Err(format!("its request reads `{name}`, which is not a literal, the router or a derive of them")),
+                _ => Err(format!("its request reads `{}`, which is not a literal, the router or a derive of them", data_name(name))),
             },
         }
     }

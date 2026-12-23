@@ -207,7 +207,12 @@ impl LayoutDriver for Probe {
         Box::new(self.inner).retire()
     }
 
+    fn settle(&mut self) {
+        self.inner.settle();
+    }
     fn begin(&mut self) {
+        // A rollback restores the settled job the turn begins from.
+        self.inner.settle();
         self.before = Some((self.inner.state_text(), self.seen.borrow().frames.clone()));
         self.retexted = None;
         self.inner.begin()

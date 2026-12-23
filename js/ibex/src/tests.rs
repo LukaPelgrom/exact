@@ -853,6 +853,51 @@ fn default_sort_orders_by_utf16_code_units() {
     );
 }
 
+/// `+` keeps an unpaired surrogate when the other operand is a number, so two halves that a
+/// later `+` joins still form their character.
+#[test]
+fn adding_a_number_keeps_unpaired_surrogates() {
+    assert_eq!(
+        text_result(
+            r#"
+            export function answer() {
+                const high = "\uD83D", low = "\uDE00", n = 7;
+                const units = (s) => Array.from(s, (c) => c.codePointAt(0).toString(16)).join(",");
+                return [units(high + n), units(n + low), units(high + (low + n))].join(" ");
+            }
+            "#
+        ),
+        "d83d,37 37,de00 1f600,37"
+    );
+}
+
+/// A collection constructor adds its entries through the subclass's own `set` or `add`
+/// (https://tc39.es/ecma262/#sec-map-iterable).
+#[test]
+fn collection_constructors_call_an_overriding_adder() {
+    assert_eq!(
+        text_result(
+            r#"
+            export function answer() {
+                class Doubled extends Map { set(k, v) { return super.set(k, v * 2); } }
+                class Upper extends Set { add(v) { return super.add(v.toUpperCase()); } }
+                return [new Doubled([["a", 7]]).get("a"), ...new Upper(["b", "c"])].join(" ");
+            }
+            "#
+        ),
+        "14 B C"
+    );
+}
+
+/// The string `answer` returns from `source` on a fresh engine.
+fn text_result(source: &str) -> String {
+    let module = compile_module("answer.js", source).unwrap();
+    let mut engine = IbexEngine::new(EngineConfig::default()).unwrap();
+    let out = engine.call_stateless(&module, "answer", &[], None).unwrap();
+    let value = Value::from_bytes(&out.value_bytes).unwrap();
+    value.as_str().expect("a string").to_owned()
+}
+
 /// Installing the web events allocates at every step, and a collection moves the cells it
 /// keeps, intrinsics included. On a fresh VM, whose intrinsics are still in the nursery, a
 /// collection at every allocation moves them during the install; each class still inherits

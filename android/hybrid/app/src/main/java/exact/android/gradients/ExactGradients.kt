@@ -65,16 +65,16 @@ internal class ExactGradients {
         entries.remove(id)
     }
 
-    fun hasGradient(id: Int): Boolean = entries.containsKey(id)
+    fun hasGradient(id: Int): Boolean = entries.isNotEmpty() && entries.containsKey(id)
 
-    fun backdrop(id: Int): BackdropGradient? = entries[id]?.takeIf { it.painted }
+    fun backdrop(id: Int): BackdropGradient? = if (entries.isEmpty()) null else entries[id]?.takeIf { it.painted }
 
-    fun isOpaque(id: Int): Boolean = entries[id]?.isOpaque == true
+    fun isOpaque(id: Int): Boolean = entries.isNotEmpty() && entries[id]?.isOpaque == true
 
-    fun isPainted(id: Int): Boolean = entries[id]?.painted == true
+    fun isPainted(id: Int): Boolean = entries.isNotEmpty() && entries[id]?.painted == true
 
     internal fun paintFor(id: Int, wPx: Float, hPx: Float): Paint? {
-        if (wPx <= 0f || hPx <= 0f) return null
+        if (entries.isEmpty() || wPx <= 0f || hPx <= 0f) return null
         val entry = entries[id] ?: return null
         paint.shader = entry.shaderFor(wPx, hPx)
         return paint

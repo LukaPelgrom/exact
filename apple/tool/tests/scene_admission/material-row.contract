@@ -1,0 +1,19 @@
+component App:
+  state open = false
+  action toggle:
+    open = !open
+  view:
+    column:
+      button "Toggle" testId="toggle" press=toggle
+      list height=96:
+        for i in range(60) key=i:
+          text "Row"
+      column background-color="green":
+        view width=70 height=24 background-color="pink"
+        column background-color=(open ? none : "red"):
+          row background-color="orange":
+            view:
+              row background-color="yellow":
+                column background-color="green" backgroundMaterial=(open ? "regular" : "none"):
+                  view width=24 height=24 background-color=(open ? "blue" : none)
+                  view width=24 height=24 background-color="pink"

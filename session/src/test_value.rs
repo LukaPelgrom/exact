@@ -1,6 +1,6 @@
 //! Read one authored assertion against the running plan and its own committed values.
 use crate::api::{Op, TestComparison, TestFailure, TestValue};
-use contract_syntax::{Expr, StateComparison};
+use contract_syntax::{Expr, StateComparison, Step};
 use exact_core_engine::CoreEngine;
 use exact_plan::{TypeKind, Value};
 use std::borrow::Cow;
@@ -18,17 +18,39 @@ fn unwrapped(mut value: &Value) -> &Value {
 }
 
 pub(super) fn read(engine: &CoreEngine, path: &str) -> Result<TestValue, String> {
-    Ok(match resolve(engine, path)? {
+    Ok(match resolve(engine, path, false)? {
         Observed::Found(v) => leaf(unwrapped(&v)).unwrap_or_else(TestValue::Unavailable),
         Observed::Missing(why) => TestValue::Unavailable(why),
     })
 }
 
-fn resolve<'a>(engine: &'a CoreEngine, path: &str) -> Result<Observed<'a>, String> {
+fn resolve<'a>(engine: &'a CoreEngine, path: &str, sent: bool) -> Result<Observed<'a>, String> {
     let plan = engine.plan();
     let mut parts = path.split('.').peekable();
     let root = parts.next().unwrap_or_default();
-    let (mut ty, value) = if let Some(row) = plan
+    let (mut ty, value) = if sent {
+        let row = plan
+            .sources
+            .iter()
+            .find(|s| plan.str(s.name) == root)
+            .ok_or_else(|| format!("no source named {root:?}"))?;
+        let (count, args) = engine.sent(row.name);
+        let Some(key) = parts.next() else {
+            return Ok(Observed::Found(Cow::Owned(Value::Number(count as f64))));
+        };
+        let index = key
+            .parse::<usize>()
+            .map_err(|_| "use a zero-based argument index")?;
+        let param = row
+            .params
+            .iter()
+            .nth(index)
+            .ok_or_else(|| format!("no argument {index}"))?;
+        let value = args
+            .get(index)
+            .ok_or_else(|| format!("no committed send to {root}"))?;
+        (plan.source_params[param.0 as usize].ty, Some(value))
+    } else if let Some(row) = plan
         .slots
         .iter()
         .find(|s| s.owner.is_none() && plan.str(s.name) == root)
@@ -215,8 +237,29 @@ fn matches_literal(actual: &Value, expected: &TestValue) -> bool {
     }
 }
 
-pub(super) fn request(path: &str, comparison: StateComparison, value: &Expr) -> Result<Op, String> {
-    let comparison = match (comparison, value) {
+pub(super) fn request(step: &Step) -> Result<(String, Op), String> {
+    let (label, path, comparison) = match step {
+        Step::ExpectSent { path, value, .. } => {
+            ("sent", path, TestComparison::Sent(literal(value)?))
+        }
+        Step::ExpectState {
+            name,
+            comparison,
+            value,
+            ..
+        } => ("state", name, state_comparison(*comparison, value)?),
+        _ => return Err("expected a state or send assertion".into()),
+    };
+    let request = Op::TestMatches {
+        path: path.clone(),
+        comparison,
+    };
+    Ok((format!("{label} {path}"), request))
+}
+
+fn state_comparison(comparison: StateComparison, value: &Expr) -> Result<TestComparison, String> {
+    Ok(match (comparison, value) {
+        (StateComparison::Equal, Expr::Ident(other, _)) => TestComparison::SameAs(other.clone()),
         (StateComparison::Equal, _) => TestComparison::Equal(literal(value)?),
         (StateComparison::In, Expr::List(items, _)) => {
             TestComparison::In(items.iter().map(literal).collect::<Result<_, _>>()?)
@@ -224,10 +267,6 @@ pub(super) fn request(path: &str, comparison: StateComparison, value: &Expr) -> 
         (StateComparison::AtLeast, Expr::Number(n, _)) => TestComparison::AtLeast(*n),
         (StateComparison::AtMost, Expr::Number(n, _)) => TestComparison::AtMost(*n),
         _ => return Err("invalid state comparison".into()),
-    };
-    Ok(Op::TestMatches {
-        path: path.into(),
-        comparison,
     })
 }
 
@@ -236,7 +275,8 @@ pub(super) fn compare(
     path: &str,
     comparison: &TestComparison,
 ) -> Result<(), String> {
-    let observed = match resolve(engine, path)? {
+    let sent = matches!(comparison, TestComparison::Sent(_));
+    let observed = match resolve(engine, path, sent)? {
         Observed::Found(v) => v,
         Observed::Missing(why) => return Err(why),
     };
@@ -247,7 +287,10 @@ pub(super) fn compare(
         TestValue::Some(_) => matches_literal(&observed, expected),
         _ => matches_literal(value, expected),
     };
-    if let (Value::List(items), TestComparison::Equal(TestValue::List(want))) = (value, comparison)
+    if let (
+        Value::List(items),
+        TestComparison::Equal(TestValue::List(want)) | TestComparison::Sent(TestValue::List(want)),
+    ) = (value, comparison)
     {
         if items.len() != want.len() {
             let length = want.len();
@@ -264,9 +307,30 @@ pub(super) fn compare(
         return Ok(());
     }
     let expected = match comparison {
-        TestComparison::Equal(v) if equal(v) => return Ok(()),
+        TestComparison::SameAs(other) => {
+            let scalar = |v: TestValue| match v {
+                TestValue::Unavailable(why) => Err(why),
+                TestValue::EmptyList | TestValue::NonemptyList => {
+                    Err("compare scalar state paths".into())
+                }
+                _ => Ok(v),
+            };
+            let left = scalar(leaf(value)?)?;
+            let right = read(engine, other)
+                .and_then(scalar)
+                .map_err(|why| format!("{other}: {why}"))?;
+            if left == right {
+                return Ok(());
+            }
+            return Err(format!(
+                "expected {path} ({}) == state {other} ({})",
+                describe(&left),
+                describe(&right)
+            ));
+        }
+        TestComparison::Equal(v) | TestComparison::Sent(v) if equal(v) => return Ok(()),
         TestComparison::In(items) if items.iter().any(equal) => return Ok(()),
-        TestComparison::Equal(v) => format!("== {}", describe(v)),
+        TestComparison::Equal(v) | TestComparison::Sent(v) => format!("== {}", describe(v)),
         TestComparison::In(items) => format!(
             "one of {}",
             items.iter().map(describe).collect::<Vec<_>>().join(", ")

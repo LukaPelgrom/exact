@@ -358,14 +358,14 @@ row!(
             let mut rgba = pixels(&f, a.picture.unwrap());
             let reported = if bad { Format::Rgba8Unorm } else { format };
             rgba_readback(reported, &mut rgba).unwrap();
-            for (i, pixel) in rgba.chunks_exact(4).enumerate() {
+            for (i, pixel) in rgba.as_chunks::<4>().0.iter().enumerate() {
                 let in_quad = (2..10).contains(&(i / 128)) && (8..16).contains(&(i % 128));
                 let expected = if in_quad {
                     [192, 64, 16, 255]
                 } else {
                     [0, 0, 0, 255]
                 };
-                assert_eq!(pixel, expected, "RGBA pixels");
+                assert_eq!(*pixel, expected, "RGBA pixels");
             }
         }
         let mut partial = [7, 8, 9];

@@ -33,7 +33,7 @@ fn seeded_composition_refresh_reads_the_current_visit_without_an_edit() {
     assert_eq!(frames.len(), 2);
     let frame = &frames[1];
     assert_eq!(frame.edit, 0);
-    assert!(!frame.activation);
+    assert!(!frame.expedite);
     let title = frame.controls.iter().find(|c| c.target == field).unwrap();
     assert_eq!(title.title, "draft");
 }
@@ -140,11 +140,12 @@ fn seeded_composition_protects_the_native_editor_across_app_writes() {
     {
         fields += 1;
         let (tx, rx) = mpsc::channel();
-        let mut native = Native::create(
+        let mut native = Native::bind(
             c,
             tx,
             Rc::new(Cell::new(0)),
             &Default::default(),
+            None,
             #[cfg(feature = "providers")]
             &views::Registry::default(),
         )
@@ -316,11 +317,12 @@ fn seeded_composition_close_keeps_the_editor_until_surface_unmap() {
 }
 
 fn mounted_field(c: &Control, tx: mpsc::Sender<Action>) -> (Native, Widget) {
-    let mut native = Native::create(
+    let mut native = Native::bind(
         c,
         tx,
         Rc::new(Cell::new(0)),
         &Default::default(),
+        None,
         #[cfg(feature = "providers")]
         &views::Registry::default(),
     )
@@ -869,11 +871,12 @@ fn seeded_text_commands_follow_the_live_selection_once() {
             .unwrap();
         let (tx, rx) = mpsc::channel();
         let serial = Rc::new(Cell::new(0));
-        let mut native = Native::create(
+        let mut native = Native::bind(
             c,
             tx.clone(),
             serial.clone(),
             &Default::default(),
+            None,
             #[cfg(feature = "providers")]
             &views::Registry::default(),
         )

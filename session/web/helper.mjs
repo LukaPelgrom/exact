@@ -141,6 +141,8 @@ async function requireFocus(id){
 // for presentation, never for a particular assertion value.
 async function presented(documentId,op,value){
   const host=document.body.sessionHost;
+  // Even a synchronous export needs its module graph on first use.
+  if(host.waitForAppModule)await host.waitForAppModule();
   for(let attempt=0;attempt<8;attempt++){
     const before=host.frame().at.applied;
     await new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)));
@@ -574,7 +576,9 @@ async function serve(initial){
   setPublication(initial);
   const server=createServer((req,res)=>{
     try{
-      if(/^\/regions\/[\w-]{43}\.js$/.test(req.url)&&existsSync(join(site,req.url))){
+      const region=/^\/regions\/[\w-]{43}\.js$/.test(req.url);
+      const appModule=/^\/assets\/app\.[a-f0-9]{12}(?:\/m\d+)?\.mjs$/.test(req.url);
+      if((region||appModule)&&existsSync(join(site,req.url))){
         return res.setHeader('Content-Type','text/javascript').end(readFileSync(join(site,req.url)));
       }
       const path=req.url.split(/[?#]/)[0].split('/').map(decodeURIComponent);

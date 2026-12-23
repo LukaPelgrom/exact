@@ -531,7 +531,8 @@ impl HttpTransport for MockTransport {
         &self,
         req: &HttpRequest,
         _resolved_ip: IpAddr,
-    ) -> Result<HttpResponse<Box<dyn std::io::Read>>, String> {
+        _: &mut dyn FnMut(usize) -> Result<(), CarrierError>,
+    ) -> Result<HttpResponse<Box<dyn std::io::Read>>, CarrierError> {
         self.hops_sent.fetch_add(1, Ordering::SeqCst);
         self.seen_requests.lock().unwrap().push(req.clone());
         let response = (self.responder)(req);
@@ -1170,4 +1171,92 @@ fn seeded_fs_carrier_emits_denial_sink_on_realize_path_error() {
     assert_eq!(events.len(), 2);
     assert_eq!(events[0].cap, "fs.read");
     assert_eq!(events[1].cap, "fs.write");
+}
+
+#[test]
+fn redirect_status_selects_the_method_and_body_for_the_next_grant_check() {
+    for status in [301, 302, 303, 307, 308] {
+        for method in ["POST", "PUT", "HEAD"] {
+            let mut policy = AppGrantPolicy::empty();
+            policy.app = GrantSet::parse("net.fetch https://api.example.com").unwrap();
+            let session = CapSecSession::new(resolve_test_policy(policy));
+            let transport = Arc::new(MockTransport {
+                dns: BTreeMap::from([(
+                    "api.example.com".into(),
+                    vec![IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34))],
+                )]),
+                seen_requests: Mutex::default(),
+                hops_sent: AtomicUsize::default(),
+                responder: Box::new(move |req| HttpResponse {
+                    status: if req.url.ends_with("/start") {
+                        status
+                    } else {
+                        200
+                    },
+                    headers: vec![("Location".into(), "/finish".into())],
+                    body: vec![],
+                }),
+            });
+            let carrier = ExactHttpCarrier::new(session, transport.clone());
+            let body = if method == "HEAD" { vec![] } else { vec![1; 7] };
+            carrier
+                .fetch_simple(
+                    "app",
+                    "https://api.example.com/start",
+                    method,
+                    body.clone(),
+                    4096,
+                )
+                .unwrap();
+            let calls = transport.seen_requests.lock().unwrap();
+            assert_eq!(calls.len(), 2);
+            let expected = match (status, method) {
+                (303, _) | (301 | 302, "POST") => ("GET", vec![]),
+                _ => (method, body),
+            };
+            assert_eq!(
+                (calls[1].method.as_str(), &calls[1].body),
+                (expected.0, &expected.1),
+                "{status} {method}"
+            );
+        }
+    }
+}
+
+#[test]
+fn status_and_header_fields_spend_the_same_bytes_as_the_body() {
+    // Three status digits, two UTF-8 fields, and a one-byte body.
+    for (headroom, value_bytes, expected) in [(64, 54, "ok"), (63, 54, "heap"), (65, 55, "grant")] {
+        let transport = Arc::new(MockTransport {
+            dns: BTreeMap::from([(
+                "api.example.com".into(),
+                vec![IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34))],
+            )]),
+            seen_requests: Mutex::default(),
+            hops_sent: AtomicUsize::default(),
+            responder: Box::new(move |_| HttpResponse {
+                status: 201,
+                headers: vec![
+                    ("A".into(), "é".into()),
+                    ("Foo".into(), "x".repeat(value_bytes)),
+                ],
+                body: vec![1],
+            }),
+        });
+        let carrier = ExactHttpCarrier::new(CapSecSession::new(build_resolved_policy()), transport);
+        let result = carrier.fetch_simple(
+            "sdk-a@1.0.0",
+            "https://api.example.com/",
+            "GET",
+            vec![],
+            headroom,
+        );
+        let actual = match result {
+            Ok(r) if r.body == [1] => "ok",
+            Err(CarrierError::HeapBudgetExceeded(_)) => "heap",
+            Err(CarrierError::Denied(d)) if d.reason == DenialReason::BudgetExhausted => "grant",
+            other => panic!("unexpected result {other:?}"),
+        };
+        assert_eq!(actual, expected);
+    }
 }

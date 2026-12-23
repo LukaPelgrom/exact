@@ -2,7 +2,7 @@
 //
 // It defines the platform units js/ibex/sdk-matrix/trace.mjs gives the recording
 // host (fetch and Response, timers, WebSocket, the bell fixture's silence),
-// over ibex3's own URL, Headers and TextEncoder, and sends every request to
+// over the native realm’s URL, Headers and TextEncoder, and sends every request to
 // the turn host as the trace line node wrote. Completions wait in `queue`;
 // the carrier runs one per `pump()` after each microtask drain, as the
 // recording host runs one per macrotask. `UNITS` is defined before this text.
@@ -99,9 +99,9 @@ let nextSocket = 0;
 const socketEvents = new Map();
 
 function openSocket(url, protocols) {
-  let parsed = new URL(String(url));
-  // ibex3's URL keeps `href` when `protocol` is set, so the scheme is swapped in the text.
-  if (parsed.protocol === "http:" || parsed.protocol === "https:") parsed = new URL("ws" + parsed.href.slice(4));
+  const parsed = new URL(String(url));
+  if (parsed.protocol === "http:") parsed.protocol = "ws:";
+  else if (parsed.protocol === "https:") parsed.protocol = "wss:";
   if (parsed.protocol !== "ws:" && parsed.protocol !== "wss:") throw new SyntaxError("Expected a WebSocket URL");
   const id = ++nextSocket;
   const listed = protocols === undefined ? [] : typeof protocols === "string" ? [protocols] : [...protocols];

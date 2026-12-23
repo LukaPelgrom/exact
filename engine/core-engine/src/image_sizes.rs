@@ -2,8 +2,6 @@
 #![cfg(not(exact_core_no_std))]
 
 use super::*;
-use exact_core::scene_delta::TextNode;
-use exact_core_plan::vocab::NodeType;
 use exact_image_api::ImageSize;
 
 /// Snapshot row for a mounted `Image` node (`ImageSource` + optional `ImageStyle` + colour role).
@@ -115,7 +113,6 @@ where
     #[cfg(any(exact_native, feature = "document-reader"))]
     fn document_source(&self, slot: exact_core::SlotId) -> Option<alloc::string::String> {
         use exact_core::scene_delta::columns::Value;
-        use exact_core_plan::vocab::PropId;
         let reader = self.session.as_ref()?.reader();
         let row = reader.get(slot)?;
         let columns = row.properties.carried()?;
@@ -709,7 +706,6 @@ where
         generation: u32,
         loaded: bool,
     ) -> Result<(), String> {
-        use exact_plan::EventKind;
         let Some(row) = self.shown_row(image.node, generation) else {
             return Ok(());
         };

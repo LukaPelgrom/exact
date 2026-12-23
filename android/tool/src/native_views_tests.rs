@@ -164,14 +164,28 @@ component App:
     assert_eq!(read("bindings_0.kt"), body);
     std::fs::write(
         fragment,
-        "<manifest><application><receiver/></application></manifest>",
+        r#"<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+            <application>
+                <service android:name="example.RecorderService"/>
+                <receiver/>
+            </application>
+        </manifest>"#,
     )
     .unwrap();
-    assert!(
-        stage_android_native_views(&plan, &app, &tmp.path().join("bad"))
-            .unwrap_err()
-            .contains("unsupported Android contribution")
-    );
+    let bad = tmp.path().join("bad");
+    let report = stage_android_native_views(&plan, &app, &bad).unwrap_err();
+    assert_eq!(crate::check_manifests(&plan, &app, 29).unwrap_err(), report);
+    for child in ["service example.RecorderService", "receiver"] {
+        assert!(
+            report
+                .lines()
+                .any(|line| line.contains("local/two -> AndroidManifest.xml")
+                    && line.contains(child)
+                    && line.contains("LLP 1172.008.003 D2–D3")),
+            "{report}"
+        );
+    }
+    assert!(!bad.exists());
 }
 
 #[test]
@@ -188,8 +202,9 @@ fn seeded_hybrid_verify_enforces_native_view_p9_isolation_and_presence() {
         r#"{"name":"Plain","app":{"id":"dev.exact.mapapp","name":"Plain"}}"#,
         "component App:\n  view:\n    text \"Hello\"\n",
     );
+    let map_manifest = r#"{"name":"MapApp","app":{"id":"dev.exact.mapapp","name":"MapApp"},"modules":["map-box"]}"#;
     let (map, nv_plan, nv_plan_bytes) = compile_app(
-        r#"{"name":"MapApp","app":{"id":"dev.exact.mapapp","name":"MapApp"},"modules":["map-box"]}"#,
+        map_manifest,
         "component App:\n  view:\n    map-box city=\"sf\" width=200 height=120\n",
     );
 
@@ -397,8 +412,9 @@ fn seeded_hybrid_verify_enforces_native_view_p9_isolation_and_presence() {
     .unwrap_err();
     assert!(err.contains("duplicate DEX class definitions"), "{err}");
 
-    // Seed 6: Native-view APK missing any one of the 7 required DEX classes refused (P13).
+    // Seed 6: Omit one required class at a time from an otherwise valid APK.
     let all_nv_descs = [
+        ("Lexact/android/SceneOverflowIndex;", "SceneOverflowIndex"),
         ("Lexact/android/ExactNativeViewHost;", "ExactNativeViewHost"),
         ("Lexact/android/ExactModule;", "ExactModule"),
         ("Lexact/android/ExactNativeInstance;", "ExactNativeInstance"),
@@ -413,26 +429,43 @@ fn seeded_hybrid_verify_enforces_native_view_p9_isolation_and_presence() {
             "GeneratedExactModuleEntry",
         ),
     ];
-    for (omit_idx, (_, expected_name)) in all_nv_descs.iter().enumerate() {
+    let nv_apk = |plan: &[u8], omit: Option<&str>| {
         let mut descs = vec!["Lexact/android/ExactActivity;"];
-        for (i, (desc, _)) in all_nv_descs.iter().enumerate() {
-            if i != omit_idx {
+        for (desc, name) in all_nv_descs {
+            if Some(name) != omit {
                 descs.push(desc);
             }
         }
-        let partial_dex = multi_class_dex(&descs);
-        let apk = build_zip(
+        build_zip(
             &[
                 ("AndroidManifest.xml", b"manifest", 0),
                 ("resources.arsc", b"res", 0),
-                ("classes.dex", &partial_dex, 0),
-                ("assets/app.plan", &nv_plan_bytes, 0),
+                ("classes.dex", &multi_class_dex(&descs), 0),
+                ("assets/app.plan", plan, 0),
                 ("lib/arm64-v8a/libexact_android.so", &so, 0),
             ],
             true,
-        );
-        let err = verify_hybrid_with(&apk, &HybridVerifyOptions::default(), &exp, &nv_so_tools)
-            .unwrap_err();
+        )
+    };
+    let verify =
+        |apk: &[u8]| verify_hybrid_with(apk, &HybridVerifyOptions::default(), &exp, &nv_so_tools);
+    let (_, _, mixed) = compile_app(
+        map_manifest,
+        r#"component App:
+  view:
+    column:
+      scroll overflow-x="auto" overflow-y="hidden":
+        row:
+          for label in ["One", "Two", "Three", "Four"] key=label:
+            text label width=240 flex-shrink=0
+      map-box city="sf" width=200 height=120
+"#,
+    );
+    verify(&nv_apk(&mixed, None)).unwrap();
+    let err = verify(&nv_apk(&mixed, Some("SceneOverflowIndex"))).unwrap_err();
+    assert!(err.contains("SceneOverflowIndex"), "{err}");
+    for (_, expected_name) in all_nv_descs {
+        let err = verify(&nv_apk(&nv_plan_bytes, Some(expected_name))).unwrap_err();
         assert!(
             err.contains(expected_name),
             "omitting {expected_name} must fail closed, got: {err}"
@@ -440,26 +473,7 @@ fn seeded_hybrid_verify_enforces_native_view_p9_isolation_and_presence() {
     }
 
     // Seed 7: Native-view APK whose shipped .so lacks dynamic capability export refused even without --unstripped-android.
-    let nv_dex = multi_class_dex(&[
-        "Lexact/android/ExactActivity;",
-        "Lexact/android/ExactNativeViewHost;",
-        "Lexact/android/ExactModule;",
-        "Lexact/android/ExactNativeInstance;",
-        "Lexact/android/ExactNativeEvents;",
-        "Lexact/android/ExactNativeContainer;",
-        "Lexact/android/ExactModuleEntry;",
-        "Lexact/android/app/GeneratedExactModuleEntry;",
-    ]);
-    let valid_nv_apk = build_zip(
-        &[
-            ("AndroidManifest.xml", b"manifest", 0),
-            ("resources.arsc", b"res", 0),
-            ("classes.dex", &nv_dex, 0),
-            ("assets/app.plan", &nv_plan_bytes, 0),
-            ("lib/arm64-v8a/libexact_android.so", &so, 0),
-        ],
-        true,
-    );
+    let valid_nv_apk = nv_apk(&nv_plan_bytes, None);
     let err = verify_hybrid_with(
         &valid_nv_apk,
         &HybridVerifyOptions {
@@ -581,7 +595,7 @@ fn seeded_hybrid_verify_enforces_native_view_p9_isolation_and_presence() {
         );
     }
 
-    // Valid native-view APK passes when plan, all 7 DEX classes, and shipped + unstripped .so match.
+    // Valid native-view APK passes when the plan, DEX and both libraries agree.
     verify_hybrid_with(
         &valid_nv_apk,
         &HybridVerifyOptions {

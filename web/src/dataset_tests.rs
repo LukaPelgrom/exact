@@ -43,6 +43,7 @@ fn name(helper: Helper) -> Option<&'static str> {
         | Helper::CheckedJoin
         | Helper::CheckedList
         | Helper::RangeLimit
+        | Helper::InvalidLength
         | Helper::Finite => return None,
     })
 }
@@ -75,6 +76,7 @@ fn generated_dataset_expressions_carry_their_helpers() {
                 | Helper::CheckedJoin
                 | Helper::CheckedList
                 | Helper::RangeLimit
+                | Helper::InvalidLength
                 | Helper::Finite => return None,
             })
         })

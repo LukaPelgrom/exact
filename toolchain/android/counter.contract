@@ -1,0 +1,11 @@
+component Counter:
+  state count = 0
+  action increment:
+    count = count + 1
+  view:
+    column padding=32 gap=16 background-color="#ffffff":
+      button testId="add" press=increment width=220 height=72 background-color="#2040d0":
+        text "Add one" color="#ffffff" font-size=24
+      if count > 0:
+        text "Tapped" testId="status" color="#008000" font-size=24
+      text `Count: ${count}` testId="count" color="#101010" font-size=28

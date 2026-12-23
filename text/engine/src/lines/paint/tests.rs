@@ -4,6 +4,36 @@ use super::*;
 #[allow(unused_imports)]
 use crate::no_std_prelude::*;
 
+#[derive(Default)]
+pub(super) struct PieceWork {
+    piece_steps: usize,
+    alignment_lookups: usize,
+    justification_corrections: usize,
+}
+
+impl PieceWork {
+    pub(super) fn alignment_lookup(&mut self) {
+        self.alignment_lookups += 1;
+    }
+
+    pub(super) fn justification(&mut self, corrected: bool) {
+        self.justification_corrections += usize::from(corrected);
+    }
+
+    pub(super) fn observe(&mut self, phase: &Phase) {
+        if matches!(
+            phase,
+            Phase::Observe
+                | Phase::ObserveBox { .. }
+                | Phase::Attach
+                | Phase::EmitBox { .. }
+                | Phase::EmitPieces
+        ) {
+            self.piece_steps += 1;
+        }
+    }
+}
+
 #[test]
 fn justified_text_snaps_at_most_two_ranges_per_candidate() {
     for cells in [64usize, 512] {
@@ -45,7 +75,7 @@ fn justified_text_snaps_at_most_two_ranges_per_candidate() {
                         if seed && matches!(job.phase, Phase::Emit) {
                             if let Some(&cell) = job.order.get(job.visual_cursor) {
                                 job.visual_cursor += 1;
-                                job.justification_corrections +=
+                                job.work.justification_corrections +=
                                     usize::from(job.justification_end(cell).is_some());
                                 job.visual_cursor -= 1;
                             }
@@ -54,7 +84,7 @@ fn justified_text_snaps_at_most_two_ranges_per_candidate() {
                             break;
                         }
                     }
-                    let corrections = job.justification_corrections;
+                    let corrections = job.work.justification_corrections;
                     assert_eq!(
                         corrections,
                         if justify {
@@ -164,10 +194,10 @@ fn bidi_fragment_work_follows_the_painted_line() {
                     }
                 }
                 assert_eq!(job.placed_pieces.len(), pieces);
-                assert_eq!(job.piece_steps <= bound, !seed || depth == 0);
+                assert_eq!(job.work.piece_steps <= bound, !seed || depth == 0);
                 println!(
                     "{cells} cells, {depth} boxes, seed {seed}: {} of {bound} steps in {:?}",
-                    job.piece_steps,
+                    job.work.piece_steps,
                     started.elapsed()
                 );
             }
@@ -258,17 +288,17 @@ fn inline_piece_work_counts_each_cell_ancestry_visit_and_piece() {
                     } else {
                         depth as usize
                     };
-                    assert_eq!(job.alignment_lookups, lookups);
+                    assert_eq!(job.work.alignment_lookups, lookups);
                     assert_eq!(
-                        job.alignment_lookups <= depth as usize,
+                        job.work.alignment_lookups <= depth as usize,
                         !duplicate_observation
                     );
                     println!(
                         "{cells} cells at depth {depth}: {} piece steps, {:?}",
-                        job.piece_steps,
+                        job.work.piece_steps,
                         started.elapsed()
                     );
-                    return (line, job.piece_steps);
+                    return (line, job.work.piece_steps);
                 }
                 assert_eq!(job.steps - before, STEPS_PER_CHARGE);
             }

@@ -9,6 +9,7 @@ import android.graphics.fonts.FontVariationAxis
 import android.graphics.fonts.SystemFonts
 import android.os.Build
 import java.io.File
+import java.util.TreeMap
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.round
@@ -44,6 +45,7 @@ class GlyphTextRenderer {
      */
     fun draw(
         canvas: Canvas,
+        scene: SceneState,
         node: SceneNode,
         doc: ExglWire.DecodedDocument,
         faceKeys: Map<Int, String>,
@@ -61,6 +63,8 @@ class GlyphTextRenderer {
                 if (resolveApi31Font(faceKey) == null) return false
             }
         }
+
+        if (INLINE_PARAGRAPHS) scene.runBackgrounds(node)?.let { drawBackgrounds(canvas, doc, it, density) }
 
         val fallbackColor = if (isDarkMode) 0xFFF8FAFC.toInt() else 0xFF0F172A.toInt()
         val defaultArgb = if (node.hasTextColor) node.textColor else fallbackColor
@@ -110,6 +114,45 @@ class GlyphTextRenderer {
             }
         }
         return true
+    }
+
+    /**
+     * A glyph shows the run that holds its first byte, so a space collapsed across two runs belongs
+     * to the first. The room up to the next glyph, such as letter spacing, belongs to the glyph before it.
+     * A combining mark has no room of its own and may sit before the letter it marks.
+     */
+    private fun drawBackgrounds(
+        canvas: Canvas, doc: ExglWire.DecodedDocument, runs: TreeMap<Int, Int>, density: Float,
+    ) {
+        // The surface would show through where two antialiased edges meet between pixels.
+        decoPaint.isAntiAlias = false
+        for (line in doc.lines) {
+            var left = 0f
+            decoPaint.color = 0
+            fun fillTo(right: Float) {
+                if (decoPaint.color == 0 || right <= left) return
+                canvas.drawRect(
+                    left * density, line.originY * density, right * density,
+                    (line.originY + line.height) * density, decoPaint,
+                )
+            }
+            for (run in line.runs) {
+                for (i in run.sourceStarts.indices) {
+                    if (run.advances[i] == 0f) continue
+                    val start = run.sourceStarts[i]
+                    // An ellipsis has no source.
+                    val color = if (start < run.sourceEnds[i]) runs.higherEntry(start)?.value ?: 0 else 0
+                    val x = run.positions[i * 2]
+                    if (color != decoPaint.color) {
+                        fillTo(x)
+                        decoPaint.color = color
+                        left = x
+                    }
+                }
+            }
+            fillTo(line.originX + line.used)
+        }
+        decoPaint.isAntiAlias = true
     }
 
     private fun resolveApi31Font(faceKey: String): Font? {
@@ -249,7 +292,7 @@ class GlyphTextRenderer {
                     for (i in 0 until n) {
                         val s0 = run.sourceStarts[i]
                         val s1 = run.sourceEnds[i]
-                        if (s1 > startByte && s0 < endByte) {
+                        if (s0 < s1 && s1 > startByte && s0 < endByte) {
                             val x0 = run.positions[i * 2]
                             val a = run.advances[i]
                             val lo = min(x0, x0 + a)

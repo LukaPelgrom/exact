@@ -207,6 +207,27 @@ test('the live opt-in cannot discard a baked Markdown row sibling', () => {
   assert.match(result.stdout.toString(), /extended row needs a live resource/);
 }, 120000);
 
+test('a release page keeps baked Markdown children beside a live resource', async () => {
+  const rows = ['*one* here', '**two** there'];
+  const source = 'source names() -> string[]:\n  url "https://feed.example/names"\n'
+    + once(fixture(rows), '  view:\n    main:\n',
+      '  resource reply = names() as shape string[] else empty()\n  view:\n    main:\n'
+      + '      text (pending(reply) ? "waiting" : "done") testId="status"\n');
+  const site = publish(source, 'release', answer(rows));
+  const held = withIndex(site, html => once(html, '<script>', `<script>
+    window.published = [...document.querySelectorAll('[data-testid=block] *')];
+    window.fetch = () => new Promise(resolve => window.reply = () => resolve(new Response('[]')));
+  </script><script>`));
+  await open(held, true, async page => {
+    const kept = () => page.evaluate(() => window.published.map(node => node.isConnected && node.textContent));
+    const expected = ['one', ' here', 'two', ' there'];
+    assert.deepEqual(await kept(), expected);
+    await page.evaluate(() => window.reply());
+    await page.getByText('done', {exact: true}).waitFor();
+    assert.deepEqual(await kept(), expected);
+  });
+}, 120000);
+
 async function readRows(page) {
   return page.evaluate(() => {
     function read(node) {

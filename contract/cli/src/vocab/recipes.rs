@@ -29,14 +29,12 @@ macro_rules! pattern {
 pub const RECIPES: &[(&str, &str)] = &[
     recipe!("after-a-write"),
     recipe!("app-json"),
-    recipe!("background-transfers"),
     recipe!("background-work"),
     recipe!("chat-header"),
     recipe!("chat-thread"),
     recipe!("combobox"),
     recipe!("content-design"),
     recipe!("corner-overlay"),
-    recipe!("convex"),
     recipe!("dates-and-days"),
     recipe!("declared-source"),
     recipe!("device"),
@@ -53,7 +51,6 @@ pub const RECIPES: &[(&str, &str)] = &[
     recipe!("ios-driving"),
     recipe!("keyboard-and-focus"),
     recipe!("list-rows"),
-    recipe!("local-network"),
     recipe!("long-lists"),
     recipe!("long-text"),
     recipe!("mobile-build"),
@@ -62,16 +59,13 @@ pub const RECIPES: &[(&str, &str)] = &[
     recipe!("native-module"),
     recipe!("native-views"),
     recipe!("navigation-stack"),
-    recipe!("nfc"),
     recipe!("number-field"),
     recipe!("numeric-readout"),
     recipe!("oauth"),
-    recipe!("permissions"),
     recipe!("persisted-setting"),
     recipe!("phone-manifest"),
     recipe!("porting-and-release"),
     recipe!("ports-and-browsers"),
-    recipe!("purchases"),
     recipe!("random-and-shuffle"),
     recipe!("random-rolls"),
     recipe!("responsive-columns"),
@@ -94,7 +88,6 @@ pub const RECIPES: &[(&str, &str)] = &[
     recipe!("timers"),
     recipe!("tips"),
     recipe!("tools"),
-    recipe!("usb-hid-serial"),
     recipe!("waveform-and-tail"),
     recipe!("web-look"),
     recipe!("website"),
@@ -133,7 +126,49 @@ pub fn recipe(name: &str) -> Option<(&'static str, &'static str)> {
         .iter()
         .find(|(a, _)| *a == stem)
         .map_or(stem, |(_, r)| r);
-    RECIPES.iter().copied().find(|(n, _)| *n == stem)
+    RECIPES
+        .iter()
+        .find(|(n, _)| *n == stem)
+        .map(|(n, text)| (*n, without_banner(text)))
+}
+
+fn without_banner(text: &'static str) -> &'static str {
+    let Some(rest) = text.strip_prefix("<!-- Published on exact.expo.dev") else {
+        return text;
+    };
+    match rest.split_once("-->") {
+        Some((banner, body)) if !banner.contains('\n') => {
+            body.trim_start_matches([' ', '\t', '\r', '\n'])
+        }
+        _ => text,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::without_banner;
+
+    #[test]
+    fn without_banner_strips_only_a_leading_published_notice() {
+        assert_eq!(
+            without_banner("<!-- Published on exact.expo.dev. -->\n\n# Recipe: a\n"),
+            "# Recipe: a\n"
+        );
+        assert_eq!(
+            without_banner(
+                "<!-- Published on exact.expo.dev. -->\n# Recipe: a\n<!-- check: app -->\n\nbody\n"
+            ),
+            "# Recipe: a\n<!-- check: app -->\n\nbody\n"
+        );
+        assert_eq!(
+            without_banner("<!-- Published on exact.expo.dev. -->\r\n\r\n# Recipe: a\r\n"),
+            "# Recipe: a\r\n"
+        );
+        let non_banner = "<!-- check: app -->\n\n# Recipe: a\n";
+        assert_eq!(without_banner(non_banner), non_banner);
+        let unclosed = "<!-- Published on exact.expo.dev.\n# Recipe: a\n<!-- check: app -->\n\n";
+        assert_eq!(without_banner(unclosed), unclosed);
+    }
 }
 
 /// A pattern's name and its summary: the first sentence of the comment its

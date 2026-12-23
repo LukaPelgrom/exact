@@ -47,6 +47,44 @@ extension SessionView {
 }
 
 @MainActor
+func controllerMargins(_ controller: UIViewController, _ left: Float, _ right: Float)
+  -> ExactControllerMargins
+{
+  var margins = ExactControllerMargins(left: left, right: right, first_section_top: 0)
+  guard readsFirstSectionTop else { return margins }
+  // A sidebar starts at the list origin, even with its title hidden (LLP 1263 R115).
+  if let nav = controller.navigationController {
+    if let split = nav.splitViewController, !split.isCollapsed,
+      split.viewController(for: .primary) === nav
+    {
+      return margins
+    }
+    if !nav.isNavigationBarHidden {
+      if #available(iOS 27.1, *), controller.traitCollection.verticalBarEdge != .unspecified {
+        return margins
+      }
+      if nav.navigationBar.prefersLargeTitles,
+        nav.navigationBar.traitCollection.verticalSizeClass != .compact
+      {
+        let item = controller.navigationItem
+        var mode = item.largeTitleDisplayMode
+        // Automatic items inherit the preceding request, even across several pushes.
+        if mode == .automatic, let items = nav.navigationBar.items,
+          let index = items.lastIndex(of: item)
+        {
+          mode =
+            items[..<index].last { $0.largeTitleDisplayMode != .automatic }?.largeTitleDisplayMode
+            ?? .automatic
+        }
+        if mode != .never { return margins }
+      }
+    }
+  }
+  margins.first_section_top = 35
+  return margins
+}
+
+@MainActor
 private func reportController<T: UIView>(
   _ host: T, _ controller: UIViewController, _ session: UnsafeMutableRawPointer,
   _ id: ExactContentOwnerId, _ sample: UnsafePointer<ExactOwnerSample>, _ left: Float,
@@ -54,11 +92,12 @@ private func reportController<T: UIView>(
   _ keyboard: UnsafePointer<Float>?, _ regions: UnsafePointer<ExactLayoutRegions>?,
   _ raw: ExactSafeAreaInsets? = nil
 ) -> Int32 {
+  let margins = controllerMargins(controller, left, right)
   if let regions {
     return exact_session_update_controller_regions(
-      session, id, sample, left, right, keyboard, regions)
+      session, id, sample, margins, keyboard, regions)
   }
-  return exact_session_update_controller(session, id, sample, left, right, keyboard)
+  return exact_session_update_controller(session, id, sample, margins, keyboard)
 }
 
 @inline(__always) func usesOwnerKeyboard<T: UIView>(_: T) -> Bool { false }

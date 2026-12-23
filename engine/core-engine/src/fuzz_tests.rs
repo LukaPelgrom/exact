@@ -21,7 +21,7 @@ mod actions;
 mod calls;
 mod image;
 use image::{differ, image};
-#[path = "fuzz_tests/carried.rs"]
+#[path = "fuzz_tests/carried_tests.rs"]
 mod carried;
 #[path = "fuzz_tests/checks.rs"]
 mod checks;

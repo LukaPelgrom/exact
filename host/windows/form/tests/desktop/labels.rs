@@ -10,6 +10,7 @@ fn seeded_color_label_keeps_the_card_and_clips_to_one_line() -> Result<()> {
         let dc = surface.GetMemoryDC();
         let target = Line::software_target()?;
         let view = Viewport {
+            dark: false,
             text_scale: 1.,
             offset: 0,
             pixels: (200, 120),
@@ -23,10 +24,12 @@ fn seeded_color_label_keeps_the_card_and_clips_to_one_line() -> Result<()> {
                 w: 108,
                 h: 48,
             },
+            width: 108,
             text: "🟩".into(),
             size: 28.,
             weight: 600,
             wrap: false,
+            break_words: false,
             color: 0x122c37ff,
         };
         let area = view.physical(item.area);
@@ -79,10 +82,69 @@ fn seeded_color_label_keeps_the_card_and_clips_to_one_line() -> Result<()> {
             assert_eq!(GetPixel(dc, area.right, y), paper);
         }
         item.area.x = -15;
-        item.area.w = 512;
+        (item.area.w, item.width) = (512, 512);
         let _ = compare(&item)?;
         let size = target.GetPixelSize();
         assert_eq!(size.width, 200);
+        Ok(())
+    }
+}
+
+#[test]
+fn seeded_fractional_label_breaks_at_its_width_and_fills_its_box() -> Result<()> {
+    unsafe {
+        let factory: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
+        let interop = factory.GetGdiInterop()?;
+        let surface = interop.CreateBitmapRenderTarget(None, 160, 300)?;
+        let dc = surface.GetMemoryDC();
+        let target = Line::software_target()?;
+        let view = Viewport {
+            dark: false,
+            text_scale: 1.,
+            offset: 0,
+            pixels: (160, 300),
+            dpi: 96,
+            contrast: None,
+        };
+        let pixels = |item: &Label, columns: std::ops::Range<i32>| -> Result<Vec<COLORREF>> {
+            PatBlt(dc, 0, 0, 160, 300, WHITENESS).ok()?;
+            label(dc, item, view, &factory, &target)?;
+            Ok((0..300)
+                .flat_map(|y| columns.clone().map(move |x| GetPixel(dc, x, y)))
+                .collect())
+        };
+        // One of these widths fits a letter less than the snapped box, which is a pixel wider.
+        for width in 56..96 {
+            let source = include_str!("../../letter.contract")
+                .replace("Weekend plans", &"W".repeat(12))
+                .replace(r#" height="2rem""#, "")
+                .replace(
+                    "text subject",
+                    &format!(
+                        r#"text subject width={width}.25 margin="0px 0px 0px 0.25px" white-space="pre-wrap" overflow-wrap="break-word""#
+                    ),
+                );
+            let plan = contract::compile(&source).unwrap();
+            let form = FormPlan::decode(&plan.encode()).unwrap();
+            let mut page = form.open((640, 480)).unwrap().stage().unwrap();
+            let mut item = page.labels.swap_remove(1);
+            assert_eq!((item.area.w, item.width as i32), (width + 1, width));
+            let columns = item.area.x..item.area.x + width;
+            let lines = pixels(&item, columns.clone())?;
+            item.area.w = width;
+            assert!(
+                pixels(&item, columns)? == lines,
+                "broken at the box, {width}"
+            );
+
+            // A word that does not fit runs through the last column of the box.
+            item.area.w = width + 1;
+            item.text = "\u{2588}".repeat(12);
+            item.break_words = false;
+            let last = item.area.x + width;
+            let ink = pixels(&item, last..last + 1)?;
+            assert!(ink.iter().any(|p| p.0 != 0xffffff), "clipped to {width}");
+        }
         Ok(())
     }
 }
@@ -95,6 +157,7 @@ fn seeded_contrast_replaces_the_page_and_visible_label_colors() -> Result<()> {
             text: COLORREF(0x51f3ff),
         };
         let view = Viewport {
+            dark: false,
             text_scale: 1.,
             offset: 0,
             pixels: (540, 620),
@@ -131,15 +194,48 @@ fn seeded_contrast_replaces_the_page_and_visible_label_colors() -> Result<()> {
                 if visible { colors.text } else { colors.paper }
             );
         }
+        page.labels.clear();
+        page.painted.frame = exact_windows::Frame {
+            width: 1,
+            height: 1,
+            pixels: vec![0xffff0000, 0xff0000ff],
+        };
+        let view = Viewport {
+            contrast: None,
+            ..view
+        };
+        let dc = surface.GetMemoryDC();
+        assert_ne!(SetStretchBltMode(dc, BLACKONWHITE), 0);
+        // An extra row exposes an unchecked upload without reading past the buffer.
+        assert!(compose(&page, view, &surface, &factory, &target).is_err());
+        assert_eq!(GetPixel(dc, 0, 0), colors.paper);
+        assert_eq!(GetStretchBltMode(dc), BLACKONWHITE.0);
+
+        // Switching contrast off must restore the top-down picture on the same DC.
+        page.painted.frame.height = 2;
+        assert!(exact_windows::draw_frame(dc.0, &page.painted.frame, (0, 620)).is_err());
+        let dc = compose(&page, view, &surface, &factory, &target)?;
+        assert_eq!(GetStretchBltMode(dc), BLACKONWHITE.0);
+        assert_eq!(GetPixel(dc, 0, 0), COLORREF(0xff));
+        assert_eq!(GetPixel(dc, 539, 619), COLORREF(0xff0000));
         Ok(())
     }
 }
 
 #[test]
 fn seeded_reservation_wraps_the_heading_and_notice_at_large_text_sizes() -> Result<()> {
-    let bytes = contract::compile(include_str!("../../contact.contract"))
-        .unwrap()
-        .encode();
+    let source = include_str!("../../contact.contract");
+    check_reservation(source)?;
+    let long = source.replace(
+        r#""Dinner reservation""#,
+        r#""WWWWWWWWWW" overflow-wrap="break-word""#,
+    );
+    assert_ne!(source, long);
+    check_reservation(&long)
+}
+
+fn check_reservation(source: &str) -> Result<()> {
+    let bytes = contract::compile(source).unwrap().encode();
     let mut form = exact_windows_form::FormPlan::decode(&bytes)
         .unwrap()
         .open((403, 446))
@@ -149,6 +245,7 @@ fn seeded_reservation_wraps_the_heading_and_notice_at_large_text_sizes() -> Resu
     assert!(form.resize_scaled((403, 446), 2.25).unwrap());
     let page = form.stage().unwrap();
     let view = Viewport {
+        dark: false,
         text_scale: 2.25,
         offset: 0,
         pixels: (504, 558),
@@ -178,8 +275,13 @@ fn seeded_reservation_wraps_the_heading_and_notice_at_large_text_sizes() -> Resu
                 item.size,
                 w!(""),
             )?;
+            format.SetWordWrapping(if item.text == "WWWWWWWWWW" {
+                DWRITE_WORD_WRAPPING_EMERGENCY_BREAK
+            } else {
+                DWRITE_WORD_WRAPPING_WHOLE_WORD
+            })?;
             let chars: Vec<_> = item.text.encode_utf16().collect();
-            let layout = factory.CreateTextLayout(&chars, &format, item.area.w as f32, 4096.)?;
+            let layout = factory.CreateTextLayout(&chars, &format, item.width as f32, 4096.)?;
             let mut metrics = DWRITE_TEXT_METRICS::default();
             layout.GetMetrics(&mut metrics)?;
             assert!(item.wrap);

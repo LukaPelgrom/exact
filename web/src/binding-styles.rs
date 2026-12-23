@@ -80,6 +80,39 @@ pub(crate) fn numeric(b: &BindingsRow) -> Option<StyleId> {
     .then_some(id)
 }
 
+// Fixed routes use the runner's markup. Check the same result alternatives
+// as the live writer without selecting any script for the page.
+pub(crate) fn static_route_lengths(plan: &Plan, node: &exact_plan::NodesRow, census: &mut Census) {
+    use exact_plan::Opcode;
+    let Some(router) = plan.router else { return };
+    let reads_router =
+        |code| crate::active::access(plan, code, Opcode::LoadSlot).contains(&router.0);
+    for id in node.bindings.iter() {
+        let b = plan.binding(id);
+        if !super::length(&b) || exact_plan::bytecode::is_literal(plan, plan.code(b.expr)) {
+            continue;
+        }
+        if !reads_router(b.expr)
+            && !plan.arm_path(node.arm).any(|(_, region)| {
+                let region = plan.region(region);
+                matches!(
+                    region.kind,
+                    exact_plan::RegionKind::Each | exact_plan::RegionKind::Match
+                ) && reads_router(region.subject)
+            })
+        {
+            continue;
+        }
+        let mut scope = Scope::at_arm(plan, node.arm);
+        scope.string_choices = true;
+        scope.optional_style = true;
+        scope.numeric_style = StyleId::from_bit(b.id.into());
+        if let Err(why) = crate::expr::finite(plan, b.expr, &scope, &mut |_| Ok(String::new())) {
+            census.refuse(format!("binding:{}", id.0), why);
+        }
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct Parts {
     pub static_css: Vec<String>,

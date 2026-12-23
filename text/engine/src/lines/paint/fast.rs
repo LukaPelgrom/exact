@@ -64,7 +64,7 @@ fn check_simple_ltr(
         }
         let cells = &p.flow.cells;
         if base > 1
-            || !p.plain_measure()
+            || !p.plain_measure
             || p.shape_failure.is_some()
             || style.vertical_align != VerticalAlign::Baseline
             || style.white_space == WhiteSpace::BreakSpaces

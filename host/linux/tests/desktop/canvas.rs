@@ -256,7 +256,7 @@ component App:
             .unwrap()
             .unwrap();
         scene.apply(&frame.scene).unwrap();
-        let nav = Navigation::read(&scene, &display, None);
+        let nav = Navigation::read(&scene, &display, None, Default::default());
         let [binding] = bindings.as_slice() else {
             panic!("expected the retained deck")
         };

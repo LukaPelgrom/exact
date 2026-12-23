@@ -1,27 +1,20 @@
-<!-- Published on exact.expo.dev. Keep contributor notes, LLPs, and checklists in README.md or issues/. -->
-
 # Notes
 
-Start in [release](release/app.contract) for the signed-in Notes app. A user
-can add a note, open a row at `/notes/:id`, edit its title, and save it in
-the account's local collection. Signing out closes that partition. Signing in
-again reopens it. Each account has its own notes. The app keeps its existing
-bundle identifier and callback so an upgrade reaches the same data.
+The published guide is `docs/site/pages/notes.md`
+([exact.expo.dev/docs/examples/notes](https://exact.expo.dev/docs/examples/notes)),
+which describes the signed-in app in [release](release/app.contract) for
+app authors.
 
-The manifest points at a loopback identity provider. The account tests start
-their own provider. The command below runs the release source against it,
-edits the same row after an offline restart and checks a second account.
+The release keeps its existing bundle identifier and callback so an upgrade
+reaches the same data.
+
+The account tests start their own loopback identity provider. The command
+below runs the release source against it, edits the same row after an offline
+restart and checks a second account.
 
 ```sh
 cargo test -p exact-apple-account-origin --test lifecycle notes_release_edits
 ```
-
-The iOS account host admits this app. The macOS account host admits it in
-one window, and macOS sign-in is unverified for distribution. The Linux
-desktop host also runs it. Android and the static web publisher still lack
-the collection connection. A cold detail URL can show the list and ask the
-user to select the note again. Opening an arbitrary row by key on launch
-and syncing edits to a service remain open.
 
 ## Test inputs
 

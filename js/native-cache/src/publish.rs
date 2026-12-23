@@ -30,11 +30,12 @@ fn install(from: &Path, to: &Path, existed: bool) -> std::io::Result<()> {
     }
 }
 
-/// Each pair names a staged artifact and its destination directory. On an error, reverse each completed rename
-/// while the previous generation is still available in the staging directory.
+/// Each pair names a staged artifact and its destination directory. Move any obsolete
+/// artifact into the stage last so a failed removal rolls back the new products too.
 pub fn publish(
     stage: tempfile::TempDir,
     artifacts: &[(&Path, &Path)],
+    obsolete: Option<&Path>,
     check_existing: impl Fn(&Path) -> Result<(), String>,
 ) -> Result<(), String> {
     let mut paths: Vec<(PathBuf, PathBuf, bool)> = vec![];
@@ -61,6 +62,18 @@ pub fn publish(
             check_existing(&to)?;
         }
         paths.push((from.to_path_buf(), to, existed));
+    }
+    if let Some(old) = obsolete {
+        let retired = stage
+            .path()
+            .join(old.file_name().ok_or("missing artifact name")?);
+        if !artifacts.iter().any(|(_, dir)| Some(*dir) == old.parent())
+            || !old.symlink_metadata().map_err(|e| e.to_string())?.is_file()
+            || retired.try_exists().map_err(|e| e.to_string())?
+        {
+            return Err(format!("cannot retire {}", old.display()));
+        }
+        paths.push((old.to_owned(), retired, false));
     }
     for (index, (from, to, existed)) in paths.iter().enumerate() {
         if let Err(e) = install(from, to, *existed) {

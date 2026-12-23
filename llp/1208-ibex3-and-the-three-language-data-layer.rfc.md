@@ -92,6 +92,10 @@ Owning a Rust JS/TS VM changes how fast the *native engine boundary* can decode 
 
 The TypeScript checker includes the declarations for `Object.hasOwn`, `String.prototype.replaceAll` and `Array.prototype.findLast`. Preserve public class fields when bundling for Ibex so the bundler need not synthesize computed property writes.
 
+The native realm follows the [URL Standard](https://url.spec.whatwg.org/#dom-url-search) for query assignment. Setting `search` or `href` updates the existing `searchParams` object. A rejected query leaves both views intact. The `href` getter, `toString()` and `toJSON()` share one serialization. Reading the parameters preserves the URL’s query bytes. Editing them applies form encoding to the query.
+
+For a fixed TypeScript program, the carrier selects the native URL binding when its compiled module names `URL` or `URLSearchParams` or reads the global object. A computed lookup can reach either constructor through an alias. Hosts that accept replacement code keep the binding. A fixed program with no such reference omits the binding through its generated core links.
+
 The native realm exposes `btoa` and `atob` as functions with one required argument. Both convert their input to a string. `btoa` encodes one byte per code unit and raises `InvalidCharacterError` for a value above 255. `atob` uses [forgiving-base64 decode](https://infra.spec.whatwg.org/#forgiving-base64-decode) and returns one code unit per byte. Invalid input raises `InvalidCharacterError`.
 
 Before admission, compare the native bundle with the compiler’s source byte limit. Allow for the whitespace removed from the export list. Check the final source again because rewriting a dependency read into a trap can increase its size. A refusal reports the byte count, the limit and the three largest contributing modules by emitted bytes. For a refused read in a mapped dependency, name the package and the source location (LLP 1192 D3).

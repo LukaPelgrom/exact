@@ -1,15 +1,44 @@
 import { expect, test } from 'bun:test';
 import { prefersMarkdown as serverPrefersMarkdown } from '../../../tools/browser/origin.mjs';
+import { redirects } from '../constants/redirects.ts';
 import { search } from '../constants/search.ts';
 import { site as siteConfig } from '../constants/site.ts';
+import { archivedNotice } from '../constants/versions.ts';
 import { collect, visitor } from '../worker/analytics.ts';
 import createWorker, { prefersMarkdown } from '../worker/index.ts';
 
+const GUIDE = '# Guide\n\nIntro.\n\n## Run `exact dev`\n\nRun it.\n\n### Options\n\nFirst.\n\n## Test\n\nTest it.\n\n### Options\n\nSecond.\n';
+// The worker reads offsets from the build. Its gate runs without the site's Markdown parser.
+const GUIDE_HEADINGS = [
+  { level: 1, text: 'Guide', id: '', start: 0, headingEnd: 7, end: GUIDE.length },
+  { level: 2, text: 'Run `exact dev`', id: 'run-exact-dev', start: 17, headingEnd: 35, end: 67 },
+  { level: 3, text: 'Options', id: 'options', start: 46, headingEnd: 57, end: 67 },
+  { level: 2, text: 'Test', id: 'test', start: 67, headingEnd: 74, end: GUIDE.length },
+  { level: 3, text: 'Options', id: 'options-1', start: 86, headingEnd: 97, end: GUIDE.length },
+];
+const CHAPTER = '# Chapter\n\nOverview.\n\n## Box shadows\n\nShadow details.\n';
+const CHAPTER_HEADINGS = [
+  { level: 1, text: 'Chapter', id: '', start: 0, headingEnd: 10, end: CHAPTER.length },
+  { level: 2, text: 'Box shadows', id: 'box-shadows', start: 22, headingEnd: 37, end: CHAPTER.length },
+];
+const guides = [
+  { path: '/docs/guide', route: 'guide' },
+  { path: '/docs/guide/chapter', route: 'chapter' },
+  { path: '/docs/exact2/guide', route: 'oldGuide' },
+];
+const MOVED = {
+  '14-chapter': { path: '/docs/guide/chapter', fragment: '' },
+  'box-shadows': { path: '/docs/guide/chapter', fragment: 'box-shadows' },
+  options: { path: '/docs/guide/chapter', fragment: '' },
+  section: { path: '/docs/guide/chapter', fragment: '' },
+  indirect: { path: '/docs/guide', fragment: '14-chapter' },
+};
 const HTML = { 'Content-Type': 'text/html; charset=utf-8' };
 const MARKDOWN = { 'Content-Type': 'text/markdown; charset=utf-8' };
 const JSON_TYPE = 'application/json; charset=utf-8';
 const discovery = { Link: '</llms.txt>; rel="llms-txt"', 'X-Llms-Txt': '/llms.txt' };
-// Pages' answers: a file at its path, a page at its path without .html, and 404.html for anything else.
+// Pages' answers: a file at its path, a page at its path without .html, a 308 from a page's path with a trailing
+// slash, the build's fallback page at a moved page's old path, and 404.html for anything else.
 const FILES: Record<string, [string, Record<string, string>]> = {
   '/': ['home page', HTML],
   '/index.md': ['# Home', MARKDOWN],
@@ -17,25 +46,53 @@ const FILES: Record<string, [string, Record<string, string>]> = {
   '/docs.md': ['# Docs Home', MARKDOWN],
   '/docs/start': ['start page', HTML],
   '/docs/start.md': ['# Start', MARKDOWN],
+  '/start': ['moved page fallback', { ...HTML, ...discovery, ETag: '"fallback"', 'Cache-Control': 'public, max-age=0, must-revalidate' }],
   '/.exact/install/': ['install page', HTML],
   '/404.md': ['# Page not found', MARKDOWN],
   '/app.plan': ['plan', { 'Content-Type': 'application/octet-stream' }],
   '/sitemap.md': ['# Sitemap', MARKDOWN],
   '/llms.txt': ['# Exact Docs', { 'Content-Type': 'text/plain; charset=utf-8' }],
+  '/assets/content/site-data.json': [JSON.stringify({
+    pages: guides,
+    tabs: [{ id: 'home' }, { id: 'learn' }],
+    groups: [
+      { title: 'Home', tab: 'home', items: [{ title: 'Start', href: '/docs/start', route: 'start', parent: '' }] },
+      { title: 'Core', tab: 'learn', items: [{ title: 'Guide', href: '/docs/guide', route: 'guide', parent: '' }, { title: 'Chapter', href: '/docs/guide/chapter', route: 'chapter', parent: 'guide' }] },
+      { title: 'Games', tab: 'learn', items: [{ title: 'Write a game', href: '/docs/learn/games', route: 'game', parent: '' }] },
+    ],
+  }), { 'Content-Type': JSON_TYPE }],
+  '/docs/guide.md': [`---\ntitle: "Guide"\n---\n\n${GUIDE}`, MARKDOWN],
+  ...Object.fromEntries([
+    ...guides.filter(({ route }) => route !== 'chapter').flatMap(({ path, route }) => [
+      [`/assets/markdown/${route}.md`, [GUIDE, MARKDOWN]],
+      [`/assets/markdown/tools/${route}.json`, [JSON.stringify({
+        path,
+        title: 'Guide',
+        description: 'A guide.',
+        modificationDate: '2026-12-22',
+        headings: GUIDE_HEADINGS,
+        ...(route === 'guide' && { moved: MOVED }),
+        digest: 'unused',
+      }), { 'Content-Type': JSON_TYPE }]],
+    ]),
+    ['/assets/markdown/chapter.md', [CHAPTER, MARKDOWN]],
+    ['/assets/markdown/tools/chapter.json', [JSON.stringify({
+      path: '/docs/guide/chapter',
+      title: 'Chapter',
+      description: 'A chapter.',
+      modificationDate: '2026-12-22',
+      headings: CHAPTER_HEADINGS,
+      digest: 'unused',
+    }), { 'Content-Type': JSON_TYPE }]],
+  ]),
 };
-const REDIRECTS: Record<string, string> = {
-  '/docs/': '/docs',
-  '/docs/start/': '/docs/start',
-  '/start': '/docs/start',
-  '/start/': '/docs/start',
-  '/start.md': '/docs/start.md',
-};
-const worker = createWorker(['/', '/docs', '/docs/start']);
+const worker = createWorker(['/', '/docs', '/docs/start', '/docs/guide', '/docs/guide/chapter', '/docs/exact2/guide'], ['exact2']);
 const env = {
   ASSETS: {
     async fetch(request: Request) {
       const { pathname, search } = new URL(request.url);
-      if (Object.hasOwn(REDIRECTS, pathname)) return new Response(null, { status: 301, headers: { Location: `${REDIRECTS[pathname]}${search}` } });
+      const page = pathname.slice(0, -1);
+      if (page.length > 1 && pathname.endsWith('/') && FILES[page]) return new Response(null, { status: 308, headers: { Location: `${page}${search}`, ...discovery } });
       const [body, headers] = FILES[pathname] ?? [];
       if (body === undefined) return new Response('not found page', { status: 404, headers: { ...HTML, ...discovery } });
       if (request.headers.get('If-None-Match') === '"current"') return new Response(null, { status: 304, headers });
@@ -75,7 +132,7 @@ test('moved root HTML, Markdown, and Accept: text/markdown requests 301 redirect
   expect(await get('/start?utm=1', asksMarkdown)).toMatchObject({ status: 301, location: '/docs/start.md?utm=1', vary: 'Accept' });
   expect(await get('/start.md')).toMatchObject({ status: 301, location: '/docs/start.md', vary: null });
   const head = await worker.fetch(new Request('https://docs.example.com/start.md', { method: 'HEAD' }), env);
-  expect([head.status, head.headers.get('Location'), head.headers.get('Link')]).toEqual([301, '/docs/start.md', null]);
+  expect([head.status, head.headers.get('Location'), head.headers.get('Link'), await head.text()]).toEqual([301, '/docs/start.md', discovery.Link, '']);
   const seenHosts: string[] = [];
   const originProbe = {
     ASSETS: {
@@ -87,6 +144,42 @@ test('moved root HTML, Markdown, and Accept: text/markdown requests 301 redirect
   };
   await worker.fetch(new Request('https://docs.example.com//evil.example/start', { headers: asksMarkdown }), originProbe);
   expect(seenHosts.every(host => host === 'docs.example.com')).toBe(true);
+});
+
+test('a moved page keeps the query before the section in both HTML and Markdown redirects', async () => {
+  const path = '/docs/recipes/foldables?from=a%2Fb&utm=1';
+  expect((await get(path, asksHtml)).location).toBe('/docs/learn/styles?from=a%2Fb&utm=1#foldables');
+  expect((await get(path, asksMarkdown)).location).toBe('/docs/learn/styles.md?from=a%2Fb&utm=1#foldables');
+});
+
+test('every moved page redirects from all three old URLs and an archived page redirects from its trailing slash', async () => {
+  for (const [from, to] of Object.entries(redirects)) {
+    const [page, section] = to.split('#');
+    const markdown = `${page === '/' ? '/index' : page}.md${section ? `#${section}` : ''}`;
+    for (const [path, location, headers] of [
+      [from, to, asksHtml], [`${from}/`, to, asksHtml], [`${from}.md`, markdown, asksHtml],
+      [from, markdown, asksMarkdown], [`${from}/`, markdown, asksMarkdown], [`${from}.md`, markdown, asksMarkdown],
+    ] as const) {
+      expect([path, await get(path, headers)]).toMatchObject([path, { status: 301, location, vary: path.endsWith('.md') ? null : 'Accept' }]);
+    }
+  }
+  const archived = createWorker(['/', '/docs/exact2/start'], ['exact2']);
+  const response = await archived.fetch(new Request(`${siteConfig.origin || 'https://docs.example.com'}/docs/exact2/start/`), env);
+  expect([response.status, response.headers.get('Location'), response.headers.get('X-Robots-Tag')]).toEqual([301, '/docs/exact2/start', 'noindex']);
+  expect(await get('//')).toMatchObject({ status: 404, location: null });
+});
+
+test('a redirect keeps the headers Pages adds to every answer and none that describe the fallback page', async () => {
+  for (const path of ['/start', '/docs/start/']) {
+    const response = await worker.fetch(new Request(`https://docs.example.com${path}`, { headers: { 'If-None-Match': '"fallback"' } }), env);
+    expect(response.status).toBe(301);
+    expect(response.headers.get('X-Llms-Txt')).toBe('/llms.txt');
+    expect(response.headers.get('Content-Type')).toBe('text/plain;charset=UTF-8');
+    expect([response.headers.get('ETag'), response.headers.get('Cache-Control')]).toEqual([null, null]);
+    expect(await response.text()).toBe('Redirecting to /docs/start');
+  }
+  const post = await worker.fetch(new Request('https://docs.example.com/start', { method: 'POST' }), env);
+  expect([post.status, post.headers.get('Location'), post.headers.get('Vary')]).toEqual([301, '/docs/start', null]);
 });
 
 test('both page representations vary by Accept and User-Agent, including 304 responses', async () => {
@@ -108,7 +201,7 @@ test('a chat fetcher can omit Accept or send a wildcard range', async () => {
   expect(await get('/docs/start', { ...fetcher, Accept: '*/*' })).toMatchObject({ type: MARKDOWN['Content-Type'], body: '# Start' });
 });
 
-test('a chat fetcher leaves a trailing slash for Pages to redirect', async () => {
+test('a chat fetcher gets a redirect from a trailing slash to the page URL', async () => {
   expect(await get('/docs/', { ...asksHtml, ...fetcher })).toMatchObject({ status: 301, location: '/docs' });
   expect(await get('/docs/start/', { ...asksHtml, ...fetcher })).toMatchObject({ status: 301, location: '/docs/start' });
 });
@@ -266,8 +359,8 @@ test('a page\'s Markdown copy names the page as its canonical URL, and other Mar
     expect(await link('/', asksMarkdown, method)).toBe(canonical('/'));
     expect(await link('/docs/start', { ...asksHtml, ...fetcher }, method)).toBe(canonical('/docs/start'));
   }
-  for (const path of ['/sitemap.md', '/404.md', '/nope.md', '/start.md']) expect([path, await link(path)]).toEqual([path, null]);
-  expect(await link('/start', asksMarkdown)).toBeNull();
+  for (const path of ['/sitemap.md', '/404.md', '/nope.md']) expect([path, await link(path)]).toEqual([path, null]);
+  for (const [path, headers] of [['/start.md', {}], ['/start', asksMarkdown]] as const) expect([path, await link(path, headers)]).toEqual([path, discovery.Link]);
   expect(await link('/sitemap', asksMarkdown)).toBeNull();
 });
 
@@ -379,7 +472,7 @@ async function withSearchHits<T>(hits: unknown[] | null, run: (sent: any[]) => P
   }
 }
 
-test('an MCP client that sends initialize gets the handshake, three read-only tools, a page, llms.txt and search results', async () => {
+test('an MCP client that sends initialize gets the handshake, five read-only tools, a page, llms.txt and search results', async () => {
   const init = await rpc(rpcCall(1, 'initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'test', version: '1.0.0' } }), {}, siteConfig.origin);
   expect(init).toMatchObject({
     status: 200,
@@ -390,6 +483,7 @@ test('an MCP client that sends initialize gets the handshake, three read-only to
   expect(init.body.result.instructions).toContain('search_docs');
   expect(init.body.result.instructions).toContain('/docs/start-site');
   expect(init.body.result.instructions).toContain('/docs/start');
+  expect(init.body.result.instructions).toContain('/docs/agents/contract-card');
   expect((await rpc(rpcCall(2, 'initialize', { protocolVersion: '2024-11-05' }))).body.result.protocolVersion).toBe('2025-11-25');
   expect(await rpc({ jsonrpc: '2.0', method: 'notifications/initialized' })).toMatchObject({ status: 202, type: null, body: null });
 
@@ -398,7 +492,9 @@ test('an MCP client that sends initialize gets the handshake, three read-only to
   expect(tools.map((tool: any) => [tool.name, tool.annotations.readOnlyHint, tool.inputSchema.type, tool.description.length >= 80])).toEqual([
     ['search_docs', true, 'object', true],
     ['get_page_markdown', true, 'object', true],
+    ['get_page_info', true, 'object', true],
     ['get_site_overview', true, 'object', true],
+    ['list_sections', true, 'object', true],
   ]);
   const result = async (name: string, args: Record<string, unknown>) => (await rpc(rpcCall(4, 'tools/call', { name, arguments: args }), session)).body.result;
   expect(await result('get_page_markdown', { path: '/docs/start' })).toEqual({ content: [{ type: 'text', text: '# Start' }] });
@@ -422,6 +518,72 @@ test('an MCP client that sends initialize gets the handshake, three read-only to
     expect(await result('search_docs', { query: 'Tabs', limit: 3 })).toEqual(found);
     expect(sent.length).toBe(2);
   });
+});
+
+test('an MCP client reads the headings of a page, one section of it, and the pages of a sidebar section', async () => {
+  const result = async (name: string, args: Record<string, unknown>) => (await rpc(rpcCall(1, 'tools/call', { name, arguments: args }))).body.result;
+  const text = async (name: string, args: Record<string, unknown>) => {
+    const { content, isError } = await result(name, args);
+    expect([args, isError]).toEqual([args, undefined]);
+    return content[0].text;
+  };
+  const section = (name: string, path = '/docs/guide') => text('get_page_markdown', { path, section: name });
+  const first = '# Guide\n## Run `exact dev`\n### Options\n\nFirst.';
+  const second = '# Guide\n## Test\n### Options\n\nSecond.';
+
+  expect(JSON.parse(await text('get_page_info', { path: '/docs/guide.md#test' }))).toEqual({
+    path: '/docs/guide',
+    title: 'Guide',
+    description: 'A guide.',
+    modificationDate: '2026-12-22',
+    headings: [
+      { level: 1, text: 'Guide' },
+      { level: 2, text: 'Run `exact dev`', section: 'run-exact-dev' },
+      { level: 3, text: 'Options', section: 'options' },
+      { level: 2, text: 'Test', section: 'test' },
+      { level: 3, text: 'Options', section: 'options-1' },
+    ],
+  });
+  expect(await section('run-exact-dev')).toBe('# Guide\n## Run `exact dev`\n\nRun it.\n\n### Options\n\nFirst.');
+  expect(await section('run EXACT dev')).toBe(await section('#run-exact-dev'));
+  expect(await section(' #run-exact-dev ')).toBe(await section('run-exact-dev'));
+  expect(await section('#Run exact dev')).toBe(await section('run-exact-dev'));
+  expect(await section('%72un-exact-dev')).toBe(await section('run-exact-dev'));
+  expect(await section('%20%23%20run-exact-dev%20')).toBe(await section('run-exact-dev'));
+  expect([await section('options'), await section('options-1')]).toEqual([first, second]);
+  expect(await section('Options')).toBe(`${first}\n\n${second}`);
+  expect(await section('')).toBe(FILES['/docs/guide.md'][0]);
+  expect(await section('14-chapter')).toBe(CHAPTER);
+  expect(await section('14. Chapter')).toBe(CHAPTER);
+  expect(await section('box-shadows')).toBe('# Chapter\n## Box shadows\n\nShadow details.');
+  expect(await section('Box shadows')).toBe('# Chapter\n## Box shadows\n\nShadow details.');
+  expect(await section('options', '/docs/exact2/guide')).toBe(`${archivedNotice('/docs/exact2/guide', siteConfig.origin)}${first}`);
+  expect(JSON.parse(await text('get_page_info', { path: '/docs/exact2/guide' })).path).toBe('/docs/exact2/guide');
+
+  expect(JSON.parse(await text('list_sections', {}))).toEqual([{ area: 'home', sections: ['Home'] }, { area: 'learn', sections: ['Core', 'Games'] }]);
+  const core = [{ section: 'Core', title: 'Guide', path: '/docs/guide' }, { section: 'Core', group: 'Guide', title: 'Chapter', path: '/docs/guide/chapter' }];
+  expect(JSON.parse(await text('list_sections', { area: 'learn', section: 'Core' }))).toEqual(core);
+  expect(JSON.parse(await text('list_sections', { area: 'learn' }))).toEqual([...core, { section: 'Games', title: 'Write a game', path: '/docs/learn/games' }]);
+
+  for (const [name, args, help] of [
+    ['get_page_markdown', { path: '/docs/guide', section: 'evil' }, 'get_page_info'],
+    ['get_page_markdown', { path: '/docs/guide', section: '   ' }, 'get_page_info'],
+    ['get_page_markdown', { path: '/docs/guide', section: 'toString' }, 'get_page_info'],
+    ['get_page_markdown', { path: '/docs/guide', section: '!!!' }, 'get_page_info'],
+    ['get_page_markdown', { path: '/docs/guide', section: 'indirect' }, 'get_page_info'],
+    ['get_page_markdown', { path: '/docs/guide', section: 3 }, 'section must be a string'],
+    ['get_page_info', { path: '/docs/start' }, 'headings of that page are unavailable'],
+    ['get_page_info', { path: '/evil' }, 'No page is at that path.'],
+    ['get_page_info', {}, 'path must be a page path'],
+    ['list_sections', { area: 'evil' }, 'home, learn'],
+    ['list_sections', { area: 'learn', section: 'evil' }, 'Core, Games'],
+    ['list_sections', { section: 'evil' }, 'home, learn'],
+    ['list_sections', { area: 3 }, 'must be strings'],
+  ] as const) {
+    const refused = await result(name, args);
+    expect([args, refused.isError, refused.content[0].text]).toEqual([args, true, expect.stringContaining(help)]);
+    expect(refused.content[0].text).not.toContain('evil');
+  }
 });
 
 test('an MCP tool reports input it cannot answer in its result, and the endpoint answers protocol mistakes with JSON-RPC errors', async () => {
@@ -456,7 +618,7 @@ test('an MCP tool reports input it cannot answer in its result, and the endpoint
 test('a 2025-03-26 MCP client can batch messages, and a later one cannot', async () => {
   const notified = { jsonrpc: '2.0', method: 'notifications/initialized' };
   const batch = await rpc([rpcCall(1, 'tools/list'), notified, rpcCall(2, 'tools/call', { name: 'get_site_overview', arguments: {} })]);
-  expect(batch).toMatchObject({ status: 200, type: 'text/event-stream; charset=utf-8', body: [{ id: 1, result: { tools: [{ name: 'search_docs' }, {}, {}] } }, { id: 2, result: { content: [{ text: '# Exact Docs' }] } }] });
+  expect(batch).toMatchObject({ status: 200, type: 'text/event-stream; charset=utf-8', body: [{ id: 1, result: { tools: [{ name: 'search_docs' }, {}, {}, {}, {}] } }, { id: 2, result: { content: [{ text: '# Exact Docs' }] } }] });
   expect((await rpc(Array.from({ length: 10 }, (_, id) => rpcCall(id, 'ping')), { 'MCP-Protocol-Version': '2025-03-26' })).body).toHaveLength(10);
   expect(await rpc([notified])).toEqual({ status: 202, type: null, robots: 'noindex', body: null });
   const refused = [
@@ -497,7 +659,7 @@ test('a 2026-07-28 MCP request needs no handshake, and its headers must match it
     body: { result: { resultType: 'complete', supportedVersions: ['2026-07-28', '2025-11-25', '2025-06-18', '2025-03-26'], capabilities: { tools: {} }, ttlMs: 3600000, cacheScope: 'public' } },
   });
   expect(discovered.body.result._meta['io.modelcontextprotocol/serverInfo']).toMatchObject({ name: 'dev.expo.exact/docs', version: expect.any(String) });
-  expect((await modernRpc(2, 'tools/list')).body.result).toMatchObject({ resultType: 'complete', ttlMs: 3600000, cacheScope: 'public', tools: [{ name: 'search_docs' }, { name: 'get_page_markdown' }, { name: 'get_site_overview' }] });
+  expect((await modernRpc(2, 'tools/list')).body.result).toMatchObject({ resultType: 'complete', ttlMs: 3600000, cacheScope: 'public', tools: [{ name: 'search_docs' }, { name: 'get_page_markdown' }, { name: 'get_page_info' }, { name: 'get_site_overview' }, { name: 'list_sections' }] });
   const overview = { name: 'get_site_overview', arguments: {} };
   expect((await modernRpc(3, 'tools/call', overview, { 'Mcp-Name': 'get_site_overview' })).body.result).toMatchObject({ resultType: 'complete', content: [{ type: 'text', text: '# Exact Docs' }] });
   expect((await modernRpc(4, 'tools/call', overview, { 'Mcp-Name': `=?base64?${btoa('get_site_overview')}?=` })).status).toBe(200);

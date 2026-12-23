@@ -302,6 +302,37 @@ extension ExactMacAppDelegate {
       click(badge, "B", at: current)
       previous = current
     }
+    func checkBadgeScroll() {
+      guard let strip = mounted("earned") as? NSScrollView, let last = mounted("last-badge")
+      else { fatalError("missing badge strip or last item") }
+      var short = original
+      short.bottom += host.safeAreaRect.height - 196
+      host.additionalSafeAreaInsets = short
+      until("short badge strip") {
+        let rect = host.safeAreaRect
+        return rect.height == 196 && frame(strip).minY == rect.minY + 16
+          && frame(strip).maxY == frame(badge).minY - 20 && frame(badge).maxY == rect.maxY - 16
+      }
+      precondition(last.bounds.size == NSSize(width: 76, height: 76))
+      precondition(!last.visibleRect.intersects(last.bounds))
+      let area = frame(strip)
+      let point = host.convert(NSPoint(x: area.midX, y: area.midY), to: nil)
+      guard let hit = host.contentHit(at: point), hit.isDescendant(of: strip) else {
+        fatalError("map took the badge scroll")
+      }
+      let wheel = CGEvent(
+        scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 1, wheel1: -500, wheel2: 0,
+        wheel3: 0)!
+      hit.scrollWheel(with: NSEvent(cgEvent: wheel)!)
+      until("last earned badge") { last.visibleRect.contains(last.bounds) }
+      precondition(frame(strip) == area && frame(badge).maxY == host.safeAreaRect.maxY - 16)
+      click(surface, "M", at: NSPoint(x: area.minX - 16, y: area.midY))
+      host.additionalSafeAreaInsets = original
+      until("restored badge strip") {
+        frame(strip).height == 436 && frame(safe) == host.safeAreaRect
+      }
+    }
+    checkBadgeScroll()
     backToInbox(from: "badge")
     if !window.isKeyWindow { window.becomeKey() }
     func conversation() {

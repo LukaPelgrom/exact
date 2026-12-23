@@ -181,7 +181,7 @@ final class WorkerCoreTextMeasurer {
     _ offer: Float
   ) -> ExactSceneMetrics {
     let width: Float = offer == 0 ? .infinity : offer
-    guard !runs.isEmpty else { return ExactSceneMetrics(width: 0, height: 0, baseline: 0) }
+    guard !runs.isEmpty else { return ExactSceneMetrics() }
     let fixedLH: CGFloat? =
       paragraph.strut.line_height_set == 0 ? nil : CGFloat(paragraph.strut.line_height)
     let nowrap = paragraph.whitespace == Self.whiteSpaceNoWrap
@@ -194,18 +194,20 @@ final class WorkerCoreTextMeasurer {
       let run = runs[0]
       let start = Int(run.text_offset)
       let len = Int(run.text_count)
-      guard len > 0, start >= 0, start + len <= bytes.count else {
-        return ExactSceneMetrics(width: 0, height: 0, baseline: 0)
-      }
+      guard len > 0, start + len <= bytes.count else { return ExactSceneMetrics() }
       let rawSlice = UnsafeBufferPointer(rebasing: bytes[start..<(start + len)])
       let labelWidth: Float = nowrap ? .infinity : measureWidth
       return withNormalizedText(rawSlice, paragraph.whitespace) { normalized in
-        guard !normalized.isEmpty else {
-          return ExactSceneMetrics(width: 0, height: 0, baseline: 0)
-        }
+        guard !normalized.isEmpty else { return ExactSceneMetrics() }
+        #if os(macOS)
+          let alphabetic = MacTextBox.endsAtBaseline(paragraph)
+        #else
+          let alphabetic = false
+        #endif
         let short = normalized.count <= Self.labelLimit
         var cacheKey: LabelKey?
-        if normalized.count <= Self.previewLimit {
+        // The ordinary label cache reuses advances independently of the final line origin.
+        if !alphabetic && normalized.count <= Self.previewLimit {
           var hash = Hasher()
           hash.combine(bytes: UnsafeRawBufferPointer(normalized))
           let font = FontKey(
@@ -255,7 +257,8 @@ final class WorkerCoreTextMeasurer {
         let ctFont = resolveFont(run.style)
         let label = attributed(text, ctFont, run.style.spacing)
         if let measured = workerSingleLabel(
-          self, text, label, ctFont, run.style.spacing, CGFloat(labelWidth), clamp, fixedLH)
+          self, text, label, ctFont, run.style.spacing, CGFloat(labelWidth), clamp, fixedLH,
+          alphabetic)
         {
           return store(measured.metrics, advance: measured.singleLineAdvance)
         }
@@ -291,9 +294,8 @@ final class WorkerCoreTextMeasurer {
     for run in runs {
       let start = Int(run.text_offset)
       let len = Int(run.text_count)
-      guard len > 0, start >= 0, start + len <= bytes.count else { continue }
-      let rawText = String(
-        decoding: UnsafeBufferPointer(rebasing: bytes[start..<(start + len)]), as: UTF8.self)
+      guard len > 0, start + len <= bytes.count else { continue }
+      let rawText = String(decoding: bytes[start..<(start + len)], as: UTF8.self)
       let ctFont = resolveFont(run.style)
       let (lh, asc) = Self.fontMetrics(ctFont, fixedLH)
       (maxNaturalLH, maxAscender) = (max(maxNaturalLH, lh), max(maxAscender, asc))
@@ -341,19 +343,16 @@ final class WorkerCoreTextMeasurer {
     naturalLH: CGFloat, baseAscender: CGFloat
   ) -> ExactSceneMetrics {
     let cfLines = CTFrameGetLines(frame)
-    let count = CFArrayGetCount(cfLines)
-    let n = min(clamp, count)
-    guard n > 0 else { return ExactSceneMetrics(width: 0, height: 0, baseline: 0) }
+    let n = min(clamp, CFArrayGetCount(cfLines))
+    guard n > 0 else { return ExactSceneMetrics() }
     var maxLineW: CGFloat = 0
     var totalH: CGFloat = 0
     for i in 0..<n {
       let line = unsafeBitCast(CFArrayGetValueAtIndex(cfLines, i), to: CTLine.self)
-      var a: CGFloat = 0
-      var d: CGFloat = 0
-      var l: CGFloat = 0
-      let lw = CGFloat(CTLineGetTypographicBounds(line, &a, &d, &l))
+      var m = (ascent: CGFloat.zero, descent: CGFloat.zero, leading: CGFloat.zero)
+      let lw = CGFloat(CTLineGetTypographicBounds(line, &m.ascent, &m.descent, &m.leading))
       maxLineW = max(maxLineW, lw)
-      totalH += fixedLH ?? ceil(a + d + l)
+      totalH += fixedLH ?? ceil(m.ascent + m.descent + m.leading)
     }
     let mh = Float(ceil(totalH > 0 ? totalH : naturalLH * CGFloat(n)))
     return ExactSceneMetrics(
@@ -445,7 +444,8 @@ func measureWorkerCoreText(
 @inline(__always) private func workerLabelText<T: AnyObject>(_: T, _: String, _: UInt32) -> String?
 { nil }
 @inline(__always) private func workerSingleLabel<T: AnyObject>(
-  _: T, _: String, _: CFAttributedString, _: CTFont, _: Float, _: CGFloat, _: Int, _: CGFloat?
+  _: T, _: String, _: CFAttributedString, _: CTFont, _: Float, _: CGFloat, _: Int, _: CGFloat?,
+  _: Bool
 ) -> (metrics: ExactSceneMetrics, singleLineAdvance: CGFloat?)? { nil }
 @inline(__always) private func workerTextFrame<T: AnyObject>(
   _: T, _ text: CFAttributedString, _ width: CGFloat, _: Int

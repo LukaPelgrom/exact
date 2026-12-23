@@ -1,20 +1,24 @@
 import {expect, test} from 'bun:test';
-import {copyFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync} from 'node:fs';
+import {mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {suiteBrowser} from '../../tools/browser/launch.mjs';
 import {webPublisher} from './support/browser.mjs';
 
-async function exercise(fixture, run) {
+function exercise(fixture, run) {
+  return exerciseSource(readFileSync(new URL(`./routes/${fixture}.contract`, import.meta.url)), [[], ['--dev']], run);
+}
+
+async function exerciseSource(source, builds, run) {
   const dir = mkdtempSync(join(tmpdir(), 'exact-routed-edit-'));
   let browser;
   try {
     const app = join(dir, 'app');
     mkdirSync(app);
-    copyFileSync(new URL(`./routes/${fixture}.contract`, import.meta.url), join(app, 'app.contract'));
+    writeFileSync(join(app, 'app.contract'), source);
     writeFileSync(join(app, 'app.json'), JSON.stringify({name:'Edits', app:{id:'dev.exact.edits', name:'Edits'}}));
     browser = await suiteBrowser();
-    for (const flags of [[], ['--dev']]) {
+    for (const flags of builds) {
       const out = join(dir, flags.length ? 'development' : 'release');
       const built = Bun.spawnSync([webPublisher(process.env.EXACT_WEB_PUBLISHER), '--static-web', 'build', app, ...flags, '--out', out, '--json']);
       expect(built.exitCode, built.stdout.toString() + built.stderr.toString()).toBe(0);
@@ -44,6 +48,145 @@ async function exercise(fixture, run) {
     rmSync(dir, {recursive:true, force:true});
   }
 }
+
+test('a button moves a keyed stack without a navigate handler and Back restores input', async () => {
+  const source = `routes nav:
+  home "/" render=build
+  about "/about" render=build
+  notfound render=build
+component App:
+  state count = 0
+  action add:
+    count = count + 1
+  action open:
+    nav = go(nav, "/about")
+  view:
+    main navigationKey=top(nav).id.toString():
+      for visit in stack(nav) key=visit.id:
+        column navigationKey=visit.id.toString() testId=visit.name:
+          if visit.name == "home":
+            button press=add:
+              text \`Count \${count}\`
+            button "Open" press=open
+          else:
+            text "About"
+`;
+  await exerciseSource(source, [[], ['--dev']], async (page, {click, show}) => {
+    await page.goto('https://app.test/');
+    await click('Count 0');
+    await click('Open');
+    await page.waitForURL('https://app.test/about');
+    await show('About');
+    const home = page.getByTestId('home');
+    expect(await home.evaluate(node => node.inert)).toBe(true);
+    expect(await home.isVisible()).toBe(false);
+    await page.goBack();
+    await page.waitForURL('https://app.test/');
+    await click('Count 1');
+    await show('Count 2');
+  });
+}, 20000);
+
+test('the text event opening a release session reaches its reader once', async () => {
+  const source = `routes nav:
+  tab home "/"
+  tab second "/two"
+component App:
+  state draft = ""
+  state edits = 0
+  state saves = 0
+  action edit(s: string):
+    draft = s
+    edits = edits + 1
+  action save(s: string):
+    draft = s
+    saves = saves + 1
+  view:
+    column:
+      input value=draft input=edit aria-label="Live"
+      input value=draft change=save aria-label="Commit"
+      input value=draft input=edit change=save aria-label="Both"
+      text \`\${edits} \${saves}:\${draft}\` testId="result"
+${'      text `Row ${edits}`\n'.repeat(200)}`;
+  await exerciseSource(source, [[]], async (page, {edit}) => {
+    const fire = (name, type) => edit(name).evaluate((field, type) => {
+      Object.defineProperty(field, '_waking', {value:'other'});
+      field.value = 'Oslo';
+      field.dispatchEvent(new Event(type, {bubbles:true}));
+    }, type);
+    const result = () => page.getByTestId('result').textContent();
+    await page.goto('https://app.test/');
+    await fire('Live', 'input');
+    expect(await result()).toBe('1 0:Oslo');
+    await page.reload();
+    await fire('Commit', 'change');
+    expect(await result()).toBe('0 1:Oslo');
+    await page.reload();
+    await fire('Both', 'input');
+    expect(await result()).toBe('1 0:Oslo');
+    await fire('Both', 'change');
+    expect(await result()).toBe('1 1:Oslo');
+    await page.reload();
+    await edit('Live').evaluate(field => {
+      field.value = field.defaultValue;
+      field.dispatchEvent(new Event('input', {bubbles:true}));
+    });
+    expect(await result()).toBe('1 0:');
+    await page.reload();
+    await edit('Live').focus();
+    await fire('Live', 'input');
+    expect(await result()).toBe('1 0:Oslo');
+  });
+}, 45000);
+
+test('a first checkbox click reaches the reader once before or after the shared script loads', async () => {
+  // Four routes share a script large enough to load with defer.
+  const source = `routes nav:
+  tab home "/"
+  tab second "/two"
+  tab third "/three"
+  tab fourth "/four"
+component App:
+  state on = false
+  state edits = 0
+  state presses = 0
+  action setOn(v: bool):
+    on = v
+    edits = edits + 1
+  action count:
+    presses = presses + 1
+  view:
+    column:
+      input type="checkbox" checked=on input=setOn aria-label="Check"
+      input type="checkbox" switch checked=on change=setOn press=count aria-label="Switch"
+      text \`\${on} \${edits} \${presses}\` testId="result"
+${'      text `Row ${edits}`\n'.repeat(450)}`;
+  await exerciseSource(source, [[]], async (page, {serve}) => {
+    const held = Promise.withResolvers();
+    await page.route('https://app.test/regions/*.js', async route => {
+      await held.promise;
+      await serve(route);
+    });
+    try {
+      await page.goto('https://app.test/', {waitUntil:'commit'});
+      await page.waitForFunction(() => document.readyState !== 'loading');
+      expect(await page.locator('script[defer]').count()).toBe(1);
+      await page.getByRole('checkbox').click();
+    } finally {
+      held.resolve();
+    }
+    await page.waitForLoadState('load');
+    expect(await page.getByTestId('result').textContent()).toBe('true 1 0');
+    expect(await page.getByRole('checkbox').isChecked()).toBe(true);
+
+    // A click without a pointer or focus event wakes the session during dispatch.
+    await page.goto('about:blank');
+    await page.goto('https://app.test/');
+    await page.getByRole('switch').evaluate(n => n.click());
+    expect(await page.getByTestId('result').textContent()).toBe('true 1 1');
+    expect(await page.getByRole('switch').isChecked()).toBe(true);
+  });
+}, 45000);
 
 test('each mounted route supplies its captured ID and the edited value to a mutation', () =>
   exercise('captured-input-mutation', async page => {

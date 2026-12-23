@@ -3,26 +3,26 @@
 In `app.test.contract`, state what should hold across the app's interactions:
 
 ```contract-test
-always "the phone is on one of its five screens"
+always "the phone is on one of its five screens":
   expect state screen in "lock" "home" "settings" "display" "messages"
 
-always "the counter is a whole number of at least one"
+always "the counter is a whole number of at least one":
   expect state counter whole
   expect state counter >= 1
 
-always "a probe's result is absent or an answer"
+always "a probe's result is absent or an answer":
   expect state tsResult in none some
 
-always "once the photo has loaded it stays loaded"
+always "once the photo has loaded it stays loaded":
   expect state ready stays true
 
-after "increment" "increment adds one"
+after "increment" "increment adds one":
   expect state counter == old + 1
 
-after "rotate" "rotating touches nothing but the turns"
+after "rotate" "rotating touches nothing but the turns":
   only writes turns
 
-after "done" "done writes nothing and focuses the button"
+after "done" "done writes nothing and focuses the button":
   writes none
   command focus "done"
 

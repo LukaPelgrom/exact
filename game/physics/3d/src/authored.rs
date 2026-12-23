@@ -145,10 +145,14 @@ pub(super) fn automatic_mass(
             *sum += solid.inertia[i] + solid.volume * shift[i];
         }
     }
-    let back = |x: f32, power: i32| (f64::from(x) * 2f64.powi(-power * k)) as f32;
-    let mass = back(density * volume, 3);
+    let density = f64::from(density);
+    let mass = (density * f64::from(volume) * 2f64.powi(-3 * k)) as f32;
     valid(mass.is_finite() && mass > 0., "body mass properties")?;
-    let inverse = invert(inertia.map(|x| x * density))?.map(|x| back(x, -5));
+    let tensor = inertia.map(|x| round_if_normal(density * f64::from(x)));
+    let back = 2f64.powi(5 * k);
+    let inverse = invert(tensor)
+        .ok_or(StepError::Invalid("body central inertia"))?
+        .map(|x| norm_zero((round_if_normal(x) * back) as f32));
     for x in inverse {
         valid(x.is_finite(), "body central inertia")?;
     }
@@ -159,8 +163,18 @@ pub(super) fn automatic_mass(
     })
 }
 
-fn invert(inertia: Mat3Sym) -> Result<Mat3Sym, StepError> {
-    let [xx, yy, zz, xy, xz, yz] = inertia.map(f64::from);
+// Keep binary32 rounding for ordinary bodies. Either the density product
+// or its inverse can exceed that range before the final scale (LLP 1188 D1).
+fn round_if_normal(x: f64) -> f64 {
+    let rounded = x as f32;
+    if rounded.is_normal() {
+        f64::from(rounded)
+    } else {
+        x
+    }
+}
+
+fn invert([xx, yy, zz, xy, xz, yz]: [f64; 6]) -> Option<[f64; 6]> {
     let adj = [
         yy * zz - yz * yz,
         xx * zz - xz * xz,
@@ -170,8 +184,7 @@ fn invert(inertia: Mat3Sym) -> Result<Mat3Sym, StepError> {
         xy * xz - xx * yz,
     ];
     let det = xx * adj[0] + xy * adj[3] + xz * adj[4];
-    valid(det.is_finite() && det > 0., "body central inertia")?;
-    Ok(adj.map(|x| norm_zero((x / det) as f32)))
+    (det.is_finite() && det > 0.).then(|| adj.map(|x| x / det))
 }
 
 pub(super) fn integrate_prescription(
@@ -211,19 +224,11 @@ pub(super) fn local_centre(mass: Mass) -> V {
 /// of the others inverts. A locked axis off the coordinate axes has no
 /// finite inertia to report and is refused by name.
 pub(super) fn inertia(mass: Mass) -> Result<Inertia, StepError> {
-    let [x, y, z, a, b, c] = mass.inv_inertia.map(f64::from);
-    let det = x * (y * z - c * c) - a * (a * z - b * c) + b * (a * c - b * y);
-    if det > 0. {
-        let inverse = [
-            y * z - c * c,
-            x * z - b * b,
-            x * y - a * a,
-            b * c - a * z,
-            a * c - b * y,
-            a * b - x * c,
-        ];
-        return Ok(inverse.map(|v| (v / det) as f32));
+    let tensor = mass.inv_inertia.map(f64::from);
+    if let Some(inverse) = invert(tensor) {
+        return Ok(inverse.map(|v| v as f32));
     }
+    let [x, y, z, a, b, c] = tensor;
     let m = [[x, a, b], [a, y, c], [b, c, z]];
     let free: Vec<usize> = (0..3).filter(|&i| m[i].iter().any(|&v| v != 0.)).collect();
     let mut out = [[0f64; 3]; 3];

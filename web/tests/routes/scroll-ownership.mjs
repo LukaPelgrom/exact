@@ -8,7 +8,9 @@ import {tool} from '../../../tools/browser/paths.mjs';
 import {site} from '../routed-turn-differential/browser.mjs';
 import {countDoors} from '../route-loading/literal-browser.mjs';
 import {once} from '../support/differential.mjs';
-import {coldEntryTests, coldLinkPlacement, deferredRefusal} from './scroll-ownership/cold-link.mjs';
+import {
+  checkReplace, coldEntryTests, coldLinkPlacement, coldWindow, deferredRefusal, fragmentEdit, lateLoad, reuseWindow,
+} from './scroll-ownership/cold-link.mjs';
 
 const modes = ['development', 'release'];
 const detailBackCheck = 'Detail restores to the origin after a link before its reset frame';
@@ -781,6 +783,7 @@ async function splitList(page, {step, race, width = 900, rows, count}) {
     const detail = node('detail-scroll');
     if (detail) detail.scrollTop = 420;
     const before = snapshot(), shown = getComputedStyle(list).visibility === 'visible';
+    const writes = step === 'replace-root' ? scrollProbe.countPositionWrites() : null;
     const source = location.pathname, history = navigation.entries().length;
     const key = navigation.currentEntry.key;
     const visits = {capture:0, task:0, frame:0, queries:0};
@@ -833,7 +836,7 @@ async function splitList(page, {step, race, width = 900, rows, count}) {
     phase = 'frame';
     release();
     await settle();
-    return {before, shown, task, settled:snapshot(), source, destination, history, sameKey, narrowed,
+    return {before, shown, task, settled:snapshot(), writes:writes?.(), source, destination, history, sameKey, narrowed,
       path:location.pathname+location.search, view:node('route').textContent,
       samePane:list.isConnected && document.querySelector('[data-testid="list-scroll"]') === list,
       marker:node('split-marker').textContent, rows:list.querySelectorAll('[data-testid^="list-row-"]').length,
@@ -873,7 +876,7 @@ async function literalRoute(page, fixture, mode) {
   assert.equal(before[2].stack.length, 1);
   if (fixture === 'literal-link') {
     assert.deepEqual(after, before, 'the same-address link keeps the entry, visit and allocation counter');
-    assert.deepEqual(offsets, [500,500,0], 'the link places the unchanged visit in the frame');
+    assert.deepEqual(offsets, [500,500,500], 'the link leaves the unchanged visit in place');
   } else {
     assert.deepEqual(after, before, 'push to the only address allocates no visit or browser entry');
     if (fixture === 'literal-store') {
@@ -1007,6 +1010,21 @@ const placementChecks = [
     (page, mode) => postWriteRefusal(page, mode, variant), [[600,320],[600,320]],
     'a turn refused after the page is written preserves the live offsets',
   ]),
+  ['deferred-window', 'storefront', page => coldWindow(page, 'nav-order'), [600,'/order',0],
+    'the first link starts a new visit at the top when navigation loads later', ['release']],
+  ['cold-filter', 'cold-filter', (page, build) => {
+    assert.ok(build.regions.continuation);
+    return coldWindow(page, 'filter');
+  }, [600,'/?filter=new',600],
+    'the first link can filter the current visit while loading its continuation', ['release']],
+  ['waiting-link', departures, lateLoad, [140,140],
+    'a load cannot retry an earlier entry after a same-address link'],
+  ['fragment-edit', 'visit-edits', fragmentEdit, [[600,320],[600,320],'section',320],
+    'a fragment alone requests no reset, and a new target can still take focus'],
+  ['check-replace', 'visit-edits', checkReplace, ['/?filter=new',600,320],
+    'the development route check keeps the current visit', ['development']],
+  ['window-reuse', 'reuse', reuseWindow, [true,600,320],
+    'a reused window replaces its query on the same visit'],
   ['cold-link-placement', 'cold-link-placement', coldLinkPlacement, [[0,0,0],true],
     "a cold document's first link places its screen in the frame as well", ['release']],
 ];
@@ -1044,10 +1062,11 @@ export function scrollOwnershipTests({test, afterAll}) {
     for (const fixture of fixtures) {
       const coldLink = fixture.startsWith('cold-link-placement');
       const coldRows = coldLink ? Number(fixture.slice('cold-link-placement'.length + 1)) : 0;
-      const deferred = fixture === 'deferred-refusal' || coldLink;
-      const appearance = fixture === 'apple-appearance';
-      const app = appearance ? join(repo, 'apps/web-fixture/routes/appearance') : join(root, fixture);
-      if (!appearance) {
+      const deferred = fixture === 'deferred-refusal' || fixture === 'cold-filter' || coldLink;
+      const existing = fixture === 'apple-appearance' ? 'apps/web-fixture/routes/appearance'
+        : fixture === 'storefront' ? 'web/tests/fixtures/storefront' : null;
+      const app = existing ? join(repo, existing) : join(root, fixture);
+      if (!existing) {
         mkdirSync(app);
         copyFileSync(join(import.meta.dir, 'history-app.json'), join(app, 'app.json'));
         const contract = join(app, 'app.contract');
@@ -1083,6 +1102,9 @@ export function scrollOwnershipTests({test, afterAll}) {
             '          for visit in tab.stack key=visit.id:',
             ...rows.map(row => '    ' + row),
           ].join('\n')));
+        } else if (fixture === 'reuse') {
+          const source = readFileSync(join(import.meta.dir, 'scroll-ownership', 'visit-edits.contract'), 'utf8');
+          writeFileSync(contract, source.replaceAll(' href=', ' window="reuse" href='));
         } else if (coldRows) {
           const source = readFileSync(join(import.meta.dir, 'scroll-ownership', 'cold-link-placement.contract'), 'utf8');
           const rows = Array.from({length:coldRows}, (_, i) => `      text "Ordinary row" testId="ordinary-${i}"\n`).join('');
@@ -1098,7 +1120,7 @@ export function scrollOwnershipTests({test, afterAll}) {
         } else copyFileSync(join(import.meta.dir, 'scroll-ownership', fixture + '.contract'), contract);
       }
       for (const mode of modes) {
-        if (deferred && mode === 'development' && fixture !== 'cold-link-placement') continue;
+        if ((deferred || fixture === 'storefront') && mode === 'development' && fixture !== 'cold-link-placement') continue;
         const dir = join(root, 'sites', fixture, mode);
         const command = [exact, '--static-web', 'build', app, '--out', dir];
         if (mode === 'development') command.push('--dev');
@@ -1121,7 +1143,7 @@ export function scrollOwnershipTests({test, afterAll}) {
       const page = await context.newPage();
       const errors = [];
       page.on('pageerror', error => errors.push(error.message));
-      await page.addInitScript(installProbe);
+      await context.addInitScript(installProbe);
       if (chunk) await page.route('**' + chunk.path, route =>
         route.fulfill({body:chunk.body, contentType:'text/javascript'}));
       const press = deliveries.get(fixture)?.regions.press && mode === 'release';
@@ -1140,20 +1162,16 @@ export function scrollOwnershipTests({test, afterAll}) {
   }
 
   // Remove only the publication-task pass, retaining frame placement and restores.
-  const taskGuard = 'if(published&&traversing!==true&&r.isConnected){';
+  const taskGuard = 'if(published&&r.isConnected){';
   const omitTask = html => once(html, taskGuard, 'if(false){');
   const seedNoRefusal = html => once(html, "throw Error('replace cannot change the root route');", 'return out;');
-  const seedQuietFrame = html => once(html, 'const tabChanged=published?.tab!==nav.tab,changed=tabChanged||prev?.[0]!==top[0]||prev?.[2]!==url;',
-    'const tabChanged=published?.tab!==nav.tab,changed=tabChanged||prev?.[0]!==top[0]||prev?.[2]!==url;if(published&&!changed)routeScrollRestore(false);');
-  const seedRetainedRead = html => once(html, 'for(const node of routeScrollers()){',
-    'for(const node of routeScrollers()){void node.parentElement;');
+  const insertAfter = (anchor, code) => html => once(html, anchor, anchor + code);
+  const seedQuietFrame = insertAfter('changed=moved||prev[2]!==url;', 'if(published&&!changed)routeScrollRestore(false);');
+  const seedRetainedRead = insertAfter('for(const node of routeScrollers()){', 'void node.parentElement;');
   const ordinaryWalk = '(function routeScrollers(n){if(n.inert||n.hidden)return;for(const child of n.children)routeScrollers(child);})(r);';
-  const seedRetainedWalk = html => once(html, 'function routeScrollRestore(restore,task){',
-    'function routeScrollRestore(restore,task){if(task)' + ordinaryWalk);
-  const seedEarlyLink = html => once(html,
-    '}finally{traversing=false;routeScrollRestore(false);',
-    '}finally{traversing=false;' + earlyReset + 'routeScrollRestore(false);');
-  const seedDetachedReset = html => once(html, taskGuard, 'if(published&&traversing!==true){');
+  const seedRetainedWalk = insertAfter('function routeScrollRestore(restore,task){', 'if(task)' + ordinaryWalk);
+  const seedEarlyLink = insertAfter('try{routeInput(destination,owner);}finally{traversing=false;', earlyReset);
+  const seedDetachedReset = html => once(html, taskGuard, 'if(published){');
   const seedSplitTask = html => once(html, '&&r.isConnected&&!routeScrollKeep)', '&&r.isConnected)');
   const seedSplitCarry = html => once(html, ',skip=routeScrollKeep){', ',skip){');
   const seedReplacedRoot = html => once(html, '&&old[0][2]===now[0][2]', '');
@@ -1313,21 +1331,19 @@ export function scrollOwnershipTests({test, afterAll}) {
     for (const gesture of [null, 'wheel', 'touchmove']) {
       const name = gesture ?? 'same-address-link';
       const taskCheck = 'the unchanged link performs no task reset';
-      const inputCheck = 'input before the frame cancels the reset';
       const check = async mutate => {
         const trace = await observe(departures, '/', page => sameAddressLink(page, gesture), engine, mode, false, mutate);
         assert.deepEqual(trace.before, [600,320]);
         assert.ok(trace.sameVisit, 'the link keeps the current visit');
-        assert.equal(trace.requests, 1, 'the link retains its cancellable frame');
-        const offsets = gesture ? [600,320] : [0,0];
-        assert.deepEqual(trace.settled, offsets, inputCheck);
-        assert.deepEqual(trace.task, [600,320], taskCheck);
-        assert.deepEqual(trace.saved, offsets, 'the next departure saves the settled pixels');
+        assert.equal(trace.requests, 0, 'the link schedules no placement frame');
+        assert.deepEqual(trace.task, trace.before, taskCheck);
+        assert.deepEqual(trace.settled, trace.before, 'the same visit retains its position through the frame');
+        assert.deepEqual(trace.saved, trace.before, 'the next departure saves the settled pixels');
         assert.equal(trace.destination, '/detail');
       };
       test(label(name, engine, mode), () => check(), 30_000);
       test(label('seed-early-' + name, engine, mode), () =>
-        seededFailure(() => check(seedEarlyLink), gesture ? inputCheck : taskCheck, [0,0], [600,320]), 30_000);
+        seededFailure(() => check(seedEarlyLink), taskCheck, [0,0], [600,320]), 30_000);
     }
     const detached = 'a disconnected root leaves its replacement at 420 px';
     const detachedResult = offset => ({placed:420,task:offset,settled:offset,displayed:'Host replacement'});
@@ -1397,7 +1413,7 @@ export function scrollOwnershipTests({test, afterAll}) {
     }
     for (const [step, width, path, fixture, entry, expected] of [
       ['back', 500, '/', 'fallback-back', '/first', [0,0,0,null]],
-      ['replace-root', 900, '/?q=next', 'fallback-back', '/', [0,0,0,null]],
+      ['replace-root', 900, '/?q=next', 'fallback-back', '/', [600,500,320,null]],
       ['first', 900, '/first', 'fallback-back', '/', [0,500,0,0]],
       ['other-tab', 900, '/other', 'split-handler', '/first', [0,500,0,null]],
       ['toolbar-back', 900, '/', 'fallback-back', '/', [310,500,210,null]],
@@ -1411,6 +1427,10 @@ export function scrollOwnershipTests({test, afterAll}) {
           assert.ok(trace.shown && trace.samePane, 'switching tabs keeps the outgoing list connected');
           assert.equal(trace.before[1], 500);
           assert.deepEqual([trace.task[0], trace.task[2]], [0,0], 'the selected tab places in the task');
+        }
+        if (step === 'replace-root') {
+          assert.ok(trace.samePane && trace.sameKey);
+          assert.equal(trace.writes, 0, 'only browser anchoring may move the window');
         }
         assert.deepEqual(trace.settled, expected, 'the control keeps its original placement');
       }, 30_000);

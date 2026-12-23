@@ -8,6 +8,7 @@ use crate::{
     linebreak::{for_flow, BreakKind, BreakState},
     shaping::{self, CachedRun, Joining},
     whitespace,
+    work::finish_steps,
 };
 use core::{ops::Range, task::Poll};
 use exact_layout::*;
@@ -38,6 +39,14 @@ fn line_width(used: f64, offer: f64) -> LayoutUnit {
         rounded.min(unit(offer.max(0.), Rounding::Trunc))
     } else {
         rounded
+    }
+}
+
+fn line_indent(indent: LayoutUnit, first: bool) -> f64 {
+    if first {
+        indent.to_f64()
+    } else {
+        0.
     }
 }
 
@@ -510,7 +519,7 @@ impl Prepared {
             filter,
             ..self.as_ref()
         };
-        let fast_ok = p.plain_measure() && !p.flow.has_paint_positions;
+        let fast_ok = p.plain_measure && !p.flow.has_paint_positions;
         let caps = shaper.capabilities();
         let mut width: f64 = 0.;
         let mut start = 0;
@@ -522,11 +531,7 @@ impl Prepared {
                 continue;
             }
             let end = p.flow.index(b.byte());
-            let indent = if start == 0 {
-                p.settings.indent.to_f64()
-            } else {
-                0.
-            };
+            let indent = line_indent(p.settings.indent, start == 0);
             let cached = fast_ok
                 .then(|| p.try_intrinsic_segment(start, end, b, indent, caps))
                 .flatten();
@@ -553,27 +558,14 @@ impl Prepared {
     pub fn job(&self) -> LineJob {
         LineJob::default()
     }
-    pub(crate) fn synchronous_job(&self) -> LineJob {
-        LineJob {
-            synchronous: true,
-            ..self.job()
-        }
-    }
     pub fn layout(
         &self,
         shaper: &mut dyn Shaper,
         exclusions: Option<&Exclusions<'_>>,
     ) -> Vec<Line> {
-        let mut job = self.synchronous_job();
-        let mut out = vec![];
-        loop {
-            match job.next(self, shaper, exclusions, &mut Budget::new(u32::MAX)) {
-                Poll::Ready(Some(line)) => out.push(line),
-                Poll::Ready(None) => break,
-                Poll::Pending => continue,
-            }
-        }
-        out
+        let mut job = LineJob::synchronous();
+        core::iter::from_fn(|| finish_steps(|budget| job.next(self, shaper, exclusions, budget)))
+            .collect()
     }
 }
 #[derive(Clone, Copy, Debug)]
@@ -621,9 +613,10 @@ struct Hanging {
 pub(super) struct Measure {
     start: usize,
     hanging: Option<Hanging>,
-    plain: bool,
+    word_overflow: bool,
     settled: usize,
     next_tab: usize,
+    next_edge: usize,
     x: f64,
     pub(super) origin: f64,
 }
@@ -684,96 +677,59 @@ fn wrap_before_newline(
             && newline.is_forced_break()
             && p.styles[p.flow.style(end - 1)].white_space == WhiteSpace::BreakSpaces
             && p.flow.opens_inline_at(newline.byte())
-            && space.ch() == ' '
+            && p.kept_space(end - 2)
             && p.break_space_items()
                 .binary_search_by_key(&(end - 1), |item| item.end)
                 .is_ok()
-            && p.styles[p.flow.style(end - 2)].white_space == WhiteSpace::BreakSpaces
             && p.bidi.level(end - 2) != p.bidi.level(end - 3)
-            && fits(used - (p.prefix[end - 1] - p.prefix[end - 2]), width)
+            && fits(
+                used - p.edge_width_at(end - 1).0.min(0.) - (p.prefix[end - 1] - p.prefix[end - 2]),
+                width,
+            )
     }
 }
 
-/// A trailing space may hang or disappear while its opening decoration
-/// still needs room. A separate bidi run can also wrap at its closing edge.
-fn inline_edge_overflows(
-    can_rewind: bool,
-    p: PreparedRef<'_>,
-    end: usize,
-    used: f64,
-    width: f64,
-) -> bool {
-    let cells = &p.flow.cells;
-    let i = p.trim_end_at(end);
-    if i == 0 || i >= end || !matches!(cells[i].ch(), ' ' | '\t') {
-        return false;
-    }
-    let (open, close) = p.edge_width_at(i);
-    let through = used + (p.prefix[i + 1] - p.prefix[i]);
-    let separate = || cells[i].ch() == ' ' && p.bidi.level(i) != p.bidi.level(i - 1);
-    match whitespace::phase_two(p.styles[p.flow.style(i)].white_space) {
-        whitespace::Trailing::Remove => {
-            can_rewind && used + open > width && used + p.removed_edges(i..end) > width
-                || i + 1 == end
-                    && cells.get(end).is_some_and(|c| c.is_atomic())
-                    && through > width
-                    && through - close <= width
-                    && separate()
-        }
-        whitespace::Trailing::Hang => {
-            if through + p.removed_edges(i + 1..end) <= width {
-                return false;
-            }
-            // An overflowing opening edge can separate two inline boxes
-            // even when the spaces on both sides of the boundary hang.
-            let continues = p
-                .itemization
-                .context(i)
-                .is_some_and(|owner| p.itemization.boxes[owner].cells.end > end);
-            let sibling = i + 1 < end
-                && p.hangs_at(i + 1)
-                && p.itemization
-                    .context(i + 1)
-                    .is_some_and(|owner| p.itemization.boxes[owner].cells.start == i + 1);
-            used + open > width && p.hanging_boundary(end) && (can_rewind || continues || sibling)
-                || can_rewind
-                    && i + 2 < end
-                    && cells[i + 1].is_empty_inline()
-                    && cells[end - 1].ch() == ' '
-                    && through <= width
-                    && separate()
-        }
-        whitespace::Trailing::Keep => false,
-    }
-}
-
-#[derive(Clone, Copy)]
-pub(super) enum CandidateAction {
+#[derive(PartialEq, Eq)]
+enum CandidateAction {
     Skip,
     Stop,
-    Push {
-        emergency: bool,
-        stop: bool,
-        wrap_newline: bool,
-    },
+    Push,
+    End,
+    WrapNewline,
 }
 
-/// Single shared candidate-decision rule used by both `LineJob::candidate` and
-/// `PreparedCore`'s glyphless line walker (`P11`, `LLP 1186.004` D2).
 #[inline]
-pub(super) fn classify_candidate(
+fn classify_candidate(
+    scan: &mut Scan,
     p: PreparedRef<'_>,
-    line: Range<usize>,
     b: BreakPoint,
-    measure: &Measure,
-    width: f64,
-    [regular, emergency]: [bool; 2],
-    (used, fits_line): (f64, bool),
-) -> CandidateAction {
-    let Range { start, end } = line;
+    end: usize,
+    used: f64,
+    fits_line: bool,
+    budget: &mut Budget,
+) -> Poll<CandidateAction> {
+    let (start, width) = (scan.leading, scan.width);
+    let measure = &scan.measure;
+    let [regular, emergency] = scan.seen;
     let has_any = regular || emergency;
     if !has_any && b.kind == BreakKind::Soft && p.joins_continuation(start, end) {
-        return CandidateAction::Skip;
+        return Poll::Ready(CandidateAction::Skip);
+    }
+    // An opening margin can pull the preceding kept space back onto
+    // the line if the next space also fits.
+    if !fits_line
+        && b.kind == BreakKind::Soft
+        && p.filter == BreakFilter::Layout
+        && p.kept_space(end - 1)
+        && p.kept_space(end)
+        && !p.emergency_at(end - 1)
+        && p.edge_width_at(end).0 < 0.
+        && fits(used + (p.prefix[end + 1] - p.prefix[end]), width)
+    {
+        return Poll::Ready(CandidateAction::Skip);
+    }
+    if b.kind == BreakKind::Emergency && !fits_line && p.trims_between_edges(end, used, width) {
+        return Poll::Ready(CandidateAction::Skip);
     }
     // A leading space must fit with its own closing edge. The next
     // empty box can overflow or pull that edge back with a negative margin.
@@ -784,17 +740,13 @@ pub(super) fn classify_candidate(
             let (open, close) = p.edge_width_at(next);
             through += (open + close).min(0.);
         }
-        return if fits(through, width) {
+        return Poll::Ready(if fits(through, width) {
             CandidateAction::Skip
         } else if has_any {
             CandidateAction::Stop
         } else {
-            CandidateAction::Push {
-                emergency: true,
-                stop: true,
-                wrap_newline: false,
-            }
-        };
+            CandidateAction::End
+        });
     }
     // Prefer an earlier soft break to separating the newline. An
     // emergency opportunity does not move a fitting run of spaces.
@@ -807,7 +759,7 @@ pub(super) fn classify_candidate(
             && (separate && hang.opening_overflows
                 || (hang.resumed || separate && can_wrap) && fits(hang.through, width));
         if overflow && regular {
-            return CandidateAction::Stop;
+            return Poll::Ready(CandidateAction::Stop);
         }
         overflow
     } else {
@@ -815,34 +767,78 @@ pub(super) fn classify_candidate(
             && b.kind == BreakKind::Forced
             && wrap_before_newline(p, start, end, used, width, has_any)
     };
-    if !fits_line && has_any && !wrap_newline {
-        return CandidateAction::Stop;
+    let mut stop = !fits_line || matches!(b.kind, BreakKind::Forced | BreakKind::End);
+    if b.kind == BreakKind::Soft
+        && p.filter == BreakFilter::Layout
+        && !fits(used, width)
+        && p.flow.has_atomics()
+    {
+        let cut = p.trim_end_at(end);
+        let cells = &p.flow.cells;
+        // The break follows the bidi controls, but the adjoining box
+        // precedes them. Keep the opening edge at the actual break.
+        let mut last = scan.measuring.unwrap().min(cut);
+        while last > start && cells[last - 1].is_bidi_control() {
+            if !budget.charge(1) {
+                scan.measuring = Some(last);
+                return Poll::Pending;
+            }
+            last -= 1;
+        }
+        if last > start && cells[last - 1].is_atomic() && !cells[last - 1].is_place() {
+            // An opening edge can pull the atomic back before the next word.
+            // Another atomic can do so only if no earlier break fits.
+            let advance = if has_any || p.flow.opens_inline_at(p.flow.byte(cut)) {
+                p.edge_width_at(cut).0
+            } else {
+                p.flow.atomic(cut).map_or(0., |a| a.width.to_f64())
+            };
+            stop = !fits(used + advance, width);
+            // Both the preceding separator and an enclosing inline's
+            // opening edge must fit before the atomic arrives.
+            let before = used - (p.prefix[cut] - p.prefix[last - 1]);
+            let open = p.edge_width_at(last - 1).0;
+            if !stop && has_any && fits(before + open.max(0.), width) {
+                return Poll::Ready(CandidateAction::Skip);
+            }
+        }
     }
-    // The first character can overflow. Its hanging spaces still fit.
+    if !fits_line && has_any && !wrap_newline {
+        return Poll::Ready(CandidateAction::Stop);
+    }
+    // An overflowing first character keeps its trailing spaces. An
+    // emergency break before them could leave a line of edges alone.
     if !fits_line
-        && (b.kind == BreakKind::Emergency && p.hangs_at(end)
+        && (b.kind == BreakKind::Emergency
+            && (p.hangs_at(end) || p.collapsible_space(end) && p.flow.same_text_item(end - 1, end))
             || p.filter == BreakFilter::Layout && p.keeps_separator_group(end, p.settings))
     {
-        return CandidateAction::Skip;
+        return Poll::Ready(CandidateAction::Skip);
     }
-    let emergency = b.kind == BreakKind::Emergency;
-    let stop = !fits_line || matches!(b.kind, BreakKind::Forced | BreakKind::End);
-    CandidateAction::Push {
-        emergency,
-        stop,
-        wrap_newline,
-    }
+    Poll::Ready(if wrap_newline {
+        CandidateAction::WrapNewline
+    } else if stop {
+        CandidateAction::End
+    } else {
+        CandidateAction::Push
+    })
 }
 
 impl Measure {
     pub(super) fn new(p: PreparedRef<'_>, start: usize, origin: f64) -> Self {
         let first = p.trim_start_at(start);
         let edges = p.edge_prefix();
+        let inline_edges = &p.itemization.edges;
         Self {
             start: first,
             hanging: None,
-            plain: p.plain_measure(),
+            word_overflow: false,
             settled: first,
+            next_edge: if p.filter == BreakFilter::Layout && p.has_negative_edges {
+                inline_edges.partition_point(|e| e.byte <= p.flow.byte(first))
+            } else {
+                inline_edges.len()
+            },
             next_tab: p.tabs().partition_point(|t| t.0 < first),
             x: origin + edges.get(first).map_or(0., |end| end - edges[start]),
             origin,
@@ -887,6 +883,24 @@ impl Measure {
         Some(hang.before)
     }
 
+    fn advance_tabs(&mut self, p: PreparedRef<'_>, end: usize, budget: &mut Budget) -> Option<()> {
+        let tabs = p.tabs();
+        while let Some(&(i, stop)) = tabs.get(self.next_tab) {
+            if i >= end {
+                break;
+            }
+            if !budget.charge(1) {
+                return None;
+            }
+            let ew = p.edge_width_at(i);
+            self.x += p.prefix[i] - p.prefix[self.settled] + ew.0;
+            self.x += stop.advance(self.x) + ew.1;
+            self.settled = i + 1;
+            self.next_tab += 1;
+        }
+        Some(())
+    }
+
     #[inline]
     pub(super) fn through(
         &mut self,
@@ -904,7 +918,7 @@ impl Measure {
         {
             fit_end = p.measured_end(fit_end, end);
         }
-        if self.plain {
+        if p.plain_measure {
             return Some((self.origin + (p.prefix[fit_end] - p.prefix[self.start])) - self.origin);
         }
         // A following collapsible space starts a new run. Until the
@@ -921,20 +935,7 @@ impl Measure {
         if !soft && !p.preserved_newline(end) || end + 1 == cells.len() && cells[end].is_place() {
             fit_end = p.before_ending_places(self.start, fit_end);
         }
-        let tabs = p.tabs();
-        while let Some(&(i, stop)) = tabs.get(self.next_tab) {
-            if i >= fit_end {
-                break;
-            }
-            if !budget.charge(1) {
-                return None;
-            }
-            let ew = p.edge_width_at(i);
-            self.x += p.prefix[i] - p.prefix[self.settled] + ew.0;
-            self.x += stop.advance(self.x) + ew.1;
-            self.settled = i + 1;
-            self.next_tab += 1;
-        }
+        self.advance_tabs(p, fit_end, budget)?;
         // A float-band probe needs only the width before the hanging spaces.
         if let Some(width) = line_width {
             if end > 0 && cells[end - 1].is_forced_break() && p.hanging_end(fit_end, end - 1) {
@@ -978,8 +979,8 @@ pub struct LineJob {
     pub continuation: bool,
     break_cursor: usize,
     filtering_band: bool,
-    regular_buf: Vec<usize>,
-    emergency_buf: Vec<usize>,
+    /// Regular choices first, then emergency choices, as in `Scan::seen`.
+    choices: [Vec<BreakPoint>; 2],
     paint_scratch: paint::PaintScratch,
     scan: Option<Scan>,
     synchronous: bool,
@@ -992,12 +993,7 @@ pub struct LineJob {
 }
 
 #[cfg(test)]
-#[derive(Default)]
-struct AtomicBreakWork {
-    candidates: usize,
-    checks: usize,
-    repeat_check: bool,
-}
+use tests::AtomicBreakWork;
 
 struct Scan {
     measure: Measure,
@@ -1006,81 +1002,187 @@ struct Scan {
     next: usize,
     /// Where the line's first content begins: no line ends before it.
     leading: usize,
-    measuring: bool,
+    /// While measuring a candidate, the end still to check for bidi controls.
+    measuring: Option<usize>,
     seen: [bool; 2],
 }
 impl Scan {
+    fn fit_edges(
+        &mut self,
+        p: PreparedRef<'_>,
+        mut b: BreakPoint,
+        mut end: usize,
+        soft: bool,
+        budget: &mut Budget,
+    ) -> Poll<Option<(BreakPoint, usize)>> {
+        let (m, width, rewind) = (&mut self.measure, self.width, self.seen[0]);
+        // Text must fit before a negative edge pulls the pen back.
+        // A space trimmed at this break counts again at the next one.
+        while let Some(edge) = p.itemization.edges.get(m.next_edge) {
+            if edge.byte > b.byte() || soft && edge.byte == b.byte() && p.trim_end_at(end) < end {
+                break;
+            }
+            // A later tab or hanging run would replace the pen position
+            // that determines whether the word fits at this edge.
+            let at = p.flow.index(edge.byte);
+            let visible = at.min(p.trim_end_at(end));
+            if m.advance_tabs(p, visible, budget).is_none() || !budget.charge(1) {
+                return Poll::Pending;
+            }
+            m.next_edge += 1;
+            if edge.width < 0. {
+                let mut trimmed = p.trim_end_at(at);
+                // Hanging spaces can cross into this inline. Count the
+                // preceding spaces before testing its own opening edge.
+                if !edge.start && p.hangs_at(at - 1) {
+                    if let Some(owner) = p.box_cells(at - 1) {
+                        trimmed = trimmed.max(owner.start);
+                    }
+                }
+                let pen = |j: usize| m.x - m.origin + (p.prefix[j] - p.prefix[m.settled]);
+                let (open, close) = p.edge_width_at(trimmed);
+                let opening = pen(trimmed) + open;
+                if !edge.start
+                    && rewind
+                    && visible == at
+                    && at == trimmed + 1
+                    && trimmed > m.settled
+                    && p.trims_between_edges(trimmed, pen(trimmed), width)
+                {
+                    m.x = m.origin + opening + close;
+                    m.settled = at;
+                    continue;
+                }
+                // A space whose opening already overflows is tried
+                // with both edges. Otherwise it must fit before closing.
+                let i = if edge.start || !fits(opening, width) {
+                    trimmed
+                } else {
+                    visible
+                };
+                let cells = &p.flow.cells;
+                if i > m.settled && cells[i - 1].is_text() && cells[at - 1].is_text() {
+                    // A closing edge can cancel the next opening
+                    // edge at this boundary after the word fits.
+                    let last = i - 1;
+                    let items = p.break_space_items();
+                    let separate = last > m.settled
+                        && p.kept_space(last)
+                        && items.binary_search_by_key(&last, |r| r.start).is_ok()
+                        && !p.emergency_at(last);
+                    let before = if separate {
+                        pen(last) + p.edge_width_at(last).0
+                    } else {
+                        pen(i) - p.edge_width_at(last).1
+                    };
+                    if !fits(before, width) {
+                        if rewind {
+                            return Poll::Ready(None);
+                        }
+                        m.word_overflow = true;
+                    }
+                }
+            }
+        }
+        // A fitting first word can leave an opening margin on the next
+        // line. Include the opening edges of any trimmed leading spaces.
+        if !rewind
+            && !m.word_overflow
+            && b.kind == BreakKind::Soft
+            && end > self.leading.max(m.start) + 1
+            && end < p.flow.cells.len()
+        {
+            let space = end - 1;
+            let open = p.edge_width_at(space).0;
+            let before = m.x - m.origin + (p.prefix[space] - p.prefix[m.settled]);
+            if open > 0.
+                && p.collapsible_space(space)
+                && p.flow.same_text_item(space, end)
+                && fits(before - p.edge_width_at(space - 1).1, width)
+                && !fits(before + open, width)
+                && !p.has_tab(m.start..space)
+            {
+                end = space;
+                b = BreakPoint::new(p.flow.byte(end), b.kind);
+            }
+        }
+        Poll::Ready(Some((b, end)))
+    }
+
     /// Painting retains the choices for refitting. A glyphless walk needs
-    /// only the first and last choices and their count.
+    /// only the last choice and whether an earlier one exists.
     fn collect(
         &mut self,
         p: PreparedRef<'_>,
         budget: &mut Budget,
         #[cfg(test)] work: &mut AtomicBreakWork,
-        mut record: impl FnMut(bool, usize, BreakPoint, f64),
-    ) -> Poll<bool> {
+        mut record: impl FnMut(usize, usize, BreakPoint, f64),
+    ) -> Poll<()> {
         loop {
-            if !self.measuring && !budget.charge(1) {
+            if self.measuring.is_none() && !budget.charge(1) {
                 return Poll::Pending;
             }
-            let raw_b = p.breaks[self.next];
-            let Some(b) = p.line_break(raw_b, self.measure.start, self.width) else {
+            let i = self.next;
+            let Some(b) = p.line_break(p.breaks[i], self.measure.start, self.width) else {
                 self.next += 1;
                 continue;
             };
             let end = p.flow.index(b.byte());
-            let i = self.next;
-            if !self.measuring {
-                if (end <= self.leading && matches!(b.kind, BreakKind::Emergency | BreakKind::Soft))
-                    || !p.allowed_with(&b, p.settings.joining)
-                {
+            let soft = matches!(b.kind, BreakKind::Soft | BreakKind::Emergency);
+            if self.measuring.is_none() {
+                if end <= self.leading && soft || !p.allowed_with(&b, p.settings.joining) {
                     self.next += 1;
                     continue;
                 }
-                self.measuring = true;
+                self.measuring = Some(end);
             }
-            let soft = matches!(b.kind, BreakKind::Soft | BreakKind::Emergency);
+            let (mut b, end) = if p.filter != BreakFilter::Layout || p.itemization.edges.is_empty()
+            {
+                (b, end)
+            } else if let Some(pair) = core::task::ready!(self.fit_edges(p, b, end, soft, budget)) {
+                pair
+            } else {
+                return Poll::Ready(());
+            };
             let Some(used) = self.measure.through(p, end, soft, Some(self.width), budget) else {
                 return Poll::Pending;
             };
-            self.measuring = false;
-            self.next += 1;
             let mut fits_line = fits(used, self.width);
-            if fits_line && soft && !self.measure.plain {
+            if fits_line && soft && !p.plain_measure {
                 let width = self.width + FIT_ALLOWANCE;
                 let rewind = self.seen[0];
-                let overflows = || inline_edge_overflows(rewind, p, end, used, width);
+                let overflows = || p.inline_edge_overflows(rewind, end, used, width);
                 #[cfg(test)]
-                {
-                    work.candidates += 1;
-                    work.checks += 1;
-                    if work.repeat_check {
-                        work.checks += 1;
-                        core::hint::black_box(overflows());
-                    }
-                }
+                work.edge_check(overflows);
                 fits_line = !overflows();
             }
-            match classify_candidate(
-                p,
-                self.leading..end,
-                b,
-                &self.measure,
-                self.width,
-                self.seen,
-                (used, fits_line),
-            ) {
-                CandidateAction::Stop => return Poll::Ready(false),
+            // A plain soft break has no inline edges or out-of-flow
+            // positions that could override the prefix fit.
+            let action = if b.kind == BreakKind::Soft && p.plain_measure && fits_line {
+                CandidateAction::Push
+            } else {
+                #[cfg(test)]
+                work.classify();
+                core::task::ready!(classify_candidate(self, p, b, end, used, fits_line, budget))
+            };
+            self.measuring = None;
+            self.next += 1;
+            match action {
+                CandidateAction::Stop => return Poll::Ready(()),
                 CandidateAction::Skip => continue,
-                CandidateAction::Push {
-                    emergency,
-                    stop,
-                    wrap_newline,
-                } => {
-                    self.seen[usize::from(emergency)] = true;
-                    record(emergency, i, b, used);
-                    if stop {
-                        return Poll::Ready(wrap_newline);
+                _ => {
+                    if action == CandidateAction::WrapNewline {
+                        b = BreakPoint::new(p.flow.byte(end - 1), BreakKind::Soft);
+                    }
+                    let kind = usize::from(b.kind == BreakKind::Emergency);
+                    // Only emergency breaks before the first regular choice
+                    // can become a fallback when final shaping overflows.
+                    if kind == 0 || !self.seen[0] {
+                        self.seen[kind] = true;
+                        record(kind, i, b, used);
+                    }
+                    if action != CandidateAction::Push {
+                        return Poll::Ready(());
                     }
                 }
             }
@@ -1088,6 +1190,13 @@ impl Scan {
     }
 }
 impl LineJob {
+    pub(crate) fn synchronous() -> Self {
+        Self {
+            synchronous: true,
+            ..Self::default()
+        }
+    }
+
     pub(super) fn reset_for_walk(&mut self, start: usize) {
         self.start = start;
         self.block = LayoutUnit::ZERO;
@@ -1152,11 +1261,7 @@ impl LineJob {
             } else {
                 p.first_break(self.start, self.break_cursor)
             };
-            let indent = if self.continuation {
-                0.
-            } else {
-                p.settings.indent.to_f64()
-            };
+            let indent = line_indent(p.settings.indent, !self.continuation);
             // Tab stops count from the paragraph's inline start. The line's
             // physical origin and its distance from that edge can differ
             // when a float excludes one side of a right-to-left line.
@@ -1226,22 +1331,12 @@ impl LineJob {
                         {
                             b = BreakPoint::new(p.flow.byte(self.start + prefix), BreakKind::Soft);
                         }
-                        let tab_offset = tab_origin(left, right) - origin;
-                        let mut paint =
-                            paint::PaintJob::new(p, self.start, b, self.block, origin, width)
-                                .with_scratch(core::mem::take(&mut self.paint_scratch));
-                        paint.synchronous = self.synchronous;
-                        paint.tab_offset = tab_offset;
+                        self.choices[0].push(b);
                         self.render = Some(Render {
-                            wrap_newline: false,
-                            tab_offset,
+                            tab_offset: tab_origin(left, right) - origin,
                             origin,
                             width,
-                            choices: vec![next],
-                            earlier: vec![],
-                            attempt: Attempt::Last,
-                            paint: Some(paint),
-                            best_line: None,
+                            ..Default::default()
                         });
                         return self.render(p, shaper, budget);
                     }
@@ -1251,58 +1346,43 @@ impl LineJob {
                     continue;
                 }
             }
-            self.regular_buf.clear();
-            self.emergency_buf.clear();
             self.scan = Some(Scan {
                 measure: Measure::new(p, self.start, tab_origin(segment.0, segment.1)),
                 origin: segment.0.to_f64() + indent,
                 width: segment.1.to_f64() - segment.0.to_f64() - indent,
                 next,
                 leading: p.leading(self.start),
-                measuring: false,
+                measuring: None,
                 seen: [false; 2],
             });
         }
         let scan = self.scan.as_mut().unwrap();
-        let wrap_newline = core::task::ready!(scan.collect(
+        core::task::ready!(scan.collect(
             p,
             budget,
             #[cfg(test)]
             &mut self.atomic_break_work,
-            |emergency, i, _, _| {
+            |kind, i, b, _| {
                 // A line's candidates are few. A list that has filled 256 places is a line
                 // as long as its paragraph: it takes a place for every break left, once, so
                 // a candidate found moves none before it.
-                let found = if emergency {
-                    &mut self.emergency_buf
-                } else {
-                    &mut self.regular_buf
-                };
+                let found = &mut self.choices[kind];
                 if found.len() == found.capacity() && found.len() >= 256 {
                     found.reserve_exact(p.breaks.len() - i);
                 }
-                found.push(i);
+                found.push(b);
+                self.break_cursor = i + 1;
             },
         ));
         let scan = self.scan.take().unwrap();
-        let regular = core::mem::take(&mut self.regular_buf);
-        let emergency = core::mem::take(&mut self.emergency_buf);
-        let (choices, mut earlier) = if regular.is_empty() {
-            (emergency, regular)
-        } else {
-            (regular, emergency)
-        };
-        earlier.truncate(earlier.partition_point(|&j| j < choices[0]));
+        if self.choices[0].is_empty() {
+            self.choices.swap(0, 1);
+        }
         self.render = Some(Render {
-            wrap_newline,
             tab_offset: scan.measure.origin - scan.origin,
             origin: scan.origin,
             width: scan.width,
-            choices,
-            earlier,
-            attempt: Attempt::Last,
-            paint: None,
-            best_line: None,
+            ..Default::default()
         });
         self.render(p, shaper, budget)
     }
@@ -1314,32 +1394,20 @@ impl LineJob {
         budget: &mut Budget,
     ) -> Poll<Option<Line>> {
         let render = self.render.as_mut().unwrap();
-        loop {
+        let [choices, earlier] = &mut self.choices;
+        let line = loop {
             let index = match render.attempt {
-                Attempt::Last => render.choices.len() - 1,
-                Attempt::Probe { low, high } => low + (high - low) / 2,
+                Attempt::Last => choices.len() - 1,
+                Attempt::Probe(ref range) => range.start + range.len() / 2,
                 Attempt::Best(index) => {
-                    // Carry the winning `Attempt::Probe` line directly into emission
-                    // without re-painting or double-shaping (LLP 1186.004 S2).
-                    if let Some((cached_idx, line)) = render.best_line.take() {
-                        if cached_idx == index {
-                            let finished = self.render.take().unwrap();
-                            self.break_cursor = finished.choices[index] + 1;
-                            self.regular_buf = finished.choices;
-                            self.emergency_buf = finished.earlier;
-                            return Poll::Ready(Some(line));
-                        }
+                    if let Some(line) = render.best_line.take() {
+                        break line;
                     }
                     index
                 }
             };
             let paint = render.paint.get_or_insert_with(|| {
-                let mut b = p
-                    .line_break(p.breaks[render.choices[index]], self.start, render.width)
-                    .unwrap();
-                if render.wrap_newline && b.kind == BreakKind::Forced {
-                    b = BreakPoint::new(p.flow.byte(p.flow.index(b.byte()) - 1), BreakKind::Soft);
-                }
+                let b = choices[index];
                 let mut paint =
                     paint::PaintJob::new(p, self.start, b, self.block, render.origin, render.width)
                         .with_scratch(core::mem::take(&mut self.paint_scratch));
@@ -1354,86 +1422,65 @@ impl LineJob {
             {
                 self.paint_steps += paint.steps - before;
             }
-            let Poll::Ready((line, used)) = result else {
-                return Poll::Pending;
-            };
+            let (line, used) = core::task::ready!(result);
             self.paint_scratch = paint.take_scratch();
             render.paint = None;
             let fits = fits(used, render.width);
             match render.attempt {
-                Attempt::Last if !fits && render.choices.len() > 1 => {
-                    // `choices.len() - 1` was just proven not to fit; exclude it
-                    // from the binary-search range so it is never shaped twice.
-                    render.attempt = if render.choices.len() == 2 {
-                        Attempt::Best(0)
+                Attempt::Last if !fits && choices.len() > 1 => {
+                    render.attempt = Attempt::refit(0, index);
+                }
+                Attempt::Probe(ref range) => {
+                    render.attempt = if fits {
+                        render.best_line = Some(line);
+                        Attempt::refit(index, range.end)
                     } else {
-                        Attempt::Probe {
-                            low: 0,
-                            high: render.choices.len() - 1,
-                        }
+                        Attempt::refit(range.start, index)
                     };
                 }
-                Attempt::Probe { low, high } => {
-                    if fits {
-                        render.best_line = Some((index, line));
-                    }
-                    let (low, high) = if fits { (index, high) } else { (low, index) };
-                    render.attempt = if low + 1 < high {
-                        Attempt::Probe { low, high }
-                    } else {
-                        Attempt::Best(low)
-                    };
-                }
-                _ if !fits && !render.earlier.is_empty() => {
-                    render.choices = core::mem::take(&mut render.earlier);
+                _ if !fits && !earlier.is_empty() => {
+                    core::mem::swap(choices, earlier);
+                    earlier.clear();
                     render.best_line = None;
-                    render.attempt = render.refit();
+                    render.attempt = Attempt::refit(0, choices.len());
                 }
-                _ => {
-                    let finished = self.render.take().unwrap();
-                    if !finished.wrap_newline {
-                        self.break_cursor = finished.choices[index] + 1;
-                    }
-                    self.regular_buf = finished.choices;
-                    self.emergency_buf = finished.earlier;
-                    return Poll::Ready(Some(line));
-                }
+                _ => break line,
             }
-        }
+        };
+        self.render = None;
+        self.choices.iter_mut().for_each(Vec::clear);
+        Poll::Ready(Some(line))
     }
 }
 
+#[derive(Default)]
 enum Attempt {
+    #[default]
     Last,
-    Probe { low: usize, high: usize },
+    Probe(Range<usize>),
     Best(usize),
 }
 
+impl Attempt {
+    // The high bound excludes an ending that already overflowed during shaping.
+    fn refit(low: usize, high: usize) -> Self {
+        if low + 1 < high {
+            Self::Probe(low..high)
+        } else {
+            Self::Best(low)
+        }
+    }
+}
+
+#[derive(Default)]
 struct Render {
-    wrap_newline: bool,
     tab_offset: f64,
     origin: f64,
     width: f64,
-    choices: Vec<usize>,
-    earlier: Vec<usize>,
     attempt: Attempt,
     paint: Option<paint::PaintJob>,
-    /// Cached winning line from `Attempt::Probe` so `Attempt::Best` emits
-    /// without re-shaping.
-    best_line: Option<(usize, Line)>,
-}
-
-impl Render {
-    fn refit(&self) -> Attempt {
-        if self.choices.len() == 1 {
-            Attempt::Best(0)
-        } else {
-            Attempt::Probe {
-                low: 0,
-                high: self.choices.len(),
-            }
-        }
-    }
+    /// A fitting probe supplies both the search's lower bound and its painted line.
+    best_line: Option<Line>,
 }
 
 #[cfg(test)]

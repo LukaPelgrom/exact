@@ -25,7 +25,7 @@ def window(executable):
 
             get("Mark read")
             wid = subprocess.check_output([
-                "xdotool", "search", "--onlyvisible", "--pid", str(app.pid), "--name", "^Commands$"
+                "xdotool", "search", "--onlyvisible", "--pid", str(app.pid), "--name", "^Menu Commands$"
             ], text=True).splitlines()[-1]
             send("windowsize", "--sync", wid, 720, 820)
             send("windowfocus", "--sync", wid)

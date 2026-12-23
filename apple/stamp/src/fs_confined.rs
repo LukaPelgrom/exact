@@ -1,67 +1,67 @@
 //! Safe, confined filesystem helpers (`#![forbid(unsafe_code)]`, `O_NOFOLLOW` on Unix).
 
 use crate::StampError;
+use exact_toolchain_api::macho::{
+    confined, executable_bit, ios_resource, ios_signing_name, ios_template_source,
+};
+pub use exact_toolchain_api::macho::{ios_template_entry, reserved_ios_entry};
 use std::fmt::Display;
-use std::fs::{self, File, OpenOptions};
-use std::io::{Read, Write};
-use std::path::{Component, Path, PathBuf};
+use std::fs::{self, OpenOptions};
+use std::io::Read;
+use std::path::{Path, PathBuf};
 
 fn io_err(op: &str, path: &Path, err: impl Display) -> StampError {
     StampError::new("stamp.io", format!("{op} `{}`: {err}", path.display()))
 }
 
-/// Validates that `rel` is a clean relative path with no `..`, root, or prefix components.
-pub fn clean_relative(rel: &str) -> Result<PathBuf, StampError> {
-    let mut clean = PathBuf::new();
-    for comp in Path::new(rel).components() {
-        match comp {
-            Component::Normal(part) => clean.push(part),
-            Component::CurDir => {}
-            _ => {
-                return Err(StampError::new(
-                    "stamp.path-escape",
-                    format!("path `{rel}` escapes its root directory"),
-                ));
-            }
-        }
-    }
-    if clean.as_os_str().is_empty() {
-        return Err(StampError::new(
-            "stamp.invalid-path",
-            format!("path `{rel}` names no file"),
-        ));
-    }
-    Ok(clean)
+/// Checks every path prefix under `root` up to `rel` is free of symlinks.
+pub fn join_confined(root: &Path, rel: impl AsRef<Path>) -> Result<PathBuf, StampError> {
+    resolve(root, rel.as_ref(), false)
 }
 
-/// Checks every path prefix under `root` up to `rel` is free of symlinks.
-pub fn join_confined(root: &Path, rel: &Path) -> Result<PathBuf, StampError> {
+// A case-insensitive lookup can find a different name. Compare the actual entries
+// for manifest inputs. Output paths need not exist yet.
+pub(crate) fn manifest_entry(root: &Path, rel: &str) -> Result<PathBuf, StampError> {
+    resolve(root, Path::new(rel), true)
+}
+
+fn resolve(root: &Path, rel: &Path, exact: bool) -> Result<PathBuf, StampError> {
+    let names = confined(rel).ok_or_else(|| {
+        StampError::new(
+            "stamp.path-escape",
+            format!("unsafe relative component in `{}`", rel.display()),
+        )
+    })?;
     let mut cur = root.to_path_buf();
-    for comp in rel.components() {
-        match comp {
-            Component::Normal(part) => {
-                cur.push(part);
-                if fs::symlink_metadata(&cur).is_ok_and(|m| m.file_type().is_symlink()) {
-                    return Err(StampError::new(
-                        "stamp.symlink-refused",
-                        format!("symlink refused at `{}`", cur.display()),
-                    ));
-                }
-            }
-            Component::CurDir => {}
-            _ => {
-                return Err(StampError::new(
-                    "stamp.path-escape",
-                    format!("unsafe relative component in `{}`", rel.display()),
-                ));
-            }
+    for name in &names {
+        if exact
+            && !fs::read_dir(&cur)
+                .map_err(|e| io_err("read_dir", &cur, e))?
+                .any(|entry| entry.is_ok_and(|e| e.file_name() == name))
+        {
+            return Err(StampError::new(
+                "stamp.invalid-path",
+                format!("Match the spelling of `{}` to the host pack", rel.display()),
+            ));
         }
+        cur.push(name);
+        if cur.is_symlink() {
+            return Err(StampError::new(
+                "stamp.symlink-refused",
+                format!("symlink refused at `{}`", cur.display()),
+            ));
+        }
+    }
+    if cur == root {
+        return Err(StampError::new(
+            "stamp.invalid-path",
+            format!("path `{}` names no file", rel.display()),
+        ));
     }
     Ok(cur)
 }
 
-/// Reads a regular file without following symlinks (`O_NOFOLLOW` on Unix).
-pub fn read_no_follow(path: &Path) -> Result<Vec<u8>, StampError> {
+fn metadata(path: &Path) -> Result<fs::Metadata, StampError> {
     let meta = fs::symlink_metadata(path).map_err(|e| io_err("stat", path, e))?;
     if meta.file_type().is_symlink() {
         return Err(StampError::new(
@@ -69,6 +69,12 @@ pub fn read_no_follow(path: &Path) -> Result<Vec<u8>, StampError> {
             format!("symlink refused at `{}`", path.display()),
         ));
     }
+    Ok(meta)
+}
+
+/// Reads a regular file without following symlinks (`O_NOFOLLOW` on Unix).
+pub fn read_no_follow(path: &Path) -> Result<Vec<u8>, StampError> {
+    let meta = metadata(path)?;
     if !meta.is_file() {
         return Err(StampError::new(
             "stamp.not-file",
@@ -94,15 +100,13 @@ pub fn write_file_mode(path: &Path, bytes: &[u8], executable: bool) -> Result<()
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|e| io_err("mkdir", parent, e))?;
     }
-    if fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink()) {
+    if path.is_symlink() {
         return Err(StampError::new(
             "stamp.symlink-refused",
             format!("refusing to write through symlink `{}`", path.display()),
         ));
     }
-    let mut file = File::create(path).map_err(|e| io_err("create", path, e))?;
-    file.write_all(bytes)
-        .map_err(|e| io_err("write", path, e))?;
+    fs::write(path, bytes).map_err(|e| io_err("write", path, e))?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -113,53 +117,67 @@ pub fn write_file_mode(path: &Path, bytes: &[u8], executable: bool) -> Result<()
     Ok(())
 }
 
-/// Deterministically copies `from` directory into `to` in sorted name order.
-pub fn copy_dir_confined(
+/// Refuses a template entry the catalogue refuses. Leaves the template's executable
+/// to the caller, which holds the verified bytes.
+pub(crate) fn copy_dir_confined(
     from: &Path,
-    to: &Path,
-    forbid_code_signature: bool,
+    to: Option<&Path>,
+    template: Option<&crate::host_manifest::VerifiedHost>,
 ) -> Result<(), StampError> {
-    let meta = fs::symlink_metadata(from).map_err(|e| io_err("stat", from, e))?;
-    if meta.file_type().is_symlink() || !meta.is_dir() {
+    if !metadata(from)?.is_dir() {
         return Err(StampError::new(
             "stamp.symlink-refused",
             format!("expected real directory at `{}`", from.display()),
         ));
     }
-    fs::create_dir_all(to).map_err(|e| io_err("mkdir", to, e))?;
-    let mut entries = sorted_entries(from)?;
-    for entry in entries.drain(..) {
-        let name = entry.file_name();
+    // Host archives contain files only. Create their parents when writing a file.
+    if let Some(dir) = to.filter(|_| template.is_none()) {
+        fs::create_dir_all(dir).map_err(|e| io_err("mkdir", dir, e))?;
+    }
+    for entry in sorted_entries(from)? {
         let src = entry.path();
-        if forbid_code_signature && name == "_CodeSignature" {
-            return Err(StampError::new(
+        let refuse = || {
+            StampError::new(
                 "stamp.signed-template-refused",
-                format!(
-                    "prebuilt host template contains forbidden `_CodeSignature` at `{}`",
-                    src.display()
-                ),
-            ));
-        }
-        let ft = entry.file_type().map_err(|e| io_err("type", &src, e))?;
-        if ft.is_symlink() {
-            return Err(StampError::new(
-                "stamp.symlink-refused",
-                format!("symlink refused at `{}`", src.display()),
-            ));
-        }
-        let dst = to.join(&name);
-        if ft.is_dir() {
-            copy_dir_confined(&src, &dst, forbid_code_signature)?;
-        } else if ft.is_file() {
+                format!("Remove `{}` from the host template. Supply only the unsigned host executable and its resources.", src.display()),
+            )
+        };
+        let meta = metadata(&src)?;
+        let output = if let Some(host) = template {
+            let inside = src.strip_prefix(&host.bundle_dir).unwrap_or(&src);
+            let output = ios_template_source(&src, inside, meta.is_dir(), host.device())
+                .ok_or_else(refuse)?;
+            if src == host.executable_path {
+                continue;
+            }
+            output
+        } else {
+            &src
+        };
+        let dst = to.map(|dir| {
+            let name = output.file_name().unwrap_or_default();
+            // A sibling resource may create the executable's parent first.
+            if !name.is_ascii() && template.is_some_and(|h| h.executable_path.starts_with(&src)) {
+                dir.join(ios_signing_name(name.to_str().unwrap()))
+            } else {
+                dir.join(name)
+            }
+        });
+        if meta.is_dir() {
+            copy_dir_confined(&src, dst.as_deref(), template)?;
+        } else if meta.is_file() {
             let bytes = read_no_follow(&src)?;
-            #[cfg(unix)]
-            let exec = {
-                use std::os::unix::fs::PermissionsExt;
-                fs::symlink_metadata(&src).is_ok_and(|m| m.permissions().mode() & 0o111 != 0)
-            };
-            #[cfg(not(unix))]
-            let exec = false;
-            write_file_mode(&dst, &bytes, exec)?;
+            let exec = executable_bit(&meta);
+            if template.is_some() && !ios_resource(&bytes, exec) {
+                return Err(refuse());
+            }
+            // Check the template plist like any resource. Assembly writes the app's own copy.
+            if template.is_some() && output == Path::new("Info.plist") {
+                continue;
+            }
+            if let Some(dst) = dst {
+                write_file_mode(&dst, &bytes, exec)?;
+            }
         }
     }
     Ok(())

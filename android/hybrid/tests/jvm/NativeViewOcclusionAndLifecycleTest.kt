@@ -117,7 +117,7 @@ internal object NativeViewOcclusionAndLifecycleTest {
 
     private fun testTraversalAnchorsExposedFilteringAndChaining() {
         val s = SceneState()
-        addNode(s, 1, w = 300f, h = 400f, children = intArrayOf(2, 3, 4, 5, 6, 7))
+        val root = addNode(s, 1, w = 300f, h = 400f, children = intArrayOf(2, 3, 4, 5, 6, 7))
         addNode(s, 2, parentId = 1, kind = KIND_TEXT, y = 0f, w = 100f, h = 20f).apply { text = "VisibleBefore" }
         addNode(s, 3, parentId = 1, kind = KIND_TEXT, y = 20f, w = 100f, h = 20f).apply { text = "ClippedOffscreen" }
         addNode(s, 4, parentId = 1, kind = KIND_NATIVE_VIEW, y = 40f, w = 100f, h = 60f)
@@ -125,11 +125,12 @@ internal object NativeViewOcclusionAndLifecycleTest {
         addNode(s, 6, parentId = 1, kind = KIND_NATIVE_VIEW, y = 180f, w = 100f, h = 60f)
         addNode(s, 7, parentId = 1, kind = KIND_TEXT, y = 250f, w = 100f, h = 20f).apply { text = "VisibleAfter" }
         s.roots = intArrayOf(1)
-        val anchors = computeNativeViewTraversalNeighbors(
+        fun neighbors() = computeNativeViewTraversalNeighbors(
             scene = s,
             visibleNativeIds = setOf(4, 5, 6),
             exposedCanvasIds = setOf(2, 7),
         )
+        val anchors = neighbors()
         requireEquals(
             NativeViewProjection.TraversalAnchor(afterVirtualId = 2, beforeVirtualId = 0, afterNativeId = 0),
             anchors[4],
@@ -145,6 +146,9 @@ internal object NativeViewOcclusionAndLifecycleTest {
             anchors[6],
             "last visible native view in run chains after 4 and before 7",
         )
+        root.sourceChildren = root.children
+        root.children = intArrayOf(2, 3, 5, 6, 7, 4)
+        requireEquals(anchors, neighbors(), "raising native view 4 preserves its TalkBack neighbors")
     }
 
     private fun testScrollableAncestorTouchActionRestrictions() {

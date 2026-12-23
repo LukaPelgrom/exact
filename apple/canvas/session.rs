@@ -564,90 +564,73 @@ mod shown_native {
         drop(Box::from_raw(raw));
     }
 
-    /// # Safety
-    /// Session is exclusive. Target and identity are live and queued is writable.
-    #[no_mangle]
-    pub unsafe extern "C" fn exact_canvas_post_press(
-        raw: *mut c_void,
-        target: *const Target,
-        identity: *const ShownIdentity,
-        queued: *mut bool,
-    ) -> bool {
-        post_input(
-            raw,
-            *target,
-            *identity,
-            Ok(Event::Press {
-                node: (*target).node,
-            }),
-            &mut *queued,
-        )
-    }
-
-    /// # Safety
-    /// As for exact_canvas_post_press, and value contains len readable bytes.
-    #[no_mangle]
-    pub unsafe extern "C" fn exact_canvas_post_text(
-        raw: *mut c_void,
-        target: *const Target,
-        identity: *const ShownIdentity,
-        value: *const u8,
-        len: usize,
-        queued: *mut bool,
-    ) -> bool {
-        let target = *target;
-        let event = crate::captured_session::read(value, len).map(|text| Event::Text {
-            node: target.node,
-            text: text.into(),
-        });
-        post_input(raw, target, *identity, event, &mut *queued)
-    }
-
-    /// # Safety
-    /// Session is exclusive. Target and identity are live and queued is writable.
-    #[no_mangle]
-    pub unsafe extern "C" fn exact_canvas_post_submit(
-        raw: *mut c_void,
-        target: *const Target,
-        identity: *const ShownIdentity,
-        queued: *mut bool,
-    ) -> bool {
-        let target = *target;
-        post_input(
-            raw,
-            target,
-            *identity,
-            Ok(Event::Submit { target }),
-            &mut *queued,
-        )
-    }
-
-    /// # Safety
-    /// Session is exclusive. Target and identity are live, value is readable for len, and queued is writable.
-    #[no_mangle]
-    pub unsafe extern "C" fn exact_canvas_post_native(
-        raw: *mut c_void,
-        target: *const Target,
-        identity: *const ShownIdentity,
-        kind: u32,
-        request: u64,
-        value: *const u8,
-        len: usize,
-        queued: *mut bool,
-    ) -> bool {
-        let target = *target;
-        let session = &mut *raw.cast::<Session>();
-        let input = session.engine().and_then(|loaded| {
-            crate::captured_session::native_input(
-                target,
-                kind,
-                request,
-                value,
-                len,
-                loaded.engine.key_payload_bound(),
+    crate::shown_posts! {
+        |raw, target, identity, queued|
+        /// # Safety
+        /// Session is exclusive. Target and identity are live and queued is writable.
+        #[no_mangle]
+        pub unsafe fn exact_canvas_post_press() {
+            post_input(
+                raw,
+                *target,
+                *identity,
+                Ok(Event::Press { node: (*target).node }),
+                &mut *queued,
             )
-        });
-        post_input(raw, target, *identity, input, &mut *queued)
+        }
+
+        /// # Safety
+        /// As for exact_canvas_post_press, and value contains len readable bytes.
+        #[no_mangle]
+        pub unsafe fn exact_canvas_post_text(value: *const u8, len: usize) {
+            let target = *target;
+            let event = crate::captured_session::read(value, len).map(|text| Event::Text {
+                node: target.node,
+                text: text.into(),
+            });
+            post_input(raw, target, *identity, event, &mut *queued)
+        }
+
+        /// # Safety
+        /// Session is exclusive. Target and identity are live and queued is writable.
+        #[no_mangle]
+        pub unsafe fn exact_canvas_post_submit() {
+            let target = *target;
+            post_input(raw, target, *identity, Ok(Event::Submit { target }), &mut *queued)
+        }
+
+        /// # Safety
+        /// As for exact_canvas_post_press, and value contains len readable bytes.
+        #[no_mangle]
+        pub unsafe fn exact_canvas_post_text_with_capture(
+            value: *const u8,
+            len: usize,
+            secure_at_capture: bool,
+        ) {
+            let target = *target;
+            let input = crate::captured_session::read(value, len)
+                .map(|text| ShownInput::text(target.node, text.into(), secure_at_capture));
+            post_input(raw, target, *identity, input, &mut *queued)
+        }
+
+        /// # Safety
+        /// Session is exclusive. Target and identity are live, value is readable for len, and queued is writable.
+        #[no_mangle]
+        pub unsafe fn exact_canvas_post_native(kind: u32, request: u64, value: *const u8, len: usize) {
+            let target = *target;
+            let session = &mut *raw.cast::<Session>();
+            let input = session.engine().and_then(|loaded| {
+                crate::captured_session::native_input(
+                    target,
+                    kind,
+                    request,
+                    value,
+                    len,
+                    loaded.engine.key_payload_bound(),
+                )
+            });
+            post_input(raw, target, *identity, input, &mut *queued)
+        }
     }
 
     unsafe fn post_input(
@@ -703,24 +686,6 @@ mod shown_native {
             }
             Err(error) => session.record(Err(error)),
         }
-    }
-
-    /// # Safety
-    /// As for exact_canvas_post_press, and value contains len readable bytes.
-    #[no_mangle]
-    pub unsafe extern "C" fn exact_canvas_post_text_with_capture(
-        raw: *mut c_void,
-        target: *const Target,
-        identity: *const ShownIdentity,
-        value: *const u8,
-        len: usize,
-        secure_at_capture: bool,
-        queued: *mut bool,
-    ) -> bool {
-        let target = *target;
-        let input = crate::captured_session::read(value, len)
-            .map(|text| ShownInput::text(target.node, text.into(), secure_at_capture));
-        post_input(raw, target, *identity, input, &mut *queued)
     }
 }
 

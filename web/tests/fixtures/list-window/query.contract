@@ -1,0 +1,80 @@
+routes nav:
+  home "/" ?next: string = "":
+    detail "/detail"
+    private "/private":
+      when allowed else redirect home
+    results "/results/:id" ?show: string = "" & rev: string = "" identity
+
+component Results:
+  state allowed = false
+  state loading = false
+  state offset = 40
+  derive filter = searchParam(top(nav), "show")
+  derive skipped = filter == "skip" ? 4 : 0
+  derive count = loading || filter == "few" ? 12 : filter == "more" ? 96 : 48 - skipped
+  action visit(url: string):
+    nav = push(nav, url)
+  action update(url: string):
+    loading = false
+    nav = replace(nav, url)
+  action rebuild:
+    nav = open(nav, "/results/a?show=more")
+  action wait:
+    loading = true
+  action bound:
+    offset = 120
+    nav = replace(nav, "/results/a?show=bound")
+  action reveal:
+    nav = replace(nav, "/results/a?show=reveal")
+    scrollIntoView("target", block="start")
+  action choose:
+    nav = replace(nav, "/results/a?show=focus")
+    focus("target")
+  action refuse(by: number):
+    nav = replace(nav, "/results/a?show=few")
+    offset = offset / by
+  view:
+    main navigationKey=`${top(nav).id}` navigate=update:
+      text top(nav).url testId="route"
+      row:
+        button press=visit("/results/a") testId="start":
+          text "Results"
+        button press=update("/results/a?show=more") testId="more":
+          text "Load more"
+        button press=update("/results/a?show=few") testId="few":
+          text "Filter"
+        button press=update("/results/a?show=skip") testId="skip":
+          text "Skip four"
+        link "Filter link" href="/results/a?show=link" testId="link"
+      row:
+        button press=update("/results/b?show=more") testId="other":
+          text "Other results"
+        button press=visit("/results/a?show=more") testId="push":
+          text "New visit"
+        button press=update("/results/a?rev=new") testId="rev":
+          text "Revision"
+        button press=rebuild testId="open":
+          text "Open"
+        button press=wait testId="wait":
+          text "Wait for rows"
+      row:
+        button press=bound testId="bound":
+          text "Set offset"
+        button press=reveal testId="reveal":
+          text "Reveal"
+        button press=choose testId="focus":
+          text "Focus"
+        button press=refuse(0) testId="refuse":
+          text "Refuse"
+        button press=update("/private") testId="guard":
+          text "Private"
+      scroll height=160 overflow="auto" scrollTop=offset testId="pane":
+        column width=1800 min-width=1800 height=(count * 40) min-height=(count * 40):
+          view height=320 min-height=320
+          button id="target" press=wait width=80 height=40:
+            text "Target"
+      list virtualized=true estimated-item-height=40 listStyle="none" display="block" height=240 overflow-y="auto" testId="list":
+        for i in range(count) key=i + skipped:
+          row height=40 testId=`row-${i + skipped}`:
+            text `Result ${i + skipped}`
+      text "End" height=(count * 60) min-height=(count * 60)

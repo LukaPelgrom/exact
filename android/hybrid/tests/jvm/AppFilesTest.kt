@@ -10,13 +10,14 @@ import java.nio.file.Files
  * which the runner compiled into a package of that name and which must each fail a case.
  */
 object AppFilesTest {
-    /** The `AppFiles.kt` compiled into [pkg], reading the storage at [files] and [caches]. */
+    /** The file and image readers compiled into [pkg], reading the storage at [files] and [caches]. */
     private class Copy(private val pkg: String, files: File, caches: File) {
         private val appFiles: Any = Class.forName("$pkg.AppFiles").getField("Companion").get(null).let {
             it.javaClass.getMethod("forApp", File::class.java, File::class.java).invoke(it, files, caches)
         }
 
-        fun read(url: String, limit: Int) = call(appFiles, "read", url, limit) as ByteArray?
+        fun path(url: String) = call(appFiles, "path", url)
+        fun read(url: String, limit: Int) = call(images(), "read", url, limit) as ByteArray?
 
         /** A fresh image holder keyed by URL, whose decode is the file's first byte. */
         fun images(): Any {
@@ -76,6 +77,11 @@ object AppFilesTest {
             for (url in refused) {
                 if (copy.read(url, 8) != null) out.add("not refused: $url")
             }
+            // A video plays from the path, so only an image has a size limit.
+            for (url in refused - listOf("app:/data/empty.png", "app:/data/big.png")) {
+                if (copy.path(url) != null) out.add("path not refused: $url")
+            }
+            if (copy.path("app:/data/big.png") == null) out.add("no path: app:/data/big.png")
 
             val images = copy.images()
             val load = { url: String -> call(images, "load", url, 8, { true }, { bytes: ByteArray -> bytes[0] }) as Boolean }

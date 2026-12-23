@@ -104,6 +104,25 @@ pub(super) fn lift(
         );
         return None;
     }
+    // Check every list before lifting any request. An earlier request
+    // can read state that a refused use will never lift.
+    let mut has_list = false;
+    for r in c.resources.iter().filter(|r| r.each.is_some()) {
+        has_list = true;
+        ctx.refuse(
+            "syntax-child-request-place",
+            format!(
+                "Declare the list resource `{}` and its input list in the root component `{}`. Pass the results to `{}` as a prop.",
+                r.name,
+                ctx.file.components[0].declared_name(),
+                c.declared_name()
+            ),
+            r.span,
+        );
+    }
+    if has_list {
+        return None;
+    }
     // A state an arm instance owns, and a name a `match` arm binds, has no
     // value at the root, where a resource's arguments and gate are read.
     let mut framed: BTreeSet<String> = ctx
@@ -118,17 +137,6 @@ pub(super) fn lift(
     }
     let mut renamed = Subst::new(subst, ctx.records).with_value_only(value_names);
     for r in c.resources.iter().filter(|r| owned.contains_key(&r.name)) {
-        if r.each.is_some() {
-            ctx.refuse(
-                "syntax-child-request-place",
-                format!(
-                    "`{name}`'s resource `{}` is a list resource (`for … in`); a component owns one request per instance: render `{name}` in a `for` over the list instead, or declare the list resource in the root",
-                    r.name
-                ),
-                r.span,
-            );
-            continue;
-        }
         let (args, pages) = super::subst::subst_request(r, &mut renamed);
         let own = r.gate.as_ref().map(|g| subst_expr(g, &mut renamed));
         let gate = gated(&shown, own, span);

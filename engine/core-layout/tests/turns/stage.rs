@@ -72,6 +72,7 @@ impl Stage {
         stage.caption = stage.mount(Some(stage.button), LayoutKind::Text, &plain, "press");
         stage.flush(1);
         while !stage.driver.commit_step(&mut Budget::new(1)) {}
+        stage.driver.settle();
         stage
     }
 

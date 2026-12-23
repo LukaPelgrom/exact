@@ -95,7 +95,7 @@ impl Effect for AmbientOcclusion {
     const GLOBALS: bool = true;
     const NAME: &'static str = "ambient-occlusion";
     const STEPS: Option<&'static EffectSteps> = Some(&EffectSteps {
-        vertex: "ao_vertex",
+        vertex: "post_vertex",
         single: "ao_single",
         steps: &AO_STEPS,
     });

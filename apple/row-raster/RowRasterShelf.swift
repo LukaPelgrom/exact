@@ -9,53 +9,12 @@ final class RasterCancelToken: @unchecked Sendable {
   var isCancelled: Bool { cancelled.withLock { $0 } }
 }
 
-/// Admitted static node kinds for off-main list-row rasterization (LLP 1238.000 D1).
-public enum RowRasterNodeKind: UInt8, Sendable {
-  case box = 0
-  case text = 1
-  case disqualified = 255
-}
-
-/// Fail-closed eligibility input captured from one committed scene node.
-public struct RowRasterEligibilityInput: Sendable {
-  public let kind: RowRasterNodeKind
-  public let hasDisqualifyingFlag, hasDisqualifyingSideTable, hasUnsupportedPaintOrTypography: Bool
-
-  public init(
-    kind: RowRasterNodeKind, hasDisqualifyingFlag: Bool = false,
-    hasDisqualifyingSideTable: Bool = false, hasUnsupportedPaintOrTypography: Bool = false
-  ) {
-    (
-      self.kind, self.hasDisqualifyingFlag, self.hasDisqualifyingSideTable,
-      self.hasUnsupportedPaintOrTypography
-    ) = (kind, hasDisqualifyingFlag, hasDisqualifyingSideTable, hasUnsupportedPaintOrTypography)
-  }
-}
-
-/// Closed allow-list classifier: admits only non-interactive `.box` and `.text` subtrees.
-public enum RowRasterEligibility {
-  public static func isEligible(_ nodes: [RowRasterEligibilityInput]) -> Bool {
-    !nodes.isEmpty
-      && nodes.allSatisfy {
-        ($0.kind == .box || $0.kind == .text) && !$0.hasDisqualifyingFlag
-          && !$0.hasDisqualifyingSideTable && !$0.hasUnsupportedPaintOrTypography
-      }
-  }
-}
-
 /// Content + paint-environment key decoupled from unrelated global scene revisions (P1).
 public struct RowRasterKey: Hashable, Sendable {
   public let contentDigest: UInt64
   public let envEpoch: UInt64
   public let widthPx: Int32
   public let heightPx: Int32
-
-  public init(contentDigest: UInt64, envEpoch: UInt64, widthPx: Int32, heightPx: Int32) {
-    self.contentDigest = contentDigest
-    self.envEpoch = envEpoch
-    self.widthPx = widthPx
-    self.heightPx = heightPx
-  }
 
   /// Checked 16-byte aligned RGBA8 backing size (`align16(widthPx * 4) * heightPx`).
   public var alignedByteCount: Int? {
@@ -76,15 +35,6 @@ public struct RowRasterStamp: Equatable, Sendable {
   public let sessionId, ownerEpoch, jobId: UInt64
   public let node, nodeGeneration: UInt32
   public let key: RowRasterKey
-
-  public init(
-    sessionId: UInt64, ownerEpoch: UInt64, jobId: UInt64, node: UInt32, nodeGeneration: UInt32,
-    key: RowRasterKey
-  ) {
-    (self.sessionId, self.ownerEpoch, self.jobId, self.node, self.nodeGeneration, self.key) = (
-      sessionId, ownerEpoch, jobId, node, nodeGeneration, key
-    )
-  }
 }
 
 /// Outcome of attempting to reserve bytes for an off-main raster job.
@@ -117,7 +67,6 @@ public final class RowRasterShelf {
   }
 
   private struct InFlightEntry {
-    let stamp: RowRasterStamp
     let bytes: Int
     var cancelled: Bool
   }
@@ -160,11 +109,7 @@ public final class RowRasterShelf {
     if let idx = keyToSlot[key] {
       if slots[idx].pinCount > 0 { slots[idx].pinCount -= 1 }
     } else if let count = pendingPins[key] {
-      if count == 1 {
-        pendingPins.removeValue(forKey: key)
-      } else {
-        pendingPins[key] = count - 1
-      }
+      pendingPins[key] = count == 1 ? nil : count - 1
     }
   }
 
@@ -195,21 +140,10 @@ public final class RowRasterShelf {
     let stamp = RowRasterStamp(
       sessionId: sessionId, ownerEpoch: ownerEpoch, jobId: nextJobId,
       node: node, nodeGeneration: nodeGeneration, key: key)
-    inFlight[stamp.jobId] = InFlightEntry(stamp: stamp, bytes: bytes, cancelled: false)
+    inFlight[stamp.jobId] = InFlightEntry(bytes: bytes, cancelled: false)
     activeInFlightKeys[key] = stamp.jobId
     reservedBytes += bytes
     return .admitted(stamp)
-  }
-
-  /// Marks an in-flight job cancelled without releasing `reservedBytes` early; bytes stay
-  /// charged until `finishWorker` confirms the worker dropped its backing store.
-  public func markCancelled(jobId: UInt64) {
-    guard let idx = inFlight.index(forKey: jobId) else { return }
-    inFlight.values[idx].cancelled = true
-    let key = inFlight.values[idx].stamp.key
-    if activeInFlightKeys[key] == jobId {
-      activeInFlightKeys.removeValue(forKey: key)
-    }
   }
 
   /// Called exactly once when the worker finishes and releases its `CGContext`.
@@ -303,6 +237,8 @@ public final class RowRasterShelf {
     pendingPins.removeAll()
   }
 
+  // Cancelled jobs keep their bytes charged until finishWorker confirms the worker
+  // has released its bitmap backing (LLP 1238.000 D2).
   private func cancelAllInFlight() {
     activeInFlightKeys.removeAll()
     for idx in inFlight.indices {

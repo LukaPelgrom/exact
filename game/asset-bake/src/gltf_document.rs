@@ -35,7 +35,7 @@ pub(crate) fn read(bytes: &[u8]) -> Result<(Json, Cow<'_, [u8]>)> {
             _ => Err("invalid base64 buffer"),
         }
     };
-    for (i, c) in encoded.as_bytes().chunks_exact(4).enumerate() {
+    for (i, c) in encoded.as_bytes().as_chunks::<4>().0.iter().enumerate() {
         let last = (i + 1) * 4 == encoded.len();
         let pad = if c[2] == b'=' {
             2

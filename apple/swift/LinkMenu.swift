@@ -110,8 +110,13 @@ extension SessionView: UIContextMenuInteractionDelegate {
       let preview = configuration.identifier as? LinkMenu.PreviewID, preview.matches(link, scene),
       let view = link.view, let target = linkPreviewTarget(view)
     else { return nil }
-    let parameters = UIPreviewParameters()
-    parameters.backgroundColor = .clear
+    let parameters: UIPreviewParameters
+    if let lift = linkLiftParameters(scene, link.id, view) {
+      parameters = lift
+    } else {
+      parameters = UIPreviewParameters()
+      parameters.backgroundColor = .clear
+    }
     return UITargetedPreview(view: view, parameters: parameters, target: target)
   }
 

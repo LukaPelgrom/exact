@@ -103,6 +103,12 @@ component A:
       none:
         text "b"
 ---
+== type-not-a-record
+component A:
+  state name: string? = none
+  view:
+    text `${name?.length ?? 0}`
+---
 == syntax-expression-depth
 component A:
   derive d = (((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((1)))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))
@@ -146,6 +152,27 @@ component B:
     label: string
   view:
     text label
+---
+== type-unknown-name
+# A default reads file-level names, never the prop beside it, used or not.
+component App
+  view
+    text "a"
+component Row(title: string, sub: string = title)
+  view
+    text `${title}${sub}`
+---
+== type-prop
+# No file-level value is an action, so an `action` prop takes no default.
+component App
+  state n = 0
+  action hit
+    n = n + 1
+  view
+    Row()
+component Row(go: action = hit)
+  view
+    button "a" press=go
 ---
 == type-duplicate-name
 component A:
@@ -730,6 +757,66 @@ component App:
   view:
     column:
       children
+---
+== syntax-children-without-slot
+component App:
+  view:
+    Row()
+component Row(@footer?: view):
+  view:
+    column:
+      text "row"
+      @fotto
+---
+== type-unknown-slot
+component App:
+  view:
+    Row():
+      @fotter:
+        text "under"
+component Row:
+  slot footer
+  view:
+    column:
+      text "row"
+      @footer
+---
+== type-missing-slot
+component App:
+  view:
+    Row()
+component Row(@footer: view):
+  view:
+    column:
+      text "row"
+      @footer
+---
+== type-misplaced-slot
+component App:
+  state long = true
+  view:
+    Row():
+      if long:
+        @footer:
+          text "under"
+component Row:
+  slot footer
+  view:
+    column:
+      text "row"
+      @footer
+---
+== type-undrawn-slot
+component App:
+  view:
+    Row():
+      @footer:
+        text "under"
+component Row:
+  slot footer
+  view:
+    column:
+      text "row"
 ---
 == type-fn-return
 fn f(n: number) -> string = n + 1
@@ -1636,6 +1723,26 @@ component A
     each x in xs key=x
       text x
 ---
+== contract-match-arms
+component A:
+  state note: string? = none
+  derive label = match note { case some(text) => text }
+  view:
+    text label
+---
+== type-match-unreachable
+component A:
+  state note: string? = none
+  view:
+    column:
+      match note:
+        some(text):
+          text text
+        _:
+          text "Empty"
+        none:
+          text "None"
+---
 == syntax-match-default
 component A:
   state name = "b"
@@ -2181,6 +2288,12 @@ component A
     play
   view
     button "t" press=toggle
+---
+== syntax-refused-idiom
+component A:
+  state name: string? = none
+  view:
+    text (name?.toUpperCase() ?? "anonymous")
 ---
 == type-prop-hides-fn
 # In B the call `pick(…)` under `text` is the fn to the checker && the bound action once inlined;

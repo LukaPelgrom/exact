@@ -226,7 +226,7 @@ for(const variant of ['shared','local','timed']){
   const run=(mutate,refuse=false)=>page(name,e=>signup(e,refuse),source=>{
    expect(source).toContain('const loadNav=');
    expect(source).not.toContain('function routeFocus(');
-   const checked=once(mutate(source),'location.assign(event.destination.url);','pageErrors.push(error.message);');
+   const checked=once(mutate(source),'event.signal.aborted)location.reload();','event.signal.aborted)pageErrors.push(error.message);');
    return once(checked,'turn.error=error;', 'turn.error=error;pageErrors.push(error.message);');
   },"!!document.querySelector('[data-testid=vip-input]')");
   const submissions=afterBlur=>[[['POST','/',false],['POST','/order',afterBlur],['POST','/',true]],'Joined 3',[]];
@@ -337,7 +337,7 @@ async function storefrontLinks(){
 test('deferred links preserve Back and Forward and the pending address during input',async()=>{
  // A fallback download can intercept the same URL again and hide the first failure.
  const run=mutate=>page('blur-store',evaluate=>evaluate(`(${storefrontLinks})()`),s=>once(mutate(s),
-  'location.assign(event.destination.url);','pageErrors.push(error.message);'),
+  'event.signal.aborted)location.reload();','event.signal.aborted)pageErrors.push(error.message);'),
   "!!document.querySelector('[data-testid=vip-input]')");
  const order=['/order','/order','order'];
  const result=await run(s=>s);

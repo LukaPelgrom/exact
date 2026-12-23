@@ -183,16 +183,9 @@ impl CoreSession {
         if matches!(before.as_deref(),Some(InsertPoint::Before(anchor)) if *anchor == p)
             && self.keyed.parents.get(p.bits()).is_none()
         {
-            // The first child is already appended. Its source order is installed
-            // by the same receipt before the next edit can observe it.
-            return self.stage_children(
-                p,
-                [SpliceEdit::Replace {
-                    index: 0,
-                    remove: 0,
-                    insert: vec![id],
-                }],
-            );
+            // The receipt appends each child to the source order just after mounting it.
+            let index = self.keyed.get(p).ok_or(CoreFault::InvalidPlan)?.order.len();
+            return self.stage_insert(p, index, id);
         }
         let order = self.keyed.children(p)?;
         let at = match before.as_deref() {
@@ -224,6 +217,10 @@ impl CoreSession {
                 &mut self.layout_links.driver,
             )?;
         }
+        self.stage_insert(p, index, id)
+    }
+
+    fn stage_insert(&mut self, p: SlotId, index: u32, id: SlotId) -> Result<(), CoreFault> {
         let previous = self
             .scratch
             .splices

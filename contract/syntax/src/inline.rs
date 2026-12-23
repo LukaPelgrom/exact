@@ -315,7 +315,7 @@ pub fn expand_selective_sites(
     sites: Option<&KeepSite<'_>>,
     (capture_callers, keep_decided): (bool, bool),
 ) -> (Expanded, Vec<Component>, Vec<SyntaxError>) {
-    let (called, called_errors) = calls::expand_file(file);
+    let (called, mut errors) = calls::expand_file(file);
     let mut called = called.into_owned();
     let mode = if keep_decided {
         Expansion::Full
@@ -323,6 +323,8 @@ pub fn expand_selective_sites(
         Expansion::Pruned
     };
     let flags = (capture_callers, mode);
+    // Inlining a prepared body would substitute caller actions into nested defaults.
+    let (mut expanded, root_errors) = expand_prepared(&called, flags, Some(compiled), sites, true);
     let (body_instances, body_errors) =
         vnext::inline_non_compiled_body_uses(&mut called, compiled, sites, flags);
     let records = record_constructors(&called);
@@ -339,14 +341,12 @@ pub fn expand_selective_sites(
             ascribe_use_args(&mut c.view, file, &declarations);
         }
     }
-    let (mut expanded, mut errors) = expand_prepared(&called, flags, Some(compiled), sites);
     expanded.body_instances = body_instances;
     ascribe_use_args(&mut expanded.root.view, file, &declarations);
     calls::hygiene(&mut expanded.root.actions, &records);
-    let mut all = called_errors;
-    all.extend(body_errors);
-    all.append(&mut errors);
-    (expanded, called.components, all)
+    errors.extend(body_errors);
+    errors.extend(root_errors);
+    (expanded, called.components, errors)
 }
 
 fn ascribe_use_args(nodes: &mut [Node], file: &File, declarations: &BTreeMap<&str, &Component>) {
@@ -424,7 +424,7 @@ fn expand_with_sites(
     // Same-component calls first, each in its own component's scope (LLP
     // 1089 D7): lifting then substitutes caller and callee alike.
     let (called, mut called_errors) = calls::expand_file(file);
-    let (expanded, mut errors) = expand_prepared(&called, flags, compiled, None);
+    let (expanded, mut errors) = expand_prepared(&called, flags, compiled, None, true);
     called_errors.append(&mut errors);
     (expanded, called_errors)
 }
@@ -434,6 +434,7 @@ fn expand_prepared(
     (capture_callers, mode): (bool, Expansion),
     compiled: Option<&BTreeSet<String>>,
     compiled_sites: Option<&KeepSite<'_>>,
+    app_root: bool,
 ) -> (Expanded, Vec<SyntaxError>) {
     let Some(source) = file.components.first() else {
         return (
@@ -469,18 +470,19 @@ fn expand_prepared(
         members: Default::default(),
         span: source.span,
     };
-    // A child's device facts are the root's resources, one a component.
-    for c in file.components.iter().skip(1) {
-        for r in c.resources.iter().filter(|r| reads_device(r)) {
-            root.resources.push(ResourceDecl {
-                name: hoisted(&c.name, &r.name),
-                ..r.clone()
-            });
+    // Only the app owns the device facts shared by all instances.
+    if app_root {
+        for c in file.components.iter().skip(1) {
+            for r in c.resources.iter().filter(|r| reads_device(r)) {
+                root.resources.push(ResourceDecl {
+                    name: hoisted(&c.name, &r.name),
+                    ..r.clone()
+                });
+            }
         }
     }
-    // @ref LLP 1038 D3 — a compiler slot, before authored initializers and
-    // before the per-use states are lifted. `none` is only an AST placeholder;
-    // types supplies Router and lowering leaves its initialization to launch.
+    // The router precedes authored initializers. Type checking supplies its type,
+    // and launch replaces the placeholder with the initial URL (LLP 1038 D3).
     if let Some(routes) = &file.routes {
         root.states.insert(
             0,
@@ -561,11 +563,9 @@ fn expand_prepared(
         ctx.provides
             .push((b.name.clone(), subst_expr(&b.expr, &mut subst)));
     }
-    // Expand declarative `outlet` before implicit_notfound so `notfound` wraps it.
+    // The implicit not-found screen wraps the expanded outlet (LLP 1116.009 D2).
     let outlet_view = routes::expand_outlets(file, &source.view);
     let view_after_outlet = outlet_view.as_deref().unwrap_or(&source.view);
-    // @ref LLP 1116.009 D2 — an app with no `notfound` route is given one, and
-    // its screen where the app draws a route per stack entry.
     let screen = implicit_notfound(file)
         .then(|| {
             let routes = file.routes.as_ref()?;

@@ -130,6 +130,7 @@ members = [
     "modules/packages/notifications",
     "modules/packages/oauth",
     "modules/packages/photos",
+    "modules/packages/screen-capture",
     "modules/packages/sign-in",
     "modules/packages/webview",
     "modules/receipts",

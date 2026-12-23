@@ -105,4 +105,60 @@ MainActor.assumeIsolated {
   precondition(NSEdgeInsetsEqual(view.safeAreaInsets, expected))
   view.needsLayout = true
   view.verify(count + 1)
+
+  for fullSize in [false, true] {
+    let container = NSWindow(
+      contentRect: frame, styleMask: [.titled, .resizable], backing: .buffered, defer: false)
+    if fullSize { container.styleMask.insert(.fullSizeContentView) }
+    container.titlebarAppearsTransparent = fullSize
+    let content = container.contentView!
+    var allocation = NSMakeRect(40, content.bounds.maxY - 240, 320, 240)
+    let embedded = SessionView(frame: allocation)
+    content.addSubview(embedded)
+    embedded.additionalSafeAreaInsets = NSEdgeInsets(top: 6, left: 7, bottom: 8, right: 9)
+    let style = container.styleMask
+    func checkContainer() {
+      guard container.styleMask == style, container.titlebarAppearsTransparent == fullSize
+      else {
+        fputs("embedded fit changed the window chrome\n", stderr)
+        exit(2)
+      }
+      precondition(embedded.frame == allocation && embedded.openings == 1)
+    }
+    embedded.openingCover = !fullSize
+    embedded.ready = true
+    embedded.needsLayout = true
+    embedded.layoutSubtreeIfNeeded()
+    checkContainer()
+    precondition(embedded.fitChanges == 1 && embedded.viewport.cover)
+    embedded.verify(1)
+    embedded.cover = false
+    embedded.viewport.applied(embedded, embedded.raw, Revision(removals: [.init()]))
+    checkContainer()
+    precondition(embedded.fitChanges == 2 && !embedded.viewport.cover)
+    embedded.cover = true
+    embedded.viewport.applied(embedded, embedded.raw, Revision(viewports: [1]))
+    checkContainer()
+    precondition(embedded.fitChanges == 3 && embedded.viewport.cover)
+    embedded.verify(1)
+    let first = embedded.safeAreaInsets.top
+    container.toolbar = NSToolbar(identifier: "embedded")
+    container.layoutIfNeeded()
+    checkContainer()
+    precondition((embedded.safeAreaInsets.top > first) == fullSize)
+    embedded.verify(fullSize ? 2 : 1)
+    container.toolbar = nil
+    container.layoutIfNeeded()
+    checkContainer()
+    precondition(embedded.safeAreaInsets.top == first)
+    let settled = fullSize ? 3 : 1
+    embedded.verify(settled)
+    allocation.size.width -= 60
+    embedded.frame = allocation
+    embedded.verify(settled + 1)
+    embedded.additionalSafeAreaInsets.right = 21
+    embedded.verify(settled + 2)
+    checkContainer()
+    embedded.viewport.stop()
+  }
 }

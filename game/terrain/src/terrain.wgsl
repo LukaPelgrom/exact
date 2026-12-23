@@ -45,11 +45,14 @@ fn terr_cross4(a: vec4f, b: vec4f, c: vec4f) -> vec4f {
     );
 }
 
-fn terr_eye() -> vec3f {
+// The camera, from the pass's matrix: the point clip x, y and w all vanish at,
+// as `lit_eye` finds it. Its w is zero for an orthographic lens, and its xyz
+// then points at the camera.
+fn terr_toward_eye(world: vec3f) -> vec3f {
     let m = transpose(exact_globals.view_proj);
-    let p = terr_cross4(m[0], m[1], m[2]);
-    let q = select(p, -p, dot(m[3], p) < 0.0);
-    return q.xyz / max(abs(q.w), 1e-6) * select(1.0, -1.0, q.w < 0.0);
+    let p = terr_cross4(m[0], m[1], m[3]);
+    let e = select(p, -p, dot(m[2], p) < 0.0);
+    return normalize(e.xyz - world * e.w);
 }
 
 fn terr_hash(p: vec2f) -> f32 {
@@ -154,8 +157,7 @@ fn terr_shade(in: TerrainOut, shadow_sunlit: f32) -> vec4f {
     let bump_amp = mix(0.14, 0.26, road_mask) * micro_fade;
     let n = normalize(in.normal + vec3f((h0 - hx) * bump_amp, 0.0, (h0 - hz) * bump_amp));
 
-    let eye = terr_eye();
-    let v = normalize(eye - in.world);
+    let v = terr_toward_eye(in.world);
     let tick_hz = max(cs2.z, 1.0);
     let time_s = (f32(exact_globals.time.x) + f32(exact_globals.time.z) / 256.0) / tick_hz;
     let cloud_t = exact_cloud_transmittance(in.world, toward_sun, time_s, cs0, cs1, cs2);

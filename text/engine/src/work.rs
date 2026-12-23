@@ -74,6 +74,10 @@ macro_rules! charge_chunk {
     };
 }
 
+pub(crate) fn finish_steps<T>(mut step: impl FnMut(&mut exact_layout::Budget) -> Poll<T>) -> T {
+    finish(poll_fn(|_| step(&mut exact_layout::Budget::new(u32::MAX))))
+}
+
 pub(crate) fn finish<T>(future: impl Future<Output = T>) -> T {
     let mut future = pin!(future);
     let mut cx = Context::from_waker(Waker::noop());

@@ -7,8 +7,7 @@ use crate::post::{HapticInbox, OsTextCallbacks, PostInbox, RecordSink};
 use crate::status::report_to;
 use crate::thermal::{start_frame, Thermal};
 use crate::view_reports::insets_entry;
-use crate::LaunchClock;
-use crate::{events, *};
+use crate::{events, FrameHandle, LaunchClock, Lifecycle, ShellCrossing};
 use jni::errors::{Result, ThrowRuntimeExAndDefault};
 use jni::objects::{Global, JClass, JObject, JString};
 use jni::strings::JNIStr;
@@ -86,6 +85,7 @@ macro_rules! entry {
     };
 }
 
+#[allow(unsafe_code)]
 mod world_surface;
 
 macro_rules! jni_extent {
@@ -217,6 +217,7 @@ macro_rules! implementation {
 
 /// # Safety
 /// Call this from the product's JNI_OnLoad on the thread loading the Activity.
+#[allow(unsafe_code)]
 pub unsafe fn register<P: Product>(raw: *mut RawJavaVm) -> jint {
     let vm = unsafe { JavaVM::from_raw(raw) };
     macro_rules! methods {

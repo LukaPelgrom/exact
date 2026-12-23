@@ -82,9 +82,7 @@ impl<'a, F: Fn(&str) -> Option<Hit>> Reader<'a, F> {
 
     /// `{digit|letter} "_"`: zero is `_` alone, and any other value is written one less.
     fn base62(&mut self) -> Option<u64> {
-        if self.eat(b'_') {
-            return Some(0);
-        }
+        return_if!(self.eat(b'_') => Some(0));
         let mut value = 0u64;
         loop {
             let digit = match self.next()? {
@@ -125,9 +123,7 @@ impl<'a, F: Fn(&str) -> Option<Hit>> Reader<'a, F> {
     fn back<T>(&mut self, read: impl FnOnce(&mut Self) -> Option<T>) -> Option<T> {
         let start = self.at - 1;
         let to = usize::try_from(self.base62()?).ok()?;
-        if to >= start || self.depth >= 64 {
-            return None;
-        }
+        return_if!(to >= start || self.depth >= 64 => None);
         let after = std::mem::replace(&mut self.at, to);
         self.depth += 1;
         let out = read(self);

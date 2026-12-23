@@ -12,6 +12,11 @@ pub(crate) fn enabled(plan: &Plan) -> bool {
     !plan.texts.is_empty()
 }
 
+/// Whether the page can need the table of a language other than its base.
+pub(crate) fn loads(plan: &Plan) -> bool {
+    plan.locales.len() > 1 && slot(plan).is_some()
+}
+
 fn slot(plan: &Plan) -> Option<usize> {
     let locale = plan.locale.filter(|_| enabled(plan))?;
     crate::resource::slots(plan)

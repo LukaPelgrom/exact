@@ -1,11 +1,11 @@
 use exact_android_tool::{
-    build, build_game, generate_world_table, parse_verify_hybrid_args, preflight,
-    stage_android_native_views, verify_hybrid_apk, Baker, Product, Result,
+    build, build_game, generate_world_table, needs_child_order, parse_verify_hybrid_args,
+    preflight, read_plan, stage_hybrid, verify_hybrid_apk, Baker, Product, Result,
 };
 use std::path::Path;
 use std::process::ExitCode;
 
-const USAGE: &str = "use exact-android-tool preflight, exact-android-tool package-hybrid <stage> <app-dir> (Windows), exact-android-tool build <hello|reference> <build-directory>, exact-android-tool game <build-directory>, exact-android-tool gen-world-table <app-dir> <out-dir>, exact-android-tool gen-launch-exls <plan-file> <out-file>, exact-android-tool bake-vectors <plan-file> <out-file>, exact-android-tool stage-native-views <plan-file> <app-dir> <out-dir>, exact-android-tool check-hybrid-entries <apk>, or exact-android-tool verify-hybrid <apk> [--app-dir <dir>] [--package <pkg>] [--expect-world <name> | --no-world] [--expect-native-views | --no-native-views] [--unstripped-android <so>] [--unstripped-surface <so>] [--allow-cleartext] [--expect-dynamic-colours]";
+const USAGE: &str = "use exact-android-tool preflight, exact-android-tool package-hybrid <stage> <app-dir> (Windows), exact-android-tool build <hello|reference> <build-directory>, exact-android-tool game <build-directory>, exact-android-tool gen-world-table <app-dir> <out-dir>, exact-android-tool ibex-links <bytecode>, exact-android-tool gen-launch-exls <plan-file> <out-file>, exact-android-tool bake-vectors <plan-file> <out-file>, exact-android-tool stage-native-views <plan-file> <app-dir> <out-dir>, exact-android-tool check-hybrid-entries <apk> | --play-input <stage>, or exact-android-tool verify-hybrid <apk> [--host-dev] [--app-dir <dir>] [--package <pkg>] [--expect-world <name> | --no-world] [--expect-native-views | --no-native-views] [--unstripped-android <so>] [--unstripped-surface <so>] [--allow-cleartext] [--expect-dynamic-colours]";
 
 fn run() -> Result<()> {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
@@ -15,11 +15,9 @@ fn run() -> Result<()> {
             println!("Android preflight passed");
         }
         [command, directory] if command == "game" => {
-            let sizes = build_game(Path::new(directory))?;
-            println!(
-                "{} {sizes:?}",
-                Path::new(directory).join("game.apk").display()
-            );
+            let directory = Path::new(directory);
+            let sizes = build_game(directory)?;
+            println!("{} {sizes:?}", directory.join("game.apk").display());
         }
         [command, product, directory] if command == "build" => {
             let product = match product.to_str() {
@@ -55,6 +53,11 @@ fn run() -> Result<()> {
                 }
             }
         }
+        [command, file] if command == "ibex-links" => {
+            let ibc = std::fs::read(file)
+                .map_err(|e| format!("read {}: {e}", Path::new(file).display()))?;
+            print!("{}", exact_js_ibex::links::for_module(&ibc));
+        }
         [command, plan_file, out_file] if command == "gen-launch-exls" => {
             let plan = std::fs::read(plan_file)
                 .map_err(|e| format!("read plan {}: {e}", Path::new(plan_file).display()))?;
@@ -67,10 +70,7 @@ fn run() -> Result<()> {
             }
         }
         [command, plan_file, out_file] if command == "bake-vectors" => {
-            let bytes = std::fs::read(plan_file)
-                .map_err(|e| format!("read plan {}: {e}", Path::new(plan_file).display()))?;
-            let plan = exact_plan::Plan::decode(&bytes)
-                .map_err(|e| format!("decode plan {}: {e}", Path::new(plan_file).display()))?;
+            let plan = read_plan(Path::new(plan_file))?;
             let baked = exact_vector::bake_android(&plan)
                 .map_err(|e| format!("bake vectors {}: {e}", Path::new(plan_file).display()))?;
             std::fs::write(out_file, &baked)
@@ -78,18 +78,34 @@ fn run() -> Result<()> {
             println!("vectors_bytes={}", baked.len());
         }
         [command, plan_file, app_dir, out_dir] if command == "stage-native-views" => {
-            let bytes = std::fs::read(plan_file)
-                .map_err(|e| format!("read plan {}: {e}", Path::new(plan_file).display()))?;
-            let plan = exact_plan::Plan::decode(&bytes)
-                .map_err(|e| format!("decode plan {}: {e}", Path::new(plan_file).display()))?;
-            let count = stage_android_native_views(&plan, Path::new(app_dir), Path::new(out_dir))?;
+            let plan = read_plan(Path::new(plan_file))?;
+            let (count, min_sdk) = stage_hybrid(&plan, Path::new(app_dir), Path::new(out_dir))?;
             println!("staged_native_views={count}");
+            println!("min_sdk={min_sdk}");
+            let inputs = exact_android_tool::uses_single_line_inputs(&plan);
+            println!("single_line_inputs={}", u8::from(inputs));
+            println!("child_order={}", u8::from(needs_child_order(&plan)));
+            let backdrop = exact_android_tool::needs_material_backdrop(&plan);
+            println!("material_backdrop={}", u8::from(backdrop));
+            println!(
+                "gestures={}",
+                u8::from(exact_android_tool::needs_gestures(&plan))
+            );
+            use exact_plan::{input::TEXT_ROOT_TABLES, Plan};
+            let fixed = exact_core_plan::plain_text_root(&plan)
+                && Plan::decode_product::<TEXT_ROOT_TABLES, false>(&plan.encode()).is_ok();
+            println!("text_root={}", u8::from(fixed));
+            let offset = exact_android_tool::reads_utc_offset(&plan);
+            println!("offset_wake={}", u8::from(offset));
         }
         #[cfg(windows)]
         [command, stage, app] if command == "package-hybrid" => {
             let stage = Path::new(stage);
             let sizes = exact_android_tool::package_hybrid(stage, Path::new(app))?;
             println!("{} {sizes:?}", stage.join("signed.apk").display());
+        }
+        [command, flag, stage] if command == "check-hybrid-entries" && flag == "--play-input" => {
+            exact_android_tool::check_play_input(Path::new(stage))?;
         }
         [command, apk] if command == "check-hybrid-entries" => {
             exact_android_tool::check_hybrid_entries(Path::new(apk))?;

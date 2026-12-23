@@ -30,7 +30,7 @@ async function host(make = page, named = config) {
         if (delay) await delay;
         return save;
       },
-      release() {}, held: new Set(), contacts: new Map(), stop() {},
+      release() {}, stop() {},
     });
     return { keeper, ...controls };
   };
@@ -224,7 +224,7 @@ async function mutated(...edits) {
 
 test('seeded settings capturing the current world are refused', async () => {
   const make = await mutated(['await write(stored, next);',
-    "await write({ save: Uint8Array.from(await request('save')), resume: snapshot(held, contacts) }, next);"]);
+    "await write({ save: Uint8Array.from(await request('save')), resume: { settings: settings() } }, next);"]);
   await assert.rejects(keptSettings(make), /settings preserve the kept world/);
 });
 

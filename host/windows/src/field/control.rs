@@ -1,5 +1,7 @@
 mod access;
 mod menu;
+#[cfg(feature = "field-drop")]
+pub(super) mod receive;
 use super::{Face, Keyboard};
 use crate::clipboard;
 #[cfg(feature = "field-markdown")]
@@ -47,6 +49,12 @@ pub unsafe fn wheel_lines(remainder: &Cell<i32>, w: WPARAM, page: i32) -> Result
 /// The window owns focus traversal, presentation and the ordered edit queue.
 pub trait FieldHost {
     fn closing(&self) -> bool;
+    /// Maximum document bytes after insertion. Refuse while the host
+    /// cannot accept an edit or the field is no longer mounted.
+    #[cfg(feature = "field-drop")]
+    fn text_drop_limit(&self, _field: &Control) -> Option<usize> {
+        None
+    }
     fn edit(&self, edit: Edit) -> Result<()>;
     fn submit(&self, field: Field, displayed: u64, revision: u64) -> Result<()>;
     unsafe fn focused(&self, hwnd: HWND) -> Result<()>;
@@ -183,6 +191,8 @@ pub struct Control {
     drag_point: Cell<Option<LPARAM>>,
     drag_timer: Cell<usize>,
     gesture: Cell<Option<Drag>>,
+    #[cfg(feature = "field-drop")]
+    marker: Cell<Option<RECT>>,
     pub line: Line,
 }
 
@@ -265,6 +275,8 @@ impl Control {
             drag_point: Cell::default(),
             drag_timer: Cell::default(),
             gesture: Cell::default(),
+            #[cfg(feature = "field-drop")]
+            marker: Cell::default(),
             line: match &face.placeholder {
                 Some((text, color)) if !face.secure => line.with_placeholder(text, *color)?,
                 _ => line,
@@ -545,6 +557,8 @@ impl Control {
     }
 
     unsafe fn draw(&self, request: Draw<'_>) -> Result<()> {
+        #[cfg(feature = "field-drop")]
+        self.marker.set(None);
         let mut rect = RECT::default();
         GetClientRect(self.hwnd, &mut rect)?;
         if rect.right <= 0 || rect.bottom <= 0 {
@@ -927,6 +941,7 @@ impl Control {
         if let Some(style) = match (ctrl, shift, key) {
             (true, false, VK_B) => Some(Format::Bold),
             (true, false, VK_I) => Some(Format::Italic),
+            (true, false, VK_K) => Some(Format::Link),
             (true, true, VK_T) => Some(Format::Task),
             (true, true, VK_RETURN) => Some(Format::ToggleTask),
             _ => None,
@@ -938,6 +953,13 @@ impl Control {
                 return Ok(true);
             }
         }
+        let ctrl_enter = key == VK_RETURN
+            && self.multiline
+            && self.submit
+            && ctrl
+            && !shift
+            && GetKeyState(VK_LWIN.0.into()) >= 0
+            && GetKeyState(VK_RWIN.0.into()) >= 0;
         match key {
             #[cfg(feature = "field-markdown")]
             VK_S if ctrl && !shift && self.multiline && self.private.is_none() => {
@@ -970,11 +992,16 @@ impl Control {
             VK_RETURN if self.multiline && first_enter && !shift && !ctrl && count == 1 => {
                 self.edit_key(window, EditKey::Enter, count)?;
             }
-            VK_RETURN if self.multiline => {
+            VK_RETURN if self.multiline && !ctrl_enter => {
                 self.edit_key(window, EditKey::Break, count)?;
             }
             VK_RETURN if self.submit => {
-                if !first_enter || ctrl || shift {
+                let valid = if self.multiline {
+                    count == 1
+                } else {
+                    !ctrl && !shift
+                };
+                if !first_enter || !valid {
                     return Ok(true);
                 }
                 self.flush(window)?;
@@ -983,7 +1010,7 @@ impl Control {
                     return Ok(true);
                 }
                 let store = self.store();
-                if let Some((field, revision)) = store.submit_target() {
+                if let Some((field, revision)) = store.command_target() {
                     store.stop_group();
                     window.submit(field, displayed, revision)?;
                 }

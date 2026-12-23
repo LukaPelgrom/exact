@@ -415,8 +415,11 @@ fn floored_law(sizes: [u32; 2]) {
             Replay::new(Handle::new(1, 1), Handle::new(1, 1), n, n, &list)
         };
         let pixels = |b: &Batch| b.spans.as_slice().iter().map(|s| s.width).sum::<u32>();
-        let solid = draw(Ink::Solid([0.1, 0.2, 0.3, 0.4]));
-        let shape: u32 = solid.batches.iter().map(pixels).sum();
+        let shape: u32 = rasterize(&path, FillRule::NonZero, Transform::identity(), n, n)
+            .spans
+            .iter()
+            .map(|s| s.width)
+            .sum();
         let floored = draw(Ink::Floored([20, 30, 40, 100]));
         let drawn: Vec<u32> = floored.batches.iter().map(pixels).collect();
         let pipelines: Vec<u32> = floored.batches.iter().map(|b| b.pipeline).collect();

@@ -6,6 +6,9 @@ routes nav:
 component App:
   state presses = 0
   state stripChanges = 0
+  state hint = "Resumes your last session"
+  action changeHint(next: string):
+    hint = next
   action press:
     presses = presses + 1
   action reorderFilters:
@@ -37,7 +40,7 @@ component App:
                           text "Limited quantity" height=14
                           text "Five dollars" height=14
                       else:
-                        button press=press width=90 height=44 testId=`filter-${i}`:
+                        button press=changeHint(i == 2 ? "Starts a new session" : "") width=90 height=44 testId=`filter-${i}`:
                           text `Filter ${i}`
                 for strip in range(stripCount()) key=strip:
                   if strip != 0 || stripChanges < 3:
@@ -53,9 +56,14 @@ component App:
           else:
             text "Empty section"
       row role="tablist" aria-label="Sections" width="100%" height=44:
-        button role="tab" aria-selected=(nav.tab == "shop") press=selectTab("shop") width=116 height=44 testId="tab-shop":
-          text "Shop"
+        button role="tab" aria-selected=(nav.tab == "shop") press=selectTab("shop") width=116 height=44 testId="tab-shop" aria-description=hint:
+          image "symbol:book"
+          text "Review"
+          column:
+            text "12"
         button role="tab" aria-selected=(nav.tab == "saved") press=selectTab("saved") width=116 height=44 testId="tab-saved":
+          image "symbol:star"
           text "Saved"
         button role="tab" aria-selected=(nav.tab == "account") press=selectTab("account") width=116 height=44 testId="tab-account":
+          image "symbol:sf/person"
           text "Account"

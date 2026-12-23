@@ -19,7 +19,7 @@ fn measure(
         .map(|v| v as f32 / 64.);
     let [bt, br, bb, bl] = core
         .computed_style(row.id)
-        .map(|style| style.painted_border())
+        .map(|style| style.layout_border())
         .unwrap_or_default();
     site.content_x = left;
     site.content_y = top;

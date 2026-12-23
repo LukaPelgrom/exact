@@ -10,6 +10,9 @@
 -keep class exact.android.ExactFoldBridge {
     public *;
 }
+-keep class exact.android.ChildOrder
+-keep class exact.android.MaterialBackdrop
+-keep class exact.android.GestureController$ScaleSlot
 -keep class exact.android.ExactPickerHost
 -keep class exact.android.ExactActivity {
     public *;
@@ -27,6 +30,9 @@
 -keep class exact.android.WallClockNative {
     public static native <methods>;
 }
+-keep class exact.android.MotionNative {
+    public static native <methods>;
+}
 -keep class exact.android.PageNative {
     public static native <methods>;
 }
@@ -37,10 +43,16 @@
     public static native <methods>;
     public static <methods>;
 }
+-keep class exact.android.images.ImageNative {
+    public static native <methods>;
+}
 -keep class exact.android.PlacementNative {
     public static native <methods>;
 }
 -keep class exact.android.LayoutNative {
+    public static native <methods>;
+}
+-keep class exact.android.PopoverNative {
     public static native <methods>;
 }
 -keep class exact.android.DialogNative {
@@ -83,19 +95,14 @@
 -keep interface exact.android.ExactModuleEntry {
     *;
 }
--keep class exact.android.app.GeneratedExactModuleEntry implements exact.android.ExactModuleEntry {
+-keep class exact.android.app.GeneratedExactModuleEntry {
     public <init>();
-    *;
 }
 -keep class exact.android.LocalCalls {
     private native <methods>;
 }
--keep interface exact.android.ExactOperationEntry {
-    *;
-}
--keep class exact.android.app.GeneratedLocalCalls implements exact.android.ExactOperationEntry {
+-keep class exact.android.app.GeneratedLocalCalls {
     public <init>();
-    *;
 }
 -keep class exact.android.app.ExactModuleRelease_*
 -keep class exact.android.NativeMeasurement {

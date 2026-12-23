@@ -32,6 +32,7 @@ pub struct Clock {
 
 impl Clock {
     /// A live clock at `hz` ticks a second that runs at most `cap` ticks a reading.
+    #[inline(always)]
     pub fn live(hz: u32, cap: u64) -> Clock {
         assert!(
             hz > 0 && cap > 0,
@@ -47,59 +48,55 @@ impl Clock {
     /// The session's clock for a world of `hz` ticks a second, which the core
     /// registers above zero, capped at [`crate::CAP`].
     pub(crate) fn rated(hz: u32) -> Clock {
-        Clock {
-            hz: hz.max(1),
-            cap: crate::CAP,
-            ..Clock::default()
-        }
+        Clock::live(hz.max(1), crate::CAP)
     }
 
-    fn seeded(&self, _seed: Seed) -> bool {
-        #[cfg(debug_assertions)]
-        return self.seed == Some(_seed);
-        #[cfg(not(debug_assertions))]
-        false
+    fn seeded(&self, seed: Seed) -> bool {
+        cfg!(debug_assertions) && self.seed == Some(seed)
     }
 
-    /// The ticks due at `now` nanoseconds from any fixed start and the phase between
-    /// the last two ticks to draw at, in `0..1`. A reading ends a rest.
-    #[inline]
-    pub fn due(&mut self, now: u64) -> (u64, f32) {
-        self.reading(now)
-    }
-
-    fn reading(&mut self, now: u64) -> (u64, f32) {
-        self.resting = false;
-        // A clock with no rate is the default before a world is made: nothing is due.
-        if self.hz == 0 {
-            return (0, 0.0);
-        }
-        let last = *self.last.get_or_insert(now);
+    /// Time the next reading would discard, in billionths of a tick.
+    /// Inspect before [`Self::due`]. A stopped clock has no gap.
+    pub fn discarded_at(&self, now: u64) -> u128 {
+        let Some(last) = self.last else {
+            return 0;
+        };
         let nanos = now.saturating_sub(last);
-        self.last = Some(match self.seeded(Seed::ReadsGoBack) {
-            true => now,
-            false => now.max(last),
-        });
+        let kept = self.balance(nanos) - self.owed;
+        u128::from(nanos) * u128::from(self.hz) - u128::from(kept)
+    }
+
+    #[inline(always)]
+    fn balance(&self, nanos: u64) -> u64 {
         let most = self.cap.min(u64::MAX / SECOND) * SECOND;
         let hz = u64::from(self.hz);
         let bounded = nanos.min(most).min(u64::MAX / hz);
         #[cfg(debug_assertions)]
         let bounded = [bounded, nanos][usize::from(self.seeded(Seed::SumOverflows))];
         let added = bounded * hz;
-        let sum = self.seeded(Seed::CapsTheSum);
-        self.owed = match sum {
-            true => (self.owed.saturating_add(added)).min(most.saturating_add(SECOND - 1)),
-            false => {
-                let added = added.min(most).min(u64::MAX - self.owed);
-                self.owed + added
-            }
-        };
-        let mut ticks = 0;
-        while ticks < self.cap && self.owed >= SECOND {
-            self.owed -= SECOND;
-            ticks += 1;
+        if self.seeded(Seed::CapsTheSum) {
+            let total = self.owed.saturating_add(added);
+            return total.min(most.saturating_add(SECOND - 1));
         }
+        self.owed.saturating_add(added.min(most))
+    }
+
+    /// The ticks due at `now` nanoseconds from any fixed start and the phase between
+    /// the last two ticks to draw at, in `0..1`. A reading ends a rest.
+    pub fn due(&mut self, now: u64) -> (u64, f32) {
+        self.resting = false;
+        if self.hz == 0 {
+            return (0, 0.0);
+        }
+        let last = self.last.unwrap_or(now);
+        if now >= last || self.seeded(Seed::ReadsGoBack) {
+            self.last = Some(now);
+        }
+        let balance = self.balance(now.saturating_sub(last));
+        let ticks = balance / SECOND;
+        self.owed = balance % SECOND;
         let phase = (self.owed as f64 * 1e-9) as f32;
+        let sum = self.seeded(Seed::CapsTheSum);
         (ticks, [phase.min(BELOW_ONE), phase][usize::from(sum)])
     }
 

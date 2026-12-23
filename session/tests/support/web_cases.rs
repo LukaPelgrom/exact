@@ -53,6 +53,11 @@ component Probe:
 "#;
 
 fn run(steps: &str, seed: &str) -> Value {
+    let source = format!("{APP}\ntest \"case\"\n{steps}\n");
+    run_files(seed, "Probe.contract", &[("Probe.contract", &source)])
+}
+
+fn run_files(seed: &str, suite: &str, files: &[(&str, &str)]) -> Value {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path();
     let pin = "a".repeat(64);
@@ -166,6 +171,11 @@ fn run(steps: &str, seed: &str) -> Value {
             })()`);
             const result=await act(record,receipt);"#,
         ),
+        // Let both the tap and the text read see stable frames before the import resolves.
+        "slow-import" => (
+            "readFileSync(join(site,req.url))",
+            r#"(req.url.endsWith('/m1.mjs')?'for(let i=0;i<12;i++)await new Promise(requestAnimationFrame);':'')+readFileSync(join(site,req.url))"#,
+        ),
         "" | "held" => ("", ""),
         _=>panic!("Unknown mutation {seed}"),
     };
@@ -174,16 +184,14 @@ fn run(steps: &str, seed: &str) -> Value {
         helper = helper.replacen(anchor, mutation, 1);
     }
     fs::write(tools.join("session/web/helper.mjs"), helper).unwrap();
-    fs::write(
-        root.join("Probe.contract"),
-        format!("{APP}\ntest \"case\"\n{steps}\n"),
-    )
-    .unwrap();
+    for (name, source) in files {
+        fs::write(root.join(name), source).unwrap();
+    }
     let scratch = root.join("scratch");
     fs::create_dir(&scratch).unwrap();
     let stdout = root.join("stdout");
     let mut cli = Command::new(exe)
-        .args(["test", "web", "Probe.contract", "--json"])
+        .args(["test", "web", suite, "--json"])
         .current_dir(root)
         .env("TMPDIR", &scratch)
         .env(
@@ -235,8 +243,58 @@ fn run(steps: &str, seed: &str) -> Value {
     let port = resources["port"].as_u64().unwrap() as u16;
     TcpListener::bind(("127.0.0.1", port)).unwrap();
     assert_eq!(fs::read_dir(scratch).unwrap().count(), 0);
-    eprintln!("{seed} {steps:?} left 0 helpers, browsers, listeners or directories");
+    eprintln!("{seed} {suite} left 0 helpers, browsers, listeners or directories");
     result
+}
+
+#[test]
+#[ignore = "real Chrome and TypeScript development publications"]
+fn seeded_web_loads_local_mutations() {
+    let app = r#"component App:
+  state status = "Waiting"
+  mutation reply as shape string then display
+  action start:
+    send reply = load()
+  action display:
+    match reply:
+      some(value):
+        status = value
+      none:
+        status = "No reply"
+  view:
+    column:
+      button "Read" press=start testId="start"
+      text status testId="status"
+"#;
+    let test = r#"test "Read":
+  expect text "status" == "Waiting"
+  tap "start"
+  expect text "status" == "Hello"
+"#;
+    for (seed, source) in [
+        ("", r#"export function load(): string { return "Hello" }"#),
+        (
+            "slow-import",
+            r#"import { greeting } from "./message"
+export function load(): string { return greeting() }"#,
+        ),
+    ] {
+        let out = run_files(
+            seed,
+            "app.test.contract",
+            &[
+                ("app.json", include_str!("../../../apps/hello/app.json")),
+                ("app.contract", app),
+                ("app.ts", source),
+                (
+                    "message.ts",
+                    r#"export function greeting() { return "Hello" }"#,
+                ),
+                ("app.test.contract", test),
+            ],
+        );
+        assert_eq!(out["exit_code"], 0, "{seed}: {out}");
+    }
 }
 
 #[test]

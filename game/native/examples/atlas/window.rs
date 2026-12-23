@@ -121,7 +121,7 @@ fn draw(
                 } else {
                     [160, 64, 232, 255]
                 };
-                if !pixels.chunks_exact(4).any(|p| p == ink) {
+                if !pixels.as_chunks::<4>().0.contains(&ink) {
                     return Err("presented frame is missing its sprite sheet".into());
                 }
                 checked += 1;

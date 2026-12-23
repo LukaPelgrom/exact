@@ -286,7 +286,11 @@ fn prepare_observer(out: &std::path::Path, origin: &str) -> Result<Vec<String>> 
     for file in ["project.pbxproj", "xcshareddata/xcschemes/Observe.xcscheme"] {
         fs::copy(reference.join(file), project.join(file)).map_err(|error| error.to_string())?;
     }
-    let observer = include_str!("clock/Observe.swift");
+    let observer = concat!(
+        include_str!("../../frame-health/UIUpdateCounts.swift"),
+        include_str!("../../frame-health/FrameHealth.swift"),
+        include_str!("clock/Observe.swift"),
+    );
     fs::write(
         out.join("Observe.swift"),
         format!("{observer}\nlet mutationOrigin = {origin:?}\n"),
@@ -323,4 +327,68 @@ fn run_observer(mut args: Vec<String>, simulator: &str) -> Result<String> {
         "test-without-building",
     ]));
     run("xcodebuild", &args)
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn frame_health_counts_updates_at_the_last_commit() -> Result<()> {
+    use exact_apple_tool::{run, strings};
+    let out = tempfile::tempdir().unwrap();
+    let bin = out.path().join("deadlines");
+    let source = include_str!("../../frame-health/UIUpdateCounts.swift");
+    let seed = source.replace("finish > deadline", "finish >= deadline");
+    assert_ne!(seed, source);
+    let counter = out.path().join("UIUpdateCounts.swift");
+    for (swift, expected) in [(source, 0), (seed.as_str(), 1)] {
+        fs::write(&counter, swift)?;
+        run(
+            "xcrun",
+            &strings(&[
+                "swiftc",
+                counter.to_str().unwrap(),
+                "apple/tool/tests/clock/Deadlines.swift",
+                "-o",
+                bin.to_str().unwrap(),
+            ]),
+        )?;
+        assert_eq!(Command::new(&bin).status()?.code(), Some(expected));
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "opens and clears the report on an iOS simulator"]
+fn frame_health_runs_without_a_visible_card() -> Result<()> {
+    use exact_apple_tool::{run, simulator::Simulator, strings};
+    let out = tempfile::tempdir().unwrap();
+    let source = out.path().join("app.contract");
+    fs::write(
+        &source,
+        "component App:\n  view:\n    text \"Hello world\"\n",
+    )
+    .unwrap();
+    let build = |mode: &str| -> Result<build::Product> {
+        let manifest = serde_json::json!({
+            "app": {"id": "org.exact.frame-health", "name": "Frame Health Test"},
+            "host": {"ios": {"minimumOS": "18.0"}},
+            "frame_health": {"mode": mode}
+        });
+        fs::write(out.path().join("app.json"), manifest.to_string()).unwrap();
+        let app = build::build_simulator_app(&format!("frame-health-{mode}"), &source)?;
+        let symbols = run(
+            "xcrun",
+            &strings(&["nm", "-u", app.executable.to_str().unwrap()]),
+        )?;
+        assert_eq!(symbols.contains("UIUpdateLink"), mode == "core");
+        Ok(app)
+    };
+    build("off")?;
+    let product = build("core")?;
+    let mut check = prepare_observer(out.path(), "")?;
+    check.push("-only-testing:Observe/FrameHealth".into());
+    let mut simulator = Simulator::named("frame-health")?;
+    simulator.install(&product)?;
+    let result = run_observer(check, &simulator.id);
+    simulator.delete()?;
+    result.map(drop)
 }

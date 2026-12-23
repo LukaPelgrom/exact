@@ -505,7 +505,7 @@ fn the_excess_instance_draws_rest_in_its_own_place() {
         let frame = animation_scene::frame(&sim, &v, &mut r, 1.0, true);
         let pixels = device::draw(&mut device::device().expect("adapter"), &[frame]).remove(0);
         assert!(
-            pixels.chunks_exact(4).any(|p| p[0] > 20),
+            pixels.as_chunks::<4>().0.iter().any(|p| p[0] > 20),
             "lit geometry absent"
         );
         pixels

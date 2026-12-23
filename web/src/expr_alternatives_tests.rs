@@ -139,33 +139,91 @@ fn finite_rows_charge_intermediate_choices_to_the_probe() {
 }
 
 #[test]
-fn guard_scopes_reuse_match_classification_only_within_the_probe() {
+fn match_scope_binds_the_failure_only_in_the_first_arm() {
     let compiled = contract::compile(include_str!(
         "../../apps/web-fixture/requests/scalar.contract"
     ))
     .unwrap();
     let plan = Plan::new(&compiled);
-    let mut failures = vec![None; plan.regions.len()];
-    let cached = |arm, cache: &mut [Option<bool>]| Scope::with_arm_cache(&plan, Some(arm), cache);
-    for (index, region) in plan.regions.iter().enumerate() {
-        if region.kind != exact_plan::RegionKind::Match {
-            continue;
-        }
-        for arm in region.arms.iter() {
-            let direct = Scope::at_arm(&plan, arm);
-            for _ in 0..2 {
-                assert_eq!(cached(arm, &mut failures).frames, direct.frames);
-            }
-        }
-        assert_eq!(failures[index], Some(true));
+    let region = plan
+        .regions
+        .iter()
+        .find(|r| r.kind == exact_plan::RegionKind::Match)
+        .unwrap();
+    let arms: Vec<_> = region
+        .arms
+        .iter()
+        .map(|arm| Scope::at_arm(&plan, arm).frames[0].2)
+        .collect();
+    assert_eq!(arms, [true, false]);
+}
 
-        // Seed a different classification. Only the cached probe should see it.
-        failures[index] = Some(false);
-        let arm = region.arms.iter().next().unwrap();
-        assert_ne!(
-            cached(arm, &mut failures).frames,
-            Scope::at_arm(&plan, arm).frames
-        );
+#[test]
+fn match_scope_does_not_print_the_subject() {
+    let compiled = contract::compile(
+        r#"component App:
+  state amount = 1
+  derive tax = amount + 1
+  derive price = tax + tax
+  view:
+    column id=price.toString():
+      match some(price):
+        some(value):
+          if value > 0:
+            text value.toString()
+        none:
+          text "Unavailable"
+"#,
+    )
+    .unwrap();
+    let plan = Plan::new(&compiled);
+    let region = plan
+        .regions
+        .iter()
+        .find(|r| r.kind == exact_plan::RegionKind::Match)
+        .unwrap();
+    let scope = Scope::at_arm(&plan, region.arms.iter().next().unwrap());
+    assert!(!scope.frames[0].2);
+    assert!(!plan.facts.expr_finite.get());
+    assert!(crate::projection::props::literal(&plan, 0, exact_kernel_style::PropId::Id).is_none());
+    assert!(!plan.facts.expr_finite.get());
+}
+
+#[test]
+fn guard_probes_fold_shared_derives_and_keep_dynamic_arms() {
+    let mut source = String::from("component App:\n  state flag = false\n  derive d0 = true\n");
+    for i in 0..8 {
+        let reads = vec![format!("d{i}"); 8].join(" && ");
+        source.push_str(&format!("  derive d{} = {reads}\n", i + 1));
     }
-    assert!(failures.contains(&Some(false)));
+    source.push_str(
+        r#"  derive label = d8 ? "yes" : "no"
+  view:
+    column id=`panel-${label}-title`:
+      if d8:
+        text "Known"
+      if flag:
+        text "Unknown"
+"#,
+    );
+    let compiled = contract::compile(&source).unwrap();
+    let plan = Plan::new(&compiled);
+    assert_eq!(crate::expr::constant_guards(&plan), [(0, 0)]);
+    let scope = Scope::default().probe();
+    scope.spend(BUDGET - 64 * 1024).unwrap();
+    assert_eq!(
+        constant(&plan, plan.regions[0].subject, &scope),
+        Some(Value::Bool(true))
+    );
+    let code = plan
+        .nodes
+        .iter()
+        .find_map(|n| crate::plan::first_prop(&plan, &n, exact_kernel_style::PropId::Id))
+        .unwrap()
+        .expr;
+    let id = crate::expr::id_text(&plan, code, &scope);
+    assert!(
+        matches!(id, Some(crate::expr::IdText::Edges { prefix, suffix })
+        if prefix == "panel-" && suffix == "-title")
+    );
 }

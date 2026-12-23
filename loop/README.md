@@ -616,11 +616,12 @@ traversal and the existing work of discovering inputs and looking up receipts.
 
 On a dedicated Windows 11 desktop, start the Linux dispatcher from the
 Windows Subsystem for Linux in a checkout accessible to Windows Cargo.
-The two Windows desktop units run `cargo.exe` with the native MSVC toolchain.
+The Windows desktop units run `cargo.exe` with the native MSVC toolchain.
 Set `EXACT_WINDOWS_DESKTOP=1` only for an unlocked test session with Japanese
 input, English spelling and color emoji. The tests send system input and
-use the clipboard. Set `EXACT_WINDOWS_GPU=1` for the hardware graphics checks.
-Both units reserve `windows-desktop` and run tests serially. Missing capabilities
+use the clipboard. Set `EXACT_WINDOWS_GPU=1` for hardware graphics checks,
+including still capture of a test window.
+These units reserve `windows-desktop` and run tests serially. Missing capabilities
 appear as unmet requirements. The editing cost checks run without a desktop.
 
 ### Seeded defects

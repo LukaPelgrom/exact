@@ -863,6 +863,29 @@ fn step_held(map: &Map, step: &call_steps::Step) -> bool {
     step.modules().iter().any(held)
 }
 
+#[test]
+#[ignore = "builds release products; the hourly row runs it"]
+fn regions_link_the_literal_parser_only_with_styles() {
+    let mut mismatches = Vec::new();
+    for product_plan in &PRODUCTS {
+        let plan = plan(product_plan.contract);
+        if plan.regions.is_empty() {
+            continue;
+        }
+        let name = product_plan.name;
+        let map = product(&format!("product_{name}"), &plan.encode());
+        let bytes = map.family(&["exact_core", "style_ir", "literal", "value_in"]);
+        let styled = exact_core_link::linked_styles(&plan).is_some();
+        if (bytes != 0) != styled {
+            mismatches.push((name, styled, bytes));
+        }
+    }
+    assert!(
+        mismatches.is_empty(),
+        "product, styled, parser bytes: {mismatches:?}"
+    );
+}
+
 /// The public keyed link brings both kept rows and the unread style predicate
 /// into a conditional plan. Refuse both even if the template fits its byte bound.
 #[test]

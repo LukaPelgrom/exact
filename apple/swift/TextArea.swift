@@ -2,6 +2,8 @@ import UIKit
 
 @inline(__always) private func layoutTextMaterial<T: UIView>(_: T) {}
 
+@MainActor private func creditTextPadding(_: some UIView, _: UITextView, _: inout UIEdgeInsets) {}
+
 /// Multiline input shares controlled values and composition with UITextField (LLP 1245.000 S2).
 @MainActor
 class SceneTextArea: UITextView, TextInputView {
@@ -80,11 +82,22 @@ class SceneTextArea: UITextView, TextInputView {
     contentOffset = .zero
     textInputSetPlaceholder("", colour: nil)
   }
+  override func safeAreaInsetsDidChange() {
+    super.safeAreaInsetsDidChange()
+    syncTextPadding()
+  }
+
+  private func syncTextPadding() {
+    guard let host = textInputHost else { return }
+    var insets = host.fieldContentInsets(UInt32(clamping: tag))
+    creditTextPadding(host, self, &insets)
+    if textContainerInset != insets { textContainerInset = insets }
+  }
+
   func textInputApplyStyle(
     font: UIFont, adjustsFont: Bool, color: UIColor, alignment: NSTextAlignment?
   ) {
-    let insets = textInputHost?.fieldContentInsets(UInt32(clamping: tag)) ?? .zero
-    if textContainerInset != insets { textContainerInset = insets }
+    syncTextPadding()
     adjustsFontForContentSizeCategory = adjustsFont
     if self.font != font { self.font = font }
     if textColor != color { textColor = color }

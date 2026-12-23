@@ -93,7 +93,9 @@ fn accepts(
         }
         _ => match (want, expr, have) {
             (Ty::Enum(values), Expr::Str(value, _), _) => values.contains(value),
-            (Ty::Option(inner), Expr::Some(v, _), _) => {
+            (Ty::Option(inner), Expr::Some(v, _), _)
+                if !super::optional_chain::is_option(v, scope, shapes) =>
+            {
                 accepts(inner, v, None, scope, shapes, writer)
             }
             (Ty::BoundedList(_, n), Expr::List(xs, _), _) if xs.len() > *n as usize => false,

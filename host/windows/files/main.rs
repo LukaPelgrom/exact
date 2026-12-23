@@ -37,6 +37,7 @@ struct Entry {
     folder: bool,
     file: bool,
     size: u64,
+    modified_ms: u64,
     line: usize,
     excerpt: String,
 }
@@ -65,6 +66,7 @@ impl Page {
                     Value::Bool(entry.folder),
                     Value::Bool(entry.file),
                     Value::Number(entry.size as f64),
+                    Value::Number(entry.modified_ms as f64),
                     Value::Number(index as f64),
                     Value::Number(entry.line as f64),
                     entry.excerpt.into(),
@@ -124,14 +126,13 @@ impl Folder {
         run_with_context(&context, op, "doc:/1", None, None).map_err(|e| e.to_string())
     }
 
-    fn read(
-        &mut self,
+    fn names(
+        &self,
         id: &str,
-        page: usize,
         term: &str,
         contents: bool,
         descending: bool,
-    ) -> Result<Page, String> {
+    ) -> Result<(&str, Vec<String>), String> {
         let relative = if id.is_empty() {
             ""
         } else {
@@ -143,9 +144,8 @@ impl Folder {
         let FsResult::Names(mut names) = self.query(FsOp::ReadDir, relative, None)? else {
             return Err("Expected directory names.".into());
         };
-        let needle = term.to_lowercase();
         if contents {
-            if needle.trim().is_empty() {
+            if term.trim().is_empty() {
                 return Err("Enter text to find.".into());
             }
             names.retain(|name| {
@@ -153,12 +153,38 @@ impl Folder {
                 lower.ends_with(".md") || lower.ends_with(".txt")
             });
         } else if !term.is_empty() {
+            let needle = term.to_lowercase();
             names.retain(|name| name.to_lowercase().contains(&needle));
         }
+        #[cfg(windows)]
+        exact_windows::sort_file_names(&mut names);
+        #[cfg(not(windows))]
         names.sort_by_cached_key(|s| s.to_lowercase());
         if descending {
             names.reverse();
         }
+        Ok((relative, names))
+    }
+
+    fn read(
+        &mut self,
+        id: &str,
+        page: usize,
+        term: &str,
+        contents: bool,
+        descending: bool,
+        reveal: &str,
+    ) -> Result<Page, String> {
+        let (relative, names) = self.names(id, term, contents, descending)?;
+        let needle = contents.then(|| term.to_lowercase());
+        let page = if reveal.is_empty() {
+            page
+        } else {
+            names
+                .iter()
+                .position(|name| name == reveal)
+                .map_or(page, |i| i / PAGE)
+        };
         let total = names.len();
         let page = page.min(total.saturating_sub(1) / PAGE);
         let start = page * PAGE;
@@ -186,11 +212,11 @@ impl Folder {
             } else {
                 format!("{relative}/{name}")
             };
-            let (folder, file, size) = match self.query(FsOp::Stat, &child, None) {
-                Ok(FsResult::Stat(s)) => (s.is_directory, s.is_file, s.size),
-                _ => (false, false, 0),
+            let (folder, file, size, modified_ms) = match self.query(FsOp::Stat, &child, None) {
+                Ok(FsResult::Stat(s)) => (s.is_directory, s.is_file, s.size, s.modified_ms),
+                _ => (false, false, 0, 0),
             };
-            let (line, excerpt) = if contents {
+            let (line, excerpt) = if let Some(needle) = &needle {
                 if !file || size > TEXT_BYTES as u64 {
                     skipped += 1;
                     continue;
@@ -199,7 +225,7 @@ impl Folder {
                     skipped += 1;
                     continue;
                 };
-                let Some(hit) = first_hit(&text, &needle) else {
+                let Some(hit) = first_hit(&text, needle) else {
                     continue;
                 };
                 hit
@@ -218,6 +244,7 @@ impl Folder {
                 folder,
                 file,
                 size,
+                modified_ms,
                 line,
                 excerpt,
             });
@@ -277,15 +304,18 @@ impl Folder {
 
     fn worker(mut self) -> Result<DirectoryCalls, String> {
         let (send, recv) = mpsc::sync_channel::<(Request, Answer)>(2);
-        let calls = DirectoryCalls(send, PicturePreview::default());
+        let calls = DirectoryCalls(send, PicturePreview::local_files());
         let preview = calls.1.clone();
         std::thread::Builder::new()
             .name("Directory".into())
             .spawn(move || {
                 for (request, answer) in recv {
                     let result = match request {
-                        Request::Folder(key, page, term, contents, descending) => self
-                            .read(&key, page, &term, contents, descending)
+                        Request::Overview(key, term, descending) => self
+                            .names(&key, &term, false, descending)
+                            .and_then(|(_, names)| name_list(names)),
+                        Request::Folder(key, page, term, contents, descending, reveal) => self
+                            .read(&key, page, &term, contents, descending, &reveal)
                             .map(Page::value),
                         Request::Text(key) => self.text(&key).map(Value::from),
                         Request::Picture(key) => self.picture(&key, &preview),
@@ -299,6 +329,13 @@ impl Folder {
             .map_err(|e| e.to_string())?;
         Ok(calls)
     }
+}
+
+fn name_list(names: Vec<String>) -> Result<Value, String> {
+    if names.len() > 8192 || names.iter().map(|s| s.len() + 4).sum::<usize>() > 1 << 20 {
+        return Err("Use the page controls to browse this folder.".into());
+    }
+    Ok(Value::list(names.into_iter().map(Value::from).collect()))
 }
 
 fn first_hit(text: &str, needle: &str) -> Option<(usize, String)> {
@@ -341,7 +378,8 @@ fn first_hit(text: &str, needle: &str) -> Option<(usize, String)> {
 }
 
 enum Request {
-    Folder(String, usize, String, bool, bool),
+    Folder(String, usize, String, bool, bool, String),
+    Overview(String, String, bool),
     Text(String),
     Picture(String),
     Thumbnails(Vec<String>),
@@ -350,10 +388,22 @@ enum Request {
 struct DirectoryCalls(mpsc::SyncSender<(Request, Answer)>, PicturePreview);
 
 impl Sources for DirectoryCalls {
+    const FULL_SCREEN: bool = true;
+    const DRAG_TEXT: bool = true;
+    const COMMAND_BUTTONS: bool = true;
+    const SCROLL_BUTTONS: bool = true;
+    const ROOT_ARROWS: bool = true;
+    const BUTTON_KEYS: bool = true;
     #[cfg(windows)]
     const OPEN_FOLDER: Option<fn(&Path) -> Result<(), String>> = Some(open_window);
     const SINGLE_INPUT: bool = true;
-    const NAMES: &'static [&'static str] = &["folder", "fileText", "filePicture", "thumbnails"];
+    const NAMES: &'static [&'static str] = &[
+        "folder",
+        "folderNames",
+        "fileText",
+        "filePicture",
+        "thumbnails",
+    ];
     const MANIFEST: Option<&'static str> = Some(include_str!("../../../apps/files/app.json"));
 
     fn preview(&self) -> Option<&PicturePreview> {
@@ -379,13 +429,22 @@ impl Calls for DirectoryCalls {
     fn call(&mut self, name: &str, args: &[Value], answer: Answer) {
         let key = args.first().and_then(Value::as_str);
         let request = match (name, key, args) {
+            ("folderNames", Some(key), [_, term, Value::Bool(descending), Value::Number(_)]) => {
+                let Some(term) = term.as_str().filter(|s| s.encode_utf16().count() <= 128) else {
+                    return answer.give(Err("Expected a folder search term.".into()));
+                };
+                Request::Overview(key.to_owned(), term.to_owned(), *descending)
+            }
             (
                 "folder",
                 Some(key),
-                [_, Value::Number(page), term, Value::Bool(contents), Value::Bool(descending), Value::Number(_)],
+                [_, Value::Number(page), term, Value::Bool(contents), Value::Bool(descending), Value::Number(_), reveal],
             ) if *page >= 0. && page.fract() == 0. => {
                 let Some(term) = term.as_str().filter(|s| s.encode_utf16().count() <= 128) else {
                     return answer.give(Err("Expected a folder search term.".into()));
+                };
+                let Some(reveal) = reveal.as_str().filter(|s| s.len() <= 1024) else {
+                    return answer.give(Err("Expected a name from the folder.".into()));
                 };
                 Request::Folder(
                     key.to_owned(),
@@ -393,6 +452,7 @@ impl Calls for DirectoryCalls {
                     term.to_owned(),
                     *contents,
                     *descending,
+                    reveal.to_owned(),
                 )
             }
             ("fileText", Some(key), [_]) => Request::Text(key.to_owned()),
@@ -485,14 +545,5 @@ fn launch() -> Result<(), String> {
 
 #[cfg(windows)]
 fn main() -> Result<(), String> {
-    use windows::core::{w, HSTRING};
-    use windows::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONERROR};
-    launch().inspect_err(|error| unsafe {
-        MessageBoxW(
-            None,
-            &HSTRING::from(error.as_str()),
-            w!("Files"),
-            MB_ICONERROR,
-        );
-    })
+    exact_windows::run_desktop("Files", launch)
 }

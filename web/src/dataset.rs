@@ -385,7 +385,9 @@ pub(crate) fn guard_resource_turn(
     } else {
         js.push_str(turn);
     }
-    let mark_failed = "resource.pending=false;resource.failed=true;resource.failure=['error',turn.error.message,'']";
+    let handled =
+        crate::resource::sources::handle_length(plan, "resources.indexOf(resource)", false);
+    let mark_failed = format!("{handled}resource.pending=false;resource.failed=true;resource.failure=['error',turn.error.message,'']");
     let fail = format!("const fail=()=>{{{mark_failed}}};turn(fail)==='CommitRefused'&&fail()");
     let recover = if plan.resources.is_empty() {
         format!("{{{fail}}}return verdict;")

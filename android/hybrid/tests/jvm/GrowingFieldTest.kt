@@ -92,11 +92,13 @@ internal fun testGrowingFieldSizing() {
     )
 
     // The scene rounds the whole two-line box once, including at a fractional density.
-    requireHybridEquals(Int.MAX_VALUE, growingLineLimit(24, 18, 12f), "two tight lines fit")
-    requireHybridEquals(Int.MAX_VALUE, growingLineLimit(105, 53, 52.5f), "two lines fit at 420 dpi")
-    requireHybridEquals(Int.MAX_VALUE, growingLineLimit(94, 49, 47.25f), "rounded padding leaves two 47 px lines")
-    requireHybridEquals(1, growingLineLimit(30, 20, 20f), "a capped field hides a partial line")
-    requireHybridEquals(1, growingLineLimit(24, 18, 0f), "a fixed field keeps its natural pitch")
+    requireHybridEquals(Int.MAX_VALUE, growingLineLimit(24, 12f, true), "two tight lines fit")
+    requireHybridEquals(Int.MAX_VALUE, growingLineLimit(105, 52.5f, true), "two lines fit at 420 dpi")
+    requireHybridEquals(Int.MAX_VALUE, growingLineLimit(94, 47.25f, true), "rounded padding leaves two 47 px lines")
+    requireHybridEquals(1, growingLineLimit(30, 20f, true), "a capped field hides a partial line")
+    requireHybridEquals(Int.MAX_VALUE, growingLineLimit(103, 52f, true), "a one-pixel rounding loss still fits")
+    requireHybridEquals(1, growingLineLimit(102, 52f, true), "a two-pixel shortfall clips the second line")
+    requireHybridEquals(1, growingLineLimit(103, 52f, false), "a fixed field requires two whole lines")
     requireHybridEquals(4f, computeLineSpacingAddPx(20f, 2.625f, 49), "line spacing uses whole pixel advances")
     requireHybridEquals(
         12f,

@@ -1,43 +1,11 @@
 //! Compiles the availability shim and prebaked indexed-indirect clamp kernel on
 //! Apple targets, at the executor's admitted minimum system (LLP 1187 D2, D7).
-use std::{
-    path::{Path, PathBuf},
-    process::Command,
-};
+use std::path::PathBuf;
+
+mod metal_tool;
 
 fn run_metal_tool(sdk: &str, args: &[&str]) {
-    let mut command = match std::env::var_os("EXACT_METAL_TOOLCHAIN") {
-        Some(tools) => {
-            let key = format!("EXACT_METAL_SDK_{}", sdk.to_uppercase());
-            println!("cargo:rerun-if-env-changed={key}");
-            let root = std::env::var_os(&key).unwrap_or_else(|| {
-                panic!(
-                    "EXACT_METAL_TOOLCHAIN is set and {key} is not; \
-                     fix: set it to `xcrun --sdk {sdk} --show-sdk-path`"
-                )
-            });
-            let (tool, rest) = args.split_first().expect("Metal tool name");
-            let mut command = Command::new(Path::new(&tools).join(tool));
-            command.args(rest).env("SDKROOT", root);
-            command
-        }
-        None => {
-            let mut command = Command::new("xcrun");
-            command.args(["--sdk", sdk]).args(args);
-            command
-        }
-    };
-    let output = command
-        .output()
-        .unwrap_or_else(|e| panic!("failed to run Metal tool {sdk} {args:?}: {e}"));
-    if !output.status.success() {
-        panic!(
-            "Metal tool --sdk {sdk} {} failed ({}): {}",
-            args.join(" "),
-            output.status,
-            String::from_utf8_lossy(&output.stderr)
-        );
-    }
+    metal_tool::run(sdk, args, |key| std::env::var_os(key)).unwrap_or_else(|e| panic!("{e}"));
 }
 
 fn compile_clamp_kernel(os: &str, sim: bool, macabi: bool) {

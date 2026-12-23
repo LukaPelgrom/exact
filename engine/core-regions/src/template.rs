@@ -2,7 +2,7 @@
 use super::Budget;
 use alloc::rc::Rc;
 use alloc::{boxed::Box, format, string::String, vec, vec::Vec};
-use core::cell::RefCell;
+use core::cell::{Cell, OnceCell, RefCell};
 use exact_core::keyed::{
     instances::{Context, Instances, LocalWrites},
     schedule::{Group, Place, Site, Topology},
@@ -14,9 +14,10 @@ use exact_plan::{BindingsId, NodesId, Opcode, Plan, RegionKind, SlotsId, Value};
 
 mod components;
 mod leaves;
+mod selectors;
 mod store;
 pub use components::{component_fills, component_scopes, Call, ComponentScope};
-pub use leaves::{LeafBinding, LeafBindingPlan};
+pub use leaves::{LeafBinding, LeafBindingPlan, RetainedLabel};
 pub(crate) use store::{eval_literal, ExecBody};
 
 type Body = Vec<Step>;
@@ -43,11 +44,42 @@ pub struct Forest {
     bodies: RefCell<store::StepArena>,
     nodes: RefCell<Declarations<BindingsId>>,
     regions: RefCell<Sparse<crate::Region<u32>>>,
-    scopes: Vec<u32>,
+    selectors: OnceCell<Box<selectors::Cache>>,
+    scopes: Box<[u32]>,
     calls: RefCell<Sparse<Rc<Call>>>,
     initializers: Vec<(u32, SlotsId)>,
-    scoped_arms: Vec<u64>,
+    arms: ArmFlags,
+    unread: Option<fn(&exact_plan::BindingsRow) -> bool>,
 }
+
+// Two bits per arm. A small forest keeps both sets in the first word.
+struct ArmFlags {
+    first: Cell<u64>,
+    rest: Box<[Cell<u64>]>,
+}
+
+impl ArmFlags {
+    const SCOPED: u64 = 1;
+    const CHECKED: u64 = 2;
+
+    fn word(&self, arm: usize) -> &Cell<u64> {
+        match arm / 32 {
+            0 => &self.first,
+            i => &self.rest[i - 1],
+        }
+    }
+
+    fn has(&self, arm: usize, flag: u64) -> bool {
+        self.word(arm).get() & (flag << (2 * (arm % 32))) != 0
+    }
+
+    fn mark(&self, arm: usize, flag: u64) -> bool {
+        let word = self.word(arm);
+        let mask = flag << (2 * (arm % 32));
+        word.replace(word.get() | mask) & mask == 0
+    }
+}
+
 type Lower = fn(&[u8]) -> Result<Body, String>;
 /// An occurrence of a keyed region: its identity among the region's keys, its item, the
 /// bytes its key charges to the render's budget, and whether its key read nothing but its
@@ -203,27 +235,7 @@ impl Scope for CallerScope<'_> {
         super::read_slot(self.context, self.base, self.track_owned, id, pc)
     }
     crate::forward_reads!(base);
-    fn cut(&self, region: Option<u32>) -> Option<u16> {
-        self.context.cut(region)
-    }
-    fn bound(&self, depth: u16, pc: usize) -> Result<Value, Trap> {
-        self.context
-            .bound(depth)
-            .cloned()
-            .ok_or(Trap::BadScope { pc, depth })
-    }
-    fn item(&self, depth: u16, pc: usize) -> Result<Value, Trap> {
-        self.context
-            .item(depth)
-            .map(|(v, _)| v.clone())
-            .ok_or(Trap::BadScope { pc, depth })
-    }
-    fn index(&self, depth: u16, pc: usize) -> Result<Value, Trap> {
-        self.context
-            .item(depth)
-            .map(|(_, i)| Value::Number(i as f64))
-            .ok_or(Trap::BadScope { pc, depth })
-    }
+    exact_core_eval::context_reads!();
 }
 
 /// The frame of an enclosing arm: its region, item, index and lexical context.
@@ -617,7 +629,6 @@ impl Template {
     }
 
     pub fn lower_forest(self, p: &Plan, lower: Lower) -> Result<Forest, String> {
-        store::validate_bodies(&self, p, lower)?;
         let root_rows_region = sole(&self.tree, p, self.tree.root);
         let mut initializers: Vec<(u32, SlotsId)> = p
             .slots
@@ -627,27 +638,33 @@ impl Template {
             .collect();
         // Slots of different owners can be interleaved. Each arm reads in slot order.
         initializers.sort_unstable_by_key(|&(arm, slot)| (arm, slot));
-        let scoped_arms = scoped_arms(p, &self.scopes, &initializers);
-        Ok(Forest {
+        let arms = arm_flags(p, &self.scopes, &initializers);
+        let forest = Forest {
             tree: self.tree,
             root_rows_region,
             resolver: self.resolver,
             bodies: RefCell::new(store::StepArena::new(lower)),
             nodes: RefCell::default(),
             regions: RefCell::default(),
+            selectors: OnceCell::new(),
             scopes: self.scopes.into_iter().map(ComponentScope::pack).collect(),
             calls: RefCell::default(),
             initializers,
-            scoped_arms,
-        })
+            arms,
+            unread: self.unread,
+        };
+        forest.validate_bodies(p, forest.tree.root)?;
+        Ok(forest)
     }
 }
 
 // Arms that own local slots, enclose a handler, pass a slot fill, or curry an action prop
 // need a retained frame in `Context`; stateless read-only arms skip frame allocation.
-fn scoped_arms(p: &Plan, scopes: &[ComponentScope], initializers: &[(u32, SlotsId)]) -> Vec<u64> {
-    let mut marked = Vec::new();
-    let len = p.arms.len();
+fn arm_flags(p: &Plan, scopes: &[ComponentScope], initializers: &[(u32, SlotsId)]) -> ArmFlags {
+    let arms = ArmFlags {
+        first: Cell::new(0),
+        rest: vec![Cell::new(0); p.arms.len().saturating_sub(1) / 32].into_boxed_slice(),
+    };
     let roots = p
         .nodes
         .iter()
@@ -668,16 +685,16 @@ fn scoped_arms(p: &Plan, scopes: &[ComponentScope], initializers: &[(u32, SlotsI
         );
     for start in roots {
         for arm in core::iter::successors(Some(start), |&a| p.region(p.arm(a).region).arm) {
-            if !store::mark_bit(&mut marked, len, arm.0 as usize) {
+            if !arms.mark(arm.0 as usize, ArmFlags::SCOPED) {
                 break;
             }
         }
     }
     // Mark local owners last so an owner cannot stop a handler's ancestor walk.
     for &(arm, _) in initializers {
-        store::mark_bit(&mut marked, len, arm as usize);
+        arms.mark(arm as usize, ArmFlags::SCOPED);
     }
-    marked
+    arms
 }
 
 fn only_site(tree: &Topology, group: Group) -> Option<Site> {
@@ -704,9 +721,11 @@ fn sole(tree: &Topology, p: &Plan, group: Group) -> Option<u32> {
 
 impl Forest {
     pub(super) fn scoped(&self, arm: usize) -> bool {
-        self.scoped_arms
-            .get(arm >> 6)
-            .is_some_and(|w| (w >> (arm & 63)) & 1 != 0)
+        self.arms.has(arm, ArmFlags::SCOPED)
+    }
+
+    fn checked(&self, id: u32) -> bool {
+        self.arms.has(id as usize, ArmFlags::CHECKED)
     }
 
     pub fn render(

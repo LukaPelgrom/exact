@@ -32,55 +32,88 @@ pub(super) fn minus(a: TableCounters, b: TableCounters) -> TableCounters {
 /// The plans the seeded defects run on: flat, routed, sized to content and refusing.
 const MATRIX: [Variant; 4] = [Variant::Rows, Variant::Keyed, Variant::Wide, Variant::Trap];
 
+impl Config {
+    pub(super) fn new(
+        oracles: impl IntoIterator<Item = &'static str>,
+        defect: Option<&'static str>,
+    ) -> Self {
+        Self {
+            oracles: oracles.into_iter().collect(),
+            defect,
+        }
+    }
+}
+
+pub(super) fn slot_value(
+    e: &CoreEngine,
+    matches: impl Fn(&str) -> bool,
+) -> Option<&exact_plan::Value> {
+    let session = e.session.as_ref()?;
+    let mut slots = e.plan.slots.iter();
+    let i = slots.position(|row| matches(e.plan.str(row.name)))?;
+    session.slot(exact_plan::SlotsId(i as u32))
+}
+
+pub(super) fn state_campaign(
+    variant: Variant,
+    defect: Option<&'static str>,
+) -> (Vec<String>, Stats, u64) {
+    let config = Config::new(["state"], defect);
+    campaign(&[variant], 3, 200, 7, &config, false)
+}
+
+fn check_seeds(notes: bool, claims: &[(&'static str, &'static str)]) {
+    let run = |config: &Config| {
+        if notes {
+            notes::campaign(3, 200, 7, config, false).0
+        } else {
+            campaign(&MATRIX, 3, 200, 7, config, false).0
+        }
+    };
+    let mut missed = vec![];
+    for &(defect, oracle) in claims {
+        // The cost oracle reads counters only development builds keep.
+        let enabled = oracle != "cost" || cfg!(debug_assertions);
+        let caught = enabled && !run(&Config::new([oracle], Some(defect))).is_empty();
+        if notes {
+            println!("SEED notes {defect} caught by {oracle}: {caught}");
+        } else {
+            let found: Vec<_> = caught.then_some(oracle).into_iter().collect();
+            println!("SEED {defect} caught by {found:?}");
+        }
+        if enabled && !caught {
+            let suffix = if notes { " on Notes" } else { "" };
+            missed.push(format!("{defect} is not refused by {oracle}{suffix}"));
+        }
+    }
+    assert!(missed.is_empty(), "{missed:#?}");
+}
+
 /// The oracle each defect seeded in the revision builder and the publisher's kept
 /// projection is claimed for, run alone, must refuse it.
 #[test]
 fn each_oracle_refuses_its_seeded_defect() {
-    let claimed: [(&str, &[&str]); 12] = [
-        ("unshifted", &["state"]),
-        ("rebuild-siblings", &["cost"]),
+    let claimed = [
+        ("unshifted", "state"),
+        ("rebuild-siblings", "cost"),
         // Records out of the comparison's order apply to the same scene: only the bytes
         // differ.
-        ("unordered", &["revision"]),
-        ("full-projection", &["cost"]),
-        ("drop-row", &["state"]),
-        ("refusal-drops-projection", &["refusal"]),
+        ("unordered", "revision"),
+        ("full-projection", "cost"),
+        ("drop-row", "state"),
+        ("refusal-drops-projection", "refusal"),
         // A removed row's entry left in the published-row index.
-        ("stale-index", &["state"]),
-        ("refusal-forgets-root", &["refusal"]),
-        ("spent-drops-projection", &["refusal"]),
-        ("misnumbered", &["revision"]),
+        ("stale-index", "state"),
+        ("refusal-forgets-root", "refusal"),
+        ("spent-drops-projection", "refusal"),
+        ("misnumbered", "revision"),
         // The fresh session publishes its first rows by a whole projection, so it does not
         // share a defect of the builder that both sessions would otherwise run.
-        ("drop-fresh-side", &["state"]),
+        ("drop-fresh-side", "state"),
         // An idle or blocked take that projects anyway.
-        ("blocked-walk", &["cost"]),
+        ("blocked-walk", "cost"),
     ];
-    let mut missed = vec![];
-    for (defect, oracles) in claimed {
-        // The cost oracle reads counters only development builds keep.
-        let oracles: Vec<&str> = (oracles.iter().copied())
-            .filter(|&o| o != "cost" || cfg!(debug_assertions))
-            .collect();
-        let mut caught = vec![];
-        for oracle in oracles.iter().copied() {
-            let config = Config {
-                oracles: [oracle].into_iter().collect(),
-                defect: Some(defect),
-            };
-            let (report, ..) = campaign(&MATRIX, 3, 200, 7, &config, false);
-            if !report.is_empty() {
-                caught.push(oracle);
-            }
-        }
-        println!("SEED {defect} caught by {caught:?}");
-        for o in &oracles {
-            if !caught.contains(o) {
-                missed.push(format!("{defect} is not refused by {o}"));
-            }
-        }
-    }
-    assert!(missed.is_empty(), "{missed:#?}");
+    check_seeds(false, &claimed);
 }
 
 /// On the routed plan, a navigation that keeps the URL and entries projected before it is
@@ -88,17 +121,9 @@ fn each_oracle_refuses_its_seeded_defect() {
 /// them anew.
 #[test]
 fn a_stale_route_projection_is_refused() {
-    let config = Config {
-        oracles: ["state"].into_iter().collect(),
-        defect: Some("stale-route"),
-    };
-    let (report, ..) = campaign(&[Variant::Routed], 3, 200, 7, &config, false);
+    let (report, ..) = state_campaign(Variant::Routed, Some("stale-route"));
     assert!(!report.is_empty(), "the stale route projection passes");
-    let clean = Config {
-        oracles: ["state"].into_iter().collect(),
-        defect: None,
-    };
-    let (report, ..) = campaign(&[Variant::Routed], 3, 200, 7, &clean, false);
+    let (report, ..) = state_campaign(Variant::Routed, None);
     assert!(report.is_empty(), "{report:?}");
 }
 
@@ -107,11 +132,7 @@ fn a_stale_route_projection_is_refused() {
 /// session under test.
 #[test]
 fn an_inert_back_is_refused() {
-    let config = Config {
-        oracles: ["state"].into_iter().collect(),
-        defect: Some("inert-back"),
-    };
-    let (report, ..) = campaign(&[Variant::Routed], 3, 200, 7, &config, false);
+    let (report, ..) = state_campaign(Variant::Routed, Some("inert-back"));
     assert!(!report.is_empty(), "the inert Back passes");
 }
 
@@ -121,10 +142,7 @@ fn an_inert_back_is_refused() {
 #[test]
 fn the_first_rows_are_held_to_a_whole_projection() {
     let plan = contract::compile(&source(Variant::Rows)).unwrap();
-    let config = Config {
-        oracles: ["state"].into_iter().collect(),
-        defect: Some("drop-fresh-side"),
-    };
+    let config = Config::new(["state"], Some("drop-fresh-side"));
     let rows = vec![(1, "a".to_string()), (2, "b".to_string())];
     let steps = [Step::List(0, rows, "first"), Step::Settle];
     let found = replay(Variant::Rows, &plan, &steps, &config);
@@ -141,22 +159,7 @@ fn each_notes_oracle_refuses_its_seeded_defect() {
         ("misnumbered", "revision"),
         ("stale-index", "state"),
     ];
-    let mut missed = vec![];
-    for (defect, oracle) in claimed {
-        let config = Config {
-            oracles: [oracle].into_iter().collect(),
-            defect: Some(defect),
-        };
-        let (report, ..) = notes::campaign(3, 200, 7, &config, false);
-        println!(
-            "SEED notes {defect} caught by {oracle}: {}",
-            !report.is_empty()
-        );
-        if report.is_empty() {
-            missed.push(format!("{defect} is not refused by {oracle} on Notes"));
-        }
-    }
-    assert!(missed.is_empty(), "{missed:#?}");
+    check_seeds(true, &claimed);
 }
 
 /// One short generated sequence on every plan with every oracle: the blocking pass.
@@ -176,10 +179,7 @@ fn a_short_generated_pass_on_every_plan() {
 /// The count changes a child text while the child's key and position stand.
 #[test]
 fn pressing_one_counter_compares_its_child_once() {
-    let config = Config {
-        oracles: ORACLES.into_iter().collect(),
-        defect: None,
-    };
+    let config = Config::new(ORACLES, None);
     for variant in [Variant::Rows, Variant::Keyed] {
         let plan = contract::compile(&source(variant)).unwrap();
         let mut live = Live::new(&plan, variant, &config);
@@ -196,6 +196,45 @@ fn pressing_one_counter_compares_its_child_once() {
     }
 }
 
+fn replace_list(live: &mut Live<'_>, first: Vec<Row>, next: Vec<Row>, labels: [&'static str; 2]) {
+    for step in [
+        Step::List(0, first, labels[0]),
+        Step::Settle,
+        Step::Refresh,
+        Step::Patched(0),
+        Step::List(0, next, labels[1]),
+    ] {
+        live.run(&step);
+    }
+}
+
+fn nested_edit(
+    live: &mut Live<'_>,
+    k: i64,
+    case: &str,
+    labels: [&'static str; 2],
+) -> TableCounters {
+    // Group 0 holds k rows. Group 1 holds a single row.
+    let big: Vec<Row> = (1..=k).map(|i| (4 * i, format!("r {i}"))).collect();
+    let mut first = big.clone();
+    let mut next = big;
+    if case == "kept-between" {
+        // Add group 3 before group 0 and group 1 after it.
+        next.insert(0, (3, "c".into()));
+    } else {
+        // Group 0 moves before group 1, with or without an appended row.
+        first.insert(0, (1, "a".into()));
+    }
+    if case != "move-past" {
+        next.push((4 * (k + 1), "new".into()));
+    }
+    next.push((1, "a".into()));
+    replace_list(live, first, next, labels);
+    let before = live.table();
+    live.run(&Step::Take);
+    minus(live.table(), before)
+}
+
 /// A nested plan's group kept between two inserted groups while a row joins it, and a
 /// one-row group moved past a large one: each revision's work at each size.
 #[test]
@@ -205,36 +244,7 @@ fn probe_nested_sizes() {
     for k in [10i64, 100, 1000] {
         for case in ["kept-between", "move-past", "move-and-append"] {
             let mut live = Live::new(&plan, Variant::Nested, &Config::default());
-            // Group 0 holds k rows; group 1 one row.
-            let big: Vec<Row> = (1..=k).map(|i| (4 * i, format!("r {i}"))).collect();
-            let first = match case {
-                "kept-between" => big.clone(),
-                _ => [vec![(1, "a".to_string())], big.clone()].concat(),
-            };
-            live.run(&Step::List(0, first, "probe"));
-            live.run(&Step::Settle);
-            let next = match case {
-                // Group 3 before, group 1 after, and a row at the end of group 0.
-                "kept-between" => [
-                    vec![(3, "c".to_string())],
-                    big.clone(),
-                    vec![(4 * (k + 1), "new".to_string()), (1, "a".to_string())],
-                ]
-                .concat(),
-                "move-past" => [big.clone(), vec![(1, "a".to_string())]].concat(),
-                // Group 0 moves before group 1 and a row joins its end.
-                _ => [
-                    big.clone(),
-                    vec![(4 * (k + 1), "new".to_string()), (1, "a".to_string())],
-                ]
-                .concat(),
-            };
-            live.run(&Step::Refresh);
-            live.run(&Step::Patched(0));
-            live.run(&Step::List(0, next, "probe"));
-            let before = live.table();
-            live.run(&Step::Take);
-            let w = minus(live.table(), before);
+            let w = nested_edit(&mut live, k, case, ["probe"; 2]);
             let c = live.held.as_ref().map_or(0, changed);
             println!(
                 "PROBE nested {case} k {k}: changed {c} sites {} entries {} whole {} shifted {}",
@@ -256,43 +266,14 @@ fn probe_nested_sizes() {
 /// a rebuild's, and is built from the change, with no whole projection.
 fn nested_runs(defect: Option<&'static str>) -> Vec<String> {
     let plan = contract::compile(&source(Variant::Nested)).unwrap();
-    let k = 10;
-    let big: Vec<Row> = (1..=k).map(|i| (4 * i, format!("r {i}"))).collect();
-    let joined = (4 * (k + 1), "new".to_string());
-    let cases = [
-        (
-            big.clone(),
-            [
-                vec![(3, "c".into())],
-                big.clone(),
-                vec![joined.clone(), (1, "a".into())],
-            ]
-            .concat(),
-        ),
-        (
-            [vec![(1, "a".into())], big.clone()].concat(),
-            [big.clone(), vec![joined.clone(), (1, "a".into())]].concat(),
-        ),
-    ];
     let config = Config {
         defect,
         ..Config::default()
     };
     let mut found = vec![];
-    for (first, next) in cases {
+    for case in ["kept-between", "move-and-append"] {
         let mut live = Live::new(&plan, Variant::Nested, &config);
-        for step in [
-            Step::List(0, first, "first"),
-            Step::Settle,
-            Step::Refresh,
-            Step::Patched(0),
-            Step::List(0, next, "next"),
-        ] {
-            live.run(&step);
-        }
-        let before = live.table();
-        live.run(&Step::Take);
-        let whole = minus(live.table(), before).whole_projections;
+        let whole = nested_edit(&mut live, 10, case, ["first", "next"]).whole_projections;
         live.run(&Step::Settle);
         found.extend(live.failures.iter().map(|f| format!("{f:?}")));
         if whole > 0 {
@@ -324,14 +305,10 @@ fn a_parent_split_into_many_runs_installs_in_one_pass() {
     for n in [10i64, 1000] {
         let mut live = Live::new(&plan, Variant::Rows, &Config::default());
         let rows: Vec<Row> = (1..=n).map(|i| (2 * i, format!("r {i}"))).collect();
-        live.run(&Step::List(0, rows.clone(), "first"));
-        live.run(&Step::Settle);
         let between = (rows.iter())
             .flat_map(|r| [(2 * r.0 - 1, "x".to_string()), r.clone()])
             .collect();
-        for step in [Step::Refresh, Step::Patched(0), Step::List(0, between, "x")] {
-            live.run(&step);
-        }
+        replace_list(&mut live, rows, between, ["first", "x"]);
         let before = live.table();
         live.run(&Step::Take);
         let w = minus(live.table(), before);
@@ -362,23 +339,13 @@ fn probe_move_head_to_tail_time() {
     let plan = contract::compile(&source(Variant::Rows)).unwrap();
     let n = 10_000i64;
     let mut best = u128::MAX;
+    let quiet = Config::new([], None);
     for _ in 0..5 {
-        let mut live = Live::new(
-            &plan,
-            Variant::Rows,
-            &Config {
-                oracles: BTreeSet::new(),
-                defect: None,
-            },
-        );
+        let mut live = Live::new(&plan, Variant::Rows, &quiet);
         let rows: Vec<Row> = (1..=n).map(|i| (i, format!("r {i}"))).collect();
-        live.run(&Step::List(0, rows.clone(), "probe"));
-        live.run(&Step::Settle);
-        let mut moved = rows[1..].to_vec();
-        moved.push(rows[0].clone());
-        live.run(&Step::Refresh);
-        live.run(&Step::Patched(0));
-        live.run(&Step::List(0, moved, "probe"));
+        let mut moved = rows.clone();
+        moved.rotate_left(1);
+        replace_list(&mut live, rows, moved, ["probe"; 2]);
         let t = std::time::Instant::now();
         live.run(&Step::Take);
         best = best.min(t.elapsed().as_micros());
@@ -426,25 +393,14 @@ impl<const FIELD: u16> Frozen<FIELD> {
 #[test]
 fn the_fresh_box_refuses_each_frozen_style_rule_on_its_own_edit() {
     let p = contract::compile(&source(Variant::Styled)).unwrap();
-    let config = Config {
-        oracles: ["state"].into_iter().collect(),
-        defect: None,
-    };
+    let config = Config::new(["state"], None);
+    use StyleId::*;
     for (edge, styles) in [
-        ("width", &Frozen::<{ StyleId::Width as u16 }>::STYLES),
-        (
-            "background",
-            &Frozen::<{ StyleId::BackgroundColor as u16 }>::STYLES,
-        ),
-        (
-            "shadow layers",
-            &Frozen::<{ StyleId::BoxShadow as u16 }>::STYLES,
-        ),
-        ("tint", &Frozen::<{ StyleId::TintColor as u16 }>::STYLES),
-        (
-            "scoped ink",
-            &Frozen::<{ StyleId::TextColor as u16 }>::STYLES,
-        ),
+        ("width", &Frozen::<{ Width as u16 }>::STYLES),
+        ("background", &Frozen::<{ BackgroundColor as u16 }>::STYLES),
+        ("shadow layers", &Frozen::<{ BoxShadow as u16 }>::STYLES),
+        ("tint", &Frozen::<{ TintColor as u16 }>::STYLES),
+        ("scoped ink", &Frozen::<{ TextColor as u16 }>::STYLES),
     ] {
         for seeded in [false, true] {
             let links = if seeded {

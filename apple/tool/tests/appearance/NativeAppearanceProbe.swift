@@ -26,6 +26,7 @@ final class Snapshot {
     acceptedEditor?.0 == id && acceptedEditor?.1 == generation
   }
   func inert(_ id: UInt32) -> Bool { inertNodes.contains(id) }
+  func fieldInert(_ id: UInt32) -> Bool { inert(id) }
   func row<T>(_ id: UInt32, _ table: SceneTable) -> T? {
     effects[id] as? T
   }
@@ -42,6 +43,22 @@ final class SessionView: UIView {
   var views: [UInt32: UIView] = [:]
   var layers: [UInt32: CALayer] = [:]
   func isNonInteractiveTextView(_ view: UIView) -> Bool { view is UILabel }
+}
+
+protocol TextInputView: UIView, UITextInput {
+  var textInputHost: SessionView? { get }
+  var textInputIsEnabled: Bool { get }
+}
+final class Editor: UITextField, TextInputView {
+  weak var textInputHost: SessionView?
+  var textInputIsEnabled: Bool { isEnabled }
+  override var canBecomeFirstResponder: Bool { true }
+  override func becomeFirstResponder() -> Bool { true }
+}
+final class KeyWindow: UIWindow { override var isKeyWindow: Bool { true } }
+enum KeyboardHost {
+  static func firstResponder(in _: UIView) -> UIView? { nil }
+  static func owns(_: UIView, in _: SessionView) -> Bool { false }
 }
 
 @main
@@ -131,6 +148,53 @@ struct NativeAppearanceMain {
     host.views[5] = ordinary
     host.applyNativeAppearances([5], [])
     check(!ordinary.isUserInteractionEnabled, "an inert document field accepted interaction")
+
+    // A floating bar passes touches through its margins and still holds a live editor.
+    let window = KeyWindow(frame: host.bounds)
+    window.isHidden = false
+    window.addSubview(host)
+    let (bar6, panel7, field8) = (SceneBox(), SceneBox(), Editor())
+    for (id, view) in [(6, bar6), (7, panel7), (8, field8)] as [(UInt32, UIView)] {
+      s.nodes[id] = ExactSceneNode(generation: 1)
+      (host.views[id], view.tag) = (view, Int(id))
+    }
+    (bar6.host, panel7.host, field8.textInputHost) = (host, host, host)
+    let native = UIView()
+    host.addSubview(bar6)
+    bar6.addSubview(native)
+    native.addSubview(panel7)
+    panel7.addSubview(field8)
+    func focuses() -> Bool {
+      host.applyNativeAppearances([6, 7, 8], [])
+      return host.focusEditor(8)
+    }
+    check(focuses(), "an ordinary editor refused focus")
+    host.alpha = 0
+    check(focuses(), "a container fading in refused focus")
+    host.alpha = 1
+    s.effects[6] = ExactSceneEffect(interactive: 0)
+    check(focuses() && !bar6.isUserInteractionEnabled, "a pass-through ancestor refused focus")
+    s.nodes[7]?.flags = SceneFlag.disabled
+    check(!focuses(), "a disabled ancestor accepted focus")
+    s.nodes[7]?.flags = 0
+    s.nodes[6]?.flags = SceneFlag.disabled
+    check(!focuses(), "a disabled pass-through ancestor accepted focus")
+    s.nodes[6]?.flags = 0
+    for covered: UInt32 in [6, 7] {
+      s.inertNodes.insert(covered)
+      check(!focuses(), "an inert ancestor accepted focus")
+      s.inertNodes.remove(covered)
+    }
+    bar6.isHidden = true
+    check(!focuses(), "a hidden ancestor accepted focus")
+    bar6.isHidden = false
+    for container in [host, native] {
+      container.isUserInteractionEnabled = false
+      check(!focuses(), "a disabled native container accepted focus")
+      container.isUserInteractionEnabled = true
+    }
+    s.effects[8] = ExactSceneEffect(interactive: 0)
+    check(!focuses(), "an editor that takes no input accepted focus")
 
     print("NATIVE_APPEARANCE_SAFE_NODE_PASSED")
     exit(0)

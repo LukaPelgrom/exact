@@ -103,9 +103,8 @@ impl Mark {
             present_target: number("presentTargetUnix")?,
             ms: number("launchProxyMs")?,
         };
-        if ((mark.present_target - mark.process_start) * 1000. - mark.ms).abs() > 0.01 {
-            return Err("the launch mark's difference is not its two times'".into());
-        }
+        reject_if!(((mark.present_target - mark.process_start) * 1000. - mark.ms).abs() > 0.01 =>
+            "the launch mark's difference is not its two times'".into());
         Ok(mark)
     }
 }
@@ -132,24 +131,14 @@ fn admit(launches: &[Launch]) -> Result<()> {
     let mut before = f64::NEG_INFINITY;
     for (n, launch) in launches.iter().enumerate() {
         let name = format!("{} of round {}", launch.arm.name(), launch.round);
-        if schedule.get(n) != Some(&(launch.round, launch.arm)) {
-            return Err(format!("{name} is launch {n}, out of the reading's order").into());
-        }
-        if launch.mark.launch != launch.asked {
-            return Err(Failure::environment(format!(
-                "{name} answered with the mark of another launch; run the reading again"
-            )));
-        }
-        if launch.mark.product != launch.arm.product() {
-            return Err(Failure::environment(format!(
-                "{name} reported a product that is not its own; the two identifiers are in the other order, or one is not a product of the pair"
-            )));
-        }
-        if launch.mark.process_start <= before {
-            return Err(Failure::environment(format!(
-                "{name} is not process-cold: its process began before the last launch's mark; run the reading again"
-            )));
-        }
+        reject_if!(schedule.get(n) != Some(&(launch.round, launch.arm)) =>
+            "{name} is launch {n}, out of the reading's order");
+        reject_if!(launch.mark.launch != launch.asked =>
+            Failure::environment(format!("{name} answered with the mark of another launch; run the reading again")));
+        reject_if!(launch.mark.product != launch.arm.product() =>
+            Failure::environment(format!("{name} reported a product that is not its own; the two identifiers are in the other order, or one is not a product of the pair")));
+        reject_if!(launch.mark.process_start <= before =>
+            Failure::environment(format!("{name} is not process-cold: its process began before the last launch's mark; run the reading again")));
         before = launch.mark.present_target;
     }
     Ok(())
@@ -221,9 +210,7 @@ pub fn distribution(values: &[f64; ROUNDS]) -> Value {
 pub fn not_slower(reading: &Value) -> std::result::Result<(), String> {
     let median = reading["difference"]["medianMs"].as_f64().unwrap();
     let spread = reading["difference"]["spreadMs"].as_f64().unwrap();
-    if median <= spread {
-        return Ok(());
-    }
+    return_if!(median <= spread => Ok(()));
     Err(format!(
         "the core launches {median} ms later at the median of pairs spread {spread} ms"
     ))
@@ -316,12 +303,12 @@ impl Phone {
 /// was still running at `until` and was ended here.
 fn ended(child: &mut Child, until: Instant) -> Result<Option<bool>> {
     loop {
-        if let Some(status) = child.try_wait().map_err(|e| e.to_string())? {
+        if let Some(status) = child.try_wait()? {
             return Ok(Some(status.success()));
         }
         if Instant::now() >= until {
             let _ = child.kill();
-            child.wait().map_err(|e| e.to_string())?;
+            child.wait()?;
             return Ok(None);
         }
         std::thread::sleep(Duration::from_millis(20));
@@ -402,12 +389,9 @@ impl Command {
             ))
         };
         let words = &template[6..];
-        if args.len() < words.len() {
-            return usage(ids::CLI_MISSING_ARGUMENT);
-        }
-        if args.len() > words.len() || args[..3] != words[..3] {
-            return usage(ids::CLI_UNEXPECTED_ARGUMENT);
-        }
+        return_if!(args.len() < words.len() => usage(ids::CLI_MISSING_ARGUMENT));
+        return_if!(args.len() > words.len() || args[..3] != words[..3] =>
+            usage(ids::CLI_UNEXPECTED_ARGUMENT));
         match self {
             Self::Stage => stage(Path::new(&args[3])),
             Self::Launch => device_core(&args[3], &args[4]),
@@ -419,9 +403,8 @@ impl Command {
 #[cfg(unix)]
 fn load() -> Result<[f64; 3]> {
     let mut load = [0.; 3];
-    if unsafe { libc::getloadavg(load.as_mut_ptr(), 3) } != 3 {
-        return Err("the host reports no load average".into());
-    }
+    reject_if!(unsafe { libc::getloadavg(load.as_mut_ptr(), 3) } != 3 =>
+        "the host reports no load average".into());
     Ok(load)
 }
 
@@ -512,7 +495,7 @@ fn unfit(why: &str) -> Failure {
 /// application bundle: the next build of that bundle would count what it holds.
 fn destination(directory: &Path) -> Result<PathBuf> {
     let refuse = |why: &str| Err(unfit(why));
-    let mut existing = std::path::absolute(directory).map_err(|e| e.to_string())?;
+    let mut existing = std::path::absolute(directory)?;
     let mut new = Vec::new();
     let mut to = loop {
         if let Ok(resolved) = existing.canonicalize() {
@@ -532,12 +515,9 @@ fn destination(directory: &Path) -> Result<PathBuf> {
             .is_some_and(|kind| kind.eq_ignore_ascii_case("app"))
             || at.join("Info.plist").exists()
     };
-    if to.ancestors().any(bundle) {
-        return refuse("is inside an application bundle");
-    }
-    if to.exists() && !fs::read_dir(&to).is_ok_and(|mut held| held.next().is_none()) {
-        return refuse("holds something");
-    }
+    return_if!(to.ancestors().any(bundle) => refuse("is inside an application bundle"));
+    return_if!(to.exists() && !fs::read_dir(&to).is_ok_and(|mut held| held.next().is_none()) =>
+        refuse("holds something"));
     Ok(to)
 }
 

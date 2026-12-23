@@ -36,6 +36,17 @@ fn list_helpers_desugar_hygienically_and_fail_closed() {
     );
     assert!(formatted.contains("xs.append(3)"), "{formatted}");
 
+    // Without a cap, in an action, a derive and parentheses (§2).
+    let src = "component App:\n  state xs: number[] = []\n  derive ys = (xs.toggle(2))\n  action a:\n    xs = xs.toggle(1)\n  view:\n    text \"ok\"\n";
+    let file = parse(src).expect("parse toggle without a cap");
+    assert!(matches!(
+        file.components[0].derives[0].expr,
+        Expr::Let { .. }
+    ));
+    let formatted = format_slate(src).expect("format toggle without a cap");
+    assert!(formatted.contains("xs = xs.toggle(1)"), "{formatted}");
+    assert!(formatted.contains("(xs.toggle(2))"), "{formatted}");
+
     // Negative cases (P13): 2-arg append, cap <= 0, non-literal cap.
     for bad in [
         "component App:\n  state xs: number[] = []\n  action a:\n    xs = xs.append(1, 8)\n  view:\n    text \"x\"\n",
@@ -57,4 +68,56 @@ fn view_match_optional_none_parses_and_formats() {
     let formatted = format_slate(src).expect("format optional-none view match");
     assert!(formatted.contains("some(v):"), "{formatted}");
     assert!(!formatted.contains("none:"), "{formatted}");
+}
+
+#[test]
+fn option_match_cases_keep_their_order_and_wildcard_when_formatted() {
+    let body = "component App:\n  state s: string? = none\n  derive d = match s { case none => \"n\", case some(x) => x }\n  action go:\n    match s:\n      none:\n        s = some(\"a\")\n      _:\n        s = none\n  view:\n    column:\n      text(f(s) + d)\n      match s:\n        /- none:\n          text(\"off\")\n        some(x):\n          text(x)\n        _:\n          text(\"n\")\n";
+    let written = format!(
+        "fn f(s: string?) -> string:\n  match s:\n    none: \"n\"\n    some(x): x\n\n{body}"
+    );
+    assert_eq!(format_slate(&written).unwrap(), written);
+
+    // The earlier block form gets the same colons as an enum's cases do.
+    let legacy = written
+        .replace("      _:\n", "      case _\n")
+        .replace("      none:\n        s =", "      case none\n        s =");
+    assert_ne!(legacy, written);
+    let canonical = format_slate(&legacy).unwrap();
+    assert_eq!(parse(&canonical).unwrap().components[0].actions.len(), 1);
+    assert!(canonical.contains("none:\n        s ="), "{canonical}");
+    assert!(canonical.contains("_:\n        s ="), "{canonical}");
+}
+
+#[test]
+fn disabled_option_cases_accept_the_same_separators() {
+    let body = "component App:\n  view:\n    text(f(none))\n";
+    for cases in [
+        "match s:\n    /- case none => \"off\"\n    none: \"empty\"\n    some(x): x",
+        "match s { case none => \"empty\" /- case _ => \"off\" case some(x) => x }",
+    ] {
+        let src = format!("fn f(s: string?) -> string:\n  {cases}\n{body}");
+        parse(&src).unwrap();
+    }
+}
+
+#[test]
+fn duplicate_option_case_reports_the_first_case() {
+    let src = "fn f(s: string?) -> string:\n  match s:\n    none: \"empty\"\n    some(x): x\n    some(y): y\n";
+    let error = parse(src).unwrap_err();
+    assert_eq!(error.span.line, 5);
+    assert!(error.message.ends_with("first declared at 4:5"), "{error}");
+}
+
+#[test]
+fn view_match_keeps_the_case_block_in_the_syntax_tree() {
+    use contract_syntax::{parse_cst, SyntaxKind};
+
+    for pattern in ["Ready", "some(x)"] {
+        let src = format!("component App:\n  view:\n    match s:\n      {pattern}:\n        text(\"ready\")\n      /- _:\n        text(\"off\")\n");
+        let tree = parse_cst(&src);
+        let kind = |token| tree.node_at(src.find(token).unwrap()).unwrap().kind;
+        assert_eq!(kind(pattern), SyntaxKind::IndentBlock);
+        assert_eq!(kind("/-"), SyntaxKind::SlashdashItem);
+    }
 }

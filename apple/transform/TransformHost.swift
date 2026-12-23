@@ -4,16 +4,7 @@ import UIKit
 @inline(__always)
 private func outerShadowLayers<T: UIView>(_: T, _: UInt32) -> [CALayer] { [] }
 
-@MainActor private final class TransformHostAssocKey {
-  static let token = TransformHostAssocKey()
-}
-
-/// Opt-in UIKit compositor presenter (`P9` opt-in link unit, `P12` session-scoped via
-/// associated object on `SessionView`).
-///
-/// Applies translation, rotation and scale from the scene directly to `CALayer.transform`
-/// inside a single batched `CATransaction.setDisableActions(true)` without touching `view.frame` or
-/// triggering layout, and apps without these styles link zero symbols (`0 B` on `apps/hello`).
+/// Session-owned model transforms.
 @MainActor
 final class TransformHost {
   private var active: Set<UInt32> = []
@@ -24,103 +15,51 @@ final class TransformHost {
     for policy in policies.values { policy.finish(in: session) }
   }
 
-  private static func assocKey() -> UnsafeRawPointer {
-    UnsafeRawPointer(Unmanaged.passUnretained(TransformHostAssocKey.token).toOpaque())
-  }
+  private static let token = NSObject()
+  private static let assocKey = UnsafeRawPointer(Unmanaged.passUnretained(token).toOpaque())
 
   static func attached(to view: SessionView) -> TransformHost? {
-    objc_getAssociatedObject(view, assocKey()) as? TransformHost
+    objc_getAssociatedObject(view, assocKey) as? TransformHost
   }
 
   static func ensure(on view: SessionView) -> TransformHost {
     if let existing = attached(to: view) { return existing }
     let host = TransformHost()
-    objc_setAssociatedObject(view, assocKey(), host, .OBJC_ASSOCIATION_RETAIN_NONATOMIC)
+    objc_setAssociatedObject(view, assocKey, host, .OBJC_ASSOCIATION_RETAIN_NONATOMIC)
     return host
   }
 
   static func detach(from view: SessionView) {
     guard let host = attached(to: view) else { return }
-    CATransaction.begin()
-    CATransaction.setDisableActions(true)
-    for id in host.active {
-      host.applyMatrix(CATransform3DIdentity, to: id, on: view)
+    host.withoutActions {
+      for id in host.active { host.applyMatrix(CATransform3DIdentity, to: id, on: view) }
     }
-    CATransaction.commit()
-    host.active.removeAll()
     for policy in host.policies.values { policy.clear() }
-    objc_setAssociatedObject(view, assocKey(), nil, .OBJC_ASSOCIATION_RETAIN_NONATOMIC)
+    objc_setAssociatedObject(view, assocKey, nil, .OBJC_ASSOCIATION_RETAIN_NONATOMIC)
   }
 
   private func applyMatrix(_ matrix: CATransform3D, to id: UInt32, on session: SessionView) {
-    if let view = session.views[id] {
-      view.layer.transform = matrix
-    }
+    session.views[id]?.layer.transform = matrix
     #if APPEARANCE
-      if !session.layers.isEmpty, let paintLayer = session.layers[id] {
+      if !session.layers.isEmpty, let paintLayer = session.independentPaint(id) {
         paintLayer.transform = matrix
       }
     #endif
     syncBoxShadowTransformHook(session, id, matrix)
   }
 
-  /// One model transform for the view, its paint and its shadows.
-  private func applyPixelOnlyDelta(
-    _ upserts: UnsafeBufferPointer<ExactSceneTransform>,
-    on session: SessionView
-  ) {
-    let views = session.views
-    #if APPEARANCE
-      let hasPaintLayers = !session.layers.isEmpty
-    #else
-      let hasPaintLayers = false
-    #endif
-    CATransaction.begin()
-    CATransaction.setDisableActions(true)
-    for row in upserts {
-      let id = row.node
-      let view = views[id]
-      if !hasPaintLayers && view == nil { continue }
-      let dx = CGFloat(row.tx)
-      let dy = CGFloat(row.ty)
-      let dz = CGFloat(row.tz)
-      let matrix: CATransform3D
-      if dx == 0 && dy == 0 && dz == 0 {
-        matrix = CATransform3DIdentity
-        active.remove(id)
-      } else {
-        matrix = CATransform3DMakeTranslation(dx, dy, dz)
-        if !active.contains(id) { active.insert(id) }
-      }
-      view?.layer.transform = matrix
-      #if APPEARANCE
-        if hasPaintLayers { session.layers[id]?.transform = matrix }
-      #endif
-      syncBoxShadowTransformHook(session, id, matrix)
-    }
-    CATransaction.commit()
-  }
-
   private func applyRow(_ row: ExactSceneTransform, on session: SessionView) {
     let id = row.node
-    let dx: CGFloat
-    let dy: CGFloat
-    if row.tx_pct == 0 && row.ty_pct == 0 {
-      dx = CGFloat(row.tx)
-      dy = CGFloat(row.ty)
-    } else {
-      let bounds: CGSize
-      if let view = session.views[id] {
-        bounds = view.bounds.size
-      } else if let n = session.snapshot?.node(id) {
-        bounds = CGSize(width: CGFloat(n.width), height: CGFloat(n.height))
-      } else {
-        bounds = .zero
-      }
-      dx = CGFloat(row.tx) + CGFloat(row.tx_pct) * 0.01 * bounds.width
-      dy = CGFloat(row.ty) + CGFloat(row.ty_pct) * 0.01 * bounds.height
+    var dx = CGFloat(row.tx)
+    var dy = CGFloat(row.ty)
+    if row.tx_pct != 0 || row.ty_pct != 0 {
+      let bounds =
+        session.views[id]?.bounds.size ?? session.snapshot?.node(id).map {
+          CGSize(width: CGFloat($0.width), height: CGFloat($0.height))
+        } ?? .zero
+      dx += CGFloat(row.tx_pct) * 0.01 * bounds.width
+      dy += CGFloat(row.ty_pct) * 0.01 * bounds.height
     }
-    let dz = CGFloat(row.tz)
     if row.continuous != 0 || row.touch_action != 0 || row.transitions != 0 {
       let policy = policies[id] ?? PresentationPolicy(row)
       policies[id] = policy
@@ -128,69 +67,55 @@ final class TransformHost {
     } else {
       clear(id)
     }
-    let scale = CGFloat(row.scale)
-    var matrix = CATransform3DMakeTranslation(dx, dy, dz)
+    var matrix = CATransform3DMakeTranslation(dx, dy, CGFloat(row.tz))
     if row.angle != 0 {
       matrix = CATransform3DRotate(
         matrix, CGFloat(row.angle) * .pi / 180, CGFloat(row.axis_x), CGFloat(row.axis_y),
         CGFloat(row.axis_z))
     }
-    matrix = CATransform3DScale(matrix, scale, scale, 1)
+    matrix = CATransform3DScale(matrix, CGFloat(row.scale), CGFloat(row.scale), 1)
+    setTransform(matrix, to: id, on: session)
+    // The first frame must commit the model and its transform animations together.
+    if row.transitions & (5 | 128) != 0 { policies[id]?.finish(in: session, transformsOnly: true) }
+  }
+
+  private func setTransform(_ matrix: CATransform3D, to id: UInt32, on session: SessionView) {
     if CATransform3DIsIdentity(matrix) {
       active.remove(id)
     } else {
       active.insert(id)
     }
     applyMatrix(matrix, to: id, on: session)
-    // The first frame must commit the model and its transform animations together.
-    if row.transitions & (5 | 128) != 0 { policies[id]?.finish(in: session, transformsOnly: true) }
   }
 
   func sync(_ id: UInt32, on session: SessionView) {
-    guard let snapshot = session.snapshot,
-      let row: ExactSceneTransform = snapshot.row(id, .transform)
-    else {
+    if let row: ExactSceneTransform = session.snapshot?.row(id, .transform) {
+      withoutActions { applyRow(row, on: session) }
+    } else {
       retire(id, on: session)
-      return
     }
+  }
+
+  // A tier change may mount or retire many views inside the same frame.
+  private func withoutActions(_ body: () -> Void) {
+    if CATransaction.disableActions() { return body() }
     CATransaction.begin()
     CATransaction.setDisableActions(true)
-    applyRow(row, on: session)
-    CATransaction.commit()
+    defer { CATransaction.commit() }
+    body()
   }
 
   func applyDelta(_ revision: SceneRevision, on session: SessionView) {
-    let upserts = revision.transforms
-    var removedIds: [UInt32] = []
-    for r in revision.removals where r.table == SceneTable.transform.rawValue {
-      removedIds.append(UInt32(truncatingIfNeeded: r.key))
-    }
-    guard !upserts.isEmpty || !removedIds.isEmpty else { return }
-    if removedIds.isEmpty {
-      var allPixel = true
-      for row in upserts {
-        if row.tx_pct != 0 || row.ty_pct != 0 || row.scale != 1 || row.angle != 0
-          || row.continuous != 0
-          || row.touch_action != 0 || row.transitions != 0 || policies[row.node] != nil
-        {
-          allPixel = false
-          break
-        }
+    withoutActions {
+      for p in revision.positions {
+        let matrix = CATransform3DMakeTranslation(CGFloat(p.tx), CGFloat(p.ty), 0)
+        setTransform(matrix, to: p.node, on: session)
       }
-      if allPixel {
-        applyPixelOnlyDelta(upserts, on: session)
-        return
+      for r in revision.removals where r.table == SceneTable.transform.rawValue {
+        retire(UInt32(truncatingIfNeeded: r.key), on: session)
       }
+      for row in revision.transforms { applyRow(row, on: session) }
     }
-    CATransaction.begin()
-    CATransaction.setDisableActions(true)
-    for id in removedIds where release(id) {
-      applyMatrix(CATransform3DIdentity, to: id, on: session)
-    }
-    for row in upserts {
-      applyRow(row, on: session)
-    }
-    CATransaction.commit()
   }
 
   /// A gesture can take the layer before the old transform row is removed.
@@ -202,47 +127,43 @@ final class TransformHost {
 
   func retire(_ id: UInt32, on session: SessionView) {
     if release(id) {
-      CATransaction.begin()
-      CATransaction.setDisableActions(true)
-      applyMatrix(CATransform3DIdentity, to: id, on: session)
-      CATransaction.commit()
+      withoutActions { applyMatrix(CATransform3DIdentity, to: id, on: session) }
     }
   }
 
   func resetRecycled(_ id: UInt32, _ view: UIView) {
     release(id)
     if !CATransform3DIsIdentity(view.layer.transform) {
-      CATransaction.begin()
-      CATransaction.setDisableActions(true)
-      view.layer.transform = CATransform3DIdentity
-      CATransaction.commit()
+      withoutActions { view.layer.transform = CATransform3DIdentity }
     }
   }
 }
 
 extension SessionView {
   func tryApplyTransformOnly(_ revision: SceneRevision, tables: UInt64, whole: Bool) -> Bool {
-    guard !whole,
-      tables == (UInt64(1) << UInt64(SceneTable.transform.rawValue))
-    else {
-      return false
+    func mounted(_ id: UInt32, removing: Bool) -> Bool {
+      guard views[id] != nil else { return false }
+      if !removing { return true }
+      guard let snapshot, let node = snapshot.node(id) else { return false }
+      return snapshot.tier(node) == .view
     }
-    for row in revision.transforms {
-      if views[row.node] == nil { return false }
-    }
+    let positions = revision.positions
+    let direct =
+      !whole && tables == (UInt64(1) << UInt64(SceneTable.transform.rawValue))
+      && positions.allSatisfy { mounted($0.node, removing: $0.tx == 0 && $0.ty == 0) }
+    guard direct, revision.transforms.allSatisfy({ views[$0.node] != nil }) else { return false }
     for r in revision.removals where r.table == SceneTable.transform.rawValue {
-      let id = UInt32(truncatingIfNeeded: r.key)
-      if views[id] == nil { return false }
-      if let n = snapshot?.node(id), snapshot?.tier(n) != .view { return false }
+      if !mounted(UInt32(truncatingIfNeeded: r.key), removing: true) { return false }
     }
-    TransformHost.ensure(on: self).applyDelta(revision, on: self)
-    TransformHost.attached(to: self)?.finish(in: self)
-    reapplyMotionTransformsHook(self, revision)
+    let host = TransformHost.ensure(on: self)
+    host.applyDelta(revision, on: self)
+    host.finish(in: self)
+    if positions.isEmpty { reapplyMotionTransformsHook(self, revision) }
     return true
   }
 
   func applyTransformDelta(_ revision: SceneRevision) {
-    if !revision.transforms.isEmpty
+    if !revision.positions.isEmpty || !revision.transforms.isEmpty
       || revision.removals.contains(where: { $0.table == SceneTable.transform.rawValue })
     {
       TransformHost.ensure(on: self).applyDelta(revision, on: self)
@@ -396,6 +317,11 @@ private final class PresentationPolicy {
       if row.continuous != 0 { layer.cornerCurve = .continuous }
       guard row.transitions != 0 else { continue }
       let id = ObjectIdentifier(layer)
+      if inheritsPose(host, layer, layers) {
+        // Rejoining the parent must not restart a curve from stale sibling values.
+        previous[id] = previous[ObjectIdentifier(layers[0])]
+        continue
+      }
       var values = previous[id] ?? [:]
       let now = layer.convertTime(CACurrentMediaTime(), from: nil)
       func update(
@@ -404,7 +330,7 @@ private final class PresentationPolicy {
         let old = values.updateValue(value, forKey: key)
         let name = "exact." + key
         // Only the face owns the fade, including its starting point on reversal.
-        let mirrors = key == "opacity" && layer === layers.last ? fadingShadows : []
+        let mirrors = key == "opacity" && layer === fadeOwner(layers) ? fadingShadows : []
         func cancel() {
           layer.removeAnimation(forKey: name)
           for shadow in mirrors { shadow.removeAnimation(forKey: name) }
@@ -473,3 +399,10 @@ private func cancelFoldAnimations<T: UIView>(_: T, _: CALayer, verticalOnly: Boo
 @MainActor func detachBackgroundPaint(_ host: SessionView, _ id: UInt32) {
   TransformHost.attached(to: host)?.detachPaint(id)
 }
+
+@inline(__always) private func inheritsPose(_: some UIView, _: CALayer, _: [CALayer]) -> Bool {
+  false
+}
+@_transparent private func fadeOwner(_ layers: some BidirectionalCollection<CALayer>)
+  -> CALayer?
+{ layers.last }

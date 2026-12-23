@@ -4,20 +4,29 @@
     "id": "org.exact.fixture.duolab",
     "name": "Duo Lab"
   },
+  "packages": ["local/guide-list"],
   "data": [
     "keyboard-screen",
     "focus-on-show",
     "pane-layout",
     "title-display",
     "bar-minimization",
+    "extended-layout",
+    "extend-under-opaque-bars",
+    "vertical-bar",
+    "vertical-bar-compression",
     "safe-area-adjustment",
-    "content-scroll"
+    "content-scroll",
+    "edge"
   ],
   "hatches": {
     "keyboard-field": [
       "ios"
     ],
     "keyboard-route": [
+      "ios"
+    ],
+    "scroll-edge-bar": [
       "ios"
     ],
     "navigation-bar": [

@@ -5,7 +5,12 @@ fn physical_hairline_survives_style_encoding() {
     let hairline = value(prop, Literal::Str("-exact-hairline")).unwrap();
     assert_ne!(value(prop, Literal::Number(1.)), Some(hairline));
     assert_ne!(value(prop, Literal::Number(0.)), Some(hairline));
-    let ir = StyleIr::compile(&[rule(prop, hairline)]).unwrap();
+    let overlay = StyleValue::OverlayWidth(1f32.to_bits());
+    let ir = StyleIr::compile(&[
+        rule(prop, hairline),
+        rule(StylePropId::BORDER_WIDTH_BOTTOM, overlay),
+    ])
+    .unwrap();
     assert_eq!(
         ir.rules,
         StyleIr::decode(&ir.encode().unwrap()).unwrap().rules
@@ -66,10 +71,19 @@ fn physical_hairline_uses_the_session_grid_across_mounts_and_restyles() {
             assert_eq!(style.painted_border(), expected);
             assert_eq!(style.border_paint().widths, expected.map(f32::to_bits));
         }
-        for (value, expected) in [(Some(width(0.)), 0.), (Some(width(1.)), 1.), (None, pixel)] {
+        for (value, drawn, space) in [
+            (Some(width(0.)), 0., 0.),
+            (Some(width(1.)), 1., 1.),
+            (Some(StyleValue::OverlayWidth(1f32.to_bits())), 1., 0.),
+            (Some(width(1.)), 1., 1.),
+            (None, pixel, pixel),
+        ] {
             s.turn(|t| t.set_style_value(id, P::BORDER_WIDTH_TOP, value.map(StyleOperand::Value)))
                 .unwrap();
-            assert_eq!(s.computed_style(id).unwrap().painted_border()[0], expected);
+            let style = s.computed_style(id).unwrap();
+            assert_eq!(style.painted_border()[0], drawn);
+            assert_eq!(style.layout_border()[0], space);
+            assert_eq!(style.layout_border()[1], 1.);
         }
     }
 }

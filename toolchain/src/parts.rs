@@ -7,8 +7,7 @@ pub const AIRGAPPED_ORIGIN: &str = "EXACT_TOOLCHAIN_AIRGAPPED_ORIGIN";
 
 pub fn parts_for(usage: Use) -> &'static [&'static str] {
     match usage {
-        Use::Hostless => &[],
-        Use::WebBuild => &[],
+        Use::Hostless | Use::WebBuild => &[],
         Use::WebMotion => &["web-motion"],
         Use::WebBake => &["managed-rust", "web-bake"],
         Use::Browser => &["javascript", "browser"],
@@ -25,21 +24,16 @@ pub fn install_core_parts(
     usage: Use,
     app: &Path,
 ) -> Result<BTreeMap<String, Installed>> {
+    let Some(cache) = root.parent() else {
+        return Err(refuse(
+            "toolchain.cache-invalid",
+            "the installed core must be inside its cache",
+        ));
+    };
+    let hash = root.file_name().unwrap_or_default().to_string_lossy();
     let fetch = Fetch {
-        hash: root
-            .file_name()
-            .unwrap_or_default()
-            .to_string_lossy()
-            .into_owned(),
-        cache: root
-            .parent()
-            .ok_or_else(|| {
-                refuse(
-                    "toolchain.cache-invalid",
-                    "the installed core must be inside its cache",
-                )
-            })?
-            .into(),
+        hash: hash.into_owned(),
+        cache: cache.into(),
         origin: std::env::var("EXACT_TOOLCHAIN_ORIGIN").unwrap_or_default(),
         target: TARGET.into(),
     };
@@ -67,12 +61,10 @@ pub fn install_parts(
         ));
     }
     // Admit the whole requested set before contacting the origin.
-    for name in requested {
-        if !core.parts.contains_key(*name) {
-            return Err(refuse(
-                "toolchain.unpinned-part",
-                format!("{name} has no hash in the core manifest"),
-            ));
+    for &name in requested {
+        if !core.parts.contains_key(name) {
+            let reason = format!("{name} has no hash in the core manifest");
+            return Err(refuse("toolchain.unpinned-part", reason));
         }
     }
     // The bootstrap names the app it launched for, and the caller its own where the
@@ -85,6 +77,12 @@ pub fn install_parts(
     let mut installed = BTreeMap::new();
     let mut deadline = None;
     for name in requested {
+        let mismatch = || {
+            refuse(
+                "toolchain.part-mismatch",
+                format!("{name} differs from its core declaration"),
+            )
+        };
         let part = &core.parts[*name];
         let f = Fetch {
             hash: part.sha256.clone(),
@@ -100,15 +98,9 @@ pub fn install_parts(
             &mut deadline,
             airgapped,
         )
-        .map_err(|error| {
-            if error.code == "toolchain.archive-size" {
-                refuse(
-                    "toolchain.part-mismatch",
-                    format!("{name} differs from its core declaration"),
-                )
-            } else {
-                error
-            }
+        .map_err(|error| match error.code {
+            "toolchain.archive-size" => mismatch(),
+            _ => error,
         })?;
         let m = manifest_for(&result.directory, &f.target)?;
         let component = Component::from_part_name(name)
@@ -120,10 +112,7 @@ pub fn install_parts(
                 .map_err(|e| of_entry(&result.directory, OPEN, e))?
                 != part.archive_bytes
         {
-            return Err(refuse(
-                "toolchain.part-mismatch",
-                format!("{name} differs from its core declaration"),
-            ));
+            return Err(mismatch());
         }
         eprintln!(
             "toolchain: part={name} fetched_bytes={} elapsed_ns={}",
@@ -142,11 +131,11 @@ pub fn part_directories(f: &Fetch, core: &Manifest) -> BTreeMap<String, PathBuf>
     core.parts
         .iter()
         .filter(|(name, _)| !matches!(name.as_str(), "web-motion" | "web-bake"))
-        .filter(|(_, p)| {
-            let directory = f.cache.join(&p.sha256);
-            let absent = std::fs::symlink_metadata(&directory).is_err_and(|e| e.kind() == NotFound);
+        .filter(|(name, _)| f.target != Target::WindowsX64.tag() || *name != "android-builder")
+        .map(|(name, p)| (name.clone(), f.cache.join(&p.sha256)))
+        .filter(|(_, directory)| {
+            let absent = std::fs::symlink_metadata(directory).is_err_and(|e| e.kind() == NotFound);
             absent || directory.join(".complete.json").is_file()
         })
-        .map(|(name, p)| (name.clone(), f.cache.join(&p.sha256)))
         .collect()
 }

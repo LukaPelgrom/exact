@@ -28,7 +28,10 @@ impl Game for Empty {
     }
 }
 fn ask(op: &str, path: &str, value: &str) -> String {
-    let d = authoring::describe::<Empty, ()>().unwrap();
+    ask_of::<Empty>(op, path, value)
+}
+fn ask_of<G: Game<Args = ()>>(op: &str, path: &str, value: &str) -> String {
+    let d = authoring::describe::<G, ()>().unwrap();
     let hex: String = d.export().iter().map(|b| format!("{b:02x}")).collect();
     let description = format!("bytes:{hex}");
     let input = format!(
@@ -108,4 +111,76 @@ fn a_numeric_wrapper_keeps_its_command_extent() {
     let path = format!("{}/Hour", <Commands as data::DevelopmentCommands>::NAME);
     let refused = ask("command", &path, "{ hour: 24 }");
     assert!(refused.contains("\"ok\":false"), "{refused}");
+}
+
+#[derive(Clone, Copy, Data)]
+struct Tenth(f32);
+impl Default for Tenth {
+    fn default() -> Self {
+        Self(0.1)
+    }
+}
+#[development_commands]
+#[derive(Clone, Copy, Data)]
+enum Reals {
+    Push {
+        #[hint(0.0..=0.1)]
+        amount: f32,
+    },
+    Dim {
+        #[hint(0.7..=1.0)]
+        level: f32,
+    },
+    Wide {
+        #[hint(0.0..=0.1)]
+        amount: f64,
+    },
+    Fade {
+        #[data(default)]
+        #[hint(0.0..=0.1)]
+        rate: Tenth,
+    },
+}
+
+/// An `f32` field holds its extent's ends as `f32`s: the ends the panel
+/// offers, and a default at an end, are inside, as for an `f64` field.
+#[test]
+fn an_f32_field_takes_both_ends_of_its_extent() {
+    struct Real;
+    impl Game for Real {
+        type Args = ();
+        fn registration() -> Registration {
+            Registration::new()
+        }
+        fn setup(_: &mut World, _: &()) {}
+        fn tick(_: &mut World, _: &Input, _: &()) {}
+        fn finalize_description(d: &mut authoring::Description) {
+            d.commands::<Reals>();
+        }
+    }
+    let name = <Reals as data::DevelopmentCommands>::NAME;
+    for (command, value, inside) in [
+        ("Push", "{ amount: 0.0 }", true),
+        ("Push", "{ amount: 0.1 }", true),
+        ("Push", "{ amount: 0.2 }", false),
+        ("Dim", "{ level: 0.7 }", true),
+        ("Dim", "{ level: 1.0 }", true),
+        ("Dim", "{ level: 0.69 }", false),
+        ("Wide", "{ amount: 0.1 }", true),
+        ("Fade", "{ rate: 0.1 }", true),
+        ("Fade", "{}", true),
+        ("Fade", "{ rate: 0.11 }", false),
+    ] {
+        let answer = ask_of::<Real>("command", &format!("{name}/{command}"), value);
+        assert_eq!(
+            answer.contains("\"ok\":true"),
+            inside,
+            "{command} {value}: {answer}"
+        );
+    }
+    let refused = ask_of::<Real>("command", &format!("{name}/Push"), "{ amount: 0.2 }");
+    assert!(
+        refused.contains("0.2 is outside extent 0..=0.1"),
+        "{refused}"
+    );
 }

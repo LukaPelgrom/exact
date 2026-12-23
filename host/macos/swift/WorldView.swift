@@ -16,6 +16,9 @@ private final class MacWorldWake {
     s.resume()
     self.source = s
   }
+  static func context(_ address: UInt) -> Unmanaged<MacWorldWake>? {
+    UnsafeRawPointer(bitPattern: address).map(Unmanaged<MacWorldWake>.fromOpaque)
+  }
   deinit { source.cancel() }
 }
 
@@ -28,9 +31,8 @@ final class MacWorldView: NSView, WorldGamepadHost {
   private(set) var handle: OpaquePointer?
   private let audio = WorldAudioController()
   private var gamepads = WorldGamepadMount()
-  private var lifecycleObservers: [NSObjectProtocol] = []
-  private var workspaceObservers: [NSObjectProtocol] = []
-  private var suspended = false, visible = false, terminalFailureReported = false
+  private var observers: [(NotificationCenter, NSObjectProtocol)] = []
+  private var suspended = false, visible = false
   private var snapshotStillLayer: CALayer?
   private var lastRefusal: String?
   private var recordBuffer: [UInt8] = [], refusalBuffer: [UInt8] = []
@@ -38,10 +40,7 @@ final class MacWorldView: NSView, WorldGamepadHost {
   private var lastScale: CGFloat = 0
   private static let srgbSpace = CGColorSpace(name: CGColorSpace.sRGB)!
 
-  var frameCount: UInt64 {
-    guard let handle else { return 0 }
-    return exact_world_frame_count(handle)
-  }
+  var frameCount: UInt64 { handle.map(exact_world_frame_count) ?? 0 }
 
   /// Current completed snapshot generation (`0` until frame 1 completes in dev snapshot mode).
   func snapshotGeneration() -> UInt64 {
@@ -110,8 +109,7 @@ final class MacWorldView: NSView, WorldGamepadHost {
   }
 
   deinit {
-    for tok in lifecycleObservers { NotificationCenter.default.removeObserver(tok) }
-    for tok in workspaceObservers { NSWorkspace.shared.notificationCenter.removeObserver(tok) }
+    for (center, token) in observers { center.removeObserver(token) }
     audio.stopSync()
     if let h = handle { exact_world_close(h) }
   }
@@ -132,6 +130,8 @@ final class MacWorldView: NSView, WorldGamepadHost {
       max(UInt32((bounds.height * scale).rounded()), 1)
     )
   }
+
+  private var windowVisible: Bool { computedVisible(for: window) }
 
   private func computedVisible(for window: NSWindow?) -> Bool {
     guard let window else { return false }
@@ -170,40 +170,29 @@ final class MacWorldView: NSView, WorldGamepadHost {
         exact_world_mount(
           name.baseAddress, name.count, dir.isEmpty ? nil : dir.baseAddress, dir.count,
           layerPtr, wPx, hPx, Float(scale), wakeCtx,
-          {
-            if let p = UnsafeMutableRawPointer(bitPattern: $0) {
-              Unmanaged<MacWorldWake>.fromOpaque(p).takeUnretainedValue().source.add(data: 1)
-            }
-          },
-          {
-            if let p = UnsafeMutableRawPointer(bitPattern: $0) {
-              Unmanaged<MacWorldWake>.fromOpaque(p).release()
-            }
-          })
+          { MacWorldWake.context($0)?.takeUnretainedValue().source.add(data: 1) },
+          { MacWorldWake.context($0)?.release() })
       }
     }
     guard let mounted else {
       // Release retained wake object if mount returned null before taking ownership.
       Unmanaged<MacWorldWake>.fromOpaque(wakePtr).release()
-      let msg = "exact_world_mount returned null for surface \(surfaceName)"
-      failure = msg
-      if !terminalFailureReported {
-        terminalFailureReported = true
-        onRefusal?(msg)
-      }
-      return
+      return finish("exact_world_mount returned null for surface \(surfaceName)")
     }
     handle = mounted
     if Self.wantsSnapshotCapture {
       enableMacWorldSnapshot(mounted, offscreenProbe: Self.isOffscreenBackgroundProbe)
     }
-    if let window {
-      visible = computedVisible(for: window)
-      exact_world_set_visible(mounted, visible)
-      _ = exact_world_set_focus(mounted, window.isKeyWindow)
-      if suspended { exact_world_set_suspended(mounted, true) }
-    }
+    if let window { reportWindow(window) }
     drainOutputs()
+  }
+
+  private func reportWindow(_ window: NSWindow) {
+    visible = computedVisible(for: window)
+    guard let handle else { return }
+    exact_world_set_visible(handle, visible)
+    _ = exact_world_set_focus(handle, window.isKeyWindow)
+    if suspended { exact_world_set_suspended(handle, true) }
   }
 
   func sendCommand(_ command: String) {
@@ -263,7 +252,7 @@ final class MacWorldView: NSView, WorldGamepadHost {
   /// Non-polling recovery wake after display sleep or screen change (`LLP 1258.000` D1).
   private func wakeAfterDisplayChange() {
     guard let window, let handle else { return }
-    visible = computedVisible(for: window)
+    visible = windowVisible
     exact_world_set_visible(handle, visible)
     syncWorldActivity()
     if visible, bounds.width > 1, bounds.height > 1 {
@@ -274,56 +263,41 @@ final class MacWorldView: NSView, WorldGamepadHost {
   }
 
   private func removeLifecycleObservers() {
-    for tok in lifecycleObservers { NotificationCenter.default.removeObserver(tok) }
-    lifecycleObservers.removeAll(keepingCapacity: true)
-    for tok in workspaceObservers { NSWorkspace.shared.notificationCenter.removeObserver(tok) }
-    workspaceObservers.removeAll(keepingCapacity: true)
+    for (center, token) in observers { center.removeObserver(token) }
+    observers.removeAll(keepingCapacity: true)
   }
 
   private func installLifecycleObservers(for window: NSWindow) {
     removeLifecycleObservers()
-    let center = NotificationCenter.default
     // Desktop macOS lifecycle (`LLP 1258.000` D1): suspend strictly on hide/miniaturize, drive
     // rendering visibility from `didChangeOcclusionStateNotification`, and release held keys via
     // `exact_world_set_focus` on resign/become-key without halting visible unfocused windows.
     func on(
-      _ c: NotificationCenter, _ n: Notification.Name, _ o: Any?,
-      _ f: @escaping @MainActor (MacWorldView) -> Void
-    ) -> NSObjectProtocol {
-      c.addObserver(forName: n, object: o, queue: .main) { [weak self] _ in
-        MainActor.assumeIsolated { if let self { f(self) } }
+      _ name: Notification.Name, _ object: NSWindow? = nil, center: NotificationCenter = .default,
+      _ perform: @escaping @MainActor (MacWorldView) -> Void
+    ) {
+      let token = center.addObserver(forName: name, object: object, queue: .main) { [weak self] _ in
+        MainActor.assumeIsolated { if let self { perform(self) } }
       }
+      observers.append((center, token))
     }
-    let entries: [(Notification.Name, Any?, @MainActor (MacWorldView) -> Void)] = [
-      (NSApplication.didHideNotification, nil, { $0.setSuspended(true) }),
-      (NSWindow.didMiniaturizeNotification, window, { $0.setSuspended(true) }),
-      (NSApplication.didUnhideNotification, nil, { $0.setSuspended(false) }),
-      (NSWindow.didDeminiaturizeNotification, window, { $0.setSuspended(false) }),
-      (
-        NSWindow.didChangeOcclusionStateNotification, window,
-        { $0.setVisible($0.computedVisible(for: $0.window)) }
-      ),
-      (
-        NSWindow.didResignKeyNotification, window,
-        {
-          if let h = $0.handle { _ = exact_world_set_focus(h, false) }
-          $0.gamepads.input?.setActive(false, running: $0.visible && !$0.suspended)
-        }
-      ),
-      (
-        NSWindow.didBecomeKeyNotification, window,
-        {
-          if $0.gamepads.input == nil, let h = $0.handle { _ = exact_world_set_focus(h, true) }
-          $0.syncGamepads()
-        }
-      ),
-      (NSWindow.didChangeScreenNotification, window, { $0.wakeAfterDisplayChange() }),
-    ]
-    lifecycleObservers = entries.map { on(center, $0.0, $0.1, $0.2) }
-    workspaceObservers.append(
-      on(NSWorkspace.shared.notificationCenter, NSWorkspace.screensDidWakeNotification, nil) {
-        $0.wakeAfterDisplayChange()
-      })
+    on(NSApplication.didHideNotification) { $0.setSuspended(true) }
+    on(NSWindow.didMiniaturizeNotification, window) { $0.setSuspended(true) }
+    on(NSApplication.didUnhideNotification) { $0.setSuspended(false) }
+    on(NSWindow.didDeminiaturizeNotification, window) { $0.setSuspended(false) }
+    on(NSWindow.didChangeOcclusionStateNotification, window) { $0.setVisible($0.windowVisible) }
+    on(NSWindow.didResignKeyNotification, window) {
+      if let h = $0.handle { _ = exact_world_set_focus(h, false) }
+      $0.gamepads.input?.setActive(false, running: $0.visible && !$0.suspended)
+    }
+    on(NSWindow.didBecomeKeyNotification, window) {
+      if $0.gamepads.input == nil, let h = $0.handle { _ = exact_world_set_focus(h, true) }
+      $0.syncGamepads()
+    }
+    on(NSWindow.didChangeScreenNotification, window) { $0.wakeAfterDisplayChange() }
+    on(NSWorkspace.screensDidWakeNotification, center: NSWorkspace.shared.notificationCenter) {
+      $0.wakeAfterDisplayChange()
+    }
   }
 
   override func viewDidMoveToWindow() {
@@ -331,12 +305,7 @@ final class MacWorldView: NSView, WorldGamepadHost {
     if let window {
       setSuspended(NSApp.isHidden || window.isMiniaturized)
       mountIfNeeded()
-      visible = computedVisible(for: window)
-      if let handle {
-        exact_world_set_visible(handle, visible)
-        _ = exact_world_set_focus(handle, window.isKeyWindow)
-        if suspended { exact_world_set_suspended(handle, true) }
-      }
+      reportWindow(window)
       installLifecycleObservers(for: window)
       syncWorldActivity()
       syncDrawableSize()
@@ -358,10 +327,7 @@ final class MacWorldView: NSView, WorldGamepadHost {
   }
   override func layout() {
     super.layout()
-    if handle == nil {
-      mountIfNeeded()
-      return
-    }
+    if handle == nil { return mountIfNeeded() }
     syncDrawableSize()
   }
   override func mouseDown(with event: NSEvent) {
@@ -419,22 +385,20 @@ final class MacWorldView: NSView, WorldGamepadHost {
       syncGamepads()
     }
     audio.attachIfReady(worldHandle: handle, active: window != nil && !suspended && visible)
-    if recordBuffer.isEmpty { recordBuffer = [UInt8](repeating: 0, count: 65_536) }
-    if refusalBuffer.isEmpty { refusalBuffer = [UInt8](repeating: 0, count: 4_096) }
-    let n = recordBuffer.withUnsafeMutableBufferPointer {
-      exact_world_take_record(handle, $0.baseAddress, $0.count)
+    func take(
+      _ buffer: inout [UInt8], _ size: Int,
+      _ read: (OpaquePointer?, UnsafeMutablePointer<UInt8>?, Int) -> Int
+    ) -> String? {
+      if buffer.isEmpty { buffer = [UInt8](repeating: 0, count: size) }
+      let n = buffer.withUnsafeMutableBufferPointer { read(handle, $0.baseAddress, $0.count) }
+      return n > 0 ? String(decoding: buffer[..<n], as: UTF8.self) : nil
     }
-    if n > 0 { onRecord?(String(decoding: recordBuffer[..<n], as: UTF8.self)) }
+    if let record = take(&recordBuffer, 65_536, exact_world_take_record) { onRecord?(record) }
     var reasons: [String] = []
     func collectRefusals() {
-      while true {
-        let r = refusalBuffer.withUnsafeMutableBufferPointer {
-          exact_world_take_refusal(handle, $0.baseAddress, $0.count)
-        }
-        guard r > 0 else { break }
-        let msg = String(decoding: refusalBuffer[..<r], as: UTF8.self)
-        reasons.append(msg)
-        lastRefusal = msg
+      while let reason = take(&refusalBuffer, 4_096, exact_world_take_refusal) {
+        reasons.append(reason)
+        lastRefusal = reason
       }
     }
     let endedBefore = exact_world_ended(handle)
@@ -445,14 +409,15 @@ final class MacWorldView: NSView, WorldGamepadHost {
       audio.stop()
       removeLifecycleObservers()
       exact_world_close(handle)
-      let terminalReason = lastRefusal ?? "the world ended"
-      failure = terminalReason
-      if !terminalFailureReported {
-        terminalFailureReported = true
-        for reason in reasons.isEmpty ? [terminalReason] : reasons { onRefusal?(reason) }
-      }
-      return
+      return finish(lastRefusal ?? "the world ended", reasons)
     }
+    for reason in reasons { onRefusal?(reason) }
+  }
+
+  private func finish(_ message: String, _ reasons: [String] = []) {
+    guard failure == nil else { return }
+    failure = message
+    if reasons.isEmpty { onRefusal?(message) }
     for reason in reasons { onRefusal?(reason) }
   }
 }

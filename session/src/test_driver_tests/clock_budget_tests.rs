@@ -253,3 +253,106 @@ fn a_timer_action_refused_on_the_last_allowed_fire_keeps_its_cause() {
     assert!(reason.contains("range requires"), "{reason}");
     assert!(!reason.contains("timer fires"), "{reason}");
 }
+
+#[test]
+fn seeded_committed_touch_drag_advances_time_between_pointer_handlers() {
+    let dir = Dir::fresh().unwrap();
+    std::fs::write(
+        dir.0.join("app.contract"),
+        r#"component App:
+  state trace = ""
+  state movedAt = 0
+  state releasedAt = 0
+  state y = 0
+  action start(e: PointerEvent):
+    trace = e.pointerType
+  action move(e: PointerEvent):
+    trace = trace + " move"
+    movedAt = performanceNow()
+    y = e.offsetY
+  action finish(e: PointerEvent):
+    trace = trace + (e.buttons == 0 ? " up" : " held")
+    releasedAt = performanceNow()
+  view:
+    view testId="talk" width=100 height=100 pointerdown=start pointermove=move pointerup=finish
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        dir.0.join("app.test.contract"),
+        r#"test "slide off":
+  tap "talk" drag 0 -80 press 1500 over 25 hold 100
+  expect state trace == "touch move up"
+  expect state y == -30
+  expect state movedAt == 1525
+  expect state releasedAt == 1625
+test "offset origin":
+  tap "talk" drag 0 -80 from 5 10
+  expect state y == -70
+"#,
+    )
+    .unwrap();
+    let out = exact_test(&dir.0, "app.test.contract");
+    assert_eq!(out.text, "2 tests, 0 failed", "{:?}", out.findings);
+}
+
+#[test]
+fn seeded_committed_touch_drag_distinguishes_unsupported_and_unavailable_targets() {
+    let dir = Dir::fresh().unwrap();
+    std::fs::write(
+        dir.0.join("app.contract"),
+        r#"component App:
+  state live = true
+  action retire(e: PointerEvent):
+    live = false
+  action save:
+    live = false
+  view:
+    column:
+      button "Save" press=save testId="save"
+      view testId="disabled" disabled=true pointerdown=retire
+      view testId="hidden" display="none" pointerdown=retire
+      view testId="inert" inert=true pointerdown=retire
+      button "Edit" testId="edit" commandfor="confirm" command="show-modal"
+      dialog id="confirm" aria-label="Confirm":
+        button "Done" commandfor="confirm" command="close"
+      if live:
+        view testId="talk" pointerdown=retire
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        dir.0.join("app.test.contract"),
+        r#"test "retired":
+  tap "talk" drag 0 -80
+test "disabled":
+  tap "disabled" drag 0 -80
+test "hidden":
+  tap "hidden" drag 0 -80
+test "inert":
+  tap "inert" drag 0 -80
+test "covered":
+  tap "edit"
+  tap "talk" drag 0 -80
+test "press only":
+  tap "save" drag 0 -1 press 1500 hold 100
+"#,
+    )
+    .unwrap();
+    let out = exact_test(&dir.0, "app.test.contract");
+    assert_eq!(
+        out.text, "6 tests, 5 failed, 1 unknown",
+        "{:?}",
+        out.findings
+    );
+    let rows = failures(&out);
+    assert_eq!(rows[0].1, [r#"touch Move refused on "talk""#]);
+    for (target, errors) in &rows[1..4] {
+        assert_eq!(errors, &[format!("drag target {target:?} is unavailable")]);
+    }
+    assert_eq!(rows[4].1, [r#"drag target "talk" is unavailable"#]);
+    assert!(out.result["tests"][5]["unknown"]
+        .as_str()
+        .unwrap()
+        .contains("explicit pointer handlers"));
+}

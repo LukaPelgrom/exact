@@ -2,23 +2,12 @@
 //! No write can change the live collection, cascade or load-time checker.
 
 use super::{
-    css_name, global_counter, global_variable_name, guard_name, js_space, skip_comments,
-    stable_targets, Document, Input, MeasuredSize, ParsedScript, ScriptAction, Selectors,
-    MAX_ACTIONS,
+    css_name, global_counter, guard_name, js_space, skip_comments, stable_targets, Document, Input,
+    MeasuredSize, ParsedScript, ScriptAction, Selectors, MAX_ACTIONS,
 };
 use std::collections::BTreeSet;
 
 impl<'a> Input<'a> {
-    fn global_var(&mut self, names: &mut BTreeSet<&'a str>) -> Option<&'a str> {
-        self.exact_word("var")?;
-        let name = self.fresh_name(names)?;
-        if !global_variable_name(name) {
-            return None;
-        }
-        self.expect("=")?;
-        Some(name)
-    }
-
     fn marker(&mut self, item: &str) -> Option<&'a str> {
         self.exact_word(item)?;
         self.expect(".hasAttribute(")?;
@@ -36,7 +25,7 @@ impl<'a> Input<'a> {
         attr: &str,
     ) -> Option<&'a str> {
         self.expect("{")?;
-        let extra = self.global_var(names)?;
+        let extra = self.global_binding("var", names)?;
         let marker = self.marker(item)?;
         self.expect("?")?;
         self.exact_word(gap)?;
@@ -65,25 +54,25 @@ pub(crate) fn measured_sizes(
     }
     let mut input = Input(source);
     let mut names = BTreeSet::new();
-    let element = input.global_var(&mut names)?;
+    let element = input.global_binding("var", &mut names)?;
     input.expect("document.getElementById(")?;
     let id = input.literal()?;
     let probe = doc.unique_id(id)?;
     input.expect(");")?;
-    let gap = input.global_var(&mut names)?;
+    let gap = input.global_binding("var", &mut names)?;
     input.exact_word(element)?;
     input.expect(".offsetWidth")?;
     input.expect("-")?;
     input.exact_word(element)?;
     input.expect(".clientWidth;")?;
 
-    let list = input.global_var(&mut names)?;
+    let list = input.global_binding("var", &mut names)?;
     input.expect("document.getElementsByClassName(")?;
     let class = input.literal()?;
     input.expect(");")?;
     input.exact_word("for")?;
     input.expect("(")?;
-    let index = input.global_var(&mut names)?;
+    let index = input.global_binding("var", &mut names)?;
     if !global_counter(index) {
         return None;
     }
@@ -97,12 +86,12 @@ pub(crate) fn measured_sizes(
     input.0 = input.0.strip_prefix("++")?;
     input.expect(")")?;
     input.expect("{")?;
-    let item = input.global_var(&mut names)?;
+    let item = input.global_binding("var", &mut names)?;
     input.exact_word(list)?;
     input.expect("[")?;
     input.exact_word(index)?;
     input.expect("];")?;
-    let size = input.global_var(&mut names)?;
+    let size = input.global_binding("var", &mut names)?;
     let (digits, rest) = skip_comments(input.0).ok()?.split_once(';')?;
     let digits = digits.trim_end_matches(js_space);
     let base = digits.parse::<u32>().ok()?;

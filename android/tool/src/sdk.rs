@@ -1,12 +1,12 @@
 use crate::{Result, MIN_SDK};
 pub(super) use exact_toolchain_api::android_sdk::resolve_platform_jar;
+use exact_toolchain_api::android_sdk::NDK;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::{env, fs, process::Command};
 
 pub(crate) const RUST_TARGET: &str = "aarch64-linux-android";
 const BUILD_TOOLS: &str = "37.0.0";
-const NDK: &str = "27.1.12297006";
 
 pub(crate) struct Sdk {
     java_home: PathBuf,

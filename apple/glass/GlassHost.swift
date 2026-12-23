@@ -1,6 +1,8 @@
 import ObjectiveC
 import UIKit
 
+private func ordersMaterialChildren<T>(_: T.Type) -> Bool { false }
+
 // The two glass materials occupy slots 21 and 22 of the material table.
 private func isGlassMaterial(_ material: UInt32) -> Bool {
   material == 21 || material == 22
@@ -28,7 +30,7 @@ private final class GlassRoom: CALayer {}
 private final class GlassPress: UIGestureRecognizer {
   private weak var scroll: SceneScroll?
   private weak var room: GlassRoom?
-  private weak var target: SceneControl?
+  private(set) weak var target: SceneControl?
 
   // UIKit animates glass only for touches in its subtree. Keep authored children
   // in front and let the original control own the action and accessibility.
@@ -221,6 +223,7 @@ private final class GlassHost {
     removed?.press?.detach()
     removed?.press = nil
     guard !keepingDisplay, let effect = removed else { return }
+    // Keep retained children in the window when their backdrop leaves.
     if !removingNode, let parent = parent ?? effect.superview {
       for child in effect.contentView.subviews { parent.addSubview(child) }
     }
@@ -329,6 +332,13 @@ extension SessionView {
     return effect.contentView
   }
 
+  func glassPressTarget(in content: UIView) -> UIView? {
+    guard let id = UInt32(exactly: content.tag),
+      let effect = glassHost?.entries[id], effect.contentView === content
+    else { return nil }
+    return effect.press?.target
+  }
+
   func clipMaterialCorners(_ id: UInt32, _ layer: CALayer?) {
     glassHost?.clipCorners(id, from: layer)
   }
@@ -349,7 +359,7 @@ extension SessionView {
   // Switching the material moves views and standalone paint layers between
   // containers. Viewless descendants share their parent's sibling order.
   fileprivate func remountMaterialChildren(of id: UInt32) {
-    guard let snapshot else { return }
+    guard !ordersMaterialChildren(SessionView.self), let snapshot else { return }
     var stack = Array(paintChildren(id, in: snapshot).reversed())
     var (lastView, lastLayer) = ([ObjectIdentifier: UIView](), [ObjectIdentifier: CALayer]())
     while let child = stack.popLast() {

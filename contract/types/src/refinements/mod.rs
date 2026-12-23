@@ -99,6 +99,11 @@ pub(crate) fn check(
         }
         // Check prop defaults against `RefinementTarget::Prop`.
         for ((comp, prop), def_expr) in &vn.prop_defaults {
+            // One already refused has no value to judge.
+            let refused = |n: &Expr| checker.sink.errors.iter().any(|e| e.span == n.span());
+            if def_expr.walk().any(refused) {
+                continue;
+            }
             let key = RefinementTarget::Prop {
                 component: comp.clone(),
                 prop: prop.clone(),

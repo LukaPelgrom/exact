@@ -390,7 +390,7 @@ impl App {
                 _ => self_contained = false,
             }
         }
-        let transfer = super::transfers::requested(plan);
+        let transfer = exact_core_plan::native_tables::plan_uses_transfers(plan);
         if self_contained {
             if !motion && transfer {
                 return Provider::Transfer;

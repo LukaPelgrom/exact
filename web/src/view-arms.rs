@@ -234,3 +234,219 @@ pub(super) fn emit(
     };
     Ok(format!("...{got}"))
 }
+
+pub(super) fn regions(
+    view: super::View<'_>,
+    census: &mut Census,
+    lazy_window: Option<crate::list_window::Window>,
+    rows: &mut super::Rows,
+) -> super::Checked<Option<String>> {
+    use super::{key_expr, range_rows};
+    let super::View {
+        plan,
+        parent,
+        arm,
+        scope,
+        split,
+    } = view;
+    // A sparse selection visits only the route guards its own route can emit here.
+    let candidates = census
+        .shared_region_url
+        .then(|| crate::regions::route_candidates(plan, parent, arm))
+        .flatten();
+    let regions: Box<dyn Iterator<Item = (usize, &exact_plan::RegionsRow)>> = match &candidates {
+        Some(ids) => Box::new(ids.iter().map(|&id| (id, &plan.regions[id]))),
+        None => Box::new(plan.regions_at(parent, arm)),
+    };
+    for (id, region) in regions {
+        #[cfg(test)]
+        {
+            let count = &plan.facts.publication_work.route_candidates;
+            count.set(count.get() + 1);
+        }
+        let selected = plan.route_arm(id as u32);
+        // A selected route's empty arms add no rows. Their guards are pure
+        // route-name reads, so other routes add no code to this view.
+        if (census.shared_region_url || plan.facts.tx_split || census.region_template)
+            && selected.is_some_and(|index| {
+                region
+                    .arms
+                    .iter()
+                    .nth(index)
+                    .is_none_or(|arm| plan.empty_arm(arm))
+            })
+        {
+            continue;
+        }
+
+        let baked_row = crate::markup::row::subject(census, id as u32);
+        let reader = baked_row.is_some();
+        let page = lazy_window
+            .filter(|window| !reader && window.item_only_key)
+            .and_then(|_| crate::derive::page_view(plan, region.subject));
+        let subject = if let Some(subject) = baked_row {
+            subject
+        } else if let Some(ref view) = page {
+            census.list_windows.page_items_indexed = Some(crate::expr::indexed(plan));
+            view.clone()
+        } else {
+            match plan.baked_arms().get(&exact_plan::RegionsId(id as u32)) {
+                Some(&branch) => {
+                    let Some(arm) = region.arms.iter().nth(branch) else {
+                        continue;
+                    };
+                    if plan.empty_arm(arm) {
+                        continue;
+                    }
+                    (branch == 0).to_string()
+                }
+                None => census.expression(plan, region.subject, scope, &format!("region:{id}")),
+            }
+        };
+        let joined = scope.uses_route_frames(plan);
+        let v = scope.next(joined);
+        let index = crate::expr::indexed(plan).then(|| format!("x{}", v.trim_start_matches('v')));
+        let indexed = joined && index.is_some();
+        let key = |scope: &Scope| {
+            if reader {
+                Ok(format!("{v}[0]"))
+            } else {
+                key_expr(plan, region.key, scope)
+            }
+        };
+        let (subject, row) = match &index {
+            Some(x) if region.kind == RegionKind::Each && page.is_none() => {
+                (format!("{subject}.map((v,i)=>[v,i])"), format!("[{v},{x}]"))
+            }
+            _ => (subject, v.clone()),
+        };
+        if scope.flat
+            && (joined || range_rows::viewport_text(plan, id))
+            && scope.qualified_keys
+            && !split
+            && !reader
+            && !indexed
+        {
+            match range_rows::emit(plan, census, scope, id, &subject)? {
+                Some(range_rows::Output::Children(value)) => return Ok(Some(value)),
+                Some(range_rows::Output::Entry(value)) => {
+                    rows.push((region.order, value));
+                    continue;
+                }
+                None => {}
+            }
+        }
+        let mut arms = Vec::with_capacity(region.arms.len as usize);
+        for (n, a) in region.arms.iter().enumerate() {
+            let skipped = !plan.baked_arm(a)
+                || crate::bindings::dead_length_arms(plan).contains(&a)
+                || selected.is_some_and(|selected| selected != n)
+                || census.literal_regions && plan.empty_arm(a);
+            // Store the scope with its arm before descending into its children.
+            let arm = || {
+                if skipped {
+                    let empty = (!census.literal_regions).then(|| "[]".to_owned());
+                    return (empty, scope.clone());
+                }
+                (None, scope.clone().in_arm(plan, a))
+            };
+            let (body, inner) = arms.push_mut(arm());
+            if !skipped {
+                *body = Some(super::nested(plan, None, Some(a), census, inner, split)?);
+            }
+        }
+        if census.literal_regions && arms.iter().all(|(arm, _)| arm.is_none()) {
+            continue;
+        }
+        let value = if scope.flat {
+            emit(
+                plan,
+                census,
+                scope,
+                id,
+                region.kind,
+                &subject,
+                key,
+                &v,
+                index.as_deref(),
+                &arms,
+                lazy_window.filter(|_| region.kind == RegionKind::Each),
+            )?
+        } else {
+            // The inline formatter needs its temporaries only after every arm returns.
+            let inline = || -> super::Checked<String> {
+                let arms = arms
+                    .into_iter()
+                    .map(|(body, _)| body.unwrap_or_else(|| "[]".into()))
+                    .collect::<Vec<_>>();
+                let key = || key(&scope.with(Some(v.clone()), index.clone(), false));
+                Ok(match (region.kind, arms.as_slice()) {
+                    (RegionKind::When, [a]) if indexed => format!(
+                        "...({subject}?((items,indices)=>{a})([undefined,...items],[undefined,...indices]):[])"
+                    ),
+                    (RegionKind::When, [a]) if joined => {
+                        format!("...({subject}?((items)=>{a})([undefined,...items]):[])")
+                    }
+                    (RegionKind::When, [a]) => format!("...({subject}?{a}:[])"),
+                    (RegionKind::When, [a, b]) if indexed => format!(
+                        "...({subject}?((items,indices)=>{a})([undefined,...items],[undefined,...indices]):((items,indices)=>{b})([undefined,...items],[undefined,...indices]))"
+                    ),
+                    (RegionKind::When, [a, b]) if joined => format!(
+                        "...({subject}?((items)=>{a})([undefined,...items]):((items)=>{b})([undefined,...items]))"
+                    ),
+                    (RegionKind::When, [a, b]) => format!("...({subject}?{a}:{b})"),
+                    (RegionKind::Each, [a]) if indexed && scope.qualified_keys => {
+                        format!(
+                            "...each({subject},([v,x])=>((items,indices)=>{})([v,...items],[x,...indices]),([v,x],key)=>((items,indices,parentKey)=>{{const k=JSON.stringify([...JSON.parse(parentKey||'[]'),[{id},key]]);return {a}}})([v,...items],[x,...indices],k))",
+                            key()?
+                        )
+                    }
+                    (RegionKind::Each, [a]) if indexed => format!(
+                        "...each({subject},([v,x])=>((items,indices)=>{})([v,...items],[x,...indices]),([v,x],key)=>((items,indices)=>{{const k='r{id}:'+key;return {a}}})([v,...items],[x,...indices]))",
+                        key()?
+                    ),
+                    (RegionKind::Each, [a]) if joined && scope.qualified_keys => format!(
+                        "...each({subject},v=>((items)=>{})([v,...items]),(v,key)=>((items,parentKey)=>{{const k=JSON.stringify([...JSON.parse(parentKey||'[]'),[{id},key]]);return {a}}})([v,...items],k))",
+                        key()?
+                    ),
+                    (RegionKind::Each, [a]) if joined => format!(
+                        "...each({subject},v=>((items)=>{})([v,...items]),(v,key)=>((items)=>{{const k='r{id}:'+key;return {a}}})([v,...items]))",
+                        key()?
+                    ),
+                    (RegionKind::Each, [a]) => {
+                        let param = if index.is_some() {
+                            format!("({row})")
+                        } else {
+                            row.clone()
+                        };
+                        let call = format!("...each({subject},{param}=>{},({row},key)=>", key()?);
+                        if scope.qualified_keys {
+                            format!("{call}((parentKey)=>{{const k=JSON.stringify([...JSON.parse(parentKey||'[]'),[{id},key]]);return {a}}})(k))")
+                        } else if super::adopts_by_key(plan, census.development) && crate::viewport_list::nested_each(plan, id) {
+                            format!("{call}(k=>{a})(k+':'+key))")
+                        } else {
+                            format!("{call}{{const k='r{id}:'+key;return {a}}})")
+                        }
+                    }
+                    (RegionKind::Match, [a, b]) if indexed => format!(
+                        "...(({v})=>((items,indices)=>{v}===null?{b}:{a})([{v},...items],[undefined,...indices]))({subject})"
+                    ),
+                    (RegionKind::Match, [a, b]) => format!("...(({v})=>{v}===null?{b}:{a})({subject})"),
+                    _ => return Err("resource region beyond keyed each and option match".into()),
+                })
+            };
+            inline()?
+        };
+        if region.kind == RegionKind::Each
+            && lazy_window.is_none()
+            && !crate::viewport_list::retained(plan, id)
+        {
+            plan.facts.view_each.set(true);
+        }
+        rows.push((
+            region.order,
+            crate::viewport_list::region(plan, id, scope, value, census)?,
+        ));
+    }
+    Ok(None)
+}

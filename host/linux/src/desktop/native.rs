@@ -94,49 +94,6 @@ pub(super) fn wheel_step(
     shift == 0 && events.any(|(unit, stop)| unit == gdk::ScrollUnit::Wheel && !stop)
 }
 
-// An input arriving just after paint can miss the next refresh.
-// Advance only the pending clock source. GTK still runs layout and paint.
-pub(super) fn draw_input(widget: &Widget) {
-    use glib::translate::{from_glib_none, ToGlibPtr};
-    let context = glib::MainContext::default();
-    let Some(clock) = widget.frame_clock().filter(|_| context.is_owner()) else {
-        return;
-    };
-    // SAFETY: GTK owns the clock and its sources on this thread. Keep the
-    // clock live and take a source reference before returning to the loop.
-    let source: Option<glib::Source> = unsafe {
-        from_glib_none(glib::ffi::g_main_context_find_source_by_user_data(
-            context.to_glib_none().0,
-            clock.as_ptr().cast(),
-        ))
-    };
-    if let Some(source) = source {
-        let now = glib::monotonic_time();
-        advance_frame(&source, now, clock.refresh_info(now).0);
-    }
-}
-
-fn advance_frame(source: &glib::Source, now: i64, interval: i64) {
-    let remaining = source.ready_time().saturating_sub(now);
-    // After an idle paint GTK can add a 60 Hz period on a faster display.
-    let limit = interval.saturating_add(interval.max(16_667));
-    if interval <= 0 || !(1..=limit).contains(&remaining) {
-        return;
-    }
-    // Source names are implementation details. Leave unknown schedulers alone.
-    let expected = match source.name().as_deref() {
-        Some("[gtk] gdk_frame_clock_flush_idle") => glib::ffi::G_PRIORITY_DEFAULT + 1,
-        Some("[gtk] gdk_frame_clock_paint_idle") => gdk::PRIORITY_REDRAW as i32,
-        _ => return,
-    };
-    if source.priority() == expected {
-        use glib::translate::ToGlibPtr;
-        // SAFETY: the reference keeps the source alive. Zero makes it ready
-        // for normal dispatch without calling GTK reentrantly.
-        unsafe { glib::ffi::g_source_set_ready_time(source.to_glib_none().0, 0) };
-    }
-}
-
 glib::wrapper! {
     struct Pressable(ObjectSubclass<PressableData>)
         @extends Button, Widget,
@@ -733,11 +690,11 @@ pub(super) fn restack<'a>(
     }
 }
 
-mod content;
+pub(super) mod content;
 mod hints;
 mod rows;
 use content::replace_entry;
-pub(super) use content::replace_text;
+pub(super) use content::{draw_input, mark_paint, replace_text};
 pub(super) use rows::{plain as plain_row, Mounts};
 #[cfg(feature = "commands")]
 pub(super) mod history;
@@ -961,24 +918,6 @@ impl Native {
             && (c.multiline || c.port.is_some()) == self.widget.is::<ScrolledWindow>()
             && (c.kind != Kind::Progress
                 || self.widget.is::<ProgressBar>() == (c.state & state::VALUED != 0))
-    }
-
-    pub fn create(
-        c: &Control,
-        tx: Sender<Action>,
-        serial: Rc<Cell<u64>>,
-        mounts: &Mounts,
-        #[cfg(feature = "providers")] views: &views::Registry,
-    ) -> Result<Self, String> {
-        Self::bind(
-            c,
-            tx,
-            serial,
-            mounts,
-            None,
-            #[cfg(feature = "providers")]
-            views,
-        )
     }
 
     pub(super) fn bind(

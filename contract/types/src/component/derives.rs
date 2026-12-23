@@ -76,7 +76,7 @@ impl Dependencies {
             if !matches!(&results[i], Ok(t) if !t.is_complete()) || self.cyclic[i] {
                 continue;
             }
-            let untyped_state = first_free(&c.derives[i].expr, &|_| false, &mut |name| {
+            let untyped_state = first_free(&c.derives[i].expr, &|_, _| false, &mut |name| {
                 matches!(scope.lookup(name), Some((Ref::Slot(_), t)) if !t.is_complete())
             }).is_some();
             if untyped_state || self.reads[i].iter().any(|&d| refused[d]) {

@@ -1,4 +1,6 @@
 #![forbid(unsafe_code)]
+#[path = "block_and_ifc/clearance.rs"]
+mod clearance;
 mod common;
 #[path = "common/uncached.rs"]
 mod uncached;
@@ -53,7 +55,7 @@ fn a_rendered_legend_reserves_only_its_excess_and_exports_no_baseline() {
             (false, 10., 24, 34),
         ] {
             let style = BoxStyle {
-                rendered_legend: legend,
+                part: legend.then_some(BoxPart::RenderedLegend),
                 ..sized(40., height)
             };
             assert_eq!(
@@ -89,7 +91,7 @@ fn an_empty_legend_keeps_its_border_position_after_a_sibling_edit() {
         fieldset.border.top = px(9);
         let root = tree.insert(None, fieldset);
         let mut legend = sized(30., 4.);
-        legend.rendered_legend = true;
+        legend.part = Some(BoxPart::RenderedLegend);
         tree.insert(Some(root), legend);
         let body = tree.insert(Some(root), sized(30., 10.));
         let mut job = session(tree);
@@ -238,6 +240,7 @@ fn staggered_floats_clear_and_exterior_bfc() {
         );
     }
 }
+
 fn float_tree(margin: f32) -> (SimpleTree, NodeKey, NodeKey) {
     let mut t = SimpleTree::default();
     let root = t.insert(None, block());
@@ -340,6 +343,37 @@ fn positioned_descendants_choose_containing_block() {
     let (p, _) = child(&job, id, 2);
     assert_eq!((p.x, p.y), (px(360), px(240)));
 }
+#[test]
+fn positioned_children_forward_each_fixed_descendant_after_vertical_flow() {
+    for mode in [WritingMode::VerticalRl, WritingMode::VerticalLr] {
+        for budget in [1, u32::MAX] {
+            let mut tree = SimpleTree::default();
+            let root = tree.insert(None, sized(200., 160.));
+            let mut parent = sized(80., 90.);
+            parent.writing.mode = mode;
+            parent.position = Position::Relative;
+            let parent = tree.insert(Some(root), parent);
+            let mut absolute = sized(40., 50.);
+            absolute.position = Position::Absolute;
+            let absolute = tree.insert(Some(parent), absolute);
+            for top in [7., 11.] {
+                let mut fixed = sized(10., 10.);
+                fixed.position = Position::Fixed;
+                fixed.inset[0] = LengthValue::Px(top);
+                fixed.inset[3] = LengthValue::Px(5.);
+                tree.insert(Some(absolute), fixed);
+            }
+            let mut job = session(tree);
+            let id = run(&mut job, root, 200, budget).root;
+            assert_eq!(job.arena().borrow(id).children.len(), 3);
+            for (index, top) in [(1, 7), (2, 11)] {
+                let offset = child(&job, id, index).0;
+                assert_eq!((offset.x, offset.y), (px(5), px(top)));
+            }
+        }
+    }
+}
+
 #[test]
 fn inline_edges_atomic_baseline_and_async_advances() {
     let mut t = SimpleTree::default();

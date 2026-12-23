@@ -19,22 +19,19 @@ impl Shift {
             .zip(after.bytes())
             .take_while(|(a, b)| a == b)
             .count();
-        if first == before.len() && first == after.len() {
-            return None;
-        }
+        (first != before.len() || first != after.len()).then_some(())?;
         let tail = before.as_bytes()[first..]
             .iter()
             .rev()
             .zip(after.as_bytes()[first..].iter().rev())
             .take_while(|(a, b)| a == b)
             .count();
-        let old_end = before.len() - tail;
-        let new_end = after.len() - tail;
-        if before.as_bytes()[first..old_end].contains(&b'\n')
-            || after.as_bytes()[first..new_end].contains(&b'\n')
-        {
-            return None;
-        }
+        let end = |text: &str| {
+            let end = text.len() - tail;
+            (!text.as_bytes()[first..end].contains(&b'\n')).then_some(end)
+        };
+        let old_end = end(before)?;
+        let new_end = end(after)?;
 
         let line_start = before.as_bytes()[..first]
             .iter()
@@ -50,21 +47,12 @@ impl Shift {
             // Forma applies one checked token operation. Token provenance spans the line.
             ("app.forma", first, old_end)
         } else {
-            let (start, end) = literal_on_line(
-                &before[line_start..],
-                first - line_start,
-                old_end - line_start,
-            )?;
-            let (after_start, after_end) = literal_on_line(
-                &after[line_start..],
-                first - line_start,
-                new_end - line_start,
-            )?;
-            if start != after_start
-                || before.len() - line_start - end != after.len() - line_start - after_end
-            {
-                return None;
-            }
+            let span = |text: &str, end| {
+                literal_on_line(&text[line_start..], first - line_start, end - line_start)
+            };
+            let (start, end) = span(before, old_end)?;
+            let (after_start, after_end) = span(after, new_end)?;
+            (start == after_start && before.len() - end == after.len() - after_end).then_some(())?;
             ("app.contract", line_start + start, line_start + end)
         };
         Some(Self {

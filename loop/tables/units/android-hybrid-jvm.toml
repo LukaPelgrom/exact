@@ -17,6 +17,6 @@ platform = "macos"
 
 package = "exact-android"
 
-paths = ["android/hybrid", "android/shell/java", "modules/packages/clipboard/android/ClipboardText.kt"]
+paths = ["android/hybrid", "android/shell/java", "scene/tables/scene.json", "modules/packages/clipboard/android/ClipboardText.kt"]
 
 reason = "Exercise URL delivery through JNI and compile the full and stub Kotlin hosts against Android 36. Run each JVM probe alone so missing tools report exit 77."

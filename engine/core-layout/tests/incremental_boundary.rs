@@ -552,6 +552,7 @@ fn build_chain(levels: usize, first: &Rc<dyn MeasureLeaf>) -> (LayoutSession, No
     )
     .unwrap();
     assert!(job.commit_txn(&mut Budget::new(u32::MAX)));
+    job.settle();
     (job, root, text)
 }
 

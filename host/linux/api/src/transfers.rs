@@ -2,40 +2,6 @@
 use super::*;
 use exact_plan::EventKind::*;
 
-pub(super) fn requested(p: &Plan) -> bool {
-    p.bindings
-        .iter()
-        .any(|b| b.kind == BindingKind::Prop && PropId::from_wire(b.id).is_some_and(property))
-        || p.handlers.iter().any(|h| {
-            matches!(
-                h.event,
-                Dragstart | Dragend | Dragenter | Dragover | Dragleave | Drop
-            )
-        })
-}
-
-pub(super) fn property(prop: PropId) -> bool {
-    use PropId::*;
-    matches!(
-        prop,
-        Springload
-            | Draggable
-            | LiftInset
-            | LiftRadius
-            | LiftBackground
-            | TransferText
-            | TransferHtml
-            | TransferPictures
-            | TransferFiles
-            | TransferNames
-            | TransferType
-            | TransferData
-            | DropAccept
-            | DropReject
-    )
-}
-
-#[cfg(feature = "transfers")]
 fn local_type(name: &str) -> bool {
     name.strip_prefix("x-exact/").is_some_and(|suffix| {
         !suffix.is_empty()
@@ -45,7 +11,6 @@ fn local_type(name: &str) -> bool {
     })
 }
 
-#[cfg(feature = "transfers")]
 pub(super) fn validate(p: &Plan) -> Result<(), String> {
     use PropId::*;
     let mut offer = false;

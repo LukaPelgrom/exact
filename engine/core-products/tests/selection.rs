@@ -9,6 +9,8 @@ use exact_engine_api::*;
 use exact_plan::Plan;
 use exact_scene::Snapshot;
 
+#[path = "support/borders.rs"]
+mod borders;
 #[path = "support/indexed.rs"]
 mod indexed;
 #[path = "support/line_clamp.rs"]
@@ -312,7 +314,7 @@ fn display_nested_rows_keep_component_arguments_and_slot_fills() {
 }
 
 #[test]
-fn only_a_bound_display_links_the_scope_check() {
+fn a_bound_display_needs_the_scope_check_and_a_colour_does_not() {
     const WITH: Links = include!(concat!(env!("OUT_DIR"), "/display-length.with.rs"));
     const COLOUR: Links = include!(concat!(env!("OUT_DIR"), "/colour.links.rs"));
     const NO_SCOPE: Links = Links {
@@ -525,7 +527,7 @@ fn adaptive_grid_uses_available_width_and_centers_capped_cards() {
 }
 
 #[test]
-fn mounted_notice_keeps_both_position_calculations_after_a_window_change() {
+fn mounted_notice_keeps_its_position_and_size_calculations_after_a_window_change() {
     const LINKS: Links = include!(concat!(env!("OUT_DIR"), "/notice-inset.with.rs"));
     let plan = Plan::decode(include_bytes!(concat!(
         env!("OUT_DIR"),
@@ -539,13 +541,13 @@ fn mounted_notice_keeps_both_position_calculations_after_a_window_change() {
         let mut sample = ViewportSample::from_viewport(VIEWPORT);
         sample.safe_area.top = 47.;
         sample.safe_area.left = 9.;
-        for (action, x, y) in [
-            ("show", -16., 16.),
-            ("insets", -7., 63.),
-            ("switch", -7., 47.),
-            ("resize", -7., 16.),
-            ("shift", 16.375, 12.),
-            ("switch", 16.375, 4.625),
+        for (action, frame) in [
+            ("show", [-16., 16., 171., 12., 370., 807.703125]),
+            ("insets", [-7., 63., 171., 12., 370., 807.703125]),
+            ("switch", [-7., 47., 171., 12., 199., 807.703125]),
+            ("resize", [-7., 16., 171., 12., 199., 807.703125]),
+            ("shift", [16.375, 12., 194.375, 0., 187.625, 831.078125]),
+            ("switch", [16.375, 4.625, 194.375, 0., 397.375, 831.078125]),
         ] {
             if matches!(action, "insets" | "resize") {
                 if action == "resize" {
@@ -558,8 +560,8 @@ fn mounted_notice_keeps_both_position_calculations_after_a_window_change() {
                 assert_eq!(engine.run(), Verdict::Accepted, "{action}");
             }
             drain_scene(&mut engine, &mut scene);
-            let notice = scene.item(find(&mut engine, "notice")).unwrap().node;
-            assert_eq!((notice.x, notice.y), (x, y), "{action}");
+            let [n, e] = ["notice", "end"].map(|t| scene.item(find(&mut engine, t)).unwrap().node);
+            assert_eq!([n.x, n.y, n.width, n.height, e.x, e.y], frame, "{action}");
         }
     }
     check(CoreEngine::new(&plan, 7, measured()).unwrap());

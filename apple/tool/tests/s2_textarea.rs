@@ -4,7 +4,10 @@
 //! Only temporary copies of those sources carry the failing mutations.
 
 use exact_apple_tool::{
-    build::{scene_headers, TEXT_INPUT_ALIGNMENT, TEXT_INPUT_DIRECTION, TEXT_INPUT_HINTS},
+    build::{
+        scene_headers, text_input_hints, HEADER_SELECTION, TEXT_INPUT_ALIGNMENT,
+        TEXT_INPUT_DIRECTION,
+    },
     run_swift_in, sdk_tool,
     simulator::simctl_output,
     strings,
@@ -90,10 +93,10 @@ fn seeded_sources(
     seed(
         "select-replacement",
         "ReplaceText.swift",
-        "if let next = position(edit.selection) { field.selectedTextRange = next }",
+        "if let next = field.textInputRange(edit.selection) { field.selectedTextRange = next }",
         "if $active && field is UITextView {
-            field.selectedTextRange = position(NSRange(location: edit.target.location, length: text.utf16.count))
-        } else if let next = position(edit.selection) { field.selectedTextRange = next }",
+            field.selectedTextRange = field.textInputRange(NSRange(location: edit.target.location, length: text.utf16.count))
+        } else if let next = field.textInputRange(edit.selection) { field.selectedTextRange = next }",
         "replace a UTF-16 range and move to its end",
     );
     seed(
@@ -110,6 +113,62 @@ fn seeded_sources(
         "views[id] === editor,",
         "($active || views[id] === editor),",
         "selection reached a field retired during focus",
+    );
+    seed(
+        "header-double-commit",
+        "SearchEvents.swift",
+        "host.textInputDidChangeSelection(field)",
+        "if $active { host.textFieldDidChangeSelection(field) } else { host.textInputDidChangeSelection(field) }",
+        "header must report the committed caret once",
+    );
+    seed(
+        "early-header-selection",
+        "TextAreaSelection.swift",
+        "host.textInputDidChangeSelection(field)",
+        "if !$active { host.textInputDidChangeSelection(field) }",
+        "header must report only the deferred replacement",
+    );
+    seed(
+        "selection-after-blur",
+        "TextAreaSelection.swift",
+        "host.views[id] === input, input.isFirstResponder,",
+        "host.views[id] === input, ($active || input.isFirstResponder),",
+        "textarea published a selection after blur",
+    );
+    seed(
+        "unobserved-field",
+        "Links.swift",
+        "r.selection_change == 0 ?",
+        "r.selection_change == 0 && !$active ?",
+        "plain observed a selection without a listener",
+    );
+    seed(
+        "silent-assignment",
+        "Field.swift",
+        "if let observer, before != input.textInputSelection",
+        "if !$active, let observer, before != input.textInputSelection",
+        "plain must report the replacement caret once with edits=false",
+    );
+    seed(
+        "field-selection-commit",
+        "TextAreaSelection.swift",
+        "let id = UInt32(clamping: input.tag)",
+        "if $active && input is UITextField && !input.textInputIsSecure { return }\n    let id = UInt32(clamping: input.tag)",
+        "missing single-line selection after composition",
+    );
+    seed(
+        "field-selection-units",
+        "Field.swift",
+        "length: offset(from: range.start, to: range.end)",
+        "length: $active && self is UITextField ? (text(in: range)?.count ?? 0) : offset(from: range.start, to: range.end)",
+        "wrong UTF-16 selection at 1..<3 in a right-to-left field",
+    );
+    seed(
+        "secure-selection",
+        "TextAreaSelection.swift",
+        "input.textInputIsSecure ?",
+        "input.textInputIsSecure && !$active ?",
+        "secure selection exposed text or lost its range",
     );
     seed(
         "missed-selection",
@@ -222,10 +281,11 @@ fn seeded_sources(
     editor(
         "Field.swift",
         "input",
-        "if input.markedTextRange != nil {",
+        "let marked = input.markedTextRange != nil\n    let postponed =",
         &format!(
-            "if !$active && !({caret} && input is UITextView && input.selectedTextRange?.isEmpty == true)
-              && input.markedTextRange != nil {{"
+            "let marked = !$active && !({caret} && input is UITextView && input.selectedTextRange?.isEmpty == true)
+              && input.markedTextRange != nil
+            let postponed ="
         ),
         ("overwrite", "scene assignment overwrote the textarea mark"),
         (
@@ -264,7 +324,7 @@ fn seeded_sources(
         ),
     );
     let assignment =
-        "let postponed = composingFields[id]?.candidate?.utf8.elementsEqual(value.utf8) != true";
+        "let postponed = marked && composingFields[id]?.candidate?.utf8.elementsEqual(value.utf8) != true";
     editor(
         "Field.swift",
         "input",
@@ -287,12 +347,28 @@ fn seeded_sources(
     editor(
         "Field.swift",
         "input",
-        "guard live != value else { return }",
-        "guard $active || live != value else { return }",
+        "guard !live.utf8.elementsEqual(value.utf8) else { return }",
+        "let rewrite = $active && live.utf8.elementsEqual(value.utf8)
+        guard rewrite || !live.utf8.elementsEqual(value.utf8) else { return }
+        let source: FieldUpdate = rewrite ? .composition : source",
         ("rewrite", "rewrote the mixed textarea value on commit"),
         (
             "field-rewrite",
             "rewrote the mixed single-line value on commit",
+        ),
+    );
+    editor(
+        "Field.swift",
+        "input",
+        "!live.utf8.elementsEqual(value.utf8)",
+        "($active ? live != value : !live.utf8.elementsEqual(value.utf8))",
+        (
+            "kana",
+            "normalizing kana must select X at 1..<2 in editor 2",
+        ),
+        (
+            "field-kana",
+            "normalizing kana must select X at 1..<2 in editor 1",
         ),
     );
     editor(
@@ -309,19 +385,52 @@ fn seeded_sources(
     // Canonically equivalent strings can carry different bytes from a newer edit.
     editor(
         "Field.swift",
-        "field",
-        "guard delivered?.utf8.elementsEqual(live.utf8) != false else { return }",
-        "guard $active ? (delivered == nil || delivered == live) : (delivered?.utf8.elementsEqual(live.utf8) != false) else { return }",
+        "input",
+        "known?.utf8.elementsEqual(live.utf8) == false",
+        "($active ? known != nil && known != live : known?.utf8.elementsEqual(live.utf8) == false)",
         ("spelling", "a newer spelling was overwritten in editor 2"),
-        ("field-spelling", "a newer spelling was overwritten in editor 1"),
+        (
+            "field-spelling",
+            "a newer spelling was overwritten in editor 1",
+        ),
     );
-    let commit = "writeTextInput(id, field, live, value)";
+    editor(
+        "Field.swift",
+        "input",
+        "if !equivalent, fieldCompletion(input, .cancel)",
+        "if $active || !equivalent, fieldCompletion(input, .cancel)",
+        (
+            "kana-blur",
+            "textarea lost events on blur during normalization",
+        ),
+        (
+            "kana-return",
+            "field lost events on enter during normalization",
+        ),
+    );
+    editor(
+        "Field.swift",
+        "input",
+        "dirtyFields[id]?.source = .assignment",
+        "dirtyFields[id]?.source = .assignment
+        if $active { dirtyFields[id]?.text = nil }",
+        (
+            "kana-overlap",
+            "textarea lost the newer spelling or its caret",
+        ),
+        (
+            "field-kana-overlap",
+            "field lost the newer spelling or its caret",
+        ),
+    );
+    let commit = "writeTextInput(id, field, value, from: edit.text, source: edit.source)";
     editor(
         "Field.swift",
         "field",
         commit,
         &format!(
-            "{commit}
+            "let live = field.textInputText
+            {commit}
             if $active && live == value {{
               let start = field.beginningOfDocument
               field.selectedTextRange = field.textRange(from: start, to: start)
@@ -334,6 +443,33 @@ fn seeded_sources(
         ),
     );
     (inputs, cases)
+}
+
+// Include the header's editor binding and composition observer without the navigation stack.
+fn search_events(dir: &Path) -> PathBuf {
+    let header = include_str!("../../swift/HeaderSearch.swift");
+    let section = |from: &str, to: &str| {
+        let text = &header[header.find(from).unwrap()..];
+        &text[..text.find(to).unwrap()]
+    };
+    let source = [
+        section("import ObjectiveC", "  func searchBarShouldBeginEditing"),
+        section(
+            "  func searchBarTextDidEndEditing",
+            "  func searchBarCancelButtonClicked",
+        ),
+        "}\n",
+        section(
+            "@MainActor\nfunc searchFieldOwner",
+            "// Moving the navigation controller",
+        ),
+        HEADER_SELECTION,
+        include_str!("s2_textarea/InputSelection.swift"),
+    ]
+    .concat();
+    let file = dir.join("SearchEvents.swift");
+    fs::write(&file, source).unwrap();
+    file
 }
 
 fn material_source(dir: &Path) -> PathBuf {
@@ -374,7 +510,12 @@ fn textarea_shared_protocol_ime_readonly_and_w1_seeds_on_simulator_1245_s2() {
     fs::write(&bridge, header).unwrap();
     fs::write(dir.join("Scene.swift"), scene).unwrap();
     let links = dir.join("Links.swift");
-    let methods = [TEXT_INPUT_HINTS, TEXT_INPUT_ALIGNMENT, TEXT_INPUT_DIRECTION].concat();
+    let methods = [
+        text_input_hints(true).as_str(),
+        TEXT_INPUT_ALIGNMENT,
+        TEXT_INPUT_DIRECTION,
+    ]
+    .concat();
     fs::write(
         &links,
         format!("import UIKit\nextension SessionView {{\n{methods}}}\n"),
@@ -437,6 +578,8 @@ fn textarea_shared_protocol_ime_readonly_and_w1_seeds_on_simulator_1245_s2() {
     let mut sources = [
         "Field.swift",
         "FieldCommands.swift",
+        "FieldCompletion.swift",
+        "FieldSubmit.swift",
         "FieldRangeUIKit.swift",
         "FieldFocus.swift",
         "ReplaceText.swift",
@@ -451,11 +594,13 @@ fn textarea_shared_protocol_ime_readonly_and_w1_seeds_on_simulator_1245_s2() {
     ]
     .map(|file| swift.join(file))
     .to_vec();
+    sources.push(manifest.join("tests/s2_textarea/Normalization.swift"));
     sources.push(manifest.join("../selection/TextReplacement.swift"));
     sources.push(manifest.join("../selection/MarkdownEdit.swift"));
     sources.push(dir.join("Scene.swift"));
     sources.push(links);
     sources.push(material_source(dir));
+    sources.push(search_events(dir));
     let unobserved = compile("unobserved", false, &sources);
     sources.push(swift.join("FieldEvents.swift"));
     let canvas = compile("canvas", true, &sources);

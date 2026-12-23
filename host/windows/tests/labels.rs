@@ -54,6 +54,48 @@ fn seeded_physical_clicks_hit_the_painted_cell() {
     }
 }
 
+#[test]
+fn seeded_intrinsic_minimum_uses_the_whole_word_across_runs_except_for_anywhere() {
+    use exact_scene::text::{
+        AxisOffer::*, Measurement, Paragraph, ResolvedStyle, StyledPlatform, TextRun, WhiteSpace,
+    };
+    use exact_schema::OverflowWrap::*;
+
+    #[cfg(all(windows, feature = "directwrite"))]
+    let platform = exact_windows::LabelMeasurer::new().unwrap();
+    #[cfg(not(all(windows, feature = "directwrite")))]
+    let platform = display::font::Measurer;
+    let style = ResolvedStyle::initial();
+    let bold = ResolvedStyle {
+        font_weight: 700,
+        ..style
+    };
+    let runs = [TextRun::new("WW", style), TextRun::new("WW", bold)];
+    let measure = |overflow_wrap, width| {
+        platform.measure(&Measurement {
+            runs: &runs,
+            paragraph: Paragraph {
+                overflow_wrap,
+                white_space: WhiteSpace::PreWrap,
+                ..Paragraph::initial(style)
+            },
+            width,
+            height: MaxContent,
+            exclusions: &[],
+            atoms: Default::default(),
+        })
+    };
+    let word = measure(Normal, MaxContent);
+    for policy in [Normal, BreakWord] {
+        let min = measure(policy, MinContent);
+        assert_eq!((min.width, min.height), (word.width, word.height));
+    }
+    let min = measure(Anywhere, MinContent);
+    assert!(min.width > 0. && min.width < word.width && min.height > word.height);
+    #[cfg(all(windows, feature = "directwrite"))]
+    platform.check().unwrap();
+}
+
 #[cfg(all(windows, feature = "directwrite"))]
 mod native {
     use super::{compile, program, BLOCKS};
@@ -75,6 +117,72 @@ mod native {
             let [_, r, g, b] = pixel.to_be_bytes();
             r != g || g != b
         })
+    }
+
+    #[cfg(exact_markdown_labels)]
+    #[test]
+    fn seeded_markdown_styles_follow_the_displayed_utf16_ranges() {
+        for marked in ["**Ticket**", "*Ticket*", "`Ticket`", "~~Ticket~~"] {
+            let program = compile(&format!(r##"component App:
+  state rich = false
+  action toggle:
+    rich = !rich
+  view:
+    column width=380 background-color="#ffffff":
+      button "Switch" width=72 height=32 press=toggle
+      text (rich ? "🌊 {marked} for two" : "🌊 Ticket for two") testId="words" markup="markdown" width=360 height=48 font-size=22 white-space="pre-wrap"
+"##)).with_directwrite();
+            let mut view = Display::open(&program, (380, 120), 96, || {}).unwrap();
+            let ink = |display: &mut Display| {
+                let frame = show(display, Expose).frame.clone();
+                assert_eq!(
+                    display.host.text("words").as_deref(),
+                    Some("🌊 Ticket for two")
+                );
+                frame.pixels[32 * 380..80 * 380].to_vec()
+            };
+            let plain = ink(&mut view);
+            click(&mut view, 30, 18);
+            let styled = ink(&mut view);
+            assert!(plain != styled, "missing style in {marked}");
+            assert!(
+                plain
+                    .chunks(380)
+                    .zip(styled.chunks(380))
+                    .all(|(a, b)| a[..24] == b[..24]),
+                "emoji changed in {marked}"
+            );
+            click(&mut view, 30, 18);
+            assert!(ink(&mut view) == plain, "kept {marked}");
+        }
+    }
+
+    #[cfg(exact_markdown_labels)]
+    #[test]
+    fn seeded_markdown_measurement_tracks_headings_and_wrapping() {
+        let app = compile(
+            r##"component App:
+  view:
+    column width=200 background-color="#ffffff":
+      head title="Arrivals"
+      text "Next train" testId="plain" markup="markdown" font-size=20
+      text "# Next train" testId="heading" markup="markdown" font-size=20
+      text "File iiiiiiii" testId="body" markup="markdown" font-size=20 width=98
+      text "File `iiiiiiii`" testId="code" markup="markdown" font-size=20 width=98
+"##,
+        )
+        .with_directwrite();
+        let mut view = Display::open(&app, (200, 200), 96, || {}).unwrap();
+        show(&mut view, Expose);
+        assert_eq!(view.host.title(), Some("Arrivals"));
+        let height = |id| {
+            let node = view.host.find(id).unwrap();
+            view.host.snapshot().window_frame(node).unwrap().3
+        };
+        for (before, after) in [("plain", "heading"), ("body", "code")] {
+            assert_eq!(view.host.text(before), view.host.text(after));
+            assert!(height(after) > height(before), "{after}");
+        }
     }
 
     #[test]
@@ -164,6 +272,81 @@ mod native {
             )
             .unwrap();
         shown.unwrap()
+    }
+
+    #[cfg(feature = "quads")]
+    #[test]
+    fn seeded_an_animated_window_measures_with_directwrite() {
+        let source = r#"component App:
+  view:
+    column width=200 height=80 align-items="flex-start":
+      text "iiii" testId="word" font-size=20
+"#;
+        let width = |host: &display::Host| {
+            let node = host.find("word").unwrap();
+            host.snapshot().window_frame(node).unwrap().2.to_string()
+        };
+        let program = compile(source).with_directwrite();
+        let still = Display::open(&program, (200, 80), 96, || {}).unwrap();
+        // The error of its first sample ends the window.
+        let animation = exact_windows::Animation::new(move |host, _, _| Err(width(host)));
+        let plan = contract::compile(source).unwrap();
+        let animated = exact_windows::run_animated(plan, animation);
+        assert_eq!(animated, Err(width(&still.host)));
+    }
+
+    #[test]
+    fn seeded_emergency_break_moves_the_next_row_and_paints_the_suffix() {
+        let lines = |space, wrap| {
+            let frame = render(&format!(
+                r##"component App:
+  view:
+    column width=200 height=300 background-color="#ffffff":
+      text "WWWWWWWWWWWW" width=64 font-size=20 white-space="{space}" overflow-wrap="{wrap}"
+      box width=64 height=4 background-color="#0000ff"
+"##
+            ));
+            let rows = frame.pixels.chunks_exact(frame.width as usize);
+            let next = rows
+                .clone()
+                .position(|row| row.contains(&0xff0000ff))
+                .unwrap();
+            let ink = rows
+                .take(next)
+                .rposition(|row| row[..64].iter().any(|&px| px != 0xffffffff))
+                .unwrap();
+            (next, ink)
+        };
+        let single = lines("normal", "normal");
+        for (space, wrap) in [("normal", "break-word"), ("pre-wrap", "anywhere")] {
+            let (next, ink) = lines(space, wrap);
+            assert!(next > single.0 && ink > single.0, "{space} {wrap}");
+        }
+        assert_eq!(lines("nowrap", "break-word"), single);
+        assert_eq!(lines("pre", "anywhere"), single);
+    }
+
+    #[test]
+    fn seeded_fractional_boxes_paint_the_lines_layout_measured() {
+        // One of these widths rounds up to fit a letter that its snapped edges do not.
+        for width in (56..96).map(|w| w as f32 + 0.5) {
+            let frame = render(&format!(
+                r##"component App:
+  view:
+    column width=200 height=300 box-sizing="border-box" padding="0px 0px 0px 0.5px" background-color="#ffffff":
+      text "WWWWWWWWWWWW" width={width} font-size=20 overflow-wrap="break-word"
+      box width=64 height=4 background-color="#0000ff"
+"##
+            ));
+            let rows = frame.pixels.chunks_exact(frame.width as usize).take(300);
+            let bar = rows.clone().filter(|row| row[32] == 0xff0000ff).count();
+            assert_eq!(bar, 4, "text covers the next row at {width}");
+            let mut below = rows.skip_while(|row| row[32] != 0xff0000ff).skip(4);
+            assert!(
+                below.all(|row| row[..200].iter().all(|&px| px == 0xffffffff)),
+                "a line of {width} was painted below the box layout gave it"
+            );
+        }
     }
 
     #[test]
@@ -273,7 +456,7 @@ mod native {
 "#;
         let mut labels = Labels::new().unwrap();
         let plan = contract::compile(source).unwrap();
-        let host: Host = Host::boot(plan, "/", (), (), (120, 94)).unwrap();
+        let host: Host = Host::boot(plan, "/", (), Default::default(), (120, 94)).unwrap();
         let frame = paint_native(&host.view(), Surface::default(), &mut labels).frame;
         labels.check().unwrap();
         let first_ink = |y| {
@@ -293,8 +476,16 @@ mod native {
         let plan = contract::compile(BLOCKS).unwrap();
         let size = (372, 320);
         let links = exact_core_link::dynamic_images(exact_core_plan::StyleColumn::Neutral);
-        let host: Host =
-            Host::boot_measured(plan, "/", (), (), size, links, labels.platform()).unwrap();
+        let host: Host = Host::boot_measured(
+            plan,
+            "/",
+            (),
+            Default::default(),
+            size,
+            links,
+            labels.platform(),
+        )
+        .unwrap();
         let surface = Surface {
             backdrop: Some(host.find("base").unwrap()),
             dark: false,

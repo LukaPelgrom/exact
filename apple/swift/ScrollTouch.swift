@@ -26,7 +26,7 @@ extension ScrollPressTracking {
   }
 }
 
-class SceneControlBase: UIControl, ScrollPressTracking {
+class SceneControlBase: LinkFeedbackControl, ScrollPressTracking {
   var pressOrigin: CGPoint?
 
   override func beginTracking(_ touch: UITouch, with event: UIEvent?) -> Bool {

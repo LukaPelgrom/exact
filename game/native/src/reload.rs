@@ -4,6 +4,7 @@
 //! Compiled strictly under `#[cfg(debug_assertions)]` (`0 B` in release native binaries, `P9`)
 //! with zero additional crate dependencies.
 
+use crate::held::json_escape;
 use crate::{Command, Display, Executor, Options, Session, VIEW};
 use exact_game_core::{data, ForkBudget, Game, InputEvent, InputKind, Player};
 use exact_game_session::{split_with_content, Origin};
@@ -15,24 +16,6 @@ const FORK_BUDGET: ForkBudget = ForkBudget {
     ticks: 4,
     bytes: 8 * 1024 * 1024,
 };
-
-fn escape_json(s: &str) -> String {
-    let mut out = String::with_capacity(s.len() + 2);
-    out.push('"');
-    for ch in s.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
-            c => out.push(c),
-        }
-    }
-    out.push('"');
-    out
-}
 
 fn encode_hex(bytes: &[u8]) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";
@@ -50,7 +33,7 @@ fn decode_hex(s: &str) -> Result<Vec<u8>, String> {
     }
     let mut out = Vec::with_capacity(s.len() / 2);
     let bytes = s.as_bytes();
-    for pair in bytes.chunks_exact(2) {
+    for pair in bytes.as_chunks::<2>().0 {
         let nibble = |c: u8| match c {
             b'0'..=b'9' => Ok(c - b'0'),
             b'a'..=b'f' => Ok(c - b'a' + 10),
@@ -62,13 +45,14 @@ fn decode_hex(s: &str) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
-/// Extracts a string value for `"key":"..."` from a flat JSON object line.
+/// The text after the first occurrence of a field in a flat JSON line.
+fn field<'a>(line: &'a str, key: &str) -> Option<&'a str> {
+    let (_, rest) = line.split_once(&format!("\"{key}\""))?;
+    Some(rest.trim_start().strip_prefix(':')?.trim_start())
+}
+
 fn json_str(line: &str, key: &str) -> Option<String> {
-    let needle = format!("\"{key}\"");
-    let idx = line.find(&needle)?;
-    let rest = line[idx + needle.len()..].trim_start();
-    let rest = rest.strip_prefix(':')?.trim_start();
-    let rest = rest.strip_prefix('"')?;
+    let rest = field(line, key)?.strip_prefix('"')?;
     let mut out = String::new();
     let mut chars = rest.chars();
     while let Some(c) = chars.next() {
@@ -92,12 +76,7 @@ fn json_str(line: &str, key: &str) -> Option<String> {
 }
 
 fn json_bool(line: &str, key: &str) -> Option<bool> {
-    let needle = format!("\"{key}\"");
-    let idx = line.find(&needle)?;
-    let rest = line[idx + needle.len()..]
-        .trim_start()
-        .strip_prefix(':')?
-        .trim_start();
+    let rest = field(line, key)?;
     if rest.starts_with("true") {
         Some(true)
     } else if rest.starts_with("false") {
@@ -108,27 +87,16 @@ fn json_bool(line: &str, key: &str) -> Option<bool> {
 }
 
 fn json_u64(line: &str, key: &str) -> Option<u64> {
-    let needle = format!("\"{key}\"");
-    let idx = line.find(&needle)?;
-    let rest = line[idx + needle.len()..]
-        .trim_start()
-        .strip_prefix(':')?
-        .trim_start();
-    let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+    let rest = field(line, key)?;
+    let digits = rest.split(|c: char| !c.is_ascii_digit()).next()?;
     digits.parse().ok()
 }
 
 fn json_f32(line: &str, key: &str) -> Option<f32> {
-    let needle = format!("\"{key}\"");
-    let idx = line.find(&needle)?;
-    let rest = line[idx + needle.len()..]
-        .trim_start()
-        .strip_prefix(':')?
-        .trim_start();
-    let token: String = rest
-        .chars()
-        .take_while(|c| c.is_ascii_digit() || *c == '.' || *c == '-')
-        .collect();
+    let rest = field(line, key)?;
+    let token = rest
+        .split(|c: char| !c.is_ascii_digit() && c != '.' && c != '-')
+        .next()?;
     token.parse().ok()
 }
 
@@ -152,19 +120,25 @@ fn format_held_list(held: &[(Player, String)]) -> String {
         .join(",")
 }
 
+fn status(session: &mut Session, op: &str) -> Result<String, String> {
+    let tick = session.next_tick().map_or(0, |t| t.0);
+    let hash = data::hex16(session.hash()?);
+    Ok(format!(
+        r#"{{"ok":true,"op":"{op}","tick":{tick},"hash":"{hash}"}}"#
+    ))
+}
+
 /// Runs the `O14` stdio JSONL reload loop on executor `E`.
 pub(crate) fn run_stdio<E: Executor, G: Game<Args: Send>>(
     options: &Options<G>,
     command: &Command,
 ) -> Result<(), String> {
-    let stdin = io::stdin();
-    let stdout = io::stdout();
     run_stdio_io(
         options,
         command,
         |pixels| Ok(Box::new(E::offscreen(pixels)?) as Box<dyn Display>),
-        stdin.lock(),
-        stdout.lock(),
+        io::stdin().lock(),
+        io::stdout().lock(),
     )
 }
 
@@ -174,8 +148,6 @@ pub(crate) fn run_stdio_chosen<M: crate::chosen::Both, G: Game<Args: Send>>(
     options: &Options<G>,
     command: &Command,
 ) -> Result<(), String> {
-    let stdin = io::stdin();
-    let stdout = io::stdout();
     let bundle = options.start.shared_bundle();
     run_stdio_io(
         options,
@@ -194,8 +166,8 @@ pub(crate) fn run_stdio_chosen<M: crate::chosen::Both, G: Game<Args: Send>>(
                 None => system.wgpu(pixels),
             }
         },
-        stdin.lock(),
-        stdout.lock(),
+        io::stdin().lock(),
+        io::stdout().lock(),
     )
 }
 
@@ -270,7 +242,7 @@ where
                     scale = s;
                 }
                 if want_surface && display.is_none() {
-                    let pixels = session.pixels(size, scale).map_err(String::from)?;
+                    let pixels = session.pixels(size, scale)?;
                     display = Some(make_display(pixels)?);
                 }
                 let warm_ms = t0.elapsed().as_secs_f64() * 1000.0;
@@ -280,39 +252,29 @@ where
                 ))
             }
             "start" => {
-                session.make(make_origin).map_err(String::from)?;
+                session.make(make_origin)?;
                 if display.is_some() && !attached {
-                    session.attach(VIEW, size, scale).map_err(String::from)?;
+                    session.attach(VIEW, size, scale)?;
                     attached = true;
                 }
                 held = false;
-                let tick = session.next_tick().map_or(0, |t| t.0);
-                let hash = session.hash().map_err(String::from)?;
-                Ok(format!(
-                    "{{\"ok\":true,\"op\":\"start\",\"tick\":{tick},\"hash\":\"{}\"}}",
-                    data::hex16(hash)
-                ))
+                status(&mut session, &op)
             }
-            "hold" => {
-                held = true;
-                let tick = session.next_tick().map_or(0, |t| t.0);
-                let hash = session.hash().map_err(String::from)?;
-                Ok(format!(
-                    "{{\"ok\":true,\"op\":\"hold\",\"tick\":{tick},\"hash\":\"{}\"}}",
-                    data::hex16(hash)
-                ))
+            "hold" | "resume" => {
+                held = op == "hold";
+                status(&mut session, &op)
             }
             "carry" => {
                 held = true;
-                let save = session.save_whole().map_err(String::from)?;
-                let held_actions = session.holding_actions().map_err(String::from)?;
+                let save = session.save_whole()?;
+                let held_actions = session.holding_actions()?;
                 let tick = session.next_tick().map_or(0, |t| t.0);
-                let hash = session.hash().map_err(String::from)?;
+                let hash = session.hash()?;
                 Ok(format!(
                     "{{\"ok\":true,\"op\":\"carry\",\"tick\":{tick},\"hash\":\"{}\",\"save_hex\":\"{}\",\"held\":{}}}",
                     data::hex16(hash),
                     encode_hex(&save),
-                    escape_json(&format_held_list(&held_actions))
+                    json_escape(&format_held_list(&held_actions))
                 ))
             }
             "adopt" => {
@@ -321,23 +283,24 @@ where
                 let allow_restart = json_bool(trimmed, "allow_restart").unwrap_or(true);
                 let still_held = parse_held_list(trimmed);
                 let blob = decode_hex(&save_hex)?;
-                let (bare_save, content) = split_with_content(&blob).map_err(String::from)?;
-                let outcome = session
-                    .adopt_staged(make_origin, bare_save, content.as_ref(), allow_restart)
-                    .map_err(String::from)?;
-                let probe = session.probe_fork(FORK_BUDGET).map_err(String::from)?;
+                let (bare_save, content) = split_with_content(&blob)?;
+                let outcome = session.adopt_staged(
+                    make_origin,
+                    bare_save,
+                    content.as_ref(),
+                    allow_restart,
+                )?;
+                let probe = session.probe_fork(FORK_BUDGET)?;
                 if display.is_some() && !attached {
-                    session.attach(VIEW, size, scale).map_err(String::from)?;
+                    session.attach(VIEW, size, scale)?;
                     attached = true;
                 }
-                session
-                    .reconcile_actions(&still_held)
-                    .map_err(String::from)?;
+                session.reconcile_actions(&still_held)?;
                 held = true;
                 let tick = session.next_tick().map_or(0, |t| t.0);
-                let hash = session.hash().map_err(String::from)?;
+                let hash = session.hash()?;
                 let refusal_json = match outcome.refusal() {
-                    Some(why) => escape_json(why),
+                    Some(why) => json_escape(why),
                     None => "null".into(),
                 };
                 Ok(format!(
@@ -352,10 +315,10 @@ where
             "draw" => {
                 if let Some(disp) = display.as_mut() {
                     if !attached {
-                        session.attach(VIEW, size, scale).map_err(String::from)?;
+                        session.attach(VIEW, size, scale)?;
                         attached = true;
                     }
-                    let (frame, _) = session.frame(VIEW, 1.0).map_err(String::from)?;
+                    let (frame, _) = session.frame(VIEW, 1.0)?;
                     let encoded_len = exact_gpu_device::encode(&frame).len();
                     let _ = disp.acquire()?;
                     disp.show(frame, false)?;
@@ -367,36 +330,17 @@ where
                 }
             }
             "show" => {
-                session.commit_staged().map_err(String::from)?;
+                session.commit_staged()?;
                 held = false;
-                let tick = session.next_tick().map_or(0, |t| t.0);
-                let hash = session.hash().map_err(String::from)?;
-                Ok(format!(
-                    "{{\"ok\":true,\"op\":\"show\",\"tick\":{tick},\"hash\":\"{}\"}}",
-                    data::hex16(hash)
-                ))
-            }
-            "resume" => {
-                held = false;
-                let tick = session.next_tick().map_or(0, |t| t.0);
-                let hash = session.hash().map_err(String::from)?;
-                Ok(format!(
-                    "{{\"ok\":true,\"op\":\"resume\",\"tick\":{tick},\"hash\":\"{}\"}}",
-                    data::hex16(hash)
-                ))
+                status(&mut session, &op)
             }
             "step" => {
                 if held || session.is_staged() {
                     Err("cannot step while held or staged".into())
                 } else {
                     let ticks = json_u64(trimmed, "ticks").unwrap_or(1);
-                    session.advance(ticks).map_err(String::from)?;
-                    let tick = session.next_tick().map_or(0, |t| t.0);
-                    let hash = session.hash().map_err(String::from)?;
-                    Ok(format!(
-                        "{{\"ok\":true,\"op\":\"step\",\"tick\":{tick},\"hash\":\"{}\"}}",
-                        data::hex16(hash)
-                    ))
+                    session.advance(ticks)?;
+                    status(&mut session, &op)
                 }
             }
             "input" => {
@@ -415,14 +359,12 @@ where
                     } else {
                         InputKind::Released(action)
                     };
-                    session
-                        .input(InputEvent { at, player, kind })
-                        .map_err(String::from)?;
+                    session.input(InputEvent { at, player, kind })?;
                     Ok("{\"ok\":true,\"op\":\"input\"}".into())
                 }
             }
             "forked" => {
-                let save = session.take_fork_save().map_err(String::from)?;
+                let save = session.take_fork_save()?;
                 Ok(format!(
                     "{{\"ok\":true,\"op\":\"forked\",\"save_hex\":\"{}\"}}",
                     encode_hex(&save)
@@ -440,7 +382,7 @@ where
             Ok(out) if out == "__END__" => return Ok(()),
             Ok(out) => writeln!(writer, "{out}").map_err(|e| e.to_string())?,
             Err(err) => {
-                writeln!(writer, "{{\"ok\":false,\"error\":{}}}", escape_json(&err))
+                writeln!(writer, "{{\"ok\":false,\"error\":{}}}", json_escape(&err))
                     .map_err(|e| e.to_string())?;
             }
         }

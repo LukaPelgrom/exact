@@ -51,7 +51,7 @@ export function fixtures() {
     add('range', 'plain', 'open', 'input', {siblings, edge:edges.find(edge => edge[0] === 'tiny')});
   }
   add('range', 'plain', 'open', 'change', {changeResult:'rewrite'});
-  add('select', 'plain', 'open', 'change', {changeResult:'refuse'});
+  for (const kind of ['select', 'checkbox']) add(kind, 'plain', 'open', 'change', {changeResult:'refuse'});
   return result.filter((fixture, i) => result.findIndex(f => f.id === fixture.id) === i);
 }
 
@@ -72,7 +72,7 @@ export function contract(f, state = {}) {
   const input = reader === 'both' || reader === 'input';
   const change = reader === 'both' || reader === 'change';
   const target = [
-    `${kind === 'select' ? 'select' : 'input'} ${attr} ${property}=${f.resourceValue ? '(answer.value == "" ? value : answer.value)' : 'value'}${gate === 'disabled' ? ' disabled=true' : ''}${input ? ' input=edit' : ''}${change ? ' change=observe' : ''} aria-label="Target" testId="target"`,
+    `${kind === 'select' ? 'select' : 'input'} ${attr} ${property}=${f.resourceValue ? '(answer.value == "" ? value : answer.value)' : 'value'}${f.editable ? ' readonly=false' : ''}${gate === 'disabled' ? ' disabled=true' : ''}${input ? ' input=edit' : ''}${change ? ' change=observe' : ''} aria-label="Target" testId="target"`,
     ...(kind === 'select' ? ['  option "Alpha" value="a"', '  option "Beta" value="b"', '  option "Gamma" value="c"', '  option "Disabled" value="d" disabled=true'] : []),
   ];
   const inside = [
@@ -187,7 +187,7 @@ export function editorCases(answer, coldSource) {
   return [
     {...base, id:'editor-change', reader:'change'},
     ...['rewrite', 'refuse'].map(changeResult => ({...base, id:`editor-change-${changeResult}`, reader:'change', changeResult})),
-    {...base, id:'editor-unread', editorCase:true},
+    {...base, id:'editor-unread', editorCase:true, editable:true},
     {...base, id:'editor-change-resource', reader:'change', resourceValue:true, answer},
     {...base, id:'editor-head', reader:'change', headMarker:true, readerOnly:true, answer},
     {...base, id:'editor-cold-route', baseApp:'apps/web-fixture', source:coldSource},

@@ -138,7 +138,8 @@ impl Cell {
 /// in: a line is the call, the prefixes of the axes' names (`*` for any) and the site,
 /// and the first line that matches is the cell's. The instrument reads calls, not
 /// lines: a site is where a reading of the code puts the loop that the call, the world
-/// and the frame stepped point at.
+/// and the frame stepped point at. It is a file with a statement of the loop, which is one
+/// line of that file, or with a line number.
 const SITES: &str = "\
 step with a large budget | * | layout/api/src/job.rs:1174
 commit_txn with a large budget | * | layout/api/src/incremental/rollback.rs:28
@@ -153,16 +154,16 @@ intern_calc | calc | layout/api/src/incremental.rs:357
 write | queued | layout/api/src/job.rs:1040
 write | column-c | layout/api/src/fragment.rs:997
 start | column-c | layout/api/src/fragment.rs:997
-write | depth refusal:u | layout/api/src/style.rs:1159
+write | depth refusal:u | layout/api/src/style.rs: n.epoch = turn;
 start | refusal | layout/api/src/style/admission.rs:192
 LayoutCheckpoints::poll | refusal | layout/api/src/style/admission.rs:192
-txn_remove_begin | depth refusal:u | layout/api/src/style/undo.rs:221
+txn_remove_begin | depth refusal:u | layout/api/src/style/undo.rs: n.deps.replace(old, new);
 txn_remove_step | depth refusal:u | layout/api/src/incremental.rs:929
-txn_reparent | depth refusal:u | layout/api/src/style.rs:1370
+txn_reparent | depth refusal:u | layout/api/src/style/undo.rs: while let Some(a) = ancestor {
 txn_remove_begin | * | layout/api/src/style/order.rs:90
 txn_reparent | * | layout/api/src/style/order.rs:90
 rollback_txn | grid-t | layout/api/src/style.rs:649
-rollback_txn | depth refusal:u | layout/api/src/style.rs:1189
+rollback_txn | depth refusal:u | layout/api/src/style.rs: n.deps.replace(walk.old, walk.new);
 rollback_txn | * | layout/api/src/style/order.rs:90
 commit_txn | grid-t | layout/api/src/incremental.rs:59
 txn_set_style | grid-t | layout/api/src/style.rs:649
@@ -173,11 +174,11 @@ txn_set_style | held sparse | layout/api/src/pages.rs:486
 txn_set_shared_style | held sparse | layout/api/src/pages.rs:486
 txn_set_leaf | held sparse | layout/api/src/pages.rs:486
 mark_dirty | held sparse | layout/api/src/pages.rs:486
-txn_set_style | * | layout/api/src/style/undo.rs:652
-txn_set_shared_style | * | layout/api/src/style/undo.rs:652
-txn_set_leaf | * | layout/api/src/style/undo.rs:652
-txn_insert | inserted | layout/api/src/style/undo.rs:314
-txn_insert_shared | inserted | layout/api/src/style/undo.rs:314
+txn_set_style | * | layout/api/src/style/undo.rs: text: n.text.clone(),
+txn_set_shared_style | * | layout/api/src/style/undo.rs: text: n.text.clone(),
+txn_set_leaf | * | layout/api/src/style/undo.rs: text: n.text.clone(),
+txn_insert | inserted | layout/api/src/style/undo.rs: self.slots.push((self.min_generation, None));
+txn_insert_shared | inserted | layout/api/src/style/undo.rs: self.slots.push((self.min_generation, None));
 drop of a revalidation | held | layout/api/src/incremental/revalidate.rs:39
 LayoutCheckpoints::poll | roots | layout/api/src/incremental/revalidate.rs:113
 LayoutCheckpoints::poll | sparse | layout/api/src/pages.rs:486
@@ -190,8 +191,8 @@ step | column-c | layout/api/src/fragment.rs:935
 LayoutReleases::step | column | layout/api/src/retirement.rs:88
 step | chars:collapsed | text/engine/src/whitespace.rs:196
 LayoutCheckpoints::poll | chars:collapsed | text/engine/src/whitespace.rs:196
-step | chars:only | layout/api/src/style.rs:921
-LayoutCheckpoints::poll | chars:only | layout/api/src/style.rs:921
+step | chars:only | layout/api/src/style.rs: let end = (self.offset + TEXT_PART_BYTES).min(text.len());
+LayoutCheckpoints::poll | chars:only | layout/api/src/style.rs: let end = (self.offset + TEXT_PART_BYTES).min(text.len());
 step after a failed reply | * | layout/block/src/shaper.rs:135
 drain_releases | chars shaping fonts | layout/api/src/job.rs:486
 step | chars:long chars:closing shaping | layout/api/src/job.rs:486
@@ -207,7 +208,7 @@ core driver: place_before | * | layout/api/src/style/order.rs:90
 core driver: set_text | held | engine/core-layout/src/lib.rs:646
 core driver: set_text | chars lines | engine/core-layout/src/lib.rs:1145
 core driver: set_kind | * | engine/core-layout/src/lib.rs:1180
-core driver: mount | chars lines | engine/core-layout/src/lib.rs:903
+core driver: mount | chars lines | engine/core-layout/src/lib.rs: TextEdit::poll(&mut self.text_edit, \"mount\", id, text, None, grid)?
 core driver: drop of a flush | held | engine/core-layout/src/flush.rs:188
 core driver: poll of a flush | chars lines shaping | engine/core/src/layout_seam.rs:234
 core driver: mount | depth | layout/api/src/incremental/children.rs:579
@@ -221,6 +222,25 @@ fn sites() -> impl Iterator<Item = (&'static str, &'static str, &'static str)> {
         let mut field = || fields.next().expect("a call, its worlds and a site");
         (field(), field(), field())
     })
+}
+
+/// The line of the one line of `source` that is `statement`.
+fn line_of(source: &str, statement: &str) -> Option<usize> {
+    let mut lines = source.lines().map(str::trim);
+    let line = lines.position(|line| line == statement)?;
+    (!lines.any(|line| line == statement)).then_some(line + 1)
+}
+
+/// A site as the table prints it: the file and the line.
+fn printed(site: &str) -> String {
+    let Some((path, statement)) = site.split_once(": ") else {
+        return site.to_string();
+    };
+    let repo = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let source = std::fs::read_to_string(repo.join(path)).expect(path);
+    let line = line_of(&source, statement);
+    let line = line.unwrap_or_else(|| panic!("{path} does not have this line once: {statement}"));
+    format!("{path}:{line}")
 }
 
 fn site(call: Call, axis: &str) -> &'static str {
@@ -285,7 +305,7 @@ fn sites_of(cells: &[Cell]) -> String {
     lines.sort_by_key(|&(kind, crossing, site, c)| (kind, crossing, site, c.call, c.axis));
     let mut out = String::new();
     for (kind, crossing, site, c) in &lines {
-        let call = c.call.name();
+        let (site, call) = (printed(site), c.call.name());
         let _ = writeln!(
             out,
             "site\t{kind}\t{site}\t{crossing}\t{call}\t{}\t{}",
@@ -360,7 +380,7 @@ pub fn write(cells: &mut [Cell]) -> String {
                         g.slope,
                         g.crossing,
                         g.how,
-                        site(c.grower(), c.axis)
+                        printed(site(c.grower(), c.axis))
                     ),
                 };
             }
@@ -586,16 +606,14 @@ fn every_site_names_a_call() {
     for (call, worlds, site) in sites() {
         let named = Call::ALL.iter().any(|c| c.name() == call);
         assert!(named && !worlds.is_empty(), "{call} | {worlds} | {site}");
-        assert!(site.contains(".rs:"), "{site}");
+        assert!(printed(site).contains(".rs:"), "{site}");
     }
     assert_eq!(
         site(Call::Start, "refusal:end-of-a-wide-level"),
         "layout/api/src/style/admission.rs:192"
     );
-    assert_eq!(
-        site(Call::Reparent, "depth"),
-        "layout/api/src/style.rs:1370"
-    );
+    let ancestors = "layout/api/src/style/undo.rs: while let Some(a) = ancestor {";
+    assert_eq!(site(Call::Reparent, "depth"), ancestors);
     assert_eq!(
         site(Call::Reparent, "children:first"),
         "layout/api/src/style/order.rs:90"
@@ -603,7 +621,8 @@ fn every_site_names_a_call() {
     assert_eq!(site(Call::Cancel, "depth"), "-");
     // A world is named by its whole prefix: the paragraph of one script is not the one
     // of only white space.
-    let blank = "layout/api/src/style.rs:921";
+    let blank =
+        "layout/api/src/style.rs: let end = (self.offset + TEXT_PART_BYTES).min(text.len());";
     assert_eq!(site(Call::Step, "chars:only-whitespace"), blank);
     assert_eq!(site(Call::RevalidatePoll, "chars:only-whitespace"), blank);
     // A paragraph of one script holds no bracket, and no cell of it is the itemizer's
@@ -654,7 +673,7 @@ fn every_site_names_a_call() {
             "TextEdit::poll(&mut self.text_edit, \"mount\", id, text, None, grid)?",
         ),
     ] {
-        let citation = site(call, axis);
+        let citation = printed(site(call, axis));
         let (path, line) = citation.rsplit_once(':').expect("source and line");
         let source = std::fs::read_to_string(repo.join(path)).unwrap();
         let line = line.parse::<usize>().unwrap();
@@ -664,6 +683,27 @@ fn every_site_names_a_call() {
             "{citation}"
         );
     }
+}
+
+/// An edit above a statement moves the line printed for it, and a statement the file
+/// has twice or no longer has names no line.
+#[test]
+fn a_statement_is_found_where_an_edit_moves_it() {
+    assert_eq!(line_of("a;\n    b;\n", "b;"), Some(2));
+    assert_eq!(line_of("a;\na;\n    b;\n", "b;"), Some(3));
+    assert_eq!(line_of("b;\na;\n    b;\n", "b;"), None);
+    assert_eq!(line_of("a;\nb;", "c;"), None);
+}
+
+/// A growing cell's row and its site's line print the file and the line.
+#[test]
+fn a_site_named_by_statement_prints_its_line() {
+    let mut cells = vec![fixture().swap_remove(3)];
+    cells[0].call = Call::Reparent;
+    let text = write(&mut cells);
+    let expected = printed(site(Call::Reparent, "depth"));
+    let named = |line: &&str| line.split('\t').any(|field| field == expected);
+    assert_eq!(text.lines().filter(named).count(), 2, "{text}");
 }
 
 #[cfg(test)]

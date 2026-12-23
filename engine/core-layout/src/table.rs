@@ -1,6 +1,6 @@
 //! HTML table layout as one CSS Grid (LLP 1153 D7.3), mirroring `kernel/src/style/table.rs`
 //! and `kernel/src/layout/table.rs` inside `CoreLayoutDriver`.
-use crate::{slot_key, CoreLayoutDriver};
+use crate::{convert::POSITION, slot_key, CoreLayoutDriver};
 use alloc::{
     boxed::Box,
     collections::{BTreeMap, BTreeSet},
@@ -9,18 +9,18 @@ use alloc::{
 };
 use exact_core::{
     layout_seam::LayoutKind,
-    style_ir::{ComputedStyle, Display as CoreDisplay, StylePropId, StyleValue},
+    style_ir::{ComputedStyle, Display as CoreDisplay, StylePropId},
     CoreFault, SlotId,
 };
 use exact_layout::*;
+use exact_layout_grid::{
+    set_part_sizes, set_table_tracks, TableArea, TableGroup, MAX_TABLE_COLUMNS,
+};
 
 /// HTML UA default `border-spacing: 2px`.
 const SPACING: f32 = 2.0;
 /// HTML UA default padding on `th` and `td`: `1px` on each unsaid side.
 const CELL_PADDING: f32 = 1.0;
-/// Maximum explicit column tracks generated for a formed HTML table grid,
-/// matching `exact_layout_grid::MAX_GRID_TRACKS`.
-const MAX_TABLE_COLUMNS: u32 = exact_layout_grid::MAX_GRID_TRACKS as u32;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Part {
@@ -51,20 +51,11 @@ enum Context {
     Items,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-struct Area {
-    row: u32,
-    rows: u32,
-    column: u32,
-    columns: u32,
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Placed {
     table: SlotId,
-    area: Area,
+    area: TableArea,
     spans: (u32, u32),
-    flat: bool,
     grid: usize,
 }
 
@@ -81,12 +72,14 @@ struct Formed {
     context: Option<Context>,
     parts: Vec<SlotId>,
     anon: Vec<Anonymous>,
-    padding: Option<[LengthValue; 4]>,
+    /// The table's padding and borders, which its caption covers.
+    edges: Option<([LengthValue; 4], LayoutSides)>,
+    nested: bool,
 }
 
 struct Item {
     slot: SlotId,
-    area: Area,
+    area: TableArea,
     spans: (u32, u32),
     grid: usize,
 }
@@ -150,12 +143,8 @@ impl CoreLayoutDriver {
             .get_or_insert_with(|| Box::new(Tables::default()))
     }
 
-    fn spacing(&self) -> (f32, f32) {
-        if self.terminal_tables {
-            (0.0, 0.0)
-        } else {
-            (SPACING, SPACING)
-        }
+    fn spacing(&self) -> [f32; 2] {
+        [if self.terminal_tables { 0. } else { SPACING }; 2]
     }
 
     fn part_of(&self, slot: SlotId) -> Option<Part> {
@@ -227,6 +216,39 @@ impl CoreLayoutDriver {
             cur = self.nodes.find(&slot_key(s)).and_then(|m| m.parent);
         }
         None
+    }
+
+    /// Whether `table` is in a flex container, a grid or a cell, with no box out of flow
+    /// between them.
+    fn is_nested(&self, table: SlotId) -> bool {
+        let parent = |slot| {
+            let meta = self.nodes.find(&slot_key(slot))?;
+            self.nodes.find(&slot_key(meta.parent?))
+        };
+        core::iter::successors(parent(table), |meta| {
+            let out_of_flow = POSITION[usize::from(meta.style.position)] == Position::Absolute;
+            self.nodes
+                .find(&slot_key(meta.parent.filter(|_| !out_of_flow)?))
+        })
+        .any(|meta| {
+            meta.kind == LayoutKind::TableCell
+                || matches!(meta.style.display, CoreDisplay::Flex | CoreDisplay::Grid)
+        })
+    }
+
+    /// A box's display or position has changed, and with it what is nested in it.
+    pub(crate) fn mark_nested_tables(&mut self) {
+        let Some(tables) = self.tables.as_deref() else {
+            return;
+        };
+        let formed = tables.formed.iter();
+        let changed: Vec<_> = formed
+            .filter(|(&table, formed)| formed.nested != self.is_nested(table))
+            .map(|(&table, _)| table)
+            .collect();
+        if !changed.is_empty() {
+            self.tables_mut().stale.extend(changed);
+        }
     }
 
     fn mark_table_stale_for(&mut self, slot: SlotId) {
@@ -450,7 +472,13 @@ impl CoreLayoutDriver {
     }
 
     fn slot_keys(&self, slots: &[SlotId]) -> Vec<NodeKey> {
-        slots.iter().filter_map(|&s| self.key_of(s)).collect()
+        slots.iter().filter_map(|&s| self.flow_key(s)).collect()
+    }
+
+    /// The box of `slot`, unless it lies in the top layer and not in its parent.
+    fn flow_key(&self, slot: SlotId) -> Option<NodeKey> {
+        let meta = self.nodes.find(&slot_key(slot))?;
+        meta.key.filter(|_| meta.viewport().is_none())
     }
 
     fn remove_anon_grid(&mut self, anon: NodeKey) {
@@ -577,12 +605,7 @@ impl CoreLayoutDriver {
         let mut out: Vec<Item> = Vec::new();
         let whole_item = |slot, row, rows| Item {
             slot,
-            area: Area {
-                row,
-                rows,
-                column: 0,
-                columns: 0,
-            },
+            area: TableArea::whole_rows(row, rows),
             spans: (1, 1),
             grid: 0,
         };
@@ -640,83 +663,27 @@ impl CoreLayoutDriver {
             if let Some(g) = group {
                 out.push(whole_item(g, y, rows.len() as u32));
             }
-            // Active downward-growing cells from earlier rows: `(start_col, end_col, end_row)`,
-            // sorted by `start_col`.
-            let mut downward: Vec<(u32, u32, usize)> = Vec::new();
-            let mut min_end_row = usize::MAX;
-            let mut next: Vec<(u32, u32, usize)> = Vec::new();
-            for (r, &row) in rows.iter().enumerate() {
+            let mut slots = TableGroup::new(y, rows.len() as u32);
+            for &row in &rows {
                 if row != table {
                     out.push(whole_item(row, y, 1));
                 }
-                if r >= min_end_row {
-                    downward.retain(|span| span.2 > r);
-                    min_end_row = downward
-                        .iter()
-                        .map(|span| span.2)
-                        .min()
-                        .unwrap_or(usize::MAX);
-                }
-                let mut x = 0u32;
-                let mut cursor = 0usize;
+                slots.start_row();
                 let cells = if row == table {
                     children
                 } else {
                     self.dom_children_of(row)
                 };
                 for &cell in cells.iter().filter(|&&c| of(c, Part::Cell)) {
-                    while cursor < downward.len() && downward[cursor].0 <= x {
-                        x = x.max(downward[cursor].1);
-                        cursor += 1;
-                    }
-                    let (colspan, rowspan) = self.cell_spans(cell);
-                    let left = (rows.len() - r) as u32;
-                    let covers = if rowspan == 0 {
-                        left
-                    } else {
-                        rowspan.min(left)
-                    };
-                    let end = x.saturating_add(colspan);
-                    if covers > 1 {
-                        next.push((x, end, r + covers as usize));
-                    }
+                    let spans = self.cell_spans(cell);
+                    let area = slots.cell(spans.0, spans.1);
+                    columns = columns.max(area.column.saturating_add(area.columns));
                     out.push(Item {
                         slot: cell,
-                        area: Area {
-                            row: y,
-                            rows: covers,
-                            column: x,
-                            columns: colspan,
-                        },
-                        spans: (colspan, rowspan),
+                        area,
+                        spans,
                         grid: 0,
                     });
-                    x = end;
-                    columns = columns.max(x).min(MAX_TABLE_COLUMNS);
-                }
-                if !next.is_empty() {
-                    for &span in &next {
-                        min_end_row = min_end_row.min(span.2);
-                    }
-                    downward.append(&mut next);
-                    downward.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| b.1.cmp(&a.1)));
-                    let mut write = 0usize;
-                    for read in 0..downward.len() {
-                        let cur = downward[read];
-                        if write > 0 {
-                            let prev = &mut downward[write - 1];
-                            if prev.1 >= cur.1 && prev.2 >= cur.2 {
-                                continue;
-                            }
-                            if prev.2 == cur.2 && prev.1 >= cur.0 {
-                                prev.1 = prev.1.max(cur.1);
-                                continue;
-                            }
-                        }
-                        downward[write] = cur;
-                        write += 1;
-                    }
-                    downward.truncate(write);
                 }
                 y += 1;
             }
@@ -724,11 +691,12 @@ impl CoreLayoutDriver {
         let parts = out.iter().map(|i| i.slot).collect();
         (
             Formed {
-                columns,
+                columns: columns.min(MAX_TABLE_COLUMNS),
                 context: ctx,
                 parts,
                 anon: Vec::new(),
-                padding: None,
+                edges: None,
+                nested: false,
             },
             out,
         )
@@ -775,8 +743,9 @@ impl CoreLayoutDriver {
         let table_kind = table_meta.kind;
         let table_style = table_meta.style.clone();
         let table_base = self.box_style(table_kind, &table_style)?;
-        let (across, down) = self.spacing();
-        formed.padding = laid.then_some(table_base.padding);
+        let spacing = self.spacing();
+        formed.edges = laid.then_some((table_base.padding, table_base.border));
+        formed.nested = self.is_nested(table);
 
         let prior_anon: Vec<NodeKey> = self
             .tables
@@ -785,7 +754,11 @@ impl CoreLayoutDriver {
             .map(|f| f.anon.iter().filter_map(|g| g.node).collect())
             .unwrap_or_default();
         for (i, grid) in formed.anon.iter_mut().enumerate() {
-            let anon_style = anonymous_style(grid.columns, table_base.writing, (across, down));
+            let mut anon_style = BoxStyle {
+                writing: table_base.writing,
+                ..Default::default()
+            };
+            set_table_tracks(grid.columns, spacing, &mut anon_style);
             let node = if let Some(&existing) = prior_anon.get(i) {
                 self.job.txn_set_shared_style(existing, Rc::new(anon_style));
                 existing
@@ -808,58 +781,39 @@ impl CoreLayoutDriver {
             }
         }
         for item in placed {
-            let flat = matches!(self.part_of(item.slot), Some(Part::Group | Part::Row));
             let placement = Placed {
                 table,
                 area: item.area,
                 spans: item.spans,
-                flat,
                 grid: item.grid,
             };
             self.tables_mut().placed.insert(item.slot, placement);
         }
         self.restore_table_parts(before.parts.into_iter())?;
 
-        if !formed.anon.is_empty() {
-            for grid in &formed.anon {
-                let items = self.slot_keys(&grid.parts);
-                self.set_solver_children(grid.node.unwrap(), &items);
+        for grid in &formed.anon {
+            let items = self.slot_keys(&grid.parts);
+            self.set_solver_children(grid.node.unwrap(), &items);
+        }
+        // In document order, but for the parts of a table that is laid out as one grid.
+        for &owner in core::iter::once(&table).chain(&formed.parts) {
+            let own = owner == table;
+            let mut keys = Vec::new();
+            if own && laid {
+                keys = self.slot_keys(&formed.parts);
             }
-            let mut ids = Vec::new();
-            let mut last_grid = None;
-            let dom_kids = self.dom_children_of(table).to_vec();
-            for child in dom_kids {
-                if !self.is_shown(child) {
-                    continue;
-                }
-                if let Some(p) = self
-                    .tables
-                    .as_deref()
-                    .and_then(|t| t.placed.get(&child))
-                    .filter(|p| p.table == table)
-                {
-                    let grid_node = formed.anon[p.grid].node;
-                    if last_grid != grid_node {
-                        ids.push(grid_node.unwrap());
-                        last_grid = grid_node;
-                    }
-                } else if let Some(child_key) = self.key_of(child) {
-                    ids.push(child_key);
-                    last_grid = None;
+            let mut grids = formed.anon.iter().filter(|_| own).enumerate().peekable();
+            for &child in self.dom_children_of(owner) {
+                if let Some(p) = self.tables.as_deref().and_then(|t| t.placed.get(&child)) {
+                    let first = grids.next_if(|grid| p.table == table && p.grid == grid.0);
+                    keys.extend(first.and_then(|(_, grid)| grid.node));
+                } else {
+                    keys.extend(self.flow_key(child));
                 }
             }
-            self.set_solver_children(table_key, &ids);
-        } else if laid {
-            let items = self.slot_keys(&formed.parts);
-            self.set_solver_children(table_key, &items);
-        } else if !self
-            .tables
-            .as_deref()
-            .and_then(|t| t.placed.get(&table))
-            .is_some_and(|p| p.flat)
-        {
-            let kids = self.slot_keys(self.dom_children_of(table));
-            self.set_solver_children(table_key, &kids);
+            if let Some(key) = self.key_of(owner) {
+                self.set_solver_children(key, &keys);
+            }
         }
 
         for anon in prior_anon {
@@ -886,13 +840,17 @@ impl CoreLayoutDriver {
             self.tables_mut().stale.extend(child_contexts);
         }
 
-        let padded = before.padding != formed.padding;
+        let edged = before.edges != formed.edges;
         let columns = formed.columns;
 
         // Write the table owner's own style.
         let mut table_out = table_base;
         if laid {
-            self.apply_table_owner_style(&table_style, columns, &mut table_out);
+            set_table_tracks(columns, spacing, &mut table_out);
+            table_out.part = formed.nested.then_some(BoxPart::NestedTable);
+            if !table_style.written(StylePropId::BOX_SIZING) {
+                table_out.box_sizing = BoxSizing::BorderBox;
+            }
         }
         table_out.overflow = Overflow::computed_pair(table_out.overflow);
         if self.job.tree().style(table_key) != &table_out {
@@ -910,7 +868,7 @@ impl CoreLayoutDriver {
             let is_caption = self.part_of(slot) == Some(Part::Caption);
             let dirtied = self.tables_mut().dirty_parts.remove(&slot);
             let needs_restyle =
-                moved || dirtied || (padded && is_caption) || before.columns != columns;
+                moved || dirtied || (edged && is_caption) || before.columns != columns;
             if !needs_restyle {
                 continue;
             }
@@ -925,7 +883,7 @@ impl CoreLayoutDriver {
             } else {
                 formed.anon.get(p.grid).map_or(0, |g| g.columns)
             };
-            self.apply_part_style(slot, kind, &style, table, laid, p.area, grid_cols, &mut out);
+            self.apply_part_style(kind, &style, formed.edges, p.area, grid_cols, &mut out);
             out.overflow = Overflow::computed_pair(out.overflow);
             if self.job.tree().style(key) != &out {
                 self.job.txn_set_shared_style(key, Rc::new(out));
@@ -938,96 +896,61 @@ impl CoreLayoutDriver {
         Ok(())
     }
 
-    fn apply_table_owner_style(&mut self, style: &ComputedStyle, columns: u32, out: &mut BoxStyle) {
-        let (across, down) = self.spacing();
-        out.display = Display::Table;
-        if !style.written(StylePropId::BOX_SIZING) {
-            out.box_sizing = BoxSizing::BorderBox;
-        }
-        out.gap = [LengthValue::Px(across), LengthValue::Px(down)];
-        let count = columns.min(MAX_TABLE_COLUMNS) as usize;
-        out.grid.columns = alloc::vec![GridTrackSize::Auto; count];
-    }
-
-    #[allow(clippy::too_many_arguments)]
     fn apply_part_style(
         &mut self,
-        _slot: SlotId,
         kind: LayoutKind,
         style: &ComputedStyle,
-        table: SlotId,
-        table_laid: bool,
-        area: Area,
+        edges: Option<([LengthValue; 4], LayoutSides)>,
+        area: TableArea,
         grid_cols: u32,
         out: &mut BoxStyle,
     ) {
         let Some(part) = Part::of(kind) else { return };
         match part {
             Part::Caption => {
-                let (across, down) = self.spacing();
-                let t_style = self.nodes.find(&slot_key(table)).map(|m| m.style.clone());
-                let inset = |v: Option<StyleValue>, spacing: f32| match v {
-                    Some(StyleValue::Length(raw)) if table_laid => {
-                        (raw as f32 / 64.).max(0.) + spacing
-                    }
-                    Some(StyleValue::Points(bits)) if table_laid => {
-                        f32::from_bits(bits).max(0.) + spacing
-                    }
-                    _ => spacing,
+                out.part = Some(BoxPart::TableCaption);
+                let [across, down] = self.spacing();
+                let (padding, border) = edges.unwrap_or_default();
+                let inset = |side: usize, border: LayoutUnit, spacing: f32| {
+                    let padding = match padding[side] {
+                        LengthValue::Px(px) => px.max(0.),
+                        _ => 0.,
+                    };
+                    f64::from(padding) + border.to_f64() + f64::from(spacing)
                 };
-                let left = inset(t_style.as_ref().map(|s| s.padding[3]), across);
-                let right = inset(t_style.as_ref().map(|s| s.padding[1]), across);
-                let top = inset(t_style.as_ref().map(|s| s.padding[0]), down);
-                let said = |prop: StylePropId, v: LengthValue| -> Option<(f64, f64)> {
-                    if !style.written(prop) {
-                        return Some((0., 0.));
-                    }
-                    match v {
-                        LengthValue::Px(px) => Some((0., f64::from(px))),
-                        LengthValue::AuthoredPercent(p) => Some((p.fraction() * 100., 0.)),
-                        LengthValue::Percent(p) => Some((f64::from(p) * 100., 0.)),
-                        LengthValue::Calc(id) => {
-                            let e = *self.job.tree().calc_table().get(id);
-                            Some((e.percent.fraction() * 100. + e.fraction * 100., e.px))
-                        }
-                        _ => None,
+                let left = inset(3, border.left, across);
+                let right = inset(1, border.right, across);
+                let top = inset(0, border.top, down);
+                // An unsaid margin is zero; `auto` has no value.
+                let said = |prop: StylePropId, v: LengthValue| {
+                    let sum = v.sum(self.job.tree().calc_table());
+                    if style.written(prop) {
+                        sum.map(|e| (e.percent.fraction() + e.fraction, e.px))
+                    } else {
+                        Some((0., 0.))
                     }
                 };
                 let sides = [
                     (StylePropId::MARGIN_LEFT, 3, left),
                     (StylePropId::MARGIN_RIGHT, 1, right),
                     (StylePropId::MARGIN_TOP, 0, top),
-                    (StylePropId::MARGIN_BOTTOM, 2, 0.),
+                    // The table's border and padding are below the caption.
+                    (StylePropId::MARGIN_BOTTOM, 2, f64::from(down) - top),
                 ];
                 let margins = sides.map(|(prop, side, _)| said(prop, out.margin[side]));
                 for ((_, side, at), m) in sides.into_iter().zip(margins) {
                     if let Some((p, v)) = m {
-                        let px = v + p / 100. * f64::from(left + right) - f64::from(at);
+                        let px = v + p * (left + right) - at;
                         out.margin[side] = if p == 0. {
                             LengthValue::Px(px as f32)
                         } else {
                             LengthValue::Calc(self.job.intern_calc(CalcExpression {
                                 px,
-                                fraction: p / 100.,
+                                fraction: p,
                                 percent: AuthoredPercentage::default(),
                             }))
                         };
                     }
-                }
-                let sized = style.written(StylePropId::WIDTH)
-                    || style.written(StylePropId::MIN_WIDTH)
-                    || style.written(StylePropId::MAX_WIDTH);
-                if !sized {
-                    let (sp, sv) = margins[0].unwrap_or_default();
-                    let (ep, ev) = margins[1].unwrap_or_default();
-                    let share = 100. - sp - ep;
-                    let wider = f64::from(left + right) * share / 100. - sv - ev;
-                    out.size[0] = LengthValue::Px(0.);
-                    out.min_size[0] = LengthValue::Calc(self.job.intern_calc(CalcExpression {
-                        px: wider,
-                        fraction: share / 100.,
-                        percent: AuthoredPercentage::default(),
-                    }));
                 }
             }
             Part::Group | Part::Row => {
@@ -1035,61 +958,26 @@ impl CoreLayoutDriver {
                 out.margin = [LengthValue::Px(0.); 4];
                 out.border = LayoutSides::default();
                 out.overflow = [Overflow::Visible, Overflow::Visible];
-                self.apply_least(out);
+                set_part_sizes(
+                    match kind {
+                        LayoutKind::TableRow => BoxPart::TableRow,
+                        LayoutKind::TableHead => BoxPart::TableHead,
+                        LayoutKind::TableFoot => BoxPart::TableFoot,
+                        _ => BoxPart::TableBody,
+                    },
+                    out,
+                );
             }
             Part::Cell => {
                 out.margin = [LengthValue::Px(0.); 4];
-                self.apply_least(out);
+                set_part_sizes(BoxPart::TableCell, out);
                 if out.display == Display::Block {
                     out.align_content = AlignContent::Center;
                 }
             }
             Part::Table => return,
         }
-        place(area, grid_cols, out);
-    }
-
-    fn apply_least(&mut self, out: &mut BoxStyle) {
-        for axis in 0..2 {
-            let floor = match (out.size[axis], out.min_size[axis]) {
-                (LengthValue::Auto, _) => continue,
-                (LengthValue::Px(a), LengthValue::Px(b)) => LengthValue::Px(a.max(b)),
-                (s, _) => s,
-            };
-            out.min_size[axis] = floor;
-            out.size[axis] = LengthValue::Auto;
-        }
-        out.align_self = AlignSelf::Auto;
-        out.grid_item.align_self = GridAlignment::default();
-        out.grid_item.justify_self = GridAlignment::default();
-    }
-
-    pub(super) fn add_px(&mut self, value: LengthValue, added: f32) -> LengthValue {
-        if added == 0. {
-            return value;
-        }
-        match value {
-            LengthValue::Auto => LengthValue::Px(added),
-            LengthValue::Px(v) => LengthValue::Px(v.max(0.) + added),
-            LengthValue::AuthoredPercent(p) => {
-                LengthValue::Calc(self.job.intern_calc(CalcExpression {
-                    px: f64::from(added),
-                    fraction: 0.,
-                    percent: p,
-                }))
-            }
-            LengthValue::Percent(p) => LengthValue::Calc(self.job.intern_calc(CalcExpression {
-                px: f64::from(added),
-                fraction: f64::from(p),
-                percent: AuthoredPercentage::default(),
-            })),
-            LengthValue::Calc(id) => {
-                let mut e = *self.job.tree().calc_table().get(id);
-                e.px += f64::from(added);
-                LengthValue::Calc(self.job.intern_calc(e))
-            }
-            other => other,
-        }
+        area.place(grid_cols, out);
     }
 }
 
@@ -1102,39 +990,4 @@ fn tracks_dom_children(kind: LayoutKind) -> bool {
             | LayoutKind::TableFoot
             | LayoutKind::TableRow
     )
-}
-
-fn place(area: Area, grid_cols: u32, out: &mut BoxStyle) {
-    let at = |n: u32| GridLine::Line(i32::try_from(n.saturating_add(1)).unwrap_or(i16::MAX as i32));
-    let cover = |n: u32| GridLine::Span(n.max(1));
-    let row = [at(area.row), cover(area.rows)];
-    let col = if area.columns == 0 {
-        if grid_cols == 0 {
-            [GridLine::Line(1), GridLine::Span(1)]
-        } else {
-            [GridLine::Line(1), GridLine::Line(-1)]
-        }
-    } else {
-        let cap = MAX_TABLE_COLUMNS;
-        let start = area.column.min(cap.saturating_sub(1));
-        let span = area.columns.max(1).min(cap - start);
-        [at(start), cover(span)]
-    };
-    out.grid_item.placement = [col, row];
-    if area.rows == 0 {
-        out.display = Display::None;
-    }
-}
-
-fn anonymous_style(columns: u32, writing: Writing, (across, down): (f32, f32)) -> BoxStyle {
-    BoxStyle {
-        display: Display::Table,
-        writing,
-        gap: [LengthValue::Px(across), LengthValue::Px(down)],
-        grid: GridStyle {
-            columns: alloc::vec![GridTrackSize::Auto; columns.min(MAX_TABLE_COLUMNS) as usize],
-            rows: Vec::new(),
-        },
-        ..Default::default()
-    }
 }

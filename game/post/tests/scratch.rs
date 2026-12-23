@@ -76,14 +76,10 @@ fn aggregate(inner: &TypeInner) -> bool {
 
 fn pointed_aggregate(module: &Module, inner: &TypeInner) -> bool {
     match inner {
-        TypeInner::Pointer { base, space }
-            if matches!(
-                space,
-                AddressSpace::Function | AddressSpace::Private | AddressSpace::WorkGroup
-            ) =>
-        {
-            aggregate(&module.types[*base].inner)
-        }
+        TypeInner::Pointer {
+            base,
+            space: AddressSpace::Function | AddressSpace::Private | AddressSpace::WorkGroup,
+        } => aggregate(&module.types[*base].inner),
         other => aggregate(other),
     }
 }
@@ -220,8 +216,33 @@ fn ambient_occlusion_stays_within_four_call_levels() {
     let shader = text(post!(lit; builtins, AmbientOcclusion));
     let levels = deepest(&shader);
     assert!(levels <= 4, "ambient occlusion needs {levels} call levels");
-    let (centre, general) = crate::multipass_depth::GENERAL_CAMERA;
+    let (centre, general) = crate::multipass_depth::GENERAL_CAMERA[0];
     assert!(deepest(&shader.replace(centre, general)) > 4);
+}
+
+/// A game's effect may call `post_world_ray` from `effect` within the same four
+/// levels, and the shader holds one copy of it however many effects use it.
+#[test]
+fn a_games_ray_stays_within_four_call_levels_and_is_written_once() {
+    use crate::world_ray::Probe;
+    let ray = "fn post_world_ray(";
+    assert!(!text(post!(lit; builtins, Bloom)).contains("post_world_"));
+    let depth = text(post!(lit; builtins, AmbientOcclusion, ContactShadows));
+    assert!(!depth.contains(ray));
+    assert_eq!(depth.matches("fn post_world_camera(").count(), 1);
+    let shader = text(post!(lit; builtins, Probe, AerialPerspective, AmbientOcclusion));
+    assert_eq!(shader.matches(ray).count(), 1);
+    assert_eq!(shader.matches("fn post_world_meet(").count(), 1);
+    let probe = text(post!(Probe));
+    assert!(!probe.contains("fn post_world_camera("));
+    let module = naga::front::wgsl::parse_str(&probe).unwrap();
+    let levels = module
+        .entry_points
+        .iter()
+        .filter(|entry| entry.stage == ShaderStage::Fragment)
+        .map(|entry| call_depth(&module, &entry.function))
+        .max();
+    assert_eq!(levels, Some(4));
 }
 
 #[test]
@@ -242,10 +263,11 @@ fn contact_shadow_fragments_stay_within_four_calls() {
 
     // A helper can write its result through a pointer without returning a value.
     let mut seeded = source.replace(
-        "let cam = cs_cam(m);",
-        "var cam: CsCam; extra_camera(m, &cam);",
+        "let cam = post_world_camera(m);",
+        "var cam: PostCamera; extra_camera(m, &cam);",
     );
-    seeded
-        .push_str("\nfn extra_camera(m: mat4x4f, cam: ptr<function, CsCam>) { *cam = cs_cam(m); }");
+    seeded.push_str(
+        "\nfn extra_camera(m: mat4x4f, cam: ptr<function, PostCamera>) { *cam = post_world_camera(m); }",
+    );
     assert!(levels(&seeded)[0] > 4);
 }

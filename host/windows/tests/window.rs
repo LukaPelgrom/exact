@@ -2,6 +2,16 @@ use exact_windows::{Display, Frame, Held, Input::*};
 
 #[path = "window/close.rs"]
 mod close;
+#[cfg(feature = "sheet")]
+#[path = "window/fields.rs"]
+mod fields;
+#[cfg(feature = "global-shortcuts")]
+#[path = "window/hotkey.rs"]
+mod hotkey;
+#[path = "window/slider.rs"]
+mod slider;
+#[path = "window/spare.rs"]
+mod spare;
 
 fn boot() -> Display {
     let plan = contract::compile(include_str!("tally.contract")).unwrap();
@@ -13,39 +23,8 @@ fn boot() -> Display {
     .unwrap()
 }
 
-#[test]
-fn pointer_and_keyboard_reach_the_visible_controls() {
-    let mut display = boot();
-    let mut frames = Vec::new();
-    let mut show = |frame: Frame, _| {
-        frames.push(frame.clone());
-        Ok(frame)
-    };
-    display.dispatch(Expose, &mut show).unwrap();
-    let button = display.host.presented().unwrap().controls[0].rect;
-    let (x, y) = (button.x + 8, button.y + 8);
-    let targets = display.targets();
-    let pressed = targets.capture(Down(x, y));
-    let released = targets.capture(Up(x, y));
-    display.deliver(pressed, &mut show).unwrap();
-    display.deliver(released, &mut show).unwrap();
-    assert_eq!(display.host.text("total").as_deref(), Some("Total: 1"));
-    let added = display.host.presented().unwrap().frame.clone();
-    display
-        .dispatch(Stroke("Enter", Held::default(), true), &mut show)
-        .unwrap();
-    assert_eq!(display.host.text("total").as_deref(), Some("Total: 1"));
-    display
-        .dispatch(Stroke("Tab", Held::default(), false), &mut show)
-        .unwrap();
-    display
-        .dispatch(Stroke("Enter", Held::default(), false), &mut show)
-        .unwrap();
-    assert_eq!(display.host.text("total").as_deref(), Some("Total: 0"));
-    display.dispatch(Resize((640, 300), 96), &mut show).unwrap();
-    assert_eq!(frames.last().unwrap().width, 640);
-    assert_ne!(frames[0], added);
-}
+#[path = "window/pointer.rs"]
+mod pointer;
 
 const TITLE: &str = "head title=`来場者 ${count}`";
 
@@ -299,7 +278,7 @@ component App:
 "#,
     )
     .unwrap();
-    refused(plan, "text services");
+    refused(plan, "no text field");
 }
 
 fn refused(plan: exact_plan::Plan, reason: &str) {
@@ -417,7 +396,7 @@ component App:
             "component App:\n  view:\n    image \"cover.png\" aria-label=\"Cover\"\n",
         )
         .unwrap(),
-        "Image",
+        "picture",
     );
 }
 
@@ -744,47 +723,6 @@ fn seeded_dark_quads_remain_dark_on_resize_and_expose() {
         .unwrap();
     }
     assert_eq!(paints, 3);
-}
-
-#[test]
-fn seeded_dirty_spare_and_failed_resize_preserve_the_displayed_frame() {
-    use exact_windows::dispatch_reusing;
-    let mut host = boot().host;
-    let mut spare = vec![0x1234_5678; 320 * 240];
-    let initial = spare.as_ptr();
-    dispatch_reusing(&mut host, Expose, &mut spare, Ok).unwrap();
-    let first = host.presented().unwrap();
-    assert_eq!(first.frame.pixels.as_ptr(), initial);
-    assert_eq!(first.frame, host.stage().frame);
-    assert!(spare.is_empty());
-
-    dispatch_reusing(&mut host, Size(384, 258), &mut spare, Ok).unwrap();
-    assert_eq!(spare.as_ptr(), initial);
-    spare.fill(0x1234_5678);
-    dispatch_reusing(&mut host, Size(279, 233), &mut spare, Ok).unwrap();
-    let shown = host.presented().unwrap().clone();
-    assert_eq!(host.presented().unwrap().frame.pixels.as_ptr(), initial);
-    assert_eq!(shown.frame, host.stage().frame);
-    assert_eq!(shown.controls, host.stage().controls);
-    let failed = dispatch_reusing(&mut host, Size(501, 320), &mut spare, |_| {
-        Err("lost surface".into())
-    });
-    assert_eq!(failed.unwrap_err(), "lost surface");
-    assert!(host.stale());
-    assert_eq!(host.presented().unwrap().frame, shown.frame);
-    assert_eq!(host.presented().unwrap().controls, shown.controls);
-    dispatch_reusing(&mut host, Tick, &mut spare, Ok).unwrap();
-    assert_eq!(host.presented().unwrap().frame, host.stage().frame);
-}
-
-#[test]
-fn seeded_large_spare_is_released_when_the_window_shrinks() {
-    use exact_windows::dispatch_reusing;
-    let mut host = boot().host;
-    let mut spare = Vec::new();
-    dispatch_reusing(&mut host, Size(2048, 1025), &mut spare, Ok).unwrap();
-    dispatch_reusing(&mut host, Size(320, 240), &mut spare, Ok).unwrap();
-    assert_eq!(spare.capacity(), 0);
 }
 
 #[cfg(feature = "script")]
@@ -1122,6 +1060,31 @@ mod entry {
         Display::with_calls(plan, App, (360, 200), 96, || {}).unwrap();
     }
     #[test]
+    fn seeded_filter_clears_transient_keys_with_an_empty_list_only() {
+        let source = SOURCE
+            .replace(
+                "  action update",
+                "  state keys: string[] = [\"a\"]\n  action update",
+            )
+            .replace("query = value", "query = value\n    keys = []")
+            .replace("text query", "text `Selected ${keys.length}`");
+        let open = |s: &str| {
+            Display::with_calls(contract::compile(s).unwrap(), App, (360, 200), 96, || {})
+        };
+        let mut app = open(&source).unwrap();
+        app.dispatch(Expose, |f, _| Ok(f)).unwrap();
+        assert_eq!(app.host.text("result").as_deref(), Some("Selected 1"));
+        let (face, shown) = app.input_face().unwrap();
+        let mut draft = exact_windows_editor::Document::new(face.field, shown, "").unwrap();
+        let edit = draft.replace(0..0, "海").unwrap().unwrap();
+        app.deliver(app.targets().edit(edit), |f, _| Ok(f)).unwrap();
+        assert_eq!(app.host.text("result").as_deref(), Some("Selected 0"));
+        for rhs in ["[value]", "[\"d\"]", "keys.slice(0, 0)"] {
+            assert!(open(&source.replace("keys = []", &format!("keys = {rhs}"))).is_err());
+        }
+        assert!(open(&source.replace("[\"a\"]", "[\"a\"] persist")).is_err());
+    }
+    #[test]
     fn seeded_field_colours_follow_the_local_scheme_without_remounting() {
         let open = |source: &str| {
             let plan = contract::compile(source).unwrap();
@@ -1178,7 +1141,7 @@ mod entry {
     }
 
     #[test]
-    fn seeded_persistent_input_rejects_other_writers_and_unstable_mounts() {
+    fn seeded_input_rejects_other_writers_and_invalid_limits() {
         let input = SOURCE.lines().find(|s| s.contains("input value")).unwrap();
         for invalid in [
             SOURCE.replace("input value", "textarea value").replace(
@@ -1197,10 +1160,9 @@ mod entry {
                 )
                 .replace("query = value", "query = value\n    row = 0"),
             SOURCE.replace("maxlength=80", "maxlength=4097"),
-            SOURCE.replace("maxlength=80", ""),
+            SOURCE.replace("maxlength=80", "maxlength=0"),
             SOURCE.replace("input=update", "readonly=true"),
             SOURCE.replace(input, &format!("{input}\n{input}")),
-            SOURCE.replace(input, &format!("      if query == \"\":\n  {input}")),
             SOURCE
                 .replace("  view:", "  action reset:\n    query = \"\"\n  view:")
                 .replace(
@@ -1451,47 +1413,50 @@ mod keys;
 
 #[cfg(windows)]
 #[test]
-fn seeded_delete_reaches_the_display_as_a_keyboard_event() {
+fn seeded_display_keys_reach_the_app_outside_an_editor() {
     use windows_sys::Win32::UI::{Input::KeyboardAndMouse::*, WindowsAndMessaging::*};
-    assert_eq!(
-        keys::name(WM_KEYDOWN, VK_DELETE, Held::default()),
-        Some("Delete")
-    );
-    assert_eq!(keys::name(WM_SYSKEYDOWN, VK_DELETE, Held::default()), None);
+    let plain = Held::default();
+    for key in VK_NUMPAD0..=VK_NUMPAD9 {
+        let name = (key - VK_NUMPAD0).to_string();
+        assert_eq!(keys::name(WM_KEYDOWN, key, plain), Some(name.as_str()));
+        assert_eq!(keys::name(WM_SYSKEYDOWN, key, plain), None);
+    }
+    for (key, name) in [(VK_DELETE, "Delete"), (VK_F3, "F3")] {
+        for shift in [false, true] {
+            let held = Held { shift, ..plain };
+            assert_eq!(keys::name(WM_KEYDOWN, key, held), Some(name));
+            assert_eq!(keys::name(WM_SYSKEYDOWN, key, held), None);
+        }
+    }
 }
 
 #[cfg(windows)]
 #[test]
 fn seeded_control_shortcuts_forward_every_letter_on_the_display() {
     use windows_sys::Win32::UI::{Input::KeyboardAndMouse::*, WindowsAndMessaging::*};
+    let plain = Held::default();
     let ctrl = Held {
         control: true,
-        ..Held::default()
+        ..plain
     };
-    assert_eq!(keys::name(WM_KEYDOWN, VK_D, ctrl), Some("d"));
     for key in VK_A..=VK_Z {
         let letter = char::from(key as u8).to_ascii_lowercase().to_string();
-        assert_eq!(keys::name(WM_KEYDOWN, key, ctrl), Some(letter.as_str()));
-        let with_shift = Held {
-            shift: true,
-            ..ctrl
-        };
-        assert_eq!(
-            keys::name(WM_KEYDOWN, key, with_shift),
-            Some(letter.as_str())
-        );
-        assert_eq!(keys::name(WM_KEYDOWN, key, Held::default()), None);
+        for shift in [false, true] {
+            let held = Held { shift, ..ctrl };
+            assert_eq!(keys::name(WM_KEYDOWN, key, held), Some(letter.as_str()));
+        }
+        assert_eq!(keys::name(WM_KEYDOWN, key, plain), None);
         let alt_gr = Held { alt: true, ..ctrl };
         assert_eq!(keys::name(WM_KEYDOWN, key, alt_gr), None);
         assert_eq!(keys::name(WM_SYSKEYDOWN, key, alt_gr), None);
     }
-    let alt = Held {
-        alt: true,
-        ..Held::default()
-    };
+    let alt = Held { alt: true, ..plain };
     assert_eq!(keys::name(WM_SYSKEYDOWN, VK_LEFT, alt), Some("ArrowLeft"));
-    assert_eq!(
-        keys::name(WM_KEYDOWN, VK_BROWSER_BACK, ctrl),
-        Some("BrowserBack")
-    );
+    assert_eq!(keys::name(WM_SYSKEYDOWN, VK_RIGHT, alt), Some("ArrowRight"));
+    for (key, name) in [
+        (VK_BROWSER_BACK, "BrowserBack"),
+        (VK_BROWSER_FORWARD, "BrowserForward"),
+    ] {
+        assert_eq!(keys::name(WM_KEYDOWN, key, ctrl), Some(name));
+    }
 }

@@ -1,0 +1,5 @@
+component Hello:
+  view:
+    column display="flex" padding=8:
+      text "Card" color="#123456"
+      image "assets/sample.png" width=96 height=48

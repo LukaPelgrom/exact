@@ -155,7 +155,30 @@ fn bar_menu_needs_a_local_target_and_actionable_rows() {
         "h2 \"Page\"",
         "h2 \"Page\"\n            if checked:\n              input type=\"search\" aria-label=\"Search\"",
     );
-    for fixture in [history, conditional, search] {
+    let rich = source
+        .replace("for i in", "hr\n            for i in")
+        .replace(
+            "text i",
+            "image \"symbol:star\"\n                text i\n                text \"Details\"",
+        );
+    assert!(!crate::selection::leading_titles(&plan));
+    let large = source.replace("h2 ", r#"h1 text-align="start" "#);
+    assert!(!crate::selection::leading_titles(&compile(&large)));
+    for (attr, selected) in [
+        (r#""left""#, true),
+        (r#"(checked ? "start" : "center")"#, true),
+        (r#""right""#, false),
+    ] {
+        let fixture = source.replace("h2 ", &format!("h2 text-align={attr} "));
+        assert_eq!(
+            crate::selection::leading_titles(&compile(&fixture)),
+            selected,
+            "{attr}"
+        );
+    }
+    let empty = source.split_once("for i in").unwrap().0.to_owned() + "hr\n";
+    assert!(admit_ios_plan(&compile(&empty), dir.path(), false).is_err());
+    for fixture in [history, conditional, search, rich] {
         let plan = compile(&fixture);
         admit_ios_plan(&plan, dir.path(), false).unwrap();
     }
@@ -192,7 +215,7 @@ fn bar_menu_needs_a_local_target_and_actionable_rows() {
             "button popovertarget=",
             "button press=toggle popovertarget=",
         ),
-        ("text i", "text i\n                text i"),
+        ("text i", "text i\n                text i\n                text i"),
     ] {
         let plan = compile(&source.replace(from, to));
         assert!(

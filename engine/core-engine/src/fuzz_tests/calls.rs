@@ -73,18 +73,10 @@ pub(super) fn host(plan: &Plan, defect: Option<&'static str>) -> Host {
 /// session and the fresh one evaluate the same committed state a different number of times.
 #[test]
 fn the_state_oracle_refuses_an_impure_call() {
-    let config = Config {
-        oracles: ["state"].into_iter().collect(),
-        defect: Some(IMPURE),
-    };
-    let (report, stats, _) = campaign(&[Variant::Calls], 3, 200, 7, &config, false);
+    let (report, stats, _) = checks::state_campaign(Variant::Calls, Some(IMPURE));
     println!("SEED {IMPURE} caught by state: {}", !report.is_empty());
     assert!(stats.states > 0, "no state was compared");
     assert!(!report.is_empty(), "an impure call passes the state oracle");
-    let sound = Config {
-        oracles: ["state"].into_iter().collect(),
-        defect: None,
-    };
-    let (report, ..) = campaign(&[Variant::Calls], 3, 200, 7, &sound, false);
+    let (report, ..) = checks::state_campaign(Variant::Calls, None);
     assert!(report.is_empty(), "{}", report.join("\n"));
 }

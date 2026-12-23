@@ -70,14 +70,14 @@ internal data class WallClockSnapshot(
         WallClockNative.refresh(handle, nowMs, epochMs, utcOffsetMinutes, timeZone, locale, formatLocale)
 }
 
-/** Refresh a live session on time, zone and locale changes and after a pause (LLP 1027.000.000). */
+/** Refresh a live session on time, zone, offset and locale changes and after a pause (LLP 1027.000.000). */
 internal class ExactWallClock(
     private val context: Context,
     private val owner: OwnerGate,
     private val handleProvider: () -> Long,
     private val elapsedMs: () -> Long,
     private val onChanged: () -> Unit,
-) {
+) : OffsetWake() {
     @Volatile private var destroyed = false
     private var pausedOnce = false
     private var receiver: BroadcastReceiver? = null
@@ -105,6 +105,7 @@ internal class ExactWallClock(
             context.registerReceiver(r, filter)
         }
         receiver = r
+        if (WATCH_OFFSET) watchOffset(owner, handleProvider, elapsedMs, onChanged)
     }
 
     fun onPause() {
@@ -123,6 +124,7 @@ internal class ExactWallClock(
 
     fun onDestroy() {
         destroyed = true
+        if (WATCH_OFFSET) cancelOffset()
         val r = receiver ?: return
         receiver = null
         try {
@@ -133,6 +135,7 @@ internal class ExactWallClock(
 
     private fun postRefresh(overrideZoneId: String? = null) {
         if (destroyed) return
+        if (WATCH_OFFSET) armOffset(resolveTimeZone(overrideZoneId))
         owner.post {
             if (destroyed || owner.isClosed()) return@post
             val h = handleProvider()

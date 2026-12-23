@@ -2,6 +2,7 @@ use super::{
     css_whitespace, flow::only_child, parity, BoxStyle, Build, Child, Display, Document, FloatSide,
     LengthValue, Position, WhiteSpace, Writing,
 };
+use exact_layout::{LayoutUnit, LineBreak, OverflowWrap, TextWrap, VerticalAlign, WordBreak};
 
 pub(super) fn single_replaced_atom(
     doc: &Document<'_>,
@@ -69,6 +70,93 @@ pub(super) fn height_sized_float(
 }
 
 impl Build<'_, '_, '_> {
+    pub(super) fn check_image_line(&self, parent: usize, children: &[Child]) -> Result<(), String> {
+        let image = |i: usize| {
+            self.styles[i]
+                .replaced
+                .as_ref()
+                .is_some_and(|r| r.css_sized_without_src())
+        };
+        if !children
+            .iter()
+            .any(|c| matches!(c, Child::Element(i) if image(*i)))
+        {
+            return Ok(());
+        }
+        let font = self.styles[parent].font;
+        let height = self.computed[parent].text.line_height;
+        let plain = |i: usize| {
+            let text = &self.computed[i].text;
+            self.styles[i].font.ready(self.doc)
+                && self.styles[i].font.size == font.size
+                && text.line_height == height
+                && text.white_space == WhiteSpace::Normal
+                && text.line_break == LineBreak::Auto
+                && text.overflow_wrap == OverflowWrap::Normal
+                && text.word_break == WordBreak::Normal
+                && text.text_wrap == TextWrap::Wrap
+                && text.letter_spacing == LayoutUnit::ZERO
+                && text.word_spacing == LayoutUnit::ZERO
+                && self.before_boxes[i].is_none()
+        };
+        // The pinned browser caps font size at 10,000 px. Ahem's ascent
+        // and descent are integral at multiples of five pixels.
+        if self.doc.quirks
+            || !self.doc.actions.is_empty()
+            || !plain(parent)
+            || font.size > 10_000.
+            || font.size % 5. != 0.
+            || height.is_some_and(|h| h.to_f64().fract() != 0.)
+        {
+            return Err("inline image context".into());
+        }
+        // Punctuation can suppress the soft break next to an image.
+        let words = |t: &str| {
+            t.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b' ' | b'\t' | b'\n' | b'\r'))
+        };
+        for (position, child) in children.iter().enumerate() {
+            let i = match child {
+                Child::Text(t) if words(t) => continue,
+                Child::Element(i) if plain(*i) => *i,
+                _ => return Err("inline image context".into()),
+            };
+            let previous = children[..position].last();
+            let s = &self.computed[i].style;
+            if image(i) {
+                // A separate space can wrap before a negative margin or
+                // disappear after an overflowing image.
+                let gap =
+                    matches!(previous, Some(Child::Text(t)) if t.ends_with(char::is_whitespace));
+                if gap
+                    && ![s.margin[1], s.margin[3]]
+                        .into_iter()
+                        .all(LengthValue::is_nonneg_finite_px)
+                {
+                    return Err("inline image context".into());
+                }
+                continue;
+            }
+            // A second inline edge can change the break after the word.
+            let runs = &self.doc.elements[i].children;
+            if !matches!(previous, Some(Child::Element(j)) if image(*j))
+                || !matches!(&runs[..], [Child::Text(t)] if !t.is_empty() && t.trim() == t && words(t))
+                || self.leaves[i].is_some()
+                || s.display != Display::Inline
+                || s.writing != Writing::default()
+                || s.position != Position::Static
+                || s.float != FloatSide::None
+                || self.computed[i].text.vertical_align != VerticalAlign::Baseline
+                || !s.margin[1].is_zero_px()
+                || !s.padding[1].is_zero_px()
+                || s.border.right != LayoutUnit::ZERO
+            {
+                return Err("inline image context".into());
+            }
+        }
+        Ok(())
+    }
+
     // If each inline block's margins alone exceed the line width,
     // the spaces between boxes collapse at line edges.
     pub(super) fn separate_replaced_lines(&self, index: usize, children: &[Child]) -> bool {

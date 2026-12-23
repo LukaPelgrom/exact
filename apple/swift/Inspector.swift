@@ -90,9 +90,40 @@ private final class DetailSplit: UISplitViewController, UISplitViewControllerDel
     super.willMove(toParent: parent)
   }
 
+  // Releasing a column and mounting the same visit in a sheet can span
+  // several turns. UIKit can still move the page after didMoveToWindow.
+  private func keepEditor(_ visit: UInt64, _ stack: UINavigationController) {
+    guard let host, let page = host.controllers[visit], stack.topViewController === page,
+      let edit = SplitHost.carryEditor(page, in: host)
+    else { return }
+    host.modals.inspectorEdit = (
+      edit.body, page.view,
+      { [weak host] in
+        guard let host else { return }
+        // A compact snapshot can describe the same visit as a sheet.
+        if page.viewIfLoaded?.window == nil, host.controllers[visit] === page,
+          host.snapshot?.entries.contains(where: { $0.visit == visit }) == true
+        {
+          return
+        }
+        host.modals.inspectorEdit = nil
+        edit.restore()
+        // A presentation can suspend the keyboard while the field stays
+        // first responder. Let UIKit finish the move before refreshing it.
+        DispatchQueue.main.async { [weak input = edit.input] in
+          guard let input, input.window != nil, input.isFirstResponder else { return }
+          input.reloadInputViews()
+        }
+      }
+    )
+  }
+
   func clear() {
-    guard entry != nil else { return }
+    guard let current = entry else { return }
     entry = nil
+    if host?.entryByNode[current.node]?.visit == current.visit {
+      keepEditor(current.visit, panel)
+    }
     if let host { refreshInspectorPaint(host, panel, nil) }
     if let saved = sheetBackground {
       saved.content.backgroundColor = saved.color
@@ -121,7 +152,13 @@ private final class DetailSplit: UISplitViewController, UISplitViewControllerDel
       if sheet.isBeingDismissed || sheet.transitionCoordinator?.isInteractive == true {
         return false
       }
+      keepEditor(next.visit, sheet)
+      let surface = sheet.presentationController?.containerView
       host.modals.retire(keeping: [])
+      // UIKit can keep the emptied sheet onscreen past a nonanimated dismissal.
+      if sheet.isBeingDismissed, let surface, !host.isDescendant(of: surface) {
+        surface.isHidden = true
+      }
     }
     entry = next
     generation = stamp
@@ -383,6 +420,7 @@ private func refreshSidebar(
       }
     #endif
   }
+  host.modals.inspectorEdit?.finish()
   return mounted
 }
 

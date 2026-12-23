@@ -17,16 +17,7 @@ pub(in crate::desktop) trait Surface {
 type Drawing = Owner<(), ()>;
 
 fn candidate(install: &Installation, generation: &Generation) -> Result<exact_plan::Plan, String> {
-    let mut bytes = Vec::new();
-    generation
-        .open_asset(ASSET)
-        .map_err(detail)?
-        .take(BUNDLE_JSON_LIMIT as u64 + 1)
-        .read_to_end(&mut bytes)
-        .map_err(detail)?;
-    if bytes.len() > BUNDLE_JSON_LIMIT {
-        return Err("The signed drawing exceeds the package limit.".into());
-    }
+    let bytes = candidate_bytes(generation, "The signed drawing")?;
     Ok(install.drawing(&bytes)?.session.plan)
 }
 
@@ -142,22 +133,9 @@ impl<B: Surface> Handoff<B> for Drawing {
     }
 
     fn recover(&mut self, host: &mut B, at: Instant) -> Result<bool, String> {
-        let Some(old) = self.retired.take() else {
+        let Some(old) = self.previous(at, "drawing")? else {
             return Ok(false);
         };
-        let ms = self
-            .first
-            .map_or(0, |(_, start)| at.duration_since(start).as_millis() as u64);
-        if ms >= STABILITY_MS {
-            return Ok(false);
-        }
-        let release = self
-            .session
-            .report_unhealthy("presentation", ms)
-            .map_err(detail)?;
-        if release != old.release {
-            return Err("Reopen the drawing to load the selected recovery release.".into());
-        }
         host.refuse()?;
         let plan = candidate(&self.install, &old._pin)?;
         let previous = host.engine().prepare_presentation(plan)?;
@@ -176,17 +154,8 @@ impl Active {
         let session = install.launch()?;
         verify(&session)?;
         let facts = install.release_facts(session.active_release());
-        Ok(Self(Arc::new(Mutex::new(Owner {
-            install,
-            session,
-            facts,
-            app: (),
-            retired: None,
-            offer: None,
-            check_pending: false,
-            first: None,
-            stable: false,
-        }))))
+        let owner = Drawing::new(install, session, (), facts);
+        Ok(Self(Arc::new(Mutex::new(owner))))
     }
 
     pub(in crate::desktop) fn open(&self) -> Result<(DeliveryFacts, linked::Content), String> {
@@ -224,20 +193,11 @@ impl Active {
         let ms = owner
             .first
             .map_or(0, |(_, first)| first.elapsed().as_millis() as u64);
-        let mark = if result.is_ok() {
-            owner.session.mark_clean_exit()
-        } else if owner.retired.is_some() && ms < STABILITY_MS {
-            owner
-                .session
-                .report_unhealthy("presentation", ms)
-                .map(|_| ())
-        } else {
-            owner.session.mark_abnormal_exit(ms)
-        };
-        match mark {
-            Ok(()) | Err(Error::StaleBoot) => result,
-            Err(e) => Err(detail(e)),
-        }
+        // A drawing reload keeps the same boot. Only a pending switch
+        // makes failure a presentation fault for the replacement.
+        let presenting = owner.retired.is_some();
+        health::finish(&mut owner.session, result.is_ok(), ms, presenting)?;
+        result
     }
 }
 

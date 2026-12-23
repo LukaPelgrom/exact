@@ -23,11 +23,7 @@ pub(super) fn has_credential_events(plan: &exact_plan::Plan) -> bool {
         matches!(
             events::disposition(handler.event),
             Disposition::Lowered(events::Lowered {
-                carried: Carried::Text
-                    | Carried::Control
-                    | Carried::Key
-                    | Carried::Selection
-                    | Carried::Select,
+                carried: Carried::Text | Carried::Control | Carried::Key | Carried::Selection,
                 ..
             })
         ) && parameter(plan, handler, 0).is_some()
@@ -183,7 +179,7 @@ pub(super) fn attach(graph: &mut Graph, plan: &Plan) -> Result<(), String> {
                 continue;
             };
             match row.carried {
-                Carried::Selection | Carried::Select => {
+                Carried::Selection => {
                     if let Some(p) = parameter(plan, &handler, 0) {
                         for property in [PropId::Text, PropId::Value] {
                             if let Some(b) = props::binding(plan, site.0 as usize, property) {
@@ -193,34 +189,16 @@ pub(super) fn attach(graph: &mut Graph, plan: &Plan) -> Result<(), String> {
                     }
                 }
                 Carried::Scroll => scroll_key(graph, plan, site, &node, &handler)?,
-                Carried::None
+                Carried::Fixed(_)
+                | Carried::None
                 | Carried::Text
                 | Carried::Control
                 | Carried::Checked
                 | Carried::Files
                 | Carried::Number
                 | Carried::Key
-                | Carried::Pointer
-                | Carried::Wheel
-                | Carried::Resize
-                | Carried::Hover
-                | Carried::Intersection
                 | Carried::Location
-                | Carried::HeightRelease
-                | Carried::DetentRelease
-                | Carried::TransformRelease
-                | Carried::TransformGeometry
-                | Carried::PanRelease
-                | Carried::ReorderDrop
-                | Carried::MediaTime
-                | Carried::MediaDuration
                 | Carried::ImageError
-                | Carried::MediaError
-                | Carried::MediaFullscreen
-                | Carried::Mouse
-                | Carried::Focus
-                | Carried::Toggle
-                | Carried::Message
                 | Carried::Drag => {}
             }
         }

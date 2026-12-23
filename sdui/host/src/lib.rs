@@ -13,6 +13,7 @@ pub mod leaf_scene;
 pub mod remote_runtime;
 pub mod runtime;
 pub mod scene_project;
+mod slot_delta;
 
 pub use chart::{
     encode_base64, encode_hit_targets_wire, lower_chart, scrub_nearest, ChartHitTarget, ChartMark,

@@ -15,7 +15,7 @@ mod locale;
 
 use core::fmt::Write;
 use exact_num::date::{civil, MONTHS, WEEKDAYS};
-use exact_num::push_js as push_number;
+use exact_num::Piece;
 use exact_plan::{Plan, Stdlib, Value};
 use exact_stdlib::time::{iso_day, wall_ms};
 
@@ -133,22 +133,19 @@ fn date(wall: f64, style: Style) -> String {
         return out;
     }
     let name = MONTHS[month as usize - 1];
-    if style == Style::MonthDay {
-        out.push_str(&name[..3]);
-        out.push(' ');
-        push_number(f64::from(day), &mut out);
-        return out;
-    }
     if style == Style::MonthYear {
         out.push_str(name);
     } else {
         out.push_str(&name[..3]);
         out.push(' ');
-        push_number(f64::from(day), &mut out);
+        day.push_to(&mut out);
+        if style == Style::MonthDay {
+            return out;
+        }
         out.push(',');
     }
     out.push(' ');
-    push_number(year as f64, &mut out);
+    year.push_to(&mut out);
     out
 }
 
@@ -183,40 +180,19 @@ fn day_label(then: f64, now: f64, offset: f64, mode: DayMode) -> Value {
     };
     let (days, today_days) = (day_index(wall), day_index(today));
     let apart = days - today_days;
-    let time = || Value::str(&exact_stdlib::time::format_time(then, offset, false));
-    if mode == DayMode::Section {
-        return Value::str(&match apart {
-            0 => "Today".to_owned(),
-            -1 => "Yesterday".to_owned(),
-            1 => "Tomorrow".to_owned(),
-            -6..=6 => WEEKDAYS[(days + 4).rem_euclid(7) as usize].to_owned(),
-            _ => {
-                let (year, month, day) = civil(days);
-                let mut out = format!(
-                    "{}, {} ",
-                    &WEEKDAYS[(days + 4).rem_euclid(7) as usize][..3],
-                    &MONTHS[month as usize - 1][..3]
-                );
-                push_number(f64::from(day), &mut out);
-                if year != civil(today_days).0 {
-                    out.push_str(", ");
-                    push_number(year as f64, &mut out);
-                }
-                out
-            }
-        });
-    }
+    let time = || exact_stdlib::time::format_time(then, offset, false);
+    let weekday = || WEEKDAYS[(days + 4).rem_euclid(7) as usize];
     if mode == DayMode::List {
         return match apart {
-            0 => time(),
+            0 => Value::str(&time()),
             -1 => Value::str("Yesterday"),
-            -6..=-2 => Value::str(WEEKDAYS[(days + 4).rem_euclid(7) as usize]),
+            -6..=-2 => Value::str(weekday()),
             _ => {
                 let (year, month, day) = civil(days);
                 let mut out = String::with_capacity(8);
-                push_number(f64::from(month), &mut out);
+                month.push_to(&mut out);
                 out.push('/');
-                push_number(f64::from(day), &mut out);
+                day.push_to(&mut out);
                 out.push('/');
                 let yy = year.rem_euclid(100) as u8;
                 out.push(char::from(b'0' + yy / 10));
@@ -229,11 +205,26 @@ fn day_label(then: f64, now: f64, offset: f64, mode: DayMode) -> Value {
         0 => "Today".to_owned(),
         -1 => "Yesterday".to_owned(),
         1 => "Tomorrow".to_owned(),
+        -6..=6 if mode == DayMode::Section => return Value::str(weekday()),
+        _ if mode == DayMode::Section => {
+            let (year, month, day) = civil(days);
+            let mut out = String::with_capacity(20);
+            out.push_str(&weekday()[..3]);
+            out.push_str(", ");
+            out.push_str(&MONTHS[month as usize - 1][..3]);
+            out.push(' ');
+            day.push_to(&mut out);
+            if year != civil(today_days).0 {
+                out.push_str(", ");
+                year.push_to(&mut out);
+            }
+            out
+        }
         _ => date(wall, Style::Medium),
     };
     if mode == DayMode::DayTime {
         out.push_str(" at ");
-        out.push_str(time().as_str().unwrap_or_default());
+        out.push_str(&time());
     }
     Value::str(&out)
 }

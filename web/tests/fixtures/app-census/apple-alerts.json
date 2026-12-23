@@ -148,7 +148,7 @@
         "actual": "plan:script",
         "class": "finding",
         "consequences": [],
-        "doc": "web/README.md#refusals",
+        "doc": "web/REFERENCE.md#refusals",
         "expected": null,
         "fixes": [
           {
@@ -180,7 +180,7 @@
         "actual": "handler:5",
         "class": "finding",
         "consequences": [],
-        "doc": "web/README.md#refusals",
+        "doc": "web/REFERENCE.md#refusals",
         "expected": null,
         "fixes": [
           {
@@ -218,7 +218,7 @@
         "actual": "handler:5",
         "class": "finding",
         "consequences": [],
-        "doc": "web/README.md#refusals",
+        "doc": "web/REFERENCE.md#refusals",
         "expected": null,
         "fixes": [
           {
@@ -256,7 +256,7 @@
         "actual": "handler:2",
         "class": "finding",
         "consequences": [],
-        "doc": "web/README.md#refusals",
+        "doc": "web/REFERENCE.md#refusals",
         "expected": null,
         "fixes": [
           {
@@ -294,7 +294,7 @@
         "actual": "handler:6",
         "class": "finding",
         "consequences": [],
-        "doc": "web/README.md#refusals",
+        "doc": "web/REFERENCE.md#refusals",
         "expected": null,
         "fixes": [
           {
@@ -332,7 +332,7 @@
         "actual": "handler:7",
         "class": "finding",
         "consequences": [],
-        "doc": "web/README.md#refusals",
+        "doc": "web/REFERENCE.md#refusals",
         "expected": null,
         "fixes": [
           {
@@ -370,7 +370,7 @@
         "actual": "binding:94",
         "class": "finding",
         "consequences": [],
-        "doc": "web/README.md#refusals",
+        "doc": "web/REFERENCE.md#refusals",
         "expected": null,
         "fixes": [
           {

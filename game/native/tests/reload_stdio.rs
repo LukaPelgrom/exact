@@ -121,6 +121,29 @@ mod dev_reload_stdio {
     }
 
     #[test]
+    fn reload_accepts_only_size_and_scale() {
+        let parse = |s: &str| Command::parse(s.split_whitespace().map(String::from));
+        let cmd = parse("--reload-stdio --size 320x200 --scale 2").unwrap();
+        assert!(cmd.reload_stdio);
+        assert_eq!(cmd.size, Some([320.0, 200.0]));
+        assert_eq!(cmd.scale, Some(2.0));
+        for flags in [
+            "--held",
+            "--held --ticks 60 --hash --input keys",
+            "--hash",
+            "--ticks 0",
+            "--save out",
+            "--seed WallPhase",
+            "--input keys",
+            "--seconds 2",
+            "--offscreen",
+        ] {
+            let why = parse(&format!("--reload-stdio {flags}")).unwrap_err();
+            assert!(why.contains("fix: omit --reload-stdio"), "{flags}: {why}");
+        }
+    }
+
+    #[test]
     fn incompatible_identity_restarts_or_refuses_cleanly() {
         let opts_a = make_options(ID_A);
         let opts_b = make_options(ID_B);

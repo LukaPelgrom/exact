@@ -101,8 +101,8 @@ pub(super) fn resident_type_obeys_the_field_policy_before_mutating() {
         r#"component App
   view
     column
-      input testId="unread" aria-label="Unread"
-      input readonly=false testId="editable" aria-label="Editable"
+      input readonly=true testId="unread" aria-label="Unread"
+      input testId="editable" aria-label="Editable"
 "#,
     )
     .unwrap();

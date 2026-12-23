@@ -1,0 +1,30 @@
+component Review:
+  state accepted = ""
+  resource names = playlistNames() as shape string[] else empty()
+  action choose:
+    if names.length > 0:
+      accepted = "choose"
+      close()
+  action cancel:
+    close()
+  action navigate(key: string, event: KeyboardEvent):
+    if names.length > 0 && (key == "Home" || key == "End"):
+      scrollIntoView("tracks", key == "Home" ? 0 : names.length - 1, block="nearest")
+      preventDefault()
+  view:
+    column keydown=navigate width="100%" height="100%" box-sizing="border-box" padding=22 gap=14 background-color="light-dark(#edf3f1, #142326)":
+      head title="Review playlist"
+      row height=32 align-items="center" gap=10:
+        column width=6 height=26 border-radius=3 background-color="light-dark(#14715e, #70dbbd)"
+        text "Review playlist" flex=1 font-size=23 font-weight=700 color="light-dark(#183e39, #effaf5)"
+        text (names.length == 1 ? "1 track" : `${names.length} tracks`) testId="count" font-size=15 font-weight=600 color="light-dark(#246054, #bce6dc)"
+      text "Select all the listed files in the next window. Player will use the order below." font-size=16 color="light-dark(#355550, #cfdbd6)"
+      list id="tracks" tabindex=0 aria-label="Playlist order" listStyle="none" virtualized=true estimated-item-height=44 flex=1 min-height=0 width="100%" background-color="light-dark(#ffffff, #1e3133)":
+        for name, i in names key=i:
+          row width="100%" min-height=44 padding=11 gap=10 box-sizing="border-box" align-items="start" background-color=(i % 2 == 0 ? "light-dark(#ffffff, #1e3133)" : "light-dark(#f7faf9, #26393b)"):
+            text `${i + 1}` width=30 font-size=16 font-weight=600 color="light-dark(#246054, #97dfcc)"
+            text name testId=`name-${i}` flex=1 min-width=0 font-size=16 white-space="pre-wrap" color="light-dark(#183e39, #effaf5)"
+      row height=38 align-items="center" gap=12:
+        text "Ctrl+O" flex=1 font-size=14 color="light-dark(#44605b, #cfdbd6)"
+        button "Cancel" press=cancel testId="cancel" aria-keyshortcuts="Escape" appearance="none" width=90 height=38 border-radius=6 background-color="light-dark(#dbe7e2, #34494b)" color="light-dark(#183e39, #effaf5)" font-size=15 display="flex" align-items="center" justify-content="center"
+        button "Choose tracks…" press=choose testId="choose" aria-keyshortcuts="Control+O" disabled=(names.length == 0) appearance="none" width=158 height=38 border-radius=6 background-color="light-dark(#116654, #8cdcc4)" color="light-dark(#ffffff, #12392f)" font-size=15 font-weight=600 display="flex" align-items="center" justify-content="center"

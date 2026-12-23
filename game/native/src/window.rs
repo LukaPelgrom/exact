@@ -265,8 +265,8 @@ fn window_close<W, B>(event: &On, side: Option<&mut Side<W, B>>) -> Option<bool>
     Some(side.is_none_or(Side::close) && exits)
 }
 
-/// How long an application quit waits for the world to end.
-const QUIT_WAIT: Duration = Duration::from_secs(10);
+/// How long an application quit or a signal waits for the world to end.
+pub(crate) const QUIT_WAIT: Duration = Duration::from_secs(10);
 
 fn quit_channel<G: Game>(start: &crate::Start<G>) -> Option<(Sender<bool>, Receiver<bool>)> {
     (cfg!(target_os = "macos") && start.keeps_saves()).then(mpsc::channel)
@@ -470,6 +470,10 @@ fn sized<G: Game>(
     let points = [pixels.width, pixels.height].map(|v| (v as f64 / scale) as f32);
     let mut command = command.clone();
     if !command.held {
+        #[cfg(windows)]
+        {
+            command.window = true;
+        }
         (command.size, command.scale) = (Some(points), Some(scale as f32));
     }
     let (points, scale) = (
@@ -546,6 +550,13 @@ impl<E: Executor, G: Game<Args: Send>> App<E, G> {
         let (command, _) = sized(&window, &self.command, &options)?;
         let ((events, rx), surfaces) = (mpsc::channel(), shared());
         let events = Arc::new(events);
+        #[cfg(windows)]
+        if !command.held && command.input.is_none() && !window.has_focus() {
+            // A window opened in the background may receive no initial focus loss.
+            events
+                .send(Event::Focus(false))
+                .expect("receiver still local");
+        }
         let (proxy, tell) = (self.proxy.clone(), self.proxy.clone());
         let renewal = Renewal {
             ask: Box::new(move |note| drop(proxy.send_event(note))),

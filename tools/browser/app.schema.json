@@ -6,6 +6,21 @@
   "required": [
     "app"
   ],
+  "if": {
+    "required": ["worlds"],
+    "properties": { "worlds": { "required": ["world"] } }
+  },
+  "then": {
+    "properties": {
+      "host": {
+        "properties": {
+          "android": {
+            "properties": { "minSdkVersion": { "const": 33 } }
+          }
+        }
+      }
+    }
+  },
   "properties": {
     "toolchain": {
       "type": "string",
@@ -30,7 +45,7 @@
     },
     "frame_health": {
       "type": "object",
-      "description": "Frame callback timing: core collects bounded counters on existing app clocks from launch, off never collects. Without a mode, a development build collects from launch and a production build only while the frame-health card shows. Presentation remains unobserved.",
+      "description": "The core mode counts late UIKit updates without drawing an overlay. It requires a standalone iOS app without collections, the direct profile and host.ios.minimumOS of 18.0 or later. Tap with four fingers to read, copy or clear the counts. Omit the mode or use off to leave the observer out.",
       "additionalProperties": false,
       "properties": {
         "mode": {
@@ -1949,6 +1964,12 @@
               "type": "string",
               "pattern": "^[A-Za-z][A-Za-z0-9_]*(\\.[A-Za-z][A-Za-z0-9_]*)+$",
               "description": "The Android package name for APKs and Play. Defaults to app.id with hyphens replaced by underscores."
+            },
+            "minSdkVersion": {
+              "type": "integer",
+              "minimum": 29,
+              "maximum": 36,
+              "description": "Write the minimum Android API as an integer without a decimal point. The default is 29. Choose a level supported by the installed NDK. Embedded worlds require exactly 33."
             },
             "id": {
               "deprecated": true,

@@ -42,6 +42,8 @@ pub enum TestValue {
 #[serde(rename_all = "snake_case")]
 pub enum TestComparison {
     Equal(TestValue),
+    SameAs(String),
+    Sent(TestValue),
     In(Vec<TestValue>),
     AtLeast(f64),
     AtMost(f64),
@@ -113,6 +115,8 @@ pub enum Op {
     State(exact_session_host::StateRead),
     /// Only available in an authored test session.
     TestValue(String),
+    TestDismissBrowser,
+    TestPointerMount(u32),
     TestPreference {
         name: String,
         value: String,
@@ -359,6 +363,7 @@ pub enum Answer {
     Named(Result<Vec<u32>, String>),
     TestName(Result<String, String>),
     TestFocus(Result<bool, String>),
+    TestPointerMount(Option<u32>),
     DragOffer(Result<Vec<DragFormat>, String>),
     Shown(Result<Option<(Vec<String>, selection::Selection)>, String>),
     Handle(WorkHandle),

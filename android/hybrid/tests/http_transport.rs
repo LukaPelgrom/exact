@@ -15,6 +15,39 @@ fn hybrid_root() -> PathBuf {
 }
 
 #[test]
+fn activity_wires_launch_workers_and_platform_exit_before_content_attachment() {
+    // The JVM has no Activity or window manager. Check only their wiring here.
+    // SplashExitTest drives frame commits, handoff and teardown.
+    let activity = include_str!("../app/src/main/java/exact/android/ExactActivity.kt");
+    let (before_create, create) = activity.split_once("override fun onCreate(").unwrap();
+    let (setup, _) = create.split_once("setContentView(rootLayout)").unwrap();
+    let (early, _) = setup.split_once("themeState.initFrom(").unwrap();
+    let (_, loading) = early
+        .split_once("preloadCache.startExlsPreload(")
+        .expect("schedule launch requests before setting up the window");
+    let (_, worker) = loading.split_once("postBoot").expect("post to the owner");
+    assert!(worker.contains("Native.ensureLoaded()"));
+    assert!(!early.contains("assets.list("));
+    let (before_session, session) = setup.split_once("sessionHandle = h").unwrap();
+    assert!(!before_session.contains("reserved.join()"));
+    let (before_drain, _) = session.split_once("drainOwner()").unwrap();
+    assert!(before_drain.contains("reserved.join()"));
+    assert!(setup.contains("splashScreen.setOnExitAnimationListener"));
+    assert!(
+        setup.contains("Build.VERSION.SDK_INT < 35 && view.iconView is android.view.SurfaceView")
+    );
+    assert!(setup.contains("splashExit.handoff(separateWindow)"));
+    let (_, applied) = create.split_once("if (applied) {").unwrap();
+    let (_, frame) = applied.split_once("splashExit.afterApply(scene)").unwrap();
+    assert!(frame.contains("rootLayout.viewTreeObserver.registerFrameCommitCallback"));
+    assert!(frame.contains(
+        "dialogHost.topWindow()?.decorView?.viewTreeObserver?.registerFrameCommitCallback(frame)"
+    ));
+    assert!(before_create.contains("window.setBackgroundDrawable(null)"));
+    assert!(!create.contains("window.setBackgroundDrawable(null)"));
+}
+
+#[test]
 fn android_http_settlement_redaction_and_handle_registration_contracts_hold() {
     let root = hybrid_root();
     let activity =
@@ -48,7 +81,8 @@ fn android_http_settlement_redaction_and_handle_registration_contracts_hold() {
         "httpCoordinator.abortOnOwner(abuf.long)",
         "httpCoordinator.tracker.isSettled(hasNewRequests = reqs != null)",
         "httpCoordinator.dispatch(",
-        "httpCoordinator.dispatchPreloaded(",
+        "preloadCache.take(method, url, headers, body)",
+        "preload = preloaded",
     ] {
         assert!(
             activity.contains(needle),

@@ -8,6 +8,7 @@ const WGSL_MARKERS: &[&str] = &[
     "var scene_filter: sampler",
     "post_srgb_to_linear",
     "post_linear_to_srgb",
+    "fn post_world_",
     "fn effect(colour: vec4f",
     "@group(1) @binding(0) var<storage, read> post_payloads",
 ];

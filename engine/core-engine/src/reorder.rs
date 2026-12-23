@@ -1,9 +1,9 @@
-//! Shared `ReorderDrop` validation and dispatch in `CoreEngine` (`LLP 1215.004` D3, P13).
+//! List item identity for reordering and sheet invokers (LLP 1215.004 D3, LLP 1172.002 E4).
 
 use super::*;
-use exact_core::scene_delta::{columns::Value as ColValue, ReaderProjection, StringProperty};
-use exact_core_plan::vocab::{NodeType, PropId};
-use exact_plan::Value;
+use crate::carried::owned_text as carried_str;
+use exact_core::keyed::Scalar;
+use exact_core::scene_delta::{columns::Value as ColValue, ReaderProjection};
 
 impl<const DATA: bool, const EDITS: bool, const ROUTES: bool, const SELECT: u32>
     CoreEngine<DATA, EDITS, ROUTES, SELECT>
@@ -114,35 +114,68 @@ where
         group: &str,
         list_id: &str,
     ) -> Option<exact_core::SlotId> {
-        let mut found = None;
-        let mut count = 0usize;
-        for i in 0..reader.len() {
-            let Some(row) = reader.node_at(i) else {
-                continue;
-            };
-            let slot = row.id;
-            if self
-                .view
-                .sites
-                .site(session.core(), slot)
-                .is_some_and(|(_, site)| site.node_type == NodeType::List as u8)
-            {
-                let authored = row
-                    .properties
-                    .owned(StringProperty::Id)
-                    .ok()
-                    .flatten()
-                    .unwrap_or_default();
-                if authored == list_id
+        let mut lists = (0..reader.len())
+            .filter_map(|i| reader.node_at(i))
+            .filter(|row| {
+                self.is_list(session, row.id)
+                    && row
+                        .properties
+                        .string(StringProperty::Id)
+                        .is_some_and(|s| s == list_id)
                     && carried_str(&row.properties, PropId::ReorderGroup).as_deref() == Some(group)
-                    && slot_live(reader, slot)
-                {
-                    found = Some(slot);
-                    count += 1;
-                }
+                    && slot_live(reader, row.id)
+            });
+        let first = lists.next()?.id;
+        lists.next().is_none().then_some(first)
+    }
+
+    pub(super) fn is_list(&self, session: &Session<DATA, SELECT>, slot: SlotId) -> bool {
+        self.view
+            .sites
+            .site(session.core(), slot)
+            .is_some_and(|(_, site)| site.node_type == NodeType::List as u8)
+    }
+
+    pub fn list_anchor(&self, target: Target) -> Option<ListAnchor> {
+        let (s, mut slot) = self.shown_node(target.node, target.generation)?;
+        let mut path = Vec::new();
+        loop {
+            let row = s.reader().get(slot)?;
+            path.push(s.core().repeated_row(slot)?.key(0)?.clone());
+            let list = row.layout?.parent?;
+            if self.is_list(s, list) {
+                let item = carried_str(&row.properties, PropId::ListItemKey);
+                return Some(ListAnchor { list, path, item });
+            }
+            slot = list;
+        }
+    }
+
+    /// Answer with the current mount, or the list and a top to reveal if
+    /// the indexed row lies outside its window. Missing controls expire.
+    pub fn resolve_list_anchor(&self, anchor: &ListAnchor) -> Option<(Target, Option<f64>)> {
+        let s = self.session.as_ref()?;
+        let mut slot = anchor.list;
+        let mut reveal = None;
+        for key in anchor.path.iter().rev() {
+            let rows = s.core().collection(slot)?;
+            let matches = |&id: &SlotId| rows.row(id).and_then(|r| r.key(0)) == Some(key);
+            if let Some(child) = rows.iter().find(matches) {
+                slot = child;
+            } else if slot == anchor.list {
+                reveal = Some(s.list_item_top(slot, anchor.item.as_ref()?)?);
+                break;
+            } else {
+                return None;
             }
         }
-        (count == 1).then_some(found?)
+        let node = self.view.numbers.held(slot)?;
+        if !slot_live(&s.reader(), slot) || self.covers(slot, node) {
+            return None;
+        }
+        let revision = self.view.scene.snapshot().header.revision;
+        let mount = Target::new(revision, node, self.slot_generation(slot)?);
+        Some((mount, reveal))
     }
 }
 
@@ -167,24 +200,10 @@ fn slot_live(reader: &ReaderProjection, id: exact_core::SlotId) -> bool {
             .is_none()
 }
 
-fn carried_str(props: &exact_core::scene_delta::Properties, prop: PropId) -> Option<String> {
-    match props.carried()?.get(prop as u16) {
-        Some(ColValue::Str(s)) => s.try_string().ok(),
-        _ => None,
-    }
-}
-
 fn carried_num(props: &exact_core::scene_delta::Properties, prop: PropId) -> Option<f64> {
     match props.carried()?.get(prop as u16) {
         Some(ColValue::Int(n)) => Some(*n as f64),
         Some(ColValue::Float(bits)) => Some(f64::from_bits(*bits)),
-        _ => None,
-    }
-}
-
-fn carried_bool(props: &exact_core::scene_delta::Properties, prop: PropId) -> Option<bool> {
-    match props.carried()?.get(prop as u16) {
-        Some(ColValue::Bool(b)) => Some(*b),
         _ => None,
     }
 }
@@ -269,13 +288,11 @@ pub(super) fn collect_reorder(
     is_list: impl Fn(exact_core::SlotId) -> bool,
     mut emit: impl FnMut(ReorderPart),
 ) {
+    let rows = || (0..reader.len()).filter_map(|i| reader.node_at(i));
     let mut lists_with_handles: alloc::collections::BTreeSet<exact_core::SlotId> =
         alloc::collections::BTreeSet::new();
     let mut handle_rows: Vec<(u32, u32, u32, bool, String)> = Vec::new();
-    for i in 0..reader.len() {
-        let Some(row) = reader.node_at(i) else {
-            continue;
-        };
+    for row in rows() {
         let Some(target_id) =
             carried_str(&row.properties, PropId::ReorderFor).filter(|s| !s.is_empty())
         else {
@@ -292,8 +309,8 @@ pub(super) fn collect_reorder(
             let Some(cur_row) = reader.get(slot) else {
                 break;
             };
-            if carried_bool(&cur_row.properties, PropId::Disabled) == Some(true)
-                || carried_bool(&cur_row.properties, PropId::Inert) == Some(true)
+            if cur_row.properties.flag(PropId::Disabled as u16) == Some(true)
+                || cur_row.properties.flag(PropId::Inert as u16) == Some(true)
             {
                 disabled = true;
             }
@@ -307,11 +324,8 @@ pub(super) fn collect_reorder(
                 && is_list(slot)
                 && cur_row
                     .properties
-                    .owned(StringProperty::Id)
-                    .ok()
-                    .flatten()
-                    .as_deref()
-                    == Some(target_id.as_str())
+                    .string(StringProperty::Id)
+                    .is_some_and(|s| s == target_id.as_str())
             {
                 list_slot = Some(slot);
                 break;
@@ -330,10 +344,7 @@ pub(super) fn collect_reorder(
 
     let mut active_lists: alloc::collections::BTreeMap<exact_core::SlotId, u32> =
         alloc::collections::BTreeMap::new();
-    for i in 0..reader.len() {
-        let Some(row) = reader.node_at(i) else {
-            continue;
-        };
+    for row in rows() {
         if !is_list(row.id) {
             continue;
         }
@@ -368,10 +379,7 @@ pub(super) fn collect_reorder(
         active_lists.insert(row.id, list_node);
     }
 
-    for i in 0..reader.len() {
-        let Some(row) = reader.node_at(i) else {
-            continue;
-        };
+    for row in rows() {
         let Some(raw_key) = carried_str(&row.properties, PropId::ListItemKey)
             .and_then(|s| s.strip_prefix("s:").map(ToOwned::to_owned))
         else {
@@ -405,6 +413,14 @@ pub(super) fn collect_reorder(
             id,
         });
     }
+}
+
+/// The list owns the item key. Each descendant's collection key includes
+/// its declaration path and any nested occurrences (LLP 1172.002 E4).
+pub struct ListAnchor {
+    list: SlotId,
+    path: Vec<Scalar>,
+    item: Option<String>,
 }
 
 #[cfg(all(test, exact_native))]

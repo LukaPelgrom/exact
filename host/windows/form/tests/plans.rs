@@ -26,6 +26,75 @@ fn seeded_markdown_is_scoped_to_editable_textareas() {
 }
 
 #[test]
+fn seeded_form_paragraph_keeps_the_measured_break_policy() {
+    let src = LETTER
+        .replace("Draft only. Nothing is saved or sent.", &"W".repeat(96))
+        .replace("text subject", r#"text subject overflow-wrap="anywhere""#);
+    let plain = load(&src).unwrap().stage().unwrap();
+    let word = plain.labels.last().unwrap();
+    assert!(word.wrap && !word.break_words);
+    let summary = &plain.labels[1];
+    assert!(!summary.wrap && !summary.break_words);
+    for policy in ["break-word", "anywhere"] {
+        let wrapped = src.replace(
+            r#"white-space="pre-wrap""#,
+            &format!(r#"white-space="pre-wrap" overflow-wrap="{policy}""#),
+        );
+        let page = load(&wrapped).unwrap().stage().unwrap();
+        let paragraph = page.labels.last().unwrap();
+        assert!(paragraph.area.h > word.area.h, "{policy}");
+        assert!(paragraph.wrap && paragraph.break_words);
+        #[cfg(windows)]
+        assert!(paragraph.style().break_words);
+    }
+}
+
+#[test]
+fn seeded_form_labels_reserve_the_lines_they_paint() {
+    let subject = |text: &str, styles: &str| {
+        let src = LETTER
+            .replace("Weekend plans", text)
+            .replace(r#" height="2rem""#, "")
+            .replace("text subject", &format!("text subject {styles}"));
+        let mut page = load(&src).unwrap().stage().unwrap();
+        page.labels.swap_remove(1)
+    };
+    let one = subject("W", "");
+    // Both are wider than the window.
+    let long = "W".repeat(156);
+    for text in [&long, &"WWWWW ".repeat(26)] {
+        for space in ["normal", "pre-line", "nowrap"] {
+            for policy in ["break-word", "anywhere"] {
+                let label = subject(
+                    text,
+                    &format!(r#"white-space="{space}" overflow-wrap="{policy}""#),
+                );
+                assert!(!label.wrap && !label.break_words);
+                assert_eq!(label.area, one.area, "{space} {policy}");
+            }
+        }
+    }
+    // Snap the edges of the content box. Rounding each inset would take a pixel from the first
+    // label, and lines break at the measured width even where the snapped box is narrower.
+    for (styles, area, width) in [
+        (r#"width=100 padding="0px 0.5px 0px 0px""#, 100, 100),
+        (r#"width=99.5 margin="0px 0px 0px 0.5px""#, 99, 100),
+    ] {
+        let label = subject("W", &format!(r#"box-sizing="border-box" {styles}"#));
+        assert_eq!((label.area.w, label.width), (area, width), "{styles}");
+    }
+    let paragraph = |inset: &str| {
+        subject(
+            &long,
+            &format!(r#"white-space="pre-wrap" overflow-wrap="break-word" {inset}="0px 60px""#),
+        )
+    };
+    let (padded, narrow) = (paragraph("padding"), paragraph("margin"));
+    assert!(narrow.area.h > one.area.h && narrow.area.x == one.area.x + 60);
+    assert_eq!((padded.area, padded.width), (narrow.area, narrow.width));
+}
+
+#[test]
 fn seeded_root_scroll_keeps_the_review_button_reachable() {
     let src = include_str!("../contact.contract");
     let plan = contract::compile(src).unwrap();
@@ -196,7 +265,7 @@ fn check_label(
     use windows::Win32::Graphics::DirectWrite::*;
     let format = label.style().format(factory)?;
     let chars: Vec<_> = label.text.encode_utf16().collect();
-    let width = label.area.w as f32;
+    let width = label.width as f32;
     let mut metrics = DWRITE_TEXT_METRICS::default();
     unsafe {
         factory
@@ -664,7 +733,7 @@ fn seeded_one_runner_checks_every_plan_before_launch() {
     let profile = compile(include_str!("../app.contract"));
     assert!(AppPlan::decode(&profile, "/").is_err_and(|e| e.contains("plain text")));
     let image = compile("component Cover:\n  view:\n    image \"book.png\" aria-label=\"Book\"\n");
-    assert!(AppPlan::decode(&image, "/").is_err_and(|e| e.contains("Image")));
+    assert!(AppPlan::decode(&image, "/").is_err_and(|e| e.contains("picture")));
     let inactive = compile(
         r#"routes nav:
   home "/":

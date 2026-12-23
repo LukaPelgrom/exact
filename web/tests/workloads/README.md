@@ -1,6 +1,6 @@
 # Framework workloads
 
-Run the Chromium workloads, including the [inbox](#inbox), dashboard trials and regression tests from the repository root with the [web test prerequisites](../../README.md).
+Run the Chromium workloads, including the [inbox](#inbox), dashboard trials and regression tests from the repository root with the [web test prerequisites](../../INTERNALS.md#verification).
 
 ```sh
 bun test web/tests/workloads

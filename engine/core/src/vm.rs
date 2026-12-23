@@ -8,7 +8,7 @@ use crate::CoreFault;
 use alloc::vec::Vec;
 pub use dispatch::{arithmetic_opcode_table, text_opcode_table, VmFrame};
 use dispatch::{opcode_operand, Operand};
-pub use layout::{compile_layout_plan, compile_text_layout, LayoutDescriptor, LayoutProgram};
+pub use layout::{compile_layout_plan, LayoutDescriptor, LayoutProgram};
 pub use loader::PlanLoader;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -18,8 +18,8 @@ pub enum Value<'a> {
 }
 pub struct MiniPlan<'a> {
     constants: Vec<Value<'a>>,
-    nodes: &'a [u8],
-    code: &'a [u8],
+    node_count: usize,
+    code: &'a [[u8; 5]],
     pub(crate) layout: Vec<layout::NodeLayout>,
 }
 #[derive(Clone, Copy)]
@@ -45,13 +45,12 @@ impl Default for VmBudget {
 }
 
 pub type OpHandler = fn(&mut VmFrame<'_>, u32) -> Result<(), CoreFault>;
-pub struct OpcodeTable(&'static [Option<OpHandler>]);
+pub struct OpcodeTable(&'static [OpHandler]);
 impl OpcodeTable {
     fn handler(&self, op: u8) -> Result<OpHandler, CoreFault> {
         self.0
             .get(usize::from(op))
             .copied()
-            .flatten()
             .ok_or(CoreFault::UnsupportedOpcode)
     }
 }
@@ -143,20 +142,21 @@ impl KeyIndex {
 
     #[inline]
     fn lookup(&self, key: u128) -> Option<u32> {
-        let len = self.slots.len();
-        if len == 0 {
-            return None;
-        }
-        let mask = len - 1;
+        self.probe(key, self.slots.len().checked_sub(1)?).ok()
+    }
+
+    /// Return the dense index on a hit or the first vacant slot on a miss.
+    #[inline]
+    fn probe(&self, key: u128, mask: usize) -> Result<u32, usize> {
         let mut pos = Self::mix(key) & mask;
         loop {
             let slot = self.slots[pos];
             if slot == 0 {
-                return None;
+                return Err(pos);
             }
             let idx = slot - 1;
             if self.keys[idx as usize] == key {
-                return Some(idx);
+                return Ok(idx);
             }
             pos = (pos + 1) & mask;
         }
@@ -167,21 +167,14 @@ impl KeyIndex {
         if (self.keys.len() + 1) * 10 >= self.slots.len() * 7 {
             self.grow();
         }
-        let mask = self.slots.len() - 1;
-        let mut pos = Self::mix(key) & mask;
-        loop {
-            let slot = self.slots[pos];
-            if slot == 0 {
+        match self.probe(key, self.slots.len() - 1) {
+            Ok(idx) => (idx, false),
+            Err(pos) => {
                 let idx = self.keys.len() as u32;
                 self.keys.push(key);
                 self.slots[pos] = idx + 1;
-                return (idx, true);
+                (idx, true)
             }
-            let idx = slot - 1;
-            if self.keys[idx as usize] == key {
-                return (idx, false);
-            }
-            pos = (pos + 1) & mask;
         }
     }
 }
@@ -213,11 +206,6 @@ impl<V> KeyTable<V> {
     }
 
     #[inline]
-    pub fn get_index(&self, key: u128) -> Option<u32> {
-        self.index.lookup(key)
-    }
-
-    #[inline]
     pub fn get(&self, key: u128) -> Option<&V> {
         self.index.lookup(key).map(|i| &self.values[i as usize])
     }
@@ -245,16 +233,12 @@ impl<V> KeyTable<V> {
     pub fn values(&self) -> &[V] {
         &self.values
     }
-
-    #[inline]
-    pub fn iter(&self) -> impl Iterator<Item = (u128, &V)> {
-        self.index.keys.iter().copied().zip(self.values.iter())
-    }
 }
 
 impl KeyTable<usize> {
     #[inline]
-    pub fn bump(&mut self, key: u128) {
+    pub fn bump_pair(&mut self, hi: u32, lo: u32) {
+        let key = (u128::from(hi) << 32) | u128::from(lo);
         let (idx, inserted) = self.index.insert(key);
         if inserted {
             self.values.push(1);
@@ -264,14 +248,12 @@ impl KeyTable<usize> {
     }
 
     #[inline]
-    pub fn bump_pair(&mut self, hi: u32, lo: u32) {
-        self.bump((u128::from(hi) << 32) | u128::from(lo));
-    }
-
-    #[inline]
     pub fn iter_pairs(&self) -> impl Iterator<Item = (u32, u32, usize)> + '_ {
-        self.iter()
-            .map(|(raw, &count)| ((raw >> 32) as u32, raw as u32, count))
+        self.index
+            .keys
+            .iter()
+            .zip(&self.values)
+            .map(|(&raw, &count)| ((raw >> 32) as u32, raw as u32, count))
     }
 }
 

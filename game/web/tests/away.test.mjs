@@ -10,7 +10,7 @@ test('the keeper captures queued worlds at capture time and persists each in one
   const storage = { get: async n => blobs.get(n), drop: async n => blobs.delete(n), close() {},
     async put(n, bytes) { if (finish) await finish; blobs.set(n, bytes); } };
   const keeper = await page({}, { save: 'world', settings: 'settings' }, storage);
-  const controls = keeper.controls({ request: async () => { captures.push(now); return { bytes: [now], wall: now }; }, held: new Set(), contacts: new Map() });
+  const controls = keeper.controls({ request: async () => { captures.push(now); return { bytes: [now], wall: now }; } });
   let release; finish = new Promise(r => { release = r; });
   const first = controls.keep(); await turns();
   now = 2; const second = controls.keep(); await turns();

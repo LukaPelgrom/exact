@@ -299,7 +299,8 @@ fn walk(file: &mut File, scope: &Scope, seen: Option<&mut Seen>) -> Result<(), S
         sources,
         modules,
         view_events: _,
-        tests,
+        // Test operands are literals or paths in the running app.
+        tests: _,
         properties,
         launch: _,
         components,
@@ -406,13 +407,6 @@ fn walk(file: &mut File, scope: &Scope, seen: Option<&mut Seen>) -> Result<(), S
                     }
                     _ => r.expr(&mut field.value)?,
                 }
-            }
-        }
-    }
-    for test in tests {
-        for step in &mut test.steps {
-            if let Step::ExpectState { value, .. } = step {
-                r.expr(value)?;
             }
         }
     }

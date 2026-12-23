@@ -4,6 +4,31 @@ The [Hello example](https://github.com/expo/exact/tree/main/apps/hello) displays
 
 If you already use Exact 2, keep that checkout and [start in a separate directory](migrate.md).
 
+To have a coding agent build an app, replace the first line of this prompt with your idea.
+
+```prompt Build an app with Exact
+Build this app with Exact: <describe the app and the platforms it runs on>.
+
+Read https://exact.expo.dev/docs/start.md and follow it to install `exact` and create the app's directory. Ask before installing any missing tools.
+
+Read https://exact.expo.dev/docs/agents/contract-card.md before writing Contract. It lists every function, tag and test step. Look up unfamiliar names with `cargo run --locked -p contract -- vocab <name>` in the Exact clone.
+
+Write the views, state and actions in `app.contract`:
+- Write an element as `button "Add" press=add testId="add"`. Indent its children by two spaces under a line that ends with `:`.
+- Build a record by its type's name, as in `Item(id=1, name="Milk", done=false)`. Copy one with changes as `item with { done: true }`.
+- Use `persist` only for a number, string or bool, or an option or list of them, in the root component. Linux resets these settings at launch. To keep records across launches, see https://exact.expo.dev/docs/learn/data.md. Collections run on macOS and Linux. On iOS they require a signed-in account. The web and Android refuse them.
+- Give every control, and every value a test reads, a `testId`.
+
+Build one feature at a time. After each one:
+1. Run `exact check` and fix every error. For an example of an error, find its ID's prefix, such as `type-`, in https://exact.expo.dev/docs/reference/compiler-diagnostics.md.
+2. On macOS or Linux, add a test to `app.test.contract` and run `exact test`.
+3. On macOS or Linux, run `exact verify`, which walks the app's screens, URLs and requests.
+
+At the end, run `exact fmt --canonical`, then `exact check <platform>` for each of `web`, `ios`, `macos`, `android` and `linux` that the app runs on. On macOS or Linux, rerun `exact test` and `exact verify`. Report what each command printed and explain any claim that `exact verify` lists as false or unknown.
+
+Show me the files to edit and how to open the app on each platform. Use `exact dev` for the web, iOS, macOS and Linux. For Android, Windows and the terminal, follow the platform guides at https://exact.expo.dev/docs/platforms.md.
+```
+
 ## Install Exact
 
 Exact builds from source. Install [Git](https://git-scm.com), [rustup](https://rustup.rs/) and the version of [Bun](https://bun.com/) in [package.json](https://github.com/expo/exact/blob/main/package.json). You also need a C compiler and linker. On Windows, install the [C++ build tools](platforms/windows.md#install-the-tools) and run the shell commands in Git Bash.
@@ -22,7 +47,7 @@ exact setup
 
 The first `cargo` command makes `rustup` fetch the Rust version that [rust-toolchain.toml](https://github.com/expo/exact/blob/main/rust-toolchain.toml) pins. The install takes several minutes and puts `exact` in Cargo's `bin` directory, which `rustup` adds to your `PATH`. Keep the clone because `exact` uses its sources to build apps. To update, run `git pull` in the clone and repeat the `bun install` and `cargo install` commands.
 
-`exact setup` checks for the main build tools on this computer. On a Mac with Xcode and the Android SDK, the platform list looks like this.
+`exact setup` checks for the main build tools on this computer. On a Mac with Xcode selected and the Android SDK installed, the platform list looks like this.
 
 ```text
 setup (aarch64-apple-darwin)
@@ -185,4 +210,6 @@ See the [command reference](../../@main/cli/REFERENCE.md) or run `exact help bui
 - [Learn Contract: a guide for humans](contract.md)
 - [Build a website](../../@main/web/AUTHORING.md)
 - [Choose a platform](platforms/index.md)
-- [Explore the Notes app](../../@main/apps/notes/README.md)
+- Copy a [recipe](recipes.md) for a common task, such as tabs, a form or a timer
+- Explore an example: [Notes](notes.md), [Shop](shop.md), [Stocktake](../../@main/apps/stocktake/README.md) or [server-driven UI](sdui.md)
+- Pick a color from a photo in [Frame](frame.md), crop an avatar in [Badge](badge.md) or search for a station in [Caltrain](caltrain.md)

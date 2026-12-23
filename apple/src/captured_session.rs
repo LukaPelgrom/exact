@@ -95,3 +95,46 @@ macro_rules! core_entries {
         );
     };
 }
+
+// Share only the C signature. Some entries allow queued to overlap an input,
+// so each body controls when it reads the records and borrows or clears the flag.
+// Stale input and decoding failures both leave the flag clear.
+#[doc(hidden)]
+#[macro_export]
+macro_rules! shown_posts {
+    (|$raw:ident, $target:ident, $shown:ident, $queued:ident| $(
+        $(#[$attr:meta])*
+        $vis:vis unsafe fn $name:ident($($arg:ident: $ty:ty),* $(,)?) $body:block
+    )+) => {$(
+        $(#[$attr])*
+        $vis unsafe extern "C" fn $name(
+            $raw: *mut core::ffi::c_void,
+            $target: *const Target,
+            $shown: *const ShownIdentity,
+            $($arg: $ty,)*
+            $queued: *mut bool,
+        ) -> bool $body
+    )+};
+}
+
+// Boundary calls have different idle, stale and refusal values. Keep each
+// fallback at its call site and evaluate it only when the guard fails.
+#[doc(hidden)]
+#[macro_export]
+macro_rules! let_or_return {
+    ($pattern:pat = $value:expr => $fallback:expr) => {
+        let $pattern = $value else {
+            return $fallback;
+        };
+    };
+}
+
+#[doc(hidden)]
+#[macro_export]
+macro_rules! return_if {
+    ($condition:expr => $fallback:expr) => {
+        if $condition {
+            return $fallback;
+        }
+    };
+}

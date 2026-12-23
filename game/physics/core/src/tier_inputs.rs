@@ -35,6 +35,23 @@ pub(crate) trait Indexed: exact_game_core::Stored + Copy {
     fn same(p: &Proxy, now: Option<Self>) -> bool;
 }
 
+/// The root that owns `e` and the pose of `e` in its frame. A pose on the path
+/// is checked only where a root owns it: one no body owns is the collide
+/// crate's, which may scale a box.
+pub(crate) fn owner(w: &World, e: Entity) -> Result<Option<(Entity, Pose)>, StepError> {
+    let mut local = Ok(Pose::IDENTITY);
+    let mut root = e;
+    while !w.has::<Rigid>(root) {
+        let Some(parent) = w.parent(root) else {
+            return Ok(None);
+        };
+        let pose = w.get::<Transform>(root).map_or(Pose::IDENTITY, |p| p.0);
+        local = local.and_then(|local| rigid_pose(pose).map(|pose| pose.compose(local)));
+        root = parent;
+    }
+    Ok(Some((root, local?)))
+}
+
 fn root(p: &Proxy) -> bool {
     p.id == p.body.id
 }

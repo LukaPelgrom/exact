@@ -1,8 +1,8 @@
 //! Wharf in a window on the Metal executor:
-//! `cargo run -p exact-game-native --example wharf-metal`. The game's shader
-//! bundle is `wharf.shaders` beside the executable (gpu/census README, "A game's
-//! shader bundle"); nothing is compiled from source. The arrow keys or A and D
-//! move the crane, and Space, S or the down arrow drops a crate.
+//! `cargo run -p exact-game-native --example wharf-metal`. The example loads
+//! `wharf.shaders` beside the executable. See "A game's shader bundle" in
+//! `game/tools/gpu-census/README.md` for the bake command and manifest pin.
+//! The arrow keys or A and D move the crane, and Space, S or the down arrow drops a crate.
 //!
 //! It calls the Metal screen's entry in every build, and so draws on the Metal
 //! executor or refuses: with no bundle beside it, a run that draws refuses the

@@ -1,26 +1,36 @@
 //! Tests for confined directory traversal, embedded rustls HTTP/TLS client
 //! enforcement, and `exact-trust` bridge verification/persistence (LLP 1193).
 use exact_toolchain::http::{get_bounded, get_bounded_optional, validate_origin_url};
-use exact_toolchain::local::{directory, read_confined, read_confined_optional};
-use exact_toolchain::release::{read_record, signed_message, ReleaseHead};
-use exact_toolchain::trust_bridge::{
-    bootstrap_trust, load_state, save_state, verify_and_persist_update, verify_head_against_targets,
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::TcpListener;
+use std::thread;
+use std::time::Duration;
+
+#[cfg(unix)]
+use exact_toolchain::{
+    local::{directory, read_confined, read_confined_optional, CWD},
+    release::{read_record, signed_message, ReleaseHead},
+    trust_bridge::{
+        bootstrap_trust, load_state, save_state, verify_and_persist_update,
+        verify_head_against_targets,
+    },
 };
+#[cfg(unix)]
 use exact_trust::{
     encode_envelope, key_id, serialize_root, serialize_targets, serialize_timestamp, sha256_bytes,
     FreshnessPolicy, PublicKeyEntry, RoleKeys, RootMetadata, SignatureEntry, TargetsMetadata,
     TimestampMetadata, TrustState, DEFAULT_AUTOMATED_MAX_AGE, MAX_SIGNED_HEAD_AGE,
 };
+#[cfg(unix)]
 use ring::signature::{Ed25519KeyPair, KeyPair};
-use rustix::fs::CWD;
-use std::fs::{self, File};
-use std::io::{Read, Write};
-use std::net::TcpListener;
-use std::os::unix::fs::symlink;
-use std::path::Path;
-use std::thread;
-use std::time::Duration;
+#[cfg(unix)]
+use std::{
+    fs::{self, File},
+    os::unix::fs::symlink,
+    path::Path,
+};
 
+#[cfg(unix)]
 fn write_app_pin(app: &Path) {
     fs::write(
         app.join("app.json"),
@@ -29,6 +39,7 @@ fn write_app_pin(app: &Path) {
     .unwrap();
 }
 
+#[cfg(unix)]
 #[test]
 fn seeded_confined_read_refuses_intermediate_and_leaf_symlinks_and_parent_traversal() {
     let dir = tempfile::tempdir().unwrap();
@@ -221,6 +232,7 @@ fn embedded_http_client_refuses_redirects_and_oversized_bodies_without_curl() {
     server.join().unwrap();
 }
 
+#[cfg(unix)]
 #[test]
 fn seeded_trust_bridge_persists_root_rotation_before_targets_refusal() {
     let kp = |seed: u8| Ed25519KeyPair::from_seed_unchecked(&[seed; 32]).unwrap();
@@ -447,6 +459,7 @@ fn seeded_trust_bridge_persists_root_rotation_before_targets_refusal() {
     .is_none());
 }
 
+#[cfg(unix)]
 #[test]
 fn seeded_live_http_updater_refuses_500_on_root_and_persists_root_when_timestamp_fails() {
     let kp = |seed: u8| Ed25519KeyPair::from_seed_unchecked(&[seed; 32]).unwrap();
@@ -482,76 +495,6 @@ fn seeded_live_http_updater_refuses_500_on_root_and_persists_root_when_timestamp
         }
     };
 
-    // 1. Verify get_bounded_optional maps ONLY HTTP 404 to Ok(None), while 500/403 refuse.
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let addr = listener.local_addr().unwrap();
-    let srv = thread::spawn(move || {
-        for _ in 0..3 {
-            let (mut s, _) = listener.accept().unwrap();
-            let mut buf = [0u8; 512];
-            let n = s.read(&mut buf).unwrap_or(0);
-            let req = String::from_utf8_lossy(&buf[..n]);
-            let resp = if req.starts_with("GET /404 ") {
-                "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-            } else if req.starts_with("GET /500 ") {
-                "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-            } else {
-                "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-            };
-            let _ = s.write_all(resp.as_bytes());
-        }
-    });
-    let base = format!("http://{addr}");
-    assert!(get_bounded_optional(
-        &format!("{base}/404"),
-        "404",
-        64,
-        Duration::from_secs(5),
-        "unavail",
-        "bounds",
-        true,
-        None,
-    )
-    .unwrap()
-    .is_none());
-    assert_eq!(
-        get_bounded_optional(
-            &format!("{base}/500"),
-            "500",
-            64,
-            Duration::from_secs(5),
-            "unavail",
-            "bounds",
-            true,
-            None,
-        )
-        .unwrap_err()
-        .code,
-        "unavail"
-    );
-    assert_eq!(
-        get_bounded_optional(
-            &format!("{base}/403"),
-            "403",
-            64,
-            Duration::from_secs(5),
-            "unavail",
-            "bounds",
-            true,
-            None,
-        )
-        .unwrap_err()
-        .code,
-        "unavail"
-    );
-    srv.join().unwrap();
-
-    // 2. End-to-end live `update_in_cache` over HTTP:
-    //    (a) root.2.txt returns 500 -> update MUST fail (never skips revocation).
-    //    (b) root.2.txt returns 200 (revoking old key) and timestamp.txt returns 500 ->
-    //        update fails AND root.2.txt MUST already be persisted in .exact/trust-state.json!
-    //    (c) app marked `toolchainTrustMigrated: true` with missing trust-state.json ->
-    //        refuses `toolchain.trust-downgrade` (never falls back to legacy!).
     let (r1, r2, t_old, t_new, ts_k, head_k) = (kp(61), kp(62), kp(63), kp(64), kp(65), kp(66));
     let head_pub_hex: String = head_k
         .public_key()
@@ -767,21 +710,36 @@ fn seeded_live_http_updater_refuses_500_on_root_and_persists_root_when_timestamp
         "toolchain.trust-refused"
     );
     assert!(!bad_app.join(".exact/trust-state.json").exists());
+}
 
-    // Case (e): HTTP 200 body truncated shorter than Content-Length refuses origin-truncated!
-    let l4 = TcpListener::bind("127.0.0.1:0").unwrap();
-    let a4 = l4.local_addr().unwrap();
-    let s4 = thread::spawn(move || {
-        let (mut s, _) = l4.accept().unwrap();
-        let mut buf = [0u8; 512];
-        let _ = s.read(&mut buf);
-        let _ = s
-            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\nConnection: close\r\n\r\nshort");
+#[test]
+fn optional_http_only_treats_not_found_as_absent() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = thread::spawn(move || {
+        for (status, length, body) in [
+            ("404 Not Found", 0, ""),
+            ("500 Internal Server Error", 0, ""),
+            ("403 Forbidden", 0, ""),
+            ("200 OK", 100, "short"),
+        ] {
+            let (mut stream, _) = listener.accept().unwrap();
+            for line in BufReader::new(&stream).lines() {
+                if line.unwrap().is_empty() {
+                    break;
+                }
+            }
+            write!(
+                stream,
+                "HTTP/1.1 {status}\r\nContent-Length: {length}\r\nConnection: close\r\n\r\n{body}"
+            )
+            .unwrap();
+        }
     });
-    assert_eq!(
+    let get = |path: &str| {
         get_bounded_optional(
-            &format!("http://{a4}/short"),
-            "short",
+            &format!("http://{addr}/{path}"),
+            path,
             1024,
             Duration::from_secs(5),
             "unavail",
@@ -789,13 +747,16 @@ fn seeded_live_http_updater_refuses_500_on_root_and_persists_root_when_timestamp
             true,
             None,
         )
-        .unwrap_err()
-        .code,
-        "toolchain.origin-truncated"
-    );
-    s4.join().unwrap();
+    };
+    assert!(get("404").unwrap().is_none());
+    for code in ["500", "403"] {
+        assert_eq!(get(code).unwrap_err().code, "unavail");
+    }
+    assert_eq!(get("short").unwrap_err().code, "toolchain.origin-truncated");
+    server.join().unwrap();
 }
 
+#[cfg(unix)]
 #[test]
 fn trust_publish_init_rotate_and_dual_publish_bridge_verify_end_to_end() {
     use exact_toolchain::{

@@ -86,10 +86,16 @@ func macPaintMatches(_ row: ExactScenePaint?, _ p: ExactScenePaint?) -> Bool {
     return layer
   }
 
-  private func roundedBoxPath(
-    _ rect: CGRect, _ c0: (CGFloat, CGFloat), _ c1: (CGFloat, CGFloat),
-    _ c2: (CGFloat, CGFloat), _ c3: (CGFloat, CGFloat)
-  ) -> CGPath {
+  func path(in rect: CGRect, inner: Bool = false) -> CGPath {
+    func corner(_ index: Int, _ dx: CGFloat, _ dy: CGFloat) -> (CGFloat, CGFloat) {
+      let rx = CGFloat(self.x[index])
+      let ry = CGFloat(self.y[index])
+      return inner ? (max(0, rx - dx), max(0, ry - dy)) : (rx, ry)
+    }
+    let c0 = corner(0, left, top)
+    let c1 = corner(1, right, top)
+    let c2 = corner(2, right, bottom)
+    let c3 = corner(3, left, bottom)
     let (x, y, w, h) = (rect.minX, rect.minY, rect.width, rect.height)
     let f = min(
       1, w / max(0.001, max(c0.0 + c1.0, c3.0 + c2.0)),
@@ -111,22 +117,6 @@ func macPaintMatches(_ row: ExactScenePaint?, _ p: ExactScenePaint?) -> Bool {
     p.addCurve(to: pt(x + r0x, y), control1: pt(x, y + r0y * m), control2: pt(x + r0x * m, y))
     p.closeSubpath()
     return p
-  }
-
-  func outerPath(_ size: CGSize) -> CGPath {
-    roundedBoxPath(
-      CGRect(origin: .zero, size: size),
-      (CGFloat(x[0]), CGFloat(y[0])), (CGFloat(x[1]), CGFloat(y[1])),
-      (CGFloat(x[2]), CGFloat(y[2])), (CGFloat(x[3]), CGFloat(y[3])))
-  }
-
-  func innerPath(_ rect: CGRect) -> CGPath {
-    roundedBoxPath(
-      rect,
-      (max(0, CGFloat(x[0]) - left), max(0, CGFloat(y[0]) - top)),
-      (max(0, CGFloat(x[1]) - right), max(0, CGFloat(y[1]) - top)),
-      (max(0, CGFloat(x[2]) - right), max(0, CGFloat(y[2]) - bottom)),
-      (max(0, CGFloat(x[3]) - left), max(0, CGFloat(y[3]) - bottom)))
   }
 
   static func clear(_ layers: inout [CALayer]) {
@@ -178,9 +168,10 @@ func macPaintMatches(_ row: ExactScenePaint?, _ p: ExactScenePaint?) -> Bool {
 
     // Full path: rounded per-corner + per-side mitered border ring (matching `apple/swift/Style.swift`).
     let ring = CGMutablePath()
-    ring.addPath(outerPath(bounds.size))
+    ring.addPath(path(in: CGRect(origin: .zero, size: bounds.size)))
     if w > l + rt && h > t + b {
-      ring.addPath(innerPath(CGRect(x: l, y: t, width: w - l - rt, height: h - t - b)))
+      let inset = CGRect(x: l, y: t, width: w - l - rt, height: h - t - b)
+      ring.addPath(path(in: inset, inner: true))
     }
     let rgba = colors[first]
     if (0..<4).allSatisfy({ widths[$0] == 0 || colors[$0] == rgba }) {
@@ -286,7 +277,7 @@ func macPaintMatches(_ row: ExactScenePaint?, _ p: ExactScenePaint?) -> Bool {
       let shape = mask ?? MacBoxBorder.suppress(CAShapeLayer())
       if shape.frame != bounds { shape.frame = bounds }
       if shape.contentsScale != scale { shape.contentsScale = scale }
-      shape.path = border.outerPath(bounds.size)
+      shape.path = border.path(in: CGRect(origin: .zero, size: bounds.size))
       if layer.mask !== shape { layer.mask = shape }
       mask = shape
     } else if let mask {

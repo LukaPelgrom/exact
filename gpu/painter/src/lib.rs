@@ -39,6 +39,17 @@ pub struct Color {
     pub b: u8,
     pub a: u8,
 }
+impl Color {
+    fn premultiplied(self, alpha: f32) -> [f32; 4] {
+        let a = f32::from(self.a) / 255. * alpha.clamp(0., 1.);
+        [
+            f32::from(self.r) / 255. * a,
+            f32::from(self.g) / 255. * a,
+            f32::from(self.b) / 255. * a,
+            a,
+        ]
+    }
+}
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FillRule {
     NonZero,

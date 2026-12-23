@@ -6,21 +6,25 @@ use crate::no_std_prelude::*;
 use crate::{FragmentId, NodeKey};
 
 pub trait PageKey {
+    const U32_KEY: bool;
     fn slot(&self) -> u128;
 }
 impl PageKey for u32 {
+    const U32_KEY: bool = true;
     #[inline(always)]
     fn slot(&self) -> u128 {
         u128::from(*self)
     }
 }
 impl PageKey for FragmentId {
+    const U32_KEY: bool = true;
     #[inline(always)]
     fn slot(&self) -> u128 {
         u128::from(self.0)
     }
 }
 impl PageKey for NodeKey {
+    const U32_KEY: bool = false;
     #[inline(always)]
     fn slot(&self) -> u128 {
         (u128::from(self.generation) << 32) | u128::from(self.index)
@@ -28,6 +32,7 @@ impl PageKey for NodeKey {
 }
 
 impl PageKey for crate::SceneKey {
+    const U32_KEY: bool = false;
     #[inline(always)]
     fn slot(&self) -> u128 {
         (u128::from(self.1) << 64) | self.0.slot()
@@ -87,16 +92,33 @@ pub struct Pages<V> {
     live: usize,
     /// Live entries on overflow pages (`number >= PRIMARY_LIMIT`).
     overflow: usize,
+    /// The primary page number and page index a lookup last resolved: a box's tables
+    /// are read many times in a row on one page. `remove_page` forgets it.
+    recent: core::cell::Cell<(u32, u32)>,
+    /// Initial slot capacity for the first page pushed into this table.
+    first_cap: u16,
 }
+
+/// No primary page number: they are below `PRIMARY_LIMIT`.
+const NO_RECENT: (u32, u32) = (u32::MAX, 0);
 
 impl<V> Default for Pages<V> {
     fn default() -> Self {
+        Self::with_first_page_capacity(0)
+    }
+}
+
+impl<V> Pages<V> {
+    /// A table whose first page starts full size starts every page so.
+    pub(crate) fn with_first_page_capacity(cap: usize) -> Self {
         Self {
             index: PageIndex::default(),
             chunks: Vec::new(),
             pages: 0,
             live: 0,
             overflow: 0,
+            recent: core::cell::Cell::new(NO_RECENT),
+            first_cap: cap.min(PAGES_PER_CHUNK) as u16,
         }
     }
 }
@@ -127,6 +149,18 @@ impl PageIndex {
 }
 
 impl<V> Pages<V> {
+    /// The index of a primary page, through the page last resolved.
+    #[inline(always)]
+    fn primary_index(&self, number: u128) -> Option<usize> {
+        let (recent, index) = self.recent.get();
+        if u128::from(recent) == number {
+            return Some(index as usize);
+        }
+        let index = self.index.get(number)?;
+        self.recent.set((number as u32, index as u32));
+        Some(index)
+    }
+
     #[inline(always)]
     fn page(&self, index: usize) -> &Page<V> {
         &self.chunks[index / PAGES_PER_CHUNK][index % PAGES_PER_CHUNK]
@@ -137,42 +171,78 @@ impl<V> Pages<V> {
         &mut self.chunks[index / PAGES_PER_CHUNK][index % PAGES_PER_CHUNK]
     }
 
+    /// The page index and slot of a key's live entry. An overflow key's slot may be
+    /// empty.
     #[inline(always)]
-    pub fn get(&self, key: &impl PageKey) -> Option<&V> {
-        let slot = key.slot();
+    fn locate(&self, slot: u128) -> Option<(usize, usize)> {
         if let Some((pnum, at, tag)) = split_primary(slot) {
-            if let Some(i) = self.index.get(pnum) {
+            if let Some(i) = self.primary_index(pnum) {
                 let page = self.page(i);
-                if let Some(Some(val)) = page.slots.get(at) {
-                    if page.tag_at(at) == tag {
-                        return Some(val);
-                    }
+                if page.slots.get(at).is_some_and(Option::is_some) && page.tag_at(at) == tag {
+                    return Some((i, at));
                 }
             }
             if tag == 0 || self.overflow == 0 {
                 return None;
             }
         }
-        let (i, at) = self.index.place(slot)?;
+        self.index.place(slot)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn get_overflow(&self, slot: u128) -> Option<&V> {
+        let (i, at) = self.locate(slot)?;
         self.page(i).slots.get(at)?.as_ref()
     }
 
+    #[cold]
+    #[inline(never)]
+    fn get_mut_overflow(&mut self, slot: u128) -> Option<&mut V> {
+        let (i, at) = self.locate(slot)?;
+        self.page_mut(i).slots.get_mut(at)?.as_mut()
+    }
+
     #[inline(always)]
-    pub fn get_mut(&mut self, key: &impl PageKey) -> Option<&mut V> {
+    pub fn get<K: PageKey>(&self, key: &K) -> Option<&V> {
         let slot = key.slot();
+        if K::U32_KEY {
+            let s = slot as u32;
+            let i = self.primary_index(u128::from(s >> 8))?;
+            return self.page(i).slots.get((s & 255) as usize)?.as_ref();
+        }
         if let Some((pnum, at, tag)) = split_primary(slot) {
-            if let Some(i) = self.index.get(pnum) {
-                let page = self.page(i);
-                if page.slots.get(at).is_some_and(Option::is_some) && page.tag_at(at) == tag {
-                    return self.page_mut(i).slots[at].as_mut();
-                }
-            }
             if tag == 0 || self.overflow == 0 {
+                let i = self.primary_index(pnum)?;
+                let page = self.page(i);
+                if (tag == 0 && page.tags.is_empty()) || page.tag_at(at) == tag {
+                    return page.slots.get(at)?.as_ref();
+                }
                 return None;
             }
         }
-        let (i, at) = self.index.place(slot)?;
-        self.page_mut(i).slots.get_mut(at)?.as_mut()
+        self.get_overflow(slot)
+    }
+
+    #[inline(always)]
+    pub fn get_mut<K: PageKey>(&mut self, key: &K) -> Option<&mut V> {
+        let slot = key.slot();
+        if K::U32_KEY {
+            let s = slot as u32;
+            let i = self.primary_index(u128::from(s >> 8))?;
+            return self.page_mut(i).slots.get_mut((s & 255) as usize)?.as_mut();
+        }
+        if let Some((pnum, at, tag)) = split_primary(slot) {
+            if tag == 0 || self.overflow == 0 {
+                let i = self.primary_index(pnum)?;
+                let page = self.page_mut(i);
+                if (tag == 0 && page.tags.is_empty()) || page.tag_at(at) == tag {
+                    return page.slots.get_mut(at)?.as_mut();
+                }
+                return None;
+            }
+        }
+        self.get_mut_overflow(slot)
     }
 
     /// `get` as one body for each table and key: for a caller off a solver's path, which
@@ -188,6 +258,7 @@ impl<V> Pages<V> {
         self.get_mut(key)
     }
 
+    #[cold]
     #[inline(never)]
     fn entry_overflow(&mut self, slot: u128) -> &mut Option<V> {
         let number = slot >> 8;
@@ -214,18 +285,22 @@ impl<V> Pages<V> {
             return self.entry_overflow(slot);
         };
         if tag != 0 && self.overflow != 0 {
+            core::hint::cold_path();
             if let Some((oi, oat)) = self.index.place(slot) {
                 if self.page(oi).slots.get(oat).is_some_and(Option::is_some) {
                     return &mut self.page_mut(oi).slots[oat];
                 }
             }
         }
-        let i = self.index.get(pnum).unwrap_or_else(|| self.push_page(pnum));
+        let i = self
+            .primary_index(pnum)
+            .unwrap_or_else(|| self.push_page(pnum));
         let occupied = {
             let page = self.page(i);
             (at < page.slots.len() && page.slots[at].is_some()).then(|| page.tag_at(at))
         };
         if let Some(stored) = occupied {
+            core::hint::cold_path();
             if stored == tag {
                 return &mut self.page_mut(i).slots[at];
             }
@@ -251,23 +326,9 @@ impl<V> Pages<V> {
 
     pub fn get_or_insert_with(&mut self, key: impl PageKey, make: impl FnOnce() -> V) -> &mut V {
         let slot = key.slot();
-        if let Some((pnum, at, tag)) = split_primary(slot) {
-            if let Some(i) = self.index.get(pnum) {
-                let page = self.page(i);
-                if page.slots.get(at).is_some_and(Option::is_some) && page.tag_at(at) == tag {
-                    return self.page_mut(i).slots[at].as_mut().unwrap();
-                }
-            }
-            if tag != 0 && self.overflow != 0 {
-                if let Some((oi, oat)) = self.index.place(slot) {
-                    if self.page(oi).slots.get(oat).is_some_and(Option::is_some) {
-                        return self.page_mut(oi).slots[oat].as_mut().unwrap();
-                    }
-                }
-            }
-        } else if let Some((oi, oat)) = self.index.place(slot) {
-            if self.page(oi).slots.get(oat).is_some_and(Option::is_some) {
-                return self.page_mut(oi).slots[oat].as_mut().unwrap();
+        if let Some((i, at)) = self.locate(slot) {
+            if self.page(i).slots.get(at).is_some_and(Option::is_some) {
+                return self.page_mut(i).slots[at].as_mut().unwrap();
             }
         }
         let value = make();
@@ -288,10 +349,32 @@ impl<V> Pages<V> {
     /// Insert into a slot known to be empty, constructing the value directly inside
     /// the destination slot to avoid intermediate stack copies of large fragments.
     #[inline]
-    pub(crate) fn insert_fresh_with(&mut self, key: impl PageKey, make: impl FnOnce() -> V) {
+    pub(crate) fn insert_fresh_with<K: PageKey>(&mut self, key: K, make: impl FnOnce() -> V) {
         let slot = key.slot();
+        if K::U32_KEY {
+            let s = slot as u32;
+            let pnum = u128::from(s >> 8);
+            let at = (s & 255) as usize;
+            let i = self
+                .primary_index(pnum)
+                .unwrap_or_else(|| self.push_page(pnum));
+            let page = &mut self.chunks[i / PAGES_PER_CHUNK][i % PAGES_PER_CHUNK];
+            if at == page.slots.len() {
+                page.slots.push(Some(make()));
+            } else {
+                if at >= page.slots.len() {
+                    page.slots.resize_with(at + 1, || None);
+                }
+                page.slots[at] = Some(make());
+            }
+            page.live += 1;
+            self.live += 1;
+            return;
+        }
         if let Some((pnum, at, tag)) = split_primary(slot) {
-            let i = self.index.get(pnum).unwrap_or_else(|| self.push_page(pnum));
+            let i = self
+                .primary_index(pnum)
+                .unwrap_or_else(|| self.push_page(pnum));
             let page = &mut self.chunks[i / PAGES_PER_CHUNK][i % PAGES_PER_CHUNK];
             if at == page.slots.len() {
                 page.slots.push(Some(make()));
@@ -332,32 +415,28 @@ impl<V> Pages<V> {
         key: &impl PageKey,
         predicate: impl FnOnce(&V) -> bool,
     ) -> Option<V> {
-        let slot = key.slot();
-        if let Some((pnum, at, tag)) = split_primary(slot) {
-            if let Some(i) = self.index.get(pnum) {
-                let page = &mut self.chunks[i / PAGES_PER_CHUNK][i % PAGES_PER_CHUNK];
-                if page.slots.get(at).is_some_and(Option::is_some) && page.tag_at(at) == tag {
-                    let value = page.slots[at].take_if(|value| predicate(value))?;
-                    self.live -= 1;
-                    page.live -= 1;
-                    if page.live == 0 {
-                        self.remove_page(i, pnum);
-                    }
-                    return Some(value);
-                }
-            }
-            if tag == 0 || self.overflow == 0 {
-                return None;
-            }
-        }
-        let (i, at) = self.index.place(slot)?;
+        self.vacate(key, |slot| slot.take_if(|value| predicate(value)))
+    }
+
+    /// Empties the slot of `key` unless `take` returns nothing. `take` leaves the slot
+    /// empty when it returns what it read there.
+    #[inline]
+    pub(crate) fn vacate<R>(
+        &mut self,
+        key: &impl PageKey,
+        take: impl FnOnce(&mut Option<V>) -> Option<R>,
+    ) -> Option<R> {
+        let (i, at) = self.locate(key.slot())?;
         let page = &mut self.chunks[i / PAGES_PER_CHUNK][i % PAGES_PER_CHUNK];
-        let value = page.slots.get_mut(at)?.take_if(|value| predicate(value))?;
+        let value = take(page.slots.get_mut(at)?)?;
         self.live -= 1;
-        self.overflow -= 1;
         page.live -= 1;
+        let number = page.number;
+        if number >= PRIMARY_LIMIT {
+            self.overflow -= 1;
+        }
         if page.live == 0 {
-            self.remove_page(i, slot >> 8);
+            self.remove_page(i, number);
         }
         Some(value)
     }
@@ -426,11 +505,14 @@ impl<V> Pages<V> {
     }
 }
 
-/// Membership marks for a turn. Low node indices use chunked generation-tagged pages
-/// so recycled generations stay O(1); colliding generations and high indices fall back
-/// to the chunked 64-bit radix tree without rehashing.
+/// Membership marks for a turn. Up to `INLINE_MARKS` keys live inline with no
+/// heap allocation; larger sets spill to chunked generation-tagged pages so
+/// recycled generations stay O(1), with a 64-bit radix tree for colliding
+/// generations and high indices.
 #[derive(Default)]
 pub struct NodeMarks {
+    inline: [NodeKey; INLINE_MARKS],
+    inline_len: u8,
     dense: Vec<Option<Box<MarkPage>>>,
     touched: Vec<u8>,
     chunks: Vec<Vec<Mark>>,
@@ -438,6 +520,8 @@ pub struct NodeMarks {
     count: usize,
 }
 
+const INLINE_MARKS: usize = 8;
+const INLINE_SPILLED: u8 = u8::MAX;
 const MARKS_PER_CHUNK: usize = 256;
 const DENSE_MARK_PAGES: usize = 256;
 
@@ -482,8 +566,40 @@ impl NodeMarks {
         }
     }
 
+    #[cold]
+    #[inline(never)]
+    fn spill_inline(&mut self) {
+        let len = usize::from(self.inline_len);
+        self.inline_len = INLINE_SPILLED;
+        self.count = 0;
+        for i in 0..len {
+            let k = self.inline[i];
+            self.insert_spilled(k);
+        }
+    }
+
     #[inline]
     pub fn insert(&mut self, key: NodeKey) -> bool {
+        if self.inline_len != INLINE_SPILLED {
+            let len = usize::from(self.inline_len);
+            for &k in &self.inline[..len] {
+                if k == key {
+                    return false;
+                }
+            }
+            if len < INLINE_MARKS {
+                self.inline[len] = key;
+                self.inline_len = (len + 1) as u8;
+                self.count += 1;
+                return true;
+            }
+            self.spill_inline();
+        }
+        self.insert_spilled(key)
+    }
+
+    #[inline]
+    fn insert_spilled(&mut self, key: NodeKey) -> bool {
         let p = (key.index >> 8) as usize;
         if p < DENSE_MARK_PAGES {
             if p >= self.dense.len() {
@@ -571,6 +687,9 @@ impl NodeMarks {
 
     #[inline]
     pub fn contains(&self, key: &NodeKey) -> bool {
+        if self.inline_len != INLINE_SPILLED {
+            return self.inline[..usize::from(self.inline_len)].contains(key);
+        }
         let p = (key.index >> 8) as usize;
         if let Some(Some(page)) = self.dense.get(p) {
             let at = (key.index & 255) as usize;
@@ -593,8 +712,20 @@ impl NodeMarks {
         self.count == 0
     }
 
+    #[inline]
     pub fn clear(&mut self) {
+        let spilled = self.inline_len == INLINE_SPILLED;
+        self.inline_len = 0;
         self.count = 0;
+        if !spilled {
+            return;
+        }
+        self.clear_spilled();
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn clear_spilled(&mut self) {
         self.entries = 0;
         for p in self.touched.drain(..) {
             if let Some(Some(page)) = self.dense.get_mut(usize::from(p)) {
@@ -613,8 +744,20 @@ impl NodeMarks {
         }
     }
 
-    #[inline(never)]
+    #[inline]
     pub fn reclaim(&mut self, arena: &crate::FragmentArena) {
+        let spilled = self.inline_len == INLINE_SPILLED;
+        self.inline_len = 0;
+        self.count = 0;
+        if !spilled {
+            return;
+        }
+        self.reclaim_spilled(arena);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn reclaim_spilled(&mut self, arena: &crate::FragmentArena) {
         if self.dense.len() > 8 {
             self.touched.clear();
             arena.retire_values(core::mem::take(&mut self.dense));
@@ -622,27 +765,32 @@ impl NodeMarks {
         if self.chunks.len() > 8 {
             arena.retire_list(core::mem::take(&mut self.chunks));
         }
-        self.clear();
+        self.clear_spilled();
     }
 }
 
 impl<V> Pages<V> {
+    #[inline(never)]
+    #[cold]
     fn push_page(&mut self, number: u128) -> usize {
         let index = self.pages;
         if self.chunks.len() == index / PAGES_PER_CHUNK {
             let cap = if index == 0 { 4 } else { PAGES_PER_CHUNK };
             self.chunks.push(Vec::with_capacity(cap));
         }
-        let slots = if self
+        let cap = if self.pages == 0 || self.first_cap as usize == PAGES_PER_CHUNK {
+            usize::from(self.first_cap)
+        } else if self
             .chunks
             .last()
             .and_then(|c| c.last())
             .is_some_and(|prev| prev.number.checked_add(1) == Some(number) && prev.live >= 64)
         {
-            Vec::with_capacity(PAGES_PER_CHUNK)
+            PAGES_PER_CHUNK
         } else {
-            Vec::new()
+            0
         };
+        let slots = Vec::with_capacity(cap);
         self.chunks.last_mut().unwrap().push(Page {
             number,
             slots,
@@ -651,10 +799,14 @@ impl<V> Pages<V> {
         });
         self.pages += 1;
         self.index.insert(number, index);
+        if number < PRIMARY_LIMIT {
+            self.recent.set((number as u32, index as u32));
+        }
         index
     }
 
     fn remove_page(&mut self, index: usize, number: u128) {
+        self.recent.set(NO_RECENT);
         self.index.remove(number);
         let last_index = self.pages - 1;
         let last_page = self.chunks.last_mut().unwrap().pop().unwrap();

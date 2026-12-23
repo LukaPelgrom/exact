@@ -379,7 +379,7 @@ internal class LiveRegionTracker(
             if (node.children.isEmpty()) return false
             val maxSteps = scene.nodes.size.coerceAtLeast(1)
             val stack = ArrayList<SceneNode>(8)
-            val rootKids = node.children
+            val rootKids = if (PAINT_ORDER) node.readingChildren else node.children
             for (i in rootKids.size - 1 downTo 0) {
                 val child = scene.nodes[rootKids[i]] ?: continue
                 val gOpacity = transformFor?.invoke(child.id)?.opacity ?: 1f
@@ -394,7 +394,7 @@ internal class LiveRegionTracker(
                 val cur = stack.removeAt(stack.size - 1)
                 steps++
                 if (cur.isAxLive || cur.isAxLiveOff) return true
-                val kids = cur.children
+                val kids = if (PAINT_ORDER) cur.readingChildren else cur.children
                 for (i in kids.size - 1 downTo 0) {
                     val child = scene.nodes[kids[i]] ?: continue
                     val gOpacity = transformFor?.invoke(child.id)?.opacity ?: 1f

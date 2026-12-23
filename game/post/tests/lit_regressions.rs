@@ -11,7 +11,21 @@ use std::{cell::RefCell, rc::Rc};
 
 #[derive(Clone, Copy, Default, PartialEq, Debug, Data)]
 struct Mode(u32);
-components! { resources: [Mode], }
+/// Colours each pixel by its direction, which needs the camera and no depth.
+#[derive(Clone, Copy, Default, PartialEq, Debug, Data)]
+struct Haze;
+components! { resources: [Mode], looks: [Haze], }
+impl Effect for Haze {
+    const NAME: &'static str = "haze";
+    const GLOBALS: bool = true;
+    const FIELDS: &'static [SnippetField] = &[];
+    const WGSL: &'static str = r#"
+fn effect(colour: vec4f, depth: vec4f, size: vec2f, point: vec2f, p: array<vec4f, 8>) -> vec4f {
+    return vec4f(colour.rgb + abs(post_world_ray(point, depth.x).direction), 1.0);
+}
+"#;
+    fn parameters(&self, _: &mut Parameters) {}
+}
 struct Scene;
 impl Game for Scene {
     type Args = Mode;
@@ -31,6 +45,7 @@ impl Game for Scene {
         match w.resource::<Mode>().0 {
             1 => v.post(Grade::default()),
             2 => v.post(Outline::default()),
+            3 => v.post(Haze),
             _ => {}
         }
     }
@@ -143,8 +158,8 @@ fn transitions(lit: bool, initial: u32, post: Post) {
 #[test]
 fn depth_demand_changes_without_a_resize() {
     for lit in [true, false] {
-        for initial in [1, 0] {
-            transitions(lit, initial, Post::builtins().lit());
+        for initial in [1, 0, 3] {
+            transitions(lit, initial, Post::builtins().effect::<Haze>().lit());
         }
     }
 }
@@ -209,11 +224,15 @@ fn pixel_clear_check(_seed: Option<ClearSeed>) {
         let read = pixels(&mut gpu, &frame);
         assert_eq!(read.len(), 32 * 32 * 4);
         let red = read
-            .chunks_exact(4)
+            .as_chunks::<4>()
+            .0
+            .iter()
             .filter(|p| p[0] > 0 && p[1] == 0 && p[2] == 0 && p[3] == 255)
             .count();
         let green = read
-            .chunks_exact(4)
+            .as_chunks::<4>()
+            .0
+            .iter()
             .filter(|p| p[0] == 0 && p[1] > 0 && p[2] == 0 && p[3] == 255)
             .count();
         assert_eq!(

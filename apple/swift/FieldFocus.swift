@@ -1,6 +1,9 @@
 import UIKit
 
 @inline(__always) private func cancelPendingAutofocus<T>(_ host: T) {}
+@inline(__always) private func admitsFocus<T: UIView>(_ view: T) -> Bool {
+  !view.isHidden && view.isUserInteractionEnabled
+}
 
 extension SessionView {
   @inline(__always) private func selectEditorText<T>(_ id: T) {}
@@ -29,7 +32,7 @@ extension SessionView {
       field.canBecomeFirstResponder
     else { return false }
     let hierarchy = sequence(first: field as UIView, next: \.superview)
-    return hierarchy.allSatisfy { !$0.isHidden && $0.isUserInteractionEnabled }
+    return hierarchy.allSatisfy { admitsFocus($0) }
       && (field.isFirstResponder || field.becomeFirstResponder())
   }
 }

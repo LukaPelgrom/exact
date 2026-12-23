@@ -219,18 +219,28 @@ fn choice_wrappers(forest: &Forest, p: &Plan, group: Group) -> Option<[u32; 2]> 
     ])
 }
 
-fn single_when_wrapper(forest: &Forest, p: &Plan, region: u32) -> Option<(usize, u32)> {
-    let r = &p.regions[region as usize];
-    if r.kind != RegionKind::When {
+fn guard_site(forest: &Forest, p: &Plan, region: u32, branch: usize) -> Option<Site> {
+    let arm = p.regions[region as usize].arms.iter().nth(branch)?.0;
+    if !forest.arm_slots(arm).is_empty() {
         return None;
     }
-    let a0 = r.arms.start;
-    let empty = |b: u32| b >= r.arms.len || forest.tree.children(Group::Arm(a0 + b)).is_empty();
-    (0..r.arms.len).find_map(|b| {
-        (empty(1 - b) && forest.arm_slots(a0 + b).is_empty())
-            .then(|| single_node(forest, Group::Arm(a0 + b)).map(|id| (b as usize, id)))
-            .flatten()
-    })
+    only_site(&forest.tree, Group::Arm(arm))
+}
+
+pub(super) fn binding_value(
+    result: Result<Value, Trap>,
+    text: bool,
+    pc: usize,
+) -> Result<Option<Value>, Trap> {
+    match result {
+        Ok(v) if !text => Ok(Some(exact_core_eval::one_nan(v))),
+        Ok(v) if v.is_str() => Ok(Some(v)),
+        Err(e) if text && e.refused() => Ok(None),
+        result => Err(result.err().unwrap_or(Trap::TypeMismatch {
+            pc,
+            op: Opcode::Return,
+        })),
+    }
 }
 
 impl<G: Gate> Walk<'_, G> {
@@ -262,6 +272,7 @@ impl<G: Gate> Walk<'_, G> {
         let Some(arm) = p.regions[at.region as usize].arms.iter().nth(at.branch) else {
             return Ok(());
         };
+        forest.check_arm(p, arm.0)?;
         let prefix = at.prefix;
         run.charge(p, prefix.len(), at.subject_pc)?;
         // Checks replay in the row frame. Even a stateless branch shifts item depth.
@@ -339,19 +350,10 @@ impl<G: Gate> Walk<'_, G> {
                 ),
                 None => (super::eval_literal(p, expr), expr.len as usize - 1),
             };
-            let value = match value {
-                Ok(v) if !text => exact_core_eval::one_nan(v),
-                Ok(v) if v.is_str() => v,
-                Err(e) if text && e.refused() => {
-                    return Ok(None);
-                }
-                result => {
-                    let err = result.err().unwrap_or(Trap::TypeMismatch {
-                        pc,
-                        op: Opcode::Return,
-                    });
-                    return Err(err.at(ReadSite::Binding(bid)));
-                }
+            let Some(value) =
+                binding_value(value, text, pc).map_err(|e| e.at(ReadSite::Binding(bid)))?
+            else {
+                return Ok(None);
             };
             run.charge(p, value.text_len(), pc)
                 .map_err(|e| e.at(ReadSite::Binding(bid)))?;
@@ -438,7 +440,12 @@ impl<G: Gate> Walk<'_, G> {
         let children = forest.tree.children(at);
         let available = !children.is_empty() && scope.siblings().is_some();
         let choice = available.then(|| choice_wrappers(forest, p, at)).flatten();
-        let split = available && choice.is_none();
+        // A chain of conditions owns one span in the enclosing collection.
+        // Only the selected wrapper's children start a new sibling list.
+        let chained = available
+            && matches!(at, Group::Arm(a)
+            if p.regions[p.arms[a as usize].region.0 as usize].kind == RegionKind::When);
+        let split = available && choice.is_none() && !chained;
         for (position, &packed) in children.iter().enumerate() {
             // Only the final sibling can extend the arm address in place.
             let mut path = match &mut prefix {
@@ -461,9 +468,7 @@ impl<G: Gate> Walk<'_, G> {
                     .and_then(|region| {
                         let subject_pc = region.subject.return_pc();
                         let split_rows = split && region.key.is_some();
-                        let split_when = (split && region.key.is_none())
-                            .then(|| single_when_wrapper(forest, p, i))
-                            .flatten();
+                        let mut selected = None;
                         let mut guard = split_rows.then(|| forest.empty_guard(i, p)).flatten();
                         let spec = &p.regions[i as usize];
                         let group = Group::Arm(spec.arms.start);
@@ -471,6 +476,7 @@ impl<G: Gate> Walk<'_, G> {
                             && spec.arms.len == 1
                             && choice_wrappers(forest, p, group).is_some();
                         let is_when = spec.kind == RegionKind::When;
+                        let split_when = (split || chained) && is_when;
                         let watch_row = is_when.then_some(self.row_region).flatten();
                         region.visit(
                             p,
@@ -480,7 +486,21 @@ impl<G: Gate> Walk<'_, G> {
                             |branch, prefix, frame, run| {
                                 let row = frame.index.filter(|_| split_rows);
                                 if let Some(index) = row {
-                                    let unchanged = guard
+                                    if index == 0
+                                        && frame
+                                            .outer
+                                            .siblings()
+                                            .is_some_and(|(parts, reads)| parts.can_select(reads))
+                                    {
+                                        selected = forest.selected_keys(p, i, frame.outer);
+                                    }
+                                    let unchanged = selected.as_ref().is_some_and(|keys| {
+                                        let mut ids = super::occurrences(&prefix[path.len()..]);
+                                        ids.next().is_some_and(|id| {
+                                            !id.starts_with('d')
+                                                && !keys.iter().any(|key| key == id)
+                                        })
+                                    }) || guard
                                         .as_mut()
                                         .is_some_and(|g| g.still_empty(p, frame, index));
                                     if run.reuse(frame.outer, index, &prefix, rows.len(), unchanged)
@@ -492,8 +512,7 @@ impl<G: Gate> Walk<'_, G> {
                                 } else {
                                     self.first_branch.get_or_insert(branch);
                                 }
-                                if choice.is_some() || split_when.is_some_and(|(b, _)| b != branch)
-                                {
+                                if choice.is_some() || split_when {
                                     if let Some((parts, _)) = frame.outer.siblings() {
                                         parts.enter_choice(&prefix);
                                     }
@@ -504,9 +523,20 @@ impl<G: Gate> Walk<'_, G> {
                                     prefix,
                                     subject_pc,
                                 };
-                                let split_node = choice.map(|ids| ids[branch]).or_else(|| {
-                                    split_when.and_then(|(b, id)| (b == branch).then_some(id))
-                                });
+                                let split_node = if split_when {
+                                    match guard_site(forest, p, i, branch) {
+                                        Some(Site::Node(id)) => Some(id),
+                                        Some(Site::Branch(sub))
+                                            if p.regions[sub as usize].kind == RegionKind::When =>
+                                        {
+                                            frame.forward_siblings = true;
+                                            None
+                                        }
+                                        _ => None,
+                                    }
+                                } else {
+                                    choice.map(|ids| ids[branch])
+                                };
                                 self.arm(at, frame, context, rows, run, slots, split_node)?;
                                 if let Some(index) = row {
                                     run.finish(
@@ -557,6 +587,7 @@ impl<G: Gate> Walk<'_, G> {
                     if let Some((context, fill_arm, caller_path)) =
                         slots.fill(sl.def.0, run.hook.as_deref())
                     {
+                        forest.check_arm(p, fill_arm)?;
                         let slot_path = address_tag(&path, b's', slot_idx);
                         let mut caller = run.caller(context, scope);
                         self.without_row(true, |this| {

@@ -1,4 +1,4 @@
-use super::{literal_string, native};
+use super::{handles, literal_string, native};
 use exact_core_plan::{node_bindings, BindingKey};
 use exact_plan::{BindingsRow, EventKind, NodesRow, Plan};
 use exact_schema::{NodeType, PropId};
@@ -82,17 +82,16 @@ pub(crate) fn markdown_menu(plan: &Plan) -> bool {
         let prop = |id| crate::admit::last_prop(plan, &node, id);
         let literal = |b| exact_core_plan::literal_value(plan, &b);
         let blocked = |id| prop(id).and_then(literal) == Some(Value::Bool(true));
-        if blocked(PropId::Disabled) || blocked(PropId::Inert) {
-            return false;
-        }
+        return_if!(blocked(PropId::Disabled) || blocked(PropId::Inert) => false);
         if let Some(b) = prop(PropId::Editable) {
             // Contract lowers readonly to editable = !readonly.
             let readonly = [Op::Bool as u8, 1, Op::Not as u8, Op::Return as u8];
             return literal(b) != Some(Value::Bool(false)) && plan.code_at(b.expr) != readonly;
         }
-        node.handlers
-            .iter()
-            .any(|id| matches!(plan.handler(id).event, EventKind::Input | EventKind::Change))
+        handles(plan, &node, EventKind::Input)
+            || handles(plan, &node, EventKind::Change)
+            || prop(PropId::Value)
+                .is_none_or(|b| exact_plan::is_literal(plan, &plan.code_at(b.expr)))
     })
 }
 
@@ -109,30 +108,19 @@ pub(super) fn inputs(plan: &Plan) -> impl Iterator<Item = NodesRow> + '_ {
         .filter(|node| node.node_type == NodeType::TextInput as u8)
 }
 
-pub(crate) fn handles(plan: &Plan, node: &NodesRow, event: EventKind) -> bool {
-    node.handlers
-        .iter()
-        .any(|id| plan.handler(id).event == event)
-}
-
 /// A field with a value and only an input handler already uses the ordinary editor.
 pub(crate) fn field_policy(plan: &Plan) -> bool {
     let observes_focus =
         focus_listener(plan, EventKind::Focus) || focus_listener(plan, EventKind::Blur);
     inputs(plan).any(|node| {
-        if observes_focus || node.handlers.len != 1 || !handles(plan, &node, EventKind::Input) {
-            return true;
-        }
-        let mut has_value = false;
-        for b in super::node_props(plan, &node) {
-            match PropId::from_wire(b.id) {
-                Some(PropId::Value) => has_value = true,
-                Some(PropId::Editable) => return true,
-                Some(PropId::Type) if field_type_may_be_secure(plan, b.expr) => return true,
-                _ => {}
-            }
-        }
-        !has_value
+        observes_focus
+            || node.handlers.len != 1
+            || !handles(plan, &node, EventKind::Input)
+            || !super::has_prop(plan, &node, PropId::Value)
+            || super::node_props(plan, &node).any(|b| {
+                b.is_prop(PropId::Editable)
+                    || b.is_prop(PropId::Type) && field_type_may_be_secure(plan, b.expr)
+            })
     })
 }
 
@@ -161,7 +149,7 @@ pub(crate) fn field_handles(plan: &Plan, event: EventKind) -> bool {
     inputs(plan).any(|node| observed || handles(plan, &node, event))
 }
 
-pub(crate) fn field_submit(plan: &Plan) -> bool {
+pub fn field_submit(plan: &Plan) -> bool {
     field_handles(plan, EventKind::Submit)
 }
 

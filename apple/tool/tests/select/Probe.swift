@@ -8,17 +8,21 @@ final class Snapshot {
   var size: Float?
   var value = "p"
   var options: [UInt32] = [2, 3]
+  var disabled: Set<UInt32> = [2]
+  var values: [UInt32: String] = [2: "l", 3: "p"]
+  var portraitTitle = "Portrait"
   func children(_ id: UInt32) -> [UInt32] { options }
-  func text(_ id: UInt32) -> String { id == 1 ? value : id == 2 ? "Landscape" : "Portrait" }
-  func name(_ id: UInt32) -> String { id == 2 ? "l" : "p" }
+  func text(_ id: UInt32) -> String { id == 1 ? value : id == 2 ? "Landscape" : portraitTitle }
+  func name(_ id: UInt32) -> String { values[id] ?? "" }
   func font(_ id: UInt32) -> Float? { size }
   func node(_ id: UInt32) -> ExactSceneNode? {
     if id == 1 { return select }
     var option = ExactSceneNode()
-    if id == 2 { option.flags = SceneFlag.disabled }
+    if disabled.contains(id) { option.flags = SceneFlag.disabled }
     return option
   }
   func row<T>(_ id: UInt32, _ table: SceneTable) -> T? {
+    if table == .label && values[id] != nil { return ExactSceneLabel() as? T }
     if table == .fieldinsets { return insets as? T }
     if table == .textstyle { return style as? T }
     return table == .textcolour ? ink as? T : nil
@@ -136,7 +140,7 @@ struct Probe {
     precondition(button.titleLabel!.font.pointSize == 23)
     scene.value = "other"
     sync()
-    precondition(button.currentTitle == "other")
+    precondition(button.currentTitle == "other" && !button.changesSelectionAsPrimaryAction)
     scene.options = [2]
     scene.value = "l"
     sync()
@@ -179,5 +183,43 @@ struct Probe {
       button.configuration == nil && button.configurationUpdateHandler == nil
         && button.currentTitle == nil)
     precondition(host.choices == ["p"])
+
+    scene.value = ""
+    scene.options = [2, 3]
+    scene.disabled = []
+    scene.values[3] = ""
+    sync()
+    let empty = button.menu!.children[1] as! UIAction
+    precondition(button.currentTitle == "Portrait" && empty.state == .on)
+    button.sendAction(empty)
+    precondition(host.choices == ["p", ""])
+    scene.values[3] = nil
+    sync()
+    precondition(button.currentTitle == "Landscape")
+    scene.disabled = [2]
+    sync()
+    precondition(button.currentTitle == "Portrait", "skip the disabled first option")
+    button.sendAction(button.menu!.children[1] as! UIAction)
+    precondition(host.choices == ["p", "", "Portrait"])
+    scene.disabled = [2, 3]
+    sync()
+    precondition(button.currentTitle == "Landscape", "all options are disabled")
+    scene.disabled = []
+    scene.values[3] = ""
+    scene.portraitTitle = ""
+    sync()
+    precondition(button.menu?.children.count == 2)
+    button.sendAction(button.menu!.children[1] as! UIAction)
+    precondition(host.choices == ["p", "", "Portrait", ""])
+
+    let decomposed = "\u{304b}\u{3099}"
+    scene.portraitTitle = "Portrait"
+    scene.values = [2: "\u{304c}", 3: decomposed]
+    scene.value = decomposed
+    sync()
+    let selected = button.menu!.children[1] as! UIAction
+    precondition(button.currentTitle == "Portrait" && selected.state == .on)
+    button.sendAction(selected)
+    precondition(host.choices.last!.utf8.elementsEqual(decomposed.utf8))
   }
 }

@@ -4,6 +4,7 @@
 //!
 //! Holds zero process-global mutable state (P12); every resource is owned by
 //! [`WorldSession`].
+#![deny(unsafe_code)]
 
 pub mod clocks;
 #[allow(unsafe_code)]
@@ -91,6 +92,10 @@ pub type HapticQueue = Arc<Mutex<Vec<WorldHaptic>>>;
 /// Optional session-owned real-time audio pull node (`LLP 1227 D2`, `P9`, `P12`).
 pub type AudioSlot = Arc<Mutex<Option<Arc<dyn exact_game_host::AudioPull>>>>;
 
+/// Receives at most one terminal fault per world, from a failed open or turn
+/// or a panic on the frame thread.
+pub type FaultSink = Arc<dyn Fn(&str) + Send + Sync>;
+
 /// A session's side channels, handed to a registered world's constructor.
 #[derive(Clone)]
 pub struct Sides {
@@ -99,8 +104,8 @@ pub struct Sides {
     pub haptics: HapticQueue,
     pub audio: AudioSlot,
     pub wake: Arc<dyn Fn() + Send + Sync>,
-    /// Optional per-session non-fatal fault sink (LLP 1209.004 D1, LLP 1221.000 D3.3).
-    pub fault_sink: Option<Arc<dyn Fn(&str) + Send + Sync>>,
+    /// Optional per-session [`FaultSink`] (LLP 1209.004 D1, LLP 1221.000 D3.3).
+    pub fault_sink: Option<FaultSink>,
     /// Optional baked shader bundle attached by the generated world table (LLP 1221.000 D4.3).
     pub shaders: Option<&'static [u8]>,
     /// Optional baked multi-family asset bundle (`EXASBND1`) attached by the generated
@@ -132,7 +137,7 @@ impl Sides {
 
     /// Attaches a per-session fault sink for terminal world refusals and caught
     /// frame-thread panics (zero global state; unconfigured sessions pay nothing).
-    pub fn with_fault_sink(mut self, sink: Arc<dyn Fn(&str) + Send + Sync>) -> Self {
+    pub fn with_fault_sink(mut self, sink: FaultSink) -> Self {
         self.fault_sink = Some(sink);
         self
     }

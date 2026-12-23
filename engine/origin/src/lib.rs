@@ -48,6 +48,9 @@ pub use links::{
 pub use paged::{PageCounts, PageLoop, PageSlot, PagingLinks};
 pub use served::{ServedCounts, SourceCapability};
 
+include!("../../api/src/forward.rs");
+include!("../../api/src/wrap.rs");
+
 mod catalog;
 mod development;
 #[cfg(test)]
@@ -227,11 +230,21 @@ pub struct Collecting {
 const SHAPE_VERSION: u32 = 1;
 
 impl Collecting {
-    /// Enable or disable opt-in virtualized list row replacement pairs on the inner engine
-    /// (`LLP 1251.000`).
-    #[cfg(not(target_os = "android"))]
-    pub fn set_row_pairs(&mut self, config: Option<RowPairConfig>) {
-        self.engine.set_row_pairs(config);
+    forward_methods! { Collecting;
+        /// Enable or disable opt-in virtualized list row replacement pairs on the inner engine
+        /// (`LLP 1251.000`).
+        #[cfg(not(target_os = "android"))]
+        pub fn set_row_pairs(&mut self, config: Option<RowPairConfig>);
+        /// Whether the underlying engine has an open session.
+        pub fn is_open(&self) -> bool;
+        /// Current committed elapsed session clock in milliseconds.
+        pub fn now_ms(&self) -> f64;
+        /// Return `(resource_name, failure_message)` for every failed resource.
+        pub fn failed_resources(&self) -> Vec<(String, String)>;
+        /// Active 32-hex account header seal when account mode is enabled.
+        pub fn account_seal(&self) -> Option<&str>;
+        /// Take the updated `EXKP` kept-answers image when any declared `keep` resource changed.
+        pub fn take_kept(&mut self) -> Option<Vec<u8>>;
     }
 
     /// Open an ascending primary-key origin or a flat served collection with
@@ -478,16 +491,6 @@ impl Collecting {
         Some(RefMut::map(hook.borrow_mut(), |h| &mut h.state))
     }
 
-    /// Whether the underlying engine has an open session.
-    pub fn is_open(&self) -> bool {
-        self.engine.is_open()
-    }
-
-    /// Current committed elapsed session clock in milliseconds.
-    pub fn now_ms(&self) -> f64 {
-        self.engine.now_ms()
-    }
-
     /// Current wall-clock host facts (`epoch_at_zero`, `utc_offset`).
     pub fn wall_time(&self) -> time::WallTime {
         let (epoch_at_zero, utc_offset) = self.engine.wall_time();
@@ -526,16 +529,6 @@ impl Collecting {
     /// Read a settled scalar resource value by name.
     pub fn resource(&self, name: &str) -> Option<&Value> {
         self.engine.resource_by_name(name)
-    }
-
-    /// Return `(resource_name, failure_message)` for every failed resource.
-    pub fn failed_resources(&self) -> Vec<(String, String)> {
-        self.engine.failed_resources()
-    }
-
-    /// Active 32-hex account header seal when account mode is enabled.
-    pub fn account_seal(&self) -> Option<&str> {
-        self.engine.account_seal()
     }
 
     /// Format a sealed secret handle for `name` using this engine's account seal.
@@ -916,11 +909,6 @@ impl Collecting {
         })
     }
 
-    /// Take the updated `EXKP` kept-answers image when any declared `keep` resource changed.
-    pub fn take_kept(&mut self) -> Option<Vec<u8>> {
-        self.engine.take_kept()
-    }
-
     fn open_selected(&mut self, url: &str) -> Result<String, Refusal> {
         self.open_selected_with(url, |engine, url| engine.open(url))
     }
@@ -1123,23 +1111,23 @@ fn row_fields(plan: &Plan, declaration: &Declaration) -> Result<Vec<RowField>, S
 /// Give the plan one root slot that holds the presented window, initialised as the
 /// declared repeat's subject was (an empty list), and make that subject load it.
 fn feed_window(plan: &mut Plan, declaration: &Declaration) -> Result<SlotsId, String> {
-    let list = match plan
-        .types
-        .iter()
-        .position(|t| t.kind == TypeKind::List && t.elem == Some(declaration.shape))
-    {
-        Some(at) => TypesId(at as u32),
-        None => {
-            let name = plan.types[declaration.shape.0 as usize].name;
-            plan.types.push(TypesRow {
+    let shape = declaration.shape;
+    let list = plan.types.iter().enumerate().find_map(|(i, ty)| {
+        let id = TypesId(i as u32);
+        (ty.kind == TypeKind::List && ty.elem == Some(shape) && plan.list_maximum(id).is_none())
+            .then_some(id)
+    });
+    let list = list.unwrap_or_else(|| {
+        plan.append_type(
+            TypesRow {
                 kind: TypeKind::List,
-                elem: Some(declaration.shape),
+                elem: Some(shape),
                 fields: Default::default(),
-                name,
-            });
-            TypesId(plan.types.len() as u32 - 1)
-        }
-    };
+                name: plan.type_(shape).name,
+            },
+            0,
+        )
+    });
     let region = declaration.region.0 as usize;
     let init = plan.regions[region].subject;
     let name = exact_plan::StrId(plan.strings.len() as u32);
@@ -1212,27 +1200,12 @@ impl Engine for Collecting {
 
     fn take_work(&mut self) -> Vec<Work<Capability>> {
         let work = self.engine.take_work().into_iter();
-        work.map(|work| Work {
-            capability: Capability::Engine(work.capability),
-            target: work.target,
-            method: work.method,
-            url: work.url,
-            headers: work.headers,
-            body: work.body,
-            forced: work.forced,
-            cacheable: work.cacheable,
-        })
-        .chain(self.take_source_work().map(|work| Work {
-            capability: Capability::Source(work.capability),
-            target: work.target,
-            method: work.method,
-            url: work.url,
-            headers: work.headers,
-            body: work.body,
-            forced: work.forced,
-            cacheable: work.cacheable,
-        }))
-        .collect()
+        work.map(wrap_work(|cap, _| Capability::Engine(cap)))
+            .chain(
+                self.take_source_work()
+                    .map(wrap_work(|cap, _| Capability::Source(cap))),
+            )
+            .collect()
     }
 
     fn take_cancelled(&mut self) -> Vec<Ticket> {
@@ -1245,54 +1218,20 @@ impl Engine for Collecting {
         self.resize_using(viewport, Engine::resize)
     }
 
-    fn acknowledge(&mut self, shown: Acknowledgement) -> Verdict {
-        self.engine.acknowledge(shown)
-    }
-
-    fn refuse(&mut self, shown: Acknowledgement) -> Verdict {
-        self.engine.refuse(shown)
-    }
-
-    fn take_revision(&mut self) -> Result<Option<Revision>, String> {
-        self.engine.take_revision()
+    forward_engine!(history Collecting);
+    forward_methods! { Collecting;
+        fn acknowledge(&mut self, shown: Acknowledgement) -> Verdict;
+        fn refuse(&mut self, shown: Acknowledgement) -> Verdict;
+        fn take_revision(&mut self) -> Result<Option<Revision>, String>;
     }
 
     fn open(&mut self, url: &str) -> Result<String, Refusal> {
         self.open_selected(url)
     }
-
-    fn url(&self) -> String {
-        self.engine.url()
-    }
-
-    fn turns(&self, from: u64) -> Vec<Turn> {
-        self.engine.turns(from)
-    }
-
-    fn next_turn_index(&self) -> u64 {
-        self.engine.next_turn_index()
-    }
-
-    fn forget_turns(&mut self, before: u64) {
-        self.engine.forget_turns(before)
-    }
 }
 
 impl ShownInputs for Collecting {
-    fn shown_identity(&mut self) -> ShownIdentity {
-        self.engine.shown_identity()
-    }
-
-    fn post_shown(
-        &mut self,
-        identity: ShownIdentity,
-        revision: u64,
-        generation: u32,
-        input: impl Into<ShownInput>,
-    ) -> Verdict {
-        self.engine
-            .post_shown(identity, revision, generation, input)
-    }
+    forward_engine!(shown Collecting);
 }
 
 impl Calls for Collecting {
@@ -1300,19 +1239,7 @@ impl Calls for Collecting {
         self.engine
             .take_calls()
             .into_iter()
-            .map(
-                |Call {
-                     capability,
-                     target,
-                     source,
-                     args,
-                 }| Call {
-                    capability: Capability::Engine(capability),
-                    target,
-                    source,
-                    args,
-                },
-            )
+            .map(wrap_call(|cap, _| Capability::Engine(cap)))
             .collect()
     }
 }

@@ -119,10 +119,6 @@ pub(super) struct DrawRecords {
     sequence: u64,
     #[cfg(debug_assertions)]
     pub(super) counts: [usize; 7],
-    #[cfg(debug_assertions)]
-    pub(super) visits: [usize; 3],
-    #[cfg(debug_assertions)]
-    pub(super) seed_scan: bool,
 }
 
 struct Record {
@@ -557,10 +553,6 @@ impl DrawRecords {
     }
 
     pub(super) fn repaint(&mut self) {
-        #[cfg(debug_assertions)]
-        {
-            self.visits[2] += self.records.len();
-        }
         for (&key, record) in &mut self.records {
             record.invalidate(DrawCause::Geometry, &mut self.sets.retirements);
             self.sets.schedule(key, record);

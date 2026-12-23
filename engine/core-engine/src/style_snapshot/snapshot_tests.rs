@@ -74,6 +74,7 @@ fn standalone_loads_match_tracked_evaluation_in_nested_frames() {
         item: Value::str("item"),
         index: 9,
         key: "row".into(),
+        ordinal: 0,
         key_value: Value::str("row"),
     });
     let mut bound = DevFrame::new(FrameKind::Bound {

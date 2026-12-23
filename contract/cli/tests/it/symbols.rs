@@ -369,6 +369,34 @@ component App
 }
 
 #[test]
+fn a_viewport_the_compiler_adds_has_no_symbols() {
+    let f = Fixture::new("added-viewport");
+    for source in [
+        "component App:\n  view:\n    text(\"a\", opacity=1):\n      @media (min-width: 500px):\n        opacity=0.5\n",
+        "style A:\n  opacity=0.2\n  when env.reducedMotion:\n    opacity=0.6\ncomponent App:\n  view:\n    text(\"a\", class=A)\n",
+    ] {
+        for graph in [f.query(source), f.editor_query(source)] {
+            definition(&graph, "component", "App", None);
+            for symbol in defs(&graph).iter().chain(refs(&graph)) {
+                assert_eq!(spelling(symbol), symbol["name"], "{symbol}");
+            }
+        }
+    }
+}
+
+#[test]
+fn reusing_an_authored_viewport_keeps_only_the_written_width_read() {
+    let f = Fixture::new("reused-viewport");
+    let source = "type Window = {\n  width: number,\n}\ncomponent App:\n  resource viewport = exactViewport() as shape Window\n  view:\n    text(`${viewport.width}`, opacity=1):\n      @media (max-width: 500px):\n        opacity=0.5\n";
+    for graph in [f.query(source), f.editor_query(source)] {
+        let call = definition(&graph, "source", "exactViewport", None);
+        assert_eq!(spelling(call), "exactViewport");
+        let width = refs(&graph).iter().filter(|r| r["name"] == "width");
+        assert_eq!(width.map(spelling).collect::<Vec<_>>(), ["width"]);
+    }
+}
+
+#[test]
 fn imported_fonts_keep_their_declaration_and_use_locations() {
     let f = Fixture::new("font-imports");
     let font = f

@@ -1,0 +1,314 @@
+@bad-000 view refuse
+border-width=3 border-color="#123456" border-top-style=({guard} ? "solid" : "dashed")
+@bad-001 view refuse
+border-width=3 border-color="#123456" border-top-style=({guard} ? "dashed" : "solid")
+@bad-010 view refuse
+border-width=3 border-color="#123456" border-top-style=({guard} ? "solid" : "dotted")
+@bad-011 view refuse
+border-width=3 border-color="#123456" border-top-style=({guard} ? "dotted" : "solid")
+@bad-020 view invalid
+border-width=3 border-color="#123456" border-top-style=({guard} ? "solid" : "zigzag")
+@bad-021 view invalid
+border-width=3 border-color="#123456" border-top-style=({guard} ? "zigzag" : "solid")
+@bad-100 view refuse
+border-width=3 border-color="#123456" border-right-style=({guard} ? "solid" : "dashed")
+@bad-101 view refuse
+border-width=3 border-color="#123456" border-right-style=({guard} ? "dashed" : "solid")
+@bad-110 view refuse
+border-width=3 border-color="#123456" border-right-style=({guard} ? "solid" : "dotted")
+@bad-111 view refuse
+border-width=3 border-color="#123456" border-right-style=({guard} ? "dotted" : "solid")
+@bad-120 view invalid
+border-width=3 border-color="#123456" border-right-style=({guard} ? "solid" : "zigzag")
+@bad-121 view invalid
+border-width=3 border-color="#123456" border-right-style=({guard} ? "zigzag" : "solid")
+@bad-200 view refuse
+border-width=3 border-color="#123456" border-bottom-style=({guard} ? "solid" : "dashed")
+@bad-201 view refuse
+border-width=3 border-color="#123456" border-bottom-style=({guard} ? "dashed" : "solid")
+@bad-210 view refuse
+border-width=3 border-color="#123456" border-bottom-style=({guard} ? "solid" : "dotted")
+@bad-211 view refuse
+border-width=3 border-color="#123456" border-bottom-style=({guard} ? "dotted" : "solid")
+@bad-220 view invalid
+border-width=3 border-color="#123456" border-bottom-style=({guard} ? "solid" : "zigzag")
+@bad-221 view invalid
+border-width=3 border-color="#123456" border-bottom-style=({guard} ? "zigzag" : "solid")
+@bad-300 view refuse
+border-width=3 border-color="#123456" border-left-style=({guard} ? "solid" : "dashed")
+@bad-301 view refuse
+border-width=3 border-color="#123456" border-left-style=({guard} ? "dashed" : "solid")
+@bad-310 view refuse
+border-width=3 border-color="#123456" border-left-style=({guard} ? "solid" : "dotted")
+@bad-311 view refuse
+border-width=3 border-color="#123456" border-left-style=({guard} ? "dotted" : "solid")
+@bad-320 view invalid
+border-width=3 border-color="#123456" border-left-style=({guard} ? "solid" : "zigzag")
+@bad-321 view invalid
+border-width=3 border-color="#123456" border-left-style=({guard} ? "zigzag" : "solid")
+@baddeep-0 view refuse
+border-width=3 border-color="#123456" border-style=({guard} ? (picked.length > 1 ? "solid" : "unset") : (picked.includes("B") ? "none" : (picked.length == 0 ? "dashed" : "solid")))
+@baddeep-1 view refuse
+border-width=3 border-color="#123456" border-style=({guard} ? (picked.length > 1 ? "solid" : "unset") : (picked.includes("B") ? "none" : (picked.length == 0 ? "dotted" : "solid")))
+@baddeep-2 view invalid
+border-width=3 border-color="#123456" border-style=({guard} ? (picked.length > 1 ? "solid" : "unset") : (picked.includes("B") ? "none" : (picked.length == 0 ? "zigzag" : "solid")))
+@badlist-0 view refuse
+border-width=3 border-color="#123456" border-style=({guard} ? "solid unset" : "dashed")
+@badlist-1 view refuse
+border-width=3 border-color="#123456" border-style=({guard} ? "solid unset" : "dotted")
+@badlist-2 view invalid
+border-width=3 border-color="#123456" border-style=({guard} ? "solid unset" : "zigzag")
+@badlist-3 view refuse
+border-width=3 border-color="#123456" border-style=({guard} ? "solid unset" : "solid unset dotted")
+@badlist-4 view refuse
+border-width=3 border-color="#123456" border-style=({guard} ? "solid unset" : "unset dashed none solid")
+@cascade view refuse
+border=({guard} ? "2px solid #123456" : "1px solid #112233") border-left-style="none" border-bottom-color="#00ff00" border-top-width=5
+@clearcolor0 view same
+color="#123456" border-width=3 border-style="solid" border-color=(picked.includes("A") ? "unset" : "unset")
+@clearcolor1 view same
+color="#123456" border-width=3 border-style="solid" border-color=(picked.length > 0 ? "unset" : "unset")
+@clearwidth clear refuse
+border-style=({guard} ? "solid" : "none") border-width=({guard} ? "2px unset" : "1px unset")
+@colors rows refuse
+      view testId="ink0" width=90 height=16 color=(picked.includes("B") ? "#112233" : "#aaccee") border-width=3 border-style="solid" border-color=({guard} ? "currentcolor" : "currentcolor")
+      view testId="ink1" width=90 height=16 color=(picked.includes("B") ? "#112233" : "#aaccee") border-width=3 border-style="solid" border-color=({guard} ? "currentcolor" : "#123456")
+      view testId="ink2" width=90 height=16 color=(picked.includes("B") ? "#112233" : "#aaccee") border-width=3 border-style="solid" border-color=({guard} ? "#abcdee" : "#abcdee")
+      view testId="ink3" width=90 height=16 color=(picked.includes("B") ? "#112233" : "#aaccee") border-width=3 border-style="solid" border-color=({guard} ? "unset" : "unset")
+      view testId="ink4" width=90 height=16 color=(picked.includes("B") ? "#112233" : "#aaccee") border-width=3 border-style="solid" border-color=({guard} ? "unset" : "#123456")
+      view testId="ink5" width=90 height=16 color=(picked.includes("B") ? "#112233" : "#aaccee") border-width=3 border-style="solid" border-color=({guard} ? "red" : "blue")
+      view testId="ink6" width=90 height=16 color=(picked.includes("B") ? "#112233" : "#aaccee") border-width=3 border-style="solid" border-color=({guard} ? "transparent" : "currentcolor")
+      view testId="ink7" width=90 height=16 color=(picked.includes("B") ? "#112233" : "#aaccee") border-width=3 border-style="solid" border-color=({guard} ? "#123456 #123456 unset currentcolor" : "currentcolor unset #123456 #123456")
+      view testId="ink8" width=90 height=16 color=(picked.includes("B") ? "#112233" : "#aaccee") border-width=3 border-style="solid" border-color=({guard} ? "light-dark(#112233, #334455)" : "light-dark(#112233, #334455)")
+      view testId="changing" width=90 height=16 color=(picked.includes("B") ? "#112233" : "#aaccee") border=({guard} ? "2px solid" : "1px solid")
+@composed view refuse
+border-width=3 border-color="#123456" border-style=((picked.length > 0 && picked.includes("B")) ? "solid" : "hidden")
+@compounded view refuse
+border-width=3 border-color="#123456" border-style=(picked.length > 1 ? "solid" : (picked.includes("A") ? "unset" : "inset"))
+@current view refuse
+color=(picked.includes("B") ? "#112233" : "#aaccee") border=({guard} ? "2px solid" : "1px solid")
+@dashed loop refuse
+border=(picked.includes(name) ? "2px dashed #d81b60" : "1px solid #90a4ae")
+@deep view refuse
+border=(picked.length > 1 ? "4px solid #123456" : (picked.includes("A") ? "1px solid #112233" : (picked.includes("B") ? "3px solid #abcdee" : "1px hidden #112233")))
+@deepclear view refuse
+border-width=3 border-color="#123456" border-style=(picked.length > 1 ? "solid unset" : (picked.includes("A") ? "none unset" : (picked.includes("B") ? "inset unset" : "hidden unset")))
+@derive state refuse
+  derive edge = picked.includes("A") ? "solid" : (picked.length > 0 ? "hidden" : "inset")
+      view testId="derived" width=100 height=24 border-width=3 border-color="#123456" border-style=edge
+@derivedink state ink
+  derive ink = picked.includes("A") ? "currentcolor" : "currentcolor"
+      view testId="probe" width=90 height=16 color=(picked.includes("B") ? "#112233" : "#aaccee") border-width=3 border-style="solid" border-color=ink
+@deriveguard state guard
+  derive choose = picked.includes("A")
+      view testId="probe" width=90 height=16 border=(choose ? "2px solid" : "1px solid")
+@dotted loop refuse
+border=(picked.includes(name) ? "2px solid #d81b60" : "1px dotted #90a4ae")
+@empty view refuse
+border-width=3 border-color="#123456" border-style=({guard} ? "solid" : "")
+@example loop pick
+border=(picked.includes(name) ? "2px solid #d81b60" : "1px solid #90a4ae")
+@explicitwidth clear refuse
+border-style=({guard} ? "solid" : "none") border-width=({guard} ? "2px 3px" : "1px 3px")
+@fixed view refuse
+border-style=({guard} ? "solid" : "hidden") border-width=3 border-color=(true ? "currentcolor" : "currentcolor")
+@fixture app refuse
+component App:
+  state picked = ["A"]
+  action both:
+    picked = ["A", "B"]
+  action clear:
+    picked = []
+  view:
+    column:
+      button "Both" testId="both" press=both
+      button "Clear" testId="clear" press=clear
+      for name in ["A", "B"] key=name:
+        button testId=name padding=16 border=(picked.includes(name) ? "2px solid #d81b60" : "1px solid #90a4ae"):
+          text name
+      view testId="length" border=(picked.length > 1 ? "2px solid #d81b60" : "1px solid #90a4ae")
+      view testId="default" border=(picked.includes("A") ? "2px solid" : "1px solid")
+      view testId="default-length" border=(picked.length > 0 ? "2px solid" : "1px solid")
+      view testId="sides-includes" border-style=(picked.includes("A") ? "solid unset" : "none unset")
+      view testId="sides" border-style=(picked.length > 0 ? "solid unset" : "none unset")
+      view testId="nested" border=(picked.length > 1 ? "4px solid #112233" : (picked.includes("A") ? "1px solid #112233" : "1px none #112233"))
+@four rows refuse
+      view testId="default0" width=90 height=16 border=(picked.includes("A") ? "2px solid" : "1px solid")
+      view testId="unset0" width=90 height=16 border-style=(picked.includes("A") ? "solid unset" : "none unset")
+      view testId="default1" width=90 height=16 border=(picked.length > 0 ? "2px solid" : "1px solid")
+      view testId="unset1" width=90 height=16 border-style=(picked.length > 0 ? "solid unset" : "none unset")
+@fourcolor view refuse
+border=(picked.length > 1 ? "2px solid" : "1px solid") border-color=(picked.includes("A") ? "#123456 #abcdef #234567 #012345" : "#012345 #234567 #abcdef #123456")
+@innerprop rows refuse
+      Box(items=picked)
+
+component Box(items: string[]):
+  view:
+    view testId="probe" width=90 height=16 border=(items.includes("A") ? "2px solid" : "1px solid")
+@isolated0 view canvas
+border-width=3 border-style="solid" border-color=(picked.includes("A") ? "currentcolor" : "currentcolor")
+@isolated1 view canvas
+border-width=3 border-style="solid" border-color=(picked.length > 0 ? "currentcolor" : "currentcolor")
+@keyed rows refuse
+      for name in ["A", "B"] key=name:
+        view testId=name width=90 height=16 color=(picked.includes("B") ? "#112233" : "#aaccee") border=(picked.includes(name) ? "2px solid" : "1px solid")
+        view testId=("side"+name) width=90 height=16 border-style=(picked.includes(name) ? "solid unset" : "none unset")
+@latewidth clear refuse
+border-style=({guard} ? "solid" : "none") border-width=({guard} ? "2px" : "1px unset")
+@length loop long
+border=(picked.length > 1 ? "2px solid #d81b60" : "1px solid #90a4ae")
+@live rows refuse
+      for name in ["A", "B"] key=name:
+        button press=reset testId=name padding=16 border=(picked.includes(name) ? "2px solid #d81b60" : "1px solid #90a4ae"):
+          text name
+      view testId="length" width=100 height=24 border=(picked.length > 1 ? "2px solid #d81b60" : "1px solid #90a4ae")
+      view testId="mixed" width=100 height=24 border=(picked.includes("A") ? "2px solid #d81b60" : "1px none #90a4ae")
+      view testId="nested" width=100 height=24 border=(picked.includes("A") ? (picked.length > 1 ? "3px solid #123456" : "2px none #654321") : (picked.length > 0 ? "1px solid #00ff00" : "1px none #111222"))
+      view testId="sides" width=100 height=24 border-width=4 border-color="#123456" border-top-style=(picked.includes("A") ? "solid" : "none") border-right-style=(picked.length > 1 ? "none" : "solid") border-bottom-style=(picked.includes("A") ? "none" : "solid") border-left-style=(picked.length > 1 ? "solid" : "none")
+      view testId="inset" width=100 height=24 border-width=3 border-color="#123456" border-style=(picked.includes("A") ? "inset" : "hidden")
+@minb0 clear refuse
+border=(picked.includes("A") ? "2px solid" : "1px solid")
+@minb1 clear repeat
+border=(picked.includes("A") ? "2px solid #123456" : "1px solid #123456")
+@minlb0 clear refuse
+border=(picked.length > 0 ? "2px solid" : "1px solid")
+@minls clear refuse
+border-style=(picked.length > 0 ? "solid unset" : "none unset")
+@mins clear refuse
+border-style=(picked.includes("A") ? "solid unset" : "none unset")
+@mixed loop hide
+border=(picked.includes(name) ? "2px solid #d81b60" : "1px none #90a4ae")
+@nested loop refuse
+border=(picked.includes(name) ? "2px solid #d81b60" : (picked.length > 1 ? "1px dotted #90a4ae" : "1px solid #90a4ae"))
+@nestedbool state refuse
+  state on = true
+      view testId="probe" width=90 height=16 border=(on ? "2px solid" : "1px solid") border-right-style=(picked.length > 0 ? "solid" : "none")
+@next view refuse
+border-width=3 border-color="#123456" border-style=({guard} ? "solid unset" : "dashed unset")
+@open loop refuse
+border-width=1 border-style=(picked.includes(name) ? "solid" : name) border-color="#90a4ae"
+@overlay view refuse
+border=({guard} ? "2px solid" : "1px solid") border-right-style=(picked.length > 0 ? "dashed" : "unset")
+@override override refuse
+border=(chosen ? "2px solid" : "1px solid") border-right-style=({guard} ? "solid" : "none")
+@overrideink override refuse
+border=(chosen ? "2px solid #123456" : "1px solid #123456") border-right-style=({guard} ? "solid" : "none")
+@pairs rows refuse
+      {pairs}
+@prop rows refuse
+      Box(edge=(picked.includes("A") ? "solid" : "none"))
+
+component Box(edge: string):
+  view:
+    view testId="probe" width=90 height=16 border-width=3 border-color="#123456" border-style=edge
+@propbad rows refuse
+      Box(edge=(picked.includes("A") ? "dashed" : "none"))
+
+component Box(edge: string):
+  view:
+    view testId="probe" width=90 height=16 border-width=3 border-color="#123456" border-style=edge
+@propc rows refuse
+      Box(edge=(picked.includes("A") ? "unset" : "unset"))
+
+component Box(edge: string):
+  view:
+    view testId="probe" width=90 height=16 border-width=3 border-color="#123456" border-style=edge
+@propguard0 view absent
+border-width=3 border-color="#123456" border-style=(picked.includes("A") ? "none" : "solid")
+@propguard1 view empty
+border-width=3 border-color="#123456" border-style=(picked.length > 0 ? "none" : "solid")
+@realopen state refuse
+  state setting = "solid"
+  action write(x: string):
+    setting = x
+      view testId="probe" width=90 height=16 border-width=3 border-color="#123456" border-style=(picked.length > 0 ? "none" : setting)
+@repeat view refuse
+color="#123456" border=({guard} ? "2px solid" : "1px solid")
+@shorthand rows refuse
+      view testId="border0" width=90 height=16 border=({guard} ? "2px solid #123456" : "1px none #123456")
+      view testId="border1" width=90 height=16 border=({guard} ? "3px solid #123456" : "3px solid #123456")
+      view testId="border2" width=90 height=16 border=({guard} ? "1px solid #123456" : "2px solid #112233")
+      view testId="border3" width=90 height=16 border=({guard} ? "-exact-hairline solid #123456" : "2px solid #123456")
+      view testId="border4" width=90 height=16 border=({guard} ? "thick solid #123456" : "thin solid #123456")
+      view testId="border5" width=90 height=16 border=({guard} ? "solid #123456" : "solid #112233")
+@sides rows refuse
+      view testId="side0" width=90 height=16 border-top-width=4 border-top-color="#123456" border-top-style=({guard} ? "solid" : "unset")
+      view testId="color0" width=90 height=16 color=(picked.includes("B") ? "#112233" : "#aaccee") border-top-width=4 border-top-style="solid" border-top-color=({guard} ? "currentcolor" : "#123456")
+      view testId="side1" width=90 height=16 border-right-width=4 border-right-color="#123456" border-right-style=({guard} ? "solid" : "unset")
+      view testId="color1" width=90 height=16 color=(picked.includes("B") ? "#112233" : "#aaccee") border-right-width=4 border-right-style="solid" border-right-color=({guard} ? "currentcolor" : "#123456")
+      view testId="side2" width=90 height=16 border-bottom-width=4 border-bottom-color="#123456" border-bottom-style=({guard} ? "solid" : "unset")
+      view testId="color2" width=90 height=16 color=(picked.includes("B") ? "#112233" : "#aaccee") border-bottom-width=4 border-bottom-style="solid" border-bottom-color=({guard} ? "currentcolor" : "#123456")
+      view testId="side3" width=90 height=16 border-left-width=4 border-left-color="#123456" border-left-style=({guard} ? "solid" : "unset")
+      view testId="color3" width=90 height=16 color=(picked.includes("B") ? "#112233" : "#aaccee") border-left-width=4 border-left-style="solid" border-left-color=({guard} ? "currentcolor" : "#123456")
+@styles rows invalid
+      {pairs}
+      view testId="multi5" width=90 height=16 border-width=3 border-color="#123456" border-style=({guard} ? "SOLID" : "UNSET")
+      view testId="multi6" width=90 height=16 border-width=3 border-color="#123456" border-style=({guard} ? "solid" : "")
+      view testId="multi7" width=90 height=16 border-width=3 border-color="#123456" border-style=({guard} ? "" : "")
+      view testId="multi8" width=90 height=16 border-width=3 border-color="#123456" border-style=({guard} ? "solid" : " unset ")
+@textflip view refuse
+color=(picked.includes("B") ? "#112233" : "#aaccee") border=({guard} ? "2px solid currentcolor" : "2px solid #123456")
+@twoguards0 view refuse
+border=(picked.includes("A") ? "3px solid #112233" : "1px solid #000000") border-right-style=(picked.includes("A") ? "unset" : "inset")
+@twoguards1 view refuse
+border=(picked.includes("A") ? "3px solid #112233" : "1px solid #000000") border-right-style=(picked.length > 0 ? "unset" : "inset")
+@uniform view refuse
+color=(picked.includes("B") ? "#112233" : "#aaccee") border=({guard} ? "2px solid" : "2px solid")
+@unit view invalid
+border-style=({guard} ? "solid" : "solid") border-color="#123456" border-width=({guard} ? "1pt" : "3pt")
+@unrelated view refuse
+border-width=3 border-color="#123456" border-style=({guard} ? "solid" : "none") border-right-style=(true ? "unset" : "unset")
+@upperclear view refuse
+border-width=3 border-color="#123456" border-style=({guard} ? "UNSET" : "UNSET")
+@valid rows refuse
+      {pairs}
+      view testId="multi5" width=90 height=16 border-width=3 border-color="#123456" border-style=({guard} ? "solid" : "UNSET")
+      view testId="multi6" width=90 height=16 border-width=3 border-color="#123456" border-style=({guard} ? "solid" : "")
+      view testId="multi7" width=90 height=16 border-width=3 border-color="#123456" border-style=({guard} ? "" : "")
+      view testId="multi8" width=90 height=16 border-width=3 border-color="#123456" border-style=({guard} ? "solid" : " unset ")
+@width--0 view refuse
+border-style=({guard} ? "solid" : "solid") border-color="#123456" border-width=({guard} ? "unset" : "unset")
+@width--1 view refuse
+border-style=({guard} ? "solid" : "solid") border-color="#123456" border-width=({guard} ? "1px" : "unset")
+@width--2 view refuse
+border-style=({guard} ? "solid" : "solid") border-color="#123456" border-width=({guard} ? "1px 2px 3px 4px" : "4px 3px 2px 1px")
+@width--3 view refuse
+border-style=({guard} ? "solid" : "solid") border-color="#123456" border-width=({guard} ? "1px unset" : "2px unset")
+@width--4 view invalid
+border-style=({guard} ? "solid" : "solid") border-color="#123456" border-width=({guard} ? "thin" : "medium")
+@width--5 view refuse
+border-style=({guard} ? "solid" : "solid") border-color="#123456" border-width=({guard} ? "-exact-hairline" : "2px")
+@widthclear view refuse
+border-style=({guard} ? "solid" : "solid") border-color="#123456" border-width=({guard} ? "2px unset" : "1px unset")
+@zero view refuse
+border-width=3 border-color="#123456" border-style=({guard} ? "" : "")
+@solid view present
+border-style=(picked.includes("A") ? "solid" : "none") border-width=3 border-color="#123456"
+@off view off
+border-style=(picked.length > 1 ? "none" : "none") border-width=3 border-color="#123456"
+@same view same
+border-style=(picked.length > 0 ? "solid" : "solid") border-width=3 border-color="#123456"
+@flip view flip
+border=(picked.includes("A") ? "2px solid #d81b60" : "1px solid #90a4ae")
+@boundary view boundary
+border=(picked.length > 1 ? "2px solid #d81b60" : "1px solid #90a4ae")
+@reverse view reverse
+border=(picked.length > 0 ? "2px none #d81b60" : "1px solid #90a4ae")
+@constant view same
+border=(picked.length > 1 ? "3px solid #123456" : "3px solid #123456")
+@mixedguard view refuse
+border-style=(picked.length > 0 ? "solid" : "none") border-width=(picked.includes("A") ? 1 : 2) border-color="#123456"
+@coloronly view refuse
+border-style=(picked.length > 0 ? "solid" : "none") border-width=3 border-color=(picked.length > 0 ? "#123456" : "#112233")
+@styleoverride view refuse
+border=(picked.includes("A") ? "2px solid #d81b60" : "1px solid #90a4ae") border-right-style="none"
+@widthoverride view refuse
+border=(picked.includes("A") ? "2px solid #d81b60" : "1px solid #90a4ae") border-right-width=4
+@coloroverride view refuse
+border=(picked.includes("A") ? "2px solid #d81b60" : "1px solid #90a4ae") border-left-color="#123456"
+@nestedplain view refuse
+border=(picked.includes("A") ? "2px solid #d81b60" : (picked.length > 1 ? "1px none #90a4ae" : "1px solid #90a4ae"))
+@membership rows membership
+      for name in ["A", "B"] key=name:
+        button testId=name padding=16 border=(picked.includes(name) ? "2px solid #d81b60" : "1px none #90a4ae"):
+          text name

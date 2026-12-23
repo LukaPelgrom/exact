@@ -5,19 +5,31 @@ import android.animation.AnimatorListenerAdapter
 import android.animation.ValueAnimator
 import android.app.Activity
 import android.content.Context
+import android.graphics.Color
+import android.graphics.drawable.ColorDrawable
 import android.graphics.drawable.GradientDrawable
+import android.graphics.drawable.LayerDrawable
 import android.os.Build
 import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
 import android.view.ViewConfiguration
+import android.view.Window
 import android.view.WindowInsets
+import android.view.WindowInsetsController
+import android.view.WindowManager
 import android.view.animation.DecelerateInterpolator
 import android.widget.FrameLayout
 import kotlin.math.abs
 import kotlin.math.ceil
 import kotlin.math.min
 import kotlin.math.roundToInt
+
+internal fun SceneNode.sheetCardColor(surface: Int) = when (bgColor ushr 24) {
+    0 -> surface
+    255 -> bgColor
+    else -> Color.TRANSPARENT
+}
 
 internal const val GRABBER_AUTO: Int = 0
 internal const val GRABBER_VISIBLE: Int = 1
@@ -96,6 +108,110 @@ internal fun shouldResyncSheetAfterLayout(
     lastAvailH: Int,
 ): Boolean = availW != lastAvailW || availH != lastAvailH
 
+@Suppress("DEPRECATION")
+internal fun WindowManager.LayoutParams.configureSheet(apiLevel: Int) {
+    flags = flags or WindowManager.LayoutParams.FLAG_DIM_BEHIND or
+        WindowManager.LayoutParams.FLAG_DRAWS_SYSTEM_BAR_BACKGROUNDS
+    // A floating dialog can still fit its window to the bars before the decor sees them.
+    if (apiLevel >= 30) {
+        fitInsetsTypes = 0
+    } else {
+        flags = flags or WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
+            WindowManager.LayoutParams.FLAG_LAYOUT_INSET_DECOR
+        softInputMode = WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE
+    }
+}
+
+@Suppress("DEPRECATION")
+internal fun WindowInsets.sheetInsets() = if (Build.VERSION.SDK_INT >= 30) {
+    getInsets(WindowInsets.Type.systemBars() or WindowInsets.Type.ime())
+} else {
+    systemWindowInsets
+}
+
+internal class SheetBarInsets(val extension: Int, val bottom: Int, val left: Int = 0, val right: Int = 0)
+
+internal class SheetBars(
+    val groundLuminance: Float?,
+    val lightStatusIcons: Boolean,
+    val lightNavigationIcons: Boolean,
+    val scrimHeight: Int,
+    val left: Int,
+    val right: Int,
+    val attached: Boolean,
+)
+
+internal fun sheetBars(
+    insets: SheetBarInsets,
+    cardExtension: Int,
+    surfaceLuminance: Float?,
+    narrow: Boolean,
+    darkMode: Boolean,
+    attached: Boolean,
+    previous: SheetBars? = null,
+): SheetBars {
+    // A translucent or lifted card leaves the dimmed page behind the icons.
+    val ground = if (cardExtension > 0) surfaceLuminance else null
+    val lightIcons = if (ground == null) darkMode else ground < 0.18f
+    val scrim = if (!lightIcons && (narrow || ground == null)) minOf(insets.extension, insets.bottom) else 0
+    // The controller may ignore icon colors set before attachment.
+    if (previous != null && previous.attached == attached && previous.groundLuminance == ground &&
+        previous.lightStatusIcons == darkMode && previous.scrimHeight == scrim &&
+        previous.left == insets.left && previous.right == insets.right
+    ) return previous
+    return SheetBars(ground, darkMode, lightIcons, scrim, insets.left, insets.right, attached)
+}
+
+@Suppress("DEPRECATION")
+internal fun FrameLayout.applySheetBars(window: Window, bars: SheetBars) {
+    window.applySystemBarAppearance(bars.lightStatusIcons)
+    val lightIcons = bars.lightNavigationIcons
+    if (Build.VERSION.SDK_INT < 30) {
+        val decor = window.decorView
+        val flags = decor.systemUiVisibility or View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION
+        val navigation = View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR
+        decor.systemUiVisibility = if (lightIcons) flags and navigation.inv() else flags or navigation
+    } else if (lightIcons != bars.lightStatusIcons) {
+        val navigation = WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS
+        window.insetsController?.setSystemBarsAppearance(if (lightIcons) 0 else navigation, navigation)
+    }
+    val width = maxOf(bars.left, bars.right)
+    val color = if (lightIcons) 0xCC000000.toInt() else 0xCCFFFFFF.toInt()
+    background = if (width > 0 || bars.scrimHeight > 0) {
+        LayerDrawable(arrayOf(ColorDrawable(color))).apply {
+            if (width > 0) {
+                setLayerWidth(0, width)
+                val edge = if (bars.left > 0) Gravity.LEFT else Gravity.RIGHT
+                setLayerGravity(0, edge or Gravity.FILL_VERTICAL)
+            } else {
+                setLayerHeight(0, bars.scrimHeight)
+                setLayerGravity(0, Gravity.BOTTOM or Gravity.FILL_HORIZONTAL)
+            }
+        }
+    } else null
+}
+
+@Suppress("DEPRECATION")
+internal fun WindowInsets.sheetNavigationExtension(bottom: Int): Int {
+    // API 29 combines the keyboard and bars. Treat the excess over the stable inset as keyboard height.
+    if (Build.VERSION.SDK_INT < 30) return if (bottom > stableInsetBottom) 0 else bottom
+    return sheetNavigationExtension(
+        bottom,
+        getInsets(WindowInsets.Type.navigationBars()).bottom,
+        getInsets(WindowInsets.Type.ime()).bottom,
+    )
+}
+
+// A taller system bar can lift the content above navigation. Fill the entire gap to the edge.
+internal fun sheetNavigationExtension(bottom: Int, navigation: Int, ime: Int): Int =
+    if (navigation > 0 && ime == 0) bottom else 0
+
+// Extend only the card background into the backdrop's padding. Detents measure the content.
+internal fun FrameLayout.LayoutParams.setSheetHeight(contentHeight: Int, navigation: Int) {
+    height = contentHeight + navigation
+    bottomMargin = -navigation
+}
+
 internal fun readHostSheetBoundsAndInsets(
     activity: Activity,
     backdrop: FrameLayout?,
@@ -105,39 +221,18 @@ internal fun readHostSheetBoundsAndInsets(
     val decor = activity.window?.decorView
     var hostW = decor?.width ?: 0
     var hostH = decor?.height ?: 0
-    var insetL = 0
-    var insetT = 0
-    var insetR = 0
-    var insetB = 0
+    var insets = backdrop?.rootWindowInsets ?: decor?.rootWindowInsets
     if (Build.VERSION.SDK_INT >= 30) {
         val wm = activity.windowManager.currentWindowMetrics
         if (hostW <= 0) hostW = wm.bounds.width()
         if (hostH <= 0) hostH = wm.bounds.height()
-        val insets = backdrop?.rootWindowInsets ?: decor?.rootWindowInsets ?: wm.windowInsets
-        val sys = insets.getInsets(WindowInsets.Type.systemBars() or WindowInsets.Type.ime())
-        insetL = sys.left
-        insetT = sys.top
-        insetR = sys.right
-        insetB = sys.bottom
-    } else {
-        val insets = backdrop?.rootWindowInsets ?: decor?.rootWindowInsets
-        if (insets != null) {
-            @Suppress("DEPRECATION")
-            run {
-                insetL = insets.systemWindowInsetLeft
-                insetT = insets.systemWindowInsetTop
-                insetR = insets.systemWindowInsetRight
-                insetB = insets.systemWindowInsetBottom
-            }
-        }
+        if (insets == null) insets = wm.windowInsets
     }
     if (backdrop != null && backdropInsetsApplied) {
-        insetL = backdrop.paddingLeft
-        insetT = backdrop.paddingTop
-        insetR = backdrop.paddingRight
-        insetB = backdrop.paddingBottom
+        return intArrayOf(hostW, hostH, backdrop.paddingLeft, backdrop.paddingTop, backdrop.paddingRight, backdrop.paddingBottom)
     }
-    return intArrayOf(hostW, hostH, insetL, insetT, insetR, insetB)
+    val sys = insets?.sheetInsets()
+    return intArrayOf(hostW, hostH, sys?.left ?: 0, sys?.top ?: 0, sys?.right ?: 0, sys?.bottom ?: 0)
 }
 
 /**
@@ -611,9 +706,13 @@ internal class SheetCardLayout(
         anim?.cancel()
     }
 
+    fun frameHeightPx(): Int = layoutParams?.height?.takeIf { it > 0 } ?: height
+
+    fun detentHeightPx(): Int = (frameHeightPx() - paddingBottom).coerceAtLeast(1)
+
     fun animateToHeightPx(targetHeightPx: Int) {
         cancelHeightAnimator()
-        val currentH = (layoutParams?.height?.takeIf { it > 0 } ?: height).coerceAtLeast(1)
+        val currentH = detentHeightPx()
         if (!settleAnim.begin(currentH, targetHeightPx, ValueAnimator.areAnimatorsEnabled())) {
             onApplyHeightPx(targetHeightPx)
             return
@@ -726,7 +825,7 @@ internal class SheetCardLayout(
                     prevRawY = downRawY
                     prevEventTimeMs = ev.eventTime
                     velocityYPxPerSec = 0f
-                    startHeightPx = (layoutParams?.height?.takeIf { it > 0 } ?: height).coerceAtLeast(1)
+                    startHeightPx = detentHeightPx()
                     currentDragHeightPx = startHeightPx
                     trackingDrag = true
                     isDraggingDetent = false

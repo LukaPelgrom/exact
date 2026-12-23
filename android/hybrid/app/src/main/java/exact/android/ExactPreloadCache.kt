@@ -2,19 +2,16 @@ package exact.android
 
 import java.io.IOException
 import java.io.InputStream
-import java.security.MessageDigest
+import java.nio.ByteBuffer
 import java.util.concurrent.CompletableFuture
 
-/**
- * Manages pre-boot HTTP preloads (`assets/launch.exls` and `Native.launchRequests`)
- * and local-dev `--origin FROM=TO` URL rewriting (`LLP 1240.002` D3).
- */
+/** One activity's guard-safe manifest requests and development origin override (LLP 1240.002 D3). */
 internal class ExactPreloadCache(private val openAsset: (String) -> InputStream) {
     private data class PreloadKey(
         val method: String,
         val url: String,
         val headers: List<String>,
-        val bodyDigest: String,
+        val body: ByteBuffer?,
     )
 
     private val preloads = HashMap<PreloadKey, CompletableFuture<HttpReply>>()
@@ -38,44 +35,44 @@ internal class ExactPreloadCache(private val openAsset: (String) -> InputStream)
     fun startExlsPreload(
         httpTransport: HttpTransport,
         scheduleIo: (() -> Unit) -> Boolean,
-    ): CompletableFuture<ExlsReader.Manifest?> {
-        val exlsFuture = CompletableFuture<ExlsReader.Manifest?>()
-        if (!scheduleIo {
-                val manifest = try {
-                    openAsset("launch.exls").use { input ->
-                        ExlsReader.decode(input.readBytes(), allowCleartextHttp = originRewrite != null)
+    ): CompletableFuture<Unit> {
+        val reserved = CompletableFuture<Unit>()
+        val scheduled = try {
+            scheduleIo {
+                val pending = try {
+                    val rows = openAsset("launch.exls").use {
+                        ExlsReader.decode(it.readBytes(), allowCleartextHttp = originRewrite != null)
                     }
+                    rows.orEmpty().mapNotNull { row -> reserve(row)?.let { row to it } }
                 } catch (_: Throwable) {
-                    null
+                    finishLaunch()
+                    return@scheduleIo
+                } finally {
+                    // The owner can claim a row while the backend starts.
+                    reserved.complete(Unit)
                 }
-                if (manifest != null) {
-                    for (r in manifest.preUrlRows) {
-                        enqueuePreload(httpTransport, r.method, r.url, r.headers, r.body)
+                for ((row, future) in pending) {
+                    if (future.isCancelled) continue
+                    try {
+                        val handle = httpTransport.execute(
+                            id = 0L,
+                            method = row.method,
+                            url = rewriteOrigin(row.url),
+                            headers = row.headers,
+                            body = row.body,
+                        ) { reply -> future.complete(reply) }
+                        future.whenComplete { _, _ -> if (future.isCancelled) handle.cancel() }
+                    } catch (_: Throwable) {
+                        synchronized(preloads) { preloads.values.remove(future) }
+                        future.cancel(false)
                     }
                 }
-                exlsFuture.complete(manifest)
             }
-        ) {
-            exlsFuture.complete(null)
+        } catch (_: Throwable) {
+            false
         }
-        return exlsFuture
-    }
-
-    fun enqueueLaunchRequests(
-        plan: ByteArray,
-        initialUrl: String,
-        exlsManifest: ExlsReader.Manifest?,
-        httpTransport: HttpTransport,
-    ) {
-        if (exlsManifest != null && !exlsManifest.hasRouteDependent) return
-        val launchFrame = try {
-            Native.launchRequests(plan, initialUrl)
-        } catch (_: UnsatisfiedLinkError) {
-            null
-        } ?: return
-        for (r in HttpTransport.decodeRequestsFrame(launchFrame)) {
-            enqueuePreload(httpTransport, r.method, r.url, r.headers, r.body)
-        }
+        if (!scheduled) reserved.complete(Unit)
+        return reserved
     }
 
     fun take(
@@ -96,37 +93,15 @@ internal class ExactPreloadCache(private val openAsset: (String) -> InputStream)
         unclaimed.forEach { it.cancel(false) }
     }
 
-    private fun enqueuePreload(
-        httpTransport: HttpTransport,
-        method: String,
-        url: String,
-        headers: List<Pair<String, String>>,
-        body: ByteArray,
-    ) {
-        val key = preloadKey(method, url, headers, body)
+    private fun reserve(row: ExlsReader.Row): CompletableFuture<HttpReply>? {
+        // An app-supplied backend can change the array after the key enters the map.
+        val body = if (row.body.isEmpty()) row.body else row.body.copyOf()
+        val key = preloadKey(row.method, row.url, row.headers, body)
         val future = CompletableFuture<HttpReply>()
         synchronized(preloads) {
-            if (finished || preloads.putIfAbsent(key, future) != null) return
+            if (finished || preloads.putIfAbsent(key, future) != null) return null
         }
-        // A launch row has no loader ID yet. Cancellation follows its future across adoption.
-        val handle = try {
-            httpTransport.execute(
-                id = 0L,
-                method = method,
-                url = rewriteOrigin(url),
-                headers = headers,
-                body = body,
-                maxBytes = API_BODY_CEILING_BYTES,
-                priority = HTTP_PRIORITY_NORMAL,
-            ) { reply -> future.complete(reply) }
-        } catch (_: RuntimeException) {
-            // A synchronous rejection must not strand the owner waiting for the manifest.
-            future.complete(refusedHttpRequest())
-            return
-        }
-        future.whenComplete { _, _ ->
-            if (future.isCancelled) handle.cancel()
-        }
+        return future
     }
 
     private fun preloadKey(
@@ -141,12 +116,6 @@ internal class ExactPreloadCache(private val openAsset: (String) -> InputStream)
             val lower = k.lowercase()
             if (lower == "if-none-match" || lower == "if-modified-since") null else "$lower:${v.trim()}"
         }.sorted(),
-        bodyDigest = if (body.isEmpty()) {
-            ""
-        } else {
-            MessageDigest.getInstance("SHA-256")
-                .digest(body)
-                .joinToString("") { "%02x".format(it) }
-        },
+        body = if (body.isEmpty()) null else ByteBuffer.wrap(body),
     )
 }

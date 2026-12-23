@@ -169,7 +169,7 @@ function initialize({strip, noApi, seed, countWindow, countRetry, mode}, countRe
     const Observer = window.MutationObserver;
     window.MutationObserver = class extends Observer {
       constructor(callback) {
-        const tracked = String(callback).includes('routeScrollWaiting');
+        const tracked = callback.name === 'retryScroll';
         super(tracked ? (...args)=>{work.batches++;callback(...args);} : callback);
       }
     };

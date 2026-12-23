@@ -48,7 +48,7 @@ export function gameWorker(source, options = {}) {
   const wasm = new Proxy({ ...options.wasm?.(memory, out), memory, output: () => 64, output_len: () => length, output_arena_len: () => 0,
     panic_len: () => 0, panicked: () => false,
     message: () => { new Uint8Array(memory.buffer, 4096, errorBytes.length).set(errorBytes); return 4096; }, message_len: () => errorBytes.length,
-    session_free: () => { freed = true; }, allocate: () => 8192, next_tick: () => 1n,
+    session_free: () => { freed = true; }, allocate: () => 8192, next_tick: options.nextTick ?? (() => 1n),
   }, { get(target, key) {
     const value = target[key];
     if (typeof value === 'function') return (...args) => { access(key); return value(...args); };
@@ -139,7 +139,7 @@ export function gameWorker(source, options = {}) {
     submits: () => submits, uploads: () => uploads, lostDraws: () => lostDraws, recovered: () => recovered,
     async start(held = false) { const id = send('start', { canvas: options.canvas ?? {}, facts: { width: 100, height: 100, ratio: 1 }, options: { held, bridge: [true, false, false] } }); await turns(); check(reply(id) && !reply(id).error, 'start succeeds: ' + JSON.stringify(reply(id))); },
     wait() { waiting = deferred(); }, release() { waiting?.resolve(); waiting = null; },
-    frame() { for (const [id, fn] of [...frames]) { frames.delete(id); fn(1); } },
+    frame(at = 1) { for (const [id, fn] of [...frames]) { frames.delete(id); fn(at); } },
     async stop() { send('stop'); await turns(); },
   };
 }

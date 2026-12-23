@@ -92,7 +92,7 @@ impl Opening {
     }
 }
 
-impl GroundData {
+impl ground::GroundData {
     pub(super) fn start_collection(
         &self,
         collection: Option<Collection>,

@@ -102,15 +102,16 @@ impl Dialogs {
                 flat.insert(node);
             }
             let mut opened = false;
-            let mut entries = 0usize;
             for &child in children {
-                if Some(child) == submenu {
+                if Some(child) == submenu
+                    || sides
+                        .roles
+                        .get(&u64::from(child))
+                        .is_some_and(|(row, _)| row.role == exact_scene::Role::Separator as u32)
+                {
                     continue;
                 }
                 let (p, pressed) = self.parts.get(&child).ok_or(POPOVER_ERR)?;
-                if is_separator(p) {
-                    continue;
-                }
                 let kind = item_at(child)?.node.kind;
                 let columns = p.carried().ok_or(POPOVER_ERR)?;
                 let action = columns.get(PropId::Popovertargetaction as u16);
@@ -121,7 +122,6 @@ impl Dialogs {
                         return Err(POPOVER_ERR.into());
                     }
                     closing.push((node, child, p));
-                    entries += 1;
                     continue;
                 }
                 if action.is_some()
@@ -136,13 +136,8 @@ impl Dialogs {
                     opened = true;
                     inner
                 } else {
-                    // A menu and its named groups are siblings within the same container or visit.
-                    let owner = reader
-                        .resolve(node)
-                        .and_then(|slot| reader.get(slot)?.layout?.parent)
-                        .and_then(|slot| reader.get(slot).map(|row| row.number))
-                        .or_else(|| route(reader, node))
-                        .ok_or(POPOVER_ERR)?;
+                    // A bar menu and its named groups are siblings within one visit.
+                    let owner = route(reader, node).ok_or(POPOVER_ERR)?;
                     let mut matches = item_at(owner)?.children.iter().copied().filter(|id| {
                         self.roots
                             .get(id)
@@ -157,9 +152,8 @@ impl Dialogs {
                     target
                 };
                 result.openers.insert(child, inner);
-                entries += 1;
             }
-            if opened != submenu.is_some() || entries == 0 {
+            if opened != submenu.is_some() {
                 return Err(POPOVER_ERR.into());
             }
         }
@@ -197,40 +191,18 @@ impl Dialogs {
             if found {
                 continue;
             }
-            if !found {
-                let menu_parent = reader
-                    .resolve(node)
-                    .and_then(|slot| reader.get(slot)?.layout?.parent)
-                    .and_then(|slot| reader.get(slot).map(|row| row.number));
-                let menu_route = route(reader, node);
-                let mut same_parent = Vec::new();
-                let mut same_route = Vec::new();
-                for (&cand, (p, press)) in &self.parts {
-                    if *press
-                        || !points_to(p, name)
-                        || p.carried()
-                            .is_some_and(|c| c.get(PropId::Popovertargetaction as u16).is_some())
-                        || item_at(cand).ok().map(|i| i.node.kind) != Some(Kind::Button as u32)
-                    {
-                        continue;
-                    }
-                    let cand_parent = reader
-                        .resolve(cand)
-                        .and_then(|slot| reader.get(slot)?.layout?.parent)
-                        .and_then(|slot| reader.get(slot).map(|row| row.number));
-                    if menu_parent.is_some() && cand_parent == menu_parent {
-                        same_parent.push(cand);
-                    } else if menu_route.is_some() && route(reader, cand) == menu_route {
-                        same_route.push(cand);
-                    }
-                }
-                let candidates = if !same_parent.is_empty() {
-                    same_parent
-                } else {
-                    same_route
-                };
-                for cand in candidates {
-                    if result.openers.insert(cand, node).is_some() {
+            // A page menu has one sibling button and no groups.
+            if parents.values().any(|&owner| owner == node) {
+                return Err(POPOVER_ERR.into());
+            }
+            let parent = reader
+                .resolve(node)
+                .and_then(|id| reader.get(id)?.layout?.parent)
+                .and_then(|id| reader.get(id))
+                .ok_or(POPOVER_ERR)?;
+            for &id in &item_at(parent.number)?.children {
+                if opens(id) && item_at(id)?.node.kind == Kind::Button as u32 {
+                    if found || result.openers.insert(id, node).is_some() {
                         return Err(POPOVER_ERR.into());
                     }
                     found = true;

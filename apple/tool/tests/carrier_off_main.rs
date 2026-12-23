@@ -3,6 +3,9 @@
 use exact_apple_tool::{build, simulator::Simulator, Result};
 use std::fs;
 
+#[path = "carrier/http_symbols.rs"]
+mod http_symbols;
+
 const CONTRACT: &str = r#"component App:
   resource slow = slowAnswer() as shape string else empty()
   view:
@@ -56,6 +59,7 @@ fn run(fixture: &str, canvas: bool) -> Result<()> {
     } else {
         build::build_app_core_from(options, name, &source)?
     };
+    http_symbols::check(&product, false)?;
     let mut device = Simulator::fresh_named(name)?;
     let result = (|| -> Result<()> {
         device.install(&product)?;

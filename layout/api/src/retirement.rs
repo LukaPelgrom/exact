@@ -182,6 +182,8 @@ impl<T: LayoutTree> LayoutJob<T> {
                 arena.release(fragment);
             } else if let Some((fragment, _)) = state.patched_live.pop() {
                 arena.release(fragment);
+            } else if let Some(fragment) = state.deferred.pop_waiting() {
+                arena.release(fragment);
             } else if state.patched_above.pop().is_some()
                 || state.txn.dirty.pop().is_some()
                 || state.caches.pop().is_some()

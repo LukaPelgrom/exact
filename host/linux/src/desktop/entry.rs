@@ -86,15 +86,18 @@ impl Package {
         dev: bool,
         entry: &LaunchUrl,
     ) -> Result<(api::App, exact_plan::Plan), String> {
-        self.prepare(
-            |bytes| Self::read::<MOTION>(bytes, provider, dev, entry),
-            || {
-                gtk4::init().map_err(|e| e.to_string())?;
-                // The first widget would otherwise wait for GTK to load the theme.
-                let _ = gtk4::Settings::default();
-                Ok(())
-            },
-        )
+        let read = |bytes: &[u8]| Self::read::<MOTION>(bytes, provider, dev, entry);
+        #[cfg(feature = "wayland-desktop")]
+        if super::direct::try_root::<MOTION>(entry, dev) {
+            // Only the fallback needs a GTK display. Decide after validation.
+            return self.decode(read);
+        }
+        self.prepare(read, || {
+            gtk4::init().map_err(|e| e.to_string())?;
+            // The first widget would otherwise wait for GTK to load the theme.
+            let _ = gtk4::Settings::default();
+            Ok(())
+        })
     }
 
     // Only the caller touches GTK. Leave small packages on the ordinary
@@ -188,15 +191,18 @@ pub(super) fn new_window(name: &str) -> gtk4::Window {
 // GTK needs the title bar before the window is realized. A later route
 // or dialog can need Back even if the first frame does not.
 pub(super) fn system_titlebar(plan: &exact_plan::Plan) -> bool {
-    plan.router.is_none()
-        && !plan.bindings.iter().any(|binding| {
-            binding.kind == exact_plan::BindingKind::Prop
-                && binding.id == exact_core_plan::vocab::PropId::SemanticTag as u16
-                && exact_core_plan::literal_value(plan, &binding)
-                    .as_ref()
-                    .and_then(|value| value.as_str())
-                    .is_none_or(|tag| tag == "dialog")
-        })
+    plan.router.is_none() && !may_show_dialog(plan)
+}
+
+pub(super) fn may_show_dialog(plan: &exact_plan::Plan) -> bool {
+    plan.bindings.iter().any(|binding| {
+        binding.kind == exact_plan::BindingKind::Prop
+            && binding.id == exact_core_plan::vocab::PropId::SemanticTag as u16
+            && exact_core_plan::literal_value(plan, &binding)
+                .as_ref()
+                .and_then(|value| value.as_str())
+                .is_none_or(|tag| tag == "dialog")
+    })
 }
 
 pub(super) fn back_button(

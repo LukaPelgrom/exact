@@ -195,8 +195,8 @@ fn saved_hints(description: exact_game_core::authoring::Description) -> Result<u
                     .unwrap();
                 let bytes = &row.bytes[field.bytes.0 as usize..field.bytes.1 as usize];
                 assert_eq!(bytes.len(), count as usize * 4);
-                for bytes in bytes.chunks_exact(4) {
-                    let value = f32::from_le_bytes(bytes.try_into().unwrap());
+                for bytes in bytes.as_chunks::<4>().0 {
+                    let value = f32::from_le_bytes(*bytes);
                     let v = f64::from(value);
                     let at = format!("{}.{key}.{} = {value}", part.name, member.name);
                     if v < min || v > max {

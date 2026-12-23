@@ -206,8 +206,8 @@ pub fn decode_histogram(bytes: &[u8]) -> Result<[u32; HISTOGRAM_BINS], String> {
         ));
     }
     let mut bins = [0u32; HISTOGRAM_BINS];
-    for (dst, chunk) in bins.iter_mut().zip(bytes.chunks_exact(4)) {
-        *dst = u32::from_le_bytes(chunk.try_into().unwrap());
+    for (dst, chunk) in bins.iter_mut().zip(bytes.as_chunks::<4>().0) {
+        *dst = u32::from_le_bytes(*chunk);
     }
     Ok(bins)
 }

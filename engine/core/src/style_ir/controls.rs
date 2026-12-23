@@ -7,21 +7,38 @@ impl StylePropId {
 }
 
 impl ComputedStyle {
-    /// Platform style ordinal and control size. Zero leaves the configuration default alone.
-    pub fn button_configuration(&self) -> [u32; 2] {
-        [StylePropId::BUTTON_STYLE, StylePropId::CONTROL_SIZE].map(|property| {
-            match self.extension(property) {
-                Some(StyleValue::Keyword(value)) => u32::from(value),
-                _ => 0,
-            }
-        })
+    /// Edge waivers, layout padding and the signed request for the native controller.
+    pub fn safe_area_policy(&self) -> (u16, Option<[u16; 4]>, [i16; 4]) {
+        use StyleValue::*;
+        match self.extension(StylePropId::SAFE_AREA) {
+            Some(Keyword(bits) | SafeAdjustment(bits, _)) => (bits, None, [0; 4]),
+            Some(ControllerAdjustment(bits, edges)) => (bits, None, edges),
+            Some(SafePadding(edges)) if edges != [0; 4] => (0, Some(edges), [0; 4]),
+            _ => Default::default(),
+        }
     }
-    /// Authored `-exact-corner-style` ordinal (`0` omitted, `1..=5` matching `ControlCornerStyle`).
-    pub fn control_corner_style(&self) -> u32 {
-        match self.extension(StylePropId::CONTROL_CORNER_STYLE) {
+
+    pub fn safe_area_reservation(&self) -> Option<[i32; 4]> {
+        match self.extension(StylePropId::SAFE_AREA)? {
+            StyleValue::SafePadding(edges) if edges != [0; 4] => Some(edges.map(i32::from)),
+            StyleValue::SafeAdjustment(_, edges) if edges != [0; 4] => Some(edges.map(i32::from)),
+            _ => None,
+        }
+    }
+
+    fn control_keyword(&self, property: StylePropId) -> u32 {
+        match self.extension(property) {
             Some(StyleValue::Keyword(value)) => u32::from(value),
             _ => 0,
         }
+    }
+
+    /// Platform style ordinal and control size. Zero leaves the configuration default alone.
+    pub fn button_configuration(&self) -> [u32; 2] {
+        [StylePropId::BUTTON_STYLE, StylePropId::CONTROL_SIZE].map(|p| self.control_keyword(p))
+    }
+    pub fn control_corner_style(&self) -> u32 {
+        self.control_keyword(StylePropId::CONTROL_CORNER_STYLE)
     }
     pub fn interactive(&self) -> Option<bool> {
         match self.extension(StylePropId::POINTER_EVENTS) {

@@ -1,0 +1,4 @@
+check = "cargo test -p exact-pkg-screen-capture"
+gate = false
+package = "exact-pkg-screen-capture"
+reason = "Check physical pixel mapping on every host. The Windows GPU desktop separately exercises native capture."

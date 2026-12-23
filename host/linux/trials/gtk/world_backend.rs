@@ -446,9 +446,9 @@ pub fn show<C: Canvas>(
                 return Ok(());
             };
             let row = font.row;
-            let host: Host = Host::open_measured(
+            let host: Host = Host::start_measured(
                 plan,
-                "/",
+                (1, "/", |_| {}),
                 (),
                 (),
                 worker::dimensions(w, h)?,

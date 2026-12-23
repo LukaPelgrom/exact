@@ -617,6 +617,8 @@ fn mote_seed_params(idx: u32) -> [f32; 8] {
     let phase = frac(f * 0.430_160) * core::f32::consts::TAU;
     let drift_x = (frac(f * 0.271_828) - 0.5) * 0.04;
     let drift_y = 0.012 + frac(f * 0.141_593) * 0.024;
+    // Changing this multiplier would change the pulse sequence for existing seeds.
+    #[allow(clippy::approx_constant)]
     let pulse_hz = 1.2 + frac(f * 0.577_216) * 2.2;
     let warm_mix = frac(f * 0.866_025);
     [x, y, radius, phase, drift_x, drift_y, pulse_hz, warm_mix]

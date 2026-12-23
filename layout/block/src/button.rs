@@ -60,16 +60,17 @@ fn build(make: &MakeFrame, kind: &QuestionKind) -> Box<dyn SolverFrame> {
     make(kind).unwrap_or_else(|refusal| Box::new(Refused(refusal)))
 }
 
+/// A question whose inline size is the button's fit-content size, not yet measured.
 struct Fitting {
-    kind: QuestionKind,
-    make: Box<MakeFrame>,
+    space: ConstraintSpace,
     offer: LayoutUnit,
-    max: Option<LayoutUnit>,
+    measure: bool,
+    make: Box<MakeFrame>,
 }
 
 /// A frame for a button around its own block, flex or grid frame.
 pub struct ButtonFrame {
-    inner: Box<dyn SolverFrame>,
+    inner: Option<Box<dyn SolverFrame>>,
     fitting: Option<Box<Fitting>>,
     checked: bool,
     allow_clamped_labels: bool,
@@ -83,31 +84,23 @@ impl ButtonFrame {
         fits: bool,
         make: impl Fn(&QuestionKind) -> Result<Box<dyn SolverFrame>, LayoutRefusal> + 'static,
     ) -> Self {
-        let offer = match kind {
+        let space = match kind {
             QuestionKind::Layout(space) | QuestionKind::Measure(space)
                 if fits && space.fragmentainer.is_none() && space.fixed[0].is_none() =>
             {
-                match space.available[0] {
-                    Available::Definite(available) => Some((space, available)),
-                    _ => None,
-                }
+                space.inline_offer().map(|offer| (space, offer))
             }
             _ => None,
         };
-        let (inner, fitting) = if let Some((space, offer)) = offer {
-            let mut first = space.clone();
-            first.available[0] = Available::MaxContent;
-            let inner = build(&make, &QuestionKind::Layout(first));
-            let fit = Fitting {
-                kind: kind.clone(),
-                make: Box::new(make),
+        let inner = space.is_none().then(|| build(&make, kind));
+        let fitting = space.map(|(space, offer)| {
+            Box::new(Fitting {
+                space: space.clone(),
                 offer,
-                max: None,
-            };
-            (inner, Some(Box::new(fit)))
-        } else {
-            (build(&make, kind), None)
-        };
+                measure: matches!(kind, QuestionKind::Measure(_)),
+                make: Box::new(make),
+            })
+        });
         Self {
             inner,
             fitting,
@@ -138,29 +131,32 @@ impl SolverFrame for ButtonFrame {
             }
             self.checked = true;
         }
-        let step = self.inner.step(ctx, budget);
-        let FrameStep::Finish(FrameAnswer::Layout(id)) = step else {
-            return step;
-        };
-        if let Some(mut fit) = self.fitting.take() {
-            let width = ctx.arena.get(id).size.width;
-            ctx.arena.release(id);
-            let (QuestionKind::Layout(space) | QuestionKind::Measure(space)) = &mut fit.kind else {
-                unreachable!()
-            };
-            if fit.max.is_none() && width > fit.offer {
-                fit.max = Some(width);
-                let mut min = space.clone();
-                min.available[0] = Available::MinContent;
-                self.inner = build(&*fit.make, &QuestionKind::Layout(min));
-                self.fitting = Some(fit);
-            } else {
-                let inline = fit.max.map_or(width, |max| max.min(fit.offer).max(width));
+        let inner = self.inner.get_or_insert_with(|| {
+            let fit = self.fitting.as_ref().unwrap();
+            let input = fit.space.intrinsic_input(ctx.tree.epoch(ctx.node));
+            build(&*fit.make, &QuestionKind::Intrinsic(input))
+        });
+        let id = match inner.step(ctx, budget) {
+            FrameStep::Finish(FrameAnswer::Layout(id)) => id,
+            FrameStep::Finish(FrameAnswer::Intrinsic(sizes)) if self.fitting.is_some() => {
+                let Fitting {
+                    mut space,
+                    offer,
+                    measure,
+                    make,
+                } = *self.fitting.take().unwrap();
+                let inline = offer.min(sizes.max_content).max(sizes.min_content);
                 space.fixed[0] = Some((inline, Definite(true)));
-                self.inner = build(&*fit.make, &fit.kind);
+                let kind = if measure {
+                    QuestionKind::Measure(space)
+                } else {
+                    QuestionKind::Layout(space)
+                };
+                self.inner = Some(build(&*make, &kind));
+                return FrameStep::Continue;
             }
-            return FrameStep::Continue;
-        }
+            step => return step,
+        };
         let fragment = ctx.arena.get(id);
         if fragment.baselines.first.is_some() || fragment.baselines.last.is_some() {
             return FrameStep::Finish(FrameAnswer::Layout(id));

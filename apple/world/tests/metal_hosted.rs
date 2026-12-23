@@ -151,14 +151,14 @@ fn wait_until(timeout: Duration, mut pred: impl FnMut() -> bool) -> bool {
 /// Counts distinct packed RGBA/BGRA colors in a rendered pixel buffer and
 /// rejects uniform single-color clear stubs.
 fn verify_non_stub_pixels(name: &str, bytes: &[u8]) -> Result<usize, String> {
-    if bytes.len() < 16 || bytes.len() % 4 != 0 {
+    if bytes.len() < 16 || !bytes.len().is_multiple_of(4) {
         return Err(format!(
             "{name}: invalid pixel buffer length {}",
             bytes.len()
         ));
     }
     let mut distinct = BTreeSet::new();
-    for px in bytes.chunks_exact(4) {
+    for px in bytes.as_chunks::<4>().0 {
         distinct.insert([px[0], px[1], px[2], px[3]]);
         if distinct.len() >= 16 {
             break;
@@ -237,7 +237,7 @@ fn render_offscreen_metal(spec: &GameSpec, bundle: &[u8]) -> (Vec<u8>, String) {
             for reply in device.poll() {
                 match reply.body {
                     ReplyBody::Committed => committed = true,
-                    ReplyBody::Readback { id, bytes, .. } if id == 0 => {
+                    ReplyBody::Readback { id: 0, bytes, .. } => {
                         last_pixels = Some(bytes);
                         got_readback = true;
                     }
@@ -375,7 +375,7 @@ fn metal_drift_and_greybox_bake_mount_and_present_real_frames() {
 
 #[test]
 fn seeded_uniform_clear_stub_is_refused() {
-    let stub_bgra = vec![0x1c, 0x24, 0x18, 0xff].repeat((WIDTH * HEIGHT) as usize);
+    let stub_bgra = [0x1c, 0x24, 0x18, 0xff].repeat((WIDTH * HEIGHT) as usize);
     let err = verify_non_stub_pixels("stub", &stub_bgra)
         .expect_err("uniform solid-color clear stub must be refused");
     assert!(err.contains("solid-color clear refused"), "{err}");

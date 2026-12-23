@@ -1,6 +1,36 @@
 use super::*;
 
 #[test]
+fn only_shortcuts_and_reloadable_windows_link_key_commands() {
+    let app = |attr| {
+        contract::compile(&format!(
+            "component App:\n  state count = 0\n  action share:\n    count = count + 1\n  view:\n    button \"Share\" {attr} press=share\n"
+        )).unwrap()
+    };
+    let plain = app("");
+    let keys = app(r#"aria-keyshortcuts="Meta+Shift+S""#);
+    let links = |plan: &exact_plan::Plan, navigation, reloadable| {
+        let mut hooks = super::super::SwiftHooks::default();
+        hooks.configure_window_hosts(plan, navigation, false, false, false, reloadable);
+        let mut source = String::new();
+        hooks.emit(&mut source);
+        let commands = source.contains("override var keyCommands");
+        assert_eq!(
+            source.contains("UIMenuSystem.main.setNeedsRebuild()"),
+            commands
+        );
+        commands
+    };
+    assert!(!crate::selection::native_hints(&keys));
+    assert!(!crate::selection::window_keys(&keys));
+    for navigation in [false, true] {
+        assert!(!links(&plain, navigation, false));
+        assert!(links(&keys, navigation, false));
+        assert!(links(&plain, navigation, true));
+    }
+}
+
+#[test]
 fn select_chrome_extras_links_readouts_only_for_status_or_reloadable_chrome_plans() {
     use super::super::SwiftHooks;
 
@@ -59,6 +89,89 @@ component App:
     assert_eq!(count(true, &app_nav, false), (true, 1));
     assert_eq!(count(true, &plain, true), (true, 1));
     assert_eq!(count(false, &status, false), (false, 0));
+}
+
+#[test]
+fn bar_prominence_links_only_for_header_actions_that_can_request_it() {
+    let src = r#"
+routes nav:
+  home "/"
+component App:
+  state active = false
+  state label = "hello"
+  action toggle:
+    active = !active
+    label = label + "x"
+  view:
+    main:
+      for e in stack(nav) key=e.id:
+        column navigationKey=`${e.id}` navigationBar="auto":
+          header:
+            h1 "Edit"
+            button press=toggle buttonStyle="plain":
+              text "Done"
+          button press=toggle buttonStyle="bordered-prominent":
+            text "Continue"
+"#;
+    let linked = |style: &str, reloadable| {
+        let plan = contract::compile(&src.replace(r#""plain""#, style)).unwrap();
+        let mut hooks = super::super::SwiftHooks {
+            button: true,
+            button_face: true,
+            ..Default::default()
+        };
+        hooks.select_chrome_extras(true, &plan, reloadable, &mut Vec::new());
+        let mut links = String::new();
+        hooks.emit(&mut links);
+        links.contains("ButtonFaceOverride.borderedProminent")
+    };
+    for (style, expected) in [
+        (r#""plain""#, false),
+        (r#""bordered-prominent""#, true),
+        (r#"(active ? "plain" : "bordered-prominent")"#, true),
+        (r#"(active ? "plain" : "filled")"#, false),
+        (
+            r#"(label.trim() == "" ? "plain" : "bordered-prominent")"#,
+            true,
+        ),
+        (r#"(label.trim() == "" ? "plain" : "filled")"#, false),
+        (
+            r#"(label.trim() == "bordered-prominent" ? "plain" : "filled")"#,
+            false,
+        ),
+    ] {
+        assert_eq!(linked(style, false), expected, "{style}");
+    }
+    assert!(linked(r#""plain""#, true));
+}
+
+#[test]
+fn bar_prominence_follows_match_results_including_an_open_arm() {
+    for (some, expected) in [
+        (r#""filled""#, false),
+        (r#""bordered-prominent""#, true),
+        ("label.trim()", true),
+    ] {
+        // Compile the match as text because buttonStyle only admits literal choices.
+        let plan = contract::compile(&format!(
+            r#"component App:
+  state label = "hello"
+  view:
+    text (match parseNumber(label) {{ case some(n) => {some}, case none => "plain" }})
+"#
+        ))
+        .unwrap();
+        let text = plan
+            .bindings
+            .iter()
+            .find(|b| b.is_prop(exact_schema::PropId::Text))
+            .unwrap();
+        assert_eq!(
+            selection::may_return_word(&plan, &text, "bordered-prominent"),
+            expected,
+            "{some}"
+        );
+    }
 }
 
 #[test]
@@ -671,12 +784,15 @@ fn development_templates_link_the_native_effects_a_stamped_plan_can_use() {
     ];
     let readers = |plan: &exact_plan::Plan, canvas, resident, dynamic_core| {
         let mut sources = Vec::new();
+        let mut hooks = super::super::SwiftHooks {
+            uses_transform: crate::selection::uses_box_transforms(plan),
+            ..Default::default()
+        };
         attach_effect_hosts(
+            &mut hooks,
             plan,
             canvas,
-            resident,
-            dynamic_core,
-            crate::selection::uses_box_transforms(plan),
+            resident || dynamic_core,
             &mut sources,
         );
         files
@@ -807,9 +923,9 @@ fn a_clear_navigation_bar_tracks_the_scroll_even_without_inset_reads() {
         let plan = contract::compile(&text).unwrap();
         let fixed = owner_policy(&plan);
         let loaded = exact_apple_session::inset_readers::inset_readers(&plan);
-        assert!(!fixed.inset_padding && !loaded.padding && !loaded.regions && !fixed.chain);
+        assert!(!fixed.insets.padding && !loaded.padding && !loaded.regions && !fixed.chain);
         assert_eq!(fixed.enabled, expected, "{text}");
-        assert_eq!(fixed.scroll_credit, expected, "{text}");
+        assert_eq!(fixed.insets.scroll_credit, expected, "{text}");
         assert_eq!(loaded.controller, expected, "{text}");
         assert_eq!(loaded.scroll_credit, expected, "{text}");
     }
@@ -846,7 +962,7 @@ component App:
             .replace("padding=0", property);
         let plan = contract::compile(&source).unwrap();
         let owner = owner_policy(&plan);
-        assert!(!owner.inset_padding);
+        assert!(!owner.insets.padding);
         for (gestures, snap, reveal) in [
             (true, false, false),
             (false, true, false),
@@ -948,7 +1064,10 @@ fn a_strip_shares_the_padding_reader_selection() {
         let mut out = String::new();
         SwiftHooks {
             owner: OwnerPolicy {
-                inset_padding: padding,
+                insets: selection::inset_readers::InsetReaders {
+                    padding,
+                    ..owner.insets
+                },
                 ..owner
             },
             scroll,
@@ -959,6 +1078,38 @@ fn a_strip_shares_the_padding_reader_selection() {
         for name in ["stripBacking", "stripClipWidth"] {
             assert_eq!(out.contains(name), scroll && viewport && padding, "{name}");
         }
+    }
+}
+
+#[test]
+fn editor_padding_queries_its_own_edge_without_a_page_scroll() {
+    use super::super::SwiftHooks;
+
+    for (padding, reads) in [
+        ("12px", false),
+        ("calc(12px + var(--exact-safe-area-inset-bottom))", true),
+    ] {
+        let plan = contract::compile(&format!(
+            r#"component App:
+  view:
+    textarea aria-label="Note" padding-bottom="{padding}"
+"#
+        ))
+        .unwrap();
+        let mut links = String::new();
+        SwiftHooks {
+            owner: owner_policy(&plan),
+            field: true,
+            textarea: true,
+            padded_fields: true,
+            native_hints: true,
+            window_host: true,
+            ..Default::default()
+        }
+        .emit(&mut links);
+        assert_eq!(links.contains("func creditTextPadding("), reads);
+        assert_eq!(links.contains("exact_session_scroll_clearance("), reads);
+        assert!(!links.contains("func stripBacking("));
     }
 }
 
@@ -1262,14 +1413,14 @@ fn loaded_insets_follow_style_bindings_without_a_native_chain() {
                 .unwrap();
         let readers = exact_apple_session::inset_readers::inset_readers(&plan);
         let fixed = owner_policy(&plan);
-        assert!(!fixed.chain && readers.routed && fixed.routed);
+        assert!(!fixed.chain && readers.routed && fixed.insets.routed);
         assert_eq!(
             (readers.controller, readers.regions, readers.padding),
             (local, regions, padding),
             "{value}"
         );
         assert_eq!(
-            (fixed.enabled, fixed.regions, fixed.inset_padding),
+            (fixed.enabled, fixed.insets.regions, fixed.insets.padding),
             (local, regions, padding),
             "{value}"
         );

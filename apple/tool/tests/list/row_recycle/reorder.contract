@@ -1,0 +1,21 @@
+component App:
+  state items = ["A", "B", "C", "D", "E", "F", "G", "H", "I", "J", "K", "L"]
+  state moved = "Ready"
+  action drop(item: string, before: string?):
+    let rest = items.slice(0, 12).filter(k => k != item)
+    match before:
+      some(b):
+        let i = rest.indexOf(b)
+        items = rest.slice(0, i).concat([item]).concat(rest.slice(i, 12))
+      none:
+        items = rest.concat([item])
+    moved = `Moved ${item}`
+  view:
+    column width="100%":
+      text moved height=48
+      list id="cards" virtualized=true height=224 estimated-item-height=56 reorderdrop=drop testId="cards":
+        for item in items key=item:
+          row height=56 align-items="center" gap=12:
+            box reorderFor="cards" touch-action="none" width=44 height=44 background-color="#2972d3" aria-label=`Move ${item}` testId=`grip-${item}`
+            image (item == "A" ? "assets/card.png" : "assets/alternate.png") width=32 height=32 alt=`Card ${item}`
+            text item

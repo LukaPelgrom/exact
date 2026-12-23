@@ -1,6 +1,77 @@
 //! Style syntax interpreted before a binding is emitted.
 use super::{four_sided, tags, Attr, Expr, StyleId};
 
+/// Compose the outgoing adjustment and the incoming waiver in one policy row.
+/// Both are literal choices, so no string parsing is needed during layout.
+pub(crate) fn additional(
+    value: &Expr,
+    waiver: Option<&Expr>,
+    controller: bool,
+) -> Result<Expr, super::LowerError> {
+    if let Some(Expr::Ternary(condition, yes, no, span)) = waiver {
+        return Ok(Expr::Ternary(
+            condition.clone(),
+            Box::new(additional(value, Some(yes), controller)?),
+            Box::new(additional(value, Some(no), controller)?),
+            *span,
+        ));
+    }
+    let ignore = match waiver {
+        Some(Expr::Str(words, _)) => words.as_str(),
+        _ => "auto",
+    };
+    let words = match style_input(value) {
+        Expr::Ternary(condition, yes, no, span) => {
+            return Ok(Expr::Ternary(
+                condition.clone(),
+                Box::new(additional(yes, waiver, controller)?),
+                Box::new(additional(no, waiver, controller)?),
+                *span,
+            ))
+        }
+        Expr::Str(words, _) if exact_kernel_style::safe_area::additional(words).is_some() => {
+            words.as_str()
+        }
+        Expr::Number(0., _) | Expr::None(_) => "0",
+        _ => {
+            return super::err(
+                "lower-attr-value",
+                "Use one to four signed px lengths or zero for the additional safe area",
+                value.span(),
+            )
+        }
+    };
+    let target = if controller {
+        "controller"
+    } else {
+        "additional"
+    };
+    Ok(Expr::Str(
+        format!("{target} {words} / {ignore}"),
+        value.span(),
+    ))
+}
+
+pub(crate) fn safe_area_padding(value: &Expr) -> Result<Expr, super::LowerError> {
+    match style_input(value) {
+        Expr::Ternary(condition, yes, no, span) => Ok(Expr::Ternary(
+            condition.clone(),
+            Box::new(safe_area_padding(yes)?),
+            Box::new(safe_area_padding(no)?),
+            *span,
+        )),
+        Expr::Str(words, span) if exact_kernel_style::safe_area::padding(words, 0.).is_some() => {
+            Ok(Expr::Str(format!("padding {words}"), *span))
+        }
+        Expr::Number(0., span) => Ok(Expr::Str("padding 0".into(), *span)),
+        _ => super::err(
+            "lower-attr-value",
+            "Use one to four safe-area padding values (auto, zero or nonnegative px below 1024px)",
+            value.span(),
+        ),
+    }
+}
+
 /// Forwarding a prop through another component can add several enum annotations.
 pub(crate) fn enum_argument(mut value: &Expr) -> Option<&Expr> {
     let mut argument = None;

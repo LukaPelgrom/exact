@@ -253,7 +253,7 @@ id = "b-shown"
 family = "B"
 kind = "input"
 protocol = ["exact_engine_api::Event::Shown", "exact_engine_api::Event::Field", "exact_engine_api::ShownInputs::shown_identity", "exact_engine_api::ShownInputs::post_shown"]
-via = ["exact_engine_api::Event::Press", "exact_engine_api::Event::Text"]
+via = ["exact_engine_api::Event::Press", "exact_engine_api::Event::MousePress", "exact_engine_api::Event::Text"]
 compares = { session = true, generation = true, owner = true }
 in_turn = "queued"
 status = "carried"
@@ -267,7 +267,7 @@ configuration = ["default", "exact_typography", "exact_native", "exact_typograph
 id = "e-input"
 family = "E"
 kind = "input"
-protocol = ["exact_engine_api::Event::Press", "exact_engine_api::Event::Text", "exact_engine_api::Event::Paste", "exact_engine_api::Event::KeyboardHeight", "exact_engine_api::Event::Pick", "exact_engine_api::Event::Enter", "exact_engine_api::Event::ContextMenu", "exact_engine_api::Event::Back", "exact_engine_api::Event::DismissModal", "exact_engine_api::Event::Scroll"]
+protocol = ["exact_engine_api::Event::Press", "exact_engine_api::Event::MousePress", "exact_engine_api::Event::Text", "exact_engine_api::Event::Paste", "exact_engine_api::Event::KeyboardHeight", "exact_engine_api::Event::Pick", "exact_engine_api::Event::Enter", "exact_engine_api::Event::ContextMenu", "exact_engine_api::Event::Back", "exact_engine_api::Event::DismissModal", "exact_engine_api::Event::Scroll", "exact_engine_api::Event::Reveal", "exact_engine_api::Event::Touch"]
 compares = { session = false, generation = false, owner = false }
 in_turn = "queued"
 status = "carried"
@@ -574,7 +574,7 @@ configuration = ["exact_native", "exact_typography+exact_native", "exact_native+
 id = "e-native-mounted"
 family = "E"
 kind = "input"
-protocol = ["exact_scene::NativeEvent::Focus", "exact_scene::NativeEvent::Blur", "exact_scene::NativeEvent::Contextmenu", "exact_scene::NativeEvent::ControlInput", "exact_scene::NativeEvent::ControlChange", "exact_scene::NativeEvent::SelectionChange", "exact_scene::NativeEvent::RangeReplacement", "exact_scene::NativeEvent::Load", "exact_scene::NativeEvent::ImageError", "exact_scene::NativeEvent::Message", "exact_scene::NativeEvent::Submit", "exact_scene::NativeEvent::PointerDown", "exact_scene::NativeEvent::PointerMove", "exact_scene::NativeEvent::PointerUp", "exact_scene::NativeEvent::Wheel", "exact_scene::NativeEvent::DragStart", "exact_scene::NativeEvent::DragEnd", "exact_scene::NativeEvent::LocalDrop", "exact_scene::NativeEvent::LocalDropPreviewed", "exact_scene::NativeEvent::LocalEnter", "exact_scene::NativeEvent::LocalOver", "exact_scene::NativeEvent::LocalLeave", "exact_scene::NativeEvent::IntrinsicSize"]
+protocol = ["exact_scene::NativeEvent::Focus", "exact_scene::NativeEvent::Blur", "exact_scene::NativeEvent::Contextmenu", "exact_scene::NativeEvent::ControlInput", "exact_scene::NativeEvent::ControlChange", "exact_scene::NativeEvent::FileCancel", "exact_scene::NativeEvent::SelectionChange", "exact_scene::NativeEvent::RangeReplacement", "exact_scene::NativeEvent::Load", "exact_scene::NativeEvent::ImageError", "exact_scene::NativeEvent::Message", "exact_scene::NativeEvent::Submit", "exact_scene::NativeEvent::Paste", "exact_scene::NativeEvent::PointerDown", "exact_scene::NativeEvent::PointerMove", "exact_scene::NativeEvent::PointerUp", "exact_scene::NativeEvent::Wheel", "exact_scene::NativeEvent::DragStart", "exact_scene::NativeEvent::DragEnd", "exact_scene::NativeEvent::LocalDrop", "exact_scene::NativeEvent::LocalDropPreviewed", "exact_scene::NativeEvent::LocalEnter", "exact_scene::NativeEvent::LocalOver", "exact_scene::NativeEvent::LocalLeave", "exact_scene::NativeEvent::IntrinsicSize"]
 via = ["exact_engine_api::Event::Native", "exact_engine_api::ShownInputs::post_shown"]
 compares = { session = true, generation = true, owner = true }
 in_turn = "queued"

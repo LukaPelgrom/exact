@@ -1,26 +1,21 @@
-//! Resumable CSS Grid Layout Level 3 Grid Lanes solver (`display: grid-lanes` / `inline-grid-lanes`).
-//! Supports column and row lanes, definite / flexible / intrinsic / auto-repeat tracks,
-//! spanning & explicitly placed items, `flow-tolerance` tie-breaking with forward-moving
-//! cursor, CSS `order`, relative & absolute positioning, alignment, and bounded preemption.
+//! Grid lanes (`display: grid-lanes`, CSS Grid 3): tracks in one axis, sized as a grid's,
+//! and items stacked in the other. `GridFrame` runs both; this is what lanes change.
 pub(crate) mod incremental;
 
-use crate::geometry::*;
 #[cfg(exact_core_no_std)]
 #[allow(unused_imports)]
 use crate::no_std_prelude::*;
-use crate::placement::MAX_GRID_TRACKS;
-use crate::repeat::RepeatPlan;
-use crate::sizing::finalize_simple_tracks;
-use crate::style::{as_self, resolve_alignment};
-use crate::tracks::{unit, Breadth, SmallBuf, Track};
+use crate::placement::placement;
+use crate::tracks::{Breadth, SmallBuf, Track};
+use crate::*;
 use alloc::rc::Rc;
-use exact_layout::*;
 
 const ZERO: LayoutUnit = LayoutUnit::ZERO;
+/// The end of a collapsed lane, which holds nothing.
+const NO_ROOM: i64 = i64::MAX / 4;
 
-/// Determine the grid (track) axis for a Grid Lanes container per CSS Grid Level 3:
-/// row lanes (`1`) when only `grid-template-rows` (or row `auto-repeat`) is specified;
-/// otherwise column lanes (`0`, stacking vertically).
+/// The axis with the tracks: rows if only `grid-template-rows` gives any, and columns
+/// otherwise.
 #[inline]
 pub(crate) fn grid_axis_for(s: &BoxStyle) -> usize {
     let row_lanes = s.grid.columns.is_empty()
@@ -29,1177 +24,605 @@ pub(crate) fn grid_axis_for(s: &BoxStyle) -> usize {
     usize::from(row_lanes)
 }
 
-/// Resolve CSS Grid Level 3 `flow-tolerance` into `(threshold_raw, is_infinite)`.
-#[inline]
-pub(crate) fn resolve_tolerance(
+/// The gap between stacked items and the distance by which a lane may be further along
+/// than the shortest and still take the next item (`flow-tolerance`).
+fn stacking(
     s: &BoxStyle,
-    text_style: &TextStyle,
-    stack_basis: Option<LayoutUnit>,
+    text: &TextStyle,
+    stack: usize,
+    basis: Option<LayoutUnit>,
     calc: &CalcTable,
-) -> Result<(i64, bool), UnitDiagnostic> {
-    match s.grid_container.flow_tolerance {
-        GridFlowTolerance::Infinite => Ok((0, true)),
-        GridFlowTolerance::Normal => {
-            let em = text_style.font_size_unit()?;
-            Ok((i64::from(em.raw()), false))
-        }
-        GridFlowTolerance::Length(l) => {
-            let v = resolve_length(l, stack_basis, calc)?
-                .unwrap_or(ZERO)
-                .max(ZERO);
-            Ok((i64::from(v.raw()), false))
-        }
-    }
-}
-
-/// Resolve an item's grid-axis placement (`[start_line, end_line]`) against `track_count`
-/// explicit lanes, returning `(explicit_start, clamped_span)`.
-#[inline]
-pub(crate) fn resolve_lane_span(
-    cs: &BoxStyle,
-    grid_axis: usize,
-    track_count: usize,
-) -> (Option<usize>, usize) {
-    let k = track_count.max(1);
-    let [start_line, end_line] = cs.grid_item.placement[grid_axis];
-    let resolve_idx = |line: i32| -> usize {
-        if line > 0 {
-            (line - 1).clamp(0, k as i32) as usize
-        } else if line < 0 {
-            (k as i32 + 1 + line).clamp(0, k as i32) as usize
-        } else {
-            0
-        }
+) -> Result<(LayoutUnit, i64), UnitDiagnostic> {
+    let tolerance = match s.grid_container.flow_tolerance {
+        GridFlowTolerance::Infinite => i64::MAX,
+        GridFlowTolerance::Normal => i64::from(text.font_size_unit()?.raw()),
+        GridFlowTolerance::Length(value) => i64::from(used_gap(value, basis, calc)?.raw()),
     };
-    match (start_line, end_line) {
-        (GridLine::Line(s), GridLine::Line(e)) => {
-            let a = resolve_idx(s);
-            let b = resolve_idx(e);
-            let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
-            let start = lo.min(k - 1);
-            let span = hi.saturating_sub(lo).max(1).min(k - start);
-            (Some(start), span)
-        }
-        (GridLine::Line(s), GridLine::Span(sp)) => {
-            let start = resolve_idx(s).min(k - 1);
-            let span = (sp as usize).max(1).min(k - start);
-            (Some(start), span)
-        }
-        (GridLine::Line(s), GridLine::Auto) => {
-            let start = resolve_idx(s).min(k - 1);
-            (Some(start), 1)
-        }
-        (GridLine::Span(sp), GridLine::Line(e)) => {
-            let end = resolve_idx(e).clamp(1, k);
-            let span = (sp as usize).max(1).min(end);
-            (Some(end - span), span)
-        }
-        (GridLine::Auto, GridLine::Line(e)) => {
-            let end = resolve_idx(e).clamp(1, k);
-            (Some(end - 1), 1)
-        }
-        (GridLine::Span(sp), _) | (_, GridLine::Span(sp)) => {
-            let span = (sp as usize).max(1).min(k);
-            (None, span)
-        }
-        (GridLine::Auto, GridLine::Auto) => (None, 1),
-    }
+    Ok((used_gap(s.gap[stack], basis, calc)?, tolerance))
 }
 
-/// Choose the placement track and stacking-axis start position for an item of width `span`
-/// according to CSS Grid Level 3 waterfall packing with `flow-tolerance` and a
-/// forward-moving cursor.
-#[inline]
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn pick_lane(
-    running_pos: &[i64],
-    has_item_at: impl Fn(usize) -> bool,
-    cursor: usize,
-    explicit: Option<usize>,
-    span: usize,
-    stack_gap: i64,
+fn lanes_shape(
+    geometry: &BoxGeometry,
+    style: &BoxStyle,
+    grid_axis: usize,
+    [grid_gap, stack_gap]: [LayoutUnit; 2],
     tolerance: i64,
-    tolerance_infinite: bool,
-) -> (usize, i64) {
-    let k = running_pos.len();
-    debug_assert!(k >= 1 && span >= 1 && span <= k);
-    let max_start = k - span;
-    let window_pos = |c: usize| -> i64 {
-        let mut best = 0i64;
-        for t in c..(c + span) {
-            let p = if has_item_at(t) {
-                running_pos[t].saturating_add(stack_gap)
-            } else {
-                0
-            };
-            if p > best {
-                best = p;
-            }
-        }
-        best
-    };
-
-    if let Some(st) = explicit {
-        let c = st.min(max_start);
-        return (c, window_pos(c));
+) -> LanesShape {
+    LanesShape {
+        grid_gap,
+        stack_gap,
+        stack_basis: geometry.definite(1 - grid_axis),
+        tolerance,
+        content_start: LayoutPoint {
+            x: geometry.start[0],
+            y: geometry.start[1],
+        },
+        padding: geometry.padding,
+        border: style.border,
+        justify_items: style.grid_container.justify_items,
+        align_items: style.align_items,
     }
-
-    if tolerance_infinite {
-        let c = if cursor <= max_start { cursor } else { 0 };
-        return (c, window_pos(c));
-    }
-
-    let mut min_pos = i64::MAX;
-    for c in 0..=max_start {
-        let p = window_pos(c);
-        if p < min_pos {
-            min_pos = p;
-        }
-    }
-    let limit = min_pos.saturating_add(tolerance);
-    let start_scan = if cursor <= max_start { cursor } else { 0 };
-    for c in start_scan..=max_start {
-        let p = window_pos(c);
-        if p <= limit {
-            return (c, p);
-        }
-    }
-    for c in 0..start_scan {
-        let p = window_pos(c);
-        if p <= limit {
-            return (c, p);
-        }
-    }
-    (0, min_pos)
 }
 
-#[inline]
-pub(crate) fn advance_cursor(
+fn track_areas(tracks: &[Track]) -> impl Iterator<Item = (i64, LayoutUnit)> + '_ {
+    tracks.iter().map(|track| (track.start, track.base))
+}
+
+/// How far each lane is filled, and where the search for the next one starts.
+pub(crate) struct LaneState {
+    /// Each lane's end past the gap that follows its last item.
+    ends: SmallBuf<i64, 8>,
     cursor: usize,
-    explicit: bool,
-    start: usize,
-    span: usize,
-    k: usize,
-) -> usize {
-    if explicit {
-        cursor
-    } else if start + span >= k {
-        0
-    } else {
-        start + span
-    }
-}
-
-#[inline]
-pub(crate) fn has_item_bit(mask: u64, lane: usize) -> bool {
-    lane < 64 && ((mask >> lane) & 1) != 0
-}
-
-#[inline]
-pub(crate) fn set_item_bit(mask: &mut u64, start: usize, span: usize) {
-    for t in start..(start + span) {
-        if t < 64 {
-            *mask |= 1u64 << t;
-        }
-    }
-}
-
-#[inline]
-pub(crate) fn span_extent(
-    track_starts: &[i64],
-    track_sizes: &[LayoutUnit],
-    start: usize,
-    span: usize,
-) -> LayoutUnit {
-    let end = start + span - 1;
-    unit(track_starts[end] + i64::from(track_sizes[end].raw()) - track_starts[start])
-}
-
-/// Build an `ItemGeometry` for an item placed in a Grid Lanes container (column or row lanes).
-#[inline]
-pub(crate) fn lanes_item_geometry(
-    parent: &BoxGeometry,
-    parent_style: &BoxStyle,
-    child_style: &BoxStyle,
-    has_leaf: bool,
-    grid_axis: usize,
-    track_start: i64,
-    track_size: LayoutUnit,
-    stack_pos: i64,
-    calc: &CalcTable,
-) -> Result<ItemGeometry, UnitDiagnostic> {
-    if grid_axis == 0 {
-        let areas = [
-            (i64::from(parent.start[0].raw()) + track_start, track_size),
-            (i64::from(parent.start[1].raw()) + stack_pos, ZERO),
-        ];
-        ItemGeometry::new(
-            (parent, parent_style),
-            (child_style, has_leaf),
-            areas,
-            true,
-            calc,
-        )
-    } else {
-        // Row lanes: grid_axis = 1 (definite track height), stack_axis = 0 (unconstrained width).
-        let alignments = [0, 1].map(|axis| {
-            let value = if axis == 0 {
-                child_style.grid_item.justify_self
-            } else {
-                child_style.grid_item.align_self
-            };
-            let container = if axis == 0 {
-                parent_style.grid_container.justify_items
-            } else {
-                parent_style.grid_container.align_items
-            };
-            let fallback = match container {
-                GridAlignment::Standard(AlignSelf::Auto) => as_self(if axis == 0 {
-                    AlignItems::Normal
-                } else {
-                    parent_style.align_items
-                }),
-                other => {
-                    resolve_alignment(
-                        other,
-                        AlignSelf::Normal,
-                        axis,
-                        parent.writing,
-                        child_style.writing,
-                    )
-                    .0
-                }
-            };
-            resolve_alignment(value, fallback, axis, parent.writing, child_style.writing)
-        });
-        let align = alignments.map(|(a, _)| a);
-        let safe = alignments.map(|(_, s)| s);
-        let pct_w = parent.basis[0];
-        let margin_values = resolve_lengths(child_style.margin, [pct_w; 4], calc)?;
-        let margin = logical_edges(parent.writing, margin_values);
-        let avail_h =
-            (track_size - margin[1][0].unwrap_or_default() - margin[1][1].unwrap_or_default())
-                .max(ZERO);
-        let stretch_h = (align[1] == AlignSelf::Stretch
-            || (align[1] == AlignSelf::Normal && child_style.aspect_ratio.is_none()))
-            && !child_style.leaf_sizing.is_replaced()
-            && margin[1].iter().all(Option::is_some)
-            && child_style.size[1] == LengthValue::Auto;
-        let fixed_h = if stretch_h {
-            let clamped = clamp_stretch(child_style, 1, avail_h, Some(track_size), pct_w, calc)?;
-            Some((clamped, Definite(true)))
-        } else {
-            None
-        };
-        let origin = [
-            i64::from(parent.start[0].raw()) + stack_pos,
-            i64::from(parent.start[1].raw()) + track_start,
-        ];
-        Ok(ItemGeometry {
-            align,
-            safe,
-            margin,
-            space: ConstraintSpace {
-                available: [Available::MaxContent, Available::Definite(avail_h)],
-                fixed: [None, fixed_h],
-                percent_basis: [pct_w, Some(track_size)],
-                new_formatting_context: true,
-                writing: child_style.writing,
-                env: parent.env,
-                ..Default::default()
-            },
-            origin,
-            size: [ZERO, track_size],
-            fit_inline: false,
-        })
-    }
-}
-
-/// Check whether all template tracks on `grid_axis` can be resolved directly against a
-/// definite container basis without probing item intrinsic contributions.
-pub(crate) fn try_resolve_definite_tracks(
-    s: &BoxStyle,
-    geom: &BoxGeometry,
-    grid_axis: usize,
-    repeat: &RepeatPlan,
-    calc: &CalcTable,
-) -> Option<(
-    SmallBuf<i64, 8>,
-    SmallBuf<LayoutUnit, 8>,
-    LayoutUnit,
-    LayoutUnit,
-)> {
-    let basis = geom.basis[grid_axis]?;
-    let fixed = if grid_axis == 0 {
-        &s.grid.columns
-    } else {
-        &s.grid.rows
-    };
-    let auto_rep = s.grid_container.auto_repeat[grid_axis].as_ref();
-    let count = repeat.count(fixed.len()).max(1);
-    if count > MAX_GRID_TRACKS {
-        return None;
-    }
-    let gap = resolve_length(s.gap[grid_axis], Some(basis), calc)
-        .ok()?
-        .unwrap_or(ZERO)
-        .max(ZERO);
-    let mut tracks = SmallBuf::<Track, 8>::from_elem(Track::collapsed(), count);
-    for (idx, slot) in tracks.iter_mut().enumerate() {
-        let spec = if fixed.is_empty() && auto_rep.is_none() {
-            None
-        } else {
-            repeat.track(idx as i64, fixed, auto_rep)
-        };
-        let (tr, cyclic) = Track::new(
-            idx as i64,
-            (count, spec),
-            &s.grid_container.auto_tracks[grid_axis],
-            Some(basis),
-            calc,
-        )
-        .ok()?;
-        if cyclic {
-            return None;
-        }
-        // Only definite / pure-flex tracks resolve without intrinsic item probing.
-        let definite_ok = matches!(tr.min, Breadth::Fixed(_))
-            && matches!(tr.max, Breadth::Fixed(_) | Breadth::Flex(_));
-        let auto_fr_ok = tr.min == Breadth::Auto && matches!(tr.max, Breadth::Flex(_));
-        if !definite_ok && !auto_fr_ok {
-            return None;
-        }
-        *slot = tr;
-    }
-    let inner = finalize_simple_tracks(&mut tracks, gap, geom, grid_axis);
-    let mut starts = SmallBuf::<i64, 8>::from_elem(0, count);
-    let mut sizes = SmallBuf::<LayoutUnit, 8>::from_elem(ZERO, count);
-    for (i, tr) in tracks.iter().enumerate() {
-        starts[i] = tr.start;
-        sizes[i] = tr.base;
-    }
-    Some((starts, sizes, gap, inner))
-}
-
-#[derive(Clone, Copy)]
-struct LanesItem {
-    node: NodeKey,
-    explicit: Option<usize>,
-    span: usize,
-}
-
-enum LanesPhase {
-    Init,
-    PrepareRepeat,
-    CollectChildren,
-    ProbeIntrinsic,
-    LayoutItems,
-    OutOfFlow,
-    Publish,
-}
-
-enum LanesPending {
-    Intrinsic(usize),
-    Layout {
-        index: usize,
-        start_lane: usize,
-        span: usize,
-        explicit: bool,
-        stack_pos: i64,
-        geometry: ItemGeometry,
-    },
-    PositionedLayout {
-        node: NodeKey,
-        origin: LayoutPoint,
-    },
-}
-
-/// Full resumable CSS Grid Level 3 Grid Lanes solver (handles intrinsic tracks,
-/// `repeat(auto-fill/auto-fit)`, column/row lanes, `order`, out-of-flow children,
-/// and `Budget::new(1)` bounded preemption).
-pub(crate) struct LanesFrame {
-    children_of: fn(NodeKey) -> BoxChildren,
-    kind: QuestionKind,
-    phase: LanesPhase,
-    pending: Option<LanesPending>,
-    geometry: Option<BoxGeometry>,
-    grid_axis: usize,
-    repeat: RepeatPlan,
-    track_count: usize,
-    grid_gap: LayoutUnit,
-    stack_gap: LayoutUnit,
-    tolerance: i64,
-    tolerance_infinite: bool,
-    children_walk: Option<BoxChildren>,
-    items: Vec<LanesItem>,
-    ordered: bool,
-    out_of_flow: Vec<NodeKey>,
-    intrinsic_contribs: Vec<(usize, LayoutUnit, LayoutUnit)>,
-    track_starts: Vec<i64>,
-    track_sizes: Vec<LayoutUnit>,
-    grid_inner: LayoutUnit,
-    grid_min_inner: LayoutUnit,
-    running_pos: Vec<i64>,
-    has_item: Vec<bool>,
-    cursor: usize,
-    index: usize,
-    children: ChildList,
-    overflow: LayoutRect,
+    /// The first and last lines of the items in column lanes, from the container's top.
     baselines: Baselines,
-    proved: bool,
-    can_bookmark: bool,
-    overflow_contained: bool,
-    record_items: LaneItemList,
-    checkpoints: Vec<Rc<LaneCheckpoint>>,
 }
 
-impl LanesFrame {
-    pub(crate) fn new(kind: QuestionKind, children_of: fn(NodeKey) -> BoxChildren) -> Self {
+/// The lanes an item takes and its start in the stacking axis.
+#[derive(Clone, Copy)]
+struct LanePlace {
+    lane: usize,
+    span: usize,
+    explicit: bool,
+    stack_pos: i64,
+}
+
+impl LanePlace {
+    #[inline]
+    fn record(&self, outer_stack: i64) -> LaneItemRecord {
+        let clamp = |v: i64| v.clamp(i32::MIN.into(), i32::MAX.into()) as i32;
+        LaneItemRecord {
+            start_lane: self.lane as u16,
+            span: self.span as u16,
+            stack_start: clamp(self.stack_pos),
+            outer_stack: clamp(outer_stack),
+        }
+    }
+}
+
+impl LaneState {
+    fn empty(lanes: usize) -> Self {
         Self {
-            children_of,
-            kind,
-            phase: LanesPhase::Init,
-            pending: None,
-            geometry: None,
-            grid_axis: 0,
-            repeat: RepeatPlan::default(),
-            track_count: 1,
-            grid_gap: ZERO,
-            stack_gap: ZERO,
-            tolerance: 0,
-            tolerance_infinite: false,
-            children_walk: None,
-            items: Vec::new(),
-            ordered: false,
-            out_of_flow: Vec::new(),
-            intrinsic_contribs: Vec::new(),
-            track_starts: Vec::new(),
-            track_sizes: Vec::new(),
-            grid_inner: ZERO,
-            grid_min_inner: ZERO,
-            running_pos: Vec::new(),
-            has_item: Vec::new(),
+            ends: SmallBuf::from_elem(0, lanes),
             cursor: 0,
-            index: 0,
-            children: ChildList::default(),
-            overflow: LayoutRect::default(),
             baselines: Baselines::default(),
-            proved: true,
-            can_bookmark: false,
-            overflow_contained: true,
-            record_items: LaneItemList::default(),
-            checkpoints: Vec::new(),
+        }
+    }
+
+    /// The first lane from the cursor on that is within the tolerance of the shortest
+    /// (CSS Grid 3 §4.1).
+    #[inline]
+    fn pick(&self, explicit: Option<usize>, span: usize, tolerance: i64) -> LanePlace {
+        let start = |lane: usize| {
+            let ends = &self.ends[lane..lane + span];
+            ends.iter().fold(0, |start, &end| start.max(end))
+        };
+        let (lane, stack_pos) = if let Some(lane) = explicit {
+            (lane, start(lane))
+        } else {
+            let last = self.ends.len() - span;
+            let shortest = (0..=last).map(start).min().unwrap_or(0);
+            let limit = shortest.saturating_add(tolerance).min(NO_ROOM - 1);
+            let from = if self.cursor <= last { self.cursor } else { 0 };
+            (from..=last)
+                .chain(0..from)
+                .map(|lane| (lane, start(lane)))
+                .find(|&(_, start)| start <= limit)
+                .unwrap_or((0, shortest))
+        };
+        LanePlace {
+            lane,
+            span,
+            explicit: explicit.is_some(),
+            stack_pos,
+        }
+    }
+
+    /// Negative margins can take the gap after the item, but not move its lanes back.
+    #[inline]
+    fn place(&mut self, at: &LanePlace, outer_stack: i64, gap: LayoutUnit) {
+        let past = at.lane + at.span;
+        let taken = outer_stack.saturating_add(gap.raw().into()).max(0);
+        self.ends[at.lane..past].fill(at.stack_pos + taken);
+        if !at.explicit {
+            self.cursor = if past >= self.ends.len() { 0 } else { past };
         }
     }
 
     #[inline]
-    pub(crate) fn can_bookmark(&self) -> bool {
-        self.can_bookmark
+    fn include_lines(&mut self, lines: Baselines, top: i64) {
+        include_lines(&mut self.baselines, lines, top);
     }
 
-    pub(crate) fn step(&mut self, ctx: &mut StepContext<'_>, budget: &mut Budget) -> FrameStep {
-        if let Some(res) = ctx.child.take() {
-            let answer = match res {
-                Ok(a) => a,
-                Err(e) => return FrameStep::Refuse(e),
-            };
-            let proof = ctx.child_proof.take();
-            if let Err(err) = self.handle_answer(ctx, answer, proof) {
-                return FrameStep::Refuse(err);
-            }
-        }
-        while budget.charge(1) {
-            match self.phase {
-                LanesPhase::Init => {
-                    if let Err(err) = self.init(ctx) {
-                        return FrameStep::Refuse(err);
-                    }
-                }
-                LanesPhase::PrepareRepeat => {
-                    if let Err(err) = self.step_repeat(ctx) {
-                        return FrameStep::Refuse(err);
-                    }
-                }
-                LanesPhase::CollectChildren => {
-                    self.step_collect(ctx);
-                }
-                LanesPhase::ProbeIntrinsic => {
-                    if let Some(step) = self.step_probe_intrinsic(ctx) {
-                        return step;
-                    }
-                }
-                LanesPhase::LayoutItems => {
-                    if let Some(step) = self.step_layout_item(ctx) {
-                        return step;
-                    }
-                }
-                LanesPhase::OutOfFlow => {
-                    if let Some(step) = self.step_out_of_flow(ctx) {
-                        return step;
-                    }
-                }
-                LanesPhase::Publish => {
-                    return self.publish(ctx);
-                }
-            }
-        }
-        FrameStep::Continue
+    /// The end of the longest lane, past the gap after its last item.
+    fn end(&self) -> i64 {
+        let ends = self.ends.iter().copied().filter(|&end| end != NO_ROOM);
+        ends.max().unwrap_or(0)
     }
 
-    fn init(&mut self, ctx: &StepContext<'_>) -> Result<(), LayoutRefusal> {
-        let s = ctx.tree.style(ctx.node);
-        let calc = ctx.tree.calc_table();
-        let geom = BoxGeometry::new(s, &self.kind, calc).map_err(LayoutRefusal::InvalidLength)?;
-        self.grid_axis = grid_axis_for(s);
-        let stack_axis = 1 - self.grid_axis;
-        self.grid_gap = resolve_length(s.gap[self.grid_axis], geom.basis[self.grid_axis], calc)
-            .map_err(LayoutRefusal::InvalidLength)?
-            .unwrap_or(ZERO)
-            .max(ZERO);
-        self.stack_gap = resolve_length(s.gap[stack_axis], geom.basis[stack_axis], calc)
-            .map_err(LayoutRefusal::InvalidLength)?
-            .unwrap_or(ZERO)
-            .max(ZERO);
-        let (tol, tol_inf) = resolve_tolerance(
-            s,
-            ctx.tree.text_style(ctx.node),
-            geom.basis[stack_axis],
-            calc,
-        )
-        .map_err(LayoutRefusal::InvalidLength)?;
-        self.tolerance = tol;
-        self.tolerance_infinite = tol_inf;
-        let has_repeat = s.grid_container.auto_repeat[self.grid_axis].is_some();
-        self.geometry = Some(geom);
-        self.children_walk = Some((self.children_of)(ctx.node));
-        if has_repeat {
-            self.phase = LanesPhase::PrepareRepeat;
+    /// The automatic extent of the stacked items, which is negative when the last one's
+    /// margins take more than the gap after it.
+    fn content(&self, gap: LayoutUnit) -> LayoutUnit {
+        match self.end() {
+            0 => ZERO,
+            end => unit(end - i64::from(gap.raw())),
+        }
+    }
+
+    fn checkpoint(&self, item_idx: usize) -> Rc<LaneCheckpoint> {
+        Rc::new(LaneCheckpoint {
+            item_idx,
+            cursor: self.cursor as u32,
+            ends: self.ends.to_vec(),
+            baselines: self.baselines,
+        })
+    }
+
+    fn resume(checkpoint: &LaneCheckpoint) -> Self {
+        let mut ends = SmallBuf::from_elem(0, checkpoint.ends.len());
+        ends.copy_from_slice(&checkpoint.ends);
+        Self {
+            ends,
+            cursor: checkpoint.cursor as usize,
+            baselines: checkpoint.baselines,
+        }
+    }
+
+    fn is_at(&self, checkpoint: &LaneCheckpoint) -> bool {
+        checkpoint.cursor as usize == self.cursor
+            && checkpoint.baselines == self.baselines
+            && checkpoint.ends.as_slice() == &*self.ends
+    }
+}
+
+/// Column lanes align by their highest first line and lowest last one, in any lane. An
+/// item without a line adds none.
+#[inline]
+fn include_lines(own: &mut Baselines, lines: Baselines, top: i64) {
+    let Some(first) = lines.first else {
+        return;
+    };
+    let first = unit(top) + first;
+    let last = lines.last.map_or(first, |line| unit(top) + line);
+    own.first = Some(own.first.map_or(first, |line| line.min(first)));
+    own.last = Some(own.last.map_or(last, |line| line.max(last)));
+}
+
+/// The geometry of an item at `stack_pos` in lanes with this start and size. Percentages
+/// in the stacking axis resolve against the container (CSS Grid 3 §4.4).
+#[inline]
+fn lanes_item_geometry(
+    (parent, parent_style): (&BoxGeometry, &BoxStyle),
+    item: (&BoxStyle, bool),
+    grid_axis: usize,
+    (start, size): (i64, LayoutUnit),
+    stack_pos: i64,
+    calc: &CalcTable,
+) -> Result<ItemGeometry, UnitDiagnostic> {
+    let stack = 1 - grid_axis;
+    let basis = parent.definite(stack);
+    let mut areas = [(stack_pos, basis.unwrap_or(ZERO)); 2];
+    areas[grid_axis] = (start, size);
+    for (area, edge) in areas.iter_mut().zip(parent.start) {
+        area.0 += i64::from(edge.raw());
+    }
+    let block = if stack == 1 { basis } else { Some(size) };
+    let parent = (parent, parent_style);
+    ItemGeometry::with_block_basis(parent, item, areas, stack == 1, block, calc)
+}
+
+/// Whether an item adds nothing to the overflow of column lanes this wide, wherever in
+/// them its lane puts it.
+#[inline]
+fn stays_inside(
+    size: LayoutSize,
+    overflow: LayoutRect,
+    offset: LayoutPoint,
+    relative: LayoutPoint,
+    margin: [Option<LayoutUnit>; 2],
+    width: LayoutUnit,
+) -> bool {
+    relative == LayoutPoint::default()
+        && margin.iter().flatten().all(|&m| m >= ZERO)
+        && overflow.x >= ZERO
+        && overflow.y >= ZERO
+        && overflow.x + overflow.width <= size.width
+        && overflow.y + overflow.height <= size.height
+        && offset.x >= ZERO
+        && offset.y >= ZERO
+        && offset.x + size.width <= width
+}
+
+/// The state of a `GridFrame` whose container is grid lanes.
+pub(crate) struct Lanes {
+    pub grid_axis: usize,
+    state: LaneState,
+    gap: LayoutUnit,
+    tolerance: i64,
+    items: LaneItemList,
+    checkpoints: Vec<Rc<LaneCheckpoint>>,
+    contained: bool,
+    /// Whether an item's alignment is neither `normal` nor `stretch`. Chromium ignores
+    /// automatic margins in the stacking axis otherwise.
+    aligned: bool,
+    /// Whether an item's alignment or margins can move or stretch it past its place in the
+    /// stack.
+    movable: bool,
+    /// The items to lay out again, larger.
+    stretched: Option<Vec<usize>>,
+    /// The first and last lines of the items where they end up.
+    baselines: Baselines,
+    /// The arena holds a record of this layout for the next to start from.
+    pub recorded: bool,
+}
+
+impl Lanes {
+    pub fn new(grid_axis: usize) -> Self {
+        Self {
+            grid_axis,
+            state: LaneState::empty(0),
+            gap: ZERO,
+            tolerance: 0,
+            items: LaneItemList::default(),
+            checkpoints: Vec::new(),
+            contained: true,
+            aligned: false,
+            movable: false,
+            stretched: None,
+            baselines: Baselines::default(),
+            recorded: false,
+        }
+    }
+
+    /// The first and last lines of column lanes. Row lanes align by their items' rows.
+    pub fn baselines(&self) -> Option<Baselines> {
+        (self.grid_axis == 0).then_some(self.baselines)
+    }
+}
+
+impl GridFrame {
+    /// The axis grid lanes stack in.
+    #[inline]
+    pub(crate) fn stack_axis(&self) -> Option<usize> {
+        self.lanes.as_ref().map(|lanes| 1 - lanes.grid_axis)
+    }
+
+    /// Empties the lanes to stack the items: their max-content sizes when these give row
+    /// lanes their width, and otherwise the items themselves.
+    pub(crate) fn start_stack(&mut self, ctx: &StepContext<'_>) -> Result<(), UnitDiagnostic> {
+        let lanes = self.lanes.as_mut().unwrap();
+        let (grid_axis, stack) = (lanes.grid_axis, 1 - lanes.grid_axis);
+        let geometry = self.geometry.as_ref().unwrap();
+        let style = ctx.tree.style(ctx.node);
+        let basis = geometry.basis[stack];
+        let mut sizing = AxisSizing::stack(basis, geometry.limits[stack], geometry.align[stack]);
+        sizing.fit.ratio_minimum = geometry.ratio_minimum[stack];
+        if stack == 1 {
+            sizing.fit.intrinsic_bounds = intrinsic_row_bounds(style, &self.kind);
+        }
+        self.axes[stack] = Some(sizing);
+
+        let text = ctx.tree.text_style(ctx.node);
+        (lanes.gap, lanes.tolerance) = stacking(style, text, stack, basis, ctx.tree.calc_table())?;
+        let placement = self.placement.as_ref().unwrap();
+        let tracks = placement.first[grid_axis]..placement.end[grid_axis];
+        lanes.state = LaneState::empty(tracks.clone().count());
+        if let Some(coverage) = &placement.coverage[grid_axis] {
+            let repeat = style.grid_container.auto_repeat[grid_axis].as_ref();
+            let fit = self.repeats[grid_axis].fit_range(repeat);
+            let mut covered = 0;
+            for (index, end) in tracks.zip(lanes.state.ends.iter_mut()) {
+                covered += coverage.get(&index).copied().unwrap_or_default();
+                if covered == 0 && fit.as_ref().is_some_and(|fit| fit.contains(&index)) {
+                    *end = NO_ROOM;
+                }
+            }
+        }
+        if stack == 1 {
+            self.start_layout();
+            Ok(())
+        } else if basis.is_some() {
+            self.start_axis(ctx, 1, None)
         } else {
-            let fixed = if self.grid_axis == 0 {
-                &s.grid.columns
-            } else {
-                &s.grid.rows
-            };
-            self.track_count = fixed.len().max(1);
-            if self.track_count > MAX_GRID_TRACKS {
-                return Err(crate::placement::track_limit());
+            self.inline_cursor = 0;
+            self.phase = Phase::Size(0);
+            Ok(())
+        }
+    }
+
+    /// The tracks that size with the item: its own, or all of them if the lanes choose.
+    pub(crate) fn sizing_range(&self, item: Item, axis: usize) -> core::ops::Range<usize> {
+        match &self.lanes {
+            Some(lanes) if lanes.grid_axis == axis && item.floats(axis) => {
+                0..self.axes[axis].as_ref().unwrap().tracks.len()
             }
-            self.phase = LanesPhase::CollectChildren;
-        }
-        Ok(())
-    }
-
-    fn step_repeat(&mut self, ctx: &StepContext<'_>) -> Result<(), LayoutRefusal> {
-        let s = ctx.tree.style(ctx.node);
-        let geom = self.geometry.as_ref().unwrap();
-        let a = self.grid_axis;
-        let fixed = if a == 0 {
-            &s.grid.columns
-        } else {
-            &s.grid.rows
-        };
-        if self.repeat.step(s, a, geom, ctx.tree.calc_table())? {
-            self.track_count = self.repeat.count(fixed.len()).max(1);
-            self.phase = LanesPhase::CollectChildren;
-        }
-        Ok(())
-    }
-
-    fn step_collect(&mut self, ctx: &StepContext<'_>) {
-        let walk = self.children_walk.as_mut().unwrap();
-        let mut batch = 0usize;
-        while batch < 32 {
-            match walk.step(ctx.tree) {
-                Some(Some(child)) => {
-                    let cs = ctx.tree.style(child);
-                    if cs.display == Display::None {
-                        batch += 1;
-                        continue;
-                    }
-                    if matches!(cs.position, Position::Absolute | Position::Fixed) {
-                        self.out_of_flow.push(child);
-                    } else {
-                        if cs.order != 0 {
-                            self.ordered = true;
-                        }
-                        let (explicit, span) =
-                            resolve_lane_span(cs, self.grid_axis, self.track_count);
-                        self.items.push(LanesItem {
-                            node: child,
-                            explicit,
-                            span,
-                        });
-                    }
-                    batch += 1;
-                }
-                Some(None) => {
-                    batch += 1;
-                }
-                None => {
-                    if self.ordered {
-                        self.items.sort_by_key(|it| ctx.tree.style(it.node).order);
-                    }
-                    self.start_track_sizing(ctx);
-                    return;
-                }
-            }
+            _ => self.range(item, axis),
         }
     }
 
-    fn start_track_sizing(&mut self, ctx: &StepContext<'_>) {
-        let s = ctx.tree.style(ctx.node);
-        let geom = self.geometry.as_ref().unwrap();
-        let calc = ctx.tree.calc_table();
-        if let Some((starts, sizes, gap, inner)) =
-            try_resolve_definite_tracks(s, geom, self.grid_axis, &self.repeat, calc)
-        {
-            self.grid_gap = gap;
-            self.grid_inner = inner;
-            self.grid_min_inner = inner;
-            self.track_starts = starts.into_vec();
-            self.track_sizes = sizes.into_vec();
-            self.begin_layout(ctx);
+    /// An item contributes to the tracks everywhere the lanes could put it (CSS Grid 3
+    /// §3.4). Along the stacking axis it takes its place among the others' max-content
+    /// sizes.
+    pub(crate) fn contribute(
+        &mut self,
+        axis: usize,
+        item: Item,
+        span: core::ops::Range<usize>,
+        contribution: Contribution,
+    ) {
+        let sizing = self.axes[axis].as_mut().unwrap();
+        let Some(lanes) = &mut self.lanes else {
+            sizing.contribution(span, contribution);
             return;
-        }
-        self.index = 0;
-        self.intrinsic_contribs.clear();
-        self.phase = LanesPhase::ProbeIntrinsic;
-    }
-
-    fn step_probe_intrinsic(&mut self, ctx: &StepContext<'_>) -> Option<FrameStep> {
-        let geom = self.geometry.as_ref().unwrap();
-        if let Some(&it) = self.items.get(self.index) {
-            let idx = self.index;
-            self.index += 1;
-            self.pending = Some(LanesPending::Intrinsic(idx));
-            let input = IntrinsicInput {
-                writing: geom.writing,
-                env: geom.env,
-                percent_basis: geom.basis,
-                definite_block: geom.basis[1].filter(|_| geom.definite_block),
-                ignore_inline_bounds: false,
-                ..Default::default()
-            };
-            let solver = ctx.tree.style(it.node).display.child_solver();
-            return Some(FrameStep::Ask(Question {
-                solver,
-                node: it.node,
-                kind: QuestionKind::Intrinsic(input),
-            }));
-        }
-        // Build Track vector and AxisSizing on grid_axis.
-        let s = ctx.tree.style(ctx.node);
-        let calc = ctx.tree.calc_table();
-        let a = self.grid_axis;
-        let fixed = if a == 0 {
-            &s.grid.columns
+        };
+        if lanes.grid_axis != axis {
+            let first = self.placement.as_ref().unwrap().first[lanes.grid_axis];
+            let lane = item.range(lanes.grid_axis, first);
+            let explicit = (!item.floats(lanes.grid_axis)).then_some(lane.start);
+            let at = lanes.state.pick(explicit, lane.len(), lanes.tolerance);
+            let extent = i64::from(contribution.max_content.raw());
+            lanes.state.place(&at, extent, lanes.gap);
+        } else if item.floats(axis) {
+            for start in 0..=sizing.tracks.len() - span.len() {
+                let tracks = start..start + span.len();
+                if !sizing.tracks[tracks.clone()].iter().any(|t| t.collapsed) {
+                    sizing.contribution(tracks, contribution);
+                }
+            }
         } else {
-            &s.grid.rows
-        };
-        let auto_rep = s.grid_container.auto_repeat[a].as_ref();
-        let count = self.track_count.max(1);
-        let mut tracks = Vec::with_capacity(count);
-        for idx in 0..count {
-            let spec = if fixed.is_empty() && auto_rep.is_none() {
-                None
-            } else {
-                self.repeat.track(idx as i64, fixed, auto_rep)
-            };
-            let Ok((tr, _)) = Track::new(
-                idx as i64,
-                (count, spec),
-                &s.grid_container.auto_tracks[a],
-                geom.basis[a],
-                calc,
-            ) else {
-                return Some(FrameStep::Refuse(LayoutRefusal::InvalidLength(
-                    UnitDiagnostic::NanInput,
-                )));
-            };
-            tracks.push(tr);
+            sizing.contribution(span, contribution);
         }
-        // Virtual Masonry Items (CSS Grid 3 §2.4): distribute each item's intrinsic
-        // contribution across its explicit range or every eligible auto range.
-        let finite_limit = |t: &Track| t.limit.unwrap_or(t.base);
-        let apply_range = |tracks: &mut [Track],
-                           st: usize,
-                           span: usize,
-                           cmin: LayoutUnit,
-                           cmax: LayoutUnit,
-                           gap: LayoutUnit| {
-            if span == 1 {
-                tracks[st].base = tracks[st].base.max(cmin);
-                if tracks[st].max == Breadth::MinContent {
-                    tracks[st].limit = Some(finite_limit(&tracks[st]).max(cmin));
-                } else if matches!(tracks[st].max, Breadth::Auto | Breadth::MaxContent) {
-                    tracks[st].limit = Some(finite_limit(&tracks[st]).max(cmax));
-                }
-            } else {
-                let gaps = unit(i64::from(gap.raw()) * (span as i64 - 1));
-                let cur_min: i64 = tracks[st..(st + span)]
-                    .iter()
-                    .map(|t| i64::from(t.base.raw()))
-                    .sum();
-                let need_min = (i64::from(cmin.raw()) - i64::from(gaps.raw()) - cur_min).max(0);
-                if need_min > 0 {
-                    let per = need_min / span as i64;
-                    let rem = need_min % span as i64;
-                    for (j, t) in tracks[st..(st + span)].iter_mut().enumerate() {
-                        let extra = per + i64::from((j as i64) < rem);
-                        t.base = unit(i64::from(t.base.raw()) + extra);
-                    }
-                }
-                let cur_max: i64 = tracks[st..(st + span)]
-                    .iter()
-                    .map(|t| i64::from(finite_limit(t).raw()))
-                    .sum();
-                let need_max = (i64::from(cmax.raw()) - i64::from(gaps.raw()) - cur_max).max(0);
-                if need_max > 0 {
-                    let intrinsic_cnt = tracks[st..(st + span)]
-                        .iter()
-                        .filter(|t| matches!(t.max, Breadth::Auto | Breadth::MaxContent))
-                        .count();
-                    if intrinsic_cnt > 0 {
-                        let per = need_max / intrinsic_cnt as i64;
-                        let rem = need_max % intrinsic_cnt as i64;
-                        let mut k = 0i64;
-                        for t in &mut tracks[st..(st + span)] {
-                            if matches!(t.max, Breadth::Auto | Breadth::MaxContent) {
-                                let extra = per + i64::from(k < rem);
-                                t.limit = Some(unit(i64::from(finite_limit(t).raw()) + extra));
-                                k += 1;
-                            }
-                        }
-                    }
-                }
-            }
-        };
-        for &(item_idx, cmin, cmax) in &self.intrinsic_contribs {
-            let it = self.items[item_idx];
-            let span = it.span.min(count);
-            if let Some(st) = it.explicit {
-                let st = st.min(count - span);
-                apply_range(&mut tracks, st, span, cmin, cmax, self.grid_gap);
-            } else {
-                for c in 0..=(count - span) {
-                    apply_range(&mut tracks, c, span, cmin, cmax, self.grid_gap);
-                }
-            }
-        }
-        let min_sum: i64 = tracks.iter().map(|t| i64::from(t.base.raw())).sum();
-        let total_gaps = i64::from(self.grid_gap.raw()) * (count.saturating_sub(1) as i64);
-        self.grid_min_inner = unit(min_sum + total_gaps);
-        for t in &mut tracks {
-            if let Some(lim) = t.limit {
-                if lim < t.base {
-                    t.limit = Some(t.base);
-                }
-            }
-        }
-        let inner = finalize_simple_tracks(&mut tracks, self.grid_gap, geom, a);
-        self.grid_inner = inner;
-        self.track_starts = tracks.iter().map(|t| t.start).collect();
-        self.track_sizes = tracks.iter().map(|t| t.base).collect();
-        self.begin_layout(ctx);
-        None
     }
 
-    fn begin_layout(&mut self, ctx: &StepContext<'_>) {
-        if matches!(self.kind, QuestionKind::Intrinsic(_)) {
-            self.phase = LanesPhase::Publish;
-            return;
-        }
-        let k = self.track_sizes.len().max(1);
-        self.running_pos = vec![0i64; k];
-        self.has_item = vec![false; k];
-        self.cursor = 0;
-        self.index = 0;
-        self.children = ChildList::with_hint(self.items.len() + self.out_of_flow.len());
-        self.record_items = LaneItemList::with_capacity(self.items.len());
-        self.checkpoints.clear();
-        let s = ctx.tree.style(ctx.node);
-        let geom = self.geometry.as_ref().unwrap();
-        self.can_bookmark = ctx.provisional.is_none()
-            && self.grid_axis == 0
-            && !self.ordered
-            && self.out_of_flow.is_empty()
-            && k <= 64
-            && geom.writing == Writing::default()
-            && geom.basis[0].is_some()
-            && !s.is_scroll_container()
-            && s.aspect_ratio.is_none();
-        self.overflow_contained = self.can_bookmark && geom.basis[1].is_none();
-        self.phase = LanesPhase::LayoutItems;
+    /// Fits the stacking axis to what the lanes hold.
+    pub(crate) fn fit_stack(&mut self) {
+        let lanes = self.lanes.as_ref().unwrap();
+        let stack = 1 - lanes.grid_axis;
+        // Alignment in a definite size reads the end past the gap even if that is zero.
+        let content = match self.geometry.as_ref().unwrap().basis[stack] {
+            Some(_) => unit(lanes.state.end() - i64::from(lanes.gap.raw())),
+            None => lanes.state.content(lanes.gap),
+        };
+        let sizing = self.axes[stack].as_mut().unwrap();
+        sizing.fit_stack(content);
     }
 
-    fn step_layout_item(&mut self, ctx: &StepContext<'_>) -> Option<FrameStep> {
-        let Some(&it) = self.items.get(self.index) else {
-            self.index = 0;
-            self.phase = if self.out_of_flow.is_empty() {
-                LanesPhase::Publish
-            } else {
-                LanesPhase::OutOfFlow
-            };
-            return None;
-        };
-        let idx = self.index;
-        self.index += 1;
-        if self.can_bookmark && idx % LANE_CHECKPOINT_STRIDE == 0 {
-            let mut mask = 0u64;
-            for (t, &on) in self.has_item.iter().enumerate() {
-                if on && t < 64 {
-                    mask |= 1u64 << t;
-                }
-            }
-            self.checkpoints.push(Rc::new(LaneCheckpoint {
-                item_idx: idx,
-                cursor: self.cursor as u32,
-                running_pos: self.running_pos.clone(),
-                has_item: mask,
-            }));
-        }
-        let (start_lane, stack_pos) = pick_lane(
-            &self.running_pos,
-            |t| self.has_item[t],
-            self.cursor,
-            it.explicit,
-            it.span,
-            i64::from(self.stack_gap.raw()),
-            self.tolerance,
-            self.tolerance_infinite,
-        );
-        let span_size = span_extent(&self.track_starts, &self.track_sizes, start_lane, it.span);
-        let s = ctx.tree.style(ctx.node);
-        let cs = ctx.tree.style(it.node);
-        let geom = self.geometry.as_ref().unwrap();
-        let item_geom = match lanes_item_geometry(
-            geom,
-            s,
-            cs,
-            ctx.tree.has_measured_leaf(it.node),
-            self.grid_axis,
-            self.track_starts[start_lane],
-            span_size,
-            stack_pos,
-            ctx.tree.calc_table(),
-        ) {
-            Ok(g) => g,
-            Err(e) => return Some(FrameStep::Refuse(LayoutRefusal::InvalidLength(e))),
-        };
-        let child_space = item_geom.space.clone();
-        self.pending = Some(LanesPending::Layout {
-            index: idx,
-            start_lane,
-            span: it.span,
-            explicit: it.explicit.is_some(),
-            stack_pos,
-            geometry: item_geom,
-        });
-        Some(FrameStep::Ask(Question {
-            solver: cs.display.child_solver(),
-            node: it.node,
-            kind: QuestionKind::Layout(child_space),
-        }))
-    }
-
-    fn step_out_of_flow(&mut self, ctx: &StepContext<'_>) -> Option<FrameStep> {
-        let Some(&node) = self.out_of_flow.get(self.index) else {
-            self.phase = LanesPhase::Publish;
-            return None;
-        };
-        self.index += 1;
-        let geom = self.geometry.as_ref().unwrap();
-        let cs = ctx.tree.style(node);
-        let cb_w = self.grid_inner;
-        let stack_content = unit(self.running_pos.iter().copied().max().unwrap_or(0));
-        let [stack_min, stack_max] = geom.limits[1 - self.grid_axis];
-        let stack_inner = geom.basis[1 - self.grid_axis]
-            .unwrap_or_else(|| stack_content.max(stack_min).min(stack_max));
-        let cb = if self.grid_axis == 0 {
-            [
-                cb_w + geom.padding.left + geom.padding.right,
-                stack_inner + geom.padding.top + geom.padding.bottom,
-            ]
-        } else {
-            [
-                stack_inner + geom.padding.left + geom.padding.right,
-                cb_w + geom.padding.top + geom.padding.bottom,
-            ]
-        };
-        let space = ConstraintSpace {
-            available: [Available::Definite(cb[0]), Available::Definite(cb[1])],
-            percent_basis: [Some(cb[0]), Some(cb[1])],
-            new_formatting_context: true,
-            writing: cs.writing,
-            env: geom.env,
-            ..Default::default()
-        };
-        let origin = LayoutPoint {
-            x: geom.border.left,
-            y: geom.border.top,
-        };
-        self.pending = Some(LanesPending::PositionedLayout { node, origin });
-        Some(FrameStep::Ask(Question {
-            solver: cs.display.child_solver(),
-            node,
-            kind: QuestionKind::Layout(space),
-        }))
-    }
-
-    fn handle_answer(
+    /// Once the items are all in their lanes, fits the container to them and gives each the
+    /// space before the next in its lanes to align in. Asks for the items that stretch in
+    /// theirs, and returns `None` when none is left.
+    pub(crate) fn align_stack(
         &mut self,
         ctx: &StepContext<'_>,
-        answer: FrameAnswer,
-        proof: Option<HeightProof>,
-    ) -> Result<(), LayoutRefusal> {
-        let Some(pending) = self.pending.take() else {
-            return Ok(());
-        };
-        match (pending, answer) {
-            (LanesPending::Intrinsic(idx), FrameAnswer::Intrinsic(sizes)) => {
-                let it = self.items[idx];
-                let cs = ctx.tree.style(it.node);
-                let geom = self.geometry.as_ref().unwrap();
-                let calc = ctx.tree.calc_table();
-                let m = resolve_lengths(cs.margin, [geom.basis[0]; 4], calc)
-                    .map_err(LayoutRefusal::InvalidLength)?;
-                let m_sum = if self.grid_axis == 0 {
-                    m[3].unwrap_or(ZERO) + m[1].unwrap_or(ZERO)
-                } else {
-                    m[0].unwrap_or(ZERO) + m[2].unwrap_or(ZERO)
-                };
-                self.intrinsic_contribs.push((
-                    idx,
-                    sizes.min_content + m_sum,
-                    sizes.max_content + m_sum,
-                ));
-            }
-            (
-                LanesPending::Layout {
-                    index,
-                    start_lane,
-                    span,
-                    explicit,
-                    stack_pos,
-                    geometry,
-                },
-                FrameAnswer::Layout(fid),
-            ) => {
-                let node = self.items[index].node;
-                let cs = ctx.tree.style(node);
-                let geom = self.geometry.as_ref().unwrap();
-                let (f_size, f_ov, f_bls, f_proof, oof_empty) = ctx.arena.with(fid, |f| {
-                    (
-                        f.size,
-                        f.overflow_for_parent(cs),
-                        f.baselines,
-                        f.proof,
-                        f.out_of_flow.is_empty(),
-                    )
-                });
-                let f_logical = logical_size(geom.writing, f_size);
-                let stack_axis = 1 - self.grid_axis;
-                let m_before = i64::from(geometry.margin[stack_axis][0].unwrap_or_default().raw());
-                let m_after = i64::from(geometry.margin[stack_axis][1].unwrap_or_default().raw());
-                let outer_stack = m_before + i64::from(f_logical[stack_axis].raw()) + m_after;
-                let new_end = stack_pos + outer_stack;
-                for t in start_lane..(start_lane + span) {
-                    self.running_pos[t] = new_end;
-                    self.has_item[t] = true;
-                }
-                self.cursor = advance_cursor(
-                    self.cursor,
-                    explicit,
-                    start_lane,
-                    span,
-                    self.running_pos.len(),
-                );
-                let grid_off = geometry.offset(self.grid_axis, f_logical[self.grid_axis]);
-                let stack_off = i64::from(geom.start[stack_axis].raw()) + stack_pos + m_before;
-                let logical_off = if self.grid_axis == 0 {
-                    [grid_off, stack_off]
-                } else {
-                    [stack_off, grid_off]
-                };
-                let mut offset = LayoutPoint {
-                    x: unit(logical_off[0]),
-                    y: unit(logical_off[1]),
-                };
-                if cs.position == Position::Relative && cs.inset != [LengthValue::Auto; 4] {
-                    let delta = relative_offset(
-                        cs.inset,
-                        [
-                            Some(geometry.size[0]),
-                            (self.grid_axis == 1).then_some(geometry.size[1]),
-                        ],
-                        geom.writing,
-                        ctx.tree.calc_table(),
-                    )
-                    .map_err(LayoutRefusal::InvalidLength)?;
-                    offset = LayoutPoint {
-                        x: offset.x + delta.x,
-                        y: offset.y + delta.y,
-                    };
-                }
-                if self.baselines.first.is_none() {
-                    self.baselines.first =
-                        Some(unit(logical_off[1]) + f_bls.first.unwrap_or(f_size.height));
-                }
-                self.baselines.last = Some(
-                    unit(logical_off[1]) + f_bls.last.or(f_bls.first).unwrap_or(f_size.height),
-                );
-                self.proved &= proof.unwrap_or(f_proof) != HeightProof::Unproved;
-                if !oof_empty {
-                    self.can_bookmark = false;
-                }
-                if self.overflow_contained {
-                    let total_w = self.grid_inner + geom.edges[0];
-                    let inside = f_ov.x >= ZERO
-                        && f_ov.y >= ZERO
-                        && f_ov.x + f_ov.width <= f_size.width
-                        && f_ov.y + f_ov.height <= f_size.height
-                        && m_before >= 0
-                        && m_after >= 0
-                        && offset.x >= ZERO
-                        && offset.y >= ZERO
-                        && offset.x + f_size.width <= total_w
-                        && !(cs.position == Position::Relative
-                            && cs.inset != [LengthValue::Auto; 4]);
-                    if !inside {
-                        self.overflow_contained = false;
-                    }
-                }
-                self.overflow = union(self.overflow, f_ov, offset);
-                self.children.push(
-                    ctx.arena,
-                    PlacedChild {
-                        offset,
-                        fragment: fid,
-                    },
-                );
-                if self.can_bookmark {
-                    self.record_items.push(LaneItemRecord {
-                        start_lane: start_lane as u16,
-                        span: span as u16,
-                        stack_start: stack_pos.clamp(i32::MIN as i64, i32::MAX as i64) as i32,
-                        outer_stack: outer_stack.clamp(i32::MIN as i64, i32::MAX as i64) as i32,
-                    });
-                }
-            }
-            (LanesPending::PositionedLayout { node, origin }, FrameAnswer::Layout(fid)) => {
-                let cs = ctx.tree.style(node);
-                let calc = ctx.tree.calc_table();
-                let geom = self.geometry.as_ref().unwrap();
-                let left = resolve_length(cs.inset[3], geom.basis[0], calc)
-                    .map_err(LayoutRefusal::InvalidLength)?
-                    .unwrap_or(ZERO);
-                let top = resolve_length(cs.inset[0], geom.basis[1], calc)
-                    .map_err(LayoutRefusal::InvalidLength)?
-                    .unwrap_or(ZERO);
-                let offset = LayoutPoint {
-                    x: origin.x + left,
-                    y: origin.y + top,
-                };
-                let f_ov = ctx.arena.with(fid, |f| f.overflow_for_parent(cs));
-                self.overflow = union(self.overflow, f_ov, offset);
-                self.children.push(
-                    ctx.arena,
-                    PlacedChild {
-                        offset,
-                        fragment: fid,
-                    },
-                );
-            }
-            _ => {}
+    ) -> Result<Option<FrameStep>, UnitDiagnostic> {
+        if self.lanes.as_ref().unwrap().stretched.is_none() {
+            self.fit_stack();
+            self.space_items(ctx.tree);
         }
-        Ok(())
+        let lanes = self.lanes.as_mut().unwrap();
+        let stack = 1 - lanes.grid_axis;
+        let Some(index) = lanes.stretched.as_mut().and_then(Vec::pop) else {
+            return Ok(None);
+        };
+        let node = self.item(index).node;
+        let geometry = &self.laid_out[index].geometry;
+        let mut space = geometry.space;
+        let margins = geometry.margin[stack].map(Option::unwrap_or_default);
+        let size = geometry.size[stack] - margins[0] - margins[1];
+        let own_axis = stack ^ usize::from(space.orthogonal_flow);
+        // The other size stays as the tracks were sized for it, even if content at the new
+        // size would take less.
+        let measured = ctx.arena.with(self.laid_out[index].id, |f| {
+            logical_size(space.writing, f.size)
+        });
+        for (axis, used) in [(own_axis, size), (1 - own_axis, measured[1 - own_axis])] {
+            space.fixed[axis] = Some((used, Definite(true)));
+            space.ignore_own_bounds[axis] = true;
+        }
+        self.pending = Some(Pending::Stretch(index));
+        let kind = QuestionKind::Layout(space);
+        Ok(Some(Self::child_question(ctx, node, kind)))
     }
 
-    fn publish(&mut self, ctx: &StepContext<'_>) -> FrameStep {
-        let geom = self.geometry.as_ref().unwrap();
-        if matches!(self.kind, QuestionKind::Intrinsic(_)) {
-            let min_total = self.grid_min_inner + geom.edges[0];
-            let max_total = self.grid_inner + geom.edges[0];
-            return FrameStep::Finish(FrameAnswer::Intrinsic(MinMaxSizes {
-                min_content: min_total.min(max_total),
-                max_content: max_total,
-            }));
-        }
-        let stack_axis = 1 - self.grid_axis;
-        let stack_content = unit(self.running_pos.iter().copied().max().unwrap_or(0));
-        let [smin, smax] = geom.limits[stack_axis];
-        let stack_inner =
-            geom.basis[stack_axis].unwrap_or_else(|| stack_content.max(smin).min(smax));
-        let logical = if self.grid_axis == 0 {
-            [self.grid_inner + geom.edges[0], stack_inner + geom.edges[1]]
-        } else {
-            [stack_inner + geom.edges[0], self.grid_inner + geom.edges[1]]
-        };
-        let size = physical_size(geom.writing, logical);
-        let overflow = union(border_box(size), self.overflow, LayoutPoint::default());
-        let proof = if geom.definite_block {
-            HeightProof::Definite
-        } else if self.proved {
-            HeightProof::Measured
-        } else {
-            HeightProof::Unproved
-        };
-        let s = ctx.tree.style(ctx.node);
-        let key = ctx.key.unwrap_or_default();
-        let frag = Fragment {
-            node: ctx.node,
-            key,
-            size,
-            overflow,
-            proof,
-            padding: geom.padding,
-            border: s.border,
-            baselines: self.baselines,
-            children: core::mem::take(&mut self.children),
-            provisional: ctx.provisional,
-            ..Default::default()
-        };
-        let fid = ctx.arena.insert(frag);
-        if self.can_bookmark && ctx.provisional.is_none() {
-            let mut tail_mask = 0u64;
-            for (t, &on) in self.has_item.iter().enumerate() {
-                if on && t < 64 {
-                    tail_mask |= 1u64 << t;
+    /// Extends the area of each item to the next in its lanes, or to the end of the
+    /// container's own size or else of its content. A stretched item takes it whatever its
+    /// maximum size, as in Chromium.
+    fn space_items(&mut self, tree: &dyn LayoutTree) {
+        let lanes = self.lanes.as_mut().unwrap();
+        let mut stretched = Vec::new();
+        if lanes.movable {
+            let (axis, stack) = (lanes.grid_axis, 1 - lanes.grid_axis);
+            let geometry = self.geometry.as_ref().unwrap();
+            let placement = self.placement.as_ref().unwrap();
+            let start = i64::from(geometry.start[stack].raw());
+            let gap = i64::from(lanes.gap.raw());
+            let own_end = geometry.basis[stack].map(|size| i64::from(size.raw()) + gap);
+            let end = own_end.unwrap_or_else(|| lanes.state.end());
+            let mut next = vec![start + end; lanes.state.ends.len()];
+            for (index, laid_out) in self.laid_out.iter_mut().enumerate().rev() {
+                let own = placement.items[index].range(axis, placement.first[axis]);
+                let geometry = &mut laid_out.geometry;
+                let (at, size) = (geometry.origin[stack], geometry.size[stack]);
+                let end = next[own.clone()].iter().copied().min().unwrap_or(at);
+                let free = end - at - (i64::from(size.raw()) + gap).max(0);
+                let style = tree.style(placement.items[index].node);
+                let own_axis = stack ^ usize::from(geometry.space.orthogonal_flow);
+                let stretches = geometry.align[stack] == AlignSelf::Stretch;
+                let grows = style.size[own_axis] == LengthValue::Auto;
+                if free > 0 && lanes.aligned && (grows || !stretches) {
+                    geometry.size[stack] = unit(i64::from(size.raw()) + free);
+                    if stretches {
+                        stretched.push(index);
+                    }
                 }
+                next[own].fill(at);
             }
-            let equal_tracks = self
-                .track_sizes
-                .first()
-                .is_none_or(|&w| self.track_sizes.iter().all(|&x| x == w));
-            let rec = LanesRecord {
-                fragment: fid,
-                space: key.0,
-                run_serial: 0,
-                grid_axis: self.grid_axis as u8,
-                track_starts: core::mem::take(&mut self.track_starts),
-                track_sizes: core::mem::take(&mut self.track_sizes),
-                equal_tracks,
-                grid_gap: self.grid_gap,
-                stack_gap: self.stack_gap,
-                tolerance: self.tolerance,
-                tolerance_infinite: self.tolerance_infinite,
-                content_start: LayoutPoint {
-                    x: geom.start[0],
-                    y: geom.start[1],
-                },
-                padding: geom.padding,
-                border: s.border,
-                justify_items: s.grid_container.justify_items,
-                align_items: s.align_items,
-                checkpoints: core::mem::take(&mut self.checkpoints),
-                overflow_contained: self.overflow_contained,
-                tail_cursor: self.cursor as u32,
-                tail_running_pos: core::mem::take(&mut self.running_pos),
-                tail_has_item: tail_mask,
-                items: core::mem::take(&mut self.record_items),
-            };
-            ctx.arena.set_lanes_record(ctx.node, Some(Rc::new(rec)));
         }
-        FrameStep::Finish(FrameAnswer::Layout(fid))
+        lanes.stretched = Some(stretched);
+    }
+
+    /// Chooses the lanes of the next item.
+    pub(crate) fn lanes_geometry(
+        &mut self,
+        ctx: &StepContext<'_>,
+        index: usize,
+    ) -> Result<ItemGeometry, UnitDiagnostic> {
+        let lanes = self.lanes.as_mut().unwrap();
+        let axis = lanes.grid_axis;
+        if index.is_multiple_of(LANE_CHECKPOINT_STRIDE) {
+            lanes.checkpoints.push(lanes.state.checkpoint(index));
+        }
+        let placement = self.placement.as_mut().unwrap();
+        let first = placement.first[axis];
+        let item = &mut placement.items[index];
+        let own = item.range(axis, first);
+        let explicit = (!item.floats(axis)).then_some(own.start);
+        let at = lanes.state.pick(explicit, own.len(), lanes.tolerance);
+        item.place(axis, at.lane, first);
+        let node = item.node;
+        let sizing = self.axes[axis].as_ref().unwrap();
+        lanes_item_geometry(
+            (self.geometry.as_ref().unwrap(), ctx.tree.style(ctx.node)),
+            (ctx.tree.style(node), ctx.tree.has_measured_leaf(node)),
+            axis,
+            sizing.area(at.lane..at.lane + at.span),
+            at.stack_pos,
+            ctx.tree.calc_table(),
+        )
+    }
+
+    /// Fills the item's lanes up to its end, and makes its margin box its area in the
+    /// stacking axis.
+    pub(crate) fn stack_item(
+        &mut self,
+        ctx: &StepContext<'_>,
+        index: usize,
+        geometry: &mut ItemGeometry,
+        id: FragmentId,
+    ) {
+        let item = self.item(index);
+        let lanes = self.lanes.as_mut().unwrap();
+        let (axis, stack) = (lanes.grid_axis, 1 - lanes.grid_axis);
+        let parent = self.geometry.as_ref().unwrap();
+        let (size, lines, proof) = ctx.arena.with(id, |f| (f.size, f.baselines, f.proof));
+        let [before, after] = geometry.margin[stack].map(Option::unwrap_or_default);
+        let outer = i64::from(before.raw())
+            + i64::from(logical_size(parent.writing, size)[stack].raw())
+            + i64::from(after.raw());
+        let own = item.range(axis, self.placement.as_ref().unwrap().first[axis]);
+        let at = LanePlace {
+            lane: own.start,
+            span: own.len(),
+            explicit: !item.floats(axis),
+            stack_pos: geometry.origin[stack] - i64::from(parent.start[stack].raw()),
+        };
+        lanes.state.place(&at, outer, lanes.gap);
+        lanes.items.push(at.record(outer));
+        geometry.size[stack] = unit(outer);
+        let style = ctx.tree.style(item.node);
+        let align = item_alignment(ctx.tree.style(ctx.node), style, stack).0;
+        geometry.align[stack] = match align {
+            AlignSelf::End | AlignSelf::FlexEnd | AlignSelf::Center | AlignSelf::Stretch => align,
+            _ => AlignSelf::Start,
+        };
+        lanes.aligned |= align != AlignSelf::Normal;
+        lanes.movable |=
+            geometry.align[stack] != AlignSelf::Start || geometry.margin[stack].contains(&None);
+        if axis == 0 {
+            self.measured_block &= proof != HeightProof::Unproved;
+            if style.writing.mode == parent.writing.mode {
+                let top = geometry.origin[1] + i64::from(before.raw());
+                lanes.state.include_lines(lines, top);
+            }
+        }
+    }
+
+    pub(crate) fn note_placed(
+        &mut self,
+        index: usize,
+        size: LayoutSize,
+        overflow: LayoutRect,
+        offset: LayoutPoint,
+        relative: LayoutPoint,
+    ) {
+        let width = self.logical_size()[0];
+        let lanes = self.lanes.as_mut().unwrap();
+        let margin = self.laid_out[index].geometry.margin[1];
+        lanes.contained &= stays_inside(size, overflow, offset, relative, margin, width);
+    }
+
+    /// Counts the lines of an item where the lanes placed it, before it aligns in the space
+    /// it has there.
+    pub(crate) fn note_lines(&mut self, ctx: &StepContext<'_>, index: usize, lines: Baselines) {
+        let mode = ctx.tree.style(self.item(index).node).writing.mode;
+        if mode == self.geometry.as_ref().unwrap().writing.mode {
+            let geometry = &self.laid_out[index].geometry;
+            let before = i64::from(geometry.margin[1][0].unwrap_or_default().raw());
+            let start = self.axes[1].as_ref().unwrap().tracks[0].start;
+            let top = geometry.origin[1] + start + before;
+            include_lines(&mut self.lanes.as_mut().unwrap().baselines, lines, top);
+        }
+    }
+
+    /// Keeps what an edit needs to start from this layout (LLP 1186).
+    pub(crate) fn record_lanes(&mut self, ctx: &StepContext<'_>, fragment: FragmentId) {
+        let placement = self.placement.as_ref().unwrap();
+        let geometry = self.geometry.as_ref().unwrap();
+        let columns = self.axes[0].as_ref().unwrap();
+        let style = ctx.tree.style(ctx.node);
+        let lanes = self.lanes.as_mut().unwrap();
+        if ctx.provisional.is_some()
+            || lanes.grid_axis != 0
+            || lanes.movable
+            || columns.tracks.len() > incremental::MAX_FAST_LANES
+            || columns.tracks.iter().any(|track| track.collapsed)
+            || geometry.writing != Writing::default()
+            || geometry.basis[0].is_none()
+            || style.is_scroll_container()
+            || style.aspect_ratio.is_some()
+            // A record numbers its items as the container's children.
+            || !placement.out_of_flow.is_empty()
+            || !ctx.arena.with(fragment, |f| f.out_of_flow.is_empty())
+            || placement.items.len() != ctx.tree.node_info(ctx.node).children.len()
+            || placement.reordered
+        {
+            return;
+        }
+        let record = LanesRecord {
+            fragment,
+            space: ctx.key.unwrap_or_default().0,
+            shape: lanes_shape(
+                geometry,
+                style,
+                0,
+                [columns.gap(), lanes.gap],
+                lanes.tolerance,
+            ),
+            tracks: track_areas(&columns.tracks).collect(),
+            checkpoints: core::mem::take(&mut lanes.checkpoints),
+            overflow_contained: lanes.contained && geometry.block_holds_content(),
+            tail: lanes.state.checkpoint(placement.items.len()),
+            items: core::mem::take(&mut lanes.items),
+        };
+        ctx.arena.set_lanes_record(ctx.node, Some(Rc::new(record)));
+        lanes.recorded = true;
     }
 }

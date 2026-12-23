@@ -1,14 +1,18 @@
 //! Session-scoped Android Material You dynamic colour palette and `Table::ColourRoles`
 //! resolution (`LLP 1095`, `LLP 1115.001`, `P9`, `P12`).
 //!
-//! Compiled only when `--cfg exact_dynamic_colours` is enabled (`has_colour_roles == 1`).
+//! Glass and text share the painted surface and its ancestor invalidations.
 
-use crate::delta::rgba_to_argb;
+#[cfg(exact_dynamic_colours)]
+use crate::delta::MASK_TEXT_STYLE;
+use crate::delta::{rgba_to_argb, MASK_PAINT};
 use crate::Session;
-use exact_scene::{flag, ColourRole, ColourRoles, Paint, Revision, Snapshot, Table};
 #[cfg(exact_native)]
-use exact_scene::{ButtonFace, Material};
-#[cfg(all(exact_native, exact_scene_admission))]
+use exact_scene::ButtonFace;
+use exact_scene::{flag, Paint, Revision, Snapshot, Table};
+#[cfg(exact_dynamic_colours)]
+use exact_scene::{ColourRole, ColourRoles};
+#[cfg(all(exact_native, exact_scene_admission, exact_dynamic_colours))]
 use exact_scene::{ColourScope, ScopeAccent};
 use std::collections::{BTreeMap, HashMap, HashSet};
 
@@ -37,6 +41,7 @@ pub enum MaterialRole {
 }
 
 #[inline]
+#[cfg(exact_dynamic_colours)]
 pub(crate) const fn argb_to_rgba(argb: u32) -> u32 {
     (argb << 8) | (argb >> 24)
 }
@@ -44,10 +49,10 @@ pub(crate) const fn argb_to_rgba(argb: u32) -> u32 {
 /// Session-owned dynamic colour state (`P12`: zero process-global state).
 #[derive(Default)]
 pub(crate) struct DynamicColourState {
+    #[cfg(exact_dynamic_colours)]
     pub palette: Option<DynamicPalette>,
-    /// Nodes whose `ColourRoles` or `ImageStyle.symbol_ink` currently references `AccentColorText`
-    /// mapped to their last-encoded ancestor chain (`[node, parent, ...]`), plus a reverse
-    /// `ancestor -> {accent_text_nodes}` index for O(|affected|) invalidation (`P1`).
+    /// Each glass or accent text node maps to its ancestors. The reverse index
+    /// limits paint invalidations to nodes that use the changed surface.
     pub accent_text_nodes: BTreeMap<u32, Vec<u32>>,
     pub accent_ancestors: HashMap<u32, HashSet<u32>>,
 }
@@ -80,6 +85,7 @@ impl DynamicColourState {
     }
 }
 
+#[cfg(exact_dynamic_colours)]
 impl Session {
     /// Update this session's Android Material You dynamic palette (24 ARGB `i32` words: 12 light,
     /// 12 dark). Fails closed on wrong length (`P13`); identical updates are a no-op (`P1`).
@@ -127,12 +133,14 @@ impl DynamicPalette {
 }
 
 /// Mutable RGBA paint channels updated in place by [`apply_paint_roles`].
+#[cfg(exact_dynamic_colours)]
 pub(crate) struct PaintChannels {
     pub bg: u32,
     pub borders: [u32; 4],
 }
 
 #[inline]
+#[cfg(exact_dynamic_colours)]
 fn scale_argb_alpha(argb: u32, percent: u32) -> u32 {
     let a = (argb >> 24) & 0xFF;
     let scaled = ((a * percent + 50) / 100).min(255);
@@ -155,6 +163,7 @@ fn composite_over_opaque(fg_argb: u32, bg_argb: u32) -> u32 {
 }
 
 /// WCAG 2.1 relative luminance for an opaque ARGB colour.
+#[cfg(exact_dynamic_colours)]
 fn relative_luminance_argb(argb: u32) -> f32 {
     let linear = |v: u8| {
         let c = v as f32 / 255.0;
@@ -172,6 +181,7 @@ fn relative_luminance_argb(argb: u32) -> f32 {
 
 /// Choose high-contrast foreground ink (`#FF000000` or `#FFFFFFFF`) for an already-composited
 /// opaque effective surface ARGB colour.
+#[cfg(exact_dynamic_colours)]
 fn contrast_ink_on_surface(effective_opaque_argb: u32) -> u32 {
     // Equal-contrast threshold against black and white: sqrt(1.05 * 0.05) - 0.05.
     if relative_luminance_argb(effective_opaque_argb) > 0.179_128_78 {
@@ -183,6 +193,7 @@ fn contrast_ink_on_surface(effective_opaque_argb: u32) -> u32 {
 
 /// Map an Exact `ColourRole` to its Material 3 role and alpha percentage (`LLP 1115.001`).
 /// Non-red/non-blue system hues return `None` and fall back to `exact_schema::COLOR_ROLES`.
+#[cfg(exact_dynamic_colours)]
 pub(crate) const fn material_mapping(role: ColourRole) -> Option<(MaterialRole, u32)> {
     use ColourRole as R;
     use MaterialRole as M;
@@ -212,6 +223,7 @@ pub(crate) const fn material_mapping(role: ColourRole) -> Option<(MaterialRole, 
 
 /// Whether `role` tracks the nearest enclosing `accent-color` scope override.
 #[inline]
+#[cfg(exact_dynamic_colours)]
 pub(crate) const fn role_follows_accent(role: ColourRole) -> bool {
     matches!(
         role,
@@ -226,12 +238,13 @@ pub(crate) const fn role_follows_accent(role: ColourRole) -> bool {
 }
 
 /// Whether any active slot in `roles` tracks `accent-color` scope overrides (`P1` invalidation).
+#[cfg(exact_dynamic_colours)]
 pub(crate) fn row_follows_accent(roles: &ColourRoles) -> bool {
     roles.roles().any(|(_, role)| role_follows_accent(role))
 }
 
 /// Whether `id` carries any `ColourRoles` or `ImageStyle.symbol_ink` role following `accent-color`.
-#[cfg(all(exact_native, exact_scene_admission))]
+#[cfg(all(exact_native, exact_scene_admission, exact_dynamic_colours))]
 pub(crate) fn node_follows_accent(snap: &Snapshot, id: u32) -> bool {
     if snap
         .row::<ColourRoles>(id)
@@ -251,154 +264,127 @@ pub(crate) fn node_follows_accent(snap: &Snapshot, id: u32) -> bool {
     false
 }
 
-#[inline]
-fn row_uses_accent_text(roles: &ColourRoles) -> bool {
-    roles
-        .roles()
-        .any(|(_, role)| role == ColourRole::AccentColorText)
-}
-
-fn node_uses_accent_text(snap: &Snapshot, id: u32) -> bool {
-    if snap
-        .row::<ColourRoles>(id)
-        .is_some_and(|(roles, _)| row_uses_accent_text(roles))
-    {
-        return true;
+fn surface_mask(snap: &Snapshot, id: u32) -> u8 {
+    #[cfg(exact_dynamic_colours)]
+    if snap.row::<ColourRoles>(id).is_some_and(|(r, _)| {
+        r.roles()
+            .any(|(_, role)| role == ColourRole::AccentColorText)
+    }) {
+        return MASK_PAINT | MASK_TEXT_STYLE;
     }
-    #[cfg(exact_canvas_images)]
+    #[cfg(all(exact_dynamic_colours, exact_canvas_images))]
     if snap
         .row::<exact_scene::ImageStyle>(id)
         .is_some_and(|(s, _)| s.symbol_ink == ColourRole::AccentColorText as u32)
     {
-        return true;
+        return MASK_PAINT | MASK_TEXT_STYLE;
     }
-    false
+    #[cfg(exact_native)]
+    if crate::material::BACKDROPS
+        && snap.row::<exact_scene::Material>(id).is_some_and(|(m, _)| {
+            let translucent = |tint: u32| (1..255).contains(&(tint & 255));
+            m.tinted != 0 && (translucent(m.tint_light) || translucent(m.tint_dark))
+        })
+    {
+        return MASK_PAINT;
+    }
+    0
 }
 
-fn fill_ancestor_chain(snap: &Snapshot, tid: u32, out: &mut Vec<u32>) {
-    out.clear();
-    let mut cur = Some(tid);
-    for _ in 0..crate::MAX_SCENE_DEPTH {
-        let Some(id) = cur else { break };
-        out.push(id);
-        cur = snap.parent(id);
+fn ancestor_chain(snap: &Snapshot, start: Option<u32>) -> Vec<u32> {
+    std::iter::successors(start, |&id| snap.parent(id))
+        .take(crate::MAX_SCENE_DEPTH)
+        .collect()
+}
+
+/// Record `id` and its ancestor chain in `state` for both contrast and the solid glass fallback.
+pub(crate) fn update_surface_chain(snap: &Snapshot, id: u32, state: &mut DynamicColourState) {
+    if surface_mask(snap, id) != 0 {
+        state.set_accent_text(id, ancestor_chain(snap, Some(id)));
+    } else if !state.accent_text_nodes.is_empty() {
+        state.remove_accent_text(id);
     }
 }
 
-/// Record `id` and its ancestor chain in `state` during a whole snapshot encode.
-pub(crate) fn record_whole_accent_text(snap: &Snapshot, id: u32, state: &mut DynamicColourState) {
-    if node_uses_accent_text(snap, id) {
-        let mut chain = Vec::new();
-        fill_ancestor_chain(snap, id, &mut chain);
-        state.set_accent_text(id, chain);
-    }
-}
-
-/// Collect `ColourRoles` invalidations plus `AccentColorText` descendants whose ancestor backdrop
+/// Collect colour invalidations for text and glass whose ancestor backdrop
 /// (`Paint`, `ColourRoles`, `Material`, `ColourScope`) or ancestor chain changed in `rev`
 /// (`P1`: O(|changed| + |affected|) via `state.accent_ancestors`, zero full-set scan).
 pub(crate) fn collect_role_invalidations(
     snap: &Snapshot,
     rev: &Revision,
-    scope_changed: &[u32],
+    scope_changed: impl IntoIterator<Item = u32>,
     reparented_roots: &[u32],
     state: &mut DynamicColourState,
-) -> Vec<u32> {
-    let mut out = Vec::with_capacity(rev.colour_roles.len());
+) -> Vec<(u32, u8)> {
+    let mut out = Vec::new();
     let mut paint_changed: HashSet<u32> = HashSet::new();
     for r in &rev.removals {
         let id = r.key as u32;
-        if r.table == Table::Node as u32 {
-            state.remove_accent_text(id);
-        } else if r.table == Table::ColourRoles as u32 || {
-            #[cfg(exact_canvas_images)]
-            {
-                r.table == Table::ImageStyle as u32
-            }
-            #[cfg(not(exact_canvas_images))]
-            {
-                false
-            }
-        } {
-            if !node_uses_accent_text(snap, id) {
-                state.remove_accent_text(id);
-            }
-        }
-        let material_removed = {
+        let table = Table::of(r.table);
+        let uses_surface = match table {
+            #[cfg(exact_dynamic_colours)]
+            Some(Table::ColourRoles) => true,
+            #[cfg(all(exact_dynamic_colours, exact_canvas_images))]
+            Some(Table::ImageStyle) => true,
             #[cfg(exact_native)]
-            {
-                r.table == Table::Material as u32 || r.table == Table::ButtonFace as u32
-            }
-            #[cfg(not(exact_native))]
-            {
-                false
-            }
+            Some(Table::Material) => crate::material::BACKDROPS,
+            _ => false,
         };
-        if r.table == Table::Paint as u32
-            || r.table == Table::ColourRoles as u32
-            || material_removed
-        {
-            paint_changed.insert(id);
+        if table == Some(Table::Node) || (uses_surface && surface_mask(snap, id) == 0) {
+            state.remove_accent_text(id);
         }
+        match table {
+            Some(Table::Paint) => {}
+            #[cfg(exact_dynamic_colours)]
+            Some(Table::ColourRoles) => {}
+            #[cfg(exact_native)]
+            Some(Table::Material | Table::ButtonFace) => {}
+            _ => continue,
+        }
+        paint_changed.insert(id);
     }
+    #[cfg(exact_dynamic_colours)]
     for row in &rev.colour_roles {
-        out.push(row.node);
+        out.push((row.node, MASK_PAINT | MASK_TEXT_STYLE));
         paint_changed.insert(row.node);
-        if node_uses_accent_text(snap, row.node) {
-            let mut chain = Vec::new();
-            fill_ancestor_chain(snap, row.node, &mut chain);
-            state.set_accent_text(row.node, chain);
-        } else {
-            state.remove_accent_text(row.node);
-        }
+        update_surface_chain(snap, row.node, state);
     }
-    #[cfg(exact_canvas_images)]
+    #[cfg(all(exact_dynamic_colours, exact_canvas_images))]
     for row in &rev.imagery {
-        if node_uses_accent_text(snap, row.node) {
-            let mut chain = Vec::new();
-            fill_ancestor_chain(snap, row.node, &mut chain);
-            state.set_accent_text(row.node, chain);
-        } else {
-            state.remove_accent_text(row.node);
+        update_surface_chain(snap, row.node, state);
+    }
+    #[cfg(exact_native)]
+    for row in &rev.materials {
+        if crate::material::BACKDROPS {
+            update_surface_chain(snap, row.node, state);
         }
+        paint_changed.insert(row.node);
     }
     if state.accent_text_nodes.is_empty() {
         return out;
     }
-    for row in &rev.paints {
-        paint_changed.insert(row.node);
-    }
+    paint_changed.extend(rev.paints.iter().map(|row| row.node));
     #[cfg(exact_native)]
-    for row in &rev.materials {
-        paint_changed.insert(row.node);
-    }
-    #[cfg(exact_native)]
-    for row in &rev.button_faces {
-        paint_changed.insert(row.node);
-    }
-    paint_changed.extend(scope_changed.iter().copied());
-    if paint_changed.is_empty() && reparented_roots.is_empty() {
-        return out;
-    }
-    let mut affected: HashSet<u32> = HashSet::new();
-    for id in paint_changed
-        .into_iter()
-        .chain(reparented_roots.iter().copied())
-    {
-        if let Some(tids) = state.accent_ancestors.get(&id) {
-            affected.extend(tids.iter().copied());
+    paint_changed.extend(rev.button_faces.iter().map(|row| row.node));
+    paint_changed.extend(scope_changed);
+    paint_changed.extend(reparented_roots);
+    let affected: HashSet<u32> = paint_changed
+        .iter()
+        .filter_map(|id| state.accent_ancestors.get(id))
+        .flatten()
+        .copied()
+        .collect();
+    for id in affected {
+        if !reparented_roots.is_empty() {
+            state.set_accent_text(id, ancestor_chain(snap, Some(id)));
         }
-    }
-    for tid in affected {
-        let mut chain = Vec::new();
-        fill_ancestor_chain(snap, tid, &mut chain);
-        state.set_accent_text(tid, chain);
-        out.push(tid);
+        out.push((id, surface_mask(snap, id)));
     }
     out
 }
 
 /// Resolve the nearest enclosing authored `accent-color` ARGB override (`None` on `auto`/absent).
+#[cfg(exact_dynamic_colours)]
 pub(crate) fn effective_accent_argb(snap: &Snapshot, node: u32, dark: bool) -> Option<u32> {
     #[cfg(all(exact_native, exact_scene_admission))]
     {
@@ -425,6 +411,7 @@ pub(crate) fn effective_accent_argb(snap: &Snapshot, node: u32, dark: bool) -> O
     }
 }
 
+#[cfg(exact_dynamic_colours)]
 fn neutral_role_argb(role: ColourRole, dark: bool) -> Option<u32> {
     let idx = (role as u32).checked_sub(1)?;
     let entry = exact_schema::metrics::role_of(u8::try_from(idx).ok()?)?;
@@ -437,31 +424,34 @@ fn neutral_role_argb(role: ColourRole, dark: bool) -> Option<u32> {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum AccentTextSurface {
+    #[cfg(exact_dynamic_colours)]
     PlatformOnPrimary,
     ContrastOver(u32),
     Unbacked,
 }
 
-#[inline]
-fn select_accent_text_surface(
-    saw_accent_paint: bool,
-    last_accent_was_authored: bool,
-    had_overlay_after_accent: bool,
-    last_accent_dark: bool,
-    target_dark: bool,
-    surface: u32,
-    self_accent: Option<u32>,
-) -> AccentTextSurface {
-    if saw_accent_paint {
-        if last_accent_was_authored || had_overlay_after_accent || last_accent_dark != target_dark {
-            AccentTextSurface::ContrastOver(surface)
-        } else {
-            AccentTextSurface::PlatformOnPrimary
+#[derive(Clone, Copy)]
+enum AccentFill {
+    None,
+    #[cfg(exact_dynamic_colours)]
+    Platform {
+        dark: bool,
+    },
+    Composited,
+}
+
+impl AccentFill {
+    fn ink(self, _dark: bool, surface: u32, accent: Option<u32>) -> AccentTextSurface {
+        match self {
+            Self::None => accent.map_or(AccentTextSurface::Unbacked, |a| {
+                AccentTextSurface::ContrastOver(composite_over_opaque(a, surface))
+            }),
+            #[cfg(exact_dynamic_colours)]
+            Self::Platform { dark: scheme } if scheme == _dark => {
+                AccentTextSurface::PlatformOnPrimary
+            }
+            _ => AccentTextSurface::ContrastOver(surface),
         }
-    } else {
-        self_accent.map_or(AccentTextSurface::Unbacked, |a| {
-            AccentTextSurface::ContrastOver(composite_over_opaque(a, surface))
-        })
     }
 }
 
@@ -475,7 +465,7 @@ fn select_accent_text_surface(
 /// at `node`'s parent. Unobstructed same-scheme platform `AccentColor` fills return
 /// `AccentTextSurface::PlatformOnPrimary` so Material You `OnPrimary` is preserved even if an
 /// unpainted inner descendant overrides `accent-color`.
-fn resolve_effective_accent_surface_argb(
+fn resolve_surface(
     snap: &Snapshot,
     node: u32,
     self_accent: Option<u32>,
@@ -483,114 +473,71 @@ fn resolve_effective_accent_surface_argb(
     host_dark: bool,
     palette: Option<&DynamicPalette>,
     include_self: bool,
-) -> AccentTextSurface {
-    let mut chain = Vec::new();
-    let mut cur = if include_self {
+) -> (AccentTextSurface, u32) {
+    let start = if include_self {
         Some(node)
     } else {
         snap.parent(node)
     };
-    for _ in 0..crate::MAX_SCENE_DEPTH {
-        let Some(id) = cur else { break };
-        chain.push(id);
-        cur = snap.parent(id);
-    }
+    let chain = ancestor_chain(snap, start);
+    // Match the window colour in ExactDynamicPaletteStub.
+    #[cfg(not(exact_dynamic_colours))]
+    let mut surface = if host_dark { 0xFF0F_172A } else { 0xFFF8_FAFC };
+    #[cfg(exact_dynamic_colours)]
     let mut surface = palette
         .map(|pal| pal.role(MaterialRole::Surface, host_dark))
         .or_else(|| neutral_role_argb(ColourRole::Canvas, host_dark))
         .unwrap_or(if host_dark { 0xFF00_0000 } else { 0xFFFF_FFFF });
-    let mut saw_accent_paint = false;
-    let mut had_overlay_after_accent = false;
-    let mut last_accent_was_authored = false;
-    let mut last_accent_dark = host_dark;
+    let mut fill = AccentFill::None;
     for &id in chain.iter().rev() {
         #[cfg(exact_native)]
         let id_dark = crate::material::effective_dark(snap, id, host_dark, false);
         #[cfg(not(exact_native))]
         let id_dark = host_dark;
-        let mut is_accent_role = false;
-        let mut is_accent_text_role = false;
-        let mut id_authored_accent = None;
-        let mut bg_argb = snap.row::<Paint>(id).map_or(0, |(p, _)| {
-            rgba_to_argb(if id_dark {
-                p.background_dark
+        #[cfg(exact_dynamic_colours)]
+        let (resolved, accent_fill) = {
+            let role = snap
+                .row::<ColourRoles>(id)
+                .map_or(ColourRole::None, |(r, _)| r.background);
+            let accent = role_follows_accent(role)
+                .then(|| effective_accent_argb(snap, id, id_dark))
+                .flatten();
+            let behind = if role == ColourRole::AccentColorText {
+                fill.ink(id_dark, surface, accent)
             } else {
-                p.background_light
+                AccentTextSurface::Unbacked
+            };
+            let color = resolve_role_argb(role, id_dark, palette, accent, behind);
+            let next = match role {
+                ColourRole::AccentColor
+                    if accent.is_none() && color.is_some_and(|c| c >> 24 == 255) =>
+                {
+                    Some(AccentFill::Platform { dark: id_dark })
+                }
+                ColourRole::AccentColor | ColourRole::AccentColorText => {
+                    Some(AccentFill::Composited)
+                }
+                _ => None,
+            };
+            (color, next)
+        };
+        #[cfg(not(exact_dynamic_colours))]
+        let (resolved, accent_fill) = (None, None);
+        let mut bg_argb = resolved.unwrap_or_else(|| {
+            snap.row::<Paint>(id).map_or(0, |(p, _)| {
+                rgba_to_argb(if id_dark {
+                    p.background_dark
+                } else {
+                    p.background_light
+                })
             })
         });
-        if let Some((roles, _)) = snap.row::<ColourRoles>(id) {
-            match roles.background {
-                ColourRole::None => {}
-                ColourRole::AccentColor => {
-                    is_accent_role = true;
-                    id_authored_accent = effective_accent_argb(snap, id, id_dark);
-                    if let Some(c) = resolve_role_argb(
-                        ColourRole::AccentColor,
-                        id_dark,
-                        palette,
-                        id_authored_accent,
-                        AccentTextSurface::Unbacked,
-                    ) {
-                        bg_argb = c;
-                    }
-                }
-                ColourRole::AccentColorText => {
-                    is_accent_text_role = true;
-                    let accent = effective_accent_argb(snap, id, id_dark);
-                    let bg_surf = select_accent_text_surface(
-                        saw_accent_paint,
-                        last_accent_was_authored,
-                        had_overlay_after_accent,
-                        last_accent_dark,
-                        id_dark,
-                        surface,
-                        accent,
-                    );
-                    if let Some(c) = resolve_role_argb(
-                        ColourRole::AccentColorText,
-                        id_dark,
-                        palette,
-                        accent,
-                        bg_surf,
-                    ) {
-                        bg_argb = c;
-                    }
-                }
-                bg_role => {
-                    let accent = if role_follows_accent(bg_role) {
-                        effective_accent_argb(snap, id, id_dark)
-                    } else {
-                        None
-                    };
-                    if let Some(c) = resolve_role_argb(
-                        bg_role,
-                        id_dark,
-                        palette,
-                        accent,
-                        AccentTextSurface::Unbacked,
-                    ) {
-                        bg_argb = c;
-                    }
-                }
-            }
-        }
-        let mut fallback_fill = false;
         #[cfg(exact_native)]
         if (bg_argb >> 24) == 0 {
-            let rgba = snap
-                .row::<Material>(id)
-                .and_then(|(mat, _)| crate::material::material_background_rgba(mat, id_dark))
-                .or_else(|| {
-                    let flags = snap.item(id).map_or(0, |it| it.node.flags);
-                    snap.row::<ButtonFace>(id).and_then(|(face, _)| {
-                        crate::material::button_face_background_rgba(snap, id, flags, face, id_dark)
-                    })
-                });
-            if let Some(rgba) = rgba {
-                if rgba != 0 {
-                    bg_argb = rgba_to_argb(rgba);
-                    fallback_fill = true;
-                }
+            let face = snap.row::<ButtonFace>(id).map(|(face, _)| face);
+            let (rgba, _) = crate::material::fallback_fill(snap, id, id_dark, face);
+            if rgba != 0 {
+                bg_argb = rgba_to_argb(rgba);
             }
         }
         if (bg_argb >> 24) == 0
@@ -601,39 +548,30 @@ fn resolve_effective_accent_surface_argb(
             bg_argb = palette
                 .map(|pal| pal.role(MaterialRole::SurfaceContainerHighest, id_dark))
                 .unwrap_or(if id_dark { 0xFF1E_293B } else { 0xFFF1_F5F9 });
-            fallback_fill = true;
         }
-        if (bg_argb >> 24) != 0 {
+        if bg_argb >> 24 != 0 {
             surface = composite_over_opaque(bg_argb, surface);
-            if is_accent_role {
-                saw_accent_paint = true;
-                had_overlay_after_accent = fallback_fill || (bg_argb >> 24) < 0xFF;
-                last_accent_was_authored = id_authored_accent.is_some();
-                last_accent_dark = id_dark;
-            } else if is_accent_text_role {
-                saw_accent_paint = true;
-                had_overlay_after_accent = true;
-            } else if saw_accent_paint {
-                had_overlay_after_accent = true;
+            if !matches!(fill, AccentFill::None) {
+                fill = AccentFill::Composited;
             }
-        } else if is_accent_role {
-            saw_accent_paint = true;
-            had_overlay_after_accent = true;
-            last_accent_was_authored = id_authored_accent.is_some();
-            last_accent_dark = id_dark;
         }
+        fill = accent_fill.unwrap_or(fill);
     }
-    select_accent_text_surface(
-        saw_accent_paint,
-        last_accent_was_authored,
-        had_overlay_after_accent,
-        last_accent_dark,
-        dark,
-        surface,
-        self_accent,
-    )
+    (fill.ink(dark, surface, self_accent), surface)
 }
 
+#[cfg(exact_native)]
+impl Session {
+    pub(crate) fn glass_surface(&self, node: u32, dark: bool, host_dark: bool) -> u32 {
+        #[cfg(exact_dynamic_colours)]
+        let palette = self.dynamic_colours.palette.as_ref();
+        #[cfg(not(exact_dynamic_colours))]
+        let palette = None;
+        resolve_surface(&self.snapshot, node, None, dark, host_dark, palette, true).1
+    }
+}
+
+#[cfg(exact_dynamic_colours)]
 fn resolve_role_argb(
     role: ColourRole,
     dark: bool,
@@ -687,6 +625,7 @@ fn resolve_role_argb(
 }
 
 /// Apply `Table::ColourRoles` background and physical border roles onto RGBA `MASK_PAINT` fields.
+#[cfg(exact_dynamic_colours)]
 pub(crate) fn apply_paint_roles(
     snap: &Snapshot,
     node: u32,
@@ -704,13 +643,13 @@ pub(crate) fn apply_paint_roles(
         None
     };
     let bg_surface = if roles.background == ColourRole::AccentColorText {
-        resolve_effective_accent_surface_argb(snap, node, accent, dark, host_dark, palette, false)
+        resolve_surface(snap, node, accent, dark, host_dark, palette, false).0
     } else {
         AccentTextSurface::Unbacked
     };
     let side_roles = [roles.top, roles.right, roles.bottom, roles.left];
     let border_surface = if side_roles.contains(&ColourRole::AccentColorText) {
-        resolve_effective_accent_surface_argb(snap, node, accent, dark, host_dark, palette, true)
+        resolve_surface(snap, node, accent, dark, host_dark, palette, true).0
     } else {
         AccentTextSurface::Unbacked
     };
@@ -729,6 +668,7 @@ pub(crate) fn apply_paint_roles(
 }
 
 /// Apply `Table::ColourRoles` and `ImageStyle.symbol_ink` onto ARGB `MASK_TEXT_STYLE`.
+#[cfg(exact_dynamic_colours)]
 pub(crate) fn apply_text_roles(
     snap: &Snapshot,
     node: u32,
@@ -787,7 +727,7 @@ pub(crate) fn apply_text_roles(
         None
     };
     let effective_surface = if active_role == ColourRole::AccentColorText {
-        resolve_effective_accent_surface_argb(snap, node, accent, dark, host_dark, palette, true)
+        resolve_surface(snap, node, accent, dark, host_dark, palette, true).0
     } else {
         AccentTextSurface::Unbacked
     };

@@ -56,6 +56,7 @@ fn authored(property: &str) -> String {
             format!("view overflow=\"auto\" width=32 height=32 testId=id {property}=value\n      view width=64 height=64"),
         "zoom" => "iframe \"https://fixture.example/\" testId=id zoom=value".into(),
         "-exact-glass-tint" => format!(r#"box backgroundMaterial="glass" testId=id {property}=value"#),
+        "-exact-safe-area-padding" => "column testId=id -exact-safe-area-padding=value\n      column height=10".into(),
         "-exact-safe-area" => "view role=\"tabpanel\" testId=id -exact-safe-area=value".into(),
         "-exact-mode" => "text \"Label\" testId=id color=\"ink\" -exact-mode=value".into(),
         "vertical-align" => "text\n      image \"app:/picture.png\" testId=id vertical-align=value".into(),
@@ -114,6 +115,8 @@ fn examples(property: &str) -> Option<(&'static str, &'static str)> {
         "font-stretch" => ("75%", "125%"),
         "-exact-drag-timeline" => ("--first x", "--second y"),
         "-exact-safe-area" => ("top", "bottom"),
+        "-exact-safe-area-padding" => ("20px", "2px 1px"),
+        "-exact-additional-safe-area" => ("20px", "-2px 1px"),
         "-exact-safe-area-ignore" => ("container top", "keyboard bottom"),
         "-exact-translate-velocity" => ("2 4", "4 8"),
         "mask" => ("none", "url(#mask)"),
@@ -247,7 +250,7 @@ fn generated_prop_fed_styles_have_inline_plan_and_scene_semantics() {
                 }
             };
             if let (Outcome::Refused(id), _) | (_, Outcome::Refused(id)) = &pair {
-                last_refusal = Some((*id).into());
+                last_refusal = Some(id.clone());
             }
             if let (Outcome::Accepted(compiled), Outcome::Accepted(inline)) = &pair {
                 let settled = |plan: &exact_plan::Plan| -> Result<_, String> {
@@ -268,6 +271,14 @@ fn generated_prop_fed_styles_have_inline_plan_and_scene_semantics() {
                         .map(|id| {
                             let view = find_by_test_id(&runner, id)?;
                             let node = runner.kernel().node(view)?;
+                            if property == "-exact-additional-safe-area" {
+                                let edges = runner.snapshot().additional.get(&view)?;
+                                return Some(vec![format!("{edges:?}")]);
+                            }
+                            if property == "-exact-safe-area-padding" {
+                                let edges = runner.snapshot().safe_padding.get(&view)?;
+                                return Some(vec![format!("{edges:?}")]);
+                            }
                             if property == "-exact-mode" {
                                 return Some(vec![format!(
                                     "{:?}",

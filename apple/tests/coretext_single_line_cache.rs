@@ -45,11 +45,21 @@ fn worker_single_line_cache_matches_uncached_coretext_bit_for_bit() {
     fs::write(dir.join("bridge.h"), exact_scene::TYPOGRAPHY_C_HEADER).unwrap();
 
     fs::write(dir.join("Scene.swift"), exact_scene::TYPOGRAPHY_SWIFT).unwrap();
+    fs::copy(
+        root.join("host/macos/swift/TextBox.swift"),
+        dir.join("TextBox.swift"),
+    )
+    .unwrap();
     let harness = r#"import AppKit
 import CoreText
 import Foundation
 
 final class SessionView: NSView {}
+class MacTextBase: NSView {
+  var bitmapHeight: CGFloat { bounds.height }
+  func invalidateDisplay() {}
+  func clearDisplay() {}
+}
 @inline(__always) func macWhitespaceIsPre(_ raw: UInt32) -> Bool {
   raw == SceneKernelWhiteSpace.pre.rawValue || raw == SceneKernelWhiteSpace.prewrap.rawValue
 }
@@ -77,13 +87,13 @@ func workerLabelText(_: WorkerCoreTextMeasurer, _ text: String, _ whitespace: UI
 }
 func workerSingleLabel(
   _: WorkerCoreTextMeasurer, _ text: String, _ label: CFAttributedString, _ font: CTFont,
-  _ spacing: Float, _ width: CGFloat, _ clamp: Int, _ lineHeight: CGFloat?
+  _ spacing: Float, _ width: CGFloat, _ clamp: Int, _ lineHeight: CGFloat?, _ alphabetic: Bool
 ) -> (metrics: ExactSceneMetrics, singleLineAdvance: CGFloat?)? {
   macLabelCalls += 1
   if text == genericPreview || text == genericTitle { return nil }
   return measureMacLabel(
     text, label as NSAttributedString, font: font, spacing: spacing, width: width, clamp: clamp,
-    lineHeight: lineHeight)
+    lineHeight: lineHeight, alphabetic: alphabetic)
 }
 func workerTextFrame(
   _: WorkerCoreTextMeasurer, _ text: CFAttributedString, _ width: CGFloat, _ clamp: Int
@@ -101,7 +111,7 @@ let cached = WorkerCoreTextMeasurer()
 
 func runOne(
   _ measurer: WorkerCoreTextMeasurer, _ text: String, size: Float, weight: UInt32, family: UInt32,
-  slant: UInt32, spacing: Float, lh: Float?, ws: UInt32, clamp: UInt32, offer: Float
+  slant: UInt32, spacing: Float, lh: Float?, ws: UInt32, clamp: UInt32, offer: Float, trim: Bool = false
 ) -> ExactSceneMetrics {
   let utf8 = Array(text.utf8)
   var style = ExactSceneResolvedStyle()
@@ -119,6 +129,10 @@ func runOne(
   run.text_offset = 0
   run.text_count = UInt32(utf8.count)
   var para = ExactSceneMeasureParagraph()
+  if trim {
+    para.trim = SceneKernelTextBoxTrim.trimend.rawValue
+    para.edge = SceneKernelTextBoxEdge.textalphabetic.rawValue
+  }
   para.strut = style
   para.whitespace = ws
   para.clamp = clamp
@@ -128,6 +142,16 @@ func runOne(
     }
   }
 }
+
+func caption(_ trim: Bool, _ text: String = "Daily goal") -> ExactSceneMetrics {
+  runOne(cached, text, size: 40, weight: 400, family: 0, slant: 0, spacing: 0,
+    lh: 56, ws: 0, clamp: 0, offer: 160, trim: trim)
+}
+precondition(caption(true, "").height == 0)
+let plain = caption(false)
+let trimmed = caption(true)
+precondition(plain.height == 112 && bitsEq(plain, caption(false)))
+precondition(abs(trimmed.height - trimmed.baseline - 56) < 0.01)
 
 let texts = [
   "Short label",
@@ -304,6 +328,7 @@ print("Verified \(checked) CoreText width-toggle parity cases + cache hit invari
             "Foundation",
             dir.join("CoreTextMeasure.swift").to_str().unwrap(),
             dir.join("TextMeasure.swift").to_str().unwrap(),
+            dir.join("TextBox.swift").to_str().unwrap(),
             dir.join("Scene.swift").to_str().unwrap(),
             dir.join("main.swift").to_str().unwrap(),
             "-o",

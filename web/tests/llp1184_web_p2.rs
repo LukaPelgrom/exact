@@ -594,16 +594,22 @@ component App:
         "tx_lazy must skip replaying clicks onto disabled or inert controls"
     );
 
-    // Also verify tx_wake source contains both guards (direct behavior check via Bun simulation of exact door logic).
+    // The module that wakes a split page holds and replays input the same way.
     let tx_wake_src =
         fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tx_wake.rs")).unwrap();
     assert!(tx_wake_src.contains("n.type==='checkbox'||n.type==='radio'"));
     assert!(tx_wake_src.contains("if(!r.contains(t)||t.disabled||t.closest('[inert]'))continue;"));
 
-    // Execute the exact pre-wake replay semantics in Bun to verify:
+    // Run the page's own replay against stand-in elements:
     // 1. Clicking button A disables button B (and marks container C inert); held clicks on B and C are skipped.
-    // 2. A radio input modified before wake restores `.checked` (not `.value`) and dispatches `change`.
-    let script = r#"
+    // 2. A field changed before wake keeps `.checked` or `.value`, and its session hears every
+    //    event the field received. A checkbox can have its handler on `input` or on `change`.
+    // 3. A field whose value the session already holds is not reported again.
+    // 4. The event that wakes the page reaches its field by itself and is not sent again.
+    let (_, wake) = html.split_once("aw=1;ac.abort();").unwrap();
+    let (wake, _) = wake.split_once("return api;}").unwrap();
+    let script = [
+        r#"
 const r = {
   contains(n) { return n.connected !== false; },
 };
@@ -634,47 +640,52 @@ const btnC = {
   closest: (sel) => (sel === "[inert]" && inertActive ? {} : null),
   _door() { events.push("C-LEAKED"); },
 };
-const radio = {
-  connected: true,
-  type: "radio",
-  localName: "input",
-  value: "opt1",
-  checked: true,
-  model: false,
-  dispatched: [],
-  dispatchEvent(ev) { this.dispatched.push(ev.type); },
-};
+const field = (type, value, checked, model) => ({
+  type, value, checked, model,
+  heard: [],
+  dispatchEvent(ev) { this.heard.push(ev.type); },
+});
+const radio = field("radio", "opt1", true, false);
+const checkbox = field("checkbox", "on", true, false);
+const text = field("text", "typed", undefined, "");
+const known = field("text", "known", undefined, "known");
+const waking = field("checkbox", "on", true, false);
 
-const dirty = new Set([radio]);
+const received = (...types) => new Map(types.map(type => [type, { type, eventPhase: 0 }]));
+const dirty = new Map([
+  [radio, received("change")],
+  [checkbox, received("input", "change")],
+  [text, received("input")],
+  [known, received("input")],
+  [waking, new Map([["input", { type: "input", eventPhase: 1 }]])],
+]);
 const q = [[0, btnA, {}], [0, btnB, {}], [0, btnC, {}]];
 const ev = (n, t) => n.dispatchEvent({ type: t });
-
-// Mirror exact wake() lines from tx_lazy.rs & tx_wake.rs:
-const vs = [...dirty].map(n => [n, n.type === 'checkbox' || n.type === 'radio' ? n.checked : n.value]);
-dirty.clear();
-// Simulate _boot resetting radio.checked to false before restoration:
-radio.checked = false;
-for (const [n, v] of vs) {
-  if (!r.contains(n)) continue;
-  if (n.type === 'checkbox' || n.type === 'radio') {
-    if (n.checked !== v) n.checked = v;
-    if (n.model !== v) ev(n, 'change');
-  } else {
-    if (n.value !== v) n.value = v;
-    if (n.model !== v) ev(n, n.localName === 'select' ? 'change' : 'input');
-  }
-}
-for (const [k, t, e] of q.splice(0)) {
-  if (!r.contains(t) || t.disabled || t.closest('[inert]')) continue;
-  if (k) ev(t, 'submit'); else if (t._door && t._press) t._door(e); else t.click();
-}
-
+const iu = "/";
+let api;
+// The session starts from its own values.
+const _boot = () => {
+  radio.checked = checkbox.checked = waking.checked = false;
+  text.value = "";
+};
+"#,
+        wake,
+        r#"
 if (radio.checked !== true) throw new Error("radio.checked was not restored");
 if (radio.value !== "opt1") throw new Error("radio.value was clobbered");
-if (radio.dispatched.join(",") !== "change") throw new Error("radio did not dispatch change");
+if (radio.heard.join(",") !== "change") throw new Error("radio did not dispatch change");
+if (checkbox.checked !== true) throw new Error("checkbox.checked was not restored");
+if (checkbox.heard.join(",") !== "input,change") throw new Error(`checkbox heard ${checkbox.heard}`);
+if (text.value !== "typed") throw new Error("text was not restored");
+if (text.heard.join(",") !== "input") throw new Error(`text heard ${text.heard}`);
+if (known.heard.length) throw new Error(`the session already had this value: ${known.heard}`);
+if (waking.checked !== true) throw new Error("the waking field was not restored");
+if (waking.heard.length) throw new Error(`the waking event was sent again: ${waking.heard}`);
 if (events.join(",") !== "A") throw new Error(`unexpected replayed clicks: ${events.join(",")}`);
-"#;
-    run_bun(script);
+"#,
+    ]
+    .concat();
+    run_bun(&script);
 }
 
 #[test]

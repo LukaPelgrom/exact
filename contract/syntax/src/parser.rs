@@ -200,7 +200,7 @@ struct Parser<'src> {
     hidden: Vec<Hidden>,
     /// Whether a component was refused before any component parsed.
     first_refused: bool,
-    /// Deterministic sequential counter for `??` / `?.` synthetic binders (`__opt_0`, ...).
+    /// Deterministic sequential counter for synthetic option binders.
     opt_seq: u32,
     /// Optional parser-driven lossless CST event sink (`None` during normal compile).
     cst: Option<blocks::CstSink>,
@@ -322,27 +322,6 @@ impl Parser<'_> {
                 format!("expected `{w}`, found {}", describe(self.peek_kind())),
             )
         }
-    }
-
-    /// A `match` arm's `some` or `none` after `case`. A value there
-    /// (`case "unread"`, `case _`) is a switch's pattern, which `match` does not
-    /// take: it matches an option only.
-    fn case_word(&mut self, w: &'static str) -> R<Span> {
-        let value = match self.peek_kind() {
-            TokenKind::Ident(x) => x != "some" && x != "none",
-            TokenKind::Str(_) | TokenKind::Number(_) | TokenKind::Template(_) => true,
-            _ => false,
-        };
-        if value {
-            return self.err(
-                "syntax-expected",
-                format!(
-                    "a `match` case is `some(x)` or `none`, found {}: `match` takes an option; to choose by a value, compare it: `if x == \"a\"` in a view or an action, `x == \"a\" ? a : b` in an expression",
-                    describe(self.peek_kind())
-                ),
-            );
-        }
-        self.expect_word(w)
     }
 
     fn newline(&mut self) -> R<()> {

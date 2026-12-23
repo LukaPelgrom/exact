@@ -106,9 +106,8 @@ fn locked_packages(
         .map_err(|error| error.to_string())?
         .parse()
         .map_err(|error| format!("read archive Cargo.lock: {error}"))?;
-    let Some(toml::Value::Array(mut records)) = lock.remove("package") else {
-        return Err("archive Cargo.lock lacks its package records".into());
-    };
+    let_or_return!(Some(toml::Value::Array(mut records)) = lock.remove("package") =>
+        Err("archive Cargo.lock lacks its package records".into()));
     // An unused patch is outside Cargo's resolved graph. Keep the format and any
     // other lockfile-wide fields until their effects are known.
     if let Some(toml::Value::Table(patch)) = lock.get_mut("patch") {
@@ -248,9 +247,7 @@ fn recent_digest(
     meta: &fs::Metadata,
     before: Option<&FileState>,
 ) -> io::Result<Option<Hash>> {
-    if !meta.is_file() {
-        return Ok(None);
-    }
+    return_if!(!meta.is_file() => Ok(None));
     let compare = before.map_or_else(
         || {
             let now = std::time::SystemTime::now()
@@ -260,9 +257,7 @@ fn recent_digest(
         },
         |state| state.digest.is_some(),
     );
-    if !compare {
-        return Ok(None);
-    }
+    return_if!(!compare => Ok(None));
     let mut hash = Sha256::new();
     io::copy(&mut fs::File::open(path)?, &mut hash)?;
     Ok(Some(hash.finalize().into()))
@@ -351,9 +346,7 @@ impl Snapshot {
         for file in files {
             let after = file_state(file, self.files[file].as_ref())
                 .map_err(|error| format!("check archive input {}: {error}", file.display()))?;
-            if after != self.files[file] {
-                return Ok(Some(file));
-            }
+            return_if!(after != self.files[file] => Ok(Some(file)));
         }
         Ok(None)
     }
@@ -408,16 +401,13 @@ struct ArchiveInputs {
 }
 
 fn cargo_metadata(recipe: &[String], loader: &[PathBuf]) -> Result<Metadata> {
-    let mut args = strings(&["metadata", "--locked", "--offline", "--format-version", "1"]);
-    if let Some(manifest) = flag(recipe, "--manifest-path") {
-        args.extend(strings(&["--manifest-path", manifest]));
-    }
+    let mut args = metadata_args(flag(recipe, "--manifest-path"));
     // The release config is checked to contain only compiler and profile settings.
     for config in resolution_configs(recipe).filter(|config| *config != RELEASE_CONFIG) {
         args.extend(strings(&["--config", config]));
     }
-    let mut metadata: Metadata = serde_json::from_str(&run_catalogue_tool("cargo", &args, loader)?)
-        .map_err(|error| error.to_string())?;
+    let output = run_catalogue_tool("cargo", &args, loader).map_err(metadata_failure)?;
+    let mut metadata: Metadata = serde_json::from_str(&output)?;
     for package in &mut metadata.packages {
         for target in &mut package.targets {
             let path = &target.src_path;
@@ -432,12 +422,9 @@ fn cargo_metadata(recipe: &[String], loader: &[PathBuf]) -> Result<Metadata> {
 
 fn local_path<'a>(workspace: &Path, file: &'a Path) -> Option<&'a Path> {
     let relative = file.strip_prefix(workspace).ok()?;
-    if relative
+    return_if!(relative
         .components()
-        .any(|p| p == std::path::Component::ParentDir)
-    {
-        return None;
-    }
+        .any(|p| p == std::path::Component::ParentDir) => None);
     file.canonicalize()
         .ok()?
         .starts_with(workspace)
@@ -493,7 +480,7 @@ impl Inputs {
             watch(path)?;
             read(path)
         };
-        let cargo_home = cargo_home(workspace);
+        let cargo_home = cargo_home_env(workspace);
         let loader = compiler_loader();
         let representative = recipes.first().ok_or("Apple catalogue has no recipes")?;
         let lockfile = workspace.join("Cargo.lock");
@@ -856,21 +843,6 @@ pub(super) fn archive_key(common: &Hash, sources: &Hash, args: &[String]) -> Str
     format!("{:x}", hash.finalize())
 }
 
-fn source_args<'a>(workspace: &Path, roots: impl IntoIterator<Item = &'a Path>) -> Vec<String> {
-    let mut args = strings(&[
-        "-C",
-        &workspace.to_string_lossy(),
-        "ls-files",
-        "--cached",
-        "--others",
-        "--exclude-standard",
-        "-z",
-        "--",
-    ]);
-    args.extend(roots.into_iter().map(|p| p.display().to_string()));
-    args
-}
-
 fn source_list(workspace: &Path, roots: &BTreeSet<PathBuf>) -> Result<(Vec<String>, String)> {
     let args = source_args(
         workspace,
@@ -1120,7 +1092,7 @@ pub(super) fn settings(
         frame(&mut hash, identity.as_bytes());
     }
     let sdk_settings = Path::new(&sdk_path).join("SDKSettings.json");
-    frame(&mut hash, &read(&sdk_settings).map_err(|e| e.to_string())?);
+    frame(&mut hash, &read(&sdk_settings)?);
     let mut vars: Vec<_> = std::env::vars_os().collect();
     vars.sort_unstable();
     for (name, value) in vars {
@@ -1149,30 +1121,16 @@ pub(super) fn settings(
             }
         }
     }
-    for (depth, dir) in workspace
-        .ancestors()
-        .enumerate()
-        .map(|(d, p)| (Some(d), p.join(".cargo")))
-        .filter(|(_, p)| Some(p) != cargo_home.as_ref())
-        .chain(cargo_home.clone().map(|p| (None, p)))
-    {
-        for file in ["config", "config.toml"] {
-            match read(&dir.join(file)) {
-                Ok(bytes) => {
-                    match depth {
-                        Some(d) => frame(&mut hash, &(d as u64).to_le_bytes()),
-                        None => frame(&mut hash, b"user"),
-                    }
-                    frame(&mut hash, file.as_bytes());
-                    frame(&mut hash, &bytes);
-                    bypass =
-                        bypass.or_else(|| config_bypass(&bytes, tool_roots, false, inherited_lock));
-                }
-                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-                Err(e) => return Err(format!("read Cargo configuration: {e}").into()),
-            }
-        }
-    }
+    hash_cargo_config(
+        &mut hash,
+        workspace,
+        cargo_home.as_deref(),
+        read,
+        false,
+        |bytes| {
+            bypass = bypass.or_else(|| config_bypass(bytes, tool_roots, false, inherited_lock));
+        },
+    )?;
     if let Some(reason) = bypass {
         frame(&mut hash, reason.as_bytes());
         frame(&mut hash, workspace.as_os_str().as_encoded_bytes());
@@ -1187,9 +1145,7 @@ pub(super) fn settings(
 }
 
 fn only_rustflags(config: &str) -> bool {
-    if !config.starts_with("build.rustflags=") {
-        return false;
-    }
+    return_if!(!config.starts_with("build.rustflags=") => false);
     config.parse::<toml::Table>().is_ok_and(|table| {
         table.len() == 1
             && table
@@ -1231,12 +1187,10 @@ pub(super) fn recipes_bypass(recipes: &[Vec<String>], lock: &Path) -> Option<&'s
         if let Some(reason) = recipe.iter().find_map(|arg| flags_bypass(arg)) {
             return Some(reason);
         }
-        if recipe_configs(recipe).any(|c| c.starts_with("build.build-dir=")) {
-            return Some("external Cargo build directory");
-        }
-        if resolution_configs(recipe).ne(first.iter().copied()) {
-            return Some("unkeyed recipe Cargo configuration");
-        }
+        return_if!(recipe_configs(recipe).any(|c| c.starts_with("build.build-dir=")) =>
+            Some("external Cargo build directory"));
+        return_if!(resolution_configs(recipe).ne(first.iter().copied()) =>
+            Some("unkeyed recipe Cargo configuration"));
     }
     first
         .iter()
@@ -1304,52 +1258,36 @@ fn config_bypass(
     release: bool,
     lock: Option<&Path>,
 ) -> Option<&'static str> {
-    let Some(config) = std::str::from_utf8(bytes)
+    let_or_return!(Some(config) = std::str::from_utf8(bytes)
         .ok()
-        .and_then(|text| text.parse::<toml::Table>().ok())
-    else {
-        return Some("unreadable Cargo configuration");
-    };
-    if config.contains_key("include") || config.contains_key("env") {
-        return Some("Cargo configuration adds files or environment");
-    }
-    if !release && config.contains_key("paths") {
-        return Some("Cargo configuration overrides dependency paths");
-    }
+        .and_then(|text| text.parse::<toml::Table>().ok()) =>
+        Some("unreadable Cargo configuration"));
+    return_if!(config.contains_key("include") || config.contains_key("env") =>
+        Some("Cargo configuration adds files or environment"));
+    return_if!(!release && config.contains_key("paths") =>
+        Some("Cargo configuration overrides dependency paths"));
     if let Some(path) = config.get("resolver").and_then(|r| r.get("lockfile-path")) {
-        if lock.is_some_and(|p| path.as_str().map(OsStr::new) != Some(p.as_os_str())) {
-            return Some("external Cargo lockfile");
-        }
+        return_if!(lock.is_some_and(|p| path.as_str().map(OsStr::new) != Some(p.as_os_str())) =>
+            Some("external Cargo lockfile"));
     }
     let build = config.get("build").and_then(toml::Value::as_table);
-    if release && build.is_none() {
-        return Some("compiler wrapper");
-    }
-    if release
+    return_if!(release && build.is_none() => Some("compiler wrapper"));
+    return_if!(release
         && (config.keys().any(|k| k != "build" && k != "profile")
-            || build.is_some_and(|b| b.keys().any(|k| k != "rustflags" && k != "rustc-wrapper")))
-    {
-        return Some("release configuration may change Cargo metadata");
-    }
+            || build.is_some_and(|b| b.keys().any(|k| k != "rustflags" && k != "rustc-wrapper"))) =>
+        Some("release configuration may change Cargo metadata"));
     let external = |t: &toml::Table, key| {
         t.get(key)
             .and_then(toml::Value::as_str)
             .is_some_and(|v| outside_toolchain(OsStr::new(v), tool_roots))
     };
     if let Some(build) = build {
-        if build.contains_key("build-dir") {
-            return Some("external Cargo build directory");
-        }
+        return_if!(build.contains_key("build-dir") => Some("external Cargo build directory"));
         let wrapper = build.get("rustc-wrapper");
-        if (release && wrapper.and_then(toml::Value::as_str) != Some("device/remap-rustc"))
+        return_if!((release && wrapper.and_then(toml::Value::as_str) != Some("device/remap-rustc"))
             || (!release && wrapper.is_some())
-            || build.contains_key("rustc-workspace-wrapper")
-        {
-            return Some("compiler wrapper");
-        }
-        if external(build, "rustc") {
-            return Some("compiler outside the toolchain or SDK");
-        }
+            || build.contains_key("rustc-workspace-wrapper") => Some("compiler wrapper"));
+        return_if!(external(build, "rustc") => Some("compiler outside the toolchain or SDK"));
     }
     let targets = config
         .get("target")
@@ -1358,9 +1296,7 @@ fn config_bypass(
         .flat_map(toml::Table::values)
         .filter_map(toml::Value::as_table);
     for section in targets.chain(build) {
-        if external(section, "linker") {
-            return Some("linker outside the toolchain or SDK");
-        }
+        return_if!(external(section, "linker") => Some("linker outside the toolchain or SDK"));
         if let Some(reason) = section
             .get("rustflags")
             .and_then(|v| flags_bypass(&v.to_string()))
@@ -1371,19 +1307,14 @@ fn config_bypass(
     None
 }
 
-fn cargo_home(workspace: &Path) -> Option<PathBuf> {
-    std::env::var_os("CARGO_HOME")
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|path| PathBuf::from(path).join(".cargo")))
-        .map(|path| workspace.join(path))
+fn cargo_home_env(workspace: &Path) -> Option<PathBuf> {
+    cargo_home(workspace, &std::env::vars_os().collect())
 }
 
 pub(super) const LOADER: &str = "DYLD_FALLBACK_LIBRARY_PATH";
 
 pub(super) fn compiler_loader() -> Vec<PathBuf> {
-    let Some(value) = std::env::var_os(LOADER) else {
-        return Vec::new();
-    };
+    let_or_return!(Some(value) = std::env::var_os(LOADER) => Vec::new());
     let workspace = root();
     let target = std::env::var_os("CARGO_TARGET_DIR")
         .or_else(|| std::env::var_os("CARGO_BUILD_TARGET_DIR"))

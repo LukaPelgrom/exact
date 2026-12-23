@@ -209,7 +209,8 @@ fn no_runtime_error(walk: &Walk, refute: &Refute) -> Claim {
 
 fn controls(walk: &Walk, refute: &Refute) -> Claim {
     let assumes = vec![
-        "the scene's names and roles are what each host's accessibility tree exposes (V8; not device-qualified)".into(),
+        "each admitted host exposes equivalent names and roles in its accessibility tree (V8, hostless evidence only). \
+         For date and time inputs without a scene role, the walk uses the input kind as the role".into(),
         RUNNER.into(),
     ];
     let unnamed = walk.states.iter().find_map(|s| {

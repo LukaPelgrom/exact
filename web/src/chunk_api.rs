@@ -69,25 +69,13 @@ pub fn check_chunk_ratchets(
                     limit: HOIST_THRESHOLD_BYTES,
                 });
             }
-            nested_total = nested_total.checked_add(span.bytes as u128).ok_or(
-                ChunkRatchetError::BodySpanRatioExceeded {
-                    nested_bytes: usize::MAX,
-                    chunk_bytes: chunk_utf8_bytes,
-                    limit_percent: MAX_BODY_SPAN_RATIO_PERCENT,
-                },
-            )?;
+            nested_total += span.bytes as u128;
         }
     }
-    let denom = (chunk_utf8_bytes.max(1)) as u128;
-    let lhs = nested_total.checked_mul(100);
-    let rhs = denom.checked_mul(MAX_BODY_SPAN_RATIO_PERCENT as u128);
-    let (Some(lhs), Some(rhs)) = (lhs, rhs) else {
-        return Err(ChunkRatchetError::BodySpanRatioExceeded {
-            nested_bytes: usize::try_from(nested_total).unwrap_or(usize::MAX),
-            chunk_bytes: chunk_utf8_bytes,
-            limit_percent: MAX_BODY_SPAN_RATIO_PERCENT,
-        });
-    };
+    // Even 2^64 spans below 4096 bytes, scaled by 100, fit in 83 bits.
+    let denom = chunk_utf8_bytes.max(1) as u128;
+    let lhs = nested_total * 100;
+    let rhs = denom * MAX_BODY_SPAN_RATIO_PERCENT as u128;
     if lhs > rhs {
         return Err(ChunkRatchetError::BodySpanRatioExceeded {
             nested_bytes: usize::try_from(nested_total).unwrap_or(usize::MAX),

@@ -41,7 +41,8 @@ const COMPACT: u8 = 2;
 #[derive(Clone, PartialEq, Eq)]
 #[cfg_attr(not(all(target_arch = "wasm32", not(debug_assertions))), derive(Debug))]
 pub enum LoadError {
-    /// A content initialiser or a pending content edit was refused.
+    /// A content initialiser or a pending content edit was refused, or a saved type
+    /// has another shape in this build and the refusal names its field.
     Content(crate::data::refusal::Fragment),
     #[doc = "The bytes are not a save of this engine."]
     NotASave,
@@ -88,6 +89,48 @@ pub enum LoadError {
     Decode(DecodeError),
     #[doc = "A relation row breaks a rule of the parent relation at this entity."]
     Links { entity: Entity, rule: LinkRule },
+}
+
+macro_rules! refusals {
+    ($( $name:ident ($($arg:ident : $ty:ty),*) = $code:literal : $message:literal; )*) => {
+        $(pub(crate) fn $name($($arg: $ty),*) -> crate::data::refusal::Fragment {
+            #[cfg(not(all(target_arch = "wasm32", not(debug_assertions))))]
+            { crate::data::refusal::Fragment::new(format!($message), $code, vec![$($arg.into()),*]) }
+            #[cfg(all(target_arch = "wasm32", not(debug_assertions)))]
+            { crate::data::refusal::Fragment::delivery($code, vec![$($arg.into()),*]) }
+        })*
+    };
+}
+
+#[cfg(not(all(target_arch = "wasm32", not(debug_assertions))))]
+refusals! {
+    reshaped(ty: &'static str, field: String, tag: u32, fix: &'static str) = "E0147": "`{ty}` was saved in a shape it no longer has: field `{field}` (tag {tag}) is the first the save does not fit; {fix}";
+}
+
+// A published page has no names. Leave the conversion to LoadError at the
+// caller so a page needs no extra copy of the error on each shape check.
+#[cfg(all(target_arch = "wasm32", not(debug_assertions)))]
+#[inline(always)]
+fn evolved(saved: &Shape, now: &Shape, id: u64, wire: &mut Wire) -> Result<(), DecodeError> {
+    saved.evolved(now, id, wire)
+}
+
+#[cfg(not(all(target_arch = "wasm32", not(debug_assertions))))]
+fn evolved(saved: &Shape, now: &Shape, id: u64, wire: &mut Wire) -> Result<(), LoadError> {
+    saved.evolved(now, id, wire).map_err(|error| {
+        if !matches!(error, DecodeError::Reshaped { .. }) {
+            return error.into();
+        }
+        let Some(at) = saved.reshaped(now) else {
+            return error.into();
+        };
+        let fix = if at.grew {
+            "put a new field last and mark it `#[data(default)]`; for any other change, register a migration"
+        } else {
+            "register a migration"
+        };
+        LoadError::Content(reshaped(at.ty, at.field, at.tag, fix))
+    })
 }
 
 impl From<DecodeError> for LoadError {
@@ -715,7 +758,7 @@ impl Sim {
                 .kind()
                 .shape()
                 .expect("a saved column");
-            entry.shape().evolved(&current, entry.id, &mut wire)?;
+            evolved(entry.shape(), &current, entry.id, &mut wire)?;
             let r = &mut Reader::evolving(rows, &wire);
             world.store.decode_column(&mut loaded, slot, r)?;
             r.finish()?;
@@ -741,9 +784,8 @@ impl Sim {
                 });
             }
             let mut wire = Wire::default();
-            entry
-                .shape()
-                .evolved(&(schema.resources[slot].shape)(), entry.id, &mut wire)?;
+            let current = (schema.resources[slot].shape)();
+            evolved(entry.shape(), &current, entry.id, &mut wire)?;
             let r = &mut Reader::evolving(value, &wire);
             if r.bool()? {
                 let value = (schema.resources[slot].decode)(r)?;
@@ -821,7 +863,7 @@ impl Sim {
             }
         }
         let mut wire = Wire::default();
-        p.args_shape.evolved(&(calls.args_shape)(), 0, &mut wire)?;
+        evolved(&p.args_shape, &(calls.args_shape)(), 0, &mut wire)?;
         let args = (calls.args)(p.args, &wire)?;
         let content_args = (calls.args)(p.content_args, &wire)?;
         #[cfg(debug_assertions)]

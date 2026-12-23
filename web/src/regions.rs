@@ -485,13 +485,52 @@ pub(crate) fn top(runner: &DevStyleSnapshot) -> Result<Value, String> {
     runner.route_top_value().ok_or_else(|| "region top".into())
 }
 
-pub(crate) fn fixed_entry(
-    runner: &DevStyleSnapshot,
-    opening: Option<String>,
-) -> Result<String, String> {
-    let mut entry = String::new();
-    exact_data_seam::encoding::value_json(&top(runner)?, &mut entry);
-    let entry = crate::sanitize::escape_inline_script(&entry);
+fn inline(value: &Value) -> String {
+    let mut json = String::new();
+    exact_data_seam::encoding::value_json(value, &mut json);
+    crate::sanitize::escape_inline_script(&json)
+}
+
+pub(crate) fn fixed_reads(plan: &Plan, runner: &DevStyleSnapshot) -> Result<String, String> {
+    let ops = active::reached(plan);
+    if !(ops.tab || ops.record || ops.stack || ops.depth) {
+        return if ops.top {
+            fixed_entry(runner, None)
+        } else {
+            Ok(String::new())
+        };
+    }
+    let tab = crate::routes::split::selected_tab(plan, runner).ok_or("Missing route stack")?;
+    let mut js = String::new();
+    if ops.depth {
+        js.push_str(&format!("const visitCount={};", tab.stack.len()));
+    }
+    if ops.record {
+        js.push_str(&format!("const nav={};", inline(tab.router)));
+        if ops.stack || ops.top {
+            js.push_str(&format!("nav.stack=nav[1][{}][1];", tab.index));
+        }
+    } else if ops.stack || ops.tab {
+        let mut fields = Vec::new();
+        if ops.tab {
+            fields.push(format!("0:{}", inline(tab.name)));
+        }
+        if ops.stack || ops.top {
+            fields.push(format!("stack:{}", inline(&Value::List(tab.stack.clone()))));
+        }
+        js.push_str(&format!("const nav={{{}}};", fields.join(",")));
+    } else if ops.top {
+        js.push_str(&fixed_entry(runner, None)?);
+        return Ok(js);
+    } else {
+        js.push_str("let nav;");
+    }
+    js.push_if(ops.top, "const routeTop=()=>nav.stack.at(-1);");
+    Ok(js)
+}
+
+fn fixed_entry(runner: &DevStyleSnapshot, opening: Option<String>) -> Result<String, String> {
+    let entry = inline(&top(runner)?);
     let (opening, update) = match opening {
         Some(opening) => (opening, "routeEntry[2]=coldAddress.url;"),
         None => (String::new(), ""),

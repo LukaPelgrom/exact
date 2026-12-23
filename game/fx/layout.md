@@ -1,48 +1,32 @@
-# Effects and their hostless payloads
+# How effects reach a producer
 
-`effects! { pub SPARKS = Effect::burst(24).life(36); }` declares `SPARKS: Id`
-and `EFFECTS: &[Named]`, compiled when installed at the supplied tick rate.
-Stating the game's tick-rate constant in `effects! { hz: HZ; ... }` instead
-makes `EFFECTS: &Constants<N>`: a checked table and 192-byte payload per effect,
-constructed together with private caches. Invalid constant content is a compile
-error with its remedy. The producer checks the installation rate and atlas bounds
-without linking the runtime compiler or effect packer. `Content::compile` returns
-one checked `Prepared` object. `Table::build(EFFECTS, hz, atlas_cells)` recompiles
-named content when a dynamic table is wanted. `Table::effect` and
-`Table::trail` refuse absent handles and handles of the other kind. Refusals
-carry a code, effect name, field and static remedy; they format no delivery text.
+To declare effects, or to look up a setting, a refusal or a byte offset, read the
+[game effects reference](../guide/EFFECTS.md). These are notes for people who
+change this crate.
+
+`effects! { ... }` without `hz` declares `EFFECTS: &[Named]`, compiled when
+installed at the supplied tick rate. With `hz` it is a `&Constants<N>`: a checked
+table and 192-byte payload per effect, constructed together with private caches.
+The producer checks the installation rate and atlas bounds without linking the
+runtime compiler or effect packer. `Content::compile` returns one checked
+`Prepared` object. `Table::build(EFFECTS, hz, atlas_cells)` recompiles named
+content when a dynamic table is wanted. `Table::effect` and `Table::trail` refuse
+absent handles and handles of the other kind. Refusals carry a code, effect name,
+field and static remedy; they format no delivery text.
 `Table::build_with(..., Build { restore_depth })` sets the game's restore depth
 in ticks (a `u16`); `build` uses 16. This is a table-build setting, not effect
 content. `Table::ring` and `Table::trail_points` allocate with that setting.
 
-`Emit::burst(SPARKS).at(Tick(40))` declares a burst. `Emit::stream(RAIN)` starts
-at tick zero. Its builders set `since`, exclusive `until`, `phase` (a byte),
-`seed`, `density`, `extent`, `scale`, `tint`, `layer`, `key` and `order_y`.
-`earlier` retains the argument's current generation only. `Trail::of(SWISH)`
-is a separate look. Register `exact_game_fx::list()` with the capability.
-Deadlines need the compiled table: `Generation::deadline` returns `Tick(u64::MAX)`
-for an endless stream. A producer combines both generations and its trail deadlines.
+`Emit::earlier` retains the argument's current generation only. `Trail::of(SWISH)`
+is a separate look. Deadlines need the compiled table: `Generation::deadline`
+returns `Tick(u64::MAX)` for an endless stream. A producer combines both
+generations and its trail deadlines.
 
 All payload words below are explicitly little endian. Float words are IEEE f32
 bits, colours pack red in the low byte, booleans are zero or one, signed order
 values retain their two's-complement bits. No Rust padding is transmitted.
 
-| Effect byte offset | Field |
-|---|---|
-| 0, 4, 8, 12 | q steps, m births, slots, period steps |
-| 16, 20, 24, 28 | hz, longest life rounded up, burst count (zero for stream), shape tag |
-| 32..44 | shape x, y, z extents |
-| 44, 48 | life, jitter in ticks |
-| 52, 56, 60 | low speed, high speed, spread in radians |
-| 64..76 | gravity x, y, z |
-| 76, 80, 84, 88 | drag, size from, size to, size curve |
-| 92, 96, 100 | colour from, colour to, colour curve |
-| 104, 108 | spin radians per second, stretch along velocity |
-| 112, 116 | first cell (0xffffffff means soft dot), frame count |
-| 120, 124, 128 | additive, world space, drawn births per second |
-| 132, 136 | 2D producer's atlas columns and rows; zero in the hostless payload |
-| 140 | producer-relative offset in 48-byte records to explicit frames; zero for the cell-run form |
-| 144..192 | reserved zero words |
+The [payload tables](../guide/EFFECTS.md#payload-format) list the byte offsets of an effect, a generation, and a ring or trail-point entry.
 
 `Frame` and `FramedEffect` live in `game/fx`; their file reference is the asset
 crate's `Picture`, so neither type depends on a producer. An explicit sequence
@@ -71,32 +55,12 @@ velocity stretch. It ignores drag's reduction in travel: at speed 1, drag 4,
 life 3,600 ticks and 60 Hz, with zero gravity and size, its bound is 60 for
 travel 0.25 (240 times loose). It is conservative, not a tight motion bound.
 
-| Generation byte offset | Field |
-|---|---|
-| 0, 4 | effect index, burst flag |
-| 8, 12, 16 | since tick low, high, phase byte |
-| 20, 24, 28 | until tick low, high, has-until flag |
-| 32, 36 | resolved seed, integer density 0..65536 |
-| 40, 44, 48 | extent, size scale, packed tint |
-| 52, 56, 60 | layer, key, order-by-owner-y flag |
-| 64, 68 | ring base, ring length (zero means no ring) |
-| 72..96 | reserved zero words |
-
 `Generation::payload(owner, ring)` is 96 bytes. An earlier generation has its
 own payload and ring. The caller chooses the effect's payload base from its id.
 A `Trail::payload` is one 48-byte record: effect id, layer and key at offsets
 0, 4 and 8, followed by 36 zero bytes. The producer keeps point-run metadata
 beside it. Its content is `TrailEffect`: points, life, width and colour
 keys with a curve, cell, repeat/stretch choice, spacing and blend.
-
-| Ring or trail-point byte offset | Field |
-|---|---|
-| 0, 4 | entry tick low, high |
-| 8, 12 | later sample's tick low, high (own tick for a sample) |
-| 16, 20, 24 | translation x, y, z |
-| 28, 32, 36, 40 | quaternion x, y, z, w |
-| 44, 48, 52 | scale x, y, z |
-| 56, 60 | density, flags (bit 0 sample, bit 1 broken pose, bit 2 valid) |
 
 An `Entry::payload` is a logical 64 bytes. The only transport packing concatenates
 these logical entries: three entries in four 48-byte records. An incomplete last

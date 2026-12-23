@@ -20,6 +20,7 @@ fn edit(i: usize) -> Edit {
 fn seeded_held_engine_preserves_the_tail_through_close() {
     let (mut queue, events) = Queue::channel();
     let view = Viewport {
+        dark: false,
         text_scale: 1.,
         offset: 0,
         pixels: (777, 512),
@@ -97,11 +98,17 @@ fn seeded_partial_drain_charges_only_unsent_text_and_reserves_close() {
         e.inserted.push('x');
         Event::Edit(e)
     };
+    #[cfg(feature = "field-drop")]
+    assert!(queue.accepts_drop());
     queue.post(large()).unwrap();
     queue.ready().unwrap();
+    #[cfg(feature = "field-drop")]
+    assert!(!queue.accepts_drop());
     assert!(queue.post(Event::Edit(edit(0))).is_err());
     events.try_recv().unwrap();
     queue.ready().unwrap();
+    #[cfg(feature = "field-drop")]
+    assert!(queue.accepts_drop());
     queue.post(large()).unwrap();
     queue.post(Event::Close).unwrap();
     drop(events);
@@ -119,6 +126,8 @@ fn seeded_backlog_stops_before_the_close_slot() {
     }
     assert!(queue.post(Event::Edit(edit(0))).is_err());
     queue.post(Event::Close).unwrap();
+    #[cfg(feature = "field-drop")]
+    assert!(!queue.accepts_drop());
     assert_eq!(events.try_iter().count(), EVENT_CAPACITY);
     queue.ready().unwrap();
     assert_eq!(events.try_iter().count(), TURN);

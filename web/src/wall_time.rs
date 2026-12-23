@@ -169,7 +169,7 @@ pub(crate) fn sample(plan: &Plan) -> String {
         js.push_str(&crate::texts::lookup(plan));
         "resolved??tags[0]"
     } else {
-        "''"
+        "navigator.language"
     };
     let values = fields
         .iter()

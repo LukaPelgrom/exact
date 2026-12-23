@@ -137,6 +137,9 @@ impl<const F: usize> Mutation<F> {
     // Each accepted failure gets its own action. In parallel mode only the
     // highest send number publishes its result to the shared status cells.
     fn conclude(&mut self, plan: &Plan, index: usize, seq: u64, failure: Option<Failure>) -> bool {
+        if matches!(failure, Some(Failure(Cause::Retired))) {
+            return false;
+        }
         let row = &plan.mutations[index];
         if let Some(queue) = self.completions.0.first_mut() {
             if let Some(failed) = plan.failure_action(index) {
@@ -144,7 +147,7 @@ impl<const F: usize> Mutation<F> {
                     queue.push_back(Completion {
                         seq,
                         action,
-                        error: failure.as_ref().map(|e| e.report().clone()),
+                        error: failure.as_ref().and_then(Failure::report).cloned(),
                     });
                     self.follow = true;
                 }
@@ -186,7 +189,8 @@ impl<const F: usize> Mutation<F> {
             out,
             self.failure
                 .as_ref()
-                .map(|f| f.report().to_bytes())
+                .and_then(Failure::report)
+                .map(Value::to_bytes)
                 .as_deref(),
         );
     }

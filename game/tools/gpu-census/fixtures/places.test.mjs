@@ -1,13 +1,13 @@
 // Seeds for the census's holds on its inputs.
 import { expect, test } from 'bun:test';
-import { join } from 'node:path';
-import { LINUX_ART, classify, engine, notGames, places, heldToPin } from './places.mjs';
+import { join, resolve } from 'node:path';
+import { LINUX_ART, classify, engine, notGames, places, heldToPin, unreachable } from './places.mjs';
 
 const root = '/repo';
 // The metadata the table names: each place as its package's target.
 function metadata(extra = []) {
   const packages = new Map();
-  for (const place of Object.keys(places).concat(notGames)) {
+  for (const place of Object.keys(places).concat(notGames, unreachable)) {
     const [dir, kind] = place.split(' ');
     const p = packages.get(dir) ?? { manifest_path: join(root, 'game', dir, 'Cargo.toml'), targets: [] };
     const [k, name] = kind.split(':');
@@ -28,9 +28,18 @@ function metadata(extra = []) {
 test('every place is classified and games come from the table', () => {
   const cases = classify(metadata(), root);
   expect(cases.belfry.sort()).toEqual(['belfry', 'belfry-migration', 'native-belfry']);
-  expect(cases[''].sort()).toEqual(['compare-simulation', 'forest-simulation']);
+  expect(cases[''].sort()).toEqual(['canvas2d', 'compare-simulation', 'drift-preview',
+    'forest-simulation', 'native-overlay-tracking']);
   expect(cases['look-rows-fixture'].sort()).toEqual(['look-rows', 'native-look-rows']);
   expect(cases['look-rows-literal']).toEqual(['look-literals']);
+});
+
+test('the game workspace holds the places the table names and no other', () => {
+  const repo = resolve(import.meta.dir, '../../../..');
+  const read = Bun.spawnSync(['cargo', 'metadata', '--no-deps', '--format-version', '1', '--locked',
+    '--manifest-path', 'game/Cargo.toml'], { cwd: repo, stderr: 'inherit' });
+  expect(read.exitCode).toBe(0);
+  expect(() => classify(JSON.parse(read.stdout.toString()), repo)).not.toThrow();
 });
 
 test('a new example in a game package is refused', () => {

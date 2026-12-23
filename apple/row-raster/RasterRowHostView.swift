@@ -174,67 +174,35 @@ extension RowRasterHost {
       let fresh = captureRowIfEligible(
         rowId: rowId, rowNode: rowNode, view: view, snapshot: scene, scale: scale)
     else { return true }
-    if fresh.snapshot.key == activeTiles[rowId]?.key {
-      if !fresh.pendingAssets.isEmpty && warmingAssets[rowId] == nil {
-        scheduleAssetWarm(
-          rowId: rowId, nodeGeneration: nodeGeneration, pendingAssets: fresh.pendingAssets,
-          view: view)
+    if fresh.snapshot.key != activeTiles[rowId]?.key {
+      if fresh.pendingAssets.isEmpty { warmDecodedImages.removeValue(forKey: rowId) }
+      guard let cached = shelf.cachedImage(for: fresh.snapshot.key) else {
+        // A shared in-flight key or budget refusal must stay pending so the next scroll
+        // or completion picks up the cached tile and replaces the placeholder.
+        return enqueueRaster(fresh)
       }
-      return true
+      installTile(fresh, cached, view, scene, warmAssets: false)
     }
-    if fresh.pendingAssets.isEmpty {
-      warmDecodedImages.removeValue(forKey: rowId)
-    }
-    if let cached = shelf.cachedImage(for: fresh.snapshot.key) {
-      installTile(
-        rowId: rowId, nodeGeneration: nodeGeneration, snapshotKey: fresh.snapshot.key,
-        isOpaque: fresh.snapshot.isOpaque, image: cached, scale: scale,
-        subtree: fresh.subtree, hitRects: fresh.hitRects, decodedImages: fresh.decodedImages,
-        view: view, scene: scene)
-      if !fresh.pendingAssets.isEmpty && warmingAssets[rowId] == nil {
-        scheduleAssetWarm(
-          rowId: rowId, nodeGeneration: nodeGeneration, pendingAssets: fresh.pendingAssets,
-          view: view)
-      }
-      return true
-    }
-    if enqueueRaster(rowId: rowId, nodeGeneration: nodeGeneration, captured: fresh) {
-      return true
-    }
-    // Shared-key `.alreadyInFlight` or budget refusal: stay pending so the next scroll/completion
-    // pass picks up the cached tile instead of stranding the placeholder.
-    return false
+    if warmingAssets[rowId] == nil { scheduleAssetWarm(fresh, view: view) }
+    return true
   }
 
-  func scheduleAssetWarm(
-    rowId: UInt32,
-    nodeGeneration: UInt32,
-    pendingAssets: [RowRasterPendingAsset],
-    view: SessionView
-  ) {
+  func scheduleAssetWarm(_ row: CapturedRow, view: SessionView) {
+    let pendingAssets = row.pendingAssets
     guard !pendingAssets.isEmpty else { return }
+    let rowId = row.id
+    let nodeGeneration = row.generation
     cancelWarmAssets(rowId, view: view)
-    let onScreen: Bool
-    let skipRemoteLookahead: Bool
-    let scrollVel: CGFloat
-    if let scene = view.snapshot, let rowNode = scene.node(rowId) {
-      let scrollId = scene.parent(rowId)
-      if scrollId >= 0, let scroll = view.views[UInt32(scrollId)] as? UIScrollView,
-        scroll.bounds.height > 0
-      {
-        onScreen = !isFarOffscreen(rowFrame: rowNode.frame, scroll: scroll)
-        scrollVel = currentScrollVelocity(UInt32(scrollId))
-        skipRemoteLookahead = (!onScreen && scrollVel >= 1_500) || scrollVel >= 10_000
-      } else {
-        onScreen = true
-        scrollVel = 0
-        skipRemoteLookahead = false
-      }
-    } else {
-      onScreen = true
-      scrollVel = 0
-      skipRemoteLookahead = false
+    var onScreen = true
+    var scrollVel: CGFloat = 0
+    if let scene = view.snapshot, let rowNode = scene.node(rowId),
+      let parent = UInt32(exactly: scene.parent(rowId)),
+      let scroll = view.views[parent] as? UIScrollView, scroll.bounds.height > 0
+    {
+      onScreen = !isFarOffscreen(rowFrame: rowNode.frame, scroll: scroll)
+      scrollVel = currentScrollVelocity(parent)
     }
+    let skipRemoteLookahead = (!onScreen && scrollVel >= 1_500) || scrollVel >= 10_000
     // Sort larger images (e.g. hero photos) before small thumbnails so visible hero regions
     // claim HTTP socket slots first under high-latency / choppy networks.
     let orderedAssets =
@@ -300,9 +268,7 @@ extension RowRasterHost {
     }
   }
 
-  func retryDeferredMatchingKey(
-    _ key: RowRasterKey, view: SessionView, scene: Snapshot
-  ) {
+  func retryDeferredRepaints(view: SessionView, scene: Snapshot) {
     guard !deferredAssetRepaints.isEmpty else { return }
     let scale = currentScale(view)
     var completed: [UInt32] = []

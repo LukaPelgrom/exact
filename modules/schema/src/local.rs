@@ -36,13 +36,7 @@ fn valid_scheme(scheme: &str) -> bool {
 /// A Kotlin package segment may need quoting even for a valid module slug.
 pub fn kotlin_package(slug: &str) -> String {
     let ident = slug.replace('-', "_");
-    match ident.as_str() {
-        "as" | "break" | "class" | "continue" | "do" | "else" | "false" | "for" | "fun" | "if"
-        | "in" | "interface" | "is" | "null" | "object" | "package" | "return" | "super"
-        | "this" | "throw" | "true" | "try" | "typealias" | "typeof" | "val" | "var" | "when"
-        | "while" => format!("exact.local.`{ident}`"),
-        _ => format!("exact.local.{ident}"),
-    }
+    format!("exact.local.{}", codegen::names::kotlin(&ident))
 }
 #[cfg(test)]
 mod tests;

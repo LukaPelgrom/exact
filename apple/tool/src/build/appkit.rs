@@ -16,6 +16,19 @@ func postAppText(_ session: UnsafeMutableRawPointer, _ target: ExactSceneTarget,
 }
 "#;
 
+/// A worker post returns before dispatch. Check the displayed picker without borrowing Core.
+pub fn emit_picker_check(header: &mut String, swift: &mut String, worker_picker: bool) {
+    crate::swift_sources!(header; worker_picker => [
+        "bool exact_worker_picker_accepts(uint32_t, const ExactSceneFormControl *, const uint8_t *, size_t);\n"
+    ]);
+    crate::swift_sources!(swift; worker_picker => [r#"@MainActor func macPickerAccepts(_ node: ExactSceneNode, _ snapshot: Snapshot, _ value: String) -> Bool {
+  var bounds: ExactSceneFormControl = snapshot.row(node.node, .formcontrol) ?? ExactSceneFormControl()
+  var text = value
+  return text.withUTF8 { exact_worker_picker_accepts(node.kind, &bounds, $0.baseAddress, $0.count) }
+}
+"#] else "@inline(__always) func macPickerAccepts(_ node: ExactSceneNode, _ snapshot: Snapshot, _ value: String) -> Bool { true }\n");
+}
+
 pub const PLAIN_ACK: &str = r#"func acknowledgeAppRevision(_ host: SessionView, _ session: UnsafeMutableRawPointer, _ ack: inout ExactSceneAcknowledgement) -> Bool {
   exact_session_acknowledge(session, &ack)
 }

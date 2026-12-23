@@ -54,7 +54,7 @@ fn both_lenses_draw_the_same_pixels_after_rejecting_distant_chunks() {
         if let Some(mut gpu) = device::device() {
             let pixels = device::draw(&mut gpu, &frames);
             assert_eq!(pixels.len(), 10);
-            for pair in pixels.chunks_exact(2) {
+            for pair in pixels.as_chunks::<2>().0 {
                 assert!(pair[0] == pair[1]);
             }
         }
@@ -97,7 +97,7 @@ fn arriving_models_draw_the_same_opaque_cutout_and_blended_pixels() {
     if let Some(mut gpu) = device::device() {
         let pixels = device::draw(&mut gpu, &frames);
         assert_eq!(pixels.len(), 20);
-        for pair in pixels.chunks_exact(2) {
+        for pair in pixels.as_chunks::<2>().0 {
             assert!(pair[0] == pair[1]);
         }
         assert!(pixels[0] != pixels[10]);
@@ -271,7 +271,7 @@ fn an_animated_host_and_its_socket_draw_every_part_throughout_the_tick() {
     if let Some(mut gpu) = device::device() {
         let pixels = device::draw(&mut gpu, &frames);
         assert_eq!(pixels.len(), 10);
-        for pair in pixels.chunks_exact(2) {
+        for pair in pixels.as_chunks::<2>().0 {
             assert!(pair[0] == pair[1]);
         }
     }
@@ -324,7 +324,13 @@ fn crossing(faults: &[exact_game_render_core::RenderFault]) -> Option<bool> {
         pixels[3] != pixels[19],
         "the cube must cross the visible edge"
     );
-    Some(pixels.chunks_exact(4).all(|pair| pair[1] == pair[3]))
+    Some(
+        pixels
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .all(|pair| pair[1] == pair[3]),
+    )
 }
 
 #[test]

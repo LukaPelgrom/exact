@@ -1,12 +1,12 @@
 //! What a game gives the window's host to start a world: its identity, its args,
 //! its seed and the producers that draw it.
-use crate::{held, Consumer, DirectoryStore, Reader, Seed};
+use crate::{held, Consumer, DirectoryStore, Reader, Seed, Wake, World};
 use exact_game_asset::Shelf;
 use exact_game_core::{Game, Identity};
 use exact_game_durable::Store;
 use exact_game_render_core::Renderer;
-use exact_game_session::{NativeProducers, Origin, Session};
-use std::path::PathBuf;
+use exact_game_session::{NativeProducers, Origin, Refusal, Session};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 pub(crate) const SAVE: &str = "whole-save";
@@ -28,6 +28,8 @@ pub enum Run {
 /// What adds the producers that draw pictures from a shelf.
 type Add = fn(&mut Renderer, &Shelf);
 
+type AttachConsumer = dyn Fn(&mut World, Run, Option<Wake>) -> Result<(), String> + Send + Sync;
+
 /// A world of game `G` to start: the game's identity, its args, its seed and the
 /// producers that draw it.
 pub struct Start<G: Game> {
@@ -35,12 +37,14 @@ pub struct Start<G: Game> {
     args: G::Args,
     seed: u64,
     producers: NativeProducers,
-    consumer: Option<fn(Run, Reader) -> Consumer>,
+    consumer: Option<Arc<AttachConsumer>>,
     surface: Option<fn() -> Box<dyn crate::Surface>>,
-    store: Option<PathBuf>,
+    store: Option<Box<Path>>,
     stops_on_refused_save: bool,
     pictures: Option<(PathBuf, Add)>,
     shaders: Option<std::sync::Arc<[u8]>>,
+    #[cfg(all(unix, any(test, feature = "save-on-signals")))]
+    pub(crate) watch: Option<Arc<crate::signals::Watched>>,
 }
 
 impl<G: Game> Clone for Start<G> {
@@ -50,12 +54,14 @@ impl<G: Game> Clone for Start<G> {
             args: self.args.clone(),
             seed: self.seed,
             producers: self.producers.clone(),
-            consumer: self.consumer,
+            consumer: self.consumer.clone(),
             surface: self.surface,
             store: self.store.clone(),
             stops_on_refused_save: self.stops_on_refused_save,
             pictures: self.pictures.clone(),
             shaders: self.shaders.clone(),
+            #[cfg(all(unix, any(test, feature = "save-on-signals")))]
+            watch: self.watch.clone(),
         }
     }
 }
@@ -76,6 +82,8 @@ impl<G: Game> Start<G> {
             stops_on_refused_save: false,
             pictures: None,
             shaders: None,
+            #[cfg(all(unix, any(test, feature = "save-on-signals")))]
+            watch: None,
         }
     }
 
@@ -118,12 +126,25 @@ impl<G: Game> Start<G> {
         }
     }
 
-    /// What the world's loop hands what leaves the world each turn, made on the
-    /// world's thread by `make`, with its reader. A start with none keeps no
-    /// deliveries.
-    pub fn consumer(self, make: fn(Run, Reader) -> Consumer) -> Self {
-        let consumer = Some(make);
-        Start { consumer, ..self }
+    /// Makes a consumer for the world's deliveries once per run, on the world's
+    /// thread. Clones of this start share the closure and its captures. Use a
+    /// fresh recorder for each recording. Without a consumer the world keeps
+    /// no deliveries.
+    pub fn consumer(self, make: impl Fn(Run, Reader) -> Consumer + Send + Sync + 'static) -> Self {
+        // Only games that install a consumer link its setup and session guard.
+        let attach = move |world: &mut World, run, wake: Option<Wake>| {
+            let reader = world.reader();
+            let mut consumer = world.session.read(|_| make(run, reader.clone()))?;
+            if let Some(wake) = wake {
+                consumer.wake_by(wake);
+            }
+            world.consume(reader, consumer);
+            Ok(())
+        };
+        Start {
+            consumer: Some(Arc::new(attach)),
+            ..self
+        }
     }
 
     /// Installs a surface-record producer for an overlay UI (e.g. Contract HUD).
@@ -135,7 +156,7 @@ impl<G: Game> Start<G> {
     /// Keeps a whole save and its player settings in one blob in `directory`.
     pub fn store(self, directory: impl Into<PathBuf>) -> Self {
         Start {
-            store: Some(directory.into()),
+            store: Some(directory.into().into_boxed_path()),
             ..self
         }
     }
@@ -168,14 +189,18 @@ impl<G: Game> Start<G> {
         (self.identity, self.seed, &self.producers)
     }
 
-    /// Whether the world starts from content it was supplied (its pictures'
-    /// facts), which a save it loads names by digest.
-    pub(crate) fn supplies(&self) -> bool {
-        self.pictures.is_some()
+    /// Both the store and `--save` keep a plain save. A game with pictures
+    /// needs the session's facts to resolve the digests in that save.
+    pub(crate) fn load_save(&self, session: &mut Session, save: &[u8]) -> Result<(), Refusal> {
+        if self.pictures.is_some() {
+            session.load(&session.with_content(save))
+        } else {
+            session.load(save)
+        }
     }
 
-    pub(crate) fn consumes(&self) -> Option<fn(Run, Reader) -> Consumer> {
-        self.consumer
+    pub(crate) fn consumer_setup(&self) -> Option<&AttachConsumer> {
+        self.consumer.as_deref()
     }
 
     pub(crate) fn surfaces(&self) -> Option<fn() -> Box<dyn crate::Surface>> {
@@ -229,7 +254,7 @@ impl<G: Game> Start<G> {
                 })?;
                 let mut settings = exact_game_session::PlayerSettings::decode(settings)?;
                 if !save.is_empty() {
-                    session.load(save)?;
+                    self.load_save(session, save)?;
                 }
                 // The next settings write commits the merged table.
                 let conflicts = defaults

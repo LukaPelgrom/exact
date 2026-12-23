@@ -922,3 +922,73 @@ fn safe_area_ignore_switches_edges_without_inverting_none_or_allowing_route_alig
         assert!(lower_all_with_design(&source(invalid), None).is_err());
     }
 }
+
+#[test]
+fn safe_area_padding_keeps_reservations_separate_from_owner_clearance() {
+    let lower = |attrs: &str| {
+        lower_all_with_design(
+            &format!(
+                "component App\n  view\n    main\n      column -exact-safe-area-padding={attrs}"
+            ),
+            None,
+        )
+    };
+    for valid in [
+        "0",
+        r#""20px""#,
+        r#""0 1px 2px 3.25px""#,
+        r#""auto 0""#,
+        r#""auto 1023.984375px 0 auto""#,
+    ] {
+        assert!(lower(valid).is_ok(), "{valid}");
+    }
+    for invalid in [
+        r#""-1px""#,
+        r#""10%""#,
+        r#""var(--exact-safe-area-inset-top)""#,
+        r#""1px 0 0 0 0""#,
+        r#""auto 1024px""#,
+        r#""auto 1""#,
+        r#""autopx""#,
+        r#""auto 0 auto 0 auto""#,
+        r#""20px" navigationKey="route""#,
+        r#""20px" -exact-safe-area-ignore="container""#,
+    ] {
+        assert!(lower(invalid).is_err(), "{invalid}");
+    }
+}
+
+#[test]
+fn additional_safe_area_takes_signed_literal_edges_without_mixing_padding() {
+    let lower = |attrs: &str| {
+        lower_all_with_design(
+            &format!(
+                "component App\n  view\n    main\n      column -exact-additional-safe-area={attrs}"
+            ),
+            None,
+        )
+    };
+    for valid in [
+        "0",
+        r#""0 0 -20px 0" -exact-safe-area-ignore="container bottom""#,
+        r#""-512px 511.984375px 0 -0.5px""#,
+        r#""-20px" navigationKey="route""#,
+    ] {
+        assert!(lower(valid).is_ok(), "{valid}");
+    }
+    for invalid in [
+        r#""20""#,
+        r#""auto""#,
+        r#""10%""#,
+        r#""512px""#,
+        r#""-512.02px""#,
+        r#""NaNpx""#,
+        r#""infpx""#,
+        r#""var(--exact-safe-area-inset-top)""#,
+        r#""1px 0 0 0 0""#,
+        r#""20px" -exact-safe-area-padding="2px""#,
+        r#""20px" navigationKey="route" -exact-safe-area="none""#,
+    ] {
+        assert!(lower(invalid).is_err(), "{invalid}");
+    }
+}

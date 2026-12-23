@@ -4,6 +4,34 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 pub const TARGET_SDK: u32 = 36;
+pub const NDK: &str = "27.1.12297006";
+
+fn versions(dir: PathBuf, prefix: &'static str) -> impl Iterator<Item = (Vec<u32>, PathBuf)> {
+    fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .filter_map(move |entry| {
+            let entry = entry.ok()?;
+            let version = entry
+                .file_name()
+                .to_str()?
+                .strip_prefix(prefix)?
+                .split('.')
+                .map(str::parse)
+                .collect::<Result<Vec<_>, _>>()
+                .ok()?;
+            Some((version, entry.path()))
+        })
+}
+
+/// Windows uses the pinned NDK. The hybrid shell builder selects the newest version.
+pub fn hybrid_ndk() -> Option<PathBuf> {
+    let dir = root()?.join("ndk");
+    if cfg!(windows) {
+        return Some(dir.join(NDK));
+    }
+    versions(dir, "").max().map(|(_, path)| path)
+}
 
 /// An explicit SDK location takes precedence over the platform installation directory.
 pub fn root() -> Option<PathBuf> {
@@ -47,37 +75,16 @@ pub fn resolve_platform_jar(sdk: &Path, allow_newer: bool) -> Result<PathBuf, St
     if !allow_newer {
         return Err(missing());
     }
-    let mut best: Option<(Vec<u32>, String, PathBuf)> = None;
-    if let Ok(entries) = fs::read_dir(sdk.join("platforms")) {
-        for entry in entries.flatten() {
-            let name = entry.file_name();
-            let Some(name_str) = name.to_str() else {
-                continue;
-            };
-            let Some(rest) = name_str.strip_prefix("android-") else {
-                continue;
-            };
-            let Some(mut parts) = rest
-                .split('.')
-                .map(|p| p.parse::<u32>().ok())
-                .collect::<Option<Vec<u32>>>()
-                .filter(|p| !p.is_empty() && p[0] >= TARGET_SDK)
-            else {
-                continue;
-            };
-            while parts.len() > 1 && parts.last() == Some(&0) {
-                parts.pop();
+    versions(sdk.join("platforms"), "android-")
+        .filter(|(version, _)| version[0] >= TARGET_SDK)
+        .filter_map(|(mut version, dir)| {
+            while version.last() == Some(&0) {
+                version.pop();
             }
-            let candidate = entry.path().join("android.jar");
-            let key = (parts, name_str.to_owned());
-            if candidate.is_file()
-                && best.as_ref().is_none_or(|(p, n, _)| {
-                    (key.0.as_slice(), key.1.as_str()) > (p.as_slice(), n.as_str())
-                })
-            {
-                best = Some((key.0, key.1, candidate));
-            }
-        }
-    }
-    best.map(|(_, _, path)| path).ok_or_else(missing)
+            let jar = dir.join("android.jar");
+            jar.is_file().then_some((version, jar))
+        })
+        .max()
+        .map(|(_, jar)| jar)
+        .ok_or_else(missing)
 }

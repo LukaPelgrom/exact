@@ -26,17 +26,12 @@ fn resource_field(plan: &Plan, mut code: Code) -> Option<(usize, usize)> {
 
 fn answer(plan: &Plan, code: Code, selected: &[bool]) -> Option<bool> {
     let (resource, field) = resource_field(plan, code)?;
-    if !selected[resource] {
-        return None;
-    }
+    selected[resource].then_some(())?;
     let row = &plan.resources[resource];
     let Value::Record(fields) = Value::from_bytes(plan.bytes(row.initial)).ok()? else {
         return None;
     };
-    match fields.get(field)? {
-        Value::Bool(test) => Some(*test),
-        _ => None,
-    }
+    fields.get(field)?.as_bool()
 }
 
 // This fact is constant only for a browser document. The shared snapshot
@@ -45,9 +40,7 @@ pub(crate) fn browser_branch(plan: &Plan, subject: Code) -> Option<usize> {
     branch(plan, subject).or_else(|| {
         let (resource, index) = resource_field(plan, subject)?;
         let row = &plan.resources[resource];
-        if plan.str(row.source) != exact_plan_analysis::viewport::SOURCE {
-            return None;
-        }
+        (plan.str(row.source) == exact_plan_analysis::viewport::SOURCE).then_some(())?;
         let field = plan.field(plan.type_(row.ty).fields.iter().nth(index)?);
         (plan.str(field.name) == "arrangementAvailable"
             && plan.type_(field.ty).kind == exact_plan::TypeKind::Bool)
@@ -92,13 +85,9 @@ pub(crate) fn mark(b: &mut PlanBuilder, selected: &[bool]) -> Vec<(usize, Code)>
 pub(crate) fn branch(plan: &Plan, subject: Code) -> Option<usize> {
     let mut ops = instructions(plan.code(subject)).map_while(Result::ok);
     let op = ops.next()?;
-    if op.op != Opcode::LoadDerive || !returned(ops.next(), ops.next()) {
-        return None;
-    }
+    (op.op == Opcode::LoadDerive && returned(ops.next(), ops.next())).then_some(())?;
     let derive = &plan.derives[op.args[0] as usize];
-    if !GUARDS.contains(&plan.str(derive.name)) {
-        return None;
-    }
+    GUARDS.contains(&plan.str(derive.name)).then_some(())?;
     let mut ops = instructions(plan.code(derive.body)).map_while(Result::ok);
     let op = ops.next()?;
     (op.op == Opcode::Bool && returned(ops.next(), ops.next()))

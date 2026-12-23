@@ -4,6 +4,7 @@ use std::{collections::BTreeMap, path::PathBuf};
 
 pub mod android_sdk;
 pub mod cohort;
+pub mod macho;
 pub mod release_matrix;
 pub use cohort::{
     plan_exact_update, plan_per_cohort_ota, CodemodEdit, CohortBuildPlan, CohortReceipt,
@@ -292,6 +293,14 @@ impl std::fmt::Display for Refusal {
 }
 impl std::error::Error for Refusal {}
 pub type Result<T> = std::result::Result<T, Refusal>;
+
+pub fn invalid_payload(path: &str, detail: impl std::fmt::Display, fix: &'static str) -> Refusal {
+    Refusal::with_remedy(
+        "toolchain.payload-invalid",
+        format!("{path}: {detail}"),
+        fix,
+    )
+}
 
 /// The signed directory stream pointer (LLP 1172.025.001).
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]

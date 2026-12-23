@@ -3,21 +3,23 @@
 `image "symbol:<role>"` is an icon each host draws from its set (SF Symbols on Apple,
 matching outlines elsewhere). `image "symbol:sf/<name>"` is any SF Symbol by Apple's name.
 
+**Targets** iOS, macOS
+
 ```contract
-component Toolbar
+component Toolbar:
   state starred = false
-  action star
+  action star:
     starred = !starred
-  view
-    row gap=16 padding=16 align-items="center"
-      button aria-label="Add" testId="add"
+  view:
+    row gap=16 padding=16 align-items="center":
+      button aria-label="Add" testId="add":
         image "symbol:add"
-      button press=star aria-label=(starred ? "Unstar" : "Star") testId="star"
+      button press=star aria-label=(starred ? "Unstar" : "Star") testId="star":
         image (starred ? "symbol:star-fill" : "symbol:star")
-      button aria-label="Share" testId="share"
+      button aria-label="Share" testId="share":
         image "symbol:share"
       image "symbol:sf/cloud.sun.rain" aria-label="Showers later" font="-exact-title1"
-      row gap=6 align-items="center"
+      row gap=6 align-items="center":
         image "symbol:calendar" aria-hidden=true
         text "Tomorrow"
 ```

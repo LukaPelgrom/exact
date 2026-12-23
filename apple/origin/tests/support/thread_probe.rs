@@ -1,5 +1,5 @@
 //! The simulator probe counts at the byte-store boundary, including teardown.
-use crate::{attempt::Attempt, directory::Directory, presentation::Presentation};
+use crate::{attempt::Attempt, presentation::Presentation};
 use exact_collection_door::CollectionOp;
 use exact_engine_origin::CollectionCapability;
 use exact_origin_start::{AsyncClose, Door, Writer};
@@ -479,8 +479,7 @@ unsafe extern "C" fn exact_origin_probe_store_on_edit(raw: *mut c_void, path: *c
 unsafe fn probe_main_store(probe: &Arc<Probe>, path: *const c_char) {
     let path =
         PathBuf::from(CStr::from_ptr(path).to_string_lossy().into_owned()).with_extension("probe");
-    let measured = MeasuredDirectory(NativeDirectory::new(1, Default::default()), probe.clone());
-    let directory = Directory(measured);
+    let directory = crate::directory::native(1, probe.clone());
     let (store, _) = directory
         .open_next(&path)
         .expect("open the probe partition");

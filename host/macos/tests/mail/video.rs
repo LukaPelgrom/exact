@@ -1,14 +1,14 @@
-//! Bundled video playback, controls and row retirement on AppKit.
+//! Saved and bundled video playback, controls and row retirement on AppKit.
 use super::exercise_list_fixture;
 
 #[test]
-#[ignore = "plays and retires bundled video in a worker list"]
+#[ignore = "plays and retires saved and bundled video in a worker list"]
 fn list_video_on_appkit() {
     exercise_list_video(true);
 }
 
 #[test]
-#[ignore = "plays and retires bundled video with the worker disabled"]
+#[ignore = "plays and retires saved and bundled video with the worker disabled"]
 fn list_video_on_main() {
     exercise_list_video(false);
 }

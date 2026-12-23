@@ -255,7 +255,7 @@ fn paint_node(
     if ctx.snapshot.navigation_covered(node_id) {
         return;
     }
-    let meta = ctx.companion.nodes.get(&node_id);
+    let meta = ctx.companion.node(node_id);
     if !in_modal {
         let is_dialog = meta.is_some_and(|m| m.semantic_tag.as_deref() == Some("dialog"));
         if is_dialog || skip_modals.contains(&node_id) {

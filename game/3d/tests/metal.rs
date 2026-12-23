@@ -134,9 +134,11 @@ fn pictures(faults: &[SolidsFault]) -> Vec<Vec<u8>> {
 
 /// Pixels of two pictures more than one apart in a channel.
 fn apart(a: &[u8], b: &[u8]) -> usize {
-    let far = |(a, b): (&[u8], &[u8])| a.iter().zip(b).any(|(a, b)| a.abs_diff(*b) > 1);
-    a.chunks_exact(4)
-        .zip(b.chunks_exact(4))
+    let far = |(a, b): (&[u8; 4], &[u8; 4])| a.iter().zip(b).any(|(a, b)| a.abs_diff(*b) > 1);
+    a.as_chunks::<4>()
+        .0
+        .iter()
+        .zip(b.as_chunks::<4>().0)
         .filter(|p| far(*p))
         .count()
 }
@@ -146,7 +148,9 @@ fn apart(a: &[u8], b: &[u8]) -> usize {
 fn metal(faults: &[SolidsFault]) -> Result<(), String> {
     let p = pictures(faults);
     let lit = p[0]
-        .chunks_exact(4)
+        .as_chunks::<4>()
+        .0
+        .iter()
         .filter(|c| c[..3].iter().any(|v| *v > 30));
     let lit = lit.count();
     let (overridden, base) = (apart(&p[0], &p[1]), apart(&p[0], &p[2]));

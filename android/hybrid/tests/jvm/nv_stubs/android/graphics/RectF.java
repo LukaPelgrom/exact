@@ -29,6 +29,11 @@ public class RectF {
         right = r;
         bottom = b;
     }
+    public void roundOut(Rect result) {
+        result.set((int) Math.floor(left), (int) Math.floor(top), (int) Math.ceil(right), (int) Math.ceil(bottom));
+    }
+    public float centerX() { return (left + right) / 2; }
+    public float centerY() { return (top + bottom) / 2; }
     public float width() { return right - left; }
     public float height() { return bottom - top; }
 }

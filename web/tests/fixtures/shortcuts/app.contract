@@ -13,9 +13,12 @@ component App:
     stepped = stepped + 1
   action show:
     showModal("modal")
+  action dismiss(key: string, event: KeyboardEvent):
+    if key == "ArrowRight":
+      close("modal")
   view:
     column:
-      button "Toolbar" press=edit testId="toolbar"
+      button "Toolbar" aria-keyshortcuts="Escape Shift+Escape" press=edit testId="toolbar"
       input aria-label="Filter"
       button "Transport" aria-keyshortcuts="Space" press=play
       button "Search" aria-keyshortcuts="Control+k Meta+k" press=edit
@@ -29,6 +32,12 @@ component App:
       text played.toString() testId="played"
       text edited.toString() testId="edited"
       text stepped.toString() testId="stepped"
+      button "More" popovertarget="choices"
+      column id="choices" popover="auto":
+        button "Choice" press=step
+      text "Hint" id="hint" popover="hint"
+      text "Manual" id="manual" popover="manual"
+      text "Fallback" id="fallback" popover="unknown"
       button "Dialog" press=show
-      dialog id="modal" aria-label="Editor":
+      dialog id="modal" aria-label="Editor" keydown=dismiss:
         button "Inside" press=edit

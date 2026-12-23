@@ -33,13 +33,12 @@ struct ExactSceneChrome {
   var node: UInt32
   var bar: UInt32
   var mode: UInt32
-  var large: UInt32
+  var title_mode: UInt32
   var scroll: UInt32
   var header: UInt32
   var back: UInt32
   var title_weight: UInt32 = 0
   var subtitle: UInt32 = 0
-  var title_align: UInt32 = 0
 }
 
 struct ExactSceneRemoval { let table: UInt32, key: UInt64 }
@@ -153,6 +152,9 @@ final class Snapshot {
   func role(_ id: UInt32) -> SceneRole { .button }
   func acceptsTarget(_ node: UInt32, generation: UInt32) -> Bool { true }
 }
+
+/// No keyboard opens in this harness.
+@MainActor func openKeyboardMinY(in host: UIView) -> CGFloat? { nil }
 
 @MainActor
 final class SessionView: UIView {
@@ -404,7 +406,7 @@ enum Main {
     let sheet = UIViewController()
     let bar = sheet.navigationItem
     let chrome = ExactSceneChrome(
-      node: 20, bar: 0, mode: 0, large: 0, scroll: 0, header: 21, back: 0)
+      node: 20, bar: 0, mode: 0, title_mode: 0, scroll: 0, header: 21, back: 0)
     snap.kids[21] = [22, 23]
     let text = UInt64(SceneTable.chromeitem.rawValue) << 32
     for id: UInt32 in [22, 23] {
@@ -526,9 +528,9 @@ enum Main {
     snap.nodes[41] = ExactSceneNode(node: 41, generation: 2)
     snap.nodes[42] = ExactSceneNode(node: 42, generation: 3)
     snap.chromes[10] = ExactSceneChrome(
-      node: 10, bar: 2, mode: 1, large: 0, scroll: 0, header: 0, back: 0)
+      node: 10, bar: 2, mode: 1, title_mode: 0, scroll: 0, header: 0, back: 0)
     snap.chromes[20] = ExactSceneChrome(
-      node: 20, bar: 0, mode: 0, large: 0, scroll: 0, header: 0, back: 30)
+      node: 20, bar: 0, mode: 0, title_mode: 0, scroll: 0, header: 0, back: 30)
     snap.tabBars[40] = ExactSceneTabBar(
       node: 40, outlet: 1, accessory: 0, hidden: 0, selected_index: 0, count: 2)
     snap.kids[40] = [41, 42]
@@ -910,7 +912,7 @@ enum Main {
     session.updateTestIdentifier(30)
     check(backBtn.accessibilityIdentifier == nil, "owned Back still suppresses duplicate body id")
     snap.chromes[20] = ExactSceneChrome(
-      node: 20, bar: 2, mode: 1, large: 0, scroll: 0, header: 0, back: 30)
+      node: 20, bar: 2, mode: 1, title_mode: 0, scroll: 0, header: 0, back: 30)
     session.applyNavigationChrome(changed: true, coverage: [])
     check(
       backBtn.accessibilityIdentifier == "authored-back",

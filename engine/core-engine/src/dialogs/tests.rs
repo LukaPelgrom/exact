@@ -9,6 +9,7 @@ fn window_with_role(command: &str, role: &str) -> Host {
     let plan = contract::compile(&format!(
         r#"component App:
   state changed = false
+  state target = "choices"
   action run:
     {command}
   view:
@@ -81,7 +82,7 @@ fn popover_bad_targets_refuse_the_whole_turn() {
         r#"showPopover("missing")"#,
         r#"showPopover("choices", source="missing")"#,
         r#"showPopover("choices", source="choices")"#,
-        r#"showModal("choices")"#,
+        r#"showModal(target)"#,
     ] {
         let mut host = window(&format!("changed = true\n    {command}"));
         let result = host.apply(&Op::Press("trigger"));

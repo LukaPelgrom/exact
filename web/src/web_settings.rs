@@ -82,11 +82,8 @@ pub(crate) fn runtime(
     let script = select_template(&script, "legacy", has_imports && !account);
     let script = select_template(&script, "window", windows > 0);
     let script = select_template(&script, "origin", windows < rows.len());
-    let script: String = select_template(&script, "settings", plain < rows.len())
-        .lines()
-        .map(str::trim)
-        .filter(|line| !line.starts_with("//"))
-        .collect();
+    let script = select_template(&script, "settings", plain < rows.len());
+    let script = crate::events::compact_script(&script);
     Ok(format!(
         "const {prefix}PERSIST_SLOTS=[{}];\n{script}",
         rows.join(",")

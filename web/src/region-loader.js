@@ -8,7 +8,7 @@ const regionDoor=event=>{
   if(url.origin!==location.origin||a?.matches('/*region.native*/'))return;/*external*/
   const name=regionTarget(url.pathname);if(!name)return;
   if(!regionCapture(event))return;
-  event.intercept({focusReset:'manual',async handler(){
+  event.intercept({focusReset:'manual',scroll:url.hash?undefined:'manual',async handler(){
     const depart=regionState.depart;
     depart.pending=navigation.currentEntry;
     let loaded=false;

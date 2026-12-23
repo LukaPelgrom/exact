@@ -1,0 +1,19 @@
+data reps: number[] from "./routine.json"
+
+component Workout:
+  state step = 0
+  derive title = match reps.at(step) {
+    case some(n) => `Set ${step + 1} · ${n} ${n == 1 ? "rep" : "reps"}`,
+    case none => "Complete"
+  }
+  action advance:
+    step = step + 1
+  action restart:
+    step = 0
+  view:
+    column gap=14 padding=6:
+      text title
+      button press=advance disabled=(step >= reps.length) height=44:
+        text "Done"
+      button press=restart disabled=(step == 0) height=44:
+        text "Restart"

@@ -163,7 +163,7 @@ fn leaving_a_pad_keeps_another_source_down_until_focus_is_lost() {
     };
     let leave = DeviceEvent::Pad(7, Pad::Left);
     assert_eq!(send(&[jump.clone(), walk.clone(), key]), (true, true));
-    assert_eq!(send(&[leave.clone()]), (true, false));
+    assert_eq!(send(std::slice::from_ref(&leave)), (true, false));
     assert_eq!(send(&[jump.clone(), walk.clone()]), (true, true));
     assert_eq!(send(&[DeviceEvent::Focus(false)]), (false, false));
     assert_eq!(send(&[jump.clone(), walk, leave.clone()]), (false, false));

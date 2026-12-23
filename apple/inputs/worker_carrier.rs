@@ -5,9 +5,7 @@ type Request = Work<WorkerCapability>;
 pub(super) type FixturesRx = Arc<(AtomicBool, Mutex<Option<Vec<u8>>>)>;
 
 pub(super) fn take_faults(rx: &FixturesRx) -> Option<Faults> {
-    if !rx.0.load(Ordering::Acquire) {
-        return None;
-    }
+    return_if!(!rx.0.load(Ordering::Acquire) => None);
     let bytes = {
         let mut g = rx.1.lock().unwrap();
         rx.0.store(false, Ordering::Release);
@@ -19,9 +17,7 @@ pub(super) fn take_faults(rx: &FixturesRx) -> Option<Faults> {
 
 worker_ffi! {
     unsafe fn exact_worker_fixtures(&mut s, bytes: *const u8, len: usize) -> bool {
-        if bytes.is_null() || len == 0 {
-            return false;
-        }
+        return_if!(bytes.is_null() || len == 0 => false);
         let data = slice::from_raw_parts(bytes, len).to_vec();
         *s.fixtures_rx.1.lock().unwrap() = Some(data);
         s.fixtures_rx.0.store(true, Ordering::Release);
@@ -52,9 +48,7 @@ impl WorkerSession {
                 if let Some(set) = &mut large {
                     return set.remove(&ticket);
                 }
-                let Some(i) = cancelled.iter().position(|&t| t == ticket) else {
-                    return false;
-                };
+                let_or_return!(Some(i) = cancelled.iter().position(|&t| t == ticket) => false);
                 let bit = 1 << i;
                 let first = taken & bit == 0;
                 taken |= bit;
@@ -64,13 +58,9 @@ impl WorkerSession {
                 .retain(|request| !take(request.capability.ticket));
             self.pending_replies.retain(|(capability, _)| {
                 #[cfg(exact_mac_modules)]
-                if capability.module.is_some() {
-                    return true;
-                }
+                return_if!(capability.module.is_some() => true);
                 #[cfg(exact_mac_calls)]
-                if capability.app_call.is_some() {
-                    return true;
-                }
+                return_if!(capability.app_call.is_some() => true);
                 !take(capability.ticket)
             });
             self.cancelled_queue
@@ -236,9 +226,7 @@ pub unsafe extern "C" fn exact_worker_live_clock(
     raw: *mut c_void,
     now: unsafe extern "C" fn() -> f64,
 ) -> bool {
-    if raw.is_null() {
-        return false;
-    }
+    return_if!(raw.is_null() => false);
     let s = &mut *raw.cast::<WorkerSession>();
     let result = s.clock.lock().unwrap().set_host(now);
     match result {
@@ -272,9 +260,7 @@ worker_ffi! {
         out_arm: *mut *mut ArmedDeadline,
     ) -> bool {
         let m = s.meta.0.lock().unwrap();
-        let Some(arm) = m.armed_deadline else {
-            return false;
-        };
+        let_or_return!(Some(arm) = m.armed_deadline => false);
         let (host_at, tol) = s.clock.lock().unwrap().project_deadline(arm.time, now);
         if !when.is_null() {
             *when = host_at;
@@ -297,9 +283,7 @@ worker_ffi! {
         if !ran.is_null() {
             *ran = false;
         }
-        if arm.is_null() {
-            return true;
-        }
+        return_if!(arm.is_null() => true);
         let engine_now = s.clock.lock().unwrap().to_engine_ms(now);
         let mut m = s.meta.0.lock().unwrap();
         let queued = s
@@ -340,12 +324,8 @@ pub unsafe extern "C" fn exact_worker_image_sizes_try(
     arena: *const u8,
     len: usize,
 ) -> i32 {
-    if n == 0 {
-        return 1;
-    }
-    if raw.is_null() {
-        return 0;
-    }
+    return_if!(n == 0 => 1);
+    return_if!(raw.is_null() => 0);
     let s = &mut *raw.cast::<WorkerSession>();
     let decoded = match exact_apple_session::decode_image_sizes(records, n, arena, len) {
         Ok(d) => d,

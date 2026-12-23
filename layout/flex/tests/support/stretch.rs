@@ -1,6 +1,91 @@
 use super::*;
 
 #[test]
+fn a_content_basis_uses_the_item_content_even_with_a_preferred_size() {
+    use LengthValue::{Auto, Keyword, Px};
+    for (direction, main) in [(FlexDirection::Row, 0), (FlexDirection::Column, 1)] {
+        let parent = BoxStyle {
+            size: [Px(120.); 2],
+            flex_direction: direction,
+            ..container()
+        };
+        for (basis, expected) in [(Auto, 19.), (Keyword(SizeKeyword::Content), 37.)] {
+            let child = BoxStyle {
+                size: [Px(19.); 2],
+                flex_shrink: 0.,
+                flex_basis: basis,
+                ..item(0.)
+            };
+            for budget in [1, u32::MAX] {
+                let (mut tree, root) = flat(parent.clone(), &[]);
+                let node = tree.insert(Some(root), child.clone());
+                tree.insert(
+                    Some(node),
+                    BoxStyle {
+                        size: [Px(37.); 2],
+                        flex_shrink: 0.,
+                        ..item(37.)
+                    },
+                );
+                let (laid, _) = run(tree, root, ConstraintSpace::default(), flex_factory, budget);
+                let size = children(&laid)[0].1;
+                assert_eq!(
+                    [size.width, size.height][main],
+                    px(expected),
+                    "{direction:?} {basis:?} {budget}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn a_column_ratio_transfers_the_fitted_width_before_distribution() {
+    use LengthValue::{Auto, Keyword, Px};
+    let parent = BoxStyle {
+        size: [Px(164.), Px(120.)],
+        flex_direction: FlexDirection::Column,
+        align_items: AlignItems::Start,
+        ..container()
+    };
+    for (basis, height, width) in [
+        (Keyword(SizeKeyword::Content), Px(19.), 43.),
+        (Keyword(SizeKeyword::Content), Px(123.), 43.),
+        (Auto, Auto, 43.),
+        (Auto, Px(19.), 38.),
+    ] {
+        for budget in [1, u32::MAX] {
+            let (mut tree, root) = flat(parent.clone(), &[]);
+            let ratio = tree.insert(
+                Some(root),
+                BoxStyle {
+                    size: [Auto, height],
+                    flex_basis: basis,
+                    flex_shrink: 0.,
+                    aspect_ratio: Some(AspectRatio::new(2., 1.)),
+                    ..item(0.)
+                },
+            );
+            tree.insert(
+                Some(ratio),
+                BoxStyle {
+                    size: [Px(43.), Px(31.)],
+                    flex_shrink: 0.,
+                    ..item(43.)
+                },
+            );
+            let (laid, _) = run(tree, root, ConstraintSpace::default(), flex_factory, budget);
+            let size = children(&laid)[0].1;
+            assert_eq!(
+                [size.width, size.height],
+                [px(width), px(width / 2.)],
+                "{basis:?} {height:?} {budget}"
+            );
+        }
+    }
+}
+
+#[test]
 fn stretch_limits_follow_the_flex_line_but_percentages_keep_their_basis() {
     use LengthValue::{Auto, Keyword, Percent, Px};
     let stretch = Keyword(SizeKeyword::Stretch);

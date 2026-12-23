@@ -83,6 +83,15 @@ impl Armed {
         self.left != Some(0)
     }
 
+    fn reply(&self, name: &str) -> Reply {
+        self.reply.clone().unwrap_or_else(|kind| kind.reply(name))
+    }
+
+    fn accept(&mut self) {
+        self.left = self.left.map(|n| n - 1);
+        self.unmet_line = None;
+    }
+
     fn unmet(&self) -> Option<String> {
         let line = self.unmet_line?;
         Some(format!("line {line}: `{}` matched no release", self.word))
@@ -171,10 +180,16 @@ pub fn offline_account(plan: &exact_plan::Plan) -> Result<HashMap<String, Reply>
     Ok(replies)
 }
 
-pub(super) fn module_calls(plan: &exact_plan::Plan) -> impl Iterator<Item = String> + '_ {
+pub(super) fn local_modules(
+    plan: &exact_plan::Plan,
+) -> impl Iterator<Item = &exact_plan::ModulesRow> {
     plan.modules
         .iter()
         .filter(|m| !m.live && plan.str(m.package).starts_with("local/"))
+}
+
+pub(super) fn module_calls(plan: &exact_plan::Plan) -> impl Iterator<Item = String> + '_ {
+    local_modules(plan)
         .map(|m| plan.str(plan.source(m.source).name).to_owned())
         .chain(plan.sources.iter().filter_map(move |row| {
             let name = plan.str(row.name);
@@ -197,8 +212,11 @@ pub(crate) struct Table {
     modules: Vec<String>,
     calls: HashMap<String, Armed>,
     pub hits: Vec<Hit>,
+    pub active_step: Option<contract_syntax::Span>,
+    pub unpresented_command: Option<String>,
     pub watch_failures: bool,
     pub before_data: bool,
+    pub hold_browser: bool,
     pub carrier_asks: usize,
     pub errors: Vec<String>,
     #[cfg(test)]
@@ -209,6 +227,7 @@ impl Faults {
     pub fn watching(steps: &[Step]) -> Self {
         let mut table = Table::default();
         for step in steps {
+            table.hold_browser |= matches!(step, Step::DismissBrowser { .. });
             if let Step::AnswerCall { source, .. } = step {
                 table.call_shapes.insert(source.clone(), None);
             }
@@ -233,6 +252,25 @@ impl Faults {
 }
 
 impl Table {
+    fn missing_module(&mut self, source: &str) -> String {
+        let why = format!("No double for {source:?}. Add an answer call or fail call step.");
+        self.errors.push(why.clone());
+        why
+    }
+
+    /// Only the enclosing TypeScript call has an engine ticket to record in `hits`.
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    pub(super) fn local_reply(&mut self, source: &str) -> Result<Vec<u8>, String> {
+        let Some((armed, name)) = self.lookup(Release::Call(source)) else {
+            return Err(self.missing_module(source));
+        };
+        let Reply::Called(result) = armed.reply(name) else {
+            unreachable!("a call fixture always returns a call reply")
+        };
+        armed.accept();
+        result.map_err(|failure| failure.message)
+    }
+
     pub fn check_fetch(&mut self, assertion: &FetchAssertion) -> Option<String> {
         let prefix = &assertion.prefix;
         let filter = &self.fetch.filters(prefix)[&assertion.method];
@@ -254,6 +292,20 @@ impl Table {
     }
 
     pub fn prepare_calls(&mut self, plan: &exact_plan::Plan) -> Result<(), String> {
+        use exact_js_value::Shape;
+        self.hold_browser = self.hold_browser
+            && plan.sources.iter().any(|s| {
+                let result = plan.type_(s.ty);
+                plan.str(s.name) == "openBrowser"
+                    && plan.str(result.name) == "BrowserResult"
+                    && s.params.len == 1
+                    && plan
+                        .type_(plan.source_params[s.params.start as usize].ty)
+                        .kind
+                        == exact_plan::TypeKind::String
+                    && Shape::from_plan(plan, s.ty)
+                        == Ok(Shape::record(vec![("action".into(), Shape::String)]))
+            });
         self.permission = contract::test_permission::permission(plan);
         self.modules = module_calls(plan).collect();
         self.accounts = offline_account(plan)?;
@@ -419,9 +471,7 @@ impl Table {
                     return true;
                 }
                 if self.modules.iter().any(|n| n == source) {
-                    let why =
-                        format!("No double for {source:?}. Add an answer call or fail call step.");
-                    self.errors.push(why.clone());
+                    let why = self.missing_module(source);
                     let _ = door(Reply::Called(Err(CallFailure::new(
                         CallFailureKind::Unavailable,
                         why,
@@ -437,12 +487,11 @@ impl Table {
             }
             return false;
         };
-        let reply = armed.reply.clone().unwrap_or_else(|kind| kind.reply(name));
+        let reply = armed.reply(name);
         match door(reply.clone()) {
             Ok(None) => {}
             Ok(Some(work)) => {
-                armed.left = armed.left.map(|n| n - 1);
-                armed.unmet_line = None;
+                armed.accept();
                 self.hits.push(Hit { work, reply });
             }
             Err(why) => {

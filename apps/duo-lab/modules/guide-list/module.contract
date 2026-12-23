@@ -1,0 +1,5 @@
+module:
+  view guide-list:
+    prop reference: string
+    event picked(value: string)
+    prop page: string

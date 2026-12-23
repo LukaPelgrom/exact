@@ -9,8 +9,8 @@ use std::collections::HashMap;
 
 use exact_plan::{ArmsId, BindingKind, NodesId, NodesRow, Opcode, Plan, RegionKind, RegionsRow};
 use exact_svg_parse::{
-    self as svg, parse_color_value, NodeType, ParsedColor, PropId, Seg as KSeg, StyleId, SvgPaint as KPaint,
-    TransformList,
+    self as svg, parse_color_value, transform::parse_length, NodeType, ParsedColor, PropId, Seg as KSeg, StyleId,
+    SvgPaint as KPaint, TransformList,
 };
 
 use crate::{record::*, Catalogue};
@@ -1070,7 +1070,7 @@ fn length(v: Value) -> Option<f32> {
 }
 
 /// A dash list repeated to an even count (SVG 2 §13.5.4); `none` or all
-/// zeros is solid.
+/// zeros is solid. A length may carry one `px`, in any case, as the check reads it.
 fn dashes(s: &str) -> Option<Vec<f32>> {
     if s.trim() == "none" {
         return Some(vec![]);
@@ -1078,7 +1078,7 @@ fn dashes(s: &str) -> Option<Vec<f32>> {
     let mut d: Vec<f32> = s
         .split(|c: char| c == ',' || c.is_ascii_whitespace())
         .filter(|p| !p.is_empty())
-        .map(|p| length(Value::Str(p)).filter(|v| *v >= 0.0))
+        .map(|p| parse_length(p).filter(|v| *v >= 0.0))
         .collect::<Option<_>>()?;
     if d.iter().all(|v| *v == 0.0) {
         return Some(Vec::new());

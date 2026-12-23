@@ -96,7 +96,6 @@ const FNS: rows::Fns = rows::Fns {
         }
         None => (rows::FNS.reads_any)(kept, changed),
     },
-    reads_index: rows::FNS.reads_index,
     #[cfg(test)]
     rendered: |patch| match patch.downcast_ref::<TabPatch>() {
         Some(t) => (rows::FNS.rendered)(t.rows.as_ref()),
@@ -304,7 +303,7 @@ impl<'a> Blocks<'a> {
 fn lower<const ROWS: u32, const WINDOWS: bool>(
     p: &Plan,
     body: crate::BodyLink,
-    styles: Option<&'static crate::StyleUnit>,
+    styles: Option<crate::regions::RegionStyles<'static>>,
     columns: Option<&'static crate::ColumnLink>,
     template: Option<crate::regions::RegionTemplate>,
 ) -> Result<Box<dyn Any>, String> {

@@ -70,11 +70,17 @@ pub(super) struct TypographicLeaf {
 }
 
 impl MeasureLeaf for TypographicLeaf {
+    fn text_can_overflow(&self) -> bool {
+        self.base.text_can_overflow()
+    }
     fn first_line(&self) -> i32 {
         self.base.first_line()
     }
     fn natural_block_is_final(&self) -> bool {
         self.base.natural_block_is_final()
+    }
+    fn baseline_stays_in_box(&self) -> bool {
+        self.base.baseline_stays_in_box()
     }
     fn width_invariant_from(&self) -> Option<LayoutUnit> {
         self.runs

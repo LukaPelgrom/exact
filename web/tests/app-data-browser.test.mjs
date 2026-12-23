@@ -925,6 +925,72 @@ test('a hidden file picker sends typed metadata and saves via its app host', asy
   }
 }, 30000);
 
+test('a web module can show a MediaSource and picked files through object URLs', async () => {
+  const app = mkdtempSync(join(tmpdir(), 'exact-preview-'));
+  let browser;
+  try {
+    mkdirSync(join(app, 'modules/web'), { recursive: true });
+    writeFileSync(join(app, 'modules/web/index.mjs'), `export const implementation = () => ({
+      stream() {
+        const source = new MediaSource();
+        source.addEventListener('sourceopen', () => window.streamOpened = true);
+        return URL.createObjectURL(source);
+      },
+      pickFiles: files => Array.from(files, f => ({ path: URL.createObjectURL(f), name: f.name, type: f.type, size: f.size })),
+    });`);
+    writeFileSync(join(app, 'app.json'), JSON.stringify({ app: { id: 'dev.example.preview', name: 'Preview' }, modules: ['app-sources'] }));
+    writeFileSync(join(app, 'app.contract'), `component App:
+  resource clip = stream() as shape string
+  state photo = ""
+  state sound = ""
+  action receive(files: Picked[]):
+    match first(files)
+      case some(file)
+        if file.type == "image/svg+xml":
+          photo = file.path
+        else:
+          sound = file.path
+      case none
+  view:
+    column:
+      input aria-label="Files" type="file" change=receive
+      if photo != "":
+        image photo alt="Photo"
+      if sound != "":
+        video src=sound
+        audio src=sound controls=true
+      elif current(clip):
+        video src=clip
+`);
+    browser = await suiteBrowser();
+    const page = await publishedPage(app, join(app, 'site'), browser);
+    await page.waitForFunction(() => window.streamOpened);
+    const pick = (name, mimeType, buffer) => page.getByLabel('Files').setInputFiles({ name, mimeType, buffer });
+    await pick('photo.svg', 'image/svg+xml', Buffer.from('<svg xmlns="http://www.w3.org/2000/svg" width="20" height="10"/>'));
+    await page.waitForFunction(() => document.images[0]?.naturalWidth === 20);
+    // One second of mono silence at 8,000 unsigned bytes per second.
+    const wave = Buffer.alloc(8044, 128);
+    wave.write('RIFF', 0);
+    wave.writeUInt32LE(8036, 4);
+    wave.write('WAVEfmt ', 8);
+    wave.writeUInt32LE(16, 16);
+    wave.writeUInt16LE(1, 20);
+    wave.writeUInt16LE(1, 22);
+    wave.writeUInt32LE(8000, 24);
+    wave.writeUInt32LE(8000, 28);
+    wave.writeUInt16LE(1, 32);
+    wave.writeUInt16LE(8, 34);
+    wave.write('data', 36);
+    wave.writeUInt32LE(8000, 40);
+    await pick('sound.wav', 'audio/wav', wave);
+    await page.waitForFunction(() => document.querySelector('video')?.duration === 1 && document.querySelector('audio')?.duration === 1);
+    expect(await page.locator('img,video,audio').evaluateAll(nodes => nodes.map(node => new URL(node.src).protocol))).toEqual(['blob:', 'blob:', 'blob:']);
+  } finally {
+    await browser?.close();
+    rmSync(app, { recursive: true, force: true });
+  }
+}, 30000);
+
 test('a file drop reaches only the nearest mounted receiver when the picker loads', async () => {
   const app = mkdtempSync(join(tmpdir(), 'exact-drop-'));
   const site = join(app, 'site');

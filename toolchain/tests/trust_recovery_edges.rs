@@ -1,3 +1,5 @@
+#![cfg(unix)]
+
 //! Multi-interruption rotation, stale pre-cleanup timestamp snapshot,
 //! partial cleanup, and fresh v1 rename-failure recovery tests (LLP 1193 S2).
 use exact_toolchain::local::directory;

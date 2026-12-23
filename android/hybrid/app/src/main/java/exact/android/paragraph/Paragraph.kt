@@ -8,6 +8,7 @@ import android.text.TextPaint
 import android.text.style.MetricAffectingSpan
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import java.util.TreeMap
 import kotlin.math.ceil
 
 internal const val INLINE_PARAGRAPHS = true
@@ -56,7 +57,7 @@ internal class PlanTextMeasurer(density: Float, fonts: ExactFontRegistry?, shape
     }
 }
 
-internal class InlineStyle(private val style: TextPaint, private val decoration: Int = 0) : MetricAffectingSpan() {
+internal class InlineStyle(private val style: TextPaint, private val background: Int = 0) : MetricAffectingSpan() {
     override fun updateMeasureState(paint: TextPaint) {
         paint.textSize = style.textSize
         paint.letterSpacing = style.letterSpacing
@@ -67,35 +68,69 @@ internal class InlineStyle(private val style: TextPaint, private val decoration:
     override fun updateDrawState(paint: TextPaint) {
         updateMeasureState(paint)
         paint.color = style.color
-        paint.isUnderlineText = (decoration and 1) != 0
-        paint.isStrikeThruText = (decoration and 2) != 0
+        paint.bgColor = background
+        if (TEXT_DECORATION) {
+            paint.isUnderlineText = style.isUnderlineText
+            paint.isStrikeThruText = style.isStrikeThruText
+        }
     }
 }
 
-/** Inline leaves have no layout boxes. The paragraph owns both their paint and their spoken text. */
-internal fun SceneState.textRuns(node: SceneNode, accessible: Boolean, visit: (SceneNode) -> Unit) {
-    if (node.kind != KIND_TEXT || node.isCovered || (accessible && (node.isAxHidden || node.inert))) return
+/**
+ * Inline leaves have no layout boxes. The paragraph owns both their paint and their spoken text.
+ * Each leaf comes with the nearest background inside the paragraph, whose own box paints the rest.
+ */
+internal fun SceneState.textRuns(
+    node: SceneNode, accessible: Boolean, covered: Boolean = false, background: Int = 0, visit: (SceneNode, Int) -> Unit,
+) {
+    if (node.kind != KIND_TEXT || (node.isCovered && !covered) || (accessible && (node.isAxHidden || node.inert))) return
     if (node.children.isEmpty()) {
-        if (node.text.isNotEmpty()) visit(node)
+        if (node.text.isNotEmpty()) visit(node, background)
         return
     }
-    for (id in node.children) nodes[id]?.let { textRuns(it, accessible, visit) }
+    for (id in if (PAINT_ORDER) node.readingChildren else node.children) {
+        val run = nodes[id] ?: continue
+        textRuns(run, accessible, covered, if (run.bgColor ushr 24 != 0) run.bgColor else background, visit)
+    }
 }
 
 internal fun SceneState.paragraphText(node: SceneNode): String =
     if (node.children.isEmpty()) node.text
-    else buildString { textRuns(node, accessible = true) { append(it.text) } }
+    else buildString { textRuns(node, accessible = true) { run, _ -> append(run.text) } }
 
 internal fun SceneNode.paragraphInk(inherited: Int): Int = if (hasTextColor) textColor else inherited
 
-internal fun CanvasPrimitives.drawParagraph(canvas: Canvas, scene: SceneState, node: SceneNode, width: Float, ink: Int) {
+private fun SceneState.paintsRuns(node: SceneNode): Boolean {
+    for (id in node.children) {
+        val run = nodes[id] ?: continue
+        if (run.bgColor ushr 24 != 0 || paintsRuns(run)) return true
+    }
+    return false
+}
+
+/**
+ * Each run's background under the UTF-8 offset where the run ends in the glyphs' source, or null
+ * when none is painted. That source also holds the covered runs.
+ */
+internal fun SceneState.runBackgrounds(paragraph: SceneNode): TreeMap<Int, Int>? {
+    if (!paintsRuns(paragraph)) return null
+    val ends = TreeMap<Int, Int>()
+    var end = 0
+    textRuns(paragraph, accessible = false, covered = true) { run, background ->
+        end += run.text.encodeToByteArray().size
+        ends[end] = background
+    }
+    return ends
+}
+
+internal fun CanvasPrimitives.drawParagraph(canvas: Canvas?, scene: SceneState, node: SceneNode, width: Float, ink: Int) {
     val color = node.paragraphInk(ink)
     obtainLayout(node, width, color) {
         val text = SpannableStringBuilder()
-        scene.textRuns(node, accessible = false) { run ->
+        scene.textRuns(node, accessible = false) { run, background ->
             val paint = measurer.drawPaintFor(run, run.paragraphInk(color))
-            text.append(node.layoutText(run.text), InlineStyle(paint, (run.textFlags shr 2) and 3), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+            text.append(node.layoutText(run.text), InlineStyle(paint, background), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
         }
         text
-    }.draw(canvas)
+    }.draw(canvas ?: return)
 }

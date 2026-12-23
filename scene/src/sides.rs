@@ -554,6 +554,16 @@ fn refusal(table: Table, key: u64, removal: bool) -> String {
     }
 }
 
+/// Moving views replace these tables on every frame. The others omit the whole-block paths,
+/// which would add code to every app.
+const fn every_frame<R: Side>() -> bool {
+    #[cfg(exact_native)]
+    if matches!(R::TABLE, Table::Transform) {
+        return true;
+    }
+    matches!(R::TABLE, Table::Paint)
+}
+
 impl Sides {
     /// A node removal retires all its side rows. A side removal touches just its table.
     pub fn remove(&mut self, removal: Removal) {
@@ -570,7 +580,8 @@ impl Sides {
         each_side(&mut Remove(self, removal));
     }
 
-    /// Install staged rows, taking over buffers for previously empty tables.
+    /// Take over staged storage that fills an empty table or replaces every key of one that
+    /// changes on every frame.
     pub fn merge(&mut self, src: Sides) {
         struct Merge<'a>(&'a mut Sides, Sides);
         impl Visit for Merge<'_> {
@@ -580,7 +591,11 @@ impl Sides {
                     return;
                 }
                 let held = R::of_mut(self.0);
-                if held.is_empty() {
+                if held.is_empty()
+                    || (every_frame::<R>()
+                        && held.len() == rows.len()
+                        && held.keys().eq(rows.keys()))
+                {
                     *held = core::mem::take(rows);
                 } else {
                     held.extend(core::mem::take(rows));
@@ -602,8 +617,21 @@ impl Sides {
         rows: &mut Sides,
         removals: &mut Vec<Removal>,
     ) -> u64 {
+        self.diff_nodes(&[key], keep_order, now, drain, rows, removals)
+    }
+
+    /// Visit the side tables once for a group of distinct rebuilt nodes.
+    pub fn diff_nodes(
+        &self,
+        keys: &[u64],
+        keep_order: bool,
+        now: &mut Sides,
+        drain: bool,
+        rows: &mut Sides,
+        removals: &mut Vec<Removal>,
+    ) -> u64 {
         struct Changed<'a> {
-            key: u64,
+            keys: &'a [u64],
             keep_order: bool,
             held: &'a Sides,
             now: &'a mut Sides,
@@ -623,28 +651,43 @@ impl Sides {
                 }
                 if self.keep_order && R::TABLE == Table::PaintOrder {
                     if self.drain {
-                        now_map.remove(&self.key);
+                        for key in self.keys {
+                            now_map.remove(key);
+                        }
                     }
                     return;
                 }
-                self.compared += 1;
-                let held = held_map.get(&self.key);
-                let now = if self.drain {
-                    now_map.remove(&self.key).map(alloc::borrow::Cow::Owned)
-                } else {
-                    now_map.get(&self.key).map(alloc::borrow::Cow::Borrowed)
-                };
-                match (held, now) {
-                    (_, Some(row)) if held != Some(row.as_ref()) => {
-                        R::of_mut(self.rows).insert(self.key, row.into_owned());
+                self.compared += self.keys.len() as u64;
+                #[cfg(any(test, exact_chunked_rows))]
+                if every_frame::<R>() && self.drain && self.keys.len() > 1 {
+                    if let Some(block) = now_map.take_block(self.keys) {
+                        for (key, row) in block {
+                            if held_map.get(&key) != Some(&row) {
+                                R::of_mut(self.rows).insert(key, row);
+                            }
+                        }
+                        return;
                     }
-                    (Some(_), None) => self.removals.push(Removal::new(self.key, R::TABLE as u32)),
-                    _ => {}
+                }
+                for &key in self.keys {
+                    let held = held_map.get(&key);
+                    let now = if self.drain {
+                        now_map.remove(&key).map(alloc::borrow::Cow::Owned)
+                    } else {
+                        now_map.get(&key).map(alloc::borrow::Cow::Borrowed)
+                    };
+                    match (held, now) {
+                        (_, Some(row)) if held != Some(row.as_ref()) => {
+                            R::of_mut(self.rows).insert(key, row.into_owned());
+                        }
+                        (Some(_), None) => self.removals.push(Removal::new(key, R::TABLE as u32)),
+                        _ => {}
+                    }
                 }
             }
         }
         let mut diff =
-            Changed { key, keep_order, held: self, now, drain, rows, removals, compared: 0 };
+            Changed { keys, keep_order, held: self, now, drain, rows, removals, compared: 0 };
         each_side(&mut diff);
         diff.compared
     }

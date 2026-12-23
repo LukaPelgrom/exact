@@ -202,9 +202,9 @@ export function registerWindowEdits(options) {
           expect(settled).toEqual(['1', '1']);
         }
       });
-      test(`${mode} reordered surviving rows settle in order, with focus awaited`, async () => {
+      test(`${mode} reordered surviving rows settle in order and keep focus`, async () => {
         expect(await observeEdit(options, 'focus', mode, edits.focus(true)))
-          .toEqual({ order:['B', 'A'], focus:null });
+          .toEqual({ order:['B', 'A'], focus:'button-B' });
       });
     }
     test(`${mode} window keeps a draft when its bound value stays equal`, async () => {

@@ -1,7 +1,8 @@
 //! Ordinary app calls are owned by one per-session worker (LLP 1252).
-use crate::links::bindings;
+use crate::links::{bindings, hooks};
+use crate::select::SelectedPlan;
 use crate::MacosAppConfig;
-use exact_apple_tool::swift_sources;
+use exact_apple_tool::{build::mac_store::Package, reject_if, swift_sources};
 use exact_js_ts_build::calls;
 pub use exact_js_ts_build::calls::watch_inputs;
 use exact_plan::Plan;
@@ -11,16 +12,13 @@ pub(super) fn store_package(
     dir: &Path,
     config: &MacosAppConfig,
     use_pack: bool,
-) -> Result<Option<exact_apple_tool::build::mac_store::Package>, String> {
+) -> Result<Option<Package>, String> {
     let Some(package) = &config.rust_package else {
         return Ok(None);
     };
-    if use_pack {
-        return Err("Build this app locally without a host pack. The pack does not track the store's Cargo dependencies.".into());
-    }
-    Ok(Some(exact_apple_tool::build::mac_store::Package::resolve(
-        dir, package,
-    )?))
+    reject_if!(use_pack =>
+        "Build this app locally without a host pack. The pack does not track the store's Cargo dependencies.");
+    Ok(Some(Package::resolve(dir, package)?))
 }
 
 /// Resolve the providers for this plan and compile any TypeScript provider to Ibex bytecode.
@@ -44,23 +42,18 @@ pub(crate) fn compile_mapped(
     release: bool,
 ) -> Result<Option<Vec<u8>>, String> {
     let has_ts = dir.join("app.ts").is_file();
-    if origin && exact_apple_tool::build::native_views::local::has_calls(plan) {
-        return Err("macOS Origin collections cannot run app-owned Swift calls yet".into());
-    }
-    if origin && (has_ts || config.store) {
-        return Err("macOS Origin collections cannot run an app.ts or store.rs worker. Use an ordinary plan for app calls.".into());
-    }
+    reject_if!(origin && exact_apple_tool::build::native_views::local::has_calls(plan) =>
+        "macOS Origin collections cannot run app-owned Swift calls yet");
+    reject_if!(origin && (has_ts || config.store) =>
+        "macOS Origin collections cannot run an app.ts or store.rs worker. Use an ordinary plan for app calls.");
     let mut sources = exact_core_plan::app_sources(plan);
     if config.store {
-        if sources.is_empty() || !dir.join("store.rs").is_file() {
-            return Err("host.macos.store requires store.rs and a declared app source.".into());
-        }
+        reject_if!(sources.is_empty() || !dir.join("store.rs").is_file() =>
+            "host.macos.store requires store.rs and a declared app source.");
         if config.store_sources.is_empty() {
-            return if has_ts {
-                Err("List the calls handled by store.rs in host.macos.storeSources when app.ts is present.".into())
-            } else {
-                Ok(None)
-            };
+            reject_if!(has_ts =>
+                "List the calls handled by store.rs in host.macos.storeSources when app.ts is present.");
+            return Ok(None);
         }
         sources = calls::partition(sources, &config.store_sources)
             .map_err(|e| format!("host.macos.storeSources {e}"))?;
@@ -77,7 +70,7 @@ pub(crate) fn compile_mapped(
             sources.join(", ")
         ));
     }
-    let declarations = contract::typescript_exporting(plan, None, &config.store_sources)?;
+    let types = contract::typescript_exporting(plan, None, &config.store_sources)?;
     let env = match map {
         Some(map) => exact_js_ts_build::PublicEnv::for_app(
             map.app_settings()?,
@@ -86,47 +79,39 @@ pub(crate) fn compile_mapped(
         None => Default::default(),
     };
     let manifest = contract::Manifest::read(dir)?;
-    let bytes = calls::compile_app(
-        dir,
-        &declarations,
-        &sources,
-        release,
-        &env,
-        manifest.data_actor(),
-    )?;
+    let bytes = calls::compile_app(dir, &types, &sources, release, &env, manifest.data_actor())?;
     Ok((!sources.is_empty()).then_some(bytes))
 }
 
-pub(crate) fn emit(
-    selected: &crate::select::SelectedPlan,
-    header: &mut String,
-    swift: &mut String,
-) {
-    let discard = selected
-        .archive_plan
-        .mac_store_sources
-        .iter()
-        .any(|name| name == "discardDraft");
-    if selected.worker_engine {
-        header.push_str("bool exact_worker_settled(void *, bool);\n");
-    }
-    swift_sources!(swift; selected.worker_engine => [r#"@MainActor func macEditsSettled(_ host: SessionView, includingModules: Bool = true) -> Bool {
-  guard let session = host.session else { return false }
-  return exact_worker_settled(session, includingModules)
-}
-"#] else "@inline(__always) func macEditsSettled(_ host: SessionView, includingModules: Bool = true) -> Bool { true }\n");
-    let store = selected.archive_plan.mac_store.is_some();
+pub(crate) fn emit(selected: &SelectedPlan, header: &mut String, swift: &mut String) {
+    let archive = &selected.archive_plan;
+    let store = archive.mac_store.is_some();
+    let calls = archive.ibex_carrier || store;
+    let presses = selected.worker_engine && selected.test_identifiers;
     writeln!(swift, "let macOpensStore = {store}").unwrap();
-    let calls = selected.archive_plan.ibex_carrier || store;
-    if calls {
-        header.push_str("bool exact_mac_calls_idle(void *);\n");
+    swift_sources! { header;
+        selected.worker_engine => ["bool exact_worker_settled(void *, bool);\n"];
+        presses => ["uint32_t exact_worker_take_dropped_presses(void *, bool);\n"];
+        calls => [r#"bool exact_mac_calls_idle(void *);
+void *exact_mac_calls_start(const uint8_t *, size_t, const uint8_t *, size_t, const char *, void *, void (*)(void *, bool), void (*)(void *));
+void exact_mac_calls_close(void *);
+"#];
+    }
+    hooks! { swift, selected.worker_engine;
+        @MainActor "macEditsSettled(_ host: SessionView, includingModules: Bool = true) -> Bool" =>
+            "host.session.map { session in exact_worker_settled(session, includingModules) } ?? false", "true";
+    }
+    hooks! { swift, presses;
+        @MainActor "takeDroppedMacPresses(_ host: SessionView, posting: Bool) -> Int" =>
+            "Int(host.session.map { exact_worker_take_dropped_presses($0, posting) } ?? 0)", "0";
     }
     swift_sources!(swift; calls => [r#"@MainActor func macLocalTurnsSettled(_ host: SessionView) -> Bool {
   guard let worker = host.callsStorage as? MacCalls else { return false }
   return macEditsSettled(host) && exact_mac_calls_idle(worker.raw)
 }
 "#] else "@MainActor @inline(__always) func macLocalTurnsSettled(_ host: SessionView) -> Bool { macEditsSettled(host) }\n");
-    if discard {
+    let sources = &archive.mac_store_sources;
+    if sources.iter().any(|s| s == "discardDraft") {
         header.push_str("void exact_mac_calls_discard(void *, void *, void (*)(void *, bool), void (*)(void *));\n");
         swift.push_str(r#"private final class MacDiscardReply: @unchecked Sendable {
   let completion: @MainActor (Bool) -> Void
@@ -165,43 +150,42 @@ pub(crate) fn emit(
     }
     if !calls {
         swift.push_str("@inline(__always) func startMacCalls(_ host: SessionView, _ plan: Data) -> Bool { true }\n");
-        swift_sources!(swift; selected.archive_plan.app_modules => ["@MainActor func pumpMacCalls(_ host: SessionView) { host.pumpAppModules() }\n"]
+        swift_sources!(swift; archive.app_modules => ["@MainActor func pumpMacCalls(_ host: SessionView) { host.pumpAppModules() }\n"]
             else "@inline(__always) func pumpMacCalls(_ host: SessionView) {}\n");
         return;
     }
-    header.push_str(
-        "void *exact_mac_calls_start(const uint8_t *, size_t, const uint8_t *, size_t, const char *, void *, void (*)(void *, bool), void (*)(void *));\n\
-         void exact_mac_calls_close(void *);\n",
-    );
+    if archive.app_http {
+        header.push_str(exact_apple_tool::build::APP_HTTP_HEADER);
+    } else {
+        swift.push_str(exact_apple_tool::build::APP_HTTP_STUB);
+    }
     let worker = crate::links::optional(selected.worker_engine, "worker_");
     bindings! { header, swift, "exact_";
         true, "bool", format_args!("{worker}mac_calls_pump"), "void *, void *" => "let pumpMacSessionCalls";
     }
-    swift.push_str(
-        r#"func startMacCalls(_ host: SessionView, _ plan: Data) -> Bool {
+    swift_sources! { swift;
+        true => [r#"func startMacCalls(_ host: SessionView, _ plan: Data) -> Bool {
   if host.callsStorage is MacCalls { return true }
-"#,
-    );
-    swift_sources!(swift; selected.archive_plan.ibex_carrier => [r#"  guard let bytes = (NSApp.delegate as? ExactMacAppDelegate)?.macDeliveryIbc else {
+"#];
+        archive.ibex_carrier => [r#"  guard let bytes = (NSApp.delegate as? ExactMacAppDelegate)?.macDeliveryIbc else {
     host.presentRefusal("Missing app.ibc. Rebuild the app with app.ts.")
     return false
   }
-"#] else "  let bytes = Data()\n");
-    swift_sources!(swift; store => [r#"  guard let id = Bundle.main.bundleIdentifier,
+"#] else "  let bytes = Data()\n";
+        store => [r#"  guard let id = Bundle.main.bundleIdentifier,
     let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
   else { host.presentRefusal("Cannot locate the app's Application Support folder."); return false }
   let library = base.appendingPathComponent(id).appendingPathComponent("library").path
-"#] else "  let library: String? = nil\n");
-    swift.push_str(
-        r#"  return MacCalls.start(host, plan: plan, bytes: bytes, library: library)
+"#] else "  let library: String? = nil\n";
+        true => [r#"  return MacCalls.start(host, plan: plan, bytes: bytes, library: library)
 }
-"#,
-    );
-    swift_sources!(swift; selected.archive_plan.app_modules => [r#"@MainActor func pumpMacCalls(_ host: SessionView) {
+"#];
+        archive.app_modules => [r#"@MainActor func pumpMacCalls(_ host: SessionView) {
   for _ in 0..<2 {
     host.pumpAppModules()
     (host.callsStorage as? MacCalls)?.pump(host)
   }
 }
-"#] else "func pumpMacCalls(_ host: SessionView) { (host.callsStorage as? MacCalls)?.pump(host) }\n");
+"#] else "func pumpMacCalls(_ host: SessionView) { (host.callsStorage as? MacCalls)?.pump(host) }\n";
+    }
 }

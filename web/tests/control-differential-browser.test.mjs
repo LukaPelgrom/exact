@@ -104,14 +104,14 @@ const editorSchedules = [
   {id:'editor-unread', name:'an unread draft survives the activation frame',
     steps:['letter','activate','bump'],
     expected:() => [{value:'Begta'}, {value:'Begta', caret:[3,3]}, {value:'Begta', accepted:'Beta', count:'1'}]},
-  {id:'editor-unread', name:'an accepted turn repairs an activated unread text edit',
+  {id:'editor-unread', name:'an accepted turn that owes no write keeps an unread text edit',
     steps:['letter','refuse','bump'],
     expected:() => [{value:'Begta', accepted:'Beta', count:'0'}, {value:'Begta', accepted:'Beta', count:'0'},
-      {value:'Beta', accepted:'Beta', count:'1'}]},
-  {id:'editor-unread', name:'cancelled composition releases a repair deferred by an accepted turn',
+      {value:'Begta', accepted:'Beta', count:'1'}]},
+  {id:'editor-unread', name:'cancelled composition after an accepted turn restores the unread draft',
     steps:['letter','compose','bump','cancel composition'],
     expected:frames => [{value:'Begta'}, {value:'Beg候ta', composingInput:true},
-      {value:'Beg候ta', count:'1', caret:frames[1].caret}, {value:'Beta', compositionEnded:true}]},
+      {value:'Beg候ta', count:'1', caret:frames[1].caret}, {value:'Begta', compositionEnded:true}]},
 ];
 
 function editorDifferences(scenario, mode, frames) {
@@ -132,7 +132,7 @@ test('native editor findings at activation, delivery and publication', async () 
     host = site(root);
     const original = await Bun.file(new URL('../../apps/web-fixture/app.contract', import.meta.url)).text();
     const coldSource = once(original, '          h1 "Room for a small idea"', match =>
-      '          input value=email aria-label="Draft" testId="target"\n' + match);
+      '          input value=email readonly=false aria-label="Draft" testId="target"\n' + match);
     const generated = editorCases(host.answer, coldSource);
     await Bun.write(resolve(root,'fixtures.json'), JSON.stringify(generated.map(f => ({...f, source:f.source ?? contract(f)}))));
     const refusals = await publish(root);
@@ -160,7 +160,7 @@ test('native editor findings at activation, delivery and publication', async () 
         if (process.env.EXACT_EDITOR_TRACE) console.info(name, mode, JSON.stringify(frames));
         differences.push(...editorDifferences(scenario, mode, frames));
         const seed = {
-          'editor-change-rewrite': ['skip change write', 'Tab', 'value', 'Beta', 'Begta'],
+          'editor-change-rewrite': ['skip change and blur', 'Tab', 'value', 'Beta', 'Begta'],
           'editor-checkbox': ['extra checked write', 'bump', 'sets', 2, 3],
         }[id];
         if (seed) {

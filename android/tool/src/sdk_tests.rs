@@ -192,6 +192,12 @@ fn android_fingerprint_tracks_the_remapping_wrapper() {
             .to_owned()
     };
     let changed = flags(&command());
+    assert!(changed
+        .to_str()
+        .unwrap()
+        .split('\x1f')
+        .filter_map(|arg| arg.strip_prefix("-Clink-arg=-Wl,"))
+        .any(|opts| opts.split(',').any(|opt| opt == "--icf=all")));
     fs::write(&wrapper, first).unwrap();
     assert_ne!(flags(&command()), changed);
     assert_eq!(

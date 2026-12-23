@@ -1,0 +1,6 @@
+Product	Rate	Order	Qty	Price	Total
+Card	4	Poster	3	=XLOOKUP(C2,$A$2:$A$5,$B$2:$B$5)	=D2*E2
+Poster	12	Sticker	10	=XLOOKUP(C3,$A$2:$A$5,$B$2:$B$5)	=D3*E3
+Booklet	8	Poster	2	=XLOOKUP(C4,$A$2:$A$5,$B$2:$B$5)	=D4*E4
+Sticker	2	Card	6	=XLOOKUP(C5,$A$2:$A$5,$B$2:$B$5)	=D5*E5
+Quote					=SUM(F2:F5)

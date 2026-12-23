@@ -33,7 +33,7 @@ beforeAll(async()=>{
   html=inlineDevelopment(resolve(temp,'dev'),readFileSync(resolve(temp,'dev/index.html'),'utf8'));releaseHTML=readFileSync(resolve(temp,'release/index.html'),'utf8');
   html=once(html,'function kept(id,key,inputs,compute,site){','function kept(id,key,inputs,compute,site){$work.cacheReads++;');
   html=once(html,'const cacheEqual=(a,b)=>Object.is(a,b)||','const cacheEqual=(a,b)=>(($work.compares++),Object.is(a,b))||');
-  html=once(html,'let cursor=parent.firstElementChild;for(const row of rows){','let cursor=parent.firstElementChild;for(const row of rows){$work.patchRows++;');
+  html=once(html,'let cursor=parent.firstElementChild,focus;for(const row of rows){','let cursor=parent.firstElementChild,focus;for(const row of rows){$work.patchRows++;');
   server=Bun.serve({hostname:'127.0.0.1',port:0,fetch:()=>new Response(html,{headers:{'content-type':'text/html'}})});
   browser=await cdpBrowser();
 },120000);

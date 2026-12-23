@@ -5,6 +5,7 @@ use std::collections::HashSet;
 use std::io::Write;
 use std::process::Stdio;
 
+#[derive(Default)]
 pub struct SymbolIndex<'a> {
     c_symbols: HashSet<&'a str>,
     objc_classes: HashSet<&'a str>,
@@ -14,12 +15,7 @@ pub struct SymbolIndex<'a> {
 
 impl<'a> SymbolIndex<'a> {
     pub fn parse(symbols: &'a str) -> crate::Result<Self> {
-        let mut index = Self {
-            c_symbols: HashSet::new(),
-            objc_classes: HashSet::new(),
-            objc_selectors: HashSet::new(),
-            swift_decls: HashSet::new(),
-        };
+        let mut index = Self::default();
         let mut swift_syms = Vec::new();
         for sym in symbols.lines().filter_map(nm_symbol) {
             if let Some(cls) = sym
@@ -101,9 +97,8 @@ impl<'a> SymbolIndex<'a> {
 fn nm_symbol(line: &str) -> Option<&str> {
     let (first, rest) = line.trim_start().split_once(char::is_whitespace)?;
     let rest = rest.trim_start();
-    if first.len() == 1 && first.bytes().all(|b| b.is_ascii_alphabetic()) {
-        return (!rest.is_empty()).then_some(rest);
-    }
+    return_if!(first.len() == 1 && first.bytes().all(|b| b.is_ascii_alphabetic()) =>
+        (!rest.is_empty()).then_some(rest));
     let sym = rest.split_once(char::is_whitespace)?.1.trim_start();
     (!sym.is_empty()).then_some(sym)
 }

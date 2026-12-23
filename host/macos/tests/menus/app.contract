@@ -59,6 +59,9 @@ component Commands:
       row height=28:
         button "Send now" -exact-menu="help" aria-keyshortcuts="Meta+Shift+Z" disabled=muted press=record("S")
         button "Retry" -exact-menu="edit" aria-keyshortcuts="Meta+Shift+Z" press=record("R")
+        button "Hold" -exact-menu="view" aria-keyshortcuts="Meta+H" disabled=muted press=record("H")
+        button "Leave" -exact-menu="edit" aria-keyshortcuts="Meta+Q" disabled=muted pointer-events=(flag ? "none" : "auto") press=record("L")
+        button "Solo" -exact-menu="file" aria-keyshortcuts="Meta+Alt+H" disabled=muted press=record("S")
         text(called, testId="called")
       row height=28 width=(expanded ? 380 : 350) testId="actions":
         button "Expand" testId="expand" aria-keyshortcuts="Meta+B" press=expand

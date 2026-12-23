@@ -1,11 +1,13 @@
 //! Offline deterministic audio mix facts for agent verification (LLP 1183.015 A3).
 //!
-//! Reads pre-clamp per-bus [`Level`] statistics, [`Span`] onset timing, DC offset,
-//! and loop-seam deltas directly from [`Rendered`], catching mix overloads that
-//! `Mixer::sum` clamps into `[-1, 1]`.
+//! [`AudioFacts`] reads pre-clamp master levels and onset times from [`Rendered`].
+//! DC offset, loop seams and [`Rendered::band`] use the samples as rendered.
 
 use crate::{BusId, Rendered};
 use exact_game_core::math::ln;
+
+mod band;
+pub use band::BandLevel;
 
 /// Summary of what a deterministic [`Rendered`] audio window actually produced.
 #[derive(Clone, Debug, PartialEq)]
@@ -47,11 +49,11 @@ fn linear_to_dbfs(amplitude: f32) -> f32 {
 impl AudioFacts {
     /// Extracts deterministic mix health metrics from a [`Rendered`] buffer.
     pub fn from_rendered(rendered: &Rendered) -> Self {
-        let frame_count = rendered.samples.len() / 2;
-        let duration_seconds = if rendered.rate > 0 {
-            frame_count as f32 / rendered.rate as f32
-        } else {
-            0.0
+        let samples = &rendered.samples;
+        let (frames, _) = samples.as_chunks::<2>();
+        let duration_seconds = match rendered.rate {
+            0 => 0.0,
+            rate => frames.len() as f32 / rate as f32,
         };
 
         let master_levels = rendered
@@ -59,7 +61,7 @@ impl AudioFacts {
             .iter()
             .find(|(id, _)| *id == BusId::MASTER)
             .map(|(_, levels)| levels.as_slice())
-            .unwrap_or(&[]);
+            .unwrap_or_default();
 
         let mut peak_linear = 0.0_f32;
         let mut rms_linear = 0.0_f32;
@@ -67,48 +69,31 @@ impl AudioFacts {
         let mut silent = true;
 
         for level in master_levels {
-            if level.peak > peak_linear {
-                peak_linear = level.peak;
-            }
-            if level.rms > rms_linear {
-                rms_linear = level.rms;
-            }
+            peak_linear = peak_linear.max(level.peak);
+            rms_linear = rms_linear.max(level.rms);
             clipped_samples = clipped_samples.saturating_add(u64::from(level.clipped));
-            if !level.silent {
-                silent = false;
-            }
+            silent &= level.silent;
         }
-        if master_levels.is_empty() && !rendered.samples.is_empty() {
-            for &s in &rendered.samples {
-                let a = s.abs();
-                if a > peak_linear {
-                    peak_linear = a;
-                }
-            }
+        if master_levels.is_empty() {
+            peak_linear = samples.iter().fold(0.0_f32, |peak, s| peak.max(s.abs()));
             silent = peak_linear <= 1.0 / 1_048_576.0;
         }
 
-        let dc_offset = if rendered.samples.is_empty() {
+        let dc_offset = if samples.is_empty() {
             0.0
         } else {
-            let sum: f64 = rendered.samples.iter().map(|&s| f64::from(s)).sum();
-            (sum / rendered.samples.len() as f64) as f32
+            let sum: f64 = samples.iter().map(|&s| f64::from(s)).sum();
+            (sum / samples.len() as f64) as f32
         };
 
-        let loop_seam_delta = if frame_count >= 2 {
-            let last = (frame_count - 1) * 2;
-            let dl = (rendered.samples[last] - rendered.samples[0]).abs();
-            let dr = (rendered.samples[last + 1] - rendered.samples[1]).abs();
-            dl.max(dr)
-        } else {
-            0.0
+        let loop_seam_delta = match frames {
+            [[l0, r0], .., [l1, r1]] => (l1 - l0).abs().max((r1 - r0).abs()),
+            _ => 0.0,
         };
-
-        let first_onset_sample = rendered.sounds.iter().map(|s| s.onset).min();
 
         Self {
             rate: rendered.rate,
-            frame_count,
+            frame_count: frames.len(),
             duration_seconds,
             peak_linear,
             peak_dbfs: linear_to_dbfs(peak_linear),
@@ -118,7 +103,7 @@ impl AudioFacts {
             silent,
             dc_offset,
             loop_seam_delta,
-            first_onset_sample,
+            first_onset_sample: rendered.sounds.iter().map(|s| s.onset).min(),
             dropped_voices: rendered.dropped.len(),
             late_commands: rendered.late.len(),
         }
@@ -140,50 +125,33 @@ impl AudioFacts {
                 self.peak_linear, self.peak_dbfs
             ));
         }
-        if let Some(max_seam) = expect.max_loop_seam {
-            if self.loop_seam_delta > max_seam {
-                errors.push(format!(
-                    "loop seam discontinuity {:.4} exceeds max {:.4}",
-                    self.loop_seam_delta, max_seam
-                ));
-            }
+        let seam = self.loop_seam_delta;
+        if let Some(max) = expect.max_loop_seam.filter(|&max| seam > max) {
+            errors.push(format!(
+                "loop seam discontinuity {seam:.4} exceeds max {max:.4}"
+            ));
         }
-        if let Some(max_dc) = expect.max_dc_offset {
-            if self.dc_offset.abs() > max_dc {
-                errors.push(format!(
-                    "dc offset {:.4} exceeds max {:.4}",
-                    self.dc_offset, max_dc
-                ));
-            }
+        let dc = self.dc_offset;
+        if let Some(max) = expect.max_dc_offset.filter(|&max| dc.abs() > max) {
+            errors.push(format!("dc offset {dc:.4} exceeds max {max:.4}"));
         }
-        if let Some(max_dropped) = expect.max_dropped_voices {
-            if self.dropped_voices > max_dropped {
-                errors.push(format!(
-                    "dropped {} voices (max {})",
-                    self.dropped_voices, max_dropped
-                ));
-            }
+        let dropped = self.dropped_voices;
+        if let Some(max) = expect.max_dropped_voices.filter(|&max| dropped > max) {
+            errors.push(format!("dropped {dropped} voices (max {max})"));
         }
-        if let Some(max_late) = expect.max_late_commands {
-            if self.late_commands > max_late {
-                errors.push(format!(
-                    "{} late audio commands (max {})",
-                    self.late_commands, max_late
-                ));
-            }
+        let late = self.late_commands;
+        if let Some(max) = expect.max_late_commands.filter(|&max| late > max) {
+            errors.push(format!("{late} late audio commands (max {max})"));
         }
-        if let Some((trigger_sample, max_latency)) = expect.max_onset_latency {
-            match self.first_onset_sample {
-                None => errors.push("expected an audible onset span, found none".into()),
-                Some(onset) => {
-                    let latency = onset.saturating_sub(trigger_sample);
-                    if latency > max_latency {
-                        errors.push(format!(
-                            "onset latency {latency} samples exceeds max {max_latency}"
-                        ));
-                    }
+        match (expect.max_onset_latency, self.first_onset_sample) {
+            (Some(_), None) => errors.push("expected an audible onset span, found none".into()),
+            (Some((trigger, max)), Some(onset)) => {
+                let latency = onset.saturating_sub(trigger);
+                if latency > max {
+                    errors.push(format!("onset latency {latency} samples exceeds max {max}"));
                 }
             }
+            (None, _) => {}
         }
         if errors.is_empty() {
             Ok(())
@@ -212,11 +180,10 @@ impl AudioExpect {
         Self {
             no_clipping: true,
             require_audible: true,
-            max_loop_seam: None,
             max_dc_offset: Some(0.05),
             max_dropped_voices: Some(0),
             max_late_commands: Some(0),
-            max_onset_latency: None,
+            ..Self::default()
         }
     }
 }

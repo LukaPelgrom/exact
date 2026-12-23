@@ -49,19 +49,9 @@ struct Feed {
     editor: Option<Entry>,
 }
 
-fn assistant_region() -> RemoteRegion {
-    let manifest = assistant::manifest();
-    RemoteRegion::new(
-        SubArenaId(1),
-        manifest.envelope_digest(),
-        manifest.components.into_iter().map(|c| c.name),
-        manifest.server_actions,
-    )
-}
-
 impl Feed {
     fn open() -> Box<dyn Pane> {
-        let screen = assistant_region();
+        let screen = remote_region(assistant::manifest());
         let view = Region::new();
         Box::new(Self {
             host: WidgetHost::new(1),
@@ -155,20 +145,30 @@ fn redraw(loan: &WidgetRegion, view: &Region) -> Result<(), String> {
     view.update(&loan.projected, chart)
 }
 
+pub(super) fn open_widget(
+    dir: &std::path::Path,
+    ledger: &str,
+    arena: u32,
+    bytes: &[u8],
+) -> Option<(WidgetHost, WidgetRegion)> {
+    let mut host = WidgetHost::with_quarantine_path(arena.into(), dir.join(ledger));
+    let widget = mounted(&mut host, arena, bytes).ok()?;
+    matches!(
+        widget.state,
+        exact_sdui_host::WidgetRenderState::Mounted { .. }
+    )
+    .then_some((host, widget))
+}
+
 impl Pane for Loan {
     fn widget(&self) -> Widget {
         self.root.clone()
     }
 
     fn present(&mut self, _revision: u64, data: &[u8]) -> bool {
-        let path = self.dir.join("widget-ledger");
-        let mut host = WidgetHost::with_quarantine_path(2, path);
-        let Ok(loan) = mounted(&mut host, 2, data) else {
+        let Some((host, loan)) = open_widget(&self.dir, "widget-ledger", 2, data) else {
             return false;
         };
-        if !matches!(loan.state, WidgetRenderState::Mounted { .. }) {
-            return false;
-        }
         let weak = Rc::downgrade(&self.view);
         let state = Rc::new(RefCell::new((host, loan)));
         let model = state.clone();
@@ -198,7 +198,7 @@ impl Pane for Loan {
 #[test]
 fn seeded_assistant_refuses_another_registry_and_a_partial_refresh() {
     let mut host = WidgetHost::new(1);
-    let mut feed = assistant_region();
+    let mut feed = remote_region(assistant::manifest());
     let initial = assistant::stream("Recent", 1);
     host.feed_screen(&mut feed, 1, &initial).unwrap();
     host.acknowledge_committed_revision().unwrap();

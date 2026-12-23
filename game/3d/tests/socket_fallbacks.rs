@@ -99,7 +99,9 @@ fn setup(
 }
 fn coloured(image: &[u8]) -> Vec<[f32; 2]> {
     image
-        .chunks_exact(4)
+        .as_chunks::<4>()
+        .0
+        .iter()
         .enumerate()
         .filter(|(_, p)| p[0] > 40 && u16::from(p[0]) > u16::from(p[1]) * 2 + 10)
         .map(|(i, _)| [(i % 96) as f32 + 0.5, (i / 96) as f32 + 0.5])

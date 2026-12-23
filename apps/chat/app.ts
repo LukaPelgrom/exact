@@ -1,4 +1,4 @@
-type Message = { number: number, author: string, body: string, preview: string, images: string[] }
+type Message = { number: number, author: string, body: string, bytes: number, preview: string, images: string[] }
 type History = { messages: Message[], error: string }
 
 function invalid(error: string): History {
@@ -17,6 +17,7 @@ export function history(input: string): History {
   }
   if (data.messages.length > 4096) return invalid("Open up to 4,096 messages at a time.")
   const messages: Message[] = []
+  const utf8 = new TextEncoder()
   for (let i = 0; i < data.messages.length; i++) {
     const item = data.messages[i]
     const number = i + 1
@@ -40,7 +41,8 @@ export function history(input: string): History {
       return invalid(`Message ${number} must fit in 16,384 UTF-16 units and contain no null characters.`)
     }
     const preview = body.replace(/\s+/g, " ").trim().slice(0, 96).replace(/[\uD800-\uDBFF]$/, "")
-    messages.push({ number, author, body, preview, images })
+    const bytes = /[^\x00-\x7f]/.test(body) ? utf8.encode(body).length : body.length
+    messages.push({ number, author, body, bytes, preview, images })
   }
   return { messages, error: "" }
 }

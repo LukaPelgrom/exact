@@ -3,8 +3,8 @@ import { decodePng } from '../../../tools/browser/png.mjs';
 import { fixtureReady } from '../support/browser.mjs';
 import { coveringDescendantEdgeFixtures, coveringDescendantEdgeTests } from './covering-descendants-edge.mjs';
 
-export function countMagentaPixels(pngBase64) {
-  const { data } = decodePng(Buffer.from(pngBase64, 'base64'));
+export function countMagentaPixels(png) {
+  const { data } = decodePng(typeof png === 'string' ? Buffer.from(png, 'base64') : png);
   let hits = 0;
   for (let o = 0; o < data.length; o += 4) {
     if (data[o] > 200 && data[o + 3] > 220 && data[o] - data[o + 1] > 40 && data[o + 2] - data[o + 1] > 15) hits++;

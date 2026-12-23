@@ -48,6 +48,20 @@ enum Conformance {
     } catch let refusal as WatchRefusal {
       precondition(refusal.description.contains("unstyled"))
     }
-    print("watch counter passed")
+    let workout = WatchDriver(
+      plan: URL(fileURLWithPath: CommandLine.arguments[3]), measure: measure)
+    let first = try await workout.send(.size(size))!
+    precondition(first.items.map(\.title) == ["Set 1 · 8 reps", "Done", "Restart"])
+    precondition(first.items[1].enabled && !first.items[2].enabled)
+    _ = try await workout.send(.shown(first.ack))
+    let second = try await workout.send(.press(first.items[1].target!))!
+    precondition(second.items[0].title == "Set 2 · 12 reps")
+    _ = try await workout.send(.shown(second.ack))
+    let complete = try await workout.send(.press(second.items[1].target!))!
+    precondition(complete.items[0].title == "Complete" && !complete.items[1].enabled)
+    _ = try await workout.send(.shown(complete.ack))
+    let restarted = try await workout.send(.press(complete.items[2].target!))!
+    precondition(restarted.items[0].title == first.items[0].title)
+    print("watch counter, style refusal and offline workout passed")
   }
 }

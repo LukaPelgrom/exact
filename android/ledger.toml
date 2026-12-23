@@ -5,13 +5,13 @@
 # The scene catalogue export adds 80 library bytes and uses 80 fewer alignment bytes.
 
 [hello.measured]
-apk = 1458522
-library = 1436784
+apk = 1208666
+library = 1186400
 dex = 892
 resources = 1231
-plan = 442
+plan = 257
 signature = 4096
-zip_overhead = 15077
+zip_overhead = 15790
 
 [hello.ceiling]
 apk = 1462272

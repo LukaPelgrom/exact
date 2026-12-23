@@ -51,6 +51,7 @@ mod match_arms;
 mod media;
 mod mutations;
 pub mod native_view;
+mod optional_chain;
 mod owned;
 mod pages;
 pub use pages::page_status;
@@ -59,6 +60,7 @@ mod persist;
 /// Router declaration checking and compile-time path expansion (LLP 1038 D2/D3).
 pub mod placeholder;
 mod posts;
+mod prop_defaults;
 mod properties;
 pub mod records;
 mod refinements;
@@ -68,6 +70,7 @@ mod shadows;
 mod sink;
 pub(crate) use sink::{err, err_dependent, err_for_type, Sink};
 pub use sink::{TypeError, MAX_REFUSALS};
+mod slots;
 mod static_data;
 mod surface_arguments;
 use surface_arguments::SurfaceArguments;
@@ -202,6 +205,8 @@ pub struct Shapes {
     /// Validated build-time `data` bindings: name → (resolved type, canonical `Value::to_bytes()`) (`LLP 1234`).
     /// Stored as `Arc<[u8]>` so `Shapes` / `Checked` remain `Send + Sync` across thread boundaries.
     pub static_data: BTreeMap<String, (Ty, Arc<[u8]>)>,
+    /// Calls in prop defaults keep their file scope wherever expansion copies them.
+    default_calls: std::collections::BTreeSet<Span>,
     /// Which attribute names set style rows (lowering's table): their
     /// branches may mix a number and a string, one CSS value space.
     pub style_attr: Option<fn(&str) -> bool>,
@@ -230,6 +235,8 @@ pub struct Shapes {
     pub(crate) lengths: Arc<std::sync::Mutex<lists::LengthReads>>,
     /// Nominal shape resolved for each `base with { ... }` span (`records::RecordUpdateShapes`).
     pub(crate) record_updates: Arc<std::sync::Mutex<records::RecordUpdateShapes>>,
+    /// Which `?.` reads an option (`optional_chain::OptionalReads`).
+    pub(crate) optional_reads: Arc<std::sync::Mutex<optional_chain::OptionalReads>>,
     /// Set while the expanded root is checked: a comparison a substituted
     /// child body makes is flagged here, and judged as written
     /// (`enums::check_authored_root`).
@@ -723,11 +730,7 @@ fn infer_unbounded(e: &Expr, scope: &Scope, shapes: &Shapes) -> Result<Ty, TypeE
                 Ty::List(Box::new(item))
             }
         }
-        Expr::Some(inner, _) => {
-            let t = infer(inner, scope, shapes)?;
-            held::value(&t, inner, "`some(…)`")?;
-            Ty::Option(Box::new(t))
-        }
+        Expr::Some(inner, _) => optional_chain::some(inner, scope, shapes)?,
         Expr::NamedArg(_, _, span) => {
             return err(
                 "type-named-argument",
@@ -759,7 +762,7 @@ fn infer_unbounded(e: &Expr, scope: &Scope, shapes: &Shapes) -> Result<Ty, TypeE
             }
             Some((_, t)) => t.clone(),
             None => {
-                if let Some((ty, _)) = shapes.static_data.get(name) {
+                if let Some((ty, _)) = shapes.data(name) {
                     return Ok(ty.clone());
                 }
                 if let Some(collections) = &shapes.collections {
@@ -804,6 +807,9 @@ fn infer_unbounded(e: &Expr, scope: &Scope, shapes: &Shapes) -> Result<Ty, TypeE
                 );
             }
             let t = infer(obj, scope, shapes)?;
+            if obj.in_optional_chain() {
+                return optional_chain::field(&t, field, *span, shapes);
+            }
             match &t {
                 Ty::Record(shape) => match shapes.field(shape, field) {
                     Some((_, ft)) => ft.clone(),
@@ -1412,7 +1418,7 @@ fn check_with_sites(
     posts::check_targets(file, &types.shapes.ambiguous, &mut sink);
     // Each component's calls of its own actions, expanded in its own scope
     // before any body is checked (LLP 1089 D7): a child's body holds them.
-    let (called, refused) = contract_syntax::inline::calls::expand_file(file);
+    let (mut called, refused) = contract_syntax::inline::calls::expand_file(file);
     if !refused.is_empty() {
         for e in refused {
             sink.push(TypeError::new(e.id, e.message, e.span));
@@ -1421,6 +1427,7 @@ fn check_with_sites(
         return (Err(sink.errors), sink.holes);
     }
     vnext::check_children(&called, &mut types, &mut sink);
+    prop_defaults::check(&mut called, &mut types, &mut sink);
     // The root is checked against its inlined view, so a handler's real call
     // site (behind a child's prop) types the action's parameters.
     // The expanded root (LLP 1017 P4c): the inlined view plus every stateful

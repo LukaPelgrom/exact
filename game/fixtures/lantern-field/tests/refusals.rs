@@ -903,8 +903,17 @@ fn all_cases() -> Vec<Case> {
         Box::new(|| {
             let (lib, basic, _, _) = make_library();
             let mut p = Playing::new(basic, Mode::Loop);
-            p.seek(11 << 16);
+            p.seek((10 << 16) + 0xc000);
             let _ = p.step(&lib, &mut Vec::new());
+        }),
+    );
+    add(
+        "clips.play_phase_just_past",
+        Box::new(|| {
+            let (lib, basic, _, _) = make_library();
+            let mut p = Playing::new(basic, Mode::Loop);
+            p.seek((10 << 16) + 1);
+            let _ = p.sample(&lib, 0.0);
         }),
     );
     add(

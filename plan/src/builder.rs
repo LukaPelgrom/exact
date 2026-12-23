@@ -102,6 +102,19 @@ impl BodyHasher {
     }
 }
 
+impl Plan {
+    /// Append a type without interning it. A zero maximum leaves the type unbounded.
+    pub fn append_type(&mut self, row: TypesRow, maximum: u32) -> TypesId {
+        let index = self.types.len();
+        if maximum != 0 || !self.list_maxima.is_empty() {
+            self.list_maxima.resize(index, ListMaximaRow { maximum: 0 });
+            self.list_maxima.push(ListMaximaRow { maximum });
+        }
+        self.types.push(row);
+        TypesId(index as u32)
+    }
+}
+
 impl PlanBuilder {
     /// Empty, with the identities every plan must carry.
     pub fn new(kernel_schema_digest: u64, compiler_identity: u64) -> PlanBuilder {
@@ -324,19 +337,9 @@ impl PlanBuilder {
         if let Some(rows) = self.types_by.get(&type_key(&row, maximum)) {
             return rows[0];
         }
-        self.plan.types.push(row);
-        if maximum != 0 || !self.plan.list_maxima.is_empty() {
-            self.plan
-                .list_maxima
-                .resize(self.plan.types.len(), ListMaximaRow { maximum: 0 });
-            self.plan
-                .list_maxima
-                .last_mut()
-                .expect("just appended a type")
-                .maximum = maximum;
-        }
+        let id = self.plan.append_type(row, maximum);
         self.index_types();
-        TypesId(self.plan.types.len() as u32 - 1)
+        id
     }
 
     /// Index the `types` rows not indexed yet, each under its structure.
@@ -1483,11 +1486,6 @@ impl PlanBuilder {
                 ValueAt::Theme(i) => self.plan.theme[i].value = id,
                 ValueAt::Slice(i) => self.plan.theme_slices[i].value = id,
             }
-        }
-        if !self.plan.list_maxima.is_empty() {
-            self.plan
-                .list_maxima
-                .resize(self.plan.types.len(), ListMaximaRow { maximum: 0 });
         }
         self.plan.validate()?;
         Ok(self.plan)

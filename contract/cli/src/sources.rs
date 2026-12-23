@@ -602,13 +602,13 @@ pub(crate) fn graph_base_in(
         .iter()
         .flat_map(|u| contract_lower::params::identities(&u.file))
         .collect();
-    let mut images = Vec::new();
+    let mut images = contract_lower::SvgImages::default();
     let errors = match loaded {
         Err(all) => all,
         Ok(()) if loader.refused.errors.is_empty() => loader
             .scope()
             .map(|(file, _)| {
-                images = contract_lower::image_svg_paths(&file);
+                images = contract_lower::SvgImages::collect(&file);
             })
             .err()
             .unwrap_or_default(),
@@ -638,7 +638,7 @@ pub(crate) fn graph_base_in(
         root_key,
         sources: loader.sources,
         base,
-        images: images.into_iter().map(|path| app_root.join(path)).collect(),
+        images,
         params: contract_params,
         loaded_identities,
         identities,

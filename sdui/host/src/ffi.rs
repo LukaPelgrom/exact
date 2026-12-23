@@ -12,9 +12,11 @@ use crate::runtime::{
     bump_revision, FilePoisonLedger, WidgetHost, WidgetRegion, WidgetRenderState,
 };
 use crate::scene_project::{push_json_str, ProjectedScene};
+use crate::slot_delta::RecordedScene;
 use exact_core::sub_arena::{SubArenaId, SubArenaProfile, SubArenaQuota};
 use exact_pkg_webview::artifact_jail::{ArtifactSessionController, SheetDetent};
 use exact_sdui_wire::{encode_length_prefixed_event, ScalarValue, WireError, MAX_STRING_BYTES};
+use std::cell::OnceCell;
 use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
 use std::slice;
@@ -37,9 +39,22 @@ pub struct ExactSduiHost {
     remotes: BTreeMap<u32, RemoteRegion>,
     pending_widget_events: BTreeMap<u32, Vec<u8>>,
     artifact_ctl: ArtifactSessionController,
-    last_texts_json: Vec<u8>,
-    projected_scenes: BTreeMap<u32, (ProjectedScene, Option<ProjectedScene>)>,
+    last_texts: OnceCell<Vec<u8>>,
+    projected_scenes: BTreeMap<u32, RecordedScene>,
     last_arena_id: Option<u32>,
+}
+
+fn texts_json<'a>(mut out: Vec<u8>, texts: impl Iterator<Item = &'a str>) -> Vec<u8> {
+    out.clear();
+    out.push(b'[');
+    for (i, text) in texts.enumerate() {
+        if i > 0 {
+            out.push(b',');
+        }
+        push_json_str(&mut out, text);
+    }
+    out.push(b']');
+    out
 }
 
 impl ExactSduiHost {
@@ -61,7 +76,7 @@ impl ExactSduiHost {
             remotes: BTreeMap::new(),
             pending_widget_events: BTreeMap::new(),
             artifact_ctl: ArtifactSessionController::new(viewport_height_px, []),
-            last_texts_json: b"[]".to_vec(),
+            last_texts: OnceCell::from(b"[]".to_vec()),
             projected_scenes: BTreeMap::new(),
             last_arena_id: None,
         }
@@ -76,25 +91,51 @@ impl ExactSduiHost {
     }
 
     fn record_projection_owned(&mut self, arena_id: u32, texts: &[String], scene: ProjectedScene) {
-        self.last_texts_json.clear();
-        self.last_texts_json.push(b'[');
-        for (i, text) in texts.iter().enumerate() {
-            if i > 0 {
-                self.last_texts_json.push(b',');
-            }
-            push_json_str(&mut self.last_texts_json, text);
-        }
-        self.last_texts_json.push(b']');
+        let buf = self.last_texts.take().unwrap_or_default();
+        self.last_texts = OnceCell::from(texts_json(buf, texts.iter().map(String::as_str)));
+        self.record_scene(arena_id, scene);
+    }
+
+    fn record_scene(&mut self, arena_id: u32, scene: ProjectedScene) {
         match self.projected_scenes.entry(arena_id) {
-            Entry::Occupied(mut entry) => {
-                let (cur, prev) = entry.get_mut();
-                *prev = Some(std::mem::replace(cur, scene));
-            }
+            Entry::Occupied(mut entry) => entry.get_mut().replace(scene),
             Entry::Vacant(entry) => {
-                entry.insert((scene, None));
+                entry.insert(RecordedScene::new(scene));
             }
         }
         self.last_arena_id = Some(arena_id);
+    }
+
+    /// Record what a remote region committed since `prev_revision`, copying only the nodes it
+    /// changed when it kept the scene.
+    fn record_remote(&mut self, arena_id: u32, prev_revision: u32) {
+        let remote = self.remotes.get_mut(&arena_id).unwrap();
+        if remote.revision == prev_revision {
+            return;
+        }
+        match (
+            self.projected_scenes.get_mut(&arena_id),
+            remote.changed_nodes.take(),
+        ) {
+            (Some(recorded), Some(changed)) => {
+                recorded.patch(&remote.projected, changed);
+                self.last_arena_id = Some(arena_id);
+            }
+            _ => {
+                let scene = remote.projected.clone();
+                self.record_scene(arena_id, scene);
+            }
+        }
+        self.last_texts.take();
+        let _ = self.host.acknowledge_committed_revision();
+    }
+
+    // The length query and the subsequent copy read the same encoded bytes.
+    fn last_texts_json(&self) -> &[u8] {
+        self.last_texts.get_or_init(|| {
+            let id = self.last_arena_id.expect("remote projection recorded");
+            texts_json(Vec::new(), self.projected_scenes[&id].scene().text_iter())
+        })
     }
 
     fn set_widget_cell(&mut self, arena_id: u32, cell_idx: u16, value: ScalarValue) -> i32 {
@@ -243,7 +284,7 @@ pub unsafe extern "C" fn exact_sdui_register_component(
         };
         h.registered_components.insert(name.to_owned());
         for remote in h.remotes.values_mut() {
-            remote.registered_components.insert(name.to_owned());
+            remote.register_component(name);
         }
         SDUI_OK
     })
@@ -380,10 +421,12 @@ pub unsafe extern "C" fn exact_sdui_unmount_arena(host: *mut ExactSduiHost, aren
         h.widgets.remove(&arena_id);
         h.remotes.remove(&arena_id);
         h.pending_widget_events.remove(&arena_id);
-        h.projected_scenes.remove(&arena_id);
         if h.last_arena_id == Some(arena_id) {
+            // The last texts remain readable after their arena is gone.
+            h.last_texts_json();
             h.last_arena_id = None;
         }
+        h.projected_scenes.remove(&arena_id);
         SDUI_OK
     })
 }
@@ -618,7 +661,7 @@ pub unsafe extern "C" fn exact_sdui_deliver_x3rs_frame(
         let prev_rev = remote.revision;
         let rev_counter = &mut whost.next_revision;
         let mut rev_gen = || bump_revision(rev_counter);
-        let res = remote.deliver_frame_with_rev(
+        let res = remote.apply_frame(
             &mut whost.session,
             &mut whost.arenas,
             stream_id,
@@ -626,12 +669,8 @@ pub unsafe extern "C" fn exact_sdui_deliver_x3rs_frame(
             &mut rev_gen,
         );
         match res {
-            Ok(texts) => {
-                if remote.projected.revision != prev_rev {
-                    let scene = remote.projected.clone();
-                    let _ = h.host.acknowledge_committed_revision();
-                    h.record_projection_owned(arena_id, &texts, scene);
-                }
+            Ok(()) => {
+                h.record_remote(arena_id, prev_rev);
                 SDUI_OK
             }
             Err(e) => wire_err_code(e),
@@ -669,12 +708,8 @@ pub unsafe extern "C" fn exact_sdui_deliver_x3rs_stream(
         let remote = remotes.get_mut(&arena_id).unwrap();
         let prev_rev = remote.revision;
         match whost.feed_screen(remote, stream_id, stream) {
-            Ok(texts) => {
-                if remote.projected.revision != prev_rev {
-                    let scene = remote.projected.clone();
-                    let _ = h.host.acknowledge_committed_revision();
-                    h.record_projection_owned(arena_id, &texts, scene);
-                }
+            Ok(_) => {
+                h.record_remote(arena_id, prev_rev);
                 SDUI_OK
             }
             Err(e) => wire_err_code(e),
@@ -764,12 +799,7 @@ pub unsafe extern "C" fn exact_sdui_remote_push_feed(
         );
         *app_ref = u32::try_from(applied).unwrap_or(u32::MAX);
         *ka_ref = u32::try_from(keepalives).unwrap_or(u32::MAX);
-        if applied > 0 && remote.revision != prev_rev {
-            let texts = remote.projected.visible_texts();
-            let scene = remote.projected.clone();
-            let _ = h.host.acknowledge_committed_revision();
-            h.record_projection_owned(arena_id, &texts, scene);
-        }
+        h.record_remote(arena_id, prev_rev);
         match res {
             Ok(()) => SDUI_OK,
             Err(e) => wire_err_code(e),
@@ -1003,20 +1033,17 @@ pub unsafe extern "C" fn exact_sdui_copy_last_texts_json(
         else {
             return SDUI_ERR_INVALID_ARG;
         };
-        *len_ref = h.last_texts_json.len();
-        if h.last_texts_json.len() > out_cap {
+        let json = h.last_texts_json();
+        *len_ref = json.len();
+        if json.len() > out_cap {
             return SDUI_ERR_BUFFER_TOO_SMALL;
         }
-        if !h.last_texts_json.is_empty() {
+        if !json.is_empty() {
             if out_ptr.is_null() {
                 return SDUI_ERR_INVALID_ARG;
             }
             unsafe {
-                std::ptr::copy_nonoverlapping(
-                    h.last_texts_json.as_ptr(),
-                    out_ptr,
-                    h.last_texts_json.len(),
-                );
+                std::ptr::copy_nonoverlapping(json.as_ptr(), out_ptr, json.len());
             }
         }
         SDUI_OK
@@ -1044,7 +1071,7 @@ pub unsafe extern "C" fn exact_sdui_copy_projected_scene_json(
             .and_then(|id| {
                 h.projected_scenes
                     .get(&id)
-                    .map(|(cur, _)| cur.to_json_bytes())
+                    .map(|recorded| recorded.scene().to_json_bytes())
             })
             .unwrap_or_else(|| b"{}".to_vec());
         *len_ref = bytes.len();
@@ -1080,10 +1107,10 @@ pub unsafe extern "C" fn exact_sdui_copy_arena_projected_scene_json(
         else {
             return SDUI_ERR_INVALID_ARG;
         };
-        let Some((cur, _)) = h.projected_scenes.get(&arena_id) else {
+        let Some(recorded) = h.projected_scenes.get(&arena_id) else {
             return SDUI_ERR_INVALID_ARG;
         };
-        let bytes = cur.to_json_bytes();
+        let bytes = recorded.scene().to_json_bytes();
         *len_ref = bytes.len();
         if bytes.len() > out_cap {
             return SDUI_ERR_BUFFER_TOO_SMALL;
@@ -1119,10 +1146,10 @@ pub unsafe extern "C" fn exact_sdui_copy_arena_projected_scene_bin(
         else {
             return SDUI_ERR_INVALID_ARG;
         };
-        let Some((cur, prev)) = h.projected_scenes.get(&arena_id) else {
+        let Some(recorded) = h.projected_scenes.get(&arena_id) else {
             return SDUI_ERR_INVALID_ARG;
         };
-        let bytes = match cur.to_prj1_bytes(prev.as_ref(), since_revision) {
+        let bytes = match recorded.to_prj1_bytes(since_revision) {
             Ok(b) => b,
             Err(e) => {
                 *len_ref = 0;

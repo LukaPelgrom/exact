@@ -19,18 +19,25 @@ import java.util.concurrent.ConcurrentHashMap
  * non-font APKs link `ExactFontRegistryStub.kt` (zero asset I/O and minimal DEX).
  */
 class ExactFontRegistry(private val assets: AssetManager) {
-    private data class DeclaredFace(
+    internal class FontAsset(
         val assetPath: String,
-        val weight: Int,
-        val weightMax: Int,
-        val italic: Boolean,
-    )
+        val weight: Int = 400,
+        val weightMax: Int = weight,
+        val italic: Boolean = false,
+    ) {
+        // Even 400 needs an explicit axis when the file defaults to another weight.
+        fun weightAxisFor(requested: Int): String? =
+            if (weightMax > weight) "'wght' ${requested.coerceIn(weight, weightMax)}" else null
+
+        fun glyphAxes(requested: Int, shaped: String): String = shaped.ifEmpty {
+            weightAxisFor(requested) ?: if (requested != 400) "'wght' $requested" else ""
+        }
+    }
 
     private val stacks = HashMap<Int, List<String>>()
     // Normalized declared family name -> face records from `plan.faces`
-    private val declaredFaces = HashMap<String, List<DeclaredFace>>()
-    // Normalized family/stem -> relative APK asset path under `app_assets/...` (deterministic order)
-    private val fontPaths = LinkedHashMap<String, String>()
+    private val declaredFaces = HashMap<String, List<FontAsset>>()
+    private val scannedFonts = LinkedHashMap<String, FontAsset>()
     private val typefaceCache = ConcurrentHashMap<String, Typeface>()
     private val api31FontCache = ConcurrentHashMap<String, Font>()
 
@@ -66,7 +73,7 @@ class ExactFontRegistry(private val assets: AssetManager) {
                 while (fKeys.hasNext()) {
                     val famName = fKeys.next()
                     val arr = facesObj.optJSONArray(famName) ?: continue
-                    val list = ArrayList<DeclaredFace>(arr.length())
+                    val list = ArrayList<FontAsset>(arr.length())
                     for (i in 0 until arr.length()) {
                         val f = arr.optJSONObject(i) ?: continue
                         val rawSource = f.optString("source", "").trim()
@@ -79,7 +86,7 @@ class ExactFontRegistry(private val assets: AssetManager) {
                         val w = f.optInt("weight", 400)
                         val wMax = f.optInt("weightMax", w)
                         val it = f.optBoolean("italic", false)
-                        list.add(DeclaredFace(assetPath, w, wMax, it))
+                        list.add(FontAsset(assetPath, w, wMax, it))
                     }
                     if (list.isNotEmpty()) {
                         declaredFaces[normalize(famName)] = list
@@ -102,29 +109,27 @@ class ExactFontRegistry(private val assets: AssetManager) {
             val lower = name.lowercase()
             if (lower.endsWith(".ttf") || lower.endsWith(".otf")) {
                 val stem = name.substring(0, name.lastIndexOf('.'))
-                registerAssetPath(stem, path)
-                // Also register normalized base before first hyphen/underscore suffix if unique.
+                val asset = FontAsset(path)
+                registerAssetPath(stem, asset)
                 val base = stem.substringBefore('-')
-                if (base.isNotEmpty() && base != stem) {
-                    val normBase = normalize(base)
-                    if (!fontPaths.containsKey(normBase)) {
-                        fontPaths[normBase] = path
-                    }
-                }
+                if (base != stem) registerAssetPath(base, asset)
             } else {
                 scanAssetFonts(path)
             }
         }
     }
 
-    private fun registerAssetPath(name: String, assetPath: String) {
+    private fun registerAssetPath(name: String, asset: FontAsset) {
         val norm = normalize(name)
-        if (norm.isNotEmpty() && !fontPaths.containsKey(norm)) {
-            fontPaths[norm] = assetPath
+        if (norm.isNotEmpty() && !scannedFonts.containsKey(norm)) {
+            scannedFonts[norm] = asset
         }
     }
 
-    fun assetPathForFamily(familyName: String, weight: Int = 400, italic: Boolean = false): String? {
+    fun assetPathForFamily(familyName: String, weight: Int = 400, italic: Boolean = false): String? =
+        assetForFamily(familyName, weight, italic)?.assetPath
+
+    private fun assetForFamily(familyName: String, weight: Int, italic: Boolean): FontAsset? {
         val norm = normalize(familyName)
         if (norm.isEmpty()) return null
         declaredFaces[norm]?.let { faces ->
@@ -137,11 +142,11 @@ class ExactFontRegistry(private val assets: AssetManager) {
                 }
                 slantPen + dist
             }
-            if (best != null) return best.assetPath
+            if (best != null) return best
         }
-        fontPaths[norm]?.let { return it }
+        scannedFonts[norm]?.let { return it }
         // Prefix fallback only for weight/style suffixes (e.g. `customheavyregular`) in deterministic order.
-        for ((k, v) in fontPaths) {
+        for ((k, v) in scannedFonts) {
             if (k.startsWith(norm) && isStyleSuffix(k.substring(norm.length))) {
                 return v
             }
@@ -173,9 +178,9 @@ class ExactFontRegistry(private val assets: AssetManager) {
 
     fun resolveTypefaceByName(familyName: String, weight: Int, italic: Boolean): Typeface? {
         val clamped = weight.coerceIn(100, 900)
-        val path = assetPathForFamily(familyName, clamped, italic)
-        if (path != null) {
-            return loadAssetTypeface(path, clamped, italic)
+        val asset = assetForFamily(familyName, clamped, italic)
+        if (asset != null) {
+            return loadAssetTypeface(asset, clamped, italic)
         }
         return resolveInstalledTypeface(familyName, clamped, italic)
     }
@@ -188,10 +193,10 @@ class ExactFontRegistry(private val assets: AssetManager) {
         return resolveStackTypeface(members, weight.coerceIn(100, 900), italic)
     }
 
-    internal fun resolveStackAssetPath(members: List<String>, weight: Int, italic: Boolean): String? {
+    internal fun resolveStackAssetPath(members: List<String>, weight: Int, italic: Boolean): FontAsset? {
         return resolveStackAssetPathWith(
             members = members,
-            lookupAsset = { name -> assetPathForFamily(name, weight, italic) },
+            lookupAsset = { name -> assetForFamily(name, weight, italic) },
             isInstalled = ::isInstalledSystemFont,
         )
     }
@@ -215,11 +220,11 @@ class ExactFontRegistry(private val assets: AssetManager) {
         val wantWeight = Regex(":w(\\d+)").find(baseKey)?.groupValues?.get(1)?.toIntOrNull()
             ?: if (baseKey.contains(":bold")) 700 else 400
         val wantItalic = baseKey.contains(":italic")
-        val path = when {
-            baseKey.startsWith("asset:") -> baseKey.removePrefix("asset:").substringBefore(':')
+        val asset = when {
+            baseKey.startsWith("asset:") -> FontAsset(baseKey.removePrefix("asset:").substringBefore(':'))
             baseKey.startsWith("family:") -> {
                 val rawName = baseKey.removePrefix("family:").substringBefore(':')
-                assetPathForFamily(rawName, wantWeight, wantItalic)
+                assetForFamily(rawName, wantWeight, wantItalic)
             }
             baseKey.startsWith("stack:") -> {
                 val members = baseKey.removePrefix("stack:").substringBefore(':').split('|')
@@ -227,7 +232,8 @@ class ExactFontRegistry(private val assets: AssetManager) {
             }
             else -> null
         } ?: return null
-        val effectiveAxes = axesSpec.ifEmpty { if (wantWeight != 400) "'wght' $wantWeight" else "" }
+        val path = asset.assetPath
+        val effectiveAxes = asset.glyphAxes(wantWeight, axesSpec)
         val cacheKey = "$path#$ttcIndex?$effectiveAxes:$wantItalic"
         api31FontCache[cacheKey]?.let { return it }
         val built = try {
@@ -263,9 +269,9 @@ class ExactFontRegistry(private val assets: AssetManager) {
                     "ui-monospace", "monospace" ->
                         return createSystem(Typeface.MONOSPACE, weight, italic)
                     else -> {
-                        val assetPath = assetPathForFamily(member, weight, italic)
-                        if (assetPath != null) {
-                            loadAssetTypeface(assetPath, weight, italic)?.let { return it }
+                        val asset = assetForFamily(member, weight, italic)
+                        if (asset != null) {
+                            loadAssetTypeface(asset, weight, italic)?.let { return it }
                         }
                         resolveInstalledTypeface(member, weight, italic)?.let { return it }
                     }
@@ -281,19 +287,24 @@ class ExactFontRegistry(private val assets: AssetManager) {
         return createSystem(base, weight, italic)
     }
 
-    private fun loadAssetTypeface(assetPath: String, weight: Int, italic: Boolean): Typeface? {
+    private fun loadAssetTypeface(asset: FontAsset, weight: Int, italic: Boolean): Typeface? {
+        val assetPath = asset.assetPath
+        val axis = asset.weightAxisFor(weight)
         val base = try {
-            typefaceCache.computeIfAbsent("asset:$assetPath") {
-                Typeface.createFromAsset(assets, assetPath)
+            typefaceCache.computeIfAbsent("asset:$assetPath?$axis") {
+                if (axis == null) {
+                    Typeface.createFromAsset(assets, assetPath)
+                } else {
+                    checkNotNull(Typeface.Builder(assets, assetPath).setFontVariationSettings(axis).build())
+                }
             }
         } catch (_: Throwable) {
             return null
         }
-        return if (Build.VERSION.SDK_INT >= 28 && (italic || weight != 400)) {
-            Typeface.create(base, weight, italic)
-        } else {
-            base
-        }
+        if (Build.VERSION.SDK_INT < 28) return base
+        // Reapplying the requested weight can add synthetic bold beyond the face's range.
+        if (axis != null) return if (italic) Typeface.create(base, base.weight, true) else base
+        return if (italic || weight != 400) Typeface.create(base, weight, italic) else base
     }
 
     private fun createSystem(family: Typeface, weight: Int, italic: Boolean): Typeface {
@@ -314,17 +325,16 @@ class ExactFontRegistry(private val assets: AssetManager) {
     companion object {
         internal fun resolveStackAssetPathWith(
             members: List<String>,
-            lookupAsset: (String) -> String?,
+            lookupAsset: (String) -> FontAsset?,
             isInstalled: (String) -> Boolean,
-        ): String? {
+        ): FontAsset? {
             for (member in members) {
                 when (member.lowercase()) {
                     "system-ui", "-apple-system", "ui-sans-serif", "sans-serif", "ui-rounded",
                     "ui-serif", "serif", "ui-monospace", "monospace",
                     -> return null
                     else -> {
-                        val assetPath = lookupAsset(member)
-                        if (assetPath != null) return assetPath
+                        lookupAsset(member)?.let { return it }
                         if (isInstalled(member)) return null
                     }
                 }

@@ -118,7 +118,16 @@ final class Snapshot {
   }
 }
 
+/// The top of the docked keyboard in the screen controller's view.
+var keyboardTop: CGFloat?
+func openKeyboardMinY(in host: UIView) -> CGFloat? { keyboardTop }
+/// Content owners can give the session the whole window without `viewport-fit=cover`.
+var ownerViewport = false
+func usesOwnerViewport(_: SessionView) -> Bool { ownerViewport }
+
 final class SessionView: UIView {
+  var viewportCover = false
+  func scheduleViewportUpdate() {}
   var snapshot: Snapshot?
   var views: [UInt32: UIView] = [:]
   var navigation: [UInt32: UINavigationController] = [:]
@@ -146,11 +155,15 @@ final class SessionView: UIView {
   func symbolImage(_ key: String, points: CGFloat = 17) -> UIImage? {
     UIImage(systemName: key)
   }
-  func placement(_ id: UInt32) -> (UIView, CGRect)? { nil }
+  weak var outletMount: UIView?
+  func placement(_ id: UInt32) -> (UIView, CGRect)? { outletMount.map { ($0, $0.bounds) } }
   var splitCounts: [UInt32: Int] = [:]
   var secondaryNavs: [(outlet: UInt32, column: UInt32, nav: UINavigationController)] = []
   func splitColumnCount(_ outlet: UInt32) -> Int { splitCounts[outlet] ?? 0 }
-  func layoutSplitColumns(_ outlet: UInt32) {}
+  var columnWidth: CGFloat?
+  func layoutSplitColumns(_ outlet: UInt32) {
+    if let columnWidth { navigation[outlet]?.view.frame.size.width = columnWidth }
+  }
   func splitColumnNavs() -> [UINavigationController] { secondaryNavs.map(\.nav) }
   func splitColumnOwner(_ nav: UINavigationController) -> (outlet: UInt32, column: UInt32)? {
     secondaryNavs.first { $0.nav === nav }.map { ($0.outlet, $0.column) }

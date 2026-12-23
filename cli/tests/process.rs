@@ -88,6 +88,30 @@ fn exact(args: &[&str]) -> (i32, String, String) {
 }
 
 #[test]
+fn seeded_windows_plan_reports_a_blocker_without_claiming_a_package() {
+    let (status, stdout, _) = exact(&["build", "windows", "--plan", "--json"]);
+    let plan: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(status, 0, "{plan}");
+    assert_eq!(plan["verdict"], "pass");
+    let result = &plan["result"];
+    assert_eq!(result["state"], "blocked");
+    assert_eq!(result["target"], "windows");
+    assert_eq!(result["distributable"], false);
+    let blocker = result["blockers"][0].as_str().unwrap();
+    assert!(blocker.contains("exact-windows"));
+    let (status, stdout, _) = exact(&["build", "windows", "--release", "--json"]);
+    let refusal: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(status, 1, "{refusal}");
+    let finding = &refusal["findings"][0];
+    assert_eq!(finding["id"], "build.producer-unavailable");
+    let retry = "exact build windows --plan --json --release --profile direct";
+    let argv = serde_json::json!(retry.split_whitespace().collect::<Vec<_>>());
+    assert_eq!(finding["fixes"][0]["action"]["argv"], argv);
+    let foreign = ["build", "windows", "--plan", "--host-pack", "ios"];
+    assert_eq!(exact(&foreign).0, 2);
+}
+
+#[test]
 fn exit_status_agrees_with_the_verdict_for_every_verb() {
     let cases: &[(&[&str], i32, &str)] = &[
         (&["help"], 0, "pass"),
@@ -127,7 +151,7 @@ fn explain_names_the_reference_for_compiler_and_web_ids() {
             "type-unknown-name",
             Some("contract/reference/DIAGNOSTICS.md"),
         ),
-        ("web.static-required", Some("web/README.md#refusals")),
+        ("web.static-required", Some("web/REFERENCE.md#refusals")),
         ("cli.unknown-verbb", None),
     ] {
         let (status, stdout, _) = exact(&["explain", id, "--json"]);
@@ -882,7 +906,7 @@ fn android_setup_and_build_use_the_selected_sdk_platform() {
     assert_eq!(empty_path["ready"], false);
     let remedy = empty_path["remedy"].as_str().unwrap();
     if cfg!(windows) {
-        assert!(remedy.contains("--host-pack"), "{remedy}");
+        assert!(remedy.contains("android-builder"), "{remedy}");
         assert_eq!(installed("bin"), empty_path);
         android_host_pack::check_source_build(scratch.path(), &sdk, &run);
         let (status, plan) = run(&["build", "android", "--host-pack", "missing", "--plan"]);
@@ -1412,14 +1436,16 @@ fn native_checks_and_authored_tests_bundle_single_file_settings() {
 
 #[test]
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-fn macos_refusal_names_the_developer_directory_without_the_sdk() {
-    let scratch = tempfile::tempdir().unwrap();
+fn apple_refusals_name_the_developer_directory_without_the_sdk() {
+    let scratch = tempfile::Builder::new().prefix("Hello").tempdir().unwrap();
     let tools = scratch.path().join("CommandLineTools");
     std::fs::create_dir(&tools).unwrap();
     let run = |args: &[&str]| {
         let output = Command::new(env!("CARGO_BIN_EXE_exact"))
             .current_dir(scratch.path())
             .env("DEVELOPER_DIR", &tools)
+            .env_remove("EXACT_REMOTE_IOS_HOST")
+            .env_remove("EXACT_TOOLCHAIN_ROOT")
             .args(args)
             .arg("--json")
             .output()
@@ -1431,18 +1457,43 @@ fn macos_refusal_names_the_developer_directory_without_the_sdk() {
     };
     let (status, setup) = run(&["setup", "--check"]);
     assert_eq!(status, 0);
-    let remedy = setup["result"]["targets"]["macos"]["remedy"]
-        .as_str()
-        .unwrap();
+    let targets = &setup["result"]["targets"];
     let selected = format!("DEVELOPER_DIR selects {tools:?}.");
-    assert!(remedy.contains(&selected), "{remedy}");
+    for platform in ["ios", "macos"] {
+        let target = &targets[platform];
+        assert_eq!(target["ready"], false, "{target}");
+        let remedy = target["remedy"].as_str().unwrap();
+        assert!(remedy.contains(&selected), "{remedy}");
+    }
     let (status, build) = run(&["build", "macos", "--release", "--unsigned"]);
     assert_eq!(status, 3);
     assert_eq!(build["findings"][0]["actual"], "setup.xcode-not-selected");
-    assert_eq!(build["findings"][0]["message"], remedy);
+    assert_eq!(build["findings"][0]["message"], targets["macos"]["remedy"]);
 
-    let sdk = tools.join("Platforms/MacOSX.platform/Developer/SDKs/MacOSX.sdk");
-    std::fs::create_dir_all(sdk).unwrap();
-    let (_, setup) = run(&["setup", "--check"]);
-    assert_eq!(setup["result"]["targets"]["macos"]["ready"], true);
+    std::fs::write(
+        scratch.path().join("app.contract"),
+        "component Hello\n  view\n    text \"Hello\"\n",
+    )
+    .unwrap();
+    let (status, plan) = run(&["build", "ios", "--release", "--plan"]);
+    assert_eq!(status, 0, "{plan}");
+    let release = &plan["result"];
+    assert_eq!(release.get("build_mode"), Some(&serde_json::Value::Null));
+    assert!(release["blockers"]
+        .as_array()
+        .unwrap()
+        .contains(&targets["ios"]["remedy"]));
+    let (status, plan) = run(&["build", "ios", "--plan"]);
+    assert_eq!(status, 0, "{plan}");
+    assert_eq!(plan["result"]["build_mode"], "local-stamp");
+
+    // Each SDK makes only its own platform ready.
+    for (sdk, ios) in [("MacOSX", false), ("iPhoneOS", true)] {
+        let sdks = format!("Platforms/{sdk}.platform/Developer/SDKs/{sdk}.sdk");
+        std::fs::create_dir_all(tools.join(sdks)).unwrap();
+        let (_, setup) = run(&["setup", "--check"]);
+        let targets = &setup["result"]["targets"];
+        assert_eq!(targets["macos"]["ready"], true);
+        assert_eq!(targets["ios"]["ready"], ios);
+    }
 }

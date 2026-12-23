@@ -31,39 +31,28 @@ final class ImageDiskCache: @unchecked Sendable {
     let staleRemainingMs: Int64
 
     init(
-      url: String,
-      etag: String?,
-      lastModified: String?,
-      storedAtWallMs: Int64,
-      maxAgeMs: Int64,
-      swrMs: Int64,
-      mustRevalidate: Bool,
-      noCache: Bool,
-      immutable: Bool,
-      byteLen: Int,
-      policyMaxAgeMs: Int64? = nil,
-      policySwrMs: Int64? = nil,
+      url: String, etag: String?, lastModified: String?, storedAtWallMs: Int64,
+      maxAgeMs: Int64, swrMs: Int64, mustRevalidate: Bool, noCache: Bool, immutable: Bool,
+      byteLen: Int, policyMaxAgeMs: Int64? = nil, policySwrMs: Int64? = nil,
       staleRemainingMs: Int64? = nil
     ) {
-      let clampedMaxAge = max(0, maxAgeMs)
-      let clampedSwr = max(0, swrMs)
       self.url = url
       self.etag = etag
       self.lastModified = lastModified
       self.storedAtWallMs = storedAtWallMs
-      self.maxAgeMs = clampedMaxAge
-      self.swrMs = clampedSwr
+      self.maxAgeMs = max(0, maxAgeMs)
+      self.swrMs = max(0, swrMs)
       self.mustRevalidate = mustRevalidate
       self.noCache = noCache
       self.immutable = immutable
       self.byteLen = byteLen
-      self.policyMaxAgeMs = max(0, policyMaxAgeMs ?? clampedMaxAge)
-      self.policySwrMs = max(0, policySwrMs ?? clampedSwr)
+      self.policyMaxAgeMs = max(0, policyMaxAgeMs ?? maxAgeMs)
+      self.policySwrMs = max(0, policySwrMs ?? swrMs)
       if let staleRemainingMs {
         self.staleRemainingMs = max(0, staleRemainingMs)
       } else {
         self.staleRemainingMs =
-          clampedSwr > 0 ? ImageDiskCache.saturatingAdd(clampedMaxAge, clampedSwr) : 0
+          self.swrMs > 0 ? ImageDiskCache.saturatingAdd(self.maxAgeMs, self.swrMs) : 0
       }
     }
   }
@@ -155,21 +144,19 @@ final class ImageDiskCache: @unchecked Sendable {
           completion(nil)
           return
         }
-        let entry = self.readEntry(url, deferTouch: true)
+        let entry = self.readEntry(url)
         completion(entry)
-        self.lock.lock()
-        self.activeLookups -= 1
-        self.lock.unlock()
+        self.lock.withLock { self.activeLookups -= 1 }
         self.drainLookups()
       }
     }
   }
 
   func lookup(_ url: URL) -> CachedEntry? {
-    io.sync { readEntry(url, deferTouch: false) }
+    io.sync { readEntry(url) }
   }
 
-  private func readEntry(_ url: URL, deferTouch: Bool) -> CachedEntry? {
+  private func readEntry(_ url: URL) -> CachedEntry? {
     let file = entryURL(for: url.absoluteString)
     guard let raw = try? Data(contentsOf: file),
       let entry = Self.decodeExic(raw),
@@ -180,12 +167,7 @@ final class ImageDiskCache: @unchecked Sendable {
       let mtime = attrs[.modificationDate] as? Date,
       Date().timeIntervalSince(mtime) > 60
     {
-      if deferTouch {
-        io.async {
-          try? FileManager.default.setAttributes(
-            [.modificationDate: Date()], ofItemAtPath: file.path)
-        }
-      } else {
+      io.async {
         try? FileManager.default.setAttributes(
           [.modificationDate: Date()], ofItemAtPath: file.path)
       }
@@ -193,35 +175,19 @@ final class ImageDiskCache: @unchecked Sendable {
     return entry
   }
 
-  func cachedByteCount(for url: URL) -> Int? {
-    lookup(url)?.data.count
-  }
-
   func freshness(_ meta: EntryMeta, nowWallMs: Int64, inSessionDelivered: Bool) -> Freshness {
     if meta.immutable { return .fresh }
     let (rawDelta, overflow) = nowWallMs.subtractingReportingOverflow(meta.storedAtWallMs)
     // Clamp against backward wall-clock jumps so TTL never extends past maxAgeMs.
-    let delta: Int64
-    if overflow || rawDelta < 0 {
-      delta = Int64.max
-    } else {
-      delta = rawDelta
+    let delta = overflow || rawDelta < 0 ? Int64.max : rawDelta
+    if !meta.noCache {
+      if delta < meta.maxAgeMs { return .fresh }
+      if !meta.mustRevalidate {
+        if inSessionDelivered { return .fresh }
+        if delta < meta.staleRemainingMs { return .staleWhileRevalidate }
+      }
     }
-    if !meta.noCache && delta < meta.maxAgeMs {
-      return .fresh
-    }
-    if inSessionDelivered && !meta.mustRevalidate && !meta.noCache {
-      return .fresh
-    }
-    if !meta.mustRevalidate && !meta.noCache && meta.staleRemainingMs > 0
-      && delta < meta.staleRemainingMs
-    {
-      return .staleWhileRevalidate
-    }
-    if meta.etag != nil || meta.lastModified != nil {
-      return .revalidate
-    }
-    return .expired
+    return meta.etag != nil || meta.lastModified != nil ? .revalidate : .expired
   }
 
   func store(
@@ -252,16 +218,6 @@ final class ImageDiskCache: @unchecked Sendable {
     lock.unlock()
   }
 
-  func storeSync(
-    _ url: URL,
-    response: HTTPURLResponse?,
-    data: Data,
-    nowWallMs: Int64 = Int64(Date().timeIntervalSince1970 * 1000)
-  ) {
-    store(url, response: response, data: data, nowWallMs: nowWallMs)
-    io.sync {}
-  }
-
   func refreshMetadata(
     _ url: URL,
     existing: CachedEntry,
@@ -288,28 +244,25 @@ final class ImageDiskCache: @unchecked Sendable {
     io.async { try? FileManager.default.removeItem(at: target) }
   }
 
-  func wipe() {
-    let directory = dir
-    io.async {
-      if let files = try? FileManager.default.contentsOfDirectory(
-        at: directory, includingPropertiesForKeys: nil)
-      {
-        for f in files { try? FileManager.default.removeItem(at: f) }
-      }
-    }
+  func currentDiskUsage() -> Int64 {
+    io.sync { scan()?.total ?? 0 }
   }
 
-  func currentDiskUsage() -> Int64 {
+  private func scan() -> (items: [(URL, Int64, Date)], total: Int64)? {
     guard
-      let files = try? FileManager.default.contentsOfDirectory(
-        at: dir, includingPropertiesForKeys: [.fileSizeKey])
-    else { return 0 }
+      let urls = try? FileManager.default.contentsOfDirectory(
+        at: dir, includingPropertiesForKeys: [.fileSizeKey, .contentModificationDateKey])
+    else { return nil }
+    var items: [(URL, Int64, Date)] = []
     var total: Int64 = 0
-    for f in files where f.pathExtension == "exic" {
-      let sz = max(0, Int64((try? f.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0))
+    for u in urls where u.pathExtension == "exic" {
+      let rv = try? u.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey])
+      let sz = max(0, Int64(rv?.fileSize ?? 0))
+      let dt = rv?.contentModificationDate ?? .distantPast
+      items.append((u, sz, dt))
       total = Self.saturatingAdd(total, sz)
     }
-    return total
+    return (items, total)
   }
 
   private func writeAtomic(target: URL, meta: EntryMeta, body: Data) {
@@ -331,19 +284,7 @@ final class ImageDiskCache: @unchecked Sendable {
     // Charge replacements in full until the next scan reconciles the directory.
     bytesUntilSweep = max(0, bytesUntilSweep - Int64(payload.count))
     guard bytesUntilSweep == 0 else { return }
-    guard
-      let urls = try? FileManager.default.contentsOfDirectory(
-        at: dir, includingPropertiesForKeys: [.fileSizeKey, .contentModificationDateKey])
-    else { return }
-    var items: [(URL, Int64, Date)] = []
-    var total: Int64 = 0
-    for u in urls where u.pathExtension == "exic" {
-      let rv = try? u.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey])
-      let sz = max(0, Int64(rv?.fileSize ?? 0))
-      let dt = rv?.contentModificationDate ?? .distantPast
-      items.append((u, sz, dt))
-      total = Self.saturatingAdd(total, sz)
-    }
+    guard var (items, total) = scan() else { return }
     // Limit the gap between checks for writes by other sessions.
     defer { bytesUntilSweep = min(max(0, maxBytes - total), maxBytes / 8) }
     guard total > maxBytes else { return }
@@ -568,23 +509,17 @@ final class ImageDiskCache: @unchecked Sendable {
     return out
   }
 
-  static func decodeImage(_ source: CGImageSource?, limit: (CGSize) -> CGFloat) throws
-    -> (CGImage, CGSize)
-  {
-    try ImagePixels.decode(source, limit: limit)
-  }
-
   // Only a bundle lookup can fall back to a named UIKit asset.
   static func decodeAsset(_ name: String, appFile: Bool, bucket: Int) throws -> LoadedImage? {
     func decode(_ source: CGImageSource?, scale: CGFloat = 1) throws -> LoadedImage {
-      let (cg, size) = try decodeImage(source) {
+      let (cg, size) = try ImagePixels.decode(source) {
         min(CGFloat(bucket), max($0.width, $0.height))
       }
       let natural = CGSize(width: size.width / scale, height: size.height / scale)
       return LoadedImage(cg, natural: natural, mode: .automatic)
     }
     if appFile {
-      let files = ImagePixels.AppFiles(home: NSHomeDirectory(), mac: nil)
+      let files = ExactAppFiles(home: NSHomeDirectory(), mac: nil)
       return try decode(files.source(name))
     }
     if let source = try imageDataURL(name, limit: encodedLimit) { return try decode(source) }
@@ -667,6 +602,7 @@ final class ImageDiskCache: @unchecked Sendable {
     let flags = Array(lines[6].utf8)
     guard flags.allSatisfy({ $0 == 48 || $0 == 49 }) else { return nil }
     let body = raw.dropFirst(10 + length)
+    // Older entries omit the original policy and remaining stale window.
     let meta = EntryMeta(
       url: String(lines[0]), etag: lines[1].isEmpty ? nil : String(lines[1]),
       lastModified: lines[2].isEmpty ? nil : String(lines[2]),

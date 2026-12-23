@@ -1,0 +1,47 @@
+use FirstRow, Hierarchy, EdgeReading, entries, insets, reading, positionSaid, measuredTop from "./safe-areas.contract"
+
+fn reachBottom(box: FirstRow) -> string = positionSaid(match box.frame { case some(f) => some(f.y + f.height), case none => none })
+fn reachOverlap(box: FirstRow) -> string = positionSaid(match box.observations { case some(o) => match o.safeArea { case some(v) => some(v.bottom), case none => none }, case none => none })
+
+component Reach:
+  props:
+    routeKey: string
+  state raised = false
+  state active = true
+  state picked = "Tap a color"
+  action space:
+    raised = !raised
+  action toggle:
+    active = !active
+  action choose(color: string):
+    picked = color
+  resource controller = exactNativeChain("reach-scroll") as shape Hierarchy
+  resource port = exactGeometry("reach-scroll") as shape FirstRow
+  resource plain = exactGeometry("reach-plain") as shape FirstRow
+  resource stopped = exactGeometry("reach-stop") as shape FirstRow
+  resource bordered = exactGeometry("reach-border") as shape FirstRow
+  view:
+    column navigationKey=routeKey navigationScroll="reach-scroll" position="absolute" inset=0 testId="screen-reach":
+      header:
+        text "Reach" role="heading" aria-level=1
+      scroll id="reach-scroll" testId="reach-scroll" flex=1 min-height=0:
+        column padding=16 gap=14:
+          text "Teal and indigo can paint below the safe edge. Orange stops there. All three tap targets end at the same height." testId="reach-first"
+          row gap=10:
+            button (raised ? "Close gap" : "Open gap") press=space buttonStyle="bordered" testId="reach-gap"
+            button (active ? "Stop paint" : "Extend paint") press=toggle buttonStyle="bordered" testId="reach-toggle"
+          EdgeReading(label="Controller insets", value=reading(insets(entries(controller).at(0))), name="reach-raw")
+          EdgeReading(label="Scroll top", value=measuredTop(port), name="reach-top")
+          EdgeReading(label="Button bottoms", value=`${reachBottom(plain)}   ${reachBottom(stopped)}   ${reachBottom(bordered)}`, name="reach-bottoms")
+          EdgeReading(label="Bottom insets", value=`${reachOverlap(plain)}   ${reachOverlap(stopped)}   ${reachOverlap(bordered)}`, name="reach-observed")
+          text picked testId="reach-picked"
+      row height=56 margin-bottom=(raised ? 16 : 0):
+        column id="reach-plain" testId="reach-plain" position="relative" flex=1 role="button" aria-label="Teal" press=choose("Teal") justify-content="center" align-items="center":
+          column position="absolute" inset=0 -exact-safe-area-ignore=(active ? "container bottom" : "none") background-color="-exact-system-teal" pointer-events="none" aria-hidden=true testId="reach-plain-fill"
+          text "Teal" testId="reach-caption-Teal" color="#101010" font-weight=600 position="relative" z-index=1
+        column id="reach-stop" testId="reach-stop" position="relative" flex=1 role="button" aria-label="Orange" press=choose("Orange") justify-content="center" align-items="center":
+          column position="absolute" inset=0 background-color="-exact-system-orange" pointer-events="none" aria-hidden=true testId="reach-stop-fill"
+          text "Orange" testId="reach-caption-Orange" color="#101010" font-weight=600 position="relative" z-index=1
+        column id="reach-border" testId="reach-border" position="relative" flex=1 role="button" aria-label="Indigo" press=choose("Indigo") justify-content="center" align-items="center":
+          column position="absolute" inset=0 -exact-safe-area-ignore=(active ? "container bottom" : "none") background-color="-exact-system-indigo" border="2px solid -exact-separator" pointer-events="none" aria-hidden=true testId="reach-border-fill"
+          text "Indigo" testId="reach-caption-Indigo" color="#ffffff" font-weight=600 position="relative" z-index=1

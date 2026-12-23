@@ -1,4 +1,4 @@
-use crate::control_emission::pick;
+use crate::control_emission::{choose, pick};
 use crate::diagnostic::{invalid, refusal, IO};
 use crate::output_measure::{brotli_bytes, measure_brotli_parallel, Measure};
 use crate::plan::Plan;
@@ -23,8 +23,16 @@ pub(crate) fn plan_has_tabpanel(plan: &Plan) -> bool {
         .get_or_init(|| (0..plan.nodes.len()).any(|site| is_tabpanel(plan, site)))
 }
 
-pub(crate) fn plan_has_inert(plan: &Plan) -> bool {
-    crate::plan::has_prop(plan.bindings.iter(), exact_kernel_style::PropId::Inert)
+/// True when a row with an authored `inert` can also be covered. Only a visit and a container
+/// made of visits are covered.
+pub(crate) fn covered_inert(plan: &Plan) -> bool {
+    use exact_kernel_style::PropId::{Inert, NavigationKey};
+    let has = |site, prop| crate::projection::props::has_prop(plan, site, prop);
+    (0..plan.nodes.len()).any(|site| {
+        has(site, Inert)
+            && (has(site, NavigationKey)
+                || crate::resource::navigation_shell(plan, exact_plan::NodesId(site as u32)))
+    })
 }
 
 // Cancelling an inherited transition can start another one level down.
@@ -38,21 +46,16 @@ for(const a of node.parentElement.getAnimations?.()||[])\
 if(a.transitionProperty==='pointer-events'||a.transitionProperty==='interactivity')a.cancel();";
 
 pub(crate) fn split_input_js(plan: &Plan) -> String {
-    let tab = plan_has_tabpanel(plan).then_some(PANEL_INPUT).unwrap_or("");
+    let tab = pick(plan_has_tabpanel(plan), PANEL_INPUT);
     format!("function routeSettleInput(node){{{tab}{PANE_INPUT}}}")
 }
 
 pub(crate) fn inert_patch(plan: &Plan, control_end: bool, split: bool) -> (&'static str, String) {
     let has_tabpanel = plan_has_tabpanel(plan);
-    let has_inert = plan_has_inert(plan);
-    let (tab, snap) = if split {
-        ("", "routeSettleInput(node);")
-    } else {
-        (if has_tabpanel { PANEL_INPUT } else { "" }, PANE_INPUT)
-    };
-    let end = control_end
-        .then_some("if(node.inert)controlInside(node,controlEnd);")
-        .unwrap_or("");
+    let has_inert = covered_inert(plan);
+    let tab = pick(has_tabpanel && !split, PANEL_INPUT);
+    let snap = choose(split, "routeSettleInput(node);", PANE_INPUT);
+    let end = pick(control_end, "if(node.inert)controlInside(node,controlEnd);");
     if has_tabpanel && has_inert && !split {
         let guard = "if(name==='inert'&&row.inert!==undefined)continue;if(name==='data-route-pane'&&node._cov===undefined)node._cov=node.getAttribute(name)==='';";
         let patch = format!(
@@ -64,15 +67,18 @@ pub(crate) fn inert_patch(plan: &Plan, control_end: bool, split: bool) -> (&'sta
         );
         return (guard, patch);
     }
-    let (guard, expr) = if has_inert {
-        (
-            "if(name==='inert'&&row.inert!==undefined)continue;",
-            "!!row.inert||row.attrs.inert===''",
-        )
-    } else {
-        ("", "!!row.inert")
-    };
-    let patch = format!("if(row.inert!==undefined){{const inert={expr};if(node.inert!==inert){{node.inert=inert;{tab}{snap}{end}}}}}");
+    let guard = pick(
+        has_inert,
+        "if(name==='inert'&&row.inert!==undefined)continue;",
+    );
+    let authored = pick(has_inert, "||row.attrs.inert===''");
+    // The split commit owns visible lists. Making one inert mid-patch can
+    // flush layout before the detail regains its width and clamp its scroll.
+    let outside_list = pick(
+        split && !plan.route_splits.is_empty(),
+        "&&!routeSplitPanes.includes(node)",
+    );
+    let patch = format!("if(row.inert!==undefined{outside_list}){{const inert=!!row.inert{authored};if(node.inert!==inert){{node.inert=inert;{tab}{snap}{end}}}}}");
     (guard, patch)
 }
 
@@ -126,7 +132,21 @@ pub(crate) fn document_sheet(css: &str) -> String {
     format!("{css}{DOCUMENT_BASE_CSS}")
 }
 
-/// Hash the final script after CSS expansion. Keep its position and execution order.
+/// Keep the script in place so it can still read its parent through document.currentScript.
+pub(crate) fn session_asset(activation: &str) -> Option<(String, String, &[u8])> {
+    let script = activation
+        .strip_prefix("<script>")?
+        .strip_suffix("</script>")?;
+    if script.contains("</script>") {
+        return None;
+    }
+    let digest = format!("{:x}", Sha256::digest(script.as_bytes()));
+    let file = format!("assets/session.{}.js", &digest[..12]);
+    let tag = format!(r#"<script src="/{file}"></script>"#);
+    Some((file, tag, script.as_bytes()))
+}
+
+/// Hash the final script after CSS expansion.
 pub(crate) fn cache_session(
     files: &mut BTreeMap<String, Vec<u8>>,
     activations: &BTreeMap<String, std::ops::Range<usize>>,
@@ -136,17 +156,10 @@ pub(crate) fn cache_session(
             .get_mut(document)
             .expect("a published document exists");
         let activation = std::str::from_utf8(&html[range.clone()]).expect("generated script");
-        let Some(script) = activation
-            .strip_prefix("<script>")
-            .and_then(|s| s.strip_suffix("</script>"))
-            .filter(|s| !s.contains("</script>"))
-        else {
+        let Some((file, tag, script)) = session_asset(activation) else {
             continue;
         };
-        let digest = format!("{:x}", Sha256::digest(script.as_bytes()));
-        let file = format!("assets/session.{}.js", &digest[..12]);
-        let bytes = script.as_bytes().to_vec();
-        let tag = format!(r#"<script src="/{file}"></script>"#);
+        let bytes = script.to_vec();
         html.splice(range.clone(), tag.bytes());
         files.insert(file, bytes);
     }
@@ -169,9 +182,9 @@ pub(crate) fn open_document(
     let (markup, scripts) = if launch.is_empty() {
         (page.html.as_str(), "")
     } else {
-        // Projection appends these two fields after the rendered markup.
+        // The launch starts before the data and scripts that follow the markup.
         page.html
-            .split_at(page.html.len() - page.shape_data.len() - page.activation.len())
+            .split_at(page.html.len() - page.tail - page.activation.len())
     };
     let css = crate::sanitize::escape_inline_style(css);
     let preconnect = &page.request_head.preconnect;

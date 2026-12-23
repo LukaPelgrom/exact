@@ -80,3 +80,45 @@ fn appkit_accent_paint_uses_the_same_catalogue_as_a_literal() {
     };
     assert_eq!(catalogue("AccentColor"), catalogue("#0088ff"));
 }
+
+#[test]
+fn seeded_text_export_needs_a_document_grant_and_a_standalone_window() {
+    let dir = tempfile::tempdir().unwrap();
+    let plan = |args: &str| {
+        contract::compile(&format!(
+            "component App:\n  action save:\n    saveFile(\"export\", {args})\n  view:\n    button \"Export\" press=save\n"
+        ))
+        .unwrap()
+    };
+    let text = plan(r#"text="茶", suggestedName="Tea.tsv""#);
+    let manifest = |grant: &str| {
+        let value = serde_json::json!({
+            "app": {"id":"org.example.export","name":"Export"}, "grants":[grant]
+        });
+        std::fs::write(dir.path().join("app.json"), value.to_string()).unwrap();
+    };
+    let missing = admit_plan(&text, dir.path(), false).unwrap_err();
+    assert!(missing.iter().any(|r| r.message.contains("fs.write doc:/")));
+    manifest("fs.write doc:/");
+    admit_plan(&text, dir.path(), false).unwrap();
+    for (plan, shared) in [
+        (&plan(r#""app:/data/tea.tsv", "Tea.tsv""#), false),
+        (&text, true),
+    ] {
+        let refusals = admit_plan(plan, dir.path(), shared).unwrap_err();
+        assert!(
+            refusals.iter().any(|r| r.message.contains("saveFile")),
+            "{refusals:?}"
+        );
+    }
+    for grant in ["fs.write app:/", "fs.read doc:/", "fs.write doc:/nested"] {
+        manifest(grant);
+        let refusals = admit_plan(&text, dir.path(), false).unwrap_err();
+        assert!(
+            refusals
+                .iter()
+                .any(|r| r.message.contains("fs.write doc:/")),
+            "{refusals:?}"
+        );
+    }
+}

@@ -130,7 +130,7 @@ fn dependency_dirs(roots: &[(&str, &Path)]) -> Vec<PathBuf> {
                     candidates.push(cand);
                 }
             }
-            let mut find_in = |pkgs: &[PathBuf]| -> Option<PathBuf> {
+            let find_in = |pkgs: &[PathBuf]| -> Option<PathBuf> {
                 pkgs.iter().find_map(|pkg| {
                     fs::read_dir(pkg).ok()?.flatten().find_map(|e| {
                         let u = e.path();

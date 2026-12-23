@@ -68,7 +68,7 @@ impl Expr {
             Self::Fits(_) => *into = into.with(expr::Helper::StringExtent),
             Self::CheckedConcat(_) => *into = into.with(expr::Helper::CheckedConcat),
             Self::Function(f, args) => {
-                if let (_, Some(helper)) = expr::call_form(*f, |i| args[i].text()) {
+                if let (_, Some(helper)) = expr::call_form(*f, |i| args[i].known_value()) {
                     *into = into.with(helper);
                 }
             }
@@ -186,6 +186,18 @@ impl Expr {
         }
     }
 
+    pub fn initializer(plan: &Plan, code: Code) -> Checked<Self> {
+        crate::plan::scalar_literal(plan, code)
+            .or_else(|| crate::bindings::evaluate(plan, code))
+            .and_then(Self::from_value)
+            .ok_or_else(|| {
+                // Preserve the specific diagnostic for an unsupported call.
+                lower(plan, code)
+                    .err()
+                    .unwrap_or_else(|| "active state needs a constant scalar initializer".into())
+            })
+    }
+
     pub fn js(&self) -> String {
         self.js_at(&BTreeSet::new())
     }
@@ -193,7 +205,7 @@ impl Expr {
     pub fn js_at(&self, proposed: &BTreeSet<u32>) -> String {
         let js = |expr: &Rc<Self>| expr.js_at(proposed);
         match self {
-            Self::Number(n) => n.to_string(),
+            Self::Number(n) => exact_plan::bytecode::js_number(*n),
             Self::Text(s) => crate::resource::quote(s),
             Self::Bool(value) => value.to_string(),
             Self::Slot(id) => format!("{}{id}", if proposed.contains(id) { "v" } else { "s" }),
@@ -220,7 +232,8 @@ impl Expr {
                 expr::primitive(*op, &operands, true)
             }
             Self::Function(f, args) => {
-                let (Disposition::Lowered(form), _) = expr::call_form(*f, |i| args[i].text())
+                let (Disposition::Lowered(form), _) =
+                    expr::call_form(*f, |i| args[i].known_value())
                 else {
                     unreachable!("admitted standard function {f:?}");
                 };
@@ -252,9 +265,7 @@ fn all(mut checks: Args) -> Option<Rc<Expr>> {
 }
 
 fn branch_check(test: &Rc<Expr>, yes: Option<Rc<Expr>>, no: Option<Rc<Expr>>) -> Option<Rc<Expr>> {
-    if yes.is_none() && no.is_none() {
-        return None;
-    }
+    (yes.is_some() || no.is_some()).then_some(())?;
     let pass = || Rc::new(Expr::Bool(true));
     Some(Rc::new(Expr::Choose(
         test.clone(),
@@ -338,6 +349,13 @@ struct Lowering {
 
 pub(crate) fn lower(plan: &Plan, code: Code) -> Checked<Body> {
     lower_at(plan, code, None, 0, &mut Lowering::default())
+}
+
+pub(crate) fn text(plan: &Plan, code: Code) -> Checked<Option<String>> {
+    Ok(match lower(plan, code)?.value {
+        Expr::Text(value) => Some(value),
+        _ => None,
+    })
 }
 
 pub(crate) fn parameters(plan: &Plan, code: Code, args: &[Expr]) -> Checked<Body> {

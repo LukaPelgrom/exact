@@ -29,27 +29,23 @@ describe('the page store interface', () => {
     ]);
   });
 
-  test('keep captures controls and matching settings before awaiting the save, in one blob', async () => {
-    const writes = [], held = new Set(['KeyD']), contacts = new Map([[7, { view: 0, position: [10, 20] }]]);
+  test('normal and interrupted keeps write the world and settings without device state', async () => {
+    const writes = [], interrupted = [], save = Uint8Array.of(1, 2, 3);
     const storage = {
-      status: {}, get: async () => undefined, put: async (name, bytes) => writes.push([name, bytes]),
-      drop: async () => {}, close() {}, interruptedPut: async () => {},
+      get: async () => undefined,
+      put: async (name, bytes) => writes.push([name, unpack(bytes)]),
+      interruptedPut: async (name, bytes) => interrupted.push([name, unpack(bytes)]),
     };
-    let answer;
-    const request = () => new Promise(resolve => { answer = resolve; });
-    const kept = await page({ KeyD: 'right' }, { save: 'save', settings: 'settings' }, storage);
-    const controls = kept.controls({ request, release() {}, held, contacts, stop() {} });
-    const pending = controls.keep();
-    await Promise.resolve();
-    held.clear(); contacts.clear();
-    answer(Uint8Array.of(1, 2, 3));
-    await pending;
-    assert.equal(writes.length, 1);
-    const stored = unpack(writes[0][1]);
-    assert.deepEqual(stored.resume.actions, ['right']);
-    assert.deepEqual(stored.resume.contacts, [{ view: 0, position: [10, 20] }]);
-    assert.deepEqual(stored.resume.settings, { keys: { KeyD: 'right' }, volumes: {} });
+    const keys = { KeyD: 'right' };
+    const kept = await page(keys, { save: 'save', settings: 'settings' }, storage);
+    // Supply the old host's inputs to catch either path copying them again (LLP 1183.000 F5).
+    const held = new Set(['KeyD']), contacts = new Map([[7, { view: 0, position: [10, 20] }]]);
+    const controls = kept.controls({ request: async () => save, held, contacts, stop() {} });
+    await controls.keep();
+    assert.deepEqual(writes, [['save', { save, resume: { settings: { keys, volumes: {} } } }]]);
     await assert.rejects(controls.keep('settings'), /save and settings names are distinct/);
+    await controls.stopDuringKeep();
+    assert.deepEqual(interrupted, writes);
   });
 
   test('the settings inside a save win over a separately written older snapshot', async () => {
@@ -63,7 +59,7 @@ describe('the page store interface', () => {
     };
     const kept = await page({}, { save: 'save', settings: 'settings' }, storage);
     assert.deepEqual(kept.keys, { KeyD: 'right' });
-    assert.deepEqual(kept.controls({ request() {}, release() {}, held: new Set(), contacts: new Map(), stop() {} }).settings().volumes, { master: 800 });
+    assert.deepEqual(kept.controls({ request() {}, release() {}, stop() {} }).settings().volumes, { master: 800 });
   });
 
   async function settingsAfterKeep(seedEmbeddedWins) {
@@ -81,12 +77,12 @@ describe('the page store interface', () => {
       },
     };
     const controls = (await page({ KeyA: 'left' }, { save: 'save', settings: 'settings' }, storage))
-      .controls({ request: async () => Uint8Array.of(7, 8, 9), release() {}, held: new Set(), contacts: new Map(), stop() {} });
+      .controls({ request: async () => Uint8Array.of(7, 8, 9), release() {}, stop() {} });
     await controls.keep();
     await controls.rebind({ KeyD: 'right' });
     await controls.volume('master', 725);
     const relaunched = await page({}, { save: 'save', settings: 'settings' }, storage);
-    const settings = relaunched.controls({ request() {}, release() {}, held: new Set(), contacts: new Map(), stop() {} }).settings();
+    const settings = relaunched.controls({ request() {}, release() {}, stop() {} }).settings();
     assert.deepEqual([...relaunched.stored.save], [7, 8, 9]);
     assert.deepEqual(settings, { keys: { KeyD: 'right' }, volumes: { master: 725 } });
   }
@@ -210,7 +206,7 @@ describe('the page store interface', () => {
       assert.equal(kept.stored, null);
       assert.equal(kept.error.code, 'E0743');
       assert.deepEqual(dropped, [badName]);
-      await kept.controls({ request() { throw Error('no game'); }, release() {}, held: new Set(), contacts: new Map(), stop() {} }).forget();
+      await kept.controls({ request() { throw Error('no game'); }, release() {}, stop() {} }).forget();
       assert.deepEqual(dropped, [badName]);
       assert.equal(kept.stored, null);
     }

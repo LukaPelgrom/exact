@@ -27,6 +27,7 @@ pub fn observe(device: &str, out: &Path, swift: &str, prefix: &str) -> Result<St
         "-parallel-testing-enabled".into(),
         "NO".into(),
         "ARCHS=arm64".into(),
+        "TARGETED_DEVICE_FAMILY=1,2".into(),
         "CODE_SIGNING_ALLOWED=NO".into(),
         "-destination".into(),
         format!("id={device}"),

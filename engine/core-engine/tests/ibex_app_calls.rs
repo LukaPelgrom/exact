@@ -6,7 +6,7 @@ use exact_engine_api::{
     Acknowledgement, Engine, Event, Metrics, StyledPlatform, Verdict, Viewport,
 };
 use exact_js_api::EngineConfig;
-use exact_js_ibex::capsec_carriers::{HttpRequest, HttpResponse, HttpTransport};
+use exact_js_ibex::capsec_carriers::{CarrierError, HttpRequest, HttpResponse, HttpTransport};
 use exact_js_ibex_compile::compile_module;
 use exact_scene::{Kind, Snapshot, Target, Text};
 
@@ -299,7 +299,8 @@ impl HttpTransport for Recorded {
         &self,
         _: &HttpRequest,
         _: std::net::IpAddr,
-    ) -> Result<HttpResponse<Box<dyn std::io::Read>>, String> {
+        _: &mut dyn FnMut(usize) -> Result<(), CarrierError>,
+    ) -> Result<HttpResponse<Box<dyn std::io::Read>>, CarrierError> {
         *self.0.lock().unwrap() += 1;
         Ok(HttpResponse {
             status: 200,

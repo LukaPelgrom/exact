@@ -232,7 +232,7 @@ import Foundation
 import UIKit
 
 typealias LaunchAppDelegate = UIResponder
-typealias LaunchScreen = UIViewController
+typealias WindowScreen = UIViewController
 func prepareAppTransport(_ screen: ScreenController) {}
 func installAppTransport(_ screen: ScreenController, _ view: SessionView) {}
 func observeLaunchForeground(_ screen: ScreenController) {}
@@ -321,9 +321,6 @@ struct ProbeEntry {
 @MainActor func usesOwnerRegions(_ view: SessionView) -> Bool { true }
 @MainActor func acceptsOwner(_ view: SessionView, _ route: UInt32) -> Bool { route == 1 }
 func bindLinkDestination(_: SessionView, _: UIView) {}
-@MainActor func sceneContentDidLayoutHook(_ view: SessionView, _ content: UIView) {
-  if let c = content as? SceneContent { view.scheduleOwnerReport(c) }
-}
 @MainActor func refreshScrollTerms(_ view: SessionView, within owner: UIView? = nil) {
   view.refreshes += 1
   view.onOwnerRefresh?(probe_owner().safe_area.top)
@@ -342,13 +339,21 @@ func bindLinkDestination(_: SessionView, _: UIView) {}
   return revision == 9 && view.views[node] is UIScrollView ? view.terms : nil
 }
 
-typealias ViewportScrollBase = UIScrollView
+// UIKit can choose either edge inside the frame setter when travel returns.
+class ViewportScrollBase: UIScrollView {
+  var chooseEnd: Bool?
+  override var frame: CGRect {
+    didSet {
+      if let chooseEnd { contentOffset.x = chooseEnd ? contentSize.width - bounds.width : 0 }
+    }
+  }
+}
 struct ReorderClearance: Equatable { let edges: UIEdgeInsets }
 final class SessionView: UIView {
   var modals = ProbeSheets()
   var installing = false
+  var postedPops: [ObjectIdentifier: ObjectIdentifier] = [:]
   weak var pendingPushOwner: UIViewController?
-  func isPushing(_: UIViewController) -> Bool { false }
   var observed: CGRect?
   var scrollInsets = ViewportScrollInsets()
   var policy: ViewportScrollInsets.Policy?
@@ -376,8 +381,10 @@ final class SessionView: UIView {
   var rotatingFrom: CGSize?
   var applyingFieldRevision = false
   var viewportInsets = UIEdgeInsets.zero
+  var resizingWindow = false
   var viewportUpdatePending = false
-  var acknowledgement: UInt64?
+  var acknowledgement: CFRunLoopObserver?
+  var acknowledgeViewport: SceneAckHandler?
   var restoredPlacements: [CGSize] = []
   var contentRect: CGRect { bounds }
   var queries: [UInt32] = []
@@ -394,7 +401,6 @@ final class SessionView: UIView {
   }
   required init?(coder: NSCoder) { fatalError("unused") }
   deinit { session?.deallocate() }
-  func resize(_ frame: CGRect) -> Bool { true }
   func open(_ location: String, launching: Bool = false) {}
   func dispose() {}
   func exportWindowRestorationActivity() -> NSUserActivity? { nil }
@@ -747,6 +753,7 @@ struct FoldHostProbeMain {
     check(probe_owner_calls() == beforeNext + 2 && probe_owner().safe_area.top == 106,
       "expected two owner reports ending at 106, got \(probe_owner_calls() - beforeNext) at \(probe_owner().safe_area.top)")
 
+    returningPage()
     sheetInsets()
 
     let other = SceneContent(frame: CGRect(x:0,y:0,width:220,height:500))
@@ -759,12 +766,13 @@ struct FoldHostProbeMain {
     other.layoutIfNeeded()
     other.host = view
     let paired = probe_owner_calls()
+    let secondaryBefore = probe_second_calls()
     content.layoutSubviews()
     other.layoutSubviews()
     content.safeAreaInsetsDidChange()
     other.safeAreaInsetsDidChange()
     RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.05))
-    check(probe_owner_calls() == paired + 1 && probe_second_calls() == 1,
+    check(probe_owner_calls() == paired + 1 && probe_second_calls() == secondaryBefore + 1,
       "one pane displaced another pane's report")
     other.host = nil
     other.removeFromSuperview()
@@ -1208,6 +1216,13 @@ fn fold_host_and_viewport_verify_regions_segments_and_w1_seeds_on_simulator_1245
         .unwrap()
         .0;
     let probe = include_str!("navigation/HeaderSearchOrigin.swift");
+    let bounds = include_str!("../../swift/Style.swift")
+        .split_once("final class SceneScroll: SceneScrollBase {")
+        .unwrap()
+        .1
+        .split_once("  override func layoutSubviews()")
+        .unwrap()
+        .0;
     use fold_seeds::{CLOCK, STRIPS};
     let reports = include_str!("../../swift/Reports.swift");
     let axis = &reports[reports.find("struct ScrollOrigins").unwrap()
@@ -1219,19 +1234,20 @@ fn fold_host_and_viewport_verify_regions_segments_and_w1_seeds_on_simulator_1245
         ..hooks.find("@MainActor func scrollPaddingHook").unwrap()];
     let completion = &reports[..reports.find("struct ScrollReport").unwrap()];
     let axis =
-        format!("typealias ReportingScrollBase = UIScrollView\ntypealias SceneContentBase = UIView\n{completion}\n{clip}\n{axis}");
+        format!("typealias ReportingScrollBase = UIScrollView\n\n{completion}\n{clip}\n{axis}");
     let backing = axis.replace("stripClipWidth(s as UIView, port.width)", "port.width");
     assert_ne!(backing, axis);
     let sheets = include_str!("navigation/SheetInsets.swift");
     let title = include_str!("navigation/TitleMotion.swift");
     let chain = concat!(
+        include_str!("navigation/BackTransition.swift"),
         include_str!("navigation/NativeChain.swift"),
         include_str!("../../swift/KeyboardEdges.swift"),
         include_str!("../../swift/ScrollGeometry.swift"),
     );
     let anim = include_str!("navigation/FoldLayoutAnimation.swift");
-    let (geometry, _) = include_str!("../../swift/GestureBridge.swift")
-        .split_once("@MainActor\nprivate func resizeHeightDrag")
+    let (geometry, _) = include_str!("../../motion/ReorderGesture.swift")
+        .split_once("@MainActor\nprivate func reorderLiftRect")
         .unwrap();
 
     let tmp = tempfile::tempdir().unwrap();
@@ -1260,7 +1276,7 @@ fn fold_host_and_viewport_verify_regions_segments_and_w1_seeds_on_simulator_1245
     };
     fs::write(
         &harness_path,
-        format!("{geometry}\n{FOLD_HOST_HARNESS}\n{search}\n{probe}\n{axis}\n{STRIPS}\n{CLOCK}\n{sheets}\n{title}\n{chain}\n{sidebar}\n{anim}\nprivate let hasHingeSDK = {hinge}\n"),
+        format!("{geometry}\n{FOLD_HOST_HARNESS}\n{search}\n{probe}\n{axis}\nclass MountedScroll: ViewportScroll {{{bounds}}}\n{STRIPS}\n{CLOCK}\n{sheets}\n{title}\n{chain}\n{sidebar}\n{anim}\nprivate let hasHingeSDK = {hinge}\n"),
     )
     .unwrap();
     let compile = |fold: &Path, out: &Path| {
@@ -1319,7 +1335,7 @@ fn fold_host_and_viewport_verify_regions_segments_and_w1_seeds_on_simulator_1245
     );
     let clipped_bin = viewport_seed(
         "clipped_strip",
-        "let sides = stripSides(port, lists)",
+        "let sides = stripSides(port, lists, page)",
         "let sides = UIEdgeInsets.zero",
     );
     let late_bin = viewport_seed("late_strip", "rememberStripReader(.init(self))", "");
@@ -1337,8 +1353,8 @@ fn fold_host_and_viewport_verify_regions_segments_and_w1_seeds_on_simulator_1245
     let cards = viewport_seed("cards", "position.right = false", "position.right = true");
     let follow_bin = viewport_seed(
         "follow_rows",
-        "position.bottom = false",
-        "position.bottom = true",
+        "if position.bottom && scroll.contentSize.height > height",
+        "if false && scroll.contentSize.height > height",
     );
     let stale_bin = viewport_seed(
         "stale_origin",
@@ -1351,6 +1367,7 @@ fn fold_host_and_viewport_verify_regions_segments_and_w1_seeds_on_simulator_1245
         "if followTop && shift.y == 0 {",
     );
     let viewport_seeds = fold_seeds::viewport_seeds(&viewport_seed);
+    let animated = fold_seeds::animated_scroll_seeds(&viewport_seed);
     let end_bin = viewport_seed(
         "lost_end",
         "prior.bottom ? !live.bottom",
@@ -1421,6 +1438,9 @@ fn fold_host_and_viewport_verify_regions_segments_and_w1_seeds_on_simulator_1245
     let stdout = check(&bin, &["S1_FOLD_HOST_SIM_PASSED"]);
     eprintln!("s1_fold_host stdout:\n{stdout}");
     let has_ios_27_1 = stdout.contains("IOS_27_1_APIS_EXECUTED=true");
+    if stdout.contains("ANIMATED_SCROLL_EXECUTED") {
+        seeds.extend(animated);
+    }
     let markers = ["DIRECT_ROWS_PASSED", "FOLD_APPLIER_PASSED"];
     let required = if has_ios_27_1 { 2 } else { 1 };
     check(&applier_bin, &markers[..required]);

@@ -113,6 +113,7 @@ impl Session {
     /// Invalidate incremental wire-encoder caches so the next delta must start clean (`LLP 1247.000` D2).
     pub(crate) fn invalidate_encoder_caches(&mut self) {
         self.sent_nodes.clear();
+        self.clear_sent_geom();
         self.sent_children.clear();
         self.sent_inert.clear();
         self.sent_entry_nodes.clear();
@@ -136,7 +137,10 @@ impl Session {
         self.dialogs.clear_cache();
         #[cfg(all(exact_native, exact_scene_admission))]
         self.sent_scopes.clear();
-        #[cfg(exact_dynamic_colours)]
+        #[cfg(any(
+            exact_dynamic_colours,
+            all(exact_native, any(exact_material_backdrop, not(target_os = "android")))
+        ))]
         self.dynamic_colours.clear_accent_text();
         #[cfg(all(exact_native, exact_native_views))]
         {
@@ -259,6 +263,11 @@ impl Session {
                             return None;
                         }
                     }
+                    let rev_has_pos_only_move = rev.header.whole == 0
+                        && !self.pending_theme_refresh
+                        && !self.need_whole_delta
+                        && !self.sent_nodes.is_empty()
+                        && self.rev_has_pure_position_move(&rev);
                     if let Err(err) = self.snapshot.apply(&rev) {
                         self.error = err;
                         let _ = self.engine.refuse(ack);
@@ -296,7 +305,7 @@ impl Session {
                     {
                         self.snapshot_auth_epoch = self.engine.seen_auth_epoch();
                     }
-                    chosen = Some((rev, ack, renamed));
+                    chosen = Some((rev, ack, renamed, rev_has_pos_only_move));
                     break;
                 }
                 Ok(None) => {
@@ -311,7 +320,7 @@ impl Session {
                 }
             }
         }
-        let Some((rev, ack, renamed)) = chosen else {
+        let Some((rev, ack, renamed, rev_has_pos_only_move)) = chosen else {
             let hdr = self.snapshot.header;
             if self.roots.is_empty() {
                 return None;
@@ -351,7 +360,7 @@ impl Session {
         let held = (self.engine.has_in_flight_dialog_commands()
             || !self.dialogs.deferred_invokers.is_empty())
         .then(|| std::mem::take(&mut self.host_commands));
-        self.encode_delta_with_ids(&rev, &renewed, &renamed, force_whole);
+        self.encode_delta_with_ids(&rev, &renewed, &renamed, force_whole, rev_has_pos_only_move);
         #[cfg(all(exact_native, exact_dialogs, exact_field_commands))]
         if let Some(commands) = held {
             self.host_commands = commands;
@@ -376,6 +385,14 @@ impl Session {
             whole,
             theme_only,
         };
+    }
+
+    /// Roll back an in-flight loan when copying the delta across the JNI boundary fails before
+    /// Kotlin ever receives the payload, so subsequent frames are not withheld indefinitely.
+    pub fn rollback_failed_take(&mut self) -> bool {
+        self.flight
+            .publication()
+            .is_some_and(|(seq, ack, _)| self.refuse_delta(seq, ack.revision, ack.generation))
     }
 
     /// Take the next pending delta AND immediately acknowledge it (hostless test helper).

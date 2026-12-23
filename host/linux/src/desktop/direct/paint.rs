@@ -1,5 +1,5 @@
 use super::*;
-use cairo::Context as Canvas;
+use cairo::{Context as Canvas, Format::Rgb24, ImageSurface};
 use exact_core_plan::lists::program::Snapshot;
 use pango::{shape_with_flags, ShapeFlags};
 use pangocairo::functions::{create_layout, show_layout};
@@ -22,11 +22,25 @@ fn ring(ctx: &Canvas, r: Rect) -> Result<(), String> {
     path(ctx, Rect::new(r.x + 1, r.y + 1, r.w - 2, r.h - 2));
     ctx.stroke().map_err(|e| e.to_string())
 }
+// Balance the opposite inset when there is room to keep the title centered.
+#[cfg(feature = "wayland-routes")]
+fn header_title(bar: Rect, back: i32) -> Rect {
+    let width = if bar.w >= 3 * back {
+        bar.w - 2 * back
+    } else {
+        bar.w - back
+    };
+    Rect::new(back, 0, width, bar.h)
+}
+
 fn layout(ctx: &Canvas) -> pango::Layout {
     let layout = create_layout(ctx);
     layout.set_font_description(Some(&pango::FontDescription::from_string("Sans 10")));
     layout.set_ellipsize(pango::EllipsizeMode::End);
     layout
+}
+fn control_layout(ctx: &Canvas, template: &mut Option<pango::Layout>) -> pango::Layout {
+    template.get_or_insert_with(|| layout(ctx)).copy()
 }
 fn caption(ctx: &Canvas, layout: &pango::Layout, r: Rect) {
     let (_, logical) = layout.pixel_extents();
@@ -38,13 +52,13 @@ fn caption(ctx: &Canvas, layout: &pango::Layout, r: Rect) {
 }
 
 pub(super) struct Field {
-    layout: pango::Layout,
+    pub(super) layout: pango::Layout,
     x: i32,
     y: i32,
 }
 
 // Pango identifies a cluster by its byte index and a trailing character count.
-fn cursor_byte(value: &str, index: i32, trailing: i32) -> Option<usize> {
+pub(super) fn cursor_byte(value: &str, index: i32, trailing: i32) -> Option<usize> {
     let mut tail = value.get(usize::try_from(index).ok()?..)?.chars();
     for _ in 0..usize::try_from(trailing).ok()? {
         tail.next()?;
@@ -63,10 +77,9 @@ fn committed_hit(
     if !displayed.is_char_boundary(i) {
         return None;
     }
-    if displayed == value {
-        return Some(i);
-    }
-    let (text, left, right) = mark?;
+    let Some((text, left, right)) = mark else {
+        return (displayed == value).then_some(i);
+    };
     if displayed.strip_prefix(&value[..left])?.strip_prefix(text)? != &value[right..] {
         return None;
     }
@@ -78,72 +91,66 @@ fn committed_hit(
     })
 }
 
-// Walk the shaped line once in visual order. A single accessible run
-// can describe either direction, but cannot describe a direction change.
-fn locate(run: &mut accesskit::Node, value: &str, layout: &pango::Layout, x: i32, y: i32) {
-    use accesskit::TextDirection;
-    if value.is_empty() || layout.text().as_str() != value {
-        return;
-    }
-    let rtl = layout.direction(0) == pango::Direction::Rtl;
-    let (_, r) = layout.extents();
-    let px = |i: i32| f64::from(i) / f64::from(pango::SCALE);
-    let x0 = f64::from(x) + px(r.x());
-    let y0 = f64::from(y) + px(r.y());
-    let mut positions = Vec::with_capacity(run.character_lengths().len());
-    let mut widths = Vec::with_capacity(run.character_lengths().len());
-    let mut bytes = value.char_indices();
-    let mut iter = layout.iter();
-    loop {
-        let next = if rtl { bytes.next_back() } else { bytes.next() };
-        if next.map(|(i, _)| i) != Some(iter.index() as usize) {
-            return;
-        }
-        let b = iter.char_extents();
-        let left = px(b.x()) - px(r.x());
-        let width = px(b.width());
-        let offset = if rtl {
-            px(r.width()) - left - width
-        } else {
-            left
-        };
-        positions.push(offset as f32);
-        widths.push(width as f32);
-        if !iter.next_char() {
-            break;
-        }
-    }
-    if bytes.next().is_some() {
-        return;
-    }
-    if rtl {
-        positions.reverse();
-        widths.reverse();
-    }
-    run.set_bounds(accesskit::Rect::new(
-        x0,
-        y0,
-        x0 + px(r.width()),
-        y0 + px(r.height()),
-    ));
-    run.set_text_direction(if rtl {
-        TextDirection::RightToLeft
-    } else {
-        TextDirection::LeftToRight
-    });
-    run.set_character_positions(positions);
-    run.set_character_widths(widths);
-}
-
-impl Model {
-    pub(super) fn locate_text(&self, target: Target, value: &str, run: &mut accesskit::Node) {
-        if let Some(field) = self.fields.borrow().get(&target) {
-            locate(run, value, &field.layout, field.x, field.y);
-        }
-    }
-}
-
+// Pango visits runs in visual order. Keep each run's direction and
+// restore logical byte order before assigning accessible identities.
 impl Field {
+    pub(super) fn locate(&self, value: &str) -> Option<Vec<(usize, accesskit::Node)>> {
+        use accesskit::TextDirection::{LeftToRight, RightToLeft};
+        use accesskit::{Node, Rect, Role};
+        let layout = &self.layout;
+        if value.is_empty() || layout.line_count() != 1 || layout.text().as_str() != value {
+            return None;
+        }
+        let mut iter = layout.iter();
+        let (_, r) = layout.extents();
+        let px = |i: i32| f64::from(i) / f64::from(pango::SCALE);
+        let top = f64::from(self.y) + px(r.y());
+        let bottom = top + px(r.height());
+        let screen = |i| f64::from(self.x) + px(i);
+        let mut runs = Vec::new();
+        let mut boxes = Vec::new();
+        for span in layout.line_readonly(0)?.runs() {
+            let item = span.item();
+            let rtl = item.analysis().level() % 2 == 1;
+            let start = item.offset() as usize;
+            let span = value.get(start..start + item.length() as usize)?;
+            let mut bytes = span.char_indices();
+            boxes.clear();
+            for _ in 0..item.num_chars() {
+                let at = if rtl { bytes.next_back() } else { bytes.next() }?.0 + start;
+                (iter.index() as usize == at).then_some(())?;
+                let b = iter.char_extents();
+                boxes.push((at, b.x(), b.width()));
+                iter.next_char();
+            }
+            if rtl {
+                boxes.reverse();
+            }
+            for chars in boxes.chunks(access::RUN) {
+                let last = chars.len() - 1;
+                let (a, b) = if rtl { (last, 0) } else { (0, last) };
+                let left = chars[a].1;
+                let right = chars[b].1 + chars[b].2;
+                let mut positions = Vec::with_capacity(chars.len());
+                let mut widths = Vec::with_capacity(chars.len());
+                for &(_, start, width) in chars {
+                    let end = start + width;
+                    let offset = if rtl { right - end } else { start - left };
+                    positions.push(px(offset) as f32);
+                    widths.push(px(width) as f32);
+                }
+                let mut run = Node::new(Role::TextRun);
+                run.set_bounds(Rect::new(screen(left), top, screen(right), bottom));
+                run.set_text_direction(if rtl { RightToLeft } else { LeftToRight });
+                run.set_character_positions(positions);
+                run.set_character_widths(widths);
+                runs.push((chars[0].0, run));
+            }
+        }
+        runs.sort_unstable_by_key(|r| r.0);
+        (runs.first()?.0 == 0).then_some(runs)
+    }
+
     fn hit(&self, editor: &Editor, x: f32) -> Option<usize> {
         let line = self.layout.line_readonly(0)?;
         let pos = line.x_to_index(((x - self.x as f32) * pango::SCALE as f32).round() as i32);
@@ -175,11 +182,7 @@ impl Model {
             .and_then(|field| field.hit(e, x));
         self.dirty |= e.cancel_mark();
         if let Some(i) = hit {
-            self.dirty |= i != e.cursor || (!extend && i != e.anchor);
-            e.cursor = i;
-            if !extend {
-                e.anchor = i;
-            }
+            self.dirty |= e.select(if extend { e.anchor } else { i }, i);
         }
     }
 
@@ -188,22 +191,22 @@ impl Model {
         ctx: &Canvas,
         c: &Control,
         r: Rect,
-        label: pango::Layout,
+        layout: pango::Layout,
     ) -> Result<(), String> {
         let editor = self.editor.as_ref().filter(|e| e.target == c.target);
-        label.set_single_paragraph_mode(true);
+        layout.set_single_paragraph_mode(true);
         let (cursor, anchor, visible) = match editor {
-            Some(e) => e.layout_text(&label),
+            Some(e) => e.layout_text(&layout),
             None => {
-                label.set_text(&c.title);
+                layout.set_text(self.field_value(c));
                 (0, 0, false)
             }
         };
-        let (_, logical) = label.pixel_extents();
+        let (_, logical) = layout.pixel_extents();
         let mut x = r.x + 8;
         let y = r.y + (r.h - logical.height()).div_euclid(2) - logical.y();
         if let Some(e) = editor {
-            let at = label.cursor_pos(cursor as i32).0.x() / pango::SCALE;
+            let at = layout.cursor_pos(cursor as i32).0.x() / pango::SCALE;
             let width = (r.w - 18).max(0);
             let end = (logical.width() - width).max(0);
             let scroll = e
@@ -214,7 +217,7 @@ impl Model {
             e.scroll.set(scroll);
             x -= scroll;
             if anchor != cursor {
-                if let Some(line) = label.line_readonly(0) {
+                if let Some(line) = layout.line_readonly(0) {
                     let a = anchor.min(cursor) as i32;
                     let b = anchor.max(cursor) as i32;
                     for range in line.x_ranges(a, b).chunks_exact(2) {
@@ -236,15 +239,10 @@ impl Model {
         }
         color(ctx, 0x202020ff);
         ctx.move_to(x as f64, y as f64);
-        show_layout(ctx, &label);
-        self.fields.borrow_mut().insert(
-            c.target,
-            Field {
-                layout: label,
-                x,
-                y,
-            },
-        );
+        show_layout(ctx, &layout);
+        self.fields
+            .borrow_mut()
+            .insert(c.target, Field { layout, x, y });
         Ok(())
     }
 }
@@ -261,6 +259,7 @@ fn covers(view: Rect, scale: u32, clip: Rect, top: i32, height: i32, count: usiz
 
 // Keep Pango's font, shaping and baseline. One item must cover every byte
 // the compiler allows in this class, with no font or direction change.
+#[derive(Clone)]
 struct Latin {
     item: pango::Item,
     glyphs: pango::GlyphString,
@@ -317,23 +316,40 @@ pub(super) struct Slot {
     serial: u32,
     bounded: Option<bool>,
 }
+fn row_slots(ctx: &Canvas, run: text::Run) -> impl FnMut() -> Slot + '_ {
+    let mut template = None;
+    move || {
+        let (label, latin) = template.get_or_insert_with(|| {
+            let label = layout(ctx);
+            label.set_attributes(Some(&run.attributes()));
+            let latin = Latin::new(&label, run);
+            label.set_text("");
+            (label, latin)
+        });
+        Slot {
+            layout: label.copy(),
+            run,
+            latin: latin.clone(),
+            serial: label.context().serial(),
+            bounded: None,
+        }
+    }
+}
+
 impl Slot {
     // A clipped redraw cannot add or remove ink in an adjacent row.
     // Check the shaped glyphs only when a buffer can actually be reused.
     fn fits(&mut self, height: i32) -> bool {
-        if self.serial != self.layout.context().serial() {
-            return false;
-        }
-        *self.bounded.get_or_insert_with(|| {
-            let Some(latin) = &mut self.latin else {
-                return false;
-            };
-            let (ink, _) = latin.glyphs.extents(&latin.item.analysis().font());
-            let baseline = (height - latin.height).div_euclid(2) as f64 + latin.baseline;
-            let y = baseline + f64::from(ink.y()) / f64::from(pango::SCALE);
-            let end = y + f64::from(ink.height()) / f64::from(pango::SCALE);
-            y >= 1. && end <= f64::from(height - 1)
-        })
+        self.serial == self.layout.context().serial()
+            && *self.bounded.get_or_insert_with(|| {
+                self.latin.as_mut().is_some_and(|latin| {
+                    let (ink, _) = latin.glyphs.extents(&latin.item.analysis().font());
+                    let baseline = (height - latin.height).div_euclid(2) as f64 + latin.baseline;
+                    let y = baseline + f64::from(ink.y()) / f64::from(pango::SCALE);
+                    let end = y + f64::from(ink.height()) / f64::from(pango::SCALE);
+                    y >= 1. && end <= f64::from(height - 1)
+                })
+            })
     }
 }
 
@@ -362,6 +378,48 @@ fn retained(overlap: Option<(i32, i32)>, row: Rect) -> bool {
     overlap.is_some_and(|(start, end)| row.y >= start && row.y + row.h <= end)
 }
 
+pub(super) enum Ground {
+    Solid([u8; 4]),
+    Image(ImageSurface),
+}
+
+impl Ground {
+    pub(super) fn new(background: Background, (w, h): (u32, u32)) -> Result<Self, String> {
+        let data = match background {
+            Background::Pixels(p) => match p.as_slice().try_into() {
+                Ok(pixel) => return Ok(Self::Solid(pixel)),
+                Err(_) => p,
+            },
+            Background::Fills(fills) => {
+                let mut dest = crate::Frame::new(w, h, 0xffffffff);
+                for q in fills.iter() {
+                    q.rasterize(&mut dest);
+                }
+                bytemuck::cast_slice(&dest.pixels).to_vec()
+            }
+        };
+        if data.len() != (w as usize) * (h as usize) * 4 {
+            return Err("ground size mismatch".into());
+        }
+        ImageSurface::create_for_data(data, Rgb24, w as i32, h as i32, w as i32 * 4)
+            .map(Self::Image)
+            .map_err(|e| e.to_string())
+    }
+    fn paint(&self, ctx: &Canvas, top: i32) -> Result<(), String> {
+        match self {
+            Ground::Solid(pixel) => color(ctx, u32::from_ne_bytes(*pixel) << 8 | 255),
+            Ground::Image(image) => {
+                ctx.set_source_surface(image, 0., f64::from(top))
+                    .map_err(|e| e.to_string())?;
+                // The filter can sample beyond the image. Keep the edge opaque
+                // so the result never depends on the previous buffer contents.
+                ctx.source().set_extend(cairo::Extend::Pad);
+            }
+        }
+        ctx.paint().map_err(|e| e.to_string())
+    }
+}
+
 impl Model {
     fn rows(
         &self,
@@ -377,35 +435,18 @@ impl Model {
         let mut slots = self.labels.borrow_mut();
         let count = ((r.h + h - 1) / h + 1) as usize;
         slots.resize_with(count, || None);
+        let mut next = row_slots(ctx, run);
         for i in data.visible(top, r.h) {
             let row = Rect::new(r.x, r.y + i as i32 * h - top, r.w, h);
             if retained(overlap, row) {
                 continue;
             }
             fill(ctx, row, data.fill(i))?;
-            let item = &data.rows[i];
+            let item = data.rows.at(i);
             let place = &mut slots[i % count];
-            if place
-                .as_ref()
-                .is_some_and(|s| s.run != run || s.serial != s.layout.context().serial())
-            {
-                *place = None;
-            }
-            let slot = place.get_or_insert_with(|| {
-                let layout = layout(ctx);
-                layout.set_attributes(Some(&run.attributes()));
-                let latin = Latin::new(&layout, run);
-                layout.set_text("");
-                let serial = layout.context().serial();
-                Slot {
-                    layout,
-                    run,
-                    latin,
-                    serial,
-                    bounded: None,
-                }
-            });
-            let title = &item.caption;
+            place.take_if(|s| s.run != run || s.serial != s.layout.context().serial());
+            let slot = place.get_or_insert_with(&mut next);
+            let title = item.caption;
             let changed = slot.layout.text().as_str() != title;
             if changed {
                 slot.layout.set_text(title);
@@ -442,42 +483,37 @@ impl Model {
             ))
         .then_some((top, data.height))
     }
-    fn base(&self, ctx: &Canvas) -> Result<(), String> {
-        let (w, h) = self.frame.size;
-        let data = match &self.ground {
-            Some(Background::Pixels(p)) if p.len() == 4 => {
-                let rgb = u32::from_ne_bytes(p[..].try_into().unwrap());
-                color(ctx, rgb << 8 | 255);
-                return ctx.paint().map_err(|e| e.to_string());
-            }
-            Some(Background::Pixels(p)) => p.clone(),
-            Some(Background::Fills(f)) => {
-                let mut dest = crate::Frame::new(w, h, 0xffffffff);
-                for q in f {
-                    q.rasterize(&mut dest);
-                }
-                dest.pixels.iter().flat_map(|p| p.to_ne_bytes()).collect()
-            }
-            None => {
-                color(ctx, 0xffffffff);
-                return ctx.paint().map_err(|e| e.to_string());
-            }
+    #[cfg(feature = "wayland-routes")]
+    fn draw_header(&self, ctx: &Canvas) -> Result<(), String> {
+        let w = self.viewport.0 as i32;
+        let h = self.bar_height();
+        let bar = Rect::new(0, 0, w, h);
+        fill(ctx, bar, 0xf1f2f4ff)?;
+        let label = layout(ctx);
+        let draw = |text: &str, r: Rect| {
+            ctx.save().map_err(|e| e.to_string())?;
+            path(ctx, r);
+            ctx.clip();
+            label.set_width(r.w.saturating_mul(pango::SCALE));
+            label.set_text(text);
+            caption(ctx, &label, r);
+            ctx.restore().map_err(|e| e.to_string())
         };
-        if data.len() != (w as usize) * (h as usize) * 4 {
-            return Err("ground size mismatch".into());
+        let mut title = bar;
+        if let Some((hit, rect)) = self.back_button() {
+            fill(ctx, rect, 0xe0e6efff)?;
+            draw("Back", rect)?;
+            if self.focused == Some(hit) {
+                ring(ctx, rect)?;
+            }
+            title = header_title(bar, rect.w);
         }
-        let image = cairo::ImageSurface::create_for_data(
-            data,
-            cairo::Format::Rgb24,
-            w as i32,
-            h as i32,
-            w as i32 * 4,
-        )
-        .map_err(|e| e.to_string())?;
-        ctx.set_source_surface(image, 0., 0.)
-            .map_err(|e| e.to_string())?;
-        ctx.paint().map_err(|e| e.to_string())
+        if !title.is_empty() {
+            draw(self.frame.title.as_deref().unwrap_or(&self.name), title)?;
+        }
+        Ok(())
     }
+
     fn draw(&self, ctx: &Canvas, covered: bool, overlap: Option<(i32, i32)>) -> Result<(), String> {
         if let Some(first) = &self.first {
             color(ctx, 0xffffffff);
@@ -496,9 +532,14 @@ impl Model {
             return ctx.status().map_err(|e| e.to_string());
         }
         if !covered {
-            self.base(ctx)?;
+            self.ground.paint(ctx, self.bar_height())?;
+        }
+        #[cfg(feature = "wayland-routes")]
+        if self.routed {
+            self.draw_header(ctx)?;
         }
         self.fields.borrow_mut().clear();
+        let mut template = None;
         for p in &self.placed {
             if p.clip.w <= 0 || p.clip.h <= 0 {
                 continue;
@@ -533,7 +574,7 @@ impl Model {
                 };
                 self.rows(ctx, r, program, run.whole(), Some(c.target), overlap)?;
             } else if !c.title.is_empty() || c.kind == Kind::Field {
-                let label = layout(ctx);
+                let label = control_layout(ctx, &mut template);
                 label.set_attributes(Some(&text::attrs(c)));
                 if c.kind == Kind::Field {
                     self.draw_field(ctx, c, r, label)?;
@@ -557,7 +598,12 @@ impl Model {
         }
         ctx.status().map_err(|e| e.to_string())
     }
-    pub fn write(&self, page: &mut [u8], previous: Option<i32>) -> Result<Option<i32>, String> {
+    pub fn write(
+        &self,
+        page: &mut [u8],
+        previous: Option<i32>,
+        damage: Option<Rect>,
+    ) -> Result<Option<i32>, String> {
         let (w, h) = self.physical()?;
         if page.len() != (w as usize) * (h as usize) * 4 {
             return Err("buffer size mismatch".into());
@@ -578,9 +624,9 @@ impl Model {
         // SAFETY: the image and canvas stay local and drop before commit. Cached
         // Pango layouts retain text and font data only.
         let surface = unsafe {
-            cairo::ImageSurface::create_for_data_unsafe(
+            ImageSurface::create_for_data_unsafe(
                 page.as_mut_ptr(),
-                cairo::Format::Rgb24,
+                Rgb24,
                 w as i32,
                 h as i32,
                 w as i32 * 4,
@@ -588,6 +634,10 @@ impl Model {
         }
         .map_err(|e| e.to_string())?;
         let ctx = Canvas::new(&surface).map_err(|e| e.to_string())?;
+        if let Some(area) = damage {
+            path(&ctx, area);
+            ctx.clip();
+        }
         ctx.scale(
             w as f64 / self.viewport.0 as f64,
             h as f64 / self.viewport.1 as f64,

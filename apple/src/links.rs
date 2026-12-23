@@ -176,30 +176,16 @@ pub unsafe extern "C" fn exact_links_create_deferred() -> *mut c_void {
 
 #[cfg(not(exact_core_product))]
 macro_rules! exports {
-    (@one request requests => requests) => {
-        #[cfg(test)]
-        pub mod requests {
-            use super::*;
-            pub unsafe fn select(raw: *mut c_void) {
-                (*raw.cast::<FixedRegistry>()).select_requests();
-            }
-        }
-    };
-    (@one request requests_account => requests) => {
-        #[cfg(test)]
-        pub mod requests_account {
-            use super::*;
-            pub unsafe fn select(raw: *mut c_void) {
-                (*raw.cast::<FixedRegistry>()).select_account_requests();
-            }
-        }
-    };
+    (@request requests $links:ident) => { $links.select_requests() };
+    (@request requests_account $links:ident) => { $links.select_account_requests() };
+    (@request transport $links:ident) => { $links.transport = true };
     (@one request $name:ident => $field:ident) => {
         #[cfg(test)]
         pub mod $name {
             use super::*;
             pub unsafe fn select(raw: *mut c_void) {
-                (*raw.cast::<FixedRegistry>()).transport = true;
+                let links = &mut *raw.cast::<FixedRegistry>();
+                exports!(@request $name links);
             }
         }
     };

@@ -111,7 +111,7 @@ impl<'a> ModelRecord<'a> {
             section
         });
         let record = Self { sections };
-        for v in sections[0].chunks_exact(VERTEX) {
+        for v in sections[0].as_chunks::<VERTEX>().0 {
             let finite = [0, 4, 8, 12, 16, 20, 28, 32]
                 .into_iter()
                 .all(|at| float(v, at).is_finite());
@@ -137,17 +137,15 @@ impl<'a> ModelRecord<'a> {
             }
             next = ends.map(|v| v as u32);
             let indices = &sections[1][p.indices[0] as usize * 4..next[1] as usize * 4];
-            if indices
-                .chunks_exact(4)
-                .any(|b| u32_at(b, 0) >= p.vertices[1])
-            {
+            let (words, _) = indices.as_chunks::<4>();
+            if words.iter().any(|b| u32_at(b, 0) >= p.vertices[1]) {
                 return Err(Refused::Index);
             }
             if !p.bounds.iter().flatten().all(|f| f.is_finite()) {
                 return Err(Refused::Field);
             }
             let vertices = &sections[0][p.vertices[0] as usize * VERTEX..next[0] as usize * VERTEX];
-            for v in vertices.chunks_exact(VERTEX) {
+            for v in vertices.as_chunks::<VERTEX>().0 {
                 if (0..3).any(|j| !(p.bounds[0][j]..=p.bounds[1][j]).contains(&float(v, j * 4))) {
                     return Err(Refused::Rect);
                 }

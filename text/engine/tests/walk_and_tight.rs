@@ -330,6 +330,62 @@ fn glyphless_walker_matches_line_job_bit_for_bit_across_corpus() {
 }
 
 #[test]
+fn an_oversized_atomic_can_fit_with_the_next_signed_advance() {
+    for (widths, ends) in [
+        (&[50., -10.][..], &[2][..]),
+        (&[50., -10. + FIT_ALLOWANCE], &[2]),
+        (&[50., -10. + 2. * FIT_ALLOWANCE], &[1, 2]),
+        (&[50., -9.], &[1, 2]),
+        (&[50., -5., -5.], &[1, 3]),
+        (&[30., 20., -10.], &[1, 3]),
+        (&[40., 50., -10.], &[1, 3]),
+    ] {
+        let mut items = Items::default();
+        for (i, &width) in widths.iter().enumerate() {
+            items.push(
+                ItemKind::AtomicInline {
+                    node: NodeKey {
+                        index: i as u32,
+                        generation: 0,
+                    },
+                    width: px(width),
+                    height: px(6.),
+                    baseline: px(6.),
+                    vertical_align: VerticalAlign::Baseline,
+                    out_of_flow: false,
+                },
+                i..i + 1,
+                0,
+            );
+        }
+        let mut shaper = DeterministicShaper { em: 10. };
+        let settings = Settings {
+            width: px(40.),
+            ..Settings::default()
+        };
+        let mut p = Prepared::new(&items, &[TextStyle::default()], settings, &mut shaper).unwrap();
+        let lines = p.layout(&mut shaper, None);
+        let cuts: Vec<_> = lines.iter().map(|line| line.source.end).collect();
+        assert_eq!(cuts, ends, "{widths:?}");
+        assert_walk_matches_layout(&p, p.offer(), &mut shaper, "signed outer widths");
+        let mut job = p.job();
+        let mut stepped = Vec::new();
+        loop {
+            match job.next(&p, &mut shaper, None, &mut Budget::new(1)) {
+                std::task::Poll::Pending => continue,
+                std::task::Poll::Ready(Some(line)) => stepped.push(line),
+                std::task::Poll::Ready(None) => break,
+            }
+        }
+        assert_eq!(stepped, lines);
+        p.set_filter(BreakFilter::MinContent);
+        assert_eq!(p.layout(&mut shaper, None)[0].source.end, 1);
+        p.set_filter(BreakFilter::MaxContent);
+        assert_eq!(p.layout(&mut shaper, None)[0].source.end, widths.len());
+    }
+}
+
+#[test]
 fn shaper_free_walker_returns_estimated_on_unsafe_and_refuses_seeded_false_exact() {
     let styles = [TextStyle::default()];
 

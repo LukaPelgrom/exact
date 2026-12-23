@@ -76,9 +76,17 @@ component App:
 #[test]
 fn shared_windows_defer_both_open_paths_for_the_first_scheme() {
     let mut config = MacosAppConfig::defaults_for("Windows");
-    for field in ["prefersColorScheme", "prefersContrast"] {
+    for (field, ty, reads) in [
+        ("prefersColorScheme", "string", true),
+        ("prefersContrast", "string", false),
+        ("safeAreaTop", "number", true),
+        ("safeAreaRight", "number", true),
+        ("safeAreaBottom", "number", true),
+        ("safeAreaLeft", "number", true),
+        ("width", "number", false),
+    ] {
         let plan = contract::compile(&format!(
-            r#"type Sample = {{ {field}: string }}
+            r#"type Sample = {{ {field}: {ty} }}
 routes nav:
   home "/"
   note "/note" window=reuse
@@ -86,7 +94,7 @@ component App:
   resource vp = exactViewport() as shape Sample
   view:
     column:
-      text vp.{field}
+      text `${{vp.{field}}}`
       list virtualized=true height=200:
         for i in range(80) key=i:
           text i
@@ -99,8 +107,11 @@ component App:
             assert!(selected.multi_window && selected.captured.is_some());
             assert_eq!(selected.worker_engine, worker);
             let (_, swift) = emit_links(&selected);
-            let eager = !worker && field != "prefersColorScheme";
-            assert!(swift.contains(&format!("let macWindowOpensAtCreation = {eager}")));
+            let eager = !worker && !reads;
+            assert!(
+                swift.contains(&format!("let macWindowOpensAtCreation = {eager}")),
+                "{field}, worker {worker}"
+            );
             if !worker {
                 assert!(swift.contains("macWindowOpensAtCreation ? Array(url.utf8) : []"));
                 assert!(swift.contains("appLinks(macWindowOpensAtCreation)"));

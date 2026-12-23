@@ -5,13 +5,7 @@ use sha2::{Digest, Sha256};
 
 /// `sha256:` and the hex digest of `bytes`.
 pub fn revision(bytes: &[u8]) -> String {
-    let digest = Sha256::digest(bytes);
-    let mut out = String::with_capacity(7 + 64);
-    out.push_str("sha256:");
-    for byte in digest {
-        out.push_str(&format!("{byte:02x}"));
-    }
-    out
+    format!("sha256:{:x}", Sha256::digest(bytes))
 }
 
 #[cfg(test)]

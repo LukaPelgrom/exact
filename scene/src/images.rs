@@ -18,7 +18,12 @@ use std::collections::BTreeMap;
 mod apply_work;
 #[cfg(any(not(target_os = "ios"), exact_native))]
 mod entry_index;
-#[path = "producer.rs"]
+#[cfg(not(exact_core_no_std))]
+mod placement;
+#[cfg(not(exact_core_no_std))]
+pub use placement::Placement;
+#[cfg(exact_native)]
+mod positions;
 mod producer;
 #[path = "read.rs"]
 mod read;

@@ -7,6 +7,7 @@ void probe_cover(void);
 int probe_owner_calls(void);
 int probe_second_calls(void);
 float probe_owner_keyboard(void);
+float probe_first_top(void);
 float probe_min_left(void);
 float probe_min_right(void);
 ExactOwnerSample probe_owner(void);

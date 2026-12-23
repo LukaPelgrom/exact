@@ -579,7 +579,7 @@ fn moving_edge_keeps_the_controller_and_scroll_reader_while_the_policy_changes()
         assert_eq!(mounted(&mut engine, &scene, "moving-edge-root"), route);
         assert_eq!(mounted(&mut engine, &scene, "moving-edge-scroll"), list);
         let chrome = scene.row::<Chrome>(route.node).unwrap().0;
-        assert_eq!((chrome.large, chrome.scroll), (1, list.node));
+        assert_eq!((chrome.title_mode, chrome.scroll), (1, list.node));
         let data = scene
             .row::<NativeViewData>(route.node)
             .unwrap()
@@ -596,5 +596,263 @@ fn moving_edge_keeps_the_controller_and_scroll_reader_while_the_policy_changes()
             );
         }
         assert!(scene.row::<NativeViewData>(list.node).is_none());
+    }
+}
+
+#[cfg(exact_native)]
+#[test]
+fn duo_status_bar_toggles_on_the_same_controller_and_scroll_view() {
+    use exact_engine_api::Event;
+    use exact_scene::{Chrome, SystemBars};
+
+    let path =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../apps/duo-lab/app.contract");
+    let plan = contract::compile_path(&path).unwrap();
+    let mut engine = grouped::uikit(&plan, host(sample_at(466., 678.).viewport()));
+    engine.open("/combos").unwrap();
+    let mut scene = Snapshot::default();
+    sync_snapshot(&mut engine, &mut scene);
+    let node = node_id(&mut engine, "open-status-bar");
+    engine.post(Event::Press { node });
+    assert_eq!(engine.run(), Verdict::Accepted);
+    sync_snapshot(&mut engine, &mut scene);
+    let route = mounted(&mut engine, &scene, "status-bar-root");
+    let scroll = mounted(&mut engine, &scene, "status-bar-scroll");
+    for (step, visibility) in [1, 2, 1].into_iter().enumerate() {
+        if step > 0 {
+            let node = node_id(&mut engine, "status-bar-toggle");
+            engine.post(Event::Press { node });
+            assert_eq!(engine.run(), Verdict::Accepted);
+            sync_snapshot(&mut engine, &mut scene);
+        }
+        assert_eq!(engine.url(), "/safe-areas/status-bar");
+        assert_eq!(mounted(&mut engine, &scene, "status-bar-root"), route);
+        assert_eq!(mounted(&mut engine, &scene, "status-bar-scroll"), scroll);
+        let chrome = scene.row::<Chrome>(route.node).unwrap().0;
+        assert_eq!((chrome.title_mode, chrome.scroll), (0, scroll.node));
+        assert_eq!(
+            scene.row::<SystemBars>(route.node).unwrap().0.visibility,
+            visibility
+        );
+    }
+}
+
+#[cfg(exact_native)]
+#[test]
+fn duo_more_reads_the_nearest_kind_as_containment_changes() {
+    use exact_core_plan::NativeBand;
+    use exact_engine_api::Event;
+
+    let path =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../apps/duo-lab/app.contract");
+    let plan = contract::compile_path(&path).unwrap();
+    let mut engine = grouped::uikit(&plan, host(sample_at(466., 678.).viewport()));
+    engine.open("/combos").unwrap();
+    let mut scene = Snapshot::default();
+    sync_snapshot(&mut engine, &mut scene);
+    let node = node_id(&mut engine, "open-more");
+    engine.post(Event::Press { node });
+    assert_eq!(engine.run(), Verdict::Accepted);
+    sync_snapshot(&mut engine, &mut scene);
+    assert_eq!(engine.url(), "/safe-areas/more");
+    let owner = mounted(&mut engine, &scene, "more-root");
+    for id in [
+        "more-navigation-entry",
+        "more-tab-entry",
+        "more-navigation-insets",
+        "more-tab-insets",
+    ] {
+        assert_eq!(node_text(&mut engine, &scene, id), "Unavailable");
+    }
+    let sample = OwnerSample {
+        width: 466.,
+        height: 678.,
+        cover: 1,
+        safe_area: SafeAreaInsets {
+            top: 82.,
+            bottom: 34.,
+            ..Default::default()
+        },
+    };
+    let band = |kinds, top, bottom| NativeBand {
+        kinds,
+        insets: [top, 0., bottom, 0.],
+        frame: [0., 0., 466., 678.],
+        available: 1,
+        ..Default::default()
+    };
+    let page = band(0, 82., 34.);
+    let stack = band(1, 0., 61.);
+    let tab = band(2, 17., 34.);
+    let slot = band(0, 9., 7.);
+    let more = band(1, 54., 75.);
+    for (chain, index, navigation) in [
+        (vec![page, stack, tab], "3", "0  0  61  0"),
+        (vec![page, stack, slot, more, tab], "5", "0  0  61  0"),
+        (vec![page, band(1, 20., 0.), slot, tab], "4", "20  0  0  0"),
+        (
+            vec![
+                page,
+                NativeBand {
+                    kinds: 1,
+                    ..Default::default()
+                },
+                more,
+                tab,
+            ],
+            "4",
+            "Unavailable",
+        ),
+    ] {
+        assert_eq!(
+            engine.update_controller_chain(
+                owner,
+                sample,
+                None,
+                [0.; 2],
+                Default::default(),
+                &chain
+            ),
+            Verdict::Accepted
+        );
+        sync_snapshot(&mut engine, &mut scene);
+        assert_eq!(mounted(&mut engine, &scene, "more-root"), owner);
+        for (name, expected) in [
+            ("more-navigation-entry", "2"),
+            ("more-tab-entry", index),
+            ("more-navigation-insets", navigation),
+            ("more-tab-insets", "17  0  34  0"),
+        ] {
+            assert_eq!(node_text(&mut engine, &scene, name), expected, "{name}");
+        }
+    }
+}
+
+#[test]
+fn duo_geometry_reads_the_content_root_and_stops_self_measurement() {
+    let path =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../apps/duo-lab/app.contract");
+    let plan = contract::compile_path(&path).unwrap();
+    let mut engine = grouped::uikit(&plan, host(sample_at(951., 669.).viewport()));
+    let mut scene = Snapshot::default();
+    engine.open("/combos").unwrap();
+    sync_snapshot(&mut engine, &mut scene);
+    let press = |e: &mut CoreEngine, s: &mut Snapshot, id: &str| {
+        let node = node_id(e, id);
+        assert_eq!(
+            e.post(exact_engine_api::Event::Press { node }),
+            Verdict::Queued
+        );
+        assert_eq!(e.run(), Verdict::Accepted);
+        sync_snapshot(e, s);
+    };
+    press(&mut engine, &mut scene, "open-geometry");
+    assert_eq!(engine.url(), "/safe-areas/geometry");
+    let page = mounted(&mut engine, &scene, "screen-sa-geometry");
+    let units = mounted(&mut engine, &scene, "sa-geometry-units");
+    // Keep the window fixed. Change only the page, then only its right edge.
+    for (width, right) in [
+        (951., 84.),
+        (300., 0.),
+        (584., 84.),
+        (584., 85.),
+        (951., 84.),
+    ] {
+        let sample = OwnerSample {
+            width,
+            height: 669.,
+            cover: 0,
+            safe_area: SafeAreaInsets {
+                top: 82.,
+                right,
+                bottom: 34.,
+                left: 0.,
+            },
+        };
+        assert_eq!(engine.update_owner(page, Some(sample)), Verdict::Accepted);
+        sync_snapshot(&mut engine, &mut scene);
+        assert_eq!(mounted(&mut engine, &scene, "sa-geometry-units"), units);
+        let (_, _, w, h) = node_frame(&mut engine, &scene, "sa-geometry-units");
+        assert_eq!(w, (width - right) / 2.);
+        assert!((h - 55.3).abs() < 1. / 64., "height {h}");
+        for id in ["sa-geometry-units-verdict", "sa-geometry-spaces-verdict"] {
+            assert_eq!(
+                node_text(&mut engine, &scene, id),
+                "as expected",
+                "{id} at {width} - {right}"
+            );
+        }
+        let wide = width - right >= 500.;
+        let (x, y, ..) = node_frame(&mut engine, &scene, "sa-geometry-chip-Folds");
+        let (u, v, ..) = node_frame(&mut engine, &scene, "sa-geometry-chip-Bands");
+        assert_eq!((u > x, v > y), (wide, !wide));
+        assert_eq!(engine.update_owner(page, Some(sample)), Verdict::Idle);
+        assert!(engine.take_revision().unwrap().is_none());
+    }
+    press(&mut engine, &mut scene, "sa-geometry-measure");
+    let value = node_text(&mut engine, &scene, "sa-geometry-window");
+    let (_, page_top, ..) = node_frame(&mut engine, &scene, "screen-sa-geometry");
+    let (_, port_top, ..) = node_frame(&mut engine, &scene, "sa-geometry-scroll");
+    assert!(
+        value.starts_with(&format!(
+            "Viewport at tap  16, {}\n",
+            page_top + port_top + 16.
+        )),
+        "{value}"
+    );
+    press(&mut engine, &mut scene, "sa-geometry-loop");
+    assert_eq!(node_frame(&mut engine, &scene, "sa-geometry-grower").2, 9.);
+    assert!(engine.take_revision().unwrap().is_none());
+    press(&mut engine, &mut scene, "sa-geometry-next");
+    assert_eq!(node_frame(&mut engine, &scene, "sa-geometry-grower").2, 17.);
+    assert!(engine.take_revision().unwrap().is_none());
+}
+
+#[cfg(all(exact_native, exact_hatches))]
+#[test]
+fn duo_filter_bar_reserves_only_its_height_for_the_selected_list() {
+    use exact_engine_api::Event;
+    use exact_scene::{Chrome, Hatch, Host, Tier};
+    let path =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../apps/duo-lab/app.contract");
+    let plan = contract::compile_path(&path).unwrap();
+    let mut engine = grouped::uikit(&plan, host(sample_at(466., 678.).viewport()));
+    engine.open("/safe-areas/bars").unwrap();
+    let mut scene = Snapshot::default();
+    sync_snapshot(&mut engine, &mut scene);
+    let page = mounted(&mut engine, &scene, "screen-bars");
+    let list = mounted(&mut engine, &scene, "bars-list");
+    let bar = mounted(&mut engine, &scene, "bars-filters");
+    for (button, depth, edge) in [
+        (None, 52., "top"),
+        (Some("bars-expand"), 88., "top"),
+        (Some("bars-toggle"), 88., "none"),
+        (Some("bars-toggle"), 88., "top"),
+        (Some("bars-expand"), 52., "top"),
+    ] {
+        if let Some(name) = button {
+            let node = node_id(&mut engine, name);
+            engine.post(Event::Press { node });
+            assert_eq!(engine.run(), Verdict::Accepted);
+            sync_snapshot(&mut engine, &mut scene);
+        }
+        assert_eq!(mounted(&mut engine, &scene, "bars-list"), list);
+        assert_eq!(scene.row::<Chrome>(page.node).unwrap().0.scroll, list.node);
+        let terms = engine
+            .scroll_terms(scene.header.revision, list.node)
+            .unwrap();
+        assert_eq!(terms.overlap.top, depth);
+        assert_eq!(scene.tier(bar.node, Host::Uikit), Some(Tier::View));
+        let data = scene
+            .row::<Hatch>(bar.node)
+            .expect("mounted bar binding")
+            .1
+            .strip_prefix("scroll-edge-bar\0")
+            .unwrap();
+        assert_eq!(
+            exact_core_eval::native_props::string_property(data, "edge").as_deref(),
+            Some(edge)
+        );
+        assert!(scene.row::<Hatch>(list.node).is_none());
     }
 }

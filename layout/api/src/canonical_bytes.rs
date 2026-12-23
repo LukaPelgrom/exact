@@ -71,6 +71,11 @@ impl<T: Encode> Encode for [T] {
         }
     }
 }
+impl<T: Encode, const N: usize> Encode for [T; N] {
+    fn encode(&self, out: &mut Vec<u8>) {
+        self.as_slice().encode(out)
+    }
+}
 impl<T: Encode> Encode for Vec<T> {
     fn encode(&self, out: &mut Vec<u8>) {
         self.as_slice().encode(out)
@@ -120,7 +125,8 @@ record!(OutOfFlow {
 record!(StaticPositionRect { size, align });
 record!(PositioningContainer {
     padding_box,
-    writing
+    writing,
+    scrolls
 });
 record!(ExclusionRect { rect, side });
 record!(ExclusionSpace { rects });
@@ -136,6 +142,9 @@ record!(ConstraintSpace {
     ignore_own_bounds,
     layout_root,
     new_formatting_context,
+    leading_margin_only,
+    margin_origin,
+    adjoining_floats,
     margin_strut,
     bfc_offset,
     clearance_floor,

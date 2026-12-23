@@ -1056,3 +1056,5 @@ mod tests {
         assert_eq!(out.value_bytes, exact_plan::Value::Number(1.0).to_bytes());
     }
 }
+
+exact_plan::link_ibex_url! { pub(crate) mod url; }

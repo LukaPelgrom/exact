@@ -1,6 +1,53 @@
 use super::*;
 
 #[test]
+fn a_paragraph_can_move_float_groups_without_changing_local_stretch_offsets() {
+    let page = r#"<p>Check the boxes below.</p>
+        <div style="position:relative;width:140px;height:80px">
+            <div style="float:right;width:40px;height:27px"></div>
+            <div class="item" style="width:100px;height:stretch;display:flow-root;margin-top:42px"
+                 data-expected-height="80" data-offset-y="0"></div>
+        </div>
+        <div style="position:relative;width:140px;height:80px">
+            <div style="float:left;width:40px;height:27px"></div>
+            <div class="item" style="width:100px;height:stretch;clear:left;margin-top:42px"
+                 data-expected-height="80" data-offset-y="27"></div>
+        </div>"#;
+    let check = "<script>checkLayout('.item')</script>";
+    let result = fixture(page, check, crate::seeds::HARNESS);
+    assert!(
+        matches!(result.outcome, Outcome::Matched),
+        "{:?}",
+        result.outcome
+    );
+    assert_eq!(
+        (result.reading.elements, result.reading.expectations),
+        (2, 4)
+    );
+    assert!(result.html.unwrap().contains("Check the boxes below."));
+    let wider = page.replacen("100px", "101px", 1);
+    let wrong = fixture(&wider, check, crate::seeds::HARNESS);
+    assert!(matches!(wrong.outcome, Outcome::Differs(d)
+        if d.attribute == "data-offset-y" && d.got == "27"));
+    for dependent in [
+        page.replace("position:relative", "position:static"),
+        page.replace("height:27px", "height:81px"),
+        page.replace("width:40px", "width:141px"),
+        page.replace("height:27px", "height:27px;padding-bottom:60px"),
+        page.replace("height:80px", "height:80px;max-height:26px"),
+        page.replace("margin-top:42px", "margin-top:-42px"),
+        page.replace("data-offset-y", "data-expected-client-height"),
+        page.replace(
+            "<div style=\"position",
+            "<div data-offset-y=\"0\" style=\"position",
+        ),
+        page.replace("<p>", r#"<p data-expected-height="18">"#),
+    ] {
+        refuse(&dependent, check, "font");
+    }
+}
+
+#[test]
 fn a_ratio_limits_a_definite_stretch_after_margin_collapse() {
     for display in ["block", "flow-root", "flex", "grid"] {
         for (limits, height) in [

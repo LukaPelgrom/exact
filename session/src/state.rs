@@ -273,6 +273,7 @@ pub(crate) struct State<E: Engine> {
     /// Released and cancelled since an engine client's last take.
     work: Vec<Seen>,
     test_work: Option<Vec<Seen>>,
+    browsers: BTreeSet<Ticket>,
     /// Some until the first data wait in a test that opens with `before data`.
     deferred: Option<Vec<(CapabilityInfo, Reply)>>,
     pending_failures: Option<Result<Vec<api::TestFailure>, String>>,
@@ -338,6 +339,7 @@ impl<E: Carries + crate::Resolved + crate::Provenance> State<E> {
             authorization_counts: std::cell::Cell::new([0; 4]),
             work: vec![],
             test_work: None,
+            browsers: BTreeSet::new(),
             deferred: None,
             pending_failures: None,
             cancelled: vec![],
@@ -504,6 +506,17 @@ impl<E: Carries + crate::Resolved + crate::Provenance> State<E> {
                         .and_then(|()| self.engine.test_matches(&path, &comparison)),
                 ));
             }
+            Op::TestPointerMount(_) | Op::TestDismissBrowser if self.require_test().is_err() => {
+                return Ok(Answer::Verdict(Verdict::AppRefused));
+            }
+            Op::TestPointerMount(node) => {
+                return Ok(self
+                    .engine
+                    .read_engine()
+                    .pointer_mount(node)
+                    .map_or_else(Answer::Verdict, Answer::TestPointerMount));
+            }
+            Op::TestDismissBrowser => Answer::Verdict(self.dismiss_browser()),
             Op::TestFailures => return Ok(Answer::TestFailures(self.test_failures())),
             Op::Screen => Answer::Screen(self.engine.screen()),
             Op::ImageNodes => {
@@ -827,39 +840,6 @@ impl<E: Carries + crate::Resolved + crate::Provenance> State<E> {
             })
             .collect()
     }
-    /// Only a test inspecting the initial screen may read through outstanding calls.
-    pub fn waiting_for_calls(&self) -> bool {
-        self.deferred.is_none() && self.books.outstanding.iter().any(|t| self.books.is_call(t))
-    }
-    /// Deliver only to the verified release the carrier was asked for.
-    pub fn called(&mut self, epoch: u64, ticket: Ticket, reply: Reply) -> bool {
-        let Some((capability, seen)) = self.books.held.get(&ticket) else {
-            return false;
-        };
-        if seen.capability.generation != epoch
-            || seen.method != CALL
-            || !self.dispatched_calls.contains(&ticket)
-        {
-            return false;
-        }
-        let live = self.books.outstanding.contains(&ticket);
-        #[cfg(test)]
-        let live = live || self.seed == Some(crate::calls_tests::Seed::AppliesLate);
-        if !live {
-            if self.books.retired.contains(&ticket) {
-                // This is the carrier's completed execution. Keep its outcome for a
-                // rewind of that release. A retired answer has no delivery journal entry.
-                self.saved_calls.entry(ticket).or_insert(reply);
-            }
-            return false;
-        }
-        if let Some(pending) = &mut self.deferred {
-            pending.push((seen.capability.clone(), reply));
-            return false;
-        }
-        self.land(ticket, capability.clone(), reply);
-        true
-    }
     /// Deliver what the partition's writer answered, and journal the turns it caused.
     pub fn collected(&mut self) {
         self.engine.collected();
@@ -1156,6 +1136,8 @@ impl<E: Carries + crate::Resolved + crate::Provenance> State<E> {
         }
         self.dispatched_calls
             .retain(|ticket| books.held.contains_key(ticket));
+        self.browsers
+            .retain(|ticket| books.outstanding.contains(ticket));
         self.asked = books
             .outstanding
             .iter()

@@ -1,9 +1,18 @@
 use super::{
-    atomic, css_whitespace, inline, parity, BoxStyle, Build, Child, ClearSide, Display, Document,
-    FloatSide, FontStyle, LengthValue, LineHeight, Position, Resolved, VerticalAlign, WhiteSpace,
-    Writing,
+    atomic, flow::only_child, inline, parity, BoxStyle, Build, Child, ClearSide, Display, Document,
+    FloatSide, FontStyle, LengthValue, LineHeight, Overflow, Position, Resolved, VerticalAlign,
+    WhiteSpace, Writing, DEFAULT_SERIF,
 };
 use crate::mutations::{ElementRef, ScriptAction};
+
+// CSS Text §4.1.1 excludes form feed, which CSS Syntax treats as whitespace.
+pub(super) fn collapsible_space(c: char) -> bool {
+    matches!(c, ' ' | '\n' | '\t' | '\r')
+}
+
+pub(super) fn css_whitespace(text: &str) -> bool {
+    text.chars().all(collapsible_space)
+}
 
 pub(super) fn plain_block(s: &Resolved) -> bool {
     s.unstyled && s.display == Display::Block && s.writing == Writing::default()
@@ -74,6 +83,17 @@ pub(super) fn group_sizes_only(
 }
 
 impl Build<'_, '_, '_> {
+    pub(super) fn has_in_flow_block(&self, index: usize) -> bool {
+        self.before_boxes[index].is_some()
+            || self.doc.elements[index].children.iter().any(|child| {
+                let Child::Element(id) = child else {
+                    return false;
+                };
+                let s = &self.styles[*id];
+                !s.hidden && !s.positioned && s.float == FloatSide::None && !inline(s.display)
+            })
+    }
+
     pub(super) fn subtree_needs_text_metrics(&self, index: usize) -> bool {
         if self.styles[index].hidden
             || self.independent_text.contains(&index)
@@ -109,10 +129,15 @@ impl Build<'_, '_, '_> {
     pub(super) fn check_unverified_row(&mut self, index: usize) -> Result<(), String> {
         let node = &self.doc.elements[index];
         let style = &self.styles[index];
-        // independent_text already limits measurements in the body and
-        // its inline containers to geometry unaffected by line placement.
+        // Body labels can move an inline without changing its measured sizes.
+        // At image load, only the image and its flex rows have size checks.
+        // No assertion reads the height of the line containing the image.
         if (self.doc.quirks && self.independent_text.contains(&index))
             || node.name == "body"
+            || self
+                .doc
+                .loading_image()
+                .is_some_and(|image| self.doc.elements[image].parent == Some(index))
             || (inline(style.display)
                 && node
                     .parent
@@ -143,7 +168,7 @@ impl Build<'_, '_, '_> {
         {
             return Err("font".into());
         }
-        self.unverified_rows.push(index);
+        self.lines.unverified_rows.push(index);
         Ok(())
     }
 
@@ -306,6 +331,161 @@ impl Build<'_, '_, '_> {
             })
     }
 
+    pub(super) fn serif_line(&self, i: usize) -> bool {
+        let text = &self.computed[i].text;
+        self.styles[i].writing == Writing::default()
+            && text.font.font.at_size(text.font.size) == DEFAULT_SERIF
+            && text.white_space == WhiteSpace::Normal
+            && text.line_height.is_none()
+            && self.before_boxes[i].is_none()
+    }
+
+    // A nested inline-block adds a line and its strut (CSS 2 §10.8.1).
+    // An empty block scroller can export a baseline even without a line.
+    fn baseline_atom(&self, i: usize) -> bool {
+        let baseline = |id: usize| {
+            let s = &self.styles[id];
+            let margins = self.computed[id].style.margin;
+            !s.positioned
+                && s.float == FloatSide::None
+                && s.writing == Writing::default()
+                && s.vertical_align == VerticalAlign::Baseline
+                && self.before_boxes[id].is_none()
+                && margins.into_iter().all(LengthValue::is_nonneg_finite_px)
+        };
+        let empty =
+            |id: usize| self.leaves[id].is_none() && self.doc.elements[id].children.is_empty();
+        if !baseline(i) {
+            return false;
+        }
+        match self.styles[i].display {
+            Display::Inline => self.styles[i].replaced.is_some(),
+            Display::InlineBlock if empty(i) => true,
+            Display::InlineBlock => {
+                self.serif_line(i)
+                    && self.computed[i].style.overflow == [Overflow::Visible; 2]
+                    && only_child(self.doc, i).is_some_and(|child| {
+                        baseline(child)
+                            && empty(child)
+                            && match self.styles[child].display {
+                                Display::InlineBlock => true,
+                                Display::Block => !self.computed[child].style.is_scroll_container(),
+                                _ => false,
+                            }
+                    })
+            }
+            _ => false,
+        }
+    }
+
+    // Block flex containers get their width from the body or a fixed
+    // inline block. Moving that block to another line leaves the offer intact.
+    fn flex_widths(&self, body: usize) -> bool {
+        let doc = self.doc;
+        let flex = |i: usize| self.styles[i].display == Display::Flex;
+        let wrapper = |i: usize| {
+            let s = &self.computed[i].style;
+            s.display == Display::InlineBlock
+                && s.size[0].is_nonneg_finite_px()
+                && only_child(doc, i).is_some_and(flex)
+        };
+        let direct = |i: usize| doc.elements[i].parent == Some(body);
+        doc.elements[body].name == "body"
+            && !doc.quirks
+            && doc.single_static_check()
+            && plain_block(&self.styles[0])
+            && plain_block(&self.styles[body])
+            && !doc
+                .rules
+                .iter()
+                .any(|r| r.reads_later_siblings() || r.styles_first_line())
+            && self.before_boxes.iter().all(Option::is_none)
+            && !self.subtree_needs_text_metrics(body)
+            && self.computed.iter().all(|c| {
+                c.style.position == Position::Static
+                    && c.style.float == FloatSide::None
+                    && c.style.writing == Writing::default()
+            })
+            && doc.elements[body]
+                .children
+                .iter()
+                .all(|child| match *child {
+                    Child::Text(ref t) => css_whitespace(t),
+                    Child::Element(i) => flex(i) || wrapper(i) || self.baseline_atom(i),
+                })
+            && crate::compare::only_subtree_geometry(
+                doc,
+                |i, axis| {
+                    axis == 0
+                        && flex(i)
+                        && (direct(i)
+                            || doc.elements[i]
+                                .parent
+                                .is_some_and(|p| direct(p) && wrapper(p)))
+                },
+                |_| false,
+            )
+    }
+
+    // check-layout-th.js counts the leading log as a test and accumulates
+    // expectations over the call. The status text fits on its own line,
+    // bounded by the body strut and the following block flex container.
+    pub(super) fn flex_progress_log(&self) -> Option<usize> {
+        let doc = self.doc;
+        let &[body, log] = doc.checked.first()?.as_slice() else {
+            return None;
+        };
+        let node = &doc.elements[log];
+        if doc.checked.len() < 2
+            || node.name != "div"
+            || node.attrs.len() != 1
+            || !node.children.is_empty()
+            || doc.unique_id("log") != Some(log)
+            || !self.flex_widths(body)
+        {
+            return None;
+        }
+        let mut siblings = doc.elements[body].children.iter().filter_map(|c| match c {
+            Child::Element(i) => Some(*i),
+            _ => None,
+        });
+        let rules = doc.cascades().nth(log)?.ok()?.physical(Writing::default());
+        (siblings.next() == Some(log)
+            && self.styles[siblings.next()?].display == Display::Flex
+            && self.styles[log].display == Display::InlineBlock
+            && matches!(self.styles[log].font.line_height,
+                LineHeight::Px(n) | LineHeight::Factor(n) if n == 0.)
+            && rules
+                .keys()
+                .all(|k| matches!(k.as_str(), "display" | "line-height")))
+        .then_some(log)
+    }
+
+    pub(super) fn serif_spaces(&self, index: usize, children: &[Child]) -> bool {
+        if self.doc.loading_image().is_some() {
+            // image_labels admits only a nonbreaking space and collapsible
+            // whitespace in a flex row. The space forms an anonymous item.
+            return self.styles[index].display == Display::Flex && self.serif_line(index);
+        }
+        if self.doc.quirks
+            || !self.doc.actions.is_empty()
+            || self.styles[index].display != Display::Block
+            || !self.serif_line(index)
+        {
+            return false;
+        }
+        if children.iter().all(|child| match child {
+            Child::Text(t) => css_whitespace(t),
+            Child::Element(id) => self.baseline_atom(*id),
+        }) {
+            return true;
+        }
+        if self.doc.elements[index].name != "body" {
+            return false;
+        }
+        self.flex_progress.is_some() || self.doc.stable_when_logging() && self.flex_widths(index)
+    }
+
     pub(super) fn atomic_gaps(&self, index: usize, children: &[Child]) -> bool {
         if self.checks_sticky_offset || self.styles[index].font.ready(self.doc) {
             return false;
@@ -358,21 +538,54 @@ impl Build<'_, '_, '_> {
     // the containing block. A space may move them to another line, so the
     // checker must observe only geometry local to each box.
     fn independent_inline_spacing(&self, body: usize, children: &[Child]) -> bool {
-        independent_flow(self.doc, self.styles, body)
-            && self.before_boxes.iter().all(Option::is_none)
-            && children.iter().all(|child| match child {
-                Child::Text(t) => css_whitespace(t),
-                Child::Element(id) => match self.styles[*id].display {
-                    Display::InlineGrid | Display::InlineFlex | Display::InlineBlock => true,
-                    Display::Inline => self.leaves[*id].is_some(),
-                    Display::Block => {
-                        self.styles[*id].writing == Writing::default()
-                            && self.computed[*id].style.position == Position::Static
-                            && self.doc.elements[*id].children.is_empty()
-                    }
-                    _ => false,
-                },
+        if self.before_boxes.iter().any(Option::is_some) {
+            return false;
+        }
+        let in_flow = independent_flow(self.doc, self.styles, body);
+        if !in_flow && !self.absolute_rows(body) {
+            return false;
+        }
+        children.iter().all(|child| match child {
+            Child::Text(t) => css_whitespace(t),
+            Child::Element(id) if !in_flow && self.plain_break(*id) => true,
+            Child::Element(id) => match self.styles[*id].display {
+                Display::InlineGrid | Display::InlineFlex => in_flow,
+                Display::InlineBlock => true,
+                Display::Inline => in_flow && self.leaves[*id].is_some(),
+                Display::Block => {
+                    self.styles[*id].writing == Writing::default()
+                        && self.computed[*id].style.position == Position::Static
+                        && self.doc.elements[*id].children.is_empty()
+                }
+                _ => false,
+            },
+        })
+    }
+
+    // A rule or a break can move an entire row. An absolute child's
+    // offsets are measured from its own inline-block's padding edge.
+    fn absolute_rows(&self, body: usize) -> bool {
+        let container = |i: usize| {
+            self.doc.elements[i].parent == Some(body)
+                && self.styles[i].display == Display::InlineBlock
+        };
+        let item = |i: usize| self.doc.elements[i].parent.is_some_and(container);
+        !self.doc.quirks
+            && plain_block(&self.styles[0])
+            && plain_block(&self.styles[body])
+            && self.doc.actions.is_empty()
+            && self.doc.stable_when_logging()
+            && self.styles.iter().enumerate().all(|(i, s)| {
+                if s.float != FloatSide::None {
+                    return false;
+                }
+                if item(i) {
+                    super::flow::local_absolute(self.doc, self.computed, i)
+                } else {
+                    !s.positioned
+                }
             })
+            && crate::compare::only_local_geometry(self.doc, item, container)
     }
 
     pub(super) fn plain_text_block(&self, id: usize) -> bool {

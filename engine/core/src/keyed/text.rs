@@ -85,6 +85,11 @@ pub fn role(core: &CoreSession, parent: SlotId, id: SlotId) -> Option<(bool, Opt
     core.collection(parent)?.row(id)?.text_role()
 }
 impl KeyedRow {
+    /// The source text charged to this receipt, even if the scene has a separate edit.
+    pub fn label_bytes(&self) -> Result<usize, CoreFault> {
+        self.with_text_field(1, str::len)
+    }
+
     pub fn text_role(&self) -> Option<(bool, Option<&str>)> {
         match &self.fields {
             RowFields::Declared(d) => {

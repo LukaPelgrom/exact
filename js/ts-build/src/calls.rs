@@ -9,6 +9,21 @@ pub fn watch_inputs(dir: &Path) -> BTreeSet<PathBuf> {
     watch_hoisted_inputs(dir, "app.ts")
 }
 
+/// Contract follows app-owned imports. Package exports need the native build's resolver.
+pub fn check_android(dir: &Path) -> Result<(), String> {
+    if dir.join("app.ts").is_file() {
+        let mut roots = snapshot::PackageRoots::default();
+        let staged = snapshot::stage(dir, "app.ts", None, Some(&mut roots), None)
+            .map_err(|e| e.to_string())?;
+        if staged.work.http {
+            return Err(
+                "Android cannot load `exact:http`. Use a Contract HTTP source instead.".into(),
+            );
+        }
+    }
+    Ok(())
+}
+
 /// Remove each native source once. An omitted or repeated owner would
 /// leave the host and the generated declarations with different routes.
 pub fn partition(mut sources: Vec<String>, native: &[String]) -> Result<Vec<String>, String> {

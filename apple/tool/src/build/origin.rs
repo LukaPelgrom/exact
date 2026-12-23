@@ -33,22 +33,18 @@ pub(super) struct Origin {
 /// Only the standard storage interface can use the account worker's file codec.
 fn check_files(plan: &Plan, dir: &Path) -> std::result::Result<(), String> {
     let manifest = contract::Manifest::read(dir)?;
-    if !manifest.json["grants"]
+    reject_if!(!manifest.json["grants"]
         .as_array()
-        .is_some_and(|rows| rows.iter().any(|g| g == "storage.files"))
-    {
-        return Err("Account files require storage.files in app.json grants.".into());
-    }
-    if plan
+        .is_some_and(|rows| rows.iter().any(|g| g == "storage.files")) =>
+        "Account files require storage.files in app.json grants.".into());
+    reject_if!(plan
         .modules
         .iter()
         .any(|row| plan.str(row.package) != "local/storage")
         || !plan.views.is_empty()
         || exact_core_plan::app_sources(plan).is_empty()
-        || !dir.join("app.ts").is_file()
-    {
-        return Err("The iOS account host supports local/storage from app.ts only.".into());
-    }
+        || !dir.join("app.ts").is_file() =>
+        "The iOS account host supports local/storage from app.ts only.".into());
     let schema = std::fs::read_to_string(dir.join("modules/storage/module.contract"))
         .map_err(|e| e.to_string())?;
     let standard = exact_module_schema::local::install::files("storage")?
@@ -105,8 +101,10 @@ pub(super) fn compile_for_build_in(
         PortCompiled::Collection(app) => (app.plan.plan(), &app.map),
     };
     if let Some((manifest, _)) = map.admitted_manifest() {
+        let standalone = !matches!(target, Target::Resident);
         manifest
-            .admit_data_actor(!matches!(target, Target::Resident), true)
+            .admit_data_actor(standalone, true)
+            .and_then(|_| manifest.admit_frame_health_host(standalone))
             .map_err(|why| Failure::finding(why, &["exact", "check", "ios"]))?;
     }
     contract::check_plan_target(plan, "ios", Some(map), source).map_err(compiler_error)?;
@@ -131,9 +129,8 @@ pub fn fixed_answers(app: &Path, plan: Plan) -> std::result::Result<Plan, String
             "On iOS, `{source}()` requires an origin collection with `partition account keep-sealed`. Display its rows in a virtualized list and build the standalone app, or remove the account calls."
         ));
     }
-    let Some(package) = rust_snapshot::fixed_package(app).map_err(|e| e.detail)? else {
-        return Ok(plan);
-    };
+    let_or_return!(Some(package) = rust_snapshot::fixed_package(app).map_err(|e| e.detail)? =>
+        Ok(plan));
     rust_snapshot::apply(app, &package, &plan).map_err(|error| {
         format!(
             "Rust snapshot failed. {}. Prepare rust/answers.json with exact-web-bake snapshot APP.",
@@ -146,11 +143,18 @@ pub(super) fn admit_engine(
     plan: &Plan,
     origin: Option<&Origin>,
 ) -> std::result::Result<(), String> {
-    if origin.is_some_and(|o| o.account.is_some()) {
-        return exact_core_link::admit_ios_account(plan).map(drop);
-    }
-    let images = exact_core_link::plan_uses_images(plan) || crate::selection::native(plan, "Image");
-    exact_core_link::admit_ios(plan, images).map(drop)
+    admit_engine_with_sites(plan, origin, &mut Vec::new())
+}
+
+pub(super) fn admit_engine_with_sites(
+    plan: &Plan,
+    origin: Option<&Origin>,
+    sites: &mut Vec<exact_core_plan::AdmissionSite>,
+) -> std::result::Result<(), String> {
+    let account = origin.is_some_and(|o| o.account.is_some());
+    let images = exact_core_link::plan_uses_images(plan)
+        || !account && crate::selection::native(plan, "Image");
+    exact_core_link::admit_ios_with_sites(plan, images, account, sites).map(drop)
 }
 
 /// Apply the ordinary standalone iOS build's collection selection to the editor's compiled source.
@@ -171,6 +175,17 @@ pub(super) fn select_collection(
     compiled: CompiledCollection,
     qualify: bool,
 ) -> Result<((Plan, SourceMap), Origin)> {
+    if compiled
+        .map
+        .admitted_manifest()
+        .is_some_and(|(m, _)| m.frame_health_core())
+    {
+        return Err(refusal(
+            source,
+            collection_declaration_range(&compiled.map),
+            "The iOS collection host cannot collect frame_health. Set frame_health.mode to \"off\" in app.json.".into(),
+        ));
+    }
     let account = super::account_origin::select_for(&compiled.directory, &compiled.plan, true)
         .map_err(|why| refusal(source, collection_declaration_range(&compiled.map), why))?;
     let (plan, mut origin) =

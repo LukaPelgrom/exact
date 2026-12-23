@@ -6912,6 +6912,7 @@
     ["grouped-checkmark-tint", "style", "AccentColor", "-exact-label", "AccentColor", "AccentColor"],
     ["grouped-destructive-color", "style", "-exact-system-red", "-exact-label", "-exact-system-red", "-exact-system-red"],
     ["grouped-action-color", "style", "AccentColor", "-exact-label", "AccentColor", "AccentColor"],
+    ["grouped-list-bottom", "style length", 20, 0, 0, 0],
     ["grouped-section-width", "style length", "unset", "100%", "unset", "100%"],
     ["grouped-section-max-width", "style length", "unset", 744, "unset", 720],
     ["grouped-section-margin-inline", "style length", "unset", "auto", "unset", "auto"],

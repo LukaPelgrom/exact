@@ -24,7 +24,7 @@ object ListPlacementTest {
         fun publish(
             sequence: Int = 0, run: Int = 0, total: Float = 0f, epoch: Int = 0,
             mounted: Boolean = true, renewed: Boolean = false, requestsOnly: Boolean = false,
-            top: Float? = null, quietHi: Float = Float.POSITIVE_INFINITY,
+            top: Float? = null, quietHi: Float = Float.POSITIVE_INFINITY, placed: Boolean = mounted,
             revision: Long = scene.revision + 1, beforeCommit: () -> Unit = {},
         ) {
             val buf = ByteBuffer.allocate(256).order(ByteOrder.LITTLE_ENDIAN)
@@ -45,7 +45,7 @@ object ListPlacementTest {
             }
             repeat(4) { buf.putInt(0) }
             buf.put("EXLP".toByteArray())
-            if (mounted) {
+            if (placed) {
                 buf.putInt(1).putInt(7).putInt(generation).putInt(sequence)
                 if (sequence != 0) {
                     buf.putInt(epoch).putInt(if (run == 0) 0 else 1).putInt(run).putFloat(total)
@@ -65,6 +65,30 @@ object ListPlacementTest {
 
     @JvmStatic
     fun main(args: Array<String>) {
+        // Native sheets queue authored writes after decode but before placement commits.
+        with(Trace()) {
+            fun publishSheet(top: Float, placed: Boolean) {
+                reports.clear()
+                var pending: LinkedHashMap<Int, ScrollOwner>? = null
+                publish(top = top, quietHi = 100f, placed = placed) {
+                    node.flags = node.flags or FLAG_DIALOG_ROOT
+                    pending = scene.queueScrollWrites(null, node.id)
+                }
+                if (placed) {
+                    check(pending == null) { "sheet sent a placed offset to ordinary scroll" }
+                    check(reports.singleOrNull()?.offset == top) { "missing placement offset $reports" }
+                } else {
+                    check(reports.isEmpty()) { "retired placement sent an offset" }
+                    val queued = checkNotNull(pending) { "retired placement swallowed the sheet write" }
+                    check(scene.takePendingScroll(queued, node.id)?.scrollY == top && queued.isEmpty())
+                }
+            }
+            publishSheet(110f, true)
+            generation++
+            publishSheet(220f, true)
+            publishSheet(330f, false)
+        }
+
         // The owner can revoke a run after its scene reached the UI.
         // Keep the clip still until that report and its publication have drained.
         for (returning in listOf(false, true)) with(Trace(autoDrain = false)) {

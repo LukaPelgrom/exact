@@ -695,3 +695,73 @@ fn mounted_rows_follow_an_authored_length_ramp() {
     let links = exact_core_link::emit(&plan).unwrap();
     assert!(links.contains("named::LENGTHS_ONLY"));
 }
+
+#[test]
+fn replacing_a_keyed_row_refuses_its_press_and_edit() {
+    use exact_engine_api::ShownInputs;
+
+    let source = r#"component App:
+  state page = 0
+  state draft = ""
+  action advance:
+    page = page + 1
+  action choose:
+    draft = "chosen"
+  action edit(v: string):
+    draft = v
+  view:
+    column:
+      button "Next" press=advance testId="next"
+      for i in range(2) key=(page * 2 + i):
+        row:
+          button "Choose" press=choose testId=`pick${i}`
+          input aria-label="Title" value=draft input=edit testId=`edit${i}`
+"#;
+    let plan = contract::compile(source).unwrap();
+    let mut engine = exact_core_engine::CoreEngine::new(&plan, 1, host(VIEWPORT)).unwrap();
+    engine.open("/").unwrap();
+    let mut scene = Snapshot::default();
+    super::present(&mut engine, &mut scene);
+    let identity = engine.shown_identity();
+    let revision = scene.header.revision;
+    let pick = super::find(&mut engine, "pick0").unwrap();
+    let edit = super::find(&mut engine, "edit0").unwrap();
+    let next = super::find(&mut engine, "next").unwrap();
+    let old = [
+        (
+            scene.item(pick).unwrap().node.generation,
+            Event::Press { node: pick },
+        ),
+        (
+            scene.item(edit).unwrap().node.generation,
+            Event::Text {
+                node: edit,
+                text: "old".into(),
+            },
+        ),
+    ];
+    assert_eq!(engine.post(Event::Press { node: next }), Verdict::Queued);
+    assert_eq!(engine.run(), Verdict::Accepted);
+    // The host can still be showing the previous page while the answer lands.
+    for (generation, event) in old {
+        assert_eq!(
+            engine.post_shown(identity, revision, generation, event),
+            Verdict::Queued
+        );
+        assert_eq!(engine.run(), Verdict::Dropped);
+    }
+    super::present(&mut engine, &mut scene);
+    for event in [
+        Event::Press {
+            node: super::find(&mut engine, "pick0").unwrap(),
+        },
+        Event::Text {
+            node: super::find(&mut engine, "edit0").unwrap(),
+            text: "new".into(),
+        },
+    ] {
+        assert_eq!(engine.post(event), Verdict::Queued);
+        assert_eq!(engine.run(), Verdict::Accepted);
+        super::present(&mut engine, &mut scene);
+    }
+}

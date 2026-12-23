@@ -366,6 +366,7 @@ pub(crate) struct InternedLines {
     values: crate::pages::Pages<Entry>,
 }
 impl crate::pages::PageKey for LinesId {
+    const U32_KEY: bool = true;
     fn slot(&self) -> u128 {
         u128::from(self.0)
     }

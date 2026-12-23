@@ -1,0 +1,62 @@
+use guide-list from "local/guide-list"
+use FirstRow, Hierarchy, entries, insets, reading, positionSaid from "./safe-areas.contract"
+
+component NativeViews:
+  props:
+    routeKey: string
+  derive guest = [
+    `<!doctype html>`,
+    `<html lang="en">`,
+    `<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">`,
+    `<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'">`,
+    `<style>`,
+    `  html { color-scheme: light dark; font: 16px system-ui }`,
+    `  body { margin: 0; padding: env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left) }`,
+    `  main { padding: 12px }`,
+    `  output { display: block; margin-top: 8px; font-variant-numeric: tabular-nums }`,
+    `  i { position: fixed; inset: 0 auto auto 0; visibility: hidden }`,
+    `  #a { width: env(safe-area-inset-left); height: env(safe-area-inset-top) }`,
+    `  #b { width: env(safe-area-inset-right); height: env(safe-area-inset-bottom) }`,
+    `</style>`,
+    `<main>Web page safe area in CSS pixels<output></output></main>`,
+    `<i id="a"></i><i id="b"></i>`,
+    `<script>`,
+    `  const output = document.querySelector('output');`,
+    `  const style = getComputedStyle(document.body);`,
+    `  function readEdges() {`,
+    `    output.textContent = ['Top', 'Right', 'Bottom', 'Left'].map(side =>`,
+    `      side.toLowerCase() + ' ' + parseFloat(style['padding' + side])).join(' · ');`,
+    `  }`,
+    `  readEdges();`,
+    `  const observer = new ResizeObserver(readEdges);`,
+    `  document.querySelectorAll('i').forEach(box => observer.observe(box));`,
+    `</script>`,
+    `</html>`
+  ].join("\n")
+  state reference = "automatic"
+  state extended = true
+  state note = "Try scrolling this note.\nOne\nTwo\nThree\nFour\nFive\nSix\nThe last line stays above the safe edge."
+  action choose(value: string):
+    reference = value
+  action toggle:
+    extended = !extended
+  action write(value: string):
+    note = value
+  resource chain = exactNativeChain("sa-native-area") as shape Hierarchy
+  resource area = exactGeometry("sa-native-slot") as shape FirstRow
+  derive bottom = match area.frame { case some(f) => some(f.y + f.height), case none => none }
+  view:
+    column navigationKey=routeKey position="absolute" inset=0 testId="screen-sa-native-views":
+      header:
+        text "Native Views" role="heading" aria-level=1
+      guide-list(reference=reference, page=guest, picked=choose, min-height=0, flex=1, -exact-safe-area-ignore="container top left right", testId="sa-native-list")
+      row padding=8 gap=8 align-items="center":
+        column flex=1 min-width=0:
+          text `Safe area  ${reading(insets(entries(chain).at(0)))}` testId="sa-native-raw"
+          text `Layout bottom  ${positionSaid(bottom)}` testId="sa-native-bottom"
+        button (extended ? "Stop reach" : "Extend reach") press=toggle buttonStyle="bordered" testId="sa-native-toggle"
+      column id="sa-native-slot" testId="sa-native-slot" height=88 flex-shrink=0 position="relative":
+        textarea id="sa-native-area" aria-label="Note" testId="sa-native-area" value=note input=write
+          position="absolute" inset=0 box-sizing="border-box" appearance="none" background-color="-exact-secondary-background"
+          -exact-safe-area-ignore=(extended ? "container bottom" : "none")
+          padding=12 padding-bottom="calc(12px + var(--exact-safe-area-inset-bottom, 0px))"

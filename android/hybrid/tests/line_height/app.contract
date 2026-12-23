@@ -1,0 +1,24 @@
+component App:
+  state pair = "going going"
+  action editPair(v: string):
+    pair = v
+  state draft = "going going going going going going going going going going going going going going going going going going going going"
+  action edit(v: string):
+    draft = v
+  view:
+    column font-family="Poppins" font-size=13 width=46:
+      textarea aria-label="Natural draft" field-sizing="content" value=pair input=editPair font-size=14 padding=0 border-width=0
+      text draft line-height="20px"
+      textarea aria-label="Draft" field-sizing="content" value=draft input=edit line-height="20px" padding=0 border-width=0
+      text draft line-height="20.125px"
+      textarea aria-label="Draft 20.125" field-sizing="content" value=draft input=edit line-height="20.125px" padding=0 border-width=0
+      text draft line-height="20.25px"
+      textarea aria-label="Draft 20.25" field-sizing="content" value=draft input=edit line-height="20.25px" padding=0 border-width=0
+      text draft line-height="20.75px"
+      textarea aria-label="Draft 20.75" field-sizing="content" value=draft input=edit line-height="20.75px" padding=0 border-width=0
+      text draft line-height="15.25px"
+      textarea aria-label="Tight draft" field-sizing="content" value=draft input=edit line-height="15.25px" padding=0 border-width=0
+      text "going going" line-height="1px" font-family="sans-serif"
+      text "going going" line-height="15px" font-family="sans-serif"
+      text "going going going going going going going going going going going" line-height="20.25px" font-family="Zero"
+      text "One two three four" width=110 font-size=32 line-height="48px"

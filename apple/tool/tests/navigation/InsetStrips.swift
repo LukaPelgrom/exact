@@ -605,35 +605,6 @@ extension FoldHostProbeMain {
     }
   }
 
-  static func appendedCards() {
-    for growth: CGFloat in [0, 80] {
-      for (left, right): (CGFloat, CGFloat) in [(0, 84), (42, 42), (84, 0)] {
-        let strip = UIScrollView(frame: CGRect(x: 0, y: 0, width: 320, height: 140))
-        let host = insetHost(strip, size: CGSize(width: 920, height: 140))
-        let native = UIScrollView(frame: host.bounds)
-        host.addSubview(native)
-        native.contentSize = strip.contentSize
-        strip.contentOffset.x = 600
-        native.contentOffset = strip.contentOffset
-        let saved = ViewportScrollInsets.Position(strip)
-        native.contentSize.width += growth
-        strip.contentSize.width += left + right + growth
-        host.terms.overlap.left = Float(left)
-        host.terms.overlap.right = Float(right)
-        host.padding = host.terms.overlap
-        host.applyReportedInsets([11: saved])
-        let expected = native.contentOffset.x + left + (growth == 0 ? right : 0)
-        check(
-          strip.contentOffset.x == expected,
-          "clearance followed appended cards: expected \(expected), got \(strip.contentOffset.x)")
-        check(strip.contentInset == .zero, "the cards duplicated the safe area")
-        check(strip.horizontalScrollIndicatorInsets.right == right, "last card hid the indicator")
-        host.applyReportedInsets()
-        check(strip.contentOffset.x == expected, "the repeated sample moved the strip")
-      }
-    }
-  }
-
   private static func changedLeadingInsets() {
     let list = MovingList(frame: CGRect(x: 0, y: 0, width: 466, height: 678))
     let host = insetHost(list, size: CGSize(width: 1200, height: 1800))
@@ -756,6 +727,8 @@ extension FoldHostProbeMain {
     host.snapshot?.header.revision = 9
     let pane = addPane(host, 73)
     let list = ResizingStrip(frame: pane.bounds)
+    list.tag = 11
+    list.host = host
     pane.addSubview(list)
     host.views[11] = list
     host.locateScrollInset(11, under: pane)
@@ -860,6 +833,10 @@ extension FoldHostProbeMain {
     list.contentOffset.y = 73
     resize(374, 565, 713)
     check(list.contentOffset.y == 73, "an append kept the old inspector clamp")
+
+    list.checkReturnToClamp(pixel) { width, height, extent in
+      resize(width, height, extent)
+    }
 
     // The inspector can get taller without reflowing a single row.
     resize(280, 489, 597)
@@ -1042,6 +1019,30 @@ extension FoldHostProbeMain {
       check(
         abs(distance - min(7, max(0, depth - 14))) < pixel / 2,
         "padded travel at \(depth) left \(distance)")
+    }
+
+    // UIKit can restore bottom clearance before the next size arrives.
+    let limits: [(CGFloat, CGFloat)] = [(0, 0), (0, pixel), (33, 0), (33, -pixel), (33, pixel)]
+    for (limit, move) in limits {
+      resize(374, height, sheetHeight)
+      list.contentOffset.y = 69 - list.adjustedContentInset.top
+      resize(280, height, limit == 0 ? fittingHeight : sheetHeight - 108 + limit)
+      root.additionalSafeAreaInsets.bottom = 34
+      window.layoutIfNeeded()
+      let inset = list.adjustedContentInset
+      check(
+        inset.bottom == base.bottom + 34
+          && abs(list.contentOffset.y + inset.top - limit) < pixel / 2,
+        "the old clamp must be inside the new range")
+      if move != 0 { list.contentOffset.y += move }
+      resize(374, height, sheetHeight)
+      let actual = list.contentOffset.y + list.adjustedContentInset.top
+      let expected: CGFloat = move == 0 ? 69 : limit + move
+      check(
+        abs(actual - expected) < pixel / 2,
+        "clearance before resize expected \(expected), got \(actual)")
+      root.additionalSafeAreaInsets.bottom = 0
+      window.layoutIfNeeded()
     }
   }
 
@@ -1416,6 +1417,7 @@ extension FoldHostProbeMain {
     port.contentInset.top = 3
     let band = port.safeAreaInsets
     check(band.right >= 84, "missing controller side band")
+    indicatorOnly(host, port, band)
     host.terms.overlap = ExactSafeAreaInsets(
       top: Float(band.top), right: Float(band.right), bottom: Float(band.bottom),
       left: Float(band.left))

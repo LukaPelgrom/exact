@@ -511,14 +511,18 @@ fn hash_cargo_configs(
 
 fn hash_crate_graph(hash: &mut CacheKey, roots: &[PathBuf]) -> Result<(), String> {
     let mut visited = BTreeSet::new();
-    let mut queue = VecDeque::new();
-    for root in roots {
-        let canonical = root
+    let mut enqueue = |path: &Path, queue: &mut VecDeque<_>| {
+        let canonical = path
             .canonicalize()
-            .map_err(|e| format!("{}: {e}", root.display()))?;
+            .map_err(|e| format!("{}: {e}", path.display()))?;
         if visited.insert(canonical.clone()) {
             queue.push_back(canonical);
         }
+        Ok::<_, String>(())
+    };
+    let mut queue = VecDeque::new();
+    for root in roots {
+        enqueue(root, &mut queue)?;
     }
     while let Some(dir) = queue.pop_front() {
         let manifest_path = dir.join("Cargo.toml");
@@ -527,13 +531,7 @@ fn hash_crate_graph(hash: &mut CacheKey, roots: &[PathBuf]) -> Result<(), String
         for rel in manifest_path_deps(&manifest)
             .map_err(|e| format!("{}: {e}", manifest_path.display()))?
         {
-            let dep = dir.join(&rel);
-            let canonical = dep
-                .canonicalize()
-                .map_err(|e| format!("{}: {e}", dep.display()))?;
-            if visited.insert(canonical.clone()) {
-                queue.push_back(canonical);
-            }
+            enqueue(&dir.join(rel), &mut queue)?;
         }
     }
     for crate_root in visited {
@@ -551,11 +549,10 @@ fn hash_dir(
     hash: &mut CacheKey,
     ancestors: &mut BTreeSet<PathBuf>,
 ) -> Result<(), String> {
-    let mut entries = Vec::new();
-    for entry in std::fs::read_dir(dir).map_err(|e| format!("{}: {e}", dir.display()))? {
-        entries.push(entry.map_err(|e| format!("{}: {e}", dir.display()))?);
-    }
-    entries.sort_by_key(|entry| entry.file_name());
+    let mut entries = std::fs::read_dir(dir)
+        .and_then(|entries| entries.collect::<std::io::Result<Vec<_>>>())
+        .map_err(|e| format!("{}: {e}", dir.display()))?;
+    entries.sort_by_cached_key(|entry| entry.file_name());
     for entry in entries {
         let name = entry.file_name();
         let name_str = name.to_string_lossy();
@@ -564,36 +561,31 @@ fn hash_dir(
         }
         let path = entry.path();
         let relative = path.strip_prefix(root).unwrap_or(&path);
-        let file_type = entry
-            .file_type()
-            .map_err(|e| format!("{}: {e}", path.display()))?;
+        let fail = |e| format!("{}: {e}", path.display());
+        let mut file_type = entry.file_type().map_err(fail)?;
+        let mut linked_dir = None;
+        if file_type.is_symlink() {
+            file_type = path.metadata().map_err(fail)?.file_type();
+            if file_type.is_dir() {
+                let target = path.canonicalize().map_err(fail)?;
+                if !ancestors.insert(target.clone()) {
+                    continue;
+                }
+                linked_dir = Some(target);
+            }
+        }
         if file_type.is_dir() {
             hash.frame(b"dir");
             hash.frame(relative.as_os_str().as_encoded_bytes());
             hash_dir(&path, root, hash, ancestors)?;
+            if let Some(target) = linked_dir {
+                ancestors.remove(&target);
+            }
         } else if file_type.is_file() {
-            let bytes = std::fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+            let bytes = std::fs::read(&path).map_err(fail)?;
             hash.frame(b"file");
             hash.frame(relative.as_os_str().as_encoded_bytes());
             hash.frame(&bytes);
-        } else if file_type.is_symlink() {
-            let meta = std::fs::metadata(&path).map_err(|e| format!("{}: {e}", path.display()))?;
-            if meta.is_dir() {
-                let canon = path
-                    .canonicalize()
-                    .map_err(|e| format!("{}: {e}", path.display()))?;
-                if ancestors.insert(canon.clone()) {
-                    hash.frame(b"dir");
-                    hash.frame(relative.as_os_str().as_encoded_bytes());
-                    hash_dir(&path, root, hash, ancestors)?;
-                    ancestors.remove(&canon);
-                }
-            } else if meta.is_file() {
-                let bytes = std::fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
-                hash.frame(b"file");
-                hash.frame(relative.as_os_str().as_encoded_bytes());
-                hash.frame(&bytes);
-            }
         }
     }
     Ok(())
@@ -696,110 +688,82 @@ mod tests {
     }
 
     #[cfg(unix)]
-    #[test]
-    fn concurrent_same_digest_builds_serialize_and_produce_valid_binary() {
+    fn race_builds(same_digest: bool) {
         use std::sync::{
             atomic::{AtomicBool, AtomicUsize, Ordering},
             Barrier,
         };
-        let root =
-            std::env::temp_dir().join(format!("exact-carrier-same-digest-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
-        let dir = root.join("0000000000000001");
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
         let barrier = Barrier::new(4);
         let builds = AtomicUsize::new(0);
         let active = AtomicBool::new(false);
-        let paths: Vec<PathBuf> = std::thread::scope(|scope| {
-            (0..4)
-                .map(|_| {
-                    scope.spawn(|| {
-                        barrier.wait();
-                        build_cached(&root, &dir, |dir, target| {
-                            assert!(
-                                !active.swap(true, Ordering::SeqCst),
-                                "concurrent compile overlapped under build.lock"
-                            );
-                            builds.fetch_add(1, Ordering::SeqCst);
-                            std::fs::write(dir.join("Cargo.toml"), "manifest").unwrap();
-                            std::thread::sleep(std::time::Duration::from_millis(20));
-                            let product = target.join("fixture-carrier");
-                            write_script(&product, "same-digest")?;
-                            active.store(false, Ordering::SeqCst);
-                            Ok(product)
-                        })
-                        .unwrap()
-                    })
-                })
-                .collect::<Vec<_>>()
-                .into_iter()
+        let build = |i| {
+            let (dir, tag) = if same_digest {
+                (root.join("0000000000000001"), String::from("same-digest"))
+            } else {
+                let tag = format!("digest-{i}");
+                (root.join(&tag), tag)
+            };
+            barrier.wait();
+            let exe = build_cached(root, &dir, |dir, target| {
+                assert!(
+                    !active.swap(true, Ordering::SeqCst),
+                    "concurrent compile overlapped under build.lock"
+                );
+                builds.fetch_add(1, Ordering::SeqCst);
+                if same_digest {
+                    std::fs::write(dir.join("Cargo.toml"), "manifest").unwrap();
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+                let product = target.join("fixture-carrier");
+                write_script(&product, &tag)?;
+                if !same_digest {
+                    std::thread::sleep(std::time::Duration::from_millis(15));
+                }
+                active.store(false, Ordering::SeqCst);
+                Ok(product)
+            })
+            .unwrap();
+            (dir, tag, exe)
+        };
+        let build = &build;
+        let results = std::thread::scope(|scope| {
+            let jobs = (0..4)
+                .map(|i| scope.spawn(move || build(i)))
+                .collect::<Vec<_>>();
+            jobs.into_iter()
                 .map(|h| h.join().unwrap())
-                .collect()
+                .collect::<Vec<_>>()
         });
-        assert_eq!(builds.load(Ordering::SeqCst), 1);
-        let expected = dir.join("carrier");
-        for path in paths {
-            assert_eq!(path, expected);
-            let out = Command::new(&path).output().unwrap();
-            assert!(out.status.success());
-            assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "same-digest");
-        }
-        assert!(
-            std::fs::read_dir(&dir)
-                .unwrap()
-                .flatten()
-                .all(|entry| !entry.file_name().to_string_lossy().ends_with(".new")),
-            "no leftover staging files"
+        assert_eq!(
+            builds.load(Ordering::SeqCst),
+            if same_digest { 1 } else { 4 }
         );
-        let _ = std::fs::remove_dir_all(&root);
+        for (dir, tag, exe) in results {
+            assert_eq!(exe, dir.join("carrier"));
+            let out = Command::new(&exe).output().unwrap();
+            assert!(out.status.success());
+            assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), tag);
+            assert!(
+                std::fs::read_dir(&dir)
+                    .unwrap()
+                    .flatten()
+                    .all(|entry| !entry.file_name().to_string_lossy().ends_with(".new")),
+                "no leftover staging files"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn concurrent_same_digest_builds_serialize_and_produce_valid_binary() {
+        race_builds(true);
     }
 
     #[cfg(unix)]
     #[test]
     fn concurrent_different_digest_builds_do_not_clobber_shared_target() {
-        use std::sync::{
-            atomic::{AtomicBool, Ordering},
-            Barrier,
-        };
-        let root =
-            std::env::temp_dir().join(format!("exact-carrier-diff-digest-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
-        let barrier = Barrier::new(4);
-        let active = AtomicBool::new(false);
-        let results: Vec<(String, PathBuf)> = std::thread::scope(|scope| {
-            (0..4)
-                .map(|i| {
-                    let root = &root;
-                    let barrier = &barrier;
-                    let active = &active;
-                    scope.spawn(move || {
-                        let tag = format!("digest-{i}");
-                        let dir = root.join(&tag);
-                        barrier.wait();
-                        let exe = build_cached(root, &dir, |_dir, target| {
-                            assert!(
-                                !active.swap(true, Ordering::SeqCst),
-                                "concurrent compile overlapped under build.lock"
-                            );
-                            let product = target.join("fixture-carrier");
-                            write_script(&product, &tag)?;
-                            std::thread::sleep(std::time::Duration::from_millis(15));
-                            active.store(false, Ordering::SeqCst);
-                            Ok(product)
-                        })
-                        .unwrap();
-                        (tag, exe)
-                    })
-                })
-                .collect::<Vec<_>>()
-                .into_iter()
-                .map(|h| h.join().unwrap())
-                .collect()
-        });
-        for (tag, exe) in results {
-            let out = Command::new(&exe).output().unwrap();
-            assert!(out.status.success());
-            assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), tag);
-        }
-        let _ = std::fs::remove_dir_all(&root);
+        race_builds(false);
     }
 }

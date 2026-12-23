@@ -262,17 +262,17 @@ private final class LabelLayer: CALayer {
   mark.bottom_dark = mark.bottom_light
   bind(mark)
   label.updateLayer()
-  precondition(underline.superlayer == nil)
-  guard layer.sublayers?.last?.backgroundColor == packedNSColor(mark.bottom_light).cgColor,
+  guard layer.sublayers?.last === underline,
+    underline.backgroundColor == packedCGColor(mark.bottom_light),
     glyphs != nil, layer.contents as AnyObject? === glyphs
-  else { fatalError("changing the underline replaced the glyphs or kept the old color") }
+  else { fatalError("recoloring the label lost the underline, glyphs or new color") }
   label.frame.size.width = 96
   label.layout()
   label.updateLayer()
-  precondition(layer.sublayers?.last?.frame.width == 96)
+  precondition(underline.superlayer === layer && underline.frame.width == 96)
   label.resetForRecycle()
   checkClear()
-  precondition(layer.sublayers?.isEmpty != false)
+  precondition(underline.superlayer == nil && layer.sublayers?.isEmpty != false)
   layer.writes = 0
   bind(nil)
   label.updateLayer()

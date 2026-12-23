@@ -18,6 +18,13 @@ public class OverScroller {
         y = startY + dy;
     }
 
+    // One posted frame advances to the deterministic endpoint.
+    public boolean computeScrollOffset() { return true; }
+    public int getCurrX() { return x; }
+    public int getCurrY() { return y; }
+    public float getCurrVelocity() { return 0; }
+    public boolean isFinished() { return true; }
+    public void abortAnimation() {}
     public void forceFinished(boolean finished) {}
     public int getFinalX() { return x; }
     public int getFinalY() { return y; }

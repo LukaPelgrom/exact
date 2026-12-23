@@ -2,7 +2,7 @@
 use super::*;
 #[cfg(exact_mac_calls)]
 use exact_apple_session::app_modules::Inbox;
-use exact_apple_session::app_modules::{Cancel, Notice, Pending, Receive};
+use exact_apple_session::app_modules::{provider_reply, Cancel, Notice, Pending, Receive};
 
 #[derive(Default)]
 pub(super) struct Publisher {
@@ -11,9 +11,7 @@ pub(super) struct Publisher {
 }
 
 pub(super) fn gesture(event: &Event) -> bool {
-    let Event::Shown { input, .. } = event else {
-        return false;
-    };
+    let_or_return!(Event::Shown { input, .. } = event => false);
     match **input {
         Event::Press { .. } => true,
         #[cfg(exact_native)]
@@ -22,8 +20,9 @@ pub(super) fn gesture(event: &Event) -> bool {
         Event::Native {
             kind: exact_scene::NativeEvent::Activate,
             ref value,
+            request,
             ..
-        } if !value.is_empty() => true,
+        } if !value.is_empty() || cfg!(exact_mac_text_export) && request != 0 => true,
         _ => false,
     }
 }
@@ -90,9 +89,7 @@ impl WorkerCore {
             std::mem::take(&mut self.modules.activated),
         );
         let calls = pending.take_ordinary();
-        if notices.is_empty() && calls.is_empty() {
-            return false;
-        }
+        return_if!(notices.is_empty() && calls.is_empty() => false);
         let mut meta = self.meta.0.lock().unwrap();
         #[cfg(exact_mac_calls)]
         meta.appkit.calls.extend(calls);
@@ -103,9 +100,7 @@ impl WorkerCore {
     }
 
     pub(super) fn deliver_module(&mut self, answer: Answer, reply: Reply) -> Verdict {
-        let Reply::Called(value) = reply else {
-            return Verdict::Dropped;
-        };
+        let_or_return!(Reply::Called(value) = reply => Verdict::Dropped);
         let engine = &mut self.loaded.engine;
         let pending = &mut self.modules.pending;
         match answer {
@@ -113,9 +108,7 @@ impl WorkerCore {
                 Ok(bytes) => pending.publish(engine, id, &bytes),
                 Err(_) => Verdict::Dropped,
             },
-            Answer::Finish(id) => {
-                pending.complete(engine, id, value.is_ok(), &value.unwrap_or_default())
-            }
+            Answer::Finish(id) => pending.complete(engine, id, value),
         }
     }
 }
@@ -153,7 +146,7 @@ worker_ffi! {
 }
 
 impl WorkerSession {
-    fn answer_module(&mut self, answer: Answer, body: Option<&[u8]>) -> bool {
+    fn answer_module(&mut self, answer: Answer, body: Result<&[u8], CallFailure>) -> bool {
         let info = {
             let mut meta = self.meta.0.lock().unwrap();
             let live = &mut meta.appkit.modules.live;
@@ -162,9 +155,7 @@ impl WorkerSession {
                 Answer::Finish(id) => live.remove(&id),
             }
         };
-        let Some((info, _)) = info else {
-            return false;
-        };
+        let_or_return!(Some((info, _)) = info => false);
         let capability = WorkerCapability {
             ticket: info.ticket,
             info,
@@ -172,9 +163,7 @@ impl WorkerSession {
             app_call: None,
             module: Some(answer),
         };
-        let bytes = body
-            .map(<[u8]>::to_vec)
-            .ok_or_else(|| CallFailure::new(CallFailureKind::Unavailable, String::new()));
+        let bytes = body.map(<[u8]>::to_vec);
         self.pending_replies
             .push_back((capability, Reply::Called(bytes)));
         // Reuse the transport's ordered retry queue when all worker slots are occupied.
@@ -195,12 +184,12 @@ worker_ffi! {
         !bytes.is_null()
             && session.answer_module(
                 Answer::Sample(id),
-                Some(slice::from_raw_parts(bytes, length)),
+                Ok(slice::from_raw_parts(bytes, length)),
             )
     }
 
     /// # Safety
-    /// Main owns this live session. On success the JSON result is readable until return.
+    /// Main owns this live session. The result or refusal code is readable until return.
     unsafe fn exact_worker_app_modules_reply(
         &mut session,
         id: u64,
@@ -208,7 +197,7 @@ worker_ffi! {
         bytes: *const u8,
         length: usize,
     ) -> bool {
-        let body = (success && !bytes.is_null()).then(|| slice::from_raw_parts(bytes, length));
-        session.answer_module(Answer::Finish(id), body)
+        let body = if bytes.is_null() { &[] } else { slice::from_raw_parts(bytes, length) };
+        session.answer_module(Answer::Finish(id), provider_reply(success && !bytes.is_null(), body))
     }
 }

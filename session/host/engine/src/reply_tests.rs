@@ -294,3 +294,25 @@ fn an_invalid_reply_keeps_its_cause_and_is_journaled_once() {
         },
     );
 }
+
+#[test]
+fn a_race_reports_the_unanswered_local_call() {
+    use exact_session::test_driver::{parse, CompileMode, TestApp};
+
+    let app = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/local-race");
+    let case = r#"test "Race":
+  answer call "read" with "first"
+  tap "start"
+  clock data
+  expect state reply == "first"
+"#;
+    let tests = parse(&app, case, CompileMode::Authored).unwrap();
+    let (result, _) = TestApp::new(&app, &exact_session::built_carrier())
+        .authored(&tests[0])
+        .unwrap();
+    assert!(result.assertions.is_empty(), "{:?}", result.assertions);
+    assert_eq!(
+        result.failures,
+        [r#"No double for "other". Add an answer call or fail call step."#]
+    );
+}

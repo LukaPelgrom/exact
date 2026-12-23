@@ -13,7 +13,7 @@ fn check_packing(raw: &[u8], logical: &[[u8; 64]]) {
         (logical.len() * 64).div_ceil(48) * 48,
         "packed record length"
     );
-    for (actual, expected) in raw.chunks_exact(64).zip(logical) {
+    for (actual, expected) in raw.as_chunks::<64>().0.iter().zip(logical) {
         assert_eq!(actual, expected);
     }
     assert!(
@@ -51,7 +51,13 @@ fn ring_payload_has_one_base_and_tick_tagged_valid_slots() {
     assert_eq!(raw.len(), 4176);
     assert_eq!(word(&raw, 60) & 4, 0, "expired base is invalid");
     ring.restore(Some(Tick(130)));
-    for entry in bytes(ring.payload()).chunks_exact(64).skip(1).take(64) {
+    for entry in bytes(ring.payload())
+        .as_chunks::<64>()
+        .0
+        .iter()
+        .skip(1)
+        .take(64)
+    {
         if word(entry, 60) & 4 != 0 {
             assert!(word(entry, 0) <= 130);
         }

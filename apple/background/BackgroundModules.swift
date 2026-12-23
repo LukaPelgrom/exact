@@ -75,23 +75,31 @@ final class ExactBackgroundLocalBridge: @unchecked Sendable {
         retire(waitForHost: false)
         return
       }
+      let reply: Data
       do {
-        let reply = try await invokeAppModule(host, target, callContext, args)
-        guard !isRevoked else {
-          retire(waitForHost: false)
-          return
-        }
-        if Task.isCancelled {
-          complete(id: id, ok: false, body: Data("operation cancelled".utf8))
-        } else {
-          complete(id: id, ok: true, body: reply)
-        }
+        reply = try await invokeAppModule(host, target, callContext, args)
+        try Task.checkCancellation()
       } catch {
         guard !isRevoked else {
           retire(waitForHost: false)
           return
         }
-        complete(id: id, ok: false, body: Data(exactModuleErrorMessage(error).utf8))
+        let code: StaticString
+        switch error {
+        case ModuleCallError.busy: code = "busy"
+        case ModuleCallError.invalidArgument: code = "invalidArgument"
+        default: code = ""
+        }
+        exact_ibex_local_bridge_complete(raw, id, false, code.utf8Start, code.utf8CodeUnitCount)
+        return
+      }
+      guard !isRevoked else {
+        retire(waitForHost: false)
+        return
+      }
+      reply.withUnsafeBytes { bytes in
+        exact_ibex_local_bridge_complete(
+          raw, id, true, bytes.bindMemory(to: UInt8.self).baseAddress, bytes.count)
       }
     }
     let shouldCancel = lock.withLock { () -> Bool in
@@ -141,13 +149,6 @@ final class ExactBackgroundLocalBridge: @unchecked Sendable {
     lock.withLock { _ = tasks.removeValue(forKey: id) }
   }
 
-  private func complete(id: UInt64, ok: Bool, body: Data) {
-    body.withUnsafeBytes { buf in
-      exact_ibex_local_bridge_complete(
-        raw, id, ok, buf.bindMemory(to: UInt8.self).baseAddress, buf.count)
-    }
-  }
-
   @MainActor private func activeHost() -> AppModuleHost? {
     let allowed = lock.withLock { () -> Bool in
       if cancelled || (wake?.isExpired ?? true) { return false }
@@ -167,21 +168,6 @@ final class ExactBackgroundLocalBridge: @unchecked Sendable {
 
   @MainActor private func closeHost() {
     AppModuleHost.detach(from: self)
-  }
-}
-
-private func exactModuleErrorMessage(_ error: Error) -> String {
-  guard let callError = error as? ModuleCallError else { return error.localizedDescription }
-  switch callError {
-  case .invalidArgument(let field, let detail): return "\(field): \(detail)"
-  case .busy(let resource): return "busy: \(resource)"
-  case .staleLease: return "stale lease"
-  case .reentrancyError(let detail): return detail
-  case .cancelled: return "operation cancelled"
-  case .declaredRefusal(let reason): return reason
-  case .grantDenied(let capability): return "grant denied: \(capability)"
-  case .custom(_, let message): return message
-  @unknown default: return String(describing: callError)
   }
 }
 

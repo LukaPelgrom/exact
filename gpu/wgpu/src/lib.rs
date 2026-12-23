@@ -602,3 +602,5 @@ impl Device for WgpuDevice {
 }
 #[cfg(test)]
 mod checks;
+#[cfg(test)]
+mod limits_tests;

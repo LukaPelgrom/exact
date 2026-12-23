@@ -2175,7 +2175,7 @@ without_host = "serves the app interactively"
 flags = [
   { name = "pick", help = "Open an interactive iOS Simulator picker before launching iOS." },
   { name = "no-interactive", help = "Disable TTY single-key controls and interactive pickers." },
-  { name = "once", help = "Build, resolve the simulator for iOS, and exit." },
+  { name = "once", help = "Build for the selected host (default web) and exit without launching." },
   { name = "lan", help = "Share the web preview on a trusted private IPv4 network." },
 ]
 args = [
@@ -2221,10 +2221,9 @@ verb = "fmt"
 summary = "Format a Contract source file without changing literal spelling."
 description = """
 Formats a Contract source file (default `app.contract`) using the compiler's
-source-preserving formatter (LLP 1209.009 D3, LLP 1223.003 D2). Pass `--canonical`
-to normalize into canonical Contract Slate v1 syntax, `--check` to exit nonzero
-with `fmt.unformatted` if formatting would change the file, or `--stdout` to
-return formatted text."""
+source-preserving formatter. Pass `--canonical` to normalize into canonical
+Contract Slate v1 syntax, `--check` to exit nonzero with `fmt.unformatted` if
+formatting would change the file, or `--stdout` to return formatted text."""
 handler = "crate::ops::fmt::run"
 hosts = []
 target = { name = "path", required = false, help = "Contract file to format (default app.contract)." }
@@ -2404,6 +2403,7 @@ cancellation = "per-file"
 refusals = [
   "build.release-requires-catalogue-link",
   "build.android-refused",
+  "build.entitlements-conflict",
   "build.producer-unavailable",
   "build.signing-unavailable",
   "build.host-unavailable",
@@ -2555,7 +2555,7 @@ verb = "symbolicate"
 summary = "Resolve a release fault record offline against a sidecar symbol archive."
 description = """
 Symbolicates a release FaultRecord JSON file offline against a digest-matched
-SymbolArchive JSON file (LLP 1209.004 D1, recorded Beta waiver)."""
+SymbolArchive JSON file."""
 handler = "crate::ops::release::symbolicate"
 hosts = []
 target = { name = "fault", required = true, help = "Path to the release FaultRecord JSON file." }
@@ -2615,7 +2615,7 @@ output = '''
 verb = "feedback"
 summary = "Capture, audit, stage, and submit Authoring Diaries v2 feedback."
 description = """
-Record feedback locally and preview it before sending (LLP 1172.025 A10).
+Record feedback locally and preview it before sending.
 Actions: status, begin, note, need, checkpoint, ack, audit, preview, stage,
 send, delete, ask, local, always, never, allow-source-disclosure,
 disallow-source-disclosure, cohort, reset-id, clear.

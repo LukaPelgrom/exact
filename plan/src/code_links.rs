@@ -9,3 +9,6 @@ pub const fn header(paged: bool) -> &'static str {
         "{\n    const PAGED_CODE: bool = false;\n"
     }
 }
+
+/// A fixed program can omit the URL binding. A replaceable program keeps it.
+pub const NO_URL: &str = "\n// Ibex prelude without URL\n";

@@ -2,7 +2,7 @@
   "id": "build.stamp-refused",
   "class": "finding",
   "severity": "error",
-  "message": "app is not stampable onto prebuilt iOS development host: manifest_native_binary: `worlds` requires a native iOS binary",
+  "message": "app is not stampable onto prebuilt iOS development host: world_unlinked: build a standalone app on macOS to link the Rust game crates in `worlds`",
   "range": null,
   "lost": "No iOS development bundle was stamped.",
   "expected": null,

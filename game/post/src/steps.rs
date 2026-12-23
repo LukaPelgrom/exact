@@ -107,7 +107,6 @@ impl RegisteredSteps {
 
     fn register(
         &mut self,
-        name: &'static str,
         depth: bool,
         drop_single_depth: bool,
         r: &mut Registrar<'_>,
@@ -117,8 +116,7 @@ impl RegisteredSteps {
         self.pipelines.clear();
         self.pipelines.reserve_exact(d.steps.len());
         for step in d.steps {
-            self.pipelines
-                .push(variants(r, table, name, depth, d.vertex, step));
+            self.pipelines.push(variants(r, table, d.vertex, step));
         }
         let single_reads: [&[&str]; 3] = if depth && !drop_single_depth {
             [
@@ -132,8 +130,6 @@ impl RegisteredSteps {
         variants(
             r,
             table,
-            name,
-            depth,
             d.vertex,
             &EffectStep {
                 fragment: d.single,
@@ -147,11 +143,10 @@ impl RegisteredSteps {
     }
 }
 
+/// The step's pipelines, whose reads `validate_declaration` has accepted.
 fn variants(
     r: &mut Registrar<'_>,
     table: &mut StepPipelines,
-    name: &'static str,
-    depth: bool,
     vertex: &'static str,
     step: &EffectStep,
 ) -> [PipelineId; 6] {
@@ -165,27 +160,13 @@ fn variants(
             variants[n] = variants[k];
             continue;
         }
-        assert!(
-            reads.len() <= exact_game_render_core::MAX_READS,
-            "an effect step reads at most four textures"
-        );
         let mut p = Pipeline::new(Role::Color, vertex, &[VertexFormat::Float32])
             .fragment(step.fragment)
             .depth_write(false)
             .blend(step.blend);
         let mut color_slots = COLOR_BINDINGS.into_iter();
-        let mut has_depth = false;
         for &texture in reads {
             if texture == "post.depth" {
-                assert!(
-                    depth,
-                    "effect `{name}` reads post.depth without DEPTH = true"
-                );
-                assert!(
-                    !has_depth,
-                    "effect `{name}` binds post.depth more than once in one step"
-                );
-                has_depth = true;
                 p = p.samples(1, texture, Sampled::Depth);
             } else {
                 let binding = color_slots
@@ -223,8 +204,7 @@ pub(super) fn register(
         if let Some(steps) = &mut entry.steps {
             #[cfg(not(exact_baked_shaders))]
             source.push_str(entry.snippet.source());
-            entry.pipelines =
-                Some(steps.register(entry.name, entry.depth, drop_single_depth, r, table));
+            entry.pipelines = Some(steps.register(entry.depth, drop_single_depth, r, table));
         }
     }
 }

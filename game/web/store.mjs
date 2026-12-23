@@ -82,11 +82,6 @@ export async function page(keys, config, supplied) {
     Object.assign(volumes, stored.resume.settings.volumes);
   }
   const settings = () => ({ keys: { ...keys }, volumes: { ...volumes } });
-  const snapshot = (held, contacts) => ({
-    actions: [...new Set([...held].map(code => keys[code]).filter(Boolean))],
-    contacts: structuredClone([...contacts.values()]),
-    settings: settings(),
-  });
   if (stored && stored.save.length === 0) stored = null;
   let tail = Promise.resolve();
   const enqueue = operation => {
@@ -117,7 +112,7 @@ export async function page(keys, config, supplied) {
         report(holding);
       }
     }),
-    controls({ request, release, held, contacts, stop }) {
+    controls({ request, release, stop }) {
       return {
         storage: () => storage.status,
         keep: (name = config.save, record, text = JSON.stringify(record ?? null), page = record === undefined ? undefined : JSON.parse(text)) => enqueue(async () => { // the record as it is when asked: a later change to the caller's object stores nothing
@@ -125,14 +120,14 @@ export async function page(keys, config, supplied) {
             throw Error('save and settings names are distinct; fix: rename one');
           }
           if (text.length > 256) throw Error('record over 256 characters; fix: keep less');
-          const resume = { ...snapshot(held, contacts), page };
+          const resume = { settings: settings(), page };
           const captured = await request('save');
           if (AWAY && captured.wall !== undefined) resume.wall = captured.wall;
           const save = Uint8Array.from(AWAY ? captured.bytes ?? captured : captured);
           await write({ save, resume }, settings(), name);
         }),
         stopDuringKeep: () => enqueue(async () => {
-          const resume = snapshot(held, contacts);
+          const resume = { settings: settings() };
           const captured = await request('save'), save = AWAY ? captured.bytes ?? captured : captured;
           if (AWAY && captured.wall !== undefined) resume.wall = captured.wall;
           const put = storage.interruptedPut(config.save, pack(save, resume));

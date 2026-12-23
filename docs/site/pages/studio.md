@@ -2,6 +2,8 @@
 
 Exact Studio keeps a board of scenarios. Each scenario describes one state of your app with a URL to open, the inputs that lead to the state, answers for its network requests and the values to read back. You can open a few scenarios side by side, change a design token on all of them at once, and refresh the others in the background. Use `exact studio show` to read the whole board as JSON after an edit or refresh.
 
+Studio does not read the `preview` blocks in a Contract file. To check one component with fixed props, see [Preview a component](testing.md#preview-a-component).
+
 The commands need an app session, which runs on macOS and Linux. On Windows, every `exact studio` command refuses.
 
 ## Write a scenarios file
@@ -20,7 +22,7 @@ A scenarios file is a JSON array with one object per scenario. Save the example 
 
 Each fixture answers the requests that match its method and URL, after the route opens and after each input. A request that no fixture names gets no answer, so the screen stays in its loading state.
 
-The [Notes example](../../@main/apps/notes/README.md) loads its notes from `https://notes.example/notes`. This file declares three of its states: the list, one note, and the list when the request fails.
+The [Notes example](../../@main/apps/notes/app.contract) loads its notes from `https://notes.example/notes`. This file declares three of its states: the list, one note, and the list when the request fails.
 
 ```json
 [

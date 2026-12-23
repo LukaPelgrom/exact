@@ -351,6 +351,107 @@ fn a_windows_crate_makes_svg_parser_refusals_errors() {
 }
 
 #[test]
+fn svg_inputs_follow_match_results_and_only_the_lists_used_as_images() {
+    let dir = AppDir::new(
+        r#"enum Mark = Small | Large
+component App:
+  state mark = Mark.Small
+  state names = ["assets/chosen.svg", "assets/next.svg"]
+  view:
+    column:
+      image (match names.at(0) { case some(name) => name, case none => "./assets/fallback.svg" })
+      image (match mark { case Small => "assets/small.svg", case Large => `assets/large.SVG` })
+      image (match ["assets/unused.svg"].at(0) { case some(_) => "assets/yes.svg", case none => "assets/no.svg" })
+      for file in ["assets/row.svg", "assets/next.svg"] key=file:
+        image file
+"#,
+    );
+    let entry = dir.0.join("app.contract");
+    let (_, map) = contract::compile_path_mapped(&entry).unwrap();
+    let paths = [
+        "assets/chosen.svg",
+        "assets/next.svg",
+        "assets/fallback.svg",
+        "assets/small.svg",
+        "assets/large.SVG",
+        "assets/yes.svg",
+        "assets/no.svg",
+        "assets/row.svg",
+    ];
+    assert_eq!(
+        map.bundled_svg_images().collect::<Vec<_>>(),
+        paths.map(std::path::Path::new)
+    );
+    let graph = contract::source_graph(&entry);
+    for path in paths {
+        assert!(graph.consulted.contains(&dir.0.join(path)), "{graph:?}");
+    }
+}
+
+#[test]
+fn following_a_list_or_match_never_adds_a_path_or_parser_refusal() {
+    let dir = AppDir::new(
+        r#"component App:
+  view:
+    column:
+      image (match ["assets/icons/a.png", "outside/b.png"].at(0) { case some(p) => p, case none => "assets/icons/a.png" })
+      image (match ["assets/bad.svg"].at(0) { case some(p) => p, case none => "../outside.svg" })
+"#,
+    );
+    std::fs::write(dir.0.join("assets/bad.svg"), "<svg bad").unwrap();
+    std::fs::write(
+        dir.0.join("app.json"),
+        r#"{"app":{"id":"dev.test.svg","name":"SVG"},"host":{"ios":{}}}"#,
+    )
+    .unwrap();
+    let (_, map) = contract::compile_path_mapped(&dir.0.join("app.contract")).unwrap();
+    assert_eq!(
+        map.bundled_svg_images().collect::<Vec<_>>(),
+        [std::path::Path::new("assets/bad.svg")]
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn direct_svg_links_keep_diagnostics_and_match_and_list_paths_stay_in_the_app() {
+    use std::os::unix::fs::symlink;
+    let outside = AppDir::new("");
+    let dir = AppDir::new(
+        r#"component App:
+  state names = ["assets/linked/mark.svg"]
+  view:
+    column:
+      image "assets/literal.svg"
+      image (match names.at(0) { case some(_) => "assets/link.svg", case none => "assets/b.svg" })
+      for name in names key=name:
+        image name
+"#,
+    );
+    for root in [&dir.0, &outside.0] {
+        std::fs::write(root.join("mark.svg"), "<svg><script/></svg>").unwrap();
+    }
+    let literal = dir.0.join("assets/literal.svg");
+    symlink("../mark.svg", &literal).unwrap();
+    symlink(outside.0.join("mark.svg"), dir.0.join("assets/link.svg")).unwrap();
+    symlink(&outside.0, dir.0.join("assets/linked")).unwrap();
+    let entry = dir.0.join("app.contract");
+    let (result, warnings) = contract::compile_path_all_warned(&entry, false);
+    result.unwrap();
+    let lines: Vec<_> = warnings
+        .iter()
+        .filter(|w| w.id == "lower-image-svg")
+        .map(|w| w.span.line)
+        .collect();
+    assert_eq!(lines, [5], "{warnings:?}");
+    let graph = contract::source_graph(&entry);
+    assert!(graph.sources.iter().any(|s| s.path == literal));
+    for path in ["assets/link.svg", "assets/linked/mark.svg"] {
+        assert!(!graph.sources.iter().any(|s| s.path == dir.0.join(path)));
+        assert!(!graph.consulted.contains(&dir.0.join(path)));
+    }
+}
+
+#[test]
 fn literal_svg_images_are_build_inputs_even_before_the_file_exists() {
     let dir = AppDir::new("use Logo from \"./logo.contract\"\ncomponent App\n  state on = false\n  view\n    column\n      image (on ? \"assets/picture.svg\" : `./deck/missing.svg`)\n      image \"https://example.com/remote.svg\"\n      image \"assets/raster.png\"\n      Logo(picture=\"assets/nested.svg\")\n");
     std::fs::write(

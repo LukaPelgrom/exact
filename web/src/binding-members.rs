@@ -216,14 +216,7 @@ pub(super) fn tree(
                 arms.push((!membership.omit_empty).then(|| "[]".into()));
                 continue;
             }
-            let inner = match region.kind {
-                RegionKind::Each => scope.with(Some(v.clone()), x.clone(), false),
-                RegionKind::Match if n == 0 => {
-                    scope.with(Some(v.clone()), None, subject.ends_with(".failure"))
-                }
-                _ => scope.with(None, None, false),
-            }
-            .in_region(id as u32);
+            let inner = scope.clone().in_arm(plan, arm);
             let start = membership.codes.len();
             let (body, child) = tree(plan, None, Some(arm), &inner, membership)?;
             if let Some(guard) = guard

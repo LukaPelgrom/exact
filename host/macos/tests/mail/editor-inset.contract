@@ -1,0 +1,11 @@
+component App:
+  state rows = range(40)
+  view:
+    main viewport-fit="cover" width="100%" height="100%":
+      textarea testId="edge" aria-label="Edge" appearance="none" value="A\nB\nC\nD\nE\nF"
+        position="absolute" bottom=0 right=0 width=180 height=80 box-sizing="border-box"
+        padding=5 padding-bottom="calc(5px + var(--exact-safe-area-inset-bottom, 0px))"
+      list virtualized=true width=320 height=180 estimated-item-height=40:
+        for i in rows key=i:
+          row height=40:
+            text "Row"

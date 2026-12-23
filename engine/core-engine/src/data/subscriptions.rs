@@ -1,9 +1,39 @@
-//! Ordered module samples use a live resource lease. A reply ends the lease.
+//! Module calls keep the activation of their issuing input. Ordered samples use a live lease.
 use super::*;
 
 impl<const EDITS: bool, const ROUTES: bool, const SELECT: u32>
     CoreEngine<true, EDITS, ROUTES, SELECT>
 {
+    /// UIKit can take the calls of several turns together, including due timers.
+    /// AppKit and hosts without captured input supply their own activation.
+    pub fn take_module_calls(
+        &mut self,
+        activated: bool,
+    ) -> Vec<(
+        Call<Capability>,
+        bool,
+        Option<exact_engine_api::ContentOwnerId>,
+    )> {
+        self.map_calls(|engine, call, _| {
+            let origin = engine
+                .calls
+                .activated
+                .get(&call.capability.ticket())
+                .copied();
+            let gesture = if engine.receiver.captured && !cfg!(exact_host_appkit) {
+                origin.is_some()
+            } else {
+                activated
+            };
+            (call, gesture, origin)
+        })
+    }
+
+    /// A provider lost its presenting owner while the mutation itself was still live.
+    pub fn retire_module_call(&mut self, cap: &Capability) -> Verdict {
+        self.record_reply(cap, None, None, None, false)
+    }
+
     /// The first sample is numbered 1. A rejected proposal consumes no sequence.
     /// A new resource generation gets a fresh ticket, even for an identical source.
     pub fn publish_module_value(
@@ -12,7 +42,7 @@ impl<const EDITS: bool, const ROUTES: bool, const SELECT: u32>
         sequence: u64,
         value: exact_plan::Value,
     ) -> Verdict {
-        if let Err(verdict) = self.check_reply_admitted_data(cap) {
+        if let Err(verdict) = self.check_reply_admitted(cap) {
             return verdict;
         }
         let Some(session) = self.session.as_mut() else {

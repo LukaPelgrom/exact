@@ -1,7 +1,7 @@
 //! The fixture in a window on the Metal executor:
-//! `cargo run -p exact-game-native --example drift-metal`. The game's shader
-//! bundle is `drift.shaders` beside the executable (gpu/census README, "A game's
-//! shader bundle"); nothing is compiled from source.
+//! `cargo run -p exact-game-native --example drift-metal`. The example loads
+//! `drift.shaders` beside the executable. Build it with the commands under
+//! "A game's shader bundle" in `game/tools/gpu-census/README.md`.
 //!
 //! It calls the Metal screen's entry in every build, and so draws on the Metal
 //! executor or refuses: with no bundle beside it, a run that draws refuses the

@@ -1,12 +1,10 @@
-check = "cargo test -p exact-static-web --lib --bins -- admission:: bindings:: chunk_api:: leaf_updates:: output:: regressions_tests:: routes::tests:: sanitize::tests::seeded_ hello_ closure_ratchet hoisting_ratchets brotli byte_row item_resource_helper_bytes source_to_document_and_provenance seeded_web_unmount"
-measured_ms = 2336
-budget_ms = 4700
-readings_ms = [2242, 2336, 2260, 2254, 2265]
+check = "cargo test -p exact-static-web --lib --bins -- admission:: author_admission_is_current seeded_author_guide_over_budget bindings:: chunk_api:: leaf_updates:: seeded_web_unmount --skip list_maximum_tests --skip length_tests"
+measured_ms = 2095
+budget_ms = 4200
+readings_ms = [1976, 1938, 2095, 2050, 1946]
 
 gate = true
 
-package = "exact-static-web"
+paths = ["web", "apps/web-fixture", "contract/corpus", "contract/reference/docs/recipes/corner-overlay.md", "engine", "model", "bun.lock", "contract", "kernel", "location", "modules/packages", "modules/web", "package.json", "plan", "route", "toolchain/web-bake", "tools/browser", "semantics/corpus/timers/reconnect.contract", "semantics/corpus/views/labelled-controls.contract"]
 
-paths = ["web", "apps", "contract/corpus", "contract/reference/docs/recipes/corner-overlay.md", "engine", "model", "bun.lock", "contract", "kernel", "location", "modules/packages", "modules/web", "package.json", "plan", "route", "toolchain/web-bake", "tools/browser", "semantics/corpus/timers/reconnect.contract"]
-
-reason = "Admission, binding work, output, route and regression checks block with the Hello and Counter fixtures, byte limits and an unmount seed. The complete library suite runs hourly, including publication matrices, component scaling and paginated requests."
+reason = "The website guide budget, admission and binding work block with an unmount seed. Output, route and regression checks block as units of their own. static-web-lib runs every library test that is not ignored hourly, including publication matrices, component scaling, paginated requests, list maximums and computed lengths."

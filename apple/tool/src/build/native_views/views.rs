@@ -2,7 +2,9 @@
 //! decoding and dispatch so providers never have to parse a props dictionary.
 use super::calls::{encode, input};
 use exact_module_schema::{
-    codegen::{pascal_slug, swift_type},
+    codegen::{
+        pascal_slug, swift_command, swift_event, swift_label, swift_member, swift_type, swift_view,
+    },
     FieldDecl, ModuleSchema, TypeRef,
 };
 use std::fmt::Write;
@@ -21,7 +23,7 @@ fn fields(name: &str, props: &[FieldDecl], out: &mut String) {
         writeln!(
             out,
             "    let {}: {}",
-            field.name,
+            swift_member(&field.name),
             swift_type(&field.ty, field.optional)
         )
         .unwrap();
@@ -29,14 +31,14 @@ fn fields(name: &str, props: &[FieldDecl], out: &mut String) {
     out.push_str("  }\n");
 }
 
-pub(super) fn emit(schema: &ModuleSchema, module: &str, stem: &str, out: &mut String) {
+pub(super) fn emit(schema: &ModuleSchema, module: &str, provider_type: &str, out: &mut String) {
     for view in &schema.views {
-        let class = format!("{module}_{}", pascal_slug(&view.name));
+        let class = swift_view(module, &view.name);
         writeln!(out,r#"
 @MainActor class {class}: ExactNativeInstance {{
   static let tag = {:?}
-  static func factory(_ make: @escaping ({stem}Module, ExactNativeEvents) -> {class}) -> ExactNativeFactory {{
-    ExactNativeFactory(for: {stem}Module.self, firstFrame: true) {{ module, props, events in
+  static func factory(_ make: @escaping ({provider_type}, ExactNativeEvents) -> {class}) -> ExactNativeFactory {{
+    ExactNativeFactory(for: {provider_type}.self, firstFrame: true) {{ module, props, events in
       let instance = make(module,events)
       do {{
         try instance.setProps(props)
@@ -69,7 +71,7 @@ pub(super) fn emit(schema: &ModuleSchema, module: &str, stem: &str, out: &mut St
 
         for event in &view.events {
             let name = &event.name;
-            let method = format!("emit{}", pascal_slug(name));
+            let method = swift_event(name);
             if event.payload == TypeRef::Unit {
                 writeln!(
                     out,
@@ -85,12 +87,15 @@ pub(super) fn emit(schema: &ModuleSchema, module: &str, stem: &str, out: &mut St
         if !view.commands.is_empty() {
             out.push_str("  enum Command {\n");
             for command in &view.commands {
-                let mut case = command.name.clone();
+                let mut case = swift_command(command).to_string();
                 if !command.args.is_empty() {
                     let params = command
                         .args
                         .iter()
-                        .map(|f| format!("{}: {}", f.name, swift_type(&f.ty, f.optional)))
+                        .map(|f| {
+                            let name = swift_member(&f.name);
+                            format!("{name}: {}", swift_type(&f.ty, f.optional))
+                        })
                         .collect::<Vec<_>>()
                         .join(", ");
                     write!(case, "({params})").unwrap();
@@ -108,9 +113,10 @@ pub(super) fn emit(schema: &ModuleSchema, module: &str, stem: &str, out: &mut St
             );
             for command in &view.commands {
                 let name = &command.name;
+                let member = swift_command(command);
                 writeln!(out, "    case {name:?}:").unwrap();
                 if command.args.is_empty() {
-                    writeln!(out, "      try perform(.{name})").unwrap();
+                    writeln!(out, "      try perform(.{member})").unwrap();
                 } else {
                     let args = format!("{}Args", pascal_slug(name));
                     fields(&args, &command.args, out);
@@ -118,14 +124,17 @@ pub(super) fn emit(schema: &ModuleSchema, module: &str, stem: &str, out: &mut St
                     let values = command
                         .args
                         .iter()
-                        .map(|f| format!("{}: value.{}", f.name, f.name))
+                        .map(|f| {
+                            let label = swift_label(&f.name);
+                            format!("{label}: value.{}", swift_member(&f.name))
+                        })
                         .collect::<Vec<_>>()
                         .join(", ");
                     writeln!(
                         out,
                         r#"      let bytes = try JSONSerialization.data(withJSONObject: args)
       let value = try JSONDecoder().decode({args}.self, from: {body})
-      try perform(.{name}({values}))"#
+      try perform(.{member}({values}))"#
                     )
                     .unwrap();
                 }
@@ -137,3 +146,7 @@ pub(super) fn emit(schema: &ModuleSchema, module: &str, stem: &str, out: &mut St
         out.push_str("}\n");
     }
 }
+
+#[cfg(all(test, target_os = "macos"))]
+#[path = "views_tests.rs"]
+mod tests;

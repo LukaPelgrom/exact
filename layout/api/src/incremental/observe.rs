@@ -8,6 +8,55 @@ use crate::no_std_prelude::*;
 pub(super) const MAX_QUESTIONS: usize = 6;
 const NO_FRAGMENT: FragmentId = FragmentId(u32::MAX);
 
+/// The run of a box's solver that asks a question.
+#[derive(Clone, Copy)]
+pub(crate) struct Caller {
+    pub(crate) node: NodeKey,
+    pub(crate) solver: Solver,
+    pub(crate) epoch: Epoch,
+    /// 0 in a measuring frame that joins no run.
+    pub(crate) run: u64,
+    /// The run shares its serial with an earlier one whose answer the box above still
+    /// holds: the children keep what that one asked.
+    pub(crate) joined: bool,
+    /// The run is of an earlier turn. It vouches only for the children whose records are of it:
+    /// what became of another's is not known.
+    pub(crate) earlier: bool,
+    pub(crate) measuring: bool,
+}
+
+struct Kept {
+    /// How many of the recorded questions stay, from the first.
+    questions: usize,
+    /// Those questions are of the caller's run, or of one that shares its serial.
+    same_run: bool,
+    /// Another run or parent replaced what an earlier run of the caller's serial asked.
+    replaced: bool,
+}
+
+/// Whether a boundary held below a box since the box was laid out.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum Held {
+    #[default]
+    Nothing,
+    /// The box's answers hold the layout that the boundary replaced.
+    Below,
+    /// Its accepted layout and its cache have what the boundary answered. A layout of its
+    /// parent can still hold an earlier one.
+    Renewed,
+}
+
+/// Whether the recorded questions are all that the parent asked.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum Missed {
+    #[default]
+    Nothing,
+    /// A run asked more than is recorded.
+    Asked,
+    /// So did a measuring frame: a later run's list is not complete either.
+    Standing,
+}
+
 /// One question a parent solver asked a child during the parent's most recent run,
 /// together with the answer the parent observed. Packs `Solver` into the variant so
 /// each entry stays 16 bytes on 64-bit targets.
@@ -57,6 +106,14 @@ impl ObservedEntry {
         if let Self::Box(_, _, space, fragment) = *self {
             arena.release_space(space);
             arena.release(fragment);
+        }
+    }
+    /// The layout whose run asked the children, if the answer was one.
+    #[inline]
+    pub(crate) fn layout(&self) -> Option<FragmentId> {
+        match *self {
+            Self::Box(CacheKind::Layout | CacheKind::MeasuredByLayout, _, _, id) => Some(id),
+            _ => None,
         }
     }
 }
@@ -185,14 +242,15 @@ pub(crate) struct ObservedNode {
     pub(crate) run_serial: u64,
     /// What the parent asked at its epoch: first the `standing` questions of its
     /// measuring frames, whose answers it holds across layout runs, then those of
-    /// its last layout run.
+    /// every layout run of the serial `parent_run`.
     pub(crate) questions: ObservedQuestions,
     accepted_raw: FragmentId,
     pub(crate) standing: u8,
-    pub(crate) ineligible: bool,
-    pub(crate) has_patched_descendant: bool,
-    /// A standing question went unrecorded, so the list never becomes complete.
-    pub(crate) lost: bool,
+    pub(crate) missed: Missed,
+    pub(crate) held: Held,
+    /// The layouts among the answers are not all of the run `run_serial`, so the records
+    /// of the children do not cover them.
+    pub(crate) mixed: bool,
 }
 
 const _: () = assert!(core::mem::size_of::<ObservedNode>() <= 72);
@@ -208,9 +266,9 @@ impl Default for ObservedNode {
             questions: ObservedQuestions::Empty,
             accepted_raw: NO_FRAGMENT,
             standing: 0,
-            ineligible: false,
-            has_patched_descendant: false,
-            lost: false,
+            missed: Missed::Nothing,
+            held: Held::Nothing,
+            mixed: false,
         }
     }
 }
@@ -252,13 +310,54 @@ impl ObservedNode {
         self.clone()
     }
     pub(crate) fn clear_questions(&mut self, arena: &FragmentArena) {
-        self.end_run(arena);
         self.questions.drain_from(0, arena);
         self.standing = 0;
     }
-    /// Drop the questions of the parent's last layout run and keep the standing ones.
-    pub(super) fn end_run(&mut self, arena: &FragmentArena) {
-        self.questions.drain_from(usize::from(self.standing), arena);
+    /// What a question of `caller` leaves in the record. `pending` is a run that has asked
+    /// the first of its questions again, in order.
+    #[inline(always)]
+    fn kept_for(&self, caller: &Caller, pending: Option<(Epoch, u64, u8)>) -> Kept {
+        if self.parent() != Some(caller.node) {
+            return Kept {
+                questions: 0,
+                same_run: false,
+                replaced: caller.joined && self.parent().is_some(),
+            };
+        }
+        let (epoch, run) = pending
+            .map_or((self.parent_epoch, self.parent_run), |(epoch, run, _)| {
+                (epoch, run)
+            });
+        let same_epoch = epoch == caller.epoch;
+        let same_run = run == caller.run && (same_epoch || caller.joined);
+        // A record with standing questions has no pending run.
+        let questions = match pending {
+            _ if !same_run && !same_epoch => 0,
+            _ if !same_run && !caller.measuring => usize::from(self.standing),
+            Some((.., asked)) => usize::from(asked),
+            None => self.questions.len(),
+        };
+        Kept {
+            questions,
+            same_run,
+            replaced: caller.joined
+                && !same_run
+                && (caller.earlier || run == 0 || run > caller.run),
+        }
+    }
+    fn miss(&mut self, stands: bool) {
+        self.missed = match self.missed {
+            Missed::Standing => Missed::Standing,
+            _ if stands => Missed::Standing,
+            _ => Missed::Asked,
+        };
+    }
+    /// Whether `run_serial` made `layout`.
+    fn made(&self, layout: FragmentId) -> bool {
+        self.accepted() == Some(layout) || !self.mixed && self.layouts().any(|id| id == layout)
+    }
+    pub(crate) fn layouts(&self) -> impl Iterator<Item = FragmentId> + '_ {
+        self.questions.iter().filter_map(ObservedEntry::layout)
     }
     pub(crate) fn release_all(&mut self, arena: &FragmentArena) {
         self.clear_questions(arena);
@@ -266,6 +365,14 @@ impl ObservedNode {
             arena.release(id);
         }
     }
+}
+
+/// The layout asked for last, which the parent placed.
+fn last_layout(asked: &[ObservedEntry]) -> Option<FragmentId> {
+    asked.iter().rev().find_map(|e| match *e {
+        ObservedEntry::Box(CacheKind::Layout, _, _, id) => Some(id),
+        _ => None,
+    })
 }
 
 /// Every fragment field a parent solver can observe from a child's layout or measure answer.
@@ -291,12 +398,174 @@ pub(crate) fn parent_summary_eq(style: &BoxStyle, a: &Fragment, b: &Fragment) ->
         && a.provisional == b.provisional
 }
 
-impl<T: LayoutTree> LayoutJob<T> {
+impl crate::job::JobState {
+    /// The serial of the run that made `layout`, if the box saved it or a revalidation
+    /// of the box itself asked for it.
+    fn saved_by(&self, tree: &dyn LayoutTree, node: NodeKey, layout: FragmentId) -> Option<u64> {
+        if let Some(mark) = self.bookmarks.get(&node).filter(|m| m.fragment == layout) {
+            return Some(mark.serial);
+        }
+        let &serial = self.txn.isolated.get(&node)?;
+        (self.arena.with(layout, |f| f.key.1) == tree.epoch(node)).then_some(serial)
+    }
+    /// The serial a layout run of `node` for `caller` shares with the runs whose layouts
+    /// `caller` still holds: the records of the children then cover them all.
+    pub(crate) fn joins(&self, node: NodeKey, caller: &Caller) -> Option<u64> {
+        let obs = self.caches.observation(&node)?;
+        let pending = self.txn.pending_obs.get(&node).copied();
+        let kept = obs.kept_for(caller, pending).questions;
+        (!obs.mixed
+            && obs.run_serial != 0
+            && obs.missed == Missed::Nothing
+            && obs
+                .questions
+                .iter()
+                .take(kept)
+                .any(|e| e.layout().is_some()))
+        .then_some(obs.run_serial)
+    }
+}
+
+impl crate::job::JobState {
+    /// Before a question to `node`: where a boundary held below it, puts what its children now
+    /// answer in the layouts its parent asked for, and forgets its other answers. `false`
+    /// where that takes too long: all are forgotten, and the box is laid out again.
+    #[inline]
+    pub(crate) fn renew(&mut self, tree: &dyn LayoutTree, node: NodeKey) -> bool {
+        !(self.any_patched_descendant && self.holds_patched(node))
+            || self.renew_or_forget(tree, node)
+    }
+
+    #[inline(never)]
+    fn renew_or_forget(&mut self, tree: &dyn LayoutTree, node: NodeKey) -> bool {
+        let renewed = self.renew_within(tree, node, &mut { 512 });
+        if !renewed {
+            let cache = self.caches.cache_for(&self.arena, node);
+            cache.evict_older_epochs(Epoch(u64::MAX));
+        }
+        renewed
+    }
+
+    /// Whether a boundary held below `node` since its accepted layout was made.
+    pub(crate) fn holds_patched(&self, node: NodeKey) -> bool {
+        (self.caches.observation(&node)).is_some_and(|o| o.held == Held::Below)
+    }
+
+    /// `left` counts the children still to visit; a box or a child that changes takes 16.
+    fn renew_within(&mut self, tree: &dyn LayoutTree, node: NodeKey, left: &mut usize) -> bool {
+        let accepted = (self.caches.observation(&node)).and_then(ObservedNode::accepted);
+        let renewed = accepted.and_then(|old| Some((old, self.renewed(tree, old, left)?)));
+        let Some((old, new)) = renewed else {
+            return false;
+        };
+        self.save_observed_for_txn(node);
+        let arena = self.arena.clone();
+        let cache = self.caches.cache_for(&arena, node);
+        cache.evict_older_epochs(Epoch(u64::MAX));
+        let solver = tree.style(node).display.child_solver();
+        cache.store(solver, CacheKind::Layout, new);
+        for i in 0..cache.observed.as_ref().unwrap().questions.len() {
+            let cache = self.caches.cache_for(&arena, node);
+            let obs = cache.observed.as_ref().unwrap();
+            let (kind, solver, space, asked) = match obs.questions.as_slice()[i] {
+                ObservedEntry::Box(kind, solver, space, id) => (kind, solver, space, id),
+                ObservedEntry::Intrinsic(solver, ref answer) => {
+                    let (input, sizes) = (answer.input(), answer.sizes);
+                    cache.store_intrinsic(solver, input, sizes);
+                    continue;
+                }
+            };
+            // Nobody reads the boxes inside a measure.
+            let measure = kind == CacheKind::Measure;
+            let answer = if asked == old || measure {
+                let answer = if asked == old { new } else { asked };
+                arena.retain(answer);
+                answer
+            } else if let Some(answer) = self.renewed(tree, asked, left) {
+                answer
+            } else {
+                continue;
+            };
+            let cache = self.caches.cache_for(&arena, node);
+            cache.store(
+                solver,
+                if measure { kind } else { CacheKind::Layout },
+                answer,
+            );
+            let entry = ObservedEntry::Box(kind, solver, space, answer);
+            entry.retain(&arena);
+            let questions = &mut cache.observed.as_mut().unwrap().questions;
+            questions.replace_at(i, entry).release(&arena);
+            arena.release(answer);
+        }
+        let obs = self.caches.observation_mut(&node).unwrap();
+        obs.set_accepted(&arena, new);
+        obs.held = Held::Renewed;
+        arena.release(new);
+        if let Some(mark) = self.bookmarks.get_mut(&node).filter(|m| m.fragment == old) {
+            mark.fragment = new;
+        }
+        true
+    }
+
+    /// `layout` with what each child now answers to the same question, for the caller to
+    /// release. `None` where a child has no such answer.
+    fn renewed(
+        &mut self,
+        tree: &dyn LayoutTree,
+        layout: FragmentId,
+        left: &mut usize,
+    ) -> Option<FragmentId> {
+        let arena = self.arena.clone();
+        *left = left.checked_sub(16 + arena.with(layout, |f| f.children.len()))?;
+        let mut renewed = arena.with(layout, Fragment::clone);
+        if renewed.key.1 != tree.epoch(renewed.node) || renewed.provisional.is_some() {
+            return None;
+        }
+        let mut changed = false;
+        for i in 0..renewed.children.len() {
+            let placed = *renewed.children.get(i).unwrap();
+            let (child, space) = arena.with(placed.fragment, |f| (f.node, f.key.0));
+            let Some(obs) = self.caches.observation(&child) else {
+                continue;
+            };
+            if obs.held == Held::Below && !self.renew_within(tree, child, left) {
+                return None;
+            }
+            let cache = self.caches.get(&child)?;
+            let accepted = cache.observed.as_ref()?.accepted()?;
+            if accepted == placed.fragment {
+                continue;
+            }
+            let key = (space, tree.epoch(child));
+            let fragment = if arena.with(accepted, |f| f.key == key && f.index == 0) {
+                accepted
+            } else {
+                let solver = tree.style(child).display.child_solver();
+                cache.lookup(solver, CacheKind::Layout, key)?.0
+            };
+            if fragment != placed.fragment {
+                changed = true;
+                *left = left.checked_sub(16)?;
+                let placed = PlacedChild { fragment, ..placed };
+                renewed.children.replace(&arena, i, placed);
+            }
+        }
+        Some(if changed {
+            arena.insert(renewed)
+        } else {
+            arena.retain(layout);
+            layout
+        })
+    }
+}
+
+impl<T: LayoutTree> crate::job::Asking<'_, T> {
     /// Record an answer observed by `caller` (or layout root when `None`) for `node`.
     #[inline(never)]
     pub(crate) fn record_observation(
         &mut self,
-        caller: Option<(NodeKey, Solver, Epoch, u64)>,
+        caller: Option<&Caller>,
         node: NodeKey,
         solver: Solver,
         kind: CacheInput,
@@ -310,7 +579,7 @@ impl<T: LayoutTree> LayoutJob<T> {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn record_observation_inner(
         &mut self,
-        caller: Option<(NodeKey, Solver, Epoch, u64)>,
+        caller: Option<&Caller>,
         node: NodeKey,
         solver: Solver,
         kind: CacheInput,
@@ -318,7 +587,7 @@ impl<T: LayoutTree> LayoutJob<T> {
         node_run: Option<u64>,
         force_ineligible: bool,
     ) {
-        if node.is_anonymous_text() || caller.is_some_and(|(parent, _, _, _)| parent == node) {
+        if node.is_anonymous_text() || caller.is_some_and(|c| c.node == node) {
             return;
         }
         let style_ineligible = |ps: Solver, s: &BoxStyle| {
@@ -331,8 +600,14 @@ impl<T: LayoutTree> LayoutJob<T> {
         // and advance `(parent_epoch, parent_run)` via `TxnUndo::ObservedHeader` once all
         // match, avoiding `ObservedNode` cloning and arena refcount churn.
         if node_run.is_none() && !force_ineligible {
-            if let Some((parent, parent_solver, parent_epoch, parent_run)) = caller {
-                if parent_run != 0
+            if let Some(caller) = caller {
+                let &Caller {
+                    solver: parent_solver,
+                    epoch: parent_epoch,
+                    run: parent_run,
+                    ..
+                } = caller;
+                if !caller.measuring
                     && parent_solver != Solver::Columns
                     && !style_ineligible(parent_solver, self.tree.style(node))
                 {
@@ -343,67 +618,55 @@ impl<T: LayoutTree> LayoutJob<T> {
                                 .bookmarks
                                 .get(&node)
                                 .is_some_and(|m| m.fragment == frag)
-                                && !self
-                                    .state
-                                    .txn
-                                    .isolated
-                                    .get(&node)
-                                    .is_some_and(|&(id, _)| id == frag)
+                                && (self.state.txn.isolated.is_empty()
+                                    || !self.state.txn.isolated.contains_key(&node))
                         }
                         _ => true,
                     };
                     if serial_unchanged {
-                        let matches_entry =
-                            |accepted: Option<FragmentId>, entry: &ObservedEntry| {
-                                entry.solver() == solver
-                                    && match (kind, answer, entry) {
-                                        (
-                                            CacheInput::Box(ck, space, _),
-                                            FrameAnswer::Layout(frag),
-                                            ObservedEntry::Box(ok, _, os, of),
-                                        ) => {
-                                            *ok == ck
-                                                && *os == space
-                                                && *of == frag
-                                                && (ck != CacheKind::Layout
-                                                    || accepted == Some(frag))
-                                        }
-                                        (
-                                            CacheInput::Intrinsic(input),
-                                            FrameAnswer::Intrinsic(sizes),
-                                            ObservedEntry::Intrinsic(_, ia),
-                                        ) => ia.input.matches(solver, input) && ia.sizes == sizes,
-                                        _ => false,
-                                    }
-                            };
+                        let matches_entry = |entry: &ObservedEntry| {
+                            entry.solver() == solver
+                                && match (kind, answer, entry) {
+                                    (
+                                        CacheInput::Box(ck, space, _),
+                                        FrameAnswer::Layout(frag),
+                                        ObservedEntry::Box(ok, _, os, of),
+                                    ) => *ok == ck && *os == space && *of == frag,
+                                    (
+                                        CacheInput::Intrinsic(input),
+                                        FrameAnswer::Intrinsic(sizes),
+                                        ObservedEntry::Intrinsic(_, ia),
+                                    ) => ia.input.matches(solver, input) && ia.sizes == sizes,
+                                    _ => false,
+                                }
+                        };
                         if let Some(obs) = self.state.caches.observation_mut(&node) {
                             let qs = obs.questions.as_slice();
-                            if obs.parent() == Some(parent)
-                                && !obs.ineligible
-                                && !obs.lost
+                            let pending = (!self.state.txn.pending_obs.is_empty())
+                                .then(|| self.state.txn.pending_obs.get(&node).copied())
+                                .flatten();
+                            let kept = obs.kept_for(caller, pending);
+                            let asked_again = |asked: &[ObservedEntry], accepted| {
+                                let layout = matches!(kind, CacheInput::Box(CacheKind::Layout, ..));
+                                asked.iter().any(|e| {
+                                    matches_entry(e) && (!layout || e.layout() == accepted)
+                                })
+                            };
+                            if obs.parent() == Some(caller.node)
+                                && obs.missed == Missed::Nothing
                                 && obs.standing == 0
                                 && !qs.is_empty()
+                                && !kept.replaced
+                                && last_layout(qs).is_none_or(|id| obs.accepted() == Some(id))
                             {
-                                let accepted = obs.accepted();
-                                if obs.parent_epoch == parent_epoch && obs.parent_run == parent_run
-                                {
-                                    if qs.iter().any(|e| matches_entry(accepted, e)) {
+                                if pending.is_none() && kept.same_run {
+                                    if asked_again(qs, obs.accepted()) {
                                         return;
                                     }
                                 } else {
-                                    let matched = if self.state.txn.pending_obs.is_empty() {
-                                        0
-                                    } else {
-                                        self.state
-                                            .txn
-                                            .pending_obs
-                                            .get(&node)
-                                            .filter(|&&(pe, pr, _)| {
-                                                pe == parent_epoch && pr == parent_run
-                                            })
-                                            .map_or(0, |&(_, _, m)| usize::from(m))
-                                    };
-                                    if matched < qs.len() && matches_entry(accepted, &qs[matched]) {
+                                    // Of a pending run, or none.
+                                    let matched = pending.map_or(0, |_| kept.questions);
+                                    if matched < qs.len() && matches_entry(&qs[matched]) {
                                         let next = matched + 1;
                                         if next == qs.len() {
                                             let old_epoch = obs.parent_epoch;
@@ -430,9 +693,10 @@ impl<T: LayoutTree> LayoutJob<T> {
                                             );
                                         }
                                         return;
-                                    } else if matched > 0
-                                        && qs[..matched].iter().any(|e| matches_entry(accepted, e))
-                                    {
+                                    } else if asked_again(
+                                        &qs[..matched],
+                                        last_layout(&qs[..matched]),
+                                    ) {
                                         return;
                                     }
                                 }
@@ -442,108 +706,111 @@ impl<T: LayoutTree> LayoutJob<T> {
                 }
             }
         }
-        self.save_observed_for_txn(node);
-        let switched_serial = if node_run.is_none() {
-            if let FrameAnswer::Layout(frag) = answer {
-                let prev = self
-                    .state
-                    .caches
-                    .observation(&node)
-                    .and_then(ObservedNode::accepted);
-                if let Some(mark) = self
-                    .state
-                    .bookmarks
-                    .get(&node)
-                    .filter(|m| m.fragment == frag)
-                {
-                    Some(mark.serial)
-                } else if let Some(&(_, serial)) = self
-                    .state
-                    .txn
-                    .isolated
-                    .get(&node)
-                    .filter(|(id, _)| *id == frag)
-                {
-                    Some(serial)
-                } else if prev != Some(frag) {
-                    self.state.pass_serial = self.state.pass_serial.wrapping_add(1).max(1);
-                    Some(self.state.pass_serial)
-                } else {
-                    None
-                }
-            } else {
-                None
-            }
-        } else {
-            node_run
-        };
-        let arena = &self.state.arena;
-        let tree = &self.tree;
-        let pending_entry = (!self.state.txn.pending_obs.is_empty())
+        self.state.save_observed_for_txn(node);
+        let pending = (!self.state.txn.pending_obs.is_empty())
             .then(|| self.state.txn.pending_obs.remove(&node))
             .flatten();
+        let layout = match (kind, answer) {
+            (
+                CacheInput::Box(ck @ (CacheKind::Layout | CacheKind::MeasuredByLayout), ..),
+                FrameAnswer::Layout(id),
+            ) => Some((id, ck == CacheKind::Layout)),
+            _ => None,
+        };
+        // The run that made the layout, where it is known.
+        let made = layout
+            .and_then(|(id, _)| node_run.or_else(|| self.state.saved_by(self.tree, node, id)));
+        let arena = &self.state.arena;
+        let tree = &self.tree;
         let obs = self
             .state
             .caches
             .cache_for(&self.state.arena, node)
             .observed
             .get_or_insert_with(Box::default);
-        if let Some(serial) = switched_serial {
-            if matches!(kind, CacheInput::Box(CacheKind::Layout, _, _)) {
-                obs.run_serial = serial;
+        let kept = caller.map(|caller| obs.kept_for(caller, pending));
+        let left = kept.as_ref().map_or(0, |kept| kept.questions);
+        let had =
+            left > 0 && (obs.questions.as_slice()[..left].iter()).any(|e| e.layout().is_some());
+        let mut mixed = had && obs.mixed;
+        if let Some((id, placed)) = layout {
+            let made = made.or_else(|| obs.made(id).then_some(obs.run_serial));
+            if node_run.is_some() && obs.held == Held::Below {
+                obs.held = Held::Renewed;
+            }
+            mixed |= made.is_none_or(|run| run != obs.run_serial && (had || !placed));
+            if placed {
+                obs.run_serial = made.unwrap_or_else(|| {
+                    self.state.pass_serial = self.state.pass_serial.wrapping_add(1).max(1);
+                    self.state.pass_serial
+                });
             }
         }
+        obs.mixed = mixed;
         match caller {
             None => {
                 obs.set_parent(None);
                 obs.parent_epoch = Epoch(0);
                 obs.parent_run = 0;
                 obs.clear_questions(arena);
-                obs.ineligible = false;
+                obs.missed = Missed::Nothing;
                 if let FrameAnswer::Layout(frag) = answer {
                     obs.set_accepted(arena, frag);
                 }
             }
-            Some((parent, parent_solver, parent_epoch, parent_run)) => {
-                if let Some((_, _, pm)) = pending_entry.filter(|&(pe, pr, pm)| {
-                    obs.parent() == Some(parent) && pm > 0 && pe == parent_epoch && pr == parent_run
-                }) {
-                    let keep = usize::from(pm).min(obs.questions.len());
-                    obs.questions.drain_from(keep, arena);
-                    obs.standing = obs.standing.min(keep as u8);
-                    (obs.parent_epoch, obs.parent_run, obs.ineligible, obs.lost) =
-                        (parent_epoch, parent_run, false, false);
-                } else if obs.parent() != Some(parent) || obs.parent_epoch != parent_epoch {
-                    obs.clear_questions(arena);
-                    obs.set_parent(Some(parent));
-                    (obs.parent_epoch, obs.parent_run, obs.ineligible, obs.lost) =
-                        (parent_epoch, parent_run, false, false);
-                } else if parent_run != 0 && obs.parent_run != parent_run {
-                    // Another layout run of the same parent at the same epoch. What its
-                    // measuring frames asked still stands: the answers they gave the
-                    // boxes above are held there, and a changed one moves them.
-                    obs.end_run(arena);
-                    obs.parent_run = parent_run;
-                    obs.ineligible = obs.lost;
+            Some(&Caller {
+                node: parent,
+                solver: parent_solver,
+                epoch: parent_epoch,
+                run: parent_run,
+                measuring: stands,
+                ..
+            }) => {
+                let Kept {
+                    same_run, replaced, ..
+                } = kept.expect("of the caller");
+                let same_epoch = obs.parent() == Some(parent)
+                    && pending.map_or(obs.parent_epoch, |p| p.0) == parent_epoch;
+                if !obs.questions.is_empty() && left < obs.questions.len() {
+                    obs.questions.drain_from(left, arena);
+                    obs.standing = obs.standing.min(left as u8);
+                    // What the parent asked for last is the last layout left.
+                    if let Some(id) = last_layout(obs.questions.as_slice()).filter(|_| !mixed) {
+                        obs.set_accepted(arena, id);
+                    }
                 }
+                if let Some((_, run, _)) = pending {
+                    obs.parent_run = run;
+                }
+                if !same_run && !(stands && same_epoch) {
+                    obs.parent_run = parent_run;
+                    if !(same_epoch && obs.missed == Missed::Standing) {
+                        obs.missed = Missed::Nothing;
+                    }
+                }
+                if replaced && obs.missed == Missed::Nothing {
+                    obs.missed = Missed::Asked;
+                }
+                obs.set_parent(Some(parent));
+                obs.parent_epoch = parent_epoch;
                 let style = tree.style(node);
                 if force_ineligible
                     || parent_solver == Solver::Columns
                     || style_ineligible(parent_solver, style)
                 {
-                    obs.ineligible = true;
+                    obs.miss(false);
                 }
-                let stands = parent_run == 0;
                 if let (CacheInput::Box(CacheKind::Layout, _, _), FrameAnswer::Layout(frag)) =
                     (kind, answer)
                 {
                     obs.set_accepted(arena, frag);
                 }
-                if obs.ineligible {
-                    obs.lost |= stands;
+                if obs.missed != Missed::Nothing {
+                    obs.miss(stands);
                     return;
                 }
-                let already = obs.questions.iter().position(|a| match (kind, a) {
+                let asked = obs.questions.as_slice();
+                let already = asked.iter().position(|a| match (kind, a) {
                     (CacheInput::Box(ck, sp, _), ObservedEntry::Box(ak, s, asp, _)) => {
                         *s == solver && *ak == ck && *asp == sp
                     }
@@ -552,13 +819,12 @@ impl<T: LayoutTree> LayoutJob<T> {
                     }
                     _ => false,
                 });
-                if already.is_none() && obs.questions.len() >= MAX_QUESTIONS {
-                    obs.ineligible = true;
-                    obs.lost |= stands;
+                let at = already.unwrap_or(asked.len());
+                if at >= MAX_QUESTIONS {
+                    obs.miss(stands);
                     return;
                 }
-                let at = already.unwrap_or(obs.questions.len());
-                let unchanged = match (obs.questions.as_slice().get(at), answer) {
+                let unchanged = match (asked.get(at), answer) {
                     (Some(ObservedEntry::Box(_, _, _, old)), FrameAnswer::Layout(f)) => *old == f,
                     (Some(ObservedEntry::Intrinsic(_, old)), FrameAnswer::Intrinsic(s)) => {
                         old.sizes == s
@@ -588,6 +854,7 @@ impl<T: LayoutTree> LayoutJob<T> {
                 if stands && at >= usize::from(obs.standing) {
                     obs.questions.move_to(at, usize::from(obs.standing));
                     obs.standing += 1;
+                    self.state.any_standing = true;
                 }
             }
         }

@@ -9,6 +9,7 @@
 //! reads it. A drag has no length to take a percentage of either: its
 //! consumer's range is two lengths, or it is not bound at all.
 
+use exact_motion::word::strip_unit;
 use std::fmt::Write;
 
 /// A `<length-percentage>` along a timeline or one of its ranges: points
@@ -25,7 +26,7 @@ impl Offset {
     pub(super) fn parse(token: &str) -> Option<Self> {
         let (n, percent) = match token.strip_suffix('%') {
             Some(n) => (n, true),
-            None => (token.strip_suffix("px").unwrap_or(token), false),
+            None => (strip_unit(token, "px").unwrap_or(token), false),
         };
         let v = exact_num::css_f32(n)?;
         Some(if percent {

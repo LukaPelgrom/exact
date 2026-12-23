@@ -50,8 +50,11 @@ component App:
   action confirmKey(k: string):
     keys = keys + "C" + k
   state taps = ""
+  state badgesOpen = false
   action tap(name: string):
     taps = taps + name
+    if name == "B":
+      badgesOpen = !badgesOpen
   state draft = ""
   action compose(value: string):
     draft = value
@@ -249,8 +252,12 @@ component App:
               padding-bottom="max(var(--exact-safe-area-inset-bottom, 0px), var(--exact-keyboard-inset-bottom, 0px))"
               padding-left="var(--exact-safe-area-inset-left, 0px)"
               column flex=1 position="relative" pointer-events="none" testId="safe":
-                column position="absolute" right=16 bottom=16 width=74 align-items="center" pointer-events="auto":
-                  button aria-label="Badges" press=tap("B") width=48 height=46 testId="badge"
+                column position="absolute" right=15 bottom=16 width=76 max-height="calc(100% - 32px)" align-items="center" gap=20 pointer-events="none":
+                  if badgesOpen:
+                    scroll width="100%" min-height=0 flex-shrink=1 pointer-events="auto" testId="earned":
+                      column height=436 flex-shrink=0 justify-content="flex-end":
+                        text "Last" width=76 height=76 testId="last-badge"
+                  button aria-label="Badges" press=tap("B") width=48 height=46 flex-shrink=0 pointer-events="auto" testId="badge"
             column position="absolute" width="100%" height="calc(50cqh - env(safe-area-inset-top) / 2)" pointer-events="none" testId="hero"
             text taps testId="taps" pointer-events="none" position="absolute" left=8 top=80
         if e.name == "detail":

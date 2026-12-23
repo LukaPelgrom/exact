@@ -65,8 +65,9 @@ pub(crate) fn format_checked_in<E: From<SyntaxError>>(
     if let Some(err) = errors.into_iter().next() {
         return Err(SyntaxError::from(err).into());
     }
-    let (file, tokens, events) = parse_tokens(src, tokens, normalize, true)?;
+    let (file, mut tokens, events) = parse_tokens(src, tokens, normalize, true)?;
     check(&file)?;
+    shorten_provides(&file, &mut tokens);
     let cst = crate::cst_build::build_cst(src, &raw, events);
     let lines: Vec<&str> = src.lines().collect();
     let mut layout = Layout::new(&tokens, &lines, &cst);
@@ -108,6 +109,40 @@ pub(crate) fn format_checked_in<E: From<SyntaxError>>(
         .into());
     }
     Ok(out)
+}
+
+/// Keep the last name and its trailing comment. Normalization can turn
+/// `saved.ok` into `saved` and move the root component ahead of its siblings.
+/// Check the authored tokens and apply the edits in source order.
+fn shorten_provides(file: &File, tokens: &mut Vec<Token>) {
+    let mut prefixes: Vec<_> = file
+        .components
+        .iter()
+        .flat_map(|c| &c.provides)
+        .filter_map(|binding| {
+            let start = tokens
+                .binary_search_by_key(&binding.span, |t| t.span)
+                .ok()?;
+            let [_, eq, value, end, ..] = &tokens[start..] else {
+                return None;
+            };
+            (eq.kind == TokenKind::Punct("=")
+                && matches!(&value.kind, TokenKind::Ident(name) if name == &binding.name)
+                && matches!(end.kind, TokenKind::Newline | TokenKind::Punct(";")))
+            .then_some(binding.span..value.span)
+        })
+        .collect();
+    if prefixes.is_empty() {
+        return;
+    }
+    prefixes.sort_unstable_by_key(|prefix| prefix.start);
+    let mut prefixes = prefixes.into_iter().peekable();
+    tokens.retain(|token| {
+        prefixes.next_if(|prefix| prefix.end == token.span);
+        !prefixes
+            .peek()
+            .is_some_and(|prefix| prefix.contains(&token.span))
+    });
 }
 
 /// Compare two parsed [`File`]s for semantic AST equality, ignoring purely positional
@@ -468,7 +503,7 @@ impl<'a> Layout<'a> {
         if let Some(routes) = &file.routes {
             self.attributes.extend(routes.fields.iter().map(|a| a.span));
             for route in &routes.rows {
-                self.attributes.extend(route.fields.iter().map(|a| a.span));
+                self.mark_attributes(&route.fields);
                 // Route query params `?edit: bool = false` are not ternary expressions
                 // (`LLP 1212.002` D1): keep `?` attached to its param name and remove the
                 // param's type `:` from `ternary_colons`.
@@ -510,8 +545,18 @@ impl<'a> Layout<'a> {
                         previous = Some(t);
                     }
                     if indent * 2 + one.chars().count() > WIDTH {
-                        for field in header_fields {
-                            self.breaks.insert(field.span, indent + 1);
+                        // Only a suffix of complete fields can move. A block colon
+                        // or screen component must stay on the route header.
+                        let mut end = previous.map(|t| &t.span);
+                        for field in header_fields.into_iter().rev() {
+                            if file.names.extents.get(&field.span) != end {
+                                break;
+                            }
+                            let Some(start) = self.position(field.span) else {
+                                break;
+                            };
+                            self.breaks.insert(self.tokens[start].span, indent + 1);
+                            end = self.tokens[..start].last().map(|t| &t.span);
                         }
                     }
                 }
@@ -690,9 +735,15 @@ impl<'a> Layout<'a> {
         match ty {
             TypeExpr::Named(..) => start + 1,
             TypeExpr::Enum(..) | TypeExpr::Id(..) => {
-                if let Some(open) = self.tokens.get(start + 1) {
-                    self.type_angles.insert(open.span);
-                }
+                // A named enum resolves to this type but is spelled as one name.
+                let Some(open) = self
+                    .tokens
+                    .get(start + 1)
+                    .filter(|open| open.kind == TokenKind::Punct("<"))
+                else {
+                    return start + 1;
+                };
+                self.type_angles.insert(open.span);
                 let Some(end) = (start + 2..self.tokens.len())
                     .find(|&i| self.tokens[i].kind == TokenKind::Punct(">"))
                 else {

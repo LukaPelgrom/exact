@@ -451,8 +451,14 @@ impl Desc {
     }
 
     /// Whether a parameter of node `param` may fill a place of node `place`: the
-    /// same shape, and at every string and sequence a capacity no larger.
+    /// same shape, and at every string and sequence a capacity no larger. A
+    /// hint is no part of the shape (LLP 1183.012 V3).
     pub fn fills(&self, param: u32, place: u32) -> bool {
+        let bare = |i: u32| match self.description.nodes[i as usize] {
+            Node::Hint { node, .. } => node,
+            _ => i,
+        };
+        let (param, place) = (bare(param), bare(place));
         if param == place {
             return true;
         }

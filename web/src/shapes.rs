@@ -106,16 +106,26 @@ impl ViewFunctions {
             return self.declare("_,k", body);
         }
         let env = environment(plan, scope);
-        // Keep the joined router's packed row vectors byte-stable.
-        let packed = scope.component_def.is_none() && crate::routes::joined(plan);
+        // A route's text and styles can mention a row name. Treating them as
+        // reads gives otherwise shared startup functions different signatures.
+        let mut used: Vec<_> = env.iter().filter(|n| body.contains(*n)).cloned().collect();
+        if !used.is_empty() && scope.uses_route_frames(plan) {
+            let names: Vec<_> = used.iter().map(String::as_str).collect();
+            used = crate::chunk_api::missing_session_helpers(&format!("()=>{{{body}}}"), &names)
+                .unwrap_or(used);
+        }
         let locals = env
             .iter()
             .enumerate()
-            // A substring match can keep an extra local but never drops a reference.
-            .filter(|(_, name)| packed || body.contains(name.as_str()))
+            .filter(|(_, name)| used.contains(name))
             .map(|(at, name)| format!("const {name}=env.at(-{});", env.len() - at))
             .collect::<String>();
-        self.declare("_,k,env", &format!("{locals}{body}"))
+        let params = if locals.is_empty() && crate::routes::joined(plan) {
+            "_,k"
+        } else {
+            "_,k,env"
+        };
+        self.declare(params, &format!("{locals}{body}"))
     }
 
     pub fn read(&mut self, plan: &Plan, scope: &crate::expr::Scope, expr: &str) -> String {
@@ -208,22 +218,18 @@ struct ShapeKey {
 
 fn column(plan: &Plan, proof: &Plan, census: &Census, id: usize) -> Option<Column> {
     let literal = |code| {
-        if !exact_plan::bytecode::is_literal(proof, proof.code(code)) {
-            return None;
-        }
+        exact_plan::bytecode::is_literal(proof, proof.code(code)).then_some(())?;
         serde_json::from_str::<Value>(&crate::expr::expr(proof, code).ok()?).ok()
     };
     let root = plan.node(NodesId(id as u32));
     let children = |id: usize| plan.children(Some(NodesId(id as u32)), root.arm);
-    let (&[button], []) = children(id) else {
-        return None;
+    let only_child = |site| match children(site) {
+        (&[child], []) => Some(child),
+        _ => None,
     };
-    let (&[text], []) = children(button) else {
-        return None;
-    };
-    let ([], []) = children(text) else {
-        return None;
-    };
+    let button = only_child(id)?;
+    let text = only_child(button)?;
+    matches!(children(text), ([], [])).then_some(())?;
     let nodes = [id, button, text];
     let mut properties = Vec::new();
     let mut test_id = Value::Null;
@@ -261,9 +267,7 @@ fn column(plan: &Plan, proof: &Plan, census: &Census, id: usize) -> Option<Colum
                 properties.push((level, b.kind, b.id, None));
                 continue;
             }
-            if b.written {
-                return None;
-            }
+            (!b.written).then_some(())?;
             if level == 0 && b.kind == BindingKind::Style && b.id == StyleId::FlexDirection as u16 {
                 is_column = value == "column";
             }
@@ -273,56 +277,30 @@ fn column(plan: &Plan, proof: &Plan, census: &Census, id: usize) -> Option<Colum
             properties.push((level, b.kind, b.id, Some(value)));
         }
     }
-    if !is_column || !is_button {
-        return None;
-    }
+    (is_column && is_button).then_some(())?;
     let binding = text_binding?;
     let expr = plan.binding(binding).expr;
-    let ops: Vec<_> = crate::plan::decode(plan, expr).ok()?;
-    let stringify = match ops.as_slice() {
-        [load, ret] if load.op == Opcode::LoadSlot && ret.op == Opcode::Return => false,
-        [load, call, ret]
-            if load.op == Opcode::LoadSlot
-                && call.op == Opcode::Call
-                && call.args[0] == Stdlib::ToString as u64
-                && ret.op == Opcode::Return =>
-        {
-            true
-        }
-        _ => return None,
-    };
-    let slot = ops[0].args[0] as u32;
-    if plan.slots[slot as usize].owner.is_some() || plan.router.is_some_and(|r| r.0 == slot) {
-        return None;
-    }
+    let (slot, stringify) = crate::bindings::stops::slot_text(plan, expr)?;
+    (plan.slots[slot as usize].owner.is_none() && plan.router.is_none_or(|r| r.0 != slot))
+        .then_some(())?;
     let slot = crate::resource::slots(plan).binary_search(&slot).ok()?;
     let handler_id = plan.node(NodesId(button as u32)).handlers.iter().next()?;
-    if plan
-        .facts
-        .dialog_row_handlers
-        .borrow()
-        .contains(&handler_id.0)
-    {
-        return None;
-    }
+    let dialogs = &plan.facts.dialog_row_handlers;
+    (!dialogs.borrow().contains(&handler_id.0)).then_some(())?;
     let handler = plan.handler(handler_id);
-    if handler.event != EventKind::Press
-        || handler.args.len != plan.action(handler.action).params.len
-    {
-        return None;
-    }
-    let body = plan.action(handler.action).body;
-    if crate::active::walk(plan, vec![body])
+    (handler.event == EventKind::Press).then_some(())?;
+    let action = plan.action(handler.action);
+    (handler.args.len == action.params.len).then_some(())?;
+    let body = action.body;
+    crate::active::walk(plan, vec![body])
         .iter()
-        .any(|i| match i.op {
-            Opcode::LoadItem | Opcode::LoadBound | Opcode::LoadIndex => true,
-            Opcode::LoadDerive => plan.derives[i.args[0] as usize].owner.is_some(),
-            Opcode::LoadSlot | Opcode::StoreSlot => plan.slots[i.args[0] as usize].owner.is_some(),
-            _ => false,
+        .all(|i| match i.op {
+            Opcode::LoadItem | Opcode::LoadBound | Opcode::LoadIndex => false,
+            Opcode::LoadDerive => plan.derives[i.args[0] as usize].owner.is_none(),
+            Opcode::LoadSlot | Opcode::StoreSlot => plan.slots[i.args[0] as usize].owner.is_none(),
+            _ => true,
         })
-    {
-        return None;
-    }
+        .then_some(())?;
     let mut record = vec![
         json!(id),
         json!(button),
@@ -507,15 +485,9 @@ fn in_list(plan: &Plan, parent: Option<NodesId>, arm: Option<ArmsId>) -> bool {
             let Some(router) = plan.router else {
                 return true;
             };
-            let ops: Vec<_> = exact_plan::bytecode::instructions(plan.code(region.subject))
-                .map(Result::unwrap)
-                .collect();
-            let [load, operation, ret] = ops.as_slice() else {
+            let Some([load, operation]) = crate::plan::pair(plan, region.subject) else {
                 return true;
             };
-            if ret.op != Opcode::Return {
-                return true;
-            }
             let record = match load.op {
                 Opcode::LoadSlot if load.args[0] == u64::from(router.0) => {
                     Some(plan.slot(router).ty)

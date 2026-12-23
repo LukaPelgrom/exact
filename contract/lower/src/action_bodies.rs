@@ -2,7 +2,7 @@
 //! dispatch from a plan row needs a separate entry for a lifted action.
 
 use crate::Sites;
-use exact_plan::{ActionsId, Plan};
+use exact_plan::{bytecode::instructions, ActionsId, Opcode, Plan};
 use std::collections::HashMap;
 
 fn targets(plan: &mut Plan) -> impl Iterator<Item = &mut ActionsId> {
@@ -69,10 +69,10 @@ pub(super) fn prune(plan: &mut Plan, sites: Option<&mut Sites>, instances: &[u32
                 .collect();
         }
     }
-    compact(plan);
+    compact(plan, &ids);
 }
 
-fn compact(plan: &mut Plan) {
+fn compact(plan: &mut Plan, ids: &[Option<ActionsId>]) {
     // Parameters and code can be shared with a retained row. Copy each
     // referenced range once, in order of first use.
     let params = std::mem::take(&mut plan.params);
@@ -95,14 +95,31 @@ fn compact(plan: &mut Plan) {
     let code = std::mem::take(plan.code_mut());
     let mut bytes = Vec::new();
     let mut offsets = HashMap::new();
+    let has_action_props = !plan.component_use_actions.is_empty();
     plan.each_code_mut(&mut |c| {
         if c.len != 0 {
             c.offset = *offsets.entry(*c).or_insert_with(|| {
-                let offset = bytes.len() as u32;
-                bytes.extend_from_slice(&code[c.offset as usize..(c.offset + c.len) as usize]);
-                offset
+                let offset = bytes.len();
+                let body = &code[c.offset as usize..(c.offset + c.len) as usize];
+                bytes.extend_from_slice(body);
+                if has_action_props && body.contains(&(Opcode::CallActionProp as u8)) {
+                    remap_calls(body, &mut bytes[offset..], ids);
+                }
+                offset as u32
             });
         }
     });
     plan.replace_code(bytes);
+}
+
+// A local call names its frame's placeholder by action id (LLP 1243.002 D4).
+// Rewrite the shared body once, preserving argument counts and instruction offsets.
+fn remap_calls(body: &[u8], copy: &mut [u8], ids: &[Option<ActionsId>]) {
+    for op in instructions(body) {
+        let op = op.expect("assembled bytecode");
+        if op.op == Opcode::CallActionProp {
+            let id = ids[op.args[0] as usize].expect("retained action prop");
+            copy[op.pc + 1..op.pc + 5].copy_from_slice(&id.0.to_le_bytes());
+        }
+    }
 }

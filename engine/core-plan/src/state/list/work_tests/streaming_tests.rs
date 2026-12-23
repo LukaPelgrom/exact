@@ -577,6 +577,11 @@ component App:
   state rows: Item[] = []
   action replace(values: Item[]):
     rows = values
+  state seen = false
+  action loaded:
+    seen = true
+  action failed(message: string):
+    seen = false
   view:
     list listStyle="none" virtualized=true estimated-item-height=80 height=128 width=160 testId="list":
       for item in rows key=item.id:
@@ -592,9 +597,21 @@ component App:
             "item.url display=(item.id > 0 ? \"flex\" : \"none\")",
             false,
         ),
+        ("item.url\n          image item.url loading=\"lazy\"", false),
+        ("item.url opacity=0", false),
+        ("item.url load=loaded", false),
+        ("item.url error=failed", false),
+        ("item.url display=\"none\"", false),
+        (
+            "item.url\n          if item.id > 50:\n            image item.url loading=\"lazy\"",
+            false,
+        ),
+        ("ancestor", false),
         ("conditional", false),
     ] {
-        let source = if expression == "conditional" {
+        let source = if expression == "ancestor" {
+            SOURCE.replace("column height=80", "column opacity=0 height=80")
+        } else if expression == "conditional" {
             SOURCE.replace(
                 "image item.url",
                 "if item.id >= 0:\n            image item.url",
@@ -604,7 +621,7 @@ component App:
         };
         let p = Plan::decode(&contract::compile(&source).unwrap().encode()).unwrap();
         let mut links = crate::DYNAMIC;
-        links.property_mask |= crate::IMAGES;
+        links.property_mask |= crate::IMAGES | crate::IMAGE_ERRORS;
         let mut s =
             crate::boot_selected(&p, 1, Constraints::new(160 * 64, 128 * 64), "/", 0., links)
                 .unwrap();
@@ -835,4 +852,268 @@ fn burst_trim_releases_both_window_buffers() {
         assert_eq!(end.len(), 4);
         assert!(end.capacity() <= 8, "capacity {}", end.capacity());
     }
+}
+
+#[test]
+fn a_color_branch_with_equal_output_replaces_its_readers() {
+    let src = r#"component App:
+  state enabled = false
+  state selected = -1
+  action toggle:
+    enabled = !enabled
+  action select(i: number):
+    selected = i
+  view:
+    list listStyle="none" virtualized=true estimated-item-height=24 height=96 width=120 testId="window":
+      for i in range(200) key=i:
+        view height=24 background-color=(enabled && i == selected ? "red" : "blue")
+"#;
+    let p = contract::compile(src).unwrap();
+    let mut s = crate::boot(&p, 1, Constraints::new(120 * 64, 96 * 64)).unwrap();
+    let id = s.target("window").unwrap();
+    settle(&mut s, id, 0.);
+    let check = |s: &Session, count| {
+        let list = s.list(id).unwrap();
+        assert!(list.mounted.iter().any(|m| m.child == Child::Row(1)));
+        for m in list.mounted.iter() {
+            if matches!(m.child, Child::Row(_)) {
+                assert_eq!(m.facts.reads().len(), count);
+            }
+        }
+    };
+    check(&s, 1);
+    s.action(ActionsId(0), &[]).unwrap();
+    check(&s, 2);
+    let before = s.core().table_work().read().rows_rendered;
+    s.action(ActionsId(1), &[Value::Number(1.)]).unwrap();
+    if cfg!(debug_assertions) {
+        assert_eq!(s.core().table_work().read().rows_rendered - before, 1);
+    }
+    s.action(ActionsId(0), &[]).unwrap();
+    check(&s, 1);
+}
+
+#[test]
+fn filtering_a_large_keyed_list_preserves_unchanged_measurements_and_invalidates_changed_rows() {
+    const FILTER_DOC: &str = r#"type Item = {
+  id: string,
+  kind: string,
+  tall: bool,
+}
+component App:
+  state items: Item[] = []
+  state filter = "all"
+  derive visible = filter == "all" ? items : items.filter(it => it.kind == filter)
+  action load(rows: Item[]):
+    items = rows
+  action setFilter(next: string):
+    filter = next
+  action loadAndFilter(rows: Item[], next: string):
+    items = rows
+    filter = next
+  view:
+    list listStyle="none" virtualized=true estimated-item-height=24 height=96 width=160 testId="feed":
+      for row in visible key=row.id:
+        view height=(row.tall ? 48 : 24) testId=`row-${row.id}`
+"#;
+    let p = Plan::decode(&contract::compile(FILTER_DOC).unwrap().encode()).unwrap();
+    let mut s = crate::boot(&p, 1, Constraints::new(160 * 64, 96 * 64)).unwrap();
+    let id = s.target("feed").unwrap();
+    let mk = |i: i32, tall: bool| {
+        Value::record(vec![
+            Value::str(&format!("k-{i}")),
+            Value::str(if i % 3 == 0 { "alert" } else { "other" }),
+            Value::Bool(tall),
+        ])
+    };
+    let n = 1500i32;
+    let initial: Vec<Value> = (0..n).map(|i| mk(i, i == 0 || i == 3)).collect();
+    s.action(ActionsId(0), &[Value::list(initial.clone())])
+        .unwrap();
+    settle(&mut s, id, 0.);
+    // Rows 0 and 3 were measured at height 48; rows 6..1500 are unmeasured (estimated 24).
+    {
+        let list = s.list(id).unwrap();
+        let idx = list.index.borrow();
+        assert!(idx.is_measured_at(0) && idx.height(0) == Some(48.));
+        assert!(idx.is_measured_at(3) && idx.height(3) == Some(48.));
+        assert!(!idx.has_measured_height_at(1000));
+    }
+    // Filter to "alert" (500 rows): surviving measured rows keep their heights and index entries
+    // stay bounded without an O(old_len) scan over unmeasured old rows.
+    let before_entries = crate::lists::index::work::entries();
+    s.action(ActionsId(1), &[Value::str("alert")]).unwrap();
+    let used_filter = crate::lists::index::work::entries() - before_entries;
+    {
+        let list = s.list(id).unwrap();
+        assert_eq!(list.len(), 500);
+        let idx = list.index.borrow();
+        assert!(idx.is_measured_at(0) && idx.height(0) == Some(48.));
+        assert!(idx.is_measured_at(1) && idx.height(1) == Some(48.));
+    }
+    // Clear filter back to "all" (1500 rows): measured rows move back to 0 and 3.
+    let before_clear = crate::lists::index::work::entries();
+    s.action(ActionsId(1), &[Value::str("all")]).unwrap();
+    let used_clear = crate::lists::index::work::entries() - before_clear;
+    {
+        let list = s.list(id).unwrap();
+        assert_eq!(list.len(), 1500);
+        let idx = list.index.borrow();
+        assert!(idx.is_measured_at(0) && idx.height(0) == Some(48.));
+        assert!(idx.is_measured_at(3) && idx.height(3) == Some(48.));
+    }
+    // Changing a surviving measured row's item AND filtering in the SAME turn reaches
+    // `List::replace`'s `summary.survived_measured` equivalence loop (the membership changes so
+    // `stands` is false). Row k-3 (old_idx=3 -> new_idx=1) must be invalidated immediately while
+    // unchanged row k-0 (old_idx=0 -> new_idx=0) keeps its measured height 48.
+    let mut edited = initial;
+    edited[3] = mk(3, false);
+    s.action(ActionsId(2), &[Value::list(edited), Value::str("alert")])
+        .unwrap();
+    {
+        let list = s.list(id).unwrap();
+        let idx = list.index.borrow();
+        assert!(idx.is_measured_at(0) && idx.height(0) == Some(48.));
+        assert!(
+            !idx.is_measured_at(1),
+            "changed surviving row k-3 must be invalidated in List::replace before re-measurement"
+        );
+    }
+    settle(&mut s, id, 0.);
+    {
+        let list = s.list(id).unwrap();
+        let idx = list.index.borrow();
+        assert_eq!(idx.height(0), Some(48.));
+        assert_eq!(idx.height(1), Some(24.));
+    }
+    // Filter 1500->500 touches a few entries per kept row and the new sum tree, about 4.6k. A scan
+    // of all 1500 old rows pushes this over 6,000.
+    assert!(
+        used_filter < 5_200,
+        "filtering 1500->500 touched {used_filter} index entries (clear={used_clear})"
+    );
+    // Clear 500->1500 touches ~1500*(2+2) + SumTree(2048*4) ≈ 13.3k entries without O(old_len)
+    // new_between/equivalence scans.
+    assert!(
+        used_clear < 14_000,
+        "clearing 500->1500 touched {used_clear} index entries (filter={used_filter})"
+    );
+}
+
+#[test]
+fn direct_item_key_and_duplicate_key_numbering_preserve_identities_across_filters() {
+    // Tests both `key=row.id` (direct record field) and `key=row` (direct bare item), plus
+    // duplicate key numbering across a retained prefix and re-numbered suffix in `Keys::numbered`.
+    const DOC: &str = r#"type Item = {
+  id: string,
+  keep: bool,
+}
+component App:
+  state rows: Item[] = []
+  state scalars: string[] = []
+  state filter = false
+  derive visibleRows = filter ? rows.filter(r => r.keep) : rows
+  derive visibleScalars = filter ? scalars.filter(s => s != "drop") : scalars
+  action setData(r: Item[], s: string[], f: bool):
+    rows = r
+    scalars = s
+    filter = f
+  view:
+    column:
+      list listStyle="none" virtualized=true estimated-item-height=24 height=96 width=160 testId="rec-list":
+        for row in visibleRows key=row.id:
+          view height=24 testId=`r-${row.id}`
+      list listStyle="none" virtualized=true estimated-item-height=24 height=96 width=160 testId="scalar-list":
+        for item in visibleScalars key=item:
+          view height=24 testId=`s-${item}`
+"#;
+    let p = Plan::decode(&contract::compile(DOC).unwrap().encode()).unwrap();
+    let mut s = crate::boot(&p, 1, Constraints::new(160 * 64, 240 * 64)).unwrap();
+    let rec_id = s.target("rec-list").unwrap();
+    let scalar_id = s.target("scalar-list").unwrap();
+    let rec = |id: &str, keep: bool| Value::record(vec![Value::str(id), Value::Bool(keep)]);
+
+    // Initial rows contain duplicate keys ("a" x3, "b" x2) and scalar items ("x" x3, "drop").
+    let rows = vec![
+        rec("a", true),
+        rec("a", true),
+        rec("b", false),
+        rec("a", true),
+        rec("b", true),
+    ];
+    let scalars = vec![
+        Value::str("x"),
+        Value::str("x"),
+        Value::str("drop"),
+        Value::str("x"),
+    ];
+    s.action(
+        ActionsId(0),
+        &[
+            Value::list(rows.clone()),
+            Value::list(scalars.clone()),
+            Value::Bool(false),
+        ],
+    )
+    .unwrap();
+    {
+        let rl = s.list(rec_id).unwrap();
+        let ids: Vec<&str> = (0..rl.len()).map(|i| rl.row(i).identity.as_str()).collect();
+        assert_eq!(ids, vec!["s:a", "d1:s:a", "s:b", "d2:s:a", "d1:s:b"]);
+        let sl = s.list(scalar_id).unwrap();
+        let sids: Vec<&str> = (0..sl.len()).map(|i| sl.row(i).identity.as_str()).collect();
+        assert_eq!(sids, vec!["s:x", "d1:s:x", "s:drop", "d2:s:x"]);
+    }
+    // Filtering keeps the prefix ("a", "a") standing and renumbers the suffix ("a", "b")
+    // starting after the prefix counts ("d2:s:a", "s:b"); scalar list keeps ("x", "x") standing
+    // and numbers the third "x" as "d2:s:x".
+    s.action(
+        ActionsId(0),
+        &[Value::list(rows), Value::list(scalars), Value::Bool(true)],
+    )
+    .unwrap();
+    {
+        let rl = s.list(rec_id).unwrap();
+        let ids: Vec<&str> = (0..rl.len()).map(|i| rl.row(i).identity.as_str()).collect();
+        assert_eq!(ids, vec!["s:a", "d1:s:a", "d2:s:a", "s:b"]);
+        let sl = s.list(scalar_id).unwrap();
+        let sids: Vec<&str> = (0..sl.len()).map(|i| sl.row(i).identity.as_str()).collect();
+        assert_eq!(sids, vec!["s:x", "d1:s:x", "d2:s:x"]);
+    }
+}
+
+#[test]
+fn nearby_reads_skip_component_calls_and_slot_outlets_in_rows() {
+    let mut plan = contract::compile(
+        r#"component App:
+  view:
+    column:
+      Panel()
+      Panel()
+      list virtualized=true estimated-item-height=50 height=200:
+        for i in range(100) key=i:
+          column height=50:
+            image "https://example.org/photo"
+component Panel:
+  slot
+  view:
+    view:
+      children
+"#,
+    )
+    .unwrap();
+    // Put each kind of site in the repeated arm independently of compiler inlining.
+    let arm = plan
+        .nodes
+        .iter()
+        .find(|n| n.node_type == crate::vocab::NodeType::Image as u8)
+        .unwrap()
+        .arm;
+    let region = plan.arm(arm.unwrap()).region.0;
+    assert!(crate::lists::allows_nearby_images(&plan, region));
+    plan.component_uses[0].arm = arm;
+    assert!(!crate::lists::allows_nearby_images(&plan, region));
+    plan.component_uses[0].arm = None;
+    plan.component_slots[0].arm = arm;
+    assert!(!crate::lists::allows_nearby_images(&plan, region));
 }

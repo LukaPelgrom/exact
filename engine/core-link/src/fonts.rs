@@ -27,7 +27,10 @@ pub fn plan_uses_android_typography(p: &Plan) -> bool {
         StyleId::LineClamp,
         StyleId::WhiteSpace,
     ];
-    plan_uses_font_typography(p) || crate::plan_uses_paragraphs(p) || binds_style(p, &styles)
+    plan_uses_font_typography(p)
+        || crate::plan_uses_paragraphs(p)
+        || binds_style(p, &styles)
+        || crate::plan_uses_text_decoration(p)
 }
 
 /// Serialize custom font stacks (`index >= 8`) and declared family face records from `plan`
@@ -115,5 +118,16 @@ pub fn plan_uses_select(p: &exact_plan::Plan) -> bool {
                     && exact_core_plan::direct(&p.code_at(b.expr), exact_plan::Opcode::Str)
                         .is_some_and(|s| p.str(exact_plan::StrId(s)) == "select")
             })
+    })
+}
+
+/// Android sp samples needed to scale named text styles at the device font scale.
+pub fn material_sp(plan: &Plan) -> Option<String> {
+    let links = crate::dynamic(exact_core_plan::StyleColumn::Web);
+    let named = |binding| exact_core_plan::names_text_style(plan, &binding, links);
+    plan.bindings.iter().any(named).then(|| {
+        exact_core::style_ir::named::MATERIAL_SP
+            .map(|n| n.to_string())
+            .join(",")
     })
 }

@@ -1,6 +1,7 @@
 import Foundation
 
 import struct ExactModules.CallContext
+import enum ExactModules.ModuleCallError
 
 extension ExactSDKHost: ModuleServiceLifetime {}
 
@@ -13,7 +14,9 @@ extension SessionView {
     guard let session else { return }
     exact_app_modules_take(
       session, Unmanaged.passUnretained(self).toOpaque(), activated,
-      { raw, ticket, sessionID, generation, owner, gesture, name, size, bytes, length in
+      {
+        raw, ticket, sessionID, generation, owner, gesture, node, mount, name, size, bytes, length
+        in
         guard let raw, let name, let bytes else { return }
         let target = String(decoding: UnsafeBufferPointer(start: name, count: size), as: UTF8.self)
         let arguments = Data(bytes: bytes, count: length)
@@ -23,7 +26,7 @@ extension SessionView {
             sessionId: sessionID, generation: generation, owner: owner, requestId: ticket,
             origin: gesture ? .userGesture : .app, userActivation: gesture,
             foreground: view.window != nil)
-          view.startNativeRequest(context, target, arguments)
+          view.startNativeRequest(context, target, arguments, node, mount)
         }
       },
       { raw, ticket in
@@ -39,7 +42,7 @@ extension SessionView {
   }
 
   @MainActor private func startNativeRequest(
-    _ context: CallContext, _ target: String, _ arguments: Data
+    _ context: CallContext, _ target: String, _ arguments: Data, _ node: UInt32, _ mount: UInt32
   ) {
     guard let session else { return }
     let host = AppModuleHost.owned(by: self)
@@ -58,7 +61,12 @@ extension SessionView {
       else { return false }
       return exact_app_modules_live(session, id)
     }
-    services.begin(context, live: live)
+    #if os(macOS)
+      services.begin(context, live: live)
+    #else
+      let resolve = context.userActivation ? presentationOrigin(node, mount) : nil
+      services.begin(context, resolve: resolve, live: live)
+    #endif
     host.requests[id] = Task { @MainActor [weak self, weak host] in
       defer { services.retire(id) }
       guard let host, !Task.isCancelled else { return }
@@ -68,25 +76,46 @@ extension SessionView {
         host.requests.removeValue(forKey: id)
         return
       }
-      let result = try? await invokeAppModule(host, target, context, arguments) {
-        [weak self] sample in
-        guard let self, !Task.isCancelled, self.session == session,
-          AppModuleHost.attached(to: self) === host
-        else { return false }
-        let accepted = sample.withUnsafeBytes { bytes in
-          exact_app_modules_publish(
-            session, id, bytes.bindMemory(to: UInt8.self).baseAddress, bytes.count)
+      let success: Bool
+      let result: Data
+      do {
+        result = try await invokeAppModule(host, target, context, arguments) {
+          [weak self] sample in
+          guard let self, !Task.isCancelled, self.session == session,
+            AppModuleHost.attached(to: self) === host
+          else { return false }
+          let accepted = sample.withUnsafeBytes { bytes in
+            exact_app_modules_publish(
+              session, id, bytes.bindMemory(to: UInt8.self).baseAddress, bytes.count)
+          }
+          if accepted { self.take() }
+          return accepted
         }
-        if accepted { self.take() }
-        return accepted
+        success = true
+      } catch {
+        success = false
+        // Only the adapter can supply a public message. Provider errors carry a category at most.
+        switch error {
+        case let refusal as _ExactUnsafeInteger:
+          result = Data("unsafeInteger\0\(refusal.message)".utf8)
+        case ModuleCallError.busy: result = Data("busy".utf8)
+        case ModuleCallError.invalidArgument: result = Data("invalidArgument".utf8)
+        default: result = Data()
+        }
       }
       guard !Task.isCancelled, let self, self.session == session,
         AppModuleHost.attached(to: self) === host,
         host.requests.removeValue(forKey: id) != nil
       else { return }
-      let accepted = (result ?? Data()).withUnsafeBytes { bytes in
+      #if !os(macOS)
+        guard services.ownsPresentation(id) else {
+          if exact_app_modules_retire(session, id) { self.take() }
+          return
+        }
+      #endif
+      let accepted = result.withUnsafeBytes { bytes in
         exact_app_modules_reply(
-          session, id, result != nil, bytes.bindMemory(to: UInt8.self).baseAddress, bytes.count)
+          session, id, success, bytes.bindMemory(to: UInt8.self).baseAddress, bytes.count)
       }
       if accepted { self.take() }
     }
@@ -97,10 +126,19 @@ extension SessionView {
 func completeModuleCommands(_ view: SessionView, _ accepted: Bool) {
   guard let host = AppModuleHost.attached(to: view) else { return }
   host.applied(accepted)
-  guard let session = view.session, !host.commands.isEmpty else { return }
+  guard let session = view.session else { return }
+  var changed = false
+  #if !os(macOS)
+    if accepted, let services = host.services as? ExactSDKHost,
+      let id = services.retireDetachedPresentation()
+    {
+      host.requests.removeValue(forKey: id)?.cancel()
+      changed = exact_app_modules_retire(session, id)
+    }
+  #endif
+  guard changed || !host.commands.isEmpty else { return }
   let commands = host.commands
   host.commands.removeAll()
-  var changed = false
   for (ticket, apply) in commands {
     guard exact_app_modules_live(session, ticket) else { continue }
     let success = accepted && apply()

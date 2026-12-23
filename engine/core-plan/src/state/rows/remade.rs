@@ -163,7 +163,6 @@ impl Rows {
                 &mut fresh,
                 &keyed,
                 index,
-                self.nest,
             )?;
             turn.table_work().count(|c| {
                 c.rows_rendered += r.nodes.len() as u64;

@@ -3,7 +3,7 @@
 //! only ones read (LLP 1190 C9.2).
 use super::*;
 use crate::{Item, Own};
-use exact_core_eval::{instruction, ResourcePart};
+use exact_core_eval::{calls, instruction, local_expression, ResourcePart};
 use exact_plan::{bytes::Reader, Items, Stdlib};
 
 /// The resource a body reads whole, when it does nothing else.
@@ -36,101 +36,22 @@ pub(crate) fn own_item_only(body: &[u8]) -> bool {
 
 #[inline]
 fn own_with(body: &[u8], allow_index: bool) -> bool {
-    use Opcode::{
-        Add, BindLocal, Bool, Call, Concat, Div, DropLocal, Eq, Field, Ge, Gt, Le, List, LoadIndex,
-        LoadItem, LoadLocal, Lt, Mul, Ne, Neg, Not, Number, Pop, Record, Rem, Return, Str, Sub,
-        Unit, Unwrap,
-    };
-    let mut r = Reader::new(body);
-    while !r.is_empty() {
-        match instruction(&mut r) {
-            Ok((LoadItem, [0, ..])) => {}
-            Ok((LoadIndex, [0, ..])) if allow_index => {}
-            Ok((Call, [call, ..])) if Stdlib::from_wire(call as u8).is_some_and(pure) => {}
-            Ok((
-                Number
-                | Str
-                | Unit
-                | Bool
-                | Add
-                | Sub
-                | Mul
-                | Div
-                | Rem
-                | Neg
-                | Field
-                | Concat
-                | Eq
-                | Ne
-                | Lt
-                | Le
-                | Gt
-                | Ge
-                | Not
-                | Pop
-                | Unwrap
-                | BindLocal
-                | LoadLocal
-                | DropLocal
-                | Record
-                | List
-                | Opcode::Some
-                | Opcode::None
-                | Return,
-                _,
-            )) => {}
+    let mut reader = Reader::new(body);
+    while !reader.is_empty() {
+        match instruction(&mut reader) {
+            Ok((Opcode::LoadItem, [0, ..])) => {}
+            Ok((Opcode::LoadIndex, [0, ..])) if allow_index => {}
+            Ok((op, [arg, ..])) if pure(op, arg as u32) => {}
             _ => return false,
         }
     }
     true
 }
 
-/// Whether a library entry's answer is its arguments' alone.
-#[inline]
-fn pure(call: Stdlib) -> bool {
-    use Stdlib::*;
-    matches!(
-        call,
-        ToFixed
-            | FormatTime
-            | ToString
-            | Length
-            | Range
-            | EncodeRouteSegment
-            | Join
-            | Slice
-            | Includes
-            | ParseNumber
-            | Concat
-            | At
-            | First
-            | Max
-            | Trim
-            | Min
-            | Floor
-            | IsEmpty
-            | IndexOf
-            | Round
-            | Ceil
-            | StartsWith
-            | ReplaceAll
-            | EscapeHtml
-            | SortBy
-            | Split
-            | EncodeURIComponent
-            | EndsWith
-            | Flat
-            | Sum
-            | ToLowerCase
-            | ToUpperCase
-            | Sin
-            | Cos
-            | CalendarDiff
-            | FormatDecimal
-            | FormatDate
-            | FormatNumber
-            | FormatDay
-    )
+pub(super) fn pure(op: Opcode, arg: u32) -> bool {
+    matches!(op, Opcode::Unit | Opcode::Return)
+        || local_expression(op)
+        || op == Opcode::Call && Stdlib::from_wire(arg as u8).is_some_and(calls::pure)
 }
 
 impl Forest {

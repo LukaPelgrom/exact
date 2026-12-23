@@ -1,5 +1,4 @@
 use super::*;
-use exact_plan::{SlotsId, Value};
 
 pub(super) fn initial_writes<const DATA: bool, const SELECT: u32>(
     plan: &Plan,

@@ -6,8 +6,8 @@ use crate::no_std_collections::HashMap;
 #[allow(unused_imports)]
 use crate::no_std_prelude::*;
 use crate::{
-    AlignItems, FragmentArena, FragmentId, GridAlignment, LayoutPoint, LayoutSides, LayoutUnit,
-    NodeKey, SpaceId,
+    AlignItems, Baselines, FragmentArena, FragmentId, GridAlignment, LayoutPoint, LayoutSides,
+    LayoutUnit, NodeKey, SpaceId,
 };
 use alloc::{boxed::Box, rc::Rc, vec::Vec};
 
@@ -86,23 +86,6 @@ impl LaneItemList {
             }
         }
     }
-
-    pub fn truncate(&mut self, new_len: usize) {
-        if new_len >= self.len {
-            return;
-        }
-        let full_chunks = new_len / LANE_CHUNK_SIZE;
-        let rem = new_len % LANE_CHUNK_SIZE;
-        if rem == 0 {
-            self.chunks.truncate(full_chunks);
-        } else {
-            self.chunks.truncate(full_chunks + 1);
-            if let Some(last) = self.chunks.last_mut() {
-                Rc::make_mut(last).truncate(rem);
-            }
-        }
-        self.len = new_len;
-    }
 }
 
 /// Sparse checkpoint of Grid Lanes running state right before `item_idx`.
@@ -110,40 +93,43 @@ impl LaneItemList {
 pub struct LaneCheckpoint {
     pub item_idx: usize,
     pub cursor: u32,
-    pub running_pos: Vec<i64>,
-    pub has_item: u64,
+    /// Each lane's end, past the gap that follows its last item.
+    pub ends: Vec<i64>,
+    /// The first and last lines of the items so far.
+    pub baselines: Baselines,
 }
 
-/// Saved incremental state for a Grid Lanes container's last completed layout.
-/// Holds no retained `FragmentId` references (matched against `prev_frag` by ID).
+/// What places the items of column lanes besides the tracks and the items themselves.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct LanesRecord {
-    pub fragment: FragmentId,
-    pub space: SpaceId,
-    pub run_serial: u64,
-    /// Track axis: `0` for column lanes (stacking vertically), `1` for row lanes.
-    pub grid_axis: u8,
-    pub track_starts: Vec<i64>,
-    pub track_sizes: Vec<LayoutUnit>,
-    pub equal_tracks: bool,
+pub struct LanesShape {
     pub grid_gap: LayoutUnit,
     pub stack_gap: LayoutUnit,
+    /// The content size the items' percentages resolve against in the stacking axis.
+    pub stack_basis: Option<LayoutUnit>,
     pub tolerance: i64,
-    pub tolerance_infinite: bool,
     pub content_start: LayoutPoint,
     pub padding: LayoutSides,
     pub border: LayoutSides,
     pub justify_items: GridAlignment,
     pub align_items: AlignItems,
+}
+
+/// Saved incremental state for the last completed layout of a container of column lanes.
+/// Holds no retained `FragmentId` references (matched against `prev_frag` by ID).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LanesRecord {
+    pub fragment: FragmentId,
+    pub space: SpaceId,
+    pub shape: LanesShape,
+    /// The start and size of each track.
+    pub tracks: Vec<(i64, LayoutUnit)>,
     /// Sparse checkpoints every `LANE_CHECKPOINT_STRIDE` items (shared via `Rc` for O(1) clone).
     pub checkpoints: Vec<Rc<LaneCheckpoint>>,
     /// True when every placed item's overflow lies strictly inside the container border-box
     /// and the container has auto stacking-axis size (so `overflow == border_box(size)` in O(1)).
     pub overflow_contained: bool,
     /// Running state right after `items.len()` items, for O(1) tail append.
-    pub tail_cursor: u32,
-    pub tail_running_pos: Vec<i64>,
-    pub tail_has_item: u64,
+    pub tail: Rc<LaneCheckpoint>,
     /// Per-in-flow-item placement records (1:1 with `fragment.children`).
     pub items: LaneItemList,
 }

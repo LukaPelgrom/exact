@@ -992,3 +992,122 @@ component App:
         assert_eq!(chrome.sheet_grabber, grabber, "{id}");
     }
 }
+
+#[cfg(exact_native)]
+#[test]
+fn search_over_selection_keeps_the_source_live_only_while_it_owns_the_results() {
+    let source = SOURCE.replace(
+        "            h2 \"Library\"",
+        r#"            h2 "Library"
+              if segment == "Map":
+                input type="search" aria-label="Search" aria-controls="found" searchResultsPlacement="detail" testId="query"
+            column id="found" testId="matches":
+              button "Alps" press=selectActivities testId="match""#,
+    );
+    let plan = compile(&source);
+    let wide = sample_at(951., 669.);
+    let narrow = sample_at(466., 678.);
+    let mut engine = CoreEngine::new(&plan, 1, host(wide.viewport())).unwrap();
+    engine.open("/detail").unwrap();
+    let mut scene = Snapshot::default();
+    sync_snapshot(&mut engine, &mut scene);
+    let editor = mounted(&mut engine, &scene, "query");
+    let result = mounted(&mut engine, &scene, "match");
+    let selected = node_id(&mut engine, "detail");
+    let visit = scene
+        .entries()
+        .into_iter()
+        .find(|(e, _)| e.node == selected)
+        .unwrap()
+        .0
+        .visit;
+    let accepts = |s: &Snapshot, id: ContentOwnerId| {
+        s.accepts_target(&exact_scene::Target::new(
+            s.header.revision,
+            id.node,
+            id.generation,
+        ))
+    };
+    assert!(accepts(&scene, editor));
+    assert!(accepts(&scene, result));
+    let stale = ContentOwnerId {
+        generation: editor.generation + 1,
+        ..editor
+    };
+    assert_eq!(
+        engine.set_search_selection(visit, stale, true),
+        Verdict::Idle
+    );
+    assert_eq!(
+        engine.set_search_selection(visit, result, true),
+        Verdict::Idle
+    );
+    assert_eq!(
+        engine.set_search_selection(u64::MAX, editor, true),
+        Verdict::Idle
+    );
+    assert_eq!(engine.resize_with_sample(narrow), Verdict::Accepted);
+    sync_snapshot(&mut engine, &mut scene);
+    assert!(!accepts(&scene, editor));
+    assert!(!scene.inert(selected));
+    assert_eq!(engine.resize_with_sample(wide), Verdict::Accepted);
+    sync_snapshot(&mut engine, &mut scene);
+    assert_eq!(
+        engine.set_search_selection(visit, editor, true),
+        Verdict::Idle
+    );
+    assert_eq!(engine.resize_with_sample(narrow), Verdict::Accepted);
+    sync_snapshot(&mut engine, &mut scene);
+    assert!(
+        accepts(&scene, editor),
+        "covered selection disabled the active search field"
+    );
+    assert!(accepts(&scene, result), "result stopped receiving taps");
+    assert_eq!(engine.url(), "/detail");
+    assert_eq!(
+        engine.set_search_selection(visit, stale, false),
+        Verdict::Idle
+    );
+    assert_eq!(engine.resize_with_sample(wide), Verdict::Accepted);
+    sync_snapshot(&mut engine, &mut scene);
+    assert!(!scene.inert(selected));
+    assert!(accepts(&scene, editor));
+    assert_eq!(
+        engine.set_search_selection(visit, editor, true),
+        Verdict::Idle
+    );
+    assert_eq!(engine.resize_with_sample(narrow), Verdict::Accepted);
+    sync_snapshot(&mut engine, &mut scene);
+    assert!(accepts(&scene, editor));
+    assert!(scene.inert(selected));
+    assert_eq!(
+        engine.set_search_selection(visit, editor, false),
+        Verdict::Accepted
+    );
+    sync_snapshot(&mut engine, &mut scene);
+    assert!(!scene.inert(selected));
+    assert!(!accepts(&scene, editor));
+    assert!(!accepts(&scene, result));
+
+    // A result can retire its field without dismissing the controller first.
+    assert_eq!(engine.resize_with_sample(wide), Verdict::Accepted);
+    sync_snapshot(&mut engine, &mut scene);
+    assert_eq!(
+        engine.set_search_selection(visit, editor, true),
+        Verdict::Idle
+    );
+    assert_eq!(engine.resize_with_sample(narrow), Verdict::Accepted);
+    sync_snapshot(&mut engine, &mut scene);
+    assert!(accepts(&scene, result));
+    assert_eq!(
+        engine.post(exact_engine_api::Event::Press { node: result.node }),
+        Verdict::Queued
+    );
+    assert_eq!(engine.run(), Verdict::Accepted);
+    sync_snapshot(&mut engine, &mut scene);
+    assert!(!accepts(&scene, editor));
+    assert!(
+        !scene.inert(selected),
+        "a retired field kept the selection covered"
+    );
+}

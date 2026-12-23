@@ -5,11 +5,29 @@ use exact_apple_stamp::{
     SdkTarget,
 };
 
-fn detect_sdk_metadata(simulator: bool) -> Result<SdkMetadata> {
+pub(super) fn linked_minimum(build: &str) -> Result<String> {
+    let mut versions = build.lines().filter_map(|line| {
+        let (field, value) = line.trim().split_once(char::is_whitespace)?;
+        (field == "minos").then(|| value.trim())
+    });
+    let version = versions
+        .next()
+        .ok_or("missing host LC_BUILD_VERSION minos")?;
+    reject_if!(versions.next().is_some() => "ambiguous host LC_BUILD_VERSION minos");
+    exact_apple_stamp::plist::validate_apple_version("minos", version)
+        .map_err(|err| err.to_string())?;
+    Ok(version.to_owned())
+}
+
+fn detect_sdk_metadata(simulator: bool, executable: &Path) -> Result<SdkMetadata> {
     let (_, platform_name, _) = catalogue::names(simulator);
     let query = |flag: &str| run("xcrun", &strings(&["--sdk", platform_name, flag]));
     let platform_version = query("--show-sdk-version")?;
     let build = query("--show-sdk-build-version")?;
+    let load_commands = run(
+        "xcrun",
+        &strings(&["vtool", "-show-build", &executable.to_string_lossy()]),
+    )?;
     let xcode_out = run("xcodebuild", &strings(&["-version"]))?;
     let mut xcode = "1600".to_string();
     let mut xcode_build = "16A242d".to_string();
@@ -34,7 +52,7 @@ fn detect_sdk_metadata(simulator: bool) -> Result<SdkMetadata> {
         build,
         platform_name: platform_name.into(),
         platform_version,
-        minimum_os_version: "16.0".into(),
+        minimum_os_version: linked_minimum(&load_commands)?,
         xcode,
         xcode_build,
     })
@@ -59,11 +77,11 @@ fn emit_pack(
     let host = &mut manifest.hosts[0];
     let bundle_dst = out.join(&host.bundle_dir);
     if bundle_dst.exists() {
-        fs::remove_dir_all(&bundle_dst).map_err(|e| e.to_string())?;
+        fs::remove_dir_all(&bundle_dst)?;
     }
     resident::copy(bundle, &bundle_dst)?;
     if bundle_dst.join("_CodeSignature").exists() {
-        fs::remove_dir_all(bundle_dst.join("_CodeSignature")).map_err(|e| e.to_string())?;
+        fs::remove_dir_all(bundle_dst.join("_CodeSignature"))?;
     }
     // Strip placeholder per-app payloads; the stamper writes the target app's own plan,
     // development tables, and baked vectors, and `verify-payload` admits only the host
@@ -76,7 +94,7 @@ fn emit_pack(
     ] {
         let p = bundle_dst.join(placeholder);
         if p.is_file() {
-            fs::remove_file(&p).map_err(|e| e.to_string())?;
+            fs::remove_file(&p)?;
         }
     }
     // The local simulator product is ad hoc signed. The signature is also
@@ -90,17 +108,18 @@ fn emit_pack(
             ],
         )?;
     }
-    let exec_bytes = fs::read(bundle_dst.join(&host.executable_name)).map_err(|e| e.to_string())?;
+    let executable = bundle_dst.join(&host.executable_name);
+    let exec_bytes = fs::read(&executable)?;
     host.host_bytes = exec_bytes.len() as u64;
     host.executable_sha256 = sha256_hex(&exec_bytes);
-    let link_map = fs::read(link_map).map_err(|e| e.to_string())?;
+    let link_map = fs::read(link_map)?;
     let base_ledger = ledger::of_link_map(&link_map, host.host_bytes)?;
     let ledger_rel = format!("apple/{}/ledger.json", host.id);
     write_pretty(out.join(&ledger_rel), &base_ledger)?;
     host.ledger_path = Some(ledger_rel);
     host.symbols_id = Some(format!("exact-symbols-{}-{commit}.tar.zst", host.id));
     manifest.commit = commit;
-    manifest.sdk = detect_sdk_metadata(simulator)?;
+    manifest.sdk = detect_sdk_metadata(simulator, &executable)?;
     module_pack::pack(out, &manifest, simulator)?;
     let manifest_path = out.join(HOST_MANIFEST_REL_PATH);
     write_pretty(&manifest_path, &manifest)?;
@@ -110,7 +129,7 @@ fn emit_pack(
 /// Packs an unsigned `dev-sim` (`ios-sim-host`, `PLATFORM_IOSSIMULATOR = 7`) directory
 /// with `apple/manifest.json`, `apple/dev-sim/Hello.app`, and compact `ledger.json`.
 pub fn pack_dev_sim(out: &Path, commit: &str) -> Result<PathBuf> {
-    let prepared = prebuilt::prepare_for(ResidentKind::Core, |_| Ok(()))?;
+    let prepared = prebuilt::prepare_for(prebuilt::Recipe::SIMULATOR_PACK, |_| Ok(()))?;
     emit_pack(
         out,
         commit,

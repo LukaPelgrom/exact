@@ -151,7 +151,7 @@ component App:
   view:
     column:
       button "Open" press=show
-      dialog id="editor" class=Editor:
+      dialog id="editor" class=Editor aria-label="Edit draft":
         input aria-label="Draft"
 ```
 

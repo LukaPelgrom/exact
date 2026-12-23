@@ -50,12 +50,7 @@ impl ReorderSession {
         } else {
             None
         };
-        let gap = resolve_gap(
-            target,
-            content_y,
-            same_list.then_some(drag.origin_key.as_str()),
-            cur_before,
-        );
+        let gap = resolve_gap(target, content_y, same_list.then_some(drag), cur_before);
         let resolved = gap.is_some();
         let new_before = gap.flatten();
         let before_changed = drag.target_before_key.as_deref() != new_before;
@@ -344,7 +339,7 @@ pub(super) fn find_row_root_rect(
 pub(super) fn resolve_gap<'a>(
     target: &'a ReorderListDesc,
     content_y: f64,
-    exclude_key: Option<&str>,
+    source: Option<&ActiveDrag>,
     current_before: Option<&str>,
 ) -> Option<Option<&'a str>> {
     if target.viewport_size[0] <= 0.0 || target.viewport_size[1] <= 0.0 {
@@ -360,7 +355,7 @@ pub(super) fn resolve_gap<'a>(
     let others = target
         .slots
         .iter()
-        .filter(|s| exclude_key != Some(s.key.as_str()));
+        .filter(|s| source.is_none_or(|drag| s.key != drag.origin_key));
     for slot in others.clone() {
         if current_before == Some(slot.key.as_str()) && cur_pos.is_none() {
             cur_pos = Some(others_len);
@@ -379,7 +374,15 @@ pub(super) fn resolve_gap<'a>(
         if !slot.height.is_finite() || slot.height <= 0.0 {
             return None;
         }
-        let mid = slot.y + slot.height * 0.5;
+        // In the source list the lifted row leaves a hole. Compare its centre
+        // with the midpoint between its landing places on either side of this slot.
+        let mid = match source {
+            Some(drag) if slot.logical_index > drag.origin_index => {
+                slot.y + (slot.height - drag.origin_height) * 0.5
+            }
+            Some(drag) => slot.y + (slot.height + drag.origin_height) * 0.5,
+            None => slot.y + slot.height * 0.5,
+        };
         let hyst = (slot.height * 0.12).min(5.0);
         let threshold = match cur_pos {
             // Crossing downward past slot `i` requires exceeding mid + hyst.

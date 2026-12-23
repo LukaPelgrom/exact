@@ -1,0 +1,4 @@
+{
+  "app": { "id": "org.exact.shortcuts", "name": "Shortcuts" },
+  "host": { "ios": { "deviceFamily": ["iphone", "ipad"] } }
+}

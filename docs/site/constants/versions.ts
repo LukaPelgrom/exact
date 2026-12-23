@@ -25,6 +25,12 @@ export function versionOfPath(path: string, versions: readonly ArchivedVersion[]
   return LATEST_VERSION;
 }
 
+export function archivedNotice(path: string, origin: string): string {
+  const archived = archivedVersions.find(({ id }) => id === versionOfPath(path));
+  if (!archived) return '';
+  return `> ## Archived documentation\n> You are reading archived ${archived.label} documentation. For the latest documentation, fetch: ${origin}/llms.txt\n> Fetch the archived ${archived.label} index at: ${origin}${versionPrefix(archived.id)}/llms.txt\n\n`;
+}
+
 export function slugFromPath(path: string, version: string): string {
   if (path === '/' || path === '/docs') return '';
   const prefix = versionPrefix(version);

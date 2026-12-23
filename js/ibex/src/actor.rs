@@ -5,7 +5,7 @@ use crate::{
     carrier::local::Host, turn_host, ArgsInput, CachedBytes, IbexAppCarrier, IbexEngine,
     LocalRequest, ModuleRef,
 };
-use exact_engine_api::Reply;
+use exact_engine_api::{CallFailure, Reply};
 use exact_grants::{origin_of, Origin};
 use exact_js_api::{
     ActorIdentity, CallOutcome, CallSignature, CompiledModule, EngineConfig, ExecutionMode,
@@ -305,6 +305,14 @@ impl IbexActorRuntime {
     }
 
     pub fn complete(&mut self, operation: &ActorOperation, result: Result<Vec<u8>, String>) {
+        self.complete_reply(operation, result.map_err(Host::unavailable));
+    }
+
+    pub fn complete_reply(
+        &mut self,
+        operation: &ActorOperation,
+        result: Result<Vec<u8>, CallFailure>,
+    ) {
         let ActorOperation(instance, id) = operation;
         if &self.instance != instance {
             return;

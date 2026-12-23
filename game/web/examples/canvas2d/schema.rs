@@ -2,7 +2,9 @@ mod game;
 
 use exact_game_core::*;
 use exact_game_web::{schema::Bridge, WebGame};
-use game::{Sprite, Walk, ACTIONS, SEED, SPRITE};
+use game::{Sprite, Walk, ACTIONS, SPRITE};
+
+const SEED: u64 = 7;
 
 fn replay() -> (Sprite, u64) {
     let mut sim = Sim::new::<Walk>((), SEED, Walk::identity()).unwrap();
@@ -34,7 +36,9 @@ fn main() {
             data::hex16(hash)
         );
     } else {
-        Bridge::new(ACTIONS).publication(SPRITE).print::<Walk>(SEED);
+        Bridge::new(&ACTIONS)
+            .publication(SPRITE)
+            .print::<Walk>(SEED);
     }
 }
 

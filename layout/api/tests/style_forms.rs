@@ -5,42 +5,40 @@ fn pending(_: NodeKey, _: &QuestionKind) -> Result<Box<dyn SolverFrame>, LayoutR
 }
 
 #[test]
-fn size_keywords_are_refused_before_any_parent_reads_or_caches_a_child_size() {
-    for keyword in [SizeKeyword::Content] {
-        for axis in 0..2 {
-            for field in 0..4 {
-                if keyword == SizeKeyword::Content && field != 3 {
-                    continue;
-                }
-                let mut tree = SimpleTree::default();
-                let root = tree.insert(None, BoxStyle::default());
-                let mut style = BoxStyle::default();
-                let value = match field {
-                    0 => &mut style.size[axis],
-                    1 => &mut style.min_size[axis],
-                    2 => &mut style.max_size[axis],
-                    _ => &mut style.flex_basis,
-                };
-                *value = LengthValue::Keyword(keyword);
-                let child = tree.insert(Some(root), style);
-                let releases = LayoutReleases::default();
-                let mut job = releases.job(0, 0, tree, SolverRegistry::new(pending));
-                for solver in [Solver::Block, Solver::Flex, Solver::Grid, Solver::Columns] {
-                    assert_eq!(
-                        job.start(root, ConstraintSpace::default(), solver),
-                        Err(LayoutRefusal::UnlinkedSolver(keyword.name()))
-                    );
-                }
-                // The default substitution reaches the factory; it cannot satisfy the keyword check.
-                assert_eq!(
-                    job.write(move |t| t.set_style(child, BoxStyle::default())),
-                    WriteDisposition::Applied
-                );
-                assert_eq!(
-                    job.start(root, ConstraintSpace::default(), Solver::Block),
-                    Err(LayoutRefusal::UnsupportedSpace)
-                );
-            }
+fn content_is_refused_outside_flex_items_before_a_parent_reads_or_caches_a_size() {
+    fn check(style: BoxStyle, expected: LayoutRefusal) {
+        let mut tree = SimpleTree::default();
+        let root = tree.insert(None, BoxStyle::default());
+        let child = tree.insert(Some(root), style);
+        let releases = LayoutReleases::default();
+        let mut job = releases.job(0, 0, tree, SolverRegistry::new(pending));
+        for solver in [Solver::Block, Solver::Flex, Solver::Grid, Solver::Columns] {
+            assert_eq!(
+                job.start(root, ConstraintSpace::default(), solver),
+                Err(expected)
+            );
+        }
+        assert_eq!(
+            job.write(move |t| t.set_style(child, BoxStyle::default())),
+            WriteDisposition::Applied
+        );
+        assert_eq!(
+            job.start(root, ConstraintSpace::default(), Solver::Block),
+            Err(LayoutRefusal::UnsupportedSpace)
+        );
+    }
+
+    let content = LengthValue::Keyword(SizeKeyword::Content);
+    for axis in 0..2 {
+        for field in 0..3 {
+            let mut style = BoxStyle::default();
+            let sizes = match field {
+                0 => &mut style.size,
+                1 => &mut style.min_size,
+                _ => &mut style.max_size,
+            };
+            sizes[axis] = content;
+            check(style, LayoutRefusal::UnlinkedSolver("content"));
         }
     }
 }

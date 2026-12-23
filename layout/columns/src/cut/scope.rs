@@ -111,10 +111,7 @@ impl Pieces<'_, '_> {
 
     pub(super) fn overlapping_forced_flex_items(&self, frag: &Fragment, style: &BoxStyle) -> bool {
         style.display == Display::Flex
-            && matches!(
-                style.flex_direction,
-                FlexDirection::Column | FlexDirection::ColumnReverse
-            )
+            && style.flex_direction.is_column()
             && !monolithic(self.ctx.tree, frag.node)
             && !stacked(&self.ctx.arena, frag)
             && frag
@@ -168,10 +165,7 @@ impl Pieces<'_, '_> {
             && parallel
             && !self.stop_forced
             && style.display == Display::Flex
-            && matches!(
-                style.flex_direction,
-                FlexDirection::Column | FlexDirection::ColumnReverse
-            )
+            && style.flex_direction.is_column()
         {
             return Err(refuse(
                 "automatic cut through overlapping column flex items",
@@ -343,10 +337,7 @@ impl Cutter<'_, '_> {
 pub(super) fn parallel_items(ctx: &StepContext<'_>, row: &Fragment, style: &BoxStyle) -> bool {
     (style.display == Display::Grid
         || style.flex_wrap != FlexWrap::Nowrap
-        || matches!(
-            style.flex_direction,
-            FlexDirection::Row | FlexDirection::RowReverse
-        ))
+        || !style.flex_direction.is_column())
         && row
             .children
             .iter()

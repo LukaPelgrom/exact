@@ -59,3 +59,30 @@ fn localized_text_byte_row_and_separate_translation_assets() {
         assert!(asset("en").is_err());
     }
 }
+
+/// A page with translations asks for the reader's language as it opens, so even a long page
+/// starts without waiting for input.
+#[test]
+fn a_long_page_with_translations_starts_as_it_opens() {
+    let app = crate::expr_tests::repository().join("apps/web-fixture/texts");
+    let source = fs::read_to_string(app.join("app.contract")).unwrap();
+    let rows: String = (0..320)
+        .map(|i| {
+            format!(
+                "      if count > {i}:\n        text `Row {i} of a long page, now ${{count}}`\n"
+            )
+        })
+        .collect();
+    let source = format!("{}{source}{rows}", crate::expr_tests::days::BUILD_ROUTE);
+    for (translated, waits) in [(false, true), (true, false)] {
+        let (_temp, mut request) = crate::regressions_tests::fixture(&source);
+        request.development = false;
+        install_tables(&request.app);
+        if !translated {
+            for file in ["de.json", "de-AT.json"] {
+                fs::remove_file(request.app.join("strings").join(file)).unwrap();
+            }
+        }
+        assert_eq!(publish(&request).contains("function _boot("), waits);
+    }
+}

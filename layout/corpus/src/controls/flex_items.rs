@@ -1,4 +1,4 @@
-use super::inline::{browser_matches_capture, compare};
+use super::inline::{browser_matches_capture, compare, parent, sized as box_of};
 use crate::{
     document::{Element, Node},
     property::{ColumnCount, Extent, Factor, Length, Maximum, Property as P, Ratio, Size},
@@ -10,24 +10,11 @@ use exact_layout::{
 
 type Cases = Vec<(String, Node)>;
 
-fn parent(children: Vec<Node>) -> Node {
-    Node {
-        children,
-        ..Node::default()
-    }
-}
-
 fn text(s: &str) -> Node {
     Node {
         text: s.into(),
         ..Node::default()
     }
-}
-
-fn box_of(w: u16, h: u16) -> Node {
-    Node::default()
-        .with(P::Width(Size::Px(w)))
-        .with(P::Height(Size::Px(h)))
 }
 
 const AXES: [F; 4] = [F::Row, F::Column, F::RowReverse, F::ColumnReverse];
@@ -54,21 +41,36 @@ const JUSTIFY: [J; 10] = [
     J::SpaceEvenly,
 ];
 
-/// Hold the perpendicular alignment fixed while crossing the inline alignment with
-/// direction, overflow, text and line wrapping. Both inset pairs stay automatic.
-fn inline_alignments(positioned: bool) -> Cases {
+/// The alignment that acts on the inline axis, or on the block axis, crossed with
+/// direction, an item that overflows that axis, text and line wrapping, with margins on
+/// that axis's sides. The other alignment and both inset pairs stay fixed.
+fn axis_alignments(block: bool, positioned: bool) -> Cases {
+    let (justified, aligned, align) = match block {
+        true => (F::Column, F::Row, A::Center),
+        false => (F::Row, F::Column, A::Baseline),
+    };
+    let justified = JUSTIFY.map(|j| (justified, j, align));
+    let aligned = ALIGNS.map(|a| (aligned, J::Center, a));
+    let (name, side, sizes) = match block {
+        true => ("block", "height", [18, 91]),
+        false => ("inline", "width", [26, 123]),
+    };
     let mut cases = vec![];
-    let row = JUSTIFY.map(|j| (F::Row, j, A::Baseline));
-    let column = ALIGNS.map(|a| (F::Column, J::Center, a));
-    for (axis, justify, align) in row.into_iter().chain(column) {
+    for (axis, justify, align) in justified.into_iter().chain(aligned) {
         for direction in [Direction::Ltr, Direction::Rtl] {
-            for width in [26, 123] {
+            for size in sizes {
                 for words in [false, true] {
                     for wrap in [FlexWrap::Nowrap, FlexWrap::Wrap, FlexWrap::WrapReverse] {
-                        let mut item = box_of(width, 18)
-                            .with(P::MarginLeft(Length::Px(5)))
-                            .with(P::MarginRight(Length::Px(-2)))
-                            .with(P::FlexShrink(Factor(0)));
+                        let mut item = if block {
+                            box_of(26, size)
+                                .with(P::MarginTop(Length::Px(5)))
+                                .with(P::MarginBottom(Length::Px(-2)))
+                        } else {
+                            box_of(size, 18)
+                                .with(P::MarginLeft(Length::Px(5)))
+                                .with(P::MarginRight(Length::Px(-2)))
+                        }
+                        .with(P::FlexShrink(Factor(0)));
                         if words {
                             item.children.push(text("XX"));
                         }
@@ -87,50 +89,7 @@ fn inline_alignments(positioned: bool) -> Cases {
                             .with(P::Width(Size::Px(97)))
                             .with(P::Height(Size::Px(65)))
                             .with(P::FontSize(10));
-                        cases.push((format!("inline {axis:?} {justify:?} {align:?} {direction:?} width {width} text {words} {wrap:?}"), root));
-                    }
-                }
-            }
-        }
-    }
-    cases
-}
-
-/// The same crossing on the block axis: the alignment that acts on it against
-/// direction, a tall item that overflows, text and line wrapping, each varied
-/// alone, with margins on the block sides.
-fn block_alignments(positioned: bool) -> Cases {
-    let mut cases = vec![];
-    let column = JUSTIFY.map(|j| (F::Column, j, A::Center));
-    let row = ALIGNS.map(|a| (F::Row, J::Center, a));
-    for (axis, justify, align) in column.into_iter().chain(row) {
-        for direction in [Direction::Ltr, Direction::Rtl] {
-            for height in [18, 91] {
-                for words in [false, true] {
-                    for wrap in [FlexWrap::Nowrap, FlexWrap::Wrap, FlexWrap::WrapReverse] {
-                        let mut item = box_of(26, height)
-                            .with(P::MarginTop(Length::Px(5)))
-                            .with(P::MarginBottom(Length::Px(-2)))
-                            .with(P::FlexShrink(Factor(0)));
-                        if words {
-                            item.children.push(text("XX"));
-                        }
-                        if positioned {
-                            item.set(P::Position(Position::Absolute));
-                        }
-                        let peer = text("X").with(P::FontSize(16));
-                        let root = parent(vec![peer, item])
-                            .with(P::Display(Display::Flex))
-                            .with(P::Position(Position::Relative))
-                            .with(P::FlexDirection(axis))
-                            .with(P::Direction(direction))
-                            .with(P::FlexWrap(wrap))
-                            .with(P::JustifyContent(justify))
-                            .with(P::AlignItems(align))
-                            .with(P::Width(Size::Px(97)))
-                            .with(P::Height(Size::Px(65)))
-                            .with(P::FontSize(10));
-                        cases.push((format!("block {axis:?} {justify:?} {align:?} {direction:?} height {height} text {words} {wrap:?}"), root));
+                        cases.push((format!("{name} {axis:?} {justify:?} {align:?} {direction:?} {side} {size} text {words} {wrap:?}"), root));
                     }
                 }
             }
@@ -494,13 +453,13 @@ fn alignment(positioned: bool) -> Cases {
             }
         }
     }
-    output.extend(inline_alignments(positioned));
+    output.extend(axis_alignments(false, positioned));
     output.extend(if positioned {
         static_content()
     } else {
         percentage_items()
     });
-    output.extend(block_alignments(positioned));
+    output.extend(axis_alignments(true, positioned));
     if !positioned {
         output.extend(baseline_lines());
     }

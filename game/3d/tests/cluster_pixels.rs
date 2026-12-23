@@ -18,7 +18,11 @@ fn room_picture() {
         return;
     };
     let pictures = device::draw(&mut gpu, &frames);
-    assert!(pictures[0].chunks_exact(4).any(|p| p[0] > 40 && p[1] > 10));
+    assert!(pictures[0]
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .any(|p| p[0] > 40 && p[1] > 10));
     let kept = include_str!("room.hex");
     if std::env::var_os("CLUSTER_KEEP").is_some() {
         std::fs::write(
@@ -30,7 +34,9 @@ fn room_picture() {
         let reference: Vec<_> = kept
             .trim()
             .as_bytes()
-            .chunks_exact(2)
+            .as_chunks::<2>()
+            .0
+            .iter()
             .map(|p| u8::from_str_radix(std::str::from_utf8(p).unwrap(), 16).unwrap())
             .collect();
         assert_eq!(reference.len(), pictures[0].len());
@@ -57,7 +63,9 @@ fn room_picture() {
         let mut ppm = format!("P6\n{} {}\n255\n", SIZE[0], SIZE[1]).into_bytes();
         ppm.extend(
             pictures[0]
-                .chunks_exact(4)
+                .as_chunks::<4>()
+                .0
+                .iter()
                 .flat_map(|p| p[..3].iter())
                 .copied(),
         );

@@ -221,7 +221,15 @@ function extractDocsFromRef(repoDir: string, ref: string, stageDir: string, requ
     const base = entry.slice('docs/'.length);
     if (entry.endsWith('.md') && !EXCLUDED_TOP_LEVEL.has(base)) paths.push(entry);
   }
-  const optional = ['docs/recipes', 'docs/site/prompts', 'docs/site/constants/navigation.ts'];
+  const optional = [
+    'docs/recipes',
+    'docs/site/prompts',
+    'docs/site/constants/navigation.ts',
+    'docs/site/constants/recipes.ts',
+    'docs/site/constants/redirects.ts',
+    'docs/site/tools/recipes.ts',
+    'contract/reference/docs/recipes',
+  ];
   for (const rel of optional) {
     if (gitObjectTypeAtRef(repoDir, ref, rel) !== null) paths.push(rel);
   }

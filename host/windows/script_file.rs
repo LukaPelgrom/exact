@@ -3,6 +3,8 @@ use exact_plan::{Plan, Value};
 #[cfg(feature = "embedded-pictures")]
 use exact_windows::PicturePreview;
 use exact_windows::{Answer, Calls, Script, Sources};
+#[cfg(any(windows, test))]
+use std::path::PathBuf;
 
 pub trait Snapshot: Send + 'static {
     fn value(&self) -> Value;
@@ -24,7 +26,7 @@ impl Document {
     pub fn new(plan: &Plan, input: impl Snapshot) -> Result<Self, String> {
         let native = Self::NAMES
             .iter()
-            .filter(|&&s| s != super::EXPORT)
+            .filter(|&&s| s == super::INPUT || s == "embeddedPicture")
             .map(|&s| String::from(s))
             .collect();
         #[cfg(feature = "embedded-pictures")]
@@ -56,8 +58,16 @@ impl Document {
 }
 
 impl Sources for Document {
+    #[cfg(feature = "button-access")]
+    const COMMAND_BUTTONS: bool = super::LIST_BUTTONS;
+    #[cfg(feature = "button-access")]
+    const SCROLL_BUTTONS: bool = super::LIST_BUTTONS;
+    #[cfg(feature = "paired-arrows")]
+    const ROOT_GRID: Option<&'static str> = super::ROOT_GRID;
     const TEXT_EXPORT: bool = true;
-    const SINGLE_INPUT: bool = true;
+    const INPUTS: usize = super::INPUTS;
+    const FIND_KEYS: bool = super::FIND_KEYS;
+    const CTRL_ENTER: Option<(&'static str, &'static str)> = super::CTRL_ENTER;
     const NAMES: &'static [&'static str] = super::SOURCES;
     const MANIFEST: Option<&'static str> = Some(super::MANIFEST);
     #[cfg(feature = "embedded-pictures")]
@@ -70,4 +80,23 @@ impl Calls for Document {
     fn call(&mut self, name: &str, args: &[Value], answer: Answer) {
         self.script.call(name, args, answer);
     }
+}
+
+#[cfg(windows)]
+pub fn paths() -> impl Iterator<Item = PathBuf> {
+    std::env::args_os().skip(1).map(PathBuf::from)
+}
+
+#[cfg(any(windows, test))]
+pub fn one_path<T: From<PathBuf>>(
+    mut args: impl Iterator<Item = PathBuf>,
+    choose: impl FnOnce() -> Result<T, String>,
+) -> Result<T, String> {
+    let Some(path) = args.next() else {
+        return choose();
+    };
+    if args.next().is_some() {
+        return Err("Open one file at a time.".into());
+    }
+    Ok(path.into())
 }

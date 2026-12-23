@@ -22,7 +22,7 @@ const RESOURCE: &str = "resource:";
 pub fn of_bundle(map: &Path, bundle: &Path, executable: &Path) -> Result<Ledger> {
     // The linker writes literal-string bytes into the map without UTF-8 escaping.
     let bytes = fs::read(map).map_err(|e| format!("read {}: {e}", map.display()))?;
-    let size = fs::metadata(executable).map_err(|e| e.to_string())?.len();
+    let size = fs::metadata(executable)?.len();
     let app_module = bundle_scene_module(bundle);
     let mut ledger = of_link_map_for_module(&bytes, size, app_module.as_deref())?;
     resources(bundle, bundle, executable, &mut ledger)?;
@@ -44,13 +44,13 @@ fn resources(
     executable: &Path,
     ledger: &mut Ledger,
 ) -> Result<()> {
-    for entry in fs::read_dir(directory).map_err(|e| e.to_string())? {
-        let path = entry.map_err(|e| e.to_string())?.path();
+    for entry in fs::read_dir(directory)? {
+        let path = entry?.path();
         if path.is_dir() {
             resources(&path, bundle, executable, ledger)?;
         } else if path != executable {
             let name = path.strip_prefix(bundle).map_err(|e| e.to_string())?;
-            let bytes = fs::metadata(&path).map_err(|e| e.to_string())?.len();
+            let bytes = fs::metadata(&path)?.len();
             ledger.insert(format!("{RESOURCE}{}", name.display()), bytes);
         }
     }
@@ -86,11 +86,8 @@ fn identifier_tail(text: &[u8]) -> Option<(&str, &[u8])> {
     let length = usize::try_from(number(&text[..digits], 10)?).ok()?;
     let (name, tail) = text[digits..].split_at_checked(length)?;
     let (&first, rest) = name.split_first()?;
-    if !(first.is_ascii_alphabetic() || first == b'_')
-        || !rest.iter().all(|b| b.is_ascii_alphanumeric() || *b == b'_')
-    {
-        return None;
-    }
+    return_if!(!(first.is_ascii_alphabetic() || first == b'_')
+        || !rest.iter().all(|b| b.is_ascii_alphanumeric() || *b == b'_') => None);
     Some((std::str::from_utf8(name).ok()?, tail))
 }
 
@@ -117,9 +114,7 @@ fn split_byte(raw: &[u8], delim: u8) -> Option<(&[u8], &[u8])> {
 #[inline]
 fn number(bytes: &[u8], radix: u32) -> Option<u64> {
     let digits = bytes.strip_prefix(b"+").unwrap_or(bytes);
-    if digits.is_empty() {
-        return None;
-    }
+    return_if!(digits.is_empty() => None);
     digits.iter().try_fold(0u64, |value, &b| {
         value
             .checked_mul(radix.into())?
@@ -200,9 +195,7 @@ impl<'a> Object<'a> {
 
     // A late Swift symbol can identify the module for all earlier bytes of the object.
     fn observe(&mut self, name: &'a [u8], app: Option<&'a str>) {
-        if !self.swift_object || self.module.is_some() {
-            return;
-        }
+        return_if!(!self.swift_object || self.module.is_some());
         let path = Path::new(self.path.as_ref());
         let swift =
             name.starts_with(b"_$s") || name.starts_with(b"$s") || name.starts_with(b"l_$s");
@@ -319,9 +312,7 @@ pub fn of_link_map_for_module(
             *obj.bytes.get_or_insert(0) += size;
         }
     }
-    if live > total {
-        return Err(format!("link-map symbols {live} exceed executable bytes {total}").into());
-    }
+    reject_if!(live > total => "link-map symbols {live} exceed executable bytes {total}");
     if !last_rust.0.is_empty() {
         *counts.entry(("rust:", last_rust.0)).or_insert(0) += last_rust.1;
     }
@@ -391,9 +382,7 @@ pub const SENTINELS: &[(&str, &str)] = &[
 
 /// The forbidden group and crate a crate name belongs to.
 fn forbidden_crate(name: &str) -> Option<(&'static str, &'static str)> {
-    if name == "core" || name == "alloc" {
-        return None;
-    }
+    return_if!(name == "core" || name == "alloc" => None);
     FORBIDDEN.iter().find_map(|&(group, crates)| {
         crates
             .iter()
@@ -541,25 +530,11 @@ impl Forbidden {
 
 /// A legacy-mangled Rust symbol: `__ZN…17h<16 hex digits>E`, with any vendor suffix.
 fn legacy_rust(name: &str) -> bool {
-    let Some(hash) = name.rfind("17h").and_then(|at| name.get(at + 3..)) else {
-        return false;
-    };
+    let_or_return!(Some(hash) = name.rfind("17h").and_then(|at| name.get(at + 3..)) => false);
     let digit = |b: &u8| matches!(b, b'0'..=b'9' | b'a'..=b'f');
     let digits = hash.bytes().take_while(digit).count();
     let rest = &hash[digits..];
     name.starts_with("__ZN") && digits == 16 && (rest == "E" || rest.starts_with("E."))
-}
-
-#[inline]
-fn has_bytes(hay: &[u8], needle: &[u8], anchor: usize) -> bool {
-    if hay.len() < needle.len() {
-        return false;
-    }
-    let end = hay.len() - needle.len() + 1;
-    hay[anchor..end + anchor]
-        .iter()
-        .enumerate()
-        .any(|(i, &b)| b == needle[anchor] && hay[i..].starts_with(needle))
 }
 
 /// The forbidden-object gate of LLP 1190 C8 over a release link's map, written before
@@ -584,7 +559,8 @@ fn has_bytes(hay: &[u8], needle: &[u8], anchor: usize) -> bool {
 /// cannot read refuses the link. Dead-stripped symbols are not in the link and are not
 /// read.
 pub fn forbidden(map: &[u8]) -> Forbidden {
-    const ANCHORS: [usize; SENTINELS.len()] = [10, 24, 8, 10, 4];
+    let sentinels: [_; SENTINELS.len()] =
+        std::array::from_fn(|i| memchr::memmem::Finder::new(SENTINELS[i].1));
     let mut out = Forbidden::default();
     let mut held: BTreeMap<(&str, &str), [u64; 3]> = BTreeMap::new();
     let mut reached = [0usize; SENTINELS.len()];
@@ -607,8 +583,8 @@ pub fn forbidden(map: &[u8]) -> Forbidden {
         };
         let name_b = split_byte(rest, b']').map_or(rest, |(_, n)| n).trim_ascii();
         if name_b.len() >= 11 {
-            for (i, (&(_, frag), &anchor)) in SENTINELS.iter().zip(&ANCHORS).enumerate() {
-                reached[i] += usize::from(has_bytes(name_b, frag.as_bytes(), anchor));
+            for (count, finder) in reached.iter_mut().zip(&sentinels) {
+                *count += usize::from(finder.find(name_b).is_some());
             }
         }
         let (is_v0, is_legacy) = (name_b.starts_with(b"__R"), name_b.starts_with(b"__ZN"));
@@ -716,9 +692,8 @@ pub fn check(
 /// Read the live names, including non-UTF-8 literals, before the dead-stripped section.
 pub fn live_symbols(map: &[u8]) -> Result<Vec<&[u8]>> {
     let mut lines = map.split(|&byte| byte == b'\n');
-    if !lines.any(|line| line == b"# Symbols:") {
-        return Err("link map lacks live symbols. Rebuild the device product.".into());
-    }
+    reject_if!(!lines.any(|line| line == b"# Symbols:") =>
+        "link map lacks live symbols. Rebuild the device product.".into());
     let mut names = Vec::with_capacity(map.len() / 96);
     for line in lines
         .filter(|line| !line.iter().all(u8::is_ascii_whitespace))
@@ -742,9 +717,8 @@ pub fn live_symbols(map: &[u8]) -> Result<Vec<&[u8]>> {
             })?;
         names.push(name);
     }
-    if names.is_empty() {
-        return Err("link map has no live symbols. Rebuild the device product.".into());
-    }
+    reject_if!(names.is_empty() =>
+        "link map has no live symbols. Rebuild the device product.".into());
     Ok(names)
 }
 

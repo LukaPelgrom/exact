@@ -1,0 +1,3 @@
+module:
+  requires signin.apple
+  async read() -> string

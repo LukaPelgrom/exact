@@ -1452,6 +1452,8 @@ mod filters;
 mod gradients;
 #[path = "product_native/line_clamp.rs"]
 mod line_clamp;
+#[path = "product_native/number_tokens.rs"]
+mod number_tokens;
 #[path = "product_native/open_border.rs"]
 mod open_border;
 

@@ -4,6 +4,12 @@ use super::*;
 use crate::no_std_prelude::*;
 
 impl BoxStyle {
+    /// `flex-basis` applies only to a flex item (CSS Flexbox 1 §7.2.3), so any
+    /// other box may carry a keyword there unread.
+    pub(super) fn has_flex_item_keywords(&self) -> bool {
+        (0..2).any(|axis| self.flex_item_keywords.preferred(axis).is_some())
+    }
+
     /// A refusal contributed by this box to a visible subtree.
     pub fn layout_refusal(&self, text: &str, text_style: &TextStyle) -> Option<LayoutRefusal> {
         let visible = self.display == Display::Contents
@@ -55,7 +61,9 @@ impl BoxStyle {
             }
         }
         if let LengthValue::Keyword(k) = self.flex_basis {
-            if k != SizeKeyword::Stretch || self.flex_item_keywords.basis().is_some() {
+            if !matches!(k, SizeKeyword::Stretch | SizeKeyword::Content)
+                || self.flex_item_keywords.basis().is_some()
+            {
                 return Some(LayoutRefusal::UnlinkedSolver(k.name()));
             }
         }
@@ -149,10 +157,7 @@ impl TreeNode {
     #[inline(never)]
     pub(super) fn keyword_uses(&self) -> KeywordUses {
         let mut uses = self.keyword_children;
-        let authored = u32::from(
-            self.style.flex_item_keywords != FlexItemKeywords::default()
-                || self.style.flex_basis.is_stretch(),
-        );
+        let authored = u32::from(self.style.has_flex_item_keywords());
         match self.style.display {
             Display::Contents => {
                 uses.unread += authored;
@@ -656,12 +661,43 @@ fn classify_part(part: &[u8]) -> TextClass {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Budget, LayoutReleases, SolverRegistry};
+    use crate::{Budget, LayoutReleases, LiveJob, SolverRegistry};
 
     fn vertical() -> BoxStyle {
         let mut style = BoxStyle::default();
         style.writing.mode = WritingMode::SidewaysRl;
         style
+    }
+
+    fn job_over(tree: SimpleTree) -> LiveJob<SimpleTree, LayoutReleases> {
+        let registry = SolverRegistry::new(|_, _| unreachable!("admission needs no solver"));
+        LayoutReleases::default().into_job(1, 1, tree, registry)
+    }
+
+    /// Rolls back one charge at a time, each spending at most 64 on refusal flags, and
+    /// returns the number of charges and of flag words written.
+    fn roll_back(job: &mut crate::LayoutJob) -> (usize, usize) {
+        let start = std::time::Instant::now();
+        let work = |job: &crate::LayoutJob| job.tree.refusal_flag_writes + job.tree.vertical_visits;
+        let initial = job.tree.refusal_flag_writes;
+        let (mut polls, mut most) = (0, 0);
+        loop {
+            let before = work(job);
+            let done = job.rollback_txn(&mut Budget::new(1)).is_some();
+            let spent = work(job) - before;
+            assert!(
+                spent <= 64,
+                "one rollback charge spends {spent} on refusal flags"
+            );
+            most = most.max(spent);
+            polls += 1;
+            if done {
+                let writes = job.tree.refusal_flag_writes - initial;
+                let elapsed = start.elapsed();
+                println!("{writes} flag words, at most {most} per charge in {elapsed:?}");
+                return (polls, writes);
+            }
+        }
     }
 
     #[test]
@@ -683,12 +719,7 @@ mod tests {
                 })
                 .collect();
             let moved = children[0];
-            let mut job = LayoutReleases::default().into_job(
-                1,
-                1,
-                tree,
-                SolverRegistry::new(|_, _| unreachable!("rollback needs no solver")),
-            );
+            let mut job = job_over(tree);
             let original = job.state_text();
             job.begin_txn();
             job.txn_reparent(moved, narrow, 0);
@@ -701,28 +732,11 @@ mod tests {
                     .unwrap()
                     .shifted_words
             };
-            let start = std::time::Instant::now();
             let initial_shifts = shifted(&job);
-            let initial_writes = job.tree.refusal_flag_writes;
-            let mut most = 0;
-            let mut polls = 0;
-            loop {
-                let before = job.tree.refusal_flag_writes;
-                let result = job.rollback_txn(&mut Budget::new(1));
-                let words = job.tree.refusal_flag_writes - before;
-                most = most.max(words);
-                assert!(
-                    words <= 64,
-                    "one rollback charge shifts {words} refusal words"
-                );
-                polls += 1;
-                assert!(polls <= size / 64 + 4, "rollback did not advance");
-                if result.is_some() {
-                    break;
-                }
-            }
+            let (polls, writes) = roll_back(&mut job);
+            assert!(polls <= size / 64 + 4, "rollback did not advance");
             assert_eq!(shifted(&job) - initial_shifts, size / 64);
-            assert_eq!(job.tree.refusal_flag_writes - initial_writes, size / 64);
+            assert_eq!(writes, size / 64);
             assert!(job
                 .tree
                 .node(wide)
@@ -732,11 +746,6 @@ mod tests {
             assert_eq!(job.tree.children(wide), children);
             assert!(job.tree.children(narrow).is_empty());
             assert_eq!(job.state_text(), original);
-            println!(
-                "{size} children, {} shifted words, at most {most} per charge in {:?}",
-                size / 64,
-                start.elapsed()
-            );
         }
     }
 
@@ -750,12 +759,7 @@ mod tests {
                 ..BoxStyle::default()
             };
             let node = tree.insert(Some(root), contents.clone());
-            let mut job = LayoutReleases::default().into_job(
-                1,
-                1,
-                tree,
-                SolverRegistry::new(|_, _| unreachable!("admission needs no solver")),
-            );
+            let mut job = job_over(tree);
             job.begin_txn();
             job.txn_set_text(node, " ".repeat(bytes));
             while !job.commit_txn(&mut Budget::new(1)) {}
@@ -870,12 +874,7 @@ mod tests {
             for _ in 0..depth {
                 leaf = tree.insert(Some(leaf), BoxStyle::default());
             }
-            let mut job = LayoutReleases::default().into_job(
-                1,
-                1,
-                tree,
-                SolverRegistry::new(|_, _| unreachable!("rollback needs no solver")),
-            );
+            let mut job = job_over(tree);
             let original = job.state_text();
             job.begin_txn();
             job.txn_set_style(leaf, vertical());
@@ -884,34 +883,11 @@ mod tests {
                 Err(LayoutRefusal::UnsupportedWritingMode)
             );
 
-            let start = std::time::Instant::now();
-            let initial = job.tree.refusal_flag_writes;
-            let mut most = 0;
-            let mut polls = 0;
-            loop {
-                let before = job.tree.refusal_flag_writes;
-                let visits = job.tree.vertical_visits;
-                let result = job.rollback_txn(&mut Budget::new(1));
-                let writes = job.tree.refusal_flag_writes - before;
-                most = most.max(writes);
-                let work = writes + job.tree.vertical_visits - visits;
-                assert!(
-                    work <= 64,
-                    "one rollback charge spends {work} on refusal repair"
-                );
-                polls += 1;
-                assert!(polls <= depth, "rollback did not finish");
-                if result.is_some() {
-                    break;
-                }
-            }
-            assert_eq!(job.tree.refusal_flag_writes - initial, depth);
+            let (polls, writes) = roll_back(&mut job);
+            assert!(polls <= depth, "rollback did not finish");
+            assert_eq!(writes, depth);
             assert_eq!(job.tree().subtree_refusal(root), None);
             assert_eq!(job.state_text(), original);
-            println!(
-                "{depth} rollback flag writes, at most {most} per charge in {:?}",
-                start.elapsed()
-            );
         }
     }
 
@@ -926,12 +902,7 @@ mod tests {
             for _ in 1..depth {
                 bottom = tree.insert(Some(bottom), BoxStyle::default());
             }
-            let mut job = LayoutReleases::default().into_job(
-                1,
-                1,
-                tree,
-                SolverRegistry::new(|_, _| unreachable!("rollback needs no solver")),
-            );
+            let mut job = job_over(tree);
             let original = job.state_text();
             job.begin_txn();
             job.txn_reparent(leaf, bottom, 0);
@@ -941,29 +912,8 @@ mod tests {
                 Err(LayoutRefusal::UnsupportedWritingMode)
             );
 
-            let start = std::time::Instant::now();
-            let initial = job.tree.refusal_flag_writes;
-            let mut most = 0;
-            loop {
-                let before = job.tree.refusal_flag_writes;
-                let result = job.rollback_txn(&mut Budget::new(1));
-                let writes = job.tree.refusal_flag_writes - before;
-                most = most.max(writes);
-                assert!(
-                    writes <= 64,
-                    "one rollback charge writes {writes} refusal flags"
-                );
-                if result.is_some() {
-                    break;
-                }
-            }
-            assert_eq!(job.tree.refusal_flag_writes - initial, depth + 1);
+            assert_eq!(roll_back(&mut job).1, depth + 1);
             assert_eq!(job.state_text(), original);
-            println!(
-                "{} rollback flag writes, at most {most} per charge in {:?}",
-                depth + 1,
-                start.elapsed()
-            );
         }
     }
 
@@ -1001,12 +951,7 @@ mod tests {
         let missing = LayoutRefusal::UnlinkedSolver(SizeKeyword::Content.name());
         let writing = LayoutRefusal::UnsupportedWritingMode;
         assert_eq!(tree.subtree_refusal(root), Some(missing));
-        let mut job = LayoutReleases::default().into_job(
-            1,
-            1,
-            tree,
-            SolverRegistry::new(|_, _| unreachable!("admission needs no solver")),
-        );
+        let mut job = job_over(tree);
         job.begin_txn();
         job.txn_remove_begin(first);
         assert!(job.txn_remove_step());

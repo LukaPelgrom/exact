@@ -1,6 +1,33 @@
 use super::SessionArchive;
 
 #[test]
+fn shortcuts_add_a_row_and_hints_select_the_publisher_on_every_catalogue() {
+    for (prop, feature) in [
+        (r#"aria-keyshortcuts="Meta+Shift+S""#, "shortcuts"),
+        (r#"aria-description="Sends a copy""#, "advisory"),
+    ] {
+        let plan = contract::compile(&format!(
+            "component App:\n  view:\n    button \"Share\" {prop}\n"
+        ))
+        .unwrap();
+        let archive = SessionArchive::for_plan(&plan, false, None).unwrap();
+        for (catalogue, standalone) in [
+            ("rust", true),
+            ("rust-typography", true),
+            ("rust-native", false),
+            ("rust-admission", false),
+        ] {
+            let (_, _, args) = archive.recipe("out", "aarch64-apple-ios", catalogue, "session");
+            let enabled = standalone || feature == "advisory";
+            let flag = format!("exact_{feature}");
+            let suffix = format!("-{feature}");
+            assert_eq!(args.iter().any(|arg| arg.contains(&flag)), enabled);
+            assert_eq!(args.iter().any(|arg| arg.ends_with(&suffix)), enabled);
+        }
+    }
+}
+
+#[test]
 fn a_select_alone_needs_intrinsic_sizing_without_a_javascript_carrier() {
     let text = contract::compile("component App:\n  view:\n    text \"Dark\"\n").unwrap();
     assert!(SessionArchive::for_plan(&text, false, None).is_none());
@@ -36,14 +63,16 @@ fn selected_archive_keeps_other_session_features_and_isolates_the_cache() {
     for simulator in [false, true] {
         for args in crate::build::archive_recipes(simulator) {
             assert!(!args.iter().any(|arg| arg.contains("exact_key_routes")));
+            assert!(!args.iter().any(|arg| arg.contains("exact_advisory")));
             assert!(!args.iter().any(|arg| arg.contains("exact_select_control")));
             assert!(!args.iter().any(|arg| arg.contains("exact_switch_control")));
             assert!(!args.iter().any(|arg| arg.contains("exact_wall_clock")));
         }
     }
     let mut directories = std::collections::BTreeSet::new();
-    for mask in 1..1024 {
+    for mask in 1..2048 {
         let selected = SessionArchive {
+            app_http: mask & 1024 != 0,
             bundle_version: mask & 128 != 0,
             development: mask & 256 != 0,
             markdown_runs: mask & 512 != 0,
@@ -53,6 +82,8 @@ fn selected_archive_keeps_other_session_features_and_isolates_the_cache() {
             switch_control: mask & 32 != 0,
             grouped_rows: mask & 64 != 0,
             key_routes: mask & 16 != 0,
+            shortcuts: false,
+            button_hints: false,
             wall_clock: mask & 8 != 0,
         };
         let (_, _, args) = selected.recipe(
@@ -79,6 +110,7 @@ fn selected_archive_keeps_other_session_features_and_isolates_the_cache() {
             .iter()
             .find(|arg| arg.starts_with("build.rustflags="))
             .unwrap();
+        assert_eq!(flags.contains("exact_app_http"), selected.app_http);
         assert!(flags.contains("exact_literal_timers"), "{flags}");
         for flag in [
             "exact_vectors",
@@ -185,8 +217,9 @@ fn resident_rust_flags_match_the_uikit_host() {
     ] {
         let recipe = Recipe::new(kind);
         for development in [false, true] {
-            let flags = recipe.rust_flags(development, true);
+            let flags = recipe.rust_flags(development, None);
             assert!(flags.contains("exact_apple_markdown"));
+            assert!(flags.contains("exact_advisory"));
             assert_eq!(flags.contains("exact_ios_development"), development);
             assert_eq!(flags.contains("'exact_app_calls'"), kind.calls());
             assert_eq!(
@@ -303,6 +336,37 @@ component App:
             "session",
         );
         assert!(args.iter().any(|arg| arg.contains("exact_bundle_version")));
+    }
+}
+
+#[test]
+fn ink_overflow_is_linked_only_when_lines_can_be_tight() {
+    for (style, expected) in [
+        ("letter-spacing=1", false),
+        (r#"line-height="normal""#, false),
+        ("line-height=1.2", false),
+        ("line-height=1.5", false),
+        (r#"line-height="1.5em""#, false),
+        ("line-height=1", true),
+        (r#"font-size=16 line-height="24px""#, false),
+        (r#"font-size=24 line-height="24px""#, true),
+        (r#"line-height="24px""#, true),
+        (r#"line-height=(tight ? 1.2 : 1.5)"#, false),
+        (r#"line-height=(tight ? 1 : 1.5)"#, true),
+    ] {
+        let plan = contract::compile(&format!(
+            "component App:\n  state tight = true\n  view:\n    text \"gypsy\" {style}\n"
+        ))
+        .unwrap();
+        for reloadable in [false, true] {
+            let mut sources = Vec::new();
+            crate::build::swift_link::text_sources(&mut sources, true, true, &plan, reloadable);
+            assert_eq!(
+                sources.iter().any(|p| p.ends_with("LineHeight.swift")),
+                expected || reloadable,
+                "{style}, reloadable={reloadable}"
+            );
+        }
     }
 }
 

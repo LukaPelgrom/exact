@@ -102,7 +102,14 @@ fn room_with_close_spot_and_zero_range_lamp() {
     )
     .remove(0);
     let mut ppm = format!("P6\n{} {}\n255\n", size[0], size[1]).into_bytes();
-    ppm.extend(pixels.chunks_exact(4).flat_map(|p| p[..3].iter()).copied());
+    ppm.extend(
+        pixels
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .flat_map(|p| p[..3].iter())
+            .copied(),
+    );
     std::fs::write(
         std::env::var("CLUSTER_PICTURE").expect("set CLUSTER_PICTURE"),
         ppm,

@@ -278,7 +278,8 @@ impl Playing {
 
     fn run(&self, clip: &Clip) -> Run {
         if self.phase as u64 > clip.end() {
-            crate::refusal::play_phase(clip.name().to_owned(), self.phase, clip.length());
+            let tick = f64::from(self.phase) / f64::from(ONE);
+            crate::refusal::play_phase(clip.name().to_owned(), tick, clip.length());
         }
         Run {
             pos: self.phase as u64,

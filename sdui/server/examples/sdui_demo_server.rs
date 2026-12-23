@@ -304,8 +304,8 @@ fn handle_app_client(mut stream: TcpStream, ctx: Arc<AppContext>) {
         if stream.write_all(head.as_bytes()).is_err() || stream.flush().is_err() {
             return;
         }
-        for frame in &sub.catchup_frames {
-            if write_http_chunk(&mut stream, frame).is_err() {
+        for frame in sub.catchup_frames {
+            if write_http_chunk(&mut stream, &frame).is_err() {
                 return;
             }
         }

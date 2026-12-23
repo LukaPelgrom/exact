@@ -535,7 +535,7 @@ impl<'a> PictureRecord<'a> {
             }
             return Ok(());
         }
-        for (o, i) in out.chunks_exact_mut(4).zip(&self.body[y * w..][..w]) {
+        for (o, i) in std::iter::zip(out.as_chunks_mut::<4>().0, &self.body[y * w..][..w]) {
             let at = usize::from(*i) * 4;
             o.copy_from_slice(&self.palette[at..at + 4]);
         }
@@ -662,7 +662,7 @@ impl SoundRecord<'_> {
 /// than 256.
 pub fn palette(pixels: &[u8]) -> Option<Vec<[u8; 4]>> {
     let (mut sorted, mut used, mut last) = (Vec::new(), Vec::new(), None);
-    for p in pixels.chunks_exact(4) {
+    for p in pixels.as_chunks::<4>().0 {
         let c = [p[0], p[1], p[2], p[3]];
         if last == Some(c) {
             continue;
@@ -713,8 +713,8 @@ pub fn write_picture(
         entries.iter().for_each(|e| out.extend(e));
         let mut sorted: Vec<([u8; 4], u8)> = entries.into_iter().zip(0..=255).collect();
         sorted.sort_unstable();
-        let index = |p: &[u8]| sorted[sorted.partition_point(|s| s.0[..] < *p)].1;
-        out.extend(pixels.chunks_exact(4).map(index));
+        let index = |p: &[u8; 4]| sorted[sorted.partition_point(|s| s.0 < *p)].1;
+        out.extend(pixels.as_chunks::<4>().0.iter().map(index));
     } else {
         let n = width as usize * 4;
         out.extend(pixels.get(..n).unwrap_or(pixels));

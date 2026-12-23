@@ -4,9 +4,9 @@
 
 [expo/exact](https://github.com/expo/exact) · [v3.0.1](./home.md)
 
-[Docs](./home.md)
+[Docs](./home.md) · [Learn more](#design-principles)
 
-Build for iOS, macOS, Android, Windows, and Linux.
+Build for the web, iOS, macOS, Android, Windows, Linux, and the terminal.
 
 ```prompt Copy trial prompt
 Help me run the Exact Hello example on the web. Read https://exact.expo.dev/docs/start.md first.
@@ -19,3 +19,17 @@ Build apps/hello in a new output directory, open the page and confirm it says �
 ```
 
 See a bug? [File an issue](https://github.com/expo/exact/issues). Maintained by [Expo](https://expo.dev).
+
+## Design principles
+
+### Agent native
+
+Contract describes the interface, data and interactions in one place. An agent can run the app, inspect what appears on screen and test its changes.
+
+### Speed is king
+
+Exact tracks how much code an app ships, how quickly it starts and how soon it responds to input. You can try a change while the app is running.
+
+### The web is the standard
+
+Use familiar CSS properties to lay out a screen. Exact shares layout rules across platforms and uses native controls for tasks such as entering text.

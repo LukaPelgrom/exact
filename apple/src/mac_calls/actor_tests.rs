@@ -91,7 +91,8 @@ fn host(session: u64, source: &str) -> Host {
     let actor = actor::Actor::new("count", scope.clone(), &code).unwrap();
     assert_eq!(actor.vm.live_vm_count(), 0);
     let runtime = Runtime {
-        ibex: crate::ibex_carrier::AppleIbexCarrier::open(
+        http: Default::default(),
+        ibex: exact_js_ibex::IbexAppCarrier::from_bytes(
             &plan,
             code,
             exact_js_api::EngineConfig {
@@ -287,7 +288,7 @@ fn seeded_data_actor_unknown_ticket_fails_every_parked_caller() {
     let lease = h.scope.capture();
     // Issue directly to the VM so the worker has no caller for this reply.
     let vm = &mut h.jobs.actor.vm;
-    let app = h.runtime.ibex.as_ref().unwrap().carrier().unwrap();
+    let app = h.runtime.ibex.as_ref().unwrap();
     let args = Value::list(vec![Value::str("next")]).to_bytes();
     vm.start_local_call(&vm.instance(), app, "count", &args)
         .unwrap();
@@ -487,7 +488,7 @@ fn seeded_data_actor_shared_promise_outlives_its_first_caller() {
     let [Notice::Start { id, .. }] = notices.as_slice() else {
         panic!("provider request cancelled with its first caller")
     };
-    pending.complete(&mut h.engine, *id, true, b"10");
+    pending.complete(&mut h.engine, *id, Ok(b"10"));
     let Request::Complete(done) = rx.try_recv().unwrap() else {
         panic!()
     };

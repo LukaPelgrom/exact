@@ -909,15 +909,23 @@ fn hoisted_local_imports_follow_runtime_edges_and_ignore_installed_namesakes() {
     let declaration = module.join("module.contract");
     fs::write(
         &declaration,
-        "type Code = { value: string }\nmodule:\n  async read(value: string) -> number\n",
+        "type Code = { value: string }
+module:
+  async import(label: string) -> string
+  async read(value: string) -> number
+  async default() -> string
+",
     )
     .unwrap();
     fs::write(
         app.join("helper.ts"),
         r#"
-import {read, type Code} from "local/one";
+import {read, import as importWord, type Code} from "local/one";
 export type Shared = Code;
-export async function forwarded(value:string) { return read({value}) }
+export async function forwarded(label:string) {
+  const value = await importWord({label});
+  return read({value});
+}
 "#,
     )
     .unwrap();
@@ -959,6 +967,9 @@ export async function countLetters(text:string) {
                 .exports
                 .iter()
                 .any(|n| n == "__exactLocalPump"));
+            assert!(bundle.bundle_mjs.contains("local/one#import"));
+            assert!(bundle.bundle_mjs.contains("local/one#read"));
+            assert!(!bundle.bundle_mjs.contains("local/one#default"));
             exact_js_ts_build::compile_to_ibc(&bundle).unwrap();
             fs::remove_file(&declaration).unwrap();
             assert!(build_with_hoisted_packages(&req).is_err());
@@ -1185,7 +1196,7 @@ export function countLetters(text: string) { return text.length + word.length + 
                 dep_root: Some(workspace),
                 ..req
             };
-            let err = exact_js_ts_build::bundle_local_esm(&explicit, &[]).unwrap_err();
+            let err = exact_js_ts_build::bundle_local_esm(&explicit, &[], None).unwrap_err();
             assert_eq!(err.code(), "contract-ts-typecheck", "{err}");
             assert_eq!(err.location.unwrap().file, workspace.join(suffix));
         },

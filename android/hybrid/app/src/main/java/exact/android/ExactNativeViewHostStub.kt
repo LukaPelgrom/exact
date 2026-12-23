@@ -56,19 +56,6 @@ internal inline fun computeUnderlayStackZ(
     @Suppress("UNUSED_PARAMETER") rootOverride: Int = 0,
 ): Map<Int, Float> = emptyMap()
 
-internal inline fun hitVirtualAtNativeViews(
-    @Suppress("UNUSED_PARAMETER") scene: SceneState,
-    @Suppress("UNUSED_PARAMETER") xDp: Float,
-    @Suppress("UNUSED_PARAMETER") yDp: Float,
-    @Suppress("UNUSED_PARAMETER") viewW: Float,
-    @Suppress("UNUSED_PARAMETER") viewH: Float,
-    @Suppress("UNUSED_PARAMETER") transformFor: (Int) -> GestureController.TransformState?,
-    @Suppress("UNUSED_PARAMETER") hiddenReorderRowId: Int,
-    @Suppress("UNUSED_PARAMETER") renderRootOverride: Int,
-    @Suppress("UNUSED_PARAMETER") nativeViewsEnabled: Boolean,
-    @Suppress("UNUSED_PARAMETER") includeSentinels: Boolean,
-): Int = -1
-
 internal typealias CommandTargets = Map<Pair<String, String>, Pair<Any, (String, Map<String, Any?>) -> Unit>>
 internal inline fun NativeViewHostSlot.captureCommandTargets(): CommandTargets? = null
 

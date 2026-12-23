@@ -41,9 +41,7 @@ impl ZeroBase {
     }
 
     pub(crate) fn find(&self, producer: usize, start: u32, end: u32) -> Option<Handle<BindGroup>> {
-        if self.prepare.is_none() {
-            return None;
-        }
+        self.prepare?;
         self.groups
             .iter()
             .find(|((p, s, e), _)| *p == producer && *s == start && *e == end)

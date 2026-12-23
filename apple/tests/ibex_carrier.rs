@@ -229,6 +229,7 @@ void exact_mac_calls_close(void *);\n",
     fs::write(
         &harness,
         "import Foundation\n\
+func installIbexHTTP(_ worker: UnsafeMutableRawPointer) -> UnsafeMutableRawPointer? { worker }\n\
 final class SessionView: NSObject {\n\
   func transferIbexImports(_: UnsafeMutableRawPointer?) -> Bool { false }\n\
   func dispatchIbexImports() {}\n\
@@ -269,6 +270,7 @@ public func exactSwiftVerifyIbexCarrier(\n\
 
     let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
     let swift_host = manifest.join("swift/IbexCarrier.swift");
+    let worker = manifest.join("native-views/AppWorker.swift");
     let cache = manifest.join("../target/swift-cache");
     let library = dir.join("ibex_host.dylib");
     let s = |p: &Path| p.display().to_string();
@@ -286,7 +288,7 @@ public func exactSwiftVerifyIbexCarrier(\n\
         ])
         .args(["-import-objc-header", &s(&header)])
         .args(["-module-cache-path", &s(&cache), "-o", &s(&library)])
-        .args([s(&swift_host), s(&harness)])
+        .args([s(&worker), s(&swift_host), s(&harness)])
         .output()
         .expect("xcrun swiftc runs");
     assert!(
@@ -600,27 +602,10 @@ fn mac_worker_wakes_the_owner_and_delivers_a_typed_reply() {
 }
 
 #[cfg(feature = "app-modules")]
-#[test]
-fn nested_imports_finish_while_the_scene_and_ordinary_replies_wait() {
-    use exact_apple_session::{
-        app_modules::{exact_app_modules_live, exact_app_modules_reply, exact_app_modules_take},
-        mac_calls::{
-            exact_mac_calls_close, exact_mac_calls_idle, exact_mac_calls_pump,
-            exact_mac_calls_start, exact_mac_calls_transfer,
-        },
-        Session,
-    };
-    use exact_engine_api::{Acknowledgement, Engine};
-    use exact_plan::{builder::PlanBuilder, TypeKind};
-    use std::{ffi::c_void, ptr::null_mut, sync::mpsc, time::Duration};
+mod native {
+    use exact_apple_session::{app_modules::exact_app_modules_take, Session};
+    use std::ffi::c_void;
 
-    type Signal = mpsc::Sender<bool>;
-    unsafe extern "C" fn wake(ctx: *mut c_void, refused: bool) {
-        let _ = (&*ctx.cast::<Signal>()).send(refused);
-    }
-    unsafe extern "C" fn release(ctx: *mut c_void) {
-        drop(Box::from_raw(ctx.cast::<Signal>()));
-    }
     type Starts = Vec<(u64, Vec<u8>)>;
     unsafe extern "C" fn start(
         ctx: *mut c_void,
@@ -629,6 +614,8 @@ fn nested_imports_finish_while_the_scene_and_ordinary_replies_wait() {
         _: u64,
         _: u64,
         _: bool,
+        _: u32,
+        _: u32,
         target: *const u8,
         len: usize,
         _: *const u8,
@@ -640,16 +627,105 @@ fn nested_imports_finish_while_the_scene_and_ordinary_replies_wait() {
     unsafe extern "C" fn cancel(ctx: *mut c_void, id: u64) {
         (*ctx.cast::<Starts>()).push((id, b"cancelled".to_vec()));
     }
-    fn raw(session: &mut Session) -> *mut c_void {
+    pub(super) fn raw(session: &mut Session) -> *mut c_void {
         (session as *mut Session).cast()
     }
-    fn take(session: &mut Session) -> Starts {
+    pub(super) fn take(session: &mut Session) -> Starts {
         let mut starts = Starts::new();
         let ctx = (&mut starts as *mut Starts).cast();
         unsafe { exact_app_modules_take(raw(session), ctx, false, start, cancel) };
         starts
     }
+}
 
+#[cfg(feature = "app-modules")]
+#[test]
+fn swift_refusals_expose_only_public_codes_and_adapter_messages_to_contract() {
+    use exact_apple_session::app_modules::exact_app_modules_reply;
+    use exact_engine_api::Acknowledgement;
+    use exact_plan::{builder::PlanBuilder, SourcesId};
+
+    let source = r#"
+component App:
+  resource item = read() as shape string else empty()
+  view:
+    text (match failure(item) { case some(f) => `${f.code}|${f.message}`, case none => "pending" })
+"#;
+    let mut plan = PlanBuilder::from_plan(contract::compile(source).unwrap());
+    plan.module(
+        SourcesId(0),
+        ("probe", "local/probe"),
+        "read",
+        false,
+        false,
+        "",
+        "",
+        "",
+    );
+    let plan = plan.finish().unwrap().encode();
+    let generic = "native provider declined the request";
+    for (body, code, message) in [
+        ("busy", "busy", generic),
+        ("invalidArgument", "invalidArgument", generic),
+        ("busy: private", "error", generic),
+        ("unsafeInteger", "error", generic),
+        ("unsafeInteger\0Field rows[].id", "error", "Field rows[].id"),
+        ("", "error", generic),
+    ] {
+        let expected = format!("{code}|{message}");
+        let mut session = worker_session(&plan);
+        let mut scene = exact_scene::Snapshot::default();
+        let revision = session.take().unwrap();
+        scene.apply(&revision).unwrap();
+        assert!(session.acknowledge_revision(Acknowledgement {
+            session: revision.header.session,
+            revision: revision.header.revision,
+            generation: revision.header.generation,
+        }));
+        let [(ticket, target)] = native::take(&mut session).try_into().unwrap();
+        assert_eq!(target, b"local/probe.read");
+        let reply = |session: &mut _| unsafe {
+            exact_app_modules_reply(
+                native::raw(session),
+                ticket,
+                false,
+                body.as_ptr(),
+                body.len(),
+            )
+        };
+        assert!(reply(&mut session));
+        assert!(!reply(&mut session));
+        scene.apply(&session.take().unwrap()).unwrap();
+        let texts = &scene.tables().sides.texts;
+        assert!(
+            texts.values().any(|(_, s)| *s == expected),
+            "{body}: {texts:?}"
+        );
+    }
+}
+
+#[cfg(feature = "app-modules")]
+#[test]
+fn nested_imports_finish_while_the_scene_and_ordinary_replies_wait() {
+    use exact_apple_session::{
+        app_modules::{exact_app_modules_live, exact_app_modules_reply},
+        mac_calls::{
+            exact_mac_calls_close, exact_mac_calls_idle, exact_mac_calls_pump,
+            exact_mac_calls_start, exact_mac_calls_transfer,
+        },
+    };
+    use exact_engine_api::{Acknowledgement, Engine};
+    use exact_plan::{builder::PlanBuilder, TypeKind};
+    use native::{raw, take};
+    use std::{ffi::c_void, ptr::null_mut, sync::mpsc, time::Duration};
+
+    type Signal = mpsc::Sender<bool>;
+    unsafe extern "C" fn wake(ctx: *mut c_void, refused: bool) {
+        let _ = (&*ctx.cast::<Signal>()).send(refused);
+    }
+    unsafe extern "C" fn release(ctx: *mut c_void) {
+        drop(Box::from_raw(ctx.cast::<Signal>()));
+    }
     let contract = r#"
 component App:
   resource label = title() as shape string else empty()
@@ -789,8 +865,9 @@ component App:
   resource r3 = bgBadReply() as shape bool else empty()
   resource r4 = bgWrongType() as shape bool else empty()
   resource r5 = bgExpire() as shape bool else empty()
+  resource r6 = bgUncaught() as shape bool else empty()
   view:
-    text `${r1 ? "1" : "0"}${r2 ? "1" : "0"}${r3 ? "1" : "0"}${r4 ? "1" : "0"}${r5 ? "1" : "0"}`
+    text `${r1 ? "1" : "0"}${r2 ? "1" : "0"}${r3 ? "1" : "0"}${r4 ? "1" : "0"}${r5 ? "1" : "0"}${r6 ? "1" : "0"}`
 "#;
     let mut builder = PlanBuilder::from_plan(contract::compile(contract).unwrap());
     let str_ty = builder.primitive(TypeKind::String);
@@ -822,7 +899,13 @@ export function __exactLocalPump() {
   if (!entry) return true;
   waiting.delete(id);
   if (reply[colon + 1] === "+") entry.resolve(JSON.parse(reply.slice(colon + 2)));
-  else entry.reject(new Error(reply.slice(colon + 2)));
+  else {
+    const coded = reply[colon + 1] === "!";
+    const split = coded ? reply.indexOf(" ", colon + 2) : colon + 1;
+    const error = new Error(reply.slice(split + 1));
+    if (coded) error.code = reply.slice(colon + 2, split);
+    entry.reject(error);
+  }
   return true;
 }
 export async function bgConcurrent() {
@@ -830,8 +913,18 @@ export async function bgConcurrent() {
   return a === "val-a" && b === "val-b";
 }
 export async function bgCatchError() {
-  try { await fetchLocal({ key: "fail" }); return false; }
-  catch (e) { return String(e.message).includes("offline"); }
+  for (const key of ["fail", "busy", "invalidArgument"]) {
+    try { await fetchLocal({ key }); return false; }
+    catch (e) {
+      if (e.message !== "native provider declined the request") throw e;
+      if (e.code !== (key === "fail" ? undefined : key)) return false;
+    }
+  }
+  return true;
+}
+export async function bgUncaught() {
+  await fetchLocal({ key: "fail" });
+  return true;
 }
 export async function bgBadReply() {
   await fetchLocal({ key: "bad-json" });
@@ -888,9 +981,6 @@ export async function bgExpire() {
                 state.delivered.lock().unwrap().push(id_a);
                 exact_ibex_local_bridge_complete(bridge, id_a, true, body_a.as_ptr(), body_a.len());
             }
-        } else if args.contains("\"fail\"") {
-            let msg = b"offline";
-            exact_ibex_local_bridge_complete(bridge, id, false, msg.as_ptr(), msg.len());
         } else if args.contains("\"bad-json\"") {
             let bad = b"not-json";
             exact_ibex_local_bridge_complete(bridge, id, true, bad.as_ptr(), bad.len());
@@ -901,6 +991,13 @@ export async function bgExpire() {
             if let Some(tx) = &state.hang_tx {
                 let _ = tx.send(id);
             }
+        } else {
+            let body: &[u8] = match args.as_str() {
+                r#"{"key":"busy"}"# => b"busy",
+                r#"{"key":"invalidArgument"}"# => b"invalidArgument",
+                _ => b"busy: /private/WAKE_PATH/db SELECT WAKE_SQL",
+            };
+            exact_ibex_local_bridge_complete(bridge, id, false, body.as_ptr(), body.len());
         }
     }
 
@@ -989,6 +1086,17 @@ export async function bgExpire() {
         assert_eq!(Value::from_bytes(&bytes).unwrap(), Value::Bool(true));
         assert_eq!(started.len(), 2);
         assert_eq!(delivered, vec![started[1].0, started[0].0]);
+
+        let (ok, _, err, _, _) = run("bgUncaught", false, false);
+        assert!(!ok, "an uncaught refusal must fail the wake");
+        assert!(
+            err.contains("native provider declined the request"),
+            "{err}"
+        );
+        assert!(
+            !err.contains("WAKE_"),
+            "carrier log includes provider detail: {err}"
+        );
 
         let (ok, bytes, err, _, _) = run("bgCatchError", false, false);
         assert!(ok, "caught provider error failed: {err}");

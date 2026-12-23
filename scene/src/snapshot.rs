@@ -83,7 +83,7 @@ impl ItemStore {
         self.index.get(id).map(|&idx| &self.dense[idx as usize])
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, target_os = "linux", target_os = "windows", target_os = "macos"))]
     #[inline]
     pub(crate) fn get_mut(&mut self, id: &u32) -> Option<&mut Item> {
         self.index.get(id).map(|&idx| &mut self.dense[idx as usize])
@@ -258,6 +258,10 @@ impl Snapshot {
         if !(whole || h.base == held.revision) || h.revision <= held.revision {
             let (n, b, at) = (h.revision, h.base, held.revision);
             return Err(format!("revision {n} on base {b} does not follow the held {at}; publish against the last acknowledged"));
+        }
+        #[cfg(exact_native)]
+        if !r.positions.is_empty() {
+            return self.apply_positions(r);
         }
         if whole && !r.removals.is_empty() {
             return Err("a whole snapshot removes nothing; send removals in a change".into());

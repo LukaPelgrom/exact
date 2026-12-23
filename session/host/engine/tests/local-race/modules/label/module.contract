@@ -1,0 +1,3 @@
+module:
+  async read() -> string
+  async other() -> string

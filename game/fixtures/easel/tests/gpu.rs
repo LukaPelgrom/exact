@@ -136,7 +136,9 @@ fn pictures(board: &Arc<Mutex<Board>>) -> Vec<Vec<u8>> {
 /// The keeper's pixels in a picture.
 fn keeper(picture: &[u8]) -> usize {
     picture
-        .chunks_exact(4)
+        .as_chunks::<4>()
+        .0
+        .iter()
         .filter(|p| p[0].max(p[2]) > 150)
         .count()
 }

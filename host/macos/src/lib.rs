@@ -20,10 +20,12 @@ mod reader;
 mod resources;
 pub mod select;
 mod workspace;
+pub use build::build_app;
 pub use workspace::WorkspaceConfig;
 
 pub use admit::{admit_plan, format_refusal_guidance, MacosAdmissionRefusal};
 
+use exact_apple_tool::reject_if;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
@@ -67,18 +69,12 @@ impl WindowConfig {
     /// Check the dimensions and minimum bounds (`P13`).
     pub fn validate(&self) -> Result<(), String> {
         for (name, value) in self.dimensions() {
-            if !value.is_finite() || value <= 0.0 {
-                return Err(format!(
-                    "host.macos.window.{name} must be finite and positive, got {value}; fix app.json"
-                ));
-            }
+            reject_if!(!value.is_finite() || value <= 0.0 =>
+                "host.macos.window.{name} must be finite and positive, got {value}; fix app.json");
         }
-        if self.min_width > self.width || self.min_height > self.height {
-            return Err(format!(
-                "host.macos.window minWidth/minHeight ({}x{}) cannot exceed width/height ({}x{}); fix app.json",
-                self.min_width, self.min_height, self.width, self.height
-            ));
-        }
+        reject_if!(self.min_width > self.width || self.min_height > self.height =>
+            "host.macos.window minWidth/minHeight ({}x{}) cannot exceed width/height ({}x{}); fix app.json",
+            self.min_width, self.min_height, self.width, self.height);
         Ok(())
     }
 }
@@ -123,24 +119,31 @@ pub struct MacosAppConfig {
 
 // A client_mode list uses the first recognized preference.
 fn launches_documents(manifest: &serde_json::Value) -> bool {
-    let Some(mode) = manifest.pointer("/launch_handler/client_mode") else {
-        return false;
-    };
-    mode.as_array()
-        .map_or(std::slice::from_ref(mode), Vec::as_slice)
-        .iter()
-        .filter_map(serde_json::Value::as_str)
-        .find(|s| {
-            matches!(
-                *s,
-                "auto" | "navigate-new" | "navigate-existing" | "focus-existing"
-            )
-        })
-        == Some("navigate-new")
+    let mode = &manifest["launch_handler"]["client_mode"];
+    let list = mode.as_array().map(Vec::as_slice);
+    for value in list.unwrap_or_else(|| std::slice::from_ref(mode)) {
+        match value.as_str() {
+            Some("navigate-new") => return true,
+            Some("auto" | "navigate-existing" | "focus-existing") => return false,
+            _ => {}
+        }
+    }
+    false
 }
 
 fn default_worker_engine() -> bool {
     true
+}
+
+fn sanitized_name(raw: &str, extra: char, fallback: &str) -> String {
+    let mut name: String = raw
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == extra)
+        .collect();
+    if name.is_empty() {
+        name.push_str(fallback);
+    }
+    name
 }
 
 impl MacosAppConfig {
@@ -166,132 +169,91 @@ impl MacosAppConfig {
         let value: serde_json::Value =
             serde_json::from_str(text).map_err(|e| format!("parse app.json: {e}"))?;
         let mut config = Self::defaults_for(fallback_slug);
-        config.rust_package = value
-            .pointer("/rust/module/package")
-            .and_then(|v| v.as_str())
+        config.rust_package = value["rust"]["module"]["package"]
+            .as_str()
             .map(str::to_owned);
-        let app = value.get("app");
-        let field = |key: &str| app.and_then(|a| a.get(key)).or_else(|| value.get(key));
-        for (key, target) in [
-            ("name", &mut config.name),
-            ("id", &mut config.bundle_id),
-            ("version", &mut config.version),
+        let app = &value["app"];
+        let macos = &value["host"]["macos"];
+        let field = |key: &str| app.get(key).unwrap_or_else(|| &value[key]);
+        let build_number = field("buildNumber");
+        for (source, target) in [
+            (field("name"), &mut config.name),
+            (field("id"), &mut config.bundle_id),
+            (field("version"), &mut config.version),
+            (build_number, &mut config.build_number),
+            (&macos["minimumOS"], &mut config.minimum_os),
         ] {
-            if let Some(text) = field(key)
-                .and_then(serde_json::Value::as_str)
-                .filter(|s| !s.trim().is_empty())
-            {
+            if let Some(text) = source.as_str().filter(|s| !s.trim().is_empty()) {
                 *target = text.to_owned();
             }
         }
-        if let Some(bn) = field("buildNumber")
-            .and_then(|v| {
-                v.as_str()
-                    .map(str::to_owned)
-                    .or_else(|| v.as_u64().map(|n| n.to_string()))
-            })
-            .filter(|s| !s.trim().is_empty())
-        {
-            config.build_number = bn;
+        if let Some(number) = build_number.as_u64() {
+            config.build_number = number.to_string();
         }
-        if let Some(handlers) = value.get("protocol_handlers").and_then(|v| v.as_array()) {
-            for h in handlers {
-                if let Some(proto) = h
-                    .get("protocol")
-                    .and_then(|v| v.as_str())
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                {
-                    let scheme = proto.trim_end_matches(':');
-                    if !config.url_schemes.iter().any(|s| s == scheme) {
-                        config.url_schemes.push(scheme.to_owned());
-                    }
-                }
+        for handler in value["protocol_handlers"].as_array().into_iter().flatten() {
+            let Some(protocol) = handler["protocol"].as_str() else {
+                continue;
+            };
+            let protocol = protocol.trim();
+            let scheme = protocol.trim_end_matches(':');
+            if !protocol.is_empty() && !config.url_schemes.iter().any(|s| s == scheme) {
+                config.url_schemes.push(scheme.to_owned());
             }
         }
-        if let Some(start) = value
-            .get("start_url")
-            .and_then(|v| v.as_str())
-            .filter(|s| !s.is_empty())
-        {
+        if let Some(start) = value["start_url"].as_str().filter(|s| !s.is_empty()) {
             config.start_url = start.to_owned();
         }
-        if let Some(names) = value.get("launch") {
-            config.launch =
-                Vec::<String>::deserialize(names).map_err(|e| format!("invalid launch: {e}"))?;
+        let names = |value: &serde_json::Value, key: &str| {
+            Vec::<String>::deserialize(value).map_err(|e| format!("invalid {key}: {e}"))
+        };
+        if let Some(launch) = value.get("launch") {
+            config.launch = names(launch, "launch")?;
         }
-        if let Some(macos) = value.pointer("/host/macos") {
-            if let Some(min_os) = macos
-                .get("minimumOS")
-                .and_then(|v| v.as_str())
-                .filter(|s| !s.trim().is_empty())
-            {
-                config.minimum_os = min_os.to_owned();
+        if let Some(policy) = macos.get("activationPolicy") {
+            let policy = policy.as_str();
+            reject_if!(!matches!(policy, Some("regular" | "accessory")) =>
+                "host.macos.activationPolicy must be regular or accessory");
+            config.accessory = policy == Some("accessory");
+            reject_if!(config.accessory && launches_documents(&value) =>
+                "manifest-accessory-documents: accessory apps cannot use navigate-new");
+        }
+        for (path, flag) in [
+            ("/prewarmReader", &mut config.prewarm_reader),
+            ("/workerEngine", &mut config.worker_engine),
+            ("/store", &mut config.store),
+            ("/window/keepRunning", &mut config.window.keep_running),
+            ("/window/compactToolbar", &mut config.window.compact_toolbar),
+        ] {
+            if let Some(value) = macos.pointer(path) {
+                *flag = value.as_bool().ok_or_else(|| {
+                    format!("host.macos{} must be a boolean", path.replace('/', "."))
+                })?;
             }
-            if let Some(policy) = macos.get("activationPolicy") {
-                config.accessory = match policy.as_str() {
-                    Some("regular") => false,
-                    Some("accessory") => true,
-                    _ => {
-                        return Err(
-                            "host.macos.activationPolicy must be regular or accessory".into()
-                        )
-                    }
-                };
-                if config.accessory && launches_documents(&value) {
-                    return Err(
-                        "manifest-accessory-documents: accessory apps cannot use navigate-new"
-                            .into(),
-                    );
-                }
-            }
-            for (path, flag) in [
-                ("/prewarmReader", &mut config.prewarm_reader),
-                ("/workerEngine", &mut config.worker_engine),
-                ("/store", &mut config.store),
-                ("/window/keepRunning", &mut config.window.keep_running),
-                ("/window/compactToolbar", &mut config.window.compact_toolbar),
-            ] {
-                if let Some(value) = macos.pointer(path) {
-                    *flag = value.as_bool().ok_or_else(|| {
-                        format!("host.macos{} must be a boolean", path.replace('/', "."))
-                    })?;
-                }
-            }
-            if let Some(names) = macos.get("storeSources") {
-                config.store_sources = Vec::<String>::deserialize(names)
-                    .map_err(|e| format!("invalid host.macos.storeSources: {e}"))?;
-                if config.store_sources.is_empty() {
-                    return Err("List the native sources or omit host.macos.storeSources".into());
-                }
-            }
-            if let Some(value) = macos.get("workspace") {
-                config.workspace = Some(
-                    WorkspaceConfig::deserialize(value)
-                        .map_err(|e| format!("invalid host.macos.workspace: {e}"))?,
-                );
-            }
-            if let Some(win) = macos.get("window") {
-                let w = &mut config.window;
-                let size = |key: &str, fallback| win[key].as_f64().unwrap_or(fallback);
-                w.width = size("width", w.width);
-                w.height = size("height", w.height);
-                w.min_width = size("minWidth", w.min_width);
-                w.min_height = size("minHeight", w.min_height);
-            }
+        }
+        if let Some(store) = macos.get("storeSources") {
+            config.store_sources = names(store, "host.macos.storeSources")?;
+            reject_if!(config.store_sources.is_empty() =>
+                "List the native sources or omit host.macos.storeSources");
+        }
+        config.workspace = macos
+            .get("workspace")
+            .map(WorkspaceConfig::deserialize)
+            .transpose()
+            .map_err(|e| format!("invalid host.macos.workspace: {e}"))?;
+        if let Some(win) = macos.get("window") {
+            let w = &mut config.window;
+            let size = |key: &str, fallback| win[key].as_f64().unwrap_or(fallback);
+            w.width = size("width", w.width);
+            w.height = size("height", w.height);
+            w.min_width = size("minWidth", w.min_width);
+            w.min_height = size("minHeight", w.min_height);
         }
         config.validate()?;
         Ok(config)
     }
 
     pub fn defaults_for(slug: &str) -> Self {
-        let mut clean: String = slug
-            .chars()
-            .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '.')
-            .collect();
-        if clean.is_empty() {
-            clean.push_str("app");
-        }
+        let clean = sanitized_name(slug, '.', "app");
         Self {
             name: slug.to_owned(),
             bundle_id: format!("com.exact.{clean}"),
@@ -315,45 +277,24 @@ impl MacosAppConfig {
 
     /// Executable filename inside `Contents/MacOS/` (ASCII alphanumeric/dash/underscore only).
     pub fn executable_name(&self) -> String {
-        let mut sanitized: String = self
-            .name
-            .chars()
-            .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
-            .collect();
-        if sanitized.is_empty() {
-            sanitized.push_str("ExactApp");
-        }
-        sanitized
+        sanitized_name(&self.name, '_', "ExactApp")
     }
 
     pub fn validate(&self) -> Result<(), String> {
-        if self.name.trim().is_empty() {
-            return Err("app name must be nonempty; set `name` in app.json".into());
-        }
-        if self.bundle_id.trim().is_empty()
-            || !self
-                .bundle_id
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
-        {
-            return Err(format!(
-                "invalid CFBundleIdentifier `{}`; use ASCII letters, digits, `.`, `-`, or `_`",
-                self.bundle_id
-            ));
-        }
+        reject_if!(self.name.trim().is_empty() =>
+            "app name must be nonempty; set `name` in app.json");
+        let valid = |c: char| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_');
+        reject_if!(self.bundle_id.trim().is_empty() || !self.bundle_id.chars().all(valid) =>
+            "invalid CFBundleIdentifier `{}`; use ASCII letters, digits, `.`, `-`, or `_`",
+            self.bundle_id);
         launch::validate(&self.launch)?;
         let mut seen = std::collections::BTreeSet::new();
         for name in &self.store_sources {
-            if !self.store
+            reject_if!(!self.store
                 || name.is_empty()
                 || name.contains(char::is_whitespace)
-                || !seen.insert(name.as_str())
-            {
-                return Err(
-                    "host.macos.storeSources requires store=true and distinct, nonempty names"
-                        .into(),
-                );
-            }
+                || !seen.insert(name.as_str()) =>
+                "host.macos.storeSources requires store=true and distinct, nonempty names");
         }
         if let Some(workspace) = &self.workspace {
             workspace.validate()?;
@@ -386,13 +327,10 @@ pub struct MacosProduct {
     pub no_std: bool,
     pub signed: bool,
     pub hardened_runtime: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub entitlements_path: Option<PathBuf>,
     pub dsym_archive: Option<PathBuf>,
     pub executable_bytes: u64,
     pub bundle_bytes: u64,
     pub plan_digest: String,
-}
-
-/// Build an atomic native macOS `.app` bundle for the Contract app at `app_dir`.
-pub fn build_app(app_dir: &Path, options: &MacosBuildOptions) -> Result<MacosProduct, String> {
-    build::build_app(app_dir, options)
 }

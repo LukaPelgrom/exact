@@ -141,7 +141,7 @@ admission! {
         ("table.icons", Metadata),
         ("table.keyframes", Metadata),
         ("node.Control", Node(LayoutKind::Container)),
-        ("node.Pressable", Node(LayoutKind::Container)),
+        ("node.Pressable", Node(LayoutKind::Link)),
         ("table.params", Metadata),
         ("table.writes", Metadata),
         ("table.timers", Metadata),
@@ -390,6 +390,11 @@ admission! {
         UserSelect => uikit(Pressable),
         OutlineStyle => uikit(TextInput),
     }
+    // A property guard may read the current route. Both results still have
+    // to be valid words for the property.
+    property_guards {
+        (ViewportFit, Top),
+    }
     // A call the guard of a style binding of two closed values may make: the style, and
     // the standard function. A panel shown by its route's top entry is such a binding
     // (`display=(e.id == top(nav).id ? "flex" : "none")`). The function reads nothing its
@@ -406,6 +411,10 @@ admission! {
         (Display, EndsWith),
         (Display, Trim),
         (Display, IsEmpty),
+        (Rotate, Trim),
+        (Rotate, IsEmpty),
+        (RotateAxis, Trim),
+        (RotateAxis, IsEmpty),
         (PressHaptic, IsEmpty),
         (PressHaptic, Includes),
         (PressHaptic, StartsWith),
@@ -427,6 +436,8 @@ admission! {
         (TintColor, Trim),
         (TintColor, IsEmpty),
         (TintColor, Length),
+        (Filter, Trim),
+        (Filter, IsEmpty),
         (BackgroundColor, First),
         (BackgroundColor, Includes),
         (BackgroundColor, StartsWith),

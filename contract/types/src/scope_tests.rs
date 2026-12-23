@@ -657,6 +657,7 @@ fn option_record_field_access_and_placeholder_zero_give_actionable_hints() {
     assert!(
         errs.iter().any(|e| e.id == "type-not-a-record"
             && e.message.contains("`option<Reply>` has no fields")
+            && e.message.contains("`<expr>?.orderId`")
             && e.message.contains("case some(v): v.orderId")),
         "{errs:?}"
     );

@@ -324,7 +324,7 @@ component App:
           column navigationKey=`${e.id}` navigationBar="auto":
             header:
               link href=path("home") testId="brand":
-                h1 "Brand"
+                h1 "Brand" text-align="left"
               link href=path("detail") testId="add":
                 text "Add"
             text "Home"
@@ -342,7 +342,7 @@ component App:
         .find_map(|id| h.scene.row::<Chrome>(id).map(|(r, t)| (*r, t.clone())))
         .expect("home Chrome row");
     assert_eq!(title, "Brand");
-    assert_eq!(chrome.large, 1);
+    assert_eq!(chrome.title_mode, 1);
 
     let items: Vec<_> = h
         .scene

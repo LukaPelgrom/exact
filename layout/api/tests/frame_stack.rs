@@ -334,6 +334,7 @@ fn isolated_replay_keeps_intrinsic_measure_and_layout_answers_in_order() {
     job.txn_set_text(child, "peach".into());
     assert_eq!(revalidate(&mut job).full_roots, 1);
     while !job.commit_txn(&mut Budget::new(1)) {}
+    job.settle();
     let before = job.state_text();
     job.begin_txn();
     job.txn_set_text(child, "melon".into());

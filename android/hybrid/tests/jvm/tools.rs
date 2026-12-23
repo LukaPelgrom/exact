@@ -402,7 +402,8 @@ pub(super) fn kotlin_from(
                 .into_iter()
                 .find(|p| search.file(p))
         }) {
-            return Some((compiler, Vec::new(), stdlib));
+            // The launcher's 512 MiB default does not hold the whole host and its tests.
+            return Some((compiler, vec!["-J-Xmx1G".into()], stdlib));
         }
         if explicit {
             search.check();

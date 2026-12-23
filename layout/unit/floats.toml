@@ -47,7 +47,6 @@ reason = "A flex factor is clamped to its domain and becomes an integer multiple
 "distribute_phase" = "named 1, local 2, call 4"
 "factor" = "named 3, local 2, arithmetic 2, comparison 2, cast 2, call 2, constant 5"
 "fmt" = "field 2"
-"resolve_flexible_lengths" = "call 1, field 2"
 
 ["layout/api/src/percentage.rs"]
 class = "conversion"
@@ -322,7 +321,7 @@ reason = "Inline flex support stores item flex factors from computed style, test
 "EMPTY" = "constant 3"
 "SimpleItem" = "stored 3"
 "SimpleLine" = "stored 1"
-"child_is_simple_inner" = "comparison 3, constant 3, field 3"
+"child_is_simple" = "comparison 3, constant 3, field 3"
 "default" = "call 1"
 "nested_child_unsolvable" = "comparison 1, constant 1, field 1"
 "resolve_line_flex" = "named 5, local 7, arithmetic 5, comparison 3, cast 2, call 7, constant 5, field 9"

@@ -1,5 +1,4 @@
-#![cfg_attr(all(not(target_os = "android"), not(test)), forbid(unsafe_code))]
-#![cfg_attr(all(not(target_os = "android"), test), deny(unsafe_code))]
+#![deny(unsafe_code)]
 
 #[cfg(target_os = "android")]
 pub mod android;
@@ -18,7 +17,7 @@ pub mod post;
 #[path = "android/status.rs"]
 mod status;
 #[cfg(any(target_os = "android", all(test, target_os = "linux")))]
-#[cfg_attr(all(test, target_os = "linux"), allow(unsafe_code))]
+#[allow(unsafe_code)]
 #[path = "android/thermal.rs"]
 mod thermal;
 mod view;

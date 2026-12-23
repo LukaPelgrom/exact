@@ -66,6 +66,15 @@ pub fn root_font_command_required(plan: &Plan) -> bool {
 
 /// Select the native dialog action carrier from executable plan rows.
 pub fn dialog_commands_required(plan: &Plan) -> bool {
+    #[cfg(exact_invokers)]
+    if !plan.regions.is_empty()
+        && crate::native_tables::listeners(plan, EventKind::Press).any(|(_, node)| {
+            crate::sites::node_bindings(plan, &node)
+                .any(|b| b.is_prop(PropId::Popovertarget) || b.is_prop(PropId::Commandfor))
+        })
+    {
+        return true;
+    }
     let candidate =
         |name: &str| matches!(name, "showModal" | "showPopover" | "hidePopover" | "close");
     plan.strings.iter().any(candidate)

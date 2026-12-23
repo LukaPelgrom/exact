@@ -544,3 +544,41 @@ fn page_button_opens_the_menu_beside_it_and_routes_the_choice() {
     assert!(h.apply(&Op::Present).starts_with("taken"));
     assert!(checked(&h));
 }
+
+#[test]
+fn removing_the_last_action_leaves_a_live_page_with_an_empty_menu() {
+    use crate::failure_tests::{Host, Op};
+    let plan = contract::compile(
+        r#"component App:
+  state done = false
+  action finish:
+    done = true
+  view:
+    main:
+      button "More" popovertarget="choices"
+      column id="choices" popover="auto" role="menu":
+        view role="separator" testId="line"
+        if !done:
+          button role="menuitem" press=finish popovertarget="choices" popovertargetaction="hide" testId="last" aria-label="Finish":
+            image "symbol:checkmark"
+            text "Done"
+            text "Save changes"
+        hr testId="rule"
+      text (done ? "Saved" : "Ready") testId="status"
+"#,
+    ).unwrap();
+    let mut h = Host::new(&plan);
+    h.apply(&Op::Open("/"));
+    let first = h.apply(&Op::Present);
+    assert!(first.starts_with("taken"), "{first}");
+    for line in ["line", "rule"] {
+        let node = h.node(line);
+        assert_eq!(h.scene.role(node), Some(exact_scene::Role::Separator));
+    }
+    let last = h.node("last");
+    assert_eq!(h.scene.name(last).as_deref(), Some("Finish"));
+    h.apply(&Op::Press("last"));
+    assert!(h.apply(&Op::Present).starts_with("taken"));
+    let status = h.node("status");
+    assert_eq!(h.scene.row::<exact_scene::Text>(status).unwrap().1, "Saved");
+}

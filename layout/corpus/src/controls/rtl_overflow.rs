@@ -4,7 +4,7 @@
 //! on either side or automatic ones, a grandchild wider than both, and text
 //! wider than its box. The scrollable overflow extends left from the right
 //! padding edge, where scrolling starts (CSS Overflow 3 §2.2).
-use super::inline::{browser_matches_capture, matches_browser};
+use super::inline::{block, browser_matches_capture, matches_browser, parent};
 use crate::{
     document::Node,
     property::{Border, Extent, Length, Property as P, Size},
@@ -13,22 +13,9 @@ use exact_layout::{Direction, Overflow};
 
 pub(super) const OVERFLOWING: &str = "rtl-overflowing-children";
 
-fn block(width: Size, height: u16) -> Node {
-    Node::default()
-        .with(P::Width(width))
-        .with(P::Height(Size::Px(height)))
-}
-
-fn parent(children: Vec<Node>) -> Node {
-    Node {
-        children,
-        ..Node::default()
-    }
-}
-
 /// The edges a right-to-left container may carry: none, or unequal padding
 /// and borders on its two inline sides and a fractional width.
-fn edged(node: Node, edges: bool, width: u16) -> Node {
+pub(super) fn edged(node: Node, edges: bool, width: u16) -> Node {
     if !edges {
         return node.with(P::Width(Size::Px(width)));
     }

@@ -37,7 +37,7 @@ exact-scene = { path = "../../scene" }
 [target.'cfg(not(exact_core_product))'.dependencies]
 exact-core-link = { path = "../../engine/core-link" }
 
-[target.'cfg(any(exact_canvas_images, exact_dynamic_colours))'.dependencies]
+[target.'cfg(any(exact_canvas_images, exact_dynamic_colours, exact_text_box, not(exact_native)))'.dependencies]
 exact-schema = { path = "../../kernel/schema" }
 
 [target.'cfg(exact_canvas_images)'.dependencies]
@@ -58,14 +58,26 @@ exact-vector = { path = "../../vector" }
 exact-js-ibex-compile = { path = "../../js/ibex-compile" }
 serde_json = "1"
 
+# The `android-hybrid-build-script` units run this target. It starts hundreds of processes, so a plain
+# `cargo test` leaves it out.
+[[test]]
+name = "build_script"
+path = "tests/build_script.rs"
+test = false
+
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = [
   'cfg(exact_native)',
   'cfg(exact_material_type)',
   'cfg(exact_typography)',
+  'cfg(exact_text_decoration)',
+  'cfg(exact_text_box)',
   'cfg(exact_scene_admission)',
+  'cfg(exact_caret_color)',
   'cfg(exact_canvas_measure)',
   'cfg(exact_canvas_images)',
+  'cfg(exact_canvas_pans)',
+  'cfg(exact_android_image_sizes)',
   'cfg(exact_core_product)',
   'cfg(exact_tier2_text)',
   'cfg(exact_clock)',
@@ -74,24 +86,31 @@ unexpected_cfgs = { level = "warn", check-cfg = [
   'cfg(exact_android_open_url)',
   'cfg(exact_video)',
   'cfg(exact_dialogs)',
+  'cfg(exact_popovers)',
   'cfg(exact_date_input)',
-  'cfg(exact_select_control)',
-  'cfg(exact_switch_control)',
   'cfg(exact_vectors)',
   'cfg(exact_dynamic_colours)',
   'cfg(exact_no_scene_colours)',
   'cfg(exact_transforms)',
   'cfg(exact_gradients)',
+  'cfg(exact_material_backdrop)',
   'cfg(exact_layout_motion)',
   'cfg(exact_android_canvas)',
+  'cfg(exact_android_diagnostics)',
   'cfg(exact_list_reveals)',
   'cfg(exact_android_placement)',
+  'cfg(exact_android_child_order)',
+  'cfg(exact_no_gestures)',
+  'cfg(exact_no_markdown)',
+  'cfg(exact_text_root)',
   'cfg(exact_field_commands)',
   'cfg(exact_hrefs)',
   'cfg(exact_back_fence)',
   'cfg(exact_native_views)',
   'cfg(exact_local_calls)',
+  'cfg(exact_single_line_inputs)',
   'cfg(exact_field_sizing)',
   'cfg(exact_wall_clock)',
   'cfg(exact_page)',
+  'cfg(exact_reduced_motion)',
 ] }

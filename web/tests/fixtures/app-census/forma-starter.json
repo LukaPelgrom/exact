@@ -112,7 +112,7 @@
         "actual": null,
         "class": "finding",
         "consequences": [],
-        "doc": "web/README.md#refusals",
+        "doc": "web/REFERENCE.md#refusals",
         "expected": null,
         "fixes": [
           {

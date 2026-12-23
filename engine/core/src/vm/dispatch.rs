@@ -18,11 +18,11 @@ macro_rules! opcodes {
         }
 
         pub const fn text_opcode_table() -> OpcodeTable {
-            OpcodeTable(&[$(Some($op),)*])
+            OpcodeTable(&[$($op,)*])
         }
 
         pub const fn arithmetic_opcode_table() -> OpcodeTable {
-            OpcodeTable(&[$(Some($op),)* $(Some($extra),)*])
+            OpcodeTable(&[$($op,)* $($extra,)*])
         }
     };
 }
@@ -32,20 +32,16 @@ opcodes! {
     arithmetic [divide: Zero, call: Target, return_from_call: Zero]
 }
 
-enum Emitter<'a> {
-    Text(&'a mut dyn FnMut(&str) -> Result<SlotId, CoreFault>),
-    Node(&'a mut dyn FnMut(u32, &str) -> Result<SlotId, CoreFault>),
-}
 pub struct VmFrame<'a> {
     plan: &'a MiniPlan<'a>,
     stack: Vec<Value<'a>>,
     calls: Vec<usize>,
     pc: usize,
     budget: VmBudget,
-    emit: Emitter<'a>,
+    emit: &'a mut dyn FnMut(u32, &str) -> Result<SlotId, CoreFault>,
 }
-impl VmFrame<'_> {
-    fn pop(&mut self) -> Result<Value<'_>, CoreFault> {
+impl<'a> VmFrame<'a> {
+    fn pop(&mut self) -> Result<Value<'a>, CoreFault> {
         self.stack.pop().ok_or(CoreFault::StackUnderflow)
     }
     fn integer(&mut self) -> Result<i64, CoreFault> {
@@ -55,29 +51,14 @@ impl VmFrame<'_> {
         }
     }
 }
-impl<'a> MiniPlan<'a> {
-    pub fn execute<'run>(
-        &'run self,
+impl MiniPlan<'_> {
+    #[inline]
+    pub(crate) fn execute_nodes(
+        &self,
         table: &OpcodeTable,
         budget: VmBudget,
-        emit: &'run mut dyn FnMut(&str) -> Result<SlotId, CoreFault>,
-    ) -> Result<Option<Value<'run>>, CoreFault> {
-        self.run(table, budget, Emitter::Text(emit))
-    }
-    pub(crate) fn execute_nodes<'run>(
-        &'run self,
-        table: &OpcodeTable,
-        budget: VmBudget,
-        emit: &'run mut dyn FnMut(u32, &str) -> Result<SlotId, CoreFault>,
-    ) -> Result<Option<Value<'run>>, CoreFault> {
-        self.run(table, budget, Emitter::Node(emit))
-    }
-    fn run<'run>(
-        &'run self,
-        table: &OpcodeTable,
-        budget: VmBudget,
-        emit: Emitter<'run>,
-    ) -> Result<Option<Value<'run>>, CoreFault> {
+        emit: &mut dyn FnMut(u32, &str) -> Result<SlotId, CoreFault>,
+    ) -> Result<(), CoreFault> {
         let mut frame = VmFrame {
             plan: self,
             stack: Vec::new(),
@@ -86,21 +67,20 @@ impl<'a> MiniPlan<'a> {
             budget,
             emit,
         };
-        let end = self.code.len() / 5;
-        while frame.pc < end {
+        while let Some(insn) = self.code.get(frame.pc) {
             frame.budget.steps = frame
                 .budget
                 .steps
                 .checked_sub(1)
                 .ok_or(CoreFault::StepBudgetExceeded)?;
-            let (op, operand) = loader::instruction(&self.code[frame.pc * 5..])?;
+            let (op, operand) = loader::instruction(insn);
             frame.pc += 1;
             table.handler(op)?(&mut frame, operand)?;
         }
         if !frame.calls.is_empty() {
             return Err(CoreFault::OutOfBounds);
         }
-        Ok(frame.stack.pop())
+        Ok(())
     }
 }
 fn push_constant(frame: &mut VmFrame<'_>, arg: u32) -> Result<(), CoreFault> {
@@ -117,17 +97,10 @@ fn push_constant(frame: &mut VmFrame<'_>, arg: u32) -> Result<(), CoreFault> {
     Ok(())
 }
 fn emit_text(frame: &mut VmFrame<'_>, arg: u32) -> Result<(), CoreFault> {
-    if frame.plan.nodes.get(arg as usize) != Some(&1) {
-        return Err(CoreFault::OutOfBounds);
-    }
-    let Value::Text(text) = frame.stack.pop().ok_or(CoreFault::StackUnderflow)? else {
+    let Value::Text(text) = frame.pop()? else {
         return Err(CoreFault::TypeMismatch);
     };
-    match &mut frame.emit {
-        Emitter::Text(emit) => emit(text)?,
-        Emitter::Node(emit) => emit(arg, text)?,
-    };
-    Ok(())
+    (frame.emit)(arg, text).map(drop)
 }
 fn divide(frame: &mut VmFrame<'_>, _: u32) -> Result<(), CoreFault> {
     let rhs = frame.integer()?;

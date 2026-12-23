@@ -28,6 +28,57 @@ fn plist_with_network(
 }
 
 #[test]
+fn host_floor_comes_from_minos_not_the_sdk() {
+    use dev_host::linked_minimum;
+    for version in ["16.0", "17.0", "18.2.1"] {
+        let build = format!("  cmd LC_BUILD_VERSION\n    minos {version}\n      sdk 27.3");
+        assert_eq!(linked_minimum(&build).unwrap(), version);
+    }
+    for invalid in ["sdk 27.3", "minos unknown", "minos 16.0\nminos 17.0"] {
+        assert!(linked_minimum(invalid).is_err());
+    }
+}
+
+#[test]
+fn only_the_stamped_simulator_links_live_transport_and_gestures() {
+    use prebuilt::Recipe;
+    use ResidentKind::*;
+    let template = contract::compile("component App:\n  view:\n    text \"Hello\"\n").unwrap();
+    let notes = contract::compile_path(&root().join("apps/notes/app.contract")).unwrap();
+    assert!(transport::should_link(true, false, &notes));
+    assert!(!transport::should_link(false, false, &notes));
+    let pack = Recipe::SIMULATOR_PACK;
+    assert_ne!(pack.cache_recipe(), Recipe::new(Core).cache_recipe());
+    assert!(pack.cache_recipe().contains(pack.rust_features().unwrap()));
+    assert!(!transport::should_link(true, false, &template));
+    for (recipe, live) in [
+        (pack, true),
+        (Recipe::new(Core), false),
+        (Recipe::new(Calls), false),
+        (Recipe::new(Canvas), false),
+        (Recipe::new(CanvasCalls), false),
+    ] {
+        assert_eq!(
+            transport::should_link(recipe.stampable, true, &template),
+            live
+        );
+        assert_eq!(
+            recipe.rust_features() == Some("exact-apple-session/gestures"),
+            live
+        );
+        let flags: Vec<_> = recipe.swift_defines().collect();
+        assert_eq!(flags.windows(2).any(|w| w == ["-D", "TRANSPORT"]), live);
+    }
+    let mut links = String::new();
+    swift_hooks::SwiftHooks {
+        resident: true,
+        ..Default::default()
+    }
+    .emit(&mut links);
+    assert!(links.contains("if argument(\"--host-socket\") != nil { return false }"));
+}
+
+#[test]
 fn manifest_launch_link_defaults_and_refuses_wrong_values() {
     for (manifest, expected) in [
         (json!({}), true),
@@ -321,6 +372,82 @@ fn worlds_manifest_plist_and_swift_hooks_add_zero_cost_to_hello() {
     assert!(!hello_hooks.contains("exact_app_create"));
     assert!(!hello_hooks.contains("ensureSplitHost"));
     assert!(!hello_hooks.contains("ensureWindowHost"));
+}
+
+#[test]
+fn only_a_plan_that_can_request_a_uikit_scene_supports_several() {
+    let supports = |routed: bool, main: &str, child: &str| {
+        let routes = if routed {
+            "routes nav\n  home \"/\"\n    note \"/note\"\n"
+        } else {
+            ""
+        };
+        let source = format!(
+            "{routes}component App\n  state place = \"_blank\"\n  action open()\n    {}\n  action follow(url: string)\n    place = url\n  view\n    main {main}\n      {child}\n",
+            if child.starts_with("button") { "openWindow(\"/note\")" } else { "place = \"\"" },
+        );
+        let plan = contract::compile(&source).unwrap_or_else(|e| panic!("{source}\n{e:?}"));
+        publication::supports_multiple_scenes(&plan)
+    };
+    for (child, expected) in [
+        // The text of a call is not a call.
+        (r#"text "openWindow""#, false),
+        (r#"button "Open" press=open"#, true),
+        (r#"link "Note" href="/note""#, false),
+        (r#"link "Note" href="/note" target="""#, false),
+        (r#"link "Note" href="/note" target="_self""#, false),
+        (r#"link "Note" href="/note" target="_TOP""#, false),
+        // UIKit opens a named target in place.
+        (r#"link "Note" href="/note" target="editor""#, false),
+        (r#"link "Note" href="/note" target="_BLANK""#, true),
+        (r#"link "Note" href="/note" window="reuse""#, true),
+        (r#"link "Note" href="/note" target=place"#, true),
+        (r#"link "Note" href=place target="_blank""#, true),
+        // UIKit hands an external link to the system.
+        (
+            r#"link "Site" href="https://example.org/" target="_blank""#,
+            false,
+        ),
+        (
+            r#"link "Site" href="//example.org/" target="_blank""#,
+            false,
+        ),
+    ] {
+        assert_eq!(supports(true, "", child), expected, "{child}");
+    }
+    let blank = r#"link "Note" href="/note" target="_blank""#;
+    assert!(!supports(
+        true,
+        "navigationKey=`${top(nav).id}` navigate=follow",
+        blank
+    ));
+    // An app without routes has no second screen to open.
+    assert!(!supports(false, "", blank));
+}
+
+#[test]
+fn the_navigation_root_handles_links_in_shared_components() {
+    for (handler, opens) in [("navigate=follow", false), ("", true)] {
+        let source = format!(
+            r#"routes nav
+  home "/"
+  note "/note"
+component App
+  action follow(url: string)
+    nav = push(nav, url)
+  view
+    main navigationKey=`${{top(nav).id}}` {handler}
+      ReadNote()
+      ReadNote()
+component ReadNote
+  view
+    link "Read" href="/note" target="_blank"
+"#
+        );
+        let plan = contract::compile(&source).unwrap();
+        assert_eq!(plan.component_uses.len(), 2);
+        assert_eq!(publication::supports_multiple_scenes(&plan), opens);
+    }
 }
 
 #[test]

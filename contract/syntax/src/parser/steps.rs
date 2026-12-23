@@ -5,7 +5,7 @@ use crate::{CallFailure, FetchFailure};
 
 /// The hosts a test's `on` names, as the driver names them.
 const TEST_HOSTS: [&str; 7] = ["web", "macos", "ios", "tvos", "linux", "windows", "android"];
-const EXPECT_READS: &str = "`expect` reads `tree`, `text`, `name`, `drag`, `layout`, `state`, `disabled`, `enabled`, `focused`, `refusal`, `sound`, `midi`, `wakelock`, `mediasession`, `perf`, `fetch`, `request`, `no requests`, or `no failures`";
+const EXPECT_READS: &str = "`expect` reads `tree`, `text`, `name`, `drag`, `layout`, `state`, `sent`, `disabled`, `enabled`, `focused`, `refusal`, `sound`, `midi`, `wakelock`, `mediasession`, `perf`, `fetch`, `request`, `no requests`, or `no failures`";
 
 impl Parser<'_> {
     /// `font "Name" = "path.ttf"`, or a block of `weight [weight] [italic] =
@@ -596,7 +596,7 @@ impl Parser<'_> {
                 return self.err(
                     "syntax-expected-step",
                     format!(
-                    "expected `tap`, `type`, `pick`, `clock`, `fold`, `rotate`, `keyboard`, `await`, `resize`, `reload`, `close`, `back`, `screenshot`, `answer fetch`, `fail fetch`, `fail call`, `pass fetch`, `prefer`, `request`, `expect`, or a launch line (`size`, `stored`, `epoch`, `time-zone`, `locale`, `seed`, `fresh`, `before data`, `fail fetch`), found {}",
+                    "expected `tap`, `scroll`, `type`, `pick`, `clock`, `fold`, `rotate`, `keyboard`, `await`, `resize`, `reload`, `close`, `back`, `screenshot`, `answer fetch`, `fail fetch`, `fail call`, `pass fetch`, `prefer`, `request`, `expect`, or a launch line (`size`, `stored`, `epoch`, `time-zone`, `locale`, `seed`, `fresh`, `before data`, `fail fetch`), found {}",
                     describe(&other)
                 ),
                 )
@@ -623,8 +623,17 @@ impl Parser<'_> {
                 };
                 Step::Prefer { name, value, span }
             }
+            "scroll" => Step::Scroll {
+                target: self.str_lit("a testId")?,
+                span,
+            },
             "tap" => {
                 let target = self.str_lit("a testId")?;
+                if target == "@browser" && self.at_ident("dismissed") {
+                    self.next();
+                    self.newline()?;
+                    return Ok(Step::DismissBrowser { span });
+                }
                 if self.at_ident("drag") {
                     return self.drag_step(target,span);
                 }
@@ -1208,6 +1217,15 @@ impl Parser<'_> {
                         self.expect_word("failures")?;
                         Step::ExpectNoFailures { span }
                     }
+                    "sent" => {
+                        let path = self.state_path()?;
+                        if !path.contains('.') {
+                            self.expect_word("times")?;
+                        }
+                        self.expect_punct("==")?;
+                        let value = self.state_literal()?;
+                        Step::ExpectSent { path, value, span }
+                    }
                     "state" => {
                         let name = self.state_path()?;
                         let comparison = if self.eat_punct("==") {
@@ -1240,6 +1258,10 @@ impl Parser<'_> {
                                 }
                                 Expr::List(values, span)
                             }
+                            StateComparison::Equal if self.at_ident("state") => {
+                                let at = self.next().span;
+                                Expr::Ident(self.state_path()?, at)
+                            }
                             StateComparison::Equal => self.state_literal()?,
                         };
                         if !matches!(
@@ -1248,7 +1270,7 @@ impl Parser<'_> {
                         ) {
                             return self.err(
                                 "syntax-expected-step",
-                                "`expect state` compares literals, not expressions",
+                                "compare with a literal or use `== state <path>`",
                             );
                         }
                         self.record_expression(start, &mut value);
@@ -1279,7 +1301,7 @@ impl Parser<'_> {
                 return Err(SyntaxError {
                     id: "syntax-expected-step",
                     message: format!(
-                    "expected `tap`, `type`, `pick`, `clock`, `fold`, `rotate`, `keyboard`, `await`, `resize`, `reload`, `close`, `back`, `screenshot`, `prefer`, `request`, `expect`, or a launch line (`size`, `stored`, `epoch`, `time-zone`, `locale`, `seed`, `fresh`, `before data`), found `{other}`"
+                    "expected `tap`, `scroll`, `type`, `pick`, `clock`, `fold`, `rotate`, `keyboard`, `await`, `resize`, `reload`, `close`, `back`, `screenshot`, `prefer`, `request`, `expect`, or a launch line (`size`, `stored`, `epoch`, `time-zone`, `locale`, `seed`, `fresh`, `before data`), found `{other}`"
                 ),
                     span,
                 })

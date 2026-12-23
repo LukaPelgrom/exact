@@ -371,8 +371,18 @@ fn compile_loaded_lowered_with_holes(
         }]
     };
     if sources.manifest.is_none() {
-        let (manifest, bytes) = Manifest::read_with_source(app_root)
-            .map_err(|message| invalid_manifest(message, path))?;
+        let (manifest, file, errors, bytes) = Manifest::inspect(app_root);
+        if !errors.is_empty() {
+            let mut failures = invalid_manifest(Manifest::error_message(&errors), path);
+            if errors
+                .iter()
+                .any(|e| e.pointer == Manifest::ANDROID_MINIMUM)
+            {
+                failures[0].span = Manifest::android_minimum_span(&bytes).unwrap_or_default();
+                failures[0].file = Some(file.into_boxed_path());
+            }
+            return Err(failures);
+        }
         sources.manifest = Some(manifest);
         sources.manifest_bytes = bytes;
     }
@@ -428,6 +438,7 @@ fn compile_loaded_lowered_with_holes(
             }
         }
     }
+    let android_target = host == Some("android");
     // A target without the port refuses a collection: what it reports first is the
     // types' refusals, then the port's.
     if !port && !file.collections().is_empty() {
@@ -444,6 +455,7 @@ fn compile_loaded_lowered_with_holes(
             None,
             None,
             None,
+            android_target,
             BTreeMap::new(),
         )
         .map(ordinary)
@@ -663,6 +675,7 @@ fn compile_loaded_lowered_with_holes(
                 Some(&mut own),
                 Some(&mut finish_account),
                 holes_out,
+                android_target,
                 declared_views,
             );
             warned.extend(own.into_iter().map(|e| sources.resolve(e)));
@@ -677,6 +690,7 @@ fn compile_loaded_lowered_with_holes(
             None,
             Some(&mut finish_account),
             holes_out,
+            android_target,
             declared_views,
         ),
     };
@@ -838,6 +852,7 @@ pub(crate) fn compile_file_lowered<'a>(
         warned,
         finalize_account,
         None,
+        false,
         BTreeMap::new(),
     )
 }
@@ -852,6 +867,7 @@ fn compile_file_lowered_with_holes<'a>(
     warned: Option<&mut Vec<CompileError>>,
     finalize_account: Option<&'a mut FinalizeAccount<'a>>,
     holes_out: Option<&mut TypedHoles>,
+    android_target: bool,
     declared_views: BTreeMap<String, DeclaredView>,
 ) -> Result<(LoweredPlan, Option<contract_lower::Sites>), Vec<CompileError>> {
     let reserve_literals = (holes_out.is_some()
@@ -900,6 +916,7 @@ fn compile_file_lowered_with_holes<'a>(
         capture,
         profile,
         tier,
+        android_target,
         declared_views: declared_views.clone(),
     });
     if let Some(key) = &cache_key {
@@ -973,6 +990,7 @@ fn compile_file_lowered_with_holes<'a>(
     let analysis = contract_analyze::check_all(&checked);
     let mut lower_warnings = Vec::new();
     let lower_options = LowerOptions {
+        android_target,
         reserve_literals,
         declared_views: declared_views.clone(),
         stop: cx.retention.as_ref().map(|r| r.stop),

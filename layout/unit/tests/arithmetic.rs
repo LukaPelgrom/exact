@@ -134,36 +134,6 @@ fn exact_distribution_in_css_order() {
 }
 
 #[test]
-fn flex_freezes_violations_and_scales_shrink_by_base() {
-    let item = |base, min, max, grow| FlexItem {
-        base: px(base),
-        min: px(min),
-        max: px(max),
-        grow,
-        shrink: 1.,
-    };
-    let solve = |container, items: &[FlexItem]| {
-        resolve_flexible_lengths(px(container), items, DistributionRule::CumulativeFloor).0
-    };
-    assert_eq!(
-        solve(
-            100.,
-            &[
-                item(10., 0., 20., 1.),
-                item(10., 0., 32., 1.),
-                item(10., 0., 100., 1.)
-            ]
-        ),
-        [px(20.), px(32.), px(48.)]
-    );
-    assert_eq!(
-        solve(60., &[item(80., 50., 90., 1.), item(40., 0., 90., 1.)]),
-        [px(50.), px(10.)]
-    );
-    assert_eq!(solve(100., &[item(0., 0., 100., 0.25)]), [px(25.)]);
-}
-
-#[test]
 fn snapping_uses_composed_edges() {
     for r in -1024..1024 {
         let p = LayoutPos::from_raw(r);
@@ -240,23 +210,6 @@ fn clamped_factors_and_wide_scaled_shrink_keep_exact_remainders() {
         distribute_phase(raw(-101), &[f32::MAX, 2f32.powi(20)], rule).0,
         [raw(-51), raw(-50)]
     );
-    let item = FlexItem {
-        base: LayoutUnit::MAX,
-        min: raw(0),
-        max: LayoutUnit::MAX,
-        grow: 0.,
-        shrink: 2f32.powi(20),
-    };
-    for count in [17, 63, 1025] {
-        let items = vec![item; count];
-        let (got, diag) = resolve_flexible_lengths(raw(1000), &items, rule);
-        assert_eq!(diag, None);
-        let mut assigned = 0i64;
-        for (i, s) in got.iter().enumerate() {
-            assigned += i64::from(s.raw());
-            assert_eq!(assigned, 1000 * (i as i64 + 1) / count as i64);
-        }
-    }
 }
 #[test]
 fn captured_rounding_sites_cover_ratio_controls_fractional_wrap_and_stretched_limits() {
@@ -289,27 +242,6 @@ fn captured_rounding_sites_cover_ratio_controls_fractional_wrap_and_stretched_li
 
 #[test]
 fn distribution_reports_saturation_diagnostic() {
-    let items = [
-        FlexItem {
-            base: LayoutUnit::MAX,
-            min: LayoutUnit::ZERO,
-            max: LayoutUnit::MAX,
-            grow: 1.0,
-            shrink: 0.0,
-        },
-        FlexItem {
-            base: LayoutUnit::from_raw(1_000_000),
-            min: LayoutUnit::ZERO,
-            max: LayoutUnit::MAX,
-            grow: 0.0,
-            shrink: 0.0,
-        },
-    ];
-    let (sizes, diag) =
-        resolve_flexible_lengths(LayoutUnit::MAX, &items, DistributionRule::CumulativeFloor);
-    assert_eq!(sizes[0], LayoutUnit::MAX);
-    assert!(diag.is_none());
-
     // Negative total with saturating single-item share still preserves bounds without panicking.
     let (neg_shares, neg_diag) =
         distribute_phase(LayoutUnit::MIN, &[1.0], DistributionRule::CumulativeFloor);

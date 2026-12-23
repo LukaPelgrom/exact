@@ -80,6 +80,25 @@ extension ExactMacAppDelegate {
     move(60)
     check("first", 60)
     expectFront("first", 0xe4ec_f8ff)
+    let initial = list.sectionHeaders.bindings
+    precondition(initial > 0)
+    for height: CGFloat in [209, 150] {
+      precondition(host.performAccessiblePress(find("expand")!))
+      wait { list.frame.height == height }
+      check("first", 60)
+      expectFront("first", 0xe4ec_f8ff)
+      let extra = list.sectionHeaders.bindings - initial
+      if extra != 0 { fatalError("list height alone caused \(extra) header rebuilds") }
+    }
+    for color: UInt32 in [0xfde4_d9ff, 0xe4ec_f8ff] {
+      precondition(host.performAccessiblePress(find("tint")!))
+      wait {
+        let paint: ExactScenePaint? = snapshot.row(list.nodeId, .paint)
+        return paint?.background_light == color
+      }
+      check("first", 60)
+      expectFront("first", color)
+    }
     let second = slot("second")
     check("second", second.minY)
     toggle(false)
@@ -139,6 +158,20 @@ extension ExactMacAppDelegate {
     let end = snapshot.node(snapshot.parent(header("first")))!.frame.maxY
     move(end - 5)
     check("first", end - first.height)
+    let inset = list.contentInsets
+    list.contentInsets.top = second.minY - end + first.height + 8
+    window.layoutIfNeeded()
+    for from in [end - 5, slot("third").minY + 45] {
+      move(from)
+      move(second.minY + 1)
+      precondition(clip.bounds.minY < end - first.height)
+      check("first", end - first.height)
+      check("second", second.minY + 1)
+      host.refreshAllAppearances()
+      check("first", end - first.height)
+    }
+    list.contentInsets = inset
+    window.layoutIfNeeded()
     move(second.minY + 55)
     check("second", clip.scrollPosition.y)
     expectFront("second", 0xffee_ddff)

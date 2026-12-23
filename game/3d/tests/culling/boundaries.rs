@@ -109,7 +109,9 @@ fn depth_pixels(z: f32, scale: f32, offset: f32) -> Option<(usize, bool)> {
     }
     let p = device::draw(&mut gpu, &frames);
     let red = p[3]
-        .chunks_exact(8)
+        .as_chunks::<8>()
+        .0
+        .iter()
         .filter(|p| device::half(u16::from_le_bytes([p[0], p[1]])) > 1.)
         .count();
     Some((red, p[1] == p[3]))

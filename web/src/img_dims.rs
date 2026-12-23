@@ -26,28 +26,24 @@ pub(crate) fn decode(bytes: &[u8]) -> Option<(u32, u32)> {
 }
 
 fn decode_png(bytes: &[u8]) -> Option<(u32, u32)> {
-    if bytes.len() < 24 || &bytes[0..8] != b"\x89PNG\r\n\x1a\n" || &bytes[12..16] != b"IHDR" {
-        return None;
-    }
+    let bytes = bytes.first_chunk::<24>()?;
+    (bytes.starts_with(b"\x89PNG\r\n\x1a\n") && &bytes[12..16] == b"IHDR").then_some(())?;
     let w = u32::from_be_bytes(bytes[16..20].try_into().ok()?);
     let h = u32::from_be_bytes(bytes[20..24].try_into().ok()?);
     valid(w, h)
 }
 
 fn decode_gif(bytes: &[u8]) -> Option<(u32, u32)> {
-    if bytes.len() < 10 || (&bytes[0..6] != b"GIF87a" && &bytes[0..6] != b"GIF89a") {
-        return None;
-    }
+    let bytes = bytes.first_chunk::<10>()?;
+    matches!(&bytes[..6], b"GIF87a" | b"GIF89a").then_some(())?;
     let w = u16::from_le_bytes([bytes[6], bytes[7]]) as u32;
     let h = u16::from_le_bytes([bytes[8], bytes[9]]) as u32;
     valid(w, h)
 }
 
 fn decode_webp(bytes: &[u8]) -> Option<(u32, u32)> {
-    if bytes.len() < 25 || &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WEBP" {
-        return None;
-    }
-    let payload = &bytes[20..];
+    let payload = bytes.get(20..).filter(|p| p.len() >= 5)?;
+    (bytes.starts_with(b"RIFF") && &bytes[8..12] == b"WEBP").then_some(())?;
     match &bytes[12..16] {
         b"VP8 " if payload[0] & 1 == 0 && payload.get(3..6)? == [0x9d, 0x01, 0x2a] => {
             let [wl, wh, hl, hh] = *payload.get(6..)?.first_chunk::<4>()?;
@@ -70,9 +66,7 @@ fn decode_webp(bytes: &[u8]) -> Option<(u32, u32)> {
 }
 
 fn decode_jpeg(bytes: &[u8]) -> Option<(u32, u32)> {
-    if !bytes.starts_with(&[0xff, 0xd8]) {
-        return None;
-    }
+    bytes.starts_with(&[0xff, 0xd8]).then_some(())?;
     let mut i = 2;
     let mut frame = None;
     let mut exif = None;
@@ -131,9 +125,7 @@ fn exif_orientation(tiff: &[u8]) -> Option<u16> {
         .chunks_exact(12)
         .take(short(*count) as usize)
         .find(|entry| short([entry[0], entry[1]]) == 0x0112)?;
-    if short([entry[2], entry[3]]) != 3 || long(entry[4..8].try_into().ok()?) != 1 {
-        return None;
-    }
+    (short([entry[2], entry[3]]) == 3 && long(entry[4..8].try_into().ok()?) == 1).then_some(())?;
     Some(short([entry[8], entry[9]]))
 }
 
@@ -191,11 +183,9 @@ fn find_svg_open_tag(mut text: &str) -> Option<&str> {
         } else if tag.starts_with("<!") {
             ">"
         } else {
-            if !tag.get(1..4)?.eq_ignore_ascii_case("svg")
-                || !tag.as_bytes().get(4)?.is_ascii_whitespace()
-            {
-                return None;
-            }
+            (tag.get(1..4)?.eq_ignore_ascii_case("svg")
+                && tag.as_bytes().get(4)?.is_ascii_whitespace())
+            .then_some(())?;
             let body = &tag[5..];
             return Some(&body[..crate::sanitize::tag_end(body)?]);
         };
@@ -210,9 +200,9 @@ fn parse_svg_px(raw: &str) -> Option<u32> {
     } else {
         s
     };
-    if !num.bytes().all(|b| b.is_ascii_digit() || b == b'.') {
-        return None;
-    }
+    num.bytes()
+        .all(|b| b.is_ascii_digit() || b == b'.')
+        .then_some(())?;
     let v: f64 = num.parse().ok()?;
     let rounded = v.round();
     ((1.0..=MAX_DIM as f64).contains(&rounded) && (v - rounded).abs() <= 1e-6)
@@ -223,21 +213,11 @@ fn parse_svg_px(raw: &str) -> Option<u32> {
 /// for a static local `assets/*` image node. Returns `None` when the image is non-`<img>`,
 /// dynamic, lacks decoded dimensions, or has dynamic sizing styles.
 pub(crate) fn resolve(plan: &Plan, site: usize, tag: &str) -> Option<ImgPolicy> {
-    if tag != "img" || plan.facts.asset_dims.is_empty() {
-        return None;
-    }
+    (tag == "img" && !plan.facts.asset_dims.is_empty()).then_some(())?;
     let node = plan.node(NodesId(site as u32));
     let src_binding = crate::plan::first_prop(plan, &node, PropId::ImageSource)?;
-    let Ok(crate::lowering::Body {
-        value: crate::lowering::Expr::Text(source),
-        ..
-    }) = crate::lowering::lower(plan, src_binding.expr)
-    else {
-        return None;
-    };
-    if source.starts_with("//") {
-        return None;
-    }
+    let source = crate::lowering::text(plan, src_binding.expr).ok()??;
+    (!source.starts_with("//")).then_some(())?;
     let name = source
         .trim_start_matches('/')
         .split(['?', '#'])
@@ -245,29 +225,21 @@ pub(crate) fn resolve(plan: &Plan, site: usize, tag: &str) -> Option<ImgPolicy> 
         .unwrap();
     let dims = *plan.facts.asset_dims.get(name)?;
 
-    let (mut has_w, mut has_h, mut has_w_bound, mut has_h_bound, mut has_ratio) =
-        (false, false, false, false, false);
-    for b in crate::plan::bindings(plan, &node) {
-        if b.kind != BindingKind::Style {
-            continue;
-        }
-        let Some(sid) = StyleId::from_bit(b.id as u32) else {
-            continue;
-        };
-        match sid {
-            StyleId::Width => has_w = true,
-            StyleId::Height => has_h = true,
-            StyleId::MinWidth | StyleId::MaxWidth => has_w_bound = true,
-            StyleId::MinHeight | StyleId::MaxHeight => has_h_bound = true,
-            StyleId::AspectRatio => has_ratio = true,
+    use StyleId::*;
+    let (mut has_w, mut has_h, mut width_bound_or_ratio, mut height_bound) =
+        (false, false, false, false);
+    for b in crate::plan::bindings(plan, &node).filter(|b| b.kind == BindingKind::Style) {
+        match StyleId::from_bit(b.id as u32) {
+            Some(Width) => has_w = true,
+            Some(Height) => has_h = true,
+            Some(MinWidth | MaxWidth | AspectRatio) => width_bound_or_ratio = true,
+            Some(MinHeight | MaxHeight) => height_bound = true,
             _ => continue,
         }
-        if !exact_plan::bytecode::is_literal(plan, plan.code(b.expr)) {
-            return None;
-        }
+        exact_plan::bytecode::is_literal(plan, plan.code(b.expr)).then_some(())?;
     }
-    let need_h_auto = (has_w || has_w_bound || has_ratio) && !has_h;
-    let need_w_auto = (has_h || has_h_bound) && !has_w;
+    let need_h_auto = (has_w || width_bound_or_ratio) && !has_h;
+    let need_w_auto = (has_h || height_bound) && !has_w;
     let auto_css = match (need_w_auto, need_h_auto) {
         (true, true) => "width:auto;height:auto;",
         (false, true) => "height:auto;",
@@ -279,18 +251,6 @@ pub(crate) fn resolve(plan: &Plan, site: usize, tag: &str) -> Option<ImgPolicy> 
 
 pub(crate) fn auto_css(plan: &Plan, site: usize, tag: &str) -> &'static str {
     resolve(plan, site, tag).map_or("", |p| p.auto_css)
-}
-
-pub(crate) fn html_attrs(plan: &Plan, site: usize, tag: &str) -> String {
-    resolve(plan, site, tag).map_or_else(String::new, |p| {
-        format!(" width=\"{}\" height=\"{}\"", p.dims.0, p.dims.1)
-    })
-}
-
-pub(crate) fn js_attrs(plan: &Plan, site: usize, tag: &str) -> String {
-    resolve(plan, site, tag).map_or_else(String::new, |p| {
-        format!("width:'{}',height:'{}',", p.dims.0, p.dims.1)
-    })
 }
 
 #[cfg(test)]

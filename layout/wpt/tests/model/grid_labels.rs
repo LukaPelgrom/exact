@@ -10,6 +10,12 @@ pub(super) fn fixed(tracks: &[GridTrackSize]) -> bool {
             .all(|t| matches!(t, GridTrackSize::Length(LengthValue::Px(_))))
 }
 
+fn fixed_explicit_tracks(style: &BoxStyle) -> bool {
+    style.grid_container.auto_repeat.iter().all(Option::is_none)
+        && fixed(&style.grid.columns)
+        && fixed(&style.grid.rows)
+}
+
 // A single anonymous item occupies the first explicit column. Its text
 // can overflow that column, but cannot resize a fixed track or consume
 // space for an overlay scrollbar (CSS Grid 2 §§8.5 and 12.4).
@@ -54,6 +60,78 @@ pub(super) fn scroll_widths(
         grids.insert(i);
     }
     Some(grids)
+}
+
+// The reading inlines author rules on existing elements. Only the original
+// can apply those rules to a harness log created between checker calls.
+pub(super) fn static_checks(doc: &Document<'_>) -> bool {
+    doc.actions.is_empty() && (doc.calls == 1 || doc.rules.is_empty())
+}
+
+// In normal block flow, later blocks cannot affect a preceding inline
+// grid's tracks. Check only its absolute children, relative to that grid.
+pub(super) fn following_text(
+    doc: &Document<'_>,
+    styles: &[super::Resolved],
+    computed: &[parity::Computed],
+    body: usize,
+) -> Option<BTreeSet<usize>> {
+    let elements = &doc.elements;
+    let Child::Element(grid) = *elements[body].children.iter().find(|child| match child {
+        Child::Text(text) => !css_whitespace(text),
+        Child::Element(i) => !styles[*i].hidden,
+    })?
+    else {
+        return None;
+    };
+    let s = &computed[grid].style;
+    let item = |i: usize| {
+        elements[i].parent == Some(grid) && computed[i].style.position == Position::Absolute
+    };
+    if s.display != Display::InlineGrid
+        || s.position != Position::Relative
+        || !styles[grid].font.ready(doc)
+        || !fixed_explicit_tracks(s)
+        || !styles[0].unstyled
+        || !styles[body].unstyled
+        || !static_checks(doc)
+        || !doc.stable_when_logging()
+        || !elements[grid].children.iter().all(|child| match child {
+            Child::Text(t) => css_whitespace(t),
+            Child::Element(i) => item(*i),
+        })
+        || !crate::compare::only_local_geometry(doc, item, |i| i == grid)
+    {
+        return None;
+    }
+    let mut labels = BTreeSet::new();
+    for (i, node) in elements.iter().enumerate().skip(grid + 1) {
+        if styles[i].hidden || doc.ancestors(i).any(|p| p == grid) {
+            continue;
+        }
+        if node.name == "br" && styles[i].unstyled && node.attrs.is_empty() {
+            continue;
+        }
+        let block = &computed[i];
+        if node.name != "div"
+            || block.style.display != Display::Block
+            || block.style.position != Position::Static
+            || block.style.float != FloatSide::None
+            || block.style.overflow != [Overflow::Visible; 2]
+            || block.text.white_space != WhiteSpace::Normal
+        {
+            return None;
+        }
+        if styles[i].font.family == super::Family::Serif
+            && node
+                .children
+                .iter()
+                .any(|c| matches!(c, Child::Text(t) if !css_whitespace(t)))
+        {
+            labels.insert(i);
+        }
+    }
+    (!labels.is_empty()).then_some(labels)
 }
 
 // With no items or variable tracks the min-content and max-content sizes
@@ -126,9 +204,7 @@ pub(super) fn independent(doc: &Document<'_>, computed: &[parity::Computed], gri
         || style.overflow != [Overflow::Visible; 2]
         || !stretches(container.align_items)
         || !stretches(container.justify_items)
-        || container.auto_repeat.iter().any(Option::is_some)
-        || !fixed(&style.grid.columns)
-        || !fixed(&style.grid.rows)
+        || !fixed_explicit_tracks(style)
     {
         return false;
     }

@@ -1,0 +1,11 @@
+--- a/delivery/src/lib.rs
++++ b/delivery/src/lib.rs
+@@ -473,7 +473,7 @@
+     if let Some(cap) = manifest
+         .linked_capabilities
+         .difference(&envelope.linked_capabilities)
+-        .find(|cap| mac.is_none() || !cap.starts_with(MAC_PLAN))
++        .find(|cap| mac.is_none() || !cap.starts_with(MAC_HOST))
+         .or(mac.filter(|host| !manifest.linked_capabilities.contains(*host)))
+     {
+         return Err(Error::Envelope(format!("capability {cap}")));

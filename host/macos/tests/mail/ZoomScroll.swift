@@ -29,6 +29,49 @@ extension ExactMacAppDelegate {
     for (name, factor) in [("larger", 2.0), ("smaller", 0.5), ("reset", 1.0)] {
       guard let id = find(name), host.performAccessiblePress(id) else { fatalError(name) }
       verify(factor)
+      guard let items = find("items"), let list = host.views[items] as? SceneScrollView,
+        let tracks = find("tracks")
+      else { fatalError("missing scroll controls") }
+      let clip = list.contentView
+      clip.scrollToPosition(CGPoint(x: 0, y: 168))
+      list.reflectScrolledClipView(clip)
+      let reader = clip.bounds.origin
+      let inset = clip.contentInsets
+      let native = NSScrollView(frame: list.frame)
+      native.hasVerticalScroller = true
+      native.hasHorizontalScroller = true
+      native.autohidesScrollers = true
+      native.scrollerStyle = .overlay
+      native.documentView = NSView(frame: list.flippedDoc.frame)
+      list.superview!.addSubview(native)
+      defer { native.removeFromSuperview() }
+      host.layoutSubtreeIfNeeded()
+      precondition(NSEdgeInsetsEqual(native.contentView.contentInsets, inset))
+      for top in [CGFloat(7), inset.top] {
+        let offsets = NSEdgeInsets(
+          top: top - inset.top, left: 0, bottom: top == 7 ? 3 : 0, right: 0)
+        native.scrollerInsets = offsets
+        host.layoutSubtreeIfNeeded()
+        let expected = native.verticalScroller!.frame
+        precondition(host.performAccessiblePress(tracks))
+        let deadline = Date().addingTimeInterval(5)
+        while !NSEdgeInsetsEqual(list.scrollerInsets, offsets)
+          || list.verticalScroller?.frame != expected
+        {
+          if Date() > deadline {
+            fatalError(
+              "zoom \(factor), native \(expected), actual \(String(describing: list.verticalScroller?.frame)), offsets \(list.scrollerInsets), content \(clip.contentInsets)"
+            )
+          }
+          RunLoop.main.run(until: Date().addingTimeInterval(0.01))
+        }
+        precondition(
+          list.automaticallyAdjustsContentInsets && NSEdgeInsetsEqual(clip.contentInsets, inset))
+        precondition(
+          clip.bounds.origin == reader, "indicator moved the reader under zoom \(factor)")
+      }
+      clip.scrollToPosition(.zero)
+      list.reflectScrolledClipView(clip)
     }
   }
 }

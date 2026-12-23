@@ -10,6 +10,8 @@ Use these instructions for a checkout of [expo/exact](https://github.com/expo/ex
 Build the Hello example in a new directory. Open the generated page and verify that it displays Hello world. Tell me which file to edit and how to rebuild it.
 ```
 
+To build something of your own, copy the prompt for [an app](start.md) or [a website](../../@main/web/AUTHORING.md). Both have the agent check, test and verify its work.
+
 ## Choose where code goes
 
 Write each part of an app in the first layer that can express it:
@@ -73,9 +75,135 @@ It offers three read-only tools:
 - `check_source` type-checks unsaved source at a path, without writing it.
 - `list_contract_files` lists the `.contract` files in the directory, 64 by default and at most 128.
 
-It reads no file outside that directory and no source over 16,384 bytes, and a session answers at most 1,024 tool calls. `exact-agent-mcp manifest <app-dir>` prints the routes, query parameters (`query_params`), shapes and declared `tools` the app exposes, as JSON.
+It reads no file outside that directory and no source over 16,384 bytes, and a session answers at most 1,024 tool calls.
 
-This server runs on your machine. The docs site's own server, `https://exact.expo.dev/mcp`, searches these guides with `search_docs`, `get_page_markdown` and `get_site_overview`.
+This server runs on your machine. To search these guides, use the docs site's own server.
+
+## Declare tools in your app
+
+A `tool` describes one of the root component's actions to an agent. You can export these descriptions, but no host offers the actions to a caller yet. `exact check web` checks the declarations. iOS, macOS, Android and Linux refuse them (`table.tools`), so leave them out of an app for those hosts.
+
+```contract
+routes nav:
+  home "/" render=build
+
+component App:
+  state items: string[20] = []
+  state lastFailed = false
+  tool listItems reads "The shopping list, one item per line." = listItems
+    returns items.join("\n")
+  tool addItem writes additive closed "Add an item. Fails for an empty name." = addItem
+    returns `${items.length} on the list`
+    fails when lastFailed
+    available when items.length < 20
+  tool clearList destroys "Remove every item." = clearList
+    available when items.length > 0
+  action listItems
+  action addItem(name: string, aisle: enum<"produce", "dairy", "other">, quantity: number):
+    let refused = name.trim() == ""
+    lastFailed = refused
+    if !refused:
+      items = items.concat([`${quantity} × ${name.trim()} (${aisle})`])
+  action clearList:
+    items = []
+  view:
+    main:
+      text "Shopping" role="heading" aria-level=1
+      for item, i in items key=i:
+        text item
+```
+
+- After the name, write `reads`, `writes` or `destroys`. Only `writes` takes `additive` (a write that never overwrites). Use `idempotent` if repeating the call changes nothing and `closed` if the tool touches only the app's data.
+- `returns` is the answer to the caller. `fails when` is true after the action if it failed. `available when` is false while the tool cannot be called. Write them in this order.
+
+Give each tool a title under `intents.tools` in `app.json`. Here is the complete file for the shopping list.
+
+```json
+{
+  "name": "Shopping",
+  "app": { "id": "com.example.shopping", "name": "Shopping" },
+  "intents": {
+    "tools": {
+      "listItems": { "title": "List Items" },
+      "addItem": {
+        "title": "Add Item",
+        "parameters": {
+          "name": { "title": "Name", "description": "The item to buy." },
+          "aisle": { "title": "Aisle" },
+          "quantity": { "title": "Quantity", "type": "integer" }
+        }
+      },
+      "clearList": { "title": "Clear List" }
+    }
+  }
+}
+```
+
+The `doors` list on each entry selects which exports include that tool. It defaults to `["apple", "android", "web"]` for `reads` and `writes`. A `destroys` tool can use only `["apple"]`. A tool with no entry has no doors.
+
+### Export the tool list
+
+`exact-agent-mcp manifest <app-dir>` prints the routes, query parameters (`query_params`), shapes and `tools` the app declares, as JSON. Add `--projection <name>` for the form one kind of caller takes:
+
+```sh
+exact-agent-mcp manifest /path/to/my-app --projection webmcp
+```
+
+| Projection | What it prints |
+| --- | --- |
+| `manifest` | Everything the app declares. This is the default. |
+| `public` | The routes, query parameters, tools with the `web` door and shapes those tools use. It leaves out `destroys` tools. |
+| `webmcp` | The same tools as a list. The `tool` field of each entry has its [WebMCP](https://webmachinelearning.github.io/webmcp/) name, description and input schema. |
+| `apple` | The tools with the `apple` door. |
+| `android` | The tools with the `android` door. It leaves out `destroys` tools. |
+| `mcp` | The five tools and three resources of an [operations server](#serve-operations-from-a-rust-program), and counts of what the app declares. |
+
+To publish the `public` form with a site, add `--agent-manifest` to its build. It writes `.well-known/exact-agent.json` beside the pages:
+
+```sh
+exact --static-web build . --out dist --agent-manifest
+```
+
+### Serve operations from a Rust program
+
+`McpSession` in the `exact-agent-mcp` crate is an MCP server that you build into your own Rust program. It runs operations and queries you register in Rust. It does not run the Contract actions listed in the manifest. An agent can try a write, see what would change and then ask to commit it. The crate is unpublished, so use a path dependency on `agent/mcp` in the checkout.
+
+Implement `OperationHost` for your data:
+
+| Method | What it does |
+| --- | --- |
+| `snapshot` | Returns a read-only view of the data. |
+| `approve` | Asks a person to accept a change, given the values before and after. Return `Err` to refuse. |
+| `commit` | Applies the accepted change in one step. |
+| `query` | Runs one of your declared reads. |
+
+Create the session with `McpSession::new(manifest, policy, delegate_id, host)`, add each write with `register_operation` and each read with `register_query`, then call `session.serve_stdio(std::io::stdin().lock(), std::io::stdout().lock())`. See the [in-memory host and session](https://github.com/expo/exact/blob/main/agent/mcp/tests/mcp.rs) for a working example.
+
+The policy limits which collections an operation can use and how many rows it can change. It can also require a receipt from `dry_run` before a write. `redact_field` hides a field's value in `dry_run` and `query` results.
+
+The agent sees five tools:
+
+- `describe` lists the operations and queries.
+- `probe` tries up to 32 sets of arguments and says which would work.
+- `dry_run` shows what one operation would change and returns a receipt.
+- `invoke` evaluates the operation and asks `approve` before committing changes.
+- `query` reads up to 64 rows at a time.
+
+A session allows 1,024 calls, 64 commits, 256 changed rows and 1,024 changed fields. Change those limits with `set_session_budget`. `audit_log` and `commit_audit_log` return the latest calls and commits to your program, and the agent cannot read them.
+
+## Search these docs
+
+An agent can search the docs without a checkout or a key:
+
+- **MCP:** `https://exact.expo.dev/mcp` is a read-only server with the tools `search_docs`, `get_page_markdown`, `get_page_info`, `get_site_overview` and `list_sections`. To read part of a long page, call `get_page_info` for its headings, then `get_page_markdown` with a heading's `section`. The server card, `https://exact.expo.dev/mcp/server-card`, lists the protocol versions it supports.
+- **HTTP:** `https://exact.expo.dev/ask` answers a keyword search with up to 10 matching sections as JSON, in the [NLWeb](https://github.com/nlweb-ai/website/blob/main/NLWEBSPEC.md) format. Every word except English stop words must match, so send keywords rather than long questions.
+- **WebMCP:** in a browser that supports `document.modelContext`, each page offers the tools `search_docs`, `get_page_markdown`, `get_page_info`, `get_site_overview`, `list_sections` and `navigate_page`.
+
+```sh
+curl -fsSL 'https://exact.expo.dev/ask?query=haptics'
+```
+
+The [agent catalog](https://exact.expo.dev/.well-known/ai-catalog.json) lists the server card, `/ask`, the agent guides and the Markdown indexes. `/.well-known/ard.json` serves the same file.
 
 ## Markdown pages
 
@@ -95,7 +223,7 @@ curl -fsSL -H 'Accept: text/markdown' https://exact.expo.dev/docs/start
 
 ## Terminal lookups
 
-After [building the CLI](start.md), run `target/debug/exact help` in the checkout. Use `exact help build` to inspect build options, `exact ops build --json` for schemas and `exact explain` followed by a diagnostic ID to look up an error.
+After [installing the CLI](start.md#install-exact), run `exact help` to list its commands. Use `exact help build` to inspect build options, `exact ops build --json` for schemas and `exact explain` followed by a diagnostic ID to look up an error.
 
 ## Feedback
 

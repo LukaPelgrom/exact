@@ -410,7 +410,7 @@ pub fn refusal(s: &Scenario) -> Option<&'static str> {
     {
         Some("`option<option<?>>` holds")
     } else if s.case.is_empty() && s.assign && s.count * s.sends > 1 {
-        Some("mutation actions cannot mix sends and mutation assignments;")
+        Some("An action cannot send and assign the same mutation (`saved0`)")
     } else {
         None
     }

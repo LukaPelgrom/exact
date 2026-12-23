@@ -451,7 +451,7 @@ async fn breaks_in_flow(
     };
     let before_space = |byte, before, left: CssLineBreakConfig| {
         let prior_space = matches!(before, ' ' | '\t');
-        if source.edges.is_empty()
+        if source.edges.is_empty() && before != '\u{fffc}'
             || flow.text.as_bytes()[byte] != b' '
             || prior_space && left.white_space == WhiteSpace::BreakSpaces
             || left.line_break == LineBreak::Anywhere && wraps(left.white_space)
@@ -467,6 +467,11 @@ async fn breaks_in_flow(
         match right.white_space {
             WhiteSpace::Normal | WhiteSpace::PreLine if prior_space && from_pre_wrap => {
                 return (i + 1 < flow.cells.len()).then_some(BreakKind::Soft);
+            }
+            WhiteSpace::BreakSpaces
+                if previous.is_atomic() && place.is_none() && wraps(left.white_space) =>
+            {
+                return Some(BreakKind::Soft)
             }
             WhiteSpace::BreakSpaces if !prior_space => {
                 return right.emergency().then_some(BreakKind::Emergency);

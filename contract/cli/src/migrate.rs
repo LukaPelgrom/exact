@@ -43,8 +43,8 @@ pub(super) fn run(args: &[String]) -> ExitCode {
             ExitCode::SUCCESS
         }
         Err(errors) => {
-            for e in errors {
-                eprintln!("{input}:{e}");
+            for message in contract::migration_refusals(input, &before, errors) {
+                eprintln!("{message}");
             }
             ExitCode::from(1)
         }

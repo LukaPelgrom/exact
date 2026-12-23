@@ -89,7 +89,7 @@ pub mod terminal_reload;
 pub mod terminal_surface;
 pub mod viewport;
 pub use book::{Book, MutationEffects, ResourceRows};
-pub use exact_core_eval::Demand;
+pub use exact_core_eval::{same, Demand};
 use mutations::MutationChanges;
 pub use mutations::{Due, Send};
 pub use pages::projection;
@@ -102,9 +102,15 @@ pub struct Failure(Cause);
 enum Cause {
     Report(Value),
     PageLimit,
+    Retired,
 }
 
 impl Failure {
+    /// A withdrawn mutation releases its pending slot without running either handler.
+    pub fn retired() -> Self {
+        Self(Cause::Retired)
+    }
+
     pub fn page_limit() -> Self {
         Self(Cause::PageLimit)
     }
@@ -123,10 +129,10 @@ impl Failure {
         ]))))
     }
 
-    fn report(&self) -> &Value {
+    fn report(&self) -> Option<&Value> {
         match &self.0 {
-            Cause::Report(value) => value,
-            Cause::PageLimit => unreachable!("a page limit traps before staging its failure"),
+            Cause::Report(value) => Some(value),
+            Cause::Retired | Cause::PageLimit => None,
         }
     }
 
@@ -135,7 +141,10 @@ impl Failure {
     }
 
     pub fn option(cause: Option<&Self>) -> Value {
-        cause.map_or(Value::NONE, |why| Value::some(why.report().clone()))
+        cause
+            .and_then(Self::report)
+            .cloned()
+            .map_or(Value::NONE, Value::some)
     }
 
     pub fn message(&self) -> Option<&str> {

@@ -272,15 +272,8 @@ pub(crate) fn batches(
     let pipeline = BLENDS.len() as u32 + entry as u32;
     let batch = |spans: Vec<RowSpan>, ink: Ink, pipeline| Batch {
         spans: spans.into_iter(),
-        leading: 0,
         ink,
-        pipeline,
-        scissor: scissor.clone(),
-        constant: None,
-        copies: vec![],
-        group: None,
-        glyphs: None,
-        blur_tiles: None,
+        ..Batch::empty(pipeline, scissor.clone())
     };
     let shaded = matches!(ink, Ink::Shaded(_));
     let Some(extent) = extent else {

@@ -19,6 +19,7 @@ paths = [
   "web/serve/static-publication.mjs",
   "web/tests/routes",
   "apps",
+  "contract/reference/docs/patterns/site/app.contract",
   "contract/reference/docs/recipes/corner-overlay.md",
   "contract/tests/fixtures/account/app.json",
   "engine/core-engine/tests/support/pages.rs",
@@ -27,6 +28,7 @@ paths = [
   "modules/web",
   "plan/tables/format.json",
   "semantics/corpus/timers/reconnect.contract",
+  "semantics/corpus/views/labelled-controls.contract",
 ]
 
 reason = "Verifies LLP 1234/1235 static-web prerendering, exact-path 0-JS Markdown output, mixed static/interactive sites, closed-domain JS route codec parity, and --previous URL continuity."

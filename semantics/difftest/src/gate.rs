@@ -25,6 +25,7 @@ const PROGRAMS: &[&str] = &[
     "records/build-copy.contract",
     "components/hidden-resets-state.contract",
     "trace/tasks.contract",
+    "views/labelled-controls.contract",
 ];
 
 const REFRESH: &str = "cargo run -p contract-difftest -- gate --refresh (requires Lean)";

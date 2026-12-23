@@ -16,10 +16,8 @@ pub(crate) fn declared(plan: &exact_plan::Plan) -> bool {
 
 fn field(plan: &exact_plan::Plan, row: &exact_plan::ResourcesRow) -> Option<usize> {
     let ty = plan.type_(row.ty);
-    if plan.str(row.source) != exact_plan_analysis::viewport::SOURCE || ty.kind != TypeKind::Record
-    {
-        return None;
-    }
+    (plan.str(row.source) == exact_plan_analysis::viewport::SOURCE && ty.kind == TypeKind::Record)
+        .then_some(())?;
     ty.fields
         .iter()
         .position(|id| plan.str(plan.field(id).name) == "pointer")
@@ -117,9 +115,8 @@ fn declaration(
     });
     // Compound declarations and themed values keep their original lowering.
     applied.ok()?;
-    if !names.is_empty() || styles::root_value(&patch) || styles::paired_shadow(&patch) {
-        return None;
-    }
+    (names.is_empty() && !styles::root_value(&patch) && !styles::paired_shadow(&patch))
+        .then_some(())?;
     let text = styles::declaration(&patch, style, plan).ok()?;
     let text = text.strip_suffix(';')?;
     (!text.contains(';')).then(|| text.to_owned())
@@ -200,33 +197,27 @@ impl Sheet {
 
 fn size_choice(plan: &exact_plan::Plan, code: Code) -> Option<(String, Value, Value)> {
     let ops = crate::plan::decode(plan, code).ok()?;
-    let [resource, field, bound, compare, branch, yes, jump, no, end] = ops.as_slice() else {
-        return None;
+    let [resource, field, bound, compare, branch, yes, jump, no, end] = ops.as_array()?;
+    let size = |op: &exact_plan::bytecode::Instruction| {
+        op.op == Op::Number && op.number.is_finite() && op.number >= 0.
     };
-    if resource.op != Op::LoadResource
-        || field.op != Op::Field
-        || bound.op != Op::Number
-        || bound.number.fract() != 0.
-        || !matches!(compare.op, Op::Ge | Op::Gt | Op::Lt | Op::Le)
-        || branch.op != Op::JumpIfFalse
-        || branch.args[0] != no.pc as u64
-        || jump.op != Op::Jump
-        || jump.args[0] != end.pc as u64
-        || end.op != Op::Return
-        || [yes, no]
-            .iter()
-            .any(|op| op.op != Op::Number || !op.number.is_finite() || op.number < 0.)
-    {
-        return None;
-    }
+    (resource.op == Op::LoadResource
+        && field.op == Op::Field
+        && bound.op == Op::Number
+        && bound.number.fract() == 0.
+        && matches!(compare.op, Op::Ge | Op::Gt | Op::Lt | Op::Le)
+        && branch.op == Op::JumpIfFalse
+        && branch.args[0] == no.pc as u64
+        && jump.op == Op::Jump
+        && jump.args[0] == end.pc as u64
+        && end.op == Op::Return
+        && size(yes)
+        && size(no))
+    .then_some(())?;
     let row = plan.resources.get(resource.args[0] as usize)?;
-    if !row.gate.is_empty() || crate::resource::sources::viewport_placeholder(row) {
-        return None;
-    }
+    (row.gate.is_empty() && !crate::resource::sources::viewport_placeholder(row)).then_some(())?;
     let media = Reads::of_codes(plan, &[code], &[]).media()?;
-    let [test] = media.as_slice() else {
-        return None;
-    };
+    let [test] = media.as_array()?;
     matches!(test.fact, "width" | "height").then(|| {
         (
             test.query.clone(),
@@ -296,9 +287,8 @@ impl<'a> Inputs<'a> {
             match instruction.op {
                 Op::LoadResource => {
                     let field = instructions.next()?.ok()?;
-                    if field.op != Op::Field || self.fields[id] != Some(field.args[0] as usize) {
-                        return None;
-                    }
+                    (field.op == Op::Field && self.fields[id] == Some(field.args[0] as usize))
+                        .then_some(())?;
                     pointer = true;
                 }
                 Op::LoadDerive if matches!(self.derives[0].get(id), Some(Some(_))) => {
@@ -316,9 +306,7 @@ impl<'a> Inputs<'a> {
                 _ => return None,
             }
         }
-        if !pointer {
-            return None;
-        }
+        pointer.then_some(())?;
         let steps = lower_eval(self.plan.code(code)).ok()?;
         let evaluate = |index: usize| {
             let mut scope = crate::bindings::ConstantScope {
@@ -576,9 +564,7 @@ fn bake_unused_derives(plan: &mut exact_plan::Plan, baked: Vec<Option<Value>>) {
 pub(crate) fn subscriber(plan: &Plan, reads: &Reads) -> Option<String> {
     use exact_plan_analysis::viewport_reads::Constant;
 
-    if !reads.reads("pointer") || !declared(plan) {
-        return None;
-    }
+    (reads.reads("pointer") && declared(plan)).then_some(())?;
     let compared = reads.media_for("pointer");
     let keywords = POINTERS.map(Pointer::keyword);
     let used = keywords

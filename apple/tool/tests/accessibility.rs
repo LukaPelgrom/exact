@@ -18,6 +18,43 @@ use std::fs;
 mod inline_observer;
 
 #[test]
+#[ignore = "checks the ink and touch target of a standalone text button on the simulator"]
+fn text_buttons_draw_and_press_with_and_without_inline_links() -> Result<()> {
+    let out = tempfile::tempdir().map_err(|e| e.to_string())?;
+    let source = out.path().join("app.contract");
+    let mut observe = include_str!("accessibility/TextButton.swift").to_owned();
+    let mut device =
+        Simulator::named_for_automation(&format!("text-button-{}", std::process::id()))?;
+    let body = r##"component App:
+  state count = 0
+  action increment:
+    count = count + 1
+  view:
+    column padding=32 gap=24 background-color="#FFFFFF" font-size=20:
+      text `Press ${count}` role="button" press=increment color="#C2185B" testId="action"
+"##;
+    let linked = r#"      text:
+        text "Or "
+        text "read" href="https://example.com/""#;
+    for (app, sentence) in [("plain-text-button", ""), ("linked-text-button", linked)] {
+        fs::write(&source, format!("{body}{sentence}\n")).map_err(|e| e.to_string())?;
+        let product = build::build_app_core_from(
+            Options {
+                simulator: true,
+                development: false,
+                reference: false,
+            },
+            app,
+            &source,
+        )?;
+        inline_observer::install(&device.id, &product.bundle)?;
+        observe = observe.replace(app, &product.identifier);
+    }
+    inline_observer::observe(&device.id, out.path(), &observe, "TextButton")?;
+    device.delete()
+}
+
+#[test]
 #[ignore = "samples UIKit controls in light and dark appearances on a simulator"]
 fn forma_accent_tints_native_controls() -> Result<()> {
     let product = build::build_app_core_from(
@@ -92,7 +129,7 @@ fn inline_controls_follow_their_words_across_reflow() -> Result<()> {
         let report = report?;
         eprintln!("{report}");
         assert_eq!(report["failures"], serde_json::json!([]), "{report}");
-        assert_eq!(report["steps"].as_array().unwrap().len(), 2, "{report}");
+        assert_eq!(report["steps"].as_array().unwrap().len(), 3, "{report}");
         let observe = include_str!("accessibility/InlineSnapshot.swift")
             .replace("BUNDLE_ID", &product.identifier);
         inline_observer::observe(&device.id, out.path(), &observe, "Inline")?;

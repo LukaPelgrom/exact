@@ -1,0 +1,31 @@
+routes nav:
+  tab home "/" ?show: string = "" & rev: string = "" identity
+  tab detail "/detail"
+component App:
+  action previous:
+    nav = back(nav)
+  action follow(url: string):
+    nav = replace(nav, url)
+  action resetFilter:
+    nav = replace(nav, "/")
+    scrollIntoView("first", block="start")
+  view:
+    main navigationKey=`${top(nav).id}` navigate=follow:
+      button press=previous id="first":
+        text "Back"
+      link "New revision" href="/?rev=new" testId="revision"
+      link "Filter link" href="/?show=new" testId="link"
+      button press=follow("/?show=new") testId="filter":
+        text "Filter"
+      button press=resetFilter testId="clear":
+        text "Clear and return to top"
+      button press=follow("/#first") testId="anchor":
+        text "First"
+      button press=follow("/?show=new#first") testId="anchored":
+        text "Filter here"
+      for visit in stack(nav) key=visit.id:
+        column navigationKey=`${visit.id}` testId="page":
+          row height=40:
+            text fragment(visit) testId="fragment"
+            text searchParam(visit, "show") testId="filter-value"
+          text "Results" height=1800 min-height=1800

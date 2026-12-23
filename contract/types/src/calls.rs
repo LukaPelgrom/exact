@@ -33,7 +33,7 @@ pub(super) fn infer_call(
         routes::expand_path(args, span, scope, shapes)?;
         return Ok(Ty::String);
     }
-    if !shapes.fns.contains_key(name) && strings::is_text_call(name, scope) {
+    if strings::is_text_call(name, span, scope, shapes) {
         return strings::check_call(args, span, scope, shapes);
     }
     if let Some(t) = failure::check(name, args, span, scope, shapes) {
@@ -71,7 +71,7 @@ pub(super) fn infer_call(
     // @ref LLP 1038 D3 — adding roster names must not capture existing
     // scoped action/prop references, e.g. a reader's `open(path)` handler.
     if let Some((target @ (Ref::Action(_) | Ref::Prop(_)), Ty::Action(params))) = scope
-        .lookup(name)
+        .call_binding(name, span, shapes)
         .filter(|_| !routes::value_call(name, args, scope, shapes))
     {
         component::action_call(name, target, params.as_deref(), args, span, scope, shapes)
@@ -239,7 +239,7 @@ fn action_head<'e>(e: &'e Expr, scope: &Scope, shapes: &Shapes) -> Option<(&'e s
         return None;
     }
     matches!(
-        scope.lookup(name),
+        scope.call_binding(name, *span, shapes),
         Some((Ref::Action(_) | Ref::Prop(_), Ty::Action(_)))
     )
     .then_some((name.as_str(), *span))

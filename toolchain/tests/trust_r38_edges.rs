@@ -1,3 +1,5 @@
+#![cfg(unix)]
+
 //! Integration tests for expired Automated targets repair, backward-clock root
 //! rotation and idempotent re-sync, checkpoint/snapshot-only trust origin guards,
 //! and wiped-metadata migration refusal (LLP 1193 S2).

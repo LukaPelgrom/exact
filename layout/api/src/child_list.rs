@@ -11,6 +11,9 @@ use core::{
 
 pub const CHUNK_SIZE: usize = 32;
 pub(crate) const INLINE_LIST_CAP: usize = 4;
+const INLINE_UNHELD: u8 = 0;
+const INLINE_HELD: u8 = 1;
+const INLINE_BORROWED: u8 = 2;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct PlacedChild {
@@ -178,7 +181,7 @@ enum Chunks {
     },
     Inline {
         len: u8,
-        held: bool,
+        state: u8,
         hint: u16,
         arena: Weak<RefCell<Storage>>,
         buf: [PlacedChild; INLINE_LIST_CAP],
@@ -240,7 +243,7 @@ impl Chunks {
         buf[..slice.len()].copy_from_slice(slice);
         Self::Inline {
             len: slice.len() as u8,
-            held: false,
+            state: INLINE_UNHELD,
             hint: 0,
             arena: Weak::new(),
             buf,
@@ -328,9 +331,16 @@ impl ChildList {
     fn is_held(&self) -> bool {
         match self.0 {
             Chunks::Empty { .. } => false,
-            Chunks::Inline { held, .. } | Chunks::One { held, .. } | Chunks::Many { held, .. } => {
-                held
-            }
+            Chunks::Inline { state, .. } => state == INLINE_HELD,
+            Chunks::One { held, .. } | Chunks::Many { held, .. } => held,
+        }
+    }
+    #[inline]
+    fn is_retained(&self) -> bool {
+        match self.0 {
+            Chunks::Empty { .. } => false,
+            Chunks::Inline { state, .. } => state != INLINE_UNHELD,
+            Chunks::One { held, .. } | Chunks::Many { held, .. } => held,
         }
     }
     /// An empty list that sizes each new chunk for up to `expected` total children.
@@ -516,13 +526,13 @@ impl ChildList {
     #[inline]
     fn push_inner(&mut self, arena: &FragmentArena, child: PlacedChild) {
         match &mut self.0 {
-            Chunks::Empty { hint } => {
+            Chunks::Empty { hint } if (*hint as usize) <= INLINE_LIST_CAP => {
                 let mut buf = [ZERO_PLACED; INLINE_LIST_CAP];
                 buf[0] = child;
                 let hint = *hint;
                 self.0 = Chunks::Inline {
                     len: 1,
-                    held: true,
+                    state: INLINE_HELD,
                     hint,
                     arena: Rc::downgrade(&arena.store),
                     buf,
@@ -531,14 +541,17 @@ impl ChildList {
             }
             Chunks::Inline {
                 len,
-                held,
+                state,
                 arena: inline_arena,
                 buf,
                 ..
             } if (*len as usize) < INLINE_LIST_CAP => {
-                debug_assert!(*held, "a child placed in a list that is not being written");
                 debug_assert!(
-                    inline_arena.as_ptr() == Rc::as_ptr(&arena.store),
+                    *state != INLINE_UNHELD,
+                    "a child placed in a list that is not being written"
+                );
+                debug_assert!(
+                    *state == INLINE_BORROWED || inline_arena.as_ptr() == Rc::as_ptr(&arena.store),
                     "a child placed in an arena that does not hold its list"
                 );
                 buf[*len as usize] = child;
@@ -552,7 +565,7 @@ impl ChildList {
     #[inline(never)]
     fn push_chunked(&mut self, arena: &FragmentArena, child: PlacedChild) {
         debug_assert!(
-            self.is_held() || self.is_empty(),
+            self.is_retained() || self.is_empty(),
             "a child placed in a list that is not being written"
         );
         self.written_in(arena);
@@ -574,8 +587,8 @@ impl ChildList {
         }
         let len = self.len();
         let hint = match self.0 {
-            Chunks::One { hint, .. } | Chunks::Many { hint, .. } => hint,
-            _ => 0,
+            Chunks::Empty { hint } | Chunks::One { hint, .. } | Chunks::Many { hint, .. } => hint,
+            Chunks::Inline { .. } => unreachable!(),
         };
         let last = len / CHUNK_SIZE;
         if len % CHUNK_SIZE == 0 {
@@ -687,7 +700,7 @@ impl ChildList {
     #[inline]
     pub(crate) fn hold(&mut self, arena: &FragmentArena) {
         self.written_in(arena);
-        if !self.is_held() && !self.is_empty() {
+        if !self.is_retained() && !self.is_empty() {
             self.hold_slow(arena);
         }
     }
@@ -697,7 +710,7 @@ impl ChildList {
             Chunks::Empty { .. } => {}
             Chunks::Inline {
                 len,
-                held,
+                state,
                 arena: inline_arena,
                 buf,
                 ..
@@ -706,7 +719,7 @@ impl ChildList {
                     arena.retain(child.fragment);
                 }
                 *inline_arena = Rc::downgrade(&arena.store);
-                *held = true;
+                *state = INLINE_HELD;
             }
             Chunks::One { .. } | Chunks::Many { .. } => {
                 self.bind(&arena.store);
@@ -725,12 +738,46 @@ impl ChildList {
     pub(crate) fn give(&mut self) {
         match &mut self.0 {
             Chunks::Empty { .. } => {}
-            Chunks::Inline { held, arena, .. } => {
-                *held = false;
-                *arena = Weak::new();
+            Chunks::Inline { state, arena, .. } => {
+                if *state == INLINE_HELD {
+                    *arena = Weak::new();
+                }
+                *state = INLINE_UNHELD;
             }
             Chunks::One { held, .. } | Chunks::Many { held, .. } => {
                 *held = false;
+            }
+        }
+    }
+    /// Transfers ownership of `self` to a fragment inserted into `arena`,
+    /// retaining edges only if the list did not already hold them.
+    #[inline]
+    pub(crate) fn take_into(&mut self, arena: &FragmentArena) {
+        self.written_in(arena);
+        match &mut self.0 {
+            Chunks::Empty { .. } => {}
+            Chunks::Inline {
+                state,
+                arena: inline_arena,
+                ..
+            } if *state == INLINE_BORROWED => {
+                *state = INLINE_UNHELD;
+                debug_assert_eq!(inline_arena.strong_count(), 0);
+            }
+            Chunks::Inline {
+                state,
+                arena: inline_arena,
+                ..
+            } if *state == INLINE_HELD => {
+                *state = INLINE_UNHELD;
+                *inline_arena = Weak::new();
+            }
+            Chunks::One { held, .. } | Chunks::Many { held, .. } if *held => {
+                *held = false;
+            }
+            _ => {
+                self.hold_slow(arena);
+                self.give();
             }
         }
     }
@@ -761,12 +808,8 @@ impl ChildList {
             }
         }
     }
-    /// Clone the first `len` children for appending, sharing all full prefix chunks in O(1).
-    pub fn clone_prefix(&self, arena: &FragmentArena, len: usize) -> Self {
-        self.prefix(arena, len)
-    }
     /// Its first `len` children: inline for <= 4, otherwise whole shared chunks plus tail.
-    pub(crate) fn prefix(&self, arena: &FragmentArena, len: usize) -> Self {
+    pub fn prefix(&self, arena: &FragmentArena, len: usize) -> Self {
         if len == 0 {
             return Self::default();
         }
@@ -869,6 +912,81 @@ impl Released {
             ReleasedChunks::Empty => Some(vec![]),
             ReleasedChunks::One(chunk) => Some(vec![chunk]),
             ReleasedChunks::Many(chunks) => Rc::try_unwrap(chunks).ok(),
+        }
+    }
+}
+
+/// Stack-local builder for `ChildList` borrowing `&FragmentArena` so inline
+/// lists (1..=4 children) avoid downgrading and dropping a `Weak` arena handle.
+pub struct PlacedChildren<'a> {
+    arena: &'a FragmentArena,
+    list: ChildList,
+}
+
+impl<'a> PlacedChildren<'a> {
+    #[inline]
+    pub fn with_hint(arena: &'a FragmentArena, expected: usize) -> Self {
+        Self {
+            arena,
+            list: ChildList::with_hint(expected),
+        }
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.list.len()
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.list.is_empty()
+    }
+
+    #[inline]
+    pub fn push_retained(&mut self, child: PlacedChild) {
+        match &mut self.list.0 {
+            Chunks::Empty { hint } => {
+                let mut buf = [ZERO_PLACED; INLINE_LIST_CAP];
+                buf[0] = child;
+                let hint = *hint;
+                self.list.0 = Chunks::Inline {
+                    len: 1,
+                    state: INLINE_BORROWED,
+                    hint,
+                    arena: Weak::new(),
+                    buf,
+                };
+                return;
+            }
+            Chunks::Inline { len, buf, .. } if (*len as usize) < INLINE_LIST_CAP => {
+                buf[*len as usize] = child;
+                *len += 1;
+                return;
+            }
+            _ => {}
+        }
+        self.list.push_chunked(self.arena, child);
+    }
+
+    #[inline]
+    pub fn finish(mut self) -> ChildList {
+        core::mem::take(&mut self.list)
+    }
+}
+
+impl Drop for PlacedChildren<'_> {
+    #[inline]
+    fn drop(&mut self) {
+        if let Chunks::Inline {
+            len,
+            state: INLINE_BORROWED,
+            buf,
+            ..
+        } = &self.list.0
+        {
+            for child in &buf[..usize::from(*len)] {
+                self.arena.release(child.fragment);
+            }
         }
     }
 }

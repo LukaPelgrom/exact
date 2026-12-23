@@ -58,6 +58,8 @@ component App:
       dialog id="review" role="alertdialog" aria-label="Confirm change?" close=closed testId="alert":
         button commandfor="review" command="close" press=confirm disabled=locked:
           text (show ? "Confirm" : "Publish")
+        button commandfor="review" command="close" destructive=warning:
+          text "Discard"
       text `${confirms}/${closes}` testId="counts"
       button press=flash testId="flash":
         text "Open then close"

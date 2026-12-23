@@ -1423,3 +1423,61 @@ fn compare_scroll(hwnd: HWND, line: &Line, full: &Line, area: RECT, text: &str) 
     }
     Ok(())
 }
+
+#[test]
+#[ignore = "run in a signed-in Windows session with DirectWrite"]
+fn seeded_insertion_screen_edges_leave_the_selection_untouched() -> Result<()> {
+    let _desktop = isolated::enter()?;
+    let window = desktop::window()?;
+    let hwnd = window.0;
+    desktop::show(hwnd)?;
+    let field = Field {
+        session: 1,
+        generation: 1,
+        node: 2,
+    };
+    let line = Line::new()?;
+    for dpi in [96, 144, 192] {
+        let source = "🦊 abc\nאבג";
+        let store = Store::multiline(hwnd, Document::new(field, 1, source).unwrap());
+        store.select_span(3..6)?;
+        line.paint(&store, AREA, dpi)?;
+        let target = store.edit_target().unwrap();
+        let probe = |point| store.insertion_at(point);
+        let mut corner = POINT {
+            x: AREA.left,
+            y: AREA.top,
+        };
+        unsafe { ClientToScreen(hwnd, &mut corner).ok()? };
+        assert!(probe(POINT {
+            x: corner.x - 1,
+            y: corner.y + 2
+        })
+        .is_none());
+        for (span, rtl) in [(0..2, false), (7..8, true)] {
+            let glyphs = store.span_rects(span.clone())?;
+            let [glyph] = glyphs.as_slice() else {
+                panic!("expected one visible glyph for {span:?} at {dpi} DPI");
+            };
+            for right in [false, true] {
+                let x = if right {
+                    glyph.right - 2
+                } else {
+                    glyph.left + 1
+                };
+                let y = (glyph.top + glyph.bottom) / 2;
+                let (at, bar) = probe(POINT { x, y }).unwrap();
+                assert_eq!(at, if right != rtl { span.end } else { span.start });
+                assert!(bar.top <= y && y < bar.bottom);
+                assert!((bar.left - x).abs() <= 3, "{bar:?} at {x}");
+            }
+        }
+        assert!(store.edit_target().as_ref() == Some(&target));
+        assert!(store.take_edits().is_empty());
+        store.invalidate_geometry();
+        assert!(probe(corner).is_none());
+        line.paint(&store, AREA, dpi)?;
+        assert!(probe(corner).is_some());
+    }
+    Ok(())
+}

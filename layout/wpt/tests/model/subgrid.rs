@@ -1,5 +1,6 @@
 use super::*;
 use exact_layout_grid::{project_subgrid_axis, GridPlacement};
+use grid_tracks::named;
 
 mod standalone;
 
@@ -38,13 +39,6 @@ type Lines = [[i64; 2]; 2];
 
 fn pin(style: &mut BoxStyle, lines: Lines) {
     style.grid_item.placement = lines.map(|pair| pair.map(|n| GridLine::Line(n as i32 + 1)));
-}
-
-fn named(lines: &[String; 2]) -> bool {
-    lines
-        .iter()
-        .flat_map(|v| v.split_ascii_whitespace())
-        .any(|t| !matches!(t, "auto" | "span") && t.parse::<i32>().is_err())
 }
 
 struct Area {

@@ -76,6 +76,8 @@ component Fieldbook:
   state query = ""
   state pageIndex = 0
   state selectedId = 0
+  state createdId = 0
+  state creationKey = 0
   // Keep the editor mounted during both publication and the subsequent read.
   state draft: Note? = none
   state edits = 0
@@ -113,6 +115,7 @@ component Fieldbook:
   derive editorLocked = pending(deleted) || (pending(library) && draft == none)
   derive currentEntry = match draft { case some(e) => editing || pending(library) || failed(library) ? e : library.detail, case none => library.detail }
   derive activeId = currentEntry.id
+  derive editorKey = activeId == createdId ? creationKey : activeId
   derive hasSelection = activeId != 0 || editing
   derive currentTitle = currentEntry.title
   derive currentBody = currentEntry.body
@@ -267,6 +270,9 @@ component Fieldbook:
 
   action addNote(item: Note):
     let seq = edits + 1
+    // Store IDs are positive. Give each new note its own editor before the first save.
+    creationKey = -seq
+    createdId = 0
     draft = some(item)
     edits = seq
     submitted = seq
@@ -279,6 +285,8 @@ component Fieldbook:
       some(receipt):
         // Only acknowledge the edits this write actually included.
         let next = currentEntry with { id: receipt.id, revision: receipt.revision }
+        if currentEntry.id == 0:
+          createdId = receipt.id
         draft = some(next)
         selectedId = receipt.id
         committed = submitted
@@ -785,7 +793,7 @@ component Fieldbook:
               )
           else:
             column(flex=1, padding="14px 24px 16px 24px"):
-              for noteId in [activeId] key=noteId:
+              for identity in [editorKey] key=identity:
                 textarea(
                   value=currentBody, input=editBody, readonly=editorLocked, markup="markdown",
                   -exact-smart-quotes=false,

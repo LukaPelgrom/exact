@@ -1,18 +1,17 @@
 import UIKit
 
 final class SceneSlider: UISlider {
-  private weak var host: SessionView?
-  private var identity: (node: UInt32, generation: UInt32) = (0, 0)
-  private var step: Float = 0
-  private var lastValue: Float = 0
-  private var dragStart: Float?
+  fileprivate weak var host: SessionView?
+  fileprivate var identity: (node: UInt32, generation: UInt32) = (0, 0)
+  fileprivate var step: Float = 0
+  fileprivate var lastValue: Float = 0
+  fileprivate var dragStart: Float?
 
   override init(frame: CGRect) {
     super.init(frame: frame)
     addTarget(self, action: #selector(begin), for: .touchDown)
     addTarget(self, action: #selector(moved), for: .valueChanged)
-    addTarget(
-      self, action: #selector(finish), for: [.touchUpInside, .touchUpOutside, .touchCancel])
+    addTarget(self, action: #selector(end), for: [.touchUpInside, .touchUpOutside, .touchCancel])
   }
 
   required init?(coder: NSCoder) { preconditionFailure("create sliders programmatically") }
@@ -28,31 +27,24 @@ final class SceneSlider: UISlider {
   }
 
   override var accessibilityValue: String? {
-    get { String(lastValue) }
+    get {
+      // A drag or an accessibility adjustment can be ahead of the displayed revision.
+      let (id, generation) = identity
+      guard linksSliderText(), let scene = host?.snapshot, scene.node(id)?.generation == generation,
+        let form: ExactSceneFormControl = scene.row(id, .formcontrol),
+        form.min == minimumValue, form.max == maximumValue, form.step == step,
+        step > 0 ? tick(form.value) == tick(lastValue) : form.value == lastValue
+      else { return String(lastValue) }
+      let text = scene.text(id)
+      return text.isEmpty ? String(lastValue) : text
+    }
     set { super.accessibilityValue = newValue }
   }
 
-  func apply(_ host: SessionView, _ node: ExactSceneNode, _ form: ExactSceneFormControl) {
-    self.host = host
-    let enabled = node.flags & SceneFlag.disabled == 0 && host.snapshot?.inert(node.node) == false
-    if !enabled || identity != (node.node, node.generation) { dragStart = nil }
-    identity = (node.node, node.generation)
-    isEnabled = enabled
-    accessibilityLabel = host.snapshot?.name(node.node)
-    minimumTrackTintColor = tintColor
-    // While UIKit owns the thumb, an earlier input can still be coming back through the scene.
-    guard dragStart == nil else { return }
-    minimumValue = form.min
-    maximumValue = form.max
-    step = form.step
-    value = form.value
-    lastValue = value
-  }
-
   private func send(_ event: SceneNativeEvent) {
-    let id = identity.node
+    let (id, generation) = identity
     guard isEnabled, let host, host.views[id] === self, let scene = host.snapshot,
-      !scene.inert(id), let node = scene.node(id), node.generation == identity.generation,
+      !scene.inert(id), let node = scene.node(id), node.generation == generation,
       node.flags & SceneFlag.disabled == 0, let target = scene.nativeTarget(id)
     else { return }
     host.nativeInput(target, event, value: String(lastValue))
@@ -68,11 +60,12 @@ final class SceneSlider: UISlider {
 
   @objc private func begin() { dragStart = lastValue }
 
+  private func tick(_ x: Float) -> Float { ((x - minimumValue) / step).rounded() }
+
   @objc private func moved() {
     if isTracking && dragStart == nil { begin() }
     if step > 0 {
-      let ticks = ((value - minimumValue) / step).rounded()
-      let snapped = minimumValue + ticks * step
+      let snapped = tick(value) * step + minimumValue
       value = snapped > maximumValue.nextUp ? snapped - step : snapped
     }
     guard value != lastValue else { return }
@@ -82,7 +75,7 @@ final class SceneSlider: UISlider {
     if discrete { send(.controlchange) }
   }
 
-  @objc private func finish() {
+  @objc private func end() {
     let start = dragStart
     dragStart = nil
     if let start, start != lastValue { send(.controlchange) }
@@ -94,6 +87,18 @@ extension SessionView {
     guard let slider = views[id] as? SceneSlider, let snapshot, let node = snapshot.node(id),
       let form: ExactSceneFormControl = snapshot.row(id, .formcontrol)
     else { return }
-    slider.apply(self, node, form)
+    slider.host = self
+    slider.isEnabled = node.flags & SceneFlag.disabled == 0 && !snapshot.inert(id)
+    if !slider.isEnabled || slider.identity != (id, node.generation) { slider.dragStart = nil }
+    slider.identity = (id, node.generation)
+    slider.accessibilityLabel = snapshot.name(id)
+    slider.minimumTrackTintColor = slider.tintColor
+    // While UIKit owns the thumb, an earlier input can still be coming back through the scene.
+    guard slider.dragStart == nil else { return }
+    slider.minimumValue = form.min
+    slider.maximumValue = form.max
+    slider.step = form.step
+    slider.value = form.value
+    slider.lastValue = slider.value
   }
 }

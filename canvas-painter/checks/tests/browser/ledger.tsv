@@ -739,14 +739,20 @@ mode/color/near-grey	matched	0/0	0/0	-	0,0/0	cbf29ce484222325	bitmap	-
 mode/luminosity/near-grey	matched	0/0	0/0	-	0,0/0	cbf29ce484222325	bitmap	-
 recorder/reset returns every attribute to its default	matched	0/0	0/0	-	0,0/0	cbf29ce484222325	bitmap	-
 recorder/geometry resolves the same in both languages	differs	1/19	460/65	-	16,30/65	005211c4d12b8f64	bitmap	-
+recorder/a flat ellipse strokes through each quarter turn	differs	0/0	154/64	-	50,30/64	9d4d0060d9afcf96	bitmap	edges
 recorder/arcTo nearly doubles back to the corner	matched	0/0	0/2	-	0,49/2	92f8925a43392810	bitmap	-
 recorder/arcTo outside the collinear tolerance keeps the arc	matched	0/0	0/0	-	0,0/0	73ddd6bf9ceee9f9	bitmap	-
 recorder/stage 2: every compositing operator is accepted	matched	0/0	0/0	-	0,0/0	2c49319bbdfff0d7	bitmap	-
+recorder/font distinguishes CSS escapes from string delimiters	unsupported	FillText
+recorder/font holds its size to 10000px, as Chrome does	unsupported	FillText
+recorder/font and spacing read and write numbers as CSS does	unsupported	FillText
+recorder/font computes calc(), min(), max() and clamp()	unsupported	FillText
 recorder/stage 2: shadows ignore invalid values	differs	22/14	0/0	-	5,1/14	0e2d83d861ce30b7	bitmap	-
+recorder/fillStyle computes calc(), min(), max() and clamp()	matched	0/0	0/0	-	0,0/0	73ddd6bf9ceee9f9	bitmap	-
 recorder/a display-p3 canvas keeps each colour's serialisation (display-p3)	differs	92/46	4/46	-	2,0/46	22f3ae7a835220ab	bitmap	-
 recorder/stage 2: conic gradients and pixels throw by the IDL	matched	0/0	0/0	-	0,0/0	9360ffd3ffddc28b	bitmap	-
 recorder/stage 2: text records its font, alignment and baseline	unsupported	FillText
-recorder/stage 2: Path2D paints under the matrix at the paint and keeps the current path	differs	1/32	30/46	-	22,22/46	c1a47cfacd0eb133	bitmap	-
+recorder/stage 2: Path2D paints under the matrix at the paint and keeps the current path	differs	1/32	30/45	-	22,22/45	c5292e9e91950ed5	bitmap	-
 recorder/fillText and strokeText draw nothing with an infinite maxWidth	unsupported	FillText
 recorder/clip under a singular matrix is ignored, as Chrome ignores it	matched	0/0	0/0	-	0,0/0	73ddd6bf9ceee9f9	bitmap	-
 recorder/CSS predefined rec2020	matched	0/0	40/22	-	1,1/22	030582a0fbac0ea7	bitmap	-

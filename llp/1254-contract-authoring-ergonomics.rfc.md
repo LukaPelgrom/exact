@@ -47,8 +47,11 @@ window's worker. Once per second the existing timer saves dirty notes or
 checks the generation for changes in another window. Save (⌘S) requests
 an immediate write. A save receipt carries the ID and revision. It clears
 only the submitted edits. Later typing remains in the editor for the next
-save. Keeping the editor keyed to the same ID across live reads preserves
-its native undo history.
+save. New Note and Duplicate mount a fresh editor before the store assigns
+an ID. Each uses the negative edit sequence as its key, distinct from every
+positive store ID. The window associates the returned ID with that key so
+the first save and later reads preserve focus, selection and undo history.
+Other notes use their store IDs as keys.
 
 On a conflict, automatic writes stop. Duplicate (⌘D) saves a fresh copy.
 Revert discards the local checkpoint and reloads the saved note unless

@@ -30,3 +30,61 @@ a rendered frame and free capacity can all come later. Custom mounts must
 return a promise that resolves only on acceptance and rejects on refusal.
 Returning synchronously signals immediate acceptance. Without the option,
 successful sends stay silent.
+
+## Example: retry when the game catches up
+
+This counter sends one input for each press and shows what happened to it. It
+needs `"input_outcomes": true` on the surface. The button stays disabled until
+the send settles and while the game's queue is full. When the game has room,
+the app sends the input again with a new ID.
+
+```contract
+type Delta = { amount: number }
+
+component App:
+  state attempt = 0
+  state busy = false
+  state retry = false
+  state status = "Ready"
+  state errorText = ""
+
+  action add:
+    let next = attempt + 1
+    attempt = next
+    busy = true
+    errorText = ""
+    status = "Sending"
+    sendGameMessage("world", "add", Delta(amount=5), next.toString())
+  action heard(message: string):
+    if message.startsWith("{\"type\":\"inputAccepted\""):
+      busy = false
+      status = "Sent"
+    elif message.startsWith("{\"type\":\"inputRefused\""):
+      busy = false
+      status = "Not sent"
+    elif message.startsWith("{\"type\":\"inputBlocked\""):
+      retry = true
+      status = "Waiting for the game"
+    elif message == "{\"type\":\"inputReady\"}" && retry:
+      let next = attempt + 1
+      retry = false
+      attempt = next
+      status = "Sending"
+      sendGameMessage("world", "add", Delta(amount=5), next.toString())
+  action problem(value: string):
+    errorText = value
+
+  view:
+    column:
+      button "Add 5" press=add disabled=busy
+      canvas surface=world() message=heard error=problem width=320 height=180 aria-label="Counter"
+      text status
+      text errorText
+```
+
+`message` is the JSON text of one notification. The host writes `type` first.
+The game's own events start with `topic`, and their `payload` can contain a
+`type` of its own. Check the start of the message to tell them apart.
+`error=` receives canvas errors such as the reason behind an `inputRefused`.
+This example keeps one input at a time. To keep several, hold the rows in a
+list and remove a row when `inputAccepted` names its ID.

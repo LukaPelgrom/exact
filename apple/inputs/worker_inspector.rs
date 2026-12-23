@@ -14,56 +14,48 @@ pub(super) fn project(engine: &CoreEngine) -> ColumnRectC {
         .unwrap_or_default()
 }
 
-/// # Safety
-/// The main thread owns the live session.
-#[no_mangle]
-pub unsafe extern "C" fn exact_worker_inspector_column(raw: *mut c_void) -> ColumnRectC {
-    let session = &*raw.cast::<WorkerSession>();
-    session.frame_value(|frame| frame.column)
-}
+worker_ffi! {
+    /// # Safety
+    /// The main thread owns the live session.
+    unsafe fn exact_worker_inspector_column(&session) -> ColumnRectC {
+        session.frame_value(|frame| frame.column)
+    }
 
-/// # Safety
-/// The caller owns the live AppKit worker session.
-#[no_mangle]
-pub unsafe extern "C" fn exact_worker_attach_inspector(
-    raw: *mut c_void,
-    visit: u64,
-    owner: ContentOwnerId,
-    attached: bool,
-) -> i32 {
-    let session = &mut *raw.cast::<WorkerSession>();
-    session.post_window("inspector", (-1, -2), |worker| {
-        worker.attach_inspector(visit, owner, attached)
-    })
-}
+    /// # Safety
+    /// The caller owns the live AppKit worker session.
+    unsafe fn exact_worker_attach_inspector(
+        &mut session,
+        visit: u64,
+        owner: ContentOwnerId,
+        attached: bool,
+    ) -> i32 {
+        session.post_window("inspector", (-1, -2), |worker| {
+            worker.attach_inspector(visit, owner, attached)
+        })
+    }
 
-/// # Safety
-/// The session is exclusive. All three measurements are readable for this call.
-#[no_mangle]
-pub unsafe extern "C" fn exact_worker_update_column(
-    raw: *mut c_void,
-    owner: ContentOwnerId,
-    report: *const OwnerSample,
-    geometry: *const SheetGeometry,
-    frames: *const WindowFrames,
-) -> i32 {
-    let (Some(&report), Some(&geometry), Some(&frames)) =
-        (report.as_ref(), geometry.as_ref(), frames.as_ref())
-    else {
-        return -1;
-    };
-    let session = &mut *raw.cast::<WorkerSession>();
-    session.post_window("column update", (-1, -2), |worker| {
-        worker.update_column(owner, report, geometry, frames)
-    })
-}
+    /// # Safety
+    /// The session is exclusive. All three measurements are readable for this call.
+    unsafe fn exact_worker_update_column(
+        &mut session,
+        owner: ContentOwnerId,
+        report: *const OwnerSample,
+        geometry: *const SheetGeometry,
+        frames: *const WindowFrames,
+    ) -> i32 {
+        let_or_return!(Some(&report) = report.as_ref() => -1);
+        let_or_return!(Some(&geometry) = geometry.as_ref() => -1);
+        let_or_return!(Some(&frames) = frames.as_ref() => -1);
+        session.post_window("column update", (-1, -2), |worker| {
+            worker.update_column(owner, report, geometry, frames)
+        })
+    }
 
-/// # Safety
-/// The main thread owns the live session.
-#[no_mangle]
-pub unsafe extern "C" fn exact_worker_owners_released(raw: *mut c_void) -> bool {
-    let session = &*raw.cast::<WorkerSession>();
-    let meta = session.meta.0.lock().unwrap();
-    let app = &meta.appkit;
-    app.clears_sent == app.visible.as_ref().map_or(0, |f| f.clears)
+    /// # Safety
+    /// The main thread owns the live session.
+    unsafe fn exact_worker_owners_released(&session) -> bool {
+        let meta = session.meta.0.lock().unwrap();
+        let app = &meta.appkit;
+        app.clears_sent == app.visible.as_ref().map_or(0, |f| f.clears)
+    }
 }

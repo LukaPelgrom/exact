@@ -106,6 +106,16 @@ impl<'a, F: Fn(ShaderKey, Option<&[u8; 32]>) -> Option<&'a BakedMetalVariant>> C
     pub fn command(&mut self, c: &Command, view: ValidationView<'_, '_>) -> Result<(), String> {
         use Command::*;
         match c {
+            // The executor keeps 8 bind group and 16 vertex buffer slots.
+            SetBindGroup(slot, _) if *slot as usize >= self.groups.len() => {
+                return Err("Metal bind group slot limit; fix: use a slot below 8".into());
+            }
+            SetComputeBindGroup(slot, _) if *slot as usize >= self.compute_groups.len() => {
+                return Err("Metal compute bind group slot limit; fix: use a slot below 8".into());
+            }
+            SetVertexBuffer(slot, ..) if *slot as usize >= self.vertices.len() => {
+                return Err("Metal vertex buffer slot limit; fix: use a slot below 16".into());
+            }
             CreateBakedShaderModule(h, key, _) => {
                 require(
                     (self.variants)(*key, None).is_some(),

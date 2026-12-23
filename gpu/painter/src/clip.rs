@@ -21,7 +21,7 @@ fn rect(x: u32, y: u32, r: u32, b: u32) -> Rect {
         height: b.saturating_sub(y),
     }
 }
-fn intersect(a: &Rect, b: &Rect) -> Rect {
+pub(crate) fn intersect(a: &Rect, b: &Rect) -> Rect {
     rect(
         a.x.max(b.x),
         a.y.max(b.y),
@@ -29,37 +29,41 @@ fn intersect(a: &Rect, b: &Rect) -> Rect {
         (a.y + a.height).min(b.y + b.height),
     )
 }
-fn integer_rect(path: &Path, t: Transform, w: u32, h: u32) -> Option<Rect> {
-    if !path.linear() {
-        return None;
-    }
-    let cs = path.flatten(t);
-    let [c] = cs.as_slice() else { return None };
-    let mut ps = c.points.clone();
-    ps.dedup();
-    if ps.first() == ps.last() {
-        ps.pop();
-    }
-    let [a, b, c, d] = ps.as_slice() else {
-        return None;
-    };
-    if ps.iter().flatten().any(|v| v.fract() != 0.) {
-        return None;
-    }
+pub(crate) fn axis_bounds([a, b, c, d]: [Point; 4]) -> Option<[f32; 4]> {
     if !(a[0] == b[0] && b[1] == c[1] && c[0] == d[0] && d[1] == a[1]
         || a[1] == b[1] && b[0] == c[0] && c[1] == d[1] && d[0] == a[0])
     {
         return None;
     }
-    Some(intersect(
-        &rect(
-            a[0].min(c[0]) as u32,
-            a[1].min(c[1]) as u32,
-            a[0].max(c[0]) as u32,
-            a[1].max(c[1]) as u32,
-        ),
-        &rect(0, 0, w, h),
-    ))
+    Some([
+        a[0].min(c[0]),
+        a[1].min(c[1]),
+        a[0].max(c[0]),
+        a[1].max(c[1]),
+    ])
+}
+
+pub(crate) fn clipped_integer_rect(bounds: [f32; 4], scissor: &Rect) -> Option<Rect> {
+    if bounds.iter().any(|v| v.fract() != 0.) {
+        return None;
+    }
+    let [x, y, r, b] = bounds.map(|v| v as u32);
+    Some(intersect(&rect(x, y, r, b), scissor))
+}
+
+fn integer_rect(path: &Path, t: Transform, w: u32, h: u32) -> Option<Rect> {
+    if !path.linear() {
+        return None;
+    }
+    let mut cs = path.flatten(t);
+    let [c] = cs.as_mut_slice() else { return None };
+    let ps = &mut c.points;
+    ps.dedup();
+    if ps.first() == ps.last() {
+        ps.pop();
+    }
+    let bounds = axis_bounds(ps.as_slice().try_into().ok()?)?;
+    clipped_integer_rect(bounds, &rect(0, 0, w, h))
 }
 impl ClipStack {
     pub fn new(width: u32, height: u32) -> Self {

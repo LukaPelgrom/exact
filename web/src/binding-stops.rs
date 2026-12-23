@@ -1,7 +1,7 @@
 //! Prove the finite values of a root numeric slot before printing its length.
 use crate::{expr::Scope, plan::Plan};
 use contract_syntax::{Expr, Span, Stmt, UnOp};
-use exact_plan::bytecode::instructions;
+use exact_plan::bytecode::{instructions, js_number};
 use exact_plan::{Code, Opcode, SlotsId, TypeKind, Value};
 use serde::Deserialize;
 use std::{
@@ -135,6 +135,18 @@ pub(crate) fn direct_read(plan: &Plan, code: Code) -> Option<(Opcode, u32)> {
     Some((read.op, read.args[0] as u32))
 }
 
+/// A single slot read, optionally converted to text by the compiler.
+pub(crate) fn slot_text(plan: &Plan, code: Code) -> Option<(u32, bool)> {
+    if let Some((Opcode::LoadSlot, slot)) = direct_read(plan, code) {
+        return Some((slot, false));
+    }
+    let [load, cast] = crate::plan::pair(plan, code)?;
+    (load.op == Opcode::LoadSlot
+        && cast.op == Opcode::Call
+        && cast.args[0] == exact_plan::Stdlib::ToString as u64)
+        .then_some((load.args[0] as u32, true))
+}
+
 fn prove(
     plan: &Plan,
     id: SlotsId,
@@ -187,10 +199,11 @@ pub(super) fn print(
     let mut result = map(&Value::Number(*last))?;
     for &n in rest.iter().rev() {
         let css = map(&Value::Number(n))?;
+        let literal = js_number(n);
         let condition = if n == 0. {
-            format!("Object.is({slot},{n})")
+            format!("Object.is({slot},{literal})")
         } else {
-            format!("{slot}==={n}")
+            format!("{slot}==={literal}")
         };
         result = format!("({condition}?{css}:{result})");
     }

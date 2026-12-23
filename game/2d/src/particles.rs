@@ -483,7 +483,7 @@ impl<const HISTORY: bool, const REGIONS: bool, const REPORT: bool, const FILES: 
                 let bytes = checked(look.payload(&held.owner, ring));
                 let fresh = held.payload.is_none();
                 let id = *held.payload.get_or_insert_with(|| out.payloads(2));
-                for (at, part) in bytes.chunks_exact(48).enumerate() {
+                for (at, part) in bytes.as_chunks::<48>().0.iter().enumerate() {
                     if fresh || part != &held.bytes[at * 48..at * 48 + 48] {
                         out.payload_at(id, at as u32, part);
                     }

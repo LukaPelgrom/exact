@@ -4,12 +4,16 @@ use super::raw::read_byte_array;
 use super::{
     env_fn, new_string_array, read_jstring, JArray, JBoolean, JByteArray, JClass, JDouble,
     JDoubleArray, JInt, JIntArray, JLong, JLongArray, JNIEnv, JObjectArray, JSize, JString,
-    FN_GET_ARRAY_LENGTH, FN_GET_LONG_ARRAY_REGION, FN_NEW_DOUBLE_ARRAY, FN_NEW_INT_ARRAY,
-    FN_SET_DOUBLE_ARRAY_REGION, FN_SET_INT_ARRAY_REGION, FN_SET_LONG_ARRAY_REGION,
+    FN_GET_ARRAY_LENGTH, FN_SET_DOUBLE_ARRAY_REGION, FN_SET_LONG_ARRAY_REGION,
 };
 use crate::gestures::HybridGestureSession;
 use std::ffi::c_void;
 use std::ptr;
+
+const FN_NEW_INT_ARRAY: usize = 179;
+const FN_NEW_DOUBLE_ARRAY: usize = 182;
+const FN_GET_LONG_ARRAY_REGION: usize = 204;
+const FN_SET_INT_ARRAY_REGION: usize = 211;
 
 #[no_mangle]
 pub unsafe extern "C" fn Java_exact_android_Native_gestureCreate(

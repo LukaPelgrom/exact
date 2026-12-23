@@ -273,6 +273,73 @@ fn compressed_model_pools_arrive_split_and_rebuild_through_gpu_validator() {
     }
 }
 
+/// A compressed picture's whole block rows go in one rectangle: with room for
+/// the chain, one write a mip, and with room for two and a half rows of the
+/// largest mip, rectangles of several whole rows and of part of a row, which
+/// the validator admits.
+#[test]
+fn compressed_block_rows_are_written_together_through_gpu_validator() {
+    for (encoding, caps) in [
+        (Encoding::Astc4x4, Capabilities::TEXTURE_COMPRESSION_ASTC),
+        (Encoding::Astc8x8, Capabilities::TEXTURE_COMPRESSION_ASTC),
+        (Encoding::Bc7, Capabilities::TEXTURE_COMPRESSION_BC),
+    ] {
+        let bs = encoding.block_size();
+        for bound in [1 << 20, 256 / bs * 16 * 5 / 2] {
+            let group = fnv1a(b"g");
+            let pic = encoded_picture(256, true, encoding);
+            let mdl = unit_model(1);
+            let pic_entry = picture_entry(1, group, &pic, 256, true, encoding, 0);
+            let mdl_entry = model_entry(2, group, &mdl);
+            let cat = catalogue::write(0, [0, 0], &[pic_entry, mdl_entry], &[]);
+            let assets = ModelAssets::with_capabilities(Shelf::default(), &cat, caps).unwrap();
+            let mut solids = Solids::new();
+            solids.models(assets.clone());
+            let mut renderer = Renderer::new(caps, 1, 1);
+            renderer.add(solids);
+            renderer.layer_bound(1 << 20);
+            let mut arrival = assets.group("g", bound).unwrap();
+            arrival.record(mdl_entry.digest, mdl).unwrap();
+            arrival.record(pic_entry.digest, pic).unwrap();
+            let mut table = ResourceTable::new(1, caps);
+            let (mut pool, mut writes, mut rows, mut part) = (None, 0, false, false);
+            loop {
+                let done = arrival.step(&mut renderer).unwrap();
+                let frame = renderer.upload();
+                for cmd in &frame.commands {
+                    match cmd {
+                        Command::CreateMipTexture(t, desc, _) if desc.size.width == 256 => {
+                            pool = Some(*t);
+                        }
+                        Command::WriteTexture(t, region, ..) if Some(*t) == pool => {
+                            writes += 1;
+                            rows |= region.height > bs;
+                            part |= region.width < 256;
+                        }
+                        Command::WriteTextureMip(t, ..) if Some(*t) == pool => writes += 1,
+                        _ => {}
+                    }
+                }
+                if !frame.commands.is_empty() {
+                    table.commit(validate(&frame, &table).expect("frame admitted"));
+                }
+                if done && !renderer.writing() {
+                    break;
+                }
+            }
+            let shapes = if bound == 1 << 20 {
+                writes == 9
+            } else {
+                rows && part
+            };
+            assert!(
+                shapes,
+                "{encoding:?} at {bound}: {writes} writes, {rows} {part}"
+            );
+        }
+    }
+}
+
 #[test]
 fn seeded_mixed_pool_encodings_and_mismatched_arrival_are_refused() {
     let group_id = fnv1a(b"g");
@@ -812,7 +879,11 @@ struct VsOut {
                 );
                 if *name == "white" {
                     assert!(
-                        got_mip0.chunks_exact(4).all(|p| p == [255, 255, 255, 255]),
+                        got_mip0
+                            .as_chunks::<4>()
+                            .0
+                            .iter()
+                            .all(|p| *p == [255, 255, 255, 255]),
                         "{label} {enc:?} white mip0 deviated from solid opaque white"
                     );
                 } else {

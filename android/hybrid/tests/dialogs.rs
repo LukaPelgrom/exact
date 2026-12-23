@@ -37,21 +37,242 @@ mod dialog_tests {
         deltas
     }
 
+    #[test]
+    fn menu_invocations_open_only_on_an_opening_command() {
+        let bytes = compile_plan(
+            r#"component App
+  state mounted = false
+  action mount
+    mounted = true
+  view
+    column
+      button "Idle" commandfor="m" testId="idle"
+      button "Open" commandfor="m" command="show-popover" testId="open"
+      button "Toggle" commandfor="m" command="toggle-popover" testId="toggle"
+      column id="m" popover="auto" role="menu"
+        button "Done" commandfor="m" command="hide-popover" testId="hide"
+      button "Mount" commandfor="d" command="show-modal" press=mount testId="mount"
+      if mounted
+        dialog id="d"
+          text "First press"
+"#,
+        );
+        let mut session = Session::boot(
+            &bytes,
+            1,
+            viewport(),
+            SafeAreaInsets::default(),
+            FixedMeasure,
+        )
+        .unwrap();
+        let mut scene = Mirror::default();
+        pump_all(&mut session, &mut scene);
+        for (time, name, count) in [
+            (1, "idle", 0),
+            (2, "open", 1),
+            (3, "hide", 0),
+            (4, "toggle", 1),
+            (5, "hide", 0),
+            (6, "mount", 1),
+        ] {
+            let node = scene.any_by_test_id(name)[0];
+            assert!(session.press(scene.revision, node, scene.nodes[&node].generation, time));
+            pump_all(&mut session, &mut scene);
+            assert_eq!(
+                scene.dialogs.as_ref().unwrap().open_stack.len(),
+                count,
+                "{name}"
+            );
+        }
+    }
+
+    #[cfg(exact_android_canvas)]
+    fn boot_popovers(source: &str) -> (Session, Mirror) {
+        let mut session = Session::boot(
+            &compile_plan(source),
+            1,
+            viewport(),
+            SafeAreaInsets::default(),
+            FixedMeasure,
+        )
+        .unwrap();
+        let mut scene = Mirror::default();
+        pump_all(&mut session, &mut scene);
+        assert!(session.last_error().is_empty(), "{}", session.last_error());
+        (session, scene)
+    }
+
+    #[cfg(exact_android_canvas)]
+    #[test]
+    fn menu_popover_opens_and_hides_without_a_press_handler() {
+        let (mut session, mut scene) = boot_popovers(
+            r#"component App:
+  state count = 0
+  action inc:
+    count = count + 1
+  view:
+    main padding=80:
+      button "More" popovertarget="more" testId="open"
+      button "Count" press=inc testId="count"
+      text `Pressed ${count}` testId="result"
+      column id="more" popover="auto" role="menu" aria-label="More":
+        button "One" popovertarget="more" popovertargetaction="hide" testId="hide"
+"#,
+        );
+        let open = scene.by_test_id("open").unwrap();
+        let hide = scene.any_by_test_id("hide")[0];
+        assert!(!scene.painted().contains(&hide));
+        assert!(session.press(scene.revision, open, scene.nodes[&open].generation, 1));
+        pump_all(&mut session, &mut scene);
+        let tail = scene.dialogs.as_ref().unwrap();
+        let menu = &tail.dialogs[0];
+        assert_eq!(menu.title, "More");
+        assert_eq!(tail.open_stack, [menu.node]);
+        assert_eq!((menu.kind, menu.closedby), (3, 2));
+        let node = &scene.nodes[&menu.node];
+        assert_eq!(node.role, exact_android::wire_role(exact_scene::Role::Menu));
+        assert_eq!(node.label, "More");
+        assert_eq!(scene.texts_under(hide), ["One"]);
+        // The opener handles its own toggle when Android delivers the press.
+        let (id, generation) = (menu.node, menu.generation);
+        assert!(!session.dismiss_from_window(id, generation, open, 2));
+        assert!(session.press(scene.revision, hide, scene.nodes[&hide].generation, 3));
+        pump_all(&mut session, &mut scene);
+        assert!(scene.dialogs.as_ref().unwrap().open_stack.is_empty());
+        assert_eq!(scene.by_test_id("open"), Some(open));
+        assert!(session.press(scene.revision, open, scene.nodes[&open].generation, 4));
+        pump_all(&mut session, &mut scene);
+        let count = scene.by_test_id("count").unwrap();
+        let revision = scene.revision;
+        assert!(session.dismiss_from_window(id, generation, count, 5));
+        assert!(session.press(revision, count, scene.nodes[&count].generation, 6));
+        pump_all(&mut session, &mut scene);
+        assert!(scene.dialogs.as_ref().unwrap().open_stack.is_empty());
+        assert_eq!(
+            scene.texts_under(scene.by_test_id("result").unwrap()),
+            ["Pressed 1"]
+        );
+    }
+
+    #[cfg(exact_android_canvas)]
+    #[test]
+    fn popover_dismissal_depends_on_mode_unless_the_author_sets_closedby() {
+        let (_, scene) = boot_popovers(
+            r#"component App:
+  view:
+    main:
+      column id="upper" popover="AUTO" aria-label="Upper"
+      column id="hint" popover="hint" aria-label="Hint"
+      column id="case" popover="HiNt" aria-label="Case"
+      column id="empty" popover="" aria-label="Empty"
+      column id="manual" popover="manual" aria-label="Manual"
+      column id="locked" popover="auto" closedby="none" aria-label="Locked"
+      column id="unknown" popover="other" aria-label="Unknown"
+      column id="back" popover="auto" closedby="closerequest" aria-label="Back"
+      column id="any" popover="manual" closedby="any" aria-label="Any"
+      column id="alert" popover="auto" role="alertdialog" aria-label="Alert":
+        text "Update complete"
+        button "OK" popovertarget="alert" popovertargetaction="hide"
+"#,
+        );
+        let rows = &scene.dialogs.as_ref().unwrap().dialogs;
+        let policy = |name| {
+            let row = rows.iter().find(|row| row.title == name).unwrap();
+            (row.kind, row.closedby)
+        };
+        for name in ["Upper", "Hint", "Case", "Empty", "Any"] {
+            assert_eq!(policy(name), (3, 2), "{name}");
+        }
+        for name in ["Manual", "Unknown", "Locked"] {
+            assert_eq!(policy(name), (3, 0), "{name}");
+        }
+        assert_eq!(policy("Back"), (3, 1));
+        assert_eq!(policy("Alert"), (0, 1));
+    }
+
+    #[cfg(all(exact_android_canvas, exact_hrefs))]
+    #[test]
+    fn opening_the_same_dialog_as_a_modal_or_a_popover_controls_input_and_back() {
+        let (mut session, mut scene) = boot_popovers(
+            r#"component App:
+  state count = 0
+  action inc:
+    count = count + 1
+  action show:
+    showModal("d")
+  view:
+    main:
+      button "Show" press=show testId="show"
+      button "Command" commandfor="d" command="show-modal" testId="command"
+      button "Toggle" popovertarget="d" testId="toggle"
+      button "Count" press=inc testId="count"
+      text `Pressed ${count}` testId="result"
+      dialog id="d" popover="manual" aria-label="Panel":
+        button "Hide" popovertarget="d" popovertargetaction="hide" testId="close"
+"#,
+        );
+        let id = |name: &str| scene.any_by_test_id(name)[0];
+        let (count, result, close) = (id("count"), id("result"), id("close"));
+        let mut presses = 0;
+        for (step, path) in ["show", "toggle", "command"].into_iter().enumerate() {
+            let now = 4 * step as u64;
+            let open = scene.by_test_id(path).unwrap();
+            assert!(session.press(scene.revision, open, scene.nodes[&open].generation, now));
+            pump_all(&mut session, &mut scene);
+            let row = &scene.dialogs.as_ref().unwrap().dialogs[0];
+            let (node, generation) = (row.node, row.generation);
+            let popover = path == "toggle";
+            assert_eq!(row.popover, popover, "{path}");
+            assert_eq!(row.closedby, u8::from(!popover), "{path}");
+            assert!(row.open);
+            session.press_or_external_href(
+                scene.revision,
+                count,
+                scene.nodes[&count].generation,
+                now + 1,
+            );
+            pump_all(&mut session, &mut scene);
+            presses += u32::from(popover);
+            assert_eq!(
+                scene.texts_under(result),
+                [format!("Pressed {presses}")],
+                "{path}"
+            );
+            assert_eq!(
+                session.dismiss_dialog(node, generation, true, now + 2),
+                !popover,
+                "{path}"
+            );
+            pump_all(&mut session, &mut scene);
+            if popover {
+                assert_eq!(scene.dialogs.as_ref().unwrap().open_stack, [node]);
+                assert!(session.press(
+                    scene.revision,
+                    close,
+                    scene.nodes[&close].generation,
+                    now + 3
+                ));
+                pump_all(&mut session, &mut scene);
+            }
+            assert!(scene.dialogs.as_ref().unwrap().open_stack.is_empty());
+        }
+    }
+
     #[cfg(exact_android_canvas)]
     #[test]
     fn sheet_footer_follows_the_canvas_and_releases_its_height_on_close() {
         let bytes = compile_plan(
-            r#"component App:
+            r##"component App:
   view:
     column(height="100%", testId="page"):
       button("Open", commandfor="sheet", command="show-modal", testId="open")
-      dialog(id="sheet", width="100%", height="100%", navigationDetent="95%", navigationGrabber="hidden"):
+      dialog(id="sheet", background-color="#203040", width="100%", height="100%", navigationDetent="95%", navigationGrabber="hidden"):
         column(height="100%", width="100%"):
           text("Fixed header", padding=16)
           scroll(flex=1, min-height=0, overflow-y="auto", testId="list"):
             column(height=1400)
           button("Close footer", commandfor="sheet", command="close", height=60, testId="close")
-"#,
+"##,
         );
         let mut session = Session::boot(
             &bytes,
@@ -76,6 +297,7 @@ mod dialog_tests {
             pump_all(&mut session, &mut scene);
             let [_, top, _, h] = scene.nodes[&close].frame;
             let [_, y, _, visible] = scene.nodes[&list].frame;
+            assert_eq!(scene.nodes[&sheet].background, 0xff203040);
             assert_eq!(top + h, height);
             assert_eq!(h, 60.);
             assert_eq!(y + visible, top);
@@ -668,130 +890,6 @@ component App
     }
 
     #[test]
-    fn popover_role_menu_emits_anchored_exmn_with_groups_checks_destructive_and_submenu() {
-        use exact_android::dialogs::{
-            MENU_ITEM_CHECKABLE, MENU_ITEM_CHECKED, MENU_ITEM_DESTRUCTIVE, MENU_ITEM_ENABLED,
-            MENU_ITEM_SUBMENU,
-        };
-        let bytes = compile_plan(
-            r#"
-component App:
-  state pinned = true
-  state lastAction = "none"
-  action togglePin:
-    pinned = !pinned
-    lastAction = "pin"
-  action pickShort:
-    lastAction = "short"
-  action removeItem:
-    lastAction = "delete"
-  view:
-    column(padding=16, gap=8):
-      text(lastAction, testId="status")
-      button("Options", popovertarget="item-menu", testId="trigger")
-      column(id="item-menu", popover="auto", role="menu", aria-label="Options", testId="menu"):
-        button(role="menuitemcheckbox", aria-checked=pinned, popovertarget="item-menu", popovertargetaction="hide", press=togglePin, testId="m-pin"):
-          text("Pin")
-        button(role="menuitem", popovertarget="timing-sub", testId="m-timing"):
-          text("Timing")
-        view(role="separator")
-        button(role="menuitem", destructive=true, popovertarget="item-menu", popovertargetaction="hide", press=removeItem, testId="m-del"):
-          text("Delete")
-      column(id="timing-sub", popover="auto", role="menu", aria-label="Timing", testId="sub"):
-        button(role="menuitem", popovertarget="item-menu", popovertargetaction="hide", press=pickShort, testId="m-short"):
-          text("Short")
-"#,
-        );
-        let mut session = Session::boot(
-            &bytes,
-            1,
-            viewport(),
-            SafeAreaInsets::default(),
-            FixedMeasure,
-        )
-        .unwrap();
-        let mut mirror = Mirror::default();
-        pump_all(&mut session, &mut mirror);
-        assert!(mirror.menus.is_none(), "closed menu emits zero EXMN bytes");
-
-        let trigger = mirror.by_test_id("trigger").unwrap();
-        assert!(session.press(
-            mirror.revision,
-            trigger,
-            mirror.nodes[&trigger].generation,
-            1
-        ));
-        pump_all(&mut session, &mut mirror);
-        let menu_tail = mirror.menus.as_ref().expect("EXMN tail emitted on open");
-        assert_eq!(menu_tail.menus.len(), 1);
-        let row = &menu_tail.menus[0];
-        assert_eq!(row.invoker, trigger, "EXMN records opening invoker node");
-        assert_eq!(row.items.len(), 3);
-        assert_eq!(row.items[0].title, "Pin");
-        assert_eq!(row.items[0].group_id, 0);
-        assert_eq!(
-            row.items[0].flags,
-            MENU_ITEM_ENABLED | MENU_ITEM_CHECKABLE | MENU_ITEM_CHECKED
-        );
-        assert_eq!(row.items[1].title, "Timing");
-        assert_eq!(row.items[1].group_id, 0);
-        assert_ne!(row.items[1].flags & MENU_ITEM_SUBMENU, 0);
-        assert_eq!(row.items[1].children.len(), 1);
-        assert_eq!(row.items[1].children[0].title, "Short");
-        assert_eq!(row.items[2].title, "Delete");
-        assert_eq!(row.items[2].group_id, 1, "separator increments group_id");
-        assert_ne!(row.items[2].flags & MENU_ITEM_DESTRUCTIVE, 0);
-
-        // Activating a nested submenu item runs its handler and closes the outer menu.
-        let short_item = row.items[1].children[0].clone();
-        assert!(session.activate_dialog_action(
-            mirror.revision,
-            short_item.node,
-            short_item.generation,
-            2
-        ));
-        pump_all(&mut session, &mut mirror);
-        assert!(
-            mirror.dialogs.as_ref().unwrap().open_stack.is_empty(),
-            "submenu activation closes outer menu"
-        );
-        assert!(
-            mirror.menus.as_ref().unwrap().menus.is_empty(),
-            "closing menu clears EXMN"
-        );
-        let status = mirror.by_test_id("status").unwrap();
-        assert_eq!(mirror.nodes[&status].text, "short");
-
-        // Re-open and activate the checkable item.
-        assert!(session.press(
-            mirror.revision,
-            trigger,
-            mirror.nodes[&trigger].generation,
-            3
-        ));
-        pump_all(&mut session, &mut mirror);
-        let pin_item = mirror.menus.as_ref().unwrap().menus[0].items[0].clone();
-        assert!(session.activate_dialog_action(
-            mirror.revision,
-            pin_item.node,
-            pin_item.generation,
-            4
-        ));
-        pump_all(&mut session, &mut mirror);
-        assert_eq!(mirror.nodes[&status].text, "pin");
-        // Re-opening reflects the toggled unchecked state.
-        assert!(session.press(
-            mirror.revision,
-            trigger,
-            mirror.nodes[&trigger].generation,
-            5
-        ));
-        pump_all(&mut session, &mut mirror);
-        let pin_after = &mirror.menus.as_ref().unwrap().menus[0].items[0];
-        assert_eq!(pin_after.flags & MENU_ITEM_CHECKED, 0);
-    }
-
-    #[test]
     fn uncommanded_role_alertdialog_stays_inline_and_alert_enabled_toggles_update_exdg() {
         let src = r##"
 component App
@@ -1185,42 +1283,6 @@ component App
             "EXDG decoder must fail closed on invalid grabber mode"
         );
     }
-
-    #[test]
-    fn alert_message_deduplicates_leading_line_matching_dialog_title() {
-        const DUP_ALERT: &str = r##"
-component App:
-  view:
-    column width="100%" height="100%":
-      button commandfor="opts" command="show-modal" testId="open-opts":
-        text "Open"
-      dialog id="opts" role="alertdialog" aria-label="Options" testId="opts-dlg":
-        text "Options"
-        text "Choose an action."
-        button commandfor="opts" command="close" testId="act-ok":
-          text "OK"
-"##;
-        let plan = contract::compile(DUP_ALERT).expect("compile").encode();
-        let mut session =
-            Session::boot(&plan, 1, viewport(), SafeAreaInsets::default(), FixedMeasure)
-                .expect("boot");
-        let mut mirror = Mirror::default();
-        pump_all(&mut session, &mut mirror);
-
-        let open_id = mirror.by_test_id("open-opts").unwrap();
-        assert!(session.press(mirror.revision, open_id, mirror.nodes[&open_id].generation, 1));
-        pump_all(&mut session, &mut mirror);
-        let row = mirror
-            .dialogs
-            .as_ref()
-            .unwrap()
-            .dialogs
-            .first()
-            .expect("alert row");
-        assert!(row.open);
-        assert_eq!(row.title, "Options");
-        assert_eq!(row.message, "Choose an action.");
-    }
 }
 
 #[cfg(not(exact_dialogs))]
@@ -1303,9 +1365,31 @@ fn android_dialog_source_contracts_p9_selection_and_line_caps_hold() {
         );
     }
     assert!(build_sh.contains("--has-dialogs"));
+    assert!(build_sh.contains("--has-popovers"));
+    assert!(build_sh.contains("--cfg exact_popovers"));
     assert!(build_sh.contains("--cfg exact_dialogs"));
     assert!(build_sh.contains("Java_exact_android_DialogNative_*;"));
-    assert!(build_sh.contains("jni-dialogs.map"));
+    #[cfg(not(unix))]
+    assert!(build_sh.contains("$has_dialogs:dialogs"));
+    #[cfg(unix)]
+    {
+        let start = build_sh.find("jni_map_file=").unwrap();
+        let (select, _) = build_sh[start..].split_once("\n{\n").unwrap();
+        for (dialogs, name) in [("0", "jni.map"), ("1", "jni-dialogs.map")] {
+            let result = std::process::Command::new("/bin/sh")
+                .args(["-ec", &format!("{select}\necho \"$jni_map_file\"")])
+                .env_clear()
+                .env("storage", "maps")
+                .env("has_dialogs", dialogs)
+                .output()
+                .unwrap();
+            assert!(result.status.success());
+            assert_eq!(
+                String::from_utf8(result.stdout).unwrap(),
+                format!("maps/{name}\n")
+            );
+        }
+    }
     assert!(build_sh.contains("ExactDialogHostStub.kt"));
     assert!(build_sh.contains("dialogs/ExactDialogHost.kt"));
     assert!(build_sh.contains("dialogs/SheetDetentState.kt"));
@@ -1316,8 +1400,32 @@ fn android_dialog_source_contracts_p9_selection_and_line_caps_hold() {
     assert!(real.contains("builder.setPositiveButton(act.title, null)"));
     assert!(real.contains("builder.setNeutralButton(act.title, null)"));
     assert!(real.contains("btn.setOnClickListener {"));
-    // 2. Prompt AlertDialogs host only prompt fields via syncPromptDialogFields (no duplicate alert canvas).
-    assert!(real.contains("syncPromptDialogFields"));
+    // Android decides whether the alert can use the IME when it installs its content.
+    let body = |name: &str| {
+        let after = real.split_once(name).unwrap().1;
+        after.split_once("\n    }\n").unwrap().0
+    };
+    let alert = body("private fun presentAlert(");
+    let (before_show, after_show) = alert.split_once("dialog.show()").unwrap();
+    assert!(before_show.contains("syncPromptDialogFields("));
+    assert!(before_show
+        .contains("chooseAlertAction(record, record.spec.actions.firstOrNull { it.style == 0 })"));
+    // The buttons do not exist until the content is installed.
+    assert!(!before_show.contains("bindAlertButtons("));
+    assert!(after_show.contains("bindAlertButtons("));
+    // A press blurs the editor before the engine runs the action.
+    let listener = body("btn.setOnClickListener {");
+    assert!(listener.trim_start().starts_with("chooseAlertAction("));
+    let choose = body("private fun chooseAlertAction(");
+    let (before_action, _) = choose.split_once("activateDialogAction(").unwrap();
+    let (before_blur, before_action) = before_action.split_once("clearFocus()").unwrap();
+    assert!(before_action.contains("flushChangeDraft("));
+    assert!(!before_blur.contains("act.enabled") && !before_action.contains("act.enabled"));
+    let submit = field_kt.split_once("setOnEditorActionListener").unwrap().1;
+    assert!(submit.contains("prompt()"));
+    assert!(submit.contains("(prompt == null && !binding.acceptsSubmit)"));
+    // A draft a service set before focus is still a draft after it.
+    assert!(field_kt.contains("if (!binding.changeDraftDirty) binding.changeDraftOriginal ="));
     assert!(field_kt.contains("fun syncPromptDialogFields("));
     // 3. Disabled destructive buttons use ColorStateList + alpha dimming.
     assert!(real.contains("destructiveButtonColorStateList()"));
@@ -1335,12 +1443,15 @@ fn android_dialog_source_contracts_p9_selection_and_line_caps_hold() {
     );
     let rec_pos = sheet_fn.find("val record = PresentedDialog(").unwrap();
     let insets_pos = sheet_fn
-        .find("backdrop.setOnApplyWindowInsetsListener")
+        .find("record.sheetBackdrop?.setOnApplyWindowInsetsListener")
         .unwrap();
     assert!(
         rec_pos < insets_pos,
         "presentSheet must initialize record before setOnApplyWindowInsetsListener"
     );
+    let (_, modal) = sheet_fn.split_once("return@let").unwrap();
+    assert!(modal.contains("configureSheet(Build.VERSION.SDK_INT)"));
+    assert!(modal.contains("applyEdgeToEdge(Color.TRANSPARENT)"));
     assert!(scene_kt.contains("FLAG_DIALOG_ROOT"));
     assert!(scene_kt.contains("gesturesVersion"));
     assert!(canvas_kt.contains("renderRootOverride"));

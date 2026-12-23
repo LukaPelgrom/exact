@@ -1,8 +1,8 @@
 import { test, expect } from 'bun:test';
-import { staticPublication } from '../../serve/static-publication.mjs';
-import { readFileSync, writeFileSync } from 'node:fs';
+import { countMagentaPixels } from '../routes/covering-descendants.mjs';
+import { duoGuest } from './duo-guest.mjs';
+import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { Script } from 'node:vm';
 import { suiteBrowser } from '../../../tools/browser/launch.mjs';
 
 // Hold the parser before activation. Clearing the field is an edit even
@@ -38,6 +38,186 @@ async function storageChange(page, change) {
 }
 
 export function registerPublications(build, visit, read, cli) {
+  function splitPage(fields) {
+    // The paragraphs split the publication. The item links make the home page start lazily.
+    const fill = name => Array.from({length: 45}, (_, i) =>
+      `        text "${name} paragraph ${i}, long enough for a separate document."`).join('\n');
+    return `routes nav:
+  home "/"
+  item "/item/:id"
+  search "/search"
+component App:
+  action follow(url: string):
+    nav = go(nav, url)
+  view:
+    column navigationKey=top(nav).id.toString() navigate=follow:
+      if top(nav).name == "home":
+        link "Search" href="/search?q=shoes#results"
+${Array.from({length: 12}, (_, i) => `        link "Item ${i}" href="/item/${i}"`).join('\n')}
+${fill('Home')}
+      if top(nav).name == "item":
+        text top(nav).params.id testId="item"
+${fill('Item')}
+      if top(nav).name == "search":
+${fields}
+${fill('Search')}
+component Field(name: string):
+  view:
+    column:
+      text name
+      input aria-label=name
+`;
+  }
+
+  test('a split page opens with the rows and values selected by its address', async () => {
+    const source = splitPage(`        if searchParam(top(nav), "q") == "shoes":
+          link "Shoes" href="/item/7"
+        else:
+          text "No results"
+        text fragment(top(nav)) testId="section"
+        Field(name="First")
+        Field(name="Last")`);
+    const {result, out} = build('split-address', source, false);
+    expect(result.exitCode, result.stdout.toString()).toBe(0);
+    expect(JSON.parse(result.stdout).result.regions.single_session).toBe(true);
+    const search = '/search?q=shoes#results';
+    const home = readFileSync(join(out, 'index.html'), 'utf8');
+    expect(home).toContain('function _boot(');
+    await visit(home, async (page, url) => {
+      await page.goto(new URL('/item/7', url).href);
+      expect(await read(page, 'item')).toBe('7');
+      const checkSearch = async () => {
+        expect(page.url()).toBe(new URL(search, url).href);
+        expect(await read(page, 'section')).toBe('results');
+        expect(await page.locator('a[href="/item/7"]').allTextContents()).toEqual(['Shoes']);
+        expect(await page.locator('body').innerText()).not.toContain('No results');
+      };
+      // A browser can fill a field before the page's script runs.
+      await page.addInitScript(() => new MutationObserver((_, seen) => {
+        const field = document.querySelector('input');
+        if (!field) return;
+        seen.disconnect();
+        field.value = 'filled';
+      }).observe(document, {childList: true, subtree: true}));
+      await page.goto(new URL(search, url).href);
+      await checkSearch();
+      expect(await page.getByRole('textbox', {name: 'First'}).inputValue()).toBe('filled');
+      await page.reload();
+      await checkSearch();
+      await page.goto(url.href);
+      await page.evaluate(() => { window.openingDocument = document; });
+      await page.getByRole('link', {name: 'Search'}).click();
+      await page.waitForFunction(() => !navigation.transition);
+      expect(await page.evaluate(() => window.openingDocument === document)).toBe(true);
+      await checkSearch();
+    }, path => {
+      if (path === '/item/7') return new Response(Bun.file(join(out, 'routes/1.html')));
+      if (path === '/search') return new Response(Bun.file(join(out, 'search/index.html')));
+      if (path.startsWith('/regions/')) return new Response(Bun.file(join(out, path)));
+    });
+  });
+
+  test('materials paint alike from a split link and from the address', async () => {
+    const source = splitPage(`        column backgroundMaterial=(on ? "glass" : "none") backdrop-filter="blur(4px)" testId="glass":
+          text (on ? "On" : "Off")
+        column backgroundMaterial="sidebar" backdrop-filter="blur(4px)" testId="bar":
+          button press=toggle backgroundMaterial=(on ? "none" : "regular") testId="toggle":
+            text "Toggle"
+          button press=toggle backgroundMaterial="regular" background-color="#123456" testId="color":
+            text "Color"
+        column backgroundMaterial=(fixed ? "thin" : "none"):
+          text "Fixed"
+        text (searchParam(top(nav), "q") == "shoes" ? "Shoes" : "Other")`).replace('component App:\n', `component App:
+  state on = false
+  state fixed = false
+  action toggle:
+    on = !on
+`);
+    const {result, out} = build('split-materials', source, false);
+    expect(result.exitCode, result.stdout.toString()).toBe(0);
+    const [home, search] = ['index.html', 'search/index.html'].map(file => readFileSync(join(out, file), 'utf8'));
+    expect(home).not.toContain('exact-material');
+    expect(search).not.toContain('=thin]');
+    const clear = ['rgba(0, 0, 0, 0)', 'none'];
+    const sidebar = ['rgba(238, 238, 238, 0.7)', 'blur(30px) saturate(1.8)'];
+    const regular = 'blur(30px) saturate(1)';
+    const color = ['rgb(18, 52, 86)', regular];
+    const off = [[clear[0], 'blur(4px)'], sidebar, ['rgba(255, 255, 255, 0.3)', regular], color];
+    const on = [['rgba(255, 255, 255, 0.7)', 'blur(20px) saturate(1.5)'], sidebar, clear, color];
+    for (const engine of ['chromium', 'firefox', 'webkit']) {
+      const host = await suiteBrowser(engine);
+      try {
+        await visit(home, async (page, url) => {
+          const paint = () => page.evaluate(() => ['glass', 'bar', 'toggle', 'color'].map(id => {
+            const style = getComputedStyle(document.querySelector(`[data-testid=${id}]`));
+            return [style.backgroundColor, style.backdropFilter.replace('saturate(100%)', 'saturate(1)')];
+          }));
+          for (const link of [false, true]) {
+            await page.goto(new URL(link ? '/' : '/search', url).href);
+            await page.evaluate(() => { window.openingDocument = document; });
+            if (link) await page.getByRole('link', {name: 'Search'}).click();
+            for (const [text, expected] of [['Off', off], ['On', on], ['Off', off]]) {
+              await page.getByText(text, {exact: true}).waitFor();
+              expect(await paint(), `${engine} link=${link} ${text}`).toEqual(expected);
+              await page.getByTestId('toggle').click();
+            }
+            expect(await page.evaluate(() => window.openingDocument === document)).toBe(true);
+          }
+        }, path => {
+          if (path === '/search') return new Response(search, {headers: {'content-type': 'text/html'}});
+          if (path.startsWith('/regions/')) return new Response(Bun.file(join(out, path)));
+        }, host);
+      } finally {
+        await host.close();
+      }
+    }
+  });
+
+  test('a split page reads a query passed only to a shared component', async () => {
+    const source = splitPage(`        Field(name=searchParam(top(nav), "q"))
+        Field(name="Last")`);
+    const {result, out} = build('split-arguments', source, false);
+    expect(result.exitCode, result.stdout.toString()).toBe(0);
+    expect(JSON.parse(result.stdout).result.regions.single_session).toBe(true);
+    await visit(readFileSync(join(out, 'search/index.html'), 'utf8'), async (page, url) => {
+      await page.goto(new URL('/search?q=First', url).href);
+      expect(await page.getByRole('textbox', {name: 'First'}).count()).toBe(1);
+    });
+  });
+
+  test('a split page keeps early edits with their keys when the query reorders fields', async () => {
+    const source = splitPage(`        for name in (searchParam(top(nav), "q") == "shoes" ? ["B", "A", "New", "A"] : ["A", "B", "A", "Old"]) key=name:
+          Field(name=name)
+        for key, i in ["a\\u000c", "a\\u000c"] key=key:
+          Field(name=\`control\${i}\`)
+        for n in [0.0000001] key=n:
+          Field(name="small")`);
+    const {result, out} = build('split-keys', source, false);
+    expect(result.exitCode, result.stdout.toString()).toBe(0);
+    expect(JSON.parse(result.stdout).result.regions.single_session).toBe(true);
+    await visit(readFileSync(join(out, 'search/index.html'), 'utf8'), async (page, url) => {
+      await page.addInitScript(() => new MutationObserver((_, seen) => {
+        if (!document.querySelector('input[aria-label="small"]')) return;
+        seen.disconnect();
+        document.querySelectorAll('input').forEach((field, i) => {
+          field.value = 'draft ' + i;
+        });
+        const b = document.querySelector('input[aria-label="B"]');
+        b.focus();
+        b.setSelectionRange(1, 4, 'backward');
+      }).observe(document, {childList: true, subtree: true}));
+      await page.goto(new URL('/search?q=shoes', url).href);
+      expect(await page.locator('input').evaluateAll(fields =>
+        fields.map(f => [f.ariaLabel, f.value]))).toEqual([
+          ['B', 'draft 1'], ['A', 'draft 0'], ['New', ''], ['A', 'draft 2'],
+          ['control0', 'draft 4'], ['control1', 'draft 5'], ['small', 'draft 6'],
+        ]);
+      expect(await page.getByLabel('B', {exact: true}).evaluate(f =>
+        [document.activeElement === f, f.selectionStart, f.selectionEnd, f.selectionDirection]))
+        .toEqual([true, 1, 4, 'backward']);
+    });
+  });
+
   test('an auto popover dismisses visible and pending tooltips and receives Escape', async () => {
     const source = `component App:
   view:
@@ -136,292 +316,6 @@ component App:
     const {result} = build('shell-no-router', source, false, {'app.json':JSON.stringify(config)});
     expect(result.exitCode).toBe(1);
     expect(result.stdout.toString()).toContain('web_routes.client_shell');
-  });
-  function siblingSite(name, source, options = {}, dev = false) {
-    const manifest = {app: {id:'dev.exact.paths', name:'Paths'}, web_routes: {external_paths:['/docs'], ...options}};
-    const {result, out} = build(name, source, dev, {'app.json':JSON.stringify(manifest)});
-    const checked = Bun.spawnSync([cli, 'check', 'web', join(out, '..', 'app.contract'), '--json']);
-    for (const run of [checked, result]) expect(run.exitCode, run.stdout.toString()).toBe(0);
-    writeFileSync(out + '.json', result.stdout);
-    const readFile = file => readFileSync(join(out, file), 'utf8');
-    const {files, regions} = JSON.parse(result.stdout).result;
-    for (const {file} of files) if (file.endsWith('.html')) {
-      for (const [, attrs, code] of readFile(file).matchAll(/<script([^>]*)>([\s\S]*?)<\/script>/g)) {
-        if (attrs.includes('importmap')) continue;
-        const src = attrs.match(/src="([^"]+)"/)?.[1];
-        new Script(src ? readFile(src) : code, {filename: src || file});
-      }
-    }
-    const serve = regions && !regions.continuation ? null : staticPublication(out);
-    return async run => visit(null, run, async path => {
-      if (options.external_exact?.includes(path) || ['/docs/two', '/docs/intro', '/docs'].includes(path)) {
-        return new Response('<h1>Sibling</h1>', {headers:{'content-type':'text/html'}});
-      }
-      if (!serve) {
-        if (path === '/order') {
-          const body = readFile('order/index.html');
-          const boot = 'api=_boot(1,iu)';
-          if (!body.includes(boot)) throw Error('Expected a deferred boot');
-          return new Response(body.replace(boot, "sessionStorage.boot='yes';" + boot), {headers:{'content-type':'text/html'}});
-        }
-        const file = path === '/' ? 'index.html' : path.slice(1);
-        return files.some(row => row.file === file)
-          ? new Response(Bun.file(join(out, file))) : new Response(null, {status:404});
-      }
-      const {status, found} = await serve(path);
-      const type = path.endsWith('.js') ? 'text/javascript' : 'text/html';
-      return new Response(found?.body, {status, headers:{'content-type':type}});
-    });
-  }
-
-  test('external exact paths leave all three link forms to the browser beside local pages', async () => {
-    const paths = ['/', '/de', '/domain-extensions/statistics'];
-    const links = paths.map((path, i) => `      link href="${path}?a=%20#top":
-        text "Literal ${i}"
-      text "[Markdown ${i}](${path}#top)" markup="markdown"
-`).join('');
-    const site = siblingSite('exact-siblings', `routes nav:
-  lookup "/de/whois-lookup" render=build
-  domain "/domain-extensions/:tld" render=build pages=["com", "org"]
-  redirect "/old" -> lookup
-  notfound render=build
-component App:
-  state dest = "/old"
-  action change(value: string):
-    dest = value
-  action follow(url: string):
-    nav = go(nav, url)
-  view:
-    main navigationKey=top(nav).id.toString() navigate=follow:
-      h1 top(nav).name
-      input aria-label="Address" value=dest input=change
-      link href=dest:
-        text "Changed"
-      link href="/domain-extensions/com":
-        text "Domain"
-      link href="/old":
-        text "Redirect"
-${links}`, {external_paths:[], external_exact:paths});
-    await site(async (page, url) => {
-      const start = url.origin + '/de/whois-lookup';
-      const requests = [];
-      page.on('request', request => {
-        const {pathname} = new URL(request.url());
-        if (request.resourceType() === 'document' || paths.includes(pathname)) {
-          requests.push([request.resourceType(), pathname]);
-        }
-      });
-      for (const [i, path] of paths.entries()) {
-        for (const [name, suffix] of [
-          [`Literal ${i}`, '?a=%20#top'],
-          ['Changed', '?b=2#next'],
-          [`Markdown ${i}`, '#top'],
-        ]) {
-          requests.length = 0;
-          await page.goto(start);
-          if (name === 'Changed') await page.getByLabel('Address').fill(path + suffix);
-          await page.getByRole('link', {name, exact:true}).click();
-          expect(page.url()).toBe(url.origin + path + suffix);
-          expect(await page.locator('h1').innerText()).toBe('Sibling');
-          expect(requests).toEqual([['document', '/de/whois-lookup'], ['document', path]]);
-        }
-      }
-      await page.goto(start);
-      requests.length = 0;
-      for (const [name, path, heading] of [
-        ['Domain', '/domain-extensions/com', 'domain'],
-        ['Redirect', '/de/whois-lookup', 'lookup'],
-      ]) {
-        await page.getByRole('link', {name, exact:true}).click();
-        await page.getByRole('heading', {name:heading, exact:true}).waitFor();
-        expect(page.url()).toBe(url.origin + path);
-        expect(requests).toEqual([]);
-      }
-    });
-  }, 30000);
-
-  const shellSource = `routes nav:
-  home "/"
-  local "/local"
-  redirect "/old" -> local
-  notfound
-component App:
-  state dest = "/local"
-  action setDest(value: string):
-    dest = value
-  state part = "one"
-  action change:
-    part = "two"
-  action follow(url: string):
-    nav = go(nav, url)
-  view:
-    main navigationKey=top(nav).id.toString() navigate=follow:
-      h1 top(nav).name
-      button "Change" press=change
-      input aria-label="Address" value=dest input=setDest
-      link href=dest:
-        text "Computed"
-      link href="/old":
-        text "Local"
-`;
-
-  for (const [label, href, prefix, shell] of [
-    ['shell typo', 'typo', '/docs', true],
-    ['shell query', '?bogus=1', '/docs', true],
-    ['literal typo', 'typo', '/docs', false],
-    ['undeclared query', '?bogus=1', '/docs', false],
-    ['leading backslash', '\\\\docs?q=1#start', '/docs', false],
-    ['relative at canonical page', 'docs', '/docs', false],
-    ['relative at slash or index', 'docs', '/app/page/docs', false],
-  ]) test(`external paths preserve local checks for ${label}`, () => {
-    const source = shell ? shellSource + `      link href="${href}":
-        text "Read"
-` : `routes nav:
-  home "/" render=build
-  local "/local" render=build
-  page "/app/page" render=build
-  docs "/app/docs" render=build
-  notfound render=build
-component App:
-  view:
-    column:
-      h1 top(nav).name
-      if top(nav).name == "page":
-        link href="${href}":
-          text "Read"
-`;
-    const outcomes = [[], [prefix]].map(external_paths => {
-      const manifest = {app:{id:'dev.exact.paths',name:'Paths'},web_routes:{client_shell:shell,...(external_paths.length ? {external_paths} : {})}};
-      const {result,out} = build(label + external_paths.length, source, false, {'app.json':JSON.stringify(manifest)});
-      const check = Bun.spawnSync([cli, 'check', 'web', join(out, '..', 'app.contract'), '--json']);
-      const accepted = shell && href === '?bogus=1';
-      for (const run of [check, result]) expect(run.exitCode, run.stdout.toString()).toBe(accepted ? 0 : 1);
-      if (accepted) {
-        const routes = JSON.parse(readFileSync(join(out, 'routes.json')));
-        expect(routes.find(row => row.pattern === '/local').document).toBe('index.html');
-        expect(readFileSync(join(out, 'index.html'), 'utf8')).toContain('href="/?bogus=1"');
-      }
-      return [check, result].map(run => {
-        const messages = JSON.parse(run.stdout).findings.map(d => d.message);
-        if (!accepted) expect(messages.join()).toContain(shell ? 'Unreachable link /typo' : 'Unreachable link');
-        return messages;
-      });
-    });
-    expect(outcomes[1]).toEqual(outcomes[0]);
-  });
-
-  for (const dev of [false, true]) test(`external paths leave cross-origin click policy intact (dev=${dev})`, async () => {
-    const policy = dev ? 'press=change' : 'window="reuse"';
-    const site = siblingSite('window-' + dev, `routes nav:
-  home "/"
-  local "/local"
-  notfound${dev ? " render=build" : ""}
-component App:
-  state changed = false
-  action change:
-    changed = true
-  action follow(url: string):
-    nav = go(nav, url)
-  view:
-    main navigationKey=top(nav).id.toString() navigate=follow:
-      h1 top(nav).name
-      link href="https://other.example/docs" ${policy}:
-        text "Other"
-      link href="/docs" ${policy}:
-        text "Sibling"
-`, {client_shell: !dev}, dev);
-    await site(async (page, url) => {
-      await page.goto(url.href);
-      // Observe the handler's decision before allowing a popup or leaving the test server.
-      const cancelled = await page.evaluate(dev => Array.from(document.links, a => {
-        let cancelled;
-        (dev ? a : document).addEventListener('click', event => {
-          cancelled = event.defaultPrevented;
-          event.preventDefault();
-        }, {once:true});
-        a.click();
-        return cancelled;
-      }), dev);
-      expect(cancelled).toEqual([true, false]);
-    });
-  });
-
-  for (const deferred of [true, false]) test(`external paths skip activation and prefetch on sibling presses (deferred=${deferred})`, async () => {
-    const file = deferred ? 'fixtures/storefront/app.contract' : 'routes/cold-visit.contract';
-    const local = deferred ? 'Order Direct' : 'Detail';
-    const target = deferred ? '/order' : '/detail';
-    const source = readFileSync(join(import.meta.dir, '..', file), 'utf8')
-      .replace('component ColdVisit:', '  notfound render=build\ncomponent ColdVisit:')
-      .replace(/^( +)link href="\/(order|detail)"/m, '$1link href="/docs/intro":\n$1  text "Sibling"\n$&');
-    const site = siblingSite('deferred-' + deferred, source);
-    await site(async (page, url) => {
-      const errors = [], requests = [];
-      page.on('pageerror', error => errors.push(error.message));
-      page.on('request', request => requests.push(new URL(request.url()).pathname));
-      const ready = async () => {
-        if (!deferred) await page.evaluate('import(regionPress).then(() => {})');
-        expect(errors).toEqual([]);
-        requests.length = 0;
-      };
-      if (deferred) {
-        await page.goto(url.origin + '/order');
-        await page.getByRole('link', {name:'Sibling'}).press('Enter', {timeout:3000});
-        await page.waitForURL(url.origin + '/docs/intro', {timeout:3000});
-        expect(await page.evaluate(() => sessionStorage.boot)).toBeUndefined();
-      }
-      await page.goto(url.href);
-      await ready();
-      await page.getByText('Sibling', {exact:true}).click();
-      expect(page.url()).toBe(url.origin + '/docs/intro');
-      expect(requests).toEqual(['/docs/intro']);
-      await page.goBack();
-      await ready();
-      await page.getByText(local, {exact:true}).click();
-      await page.getByTestId(deferred ? 'order-page' : 'update').waitFor();
-      expect(new URL(page.url()).pathname).toBe(target);
-      expect(requests.some(path => path.startsWith('/regions/'))).toBe(true);
-      expect(requests).not.toContain(target);
-      expect(errors).toEqual([]);
-    });
-  });
-
-  test('external paths leave literal and changing links to the browser', async () => {
-    const source = shellSource + `      link href="/docs?from=home#start" press=change:
-        text "Literal"
-      link href=\`/docs/\${part}?from=app#next\`:
-        text "Changing"
-`;
-    const site = siblingSite('siblings', source, {client_shell:true});
-    await site(async (page, url) => {
-      const requests = [];
-      page.on('request', request => {
-        if (request.resourceType() === 'document') requests.push(new URL(request.url()).pathname);
-      });
-      for (const [name, path] of [['Literal','/docs?from=home#start'], ['Changing','/docs/two?from=app#next']]) {
-        await page.goto(url.href);
-        if (name === 'Changing') await page.getByText('Change', {exact:true}).click();
-        await page.getByText(name, {exact:true}).click();
-        expect(page.url()).toBe(url.origin + path);
-        expect(await page.locator('h1').innerText()).toBe('Sibling');
-      }
-      await page.goto(url.href);
-      await page.getByText('Local').click();
-      expect(await page.locator('h1').innerText()).toBe('local');
-      expect(new URL(page.url()).pathname).toBe('/local');
-      expect(requests).toEqual(['/','/docs','/','/docs/two','/']);
-      for (const [raw, href] of [['/docs/.. #start','/#start'], ['/docs #start','/docs#start'], ['/docs/x:/../../typo','/typo']]) {
-        await page.goto(url.href);
-        await page.getByLabel('Address').fill(raw);
-        const link = page.getByRole('link', {name:'Computed'});
-        expect(await link.getAttribute('href')).toBe(href);
-        await link.click();
-        expect(page.url()).toBe(url.origin + href);
-        expect(requests.at(-1)).toBe('/');
-      }
-      const missing = await page.goto(url.origin + '/unknown');
-      expect(missing.status()).toBe(404);
-      expect(await page.locator('h1').innerText()).toBe('notfound');
-    });
   });
   test('a reserved literal cannot be generated for another named route', () => {
     const manifest = {app:{id:'dev.exact.path',name:'Path'},web_routes:{reserved_literals:true,client_shell:true}};
@@ -800,7 +694,7 @@ component App:
         expect(await slash()).toBe(true);
       });
     });
-    test(`an unfocused client shell sends keys to its route host (dev=${dev})`, async () => {
+    test(`a client shell sends keys to its route host outside modal dialogs (dev=${dev})`, async () => {
       const source = `routes nav:
   home "/"
     item "/items/:id"
@@ -814,12 +708,20 @@ component App:
       stopPropagation()
   action write(k: string, event: KeyboardEvent):
     last = last + k
+    if k == "q":
+      close("options")
+  action mark(k: string, event: KeyboardEvent):
+    if k == "b":
+      last = last + "."
   action choose:
     last = "selected"
   view:
     main navigationKey=top(nav).id.toString() navigate=follow keycapture=capture keydown=write:
       text last testId="keys"
       button "Focus"
+      column keyup=write:
+        dialog id="options" aria-label="Options" keycapture=mark keydown=write:
+          button "Apply" keyup=mark
       link href="/items/1" press=choose:
         text "Select"
 `;
@@ -833,6 +735,19 @@ component App:
         await page.getByRole('button').focus();
         await page.keyboard.press('z');
         expect(await read(page,'keys')).toBe('!w!!z');
+        const dialog = page.getByRole('dialog', {includeHidden:true});
+        await dialog.evaluate(node => node.showModal());
+        await page.keyboard.press('b');
+        expect(await read(page,'keys')).toBe('!w!!z.b.');
+        await page.keyboard.press('q');
+        expect(await read(page,'keys')).toBe('!w!!z.b.q');
+        // WebKit can send the release to the button after the dialog closes.
+        await dialog.locator('button').dispatchEvent('keyup', {key:'q'});
+        expect(await read(page,'keys')).toBe('!w!!z.b.q');
+        await dialog.evaluate(node => node.show());
+        await dialog.getByRole('button').press('c');
+        expect(await read(page,'keys')).toBe('!w!!z.b.q!ccc');
+        await dialog.evaluate(node => node.close());
         await page.getByRole('link', {name:'Select'}).click();
         expect(await read(page,'keys')).toBe('selected');
         expect(page.url()).toBe(url.href);
@@ -935,7 +850,7 @@ component App:
         if entry.name == "home":
           column testId="list" navigationKey=entry.id.toString() navigationSplit=(viewport.width >= 769 ? size.toString() : "none"):
             button "Show" press=show
-            button "Resize" visibility="visible" testId="resize" press=resize
+            button "Resize" visibility="visible" background-color="#ff00ff" testId="resize" press=resize
             column navigationSplit="placeholder" testId="empty":
               text "Select an item"
         if entry.name == "item":
@@ -970,9 +885,18 @@ component App:
         await page.evaluate(() => new Promise(requestAnimationFrame));
         expect(await notes.evaluate(el => el.scrollTop)).toBe(80);
         expect((await detail.boundingBox()).x).toBe(360);
+        // The child keeps its layout box even when the pane suppresses paint and input.
+        const painted = async () => countMagentaPixels(await page.screenshot());
+        expect(await painted()).toBeGreaterThan(100);
         await page.setViewportSize({width:480,height:640});
         await list.waitFor({state:'hidden'});
-        expect(await page.getByTestId('resize').isVisible()).toBe(false);
+        expect(await painted()).toBe(0);
+        expect(await page.getByTestId('resize').evaluate(button => {
+          const {x, y, width, height} = button.getBoundingClientRect();
+          const hit = document.elementFromPoint(x + width / 2, y + height / 2);
+          button.focus();
+          return {pointer:button.contains(hit), focus:button.matches(':focus')};
+        })).toEqual({pointer:false, focus:false});
         expect(new URL(page.url()).pathname).toBe('/items/123');
         expect(await detail.isVisible()).toBe(true);
         await page.setViewportSize({width:1200,height:640});
@@ -1066,6 +990,107 @@ component App:
         expect(await probes.count()).toBe(0);
       }, path => path.startsWith('/assets/session.') ? new Response(Bun.file(join(out,path))) : undefined);
     });
+    test(`Duo Lab keeps guest document edges separate from sheet padding (dev=${dev})`, () =>
+      duoGuest(build, visit, dev));
+
+    test(`Web Owners keeps the composer above the tab bar and the sheet independent (dev=${dev})`, async () => {
+      const edges = 'padding-top="var(--exact-safe-area-inset-top, 1px)" padding-right="var(--exact-safe-area-inset-right, 1px)" padding-bottom="var(--exact-safe-area-inset-bottom, 1px)" padding-left="var(--exact-safe-area-inset-left, 1px)"';
+      const source = `routes nav:
+  home "/"
+  sheet "/sheet"
+component App:
+  state note = ""
+  action write(value: string):
+    note = value
+  action follow(url: string):
+    nav = go(nav, url)
+  action show:
+    nav = push(nav, "/sheet")
+  view:
+    main navigationKey=top(nav).id.toString() navigate=follow viewport-fit="cover" height="100dvh" display="flex" flex-direction="column":
+      for entry in stack(nav) key=entry.id:
+        if entry.name == "home":
+          column navigationKey=entry.id.toString() testId="route" role="tabpanel" id="messages" --exact-safe-area-inset-bottom="0px" flex=1 min-height=0 display="flex" flex-direction="column":
+            scroll flex=1 min-height=0:
+              box testId="edges" ${edges}
+              button "Show sheet" press=show
+            row testId="composer" padding=8 padding-bottom="calc(8px + var(--exact-keyboard-inset-bottom, 0px))":
+              input aria-label="Message" value=note input=write
+        if entry.name == "sheet":
+          column navigationKey=entry.id.toString() navigationPresentation="modal" navigationDetent="large":
+            column testId="sheet" ${edges}:
+              text "Sheet edges"
+      row role="tablist" testId="bar" padding-bottom="var(--exact-safe-area-inset-bottom, 1px)":
+        button "Messages" role="tab" aria-controls="messages" aria-selected=true
+`;
+      const config = {name:'Owners',app:{id:'dev.exact.owners',name:'Owners'},web_mounted_references:true,web_routes:{client_shell:true}};
+      const {result,out} = build(`owners-${dev}`,source,dev,{'app.json':JSON.stringify(config)});
+      expect(result.exitCode,result.stdout.toString()).toBe(0);
+      for (const engine of ['webkit','chromium']) {
+        const host = await suiteBrowser(engine);
+        try {
+          await visit(readFileSync(join(out,'index.html'),'utf8'), async (page,url) => {
+            const [top,right,bottom,left] = engine === 'chromium' ? [47,13,34,19] : [0,0,0,0];
+            if (engine === 'chromium') {
+              const cdp = await page.context().newCDPSession(page);
+              await cdp.send('Emulation.setSafeAreaInsetsOverride',{insets:{top,right,bottom,left}});
+            }
+            await page.setViewportSize({width:390,height:800});
+            await page.goto(url.href);
+            const padding = id => page.getByTestId(id).evaluate(node => {
+              const s = getComputedStyle(node);
+              return [s.paddingTop,s.paddingRight,s.paddingBottom,s.paddingLeft].map(parseFloat);
+            });
+            const field = page.getByLabel('Message');
+            await field.fill('Keep this draft');
+            const checkComposer = async extra => {
+              expect(await padding('edges')).toEqual([top,right,0,left]);
+              expect((await padding('bar'))[2]).toBe(bottom);
+              expect((await padding('composer'))[2]).toBe(8+extra);
+              const bar = await page.getByTestId('bar').boundingBox();
+              for (const id of ['composer','route']) {
+                const rect = await page.getByTestId(id).boundingBox();
+                expect(rect.y+rect.height).toBeCloseTo(bar.y,1);
+              }
+              expect(bar.y+bar.height).toBeCloseTo(page.viewportSize().height,1);
+              expect(await field.inputValue()).toBe('Keep this draft');
+            };
+            await checkComposer(0);
+            await page.setViewportSize({width:390,height:520});
+            await checkComposer(0);
+            // A desktop browser has no overlay keyboard. Change the CSS input only.
+            const route = page.getByTestId('route');
+            await route.evaluate(node => node.style.setProperty('--exact-keyboard-inset-bottom','216px'));
+            await checkComposer(216);
+            expect(await field.evaluate(node => node === document.activeElement)).toBe(true);
+            await route.evaluate(node => node.style.removeProperty('--exact-keyboard-inset-bottom'));
+            expect(await field.evaluate(node => node === document.activeElement)).toBe(true);
+            await checkComposer(0);
+            await page.getByRole('button',{name:'Show sheet'}).click();
+            const dialog = page.getByRole('dialog');
+            await dialog.waitFor();
+            for (const [width,height] of [[390,520],[951,800],[390,800]]) {
+              await page.setViewportSize({width,height});
+              const rect = await dialog.boundingBox();
+              expect(rect.y).toBeGreaterThanOrEqual(top);
+              if (width === 390) {
+                expect(rect.y+rect.height).toBeCloseTo(height,1);
+                expect(await padding('sheet')).toEqual([0,right,bottom,left]);
+              } else {
+                expect(rect.y+rect.height).toBeLessThan(height-bottom);
+                expect(await padding('sheet')).toEqual([0,0,0,0]);
+              }
+            }
+            await page.keyboard.press('Escape');
+            await page.getByTestId('sheet').waitFor({state:'detached'});
+            await checkComposer(0);
+          }, path => path.startsWith('/assets/') ? new Response(Bun.file(join(out,path))) : undefined, host);
+        } finally {
+          await host.close();
+        }
+      }
+    });
+
     test(`a bound split yields to modal sheets (dev=${dev})`, async () => {
       const source = `routes nav:
   home "/"
@@ -1084,15 +1109,20 @@ component App:
     if k == "Enter":
       preventDefault()
       nav = open(nav, "/?saved=yes")
+  action dismiss(k: string, event: KeyboardEvent):
+    if k == "Escape":
+      close("notice")
   view:
     main navigationKey=top(nav).id.toString() navigationBack="back" navigate=follow keydown=enter:
+      dialog id="notice" aria-label="Notice" keydown=dismiss:
+        button "OK"
       for entry in stack(nav) key=entry.id:
         if entry.name == "home":
           column testId="list" navigationKey=entry.id.toString() navigationSplit=(viewport.width >= 800 ? "330" : "none"):
             text searchParam(entry, "saved")
             button "Show" press=show
         if entry.name == "add":
-          column navigationKey=entry.id.toString() navigationPresentation=(entry.name == "add" ? "modal" : "") navigationDetent=(viewport.width >= 1000 ? "fit-content large" : viewport.width == 700 ? "medium large" : "large"):
+          column backgroundMaterial="sidebar" navigationKey=entry.id.toString() navigationPresentation=(entry.name == "add" ? "modal" : "") navigationDetent=(viewport.width >= 1000 ? "fit-content large" : viewport.width == 700 ? "medium large" : "large"):
             box testId="edges" padding-top="var(--exact-safe-area-inset-top)" padding-right="var(--exact-layout-margins-inset-right)" padding-bottom="var(--exact-safe-area-inset-bottom)" padding-left="var(--exact-safe-area-inset-left)"
             box testId="override" --exact-safe-area-inset-top="7px" padding-top="var(--exact-safe-area-inset-top)"
             input aria-label="Name" autofocus=true keydown=save testId="entry"
@@ -1107,6 +1137,8 @@ component App:
         const dialog = page.getByRole('dialog');
         expect(await dialog.getAttribute('aria-modal')).toBe('true');
         expect((await dialog.boundingBox()).height).toBeLessThan(100);
+        // A sheet keeps its opaque ground under a material.
+        expect(await dialog.evaluate(node => getComputedStyle(node).backgroundColor)).toBe('rgb(255, 255, 255)');
         expect(await page.getByTestId('list').getAttribute('inert')).toBe('');
         await page.setViewportSize({width:480,height:640});
         await page.waitForSelector('[navigationdetent=large]');
@@ -1145,6 +1177,11 @@ component App:
         await page.setViewportSize({width:480,height:640});
         await page.waitForSelector('[navigationdetent=large]');
         expect(await edges()).toEqual([0,13,34,19]);
+        const notice = page.locator('#notice');
+        await notice.evaluate(node => node.showModal());
+        await page.keyboard.press('Escape');
+        expect(await notice.isVisible()).toBe(false);
+        expect(new URL(page.url()).pathname).toBe('/add');
         await page.keyboard.press('Escape');
         await dialog.waitFor({state:'hidden'});
         expect(new URL(page.url()).pathname).toBe('/');

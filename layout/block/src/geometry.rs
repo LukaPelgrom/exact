@@ -27,6 +27,20 @@ pub(crate) fn block_margins(
     }
     resolve_margins(style, basis, calc).map(physical_sides)
 }
+/// The distance from the container's start edge to a horizontal ltr box: its start
+/// margin, or its automatic margins' share of the room it leaves (CSS 2 §10.3.3).
+#[inline]
+pub(super) fn margin_start(s: &BoxStyle, m: LayoutSides, inner: U, width: U) -> U {
+    if s.margin[3] != LengthValue::Auto {
+        return m.left;
+    }
+    let spare = ((inner - m.right).max(Z) - width).max(Z);
+    if s.margin[1] == LengthValue::Auto {
+        U::from_raw(spare.raw() / 2)
+    } else {
+        spare
+    }
+}
 #[inline]
 pub(super) fn plain_align(a: GridAlignment) -> bool {
     matches!(
@@ -35,15 +49,23 @@ pub(super) fn plain_align(a: GridAlignment) -> bool {
     )
 }
 
+/// Unlike `normal`, `stretch` fixes the width of a box with a ratio, which only the
+/// general solver does.
+pub(super) fn unaligned(a: GridAlignment) -> bool {
+    matches!(
+        a,
+        GridAlignment::Standard(AlignSelf::Auto | AlignSelf::Normal)
+    )
+}
+
 /// Placement inputs shared by cold block layout and incremental row reuse.
 #[inline]
 pub(super) fn plain_placement(s: &BoxStyle) -> bool {
-    !s.rendered_legend
+    s.part != Some(BoxPart::RenderedLegend)
         && s.float == FloatSide::None
         && s.clear == ClearSide::None
         && s.writing == Writing::default()
-        && !s.margin.contains(&LengthValue::Auto)
-        && plain_align(s.grid_item.justify_self)
+        && unaligned(s.grid_item.justify_self)
 }
 
 pub(crate) fn join(a: MarginStrut, b: MarginStrut) -> MarginStrut {
@@ -71,7 +93,7 @@ pub fn positioned(s: &BoxStyle) -> bool {
 /// floats. The parent can also isolate it, for example as a flex item.
 pub fn separate(s: &BoxStyle) -> bool {
     positioned(s)
-        || s.rendered_legend
+        || s.part == Some(BoxPart::RenderedLegend)
         || s.float != FloatSide::None
         // CSS Box Alignment 3 §5.1: a block container with content
         // alignment establishes an independent formatting context.
@@ -155,6 +177,16 @@ pub struct Metrics {
     contained_block: Option<U>,
 }
 impl Metrics {
+    /// Whether a box of this height whose content is measured has the height its style or
+    /// its parent gave it.
+    #[inline]
+    pub(super) fn block_proof(&self, height: U) -> HeightProof {
+        if self.definite[1] && self.size[1] == Some(height) {
+            HeightProof::Definite
+        } else {
+            HeightProof::Measured
+        }
+    }
     /// The border-box block bounds resolved in this layout offer.
     pub(crate) fn block_bounds(&self) -> [U; 2] {
         [self.min[1], self.max[1]]
@@ -180,6 +212,11 @@ impl Metrics {
         }
     }
     fn fill_available_inline(&mut self, space: &ConstraintSpace) {
+        // An orthogonal offer limits the content fit. Only a fixed
+        // assignment can stretch the box before measuring its content.
+        if space.orthogonal_flow {
+            return;
+        }
         if let (None, Available::Definite(width)) = (self.size[0], space.available[0]) {
             self.size[0] = Some(self.clamp(0, width));
             self.definite[0] = true;
@@ -193,7 +230,7 @@ impl Metrics {
         s: &BoxStyle,
         sp: &ConstraintSpace,
     ) -> Result<(), UnitDiagnostic> {
-        let Some(r) = AspectRatio::preferred(s.aspect_ratio)? else {
+        let Some(r) = s.preferred_ratio()? else {
             return Ok(());
         };
         let edges = self.edges;
@@ -218,10 +255,10 @@ impl Metrics {
         }) {
             self.size[1] = Some(block);
             self.definite[1] |= self.definite[0];
-        } else if let [Some(w), None] = self.size {
+        } else if let ([Some(w), None], false) = (self.size, sp.ignore_own_size[1]) {
             self.size[1] = Some(self.clamp(1, raw(w, 1)));
             self.definite[1] = self.definite[0];
-            self.grows[1] = s.automatic_content_minimum(1);
+            self.grows[1] = sp.ratio_block_grows_to_content(s);
         }
         Ok(())
     }
@@ -308,7 +345,7 @@ impl Metrics {
         }
     }
     fn inline_transfer(&self, style: &BoxStyle) -> Result<Option<InlineTransfer>, UnitDiagnostic> {
-        Ok(AspectRatio::preferred(style.aspect_ratio)?.map(|ratio| {
+        Ok(style.preferred_ratio()?.map(|ratio| {
             InlineTransfer::new(style, ratio, self.edges, self.size[1], self.block_bounds())
         }))
     }
@@ -332,12 +369,6 @@ impl Metrics {
             self.inline_transfer(style)?
                 .map_or(content_border, |fit| fit.apply(content_border))
         };
-        let limits = content_border.inline_limits(
-            style,
-            [self.min[0], self.max[0]],
-            None,
-            space.ignore_own_bounds[0],
-        );
         let preferred = if space.ignore_own_size[0] {
             None
         } else {
@@ -348,7 +379,13 @@ impl Metrics {
         } else {
             space.border_size(style, 0, style.size[0], self.edges[0], calc)?
         };
-        Ok(content_border.constrained(limits, preferred, specified))
+        Ok(content_border.contribution(
+            style,
+            [self.min[0], self.max[0]],
+            space.ignore_own_bounds[0],
+            preferred,
+            specified,
+        ))
     }
     pub(crate) fn resolve_natural_width(
         &self,
@@ -357,7 +394,7 @@ impl Metrics {
         calc: &CalcTable,
         intrinsic: MinMaxSizes,
     ) -> Result<(U, bool), UnitDiagnostic> {
-        if !style.uses_intrinsic_keyword(0) {
+        if !space.orthogonal_flow && !style.uses_intrinsic_keyword(0) {
             let w = if space.available[0] == Available::MinContent {
                 intrinsic.min_content
             } else {
@@ -435,10 +472,15 @@ impl Metrics {
     pub fn can_collapse_end(&self) -> bool {
         self.edges[1] == self.start.y && self.size[1].is_none()
     }
+    /// Whether a box of this height ends where its content does, not at a limit.
+    pub fn ends_at(&self, height: U, cursor: LayoutSum) -> bool {
+        height == cursor.saturate_to_unit().max(self.edges[1])
+    }
     /// An intrinsic height limit measures content as for an automatic
     /// height. The actual height still governs which margins pass out.
     pub(crate) fn measures_end_margin(&self) -> bool {
-        self.edges[1] != self.start.y || (self.size[1].is_some() && !self.content_limits.any())
+        self.edges[1] != self.start.y
+            || (self.size[1].is_some() && !self.content_limits.any() && !self.grows[1])
     }
     pub fn empty(&self) -> bool {
         self.edges[1] == Z && self.used(1, Z) == Z
@@ -494,7 +536,7 @@ impl crate::MeasuredBlockFrame {
         let style = ctx.tree.style(n);
         let calc = ctx.tree.calc_table();
         let parent_writing = ctx.tree.style(ctx.node).writing;
-        let m = sides(style.margin, self.metrics.inner(0), calc)?;
+        let m = sides(style.margin, self.inline_basis(), calc)?;
         let [m_inline, _] = crate::logical::physical_axis_sides(parent_writing, m);
         // Reapplying the preferred width loses a replaced leaf's cyclic
         // maximum or a table's column minimums.
@@ -533,7 +575,7 @@ impl crate::MeasuredBlockFrame {
         }
         let mut outer = self.intrinsic_child_contribution(ctx, n, v)?;
         let parent = ctx.tree.style(ctx.node);
-        if style.rendered_legend && self.metrics.size[0].is_none() {
+        if style.part == Some(BoxPart::RenderedLegend) && self.metrics.size[0].is_none() {
             // The anonymous content box measures percentage padding against
             // zero. Only the legend uses the fieldset's resolved padding.
             let fixed_edges = box_edges(parent, Some(Z), ctx.tree.calc_table())?[0];
@@ -599,27 +641,18 @@ pub(crate) fn try_answer_empty_block(
     let width = metrics.used(0, Z);
     let height = metrics.used(1, Z);
     let size = LayoutSize { width, height };
-    let proof = if metrics.size[1].is_some_and(|h| h == height) && metrics.definite[1] {
-        HeightProof::Definite
-    } else {
-        HeightProof::Measured
-    };
     let id = ctx.arena.insert(Fragment {
         node: ctx.node,
         key: ctx.key.unwrap(),
         size,
         padding: metrics.padding,
         border: s.border,
-        overflow: LayoutRect {
-            width,
-            height,
-            ..Default::default()
-        },
+        overflow: border_box(size),
         bfc_block_offset: Some(
             sp.bfc_offset
                 .map_or(sp.margin_strut.positive + sp.margin_strut.negative, |p| p.y),
         ),
-        proof,
+        proof: metrics.block_proof(height),
         provisional: ctx.provisional,
         ..Default::default()
     });

@@ -24,6 +24,8 @@ private final class MacInspector {
     let field = editor?.isFieldEditor == true ? editor?.delegate as? NSTextField : nil
     let selection = field == nil ? nil : editor?.selectedRange()
     let target = (field as NSView?) ?? responder
+    // Detaching a field can discard its editor’s draft without ending the edit.
+    if field != nil { from.makeFirstResponder(nil) }
     parent.addSubview(page)
     guard target.window === to, !target.isHiddenOrHasHiddenAncestor,
       to.makeFirstResponder(target)

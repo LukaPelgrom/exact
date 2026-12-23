@@ -70,18 +70,18 @@ pub fn escape_inline_style(raw: &str) -> String {
     out
 }
 
-/// Emits the live `$image` guard from the shared cross-host scheme table.
-pub fn image_runtime_js() -> String {
-    let schemes = allowed_schemes_pattern(UrlSink::ImageSrc, &[]);
+/// Emits the live `$image` guard from the shared cross-host scheme table and `custom` schemes.
+pub fn image_runtime_js(custom: &[&str]) -> String {
+    let schemes = allowed_schemes_pattern(UrlSink::ImageSrc, custom);
     let data = RASTER_DATA_IMAGE_PATTERN;
     format!(
         r#"function $image(s){{if(typeof s!='string'||/\p{{Cc}}|^ *[/\\]{{2}}/u.test(s)||/^ *[^/?#\\:]*:/.test(s)&&!/^ *(?:(?:{schemes}):|{data})/i.test(s))throw Error('imageSource needs http, https or a relative browser URL');return s;}}"#
     )
 }
 
-/// Emits the live `$media` guard from the shared cross-host scheme table.
-pub fn media_runtime_js() -> String {
-    let schemes = allowed_schemes_pattern(UrlSink::MediaSrc, &[]);
+/// Emits the live `$media` guard from the shared cross-host scheme table and `custom` schemes.
+pub fn media_runtime_js(custom: &[&str]) -> String {
+    let schemes = allowed_schemes_pattern(UrlSink::MediaSrc, custom);
     format!(
         r#"function $media(s){{if(typeof s!='string'||/\p{{Cc}}|^ *[/\\]{{2}}/u.test(s)||/^ *[^/?#\\:]*:/.test(s)&&!/^ *(?:{schemes}):/i.test(s))throw Error('media src needs http, https or a relative browser URL');return s;}}"#
     )

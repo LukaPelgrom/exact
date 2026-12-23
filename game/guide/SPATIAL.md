@@ -2,6 +2,26 @@
 
 # Spatial physics and pictures
 
+Use these with a game from [Write a game](../GUIDE.md).
+
+- [Build a compound and drive its load](#build-a-compound-and-drive-its-load): several colliders in one body, and a joint.
+- [Seal a mesh or hull](#seal-a-mesh-or-hull): check collision geometry and store it in the world.
+- [Light a native view](#light-a-native-view): calibrated light rigs and the effects that follow them.
+- [Cull static scenery per view](#cull-static-scenery-per-view): draw only what each camera can see.
+- [Lower the world resolution and keep the HUD sharp](#lower-the-world-resolution-and-keep-the-hud-sharp): scale the 3D picture alone.
+- [Draw a ripple at a world position](#draw-a-ripple-at-a-world-position): a post effect that reads depth.
+- [Share one mesh between near and distant views](#share-one-mesh-between-near-and-distant-views): two index ranges in one buffer.
+- [Pack static meshes for delivery](#pack-static-meshes-for-delivery): smaller model bakes.
+- [Catch a character walking in place](#catch-a-character-walking-in-place): test progress along a route.
+- [Layer a gesture over a run](#layer-a-gesture-over-a-run): two clips on one skeleton.
+- [Make a 3D scene look great](#make-a-3d-scene-look-great): lighting presets, shapes and effects.
+- [See which surfaces a post effect reaches](#see-which-surfaces-a-post-effect-reaches): paint the affected pixels.
+- [Compare several shots from one replay](#compare-several-shots-from-one-replay): grouped captures.
+- [Find the closest pass in an animation](#find-the-closest-pass-in-an-animation): clearance between moving parts.
+- [Check a boot between ticks](#check-a-boot-between-ticks): sample a joint during a tick.
+- [Draw a cable between two animated characters](#draw-a-cable-between-two-animated-characters): follow two joints each frame.
+- [Check the delivered pixels](#check-the-delivered-pixels): assert on a native screenshot.
+
 ## Build a compound and drive its load
 
 A body owns one entity per collider. For a deck and a rail, make two `BodyShape` values, offset the rail in the root's frame, and pass both to one `spawn_body`. With `exact_game_physics_3d` imported as `physics`, the placements look like this.
@@ -410,10 +430,10 @@ to check its pixels, resizes and target lifetimes.
 ## Draw a ripple at a world position
 
 This post effect draws a ring that expands across visible surfaces for one
-second after an impact. Use it with a perspective lens. Dividing the near
-distance by `depth.x` gives the distance along the camera's forward axis.
-To measure along a unit ray, multiply by the length of the ray that advances
-one unit along that axis. The difference grows towards the edges of the view.
+second after an impact. With `GLOBALS` set, `post_world_ray(point, depth.x)`
+returns the pixel's ray in world space: its `origin`, unit `direction` and
+`distance` to the first surface. It works with perspective and orthographic
+lenses and with `Lens::with_shift`.
 
 ```rust
 use exact_game_core::{components, Data};
@@ -439,27 +459,11 @@ impl Effect for Ripple {
         out.vec4(self.impact);
     }
     const WGSL: &'static str = r#"
-struct Ray { eye: vec3f, direction: vec3f, distance: f32 }
-
-fn scene_ray(point: vec2f, depth: f32) -> Ray {
-    let m = transpose(exact_globals.view_proj);
-    let x = m[0].xyz;
-    let y = m[1].xyz;
-    let w = m[3].xyz;
-    let axes = mat3x3f(cross(y, w), cross(w, x), cross(x, y));
-    let basis = axes * (1.0 / dot(x, axes[0]));
-    let eye = basis * -vec3f(m[0].w, m[1].w, m[3].w);
-    let ndc = (point - 0.5) * vec2f(2.0, -2.0);
-    let ray = basis * vec3f(ndc, 1.0);
-    let scale = length(ray);
-    return Ray(eye, ray / scale, scale * m[2].w / depth);
-}
-
 fn effect(colour: vec4f, depth: vec4f, size: vec2f, point: vec2f, p: array<vec4f, 8>) -> vec4f {
     let age = p[0].x - p[1].w;
     if (depth.x == 0.0 || age < 0.0 || age >= 1.0) { return colour; }
-    let ray = scene_ray(point, depth.x);
-    let hit = ray.eye + ray.direction * ray.distance;
+    let ray = post_world_ray(point, depth.x);
+    let hit = ray.origin + ray.direction * ray.distance;
     let offset = abs(distance(hit, p[1].xyz) - age * 2.0);
     let ring = 1.0 - smoothstep(0.02, 0.08, offset);
     return vec4f(colour.rgb + vec3f(ring * (1.0 - age)), colour.a);
@@ -476,16 +480,87 @@ to its post producer. Import `exact_game_post::ViewPost` and call
 Pass the impact's world position and its start time in simulation seconds.
 Use `start = -1.0` for an empty slot.
 
-`scene_ray` inverts the clip X, Y and W rows together so it also works with
-`Lens::with_shift`. Skip sky pixels before dividing by depth. For an orthographic
-lens, follow the [aerial effect](../post/src/aerial.wgsl) and start each ray at
-its pixel on the near plane.
+The ray starts on the near plane, so `distance` is measured from there. An
+orthographic lens has its near plane 1000 metres behind the camera. In the sky
+`depth.x` is 0 and `distance` is `1e9`. An effect that needs only the
+direction can leave `DEPTH` unset, and a `.lit()` view then keeps no depth
+texture for it.
+
+Call `post_world_ray` directly from `effect` or a step's fragment function. A
+shader that nests calls more than four deep can crash some mobile drivers. The
+`post_` names belong to the engine.
+
+For fog or a light volume, integrate from 0 to `distance` along the ray and stop
+there, so that a wall hides what stands behind it.
 
 When a new impact replaces an old one, `Step` keeps the old position and start
 time together until phase one. Blending that slot would draw a ring between
 the two hits. Keep the clock on `Blend` so each ring expands between ticks.
 For overlapping rings, use up to seven stepped fields alongside the clock
 in the eight available slots. Reuse an expired slot first.
+
+This effect draws three rings. For each further one, up to seven, add a struct
+field, its `SnippetField`, an `out.vec4` call and a `ring` call that reads the
+next slot:
+
+```rust
+use exact_game_core::{components, Data};
+use exact_game_post::{Effect, ParameterKind, Parameters, Post, SnippetField};
+
+#[derive(Clone, Copy, Debug, PartialEq, Data)]
+struct Ripples {
+    seconds: f32,
+    first: [f32; 4],
+    second: [f32; 4],
+    third: [f32; 4],
+}
+components! { looks: [Ripples], }
+
+impl Effect for Ripples {
+    const NAME: &'static str = "ripples";
+    const DEPTH: bool = true;
+    const GLOBALS: bool = true;
+    const FIELDS: &'static [SnippetField] = &[
+        SnippetField { name: "seconds", blend: ParameterKind::Blend },
+        SnippetField { name: "first", blend: ParameterKind::Step },
+        SnippetField { name: "second", blend: ParameterKind::Step },
+        SnippetField { name: "third", blend: ParameterKind::Step },
+    ];
+    fn parameters(&self, out: &mut Parameters) {
+        out.f32(self.seconds);
+        out.vec4(self.first);
+        out.vec4(self.second);
+        out.vec4(self.third);
+    }
+    const WGSL: &'static str = r#"
+fn ring(hit: vec3f, seconds: f32, impact: vec4f) -> f32 {
+    let age = seconds - impact.w;
+    if (age < 0.0 || age >= 1.0) { return 0.0; }
+    let offset = abs(distance(hit, impact.xyz) - age * 2.0);
+    return (1.0 - smoothstep(0.02, 0.08, offset)) * (1.0 - age);
+}
+fn effect(colour: vec4f, depth: vec4f, size: vec2f, point: vec2f, p: array<vec4f, 8>) -> vec4f {
+    if (depth.x == 0.0) { return colour; }
+    let ray = post_world_ray(point, depth.x);
+    let hit = ray.origin + ray.direction * ray.distance;
+    let seconds = p[0].x;
+    let rings = ring(hit, seconds, p[1])
+        + ring(hit, seconds, p[2])
+        + ring(hit, seconds, p[3]);
+    return vec4f(colour.rgb + vec3f(rings), colour.a);
+}
+"#;
+}
+
+let _ = Post::new().effect::<Ripples>();
+```
+
+Read each slot once in `effect`, with a constant index, and pass the `vec4f` to
+your helpers. Copying `p`, or reading it at an index computed at run time, can
+make the GPU keep the whole array in slow memory. This applies in `effect` and
+in its helpers. A test effect drew 12 rings around each of seven impacts at
+1920×1080 on an Apple M5 Pro. Its pass took 8.5 ms with a helper that copied
+`p` for each number, and 1.7 ms with each slot read once.
 
 ## Share one mesh between near and distant views
 
@@ -817,11 +892,12 @@ selects, temporarily use its blend weight to tint the scene magenta.
 Capture the same tick and camera angle with each mask.
 
 For example, take a custom `Effect` that reads depth and computes each
-pixel's world position, as in the [aerial effect](../post/src/aerial.wgsl).
+pixel's world position from `post_world_ray`, as in the
+[ripple](#draw-a-ripple-at-a-world-position). Name that position `world`.
 This example uses Y up and paving within 5 cm of zero. The cross product
 of changes in position across neighbouring pixels estimates the surface
 normal. Compute it before branching on depth so all neighbours take part.
-Keep `world` finite even for sky pixels, then exclude them from the mask.
+The position is finite even for sky pixels, so exclude them from the mask.
 
 ```wgsl
 let face = cross(dpdx(world), dpdy(world));
@@ -1037,7 +1113,7 @@ world Y as `t` goes from 0 to 1. Both ends stay on the grips.
 
 ## Check the delivered pixels
 
-A scenario can check an entity's projected size with `Look::entity(entity, 0).inside_view().at_least(width, height)`. Attach the game's producers to its renderer as in [chapter 13 of Write a game](../GUIDE.md#13-testing-a-game). To check actual pixels as well, pass a normal held command to the native runner.
+A scenario can check an entity's projected size with `Look::entity(entity, 0).inside_view().at_least(width, height)`. Attach the game's producers to its renderer as in [Testing a game](../GUIDE.md#13-testing-a-game). To check actual pixels as well, pass a normal held command to the native runner.
 
 ```rust
 use exact_game_core::Game;
@@ -1046,19 +1122,22 @@ use exact_game_native::{held, Command, Options};
 fn check_parcel<G: Game>(options: &Options<G>, input: &str, parcel: [u32; 2]) -> Result<(), String> {
     let flags = ["--held", "--ticks", "231", "--input", input, "--screenshot", "delivery.png"];
     let command = Command::parse(flags.map(String::from))?;
-    let (_world, drawn) = held::run(options, &command)?;
+    let (mut world, drawn) = held::run(options, &command)?;
     let [width, height] = drawn.report.pixels;
-    let rgba = drawn.picture.expect("screenshot requested");
+    let rgba = drawn.picture.as_deref().expect("screenshot requested");
     assert_eq!(rgba.len(), (width * height * 4) as usize);
     let [x, y] = parcel;
     assert!(x < width && y < height);
     let i = (4 * (y * width + x)) as usize;
     let [r, g, b] = [rgba[i], rgba[i + 1], rgba[i + 2]];
     assert!(r > 170 && r > g.saturating_add(30) && g > b.saturating_add(25), "gold parcel");
+    held::write(&command, &mut world, &drawn)?;
     Ok(())
 }
 ```
 
-Choose a pixel inside the expected parcel at the held viewport size. The first return value gives access to the same simulation through `sim()`. Check the colour of the parcel and its carrier in a region around their destination, and the carrier's absence at its starting location. The runner returns the readback in memory. The CLI's separate write step writes the PNG.
+Choose a pixel inside the expected parcel at the held viewport size. Check the colour of the parcel and its carrier in a region around their destination, and the carrier's absence at its starting location. Use `world.sim()` to inspect the same simulation.
+
+`held::run` returns the pixels in memory. Borrow them with `as_deref()` so `held::write` can still use `drawn` to write `delivery.png` in the current folder. Omit `held::write` if you only want to check the pixels. It also writes the files for `--report`, `--frames` and `--save`. The command line calls it after every held run.
 
 On Linux, “no adapter” can mean the Vulkan loader or driver is missing from the process's search path. An existing software Vulkan installation also works headlessly. Put its loader directory on `LD_LIBRARY_PATH` and point `VK_ICD_FILENAMES` at its ICD JSON for the run.

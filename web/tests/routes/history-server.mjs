@@ -51,7 +51,7 @@ export function serve(site, config = {}) {
     anchor: evictionAnchor,
     code: "matrix.evictRegion=name=>{regionLoads.delete(name);return regionViews.delete(name);};",
   } : config.seed === 'forget-link' ? {
-    anchor:'routeInput(destination,owner);', code:'traversing=false;', before:true,
+    anchor:'routeInput(destination,owner);}catch', code:'traversing=false;', before:true,
   } : config.chunkSeed;
   const chunk = probe && seedChunk(site, regions[probe.module ?? 'continuation'],
     source => attachProbe(source, probe.anchor, probe.code, probe.before, probe.name));

@@ -1,6 +1,186 @@
 use super::*;
 use crate::seeds::HARNESS;
 
+const TRACKS: &str = r#"<link rel="stylesheet" href="/fonts/ahem.css">
+    <style>
+      .grid { display:grid; position:relative; width:fit-content; place-content:start; font:10px/1 Ahem }
+      .vertical { writing-mode:vertical-lr }
+    </style>
+    <body onload="document.fonts.ready.then(() => { change(); })">
+    <div id="first" class="grid"><div id="across">AAA BB CC D</div></div>
+    <div id="second" class="grid"><div id="down" class="vertical">AAA BB CC D</div></div>"#;
+
+const MEASURE: &str = r#"<script>
+    setup({explicit_done:true});
+    function tracks(id, rows, columns) {
+        var grid = document.getElementById(id);
+        grid.style.gridTemplateRows = rows;
+        grid.style.gridTemplateColumns = columns;
+    }
+    function measure(data) {
+        var item = document.getElementById(data.id);
+        item.setAttribute("data-expected-width", data.width);
+        item.setAttribute("data-expected-height", data.height);
+        checkLayout(".grid", false);
+    }
+    function change() {
+        tracks("first", "none", "fit-content(30px)");
+        measure({id:"across", width:"30", height:"40"});
+        tracks("first", "none", "fit-content(60px)");
+        measure({id:"across", width:"60", height:"20"});
+        tracks("second", "fit-content(30px)", "none");
+        measure({id:"down", width:"40", height:"30"});
+        tracks("second", "fit-content(60px)", "none");
+        measure({id:"down", width:"20", height:"60"});
+        done();
+    }
+</script>"#;
+
+#[test]
+fn fit_content_track_edits_recheck_the_previous_grids_too() {
+    for script in [
+        MEASURE.to_string(),
+        MEASURE.replace("setup({explicit_done:true});", ""),
+    ] {
+        let run = fixture(TRACKS, &script, HARNESS);
+        assert!(matches!(run.outcome, Outcome::Matched), "{:?}", run.outcome);
+        let r = run.reading;
+        assert_eq!(
+            (r.calls, r.harness_tests, r.elements, r.expectations),
+            (4, 8, 6, 12)
+        );
+    }
+    for (before, after, got) in [
+        ("width:\"30\"", "width:\"31\"", "30"),
+        ("height:\"20\"", "height:\"21\"", "20"),
+        ("height:\"30\"", "height:\"31\"", "30"),
+        ("width:\"20\"", "width:\"21\"", "20"),
+    ] {
+        let run = fixture(TRACKS, &MEASURE.replace(before, after), HARNESS);
+        assert!(matches!(run.outcome, Outcome::Differs(d) if d.got == got));
+    }
+    let stale = MEASURE.replace(
+        "tracks(\"second\", \"fit-content(30px)\"",
+        "tracks(\"first\", \"none\", \"fit-content(30px)\"); tracks(\"second\", \"fit-content(30px)\"",
+    );
+    let run = fixture(TRACKS, &stale, HARNESS);
+    assert!(matches!(run.outcome, Outcome::Differs(d)
+        if d.attribute == "data-expected-width" && d.expected == "60" && d.got == "30"));
+}
+
+#[test]
+fn a_track_series_needs_expectations_on_each_call_and_every_selected_grid() {
+    let extra = format!(r#"{TRACKS}<div class="grid"></div>"#);
+    refuse(&extra, MEASURE, "unchecked target");
+    let first = MEASURE.split("tracks(\"second\"").next().unwrap();
+    refuse(
+        TRACKS,
+        &format!("{first}done(); }}</script>"),
+        "unchecked target",
+    );
+    let no_checks = MEASURE.replace(
+        "tracks(\"first\", \"none\", \"fit-content(30px)\");",
+        "checkLayout('.grid', false);",
+    );
+    refuse(TRACKS, &no_checks, "unchecked target");
+    let empty = MEASURE.replace(r#"width:"20", height:"60""#, r#"width:"", height:"""#);
+    refuse(TRACKS, &empty, "unchecked target");
+    let partial = MEASURE
+        .replace(
+            "function change()",
+            r##"function finish(data) {
+                var item = document.getElementById(data.id);
+                item.setAttribute("data-expected-width", data.width);
+                checkLayout("#second", false);
+            }
+            function change()"##,
+        )
+        .replace("done();", r#"finish({id:"down", width:"20"}); done();"#);
+    refuse(TRACKS, &partial, "unchecked target");
+    refuse(
+        &TRACKS.replace("id=\"down\"", "id=\"down\" data-expected-wdith=\"30\""),
+        MEASURE,
+        "expectation data-expected-wdith",
+    );
+}
+
+#[test]
+fn pending_grids_need_stable_positions_under_the_body() {
+    for page in [
+        TRACKS.replace("position:relative", "position:static"),
+        TRACKS.replace("position:relative", "position:relative; margin:1px"),
+        TRACKS.replace("position:relative", "position:relative; float:left"),
+        TRACKS.replace("<div id=\"second\"", "<section><div id=\"second\"") + "</section>",
+    ] {
+        refuse(&page, MEASURE, "unchecked target");
+    }
+}
+
+#[test]
+fn later_track_checks_need_room_for_the_progress_line() {
+    let height = |h| TRACKS.replace("display:grid;", &format!("display:grid; height:{h}px;"));
+    // A 566 px body, two 8 px margins and the 18 px status line fit exactly.
+    admit(&height(283), MEASURE);
+    refuse(&height(284), MEASURE, "scrollbar geometry");
+}
+
+#[test]
+fn staged_template_changes_cannot_restyle_the_appended_log() {
+    for rule in [
+        "#log { display:none }",
+        "#log { width:900px }",
+        "body { line-height:600px }",
+    ] {
+        refuse(
+            &TRACKS.replace("</style>", &format!("{rule}</style>")),
+            MEASURE,
+            "unchecked target",
+        );
+    }
+}
+
+#[test]
+fn a_named_grid_handler_can_declare_completion_before_its_helpers() {
+    let page = r#"<body onload="resizeGrid()">
+        <div id="board" style="display:grid"><div data-expected-width="40"></div></div>"#;
+    let script = r#"<script>
+        setup({explicit_done:true});
+        function resize(track) {
+            var board = document.getElementById("board");
+            board.style.gridTemplateColumns = track;
+            checkLayout('#board', false);
+        }
+        function resizeGrid() { resize("40px"); done(); }
+    </script>"#;
+    admit(page, script);
+    for edit in [
+        script.replace("true", "false"),
+        script.replace("true", "true,timeout_multiplier:2"),
+        script.replace("});\n        function", "})function"),
+        script.replace("done();", ""),
+        script.replace("setup(", "setup({explicit_done:true});setup("),
+    ] {
+        refuse(page, &edit, "script");
+    }
+    let setup = "<script>setup({explicit_done:true});</script>";
+    refuse(page, &format!("{setup}{script}"), "script order");
+}
+
+#[test]
+fn a_named_handler_cannot_hide_an_arbitrary_setup_argument() {
+    let page = r#"<body onload="setWidth()">
+        <div id="t" data-expected-width="40" data-expected-height="0"></div>"#;
+    let script = r#"<script>setup({explicit_done:true});
+        function setWidth() { t.style.width = "40px"; checkLayout('#t'); }
+    </script>"#;
+    admit(page, script);
+    refuse(
+        page,
+        &script.replace("{explicit_done:true}", "t.style.height='90px'"),
+        "script",
+    );
+}
+
 #[test]
 fn flexible_rows_follow_changes_in_height_definiteness() {
     let page = r#"<style>

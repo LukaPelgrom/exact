@@ -5,6 +5,21 @@ use windows::Win32::{
     System::{DataExchange::*, Memory::*, Ole::CF_UNICODETEXT},
 };
 
+#[cfg(any(feature = "text-drag", feature = "field-drop"))]
+pub(crate) const DRAG_BYTES: usize = 64 * 1024;
+
+#[cfg(any(feature = "text-drag", feature = "field-drop"))]
+pub(crate) fn drag_format() -> windows::Win32::System::Com::FORMATETC {
+    use windows::Win32::System::Com::*;
+    FORMATETC {
+        cfFormat: CF_UNICODETEXT.0,
+        dwAspect: DVASPECT_CONTENT.0,
+        lindex: -1,
+        tymed: TYMED_HGLOBAL.0 as u32,
+        ..Default::default()
+    }
+}
+
 const TEXT: u32 = CF_UNICODETEXT.0 as u32;
 const MAX_UNITS: usize = 8 * 1024 * 1024;
 
@@ -50,6 +65,18 @@ fn lf(units: impl Iterator<Item = u16>) -> impl Iterator<Item = u16> {
 /// Copy Unicode text, including the case where a chunk ends between CR and LF.
 /// The caller owns the window and decides whether the input may write.
 pub fn write<'a>(hwnd: HWND, chunks: impl Iterator<Item = &'a str> + Clone) -> Result<()> {
+    let block = unicode(chunks)?;
+    unsafe {
+        // Finish allocation and conversion before disturbing the clipboard.
+        let _clipboard = Clipboard::open(hwnd)?;
+        EmptyClipboard()?;
+        SetClipboardData(TEXT, Some(HANDLE(block.0)))?;
+        std::mem::forget(block);
+        Ok(())
+    }
+}
+
+pub(crate) fn unicode<'a>(chunks: impl Iterator<Item = &'a str> + Clone) -> Result<Owned<HGLOBAL>> {
     let mut size = 1;
     for unit in lf(chunks.clone().flat_map(str::encode_utf16)) {
         size += 1 + usize::from(unit == 10);
@@ -76,12 +103,7 @@ pub fn write<'a>(hwnd: HWND, chunks: impl Iterator<Item = &'a str> + Clone) -> R
             }
             Ok(())
         })?;
-        // Finish allocation and conversion before disturbing the clipboard.
-        let _clipboard = Clipboard::open(hwnd)?;
-        EmptyClipboard()?;
-        SetClipboardData(TEXT, Some(HANDLE(block.0)))?;
-        std::mem::forget(block);
-        Ok(())
+        Ok(block)
     }
 }
 
@@ -98,31 +120,46 @@ pub fn paste(hwnd: HWND, multiline: bool) -> Result<Option<String>> {
             return Ok(None);
         }
         let block = HGLOBAL(GetClipboardData(TEXT)?.0);
-        // GlobalSize includes any padding beyond the text terminator.
-        let size = (GlobalSize(block) / 2).min(MAX_UNITS);
-        if size == 0 {
-            return Err(E_INVALIDARG.into());
-        }
-        locked(block, |data| {
-            let data = std::slice::from_raw_parts(data, size);
-            let end = data.iter().position(|&u| u == 0).ok_or(E_INVALIDARG)?;
-            // Each non-ASCII UTF-16 unit can need up to two extra UTF-8 bytes.
-            let wide = data[..end].iter().filter(|&&u| u >= 128).count();
-            let mut text = String::with_capacity(end + 2 * wide);
-            let mut cr = false;
-            for ch in char::decode_utf16(data[..end].iter().copied()) {
-                let ch = ch.map_err(|_| E_INVALIDARG)?;
-                if ch != '\r' && ch != '\n' {
-                    text.push(ch);
-                } else if multiline && !(cr && ch == '\n') {
-                    text.push('\n');
-                }
-                cr = ch == '\r';
-            }
-            Ok(text)
-        })?
+        decode(block, multiline, MAX_UNITS)?
     };
     Ok((!text.is_empty()).then_some(text))
+}
+
+#[cfg(feature = "clipboard-paste")]
+unsafe fn decode(block: HGLOBAL, multiline: bool, units: usize) -> Result<String> {
+    // GlobalSize includes any padding beyond the text terminator.
+    let size = (GlobalSize(block) / 2).min(units);
+    if size == 0 {
+        return Err(E_INVALIDARG.into());
+    }
+    locked(block, |data| {
+        let data = std::slice::from_raw_parts(data, size);
+        let end = data.iter().position(|&u| u == 0).ok_or(E_INVALIDARG)?;
+        // Each non-ASCII UTF-16 unit can need up to two extra UTF-8 bytes.
+        let wide = data[..end].iter().filter(|&&u| u >= 128).count();
+        let mut text = String::with_capacity(end + 2 * wide);
+        let mut cr = false;
+        for ch in char::decode_utf16(data[..end].iter().copied()) {
+            let ch = ch.map_err(|_| E_INVALIDARG)?;
+            if ch != '\r' && ch != '\n' {
+                text.push(ch);
+            } else if multiline && !(cr && ch == '\n') {
+                text.push('\n');
+            }
+            cr = ch == '\r';
+        }
+        Ok(text)
+    })
+}
+
+#[cfg(feature = "field-drop")]
+pub(crate) unsafe fn dropped(block: HGLOBAL) -> Result<String> {
+    // Each LF can arrive as a CRLF pair. Include the terminator.
+    let text = decode(block, true, 2 * DRAG_BYTES + 1)?;
+    if text.is_empty() || text.len() > DRAG_BYTES {
+        return Err(E_INVALIDARG.into());
+    }
+    Ok(text)
 }
 
 #[cfg(feature = "fields")]

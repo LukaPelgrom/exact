@@ -36,9 +36,10 @@ component NativeReaders:
       text `Hover ${hoverCount} ${inside}` width=325 height=34
       text `Touch ${touched}` width=325 height=34
       button "Open prompt" command="show-modal" commandfor="prompt" width=180 height=44
-      input value="Initial" aria-label="Unread literal" width=180 height=32
-      input aria-label="Unread unbound" width=180 height=32
-      input value="Initial" readonly=false aria-label="Authored editable" width=180 height=32
+      input value="Initial" aria-label="Unread literal" width=(180 + touched) height=32
+      input aria-label="Unread unbound" width=(180 + touched) height=32
+      input value=`${touched}` aria-label="Unread computed" width=(180 + touched) height=32
+      input value="Initial" readonly=false aria-label="Authored editable" width=(180 + touched) height=32
       dialog id="prompt" role="alertdialog" aria-label="Prompt":
         text "Enter a value."
         input keydown=keyDown

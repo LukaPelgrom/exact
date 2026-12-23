@@ -6,23 +6,45 @@ use gtk4::{Adjustment, Overlay, ScrolledWindow, Viewport};
 
 // The ground can be as wide as an overflowing image. Feeding its
 // allocation back into layout prevents the next page from shrinking.
+// Also sync root scroll-to-focus with GTK's live adjustment bounds so fitting
+// pages skip the 200 ms no-op animation while growing pages and shrinking
+// windows reveal focus.
 pub(super) fn watch_size(
     port: &ScrolledWindow,
     notify: impl Fn(i32, i32) + 'static,
 ) -> Rc<dyn Fn()> {
-    let viewport = port.downgrade();
-    let report: Rc<dyn Fn()> = Rc::new(move || {
-        if let Some(port) = viewport.upgrade() {
-            let w = port.hadjustment().page_size() as i32;
-            let h = port.vadjustment().page_size() as i32;
-            if w > 0 && h > 0 {
-                notify(w, h);
+    let vp = port.child().and_downcast::<Viewport>();
+    vp.iter().for_each(|v| v.set_scroll_to_focus(false));
+    // The adjustments own these callbacks, so the callbacks hold them weakly.
+    let axes = [port.hadjustment(), port.vadjustment()];
+    let weak = [&axes[0], &axes[1]].map(|a| a.downgrade());
+    let live = move || Some([weak[0].upgrade()?, weak[1].upgrade()?]);
+    let (view, both) = (vp.map(|v| v.downgrade()), live.clone());
+    let sync = move |_: &Adjustment| {
+        let view = view.as_ref().and_then(|w| w.upgrade());
+        let Some((vp, axes)) = view.zip(both()) else {
+            return;
+        };
+        let scroll = axes.iter().any(|a| a.upper() > a.page_size());
+        if vp.is_scroll_to_focus() != scroll {
+            vp.set_scroll_to_focus(scroll);
+            if let Some(w) = scroll.then(|| vp.root()?.focus()).flatten() {
+                if w.is_ancestor(&vp) {
+                    vp.scroll_to(&w, None);
+                }
             }
         }
+    };
+    let report: Rc<dyn Fn()> = Rc::new(move || {
+        let size = live().map(|axes| axes.map(|a| a.page_size() as i32));
+        if let Some([w, h]) = size.filter(|size| size.iter().all(|&v| v > 0)) {
+            notify(w, h);
+        }
     });
-    for axis in [port.hadjustment(), port.vadjustment()] {
+    for axis in axes {
         let report = report.clone();
         axis.connect_page_size_notify(move |_| report());
+        axis.connect_changed(sync.clone());
     }
     report
 }

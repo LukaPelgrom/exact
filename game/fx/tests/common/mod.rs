@@ -142,8 +142,8 @@ pub fn digest() -> u64 {
         ring.restore(Some(Tick(tick)));
         ring.sample(Tick(tick), Tick(tick), Pose::IDENTITY, 65536, false);
         for record in ring.payload() {
-            for bytes in record.chunks_exact(4) {
-                hash = word_digest(hash, u32::from_le_bytes(bytes.try_into().unwrap()));
+            for bytes in record.as_chunks::<4>().0 {
+                hash = word_digest(hash, u32::from_le_bytes(*bytes));
             }
         }
     }
@@ -165,8 +165,8 @@ pub fn digest() -> u64 {
         trail.sample(Tick(tick), pose, false);
         if [101, 102, 200].contains(&tick) {
             for record in ring.payload().into_iter().chain(trail.payload()) {
-                for bytes in record.chunks_exact(4) {
-                    hash = word_digest(hash, u32::from_le_bytes(bytes.try_into().unwrap()));
+                for bytes in record.as_chunks::<4>().0 {
+                    hash = word_digest(hash, u32::from_le_bytes(*bytes));
                 }
             }
         }

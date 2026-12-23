@@ -1,5 +1,9 @@
 use super::*;
-use exact_engine_api::{ScrollMeasurement, SegmentRect};
+use exact_engine_api::{
+    ControllerMargins, ScrollMeasurement, SegmentRect, SheetGeometry, WindowFrames,
+};
+
+const NO_BANDS: NativeReport<'static> = NativeReport::chain(&[]);
 
 impl<const DATA: bool, const EDITS: bool, const ROUTES: bool, const SELECT: u32>
     CoreEngine<DATA, EDITS, ROUTES, SELECT>
@@ -42,11 +46,7 @@ where
             return Verdict::AppRefused;
         }
         let guide = if let Some(g) = guide {
-            let env = exact_core::layout_seam::LayoutEnv {
-                safe_area: [g.top, g.right, g.bottom, g.left],
-                ..Default::default()
-            };
-            let Some(edges) = env.safe_area_units() else {
+            let Some(edges) = LayoutEnv::edges_units(inset_edges(g)) else {
                 return Verdict::AppRefused;
             };
             Some(edges)
@@ -177,7 +177,12 @@ where
 
     /// Supply a mounted route's allocation, or withdraw it to resume projected sizing.
     pub fn update_owner(&mut self, owner: ContentOwnerId, report: Option<OwnerSample>) -> Verdict {
-        self.report_owner(owner, report, None, None, None, &[])
+        #[cfg(exact_host_appkit)]
+        let report = report.map(|mut sample| {
+            sample.safe_area = window::clearance(sample.safe_area);
+            sample
+        });
+        self.report_owner(owner, report, None, None, None, NO_BANDS)
     }
 
     /// Accept a sheet's allocation and its presentation hierarchy together.
@@ -185,25 +190,9 @@ where
         &mut self,
         owner: ContentOwnerId,
         report: OwnerSample,
-        g: exact_engine_api::SheetGeometry,
+        g: SheetGeometry,
     ) -> Verdict {
-        use super::window::band;
-        let edges = |s: SafeAreaInsets| [s.top, s.right, s.bottom, s.left];
-        // The sheet's pane is also its content view and window root.
-        let pane = Some(edges(report.safe_area));
-        let chain = [
-            band(0, g.pane, pane),
-            band(1, g.presenter, Some(edges(g.presenter_safe))),
-            band(2, g.session, Some(edges(g.session_safe))),
-            band(3, g.pane, pane),
-            band(4, g.pane, pane),
-            band(6, g.pane, Some(edges(g.content))),
-            band(7, g.display, (g.has_screen == 1).then_some(edges(g.screen))),
-        ];
-        if g.has_screen > 1 || !exact_core_plan::NativeBand::valid_chain(&chain) {
-            return Verdict::AppRefused;
-        }
-        self.report_owner(owner, Some(report), None, None, None, &chain)
+        self.appkit_owner(owner, report, g, None)
     }
 
     /// An embedded column has a split parent and shares the document window.
@@ -212,27 +201,48 @@ where
         &mut self,
         owner: ContentOwnerId,
         report: OwnerSample,
-        g: exact_engine_api::SheetGeometry,
-        frames: exact_engine_api::WindowFrames,
+        g: SheetGeometry,
+        frames: WindowFrames,
     ) -> Verdict {
-        use super::window::band;
-        let edges = |s: SafeAreaInsets| [s.top, s.right, s.bottom, s.left];
-        let root = Some(edges(frames.content_safe));
+        self.appkit_owner(owner, report, g, Some(frames))
+    }
+
+    fn appkit_owner(
+        &mut self,
+        owner: ContentOwnerId,
+        mut report: OwnerSample,
+        g: SheetGeometry,
+        column: Option<WindowFrames>,
+    ) -> Verdict {
+        use window::band;
+        // The sheet's pane is also its content view and window root.
+        let (content, root, pane, parent) = match column {
+            Some(f) => (f.content, f.content_safe, g.pane_safe, 0),
+            None => (g.pane, report.safe_area, report.safe_area, 1),
+        };
         let mut chain = [
-            band(0, g.pane, Some(edges(g.pane_safe))),
-            band(0, g.presenter, Some(edges(g.presenter_safe))),
-            band(2, g.session, Some(edges(g.session_safe))),
-            band(3, frames.content, root),
-            band(4, frames.content, root),
-            band(6, frames.content, Some(edges(g.content))),
-            band(7, g.display, (g.has_screen == 1).then_some(edges(g.screen))),
+            band(0, g.pane, Some(pane)),
+            band(parent, g.presenter, Some(g.presenter_safe)),
+            band(2, g.session, Some(g.session_safe)),
+            band(3, content, Some(root)),
+            band(4, content, Some(root)),
+            band(6, content, Some(g.content)),
+            band(7, g.display, (g.has_screen == 1).then_some(g.screen)),
         ];
-        chain[0].kinds = 8;
-        chain[1].kinds = 4;
-        if g.has_screen > 1 {
+        if column.is_some() {
+            chain[0].kinds = 8;
+            chain[1].kinds = 4;
+        }
+        let native = NativeReport {
+            auxiliary: (g.has_screen == 1 && g.reads_auxiliary).then_some(&g.auxiliary),
+            ..NativeReport::chain(&chain)
+        };
+        if g.has_screen > 1 || !native.valid_appkit() {
             return Verdict::AppRefused;
         }
-        self.update_controller_chain(owner, report, None, [0.; 2], Default::default(), &chain)
+        report.safe_area = window::clearance(report.safe_area);
+        let margins = column.map(|_| [0.; 2].into());
+        self.report_owner(owner, Some(report), None, margins, None, native)
     }
 
     /// Report physical occupancy in the mounted controller's own coordinates.
@@ -242,7 +252,7 @@ where
         report: Option<OwnerSample>,
         keyboard: f32,
     ) -> Verdict {
-        self.report_owner(owner, report, Some(keyboard), None, None, &[])
+        self.report_owner(owner, report, Some(keyboard), None, None, NO_BANDS)
     }
 
     /// Install the local margin of an inset list before opening the session.
@@ -262,7 +272,8 @@ where
         keyboard: Option<f32>,
         minimum: [f32; 2],
     ) -> Verdict {
-        self.report_owner(owner, Some(report), keyboard, Some(minimum), None, &[])
+        let margins = Some(minimum.into());
+        self.report_owner(owner, Some(report), keyboard, margins, None, NO_BANDS)
     }
 
     /// Submit the measured regions with the same allocation and keyboard sample.
@@ -287,14 +298,34 @@ where
         regions: exact_engine_api::LayoutRegions,
         chain: &[exact_core_plan::NativeBand],
     ) -> Verdict {
-        if !exact_core_plan::NativeBand::valid_chain(chain) {
+        let native = NativeReport::chain(chain);
+        self.update_controller_native(owner, report, keyboard, minimum, regions, native)
+    }
+
+    pub fn update_controller_native(
+        &mut self,
+        owner: ContentOwnerId,
+        report: OwnerSample,
+        keyboard: Option<f32>,
+        minimum: impl Into<ControllerMargins>,
+        regions: exact_engine_api::LayoutRegions,
+        chain: NativeReport<'_>,
+    ) -> Verdict {
+        if !chain.valid() {
             return Verdict::AppRefused;
         }
         let bands = regions.units();
         if regions.present && bands.is_none() {
             return Verdict::AppRefused;
         }
-        self.report_owner(owner, Some(report), keyboard, Some(minimum), bands, chain)
+        self.report_owner(
+            owner,
+            Some(report),
+            keyboard,
+            Some(minimum.into()),
+            bands,
+            chain,
+        )
     }
 
     fn report_owner(
@@ -302,25 +333,24 @@ where
         owner: ContentOwnerId,
         report: Option<OwnerSample>,
         keyboard: Option<f32>,
-        minimum: Option<[f32; 2]>,
+        minimum: Option<ControllerMargins>,
         regions: Option<[[i32; 4]; 5]>,
-        chain: &[exact_core_plan::NativeBand],
+        chain: NativeReport<'_>,
     ) -> Verdict {
         let next = if let Some(sample) = report {
             if sample.cover > 1 {
                 return Verdict::AppRefused;
             }
-            let a = sample.safe_area;
             let Some(mut block) = exact_core_plan::OwnerBlock::from_points(
                 sample.width,
                 sample.height,
-                [a.top, a.right, a.bottom, a.left],
+                inset_edges(sample.safe_area),
                 sample.cover == 1,
             ) else {
                 return Verdict::AppRefused;
             };
             block.regions = regions;
-            if let Some(widths) = chain.first().and_then(|b| b.bar_widths()) {
+            if let Some(widths) = chain.bands.first().and_then(|b| b.bar_widths()) {
                 block.bar = widths;
             }
             if let Some(height) = keyboard {
@@ -329,7 +359,13 @@ where
                 }
                 block.keyboard = Some((f64::from(height) * 64. + 0.5) as i32);
             }
-            if let Some(sides) = minimum {
+            if let Some(margins) = minimum {
+                let sides = [margins.left, margins.right];
+                let Ok(top) = exact_core::layout_seam::point_units(margins.first_section_top)
+                else {
+                    return Verdict::AppRefused;
+                };
+                block.first_section_top = top;
                 if sides
                     .iter()
                     .any(|&v| !v.is_finite() || v < 0. || v > sample.width)
@@ -368,7 +404,7 @@ where
         #[cfg(exact_native)]
         let dialog = snapshot
             .row::<exact_scene::Dialog>(owner.node)
-            .is_some_and(|(row, _)| row.kind == 1);
+            .is_some_and(|(row, _)| matches!(row.kind, 1 | 3));
         #[cfg(not(exact_native))]
         let dialog = false;
         #[cfg(exact_native)]
@@ -388,14 +424,16 @@ where
         );
         // A transparent bar releases only the top edge of a bound scroller.
         #[cfg(exact_native)]
-        let scroll_bar = minimum.and_then(|_| {
-            let (bar, _) = snapshot.row::<exact_scene::Chrome>(owner.node)?;
-            crate::native::content_scroll_bar(bar)
-        });
+        let binding = crate::publish::scroll_binding(
+            &reader,
+            minimum
+                .and_then(|_| snapshot.row::<exact_scene::Chrome>(owner.node))
+                .map(|(bar, _)| bar),
+        );
         #[cfg(not(exact_native))]
-        let scroll_bar = None;
+        let binding = (None, None);
         let Ok(changed) =
-            session.update_owner(slot, next, modal_route, resize_content, scroll_bar, dialog)
+            session.update_owner(slot, next, modal_route, resize_content, binding, dialog)
         else {
             return Verdict::CommitRefused;
         };

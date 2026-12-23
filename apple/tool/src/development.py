@@ -20,12 +20,14 @@ LIMIT = 2 * 1024 * 1024
 
 
 class Refusal(Exception):
-    pass
+    def __init__(self, field, fix=None):
+        super().__init__(field)
+        self.fix = fix or f"Check {field} for this development build."
 
 
-def require(ok, field):
+def require(ok, field, fix=None):
     if not ok:
-        raise Refusal(field)
+        raise Refusal(field, fix)
 
 
 def run(field, program, *args, data=b""):
@@ -112,6 +114,11 @@ def grants(profile, required, device, now):
             require(isinstance(grant, str) and permits(grant, value), field)
         elif key == "aps-environment":
             require(value == grant == "development", field)
+        elif key == "com.apple.developer.applesignin":
+            require(value == grant == ["Default"], field,
+                    "Enable Sign in with Apple for the App ID. Regenerate the development "
+                    f'provisioning profile with {key} = ["Default"] and build again. '
+                    "Use --unsigned if this build does not need to sign in.")
         elif key == "get-task-allow":
             require(value is True, field)
         elif key in ("keychain-access-groups", "com.apple.developer.associated-domains"):
@@ -120,7 +127,9 @@ def grants(profile, required, device, now):
                 value = [v.replace(PREFIX, prefix) for v in value]
                 require(strings(grant) and all(any(permits(p, v) for p in grant) for v in value), field)
             else:
-                require(grant == "*" or strings(grant) and all("*" in grant or v in grant for v in value), field)
+                require(grant == "*" or strings(grant) and all("*" in grant or v in grant for v in value),
+                        field, "Enable Associated Domains for the App ID and regenerate the development "
+                        "profile to cover every domain in host.ios.associatedDomains.")
         else:
             raise Refusal(field)
         result[key] = value
@@ -218,7 +227,7 @@ def main():
         inputs = json.load(sys.stdin)
         answer = sign(**inputs) if "bundle" in inputs else prepare(**inputs)
     except Refusal as error:
-        answer = dict(refused=f"Check {error} for this development build.")
+        answer = dict(refused=error.fix)
     except Exception:
         answer = dict(refused="Check the signing files and Xcode tools.")
     json.dump(answer, sys.stdout)

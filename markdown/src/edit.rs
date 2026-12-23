@@ -66,20 +66,28 @@ impl Edit {
     /// The source with the replacements applied.
     pub fn apply(&self, source: &str) -> String {
         let offsets = Offsets::new(source);
-        let mut out = String::with_capacity(source.len());
-        let mut at = 0;
-        for (range, text) in &self.replacements {
-            let bytes = offsets.range8(*range);
-            out.push_str(&source[at..bytes.start]);
-            out.push_str(text);
-            at = bytes.end;
-        }
-        out.push_str(&source[at..]);
-        out
+        let reps = self
+            .replacements
+            .iter()
+            .map(|(r, t)| (offsets.range8(*r), t.as_str()));
+        replace(source, 0..source.len(), reps)
     }
 }
 
+fn replace<'a>(source: &str, scope: B, reps: impl Iterator<Item = (B, &'a str)>) -> String {
+    let mut out = String::with_capacity(scope.len());
+    let mut at = scope.start;
+    for (range, text) in reps {
+        out.push_str(&source[at..range.start]);
+        out.push_str(text);
+        at = range.end;
+    }
+    out.push_str(&source[at..scope.end]);
+    out
+}
+
 /// Replacements in bytes, and the selection in the new text's bytes.
+#[derive(Default)]
 struct Draft {
     reps: Vec<(B, String)>,
     selection: Option<B>,
@@ -215,20 +223,19 @@ fn code_span(content: &str, ticks: usize, padded: bool) -> (String, String) {
 
 fn inline(source: &str, sel: B, kind: u8, marker: &str) -> Draft {
     let analysis = analyze_selection(source, &sel);
-    let formats = analysis.constructs.iter().filter(|c| c.kind == kind);
+    let formats = || analysis.constructs.iter().filter(|c| c.kind == kind);
     // A caret toggles the innermost format. A range can include its delimiters.
-    let inside = formats
-        .clone()
+    let inside = formats()
         .filter(|c| {
             let r = if sel.is_empty() { &c.inner } else { &c.outer };
             r.start <= sel.start && sel.end <= r.end
         })
         .min_by_key(|c| c.outer.len());
     let mut remove: Vec<_> = inside.into_iter().collect();
-    if remove.is_empty() && !sel.is_empty() && formats.clone().next().is_some() {
+    if remove.is_empty() && !sel.is_empty() && formats().next().is_some() {
         let samples = crate::selection::samples(source, &sel, &analysis);
         if samples.iter().all(|s| s.0 & kind != 0) {
-            remove.extend(formats.filter(|c| c.inner.start < sel.end && sel.start < c.inner.end));
+            remove.extend(formats().filter(|c| c.inner.start < sel.end && sel.start < c.inner.end));
         }
     }
     if !remove.is_empty() {
@@ -256,33 +263,138 @@ fn inline(source: &str, sel: B, kind: u8, marker: &str) -> Draft {
             selection: Some(sel.start + m..sel.start + m),
         };
     }
-    // Markers hug each line's content, leaving its block syntax outside.
-    let mut reps = Vec::new();
-    for line in (Lines { source }).touched(&sel) {
-        let at = sel.start.max(prefix(source, &line).content);
+    // Trim each selected line before joining so block prefixes stay outside.
+    let mut runs = (Lines { source }).touched(&sel);
+    runs.retain_mut(|line| {
+        let at = sel.start.max(prefix(source, line).content);
         let end = sel.end.min(line.end);
         if at >= end {
-            continue;
+            return false;
         }
-        let piece = &source[at..end];
-        let lead = piece.len() - piece.trim_start().len();
-        let text = piece.trim();
-        if !text.is_empty() {
-            let (open, close) = if kind == CODE {
-                code_span(text, marker.len(), false)
-            } else {
-                (marker.to_string(), marker.to_string())
-            };
-            reps.push((at + lead..at + lead, open));
-            reps.push((at + lead + text.len()..at + lead + text.len(), close));
+        let piece = source[at..end].trim_start();
+        line.start = end - piece.len();
+        line.end = line.start + piece.trim_end().len();
+        line.start < line.end
+    });
+    let (Some(first), Some(last)) = (runs.first(), runs.last()) else {
+        return Draft::default();
+    };
+    // Join overlapping formats and lone delimiters that would collide with
+    // the new pair. A run such as `***` can also belong to another format.
+    let markers = ['*', '_', '~'];
+    let between_markers = |at| source[..at].ends_with(markers) && source[at..].starts_with(markers);
+    let mut extent = first.start..last.end;
+    let mut joined = Vec::new();
+    // In code, the original backticks are part of the selected text.
+    if kind != CODE {
+        let touches =
+            |at, outer, inner| at == outer && !between_markers(at) && !between_markers(inner);
+        for c in formats() {
+            if (c.outer.start < last.end && first.start < c.outer.end)
+                || touches(last.end, c.outer.start, c.inner.start)
+                || touches(first.start, c.outer.end, c.inner.end)
+            {
+                extent.start = extent.start.min(c.outer.start);
+                extent.end = extent.end.max(c.outer.end);
+            }
+        }
+        joined.extend(
+            formats().filter(|c| extent.start <= c.outer.start && c.outer.end <= extent.end),
+        );
+    }
+    let wrap = |runs, joined| wrap_inline(source, runs, marker, kind, joined);
+    if joined.is_empty() {
+        return wrap(runs, &[]);
+    }
+
+    // Removing a marker beside another or across a format boundary can
+    // expose syntax. Removing the stars from `__a__*b*` reveals the
+    // underscores. Keep the original pairs if only they preserve the text.
+    let adjacent = joined
+        .iter()
+        .any(|c| between_markers(c.outer.start) || between_markers(c.outer.end));
+    let mixed = analysis
+        .constructs
+        .iter()
+        .any(|c| c.kind != kind && c.outer.start < extent.end && extent.start < c.outer.end);
+    if !adjacent && !mixed {
+        return wrap(runs, &joined);
+    }
+    let joined = wrap(runs.clone(), &joined);
+    let scope = analysis
+        .blocks
+        .iter()
+        .filter(|b| b.range.start < extent.end && extent.start < b.range.end)
+        .fold(extent.clone(), |r, b| {
+            r.start.min(b.range.start)..r.end.max(b.range.end)
+        });
+    let preserves =
+        |draft: &Draft| preserves_inline_text(source, scope.clone(), &analysis.hidden, draft);
+    if !preserves(&joined) {
+        let separate = wrap(runs, &[]);
+        if preserves(&separate) {
+            return separate;
         }
     }
-    let selection = match (reps.first(), reps.last()) {
-        (Some(first), Some(last)) => {
-            Some(shift(&reps, first.0.start, true)..shift(&reps, last.0.start, false))
+    joined
+}
+
+// Reparse only the affected blocks. Compare the bytes outside syntax with
+// the original analysis, including any delimiters that were literal text.
+fn preserves_inline_text(source: &str, scope: B, hidden: &[B], draft: &Draft) -> bool {
+    fn visible<'a>(source: &'a str, range: B, hidden: &'a [B]) -> impl Iterator<Item = u8> + 'a {
+        let mut hidden = hidden.iter().peekable();
+        range
+            .filter(move |&at| {
+                while hidden.next_if(|r| r.end <= at).is_some() {}
+                hidden.peek().is_none_or(|r| at < r.start)
+            })
+            .map(|at| source.as_bytes()[at])
+    }
+    let reps = draft.reps.iter().map(|(r, t)| (r.clone(), t.as_str()));
+    let edited = replace(source, scope.clone(), reps);
+    let all = 0..edited.len();
+    let after = analyze_selection(&edited, &all);
+    visible(source, scope, hidden).eq(visible(&edited, all, &after.hidden))
+}
+
+fn wrap_inline(
+    source: &str,
+    mut runs: Vec<B>,
+    marker: &str,
+    kind: u8,
+    joined: &[&Construct],
+) -> Draft {
+    let mut reps = Vec::with_capacity(2 * (runs.len() + joined.len()));
+    for c in joined {
+        runs.push(c.outer.clone());
+        reps.push((c.outer.start..c.inner.start, String::new()));
+        reps.push((c.inner.end..c.outer.end, String::new()));
+    }
+    // A format that spans a soft break joins both lines. Splitting it could
+    // insert literal markers in a code span or link across the break.
+    if !joined.is_empty() {
+        runs.sort_unstable_by_key(|r| r.start);
+    }
+    let mut runs = runs.into_iter().peekable();
+    let mut ends = None;
+    while let Some(mut run) = runs.next() {
+        while let Some(next) = runs.next_if(|next| next.start <= run.end) {
+            run.end = run.end.max(next.end);
         }
-        _ => None,
-    };
+        let (open, close) = if kind == CODE {
+            code_span(&source[run.clone()], marker.len(), false)
+        } else {
+            (marker.to_string(), marker.to_string())
+        };
+        reps.push((run.start..run.start, open));
+        reps.push((run.end..run.end, close));
+        ends = Some((ends.map_or(run.start, |(first, _)| first), run.end));
+    }
+    if !joined.is_empty() {
+        reps.sort_unstable_by_key(|(r, _)| (r.start, r.end));
+    }
+    let selection = ends.map(|(open, close)| shift(&reps, open, true)..shift(&reps, close, false));
     Draft { reps, selection }
 }
 

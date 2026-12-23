@@ -233,7 +233,7 @@ pub use self::list as foliage_list;
 const FOLIAGE_WGSL: &str = include_str!("foliage.wgsl");
 /// Deterministic shader-source version pinned to the combined `fnv1a` digest
 /// across `cascades in 0..=3` by normal-build unit tests (`LLP 1233.000` D1.4).
-pub(crate) const FOLIAGE_SHADER_VERSION: u32 = 0x7faa_5427;
+pub(crate) const FOLIAGE_SHADER_VERSION: u32 = 0x801f_557f;
 
 /// Direct single-record GPU-instanced foliage producer (`Draw::count`).
 pub struct FoliageFieldProducer {

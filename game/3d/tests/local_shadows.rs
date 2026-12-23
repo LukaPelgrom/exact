@@ -1172,3 +1172,165 @@ fn lamp_all_six_cube_faces_occlude_without_cross_tile_bleed() {
     let f2 = cr.frame(&csim, &cv, 1.0, PresentTarget::SharedTexture(tex2));
     submit_sync(&mut dev, &mut seq, &f2);
 }
+
+/// The High sun shadow's sampling pattern is spatial: turning a shadowed Spot
+/// far off screen changes no pixel, with or without local shadows beside
+/// three cascades.
+mod a_far_spot {
+    use super::*;
+
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Data)]
+    struct Yaw {
+        yaw: f32,
+    }
+    components! { resources: [Yaw], }
+
+    struct FarSpot;
+    impl Game for FarSpot {
+        type Args = Yaw;
+        fn registration() -> Registration {
+            Registration::new()
+                .list(exact_game_3d::list())
+                .list(lamp_list())
+                .list(local_shadow_list())
+                .list(exact_game_post::list())
+                .list(exact_game_post::grade_list())
+                .list(exact_game_post::tone_map_list())
+                .list(exact_game_render_core::list())
+                .list(list())
+        }
+        fn setup(w: &mut World, args: &Yaw) {
+            w.insert_resource(*args);
+        }
+        fn tick(_: &mut World, _: &Input, _: &Yaw) {}
+        fn present(w: &Read, p: &mut Present, _: &Settings) {
+            let a = *w.resource::<Yaw>();
+            p.global(|out| {
+                out.instance("env").look(Environment {
+                    ambient: 0.0,
+                    zenith: [0.0; 3],
+                    horizon: [0.0; 3],
+                    ground: [0.0; 3],
+                    ..Environment::day()
+                });
+                out.instance("sun").look(Sun {
+                    direction: Vec3::new(0.45, -1.0, -0.25).normalize_or_zero(),
+                    illuminance: 0.6,
+                    colour: [1.0; 3],
+                    shadows: true,
+                });
+                let mut put = |name: &str, pos: Vec3, scale: Vec3| {
+                    out.instance(name)
+                        .look(Place(Pose {
+                            translation: pos,
+                            scale,
+                            ..Pose::IDENTITY
+                        }))
+                        .look(Solid::new(ShapeId(0), MaterialId(0)));
+                };
+                put(
+                    "floor",
+                    Vec3::new(0.0, -0.1, 0.0),
+                    Vec3::new(10.0, 0.2, 10.0),
+                );
+                put("post", Vec3::new(0.0, 0.75, 0.0), Vec3::new(0.5, 1.5, 0.5));
+                // A shadowed Spot far off to the side, aimed away from what the camera sees.
+                out.instance("spot")
+                    .look(Place(Pose {
+                        translation: Vec3::new(30.0, 2.0, 0.0),
+                        rotation: Quat::from_axis_angle(Vec3::Y, a.yaw),
+                        ..Pose::IDENTITY
+                    }))
+                    .look(Spot::new([1.0, 1.0, 1.0], 80.0, 6.0, 0.55, 0.95))
+                    .look(LampShadow);
+            });
+        }
+        fn view(_: &Read, v: &mut ViewTick) {
+            v.camera(Camera::new(
+                look_at(Vec3::new(0.0, 4.0, 3.0), Vec3::new(0.6, 0.0, 0.0), Vec3::Y),
+                Lens::perspective(0.9, 0.1),
+            ));
+            v.post(Grade::default());
+            v.post(ToneMap {
+                curve: ToneCurve::Reinhard,
+            });
+        }
+    }
+
+    fn render(yaw: f32, cascades: u32, high: bool, locals: bool) -> Vec<[u8; 4]> {
+        let size = [96u32, 96u32];
+        let mut dev = pollster::block_on(WgpuDevice::new(Capabilities::default())).expect("wgpu");
+        let mut seq = 0u64;
+        let tex = Handle::new(1, 1);
+        submit_sync(
+            &mut dev,
+            &mut seq,
+            &Frame {
+                commands: vec![Command::CreateTexture(
+                    tex,
+                    TextureDesc {
+                        size: Size {
+                            width: size[0],
+                            height: size[1],
+                        },
+                        format: TARGET_FORMAT,
+                        usage: TextureUsage::RENDER_ATTACHMENT
+                            | TextureUsage::TEXTURE_BINDING
+                            | TextureUsage::COPY_SRC,
+                        samples: SampleCount::One,
+                        layers: 0,
+                    },
+                )],
+                bytes: Vec::new(),
+            },
+        );
+        let mut solids = Solids::new();
+        solids.shape(Shape::cuboid(Vec3::splat(0.5)));
+        solids.material(Material::new([0.85, 0.85, 0.85]).roughness(0.9));
+        let mut shadows = Shadows::new().cascades(cascades).size(256).distance(12.0);
+        if high {
+            shadows = shadows.quality(exact_game_3d::ShadowQuality::High);
+        }
+        solids.shadows(shadows);
+        solids.lamps();
+        if locals {
+            solids.local_shadows(
+                LocalShadows::new()
+                    .atlas_size(512)
+                    .tile_size(128)
+                    .max_tiles(4),
+            );
+        }
+        let mut renderer = Renderer::for_post(Capabilities::default(), 1, 32);
+        renderer.add(solids);
+        renderer.add(Post::builtins().lit());
+        renderer.light(ViewId(0));
+        let mut sim = Sim::new::<FarSpot>(Yaw { yaw }, 1, Identity::default()).unwrap();
+        let mut view = View::new(
+            ViewId(0),
+            CoreSize {
+                width: size[0] as f32,
+                height: size[1] as f32,
+            },
+            1.0,
+        )
+        .lit();
+        renderer.advance(&mut sim, &mut [&mut view], 1, &Settings::default());
+        let frame = renderer.frame(&sim, &view, 1.0, PresentTarget::SharedTexture(tex));
+        submit_sync(&mut dev, &mut seq, &frame);
+        readback(&mut dev, &mut seq, tex, size)
+    }
+
+    #[test]
+    fn turning_leaves_the_sun_shadow_alone() {
+        for (cascades, high, locals) in [(3, true, true), (3, false, true)] {
+            let a = render(0.0, cascades, high, locals);
+            let b = render(0.7, cascades, high, locals);
+            let differ = a.iter().zip(&b).filter(|(p, q)| p != q).count();
+            assert_eq!(
+                differ, 0,
+                "{cascades} cascades, high {high}, locals {locals}"
+            );
+        }
+    }
+}

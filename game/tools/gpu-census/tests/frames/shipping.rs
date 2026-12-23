@@ -73,8 +73,12 @@ pub fn compare_pictures(
             native.len()
         ));
     }
-    let blank_ref = reference.chunks_exact(4).all(|p| p == &reference[..4]);
-    let blank_nat = native.chunks_exact(4).all(|p| p == &native[..4]);
+    let blank_ref = reference
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .all(|p| p == &reference[..4]);
+    let blank_nat = native.as_chunks::<4>().0.iter().all(|p| p == &native[..4]);
     if blank_ref || blank_nat {
         return Err(format!(
             "{name}: picture is blank (ref_blank={blank_ref}, native_blank={blank_nat}, first={:?})",
@@ -83,7 +87,12 @@ pub fn compare_pictures(
     }
     let mut differing_pixels = 0usize;
     let mut max_channel_delta = 0u8;
-    for (p, q) in reference.chunks_exact(4).zip(native.chunks_exact(4)) {
+    for (p, q) in reference
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(native.as_chunks::<4>().0)
+    {
         let mut px_diff = false;
         for c in 0..4 {
             let d = p[c].abs_diff(q[c]);
@@ -1115,7 +1124,7 @@ pub fn seeded_d6_qualification_refusals() -> Result<(), String> {
     }
 
     let mut swapped_rb = rot90.clone();
-    for px in swapped_rb.chunks_exact_mut(4) {
+    for px in swapped_rb.as_chunks_mut::<4>().0 {
         px.swap(0, 2);
     }
     let err_ch = compare_pictures(

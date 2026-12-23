@@ -1,11 +1,17 @@
 // The TypeScript recorder against the shared cases (LLP 1056 §4): the same
 // getters and throws Chrome gave, as the Rust recorder is held to them.
 import { test, expect } from 'bun:test';
-import { runCases } from './cases.mjs';
-import { Recorder, Path2D as RecorderPath2D, parseColor, serializeColor } from '../recorder.js';
+import { spawnSync } from 'node:child_process';
+import { runCases, untypedCases } from './cases.mjs';
+import { Recorder, Path2D as RecorderPath2D, parseColor, parseFont, serializeColor } from '../recorder.js';
 
 test('the shared cases hold for the TypeScript recorder', () => {
   const failed = runCases(() => new Recorder()).filter((r) => r.fail.length);
+  expect(failed).toEqual([]);
+});
+
+test('calls only JavaScript can make convert and throw as in Chrome', () => {
+  const failed = runCases(() => new Recorder(), untypedCases()).filter((r) => r.fail.length);
   expect(failed).toEqual([]);
 });
 
@@ -28,6 +34,17 @@ test('colours serialise as Chrome serialises them', () => {
   expect(c('color(srgb none 0.5 0.5)')).toBe('color(srgb none 0.5 0.5)');
 });
 
+test('math functions nest 32 deep, as in the Rust recorder', () => {
+  const nested = (n, v) => 'calc('.repeat(n) + v + ')'.repeat(n);
+  expect(parseColor(`rgb(${nested(32, 9)} 0 0)`)).toEqual([9, 0, 0, 1]);
+  expect(parseColor(`rgb(max(${Array(33).fill('calc(9)')}) 0 0)`)).toEqual([9, 0, 0, 1]);
+  expect(parseFont(`${nested(32, '9px')} a`).size).toBe(9);
+  for (const n of [33, 100_000]) {
+    expect(parseColor(`rgb(${nested(n, 9)} 0 0)`)).toBe(null);
+    expect(parseFont(`${nested(n, '9px')} a`)).toBe(null);
+  }
+});
+
 // A list's records as [code, operands] (canvas/src/list.rs).
 function records(bytes) {
   const v = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength), out = [];
@@ -39,6 +56,107 @@ function records(bytes) {
   }
   return out;
 }
+
+test('converted arguments record what the numbers record', () => {
+  const recorded = (draw) => {
+    const ctx = new Recorder();
+    ctx._.env.host = { image: () => [2, 2] };
+    draw(ctx, new Path2D());
+    return ctx._.take().map(records);
+  };
+  // Each pair paints the same pixels in Chrome 159.
+  const pairs = [
+    [(c) => c.fillRect(null, true, [30], '40'), (c) => c.fillRect(0, 1, 30, 40)],
+    [(c) => c.strokeRect('1', '2', '30', '40'), (c) => c.strokeRect(1, 2, 30, 40)],
+    [(c) => c.clearRect('1', '2', '30', '40'), (c) => c.clearRect(1, 2, 30, 40)],
+    [(c) => c.moveTo('10', '10'), (c) => c.moveTo(10, 10)],
+    [(c) => c.lineTo('50', [20]), (c) => c.lineTo(50, 20)],
+    [(c) => c.quadraticCurveTo('30', '0', '30', '40'), (c) => c.quadraticCurveTo(30, 0, 30, 40)],
+    [(c) => c.bezierCurveTo('30', '0', '30', '40', '5', '60'), (c) => c.bezierCurveTo(30, 0, 30, 40, 5, 60)],
+    [(c) => c.rect('1', '2', '30', '40'), (c) => c.rect(1, 2, 30, 40)],
+    [(c) => c.arc('30', '30', '20', '0', '3'), (c) => c.arc(30, 30, 20, 0, 3)],
+    [(c) => c.ellipse('30', '30', '20', '10', '1', '0', '3'), (c) => c.ellipse(30, 30, 20, 10, 1, 0, 3)],
+    [(c) => { c.moveTo(0, 0); c.arcTo('30', '0', '30', '40', '10'); }, (c) => { c.moveTo(0, 0); c.arcTo(30, 0, 30, 40, 10); }],
+    [(c) => c.roundRect('10', '10', '40', '30', '8'), (c) => c.roundRect(10, 10, 40, 30, 8)],
+    [(c) => c.roundRect(10, 10, 40, 30, new Set([8, null])), (c) => c.roundRect(10, 10, 40, 30, [8, 0])],
+    [(c) => c.roundRect(10, 10, 40, 30, [8, undefined]), (c) => c.roundRect(10, 10, 40, 30, [8, 0])],
+    [(c, p) => { p.rect('1', '2', '30', '40'); c.fill(p); }, (c, p) => { p.rect(1, 2, 30, 40); c.fill(p); }],
+    [(c) => c.fill({ toString: () => 'evenodd' }), (c) => c.fill('evenodd')],
+    [(c) => c.drawImage('tile', '5', '5'), (c) => c.drawImage('tile', 5, 5)],
+    [(c) => c.fillText('a', '20', '30', '4'), (c) => c.fillText('a', 20, 30, 4)],
+    // The getter omits the oblique angle, but the drawing keeps its style.
+    [(c) => { c.font = 'oblique calc(1turn) 18px serif'; c.fillText('A', 0, 20); },
+     (c) => { c.font = 'oblique 90deg 18px serif'; c.fillText('A', 0, 20); }],
+    [(c) => { const d = c.createImageData('2', '2'); c.putImageData(d, 3.9, '1'); }, (c) => { const d = c.createImageData(2, 2); c.putImageData(d, 3, 1); }],
+    // Nothing is added through a matrix that is not finite.
+    [(c, p) => { p.addPath(new Path2D('M0 0 L50 50'), { a: NaN }); c.stroke(p); }, (c, p) => c.stroke(p)],
+    // An argument past the last one is not read.
+    [(c) => c.drawImage('tile', 0, 0, 1, 1, 5, 5, 20, 20, 1n), (c) => c.drawImage('tile', 0, 0, 1, 1, 5, 5, 20, 20)],
+    [(c) => { const d = c.createImageData(2, 2); c.putImageData(d, 3, 1, 0, 0, 1, 1, 1n); }, (c) => { const d = c.createImageData(2, 2); c.putImageData(d, 3, 1, 0, 0, 1, 1); }],
+    [(c) => { c.fillStyle = c.createPattern('tile', []); c.fillRect(0, 0, 9, 9); }, (c) => { c.fillStyle = c.createPattern('tile', 'repeat'); c.fillRect(0, 0, 9, 9); }],
+  ];
+  for (const [converted, numeric] of pairs) {
+    const expected = recorded(numeric);
+    expect(expected).not.toEqual([]);
+    expect(recorded(converted)).toEqual(expected);
+  }
+});
+
+test('a pattern checks its repetition and its matrix', () => {
+  const ctx = new Recorder();
+  ctx._.env.host = { image: () => [2, 2] };
+  expect(() => ctx.createPattern('tile', undefined)).toThrow("('undefined')");
+  const pattern = ctx.createPattern('tile', null);
+  expect(() => pattern.setTransform(5)).toThrow(TypeError);
+  expect(() => pattern.setTransform({ a: 1, m11: 2 })).toThrow(TypeError);
+});
+
+test('a matrix refuses the CSS strings only a page can read', () => {
+  const m = new Recorder().getTransform();
+  expect(() => new DOMMatrix('scale(2)')).toThrow('CSS transform string');
+  expect(() => m.setMatrixValue('scale(2)')).toThrow('CSS transform string');
+  expect(() => new DOMMatrix({ a: 2 })).toThrow('DOMMatrix.fromMatrix()');
+  expect(m.isIdentity).toBe(true);
+});
+
+test('getTransform returns the DOMMatrix of a realm that has one', () => {
+  // The class is chosen as the module loads, so this needs a realm of its own.
+  const run = spawnSync(process.execPath, ['-e', `
+    globalThis.DOMMatrix = class { constructor(entries) { this.entries = entries; } };
+    const { Recorder } = await import(${JSON.stringify(new URL('../recorder.js', import.meta.url).href)});
+    const ctx = new Recorder();
+    ctx.translate(5, 6);
+    const m = ctx.getTransform();
+    m.entries[4] = 0;
+    console.log(m instanceof DOMMatrix, ctx.getTransform().entries.join());
+  `], { encoding: 'utf8' });
+  expect(run.status, run.stderr).toBe(0);
+  expect(run.stdout.trim()).toBe('true 1,0,0,1,5,6');
+});
+
+test('fillStyle and strokeStyle return the object they were given', () => {
+  const ctx = new Recorder();
+  ctx._.env.host = { image: () => [2, 2] };
+  for (const g of [ctx.createLinearGradient(0, 0, 1, 1), ctx.createPattern('tile', 'repeat')]) for (const style of ['fillStyle', 'strokeStyle']) {
+    ctx[style] = g;
+    expect(ctx[style]).toBe(g);
+    ctx.save();
+    ctx[style] = 'red';
+    ctx.restore();
+    expect(ctx[style]).toBe(g);
+    ctx.reset();
+    expect(ctx[style]).toBe('#000000');
+  }
+});
+
+test('a rejected arcTo leaves both paths empty', () => {
+  const ctx = new Recorder(), path = new RecorderPath2D();
+  for (const target of [ctx, path]) {
+    expect(() => target.arcTo(1, 1, 10, 10, '-1')).toThrow();
+  }
+  ctx.stroke(path);
+  expect(records(ctx._.take()[0])).toEqual([[86, []]]); // StrokePath alone
+});
 
 test('arcTo near-collinear turns record a line to the corner', () => {
   for (const dy of [1e-7, 1e-4, 1e-2, 0.0244, 0.0245]) {
@@ -70,10 +188,17 @@ test('a display-p3 canvas records Display P3 bytes, as the Rust recorder does', 
   ctx._.env.p3 = true;
   ctx.fillStyle = 'red'; ctx.fillRect(0, 0, 1, 1);
   ctx.fillStyle = 'color(display-p3 1 0 0)'; ctx.fillRect(0, 0, 1, 1);
+  for (const red of [0.49999999, 0.50000001]) {
+    ctx.fillStyle = `color(display-p3 ${red} 0 0)`;
+    expect(ctx.fillStyle).toBe('color(display-p3 0.5 0 0)');
+    ctx.fillRect(0, 0, 1, 1);
+  }
   ctx.putImageData(new ImageData(new Uint8ClampedArray([255, 0, 0, 255]), 1), 0, 0);
   expect(ctx.createImageData(1, 1).colorSpace).toBe('display-p3');
   const r = records(ctx._.take()[0]);
-  expect(r.filter(([c]) => c === 10).map(([, k]) => k)).toEqual([[234, 51, 35, 1], [255, 0, 0, 1]]);
+  expect(r.filter(([c]) => c === 10).map(([, k]) => k)).toEqual([
+    [234, 51, 35, 1], [255, 0, 0, 1], [127, 0, 0, 1], [128, 0, 0, 1],
+  ]);
   const pixel = r.find(([c]) => c === 72)[1][4];
   expect([pixel >>> 24, (pixel >>> 16) & 255, (pixel >>> 8) & 255, pixel & 255]).toEqual([234, 51, 35, 255]);
 });

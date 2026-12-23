@@ -112,7 +112,75 @@ extension ImageDecodeScheduler {
 
     let main_src = r#"
 import Foundation
+import ImageIO
 import QuartzCore
+
+extension ImagePixels {
+  // Observe the ImageIO request separately from the returned display bitmap.
+  static func CGImageSourceCreateThumbnailAtIndex(
+    _ source: CGImageSource, _ index: Int, _ options: CFDictionary
+  ) -> CGImage? {
+    let edge = (options as NSDictionary)[kCGImageSourceThumbnailMaxPixelSize] as! Int
+    let props = CGImageSourceCopyPropertiesAtIndex(source, index, nil) as! [CFString: Any]
+    let width = props[kCGImagePropertyPixelWidth] as! Int
+    if width == 800 {
+      guard edge == 400 || edge == 800 else { fatalError("retried damaged JPEG at \(edge)") }
+      return nil
+    }
+    if width == 639 || props[kCGImagePropertyColorModel] as? String == "Gray" {
+      guard edge == 241 else { fatalError("unexpected intermediate at \(edge)") }
+    } else if edge != 82 && edge != 86 {
+      guard edge == 320 else { fatalError("expected a half-size JPEG decode, got \(edge)") }
+    }
+    return ImageIO.CGImageSourceCreateThumbnailAtIndex(source, index, options)
+  }
+}
+
+private func checkThumbnail() {
+  func jpeg(_ width: Int, gray: Bool = false) -> Data {
+    let context = CGContext(data: nil, width: width, height: 480, bitsPerComponent: 8, bytesPerRow: 0,
+      space: gray ? CGColorSpaceCreateDeviceGray() : CGColorSpaceCreateDeviceRGB(),
+      bitmapInfo: gray ? CGImageAlphaInfo.none.rawValue : CGImageAlphaInfo.noneSkipLast.rawValue)!
+    for side in 0...1 {
+      context.setFillColor(red: CGFloat(1 - side), green: 0, blue: CGFloat(side), alpha: 1)
+      context.fill(CGRect(x: 320 * side, y: 0, width: 320, height: 480))
+    }
+    let bytes = NSMutableData()
+    let out = CGImageDestinationCreateWithData(bytes, "public.jpeg" as CFString, 1, nil)!
+    CGImageDestinationAddImage(out, context.makeImage()!, [kCGImagePropertyOrientation: 6] as CFDictionary)
+    precondition(CGImageDestinationFinalize(out))
+    return bytes as Data
+  }
+  let bytes = jpeg(640)
+  let cover = try! ImagePixels.decode(
+    ImagePixels.source(bytes), pixels: CGSize(width: 180, height: 120), fit: 3).0
+  precondition(cover.width == 180 && cover.height == 240)
+  for (data, edge) in [(jpeg(639), 241), (jpeg(640, gray: true), 241), (bytes, 82), (bytes, 86)] {
+    let reference = CGImageSourceCreateThumbnailAtIndex(ImagePixels.source(data)!, 0, [
+      kCGImageSourceCreateThumbnailFromImageAlways: true,
+      kCGImageSourceCreateThumbnailWithTransform: true,
+      kCGImageSourceThumbnailMaxPixelSize: edge,
+    ] as CFDictionary)!
+    let decoded = try! ImagePixels.decode(ImagePixels.source(data)) { _ in CGFloat(edge) }.0
+    precondition(decoded.width == reference.width && decoded.height == reference.height)
+  }
+  let damaged = try? ImagePixels.decode(ImagePixels.source(jpeg(800))) { _ in 241 }
+  precondition(damaged == nil)
+  for edge in [241, 800] {
+    let full = try? ImagePixels.decode(ImagePixels.source(jpeg(800)), allowFullImage: true) { _ in CGFloat(edge) }
+    precondition(full?.0.width == 800 && full?.0.height == 480, "lost the full JPEG fallback")
+  }
+  let (image, natural) = try! ImagePixels.decode(
+    ImagePixels.source(bytes), pixels: CGSize(width: 300, height: 241), fit: 2)
+  precondition(natural == CGSize(width: 480, height: 640))
+  precondition(image.width == 181 && image.height == 241)
+  let sample = CGContext(data: nil, width: 1, height: 2, bitsPerComponent: 8, bytesPerRow: 4,
+    space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
+  sample.interpolationQuality = .none
+  sample.draw(image, in: CGRect(x: 0, y: 0, width: 1, height: 2))
+  let p = sample.data!.assumingMemoryBound(to: UInt8.self)
+  precondition(p[0] > 240 && p[2] < 15 && p[4] < 15 && p[6] > 240)
+}
 
 enum MotionEasingSpec: Equatable {
   case linear, ease, easeIn, easeOut, easeInOut
@@ -204,6 +272,7 @@ private func refSampleTrack(spec: MotionAnimSpec, progress p: Double, resting: D
 @main
 struct ParityMain {
   @MainActor static func main() {
+    checkThumbnail()
     // 1. KeyframeTracks parity across edge cases (empty, implicit endpoints, duplicate offsets,
     //    custom overshoot cubic-bezier, p < 0, p == 0, p == 1, p > 1).
     let host = TrackHost()
@@ -354,6 +423,8 @@ struct ParityMain {
         .args(["swiftc", "-O", "-o"])
         .arg(&bin_path)
         .arg(&sched_path)
+        .arg(root.join("image-pipeline/ExactAppFiles.swift"))
+        .arg(root.join("image-pipeline/ImagePixels.swift"))
         .arg(root.join("motion/KeyframeTracks.swift"))
         .arg(&main_path)
         .output()
@@ -446,4 +517,62 @@ fn unmounted_reorder_rows_cost_no_slot_storage() {
         bytes
     };
     assert_eq!(bytes(10_000), bytes(0));
+}
+
+#[cfg(feature = "gestures")]
+#[test]
+fn mounted_reorder_keys_are_copied_once() {
+    use exact_apple_session::{gestures::*, ExactReorderRow, ExactReorderRowEmit};
+    use std::ffi::c_void;
+
+    unsafe extern "C" fn visit(
+        raw: *const c_void,
+        ctx: *mut c_void,
+        emit: Option<ExactReorderRowEmit>,
+    ) {
+        let emit = emit.unwrap();
+        let keys = &*raw.cast::<Vec<String>>();
+        for (index, key) in keys.iter().enumerate().rev() {
+            let row = ExactReorderRow {
+                node: 2 + index as u32,
+                role: 1,
+                parent_list: 1,
+                row_node: 2 + index as u32,
+                index: index as u32,
+                row_y: index as f32 * 40.,
+                row_height: 40.,
+                ..Default::default()
+            };
+            emit(ctx, &row, key.as_ptr(), key.len());
+        }
+        let list = ExactReorderRow {
+            node: 1,
+            index: keys.len() as u32,
+            id_len: 1,
+            ..Default::default()
+        };
+        emit(ctx, &list, b"L".as_ptr(), 1);
+    }
+    extern "C" fn covered(_: *mut c_void, _: u32, _: *mut f64) -> bool {
+        false
+    }
+    let bytes = |length| {
+        let keys: Vec<_> = (0..32)
+            .map(|n| format!("{n}{}", "x".repeat(length)))
+            .collect();
+        let mut session = AppleGestureSession::new();
+        let (_, _, bytes, _) = allocations::measure(|| unsafe {
+            exact_gesture_reorder_sync_snapshot(
+                (&raw mut session).cast(),
+                (&raw const keys).cast(),
+                Some(visit),
+                0.,
+                std::ptr::null_mut(),
+                Some(covered),
+                None,
+            )
+        });
+        bytes
+    };
+    assert_eq!(bytes(128) - bytes(0), 32 * 128);
 }

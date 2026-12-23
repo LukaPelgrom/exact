@@ -167,8 +167,10 @@ fn frozen_matrices(m: AnimatedModel<'_>, worlds: &[Matrix], palette: &[Matrix]) 
     let mut vertices = g.vertices().to_vec();
     let mut indices: Vec<_> = g
         .indices()
-        .chunks_exact(4)
-        .map(|v| u32::from_le_bytes(v.try_into().unwrap()))
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|v| u32::from_le_bytes(*v))
         .collect();
     let mut parts: Vec<_> = (0..g.counts()[2]).map(|i| g.part(i).unwrap()).collect();
     for (n, p) in parts.iter_mut().enumerate() {
@@ -180,7 +182,8 @@ fn frozen_matrices(m: AnimatedModel<'_>, worlds: &[Matrix], palette: &[Matrix]) 
             if x.dot(y.cross(z)) < 0.0 {
                 for triangle in indices
                     [p.indices[0] as usize..(p.indices[0] + p.indices[1]) as usize]
-                    .chunks_exact_mut(3)
+                    .as_chunks_mut::<3>()
+                    .0
                 {
                     triangle.swap(1, 2);
                 }

@@ -45,6 +45,49 @@ component App:
 }
 
 #[test]
+fn a_video_on_a_route_carries_its_controlled_properties() {
+    let source = r#"routes nav:
+  home "/"
+  film "/film"
+
+component App:
+  state playing = false
+  action play:
+    playing = !playing
+  action follow(url: string):
+    nav = go(nav, url)
+  view:
+    column navigationKey=`${top(nav).id}` navigate=follow:
+      if top(nav).name == "home":
+        link "Film" href="/film"
+      if top(nav).name == "film":
+        video src="/film.mp4" paused=!playing playbackRate=(playing ? 2 : 1) currentTime=(playing ? 3 : 0) volume=(playing ? 0.5 : 1)
+        button "Play" press=play
+"#;
+    let (_temp, mut request) = crate::regressions_tests::fixture(source);
+    for development in [false, true] {
+        request.development = development;
+        let site = crate::prepare(&request).unwrap();
+        for path in ["index.html", "film/index.html"] {
+            let page = std::str::from_utf8(&site.files[path]).unwrap();
+            let (media, _) = page
+                .split_once(",media:{")
+                .and_then(|(_, row)| row.split_once('}'))
+                .unwrap_or_else(|| {
+                    panic!("missing media row in {path}, development={development}")
+                });
+            for prop in ["src", "paused", "playbackRate", "currentTime", "volume"] {
+                assert!(
+                    media.contains(&format!("{prop}:")),
+                    "{path} lost {prop} in {media}"
+                );
+            }
+            assert!(page.contains("mediaSync(node,row.media)"), "{path}");
+        }
+    }
+}
+
+#[test]
 fn release_buttons_scan_for_handlers_and_route_input_once_per_plan() {
     for count in [4, 32] {
         let mut source = String::from(
@@ -260,4 +303,47 @@ component App:
     let (uncached, repeated, _) = publish(true);
     assert_eq!(repeated, paths.len());
     assert!(files == uncached, "sharing changed a published file");
+}
+
+#[test]
+fn refusals_use_the_source_that_was_checked() {
+    let source = r#"type Status = { ready: bool }
+component App:
+  resource status = exactActivities() as shape Status
+  view:
+    column:
+      image "assets/icon.svg"
+      text `${status.ready}`
+"#;
+    let (_temp, request) = crate::regressions_tests::fixture(source);
+    std::fs::create_dir(request.app.join("assets")).unwrap();
+    std::fs::write(request.app.join("assets/icon.svg"), "<svg/>").unwrap();
+    let mut edited = false;
+    let errors = crate::prepare_for(
+        &request,
+        &mut Census::default(),
+        None,
+        crate::ColdEntries::Automatic,
+        crate::drawing::Transport::Worker,
+        None,
+        None,
+        &mut |path| {
+            let file = path.canonicalize()?;
+            if path.ends_with("icon.svg") {
+                std::fs::write(request.app.join("app.contract"), "unfinished edit")?;
+                edited = true;
+            }
+            Ok(file)
+        },
+    )
+    .err()
+    .unwrap();
+    assert!(edited);
+    assert!(
+        errors
+            .iter()
+            .any(|d| d.message.contains("Declaration status")
+                && d.range.as_ref().is_some_and(|r| r.line == 3)),
+        "{errors:?}"
+    );
 }

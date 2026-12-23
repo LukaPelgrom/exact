@@ -364,7 +364,13 @@ fn a_second_insert_at_the_front_keeps_each_binding_with_its_row() {
 }
 
 #[test]
-fn declared_child_uses_its_source_order_until_a_sibling_arrives() {
+fn declared_children_share_source_order_until_a_static_sibling_arrives() {
+    for count in [1, 2] {
+        check_declared_order(count);
+    }
+}
+
+fn check_declared_order(count: usize) {
     let mut s = CoreSession::new(1);
     s.set_layout_driver(Some(Box::new(
         crate::layout_seam::tests::MockDriver::default(),
@@ -401,12 +407,17 @@ fn declared_child_uses_its_source_order_until_a_sibling_arrives() {
                 Constraints::default(),
                 StyleSite::default(),
             )?;
-            put(turn, p, vec![node("a")])?;
+            put(
+                turn,
+                p,
+                ["a", "b"].into_iter().take(count).map(node).collect(),
+            )?;
             Ok(p)
         })
         .unwrap();
     let held = s.reader();
     let a = held.child_order(parent).get(0).unwrap();
+    let b = held.child_order(parent).get(1);
     assert!(s.keyed.parents.get(parent.bits()).is_none());
     // A deletion needs the old rendered rank even after the source changes.
     assert!(s
@@ -436,15 +447,19 @@ fn declared_child_uses_its_source_order_until_a_sibling_arrives() {
     assert!(s.keyed.parents.get(parent.bits()).is_none());
     let tail = s.turn(append).unwrap();
     s.turn(|turn| {
-        put(turn, parent, vec![node("a"), node("b")])?;
-        assert_eq!(turn.document_order(a)?, [0]);
+        put(turn, parent, vec![node("b"), node("a")])?;
+        if let Some(b) = b {
+            assert_eq!(turn.document_order(b)?, [0]);
+        }
+        assert_eq!(turn.document_order(a)?, [1]);
         assert_eq!(turn.document_order(tail)?, [2]);
         Ok(())
     })
     .unwrap();
     assert_eq!(s.reader().child_order(parent).get(2), Some(tail));
-    assert_eq!(held.child_order(parent).len(), 1);
+    assert_eq!(held.child_order(parent).len() as usize, count);
     assert_eq!(held.child_order(parent).get(0), Some(a));
+    assert_eq!(held.child_order(parent).get(1), b);
 }
 
 #[test]

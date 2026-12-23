@@ -1,6 +1,5 @@
-//! A game's shader bundle beside its executable (gpu/census README, "A game's
-//! shader bundle"). A file that is not there is no bundle; one that is there
-//! and cannot be read is an error, with its path and the cause.
+//! An absent file means the game supplied no bundle. An unreadable file
+//! is an error with its path and the cause.
 use std::path::Path;
 
 /// The bundle at `path`, or none where there is no such file.

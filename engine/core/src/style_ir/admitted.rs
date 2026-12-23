@@ -27,21 +27,10 @@ fn candidates() -> Vec<StyleValue> {
         V::GridColumns(1),
         V::Integer(2),
     ];
-    out.extend([Display::Block, Display::Flex, Display::None, Display::Grid].map(V::Display));
+    out.extend(wire::DISPLAYS.map(V::Display));
     out.extend(FlexDirection::BY_TAG.map(V::FlexDirection));
-    out.extend([Direction::Ltr, Direction::Rtl].map(V::Direction));
-    out.extend(
-        [
-            Align::Start,
-            Align::Center,
-            Align::End,
-            Align::Stretch,
-            Align::FlexStart,
-            Align::FlexEnd,
-            Align::Baseline,
-        ]
-        .map(V::Align),
-    );
+    out.extend(wire::DIRS.map(V::Direction));
+    out.extend(wire::ALIGNS.map(V::Align));
     out.extend((0..=10).chain([700]).map(V::Keyword));
     out.extend((0..2).filter(|&id| named::valid(id)).map(V::NamedFont));
     out

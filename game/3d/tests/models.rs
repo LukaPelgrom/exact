@@ -34,13 +34,17 @@ fn three_lit_models_draw_and_an_override_changes_only_its_instance() {
     let images = device::draw(&mut gpu, &frames);
     assert_eq!(images.len(), 2);
     let changed = images[0]
-        .chunks_exact(4)
-        .zip(images[1].chunks_exact(4))
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(images[1].as_chunks::<4>().0)
         .filter(|(a, b)| a != b)
         .count();
     assert!((20..1000).contains(&changed), "changed {changed} pixels");
     let lit = images[0]
-        .chunks_exact(4)
+        .as_chunks::<4>()
+        .0
+        .iter()
         .filter(|p| p[..3].iter().any(|v| *v > 30))
         .count();
     assert!(lit > 100, "lit {lit} pixels");
@@ -291,7 +295,9 @@ fn a_missing_group_draws_one_placeholder_and_arrival_changes_no_instance() {
     let mut gpu = device::device().expect("model pixel check needs an adapter");
     let images = device::draw(&mut gpu, &[first]);
     assert!(images[0]
-        .chunks_exact(4)
+        .as_chunks::<4>()
+        .0
+        .iter()
         .any(|p| p[0] > 30 && p[2] > 30 && u16::from(p[0]) > u16::from(p[1]) * 2));
 }
 

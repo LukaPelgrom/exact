@@ -25,6 +25,7 @@ impl Lowerer<'_> {
         name: &str,
         span: Span,
     ) -> Result<Ty, LowerError> {
+        let name = contract_syntax::data_name(name);
         let Some((ty, bytes)) = self.types.shapes.static_data.get(name) else {
             return err("lower-unknown-name", format!("unknown name `{name}`"), span);
         };

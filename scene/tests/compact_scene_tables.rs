@@ -158,6 +158,24 @@ fn side_decode_checks_only_referenced_text_and_reports_the_last_error() {
 
 #[cfg(exact_chunked_rows)]
 #[test]
+fn repainting_the_same_keys_reuses_the_held_blocks() {
+    let mut tables = build_large_tables(130, 0);
+    let mut producer = Producer::new(1, 1).unwrap();
+    let mut scene = Snapshot::default();
+    scene.apply(&producer.next(tables.clone()).unwrap().unwrap()).unwrap();
+    producer.acknowledge(&Acknowledgement::new(1, 1, 1)).unwrap();
+    for (key, (paint, _)) in &mut tables.sides.paints {
+        paint.background_light ^= *key as u32;
+    }
+    let delta = producer.next(tables.clone()).unwrap().unwrap();
+    assert_eq!(delta.paints.len(), 130);
+    let ((), work) = measure(|| scene.apply(&delta).unwrap());
+    assert_eq!(scene.tables(), tables);
+    assert_eq!(work.total_allocs, 0, "{work:?}");
+}
+
+#[cfg(exact_chunked_rows)]
+#[test]
 fn sorted_paints_allocate_one_block_per_chunk() {
     let mut revision = Revision::default();
     revision.header.whole = 1;

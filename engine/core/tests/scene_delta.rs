@@ -690,7 +690,7 @@ fn reads_follow_the_pending_update_on_reedit_and_removal() {
             b.delta_row_reads - a.delta_row_reads,
         )
     };
-    assert_eq!(reads(before, middle), (3, 1));
+    assert_eq!(reads(before, middle), (2, 1));
     assert_eq!(reads(middle, after), (2, 2));
 }
 

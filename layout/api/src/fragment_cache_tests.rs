@@ -34,7 +34,10 @@ fn compact_intrinsic_key_round_trips_all_solvers_and_extremes() {
                         stretch_fit: [None; 2],
                         definite_block: db,
                         ignore_preferred_inline_size: b0.is_some(),
+                        ignore_preferred_block_size: b0 != b1,
                         ignore_inline_bounds: db.is_some(),
+                        max_content_only: b0 == db,
+                        fits_nested_table: b1 == db,
                     };
                     for stretch_fit in [[None; 2], [b1, db]] {
                         let input = IntrinsicInput {
@@ -49,6 +52,27 @@ fn compact_intrinsic_key_round_trips_all_solvers_and_extremes() {
             }
         }
     }
+}
+
+#[test]
+fn an_intrinsic_content_measurement_keeps_the_ignored_block_preference() {
+    let arena = FragmentArena::default();
+    let mut cache = NodeCache::new(&arena, NodeKey::default());
+    let question = |ignore| {
+        ConstraintSpace {
+            ignore_own_size: [false, ignore],
+            ..Default::default()
+        }
+        .intrinsic_input(Epoch(7))
+    };
+    let content = question(true);
+    let preferred = question(false);
+    assert!(content.content_space().ignore_own_size[1]);
+    assert!(!preferred.content_space().ignore_own_size[1]);
+    let size = MinMaxSizes::fixed(LayoutUnit::from_raw(640));
+    cache.store_intrinsic(crate::Solver::Flex, content, size);
+    assert_eq!(cache.intrinsic(crate::Solver::Flex, preferred), None);
+    assert_eq!(cache.intrinsic(crate::Solver::Flex, content), Some(size));
 }
 
 #[test]

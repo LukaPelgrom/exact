@@ -1,6 +1,8 @@
 import { redirects } from '../constants/redirects.ts';
 import { site } from '../constants/site.ts';
-import { resolveArchivedIndexAlias, resolveLatestAlias } from '../constants/versions.ts';
+import { archivedNotice, resolveArchivedIndexAlias, resolveLatestAlias } from '../constants/versions.ts';
+import { movedTarget, pageDetails, type PageInfo, sectionsOf } from '../markdown-sections.ts';
+import type { Assets } from './redirects.ts';
 import { bodyWithin, edgeCache, hitTitle, MAX_BODY_BYTES, MAX_QUERY_LENGTH, normalized, searchIndex, type Wait } from './ask.ts';
 
 export const MCP_PATH = '/mcp';
@@ -45,18 +47,22 @@ export const SERVER = {
   name: 'dev.expo.exact/docs',
   title: site.name,
   version: process.env.SITE_VERSION ?? '0.0.0',
-  description: 'Search the Exact docs, read a page as Markdown, and get the index of every page.',
+  description: 'Search the Exact docs, read a page or one of its sections as Markdown, and list every page.',
 };
 const INSTRUCTIONS =
-  'Answers questions about Exact, the agent-native, all-platform app framework from Expo. Find pages with search_docs, then read one with get_page_markdown. get_site_overview returns llms.txt, which lists every page. Before writing an Exact app, read /docs/start-site for a website or /docs/start for any other app.';
+  'Answers questions about Exact, the agent-native, all-platform app framework from Expo. Find pages with search_docs, then read one with get_page_markdown. To read part of a long page, get its headings from get_page_info and pass one as section. list_sections lists the pages of a sidebar section, and get_site_overview returns llms.txt, which lists every page. Before writing an Exact app, read /docs/start-site for a website or /docs/start for any other app. /docs/agents/contract-card has every Contract function, tag and test step on one page.';
 const CAPABILITIES = { tools: {} };
 const READ_ONLY = { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false };
 
-type Assets = { fetch(request: Request): Promise<Response> };
 type Context = { origin: string; assets: Assets; paths: ReadonlySet<string>; wait?: Wait };
 type Params = Record<string, unknown>;
 type Message = { jsonrpc: '2.0'; id?: string | number; method: string; params?: Params };
 type Answer = { status: number; body?: object };
+type SiteData = {
+  pages: { path: string; route: string }[];
+  tabs: { id: string }[];
+  groups: { title: string; tab: string; items: { title: string; href: string; route: string; parent: string }[] }[];
+};
 type Tool = {
   name: string;
   title: string;
@@ -147,9 +153,51 @@ function pagePath(given: string, { origin, paths }: Context) {
   while (end > 1 && named[end - 1] === '/') end--;
   const asked = named.slice(0, end);
   const aliased = resolveLatestAlias(asked) ?? resolveArchivedIndexAlias(asked) ?? asked;
-  const page = redirects[aliased] ?? (aliased === '/index' ? '/' : aliased);
+  const page = redirects[aliased]?.split('#')[0] ?? (aliased === '/index' ? '/' : aliased);
   if (!paths.has(page)) throw new Error('No page is at that path. search_docs and get_site_overview give the paths of the pages.');
   return page;
+}
+
+const siteData = async (context: Context): Promise<SiteData> => JSON.parse(await textAt(context, '/assets/content/site-data.json'));
+
+const pageInfo = async (context: Context, route: string): Promise<PageInfo> => JSON.parse(await textAt(context, `/assets/markdown/tools/${route}.json`));
+
+function pageRoute(page: string, { pages }: SiteData) {
+  const entry = pages.find(({ path }) => path === page);
+  if (!entry) throw new Error('The headings of that page are unavailable. Read the whole page with get_page_markdown.');
+  return entry.route;
+}
+
+async function sectionMarkdown(context: Context, page: string, section: string) {
+  const data = await siteData(context);
+  const route = pageRoute(page, data);
+  const [{ headings, moved }, markdown] = await Promise.all([pageInfo(context, route), textAt(context, `/assets/markdown/${route}.md`)]);
+  const found = sectionsOf(markdown, headings, section);
+  if (found) return archivedNotice(page, site.origin || context.origin) + found;
+  const target = movedTarget(moved, section);
+  if (target) {
+    const targetRoute = pageRoute(target.path, data);
+    const notice = archivedNotice(target.path, site.origin || context.origin);
+    if (!target.fragment) return notice + (await textAt(context, `/assets/markdown/${targetRoute}.md`));
+    const [{ headings: targetHeadings }, targetMarkdown] = await Promise.all([
+      pageInfo(context, targetRoute),
+      textAt(context, `/assets/markdown/${targetRoute}.md`),
+    ]);
+    const movedFound = sectionsOf(targetMarkdown, targetHeadings, target.fragment);
+    if (movedFound) return notice + movedFound;
+  }
+  throw new Error('No heading on that page matches section. get_page_info returns the headings of a page.');
+}
+
+const PATH = {
+  type: 'string',
+  minLength: 1,
+  description: 'The page to read: a path that starts with "/", such as /docs/start-site, or a URL of these docs. A fragment such as #a-section is ignored.',
+};
+
+function pageOf(path: unknown, context: Context) {
+  if (typeof path !== 'string' || !path) throw new Error('path must be a page path, such as /docs/start-site.');
+  return pagePath(path, context);
 }
 
 const TOOLS: Tool[] = [
@@ -179,24 +227,36 @@ const TOOLS: Tool[] = [
     name: 'get_page_markdown',
     title: 'Get Exact docs page as Markdown',
     description:
-      'Returns one page of the Exact docs as Markdown, with its title, description and date of last change in frontmatter. Use it to read a page that search_docs or get_site_overview found.',
+      'Returns one page of the Exact docs as Markdown, with its title, description and date of last change in frontmatter. Use it to read a page that search_docs, list_sections or get_site_overview found. With a section, it returns only that part of the page, below its parent headings and without the frontmatter.',
     inputSchema: {
       type: 'object',
       properties: {
-        path: {
+        path: PATH,
+        section: {
           type: 'string',
-          minLength: 1,
-          description: 'The page to read: a path that starts with "/", such as /docs/start-site, or a URL of these docs. A fragment such as #a-section is ignored.',
+          description: 'The part to read: a section slug from get_page_info, or the fragment of a path that search_docs returned, such as routes-with-parameters. A heading\'s text also works, and returns every section with that heading. Leave it out for the whole page.',
         },
       },
       required: ['path'],
       additionalProperties: false,
     },
     annotations: { title: 'Get Exact docs page as Markdown', ...READ_ONLY },
+    async answer({ path, section = '' }, context) {
+      const page = pageOf(path, context);
+      if (typeof section !== 'string') throw new Error('section must be a string, such as routes-with-parameters.');
+      return section ? sectionMarkdown(context, page, section) : textAt(context, `${page === '/' ? '/index' : page}.md`);
+    },
+  },
+  {
+    name: 'get_page_info',
+    title: 'Get Exact docs page details',
+    description:
+      'Returns the path, title, description, date of last change and headings of one page of the Exact docs as JSON, without its text. Each heading below the title has a section slug: pass it to get_page_markdown to read only that part of a long page.',
+    inputSchema: { type: 'object', properties: { path: PATH }, required: ['path'], additionalProperties: false },
+    annotations: { title: 'Get Exact docs page details', ...READ_ONLY },
     async answer({ path }, context) {
-      if (typeof path !== 'string' || !path) throw new Error('path must be a page path, such as /docs/start-site.');
-      const page = pagePath(path, context);
-      return textAt(context, `${page === '/' ? '/index' : page}.md`);
+      const route = pageRoute(pageOf(path, context), await siteData(context));
+      return pageDetails(await pageInfo(context, route));
     },
   },
   {
@@ -207,6 +267,38 @@ const TOOLS: Tool[] = [
     inputSchema: { type: 'object', properties: {}, additionalProperties: false },
     annotations: { title: 'Get Exact docs overview', ...READ_ONLY },
     answer: (_args, context) => textAt(context, '/llms.txt'),
+  },
+  {
+    name: 'list_sections',
+    title: 'List Exact docs sections',
+    description:
+      'Without arguments, returns each area of the docs sidebar with the names of its sections as JSON. With an area, returns the pages of that area, or of one of its sections, each with its section, title and path, and the guide it is part of. Use it to browse one topic without reading the whole index.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        area: { type: 'string', description: 'A sidebar area: home, learn or reference. Leave it out to list the areas.' },
+        section: { type: 'string', description: 'The name of one of the area\'s sections, such as Games. Leave it out for the whole area.' },
+      },
+      additionalProperties: false,
+    },
+    annotations: { title: 'List Exact docs sections', ...READ_ONLY },
+    async answer({ area = '', section = '' }, context) {
+      if (typeof area !== 'string' || typeof section !== 'string') throw new Error('area and section must be strings.');
+      const { tabs, groups } = await siteData(context);
+      const inArea = (id: string) => groups.filter(({ tab }) => tab === id);
+      const areas = tabs.map(({ id }) => id);
+      if (!area) {
+        if (section) throw new Error(`section needs an area. The areas: ${areas.join(', ')}.`);
+        return JSON.stringify(areas.map(id => ({ area: id, sections: inArea(id).map(({ title }) => title) })));
+      }
+      if (!areas.includes(area)) throw new Error(`No area has that name. The areas: ${areas.join(', ')}.`);
+      const listed = inArea(area).filter(({ title }) => !section || title === section);
+      if (!listed.length) throw new Error(`No section of that area has that name. Its sections: ${inArea(area).map(({ title }) => title).join(', ')}.`);
+      return JSON.stringify(listed.flatMap(({ title: name, items }) => items.map(({ title, href, parent }) => {
+        const guide = items.find(({ route }) => route === parent);
+        return { section: name, ...(guide && { group: guide.title }), title, path: href };
+      })));
+    },
   },
 ];
 

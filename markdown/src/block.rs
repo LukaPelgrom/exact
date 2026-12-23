@@ -123,17 +123,49 @@ pub(crate) fn scan_quotes(line: &str, mut marker: impl FnMut(B)) -> (u8, usize) 
 /// CommonMark 0.31.2 §4.2: up to three spaces of indent come first, inside the
 /// marker.
 pub fn heading(s: &str) -> Option<(u8, usize)> {
-    let indent = s.bytes().take(4).take_while(|&c| c == b' ').count();
-    let level = (indent <= 3).then(|| s[indent..].bytes().take_while(|&c| c == b'#').count())?;
-    if !(1..=6).contains(&level) {
+    heading_bytes(s.bytes())
+}
+
+/// Like [`heading`] over a line without its ending. Reads at most
+/// one byte past the marker, so the title can stay in the editor.
+pub fn heading_bytes(line: impl Iterator<Item = u8>) -> Option<(u8, usize)> {
+    let mut line = line.peekable();
+    let mut run = |byte, limit| {
+        let mut n = 0;
+        while line.next_if_eq(&byte).is_some() {
+            n += 1;
+            if n > limit {
+                return None;
+            }
+        }
+        Some(n)
+    };
+    let indent = run(b' ', 3)?;
+    let level = run(b'#', 6)?;
+    if level == 0 || !matches!(line.peek(), None | Some(b' ' | b'\t')) {
         return None;
     }
-    let rest = &s[indent + level..];
-    let spaces = rest
-        .bytes()
-        .take_while(|&c| matches!(c, b' ' | b'\t'))
-        .count();
-    (rest.is_empty() || spaces > 0).then_some((level as u8, indent + level + spaces))
+    let spaces = line.take_while(|&c| matches!(c, b' ' | b'\t')).count();
+    Some((level as u8, indent + level + spaces))
+}
+
+#[test]
+fn seeded_heading_reader_stops_before_the_rest_of_the_line() {
+    for (prefix, expected) in [
+        ("   ######\t x", Some((6, 11))),
+        ("#x", None),
+        ("#######", None),
+        ("    ", None),
+        ("x", None),
+    ] {
+        let line = prefix
+            .bytes()
+            .chain(std::iter::once_with(|| panic!("read past {prefix:?}")));
+        assert_eq!(heading_bytes(line), expected);
+    }
+    for (line, expected) in [("", None), ("#", Some((1, 1))), (" ##\t", Some((2, 4)))] {
+        assert_eq!(heading_bytes(line.bytes()), expected);
+    }
 }
 
 pub(crate) fn rule(s: &str) -> bool {

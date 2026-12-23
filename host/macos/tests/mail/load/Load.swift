@@ -60,7 +60,8 @@ func runInboxLoad(
       NSEvent.keyEvent(
         with: .keyDown, location: .zero, modifierFlags: [], timestamp: now(),
         windowNumber: window.windowNumber, context: nil, characters: name,
-        charactersIgnoringModifiers: name, isARepeat: repeated, keyCode: name == "n" ? 45 : 38)!)
+        charactersIgnoringModifiers: name, isARepeat: repeated,
+        keyCode: name == "n" ? 45 : name == "k" ? 40 : 38)!)
   }
   inboxWait("initial inbox") { status() == expected(0, 0) && covered(0) }
   var arrivals = 0
@@ -106,4 +107,11 @@ func runInboxLoad(
   ]
   try! JSONSerialization.data(withJSONObject: report, options: [.sortedKeys])
     .write(to: URL(fileURLWithPath: "report.json"))
+  if scenario == "busy" {
+    // Thread 120 sits at the bottom of the 656-point clip. Moving back
+    // fifteen 36-point rows leaves it in view.
+    for i in 0..<15 { key("k", i > 0) }
+    inboxWait("reverse selection") { status() == expected(105, arrivals) }
+    precondition(covered(105) && covered(120))
+  }
 }

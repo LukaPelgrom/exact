@@ -229,7 +229,11 @@ fn a_constant_picture_keeps_its_colour_through_every_mip() {
     for mip in 0..mips.levels() {
         let (size, bytes) = mips.level(mip).unwrap();
         assert_eq!(size, 256 >> mip);
-        assert!(bytes.chunks_exact(4).all(|p| p == [40, 80, 120, 200]));
+        assert!(bytes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .all(|p| *p == [40, 80, 120, 200]));
     }
     assert!(mips.level(9).is_none());
 }
@@ -252,7 +256,7 @@ fn solid_white_matches_white_block_byte_for_byte_across_all_mips() {
             for l in 0..mips.levels() {
                 let (side, level) = mips.level(l).unwrap();
                 assert_eq!(level.len(), enc.level_bytes(side));
-                for block in level.chunks_exact(16) {
+                for block in level.as_chunks::<16>().0 {
                     assert_eq!(
                         block, expected,
                         "{enc:?} srgb={srgb} mip {l} ({side}x{side}) differed from white_block"

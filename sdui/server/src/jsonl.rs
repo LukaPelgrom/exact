@@ -21,15 +21,16 @@ use crate::diagnostics::{
     JsonlDiagnostic, CANONICAL_CELL_KINDS, CANONICAL_CHART_MARKS, CANONICAL_NODE_KINDS,
     CANONICAL_OPS,
 };
-use crate::expr_parser::{parse_formula, parse_interp, ParseCtx};
-use crate::math::compile_tex_to_wire;
+use crate::expr_parser::{checked_formula, checked_interp, child_formula, ParseCtx};
+use crate::math::{compile_tex_to_wire, MAX_TEX_INPUT_BYTES};
 use exact_engine_wire::DecodeBudget;
+use exact_sdui_wire::math_layout::{MAX_MATH_DEPTH, MAX_MATH_NODES, MAX_MATRIX_DIM};
 use exact_sdui_wire::{
-    codec::try_seal_widget_skeleton, decode_x3wd, is_reserved_unrendered_kind_name,
-    node_kind_from_rendered_name, try_encode_frame, AssignOp, CalcDef, CellDef, FormulaExpr, Frame,
-    NodeAction, NodeAttr, NodeKind, Profile, ScalarValue, SeriesDef, StaticTable, StylePresetTable,
-    WidgetCellGraph, WireError, WireNode, MAX_CALCS, MAX_CELLS, MAX_SERIES, MAX_TABLES,
-    MAX_TABLE_ROWS_TOTAL,
+    cells::validate_expr, codec::try_seal_widget_skeleton, decode_x3wd,
+    is_reserved_unrendered_kind_name, node_kind_from_rendered_name, try_encode_frame, AssignOp,
+    CalcDef, CellDef, FormulaExpr, Frame, NodeAction, NodeAttr, NodeKind, Profile, ScalarValue,
+    SeriesDef, StaticTable, StylePresetTable, WidgetCellGraph, WireError, WireNode, MAX_CALCS,
+    MAX_CELLS, MAX_SERIES, MAX_TABLES, MAX_TABLE_ROWS_TOTAL,
 };
 use std::collections::BTreeMap;
 
@@ -416,11 +417,15 @@ impl JsonlCompiler {
                     tables: &self.tables,
                     loop_var: None,
                 };
-                // Fail-soft cell degradation (D4.2): a malformed calc degrades to "—"
-                // instead of aborting the widget stream.
-                let expr = match parse_formula(expr_str, &ctx) {
-                    Ok(e) => e,
-                    Err(_) => {
+                // Degrade a malformed calc on its own line (LLP 1210.000 D4).
+                // The widget-wide count() budget still applies at done.
+                let valid = |e: &FormulaExpr| {
+                    let calcs = self.calcs.len();
+                    validate_expr(e, self.cells.len(), calcs, &self.tables, false, 0, &mut 0)
+                };
+                let expr = match checked_formula(expr_str, &ctx) {
+                    Ok(e) if valid(&e).is_ok() => e,
+                    _ => {
                         self.degraded_calcs += 1;
                         FormulaExpr::Lit(ScalarValue::Str(String::from("—")))
                     }
@@ -789,15 +794,8 @@ impl JsonlCompiler {
                         None,
                     ));
                 };
-                let expr = parse_formula(expr_str, &ctx).map_err(|e| {
-                    JsonlDiagnostic::new(
-                        line_no,
-                        "patch",
-                        format!("calcs.{calc_id}"),
-                        "UNKNOWN_REF",
-                        format!("invalid formula for calc '{calc_id}': {e:?}"),
-                        None,
-                    )
+                let expr = checked_formula(expr_str, &ctx).map_err(|e| {
+                    e.diagnostic(line_no, "patch", format!("calcs.{calc_id}"), &ctx)
                 })?;
                 calcs[usize::from(idx)].expr = expr;
             }
@@ -882,28 +880,14 @@ impl JsonlCompiler {
                     node.style_rule = sr;
                 }
                 if let Some(text) = patch_obj.get("text").and_then(BorrowedVal::as_str) {
-                    let expr = parse_interp(text, &ctx).map_err(|_| {
-                        JsonlDiagnostic::new(
-                            line_no,
-                            "patch",
-                            format!("nodes.{node_id}.text"),
-                            "UNKNOWN_REF",
-                            "invalid interpolation expression in patched 'text'",
-                            None,
-                        )
+                    let expr = checked_interp(text, &ctx).map_err(|e| {
+                        e.diagnostic(line_no, "patch", format!("nodes.{node_id}.text"), &ctx)
                     })?;
                     replace_or_push_text_sink(&mut node.attrs, 0, expr);
                 }
                 if let Some(label) = patch_obj.get("label").and_then(BorrowedVal::as_str) {
-                    let expr = parse_interp(label, &ctx).map_err(|_| {
-                        JsonlDiagnostic::new(
-                            line_no,
-                            "patch",
-                            format!("nodes.{node_id}.label"),
-                            "UNKNOWN_REF",
-                            "invalid interpolation expression in patched 'label'",
-                            None,
-                        )
+                    let expr = checked_interp(label, &ctx).map_err(|e| {
+                        e.diagnostic(line_no, "patch", format!("nodes.{node_id}.label"), &ctx)
                     })?;
                     replace_or_push_text_sink(&mut node.attrs, 1, expr);
                 }
@@ -915,15 +899,8 @@ impl JsonlCompiler {
                     );
                 }
                 if let Some(when_str) = patch_obj.get("when").and_then(BorrowedVal::as_str) {
-                    let expr = parse_formula(when_str, &ctx).map_err(|_| {
-                        JsonlDiagnostic::new(
-                            line_no,
-                            "patch",
-                            format!("nodes.{node_id}.when"),
-                            "UNKNOWN_REF",
-                            "invalid boolean expression in patched 'when'",
-                            None,
-                        )
+                    let expr = checked_formula(when_str, &ctx).map_err(|e| {
+                        e.diagnostic(line_no, "patch", format!("nodes.{node_id}.when"), &ctx)
                     })?;
                     node.attrs.retain(|a| !matches!(a, NodeAttr::Visibility(_)));
                     node.attrs.push(NodeAttr::Visibility(expr));
@@ -1075,54 +1052,30 @@ impl JsonlCompiler {
         };
         let mut attrs = Vec::new();
         if let Some(text) = obj.get("text").and_then(BorrowedVal::as_str) {
-            let expr = parse_interp(text, &ctx).map_err(|e| {
-                JsonlDiagnostic::new(
-                    line_no,
-                    op,
-                    "text",
-                    "UNKNOWN_REF",
-                    format!("invalid interpolation in 'text': {e:?}"),
-                    None,
-                )
-            })?;
+            let expr =
+                checked_interp(text, &ctx).map_err(|e| e.diagnostic(line_no, op, "text", &ctx))?;
             attrs.push(NodeAttr::TextSink { sink: 0, expr });
         }
         if let Some(label) = obj.get("label").and_then(BorrowedVal::as_str) {
-            let expr = parse_interp(label, &ctx).map_err(|e| {
-                JsonlDiagnostic::new(
-                    line_no,
-                    op,
-                    "label",
-                    "UNKNOWN_REF",
-                    format!("invalid interpolation in 'label': {e:?}"),
-                    None,
-                )
-            })?;
+            let expr = checked_interp(label, &ctx)
+                .map_err(|e| e.diagnostic(line_no, op, "label", &ctx))?;
             attrs.push(NodeAttr::TextSink { sink: 1, expr });
         }
         if let Some(ref_name) = obj.get("ref").and_then(BorrowedVal::as_str) {
+            let format = obj.get("fmt").and_then(BorrowedVal::as_str);
             let expr = if let Some(&c) = self.calc_index.get(ref_name) {
                 FormulaExpr::Calc(c)
             } else if let Some(&c) = self.cell_index.get(ref_name) {
                 FormulaExpr::Cell(c)
             } else {
-                parse_formula(ref_name, &ctx).map_err(|_| {
-                    let all_syms = self
-                        .calc_index
-                        .keys()
-                        .chain(self.cell_index.keys())
-                        .map(String::as_str);
-                    JsonlDiagnostic::new(
-                        line_no,
-                        op,
-                        "ref",
-                        "UNKNOWN_REF",
-                        format!("unknown cell or calc reference '{ref_name}'"),
-                        format_did_you_mean(suggest_closest(ref_name, all_syms)),
-                    )
-                })?
+                let parse = if format.is_some() {
+                    child_formula
+                } else {
+                    checked_formula
+                };
+                parse(ref_name, &ctx).map_err(|e| e.diagnostic(line_no, op, "ref", &ctx))?
             };
-            let expr = if let Some(fmt_name) = obj.get("fmt").and_then(BorrowedVal::as_str) {
+            let expr = if let Some(fmt_name) = format {
                 let fmt = parse_num_fmt(line_no, op, fmt_name)?;
                 attrs.push(NodeAttr::FormatHint(fmt));
                 FormulaExpr::Format(Box::new(expr), fmt)
@@ -1232,7 +1185,11 @@ impl JsonlCompiler {
                         "tex",
                         "BUDGET_EXCEEDED",
                         "TeX math input exceeded budget or failed parse",
-                        None,
+                        Some(format!(
+                            "Use supported TeX with at most {MAX_TEX_INPUT_BYTES} bytes, \
+                             {MAX_MATH_NODES} nodes and nesting depth {MAX_MATH_DEPTH}. \
+                             Limit matrices to {MAX_MATRIX_DIM} rows and {MAX_MATRIX_DIM} cells per row."
+                        )),
                     )
                 })?;
                 attrs.push(NodeAttr::MathAst(bytes));
@@ -1258,16 +1215,8 @@ impl JsonlCompiler {
             attrs.push(NodeAttr::EachTable(idx));
         }
         if let Some(when_str) = obj.get("when").and_then(BorrowedVal::as_str) {
-            let expr = parse_formula(when_str, &ctx).map_err(|e| {
-                JsonlDiagnostic::new(
-                    line_no,
-                    op,
-                    "when",
-                    "UNKNOWN_REF",
-                    format!("invalid visibility formula in 'when': {e:?}"),
-                    None,
-                )
-            })?;
+            let expr = checked_formula(when_str, &ctx)
+                .map_err(|e| e.diagnostic(line_no, op, "when", &ctx))?;
             attrs.push(NodeAttr::Visibility(expr));
         }
         let action = if let Some(press) = obj.get("onPress").and_then(BorrowedVal::as_object) {

@@ -38,8 +38,10 @@ final class SessionView {
   var links: [CADisplayLink] = []
   var next: Double? = 0
   var draining = true
+  var acceptsWake = true
   var arms = 0
   var wakes = 0
+  var takes = 0
 
   func displayLink(target: NSObject, selector: Selector) -> CADisplayLink {
     let link = CADisplayLink(target, selector)
@@ -48,6 +50,7 @@ final class SessionView {
   }
 
   func take() {
+    takes += 1
     if draining { clock.rearm(self) }
   }
 }
@@ -57,7 +60,7 @@ func queryAppDeadline(
   _ token: inout OpaquePointer?
 ) -> Bool {
   let host = Unmanaged<SessionView>.fromOpaque(raw).takeUnretainedValue()
-  guard let next = host.next else { return false }
+  guard host.draining, let next = host.next else { return false }
   at = next
   host.arms += 1
   token = OpaquePointer(raw)
@@ -75,6 +78,7 @@ func releaseAppDeadlineArm(_ token: OpaquePointer) {
 func postAppWake(_ raw: UnsafeMutableRawPointer, _ token: OpaquePointer?, _ now: Double) -> Bool {
   let host = Unmanaged<SessionView>.fromOpaque(raw).takeUnretainedValue()
   precondition(host.arms == 1 && token == OpaquePointer(raw) && now >= host.next!)
+  guard host.acceptsWake else { return false }
   host.wakes += 1
   return true
 }
@@ -97,9 +101,15 @@ MainActor.assumeIsolated {
   old.deliver()
   precondition(!current.invalidated && host.wakes == 0, "Old callback stopped the new display link")
 
+  let beforeFrames = host.takes
+  host.acceptsWake = false
+  current.deliver()
+  precondition(host.wakes == 0 && host.arms == 1 && host.takes == beforeFrames)
+  host.acceptsWake = true
   for count in 1...4 {
     current.deliver()
     precondition(host.wakes == count && host.arms == 1)
+    precondition(host.takes == beforeFrames + (macCoreOffMain ? 0 : count))
     precondition(!current.invalidated && host.links.count == 2, "Rebuilt the link between frames")
   }
   host.next = macHostNowMs() + 30_000
@@ -140,11 +150,24 @@ MainActor.assumeIsolated {
   let pending = host.clock.activeTimer!
   host.next = 0
   host.take()
+  let beforeTimer = host.takes
   host.draining = false
   let deadline = Date().addingTimeInterval(5)
   while host.wakes == 5 && Date() < deadline {
     _ = RunLoop.main.run(mode: .default, before: deadline)
   }
   precondition(host.wakes == 6 && host.arms == 0)
+  precondition(host.takes == beforeTimer + (macCoreOffMain ? 0 : 1))
+  if macCoreOffMain {
+    // The accepted arm is hidden until the worker publishes the next one.
+    precondition(host.clock.activeTimer === pending && !pending.isCancelled)
+    host.draining = true
+    host.next = macHostNowMs() + 30_000
+    host.take()
+    precondition(host.clock.activeTimer === pending && host.arms == 1)
+    host.next = nil
+    host.take()
+    precondition(host.arms == 0)
+  }
   precondition(pending.isCancelled && host.clock.activeTimer == nil)
 }

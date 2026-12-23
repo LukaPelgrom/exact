@@ -1,4 +1,5 @@
 //! Bounded mail workload for the production AppKit presenter (LLP 1252).
+mod bar;
 pub(super) mod clipboard;
 mod dialog;
 mod load;
@@ -8,6 +9,7 @@ mod probe;
 mod retained;
 mod selection;
 mod store;
+mod unbound;
 mod video;
 mod zoom;
 
@@ -438,7 +440,11 @@ fn exercise_inspector(worker: bool) {
     let source = include_str!("inspector.contract");
     let plain = source
         .lines()
-        .filter(|line| !line.contains("exactNativeChain(") && !line.contains("firstTop(chain)"))
+        .filter(|line| {
+            !line.contains("exactNativeChain(")
+                && !line.contains("exactGeometry(")
+                && !line.contains("firstTop(chain)")
+        })
         .collect::<Vec<_>>()
         .join("\n");
     let padded = source.replace(
@@ -533,7 +539,10 @@ type ScrollReading = { adjustedContentInset: Insets, frameLayoutGuide: Rect, con
 fn describeRect(r: Rect) -> string = `${round(r.x)},${round(r.y)},${round(r.width)},${round(r.height)}`
 type ScrollBox = { scroll: ScrollReading? }
 fn describe(e: Insets) -> string = `${e.top},${e.right},${e.bottom},${e.left}`
-type Box = { available: bool, generation: number, frame: Rect? }
+type Areas = { auxiliaryTopLeftArea: Rect?, auxiliaryTopRightArea: Rect? }
+type Box = { available: bool, generation: number, frame: Rect?, chrome: Areas? }
+fn area(r: Rect?) -> string = match r { case some(f) => describeRect(f), case none => "missing" }
+fn areas(b: Box) -> string = match b.chrome { case some(c) => area(c.auxiliaryTopLeftArea) + "/" + area(c.auxiliaryTopRightArea), case none => "absent" }
 fn heightOf(b: Box) -> number = match b.frame { case some(r) => r.height, case none => -1 }
 component App
   resource port = exactGeometry("measured") as shape ScrollBox
@@ -557,6 +566,7 @@ component App
       column id="sa-mac-screen" height="var(--exact-screen-safe-area-inset-top, 1px)" testId="screen"
       text `${round(heightOf(content))},${round(heightOf(screen))}` testId="readout"
       text `${round(relationTop(chain, "window-content"))},${round(relationTop(chain, "screen"))},${round(firstTop(chain))},${round(relationTop(chain, "root"))}` testId="native"
+      text areas(content) testId="areas"
       column height="env(safe-area-inset-top)" testId="view"
       column width=100 height=80 scale=0.5 translate="10% 25%"
         column id="badge" width=40 height=20 translate="6px 4px" rotate="90deg" testId="badge"
@@ -816,7 +826,7 @@ fn authored_positions(worker: bool) {
     );
 }
 
-fn exercise_list_fixture(
+pub(super) fn exercise_list_fixture(
     worker: bool,
     case: &str,
     contract: &str,
@@ -844,7 +854,7 @@ fn exercise_list_fixture(
         serde_json::json!({
             "data": if case == "Collection" { vec!["markdown-links"] } else { vec![] },
             "app":{"name":name,"id":format!("org.example.{}",name.to_lowercase())},
-            "host":{"macos":{"workerEngine":worker,"window":{"keepRunning":case == "Windows", "compactToolbar":compact_toolbar}}}
+            "host":{"macos":{"workerEngine":worker,"window":{"keepRunning":matches!(case, "Windows" | "RenameRetirement"), "compactToolbar":compact_toolbar}}}
         })
         .to_string(),
     )
@@ -1171,113 +1181,7 @@ fn exercise_collection_sides(worker: bool) {
     exercise_list_fixture(
         worker,
         "Collection",
-        r#"
-keyframes appear:
-  from opacity=0
-keyframes vanish:
-  to opacity=0 translate="0% 50%"
-keyframes spin:
-  from rotate="0deg"
-  to rotate="360deg"
-keyframes rise:
-  from opacity=0 translate="10px 8px"
-
-routes nav:
-  home "/" split width=280 minWidth=800:
-    detail "/detail"
-  index "/index"
-component App:
-  state rows = range(80)
-  action open:
-    nav = push(nav, "/detail")
-  view:
-    main navigationBack="back" navigationKey=`${top(nav).id}` viewport-fit="cover" width="100%" height="100%":
-      for e in stack(nav) key=e.id:
-        if e.name == "index":
-          column navigationKey=`${e.id}` position="absolute" inset=0:
-            list virtualized=true listStyle="none" width=280 height=240 estimated-item-height=48:
-              for i in rows key=i:
-                row height=48:
-                  text `Collection ${i}`
-        if e.name == "detail":
-          column navigationKey=`${e.id}` position="absolute" inset=0 scale=0.5 testId="detail" background-color="purple":
-            text "Detail"
-        if e.name == "home":
-          column navigationKey=`${e.id}` navigationScroll="photos" position="absolute" inset=0 navigationBar="auto":
-            header:
-              h1 "Collection"
-            scroll id="photos" testId="port" flex=1 min-height=0:
-              column padding-left=26 padding-right=26:
-                Cards(min=160)
-                button "Open" press=open testId="open"
-                view height=1200
-
-component Cards:
-  props:
-    min: number
-  state step = 0
-  state still = false
-  state wide = false
-  state swapped = false
-  state visible = false
-  action fade:
-    visible = !visible
-  action reorder:
-    swapped = !swapped
-  action resize:
-    wide = true
-  action toggle:
-    step = (step + 1) % 4
-  action reverse:
-    step = 0
-  action stop:
-    still = true
-    wide = false
-  view:
-    view display="grid" grid-template-columns=`repeat(auto-fill, minmax(${min}px, 1fr))` gap=14 justify-items="center":
-      view position="relative" width="100%" max-width=320 aspect-ratio=1 background-color="blue" testId="first":
-        view position="absolute" inset=0 scale=(step == 0 ? 0.5 : step == 1 ? 1 : step == 2 ? -0.5 : 0) transform-origin="0 0" transition=(still ? "none" : "scale 350ms ease") testId="cover" background-color="green":
-          button "Cover" width="100%" height="100%" press=toggle testId="tile" background-color="red"
-      button "Toggle" press=toggle width="100%" max-width=320 aspect-ratio=1 background-color="red" testId="second"
-      button "Reverse" press=reverse width="100%" max-width=320 aspect-ratio=1 background-color="green" testId="third"
-      view width=(wide ? 240 : 120) height=100 background-color="blue" testId="pivot" box-shadow="0 2px 6px rgba(0, 0, 0, 0.12), 0 1px 3px black" scale=(step == 1 ? 1 : 0.5) opacity=(step == 1 ? 1 : 0.25) transform-origin="100% 100%" transition=(still ? "none" : "scale 350ms ease, opacity 350ms ease")
-      view width=80 height=40 background-color="red" testId="slide" scale=(step == 1 ? 1 : 0.5) translate=(step == 1 ? "60px 0px" : "0px 0px") transition=(still ? "none" : "scale 350ms ease, translate 700ms linear")
-      view width=60 height=40 testId="color" background-color=(step == 1 ? "blue" : "red") transition=(still ? "none" : "background-color 350ms linear")
-      view width=64 height=80 testId="shade" background-color="white" background-image=(step == 1 ? "none" : "linear-gradient(to top, rgba(0,0,0,0.8) 0%, transparent 50%)")
-      text (step == 1 ? "Two lakes" : visible ? "One [mountain](https://example.org/cafe\u0301)" : "One [mountain](https://example.org/caf\u00e9)")
-        markup="markdown" data-markdown-links=(swapped ? "false" : "true")
-        width=140 height=48 user-select="text" white-space="pre-line" line-height=1.294 testId="reader"
-      text "A long line followed by several more words" width=80 height=64 user-select="text" line-clamp=1 text-overflow="ellipsis" pointer-events="none" testId="clamped-reader"
-      button "Stop" press=stop testId="stop"
-      button "Resize" press=resize testId="resize"
-      button "Reorder" press=reorder testId="reorder"
-      view width="100%" height=60 background-color="gray" testId="fluid" -exact-layout-transition="300ms ease"
-      view width=160 height=70 background-color="gray" testId="tray":
-        column width=60 height=25 margin-left=(wide ? 40 : 0):
-          view width=50 height=25 background-color="blue" testId="nested" -exact-layout-transition="300ms ease"
-        view width=(wide ? 100 : 50) height=25 background-color="blue" testId="percent"
-          translate=(wide ? "50% 0px" : "0% 0px") transition="translate 300ms linear"
-          -exact-layout-transition="300ms linear"
-        view width=(wide ? 100 : 50) height=15 background-color="red" testId="immediate"
-          translate=(wide ? "50% 0px" : "0% 0px") transition="translate 300ms linear"
-          -exact-layout-transition=(wide ? "none" : "300ms linear")
-        if visible:
-          view position="absolute" left=5 top=3 width=90 height=40 background-color="green" opacity=0.8 testId="badge":
-            animation=(still ? "none" : "appear 200ms ease both")
-            -exact-exit-animation=(still ? "none" : "vanish 350ms ease both, spin 350ms linear, spin 350ms ease")
-            view position="absolute" top=0 right=0 width=30 height=14 background-color="red" testId="stripe"
-            button "Remove" press=fade testId="removeBadge" width=40 height=35
-      view width=76 height=76 backgroundMaterial=(visible ? "glass" : "none") border-radius=24 testId="medal"
-      button "Fade" testId="fade" press=fade
-      view width=20 height=20 background-color="red" testId="spinner"
-        animation=(visible ? "spin 800ms linear infinite" : "spin 800ms linear infinite, spin 400ms linear infinite")
-      view width=80 height=30 background-color="blue" testId="toast" translate="10px 0px" animation="rise 200ms ease-out both"
-      row width=160 height=55:
-        for name in (swapped ? ["lake", "park"] : ["park", "lake"]) key=name:
-          view testId=name width=(wide ? 75 : 60) height=(wide ? 50 : 40) background-color="blue"
-            scale=(name == "lake" && swapped ? 0.5 : 1) transition="scale 350ms ease"
-            -exact-layout-transition=(still ? "none" : "-exact-spring(438.6, 41.9, 1)")
-"#,
+        include_str!("collection.contract"),
         include_str!("CollectionWindow.swift"),
     );
 }

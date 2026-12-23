@@ -280,7 +280,7 @@ component NotFound
     );
     assert!(win_script.contains("\\u003c/script>"), "{win_script}");
 
-    // 5. `css_sheet::fold_js_style_parts` preserves inline-script escaping across folded literals
+    // 5. `css_sheet::style_expression` preserves inline-script escaping across folded literals
     // (exercise via live dynamic style expression with `</script><!--` in font-family alongside another literal).
     let (_css_dir, css_req) = fixture(
         r#"component App:

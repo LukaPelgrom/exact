@@ -20,7 +20,8 @@ import UIKit
     // the system bottom band to an edge-attached detent.
     let system =
       (nav.viewIfLoaded?.safeAreaInsets.bottom ?? 0) - nav.additionalSafeAreaInsets.bottom
-    let bottom = max(0, content.safeAreaInsets.bottom - system)
+    let policy: ExactSceneControllerMargins? = host.snapshot?.row(id, .controllermargins)
+    let bottom = policy?.ignores_bottom == 1 ? 0 : max(0, content.safeAreaInsets.bottom - system)
     let next = (frame.maxY + bottom).rounded(.up)
     guard height != next else { return false }
     height = next

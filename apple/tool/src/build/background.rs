@@ -45,9 +45,7 @@ pub(in crate::build) fn prepare(
     has_delivery: bool,
 ) -> Result<Vec<BackgroundTaskSpec>> {
     let tasks = background_tasks_from_manifest(bundle_id, manifest).map_err(|e| e.to_string())?;
-    if tasks.is_empty() {
-        return Ok(tasks);
-    }
+    return_if!(tasks.is_empty() => Ok(tasks));
     reject_if!(has_delivery =>
         "background_tasks cannot be combined with over-the-air delivery; background handlers execute bundled bytecode only");
     let bytes = ibex_bytes.ok_or(
@@ -104,9 +102,7 @@ pub(super) fn format_task_entries(tasks: &[BackgroundTaskSpec]) -> String {
 /// `BGTaskScheduler.shared.register`, and wiring bundled JS handler dispatch.
 /// Emits nothing when `tasks` is empty (`P9`).
 pub(super) fn emit_hooks(out: &mut String, tasks: &[BackgroundTaskSpec], app_modules: bool) {
-    if tasks.is_empty() {
-        return;
-    }
+    return_if!(tasks.is_empty());
     let task_entries = format_task_entries(tasks);
     let (params, invoke_args, body) = if app_modules {
         (

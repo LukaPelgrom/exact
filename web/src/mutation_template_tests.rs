@@ -380,3 +380,38 @@ fn seeded_window_turn_requires_the_draft_and_acceptance_points() {
         }
     }
 }
+
+mod admission {
+    use crate::regressions_tests::{fixture, refused};
+
+    #[test]
+    fn mutation_assignments_only_conflict_with_sends_to_the_same_slot() {
+        let source = r#"source save(id: string) -> string:
+  url "https://requests.example/save/{id}"
+  method "POST"
+component App:
+  state id = "draft"
+  mutation first as shape string
+  mutation second as shape string
+  action submit:
+    first = none
+    send second = save(id)
+  view:
+    button "Submit" press=submit
+"#;
+        let conflict = source.replace("first = none", "second = none");
+        for development in [false, true] {
+            let (_app, mut request) = fixture(source);
+            request.development = development;
+            let result = crate::build(&request);
+            assert_eq!(result.exit_code, 0, "{:?}", result.findings);
+
+            let (_app, mut request) = fixture(&conflict);
+            request.development = development;
+            refused(
+                &request,
+                "cannot send and assign the same mutation (`second`)",
+            );
+        }
+    }
+}

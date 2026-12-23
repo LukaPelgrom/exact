@@ -6,6 +6,7 @@
 use exact_apple_tool::admit::admit_ios_plan;
 use exact_apple_tool::build::{self, Options, SCROLL_EDGE_HOOKS};
 use exact_apple_tool::root;
+use exact_apple_tool::simulator::Simulator;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -710,115 +711,6 @@ struct ScrollEdgeProbe {
 }
 "#;
 
-struct EphemeralSimulator {
-    udid: String,
-}
-
-impl EphemeralSimulator {
-    fn boot_ios26_plus() -> Self {
-        let out = Command::new("xcrun")
-            .args(["simctl", "list", "runtimes", "available", "-j"])
-            .output()
-            .expect("xcrun simctl list runtimes available -j");
-        assert!(
-            out.status.success(),
-            "simctl list runtimes failed: {}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-        let json: serde_json::Value = serde_json::from_slice(&out.stdout).expect("runtimes json");
-        let runtimes = json["runtimes"].as_array().expect("runtimes array");
-        let mut candidates: Vec<(u32, bool, String, String)> = Vec::new();
-        for rt in runtimes {
-            if rt["isAvailable"].as_bool() != Some(true) {
-                continue;
-            }
-            let Some(id) = rt["identifier"].as_str() else {
-                continue;
-            };
-            let Some(rest) = id.strip_prefix("com.apple.CoreSimulator.SimRuntime.iOS-") else {
-                continue;
-            };
-            let Some(major) = rest.split('-').next().and_then(|m| m.parse::<u32>().ok()) else {
-                continue;
-            };
-            if major < 26 {
-                continue;
-            }
-            let device_type = rt["supportedDeviceTypes"].as_array().and_then(|arr| {
-                arr.iter().find_map(|d| {
-                    let did = d["identifier"].as_str()?;
-                    did.contains("iPhone").then(|| did.to_owned())
-                })
-            });
-            if let Some(dtype) = device_type {
-                // Prefer generic iOS runtime (e.g. iOS-27-2) over device-specific variant.
-                let is_generic = rest.split('-').count() == 2;
-                candidates.push((major, is_generic, id.to_owned(), dtype));
-            }
-        }
-        candidates.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| b.0.cmp(&a.0)));
-        let (_, _, runtime_id, device_type) = candidates
-            .into_iter()
-            .next()
-            .expect("requires an available iOS 26+ Simulator runtime");
-
-        let name = format!("exact3-scroll-edge-probe-{}", std::process::id());
-        let create = Command::new("xcrun")
-            .args(["simctl", "create", &name, &device_type, &runtime_id])
-            .output()
-            .expect("xcrun simctl create");
-        assert!(
-            create.status.success(),
-            "simctl create failed: {}",
-            String::from_utf8_lossy(&create.stderr)
-        );
-        let udid = String::from_utf8(create.stdout).unwrap().trim().to_owned();
-        let sim = Self { udid };
-        let boot = Command::new("xcrun")
-            .args(["simctl", "boot", &sim.udid])
-            .output()
-            .expect("xcrun simctl boot");
-        assert!(
-            boot.status.success(),
-            "simctl boot failed: {}",
-            String::from_utf8_lossy(&boot.stderr)
-        );
-        let ready = Command::new("xcrun")
-            .args(["simctl", "bootstatus", &sim.udid, "-b"])
-            .output()
-            .expect("xcrun simctl bootstatus");
-        assert!(
-            ready.status.success(),
-            "simctl bootstatus failed: {}",
-            String::from_utf8_lossy(&ready.stderr)
-        );
-        sim
-    }
-
-    fn delete(mut self) {
-        self.cleanup();
-    }
-
-    fn cleanup(&mut self) {
-        if self.udid.is_empty() {
-            return;
-        }
-        let udid = std::mem::take(&mut self.udid);
-        let _ = Command::new("xcrun")
-            .args(["simctl", "shutdown", &udid])
-            .output();
-        let _ = Command::new("xcrun")
-            .args(["simctl", "delete", &udid])
-            .output();
-    }
-}
-
-impl Drop for EphemeralSimulator {
-    fn drop(&mut self) {
-        self.cleanup();
-    }
-}
-
 fn compile_real_session_probe(dir: &Path, name: &str, host_swift: &Path) -> PathBuf {
     let sdk = sim_sdk();
     let target = sim_target();
@@ -959,20 +851,13 @@ fn ios_scroll_edge_host_runtime_probe_on_simulator() {
     let broken_bin =
         compile_real_session_probe(tmp.path(), "ios_scroll_edge_broken_probe", &broken_host);
 
-    let sim = EphemeralSimulator::boot_ios26_plus();
-    let run = |bin: &Path| {
-        Command::new("xcrun")
-            .args(["simctl", "spawn", &sim.udid, bin.to_str().unwrap()])
-            .output()
-            .expect("simctl spawn")
-    };
-
-    let prod_out = run(&prod_bin);
+    let mut sim = Simulator::fresh_named("scroll-edge").expect("owned scroll-edge simulator");
+    let prod_out = sim.run_probe(&prod_bin).expect("run scroll-edge probe");
     let stdout = String::from_utf8_lossy(&prod_out.stdout);
     let stderr = String::from_utf8_lossy(&prod_out.stderr);
-    let broken_out = run(&broken_bin);
+    let broken_out = sim.run_probe(&broken_bin).expect("run row-removal control");
     let broken_stderr = String::from_utf8_lossy(&broken_out.stderr);
-    sim.delete();
+    sim.delete().expect("delete scroll-edge simulator");
 
     assert!(
         prod_out.status.success() && stdout.contains("IOS_SCROLL_EDGE_PASSED"),

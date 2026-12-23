@@ -52,6 +52,37 @@ fn shown(host: &mut Host<Kept>) -> (String, String) {
 }
 
 #[test]
+fn seeded_a_late_answer_changes_the_button_target_without_moving_focus() {
+    let source = r#"type Word = { word: string }
+component App:
+  state saved = "unsaved"
+  resource next = next() as shape Word else empty()
+  action save:
+    saved = next.word
+  view:
+    column:
+      button "Save" id=`save-${next.word}` testId="save" press=save width=100 height=40
+      text saved testId="saved"
+"#;
+    let kept = Kept::default();
+    let plan = contract::compile(source).unwrap();
+    let mut host = Host::boot(plan, "/", kept.clone(), (), support::SMALL).unwrap();
+    host.frame().unwrap();
+    host.pointer_down(10., 10.).unwrap();
+    let button = host.find("save").unwrap();
+    kept.give("next", "later");
+    host.settle().unwrap();
+    host.frame().unwrap();
+    assert_eq!(host.focus(), Some(button));
+    assert_eq!(host.find("save-later"), Some(button));
+    host.pointer_up(10., 10.).unwrap();
+    assert_eq!(host.text("saved").as_deref(), Some("unsaved"));
+    host.pointer_down(10., 10.).unwrap();
+    host.pointer_up(10., 10.).unwrap();
+    assert_eq!(host.text("saved").as_deref(), Some("later"));
+}
+
+#[test]
 fn an_answer_given_later_from_another_thread_reaches_the_page() {
     let kept = Kept::default();
     let mut host = boot(&kept);

@@ -4,6 +4,48 @@
 
 mod wire;
 
+/// Runs the source selection of `build.sh` for an app with a video, with images, both or neither.
+#[cfg(unix)]
+#[test]
+fn a_video_gets_the_reader_of_app_files_and_only_images_get_their_cache() {
+    let hybrid = env!("CARGO_MANIFEST_DIR");
+    let recipe = std::fs::read_to_string(format!("{hybrid}/build.sh")).unwrap();
+    let block = |feature: &str| {
+        let start = format!("if [ \"$has_{feature}\" = \"1\" ]; then\n    set -- ");
+        assert_eq!(recipe.matches(&start).count(), 1, "{feature}");
+        let (_, rest) = recipe.split_once(&start).unwrap();
+        format!("{start}{}\nfi\n", rest.split_once("\nfi\n").unwrap().0)
+    };
+    let script = format!(
+        "root=$1 has_video=$2 has_images=$3 has_video_controls=0 has_image_events=0\n\
+         has_image_sizes=0 host_dir=$1/android/hybrid/app/src/main/java/exact/android\n\
+         set --\n{}{}printf '%s\\n' \"$@\"",
+        block("video"),
+        block("images")
+    );
+    for (video, images, expected) in [
+        ("1", "0", &["AppFiles.kt"][..]),
+        ("0", "1", &["AppFiles.kt", "AppImages.kt"]),
+        ("1", "1", &["AppFiles.kt", "AppImages.kt"]),
+        ("0", "0", &[]),
+    ] {
+        let run = std::process::Command::new("sh")
+            .args(["-euc", &script, "sh"])
+            .arg(format!("{hybrid}/../.."))
+            .args([video, images])
+            .output()
+            .unwrap();
+        assert!(run.status.success(), "{run:?}");
+        let sources = String::from_utf8(run.stdout).unwrap();
+        let names: Vec<_> = sources
+            .lines()
+            .filter_map(|path| path.rsplit('/').next())
+            .filter(|name| name.starts_with("App"))
+            .collect();
+        assert_eq!(names, expected, "video {video}, images {images}");
+    }
+}
+
 #[cfg(all(exact_native, exact_video))]
 mod video_tests {
     use exact_android::{FixedMeasure, Session};
@@ -29,6 +71,9 @@ component App
   state isPaused = false
   state isMuted = true
   state showHero = true
+  state speed = 1
+  state loudness = 1
+  state time = 0
   action swapClip
     clip = "assets/videos/demo-b.m4v"
   action togglePause
@@ -37,16 +82,22 @@ component App
     isMuted = !isMuted
   action toggleHero
     showHero = !showHero
+  action skipAhead
+    speed = 2
+    loudness = 0.25
+    time = 12.5
   view
     column width="100%" height="100%"
       if showHero
-        video clip paused=isPaused loop=true muted=isMuted playsinline=true object-fit="cover" width="100%" height=320 border-radius=16 testId="hero-video"
+        video clip paused=isPaused loop=true muted=isMuted playbackRate=speed volume=loudness currentTime=time playsinline=true object-fit="cover" width="100%" height=320 border-radius=16 testId="hero-video"
       button press=swapClip testId="swap"
         text "Swap"
       button press=togglePause testId="pause"
         text "Pause"
       button press=toggleMute testId="mute"
         text "Mute"
+      button press=skipAhead testId="skip"
+        text "Skip"
       button press=toggleHero testId="toggle-hero"
         text "Toggle"
 "##;
@@ -103,6 +154,7 @@ component App
         assert_ne!(v1.flags & (1 << 2), 0, "muted=true");
         assert_ne!(v1.flags & (1 << 3), 0, "playsinline=true");
         assert_ne!(v1.flags & (1 << 4), 0, "local asset marked bundled");
+        assert_eq!(v1.playback, [1., 1., 0.]);
         let video_id = v1.node;
         let video_node = session
             .snapshot()
@@ -150,7 +202,20 @@ component App
             .expect("incremental EXVD tail after unmute");
         assert_eq!(tail4.upserts[0].flags & (1 << 2), 0, "muted=false");
 
-        // 5. Conditional unmount retires video node and emits removal in EXVD tail.
+        // 5. Volume, speed and time reach the player without another change.
+        let (skip_id, skip_gen) = find_button(&session, "Skip");
+        assert!(session.press(session.snapshot().header.revision, skip_id, skip_gen, 35));
+        let d5 = session
+            .take_and_acknowledge_delta()
+            .expect("delta after skip");
+        let tail5 = mirror
+            .apply(&d5)
+            .video
+            .expect("incremental EXVD tail after skip");
+        assert_eq!(tail5.upserts[0].playback, [0.25, 2., 12.5]);
+        assert_eq!(tail5.upserts[0].flags, tail4.upserts[0].flags);
+
+        // 6. Conditional unmount retires video node and emits removal in EXVD tail.
         let (toggle_id, toggle_gen) = find_button(&session, "Toggle");
         assert!(session.press(
             session.snapshot().header.revision,
@@ -158,15 +223,15 @@ component App
             toggle_gen,
             40
         ));
-        let d5 = session
+        let d6 = session
             .take_and_acknowledge_delta()
             .expect("delta after conditional unmount");
-        let tail5 = mirror
-            .apply(&d5)
+        let tail6 = mirror
+            .apply(&d6)
             .video
             .expect("EXVD removal tail after unmount");
-        assert_eq!(tail5.removals, vec![video_id]);
-        assert!(tail5.upserts.is_empty());
+        assert_eq!(tail6.removals, vec![video_id]);
+        assert!(tail6.upserts.is_empty());
     }
 
     #[test]

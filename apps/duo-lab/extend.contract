@@ -1,0 +1,23 @@
+use Hierarchy, FirstRow, EdgeReading, entries, insets, reading, measuredHeight, measuredTop, positionSaid from "./safe-areas.contract"
+
+component ExtendScreen:
+  props:
+    routeKey: string
+  resource controller = exactNativeChain("sa-extend-picture") as shape Hierarchy
+  resource hero = exactGeometry("sa-extend-picture") as shape FirstRow
+  resource foot = exactGeometry("sa-extend-foot") as shape FirstRow
+  derive bottom = match foot.frame { case some(f) => some(f.y + f.height), case none => none }
+  view:
+    column navigationKey=routeKey position="absolute" inset=0 testId="screen-sa-extend":
+      header:
+        text "Extend" role="heading" aria-level=1
+      image "assets/alpine-water.png" id="sa-extend-picture" aria-label="Alpine water" height=160 object-fit="cover" -exact-safe-area-extend="top" testId="sa-extend-picture"
+      column position="absolute" top=0 left=0 right=0 height=0 -exact-safe-area-ignore="container top" background-color="light-dark(#ffffff99, #00000099)" pointer-events="none" aria-hidden=true
+      scroll flex=1 min-height=0:
+        column padding=12 gap=5:
+          text "Only the reflections reach under the bars." font-weight=600
+          EdgeReading(label="Controller", value=reading(insets(entries(controller).at(0))), name="sa-extend-raw")
+          EdgeReading(label="Photo top", value=measuredTop(hero), name="sa-extend-top")
+          EdgeReading(label="Photo height", value=measuredHeight(hero), name="sa-extend-height")
+          EdgeReading(label="Lower photo bottom", value=positionSaid(bottom), name="sa-extend-bottom")
+      image "assets/alpine-water.png" id="sa-extend-foot" aria-hidden=true height=120 object-fit="cover" -exact-safe-area-extend="bottom" testId="sa-extend-foot"

@@ -373,8 +373,14 @@ impl<R> Rows<R> {
     pub(crate) fn extend_sorted_text<'a, I>(&mut self, iter: I)
     where
         R: Clone,
-        I: ExactSizeIterator<Item = (u64, R, &'a str)>,
+        I: ExactSizeIterator<Item = (u64, R, &'a str)> + Clone,
     {
+        if iter.len() == self.len() && self.keys().copied().eq(iter.clone().map(|r| r.0)) {
+            for (slot, (_, row, text)) in self.values_mut().zip(iter) {
+                Self::replace_text(slot, row, text);
+            }
+            return;
+        }
         let mut incoming = iter.peekable();
         let total = incoming.len();
         let Some(&(first, _, _)) = incoming.peek() else { return };
@@ -643,6 +649,16 @@ impl<R> Rows<R> {
             }
         }
         Ok(())
+    }
+
+    /// Drain a full scratch block in key order without shifting the remaining rows.
+    pub(crate) fn take_block(&mut self, keys: &[u64]) -> Option<alloc::vec::IntoIter<Pair<R>>> {
+        let Repr::Flat(v) = &self.repr else { return None };
+        if v.len() != keys.len() || !v.iter().map(|r| r.0).eq(keys.iter().copied()) {
+            return None;
+        }
+        let Repr::Flat(v) = core::mem::take(&mut self.repr) else { unreachable!() };
+        Some(v.into_iter())
     }
 
     #[inline(never)]

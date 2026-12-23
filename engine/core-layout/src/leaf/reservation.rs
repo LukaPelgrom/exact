@@ -2,10 +2,24 @@ use super::*;
 
 /// Rare leaf metadata (live-time reservations, replaced natural sizes, native button chrome)
 /// boxed lazily so plain text leaves pay one null pointer instead of 32 bytes inline.
+#[derive(Default)]
 pub(super) struct LeafExtras {
     pub(super) reservation: Option<Rc<str>>,
     pub(super) natural: Option<(f32, f32)>,
     pub(super) button_chrome: Option<ButtonChrome>,
+    pub(super) authored_ratio: Option<f64>,
+}
+
+/// The ratio a replaced box falls back to while it has no natural one.
+pub(crate) fn auto_ratio(kind: LayoutKind, style: &ComputedStyle) -> Option<[f32; 2]> {
+    use LayoutKind::*;
+    let (true, ratio) = style.aspect_ratio() else {
+        return None;
+    };
+    ratio.filter(|&ratio| {
+        matches!(kind, Image | Svg | WebView | Video | NativeView)
+            && exact_core::style_ir::valid_aspect_ratio(ratio)
+    })
 }
 
 impl CoreLeaf {
@@ -22,6 +36,21 @@ impl CoreLeaf {
         self.extras.as_deref()?.button_chrome
     }
 
+    /// The natural ratio, else the one `aspect-ratio: auto <ratio>` names (CSS Sizing 4
+    /// §5.1): it holds an image's place until the image loads.
+    pub(super) fn ratio(&self) -> Option<f64> {
+        self.natural()
+            .filter(|&(w, h)| w > 0. && h > 0.)
+            .map(|(w, h)| f64::from(w) / f64::from(h))
+            .or(self.extras.as_deref()?.authored_ratio)
+    }
+    pub(super) fn set_authored_ratio(&mut self, style: &ComputedStyle) {
+        if let Some([w, h]) = auto_ratio(self.kind, style) {
+            let extras = self.extras.get_or_insert_with(Default::default);
+            extras.authored_ratio = Some(f64::from(w) / f64::from(h));
+        }
+    }
+
     pub(super) fn reservation_bounds(
         &self,
         measurer: &TextSource,
@@ -36,13 +65,7 @@ impl CoreLeaf {
             let (mut cand, pts) = measurer
                 .unwrapped(line, font, i32::MAX)
                 .map_err(|_| LeafFailure::InvalidReply)?;
-            if let Some(p) = pts {
-                if p[0] >= 0. {
-                    if let Ok(u) = LayoutUnit::from_f64(f64::from(p[0]), Rounding::Ceil) {
-                        cand.width = cand.width.max(u.raw());
-                    }
-                }
-            }
+            round_unwrapped_width(&mut cand.width, pts);
             if cand.width < 0 || cand.height < 0 {
                 return Err(LeafFailure::InvalidReply);
             }

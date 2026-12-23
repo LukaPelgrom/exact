@@ -103,6 +103,7 @@ fn alignment(value: GridAlignment) -> String {
     match value {
         GridAlignment::Standard(a) => a.css(),
         GridAlignment::Safe(a) => named(true, &a.css()),
+        GridAlignment::Unsafe(a) => format!("unsafe {}", a.css()),
         GridAlignment::SelfStart { safe } => named(safe, "self-start"),
         GridAlignment::SelfEnd { safe } => named(safe, "self-end"),
         GridAlignment::Left { safe } => named(safe, "left"),

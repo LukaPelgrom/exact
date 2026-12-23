@@ -44,8 +44,10 @@ fn bell_pixels_are_read_from_the_native_device() {
             .retain(|c| !matches!(c, Command::Draw(v, _) if v.end - v.start == 144));
         let without = gpu::submit(&mut control, &frame).unwrap().unwrap();
         let mask: Vec<u8> = pixels
-            .chunks_exact(4)
-            .zip(without.chunks_exact(4))
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(without.as_chunks::<4>().0)
             .map(|(a, b)| u8::from((0..3).any(|c| a[c].abs_diff(b[c]) > 3)))
             .collect();
         if i == 3 {

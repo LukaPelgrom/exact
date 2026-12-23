@@ -38,10 +38,10 @@ struct TextReplacement {
   }
 
   func normalized(singleLine: Bool) -> Self {
+    let lf = text.replacingOccurrences(of: "\r\n", with: "\n", options: .literal)
+      .replacingOccurrences(of: "\r", with: "\n", options: .literal)
     var edit = self
-    edit.text = text.replacingOccurrences(of: "\r\n", with: "\n")
-      .replacingOccurrences(of: "\r", with: "\n")
-    if singleLine { edit.text = edit.text.replacingOccurrences(of: "\n", with: "") }
+    edit.text = singleLine ? lf.replacingOccurrences(of: "\n", with: "", options: .literal) : lf
     return edit
   }
 

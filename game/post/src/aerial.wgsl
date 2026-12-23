@@ -1,21 +1,3 @@
-fn aerial_det(a: vec3f, b: vec3f, c: vec3f) -> f32 {
-    return dot(a, cross(b, c));
-}
-
-fn aerial_cross4(a: vec4f, b: vec4f, c: vec4f) -> vec4f {
-    return vec4f(
-        aerial_det(a.yzw, b.yzw, c.yzw),
-        -aerial_det(a.xzw, b.xzw, c.xzw),
-        aerial_det(a.xyw, b.xyw, c.xyw),
-        -aerial_det(a.xyz, b.xyz, c.xyz),
-    );
-}
-
-fn aerial_point(m: mat4x4f, ndc: vec2f, z: f32) -> vec4f {
-    let p = aerial_cross4(m[0] - ndc.x * m[3], m[1] - ndc.y * m[3], m[2] - z * m[3]);
-    return select(p, -p, dot(m[3], p) < 0.0);
-}
-
 fn aerial_hg(cos_theta: f32, g: f32) -> f32 {
     let gc = clamp(g, -0.95, 0.95);
     let g2 = gc * gc;
@@ -31,13 +13,9 @@ fn effect(colour: vec4f, depth: vec4f, size: vec2f, point: vec2f, p: array<vec4f
         return colour;
     }
 
-    let m = transpose(exact_globals.view_proj);
-    let ndc = vec2f(point.x * 2.0 - 1.0, 1.0 - point.y * 2.0);
-    let near = aerial_point(m, ndc, 1.0);
-    let far = aerial_point(m, ndc, 0.0);
-    let cam_pos = near.xyz / max(abs(near.w), 1e-6) * select(1.0, -1.0, near.w < 0.0);
-    let raw_dir = far.xyz * near.w - near.xyz * far.w;
-    let rd = normalize(raw_dir + vec3f(0.0, 0.0, select(0.0, 1e-6, dot(raw_dir, raw_dir) < 1e-12)));
+    let ray = post_world_ray(point, depth.x);
+    let cam_pos = ray.origin;
+    let rd = ray.direction;
 
     let sun_raw = p[0].xyz;
     let sun_dir = normalize(sun_raw + vec3f(0.0, select(0.0, 1.0, dot(sun_raw, sun_raw) < 1e-8), 0.0));
@@ -57,12 +35,9 @@ fn effect(colour: vec4f, depth: vec4f, size: vec2f, point: vec2f, p: array<vec4f
 
     // Distance height fog applies strictly to finite geometry (sky stays at depth <= 1e-5).
     if (density > 0.0 && depth.x > 1e-5) {
-        let hit = aerial_point(m, ndc, depth.x);
-        let world_pos = hit.xyz / max(abs(hit.w), 1e-6) * select(1.0, -1.0, hit.w < 0.0);
-        let dist = length(world_pos - cam_pos);
-        let eff_dist = max(dist - start_distance, 0.0);
+        let eff_dist = max(ray.distance - start_distance, 0.0);
         if (eff_dist > 0.0) {
-            let h0 = cam_pos.y + rd.y * min(start_distance, dist) - base_height;
+            let h0 = cam_pos.y + rd.y * min(start_distance, ray.distance) - base_height;
             var factor = 1.0;
             if (height_falloff > 1e-4) {
                 let a = height_falloff * rd.y * eff_dist;

@@ -42,6 +42,35 @@ test('split docs guide resolves authored #overview-2 to the destination page fra
   expect(resolveAnchor('/docs/guide', true, anchors, 'overview-3', skipped)).toEqual({ href: '/docs/guide/overview-1#overview-1', ok: true });
 });
 
+test('a numbered chapter keeps its number in the authored anchor and out of its page title and path', () => {
+  const md = '# Guide\n\n## Set up\n\n## 14. A page\n\n### Files\n\n## 2.5 Units\n';
+  const { parts, anchors } = splitDocHeadings(marked.lexer(md, { gfm: true }), '/docs/guide', true, plain);
+  expect(parts.map(p => [p.title, p.anchor])).toEqual([['Set up', 'set-up'], ['A page', 'a-page'], ['2.5 Units', '25-units']]);
+  const resolve = (anchor: string) => resolveAnchor('/docs/guide', true, anchors, anchor, new Set());
+  expect(resolve('14-a-page')).toEqual({ href: '/docs/guide/a-page', ok: true });
+  expect(resolve('files')).toEqual({ href: '/docs/guide/a-page#files', ok: true });
+  expect(resolve('a-page').ok).toBe(false);
+});
+
+test('chapters with the same title after numbering is removed have distinct paths', () => {
+  const md = '# Guide\n\n## Setup\n\n## 1. Setup\n\n## 2. Setup\n';
+  const { anchors } = splitDocHeadings(marked.lexer(md), '/docs/guide', true, plain);
+  expect([...anchors].map(([id, target]) => [id, target.path])).toEqual([
+    ['setup', '/docs/guide/setup'],
+    ['1-setup', '/docs/guide/setup-1'],
+    ['2-setup', '/docs/guide/setup-2'],
+  ]);
+});
+
+test('skipped sections resolve numbered chapter anchors to the overview and refuse subheadings inside skipped sections', () => {
+  const md = '# Guide\n\n## 1. Contents\n\n### Quick links\n\n## 2. Setup\n';
+  const { anchors } = splitDocHeadings(marked.lexer(md, { gfm: true }), '/docs/guide', true, plain);
+  const skipped = new Set(['contents']);
+  expect(resolveAnchor('/docs/guide', true, anchors, '1-contents', skipped)).toEqual({ href: '/docs/guide', ok: true });
+  expect(resolveAnchor('/docs/guide', true, anchors, 'quick-links', skipped)).toEqual({ href: '/docs/guide#quick-links', ok: false });
+  expect(resolveAnchor('/docs/guide', true, anchors, '2-setup', skipped)).toEqual({ href: '/docs/guide/setup', ok: true });
+});
+
 test('slugger avoids empty/dash IDs, keeps numbered suffixes unique, skips H1, distinguishes camel-cased split routes, and runs in linear time', () => {
   const slug = slugger();
   // Emoji- and punctuation-only headings never become "" or "-".
@@ -95,10 +124,10 @@ test('get_site_overview serves the loaded build overview without fetching unvers
   };
   try {
     for (const file of [
-      '../app.ts', '../constants/site.ts', '../constants/search.ts', '../markdown-fences.ts',
+      '../app.ts', '../markdown-sections.ts', '../constants/site.ts', '../constants/search.ts', '../markdown-fences.ts',
       '../tools/markdown-headings.ts', '../tools/gen.ts', '../tools/descriptions.ts',
       '../tools/headings.ts', '../tools/page-lists.ts', '../tools/prompts.ts',
-      '../tools/public-hygiene.ts', '../tools/snapshot-version.ts', '../tools/render-blocks.ts',
+      '../tools/public-hygiene.ts', '../tools/recipes.ts', '../tools/snapshot-version.ts', '../tools/render-blocks.ts',
       '../constants/exact-contract.tmLanguage.json',
     ]) {
       const dest = resolve(dir, 'tests', file);
@@ -261,7 +290,7 @@ test('tools/gen.ts catches broken site-page links, escaped @main paths, malforme
       '../constants/site.ts', '../constants/search.ts', '../markdown-fences.ts',
       '../tools/markdown-headings.ts', '../tools/gen.ts', '../tools/descriptions.ts',
       '../tools/headings.ts', '../tools/page-lists.ts', '../tools/prompts.ts',
-      '../tools/public-hygiene.ts', '../tools/snapshot-version.ts', '../tools/render-blocks.ts',
+      '../tools/public-hygiene.ts', '../tools/recipes.ts', '../tools/snapshot-version.ts', '../tools/render-blocks.ts',
       '../constants/exact-contract.tmLanguage.json',
     ]) {
       const dest = resolve(dir, 'tests', file);
@@ -275,16 +304,20 @@ export const searchSuggestions = [];
 export const headTitles = {};
 export const tabs = [{ id: 'learn', title: 'Learn', icon: '' }];
 export const sections = [{ title: 'Learn', tab: 'learn', pages: [
+  { route: 'docs', path: '/docs', source: 'site/pages/home.md', landing: true, description: 'Documentation home page for link validation test.' },
   { route: 'start', path: '/docs/start', source: 'site/pages/start.md', description: 'Start page description for link validation test.' },
   { route: 'guide', path: '/docs/guide', source: '@main/web/GUIDE.md', description: 'Guide page description for link validation test.' },
+  { route: 'secret', path: '/docs/secret', source: 'site/pages/secret.md', description: 'Hidden page description for link validation test.', hidden: true },
 ] }];
 `);
-    write('docs/site/constants/redirects.ts', 'export const redirects = {};\n');
+    write('docs/site/constants/redirects.ts', `export const redirects = {\n  '/old-setup': '/docs/start#setup',\n};\n`);
     write('docs/site/app.contract', '  // routes: generated by tools/gen.ts from constants/navigation.ts\n  // routes: end\n');
     write('web/src/mod.rs', 'fn a() {}\nfn b() {}\n');
     write('apps/demo/README.md', '# Demo\n\n## See [the *guide*](other.md)\n');
     write('docs/missing.md', '# Exists under docs but not above repo root\n');
+    write('docs/site/pages/home.md', '# Docs\n\n## Principles\n\n### Agent native\n\nInspect a view.\n');
     write('docs/site/pages/start.md', '# Start\n\nOpen [the repo](../../@main/) or [the guide](../../@main/web/GUIDE.md).\n\n## Setup\n\nSteps.\n');
+    write('docs/site/pages/secret.md', '# Secret\n\n## Hidden section\n\nPrivate.\n');
     write('web/GUIDE.md', '# Guide\n\nSee [code](src/mod.rs#L1-L2), [demo](../apps/demo/), [section](../apps/demo/README.md#see-the-guide), and [start](../docs/site/pages/start.md#setup).\n');
 
     const okRun = Bun.spawnSync([process.execPath, 'tools/gen.ts'], { cwd: dir });
@@ -298,16 +331,104 @@ export const sections = [{ title: 'Learn', tab: 'learn', pages: [
     expect(guideData).toContain('"/docs/start#setup"');
     const startData = readFileSync(join(dir, 'content/start.ts'), 'utf8');
     expect(startData).toContain('/tree/');
+    const redirectsModule = readFileSync(join(dir, 'content/redirects.ts'), 'utf8');
+    expect(redirectsModule).toContain('"/old-setup":"/docs/start"');
+    const siteData = JSON.parse(readFileSync(join(dir, 'assets/content/site-data.json'), 'utf8'));
+    expect(siteData.redirects['/old-setup']).toBe('/docs/start');
 
+    write('docs/site/constants/redirects.ts', `export const redirects = {
+  '/bad-section': '/docs/start#missing',
+  '/empty-section': '/docs/start#',
+  '/hidden-section': '/docs/secret#hidden-section',
+  '/landing-section': '/docs#agent-native',
+};\n`);
     write('docs/site/pages/start.md', '# Start\n\nOpen [typo](does-not-exist.md).\n');
     write('web/GUIDE.md', '# Guide\n\nSee [bad range](src/mod.rs#L1-2), [dir anchor](../apps/demo/#nope), and [escaped](../../missing.md).\n');
-    const badRun = Bun.spawnSync([process.execPath, 'tools/gen.ts'], { cwd: dir });
+    const badRun = Bun.spawnSync([process.execPath, 'tools/gen.ts'], { cwd: dir, env: { ...process.env, SITE_PUBLISH: '1' } });
     expect(badRun.exitCode).toBe(1);
     const stderr = badRun.stderr.toString();
+    expect(stderr).toContain('redirect /bad-section -> /docs/start#missing: no page or section lives at /docs/start#missing');
+    expect(stderr).toContain('redirect /empty-section -> /docs/start#: no page or section lives at /docs/start#');
+    expect(stderr).toContain('redirect /hidden-section -> /docs/secret#hidden-section: no page or section lives at /docs/secret#hidden-section');
+    expect(stderr).toContain('redirect /landing-section -> /docs#agent-native: no page or section lives at /docs#agent-native');
     expect(stderr).toContain('site/pages/start.md -> site/pages/does-not-exist.md#');
     expect(stderr).toContain('@main/web/GUIDE.md -> @main/web/src/mod.rs#L1-2');
     expect(stderr).toContain('@main/web/GUIDE.md -> @main/apps/demo/#nope');
     expect(stderr).toContain('@main/web/GUIDE.md -> missing.md#');
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('tools/gen.ts resolves redirected recipe links onto site targets and rejects relative links in recipe leads', async () => {
+  const { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } = await import('node:fs');
+  const { dirname, join, resolve } = await import('node:path');
+  const siteDir = resolve(import.meta.dir, '..');
+  const root = mkdtempSync(join(siteDir, 'node_modules/.gen-recipes-test-'));
+  const dir = join(root, 'docs/site');
+  const write = (rel: string, content: string) => {
+    const file = join(root, rel);
+    mkdirSync(dirname(file), { recursive: true });
+    writeFileSync(file, content);
+  };
+  try {
+    for (const file of [
+      '../constants/site.ts', '../constants/search.ts', '../markdown-fences.ts',
+      '../tools/markdown-headings.ts', '../tools/gen.ts', '../tools/descriptions.ts',
+      '../tools/headings.ts', '../tools/page-lists.ts', '../tools/prompts.ts',
+      '../tools/public-hygiene.ts', '../tools/recipes.ts', '../tools/snapshot-version.ts', '../tools/render-blocks.ts',
+      '../constants/exact-contract.tmLanguage.json',
+    ]) {
+      const dest = resolve(dir, 'tests', file);
+      mkdirSync(dirname(dest), { recursive: true });
+      copyFileSync(resolve(import.meta.dir, file), dest);
+    }
+    write('docs/site/constants/versions.ts', updateVersionsRegistrySource(readFileSync(resolve(import.meta.dir, '../constants/versions.ts'), 'utf8'), []));
+    write('docs/site/constants/navigation.ts', `
+export const agentRows = [];
+export const searchSuggestions = [];
+export const headTitles = {};
+export const tabs = [{ id: 'learn', title: 'Learn', icon: '' }];
+export const sections = [{ title: 'Learn', tab: 'learn', pages: [
+  { route: 'start', path: '/docs/start', source: 'site/pages/start.md', description: 'Start page description for recipe link test.' },
+  { route: 'data', path: '/docs/learn/data', source: 'site/pages/data.md', description: 'Data page description for recipe link test.' },
+  { route: 'recipes', path: '/docs/recipes', source: 'site/pages/recipes.md', description: 'Recipes index description for recipe link test.' },
+  { route: 'recipeListRows', path: '/docs/recipes/list-rows', source: '@main/contract/reference/docs/recipes/list-rows.md' },
+] }];
+`);
+    write('docs/site/constants/redirects.ts', `export const redirects = {\n  '/docs/recipes/persisted-setting': '/docs/learn/data#save-a-small-value',\n};\n`);
+    write('docs/site/app.contract', '  // routes: generated by tools/gen.ts from constants/navigation.ts\n  // routes: end\n');
+    write('docs/site/pages/start.md', '# Start\n\nStart content.\n');
+    write('docs/site/pages/data.md', '# Data\n\nData guide.\n\n## Save a small value\n\nPersist one value.\n');
+    write('docs/site/pages/recipes.md', '# Recipes\n\n{{RECIPES}}\n');
+    write('contract/reference/docs/recipes/list-rows.md', [
+      '# Recipe: list rows',
+      '',
+      'Build selectable list rows with swipe actions and a footer summary.',
+      '',
+      'For saving one setting, see [persisted-setting.md](persisted-setting.md).',
+      '',
+    ].join('\n'));
+
+    const okRun = Bun.spawnSync([process.execPath, 'tools/gen.ts'], { cwd: dir });
+    expect(okRun.stderr.toString()).toBe('');
+    expect(okRun.exitCode).toBe(0);
+    const listRowsData = readFileSync(join(dir, 'content/recipeListRows.ts'), 'utf8');
+    expect(listRowsData).toContain('"/docs/learn/data#save-a-small-value"');
+    expect(listRowsData).not.toContain('github.com/expo/exact/blob/');
+    const listRowsMd = readFileSync(join(dir, 'assets/markdown/recipeListRows.md'), 'utf8');
+    expect(listRowsMd).toContain('/docs/learn/data.md#save-a-small-value)');
+    expect(listRowsMd).not.toContain('github.com/expo/exact/blob/');
+
+    write('contract/reference/docs/recipes/list-rows.md', [
+      '# Recipe: list rows',
+      '',
+      'Build selectable list rows with [persisted-setting.md](persisted-setting.md) across launches.',
+      '',
+    ].join('\n'));
+    const badRun = Bun.spawnSync([process.execPath, 'tools/gen.ts'], { cwd: dir });
+    expect(badRun.exitCode).toBe(1);
+    expect(badRun.stderr.toString()).toContain('cannot contain relative links');
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

@@ -13,6 +13,8 @@ use alloc::vec::Vec;
 pub const MAX_MATH_DEPTH: usize = 12;
 pub const MAX_MATH_NODES: usize = 256;
 pub const MAX_MATH_BYTES: usize = 16_384;
+/// Maximum number of rows per matrix and cells per row.
+pub const MAX_MATRIX_DIM: usize = 32;
 
 /// Structural math box AST (closed MathML Core / native box-layout subset).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -96,7 +98,7 @@ pub struct MathLayout {
     pub rules: Vec<MathRule>,
 }
 
-/// Validate AST node count and nesting depth ceilings before encoding or layout.
+/// Check node count, nesting depth and matrix dimensions before encoding or layout.
 pub fn validate_math_ast(node: &MathBox) -> Result<usize, WireError> {
     fn walk(n: &MathBox, depth: usize, count: &mut usize) -> Result<(), WireError> {
         if depth > MAX_MATH_DEPTH {
@@ -140,6 +142,9 @@ pub fn validate_math_ast(node: &MathBox) -> Result<usize, WireError> {
             }
             MathBox::Delimited { body, .. } => walk(body, depth + 1, count),
             MathBox::Matrix { rows } => {
+                if rows.len() > MAX_MATRIX_DIM || rows.iter().any(|r| r.len() > MAX_MATRIX_DIM) {
+                    return Err(WireError::BudgetExceeded);
+                }
                 for row in rows {
                     for cell in row {
                         walk(cell, depth + 1, count)?;
@@ -350,13 +355,13 @@ fn decode_node(
         }
         11 => {
             let rn = usize::from(take_u16(b, at)?);
-            if rn > 32 {
+            if rn > MAX_MATRIX_DIM {
                 return Err(WireError::BudgetExceeded);
             }
             let mut rows = Vec::with_capacity(rn);
             for _ in 0..rn {
                 let cn = usize::from(take_u16(b, at)?);
-                if cn > 32 {
+                if cn > MAX_MATRIX_DIM {
                     return Err(WireError::BudgetExceeded);
                 }
                 let mut row = Vec::with_capacity(cn);

@@ -100,6 +100,15 @@ final class Snapshot {
   }
 }
 
+// This fixture mounts a standalone editor without a sidebar controller.
+func preserveDisabledSearch(_: UIView, _: Bool) {}
+
+func exact_snapshot_native_chrome_control_exposed(_ raw: UnsafeMutableRawPointer, _ id: UInt32)
+  -> Bool
+{
+  !Unmanaged<Snapshot>.fromOpaque(raw).takeUnretainedValue().inert(id)
+}
+
 final class Revision {
   var header = ExactSceneHeader()
   var replaces: [ExactSceneReplace] = []
@@ -141,6 +150,9 @@ final class DialogHost {
   func setTestIdentifier(_ node: UInt32, _ identifier: String?) {}
   func activate(_ node: UInt32) -> Bool { false }
 }
+
+/// No keyboard opens in this harness.
+func openKeyboardMinY(in host: UIView) -> CGFloat? { nil }
 
 final class SessionView: UIView {
   var session: UnsafeMutableRawPointer?

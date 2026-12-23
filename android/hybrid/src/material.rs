@@ -1,20 +1,44 @@
 //! Android control and surface paint (LLP 1172.001, LLP 1053.000, LLP 1069.011).
 
+#[cfg(all(exact_scene_admission, any(exact_caret_color, exact_dynamic_colours)))]
+use exact_scene::ScopeAccent;
 #[cfg(exact_native)]
-use exact_scene::{flag, ButtonFace, Effect, Material, Node, Paint, Snapshot};
+use exact_scene::{ButtonFace, Material, Node, Snapshot};
 #[cfg(all(exact_native, exact_scene_admission))]
-use exact_scene::{ColourScope, Revision, ScopeAccent, ScopeScheme, Table};
+use exact_scene::{ColourScope, Revision, ScopeScheme, Table};
 #[cfg(all(exact_native, exact_scene_admission))]
 use std::collections::{BTreeSet, HashMap};
 
-/// Cached non-inherit `Table::ColourScope` state per node: `(scheme, accent, light, dark)`.
 #[cfg(exact_scene_admission)]
-pub(crate) type ScopeKey = (u32, u32, u32, u32);
+#[derive(Clone, Copy, Default, PartialEq)]
+pub(crate) struct ScopeKey {
+    scheme: u32,
+    #[cfg(exact_dynamic_colours)]
+    accent: [u32; 3],
+    #[cfg(exact_caret_color)]
+    caret: [u32; 3],
+}
+
+#[cfg(exact_scene_admission)]
+impl From<&ColourScope> for ScopeKey {
+    fn from(row: &ColourScope) -> Self {
+        Self {
+            scheme: row.scheme,
+            #[cfg(exact_dynamic_colours)]
+            accent: [row.accent, row.light, row.dark],
+            #[cfg(exact_caret_color)]
+            caret: [row.caret, row.caret_light, row.caret_dark],
+        }
+    }
+}
 
 /// Nodes invalidated by `Table::ColourScope` updates across one revision.
 #[cfg(exact_scene_admission)]
 pub(crate) struct ScopeInvalidations {
     pub scheme: Vec<u32>,
+    #[cfg(exact_caret_color)]
+    pub caret: Vec<u32>,
+    #[cfg(exact_dynamic_colours)]
     pub accent: Vec<u32>,
 }
 
@@ -26,10 +50,9 @@ pub(crate) fn record_whole_scope(
     sent_scopes: &mut HashMap<u32, ScopeKey>,
 ) {
     if let Some((scope, _)) = snapshot.row::<ColourScope>(id) {
-        let is_inherit = scope.scheme == ScopeScheme::Inherit as u32
-            && scope.accent == ScopeAccent::Inherit as u32;
-        if !is_inherit {
-            sent_scopes.insert(id, (scope.scheme, scope.accent, scope.light, scope.dark));
+        let key = ScopeKey::from(scope);
+        if key != ScopeKey::default() {
+            sent_scopes.insert(id, key);
         }
     }
 }
@@ -62,7 +85,7 @@ pub(crate) fn effective_dark(
     host_dark
 }
 
-/// Collect descendants whose effective colour scheme or `accent-color` changed across `rev` or
+/// Collect descendants whose effective colour scheme, caret or accent changed across `rev` or
 /// due to reparenting existing same-generation subtrees (`reparented_roots`), updating
 /// `sent_scopes` once. Stops at unchanged nested overrides (`P1`).
 #[cfg(exact_scene_admission)]
@@ -72,19 +95,21 @@ pub(crate) fn collect_scope_invalidations(
     reparented_roots: &[u32],
     sent_scopes: &mut HashMap<u32, ScopeKey>,
 ) -> ScopeInvalidations {
-    let inherit_key: ScopeKey = (
-        ScopeScheme::Inherit as u32,
-        ScopeAccent::Inherit as u32,
-        0,
-        0,
-    );
+    #[cfg(exact_caret_color)]
+    let mut caret_roots = Vec::new();
     let mut scheme_roots: Vec<u32> = Vec::new();
+    #[cfg(exact_dynamic_colours)]
     let mut accent_roots: Vec<u32> = Vec::new();
     for &id in reparented_roots {
         let scope = snapshot.row::<ColourScope>(id).map(|(s, _)| s);
+        #[cfg(exact_caret_color)]
+        if scope.is_none_or(|s| s.caret == ScopeAccent::Inherit as u32) {
+            caret_roots.push(id);
+        }
         if scope.is_none_or(|s| s.scheme == ScopeScheme::Inherit as u32) {
             scheme_roots.push(id);
         }
+        #[cfg(exact_dynamic_colours)]
         if scope.is_none_or(|s| s.accent == ScopeAccent::Inherit as u32) {
             accent_roots.push(id);
         }
@@ -106,25 +131,35 @@ pub(crate) fn collect_scope_invalidations(
         if node_removed && snapshot.item(id).is_none() {
             continue;
         }
-        if prev.0 != ScopeScheme::Inherit as u32 {
+        #[cfg(exact_caret_color)]
+        if prev.caret[0] != ScopeAccent::Inherit as u32 {
+            caret_roots.push(id);
+        }
+        if prev.scheme != ScopeScheme::Inherit as u32 {
             scheme_roots.push(id);
         }
-        if prev.1 != ScopeAccent::Inherit as u32 {
+        #[cfg(exact_dynamic_colours)]
+        if prev.accent[0] != ScopeAccent::Inherit as u32 {
             accent_roots.push(id);
         }
     }
     for row in &rev.scopes {
-        let next: ScopeKey = (row.scheme, row.accent, row.light, row.dark);
-        let prev = sent_scopes.get(&row.node).copied().unwrap_or(inherit_key);
-        if next.0 == ScopeScheme::Inherit as u32 && next.1 == ScopeAccent::Inherit as u32 {
-            sent_scopes.remove(&row.node);
+        let next = ScopeKey::from(row);
+        let prev = if next == ScopeKey::default() {
+            sent_scopes.remove(&row.node)
         } else {
-            sent_scopes.insert(row.node, next);
+            sent_scopes.insert(row.node, next)
         }
-        if next.0 != prev.0 {
+        .unwrap_or_default();
+        #[cfg(exact_caret_color)]
+        if next.caret != prev.caret {
+            caret_roots.push(row.node);
+        }
+        if next.scheme != prev.scheme {
             scheme_roots.push(row.node);
         }
-        if (next.1, next.2, next.3) != (prev.1, prev.2, prev.3) {
+        #[cfg(exact_dynamic_colours)]
+        if next.accent != prev.accent {
             accent_roots.push(row.node);
         }
     }
@@ -164,267 +199,90 @@ pub(crate) fn collect_scope_invalidations(
         |s| s.scheme != ScopeScheme::Inherit as u32,
         |_, _| true,
     );
-    let accent_predicate = |snap: &Snapshot, id: u32| -> bool {
-        if snap
-            .row::<ButtonFace>(id)
-            .is_some_and(|(f, _)| is_prominent_button_style(f.style))
-        {
-            return true;
-        }
-        #[cfg(exact_dynamic_colours)]
-        if crate::dynamic_colours::node_follows_accent(snap, id) {
-            return true;
-        }
-        false
-    };
+    #[cfg(exact_dynamic_colours)]
     let accent = walk(
         accent_roots,
         |s| s.accent != ScopeAccent::Inherit as u32,
-        accent_predicate,
+        crate::dynamic_colours::node_follows_accent,
     );
-    ScopeInvalidations { scheme, accent }
-}
-
-/// Compute the RGBA fallback background fill for a `Table::Material` row (`None` when the row
-/// carries no active `backgroundMaterial`).
-#[cfg(exact_native)]
-pub(crate) fn material_background_rgba(mat: &Material, dark: bool) -> Option<u32> {
-    if mat.material == 0 {
-        return None;
-    }
-    if mat.tinted != 0 {
-        let c = if dark { mat.tint_dark } else { mat.tint_light };
-        if (c & 0xFF) != 0 {
-            return Some(c);
-        }
-    }
-    let surface = if dark { 0x2626_29B3 } else { 0xFFFF_FFB3 };
-    Some(
-        exact_core_plan::vocab::MATERIALS
-            .get((mat.material - 1) as usize)
-            .and_then(|name| exact_core_plan::vocab::material(name))
-            .map(|m| {
-                let c = if dark { m.dark } else { m.light };
-                u32::from_be_bytes(c)
-            })
-            .unwrap_or(surface),
-    )
-}
-
-/// Whether `style` is a prominent/filled button face (`filled`, `bordered-prominent`,
-/// `prominent-glass`, `prominent-clear-glass`).
-#[cfg(exact_native)]
-#[inline]
-pub(crate) fn is_prominent_button_style(style: u32) -> bool {
-    matches!(style, 4 | 8 | 10 | 12)
-}
-
-#[cfg(exact_native)]
-fn effective_accent_rgba(snapshot: &Snapshot, node: u32, dark: bool) -> Option<u32> {
-    #[cfg(exact_scene_admission)]
-    {
-        for id in std::iter::successors(Some(node), |&id| snapshot.parent(id))
-            .take(crate::MAX_SCENE_DEPTH)
-        {
-            if let Some((scope, _)) = snapshot.row::<ColourScope>(id) {
-                if scope.accent == ScopeAccent::Rgba as u32 {
-                    return Some(if dark { scope.dark } else { scope.light });
-                }
-                if scope.accent == ScopeAccent::Auto as u32 {
-                    return None;
-                }
-            }
-        }
-        None
-    }
-    #[cfg(not(exact_scene_admission))]
-    {
-        let _ = (snapshot, node, dark);
-        None
+    #[cfg(exact_caret_color)]
+    let caret = walk(
+        caret_roots,
+        |s| s.caret != ScopeAccent::Inherit as u32,
+        |snap, id| snap.row::<exact_scene::FieldHints>(id).is_some(),
+    );
+    ScopeInvalidations {
+        scheme,
+        #[cfg(exact_caret_color)]
+        caret,
+        #[cfg(exact_dynamic_colours)]
+        accent,
     }
 }
 
+#[cfg(all(target_os = "android", exact_material_backdrop))]
+#[no_mangle]
+pub static EXACT_MATERIAL_BACKDROP: u8 = 1;
+
+// Hostless sessions can load any plan. The APK selects the encoder and canvas together.
 #[cfg(exact_native)]
-fn is_disabled_default_button(snapshot: &Snapshot, id: u32, node_flags: u32) -> bool {
-    (node_flags & flag::DISABLED) != 0
-        && snapshot
-            .row::<Effect>(id)
-            .is_none_or(|(ef, _)| ef.disabled_styled == 0)
-}
+pub(crate) const BACKDROPS: bool = cfg!(any(exact_material_backdrop, not(target_os = "android")));
 
 #[cfg(exact_native)]
-fn relative_luminance_rgba(rgba: u32) -> f32 {
-    let linear = |v: u8| {
-        let c = v as f32 / 255.0;
-        if c <= 0.040_45 {
-            c / 12.92
-        } else {
-            ((c + 0.055) / 1.055).powf(2.4)
-        }
-    };
-    let r = ((rgba >> 24) & 0xFF) as u8;
-    let g = ((rgba >> 16) & 0xFF) as u8;
-    let b = ((rgba >> 8) & 0xFF) as u8;
-    0.2126 * linear(r) + 0.7152 * linear(g) + 0.0722 * linear(b)
-}
-
-/// Compute the RGBA fallback background fill for a native `Table::ButtonFace` row,
-/// taking enclosing `ColourScope` accent overrides and disabled state into account.
-#[cfg(exact_native)]
-pub(crate) fn button_face_background_rgba(
+pub(crate) fn fallback_fill(
     snapshot: &Snapshot,
     id: u32,
-    node_flags: u32,
-    face: &ButtonFace,
     dark: bool,
-) -> Option<u32> {
-    if !matches!(face.style, 4 | 8 | 9..=12) {
-        return None;
-    }
-    if is_prominent_button_style(face.style) && is_disabled_default_button(snapshot, id, node_flags)
+    face: Option<&ButtonFace>,
+) -> (u32, f32) {
+    if let Some((mat, _)) = snapshot
+        .row::<Material>(id)
+        .filter(|(m, _)| m.material != 0)
     {
-        // Material 3 filled button disabled container: 12% onSurface.
-        return Some(if dark { 0xE6E1_E51F } else { 0x1C1B_1F1F });
-    }
-    if (face.flags & (1 << 6)) != 0 {
-        let c = if dark {
-            face.tint_dark
-        } else {
-            face.tint_light
+        let index = (mat.material - 1) as usize;
+        let surface = || {
+            exact_core_plan::vocab::MATERIALS
+                .get(index)
+                .and_then(|name| exact_core_plan::vocab::material(name))
         };
-        if (c & 0xFF) != 0 {
-            return Some(c);
+        let tint = if dark { mat.tint_dark } else { mat.tint_light };
+        if mat.tinted != 0 && tint & 0xff != 0 {
+            let blur = if BACKDROPS {
+                surface().map_or(0., |m| m.blur)
+            } else {
+                0.
+            };
+            return (tint, blur);
         }
+        let fallback = if dark { 0x2626_29B3 } else { 0xFFFF_FFB3 };
+        let fill = surface().map_or(fallback, |m| {
+            u32::from_be_bytes(if dark { m.dark } else { m.light })
+        });
+        return (fill, 0.0);
     }
-    if is_prominent_button_style(face.style) {
-        if let Some(accent) = effective_accent_rgba(snapshot, id, dark) {
-            if (accent & 0xFF) != 0 {
-                return Some(accent);
-            }
-        }
-        return Some(0x0A84_FFFF);
+    let Some(face) = face.filter(|f| matches!(f.style, 9..=12)) else {
+        return (0, 0.);
+    };
+    let tint = if dark {
+        face.tint_dark
+    } else {
+        face.tint_light
+    };
+    if face.flags & (1 << 6) != 0 && tint & 0xff != 0 {
+        return (tint, 0.);
     }
-    Some(match face.style {
+    let fill = match face.style {
+        10 | 12 => 0x0A84_FFCC,
         11 if dark => 0xFFFF_FF1A,
         11 => 0xFFFF_FF26,
         _ if dark => 0x2626_29B3,
         _ => 0xFFFF_FFB3,
-    })
-}
-
-/// Resolve the contrasting foreground ink (ARGB) for an uncoloured text/symbol node inside an
-/// enabled prominent `Table::ButtonFace` (`filled`, `bordered-prominent`, `prominent-glass`,
-/// `prominent-clear-glass`). Returns `None` outside prominent buttons, inside disabled default
-/// prominent buttons (which fall back to muted `onSurface`), or behind an intermediate opaque fill.
-#[cfg(exact_native)]
-pub(crate) fn prominent_button_foreground_argb(
-    snapshot: &Snapshot,
-    id: u32,
-    dark: bool,
-) -> Option<u32> {
-    let mut cur = snapshot.parent(id);
-    for _ in 0..crate::MAX_SCENE_DEPTH {
-        let Some(anc) = cur else { break };
-        let Some(item) = snapshot.item(anc) else {
-            break;
-        };
-        if let Some((face, _)) = snapshot.row::<ButtonFace>(anc) {
-            if !is_prominent_button_style(face.style) {
-                return None;
-            }
-            if is_disabled_default_button(snapshot, anc, item.node.flags) {
-                return None;
-            }
-            let paint_bg = snapshot.row::<Paint>(anc).map_or(0, |(p, _)| {
-                if dark {
-                    p.background_dark
-                } else {
-                    p.background_light
-                }
-            });
-            let fill_rgba = if (paint_bg & 0xFF) != 0 {
-                paint_bg
-            } else {
-                button_face_background_rgba(snapshot, anc, item.node.flags, face, dark)?
-            };
-            let surface_rgba = if dark { 0x1212_14FF } else { 0xFFFF_FFFF };
-            let effective = composite_rgba_over(fill_rgba, surface_rgba);
-            // Saturated brand primaries (blue, red, purple, orange, green) use crisp white ink;
-            // only genuinely bright/pastel/yellow prominent fills switch to black ink.
-            return Some(if relative_luminance_rgba(effective) > 0.58 {
-                0xFF00_0000
-            } else {
-                0xFFFF_FFFF
-            });
-        }
-        // Stop if an intermediate container paints its own opaque surface (e.g., an inline badge).
-        if snapshot.row::<Paint>(anc).is_some_and(|(p, _)| {
-            let bg = if dark {
-                p.background_dark
-            } else {
-                p.background_light
-            };
-            (bg & 0xFF) >= 0x80
-        }) {
-            return None;
-        }
-        cur = snapshot.parent(anc);
-    }
-    None
-}
-
-#[cfg(exact_native)]
-fn composite_rgba_over(src: u32, dst: u32) -> u32 {
-    let sa = (src & 0xFF) as f32 / 255.0;
-    let da = (dst & 0xFF) as f32 / 255.0;
-    let out_a = sa + da * (1.0 - sa);
-    if out_a <= 0.0 {
-        return 0;
-    }
-    let blend = |shift: u32| -> u32 {
-        let s = ((src >> shift) & 0xFF) as f32;
-        let d = ((dst >> shift) & 0xFF) as f32;
-        let c = (s * sa + d * da * (1.0 - sa)) / out_a;
-        c.round().clamp(0.0, 255.0) as u32
     };
-    let r = blend(24);
-    let g = blend(16);
-    let b = blend(8);
-    let a = (out_a * 255.0).round().clamp(0.0, 255.0) as u32;
-    (r << 24) | (g << 16) | (b << 8) | a
+    (fill, 0.)
 }
 
-#[cfg(exact_native)]
-fn apply_translucent_fallback(
-    fallback_rgba: u32,
-    dark: bool,
-    want_hairline: bool,
-    bg: &mut u32,
-    borders: &mut [f32; 4],
-    colors: &mut [u32; 4],
-) {
-    let bg_alpha = *bg & 0xFF;
-    let applied_fallback_bg = if bg_alpha == 0 && fallback_rgba != 0 {
-        *bg = fallback_rgba;
-        true
-    } else if bg_alpha > 0 && bg_alpha < 0x40 && fallback_rgba != 0 {
-        // A faint glaze authored over a blur material (e.g., 4% white over dark glass) needs the
-        // opaque-elevated material surface underneath on Android HWUI so scrolled content behind
-        // floating pills cannot bleed through.
-        let elevated = (fallback_rgba & 0xFFFF_FF00) | (fallback_rgba & 0xFF).max(0xF5);
-        *bg = composite_rgba_over(*bg, elevated);
-        true
-    } else {
-        false
-    };
-    if applied_fallback_bg && want_hairline && *borders == [0.0; 4] {
-        let hairline = if dark { 0xFFFF_FF2E } else { 0x0000_001F };
-        *borders = [0.5; 4];
-        *colors = [hairline; 4];
-    }
-}
-
-/// Apply `Table::Material` and `Table::ButtonFace` paint/corner fallbacks in one pass.
+/// A fill behind glass masks the backdrop. Only an explicit translucent
+/// glass tint on a clear surface requests a blur.
 #[cfg(exact_native)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn apply_paint_fallbacks(
@@ -436,35 +294,38 @@ pub(crate) fn apply_paint_fallbacks(
     borders: &mut [f32; 4],
     colors: &mut [u32; 4],
     radii: &mut [f32; 4],
-) {
-    if let Some((mat, _)) = snapshot.row::<Material>(id) {
-        if let Some(rgba) = material_background_rgba(mat, dark) {
-            apply_translucent_fallback(rgba, dark, true, bg, borders, colors);
-        }
-    }
-    if let Some((face, _)) = snapshot.row::<ButtonFace>(id) {
-        if let Some(rgba) = button_face_background_rgba(snapshot, id, node.flags, face, dark) {
-            let hairline = !is_prominent_button_style(face.style);
-            apply_translucent_fallback(rgba, dark, hairline, bg, borders, colors);
-        }
-        if *radii == [0.0; 4] {
-            let r = if (face.flags & (1 << 5)) != 0 {
-                face.corner_radius
-            } else {
-                match face.corner_style {
-                    2 => 4.0,
-                    3 => 8.0,
-                    4 => 12.0,
-                    5 => node.width.min(node.height) * 0.5,
-                    _ if matches!(face.style, 4 | 8 | 9..=12) => 8.0,
-                    _ => 0.0,
-                }
-            };
-            if r > 0.0 {
-                *radii = [r; 4];
+) -> f32 {
+    let face = snapshot.row::<ButtonFace>(id).map(|(face, _)| face);
+    let mut blur = 0.;
+    if *bg & 0xff == 0 {
+        let (fill, radius) = fallback_fill(snapshot, id, dark, face);
+        if fill != 0 {
+            *bg = fill;
+            blur = radius;
+            if *borders == [0.; 4] {
+                *borders = [0.5; 4];
+                *colors = [if dark { 0xFFFF_FF2E } else { 0x0000_001F }; 4];
             }
         }
     }
+    if let Some(face) = face.filter(|_| *radii == [0.; 4]) {
+        let r = if (face.flags & (1 << 5)) != 0 {
+            face.corner_radius
+        } else {
+            match face.corner_style {
+                2 => 4.0,
+                3 => 8.0,
+                4 => 12.0,
+                5 => node.width.min(node.height) * 0.5,
+                _ if matches!(face.style, 9..=12) => 8.0,
+                _ => 0.0,
+            }
+        };
+        if r > 0.0 {
+            *radii = [r; 4];
+        }
+    }
+    blur
 }
 
 #[cfg(exact_native)]

@@ -12,6 +12,7 @@ final class FoldHost {
   private var installedInteraction: UIInteraction?
   private var last: (sample: ExactViewportSample, keyboardGap: Float)?
   private var stopBarObservation: (() -> Void)?
+  private var lastReserved: [LocalRegion]?
   private var lastDocument: [ExactNativeBand]?
   private var displayed: (fold: ExactViewportFold, width: Float, height: Float)?
   private var pendingSample = false
@@ -49,9 +50,8 @@ final class FoldHost {
 
   func settleDisplayed() {
     pendingSample = false
-    if let sample = last?.sample {
-      displayed = (sample.fold, sample.width, sample.height)
-    }
+    guard let sample = last?.sample else { return }
+    displayed = (sample.fold, sample.width, sample.height)
   }
 
   struct Hinge {
@@ -225,8 +225,9 @@ final class FoldHost {
     return fold
   }
 
-  func sampleFold(of view: UIView) -> ExactViewportFold {
-    if let divisions = Self.divisions(of: view) {
+  func sampleFold(of view: UIView, reserved: [LocalRegion]? = nil) -> ExactViewportFold {
+    let measured = reserved?.filter(\.division).map { (frame: $0.frame, active: $0.active) }
+    if let divisions = measured ?? Self.divisions(of: view) {
       // UIKit can change division activity after the last hinge callback without resizing.
       if !retryPending && hinge.needsRetry(active: divisions.contains { $0.active }) {
         retryPending = true
@@ -243,12 +244,10 @@ final class FoldHost {
   }
 
   static func sampleKeyboardHeight(of view: UIView) -> Float {
-    if let host = view.superview, let kbMinY = openKeyboardMinY(in: host),
+    guard let host = view.superview, let kbMinY = openKeyboardMinY(in: host),
       host.bounds.maxY.isFinite, kbMinY < host.bounds.maxY
-    {
-      return Float(max(0, host.bounds.maxY - kbMinY))
-    }
-    return 0
+    else { return 0 }
+    return Float(max(0, host.bounds.maxY - kbMinY))
   }
 
   static func keyboardGap(of view: UIView, height: Float) -> Float {
@@ -288,7 +287,8 @@ final class FoldHost {
       let up = sequence(first: view as UIView, next: \.superview)
       regions = Self.sampleRegions(of: up.first { $0.next is UIViewController } ?? view, in: view)
     }
-    let fold = sampleFold(of: view)
+    let reserved = readReserved(view, view)
+    let fold = sampleFold(of: view, reserved: reserved)
     let kb = Self.sampleKeyboardHeight(of: view)
     let gap = Self.keyboardGap(of: view, height: kb)
     var sample = ExactViewportSample(
@@ -309,21 +309,29 @@ final class FoldHost {
           && gap == $0.keyboardGap && Self.sameRegions(regions, $0.sample.regions)
           && Self.sameFold(fold, $0.sample.fold)
       } == true
-    let update = documentBands(view, insets: insets, matching: lastDocument)
+    let regionsChanged = lastReserved != reserved
+    let update = documentBands(
+      view, insets: insets, reserved: reserved != nil,
+      matching: regionsChanged ? nil : lastDocument)
     guard !unchanged || update != nil else { return nil }
-    let document = update ?? lastDocument
-    let result: Int32
-    if let document {
-      result = document.withUnsafeBufferPointer { entries in
-        exact_session_resize_placed_chain(session, &sample, gap, entries.baseAddress, entries.count)
-      }
-    } else {
-      result = exact_session_resize_placed(session, &sample, gap)
-    }
+    let result =
+      (update ?? lastDocument)?.withUnsafeBufferPointer { entries in
+        if let reserved {
+          return withReserved(reserved) { list in
+            exact_session_resize_native(
+              session, &sample, gap, entries.baseAddress, entries.count, list)
+          }
+        }
+        return exact_session_resize_placed_chain(
+          session, &sample, gap, entries.baseAddress, entries.count)
+      } ?? exact_session_resize_placed(session, &sample, gap)
     if result >= 0 {
       if let update {
         if lastDocument != nil { refreshDocumentPresentation(view) }
         lastDocument = update
+        lastReserved = reserved
+        // A fold can change activity without laying out the presenting page.
+        if regionsChanged { refreshMountedOwners(view) }
       }
       if kb != (last?.sample.keyboard_height ?? 0) || gap != (last?.keyboardGap ?? 0) {
         refreshOwnerKeyboards(view)
@@ -363,37 +371,14 @@ final class FoldHost {
     return Self.shouldAnimate(from: previous, to: sample)
   }
 
-  private static func isVisibleInWindow(_ view: UIView) -> Bool {
-    view.window != nil
-      && !sequence(first: view, next: \.superview).contains {
-        $0.isHidden || $0.alpha <= 0
-      }
-  }
-
-  private func eligibleDuration(_ view: SessionView, enabled: Bool) -> TimeInterval? {
-    guard enabled, Self.isVisibleInWindow(view), !UIAccessibility.isReduceMotionEnabled,
-      #available(iOS 27.1, *)
+  private func eligibleDuration(_ view: UIView, enabled: Bool) -> TimeInterval? {
+    guard enabled, view.window != nil,
+      !sequence(first: view, next: \.superview).contains(where: { $0.isHidden || $0.alpha <= 0 }),
+      !UIAccessibility.isReduceMotionEnabled, #available(iOS 27.1, *)
     else { return nil }
     let duration = CATransaction.animationDuration()
     guard duration > 0, !CATransaction.disableActions() else { return nil }
     return duration
-  }
-
-  @available(iOS 27.1, *)
-  private static func addSpring(
-    _ layer: CALayer, keyPath: String, from value: Any, duration: TimeInterval,
-    owned: [String: CAAnimation] = [:]
-  ) -> (String, CAAnimation)? {
-    let key = "exact.fold." + keyPath
-    if let existing = layer.animation(forKey: key), owned[key] !== existing {
-      return nil
-    }
-    let animation = CASpringAnimation(perceptualDuration: duration, bounce: 0)
-    animation.keyPath = keyPath
-    animation.fromValue = value
-    animation.duration = animation.settlingDuration
-    layer.add(animation, forKey: key)
-    return layer.animation(forKey: key).map { (key, $0) }
   }
 
   private static func currentUIKitTransactionDelegate() -> AnyObject? {
@@ -405,26 +390,36 @@ final class FoldHost {
   }
 
   @available(iOS 27.1, *)
+  private static func spring(_ keyPath: String, from: Any, duration: TimeInterval)
+    -> CASpringAnimation
+  {
+    let animation = CASpringAnimation(perceptualDuration: duration, bounce: 0)
+    animation.keyPath = keyPath
+    animation.fromValue = from
+    animation.duration = animation.settlingDuration
+    return animation
+  }
+
+  @available(iOS 27.1, *)
   private static func scheduleComponent<T: Equatable>(
     _ layer: CALayer, keyPath: String, current: T, from: T, savedTarget: T?, savedFrom: T?,
-    live: [String: CAAnimation], duration: TimeInterval, equal: (T, T) -> Bool = (==)
+    owned: [String: CAAnimation], duration: TimeInterval, equal: (T, T) -> Bool = (==)
   ) -> (anims: [String: CAAnimation], from: T) {
     let key = "exact.fold." + keyPath
-    if let savedTarget, let savedFrom, live.count == 1, let a = live[key],
+    if let savedTarget, let savedFrom, owned.count == 1, let a = owned[key],
       equal(current, savedTarget)
     {
       return ([key: a], savedFrom)
     }
     if !equal(from, current) {
-      removeVerified(live.filter { $0.key != key }, from: layer)
-      if let (k, a) = addSpring(
-        layer, keyPath: keyPath, from: from, duration: duration, owned: live)
-      {
-        return ([k: a], from)
+      removeVerified(owned.filter { $0.key != key }, from: layer)
+      if let existing = layer.animation(forKey: key), owned[key] !== existing {
+        return ([:], from)
       }
-      return ([:], from)
+      layer.add(spring(keyPath, from: from, duration: duration), forKey: key)
+      return (layer.animation(forKey: key).map { [key: $0] } ?? [:], from)
     }
-    removeVerified(live, from: layer)
+    removeVerified(owned, from: layer)
     return ([:], from)
   }
 
@@ -440,12 +435,12 @@ final class FoldHost {
     let pos = scheduleComponent(
       layer, keyPath: "position.x", current: layer.position.x, from: startX,
       savedTarget: existing?.position.x, savedFrom: existing?.fromPosition.x,
-      live: existing.map { pruneLive($0.posAnims, on: layer) } ?? [:],
+      owned: existing.map { pruneLive($0.posAnims, on: layer) } ?? [:],
       duration: duration, equal: near)
     let size = scheduleComponent(
       layer, keyPath: "bounds.size.width", current: layer.bounds.size.width, from: startW,
       savedTarget: existing?.size.width, savedFrom: existing?.fromSize.width,
-      live: existing.map { pruneLive($0.sizeAnims, on: layer) } ?? [:],
+      owned: existing.map { pruneLive($0.sizeAnims, on: layer) } ?? [:],
       duration: duration, equal: near)
     guard !pos.anims.isEmpty || !size.anims.isEmpty else { return nil }
     return ActiveFoldLayer(
@@ -494,31 +489,27 @@ final class FoldHost {
       default: break
       }
     }
-    if !posAnims.isEmpty || !sizeAnims.isEmpty {
-      let lid = ObjectIdentifier(layer)
-      if var prev = framedViews[lid], prev.node == id {
-        prev.posAnims.merge(posAnims) { _, new in new }
-        prev.sizeAnims.merge(sizeAnims) { _, new in new }
-        framedViews[lid] = prev
-      } else {
-        framedViews[lid] = (id, layer, posAnims, sizeAnims)
-      }
+    guard !posAnims.isEmpty || !sizeAnims.isEmpty else { return }
+    let lid = ObjectIdentifier(layer)
+    if let prev = framedViews[lid], prev.node == id {
+      posAnims = prev.posAnims.merging(posAnims) { _, new in new }
+      sizeAnims = prev.sizeAnims.merging(sizeAnims) { _, new in new }
     }
+    framedViews[lid] = (id, layer, posAnims, sizeAnims)
   }
 
   func syncVerticalDrag(
     recognizer: AnyObject, node: UInt32, view: UIView?, active: Bool, paint: CALayer?
   ) {
     let key = ObjectIdentifier(recognizer)
-    if active, let view {
-      verticalDragHolds[key] = VerticalDragHold(view: view, node: node)
-      cancelFoldAnimations(on: view.layer, verticalOnly: true)
-      if let paint, paint !== view.layer {
-        cancelFoldAnimations(on: paint, verticalOnly: true)
-      }
-    } else {
+    guard active, let view else {
       verticalDragHolds.removeValue(forKey: key)
+      return
     }
+    verticalDragHolds[key] = VerticalDragHold(view: view, node: node)
+    cancelFoldAnimations(on: view.layer, verticalOnly: true)
+    guard let paint, paint !== view.layer else { return }
+    cancelFoldAnimations(on: paint, verticalOnly: true)
   }
 
   private func isVerticallyHeld(node: UInt32, view: UIView?) -> Bool {
@@ -540,8 +531,7 @@ final class FoldHost {
     guard verticalOnly, #available(iOS 27.1, *), !UIAccessibility.isReduceMotionEnabled else {
       activeTargets.removeValue(forKey: key)
       Self.removeVerified(entry.posAnims, from: layer)
-      Self.removeVerified(entry.sizeAnims, from: layer)
-      return
+      return Self.removeVerified(entry.sizeAnims, from: layer)
     }
     let pres = layer.presentation()
     let curX = pres?.position.x ?? entry.fromPosition.x
@@ -656,6 +646,17 @@ final class FoldHost {
     func horizontalOnly(_ node: UInt32) -> Bool {
       heightPolicy(node) || isVerticallyHeld(node: node, view: viewForNode(node))
     }
+    func activeLayer(
+      _ layer: CALayer, _ root: ObjectIdentifier?,
+      position: (anims: [String: CAAnimation], from: CGPoint),
+      size: (anims: [String: CAAnimation], from: CGSize)
+    ) -> ActiveFoldLayer? {
+      guard !position.anims.isEmpty || !size.anims.isEmpty else { return nil }
+      return ActiveFoldLayer(
+        layer: layer, superlayer: layer.superlayer, paintRoot: root,
+        position: layer.position, size: layer.bounds.size, fromPosition: position.from,
+        fromSize: size.from, duration: duration, posAnims: position.anims, sizeAnims: size.anims)
+    }
     func schedulePaint(
       _ node: UInt32, _ layer: CALayer, paintRoot: ObjectIdentifier?, horiz: Bool
     ) -> Bool {
@@ -676,19 +677,12 @@ final class FoldHost {
       let pos = Self.scheduleComponent(
         layer, keyPath: "position", current: layer.position, from: before.position,
         savedTarget: existing?.position, savedFrom: existing?.fromPosition,
-        live: existing.map { Self.pruneLive($0.posAnims, on: layer) } ?? [:], duration: duration)
+        owned: existing.map { Self.pruneLive($0.posAnims, on: layer) } ?? [:], duration: duration)
       let size = Self.scheduleComponent(
         layer, keyPath: "bounds.size", current: layer.bounds.size, from: before.size,
         savedTarget: existing?.size, savedFrom: existing?.fromSize,
-        live: existing.map { Self.pruneLive($0.sizeAnims, on: layer) } ?? [:], duration: duration)
-      if !pos.anims.isEmpty || !size.anims.isEmpty {
-        activeTargets[id] = ActiveFoldLayer(
-          layer: layer, superlayer: layer.superlayer, paintRoot: paintRoot,
-          position: layer.position, size: layer.bounds.size, fromPosition: pos.from,
-          fromSize: size.from, duration: duration, posAnims: pos.anims, sizeAnims: size.anims)
-      } else {
-        activeTargets.removeValue(forKey: id)
-      }
+        owned: existing.map { Self.pruneLive($0.sizeAnims, on: layer) } ?? [:], duration: duration)
+      activeTargets[id] = activeLayer(layer, paintRoot, position: pos, size: size)
       return true
     }
     var ranAnimated = false
@@ -696,8 +690,7 @@ final class FoldHost {
       duration: duration,
       {
         guard let tx = Self.currentUIKitTransactionDelegate() else {
-          UIView.performWithoutAnimation(layout)
-          return
+          return UIView.performWithoutAnimation(layout)
         }
         ranAnimated = true
         self.activeTxDelegate = tx
@@ -723,37 +716,23 @@ final class FoldHost {
         }
         let livePos = existing.map { Self.pruneLive($0.posAnims, on: framed.layer) } ?? [:]
         let liveSize = existing.map { Self.pruneLive($0.sizeAnims, on: framed.layer) } ?? [:]
-        var posAnims = framed.posAnims
-        var sizeAnims = framed.sizeAnims
-        var fromPosition = before.position
-        var fromSize = before.size
-        if let ex = existing {
-          if !posAnims.isEmpty {
-            posAnims = livePos.merging(posAnims) { _, new in new }
-          } else if framed.layer.position == ex.position {
-            posAnims = livePos
-            fromPosition = ex.fromPosition
-          } else {
-            Self.removeVerified(livePos, from: framed.layer)
-          }
-          if !sizeAnims.isEmpty {
-            sizeAnims = liveSize.merging(sizeAnims) { _, new in new }
-          } else if framed.layer.bounds.size == ex.size {
-            sizeAnims = liveSize
-            fromSize = ex.fromSize
-          } else {
-            Self.removeVerified(liveSize, from: framed.layer)
-          }
+        @MainActor func resolve<T: Equatable>(
+          _ added: [String: CAAnimation], _ live: [String: CAAnimation], from start: T,
+          current: @autoclosure () -> T, target: T?, prior: T?
+        ) -> ([String: CAAnimation], T) {
+          guard let target, let prior else { return (added, start) }
+          if !added.isEmpty { return (live.merging(added) { _, new in new }, start) }
+          if current() == target { return (live, prior) }
+          Self.removeVerified(live, from: framed.layer)
+          return (added, start)
         }
-        if !posAnims.isEmpty || !sizeAnims.isEmpty {
-          activeTargets[id] = ActiveFoldLayer(
-            layer: framed.layer, superlayer: framed.layer.superlayer, paintRoot: nil,
-            position: framed.layer.position, size: framed.layer.bounds.size,
-            fromPosition: fromPosition, fromSize: fromSize, duration: duration,
-            posAnims: posAnims, sizeAnims: sizeAnims)
-        } else {
-          activeTargets.removeValue(forKey: id)
-        }
+        let position = resolve(
+          framed.posAnims, livePos, from: before.position, current: framed.layer.position,
+          target: existing?.position, prior: existing?.fromPosition)
+        let size = resolve(
+          framed.sizeAnims, liveSize, from: before.size, current: framed.layer.bounds.size,
+          target: existing?.size, prior: existing?.fromSize)
+        activeTargets[id] = activeLayer(framed.layer, nil, position: position, size: size)
       }
       for (node, paint) in paintLayers() {
         let rootId = ObjectIdentifier(paint)
@@ -792,6 +771,7 @@ final class FoldHost {
   }
 }
 
+@inline(__always) private func refreshMountedOwners(_: some UIView) {}
 @inline(__always) private func refreshDocumentPresentation(_: some UIView) {}
 
 @inline(__always) private func refreshOwnerKeyboards<T: UIView>(_: T) {}
@@ -808,7 +788,7 @@ final class FoldHost {
 
 @inline(__always)
 private func documentBands<T: UIView>(
-  _ view: T, insets: ExactSafeAreaInsets, matching previous: [ExactNativeBand]?
+  _ view: T, insets: ExactSafeAreaInsets, reserved: Bool, matching previous: [ExactNativeBand]?
 )
   -> [ExactNativeBand]?
 { nil }
@@ -838,3 +818,33 @@ private func animateFoldLayout(
 }
 
 @inline(__always) private func refreshDialogKeyboards(_: some UIView) {}
+
+struct LocalRegion: Equatable {
+  let id: UInt32
+  let division: Bool
+  let active: Bool
+  let frame: CGRect
+  let margins: UIEdgeInsets
+}
+
+@inline(__always)
+func readReserved(_: some UIView, _: UIView?) -> [LocalRegion]? { nil }
+
+func withReserved(_ rows: [LocalRegion], _ send: (UnsafePointer<ExactReservedRegions>) -> Int32)
+  -> Int32
+{
+  let native = rows.map { row in
+    let f = row.frame
+    let m = row.margins
+    return ExactReservedRegion(
+      id: row.id, kind: row.division ? 0 : 1, active: row.active ? 1 : 0,
+      frame: ExactSegmentRect(
+        x: Float(f.minX), y: Float(f.minY), width: Float(f.width), height: Float(f.height)),
+      margins: ExactSafeAreaInsets(
+        top: Float(m.top), right: Float(m.right), bottom: Float(m.bottom), left: Float(m.left)))
+  }
+  return native.withUnsafeBufferPointer { buffer in
+    var list = ExactReservedRegions(rows: buffer.baseAddress, count: buffer.count)
+    return send(&list)
+  }
+}

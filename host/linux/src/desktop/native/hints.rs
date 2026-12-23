@@ -65,8 +65,7 @@ impl TextViewImpl for AreaData {
         layout.set_width(width.saturating_mul(pango::SCALE));
         layout.set_height(rect.height().saturating_mul(pango::SCALE));
         let colour = if let Some(ink) = hint.ink {
-            let [r, g, b, a] = ink.to_be_bytes().map(|v| f32::from(v) / 255.);
-            gdk::RGBA::new(r, g, b, a)
+            raster::rgba(ink)
         } else {
             let mut colour = view.color();
             colour.set_alpha(colour.alpha() * 0.65);

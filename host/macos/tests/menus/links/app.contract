@@ -7,6 +7,12 @@ type WindowState = { name: string }
 component Links:
   resource page = exactPage() as shape WindowState
   state pinned = false
+  state shares = 0
+  state moves = 0
+  action move:
+    moves = moves + 1
+  action share:
+    shares = shares + 1
   action follow(url: string):
     nav = go(nav, url)
   action pin:
@@ -29,4 +35,12 @@ component Links:
         column navigationKey=`${top(nav).id}` width=360 height=150:
           header display="flex":
             text (top(nav).name == "privacy" ? "Privacy" : "General") role="heading" aria-level=1
+            if page.name == "compose":
+              button "Share" aria-label="Share" -exact-menu="file" aria-keyshortcuts="Meta+Shift+S" disabled=(shares > 0) press=share
+              button "Archive" -exact-menu="file" press=move
+              button "Earlier" -exact-menu="file" aria-keyshortcuts="Meta+ArrowLeft Meta+Shift+ArrowLeft Meta+ArrowUp Meta+Shift+ArrowUp" press=move
+          if page.name == "compose":
+            button "Later" -exact-menu="file" aria-keyshortcuts="Meta+ArrowRight Meta+Shift+ArrowRight Meta+ArrowDown Meta+Shift+ArrowDown" press=move
+            text `Moved ${moves}`
           text "Preferences panel"
+          text `Shared ${shares}`

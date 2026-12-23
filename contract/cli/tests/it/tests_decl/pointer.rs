@@ -85,3 +85,28 @@ fn press_at_preserves_the_point_inside_the_target() {
         );
     }
 }
+
+#[test]
+fn seeded_hostless_steps_keep_paths_and_arguments_in_test_json() {
+    let cases = contract::tests(
+        r#"test "browser":
+  scroll "open"
+  expect sent openBrowser times == 1
+  expect sent openBrowser.0 == "url"
+  tap "@browser" dismissed
+  expect state action == state browser.action
+"#,
+    )
+    .unwrap();
+    let json: serde_json::Value = serde_json::from_str(&contract::tests_json(&cases)).unwrap();
+    assert_eq!(
+        json[0]["steps"],
+        serde_json::json!([
+            {"op":"scroll","target":"open","line":2},
+            {"op":"expect-sent","path":"openBrowser","value":1,"line":3},
+            {"op":"expect-sent","path":"openBrowser.0","value":"url","line":4},
+            {"op":"dismiss-browser","line":5},
+            {"op":"expect-state","name":"action","comparison":"equal","value":{"state":"browser.action"},"line":6}
+        ])
+    );
+}

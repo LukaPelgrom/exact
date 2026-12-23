@@ -946,6 +946,7 @@ function makeRichEnv(extra = {}) {
     dataset: { k: `n1[[0,"${visitId}:0"]]`, routeTop: 'false' },
     style: { props: {}, setProperty(k, v) { this.props[k] = v; } },
     contains: () => false,
+    matches: () => false,
   });
   function runSplitProj(code, containerWidth, stackVisits, viewportWidth = 1400) {
     const ctx = makeRichEnv({ pathname: '/' });
@@ -954,7 +955,6 @@ function makeRichEnv(extra = {}) {
     const host = {
       clientWidth: containerWidth,
       style: { props: {}, setProperty(k, v) { this.props[k] = v; } },
-      querySelector: () => null,
     };
     evalSession(cfg.splitCodecAndSession, ctx);
     vm.runInContext(code, ctx);

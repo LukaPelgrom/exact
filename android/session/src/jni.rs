@@ -36,7 +36,7 @@ pub struct Presentation {
     pub drain: Option<Drain>,
 }
 
-pub fn create_app(
+pub fn create_app<const TABLES: u128, const PAGED: bool>(
     env: &mut Env<'_>,
     bytes: JByteArray<'_>,
     files: JString<'_>,
@@ -45,7 +45,13 @@ pub fn create_app(
     let bytes = env.convert_byte_array(&bytes)?;
     let files = files.try_to_string(env)?.into();
     let cache = cache.try_to_string(env)?.into();
-    let app = reported(env, app_create(&bytes, files, cache))?;
+    // Delivery opens replacement plans with the same decoder as its embedded plan.
+    let decode = if cfg!(feature = "delivery") {
+        app_create
+    } else {
+        crate::app_create_product::<TABLES, PAGED>
+    };
+    let app = reported(env, decode(&bytes, files, cache))?;
     let state = Application {
         app,
         sessions: Vec::new(),
@@ -259,7 +265,10 @@ macro_rules! android_jni {
             $crate::android_jni!(@entry Java_dev_exact_core_ExactJni_appCreate(
                 env, bytes: JByteArray<'frame>, files: JString<'frame>, cache: JString<'frame>
             ) -> jlong {
-                create_app(env, bytes, files, cache)
+                create_app::<
+                    { EXACT_ANDROID_LINKS.admitted_tables_mask() },
+                    { EXACT_ANDROID_LINKS.paged_code() },
+                >(env, bytes, files, cache)
             });
 
             // The host quiesces session calls before app destroy.

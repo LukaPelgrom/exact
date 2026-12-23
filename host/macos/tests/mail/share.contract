@@ -16,12 +16,14 @@ component App:
   view:
     column width="100%" height="100%":
       image "assets/sender.png" id="hero" testId="hero" -exact-safe-area-extend="top start end" width=(wide ? 80 : 40) height=20
-      button press=sendPicture("#hero") testId="send":
-        text "Share"
-      button press=resize testId="resize":
-        text "Resize"
-      button press=invalid("#missing", "app:/absent.png") testId="invalid":
-        text "Refuse"
+      scroll width=180 height=120 testId="actions":
+        button height=40 flex-shrink=0 press=sendPicture("#hero") testId="send":
+          text "Share"
+        button height=40 flex-shrink=0 press=resize testId="resize":
+          text "Resize"
+        button height=40 flex-shrink=0 press=invalid("#missing", "app:/absent.png") testId="invalid":
+          text "Refuse"
+        column height=120 flex-shrink=0
       list id="messages" virtualized=true listStyle="none" width=320 height=200 estimated-item-height=40:
         for i in rows key=`r${i}`:
           row height=40:

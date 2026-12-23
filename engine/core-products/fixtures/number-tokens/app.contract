@@ -1,0 +1,39 @@
+component App:
+  state on = true
+  state level = "fade.low"
+  state share = "share.large"
+  state rows = ["a"]
+  action flip:
+    if on:
+      level = "fade.high"
+      share = "share.small"
+    on = !on
+    rows = ["a", "b"]
+  view:
+    column width=200:
+      button "Flip" press=flip testId="flip" -exact-press-opacity="fade.faint"
+      view testId="fixed" height=5 opacity="fade.dim"
+      view testId="choice" height=5 opacity=(on ? "fade.dim" : "fade.faint")
+      view testId="mixed" height=5 opacity=(on ? "fade.dim" : 0.5)
+      view testId="open" height=5 opacity=level
+      text "Weight" testId="weight" font-weight=(on ? "weight.heavy" : 500)
+      row width=200:
+        view testId="share" height=5 flex-grow="share.wide"
+        view height=5 flex-grow=1
+      row width=200:
+        view testId="share-choice" height=5 flex-grow=(on ? "share.wide" : 1)
+        view height=5 flex-grow=1
+      Split(share=share)
+      button testId="press" appearance="none" press=flip:
+        :active:
+          opacity="fade.dim"
+          scale="press.small"
+        text "Press"
+      for row in rows key=row:
+        view testId=`row-${row}` height=5 opacity=(on ? "fade.dim" : "fade.faint")
+
+component Split(share: string):
+  view:
+    row width=200:
+      view testId="share-open" height=5 flex-grow=share
+      view height=5 flex-grow=1

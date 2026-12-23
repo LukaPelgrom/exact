@@ -1,0 +1,42 @@
+use FirstRow, compare from "./safe-areas.contract"
+use localTop from "./captures.contract"
+
+fn feedbackTop(box: FirstRow) -> number = match localTop(box) { case some(t) => t, case none => -1 }
+
+component Feedback:
+  props:
+    routeKey: string
+  state wrapped = false
+  action wrap:
+    wrapped = true
+  action reset:
+    wrapped = false
+  resource strip = exactGeometry("feedback-strip") as shape FirstRow
+  resource inner = exactGeometry("feedback-inner") as shape FirstRow
+  resource chip = exactGeometry("feedback-chip") as shape FirstRow
+  derive top = feedbackTop(strip)
+  derive width = match chip.frame { case some(f) => round(f.width * 10) / 10, case none => 0 }
+  view:
+    column navigationKey=routeKey position="absolute" inset=0 padding-left="var(--exact-safe-area-inset-left)" padding-right="var(--exact-safe-area-inset-right)" testId="screen-feedback":
+      header:
+        text "Feedback" role="heading" aria-level=1
+      column id="feedback-strip" testId="feedback-strip" position="relative" height=232 box-sizing="border-box" padding-top="var(--exact-safe-area-inset-top)" background-color="-exact-secondary-background":
+        column id="feedback-inner" testId="feedback-inner" padding-top="var(--exact-safe-area-inset-top)":
+          column padding=16 gap=8:
+            text `Strip  ${top} pt` testId="feedback-top"
+            text `Inside  ${feedbackTop(inner)} pt` testId="feedback-inside"
+        row position="absolute" top=0 left=0 right=0 height=232 flex-wrap="wrap" align-items="flex-start" pointer-events="none" aria-hidden=true:
+          column width=(wrapped ? "64%" : "0%") height=220
+          column id="feedback-chip" testId="feedback-chip" width="calc(40% + var(--exact-safe-area-inset-top) * 200)" max-width="100%" height=12 background-color="-exact-system-orange"
+      scroll flex=1 min-height=0:
+        column padding=16 gap=12:
+          text `Orange strip  ${width} pt wide` testId="feedback-width"
+          row gap=10:
+            text "Top inset" flex=1
+            text `${feedbackTop(chip)} pt` testId="feedback-chip-top"
+            text (compare(feedbackTop(chip), wrapped ? 0 : top)) testId="feedback-verdict"
+          row gap=12:
+            button "Wrap" press=wrap buttonStyle="filled" testId="feedback-wrap"
+            button "Reset" press=reset buttonStyle="bordered" testId="feedback-reset"
+          text "The orange strip grows under the bar. Wrap moves it to a second line where its top inset is zero, so it shrinks to 40% of the width."
+          text "The panel uses its own top inset as padding. The text inside stays in place and needs no extra space."

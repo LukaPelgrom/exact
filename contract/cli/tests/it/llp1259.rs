@@ -78,6 +78,130 @@ fn llp1259_string_match_exhaustive_and_fail_closed() {
     assert_eq!(err.id, "type-match-duplicate", "{err:?}");
 }
 
+/// An app whose one option `match` stands in each position a `match` can: a braced
+/// expression, the end of a `fn`, an action and a view.
+fn option_matches(cases: &[(&str, &str)]) -> [(&'static str, String); 4] {
+    let lines = |before: &str, between: &str, after: &str| -> String {
+        cases
+            .iter()
+            .map(|(pattern, value)| format!("{before}{pattern}{between}{value}{after}"))
+            .collect()
+    };
+    let braced = lines("case ", " => ", ", ").replace("case /- ", "/- case ");
+    [
+        ("expression", format!("fn f(s: string?) -> string = match s {{ {braced}}}\ncomponent App:\n  state s: string? = none\n  view:\n    text(f(s))\n")),
+        ("fn", format!("fn f(s: string?) -> string:\n  match s:\n{}\ncomponent App:\n  state s: string? = none\n  view:\n    text(f(s))\n", lines("    ", ": ", "\n"))),
+        ("action", format!("component App:\n  state s: string? = none\n  state to = \"\"\n  action go:\n    match s:\n{}  view:\n    button(to, press=go)\n", lines("      ", ":\n        to = ", "\n"))),
+        ("view", format!("component App:\n  state s: string? = none\n  view:\n    column:\n      match s:\n{}", lines("        ", ":\n          text(", ")\n"))),
+    ]
+}
+
+#[test]
+fn llp1259_option_match_reads_alike_in_every_position() {
+    let (some, none, rest) = (("some(x)", "x"), ("none", "\"n\""), ("_", "\"n\""));
+    let plans = |cases: &[(&str, &str)]| {
+        option_matches(cases).map(|(position, src)| {
+            contract::compile(&src)
+                .unwrap_or_else(|e| panic!("{position} {cases:?}: {e}"))
+                .encode()
+        })
+    };
+    let written = plans(&[some, none]);
+    assert_eq!(written[0], written[1], "the braced and the indented value");
+    for cases in [
+        &[none, some][..],
+        &[some, rest],
+        &[some, ("/- none", "\"off\""), none],
+        &[("/- none", "\"off\""), none, some],
+    ] {
+        assert!(plans(cases) == written, "{cases:?}");
+    }
+    // `_` after `none` runs for a value, which it does not name.
+    let (present, wild) = (("some(_)", "\"y\""), ("_", "\"y\""));
+    assert!(plans(&[none, wild]) == plans(&[none, present]));
+
+    for (cases, id) in [
+        (
+            &[some, ("some(y)", "y"), none][..],
+            "syntax-duplicate-declaration",
+        ),
+        (&[none, none, some], "syntax-duplicate-declaration"),
+        (&[rest, some], "type-match-unreachable"),
+        (&[some, rest, none], "type-match-unreachable"),
+        (&[some, none, rest], "type-match-unreachable"),
+        (&[none], "contract-match-arms"),
+        (&[some, ("Big", "\"b\"")], "syntax-expected"),
+        (&[none, ("_", "_")], "type-unknown-name"),
+        (&[none, ("_", "__opt_0")], "type-unknown-name"),
+    ] {
+        for (position, src) in option_matches(cases) {
+            let e = contract::compile(&src).expect_err(position);
+            assert_eq!(e.id, id, "{position} {cases:?}: {e}");
+        }
+    }
+    // Only a view may leave `none` out, and a disabled case is left out.
+    let missing = Some("contract-match-arms".to_string());
+    for cases in [&[some][..], &[some, ("/- none", "\"off\"")]] {
+        let ids = option_matches(cases)
+            .map(|(_, src)| contract::compile(&src).err().map(|e| e.id.to_string()));
+        assert_eq!(
+            ids,
+            [missing.clone(), missing.clone(), missing.clone(), None],
+            "{cases:?}"
+        );
+    }
+}
+
+#[test]
+fn llp1259_option_wildcard_preserves_outer_names() {
+    let src = r#"type Item = { title: string? }
+fn f(s: string?, __opt_0: Item) -> string = (match s { case none => none, case _ => some(__opt_0) })?.title ?? "empty"
+component App:
+  state s: string? = some("value")
+  view:
+    text(f(s, Item(title=some("ready"))))
+"#;
+    let plan = |src: &str| contract::compile(src).unwrap().encode();
+    let wildcard = plan(src);
+    assert_eq!(wildcard, plan(&src.replace("__opt_0", "outer")));
+    assert_eq!(wildcard, plan(&src.replace("case _", "case some(x)")));
+}
+
+#[test]
+fn llp1259_option_value_without_a_name_is_no_symbol() {
+    let path = std::path::Path::new("option.contract");
+    let mut session = contract::CompileSession::new();
+    let mut symbols = |src: String| {
+        session.set_contract_overlay(path, src);
+        session.symbols_json(path, None).unwrap()
+    };
+    for (position, src) in option_matches(&[("none", "\"n\""), ("_", "s ?? \"y\"")]) {
+        let graph = symbols(src);
+        assert!(!graph.contains("\"local\""), "{position}: {graph}");
+    }
+    // The outer `??` and its subject start at the same `match`. Only the inner case names x.
+    let graph = symbols(
+        r#"component App:
+  state s: string? = none
+  derive label = (match s { case some(x) => some(x), case none => none }) ?? "off"
+  view:
+    text(label)
+"#
+        .into(),
+    );
+    let graph: serde_json::Value = serde_json::from_str(&graph).unwrap();
+    for key in ["definitions", "references"] {
+        let names: Vec<_> = graph[key]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|s| s["kind"] == "local")
+            .map(|s| s["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(names, ["x"], "{key}");
+    }
+}
+
 #[test]
 fn llp1259_scalar_text_coercion() {
     let src = r#"routes nav:
@@ -123,6 +247,18 @@ fn llp1259_list_helpers_bounded() {
       button "Flip" press=flip(1)
 "#;
     contract::compile(src).expect("compile bounded list prepend and toggle");
+
+    let src = r#"component App:
+  state tags: string[] = []
+  derive flipped = tags.toggle("b")
+  action flip(x: string):
+    tags = tags.toggle(x)
+  view:
+    column:
+      text flipped.length
+      button "Flip" press=flip("a")
+"#;
+    contract::compile(src).expect("compile toggle without a cap");
 }
 
 #[test]

@@ -425,16 +425,18 @@ test('using a foreign sibling as the range cursor fails the same scalar and cros
 },60000);
 
 async function rowAdoptionAcceptance(seed=s=>s,focus=false,nested=false,foreignTag='aside'){
+ // A focused row stays where it is, so the focus runs hold the second row: the first must still be placed.
+ const original=`document.querySelectorAll('[data-testid=adopt-row]')[${focus?1:0}]`;
  streaming=true;
  try {for(const size of [8,64])for(const suffix of ['', '-dev'])await page('adopt-'+(nested?'nested-':'')+size+suffix,480,async e=>{
   expect(await e('viewportErrors')).toEqual([]);
-  expect(await e(`originalRow===document.querySelector('[data-testid=adopt-row]')`)).toBe(true);
+  expect(await e(`originalRow===${original}`)).toBe(true);
   expect(await e('originalRow.value')).toBe('Draft before activation');
   expect(await e('adoptionWork.created')).toBe(0);
   if(focus){expect(await e('adoptionWork.moves')).toBe(0);expect(await e('document.activeElement===originalRow')).toBe(true);expect(await e('hostAside.isConnected')).toBe(true);}
  },seed,{inject:`globalThis.adoptionWork={created:0,moves:0};const create=document.createElement.bind(document);document.createElement=(tag,...args)=>{if(tag==='input')adoptionWork.created++;return create(tag,...args);};const insert=Node.prototype.insertBefore;Node.prototype.insertBefore=function(node,before){if(node.isConnected&&node.nodeType===1){adoptionWork.moves++;(adoptionWork.moved??=[]).push(node.tagName+':'+node.dataset.k);}return insert.call(this,node,before);};`,beforeActivate:async(e,send)=>{
   await fixtureReady({evaluate:e},'streamed rows',`document.querySelectorAll('[data-testid=adopt-row]').length===${size}`);
-  await e(`globalThis.originalRow=document.querySelector('[data-testid=adopt-row]');originalRow.focus();`);
+  await e(`globalThis.originalRow=${original};originalRow.focus();`);
   expect(await e('document.activeElement===originalRow')).toBe(true);
   await send('Input.insertText',{text:'Draft before activation'});
   if(focus)await e(`globalThis.hostAside=document.createElement(${JSON.stringify(foreignTag)});hostAside.textContent='Host';originalRow.before(hostAside);adoptionWork.created=0;`);

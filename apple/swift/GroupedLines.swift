@@ -1,5 +1,27 @@
 import UIKit
 
+@MainActor func groupedSheetGround(_ host: SessionView, _ id: UInt32) -> UIColor? {
+  guard let site: ExactSceneSite = host.snapshot?.row(id, .site), site.grouped_edges & 32 != 0
+  else { return nil }
+  return .systemGroupedBackground
+}
+
+// An inspector or sidebar can hand its ground back to the controller.
+@MainActor func groupedColours(_ host: SessionView, _ id: UInt32, _ paint: ExactScenePaint) -> (
+  UIColor?, UIColor?
+) {
+  guard let site: ExactSceneSite = host.snapshot?.row(id, .site) else { return (nil, nil) }
+  let fill: UIColor?
+  if paint.background_light == 0 && paint.background_dark == 0 {
+    fill = nil
+  } else if site.grouped_edges & 32 != 0 {
+    fill = .systemGroupedBackground
+  } else {
+    fill = site.grouped_edges & 64 != 0 ? .secondarySystemGroupedBackground : nil
+  }
+  return (fill, site.grouped_edges & 128 != 0 ? .separator : nil)
+}
+
 // The card's background and its separator path share one coordinate system.
 // Moving the scroll view or its adjusted edge never moves individual lines.
 @MainActor final class GroupedLines {

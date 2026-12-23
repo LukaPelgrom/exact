@@ -5,9 +5,29 @@
 //! hook intact while skipping empty-parent `Map` allocations, `Object.entries()` array allocations,
 //! and fresh `getAttribute` / `firstChild` / `textContent` reads, and preserving `node.dataset.k`.
 use crate::active::events;
-use crate::control_emission::{choose, optional, pick};
+use crate::control_emission::{choose, optional, pick, FOCUSED_CURSOR};
 use crate::events::Template;
+use crate::plan::Plan;
 use crate::resource::range_rows::{PRESS, WRITE_KEY};
+
+/// The condition that finds a repeated row when a page adopts it. Its key is a list, or has a
+/// colon after the use of a component compiled once.
+pub(crate) fn repeated_key_guard(plan: &Plan) -> &'static str {
+    choose(
+        plan.component_uses.is_empty(),
+        "if(row.key.includes('['))",
+        "if(/[[:]/.test(row.key))",
+    )
+}
+
+/// Adoption writes the frame that owns a visit, in a plan that has one.
+pub(crate) fn frame_step(plan: &Plan) -> &'static str {
+    let mut nodes = plan.nodes.iter();
+    pick(
+        nodes.any(|node| crate::routes::entry_frame(plan, &node)),
+        "if(row.attrs?.['data-route-frame']!==undefined)node.setAttribute('data-route-frame',row.attrs['data-route-frame']);",
+    )
+}
 
 /// Wire single-pass settled cold activation (`coldPatch`), lazy `_door` allocation,
 /// dead-before-place keyed reconciliation, and in-place single-loop fresh specialization
@@ -15,7 +35,7 @@ use crate::resource::range_rows::{PRESS, WRITE_KEY};
 pub(crate) fn wire_cold_patch(
     dom: String,
     has_head: bool,
-    routed_rows: bool,
+    route_keys: Option<(&str, &str)>,
     artwork: bool,
     fixed_buttons: Option<bool>,
     mount: &str,
@@ -40,10 +60,10 @@ pub(crate) fn wire_cold_patch(
     );
     // The cold preamble replaces the cursor declaration. Keep the focused
     // element local to this patch so placement can still skip its subtree.
-    let mut out = if dom.contains(crate::viewport_list::STABLE_CURSOR) {
+    let mut out = if dom.contains(FOCUSED_CURSOR) {
         events::replace_once(
             &dom,
-            crate::viewport_list::STABLE_CURSOR,
+            FOCUSED_CURSOR,
             "let cursor=parent.firstElementChild;let focus;",
         )?
     } else {
@@ -54,7 +74,7 @@ pub(crate) fn wire_cold_patch(
     // (skipping `new Map()` and `new Set()` whenever `!coldKids && !parent.firstElementChild`).
     // A single label needs no live children collection. Restrict this to
     // buttons because named form controls can mask firstElementChild.
-    let routed_buttons = fixed_buttons.is_some() && routed_rows && !has_head;
+    let routed_buttons = fixed_buttons.is_some() && route_keys.is_some() && !has_head;
     let (children, key) = if routed_buttons {
         // Keep a distinct callable per element without a closure environment.
         // Controls and retirement have their own checks at this site.
@@ -121,12 +141,8 @@ pub(crate) fn wire_cold_patch(
     let frame = choose(mount.is_empty(), "", "&&row.scrollFrame===undefined");
     // Cold markup carries the static key. Focus and scroll paths also need
     // the repetition keys and the frame that owns the visit.
-    let route_keys = optional(routed_rows, || {
-        format!(
-            "if(row.key.includes('[')){key}\
-         if(row.attrs?.['data-route-frame']!==undefined)node.setAttribute('data-route-frame',row.attrs['data-route-frame']);"
-        )
-    });
+    let route_keys =
+        route_keys.map_or_else(String::new, |(guard, frame)| format!("{guard}{key}{frame}"));
     // The SVG owns its published paths. They have no child rows to adopt.
     let descend = pick(artwork, "&&!row.attrs?.['data-symbol']");
     let loop_head_to = format!(
@@ -241,7 +257,7 @@ mod tests {
         // Seeded refusal: corrupting the patch() anchor causes wire_cold_patch to return Err.
         let invalid = "function patch(parent,rows){}".to_owned();
         assert!(
-            wire_cold_patch(invalid, false, false, false, None, "", "", "", "").is_err(),
+            wire_cold_patch(invalid, false, None, false, None, "", "", "", "").is_err(),
             "wire_cold_patch must fail closed on missing patch() anchor"
         );
     }

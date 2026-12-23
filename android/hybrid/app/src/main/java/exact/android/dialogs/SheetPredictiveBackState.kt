@@ -1,23 +1,10 @@
 package exact.android
 
 import android.app.Activity
-import android.app.AlertDialog
-import android.content.Context
 import android.os.Build
-import android.text.SpannableString
-import android.text.Spanned
-import android.text.style.ForegroundColorSpan
-import android.text.style.RelativeSizeSpan
-import android.view.ContextThemeWrapper
-import android.view.Gravity
-import android.view.Menu
-import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
-import android.view.Window
 import android.widget.ArrayAdapter
-import android.widget.FrameLayout
-import android.widget.PopupMenu
 import android.widget.TextView
 import android.window.BackEvent
 import android.window.OnBackAnimationCallback
@@ -212,7 +199,7 @@ internal fun decodeDialogTail(
         val kind = buf.get().toInt() and 0xFF
         val commanded = buf.get().toInt() != 0
         val closedby = buf.get().toInt() and 0xFF
-        val open = buf.get().toInt() != 0
+        val presentation = buf.get().toInt()
         val grabber = buf.get().toInt() and 0xFF
         check(grabber <= GRABBER_HIDDEN) { "invalid EXDG dialog grabber $grabber" }
         val title = readDialogUtf8(buf)
@@ -248,7 +235,7 @@ internal fun decodeDialogTail(
                 kind = kind,
                 commanded = commanded,
                 closedby = closedby,
-                open = open,
+                presentation = presentation,
                 grabber = grabber,
                 title = title,
                 detents = detents,
@@ -267,220 +254,6 @@ internal fun decodeDialogTail(
         openOrder.add(buf.int)
     }
     return rows to openOrder
-}
-
-internal data class MenuItemSpec(
-    val node: Int,
-    val generation: Int,
-    val groupId: Int,
-    val flags: Int,
-    val title: String,
-    val subtitle: String,
-    val testId: String,
-    val children: List<MenuItemSpec>,
-) {
-    val enabled: Boolean get() = (flags and ExactDialogHost.MENU_ITEM_ENABLED) != 0
-    val destructive: Boolean get() = (flags and ExactDialogHost.MENU_ITEM_DESTRUCTIVE) != 0
-    val checkable: Boolean get() = (flags and ExactDialogHost.MENU_ITEM_CHECKABLE) != 0
-    val checked: Boolean get() = (flags and ExactDialogHost.MENU_ITEM_CHECKED) != 0
-    val isSubmenu: Boolean get() = (flags and ExactDialogHost.MENU_ITEM_SUBMENU) != 0
-    val isRadio: Boolean get() = (flags and ExactDialogHost.MENU_ITEM_RADIO) != 0
-}
-
-internal data class MenuSpec(
-    val node: Int,
-    val generation: Int,
-    val invoker: Int,
-    val items: List<MenuItemSpec>,
-)
-
-/**
- * Decode an optional `EXMN` anchored menu tail from [buf]. Returns `null` if [buf] does not start
- * with `EXMN`.
- */
-internal fun decodeMenuTail(
-    buf: ByteBuffer,
-    tailMagic: Int,
-): List<MenuSpec>? {
-    if (buf.remaining() < 4) return null
-    val pos = buf.position()
-    val magic = buf.int
-    if (magic != tailMagic) {
-        buf.position(pos)
-        return null
-    }
-    check(buf.remaining() >= 4) { "truncated EXMN menu tail header" }
-    val count = buf.int
-    check(count >= 0 && count <= buf.remaining() / 16) { "invalid EXMN menu count $count" }
-    val menus = ArrayList<MenuSpec>(count.coerceAtMost(16))
-    for (i in 0 until count) {
-        check(buf.remaining() >= 12) { "truncated EXMN menu row header" }
-        val node = buf.int
-        val generation = buf.int
-        val invoker = buf.int
-        val items = decodeMenuItems(buf, 0)
-        menus.add(MenuSpec(node, generation, invoker, items))
-    }
-    return menus
-}
-
-private fun decodeMenuItems(buf: ByteBuffer, depth: Int): List<MenuItemSpec> {
-    check(depth <= 2) { "excessive EXMN submenu nesting" }
-    check(buf.remaining() >= 4) { "truncated EXMN item count" }
-    val count = buf.int
-    check(count >= 0 && count <= buf.remaining() / 11) { "invalid EXMN item count $count" }
-    val items = ArrayList<MenuItemSpec>(count.coerceAtMost(64))
-    for (i in 0 until count) {
-        check(buf.remaining() >= 11) { "truncated EXMN item header" }
-        val node = buf.int
-        val generation = buf.int
-        val groupId = buf.short.toInt() and 0xFFFF
-        val flags = buf.get().toInt() and 0xFF
-        val title = readDialogUtf8(buf)
-        val subtitle = readDialogUtf8(buf)
-        val testId = readDialogUtf8(buf)
-        val children = decodeMenuItems(buf, depth + 1)
-        items.add(MenuItemSpec(node, generation, groupId, flags, title, subtitle, testId, children))
-    }
-    return items
-}
-
-internal fun buildAnchoredPopupMenu(
-    activity: Activity,
-    anchor: View,
-    menuSpec: MenuSpec,
-    darkMode: Boolean,
-    onSelect: (MenuItemSpec) -> Unit,
-    onDismiss: () -> Unit,
-): PopupMenu {
-    val loc = IntArray(2)
-    anchor.getLocationInWindow(loc)
-    val screenW = activity.resources.displayMetrics.widthPixels
-    val gravity = if (loc[0] + (anchor.width / 2) >= screenW / 2) Gravity.END else Gravity.START
-    val themeRes = if (darkMode) android.R.style.Theme_DeviceDefault else android.R.style.Theme_DeviceDefault_Light
-    val popup = PopupMenu(ContextThemeWrapper(activity, themeRes), anchor, gravity)
-    if (Build.VERSION.SDK_INT >= 28) popup.menu.setGroupDividerEnabled(true)
-    val actionMap = HashMap<Int, MenuItemSpec>(menuSpec.items.size * 2)
-    var nextItemId = 1
-    fun populate(target: Menu, items: List<MenuItemSpec>) {
-        val radioGroups = HashMap<Int, Boolean>()
-        for (itemSpec in items) {
-            val allRadio = radioGroups[itemSpec.groupId] ?: true
-            radioGroups[itemSpec.groupId] = allRadio && itemSpec.isRadio && !itemSpec.isSubmenu
-        }
-        for ((idx, itemSpec) in items.withIndex()) {
-            val id = nextItemId++
-            val styled = formatMenuItemTitle(itemSpec, darkMode)
-            if (itemSpec.isSubmenu) {
-                val sub = target.addSubMenu(itemSpec.groupId, id, idx, styled)
-                sub.item.isEnabled = itemSpec.enabled
-                if (Build.VERSION.SDK_INT >= 28) sub.setGroupDividerEnabled(true)
-                populate(sub, itemSpec.children)
-            } else {
-                val mi = target.add(itemSpec.groupId, id, idx, styled)
-                mi.isEnabled = itemSpec.enabled
-                if (itemSpec.checkable && radioGroups[itemSpec.groupId] != true) {
-                    mi.isCheckable = true
-                    mi.isChecked = itemSpec.checked
-                }
-                actionMap[id] = itemSpec
-            }
-        }
-        for ((gid, exclusive) in radioGroups) {
-            if (exclusive) {
-                target.setGroupCheckable(gid, true, true)
-                for (i in 0 until target.size()) {
-                    val mi = target.getItem(i)
-                    if (mi.groupId == gid) {
-                        val spec = actionMap[mi.itemId]
-                        if (spec != null && spec.checked) mi.isChecked = true
-                    }
-                }
-            }
-        }
-    }
-    populate(popup.menu, menuSpec.items)
-    popup.setOnMenuItemClickListener { clicked ->
-        val act = actionMap[clicked.itemId] ?: return@setOnMenuItemClickListener false
-        if (!act.enabled) return@setOnMenuItemClickListener false
-        onSelect(act)
-        true
-    }
-    popup.setOnDismissListener { onDismiss() }
-    return popup
-}
-
-internal fun formatMenuItemTitle(item: MenuItemSpec, darkMode: Boolean): CharSequence {
-    val label = if (item.subtitle.isNotEmpty()) "${item.title}  ${item.subtitle}" else item.title
-    val needDestructive = item.destructive
-    val needSubtitle = item.subtitle.isNotEmpty()
-    if (!needDestructive && !needSubtitle) return label
-    val span = SpannableString(label)
-    if (needDestructive) {
-        val color = when {
-            darkMode && item.enabled -> 0xFFFF453A.toInt()
-            darkMode -> 0x66FF453A
-            item.enabled -> ExactDialogHost.DESTRUCTIVE_ENABLED_COLOR
-            else -> ExactDialogHost.DESTRUCTIVE_DISABLED_COLOR
-        }
-        span.setSpan(ForegroundColorSpan(color), 0, item.title.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
-    }
-    if (needSubtitle) {
-        val start = item.title.length
-        val subColor = if (darkMode) 0x99FFFFFF.toInt() else 0x8A000000.toInt()
-        span.setSpan(ForegroundColorSpan(subColor), start, label.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
-        span.setSpan(RelativeSizeSpan(0.88f), start, label.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
-    }
-    return span
-}
-
-internal fun alertSpecUsesList(spec: ExactDialogHost.DialogSpec): Boolean {
-    var cancelCount = 0
-    var regularCount = 0
-    for (act in spec.actions) {
-        if (act.style == 1 && cancelCount == 0) cancelCount++ else regularCount++
-    }
-    return regularCount > 2 || (spec.kind == 2 && spec.actions.size > 3)
-}
-
-internal fun sameAlertSpecShape(a: ExactDialogHost.DialogSpec, b: ExactDialogHost.DialogSpec): Boolean {
-    if (a.kind != b.kind || a.closedby != b.closedby) return false
-    if (a.title.isNotEmpty() != b.title.isNotEmpty()) return false
-    if (a.message.isNotEmpty() != b.message.isNotEmpty()) return false
-    val aList = alertSpecUsesList(a)
-    val bList = alertSpecUsesList(b)
-    if (aList != bList) return false
-    if (aList) return true
-    if (a.actions.size != b.actions.size) return false
-    for (i in a.actions.indices) {
-        val x = a.actions[i]
-        val y = b.actions[i]
-        if (x.node != y.node || x.generation != y.generation || x.style != y.style ||
-            x.title != y.title || x.testId != y.testId
-        ) return false
-    }
-    return true
-}
-
-internal fun installAlertOutsideTouchInterceptor(
-    dialog: AlertDialog,
-    canDismiss: () -> Boolean,
-    onOutsideTap: () -> Unit,
-) {
-    val win = dialog.window ?: return
-    val baseCallback = win.callback ?: return
-    win.callback = object : Window.Callback by baseCallback {
-        override fun dispatchTouchEvent(event: MotionEvent?): Boolean {
-            if (event != null && event.actionMasked == MotionEvent.ACTION_DOWN && canDismiss()) {
-                val decor = win.decorView
-                if (event.x < 0f || event.y < 0f || event.x > decor.width || event.y > decor.height) {
-                    onOutsideTap()
-                    return true
-                }
-            }
-            return baseCallback.dispatchTouchEvent(event)
-        }
-    }
 }
 
 private fun readDialogUtf8(buf: ByteBuffer): String {
@@ -529,12 +302,13 @@ internal fun computeSheetPredictiveBackFrame(
     cardHeightPx: Float,
     density: Float,
     centered: Boolean,
-    baseDim: Float,
+    popover: Boolean = false,
+    navigationInsetPx: Int = 0,
 ): ExactDialogHost.Companion.SheetFrame {
     val eased = easeSheetProgress(rawProgress)
     val w = cardWidthPx.coerceAtLeast(1f)
-    val h = cardHeightPx.coerceAtLeast(1f)
-    val dim = (baseDim * (1f - 0.35f * eased)).coerceIn(0f, 1f)
+    val h = (cardHeightPx - navigationInsetPx).coerceAtLeast(1f)
+    val dim = ExactDialogHost.DEFAULT_SHEET_DIM * (1f - 0.35f * eased)
     return if (centered) {
         val edgeSign = if (swipeEdge == 1) -1f else 1f
         ExactDialogHost.Companion.SheetFrame(
@@ -544,7 +318,7 @@ internal fun computeSheetPredictiveBackFrame(
             tyPx = 0f,
             pivotXPx = w * 0.5f,
             pivotYPx = h * 0.5f,
-            dimAmount = dim,
+            dimAmount = if (popover) 0f else dim,
         )
     } else {
         ExactDialogHost.Companion.SheetFrame(
@@ -560,10 +334,10 @@ internal fun computeSheetPredictiveBackFrame(
 }
 
 internal class AlertActionAdapter(
-    context: Context,
+    activity: Activity,
     private val packageName: String,
     private val onChoose: (ExactDialogHost.AlertActionSpec) -> Unit,
-) : ArrayAdapter<ExactDialogHost.AlertActionSpec>(context, android.R.layout.simple_list_item_1, ArrayList()) {
+) : ArrayAdapter<ExactDialogHost.AlertActionSpec>(activity, android.R.layout.simple_list_item_1, ArrayList()) {
     private var current: List<ExactDialogHost.AlertActionSpec> = emptyList()
     private var defaultTextColors: android.content.res.ColorStateList? = null
 

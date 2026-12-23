@@ -72,8 +72,7 @@
     if !enabled { field.retireFocus() }
   }
   if field.isEditable != editable { field.isEditable = editable }
-  field.changeOnly =
-    policy && flags & SceneFlag.fieldInput == 0 && flags & SceneFlag.fieldChange != 0
+  field.changeOnly = policy && flags & SceneFlag.fieldInput == 0
   if macFieldSettled(host, node) { field.applyControlledValue(scene.text(spec.nodeId)) }
   return item
 }

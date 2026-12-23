@@ -9,7 +9,10 @@ pub fn source() -> (String, Vec<u8>) {
     let end = start + json[start..].find('"').unwrap();
     let mut bytes = Vec::new();
     let digits = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    for c in json.as_bytes()[start + prefix.len()..end].chunks_exact(4) {
+    for c in json.as_bytes()[start + prefix.len()..end]
+        .as_chunks::<4>()
+        .0
+    {
         let d: [u32; 4] =
             std::array::from_fn(|i| digits.iter().position(|v| *v == c[i]).unwrap_or(0) as u32);
         let bits = (d[0] << 18) | (d[1] << 12) | (d[2] << 6) | d[3];

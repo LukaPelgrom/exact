@@ -4,7 +4,7 @@ use exact_core_eval::{lower, run, ResourcePart, Scope, Step, Trap};
 use exact_plan::{Code, Opcode, SlotsId, Stdlib, Value};
 use std::collections::HashSet;
 
-pub(super) fn evaluate(plan: &Plan, code: Code) -> Option<Value> {
+pub(crate) fn evaluate(plan: &Plan, code: Code) -> Option<Value> {
     Constants {
         plan,
         slots: vec![Value::Unit; plan.slots.len()],
@@ -25,6 +25,8 @@ struct Constants<'a> {
 /// that set traps, so the caller keeps the live expression.
 #[derive(Default)]
 pub(crate) struct ConstantScope<'a> {
+    /// Only the proof that checks every derive body may execute it at a read.
+    pub plan: Option<&'a exact_plan::Plan>,
     pub slots: &'a [Value],
     pub derives: &'a [Option<Value>],
     pub resources: &'a [Option<Value>],
@@ -64,8 +66,10 @@ impl Scope for ConstantScope<'_> {
         }
     }
 
-    fn executable(&self, _id: u32) -> Option<std::rc::Rc<[Step]>> {
-        None
+    fn executable(&self, id: u32) -> Option<std::rc::Rc<[Step]>> {
+        let plan = self.plan?;
+        let body = plan.derives.get(id as usize)?.body;
+        Some(lower(plan.code(body)).ok()?.into())
     }
 
     fn cut(&self, _region: Option<u32>) -> Option<u16> {
@@ -105,6 +109,7 @@ impl Constants<'_> {
         self.evaluating.remove(&code);
         let steps = lower(plan.code(code)).ok()?;
         let mut scope = ConstantScope {
+            plan: Some(plan),
             slots: &self.slots,
             derives: &self.derives,
             ..Default::default()
@@ -115,39 +120,7 @@ impl Constants<'_> {
 
 fn pure(f: Stdlib) -> bool {
     use Stdlib::*;
-    matches!(
-        f,
-        Length
-            | IsEmpty
-            | ToString
-            | Floor
-            | Ceil
-            | Round
-            | Max
-            | Min
-            | Includes
-            | IndexOf
-            | StartsWith
-            | EndsWith
-            | Trim
-            | ToLowerCase
-            | ToUpperCase
-            | EncodeURIComponent
-            | Join
-            | Concat
-            | Flat
-            | Sum
-            | First
-            | At
-            | ReplaceAll
-            | EscapeHtml
-            | Split
-            | Slice
-            | ParseNumber
-            | ToFixed
-            | Range
-            | SortBy
-            | Sin
-            | Cos
-    )
+    // The evaluator traps localized calls outside the default locale.
+    exact_core_eval::calls::pure(f)
+        && !matches!(f, EncodeRouteSegment | FormatDecimal | CalendarDiff)
 }

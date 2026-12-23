@@ -12,7 +12,9 @@ use exact_sdui_wire::math_layout::{
     decode_math_ast, layout_math, GlyphMetrics, MathBox, MathTextMeasurer, PositionedTextRun,
     ProportionalMathMeasurer,
 };
-use exact_vector::record::validate_runtime_wire;
+use exact_vector::record::{
+    decode_runtime, validate_runtime_wire, Geometry, Seg, RUNTIME_MAX_SEGMENTS,
+};
 
 struct ProportionalMeasurer;
 
@@ -302,6 +304,198 @@ fn diagrams_flowchart_sequence_and_state_layout_deterministically_and_enforce_bo
     assert!(layout_diagram(&too_many_edges).is_err());
 }
 
+/// The path elements `VectorRecord.decodeRuntime` counts on Apple, which cuts a
+/// dashed path into dashes first: a move and a line for each.
+fn apple_elements(wire: &[u8]) -> usize {
+    let record = decode_runtime(wire).unwrap();
+    let shapes = record.nodes.iter().filter_map(|n| n.shape.as_ref());
+    shapes
+        .map(|s| match &s.geometry {
+            Geometry::Path(segs) if s.dashes.is_empty() => segs.len(),
+            Geometry::Path(segs) => {
+                let [Seg::Move(x0, y0), Seg::Line(x1, y1)] = segs[..] else {
+                    panic!("a dashed path is one line");
+                };
+                let length = f64::from(x1 - x0).hypot(f64::from(y1 - y0));
+                let period: f64 = s.dashes.iter().map(|d| f64::from(*d)).sum();
+                2 * (length / period).ceil() as usize
+            }
+            // A move, four lines, four corners and a close.
+            _ => 10,
+        })
+        .sum()
+}
+
+/// Every kind lays out the declared edge ceiling. A sequence lifeline grows a
+/// row per message, and its dashes stay inside the vector record's budget
+/// whether one actor or the most actors take every message.
+#[test]
+fn every_kind_lays_out_the_edge_ceiling() {
+    let node = |i: usize| DiagramNode {
+        id: format!("n{i}"),
+        label: format!("N{i}"),
+    };
+    for (kind, actors) in [
+        (DiagramKind::Flowchart, 2),
+        (DiagramKind::State, 2),
+        (DiagramKind::Sequence, 1),
+        (DiagramKind::Sequence, 2),
+        (DiagramKind::Sequence, MAX_DIAGRAM_NODES / 2),
+        (DiagramKind::Sequence, MAX_DIAGRAM_NODES),
+    ] {
+        for edges in [1, 118, 119, MAX_DIAGRAM_EDGES] {
+            let spec = DiagramSpec {
+                kind,
+                nodes: (0..actors).map(node).collect(),
+                edges: (0..edges)
+                    .map(|i| DiagramEdge {
+                        from: format!("n{}", i % actors),
+                        to: format!("n{}", (i + 1) % actors),
+                        label: None,
+                    })
+                    .collect(),
+            };
+            let case = format!("{kind:?}, {actors} nodes, {edges} edges");
+            let laid = layout_diagram(&spec).unwrap_or_else(|e| panic!("{case}: {e}"));
+            let drawn = apple_elements(&laid.wire);
+            assert!(drawn <= RUNTIME_MAX_SEGMENTS, "{case}: {drawn} elements");
+        }
+    }
+}
+
+/// Lifelines that fit the record at 6/4 keep those dashes, up to the last
+/// message that fits. A message to its own actor takes one element fewer.
+#[test]
+fn lifelines_that_fit_keep_their_dashes() {
+    let dashes = |actors: usize, own: usize, edges: usize| {
+        let spec = DiagramSpec {
+            kind: DiagramKind::Sequence,
+            nodes: (0..actors)
+                .map(|i| DiagramNode {
+                    id: format!("n{i}"),
+                    label: format!("N{i}"),
+                })
+                .collect(),
+            edges: (0..edges)
+                .map(|i| DiagramEdge {
+                    from: format!("n{}", i % actors),
+                    to: format!("n{}", (i + usize::from(i >= own)) % actors),
+                    label: None,
+                })
+                .collect(),
+        };
+        let record = decode_runtime(&layout_diagram(&spec).unwrap().wire).unwrap();
+        let shapes = record.nodes.into_iter().filter_map(|n| n.shape);
+        shapes
+            .map(|s| s.dashes)
+            .find(|d| !d.is_empty())
+            .expect("a lifeline is dashed")
+    };
+    for (actors, own, edges) in [(4, 0, 51), (3, 12, 66)] {
+        assert_eq!(
+            dashes(actors, own, edges),
+            [6.0, 4.0],
+            "{actors} {own} {edges}"
+        );
+    }
+    for (actors, own, edges) in [(4, 0, 52), (3, 0, 66)] {
+        assert!(
+            dashes(actors, own, edges)[0] > 6.0,
+            "{actors} {own} {edges}"
+        );
+    }
+}
+
+/// One edit in the same case comes before the same name in another case.
+#[test]
+fn a_suggestion_prefers_one_edit_to_another_case() {
+    use exact_sdui_server::diagnostics::suggest_closest;
+    let near = |needle, names: &[&str]| suggest_closest(needle, names.iter().copied());
+    assert_eq!(near("id", &["ID", "idx"]).as_deref(), Some("idx"));
+    assert_eq!(near("db2", &["DB1", "DB2"]).as_deref(), Some("DB2"));
+}
+
+/// A misspelled edge endpoint is an unknown reference on its own field, with
+/// the closest node id as the fix, and an empty node list a missing field
+/// (LLP 1219.000 D4.1). Past the layout's bounds the budget is reported.
+#[test]
+fn a_diagram_names_the_field_an_edge_or_node_list_is_wrong_in() {
+    let diagnose = |nodes: &str, edges: &str| {
+        let jsonl = format!(
+            "{{\"op\":\"init\",\"id\":\"w\",\"title\":\"D\"}}\n{{\"op\":\"node\",\"id\":\"d\",\"parent\":\"root\",\"kind\":\"diagram\",\"diagramKind\":\"flowchart\",\"nodes\":{nodes},\"edges\":{edges}}}\n{{\"op\":\"done\"}}\n"
+        );
+        let report = exact_sdui_server::dry_run_widget(&jsonl);
+        let first = report
+            .diagnostics
+            .first()
+            .map(|d| (d.field.clone(), d.code.clone(), d.fix.clone()));
+        (report.ok, first)
+    };
+    let fix = |id: &str| Some(format!("did you mean '{id}'?"));
+    for (nodes, edges, field, code, want) in [
+        (
+            r#"["start","end"]"#,
+            r#"[["start","ned"]]"#,
+            "edges.to",
+            "UNKNOWN_REF",
+            fix("end"),
+        ),
+        (
+            r#"["start","end"]"#,
+            r#"[{"from":"strat","to":"end"}]"#,
+            "edges.from",
+            "UNKNOWN_REF",
+            fix("start"),
+        ),
+        (
+            r#"["start","end"]"#,
+            r#"[["start","nowhere"]]"#,
+            "edges.to",
+            "UNKNOWN_REF",
+            None,
+        ),
+        (
+            r#"["DB1","DB2"]"#,
+            r#"[["DB1","db2"]]"#,
+            "edges.to",
+            "UNKNOWN_REF",
+            fix("DB2"),
+        ),
+        ("[]", "[]", "nodes", "MISSING_FIELD", None),
+        (
+            r#"["","ok"]"#,
+            r#"[["ok","x"]]"#,
+            "edges.to",
+            "UNKNOWN_REF",
+            None,
+        ),
+    ] {
+        let (ok, first) = diagnose(nodes, edges);
+        assert!(!ok, "{nodes} {edges}");
+        assert_eq!(
+            first,
+            Some((field.into(), code.into(), want)),
+            "{nodes} {edges}"
+        );
+    }
+    assert_eq!(
+        diagnose(r#"["start","end"]"#, r#"[["start","end"]]"#),
+        (true, None)
+    );
+    let many = format!(
+        "[{}]",
+        vec![r#"["start","ned"]"#; MAX_DIAGRAM_EDGES + 1].join(",")
+    );
+    for nodes in [r#"["start","end"]"#, "[]"] {
+        let (_, first) = diagnose(nodes, &many);
+        assert_eq!(
+            first.map(|f| f.1),
+            Some("BUDGET_EXCEEDED".into()),
+            "{nodes}"
+        );
+    }
+}
+
 #[test]
 fn jsonl_streams_math_and_diagram_leaves_into_sealed_x3wd_skeleton() {
     use exact_sdui_host::ffi::{
@@ -439,4 +633,38 @@ fn jsonl_streams_math_and_diagram_leaves_into_sealed_x3wd_skeleton() {
 
         exact_sdui_host_destroy(host);
     }
+}
+
+#[test]
+fn a_matrix_is_encoded_only_as_large_as_the_decoder_reads() {
+    for env in ["matrix", "pmatrix", "bmatrix"] {
+        for (rows, cols, fits) in [(1, 32, true), (1, 33, false), (32, 1, true), (33, 1, false)] {
+            let body = vec![vec!["1"; cols].join("&"); rows].join(r"\\");
+            let tex = format!(r"\begin{{{env}}}{body}\end{{{env}}}");
+            let wire = compile_tex_to_wire(&tex);
+            assert_eq!(wire.is_ok(), fits, "{env} {rows}x{cols}: {wire:?}");
+            if let Ok(bytes) = wire {
+                assert!(decode_math_ast(&bytes).is_ok(), "{env} {rows}x{cols}");
+            }
+        }
+    }
+}
+
+#[test]
+fn jsonl_reports_the_matrix_limit_when_a_later_row_is_too_wide() {
+    let node = |cols| {
+        let row = vec!["1"; cols].join("&");
+        let tex = format!(r"\begin{{matrix}}1\\{row}\end{{matrix}}");
+        serde_json::json!({"op": "node", "id": "m", "kind": "math", "tex": tex}).to_string()
+    };
+    let mut compiler = JsonlCompiler::new();
+    compiler
+        .feed_line(r#"{"op":"init","id":"matrix"}"#)
+        .unwrap();
+    let err = compiler.feed_line_checked(&node(33)).unwrap_err();
+    assert_eq!(err.line, 2);
+    assert_eq!(err.field, "tex");
+    assert_eq!(err.code, "BUDGET_EXCEEDED");
+    assert!(err.fix.unwrap().contains("32 rows and 32 cells per row"));
+    compiler.feed_line_checked(&node(32)).unwrap();
 }

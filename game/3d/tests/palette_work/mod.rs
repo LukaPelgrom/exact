@@ -42,7 +42,7 @@ pub fn run(stage: u32, frames: u32) -> u32 {
         match stage {
             0 => {
                 entries[0].position = u64::from(n % 65536);
-                for poses in poses.chunks_exact_mut(64) {
+                for poses in poses.as_chunks_mut::<64>().0 {
                     sample_nodes(black_box(model), &entries, 0, black_box(poses)).unwrap();
                 }
                 check = check.wrapping_add(
@@ -53,7 +53,12 @@ pub fn run(stage: u32, frames: u32) -> u32 {
                 );
             }
             1 => {
-                for (poses, rows) in poses.chunks_exact(64).zip(rows.chunks_exact_mut(128)) {
+                for (poses, rows) in poses
+                    .as_chunks::<64>()
+                    .0
+                    .iter()
+                    .zip(rows.as_chunks_mut::<128>().0)
+                {
                     let (worlds, palette) = rows.split_at_mut(64);
                     compose(black_box(model), black_box(poses), worlds, palette).unwrap();
                 }
@@ -65,7 +70,7 @@ pub fn run(stage: u32, frames: u32) -> u32 {
                     check.wrapping_add(black_box(&rows)[n as usize % rows.len()].0[0][0].to_bits());
             }
             2 => {
-                for (i, rows) in rows.chunks_exact(128).enumerate() {
+                for (i, rows) in rows.as_chunks::<128>().0.iter().enumerate() {
                     bytes::encode_into(
                         black_box(rows[64..].iter()),
                         &mut device_rows[i * 64 * 48..(i + 1) * 64 * 48],

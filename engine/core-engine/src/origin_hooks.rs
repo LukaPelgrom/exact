@@ -116,7 +116,6 @@ where
         admitted: &Admitted<DATA, SELECT>,
     ) {
         use exact_core::scene_delta::StringProperty;
-        use std::collections::BTreeMap;
         let epoch = session.core().scene_base().head;
         if !session.needs_geometry(admitted.used()) {
             return;
@@ -138,67 +137,16 @@ where
             None => return,
         };
         let reader = session.reader();
-        let mut origins = BTreeMap::new();
-        let mut layout = BTreeMap::new();
-        let mut transformed = BTreeMap::new();
-        let mut placements = BTreeMap::<_, Placement>::new();
-        for node in tables.items.iter().map(|item| &item.node) {
-            let Some(row) = reader.resolve(node.node).and_then(|id| reader.get(id)) else {
-                continue;
-            };
-            let parent = row.layout.and_then(|l| l.parent);
-            let (px, py): (f64, f64) = parent
-                .and_then(|p| origins.get(&p).copied())
-                .unwrap_or_default();
-            let [dx, dy, width, height] = [node.x, node.y, node.width, node.height].map(f64::from);
-            let (x, y) = (px + dx, py + dy);
-            let mut placement = parent.and_then(|p| placements.get(&p).copied());
-            if let Some(map) = &mut placement {
-                map.shift(dx, dy);
-            }
-            #[cfg(exact_native)]
-            if let Some((transform, _)) = tables.sides.transforms.get(&u64::from(node.node)) {
-                // A row can carry just the transition policy.
-                if transform.scale != 1.
-                    || transform.angle != 0.
-                    || [
-                        transform.tx,
-                        transform.ty,
-                        transform.tx_pct,
-                        transform.ty_pct,
-                    ] != [0.; 4]
-                {
-                    placement
-                        .get_or_insert_with(|| Placement::at(x, y))
-                        .transform(transform, width, height);
-                }
-            }
-            if let Ok(Some(id)) = row.properties.owned(StringProperty::Id) {
-                if !id.is_empty() {
-                    let rect = [x, y, width, height];
-                    match placement.map(|map| map.frame(width, height)) {
-                        Some(bounds) if bounds != rect => {
-                            transformed.insert(id.clone(), bounds);
-                        }
-                        _ => {
-                            transformed.remove(&id);
-                        }
-                    }
-                    layout.insert(id, rect);
-                }
-            }
-            // Only descendants travel with the document, in the port's own axes.
-            let [across, down] = if node.flags & exact_scene::flag::SCROLLS != 0 {
+        let (layout, transformed) = tables.action_frames(|node| {
+            let row = reader.get(reader.resolve(node.node)?)?;
+            let name = row.properties.owned(StringProperty::Id).ok().flatten();
+            let travel = if node.flags & exact_scene::flag::SCROLLS != 0 {
                 Self::travel(session, &view.numbers, row.id)
             } else {
                 [0.; 2]
             };
-            origins.insert(row.id, (x - across, y - down));
-            if let Some(mut map) = placement {
-                map.shift(-across, -down);
-                placements.insert(row.id, map);
-            }
-        }
+            Some((row.id, row.layout.and_then(|l| l.parent), name, travel))
+        });
         session.set_action_frames(layout, transformed);
         view.frame_epoch = view.last.as_ref().map(|_| epoch);
     }
@@ -774,75 +722,6 @@ where
         for event in events {
             let _ = self.enqueue(event, false, false);
         }
-    }
-}
-
-/// Keep the local axes until the reader asks for a bounding box. Taking
-/// bounds at each ancestor would inflate a child under opposite rotations.
-#[derive(Clone, Copy)]
-struct Placement {
-    origin: [f64; 2],
-    axes: [f64; 4],
-}
-
-impl Placement {
-    #[cfg(exact_native)]
-    fn at(x: f64, y: f64) -> Self {
-        Self {
-            origin: [x, y],
-            axes: [1., 0., 0., 1.],
-        }
-    }
-
-    fn vector(&self, x: f64, y: f64) -> [f64; 2] {
-        let [a, b, c, d] = self.axes;
-        [a * x + c * y, b * x + d * y]
-    }
-
-    fn shift(&mut self, x: f64, y: f64) {
-        let [dx, dy] = self.vector(x, y);
-        self.origin[0] += dx;
-        self.origin[1] += dy;
-    }
-
-    #[cfg(exact_native)]
-    fn transform(&mut self, row: &exact_scene::Transform, width: f64, height: f64) {
-        let tx = f64::from(row.tx) + f64::from(row.tx_pct) * 0.01 * width;
-        let ty = f64::from(row.ty) + f64::from(row.ty_pct) * 0.01 * height;
-        self.shift(tx, ty);
-        if row.angle == 0. && row.scale == 1. {
-            return;
-        }
-        // The published translation already includes any noncentral scale pivot.
-        let half = self.vector(width / 2., height / 2.);
-        let scale = f64::from(row.scale);
-        if row.angle != 0. {
-            // Project the axis rotation onto the layer plane.
-            let axis = [row.axis_x, row.axis_y, row.axis_z].map(f64::from);
-            let length = axis.iter().map(|n| n * n).sum::<f64>().sqrt();
-            let [x, y, z] = axis.map(|n| n / length);
-            let (sin, cos) = (f64::from(row.angle) % 360.).to_radians().sin_cos();
-            let k = 1. - cos;
-            let [a, b] = self.vector(cos + k * x * x, k * x * y + sin * z);
-            let [c, d] = self.vector(k * x * y - sin * z, cos + k * y * y);
-            self.axes = [a, b, c, d];
-        }
-        self.axes = self.axes.map(|n| scale * n);
-        let next = self.vector(width / 2., height / 2.);
-        self.origin[0] += half[0] - next[0];
-        self.origin[1] += half[1] - next[1];
-    }
-
-    fn frame(&self, width: f64, height: f64) -> [f64; 4] {
-        let [a, b, c, d] = self.axes;
-        let (ax, ay) = (a * width, b * width);
-        let (bx, by) = (c * height, d * height);
-        [
-            self.origin[0] + ax.min(0.) + bx.min(0.),
-            self.origin[1] + ay.min(0.) + by.min(0.),
-            ax.abs() + bx.abs(),
-            ay.abs() + by.abs(),
-        ]
     }
 }
 

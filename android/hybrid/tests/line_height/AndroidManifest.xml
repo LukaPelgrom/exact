@@ -1,0 +1,5 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="org.exact.lineheight">
+    <uses-sdk android:minSdkVersion="29" android:targetSdkVersion="36" />
+    <application android:theme="@android:style/Theme.Material.Light.NoActionBar" />
+    <instrumentation android:name="exact.android.LineHeightTest" android:targetPackage="org.exact.lineheight" />
+</manifest>

@@ -11,8 +11,8 @@ export async function deferredRefusal(observe, {dir, regions}, seed, earlyReset)
   assert.ok(regions?.templates.other, 'the publication emits the deferred destination');
   const handler = "async handler(){traversing='link';try{";
   const chunk = seed && seedChunk(dir, regions.continuation, source => seed === 'failure'
-    ? once(source, '}finally{traversing=false;}routeScrollRestore(false);',
-      '}finally{traversing=false;routeScrollRestore(false);}')
+    ? once(source, '}finally{traversing=false;}}});',
+      '}finally{traversing=false;routeScrollRestore(false);}}});')
     : once(source, handler, handler + earlyReset));
   return observe('deferred-refusal', '/', async page => {
     const reply = Promise.withResolvers(), placed = Promise.withResolvers();
@@ -489,7 +489,7 @@ export function coldEntryTests({test, label, observe, prepare}) {
     const run = (name, build, seed) => release(name, '/', waitingLoad, build, seed);
     const older = {saved:320, clamped:140};
     const expected = {older, waiting:1, address:'/#first', late:250, frames:0, saved:false};
-    const requeued = {...expected, late:0, frames:2};
+    const requeued = {...expected, late:0, frames:1};
     const unsplitExpected = {...requeued, saved:true};
     const markerText = 'arrival?undefined:routeURL(raw,true) /*continuation{*/';
     async function trace(name, build, seed, rows) {
@@ -502,9 +502,7 @@ export function coldEntryTests({test, label, observe, prepare}) {
     assert.deepEqual(await trace(full, null, null, 0), unsplitExpected);
     const reason = 'a same-visit arrival without a scroll record cancels the older wait before load';
     const early = "if(restore==='same'&&!saved){routeScrollWaiting=null;return;}";
-    const resetLoop = 'for(const node of reset)place(node,0,0);';
-    const withoutEarly = source => once(once(source, early, ''), resetLoop,
-      "if(restore!=='same'||saved)"+resetLoop);
+    const withoutEarly = source => once(source, early, '');
     const {work} = prepare();
     const selections = [[0, fixture, publication], ...[8,64].map(rows => {
       const name = fixture+'-'+rows;
@@ -540,4 +538,95 @@ export function coldEntryTests({test, label, observe, prepare}) {
       return true;
     });
   });
+}
+
+export async function coldWindow(page, link) {
+  const before = await page.evaluate(() => {
+    document.body.style.minHeight = '2800px';
+    scrollProbe.set(600);
+    return scrollY;
+  });
+  const {refusal} = await firstLink(page, link);
+  assert.equal(refusal, undefined);
+  const [path, y] = await page.evaluate(async () => {
+    await scrollProbe.settle();
+    return [location.pathname + location.search, scrollY];
+  });
+  if (link === 'filter') assert.equal(await page.getByTestId('route').textContent(), path);
+  else assert.equal(await page.getByTestId('order-page').count(), 1);
+  return [before,path,y];
+}
+
+export async function lateLoad(page) {
+  return page.evaluate(async () => {
+    const {node, click, settle} = scrollProbe;
+    node('shared-scroll').scrollTop = 320;
+    click('push');
+    await settle();
+    const style = document.createElement('style');
+    style.textContent = '[data-testid="shared-scroll"]{height:1060px!important;min-height:1060px!important}';
+    document.head.append(style);
+    await navigation.back().finished;
+    await settle();
+    const pane = node('shared-scroll'), before = pane.scrollTop;
+    const key = navigation.currentEntry.key;
+    const frames = scrollProbe.placementFrames();
+    pane.dispatchEvent(new Event('load'));
+    if (scrollProbe.placementFrames() === frames) throw Error('Back must still be waiting');
+    await settle();
+    // The default same-URL navigation can replace the entry and keep its key.
+    await navigation.navigate(node('same').href, {history:'push'}).finished;
+    if (key === navigation.currentEntry.key) throw Error('Expected another entry');
+    pane.dispatchEvent(new Event('load'));
+    await settle();
+    return [before, node('shared-scroll').scrollTop];
+  });
+}
+
+export async function fragmentEdit(page) {
+  return page.evaluate(async () => {
+    const {node, click, set, settle} = scrollProbe;
+    set(600);
+    node('pane').scrollTop = 320;
+    const offsets = () => [scrollY, node('pane').scrollTop];
+    click('missing');
+    await settle();
+    if (location.hash !== '#missing') throw Error('Expected a missing fragment');
+    const missing = offsets();
+    click('drop');
+    await settle();
+    if (location.hash) throw Error('Expected the fragment to clear');
+    const dropped = offsets();
+    click('jump');
+    await settle();
+    return [missing,dropped,document.activeElement.id,node('pane').scrollTop];
+  });
+}
+
+export async function checkReplace(page) {
+  return page.evaluate(async () => {
+    const {node, set, settle} = scrollProbe;
+    set(600);
+    node('pane').scrollTop = 320;
+    document.body.routeCheck.move('replace', '/?filter=new');
+    await settle();
+    return [node('route').textContent,scrollY,node('pane').scrollTop];
+  });
+}
+
+export async function reuseWindow(page) {
+  const [popup] = await Promise.all([page.waitForEvent('popup'), page.getByTestId('open').click()]);
+  await popup.waitForLoadState();
+  const visit = await popup.evaluate(() => {
+    scrollProbe.set(600);
+    scrollProbe.node('pane').scrollTop = 320;
+    return navigation.currentEntry.getState().router.stack.at(-1)[0];
+  });
+  await page.getByTestId('filter').click();
+  await popup.waitForFunction(() => scrollProbe.node('route').textContent === '/?filter=new');
+  return popup.evaluate(async visit => {
+    await scrollProbe.settle();
+    const stack = navigation.currentEntry.getState().router.stack;
+    return [stack.length === 1 && stack[0][0] === visit, scrollY, scrollProbe.node('pane').scrollTop];
+  }, visit);
 }

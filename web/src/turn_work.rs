@@ -1,21 +1,26 @@
-//! Development counters; no release publication links this instrument.
-pub(crate) fn instrument(runtime: &str) -> Result<String, String> {
-    crate::active::events::replace_once(
-        runtime,
-        "function turn(body){",
-        "function turn(body){$work.turns++;",
-    )
+//! Only development pages include turn diagnostics and work counters.
+use crate::events::{replace_once, Template};
+
+pub(crate) fn instrument(mut runtime: String) -> Result<String, String> {
+    runtime.after("function turn(body){", "$work.turns++;")?;
+    // The length guard reports its own error after rollback unless the app handles it.
+    let report =
+        "if(!error?.handleLength)console.error('exact: refused turn, changes undone.',error);";
+    runtime.before("turn.error=error;", report)?;
+    Ok(runtime)
 }
 #[test]
-fn seeded_turn_counter_requires_one_hook() {
-    for source in ["absent", "function turn(body){function turn(body){"] {
-        assert!(instrument(source).is_err());
+fn seeded_turn_instruments_require_one_hook_each() {
+    let turn = "function turn(body){turn.error=error;}";
+    for hook in ["function turn(body){", "turn.error=error;"] {
+        assert!(instrument(turn.replace(hook, "")).is_err());
+        assert!(instrument(turn.replace(hook, &hook.repeat(2))).is_err());
     }
-    assert!(instrument("function turn(body){").is_ok());
+    instrument(turn.into()).unwrap();
 }
 
 pub(crate) fn number(source: &str) -> Result<String, String> {
-    crate::active::events::replace_once(source, "$num=s=>{", "$num=s=>{$work.parses++;")
+    replace_once(source, "$num=s=>{", "$num=s=>{$work.parses++;")
 }
 #[test]
 fn seeded_number_counter_requires_one_hook() {
@@ -27,11 +32,8 @@ fn seeded_number_counter_requires_one_hook() {
 }
 
 pub(crate) fn rows(source: &str) -> Result<String, String> {
-    crate::active::events::replace_once(
-        source,
-        "rows.flatMap(v=>{",
-        "rows.flatMap(v=>{$work.rowVisits++;",
-    )
+    let counted = "rows.flatMap(v=>{$work.rowVisits++;";
+    replace_once(source, "rows.flatMap(v=>{", counted)
 }
 #[test]
 fn seeded_row_counter_requires_one_hook() {

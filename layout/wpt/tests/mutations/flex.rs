@@ -5,6 +5,10 @@ use super::{
 };
 
 pub(crate) enum Edit {
+    Borders {
+        items: Vec<usize>,
+        value: String,
+    },
     Padding {
         item: usize,
         value: String,
@@ -17,6 +21,14 @@ pub(crate) enum Edit {
     },
 }
 
+fn pixel_write<'a>(input: &mut Input<'a>) -> Option<&'a str> {
+    input.expect("=")?;
+    let value = input.literal()?;
+    input.expect(";")?;
+    let px = value.strip_suffix("px")?;
+    (px.bytes().all(|b| b.is_ascii_digit()) && px.parse::<u16>().is_ok()).then_some(value)
+}
+
 fn padding(input: &mut Input<'_>, doc: &Document<'_>) -> Option<Edit> {
     input.expect("document.getElementById(")?;
     let id = input.literal()?;
@@ -24,11 +36,8 @@ fn padding(input: &mut Input<'_>, doc: &Document<'_>) -> Option<Edit> {
     input.expect("document.getElementById(")?;
     input.exact_literal(id)?;
     input.expect(").style.padding")?;
-    input.expect("=")?;
-    let value = input.literal()?;
-    input.expect(";")?;
-    let px = value.strip_suffix("px")?;
-    if id.is_empty() || !px.bytes().all(|b| b.is_ascii_digit()) || px.parse::<u16>().is_err() {
+    let value = pixel_write(input)?;
+    if id.is_empty() {
         return None;
     }
     let item = doc.unique_id(id)?;
@@ -112,9 +121,17 @@ fn class_check<'a>(mut check: Input<'a>, doc: &Document<'_>) -> Option<(&'a str,
 }
 
 fn program(edit: Edit, selectors: Selectors) -> ParsedScript {
+    let first = if matches!(edit, Edit::Borders { .. }) {
+        ScriptAction::Check {
+            selectors: selectors.clone(),
+            done: true,
+        }
+    } else {
+        ScriptAction::ForceLayout
+    };
     ParsedScript {
         actions: vec![
-            ScriptAction::ForceLayout,
+            first,
             ScriptAction::Flex(edit),
             ScriptAction::Check {
                 selectors,
@@ -125,6 +142,44 @@ fn program(edit: Edit, selectors: Selectors) -> ParsedScript {
         guards: vec![],
         grid_resize: None,
     }
+}
+
+// The final body script runs both checks before the harness's load task.
+// The intervening query returns a static list in document order.
+pub(crate) fn border_recheck(source: &str, doc: &Document<'_>) -> Option<ParsedScript> {
+    let mut input = Input(source);
+    input.expect("checkLayout(")?;
+    let first = input.literal()?;
+    input.expect(");")?;
+    input.exact_word("for")?;
+    input.expect("(")?;
+    let binding = match input.word()? {
+        "const" | "let" => input.name()?,
+        name if name != "async" && global_variable_name(name) => name,
+        _ => return None,
+    };
+    input.exact_word("of")?;
+    input.expect("document.querySelectorAll(")?;
+    let query = input.literal()?;
+    input.expect("))")?;
+    input.expect("{")?;
+    input.exact_word(binding)?;
+    input.expect(".style.borderWidth")?;
+    let value = pixel_write(&mut input)?;
+    input.expect("}")?;
+    let (second, selectors) = class_check(input, doc)?;
+    if first != second || !css_name(query.strip_prefix('.')?) || !doc.stable_when_logging() {
+        return None;
+    }
+    let items = doc.select_indices(&Selectors::stable_check(query)?);
+    if items.is_empty() || items.len() > MAX_ACTIONS - 2 {
+        return None;
+    }
+    let edit = Edit::Borders {
+        items,
+        value: value.into(),
+    };
+    Some(program(edit, selectors))
 }
 
 pub(crate) fn before_load(source: &str, doc: &Document<'_>) -> Option<ParsedScript> {

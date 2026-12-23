@@ -56,16 +56,12 @@ pub(super) fn pack(out: &Path, manifest: &HostPackManifest, simulator: bool) -> 
         None,
     )?;
     let index = Index::read(&dir, manifest)?;
-    fs::write(
-        dir.join("index.json"),
-        serde_json::to_vec_pretty(&index).map_err(|e| e.to_string())?,
-    )
-    .map_err(|e| e.to_string())?;
+    fs::write(dir.join("index.json"), serde_json::to_vec_pretty(&index)?)?;
     Ok(())
 }
 
 pub(super) fn export(out: &Path, session: &Path, dir: &Path) -> Result<()> {
-    fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    fs::create_dir_all(dir)?;
     for name in FILES {
         let source = if *name == "libExactSession.a" {
             session.to_owned()
@@ -89,11 +85,11 @@ fn checked_dir(root: &Path, host: &HostPackManifest) -> Result<PathBuf> {
     let bytes = read_no_follow(&dir.join("index.json")).map_err(|_| {
         "this iOS development host has no module SDK; install a toolchain with local Swift module support"
     })?;
-    let expected: Index = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
+    let expected: Index = serde_json::from_slice(&bytes)?;
     reject_if!(Index::read(&dir, host)? != expected =>
         "module SDK target, revision, ABI or file digest differs from the selected host; reinstall the matching iOS part");
-    for entry in fs::read_dir(&dir).map_err(|e| e.to_string())? {
-        let name = entry.map_err(|e| e.to_string())?.file_name();
+    for entry in fs::read_dir(&dir)? {
+        let name = entry?.file_name();
         reject_if!(name != "index.json"
             && !expected.files.contains_key(name.to_string_lossy().as_ref()) =>
             "unexpected module SDK input {name:?}");
@@ -132,7 +128,7 @@ fn link_app(input: LinkInput<'_>) -> Result<()> {
     if packages.receipt.is_none() {
         use exact_module_schema::{local, Target};
         let record = local::inspect(app, plan, Target::Ios)?;
-        packages.receipt = Some(serde_json::to_vec_pretty(&record).map_err(|e| e.to_string())?);
+        packages.receipt = Some(serde_json::to_vec_pretty(&record)?);
     }
     let (triple, minimum) = swift_link::deployment_target(simulator, Some(manifest))?;
     plist.minimum_os = minimum;
@@ -190,7 +186,7 @@ fn link_app(input: LinkInput<'_>) -> Result<()> {
     if !simulator {
         compile_icon(manifest, app, &ctx, plist)?;
     }
-    fs::remove_dir_all(&work).map_err(|e| e.to_string())?;
+    fs::remove_dir_all(&work)?;
     Ok(())
 }
 
@@ -213,19 +209,19 @@ pub(super) fn compile_icon(
         return Ok(());
     };
     let source = join_confined(app, Path::new(src)).map_err(|e| e.to_string())?;
-    let staging = tempfile::tempdir_in(build.out).map_err(|e| e.to_string())?;
+    let staging = tempfile::tempdir_in(build.out)?;
     let catalog = staging.path().join("Assets.xcassets");
     let icons = catalog.join("AppIcon.appiconset");
-    fs::create_dir_all(&icons).map_err(|e| e.to_string())?;
+    fs::create_dir_all(&icons)?;
     let png = read_no_follow(&source).map_err(|e| e.to_string())?;
-    fs::write(icons.join("Icon.png"), png).map_err(|e| e.to_string())?;
+    fs::write(icons.join("Icon.png"), png)?;
     let metadata = serde_json::json!({
         "images":[{"filename":"Icon.png","idiom":"universal","platform":"ios","size":"1024x1024"}],
         "info":{"author":"xcode","version":1}
     });
-    fs::write(icons.join("Contents.json"), metadata.to_string()).map_err(|e| e.to_string())?;
+    fs::write(icons.join("Contents.json"), metadata.to_string())?;
     let compiled = staging.path().join("compiled");
-    fs::create_dir(&compiled).map_err(|e| e.to_string())?;
+    fs::create_dir(&compiled)?;
     let mut args = icon_args(build.sdk_name, &plist.minimum_os, &plist.device_family);
     args.extend(strings(&[
         &catalog.display().to_string(),
@@ -237,11 +233,11 @@ pub(super) fn compile_icon(
     run_in(app, "xcrun", &args)?;
     reject_if!(!compiled.join("Assets.car").is_file() =>
         "asset compiler did not produce an app icon catalogue");
-    for file in fs::read_dir(compiled).map_err(|e| e.to_string())? {
-        let file = file.map_err(|e| e.to_string())?;
+    for file in fs::read_dir(compiled)? {
+        let file = file?;
         let dest = build.resources.join(file.file_name());
         reject_if!(dest.exists() => "app icon would replace {}", dest.display());
-        fs::rename(file.path(), dest).map_err(|e| e.to_string())?;
+        fs::rename(file.path(), dest)?;
     }
     plist.asset_icon = Some("AppIcon".into());
     Ok(())

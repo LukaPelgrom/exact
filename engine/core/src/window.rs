@@ -68,9 +68,6 @@ impl Window {
     pub fn version(&self) -> u64 {
         self.version
     }
-    pub fn pending(&self, kind: WindowRequest) -> Option<Range<u32>> {
-        self.queued(kind, 0)
-    }
 }
 impl CoreSession {
     pub fn window(&self, root: SlotId) -> Option<&Window> {

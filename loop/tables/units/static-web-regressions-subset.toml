@@ -1,0 +1,10 @@
+check = "cargo test -p exact-static-web --lib regressions_tests::"
+measured_ms = 2843
+budget_ms = 5700
+readings_ms = [2557, 2386, 2843, 2793, 2556]
+
+gate = true
+
+paths = ["web", "apps/web-fixture", "contract/corpus", "contract/reference/docs/recipes/corner-overlay.md", "engine", "model", "bun.lock", "contract", "kernel", "location", "modules/packages", "modules/web", "package.json", "plan", "route", "toolchain/web-bake", "tools/browser", "semantics/corpus/timers/reconnect.contract", "semantics/corpus/views/labelled-controls.contract"]
+
+reason = "Each web defect that was fixed keeps its publication check."

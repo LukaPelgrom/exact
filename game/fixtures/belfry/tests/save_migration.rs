@@ -1,6 +1,6 @@
 mod migration_support;
 use exact_game_belfry::{BelfryArgs, Climber, PhaseState, RunState};
-use exact_game_clips::Playing;
+use exact_game_clips::{ClipId, Playing};
 use exact_game_core::*;
 use exact_game_save_check::{check, Fixture};
 use exact_game_scenario::{drive_from_save, Drive};
@@ -9,7 +9,9 @@ const SUMMIT: u64 = 0xcf3302d9358b7e23;
 fn unhex(text: &str) -> Vec<u8> {
     let digits: Vec<_> = text.bytes().filter(u8::is_ascii_hexdigit).collect();
     digits
-        .chunks_exact(2)
+        .as_chunks::<2>()
+        .0
+        .iter()
         .map(|b| u8::from_str_radix(std::str::from_utf8(b).unwrap(), 16).unwrap())
         .collect()
 }
@@ -55,7 +57,7 @@ fn expected() -> data::LoadReport {
         };
         r.fields.iter().find(|f| f.name == field).unwrap().tag
     };
-    let fields = records
+    let mut fields: Vec<_> = records
         .iter()
         .map(|r| {
             if r.id == Climber::ID {
@@ -75,6 +77,13 @@ fn expected() -> data::LoadReport {
             }
         })
         .collect();
+    // Each migrated bell changes both Playing.clip and the nested ClipId.0.
+    fields.push(FieldChange {
+        id: data::record_id(&ClipId::shape()),
+        tag: tag(ClipId::shape(), "0"),
+        changed: 2,
+        ..Default::default()
+    });
     records.insert(
         0,
         RecordChange {

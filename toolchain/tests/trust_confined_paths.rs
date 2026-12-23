@@ -1,3 +1,5 @@
+#![cfg(unix)]
+
 //! Confined destination and symlink-ancestor refusal tests for origin trust
 //! metadata installation (LLP 1193 S2).
 use exact_toolchain::{

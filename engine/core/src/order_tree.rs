@@ -289,17 +289,6 @@ impl CountedOrderTree {
             insert: children,
         }))
     }
-    pub fn remove_contribution(
-        &mut self,
-        handle: SlotId,
-    ) -> Result<Option<crate::splices::SpliceEdit>, CoreFault> {
-        let (index, remove) = self.remove(handle)?;
-        Ok((remove != 0).then(|| crate::splices::SpliceEdit::Replace {
-            index,
-            remove,
-            insert: Vec::new(),
-        }))
-    }
     pub fn move_contribution(
         &mut self,
         handle: SlotId,

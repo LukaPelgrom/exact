@@ -52,6 +52,7 @@ fn documented_web_builds_parse() {
     for file in [
         "README.md",
         "web/README.md",
+        "web/REFERENCE.md",
         "web/AUTHORING.md",
         "cli/REFERENCE.md",
         "toolchain/README.md",

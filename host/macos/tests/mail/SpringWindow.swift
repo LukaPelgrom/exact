@@ -125,14 +125,14 @@ extension ExactMacAppDelegate {
       let scene = host.snapshot!
       let item = source.localTransfer!
       var path = DropPath()
-      path.include(find("nest")!, scene, item, client: center, offset: .zero, inside: false)
-      path.include(find("tile")!, scene, item, client: center, offset: .zero, inside: true)
+      path.include(find("nest")!, scene, item, client: center) { nil }
+      path.include(find("tile")!, scene, item, client: center) { .zero }
       guard path.hasReceiver, path.receiver == nil else {
         fatalError("overflow past the nested receiver exposed its parent")
       }
 
       var eligible = DropPath()
-      eligible.include(find("nest")!, scene, item, client: center, offset: .zero, inside: true)
+      eligible.include(find("nest")!, scene, item, client: center) { .zero }
       let parent = eligible.listeners[0]
       var row = parent.row
       row.node = find("tile")!

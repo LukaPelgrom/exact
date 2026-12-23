@@ -1,0 +1,339 @@
+# Calls the Rust recorder's typed signatures rule out: a missing argument, or
+# one of another type (Web IDL 3.2, 3.6). `cases.txt` gives the format; the
+# TypeScript recorder and Chrome run both files.
+
+## a call with too few arguments throws
+translate(1) ! TypeError
+scale(2) ! TypeError
+rotate() ! TypeError
+transform(1, 2, 3, 4, 5) ! TypeError
+moveTo(1) ! TypeError
+lineTo(1) ! TypeError
+quadraticCurveTo(1, 2, 3) ! TypeError
+bezierCurveTo(1, 2, 3, 4, 5) ! TypeError
+arc(0, 0, 1, 0) ! TypeError
+ellipse(0, 0, 1, 1, 0, 0) ! TypeError
+arcTo(0, 0, 1, 1) ! TypeError
+rect(1, 2, 3) ! TypeError
+roundRect(1, 2, 3) ! TypeError
+fillRect(1, 2, 3) ! TypeError
+strokeRect(1, 2, 3) ! TypeError
+clearRect(1, 2, 3) ! TypeError
+setLineDash() ! TypeError
+fillText("a", 1) ! TypeError
+strokeText("a", 1) ! TypeError
+measureText() ! TypeError
+createPattern("a") ! TypeError
+g = createLinearGradient(0, 0, 1) ! TypeError
+g = createLinearGradient(0, 0, 1, 1)
+g.addColorStop(0) ! TypeError
+g.addColorStop(0, undefined) ! SyntaxError
+g = new Path2D()
+g.moveTo(1) ! TypeError
+g.lineTo(1) ! TypeError
+g.quadraticCurveTo(1, 2, 3) ! TypeError
+g.bezierCurveTo(1, 2, 3, 4, 5) ! TypeError
+g.arc(0, 0, 1, 0) ! TypeError
+g.ellipse(0, 0, 1, 1, 0, 0) ! TypeError
+g.arcTo(0, 0, 1, 1) ! TypeError
+g.rect(1, 2, 3) ! TypeError
+g.roundRect(1, 2, 3) ! TypeError
+g.addPath() ! TypeError
+
+## conversion stops at the first invalid argument
+createLinearGradient({valueOf() { throw new RangeError() }}, 0) ! TypeError
+createRadialGradient(NaN, {valueOf() { throw new RangeError() }}, 0, 0, 0, 0) ! TypeError
+createConicGradient(0, 0, 1n) ! TypeError
+g = createLinearGradient(0, 0, 1, 1)
+g.addColorStop(NaN, {toString() { throw new RangeError() }}) ! TypeError
+g.addColorStop(-1, {toString() { throw new RangeError() }}) ! RangeError
+clip({}, {toString() { throw new RangeError() }}) ! TypeError
+fill(null, {toString() { throw new RangeError() }}) ! TypeError
+fill({toString() { ctx.translate(1, 0); return "bogus" }}) ! TypeError
+? getTransform() => 1,0,0,1,1,0
+
+## numbers are converted, then checked
+translate("3", "4")
+? getTransform() => 1,0,0,1,3,4
+translate(true, null)
+? getTransform() => 1,0,0,1,4,4
+translate(undefined, 1)
+translate("x", 1)
+? getTransform() => 1,0,0,1,4,4
+scale("2", [3])
+? getTransform() => 2,0,0,3,4,4
+resetTransform()
+transform("1", "2", "3", "4", "5", "6")
+? getTransform() => 1,2,3,4,5,6
+arc(0, 0, "-1", 0, 1) ! IndexSizeError
+ellipse("0", "0", "1", "-1", "0", "0", "1") ! IndexSizeError
+arcTo(0, 0, 1, 1, "-1") ! IndexSizeError
+translate(1n, 2) ! TypeError
+translate(NaN, 2n) ! TypeError
+lineTo(Symbol(), 1) ! TypeError
+fillText("a", NaN, 2, 1n) ! TypeError
+measureText(Symbol()) ! TypeError
+g = new Path2D(Symbol()) ! TypeError
+g = new Path2D()
+g.arc(0, 0, "-1", 0, 1) ! IndexSizeError
+g.lineTo(1n, 1) ! TypeError
+
+## fill, clip and stroke check the rule and the path
+fill("bogus") ! TypeError
+fill("EVENODD") ! TypeError
+fill(null) ! TypeError
+fill({}) ! TypeError
+fill("nonzero", "nonzero") ! TypeError
+fill(undefined)
+fill(new Path2D(), undefined)
+fill(new Path2D(), "bogus") ! TypeError
+clip("bogus") ! TypeError
+clip({}, "nonzero") ! TypeError
+clip(new Path2D(), "bogus") ! TypeError
+stroke({}) ! TypeError
+stroke(undefined) ! TypeError
+stroke(null) ! TypeError
+setTransform(0, 0, 0, 0, 0, 0)
+fill("bogus") ! TypeError
+
+## setTransform takes six numbers or a matrix
+translate(1, 2)
+setTransform(1, 2) ! TypeError
+setTransform(1, 2, 3, 4, 5) ! TypeError
+setTransform("x") ! TypeError
+setTransform({a: 2, m11: 3}) ! TypeError
+setTransform({a: NaN})
+setTransform({a: "2", f: "x"})
+setTransform({a: 2}, 0, 0, 1, 0, 0)
+? getTransform() => 1,0,0,1,1,2
+setTransform("1", "2", "3", "4", "5", "6")
+? getTransform() => 1,2,3,4,5,6
+setTransform({a: "2", m41: 7, m22: 3, d: 3})
+? getTransform() => 2,0,0,3,7,0
+setTransform({a: null})
+? getTransform() => 0,0,0,1,0,0
+setTransform(null)
+? getTransform() => 1,0,0,1,0,0
+
+## setTransform reads only the matrix when given two to five arguments
+setTransform({a: 2}, 1n)
+? getTransform() => 2,0,0,1,0,0
+setTransform(undefined, 1)
+? getTransform() => 1,0,0,1,0,0
+translate(7, 8)
+setTransform(null, 0, 0, 1, 0)
+? getTransform() => 1,0,0,1,0,0
+
+## matrix entries convert in dictionary order before alias checks
+setTransform({get b() { this.m11 = 2; return 0 }})
+? getTransform() => 2,0,0,1,0,0
+setTransform({a: 1, m11: 2, get m42() { throw new RangeError() }}) ! RangeError
+setTransform({a: NaN, m11: NaN})
+? getTransform() => 2,0,0,1,0,0
+
+## addPath takes a path and a matrix
+g = new Path2D()
+g.addPath({}) ! TypeError
+g.addPath(new Path2D("M0 0 L5 5"), 5) ! TypeError
+g.addPath(new Path2D("M0 0 L5 5"), {a: 1, m11: 2}) ! TypeError
+g.addPath(new Path2D("M0 0 L5 5"), {a: NaN})
+g.addPath(new Path2D("M0 0 L5 5"), null)
+
+## setLineDash takes an iterable object
+setLineDash(["3", "4"])
+? getLineDash() => 3,4
+setLineDash(5) ! TypeError
+setLineDash("12") ! TypeError
+setLineDash({length: 1, 0: 3}) ! TypeError
+setLineDash([1n]) ! TypeError
+? getLineDash() => 3,4
+setLineDash(new Set([1, 2]))
+? getLineDash() => 1,2
+setLineDash({get [Symbol.iterator]() { ctx.translate(1, 0); return function*() { yield 3; yield 4 } }})
+? getLineDash() => 3,4
+? getTransform() => 1,0,0,1,1,0
+setLineDash((function*() { try { yield 1n } finally { ctx.translate(1, 0) } })()) ! TypeError
+? getTransform() => 1,0,0,1,1,0
+
+## roundRect's radii are any iterable
+roundRect(1, 2, 3, 4, new Set([-1])) ! RangeError
+roundRect(1, 2, 3, 4, new Float32Array(5)) ! RangeError
+roundRect(1, 2, 3, 4, "-1") ! RangeError
+roundRect(1, 2, 3, 4, {y: "-1"}) ! RangeError
+roundRect(1, 2, 3, 4, [1n]) ! TypeError
+roundRect(1, 2, 3, 4, {w: 1n}) ! TypeError
+roundRect(1, 2, 3, 4, [{z: 1n}]) ! TypeError
+g = new Path2D()
+g.roundRect(NaN, 0, 10, 10, [1, 2, 3, 4, 5]) ! RangeError
+g.roundRect(NaN, 0, 10, 10, []) ! RangeError
+g.roundRect(NaN, 0, 10, 10, [-1])
+
+## roundRect checks for an iterator before reading the radii
+roundRect(0, 0, 10, 10, {get [Symbol.iterator]() { ctx.translate(1, 0); return function*() { yield 2 } }})
+? getTransform() => 1,0,0,1,2,0
+roundRect(0, 0, 10, 10, {get [Symbol.iterator]() { ctx.translate(0, 1); return 3 }}) ! TypeError
+? getTransform() => 1,0,0,1,2,1
+g = new Path2D()
+g.roundRect(0, 0, 10, 10, {reads: 0, get [Symbol.iterator]() { return this.reads++ ? function*() { yield 2 } : 3 }}) ! TypeError
+
+## image data is an ImageData at whole coordinates in range
+createImageData(5) ! TypeError
+createImageData({width: 1, height: 1}) ! TypeError
+createImageData(1, 1, 1) ! TypeError
+createImageData(0, 1, {colorSpace: "unknown"}) ! TypeError
+? createImageData(1, 1, {colorSpace: "display-p3"}).colorSpace => display-p3
+? createImageData(new ImageData(1, 1, {colorSpace: "display-p3"})).colorSpace => display-p3
+putImageData({width: 1, height: 1, data: [0, 0, 0, 0]}, 1, 2) ! TypeError
+putImageData(ctx.createImageData(2, 2), 1) ! TypeError
+putImageData(ctx.createImageData(2, 2), 1, 2, 0) ! TypeError
+putImageData(ctx.createImageData(2, 2), 1, 2, 0, 0, 1) ! TypeError
+putImageData(ctx.createImageData(2, 2), 1, 2, undefined, 0, 1, 1) ! TypeError
+putImageData(ctx.createImageData(2, 2), 2147483648, 2) ! TypeError
+putImageData(ctx.createImageData(2, 2), 1, 2, 0, 0, 1, -2147483649) ! TypeError
+putImageData(ctx.createImageData(2, 2), "1", "2")
+
+## a style reads back as the gradient it was given
+g = createLinearGradient(0, 0, 1, 1)
+fillStyle = g
+? fillStyle === g => true
+strokeStyle = ctx.fillStyle
+? strokeStyle === g => true
+save()
+fillStyle = "red"
+restore()
+? fillStyle === g => true
+
+## getTransform returns a DOMMatrix
+setTransform(1, 2, 3, 4, 5, 6)
+? getTransform().toString() => matrix(1, 2, 3, 4, 5, 6)
+? getTransform() instanceof DOMMatrix => true
+? Object.prototype.toString.call(ctx.getTransform()) => [object DOMMatrix]
+? Object.keys(ctx.getTransform()).length => 0
+? getTransform().multiply({a: 2, m41: 3}) => 2,4,3,4,8,12
+? getTransform().preMultiplySelf({a: 2, b: 1, e: 7}) => 2,3,6,7,17,11
+? getTransform().translate(1, 2) => 1,2,3,4,12,16
+? getTransform().scale(2) => 2,4,6,8,5,6
+? getTransform().scale(2, null) => 2,4,0,0,5,6
+? getTransform().scale(2, 3, 1, 4, 5) => 2,4,9,12,-29,-42
+? getTransform().scale(NaN) => NaN,NaN,NaN,NaN,5,6
+? getTransform().scale3d(2, 1, 2, 3).toString() => matrix3d(2, 4, 0, 0, 6, 8, 0, 0, 0, 0, 2, 0, -2, -4, -3, 1)
+? getTransform().translate("2", "3") => 1,2,3,4,16,22
+? getTransform().scaleNonUniform(2) => 2,4,3,4,5,6
+? getTransform().rotate(90) => 3,4,-1,-2,5,6
+? getTransform().rotate(90).is2D => true
+? new DOMMatrix().rotate(180) => -1,0,0,-1,0,0
+? getTransform().rotate(-450) => -3,-4,1,2,5,6
+? new DOMMatrix().rotate(1e20).b.toFixed(6) => -0.984808
+? getTransform().rotateFromVector(0, 5) => 3,4,-1,-2,5,6
+? getTransform().rotateAxisAngle(0, 0, -2, 90) => -3,-4,1,2,5,6
+? getTransform().rotateAxisAngle(0, 0, 0, 90) => 1,2,3,4,5,6
+? getTransform().skewX(0).skewY(0) => 1,2,3,4,5,6
+? new DOMMatrix().skewX(30).c.toFixed(9) => 0.577350269
+? new DOMMatrix().skewY(30).b.toFixed(9) => 0.577350269
+? getTransform().flipX().flipY() => -1,-2,-3,-4,5,6
+? getTransform().inverse() => -2,1,1.5,-0.5,1,-2
+? getTransform().inverse().multiply(ctx.getTransform()).isIdentity => true
+? getTransform().toFloat64Array() => 1,2,0,0,3,4,0,0,0,0,1,0,5,6,0,1
+? getTransform().toFloat32Array() => 1,2,0,0,3,4,0,0,0,0,1,0,5,6,0,1
+? Object.keys(ctx.getTransform().toJSON()).join(" ") => a b c d e f m11 m12 m13 m14 m21 m22 m23 m24 m31 m32 m33 m34 m41 m42 m43 m44 is2D isIdentity
+getTransform().multiply(5) ! TypeError
+getTransform().multiply({a: 2, m11: 3}) ! TypeError
+getTransform().translate(1n) ! TypeError
+
+## a matrix maps a point
+? getTransform().transformPoint() instanceof DOMPoint => true
+setTransform(1, 2, 3, 4, 5, 6)
+? JSON.stringify(ctx.getTransform().transformPoint({x: 1, y: 2})) => {"x":12,"y":16,"z":0,"w":1}
+? JSON.stringify(ctx.getTransform().transformPoint(new DOMPoint(1, 2, 3, 2))) => {"x":17,"y":22,"z":3,"w":2}
+? JSON.stringify(new DOMPoint(1, 2).matrixTransform(ctx.getTransform())) => {"x":12,"y":16,"z":0,"w":1}
+getTransform().transformPoint(5) ! TypeError
+g = new DOMPoint(1, 2)
+g.x = "5"
+g.w = null
+g.y = 1n ! TypeError
+? JSON.stringify(g) => {"x":5,"y":2,"z":0,"w":0}
+? Object.keys(g).length => 0
+? Object.prototype.toString.call(g) => [object DOMPoint]
+? JSON.stringify(DOMPoint.fromPoint({x: "1", z: 3})) => {"x":1,"y":0,"z":3,"w":1}
+
+## a matrix is a copy that its Self methods and entries change
+scale(2, 3)
+g = ctx.getTransform()
+g.translateSelf(1, 1).m22 = "7"
+? new DOMMatrix(g) => 2,0,0,7,2,3
+? getTransform() => 2,0,0,3,0,0
+g.scale(5)
+g.invertSelf()
+? new DOMMatrix(g).multiply({a: 14, d: 14}).b => 0
+setTransform(g.scaleSelf(2).invertSelf())
+? getTransform() => 1,0,0,3.5,1,1.5
+setTransform(ctx.getTransform())
+? getTransform() => 1,0,0,3.5,1,1.5
+g = new DOMMatrix([1, 2, 3, 4, 5, 6])
+g.rotate(0).a = 9
+g.flipX().flipY()
+g.inverse()
+? new DOMMatrix(g) => 1,2,3,4,5,6
+
+## the inverse of a singular matrix is not a number and not 2D
+setTransform(1, 2, 2, 4, 0, 0)
+g = ctx.getTransform().inverse()
+? g.is2D => false
+? g.isIdentity => false
+? g.toFloat64Array().every(Number.isNaN) => true
+g.toString() ! InvalidStateError
+new DOMMatrix(g) ! InvalidStateError
+setTransform(1, 0, 0, 1, 9, 0)
+setTransform(g)
+? getTransform() => 1,0,0,1,9,0
+
+## a matrix can leave the plane
+g = new DOMMatrix([1, 2, 3, 4, 5, 6])
+g.translateSelf(1, 2, 3).scaleSelf(2, 2, 2).rotateSelf(90, 90, 90)
+? g.is2D => false
+? String(g) => matrix3d(0, 0, -2, 0, 6, 8, 0, 0, 2, 4, 0, 0, 12, 16, 3, 1)
+? String(g.inverse()) => matrix3d(0, 0.5, -1, 0, 0, -0.25, 0.75, 0, -0.5, 0, 0, 0, 1.5, -2, 0, 1)
+? String(g.multiply({m14: 1, m33: 2})) => matrix3d(12, 16, 1, 1, 6, 8, 0, 0, 4, 8, 0, 0, 12, 16, 3, 1)
+? String(new DOMMatrix().rotateAxisAngle(0, 4, 0, 90)) => matrix3d(0, 0, -1, 0, 0, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 1)
+? new DOMMatrix().scale3d(9).rotateAxisAngle(1, 2, 2, 90).toFloat64Array().map(Math.round) => 1,8,-4,0,-4,4,7,0,8,1,4,0,0,0,0,1
+? new DOMMatrix().scale3d(9).rotateAxisAngle(1, 1, 1, 120).toFloat64Array().map(Math.round) => 0,9,0,0,0,0,9,0,9,0,0,0,0,0,0,1
+? new DOMMatrix().scale3d(1000).rotate(10, 20, 30).toFloat64Array().map(Math.round) => 814,470,-342,0,-441,883,163,0,379,18,925,0,0,0,0,1
+? String(new DOMMatrix().scale(2, 3, 4, 1, 2, 5)) => matrix3d(2, 0, 0, 0, 0, 3, 0, 0, 0, 0, 4, 0, -1, -4, -15, 1)
+? new DOMMatrix().translate(0, 0, 1).isIdentity => false
+? new DOMMatrix().scale3d(2).m33 => 2
+? new DOMMatrix().scale(1, 1, 0).inverse().m33 => NaN
+? new DOMMatrix().rotate(360, 0, 0).is2D => false
+? new DOMMatrix().translate(1, 2, -0).is2D => true
+? new DOMMatrix().translate(1, 2, NaN).is2D => false
+? DOMMatrix.fromFloat64Array(g.toFloat64Array()).is2D => false
+? DOMMatrix.fromMatrix({is2D: false}).isIdentity => true
+? DOMMatrix.fromMatrix({is2D: false}).is2D => false
+? DOMMatrix.fromMatrix({m33: "1"}).is2D => true
+DOMMatrix.fromMatrix({m13: 1, is2D: true}) ! TypeError
+new DOMMatrix([1, 2, 3, 4, 5]) ! TypeError
+new DOMMatrix(new Array(17).fill(0)) ! TypeError
+DOMMatrix.fromFloat32Array([1, 0, 0, 1, 0, 0]) ! TypeError
+DOMMatrix.fromFloat64Array([1, 0, 0, 1, 0, 0]) ! TypeError
+g = new DOMMatrix()
+g.m33 = 1
+? g.is2D => true
+g.m13 = 1
+? g.is2D => false
+
+## a matrix converts arguments once, before reading the receiver
+g = ctx.getTransform()
+? g.multiply({get a() { g.a = 5; return 4 }}).a => 20
+? g.translate({valueOf() { g.a = 3; return 2 }}).e => 6
+? g.scale3d({n: 1, valueOf() { return ++this.n }}).m33 => 2
+? g.scale3dSelf({n: 1, valueOf() { return ++this.n }}).d => 2
+g.multiply({a: 1, m11: 2, get m44() { throw new RangeError() }}) ! RangeError
+g.transformPoint({x: 1n, get y() { throw new RangeError() }}) ! TypeError
+? new DOMMatrix({get [Symbol.iterator]() { ctx.translate(1, 0); return function*() { yield* [1, 2, 3, 4, 5, 6] } }}) => 1,2,3,4,5,6
+? getTransform().e => 1
+? DOMMatrix.fromFloat32Array(Object.assign(new Float32Array([1, 2, 3, 4, 5, 6]), {[Symbol.iterator]: null})) => 1,2,3,4,5,6
+? Object.is(DOMMatrix.fromMatrix({a: 0, m11: -0}).a, -0) => true
+
+## a full turn keeps the identity and a 2D point stays in the plane
+? getTransform().rotateAxisAngle(1, 1, 0, 360).isIdentity => true
+? getTransform().rotateAxisAngle(1, 1, 0, 0).is2D => false
+? JSON.stringify(ctx.getTransform().transformPoint({x: NaN})) => {"x":null,"y":null,"z":0,"w":1}

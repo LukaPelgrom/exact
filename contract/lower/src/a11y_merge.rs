@@ -378,7 +378,7 @@ fn mark_aria_hidden(attrs: &mut Vec<Attr>, span: Span) {
     }
 }
 
-fn as_string_expr(e: &Expr, span: Span) -> Expr {
+pub(super) fn as_string_expr(e: &Expr, span: Span) -> Expr {
     match e {
         Expr::Str(..) | Expr::Template(..) => e.clone(),
         _ => Expr::Template(vec![TemplatePart::Expr(e.clone())], span),
@@ -392,15 +392,17 @@ fn join_parts(parts: Vec<Expr>, span: Span) -> Option<Expr> {
         .filter(|e| !matches!(e, Expr::Str(s, _) if s.is_empty()));
     let mut acc = iter.next()?;
     for next in iter {
-        acc = join_two(acc, next, span);
+        acc = join_two(acc, next, ", ", span);
     }
     Some(acc)
 }
 
-fn join_two(left: Expr, right: Expr, span: Span) -> Expr {
+pub(super) fn join_two(left: Expr, right: Expr, separator: &str, span: Span) -> Expr {
     match (&left, &right) {
-        (Expr::Str(a, _), Expr::Str(b, _)) => Expr::Str(format!("{a}, {b}"), span),
-        (Expr::Str(a, _), _) if !a.is_empty() => {
+        (Expr::Str(a, _), _) if a.is_empty() => right,
+        (_, Expr::Str(b, _)) if b.is_empty() => left,
+        (Expr::Str(a, _), Expr::Str(b, _)) => Expr::Str(format!("{a}{separator}{b}"), span),
+        (Expr::Str(a, _), _) => {
             // Left is statically non-empty; guard only right against `""`.
             let r_name = "__a11y_r".to_string();
             let r_ref = Expr::Ident(r_name.clone(), span);
@@ -412,7 +414,7 @@ fn join_two(left: Expr, right: Expr, span: Span) -> Expr {
             );
             let joined = Expr::Template(
                 vec![
-                    TemplatePart::Text(format!("{a}, ")),
+                    TemplatePart::Text(format!("{a}{separator}")),
                     TemplatePart::Expr(r_ref),
                 ],
                 span,
@@ -429,7 +431,7 @@ fn join_two(left: Expr, right: Expr, span: Span) -> Expr {
                 span,
             }
         }
-        (_, Expr::Str(b, _)) if !b.is_empty() => {
+        (_, Expr::Str(b, _)) => {
             // Right is statically non-empty; guard only left against `""`.
             let l_name = "__a11y_l".to_string();
             let l_ref = Expr::Ident(l_name.clone(), span);
@@ -442,7 +444,7 @@ fn join_two(left: Expr, right: Expr, span: Span) -> Expr {
             let joined = Expr::Template(
                 vec![
                     TemplatePart::Expr(l_ref),
-                    TemplatePart::Text(format!(", {b}")),
+                    TemplatePart::Text(format!("{separator}{b}")),
                 ],
                 span,
             );
@@ -479,7 +481,7 @@ fn join_two(left: Expr, right: Expr, span: Span) -> Expr {
             let joined = Expr::Template(
                 vec![
                     TemplatePart::Expr(l_ref.clone()),
-                    TemplatePart::Text(", ".into()),
+                    TemplatePart::Text(separator.into()),
                     TemplatePart::Expr(r_ref.clone()),
                 ],
                 span,

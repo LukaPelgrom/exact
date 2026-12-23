@@ -359,8 +359,10 @@ fn uploads(frame: &Frame) -> Vec<u32> {
             let start = bytes.offset as usize;
             let data = &frame.bytes[start..start + bytes.length as usize];
             items.extend(
-                data.chunks_exact(4)
-                    .map(|word| u32::from_le_bytes(word.try_into().unwrap())),
+                data.as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|word| u32::from_le_bytes(*word)),
             );
         }
     }

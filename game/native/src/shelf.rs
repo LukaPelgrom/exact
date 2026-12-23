@@ -66,7 +66,7 @@ fn named(baked: &Path, refused: String) -> String {
 fn decodes_itself(renderer: &mut Renderer, arrival: &mut Arrival) -> Result<bool, Missed> {
     arrival.step(&mut |target, rect, rows| {
         let mut rows = rows.to_vec();
-        for p in rows.chunks_exact_mut(4) {
+        for p in rows.as_chunks_mut::<4>().0 {
             (0..3).for_each(|c| p[c] = (u16::from(p[c]) * u16::from(p[3]) / 255) as u8);
         }
         exact_game_2d::write_rows(renderer, target, rect, &rows);

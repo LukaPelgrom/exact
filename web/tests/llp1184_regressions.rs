@@ -311,7 +311,7 @@ fn record_decoders_require_plain_objects_and_own_properties() {
         html.split("decode:")
             .skip(1)
             .map(|after| {
-                let end = [",request:", ",source:", ",gate:"]
+                let end = [",url:", ",request:", ",source:", ",gate:"]
                     .iter()
                     .filter_map(|sep| after.find(sep))
                     .min()
@@ -1371,7 +1371,7 @@ component App:
 fn s1_custom_scheme_regex_escaping_and_raster_image_data_urls() {
     use exact_static_web::sanitize::{
         admit_url_scheme, fragment_href_runtime_js, href_runtime_js, image_runtime_js,
-        route_href_runtime_js, runtime_safe_href_js, UrlSink,
+        media_runtime_js, route_href_runtime_js, runtime_safe_href_js, UrlSink,
     };
     let custom = &[
         "k",
@@ -1402,13 +1402,14 @@ fn s1_custom_scheme_regex_escaping_and_raster_image_data_urls() {
             "admit {ok:?}"
         );
     }
-    let (href_fn, route_fn, frag_fn, safe_fn, image_fn) = (
-        href_runtime_js(custom),
-        route_href_runtime_js(custom),
-        fragment_href_runtime_js(custom),
-        runtime_safe_href_js(custom),
-        image_runtime_js(),
-    );
+    let href_fn = href_runtime_js(custom);
+    let route_fn = route_href_runtime_js(custom);
+    let frag_fn = fragment_href_runtime_js(custom);
+    let safe_fn = runtime_safe_href_js(custom);
+    let image_fn = image_runtime_js(&[]);
+    let media_fn = media_runtime_js(&[]);
+    let module_image = image_runtime_js(&["blob"]);
+    let module_media = media_runtime_js(&["blob"]);
     run_bun(&format!(
         r#"
         let routed = [];
@@ -1417,7 +1418,9 @@ fn s1_custom_scheme_regex_escaping_and_raster_image_data_urls() {
         {route_fn}
         {safe_fn}
         {image_fn}
+        {media_fn}
         const fragRoute = (() => {{ {frag_fn}; return routeHref; }})();
+        const [moduleImage, moduleMedia] = (() => {{ {module_image} {module_media} return [$image, $media]; }})();
         const mustThrow = (fn, v) => {{
           try {{ fn(v); }} catch {{ return; }}
           throw Error(`expected ${{fn.name}} to throw on ${{JSON.stringify(v)}}`);
@@ -1443,10 +1446,17 @@ fn s1_custom_scheme_regex_escaping_and_raster_image_data_urls() {
         for (const bad of ['data:image/svg+xml;base64,PHN2Zz4=', 'data:text/html;base64,PHNjcmlwdD4=', 'data:image/png,raw', '\u00a0https://img.example/a.png', 'javascript:alert(1)']) {{
           mustThrow($image, bad);
         }}
+        const blob = 'blob:https://example.com/0b1c';
+        for (const guard of [$image, $media, $href, routeHref, fragRoute]) mustThrow(guard, blob);
+        if (safeHref(blob) !== null) throw Error('safeHref admitted a blob URL');
+        for (const guard of [moduleImage, moduleMedia]) {{
+          if (guard(blob) !== blob) throw Error(`${{guard.name}} rejected a module object URL`);
+          for (const bad of ['javascript:alert(1)', 'data:text/html;base64,PHNjcmlwdD4=', 'blobs:x']) mustThrow(guard, bad);
+        }}
+        mustThrow(moduleMedia, 'data:image/png;base64,iVBORw0KGgo=');
         "#
     ));
 
-    // 2. Static image publication honors the same raster data URL allow-list and rejects SVG/HTML.
     let png = "data:image/png;base64,iVBORw0KGgo=";
     let (_ok_dir, ok_req) = fixture(&format!(
         "component App:\n  view:\n    image \"{png}\" alt=\"dot\"\n"
@@ -1457,25 +1467,31 @@ fn s1_custom_scheme_regex_escaping_and_raster_image_data_urls() {
     assert!(ok_html.contains(png), "{ok_html}");
 
     for bad in [
-        "data:image/svg+xml;base64,PHN2Zz4=",
-        "data:text/html;base64,PHNjcmlwdD4=",
-        "data:image/png,raw",
+        r#"image "data:image/svg+xml;base64,PHN2Zz4=" alt="bad""#,
+        r#"image "data:text/html;base64,PHNjcmlwdD4=" alt="bad""#,
+        r#"image "data:image/png,raw" alt="bad""#,
+        r#"image "blob:https://example.com/photo" alt="bad""#,
+        r#"video src="blob:https://example.com/movie""#,
+        r#"link "Open" href="blob:https://example.com/link""#,
     ] {
-        let (_bad_dir, bad_req) = fixture(&format!(
-            "component App:\n  view:\n    image \"{bad}\" alt=\"bad\"\n"
-        ));
-        assert_ne!(build(&bad_req).exit_code, 0, "must refuse {bad}");
+        let (_bad_dir, bad_req) = fixture(&format!("component App:\n  view:\n    {bad}\n"));
+        let result = build(&bad_req);
+        assert_ne!(result.exit_code, 0, "must refuse {bad}");
+        let findings = result.findings;
+        assert!(
+            findings.iter().any(|d| d.message.contains("scheme in")),
+            "{bad}: {findings:?}"
+        );
     }
 
-    // 3. Dynamic image live update admits raster data URLs and refuses SVG data URLs.
+    // A page without a module must still publish the original guards.
     let (_dyn_dir, dyn_req) = fixture(
-        "component App:\n  state src = \"/a.png\"\n  action setSrc(v: string):\n    src = v\n  view:\n    column:\n      image src alt=\"live\"\n      input value=src input=setSrc aria-label=\"src\"\n",
+        "component App:\n  state src = \"/a.png\"\n  action setSrc(v: string):\n    src = v\n  view:\n    column:\n      image src alt=\"live\"\n      video src=src\n      input value=src input=setSrc aria-label=\"src\"\n",
     );
     let dyn_res = build(&dyn_req);
     assert_eq!(dyn_res.exit_code, 0, "{:?}", dyn_res.findings);
     let dyn_html = fs::read_to_string(dyn_req.out.join("index.html")).unwrap();
-    assert!(
-        dyn_html.contains("data:image\\/"),
-        "live $image must emit raster data allow-list: {dyn_html}"
-    );
+    for guard in [image_fn, media_fn] {
+        assert!(dyn_html.contains(&guard), "missing {guard}");
+    }
 }

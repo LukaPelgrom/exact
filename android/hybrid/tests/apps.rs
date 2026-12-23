@@ -1100,30 +1100,6 @@ fn android_http_headers_aborts_open_pump_launch_requests_and_body_ceiling_1240_0
     assert_eq!(exact_android::decode_http_headers(&frame).unwrap(), hdrs);
     assert!(exact_android::decode_http_headers(&frame[..frame.len() - 1]).is_err());
 
-    // Header-preserving launch_requests includes custom-header GETs and apps/shop GraphQL POST!
-    let keyed = contract::compile(
-        r#"
-type Row = {
-  title: string,
-}
-source keyed() -> Row[]:
-  url "https://items.example/keyed"
-  header "X-Api-Key" "live"
-component App:
-  resource rows = keyed() as shape Row[] else empty()
-  view:
-    text "ok"
-"#,
-    )
-    .unwrap();
-    let full = exact_android::launch_requests(&keyed.encode(), "/");
-    assert_eq!(full.len(), 1);
-    assert!(full[0]
-        .headers
-        .iter()
-        .any(|(k, v)| k.eq_ignore_ascii_case("x-api-key") && v == "live"));
-
-    // Route navigation via open_url_at releases new route requests and cancels retired ones via take_aborted_http.
     let routed = contract::compile(
         r#"
 routes nav:
@@ -1134,6 +1110,7 @@ type Row = {
 }
 source a() -> Row:
   url "https://r.example/a"
+  header "X-Api-Key" "live"
 source b() -> Row:
   url "https://r.example/b"
 component App:
@@ -1151,21 +1128,35 @@ component Other:
 "#,
     )
     .unwrap();
-    let mut rs = exact_android::Session::boot(
-        &routed.encode(),
-        2,
-        Viewport {
-            width: 390.,
-            height: 844.,
-            font: 16.,
-        },
-        SafeAreaInsets::default(),
-        FixedMeasure,
-    )
-    .unwrap();
+    let plan = routed.encode();
+    let app = exact_android::window::AndroidApp::from_bytes(&plan).unwrap();
+    let open = |id, saved| {
+        Session::new_in_app(
+            &app,
+            id,
+            true,
+            false,
+            "/",
+            saved,
+            Viewport {
+                width: 390.,
+                height: 844.,
+                font: 16.,
+            },
+            SafeAreaInsets::default(),
+            FixedMeasure,
+            || {},
+        )
+        .unwrap()
+    };
+    let mut rs = open(1, None);
     let first = rs.take_http_requests();
     assert_eq!(first.len(), 1);
     assert_eq!(first[0].url, "https://r.example/a");
+    assert!(first[0]
+        .headers
+        .iter()
+        .any(|(k, v)| k.eq_ignore_ascii_case("x-api-key") && v == "live"));
     assert!(rs.open_url_at("/other", 50));
     let aborted = rs.take_aborted_http();
     assert_eq!(
@@ -1176,6 +1167,18 @@ component Other:
     let next = rs.take_http_requests();
     assert_eq!(next.len(), 1);
     assert_eq!(next[0].url, "https://r.example/b");
+
+    let saved = rs.export_nav_snapshot().unwrap();
+    drop(rs);
+    let mut restored = open(2, Some(&saved));
+    assert_eq!(one(restored.take_http_requests()).url, next[0].url);
+    // Resolving the launch address a second time would also send the home request.
+    assert_eq!(
+        exact_loader::launch::requests(&plan, "/")[0].url,
+        first[0].url
+    );
+    let activity = include_str!("../app/src/main/java/exact/android/ExactActivity.kt");
+    assert!(!activity.contains("Native.launchRequests("));
 }
 
 #[test]

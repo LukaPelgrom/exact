@@ -1,0 +1,60 @@
+component App:
+  view:
+    column:
+      Pager(name="paged", stop="always", list="long", resizes=false)
+      Pager(name="snapped", stop="normal", list="rows", resizes=false)
+      Pager(name="dismissing", stop="always", list="short", resizes=false)
+      Pager(name="refreshing", stop="always", list="refresh", resizes=false)
+      Pager(name="resized", stop="normal", list="long", resizes=true)
+      Pager(name="diagonal", stop="always", list="long", resizes=false)
+      Pager(name="sideways", stop="always", list="long", resizes=false)
+
+component Lines(page: number, count: number):
+  view:
+    column:
+      for line in range(count) key=line:
+        row height=44:
+          text `Page ${page}, line ${line}`
+
+component Pager(name: string, stop: string, list: string, resizes: bool):
+  state narrow = false
+  state caught = 0
+  state drags = 0
+  state x = 0
+  state landed = 0
+  state ends = 0
+  action touched:
+    caught = x
+  action moved(left: number, top: number, e: ScrollEvent):
+    x = left
+  action ended:
+    landed = x
+    ends = ends + 1
+  action dragged:
+    drags = drags + 1
+  action pulled(left: number, top: number, e: ScrollEvent):
+    if resizes && top > 40:
+      narrow = true
+  action refresh:
+    drags = drags
+  view:
+    column:
+      text `${name}: caught ${caught}, list drags ${drags}, x ${x}, landed ${landed}, ends ${ends}` height=20
+      scroll overflow-x="auto" overflow-y="hidden" width=(narrow ? 300 : 360) height=70 scroll-snap-type="x mandatory" testId=name scrolldragstart=touched scroll=moved scrollend=ended:
+        row height=70:
+          for page in range(6) key=page:
+            column width=(narrow ? 300 : 360) height=70 flex-shrink=0 scroll-snap-align="start" scroll-snap-stop=(stop == "always" ? "always" : "normal"):
+              if list == "refresh":
+                scroll height=70 refresh=refresh scrolldragstart=dragged:
+                  Lines(page=page, count=1)
+              elif list == "short":
+                scroll height=70 keyboardDismissMode="on-drag" scrolldragstart=dragged:
+                  Lines(page=page, count=1)
+              elif list == "rows":
+                list listStyle="none" height=70 scrolldragstart=dragged scroll=pulled:
+                  for line in range(20) key=line:
+                    row height=44:
+                      text `Page ${page}, line ${line}`
+              else:
+                scroll height=70 scrolldragstart=dragged scroll=pulled:
+                  Lines(page=page, count=20)

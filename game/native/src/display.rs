@@ -2,11 +2,12 @@
 pub use crate::screens::{DefaultScreen, DefaultSurface, Presented};
 #[cfg(feature = "wgpu")]
 use crate::world::VIEW;
-use crate::world::{Display, Note, Shown};
+use crate::world::{Display, Note, Presents, Shown};
 use crate::{Seed, Session};
 #[cfg(feature = "wgpu")]
 use exact_gpu_device::Size;
-use exact_gpu_device::{Command, Device, Frame, PresentTarget, ReplyBody, SubmissionId};
+use exact_gpu_device::{Command, Device, Frame, PresentTarget, Presentation};
+use exact_gpu_device::{Reply, ReplyBody, SubmissionId};
 #[cfg(feature = "wgpu")]
 use exact_gpu_wgpu::{WgpuDevice, WindowSurface};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -285,6 +286,9 @@ pub struct Gpu<D: Screen = DefaultScreen> {
     lost: (bool, bool, u32),
     /// Times the window's surface was configured or replaced.
     configured: u64,
+    /// A timing run's presentation replies, in a buffer reused between draws.
+    /// Ordinary play leaves it absent.
+    presents: Option<Vec<(u64, Presentation)>>,
     #[doc(hidden)]
     pub seed: Option<Seed>,
 }
@@ -329,6 +333,7 @@ impl<D: Screen> Gpu<D> {
             window,
             lost,
             configured,
+            presents: None,
             seed,
         }
     }
@@ -390,8 +395,21 @@ impl<D: Screen> Gpu<D> {
 
     /// Takes the device as lost, its notice with it, to be recovered at the next frame.
     fn lose(&mut self) {
-        drop(self.device.poll());
+        self.poll();
         self.lost.0 = true;
+    }
+
+    /// Save the whole batch before a device loss can end reply processing early.
+    fn poll(&mut self) -> Vec<Reply> {
+        let replies = self.device.poll();
+        if let Some(presents) = &mut self.presents {
+            for reply in &replies {
+                if let ReplyBody::Presentation(outcome) = &reply.body {
+                    presents.push((reply.submission.0, outcome.clone()));
+                }
+            }
+        }
+        replies
     }
 
     fn recover(&mut self) -> Result<Shown, String> {
@@ -459,7 +477,7 @@ impl<D: Screen> Display for Gpu<D> {
             committed && (got[0].is_some() || !reads) && (got[1].is_some() || !(armed && shown(d)))
         };
         while Instant::now() < deadline && !done(committed, &got, &self.device) {
-            for reply in self.device.poll() {
+            for reply in self.poll() {
                 match reply.body {
                     ReplyBody::DeviceLost { .. } => return self.recover(),
                     _ if reply.submission != id => {}
@@ -571,6 +589,14 @@ impl<D: Screen> Display for Gpu<D> {
         self.window.is_some() && self.device.paces()
     }
 
+    fn presents(&mut self, ended: bool) -> Option<Presents<'_>> {
+        if ended {
+            self.poll();
+        }
+        let answers = self.presents.get_or_insert_default();
+        Some((self.submission, answers.drain(..)))
+    }
+
     /// Waits for the window's next texture, once a surface made again is taken;
     /// holds none while its device or its surface is being made again. A lost
     /// surface is asked of the main thread when its retry is due; a lost device, of a window or
@@ -621,7 +647,7 @@ impl<D: Screen> Display for Gpu<D> {
 fn same(target: &[u8], window: &[u8], format: exact_gpu_device::Format) -> Result<(), String> {
     let bgra = format == exact_gpu_device::Format::Bgra8Unorm;
     let order = [[0, 1, 2, 3], [2, 1, 0, 3]][usize::from(bgra)];
-    let mut pairs = target.chunks_exact(4).zip(window.chunks_exact(4));
+    let mut pairs = std::iter::zip(target.as_chunks::<4>().0, window.as_chunks::<4>().0);
     let at = pairs.position(|(t, w)| *t != order.map(|i| w[i]));
     match (at, target.len() == window.len()) {
         (None, true) => Ok(()),

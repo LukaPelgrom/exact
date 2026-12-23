@@ -20,13 +20,16 @@ nothing.
 | `openURL` | Yes | Yes | Standalone only | Yes | No |
 | `share` | Yes | Yes | No | Yes | No |
 | `copyText` | Yes | Yes | Yes | Yes | Yes |
+| `openWindow` | Yes | Yes | Yes | Yes | Yes |
+| `saveFile` | With an app module | No | No | Text only | No |
+| `setScheme` | Yes | Yes | Accepted | Yes | Yes |
 | `haptic` | Yes | Yes | Accepted | Accepted | Accepted |
 | `wakelock` attribute | No | Yes | Yes | Yes | No |
 | `orientationlock` attribute | No | Yes | No | No | No |
 | `video` element | Yes | Yes | Yes | Yes | No |
 | `audio` element | Yes | Standalone only | No | No | No |
 | Live activities | No | Accepted | Accepted | Accepted | Yes |
-| Account sign-in | Yes | Yes | No | One window (unverified) | Yes |
+| Account sign-in | Yes | Yes | Yes | One window (unverified) | Yes |
 
 ## Read the time, the screen and the page
 
@@ -54,14 +57,73 @@ component App:
 
 - `exactTime()` gives the clock, the UTC offset, the language and the
   time zone.
-- `exactViewport()` gives the size of the screen, the color scheme and
-  display preferences.
-- `exactPage()` gives the platform, whether the page is visible or has
-  focus, and whether the device is online.
+- `exactViewport()` gives the size of the app's window, the color scheme
+  and display preferences.
+- `exactPage()` gives the platform and whether the page is visible or has
+  focus. On the web, it also tells you whether the browser is online.
 
-[Read the browser clock and color
-scheme](../web/AUTHORING.md#read-the-browser-clock-and-color-scheme)
-lists the fields of each resource.
+`exact check` accepts every field below on iOS, Android, macOS and Linux,
+but a host returns a fixed value for a field it does not measure. The
+tables name the hosts that measure each field. The web refuses a field it
+does not provide. For browser behavior, see [Read the browser clock and
+color scheme](../web/AUTHORING.md#read-the-browser-clock-and-color-scheme).
+
+### Clock fields
+
+Every host accepts all seven fields of `exactTime()`.
+
+| Field | Type | Value |
+|---|---|---|
+| `epochAtZero` | `number` | Unix time in milliseconds when `performanceNow()` was 0 |
+| `utcOffset` | `number` | Minutes east of UTC |
+| `locale` | `string` | Language, such as `"en-US"` |
+| `formatLocale` | `string` | Locale for dates and numbers |
+| `resolvedLocale` | `string` | Locale of the strings table that `t` reads. Without a table, the device's or browser's `locale` on every host |
+| `timeZone` | `string` | Time zone, such as `"Europe/Paris"` |
+| `seed` | `number` | Random whole number for each launch on the web and Linux. Always 0 on iOS, Android and macOS |
+
+### Viewport fields
+
+| Field | Type | Measured on | Value elsewhere |
+|---|---|---|---|
+| `width`, `height` | `number` | All | |
+| `safeAreaTop`, `safeAreaRight`, `safeAreaBottom`, `safeAreaLeft` | `number` | Web, iOS, Android, macOS | 0 |
+| `keyboardHeight` | `number` | Web, iOS, Android | 0 |
+| `prefersColorScheme` | `string` | Web, iOS, macOS | `"light"` |
+| `prefersReducedMotion`, `prefersReducedTransparency` | `bool` | Web, iOS | `false` |
+| `prefersContrast` | `string` | Web, iOS | `"no-preference"` |
+| `screenReader` | `string` | iOS (`"on"` or `"off"`) | `"unknown"` |
+| `accessibilityTextSize` | `bool` | iOS | `false` |
+| `arrangementAvailable` | `bool` | iOS 27.1 or later | `false` |
+| `devicePosture` | `string` | Web, iOS, Android | `"continuous"` |
+| `horizontalViewportSegments`, `verticalViewportSegments` | `number` | Web, iOS, Android | 1 |
+| `segments` | list of `x`, `y`, `width` and `height` | iOS, Android | Empty. The web refuses it |
+| `devicePixelRatio` | `number?` | Web | `none` |
+| `displayMode` | `string` | Web | `"standalone"` on iOS, `"browser"` on Android, macOS and Linux |
+| `pointer` | `string` | Web | `"fine"` |
+| `hover` | `string` | None | `"hover"`. The web refuses it |
+| `update` | `string` | None | `"fast"`. The web refuses it |
+| `colorGamut` | `string` | None | `"srgb"`. The web refuses it |
+| `dynamicRange` | `string` | None | `"standard"`. The web refuses it |
+| `gpuTier` | `string` | None | `"unknown"`. The web refuses it |
+
+### Page fields
+
+| Field | Type | Measured on | Value elsewhere |
+|---|---|---|---|
+| `platform` | `string` | All | |
+| `visibilityState` | `string` | Web, Android, macOS | `"visible"` |
+| `hasFocus` | `bool` | Web, Android, macOS, Linux | `true` |
+| `canShare` | `bool` | Web | `true` on iOS and macOS, `false` on Android and Linux |
+| `onLine` | `bool` | Web | `true` |
+| `navigationType` | `string` | Web | `""` |
+| `name` | `string` | macOS (the window's name) | `""`. The web refuses it |
+| `persisted` | `bool` | macOS | `false`. The web refuses it |
+| `restores` | `number` | macOS | 0. The web refuses it |
+| `frozen`, `canShareFiles`, `canSharePictures`, `canOpenFiles`, `iframePartition` | `bool` | None | `false`. The web refuses them |
+
+Because `onLine` is always `true` in a native app, handle a failed request
+instead of reading it.
 
 ## Read the app's release
 
@@ -155,6 +217,23 @@ component App:
 See [stage a signed mobile update](../toolchain/guides/app.md) for how a
 release reaches the app.
 
+### Release fields
+
+"Refused" means that `exact check` rejects a shape that names the field.
+
+| Field | Type | Value | Refused on |
+|---|---|---|---|
+| `version`, `buildNumber` | `string` | The installed app or web publication | |
+| `production` | `bool` | Whether this is a release build | Android, macOS, Linux |
+| `checkStatus` | `string` | Progress of `deliveryCheck()` on iOS, `"idle"` on Linux. Built Android and macOS apps refuse it at launch even though `exact check` accepts it | Web, and iOS without `delivery.json` |
+| `staged` | `bool` | Whether another release is ready, on iOS and Linux. `false` on Android and macOS | Web |
+| `seq` | `number` | Running release on iOS and Linux. 0 for the embedded app and on Android and macOS | Web |
+| `stream` | `string` | `"<channel>/<target>"` with Linux live updates. `"embedded"` otherwise | Web |
+| `embeddedSeq` | `number` | Always 0 | Web |
+| `sunset` | `string` | Always `""` | Web |
+| `interpreted` | `string[]` | Always empty | Web |
+| `compatibilityId` | `string` | Always `""` | Web, Linux |
+
 ## Open a link and share
 
 `openURL(url)` asks the system to open a link. On the web, it opens
@@ -165,11 +244,17 @@ On Android, use the one-argument form in a standalone hybrid app.
 collection, uses a `canvas` element or has a nonempty `worlds` object in
 `app.json`. Use `openURL("app-settings:")` to open the app's settings.
 
-`share(title=, text=, url=, files=)` opens the system share sheet. Each
-value that you pass is a separate item in the sheet. On iOS and macOS,
-`files` accepts `#id` references to elements in the view. On the web,
-`share` does not accept `files`. The example uses both commands and runs
-on the web, iOS and macOS.
+`share(title=, text=, url=, files=)` opens the system share sheet. Use
+`text=` for a message or `url=` for a link. On iOS and macOS, you can
+also share a picture of a visible element. Give it `id="card"` and pass
+`files=["#card"]`. The web rejects any `files=` argument.
+
+On iOS and macOS, `exactPage().canShareFiles` is false even with an
+`fs.read` grant. The host check rejects a literal `app:/` path in
+`files=`. If a computed value produces a path at run time, the host
+refuses the whole request, including any text or pictures.
+
+This example runs on the web, iOS and macOS.
 
 ```contract
 component App:
@@ -205,6 +290,72 @@ component App:
     button "Copy code" press=copy
 ```
 
+## Open a window
+
+`openWindow(location)` opens a route in its own window. Declare `routes`
+and build the location with `path`. Pass `reuse=true` to bring forward a
+window that already shows that location, or `reuse=false` to open a new
+one on each press.
+
+```contract
+routes nav:
+  home "/"
+  notes "/notes"
+
+component App:
+  action open:
+    openWindow(path("notes"), reuse=true)
+  view:
+    main width="100%" height="100%":
+      if top(nav).name == "home":
+        button "Open notes" press=open
+      else:
+        text "Notes"
+```
+
+- On the web, call `openWindow` directly from a press so the browser can
+  open a tab or window.
+- On Android, it opens as a separate task. macOS and Linux open a window.
+- On iOS, an iPad app built with the standalone `core` host opens a second
+  scene. Any other iOS app opens the route in the current window. See
+  [Build the app](../docs/site/pages/platforms/ios.md#build-the-app).
+
+## Save a file
+
+`saveFile` has two forms.
+
+- **Text.** `saveFile("export", text=draft, suggestedName="Note.md")` shows
+  a save sheet in a standalone macOS app with the `"fs.write doc:/"` grant.
+  See [Export a text file](../docs/site/pages/platforms/macos.md#export-a-text-file).
+- **An existing file.** On the web, enable [trusted browser
+  sources](../web/DATA.md#trusted-browser-sources). For a file input or
+  drop target, provide `pickFiles` and `saveFile` in the app module.
+  Pass the path from `pickFiles` to `saveFile("files", path, name)`.
+  Exact calls the module's `saveFile(path, name)`.
+
+On iOS and macOS, [export a prepared file with an app-owned
+module](../docs/site/pages/platforms/ios.md#export-a-prepared-file).
+
+## Change the color scheme
+
+`setScheme("light")` and `setScheme("dark")` override the system's color
+scheme for the app. `setScheme("system")` follows the system again. On the
+web, set `app.id` in `app.json`. Android accepts the command and keeps
+following the system. See [Light and
+dark](../docs/site/pages/forma.md#light-and-dark).
+
+```contract
+component App:
+  action dark:
+    setScheme("dark")
+  action system:
+    setScheme("system")
+  view:
+    row gap=8:
+      button "Dark" press=dark
+      button "Use system" press=system
+```
+
 ## Play a haptic
 
 `haptic(kind)` requests haptic feedback after the action commits. `kind` is
@@ -216,6 +367,9 @@ On the web, the command calls `navigator.vibrate` if the browser has it.
 Selection and impacts request one pulse, success and warning request two,
 and error requests three. The browser and device decide whether to
 vibrate.
+
+On iOS, you can [bind a cue to your own Core Haptics
+pattern](../docs/site/pages/ios-haptics.md) in `app.json`.
 
 ```contract
 component App:
@@ -291,13 +445,21 @@ Add `controls=true` to a `video` element to show playback controls on the
 web, iOS, Android and macOS. If the app declares an origin collection,
 `exact check macos` requires you to omit `controls` or set it to the
 literal `false`. On iOS, macOS and Android, remote videos use `http` or
-`https` URLs, and bundled video files must be `.mp4` or `.m4v`.
+`https` URLs, and bundled video files must be `.mp4` or `.m4v`. A video
+can also play a file that native code in the app put in its
+`app:/data/`, `app:/cache/` or `app:/tmp/` folder, such as
+`app:/data/movie.mp4`. On iOS, `audio` can too. Save the file before you
+set `src`, because saving it later does not start the player.
 
 ```contract
 component App:
   view:
     video src="https://example.com/movie.mp4" controls=true
 ```
+
+`volume` goes from 0 to 1. `playbackRate` is the speed, and iOS, macOS
+and Android keep it between 0.25 and 4. `currentTime` is a position in
+seconds. The video jumps there each time the value changes.
 
 The `audio` element plays sound on the web and in standalone iOS apps.
 On iOS, playback pauses when the app enters the background. The only
@@ -330,14 +492,20 @@ game](../web/AUTHORING.md#mount-a-built-game).
 `exactAccount()` reads the signed-in account, and `exactSignIn()` and
 `exactSignOut()` sign the person in and out.
 
-- On the web, the app needs a backend on its own origin that holds the
-  tokens, and an `auth` block in `app.json` whose `web` entry names a
-  cookie session. See [account sign-in](../web/README.md#account-sign-in).
+- On the web, add a `web` entry to the `auth` block in `app.json`. Use a
+  public OAuth client on a static site, or a cookie session with a backend
+  that holds the tokens. See [Sign in on the
+  web](../docs/site/pages/sign-in.md#sign-in-on-the-web).
+- On Android, the app needs an `auth` block with `userInfoEndpoint` and a
+  private scheme callback. Sign-in lasts for the current activity. The app
+  can show who is signed in, but it cannot open account collections or
+  send the access token. See [Sign in on
+  Android](../docs/site/pages/sign-in.md#sign-in-on-android).
 - On iOS, macOS and Linux, the app needs an `auth` block with
   `"kind": "oauth2-pkce"` and an account-partitioned origin collection.
   A macOS account app has one window, and its sign-in is [unverified for
   distribution](../docs/site/pages/sign-in.md#try-sign-in-on-macos). See
-  the [Notes example](../apps/notes/README.md).
+  the [Notes example](../docs/site/pages/notes.md).
 
 ## Not available
 

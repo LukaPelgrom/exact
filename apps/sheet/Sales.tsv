@@ -1,0 +1,7 @@
+Shop	Status	Sale	Paid	Total	Mean
+North	Paid	42	North	=SUMIFS(C$2:C$7,A$2:A$7,D2,B$2:B$7,"Paid")	=AVERAGEIFS(C$2:C$7,A$2:A$7,D2,B$2:B$7,"Paid")
+North	Late	78	South	=SUMIFS(C$2:C$7,A$2:A$7,D3,B$2:B$7,"Paid")	=AVERAGEIFS(C$2:C$7,A$2:A$7,D3,B$2:B$7,"Paid")
+South	Paid	39
+North	Paid	18	Orders	Paid	Late
+South	Late	95	North	=COUNTIFS($A$2:$A$7,$D6,$B$2:$B$7,E$5)	=COUNTIFS($A$2:$A$7,$D6,$B$2:$B$7,F$5)
+South	Paid	25	South	=COUNTIFS($A$2:$A$7,$D7,$B$2:$B$7,E$5)	=COUNTIFS($A$2:$A$7,$D7,$B$2:$B$7,F$5)

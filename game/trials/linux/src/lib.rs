@@ -1,8 +1,10 @@
 //! A Vulkan picture and its public record for a single embedded canvas (LLP 1231.000 D11).
+#![deny(unsafe_code)]
 #![cfg(all(
     target_os = "linux",
     any(feature = "chrono", feature = "swarm", feature = "plant")
 ))]
+#[allow(unsafe_code)]
 mod ffi;
 #[cfg(feature = "plant")]
 mod plant;

@@ -53,6 +53,44 @@ fn seeded_archive_limit_covers_tar_and_gzip_bytes() {
 }
 
 #[test]
+fn seeded_windows_android_builder_requires_a_native_host_and_recipe() {
+    let tmp = tempfile::tempdir().unwrap();
+    let request = Pack {
+        directory: tmp.path().join("stage"),
+        origin: tmp.path().join("origin"),
+        commit: "b".repeat(40),
+        target: "x86_64-pc-windows-msvc".into(),
+    };
+    let stage = &request.directory;
+    fs::create_dir_all(stage.join("dex")).unwrap();
+    fs::write(stage.join("dex/classes.dex"), b"dex").unwrap();
+    let pack = || pack_component_verified(&request, Component::AndroidBuilder, BTreeMap::new());
+    assert!(pack().is_err());
+    fs::write(stage.join("unsigned.apk"), b"recipe").unwrap();
+    assert!(pack().is_err());
+    fs::create_dir(stage.join("unstripped")).unwrap();
+    let library = stage.join("unstripped/libexact_android.so");
+    fs::write(
+        &library,
+        build_elf64(3, 183, 16384, true, &["libc.so"], None, None),
+    )
+    .unwrap();
+    pack().unwrap();
+    for name in ["counter", "card", "editor"] {
+        let variant = stage.join(name);
+        fs::create_dir_all(variant.join("unstripped")).unwrap();
+        fs::copy(&library, variant.join("unstripped/libexact_android.so")).unwrap();
+        fs::copy(stage.join("unsigned.apk"), variant.join("unsigned.apk")).unwrap();
+        assert!(pack().is_err());
+        fs::create_dir(variant.join("dex")).unwrap();
+        fs::write(variant.join("dex/classes.dex"), b"dex").unwrap();
+        pack().unwrap();
+    }
+    fs::write(library, b"invalid").unwrap();
+    assert!(pack().is_err());
+}
+
+#[test]
 fn seeded_windows_pack_requires_verified_exe_entries() {
     let tmp = tempfile::tempdir().unwrap();
     let stage = tmp.path().join("stage");
@@ -265,6 +303,7 @@ fn build_macho64_with_sig(
     let mut out = vec![0u8; 32 + sizeofcmds as usize];
     out[0..4].copy_from_slice(&0xFEED_FACFu32.to_le_bytes()); // CFFA EDFE on disk
     out[4..8].copy_from_slice(&cputype.to_le_bytes());
+    out[12..16].copy_from_slice(&2u32.to_le_bytes()); // MH_EXECUTE
     out[16..20].copy_from_slice(&ncmds.to_le_bytes());
     out[20..24].copy_from_slice(&sizeofcmds.to_le_bytes());
     let mut pos = 32;
@@ -524,6 +563,64 @@ fn seeded_elf64_parity_with_android_tool() {
 }
 
 #[test]
+fn seeded_ios_templates_admit_only_their_own_executables() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let first = "apple/a/One.app";
+    let second = "apple/z/Two.app";
+    let binary = build_macho64(0x0100_000C, Some(2));
+    for bundle in [first, second] {
+        fs::create_dir_all(root.join(bundle)).unwrap();
+        fs::write(root.join(bundle).join("Engine"), &binary).unwrap();
+    }
+    let manifest = |other: &str| {
+        let record = serde_json::json!({"hosts": [
+            {"bundle_dir":first, "executable_name":"Engine", "executable_sha256":crate::digest(&binary)},
+            {"bundle_dir":other, "executable_name":"Engine", "executable_sha256":crate::digest(&binary)}
+        ]});
+        fs::write(root.join("apple/manifest.json"), record.to_string()).unwrap();
+    };
+    let verify =
+        || payload::verify_directory(Component::IosDevHost, root, "aarch64-apple-ios", true);
+    manifest(second);
+    verify().unwrap();
+    let hidden = root.join(second).join("Two");
+    fs::write(&hidden, &binary).unwrap();
+    assert!(verify().unwrap_err().reason.contains("Two.app/Two"));
+    fs::remove_file(hidden).unwrap();
+    fs::remove_file(root.join(second).join("Engine")).unwrap();
+    verify().expect_err("one template cannot supply the other's executable");
+    // A second name for a template adds no code. The stamper drops a leading `./`.
+    manifest("./apple/a/One.app");
+    verify().unwrap();
+    // A device build signs every entry of `Frameworks`. The stamper writes `Info.plist`.
+    for entry in ["Frameworks/note.txt", "Info.plist/note.txt"] {
+        let parent = root.join(first).join(entry).with_file_name("");
+        fs::create_dir_all(&parent).unwrap();
+        fs::write(parent.join("note.txt"), "note").unwrap();
+        let refusal = verify().unwrap_err();
+        assert!(refusal.remedy.unwrap().starts_with("remove"), "{entry}");
+        fs::remove_dir_all(parent).unwrap();
+    }
+    // Beside the templates a script is no fault. Signed code and a signature are.
+    fs::write(root.join("apple/a/run.sh"), "#!/bin/sh\n").unwrap();
+    verify().unwrap();
+    let signed = build_macho64_with_sig(0x0100_000C, Some(2), true);
+    fs::write(root.join("apple/a/Tool"), signed).unwrap();
+    assert!(verify().unwrap_err().reason.contains("LC_CODE_SIGNATURE"));
+    fs::rename(
+        root.join("apple/a/Tool"),
+        root.join("apple/a/_CodeSignature"),
+    )
+    .unwrap();
+    assert!(verify().unwrap_err().reason.contains("a/_CodeSignature"));
+    fs::write(root.join("apple/manifest.json"), r#"{"hosts":[]}"#).unwrap();
+    let refusal = verify().unwrap_err();
+    assert!(refusal.reason.contains("no host template"), "{refusal:?}");
+    assert!(refusal.remedy.unwrap().contains("under hosts"));
+}
+
+#[test]
 fn seeded_ios_dev_and_sim_hosts_enforce_platform_unsigned_and_cross_host_install() {
     let tmp = tempfile::tempdir().expect("tempdir");
     let origin = tmp.path().join("origin");
@@ -561,7 +658,11 @@ fn seeded_ios_dev_and_sim_hosts_enforce_platform_unsigned_and_cross_host_install
     fs::create_dir_all(dev_stage.join("apple/dev-device/App.app")).unwrap();
     fs::write(
         dev_stage.join("apple/manifest.json"),
-        "{\"schema_version\":1}\n",
+        serde_json::json!({"schema_version":1,"hosts":[{
+            "bundle_dir":"apple/dev-device/App.app", "executable_name":"App",
+            "executable_sha256":crate::digest(&ios_unsigned),
+        }]})
+        .to_string(),
     )
     .unwrap();
     fs::write(dev_stage.join("apple/dev-device/ledger.json"), "{}\n").unwrap();
@@ -608,7 +709,11 @@ fn seeded_ios_dev_and_sim_hosts_enforce_platform_unsigned_and_cross_host_install
     fs::create_dir_all(sim_stage.join("apple/dev-sim/App.app")).unwrap();
     fs::write(
         sim_stage.join("apple/manifest.json"),
-        "{\"schema_version\":1}\n",
+        serde_json::json!({"schema_version":1,"hosts":[{
+            "bundle_dir":"apple/dev-sim/App.app", "executable_name":"App",
+            "executable_sha256":crate::digest(&sim_unsigned),
+        }]})
+        .to_string(),
     )
     .unwrap();
     fs::write(sim_stage.join("apple/dev-sim/App.app/App"), &sim_unsigned).unwrap();
@@ -760,7 +865,10 @@ fn seeded_ios_module_kit_checks_inventory_and_target_without_replacing_the_host(
         let root = tmp.path().join(target);
         let kit = root.join("apple/modules");
         fs::create_dir_all(&kit).unwrap();
-        let host = root.join("apple/Hello");
+        let bundle = root.join("apple/Hello.app");
+        fs::create_dir(&bundle).unwrap();
+        let host = bundle.join("Hello");
+        let executable = build_macho64(0x0100_000C, Some(platform));
         let manifest = root.join("apple/manifest.json");
         let commit = "c".repeat(40);
         fs::write(
@@ -769,7 +877,7 @@ fn seeded_ios_module_kit_checks_inventory_and_target_without_replacing_the_host(
         )
         .unwrap();
         let good = object(platform, false);
-        fs::write(&host, &good).unwrap();
+        fs::write(&host, &executable).unwrap();
         let valid = build_bsd_archive(&[("first.o", &good), ("second.o", &good)]);
         let mut files = BTreeMap::new();
         files.insert("ExactHost.o".to_string(), good.clone());
@@ -826,6 +934,12 @@ fn seeded_ios_module_kit_checks_inventory_and_target_without_replacing_the_host(
             let refusal = verify().expect_err(seed);
             assert_eq!(refusal.code, "toolchain.payload-invalid", "{seed}");
         };
+        refuse("a complete module kit with no listed template");
+        let listed = serde_json::json!({
+            "commit": commit, "target": target,
+            "hosts": [{"bundle_dir": "apple/Hello.app", "executable_name": "Hello", "executable_sha256": crate::digest(&executable)}]
+        });
+        fs::write(&manifest, listed.to_string()).unwrap();
         verify().expect("complete SDK kit and host");
         // Device Rust archives can target iOS 10.0 with LC_VERSION_MIN_IPHONEOS.
         let mut legacy = good[..48].to_vec();
@@ -840,9 +954,10 @@ fn seeded_ios_module_kit_checks_inventory_and_target_without_replacing_the_host(
             refuse("device-only deployment command in a simulator archive");
         }
         replace("libExactSession.a", &files["libExactSession.a"]);
+        legacy[12..16].copy_from_slice(&2u32.to_le_bytes());
         fs::write(&host, &legacy).unwrap();
         refuse("legacy command in the prebuilt executable");
-        fs::write(&host, &good).unwrap();
+        fs::write(&host, &executable).unwrap();
         fs::remove_file(&index).unwrap();
         refuse("missing index");
         for (key, wrong) in [
@@ -859,7 +974,7 @@ fn seeded_ios_module_kit_checks_inventory_and_target_without_replacing_the_host(
         fs::write(&index, record.to_string()).unwrap();
         fs::remove_file(&host).unwrap();
         refuse("the kit cannot replace the executable");
-        fs::write(&host, &good).unwrap();
+        fs::write(&host, &executable).unwrap();
         let outside = root.join("apple/ExactModules.swiftmodule");
         fs::write(&outside, &files["ExactModules.swiftmodule"]).unwrap();
         refuse("Swift module outside the kit");

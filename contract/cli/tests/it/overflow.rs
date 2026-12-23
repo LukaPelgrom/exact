@@ -170,3 +170,129 @@ fn an_existing_refusal_does_not_hide_a_new_one_or_block_other_boxes() {
     assert_eq!(plan.node(NodesId(2)).node_type, NodeType::View as u8);
     assert_eq!(plan.node(NodesId(3)).node_type, NodeType::ScrollView as u8);
 }
+
+#[test]
+fn many_admitted_scroll_boxes_are_checked_in_one_batch() {
+    use std::cell::Cell;
+    use std::fmt::Write;
+
+    let mut source = String::from("component App:\n  view:\n    column:\n");
+    for i in 0..32 {
+        writeln!(
+            source,
+            "      column testId=\"box-{i}\" height=40 overflow-y=\"auto\":\n        view height=80"
+        )
+        .unwrap();
+    }
+    let (mut plan, map) =
+        contract::compile_path_source_mapped(std::path::Path::new("app.contract"), &source)
+            .unwrap();
+    let calls = Cell::new(0usize);
+    map.select_native_scroll_views(&mut plan, "macos", |_, _| {
+        calls.set(calls.get() + 1);
+    });
+    assert_eq!(calls.get(), 2);
+    let promoted = plan
+        .nodes
+        .iter()
+        .filter(|n| n.node_type == NodeType::ScrollView as u8)
+        .count();
+    assert_eq!(promoted, 32);
+}
+
+#[test]
+fn batch_scroll_selection_matches_sequential_with_mixed_refusals() {
+    let source = r#"component App:
+  state on = true
+  view:
+    column:
+      column height=40 overflow-y="auto":
+        view height=80
+      column height=40 overflow-y="auto" flex-direction="column-reverse":
+        view height=80
+      row width=60 overflow-x="auto":
+        view width=120
+      column height=40 overflow-y="auto" background-image="linear-gradient(#ff0000, #0000ff)":
+        view height=80
+      view display=(on ? "block" : "none") overflow="auto":
+        view overflow="auto"
+      column height=40 overflow-y="auto":
+        list listStyle="none" height=40:
+          view height=80
+      view width=120 height=(on ? 80 : 40) overflow-y="auto":
+        view position="relative" top=(on ? "50%" : "25%") height=90
+      column height=40 overflow-y="auto":
+        column height=20 overflow-y="auto":
+          view height=40
+"#;
+    for host in ["ios", "macos", "android"] {
+        let (mut batched, map) =
+            contract::compile_path_source_mapped(std::path::Path::new("app.contract"), source)
+                .unwrap();
+        let mut sequential = batched.clone();
+        map.select_native_scroll_views(&mut batched, host, |_, _| ());
+        map.select_scroll_views(&mut sequential, |p| {
+            let (links, target) = contract::target_links(host, p);
+            let mut sites = Vec::new();
+            let missing = links
+                .admit_on(target, p, |id, key| sites.push((id, key.to_owned())))
+                .map(|a| a.missing);
+            let android = (host == "android").then(|| {
+                exact_core_link::android_presenter_refusals(p)
+                    .map(|r| (r.key, r.message, r.sites))
+                    .collect::<Vec<_>>()
+            });
+            (missing, sites, android)
+        });
+        let batch_kinds: Vec<u8> = batched.nodes.iter().map(|n| n.node_type).collect();
+        let seq_kinds: Vec<u8> = sequential.nodes.iter().map(|n| n.node_type).collect();
+        assert_eq!(batch_kinds, seq_kinds, "{host}");
+        assert!(
+            batch_kinds.contains(&(NodeType::ScrollView as u8)),
+            "{host}"
+        );
+    }
+}
+
+#[test]
+fn equal_refusal_counts_can_refer_to_different_scroll_boxes() {
+    let source = r#"component App:
+  state on = true
+  view:
+    column:
+      view display="flex" flex-direction="row" width=100 height=40 flex-shrink=0 overflow-x=(on ? "auto" : "scroll") overflow-y="hidden":
+        view width=240 height=20 flex-shrink=0
+      view display=(on ? "block" : "none") overflow="auto":
+        view height=20
+"#;
+    let (mut plan, map) =
+        contract::compile_path_source_mapped(std::path::Path::new("app.contract"), source).unwrap();
+    let links = exact_core_plan::Links {
+        native: Some(&exact_core_plan::native_tables::NativeTables::GTK),
+        ..exact_core_link::dynamic_images(exact_core_plan::StyleColumn::Neutral)
+    };
+    // A scroll view admits the first box's bound overflow but refuses the
+    // second box's bound display. Linux reports one computed style either way.
+    let missing = |p: &Plan| links.admit(p).unwrap().missing;
+    assert!(!missing(&plan).is_empty());
+    let mut both = plan.clone();
+    both.nodes.to_mut()[1].node_type = NodeType::ScrollView as u8;
+    assert!(missing(&both).is_empty());
+    both.nodes.to_mut()[3].node_type = NodeType::ScrollView as u8;
+    assert_eq!(missing(&both), missing(&plan));
+    map.select_scroll_views(&mut plan, missing);
+    for id in [1, 3] {
+        assert_eq!(plan.node(NodesId(id)).node_type, NodeType::View as u8);
+    }
+    for host in ["ios", "macos", "android"] {
+        let mut batched = plan.clone();
+        map.select_native_scroll_views(&mut batched, host, |_, _| ());
+        for id in [1, 3] {
+            assert_eq!(
+                batched.node(NodesId(id)).node_type,
+                NodeType::View as u8,
+                "{host}"
+            );
+        }
+    }
+}

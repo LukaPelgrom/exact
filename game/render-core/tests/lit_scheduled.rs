@@ -99,8 +99,8 @@ fn setup(fault: Option<RenderFault>) -> (Sim, View, Renderer) {
 
 fn matrix_from_bytes(bytes: &[u8]) -> [f32; 16] {
     let mut out = [0.0f32; 16];
-    for (dst, chunk) in out.iter_mut().zip(bytes[..64].chunks_exact(4)) {
-        *dst = f32::from_le_bytes(chunk.try_into().unwrap());
+    for (dst, chunk) in out.iter_mut().zip(bytes[..64].as_chunks::<4>().0) {
+        *dst = f32::from_le_bytes(*chunk);
     }
     out
 }

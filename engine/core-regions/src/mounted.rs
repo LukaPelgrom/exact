@@ -219,6 +219,7 @@ impl Sites {
                 | EventKind::Dragover
                 | EventKind::Dragleave
                 | EventKind::Drop
+                | EventKind::Paste
         ) || params.len() < takes as usize
         {
             params.extend(payload);

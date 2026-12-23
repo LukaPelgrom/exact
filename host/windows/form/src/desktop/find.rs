@@ -54,6 +54,11 @@ impl Drop for Find {
 }
 
 impl Find {
+    #[cfg(feature = "field-drop")]
+    pub(super) fn active(&self) -> bool {
+        self.busy.get() || !self.dialog.get().is_invalid()
+    }
+
     pub unsafe fn translate(&self, msg: &MSG) -> bool {
         let hwnd = self.dialog.get();
         !hwnd.is_invalid() && IsDialogMessageW(hwnd, msg).as_bool()

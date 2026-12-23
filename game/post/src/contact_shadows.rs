@@ -111,7 +111,7 @@ impl Effect for ContactShadows {
         single: "cs_single",
         steps: &CS_STEPS,
     });
-    // At screen centre both NDC coordinates vanish. Skipping cs_world there
+    // At screen centre both NDC coordinates vanish. Skipping post_world_at there
     // keeps the call depth within four levels on mobile Vulkan (LLP 1232.003 D3).
     const WGSL: &'static str = include_str!("contact_shadows.wgsl");
     const FIELDS: &'static [SnippetField] = &[

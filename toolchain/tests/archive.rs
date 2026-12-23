@@ -575,6 +575,16 @@ fn native_builders_fetch_only_the_selected_pin_once() {
                 archive_bytes: part.archive_bytes,
             },
         );
+        if component == Component::AndroidBuilder {
+            for target in Target::ALL {
+                let host = Fetch {
+                    target: target.tag().into(),
+                    ..fetch.clone()
+                };
+                let on_path = part_directories(&host, &core).contains_key(name);
+                assert_eq!(on_path, target != Target::WindowsX64);
+            }
+        }
         assert_eq!(
             install(&core, Use::Hostless).unwrap_err().code,
             "toolchain.unused-part"

@@ -112,7 +112,7 @@ fn report(
     )
     .lost("No site is published.");
     d.id = error.id;
-    d.doc = "web/README.md#refusals".into();
+    d.doc = "web/REFERENCE.md#refusals".into();
     d.range = crate::provenance::declared(map, at, app).ok().flatten();
     d.fixes.push(if d.id.starts_with("toolchain.") {
         Fix::command(

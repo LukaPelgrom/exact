@@ -1,6 +1,10 @@
 //! The reference page, `cli/REFERENCE.md`, rendered from the operation
 //! table. A test holds the committed page equal to this.
 
+#[path = "../../../diag/tests/support/citations.rs"]
+mod citations;
+use citations::has_llp_citation;
+
 use super::support::generated;
 use exact_cli::table::{OPERATIONS, SECTIONS};
 use exact_diag::catalog::reference_anchor;
@@ -63,6 +67,24 @@ fn the_reference_page_is_current() {
     generated(&path, &page(), "cargo test -p exact-cli --test table");
 }
 
+#[test]
+fn non_governs_help_omits_llp_citations() {
+    let violations: Vec<&str> = OPERATIONS
+        .iter()
+        .filter(|op| op.verb != "governs")
+        .filter(|op| {
+            has_llp_citation(&exact_cli::help::verb(op))
+                || has_llp_citation(op.output)
+                || op.refused.is_some_and(has_llp_citation)
+        })
+        .map(|op| op.verb)
+        .collect();
+    assert!(
+        violations.is_empty(),
+        "cli/tables/operations.toml help and output outside governs must not cite internal LLPs: {violations:?}"
+    );
+}
+
 fn page() -> String {
     let mut out = String::from(
         "# exact: command reference\n\n\
@@ -112,7 +134,7 @@ const TERMINAL_AND_COMPILER: &str = "\
 
 `exact tui dev terminal.contract app.ts` runs a terminal app with live reload, and \
 `exact tui build terminal.contract app.ts -o my-app` writes it as one executable. Follow the \
-[terminal guide](https://exact.expo.dev/docs/platforms/terminal) to install `exact-tui-build`, the runner for `exact tui`.
+[terminal guide](../docs/site/pages/platforms/terminal.md) to install `exact-tui-build`, the runner for `exact tui`.
 
 ### The Contract compiler
 
@@ -122,14 +144,22 @@ const TERMINAL_AND_COMPILER: &str = "\
 | Verb | What it does |
 | --- | --- |
 | `contract build <file.contract> --json` | Compiles a file and its imports and prints the diagnostics. `[]` means there are none. |
+| `contract check <file.contract> [--fix]` | Compiles a file as `build` does and prints `ok` or the diagnostics as text. `--fix` applies the fixes that need no choice. |
 | `contract vocab [<name>]` | Prints the [Contract lookup card](../contract/reference/CARD.md), or the entry for one function, tag, style or concept. |
-| `contract migrate <file.contract>` | Rewrites the Exact 2 spellings in one file in place. See [Migrate from Exact 2](https://exact.expo.dev/docs/migrate#update-contract-files). |
-| `contract forma check <app>` | Checks the app's design tokens. See [Forma's commands](https://exact.expo.dev/docs/learn/forma#commands). |
+| `contract fmt <file.contract> [--check]` | Formats a file in place. `--check` prints the changes instead and exits with status 1 if there are any. `contract fmt --uses <file.contract>` adds the `use` lines a file is missing. |
+| `contract migrate <file.contract>` | Rewrites the Exact 2 spellings in one file in place. See [Migrate from Exact 2](../docs/site/pages/migrate.md#update-contract-files). |
+| `contract forma check <app>` | Checks the app's design tokens. See [Forma's commands](../docs/site/pages/forma.md#commands). |
 | `contract types <file.contract> [-o app.d.ts]` | Writes the TypeScript types of the file's data shapes. |
 | `contract rust <file.contract> [-o shapes.rs]` | Writes the Rust structs of the file's data shapes. |
 | `contract symbols <file.contract>` | Prints each definition and reference in the file and its imports, with its file, line and column, as JSON. |
+| `contract sources <file.contract>` | Lists the files the compiler reads, as JSON. |
+| `contract why <file.contract> <name>` | Prints what a state, derive or other name reads, what reads it and which actions write it, as JSON. |
 | `contract preflight <app-directory> [--target <host>]` | Checks offline that `app.json` lists each package the app uses, with the grants, configuration and permissions it needs. |
-| `contract verify <file.contract>` | Checks the properties in the app’s test file during tests and generated runs. See [State properties](https://exact.expo.dev/docs/learn/testing#state-properties). |
+| `contract verify <file.contract>` | Checks the properties in the app’s test file during tests and generated runs. See [State properties](../docs/site/pages/testing.md#state-properties). |
+| `contract test <file.test.contract>` | Prints a test file’s tests and steps as JSON for a tool to run. To run them, use [`exact test`](#test). |
+| `contract previews <file.contract> [--verify]` | Lists the `preview` blocks in a file and its imports as JSON. `--verify` checks each one. See [Preview a component](../docs/site/pages/testing.md#preview-a-component). |
+| `contract gallery <app> -o <directory>` | Shows components the app imports from private packages that ship a Forma design, varying one prop at a time. Writes the gallery app under `node_modules` or `target` in a directory Git ignores. |
+| `contract lean <file.contract> [-o <file.lean>]` | Writes the program as a term for the Lean model of Contract in `semantics/`. |
 ";
 
 fn ids(names: &[&str]) -> String {
@@ -179,4 +209,135 @@ fn migrate_reports_nested_files_and_only_rewrites_the_selected_source() {
         .contains("ui/badge.contract: unchanged"));
     let invalid = exact_cli::run(&["migrate".into(), "--write".into()], &scratch.0);
     assert_ne!(invalid.exit_code, 0);
+}
+
+fn migration_refusals(source: &str) -> Vec<exact_diag::Diagnostic> {
+    let (out, scratch) = super::run(
+        "exact migrate app.contract --write",
+        &[("app.contract", source.as_bytes())],
+    );
+    assert_eq!(out.exit_code, 1);
+    let scan = exact_cli::run(&["migrate".into(), "--from-exact2".into()], &scratch.0);
+    let lines = scan.result["checklist"].as_array().unwrap();
+    for finding in &out.findings {
+        let position = match &finding.range {
+            Some(r) => format!("{}:{}", r.line, r.column),
+            None => String::new(),
+        };
+        let expected = format!("app.contract:{position} {}", finding.message);
+        assert!(lines.iter().any(|line| line == &expected), "{lines:?}");
+    }
+    assert_eq!(
+        std::fs::read_to_string(scratch.0.join("app.contract")).unwrap(),
+        source
+    );
+    out.findings
+}
+
+#[test]
+fn migrate_reports_a_finding_with_a_source_range_for_each_refusal() {
+    let source = r#"shape Note
+  id: string
+component App
+  view
+    text "été" --top="var(--exact-safe-area-inset-top)" --left="var(--exact-safe-area-inset-left)"
+"#;
+    let found: Vec<_> = migration_refusals(source)
+        .iter()
+        .map(|finding| {
+            let range = finding.range.as_ref().unwrap();
+            assert_eq!((range.file.as_str(), range.line), ("app.contract", 5));
+            assert!(finding.message.starts_with("[migrate-scoped-property] "));
+            (&source[range.start..range.end], range.column)
+        })
+        .collect();
+    assert_eq!(found, [("--top", 16), ("--left", 57)]);
+}
+
+#[test]
+fn migrate_locates_the_end_of_an_unfinished_file() {
+    for source in [
+        "component App",
+        "component App\n",
+        "component App:\n  view:\n    column(id=\"été\",",
+    ] {
+        let errors = migration_refusals(source);
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        let eof = exact_diag::Range::in_text("app.contract", source, source.len(), source.len());
+        assert_eq!(errors[0].range.as_ref(), Some(&eof));
+    }
+}
+
+#[test]
+fn migrate_labels_a_converted_position_without_claiming_a_source_range() {
+    let source = "component App:\n  view:\n    column(id=\"été\", --pad=4, gap=2)\n";
+    let errors = migration_refusals(source);
+    let [error] = errors.as_slice() else {
+        panic!("{errors:?}");
+    };
+    assert!(error.range.is_none());
+    assert!(error.message.starts_with(
+        "[syntax-expected-expression] At line 3, column 21 after the syntax conversion, "
+    ));
+}
+
+#[test]
+fn migration_distinguishes_beta_support_from_syntax_edits() {
+    let music = b"shape Clock\n  bpm: number\ncomponent App\n  resource beat = exactTransport() as shape Clock\n  view\n    text beat.bpm\n";
+    let (out, dir) = super::run(
+        "exact migrate --from-exact2",
+        &[
+            ("app.json", br#"{"app":{"id":"org.example.recipe","name":"Recipe"},"packages":["@exact/clipboard"],"grants":["clipboard.write"]}"#),
+            ("beat.contract", music),
+            ("app.contract", b"shape Title\n  title: string\ncomponent App\n  resource info = playSound() as shape Title\n  view\n    text info.title\n"),
+            ("app.ts", b"export function playSound() { return { title: 'Song title' }; }\n"),
+            ("midi.contract", b"component App:\n  action connect:\n    requestMIDIAccess()\n  view:\n    button \"Connect\" press=connect\n"),
+            ("sequence.contract", b"component App\n  state on = false\n  sequence groove when on\n    play([], bpm=120)\n  view\n    text \"Drums\"\n"),
+            ("hit.contract", b"component App:\n  action hit(src: string):\n    playSound(src, at=performanceNow() + 100)\n  view:\n    button \"Kick\" press=hit(\"assets/kick.wav\")\n"),
+            ("timed.contract", b"component App\n  action hit\n    playSound(\"assets/kick.wav\", at=performanceNow() + 100)\n  view\n    button \"Kick\" press=hit\n"),
+            ("capture.contract", b"use pcmTap from \"@exact/media-capture\"\ncomponent App\n  view\n    text \"Live\"\n"),
+            ("stream.contract", b"use pcmTap from \"@exact/media\"\ncomponent App:\n  view:\n    text \"Live\"\n"),
+            ("copy.contract", b"use writeText from \"@exact/clipboard\"\ncomponent App:\n  action copy:\n    writeText(text=\"Hello\")\n  view:\n    button \"Copy\" press=copy\n"),
+            ("alias.contract", b"use writeText as playSound from \"@exact/clipboard\"\ncomponent App:\n  action copy:\n    playSound(text=\"Hello\")\n  view:\n    button \"Copy\" press=copy\n"),
+            ("local.contract", br#"fn playSound(title: string) -> string = title
+component playSound:
+  state title = "Start"
+  action playSound:
+    title = "Pressed"
+  view:
+    button playSound(title) press=playSound
+"#),
+            ("text.contract", b"shape Entry\n  value: string\ncomponent App\n  view\n    text \"exactMIDI() and sequence\"\n"),
+        ],
+    );
+    assert_eq!(out.exit_code, 0, "{:?}", out.findings);
+    let steps = out.result["checklist"].as_array().unwrap();
+    for (file, reason) in [
+        ("beat", "transport"),
+        ("app", "ready"),
+        ("midi", "MIDI"),
+        ("sequence", "sequence playback"),
+        ("timed", "sampler"),
+        ("hit", "sampler"),
+        ("capture", "@exact/media-capture"),
+        ("stream", "pcmTap"),
+        ("copy", "unchanged"),
+        ("alias", "unchanged"),
+        ("local", "unchanged"),
+        ("text", "ready"),
+    ] {
+        let step = steps
+            .iter()
+            .filter_map(|s| s.as_str())
+            .find(|s| s.starts_with(&format!("{file}.contract:")))
+            .unwrap();
+        assert!(step.contains(reason), "{step}");
+        if !matches!(reason, "ready" | "unchanged") {
+            assert!(
+                step.contains("unavailable in the beta") && !step.contains("ready"),
+                "{step}"
+            );
+        }
+    }
+    assert_eq!(std::fs::read(dir.0.join("beat.contract")).unwrap(), music);
 }

@@ -1182,62 +1182,8 @@ fn outliner_functions(prefix: &str, salt: u64) -> String {
     src
 }
 
-#[test]
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-fn macos_release_outliner_emits_outlined_functions_in_staticlib() {
-    let probe = Probe::new("macos-outliner-codegen");
-    fs::write(&probe.source, outliner_functions("probe", 0)).unwrap();
-
-    let bytes = catalogue::DeviceWrapper::read(&super::root()).unwrap();
-    let wrapper = catalogue::DeviceWrapper::publish(&probe.root.0, &probe.target, &bytes).unwrap();
-    let compile = |outline: bool, suffix: &str| {
-        let dir = probe.target.join(suffix);
-        let target = "aarch64-apple-darwin";
-        let mut args = rust_archive_in(target, dir.to_str().unwrap(), "probe");
-        args.extend(strings(&[
-            "--offline",
-            "--message-format=json",
-            "--config",
-            // Model optimized library code outside the device speed profile.
-            "profile.release.opt-level=2",
-        ]));
-        let mut flags = macos_release_flags(target, false).to_vec();
-        if !outline {
-            flags.retain(|flag| !flag.contains("machine-outliner"));
-        }
-        push_rustflags(&mut args, &flags);
-        let cargo = catalogue::archive_command(&mut args, &wrapper, suffix).unwrap();
-        let output = catalogue::run_recipe_command(&probe.root.0, cargo, "cargo", &args).unwrap();
-        let path = core_product::artifact_archive(&output, "probe").unwrap();
-        let path = path.to_str().unwrap();
-        let text: usize = run("size", &strings(&["-m", path]))
-            .unwrap()
-            .lines()
-            .filter_map(|line| line.trim().strip_prefix("Section (__TEXT, __text):"))
-            .map(|rest| rest.trim().parse::<usize>().unwrap())
-            .sum();
-        assert!(text > 0, "no __text section in {path}");
-        // The SDK's nm need not understand the Rust toolchain's embedded bitcode.
-        let outlined_syms = run("nm", &strings(&["--no-llvm-bc", "-j", path]))
-            .unwrap()
-            .lines()
-            .filter(|symbol| symbol.starts_with("_OUTLINED_FUNCTION_"))
-            .count();
-        (text, outlined_syms)
-    };
-
-    let (outlined_text, outlined_syms) = compile(true, "outlined");
-    let (baseline_text, baseline_syms) = compile(false, "baseline");
-    assert!(
-        outlined_syms > baseline_syms,
-        "expected AArch64 machine outliner to emit outlined helpers (outlined={outlined_syms}, baseline={baseline_syms})"
-    );
-    assert!(
-        outlined_text < baseline_text,
-        "expected AArch64 machine outliner to shrink __text (outlined={outlined_text}, baseline={baseline_text})"
-    );
-}
-
+// Keep the outliner-protection wrapper check explicit even though shipping
+// recipes keep only `mergefunc` and drop forced outlining (`LLP 1258.002` D3).
 #[test]
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 fn macos_release_outliner_exempts_speed_crates() {
@@ -1280,7 +1226,13 @@ fn macos_release_outliner_exempts_speed_crates() {
         let target = "aarch64-apple-darwin";
         let mut args = rust_archive_in(target, dir.to_str().unwrap(), "probe");
         args.extend(strings(&["--offline", "--message-format=json"]));
-        push_rustflags(&mut args, macos_release_flags(target, false));
+        push_rustflags(
+            &mut args,
+            &[
+                "-Cllvm-args=-enable-machine-outliner=always",
+                "-Cllvm-args=-machine-outliner-reruns=2",
+            ],
+        );
         let cargo = catalogue::archive_command(&mut args, wrapper, suffix).unwrap();
         let output = catalogue::run_recipe_command(root, cargo, "cargo", &args).unwrap();
         let path = core_product::artifact_archive(&output, "probe").unwrap();

@@ -281,58 +281,76 @@ impl<'a> Parser<'a> {
     }
 
     fn str_cow<const COLLECT: bool>(&mut self) -> Option<Cow<'a, str>> {
-        self.eat(b'"').then_some(())?;
-        let bytes = self.s.as_bytes();
-        let start = self.pos;
-        let mut out: Option<String> = None;
-        while self.pos < bytes.len() {
-            match bytes[self.pos] {
-                b'"' => {
-                    let end = self.pos;
-                    self.pos += 1;
-                    return Some(match out {
-                        Some(s) => Cow::Owned(s),
-                        None => Cow::Borrowed(if COLLECT { &self.s[start..end] } else { "" }),
-                    });
-                }
-                b'\\' => {
-                    let buf = COLLECT
-                        .then(|| out.get_or_insert_with(|| String::from(&self.s[start..self.pos])));
-                    self.pos += 1;
-                    let esc = self.peek()?;
-                    self.pos += 1;
-                    let ch = match esc {
-                        b'"' => '"',
-                        b'\\' => '\\',
-                        b'/' => '/',
-                        b'b' => '\u{0008}',
-                        b'f' => '\u{000C}',
-                        b'n' => '\n',
-                        b'r' => '\r',
-                        b't' => '\t',
-                        b'u' => {
-                            let mut chars = bytes[self.pos..].iter().copied().map(char::from);
-                            let ch = exact_plan::value::json_unicode_escape(&mut chars)?;
-                            self.pos = bytes.len() - chars.len();
-                            ch
-                        }
-                        _ => return None,
-                    };
-                    if let Some(buf) = buf {
-                        buf.push(ch);
+        let mut scratch = String::new();
+        let plain = json_string::<COLLECT>(self.s, &mut self.pos, &mut scratch)?;
+        Some(match plain {
+            _ if !COLLECT => Cow::Borrowed(""),
+            Some(s) => Cow::Borrowed(s),
+            None => Cow::Owned(scratch),
+        })
+    }
+}
+
+/// Read one quoted JSON string or return `None` for malformed input.
+/// The inner option borrows plain text. For escaped text it is empty,
+/// and only callers that set `COLLECT` get the decoded value in scratch.
+#[inline]
+pub fn json_string<'a, const COLLECT: bool>(
+    text: &'a str,
+    at: &mut usize,
+    scratch: &mut String,
+) -> Option<Option<&'a str>> {
+    let bytes = text.as_bytes();
+    if *bytes.get(*at)? != b'"' {
+        return None;
+    }
+    let start = *at + 1;
+    let mut pos = exact_plan::value::scan_plain_json_bytes(bytes, start);
+    if *bytes.get(pos)? == b'"' {
+        *at = pos + 1;
+        return Some(Some(&text[start..pos]));
+    }
+    if COLLECT {
+        scratch.clear();
+        scratch.push_str(&text[start..pos]);
+    }
+    loop {
+        match *bytes.get(pos)? {
+            b'"' => {
+                *at = pos + 1;
+                return Some(None);
+            }
+            b'\\' => {
+                let esc = *bytes.get(pos + 1)?;
+                pos += 2;
+                let ch = match esc {
+                    b'"' | b'\\' | b'/' => esc as char,
+                    b'b' => '\u{0008}',
+                    b'f' => '\u{000c}',
+                    b'n' => '\n',
+                    b'r' => '\r',
+                    b't' => '\t',
+                    b'u' => {
+                        let mut chars = bytes[pos..].iter().copied().map(char::from);
+                        let ch = exact_plan::value::json_unicode_escape(&mut chars)?;
+                        pos = bytes.len() - chars.len();
+                        ch
                     }
+                    _ => return None,
+                };
+                if COLLECT {
+                    scratch.push(ch);
                 }
-                0..=0x1F => return None,
-                _ => {
-                    let run = self.pos;
-                    self.pos = exact_plan::value::scan_plain_json_bytes(bytes, run);
-                    if let Some(buf) = &mut out {
-                        buf.push_str(&self.s[run..self.pos]);
-                    }
+            }
+            0..=0x1f => return None,
+            _ => {
+                let run = pos;
+                pos = exact_plan::value::scan_plain_json_bytes(bytes, run);
+                if COLLECT {
+                    scratch.push_str(&text[run..pos]);
                 }
             }
         }
-        None
     }
 }
 

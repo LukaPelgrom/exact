@@ -1,13 +1,22 @@
 //! The measured plans' sources derived from the repository's own, shared by the build
 //! script, which compiles each and emits its product links, and the library.
 
+fn replace(source: &str, edits: &[(&str, &str)]) -> String {
+    let mut src = source.to_owned();
+    for &(from, to) in edits {
+        assert_eq!(src.matches(from).count(), 1, "{from:?} is the anchor");
+        src = src.replace(from, to);
+    }
+    src
+}
+
+const LOOP: &str = "      for item in list key=item.id:\n        Counter(item=item)\n";
+
 /// The E18 Rows plan with its rows in a 96 px scroll container, for the offset change;
 /// nothing else in the plan changes. The row loop must occur exactly once.
 pub fn scroll(rows: &str) -> String {
-    let loop_ = "      for item in list key=item.id:\n        Counter(item=item)\n";
-    assert_eq!(rows.matches(loop_).count(), 1, "the row loop is the anchor");
     let scrolled = "      scroll height=96 testId=\"window\":\n        for item in list key=item.id:\n          Counter(item=item)\n";
-    rows.replace(loop_, scrolled)
+    replace(rows, &[(LOOP, scrolled)])
 }
 
 /// The E18 Rows plan with its rows in a keyed list of 96 px, every row 24 px: mounted
@@ -18,22 +27,17 @@ pub fn list(rows: &str, windowed: bool) -> String {
     } else {
         ""
     };
-    let edits = [
+    let edits: [(&str, &str); 2] = [
         (
-            "      for item in list key=item.id:\n        Counter(item=item)\n".to_string(),
-            format!("      list listStyle=\"none\"{window} height=96 testId=\"window\":\n        for item in list key=item.id:\n          Counter(item=item)\n"),
+            LOOP,
+            &format!("      list listStyle=\"none\"{window} height=96 testId=\"window\":\n        for item in list key=item.id:\n          Counter(item=item)\n"),
         ),
         (
-            "    button press=increment testId=`row-${item.id}`:\n".to_string(),
-            "    button press=increment height=24 testId=`row-${item.id}`:\n".to_string(),
+            "    button press=increment testId=`row-${item.id}`:\n",
+            "    button press=increment height=24 testId=`row-${item.id}`:\n",
         ),
     ];
-    let mut src = rows.to_string();
-    for (from, to) in edits {
-        assert_eq!(src.matches(&from).count(), 1, "{from:?} is the anchor");
-        src = src.replace(&from, &to);
-    }
-    src
+    replace(rows, &edits)
 }
 
 /// A list plan of [`list`] whose first two rows share a key: the rows' ids count from 1, and
@@ -42,8 +46,7 @@ pub fn list(rows: &str, windowed: bool) -> String {
 #[allow(dead_code)] // The build script shares this file and compiles no such plan.
 pub fn repeated(list: &str) -> String {
     let key = "for item in list key=item.id:\n";
-    assert_eq!(list.matches(key).count(), 1, "the key is the anchor");
-    list.replace(key, "for item in list key=max(item.id, 2):\n")
+    replace(list, &[(key, "for item in list key=max(item.id, 2):\n")])
 }
 
 /// A list plan of [`list`] whose rows carry an optional number the replies leave out, and
@@ -63,12 +66,7 @@ pub fn signed_nan(list: &str) -> String {
         ),
         ("  action refresh:\n", "  state z = 0\n  action refresh:\n"),
     ];
-    let mut src = list.to_string();
-    for (from, to) in edits {
-        assert_eq!(src.matches(from).count(), 1, "{from:?} is the anchor");
-        src = src.replace(from, to);
-    }
-    src
+    replace(list, &edits)
 }
 
 /// Hello with its text the label of a button whose press counts presses, which the label
@@ -100,12 +98,7 @@ pub fn parent(rows: &str) -> String {
             "      button press=relabel testId=\"relabel\":\n        text \"Relabel\"\n      button press=refresh testId=\"refresh\":\n",
         ),
     ];
-    let mut src = rows.to_string();
-    for (from, to) in edits {
-        assert_eq!(src.matches(from).count(), 1, "{from:?} is the anchor");
-        src = src.replace(from, to);
-    }
-    src
+    replace(rows, &edits)
 }
 
 /// The E18 Rows plan routed, with every row carrying a navigation key: an insert, removal
@@ -123,10 +116,5 @@ pub fn keyed(rows: &str) -> String {
             "    button press=increment navigationKey=`${item.id}` testId=`row-${item.id}`:\n",
         ),
     ];
-    let mut src = rows.to_string();
-    for (from, to) in edits {
-        assert_eq!(src.matches(from).count(), 1, "{from:?} is the anchor");
-        src = src.replace(from, to);
-    }
-    src
+    replace(rows, &edits)
 }

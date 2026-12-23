@@ -1,0 +1,7 @@
+use read from "local/probe"
+component App:
+  mutation answer as shape string
+  action start:
+    send answer = read()
+  view:
+    button "Read" press=start

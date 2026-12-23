@@ -83,6 +83,15 @@ pub(super) fn classify(
     (lazy, recycle, item_only_key)
 }
 
+pub(super) fn image(plan: &Plan, node: &NodesRow, _: u32) -> bool {
+    NodeType::from_wire(node.node_type) == Some(NodeType::Image)
+        && crate::plan::bindings(plan, node).any(|b| {
+            b.kind == BindingKind::Prop
+                && b.id == PropId::ImageSource as u16
+                && !exact_plan::bytecode::is_literal(plan, plan.code(b.expr))
+        })
+}
+
 fn arm_has_owned(plan: &Plan, root: exact_plan::ArmsId) -> bool {
     plan.slots
         .iter()
@@ -240,6 +249,16 @@ pub(super) fn parts(
                     ("lazy-key", key),
                     ("page-item", choose(indexed, "[view.at(i),i]", "view.at(i)")),
                 ],
+            )?);
+        }
+        if selection.images {
+            runtime.push_str(&crate::control_emission::parts(
+                include_str!("list-window-images.js"),
+                &[(
+                    // No slot owns the scope yet, so take and drop its references together.
+                    "release-scope",
+                    scope("scopeRetire(null,row._scope);scopeRetire(row._scope,null);"),
+                )],
             )?);
         }
         runtime

@@ -45,6 +45,7 @@ public final class URLCarrier: NSObject, URLSessionDataDelegate, @unchecked Send
   #if !CARRIER_CHECK && !DEVELOPMENT
     private var preloadsByKey: [PreloadKey: PreloadEntry] = [:]
     private var preloadsByTask: [Int: PreloadEntry] = [:]
+    private var verifiedExlsPlanURL: URL?
   #endif
   #if CARRIER_CHECK || DEVELOPMENT
     public var origin = ""
@@ -119,7 +120,9 @@ public final class URLCarrier: NSObject, URLSessionDataDelegate, @unchecked Send
     public func preload(planURL: URL?, location: String) {
       guard let planURL else { return }
       wire.async { [self] in
-        guard !closed, let data = try? Data(contentsOf: planURL), !data.isEmpty else {
+        guard !closed, verifiedExlsPlanURL != planURL,
+          let data = try? Data(contentsOf: planURL), !data.isEmpty
+        else {
           return
         }
         preloadPlanData(data, location: location)
@@ -138,9 +141,13 @@ public final class URLCarrier: NSObject, URLSessionDataDelegate, @unchecked Send
       guard let exlsURL else { return }
       wire.async { [self] in
         guard !closed, let client, let data = try? Data(contentsOf: exlsURL) else { return }
-        let planBytes = planURL.flatMap { try? Data(contentsOf: $0) }
-        guard let rows = Self.decodeExls(data, planData: planBytes) else { return }
-        for (method, address, hdrs, reqBody) in rows {
+        let planBytes = planURL.map { try? Data(contentsOf: $0) }
+        if case .some(nil) = planBytes { return }
+        guard let decoded = Self.decodeExls(data, planData: planBytes ?? nil) else { return }
+        // Only skip a later bundled plan read for this URL when its digest was verified
+        // and bit 1 (deferred or unencodable rows) is clear.
+        verifiedExlsPlanURL = (planBytes != nil && (decoded.flags & 2) == 0) ? planURL : nil
+        for (method, address, hdrs, reqBody) in decoded.rows {
           startPreload(
             client: client, method: method, address: address, hdrs: hdrs, reqBody: reqBody)
         }
@@ -273,7 +280,7 @@ public final class URLCarrier: NSObject, URLSessionDataDelegate, @unchecked Send
     }
     private static func decodeExls(
       _ data: Data, planData: Data? = nil
-    ) -> [(String, String, [(String, String)], Data)]? {
+    ) -> (flags: UInt16, rows: [(String, String, [(String, String)], Data)])? {
       guard data.count >= 17, data.count <= 65_536,
         data[0] == 0x45, data[1] == 0x58, data[2] == 0x4C, data[3] == 0x53
       else { return nil }
@@ -326,7 +333,7 @@ public final class URLCarrier: NSObject, URLSessionDataDelegate, @unchecked Send
         pos += blen
         rows.append((method, url, hdrs, body))
       }
-      return pos == data.count ? rows : nil
+      return pos == data.count ? (flags, rows) : nil
     }
   #endif
   #if !CARRIER_CHECK

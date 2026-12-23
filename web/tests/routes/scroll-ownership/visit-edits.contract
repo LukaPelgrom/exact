@@ -1,0 +1,23 @@
+routes nav:
+  home "/" ?filter: string = ""
+    detail "/detail"
+
+component VisitEdits:
+  action follow(url: string):
+    nav = go(nav, url)
+  view:
+    main navigate=follow navigationKey=`${top(nav).id}`:
+      text top(nav).url testId="route"
+      text fragment(top(nav)) testId="fragment" height=32
+      link "Open" href="/" testId="open"
+      link "Filter" href="/?filter=new" testId="filter"
+      button press=follow("/#missing") testId="missing":
+        text "Missing target"
+      button press=follow("/") testId="drop":
+        text "Clear"
+      button press=follow("/#section") testId="jump":
+        text "Section"
+      scroll height=160 overflow="auto" testId="pane":
+        text "Pane extent" height=1200 min-height=1200
+      text "Page extent" height=2400 min-height=2400
+      text "Section" id="section"

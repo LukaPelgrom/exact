@@ -20,9 +20,7 @@ pub fn uses_image_data(plan: &exact_plan::Plan) -> bool {
     {
         let mut found = false;
         open |= !exact_core_plan::closed_string_words(plan, &b, |s| found |= raster(s));
-        if found {
-            return true;
-        }
+        return_if!(found => true);
     }
     // A helper or template may supply the header separately from a live payload.
     open && plan.strings.iter().any(|s| raster(s))
@@ -60,6 +58,22 @@ pub(super) fn attach_sources(sources: &mut Vec<PathBuf>, image_load: bool) {
         &["ImageDecodeScheduler", "ImageDiskCache", "ImagePixels"],
     );
     sources.swift(image_load, "swift/ImageLoad");
+}
+
+impl core_product::Selected {
+    pub(super) fn image_readers(
+        &self,
+        plan: &exact_plan::Plan,
+        resident: bool,
+        canvas: Option<canvas::Configuration>,
+    ) -> (bool, bool, ImageEvents) {
+        let shared = resident || self.is_stamp_device();
+        let images =
+            canvas.map_or_else(|| shared || selection::native(plan, "Image"), |c| c.images);
+        let control_hit = images && (shared || selection::image_control_hit(plan));
+        let events = ImageEvents::select(plan, images, shared && canvas.is_none());
+        (images, control_hit, events)
+    }
 }
 
 /// Select the callbacks separately. An app that handles only failures
@@ -133,7 +147,7 @@ pub(super) fn refresh_assets(
     let assets = bundle.join("assets");
     for dir in [&assets, &bundle.join("ExactImages")] {
         if dir.is_dir() {
-            fs::remove_dir_all(dir).map_err(|e| e.to_string())?;
+            fs::remove_dir_all(dir)?;
         }
     }
     if copy && app_dir.join("assets").is_dir() {
@@ -144,9 +158,11 @@ pub(super) fn refresh_assets(
     Ok(())
 }
 
+const SESSION_HEADER: &str = include_str!("../../../include/Session.h");
+
 /// The image consumer has the same C surface, selected by its generated host registry.
 pub(super) fn image_api(admission: bool) -> Result<(String, String)> {
-    image_api_from(include_str!("../../../include/Session.h"), admission)
+    image_api_from(SESSION_HEADER, admission)
 }
 fn image_api_from(source: &str, admission: bool) -> Result<(String, String)> {
     for implementation in [
@@ -196,7 +212,13 @@ fn image_api_from(source: &str, admission: bool) -> Result<(String, String)> {
             declaration
         };
         header.push('\n');
-        swift += &format!("let {name} = {image}\n");
+        if name.starts_with("exact_snapshot_visit_") {
+            // Swift infers a closure for an untyped alias, but visitors cross back into C.
+            header += &format!("typedef __typeof__(&{image}) {name}_fn;\n");
+            swift += &format!("let {name}: {name}_fn = {image}\n");
+        } else {
+            swift += &format!("let {name} = {image}\n");
+        }
     }
     Ok((header, swift))
 }
@@ -210,7 +232,7 @@ mod tests {
     use super::*;
     #[test]
     fn seeded_image_api_hooks_refuse_missing_and_duplicate_declarations() {
-        let source = include_str!("../../../include/Session.h");
+        let source = SESSION_HEADER;
         image_api_from(source, true).unwrap();
         let anchor = "void *exact_snapshot_create(void);";
         assert_eq!(source.matches(anchor).count(), 1);
@@ -234,7 +256,62 @@ mod tests {
                 assert_eq!(header.contains(&name), admission);
                 assert_eq!(swift.contains(&name), admission);
             }
-            assert!(header.contains("exact_images_snapshot_visit_reorders"));
+            assert!(header.contains(
+                "void exact_images_snapshot_visit_reorders(const void *, void *, ExactReorderRowEmit);"
+            ));
+            assert!(swift.contains("exact_images_snapshot_visit_reorders"));
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn image_snapshot_visitors_are_c_callbacks() {
+        let dir = tempfile::tempdir().unwrap();
+        let (scene, _) = scene_headers::scene_headers(true, false, true, true, true, false);
+        let (header, swift) = image_api(true).unwrap();
+        fs::write(dir.path().join("Scene.h"), scene).unwrap();
+        fs::write(
+            dir.path().join("Bridge.h"),
+            format!("{SESSION_HEADER}\n{header}{GESTURE_BRIDGE_C_HEADER}"),
+        )
+        .unwrap();
+        let callbacks = "
+let reorder: ExactReorderVisit = exact_snapshot_visit_reorders
+let titles: @convention(c) (
+  UnsafeRawPointer?, UnsafeMutableRawPointer?, ExactVisitTitleEmit?
+) -> Void = exact_snapshot_visit_titles
+";
+        fs::write(dir.path().join("Links.swift"), swift + callbacks).unwrap();
+        let args = strings(&[
+            "swiftc",
+            "-typecheck",
+            "-parse-as-library",
+            "-Xcc",
+            "-DSCENE_ADMISSION",
+            "-import-objc-header",
+            "Bridge.h",
+            "Links.swift",
+        ]);
+        crate::run_in(dir.path(), "xcrun", &args).unwrap();
+    }
+
+    #[test]
+    fn stamp_templates_link_empty_vectors_image_events_and_taps_inside_buttons() {
+        use core_product::{Own, Selected};
+        let plan = contract::compile(include_str!("../../../development/app.contract")).unwrap();
+        for (action, resident, shared) in [
+            (BuildAction::LinkOwn(Own::DynamicCore), false, true),
+            (BuildAction::Compile, true, true),
+            (BuildAction::LinkOwn(Own::Core), false, false),
+            (BuildAction::ModuleHost(Path::new("kit")), false, false),
+        ] {
+            let host = Selected::of(&action);
+            let (images, hit, events) = host.image_readers(&plan, resident, None);
+            assert_eq!(
+                host.vector_data(&plan, resident, false).unwrap(),
+                shared.then(|| vec![0; 4])
+            );
+            assert_eq!([images, hit, events.load, events.error], [shared; 4]);
         }
     }
 

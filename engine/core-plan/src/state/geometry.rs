@@ -2,10 +2,11 @@
 use super::*;
 use exact_core::layout_seam::driver::ViewReport;
 use exact_core::scene_delta::{ReaderProjection, StringProperty};
+use exact_core_data::viewport::project_record;
 use exact_plan::{ResourcesRow, TypeKind, TypesId};
 
 mod chain;
-pub use chain::NativeBand;
+pub use chain::{NativeBand, NativeReport, NativeSnapshot, ReservedRegion};
 
 pub(super) type PendingViews = BTreeMap<SlotId, ViewReport>;
 
@@ -14,6 +15,8 @@ pub(crate) type Project = fn(&Plan, &ResourcesRow, Option<&Reading>) -> Option<V
 #[derive(Default, Clone, PartialEq)]
 pub(crate) struct Reading {
     chain: Option<alloc::rc::Rc<[NativeBand]>>,
+    reserved: Option<alloc::rc::Rc<[ReservedRegion]>>,
+    auxiliary: Option<alloc::rc::Rc<[[f32; 4]; 2]>>,
     frame: Option<[f64; 4]>,
     owner_size: Option<[i32; 2]>,
     safe: Option<[i32; 4]>,
@@ -164,6 +167,12 @@ pub fn geometry_chrome(plan: &Plan) -> (bool, bool) {
     )
 }
 
+const AREAS: [&str; 2] = ["auxiliaryTopLeftArea", "auxiliaryTopRightArea"];
+
+pub fn geometry_auxiliary(plan: &Plan) -> bool {
+    AREAS.iter().any(|name| any_wants(plan, "chrome", name))
+}
+
 pub fn geometry_bar(plan: &Plan) -> bool {
     any_wants(plan, "observations", "bar")
 }
@@ -183,45 +192,51 @@ pub fn geometry_keyboard_guide(plan: &Plan) -> bool {
     plan.resources.iter().any(|row| wants_guide(plan, row))
 }
 
-/// A keyboard read can be the only reason to sample a mounted controller.
-pub fn geometry_keyboard(plan: &Plan) -> bool {
-    plan.resources.iter().any(|r| {
-        plan.str(r.source) == "exactGeometry" && plan.field_index(r.ty, "keyboard").is_some()
-    }) || any_wants(plan, "observations", "keyboard")
-        || any_wants(plan, "observations", "keyboardUndocked")
+pub fn reads_resource(plan: &Plan, source: &str, names: &[&str]) -> bool {
+    plan.resources.iter().any(|row| {
+        plan.str(row.source) == source
+            && named_fields(plan, row.ty).any(|(name, _)| names.contains(&name))
+    })
 }
 
-fn record(
-    plan: &Plan,
-    ty: TypesId,
-    mut field: impl FnMut(&str, TypesId) -> Option<Value>,
-) -> Option<Value> {
-    let row = plan.type_(ty);
-    if row.kind != TypeKind::Record {
-        return None;
-    }
-    let len = row.fields.len as usize;
-    let mut iter = named_fields(plan, ty);
-    let mut next = || -> Option<Value> {
-        let (name, field_ty) = iter.next()?;
-        let value = field(name, field_ty)?;
-        value.conforms(plan, field_ty).then_some(value)
-    };
-    let items = match len {
-        0 => exact_plan::Items::default(),
-        1 => [next()?].into(),
-        2 => [next()?, next()?].into(),
-        3 => [next()?, next()?, next()?].into(),
-        4 => [next()?, next()?, next()?, next()?].into(),
-        _ => {
-            let mut fields = Vec::with_capacity(len);
-            for _ in 0..len {
-                fields.push(next()?);
+#[derive(Default)]
+pub struct GeometryInsets {
+    pub reserved: bool,
+    pub observations: bool,
+    pub regions: bool,
+}
+
+/// Corner insets and view regions need more than the controller's four edges.
+pub fn geometry_insets(plan: &Plan) -> GeometryInsets {
+    let mut reads = GeometryInsets::default();
+    for row in plan
+        .resources
+        .iter()
+        .filter(|row| plan.str(row.source) == "exactGeometry")
+    {
+        for (name, ty) in named_fields(plan, row.ty) {
+            match name {
+                "regions" => reads.reserved = true,
+                "observations" => {
+                    reads.observations = true;
+                    reads.regions |= plan.type_(ty).elem.is_some_and(|id| {
+                        named_fields(plan, id).any(|(name, _)| {
+                            name == "safeAreaCorners" || view_region(name).is_some()
+                        })
+                    });
+                }
+                _ => {}
             }
-            fields.into()
         }
-    };
-    Some(Value::Record(items))
+    }
+    reads
+}
+
+/// A keyboard read can be the only reason to sample a mounted controller.
+pub fn geometry_keyboard(plan: &Plan) -> bool {
+    reads_resource(plan, "exactGeometry", &["keyboard"])
+        || any_wants(plan, "observations", "keyboard")
+        || any_wants(plan, "observations", "keyboardUndocked")
 }
 
 // Admission checks all nested types once. During publication an unavailable
@@ -261,7 +276,7 @@ fn numbers<const N: usize>(
     names: [&str; N],
     values: [f64; N],
 ) -> Option<Value> {
-    record(plan, ty, |name, _| {
+    project_record::<0>(plan, ty, |name, _| {
         let i = names.iter().position(|&key| key == name)?;
         Some(Value::Number(values[i]))
     })
@@ -282,7 +297,7 @@ fn keyboard(fields: Projection<'_>, ty: TypesId, keys: Option<Keyboard>) -> Opti
             keys.and_then(|k| k.guide),
             keys.and_then(|k| k.tracking),
         );
-        record(p, inner, |name, field| match name {
+        project_record::<0>(p, inner, |name, field| match name {
             "docked" => fields.optional(field, true, |_| {
                 Some(Value::Bool(keys.is_some_and(|k| k.docked)))
             }),
@@ -292,7 +307,7 @@ fn keyboard(fields: Projection<'_>, ty: TypesId, keys: Option<Keyboard>) -> Opti
             "occupancy" => fields.optional(field, true, |t| numbers(p, t, AXES, rect.map(points))),
             "near" | "away" => fields.optional(field, tracking.is_some(), |t| {
                 let mask = tracking.unwrap_or_default()[usize::from(name == "away")];
-                record(p, t, |edge, _| {
+                project_record::<0>(p, t, |edge, _| {
                     let i = EDGES.iter().position(|&key| key == edge)?;
                     Some(Value::Bool(mask & (1 << i) != 0))
                 })
@@ -315,19 +330,20 @@ pub(crate) fn project(plan: &Plan, row: &ResourcesRow, reading: Option<&Reading>
     }
     let available = reading.frame.is_some();
     let frame = reading.frame.unwrap_or_default();
-    record(plan, ty, |name, ty| match name {
+    project_record::<0>(plan, ty, |name, ty| match name {
         "available" => Some(Value::Bool(available)),
         "generation" => Some(Value::Number(reading.generation as f64)),
         "frame" => fields.optional(ty, available, |ty| numbers(plan, ty, AXES, frame)),
         "size" => fields.optional(ty, available, |ty| {
             numbers(plan, ty, ["width", "height"], [frame[2], frame[3]])
         }),
+        "regions" => chain::reserved(fields, ty, reading),
         "ownerSize" => fields.optional(ty, reading.owner_size.is_some(), |ty| {
             let size = reading.owner_size.unwrap_or_default();
             numbers(plan, ty, ["width", "height"], size.map(points))
         }),
         "observations" => fields.optional(ty, available, |inner| {
-            record(plan, inner, |family, edges| {
+            project_record::<0>(plan, inner, |family, edges| {
                 let band = match family {
                     "safeArea" => reading.safe,
                     "safeAreaCorners" => reading.safe_corners,
@@ -349,7 +365,7 @@ pub(crate) fn project(plan: &Plan, row: &ResourcesRow, reading: Option<&Reading>
         "keyboard" => keyboard(fields, ty, reading.keyboard),
         "scroll" => fields.optional(ty, reading.scroll.is_some(), |ty| {
             let [insets, frame, content] = reading.scroll.unwrap_or_default();
-            record(plan, ty, |field, ty| {
+            project_record::<0>(plan, ty, |field, ty| {
                 let (keys, values) = match field {
                     "adjustedContentInset" => (EDGES, insets),
                     "frameLayoutGuide" => (AXES, frame),
@@ -361,13 +377,22 @@ pub(crate) fn project(plan: &Plan, row: &ResourcesRow, reading: Option<&Reading>
         }),
         "chrome" => fields.optional(
             ty,
-            reading.vertical_bar_edge != 0 || reading.sidebar_available != 0,
+            reading.vertical_bar_edge != 0
+                || reading.sidebar_available != 0
+                || reading.auxiliary.is_some(),
             |ty| {
                 let edges = ["", "unspecified", "leading", "trailing"];
-                record(plan, ty, |field, ty| match field {
+                project_record::<0>(plan, ty, |field, ty| match field {
                     "verticalBarEdge" => {
                         fields.optional(ty, reading.vertical_bar_edge != 0, |_| {
                             Some(Value::str(edges.get(reading.vertical_bar_edge as usize)?))
+                        })
+                    }
+                    name if AREAS.contains(&name) => {
+                        fields.optional(ty, reading.auxiliary.is_some(), |ty| {
+                            let areas = reading.auxiliary.as_deref().copied().unwrap_or_default();
+                            let rect = areas[usize::from(name == AREAS[1])];
+                            numbers(plan, ty, AXES, rect.map(f64::from))
                         })
                     }
                     "overscan" => fields.optional(ty, false, |_| Some(Value::str(""))),
@@ -449,7 +474,10 @@ const WANTS_GUIDE: u8 = 2;
 const WANTS_EDGE: u8 = 4;
 const WANTS_SIDEBAR: u8 = 8;
 const WANTS_BAR: u8 = 16;
-const WANTS_CHAIN_FIELDS: u8 = WANTS_GUIDE | WANTS_EDGE | WANTS_SIDEBAR | WANTS_BAR;
+const WANTS_REGIONS: u8 = 32;
+const WANTS_AUXILIARY: u8 = 64;
+const WANTS_CHAIN_FIELDS: u8 =
+    WANTS_AUXILIARY | WANTS_REGIONS | WANTS_GUIDE | WANTS_EDGE | WANTS_SIDEBAR | WANTS_BAR;
 
 struct Entry {
     view: Option<usize>,
@@ -488,9 +516,12 @@ impl Samples {
             }
             let flags = u8::from(plan.field_index(row.ty, "generation").is_some()) * WANTS_GEN
                 | u8::from(wants_guide(plan, row)) * WANTS_GUIDE
+                | u8::from(AREAS.iter().any(|name| wants(plan, row, "chrome", name)))
+                    * WANTS_AUXILIARY
                 | u8::from(wants(plan, row, "chrome", "verticalBarEdge")) * WANTS_EDGE
                 | u8::from(wants(plan, row, "chrome", "sidebarAvailable")) * WANTS_SIDEBAR
-                | u8::from(wants(plan, row, "observations", "bar")) * WANTS_BAR;
+                | u8::from(wants(plan, row, "observations", "bar")) * WANTS_BAR
+                | u8::from(plan.field_index(row.ty, "regions").is_some()) * WANTS_REGIONS;
             hierarchy |= plan.str(row.source) == "exactNativeChain";
             chain |= flags & WANTS_CHAIN_FIELDS != 0;
             safe |= plan.field_index(row.ty, "observations").is_some();
@@ -832,7 +863,7 @@ impl<const DATA: bool, const SELECT: u32> Session<DATA, SELECT> {
         Some(Reading {
             frame: Some(frame.rect.map(|v| v as f64 / 64.)),
             owner_size: frame.owner.map(|o| [o.size.width, o.size.height]),
-            safe: frame.owner.map(|o| clip(o, o.band)),
+            safe: frame.safe,
             minimum: frame
                 .owner
                 .and_then(|o| o.minimum_margins.map(|[l, r]| clip(o, [0, r, 0, l]))),
@@ -858,7 +889,7 @@ impl<const DATA: bool, const SELECT: u32> Session<DATA, SELECT> {
         host: &mut exact_core::HostPublication,
         environment: impl FnOnce() -> (
             exact_core::layout_seam::LayoutEnv,
-            Option<alloc::rc::Rc<[NativeBand]>>,
+            Option<NativeSnapshot>,
             bool,
         ),
     ) -> Result<(), String> {
@@ -896,7 +927,7 @@ impl<const DATA: bool, const SELECT: u32> Session<DATA, SELECT> {
                 let chain = || target.and_then(|id| self.native_chain(id, bands.as_ref()));
                 let mut reading = if self.plan.str(row.source) == "exactNativeChain" {
                     Reading {
-                        chain: chain(),
+                        chain: chain().map(|c| c.bands.clone()),
                         ..Reading::default()
                     }
                 } else {
@@ -908,7 +939,14 @@ impl<const DATA: bool, const SELECT: u32> Session<DATA, SELECT> {
                     .frame
                     .filter(|_| entry.flags & WANTS_CHAIN_FIELDS != 0)
                 {
-                    if let Some(owner) = chain().and_then(|c| c.first().copied()) {
+                    let sample = chain();
+                    if entry.flags & WANTS_AUXILIARY != 0 {
+                        reading.auxiliary = sample.and_then(|c| c.auxiliary.clone());
+                    }
+                    if entry.flags & WANTS_REGIONS != 0 {
+                        reading.reserved = sample.and_then(|c| c.reserved.clone());
+                    }
+                    if let Some(owner) = sample.and_then(|c| c.bands.first().copied()) {
                         if entry.flags & WANTS_GUIDE != 0 {
                             if let Some(keys) = &mut reading.keyboard {
                                 keys.follow(&owner, frame);

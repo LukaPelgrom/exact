@@ -315,11 +315,16 @@ pub fn draw_scenes(
     }
     let read = device::draw(&mut gpu, &frames);
     let scenes = read.chunks(2).map(|pair| {
-        let half = pair[1].chunks_exact(2);
+        let half = pair[1].as_chunks::<2>().0.iter();
         let float: Vec<f32> = half
             .map(|h| device::half(u16::from_le_bytes([h[0], h[1]])))
             .collect();
-        float.chunks_exact(4).map(|p| [p[0], p[1], p[2]]).collect()
+        float
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|p| [p[0], p[1], p[2]])
+            .collect()
     });
     Some(scenes.collect())
 }
@@ -385,10 +390,10 @@ pub fn on_ground(point: Vec3, sun: Vec3) -> Vec3 {
 /// middle in the float scene.
 pub fn planes(stage: Stage, turn: f32, long: f32, faults: &[SolidsFault]) -> Option<[f32; 4]> {
     let mut stage = stage;
-    for n in 0..4 {
+    for (n, item) in stage.items.iter_mut().enumerate().take(4) {
         let mut plane = Item::new(PANE, OWN + n as u32, [-6.0 + 4.0 * n as f32, 0.0, 0.0]);
         (plane.turn, plane.scale) = (turn, [1.0, 1.0, long * 0.5]);
-        stage.items[n] = plane;
+        *item = plane;
     }
     stage.count = 4;
     stage.height = 10.0;

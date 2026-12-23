@@ -372,9 +372,9 @@ impl Layer {
                 continue;
             }
             let item = old.remove(&y).unwrap_or_else(|| {
-                let (row, button) = s
-                    .mounts
-                    .reveal(data.rows[i].name(), first.rect.w, data.height);
+                let (row, button) =
+                    s.mounts
+                        .reveal(data.rows.at(i).name(), first.rect.w, data.height);
                 let weak = self.downgrade();
                 let data = data.clone();
                 let signal = button.connect_clicked(move |_| {
@@ -787,7 +787,7 @@ impl Surface {
                 let pair = current.as_ref().and_then(|_| batch.pair_at(r.y));
                 (
                     r,
-                    &p.rows[i].caption,
+                    p.rows.at(i).caption,
                     p.fill(i),
                     rows[1].runs[0].whole(),
                     pair,
@@ -804,7 +804,7 @@ impl Surface {
                 let c = &pair[1];
                 (
                     r,
-                    &c.title,
+                    c.title.as_str(),
                     c.background.unwrap().background_light,
                     c.runs[0],
                     Some(pair),
@@ -828,7 +828,7 @@ impl Surface {
                     title: String::new(),
                 }
             });
-            if &slot.title != caption || slot.run != run {
+            if slot.title != caption || slot.run != run {
                 if batch.program.is_none() {
                     let attrs = self
                         .sources
@@ -840,7 +840,7 @@ impl Surface {
                 }
                 slot.layout.set_text(caption);
                 slot.run = run;
-                slot.title.clone_from(caption);
+                caption.clone_into(&mut slot.title);
             }
             text::draw_caption(snapshot, r, &slot.layout, &ink);
         }

@@ -1,6 +1,8 @@
 import ObjectiveC
 import UIKit
 
+private func inheritShadowKeyframes(_: some CALayer, _: CALayer) {}
+
 /// Session-owned outer and inset shadows (LLP 1258.003 D2).
 @MainActor final class BoxShadowHost {
   private struct Carriers {
@@ -58,7 +60,7 @@ import UIKit
       exact_snapshot_side_text(snapshot.raw, SceneTable.boxshadow.rawValue, UInt64(id), $0)
     }
     var entry = entries[id] ?? Carriers()
-    let (targetView, paintLayer) = (session.views[id], session.layers[id])
+    let (targetView, paintLayer) = (session.views[id], session.independentPaint(id))
     let targetHostLayer = paintLayer ?? targetView?.layer
     let wireChanged = entry.wire != wire
     if wireChanged {
@@ -77,6 +79,7 @@ import UIKit
             layer.cornerCurve = .continuous
           } else if let owner = targetHostLayer {
             layer.opacity = owner.opacity
+            inheritShadowKeyframes(owner, layer)
             if let fade = owner.animation(forKey: "exact.opacity") {
               layer.add(fade, forKey: "exact.opacity")
             }
@@ -133,7 +136,9 @@ import UIKit
     }
 
     // Keep inset carriers in authored order so the first inset paints on top, even after reuse.
-    if let hostLayer = targetHostLayer, !entry.insetSpecs.isEmpty {
+    if let hostLayer = groupedPaint(session, id) ? session.layers[id] : targetHostLayer,
+      !entry.insetSpecs.isEmpty
+    {
       let localBounds = CGRect(origin: .zero, size: frame.size)
       let clampedBase = Self.clampedCorner(baseCorner, localBounds.size, 0)
       for (layer, spec) in zip(entry.inset, entry.insetSpecs) {

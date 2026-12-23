@@ -10,8 +10,8 @@ import java.util.concurrent.RejectedExecutionException
  * Single-threaded daemon I/O helper for persisted kept-answers snapshots (`exact-kept.bin`)
  * and early background launch work.
  */
-internal class ExactKeptStore(private val cacheDir: File) {
-    private val target = File(cacheDir, "exact-kept.bin")
+internal class ExactKeptStore(cacheDir: () -> File) {
+    private val target by lazy { File(cacheDir(), "exact-kept.bin") }
     private val executor = Executors.newSingleThreadExecutor { r ->
         Thread(r, "exact-kept-io").apply { isDaemon = true }
     }
@@ -58,7 +58,7 @@ internal class ExactKeptStore(private val cacheDir: File) {
     ): Boolean {
         if (bytes.isEmpty() || bytes.size.toLong() > MAX_KEPT_BYTES) return false
         val tmp = try {
-            File.createTempFile("exact-kept.$windowSessionId.", ".tmp", cacheDir)
+            File.createTempFile("exact-kept.$windowSessionId.", ".tmp", target.parentFile)
         } catch (_: IOException) {
             return false
         }

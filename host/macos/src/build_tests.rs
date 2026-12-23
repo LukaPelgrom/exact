@@ -57,6 +57,34 @@ fn seeded_shared_development_host_links_no_playback_controls() {
 }
 
 #[test]
+fn the_shared_development_host_has_the_services_menu() {
+    let shared = crate::select::dynamic_dev_selection(crate::DEFAULT_MIN_OS);
+    assert!(super::emit_links(&shared).1.contains("NSApp.servicesMenu"));
+}
+
+#[test]
+fn only_an_app_with_an_image_or_a_video_gets_the_reader_of_app_files() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    let config = super::MacosAppConfig::defaults_for("Saved");
+    for (element, expected) in [
+        ("text \"Hi\"", 0),
+        ("image \"app:/data/photo.jpg\" width=32 height=32", 1),
+        ("video src=\"app:/data/clip.mp4\" width=32 height=32", 1),
+    ] {
+        let source = format!("component App:\n  view:\n    {element}\n");
+        fs::write(dir.join("app.contract"), source).unwrap();
+        let compiled = super::compile_presented_app(dir, None).unwrap();
+        let selected = super::select_for_plan(&compiled.plan, &config, true);
+        let readers = super::host_sources(&selected, dir, false)
+            .iter()
+            .filter(|p| p.ends_with("ExactAppFiles.swift"))
+            .count();
+        assert_eq!(readers, expected, "{element}");
+    }
+}
+
+#[test]
 fn video_controls_require_a_dedicated_development_host() {
     let temp = tempfile::tempdir().unwrap();
     let dir = temp.path();
@@ -106,7 +134,7 @@ fn video_controls_require_a_dedicated_development_host() {
 }
 
 #[test]
-fn origin_build_reports_audio_and_only_the_videos_that_request_controls() {
+fn origin_build_reports_unsupported_media_and_field_submits() {
     let dir = tempfile::tempdir().unwrap();
     fs::write(
         dir.path().join("app.contract"),
@@ -116,12 +144,18 @@ collection clips: Clip key id origin:
 
 component App:
   state shown = false
+  state draft = ""
+  action send:
+    draft = ""
   view:
     column:
       audio "assets/song.mp3" controls=true
       video "assets/clip.mp4" controls=false
       video "assets/clip.mp4" controls=shown
       video "assets/clip.mp4" controls=true
+      input bind=draft submit=send aria-label="Draft"
+      input bind=draft aria-label="Preview"
+      input bind=draft submit=send aria-label="Reply"
       list virtualized=true height=160 estimated-item-height=40:
         for c in clips:
           row height=40:
@@ -132,7 +166,7 @@ component App:
     let Err(super::BuildError::Presentation(failure)) =
         super::compile_presented_app(dir.path(), None)
     else {
-        panic!("the Origin build must refuse unsupported media before packaging");
+        panic!("the Origin build must refuse unsupported controls before packaging");
     };
     let sites = |key| {
         failure
@@ -145,6 +179,7 @@ component App:
     };
     assert_eq!(sites("node.Audio"), 1);
     assert_eq!(sites("host.macos.video-controls"), 2);
+    assert_eq!(sites("host.macos.field-submit"), 2);
 }
 
 #[cfg(target_os = "macos")]
@@ -355,6 +390,46 @@ fn bundle_plan_keeps_source_and_delivery_digests_distinct() {
 
 #[cfg(target_os = "macos")]
 #[test]
+fn delivery_records_the_host_features_a_plan_selects() {
+    let mut config = super::MacosAppConfig::defaults_for("linked");
+    let features = |source: &str, config: &super::MacosAppConfig| {
+        let plan = contract::compile(source).unwrap();
+        let selected = crate::select::select_for_plan(&plan, config, true);
+        crate::links::updates::host_features(&selected, &plan)
+    };
+    let has = |list: &[String], name: &str| list.iter().any(|n| n == name);
+    let text = features("component App:\n  view:\n    text \"Hello\"\n", &config);
+    let tooltip = features(
+        "component App:\n  view:\n    text \"Hello\" title=\"Greeting\"\n",
+        &config,
+    );
+    assert!(has(&tooltip, "tooltips") && !has(&text, "tooltips"));
+    for build in ["core.development", "core.debug_info", "styled_measure"] {
+        assert!(!has(&text, build) && !has(&tooltip, build), "{build}");
+    }
+
+    // A pan handler needs the engine's presentation table, which pointer input alone lacks.
+    let pointer = |event: &str, arguments: &str| {
+        let source = format!(
+            "component App:\n  state n = 0\n  action track({arguments}):\n    n = n + 1\n  view:\n    column width=200 height=200 {event}=track:\n      text \"Hello\"\n"
+        );
+        features(&source, &config)
+    };
+    let press = pointer("pointerdown", "");
+    let pan = pointer("pan", "dx: number, dy: number");
+    assert!(has(&press, "pointer") && has(&pan, "pointer"));
+    let tables = |list: &[String]| list.iter().filter(|n| n.starts_with("tables.")).count();
+    assert!(tables(&pan) > tables(&press), "{pan:?} {press:?}");
+
+    // A native store answers calls that the bytecode of a build without it must implement.
+    assert!(!has(&text, "store"));
+    config.store = true;
+    let stored = features("component App:\n  view:\n    text \"Hello\"\n", &config);
+    assert!(has(&stored, "store"), "{stored:?}");
+}
+
+#[cfg(target_os = "macos")]
+#[test]
 fn seeded_swift_bundle_plan_decoder() {
     use std::process::Command;
 
@@ -377,9 +452,7 @@ fn seeded_swift_bundle_plan_decoder() {
     }
     let resources = dir.path().join("Resources");
     fs::create_dir(&resources).unwrap();
-    compiled
-        .stage(dir.path(), dir.path(), &config, dedicated.vectors)
-        .unwrap();
+    compiled.stage(dir.path(), dir.path(), &config).unwrap();
     assert_eq!(
         fs::read(resources.join("vectors.bin")).unwrap(),
         exact_vector::bake_uikit(&compiled.plan).unwrap()
@@ -601,18 +674,23 @@ fn missing_native_features_prevent_reuse() {
     assert!(!host.archive_plan.delivery_check);
     assert!(host.archive_plan.appkit_host);
     assert!(host.capabilities().contains("core.bound_path"));
+    assert!(host.capabilities().contains("core.select_control"));
     assert!(host.capabilities().contains("vector_metrics"));
     let mut app = host.clone();
     app.dialog_commands = false;
     assert!(app.capabilities().is_subset(&host.capabilities()));
     app.prepare_editor = true;
     app.archive_plan.clipboard_writer = true;
+    app.archive_plan.mac_table = true;
     let missing = app
         .capabilities()
         .difference(&host.capabilities())
         .copied()
         .collect::<Vec<_>>();
-    assert_eq!(missing, ["core.clipboard_writer", "prepare_editor"]);
+    assert_eq!(
+        missing,
+        ["core.clipboard_writer", "core.mac_table", "prepare_editor"]
+    );
 }
 
 #[test]
@@ -768,6 +846,136 @@ fn seeded_macos_account_selects_one_archive_and_its_own_startup() {
             // Drop the hooks from the account build or leak them into another product.
             selected.account = if expected { None } else { account.clone() };
             assert!(!matches(&selected), "{name}");
+        }
+    }
+}
+
+#[test]
+fn seeded_macos_capture_entitlements_remain_independent_of_apple_sign_in() {
+    let mut packages = super::local::Packages::default();
+    for camera in [false, true] {
+        for microphone in [false, true] {
+            packages.purposes.clear();
+            let mut keys = String::new();
+            if camera {
+                packages
+                    .purposes
+                    .insert("NSCameraUsageDescription".into(), "Scan".into());
+                keys.push_str("<key>com.apple.security.device.camera</key><true/>");
+            }
+            if microphone {
+                packages
+                    .purposes
+                    .insert("NSMicrophoneUsageDescription".into(), "Record".into());
+                keys.push_str("<key>com.apple.security.device.audio-input</key><true/>");
+            }
+            packages.apple_sign_in = false;
+            assert_eq!(
+                crate::plist::module_entitlements(&packages),
+                format!(
+                    r#"<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><dict>{keys}</dict></plist>"#
+                )
+            );
+            packages.apple_sign_in = true;
+            let xml = crate::plist::module_entitlements(&packages);
+            assert!(xml.contains(&keys));
+            assert_eq!(xml.matches("com.apple.developer.applesignin").count(), 1);
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn seeded_macos_apple_sign_in_requires_external_signing_before_staging() {
+    let app = tempfile::tempdir().unwrap();
+    let root = app.path();
+    let module = root.join("modules/probe");
+    fs::create_dir_all(module.join("macos")).unwrap();
+    fs::write(module.join("macos/Probe.swift"), "").unwrap();
+    fs::write(
+        module.join("module.contract"),
+        "module:\n  requires signin.apple\n  async read() -> string\n",
+    )
+    .unwrap();
+    let manifest = root.join("app.json");
+    let approved = r#"{"app":{"id":"test.probe","name":"Probe"},"packages":["local/probe"],"grants":["signin.apple"]}"#;
+    fs::write(&manifest, approved).unwrap();
+    let entry = root.join("app.contract");
+    fs::write(&entry, "component App:\n  view:\n    text \"Hello\"\n").unwrap();
+
+    // A file in place of the output directory stops admitted builds before Xcode.
+    let build = |release, unsigned, signing_identity| {
+        super::build_app(
+            root,
+            &super::MacosBuildOptions {
+                release,
+                unsigned,
+                signing_identity,
+                out_dir: Some(entry.clone()),
+                ..Default::default()
+            },
+        )
+        .unwrap_err()
+    };
+    let staging = build(false, false, None);
+    assert!(staging.contains("app.contract/work"), "{staging}");
+    let mut unused: serde_json::Value = serde_json::from_str(approved).unwrap();
+    unused["host"]["macos"]["resources"] = serde_json::json!([
+        {"from":"missing.txt", "to":"Resources/hello.txt"}
+    ]);
+    fs::write(&manifest, unused.to_string()).unwrap();
+    let plan = || {
+        let mut result = serde_json::json!({});
+        let mut blockers = Vec::new();
+        super::record_signing_plan(&mut result, root, true, &mut blockers).unwrap();
+        assert!(blockers.is_empty());
+        result
+    };
+    assert!(plan().get("entitlements").is_none());
+    fs::write(
+        &entry,
+        r#"use read from "local/probe"
+component App:
+  mutation answer as shape string
+  action start:
+    send answer = read()
+  view:
+    button "Read" press=start
+"#,
+    )
+    .unwrap();
+    fs::write(&manifest, approved.replace("\"signin.apple\"", "")).unwrap();
+    let missing = build(false, false, None);
+    assert!(
+        missing.contains("[manifest-grant-missing]") && missing.contains("signin.apple"),
+        "{missing}"
+    );
+
+    fs::write(&manifest, approved).unwrap();
+    let result = plan();
+    let xml = result["entitlements"].as_str().unwrap();
+    assert!(xml.contains(
+        "<key>com.apple.developer.applesignin</key><array><string>Default</string></array>"
+    ));
+    assert_eq!(xml.matches("<key>").count(), 1);
+    for release in [false, true] {
+        assert_eq!(build(release, true, None), staging);
+    }
+    for why in [
+        build(false, false, None),
+        build(true, false, None),
+        build(true, false, Some("Example".into())),
+        super::build_or_stamp_dev_host(root, &entry).unwrap_err(),
+    ] {
+        for detail in [
+            "--unsigned",
+            "provisioning profile",
+            "Mac development",
+            "Mac App Store",
+            "Developer ID",
+            r#"com.apple.developer.applesignin = ["Default"]"#,
+        ] {
+            assert!(why.contains(detail), "{why}");
         }
     }
 }

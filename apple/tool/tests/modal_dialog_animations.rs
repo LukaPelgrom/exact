@@ -27,6 +27,8 @@
 
 #[path = "navigation/applier_helpers.rs"]
 mod applier_helpers;
+#[path = "alerts/sheet_return.rs"]
+mod sheet_return;
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -572,7 +574,7 @@ fn modal_and_dialog_animation_races_retention_and_back_guards() -> exact_apple_t
     // W1 seed 3b: reverting ModalChain.present stall handling to drop tracking and strip
     // viewControllers on a still-presented controller MUST fail reorder_revert_race.
     let modal_reorder_seed_src = modal_src.replacen(
-        "          if nav.presentingViewController == nil {\n            if registered != nil {\n              navigation.removeValue(forKey: item.group)\n              outlets.removeValue(forKey: item.group)\n              reportedBounds.removeValue(forKey: item.group)\n              onDisplaced?(item.group, nav)\n            }\n            nav.setViewControllers([], animated: false)\n          }\n          for group in shown[kept...] where !next.contains(group) && navigation[group] != nil {\n            next.append(group)\n          }",
+        "          if nav.presentingViewController == nil {\n            if registered != nil {\n              navigation.removeValue(forKey: item.group)\n              outlets.removeValue(forKey: item.group)\n              reportedBounds.removeValue(forKey: item.group)\n              onDisplaced?(item.group, nav)\n            }\n            nav.setViewControllers([], animated: false)\n          }\n          shown[kept...].forEach(keep)",
         "          if registered != nil {\n            navigation.removeValue(forKey: item.group)\n            outlets.removeValue(forKey: item.group)\n            reportedBounds.removeValue(forKey: item.group)\n          }\n          nav.setViewControllers([], animated: false)",
         1,
     );
@@ -608,7 +610,7 @@ fn modal_and_dialog_animation_races_retention_and_back_guards() -> exact_apple_t
     // W1 seed 3e: reverting ModalChain.dispose() to retire(keeping: []) MUST fail
     // dispose_modal_chain by leaving zombie modals after ModalChain deallocates.
     let modal_dispose_seed_src = modal_src.replacen(
-        "  func dispose() {\n    dismissEpoch &+= 1\n    dismissalOwners.removeAll()\n    let active = Array(navigation.values) + retiring + displaced.map(\\.nav)\n    (navigation, outlets, order, reportedBounds) = ([:], [:], [], [:])\n    (retiring, displaced) = ([], [])\n    (boundsUpdatePending, pendingAnimated, needsEntryReconcile) = (false, false, false)\n    dismissDetached(active)\n  }",
+        "  func dispose() {\n    dismissEpoch &+= 1\n    dismissalOwners.removeAll()\n    let active = Array(navigation.values) + retiring + displaced.map(\\.nav)\n    (navigation, outlets, order, reportedBounds) = ([:], [:], [], [:])\n    (retiring, displaced) = ([], [])\n    heldSheetLayout = nil\n    (boundsUpdatePending, pendingAnimated, needsEntryReconcile) = (false, false, false)\n    dismissDetached(active)\n  }",
         "  func dispose() { retire(keeping: []) }",
         1,
     );
@@ -983,9 +985,8 @@ fn modal_and_dialog_animation_races_retention_and_back_guards() -> exact_apple_t
     let dialog_posted_barrier_seed =
         build_dialog_seed("dialog-posted-barrier-seed", &dialog_posted_seed_src)?;
 
-    // W1 seed 7a: dropping `if retiringDialog(next) { break }` in Navigation.swift
-    // modalPresenter() MUST fail modal_skips_retiring_dialog.
-    let cross_nav_seed_src = nav_src.replacen("      if retiringDialog(next) { break }\n", "", 1);
+    // W1 seed 7a lets a retiring dialog become the modal presenter.
+    let cross_nav_seed_src = nav_src.replacen(", !retiringDialog(next)", "", 1);
     assert_ne!(
         cross_nav_seed_src, nav_src,
         "W1 seed 7a modalPresenter dialog check anchor missed"

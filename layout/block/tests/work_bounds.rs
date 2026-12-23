@@ -586,6 +586,71 @@ fn capped_column_work(operation: Operation, align_items: AlignItems) {
 }
 
 #[test]
+fn tentative_float_origins_do_not_restart_the_whole_margin_chain() {
+    for depth in [8, 32] {
+        for padding in [true, false] {
+            let mut tree = SimpleTree::default();
+            let root = tree.insert(None, block());
+            tree.insert(
+                Some(root),
+                BoxStyle {
+                    float: FloatSide::Left,
+                    ..sized(30., 30.)
+                },
+            );
+            let mut parent = root;
+            for _ in 0..depth {
+                let mut style = block();
+                if padding {
+                    style.padding[0] = LengthValue::Px(1.);
+                } else {
+                    tree.insert(Some(parent), sized(20., 1.));
+                }
+                parent = tree.insert(Some(parent), style);
+            }
+            tree.insert(Some(parent), sized(10., 16.));
+            let mut job = session(tree);
+            let (id, work) = measure(&mut job, root, Solver::Block, 100, Operation::Clearance);
+            assert_eq!(job.arena().get(id).size.height, px((depth + 16).max(30)));
+            assert!(work.questions <= 16 * depth as u32 + 16, "{work:?}");
+            assert!(work.peak_questions <= SLICE);
+        }
+    }
+}
+
+#[test]
+fn cleared_empty_blocks_do_not_fork_the_remaining_margin_chain() {
+    for depth in [8, 16] {
+        let mut tree = SimpleTree::default();
+        let root = tree.insert(None, block());
+        tree.insert(
+            Some(root),
+            BoxStyle {
+                float: FloatSide::Left,
+                ..sized(1., 1.)
+            },
+        );
+        tree.insert(Some(root), sized(20., 2.));
+        let mut parent = root;
+        for i in 0..depth {
+            parent = tree.insert(Some(parent), block());
+            let mut empty = block();
+            empty.clear = ClearSide::Both;
+            // Distinct leading margins keep tentative origins from sharing a cache key.
+            empty.margin[0] = LengthValue::Px((1 << i) as f32);
+            empty.margin[2] = LengthValue::Px(100_000.);
+            tree.insert(Some(parent), empty);
+            tree.insert(Some(parent), sized(20., 1.));
+        }
+        let mut job = session(tree);
+        let (id, work) = measure(&mut job, root, Solver::Block, 100, Operation::Clearance);
+        assert_eq!(job.arena().get(id).size.height, px(2 + 100_001 * depth));
+        assert!(work.questions <= 16 * depth as u32 + 16, "{work:?}");
+        assert!(work.peak_questions <= SLICE);
+    }
+}
+
+#[test]
 fn clearance_floor_uses_only_the_existing_block_questions() {
     let operation = Operation::Clearance;
     // `nested`: the cleared block's one child holds the k blocks.
@@ -679,11 +744,10 @@ fn clearance_floor_uses_only_the_existing_block_questions() {
                     println!(
                         "clearance floor, nested {nested}, {n} descendants, seed {seeded}, edit {edited}: {reading:?}"
                     );
-                    // Each in-flow block is asked once provisionally and once
-                    // placed, again for each ancestor re-laid out when its
-                    // offset resolves: depth h costs 2(h + 1) questions.
-                    let depth = 1 + u32::from(nested);
-                    let bound = 2 * (depth + 1) * n + 16;
+                    // One float and two questions for the cleared box.
+                    // Padding ends the margin probe before any leaf. A nested
+                    // holder adds its hypothetical and placed margin probes.
+                    let bound = n + 3 + 2 * u32::from(nested);
                     if seeded {
                         assert!(reading.visits > bound, "seed stayed in bound: {reading:?}");
                     } else {
@@ -824,7 +888,7 @@ fn block_content_alignment_visits_each_record_once() {
 }
 
 #[test]
-fn scroll_geometry_visits_two_rectangles_per_in_flow_box() {
+fn scroll_geometry_visits_only_the_contributing_rectangles() {
     for (display, solver) in [
         (Display::Block, Solver::Block),
         (Display::Flex, Solver::Flex),
@@ -883,9 +947,12 @@ fn scroll_geometry_visits_two_rectangles_per_in_flow_box() {
                     // Placement can contribute a visual and a margin rectangle in a single step.
                     assert!(reading.peak_visits <= 2 * SLICE || seeded);
                     println!("{display:?} scroll {n}, seed {seeded}, edit {edited}: {reading:?}");
-                    // One extra contribution for grid tracks or a pending block end.
-                    let bound =
-                        2 * n + positioned + u32::from(solver == Solver::Grid || pending_end);
+                    // Grid measures flow once for its tracks and reachable overflow per item.
+                    let bound = if solver == Solver::Grid {
+                        n + positioned + 1
+                    } else {
+                        2 * n + positioned + u32::from(pending_end)
+                    };
                     let seed = 2 * (n + positioned);
                     assert_eq!(reading.visits, bound + if seeded { seed } else { 0 });
                     assert_eq!(

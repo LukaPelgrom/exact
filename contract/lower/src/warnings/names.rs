@@ -71,7 +71,7 @@ const FROM_CONTENT: &[&str] = &[
 
 /// The kind of control a `tag` element is, and whether its content names it; `None` for
 /// one that is no control. A written widget role makes any element one.
-fn kind(tag: &str, attrs: &[Attr]) -> Option<(&'static str, bool)> {
+pub(crate) fn kind(tag: &str, attrs: &[Attr]) -> Option<(&'static str, bool)> {
     Some(match tag {
         "button" => ("button", true),
         "link" => ("link", true),

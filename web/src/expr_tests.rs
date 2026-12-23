@@ -1181,9 +1181,9 @@ fn only_state_access_needs_the_page_slot_numbers() {
     let label = texts.next().unwrap().expr;
     let value = texts.next().unwrap().expr;
     assert_eq!(crate::expr::expr(&plan, label).unwrap(), r#""Counter""#);
-    assert!(plan.facts.slots.get().is_none());
+    assert!(plan.facts.reached.get().is_none());
     assert!(crate::expr::expr(&plan, value).unwrap().contains("s0"));
-    assert_eq!(plan.facts.slots.get().unwrap(), &[0]);
+    assert_eq!(plan.facts.reached.get().unwrap().slots, [0]);
 }
 
 #[test]
@@ -1208,7 +1208,7 @@ fn slot_numbers_follow_shared_initializers_and_skip_unread_state() {
     builder.derive("total", number, body);
     let compiled = builder.finish().unwrap();
     let plan = crate::plan::Plan::new(&compiled);
-    assert_eq!(crate::active::reached(&plan), [seed.0, left.0, right.0]);
+    assert_eq!(crate::resource::slots(&plan), [seed.0, left.0, right.0]);
 }
 
 #[test]

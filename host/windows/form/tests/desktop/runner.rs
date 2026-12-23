@@ -2,7 +2,7 @@
 use super::*;
 use std::{fs, io::Write, path::PathBuf};
 use windows::Win32::System::Threading::*;
-use windows_core::{Owned, HSTRING, PCWSTR, PWSTR};
+use windows_core::{HSTRING, PCWSTR};
 
 struct Fixture(PathBuf);
 
@@ -12,17 +12,9 @@ impl Drop for Fixture {
     }
 }
 
-struct Process(Owned<HANDLE>);
-
-impl Drop for Process {
-    fn drop(&mut self) {
-        unsafe {
-            if WaitForSingleObject(*self.0, 0) == WAIT_TIMEOUT {
-                let _ = TerminateProcess(*self.0, 1);
-            }
-        }
-    }
-}
+#[path = "../../../tests/desktop/process.rs"]
+mod process;
+use process::Process;
 
 #[test]
 #[ignore = "requires a signed-in Windows session for the editor and UI Automation"]
@@ -48,30 +40,7 @@ unsafe fn exercise(desktop: &HSTRING) -> Result<()> {
     .unwrap();
     drop(file);
     let start = |url: &str| -> Result<(Process, u32)> {
-        let wide = |s: &str| s.encode_utf16().chain([0]).collect::<Vec<_>>();
-        let mut command = wide(&format!("\"{exe}\" \"{}\" {url}", fixture.0.display()));
-        let mut name: Vec<_> = desktop.iter().copied().chain([0]).collect();
-        let startup = STARTUPINFOW {
-            cb: size_of::<STARTUPINFOW>() as u32,
-            lpDesktop: PWSTR(name.as_mut_ptr()),
-            ..Default::default()
-        };
-        let mut info = PROCESS_INFORMATION::default();
-        CreateProcessW(
-            &HSTRING::from(exe),
-            Some(PWSTR(command.as_mut_ptr())),
-            None,
-            None,
-            false,
-            Default::default(),
-            None,
-            PCWSTR::null(),
-            &startup,
-            &mut info,
-        )?;
-        let process = Process(Owned::new(info.hProcess));
-        CloseHandle(info.hThread)?;
-        Ok((process, info.dwProcessId))
+        process::start(desktop, exe, &format!(r#""{}" {url}"#, fixture.0.display()))
     };
     let close = |stage: &str, app: Process, hwnd, success| -> Result<()> {
         PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0))?;

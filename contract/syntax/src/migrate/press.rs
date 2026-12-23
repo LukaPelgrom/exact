@@ -41,7 +41,8 @@ pub(super) fn rewrite(src: &str, file: &File) -> Result<String, Vec<SyntaxError>
     Ok(after)
 }
 
-fn property(name: &str) -> Option<&'static str> {
+/// The property an active part spells for a retired press row.
+pub fn property(name: &str) -> Option<&'static str> {
     match name {
         "-exact-press-background-color" => Some("background-color"),
         "-exact-press-color" => Some("color"),

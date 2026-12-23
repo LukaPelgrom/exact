@@ -212,7 +212,7 @@ export async function refusalCases(browser, origin, profile, aborts, served) {
       saveVersion = cleanRefusal(error);
       return saveVersion === "the save's format is version 99; this build reads 5; fix: load a compatible save";
     });
-    // A save whose header holds the receipt as [f32; 2]: its type id is in the sentence, its name in the sidecar.
+    // A save whose header holds the receipt as [f32; 2]. A delivery's sentence has its type id, and the sidecar its name.
     const names = await (await fetch(`${origin}/names.json`)).json(), id = Object.keys(names).find(k => names[k] === 'Receipt');
     const save = Buffer.from(await call(page, 'save')), key = Buffer.alloc(8); key.writeBigUInt64LE(BigInt(id));
     const at = save.indexOf(Buffer.concat([Buffer.from([15]), key]));
@@ -220,7 +220,12 @@ export async function refusalCases(browser, origin, profile, aborts, served) {
     save[at + 22] = 9;
     let incompatible = '';
     await assert.rejects(call(page, 'load', [...save]), error => { incompatible = cleanRefusal(error); return true; });
-    assert.equal(incompatible, `type ${id} was saved in a shape it no longer has; register a migration; fix: load a compatible save`, 'an incompatible save names its type');
+    const reshaped = profile === 'development' ? '`Receipt` was saved in a shape it no longer has: field `pointer` (tag 0) is the first the save does not fit' : `type ${id} was saved in a shape it no longer has`;
+    assert.equal(incompatible, `${reshaped}; register a migration; fix: load a compatible save`, 'an incompatible save names its type, and its field where the build has names');
+    if (profile === 'release') {
+      const table = await (await fetch(`${origin}/refusals.json`)).json();
+      assert(!table.E0147, 'a published page omits the diagnostic that needs field names');
+    }
     const pastBytes = await page.evaluate(async () => {
       const { encode, input } = await import('/worker.mjs');
       return [...encode({ at: 0n, player: 0, kind: { name: 'Pressed', 0: 'right' } }, input)];
@@ -232,7 +237,7 @@ export async function refusalCases(browser, origin, profile, aborts, served) {
     });
     await page.close();
     const table = profile === 'release' ? await tableFetches(browser, origin, served, aborts) : 'the development build carries its sentences';
-    return { refusals: { loadEmpty, saveVersion, incompatible, badArg, pastInput, drawRange, atlas, circleRadius, contentMismatch }, receiptOverflow, table, incompatible: { id, name: names[id] } };
+    return { refusals: { loadEmpty, saveVersion, badArg, pastInput, drawRange, atlas, circleRadius, contentMismatch }, receiptOverflow, table, incompatible: { id, name: names[id], shown: incompatible } };
   } finally { if (!page.isClosed()) await page.close(); }
 }
 

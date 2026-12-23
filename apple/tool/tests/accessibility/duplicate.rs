@@ -10,6 +10,55 @@ use exact_apple_tool::{
 use std::{collections::BTreeMap, fs, path::Path};
 
 #[test]
+#[ignore = "reads the selected UIKit tab across hint-only revisions on a simulator"]
+fn projected_tab_hints_follow_the_selected_tab() -> Result<()> {
+    let out = tempfile::tempdir().map_err(|e| e.to_string())?;
+    let contract = out.path().join("app.contract");
+    let body = include_str!("duplicate-screen.contract");
+    fs::write(&contract, format!("fn stripCount() -> number = 3\n{body}"))?;
+    let product = build::build_app_core_from(
+        Options {
+            simulator: true,
+            development: true,
+            reference: false,
+        },
+        "tab-hints",
+        &contract,
+    )?;
+    let mut device = Simulator::named_for_automation(&format!("tab-hints-{}", std::process::id()))?;
+    device.install(&product)?;
+    let path = device.documents(&product)?.join("accessibility.json");
+    for seed in ["control", "omit-replacement"] {
+        let _ = fs::remove_file(&path);
+        let pid = device.start(
+            &product,
+            &[
+                "--accessibility-suite",
+                "--tab-hints",
+                "--applier-seed",
+                seed,
+            ],
+        )?;
+        let report = device.tree(&product, "accessibility.json", pid);
+        device.stop(pid)?;
+        let report = report?;
+        eprintln!("{report}");
+        if seed == "control" {
+            assert_eq!(report["failures"], serde_json::json!([]), "{report}");
+            assert_eq!(report["steps"].as_array().unwrap().len(), 3, "{report}");
+        } else {
+            assert_eq!(
+                report["failures"],
+                serde_json::json!(["wrong tab hint at step 1"]),
+                "{report}"
+            );
+            assert_eq!(report["steps"][1]["hint"], "Resumes your last session");
+        }
+    }
+    device.delete()
+}
+
+#[test]
 #[ignore = "reads the routed and plain iOS automation trees through XCTest"]
 fn tagged_buttons_have_one_native_scroll_path() -> Result<()> {
     super::hourly::catalogue(true)?;

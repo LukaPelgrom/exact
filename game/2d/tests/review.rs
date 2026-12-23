@@ -181,7 +181,7 @@ fn supplied_glyph_rgba_and_fractional_coverage_are_drawn() {
     };
     attach(&mut device, 0, [320, 320]).unwrap();
     let mut set = supplied(7, 10.0, 0.0);
-    for pixel in set.rgba.chunks_exact_mut(4) {
+    for pixel in set.rgba.as_chunks_mut::<4>().0 {
         pixel.copy_from_slice(&[255, 0, 0, 127]);
     }
     let mut sim = Sim::new::<InkGame>((), 1, Identity::default()).unwrap();

@@ -2,7 +2,6 @@
 //! its reader directly, so a product links only the readers its declarations use.
 use crate::sites::node_bindings;
 use crate::{Declaration, StyleLink};
-use alloc::borrow::Cow;
 use alloc::collections::BTreeMap;
 use alloc::{boxed::Box, format, string::String, vec::Vec};
 use core::cell::{Cell, OnceCell, RefCell};
@@ -145,7 +144,6 @@ pub type Gradient = alloc::sync::Arc<LinearFill>;
 #[derive(Default)]
 pub struct PaintInputs<'a> {
     pub shadows: &'a [ShadowLayer],
-    pub owned_shadows: Option<ShadowList>,
     pub background: [u32; 2],
     pub gradient: Option<Gradient>,
     /// One plus the schema colour role of the background and each physical side.
@@ -192,8 +190,8 @@ pub struct PaintInputs<'a> {
     pub press_opacity_to: Option<f32>,
     pub press_scale: Option<f32>,
     pub press_background_color: Option<[u32; 2]>,
-    /// Enter and exit tracks borrow a compiled list or own a dynamic result.
-    pub animations: [Cow<'a, [AnimEntry]>; 2],
+    /// Enter and exit tracks borrow the selected operation, including dynamic choices.
+    pub animations: [&'a [AnimEntry]; 2],
     pub scroll_edge_effect: u16,
     pub scroll_edge_hidden: u8,
 }
@@ -525,7 +523,7 @@ enum Source {
     Translate(u16, PaintField),
 }
 
-fn translate_kind(ordinal: u16) -> Option<PaintField> {
+pub(super) fn translate_kind(ordinal: u16) -> Option<PaintField> {
     use crate::vocab::StyleId;
     match ordinal {
         x if x == StyleId::Translate as u16 => Some(PaintField::Translate),
@@ -1047,10 +1045,12 @@ fn may_read_body(p: &Plan, b: BindingsRow) -> bool {
 }
 
 fn parse_literal_op(rows: &PaintRows, p: &Plan, b: &BindingsRow, v: &Value) -> Option<Op> {
+    // Keep a number token’s name so the parser can distinguish it from numeric text.
     let token = v
         .as_str()
-        .and_then(|s| crate::theme::any_token(p, s))
-        .map(Value::str);
+        .and_then(|s| crate::theme::entry(p, s))
+        .filter(|row| row.kind != 2)
+        .map(|row| Value::str(p.str(row.value)));
     let value = token.as_ref().unwrap_or(v);
     rows.metric
         .and_then(|(m, col)| m(p, b, value, col))
@@ -1153,8 +1153,8 @@ fn read<'a, const BOUND: bool>(
             Op::Shadows(s) => (s.read)(s, &mut out),
             #[cfg(not(exact_core_no_std))]
             Op::Transition(list) => out.transition = Some(list),
-            Op::Anims(a) => out.animations[usize::from(a.is_exit())] = Cow::Borrowed(a.entries()),
-            Op::ClearAnims(exit) => out.animations[usize::from(*exit)] = Cow::Borrowed(&[]),
+            Op::Anims(a) => out.animations[usize::from(a.is_exit())] = a.entries(),
+            Op::ClearAnims(exit) => out.animations[usize::from(*exit)] = &[],
             Op::Empty => {}
         }
     }
@@ -1165,61 +1165,43 @@ type Literal<'a> = exact_core::style_ir::literal::Literal<'a>;
 
 #[path = "paint_choices.rs"]
 mod choice;
+use crate::StyleWrite;
 use choice::{Choices, Keys};
 
 impl crate::BoundStyle for (Keys, Choices) {
-    fn publish(
-        &self,
-        _: &Plan,
-        _: Option<&PaintRows>,
-        turn: &mut Turn<'_>,
-        site: SlotId,
-        field: Field,
-        value: &Value,
-        _: &mut Vec<String>,
-        _: u32,
-    ) -> Result<(), CoreFault> {
-        let Field::HostStyle(field) = field else {
+    fn publish(&self, value: &Value, write: StyleWrite<'_, '_>) -> Result<(), CoreFault> {
+        let Field::HostStyle(field) = write.field else {
             return Err(CoreFault::InvalidPlan);
         };
         let index = self.0.index(&self.1, value).ok_or(CoreFault::InvalidPlan)?;
-        turn.set_style_choice(site, field, index)
+        write.turn.set_style_choice(write.site, field, index)
     }
 }
 
 struct DynamicChoice(BindingsRow);
 
 impl crate::BoundStyle for DynamicChoice {
-    fn publish(
-        &self,
-        plan: &Plan,
-        paint: Option<&PaintRows>,
-        turn: &mut Turn<'_>,
-        site: SlotId,
-        field: Field,
-        value: &Value,
-        journal: &mut Vec<String>,
-        view: u32,
-    ) -> Result<(), CoreFault> {
-        let Field::HostStyle(ordinal) = field else {
+    fn publish(&self, value: &Value, write: StyleWrite<'_, '_>) -> Result<(), CoreFault> {
+        let Field::HostStyle(ordinal) = write.field else {
             return Err(CoreFault::InvalidPlan);
         };
+        let paint = write.paint.ok_or(CoreFault::InvalidPlan)?;
         if let Some(kind) = translate_kind(ordinal) {
-            return paint.ok_or(CoreFault::InvalidPlan)?.publish_translate(
-                plan,
+            return paint.publish_translate(
+                write.plan,
                 &self.0,
                 ordinal,
                 kind,
                 value,
-                turn,
-                site,
-                Some((journal, view)),
+                write.turn,
+                write.site,
+                Some((write.journal, write.view)),
             );
         }
         let idx = paint
-            .and_then(|rows| rows.intern_binding(plan, &self.0, value))
+            .intern_binding(write.plan, &self.0, value)
             .ok_or(CoreFault::InvalidPlan)?;
-        turn.set_style_choice(site, ordinal, idx)
+        write.turn.set_style_choice(write.site, ordinal, idx)
     }
 }
 
@@ -1394,7 +1376,14 @@ impl<'a> Reader<'a> {
             size,
             row,
         };
-        (paint.read)(paint, self.plan, declaration, basis)
+        let input = (paint.read)(paint, self.plan, declaration, basis);
+        #[cfg(exact_positions)]
+        if let Some(offset) = self.core.position(row.id) {
+            let mut input = input?;
+            input.translate = Some(offset);
+            return Some(input);
+        }
+        input
     }
 }
 

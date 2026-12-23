@@ -33,18 +33,9 @@ fn svg_sites(plan: &Plan) -> BTreeSet<u32> {
         .collect()
 }
 
-/// Evaluates the per-feature Tier-2 build promotion predicate across `plan`, optionally
-/// skipping vector subtree nodes in `skip_nodes` (or built-in `Svg` subtrees when `None`).
-pub fn promotions_skipping(plan: &Plan, skip_nodes: Option<&BTreeSet<u32>>) -> Vec<Tier2Promotion> {
-    match skip_nodes {
-        Some(skip) => exact_core_plan::tier2_text_promotions(plan, skip),
-        None => exact_core_plan::tier2_text_promotions(plan, &svg_sites(plan)),
-    }
-}
-
-/// Evaluates the shared Tier-2 build promotion predicate for `plan`.
+/// SVG subtrees use the vector renderer and do not select inline text layout.
 pub fn plan_tier2_text_promotions(plan: &Plan) -> Vec<Tier2Promotion> {
-    promotions_skipping(plan, None)
+    exact_core_plan::tier2_text_promotions(plan, &svg_sites(plan))
 }
 
 /// Whether `plan` promotes to Tier-2 inline text (`LLP 1186.003` D1).

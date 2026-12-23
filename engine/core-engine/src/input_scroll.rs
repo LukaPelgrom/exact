@@ -1,7 +1,6 @@
 //! Scroll and observation handling for `CoreEngine` (split from `input.rs` to stay under the
 //! 1,500-line source cap).
 use super::*;
-use exact_core::SlotId;
 use exact_core_plan::lists::WindowTarget;
 use exact_plan::EventKind::{Reachend, Reachstart, Scroll, Scrollend};
 
@@ -29,7 +28,7 @@ where
         owner: u32,
         generation: u32,
         index: usize,
-        key: &str,
+        key: &exact_core_plan::lists::program::RowKey,
     ) -> Option<(u32, u32)> {
         let session = self.session.as_ref()?;
         let reader = session.reader();
@@ -52,7 +51,7 @@ where
                 continue;
             }
             let node = reader.number(button)?;
-            if value.as_str() != Some(key)
+            if !key.matches(value)
                 || self.view.slot_inert(&reader, button)
                 || self.view.slot_disabled(&reader, button)
                 || self.covers(button, node)
@@ -110,6 +109,13 @@ where
     #[cfg(feature = "display-list-seek")]
     pub fn deliver_list_seeks(&mut self) {
         self.window.display_list_seek = true;
+    }
+
+    /// Read the list anchor after measuring the rows in the current window.
+    #[cfg(feature = "display-list-seek")]
+    pub fn display_list_offset(&self, node: u32) -> Option<f64> {
+        let (session, id) = self.mounted_node(node)?;
+        Some(session.observed_window_position(id)?.0)
     }
 
     /// Resolve a keyed row in the current scene, including an enclosing row

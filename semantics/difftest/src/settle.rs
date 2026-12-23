@@ -113,16 +113,13 @@ pub(crate) fn expand(script: &mut Scripted, plan: Option<&exact_plan::Plan>) -> 
                     _ => unreachable!("the test parser accepts only scalar clock-until literals"),
                 };
                 let got = crate::state_path::value(&plan, &lines, &path);
-                if got != Some(want.as_str()) {
-                    let got = got.unwrap_or("<not printed>");
-                    let shown = got
-                        .strip_prefix('n')
-                        .filter(|hex| hex.len() == 16)
-                        .and_then(|hex| u64::from_str_radix(hex, 16).ok())
-                        .map_or_else(
-                            || got.to_string(),
-                            |bits| exact_core_eval::format_number(f64::from_bits(bits)),
-                        );
+                if !got
+                    .as_deref()
+                    .is_some_and(|got| crate::state_path::matches_literal(got, &want))
+                {
+                    let got = got.as_deref().unwrap_or("<not printed>");
+                    let shown = crate::property::number(got)
+                        .map_or_else(|| got.to_string(), exact_core_eval::format_number);
                     script.delivery.stopped = Some((
                         span,
                         "clock until (not met)".into(),

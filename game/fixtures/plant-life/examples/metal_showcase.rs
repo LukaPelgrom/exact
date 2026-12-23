@@ -14,12 +14,12 @@ fn main() {
 
 #[cfg(target_os = "macos")]
 fn main() {
-    use exact_game_core::{
-        data, Inbound, InputEvent, InputKind, Player, Settings, Sim, Size, View, ViewId,
-    };
+    use exact_game_core::{InputEvent, InputKind, Player, Settings, Sim, Size, View, ViewId};
     use exact_game_plant_life::drawn::{ViewStyle, VisualLook, STYLE};
     use exact_game_plant_life::window::{self, Windowed};
-    use exact_game_plant_life::{Args, Command, COMMAND, IDENTITY, SEED};
+    use exact_game_plant_life::{
+        Args, Command, GardenClock, Sky, Weather, COMMAND, IDENTITY, SEED,
+    };
     use exact_game_render_core::{Renderer, ShaderKeys};
     use exact_gpu_device::{
         Capabilities, Command as GpuCmd, Device, Format, Frame, Handle, PresentTarget, ReplyBody,
@@ -107,46 +107,50 @@ fn main() {
     let mut sub = 1u64;
     create_target(&mut metal, &mut sub);
 
-    let send_cmd = |sim: &mut Sim, cmd: Command| {
+    fn send_cmd(sim: &mut Sim, cmd: Command) {
+        sim.send(COMMAND, cmd).unwrap();
+    }
+    fn send_style(sim: &mut Sim, look: VisualLook) {
+        let style = ViewStyle {
+            look: look as u8,
+            closeup: false,
+        };
+        sim.send(STYLE, style).unwrap();
+    }
+    fn input(sim: &mut Sim, kind: InputKind) {
         sim.input(InputEvent {
             at: sim.tick(),
             player: Player(0),
-            kind: InputKind::Message(Inbound {
-                topic: COMMAND.into(),
-                payload: data::encode(&cmd),
-            }),
+            kind,
         })
         .unwrap();
-    };
-    let send_style = |sim: &mut Sim, style: ViewStyle| {
-        sim.input(InputEvent {
-            at: sim.tick(),
-            player: Player(0),
-            kind: InputKind::Message(Inbound {
-                topic: STYLE.into(),
-                payload: data::encode(&style),
-            }),
-        })
-        .unwrap();
-    };
-    let tap = |sim: &mut Sim, action: &str| {
-        sim.input(InputEvent {
-            at: sim.tick(),
-            player: Player(0),
-            kind: InputKind::Pressed(action.into()),
-        })
-        .unwrap();
-    };
+    }
+    fn walk(sim: &mut Sim, direction: [f32; 2], steps: u64, rest: u64) {
+        input(sim, InputKind::Axis("move".into(), direction));
+        sim.step(steps);
+        input(sim, InputKind::Axis("move".into(), [0.0, 0.0]));
+        sim.step(rest);
+    }
+
+    fn set_time(sim: &mut Sim, seconds: u64) {
+        sim.edit(|w| w.resource_mut::<GardenClock>().away = seconds * 30);
+    }
+
+    fn set_weather(sim: &mut Sim, sky: Sky, seconds: u64) {
+        sim.edit(|w| {
+            let mut weather = w.resource_mut::<Weather>();
+            weather.sky = sky;
+            w.resource_mut::<GardenClock>().away = seconds * 30;
+        });
+    }
 
     // Plant several plots around the starting garden so screenshots show rich multi-stage crops + fruit!
-    let plant_demo = |sim: &mut Sim| {
+    fn plant_demo(sim: &mut Sim) {
         // Give player coins and buy several crop seeds, walk and plant a vibrant patch
         sim.edit(|w| {
             let mut farm = w.resource_mut::<exact_game_plant_life::Farm>();
             farm.coins = 50_000;
-            for k in 0..8 {
-                farm.seeds[k] = 5;
-            }
+            farm.seeds[..8].fill(5);
             farm.held = Some(0);
         });
         let offsets = [
@@ -161,20 +165,7 @@ fn main() {
         ];
         for (i, (dir, kind)) in offsets.into_iter().enumerate() {
             if i > 0 {
-                sim.input(InputEvent {
-                    at: sim.tick(),
-                    player: Player(0),
-                    kind: InputKind::Axis("move".into(), dir),
-                })
-                .unwrap();
-                sim.step(14);
-                sim.input(InputEvent {
-                    at: sim.tick(),
-                    player: Player(0),
-                    kind: InputKind::Axis("move".into(), [0.0, 0.0]),
-                })
-                .unwrap();
-                sim.step(6);
+                walk(sim, dir, 14, 6);
             }
             send_cmd(sim, Command::Hold(kind));
             sim.step(1);
@@ -203,52 +194,34 @@ fn main() {
                 });
         });
         // Walk back near the middle of the planted plots and trigger a water droplet burst
-        sim.input(InputEvent {
-            at: sim.tick(),
-            player: Player(0),
-            kind: InputKind::Axis("move".into(), [-1.0, -0.4]),
-        })
-        .unwrap();
-        sim.step(16);
-        sim.input(InputEvent {
-            at: sim.tick(),
-            player: Player(0),
-            kind: InputKind::Axis("move".into(), [0.0, 0.0]),
-        })
-        .unwrap();
-        sim.step(4);
-    };
+        walk(sim, [-1.0, -0.4], 16, 4);
+    }
 
     plant_demo(&mut sim);
 
-    let capture = |name: &str,
-                   metal: &mut MetalDevice,
-                   renderer: &mut Renderer,
-                   sim: &mut Sim,
-                   view: &mut View,
-                   sub: &mut u64| {
+    let mut capture = |name: &str, sim: &mut Sim| {
         // Warm 2 frames so textures/particles settle, then readback frame 3
         for step in 0..3 {
-            renderer.advance(sim, &mut [view], 1, &Settings::default());
+            renderer.advance(sim, &mut [&mut view], 1, &Settings::default());
             let texture = Handle::new(0, metal.generation());
             let mut frame = renderer.frame(
                 sim,
-                view,
+                &view,
                 1.0,
                 PresentTarget::Surface {
                     surface: SURFACE,
                     texture,
                 },
             );
-            let read_id = *sub;
+            let read_id = sub;
             if step == 2 {
                 frame.commands.push(GpuCmd::ReadTexture {
                     texture,
                     into: read_id,
                 });
             }
-            let id = SubmissionId(*sub);
-            *sub += 1;
+            let id = SubmissionId(sub);
+            sub += 1;
             metal.submit(id, &frame);
             let mut pixels: Option<Vec<u8>> = None;
             let mut committed = false;
@@ -282,113 +255,39 @@ fn main() {
 
     // 1. Daytime Art Pass (garden + 2m soil grid + fence + Sam's Seeds stall + barrel + HUD bars)
     send_cmd(&mut sim, Command::Water);
-    capture(
-        "01-daytime-art-pass.png",
-        &mut metal,
-        &mut renderer,
-        &mut sim,
-        &mut view,
-        &mut sub,
-    );
+    capture("01-daytime-art-pass.png", &mut sim);
 
     // 2. Deep Midnight (00:00) with real clustered lantern & stall point lights + glowing fireflies
-    sim.edit(|w| {
-        w.resource_mut::<exact_game_plant_life::GardenClock>().away = 440 * 30;
-    });
+    set_time(&mut sim, 440);
     sim.step(3);
-    capture(
-        "02-night-lanterns-fireflies.png",
-        &mut metal,
-        &mut renderer,
-        &mut sim,
-        &mut view,
-        &mut sub,
-    );
+    capture("02-night-lanterns-fireflies.png", &mut sim);
 
     // 3. Rain/Storm weather with 3D wind-angled rain streaks + mutated glowing crops
-    sim.edit(|w| {
-        let mut weather = w.resource_mut::<exact_game_plant_life::Weather>();
-        weather.sky = exact_game_plant_life::Sky::Storm;
-        let mut clock = w.resource_mut::<exact_game_plant_life::GardenClock>();
-        // Bring back to overcast daytime for crisp storm visibility
-        clock.away = 120 * 30;
-    });
+    // Bring back to overcast daytime for crisp storm visibility
+    set_weather(&mut sim, Sky::Storm, 120);
     sim.step(4);
-    capture(
-        "03-storm-rain-mutations.png",
-        &mut metal,
-        &mut renderer,
-        &mut sim,
-        &mut view,
-        &mut sub,
-    );
+    capture("03-storm-rain-mutations.png", &mut sim);
 
     // 4. Golden Hour preset with warm low sun, dusk horizon glow, and drifting pollen
-    sim.edit(|w| {
-        let mut weather = w.resource_mut::<exact_game_plant_life::Weather>();
-        weather.sky = exact_game_plant_life::Sky::Clear;
-        let mut clock = w.resource_mut::<exact_game_plant_life::GardenClock>();
-        clock.away = 285 * 30;
-    });
-    send_style(
-        &mut sim,
-        ViewStyle {
-            look: VisualLook::GoldenHour as u8,
-            closeup: false,
-        },
-    );
+    set_weather(&mut sim, Sky::Clear, 285);
+    send_style(&mut sim, VisualLook::GoldenHour);
     sim.step(2);
-    capture(
-        "04-golden-hour-pollen.png",
-        &mut metal,
-        &mut renderer,
-        &mut sim,
-        &mut view,
-        &mut sub,
-    );
+    capture("04-golden-hour-pollen.png", &mut sim);
 
     // 5. Storybook preset with painterly Fresnel rim & edge outline
-    sim.edit(|w| {
-        w.resource_mut::<exact_game_plant_life::GardenClock>().away = 120 * 30;
-    });
-    send_style(
-        &mut sim,
-        ViewStyle {
-            look: VisualLook::Storybook as u8,
-            closeup: false,
-        },
-    );
+    set_time(&mut sim, 120);
+    send_style(&mut sim, VisualLook::Storybook);
     sim.step(2);
-    capture(
-        "05-storybook-look.png",
-        &mut metal,
-        &mut renderer,
-        &mut sim,
-        &mut view,
-        &mut sub,
-    );
+    capture("05-storybook-look.png", &mut sim);
 
     // 6. Native Metal HUD Shop overlay panel open (Art Pass)
-    send_style(
-        &mut sim,
-        ViewStyle {
-            look: VisualLook::ArtPass as u8,
-            closeup: false,
-        },
-    );
-    tap(&mut sim, "shop");
+    send_style(&mut sim, VisualLook::ArtPass);
+    input(&mut sim, InputKind::Pressed("shop".into()));
     sim.step(2);
-    capture(
-        "06-hud-shop-panel.png",
-        &mut metal,
-        &mut renderer,
-        &mut sim,
-        &mut view,
-        &mut sub,
-    );
+    capture("06-hud-shop-panel.png", &mut sim);
 
     // --- Head-to-Head Plant Life GPU Frame Timing: Direct Metal vs wgpu ---
-    tap(&mut sim, "close");
+    input(&mut sim, InputKind::Pressed("close".into()));
     sim.step(2);
     let metal_ms = bench_device(&mut metal, &mut renderer, &mut sim, &mut view, &mut sub);
 

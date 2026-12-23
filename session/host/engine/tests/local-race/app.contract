@@ -1,0 +1,6 @@
+component App:
+  mutation reply as shape string
+  action start:
+    send reply = load()
+  view:
+    button("Read", press=start, testId="start")

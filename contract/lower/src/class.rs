@@ -232,6 +232,19 @@ pub(crate) fn rows_mapped<'s>(
         .iter()
         .map(|n| style(n, c.span))
         .collect::<Result<_, _>>()?;
+    let defaults;
+    let projection = if own("listStyle") { attrs } else { styles[0] };
+    let unwritten = if projection.iter().any(|a| a.name == "listStyle") {
+        let style = crate::grouped::style("list", projection)?;
+        defaults = unwritten
+            .iter()
+            .cloned()
+            .chain(crate::grouped::list_bottom(style, span))
+            .collect::<Vec<_>>();
+        defaults.as_slice()
+    } else {
+        unwritten
+    };
     // Resolve the side defaults on each arm before pairing shorthand
     // and longhand rows. An omitted side then takes its local inset.
     let covered = match covering {

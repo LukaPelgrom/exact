@@ -54,6 +54,76 @@ fn product_module_name_derives_unicode_xid_swift_module_and_avoids_collisions() 
     assert_eq!(product_module_name("ExactVectors"), "ExactVectorsApp");
     assert_eq!(product_module_name("_Concurrency"), "_ConcurrencyApp");
     assert_eq!(product_module_name("@Concurrency"), "_ConcurrencyApp");
+    assert_eq!(product_module_name("BackgroundTasks"), "BackgroundTasksApp");
+    assert_eq!(
+        product_module_name("ExactBackgroundAdapter"),
+        "ExactBackgroundAdapterApp"
+    );
+}
+
+/// Swift ignores imports that match the app's own module name.
+#[test]
+fn every_module_the_apple_host_sources_import_is_reserved() {
+    use std::fs;
+    use std::path::{Path, PathBuf};
+
+    fn swift_files(dir: &Path, out: &mut Vec<PathBuf>) {
+        for entry in fs::read_dir(dir).unwrap() {
+            let entry = entry.unwrap();
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            if name.starts_with('.') || matches!(&*name, "tests" | "test" | "fixtures" | "target") {
+                continue;
+            }
+            let kind = entry.file_type().unwrap();
+            if kind.is_dir() {
+                swift_files(&entry.path(), out);
+            } else if kind.is_file() && name.ends_with(".swift") && !name.ends_with("Tests.swift") {
+                out.push(entry.path());
+            }
+        }
+    }
+
+    fn imported_module(line: &str) -> Option<&str> {
+        let mut words = line.split_whitespace().skip_while(|word| {
+            word.starts_with('@')
+                || matches!(
+                    *word,
+                    "public" | "package" | "internal" | "fileprivate" | "private"
+                )
+        });
+        if words.next()? != "import" {
+            return None;
+        }
+        let path = match words.next()? {
+            "class" | "struct" | "enum" | "func" | "protocol" | "typealias" | "var" | "let" => {
+                words.next()?
+            }
+            path => path,
+        };
+        path.split('.').next()
+    }
+
+    assert_eq!(
+        imported_module("public import struct ExactModules.CallContext"),
+        Some("ExactModules")
+    );
+    let apple = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+    let mut files = Vec::new();
+    swift_files(apple, &mut files);
+    let mut imports: BTreeMap<String, BTreeSet<&Path>> = BTreeMap::new();
+    for file in &files {
+        let source = fs::read_to_string(file).unwrap();
+        for module in source.lines().filter_map(imported_module) {
+            imports
+                .entry(module.to_owned())
+                .or_default()
+                .insert(file.strip_prefix(apple).unwrap());
+        }
+    }
+    assert!(imports.contains_key("UIKit") && imports.contains_key("BackgroundTasks"));
+    imports.retain(|module, _| product_module_name(module) == *module);
+    assert!(imports.is_empty(), "unreserved Swift imports: {imports:?}");
 }
 
 #[test]

@@ -78,7 +78,7 @@ private func remapImageSelection(_ selection: inout NSRange, _ old: NSRange, _ l
   selection = NSRange(location: start, length: move(NSMaxRange(selection)) - start)
 }
 
-final class MacMarkdownArea: SceneTextAreaView {
+class MacMarkdownArea: SceneTextAreaView {
   // AppKit may finish composing before it sends insertNewline for the same key.
   private(set) var editingKey: (marked: Bool, shifted: Bool)?
   override func keyDown(with event: NSEvent) {
@@ -256,9 +256,14 @@ final class MacMarkdownArea: SceneTextAreaView {
       as? MacInlineImage
   }
 
+  // The name AppKit uses for plain text when it asks for a service's selection.
+  private static let serviceText = NSPasteboard.PasteboardType("NSStringPboardType")
+
   override var writablePasteboardTypes: [NSPasteboard.PasteboardType] {
     guard formatting != nil, selectedRanges.count == 1 else { return super.writablePasteboardTypes }
-    let types: [NSPasteboard.PasteboardType] = [MacMarkdownPaste.markdown, .string, .html]
+    let types: [NSPasteboard.PasteboardType] = [
+      MacMarkdownPaste.markdown, .string, .html, Self.serviceText,
+    ]
     return imageSelection?.png == nil ? types : [.png] + types
   }
 
@@ -269,7 +274,7 @@ final class MacMarkdownArea: SceneTextAreaView {
     {
       return board.setString(macMarkdownHTML(selection), forType: .html)
     }
-    if type == .string || type == MacMarkdownPaste.markdown, formatting != nil,
+    if [.string, Self.serviceText, MacMarkdownPaste.markdown].contains(type), formatting != nil,
       let storage = textStorage, selectedRanges.count == 1
     {
       var unused = NSRange()
@@ -319,6 +324,15 @@ final class MacMarkdownArea: SceneTextAreaView {
       super.insertText(value, replacementRange: replacementRange)
     }
   }
+}
+
+/// The text a Markdown editor pastes from a board without a plain string, which AppKit also
+/// derives from RTF. HTML beside a picture only names the picture.
+@MainActor func macMarkdownText(_ editor: NSTextView, _ board: NSPasteboard) -> String? {
+  guard (editor as? MacMarkdownArea)?.formatting != nil else { return nil }
+  let picture = board.availableType(from: [.png, .tiff]) != nil
+  let types = [MacMarkdownPaste.markdown] + (picture ? [] : [.html])
+  return board.availableType(from: types).flatMap { MacMarkdownPaste.read(board, type: $0) }
 }
 
 // Never ask a document importer to load resources from the text being copied.

@@ -838,21 +838,31 @@ fn a_hostless_pointer_step_cannot_earn_a_refusal_or_a_press() {
     let file = "app.test.contract";
     for (input, kind) in [
         ("at 1 2", "a press at a point"),
+        ("modifiers \"Shift+Meta\"", "a modified press"),
+        ("modifiers \"Alt\" expect refusal", "a modified press"),
+        ("hover", "pointer hover"),
+        ("dblclick", "a double click"),
+        ("into \"key\"", "a keyed row reveal"),
+        ("pinch 1.2", "a pinch"),
+        ("wheel 0 40", "wheel input"),
+        ("history -1", "browser history navigation"),
+        ("mediasession \"play\"", "a media session action"),
         ("drop text \"text\" refused", "a drop"),
         ("dragenter item \"x-exact/id\" \"42\"", "drag entry"),
         ("drag 1 0 then -1 0", "a drag"),
     ] {
         std::fs::write(
             dir.0.join(file),
-            format!("test \"pointer\"\n  tap \"title\" {input}\n"),
+            format!("test \"pointer\"\n  expect tree has \"title\"\n  tap \"title\" {input}\n"),
         )
         .unwrap();
         let out = exact_test(&dir.0, file);
         let row = &out.result["tests"][0];
-        assert_eq!(row["unknown"], format!("line 2 requires a host for {kind}"));
+        assert_eq!(row["unknown"], format!("line 3 requires a host for {kind}"));
         assert!(row["checkpoint"].is_null());
         assert!(row["inputs"].as_array().unwrap().is_empty());
         assert_eq!(out.findings[0].id, "verify.incomplete");
+        assert_eq!(out.findings[0].range.as_ref().unwrap().line, 3);
     }
 }
 

@@ -36,10 +36,7 @@ pub(super) fn edge_break(ctx: &StepContext<'_>, id: FragmentId, side: usize) -> 
                 let style = ctx.tree.style(node);
                 if matches!(style.display, Display::Flex | Display::Grid) {
                     let one_row = style.display == Display::Flex
-                        && matches!(
-                            style.flex_direction,
-                            FlexDirection::Row | FlexDirection::RowReverse
-                        )
+                        && !style.flex_direction.is_column()
                         && style.flex_wrap == FlexWrap::Nowrap;
                     // A forced edge on any parallel item at this row edge
                     // is an edge of the row as a whole.

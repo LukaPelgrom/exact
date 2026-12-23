@@ -37,7 +37,7 @@ pub(in crate::build) fn sdk_directory(
     host: &mut Vec<String>,
 ) -> Result<PathBuf> {
     let dir = out.join("HostSDK").join(name);
-    fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    fs::create_dir_all(&dir)?;
     host.extend(["-I".into(), dir.display().to_string()]);
     Ok(dir)
 }
@@ -83,12 +83,12 @@ fn host_command(
         let dest = dir.join(filename);
         let bytes = fs::read(out.join(filename)).map_err(|e| format!("read {filename}: {e}"))?;
         if fs::read(&dest).ok().as_ref() != Some(&bytes) {
-            fs::write(dest, bytes).map_err(|e| e.to_string())?;
+            fs::write(dest, bytes)?;
         }
         Ok(())
     };
     let api = out.join("HostAPI");
-    fs::create_dir_all(&api).map_err(|e| e.to_string())?;
+    fs::create_dir_all(&api)?;
     for name in ["ExactModules", "ExactAppModules", "ExactRegistration"] {
         stage(&api, &format!("{name}.swiftinterface"))?;
     }

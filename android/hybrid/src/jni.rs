@@ -40,6 +40,7 @@ macro_rules! session_jni {
 mod clipboard;
 #[cfg(exact_dynamic_colours)]
 mod dynamic_colours;
+#[cfg(not(exact_no_gestures))]
 mod gestures;
 #[cfg(exact_layout_motion)]
 mod layout;
@@ -76,6 +77,7 @@ type JString = JObject;
 type JArray = JObject;
 type JByteArray = JArray;
 type JIntArray = JArray;
+#[cfg(any(not(exact_no_gestures), feature = "clipboard-writer", exact_wakelock))]
 type JLongArray = JArray;
 type JFloatArray = JArray;
 type JDoubleArray = JArray;
@@ -109,12 +111,9 @@ const FN_GET_STRING_LENGTH: usize = 164;
 const FN_GET_ARRAY_LENGTH: usize = 171;
 const FN_NEW_OBJECT_ARRAY: usize = 172;
 const FN_SET_OBJECT_ARRAY_ELEMENT: usize = 174;
-const FN_NEW_INT_ARRAY: usize = 179;
 const FN_NEW_FLOAT_ARRAY: usize = 181;
-const FN_NEW_DOUBLE_ARRAY: usize = 182;
-const FN_GET_LONG_ARRAY_REGION: usize = 204;
 const FN_GET_FLOAT_ARRAY_REGION: usize = 205;
-const FN_SET_INT_ARRAY_REGION: usize = 211;
+#[cfg(any(not(exact_no_gestures), feature = "clipboard-writer", exact_wakelock))]
 const FN_SET_LONG_ARRAY_REGION: usize = 212;
 const FN_SET_FLOAT_ARRAY_REGION: usize = 213;
 const FN_SET_DOUBLE_ARRAY_REGION: usize = 214;
@@ -512,45 +511,6 @@ impl Drop for JniMeasure {
     }
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn Java_exact_android_Native_launchUrls(
-    env: JNIEnv,
-    _class: JClass,
-    plan_bytes: JByteArray,
-    url: JString,
-) -> JObjectArray {
-    let Some(bytes) = read_byte_array(env, plan_bytes) else {
-        return ptr::null_mut();
-    };
-    let url = read_jstring(env, url);
-    let urls = crate::launch_urls(&bytes, &url);
-    new_string_array(env, &urls)
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn Java_exact_android_Native_launchRequests(
-    env: JNIEnv,
-    _class: JClass,
-    plan_bytes: JByteArray,
-    url: JString,
-) -> JByteArray {
-    let Some(bytes) = read_byte_array(env, plan_bytes) else {
-        return ptr::null_mut();
-    };
-    let url = read_jstring(env, url);
-    let reqs = crate::launch_requests(&bytes, &url);
-    if reqs.is_empty() {
-        return ptr::null_mut();
-    }
-    match crate::encode_http_requests(&reqs) {
-        Ok(frame) => new_byte_array(env, &frame),
-        Err(refusal) => {
-            throw_refusal(env, &refusal);
-            ptr::null_mut()
-        }
-    }
-}
-
 #[cfg(exact_material_type)]
 unsafe fn window_font(env: JNIEnv, words: JWindowFont) -> Option<exact_core::style_ir::BodyFont> {
     let bits = raw::read_int_array(env, words, "material-sp")?;
@@ -571,69 +531,65 @@ session_jni!(Java_exact_android_Native_takeKept(
     }
 });
 
-#[no_mangle]
-#[allow(clippy::too_many_arguments)]
-pub unsafe extern "C" fn Java_exact_android_Native_createWithKept(
-    env: JNIEnv,
-    _class: JClass,
-    plan_bytes: JByteArray,
-    kept_bytes: JByteArray,
-    width: JFloat,
-    height: JFloat,
-    font: JWindowFont,
-    inset_top: JFloat,
-    inset_right: JFloat,
-    inset_bottom: JFloat,
-    inset_left: JFloat,
-    measurer: JObject,
-) -> JLong {
-    create_with_kept_and_ibc_inner(
-        env,
-        plan_bytes,
-        kept_bytes,
-        None,
-        #[cfg(exact_wall_clock)]
-        None,
-        width,
-        height,
-        font,
-        safe_area(inset_top, inset_right, inset_bottom, inset_left),
-        measurer,
-    )
+// The Ibex entry point has one extra array between the saved state and viewport.
+macro_rules! create_jni {
+    ($name:ident $(, $ibc:ident)?) => {
+        create_jni!(@entry $name, create_with_kept_and_ibc_inner,
+            (plan_bytes: JByteArray), ($($ibc)?));
+    };
+    (window $name:ident $(, $ibc:ident)?) => {
+        create_jni!(@entry $name, create_in_app_with_kept_and_ibc_inner,
+            (app_handle: JLong, session_id: JLong, is_primary: JBoolean, rooted: JBoolean,
+             initial_url: JString, saved_nav: JByteArray), ($($ibc)?), wake_obj);
+    };
+    (@entry $name:ident, $create:ident, ($($input:ident: $ty:ty),+),
+        ($($ibc:ident)?) $(, $wake:ident)?) => {
+        #[no_mangle]
+        #[allow(clippy::too_many_arguments)]
+        pub unsafe extern "C" fn $name(
+            env: JNIEnv,
+            _class: JClass,
+            $($input: $ty,)+
+            kept_bytes: JByteArray,
+            $($ibc: JByteArray,)?
+            width: JFloat,
+            height: JFloat,
+            font: JWindowFont,
+            inset_top: JFloat,
+            inset_right: JFloat,
+            inset_bottom: JFloat,
+            inset_left: JFloat,
+            measurer: JObject,
+            $($wake: JObject,)?
+        ) -> JLong {
+            $create(
+                env,
+                $($input,)+
+                kept_bytes,
+                create_jni!(@ibc $($ibc)?),
+                #[cfg(exact_wall_clock)]
+                None,
+                width,
+                height,
+                font,
+                safe_area(inset_top, inset_right, inset_bottom, inset_left),
+                measurer,
+                $($wake,)?
+            )
+        }
+    };
+    (@ibc) => { None };
+    (@ibc $bytes:ident) => { Some($bytes) };
 }
 
+use create_jni;
+
+create_jni!(Java_exact_android_Native_createWithKept);
 #[cfg(feature = "ibex-carrier")]
-#[no_mangle]
-#[allow(clippy::too_many_arguments)]
-pub unsafe extern "C" fn Java_exact_android_IbexNative_createWithKeptAndIbc(
-    env: JNIEnv,
-    _class: JClass,
-    plan_bytes: JByteArray,
-    kept_bytes: JByteArray,
-    ibc_bytes: JByteArray,
-    width: JFloat,
-    height: JFloat,
-    font: JWindowFont,
-    inset_top: JFloat,
-    inset_right: JFloat,
-    inset_bottom: JFloat,
-    inset_left: JFloat,
-    measurer: JObject,
-) -> JLong {
-    create_with_kept_and_ibc_inner(
-        env,
-        plan_bytes,
-        kept_bytes,
-        Some(ibc_bytes),
-        #[cfg(exact_wall_clock)]
-        None,
-        width,
-        height,
-        font,
-        safe_area(inset_top, inset_right, inset_bottom, inset_left),
-        measurer,
-    )
-}
+create_jni!(
+    Java_exact_android_IbexNative_createWithKeptAndIbc,
+    ibc_bytes
+);
 
 fn safe_area(top: f32, right: f32, bottom: f32, left: f32) -> SafeAreaInsets {
     SafeAreaInsets {
@@ -665,6 +621,8 @@ unsafe fn boot_inputs(
         ibc: ibc.map(|_| code),
         #[cfg(exact_material_type)]
         material: Some(material),
+        #[cfg(exact_reduced_motion)]
+        reduced_motion: raw::reduced_motion(env),
         ..Default::default()
     };
     Some((inputs, font, JniMeasure::new(env, measurer)?))
@@ -736,7 +694,13 @@ session_jni!(Java_exact_android_Native_takeDelta(
     env, session: &mut Session
 ) -> JByteArray, fallback(ptr::null_mut()) {
     match session.take_delta() {
-        Some(bytes) => new_byte_array(env, bytes),
+        Some(bytes) => {
+            let arr = new_byte_array(env, bytes);
+            if arr.is_null() {
+                session.rollback_failed_take();
+            }
+            arr
+        }
         None => ptr::null_mut(),
     }
 });
@@ -852,20 +816,43 @@ session_jni!(Java_exact_android_Native_failHttp(
     ))
 });
 
-session_jni!(Java_exact_android_Native_press(
-    _env, session: &mut Session,
-    revision: JLong,
-    node: JInt,
-    generation: JInt,
-    now_ms: JLong,
-) -> JBoolean, fallback(0) {
-    u8::from(session.press(
-        revision as u64,
-        node as u32,
-        generation as u32,
-        now_ms.max(0) as u64,
-    ))
-});
+/// The kernel ignores cores the app may not use, and refuses a mask with no others.
+#[no_mangle]
+pub extern "C" fn Java_exact_android_Native_runOnCores(_: JNIEnv, _: JClass, mask: JLong) {
+    #[cfg(any(target_os = "android", target_os = "linux"))]
+    {
+        extern "C" {
+            fn sched_setaffinity(thread: i32, size: usize, mask: *const JLong) -> i32;
+        }
+        // SAFETY: Thread 0 is the caller, and the kernel reads `size` bytes of `mask`.
+        unsafe { sched_setaffinity(0, size_of::<JLong>(), &mask) };
+    }
+    // The host tests link this library on a Mac, which cannot bind a thread to a core.
+    #[cfg(not(any(target_os = "android", target_os = "linux")))]
+    let _ = mask;
+}
+
+// Press, submit and native alert activation all address a target in the presented revision.
+macro_rules! target_jni {
+    ($name:ident, $method:ident) => {
+        session_jni!($name(
+            _env, session: &mut Session,
+            revision: JLong,
+            node: JInt,
+            generation: JInt,
+            now_ms: JLong,
+        ) -> JBoolean, fallback(0) {
+            u8::from(session.$method(
+                revision as u64,
+                node as u32,
+                generation as u32,
+                now_ms.max(0) as u64,
+            ))
+        });
+    };
+}
+
+target_jni!(Java_exact_android_Native_press, press);
 
 #[cfg(all(exact_native, exact_hrefs))]
 session_jni!(Java_exact_android_HrefNative_pressOrExternalHref(
@@ -908,20 +895,7 @@ session_jni!(Java_exact_android_Native_text(
     ))
 });
 
-session_jni!(Java_exact_android_Native_submit(
-    _env, session: &mut Session,
-    revision: JLong,
-    node: JInt,
-    generation: JInt,
-    now_ms: JLong,
-) -> JBoolean, fallback(0) {
-    u8::from(session.submit(
-        revision as u64,
-        node as u32,
-        generation as u32,
-        now_ms.max(0) as u64,
-    ))
-});
+target_jni!(Java_exact_android_Native_submit, submit);
 
 session_jni!(Java_exact_android_Native_fieldEditQueued(
     _env, session: &Session,
@@ -1049,18 +1023,20 @@ session_jni!(Java_exact_android_Native_resizeWindow(
     bottom.unwrap_or(f32::NAN)
 });
 
+#[cfg(exact_reduced_motion)]
+session_jni!(Java_exact_android_MotionNative_set(
+    _env, session: &mut Session,
+    reduced: JBoolean,
+    now_ms: JLong,
+) -> JBoolean, fallback(0) {
+    u8::from(session.set_reduced_motion(reduced != 0, now_ms.max(0) as u64))
+});
+
 session_jni!(Java_exact_android_Native_setDark(
     _env, session: &mut Session,
     dark: JBoolean,
 ) -> JBoolean, fallback(0) {
     u8::from(session.set_dark(dark != 0))
-});
-
-session_jni!(Java_exact_android_Native_setNativeTopBar(
-    _env, session: &mut Session,
-    enabled: JBoolean,
-) -> JBoolean, fallback(0) {
-    u8::from(session.set_native_top_bar(enabled != 0))
 });
 
 session_jni!(Java_exact_android_Native_lastError(
@@ -1127,52 +1103,29 @@ session_jni!(Java_exact_android_Native_wakeDeadline(
 });
 
 #[cfg(any(not(exact_core_product), exact_clock))]
-#[no_mangle]
-pub unsafe extern "C" fn Java_exact_android_Native_setClockPaused(
-    _env: JNIEnv,
-    _class: JClass,
-    handle: JLong,
+session_jni!(Java_exact_android_Native_setClockPaused(
+    _env, session: &mut Session,
     paused: JBoolean,
-) {
-    if handle == 0 {
-        return;
-    }
-    let session = &mut *(handle as *mut Session);
+) -> (), fallback(()) {
     session.set_clock_paused(paused != 0);
-}
+});
 
 #[cfg(all(exact_native, exact_dialogs))]
-#[no_mangle]
-pub unsafe extern "C" fn Java_exact_android_DialogNative_resizeSheet(
-    _env: JNIEnv,
-    _class: JClass,
-    handle: JLong,
+session_jni!(Java_exact_android_DialogNative_resizeSheet(
+    _env, session: &mut Session,
     node: JInt,
     generation: JInt,
     width: JFloat,
     height: JFloat,
-) -> JBoolean {
-    let Some(session) = (handle as *mut Session).as_mut() else {
-        return 0;
-    };
+) -> JBoolean, fallback(0) {
     session.resize_sheet(node as u32, generation as u32, width, height) as JBoolean
-}
+});
 
 #[cfg(all(exact_native, exact_dialogs))]
-session_jni!(Java_exact_android_DialogNative_activateDialogAction(
-    _env, session: &mut Session,
-    revision: JLong,
-    action_node: JInt,
-    generation: JInt,
-    now_ms: JLong,
-) -> JBoolean, fallback(0) {
-    u8::from(session.activate_dialog_action(
-        revision as u64,
-        action_node as u32,
-        generation as u32,
-        now_ms.max(0) as u64,
-    ))
-});
+target_jni!(
+    Java_exact_android_DialogNative_activateDialogAction,
+    activate_dialog_action
+);
 
 #[cfg(all(exact_native, exact_dialogs))]
 session_jni!(Java_exact_android_DialogNative_dismissDialog(
@@ -1190,6 +1143,22 @@ session_jni!(Java_exact_android_DialogNative_dismissDialog(
     ))
 });
 
+#[cfg(all(exact_native, exact_popovers))]
+session_jni!(Java_exact_android_PopoverNative_dismissPopover(
+    _env, session: &mut Session,
+    dialog_node: JInt,
+    generation: JInt,
+    outside_target: JInt,
+    now_ms: JLong,
+) -> JBoolean, fallback(0) {
+    u8::from(session.dismiss_from_window(
+        dialog_node as u32,
+        generation as u32,
+        outside_target as u32,
+        now_ms.max(0) as u64,
+    ))
+});
+
 #[no_mangle]
 pub unsafe extern "C" fn Java_exact_android_Native_destroy(
     _env: JNIEnv,
@@ -1202,59 +1171,41 @@ pub unsafe extern "C" fn Java_exact_android_Native_destroy(
 }
 
 #[cfg(exact_local_calls)]
-#[no_mangle]
-pub unsafe extern "C" fn Java_exact_android_LocalCalls_take(
-    env: JNIEnv,
-    _class: JClass,
-    handle: JLong,
-) -> JByteArray {
-    if handle == 0 {
-        return ptr::null_mut();
-    }
-    let bytes = (&mut *(handle as *mut Session)).take_local_calls();
+session_jni!(Java_exact_android_LocalCalls_take(
+    env, session: &mut Session,
+) -> JByteArray, fallback(ptr::null_mut()) {
+    let bytes = session.take_local_calls();
     if bytes.is_empty() {
         ptr::null_mut()
     } else {
         new_byte_array(env, &bytes)
     }
-}
+});
 
 #[cfg(exact_local_calls)]
-#[no_mangle]
-pub unsafe extern "C" fn Java_exact_android_LocalCalls_complete(
-    env: JNIEnv,
-    _class: JClass,
-    handle: JLong,
+session_jni!(Java_exact_android_LocalCalls_complete(
+    env, session: &mut Session,
     id: JLong,
     reply: JByteArray,
     now: JLong,
-) -> JBoolean {
-    if handle == 0 {
-        return 0;
-    }
+) -> JBoolean, fallback(0) {
     let bytes = read_byte_array(env, reply).filter(|b| !b.is_empty());
-    (&mut *(handle as *mut Session)).complete_local_call(id as u64, bytes, now as u64) as JBoolean
-}
+    session.complete_local_call(id as u64, bytes, now as u64) as JBoolean
+});
 
 #[cfg(all(exact_local_calls, feature = "app-modules"))]
-#[no_mangle]
-pub unsafe extern "C" fn Java_exact_android_LocalCalls_sample(
-    env: JNIEnv,
-    _class: JClass,
-    handle: JLong,
+session_jni!(Java_exact_android_LocalCalls_sample(
+    env, session: &mut Session,
     ticket: JLong,
     sequence: JLong,
     bytes: JByteArray,
-) -> JBoolean {
-    if handle == 0 {
-        return 0;
-    }
+    now: JLong,
+) -> JBoolean, fallback(0) {
     let Some(bytes) = read_byte_array(env, bytes) else {
         return 0;
     };
-    (&mut *(handle as *mut Session)).publish_local_sample(ticket as u64, sequence as u64, &bytes)
-        as JBoolean
-}
+    session.publish_local_sample(ticket as u64, sequence as u64, &bytes, now as u64) as JBoolean
+});
 
 #[cfg(exact_android_open_url)]
 #[no_mangle]
@@ -1275,3 +1226,22 @@ pub unsafe extern "system" fn Java_exact_android_OpenUrlNative_take(
     urls.clear();
     result
 }
+
+#[cfg(all(
+    exact_canvas_images,
+    any(exact_android_image_sizes, not(target_os = "android"))
+))]
+session_jni!(Java_exact_android_images_ImageNative_report(
+    env, session: &mut Session,
+    revision: JLong,
+    batch: JByteArray,
+) -> JBoolean, fallback(0) {
+    use exact_engine_api::Verdict;
+    let Some(bytes) = read_byte_array(env, batch) else {
+        return 0;
+    };
+    u8::from(matches!(
+        session.image_sizes(revision as u64, &bytes),
+        Verdict::Accepted | Verdict::Idle | Verdict::Dropped
+    ))
+});

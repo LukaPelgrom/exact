@@ -35,7 +35,7 @@ impl LayoutJob {
             return Ok(0);
         };
         if obs.parent().is_none()
-            || obs.ineligible
+            || obs.missed != crate::incremental::Missed::Nothing
             || !self.asked_by_accepted_layout(node, obs, false)
         {
             return Ok(0);
@@ -43,11 +43,11 @@ impl LayoutJob {
         for answer in obs.questions.iter() {
             let solver = answer.solver();
             let question = match answer {
-                ObservedEntry::Box(CacheKind::Measure, _, space, _) => {
-                    QuestionKind::Measure(self.arena().space(*space))
-                }
                 ObservedEntry::Box(CacheKind::Layout, _, space, _) => {
                     QuestionKind::Layout(self.arena().space(*space))
+                }
+                ObservedEntry::Box(_, _, space, _) => {
+                    QuestionKind::Measure(self.arena().space(*space))
                 }
                 ObservedEntry::Intrinsic(_, a) => QuestionKind::Intrinsic(IntrinsicInput {
                     epoch: fresh.tree().epoch(other),
@@ -61,6 +61,7 @@ impl LayoutJob {
                     other,
                     solver,
                     question,
+                    None,
                     &slices,
                     &mut counts
                 ));

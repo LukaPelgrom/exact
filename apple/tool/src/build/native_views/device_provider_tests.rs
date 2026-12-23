@@ -164,17 +164,25 @@ let again = try files.locked { try $0.remove("photo.jpg") }
 precondition(!again)
 
 "#;
+    // One Swift module holds this source and the host's own reader of saved files.
+    // The app may give its file any name, such as that of the type.
+    let module = dir.path().join("AppFiles.swift");
+    fs::write(&module, source).unwrap();
     let main = dir.path().join("main.swift");
-    fs::write(&main, source + cases).unwrap();
-    let result = std::process::Command::new("xcrun")
-        .arg("swift")
-        .arg(main)
-        .arg(dir.path().join("files"))
-        .output()
-        .unwrap();
-    assert!(
-        result.status.success(),
-        "{}",
-        String::from_utf8_lossy(&result.stderr)
-    );
+    fs::write(&main, format!("import Foundation\n{cases}")).unwrap();
+    let host = crate::root().join("apple/image-pipeline/ExactAppFiles.swift");
+    let program = dir.path().join("files-test");
+    let mut compile = std::process::Command::new("xcrun");
+    compile.args(["swiftc", "-o"]).arg(&program);
+    compile.args([main, module, host]);
+    let mut run = std::process::Command::new(&program);
+    run.arg(dir.path().join("files"));
+    for command in [&mut compile, &mut run] {
+        let result = command.output().unwrap();
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+    }
 }

@@ -442,6 +442,25 @@ test('an otherwise static page publishes a native reference without script', asy
   }
 }, 90000);
 
+test('aria-controls resolves an ID computed from a constant string', async () => {
+  const source = `component StaticRefs:
+  view:
+    column:
+      button aria-controls="details":
+        text "Details"
+      text "Info" id=("de,tails".split(",").join(""))
+`;
+  for (const mode of modes) {
+    await open(accepted(await publish(mode, source)));
+    expect(await evaluate(`(() => {
+      const button = document.querySelector('button');
+      const target = button.nextElementSibling;
+      return [target.id, target.textContent, button.getAttribute('aria-controls'),
+        button.ariaControlsElements.length, button.ariaControlsElements[0] === target];
+    })()`), mode).toEqual(['details', 'Info', 'details', 1, true]);
+  }
+});
+
 test('a pane reference refuses conditional, repeated, open and duplicate targets by name', async () => {
   const one = {route:false, alert:false, prefixes:['one']};
   const standard = paneApp(one);

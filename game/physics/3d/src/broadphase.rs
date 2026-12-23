@@ -69,6 +69,9 @@ impl Proxy {
         let mut parts = Geometry::read(collider, w, e, root)?;
         let centre = vec3(body.mass.local_centre);
         let (core_reach, radius) = if root != e {
+            // A compound child moves with its root alone (LLP 1188 D1).
+            let target = w.get::<KinematicTarget>(e).is_some_and(|t| t.active != 0);
+            valid(!target, "compound child motion")?;
             let reach = parts.child_reach(relative, centre);
             parts.attach(relative);
             reach
@@ -315,19 +318,6 @@ impl Derived {
         std::iter::once(root).chain(self.children(root).iter().copied())
     }
 
-    fn owner(w: &World, e: Entity) -> Result<Option<(Entity, Pose)>, StepError> {
-        let mut local = Pose::IDENTITY;
-        let mut owner = e;
-        while !w.has::<RigidBody3D>(owner) {
-            let Some(parent) = w.parent(owner) else {
-                return Ok(None);
-            };
-            let p = w.get::<Transform>(owner).map_or(Pose::IDENTITY, |p| p.0);
-            local = rigid_pose(p)?.compose(local);
-            owner = parent;
-        }
-        Ok(Some((owner, local)))
-    }
     /// Whether the row of column `T` that `id` holds is the one the index read
     /// at `since` ([`inputs::Indexed`]); an index without a proxy for it, or
     /// whose proxies are not those of `since`, counts it changed.
@@ -368,7 +358,7 @@ impl Derived {
                 if w.has::<Collider>(c) {
                     let key = EntityKey::from_entity(c);
                     let read = self.get(c.index).filter(|p| p.id == key);
-                    let placed = read.zip(Self::owner(w, c).ok().flatten()).is_some_and(
+                    let placed = read.zip(inputs::owner(w, c).ok().flatten()).is_some_and(
                         |(p, (root, local))| {
                             p.body.id == EntityKey::from_entity(root) && local == p.inputs.relative
                         },
@@ -509,7 +499,7 @@ impl Derived {
                 .entity(id)
                 .filter(|&e| w.has::<Collider>(e) && !w.has::<RigidBody3D>(e))
             {
-                match Self::owner(w, e) {
+                match inputs::owner(w, e) {
                     Ok(root) => old.extend(root.map(|(root, _)| root.index)),
                     Err(error) => refused = refused.and(Err(error)),
                 }
@@ -737,7 +727,7 @@ impl Derived {
                 .entity(id)
                 .filter(|&e| w.has::<RigidBody3D>(e) || w.has::<Collider>(e));
             let Some((e, root, local)) = e
-                .map(|e| Self::owner(w, e).map(|r| r.map(|(root, local)| (e, root, local))))
+                .map(|e| inputs::owner(w, e).map(|r| r.map(|(root, local)| (e, root, local))))
                 .transpose()?
                 .flatten()
             else {
@@ -882,7 +872,7 @@ impl Derived {
             else {
                 continue;
             };
-            if let Some((root, local)) = Self::owner(w, e)? {
+            if let Some((root, local)) = inputs::owner(w, e)? {
                 read.push(Proxy::read(w, e, root, local, c, rolling)?);
             }
         }

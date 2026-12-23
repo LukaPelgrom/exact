@@ -206,3 +206,37 @@ fn refused_delivery_restores_the_clock_before_the_next_action() {
         .unwrap();
     assert_eq!(session.slot(SlotsId(0)), Some(&Value::Number(53.)));
 }
+
+/// The swipe's own arguments are checked before its turn. The guard that
+/// continues it runs inside the turn, so a refusal there drops the swipe's write.
+#[cfg(exact_host_appkit)]
+#[test]
+fn an_invalid_swipe_opens_no_turn_and_an_invalid_guard_refuses_one() {
+    use exact_core_plan::{ActionError, HistoryStep, StyleColumn};
+    for (swipe, guard, turns) in [("0 / 0", "1", 0), ("1", "0 / 0", 1)] {
+        let source = format!(
+            r#"routes nav:
+  home "/"
+component App:
+  state count = 0
+  action add(n: number):
+    count = count + n
+  view:
+    main navigationKey="root" historyswipe=add({swipe}) testId="root":
+      button count.toString() press=add({guard}) testId="guard"
+"#
+        );
+        let plan = contract::compile(&source).unwrap();
+        let mut s = exact_core_link::boot(&plan, 1, Default::default(), StyleColumn::Web).unwrap();
+        let root = s.target("root").unwrap();
+        let step = HistoryStep::Guard(s.target("guard").unwrap());
+        let before = s.core().outcomes().len();
+        assert_eq!(
+            s.dispatch_history(root, Value::Unit, step, Some(47.)),
+            Err(ActionError::NonFiniteValue { name: "n".into() })
+        );
+        assert_eq!(s.core().outcomes().len(), before + turns);
+        assert_eq!(s.slot_by_name("count"), Some(&Value::Number(0.)));
+        assert_eq!(s.now(), 0.);
+    }
+}

@@ -159,7 +159,13 @@ fn each_refused_form_names_an_edit_that_compiles() {
         (
             "useEffect(n)",
             "type-refused-idiom",
-            "a `derive` is a value computed from others",
+            "`derive` for computed values",
+            "n",
+        ),
+        (
+            "useMemo(n)",
+            "type-refused-idiom",
+            "`derive` for computed values",
             "n",
         ),
     ];
@@ -171,6 +177,34 @@ fn each_refused_form_names_an_edit_that_compiles() {
             panic!("`{written}`'s edit `{edit}` does not compile: {e}");
         }
     }
+}
+
+#[test]
+fn on_change_refusal_names_a_keyed_task_that_compiles() {
+    let source = r#"component App:
+  state page = 1
+  derive watchPage = onChange(page, reveal)
+  action reveal:
+    scrollIntoView("current")
+  view:
+    text "Page" id="current"
+"#;
+    let error = contract::compile(source).unwrap_err();
+    assert_eq!(error.id, "type-refused-idiom");
+    for hint in [
+        "`task observe key=page:`",
+        "`change(reveal)`",
+        "on activation",
+        "coalesce",
+        "`derive` for computed values",
+    ] {
+        assert!(error.message.contains(hint), "{error}");
+    }
+    let fixed = source.replace(
+        "derive watchPage = onChange(page, reveal)",
+        "task observe key=page:\n    change(reveal)",
+    );
+    contract::compile(&fixed).unwrap();
 }
 
 #[test]

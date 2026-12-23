@@ -1,5 +1,213 @@
 use std::process::Command;
 
+#[cfg(windows)]
+#[test]
+#[ignore = "requires EXACT_ANDROID_INSTALLED_ORIGIN packed with Hello, Android SDK and JDK"]
+fn seeded_installed_android_build() {
+    installed_android(false);
+}
+
+#[cfg(windows)]
+#[test]
+#[ignore = "requires EXACT_ANDROID_INSTALLED_ORIGIN packed with plain, Android SDK and JDK"]
+fn seeded_installed_android_plain() {
+    installed_android(true);
+}
+
+#[cfg(windows)]
+fn installed_android(plain: bool) {
+    use std::{env, fs, path::PathBuf};
+    let origin = PathBuf::from(env::var_os("EXACT_ANDROID_INSTALLED_ORIGIN").unwrap());
+    let record: serde_json::Value =
+        serde_json::from_slice(&fs::read(origin.join("pack.json")).unwrap()).unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    let app = tmp.path().join("Hello");
+    let cache = tmp.path().join("cache");
+    fs::create_dir(&app).unwrap();
+    let mut manifest: serde_json::Value =
+        serde_json::from_str(include_str!("../../../apps/hello/app.json")).unwrap();
+    manifest["toolchain"] = format!("sha256:{}", record["hash"].as_str().unwrap()).into();
+    let config = app.join("app.json");
+    fs::write(&config, manifest.to_string()).unwrap();
+    let source = app.join("app.contract");
+    let hello = include_str!("../../../apps/hello/app.contract");
+    fs::write(&source, hello).unwrap();
+    let run = |args: &[&str], success| {
+        let output = Command::new(origin.join("exact-bootstrap.exe"))
+            .current_dir(&app)
+            .env(
+                "PATH",
+                PathBuf::from(env::var_os("SystemRoot").unwrap()).join("System32"),
+            )
+            .env_remove("KOTLIN_HOME")
+            .args([&app, &origin, &cache])
+            .args(["--airgapped-origin", "--"])
+            .args(args)
+            .arg("--json")
+            .output()
+            .unwrap();
+        assert_eq!(output.status.success(), success, "{output:?}");
+        serde_json::from_slice::<serde_json::Value>(&output.stdout).unwrap()
+    };
+    let plan = || run(&["build", "android", "--plan"], true)["result"]["state"].clone();
+    let build = |success| run(&["build", "android"], success);
+    let part = cache.join(record["parts"]["android-builder"]["hash"].as_str().unwrap());
+    assert_eq!(
+        run(&["setup", "--check"], true)["result"]["targets"]["android"]["ready"],
+        true
+    );
+    assert_eq!(plan(), "prepared");
+    manifest["id"] = "com.example.myapp".into();
+    manifest["app"]["id"] = "com.example.myapp".into();
+    fs::write(&config, manifest.to_string()).unwrap();
+    assert_eq!(plan(), "prepared");
+    manifest["host"]["android"]["minSdkVersion"] = 31.into();
+    fs::write(&config, manifest.to_string()).unwrap();
+    assert_eq!(plan(), "blocked");
+    manifest["host"].as_object_mut().unwrap().remove("android");
+    fs::write(&config, manifest.to_string()).unwrap();
+    fs::write(
+        &source,
+        hello.replace("\"Hello world\"", "\"Hello world\" font-size=24"),
+    )
+    .unwrap();
+    assert_eq!(plan(), "blocked");
+    build(false);
+    let counter = include_str!("../../../toolchain/android/counter.contract");
+    let editor = include_str!("../../../toolchain/android/editor.contract");
+    fs::write(&source, editor).unwrap();
+    assert_eq!(plan(), if plain { "prepared" } else { "blocked" });
+    if plain {
+        fs::write(&source, counter.replace("Add one", "Increment")).unwrap();
+        assert_eq!(plan(), "prepared");
+        write_card(&app);
+        assert_eq!(plan(), "prepared");
+        fs::remove_file(app.join("assets/sample.png")).unwrap();
+        assert_eq!(plan(), "blocked");
+    }
+    assert!(!part.exists());
+    let apk = app.join(".exact/build/android/app.apk");
+    assert!(!apk.exists());
+    fs::write(&source, hello.replace("Hello world", "Installed")).unwrap();
+    assert_eq!(build(true)["result"]["signing"], "local-test");
+    let bytes = fs::read(&apk).unwrap();
+    assert!(bytes.windows(9).any(|b| b == b"Installed"));
+    assert!(bytes
+        .windows(b"com.example.myapp".len())
+        .any(|b| b == b"com.example.myapp"));
+    let explicit = run(
+        &[
+            "build",
+            "android",
+            "--host-pack",
+            part.to_str().unwrap(),
+            "--link-resources",
+            "--plan",
+        ],
+        true,
+    );
+    assert_eq!(explicit["result"]["state"], "blocked");
+    assert!(explicit["result"]["blockers"]
+        .to_string()
+        .contains("Restage"));
+    let bytes = if plain {
+        fs::write(&source, counter.replace("Add one", "Increment")).unwrap();
+        assert_eq!(plan(), "prepared");
+        build(true);
+        let counter_apk = fs::read(&apk).unwrap();
+        assert!(counter_apk.windows(9).any(|b| b == b"Increment"));
+        fs::write(&source, counter.replace("count + 1", "count + 2")).unwrap();
+        assert_eq!(plan(), "blocked");
+        build(false);
+        assert_eq!(fs::read(&apk).unwrap(), counter_apk);
+        fs::write(&source, editor.replace("Editing", "Typing")).unwrap();
+        assert_eq!(build(true)["result"]["signing"], "local-test");
+        let edited = fs::read(&apk).unwrap();
+        assert!(edited.windows(6).any(|b| b == b"Typing"));
+        fs::write(&source, editor.replace("draft = value", "draft = draft")).unwrap();
+        assert_eq!(plan(), "blocked");
+        build(false);
+        assert_eq!(fs::read(&apk).unwrap(), edited);
+        write_card(&app);
+        assert_eq!(plan(), "prepared");
+        build(true);
+        let card = fs::read(&apk).unwrap();
+        let asset = b"assets/app_assets/sample.png";
+        assert!(card.windows(asset.len()).any(|b| b == asset));
+        fs::write(part.join("card/dex/classes.dex"), b"damaged").unwrap();
+        card
+    } else {
+        fs::write(part.join("dex/classes.dex"), b"damaged").unwrap();
+        bytes
+    };
+    build(false);
+    assert_eq!(fs::read(apk).unwrap(), bytes);
+}
+
+#[test]
+fn checks_locate_the_android_minimum_and_respect_the_installed_ndk() {
+    let tmp = tempfile::tempdir().unwrap();
+    let app = tmp.path();
+    let sdk = app.join("Android SDK");
+    std::fs::write(
+        app.join("app.contract"),
+        "component App:\n  view:\n    text \"Hi\"\n",
+    )
+    .unwrap();
+    let check = |value: &str, world, bounds: &[&str]| {
+        let worlds = if world {
+            r#","worlds":{"world":"exact-game-plant-life"}"#
+        } else {
+            ""
+        };
+        let text = format!(
+            r#"{{"app":{{"id":"org.sample","name":"λ 30.0"}},
+            "host":{{"android":{{"minSdkVersion": {value}}}}}{worlds}}}"#
+        );
+        std::fs::write(app.join("app.json"), &text).unwrap();
+        for args in [&["check"][..], &["check", "android"]] {
+            let output = Command::new(env!("CARGO_BIN_EXE_exact"))
+                .current_dir(app)
+                .env("ANDROID_HOME", &sdk)
+                .args(args)
+                .arg("--json")
+                .output()
+                .unwrap();
+            let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+            assert_eq!(
+                output.status.success(),
+                bounds.is_empty(),
+                "{args:?} {text} {json}"
+            );
+            if !bounds.is_empty() {
+                let finding = &json["findings"][0];
+                let message = finding["message"].as_str().unwrap();
+                for part in bounds.iter().copied().chain(["host.android.minSdkVersion"]) {
+                    assert!(message.contains(part), "{message}");
+                }
+                let range = &finding["range"];
+                assert_eq!(range["file"], "app.json", "{finding}");
+                let start = range["start"].as_u64().unwrap() as usize;
+                let end = range["end"].as_u64().unwrap() as usize;
+                assert_eq!(&text[start..end], value);
+            }
+        }
+    };
+    check("36", false, &[]);
+    check("33", true, &[]);
+    for value in ["30.0", "28", "37", r#""30""#, "null", "false", "30.5"] {
+        check(value, false, &["29", "36", "integer"]);
+    }
+    for value in ["30", "34", "33.0"] {
+        check(value, true, &["33", "world"]);
+    }
+    let meta = sdk.join("ndk/27.1.12297006/meta");
+    std::fs::create_dir_all(&meta).unwrap();
+    std::fs::write(meta.join("platforms.json"), r#"{"min":21,"max":35}"#).unwrap();
+    check("35", false, &[]);
+    check("36", false, &["29", "35", "NDK"]);
+}
+
 #[test]
 fn refuses_unsupported_inputs_before_packaging() {
     let app = tempfile::tempdir().unwrap();
@@ -242,12 +450,7 @@ fn windows_builds_card_without_a_pack() {
 }
 
 fn write_card(root: &std::path::Path) {
-    let card = r##"component Hello:
-  view:
-    column display="flex" padding=8:
-      text "Card" color="#123456"
-      image "assets/sample.png" width=96 height=48
-"##;
+    let card = include_str!("../../../toolchain/android/card.contract");
     std::fs::create_dir_all(root.join("assets")).unwrap();
     std::fs::write(
         root.join("assets/sample.png"),
@@ -296,10 +499,7 @@ fn build_source_fixture(images: bool) {
     assert_eq!(contains(b"Lexact/android/images/ImageDiskCache;"), images);
     std::fs::write(
         source,
-        hello.replace(
-            "    text ",
-            "    column background-color=\"Canvas\":\n      text ",
-        ),
+        hello.replace("    text ", "    column:\n      if true:\n        text "),
     )
     .unwrap();
     let refused = build();
@@ -370,6 +570,24 @@ pub(super) fn check_source_build(
     let manifest = root.join("app.json");
     let original = std::fs::read(&manifest).unwrap();
     let mut app: serde_json::Value = serde_json::from_slice(&original).unwrap();
+    let selected = clang.with_file_name("aarch64-linux-android30-clang.cmd");
+    let mut raised = app.clone();
+    raised["host"]["android"]["minSdkVersion"] = 30.into();
+    std::fs::write(&manifest, raised.to_string()).unwrap();
+    let missing = run(&["build", "android", "--plan"]).1;
+    assert_eq!(missing["result"]["state"], "blocked", "{missing}");
+    assert!(
+        missing["result"]["blockers"][0]
+            .as_str()
+            .unwrap()
+            .contains("android30-clang.cmd"),
+        "{missing}"
+    );
+    std::fs::rename(&clang, &selected).unwrap();
+    let present = run(&["build", "android", "--plan"]).1;
+    assert_eq!(present["result"]["state"], "prepared", "{present}");
+    std::fs::rename(&selected, &clang).unwrap();
+    std::fs::write(&manifest, &original).unwrap();
     app["worlds"] = serde_json::json!({"world": "exact-game-plant-life"});
     for (name, contents, reason) in [
         ("app.ts", String::new(), "TypeScript"),
@@ -393,6 +611,23 @@ pub(super) fn check_source_build(
         command.extend_from_slice(args);
         assert_eq!(run(&command).1["result"]["state"], "blocked");
     }
+    std::fs::write(
+        &source,
+        hello.replace("\"Hello world\"", "\"Hello world\" color=\"CanvasText\""),
+    )
+    .unwrap();
+    let plan = run(&["build", "android", "--plan"]).1;
+    assert_eq!(plan["result"]["state"], "prepared", "{plan}");
+    std::fs::write(
+        &source,
+        hello.replace(
+            "    text ",
+            "    text:\n      text \"Nested \"\n      text ",
+        ),
+    )
+    .unwrap();
+    let plan = run(&["build", "android", "--plan"]).1;
+    assert_eq!(plan["result"]["state"], "prepared", "{plan}");
     write_card(root);
     let plan = run(&["build", "android", "--plan"]).1;
     assert_eq!(plan["result"]["state"], "prepared", "{plan}");
@@ -401,12 +636,17 @@ pub(super) fn check_source_build(
         std::fs::read_to_string(&source).unwrap(),
         hello.replace(
             "    text ",
-            "    text:\n      text \"Nested \"\n      text ",
+            "    text:\n      text \"Nested \" padding=18\n      text ",
         ),
         hello.replace(
             "    text ",
-            "    column background-color=\"Canvas\":\n      text ",
+            "    text:\n      text \"Nested \" background-color=\"#ffff00\"\n      text ",
         ),
+        hello.replace(
+            "    text ",
+            "    text:\n      text \"Nested \" line-height=80\n      text ",
+        ),
+        hello.replace("    text ", "    column:\n      if true:\n        text "),
     ] {
         std::fs::write(&source, invalid).unwrap();
         let plan = run(&["build", "android", "--plan"]).1;

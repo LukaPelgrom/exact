@@ -604,6 +604,17 @@ fn step_json(step: &Step, s: &mut String) {
         }
         // @ref LLP 1125 §4 — the driver's `prefer midi.*` and `tap midi`, and `state.midi.sent`.
         Step::Midi { step, .. } => midi_step(step, s),
+        Step::DismissBrowser { .. } => s.push_str(r#"{"op":"dismiss-browser""#),
+        Step::Scroll { target, .. } => {
+            s.push_str(r#"{"op":"scroll","target":"#);
+            q(target, s);
+        }
+        Step::ExpectSent { path, value, .. } => {
+            s.push_str(r#"{"op":"expect-sent","path":"#);
+            q(path, s);
+            s.push_str(r#","value":"#);
+            state_literal(value, s);
+        }
         Step::ExpectState {
             name,
             comparison,
@@ -864,6 +875,11 @@ fn state_literal(value: &Expr, s: &mut String) {
         Expr::Number(n, _) => s.push_str(&format!("{n}")),
         Expr::Str(t, _) => q(t, s),
         Expr::Bool(b, _) => s.push_str(&format!("{b}")),
+        Expr::Ident(path, _) => {
+            s.push_str(r#"{"state":"#);
+            q(path, s);
+            s.push('}');
+        }
         Expr::Some(inner, _) => {
             s.push_str("{\"some\":");
             state_literal(inner, s);

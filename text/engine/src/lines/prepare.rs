@@ -539,8 +539,10 @@ impl Prepared {
         } else {
             Vec::new()
         };
+        let mut has_negative_edges = false;
         for e in &itemization.edges {
             charge!(work);
+            has_negative_edges |= e.width < 0.;
             let i = flow.index(e.byte);
             if e.start {
                 if let Some(v) = edge_width.get_mut(i) {
@@ -613,6 +615,7 @@ impl Prepared {
                             if run.end == i
                                 && flow.cells[i - 1].is_text()
                                 && flow.style(i - 1) == c_style
+                                && itemization.context(i - 1) == itemization.context(i)
                                 && merged.level(i - 1) == merged.level(i) =>
                         {
                             run.end += 1
@@ -701,7 +704,10 @@ impl Prepared {
                 let space =
                     c.ch() == ' ' && whitespace::collapses(styles[flow.style(i)].white_space);
                 let place = c.is_place() && settings.applies(PlaceRule::LeadingTrim);
+                // When the opening edge wraps with its text, the new line
+                // keeps that edge and drops the leading collapsible space.
                 let ts = if (space || place) && ew == (0., 0.)
+                    || space && ew.0 > 0. && i + 1 < cells && flow.same_text_item(i, i + 1)
                     || c.is_empty_inline() && trim_start[i + 1] as usize > i + 1
                 {
                     trim_start[i + 1]
@@ -725,6 +731,11 @@ impl Prepared {
                 cache.run.level.0 == resolved_default_base
                     && (idx == 0 || runs[idx - 1].run.bytes.end == cache.run.bytes.start)
             });
+        let plain_measure = itemization.boxes.is_empty()
+            && tabs.is_empty()
+            && edge_prefix.is_empty()
+            && spaced_hyphens.is_empty()
+            && !flow.has_place;
         let simple_header = flow.cells.is_empty()
             || (shaper_caps.unsafe_to_break
                 && shaper_caps.unsafe_to_concat
@@ -733,11 +744,7 @@ impl Prepared {
                 && resolved_default_base <= 1
                 && (resolved_default_base == 0 || (0..cells).all(|i| merged.level(i) == Some(1)))
                 && bases.is_empty()
-                && itemization.boxes.is_empty()
-                && tabs.is_empty()
-                && edge_prefix.is_empty()
-                && spaced_hyphens.is_empty()
-                && !flow.has_place
+                && plain_measure
                 && !flow.has_paint_positions
                 && shape_failure.is_none()
                 && runs_contiguous_same_level
@@ -796,9 +803,7 @@ impl Prepared {
             && break_space_items.is_empty()
             && spaced_hyphens.is_empty()
             && tabs.is_empty()
-            && edge_width.is_empty()
-            && edge_prefix.is_empty()
-            && removed_edge_prefix.is_empty()
+            && !has_edges
             && box_fonts.is_empty()
             && word_segmentations.is_empty()
             && vertical_calc.is_empty()
@@ -846,6 +851,8 @@ impl Prepared {
             soft_breaks_prefix_exact,
             plain_prefix_header: simple_header,
             has_joining_runs,
+            has_negative_edges,
+            plain_measure,
             estimated_heap_bytes,
             tab_size: settings.tab_size,
             prefix,

@@ -72,15 +72,20 @@ impl Build<'_, '_, '_> {
         index: usize,
         children: &mut Vec<Child>,
         key: NodeKey,
-    ) -> Result<Option<String>, String> {
+    ) -> Result<(), String> {
         let style = &self.styles[index];
         let white_space = self.computed[index].text.white_space;
         let is_break = |id: usize| self.doc.elements[id].name == "br";
         let has_break = children
             .iter()
             .any(|child| matches!(child, Child::Element(id) if is_break(*id)));
-        if !has_break {
-            return Ok(None);
+        if !has_break
+            || (self.independent_text.contains(&index)
+                && children.iter().all(|child| {
+                    matches!(child, Child::Element(id) if is_break(*id) && self.styles[*id].clear == ClearSide::None)
+                }))
+        {
+            return Ok(());
         }
         let all_clearing_between_blocks = children.iter().all(|child| match child {
             Child::Text(t) => css_whitespace(t) && white_space == WhiteSpace::Normal,
@@ -91,7 +96,7 @@ impl Build<'_, '_, '_> {
             }
         });
         if all_clearing_between_blocks {
-            return Ok(None);
+            return Ok(());
         }
         let br_between_atomics = self.doc.elements[index].name == "body"
             && children.iter().all(|child| match child {
@@ -107,7 +112,7 @@ impl Build<'_, '_, '_> {
                 }
             });
         if br_between_atomics {
-            return Ok(None);
+            return Ok(());
         }
         let cell_lines = style.display == Display::TableCell && style.table.baseline;
         if !(matches!(style.display, Display::Block | Display::InlineBlock) || cell_lines)
@@ -118,19 +123,33 @@ impl Build<'_, '_, '_> {
         if self.atomic_lines(index, children) {
             // Collapsible whitespace at the start or end of a forced line vanishes.
             children.retain(|c| matches!(c, Child::Element(_)));
-            return Ok(None);
+            return Ok(());
+        }
+        // A trailing absolute block leaves all forced lines intact. Keep
+        // the box after the text so its containing block can position it.
+        let mut end = children.len();
+        while let Some(Child::Element(id)) = children[..end].last() {
+            let child = &self.computed[*id].style;
+            if child.position != Position::Absolute
+                || child.display != Display::Block
+                || style.writing.mode.is_vertical()
+                || [child.inset[0], child.inset[2]] == [LengthValue::Auto; 2]
+            {
+                break;
+            }
+            end -= 1;
         }
         let mut text = String::new();
         let mut needs_text = true;
         const OUTER_SPACE: [char; 4] = [' ', '\n', '\r', '\t'];
-        for (i, child) in children.iter().enumerate() {
+        for (i, child) in children[..end].iter().enumerate() {
             match child {
                 Child::Text(run) if needs_text => {
                     let mut run = run.as_str();
                     if i == 0 {
                         run = run.trim_start_matches(OUTER_SPACE);
                     }
-                    if i + 1 == children.len() {
+                    if i + 1 == end {
                         run = run.trim_end_matches(OUTER_SPACE);
                     }
                     if !break_run(run) {
@@ -161,6 +180,7 @@ impl Build<'_, '_, '_> {
         if needs_text {
             return Err("br context".into());
         }
-        Ok(Some(text))
+        children.splice(..end, [Child::Text(text)]);
+        Ok(())
     }
 }

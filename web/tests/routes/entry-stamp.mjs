@@ -44,7 +44,30 @@ async function privateLink(page, {wait}) {
   assert.equal(await page.evaluate("matrix.node('private-field').value"),'outgoing visit','an intercepted link preserves a private root slot');
 }
 
+async function refusedURL(page) {
+  const rows = await page.evaluate(`(() => {
+    const read = () => [location.pathname, matrix.text('route'), navigation.currentEntry.index];
+    function refuse(method, id) {
+      const write = history[method];
+      history[method] = () => { throw new DOMException('refused', 'SecurityError'); };
+      try { matrix.node(id).click(); } finally { history[method] = write; }
+      return read();
+    }
+    const push = refuse('pushState', 'next');
+    matrix.node('next').click();
+    return [push, read(), refuse('replaceState', 'replace')];
+  })()`);
+  const detail = ['/items/b','/items/b',1];
+  assert.deepEqual(rows,[['/','/',0],detail,detail],'a refused URL write keeps the displayed route');
+}
+
 export function stampTests(check) {
+  check('refused URL write',refusedURL,{fixture:'scalar-pop'});
+  check('refused URL write seed',refusedURL,{
+    fixture:'scalar-pop',
+    seed:html=>once(html,'if(saved?.rows&&prepared!==saved.rows)patch(r,prepared=saved.rows);',''),
+    refusal:'a refused URL write keeps the displayed route',
+  });
   const reload = async page => {
     await page.reload();
     await privateStamp(page,true);

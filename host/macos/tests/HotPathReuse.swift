@@ -101,7 +101,9 @@ private func checkLiveRecycleAndRetiredSubtreeLeaves() {
   ctrl.removeFromSuperview()
 
   var revNum: UInt64 = 0
-  func mountDrawer(open: Bool, gen: UInt32, whole: Bool) {
+  func mountDrawer(
+    open: Bool, gen: UInt32, whole: Bool, labelWidth: Float = 100, collapsed: Bool = false
+  ) {
     let base: UInt32 = 500 + gen * 20
     try! host.apply(
       makeRevision(&revNum, whole: whole, roots: [1]) { rev, add in
@@ -113,7 +115,12 @@ private func checkLiveRecycleAndRetiredSubtreeLeaves() {
           rev.paints[4] = cardPaint
           add(base, .box, 0, 0, 0, 100, 24, [])
           rev.paints[base] = rowPaint
-          add(base + 1, .text, 0, 0, 30, 100, 20, [])
+          if collapsed { rev.transforms = [.init(node: base + 1, scale: 0)] }
+          if labelWidth == 0 {
+            add(base + 1, .text, 0, 0, 0, 0, 0, [])
+          } else {
+            add(base + 1, .text, 0, 0, 30, labelWidth, 20, [])
+          }
           add(base + 2, .box, SceneFlag.focusable, 0, 60, 100, 24, [])
           rev.paints[base + 2] = rowPaint
         } else {
@@ -130,18 +137,33 @@ private func checkLiveRecycleAndRetiredSubtreeLeaves() {
   precondition(drawerView.frame.origin == CGPoint(x: 22, y: 20), "recursive cachedPlacement drift")
   let leafBox = host.views[520]!
   let leafText = host.views[521]!
+  let oldFrame = leafText.frame
   let focusableLeaf = host.views[522]!
   mountDrawer(open: false, gen: 2, whole: false)
   precondition(!host.retiredViews.isEmpty, "clean nested drawer leaves must enter retiredViews")
-  mountDrawer(open: true, gen: 2, whole: false)
+  precondition(
+    leafText.superview == nil && !oldFrame.isEmpty && leafText.frame == oldFrame,
+    "a detached label took an intermediate frame")
+  mountDrawer(open: true, gen: 2, whole: false, labelWidth: 120)
   let reopenedBoxes = [host.views[4], host.views[540], host.views[542]]
   precondition(
     reopenedBoxes.contains { $0 === leafBox },
     "clean retired leaf box must be reused on drawer reopen")
   precondition(
     host.views[541] === leafText, "clean retired leaf text must be reused on drawer reopen")
+  precondition(leafText.frame.size == CGSize(width: 120, height: 20))
   precondition(
     !reopenedBoxes.contains { $0 === focusableLeaf }, "focusable leaf must never be pooled")
+  mountDrawer(open: false, gen: 3, whole: false)
+  mountDrawer(open: true, gen: 3, whole: false, collapsed: true)
+  precondition(host.views[561] === leafText && leafText.isHidden)
+  precondition(leafText.frame == .zero, "singular placement inherited the old frame")
+  mountDrawer(open: false, gen: 4, whole: false)
+  mountDrawer(open: true, gen: 4, whole: false)
+  precondition(host.views[581] === leafText && !leafText.isHidden && leafText.frame.width == 100)
+  mountDrawer(open: false, gen: 5, whole: false)
+  mountDrawer(open: true, gen: 5, whole: false, labelWidth: 0)
+  precondition(host.views[601] === leafText && leafText.frame == .zero && leafText.bounds == .zero)
 }
 
 final class ScaledWindow: NSWindow {

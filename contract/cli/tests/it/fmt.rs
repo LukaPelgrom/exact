@@ -4,7 +4,7 @@
 //! No checked-in file is formatted: source snapshots use their original
 //! path for import and asset resolution.
 
-use contract_syntax::fmt::format;
+use contract_syntax::fmt::{format, format_canonical};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -106,11 +106,16 @@ fn round_trip(path: &Path, ahead: &super::ahead::Ahead) -> String {
     let src = std::fs::read_to_string(path).unwrap();
     let formatted = format(&src).unwrap_or_else(|e| panic!("{name}: {e}"));
     assert_eq!(shape(&src), shape(&formatted), "{name}: the tree changed");
-    assert_eq!(
-        format(&formatted).unwrap(),
-        formatted,
-        "{name}: not idempotent"
-    );
+    // Run the same comparison as `exact fmt --check` on each first pass.
+    let canonical = format_canonical(&src).unwrap_or_else(|e| panic!("{name}: {e}"));
+    for (mode, once) in [(false, &formatted), (true, &canonical)] {
+        let twice = contract::format_source_at(path, once, mode, |_| Ok(()))
+            .unwrap_or_else(|e| panic!("{name} after formatting: {e}"));
+        assert_eq!(
+            &twice, once,
+            "{name}: fmt --check failed (canonical={mode})"
+        );
+    }
     let over = src.lines().filter(|l| l.chars().count() > 100).count();
     let still_over = formatted
         .lines()
@@ -135,6 +140,20 @@ fn round_trip(path: &Path, ahead: &super::ahead::Ahead) -> String {
                 src.lines().count(),
                 formatted.lines().count()
             )
+        }
+        // The Windows host compiles the UI before binding the streaming manifest (LLP 1016.000).
+        Err(error) if name == "apps/local-chat/app.contract" => {
+            assert_eq!(error.id, "ndjson-post-target", "{error}");
+            let after = contract::compile_path_source(path, &formatted).unwrap_err();
+            assert_eq!(error, after, "{name}: the target refusal changed");
+            let plan = contract::compile(&src).unwrap();
+            let formatted_plan = contract::compile(&formatted).unwrap();
+            assert_eq!(
+                plan.encode(),
+                formatted_plan.encode(),
+                "{name}: the plan changed"
+            );
+            format!("{name}: byte-identical plan and unchanged target refusal")
         }
         Err(error)
             if name == "contract/corpus/origin-collection.contract"

@@ -706,7 +706,13 @@ pub(crate) fn escape(rest: &str) -> Result<(char, usize), String> {
                 .map(|decoded| (decoded, len))
                 .ok_or_else(|| format!("`\\u{{{hex}}}` is no Unicode character: a code point is 0 to 10FFFF, and not a surrogate (write `\\u{{1F600}}`, not a surrogate pair)"));
         }
-        c => return Err(format!("unknown escape `\\{c}`; {ACCEPTED}")),
+        c => {
+            let mut message = format!("unknown escape `\\{c}`; {ACCEPTED}");
+            if c == 'r' {
+                message.push_str(r". Write `\u000d` for a carriage return or `\\r` for a backslash followed by r.");
+            }
+            return Err(message);
+        }
     };
     Ok((simple, c.len_utf8()))
 }

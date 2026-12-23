@@ -8,6 +8,15 @@ final class SceneButton: SceneButtonBase {
     var symbolKey: AnyHashable?
     var symbolTint: UIColor?
     var symbolConfig: UIImage.SymbolConfiguration?
+    var reportedFace:
+      (node: UInt32, generation: UInt32, source: String, width: Float, height: Float)?
+    override func didMoveToWindow() {
+      super.didMoveToWindow()
+      if window != nil, let host {
+        let id = UInt32(clamping: tag)
+        if host.views[id] === self { host.reportButtonFace(id, self) }
+      }
+    }
   #endif
   var faceSignature: ButtonFaceSignature?
   override func tintColorDidChange() {
@@ -28,6 +37,7 @@ extension SessionView {
       button.symbolKey = nil
       button.symbolTint = nil
       button.symbolConfig = nil
+      button.reportedFace = nil
     #endif
     button.faceSignature = nil
     button.resetSceneConfiguration()
@@ -128,9 +138,64 @@ extension SessionView {
       }
     #endif
     button.applySceneConfiguration(config)
+    #if IMAGES
+      if button.window != nil { reportButtonFace(id, button) }
+    #endif
     invalidateHatchFace(self, id)
   }
+
+  #if IMAGES
+    func measuredButtonFace(_ id: UInt32, _ button: SceneButton) -> CGSize? {
+      guard let snapshot, button.configuration != nil else { return nil }
+      button.updateConfiguration()
+      let fit = button.sizeThatFits(CGSize(width: 4096, height: 4096))
+      guard fit.width.isFinite, fit.height.isFinite, fit.width > 0, fit.height > 0 else {
+        return nil
+      }
+      // Subtract the authored padding that layout adds around the leaf, so unauthored edges keep
+      // UIKit's automatic insets
+      var authoredX: CGFloat = 0
+      var authoredY: CGFloat = 0
+      if let face = sceneButtonFace(snapshot, id) {
+        if face.flags & 1 != 0 { authoredY += CGFloat(face.insetTop) }
+        if face.flags & 2 != 0 { authoredX += CGFloat(face.insetRight) }
+        if face.flags & 4 != 0 { authoredY += CGFloat(face.insetBottom) }
+        if face.flags & 8 != 0 { authoredX += CGFloat(face.insetLeft) }
+      }
+      let scale = max(1, button.traitCollection.displayScale)
+      let width = ceil(max(0, fit.width - authoredX) * scale - 1e-4) / scale
+      let height = ceil(max(0, fit.height - authoredY) * scale - 1e-4) / scale
+      return width > 0 && height > 0 ? CGSize(width: width, height: height) : nil
+    }
+
+    func reportButtonFace(_ id: UInt32, _ button: SceneButton) {
+      guard let (node, generation, source) = buttonSymbolIdentityHook(self, button),
+        let size = measuredButtonFace(id, button)
+      else {
+        if let previous = button.reportedFace {
+          queueButtonFaceSizeHook(self, previous.node, previous.generation, previous.source, nil)
+          button.reportedFace = nil
+        }
+        return
+      }
+      if let previous = button.reportedFace, previous.node != node {
+        queueButtonFaceSizeHook(self, previous.node, previous.generation, previous.source, nil)
+      }
+      let measured = (node, generation, source, Float(size.width), Float(size.height))
+      if let previous = button.reportedFace, previous == measured { return }
+      button.reportedFace = measured
+      queueButtonFaceSizeHook(self, node, generation, source, size)
+    }
+  #endif
 }
 
 @inline(__always) private func sceneButtonFace<T>(_: T, _: UInt32) -> ButtonFaceOverride? { nil }
 @MainActor @inline(__always) private func invalidateHatchFace<T: UIView>(_: T, _: UInt32) {}
+#if IMAGES
+  @MainActor @inline(__always) private func buttonSymbolIdentityHook<T: UIView>(
+    _: T, _: SceneButton
+  ) -> (UInt32, UInt32, String)? { nil }
+  @MainActor @inline(__always) private func queueButtonFaceSizeHook<T: UIView>(
+    _: T, _: UInt32, _: UInt32, _: String, _: CGSize?
+  ) {}
+#endif

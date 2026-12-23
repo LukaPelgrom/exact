@@ -347,6 +347,8 @@ mod tests {
             ("10 20%", "10px 20%"),
             ("auto 4px", "auto 4px"),
             ("5% 5%", "5%"),
+            ("10PX", "10px"),
+            ("auto 4Px", "auto 4px"),
         ] {
             assert_eq!(ViewTimelineInset::parse(text).unwrap().css(), css, "{text}");
         }
@@ -410,6 +412,9 @@ mod tests {
                 "entry-crossing 20px exit-crossing 100%",
             ),
             ("contain 50", "contain 50px contain 100%"),
+            // A unit is ASCII case-insensitive (CSS Values 4 §6).
+            ("0PX 300Px", "0px 300px"),
+            ("entry 20PX", "entry 20px entry 100%"),
         ] {
             let r = AnimationRange::parse(text).unwrap_or_else(|| panic!("{text}"));
             assert_eq!(r.css(), css, "{text}");

@@ -23,7 +23,6 @@ pub(crate) fn check_ignored(
     // parser on a separate plan so probing choices selects no page helpers.
     let plan = &Plan::new(raw);
     let frames = exact_plan_kernel_helpers::bridge::keyframes(plan);
-    let mut failures = vec![None; plan.regions.len()];
     for node in plan.nodes.iter() {
         for id in node.bindings.iter() {
             let b = plan.binding(id);
@@ -32,7 +31,7 @@ pub(crate) fn check_ignored(
                 (BindingKind::Style, Some(StyleId::LayoutTransition)) => layout,
                 _ => continue,
             };
-            let mut scope = crate::expr::Scope::with_arm_cache(plan, node.arm, &mut failures);
+            let mut scope = crate::expr::Scope::at_arm(plan, node.arm);
             scope.string_choices = true;
             scope.optional_style = true;
             scope.validate_only = true;

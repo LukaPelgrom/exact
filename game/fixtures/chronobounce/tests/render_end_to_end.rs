@@ -15,7 +15,7 @@ use exact_game_render_core::ShaderKeys;
 use exact_gpu_device::{
     Capabilities, Command, Device, Format, Handle, ReplyBody, SubmissionId, Texture,
 };
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", debug_assertions))]
 use exact_gpu_painter::PAINTER_MEMORY_CAP_BYTES;
 use exact_gpu_painter::{BLUR_WGSL, GLYPH_WGSL, PAINTER_WGSL};
 use std::time::{Duration, Instant};

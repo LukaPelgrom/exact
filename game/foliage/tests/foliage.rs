@@ -15,6 +15,18 @@ use exact_gpu_device::{
 use exact_gpu_wgpu::WgpuDevice;
 use naga::valid::{Capabilities as NagaCaps, ValidationFlags, Validator};
 
+#[path = "../../terrain/tests/support/eye.rs"]
+mod eye;
+
+#[test]
+fn the_wheat_view_vector_points_at_the_camera() {
+    eye::check(
+        include_str!("../src/foliage.wgsl"),
+        "fol",
+        "struct BladeGeom",
+    );
+}
+
 fn validate_wgsl(name: &str, text: &str) {
     let module = naga::front::wgsl::parse_str(text).unwrap_or_else(|err| {
         panic!(
@@ -186,11 +198,13 @@ fn seeded_excess_foliage_cpu_work_is_refused() {
         solids.shape(exact_game_3d::Shape::cuboid(Vec3::splat(0.5)));
         solids.material(exact_game_3d::Material::new([0.8; 3]));
         solids.shadows(Shadows::new().cascades(1).size(128).distance(40.0));
+        #[allow(unused_mut)]
         let mut foliage = FoliageFieldProducer::new(1);
         #[cfg(debug_assertions)]
         if seeded {
             foliage = foliage.seeded_excess_work();
         }
+        let _ = seeded;
         let mut renderer = Renderer::new(Capabilities::default(), 1, 1);
         renderer.add(solids);
         renderer.add(foliage);

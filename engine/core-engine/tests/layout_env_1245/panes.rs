@@ -101,3 +101,58 @@ component App:
         assert_eq!(node_frame(&mut e, &s, "peer"), frame);
     }
 }
+
+#[test]
+fn duo_fitted_pane_measures_content_independently_of_the_allocation() {
+    let (mut e, mut s) = panes();
+    let mut viewport = sample_at(466., 678.);
+    viewport.preferences = 1 << 31;
+    assert_eq!(e.resize_with_sample(viewport), Verdict::Accepted);
+    e.open("/safe-areas/panes").unwrap();
+    sync_snapshot(&mut e, &mut s);
+    let container = node_id(&mut e, "panes-arrangement");
+    let payload = &s.row::<exact_scene::NativeViewData>(container).unwrap().1;
+    assert!(payload.contains(r#""pane-layout":"vertical-fit""#));
+    let pane = mounted(&mut e, &s, "panes-bottom");
+    // Start with an equal split, then resize the child before UIKit can
+    // report its next allocation. Only the content should constrain the fit.
+    for (press, requested, allocated) in [
+        (false, 200, 339.),
+        (false, 200, 234.),
+        (true, 250, 234.),
+        (false, 250, 284.),
+        (true, 200, 284.),
+        (false, 200, 234.),
+    ] {
+        let report = OwnerSample {
+            width: 466.,
+            height: allocated,
+            cover: 1,
+            safe_area: SafeAreaInsets {
+                right: 84.,
+                bottom: 34.,
+                ..Default::default()
+            },
+        };
+        assert!(matches!(
+            e.update_owner(pane, Some(report)),
+            Verdict::Accepted | Verdict::Idle
+        ));
+        sync_snapshot(&mut e, &mut s);
+        if press {
+            let node = node_id(&mut e, &format!("panes-{requested}"));
+            assert_eq!(
+                e.post(exact_engine_api::Event::Press { node }),
+                Verdict::Queued
+            );
+            assert_eq!(e.run(), Verdict::Accepted);
+            sync_snapshot(&mut e, &mut s);
+        }
+        assert_eq!(node_frame(&mut e, &s, "panes-bottom").3, allocated);
+        assert_eq!(
+            node_frame(&mut e, &s, "panes-bottom-content"),
+            (0., 0., 382., requested as f32)
+        );
+        assert_eq!(e.update_owner(pane, Some(report)), Verdict::Idle);
+    }
+}

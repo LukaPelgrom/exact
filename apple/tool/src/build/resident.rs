@@ -14,10 +14,9 @@ impl Resident {
         let valid = session
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'-');
-        if session.is_empty() || session.len() > 40 || !valid {
-            return Err("session id needs 1..40 ASCII letters, digits or hyphens".into());
-        }
-        fs::metadata(app.join("app.contract")).map_err(|e| e.to_string())?;
+        reject_if!(session.is_empty() || session.len() > 40 || !valid =>
+            "session id needs 1..40 ASCII letters, digits or hyphens".into());
+        fs::metadata(app.join("app.contract"))?;
         Ok(())
     }
     pub fn preflight(session: &str, app: &Path) -> Result<Option<PathBuf>> {
@@ -27,11 +26,8 @@ impl Resident {
     /// nor a network transport (LLP 1199 D3).
     pub fn preflight_interactive(session: &str, app: &Path) -> Result<()> {
         let (plan, worker) = Self::preflight_plan(session, app)?;
-        if worker.is_some() {
-            return Err(Failure::environment(
-                "interactive iOS mode does not yet host app-source carriers; run `exact open ios /` for a deterministic carrier session",
-            ));
-        }
+        reject_if!(worker.is_some() =>
+            Failure::environment("interactive iOS mode does not yet host app-source carriers; run `exact open ios /` for a deterministic carrier session"));
         if let Some(fetch) = plan.fetches.iter().next() {
             let name = plan.str(plan.source(fetch.source).name);
             return Err(Failure::environment(format!(
@@ -45,16 +41,15 @@ impl Resident {
         app: &Path,
     ) -> Result<(contract::Manifest, exact_plan::Plan, contract::SourceMap)> {
         Self::validate(session, app)?;
-        let manifest = contract::Manifest::read(app)?;
+        let manifest = admit_manifest(app)?;
         let id = &manifest.id;
-        if !id.split('.').all(|label| {
+        reject_if!(!id.split('.').all(|label| {
             !label.is_empty()
                 && label
                     .bytes()
                     .all(|b| b.is_ascii_alphanumeric() || b == b'-')
-        }) {
-            return Err("open ios: invalid app.id; repair ASCII labels in app.json".into());
-        }
+        }) =>
+            "open ios: invalid app.id; repair ASCII labels in app.json".into());
         let (plan, map) = origin::compile(
             &app.join("app.contract"),
             origin::Target::Resident,
@@ -103,7 +98,7 @@ impl Resident {
         let output = Output::claim(out)?;
         let source = out.join("source/app.contract");
         if source.parent().unwrap().exists() {
-            fs::remove_dir_all(source.parent().unwrap()).map_err(|e| e.to_string())?;
+            fs::remove_dir_all(source.parent().unwrap())?;
         }
         copy(app, source.parent().unwrap())?;
         prebuilt::stamp_with(session, || Ok(output), &source, app, stage, None)
@@ -114,7 +109,7 @@ pub(super) fn copy(from: &Path, to: &Path) -> Result<()> {
 }
 
 pub(super) fn copy_dir(from: &Path, to: &Path, skip_exact: bool) -> Result<()> {
-    let canonical_from = fs::canonicalize(from).map_err(|e| e.to_string())?;
+    let canonical_from = fs::canonicalize(from)?;
     let resolved_to = resolve_path(to)?;
     if let Ok(rel) = resolved_to.strip_prefix(&canonical_from) {
         let under_exact = skip_exact
@@ -132,9 +127,7 @@ fn resolve_path(path: &Path) -> Result<PathBuf> {
     let absolute = if path.is_absolute() {
         path.to_path_buf()
     } else {
-        std::env::current_dir()
-            .map_err(|e| e.to_string())?
-            .join(path)
+        std::env::current_dir()?.join(path)
     };
     let mut resolved = PathBuf::new();
     for component in absolute.components() {
@@ -144,14 +137,14 @@ fn resolve_path(path: &Path) -> Result<PathBuf> {
             std::path::Component::CurDir => {}
             std::path::Component::ParentDir => {
                 if resolved.exists() {
-                    resolved = fs::canonicalize(&resolved).map_err(|e| e.to_string())?;
+                    resolved = fs::canonicalize(&resolved)?;
                 }
                 resolved.pop();
             }
             std::path::Component::Normal(part) => {
                 resolved.push(part);
                 if resolved.exists() {
-                    resolved = fs::canonicalize(&resolved).map_err(|e| e.to_string())?;
+                    resolved = fs::canonicalize(&resolved)?;
                 }
             }
         }
@@ -160,10 +153,10 @@ fn resolve_path(path: &Path) -> Result<PathBuf> {
 }
 
 fn copy_entries(from: &Path, to: &Path, skip_exact: bool) -> Result<()> {
-    fs::create_dir_all(to).map_err(|e| e.to_string())?;
-    for entry in fs::read_dir(from).map_err(|e| e.to_string())? {
-        let entry = entry.map_err(|e| e.to_string())?;
-        let file_type = entry.file_type().map_err(|e| e.to_string())?;
+    fs::create_dir_all(to)?;
+    for entry in fs::read_dir(from)? {
+        let entry = entry?;
+        let file_type = entry.file_type()?;
         if file_type.is_symlink() {
             continue;
         }
@@ -176,10 +169,53 @@ fn copy_entries(from: &Path, to: &Path, skip_exact: bool) -> Result<()> {
         if file_type.is_dir() {
             copy_entries(&path, &target, skip_exact)?;
         } else if file_type.is_file() {
-            fs::copy(&path, &target).map_err(|e| e.to_string())?;
+            fs::copy(&path, &target)?;
         }
     }
     Ok(())
+}
+
+pub(super) fn admit_manifest(app: &Path) -> Result<contract::Manifest> {
+    use exact_apple_stamp::classify::{classify, ClassifyRequest, DevelopmentHost, Target};
+    use exact_apple_stamp::{
+        host_manifest::HostPackManifest, plist::associated_domains, SdkTarget,
+    };
+
+    let manifest = contract::Manifest::read(app)?;
+    return_if!(associated_domains(&manifest).next().is_none() => Ok(manifest));
+    let sdk = SdkTarget::Simulator;
+    let plan = classify(&ClassifyRequest {
+        app_dir: app,
+        sdk,
+        overrides: Default::default(),
+        host_target: Target::MacArm64,
+        host_env: Default::default(),
+        development_host: Some(DevelopmentHost {
+            manifest: &HostPackManifest::default_for(sdk),
+            part_pin: None,
+        }),
+    })
+    .map_err(|e| Failure::finding(e.message, &["exact", "check", "ios"]))?;
+    let command: &[&str] = if plan.module_link {
+        &["exact", "build", "ios", "--sdk", "simulator"]
+    } else {
+        &[
+            "exact-apple-tool",
+            "build",
+            "simulator",
+            "--app",
+            "./app.contract",
+            "development",
+            "core",
+        ]
+    };
+    Err(Failure::finding(
+        format!(
+            "The resident host cannot embed host.ios.associatedDomains. On macOS with Xcode, run `{}` from the app directory.",
+            command.join(" ")
+        ),
+        command,
+    ))
 }
 
 pub(super) fn check_swift(
@@ -207,8 +243,8 @@ pub(super) fn check_swift(
 
 // Swift outside a declared package still requires a native extension.
 fn reject_loose_swift(app: &Path, directory: &Path, unused: bool) -> Result<()> {
-    for entry in fs::read_dir(directory).map_err(|e| e.to_string())? {
-        let path = entry.map_err(|e| e.to_string())?.path();
+    for entry in fs::read_dir(directory)? {
+        let path = entry?.path();
         let name = path
             .file_name()
             .and_then(|n| n.to_str())

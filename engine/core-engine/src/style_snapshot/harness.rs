@@ -82,11 +82,6 @@ where
         Ok(())
     }
 
-    /// Journal entries kept by the session across style snapshots.
-    pub fn session_journal(&self) -> &[String] {
-        self.session.as_ref().map_or(&[], Session::journal)
-    }
-
     /// Drain pending host commands emitted by committed actions.
     pub fn drain_session_commands(&mut self) -> Vec<(String, Vec<Value>)> {
         self.session

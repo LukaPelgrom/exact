@@ -11,3 +11,19 @@ pub(super) fn run(bytes: &[u8]) {
     let ack = Acknowledgement::new(h.session, h.revision, h.generation);
     assert_eq!(engine.acknowledge(ack), Verdict::Accepted);
 }
+
+macro_rules! first_frame {
+    ($name:literal $(, $driver:path)?) => {
+        mod product;
+        const LINKS: exact_core_plan::Links = exact_core_plan::Links {
+            $(layout: Some($driver),)?
+            ..include!(concat!(env!("OUT_DIR"), "/", $name, ".links.rs"))
+        };
+
+        fn main() {
+            let bytes = include_bytes!(concat!(env!("OUT_DIR"), "/", $name, ".plan"));
+            frame::run(bytes);
+        }
+    };
+}
+pub(super) use first_frame;

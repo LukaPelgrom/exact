@@ -24,8 +24,6 @@ import AppKit
       return view
     }
     guard var items = request.initialItems() else { return false }
-    var anchor = request.origin.flatMap(mounted)
-    if anchor?.visibleRect.isEmpty == true { anchor = nil }
     for id in request.pictures {
       guard let view = mounted(id), macPictureReady(view),
         let pixels = view.bitmapImageRepForCachingDisplay(in: view.bounds)
@@ -35,13 +33,19 @@ import AppKit
       image.addRepresentation(pixels)
       if !request.title.isEmpty { image.accessibilityDescription = request.title }
       items.append(image)
-      if anchor == nil && !view.visibleRect.isEmpty { anchor = view }
     }
     guard !items.isEmpty else { return false }
-    let view = anchor ?? content
-    let rect =
-      anchor?.visibleRect
-      ?? NSRect(x: content.bounds.midX, y: content.bounds.midY, width: 1, height: 1)
+    // Capturing a picture can run layout. Choose the anchor after the last capture.
+    func anchor(_ id: UInt32) -> (NSView, NSRect)? {
+      guard let view = mounted(id) else { return nil }
+      let rect = view.visibleContentBounds
+      return rect.isEmpty ? nil : (view, rect)
+    }
+    let source = request.origin.flatMap(anchor) ?? request.pictures.lazy.compactMap(anchor).first
+    let (view, rect) =
+      source ?? (
+        content, NSRect(x: content.bounds.midX, y: content.bounds.midY, width: 1, height: 1)
+      )
     let next = NSSharingServicePicker(items: items)
     next.delegate = self
     subject = request.title

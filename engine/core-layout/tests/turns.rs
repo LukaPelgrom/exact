@@ -582,6 +582,33 @@ fn the_driver_restores_wide_child_order() {
 }
 
 #[test]
+fn boxes_beside_the_parts_of_a_table_move_among_themselves() {
+    use exact_core::layout_seam::{LayoutDriver, LayoutKind::*};
+    use exact_core::SlotId;
+
+    for in_row in [false, true] {
+        let mut stage = Stage::new();
+        stage.driver.begin();
+        let mut mount = |parent, kind| stage.mount(Some(parent), kind, &Default::default(), "");
+        let table = mount(SlotId::initial(1), Table);
+        let row = mount(table, TableRow);
+        let parent = if in_row { row } else { table };
+        let [first, second] = [(); 2].map(|()| mount(parent, Container));
+        for moved in [false, true] {
+            if moved {
+                stage.driver.place_before(first, parent, None).unwrap();
+            }
+            stage.flush(1);
+            let index = |slot| {
+                let (job, key) = stage.driver.solver_box(slot).unwrap();
+                job.tree().child_index(key)
+            };
+            assert_eq!(index(first) > index(second), moved, "in a row: {in_row}");
+        }
+    }
+}
+
+#[test]
 fn a_long_ascii_run_uses_byte_offsets_for_graphemes() {
     for scalars in [8192, 65_536] {
         let world = worlds::shifted(scalars);

@@ -3,11 +3,12 @@
 // records, with the seed its description states.
 import { afterAll, setDefaultTimeout, test } from 'bun:test';
 import assert from 'node:assert/strict';
-import { mkdirSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs';
+import { copyFileSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { commandsFrom } from '../content.mjs';
 import { cargoEnv, Refusal } from '../line.mjs';
 import { prove } from '../tool.mjs';
-import { appended, placeOf, seedHeld, withPageContent } from '../place.mjs';
+import { appended, placeOf, seedHeld, stablePage, withPageContent } from '../place.mjs';
 import { scaffold } from '../new.mjs';
 import { copiedLock, ENGINE, scratch, scratched, scratchEngine } from './games.mjs';
 
@@ -36,6 +37,51 @@ test('a member builds in the engine\'s place, against the engine\'s records', ()
   assert.equal(place.checker, place.manifest);
   assert.deepEqual(place.mixer, { manifest: 'game/Cargo.toml', pkg: 'exact-game-audio-web' });
   assert.deepEqual(place.records(), { 'drift-nightly': { total: 1, grow: [] } });
+});
+
+const limit = '-Zallow-features=checksum-freshness,proc_macro_span';
+
+test('stable page probes inherit Cargo’s feature limit alongside the game’s compiler flags', async () => {
+  const remap = '--remap-path-prefix=/a game=/game';
+  for (const [input, expected] of [
+    [{ CARGO_ENCODED_RUSTFLAGS: '' }, []],
+    [{ CARGO_ENCODED_RUSTFLAGS: `${remap}\x1f--cfg=seed`, RUSTFLAGS: '--ignored' }, [remap, '--cfg=seed']],
+  ]) {
+    const { flags, env } = await stablePage(input);
+    assert(flags.includes(limit));
+    assert.deepEqual(env.CARGO_ENCODED_RUSTFLAGS.split('\x1f'), [...expected, limit]);
+  }
+});
+
+test('changing a member’s target flags invalidates the page helper and reaches its build probe', async () => {
+  const dir = join(root.dir, 'flags'), run = commandsFrom(dir);
+  mkdirSync(join(dir, '.cargo'), { recursive: true });
+  mkdirSync(join(dir, 'src'));
+  copyFileSync(join(ENGINE, 'rust-toolchain.toml'), join(dir, 'rust-toolchain.toml'));
+  writeFileSync(join(dir, 'Cargo.toml'), '[package]\nname = "helper"\nversion = "0.1.0"\nedition = "2021"\n[workspace]\n');
+  writeFileSync(join(dir, 'src/lib.rs'), '');
+  writeFileSync(join(dir, 'build.rs'), 'fn main() { println!("cargo:rustc-env=SEEN={}", std::env::var("CARGO_ENCODED_RUSTFLAGS").unwrap()); }');
+  const { PATH, HOME, RUSTUP_HOME, CARGO_BUILD_JOBS } = process.env;
+  const base = { PATH, HOME, RUSTUP_HOME, CARGO_BUILD_JOBS, CARGO_HOME: join(dir, 'cargo') };
+  const host = await run(['rustc', '--print', 'host-tuple'], base);
+  const target = 'CARGO_TARGET_' + host.toUpperCase().replaceAll('-', '_') + '_RUSTFLAGS';
+  const check = async (input, expected, fresh) => {
+    const { flags, env } = await stablePage({ ...base, ...input }, run, 'Cargo.toml');
+    const output = await run(['cargo', 'check', '--offline', '--quiet', '--message-format=json', ...flags], env);
+    const rows = output.split('\n').map(JSON.parse);
+    const probe = rows.find(row => row.reason === 'build-script-executed');
+    assert.deepEqual(probe.env, [['SEEN', [...expected, limit].join('\x1f')]]);
+    assert.equal(rows.find(row => row.target?.name === 'helper').fresh, fresh);
+  };
+  const config = join(dir, '.cargo/config.toml');
+  writeFileSync(config, '[build]\nrustflags = ["-Lbuild path"]\n');
+  await check({ [target]: '-Lfirst' }, ['-Lfirst'], false);
+  await check({ [target]: '-Lfirst' }, ['-Lfirst'], true);
+  await check({ [target]: '-Lsecond' }, ['-Lsecond'], false);
+  await check({ CARGO_BUILD_RUSTFLAGS: '-Lextra' }, ['-Lbuild path', '-Lextra'], false);
+  writeFileSync(config, `[target.${host}]\nrustflags = ["-Ltarget path"]\n[target.'cfg(all())']\nrustflags = "-Lmatched"\n`);
+  await check({}, ['-Ltarget path', '-Lmatched'], false);
+  await check({ RUSTFLAGS: '--cfg local' }, ['--cfg', 'local'], false);
 });
 
 const pinned = line => dir => cargoEnv({ own: true, dir, line }, [], { CARGO_TARGET_DIR: '/elsewhere' });

@@ -80,6 +80,32 @@ pub struct Tables {
 }
 
 impl Tables {
+    /// A scene's node items and side rows, and the bytes they hold: what comparing or copying
+    /// it visits. Development builds read it for the table-work counters.
+    #[cfg(debug_assertions)]
+    pub fn extent(&self) -> (u64, u64) {
+        struct Rows<'a>(&'a crate::Sides, u64, u64);
+        impl crate::Visit for Rows<'_> {
+            fn side<R: crate::Side>(&mut self) {
+                for (_, text) in R::of(self.0).values() {
+                    self.1 += 1;
+                    self.2 += (core::mem::size_of::<(u64, R, String)>() + text.len()) as u64;
+                }
+            }
+        }
+        let mut rows = Rows(&self.sides, 0, 0);
+        crate::each_side(&mut rows);
+        let items = self.items.len() as u64;
+        let children: usize = self.items.iter().map(|i| i.children.len()).sum();
+        let bytes = items * core::mem::size_of::<Item>() as u64 + 4 * children as u64;
+        (items + rows.1, bytes + rows.2)
+    }
+
+    #[cfg(not(debug_assertions))]
+    pub fn extent(&self) -> (u64, u64) {
+        (0, 0)
+    }
+
     /// The tables a whole snapshot carries.
     pub fn of(whole: &Revision) -> Refused<Self> {
         if whole.header.whole == 0 {
@@ -154,6 +180,8 @@ pub fn encode_iter<'a>(
     let mut feed = sides::Feed(&mut r, sides, Ok(()));
     if cfg!(exact_text_root) {
         feed.side::<Text>();
+        #[cfg(exact_android_canvas)]
+        feed.side::<Font>();
     } else {
         each_side(&mut feed);
     }

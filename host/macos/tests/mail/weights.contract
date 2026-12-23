@@ -22,6 +22,8 @@ component App:
         image "symbol:sf/star.fill" width=24 height=24 aria-label="Favorite" testId="star"
       button press=toggle testId="switch":
         text (heavy ? "Regular" : "Heavy") testId="caption"
+      text "Title" role="heading" font-size=31 font-weight=(heavy ? 700 : 400) testId="heading"
+      text "Title" role="heading" font-size=31 testId="default-heading"
       row width=(heavy ? 357 : 2200) flex-wrap="wrap" gap=5 testId="bar":
         for name in titles key=name:
           text name font-size=13 font-weight=(heavy ? 650 : 425) flex-shrink=0

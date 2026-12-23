@@ -1,0 +1,38 @@
+routes nav:
+  home "/" split width=280 minWidth=1000:
+    tools "/tools"
+    plain "/plain"
+  compose "/compose" modal:
+    step "/compose/step"
+component App:
+  state bare = true
+  action open(path: string):
+    nav = push(nav, path)
+  action toggle:
+    bare = !bare
+  view:
+    main navigationKey=`${top(nav).id}` width="100%" height="100%":
+      for e in stack(nav) key=e.id:
+        if e.name == "home":
+          column navigationKey=`${e.id}` position="absolute" inset=0:
+            button "Plain" press=open("/plain") testId="open-plain"
+            button "Tools" press=open("/tools") testId="open-tools"
+            button "Compose" press=open("/compose") testId="open-compose"
+        if e.name == "tools":
+          column navigationKey=`${e.id}` position="absolute" inset=0:
+            header:
+              h1 "Tools"
+              button "Refresh" press=toggle
+            button "Plain" press=open("/plain") testId="tools-plain"
+        if e.name == "plain":
+          column navigationKey=`${e.id}` navigationBar=(bare ? "none" : "auto") position="absolute" inset=0:
+            header:
+              h1 "Plain"
+              button "Share" press=toggle
+            button "Bar" press=toggle testId="toggle"
+        if e.name == "compose":
+          column navigationKey=`${e.id}` width=300 height=200:
+            button "Next" press=open("/compose/step") testId="open-step"
+        if e.name == "step":
+          column navigationKey=`${e.id}` navigationBar=(bare ? "none" : "auto") width=300 height=200:
+            button "Bar" press=toggle testId="toggle-step"

@@ -55,11 +55,12 @@ fn seeded_windows_keep_their_own_drafts_and_never_retry_conflicts() {
     .bytes;
     let library = tempfile::tempdir().unwrap();
     let window = || {
-        open(
+        open_linked(
             library.path().into(),
             plan.clone(),
             module.clone(),
             binding.clone(),
+            LIBRARIES,
         )
         .unwrap()
     };

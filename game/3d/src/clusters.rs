@@ -2,7 +2,7 @@
 #[cfg(debug_assertions)]
 use crate::ClusterWork;
 use crate::Lamp;
-use exact_game_core::math::{Pose, Vec3, powf, sqrt, tan};
+use exact_game_core::math::{powf, sqrt, tan, Pose, Vec3};
 use exact_game_core::{Camera, Lens};
 use exact_game_render_core::{FrameAt, FrameData, ORTHOGRAPHIC_DEPTH};
 pub(crate) const CELLS: usize = 16 * 9 * 24;

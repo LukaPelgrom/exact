@@ -90,6 +90,7 @@ size_t exact_snapshot_observe(const void *, const uint8_t *, size_t, uint8_t *, 
 
 const void *exact_snapshot_row(const void *, uint32_t, uint64_t);
 uint64_t exact_snapshot_node_table_mask(const void *, uint32_t);
+bool exact_snapshot_native_chrome_control_exposed(const void *, uint32_t);
 bool exact_snapshot_accepts_target(const void *, uint32_t, uint32_t);
 
 // Max-content passes +infinity. Min-content passes negative zero for a
@@ -119,6 +120,7 @@ void exact_snapshot_visit_reorders(const void *, void *, ExactReorderRowEmit);
 
 typedef struct { float top, right, bottom, left; } ExactSafeAreaInsets;
 typedef struct { uint32_t node, generation; } ExactContentOwnerId;
+int32_t exact_session_set_search_selection(void *, uint64_t, ExactContentOwnerId, bool);
 int32_t exact_session_attach_inspector(void *, uint64_t, ExactContentOwnerId, bool);
 int32_t exact_session_set_sheet_interaction(void *, uint64_t, ExactContentOwnerId, bool);
 typedef struct {
@@ -132,8 +134,9 @@ typedef struct {
 int32_t exact_session_update_owner(void *, ExactContentOwnerId, const ExactOwnerSample *);
 // Docked overlap in controller points, including the bottom band. Zero means hidden.
 int32_t exact_session_update_owner_with_keyboard(void *, ExactContentOwnerId, const ExactOwnerSample *, float);
-// A mounted controller's physical left/right minimum margins. NULL keyboard inherits.
-int32_t exact_session_update_controller(void *, ExactContentOwnerId, const ExactOwnerSample *, float, float, const float *);
+// Physical minimums and opening grouped section gap. NULL keyboard inherits.
+typedef struct { float left, right, first_section_top; } ExactControllerMargins;
+int32_t exact_session_update_controller(void *, ExactContentOwnerId, const ExactOwnerSample *, ExactControllerMargins, const float *);
 
 typedef struct {
     ExactSafeAreaInsets reach, overlap, keyboard;
@@ -197,9 +200,21 @@ typedef struct {
     uint32_t bar_side; // Unreported, clear, left or right on the first entry.
     float bar_width;
 } ExactNativeBand;
-int32_t exact_session_update_controller_chain(void *, ExactContentOwnerId, const ExactOwnerSample *, float, float, const float *, const ExactLayoutRegions *, const ExactNativeBand *, size_t);
+typedef struct {
+    uint32_t id;
+    uint8_t kind, active;
+    ExactSegmentRect frame;
+    ExactSafeAreaInsets margins;
+} ExactReservedRegion;
+// A null list means no measurement. A measured list may have zero rows.
+typedef struct {
+    const ExactReservedRegion *rows;
+    size_t count;
+} ExactReservedRegions;
+int32_t exact_session_update_controller_native(void *, ExactContentOwnerId, const ExactOwnerSample *, ExactControllerMargins, const float *, const ExactLayoutRegions *, const ExactNativeBand *, size_t, const ExactReservedRegions *);
+int32_t exact_session_update_controller_chain(void *, ExactContentOwnerId, const ExactOwnerSample *, ExactControllerMargins, const float *, const ExactLayoutRegions *, const ExactNativeBand *, size_t);
 // Submit a controller's regions in the same placement report as its safe area.
-int32_t exact_session_update_controller_regions(void *, ExactContentOwnerId, const ExactOwnerSample *, float, float, const float *, const ExactLayoutRegions *);
+int32_t exact_session_update_controller_regions(void *, ExactContentOwnerId, const ExactOwnerSample *, ExactControllerMargins, const float *, const ExactLayoutRegions *);
 typedef struct {
     float width;
     float height;
@@ -220,10 +235,11 @@ int32_t exact_session_resize_with_insets(void *, float, float, float, ExactSafeA
 int32_t exact_session_resize_with_sample(void *, const ExactViewportSample *);
 int32_t exact_session_keyboard_settled(void *, float);
 int32_t exact_session_resize_placed(void *, const ExactViewportSample *, float);
+int32_t exact_session_resize_native(void *, const ExactViewportSample *, float, const ExactNativeBand *, size_t, const ExactReservedRegions *);
 int32_t exact_session_resize_placed_chain(void *, const ExactViewportSample *, float, const ExactNativeBand *, size_t);
 size_t exact_session_column_rects(void *, ExactColumnRect *, size_t);
 typedef struct {
-    bool routed, controller, regions, padding, scroll_credit, dynamic_padding;
+    bool routed, controller, regions, padding, scroll_credit, dynamic_padding, reserved;
 } ExactInsetReaders;
 ExactInsetReaders exact_session_inset_readers(void *);
 void exact_session_sheet_preferences(void *, void *, void (*)(void *, uint32_t, bool), void (*)(void *, uint32_t, bool, const bool *, const bool *, size_t));

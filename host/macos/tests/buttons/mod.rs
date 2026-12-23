@@ -695,3 +695,43 @@ fn cold_mount_matches_reference_pixels_accessibility_and_focus() {
         false,
     );
 }
+
+#[test]
+#[ignore = "compares focus ring masks with the buttons an AppKit window shows"]
+fn focus_rings_follow_the_shape_a_button_shows() {
+    let app = tempfile::tempdir().unwrap();
+    fs::write(
+        app.path().join("app.json"),
+        r#"{"app":{"name":"Rings","id":"org.example.rings"},"host":{"macos":{"workerEngine":false}}}"#,
+    )
+    .unwrap();
+    fs::write(
+        app.path().join("app.contract"),
+        r##"component App:
+  state changed = false
+  action toggle:
+    changed = !changed
+  view:
+    column width="100%" height="100%" padding=20 gap=12:
+      button testId="pill" aria-label="Pill" press=toggle width=96 height=32 border-radius=(changed ? 0 : 16) background-color="#336699"
+      button testId="soft" aria-label="Soft" press=toggle width=120 height=48 border-radius=12 background-color="#336699"
+      button testId="corners" aria-label="Corners" press=toggle width=120 height=48 border-top-left-radius=24 border-bottom-right-radius=8 background-color="#336699"
+      button testId="panel" aria-label="Panel" press=toggle width=120 height=48 border-top-right-radius=20 overflow="hidden" backgroundMaterial="sidebar":
+        text "Panel"
+      button testId="clear" aria-label="Clear" press=toggle width=32 height=32 border-radius=16 background-color="transparent"
+      button "Capsule" testId="capsule" press=toggle appearance="auto" buttonStyle="glass" -exact-corner-style="capsule" width=96 height=32
+      button "Glass" testId="glass" press=toggle appearance="auto" buttonStyle="glass" border-radius=(changed ? 4 : 12) width=96 height=32
+      button "Open" testId="open" commandfor="sheet" command="show-modal"
+      dialog id="sheet" width=320 height=180 aria-label="Sheet":
+        button testId="inner" aria-label="Inner" press=toggle width=96 height=32 border-radius=(changed ? 0 : 16) background-color="#336699"
+"##,
+    )
+    .unwrap();
+    exercise_window(
+        app.path(),
+        &workspace_root().join("target/macos-rings"),
+        "Rings",
+        include_str!("FocusRing.swift"),
+        false,
+    );
+}

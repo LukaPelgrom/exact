@@ -27,6 +27,13 @@ jobs:
     name: Update Cargo.lock to latest expo/ibex3 main
     runs-on: ubuntu-latest
     steps:
+      - name: Require main
+        run: |
+          if [ "$GITHUB_REF" != refs/heads/main ]; then
+            echo "::error::Run this workflow from main, not $GITHUB_REF."
+            exit 1
+          fi
+
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
@@ -152,12 +159,26 @@ jobs:
           fi
 
           branch="chore/sync-ibex3-${resolved_short}"
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git checkout -b "$branch"
-          git add Cargo.lock js/test262/Cargo.lock
-          git commit -m "Sync ibex3 lockfiles to ${resolved_short} (LLP 1208)"
-          git -c credential.https://github.com.helper="!gh auth git-credential" push --force-with-lease origin "$branch"
+          title="Sync ibex3 lockfiles to ${resolved_short} (LLP 1208)"
+          email="41898282+github-actions[bot]@users.noreply.github.com"
+
+          remote() { git -c credential.https://github.com.helper="!gh auth git-credential" "$@"; }
+          # A change without its line numbers, which move as main's lockfile does.
+          change() { git diff --no-renames -U0 "$@" | grep -v -e '^index ' -e '^@@ '; }
+
+          # Update the newest pull request that this job opened, if one is open.
+          pr_url="" head="" made=""
+          current=$(gh pr list --app github-actions --base main --state open --limit 100 \
+            --json number,url,headRefName,headRefOid,isCrossRepository \
+            --jq 'map(select((.headRefName | startswith("chore/sync-ibex3-")) and (.isCrossRepository | not))) | max_by(.number) // empty | "\(.url) \(.headRefName) \(.headRefOid)"')
+          if [ -n "$current" ]; then
+            read -r pr_url branch head <<< "$current"
+            made=$(gh api "repos/{owner}/{repo}/commits/$head" --jq '.commit | "\(.committer.email) \(.message)"')
+            if [ "${made%% *}" != "$email" ]; then
+              echo "::notice::$pr_url has a commit from someone else; leaving it as it is."
+              exit 0
+            fi
+          fi
 
           body=$(cat <<EOF
           Advances \`Cargo.lock\` and \`js/test262/Cargo.lock\` along \`expo/ibex3\` \`main\`:
@@ -173,16 +194,41 @@ jobs:
           EOF
           )
 
-          pr_url=$(gh pr list --head "$branch" --state open --json url --jq '.[0].url')
+          # Keep a head that already holds the tested update, so it does not move under a review.
+          if [ "$made" = "$email $title" ]; then
+            base=$(gh api "repos/{owner}/{repo}/compare/main...$head" --jq .merge_base_commit.sha)
+            remote fetch --quiet --depth=1 origin "$base" "$head"
+            if [ "$(change "$base" "$head")" != "$(change HEAD -- Cargo.lock js/test262/Cargo.lock)" ]; then
+              echo "::notice::$pr_url differs from the update tested here; leaving it as it is."
+              exit 0
+            fi
+          else
+            git config user.name "github-actions[bot]"
+            git config user.email "$email"
+            git checkout -b "$branch"
+            git add Cargo.lock js/test262/Cargo.lock
+            git commit -m "$title"
+            remote push --force-with-lease="$branch:$head" origin "$branch"
+            head=$(git rev-parse HEAD)
+          fi
+
           if [ -z "$pr_url" ]; then
-            pr_url=$(gh pr create \
-              --base main \
-              --head "$branch" \
-              --title "Sync ibex3 lockfiles to ${resolved_short} (LLP 1208)" \
-              --body "$body")
+            pr_url=$(gh pr create --base main --head "$branch" --title "$title" --body "$body")
+          else
+            pull="repos/{owner}/{repo}/pulls/${pr_url##*/}"
+            seen=$(gh api "$pull" --jq '"\(.state)\n\(.title)\n\(.body)"')
+            if [ "${seen%%$'\n'*}" != open ]; then
+              echo "::error::$pr_url was closed during this run. Run again to open another."
+              exit 1
+            fi
+            # An earlier run can have pushed this commit without reaching its text.
+            if [ "$made" != "$email $title" ] ||
+              grep -E '^(Sync ibex3 lockfiles to|- Updated:) ' <<< "$seen" | grep -qvF "$resolved_short"; then
+              gh api --silent --method PATCH "$pull" -f title="$title" -f body="$body"
+            fi
           fi
           echo "PR: $pr_url"
 
           if [ "$AUTO_MERGE" = "true" ]; then
-            gh pr merge "$pr_url" --squash --delete-branch
+            gh pr merge "$pr_url" --squash --delete-branch --match-head-commit "$head"
           fi

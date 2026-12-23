@@ -22,7 +22,7 @@ pub struct Package {
 impl Package {
     /// Locate a library without running the project's build scripts during admission.
     pub fn resolve(dir: &Path, package: &str) -> Result<Self> {
-        let dir = dir.canonicalize().map_err(|e| e.to_string())?;
+        let dir = dir.canonicalize()?;
         let manifest = dir.join("Cargo.toml");
         reject_if!(!manifest.is_file() =>
             "Add Cargo.toml with a library package {package} beside store.rs.");
@@ -146,8 +146,7 @@ impl Package {
             .local_work
             .as_deref()
             .unwrap_or(out)
-            .canonicalize()
-            .map_err(|e| e.to_string())?
+            .canonicalize()?
             .join("rust-mac-data");
         let mut args =
             self.build_args(&directory, &plan.target, !plan.development, plan.debug_info)?;
@@ -163,7 +162,7 @@ impl Package {
         if self.local_work.is_some() {
             let imports = out.join("imports/data");
             #[cfg(unix)]
-            std::os::unix::fs::symlink(&directory, &imports).map_err(|e| e.to_string())?;
+            std::os::unix::fs::symlink(&directory, &imports)?;
             library = import_path(&directory, &imports, &library)?;
             directories = directories
                 .iter()
@@ -236,13 +235,8 @@ impl Package {
             directories.insert(path.parent().ok_or("missing library directory")?.to_owned());
             let mut file =
                 fs::File::open(&path).map_err(|e| format!("read {}: {e}", path.display()))?;
-            hash.update(
-                file.metadata()
-                    .map_err(|e| e.to_string())?
-                    .len()
-                    .to_le_bytes(),
-            );
-            std::io::copy(&mut file, &mut hash).map_err(|e| e.to_string())?;
+            hash.update(file.metadata()?.len().to_le_bytes());
+            std::io::copy(&mut file, &mut hash)?;
         }
         Ok((library, format!("{:x}", hash.finalize())))
     }

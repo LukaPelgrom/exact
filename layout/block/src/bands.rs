@@ -1,4 +1,5 @@
-//! Rectangle projections indexed by their half-open block interval.
+//! Float edges over a block interval. A zero-height float counts only
+//! when the interval spans its position.
 use super::geometry::*;
 #[cfg(exact_core_no_std)]
 #[allow(unused_imports)]
@@ -52,7 +53,9 @@ impl BandTree {
         if self.nodes.is_empty() {
             self.nodes.push(Band::default());
         }
-        self.insert_at(0, START, END, top, bottom, edges);
+        // Reserve a point at each coordinate for zero-height floats. A
+        // query skips its starting point and stops before its ending point.
+        self.insert_at(0, START, END, 2 * top, (2 * bottom).max(2 * top + 1), edges);
     }
     fn insert_at(&mut self, idx: usize, start: i64, end: i64, top: i64, bottom: i64, edges: Edges) {
         self.nodes[idx].subtree = self.nodes[idx].subtree.intersect(edges);
@@ -84,7 +87,7 @@ impl BandTree {
         if self.nodes.is_empty() {
             return Edges::FREE;
         }
-        self.query_at(0, START, END, top, bottom)
+        self.query_at(0, START, END, 2 * top + 1, 2 * bottom)
     }
     fn query_at(&self, idx: usize, start: i64, end: i64, top: i64, bottom: i64) -> Edges {
         let node = self.nodes[idx];
@@ -113,15 +116,15 @@ pub(super) struct Bands {
     bottoms: alloc::collections::BTreeSet<U>,
     using_tree: bool,
 }
-const START: i64 = i32::MIN as i64;
-const END: i64 = i32::MAX as i64 + 1;
+const START: i64 = 2 * i32::MIN as i64;
+const END: i64 = -START;
 
 #[inline]
 fn rect_interval(e: ExclusionRect) -> Option<(i64, i64, Edges)> {
     let r = e.rect;
     let lo = i64::from(r.y.raw());
     let hi = i64::from((r.y + r.height).raw());
-    if lo >= hi || r.width <= Z {
+    if lo > hi || r.width <= Z {
         return None;
     }
     let edge = if e.side == FloatSide::Left {

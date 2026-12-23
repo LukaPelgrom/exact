@@ -12,6 +12,10 @@ use crate::{
 #[cfg(debug_assertions)]
 use alloc::rc::Rc;
 use alloc::{string::String, vec::Vec};
+#[cfg(exact_positions)]
+mod positions;
+#[cfg(exact_positions)]
+pub use positions::Positions;
 mod directed;
 mod encode;
 #[cfg(debug_assertions)]
@@ -459,6 +463,8 @@ impl<T: Clone> Tree<T> {
 
 #[derive(Clone, Default)]
 pub struct ReaderProjection {
+    #[cfg(exact_positions)]
+    positions: Option<Positions>,
     pub(crate) epoch: u64,
     nodes: Tree<TextNode>,
     directed: Option<DirectedSet>,
@@ -498,31 +504,11 @@ impl ReaderProjection {
     pub(crate) fn for_each_node(&self, f: impl FnMut(&TextNode) -> bool) -> bool {
         self.nodes.for_each_while(f)
     }
-    pub(crate) fn matches_row(
-        &self,
-        id: SlotId,
-        mount_generation: u32,
-        number: u32,
-        text: &Text,
-        properties: &Properties,
-        layout: Option<crate::layout_seam::LayoutOutput>,
-    ) -> bool {
-        self.nodes
-            .at(id.slot, |h| {
-                let cur = self.nodes.read_row(h);
-                cur.id == id
-                    && cur.mount_generation == mount_generation
-                    && cur.number == number
-                    && cur.layout == layout
-                    && cur.text == *text
-                    && cur.properties == *properties
-            })
-            .unwrap_or(false)
-    }
-    pub(crate) fn row_absent(&self, id: SlotId) -> bool {
-        self.nodes
-            .at(id.slot, |h| self.nodes.read_row(h).id != id)
-            .unwrap_or(true)
+    pub(crate) fn prior_row<R>(&self, id: SlotId, read: impl FnOnce(&TextNode) -> R) -> Option<R> {
+        self.nodes.at(id.slot, |h| {
+            let cur = self.nodes.read_row(h);
+            (cur.id == id).then(|| read(&cur))
+        })?
     }
     pub(crate) fn set_directed(
         &mut self,
@@ -801,6 +787,8 @@ impl EditRecord {
 }
 #[derive(Clone, Default)]
 pub(crate) struct Pending {
+    #[cfg(exact_positions)]
+    positions: Option<Positions>,
     updates: u32,
     /// XOR of the updated slots, naming the remaining original when only one stands.
     updated_slots: u32,
@@ -832,12 +820,21 @@ impl Pending {
         }
     }
     pub fn any(&self) -> bool {
+        #[cfg(exact_positions)]
+        if self.positions.is_some() {
+            return true;
+        }
+        self.has_rows()
+    }
+    fn has_rows(&self) -> bool {
         self.edits.len() != 0 || self.children.as_ref().is_some_and(|t| t.len() != 0)
     }
     pub fn empty_like(&self) -> Self {
         Self {
             updates: 0,
             updated_slots: 0,
+            #[cfg(exact_positions)]
+            positions: None,
             edits: self.edits.empty_like(),
             children: self.children.as_ref().map(Tree::empty_like),
             bytes: 0,
@@ -1205,6 +1202,21 @@ impl crate::CoreSession {
         })?
     }
 
+    /// Compare frames across all edits since the last publication. A new
+    /// node has no original frame, even if it was edited again in that time.
+    pub fn pending_height_change(&self, id: SlotId) -> bool {
+        let edits = &self.scene.pending.edits;
+        edits.at(id.slot, |h| {
+            let record = edits.read_row(h);
+            let old = record.original.borrow();
+            let (Some(old), StoredEdit::Updated(new)) = (&*old, &record.edit) else {
+                return false;
+            };
+            let row = new.get();
+            row.id == id && row.frame()[3] != old.get().frame()[3]
+        }) == Some(true)
+    }
+
     /// Whether the next delta can be taken without waiting for a receipt.
     pub fn has_revision(&self) -> bool {
         self.scene.flight.is_none() && self.scene.pending.any()
@@ -1237,6 +1249,12 @@ impl crate::CoreSession {
         });
         all_updates.then_some(updates)
     }
+
+    /// Number of edited rows, including removals, without opening the delta.
+    pub fn pending_edit_count(&self) -> u32 {
+        self.scene.pending.edits.len()
+    }
+
     /// Row edits in slot order, including removals. Sibling reordering alone
     /// changes no row. Readers that only need identities can skip the row copies.
     pub fn pending_edit_ids(&self) -> impl Iterator<Item = SlotId> + '_ {

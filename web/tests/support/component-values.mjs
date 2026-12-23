@@ -8,7 +8,7 @@ export async function componentPercent(publish, visit) {
 component App:
   state n = 25
   action grow:
-    n = 75
+    n = 100 - n
   view:
     column padding-left=min(n, 50) margin-left=(n > 25 ? -n : 0) testId="holder":
       Bar(value=n)
@@ -22,7 +22,7 @@ component App:
           border-width="-exact-hairline"
           border-style="solid"
           testId="mark"
-        box width=\`calc(150% / \${n})\` testId="part"
+        box width=\`calc(150% / \${n})\` testId="part" backgroundMaterial="regular"
       button "Grow" press=grow
 component Bar:
   props:
@@ -35,9 +35,16 @@ component Bar:
     await page.goto(url.href);
     const widths = () => page.getByTestId('bar').evaluateAll(nodes => nodes.map(n => n.getBoundingClientRect().width));
     expect(await widths()).toEqual([50, 100]);
-    expect(await page.getByTestId('tracks').evaluate(el => getComputedStyle(el).backgroundColor)).toBe('rgb(18, 52, 86)');
+    const paint = id => page.getByTestId(id).evaluate(el => {
+      const style = getComputedStyle(el);
+      return [style.backgroundColor, style.backdropFilter];
+    });
+    const tint = 'rgb(18, 52, 86)', blur = 'blur(20px) saturate(1.5)', sidebar = 'blur(30px) saturate(1.8)';
+    expect(await paint('tracks')).toEqual([tint, sidebar]);
+    expect(await paint('part')).toEqual(['rgba(255, 255, 255, 0.3)', 'blur(30px) saturate(1)']);
     await page.getByRole('button', {name: 'Grow'}).click();
     expect(await widths()).toEqual([150, 100]);
+    expect(await paint('tracks')).toEqual([tint, blur]);
     expect(await page.getByTestId('holder').evaluate(el => [el.style.paddingLeft, el.style.marginLeft]))
       .toEqual(['50px', '-75px']);
     expect(await page.getByTestId('tracks').evaluate(el => [el.offsetWidth, el.style.columnGap, el.style.gridTemplateColumns]))
@@ -46,6 +53,12 @@ component Bar:
       .toEqual(['150deg', '-75', '3px', '1px']);
     expect(await page.getByTestId('part').evaluate(el => el.style.width)).toBe('2%');
     expect(await page.getByTestId('bar').evaluateAll(nodes => nodes.map(n => n.style.opacity))).toEqual(['0.75', '0.5']);
+    await page.getByRole('button', {name: 'Grow'}).click();
+    expect(await paint('tracks')).toEqual([tint, sidebar]);
+    const media = await page.context().newCDPSession(page);
+    await media.send('Emulation.setEmulatedMedia', {features: [{name: 'prefers-reduced-transparency', value: 'reduce'}]});
+    expect(await paint('part')).toEqual([expect.stringMatching(/^rgb\(/), 'none']);
+    expect(await paint('tracks')).toEqual([tint, 'none']);
   });
 }
 

@@ -11,19 +11,29 @@ struct ExactSceneEntry {
 struct ExactContentOwnerId {
   let node: UInt32
   let generation: UInt32
+  var flags: UInt32 = SceneFlag.editable
 }
 
 struct ExactSceneChrome {
   let header: UInt32 = 11
-  let large: UInt32 = 0
+  let title_mode: UInt32 = 0
   let scroll: UInt32 = 0
 }
+func exact_session_set_search_selection(
+  _ session: UnsafeMutableRawPointer, _ visit: UInt64, _ id: ExactContentOwnerId, _ active: Bool
+) -> Int32 { 0 }
+
 struct ExactSceneChromeItem {
+  let node: UInt32 = 12
   let route: UInt32 = 10
   var flags: UInt32 = 4
   let results: UInt32
 }
-struct ExactSceneControllerMargins { let minimum: UInt32 }
+struct ExactSceneControllerMargins {
+  let minimum: UInt32
+  var additional_top: Float = 0, additional_left: Float = 0
+  var additional_bottom: Float = 0, additional_right: Float = 0
+}
 enum Table { case chrome, chromeitem, controllermargins }
 final class Snapshot {
   var entries = [ExactSceneEntry()]
@@ -31,10 +41,14 @@ final class Snapshot {
   var minimums = [UInt32: ExactSceneControllerMargins]()
   var target: UInt32 = 20
   var searchFlags: UInt32 = 4
+  var presenterLive = true
   var generation: UInt32 = 1
+  var fieldGeneration: UInt32 = 1
   func children(_ id: UInt32) -> [UInt32] { [12] }
   func node(_ id: UInt32) -> ExactContentOwnerId? {
-    ExactContentOwnerId(node: id, generation: generation)
+    ExactContentOwnerId(
+      node: id, generation: id == 12 ? fieldGeneration : generation,
+      flags: SceneFlag.editable | (searchFlags & 2 == 0 ? 0 : SceneFlag.disabled))
   }
   func row<T>(_ id: UInt32, _ table: Table) -> T? {
     if table == .controllermargins { return minimums[id] as? T }
@@ -70,10 +84,13 @@ enum FoldHost {
 final class SceneContent: UIView {}
 
 final class SessionView: UIView {
+  struct Sheets { var resizingSheet = false }
+  var modals = Sheets()
   func scheduleOwnerReport(_ view: SceneContent) { preconditionFailure("unexpected route") }
   var editable = true
   var fieldValues = [UInt32: String]()
   var edits = [String]()
+  weak var selectionSource: UITextField?
   var cancellations = 0
   var snapshot: Snapshot?
   var session: UnsafeMutableRawPointer?
@@ -96,6 +113,8 @@ final class SessionView: UIView {
   func reportContentOwner(
     _ view: UIView, rect: CGRect, node: UInt32, generation: UInt32, session: UnsafeMutableRawPointer
   ) { reports.append(node) }
+  func sessionError() -> String { "search report" }
+  func refuse(_ reason: String) { preconditionFailure(reason) }
   func layoutEntries() { layoutSearchPanes(self) }
 }
 
@@ -105,6 +124,8 @@ final class Search: UISearchController {
     set { probeActive = newValue }
   }
   var probeActive = true
+  var dismissing = false
+  override var isBeingDismissed: Bool { dismissing }
 }
 
 typealias ExactSceneNode = ExactContentOwnerId
@@ -112,16 +133,21 @@ enum SceneKind: UInt32 { case field = 5 }
 enum SceneFlag { static let disabled: UInt32 = 1, editable: UInt32 = 2 }
 enum SceneTable: UInt32 { case node, chrome, chromeitem, controllermargins }
 extension ExactContentOwnerId {
-  var flags: UInt32 { SceneFlag.editable }
   var kind: UInt32 { SceneKind.field.rawValue }
 }
 extension ExactSceneChrome { var bar: UInt32 { 0 } }
 extension ExactSceneChromeItem { var header: UInt32 { 11 } }
+func exact_snapshot_native_chrome_control_exposed(_ scene: Snapshot, _ id: UInt32) -> Bool {
+  scene.presenterLive && scene.fields.contains(id)
+}
 extension Snapshot {
+  var raw: Snapshot { self }
   func name(_ id: UInt32) -> String { "Search" }
   func nativeTarget(_ id: UInt32) -> UInt32? { id }
   func subtree(_ ids: [UInt32]) -> [UInt32] { fields }
-  func acceptsTarget(_ id: UInt32, generation: UInt32) -> Bool { true }
+  func acceptsTarget(_ id: UInt32, generation: UInt32) -> Bool {
+    presenterLive && generation == node(id)?.generation && searchFlags & 2 == 0
+  }
 }
 struct Revision {
   struct Removal { let table: UInt32 }
@@ -142,6 +168,8 @@ func exact_session_native_decision(
   _ ptr: UnsafeMutableRawPointer, _ answer: inout ExactSceneNativeDecision
 ) -> Bool { false }
 
+@MainActor func selectionObserver(_ field: UITextField) -> SessionView? { searchFieldOwner(field) }
+
 extension SessionView: UITextFieldDelegate {
   func remove(_ id: UInt32) { views.removeValue(forKey: id) }
   func testIdentifier(_ id: UInt32) -> String { "search" }
@@ -151,7 +179,8 @@ extension SessionView: UITextFieldDelegate {
   func fieldFace(_ id: UInt32) {}
   func textInputDidBegin(_ input: UITextField) {}
   func textInputDidEnd(_ input: UITextField) {}
-  func textFieldDidChangeSelection(_ field: UITextField) {}
+  func textInputDidChangeSelection(_ field: UITextField) {}
+  func observe(_ field: UITextField) { selectionSource = field }
   func edit(_ field: UITextField) {
     edits.append(field.text ?? "")
     fieldValues[UInt32(field.tag)] = field.text
@@ -177,7 +206,26 @@ func checkSearchClear() {
   let controller = source.navigationItem.searchController!
   let bar = controller.searchBar
   let field = bar.searchTextField
+  field.delegate?.textFieldDidChangeSelection?(field)
+  precondition(host.selectionSource === field, "header search lost the selection callback")
   let events = bar.delegate!
+  // Moving the sheet between stops must update the retained native editor.
+  for disabled in [true, false] {
+    scene.searchFlags = disabled ? 6 : 4
+    for live in [true, false, true] {
+      scene.presenterLive = live
+      gates.removeAll()
+      prepareHeaderSearch(host, scene, Revision(), true, &touched, &gates, &geometry)
+      precondition(gates.contains(12) && host.views[12] === field)
+      applySearchGate(field, scene, scene.node(12)!)
+      precondition(field.isEnabled == (live && !disabled), "search input ignored coverage")
+      precondition(field.accessibilityElementsHidden == !live, "search exposure ignored coverage")
+      if disabled && live {
+        field.isEnabled = true
+        precondition(!field.isEnabled, "sidebar enabled a disabled search field")
+      }
+    }
+  }
   let reference = UISearchController(searchResultsController: nil)
   let native = reference.searchBar.searchTextField
   func apply(_ flags: UInt32, _ keyboard: UIKeyboardType, _ correction: UITextAutocorrectionType) {
@@ -225,11 +273,15 @@ func checkSearchClear() {
   enter("next")
   dismiss()
   precondition(host.cancellations == 2 && field.text == "next", "an old clear swallowed Cancel")
+  scene.searchFlags = 6
+  applySearchGate(field, scene, scene.node(12)!)
   let forwarder = field.delegate!
-  scene.generation += 1
+  scene.fieldGeneration += 1
   prepareHeaderSearch(host, scene, Revision(), true, &touched, &gates, &geometry)
   precondition(field.delegate !== forwarder && host.views[12] !== field)
   precondition(forwarder.textFieldShouldClear?(field) == false, "retired field accepted Clear")
+  field.isEnabled = true
+  precondition(field.isEnabled, "retired editor still enforced its disabled state")
   scene.fields = []
   host.applySearchRemoval(scene)
   precondition(
@@ -246,6 +298,15 @@ private final class FadingLayer: CALayer {
   }
 }
 
+private final class ResizingLayer: CALayer {
+  override func animationKeys() -> [String]? { ["position", "bounds.size"] }
+  override func presentation() -> Self? {
+    let copy = Self.init()
+    copy.bounds.size.width = 450
+    return copy
+  }
+}
+
 @MainActor private func checkSidebarPublication() {
   let host = SessionView()
   let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 800, height: 600))
@@ -256,8 +317,19 @@ private final class FadingLayer: CALayer {
   for nav in [primary, secondary] {
     window.addSubview(nav.view)
     nav.view.layoutIfNeeded()
-    nav.navigationBar.layer.addSublayer(FadingLayer())
+    let fade = FadingLayer()
+    nav.navigationBar.layer.addSublayer(fade)
     precondition(host.barsMoving(), "visible bar released publication")
+    host.modals.resizingSheet = true
+    precondition(host.barsMoving(ignoringPushes: true), "sheet resize released an outgoing item")
+    fade.removeFromSuperlayer()
+    nav.navigationBar.layer.addSublayer(ResizingLayer())
+    precondition(!host.barsMoving(ignoringPushes: true), "bar geometry blocked a resizing sheet")
+    precondition(host.barsMoving(), "sheet resize hid bar movement from the idle check")
+    host.modals.resizingSheet = false
+    precondition(
+      host.barsMoving(ignoringPushes: true), "ordinary layout ignored moving bar geometry")
+    nav.navigationBar.layer.addSublayer(fade)
     nav.view.removeFromSuperview()
     precondition(!host.barsMoving(), "detached bar held publication")
   }
@@ -315,9 +387,12 @@ private final class EdgeChange {
   drain()
   host.reports.removeAll()
   for view in [results, pane.view!] {
-    let edge = objc_getAssociatedObject(view, EdgeChange.key) as? EdgeChange
-    edge?.send()
-    edge?.send()
+    guard let edge = objc_getAssociatedObject(view, EdgeChange.key) as? EdgeChange else {
+      preconditionFailure(
+        view === results ? "missing results observer" : "missing arrangement observer")
+    }
+    edge.send()
+    edge.send()
   }
   precondition(host.reports.isEmpty, "pane reentered layout from a trait callback")
   drain()
@@ -510,6 +585,13 @@ enum Probe {
       precondition(results.bounds.width == width, "results missed a native column resize")
     }
     precondition(coveredSearchRoots(host) == [40], "covered detail returned under results")
+    host.frame.size = CGSize(width: 400, height: 800)
+    host.layoutEntries()
+    precondition(
+      secondary.topViewController === pane && pane.parent === secondary,
+      "early fold restored the covered selection")
+    host.frame.size = CGSize(width: 800, height: 600)
+    host.layoutEntries()
     checkRoute()
     let destination = UIViewController()
     let pushed = ExactSceneEntry(node: 50, visit: 3, column: 1)
@@ -530,7 +612,13 @@ enum Probe {
     precondition(
       popped === destination && secondary.topViewController === pane
         && coveredSearchRoots(host) == [40], "Back restored the covered detail")
+    search.dismissing = true
     search.isActive = false
+    host.layoutEntries()
+    precondition(
+      searchDetailBase(pane) == detail.visit,
+      "dismissal restored the covered page before UIKit finished")
+    search.dismissing = false
     host.layoutEntries()
     precondition(
       secondary.viewControllers == [page] && secondary.isNavigationBarHidden

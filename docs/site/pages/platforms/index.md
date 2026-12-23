@@ -37,6 +37,6 @@ The beta release targets the web, iOS and Android, and work on macOS, Windows an
 - **watchOS and tvOS.** No `exact` command accepts them. Two trial apps, a watchOS counter and a tvOS scorekeeper, run on the shared runtime. Other work for these platforms waits.
 - **Direct3D 12.** Games draw with Metal, Vulkan and WebGPU on the web. The Windows preview draws with Exact's CPU painter.
 - **More Android controls.** The [Android guide](android.md#what-android-shows) lists what Android shows today. The rest are decided by measurement on phones.
-- **A Windows package.** `exact build windows` refuses: no Windows packager exists yet. Run a compiled plan with `exact-windows`.
+- **Windows releases.** A source checkout can build [an unsigned Hello executable](windows.md#build-hello-from-source) for local development.
 
 See the [beta scope](https://github.com/expo/exact/blob/main/rules/DEFERRED.md) for other deferrals.

@@ -18,8 +18,10 @@ const FULL_PORT: &str = r#"width="100%" height="100%" box-sizing="border-box""#;
 fn long_list(size: &str, padding: &str, grouped: bool) -> Plan {
     let mut rows = vec![
         r#"text "A row whose text must wrap when its available width becomes narrower." testId="row""#,
+        r#"header position="sticky" top=0
+                text "Landmarks""#,
     ];
-    rows.extend(std::iter::repeat_n("column height=44", 511));
+    rows.extend(std::iter::repeat_n("column height=44", 510));
     // One row establishes a containing block without an offset.
     rows.push(r#"column height=44 position="relative""#);
     rows.push(r#"column height=24 testId="last""#);

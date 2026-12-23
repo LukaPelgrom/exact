@@ -736,34 +736,8 @@ impl Scope for Parameters<'_> {
             .cloned()
             .ok_or(Trap::BadParam { pc, index })
     }
-    fn slot(&mut self, id: exact_plan::SlotsId, pc: usize) -> Result<Value, Trap> {
-        self.0.slot(id, pc)
-    }
-    fn derive(&mut self, id: u32, pc: usize) -> Result<Value, Trap> {
-        self.0.derive(id, pc)
-    }
-    fn resource(&mut self, id: u32, part: ResourcePart, pc: usize) -> Result<Value, Trap> {
-        self.0.resource(id, part, pc)
-    }
-    fn mutation(&mut self, id: usize, failed: bool, pc: usize) -> Result<Value, Trap> {
-        self.0.mutation(id, failed, pc)
-    }
-    fn resource_failure(&mut self, id: usize, pc: usize) -> Result<Value, Trap> {
-        self.0.resource_failure(id, pc)
-    }
-    fn mutation_failure(&mut self, id: usize, pc: usize) -> Result<Value, Trap> {
-        self.0.mutation_failure(id, pc)
-    }
-    fn executable(&self, id: u32) -> Option<alloc::rc::Rc<[Step]>> {
-        self.0.executable(id)
-    }
-    fn cut(&self, region: Option<u32>) -> Option<u16> {
-        self.0.cut(region)
-    }
-    fn clock(&mut self) -> Option<f64> {
-        self.0.clock()
-    }
-    fn routes(&self) -> Option<&exact_core_eval::routes::Routes> {
-        self.0.routes()
-    }
+    exact_core_eval::forward_scope!(0;
+        slot, derive, resource, mutation, resource_failure, mutation_failure,
+        executable, cut, clock, routes,
+    );
 }

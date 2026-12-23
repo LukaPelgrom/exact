@@ -1,21 +1,13 @@
+<!-- Published on exact.expo.dev. Keep contributor notes, LLPs, and checklists in README.md or issues/. -->
+
 # Recipe: after a write
+
+Save a form to a server, keep the draft when the save is refused, and clear it only when the reply accepts it.
+
+**Targets** Web, iOS, Android, macOS, Linux
 
 Clear fields and close forms only on `ok: true`. On refusal, keep the draft and
 show its reason.
-
-| Origin collection write (LLP 1172.026.006) | Statement in an action |
-| --- | --- |
-| Insert with a generated key | `write collectionName.add(Shape(…))` with the key omitted. |
-| Store a complete row | `write collectionName.put(Shape(…))` with every field supplied. |
-| Change fields of a row | `write collectionName.set(key, field=value)` with the row's string key and each field that changes. An absent row is refused. |
-| Remove a row | `write collectionName.remove(key)` with the row's string key. |
-| Observe a write | Bind a distinct result name with `write result = …`. Read `pending(result)`, `failed(result)` or `failure(result)` in the component. |
-
-A collection write reads state from the start of its turn and captures the
-value when the action reaches it. Several writes in one action form one edit and settle together. Split an
-action into separate turns if a path would write more than eight points.
-Show a named write's failure and keep the draft available for the next
-attempt. `pending(result)` stays true until the edit settles.
 
 ```contract
 type Tag = {
@@ -51,7 +43,13 @@ component App:
       draft = ""
   view:
     column:
-      input value=draft input=edit submit=add disabled=pending(added) placeholder="New tag" aria-label="New tag" testId="draft"
+      input value=draft
+        input=edit
+        submit=add
+        disabled=pending(added)
+        placeholder="New tag"
+        aria-label="New tag"
+        testId="draft"
       button press=add disabled=(draft.trim() == "" || pending(added)) testId="add":
         text "Add"
       if shownError != "":
@@ -71,3 +69,24 @@ clears the draft. A transport failure sets `failed(added)` and leaves the draft
 available to retry. The pending guard covers both Enter and the Add button. If
 a successful write closes a form, check that its route is still open first.
 See [a navigation stack](navigation-stack.md).
+
+## Write to a collection
+
+A collection write is a statement in an action. Check
+[which hosts support collections](../../../../docs/site/pages/data.md#check-which-hosts-run-it)
+before you use one.
+
+| Collection write | Statement in an action |
+| --- | --- |
+| Insert with a generated key | `write collectionName.add(Shape(…))` with the key omitted. |
+| Store a complete row | `write collectionName.put(Shape(…))` with every field supplied. |
+| Change fields of a row | `write collectionName.set(key, field=value)` with the row's string key and each field that changes. An absent row is refused. |
+| Remove a row | `write collectionName.remove(key)` with the row's string key. |
+| Observe a write | Bind a distinct result name with `write result = …`. Read `pending(result)`, `failed(result)` or `failure(result)` in the component. |
+
+A collection write reads state from the start of its turn and captures the
+value when the action reaches it. Several writes in one action form one edit
+and settle together. Split an action into separate turns if a path would write
+more than eight points. Show a named write's failure and keep the draft
+available for the next attempt. `pending(result)` stays true until the edit
+settles.

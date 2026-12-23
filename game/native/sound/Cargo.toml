@@ -23,6 +23,10 @@ exact-game-native.workspace = true
 [dev-dependencies]
 exact-game-drift.workspace = true
 exact-game-input.workspace = true
+# The held tests and the Sounding example use the default host entry.
+exact-game-native.workspace = true
 exact-game-web = { path = "../../web" }
 exact-game-web-sound = { path = "../../web/sound" }
 exact-game-web-sounding = { path = "../../web/sounding" }
+exact-gpu-device.workspace = true
+exact-gpu-wgpu.workspace = true

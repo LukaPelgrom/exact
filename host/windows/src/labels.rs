@@ -1,7 +1,10 @@
 //! DirectWrite layout for software and device painting (LLP 1197 D3–D4).
 #[cfg(feature = "quads")]
 pub mod hardware;
+#[cfg(exact_markdown_labels)]
+mod markdown;
 use display::{
+    font::ParagraphFacts,
     frame::{inner, Clip, Grid, Radii},
     paint::{finish, Label, Native, Palette, Quad, View},
     Frame, Rect,
@@ -10,7 +13,7 @@ use exact_scene::{
     text::{AxisOffer, Measurement, StyledPlatform, WhiteSpace},
     Metrics, TextStyle,
 };
-use std::{borrow::Cow, cell::Cell, collections::VecDeque, rc::Rc};
+use std::{cell::Cell, collections::VecDeque, rc::Rc};
 use windows::{
     core::{w, Result, HRESULT},
     Win32::{
@@ -38,24 +41,16 @@ pub struct Style {
     pub italic: bool,
     pub rtl: bool,
     pub space: WhiteSpace,
+    pub break_words: bool,
 }
 
 fn content(text: &str, space: WhiteSpace) -> Vec<u16> {
-    if space.preserves() {
-        return text.encode_utf16().collect();
-    }
     let mut chars = Vec::with_capacity(text.len());
-    let lines = text.split(|ch| space == WhiteSpace::PreLine && ch == '\n');
-    for (i, line) in lines.enumerate() {
+    for (i, line) in ParagraphFacts::lines(text, space).enumerate() {
         if i != 0 {
             chars.push(10);
         }
-        for (j, word) in line.split_ascii_whitespace().enumerate() {
-            if j != 0 {
-                chars.push(32);
-            }
-            chars.extend(word.encode_utf16());
-        }
+        chars.extend(line.encode_utf16());
     }
     chars
 }
@@ -81,6 +76,7 @@ impl Style {
             }
             format.SetWordWrapping(match self.space {
                 WhiteSpace::Pre | WhiteSpace::Nowrap => DWRITE_WORD_WRAPPING_NO_WRAP,
+                _ if self.break_words => DWRITE_WORD_WRAPPING_EMERGENCY_BREAK,
                 _ => DWRITE_WORD_WRAPPING_WHOLE_WORD,
             })?;
             Ok(format)
@@ -118,18 +114,21 @@ impl Measurer {
     }
 
     fn metrics(&self, request: &Measurement<'_>) -> Result<Metrics> {
-        let runs = request.runs;
-        let text = match runs {
-            [only] => Cow::Borrowed(only.text.as_ref()),
-            _ => Cow::Owned(runs.iter().map(|run| run.text.as_ref()).collect::<String>()),
-        };
-        let face = runs.first().map_or(request.paragraph.strut, |r| r.style);
+        let (text, break_words) = ParagraphFacts::measurement(request);
+        #[cfg(exact_markdown_labels)]
+        let face = request.paragraph.strut;
+        #[cfg(not(exact_markdown_labels))]
+        let face = request
+            .runs
+            .first()
+            .map_or(request.paragraph.strut, |r| r.style);
         let style = Style {
             size: face.font_size,
             weight: face.font_weight,
             italic: face.font_style as u8 != 0,
             rtl: request.paragraph.direction as u8 != 0,
             space: request.paragraph.white_space,
+            break_words,
         };
         let width = match request.width {
             AxisOffer::MinContent => 1.,
@@ -137,6 +136,10 @@ impl Measurer {
             AxisOffer::Definite(width) => width.round(),
         };
         let layout = self.layout(&text, &style, (width, 16_777_216.))?;
+        #[cfg(exact_markdown_labels)]
+        if style.space.preserves() {
+            markdown::measure(&layout, style, request)?;
+        }
         space_lines(&layout, face.line_height)
     }
 }
@@ -238,8 +241,16 @@ impl Labels {
             italic: meta.is_some_and(|m| m.font_slant != 0),
             rtl: paragraph.and_then(|p| p.rtl).unwrap_or(false),
             space: label.white_space,
+            break_words: label.break_words,
         };
-        let rect = label.rect;
+        #[cfg(exact_markdown_labels)]
+        let wire = snapshot
+            .row::<exact_scene::MarkdownRuns>(id)
+            .map(|r| r.1.as_str());
+        let rect = Rect {
+            w: label.width as i32,
+            ..label.rect
+        };
         let alignment = if label.button {
             2
         } else {
@@ -256,12 +267,18 @@ impl Labels {
             .layouts
             .iter()
             .find(|(s, k, _)| *k == key && s.as_ref() == label.text);
+        #[cfg(exact_markdown_labels)]
+        let cached = cached.filter(|_| wire.is_none());
         let layout = if let Some((_, _, layout)) = cached {
             layout.clone()
         } else {
             let layout = self
                 .measure
                 .layout(label.text, &style, (rect.w as f32, rect.h as f32))?;
+            #[cfg(exact_markdown_labels)]
+            if let Some(wire) = wire.filter(|_| style.space.preserves()) {
+                markdown::paint(&layout, style, label.text, wire)?;
+            }
             if height.is_some() {
                 space_lines(&layout, height)?;
             }
@@ -283,7 +300,10 @@ impl Labels {
                     layout.SetTrimming(&trim, &sign)?;
                 }
             }
-            if label.text.len() <= 256 {
+            let cacheable = label.text.len() <= 256;
+            #[cfg(exact_markdown_labels)]
+            let cacheable = cacheable && wire.is_none();
+            if cacheable {
                 self.layouts
                     .push_front((label.text.into(), key, layout.clone()));
                 self.layouts.truncate(32);

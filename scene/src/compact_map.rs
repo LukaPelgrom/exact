@@ -89,7 +89,7 @@ impl<T: Slot> CompactMap<T> {
         }
     }
 
-    pub(super) fn remove(&mut self, key: &u32) -> Option<T> {
+    pub(crate) fn remove(&mut self, key: &u32) -> Option<T> {
         if let Some(slot) = self.dense.get_mut(*key as usize) {
             if slot.occupied() {
                 self.occupied -= 1;

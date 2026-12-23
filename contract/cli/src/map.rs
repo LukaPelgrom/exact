@@ -186,6 +186,21 @@ pub fn contract_revision_label(revision: &[u8; 32]) -> String {
 impl SourceMap {
     pub(crate) fn check_host_support(&self, target: &str) -> Result<(), Vec<CompileError>> {
         let sites = self.unpruned().map_or(&self.sites, |(_, map)| &map.sites);
+        let refusal = |id, span, message| {
+            self.sources
+                .resolve(contract_lower::LowerError { id, message, span }.into())
+        };
+        if matches!(target, "ios" | "macos") && !sites.share_paths.is_empty() {
+            let message = format!(
+                "`{target}` cannot share files yet. `exactPage().canShareFiles` is false even with `fs.read`. \
+                 Share text with `text=` or a picture with `files=[\"#id\"]`."
+            );
+            return Err(sites
+                .share_paths
+                .iter()
+                .map(|&span| refusal("share-file-target", span, message.clone()))
+                .collect());
+        }
         let (id, span, message) = match (sites.backdrop, sites.mouse_detail) {
             (Some(span), _) if target != "web" => (
                 "lower-attr-tag", span,
@@ -197,9 +212,7 @@ impl SourceMap {
             ),
             _ => return Ok(()),
         };
-        Err(vec![self.sources.resolve(
-            contract_lower::LowerError { id, message, span }.into(),
-        )])
+        Err(vec![refusal(id, span, message)])
     }
 
     pub(crate) fn parts(&self) -> (&Sites, &Sources) {
@@ -283,10 +296,12 @@ impl SourceMap {
 
     /// Literal SVG image sources relative to the app, including missing files.
     pub fn bundled_svg_images(&self) -> impl Iterator<Item = &Path> {
-        self.graph_base.images.iter().map(|path| {
-            path.strip_prefix(self.compiled_app_root())
-                .expect("the source graph joins image paths to the app root")
-        })
+        self.graph_base.images.paths(self.compiled_app_root())
+    }
+
+    /// A direct image source requires a drawable file when present.
+    pub fn is_direct_svg_image(&self, path: &Path) -> bool {
+        self.graph_base.images.direct(path)
     }
 
     /// Resolve the source graph from this compilation's already-loaded sources and design
@@ -384,7 +399,7 @@ impl SourceMap {
         Some((self.sources.path(span), text, span))
     }
 
-    /// The `detents` fields of modal routes in the admission map.
+    /// The selected detent fields of modal routes in the admission map.
     pub fn modal_detents(&self) -> impl Iterator<Item = (&Path, &str, Span)> {
         self.sites
             .modal_detents

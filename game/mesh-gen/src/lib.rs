@@ -722,7 +722,7 @@ impl MeshBuilder {
         }
         for l in 0..lobes {
             let frac = l as f32 / lobes as f32;
-            let phi = frac * TAU * 1.618_034 + rand01() * 0.75;
+            let phi = frac * TAU * core::f32::consts::GOLDEN_RATIO + rand01() * 0.75;
             let elev = (rand01() * 1.45 - 0.48).clamp(-0.52, 0.94);
             let dist = if l == 0 {
                 radius * 0.12
@@ -854,7 +854,7 @@ impl MeshBuilder {
                 return Err(format!("vertex {i} normal is not unit length ({nlen})"));
             }
         }
-        for (t, tri) in self.indices.chunks_exact(3).enumerate() {
+        for (t, tri) in self.indices.as_chunks::<3>().0.iter().enumerate() {
             if tri[0] >= n_verts || tri[1] >= n_verts || tri[2] >= n_verts {
                 return Err(format!("triangle {t} has out-of-bounds index {tri:?}"));
             }

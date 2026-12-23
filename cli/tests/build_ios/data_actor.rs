@@ -198,6 +198,23 @@ fn seeded_data_actor_admission() {
         assert!(findings(dir, &["check", host]).is_empty());
         assert!(findings(dir, &["build", host, "--plan"]).is_empty());
     }
+    #[cfg(windows)]
+    {
+        let run = |args: &[&str]| {
+            let args = args.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+            exact_cli::run(&args, dir)
+        };
+        let plan = run(&["build", "ios", "--plan"]);
+        assert_eq!(plan.result["state"], "blocked");
+        // A module that cannot compile shows that no TypeScript tool ran first.
+        write("app.ts", "export function invalid(");
+        let built = run(&["build", "ios"]);
+        let release = run(&["build", "ios", "--release"]);
+        assert!(release.findings[0].message.contains("physical iPhone"));
+        assert_eq!(built.findings[0].id, "build.host-unavailable");
+        assert_eq!(built.findings[0].message, plan.result["blockers"][0]);
+        assert!(!dir.join(".exact").exists());
+    }
     manifest(actor);
     write("app.ts", "export function other() { return 1 }");
     refused(dir, "ios", "count");

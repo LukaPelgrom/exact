@@ -8,8 +8,16 @@ public class Context {
     private final Resources resources = new Resources();
     private final AccessibilityManager accessibilityManager = new AccessibilityManager();
     private String pkg = "dev.exact.test";
+    /** Holds the app's private folders. */
+    public java.io.File storage = new java.io.File("no-storage");
+
+    public int edgePulls;
+    public int edgeReleases;
 
     public Resources getResources() { return resources; }
+    public android.content.res.AssetManager getAssets() { throw new UnsupportedOperationException(); }
+    public java.io.File getFilesDir() { return new java.io.File(storage, "files"); }
+    public java.io.File getCacheDir() { return new java.io.File(storage, "caches"); }
     public String getPackageName() { return pkg; }
     public void setPackageNameForTest(String name) { pkg = name; }
     public AccessibilityManager getAccessibilityManagerForTest() { return accessibilityManager; }

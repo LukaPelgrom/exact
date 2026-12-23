@@ -1,0 +1,12 @@
+component Editor:
+  state draft = ""
+  state rows = ["One", "Two"]
+  action edit(value: string):
+    draft = value
+  view:
+    column padding=24 gap=12 background-color="#ffffff":
+      input value=draft input=edit placeholder="Name" aria-label="Name" testId="name" width=280 height=60
+      for row in rows key=row:
+        text `${row}: ${draft}` color="#101010" font-size=24
+      if draft != "":
+        text "Editing" testId="status" color="#008000" font-size=24

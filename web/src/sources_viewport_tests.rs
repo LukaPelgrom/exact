@@ -83,11 +83,23 @@ fn viewport_paint_guard_is_a_standalone_script() {
 }
 #[test]
 fn viewport_mixed_reads_retain_comparisons_and_exclude_unread_fields() {
-    let compiled=contract::compile("type Window = {\n  width: number,\n  height: number,\n}\ncomponent App:\n  resource viewport = exactViewport() as shape Window\n  view:\n    column:\n      text (viewport.width >= 640 ? \"Wide\" : \"Narrow\")\n      text `${viewport.height}`\n").unwrap();
-    let plan = Plan::new(&compiled);
-    let row = platform_row(&plan, &plan.resources[0]).unwrap();
-    assert!(
-        row.contains("key:v=>JSON.stringify([v[0]>=640,v[1]])"),
-        "{row}"
-    );
+    for (width, printed) in [("640", "640"), ("1e300", "1e+300")] {
+        let compiled = contract::compile(&format!(
+            r#"type Window = {{ width: number, height: number }}
+component App:
+  resource viewport = exactViewport() as shape Window
+  view:
+    column:
+      text (viewport.width >= {width} ? "Wide" : "Narrow")
+      text `${{viewport.height}}`
+"#
+        ))
+        .unwrap();
+        let plan = Plan::new(&compiled);
+        let row = platform_row(&plan, &plan.resources[0]).unwrap();
+        assert!(
+            row.contains(&format!("key:v=>JSON.stringify([v[0]>={printed},v[1]])")),
+            "{row}"
+        );
+    }
 }

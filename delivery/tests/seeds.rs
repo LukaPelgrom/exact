@@ -2,6 +2,8 @@ use std::fs;
 use std::path::Path;
 use std::process::{Command, Output};
 
+const MAC_HOST_CASE: &str = "an_update_needing_an_unlinked_host_feature_is_refused_before_staging";
+
 const SEEDS: &[(&str, &str, &str)] = &[
     (
         "seeded_activates_on_first_crash_skip_rollback",
@@ -17,6 +19,16 @@ const SEEDS: &[(&str, &str, &str)] = &[
         "seeded_admits_outside_envelope_grant",
         "classifier_refusals_keep_the_active_record_and_consume_the_metadata",
         "grant outside",
+    ),
+    (
+        "seeded_admits_unlinked_mac_host_feature",
+        MAC_HOST_CASE,
+        "capability host.macos.v1.tooltips: ReleaseId",
+    ),
+    (
+        "seeded_admits_mac_update_without_host_list",
+        MAC_HOST_CASE,
+        "capability host.macos.v1 : ReleaseId",
     ),
     (
         "seeded_prunes_fallback_blobs",
@@ -569,6 +581,7 @@ fn seeded_delivery_behavior() {
         match filter {
             Some(case) if case.starts_with("store::") => cargo.arg("--lib"),
             Some(case) if case.starts_with("host_session::") => cargo.args(["--test", "host"]),
+            Some(MAC_HOST_CASE) => cargo.args(["--test", "mac_host"]),
             Some(
                 "blob_checkpoint_reads_large_multikey_trust_once"
                 | "clock_floor_raise_launches_without_reading_trust",
@@ -582,6 +595,8 @@ fn seeded_delivery_behavior() {
                 "launch_work",
                 "--test",
                 "host",
+                "--test",
+                "mac_host",
             ]),
         };
         cargo

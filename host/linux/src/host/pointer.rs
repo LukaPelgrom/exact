@@ -3,9 +3,15 @@
 //! which are the web's and Android's.
 
 use super::{Calls, Host, Http};
-use crate::keys::Keys;
+use crate::keys::{Held, Keys};
 use exact_core_engine::{CoreEngine, DataPath};
+use exact_engine_api::{Engine, Event, Verdict};
 use exact_scene::flag;
+
+#[cfg(feature = "slider")]
+mod slider;
+#[cfg(feature = "slider")]
+pub(super) use slider::Slider;
 
 /// How far a finger may drift from where it came down and still tap, in pixels: Android's
 /// touch slop (`ViewConfiguration.getScaledTouchSlop`, 8 dp).
@@ -36,7 +42,7 @@ where
     /// A secondary press never activates the control's primary action.
     /// Keyboard requests require a visible part of the focused control.
     pub fn context_menu(&mut self, at: Option<(f32, f32)>) -> Result<(), String> {
-        self.pressed = None;
+        self.pointer_leave();
         let target = match at {
             Some((x, y)) => self.hit(x, y),
             None => self.focus.filter(|&id| {
@@ -65,12 +71,78 @@ where
         Ok(())
     }
 
+    /// Press `node` as the frame shows it.
+    pub fn press(&mut self, node: u32) -> Result<(), String> {
+        self.press_with(node, Event::Press { node })
+    }
+
+    fn post_press(&mut self, event: Event) -> Result<(), String> {
+        let posted = self.engine.post(event);
+        if posted != Verdict::Queued {
+            return Err(format!("press refused: {posted:?}"));
+        }
+        self.settle_from(true)
+    }
+
+    fn press_with(&mut self, node: u32, event: Event) -> Result<(), String> {
+        let meta = self.companion.nodes.get(&node);
+        if !self.enabled(node) || self.inert(node) {
+            return Ok(());
+        }
+        if meta.is_some_and(|m| m.popover.is_some()) {
+            let Some(binding) = self.menu_binding(node) else {
+                return Ok(());
+            };
+            if meta.is_some_and(|m| m.has_press) {
+                self.prevented = false;
+                self.post_press(event)?;
+                if self.prevented || self.menu_binding(node).as_ref() != Some(&binding) {
+                    return Ok(());
+                }
+            }
+            self.menus.activate(binding);
+            self.project_panes();
+            self.stale = true;
+            return Ok(());
+        }
+        if let Some(path) = meta
+            .filter(|m| !m.has_press)
+            .and_then(|m| m.href.as_deref())
+            .filter(|path| path.starts_with('/') && !path.starts_with("//"))
+        {
+            let fragment = path.split_once('#').map(|(_, part)| part.to_owned());
+            if self.engine.open(path).is_ok() {
+                self.finish_link(fragment)?;
+            }
+            return Ok(());
+        }
+        let command = meta.and_then(|m| m.dialog_command.clone());
+        self.prevented = false;
+        if command.is_none() || meta.is_some_and(|m| m.has_press) {
+            self.post_press(event)?;
+        }
+        if let Some((action, id)) = command.filter(|_| !self.prevented && self.enabled(node)) {
+            match action.as_str() {
+                "show-modal" if self.find(&id).is_some() => {
+                    self.engine.show_terminal_modal(&id);
+                    self.settle()?;
+                }
+                "close" | "request-close" => self.close_dialog(&id, action == "request-close")?,
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
     /// The pointer's button went down at a point of the frame presented. The focus moves
     /// to the control there, and is shown only on a field; a press on no control takes the
     /// focus from where it was.
     pub fn pointer_down(&mut self, x: f32, y: f32) -> Result<(), String> {
+        self.pointer_leave();
         self.pressed = self.hit(x, y);
         self.aim(self.pressed);
+        #[cfg(feature = "slider")]
+        self.begin_slider(x);
         self.settle()
     }
 
@@ -82,15 +154,41 @@ where
     /// The pointer's button came up at a point: the control it went down on is pressed if
     /// the pointer is still on it.
     pub fn pointer_up(&mut self, x: f32, y: f32) -> Result<(), String> {
+        self.pointer_up_with(x, y, Held::of(self.modifiers))
+    }
+
+    /// Use the modifiers sampled with the release, before returning to the display loop.
+    pub fn pointer_up_with(&mut self, x: f32, y: f32, held: Held) -> Result<(), String> {
+        #[cfg(feature = "slider")]
+        if self.slider.is_some() {
+            return self.release_slider(x);
+        }
         match self.pressed.take() {
-            Some(pressed) if self.hit(x, y) == Some(pressed) => self.activate(pressed),
+            Some(node) if !self.click_canceled && self.hit(x, y) == Some(node) => {
+                let modifiers = held.shift as u8
+                    | (held.control as u8) << 1
+                    | (held.alt as u8) << 2
+                    | (held.meta as u8) << 3;
+                let event = Event::MousePress {
+                    node,
+                    x,
+                    y,
+                    modifiers,
+                };
+                self.activate(node, event)
+            }
             _ => Ok(()),
         }
     }
 
     /// The pointer left the display or the seat lost its pointer: nothing stays pressed.
     pub fn pointer_leave(&mut self) {
+        #[cfg(feature = "slider")]
+        if self.slider.take().is_some() {
+            self.stale = true;
+        }
         self.pressed = None;
+        self.click_canceled = false;
     }
 
     /// The wheel turned over a point by `dy` pixels, down when positive: the innermost
@@ -175,7 +273,7 @@ where
         }
         self.aim(contact.target);
         match contact.target {
-            Some(target) => self.activate(target),
+            Some(node) => self.activate(node, Event::Press { node }),
             None => self.settle(),
         }
     }
@@ -193,6 +291,9 @@ where
 
     /// A disabled control still shields the controls below it.
     fn hit(&self, x: f32, y: f32) -> Option<u32> {
+        if !x.is_finite() || !y.is_finite() {
+            return None;
+        }
         let (x, y) = (x.floor() as i32, y.floor() as i32);
         let mut controls = self.presented()?.controls.iter();
         let hit = controls.rfind(|c| !c.pointer_ignored && c.rect.intersect(c.clip).contains(x, y));
@@ -232,14 +333,31 @@ where
 
     /// Press `node` as a click or a tap does. A field is not pressed: with no keyboard to
     /// type on, the system's keyboard is put up for it.
-    fn activate(&mut self, node: u32) -> Result<(), String> {
+    fn activate(&mut self, node: u32, event: Event) -> Result<(), String> {
         if self.enabled(node) && self.editable(node) {
             if matches!(self.keys, Keys::Keypad(_)) {
                 self.ask_keyboard(node);
             }
         } else if self.enabled(node) && self.pressable(node) {
-            return self.press(node);
+            return self.press_with(node, event);
         }
         self.settle()
+    }
+}
+
+#[cfg(feature = "drag-source")]
+impl<C: Calls, H: Http> Host<C, H> {
+    /// Transfer a live pointer press at its original position to the drag presenter.
+    pub fn take_drag_source(
+        &mut self,
+        at: (f32, f32),
+    ) -> Option<exact_core_engine::drag::DragSource> {
+        let node = self.pressed?;
+        if self.stale() || self.click_canceled || self.hit(at.0, at.1) != Some(node) {
+            return None;
+        }
+        let source = self.engine.drag_source(node)?;
+        self.pointer_leave();
+        Some(source)
     }
 }

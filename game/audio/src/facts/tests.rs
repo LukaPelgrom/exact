@@ -63,6 +63,46 @@ fn clean_sine_passes_audio_facts() {
 }
 
 #[test]
+fn samples_without_master_levels_still_report_every_exceeded_limit() {
+    let mix = Rendered {
+        rate: 48_000,
+        samples: vec![-0.25, -0.75, 0.0, -0.25],
+        ..Rendered::default()
+    };
+    let mut facts = AudioFacts::from_rendered(&mix);
+    assert_eq!(facts.peak_linear, 0.75);
+    facts.dropped_voices = 2;
+    facts.late_commands = 3;
+    let mut limits = AudioExpect {
+        max_dc_offset: Some(0.25),
+        max_loop_seam: Some(0.25),
+        max_onset_latency: Some((8, 2)),
+        ..AudioExpect::clean_audible()
+    };
+    assert_eq!(
+        facts.check(&limits).unwrap_err(),
+        [
+            "loop seam discontinuity 0.5000 exceeds max 0.2500",
+            "dc offset -0.3125 exceeds max 0.2500",
+            "dropped 2 voices (max 0)",
+            "3 late audio commands (max 0)",
+            "expected an audible onset span, found none",
+        ]
+    );
+    limits.max_dc_offset = Some(0.3125);
+    limits.max_loop_seam = Some(0.5);
+    limits.max_dropped_voices = Some(2);
+    limits.max_late_commands = Some(3);
+    facts.first_onset_sample = Some(11);
+    assert_eq!(
+        facts.check(&limits).unwrap_err(),
+        ["onset latency 3 samples exceeds max 2"]
+    );
+    facts.first_onset_sample = Some(10);
+    facts.check(&limits).unwrap();
+}
+
+#[test]
 fn seeded_overload_detected_via_pre_clamp_level() {
     let rendered = render_oneshot(
         Source::Oscillator(Oscillator {

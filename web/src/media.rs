@@ -15,21 +15,15 @@ pub(crate) struct Media {
 }
 
 impl Media {
-    pub(crate) fn detect(plan: &exact_plan::Plan) -> Self {
-        let enabled = plan
+    pub(crate) fn init(plan: &mut Plan, census: &mut crate::census::Census) {
+        if plan
             .nodes
             .iter()
-            .any(|node| node.node_type == NodeType::Video as u8);
-        Self { enabled }
-    }
-
-    pub(crate) fn init(plan: &mut Plan, census: &mut crate::census::Census) {
-        let media = Self::detect(plan);
-        if !media.enabled {
-            return;
+            .any(|node| node.node_type == NodeType::Video as u8)
+        {
+            plan.facts.media.enabled = true;
+            census.media.enabled = true;
         }
-        plan.facts.media = media.clone();
-        census.media = media;
     }
 
     pub(crate) fn enabled(&self) -> bool {
@@ -45,8 +39,7 @@ pub(crate) fn row_field(plan: &Plan, node: &NodesRow, scope: &Scope) -> Result<S
         return Ok(String::new());
     }
     let mut entries = Vec::new();
-    for bid in node.bindings.iter() {
-        let b = plan.binding(bid);
+    for b in crate::plan::bindings(plan, node) {
         if b.kind != BindingKind::Prop {
             continue;
         }
@@ -68,13 +61,7 @@ pub(crate) fn row_field(plan: &Plan, node: &NodesRow, scope: &Scope) -> Result<S
         };
         let value = lower(plan, b.expr, scope)?;
         let expr = if prop == PropId::Src {
-            match serde_json::from_str::<String>(&value) {
-                Ok(source) => {
-                    props::media_url(&source)?;
-                    crate::resource::quote(&crate::assets::url_for(plan, &source))
-                }
-                Err(_) => plan.facts.live_rows.borrow_mut().media(&value),
-            }
+            props::Printer::Media.live_text(plan, &value, crate::projection::nodes::HTML)?
         } else {
             value
         };
@@ -88,11 +75,7 @@ pub(crate) fn runtime(plan: &Plan) -> String {
     if !plan.facts.media.enabled() {
         return String::new();
     }
-    include_str!("media.js")
-        .lines()
-        .map(str::trim)
-        .filter(|line| !line.is_empty() && !line.starts_with("//"))
-        .collect::<String>()
+    crate::events::compact_script(include_str!("media.js"))
 }
 
 /// Wire `pagehide` teardown into the transactional runtime when media is active.

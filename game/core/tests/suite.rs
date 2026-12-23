@@ -12,6 +12,8 @@ fn every_test_file_is_registered() {
     registered::check();
 }
 
+#[path = "added_fields.rs"]
+mod added_fields;
 #[path = "autosave_019.rs"]
 mod autosave_019;
 #[path = "before.rs"]

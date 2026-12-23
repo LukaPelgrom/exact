@@ -104,7 +104,7 @@ fn forwarded_parameters_do_not_need_a_second_local() {
 }
 
 #[test]
-fn framed_handlers_retain_their_lifted_targets() {
+fn framed_handlers_and_local_calls_retain_their_lifted_targets() {
     let source = r#"component App:
   view:
     column:
@@ -128,15 +128,25 @@ component Control:
   props:
     label: string
     go: action()
+  action forward:
+    go()
   view:
-    button press=go testId=label:
-      text label
+    column:
+      button press=go testId=label:
+        text label
+      button "Forward" press=forward
 "#;
     let plan = Plan::decode(&contract::compile(source).unwrap().encode()).unwrap();
-    assert_eq!(plan.actions.len(), 3);
+    assert_eq!(plan.actions.len(), 4);
     assert_eq!(plan.component_use_actions.len(), 2);
     let prop = plan.handlers[0].action;
     assert!(plan.component_action_prop(prop).is_some());
+    let forward = plan.action(plan.handlers[1].action);
+    let call = instructions(plan.code(forward.body))
+        .map(Result::unwrap)
+        .find(|op| op.op == Opcode::CallActionProp)
+        .unwrap();
+    assert_eq!(call.args[0], u64::from(prop.0));
     for (index, arg) in plan.component_use_actions.iter().enumerate() {
         assert_eq!(
             plan.str(plan.action(arg.target).name),

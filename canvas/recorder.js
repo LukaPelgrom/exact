@@ -2,9 +2,13 @@
 // calls, in the executor. It is the Rust recorder (`canvas/src/context.rs`)
 // in JavaScript — the same rules at the call, the same state, the same list
 // bytes (`canvas/src/list.rs`) — and `canvas/tests/cases.txt` holds both to
-// Chrome's answers. The bake bundles it only into a module that exports
-// `draw`. Plain ES2020: it runs under Hermes natively and in the page's
-// module realm on the web.
+// Chrome's answers. The same module runs in a native executor and in the
+// page's realm on the web.
+
+import { M, matrixFromTransform, matrixInit } from "./matrix.js";
+import { double, finite, isObject, long, mustBe, need, sequence, throwDom, toNumber } from "./webidl.js";
+
+import { ANGLE, BASE_SIZE, CSS_NUMBER, F32_MAX, LENGTH, NUMBER, angle, computed, fnum, fontMath, lengthPx } from "./calc.js";
 
 const MAGIC = 0x44324345, VERSION = 1, SEAL = 1 << 20;
 const OP = {
@@ -25,16 +29,12 @@ export const COMPOSITE = ["source-over", "source-in", "source-out", "source-atop
 const CAPS_LINE = ["butt", "round", "square"], JOINS = ["miter", "round", "bevel"];
 const TAU = Math.PI * 2, HALF_PI = Math.PI / 2;
 
-class DOMExceptionLike extends Error {
-  constructor(message, name) { super(message); this.name = name; }
+const RULES = ["nonzero", "evenodd"];
+function fillRule(v = "nonzero") {
+  const rule = `${v}`, k = RULES.indexOf(rule);
+  if (k < 0) throw new TypeError(`The provided value '${rule}' is not a valid enum value of type CanvasFillRule.`);
+  return k;
 }
-function throwDom(name, message) {
-  if (name === "TypeError") throw new TypeError(message);
-  if (name === "RangeError") throw new RangeError(message);
-  const Native = globalThis.DOMException;
-  throw Native ? new Native(message, name) : new DOMExceptionLike(message, name);
-}
-const finite = (...v) => v.every(Number.isFinite);
 
 // --- colours (canvas/src/color.rs) ------------------------------------------
 
@@ -69,17 +69,14 @@ function hexColor(hex) {
   if (hex.length === 6 || hex.length === 8) return [p(0), p(2), p(4), (hex.length === 8 ? p(6) : 255) / 255];
   return null;
 }
-function component(t) {
+function component(t, readHue) {
   if (t === "none") return { num: 0 };
   if (t.endsWith("%")) { const v = number(t.slice(0, -1)); return v === null ? null : { pct: v }; }
-  for (const [unit, per] of [["deg", 1], ["grad", 0.9], ["rad", 180 / Math.PI], ["turn", 360]]) {
-    if (t.endsWith(unit)) { const v = number(t.slice(0, -unit.length)); return v === null ? null : { num: v * per }; }
-  }
-  const v = number(t);
-  return v === null ? null : { num: v };
+  const v = readHue ? readHue(t) ?? angle(t, readHue)?.degrees : number(t);
+  return v == null ? null : { num: v };
 }
 function number(t) {
-  if (!t || !/^[0-9.eE+-]+$/.test(t)) return null;
+  if (!CSS_NUMBER.test(t)) return null;
   const v = Number(t);
   return Number.isFinite(v) ? v : null;
 }
@@ -94,26 +91,31 @@ function hsl(h, s, l) {
   const f = (n) => { const k = (n + h / 30) % 12, a = s * Math.min(l, 1 - l); return l - a * Math.min(Math.max(Math.min(k - 3, 9 - k), -1), 1); };
   return [f(0), f(8), f(4)];
 }
-function functional(name, body) {
-  body = body.trim();
+function modernArgs(body) {
+  const [main, alpha, extra] = body.split("/", 3);
+  if (extra !== undefined) return null;
+  const parts = main.trim().split(/\s+/, 4);
+  return parts.length === 3 ? [parts, alpha?.trim()] : null;
+}
+function functional(name, body, calculated) {
   const legacy = body.includes(",");
   let parts, alpha;
   if (legacy) {
     parts = body.split(",").map((p) => p.trim());
-    if (parts.some((p) => !p || p.includes(" ") || p.includes("/"))) return null;
+    // The comma syntax has no `none` (CSS Color 4 §4.1.2).
+    if (parts.includes("none")) return null;
     if (parts.length === 4) alpha = parts.pop(); else if (parts.length !== 3) return null;
   } else {
-    const [main, a] = body.includes("/") ? body.split("/") : [body, undefined];
-    if (a !== undefined && !a.trim()) return null;
-    alpha = a === undefined ? undefined : a.trim();
-    parts = main.trim().split(/\s+/);
-    if (parts.length !== 3) return null;
+    const args = modernArgs(body);
+    if (!args) return null;
+    [parts, alpha] = args;
   }
-  const c = parts.map(component);
+  const rgb = name === "rgb" || name === "rgba";
+  const c = [component(parts[0], rgb ? null : number), component(parts[1]), component(parts[2])];
   if (c.some((x) => !x)) return null;
   const a = alphaOf(alpha);
   if (a === null) return null;
-  if (name === "rgb" || name === "rgba") {
+  if (rgb) {
     const pct = c.filter((x) => x.pct !== undefined).length;
     if (legacy && pct !== 0 && pct !== 3) return null;
     const v = (x) => (x.pct !== undefined ? (x.pct * 255) / 100 : x.num);
@@ -121,9 +123,8 @@ function functional(name, body) {
   }
   if (name === "hsl" || name === "hsla" || name === "hwb") {
     if (c[0].pct !== undefined) return null;
-    // hsl() clamps its saturation and lightness to 100%; hwb()'s whiteness and blackness
-    // have no upper bound, a sum over 100% scaled down below (CSS Color 4 §7, §8).
-    const top = name === "hwb" ? Infinity : 1;
+    // Chrome converts computed, space-separated hsl() to RGB before clipping.
+    const top = name === "hwb" || (calculated && !legacy) ? Infinity : 1;
     const frac = (x) => (x.pct !== undefined ? Math.min(top, Math.max(0, x.pct / 100)) : !legacy ? Math.min(top, Math.max(0, x.num / 100)) : null);
     const s = frac(c[1]), l = frac(c[2]);
     if (s === null || l === null) return null;
@@ -169,25 +170,24 @@ function wide(name, body) {
     space = t.slice(0, end); body = t.slice(end); kind = WIDE_SPACES[space];
   } else kind = WIDE[name];
   if (kind === undefined) return null;
-  if (body.includes(",")) return undefined;
-  const [main, a] = body.includes("/") ? body.split("/") : [body, undefined];
-  if (a !== undefined && !a.trim()) return undefined;
-  const parts = main.trim().split(/\s+/);
-  if (parts.length !== 3) return undefined;
-  const c = parts.map(component);
+  const args = modernArgs(body);
+  if (!args) return undefined;
+  const [parts, a] = args;
+  const polar = kind === 1 || kind === 3;
+  const c = [component(parts[0]), component(parts[1]), component(parts[2], polar ? fnum : null)];
   if (c.some((x) => !x)) return undefined;
   const pct = [[100, 125, 125], [100, 150, 0], [1, 0.4, 0.4], [1, 0.4, 0], [1, 1, 1], [1, 1, 1], [1, 1, 1], [1, 1, 1], [1, 1, 1]][kind] ?? [1, 1, 1];
   const v = [];
   for (let i = 0; i < 3; i++) {
     if (c[i].pct === undefined) v.push(c[i].num);
-    else if ((kind === 1 || kind === 3) && i === 2) return undefined;
+    else if (polar && i === 2) return undefined;
     else v.push(c[i].pct / 100 * pct[i]);
   }
   if (kind <= 1) v[0] = Math.min(100, Math.max(0, v[0]));
   if (kind === 2 || kind === 3) v[0] = Math.min(1, Math.max(0, v[0]));
-  if (kind === 1 || kind === 3) { v[1] = Math.max(0, v[1]); v[2] = ((v[2] % 360) + 360) % 360; }
+  if (polar) { v[1] = Math.max(0, v[1]); v[2] = ((v[2] % 360) + 360) % 360; }
   let alpha = 1;
-  if (a !== undefined) { const x = component(a.trim()); if (!x) return undefined; alpha = x.pct !== undefined ? x.pct / 100 : x.num; }
+  if (a !== undefined) { const x = component(a); if (!x) return undefined; alpha = x.pct !== undefined ? x.pct / 100 : x.num; }
   alpha = Math.min(1, Math.max(0, alpha));
   const rad = (d) => d * Math.PI / 180;
   const lin = kind === 0 ? labToLinear(v[0], v[1], v[2]) : kind === 1 ? labToLinear(v[0], v[1] * Math.cos(rad(v[2])), v[1] * Math.sin(rad(v[2])))
@@ -200,10 +200,17 @@ function wide(name, body) {
     : mul3(XYZ_TO_SRGB, mul3(D50_TO_D65, v));
   const out = [...lin.map((x) => channel(fromLinear(x) * 255)), Math.round(alpha * 255) / 255];
   out.lin = lin;
-  // A component written `none` is missing (CSS Color 4 §4.4): 0 in the pixels, `none` in the text.
-  const shown = (t, n) => (t.trim() === "none" ? "none" : jsNumber(n));
-  const alphaText = a !== undefined && a.trim() === "none" ? " / none" : alpha < 1 ? ` / ${jsNumber(alpha)}` : "";
-  out.text = `${space ? `color(${space} ` : `${name}(`}${v.map((n, i) => shown(parts[i], n)).join(" ")}${alphaText})`;
+  if (space === "xyz") space = "xyz-d65";
+  const prefix = space ? `color(${space} ` : `${name}(`;
+  function write(format, opacity) {
+    // A missing component is zero in the pixels and `none` in the text (CSS Color 4 §4.4).
+    const channels = v.map((n, i) => parts[i] === "none" ? "none" : format(n));
+    const suffix = a === "none" ? " / none" : opacity < 1 ? ` / ${format(opacity)}` : "";
+    return prefix + channels.join(" ") + suffix + ")";
+  }
+  // Two Display P3 colours with the same getter text can draw different bytes.
+  out.text = write(jsNumber, alpha);
+  out.shown = write(writtenNumber, single(alpha));
   return out;
 }
 // A `display-p3` canvas's colours (LLP 1100 D12a; color/src/lib.rs
@@ -218,16 +225,21 @@ function operands(c, p3) {
 }
 /** A CSS colour as `[r, g, b, a]` (a wide one with its `.text`), `"current"`, or null. */
 export function parseColor(input) {
-  const s = String(input).trim().toLowerCase();
+  const raw = String(input);
+  // Reject non-CSS whitespace before trim() or split() can consume it.
+  const nonCSS = /[^\S \t\n\r\f]/;
+  if (nonCSS.test(raw) && nonCSS.test(raw.replace(/\/\*[\s\S]*?(?:\*\/|$)/g, ""))) return null;
+  const s = raw.trim().toLowerCase();
   if (s === "currentcolor") return "current";
   if (s === "transparent") return [0, 0, 0, 0];
   if (s.startsWith("#")) return hexColor(s.slice(1));
   const open = s.indexOf("(");
   if (open >= 0) {
     if (!s.endsWith(")")) return null;
-    const w = wide(s.slice(0, open).trim(), s.slice(open + 1, -1));
-    if (w !== null) return w ?? null;
-    return functional(s.slice(0, open).trim(), s.slice(open + 1, -1));
+    const name = s.slice(0, open), args = s.slice(open + 1, -1), body = computed(args);
+    if (body === null) return null;
+    const w = wide(name, body);
+    return w === null ? functional(name, body, body !== args) : w ?? null;
   }
   const i = NAMED.indexOf(s);
   return i >= 0 && i % 2 === 0 ? hexColor(NAMED[i + 1]) : null;
@@ -257,24 +269,11 @@ const STRETCH = [["ultra-condensed", 50], ["extra-condensed", 62.5], ["condensed
 const ALIGN = ["start", "end", "left", "right", "center"], BASELINE = ["top", "hanging", "middle", "alphabetic", "ideographic", "bottom"];
 const DIRECTION = ["ltr", "rtl", "inherit"];
 const GENERIC_KEYWORDS = ["serif", "sans-serif", "monospace", "cursive", "fantasy", "system-ui", "math"];
-const BASE_SIZE = 10;
 const defaultFont = () => ({ style: 0, weight: 400, stretch: 100, caps: 0, size: 10, families: ["sans-serif"] });
-function fnum(t) {
-  if (!/^[+-]?(\d+|\d*\.\d+)(e[+-]?\d+)?$/i.test(t)) return null;
-  return Math.max(-F32_MAX, Math.min(F32_MAX, Number(t)));
-}
 // Keep all six digits in exponential notation (canvas/src/font.rs `push_number`).
 function writtenNumber(value) {
   const text = single(value).toPrecision(6);
   return text.includes("e") ? text : jsNumber(Number(text));
-}
-function lengthPx(t, pct) {
-  t = t.toLowerCase();
-  if (pct && t.endsWith("%")) { const v = fnum(t.slice(0, -1)); return v === null ? null : v * BASE_SIZE / 100; }
-  for (const [u, per] of [["px", 1], ["pt", 4 / 3], ["pc", 16], ["in", 96], ["cm", 96 / 2.54], ["mm", 96 / 25.4], ["q", 96 / 101.6], ["rem", BASE_SIZE], ["em", BASE_SIZE], ["ex", BASE_SIZE / 2], ["ch", BASE_SIZE / 2]]) {
-    if (t.endsWith(u)) { const v = fnum(t.slice(0, -u.length)); return v === null ? null : v * per; }
-  }
-  return null;
 }
 const RESERVED = ["inherit", "initial", "unset", "revert", "revert-layer", "revert-rule", "default"];
 const cssEscape = () => /\\(?:([0-9a-f]{1,6})[ \t\n]?|([^]?))/gi;
@@ -293,6 +292,14 @@ function fontTokens(s) {
       if (c === "\n") return null;
       cur += c;
       if (c === quote) { out.push(cur); cur = quote = ""; }
+    } else if (c === "(") {
+      // Reuse the result when the shorthand tries an angle, weight or size.
+      const start = i - cur.length, fn = fontMath(s.slice(start));
+      if (!fn) return null;
+      (out.math ??= [])[out.length] = fn;
+      i = start + fn.end - 1;
+      out.push(s.slice(start, i + 1));
+      cur = "";
     } else if (c === '"' || c === "'") {
       if (cur) out.push(cur);
       cur = quote = c;
@@ -356,18 +363,29 @@ export function parseFont(input) {
   const toks = fontTokens(String(input));
   if (!toks) return null;
   const f = defaultFont(); f.families = [];
-  let style = false, variant = false, weight = false, stretch = false, i = 0;
-  while (i < toks.length && i < 4) {
+  let variant = false, weight = false, stretch = false, i = 0;
+  for (let slot = 0; slot < 4 && i < toks.length; slot++) {
     const t = toks[i].toLowerCase();
     if (t === "normal") { i++; continue; }
-    if (!style && (t === "italic" || t === "oblique")) {
-      style = true; f.style = t === "italic" ? 1 : 2; i++;
-      if (t === "oblique" && toks[i] && ["deg", "grad", "rad", "turn"].some((u) => toks[i].toLowerCase().endsWith(u) && fnum(toks[i].slice(0, -u.length)) !== null)) i++;
+    if (!f.style && (t === "italic" || t === "oblique")) {
+      f.style = 1;
+      i++;
+      if (t === "italic") continue;
+      const slant = angle(toks[i]?.toLowerCase() ?? "", fnum), calc = toks.math?.[i];
+      if (slant || calc?.kind === ANGLE) {
+        // Only a literal angle outside the range invalidates the shorthand.
+        if (slant && Math.abs(slant.value) > 90) return null;
+        const degrees = slant ? slant.degrees : calc.value;
+        if (degrees < 14 || degrees >= 14.25) f.style = 2;
+        i++;
+      }
       continue;
     }
     if (!variant && t === "small-caps") { variant = true; f.caps = 1; i++; continue; }
     if (!weight) {
-      const w = t === "bold" || t === "bolder" ? 700 : t === "lighter" ? 100 : fnum(t);
+      const calc = toks.math?.[i];
+      const w = t === "bold" || t === "bolder" ? 700 : t === "lighter" ? 100
+        : calc?.kind === NUMBER ? Math.min(1000, Math.max(1, calc.value)) : fnum(t);
       if (w !== null && w >= 1 && w <= 1000) {
         weight = true;
         f.weight = Math.trunc(w);
@@ -381,15 +399,20 @@ export function parseFont(input) {
   }
   const st = toks[i]; if (st === undefined) return null;
   const KW = { "xx-small": 9, "x-small": 10, small: 13, medium: 16, large: 18, "x-large": 24, "xx-large": 32, "xxx-large": 48, larger: BASE_SIZE * 1.2, smaller: BASE_SIZE / 1.2 };
-  const size = KW[st.toLowerCase()] ?? (fnum(st) === 0 ? 0 : lengthPx(st, true));
+  const calc = toks.math?.[i];
+  const size = calc ? calc.kind === LENGTH ? Math.max(0, calc.value) : null
+    : KW[st.toLowerCase()] ?? (fnum(st) === 0 ? 0 : lengthPx(st, true));
   if (!Number.isFinite(size) || size < 0) return null;
   f.size = Math.min(size, 10000); i++; // canvas/src/font.rs `MAX_SIZE`
   if (toks[i] === "/") {
     const lh = toks[i + 1]; if (lh === undefined) return null;
     const l = lh.toLowerCase();
-    if (l !== "normal") {
-      const height = fnum(l) ?? lengthPx(l, true);
-      if (height === null || height < 0) return null;
+    const height = toks.math?.[i + 1];
+    if (height) {
+      if (height.kind !== NUMBER && height.kind !== LENGTH) return null;
+    } else if (l !== "normal") {
+      const literal = fnum(l) ?? lengthPx(l, true);
+      if (literal === null || literal < 0) return null;
     }
     i += 2;
   }
@@ -411,7 +434,7 @@ export function serializeFont(f) {
   const families = f.families.map((name, i) => quoteFamily(name, f.quotedGenerics?.[i]));
   return `${s}${writtenNumber(f.size)}px ${families.join(", ")}`;
 }
-const prepareText = (t) => String(t).replace(/[\t\n\f\r]/g, " ");
+const prepareText = (t) => `${t}`.replace(/[\t\n\f\r]/g, " ");
 /** A run's metrics at left/alphabetic when no host engine is given (canvas/src/font.rs `Estimate`). */
 function estimate(run) {
   const size = run.font.size, n = [...run.text].length, spaces = [...run.text].filter((c) => c === " ").length;
@@ -437,7 +460,7 @@ export class TextMetrics {
 }
 // [text, px, em]. Relative units follow the font in force (canvas/src/context/text.rs `spacing`).
 function spacing(v) {
-  const t = String(v).trim().toLowerCase();
+  const t = String(v).toLowerCase();
   let i = t.length;
   while (i && /[a-z]/.test(t[i - 1])) i--;
   const n = t.slice(0, i), unit = t.slice(i), value = fnum(n);
@@ -447,27 +470,11 @@ function spacing(v) {
 }
 const usedSpacing = (s, size) => s[1] + s[2] * size;
 
-// --- geometry (canvas/src/geom.rs) ------------------------------------------
-
-const M = {
-  identity: () => [1, 0, 0, 1, 0, 0],
-  then: (s, m) => [s[0] * m[0] + s[2] * m[1], s[1] * m[0] + s[3] * m[1], s[0] * m[2] + s[2] * m[3], s[1] * m[2] + s[3] * m[3],
-    s[0] * m[4] + s[2] * m[5] + s[4], s[1] * m[4] + s[3] * m[5] + s[5]],
-  apply: (m, x, y) => [m[0] * x + m[2] * y + m[4], m[1] * x + m[3] * y + m[5]],
-  det: (m) => m[0] * m[3] - m[1] * m[2],
-  invertible: (m) => m.every(Number.isFinite) && M.det(m) !== 0 && Number.isFinite(M.det(m)),
-  invert(m) {
-    if (!M.invertible(m)) return null;
-    const k = 1 / M.det(m);
-    return [m[3] * k, -m[1] * k, -m[2] * k, m[0] * k, (m[2] * m[5] - m[3] * m[4]) * k, (m[1] * m[4] - m[0] * m[5]) * k];
-  },
-};
-
 // --- the one closed rectangle along the axes (canvas/src/outline.rs) ---------
 // A path as far as a dashed stroke's question needs it: `null` while no call
 // has added to it, its points in single precision and whether it is closed
 // while it is one subpath of lines, and OTHER after anything else.
-const OTHER = "other", f32 = Math.fround, F32_MAX = 3.4028234663852886e38;
+const OTHER = "other", f32 = Math.fround;
 const single = (v) => f32(Math.max(-F32_MAX, Math.min(F32_MAX, v)));
 const outline = {
   moveTo: (o, x, y) => (o === null || (o !== OTHER && o.p.length === 1 && !o.closed) ? { p: [[single(x), single(y)]], closed: false } : OTHER),
@@ -631,10 +638,11 @@ const textOperands = (s, out) => { for (const c of String(s)) out.push(c.codePoi
 export class CanvasGradient {
   constructor(inner, id) { Object.defineProperty(this, "_inner", { value: inner }); Object.defineProperty(this, "_id", { value: id }); }
   addColorStop(offset, color) {
-    offset = Number(offset);
-    if (!Number.isFinite(offset)) throwDom("TypeError", "The provided double value is non-finite.");
+    need(2, arguments.length);
+    offset = double(offset);
+    color = `${color}`;
     if (offset < 0 || offset > 1) throwDom("IndexSizeError", `The provided value (${offset}) is outside the range (0.0, 1.0).`);
-    let c = parseColor(String(color));
+    let c = parseColor(color);
     if (c === "current") c = BLACK;
     if (!c) throwDom("SyntaxError", `The value provided ('${color}') could not be parsed as a color.`);
     this._inner.op(OP.ColorStop, [this._id, offset,...operands(c, this._inner.env.p3)]);
@@ -645,8 +653,8 @@ export class CanvasGradient {
 /** `CanvasPattern`: an id in its context's list. */
 export class CanvasPattern {
   constructor(inner, id) { Object.defineProperty(this, "_inner", { value: inner }); Object.defineProperty(this, "_id", { value: id }); }
-  setTransform(m = {}) {
-    const v = [m.a ?? m.m11 ?? 1, m.b ?? m.m12 ?? 0, m.c ?? m.m21 ?? 0, m.d ?? m.m22 ?? 1, m.e ?? m.m41 ?? 0, m.f ?? m.m42 ?? 0].map(Number);
+  setTransform(m) {
+    const v = matrixInit(m);
     if (!finite(...v)) throwDom("TypeError", "The matrix has non-finite entries.");
     this._inner.op(OP.PatternTransform, [this._id,...v]);
   }
@@ -682,15 +690,6 @@ class ImageDataShim {
 }
 const ImageDataClass = globalThis.ImageData ?? ImageDataShim;
 if (!globalThis.ImageData) globalThis.ImageData = ImageDataShim;
-function dimension(v, which) {
-  v = Number(v);
-  if (!Number.isFinite(v)) throwDom("TypeError", "The provided double value is non-finite.");
-  const whole = Math.trunc(v);
-  if (whole < -2147483648 || whole > 2147483647) throwDom("TypeError", "Value is outside the 'long' value range.");
-  const n = Math.abs(whole);
-  if (!n) throwDom("IndexSizeError", `The source ${which} is zero or not a number.`);
-  return n;
-}
 
 class Inner {
   constructor() { this.state = defaults(); this.stack = []; this.writer = new Writer(); this.sealed = []; this.subpath = null; this.outline = null; this.nextId = 0; this.imageIds = new Map(); this.env = { canvas: 0, currentColor: null, rtl: false, p3: false, host: null }; this.notes = []; }
@@ -764,10 +763,9 @@ class Inner {
     if (!sent || sent.length !== rec.length || !rec.every((v, i) => v === sent[i])) { this.op(OP.Font, rec); this.state.fontSent = rec; }
   }
   drawText(code, text, x, y, maxWidth) {
-    x = Number(x); y = Number(y);
+    text = prepareText(text); x = +x; y = +y;
+    if (maxWidth !== undefined) { maxWidth = +maxWidth; if (!Number.isFinite(maxWidth) || maxWidth <= 0) return; }
     if (!finite(x, y) || !this.paints()) return;
-    if (maxWidth !== undefined) { maxWidth = Number(maxWidth); if (!Number.isFinite(maxWidth) || maxWidth <= 0) return; }
-    text = prepareText(text);
     const raw = this.measureRaw(text);
     const squeeze = maxWidth !== undefined && maxWidth < raw[0];
     const width = squeeze ? maxWidth : raw[0], scale = squeeze ? (raw[0] > 0 ? maxWidth / raw[0] : 0) : 1;
@@ -849,7 +847,7 @@ function svgArc(d, p0, rx, ry, phiDeg, large, sweep, p) {
   return true;
 }
 function svgPath(text, d) {
-  const s = String(text); let at = 0, cmd = "", cur = [0, 0], start = [0, 0], lastC = null, lastQ = null, first = true;
+  const s = `${text}`; let at = 0, cmd = "", cur = [0, 0], start = [0, 0], lastC = null, lastQ = null, first = true;
   const skip = (comma) => { let seen = false; while (at < s.length && (/\s/.test(s[at]) || (comma && s[at] === "," && !seen))) { if (s[at] === ",") seen = true; at++; } };
   const number = () => { skip(true); const m = /^[+-]?(\d+\.?\d*|\.\d+)([eE][+-]?\d+)?/.exec(s.slice(at)); if (!m) return null; at += m[0].length; const v = Number(m[0]); return Number.isFinite(v) ? v : null; };
   const flag = () => { skip(true); const c = s[at++]; return c === "0" ? false : c === "1" ? true : null; };
@@ -903,10 +901,10 @@ export class Path2D {
     else if (init !== undefined) svgPath(init, d);
   }
   get [Symbol.toStringTag]() { return "Path2D"; }
-  addPath(path, m = {}) {
-    if (!(path instanceof Path2D)) throw new TypeError("Failed to execute 'addPath' on 'Path2D': parameter 1 is not of type 'Path2D'.");
-    const t = [m.a ?? m.m11 ?? 1, m.b ?? m.m12 ?? 0, m.c ?? m.m21 ?? 0, m.d ?? m.m22 ?? 1, m.e ?? m.m41 ?? 0, m.f ?? m.m42 ?? 0].map(Number);
-    if (!finite(...t)) throwDom("TypeError", "The matrix has non-finite entries.");
+  addPath(path, m) {
+    mustBe(Path2D, "Path2D", path);
+    const t = matrixInit(m);
+    if (!finite(...t)) return;
     const d = this[PATH];
     // An empty path takes the added one's points through the matrix, in single precision as the browser maps them.
     const added = d.outline === null ? outline.through(outline.copy(path[PATH].outline), t) : OTHER;
@@ -915,54 +913,79 @@ export class Path2D {
     }
     d.outline = added;
   }
-  moveTo(x, y) { if (finite(x, y)) this[PATH].moveTo(x, y); }
-  lineTo(x, y) { if (finite(x, y)) this[PATH].lineTo(x, y); }
-  quadraticCurveTo(a, b, x, y) { if (finite(a, b, x, y)) this[PATH].quad(a, b, x, y); }
-  bezierCurveTo(a, b, c, d, x, y) { if (finite(a, b, c, d, x, y)) this[PATH].cubic(a, b, c, d, x, y); }
+  moveTo(x, y) { need(2, arguments.length); x = +x; y = +y; if (finite(x, y)) this[PATH].moveTo(x, y); }
+  lineTo(x, y) { need(2, arguments.length); x = +x; y = +y; if (finite(x, y)) this[PATH].lineTo(x, y); }
+  quadraticCurveTo(a, b, x, y) {
+    need(4, arguments.length); a = +a; b = +b; x = +x; y = +y;
+    if (finite(a, b, x, y)) this[PATH].quad(a, b, x, y);
+  }
+  bezierCurveTo(a, b, c, d, x, y) {
+    need(6, arguments.length); a = +a; b = +b; c = +c; d = +d; x = +x; y = +y;
+    if (finite(a, b, c, d, x, y)) this[PATH].cubic(a, b, c, d, x, y);
+  }
   closePath() { this[PATH].close(); }
   rect(x, y, w, h) {
+    need(4, arguments.length); x = +x; y = +y; w = +w; h = +h;
     if (!finite(x, y, w, h)) return;
     const d = this[PATH], empty = d.outline === null;
     d.moveTo(x, y); d.lineTo(x + w, y); d.lineTo(x + w, y + h); d.lineTo(x, y + h); d.close(); d.moveTo(x, y);
     d.outline = empty ? outline.rect(x, y, w, h) : OTHER;
   }
   roundRect(x, y, w, h, radii = 0) {
-    if (!finite(x, y, w, h)) return;
-    const norm = radiiList(radii);
+    need(4, arguments.length); x = +x; y = +y; w = +w; h = +h;
+    const norm = radiiList(radii, finite(x, y, w, h));
     if (!norm) return;
     const [start, segs] = roundRectSegs(x, y, w, h, norm), d = this[PATH];
     d.moveTo(start[0], start[1]); d.segments(segs); d.close(); d.moveTo(x, y);
   }
   arc(x, y, r, s, e, ac = false) {
+    need(5, arguments.length); x = +x; y = +y; r = +r; s = +s; e = +e;
     if (!finite(x, y, r, s, e)) return;
     if (r < 0) throwDom("IndexSizeError", `The radius provided (${r}) is negative.`);
     this[PATH].ellipse(x, y, r, r, 0, s, e, !!ac);
   }
   ellipse(x, y, rx, ry, rot, s, e, ac = false) {
+    need(7, arguments.length); x = +x; y = +y; rx = +rx; ry = +ry; rot = +rot; s = +s; e = +e;
     if (!finite(x, y, rx, ry, rot, s, e)) return;
     if (rx < 0 || ry < 0) throwDom("IndexSizeError", `The radius provided (${rx < 0 ? rx : ry}) is negative.`);
     this[PATH].ellipse(x, y, rx, ry, rot, s, e, !!ac);
   }
   arcTo(x1, y1, x2, y2, r) {
+    need(5, arguments.length); x1 = +x1; y1 = +y1; x2 = +x2; y2 = +y2; r = +r;
     if (!finite(x1, y1, x2, y2, r)) return;
+    if (r < 0) throwDom("IndexSizeError", `The radius provided (${r}) is negative.`);
     const d = this[PATH];
     d.ensure(x1, y1);
-    if (r < 0) throwDom("IndexSizeError", `The radius provided (${r}) is negative.`);
     const res = arcToSegs(d.subpath ? d.subpath[1] : [0, 0], [x1, y1], [x2, y2], r);
     if (!res) d.lineTo(x1, y1); else { d.lineTo(res[0][0], res[0][1]); d.segments(res[1]); }
   }
 }
-function radiiList(radii) {
-  const list = Array.isArray(radii) ? radii : [radii];
+/** A corner as a number or a `DOMPointInit`; one left out is a point at 0. */
+function cornerRadius(r) {
+  if (isObject(r)) {
+    // DOMPointInit converts all four members, even for a 2D corner.
+    toNumber(r.w);
+    const point = { x: +(r.x ?? 0), y: +(r.y ?? 0) };
+    toNumber(r.z);
+    return point;
+  }
+  r = +(r ?? 0);
+  return { x: r, y: r };
+}
+/** `roundRect`'s radii, or null when one, or the rectangle (`drawn` false), is not finite. */
+function radiiList(radii, drawn) {
+  // Chrome checks the iterator method to distinguish a sequence from a
+  // point, then reads it again to consume the sequence.
+  const method = isObject(radii) ? radii[Symbol.iterator] : undefined;
+  if (method != null && typeof method !== "function") throw new TypeError("The iterator method must be callable.");
+  const list = method == null ? [cornerRadius(radii)] : sequence(radii, cornerRadius);
   if (list.length < 1 || list.length > 4) throwDom("RangeError", `${list.length} radii provided. Between one and four radii are necessary.`);
-  const norm = [];
-  for (const r of list) {
-    const p = typeof r === "object" && r !== null ? { x: Number(r.x ?? 0), y: Number(r.y ?? 0) } : { x: Number(r), y: Number(r) };
+  if (!drawn) return null;
+  for (const p of list) {
     if (!finite(p.x, p.y)) return null;
     if (p.x < 0 || p.y < 0) throwDom("RangeError", `Radius value ${p.x < 0 ? p.x : p.y} is negative.`);
-    norm.push(p);
   }
-  return norm;
+  return list;
 }
 // The recorder's Path2D is the realm's: a module's `new Path2D()` must be
 // one the recorder can paint, on the web too, where the realm's own exists.
@@ -986,33 +1009,36 @@ export class Recorder {
   // Transforms
   // Each change of the matrix takes the path's outline through its opposite, as the browser takes its path.
   _change(m, back) { const g = this._, was = g.state.transform; g.setTransform(M.then(was, m)); g.carry(was, [back]); }
-  translate(x, y) { if (finite(x, y)) this._change([1, 0, 0, 1, x, y], [1, 0, 0, 1, -x, -y]); }
-  rotate(a) { if (finite(a)) { const s = Math.sin(a), c = Math.cos(a), t = Math.sin(-a), k = Math.cos(-a); this._change([c, s, -s, c, 0, 0], [k, t, -t, k, 0, 0]); } }
-  scale(x, y) { if (finite(x, y)) this._change([x, 0, 0, y, 0, 0], [1 / single(x), 0, 0, 1 / single(y), 0, 0]); }
-  transform(a, b, c, d, e, f) { if (finite(a, b, c, d, e, f)) this._change([a, b, c, d, e, f], outline.inverse([a, b, c, d, e, f].map(single))); }
+  translate(x, y) {
+    need(2, arguments.length); x = +x; y = +y;
+    if (finite(x, y)) this._change([1, 0, 0, 1, x, y], [1, 0, 0, 1, -x, -y]);
+  }
+  rotate(a) {
+    need(1, arguments.length); a = +a;
+    if (finite(a)) { const s = Math.sin(a), c = Math.cos(a), t = Math.sin(-a), k = Math.cos(-a); this._change([c, s, -s, c, 0, 0], [k, t, -t, k, 0, 0]); }
+  }
+  scale(x, y) {
+    need(2, arguments.length); x = +x; y = +y;
+    if (finite(x, y)) this._change([x, 0, 0, y, 0, 0], [1 / single(x), 0, 0, 1 / single(y), 0, 0]);
+  }
+  transform(a, b, c, d, e, f) {
+    need(6, arguments.length); a = +a; b = +b; c = +c; d = +d; e = +e; f = +f;
+    if (finite(a, b, c, d, e, f)) this._change([a, b, c, d, e, f], outline.inverse([a, b, c, d, e, f].map(single)));
+  }
   setTransform(a, b, c, d, e, f) {
-    if (typeof a === "object" && a !== null) {
-      const m = [a.a ?? a.m11 ?? 1, a.b ?? a.m12 ?? 0, a.c ?? a.m21 ?? 0, a.d ?? a.m22 ?? 1, a.e ?? a.m41 ?? 0, a.f ?? a.m42 ?? 0];
-      if (!finite(...m)) throwDom("TypeError", "The matrix has non-finite entries.");
-      this._.replaceTransform(m);
-      return;
-    }
-    if (a === undefined) { this._.replaceTransform(M.identity()); return; }
-    if (finite(a, b, c, d, e, f)) this._.replaceTransform([a, b, c, d, e, f]);
+    // Fewer than six arguments are the matrix form, which reads the first.
+    const m = arguments.length < 6 ? matrixInit(a) : [+a, +b, +c, +d, +e, +f];
+    if (finite(...m)) this._.replaceTransform(m);
   }
   resetTransform() { this._.replaceTransform(M.identity()); }
-  getTransform() {
-    const [a, b, c, d, e, f] = this._.state.transform;
-    return { a, b, c, d, e, f, m11: a, m12: b, m21: c, m22: d, m41: e, m42: f, is2D: true,
-      get isIdentity() { return a === 1 && b === 0 && c === 0 && d === 1 && e === 0 && f === 0; },
-      inverse() { const i = M.invert([a, b, c, d, e, f]) ?? [NaN, NaN, NaN, NaN, NaN, NaN]; return { a: i[0], b: i[1], c: i[2], d: i[3], e: i[4], f: i[5], is2D: true }; } };
-  }
+  getTransform() { return matrixFromTransform(this._.state.transform); }
   // Paths
   beginPath() { const g = this._; g.subpath = null; g.outline = null; g.op(OP.BeginPath, []); }
-  moveTo(x, y) { if (finite(x, y)) this._.moveTo(x, y); }
-  lineTo(x, y) { if (finite(x, y)) this._.lineTo(x, y); }
+  moveTo(x, y) { need(2, arguments.length); x = +x; y = +y; if (finite(x, y)) this._.moveTo(x, y); }
+  lineTo(x, y) { need(2, arguments.length); x = +x; y = +y; if (finite(x, y)) this._.lineTo(x, y); }
   quadraticCurveTo(cpx, cpy, x, y) {
     const g = this._;
+    need(4, arguments.length); cpx = +cpx; cpy = +cpy; x = +x; y = +y;
     if (!finite(cpx, cpy, x, y) || !M.invertible(g.state.transform)) return;
     g.ensure(cpx, cpy);
     const c = M.apply(g.state.transform, cpx, cpy), p = M.apply(g.state.transform, x, y);
@@ -1022,6 +1048,7 @@ export class Recorder {
   }
   bezierCurveTo(a, b, c, d, x, y) {
     const g = this._;
+    need(6, arguments.length); a = +a; b = +b; c = +c; d = +d; x = +x; y = +y;
     if (!finite(a, b, c, d, x, y) || !M.invertible(g.state.transform)) return;
     g.ensure(a, b);
     g.segments([["C", a, b, c, d, x, y]]);
@@ -1029,6 +1056,7 @@ export class Recorder {
   closePath() { const g = this._; if (g.subpath) { g.subpath = [g.subpath[0], g.subpath[0]]; g.outline = outline.close(g.outline); g.op(OP.ClosePath, []); } }
   rect(x, y, w, h) {
     const g = this._;
+    need(4, arguments.length); x = +x; y = +y; w = +w; h = +h;
     if (!finite(x, y, w, h) || !M.invertible(g.state.transform)) return;
     const empty = g.outline === null;
     g.moveTo(x, y); g.lineTo(x + w, y); g.lineTo(x + w, y + h); g.lineTo(x, y + h);
@@ -1036,12 +1064,14 @@ export class Recorder {
     g.outline = empty ? outline.rect(x, y, w, h) : OTHER;
   }
   arc(x, y, radius, start, end, anticlockwise = false) {
+    need(5, arguments.length); x = +x; y = +y; radius = +radius; start = +start; end = +end;
     if (!finite(x, y, radius, start, end)) return;
     if (radius < 0) throwDom("IndexSizeError", `The radius provided (${radius}) is negative.`);
     this.ellipse(x, y, radius, radius, 0, start, end, anticlockwise);
   }
   ellipse(x, y, rx, ry, rotation, start, end, anticlockwise = false) {
     const g = this._;
+    need(7, arguments.length); x = +x; y = +y; rx = +rx; ry = +ry; rotation = +rotation; start = +start; end = +end;
     if (!finite(x, y, rx, ry, rotation, start, end)) return;
     if (rx < 0 || ry < 0) throwDom("IndexSizeError", `The radius provided (${rx < 0 ? rx : ry}) is negative.`);
     if (!M.invertible(g.state.transform)) return;
@@ -1051,48 +1081,66 @@ export class Recorder {
   }
   arcTo(x1, y1, x2, y2, radius) {
     const g = this._;
-    if (!finite(x1, y1, x2, y2, radius) || !M.invertible(g.state.transform)) return;
-    g.ensure(x1, y1);
+    need(5, arguments.length); x1 = +x1; y1 = +y1; x2 = +x2; y2 = +y2; radius = +radius;
+    if (!finite(x1, y1, x2, y2, radius)) return;
     if (radius < 0) throwDom("IndexSizeError", `The radius provided (${radius}) is negative.`);
+    if (!M.invertible(g.state.transform)) return;
+    g.ensure(x1, y1);
     const last = g.subpath ? g.subpath[1] : [0, 0], inv = M.invert(g.state.transform) ?? M.identity();
     const r = arcToSegs(M.apply(inv, last[0], last[1]), [x1, y1], [x2, y2], radius);
     if (!r) g.lineTo(x1, y1); else { g.lineTo(r[0][0], r[0][1]); g.segments(r[1]); }
   }
   roundRect(x, y, w, h, radii = 0) {
     const g = this._;
-    if (!finite(x, y, w, h)) return;
-    const norm = radiiList(radii);
+    need(4, arguments.length); x = +x; y = +y; w = +w; h = +h;
+    const norm = radiiList(radii, finite(x, y, w, h));
     if (!norm || !M.invertible(g.state.transform)) return;
     const [start, segs] = roundRectSegs(x, y, w, h, norm);
     g.moveTo(start[0], start[1]); g.segments(segs); this.closePath(); g.moveTo(x, y);
   }
   // Painting
   _paintPath(path, code, rule) {
+    mustBe(Path2D, "Path2D", path);
+    const operands = code === OP.StrokePath ? [] : [fillRule(rule)];
     const g = this._;
     if (!g.paints()) return;
     const m = g.state.transform;
     for (const s of path[PATH].segs) { const t = transformSeg(s, m); g.op(PATH_OPS[t[0]], t.slice(1)); }
     if (code === OP.StrokePath && g.state.dash.length && outline.rectangle(path[PATH].outline)) g.op(OP.AxisRectangle, [1]);
-    g.op(code, rule === undefined ? [] : [rule === "evenodd" ? 1 : 0]);
+    g.op(code, operands);
   }
-  fill(a = "nonzero", b = "nonzero") {
-    if (a instanceof Path2D) return this._paintPath(a, OP.FillPath, b);
-    const g = this._; if (g.paints()) g.op(OP.Fill, [a === "evenodd" ? 1 : 0]);
+  fill(a, b) {
+    if (arguments.length > 1 || a instanceof Path2D) return this._paintPath(a, OP.FillPath, b);
+    const rule = fillRule(a), g = this._;
+    if (g.paints()) g.op(OP.Fill, [rule]);
   }
   stroke(path) {
-    if (path instanceof Path2D) return this._paintPath(path, OP.StrokePath, undefined);
+    if (arguments.length) return this._paintPath(path, OP.StrokePath, undefined);
     const g = this._;
     if (!g.paints()) return;
     if (g.state.dash.length && outline.rectangle(g.outline)) g.op(OP.AxisRectangle, [0]);
     g.op(OP.Stroke, []);
   }
-  clip(a = "nonzero", b = "nonzero") {
-    if (a instanceof Path2D) return this._paintPath(a, OP.ClipPath, b);
-    const g = this._; if (g.paints()) g.op(OP.Clip, [a === "evenodd" ? 1 : 0]);
+  clip(a, b) {
+    if (arguments.length > 1 || a instanceof Path2D) return this._paintPath(a, OP.ClipPath, b);
+    const rule = fillRule(a), g = this._;
+    if (g.paints()) g.op(OP.Clip, [rule]);
   }
-  fillRect(x, y, w, h) { const g = this._; if (finite(x, y, w, h) && g.paints()) g.op(OP.FillRect, [x, y, w, h]); }
-  strokeRect(x, y, w, h) { const g = this._; if (finite(x, y, w, h) && g.paints()) g.op(OP.StrokeRect, [x, y, w, h]); }
-  clearRect(x, y, w, h) { const g = this._; if (finite(x, y, w, h) && g.paints()) g.op(OP.ClearRect, [x, y, w, h]); }
+  fillRect(x, y, w, h) {
+    const g = this._;
+    need(4, arguments.length); x = +x; y = +y; w = +w; h = +h;
+    if (finite(x, y, w, h) && g.paints()) g.op(OP.FillRect, [x, y, w, h]);
+  }
+  strokeRect(x, y, w, h) {
+    const g = this._;
+    need(4, arguments.length); x = +x; y = +y; w = +w; h = +h;
+    if (finite(x, y, w, h) && g.paints()) g.op(OP.StrokeRect, [x, y, w, h]);
+  }
+  clearRect(x, y, w, h) {
+    const g = this._;
+    need(4, arguments.length); x = +x; y = +y; w = +w; h = +h;
+    if (finite(x, y, w, h) && g.paints()) g.op(OP.ClearRect, [x, y, w, h]);
+  }
   // Line styles
   get lineWidth() { return this._.state.lineWidth; }
   set lineWidth(v) { v = Number(v); const g = this._; if (Number.isFinite(v) && v > 0 && g.state.lineWidth !== v) { g.state.lineWidth = v; g.op(OP.LineWidth, [v]); } }
@@ -1103,7 +1151,7 @@ export class Recorder {
   get miterLimit() { return this._.state.miter; }
   set miterLimit(v) { v = Number(v); const g = this._; if (Number.isFinite(v) && v > 0 && g.state.miter !== v) { g.state.miter = v; g.op(OP.MiterLimit, [v]); } }
   setLineDash(segments) {
-    const list = Array.from(segments, Number);
+    const list = sequence(segments, toNumber);
     if (list.some((v) => !Number.isFinite(v) || v < 0)) return;
     const dash = list.length % 2 ? list.concat(list) : list;
     this._.op(OP.LineDash, dash); this._.state.dash = dash;
@@ -1117,7 +1165,7 @@ export class Recorder {
     let p;
     if (v instanceof CanvasGradient || v instanceof CanvasPattern) {
       if (v._inner !== g) { g.notes.push(`a ${v instanceof CanvasGradient ? "gradient" : "pattern"} from another canvas was ignored`); return; }
-      p = v instanceof CanvasGradient ? { gradient: v._id } : { pattern: v._id };
+      p = v instanceof CanvasGradient ? { gradient: v._id, object: v } : { pattern: v._id, object: v };
       g.paintOp(fill, p);
       g.state[slot] = p;
       return;
@@ -1134,9 +1182,7 @@ export class Recorder {
   }
   _style(fill) {
     const p = fill ? this._.state.fill : this._.state.stroke;
-    if (p.gradient !== undefined) return new CanvasGradient(this._, p.gradient);
-    if (p.pattern !== undefined) return new CanvasPattern(this._, p.pattern);
-    return p.text ?? serializeColor(p.color);
+    return p.object ?? p.color.shown ?? serializeColor(p.color);
   }
   get fillStyle() { return this._style(true); }
   set fillStyle(v) { this._setStyle(true, v); }
@@ -1144,20 +1190,18 @@ export class Recorder {
   set strokeStyle(v) { this._setStyle(false, v); }
   _gradient(code, operands) { const g = this._, id = g.nextObject(); g.op(code, [id,...operands]); return new CanvasGradient(g, id); }
   createLinearGradient(x0, y0, x1, y1) {
-    const v = [x0, y0, x1, y1].map(Number);
-    if (!finite(...v)) throwDom("TypeError", "The provided double value is non-finite.");
-    return this._gradient(OP.LinearGradient, v);
+    need(4, arguments.length);
+    return this._gradient(OP.LinearGradient, [x0, y0, x1, y1].map(double));
   }
   createRadialGradient(x0, y0, r0, x1, y1, r1) {
-    const v = [x0, y0, r0, x1, y1, r1].map(Number);
-    if (!finite(...v)) throwDom("TypeError", "The provided double value is non-finite.");
+    need(6, arguments.length);
+    const v = [x0, y0, r0, x1, y1, r1].map(double);
     if (v[2] < 0 || v[5] < 0) throwDom("IndexSizeError", `The ${v[2] < 0 ? "r0" : "r1"} provided is less than 0.`);
     return this._gradient(OP.RadialGradient, v);
   }
   createConicGradient(angle, x, y) {
-    const v = [angle, x, y].map(Number);
-    if (!finite(...v)) throwDom("TypeError", "The provided double value is non-finite.");
-    return this._gradient(OP.ConicGradient, v);
+    need(3, arguments.length);
+    return this._gradient(OP.ConicGradient, [angle, x, y].map(double));
   }
   // Compositing
   get globalAlpha() { return this._.state.alpha; }
@@ -1168,7 +1212,7 @@ export class Recorder {
     if (k >= 0 && g.state.composite !== k) { g.state.composite = k; g.op(OP.Composite, [k]); }
   }
   // Shadows
-  get shadowColor() { const s = this._.state.shadow; return s.text ?? serializeColor(s.color); }
+  get shadowColor() { const s = this._.state.shadow; return s.color.shown ?? serializeColor(s.color); }
   set shadowColor(v) {
     const g = this._, c = g.color(v);
     if (!c) return;
@@ -1212,17 +1256,18 @@ export class Recorder {
   set letterSpacing(v) { const s = spacing(v); if (s) this._.state.text.ls = s; }
   get wordSpacing() { return this._.state.text.ws[0]; }
   set wordSpacing(v) { const s = spacing(v); if (s) this._.state.text.ws = s; }
-  fillText(text, x, y, maxWidth) { this._.drawText(OP.FillText, text, x, y, maxWidth); }
-  strokeText(text, x, y, maxWidth) { this._.drawText(OP.StrokeText, text, x, y, maxWidth); }
+  fillText(text, x, y, maxWidth) { need(3, arguments.length); this._.drawText(OP.FillText, text, x, y, maxWidth); }
+  strokeText(text, x, y, maxWidth) { need(3, arguments.length); this._.drawText(OP.StrokeText, text, x, y, maxWidth); }
   measureText(text) {
+    need(1, arguments.length);
     const g = this._, t = g.state.text;
     return new TextMetrics(g.measureRaw(prepareText(text)), t.align, t.baseline, g.rtl());
   }
   // Images and pixels
   drawImage(image,...a) {
     const g = this._;
-    if (![3, 5, 9].includes(a.length + 1)) throw new TypeError(`Failed to execute 'drawImage': ${a.length + 1} arguments present.`);
-    const n = a.map(Number);
+    if (![2, 4].includes(a.length) && a.length < 8) throw new TypeError(`Failed to execute 'drawImage': ${a.length + 1} arguments present.`);
+    const n = a.slice(0, 8).map(toNumber);
     if (!finite(...n) || !g.paints()) return;
     const size = g.imageSize(image);
     if (!size) return;
@@ -1243,29 +1288,35 @@ export class Recorder {
     g.op(OP.DrawImage, [id, x0, y0, x1 - x0, y1 - y0, dx, dy, dw, dh]);
   }
   createPattern(image, repetition) {
-    repetition = repetition === null || repetition === undefined ? "" : String(repetition);
-    const rep = { "": 0, repeat: 0, "repeat-x": 1, "repeat-y": 2, "no-repeat": 3 }[repetition];
-    if (rep === undefined) throwDom("SyntaxError", `The provided type ('${repetition}') is not one of 'repeat', 'no-repeat', 'repeat-x', or 'repeat-y'.`);
+    need(2, arguments.length);
+    repetition = repetition === null ? "" : `${repetition}`;
+    const rep = ["repeat", "repeat-x", "repeat-y", "no-repeat"].indexOf(repetition || "repeat");
+    if (rep < 0) throwDom("SyntaxError", `The provided type ('${repetition}') is not one of 'repeat', 'no-repeat', 'repeat-x', or 'repeat-y'.`);
     const g = this._;
     if (!g.imageSize(image)) return null;
     const img = g.imageId(image), id = g.nextObject();
     g.op(OP.Pattern, [id, img, rep]);
     return new CanvasPattern(g, id);
   }
-  createImageData(a, b) {
-    const settings = { colorSpace: this._.env.p3 ? "display-p3" : "srgb" };
-    if (a && typeof a === "object") return new ImageDataClass(a.width, a.height, settings);
-    const width = dimension(a, "width"), height = dimension(b, "height");
-    try { return new ImageDataClass(width, height, settings); }
+  createImageData(a, b, settings) {
+    if (arguments.length < 2) {
+      mustBe(ImageDataClass, "ImageData", a);
+      return new ImageDataClass(a.width, a.height, { colorSpace: a.colorSpace });
+    }
+    const width = Math.abs(long(a)), height = Math.abs(long(b));
+    if (settings != null && !isObject(settings)) throw new TypeError("Expected ImageDataSettings.");
+    const space = settings?.colorSpace;
+    const colorSpace = space === undefined ? (this._.env.p3 ? "display-p3" : "srgb") : `${space}`;
+    try { return new ImageDataClass(width, height, { colorSpace }); }
     catch (e) {
-      if (e.name === "IndexSizeError") throwDom("RangeError", "Out of memory at ImageData creation.");
+      if (width && height && e.name === "IndexSizeError") throwDom("RangeError", "Out of memory at ImageData creation.");
       throw e;
     }
   }
-  putImageData(data, dx, dy, x = 0, y = 0, w = data.width, h = data.height) {
-    const all = [dx, dy, x, y, w, h].map(Number);
-    if (!finite(...all)) throwDom("TypeError", "Value is not of type 'long'.");
-    [dx, dy, x, y, w, h] = all.map(Math.trunc);
+  putImageData(data,...a) {
+    if (a.length !== 2 && a.length < 6) throw new TypeError(`Failed to execute 'putImageData': ${arguments.length} arguments present.`);
+    mustBe(ImageDataClass, "ImageData", data);
+    let [dx, dy, x = 0, y = 0, w = data.width, h = data.height] = a.slice(0, 6).map(long);
     if (w < 0) { x += w; w = -w; }
     if (h < 0) { y += h; h = -h; }
     if (x < 0) { w += x; x = 0; }

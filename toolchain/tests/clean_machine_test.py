@@ -603,7 +603,9 @@ class CleanMachine(unittest.TestCase):
     def ios(self, c, report):
         assert report["host"] == c.o.record["target"], report
         ios = report["targets"]["ios"]
-        if IS_MACOS and Path("/Applications/Xcode.app").exists():
+        # Setup reads the SDK's directory in the sandbox. `xcrun` answers independently, outside it.
+        if IS_MACOS and subprocess.run(["/usr/bin/xcrun", "--sdk", "iphoneos", "--show-sdk-path"], env=c.env,
+                                       capture_output=True, timeout=10).returncode == 0:
             assert ios == {"ready": True, "mode": "local-xcode", "remedy": None}, ios
         else:
             need = "xcode" if IS_MACOS else "remote"
@@ -616,13 +618,14 @@ class CleanMachine(unittest.TestCase):
             plan = json.loads(passed(planned))["result"]
             assert plan["state"] == "blocked" and plan["format"] == "ipa", plan
             assert (plan["target"], plan["release"], plan["stampable"]) == ("ios", True, False), plan
+            assert plan["build_mode"] == ios["mode"], plan
             assert any(reason["kind"] == "release_requires_catalogue_link" for reason in plan["native_reasons"]), plan
             built = clean_run(c, f"{name}: build iOS release", args, c.env)
             envelope = json.loads(built.stdout)
             assert built.returncode != 0 and envelope["verdict"] == "findings", envelope
-            assert [f["id"] for f in envelope["findings"]] == ["build.release-requires-catalogue-link"], envelope
+            assert [f["id"] for f in envelope["findings"]] == ["build.producer-unavailable"], envelope
             assert snapshot(app) == before, f"{name}: build ios wrote to the app"
-        print(f"ios: setup reports {ios}. Both release builds require catalogue linking.")
+        print(f"ios: setup reports {ios}. Both App Store builds require a prepared device archive.")
 
     def assert_served(self, label, fetched):
         for name in APPS:

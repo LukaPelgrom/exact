@@ -84,11 +84,9 @@ impl crate::native::Navigation {
         }
         let (mut cur, mut in_entry) = (node, false);
         loop {
-            if self
-                .nodes
-                .get(&cur)
-                .is_some_and(|n| n.props.facts & exact_schema::bars::fact::HEADER != 0)
-                || sides.covered.contains_key(&u64::from(cur))
+            if self.nodes.get(&cur).is_some_and(|n| {
+                n.props.bottom_toolbar || n.props.facts & exact_schema::bars::fact::HEADER != 0
+            }) || sides.covered.contains_key(&u64::from(cur))
                 || sides.chrome_items.contains_key(&u64::from(cur))
             {
                 return true;

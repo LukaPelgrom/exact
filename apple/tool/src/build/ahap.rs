@@ -123,13 +123,11 @@ pub(super) fn validate(bytes: &[u8]) -> Result<Validation, String> {
         serde_json::from_slice(&json_for_validation(bytes))
             .map_err(|e| format!("invalid AHAP JSON: {e}"))?;
     reject_if!(ahap.version != 1.0 => "use AHAP Version 1.0");
-    if !ahap
+    reject_if!(!ahap
         .pattern
         .iter()
-        .any(|entry| matches!(entry, Entry::Event(_)))
-    {
-        return Err("add at least one Event to Pattern".into());
-    }
+        .any(|entry| matches!(entry, Entry::Event(_))) =>
+        "add at least one Event to Pattern".into());
     let mut result = Validation::default();
     for (i, entry) in ahap.pattern.into_iter().enumerate() {
         let check = match entry {

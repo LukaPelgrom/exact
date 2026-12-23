@@ -6,11 +6,11 @@ use crate::{
     bidi,
     items::{ItemKind, Items},
     linebreak::BreakState,
-    lines::{BalancePolicy, Exclusions, Line, Prepared, Settings},
+    lines::{BalancePolicy, Exclusions, Line, LineJob, Prepared, Settings},
     shaping,
 };
 mod source;
-use core::{ops::Range, task::Poll};
+use core::ops::Range;
 use exact_layout::*;
 use exact_text_tables::{bidi_class, script, BidiClass, Script as UcdScript};
 use source::StyledSource;
@@ -539,7 +539,7 @@ impl ParagraphState {
             )
             .map_err(EditError::Layout)?;
             let edges = edit_edges(&p);
-            let mut job = p.synchronous_job();
+            let mut job = LineJob::synchronous();
             job.block = block;
             job.continuation = begin > 0;
             let mut chosen = balance.map(|policy| p.balanced(&mut counted, policy).into_iter());
@@ -547,19 +547,15 @@ impl ParagraphState {
             let mut next_cache = vec![];
             let mut convergence = None;
             loop {
-                let line = if let Some(lines) = &mut chosen {
-                    let Some(line) = lines.next() else { break };
-                    line
-                } else {
-                    match job.next(&p, &mut counted, exclusions, &mut Budget::new(u32::MAX)) {
-                        Poll::Ready(Some(l)) => l,
-                        Poll::Ready(None) => break,
-                        Poll::Pending => continue,
-                    }
+                let next = match &mut chosen {
+                    Some(lines) => lines.next(),
+                    None => crate::work::finish_steps(|budget| {
+                        job.next(&p, &mut counted, exclusions, budget)
+                    }),
                 };
+                let Some(mut line) = next else { break };
                 let local = line.bytes.clone();
                 let end = local.end;
-                let mut line = line;
                 place(&mut line, source as isize, flat as isize, LayoutUnit::ZERO);
                 if line.source.start < edit.range.start || line.source.start >= new_end {
                     metrics.existing_lines_revisited += 1

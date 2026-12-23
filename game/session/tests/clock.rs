@@ -195,3 +195,46 @@ fn a_clock_with_no_rate_reads_nothing_and_divides_by_nothing() {
     assert_eq!(clock.due(u64::MAX), (0, 0.0));
     let _ = (clock.until_next(), clock.period());
 }
+
+#[test]
+fn loss_is_measured_before_the_reading_without_consuming_it() {
+    let mut clock = Clock::live(60, 4);
+    assert_eq!(clock.discarded_at(u64::MAX), 0);
+    clock.due(0);
+    assert_eq!(clock.discarded_at(66_666_666), 0);
+    assert_eq!(clock.discarded_at(66_666_667), 20);
+    assert_eq!(clock.due(25_000_000), (1, 0.5));
+    assert_eq!(clock.discarded_at(0), 0);
+    assert_eq!(clock.discarded_at(125_000_000), 2_000_000_000);
+    assert_eq!(clock.due(125_000_000), (4, 0.5));
+    clock.suspend();
+    assert_eq!(clock.discarded_at(u64::MAX), 0);
+    assert_eq!(clock.due(250_000_000), (0, 0.5));
+    clock.rest(false);
+    assert_eq!(clock.discarded_at(u64::MAX), 0);
+    assert_eq!(clock.due(350_000_000), (0, 0.0));
+    let mut fast = Clock::live(u32::MAX, 4);
+    fast.due(0);
+    assert_eq!(
+        fast.discarded_at(u64::MAX),
+        u128::from(u64::MAX) * u128::from(u32::MAX) - 4_000_000_000
+    );
+}
+
+#[test]
+fn equal_wall_time_does_not_mean_equal_progress() {
+    for (gaps, complete, discarded) in [
+        ([55_550_000, 55_550_000], 899, 0),
+        ([22_220_000, 88_880_000], 719, 179_928_000_000),
+    ] {
+        let mut clock = Clock::live(60, 4);
+        let (mut now, mut ticks, mut loss) = (0, 0, 0);
+        clock.due(0);
+        for gap in gaps.into_iter().cycle().take(270) {
+            now += gap;
+            loss += clock.discarded_at(now);
+            ticks += clock.due(now).0;
+        }
+        assert_eq!((now, ticks, loss), (14_998_500_000, complete, discarded));
+    }
+}

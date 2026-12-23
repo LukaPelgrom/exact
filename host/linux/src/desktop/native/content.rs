@@ -79,3 +79,72 @@ pub(in crate::desktop) fn replace_text(field: &TextView, source: &str) {
     buffer.delete(&mut buffer.start_iter(), &mut buffer.iter_at_offset(old));
     buffer.end_irreversible_action();
 }
+
+const PAINTED: &str = "exact-last-paint";
+
+pub(in crate::desktop) fn mark_paint(clock: &gdk::FrameClock, content: bool) {
+    // SAFETY: `PAINTED` holds an `i64` written and read only on this GTK thread.
+    unsafe {
+        if content || clock.data::<i64>(PAINTED).is_some() {
+            clock.set_data(PAINTED, glib::monotonic_time());
+        }
+    }
+}
+
+// An input arriving just after paint can miss the next refresh.
+// Advance only the pending clock source. GTK still runs layout and paint.
+pub(in crate::desktop) fn draw_input(widget: &Widget) {
+    use glib::translate::{from_glib_none, ToGlibPtr};
+    let context = glib::MainContext::default();
+    let Some(clock) = widget.frame_clock().filter(|_| {
+        context.is_owner()
+            && widget.is_mapped()
+            && !widget
+                .root()
+                .and_then(|r| r.surface())
+                .and_downcast::<gdk::Toplevel>()
+                .is_some_and(|t| t.state().contains(gdk::ToplevelState::MINIMIZED))
+    }) else {
+        return;
+    };
+    // SAFETY: GTK owns the clock and its sources on this thread. Keep the
+    // clock live and take a source reference before returning to the loop.
+    let source: Option<glib::Source> = unsafe {
+        from_glib_none(glib::ffi::g_main_context_find_source_by_user_data(
+            context.to_glib_none().0,
+            clock.as_ptr().cast(),
+        ))
+    };
+    if let Some(source) = source {
+        let now = glib::monotonic_time();
+        // SAFETY: `PAINTED` holds an `i64` written only on this GTK thread.
+        let last = unsafe { clock.data::<i64>(PAINTED).map_or(0, |p| *p.as_ref()) };
+        advance_frame(&source, now, clock.refresh_info(now).0, last);
+    }
+}
+
+pub(super) fn advance_frame(source: &glib::Source, now: i64, interval: i64, last_paint: i64) {
+    let remaining = source.ready_time().saturating_sub(now);
+    // After an idle paint GTK can add a 60 Hz period on a faster display.
+    let limit = interval.saturating_add(interval.max(16_667));
+    if interval <= 0 || !(1..=limit).contains(&remaining) {
+        return;
+    }
+    // Source names are implementation details. Leave unknown schedulers alone.
+    let expected = match source.name().as_deref() {
+        Some("[gtk] gdk_frame_clock_flush_idle") => glib::ffi::G_PRIORITY_DEFAULT + 1,
+        Some("[gtk] gdk_frame_clock_paint_idle") => gdk::PRIORITY_REDRAW as i32,
+        _ => return,
+    };
+    if source.priority() == expected {
+        let ready = match (last_paint > 0).then(|| last_paint.saturating_add(interval)) {
+            Some(due) if due >= source.ready_time() => return,
+            Some(due) if due > now => due,
+            _ => 0,
+        };
+        use glib::translate::ToGlibPtr;
+        // SAFETY: the reference keeps the source alive. Setting ready_time
+        // keeps normal dispatch without calling GTK reentrantly.
+        unsafe { glib::ffi::g_source_set_ready_time(source.to_glib_none().0, ready) };
+    }
+}

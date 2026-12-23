@@ -2,6 +2,8 @@
 use exact_core_engine::HostInputs;
 use exact_core_plan::StyleColumn;
 use exact_engine_api::{StyledPlatform, Viewport};
+use exact_plan::input::{PlanInput, PlanRef};
+#[cfg(not(exact_core_product))]
 use exact_plan::Plan;
 
 #[cfg(exact_core_product)]
@@ -60,26 +62,49 @@ pub fn check_colour_boot_admission(
     Ok(())
 }
 
+#[cfg(all(target_os = "android", not(exact_no_markdown)))]
+#[no_mangle]
+pub static EXACT_MARKDOWN: u8 = 1;
+
+pub(crate) fn decode(bytes: &[u8]) -> Result<PlanInput, String> {
+    decode_with_markdown(bytes, !cfg!(exact_no_markdown))
+}
+
+pub(crate) fn decode_with_markdown(bytes: &[u8], markdown: bool) -> Result<PlanInput, String> {
+    #[cfg(exact_core_product)]
+    let decode =
+        PlanInput::decode_product::<{ LINKS.admitted_tables_mask() }, { LINKS.paged_code() }>;
+    #[cfg(not(exact_core_product))]
+    let decode = PlanInput::decode_product::<{ exact_plan::table_id::ALL_MASK }, false>;
+    let input = decode(bytes).map_err(|e| e.to_string())?;
+    if !markdown {
+        use exact_core_plan::{
+            native_tables,
+            vocab::{NodeType, PropId},
+        };
+        if native_tables::node_has(input.plan(), NodeType::Text, PropId::Markup) {
+            return Err("Rebuild the Android host with Markdown for this plan.".into());
+        }
+    }
+    Ok(input)
+}
+
 pub(crate) fn boot_with_plan(
     bytes: &[u8],
     session_id: u64,
     platform: Box<dyn StyledPlatform>,
     viewport: Viewport,
-) -> Result<(CoreEngine, Plan), String> {
-    #[cfg(exact_core_product)]
-    let decode = Plan::decode_product::<{ LINKS.admitted_tables_mask() }, { LINKS.paged_code() }>;
-    #[cfg(not(exact_core_product))]
-    let decode = Plan::decode;
-    let plan = decode(bytes).map_err(|e| e.to_string())?;
-    let engine = from_plan(&plan, session_id, platform, viewport)?;
-    Ok((engine, plan))
+) -> Result<(CoreEngine, PlanRef), String> {
+    let input = decode(bytes)?;
+    let engine = from_plan(&input, session_id, platform, viewport)?;
+    Ok((engine, input.plan().clone()))
 }
 
 // Product links handle admission. Check the same presenters for dynamic plans.
 #[cfg(not(exact_core_product))]
 fn check_presenters(plan: &Plan) -> Result<(), String> {
     use exact_core_link as link;
-    use exact_core_plan::{needs_date_picker, open_url_required, presentation};
+    use exact_core_plan::{needs_date_picker, open_url_required, presentation, vocab::StyleId};
     let native = cfg!(exact_native);
     let reason = if !cfg!(exact_android_open_url) && open_url_required(plan) {
         "Android openURL requires --cfg exact_android_open_url"
@@ -109,6 +134,11 @@ fn check_presenters(plan: &Plan) -> Result<(), String> {
         "Android external links require --cfg exact_native --cfg exact_hrefs"
     } else if !(native && cfg!(exact_field_sizing)) && link::plan_uses_growing_textarea(plan) {
         "Android field-sizing=\"content\" requires --cfg exact_native --cfg exact_field_sizing"
+    } else if cfg!(debug_assertions)
+        && !(native && cfg!(all(exact_scene_admission, exact_caret_color)))
+        && link::binds_style(plan, &[StyleId::CaretColor])
+    {
+        "Android caret-color requires --cfg exact_native --cfg exact_scene_admission --cfg exact_caret_color"
     } else {
         check_colour_boot_admission(
             plan,
@@ -126,11 +156,12 @@ fn check_presenters(plan: &Plan) -> Result<(), String> {
 }
 
 fn from_plan(
-    plan: &Plan,
+    input: &PlanInput,
     session_id: u64,
     platform: Box<dyn StyledPlatform>,
     viewport: Viewport,
 ) -> Result<CoreEngine, String> {
+    let plan = input.plan();
     #[cfg(not(exact_core_product))]
     check_presenters(plan)?;
     #[cfg(not(exact_local_calls))]
@@ -147,7 +178,7 @@ fn from_plan(
         column: StyleColumn::Web,
     };
     #[cfg(exact_core_product)]
-    let mut engine = CoreEngine::product(plan.clone(), session_id, host, LINKS)?;
+    let mut engine = CoreEngine::product(input.clone(), session_id, host, LINKS)?;
     #[cfg(not(exact_core_product))]
     let mut engine = {
         let mut links = exact_core_link::dynamic(host.column)
@@ -159,7 +190,7 @@ fn from_plan(
         }
         links.property_mask =
             links.property_mask & !exact_core_plan::TABS | exact_core_plan::tabs(plan);
-        CoreEngine::selected(plan.clone(), session_id, host, links)?
+        CoreEngine::selected(input.clone(), session_id, host, links)?
     };
     #[cfg(all(exact_native, exact_android_placement))]
     engine.set_list_placement(true, 0.);
@@ -169,8 +200,6 @@ fn from_plan(
     engine.set_native_button_sizing(true);
     engine.set_portable_symbols(true);
     engine.set_drawn_bars(true);
-    #[cfg(exact_switch_control)]
-    let _ = engine.set_switch_size(52.0, 32.0);
     engine.set_back_to_first_tab(cfg!(feature = "back-to-first-tab"));
     if exact_core_plan::back_guards_required(plan) {
         engine.select_back_guards()?;
@@ -198,7 +227,7 @@ pub(crate) fn boot_in_app(
     viewport: Viewport,
     wake: impl Fn() + Send + Sync + 'static,
 ) -> Result<CoreEngine, String> {
-    let mut engine = from_plan(app.plan(), session_id, platform, viewport)?;
+    let mut engine = from_plan(&app.plan_input(), session_id, platform, viewport)?;
     engine.set_rooted(rooted);
     engine.attach_app(app, is_primary, wake);
     Ok(engine)

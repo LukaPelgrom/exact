@@ -16,7 +16,7 @@ export function ordinaryWorker(source, seed = '') {
   // The worker's other state as a page in view holds it: not held, not away, nothing lost, no bridge.
   return `export function ordinary({ output, invoke, draw }) {
     let held = false, suspended = false, failed = false, stopped = false, recovering = false, repaint = false, callback, scheduled = 0;
-    const away = null, BRIDGE = false, ran = () => {}, usable = () => {}, publish = () => {}, enqueue = fn => fn();
+    const away = null, MARKS = false, BRIDGE = false, ran = () => {}, usable = () => {}, publish = () => {}, enqueue = fn => fn();
     const requestAnimationFrame = () => { scheduled++; return 0; };
     ${between('const turn = () =>', 'async function draw(')}
     ${live}

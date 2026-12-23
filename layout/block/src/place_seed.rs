@@ -20,10 +20,7 @@ pub(crate) enum Excess {
     Whole,
 }
 
-/// `n` inline-level positioned boxes each followed by a span of text,
-/// after the container's own text, or `n` block-level positioned boxes
-/// followed by one span, all on one line.
-fn reads(n: usize, interleaved: bool, excess: Option<Excess>) -> (u32, usize) {
+fn positioned_container() -> (SimpleTree, NodeKey) {
     let mut tree = SimpleTree::default();
     let root = tree.insert(
         None,
@@ -34,6 +31,31 @@ fn reads(n: usize, interleaved: bool, excess: Option<Excess>) -> (u32, usize) {
             ..Default::default()
         },
     );
+    (tree, root)
+}
+
+fn measure(
+    tree: SimpleTree,
+    root: NodeKey,
+    excess: Option<Excess>,
+    mut record: impl FnMut(u32),
+) -> usize {
+    let frame = move |mut frame: BlockFrame| -> Box<dyn SolverFrame> {
+        frame.flow.place_excess = excess;
+        Box::new(frame)
+    };
+    let record = |work: &LayoutWork| record(work.positioned_place_reads);
+    work_seed::run((tree, root), (100_000, 64), frame, record, |arena, root| {
+        root.lines
+            .map_or(0, |l| lines::line_boxes(&arena.lines(l)).len())
+    })
+}
+
+/// `n` inline-level positioned boxes each followed by a span of text,
+/// after the container's own text, or `n` block-level positioned boxes
+/// followed by one span, all on one line.
+fn reads(n: usize, interleaved: bool, excess: Option<Excess>) -> (u32, usize) {
+    let (mut tree, root) = positioned_container();
     if interleaved {
         tree.set_text(root, "XX".into());
     }
@@ -55,49 +77,9 @@ fn reads(n: usize, interleaved: bool, excess: Option<Excess>) -> (u32, usize) {
             tree.set_text(text, "Y".into());
         }
     }
-    let registry = SolverRegistry::new(block_factory).with_configured_factory(move |q| {
-        (q.solver == Solver::Block).then(|| {
-            let mut frame = BlockFrame::new(&q.kind);
-            frame.flow.place_excess = excess;
-            Ok(Box::new(frame) as Box<dyn SolverFrame>)
-        })
-    });
-    let releases = LayoutReleases::default();
-    let mut job = releases.job(1, 1, tree, registry);
-    let available = [
-        Available::Definite(U::from_raw(100_000 * 64)),
-        Available::MaxContent,
-    ];
-    job.start(
-        root,
-        ConstraintSpace::root(available, EnvRevision(1)),
-        Solver::Block,
-    )
-    .unwrap();
     let mut work = 0;
-    loop {
-        let mut budget = Budget::new(64);
-        let poll = job.step(&mut budget);
-        work += budget.layout_work.positioned_place_reads;
-        match poll {
-            Poll::Done(accepted) => {
-                let arena = job.arena();
-                let root = arena.get(accepted.root);
-                let lines = root
-                    .lines
-                    .map_or(0, |l| lines::line_boxes(&arena.lines(l)).len());
-                return (work, lines);
-            }
-            Poll::Yielded => (),
-            Poll::NeedsShaping(batch) => {
-                for (ticket, input) in batch.requests {
-                    let shaped = DeterministicShaper::default().shape(&input.request());
-                    job.deliver_shaping(ticket, Ok(shaped)).unwrap();
-                }
-            }
-            other => panic!("{other:?}"),
-        }
-    }
+    let lines = measure(tree, root, excess, |reads| work += reads);
+    (work, lines)
 }
 
 /// Interleaved, no sibling is read ahead and one line has `n` atomics: `n`.
@@ -135,16 +117,7 @@ fn placing_positioned_boxes_on_a_line_reads_each_sibling_and_atomic_once() {
 /// elements, then one span of text: the reads of each slice of 64 charges,
 /// and the lines.
 fn wrapped_reads(n: usize, excess: Option<Excess>) -> (Vec<u32>, usize) {
-    let mut tree = SimpleTree::default();
-    let root = tree.insert(
-        None,
-        BoxStyle {
-            display: Display::Block,
-            size: [LengthValue::Px(100_000.), LengthValue::Auto],
-            position: Position::Relative,
-            ..Default::default()
-        },
-    );
+    let (mut tree, root) = positioned_container();
     let wrapper = BoxStyle {
         display: Display::Contents,
         ..Default::default()
@@ -167,49 +140,9 @@ fn wrapped_reads(n: usize, excess: Option<Excess>) -> (Vec<u32>, usize) {
         },
     );
     tree.set_text(text, "Y".into());
-    let registry = SolverRegistry::new(block_factory).with_configured_factory(move |q| {
-        (q.solver == Solver::Block).then(|| {
-            let mut frame = BlockFrame::new(&q.kind);
-            frame.flow.place_excess = excess;
-            Ok(Box::new(frame) as Box<dyn SolverFrame>)
-        })
-    });
-    let releases = LayoutReleases::default();
-    let mut job = releases.job(1, 1, tree, registry);
-    let available = [
-        Available::Definite(U::from_raw(100_000 * 64)),
-        Available::MaxContent,
-    ];
-    job.start(
-        root,
-        ConstraintSpace::root(available, EnvRevision(1)),
-        Solver::Block,
-    )
-    .unwrap();
     let mut slices = Vec::new();
-    loop {
-        let mut budget = Budget::new(64);
-        let poll = job.step(&mut budget);
-        slices.push(budget.layout_work.positioned_place_reads);
-        match poll {
-            Poll::Done(accepted) => {
-                let arena = job.arena();
-                let root = arena.get(accepted.root);
-                let lines = root
-                    .lines
-                    .map_or(0, |l| lines::line_boxes(&arena.lines(l)).len());
-                return (slices, lines);
-            }
-            Poll::Yielded => (),
-            Poll::NeedsShaping(batch) => {
-                for (ticket, input) in batch.requests {
-                    let shaped = DeterministicShaper::default().shape(&input.request());
-                    job.deliver_shaping(ticket, Ok(shaped)).unwrap();
-                }
-            }
-            other => panic!("{other:?}"),
-        }
-    }
+    let lines = measure(tree, root, excess, |reads| slices.push(reads));
+    (slices, lines)
 }
 
 /// The look-ahead of a run of positioned boxes is made once, whatever

@@ -127,6 +127,10 @@ fn web_tests_refuse_every_other_step_before_launch() {
     // ExpectPerf must follow Perf. A refusal names the enclosing block.
     let refused = r#"tap "id" expect refusal
 tap "id" drag 10 0
+scroll "id"
+tap "@browser" dismissed
+expect sent save times == 0
+expect state x == state y
 size 500x700
 stored draft "old"
 epoch 1

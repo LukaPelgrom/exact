@@ -29,7 +29,7 @@ export function registerArticleLayoutTests({ visit, withPage }) {
   }));
 
   test('the labels in the right rail start at the same x', () => withPage({}, async page => {
-    await visit(page, '/docs/modules');
+    await visit(page, '/docs/modules/build-a-widget');
     const rail = await page.evaluate(() => {
       const textBox = element => { const range = document.createRange(); range.selectNodeContents(element); return range.getBoundingClientRect(); };
       const labels = [...document.querySelectorAll('nav[aria-label="Page"] *')].filter(element => !element.childElementCount && ['Is this helpful?', 'On this page'].includes(element.textContent));
@@ -240,7 +240,7 @@ export function registerArticleLayoutTests({ visit, withPage }) {
     await withPage({ viewport: { width: 390, height: 844 } }, async page => {
       for (const [path, wrappedNeedle] of [
         ['/docs/reference/game-input', '{"type":"inputBlocked"'],
-        ['/docs/learn/games-3d', 'Shadows::new().quality(ShadowQuality::High)'],
+        ['/docs/learn/games-3d/make-a-3d-scene-look-great', 'Shadows::new().quality(ShadowQuality::High)'],
       ]) {
         await visit(page, path);
         const result = await page.evaluate(needle => {
@@ -253,7 +253,7 @@ export function registerArticleLayoutTests({ visit, withPage }) {
         expect([path, result.overflow, result.lines > 1]).toEqual([path, 0, true]);
       }
 
-      await visit(page, '/docs/modules');
+      await visit(page, '/docs/modules/implement-the-same-member-on-each-host');
       const mobileTable = await page.evaluate(() => {
         const code = [...document.querySelectorAll('table.ex-table .ex-ic')].find(el => el.textContent === 'ExactModuleContext');
         return {

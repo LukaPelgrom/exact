@@ -266,7 +266,12 @@ fn depth(view: Handle<TextureView>) -> DepthAttachment {
 }
 
 fn floats(bytes: &mut [u8], word: usize, data: &[f32]) {
-    for (dst, value) in bytes[word * 4..].chunks_exact_mut(4).zip(data) {
+    for (dst, value) in bytes[word * 4..]
+        .as_chunks_mut::<4>()
+        .0
+        .iter_mut()
+        .zip(data)
+    {
         dst.copy_from_slice(&value.to_le_bytes());
     }
 }

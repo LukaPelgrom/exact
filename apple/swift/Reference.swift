@@ -1,5 +1,7 @@
 import UIKit
 
+typealias WindowScreen = LaunchScreen
+
 final class SessionView: UIView {
   let identity: UInt64
   let label = UILabel()

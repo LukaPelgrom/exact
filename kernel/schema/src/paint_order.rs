@@ -147,3 +147,14 @@ pub struct Placed {
 pub fn button_policy(style: &str, disabled: bool) -> bool {
     style.ends_with("glass") || disabled && !matches!(style, "bordered" | "gray")
 }
+
+/// Full stacking excludes metadata, SVG elements and top-layer boxes.
+/// Keep the property reads lazy so the scene only reads the columns it needs.
+#[macro_export]
+macro_rules! outside_paint_order {
+    ($kind:expr, $tag:expr, $popover:expr $(,)?) => {
+        $kind.is_some_and(|k| k.is_metadata() || k.is_svg_element())
+            || $tag.is_some_and(|s| s == "dialog")
+            || $popover
+    };
+}

@@ -4,6 +4,7 @@
 #![cfg(target_os = "macos")]
 
 use exact_macos::{build_app, MacosBuildOptions};
+use floor::{build_floor_app, zip_bytes};
 use package::WindowMode;
 use std::{
     fs,
@@ -150,107 +151,6 @@ fn measure_memory_at_rest(exec: &Path, probe_path: &Path, settle_secs: u64) -> S
     memory_report(sample, settle_secs)
 }
 
-fn build_floor_app(out_dir: &Path) -> (PathBuf, PathBuf) {
-    let ws = workspace_root();
-    let sdk = exact_apple_tool::sdk_tool(
-        "xcrun",
-        &exact_apple_tool::strings(&["--sdk", "macosx", "--show-sdk-path"]),
-    )
-    .unwrap();
-    let work = out_dir.join("floor-work");
-    fs::create_dir_all(&work).unwrap();
-    let clock_o = work.join("Clock.o");
-    let st = Command::new("xcrun")
-        .args([
-            "--sdk",
-            "macosx",
-            "clang",
-            "-target",
-            "arm64-apple-macos14.0",
-            "-isysroot",
-            &sdk,
-            "-O2",
-            "-I",
-            ws.join("apple/include").to_str().unwrap(),
-            "-c",
-            ws.join("apple/swift/Clock.c").to_str().unwrap(),
-            "-o",
-            clock_o.to_str().unwrap(),
-        ])
-        .status()
-        .unwrap();
-    assert!(st.success());
-
-    let bundle = out_dir.join("Floor.app");
-    let _ = fs::remove_dir_all(&bundle);
-    let macos = bundle.join("Contents/MacOS");
-    fs::create_dir_all(&macos).unwrap();
-    let exec = macos.join("Floor");
-    let bridge = work.join("FloorBridge.h");
-    fs::write(&bridge, "#include \"Clock.h\"\n").unwrap();
-    let st = Command::new("xcrun")
-        .args([
-            "--sdk",
-            "macosx",
-            "swiftc",
-            "-parse-as-library",
-            "-swift-version",
-            "5",
-            "-Osize",
-            "-whole-module-optimization",
-            "-target",
-            "arm64-apple-macos14.0",
-            "-sdk",
-            &sdk,
-            "-import-objc-header",
-            bridge.to_str().unwrap(),
-            "-I",
-            ws.join("apple/include").to_str().unwrap(),
-            "-framework",
-            "AppKit",
-            ws.join("host/macos/bench/floor.swift").to_str().unwrap(),
-            clock_o.to_str().unwrap(),
-            "-o",
-            exec.to_str().unwrap(),
-        ])
-        .status()
-        .unwrap();
-    assert!(st.success());
-    let _ = Command::new("/usr/bin/strip")
-        .args(["-x", exec.to_str().unwrap()])
-        .status();
-    fs::write(
-        bundle.join("Contents/Info.plist"),
-        r#"<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0"><dict>
-  <key>CFBundleExecutable</key><string>Floor</string>
-  <key>CFBundleIdentifier</key><string>com.exact.floor</string>
-  <key>CFBundlePackageType</key><string>APPL</string>
-  <key>LSMinimumSystemVersion</key><string>14.0</string>
-  <key>NSHighResolutionCapable</key><true/>
-</dict></plist>"#,
-    )
-    .unwrap();
-    let _ = Command::new("/usr/bin/codesign")
-        .args(["--force", "--sign", "-"])
-        .arg(&bundle)
-        .status();
-    (bundle, exec)
-}
-
-fn zip_bytes(bundle: &Path, out_zip: &Path) -> u64 {
-    let _ = fs::remove_file(out_zip);
-    let st = Command::new("/usr/bin/ditto")
-        .args(["-c", "-k", "--keepParent"])
-        .arg(bundle)
-        .arg(out_zip)
-        .status()
-        .unwrap();
-    assert!(st.success());
-    fs::metadata(out_zip).unwrap().len()
-}
-
 #[test]
 #[ignore = "runs the macOS text normalizer with the Swift toolchain"]
 fn windows_line_endings_collapse_to_one_space() {
@@ -278,14 +178,20 @@ fn run_swift(parts: &[&str]) {
 #[ignore = "runs the native AppKit editor with the Swift toolchain"]
 fn seeded_text_area_undo_cannot_escape_the_edited_note() {
     let source = include_str!("../swift/Field.swift");
-    let section =
-        |start: &str, end: &str| &source[source.find(start).unwrap()..source.find(end).unwrap()];
+    let section = |start: &str, end: &str| {
+        let rest = &source[source.find(start).unwrap()..];
+        &rest[..rest.find(end).unwrap()]
+    };
     run_swift(&[
         field_input::text_comparison(),
         section("private let macAreaLight", "extension NSTextField {"),
         section(
             "class SceneTextAreaView:",
             "final class SceneTextAreaScroll:",
+        ),
+        section(
+            "@MainActor protocol MacDraftEditor:",
+            "extension SessionView {",
         ),
         include_str!("../../../apple/selection/TextReplacement.swift"),
         include_str!("../swift/ReplaceText.swift"),
@@ -488,25 +394,7 @@ fn slice1b_verifies_tier2_exgl_fields_and_virtualized_list_work_laws() {
     fs::create_dir_all(&bench_dir).unwrap();
     fs::write(
         bench_dir.join("app.contract"),
-        r##"component ListBench:
-  state cursor = 0
-  state batch = 0
-  action nextRow:
-    cursor = cursor + 1
-  action swapDataset:
-    batch = batch + 1
-  view:
-    column width="100%" height="100%" gap=4:
-      row gap=8:
-        button press=nextRow testId="next":
-          text `Cursor ${cursor}`
-        button press=swapDataset testId="swap":
-          text `Batch ${batch}`
-      list virtualized=true flex=1 min-height=0 width="100%" estimated-item-height=36 testId="rows":
-        for i in range(1000) key=(batch * 10000 + i):
-          row height=36 padding=6 background-color=(i == cursor ? "#dceaff" : "#ffffff"):
-            text `Batch ${batch} Row ${i} — subject line` font-size=13 color="#111111"
-"##,
+        include_str!("package/ListBench.contract"),
     )
     .unwrap();
     let bench = build_app(&bench_dir, &release_in(out_root.join("list-bench-build")))
@@ -528,13 +416,16 @@ fn slice1b_verifies_tier2_exgl_fields_and_virtualized_list_work_laws() {
         Some(0),
         "40 cursor moves + scrolling + dataset swap must perform 0 key-view-loop rebuilds (W10)"
     );
+    assert_eq!(bench_probe["script"]["timing"], "host", "{bench_probe}");
+
+    package::check_worker_bursts(&bench.executable, &out_root);
     let median_ms = bench_probe["script"]["median_ms"].as_f64().unwrap_or(999.0);
     let p95_ms = bench_probe["script"]["p95_ms"].as_f64().unwrap_or(999.0);
     let quiet_hits = bench_probe["scroll_quiet_hits"].as_u64().unwrap_or(0);
     let recycled = bench_probe["recycled_views"].as_u64().unwrap_or(0);
     assert!(
         median_ms < 16.0,
-        "1000-row list turn median {median_ms:.3} ms exceeded 16 ms budget"
+        "1000-row list steps took a median of {median_ms:.3} ms on the main thread, over the 16 ms budget"
     );
     assert!(
         quiet_hits >= 1,
@@ -836,32 +727,24 @@ fn slice2_and_3_verifies_origin_control_server_metal_world_and_dmg_packaging() {
     .expect("build release apps/plant-life Metal 3D world");
     let pl_probe_path = out_root.join("plant-life.json");
     let _ = fs::remove_file(&pl_probe_path);
-    let mut pl_child = Command::new(&plant_life.executable)
-        .args([
+    let pl_st = run_probe_command(
+        &plant_life.executable,
+        Command::new(&plant_life.executable).args([
             "--exact-background",
             "--exact-probe",
             pl_probe_path.to_str().unwrap(),
             "--exact-probe-wait-ms",
             "350",
+            "--exact-script",
+            "focus:world-canvas;blur:btn-look;blur:world-canvas;\
+             focus:btn-look;blur:world-canvas;blur:btn-look",
             "--exact-exit-after-probe",
-        ])
-        .spawn()
-        .unwrap();
-    let pl_deadline = Instant::now() + Duration::from_secs(20);
-    let pl_st = loop {
-        if let Some(st) = pl_child.try_wait().unwrap() {
-            break st;
-        }
-        if Instant::now() > pl_deadline {
-            let _ = pl_child.kill();
-            let _ = pl_child.wait();
-            panic!("timed out waiting for apps/plant-life");
-        }
-        std::thread::sleep(Duration::from_millis(25));
-    };
+        ]),
+    );
     assert!(pl_st.success(), "apps/plant-life exited with {pl_st}");
     let pl_probe: serde_json::Value =
         serde_json::from_str(&fs::read_to_string(&pl_probe_path).unwrap()).unwrap();
+    package::check_focus(&pl_probe, "", 4, &["blur:btn-look", "blur:world-canvas"]);
     assert_eq!(pl_probe["tracking_areas"].as_u64(), Some(1));
     assert!(pl_probe["view_count"].as_u64().unwrap_or(0) >= 1);
 
@@ -944,8 +827,8 @@ fn reversing_keyed_siblings_reorders_existing_views() {
 #[test]
 #[ignore = "verifies dialogs (preventDefault cancel), href navigation, hover/key events, and full apps/shop on macOS hardware (P16)"]
 fn slice4_verifies_alerts_navigation_hover_keys_and_full_shop_on_macos() {
-    use std::io::{Read, Write};
-    use std::net::TcpListener;
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::{TcpListener, TcpStream};
 
     let ws = workspace_root();
     let out_root = ws.join("target/macos-slice4-qual");
@@ -996,7 +879,9 @@ fn slice4_verifies_alerts_navigation_hover_keys_and_full_shop_on_macos() {
         "href='/detail' must navigate to Detail screen: {nav_texts:?}"
     );
 
-    // 3. Real hover + W3C keyboard event delivery app (`hover-enter`, `hover-leave`, `key`).
+    // 3. Real hover + W3C keyboard event delivery app (`hover-enter`, `key`).
+    //    A key reaches an input's `keydown` only while the input has focus. The input needs
+    //    no binding to take it.
     let hk_dir = out_root.join("hover-key-app");
     fs::create_dir_all(&hk_dir).unwrap();
     fs::write(
@@ -1021,11 +906,17 @@ fn slice4_verifies_alerts_navigation_hover_keys_and_full_shop_on_macos() {
     let hk_probe = run_with_probe_and_script(
         &hk.executable,
         &out_root.join("hk.json"),
-        Some("hover:target;key:Enter:36"),
+        Some("hover:target;focus:keybox;key:Enter:36"),
     );
     let hk_texts = probe_texts(&hk_probe);
+    assert_eq!(
+        hk_probe["script"]["steps"].as_u64(),
+        Some(3),
+        "every step must run: {}",
+        hk_probe["script"]
+    );
     assert!(
-        hk_texts.iter().any(|t| t.contains("hover:1|key:Enter")),
+        hk_texts.contains(&"hover:1|key:Enter"),
         "hover and W3C keydown did not both deliver: {hk_texts:?}"
     );
     assert_eq!(hk_probe["tracking_areas"].as_u64(), Some(1));
@@ -1035,23 +926,32 @@ fn slice4_verifies_alerts_navigation_hover_keys_and_full_shop_on_macos() {
     //    rounded images, SVG icons, multi-tab router, and live debounced Search.
     let shop = build_dev(&ws.join("apps/shop"), "shop");
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let port = listener.local_addr().unwrap().port();
+    let address = listener.local_addr().unwrap();
     let shop_data = ws.join("apps/shop/data");
     let srv_thread = std::thread::spawn(move || {
-        let _ = listener.set_nonblocking(false);
-        for _ in 0..40 {
-            let Ok((mut stream, _)) = listener.accept() else {
-                break;
-            };
-            let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
-            let mut req_buf = [0u8; 8192];
-            let n = stream.read(&mut req_buf).unwrap_or(0);
-            let req = String::from_utf8_lossy(&req_buf[..n]);
-            if req.starts_with("POST ") {
-                let file = if req.contains("\"Search\"") {
-                    "search-1.json"
-                } else {
-                    "home.json"
+        for stream in listener.incoming() {
+            let mut stream = stream.unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let mut request = BufReader::new((&stream).take(8192));
+            let mut headers = request.by_ref().lines().map(Result::unwrap);
+            let Some(line) = headers.next() else { break };
+            let mut length = None;
+            for header in headers.take_while(|h| !h.is_empty()) {
+                let (name, value) = header.split_once(':').unwrap();
+                if name.eq_ignore_ascii_case("Content-Length") {
+                    length = Some(value.trim().parse().unwrap());
+                }
+            }
+            if line.starts_with("POST ") {
+                let length = length.expect("Shop POST needs Content-Length");
+                let post: serde_json::Value =
+                    serde_json::from_reader(request.take(length)).unwrap();
+                let file = match post["operationName"].as_str() {
+                    Some("Home") => "home.json",
+                    Some("Search") if post["variables"]["query"] == "jacket" => "search-1.json",
+                    _ => panic!("unexpected Shop request: {post}"),
                 };
                 let body = fs::read(shop_data.join(file)).unwrap();
                 let header = format!(
@@ -1081,42 +981,33 @@ fn slice4_verifies_alerts_navigation_hover_keys_and_full_shop_on_macos() {
     });
     let shop_probe_path = out_root.join("shop.json");
     let _ = fs::remove_file(&shop_probe_path);
-    let mut shop_child = Command::new(&shop.executable)
-        .args([
+    let shop_st = run_probe_command(
+        &shop.executable,
+        Command::new(&shop.executable).args([
             "--exact-background",
             "--transport-origin",
-            &format!("http://127.0.0.1:{port}"),
-            "--exact-probe-wait-ms",
-            "500",
+            &format!("http://{address}"),
             "--exact-script",
-            "press:tab-search;type:search-input:jacket;wait:600",
+            "wait-for:best-seller-0:5000;press:tab-search;\
+             type:search-input:jacket;wait-for:search-result-0:5000",
             "--exact-probe",
             shop_probe_path.to_str().unwrap(),
             "--exact-exit-after-probe",
-        ])
-        .spawn()
-        .unwrap();
-    let shop_deadline = Instant::now() + Duration::from_secs(20);
-    let shop_st = loop {
-        if let Some(st) = shop_child.try_wait().unwrap() {
-            break st;
-        }
-        if Instant::now() > shop_deadline {
-            let _ = shop_child.kill();
-            let _ = shop_child.wait();
-            panic!("timed out waiting for apps/shop");
-        }
-        std::thread::sleep(Duration::from_millis(25));
-    };
+        ]),
+    );
+    // An empty connection ends the server once the app has closed its sockets.
+    drop(TcpStream::connect(address).unwrap());
+    srv_thread.join().unwrap();
     assert!(shop_st.success(), "apps/shop exited with {shop_st}");
-    drop(srv_thread);
     let shop_probe: serde_json::Value =
         serde_json::from_str(&fs::read_to_string(&shop_probe_path).unwrap()).unwrap();
     let shop_texts = probe_texts(&shop_probe);
+    assert_eq!(shop_probe["script"]["steps"], 4, "{}", shop_probe["script"]);
     assert!(
         shop_texts.contains(&"Alder & Spindle")
             && shop_texts.contains(&"Hearthline Jacket")
-            && shop_texts.contains(&"Breakwater Jacket"),
+            && shop_texts.contains(&"Breakwater Jacket")
+            && shop_texts.contains(&"81 results"),
         "apps/shop did not render live GraphQL Home + Search results: {shop_texts:?}"
     );
     assert_eq!(shop_probe["tracking_areas"].as_u64(), Some(1));
@@ -1148,10 +1039,20 @@ mod package;
 
 #[test]
 fn appkit_reports_title_and_toolbar_bands_at_fixed_size() {
-    check_viewport(&[
+    let source = check_viewport(&[
         include_str!("../swift/ViewInsets.swift"),
         include_str!("Viewport.swift"),
     ]);
+    let leaked = source.replace(", window.contentView === view", "");
+    assert_ne!(leaked, source);
+    let result = Command::new("xcrun")
+        .args(["swift", "-e", &leaked])
+        .output()
+        .unwrap();
+    assert_eq!(result.status.code(), Some(2));
+    assert!(
+        String::from_utf8_lossy(&result.stderr).contains("embedded fit changed the window chrome")
+    );
 }
 
 #[test]
@@ -1163,17 +1064,19 @@ fn appkit_reports_the_system_scheme_under_window_overrides() {
     ]);
 }
 
-fn check_viewport(parts: &[&str]) {
+fn check_viewport(parts: &[&str]) -> String {
     let shared = concat!(
         include_str!("../swift/PageZoom.swift"),
         include_str!("../swift/Viewport.swift"),
         include_str!("ViewportSession.swift")
     );
+    let source = format!("{shared}\n{}", parts.join("\n"));
     assert!(Command::new("xcrun")
-        .args(["swift", "-e", &format!("{shared}\n{}", parts.join("\n"))])
+        .args(["swift", "-e", &source])
         .status()
         .unwrap()
         .success());
+    source
 }
 
 #[test]
@@ -1259,7 +1162,16 @@ fn build_window_fixture(
     let executable = contents.join("MacOS").join(name);
     fs::create_dir_all(executable.parent().unwrap()).unwrap();
     let shipped = product.bundle.join("Contents");
-    package::window_plist(&shipped, &contents, &root, name, mode);
+    let bundle_id = package::window_plist(&shipped, &contents, &root, name, mode);
+    if name == "ListVideo" {
+        // Offscreen windows can mount the first row before exerciseWindow runs.
+        let data = root
+            .join("Library/Application Support")
+            .join(bundle_id)
+            .join("data");
+        fs::create_dir_all(&data).unwrap();
+        fs::copy(app.join("assets/clip.mp4"), data.join("saved.mp4")).unwrap();
+    }
     assert!(Command::new("/bin/cp")
         .arg("-R")
         .arg(shipped.join("Resources"))
@@ -1320,30 +1232,51 @@ fn build_window_fixture(
         };
         compile.arg(path);
     }
-    compile.args([work.join("Links.swift"), work.join("Scene.swift")]);
+    let mut links = work.join("Links.swift");
+    if name == "TextExport" {
+        links = export::isolated_panel(&links, &root);
+    }
+    if name == "ListHeaders" {
+        let source = fs::read_to_string(&links).unwrap();
+        let counted = source
+            .replace(
+                "final class MacSectionHeaders {",
+                "final class MacSectionHeaders {\n  var bindings = 0",
+            )
+            .replace(
+                "mounted.removeAll(keepingCapacity: true)",
+                "bindings += 1\n    mounted.removeAll(keepingCapacity: true)",
+            );
+        links = root.join("Links.swift");
+        fs::write(&links, counted).unwrap();
+    }
+    compile.args([links, work.join("Scene.swift")]);
+    if selected.workspace {
+        compile.arg(work.join("Workspace.swift"));
+    }
     let menus = selected.dialogs || selected.menus || selected.shortcuts || selected.context_menus;
     let chrome = selected.nav_chrome
         || selected.material
         || selected.multi_window
         || selected.router
         || selected.workspace;
+    let calls = config.store || app.join("app.ts").is_file();
     for (enabled, file) in [
         (
             selected.workspace || selected.field || selected.field_keys || menus || chrome,
             "WorkspaceRules",
         ),
-        (config.store || app.join("app.ts").is_file(), "Calls"),
+        (calls, "Calls"),
         (selected.scroll, "Scroll"),
         (selected.scroll, "ScrollReports"),
         (selected.scroll, "RowRecycle"),
         (menus, "Menus"),
+        (menus && !selected.menu_shortcuts, "NoMenuShortcuts"),
         (selected.field, "DragDrop"),
         (selected.field, "Field"),
         (selected.recipient_fields, "Recipients"),
-        (selected.workspace, "Workspace"),
         (selected.workspace, "Documents"),
         (selected.router, "Router"),
-        (selected.segmented_controls(), "TabStrip"),
         (selected.dialogs, "Dialogs"),
         (
             selected.form_controls && selected.native_hints,
@@ -1365,6 +1298,9 @@ fn build_window_fixture(
     if selected.box_shadow && selected.native_hints {
         compile.args([host.join("BoxShadow.swift"), work.join("ShadowWire.swift")]);
     }
+    if calls {
+        compile.arg(ws.join("apple/native-views/AppWorker.swift"));
+    }
     if selected.tier2 {
         compile.arg(ws.join("apple/selection/GlyphLayout.swift"));
         compile.arg(work.join("ExglWire.swift"));
@@ -1375,6 +1311,9 @@ fn build_window_fixture(
     if selected.worker_engine {
         compile.args(["-D", "TEST_WORKER_ENGINE"]);
         compile.arg(ws.join("apple/worker/CoreTextMeasure.swift"));
+    }
+    if selected.archive_plan.images || selected.video {
+        compile.arg(ws.join("apple/image-pipeline/ExactAppFiles.swift"));
     }
     if selected.video {
         compile
@@ -1397,7 +1336,7 @@ fn build_window_fixture(
         compile.arg(ws.join("modules/packages/webview/swift/ExactWebView.swift"));
         compile.args(["-framework", "WebKit"]);
     }
-    if selected.vectors {
+    if selected.vectors || selected.template_icons {
         compile.arg(ws.join("apple/vectors/swift/VectorRecord.swift"));
     }
     let core = if selected.tier2 {
@@ -1440,6 +1379,7 @@ fn run_window<'a>(home: &tempfile::TempDir, name: &str, args: impl IntoIterator<
 #[path = "mail/field_input.rs"]
 mod field_input;
 
+mod export;
 mod mail;
 
 #[path = "reader/mod.rs"]
@@ -1455,6 +1395,31 @@ mod select;
 #[path = "buttons/mod.rs"]
 mod buttons;
 
+#[test]
+#[ignore = "sorts a keyed Contract table in an AppKit workspace window"]
+fn seeded_workspace_table_headers() {
+    let home = exercise_window(
+        &Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/words"),
+        &workspace_root().join("target/macos-words"),
+        "Words",
+        include_str!("words/Window.swift"),
+        false,
+    );
+    let report = fs::read_to_string(home.path().join("report.json")).unwrap();
+    eprintln!("{report}");
+    for i in 0..5 {
+        let path = format!("sort-{i}.png");
+        fs::copy(
+            home.path().join(&path),
+            workspace_root().join("target/macos-words").join(path),
+        )
+        .unwrap();
+    }
+}
+
 mod cold_boot;
+mod floor;
 mod geometry;
 mod images;
+mod paste;
+mod reorder;

@@ -380,8 +380,7 @@ impl Context2d {
             .into()
     }
 
-    fn set_spacing(&self, letter: bool, v: &str) {
-        let t = v.trim();
+    fn set_spacing(&self, letter: bool, t: &str) {
         let Some((unit, value, scale)) = font::length_parts(t) else {
             return;
         };
@@ -410,7 +409,7 @@ impl Context2d {
         }
     }
 
-    /// `letterSpacing = v`: a CSS length; anything else ignored.
+    /// `letterSpacing` accepts a CSS length without surrounding whitespace.
     pub fn set_letter_spacing(&self, v: &str) {
         self.set_spacing(true, v);
     }
@@ -420,7 +419,7 @@ impl Context2d {
         self.g().state.text.letter_spacing.text.as_ref().to_owned()
     }
 
-    /// `wordSpacing = v`: a CSS length; anything else ignored.
+    /// `wordSpacing` accepts a CSS length without surrounding whitespace.
     pub fn set_word_spacing(&self, v: &str) {
         self.set_spacing(false, v);
     }

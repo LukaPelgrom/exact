@@ -26,7 +26,7 @@ mod header_bar;
 mod launch;
 pub(crate) mod line_height;
 mod miswiring;
-mod names;
+pub(crate) mod names;
 mod navigation_back;
 mod nested_header;
 mod parts;

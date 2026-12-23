@@ -74,7 +74,7 @@ impl Producer for Observe {
             if self.seed == 2 && emit.is_some_and(|e| e.now.density == 0.25) {
                 let id = out.payloads(2);
                 let bytes = emit.unwrap().now.payload(owner, None).unwrap();
-                for (at, part) in bytes.chunks_exact(48).enumerate() {
+                for (at, part) in bytes.as_chunks::<48>().0.iter().enumerate() {
                     out.payload_at(id, at as u32, part);
                 }
                 let record = self.template.unwrap();

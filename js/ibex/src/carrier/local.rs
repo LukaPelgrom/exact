@@ -7,6 +7,7 @@ use crate::{
     call_with_rooted_args, decode_plan_bytes_args_to_vm, encode_js_reply_to_plan_bytes, exc_facts,
     exc_fault, is_callable, turn_host, unwrap_promise, JsValue, PumpStop, ReplyDecodeErr, TurnHost,
 };
+use exact_engine_api::{valid_call_failure_code, CallFailure, CallFailureKind};
 use exact_js_api::JsEngine;
 use exact_js_value::{from_json_text, to_json, PlanShapes, Shape};
 use exact_plan::{Plan, Value};
@@ -193,6 +194,14 @@ impl LocalCall {
     }
 
     pub fn complete(&mut self, id: u64, result: Result<Vec<u8>, String>) -> Result<(), String> {
+        self.complete_reply(id, result.map_err(Host::unavailable))
+    }
+
+    pub fn complete_reply(
+        &mut self,
+        id: u64,
+        result: Result<Vec<u8>, CallFailure>,
+    ) -> Result<(), String> {
         let state = self.running.as_ref().ok_or("app call is no longer live")?;
         state.host.borrow_mut().complete(id, result)?;
         self.resume();
@@ -232,22 +241,30 @@ impl IbexAppCarrier {
 }
 
 impl Host {
+    pub(crate) fn unavailable(message: String) -> CallFailure {
+        CallFailure::new(CallFailureKind::Unavailable, message)
+    }
+
     pub(crate) fn complete(
         &mut self,
         id: u64,
-        result: Result<Vec<u8>, String>,
+        result: Result<Vec<u8>, CallFailure>,
     ) -> Result<(), String> {
         let shape = self
             .pending
             .remove(&id)
             .ok_or("unknown or duplicate provider completion")?;
         let payload = result.and_then(|bytes| {
-            let v = Value::from_bytes(&bytes).map_err(|e| e.to_string())?;
-            to_json(&v, &shape).map(|j| j.to_string())
+            let v = Value::from_bytes(&bytes).map_err(|e| Self::unavailable(e.to_string()))?;
+            to_json(&v, &shape).map_err(Self::unavailable)
         });
         self.response = Some(match payload {
             Ok(json) => format!("{id}:+{json}"),
-            Err(msg) => format!("{id}:-{msg}"),
+            // The generated pump splits at the first space, which a validated code cannot contain.
+            Err(err) => match err.source_code.as_deref().and_then(valid_call_failure_code) {
+                Some(code) => format!("{id}:!{code} {}", err.message),
+                None => format!("{id}:-{}", err.message),
+            },
         });
         Ok(())
     }
@@ -397,6 +414,101 @@ impl Host {
 fn thrown(vm: &mut Vm, e: JsValue, config: &crate::EngineConfig) -> RuntimeFault {
     let facts = exc_facts(vm, e);
     exc_fault(config, facts)
+}
+
+// Only the hostless runner supplies immediate replies. Keep the adapter out
+// of mobile builds so it cannot affect code generation for native providers.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+mod immediate {
+    use super::*;
+
+    // Match every request as it arrives. The enclosing promise can settle before
+    // the next poll, so only delivery can wait for the pump.
+    struct Immediate<F> {
+        host: Rc<RefCell<Host>>,
+        answer: Rc<F>,
+        ready: std::collections::VecDeque<(u64, Result<Vec<u8>, String>)>,
+    }
+
+    impl<F: Fn(LocalRequest) -> Result<Vec<u8>, String>> TurnHost for Immediate<F> {
+        fn request(&mut self, op: &str, text: &str) -> Result<String, String> {
+            let mut host = self.host.borrow_mut();
+            if op == "poll" {
+                if let Some((id, answer)) = self.ready.pop_front() {
+                    host.complete(id, answer.map_err(Host::unavailable))?;
+                }
+            }
+            let reply = host.request(op, text)?;
+            if let Some(request) = host.requests.pop() {
+                self.ready.push_back((request.id, (self.answer)(request)));
+            }
+            Ok(reply)
+        }
+    }
+
+    impl IbexAppCarrier {
+        fn invoke_immediate(
+            &mut self,
+            source: &str,
+            args: &[u8],
+            answer: Rc<impl Fn(LocalRequest) -> Result<Vec<u8>, String> + 'static>,
+        ) -> Result<Vec<u8>, RuntimeFault> {
+            let turn = crate::TurnCall {
+                host: Rc::new(RefCell::new(Immediate {
+                    host: Host::open(self)?,
+                    answer,
+                    ready: Default::default(),
+                })),
+                pump: "__exactLocalPump".into(),
+                entropy_seed: None,
+            };
+            let signature = self.local_signature(source, args)?.clone();
+            let _bound = self
+                .engine
+                .turn_host
+                .as_ref()
+                .unwrap()
+                .bind(turn.host.clone());
+            self.engine.replace_retired_runtime();
+            self.engine
+                .exec_rooted(
+                    crate::ModuleRef::Carrier(&self.bytecode),
+                    source,
+                    crate::ArgsInput::ValidatedBytes(args),
+                    Some(&signature),
+                    |_| Ok(Vec::new()),
+                    Some(&turn),
+                    None,
+                )
+                .map(|outcome| outcome.value_bytes)
+        }
+    }
+
+    impl crate::IbexCarrierWorker {
+        /// Run a worker whose local operations can all be answered at issue time.
+        pub fn start_with_local_replies(
+            plan_bytes: Vec<u8>,
+            ibc_bytes: Vec<u8>,
+            config: crate::EngineConfig,
+            thread_name: &str,
+            answer: impl Fn(LocalRequest) -> Result<Vec<u8>, String> + Send + 'static,
+        ) -> Result<Self, String> {
+            Self::spawn(
+                plan_bytes,
+                ibc_bytes,
+                config,
+                thread_name,
+                move |mut carrier| {
+                    carrier.engine = carrier.engine.with_turn_host();
+                    let answer = Rc::new(answer);
+                    move |source: &str, args: &[u8]| {
+                        let result = carrier.invoke_immediate(source, args, answer.clone());
+                        Reply::Called(result.map_err(|fault| fault.to_call_failure(source)))
+                    }
+                },
+            )
+        }
+    }
 }
 
 #[cfg(test)]

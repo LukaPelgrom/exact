@@ -16,9 +16,7 @@ pub(super) fn prepare(
     header: &mut String,
     sources: &mut Vec<PathBuf>,
 ) -> Result<Option<String>> {
-    let Some(auth) = manifest.auth()? else {
-        return Ok(None);
-    };
+    let_or_return!(Some(auth) = manifest.auth()? => Ok(None));
     header.push_str(C_HEADER);
     sources.push(root().join("apple/auth/swift/AuthHost.swift"));
     Ok(Some(auth.callback))

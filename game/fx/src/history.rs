@@ -19,7 +19,7 @@ pub struct Entry {
     pub broke: bool,
 }
 impl Entry {
-    /// 64 bytes: tick, source tick, full pose, density, sample flag. See `layout.md`.
+    /// 64 bytes: tick, source tick, full pose, density, sample flag. See `game/guide/EFFECTS.md`.
     pub fn payload(&self) -> [u8; 64] {
         let p = self.pose;
         words([
@@ -55,10 +55,7 @@ fn packed(entries: impl Iterator<Item = Option<Entry>>) -> Vec<[u8; 48]> {
         bytes.extend_from_slice(&entry.map_or([0; 64], |e| e.payload()));
     }
     bytes.resize(bytes.len().div_ceil(48) * 48, 0);
-    bytes
-        .chunks_exact(48)
-        .map(|b| b.try_into().unwrap())
-        .collect()
+    bytes.as_chunks::<48>().0.to_vec()
 }
 /// A bounded birth history. Samples are exact; missing presentations are linearly filled.
 #[derive(Clone, Debug)]

@@ -26,6 +26,11 @@ internal inline fun sceneOverflowFinishDelta(
     oldEntries: ArrayList<SceneEntry>?,
 ) {}
 
+internal inline fun sceneOverflowRefreshNode(
+    scene: SceneState,
+    node: SceneNode,
+) {}
+
 internal inline fun sceneOverflowIsAncestor(
     scene: SceneState,
     id: Int,

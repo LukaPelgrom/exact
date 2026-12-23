@@ -4,10 +4,6 @@ use crate::producer::encode_mod::bytes;
 use crate::Solid;
 use exact_game_asset::Model;
 
-/// A rigid asset at its owner's pose. An override names one material index;
-/// it allocates one payload shared by all of this instance's parts. Until the
-/// model's group has arrived its stand-in is drawn, a solid of the producer's
-/// (under 256 shapes and 65,536 models), or with none the placeholder.
 /// Compact inline GPU effect parameters for [`ModelLook`] (24 bytes total).
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(crate) struct ModelFx {
@@ -34,6 +30,17 @@ pub(crate) struct ModelFx {
     grow_start: u64,
 }
 
+/// A model asset at its owner's pose.
+///
+/// `base`, `emissive`, `metallic`, `roughness` and `translucency` override one
+/// material of the model: index 0, unless [`Self::material()`] names another.
+/// [`Self::all_materials`] or [`Self::surface_fx`] applies them to every
+/// material. The other effects always apply to the whole model. An instance with
+/// an override or an effect allocates one payload, which all its parts share.
+///
+/// Until the model's group has arrived, its stand-in is drawn, or with none a
+/// placeholder cube. A stand-in's shape must be one of the producer's first 256,
+/// and its model one of the first 65,536.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ModelLook {
     pub model: Model,

@@ -4,6 +4,7 @@ extension ExactMacAppDelegate {
     guard let window, let host = sessionView, macCoreOffMain == expectsWorker else {
       fatalError("wrong session")
     }
+    precondition(NSApp.servicesMenu == nil, "launch waited for the Services menu")
     func find(_ name: String) -> UInt32? { host.testIds.first { $0.value == name }?.key }
     func text(_ name: String) -> String? { find(name).flatMap { host.snapshot?.text($0) } }
     func until(_ label: String, _ ready: () -> Bool) {
@@ -132,8 +133,45 @@ extension ExactMacAppDelegate {
     precondition(area.hasMarkedText() && area.string == composing && area.markedRange() == marked)
     area.insertText("🌊", replacementRange: marked)
     precondition(area.string == "a🌊éz")
+    // AppKit offers a service the selection of the key window's first responder. It asks that
+    // responder to accept a replacement too when the service returns text.
+    until("services") { NSApp.servicesMenu != nil }
+    let appMenu = NSApp.mainMenu!.items[0].submenu!
+    precondition(NSApp.servicesMenu === appMenu.item(withTitle: "Services")?.submenu)
+    let plain = NSPasteboard.PasteboardType("NSStringPboardType")
+    let board = NSPasteboard.withUniqueName()
+    defer { board.releaseGlobally() }
+    func serves(_ view: NSTextView, _ selected: String, replaces: Bool) -> Bool {
+      board.clearContents()
+      return view.validRequestor(forSendType: plain, returnType: nil) as? NSTextView === view
+        && (view.validRequestor(forSendType: plain, returnType: plain) != nil) == replaces
+        && view.writeSelection(to: board, types: [plain])
+        && board.string(forType: .string) == selected
+    }
+    precondition(reader.validRequestor(forSendType: plain, returnType: nil) == nil)
+    area.setSelectedRange(wave)
+    reader.setSelectedRange(first)
+    guard serves(area, "🌊", replaces: true), serves(reader, "a", replaces: false) else {
+      fatalError("a service would take the wrong text or replace read-only text")
+    }
+    board.clearContents()
+    precondition(board.setString("波", forType: .string) && area.readSelection(from: board))
+    until("service replacement") { area.string == "a波éz" && text("draft") == "a波éz" }
+    area.undo(nil)
+    until("service undo") { area.string == "a🌊éz" && text("draft") == "a🌊éz" }
     reader.setSelectedRange(wave)
     until("read") { text("reading") == "🌊" }
+    let excerpt = host.views[find("excerpt")!] as! NSScrollView
+    excerpt.contentView.scroll(to: NSPoint(x: 0, y: 26))
+    reader.textLayoutManager?.textViewportLayoutController.layoutViewport()
+    reader.selectAll(nil)
+    until("read all") { text("reading") == "a🌊z\nmid\u{2028}end" }
+    guard text("fragments") == "0:12:1" else {
+      fatalError("expected only the middle line, got \(text("fragments") ?? "-")")
+    }
+    reader.setSelectedRange(wave)
+    until("read above the clip") { text("reading") == "🌊" }
+    precondition(text("fragments") == "1:3:0")
     let caret = area.selectedRange()
     press("clear")
     until("clear") { reader.selectedRange().length == 0 && text("reading") == "" }

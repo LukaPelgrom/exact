@@ -17,9 +17,10 @@ pub(super) fn results(schema: &ModuleSchema, out: &mut String) -> Result<(), Str
             .iter()
             .find(|s| s.name == *name)
             .ok_or_else(|| format!("unsupported Linux result {name}"))?;
+        let ty = rust(name);
         writeln!(
             out,
-            "impl From<{name}> for Json {{ fn from(reply: {name}) -> Self {{"
+            "impl From<{ty}> for Json {{ fn from(reply: {ty}) -> Self {{"
         )
         .unwrap();
         out.push_str("let mut record = Json::Object(Default::default());\n");
@@ -62,7 +63,7 @@ fn commands(view: &ViewDecl) -> Result<Commands, String> {
         if cmd.replay != ViewReplayPolicy::Once {
             return Err(format!("Linux view command {} requires once", cmd.name));
         }
-        let variant = pascal_ident(&cmd.name);
+        let variant = rust_command(&cmd.name);
         write!(variants, "{variant} {{").unwrap();
         for field in &cmd.args {
             if field.name == "target" {
@@ -132,9 +133,10 @@ pub(super) fn emit(schema: &ModuleSchema, out: &mut String) -> Result<(), String
                     field.name
                 ));
             }
-            let name = snake_ident(&field.name);
+            let key = snake_case(&field.name);
+            let (name, label) = rust_field(&field.name, &key);
             writeln!(fields, "pub {name}: {ty},").unwrap();
-            writeln!(values, r#"{name}: props.get({:?}).ok_or("missing {name}")?.parse().map_err(|_| "invalid {name}")?,"#,field.name).unwrap();
+            writeln!(values, r#"{name}: props.get({0:?}).ok_or("missing {label}")?.parse().map_err(|_| "invalid {label}")?,"#,field.name).unwrap();
         }
         let mut methods = String::new();
         if linux_access(schema)? == LinuxAccess::Camera {
@@ -157,8 +159,8 @@ pub(super) fn emit(schema: &ModuleSchema, out: &mut String) -> Result<(), String
             };
             writeln!(
                 methods,
-                "pub fn emit_{}(&self{arg}) {{ self.0.emit({:?}, {payload}) }}",
-                snake_ident(&event.name),
+                "pub fn {}(&self{arg}) {{ self.0.emit({:?}, {payload}) }}",
+                rust_event(&event.name),
                 event.name
             )
             .unwrap();
@@ -288,9 +290,9 @@ fn signature(
     };
     writeln!(
         out,
-        "fn {}({params}, args: {}Args) -> Result<{result}, String>;",
+        "fn {}({params}, args: {}) -> Result<{result}, String>;",
         snake_ident(&op.name),
-        pascal_ident(&op.name)
+        rust_args(&op.name)
     )
     .unwrap();
     Ok(())
@@ -299,9 +301,9 @@ fn signature(
 fn arguments(out: &mut String, op: &OperationDecl) -> Result<(), String> {
     writeln!(
         out,
-        "{:?} => {{ let args = {}Args {{",
+        "{:?} => {{ let args = {} {{",
         op.name,
-        pascal_ident(&op.name)
+        rust_args(&op.name)
     )
     .unwrap();
     arguments_into(out, &op.name, &op.args)

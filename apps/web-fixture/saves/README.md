@@ -1,6 +1,6 @@
 The saved notes page edits a title, sends declared PATCH requests, shows values
 and status, and refreshes a keyed list. It has no routes. Publication succeeds.
-The blocking acceptance command is `cargo test -p exact-static-web --test saves`.
+The focused acceptance command is `cargo test -p exact-static-web --test saves`.
 The hourly command is `cargo test -p exact-static-web --test saves saves_hourly_ -- --ignored --nocapture`.
 
 The build and the check share the following boundary:
@@ -14,7 +14,7 @@ The build and the check share the following boundary:
 | A held callback whose row was removed | Generated: `removed-row`; a refresh removes the row and its retained callback returns `Dropped`. |
 | Structural equality | Generated: `equal-record`, `equal-list`, `equal-option`; separately constructed equal values agree with the runner. |
 | Derives that read mutation pending or failure status | Refused: `mutation status derives are not generated`; read status directly in the view or gate. `head-refused` and `derive-stall` retain the refusal fixtures. |
-| Sends and mutation assignments in the same action | Refused: `mutation actions cannot mix sends and mutation assignments`; use separate actions. The product retains these source variants as refusal fixtures. |
+| Sends and mutation assignments in the same action | An action can clear one mutation and send another. The publisher refuses the saves cases that send and assign `saved0` in one action. |
 
 `apps/notes/app.contract` uses one mutation, scalar arguments declared as
 `id, title`, scalar equality, composition-capable text input and refreshed rows.

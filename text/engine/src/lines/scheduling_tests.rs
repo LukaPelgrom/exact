@@ -255,6 +255,60 @@ fn an_intrinsic_scan_yields_while_skipping_soft_breaks() {
 }
 
 #[test]
+fn an_overflowing_atomic_yields_while_skipping_bidi_controls() {
+    let mut items = Items::default();
+    let count = 256;
+    for (index, width) in [(0, 50), (1, -10)] {
+        if index == 1 {
+            for _ in 0..count {
+                items.push_bidi_edge(UnicodeBidi::Isolate, Direction::Ltr, true, 1, 0);
+            }
+        }
+        items.push(
+            ItemKind::AtomicInline {
+                node: NodeKey {
+                    index,
+                    generation: 0,
+                },
+                width: LayoutUnit::from_raw(width * 64),
+                height: LayoutUnit::from_raw(6 * 64),
+                baseline: LayoutUnit::from_raw(6 * 64),
+                vertical_align: VerticalAlign::Baseline,
+                out_of_flow: false,
+            },
+            index as usize..index as usize + 1,
+            0,
+        );
+    }
+    let mut shaper = DeterministicShaper { em: 10. };
+    let p = Prepared::new(
+        &items,
+        &[TextStyle::default()],
+        Settings {
+            width: LayoutUnit::from_raw(40 * 64),
+            ..Default::default()
+        },
+        &mut shaper,
+    )
+    .unwrap();
+    let mut job = p.job();
+    let mut steps = 0;
+    let first = loop {
+        let step = job.next(&p, &mut shaper, None, &mut Budget::new(1));
+        if job.scan.is_some() {
+            steps += 1;
+            assert!(steps <= count + p.breaks.len(), "the scan restarted");
+        }
+        if let Poll::Ready(line) = step {
+            break line.unwrap();
+        }
+    };
+    assert!(steps >= count, "the controls were skipped in {steps} steps");
+    assert_eq!(first.atomics.len(), 2);
+    assert_eq!(p.layout(&mut shaper, None), [first]);
+}
+
+#[test]
 fn one_break_reads_one_place_to_find_the_following_separator() {
     for count in [1024, 8192] {
         let mut items = Items::plain("XX ");

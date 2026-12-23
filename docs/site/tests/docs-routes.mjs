@@ -112,11 +112,14 @@ export function registerDocsRouteTests({ visit, withPage, visitWithTools, headin
       ['/start-here', '/docs/start'],
       ['/start', '/docs/start'],
       ['/recipes/website', '/docs/start-site'],
+      ['/docs/recipes/foldables', '/docs/learn/styles#foldables'],
     ]) {
       await visit(page, from);
       await page.getByTestId('redirected').waitFor();
-      expect([from, new URL(page.url()).pathname]).toEqual([from, to]);
+      const { pathname, hash } = new URL(page.url());
+      expect([from, pathname + hash]).toEqual([from, to]);
       expect(await page.getByTestId('redirected').innerText()).toContain(from);
+      if (hash) await headingInView(page, `h-${hash.slice(1)}`);
     }
   }));
 
@@ -127,6 +130,7 @@ export function registerDocsRouteTests({ visit, withPage, visitWithTools, headin
       ['diagnostics', 'sessionno-target', '/sessions'],
       ['compiler-diagnostics', 'type-unknown-name', '/types'],
       ['cli', 'build-for-the-web', ''],
+      ['web', 'box-shadows', '/lengths-and-paint'],
     ]) {
       const path = `/docs/reference/${guide}`;
       const suffix = `?source=bookmark#${anchor}`;
@@ -134,6 +138,19 @@ export function registerDocsRouteTests({ visit, withPage, visitWithTools, headin
       const { pathname, search, hash } = new URL(page.url());
       expect(pathname + search + hash).toBe(path + group + suffix);
       await headingInView(page, `h-${anchor}`);
+    }
+  }));
+
+  test('a bookmark to a section that became a page opens that page and keeps the query', () => withPage({}, async page => {
+    for (const [guide, anchor, section] of [
+      ['learn/games', '14-a-page', 'a-page'],
+      ['learn/games-3d', 'light-a-native-view', 'light-a-native-view'],
+      ['modules', 'build-a-widget', 'build-a-widget'],
+      ['reference/web', 'refusals', 'refusals'],
+    ]) {
+      await visit(page, `/docs/${guide}?source=bookmark#${anchor}`);
+      await page.waitForURL(`**/docs/${guide}/${section}?source=bookmark`);
+      expect(new URL(page.url()).hash).toBe('');
     }
   }));
 
@@ -152,10 +169,15 @@ export function registerDocsRouteTests({ visit, withPage, visitWithTools, headin
     const origin = getOrigin();
     expect((await call('get_page_markdown', { path: '/recipes/website', section: 'routes with parameters' })).value).toStartWith('# Build a website\n## Routes with parameters');
     expect((await call('get_page_markdown', { path: `${site.origin || origin}/recipes/website.md`, section: 'routes with parameters' })).value).toStartWith('# Build a website\n## Routes with parameters');
+    expect((await call('get_page_markdown', { path: '/docs/recipes/foldables', section: 'foldables' })).value).toStartWith('# Styles, fonts and icons\n## Foldables');
     expect((await call('get_page_markdown', { path: '/docs', section: '' })).value).toStartWith('# Exact Documentation');
     expect(JSON.parse((await call('get_page_info', { path: '/recipes/website' })).value)).toMatchObject({
       path: '/docs/start-site',
       title: 'Build a website',
+    });
+    expect(JSON.parse((await call('get_page_info', { path: '/docs/recipes/foldables' })).value)).toMatchObject({
+      path: '/docs/learn/styles',
+      title: 'Styles, fonts and icons',
     });
     expect(JSON.parse((await call('get_page_info', { path: '/docs/' })).value)).toMatchObject({
       path: '/docs',
@@ -249,6 +271,68 @@ export function registerDocsRouteTests({ visit, withPage, visitWithTools, headin
     await page.locator('#landing-stars[aria-busy="false"]').waitFor();
     expect(await page.getByRole('link', { name: '0 GitHub stars for expo/exact', exact: true }).innerText()).toBe('0');
     expect(requests).toBe(2);
+  }));
+
+  const chart = page => page.locator('#results tr').evaluateAll(rows =>
+    rows.map(row => [row.cells[0].textContent.trim(), row.cells[2].textContent.trim()]));
+  const medians = [['Home', '76 ms'], ['Article', '168 ms']];
+  const reportPath = '/assets/landing/conduit-current.md';
+  const runDetails = [
+    'December 17, 2026', 'cb6896b', '15 cold loads per page', 'Chrome 159', 'Apple M4 Pro',
+    '40 ms', 'Computed Brotli size', '111,983 bytes',
+  ];
+
+  test('landing keeps the dated Conduit results and docs link without JavaScript', () => withPage({ javaScriptEnabled: false }, async page => {
+    await visit(page, '/', false);
+    expect(await chart(page)).toEqual(medians);
+    expect(await page.getByRole('radio').count()).toBe(0);
+    const text = await page.locator('.benchmarks').innerText();
+    for (const detail of runDetails) expect(text).toContain(detail);
+    expect(await page.getByRole('link', { name: 'View the Conduit report' }).getAttribute('href')).toBe(reportPath);
+    const report = await page.request.get(new URL(reportPath, page.url()).href);
+    expect(report.ok()).toBe(true);
+    const reportText = await report.text();
+    expect(reportText).toContain('# Exact Conduit measurements');
+    expect(reportText).toContain('[Linux samples](conduit-linux.json)');
+    const linux = await page.request.get(new URL('conduit-linux.json', report.url()).href);
+    expect((await linux.json()).config.compilerRevision).toStartWith('03d4403');
+    const samples = await page.request.get(new URL('conduit-current.json', report.url()).href);
+    expect((await samples.json()).samples).toHaveLength(66);
+    await page.getByRole('link', { name: 'Docs', exact: true }).click();
+    await page.getByTestId('home-page').waitFor();
+  }));
+
+  test('landing Markdown gives the same LCP measurements, size and report link', async () => {
+    const markdown = await Bun.file(new URL('../dist/index.md', import.meta.url)).text();
+    for (const detail of runDetails) expect(markdown).toContain(detail);
+    expect(markdown).toContain('| Home | 76 ms | 64 ms | 76 ms |');
+    expect(markdown).toContain('| Article | 168 ms | 164 ms | 176 ms |');
+    expect(markdown).toContain(`[View the Conduit report](${site.origin}${reportPath})`);
+  });
+
+  test('landing chart keyboard controls, theme and mobile layout keep the recorded results accessible', () => withPage({
+    viewport: { width: 320, height: 800 }, colorScheme: 'dark', reducedMotion: 'reduce',
+  }, async page => {
+    await visit(page, '/');
+    expect(await chart(page)).toEqual(medians);
+    await page.getByRole('link', { name: 'Learn more' }).click();
+    await page.waitForURL('**/#design-principles');
+    await headingInView(page, 'h-design-principles');
+    const median = page.getByRole('radio', { name: 'Median' });
+    expect(await median.isChecked()).toBe(true);
+    const bars = page.locator('#results .bar');
+    const homeWidth = await bars.first().evaluate(bar => bar.getBoundingClientRect().width);
+    await median.focus();
+    await page.keyboard.press('ArrowRight');
+    expect(await page.getByRole('radio', { name: 'Minimum' }).isChecked()).toBe(true);
+    expect(await chart(page)).toEqual([['Home', '64 ms'], ['Article', '164 ms']]);
+    await page.getByRole('radio', { name: 'Maximum' }).check();
+    expect(await chart(page)).toEqual([['Home', '76 ms'], ['Article', '176 ms']]);
+    const widths = await bars.evaluateAll(bars => bars.map(bar => bar.getBoundingClientRect().width));
+    expect(widths[0]).toBeCloseTo(homeWidth, 2);
+    expect(widths[1]).toBeGreaterThan(0);
+    expect(widths[0] / widths[1]).toBeCloseTo(76 / 176, 2);
+    expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
   }));
 
   test('the landing page remembers its theme', () => withPage({ reducedMotion: 'reduce', colorScheme: 'light' }, async page => {

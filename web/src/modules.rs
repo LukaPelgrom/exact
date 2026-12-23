@@ -232,7 +232,7 @@ impl Modules {
                     let files = assets.iter().filter_map(|(path, bytes)| {
                         Some((path.strip_prefix("exact-app-modules/")?, bytes.as_slice()))
                     });
-                    let entry = exact_js_ts_build::account_esm(entry_rel, files)
+                    let entry = exact_js_ts_build::account_esm(entry_rel, files, None)
                         .map_err(|e| e.to_string())?;
                     assets.insert(format!("exact-app-modules/{entry_rel}"), entry);
                     account_sources = true;
@@ -603,16 +603,10 @@ pub(crate) fn runtime(plan: &Plan, census: &crate::census::Census) -> String {
 
 pub(crate) fn native_view_tag<'a>(plan: &'a exact_plan::Plan, node: &NodesRow) -> Option<&'a str> {
     use exact_plan::BindingKind;
-    if node.node_type != NodeType::NativeView as u8 {
-        return None;
-    }
-    node.bindings.iter().find_map(|id| {
-        let b = plan.binding(id);
-        if b.kind != BindingKind::Prop || b.id != PropId::NativeViewModuleName as u16 {
-            return None;
-        }
-        crate::plan::literal_string(plan, b.expr)
-    })
+    (node.node_type == NodeType::NativeView as u8).then_some(())?;
+    crate::plan::bindings(plan, node)
+        .filter(|b| b.kind == BindingKind::Prop && b.id == PropId::NativeViewModuleName as u16)
+        .find_map(|b| crate::plan::literal_string(plan, b.expr))
 }
 
 fn app_web_entry(app: &Path) -> Option<&'static str> {

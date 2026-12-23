@@ -450,7 +450,7 @@ impl Paragraph {
                     let s = ctx.tree.style(n);
                     let parent = ctx.tree.style(ctx.node);
                     let parent_writing = parent.writing;
-                    let m = sides(s.margin, f.metrics.inner(0), ctx.tree.calc_table())?;
+                    let m = sides(s.margin, f.inline_basis(), ctx.tree.calc_table())?;
                     let lm = logical::LogicalMargins::from_physical(parent_writing, m);
                     let (frag_size, baselines) = ctx.arena.with(id, |a| (a.size, a.baselines));
                     let [width, height] = logical::logical_size(parent_writing, frag_size);
@@ -604,7 +604,7 @@ impl Paragraph {
                 }
                 return Ok(Some(f.ask_box(ctx, n, space)));
             }
-            let basis = f.metrics.inner(0);
+            let basis = f.inline_basis();
             let calc = ctx.tree.calc_table();
             let p = sides(s.padding, basis, calc)?;
             let m = sides(s.margin, basis, calc)?;
@@ -667,7 +667,7 @@ impl Paragraph {
                 return Ok(Some(FrameStep::Continue));
             };
             let s = ctx.tree.style(top.node);
-            let basis = f.metrics.inner(0);
+            let basis = f.inline_basis();
             let calc = ctx.tree.calc_table();
             let end = |sides: LayoutSides| match s.writing.direction {
                 Direction::Ltr => sides.right,
@@ -835,7 +835,7 @@ impl Paragraph {
                     let resolved = match Prepared::resolve_settings(
                         self.styles_slice(),
                         settings,
-                        f.metrics.inner(0),
+                        f.inline_basis(),
                         Some(ctx.tree.calc_table()),
                     ) {
                         Ok(s) => s,
@@ -879,7 +879,7 @@ impl Paragraph {
                         styles,
                         settings,
                         core::mem::take(&mut self.shaper),
-                        f.metrics.inner(0),
+                        f.inline_basis(),
                         ctx.tree.calc_table(),
                         f.intrinsic().then_some(if self.min_pass {
                             Available::MinContent
@@ -940,7 +940,9 @@ impl Paragraph {
         let p = self.prepared.as_ref().unwrap();
         let origin = translate(f.origin(), self.start);
         if let Some(&rect) = f.rects().get(self.indexed) {
-            self.bands.add(rect);
+            if rect.rect.height > Z {
+                self.bands.add(rect);
+            }
             self.indexed += 1;
             return InlineStep::Work(FrameStep::Continue);
         }

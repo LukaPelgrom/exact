@@ -1,5 +1,4 @@
 use super::*;
-use crate::api::Range;
 use crate::test_faults::Release;
 use exact_engine_api::{FailureKind, Reply};
 use std::path::PathBuf;
@@ -384,7 +383,8 @@ test "ordinary release"
   expect tree missing "failure"
 "#;
     let tests = parse(&dir.0, script, CompileMode::Development).unwrap();
-    let suite = crate::startup::SuitePlan::new(true, None);
+    let plan = crate::startup::ordinary(&dir.0, CompileMode::Development).unwrap();
+    let suite = SuitePlan::new(plan, true, None);
     for (index, test) in tests.iter().enumerate() {
         run_case(
             (&dir.0, &dir.0),
@@ -659,11 +659,10 @@ fn card_app(card: &str) -> Dir {
 
 /// The failures of each test the outcome reports, by name.
 fn failures(outcome: &exact_op::Outcome) -> Vec<(String, Vec<String>)> {
-    let rows = outcome.result["tests"]
+    outcome.result["tests"]
         .as_array()
-        .cloned()
-        .unwrap_or_default();
-    (rows.iter())
+        .into_iter()
+        .flatten()
         .map(|row| {
             let failed = row["failures"].as_array().unwrap().iter();
             let failed = failed.map(|f| f.as_str().unwrap().to_owned());
@@ -1220,8 +1219,9 @@ test "second"
         typescript: |input| build(input.app, input.declarations, input.sources),
         rust: |_, _| Ok(None),
     };
-    let suite = crate::startup::SuitePlan::new(true, Some(build));
     let mode = CompileMode::Authored;
+    let plan = crate::startup::ordinary(&dir.0, mode).unwrap();
+    let suite = SuitePlan::new(plan, true, Some(build));
     let tests = parse(&dir.0, source, mode).unwrap();
     assert_eq!(tests.len(), 2);
     for (index, test) in tests.iter().enumerate() {

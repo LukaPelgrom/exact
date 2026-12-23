@@ -455,11 +455,18 @@ fn bleed(tag: &str, seeds: Seeds) -> Option<u8> {
     for (size, turn) in cases {
         let picture = drawn(&out, Scene::Edge { size, turn }, plain)?;
         let red = picture
-            .chunks_exact(4)
+            .as_chunks::<4>()
+            .0
+            .iter()
             .filter(|p| p[0].max(p[2]) > 200)
             .count();
         assert!(red > 0, "the left rectangle is drawn at {size}");
-        most = picture.chunks_exact(4).map(|p| p[1]).fold(most, u8::max);
+        most = picture
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|p| p[1])
+            .fold(most, u8::max);
     }
     Some(most)
 }

@@ -60,8 +60,19 @@ browser is refused with that fix before either part is fetched.
 
 ## Native builders
 
-Publish the host sets for the apps and profiles the release supports. For
-Android, set `EXACT_ANDROID_EXPORT` to a fresh directory per build and run
+Publish the host sets for the apps and profiles the release supports.
+
+On Windows x64, set `EXACT_ANDROID_KIT=plain` when running `toolchain/pack.py`.
+The packer needs the Windows Android source build prerequisites in LLP 1209.002 D1.
+It builds Hello, a counter, a styled image card and a text editor. Each example
+under `examples/{hello,counter,card,editor}` has its own verified host in the pinned
+`android-builder` part. Set `EXACT_ANDROID_KIT=hello` for Hello alone. Omit the variable for a toolchain without Android.
+With the Android SDK, NDK and JDK installed, run `exact setup --check`,
+`exact build android --plan` and `exact build android` in a pinned copy of
+an example. You can change the app ID, private label text and image bytes. A different layout or minimum SDK needs
+a matching host.
+
+For Android on Unix, set `EXACT_ANDROID_EXPORT` to a fresh directory per build and run
 `android/hybrid/build.sh APP --core --profile host-dev --out preview.apk`.
 For a module preview this exports a dynamic host that can read changed
 layouts with the same native facilities. Use `--profile release` for
@@ -364,10 +375,11 @@ the run's own. Seeded launchers covering `fork`, `posix_spawn`, in-place PATH
 sentinels, absolute and relative `/usr/bin/clang` execs, and `clean_run`
 confinement are refused; a control launcher that runs nothing else builds
 Notes' site byte for byte with `fetched_bytes=0`. `setup --check` reports web
-ready, Android not ready without an SDK, and iOS ready in `local-xcode` mode
-exactly when `/Applications/Xcode.app` exists; `build ios` then reports that
-mode, leaves the app directory unchanged, and runs no Xcode tool. Packaging an
-iOS app is not in the pack.
+ready, Android unavailable without an SDK, and iOS ready in `local-xcode` mode
+when the selected developer directory has the iOS SDK. The App Store release
+plan reports the same mode as setup. The pack requires a prepared device
+archive for an App Store build. Both commands leave the app directory
+unchanged and run no Xcode tool.
 
 ```sh
 CARGO_INCREMENTAL=0 cargo build --locked -p exact-cli -p exact-toolchain --bins

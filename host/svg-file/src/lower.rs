@@ -449,8 +449,11 @@ impl Lowerer<'_> {
         let mut style_attr = None;
         let mut class = None;
         let mut element_id = None;
+        let plain_href = attrs.iter().any(|(name, _)| name == "href");
         for (name, value) in attrs {
             let key = match name.as_str() {
+                // A plain `href` wins over `xlink:href` (SVG 2 §16.1.6).
+                "xlink:href" if plain_href => continue,
                 "xlink:href" => "href",
                 n if n.starts_with("xmlns") => continue,
                 "xml:space" | "xml:lang" | "xml:base" => continue,

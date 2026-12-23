@@ -1356,6 +1356,12 @@ fn a_refused_member_does_not_hide_the_other_passes_refusals() {
         "{}",
         found[0].2
     );
+    let listed = source.replace("some(r) =>", "\"a\" | \"b\" =>");
+    let message = &compile_all("listed", &listed)[0].2;
+    assert!(
+        message.contains("end the line at `case \"a\" | \"b\"`"),
+        "{message}"
+    );
     // A refused member's name is still its own: a call of it is no method's free form.
     let named = "component App\n  state n = \"\"\n  action trim(s: string)\n    n =\n  view\n    button \"go\" press=trim(\"x\")\n";
     let ids: Vec<String> = compile_all("named", named)

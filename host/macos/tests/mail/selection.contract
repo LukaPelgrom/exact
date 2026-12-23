@@ -6,6 +6,7 @@ component App:
   state result = ""
   state selected = ""
   state reading = ""
+  state fragments = ""
   state visible = ""
   state note = "abcde"
   state scalar = "abcde"
@@ -51,6 +52,7 @@ component App:
       selected = e.value
   action read(e: Selection):
     reading = e.text
+    fragments = `${e.start}:${e.end}:${e.rects.length}`
   action clear:
     removeAllRanges()
   action toggle:
@@ -70,7 +72,8 @@ component App:
       if show:
         textarea id="draft" testId="draft" bind=draft selectionchange=report aria-label="Draft" width=210 height=60
       textarea id="rich" testId="rich" value=rich input=imageEdited selectionchange=imageSelected markup="markdown" aria-label="Rich" width=210 height=60
-      text "a🌊z" user-select="text" selectionchange=read testId="reader" width=210 height=36
+      scroll testId="excerpt" width=210 height=20 flex-shrink=0 aria-label="Excerpt":
+        text "a🌊z\nmid\u{2028}end" user-select="text" selectionchange=read testId="reader" width=210 height=72 flex-shrink=0 white-space="pre" line-height="24px"
       button "Pick" press=pick testId="pick"
       button "Replace" press=replace testId="replace"
       button "Twice" press=twice testId="twice"
@@ -86,6 +89,7 @@ component App:
       text result testId="result"
       text selected testId="selected"
       text reading testId="reading"
+      text fragments testId="fragments"
       list id="messages" virtualized=true listStyle="none" width=320 height=180 estimated-item-height=40:
         for i in rows key=i:
           row height=40:

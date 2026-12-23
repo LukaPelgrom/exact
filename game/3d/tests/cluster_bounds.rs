@@ -71,8 +71,8 @@ fn a_cell_keeps_fifteen_and_a_view_keeps_256() {
     );
     let f = draw(&sim, &v, &mut r, 1.0, true);
     let grid = buffer(&f, 10);
-    assert!(grid[160..].chunks_exact(16).all(|c| c[0] <= 15));
-    assert!(grid[160..].chunks_exact(16).any(|c| c[0] == 15));
+    assert!(grid[160..].as_chunks::<16>().0.iter().all(|c| c[0] <= 15));
+    assert!(grid[160..].as_chunks::<16>().0.iter().any(|c| c[0] == 15));
     assert_eq!(buffer(&f, 11).len(), 256 * 64);
 }
 #[test]
@@ -80,7 +80,7 @@ fn removing_all_lights_clears_the_cells() {
     let (mut sim, mut v, mut r) = prepare(Args::default(), solids());
     let first = draw(&sim, &v, &mut r, 1.0, true);
     let grid = buffer(&first, 10);
-    assert!(grid[160..].chunks_exact(16).any(|c| c[0] != 0));
+    assert!(grid[160..].as_chunks::<16>().0.iter().any(|c| c[0] != 0));
     sim.edit(|w| w.resource_mut::<Args>().lamps = 0);
     r.advance(
         &mut sim,
@@ -135,7 +135,9 @@ fn strong_point_light_survives_cell_overflow() {
         let grid = buffer(&draw(&sim, &v, &mut r, 1.0, true), 10);
         assert!(
             grid[160..]
-                .chunks_exact(16)
+                .as_chunks::<16>()
+                .0
+                .iter()
                 .any(|c| c[0] == 15 && c[1..].contains(&254)),
             "distance {distance}"
         );

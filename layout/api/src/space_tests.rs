@@ -89,3 +89,58 @@ fn tail_reuse_waits_for_the_last_reference_and_forgets_the_old_lookup() {
     assert_eq!(spaces.lookup_hashed(&base, 7), Some(first));
     assert_eq!(spaces.get(tail), Some(&changed));
 }
+
+#[test]
+fn compact_space_matches_normalize_and_fast_hash() {
+    use super::*;
+    let u = LayoutUnit::from_raw(128);
+    let mut spaces = SpaceInterner::default();
+    let deps_list = [
+        SubtreeDeps::default(),
+        SubtreeDeps {
+            percentage: [1, 1],
+            available_block: 1,
+            ..Default::default()
+        },
+    ];
+    let hints_list = [
+        SubtreeHints::UNPROVEN,
+        SubtreeHints {
+            node_flags: SubtreeHints::NODE_NO_OWN_INLINE_BASIS | SubtreeHints::NODE_FIXED_PX_INLINE,
+            ..Default::default()
+        },
+        SubtreeHints {
+            node_flags: SubtreeHints::NODE_NO_OWN_BLOCK_BASIS,
+            ..Default::default()
+        },
+    ];
+    for mode in [
+        WritingMode::HorizontalTb,
+        WritingMode::VerticalRl,
+        WritingMode::VerticalLr,
+        WritingMode::SidewaysRl,
+        WritingMode::SidewaysLr,
+    ] {
+        for direction in [Direction::Ltr, Direction::Rtl] {
+            let sp = ConstraintSpace {
+                available: [Available::Definite(u), Available::Definite(u)],
+                fixed: [Some((u, Definite(true))), None],
+                percent_basis: [Some(u), Some(u)],
+                writing: Writing { mode, direction },
+                env: EnvRevision(3),
+                ..Default::default()
+            };
+            for deps in &deps_list {
+                for &hints in &hints_list {
+                    let norm = sp.normalize_for(deps, hints);
+                    let compact = sp.pack_normalized_compact(deps, hints).unwrap();
+                    assert_eq!(Some(compact), norm.pack_compact());
+                    assert_eq!(hash_compact(compact), fast_hash(&norm));
+                    let a = spaces.intern_for(&sp, deps, hints);
+                    let b = spaces.intern_hashed(norm, fast_hash(&norm));
+                    assert_eq!(a, b);
+                }
+            }
+        }
+    }
+}

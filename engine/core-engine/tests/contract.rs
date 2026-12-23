@@ -1271,6 +1271,8 @@ fn numeric_grid_lines_move_a_tile_across_both_axes() {
     }
 }
 
+const MENU_PAD: f32 = if cfg!(exact_host_appkit) { 48. } else { 40. };
+
 #[test]
 fn only_a_native_popup_sizes_a_flex_start_select_to_its_widest_option() {
     let plan = contract::compile(
@@ -1305,17 +1307,16 @@ fn only_a_native_popup_sizes_a_flex_start_select_to_its_widest_option() {
         assert_eq!((face.width, face.height), (46., 36.));
         return;
     }
-    // The host measures 8 pt per character. The menu adds 40 pt for its insets and indicator.
-    assert_eq!((face.width, face.height), (7. * 8. + 40., 36.));
+    assert_eq!((face.width, face.height), (7. * 8. + MENU_PAD, 36.));
     assert_eq!(engine.post(Event::Press { node }), Verdict::Queued);
     assert_eq!(engine.run(), Verdict::Accepted);
     received(&mut engine, &mut scene);
-    assert_eq!(scene.item(select).unwrap().node.width, 6. * 8. + 40.);
+    assert_eq!(scene.item(select).unwrap().node.width, 6. * 8. + MENU_PAD);
 }
 
 #[cfg(exact_select_control)]
 #[test]
-fn popup_titles_use_option_labels_then_values_and_unmatched_current_values() {
+fn popup_titles_reserve_only_the_fallbacks_the_host_displays() {
     let plan = contract::compile(
         r#"component App:
   state changed = false
@@ -1339,11 +1340,12 @@ fn popup_titles_use_option_labels_then_values_and_unmatched_current_values() {
     present(&mut engine, &mut scene);
     let root = scene.item(scene.tables().roots[0]).unwrap();
     let (select, node) = (root.children[0], root.children[1]);
-    assert_eq!(scene.item(select).unwrap().node.width, 6. * 8. + 40.);
+    let width = |ios| (if cfg!(exact_host_appkit) { 4. } else { ios }) * 8. + MENU_PAD;
+    assert_eq!(scene.item(select).unwrap().node.width, width(6.));
     assert_eq!(engine.post(Event::Press { node }), Verdict::Queued);
     assert_eq!(engine.run(), Verdict::Accepted);
     received(&mut engine, &mut scene);
-    assert_eq!(scene.item(select).unwrap().node.width, 9. * 8. + 40.);
+    assert_eq!(scene.item(select).unwrap().node.width, width(9.));
 }
 
 #[test]
@@ -1384,7 +1386,6 @@ fn native_button_sizing_follows_the_label_from_open() {
 #[path = "contract/positioned.rs"]
 mod positioned;
 
-#[cfg(all(exact_native, not(exact_core_no_std)))]
 #[path = "contract/input_frames.rs"]
 mod input_frames;
 

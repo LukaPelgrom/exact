@@ -5,7 +5,6 @@ import { resolve } from 'node:path';
 const root = resolve(import.meta.dir, '../..');
 const textJs = readFileSync(resolve(root, 'web/src/control/text.js'), 'utf8');
 const textareaJs = readFileSync(resolve(root, 'web/src/control/textarea.js'), 'utf8');
-const ordinaryRs = readFileSync(resolve(root, 'web/src/control/ordinary.rs'), 'utf8');
 const controlRs = readFileSync(resolve(root, 'web/src/control.rs'), 'utf8');
 const textRs = readFileSync(resolve(root, 'web/src/control/text.rs'), 'utf8');
 
@@ -181,7 +180,6 @@ test('writeTextarea safely handles non-selectable input types (email/number/date
 });
 
 test('ordinary.rs and control.rs do not restrict caret preservation to textarea only', () => {
-  expect(ordinaryRs).not.toContain("if(n.localName==='textarea')writeTextarea(n,n.model);else n.value=n.model;");
   expect(controlRs).not.toContain("if(n.localName==='textarea')writeTextarea(n,n.model);else n.value=n.model;");
   // text.rs links the caret-preserving writer for single-line text controls as well.
   expect(textRs).toContain('textarea.js');

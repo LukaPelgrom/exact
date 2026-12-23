@@ -98,6 +98,70 @@ fn timings_show_the_first_frame_at_each_drawable_size() -> Result<(), String> {
     Ok(())
 }
 
+#[test]
+fn a_timing_report_names_each_reason_a_turn_presented_no_frame() {
+    use crate::{turns_with_no_frame, Summary, Timed};
+    let mut summary = Summary::default();
+    assert_eq!(turns_with_no_frame(&summary), None);
+    summary.times.push(Timed::default());
+    let none = turns_with_no_frame(&summary);
+    assert_eq!(none.as_deref(), Some("turns with no frame: none"));
+    summary.times.clear();
+    summary.skipped = [("minimised", 3), ("covered", 60)].into();
+    let both = turns_with_no_frame(&summary);
+    assert_eq!(
+        both.as_deref(),
+        Some("turns with no frame: covered 60, minimised 3")
+    );
+    summary.times.push(Timed::default());
+    assert_eq!(turns_with_no_frame(&summary), both);
+}
+
+#[test]
+fn a_timing_report_times_only_the_frames_the_display_confirmed() {
+    use crate::{on_display, Timed};
+    use exact_gpu_device::Presentation::{self, NotReported, PresentSkipped, Presented};
+    let frame = |outcome: Option<Presentation>| Timed {
+        outcome,
+        ..Timed::default()
+    };
+    let at = |ms: u64| frame(Some(Presented { at: ms * 1_000_000 }));
+    assert_eq!(on_display(&[]), "");
+    // Frame 3 never reached the screen, so frame 2 stayed for two periods. The
+    // game then had nothing to draw, which is no missed refresh.
+    let moved = Timed {
+        after_still: true,
+        ..at(4000)
+    };
+    let mut times = vec![at(100), at(116), frame(Some(PresentSkipped)), at(148)];
+    times.extend([moved, at(4016), frame(None)]);
+    assert_eq!(
+        on_display(&times),
+        "frames on the display: confirmed 5, unconfirmed 1, pending 1\n\
+         between confirmed frames, ms: 5% 16.000, median 16.000, 95% 32.000, 99% 32.000, max 32.000, 3 intervals\n"
+    );
+    // A still turn before an unconfirmed frame lies between its neighbours too.
+    let still = Timed {
+        after_still: true,
+        ..frame(Some(PresentSkipped))
+    };
+    assert_eq!(
+        on_display(&[at(100), still, at(4000)]),
+        "frames on the display: confirmed 2, unconfirmed 1\n\
+         display pacing unavailable: the picture was still between confirmed frames\n"
+    );
+    assert_eq!(
+        on_display(&[frame(Some(PresentSkipped)), frame(Some(PresentSkipped))]),
+        "frames on the display: unconfirmed 2\n\
+         display pacing unavailable: fewer than two confirmed frames\n"
+    );
+    assert_eq!(
+        on_display(&[frame(Some(NotReported)), frame(Some(NotReported))]),
+        "frames on the display: unmeasured 2\n\
+         display pacing unavailable: the target reports no presentation times\n"
+    );
+}
+
 fn accepts_deadline(next: impl Fn(Option<Duration>, Duration, Duration) -> Duration) {
     let period = Duration::from_nanos(16_666_667);
     let previous = period;

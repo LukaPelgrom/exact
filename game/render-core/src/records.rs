@@ -60,7 +60,7 @@ impl Record {
         let payload = self.payload.map_or(0, |payload| payload.index);
         let words = [self.pose, payload, self.words[0], self.words[1], self.clip];
         let mut out = [0; RECORD_BYTES];
-        for (bytes, word) in out.chunks_exact_mut(4).zip(words) {
+        for (bytes, word) in out.as_chunks_mut::<4>().0.iter_mut().zip(words) {
             bytes.copy_from_slice(&word.to_le_bytes());
         }
         out

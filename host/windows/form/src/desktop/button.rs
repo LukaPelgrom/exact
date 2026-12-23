@@ -3,9 +3,9 @@ use super::*;
 use exact_windows_form::ButtonId;
 use windows_core::PCWSTR;
 
-pub(super) struct PushButton {
+pub(super) struct PushButton<T = ButtonId> {
     pub hwnd: HWND,
-    pub id: ButtonId,
+    pub id: T,
     displayed: Cell<u64>,
     pub(super) area: Cell<RECT>,
     font: Cell<HFONT>,
@@ -14,9 +14,19 @@ pub(super) struct PushButton {
 
 impl PushButton {
     pub unsafe fn new(parent: HWND, button: &Button) -> Result<Self> {
+        Self::labeled(parent, &button.caption, button.id)
+    }
+
+    pub unsafe fn install(&self, view: Viewport, face: &Button, displayed: u64) -> Result<()> {
+        self.displayed.set(displayed);
+        self.fit(view, &face.caption, view.physical(face.area))
+    }
+}
+
+impl<T> PushButton<T> {
+    pub(super) unsafe fn labeled(parent: HWND, caption: &str, id: T) -> Result<Self> {
         // Escape ampersands so Windows displays the authored text literally.
-        let caption: Vec<_> = button
-            .caption
+        let caption: Vec<_> = caption
             .replace('&', "&&")
             .encode_utf16()
             .chain([0])
@@ -37,7 +47,7 @@ impl PushButton {
         )?;
         Ok(Self {
             hwnd,
-            id: button.id,
+            id,
             displayed: Cell::default(),
             area: Cell::default(),
             font: Cell::default(),
@@ -128,15 +138,13 @@ impl PushButton {
         }
     }
 
-    pub unsafe fn install(&self, view: Viewport, face: &Button, displayed: u64) -> Result<()> {
-        self.displayed.set(displayed);
-        let r = view.physical(face.area);
+    pub(super) unsafe fn fit(&self, view: Viewport, caption: &str, r: RECT) -> Result<()> {
         let size = |r: RECT| (r.right - r.left, r.bottom - r.top);
         let key = Some((view.dpi, view.text_scale));
         if self.typography.get() != key
             || (view.text_scale > 1. && size(self.area.get()) != size(r))
         {
-            let font = self.fit_font(view, &face.caption, r)?;
+            let font = self.fit_font(view, caption, r)?;
             self.typography.set(key);
             self.set_font(font);
         }
@@ -147,7 +155,7 @@ impl PushButton {
     }
 }
 
-impl Drop for PushButton {
+impl<T> Drop for PushButton<T> {
     fn drop(&mut self) {
         unsafe {
             let font = self.font.get();
@@ -170,6 +178,10 @@ impl Window {
     }
 
     pub(super) unsafe fn command(&self, w: WPARAM, l: LPARAM) -> Result<()> {
+        #[cfg(feature = "format-bar")]
+        if let Some(tool) = self.tool(HWND(l.0 as _)) {
+            return self.format_command(tool, w);
+        }
         let Some(button) = self.button(HWND(l.0 as _)) else {
             return Ok(());
         };
@@ -187,13 +199,21 @@ impl Window {
     }
 
     pub(super) unsafe fn button_key(&self, msg: &MSG) -> Result<bool> {
-        if msg.message != WM_KEYDOWN || self.button(msg.hwnd).is_none() {
+        if msg.message != WM_KEYDOWN {
+            return Ok(false);
+        }
+        let known = self.button(msg.hwnd).is_some();
+        #[cfg(feature = "format-bar")]
+        let known = known || self.tool(msg.hwnd).is_some();
+        if !known {
             return Ok(false);
         }
         if GetFocus() != msg.hwnd {
             return Ok(true);
         }
         match VIRTUAL_KEY(msg.wParam.0 as u16) {
+            #[cfg(feature = "format-bar")]
+            VK_ESCAPE if self.tool(msg.hwnd).is_some() => self.return_to_field(),
             VK_TAB => self.tab(Some(msg.hwnd), GetKeyState(VK_SHIFT.0.into()) < 0)?,
             VK_RETURN => {
                 if msg.lParam.0 & (1 << 30) == 0 {

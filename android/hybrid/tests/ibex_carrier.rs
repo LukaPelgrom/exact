@@ -3,6 +3,9 @@
 use exact_android::{FixedMeasure, Session};
 use exact_engine_api::{SafeAreaInsets, Viewport};
 
+#[cfg(all(exact_native, exact_local_calls))]
+mod wire;
+
 fn viewport() -> Viewport {
     Viewport {
         width: 390.0,
@@ -327,6 +330,69 @@ export function summarizeNote(query: string): { title: string; words: number } {
         .err()
         .expect("app-source plan with empty ibc must fail closed");
         assert!(err_empty.contains("empty app.ibc"), "{err_empty}");
+    }
+
+    #[cfg(all(exact_native, exact_local_calls, feature = "app-modules"))]
+    #[test]
+    fn local_stream_updates_dependent_typescript_in_the_same_delta() {
+        use super::wire;
+        use exact_plan::Value;
+
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/native-calls-demo/app.contract");
+        let plan = contract::compile_path_source(
+            &path,
+            r#"use samples from "local/counter"
+component App:
+  resource raw = samples() as shape string
+  derive current = raw == "" ? "initial" : raw
+  resource echo = copyText(current) as shape string
+  view:
+    main:
+      text `Direct: ${current}`
+      text `Echo: ${echo}`
+"#,
+        )
+        .unwrap();
+        let ibc = compile_module(
+            "app.ts",
+            "export function copyText(value: string): string { return value }",
+        )
+        .unwrap();
+        let mut session = Session::boot_with_kept_and_ibc(
+            &plan.encode(),
+            1,
+            viewport(),
+            SafeAreaInsets::default(),
+            FixedMeasure,
+            None,
+            Some(ibc.bytes),
+        )
+        .unwrap();
+        let mut mirror = wire::Mirror::default();
+        mirror.apply(&session.take_and_acknowledge_delta().unwrap());
+        assert_eq!(
+            mirror.texts_under(mirror.roots[0]),
+            ["Direct: initial", "Echo: initial"]
+        );
+        let (ticket, _) = wire::local_call(
+            &session.take_local_calls(),
+            "local/counter",
+            "samples",
+            Value::list(vec![]),
+        );
+        for (sequence, text) in [(1, "changed"), (2, "again")] {
+            let now_ms = sequence * 10;
+            let bytes = Value::from(text).to_bytes();
+            assert!(session.publish_local_sample(ticket, sequence, &bytes, now_ms));
+            mirror.apply(&session.take_and_acknowledge_delta().unwrap());
+            assert_eq!(
+                mirror.texts_under(mirror.roots[0]),
+                [format!("Direct: {text}"), format!("Echo: {text}")]
+            );
+            assert!(!session.publish_local_sample(ticket, sequence, &bytes, now_ms));
+            assert!(session.take_and_acknowledge_delta().is_none());
+        }
     }
 
     #[test]

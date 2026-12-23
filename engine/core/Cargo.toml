@@ -38,3 +38,24 @@ path = "tests/shipped_ir.rs"
 [[test]]
 name = "unmount_reclamation"
 path = "tests/unmount_reclamation.rs"
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = [
+    'cfg(exact_android_canvas)',
+    'cfg(exact_android_image_sizes)',
+    'cfg(exact_button_metrics)',
+    'cfg(exact_canvas_images)',
+    'cfg(exact_core_product)',
+    'cfg(exact_host_appkit)',
+    'cfg(exact_layout_diagnostics)',
+    'cfg(exact_literal_timers)',
+    'cfg(exact_markdown_runs)',
+    'cfg(exact_material_type)',
+    'cfg(exact_native)',
+    'cfg(exact_positions)',
+    'cfg(exact_select_control)',
+    'cfg(exact_switch_control)',
+    'cfg(exact_text_root)',
+    'cfg(exact_tier2_text)',
+    'cfg(exact_typography)',
+] }

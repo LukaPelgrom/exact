@@ -7,17 +7,33 @@ pub struct PlaylistNames(Vec<String>);
 impl PlaylistNames {
     /// Return no export grant when filenames cannot be represented unambiguously.
     pub fn new(paths: &[&Path]) -> Option<Self> {
-        if !(1..=32).contains(&paths.len()) {
+        Self::checked(paths.iter().map(|p| p.file_name()?.to_str()))
+    }
+
+    /// Validate display text without interpreting a playlist entry as a path.
+    pub fn parse(text: &str) -> Option<Self> {
+        if text.len() > 65536 {
             return None;
         }
-        let mut keys = Vec::with_capacity(paths.len());
-        let mut names = Vec::with_capacity(paths.len());
-        for path in paths {
-            let name = path.file_name()?.to_str()?;
-            let ext = path.extension()?;
-            if !["wav", "mp3", "mp4"]
-                .iter()
-                .any(|e| ext.eq_ignore_ascii_case(e))
+        Self::checked(
+            text.strip_prefix('\u{feff}')
+                .unwrap_or(text)
+                .lines()
+                .map(Some),
+        )
+    }
+
+    fn checked<'a>(lines: impl Iterator<Item = Option<&'a str>>) -> Option<Self> {
+        let mut keys = Vec::new();
+        let mut names = Vec::new();
+        for line in lines {
+            let name = line?;
+            let (stem, ext) = name.rsplit_once('.')?;
+            if names.len() == 32
+                || stem.is_empty()
+                || !["wav", "mp3", "mp4"]
+                    .iter()
+                    .any(|e| ext.eq_ignore_ascii_case(e))
                 || name.trim() != name
                 || name.encode_utf16().count() > 255
                 || name
@@ -33,7 +49,7 @@ impl PlaylistNames {
             keys.push(key);
             names.push(name.to_owned());
         }
-        Some(Self(names))
+        (!names.is_empty()).then_some(Self(names))
     }
 
     pub fn names(&self) -> &[String] {

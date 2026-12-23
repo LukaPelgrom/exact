@@ -1,4 +1,5 @@
 pub type Point = [f32; 2];
+pub(crate) const DEVICE_LIMIT: f32 = 1_048_576.;
 pub(crate) fn add(a: Point, b: Point) -> Point {
     [a[0] + b[0], a[1] + b[1]]
 }
@@ -73,11 +74,10 @@ impl Transform {
     }
     /// Map to device space, clipped to the ±2²⁰ coordinate box.
     pub fn clip_to_device(self, mut points: Vec<Point>) -> Vec<Point> {
-        const LIMIT: f64 = 1048576.;
-        let limit_f32 = LIMIT as f32;
+        const LIMIT: f64 = DEVICE_LIMIT as f64;
         if points.iter().all(|&p| {
             let [x, y] = self.map_point(p);
-            x.abs() <= limit_f32 && y.abs() <= limit_f32
+            x.abs() <= DEVICE_LIMIT && y.abs() <= DEVICE_LIMIT
         }) {
             for p in &mut points {
                 *p = self.map_point(*p);
@@ -271,14 +271,26 @@ impl Path {
         t: Transform,
         left: &mut Allowance,
     ) -> Result<Vec<Contour>, Exhausted> {
-        let mut cs = self.user_contours_within(t, left)?;
-        for c in &mut cs {
+        let mut cs = Vec::new();
+        self.flatten_into(t, left, &mut cs)?;
+        Ok(cs)
+    }
+    /// Reuse the caller's contour buffer across shapes.
+    pub(crate) fn flatten_into(
+        &self,
+        t: Transform,
+        left: &mut Allowance,
+        out: &mut Vec<Contour>,
+    ) -> Result<(), Exhausted> {
+        out.clear();
+        self.user_contours_into(t, left, out)?;
+        for c in out {
             let n = c.points.len();
             c.points = t.clip_to_device(std::mem::take(&mut c.points));
             // Box clipping adds at most two points per crossed edge.
             left.take(c.points.len().saturating_sub(n))?;
         }
-        Ok(cs)
+        Ok(())
     }
     pub(crate) fn user_contours(&self, t: Transform) -> Vec<Contour> {
         self.user_contours_within(t, &mut Allowance::unlimited())
@@ -290,10 +302,19 @@ impl Path {
         t: Transform,
         left: &mut Allowance,
     ) -> Result<Vec<Contour>, Exhausted> {
-        if t.0.iter().any(|v| !v.is_finite()) {
-            return Ok(vec![]);
-        }
         let mut out = Vec::new();
+        self.user_contours_into(t, left, &mut out)?;
+        Ok(out)
+    }
+    fn user_contours_into(
+        &self,
+        t: Transform,
+        left: &mut Allowance,
+        out: &mut Vec<Contour>,
+    ) -> Result<(), Exhausted> {
+        if t.0.iter().any(|v| !v.is_finite()) {
+            return Ok(());
+        }
         let mut c = Contour::default();
         let mut current = None;
         for v in &self.0 {
@@ -359,7 +380,7 @@ impl Path {
         if !c.points.is_empty() {
             out.push(c)
         }
-        Ok(out)
+        Ok(())
     }
 }
 // Bound the deviation from the chord parameterized as a cubic. Also catches collinear reversals.

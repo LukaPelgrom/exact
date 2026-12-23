@@ -1,5 +1,7 @@
 private final class PanTouch: UITouch {
   var point = CGPoint(x: 83, y: 170)
+  weak var target: UIView?
+  override var view: UIView? { target }
   override func location(in view: UIView?) -> CGPoint { point }
 }
 
@@ -17,11 +19,73 @@ private final class TestPan: LayoutPan {
 }
 
 @main struct PanProbe {
+  @MainActor static func checkSelection() {
+    let card = UIView()
+    let text = UITextView()
+    text.isEditable = false
+    text.isScrollEnabled = false
+    text.text = "Select a word"
+    card.addSubview(text)
+    let hit = UIView()
+    text.addSubview(hit)
+    var events: [String] = []
+    let pan = TestPan { sample in
+      switch sample {
+      case .move: events.append("move")
+      case .release: events.append("release")
+      case .cancel: events.append("cancel")
+      }
+    }
+    card.addGestureRecognizer(pan)
+    let drag = CGPoint(x: 90, y: 0)
+    pan.touch.point = drag
+    let word = NSRange(location: 9, length: 4)
+    for axis: UInt32 in [0, 3] {
+      pan.policy = axis | 4 | 8 | 16
+      pan.touchDown(.zero, on: hit)
+      text.selectedRange = word
+      precondition(!pan.accepts(drag), "a long press claimed the drag before recognition")
+      pan.reset()
+
+      pan.touchDown(.zero, on: card)
+      precondition(pan.accepts(drag), "selection must stay local to its text")
+      pan.reset()
+
+      text.isEditable = true
+      text.selectedRange = word
+      pan.touchDown(.zero, on: hit)
+      precondition(pan.accepts(drag), "editing has its own gesture policy")
+      pan.reset()
+
+      text.isEditable = false
+      text.selectedRange = NSRange()
+      pan.touchDown(.zero, on: hit)
+      precondition(pan.accepts(drag), "a fresh swipe must reach the card")
+      pan.track(.began, translation: drag, velocity: .zero)
+      text.selectedRange = word
+      pan.track(.changed, translation: .zero, velocity: .zero)
+      text.selectedRange = NSRange()
+      pan.track(.ended, translation: drag, velocity: .zero)
+      precondition(events == ["move", "cancel"], "selection must interrupt the pan once")
+      events.removeAll()
+      pan.reset()
+    }
+  }
+
   @MainActor static func checkScrollPolicy() {
     let event = UIEvent()
     for axis: UInt32 in [2, 3] {
+      let handle = UIScrollView(frame: CGRect(x: 0, y: 0, width: 300, height: 300))
+      handle.contentSize = CGSize(width: 600, height: 600)
+      let strip = UIScrollView(frame: CGRect(x: 80, y: 160, width: 100, height: 100))
+      let row = UIView(frame: strip.bounds)
+      handle.addSubview(strip)
+      strip.addSubview(row)
+      strip.contentSize = strip.bounds.size
       let pan = TestPan { _ in }
+      handle.addGestureRecognizer(pan)
       let finger = pan.touch
+      finger.target = row
       pan.policy = axis | 4
       pan.touchesBegan([finger], with: event)
       let component = axis == 3 ? \CGPoint.y : \CGPoint.x
@@ -32,6 +96,16 @@ private final class TestPan: LayoutPan {
       precondition(!pan.refused)
       precondition(
         pan.gestureRecognizerShouldBegin(pan), "total travel outweighs a last sideways movement")
+      if axis == 3 {
+        strip.contentSize.width = 240
+        precondition(
+          !pan.gestureRecognizerShouldBegin(pan), "the strip keeps the drag outside its bounds")
+        pan.policy = 1 | 4
+        precondition(pan.gestureRecognizerShouldBegin(pan), "none blocks scrolling")
+        pan.policy = axis | 4
+        strip.isScrollEnabled = false
+        precondition(pan.gestureRecognizerShouldBegin(pan))
+      }
       pan.reset()
 
       pan.touchesBegan([finger], with: event)
@@ -44,8 +118,41 @@ private final class TestPan: LayoutPan {
     }
   }
 
+  @MainActor static func checkVerticalCard() {
+    let card = UIView()
+    let list = UIScrollView(frame: CGRect(x: 0, y: 0, width: 100, height: 100))
+    list.contentSize = CGSize(width: 100, height: 240)
+    card.addSubview(list)
+    var samples: [LayoutPan.Sample] = []
+    let pan = TestPan { samples.append($0) }
+    card.addGestureRecognizer(pan)
+    pan.policy = 2 | 4 | 8
+    func drag(from offset: CGFloat, by dy: CGFloat, bounces: Bool = true) {
+      pan.reset()
+      samples.removeAll()
+      list.bounces = bounces
+      list.contentOffset.y = offset
+      let step = CGPoint(x: 0, y: dy)
+      let velocity = CGPoint(x: 0, y: dy * 20)
+      pan.touchDown(.zero, on: list)
+      pan.touch.point = step
+      precondition(pan.gestureRecognizerShouldBegin(pan), "pan-x keeps vertical drags over a list")
+      pan.track(.began, translation: step, velocity: velocity)
+      pan.track(.ended, translation: CGPoint(x: 0, y: 2 * dy), velocity: velocity)
+      guard samples.count == 3, case .move(step) = samples[0], case .move(step) = samples[1],
+        case .release(velocity) = samples[2]
+      else { preconditionFailure("expected two vertical moves and one release") }
+    }
+    drag(from: 0, by: -12)
+    drag(from: 20, by: 12)
+    drag(from: 0, by: 12)
+    drag(from: 140, by: -12, bounces: false)
+  }
+
   @MainActor static func main() {
+    checkVerticalCard()
     checkScrollPolicy()
+    checkSelection()
     var moves: [CGPoint] = []
     var releases: [CGPoint] = []
     var cancellations = 0

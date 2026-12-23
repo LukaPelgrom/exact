@@ -1,0 +1,69 @@
+routes nav:
+  home "/"
+    study "/study" fullscreen
+
+component App:
+  state useBody = false
+  state shares = 0
+  state bodies = 0
+  state keys = 0
+  state count = 0
+  state editing = false
+  state homeKeys = 0
+  action openStudy:
+    nav = push(nav, "/study")
+  action edit:
+    editing = true
+  action leave:
+    editing = false
+    nav = back(nav)
+  action homeKey(name: string):
+    if name == "ArrowRight":
+      homeKeys = homeKeys + 1
+  action studyKey(name: string, e: KeyboardEvent):
+    if name == "ArrowRight" && e.code == "ArrowRight" && !e.repeat && !e.isComposing:
+      count = count + 1
+  action switchToBody:
+    useBody = true
+    shares = 0
+  action share:
+    shares = shares + 1
+  action body:
+    bodies = bodies + 1
+  action show:
+    showModal("popup")
+  action dismiss:
+    close("popup")
+  action observe(name: string, e: KeyboardEvent):
+    if e.code == "KeyS" && e.metaKey && e.shiftKey:
+      keys = keys + 1
+  view:
+    main navigationKey=`${top(nav).id}` width="100%" height="100%":
+      for entry in stack(nav) key=entry.id:
+        if entry.name == "study":
+          column navigationKey=`${entry.id}` navigationPresentation="fullscreen" keydown=studyKey position="absolute" inset=0 padding=60:
+            text `Count ${count} Home ${homeKeys}`
+            if editing:
+              input aria-label="Answer" width="15rem" height=44
+            else:
+              button "Edit" press=edit
+            button "Help" command="show-modal" commandfor="help"
+            dialog id="help" role="alertdialog" aria-label="Help":
+              text "Right advances."
+              button "Done" command="close" commandfor="help"
+            button "Close" press=leave
+        else:
+          column navigationKey=`${entry.id}` keydown=homeKey navigationBar="auto" position="absolute" inset=0:
+            header:
+              h1 "Notes"
+              button "Share" aria-keyshortcuts="Meta+Shift+S" disabled=useBody press=share
+            text `Share ${shares} Body ${bodies} Field ${keys}` height=48
+            input aria-label="Editor" keydown=observe width=240 height=44
+            button "Use body" press=switchToBody height=44
+            button "Body" aria-keyshortcuts="Meta+Shift+S" disabled=(!useBody || bodies > 0) press=body
+            button "Study" press=openStudy
+            button "Open sheet" press=show height=44
+      dialog id="popup" aria-label="Options" width="100%" height=240:
+        column:
+          button "Popup" aria-keyshortcuts="Meta+Shift+P Meta+G" press=share height=44
+          button "Dismiss" press=dismiss height=44

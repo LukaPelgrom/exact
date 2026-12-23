@@ -89,6 +89,39 @@ pub fn method_fix(name: &str) -> String {
     }
 }
 
+/// The method name used in both plain call edits and optional call advice.
+pub fn method_replacement(name: &str) -> Option<&'static str> {
+    match name {
+        "contains" => Some("includes"),
+        "replace" => Some("replaceAll"),
+        "substring" => Some("slice"),
+        _ => None,
+    }
+}
+
+/// How a refusal of `x?.name` or `x?.name(…)` ends: the `match` to write when
+/// `name` is a method or `length`, as `?.` reads only a record's fields.
+pub fn optional_call_fix(name: &str) -> String {
+    let read = match name {
+        "length" => "some(v.length)".to_owned(),
+        // These give an option already.
+        "at" | "find" => format!("v.{name}(…)"),
+        "some" | "every" | "prepend" | "append" | "toggle" => format!("some(v.{name}(…))"),
+        _ if is_method(name) => format!("some(v.{name}(…))"),
+        "isSome" | "isNone" => return format!(": `{name}` asks the option, so write `x.{name}()`"),
+        "sortBy" => "some(sortBy(v, …))".into(),
+        _ => match method_replacement(name) {
+            Some(method) => format!("some(v.{method}(…))"),
+            None => {
+                return refusal(name).map_or(String::new(), |why| {
+                    format!(": unwrap the option with `match` first. {why}")
+                })
+            }
+        },
+    };
+    format!(": write `match x {{ case some(v) => {read}, case none => none }}`")
+}
+
 /// The method a misspelling means: one edit away (or a swapped pair), ignoring case.
 fn nearest_method(name: &str) -> Option<&'static str> {
     let a: Vec<char> = name.to_lowercase().chars().collect();
@@ -159,8 +192,11 @@ pub fn refusal(name: &str) -> Option<String> {
         // @ref LLP 1027.000 D1 — a draw is a pure function of a seed passed in.
         "random" => "Contract has no ambient randomness (LLP 1027.000 D1): a draw comes from a seed passed to a pure function. For rolls in an expression, copy `roll(seed, k, n)` from docs/recipes/random-rolls.md: `1 + roll(time.seed, rolls, 6)` is a die, with `time` an `exactTime()` resource and `rolls` a counter in state; a deal or a shuffle is the data module's (docs/recipes/random-and-shuffle.md)".into(),
         "String" => "write `x.toString()`, or a template, `` `${x}` ``".into(),
-        "useEffect" | "useState" | "useMemo" | "watch" | "effect" | "onChange" => format!(
-            "Contract has no `{name}`, nor code that runs because a value changed (LLP 1116.016 D0): an action runs on an event and assigns what changes, a `derive` is a value computed from others, and a timer is a gated `task` (`task t when cond` with `after(ms, action)`)"
+        "useState" | "useMemo" => format!(
+            "Contract has no `{name}`. Use `state` for values an `action` updates and `derive` for computed values"
+        ),
+        "useEffect" | "watch" | "effect" | "onChange" => format!(
+            "Contract has no `{name}`. For a side effect, write `task observe key=page:` and indent `change(reveal)` below it. `reveal` runs on activation and when `page` changes, without a delay. Pending changes coalesce into one run that reads the latest value. Use `derive` for computed values"
         ),
         "substring" | "substr" => format!(
             "`{name}` is not in Contract: write `s.slice(start, end)`, the web's `String.prototype.slice` (LLP 1088 D2)"

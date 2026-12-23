@@ -149,7 +149,8 @@ extension ChromeBarItemsMain {
     stale?.performWithSender(nil, target: nil)
     check(session.pressed.isEmpty, "old route dispatched a moved button")
     snap.kids[11] = [22]
-    snap.chromes[10] = ExactSceneChrome(node: 10, bar: 0, mode: 0, large: 0, scroll: 0, header: 11)
+    snap.chromes[10] = ExactSceneChrome(
+      node: 10, bar: 0, mode: 0, title_mode: 0, scroll: 0, header: 11)
     snap.subtitles[31] = "Moved"
     session.projectedSubtitles.removeAll()
     session.applyNavigationChrome(changed: false, coverage: [], itemRoutes: affected, touched: [31])
@@ -211,7 +212,7 @@ extension ChromeBarItemsMain {
       let header = route + 1
       scene.kids[header] = [id]
       scene.chromes[route] = ExactSceneChrome(
-        node: route, bar: 0, mode: 0, large: 0, scroll: 0, header: header)
+        node: route, bar: 0, mode: 0, title_mode: 0, scroll: 0, header: header)
       scene.chromeItems[id] = ExactSceneChromeItem(
         node: id, route: route, header: header, ordinal: 0, flags: 0)
       scene.store.texts[UInt64(SceneTable.chromeitem.rawValue) << 32 | UInt64(id)] =
@@ -321,7 +322,8 @@ extension ChromeBarItemsMain {
     nav.calls.removeAll()
     session.preparePopChrome(nav, root, stack: (1, entries), animated: false)
     check(nav.calls == ["hidden true false"], "reduced motion left the Back button over the root")
-    snap.chromes[10] = ExactSceneChrome(node: 10, bar: 0, mode: 0, large: 0, scroll: 0, header: 0)
+    snap.chromes[10] = ExactSceneChrome(
+      node: 10, bar: 0, mode: 0, title_mode: 0, scroll: 0, header: 0)
     check(pop(root, entries) == ["hidden false true"], "pop missed a visible root bar")
     let nested = entries + [ExactSceneEntry(visit: 3, node: 30, outlet: 1, column: 0)]
     check(pop(detail, nested).isEmpty, "nested pop disturbed a visible bar")
@@ -329,6 +331,45 @@ extension ChromeBarItemsMain {
     check(pop(root, entries) == ["hidden true true"], "pop missed an authored hidden bar")
     check(pop(detail, nested) == ["hidden false true"], "pop missed its visible parent")
     check(session.entriesByOutlet[1]?.count == 2, "preparing a pop changed route depth")
+  }
+
+  static func checkLeadingTitle(_ session: SessionView, _ snap: Snapshot, _ item: UINavigationItem)
+  {
+    let key = (UInt64(SceneTable.chrome.rawValue) << 32) | 20
+    let original = snap.chromes[20]
+    let buttons = item.leftBarButtonItems
+    item.backButtonTitle = "Document"
+    snap.chromes[20]?.title_mode = 2
+    snap.chromes[20]?.subtitle = 31
+    snap.subtitles[31] = "  In progress "
+    session.applyNavigationChrome(changed: true, coverage: [])
+    let title = item.leftBarButtonItems?.last
+    let stack = title?.customView as? UIStackView
+    let labels = stack?.arrangedSubviews.compactMap { $0 as? UILabel } ?? []
+    check(labels.count == 2 && labels.first?.text == "Detail", "missing leading heading")
+    check(labels.last?.text == "In progress", "missing leading subtitle")
+    check(
+      item.leftBarButtonItem === buttons?.first && item.titleView != nil, "heading displaced Edit")
+    check(item.backButtonTitle == "Document", "heading replaced the document title")
+    snap.subtitles[31] = "Ready"
+    session.refreshChromeTitles([31])
+    check(
+      labels.last?.text == "Ready" && item.leftBarButtonItems?.last === title,
+      "live subtitle replaced the leading item")
+    item.backButtonTitle = nil
+    snap.store.texts[key] = "Revised"
+    snap.chromes[20]?.subtitle = 0
+    session.applyNavigationChrome(changed: true, coverage: [])
+    check(
+      labels.first?.text == "Revised" && labels.last?.isHidden == true,
+      "leading heading retained old text")
+    check(item.backButtonTitle == nil && item.title == "Revised", "stale Back title")
+    snap.chromes[20] = original
+    snap.store.texts[key] = "Detail"
+    session.applyNavigationChrome(changed: true, coverage: [])
+    check(
+      item.titleView == nil && item.title == "Detail" && item.leftBarButtonItems == buttons,
+      "centered title did not return")
   }
 
   static func checkTitles(_ session: SessionView, _ bar: UINavigationBar, _ item: UINavigationItem)
@@ -411,7 +452,7 @@ extension ChromeBarItemsMain {
     let prePushSnap = Snapshot()
     prePushSnap.kids[91] = [92]
     prePushSnap.chromes[90] = ExactSceneChrome(
-      node: 90, bar: 1, mode: 1, large: 0, scroll: 0, header: 91)
+      node: 90, bar: 1, mode: 1, title_mode: 0, scroll: 0, header: 91)
     prePushSnap.chromeItems[92] = ExactSceneChromeItem(
       node: 92, route: 90, header: 91, ordinal: 0, flags: 1)
     prePushSnap.store.texts[(UInt64(SceneTable.chromeitem.rawValue) << 32) | 92] = "4:Save0:0:"
@@ -427,7 +468,7 @@ extension ChromeBarItemsMain {
     session.applyNavigationChrome(changed: true, coverage: [])
     check(item.standardAppearance === previous, "an unchanged title rewrote its appearance")
     snap.chromes[20]?.mode = 2
-    snap.chromes[20]?.large = 1
+    snap.chromes[20]?.title_mode = 1
     snap.chromes[20]?.title_weight = 700
     session.applyNavigationChrome(changed: true, coverage: [])
     let key = (UInt64(SceneTable.chrome.rawValue) << 32) | 20
@@ -444,13 +485,13 @@ extension ChromeBarItemsMain {
       }
     }
     // Transition directly from a non-empty blank large title to inline mode.
-    snap.chromes[20]?.large = 0
+    snap.chromes[20]?.title_mode = 0
     session.applyNavigationChrome(changed: true, coverage: [])
     if #available(iOS 26, *) {
       check(item.largeTitle == nil, "clearing large title must drop blank largeTitle")
     }
     // Restore a non-empty blank large title, then transition directly to a visible large title.
-    snap.chromes[20]?.large = 1
+    snap.chromes[20]?.title_mode = 1
     snap.store.texts[key] = "\u{00A0}"
     session.applyNavigationChrome(changed: true, coverage: [])
     if #available(iOS 26, *) {
@@ -475,7 +516,7 @@ extension ChromeBarItemsMain {
       let inlineSettings = try! JSONDecoder().decode(
         ArrangementSettings.self,
         from: Data("{\"pane-layout\":\"horizontal\",\"title-display\":\"inline\"}".utf8))
-      snap.chromes[20]?.large = 0
+      snap.chromes[20]?.title_mode = 0
       snap.store.texts[key] = "\u{00A0}"
       session.applyNavigationChrome(changed: true, coverage: [])
       check(
@@ -514,7 +555,7 @@ extension ChromeBarItemsMain {
     check(
       item.scrollEdgeAppearance?.backgroundEffect == nil, "styled edge stopped being transparent")
     snap.chromes[20]?.mode = 0
-    snap.chromes[20]?.large = 0
+    snap.chromes[20]?.title_mode = 0
     snap.chromes[20]?.title_weight = 0
     snap.chromes[20]?.subtitle = 0
     session.applyNavigationChrome(changed: true, coverage: [])
@@ -527,5 +568,6 @@ extension ChromeBarItemsMain {
         && item.scrollEdgeAppearance == nil && item.compactScrollEdgeAppearance == nil,
       "clearing heading weight kept a styled appearance")
     checkButtonOwners()
+    checkLeadingTitle(session, snap, item)
   }
 }

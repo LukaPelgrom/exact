@@ -8,19 +8,20 @@ import { RouteNode, routeCSS, routeMedia } from '../routes-hostless.mjs';
 import { documentFor } from '../routes-publication.mjs';
 import { runner } from '../routed-turn-differential/run.mjs';
 import { once } from '../support/differential.mjs';
+import { routeSource } from '../support/route-scripts.mjs';
 import { mounted, pushOnly, scalar, tabs } from './forward-fallback.mjs';
 
-const twoTabs = once(once(tabs, '  action item\n', `  action more
+const twoTabs = once(once(tabs, '  action item:\n', `  action more:
     nav = push(nav, path("item", top(nav).id))
-  action changeParent
+  action changeParent:
     nav = replace(nav, "/b")
-  action item
-`), '      for tab in nav.tabs key=tab.name', `      button press=more testId="more"
+  action item:
+`), '      for tab in nav.tabs key=tab.name', `      button press=more testId="more":
         text "Push"
-      button press=changeParent testId="change-parent"
+      button press=changeParent testId="change-parent":
         text "Replace"
       for tab in nav.tabs key=tab.name`);
-const tabScroll = once(twoTabs, '      for tab in nav.tabs key=tab.name', `      column height=40 overflow-y="auto"
+const tabScroll = once(twoTabs, '      for tab in nav.tabs key=tab.name', `      column height=40 overflow-y="auto":
         text "Scroll" height=80
       for tab in nav.tabs key=tab.name`);
 
@@ -91,7 +92,7 @@ async function carrier(mode, fixture = 'scalar', mutate) {
     listeners.clear();
     const html = await readFile(join(site, documentFor(table, location.pathname).document), 'utf8');
     const scripts = [...html.matchAll(/<script>([\s\S]*?)<\/script>/g)].map(match => match[1]);
-    script = scripts.pop();
+    script = routeSource(site, html)?.source ?? scripts.pop();
     assert.ok(script, 'published route script');
     const document = {
       head:{insertAdjacentHTML(){}}, activeElement:null,
@@ -106,7 +107,8 @@ async function carrier(mode, fixture = 'scalar', mutate) {
       MutationObserver: class { observe() {} disconnect() {} takeRecords(){return [];} },
       getComputedStyle:() => ({visibility:'visible'}),
     });
-    context.self = context;
+    document.scrollingElement = body;
+    context.self = context.window = context;
     const arrays = vm.runInContext('Array.prototype', context);
     for (const name of ['findLastIndex', 'some']) {
       const search = arrays[name];
@@ -254,7 +256,7 @@ for (const mode of ['release', 'development']) {
   });
 
   test(`only several roots select the other-tab URL lookup (${mode})`, async () => {
-    const urlLookup = "out.tabs.find(t=>t[0]!==out.tab&&t[1].at(-1)?.[2]===d.url)";
+    const urlLookup = "out.tabs.find(t=>t[1].at(-1)?.[2]===d.url)";
     assert.ok(!(await carrier(mode, 'mounted')).script().includes(urlLookup), 'one root ships no other-tab URL lookup');
     assert.ok((await carrier(mode, 'twoTabs')).script().includes(urlLookup), 'two roots select the other-tab URL lookup');
   });

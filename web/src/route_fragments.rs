@@ -103,21 +103,11 @@ fn fragment_sources(
 ) -> Option<FragmentSources> {
     use exact_plan::{Opcode as O, Stdlib as F, StrId};
     let mut output = FragmentSources::default();
-    let mut stack = Some(FragmentStack::default());
-    let mut joins = BTreeMap::<usize, FragmentStack>::new();
-    for op in exact_plan::bytecode::instructions(plan.code(code)) {
-        let op = op.ok()?;
-        if let Some(incoming) = joins.remove(&op.pc) {
-            if let Some(stack) = &mut stack {
-                stack.join(incoming)?;
-            } else {
-                stack = Some(incoming);
-            }
-        }
-        let Some(current) = &mut stack else { continue };
+    let ops = exact_plan::bytecode::instructions(plan.code(code)).map(Result::ok);
+    let complete = super::forward(ops, FragmentStack::join, |current, op| {
         let id = op.args[0] as u32;
         let values = &mut current.values;
-        let (arity, produces) = plan.stack_effect(&op)?;
+        let (arity, produces) = plan.stack_effect(op)?;
         let result = match op.op {
             O::Str => Some(FragmentSources::raw(plan.str(StrId(id)).contains('#'))),
             O::LoadSlot => Some(FragmentSources {
@@ -138,11 +128,11 @@ fn fragment_sources(
             | O::Map => Some(FragmentSources::raw(true)),
             O::BindLocal => {
                 current.locals.push(values.pop()?);
-                continue;
+                return Some(());
             }
             O::DropLocal => {
                 current.locals.pop()?;
-                continue;
+                return Some(());
             }
             O::LoadLocal => Some(current.locals.get(id as usize)?.clone()),
             O::StoreSlot => {
@@ -150,14 +140,13 @@ fn fragment_sources(
                 if destination == Some(id) {
                     output.extend(value);
                 }
-                continue;
+                return Some(());
             }
             O::Return => {
                 if destination.is_none() {
                     output.extend(values.pop()?);
                 }
-                stack = None;
-                continue;
+                return Some(());
             }
             O::Call => match F::from_wire(id as u8)? {
                 F::EncodeURIComponent | F::EncodeRouteSegment => Some(FragmentSources::default()),
@@ -188,26 +177,7 @@ fn fragment_sources(
             }
             values.push(result);
         }
-        if matches!(
-            op.op,
-            O::Jump | O::JumpIfFalse | O::JumpIfNone | O::Map | O::Filter
-        ) {
-            let target = id as usize;
-            if target <= op.pc {
-                return None;
-            }
-            if let Some(incoming) = joins.get_mut(&target) {
-                incoming.join(current.clone())?;
-            } else {
-                joins.insert(target, current.clone());
-            }
-        }
-        if matches!(op.op, O::Jump | O::Map | O::Filter) {
-            stack = None;
-        }
-    }
-    if !joins.is_empty() {
-        return None;
-    }
-    Some(output)
+        Some(())
+    })?;
+    complete.then_some(output)
 }

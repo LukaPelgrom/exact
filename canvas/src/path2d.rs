@@ -175,15 +175,15 @@ impl Path2d {
         let _ = self.add_path_with_transformation(path, &Matrix::IDENTITY);
     }
 
-    /// `addPath(path, transform)`: its segments through `transform`; a
-    /// non-finite matrix is a `TypeError`, as the dictionary's conversion is.
+    /// `addPath(path, transform)` adds the transformed segments only when
+    /// every matrix entry is finite.
     pub fn add_path_with_transformation(
         &self,
         path: &Path2d,
         m: &Matrix,
     ) -> Result<(), DomException> {
         if !m.operands().iter().all(|v| v.is_finite()) {
-            return throw("TypeError", "The matrix has non-finite entries.");
+            return Ok(());
         }
         let transform = segment_transform(*m);
         let push_seg = |d: &mut PathData, s: PathSeg| {
@@ -297,7 +297,6 @@ impl Path2d {
         h: f64,
         radii: &[Radius],
     ) -> Result<(), DomException> {
-        finite!(x, y, w, h);
         if radii.is_empty() || radii.len() > 4 {
             return throw(
                 "RangeError",
@@ -307,6 +306,7 @@ impl Path2d {
                 ),
             );
         }
+        finite!(x, y, w, h);
         for r in radii {
             finite!(r.x, r.y);
             if r.x < 0.0 || r.y < 0.0 {
@@ -379,14 +379,14 @@ impl Path2d {
     /// `arcTo(x1, y1, x2, y2, radius)`.
     pub fn arc_to(&self, x1: f64, y1: f64, x2: f64, y2: f64, r: f64) -> Result<(), DomException> {
         finite!(x1, y1, x2, y2, r);
-        let mut d = self.d();
-        d.ensure(x1, y1);
         if r < 0.0 {
             return throw(
                 "IndexSizeError",
                 format!("The radius provided ({r}) is negative."),
             );
         }
+        let mut d = self.d();
+        d.ensure(x1, y1);
         let p0 = d.subpath.map(|s| s.1).unwrap_or((0.0, 0.0));
         match geom::arc_to_stack(p0, (x1, y1), (x2, y2), r) {
             None => d.line_to(x1, y1),

@@ -1,6 +1,7 @@
 //! Bind a height handle to the same mounted owner for layout and release.
 use crate::{terminal_menus::Occurrence, CoreEngine, DataPath, TerminalCompanion};
 use exact_core::SlotId;
+use exact_core_plan::{node_bindings, BindingKey};
 use exact_scene::Snapshot;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -30,15 +31,14 @@ where
             return None;
         }
         let handle = companion.mounted(scene, node)?;
-        let session = self.session.as_ref()?;
-        let reader = session.reader();
-        let handle_slot = self.view.numbers.resolve(&reader, node)?;
-        let site = self
-            .view
-            .sites
-            .site(session.core(), handle_slot)?
-            .1
-            .declaration;
+        let (session, handle_slot) = self.mounted_node(node)?;
+        let declaration = |slot| {
+            self.view
+                .sites
+                .site(session.core(), slot)
+                .map(|(_, site)| site.declaration)
+        };
+        let site = declaration(handle_slot)?;
         let slot = session.height_owner(handle_slot)?;
         let owner_node = self.view.numbers.held(slot)?;
         let name = companion.nodes.get(&owner_node)?.id.as_deref()?;
@@ -47,30 +47,14 @@ where
                 || !std::iter::successors(scene.parent(node), |&id| scene.parent(id))
                     .any(|id| id == n)
         })?;
-        if owner.node != owner_node
-            || session
-                .handler(handle_slot, exact_plan::EventKind::Heightrelease)
-                .is_none()
-        {
+        if owner.node != owner_node {
             return None;
         }
-        let root = self.view.sites.site(session.core(), slot)?.1.declaration;
-        let transition = self
-            .plan
-            .node(exact_plan::NodesId(root))
-            .bindings
-            .iter()
-            .find_map(|id| {
-                let b = self.plan.binding(id);
-                if b.kind != exact_plan::BindingKind::Style
-                    || b.id != exact_schema::StyleId::Transition as u16
-                {
-                    return None;
-                }
-                let id =
-                    exact_core_plan::direct(&self.plan.code_at(b.expr), exact_plan::Opcode::Str)?;
-                Some(self.plan.str(exact_plan::StrId(id)).to_owned())
-            });
+        session.handler(handle_slot, exact_plan::EventKind::Heightrelease)?;
+        let root = self.plan.node(exact_plan::NodesId(declaration(slot)?));
+        let transition = node_bindings(&self.plan, &root)
+            .filter(|b| b.is_style(exact_schema::StyleId::Transition))
+            .find_map(|b| b.direct_text(&self.plan).map(str::to_owned));
         Some(Binding {
             handle,
             owner,

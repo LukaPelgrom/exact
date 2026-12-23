@@ -1,0 +1,19 @@
+check = "cargo test -p exact-apple-tool --test navigation_phase -- --ignored --nocapture --test-threads=1 viewport_work::duo_navigation:: viewport_work::native_views::"
+hourly_seconds = 1491.0
+
+exclusive = ["simulator", "cache:apple-session"]
+simulator_slots = 1
+
+prebuilt = ["cache:apple-simulator"]
+
+gate = false
+daily = true
+platform = "macos"
+
+package = "exact-apple-tool"
+
+paths = ["apple", "scene", "engine", "apps/duo-lab"]
+
+requires = ["xcrun --find simctl", "xcrun --find xcodebuild"]
+
+reason = "Check Duo Lab pages, bars, edges, keyboards, popovers and embedded views against UIKit. Both modules pick up a new presentation by its name."

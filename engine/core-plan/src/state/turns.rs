@@ -1,10 +1,16 @@
 //! The session's turns on its core: its layout turns, the host's publication, and the
 //! core's records of its transactions.
+include!("../../../core/src/forward.rs");
+
 use super::{ActionIntents, Demand, Session, State};
 use crate::host_facts::HostFacts;
+use crate::live_time::TimeContext;
 use alloc::{borrow::ToOwned, string::String, vec::Vec};
 use exact_core::layout_seam::Constraints;
-use exact_core::{CoreSession, SlotId};
+use exact_core::{
+    style_ir::BodyFont, CoreFault, CoreSession, CoreVerdict, HostPublication, RefusalCause, SlotId,
+    Turn,
+};
 use exact_core_data::viewport::Sample;
 use exact_core_eval::routes::ViewportGeometry;
 use exact_plan::{Plan, SlotsId, Value};
@@ -40,41 +46,41 @@ pub(super) fn refresh_rows(rows: &[usize]) -> ActionIntents {
 }
 
 impl<const DATA: bool, const SELECT: u32> Session<DATA, SELECT> {
-    /// Take the layout release queue at shutdown, leaving the session ready to drop.
-    pub fn take_layout_retirement(&mut self) -> Option<exact_core::layout_seam::LayoutRetirement> {
-        self.core.take_layout_retirement()
+    forward_methods! { Session;
+        /// Take the layout release queue at shutdown, leaving the session ready to drop.
+        pub fn take_layout_retirement(&mut self) -> Option<exact_core::layout_seam::LayoutRetirement>;
+        /// The reservation bounds for this session's turns.
+        pub fn limits(&mut self) -> &mut exact_core::journal::Limits;
+        /// Opt-in native button caption sizing policy (`LLP 1258.003` D1).
+        pub fn set_native_button_sizing(&mut self, enabled: bool);
+        /// Bump the layout driver's environment revision (Dynamic Type, Bold Text,
+        /// locale, or registered fonts changed) so cached text runs re-shape.
+        pub fn set_layout_env_revision(&mut self, rev: u64);
+        #[cfg(exact_button_metrics)]
+        pub fn replace_button_metrics(
+            &mut self,
+            next: alloc::rc::Rc<exact_core::layout_seam::ButtonMetrics>,
+        ) -> Result<(), CoreVerdict>;
+        #[cfg(exact_host_appkit)]
+        pub fn remeasure_text(&mut self) -> Result<(), CoreVerdict>;
+        /// Constrain every root to a new viewport in one layout turn.
+        pub fn resize_roots(
+            &mut self,
+            roots: &[SlotId],
+            space: Constraints,
+        ) -> Result<(), CoreVerdict>;
+        pub fn reader(&self) -> exact_core::scene_delta::ReaderProjection;
+        pub fn take_revision(&mut self) -> Option<exact_core::scene_delta::PublishedRevision>;
+        pub fn acknowledge(&mut self, epoch: u64) -> Result<(), CoreFault>;
+        /// Give back what a bulk revision grew the pending delta's records to, once it is
+        /// taken.
+        pub fn release_records(&mut self);
     }
-    /// The reservation bounds for this session's turns.
-    pub fn limits(&mut self) -> &mut exact_core::journal::Limits {
-        self.core.limits()
-    }
+
     pub fn core(&self) -> &CoreSession {
         &self.core
     }
-    /// Opt-in native button caption sizing policy (`LLP 1258.003` D1).
-    pub fn set_native_button_sizing(&mut self, enabled: bool) {
-        self.core.set_native_button_sizing(enabled);
-    }
-    /// Opt-in font-size intrinsic sizing for standalone `symbol:` images on path-drawing hosts.
-    pub fn set_portable_symbols(&mut self, enabled: bool) {
-        self.core.set_portable_symbols(enabled);
-    }
-    /// Bump the layout driver's environment revision (Dynamic Type, Bold Text,
-    /// locale, or registered fonts changed) so cached text runs re-shape.
-    pub fn set_layout_env_revision(&mut self, rev: u64) {
-        self.core.set_layout_env_revision(rev);
-    }
-    #[cfg(exact_button_metrics)]
-    pub fn replace_button_metrics(
-        &mut self,
-        next: alloc::rc::Rc<exact_core::layout_seam::ButtonMetrics>,
-    ) -> Result<(), exact_core::CoreVerdict> {
-        self.core.replace_button_metrics(next)
-    }
-    #[cfg(exact_host_appkit)]
-    pub fn remeasure_text(&mut self) -> Result<(), exact_core::CoreVerdict> {
-        self.core.remeasure_text()
-    }
+
     /// The mounted ancestor a height handle can resize, checked again
     /// when a queued gesture arrives.
     pub fn height_owner(&self, handle: SlotId) -> Option<SlotId> {
@@ -120,22 +126,10 @@ impl<const DATA: bool, const SELECT: u32> Session<DATA, SELECT> {
         (style.border_box && points.is_finite() && points >= 0.).then_some(owner)
     }
 
-    pub fn present_height(
-        &mut self,
-        id: SlotId,
-        height: Option<f32>,
-    ) -> Result<(), exact_core::CoreVerdict> {
+    pub fn present_height(&mut self, id: SlotId, height: Option<f32>) -> Result<(), CoreVerdict> {
         self.core.turn(|turn| turn.present_height(id, height))
     }
 
-    /// Constrain every root to a new viewport in one layout turn.
-    pub fn resize_roots(
-        &mut self,
-        roots: &[SlotId],
-        space: Constraints,
-    ) -> Result<(), exact_core::CoreVerdict> {
-        self.core.resize_roots(roots, space)
-    }
     /// Set or clear host-reported container bounds (in points) for a presented modal group
     /// (`modal_group != 0`), re-applying modal pane layout constraints in one turn (`P1`).
     /// Passing `None` clears the override and restores authored pane styles.
@@ -145,7 +139,7 @@ impl<const DATA: bool, const SELECT: u32> Session<DATA, SELECT> {
         &mut self,
         modal_group: u32,
         bounds: Option<(f32, f32)>,
-    ) -> Result<bool, exact_core::CoreVerdict> {
+    ) -> Result<bool, CoreVerdict> {
         if modal_group == 0 || self.plan.router.is_none() {
             return Ok(false);
         }
@@ -154,9 +148,9 @@ impl<const DATA: bool, const SELECT: u32> Session<DATA, SELECT> {
                 let Some(c) =
                     Constraints::from_points(w, h).filter(|c| c.width > 0 && c.height > 0)
                 else {
-                    return Err(exact_core::CoreVerdict::Refused(
-                        exact_core::RefusalCause::Fault(exact_core::CoreFault::InvalidPlan),
-                    ));
+                    return Err(CoreVerdict::Refused(RefusalCause::Fault(
+                        CoreFault::InvalidPlan,
+                    )));
                 };
                 Some((c.width, c.height))
             }
@@ -201,8 +195,8 @@ impl<const DATA: bool, const SELECT: u32> Session<DATA, SELECT> {
         &mut self,
         roots: &[SlotId],
         space: Constraints,
-        body: exact_core::style_ir::BodyFont,
-    ) -> Result<(), exact_core::CoreVerdict> {
+        body: BodyFont,
+    ) -> Result<(), CoreVerdict> {
         self.resize_sample(
             roots,
             space,
@@ -211,16 +205,14 @@ impl<const DATA: bool, const SELECT: u32> Session<DATA, SELECT> {
         )
         .map_err(|error| match error {
             super::ActionError::Core(verdict) => verdict,
-            _ => exact_core::CoreVerdict::Refused(exact_core::RefusalCause::Fault(
-                exact_core::CoreFault::InvalidPlan,
-            )),
+            _ => CoreVerdict::Refused(RefusalCause::Fault(CoreFault::InvalidPlan)),
         })
     }
     pub fn resize_sample(
         &mut self,
         roots: &[SlotId],
         space: Constraints,
-        body: exact_core::style_ir::BodyFont,
+        body: BodyFont,
         points: [f32; 2],
     ) -> Result<(), super::ActionError> {
         self.resize_sample_using(roots, space, body, points, |_| Ok(()))
@@ -230,9 +222,9 @@ impl<const DATA: bool, const SELECT: u32> Session<DATA, SELECT> {
         &mut self,
         roots: &[SlotId],
         space: Constraints,
-        host: exact_core::style_ir::BodyFont,
+        host: BodyFont,
         points: [f32; 2],
-        change: impl FnOnce(&mut exact_core::Turn<'_>) -> Result<(), exact_core::CoreFault>,
+        change: impl FnOnce(&mut Turn<'_>) -> Result<(), CoreFault>,
     ) -> Result<(), super::ActionError> {
         let width = (space.width / 64).max(0) as u32;
         let split = self
@@ -273,7 +265,7 @@ impl<const DATA: bool, const SELECT: u32> Session<DATA, SELECT> {
         &mut self,
         roots: &[SlotId],
         space: Constraints,
-        host: exact_core::style_ir::BodyFont,
+        host: BodyFont,
         viewport_sample: Sample,
         env: Option<exact_core::layout_seam::LayoutEnv>,
         split_geom: Option<ViewportGeometry>,
@@ -298,13 +290,13 @@ impl<const DATA: bool, const SELECT: u32> Session<DATA, SELECT> {
         &mut self,
         roots: &[SlotId],
         space: Constraints,
-        host: exact_core::style_ir::BodyFont,
+        host: BodyFont,
         split_geom: Option<ViewportGeometry>,
         next_sample: impl FnOnce(Sample) -> Sample,
-        change: impl FnOnce(&mut exact_core::Turn<'_>) -> Result<(), exact_core::CoreFault>,
+        change: impl FnOnce(&mut Turn<'_>) -> Result<(), CoreFault>,
     ) -> Result<(), super::ActionError> {
         let body = self.state.effective(host)?;
-        let edit = move |turn: &mut exact_core::Turn<'_>| {
+        let edit = move |turn: &mut Turn<'_>| {
             change(turn)?;
             turn.set_body_font(roots, body)?;
             roots
@@ -481,7 +473,7 @@ impl<const DATA: bool, const SELECT: u32> Session<DATA, SELECT> {
         let next_ctx = state
             .live_times
             .as_ref()
-            .map(|_| crate::live_time::TimeContext::from_host_facts(&next));
+            .map(|_| TimeContext::from_host_facts(&next));
         let (locale, previous) = state.stage_host_facts::<DATA>(&self.plan, Some(next));
         let mut intents = match &state.data {
             Some(data) if previous.is_some() => refresh_rows(data.host_fact_rows()),
@@ -520,10 +512,7 @@ impl<const DATA: bool, const SELECT: u32> Session<DATA, SELECT> {
     }
 
     /// Update `<time datetime=...>` wall-clock and locale context in a presentation turn.
-    pub fn set_time_context(
-        &mut self,
-        next_ctx: crate::live_time::TimeContext,
-    ) -> Result<bool, super::ActionError> {
+    pub fn set_time_context(&mut self, next_ctx: TimeContext) -> Result<bool, super::ActionError> {
         self.stage_live_times(Some(&next_ctx))
     }
 
@@ -533,10 +522,7 @@ impl<const DATA: bool, const SELECT: u32> Session<DATA, SELECT> {
         Ok(Vec::new())
     }
 
-    fn stage_live_times(
-        &mut self,
-        next: Option<&crate::live_time::TimeContext>,
-    ) -> Result<bool, super::ActionError> {
+    fn stage_live_times(&mut self, next: Option<&TimeContext>) -> Result<bool, super::ActionError> {
         let Some(times) = self.state.as_mut().and_then(|s| s.live_times.as_mut()) else {
             return Ok(false);
         };
@@ -557,18 +543,18 @@ impl<const DATA: bool, const SELECT: u32> Session<DATA, SELECT> {
     /// Freeze the reader for a host revision just taken.
     pub fn taken(
         &mut self,
-        host: &mut exact_core::HostPublication,
+        host: &mut HostPublication,
         revision: Option<u64>,
-    ) -> Result<(), exact_core::CoreFault> {
+    ) -> Result<(), CoreFault> {
         host.taken(&mut self.core, revision)
     }
     /// Settle the host's receipt for the revision in flight: present it, or recover.
     pub fn settle_receipt(
         &mut self,
-        host: &mut exact_core::HostPublication,
+        host: &mut HostPublication,
         revision: u64,
         present: bool,
-    ) -> Result<(), exact_core::CoreFault> {
+    ) -> Result<(), CoreFault> {
         host.settle(&mut self.core, revision, present)
     }
     /// Append a line to the session's journal buffer.
@@ -576,20 +562,6 @@ impl<const DATA: bool, const SELECT: u32> Session<DATA, SELECT> {
         self.journal.push(line);
     }
 
-    pub fn reader(&self) -> exact_core::scene_delta::ReaderProjection {
-        self.core.reader()
-    }
-    pub fn take_revision(&mut self) -> Option<exact_core::scene_delta::PublishedRevision> {
-        self.core.take_revision()
-    }
-    pub fn acknowledge(&mut self, epoch: u64) -> Result<(), exact_core::CoreFault> {
-        self.core.acknowledge(epoch)
-    }
-    /// Give back what a bulk revision grew the pending delta's records to, once it is
-    /// taken.
-    pub fn release_records(&mut self) {
-        self.core.release_records();
-    }
     /// Forget the core's record of every settled transaction but the last refusal's, which
     /// the core reports as its status: what a host that forgets the turns it has read leaves.
     pub fn forget_outcomes(&mut self) {

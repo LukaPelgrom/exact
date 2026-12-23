@@ -29,14 +29,17 @@ pub(super) fn mounted(
     Ok(widget)
 }
 
-pub(super) fn screen() -> RemoteRegion {
-    let manifest = demo::demo_manifest();
+pub(super) fn remote_region(manifest: exact_sdui_server::EnvelopeManifest) -> RemoteRegion {
     RemoteRegion::new(
         SubArenaId(1),
         manifest.envelope_digest(),
         manifest.components.into_iter().map(|c| c.name),
         manifest.server_actions,
     )
+}
+
+pub(super) fn screen() -> RemoteRegion {
+    remote_region(demo::demo_manifest())
 }
 
 pub(super) fn clicks(feed: &RemoteRegion, component: &str, slot: &str) -> f64 {

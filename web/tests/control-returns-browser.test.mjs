@@ -118,7 +118,7 @@ function publish(name, mode, source) {
   }
   return {url:new URL('/' + name + '-' + mode, server.url).href};
 }
-// A fragment publication inside a host document the test writes (web/README.md, embedding).
+// A fragment publication inside a host document the test writes (web/REFERENCE.md, embedding).
 function publishFragment(name, mode, source, host) {
   const app = join(root, name + '-' + mode);
   const out = join(app, 'site');

@@ -51,7 +51,7 @@ private final class BarScreen: ScreenController, BarOwner {
   #if BACK_GUARDS
     private typealias BarStackBase = GuardedNavigationController
   #else
-    private typealias BarStackBase = UINavigationController
+    private typealias BarStackBase = RouteStack
   #endif
 
   @MainActor func makeSystemBarStack(_ host: SessionView, _ outlet: UInt32)

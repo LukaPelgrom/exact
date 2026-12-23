@@ -2,10 +2,11 @@
 //! script so an installed CLI never searches the app for executable tooling.
 
 use super::{usage, Diagnostic, DistributionProfile, Outcome, ReleasePlatform, Request};
-use exact_diag::ids;
+use exact_diag::{ids, Applicability, Fix};
 use serde_json::{json, Value};
+use std::io::Write;
 use std::path::Path;
-use std::process::Command;
+use std::process::{Command, Stdio};
 
 const HANDOFF: &str = include_str!("../../../toolchain/expo_handoff.py");
 const PUBLISHER: &str = include_str!("../../../toolchain/mobile_release.py");
@@ -100,30 +101,40 @@ pub(super) fn export(
     if !inspect && !plan && out.trim().is_empty() {
         return usage("Supply a fresh --out directory for local export.");
     }
+    let unpublished = |message: String| {
+        Diagnostic::new(ids::BUILD_PRODUCER_UNAVAILABLE, message)
+            .lost("No store package was published.")
+    };
+    let refuse = |message: String| Outcome::refused(vec![unpublished(message)]);
+    if let (true, "ios", Some(input), false) = (cfg!(windows), host, worker, inspect || plan) {
+        let mut argv = vec!["exact", "build", "ios", "--release", "--plan"];
+        argv.extend(["--profile", profile.as_str(), "--store-input", input]);
+        argv.extend(["--expect", &approval]);
+        let title = "Check the approved archive on Windows without exporting it";
+        let needs_mac = unpublished("Export the iOS archive on macOS with Xcode.".into());
+        let check = Fix::command(title, Applicability::None, argv);
+        return Outcome::refused(vec![needs_mac.fix(check)]);
+    }
     let check = super::super::check::check_source(request, "app.contract", false, None);
     if exact_op::Verdict::of(&check.findings, request.flag("strict")) != exact_op::Verdict::Pass {
         return Outcome::refused(check.findings);
     }
-    let refuse = |message: String| {
-        Outcome::refused(vec![Diagnostic::new(
-            ids::BUILD_PRODUCER_UNAVAILABLE,
-            message,
-        )
-        .lost("No store package was published.")])
-    };
     let output = (|| -> std::io::Result<_> {
         let mut cmd = Command::new("python3");
-        cmd.current_dir(&request.cwd).args(["-I", "-B", "-c"]);
+        cmd.current_dir(&request.cwd).args(["-I", "-B"]);
         // Load only the two shipped modules, even when the app has files of the same name.
         let scripts;
+        // The publisher is longer than a Windows command line, so Python reads it from stdin.
+        let mut script = PUBLISHER;
         if eas.is_some() {
+            script = "";
             scripts = tempfile::tempdir()?;
             std::fs::write(scripts.path().join("mobile_release.py"), PUBLISHER)?;
             std::fs::write(scripts.path().join("expo_handoff.py"), HANDOFF)?;
-            cmd.arg("import sys; sys.path.insert(0, sys.argv.pop(1)); import expo_handoff; expo_handoff.cli()")
+            cmd.arg("-c").arg("import sys; sys.path.insert(0, sys.argv.pop(1)); import expo_handoff; expo_handoff.cli()")
                 .arg(scripts.path());
         } else {
-            cmd.arg(PUBLISHER);
+            cmd.arg("-");
         }
         cmd.arg(host).arg(root).arg(&approval).args([
             out,
@@ -134,15 +145,20 @@ pub(super) fn export(
             cmd.arg(policy)
                 .arg(if replay { "handoff" } else { "worker" });
         } else {
-            cmd.arg(if inspect {
-                "inspect"
-            } else if plan {
-                "plan"
-            } else {
-                "export"
+            cmd.arg(match (inspect, plan) {
+                (true, _) => "inspect",
+                (_, true) => "plan",
+                _ => "export",
             });
         }
-        cmd.output()
+        let piped = Stdio::piped;
+        let mut child = cmd.stdin(piped()).stdout(piped()).stderr(piped()).spawn()?;
+        // A Python that exits early reports its own reason on stderr.
+        let _ = child
+            .stdin
+            .take()
+            .map(|mut to| to.write_all(script.as_bytes()));
+        child.wait_with_output()
     })();
     let output = match output {
         Ok(out) if out.status.success() => out,

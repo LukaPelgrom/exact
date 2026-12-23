@@ -5,17 +5,17 @@
 
 use crate::{build::select_for_plan, MacosAppConfig};
 pub use exact_apple_tool::admit::format_refusal_guidance;
-use exact_apple_tool::build::account_origin;
+use exact_apple_tool::build::{account_origin, clipboard::clipboard_writer, native_views::local};
+use exact_apple_tool::reject_if;
 use exact_core_plan::AdmissionSite;
-use exact_plan::{BindingsRow, EventKind, Plan};
+use exact_plan::Plan;
 use std::collections::BTreeSet;
 use std::path::Path;
 
 /// Check the complete AppKit presentation, including uses outside the candidate subtree.
 pub fn select_scroll_views(plan: &mut Plan, map: &contract::SourceMap) {
-    map.select_native_scroll_views(plan, "macos", |p, linked| {
-        check_macos_plan(p, map.compiled_app_root(), Some(map), false, linked)
-    });
+    let inspect = macos_checker(map.compiled_app_root(), Some(map), false);
+    map.select_native_scroll_views(plan, "macos", inspect);
 }
 
 /// One structured macOS target admission refusal with actionable guidance.
@@ -25,6 +25,14 @@ pub struct MacosAdmissionRefusal {
     pub sites: BTreeSet<AdmissionSite>,
     pub message: String,
     pub guidance: Option<String>,
+}
+
+pub(super) fn keyed(key: impl Into<String>, message: impl Into<String>) -> MacosAdmissionRefusal {
+    MacosAdmissionRefusal {
+        key: Some(key.into()),
+        message: message.into(),
+        ..Default::default()
+    }
 }
 
 pub fn admit_collection(compiled: &contract::CompiledCollection) -> Result<(), String> {
@@ -45,27 +53,20 @@ pub(crate) fn collection_product(
     let plan = collection.plan();
     let selected = select_for_plan(plan, &config, false);
     let name = &collection.declaration().name;
-    if dir.join("app.ibc").is_file() {
-        return Err(format!(
-            "Remove bundled `app.ibc` from the macOS account collection `{name}`."
-        ));
-    }
-    if selected.multi_window
+    reject_if!(dir.join("app.ibc").is_file() =>
+        "Remove bundled `app.ibc` from the macOS account collection `{name}`.");
+    reject_if!(selected.multi_window
         || selected.workspace
         || selected.keep_running
         || selected.accessory
-        || crate::launches_documents(&contract::Manifest::read(dir)?.json)
-    {
-        return Err(format!("The macOS account collection `{name}` supports one window. Remove new window links, window commands, workspaces and document windows. Leave keepRunning and accessory off."));
-    }
-    if dir.join("delivery.json").exists()
+        || crate::launches_documents(&contract::Manifest::read(dir)?.json) =>
+        "The macOS account collection `{name}` supports one window. Remove new window links, window commands, workspaces and document windows. Leave keepRunning and accessory off.");
+    reject_if!(dir.join("delivery.json").exists()
         || dir.join("app.ts").exists()
         || config.store
-        || crate::build::app_has_worlds(dir)?
-    {
-        return Err(format!("Remove delivery.json, app.ts, worlds and host.macos.store from the macOS account collection `{name}`."));
-    }
-    if selected.native_events
+        || crate::build::app_has_worlds(dir)? =>
+        "Remove delivery.json, app.ts, worlds and host.macos.store from the macOS account collection `{name}`.");
+    reject_if!(selected.native_events
         || selected.host_commands
         || selected.custom_fonts
         || selected.archive_plan.ibex_carrier
@@ -73,128 +74,20 @@ pub(crate) fn collection_product(
         || selected.webview
         || selected.video
         || selected.menus
-        || selected.viewport
-    {
-        return Err(format!("The macOS account collection `{name}` supports plain text, input, buttons and lists. Remove native controls and events, custom fonts, host commands, app sources, navigation bars, embedded pages, video, menus and viewport reads."));
-    }
+        || selected.viewport =>
+        "The macOS account collection `{name}` supports plain text, input, buttons and lists. Remove native controls and events, custom fonts, host commands, app sources, navigation bars, embedded pages, video, menus and viewport reads.");
     exact_core_link::admit_ios_account(plan)?;
     Ok(Some(account))
 }
 
-fn admitted_keyframes(plan: &Plan, binding: &BindingsRow) -> bool {
-    use exact_core_plan::Declaration;
-    let supported = |d: &Declaration| match d {
-        Declaration::EmptyAnim(_) => true,
-        Declaration::KeyframeAnims(list) => (list.entries().iter())
-            .flat_map(|entry| entry.stops.iter())
-            .all(|s| s.scale.is_none() && s.background.is_none()),
-        _ => false,
-    };
-    let parse = exact_core_link::parse_style;
-    if let Some(value) = exact_core_plan::literal_value(plan, binding) {
-        return parse(plan, binding, &value).as_ref().is_some_and(supported);
-    }
-    exact_core_plan::guarded_forms::<{ exact_core_plan::GUARD_CALLS }>(plan, binding, parse)
-        .is_some_and(|forms| forms.iter().all(|(_, d)| supported(d)))
-}
-
-fn presentation_refusals(plan: &Plan, is_origin: bool) -> (Vec<MacosAdmissionRefusal>, bool) {
-    let mut out = Vec::new();
-    let mut report = |sites: BTreeSet<_>, key: &str, message: &str, repair: &str| {
-        if sites.is_empty() {
-            return false;
-        }
-        out.push(MacosAdmissionRefusal {
-            sites,
-            key: Some(key.into()),
-            message: message.into(),
-            guidance: Some(repair.into()),
-        });
-        true
-    };
-    report(
-        exact_core_plan::native_tables::listeners(plan, EventKind::Selectionchange)
-            .filter_map(|(id, node)| {
-                (node.node_type != exact_schema::NodeType::TextInput as u8
-                    && !exact_core_plan::selectable_text::<{ u32::MAX }>(plan, id))
-                .then_some(AdmissionSite::Node(id))
-            })
-            .collect(),
-        "handlers.event.selectionchange",
-        "selectionchange needs a text field or a selectable paragraph on macOS",
-        "Set user-select to text on a passive paragraph.",
-    );
-    if is_origin {
-        report(
-            exact_core_link::video_control_sites(plan).collect(),
-            "host.macos.video-controls",
-            "macOS Origin products do not yet present native video playback controls (`controls`)",
-            "set `controls=false` or remove `controls` in a macOS Origin app",
-        );
-    }
-    let mut wheels = BTreeSet::new();
-    for (index, node) in (0..).zip(plan.nodes.iter()) {
-        for (id, handler) in node.handlers.iter().map(|id| (id, plan.handler(id))) {
-            if handler.event == exact_plan::EventKind::Wheel
-                && exact_core_plan::wheel_consumption(plan, handler.action).is_none()
-            {
-                wheels.insert(AdmissionSite::Handler(exact_plan::NodesId(index), id));
-            }
-        }
-    }
-    report(
-        wheels,
-        "handlers.event.wheel",
-        "AppKit must decide whether to scroll before the wheel handler runs",
-        "move preventDefault() before any branch or leave the wheel passive",
-    );
-    let presses = report(
-        exact_core_link::press_feedback_bindings(plan).map(AdmissionSite::Binding).collect(),
-        "host.macos.press-feedback",
-        "macOS native host does not yet present tactile press feedback (`Table::PressFeedback`)",
-        "remove press-feedback styles (`-exact-press-opacity` / `:active` scale/opacity/background) or target iOS",
-    );
-    let animations = report(
-        exact_core_link::animation_bindings(plan)
-            .filter(|id| !admitted_keyframes(plan, &plan.binding(*id)))
-            .map(AdmissionSite::Binding)
-            .collect(),
-        "host.macos.keyframe-animations",
-        "macOS native host supports only opacity, translate and planar rotate tracks in CSS keyframe animations (`Table::KeyframeAnim`)",
-        "use opacity, translate or rotate keyframes with fixed timing choices or target iOS",
-    );
-    if exact_core_link::plan_uses_vectors(plan) {
-        let (_, issues) =
-            exact_vector::lower::lower_catalogue(plan, None, exact_vector::Catalogue::Uikit);
-        for issue in issues {
-            let node = exact_plan::NodesId(issue.site);
-            let site = issue.binding.map_or(AdmissionSite::Node(node), |id| {
-                AdmissionSite::NodeBinding(node, id)
-            });
-            out.push(MacosAdmissionRefusal {
-                sites: BTreeSet::from([site]),
-                key: Some("host.macos.vector".into()),
-                message: format!("macOS cannot draw this SVG ({}). {}", issue.what, issue.fix),
-                guidance: Some(issue.fix),
-            });
-        }
-    }
-    if is_origin && crate::select::uses_page_zoom(plan) {
-        out.push(MacosAdmissionRefusal {
-            key: Some(format!("command.{}", exact_core_plan::PAGE_ZOOM_COMMAND)),
-            message: "Page zoom requires a standalone AppKit session with window commands".into(),
-            ..Default::default()
-        });
-    }
-    (out, presses || animations)
+pub(super) fn granted(dir: &Path, name: &str) -> Result<bool, String> {
+    Ok(contract::Manifest::read(dir)?.json["grants"]
+        .as_array()
+        .is_some_and(|grants| grants.iter().any(|g| g == name)))
 }
 
 /// Checks whether `plan` at `app_dir` is admitted for native macOS without invoking Cargo or Swift.
-pub fn admit_plan(
-    plan: &Plan,
-    app_dir: &Path,
-    is_origin: bool,
-) -> Result<(), Vec<MacosAdmissionRefusal>> {
+pub fn admit_plan(plan: &Plan, app_dir: &Path, is_origin: bool) -> AdmissionResult {
     check_macos_plan(plan, app_dir, None, is_origin, true)
 }
 
@@ -205,11 +98,10 @@ pub(crate) fn check_list_placement(plan: &Plan, linked: bool) -> Result<(), Maco
     if linked || !exact_core_plan::lists::starts_at_end(plan) {
         return Ok(());
     }
-    Err(MacosAdmissionRefusal {
-        key: Some("list.window-policy".into()),
-        message: r#"Opening a list with scroll-start="end" requires a standalone AppKit product with list placement. Use scroll-start="start" in a shared host."#.into(),
-        ..Default::default()
-    })
+    Err(keyed(
+        "list.window-policy",
+        r#"Opening a list with scroll-start="end" requires a standalone AppKit product with list placement. Use scroll-start="start" in a shared host."#,
+    ))
 }
 
 pub(super) fn plan_refusals(
@@ -229,10 +121,8 @@ pub(super) fn plan_refusals(
             if !inactive_site(plan, id) {
                 let entry = refusals.entry(key.clone());
                 let r = entry.or_insert_with(|| MacosAdmissionRefusal {
-                    key: Some(key),
-                    message,
                     guidance: Some(repair.into()),
-                    ..Default::default()
+                    ..keyed(key, message)
                 });
                 r.sites.insert(AdmissionSite::Node(id));
             }
@@ -285,10 +175,47 @@ pub(super) fn plan_refusals(
             );
         }
     }
-    let (mut out, has_motion) = presentation_refusals(plan, is_origin);
+    let (presenters, has_motion) = exact_core_link::appkit_presenter_refusals(plan, is_origin);
+    let mut out: Vec<_> = presenters
+        .into_iter()
+        .map(|r| MacosAdmissionRefusal {
+            sites: r.sites,
+            guidance: Some(r.repair),
+            ..keyed(r.key, r.message)
+        })
+        .collect();
+    if exact_core_link::plan_uses_vectors(plan) {
+        let (_, issues) =
+            exact_vector::lower::lower_catalogue(plan, None, exact_vector::Catalogue::Uikit);
+        for issue in issues {
+            let node = exact_plan::NodesId(issue.site);
+            let site = issue.binding.map_or(AdmissionSite::Node(node), |id| {
+                AdmissionSite::NodeBinding(node, id)
+            });
+            out.push(MacosAdmissionRefusal {
+                sites: BTreeSet::from([site]),
+                key: Some("host.macos.vector".into()),
+                message: format!("macOS cannot draw this SVG ({}). {}", issue.what, issue.fix),
+                guidance: Some(issue.fix),
+            });
+        }
+    }
+    if is_origin && crate::select::uses_page_zoom(plan) {
+        out.push(keyed(
+            format!("command.{}", exact_core_plan::PAGE_ZOOM_COMMAND),
+            "Page zoom requires a standalone AppKit session with window commands",
+        ));
+    }
     out.extend(refusals.into_values());
+    if exact_core_plan::text_export_required(plan)
+        && (!granted(app_dir, "fs.write doc:/").unwrap_or(false) || is_origin)
+    {
+        out.push(keyed(
+            "command.saveFile.text",
+            "Export text with saveFile in a standalone Mac app with the fs.write doc:/ grant.",
+        ));
+    }
     if exact_core_plan::clipboard_writer_required(plan) {
-        use exact_apple_tool::build::clipboard::clipboard_writer;
         let result = if is_origin {
             let why =
                 "copyText requires a standalone AppKit product with the clipboard writer linked";
@@ -298,11 +225,7 @@ pub(super) fn plan_refusals(
                 .and_then(|m| clipboard_writer(plan, &m.json).map(|_| ()))
         };
         if let Err(message) = result {
-            out.push(MacosAdmissionRefusal {
-                key: Some("command.copyText".into()),
-                message,
-                ..Default::default()
-            });
+            out.push(keyed("command.copyText", message));
         }
     }
     if is_origin {
@@ -316,14 +239,14 @@ pub(super) fn plan_refusals(
         };
         let fix = "Omit `wakelock` or build a standalone AppKit app without a world.";
         out.push(MacosAdmissionRefusal {
-            key: Some("prop.wakelock".into()),
-            message,
             guidance: Some(fix.into()),
-            ..Default::default()
+            ..keyed("prop.wakelock", message)
         });
     }
     (out, has_motion)
 }
+
+type AdmissionResult<T = ()> = Result<T, Vec<MacosAdmissionRefusal>>;
 
 /// Check AppKit presentation even when shared engine diagnostics already explain a link refusal.
 pub fn check_macos_plan(
@@ -332,52 +255,91 @@ pub fn check_macos_plan(
     map: Option<&contract::SourceMap>,
     is_origin: bool,
     check_links: bool,
-) -> Result<(), Vec<MacosAdmissionRefusal>> {
-    let refusal = |message, node: Option<_>| MacosAdmissionRefusal {
-        sites: node.into_iter().map(AdmissionSite::Node).collect(),
-        message,
-        ..Default::default()
-    };
-    let general = |message| vec![refusal(message, None)];
-    let config = MacosAppConfig::load(app_dir).map_err(general)?;
-    config.validate_workspace(plan).map_err(general)?;
-    crate::resources::plan(app_dir).map_err(general)?;
-    crate::launch::sources(app_dir, &config.launch).map_err(general)?;
-    crate::reader::documents(plan, app_dir, is_origin).map_err(general)?;
-    exact_apple_tool::build::native_views::local::check_macos(plan, app_dir).map_err(|errors| {
-        errors
-            .into_iter()
-            .map(|e| refusal(e.message, e.node))
-            .collect::<Vec<_>>()
-    })?;
-    crate::calls::compile_mapped(plan, app_dir, map, &config, is_origin, false).map_err(general)?;
-    if config.store {
-        crate::calls::store_package(app_dir, &config, false).map_err(general)?;
-    }
-    let (mut refusals, has_motion_refusal) = plan_refusals(plan, app_dir, is_origin);
-    if check_links && !is_origin {
-        let selected = select_for_plan(plan, &config, false);
-        let linked = crate::links_optional::list_placement_prefix(&selected).is_some();
-        refusals.extend(check_list_placement(plan, linked).err());
-        if let Err(err) = exact_core_link::emit_appkit(
-            plan,
-            selected.archive_plan.images,
-            selected.archive_plan.tier2,
-            selected.native_hints || has_motion_refusal,
-            selected.scene_admission,
-        ) {
-            let raw = err.to_string();
-            let (key, guidance) = format_refusal_guidance(&raw);
-            let fix = guidance
-                .as_ref()
-                .map_or_else(String::new, |h| format!("; fix: {h}"));
-            refusals.push(MacosAdmissionRefusal {
-                sites: BTreeSet::new(),
-                key,
-                message: format!("exact-core-link did not admit plan whole: {raw}{fix}"),
-                guidance,
-            });
+) -> AdmissionResult {
+    macos_checker(app_dir, map, is_origin)(plan, check_links)
+}
+
+// Scroll selection changes only node kinds. Reuse the manifest and preflight
+// for one plan, then check workspace roles and product links on each variant.
+fn macos_checker<'a>(
+    app_dir: &'a Path,
+    map: Option<&'a contract::SourceMap>,
+    is_origin: bool,
+) -> impl Fn(&Plan, bool) -> AdmissionResult + 'a {
+    let config = std::cell::LazyCell::new(move || MacosAppConfig::load(app_dir));
+    let preflight = std::cell::OnceCell::<AdmissionResult<_>>::new();
+    move |plan, check_links| {
+        let refusal = |message, node: Option<_>| MacosAdmissionRefusal {
+            sites: node.into_iter().map(AdmissionSite::Node).collect(),
+            message,
+            ..Default::default()
+        };
+        let general = |message| vec![refusal(message, None)];
+        let config = config
+            .as_ref()
+            .map_err(|e| vec![keyed("host.macos.manifest", e.clone())])?;
+        config.workspace_columns(plan).map_err(|r| vec![r])?;
+
+        let (mut refusals, has_motion_refusal) = preflight
+            .get_or_init(|| {
+                crate::resources::plan(app_dir).map_err(general)?;
+                crate::launch::sources(app_dir, &config.launch).map_err(general)?;
+                crate::reader::documents(plan, app_dir, is_origin).map_err(general)?;
+                local::check_macos(plan, app_dir).map_err(|errors| {
+                    errors
+                        .into_iter()
+                        .map(|e| refusal(e.message, e.node))
+                        .collect::<Vec<_>>()
+                })?;
+                crate::calls::compile_mapped(plan, app_dir, map, config, is_origin, false)
+                    .map_err(general)?;
+                if config.store {
+                    crate::calls::store_package(app_dir, config, false).map_err(general)?;
+                }
+                Ok(plan_refusals(plan, app_dir, is_origin))
+            })
+            .clone()?;
+        if check_links && !is_origin {
+            let selected = select_for_plan(plan, config, false);
+            let linked = crate::links_optional::list_placement_prefix(&selected).is_some();
+            refusals.extend(check_list_placement(plan, linked).err());
+            if let Err(err) = exact_core_link::admit_appkit(
+                plan,
+                selected.archive_plan.images,
+                selected.native_hints || has_motion_refusal,
+                selected.scene_admission,
+            ) {
+                refusals.push(link_refusal(err));
+            }
         }
+        refusals.is_empty().then_some(()).ok_or(refusals)
     }
-    refusals.is_empty().then_some(()).ok_or(refusals)
+}
+
+pub(super) fn link_refusal(raw: String) -> MacosAdmissionRefusal {
+    let (key, guidance) = format_refusal_guidance(&raw);
+    let message = match &guidance {
+        Some(hint) => format!("exact-core-link did not admit plan whole: {raw}; fix: {hint}"),
+        None => format!("exact-core-link did not admit plan whole: {raw}"),
+    };
+    MacosAdmissionRefusal {
+        key,
+        message,
+        guidance,
+        ..Default::default()
+    }
+}
+
+/// Resolve declarations outside the node tree from the same inputs as admission.
+pub fn declaration_range(map: &contract::SourceMap, key: &str) -> Option<exact_diag::Range> {
+    match key {
+        "host.macos.collection" => exact_apple_tool::build::collection_declaration_range(map),
+        "host.macos.workspace" | "host.macos.workspace.rows" | "host.macos.manifest" => {
+            let (_, bytes) = map.admitted_manifest()?;
+            let file = map.compiled_app_root().join("app.json");
+            let text = std::str::from_utf8(bytes).ok()?;
+            crate::workspace::workspace_range(&file.to_string_lossy(), text, key)
+        }
+        _ => None,
+    }
 }

@@ -123,7 +123,10 @@ internal class ListPlacement {
         recovering = true
     }
 
-    fun owns(node: SceneNode) = mounts[node.id]?.generation == node.generation
+    // Native sheets route authored scroll writes before commit. The decoded
+    // set is complete, so a missing row already means the list left placement.
+    fun owns(node: SceneNode) = incoming?.let { it[node.id]?.first == node.generation }
+        ?: (mounts[node.id]?.generation == node.generation)
 
     // Core has already moved the rows and their quiet interval. Keep the gesture
     // and its reports in platform coordinates until the placement settles.
@@ -212,7 +215,7 @@ internal class ListPlacement {
         if (discrete) {
             rest(scene, node.id, node)
         } else if (state.liveReport == null &&
-            ExactCanvasView.shouldWakeForScroll(shownScrollY(scene, node), node.quietLo, node.quietHi, force)
+            shouldWakeForScroll(shownScrollY(scene, node), node.quietLo, node.quietHi, force)
         ) {
             val report = report(scene, node).copy(live = true)
             state.liveReport = report

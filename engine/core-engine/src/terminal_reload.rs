@@ -5,7 +5,6 @@
 
 use super::*;
 use exact_core_plan::{CarryReport, TerminalCarry};
-use exact_plan::Value;
 
 impl<const DATA: bool, const EDITS: bool, const ROUTES: bool, const SELECT: u32>
     CoreEngine<DATA, EDITS, ROUTES, SELECT>

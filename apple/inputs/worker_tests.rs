@@ -428,6 +428,80 @@ fn worker_delivers_press_and_text_inputs_with_shown_identity() {
 }
 
 #[test]
+fn worker_keeps_running_after_stale_picker_text_but_reports_a_failed_handler() {
+    let plan = contract::compile(
+        r#"component App:
+  state day = "2026-01-01"
+  state divisor = 1
+  action pick(v: string):
+    if v == "2026-12-31":
+      divisor = 1 / (divisor - divisor)
+    day = v
+  view:
+    column:
+      input type="date" value=day input=pick max="2026-12-31" aria-label="Day"
+      text `day:${day}`
+"#,
+    )
+    .unwrap()
+    .encode();
+    unsafe {
+        let session = grid_worker(&plan, 103, 17.0);
+        let wake = attach_wake(session);
+        let rev = wait_revision(session, &wake);
+        let identity = exact_worker_shown_identity(session);
+        let day = rev
+            .nodes
+            .iter()
+            .find(|n| n.kind == exact_scene::Kind::Date as u32)
+            .unwrap();
+        let target = Target::new(rev.header.revision, day.node, day.generation);
+        let post = |text: &[u8]| {
+            let mut queued = false;
+            assert!(exact_worker_text(
+                session,
+                &target,
+                identity,
+                text.as_ptr(),
+                text.len(),
+                &mut queued
+            ));
+            assert!(queued);
+        };
+        let error = || {
+            let mut len = 0;
+            let bytes = exact_worker_error(session, &mut len);
+            String::from_utf8_lossy(slice::from_raw_parts(bytes, len)).into_owned()
+        };
+        // A previously valid choice can fall outside the live bounds before dispatch.
+        #[cfg(exact_host_appkit)]
+        post(b"2027-01-01");
+        post(b"2026-03-04");
+        let picked = wait_revision(session, &wake);
+        assert!(revision_texts(&picked).contains(&"day:2026-03-04".into()));
+        let failure = error();
+        assert!(failure.is_empty(), "{failure}");
+
+        // A handler that fails still ends the session.
+        post(b"2026-12-31");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let failed = loop {
+            let seen = *wake.count.lock().unwrap();
+            assert!(exact_worker_take(session).is_null());
+            let failed = error();
+            if !failed.is_empty() || Instant::now() > deadline {
+                break failed;
+            }
+            wake.wait_for_increment(seen, Duration::from_millis(50));
+        };
+        assert_eq!(failed, "worker turn CommitRefused");
+
+        crate::captured::exact_shown_identity_release(identity);
+        exact_worker_free(session);
+    }
+}
+
+#[test]
 fn worker_carrier_polls_delivers_and_persists_kept_answers() {
     let plan = contract::compile(
         r#"type Item = {

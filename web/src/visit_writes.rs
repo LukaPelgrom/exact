@@ -14,57 +14,55 @@ use std::{
 
 pub(crate) fn first_sensitive_field(plan: &Plan) -> Option<usize> {
     // Classification may lower expressions, but it must not select page helpers.
-    let probe = Plan::new(plan);
-    let mut failures = vec![None; plan.regions.len()];
-    probe
-        .nodes
+    let probe = OnceCell::new();
+    plan.nodes
         .iter()
         .enumerate()
-        .find_map(|(site, node)| sensitive(&probe, &mut failures, site, &node).then_some(site))
+        .find_map(|(site, node)| field_matches::<true>(plan, &probe, site, &node).then_some(site))
 }
 
-fn sensitive(plan: &Plan, failures: &mut [Option<bool>], site: usize, node: &NodesRow) -> bool {
-    let could_be_input = if node.node_type == NodeType::TextInput as u8 {
+fn field_matches<'p, const SENSITIVE: bool>(
+    raw: &'p exact_plan::Plan,
+    probe: &OnceCell<Plan<'p>>,
+    site: usize,
+    node: &NodesRow,
+) -> bool {
+    let plan = || probe.get_or_init(|| Plan::new(raw));
+    let could_be_input = if !SENSITIVE || node.node_type == NodeType::TextInput as u8 {
         true
     } else {
-        match crate::projection::nodes::plan_element(plan, node) {
+        match crate::projection::nodes::plan_element(plan(), node) {
             Ok((tag, _)) if tag == "select" => false,
             Ok((tag, _)) if tag != "input" => return false,
             _ => true,
         }
     };
-    let mut property = |id, test: &dyn Fn(&str) -> bool| {
-        props::binding(plan, site, id).is_some_and(|binding| {
-            if let Some(value) = crate::routes::split::literal_value(plan, binding.expr) {
-                return test(value);
-            }
-            let mut scope = crate::expr::Scope::with_arm_cache(plan, node.arm, failures);
-            scope.finite_items = true;
-            scope.budget = Some(Default::default());
-            crate::expr::finite(
-                plan,
-                binding.expr,
-                &scope,
-                &mut |value| match value.as_str() {
-                    Some(value) if !test(value) => Ok(String::new()),
-                    _ => Err("field can be sensitive".into()),
-                },
-            )
-            .is_err()
+    let property = |id, test: fn(&str) -> bool| {
+        let Some(binding) = props::binding(raw, site, id) else {
+            return false;
+        };
+        let code = binding.expr;
+        if let Some(value) = crate::routes::split::literal_value(raw, code) {
+            return test(value);
+        }
+        let mut scope = crate::expr::Scope::at_arm(plan(), node.arm);
+        scope.finite_items = true;
+        if !SENSITIVE {
+            return crate::expr::any_finite_alternative(plan(), code, &scope, test);
+        }
+        scope.budget = Some(Default::default());
+        crate::expr::finite(plan(), code, &scope, &mut |value| match value.as_str() {
+            Some(value) if !test(value) => Ok(String::new()),
+            _ => Err("field can be sensitive".into()),
         })
+        .is_err()
     };
-    if could_be_input
-        && property(PropId::Type, &|value| {
-            value.eq_ignore_ascii_case("password")
-        })
-    {
-        return true;
-    }
     // HTML autofill processing step 8 falls back to the default for a token
     // list ending in off. Excluding it here also covers ambiguous lists.
     // Step 15 records webauthn as a credential type and keeps the preceding
     // autofill field, so username webauthn leaves the username text ordinary.
-    property(PropId::Autocomplete, &|value| autofill(value, true))
+    could_be_input && property(PropId::Type, |value| value.eq_ignore_ascii_case("password"))
+        || property(PropId::Autocomplete, |value| autofill(value, SENSITIVE))
 }
 
 fn autofill(value: &str, sensitive: bool) -> bool {
@@ -83,28 +81,6 @@ fn autofill(value: &str, sensitive: bool) -> bool {
     })
 }
 
-fn credential<'p>(
-    raw: &'p exact_plan::Plan,
-    probe: &OnceCell<Plan<'p>>,
-    failures: &mut [Option<bool>],
-    site: usize,
-    node: &exact_plan::NodesRow,
-) -> bool {
-    let mut property = |id, test: fn(&str) -> bool| {
-        props::binding(raw, site, id).is_some_and(|binding| {
-            if let Some(value) = crate::routes::split::literal_value(raw, binding.expr) {
-                return test(value);
-            }
-            let plan = probe.get_or_init(|| Plan::new(raw));
-            let mut scope = crate::expr::Scope::with_arm_cache(plan, node.arm, failures);
-            scope.finite_items = true;
-            crate::expr::any_finite_alternative(plan, binding.expr, &scope, test)
-        })
-    };
-    property(PropId::Type, |value| value.eq_ignore_ascii_case("password"))
-        || property(PropId::Autocomplete, |value| autofill(value, false))
-}
-
 #[path = "address_payloads.rs"]
 mod address_payloads;
 
@@ -113,15 +89,13 @@ pub(crate) fn addresses(raw: &exact_plan::Plan) -> Result<Vec<(usize, Sink)>, St
         return Ok(Vec::new());
     }
     let probe = OnceCell::new();
-    let mut failures = vec![None; raw.regions.len()];
     let sites: Vec<_> = raw
         .nodes
         .iter()
         .enumerate()
         .filter_map(|(site, node)| {
-            (address_payloads::control(&node)
-                && credential(raw, &probe, &mut failures, site, &node))
-            .then_some(site)
+            (address_payloads::control(&node) && field_matches::<false>(raw, &probe, site, &node))
+                .then_some(site)
         })
         .collect();
     if sites.is_empty() {

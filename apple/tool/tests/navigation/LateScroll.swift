@@ -334,3 +334,58 @@ final class PanelPush {
     finish()
   }
 }
+
+extension NavigationChecks {
+  func checkHeadingMotion(
+    _ nav: UINavigationController, _ header: UIView, _ row: UIView, _ scroll: UIScrollView,
+    _ window: UIWindow, _ bar: CGFloat, advance: @escaping () -> Void
+  ) {
+    geometry[stage]["height"] = scroll.bounds.height
+    if stage == 9 {
+      let red = UIColor(red: 1, green: 0, blue: 0, alpha: 1)
+      check(header.layer.backgroundColor == red.cgColor, "heading missed list paint during resize")
+      return advance()
+    }
+    if stage > 6 {
+      // Binding rewrites the layer order even when the heading stays at the same edge.
+      check(header.layer.zPosition == 1001, "viewport resize rebound the pinned heading")
+      header.layer.zPosition = 1001
+      return advance()
+    }
+    guard stage >= 5, let page = nav.topViewController else { return advance() }
+    let changes: [CGFloat] = [8, 32, 56, 24, 0]
+    var samples: [[String: CGFloat]] = []
+    func move(_ i: Int) {
+      guard i < changes.count else {
+        geometry[stage]["motion"] = samples
+        if stage == 6 { header.layer.zPosition = 1001 }
+        return advance()
+      }
+      let top = changes[i]
+      page.additionalSafeAreaInsets.top = top
+      func read() {
+        let pinned = header.convert(header.bounds, to: window).minY
+        let safe = page.view.convert(page.view.safeAreaLayoutGuide.layoutFrame, to: window).minY
+        check(
+          header.window === window && row.window === window && scroll.window === window,
+          "detached heading, row or scroll")
+        check(
+          abs(pinned - safe) <= 0.5 && abs(safe - bar - top) <= 0.5,
+          "sample \(samples.count), heading \(pinned), safe \(safe), expected \(bar + top)")
+        samples.append([
+          "extra": top, "top": pinned, "safe": safe,
+          "inset": scroll.adjustedContentInset.top,
+          "marker": row.convert(row.bounds, to: window).minY,
+        ])
+      }
+      afterFrameCommit {
+        read()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) {
+          read()
+          move(i + 1)
+        }
+      }
+    }
+    move(0)
+  }
+}

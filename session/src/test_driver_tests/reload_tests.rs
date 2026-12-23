@@ -105,7 +105,9 @@ pub(super) fn single_test_reload(app: &Path, items: &str, build: crate::cli::App
 "#;
     std::fs::write(app.join("app.test.contract"), reload).unwrap();
     let tests = parse(app, reload, mode).unwrap();
-    let uncached = crate::startup::SuitePlan::new(false, Some(build));
+    let plan = crate::startup::ordinary(app, mode).unwrap();
+    let mut uncached = SuitePlan::new(plan, true, Some(build));
+    uncached.build.cache = None;
     let error = run_case(
         (app, app),
         crate::built_carrier(),
@@ -139,6 +141,19 @@ test "winter":
   expect text "clock" == "1796569200000 -210 America/St_Johns"
   reload
   expect text "clock" == "1796569200000 -210 America/St_Johns"
+  clock +30000
+  reload
+  expect text "clock" == "1796569230000 -210 America/St_Johns"
+  clock +2.5
+  reload
+  expect text "clock" == "1796569230002.5 -210 America/St_Johns"
+test "cross the spring transition":
+  epoch "2026-03-08T06:59:59Z"
+  time-zone "America/New_York"
+  expect text "clock" == "1772953199000 -300 America/New_York"
+  clock +1000
+  reload
+  expect text "clock" == "1772953200000 -240 America/New_York"
 test "summer":
   time-zone "America/St_Johns"
   epoch 1782864000000
@@ -151,11 +166,14 @@ test "default instant":
   expect text "clock" == "0 330 Asia/Kolkata"
 test "unconfigured":
   expect text "clock" == "0 0 UTC"
+  clock +10
+  reload
+  expect text "clock" == "10 0 UTC"
 "#,
     )
     .unwrap();
     let out = exact_test(&dir.0, "app.contract");
-    assert_eq!(out.text, "5 tests, 0 failed", "{:?}", out.findings);
+    assert_eq!(out.text, "6 tests, 0 failed", "{:?}", out.findings);
 }
 
 #[test]
@@ -201,6 +219,9 @@ test "fixed offset":
   prefer prefers-reduced-motion no-preference
   expect text "motion" == "Moving"
   expect text "clock" == "1000 540 Asia/Tokyo"
+  clock +30000
+  reload
+  expect text "clock" == "31000 540 Asia/Tokyo"
 test "collection setting":
   stored draft "old note"
 "#,

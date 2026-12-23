@@ -19,7 +19,8 @@ component App:
             row height=80:
               if i == 0 || i == 30:
                 video(
-                  src="assets/clip.mp4", paused=(!playing || i != 0), muted=true, object-fit="cover",
+                  src=(i == 0 ? "app:/data/saved.mp4" : "assets/clip.mp4"),
+                  paused=(!playing || i != 0), muted=true, object-fit="cover",
                   width=96, height=64, aria-label=`Clip ${i}`, testId=`clip-${i}`,
                   border-bottom-width=(i == 0 ? 1 : 0), border-bottom-style="solid", border-bottom-color=(playing ? "#00ff00" : "#ff0000")
                 )

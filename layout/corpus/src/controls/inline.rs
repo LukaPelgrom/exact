@@ -22,6 +22,23 @@ pub(super) fn span(text: &str) -> Node {
     }
 }
 
+pub(super) fn parent(children: Vec<Node>) -> Node {
+    Node {
+        children,
+        ..Node::default()
+    }
+}
+
+pub(super) fn block(width: Size, height: u16) -> Node {
+    Node::default()
+        .with(P::Width(width))
+        .with(P::Height(Size::Px(height)))
+}
+
+pub(super) fn sized(width: u16, height: u16) -> Node {
+    block(Size::Px(width), height)
+}
+
 pub(super) fn pieces() -> Vec<(String, Node)> {
     let mut cases = Vec::new();
     for direction in [Direction::Ltr, Direction::Rtl] {

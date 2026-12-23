@@ -15,6 +15,22 @@ pub(super) fn checks() -> String {
   let gesture = GestureProbe(session, btnId)
   let motion = MotionHost.attached(to: session)!
   motion.reduceMotionOverride = false
+  let fill = CALayer()
+  control.layer.insertSublayer(fill, at: 0)
+  session.layers[btnId] = fill
+  session.syncMotionApply([btnId])
+  triggerEvent(control, .touchDown)
+  check(abs(control.layer.opacity - 0.4) < 0.001 && fill.opacity == 1,
+    "paint inside the pressed control faded twice")
+  check(CATransform3DIsIdentity(fill.transform) && fill.animation(forKey: "exact.press.transform") == nil,
+    "paint inside the pressed control scaled twice")
+  check(fill.backgroundColor != nil, "the press colour missed the nested fill")
+  triggerEvent(control, .touchUpOutside)
+  session.syncMotionApply([btnId])
+  check(fill.animation(forKey: "exact.press.opacity") == nil, "nested paint copied the release")
+  fill.removeFromSuperlayer()
+  session.layers[btnId] = paintLayer
+
   func checkPressCurve(_ expected: Bool) {{
     let key = "exact.press.transform"
     let curve = control.layer.animation(forKey: key) as? CABasicAnimation
@@ -43,7 +59,7 @@ pub(super) fn checks() -> String {
       "the new sibling missed the release curve for \(key)")
   }}
   let newShadow = gesture.hostSession.shadow
-  session.pressShadows[btnId] = newShadow
+  session.outerShadows[btnId] = [newShadow]
   session.syncMotionApply([btnId])
   checkRelease(newShadow, "exact.press.transform")
   check(newShadow.animation(forKey: "exact.press.opacity") == nil,
@@ -218,7 +234,7 @@ pub(super) fn checks() -> String {
   checkAngle(30, "authored change")
   snap.gestures.removeValue(forKey: btnId)
   session.gesture = nil
-  session.pressShadows.removeValue(forKey: btnId)
+  session.outerShadows.removeValue(forKey: btnId)
   motion.reduceMotionOverride = nil
   snap.keyframeAnims.removeValue(forKey: btnId)
   snap.keyframeWires.removeValue(forKey: btnId)

@@ -17,14 +17,14 @@ struct MacHeaderFace: Equatable {
 }
 
 @MainActor final class MacSectionHeaders {
-  private struct Header {
+  private struct Header: SectionHeading {
     weak var view: SceneBoxView?
     let shadows: [NSView]
     let natural: CGFloat
     let local: CGFloat
     let travel: CGFloat
 
-    @MainActor func move(_ edge: CGFloat) {
+    @MainActor func move(to edge: CGFloat) {
       guard let view else { return }
       let y = local + min(travel, max(0, edge - natural))
       let dy = y - view.frame.minY
@@ -37,11 +37,11 @@ struct MacHeaderFace: Equatable {
   }
 
   private var headers: [Header] = []
-  private var active: Int?
+  private var pinned: Range<Int>?
   fileprivate private(set) var mounted = Set<UInt32>()
   func reset() {
     headers.removeAll(keepingCapacity: false)
-    active = nil
+    pinned = nil
     mounted.removeAll(keepingCapacity: false)
   }
 
@@ -75,26 +75,15 @@ struct MacHeaderFace: Equatable {
           local: local, travel: max(0, edge(group.maxY) - natural - box.frame.height)))
     }
     headers.sort { $0.natural < $1.natural }
-    active = nil
+    pinned = nil
     position(list)
-    for (index, header) in headers.enumerated() where index != active {
-      header.move(header.natural)
-    }
   }
 
   func position(_ list: SceneScrollView) {
     guard !headers.isEmpty else { return }
     let edge = list.visibleDocumentTop
-    var lo = 0
-    var hi = headers.count
-    while lo < hi {
-      let mid = (lo + hi) / 2
-      if headers[mid].natural <= edge { lo = mid + 1 } else { hi = mid }
-    }
-    let current = lo > 0 ? lo - 1 : nil
-    if let active, current != active { headers[active].move(headers[active].natural) }
-    if let current { headers[current].move(edge) }
-    active = current
+    pinned = headers.pinSections(
+      clipTop: list.contentView.bounds.minY, edge: edge, previous: pinned)
   }
 }
 

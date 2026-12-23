@@ -114,7 +114,8 @@ fn companion(sources: &[&str]) -> TerminalCompanion {
             TerminalNodeMeta {
                 image_source: Some((*src).to_owned()),
                 ..TerminalNodeMeta::default()
-            },
+            }
+            .into(),
         );
     }
     companion

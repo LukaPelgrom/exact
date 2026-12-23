@@ -325,7 +325,8 @@ async function recordedPaths(context, kind) {
   await toolbar(page,-1);
   await page.reload();
   await frame(page);
-  assert.equal(await page.evaluate("matrix.node('strip').scrollLeft"),0,'reload starts a row scroller at its origin');
+  const offsets = await page.evaluate("[matrix.node('strip').scrollLeft,matrix.node('strip').scrollTop]");
+  assert.deepEqual(offsets,kind==='tabs'?[120,35]:[0,0],'reload uses the declared offsets for a withheld row');
   assert.notEqual(await page.evaluate('document.activeElement.dataset.testid'),'inside','reload does not restore row focus');
   assert.equal(await page.evaluate('scrollY'),260,'reload restores the window offset');
   if (kind==='stack' || kind==='tabs') {

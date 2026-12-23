@@ -238,6 +238,49 @@ fn enum_publications_match_native_decoding() {
 }
 
 #[test]
+fn published_rows_carry_the_keys_of_the_resource_patcher() {
+    let source = r#"source names() -> string[]:
+  url "https://feed.example/names"
+
+component App:
+  resource reply = names() as shape string[] else empty()
+  view:
+    column:
+      for name in ["a", "a", "\"<"] key=name:
+        column:
+          text name
+          for part in [0, 1.5] key=part:
+            text `${part}`
+      text `${reply.length}`
+"#;
+    let html = build(source);
+    let keys: Vec<_> = html
+        .split(" data-k=\"")
+        .skip(1)
+        .map(|part| part.split('"').next().unwrap())
+        .collect();
+    let parts = |outer: &str| {
+        [
+            format!("n1r0:{outer}"),
+            format!("n2r0:{outer}"),
+            "n3r1:0:0".into(),
+            "n3r1:1.5:0".into(),
+        ]
+    };
+    let expected: Vec<_> = ["n0".to_owned()]
+        .into_iter()
+        .chain(parts("&quot;a&quot;:0"))
+        .chain(parts("&quot;a&quot;:1"))
+        .chain(parts("&quot;\\&quot;&lt;&quot;:0"))
+        .chain(["n4".to_owned()])
+        .collect();
+    assert_eq!(keys, expected);
+    for prefix in ["const k='r0:'+key", "const k='r1:'+key"] {
+        assert!(html.contains(prefix), "{prefix}");
+    }
+}
+
+#[test]
 fn decoded_count_renders_outer_and_inner_scalar_items() {
     let source = r#"source fetched() -> number:
   url "https://typed.example/count"

@@ -50,7 +50,7 @@ for (const engine of ['chromium','firefox']) for (const mode of ['release','deve
             act==='edit-submit-edit'?'ka':'k',act==='edit-submit-edit'?'ka':'k',1];
         expect([await read('submitted'),await read('counts'),await read('model'),await field.inputValue(),
           origin.counts().scripts]).toEqual(expected);
-      } finally { origin.close(); await browser.close(); }
+      } finally { await browser.close().finally(origin.close); }
     },15000);
   }
 
@@ -70,8 +70,26 @@ for (const engine of ['chromium','firefox']) for (const mode of ['release','deve
       expect(await press.count()).toBe(0);
       await toggle.click();
       expect(await markup()).toEqual(cold);
-    } finally {origin.close();await browser.close();}
+    } finally {await browser.close().finally(origin.close);}
   },15000);
+
+  // The initial patch adopts both pages. The larger built page also waits for input to start.
+  for (const [doc, rows] of [['request',60], ['build',240]]) {
+    test([engine,mode,doc,'press before many rows'].join('/'),async()=>{
+      const source=contract({field:'none',next:'press',transition:'keep',single:doc==='build'},doc)+
+        '      text "Row"\n'.repeat(rows);
+      const origin=site(publication('rows',doc,mode,source),'script');
+      const browser=await observedBrowser(engine), page=await browser.newPage();
+      try {
+        await page.goto(origin.url,{waitUntil:'commit'});
+        await origin.requested;
+        await page.getByTestId('press').click();
+        origin.release();
+        await page.waitForLoadState();
+        expect(await page.getByTestId('counts').textContent()).toBe('1/0');
+      } finally {await browser.close().finally(origin.close);}
+    },15000);
+  }
 
   for(const kind of ['check','choice'])test([engine,mode,'choice between presses',kind].join('/'),async()=>{
     const source=contract({field:'enabled',next:kind,transition:'keep'},'request').replace('    editing = true',
@@ -86,12 +104,13 @@ for (const engine of ['chromium','firefox']) for (const mode of ['release','deve
       origin.release();await page.waitForLoadState();
       expect([await page.getByTestId('submitted').textContent(),await page.getByTestId('choices').textContent()])
         .toEqual(kind==='check'?['falsetrue','true/a']:['ab','false/b']);
-    }finally{origin.close();await browser.close();}
+    }finally{await browser.close().finally(origin.close);}
   },15000);
 
   for (const kind of ['choice','check']) for (const act of ['load','press','change after press','held image','image deadline']) test([engine,mode,'shipping Back',kind,act].join('/'),async()=>{
     const press=act==='press'||act==='change after press', image=act==='held image'||act==='image deadline';
-    let source=contract({field:'none',next:kind,transition:'keep'},'request');
+    // Keep activation inline so the server holds the session script, even in development.
+    let source=contract({field:'none',next:kind,transition:'keep',single:true},'request');
     source=source.replace('    editing = true', '    editing = true\n    submitted = '+(kind==='check'?'`${checked}`':'choice')).replace('component App','source read(id: number) as shape number[]\n  url "https://rows.example/list/{id}"\ncomponent App')
       .replace('  state started','  resource rows = read(0) as shape number[] else empty()\n  state started')+
       '      text `${rows.length}` testId="loaded"\n'+'      text "."\n'.repeat(1200);
@@ -198,7 +217,7 @@ for (const engine of ['chromium','firefox']) for (const mode of ['release','deve
       expect(await page.evaluate(()=>window.recreated)).toBe(true);
       expect([adoptedBeforeRestore,await page.getByTestId('choices').textContent(),await page.getByTestId('submitted').textContent()])
         .toEqual([false,act==='change after press'?'false/a':kind==='check'?'true/a':'false/b',press?(kind==='check'?'true':'b'):'']);
-    } finally {origin.close();await browser.close();}
+    } finally {await browser.close().finally(origin.close);}
   },15000);
 
   for (const editor of ['single','shared']) for (const order of ['input-end','end-beforeinput-input','abandoned','unmarked-input']) {
@@ -226,7 +245,7 @@ for (const engine of ['chromium','firefox']) for (const mode of ['release','deve
         },order);
         await page.getByTestId('press').click();
         expect([await page.getByTestId('counts').textContent(),await field.inputValue()]).toEqual(['1/0','k']);
-      } finally {origin.close();await browser.close();}
+      } finally {await browser.close().finally(origin.close);}
     },15000);
   }
 }

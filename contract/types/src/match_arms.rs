@@ -77,6 +77,11 @@ pub(crate) fn classify(
         }
         Ty::Enum(values) => Ok(MatchKind::StringEnum(values)),
         Ty::String => Ok(MatchKind::String),
+        other @ Ty::Option(_) => err(
+            "type-match-subject",
+            format!("`match` on `{other}` needs `case some(x)` or `case none`"),
+            subject.span(),
+        ),
         other => err(
             "type-match-subject",
             format!(

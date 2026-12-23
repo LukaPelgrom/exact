@@ -8,7 +8,7 @@
 //! and wider than the space it is aligned in. A second family holds a
 //! positioned box that ends an inline run or a `display: contents` element,
 //! with and without inline content after it.
-use super::inline::{browser_matches_capture, compare, span};
+use super::inline::{browser_matches_capture, compare, sized, span};
 use crate::{
     document::{Element, Node},
     property::{Border, Extent, Justify, JustifySelf, Length, Place, Property as P, Size},
@@ -64,12 +64,6 @@ fn document(outer: Direction, container: Node, position: Position, child: Node) 
     .with(P::PaddingLeft(Extent::Px(9)))
     .with(P::PaddingRight(Extent::Px(14)))
     .with(P::PaddingTop(Extent::Px(6)))
-}
-
-fn sized(width: u16, height: u16) -> Node {
-    Node::default()
-        .with(P::Width(Size::Px(width)))
-        .with(P::Height(Size::Px(height)))
 }
 
 /// A box narrower than every space of `document` and one wider, or taller,

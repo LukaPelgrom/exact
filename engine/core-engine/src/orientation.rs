@@ -439,11 +439,6 @@ where
     }
 }
 
-#[cfg(all(
-    test,
-    feature = "development",
-    not(exact_core_no_std),
-    not(exact_core_product)
-))]
+#[cfg(all(test, exact_engine_development))]
 #[path = "orientation_tests.rs"]
 mod tests;

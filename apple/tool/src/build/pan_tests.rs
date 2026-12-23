@@ -1,4 +1,4 @@
-use super::{super::LayoutPan, SwiftHooks};
+use super::{super::layout_pan, SwiftHooks};
 
 #[test]
 fn seeded_a_layout_pan_only_covers_its_own_pan_handlers() {
@@ -51,7 +51,7 @@ fn a_pan_without_styles_selects_input_and_the_uikit_scroll_policy() {
     let mut wired = String::new();
     SwiftHooks {
         transform: true,
-        layout_pan: LayoutPan::for_plan(&plan),
+        layout_pan: layout_pan(&plan, false),
         ..Default::default()
     }
     .emit(&mut wired);
@@ -103,36 +103,132 @@ fn only_a_layout_pan_with_an_axis_links_early_scroll_arbitration() {
         (r#"view pan=shift touch-action="pan-x""#, true),
         (r#"view pan=shift touch-action="pan-y""#, true),
     ] {
-        let plan = contract::compile(&format!(
-            r#"component App:
+        check_pan_links(view, axis, false);
+    }
+}
+
+#[test]
+fn pan_selection_follows_possible_descendants() {
+    check_pan_links(
+        r#"view pan=shift touch-action="pan-y":
+      text "Word" user-select="text""#,
+        true,
+        true,
+    );
+    for (view, selection) in [
+        (r#"text "Word" user-select="text""#, false),
+        (
+            r#"view pan=shift:
+      text "Word" user-select="text""#,
+            true,
+        ),
+        (
+            r#"view pan=shift:
+      column user-select="text":
+        text "Word""#,
+            true,
+        ),
+        (
+            r#"column:
+      view pan=shift:
+        text "Plain"
+      text "Outside" user-select="text""#,
+            false,
+        ),
+        (
+            r#"column:
+      text "Outside" user-select="text"
+      view pan=shift:
+        column:
+          if x > 0:
+            text "Dynamic""#,
+            true,
+        ),
+        (
+            r#"column:
+      view pan=shift:
+        Label(value="One")
+        Label(value="Two")
+        Label(value="Three")
+      text "Outside" user-select="text"
+
+component Label(value: string):
+  derive caption = `${value}!`
+  view:
+    text caption"#,
+            true,
+        ),
+        (
+            r#"column:
+      Frame():
+        text "One"
+      Frame():
+        text "Two" user-select="text"
+
+component Frame:
+  slot
+  state x = 0
+  action shift(dx: number, dy: number):
+    x = x + dx
+  view:
+    view pan=shift:
+      children"#,
+            true,
+        ),
+    ] {
+        check_pan_links(view, false, selection);
+    }
+}
+
+fn check_pan_links(view: &str, axis: bool, selection: bool) {
+    let source = format!(
+        r#"component App:
   state x = 0
   action shift(dx: number, dy: number):
     x = x + dx
   view:
     {view}
 "#
-        ))
-        .unwrap();
+    );
+    let plan = contract::compile_at_tier(&source, contract::ComponentTier::Frames).unwrap();
+    if view.contains("component Label") {
+        assert!(!plan.component_uses.is_empty());
+    }
+    if view.contains("component Frame") {
+        assert!(!plan.component_slots.is_empty());
+    }
+    for reloadable in [false, true] {
         let mut hooks = SwiftHooks {
             transform: crate::selection::uses_box_transforms(&plan),
-            layout_pan: LayoutPan::for_plan(&plan),
+            layout_pan: layout_pan(&plan, reloadable),
             ..Default::default()
         };
         let mut sources = Vec::new();
-        hooks.attach_optional_bridges(&crate::root(), false, &mut String::new(), &mut sources);
+        hooks.attach_optional_bridges(
+            &crate::root(),
+            false,
+            &plan,
+            reloadable,
+            &mut String::new(),
+            &mut sources,
+        );
         let mut links = String::new();
         hooks.emit(&mut links);
-        assert_eq!(
-            sources
-                .iter()
-                .any(|path| path.ends_with("AxisLayoutPan.swift")),
-            axis,
-            "{view}"
-        );
+        let pan = exact_core_plan::presentation::hears_pan(&plan);
+        let selected = selection || (reloadable && pan);
+        let linked = |file: &str| sources.iter().any(|path| path.ends_with(file));
+        let case = format!("{view}, reloadable={reloadable}");
+        assert_eq!(linked("AxisLayoutPan.swift"), axis, "{case}");
         assert_eq!(
             links.contains("func scrollDirection("),
-            !axis && exact_core_plan::presentation::hears_pan(&plan),
-            "{view}"
+            pan && !axis,
+            "{case}"
+        );
+        assert_eq!(linked("PanSelection.swift"), selected, "{case}");
+        assert_eq!(
+            links.contains("typealias PanSelection = ScrollPolicyPan"),
+            pan && !selected,
+            "{case}"
         );
     }
 }

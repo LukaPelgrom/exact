@@ -20,9 +20,10 @@ func configureMacButtonSymbol(
   }
   let row: ExactSceneImageSource? = snapshot.row(id, .imagesource)
   let source = row?.kind == 2 ? snapshot.sideText(id, .imagesource) : ""
+  let points = CGFloat(
+    snapshot.font(id) ?? Float(NSFont.systemFontSize(for: cell.controlSize)))
   var config = NSImage.SymbolConfiguration(
-    pointSize: CGFloat(snapshot.font(id) ?? Float(NSFont.systemFontSize(for: cell.controlSize))),
-    weight: macSymbolWeight(snapshot, id))
+    pointSize: points, weight: macSymbolWeight(snapshot, id))
   let style: ExactSceneImageStyle? = snapshot.row(id, .imagestyle)
   let tint = style.flatMap { $0.tint == 1 ? macCaptionColor($0.light, $0.dark) : nil }
   if let paint = symbolPaint(style, tint) {
@@ -33,7 +34,8 @@ func configureMacButtonSymbol(
   cell.image =
     source.isEmpty
     ? nil
-    : NSImage(systemSymbolName: source, accessibilityDescription: nil)?
+    : macTemplateIcon(source, points, tint: tint)
+      ?? NSImage(systemSymbolName: source, accessibilityDescription: nil)?
       .withSymbolConfiguration(config)
   if cell.image == nil {
     cell.imagePosition = .noImage

@@ -1,39 +1,23 @@
 //! Native `<dialog>` / `role="alertdialog"` presentation and closed-state tracking for
 //! `android/hybrid` (`P1`, `P9`, `P12`).
 //!
-//! Compiled only under `#[cfg(all(exact_native, exact_dialogs))]`, matching `apple/swift/Dialogs.swift`:
-//! - Commanded `<dialog>` nodes (`commanded == 1`) carry `FLAG_DIALOG_ROOT` so the main page
-//!   canvas never paints them inline at `(0, 0)`, hits them, or exposes them while closed.
-//! - Declarative `commandfor="..." command="show-modal" | "close" | "request-close"` invokers,
-//!   native alert actions (`kind == 0 || kind == 2`, `DialogPart::part == 4`), and imperative
-//!   `showModal(id)` / `close(id)` commands (`exact_engine_api::DialogCommands`) open and close
-//!   dialogs modally.
-//! - Ordinary buttons and invokers inside custom `<dialog>` sheets (`kind == 1`) preserve their
-//!   normal press / invoker semantics instead of auto-closing the owning sheet.
-//! - Open dialogs render in `ExactDialogHost` (native Android `AlertDialog` for alerts/action
-//!   sheets and a dedicated modal sheet `Dialog` with its own `ExactCanvasView` and
-//!   `ExactFieldHost` for custom `<dialog>` sheets).
+//! Commanded dialogs carry `FLAG_DIALOG_ROOT`. The page neither paints those subtrees
+//! nor exposes them to input or accessibility. Android gives custom dialogs their own
+//! canvas and field host. Native alerts and action sheets use `AlertDialog`.
+//!
+//! Both declarative invokers and imperative commands use the session's open stack.
+//! An alert action closes its alert. A button inside a custom sheet or popover keeps
+//! its ordinary press and invoker behavior. The opening command determines whether
+//! a centered panel blocks input to windows underneath it.
 
 use exact_engine_api::{ContentOwnerId, DialogAction, DialogCommand, OwnerSample, Verdict};
 use exact_scene::{
-    flag, state, Authored, Dialog, DialogPart, Invocation, Kind, NativeEvent, Revision, Role,
-    Snapshot, Table, Text,
+    Dialog, DialogPart, Invocation, Kind, NativeEvent, Revision, Snapshot, Table, Text,
 };
-use std::collections::{BTreeSet, HashMap};
+use std::collections::BTreeSet;
 
 /// 4-byte magic (`"EXDG"`, little-endian) identifying the trailing dialog table in a delta frame.
 pub const DIALOG_TAIL_MAGIC: u32 = 0x4558_4447;
-
-/// 4-byte magic (`"EXMN"`, little-endian) identifying the optional trailing anchored-menu table
-/// emitted immediately after `EXDG` whenever any open popover carries `role="menu"`.
-pub const MENU_TAIL_MAGIC: u32 = 0x4E4D_5845;
-
-pub const MENU_ITEM_ENABLED: u8 = 1 << 0;
-pub const MENU_ITEM_DESTRUCTIVE: u8 = 1 << 1;
-pub const MENU_ITEM_CHECKABLE: u8 = 1 << 2;
-pub const MENU_ITEM_CHECKED: u8 = 1 << 3;
-pub const MENU_ITEM_SUBMENU: u8 = 1 << 4;
-pub const MENU_ITEM_RADIO: u8 = 1 << 5;
 
 /// Pending declarative `commandfor` / `command` transition queued by `try_press_dialog` when the
 /// activating press produced a new engine revision that must advance `Session.snapshot` before
@@ -41,7 +25,6 @@ pub const MENU_ITEM_RADIO: u8 = 1 << 5;
 /// the target take precedence over the stale pre-turn snapshot).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct PendingInvokerTransition {
-    pub(crate) invoker: u32,
     pub(crate) target: u32,
     pub(crate) command: u32,
 }
@@ -58,14 +41,13 @@ pub struct DialogHostState {
     pub(crate) dialog_commands_enabled: bool,
     /// Ordered open dialog stack (bottom -> top): `(node, generation)`.
     pub(crate) open: Vec<(u32, u32)>,
+    /// Opened by a popover command. A show-modal can target the very same node.
+    #[cfg(any(exact_popovers, not(exact_core_product)))]
+    pub(crate) popovers: BTreeSet<u32>,
     /// Live commanded dialog root IDs currently marked `FLAG_DIALOG_ROOT` on the wire (`P1`).
     pub(crate) hidden_roots: BTreeSet<u32>,
     /// Cache only nonempty `EXDG` tables so removing the last dialog sends one clear.
     pub(crate) last_tail: Option<DialogTail>,
-    /// Cache only nonempty `EXMN` tables so closing the last open menu popover sends one clear.
-    pub(crate) last_menu_tail: Option<MenuTail>,
-    /// Last declarative invoker node that opened each currently-open dialog/popover.
-    pub(crate) invokers: HashMap<u32, u32>,
     /// Whether local dialog state changed and requires emitting a lightweight tail-only delta.
     pub(crate) pending_tail_sync: bool,
     /// Declarative invoker commands waiting for the press turn's revision to advance `snapshot`.
@@ -103,6 +85,8 @@ pub struct DialogTailRow {
     pub commanded: bool,
     pub closedby: u8,
     pub open: bool,
+    #[cfg(any(exact_popovers, not(exact_core_product)))]
+    pub popover: bool,
     pub grabber: u8,
     pub title: String,
     pub detents: String,
@@ -115,34 +99,6 @@ pub struct DialogTailRow {
 pub struct DialogTail {
     pub dialogs: Vec<DialogTailRow>,
     pub open_stack: Vec<u32>,
-}
-
-/// Decoded item row inside an `EXMN` anchored menu tail.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct MenuTailItem {
-    pub node: u32,
-    pub generation: u32,
-    pub group_id: u16,
-    pub flags: u8,
-    pub title: String,
-    pub subtitle: String,
-    pub test_id: String,
-    pub children: Vec<MenuTailItem>,
-}
-
-/// Decoded open menu popover entry inside an `EXMN` tail.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct MenuTailRow {
-    pub node: u32,
-    pub generation: u32,
-    pub invoker: u32,
-    pub items: Vec<MenuTailItem>,
-}
-
-/// Decoded `EXMN` anchored menu tail payload.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct MenuTail {
-    pub menus: Vec<MenuTailRow>,
 }
 
 impl DialogHostState {
@@ -160,34 +116,35 @@ impl DialogHostState {
         self.open.iter().map(|&(id, _)| id).collect()
     }
 
-    /// True when `node` is inside a closed/non-top commanded `<dialog>`, or outside the topmost
-    /// open modal `<dialog>` while any modal dialog is open.
-    #[cfg(exact_hrefs)]
+    /// A popover leaves lower surfaces reachable down to the first modal window.
+    #[cfg(any(
+        exact_hrefs,
+        all(exact_android_canvas, any(exact_canvas_pans, not(exact_core_product)))
+    ))]
     pub(crate) fn blocks_background_node(&self, snapshot: &Snapshot, node: u32) -> bool {
-        let top_open = self.open.last().map(|&(top, _)| top);
-        let mut cur = node;
+        let mut root = node;
         for _ in 0..crate::MAX_SCENE_DEPTH {
-            if self.hidden_roots.contains(&cur) {
-                return top_open != Some(cur);
+            if root == 0 || self.hidden_roots.contains(&root) {
+                break;
             }
-            if top_open == Some(cur) {
+            root = snapshot.parent(root).unwrap_or(0);
+        }
+        for &(id, _) in self.open.iter().rev() {
+            if id == root {
                 return false;
             }
-            let Some(parent) = snapshot.parent(cur) else {
-                break;
-            };
-            if parent == 0 {
-                break;
+            #[cfg(any(exact_popovers, not(exact_core_product)))]
+            if self.popovers.contains(&id) {
+                continue;
             }
-            cur = parent;
+            return true;
         }
-        top_open.is_some()
+        root != 0
     }
 
     pub fn clear_cache(&mut self) {
         self.hidden_roots.clear();
         self.last_tail = None;
-        self.last_menu_tail = None;
         self.projection_dirty = true;
     }
 
@@ -270,7 +227,6 @@ impl DialogHostState {
             if rev.nodes.iter().any(|n| inside_dialog(n.node))
                 || rev.texts.iter().any(|t| inside_dialog(t.node))
                 || rev.labels.iter().any(|l| inside_dialog(l.node))
-                || rev.roles.iter().any(|r| inside_dialog(r.node))
             {
                 self.projection_dirty = true;
             }
@@ -293,15 +249,12 @@ impl DialogHostState {
             live
         });
         retired.reverse();
-        for &(id, _) in &retired {
-            self.invokers.remove(&id);
-        }
         let changed = !retired.is_empty();
         self.projection_dirty |= changed;
         (retired, changed)
     }
 
-    pub fn open_dialog(&mut self, snapshot: &Snapshot, target: u32) -> bool {
+    fn open_dialog(&mut self, snapshot: &Snapshot, target: u32, _popover: bool) -> bool {
         if !Self::is_commanded_dialog(snapshot, target) || snapshot.inert(target) {
             return false;
         }
@@ -314,9 +267,23 @@ impl DialogHostState {
             }
             self.open.remove(pos);
         }
+        #[cfg(any(exact_popovers, not(exact_core_product)))]
+        if _popover && matches!(snapshot.row::<Dialog>(target), Some((d, _)) if d.kind == 3) {
+            self.popovers.insert(target);
+        } else {
+            self.popovers.remove(&target);
+        }
         self.open.push((target, item.node.generation));
         self.projection_dirty = true;
         true
+    }
+
+    fn closedby(&self, row: &Dialog, _engine: &crate::core_engine::CoreEngine) -> u32 {
+        #[cfg(any(exact_popovers, all(exact_android_canvas, not(exact_core_product))))]
+        if row.kind == 3 && (!self.is_open(row.node) || self.popovers.contains(&row.node)) {
+            return _engine.popover_closedby(row);
+        }
+        row.closedby
     }
 
     /// Close `target` (and any dialogs stacked above it, matching UIKit's modal chain semantics).
@@ -325,9 +292,6 @@ impl DialogHostState {
         let pos = self.open.iter().position(|&(id, _)| id == target)?;
         let mut closed: Vec<(u32, u32)> = self.open.drain(pos..).collect();
         closed.reverse();
-        for &(id, _) in &closed {
-            self.invokers.remove(&id);
-        }
         self.projection_dirty = true;
         Some(closed)
     }
@@ -371,7 +335,6 @@ pub fn classify_press(snapshot: &Snapshot, node: u32) -> DialogPressAction {
 fn collect_dialog_message_and_actions(
     snapshot: &Snapshot,
     dialog_id: u32,
-    dialog_title: &str,
     test_ids: &std::collections::HashMap<u32, String>,
 ) -> (String, Vec<DialogTailAction>) {
     let mut messages = Vec::new();
@@ -422,18 +385,11 @@ fn collect_dialog_message_and_actions(
             }
         }
     }
-    let trimmed_title = dialog_title.trim();
-    if !trimmed_title.is_empty()
-        && messages
-            .first()
-            .is_some_and(|first| first.trim() == trimmed_title)
-    {
-        messages.remove(0);
-    }
     (messages.join("\n"), actions)
 }
 
 fn build_dialog_tail(
+    engine: &crate::core_engine::CoreEngine,
     snapshot: &Snapshot,
     state: &DialogHostState,
     test_ids: &std::collections::HashMap<u32, String>,
@@ -455,7 +411,7 @@ fn build_dialog_tail(
             (text.clone(), String::new())
         };
         let (message, actions) = if dlg.kind == 0 || dlg.kind == 2 {
-            collect_dialog_message_and_actions(snapshot, id, &title, test_ids)
+            collect_dialog_message_and_actions(snapshot, id, test_ids)
         } else {
             (String::new(), Vec::new())
         };
@@ -464,8 +420,10 @@ fn build_dialog_tail(
             generation: item.node.generation,
             kind: dlg.kind.min(u32::from(u8::MAX)) as u8,
             commanded: true,
-            closedby: dlg.closedby.min(u32::from(u8::MAX)) as u8,
+            closedby: state.closedby(dlg, engine).min(u32::from(u8::MAX)) as u8,
             open: state.is_open(id),
+            #[cfg(any(exact_popovers, not(exact_core_product)))]
+            popover: state.popovers.contains(&id),
             grabber: dlg.grabber.min(2) as u8,
             title,
             detents,
@@ -486,6 +444,7 @@ fn build_dialog_tail(
 /// carrying dialogs. Emits zero bytes on unchanged incremental edits (`P1`) and on plans with no
 /// dialogs (`P9`).
 pub(crate) fn encode_dialog_tail(
+    engine: &crate::core_engine::CoreEngine,
     buf: &mut Vec<u8>,
     whole: bool,
     snapshot: &Snapshot,
@@ -500,7 +459,7 @@ pub(crate) fn encode_dialog_tail(
     if !force_emit && !state.projection_dirty && state.last_tail.is_some() {
         return;
     }
-    let tail = build_dialog_tail(snapshot, state, test_ids);
+    let tail = build_dialog_tail(engine, snapshot, state, test_ids);
     state.projection_dirty = false;
     if !force_emit && state.last_tail.as_ref() == Some(&tail) {
         return;
@@ -514,7 +473,11 @@ pub(crate) fn encode_dialog_tail(
         buf.push(row.kind);
         buf.push(u8::from(row.commanded));
         buf.push(row.closedby);
-        buf.push(u8::from(row.open));
+        // EXDG presentation is closed (0), modal (1) or popover (2).
+        let presentation = u8::from(row.open);
+        #[cfg(any(exact_popovers, not(exact_core_product)))]
+        let presentation = if row.popover { 2 } else { presentation };
+        buf.push(presentation);
         buf.push(row.grabber);
         push_str(buf, &row.title);
         push_str(buf, &row.detents);
@@ -545,424 +508,112 @@ fn push_str(buf: &mut Vec<u8>, s: &str) {
 /// Decode an `EXDG` tail block starting at `slice[0..]` (for hostless tests and wire checks).
 pub fn decode_dialog_tail(slice: &[u8]) -> Option<DialogTail> {
     let (tail, consumed) = decode_dialog_tail_prefix(slice)?;
-    if consumed != slice.len() {
-        return None;
-    }
-    Some(tail)
+    (consumed == slice.len()).then_some(tail)
 }
 
 /// Decode a framed `EXDG` dialog tail from the start of `slice`, returning the parsed tail and
 /// the exact byte count consumed so callers can parse trailing blocks after `EXDG`.
 pub fn decode_dialog_tail_prefix(slice: &[u8]) -> Option<(DialogTail, usize)> {
-    let mut off = 0usize;
-    let take_u8 = |off: &mut usize| -> Option<u8> {
-        let v = *slice.get(*off)?;
-        *off += 1;
-        Some(v)
-    };
-    let take_u32 = |off: &mut usize| -> Option<u32> {
-        let end = off.checked_add(4)?;
-        let v = u32::from_le_bytes(slice.get(*off..end)?.try_into().ok()?);
-        *off = end;
-        Some(v)
-    };
-    let take_str = |off: &mut usize| -> Option<String> {
-        let len = take_u32(off)? as usize;
-        let end = off.checked_add(len)?;
-        let s = std::str::from_utf8(slice.get(*off..end)?).ok()?.to_owned();
-        *off = end;
-        Some(s)
-    };
-    if take_u32(&mut off)? != DIALOG_TAIL_MAGIC {
-        return None;
-    }
-    let count = take_u32(&mut off)? as usize;
-    if count > slice.len().saturating_sub(off) / 13 {
-        return None;
-    }
-    let mut dialogs = Vec::with_capacity(count.min(256));
-    for _ in 0..count {
-        let node = take_u32(&mut off)?;
-        let generation = take_u32(&mut off)?;
-        let kind = take_u8(&mut off)?;
-        let commanded = take_u8(&mut off)? != 0;
-        let closedby = take_u8(&mut off)?;
-        let open = take_u8(&mut off)? != 0;
-        let grabber = take_u8(&mut off).filter(|&value| value <= 2)?;
-        let title = take_str(&mut off)?;
-        let detents = take_str(&mut off)?;
-        let message = take_str(&mut off)?;
-        let act_count = take_u32(&mut off)? as usize;
-        if act_count > slice.len().saturating_sub(off) / 10 {
-            return None;
-        }
-        let mut actions = Vec::with_capacity(act_count.min(64));
-        for _ in 0..act_count {
-            let act_node = take_u32(&mut off)?;
-            let act_gen = take_u32(&mut off)?;
-            let style = take_u8(&mut off)?;
-            let enabled = take_u8(&mut off)? != 0;
-            let act_title = take_str(&mut off)?;
-            let act_test_id = take_str(&mut off)?;
-            actions.push(DialogTailAction {
-                node: act_node,
-                generation: act_gen,
-                style,
-                enabled,
-                title: act_title,
-                test_id: act_test_id,
-            });
-        }
-        dialogs.push(DialogTailRow {
+    let mut reader = crate::wire::tagged(slice, DIALOG_TAIL_MAGIC)?;
+    let dialogs = crate::wire::rows(&mut reader, 29, 256, |row| {
+        let node = row.u32().ok()?;
+        let generation = row.u32().ok()?;
+        let kind = row.u8().ok()?;
+        let commanded = row.u8().ok()? != 0;
+        let closedby = row.u8().ok()?;
+        let presentation = row.u8().ok().filter(|&value| value <= 2)?;
+        Some(DialogTailRow {
             node,
             generation,
             kind,
             commanded,
             closedby,
-            open,
-            grabber,
-            title,
-            detents,
-            message,
-            actions,
-        });
-    }
-    let open_count = take_u32(&mut off)? as usize;
-    if open_count > slice.len().saturating_sub(off) / 4 {
-        return None;
-    }
-    let mut open_stack = Vec::with_capacity(open_count.min(64));
-    for _ in 0..open_count {
-        open_stack.push(take_u32(&mut off)?);
-    }
+            open: presentation != 0,
+            #[cfg(any(exact_popovers, not(exact_core_product)))]
+            popover: presentation == 2,
+            grabber: row.u8().ok().filter(|&value| value <= 2)?,
+            title: crate::wire::string(row)?,
+            detents: crate::wire::string(row)?,
+            message: crate::wire::string(row)?,
+            actions: crate::wire::rows(row, 18, 64, |action| {
+                Some(DialogTailAction {
+                    node: action.u32().ok()?,
+                    generation: action.u32().ok()?,
+                    style: action.u8().ok()?,
+                    enabled: action.u8().ok()? != 0,
+                    title: crate::wire::string(action)?,
+                    test_id: crate::wire::string(action)?,
+                })
+            })?,
+        })
+    })?;
+    let open_stack = crate::wire::rows(&mut reader, 4, 64, |row| row.u32().ok())?;
     Some((
         DialogTail {
             dialogs,
             open_stack,
         },
-        off,
+        reader.position(),
     ))
 }
 
-/// True when `id` is a commanded popover (`kind == 3`) carrying `role="menu"`.
-pub fn is_menu_popover(snapshot: &Snapshot, id: u32) -> bool {
-    snapshot
-        .row::<Dialog>(id)
-        .is_some_and(|(d, _)| d.commanded != 0 && d.kind == 3)
-        && snapshot.role(id) == Some(Role::Menu)
-}
-
-fn menu_item_labels(snapshot: &Snapshot, child: u32) -> (String, String) {
-    let mut texts: Vec<&str> = Vec::new();
-    if let Some(item) = snapshot.item(child) {
-        for &cid in &item.children {
-            let Some(cnode) = snapshot.item(cid) else {
-                continue;
-            };
-            if cnode.node.kind != Kind::Text as u32 {
-                continue;
-            }
-            let hidden = snapshot
-                .row::<Authored>(cid)
-                .is_some_and(|(a, _)| a.state & state::DISPLAYNONE != 0);
-            if hidden {
-                continue;
-            }
-            if let Some((_, value)) = snapshot.row::<Text>(cid) {
-                if !value.is_empty() {
-                    texts.push(value.as_str());
-                }
-            }
-        }
-    }
-    if let Some(&first) = texts.first() {
-        let second = texts.get(1).copied().unwrap_or("");
-        (first.to_owned(), second.to_owned())
-    } else {
-        (snapshot.name(child).unwrap_or_default(), String::new())
-    }
-}
-
-fn is_submenu_of(snapshot: &Snapshot, menu_id: u32, inner_id: u32) -> bool {
-    if !is_menu_popover(snapshot, inner_id) {
-        return false;
-    }
-    let Some(menu_item) = snapshot.item(menu_id) else {
-        return false;
-    };
-    let menu_parent = snapshot.parent(menu_id);
-    let inner_parent = snapshot.parent(inner_id);
-    if inner_parent != Some(menu_id) && !(menu_parent.is_some() && inner_parent == menu_parent) {
-        return false;
-    }
-    menu_item.children.iter().any(|&child| {
-        snapshot
-            .row::<DialogPart>(child)
-            .is_some_and(|(p, _)| p.owner == menu_id && p.part == 4)
-            && snapshot
-                .row::<Invocation>(child)
-                .is_some_and(|(inv, _)| inv.command == 6 && inv.target == inner_id)
-    })
-}
-
-fn collect_menu_items(
-    snapshot: &Snapshot,
-    menu_id: u32,
-    test_ids: &HashMap<u32, String>,
-    allow_submenu: bool,
-) -> Vec<MenuTailItem> {
-    let Some(menu_item) = snapshot.item(menu_id) else {
-        return Vec::new();
-    };
-    let menu_flags = menu_item.node.flags;
-    let menu_parent = snapshot.parent(menu_id);
-    let mut items: Vec<MenuTailItem> = Vec::new();
-    let mut group_id: u16 = 0;
-    let mut group_nonempty = false;
-    for &child in &menu_item.children {
-        let Some(row) = snapshot.item(child) else {
-            continue;
-        };
-        let Some((part, _)) = snapshot.row::<DialogPart>(child) else {
-            continue;
-        };
-        if part.owner != menu_id {
-            continue;
-        }
-        let ax_state = snapshot.row::<Authored>(child).map_or(0, |(a, _)| a.state);
-        if ax_state & state::DISPLAYNONE != 0 {
-            continue;
-        }
-        if part.part == 5 {
-            if group_nonempty {
-                group_id = group_id.saturating_add(1);
-                group_nonempty = false;
-            }
-            continue;
-        }
-        if part.part != 4 {
-            continue;
-        }
-        let enabled = row.node.flags & flag::DISABLED == 0
-            && (row.node.flags | menu_flags) & flag::AUTHOREDINERT == 0;
-        let destructive = part.style == 2;
-        let role = snapshot.role(child);
-        let is_radio = role == Some(Role::Menuitemradio);
-        let checkable = is_radio || role == Some(Role::Menuitemcheckbox);
-        let checked = checkable && (ax_state & state::CHECKED != 0);
-        let (title, subtitle) = menu_item_labels(snapshot, child);
-        let test_id = test_ids.get(&child).cloned().unwrap_or_default();
-
-        let mut flags = 0u8;
-        if enabled {
-            flags |= MENU_ITEM_ENABLED;
-        }
-        if destructive {
-            flags |= MENU_ITEM_DESTRUCTIVE;
-        }
-        if checkable {
-            flags |= MENU_ITEM_CHECKABLE;
-        }
-        if checked {
-            flags |= MENU_ITEM_CHECKED;
-        }
-        if is_radio {
-            flags |= MENU_ITEM_RADIO;
-        }
-
-        let mut children = Vec::new();
-        if let Some((inv, _)) = snapshot.row::<Invocation>(child) {
-            if inv.command == 6 && is_menu_popover(snapshot, inv.target) {
-                if !allow_submenu {
-                    continue;
-                }
-                let inner_parent = snapshot.parent(inv.target);
-                let allowed_owner = inner_parent == Some(menu_id)
-                    || (menu_parent.is_some() && inner_parent == menu_parent);
-                if !allowed_owner {
-                    continue;
-                }
-                flags |= MENU_ITEM_SUBMENU;
-                if enabled {
-                    children = collect_menu_items(snapshot, inv.target, test_ids, false);
-                }
-            }
-        }
-
-        items.push(MenuTailItem {
-            node: child,
-            generation: row.node.generation,
-            group_id,
-            flags,
-            title,
-            subtitle,
-            test_id,
-            children,
-        });
-        group_nonempty = true;
-    }
-    items
-}
-
-fn build_menu_tail(
-    snapshot: &Snapshot,
-    state: &DialogHostState,
-    test_ids: &HashMap<u32, String>,
-) -> MenuTail {
-    let mut menus = Vec::new();
-    for &(id, gen) in &state.open {
-        if !is_menu_popover(snapshot, id) {
-            continue;
-        }
-        let items = collect_menu_items(snapshot, id, test_ids, true);
-        if items.is_empty() {
-            continue;
-        }
-        let invoker = state.invokers.get(&id).copied().unwrap_or(0);
-        menus.push(MenuTailRow {
-            node: id,
-            generation: gen,
-            invoker,
-            items,
-        });
-    }
-    MenuTail { menus }
-}
-
-fn encode_menu_items(buf: &mut Vec<u8>, items: &[MenuTailItem]) {
-    buf.extend_from_slice(&(items.len() as u32).to_le_bytes());
-    for item in items {
-        buf.extend_from_slice(&item.node.to_le_bytes());
-        buf.extend_from_slice(&item.generation.to_le_bytes());
-        buf.extend_from_slice(&item.group_id.to_le_bytes());
-        buf.push(item.flags);
-        push_str(buf, &item.title);
-        push_str(buf, &item.subtitle);
-        push_str(buf, &item.test_id);
-        encode_menu_items(buf, &item.children);
-    }
-}
-
-/// Append the optional `EXMN` anchored menu tail right after `EXDG`. Emits zero bytes when no open
-/// popover carries `role="menu"` and no previous menu needs clearing.
-pub(crate) fn encode_menu_tail(
-    buf: &mut Vec<u8>,
-    whole: bool,
-    snapshot: &Snapshot,
-    test_ids: &HashMap<u32, String>,
-    state: &mut DialogHostState,
-) {
-    let tail = build_menu_tail(snapshot, state, test_ids);
-    if tail.menus.is_empty() && state.last_menu_tail.is_none() {
-        return;
-    }
-    if !whole && state.last_menu_tail.as_ref() == Some(&tail) {
-        return;
-    }
-    buf.extend_from_slice(&MENU_TAIL_MAGIC.to_le_bytes());
-    buf.extend_from_slice(&(tail.menus.len() as u32).to_le_bytes());
-    for row in &tail.menus {
-        buf.extend_from_slice(&row.node.to_le_bytes());
-        buf.extend_from_slice(&row.generation.to_le_bytes());
-        buf.extend_from_slice(&row.invoker.to_le_bytes());
-        encode_menu_items(buf, &row.items);
-    }
-    state.last_menu_tail = if tail.menus.is_empty() {
-        None
-    } else {
-        Some(tail)
-    };
-}
-
-fn decode_menu_items(slice: &[u8], off: &mut usize, depth: u8) -> Option<Vec<MenuTailItem>> {
-    if depth > 2 {
-        return None;
-    }
-    let take_u8 = |off: &mut usize| -> Option<u8> {
-        let v = *slice.get(*off)?;
-        *off += 1;
-        Some(v)
-    };
-    let take_u16 = |off: &mut usize| -> Option<u16> {
-        let end = off.checked_add(2)?;
-        let v = u16::from_le_bytes(slice.get(*off..end)?.try_into().ok()?);
-        *off = end;
-        Some(v)
-    };
-    let take_u32 = |off: &mut usize| -> Option<u32> {
-        let end = off.checked_add(4)?;
-        let v = u32::from_le_bytes(slice.get(*off..end)?.try_into().ok()?);
-        *off = end;
-        Some(v)
-    };
-    let take_str = |off: &mut usize| -> Option<String> {
-        let len = take_u32(off)? as usize;
-        let end = off.checked_add(len)?;
-        let s = std::str::from_utf8(slice.get(*off..end)?).ok()?.to_owned();
-        *off = end;
-        Some(s)
-    };
-    let count = take_u32(off)? as usize;
-    if count > slice.len().saturating_sub(*off) / 11 {
-        return None;
-    }
-    let mut items = Vec::with_capacity(count.min(64));
-    for _ in 0..count {
-        let node = take_u32(off)?;
-        let generation = take_u32(off)?;
-        let group_id = take_u16(off)?;
-        let flags = take_u8(off)?;
-        let title = take_str(off)?;
-        let subtitle = take_str(off)?;
-        let test_id = take_str(off)?;
-        let children = decode_menu_items(slice, off, depth + 1)?;
-        items.push(MenuTailItem {
-            node,
-            generation,
-            group_id,
-            flags,
-            title,
-            subtitle,
-            test_id,
-            children,
-        });
-    }
-    Some(items)
-}
-
-/// Decode a framed `EXMN` anchored menu tail from the start of `slice`.
-pub fn decode_menu_tail_prefix(slice: &[u8]) -> Option<(MenuTail, usize)> {
-    let mut off = 0usize;
-    let take_u32 = |off: &mut usize| -> Option<u32> {
-        let end = off.checked_add(4)?;
-        let v = u32::from_le_bytes(slice.get(*off..end)?.try_into().ok()?);
-        *off = end;
-        Some(v)
-    };
-    if take_u32(&mut off)? != MENU_TAIL_MAGIC {
-        return None;
-    }
-    let count = take_u32(&mut off)? as usize;
-    if count > slice.len().saturating_sub(off) / 16 {
-        return None;
-    }
-    let mut menus = Vec::with_capacity(count.min(16));
-    for _ in 0..count {
-        let node = take_u32(&mut off)?;
-        let generation = take_u32(&mut off)?;
-        let invoker = take_u32(&mut off)?;
-        let items = decode_menu_items(slice, &mut off, 0)?;
-        menus.push(MenuTailRow {
-            node,
-            generation,
-            invoker,
-            items,
-        });
-    }
-    Some((MenuTail { menus }, off))
-}
-
 impl crate::Session {
+    #[cfg(all(exact_android_canvas, any(exact_canvas_pans, not(exact_core_product))))]
+    pub(crate) fn invoker_changes_stack(&mut self, now_ms: u64) -> bool {
+        let projected = matches!(
+            self.flight,
+            crate::FlightState::InFlight {
+                theme_only: false,
+                ..
+            }
+        );
+        let mut shows = Vec::new();
+        let mut index = 0;
+        while let Some(p) = self.dialogs.deferred_invokers.get(index).copied() {
+            let d = &self.dialogs;
+            let id = p.target;
+            match (p.command, d.is_open(id)) {
+                (2 | 5 | 6, true) => return true,
+                (3, true) => {
+                    if projected && !self.engine.begin_pan_request(true) {
+                        return true;
+                    }
+                    self.engine.set_pan_shows(&shows);
+                    let closed = self.request_close(id, None, false, projected, now_ms);
+                    // A waiting or accepted request can consume the sample without
+                    // dispatching a pan. Its show candidates belong to this request.
+                    self.engine.set_pan_shows(&[]);
+                    if !projected && self.engine.take_waiting_request() {
+                        return true;
+                    }
+                    // Earlier commands were inert before this request. Replaying a redundant
+                    // show after an allowed close would reopen the sheet.
+                    self.dialogs.deferred_invokers.drain(..=index);
+                    index = 0;
+                    shows.clear();
+                    if closed {
+                        return true;
+                    }
+                    continue;
+                }
+                (1 | 4 | 6, _) if !d.closed_in_pending_turn.contains(&id) => {
+                    let mounted = self.snapshot.item(id).map(|i| (id, i.node.generation));
+                    if mounted.is_some_and(|m| !d.open.contains(&m)) {
+                        if !projected {
+                            shows.push(id);
+                        } else if self.engine.dialog_can_open(id, true) {
+                            return true;
+                        }
+                    }
+                }
+                _ => {}
+            }
+            index += 1;
+        }
+        self.engine.set_pan_shows(&shows);
+        false
+    }
+
     /// The backdrop has already consumed the system bars and keyboard.
     pub fn resize_sheet(&mut self, node: u32, generation: u32, width: f32, height: f32) -> bool {
         let owner = ContentOwnerId { node, generation };
@@ -976,7 +627,13 @@ impl crate::Session {
     }
 
     pub(crate) fn sync_presented_dialogs_to_engine(&mut self, closed: &[(u32, u32)]) {
+        #[cfg(all(exact_android_canvas, any(exact_canvas_pans, not(exact_core_product))))]
+        self.engine.interrupt_dialog_pan();
         for &(node, generation) in closed {
+            #[cfg(any(exact_popovers, not(exact_core_product)))]
+            if !self.dialogs.is_open(node) {
+                self.dialogs.popovers.remove(&node);
+            }
             // A command batch can close and reopen the same mounted sheet.
             let sheet = self
                 .snapshot
@@ -1000,7 +657,11 @@ impl crate::Session {
             match cmd.action {
                 DialogAction::ShowModal | DialogAction::Show => {
                     self.dialogs.closed_in_pending_turn.remove(&cmd.target);
-                    if self.dialogs.open_dialog(&self.snapshot, cmd.target) {
+                    if self.dialogs.open_dialog(
+                        &self.snapshot,
+                        cmd.target,
+                        cmd.action == DialogAction::Show,
+                    ) {
                         changed = true;
                     }
                 }
@@ -1018,7 +679,7 @@ impl crate::Session {
                             changed = true;
                             closed_targets.extend(closed);
                         }
-                    } else if self.dialogs.open_dialog(&self.snapshot, cmd.target) {
+                    } else if self.dialogs.open_dialog(&self.snapshot, cmd.target, true) {
                         self.dialogs.closed_in_pending_turn.remove(&cmd.target);
                         changed = true;
                     }
@@ -1043,9 +704,10 @@ impl crate::Session {
         for item in deferred {
             if item.opens(&self.dialogs) {
                 if !closed_by_handler.contains(&item.target)
-                    && self.dialogs.open_dialog(&self.snapshot, item.target)
+                    && self
+                        .dialogs
+                        .open_dialog(&self.snapshot, item.target, item.command != 1)
                 {
-                    self.dialogs.invokers.insert(item.target, item.invoker);
                     self.sync_presented_dialogs_to_engine(&[]);
                     self.dialogs.pending_tail_sync = true;
                 }
@@ -1155,11 +817,7 @@ impl crate::Session {
                 // or imperatively close the target dialog take precedence over a stale snapshot.
                 self.dialogs
                     .deferred_invokers
-                    .push(PendingInvokerTransition {
-                        invoker: node,
-                        target,
-                        command,
-                    });
+                    .push(PendingInvokerTransition { target, command });
                 Some(true)
             }
         }
@@ -1188,23 +846,42 @@ impl crate::Session {
         fence_pending_dialog: bool,
         now_ms: u64,
     ) -> bool {
-        let Some(&(id, gen)) = self.dialogs.open.iter().find(|&&(id, _)| id == dialog_node) else {
+        self.request_close(
+            dialog_node,
+            expected_gen,
+            fence_pending_dialog,
+            true,
+            now_ms,
+        )
+    }
+
+    fn request_close(
+        &mut self,
+        id: u32,
+        expected_gen: Option<u32>,
+        fence_pending_dialog: bool,
+        projected: bool,
+        now_ms: u64,
+    ) -> bool {
+        let Some(&(_, gen)) = self.dialogs.open.iter().find(|&&(node, _)| node == id) else {
             return false;
         };
-        if let Some(want) = expected_gen {
-            if want != gen {
-                return false;
-            }
+        if expected_gen.is_some_and(|want| want != gen) {
+            return false;
         }
         let Some((row, _)) = self.snapshot.row::<Dialog>(id) else {
             return false;
         };
-        if row.closedby == 0 {
+        if projected && self.dialogs.closedby(row, &self.engine) == 0 {
             self.dialogs.pending_tail_sync = true;
             return false;
         }
         self.dialogs.next_request += 1;
         let req_id = self.dialogs.next_request;
+        #[cfg(all(exact_android_canvas, any(exact_canvas_pans, not(exact_core_product))))]
+        if !projected {
+            self.engine.check_live_request(req_id);
+        }
         let rev = self.snapshot.header.revision;
         let _ = self.post_native_dialog_event(
             exact_scene::Target::new(rev, id, gen),
@@ -1244,13 +921,7 @@ impl crate::Session {
             return false;
         }
         let owner = part.owner;
-        let Some(&(top_open, _)) = self.dialogs.open.last() else {
-            return false;
-        };
-        let valid_owner = owner == top_open
-            || (is_menu_popover(&self.snapshot, top_open)
-                && is_submenu_of(&self.snapshot, top_open, owner));
-        if !valid_owner {
+        if self.dialogs.open.last().map(|&(id, _)| id) != Some(owner) {
             return false;
         }
         if !self.snapshot.accepts_target(&exact_scene::Target::new(
@@ -1269,11 +940,26 @@ impl crate::Session {
             now_ms,
         );
         if ok {
-            self.close_dialog_and_notify(top_open, now_ms);
+            self.close_dialog_and_notify(owner, now_ms);
         } else {
             self.dialogs.pending_tail_sync = true;
         }
         ok
+    }
+
+    /// A press on a popover invoker runs its own command on release. Closing on
+    /// the outside touch as well would turn a toggle into a second opening.
+    #[cfg(any(exact_popovers, not(exact_core_product)))]
+    pub fn dismiss_from_window(
+        &mut self,
+        dialog_node: u32,
+        generation: u32,
+        outside_target: u32,
+        now_ms: u64,
+    ) -> bool {
+        let invocation = self.snapshot.row::<Invocation>(outside_target);
+        !invocation.is_some_and(|(inv, _)| inv.target == dialog_node)
+            && self.dismiss_dialog(dialog_node, generation, true, now_ms)
     }
 
     /// Dismiss an open dialog from Android's native `Dialog` / `AlertDialog` callback, fenced

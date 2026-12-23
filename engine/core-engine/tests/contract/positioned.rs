@@ -192,3 +192,154 @@ fn viewport_zero_minima_keep_an_absolute_child_at_the_resized_corner() {
         assert_eq!((child.width, child.height), (20., 20.));
     }
 }
+
+#[test]
+fn computed_position_reorders_the_later_panel_on_both_toggles() {
+    let plan = contract::compile(
+        r##"component App:
+  state raised = false
+  action toggle:
+    raised = !raised
+  view:
+    view position="relative":
+      view height=110:
+        view position=(raised ? "absolute" : "static") top=150 left=60 width=140 height=90 background-color="#ff0000"
+      view width=300 height=180 background-color="#0000ff"
+      button "Toggle" press=toggle
+"##,
+    ).unwrap();
+    let mut engine = exact_core_engine::CoreEngine::new(&plan, 1, host(VIEWPORT)).unwrap();
+    engine.open("/").unwrap();
+    let mut scene = Snapshot::default();
+    for step in 0..3 {
+        super::present(&mut engine, &mut scene);
+        let root = scene.item(scene.tables().roots[0]).unwrap();
+        let badge = scene.item(root.children[0]).unwrap().children[0];
+        let rank = |id| {
+            scene
+                .row::<exact_scene::PaintOrder>(id)
+                .map_or(0, |(row, _)| row.rank)
+        };
+        // A positioned descendant makes the later panel paint in the same phase.
+        let expected = if step == 1 { (1, 1) } else { (0, 0) };
+        assert_eq!((rank(badge), rank(root.children[1])), expected);
+        if step < 2 {
+            let node = root.children[2];
+            assert_eq!(engine.post(Event::Press { node }), Verdict::Queued);
+            assert_eq!(engine.run(), Verdict::Accepted);
+        }
+    }
+}
+
+fn position_frames(source: &str) -> [exact_scene::Tables; 3] {
+    let plan = contract::compile(source).unwrap();
+    let mut engine = exact_core_engine::CoreEngine::new(&plan, 1, host(VIEWPORT))
+        .unwrap_or_else(|e| panic!("{source}\n{e}"));
+    engine.open("/").unwrap();
+    let mut scene = Snapshot::default();
+    std::array::from_fn(|step| {
+        super::present(&mut engine, &mut scene);
+        let tables = scene.tables();
+        if step < 2 {
+            let root = scene.item(tables.roots[0]).unwrap();
+            let node = *root.children.last().unwrap();
+            assert_eq!(engine.post(Event::Press { node }), Verdict::Queued);
+            assert_eq!(engine.run(), Verdict::Accepted);
+        }
+        tables
+    })
+}
+
+#[test]
+fn computed_position_closed_expressions_paint_like_their_literal_arms() {
+    let source = |expr: &str, write: &str, initial: &str| {
+        format!(
+            r##"fn pick(x: string) -> string = x
+component App:
+  state up = false
+  state mode = "{initial}"
+  action toggle:
+    mode = {write}
+    up = !up
+  view:
+    view width=140 height=190 background-color="#ffffff":
+      view testId="badge" position={expr} top=8 left=8 width=40 height=20 background-color="#ff0000"
+      view width=70 height=20 background-color=(up ? "#00ff00" : "#0000ff")
+      button "Next" press=toggle testId="advance"
+"##
+        )
+    };
+    let frames = |expr: &str| position_frames(&source(expr, r#""static""#, "static"));
+    let inactive = frames(r#""static""#);
+    let active = frames(r#""relative""#);
+    assert_ne!(inactive[1], active[1]);
+    for (off, on, expected) in [
+        (
+            "static",
+            "relative",
+            [&inactive[0], &active[1], &inactive[2]],
+        ),
+        (
+            "static",
+            "static",
+            [&inactive[0], &inactive[1], &inactive[2]],
+        ),
+        ("relative", "relative", [&active[0], &active[1], &active[2]]),
+    ] {
+        let choice = format!(
+            r#"(match (up ? some(1) : none) {{ case some(n) => "{on}", case none => "{off}" }})"#
+        );
+        let write = format!(r#"up ? "{off}" : "{on}""#);
+        assert_eq!(frames(&choice).each_ref(), expected, "{choice}");
+        assert_eq!(
+            position_frames(&source("mode", &write, off)).each_ref(),
+            expected,
+            "{write}"
+        );
+        if off == on {
+            assert_eq!(frames(&format!(r#"pick("{on}")"#)).each_ref(), expected);
+        }
+    }
+}
+
+#[test]
+fn computed_position_shared_guard_paints_only_the_reachable_pairs() {
+    let source = |parent: &str, child: &str| {
+        format!(
+            r##"component App:
+  state up = false
+  action toggle:
+    up = !up
+  view:
+    view width=200 height=180 max-height=200:
+      view position={parent} width=90 height=60 background-color="#ffffff":
+        view testId="badge" position={child} top=8 left=8 width=40 height=20 background-color="#ff0000"
+      view width=70 height=20 background-color=(up ? "#00ff00" : "#0000ff")
+      button "Next" press=toggle testId="advance"
+"##
+        )
+    };
+    let parent = r#"(up ? "relative" : "static")"#;
+    let child = r#"(up ? "absolute" : "static")"#;
+    let raised = position_frames(&source(r#""relative""#, r#""absolute""#));
+    let lowered = position_frames(&source(r#""static""#, r#""static""#));
+    assert_eq!(
+        position_frames(&source(parent, child)).each_ref(),
+        [&lowered[0], &raised[1], &lowered[2]]
+    );
+    for bad in [
+        source(parent, r#"(up ? "static" : "absolute")"#),
+        source(parent, child)
+            .replace("state up", "state other = true\n  state up")
+            .replace("up ? \"absolute\"", "other ? \"absolute\""),
+    ] {
+        let plan = contract::compile(&bad).unwrap();
+        let refusal = exact_core_engine::CoreEngine::new(&plan, 1, host(VIEWPORT))
+            .err()
+            .unwrap();
+        assert!(
+            refusal.contains("layout.positioned-viewport-geometry"),
+            "{refusal}"
+        );
+    }
+}

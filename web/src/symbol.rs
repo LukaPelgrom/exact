@@ -256,7 +256,7 @@ impl Symbol {
         let mask = self
             .mask
             .as_ref()
-            .map(|m| format!(" mask=\"{}\"", escape(m)))
+            .map(|m| super::html_attribute("mask", m))
             .unwrap_or_default();
         format!(
             " viewBox=\"{}\" width=\"1em\" height=\"1em\"{mask}{}{}{mark}",
@@ -358,14 +358,7 @@ pub(crate) fn symbol(plan: &Plan, source: &str) -> Result<Symbol, String> {
 /// A design with portable icons can construct icon names from live data.
 /// Literal sources still go through the static symbol and URL checks.
 pub(crate) fn dynamic(plan: &Plan, code: exact_plan::Code) -> bool {
-    !plan.icons.is_empty()
-        && !matches!(
-            crate::lowering::lower(plan, code),
-            Ok(crate::lowering::Body {
-                value: crate::lowering::Expr::Text(_),
-                ..
-            })
-        )
+    !plan.icons.is_empty() && !matches!(crate::lowering::text(plan, code), Ok(Some(_)))
 }
 
 pub(super) fn live_source(

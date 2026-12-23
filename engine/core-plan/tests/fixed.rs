@@ -51,34 +51,26 @@ fn authored_argument_refusals_match_the_runner_before_a_turn() {
     let p=contract::compile("component App\n  state n = 0\n  action assign(v: number, note: string)\n    n = v\n  view\n    text n.toString()\n").unwrap();
     let mut s = boot(&p, 1, Default::default(), exact_core_plan::StyleColumn::Web).unwrap();
     let before = s.reader();
-    for (args, expected) in [
-        (
-            vec![],
-            "Arity { action: \"assign\", expected: 2, actual: 0 }",
-        ),
-        (
-            vec![Value::str("n"), Value::str("")],
-            "ArgumentType { action: \"assign\", param: \"v\" }",
-        ),
-        (
-            vec![Value::Number(f64::INFINITY), Value::str("")],
-            "NonFiniteValue { name: \"v\" }",
-        ),
-        (
-            vec![
-                Value::Number(2.),
-                Value::from("x".repeat(exact_plan::strings::MAX_STRING + 1)),
-            ],
-            "StringTooLong { name: \"note\" }",
-        ),
-    ] {
-        assert_eq!(
-            format!("{:?}", s.action(ActionsId(0), &args).unwrap_err()),
-            expected
-        );
+    let turns = s.core().outcomes().len();
+    let mut refuse = |args: &[Value], expected| {
+        let err = s.action(ActionsId(0), args).unwrap_err();
+        assert_eq!(format!("{err:?}"), expected);
+        assert_eq!(s.core().outcomes().len(), turns);
         assert_eq!(s.reader().epoch(), before.epoch());
         assert_eq!(s.slot(exact_plan::SlotsId(0)), Some(&Value::Number(0.)));
-    }
+    };
+    refuse(&[], r#"Arity { action: "assign", expected: 2, actual: 0 }"#);
+    let wrong = [Value::str("n"), Value::str("")];
+    refuse(&wrong, r#"ArgumentType { action: "assign", param: "v" }"#);
+    let infinity = [Value::Number(f64::INFINITY), Value::str("")];
+    refuse(&infinity, r#"NonFiniteValue { name: "v" }"#);
+    let long = "x".repeat(exact_plan::strings::MAX_STRING + 1);
+    let args = [Value::Number(2.), long.into()];
+    refuse(&args, r#"StringTooLong { name: "note" }"#);
+    let unknown = ActionsId(1);
+    let err = s.action(unknown, &[]).unwrap_err();
+    assert_eq!(err, exact_core_plan::ActionError::UnknownAction(unknown));
+    assert_eq!(s.core().outcomes().len(), turns);
 }
 
 #[test]

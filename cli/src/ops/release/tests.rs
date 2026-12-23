@@ -117,24 +117,14 @@ fn web_bundle_skips_size_measurement() {
 }
 
 #[test]
-fn macos_sdk_accepts_a_versioned_xcode_bundle_or_its_developer_directory() {
-    let tmp = tempfile::tempdir().unwrap();
-    let bundle = tmp.path().join("Xcode-Beta.app");
-    let developer = bundle.join("Contents/Developer");
-    let sdks = developer.join("Platforms/MacOSX.platform/Developer/SDKs");
-    std::fs::create_dir_all(&sdks).unwrap();
-    assert!(!has_macos_sdk(&bundle));
-    std::fs::create_dir(sdks.join("MacOSX.sdk")).unwrap();
-    assert!(has_macos_sdk(&bundle) && has_macos_sdk(&developer));
-}
-
-#[test]
 fn xcode_selection_reason_fits_its_source_and_the_installed_xcode() {
-    use DeveloperSource::*;
+    use Source::*;
+    let [macos, ios] =
+        [ReleasePlatform::Macos, ReleasePlatform::Ios].map(|platform| xcode_sdk(platform).unwrap());
     let tools = Path::new("/Library/Developer/CommandLineTools");
     for source in [Environment, XcodeSelect] {
         for xcode_ready in [true, false] {
-            let text = xcode_selection_reason(tools, source, xcode_ready);
+            let text = xcode_selection_reason(ios, tools, source, xcode_ready);
             assert!(text.contains(&format!("selects {tools:?}.")), "{text}");
             // DEVELOPER_DIR overrides any xcode-select choice for the process.
             assert_eq!(text.contains("sudo xcode-select -s"), source == XcodeSelect);
@@ -142,37 +132,20 @@ fn xcode_selection_reason_fits_its_source_and_the_installed_xcode() {
             assert_eq!(text.contains("Install Xcode"), !xcode_ready, "{text}");
         }
     }
-    let text = xcode_selection_reason(Path::new(XCODE), Default, false);
-    assert!(text.contains("none is selected and \"/Applications/Xcode.app\" has no macOS SDK"));
-    assert!(
-        text.contains("Install Xcode if this Mac has none"),
-        "{text}"
-    );
-    let text = xcode_selection_reason(Path::new("/tmp/a\nb"), Environment, true);
+    for (sdk, name) in [(macos, "macOS"), (ios, "iOS")] {
+        let text = xcode_selection_reason(sdk, Path::new(XCODE), Default, false);
+        let found = format!("none is selected and \"{XCODE}\" has no {name} SDK");
+        assert!(text.contains(&found), "{text}");
+        assert!(
+            text.contains("Install Xcode if this Mac has none"),
+            "{text}"
+        );
+    }
+    let text = xcode_selection_reason(macos, Path::new("/tmp/a\nb"), Environment, true);
     assert!(
         !text.contains('\n') && text.contains(r#""/tmp/a\nb""#),
         "{text}"
     );
-}
-
-#[cfg(unix)]
-#[test]
-fn developer_dir_follows_the_variable_then_the_xcode_select_link() {
-    use DeveloperSource::*;
-    let tmp = tempfile::tempdir().unwrap();
-    let (link, tools) = (tmp.path().join("link"), tmp.path().join("CommandLineTools"));
-    let chosen = |variable: Option<&str>| select_developer_dir(variable.map(Into::into), &link);
-    assert_eq!(chosen(None), (XCODE.into(), Default));
-    // A dangling link still names the directory it selects.
-    std::os::unix::fs::symlink(&tools, &link).unwrap();
-    for variable in [None, Some("")] {
-        let (dir, source) = chosen(variable);
-        assert_eq!((dir.as_path(), source), (link.as_path(), XcodeSelect));
-        assert_eq!(shown_developer_dir(dir, source), tools);
-    }
-    let (dir, source) = chosen(Some(link.to_str().unwrap()));
-    assert_eq!(source, Environment);
-    assert_eq!(shown_developer_dir(dir, source), link);
 }
 
 pub(super) fn development_driver(cwd: &Path) -> impl Fn() -> std::process::Command + 'static {
@@ -210,4 +183,81 @@ fn seeded_development_publication() {
         writeln!(input, "{}", json!(result)).unwrap();
     }
     assert!(fixture.wait().unwrap().success() && published);
+}
+
+#[test]
+fn seeded_windows_publication_keeps_the_last_verified_app() {
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path();
+    let exe = out.join("Hello.exe");
+    let publish =
+        |bytes: &[u8], admitted: &[u8]| windows::publish_exe(out, bytes, b"current", admitted);
+    std::fs::write(&exe, b"previous").unwrap();
+    assert!(publish(b"candidate", b"stale").is_err());
+    assert_eq!(std::fs::read(&exe).unwrap(), b"previous");
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        let held = std::fs::File::options()
+            .read(true)
+            .share_mode(1)
+            .open(&exe)
+            .unwrap();
+        assert!(publish(b"candidate", b"current").is_err());
+        drop(held);
+        assert_eq!(std::fs::read(&exe).unwrap(), b"previous");
+    }
+    let artifact = publish(b"candidate", b"current").unwrap();
+    assert_eq!(artifact.revision, exact_toolchain::digest(b"candidate"));
+    assert_eq!(std::fs::read(&exe).unwrap(), b"candidate");
+    assert_eq!(out.read_dir().unwrap().count(), 1);
+}
+
+#[test]
+fn seeded_windows_inputs_reject_another_app_and_unsupported_resources() {
+    let root = tempfile::tempdir().unwrap();
+    let app = root.path().join("apps/hello");
+    let host = root.path().join("host/windows");
+    std::fs::create_dir_all(&host).unwrap();
+    std::fs::create_dir_all(&app).unwrap();
+    std::fs::write(host.join("hello.rs"), "").unwrap();
+    let input = |path: &Path| windows::input(root.path(), path);
+    assert!(input(root.path()).is_err());
+    let manifest = include_str!("../../../../apps/hello/app.json");
+    std::fs::write(app.join("app.json"), manifest).unwrap();
+    let source = app.join("app.contract");
+    std::fs::write(&source, "invalid").unwrap();
+    assert!(input(&app).unwrap_err().contains("app.contract:"));
+    let clicks = "component Hello:\n  state n = 0\n  action add(e: MouseEvent):\n    n = e.detail\n  view:\n    button aria-label=\"Add\" press=add:\n      text `${n}`\n";
+    std::fs::write(&source, clicks).unwrap();
+    contract::compile(clicks).unwrap();
+    assert!(input(&app).unwrap_err().contains("mouse-detail-target"));
+    std::fs::write(source, include_str!("../../../../apps/hello/app.contract")).unwrap();
+    assert!(!input(&app).unwrap().is_empty());
+    let mut store: serde_json::Value = serde_json::from_str(manifest).unwrap();
+    store["deploy"]["store"]["windows"] = json!("1");
+    std::fs::write(app.join("app.json"), store.to_string()).unwrap();
+    assert!(input(&app).unwrap_err().contains("app.json"));
+    std::fs::write(app.join("app.json"), manifest).unwrap();
+    std::fs::write(app.join("app.ts"), "").unwrap();
+    assert!(input(&app).is_err());
+}
+
+#[test]
+#[cfg(windows)]
+fn seeded_windows_verifier_keeps_the_admission_remedy() {
+    use std::os::windows::process::ExitStatusExt;
+    use std::process::{ExitStatus, Output};
+
+    let refusal = |stderr: &str| {
+        windows::verified_plan(Output {
+            status: ExitStatus::from_raw(7),
+            stdout: Vec::new(),
+            stderr: stderr.as_bytes().to_vec(),
+        })
+        .unwrap_err()
+    };
+    let remedy = "put one permanent head with only a title under the root view";
+    assert!(refusal(&format!("Error: \"{remedy}\"\r\n")).contains(remedy));
+    assert!(refusal(" \r\n").contains('7'));
 }

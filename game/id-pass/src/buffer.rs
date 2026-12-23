@@ -281,12 +281,13 @@ pub fn audit_visibility(
         });
     }
 
-    let seen_records: Vec<_> = report
+    let mut rects: Vec<_> = report
         .seen
         .iter()
         .filter(|s| target.matches(&s.owner))
+        .map(|s| s.placed.rect)
         .collect();
-    if seen_records.is_empty() {
+    if rects.is_empty() {
         if let Some(rej) = report.rejected.iter().find(|r| target.matches(&r.owner)) {
             return Ok(ExactVisibility::RejectedByProducer {
                 producer: rej.producer.to_string(),
@@ -297,28 +298,33 @@ pub fn audit_visibility(
     }
 
     let [w, h] = id_buffer.dimensions();
-    let total_pixels = u64::from(w) * u64::from(h);
-    let mut any_non_zero_extent = false;
-    let mut any_on_screen = false;
+    rects.retain(|&[l, t, r, b]| l < r && t < b && [l, t, r, b].into_iter().all(f32::is_finite));
+    if rects.is_empty() {
+        return Ok(ExactVisibility::ZeroExtent);
+    }
+    rects.retain(|&[l, t, r, b]| r > 0.0 && b > 0.0 && l < w as f32 && t < h as f32);
+    if rects.is_empty() {
+        return Ok(ExactVisibility::OffScreen);
+    }
+
     let mut visible_pixels = 0u64;
     let mut bounds = [w, h, 0, 0];
     let mut occluders: OrderedMap<Owner, u64> = OrderedMap::new();
 
-    for rec in &seen_records {
-        let [l, t, r, b] = rec.placed.rect;
-        if !l.is_finite() || !t.is_finite() || !r.is_finite() || !b.is_finite() || r <= l || b <= t
-        {
-            continue;
-        }
-        any_non_zero_extent = true;
-        if r <= 0.0 || b <= 0.0 || l >= w as f32 || t >= h as f32 {
-            continue;
-        }
-        any_on_screen = true;
+    // In left-edge order any overlap on a row is a prefix of the next span.
+    shared_sort_by(&mut rects, |a, b| a[0].total_cmp(&b[0]));
+    let mut row_ends = (rects.len() > 1).then(|| vec![0; h as usize]);
+    for [l, t, r, b] in rects {
         let (x0, x1) = pixel_range(l, r, w);
         let (y0, y1) = pixel_range(t, b, h);
         for py in y0..y1 {
-            for px in x0..x1 {
+            let mut start = x0;
+            if let Some(ends) = &mut row_ends {
+                let end = &mut ends[py as usize];
+                start = start.max(*end);
+                *end = (*end).max(x1);
+            }
+            for px in start..x1 {
                 if let Some(hit) = id_buffer.pick(px, py, table)? {
                     if target.matches(&hit.owner) {
                         visible_pixels += 1;
@@ -336,17 +342,11 @@ pub fn audit_visibility(
         }
     }
 
-    if !any_non_zero_extent {
-        return Ok(ExactVisibility::ZeroExtent);
-    }
-    if !any_on_screen {
-        return Ok(ExactVisibility::OffScreen);
-    }
     let has_translucent_parts = table.has_translucent(|o| target.matches(o));
     if visible_pixels > 0 {
         return Ok(ExactVisibility::Visible {
             visible_pixels,
-            total_pixels,
+            total_pixels: u64::from(w) * u64::from(h),
             bounds,
             has_translucent_parts,
         });

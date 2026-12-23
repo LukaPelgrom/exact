@@ -174,16 +174,28 @@ pub(crate) struct ShadowEdit {
 }
 
 impl Census {
-    pub(crate) fn region_template(&self) -> Self {
+    pub(crate) fn region_view(&self) -> Self {
         Self {
             length_stops: self.length_stops.clone(),
             row_markup: self.row_markup.clone(),
             scheme_cookie: self.scheme_cookie.clone(),
-            region_template: true,
-            mixed: true,
+            control_paint: self.control_paint.clone(),
+            pointer: self.pointer.clone(),
+            sdui_document: self.sdui_document,
+            #[cfg(test)]
+            publication_work: self.publication_work.clone(),
             ..Self::default()
         }
     }
+
+    pub(crate) fn region_template(&self) -> Self {
+        Self {
+            region_template: true,
+            mixed: true,
+            ..self.region_view()
+        }
+    }
+
     pub(crate) fn defer_activation(&self) -> bool {
         self.inspector_documents > 1 && self.inspector.is_some()
     }
@@ -503,13 +515,17 @@ impl Census {
                         if b.kind == exact_plan::BindingKind::Style
                             && d.message
                                 .contains("replace the unbounded result with literal arms")
-                            && active::walk(plan, vec![b.expr]).iter().any(|i| i.op == exact_plan::Opcode::LoadResource)
                         {
-                            d.fixes.push(exact_diag::Fix::command(
-                                "Move style values out of `app.ts`/resources into a Contract `derive` with literal arms or theme tokens",
-                                exact_diag::Applicability::None,
-                                ["exact", "--static-web", "build", "APP", "--out", "DIRECTORY"],
-                            ));
+                            if crate::bindings::length(&b) {
+                                d.fixes[0].title = "Bind a number or choose between literal lengths with a condition".into();
+                            }
+                            if active::walk(plan, vec![b.expr]).iter().any(|i| i.op == exact_plan::Opcode::LoadResource) {
+                                d.fixes.push(exact_diag::Fix::command(
+                                    "Move style values out of `app.ts`/resources into a Contract `derive` with literal arms or theme tokens",
+                                    exact_diag::Applicability::None,
+                                    ["exact", "--static-web", "build", "APP", "--out", "DIRECTORY"],
+                                ));
+                            }
                         }
                     }
                 }
@@ -592,30 +608,27 @@ impl Census {
     }
     pub fn plan(&mut self, plan: &Plan) {
         for node in plan.nodes.iter() {
-            let dead = !crate::regions::emitted_node(plan, &node);
-            for key in node
-                .handlers
-                .iter()
-                .map(|id| format!("handler {}", id.0))
-                .chain(node.bindings.iter().map(|id| format!("binding {}", id.0)))
-            {
-                if dead && !self.drops(&key) {
-                    self.record(key.clone(), "build");
-                }
-                self.want(key);
+            self.expected.extend(sites(&node));
+            if !crate::regions::emitted_node(plan, &node) {
+                self.unshown(&node);
             }
         }
-        for (id, _) in plan.resources.iter().enumerate() {
-            self.want(format!("resource {id}"));
+        self.expected
+            .extend((0..plan.resources.len()).map(|id| format!("resource {id}")));
+    }
+    /// Settle only sites absent from every document and template.
+    pub(crate) fn unshown(&mut self, node: &exact_plan::NodesRow) {
+        for key in sites(node) {
+            if !self.emitted.contains_key(&key) && !self.drops(&key) {
+                self.record(key, "build");
+            }
         }
     }
     pub fn finish(&mut self, plan: &Plan, live: bool) -> Result<(), Box<exact_diag::Diagnostic>> {
-        for node in plan.nodes.iter() {
-            for id in node.bindings.iter() {
+        if !live || self.mixed {
+            for id in plan.nodes.iter().flat_map(|node| node.bindings.iter()) {
                 let key = format!("binding {}", id.0);
-                if (!live || self.mixed)
-                    && !self.emitted.contains_key(&key)
-                    && !active::depends(plan, plan.binding(id).expr)
+                if !self.emitted.contains_key(&key) && !active::depends(plan, plan.binding(id).expr)
                 {
                     self.record(key, "build");
                 }
@@ -641,6 +654,11 @@ impl Census {
         )
         .into())
     }
+}
+
+pub(crate) fn sites(node: &exact_plan::NodesRow) -> impl Iterator<Item = String> + '_ {
+    let handlers = node.handlers.iter().map(|id| format!("handler {}", id.0));
+    handlers.chain(node.bindings.iter().map(|id| format!("binding {}", id.0)))
 }
 
 #[cfg(test)]

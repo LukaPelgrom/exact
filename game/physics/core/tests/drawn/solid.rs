@@ -340,8 +340,8 @@ fn boxes(a: &Piece, b: &Piece, offset: V, planar: bool) -> (f64, V) {
     let mut axes: Vec<V> = Vec::new();
     for i in 0..if planar { 2 } else { 3 } {
         axes.extend([a.at.r[i], b.at.r[i]]);
-        for j in 0..if planar { 0 } else { 3 } {
-            let c = cross(a.at.r[i], b.at.r[j]);
+        for &r in b.at.r.iter().take(if planar { 0 } else { 3 }) {
+            let c = cross(a.at.r[i], r);
             if len(c) > 1e-9 {
                 axes.push(unit(c));
             }

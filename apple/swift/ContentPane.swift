@@ -10,12 +10,15 @@ class ContentPane: UIViewController {
   var root: UInt32
   var generation: UInt32
   private let mounted: @MainActor (SessionView, UInt32) -> UIView?
+  private let makePaneView: @MainActor () -> UIView
   private var pending = false
 
   init(
     _ host: SessionView, _ root: UInt32, _ generation: UInt32,
+    makePaneView: @escaping @MainActor () -> UIView = { UIView() },
     mounted: @escaping @MainActor (SessionView, UInt32) -> UIView?
   ) {
+    self.makePaneView = makePaneView
     self.mounted = mounted
     self.host = host
     self.root = root
@@ -29,7 +32,7 @@ class ContentPane: UIViewController {
   var isSearchResult: Bool { false }
 
   override func loadView() {
-    view = UIView()
+    view = makePaneView()
     view.backgroundColor = .systemBackground
     view.clipsToBounds = true
     if isSearchResult { view.isHidden = true }

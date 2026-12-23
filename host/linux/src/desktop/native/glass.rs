@@ -120,8 +120,7 @@ fn wash(
     shape.normalize();
     frame.push_rounded_clip(&shape);
     // Blurred glyphs alone would still show the sharp glyphs underneath.
-    let [r, g, b, a] = base.to_be_bytes().map(|v| f32::from(v) / 255.);
-    frame.append_color(&gdk::RGBA::new(r, g, b, a), &bounds);
+    frame.append_color(&raster::rgba(base), &bounds);
     frame.push_blur(RADIUS.into());
     frame.push_clip(&sample);
     frame.append_node(rows);

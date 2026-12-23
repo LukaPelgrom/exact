@@ -18,6 +18,8 @@ to show an open or read failure. The repeat reads the presented window.
 
 Put the following in `app.contract`. Reserve the key `status` for the last row.
 
+**Targets** Android
+
 ```contract
 type Product = {
   id: string,
@@ -35,7 +37,7 @@ type CatalogPage = {
 component Shop:
   resource catalog = loadCatalog(cursor ?? 0)
     pages cursor: number
-    next (page, prev) => page.hasNext ? some((prev ?? 0) + page.rows.length) : none
+    next(page, prev) => page.hasNext ? some((prev ?? 0) + page.rows.length) : none
     limit 10
     as shape CatalogPage
   derive loaded = catalog.map(page => page.rows).flat()
@@ -46,8 +48,14 @@ component Shop:
   action tryAgain:
     retry catalog
   view:
-    list id="products" testId="products" virtualized=true listStyle="none"
-      height="100%" estimated-item-height=124 reachend=loadMore reach-margin="100%"
+    list id="products"
+      testId="products"
+      virtualized=true
+      listStyle="none"
+      height="100%"
+      estimated-item-height=124
+      reachend=loadMore
+      reach-margin="100%"
       for r in rows key=r.id:
         row gap=12 padding=12:
           if r.id == "status":
@@ -72,11 +80,10 @@ each call with a fresh module. Contract keeps the pages and passes the next
 offset, so the function needs no shared state.
 
 ```ts
-import type { CatalogPage } from './app.contract.d.ts';
+type Product = { id: string; title: string };
+type GridRow = { id: string; cards: Product[] };
 
-export const grants = '';
-
-export function loadCatalog(offset: number): CatalogPage {
+export function loadCatalog(offset: number): { rows: GridRow[]; hasNext: boolean } {
   const rows = Array.from({ length: 10 }, (_, i) => {
     const row = offset + i;
     const cards = [1, 2].map(n => {

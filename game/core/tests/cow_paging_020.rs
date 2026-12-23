@@ -64,6 +64,8 @@ mod cow_game {
     }
 }
 
+// The per-column counters exist only in development builds (LLP 1183.020 P1).
+#[cfg(debug_assertions)]
 #[test]
 fn column_copy_stats_and_audit() {
     use cow_game::*;
@@ -157,6 +159,47 @@ fn column_copy_stats_and_audit() {
     assert_eq!(after_reset.pages_copied, 0);
     assert_eq!(after_reset.bytes_copied, 0);
     assert_eq!(after_reset.rows_written, 0);
+}
+
+#[cfg(not(debug_assertions))]
+#[test]
+fn release_column_stats_count_no_copies() {
+    use cow_game::*;
+
+    let mut sim = Sim::new::<G<512>>(8_192, 1, Identity::default()).unwrap();
+    let _cp = sim.checkpoint();
+    sim.reset_counters();
+    sim.step(1);
+
+    // The store still counts its copies; no column attributes them.
+    assert_eq!(sim.pages_copied(), 16);
+    let audit = sim.copy_audit();
+    assert!(audit.columns.iter().any(|c| c.name == "llp1183_020.Hot"));
+    for stat in &audit.columns {
+        assert_eq!(
+            (
+                stat.pages_copied,
+                stat.bytes_copied,
+                stat.rows_written,
+                stat.copied_subpages_64
+            ),
+            (0, 0, 0, 0),
+            "{}",
+            stat.name
+        );
+    }
+    // Occupancy needs no counter, so a sparse column is still reported.
+    assert!(!audit
+        .findings
+        .iter()
+        .any(|f| matches!(f, CopyFinding::HighCopyAmplification { .. })));
+    assert!(audit.findings.iter().any(|f| matches!(
+        f,
+        CopyFinding::SparseColumn {
+            component: "llp1183_020.Rare",
+            ..
+        }
+    )));
 }
 
 #[test]

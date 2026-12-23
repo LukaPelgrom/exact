@@ -85,11 +85,11 @@ func rect(_ r: CGRect) -> [Double] {
           proxy["mainStallMs"] = longestGap * 1000
         }
       #endif
-      if argument("--tree") == nil {
+      func stop() {
         link.invalidate()
         self.link = nil
-        return
       }
+      if argument("--tree") == nil { return stop() }
       // Later ticks give the system time to present before the checks screenshot from outside.
       guard ticks >= 3, let controller = controller, let name = argument("--tree") else { return }
       #if ACCEPTANCE
@@ -97,8 +97,7 @@ func rect(_ r: CGRect) -> [Double] {
       #endif
       #if VIEWPORT && DEVELOPMENT
         if CommandLine.arguments.contains("--safe-area-work") {
-          sampleViewport(controller, name)
-          return
+          return sampleViewport(controller, name)
         }
       #endif
       #if NAVIGATION && !RESIDENT
@@ -107,16 +106,11 @@ func rect(_ r: CGRect) -> [Double] {
       #if ACCEPTANCE
         if readSceneAdmission(controller, name) { return }
       #endif
-      if probeOrientation(
-        controller,
-        write: { sample in
-          link.invalidate()
-          self.link = nil
-          writeRecord(name, sample)
-        })
-      {
-        return
+      let rotating = probeOrientation(controller) { sample in
+        stop()
+        writeRecord(name, sample)
       }
+      if rotating { return }
       let freeing = CommandLine.arguments.contains("--free-first") && controller.sessions.count == 2
       if freeing && before.isEmpty {
         // Both sessions are written, then held until the check has captured them on screen.
@@ -130,8 +124,7 @@ func rect(_ r: CGRect) -> [Double] {
         first.removeFromSuperview()
         ticks = 0
       } else {
-        link.invalidate()
-        self.link = nil
+        stop()
         write(before.isEmpty ? name : "after-" + name, controller)
       }
     }
@@ -179,13 +172,15 @@ func rect(_ r: CGRect) -> [Double] {
           let scene = window.windowScene, controller.transitionCoordinator == nil
         else { return }
         let landscape = window.bounds.width > window.bounds.height
+        func rotate(_ mask: UIInterfaceOrientationMask) {
+          scene.requestGeometryUpdate(.iOS(interfaceOrientations: mask)) { [weak self] error in
+            self?.viewportError = error.localizedDescription
+          }
+        }
         if viewportSample == .portrait && landscape {
           if !viewportPortraitRequested {
             viewportPortraitRequested = true
-            scene.requestGeometryUpdate(.iOS(interfaceOrientations: .portrait)) {
-              [weak self] error in
-              self?.viewportError = error.localizedDescription
-            }
+            rotate(.portrait)
           }
           if viewportError == nil { return }
         }
@@ -212,15 +207,12 @@ func rect(_ r: CGRect) -> [Double] {
         ticks = 0
         viewportSampleStart = CACurrentMediaTime()
         switch step {
-        case .portrait:
-          viewportSample = .unchanged
+        case .portrait, .inset:
+          viewportSample = step == .portrait ? .unchanged : .repeated
           session.safeAreaInsetsDidChange()
         case .unchanged:
           viewportSample = .landscape
-          scene.requestGeometryUpdate(.iOS(interfaceOrientations: .landscapeRight)) {
-            [weak self] error in
-            self?.viewportError = error.localizedDescription
-          }
+          rotate(.landscapeRight)
         case .landscape:
           viewportSample = .plain
           session.views.values.compactMap { $0 as? UIButton }.first {
@@ -229,9 +221,6 @@ func rect(_ r: CGRect) -> [Double] {
         case .plain:
           viewportSample = .inset
           controller.additionalSafeAreaInsets.top += 11
-        case .inset:
-          viewportSample = .repeated
-          session.safeAreaInsetsDidChange()
         case .repeated:
           link?.invalidate()
           link = nil

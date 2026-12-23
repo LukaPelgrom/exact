@@ -1,3 +1,4 @@
+import {registerPublishedRows} from './support/published-rows.mjs';
 import {registerSelectionRegressions} from './support/selection-regressions.mjs';
 import {afterAll, beforeAll, expect, test} from 'bun:test';
 import {createHash} from 'node:crypto';
@@ -357,6 +358,7 @@ function compositionFailures(before, frame) {
 
 for (const mode of modes) {
   registerSelectionRegressions({mode, app, column, page, key, activeTestId, read, readLog, press, patch});
+  registerPublishedRows({mode, page});
 
   test(`${mode} focus commands read the committed DOM in the input task`, async () => {
     const accepted = [];
@@ -893,7 +895,7 @@ test('publications without focus helpers match the base publisher digests', asyn
     // This dialog has no mutations. Its release page omits the write queue.
     ['apps/web-fixture/dialog-command', {
       release: '316b20a34f9e4a227e2aac80b9bebdfbc79d9011c835cdf228ae116917c78a02',
-      development: 'ca7f70d51420869faa31eaf6406f842eb1923ff720369cbc8e61468a567785cc',
+      development: '4f6f05cd5f6391aef4e22b08297fb5eb15a681197fb2fc4c7b2347ce495e78eb',
     }],
   ];
   for (const [fixture, expected] of fixtures) {

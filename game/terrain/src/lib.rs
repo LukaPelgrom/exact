@@ -153,7 +153,7 @@ pub use self::list as terrain_list;
 const TERRAIN_WGSL: &str = include_str!("terrain.wgsl");
 /// Deterministic shader-source version pinned to the combined `fnv1a` digest
 /// across `cascades in 0..=3` by normal-build unit tests (`LLP 1233.000` D1.4).
-pub(crate) const TERRAIN_SHADER_VERSION: u32 = 0xa00d_11af;
+pub(crate) const TERRAIN_SHADER_VERSION: u32 = 0x66a4_ee3f;
 
 /// Maximum grid vertices admitted by [`ProceduralTerrain`] (matching `Shape::try_heightfield_bounds`).
 pub const MAX_TERRAIN_VERTICES: usize = 4_000_000;

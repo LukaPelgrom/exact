@@ -437,3 +437,117 @@ fn astc_4x4_hardware_sampling_matches_solid_cem8_and_cem12_blocks() {
         }
     }
 }
+
+/// A bind group slot past the executor's eight, or a vertex buffer slot past
+/// its sixteen, is refused by name before encoding, as Vulkan refuses one past
+/// its device limit; the last slot of each commits.
+#[test]
+fn bind_group_and_vertex_slots_past_the_executors_are_refused_by_name() {
+    // Each case on a fresh device, where every object is the first of its kind.
+    fn first<K>(generation: u32) -> Handle<K> {
+        Handle::new(0, generation)
+    }
+    let render = |command, g| {
+        vec![
+            Command::BeginRenderPass(PassDesc {
+                colors: vec![ColorAttachment {
+                    view: first(g),
+                    resolve: None,
+                    load: ColorLoad::Clear([Scalar::new(0.); 4]),
+                    store: Store::Store,
+                }],
+                depth: None,
+                reads: vec![],
+                pass: 0,
+            }),
+            command,
+            Command::EndRenderPass,
+        ]
+    };
+    let compute = |command| {
+        vec![
+            Command::BeginComputePass(ComputePassDesc {
+                reads: vec![],
+                writes: vec![],
+                pass: 1,
+            }),
+            command,
+            Command::EndComputePass,
+        ]
+    };
+    let cases = [
+        ("group", 7, None),
+        ("group", 8, Some("Metal bind group slot limit")),
+        ("vertex", 15, None),
+        ("vertex", 16, Some("Metal vertex buffer slot limit")),
+        ("compute", 7, None),
+        ("compute", 8, Some("Metal compute bind group slot limit")),
+    ];
+    for (what, slot, refused) in cases {
+        let mut d = MetalDevice::new(Capabilities::default()).unwrap();
+        let g = d.generation();
+        let mut commands = vec![
+            Command::CreateBuffer(
+                first(g),
+                BufferDesc {
+                    size: 256,
+                    usage: BufferUsage::VERTEX | BufferUsage::UNIFORM,
+                },
+            ),
+            Command::CreateBindGroupLayout(first(g), vec![]),
+            Command::CreateBindGroup(first(g), first(g), vec![]),
+            Command::CreateTexture(
+                first(g),
+                TextureDesc {
+                    size: Size {
+                        width: 4,
+                        height: 4,
+                    },
+                    format: Format::Rgba8Unorm,
+                    usage: TextureUsage::RENDER_ATTACHMENT,
+                    samples: SampleCount::One,
+                    layers: 0,
+                },
+            ),
+            Command::CreateTextureView(first(g), first(g)),
+        ];
+        commands.extend(match what {
+            "group" => render(Command::SetBindGroup(slot, first(g)), g),
+            "vertex" => render(Command::SetVertexBuffer(slot, first(g), 0, 16), g),
+            _ => compute(Command::SetComputeBindGroup(slot, first(g))),
+        });
+        let frame = Frame {
+            bytes: vec![],
+            commands,
+        };
+        let table = ResourceTable::new(g, Capabilities::default());
+        assert!(
+            validate(&frame, &table).is_ok(),
+            "{what} {slot}: shared validation"
+        );
+        d.submit(SubmissionId(1), &frame);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let answer = loop {
+            let replies = d.poll();
+            if let Some(answer) = replies.into_iter().find_map(|r| match r.body {
+                ReplyBody::Committed => Some(None),
+                ReplyBody::Refused(r) => Some(Some(r.reason)),
+                _ => None,
+            }) {
+                break answer;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "{what} {slot} answered"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        };
+        match refused {
+            None => assert_eq!(answer, None, "{what} {slot} commits"),
+            Some(by) => assert!(
+                answer.as_ref().is_some_and(|r| r.contains(by)),
+                "{what} {slot}: {answer:?}, want {by}"
+            ),
+        }
+    }
+}

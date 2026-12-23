@@ -33,7 +33,7 @@ component FallbackBack:
         text "Load rows"
       text "/*split-top{*/" testId="split-marker"
       text top(nav).url testId="route"
-      text query
+      text query height=32 min-height=32
       scroll height=160 overflow="auto" testId="shared-scroll":
         text "Shared extent" height=900 min-height=900
       text "Window extent" height=2400 min-height=2400

@@ -59,6 +59,25 @@ fn spawned<G: Game<Args: Send>>(build: Options<G>, command: &Command) -> Vec<Not
     result.try_iter().collect()
 }
 
+#[cfg(windows)]
+#[test]
+fn a_keyboard_only_world_starts_without_xinput() {
+    use windows_sys::Win32::System::LibraryLoader::GetModuleHandleA;
+
+    let directory = Directory::new("keyboard");
+    let command = Command {
+        window: true,
+        ..Command::default()
+    };
+    let told = spawned(options(&directory.0), &command);
+    assert!(matches!(told.last(), Some(Note::Closed(_))), "{told:?}");
+    for name in [c"xinput1_4.dll", c"xinput9_1_0.dll"] {
+        // SAFETY: the name is terminated and we never use the borrowed handle.
+        let module = unsafe { GetModuleHandleA(name.as_ptr().cast()) };
+        assert!(module.is_null(), "{name:?} was loaded at startup");
+    }
+}
+
 #[test]
 fn a_refused_final_save_reports_the_cause_and_fix() {
     // Capture the host's stderr without redirecting the other tests' diagnostics.

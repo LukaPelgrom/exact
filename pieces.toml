@@ -396,6 +396,7 @@ seeded = "cargo test -p exact-governs --test pieces seeded_"
 interface = "cli/op/src/lib.rs"
 ceiling = 7750
 grow = [
+  [37, "Report Windows packaging blockers and share the command for inspecting a build plan (LLP 1209.002 D1)."],
   [-46, "Fit Windows Android resource staging within the existing CLI budget (LLP 1209.002 D1)."],
   [46, "Stage Windows Android resources and check host compatibility before packaging (LLP 1209.002 D1)."],
   [41, "Check each configured app target and collect its diagnostics before verification (LLP 1258.003 D4.2)."],
@@ -514,6 +515,8 @@ grow = [
   [178, "Record a native drawing release and prepare signed content against it without a compiler (LLP 1231.000 D30)."],
   [11, "Link the artwork compositor separately from the button projector (LLP 1231.000 D30)."],
   [3, "Check Android URL commands against the APK builder’s product and reply rules (LLP 1247.000 D2)."],
+  [25, "The command line refuses an iOS build or store export that Windows cannot finish before it downloads a host, and names the offline check of the same archive."],
+  [169, "Exact build windows packs Hello and its plan into one executable and lets it admit the plan before it replaces the previous one."],
 ]
 
 [[piece]]
@@ -642,6 +645,8 @@ grow = [
   [226, "Derive PRODUCT_NAME and NFC Unicode XID Swift module names, ICU case-folded APFS checks, XML 1.0 plist validation for linked and stamped bundles, manifest_display_entry, and parameterized UISceneDelegateClassName."],
   [199, "Validate manifest background_tasks once to derive UIBackgroundModes and deduplicated physical BGTaskSchedulerPermittedIdentifiers slots while leaving plain apps unchanged (LLP 1266.003)."],
   [14, "Emit the development or production APS environment for push registration (LLP 1209.003 D1)."],
+  [30, "The iOS development hosts load an app’s gestures, images, SVG and fonts without relinking, and the stamper identifies plans that need a source build."],
+  [1, "A full-screen iOS app can count late UIKit updates without drawing over its content and copy the report on demand."],
 ]
 
 [[piece]]
@@ -651,6 +656,7 @@ seeded = "cargo test -p exact-apple-tool --lib seeded_"
 interface = "engine/api/src/lib.rs"
 ceiling = 34750
 grow = [
+  [461, "Open one checked connection per URLSession hop, bound replies and cancel retired mutations on the Apple worker (LLP 1266.000 D1)."],
   [32, "Carry the second client and API resource from the manifest to the account worker (LLP 1172.009 E5)."],
   [107, "Keep gestures, sharing, dialogs and vector controls in the iOS account host alongside native button overrides (LLP 1172.026.006 §8)."],
   [149, "Run standard storage calls under the active iOS account lease, including binary writes from TypeScript (LLP 1172.026.006 §8)."],
@@ -1448,6 +1454,20 @@ grow = [
   [224, "Load matching account plan and bytecode, retire script workers per login and deliver image sizes to the mounted view (LLP 1172.026.006 §8)."],
   [1, "Resolve the default pane arrangement before comparing UIKit updates (LLP 1245.000)."],
   [21, "Select the APNs delegate and dispatch local reminders and push operations independently (LLP 1209.003 D1)."],
+  [15, "Keep scroll indicators on the current display while their page resizes during a fold (LLP 1123 D14)."],
+  [7, "Apply signed route insets without replacing other contributions to the controller (LLP 1123 D11)."],
+  [69, "Bind overlay controls to the page’s content scroll view for native scroll edge effects (LLP 1123 D12)."],
+  [10, "Let a list inside a coasting pager follow the same touch through one gesture-delegate method (LLP 1172.002)."],
+  [9, "Let focus() reach an editor inside a pointer-events=\"none\" wrapper, while hidden, inert and disabled ancestors still refuse."],
+  [7, "Refresh the pop guard when leading bar items change, through a stub that links nothing in apps without Back guards."],
+  [131, "An iOS app can present a picker from the sheet that received the press and discard the reply when its draft goes away."],
+  [5, "5 lines tell a build whether an app can ever set navigationBar to none, so that other apps link no code for it. host/macos: 20 lines leave the Back item out of the toolbar while the page in front hides its bar, in windows, sheets and splits inside a tab."],
+  [49, "UIKit keeps VoiceOver hints current on controls in the scene and on native tabs without changing names, values or badges."],
+  [60, "The iOS development hosts load an app’s gestures, images, SVG and fonts without relinking, and the stamper identifies plans that need a source build."],
+  [32, "Keep the native tab bar in its place while a docked keyboard covers it, and end the pages of every tab at the keyboard (LLP 1172.007)."],
+  [69, "An app on iPhone, iPad or the Mac can set and change a video's speed, volume and time while it plays, and Play starts from the time it asked for."],
+  [9, "An app can play a video or a sound that it saved in its own folders, with the same path checks as a saved photo."],
+  [131, "A full-screen iOS app can count late UIKit updates without drawing over its content and copy the report on demand."],
 ]
 
 [[piece]]
@@ -1519,6 +1539,7 @@ grow = [
   [29, "Validate and install stored root settings before an authored test first opens its app (LLP 1172.025.000 §1.1)."],
   [93, "Type-check authored source and module replies, apply a notification permission per test, and send explicit setup requests to the selected loopback listener (LLP 1172.025.000 §1.8)."],
   [48, "Rotate an authored hinge with its safe edges and preserve unequal panes on reload (LLP 1245.000 S1)."],
+  [255, "Hostless tests can inspect committed sends, compare state paths, reveal controls, drive pointer handlers and dismiss a pending browser call."],
 ]
 
 [[piece]]
@@ -1528,6 +1549,9 @@ seeded = "cargo test -p exact-core-route seeded_"
 interface = "engine/api/src/lib.rs"
 ceiling = 63500
 grow = [
+  [41, "Keep compact input on the live sidebar search source while preserving the selected route (LLP 1263.002 D1)."],
+  [11, "Retain shown-target checks on primary press replay in the integrated engine (LLP 1231 D11, LLP 1197 D1)."],
+  [29, "Queue primary click coordinates and modifiers for replay and checked button dispatch (LLP 1231 D11, LLP 1197 D1)."],
   [22, "Resolve a literal scroll option on the displayed revision (LLP 1172.002.001 D4)."],
   [402, "Resolve a declared POST against its plan and admit ordered records on its live mutation (LLP 1016.000 D5)."],
   [22, "Route the mounted account’s gesture and panel callbacks through the origin engine alongside native button overrides (LLP 1172.026.006 §8)."],
@@ -2266,6 +2290,19 @@ grow = [
   [1, "Admit image properties in the account archive when the plan uses images (LLP 1172.026.006 §8)."],
   [465, "Emit Table::ButtonFace surgical overrides, decouple control size from mandatory metrics refusal, and size unmeasured column/row button captions in CoreLeaf (LLP 1069.011.001, LLP 1258.004)."],
   [23, "Select public account reads and sends for the Android host without enabling private account partitions (LLP 1172.009 E5)."],
+  [1, "Select the shared Markdown label producer independently of the Apple host (LLP 1186.005 D1)."],
+  [5, "Include standalone rows when comparing restored scenes and select Markdown labels within the integrated engine budget (LLP 1186.005 D1)."],
+  [38, "Mount new rows in one order and keep the rows under a condition that still holds (LLP 1190)."],
+  [54, "Direct item-0 key evaluation, pre-sized std duplicate numbering, and SizeIndex ReplaceSummary for keyed virtualized list filtering."],
+  [22, "Resolve automatic safe-area padding for Apple and share it with the style inspector (LLP 1123 D11)."],
+  [91, "Hostless tests can inspect committed sends, compare state paths, reveal controls, drive pointer handlers and dismiss a pending browser call."],
+  [88, "Android inputs and textareas draw their cursor in the app's caret-color, follow the colour scheme and return to the system cursor for auto."],
+  [45, "A form label reserves only the lines it paints and stays inside its padding, so a long word leaves no gap below a one-line label."],
+  [11, "An app on iPhone, iPad or the Mac can set and change a video's speed, volume and time while it plays, and Play starts from the time it asked for."],
+  [17, "Resolve computed px terms added to a fixed length or percentage in offsets and sizes on native products."],
+  [273, "Android apps can keep a drag on its original control across sheet movement and finish it once when a dialog covers that control."],
+  [111, "Host/macos: 167 lines hand files and pictures pasted into a text field to the app's paste handler, copy them off the main thread, keep one field's pastes in order, and offer the Paste command for them."],
+  [93, "Native apps can use Forma number tokens for opacity, flex growth and press feedback even when a conditional action or component argument supplies the token."],
 ]
 
 [[piece]]
@@ -3248,7 +3285,16 @@ grow = [
   [19, "Check that a fixed button supplies the width and local origin of a Tier 2 text caption (LLP 1186)."],
   [111, "Reuse independent block rows on height-only scrollport changes. LLP 1245.000."],
   [262, "Match small sets of displaced fragments before ordering their parents, account for page changes and check bounded storage and live descendants (LLP 1186 E10)."],
-  [-24, "Share intrinsic size checks across flex paths and resolve measured leaves at their used width (3 fewer lines and 21 unused, LLP 1244 D2)."],
+  [-24, "Share intrinsic size checks across flex paths and resolve measured leaves at their used width (3 fewer lines and 21 unused, LLP 1244 D2)."],  [180, "Ask a text's host for its natural size alone when no line reads its minimum, and defer the flex automatic minimum until a line shrinks (LLP 1186)."],
+  [220, "Take the synchronous flex fast path for bounded and minimum-sized items, static-position and childless positioned boxes, and text that clips its overflow, and refuse up front what it would decline (LLP 1186.001)."],
+  [92, "Record no observations below a root's first layout until it settles between turns, and find an unobserved box's accepted fragment through its observed ancestor (LLP 1186.006)."],
+  [158, "Take the cold grid fast path for min-content columns, hidden-overflow and min-height items and intrinsic questions, and reuse a grid item's natural height under a fixed min-height (LLP 1186.001)."],  [543, "Answer intrinsic questions on the cold flex and grid paths without frames, widen the natural-height proof, and cut first-layout lookups and growth (LLP 1186.001)."],  [1312, "Take the cold block and flex paths for scroll containers, wrapping rows, flex-basis columns and plain-block intrinsic questions, memoize cold intrinsics, pack interned spaces, and walk first-layout receipts directly (LLP 1186.001)."],  [520, "Route cold flex intrinsic probes through one module that also answers grid and block children, share stateless cold frames, keep small child lists inline, and reuse inflexible column items' measured fragments (LLP 1186.001)."],
+  [186, "Keep in a box's record what every run of its parent asked, so an edit stops at a box whose answers hold (LLP 1186.006)."],
+  [10, "Keep a resize's records until an edit needs them, so that a drag records only its last frame (LLP 1186.006 D6)."],
+  [6, "Lay out reversed and scrolling flex containers on the fast path, which a resize then keeps to (LLP 1186.000)."],
+  [120, "Lay the only growing item of a column out once, at its final height, so that a resize does not repeat the chain of such items (LLP 1186.007 E10)."],
+  [154, "Put an edited box's new layout in the answers of the boxes above it, and keep from one resize to the next what a search below a box found (LLP 1186.006, 1186.007 E11)."],
+  [25, "Size a contained image from the sizes its style gives, once its host has measured it, without passing the image's own ratio to the boxes around it (LLP 1186.000)."],
 ]
 
 [[piece]]
@@ -3560,6 +3606,12 @@ grow = [
   [37, "Release URL commands after a successful frame acknowledgement or a command-only turn (LLP 1247.000 D2)."],
   [92, "Send the active gradient ramp to Android when the gradient or its colour scheme changes (LLP 1066)."],
   [109, "Project Table::ButtonFace wire tag 7, glass/corner fallbacks, RTL alignment/placement, and stacked/padded button captions on Android (LLP 1069.011.001)."],
+  [59, "Android inputs and textareas draw their cursor in the app's caret-color, follow the colour scheme and return to the system cursor for auto."],
+  [6, "An app on iPhone, iPad or the Mac can set and change a video's speed, volume and time while it plays, and Play starts from the time it asked for."],
+  [5, "An app can play a video or a sound that it saved in its own folders, with the same path checks as a saved photo."],
+  [123, "Android apps can keep a drag on its original control across sheet movement and finish it once when a dialog covers that control."],
+  [5, "The Android library links on a Mac again: the thread affinity call is compiled only where the system has it."],
+  [50, "Android apps read the Remove animations setting before their first frame and follow it when it changes."],
 ]
 
 [[piece]]
@@ -3706,7 +3758,27 @@ seeded = "cargo test -p exact-windows-form seeded_"
 interface = "host/windows/form/src/lib.rs"
 ceiling = 2854
 grow = [
+  [13, "Bring a pending save forward when leaving a document app and keep failed saves paused (LLP 1197 D6)."],
+  [57, "Enable text drops on a writable Windows document outside modal operations and reserve edit capacity (LLP 1197 D6)."],
+  [66, "Validate a filtered set of note names before reading any child, reuse the pinned directory and stop on close (LLP 1197 D6)."],
+  [3, "Order Markdown names for display after the folder limits and before assigning selection keys (LLP 1197 D6)."],
+  [9, "List long journals beside searchable snapshots and open only the chosen name through the pinned folder (LLP 1197 D6)."],
+  [14, "Share the saved text with the initial field while comparing the original signature on disk (LLP 1197 D6)."],
+  [16, "Open one selected name at the editor limit on the document worker without raising the text search limit (LLP 1197 D6)."],
+  [48, "Keep the folder handle and Markdown names until a choice in a large folder (LLP 1197 D6)."],
+  [7, "Verify the selected note handle before decoding a reopened path (LLP 1197 D6)."],
+  [5, "Keep pending writes and displaced copies out of Notes folder search (LLP 1197 D6)."],
+  [16, "Suggest the selected notes folder in the native New dialog on explicit request (LLP 1197 D2)."],
+  [6, "Let an empty folder selection start a fresh file picker on explicit request (LLP 1197 D2)."],
+  [78, "Choose a local notes folder and load direct Markdown children from the pinned directory on the selection worker (LLP 1197 D2)."],
+  [4, "Reject stale search results before creating an editing lock and verify again under the lease (LLP 1197 D2)."],
+  [36, "Apply the Windows app colour scheme to forms and reject stale frames during a switch (LLP 1197 D5)."],
+  [219, "Read selected Markdown notes on demand and verify the file before opening it at a search result (LLP 1197 D6)."],
+  [305, "Browse headings in a virtual native list and return to the original Markdown field (LLP 1197 D2)."],
+  [41, "Start a document in an independent window and share verified file creation with Save As (LLP 1197 D6)."],
+  [12, "Keep UTF-8 signatures outside the Markdown field and preserve them on save and recovery (LLP 1197 D6)."],
   [24, "Move the document caret to headings from Search and the keyboard (LLP 1197 D2)."],
+  [160, "Offer native formatting buttons for Markdown documents and preserve the live edit target across focus changes (LLP 1197 D2)."],
   [35, "Route supplied Windows plans to the checked display or native form before opening a window (LLP 1197 D1 and D2)."],
   [81, "Submit single-line input in edit order and reject writes to any live field (LLP 1197 D2)."],
   [287, "Route native button presses through the form edit queue and preserve reading order across fields and buttons (LLP 1197 D2)."],
@@ -3748,6 +3820,13 @@ grow = [
   [49, "Offer Format for Markdown documents and bind the choice to the focused selection (LLP 1197 D6)."],
   [71, "Offer Save As without losing a pending autosave or opening a second picker during recovery (LLP 1197 D6)."],
   [214, "Share native Find with Replace, confirm bounded whole-note edits and flush the change for autosave (LLP 1197 D2)."],
+  [2, "Expose visible Notes results and commands alongside the search field (LLP 1197 D1 and D5)."],
+  [5, "Share the Windows build diagnostics for Notes search and Profile (LLP 1197 D1)."],
+  [4, "Map a Notes search result to its original UTF-16 position across Unicode case expansions (LLP 1197 D6)."],
+  [19, "Build the Notes executable with its matching editor and search plans while retaining separate plans for the form runner (LLP 1197 D6)."],
+  [17, "Restore the original note names with their directory handle after a group search without reopening the folder (LLP 1197 D6)."],
+  [82, "Search saved text on the directory worker and keep only the confirmed group of matching snapshots and the next position (LLP 1197 D6)."],
+  [17, "A form label reserves only the lines it paints and stays inside its padding, so a long word leaves no gap below a one-line label."],
 ]
 
 [[piece]]
@@ -3767,6 +3846,13 @@ seeded = "cargo test -p exact-windows-editor seeded_"
 interface = "host/windows/editor/src/lib.rs"
 ceiling = 4989
 grow = [
+  [2, "Map link editing to the shared Markdown command (LLP 1197 D2)."],
+  [5, "Join inline markers and list prefixes in a single undoable split (LLP 1197 D2)."],
+  [4, "Map both indentation commands to shared Markdown edits (LLP 1197 D2)."],
+  [3, "Refuse a text drop while the editor has undelivered changes (LLP 1197 D2)."],
+  [36, "Locate the insertion marker in a visible editor without moving the selection during a drag (LLP 1197 D2)."],
+  [6, "Capture the unlocked revision of an editable draft for a field command (LLP 1197 D2)."],
+  [72, "Index title offsets and parent headings over a shared Markdown snapshot (LLP 1197 D2)."],
   [55, "Find unquoted headings in either direction using the live Markdown block index (LLP 1197 D2)."],
   [8, "Map paragraph styles to the shared Markdown commands (LLP 1197 D2)."],
   [28, "Stop obsolete paragraph measurements during conversion and font lookup and discard late replies (LLP 1197 D2)."],
@@ -3840,7 +3926,42 @@ seeded = "cargo test -p exact-windows seeded_"
 interface = "host/windows/src/lib.rs"
 ceiling = 500
 grow = [
+  [2, "Allow horizontal root navigation with per-button keys and enable it for Player (LLP 1197 D1)."],
+  [-3, "Share the Markdown command table between the menus and format bar (LLP 1197 D2)."],
+  [2, "Expose Markdown link editing in both menus and on Ctrl+K (LLP 1197 D2)."],
+  [1, "Let Files use the full-screen shortcut for folder and picture previews (LLP 1197 D1)."],
+  [94, "Let an opted-in window fill its monitor and restore its previous placement with F11 or Escape (LLP 1197 D1)."],
+  [2, "Let a document change indentation from the Format menu (LLP 1197 D2)."],
+  [298, "Receive a bounded Unicode copy at the marked insertion point of an opted-in Windows field (LLP 1197 D2)."],
+  [142, "Offer a blank document in the Windows Open dialog and start Sheet without reading a file (LLP 1197 D1)."],
+  [16, "Honor one initial focus request in a display with permanent inputs and keep Escape available in a focused picker (LLP 1197 D2)."],
+  [5, "Opt into commands in visible list rows and retire stale requests at the viewport (LLP 1197 D5)."],
+  [14, "Share the Windows shell comparison for numbered names across Files and Notes (LLP 1197 D1)."],
+  [634, "Expose named buttons from the last presentation to Windows UI Automation and retire stale commands (LLP 1197 D5)."],
+  [63, "Set the window's playback speed after media opens and report acceptance or refusal for the current request (LLP 1197 D1)."],
+  [30, "Check button bindings to the root arrow action and opt Files into individual keys on focused rows (LLP 1197 D1)."],
+  [1, "Allow an empty list to clear a transient selection after the input assignment (LLP 1197 D2)."],
+  [17, "Carry primary release modifiers through the displayed scale, cancellation and foreground checks (LLP 1197 D1)."],
+  [15, "Admit one root listener for horizontal steps and let Player opt in (LLP 1197 D1)."],
+  [48, "Offer F3 in a single search input while preserving text services, focus and draft revision checks (LLP 1197 D1 and D2)."],
+  [39, "Route an opted-in Ctrl+Enter from a textarea to one presented button after text services and revision checks (LLP 1197 D1 and D2)."],
+  [63, "Review a saved playlist before choosing its media through a separate native picker (LLP 1197 D1)."],
+  [51, "Bind one explicit picker shortcut to its result and route it from the native field after text services (LLP 1197 D1)."],
+  [27, "Opt local file previews and thumbnail groups into reduced JPEG decoding while keeping the ordinary limit on embedded pictures (LLP 1197 D1)."],
+  [5, "Give Player a window-local seed to shuffle the complete selection in Contract (LLP 1197 D1)."],
+  [9, "Share the app colour preference, title bar and native field colours across Windows hosts (LLP 1197 D5)."],
+  [49, "Route unhandled search and dismissal keys from a focused pair of editors after text services finish (LLP 1197 D2)."],
+  [122, "Preserve independent native editors, focus, replacement and close revisions for Find and a cell draft in Sheet (LLP 1197 D1 and D2)."],
+  [36, "Return an explicit choice from a packaged picker after its window closes successfully (LLP 1197 D1)."],
+  [46, "List names on demand without retiring the current Files page and find the selected name before paging again (LLP 1197 D1)."],
+  [9, "Bind grid navigation to one focus target and keep an unpaired key on its original frame (LLP 1197 D1)."],
+  [21, "Admit one keyed scroll after a listing arrives without allowing tasks to edit a Windows input or transfer focus (LLP 1197 D2)."],
+  [45, "Apply the window's volume before playback and validate video before releasing its mute (LLP 1197 D1)."],
+  [49, "Sample a captured range on Windows and publish the final seek position even when paused (LLP 1197 D1)."],
   [183, "Keep a Windows display open for an app veto or a newer native draft during close (LLP 1197 D1)."],
+  [15, "Pair short button labels with the field menu commands for Bold, Italic and Code (LLP 1197 D2)."],
+  [46, "Dispatch a queued arrow pair on the same root before the next Files preview (LLP 1197 D1)."],
+  [112, "Keep one local reply alert within a single minimized interval for Local Chat (LLP 1197 D1)."],
   [16, "Reverse directory names on the worker before paging for Files (LLP 1197 D1)."],
   [1, "Forward Delete to the existing display shortcut dispatcher (LLP 1197 D1)."],
   [293, "Read large local media through cancellable streams with independent cursors (LLP 1197 D1)."],
@@ -3926,6 +4047,26 @@ grow = [
   [33, "Bind a verified script worker alongside a local form so Contract can preview a complete document before a save press (LLP 1197 D1)."],
   [2, "Test the Win32 virtual key mapping at the boundary and forward Control with every letter while preserving AltGr (LLP 1197 D1)."],
   [115, "Route system track changes to a minimized queue and reject queued skips after restore, stop, failure or close (LLP 1197 D1)."],
+  [141, "Measure and paint the shared Markdown runs with DirectWrite and validate their displayed UTF-16 ranges before presenting (LLP 1197 D3)."],
+  [21, "Order file commands after pending text and refuse commands during composition or a menu (LLP 1197 D5)."],
+  [7, "Opt Chat history into visible message commands without exposing commands in a shared Sheet build (LLP 1197 D5)."],
+  [2, "Accept a picker result on button invocation while keeping focus changes inert (LLP 1197 D1 and D5)."],
+  [3, "Pass the existing modification time to Contract for sorting and labeling files on the current page (LLP 1197 D1)."],
+  [9, "Forward unmodified keypad digits and check number row keys against the active layout for display shortcuts (LLP 1197 D1)."],
+  [2, "Expose visible Local Chat commands and model choices through the Windows button provider (LLP 1197 D5)."],
+  [18, "Identify the authored Contract, manifest and TypeScript inputs in Windows build errors (LLP 1197 D1)."],
+  [3, "Expose the shortcuts on visible commands through Windows UI Automation (LLP 1197 D5)."],
+  [396, "Offer a frozen text snapshot from a held mouse press over OLE in packaged windows (LLP 1197 D1, LLP 1263.003 D1)."],
+  [147, "Publish visible slider values and deliver validated adjustments through the window command queue (LLP 1197 D5)."],
+  [148, "Expose Windows slider ranges, edits and value changes to UI Automation (LLP 1197 D5)."],
+  [57, "Keep optional playback clock updates from expiring queued Windows accessibility commands (LLP 1197 D5)."],
+  [236, "Load declared GET sources and follow one native input through tabs and branches in the plain runner (LLP 1197 D1 and D2)."],
+  [135, "Fetch, decode and keep pictures named by URL in the plain runner (LLP 1197 D1)."],
+  [66, "Files opens HEIC and AVIF photos through the decoder installed in Windows, with a size limit before any pixel is copied."],
+  [156, "One optional system-wide shortcut: which button may own it, its registration with Windows and its route to that button's command (LLP 1197 D5)."],
+  [21, "The window and the fixed form copy a CPU frame through one function that checks its size first."],
+  [11, "Exact build windows packs Hello and its plan into one executable and lets it admit the plan before it replaces the previous one."],
+  [6, "A Rust host can link one consented still of every display through an optional feature."],
 ]
 
 [[piece]]
@@ -3935,7 +4076,20 @@ seeded = "cargo test -p exact-linux seeded_"
 interface = "host/linux/src/lib.rs"
 ceiling = 2890
 grow = [
+  [15, "Cancel a held button activation on a new target without losing capture or keyboard focus (LLP 1231 D11, LLP 1197 D1)."],
+  [15, "Hand one held press to a desktop drag source after checking the visible target and finite coordinates (LLP 1231 D11)."],
+  [25, "Keep focus with a keyed row until it mounts, cancelling on a later scroll or changed focus (LLP 1197 D1)."],
+  [22, "Queue primary releases through the same activation and command checks as a plain press (LLP 1231 D11)."],
+  [46, "Share the guarded grid loop with horizontal steps that preserve root and focus identity (LLP 1197 D1, LLP 1231 D10)."],
+  [67, "Keep rapid moves on one grid cursor while checking live focus and shortcuts after each keydown (LLP 1197 D1, LLP 1231 D10)."],
+  [102, "Filter scaled stills inside the shared picture clip for Files and Chat without allocating another raster (LLP 1231 D9, LLP 1197 D1)."],
+  [82, "Move a focused row one position in the shared display after checking the presented handle, list and adjacent gap (LLP 1197 D1, LLP 1215.004 D4)."],
+  [28, "Check the grid cursor, shortcuts and pending requests between paired Windows movements in the shared display (LLP 1197 D1)."],
+  [9, "Leave a key with its focused button when the inherited root listener cannot safely group arrows (LLP 1197 D1)."],
+  [16, "Hold the reading line through measurement and correct a keyed scroll once on the shared display (LLP 1197 D1)."],
+  [207, "Paint a horizontal range and commit its captured or keyboard adjustment through the shared form edit path (LLP 1197 D1)."],
   [7, "Settle a beforeunload veto and explicit close on the shared display for Windows (LLP 1197 D1)."],
+  [44, "Check consent and terminal success on the same local POST before signaling the window (LLP 1197 D1)."],
   [86, "Follow the measured end of a growing passage until the reader scrolls away (LLP 1172.002.001 D4)."],
   [300, "Bound loopback POST replies by record and settle a stopped reader on the owning display (LLP 1016.000 D5)."],
   [28, "Refuse a streamed reply before buffering a single JSON exchange over loopback (LLP 1197 D1)."],
@@ -4184,6 +4338,16 @@ grow = [
   [14, "Refresh the cached text transform after a fractional window resize and check reuse at whole scales (LLP 1231.000 D3)."],
   [75, "Restore a surviving field after the window regains keyboard focus and expose the window focus to assistive clients (LLP 1231.000 D3)."],
   [24, "Choose the direct Wayland presenter per window in builds with command support and verify that command windows stay on GTK (LLP 1231.000 D3)."],
+  [327, "Transfer plain text without blocking Wayland input and refuse stale pastes after a field or selection change (LLP 1231.000 D3)."],
+  [93, "Compose local accents and multi-key text in Wayland fields and cancel stale prefixes on editor changes (LLP 1231.000 D3)."],
+  [31, "Deliver validated web links through the active Linux window and expose the link role and action to assistive clients (LLP 1231.000 D1)."],
+  [53, "Share numeric slider values and explicit adjustments with desktop accessibility clients (LLP 1197 D1, LLP 1231.000 D22)."],
+  [117, "Keep bounded Undo and Redo history in direct Wayland text fields and restore the selection with each edit (LLP 1231.000 D3)."],
+  [6, "Focus enabled sliders by keyboard from desktop accessibility commands (LLP 1197 D5)."],
+  [17, "Share the declared read workers with a display that has no desktop presenter (LLP 1197 D1)."],
+  [22, "Ask a still picture provider once while its source stays mounted (LLP 1197 D1)."],
+  [35, "Follow one touch contact from its start in the direct window (LLP 1231.000 D3)."],
+  [107, "Direct CPU presenters soften visible content beneath glass while keeping borders and labels sharp as the box scrolls."],
 ]
 
 [[piece]]
@@ -4193,6 +4357,7 @@ seeded = "cargo test -p exact-linux --test desktop seeded_"
 interface = "host/linux/api/src/lib.rs"
 ceiling = 3084
 grow = [
+  [49, "Reduce large local sequential JPEGs at decode time and keep the original orientation and dimensions (LLP 1197 D1)."],
   [44, "Check one HTTPS origin for Linux account packages and select the shared transport (LLP 1231.000 D24)."],
   [60, "Bind a checked module to the Linux account package (LLP 1231.000 D25)."],
   [56, "Bind device collections to verified application bytecode and a matching presenter (LLP 1231.000 D25)."],
@@ -4648,6 +4813,13 @@ grow = [
   [53, "Apply AppKit list placements from the scene and send gesture notices and answers before scroll reports (LLP 1172.002.001 D2, D3)."],
   [348, "Apply AppKit range edits, report field and document selections, and measure visible glyphs (LLP 1252 D3 and LLP 1258.001 D3.1)."],
   [-110, "Share Swift source selection with UIKit and reserve 250 recovered lines for AppKit changes (LLP 1252 D1)."],
+  [5, "Five lines let a click in an empty toolbar strip under a transparent title bar reach the content that draws there."],
+  [10, "Gives a Mac app the standard Hide, Hide Others and Show All commands and returns their shortcuts when an app's own command for the same keys cannot act."],
+  [17, "18 lines draw the focus ring in the shape a button shows, read a glass button's radius, and ask AppKit for a new ring when a focused button changes shape."],
+  [63, "69 lines pack an app's own template icons into its build and draw them, in their tint, wherever an image, button, toolbar item or menu bar item names a symbol."],
+  [34, "Play scale keyframes on AppKit about the centre of the placed view, and start an exit from the scale on screen (LLP 1252 D3)."],
+  [26, "An app on iPhone, iPad or the Mac can set and change a video's speed, volume and time while it plays, and Play starts from the time it asked for."],
+  [209, "167 lines hand files and pictures pasted into a text field to the app's paste handler, copy them off the main thread, keep one field's pastes in order, and offer the Paste command for them."],
 ]
 
 [[piece]]

@@ -3,7 +3,18 @@
 @MainActor final class MacFades: AppleKeyframeTracks {
   /// Transform tracks add to the static transform the laid-out frame holds.
   typealias Track = (path: String, value: (MotionStopSpec) -> Double?)
-  struct Basis: Equatable { let reduced: Bool, opacity, w, h, angle, x, y: Float }
+  struct Basis: Equatable {
+    let reduced: Bool, opacity, w, h, angle, x, y: Float
+    var scale: Float
+
+    /// An exit starts at the scale on screen. A negative scale and a half
+    /// turn share a matrix, so take the sign from the placement.
+    func shown(_ pose: CGAffineTransform) -> Basis {
+      var basis = self
+      basis.scale = copysign(Float(hypot(pose.a, pose.b)), scale)
+      return basis
+    }
+  }
 
   typealias Clock = (start: Double, pause: Double?)
 
@@ -62,11 +73,13 @@
         continue
       }
       let wire = snapshot.sideText(id, .keyframeanim)
-      let r: ExactSceneTransform = snapshot.row(id, .transform) ?? .init()
+      let transform: ExactSceneTransform? = snapshot.row(id, .transform)
+      let r = transform ?? .init()
       let (w, h) = (Float(view.bounds.width) / 100, Float(view.bounds.height) / 100)
       let basis = Basis(
         reduced: reduced, opacity: layer.opacity, w: w, h: h,
-        angle: r.axis_z < 0 ? -r.angle : r.angle, x: r.tx + r.tx_pct * w, y: r.ty + r.ty_pct * h)
+        angle: r.axis_z < 0 ? -r.angle : r.angle, x: r.tx + r.tx_pct * w, y: r.ty + r.ty_pct * h,
+        scale: transform?.scale ?? 1)
       var old = states[id]
       if old?.layer !== layer || old?.generation != node.generation {
         old?.clear()
@@ -103,6 +116,8 @@
     let channels: [Track] = [
       ("opacity", { $0.opacity.map(Double.init) }),
       ("transform", { $0.rotate.map { Double($0 - b.angle) * .pi / 180 } }),
+      // The frame already includes the authored scale. A collapsed view has no visible track.
+      ("transform.scale", { b.scale == 0 ? nil : $0.scale.map { Double($0 / b.scale) } }),
       ("transform.translation.x", { $0.translate.map { Double($0.0 + $0.2 * b.w - b.x) } }),
       ("transform.translation.y", { $0.translate.map { Double($0.1 + $0.3 * b.h - b.y) } }),
     ]
@@ -121,17 +136,36 @@
     _ spec: MotionAnimSpec, _ layer: CALayer, _ key: String, _ elapsed: Double,
     _ reduced: Bool, _ exit: Bool, _ now: Double, _ track: Track
   ) {
-    let resting = track.path == "opacity" ? Double(layer.opacity) : 0
-    // AppKit anchors a layer at its origin. Turn about the centre instead.
-    // The window server applies each additive whole matrix after the last.
+    let scaling = track.path == "transform.scale"
+    let path = scaling ? "transform" : track.path
+    let resting = path == "opacity" ? Double(layer.opacity) : (scaling ? 1 : 0)
+    // AppKit anchors the layer at its origin. Measure the centre through the
+    // transform it holds: its placement, and on exit the entry it interrupted.
     func add(_ anim: CAKeyframeAnimation) {
-      anim.isAdditive = track.path != "opacity"
-      guard track.path == "transform" else { return layer.add(anim, forKey: key) }
+      anim.isAdditive = path != "opacity"
+      guard path == "transform" else { return layer.add(anim, forKey: key) }
+      let c = CGPoint(x: layer.bounds.width / 2, y: layer.bounds.height / 2)
+        .applying(layer.affineTransform())
+      if scaling {
+        // Apply scale after rotation. Move the origin on the same clock so
+        // the presentation layer and the rendered image agree on the centre.
+        let move = anim.copy() as! CAKeyframeAnimation
+        move.keyPath = "position"
+        move.values = (anim.values as! [Double]).map { s in
+          NSValue(point: CGPoint(x: (1 - s) * c.x, y: (1 - s) * c.y))
+        }
+        layer.add(move, forKey: "\(key).position")
+        for (axis, function) in [("x", CAValueFunctionName.scaleX), ("y", .scaleY)] {
+          anim.valueFunction = CAValueFunction(name: function)
+          layer.add(anim, forKey: "\(key).\(axis)")
+        }
+        return
+      }
+      // The window server applies each additive matrix after the last.
       anim.valueFunction = CAValueFunction(name: .rotateZ)
-      let (w, h) = (layer.bounds.width / 2, layer.bounds.height / 2)
       for sign: CGFloat in [-1, 0, 1] {
         let pin = sign == 0 ? anim : anim.copy() as! CAKeyframeAnimation
-        let move = NSValue(caTransform3D: CATransform3DMakeTranslation(sign * w, sign * h, 0))
+        let move = NSValue(caTransform3D: CATransform3DMakeTranslation(sign * c.x, sign * c.y, 0))
         if sign != 0 { (pin.valueFunction, pin.values) = (nil, anim.values?.map { _ in move }) }
         layer.add(pin, forKey: sign == 0 ? key : "\(key).\(sign)")
       }
@@ -150,7 +184,7 @@
       let forward = spec.fillMode == 1 || spec.fillMode == 3
       let final = Self.finalDirectedProgress(
         direction: spec.direction, iterations: spec.iterations, infinite: spec.infinite)
-      let held = CAKeyframeAnimation(keyPath: track.path)
+      let held = CAKeyframeAnimation(keyPath: path)
       (held.duration, held.fillMode, held.isRemovedOnCompletion) = (0.0001, .both, false)
       if spec.paused {
         guard let p = Self.directedProgress(spec, atLocalTime: elapsed) else { return }
@@ -174,7 +208,7 @@
         extract: track.value)
     else { return }
     let (anim, _) = makeAppleKeyframe(
-      spec, track.path, frames.times, frames.values, frames.timings, layer, delay, exit, now: now)
+      spec, path, frames.times, frames.values, frames.timings, layer, delay, exit, now: now)
     if delay == 0 { anim.beginTime = now }
     add(anim)
   }
@@ -218,7 +252,7 @@
     CATransaction.begin()
     CATransaction.setCompletionBlock { [weak ghost] in ghost?.removeFromSuperlayer() }
     let now = parent.convertTime(CACurrentMediaTime(), from: nil)
-    play(specs, ghost, b, now)
+    play(specs, ghost, b.shown(live.affineTransform()), now)
     CATransaction.commit()
   }
 }

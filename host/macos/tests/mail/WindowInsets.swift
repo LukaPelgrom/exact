@@ -6,8 +6,16 @@ private final class MeasuredContent: NSView {
   }
 }
 
+private final class MeasuredWindow: NSWindow {
+  var nextScreen: NSScreen?
+  override var screen: NSScreen? {
+    defer { nextScreen = nil }
+    return nextScreen
+  }
+}
+
 @MainActor private func checkWindowSample() {
-  let window = NSWindow(
+  let window = MeasuredWindow(
     contentRect: NSRect(x: 0, y: 0, width: 360, height: 280),
     styleMask: [.borderless], backing: .buffered, defer: false)
   let content = MeasuredContent(frame: window.contentView!.bounds)
@@ -15,13 +23,22 @@ private final class MeasuredContent: NSView {
   let source = WindowSource()
   let safe = content.safeAreaInsets
   let before = content.reads
+  guard let display = NSScreen.screens.first else { fatalError("missing display") }
+  window.nextScreen = display
   let shared = source.sample(content, safe: safe)
+  let edges = display.safeAreaInsets
+  precondition(shared.frames?.display.size == display.frame.size)
+  precondition(
+    shared.screen
+      == SIMD4(Float(edges.top), Float(edges.right), Float(edges.bottom), Float(edges.left)),
+    "display changed between frame and inset reads")
   precondition(shared.frames?.safe == SIMD4<Float>(21, 13, 5, 8))
   precondition(content.reads == before, "read the content view again for the same sample")
 
   let child = NSView(frame: content.bounds.insetBy(dx: 40, dy: 60))
   content.addSubview(child)
   let separate = source.sample(child, safe: NSEdgeInsets())
+  precondition(separate.frames?.display == .zero && separate.screen == nil)
   precondition(separate.frames?.safe == SIMD4<Float>(21, 13, 5, 8))
   precondition(separate.frames?.content != separate.frames?.session)
 }
@@ -38,13 +55,27 @@ extension ExactMacAppDelegate {
     func height(_ name: String) -> Float {
       find(name).flatMap { host.snapshot?.node($0)?.height } ?? -1
     }
-    func verify(_ cover: Bool) {
+    func verify(_ cover: Bool, sessionCover: Bool? = nil) {
       let content = window.contentView!
       let deadline = Date().addingTimeInterval(5)
       while true {
         let top = max(
           0, content.convert(content.bounds, to: nil).maxY - window.contentLayoutRect.maxY)
-        let displayTop = window.screen?.safeAreaInsets.top
+        let display = window.screen
+        let displayTop = display?.safeAreaInsets.top
+        func describe(_ area: NSRect?) -> String {
+          guard let area else { return "0,0,0,0" }
+          let local = host.convert(window.convertFromScreen(area), from: nil)
+          let top = host.isFlipped ? local.minY : host.bounds.maxY - local.maxY
+          return [local.minX, top, local.width, local.height].map {
+            String(Int($0.rounded()))
+          }.joined(separator: ",")
+        }
+        let areas = find("areas").flatMap { host.snapshot?.text($0) } ?? ""
+        let expectedAreas =
+          display.map {
+            describe($0.auxiliaryTopLeftArea) + "/" + describe($0.auxiliaryTopRightArea)
+          } ?? "absent"
         let screen = displayTop ?? 1
         let safe = host.safeAreaInsets.top
         let readout = find("readout").flatMap { host.snapshot?.text($0) } ?? ""
@@ -54,11 +85,13 @@ extension ExactMacAppDelegate {
           String(Int($0.rounded()))
         }.joined(
           separator: ",")
-        if window.styleMask.contains(.fullSizeContentView) == cover,
+        let fit = host.session.map { exact_session_viewport_cover($0) }
+        if fit == (sessionCover ?? cover),
+          window.styleMask.contains(.fullSizeContentView) == cover,
           cover ? top > 0 : top == 0,
           height("content") == Float(top), height("screen") == Float(screen),
-          native == nativeExpected, readout == expectedReadout,
-          height("view") == Float(safe), find("toggle") != nil
+          areas == expectedAreas, native == nativeExpected, readout == expectedReadout,
+          height("view") == Float(max(0, safe)), find("toggle") != nil
         {
           guard let badge = find("badge").flatMap({ host.views[$0] }),
             let sample = find("sample"), host.performAccessiblePress(sample)
@@ -75,7 +108,7 @@ extension ExactMacAppDelegate {
         }
         if Date() > deadline {
           fatalError(
-            "cover \(cover), native \(native) expected \(nativeExpected), readout \(readout), expected \(top), \(screen), \(safe), got \(height("content")), \(height("screen")), \(height("view"))"
+            "areas \(areas), expected \(expectedAreas), window cover \(cover), session \(String(describing: fit)) expected \(sessionCover ?? cover), native \(native) expected \(nativeExpected), readout \(readout), expected \(top), \(screen), \(safe), got \(height("content")), \(height("screen")), \(height("view"))"
           )
         }
         RunLoop.main.run(until: Date().addingTimeInterval(0.01))
@@ -84,6 +117,21 @@ extension ExactMacAppDelegate {
     func toggle() {
       guard let id = find("toggle"), host.performAccessiblePress(id) else { fatalError("toggle") }
     }
+    verify(false)
+    let origin = window.frame.origin
+    for display in NSScreen.screens {
+      let center = display.visibleFrame
+      window.setFrameOrigin(
+        NSPoint(
+          x: center.midX - window.frame.width / 2, y: center.midY - window.frame.height / 2))
+      precondition(window.screen === display)
+      verify(false)
+      if display.auxiliaryTopLeftArea != nil {
+        window.setFrameOrigin(NSPoint(x: window.frame.minX + 11, y: window.frame.minY - 7))
+        verify(false)
+      }
+    }
+    window.setFrameOrigin(origin)
     verify(false)
     guard let port = find("port").flatMap({ host.views[$0] as? SceneScrollView }),
       let adjust = find("adjust")
@@ -146,6 +194,11 @@ extension ExactMacAppDelegate {
     host.additionalSafeAreaInsets = extra
     verify(true)
     precondition(height("view") != height("content"))
+    host.additionalSafeAreaInsets.top -= host.safeAreaInsets.top + 17
+    verify(true)
+    precondition(host.safeAreaInsets.top == -17 && height("view") == 0)
+    host.additionalSafeAreaInsets = extra
+    verify(true)
     window.toolbar = NSToolbar(identifier: "InsetTest")
     verify(true)
     window.toolbar = nil
@@ -165,6 +218,26 @@ extension ExactMacAppDelegate {
       verify(false)
       precondition(window.contentLayoutRect == layout && host.frame == frame)
       precondition(root.safeAreaInsets.top == top && host.safeAreaInsets.top == max(0, top - 100))
+      if top == 130 {
+        for fit in [true, false] {
+          toggle()
+          verify(false, sessionCover: fit)
+          precondition(window.contentLayoutRect == layout && host.frame == frame)
+          precondition(root.safeAreaInsets.top == 130 && host.safeAreaInsets.top == 30)
+        }
+      }
+    }
+
+    // The embedder can extend the content under its own toolbar.
+    window.styleMask.insert(.fullSizeContentView)
+    window.toolbar = NSToolbar(identifier: "Parent")
+    verify(true, sessionCover: false)
+    let full = window.contentLayoutRect
+    let child = host.frame
+    for fit in [true, false] {
+      toggle()
+      verify(true, sessionCover: fit)
+      precondition(window.contentLayoutRect == full && host.frame == child)
     }
   }
 }

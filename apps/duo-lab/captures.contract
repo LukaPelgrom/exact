@@ -1,0 +1,55 @@
+use FirstRow, Controllers, Insets, parentsOf, rawInsets, compare, values from "./safe-areas.contract"
+
+fn localTop(box: FirstRow) -> number? = match box.observations { case some(o) => match o.safeArea { case some(i) => some(i.top), case none => none }, case none => none }
+fn topOr(insets: Insets?, fallback: number) -> number = match insets { case some(i) => i.top, case none => fallback }
+
+component CaptureBar:
+  props:
+    title: string
+    name: string
+    amount: number
+  view:
+    row gap=12 align-items="flex-start":
+      column id=name testId=name height=amount width=8 background-color="-exact-system-teal" aria-hidden=true
+      text `${title}  ${round(amount * 10) / 10} pt` flex=1 testId=`${name}-label`
+
+component Captures:
+  props:
+    routeKey: string
+  resource strip = exactGeometry("capture-strip") as shape FirstRow
+  resource held = exactGeometry("capture-held") as shape FirstRow
+  resource chain = exactNativeChain("capture-strip") as shape Controllers
+  derive owners = parentsOf(chain)
+  derive top = match localTop(strip) { case some(n) => n, case none => 0 }
+  derive navigation = rawInsets(owners.find(c => c.kinds.includes("navigation")))
+  view:
+    column navigationKey=routeKey position="absolute" inset=0 testId="screen-captures":
+      header:
+        text "Captures" role="heading" aria-level=1
+      column id="capture-strip" testId="capture-strip" -exact-safe-area-ignore="container top" padding-top="var(--exact-safe-area-inset-top)" background-color="-exact-secondary-background":
+        column padding=16 gap=10:
+          CaptureBar(title="Top of strip", name="capture-held", amount=top)
+          row gap=8:
+            text "Child is clear of the bar" flex=1
+            text (match localTop(held) { case some(n) => compare(n, 0), case none => "Waiting" }) testId="capture-local-verdict"
+      scroll flex=1 min-height=0:
+        column padding=16 gap=12:
+          text "The teal bar uses the strip’s top inset. Open the sheet to compare the same reading with the sheet’s own inset."
+          button "Read in sheet" command="show-modal" commandfor="capture-dialog" buttonStyle="filled" testId="capture-open"
+      dialog id="capture-dialog" width="100%" height="100%" aria-label="Insets across views" testId="capture-dialog":
+        CaptureSheet(stripTop=top, navigationTop=topOr(navigation, 1))
+
+component CaptureSheet:
+  props:
+    stripTop: number
+    navigationTop: number
+  resource own = exactNativeChain("capture-sheet") as shape Controllers
+  derive sheetTop = rawInsets(parentsOf(own).at(0))
+  view:
+    scroll id="capture-sheet" testId="capture-sheet" flex=1 min-height=0:
+      column padding=16 gap=12:
+        text "Insets across views" role="heading" aria-level=2
+        button "Close sheet" command="close" commandfor="capture-dialog" buttonStyle="bordered" testId="capture-close"
+        CaptureBar(title="Strip on the page", name="capture-source", amount=stripTop)
+        CaptureBar(title="Page navigation controller", name="capture-across", amount=navigationTop)
+        CaptureBar(title="This sheet", name="capture-own", amount=topOr(sheetTop, 1))

@@ -152,6 +152,17 @@ func isAppBackdropSubview(_ view: NSView) -> Bool {
   return (view as? MacMaterialView)?.behindField == false
 }
 
+// The corner radius of a backdrop that does not take it from the box's border.
+func macBackdropRadius(_ box: SceneBoxView) -> CGFloat? {
+  guard let backdrop = box.subviews.first as? MacMaterialView, !backdrop.behindField
+  else { return nil }
+  var radius = backdrop.effect?.layer?.cornerRadius
+  if #available(macOS 26.0, *), let glass = backdrop.effect as? NSGlassEffectView {
+    radius = glass.cornerRadius
+  }
+  return radius == box.paint.map { CGFloat($0.top_left_x) } ? nil : radius
+}
+
 // Reopening a panel usually creates new scene IDs. Keep only the two
 // decorative glass styles. Group containers own content and cannot be reused.
 struct MacGlassBackdrops {

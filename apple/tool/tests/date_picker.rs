@@ -144,7 +144,7 @@ fn file_picker_copies_all_files_or_none() {
 }
 
 #[test]
-#[ignore = "presents the native calendar on an iOS Simulator"]
+#[ignore = "presents the native calendar and document picker on an iOS Simulator"]
 fn empty_day_is_unselected_until_chosen() {
     use exact_apple_tool::simulator::{simctl, Simulator};
     let sim = Simulator::create().unwrap();
@@ -192,7 +192,9 @@ fn empty_day_is_unselected_until_chosen() {
                 "arm64-apple-ios16.0-simulator"
             ])
             .arg(apple.join("scene/PickerValue.swift"))
+            .arg(apple.join("scene/PickedFiles.swift"))
             .arg(apple.join("swift/PickerButton.swift"))
+            .arg(apple.join("swift/FilePicker.swift"))
             .arg(&picker)
             .arg(&main)
             .arg("-o")

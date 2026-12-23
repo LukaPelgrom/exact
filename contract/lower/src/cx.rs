@@ -31,6 +31,8 @@ pub enum StopMode {
 /// Optional controls passed into a lowering run (`LLP 1243.003` D1).
 #[derive(Clone, Default)]
 pub struct LowerOptions {
+    /// True only for an explicit Android publication or check.
+    pub android_target: bool,
     /// Recheck named paths after expansion for opted-in web tables.
     pub reserve_literals: bool,
     /// Declared package views for this compilation, keyed by tag.
@@ -128,6 +130,8 @@ impl LowerReads {
 /// Per-compilation design/theme/icon/view state threaded explicitly through lowering and checks.
 #[derive(Default)]
 pub(crate) struct LowerCx {
+    pub android_target: bool,
+    pub scene_names: bool,
     pub reserve_literals: bool,
     pub style_cache: std::cell::RefCell<StyleValidationCache>,
     /// Resolved icons for this design, and the targets the app ships.
@@ -190,6 +194,7 @@ impl LowerCx {
     /// Build a fresh compilation context from `options`.
     pub(crate) fn from_options(options: LowerOptions) -> Self {
         Self {
+            android_target: options.android_target,
             reserve_literals: options.reserve_literals,
             icon_paths: options.observe_icon_paths.then(Vec::new),
             reads: options.record_reads.then(LowerReads::default),

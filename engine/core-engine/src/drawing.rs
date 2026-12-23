@@ -1,12 +1,14 @@
 //! Selected Canvas 2D engine wrapper over [`CoreEngine`].
 #![cfg(all(exact_canvas_draw, feature = "canvas-draw", not(exact_core_no_std)))]
 
+include!("../../api/src/forward.rs");
+include!("../../api/src/wrap.rs");
+
 pub use super::draw_records::CanvasBinding;
 use super::draw_records::{CanvasKey, DrawRecords};
 #[cfg(exact_app_calls)]
 use super::draw_resources::Resources;
 use super::*;
-use std::collections::BTreeSet;
 
 /// Inert until the owner commits the verified drawing release.
 pub struct DrawingPresentation<const DATA: bool, const SELECT: u32> {
@@ -83,7 +85,6 @@ struct SurfacePlanCache {
 
 impl SurfacePlanCache {
     fn new(plan: &Plan, drawers: &BTreeSet<String>) -> Self {
-        use exact_core_plan::vocab::NodeType;
         let (mut canvas_decls, mut in_component) = (Vec::new(), false);
         for (idx, node) in plan.nodes.iter().enumerate() {
             if node.node_type != NodeType::Canvas as u8
@@ -256,7 +257,6 @@ where
             .apply_presentation(prepared.edit, core.links, &core.view.sites.roots)?;
         prepared.sites.back_guards = core.view.sites.back_guards;
         prepared.sites.drawn_bars = core.view.sites.drawn_bars;
-        prepared.sites.native_top_bar = core.view.sites.native_top_bar;
         #[cfg(exact_canvas_images)]
         {
             prepared.sites.portable_symbols = core.view.sites.portable_symbols;
@@ -539,12 +539,16 @@ where
         }
     }
 
-    fn wrap_ordinary(&mut self, cap: Capability, target: &str) -> DrawingCapability {
+    fn wrap_ordinary(&mut self, cap: Capability, _target: &str) -> DrawingCapability {
         #[cfg(exact_app_calls)]
-        self.resources.issued(cap.info().ticket, target);
-        #[cfg(not(exact_app_calls))]
-        let _ = target;
+        self.resources.issued(cap.ticket(), _target);
         DrawingCapability(Door::Ordinary(cap, self.incarnation.stamp().clone()))
+    }
+
+    /// An app call belongs to both its drawing instance and the underlying Core session.
+    pub fn accepts_reply(&self, capability: &DrawingCapability) -> bool {
+        matches!(&capability.0, Door::Ordinary(cap, stamp)
+            if stamp == self.incarnation.stamp() && self.core.check_reply_admitted(cap).is_ok())
     }
 
     fn committed_inputs(&mut self) {
@@ -690,7 +694,6 @@ where
             .site(core, slot)
             .and_then(|(_, s)| engine.plan.nodes.get(s.declaration as usize))
             .is_some_and(|node| {
-                use exact_core_plan::vocab::PropId;
                 use exact_plan::{BindingKind, Opcode, StrId};
                 let plan = &engine.plan;
                 node.bindings.iter().any(|b_id| {
@@ -731,11 +734,7 @@ where
         } else {
             self.wake_ready();
         }
-        #[cfg(debug_assertions)]
-        let force_layout = self.draws.seed_scan;
-        #[cfg(not(debug_assertions))]
-        let force_layout = false;
-        if force_layout || !self.observe.laid_out {
+        if !self.observe.laid_out {
             let core = &self.core;
             self.draws.laid_out(core.platform_dark(), |key| {
                 Self::drawing_inputs_for(core, key, self.platform_accent)
@@ -796,16 +795,6 @@ where
         self.draws.counts
     }
 
-    #[cfg(debug_assertions)]
-    pub fn draw_visits(&self) -> [usize; 3] {
-        self.draws.visits
-    }
-
-    #[cfg(debug_assertions)]
-    pub fn seed_retained_draw_scan(&mut self) {
-        self.draws.seed_scan = true;
-    }
-
     /// Apply native placement before drawing the committed frame.
     pub fn resize_placed(&mut self, sample: exact_engine_api::ViewportSample, gap: f32) -> Verdict {
         self.update_viewport(|core| core.resize_placed(sample, gap))
@@ -818,6 +807,15 @@ where
         bands: &[exact_core_plan::NativeBand],
     ) -> Verdict {
         self.update_viewport(|core| core.resize_placed_chain(sample, gap, bands))
+    }
+
+    pub fn resize_native(
+        &mut self,
+        sample: exact_engine_api::ViewportSample,
+        gap: f32,
+        bands: exact_core_plan::NativeReport<'_>,
+    ) -> Verdict {
+        self.update_viewport(|core| core.resize_native(sample, gap, bands))
     }
 
     pub fn keyboard_settled(&mut self, height: f32) -> Verdict {
@@ -1016,12 +1014,10 @@ where
         }
     }
 
-    fn post(&mut self, event: Event) -> Verdict {
-        self.core.post(event)
-    }
-
-    fn post_worker(&mut self, event: Event, arrival: Option<Arrival>) -> Result<Verdict, Event> {
-        self.core.post_worker(event, arrival)
+    forward_engine!(history CoreDrawing);
+    forward_methods! { CoreDrawing;
+        fn post(&mut self, event: Event) -> Verdict;
+        fn post_worker(&mut self, event: Event, arrival: Option<Arrival>) -> Result<Verdict, Event>;
     }
 
     fn run(&mut self) -> Verdict {
@@ -1111,13 +1107,11 @@ where
                 if cap.info().session == self.core.view.scene.session()
                     && incarnation != self.incarnation.stamp()
                 {
-                    return self
-                        .core
-                        .record_external_delivery(cap.info().ticket, Verdict::StaleGeneration);
+                    return self.record_external_delivery(cap.ticket(), Verdict::StaleGeneration);
                 }
                 let verdict = self.core.deliver(cap, reply);
                 #[cfg(exact_app_calls)]
-                self.resources.settled(cap.info().ticket);
+                self.resources.settled(cap.ticket());
                 self.committed_inputs();
                 verdict
             }
@@ -1128,16 +1122,7 @@ where
         self.core
             .take_work()
             .into_iter()
-            .map(|work| Work {
-                capability: self.wrap_ordinary(work.capability, &work.target),
-                target: work.target,
-                method: work.method,
-                url: work.url,
-                headers: work.headers,
-                body: work.body,
-                forced: work.forced,
-                cacheable: work.cacheable,
-            })
+            .map(wrap_work(|cap, target| self.wrap_ordinary(cap, target)))
             .collect()
     }
 
@@ -1176,22 +1161,6 @@ where
         let canonical = self.core.open(url)?;
         self.committed_inputs();
         Ok(canonical)
-    }
-
-    fn url(&self) -> String {
-        self.core.url()
-    }
-
-    fn turns(&self, from: u64) -> Vec<Turn> {
-        self.core.turns(from)
-    }
-
-    fn next_turn_index(&self) -> u64 {
-        self.core.next_turn_index()
-    }
-
-    fn forget_turns(&mut self, before: u64) {
-        self.core.forget_turns(before);
     }
 }
 
@@ -1296,12 +1265,7 @@ impl<const EDITS: bool, const ROUTES: bool, const SELECT: u32> Calls
         self.core
             .take_calls()
             .into_iter()
-            .map(|call| Call {
-                capability: self.wrap_ordinary(call.capability, &call.target),
-                target: call.target,
-                source: call.source,
-                args: call.args,
-            })
+            .map(wrap_call(|cap, target| self.wrap_ordinary(cap, target)))
             .collect()
     }
 }
@@ -1311,20 +1275,11 @@ impl<const DATA: bool, const EDITS: bool, const ROUTES: bool, const SELECT: u32>
 where
     CoreEngine<DATA, EDITS, ROUTES, SELECT>: DataPath,
 {
-    fn live_clock(&mut self, now_ms: Box<dyn FnMut() -> f64>) -> Verdict {
-        self.core.live_clock(now_ms)
-    }
-
-    fn deadline(&self) -> Option<Deadline> {
-        self.core.deadline()
-    }
-
-    fn armed_deadline(&mut self) -> Option<ArmedDeadline> {
-        self.core.armed_deadline()
-    }
-
-    fn post_deadline(&mut self, arm: ArmedDeadline, now_ms: f64) -> Verdict {
-        self.core.post_deadline(arm, now_ms)
+    forward_methods! { CoreDrawing;
+        fn live_clock(&mut self, now_ms: Box<dyn FnMut() -> f64>) -> Verdict;
+        fn deadline(&self) -> Option<Deadline>;
+        fn armed_deadline(&mut self) -> Option<ArmedDeadline>;
+        fn post_deadline(&mut self, arm: ArmedDeadline, now_ms: f64) -> Verdict;
     }
 }
 
@@ -1333,19 +1288,7 @@ impl<const DATA: bool, const EDITS: bool, const ROUTES: bool, const SELECT: u32>
 where
     CoreEngine<DATA, EDITS, ROUTES, SELECT>: DataPath,
 {
-    fn shown_identity(&mut self) -> ShownIdentity {
-        self.core.shown_identity()
-    }
-
-    fn post_shown(
-        &mut self,
-        shown: ShownIdentity,
-        revision: u64,
-        generation: u32,
-        input: impl Into<ShownInput>,
-    ) -> Verdict {
-        self.core.post_shown(shown, revision, generation, input)
-    }
+    forward_engine!(shown CoreDrawing);
 }
 
 impl<const DATA: bool, const EDITS: bool, const ROUTES: bool, const SELECT: u32>
@@ -1353,24 +1296,12 @@ impl<const DATA: bool, const EDITS: bool, const ROUTES: bool, const SELECT: u32>
 where
     CoreEngine<DATA, EDITS, ROUTES, SELECT>: DataPath,
 {
-    fn lifecycle_session(&self) -> u64 {
-        self.core.session_id()
-    }
-
-    fn lifecycle_posted_len(&self) -> usize {
-        self.core.posted_len()
-    }
-
-    fn lifecycle_clock_selected(&self) -> bool {
-        self.core.clock_selected()
-    }
-
-    fn lifecycle_queued_wake_owner(&self) -> Option<u64> {
-        self.core.queued_wake_owner()
-    }
-
-    fn lifecycle_turns_from_mut(&mut self, from: u64) -> &mut [Turn] {
-        self.core.turns_from_mut(from)
+    forward_methods! { CoreDrawing;
+        fn lifecycle_session(&self) -> u64;
+        fn lifecycle_posted_len(&self) -> usize;
+        fn lifecycle_clock_selected(&self) -> bool;
+        fn lifecycle_queued_wake_owner(&self) -> Option<u64>;
+        fn lifecycle_turns_from_mut(&mut self, from: u64) -> &mut [Turn];
     }
 
     fn apply_posted_viewport(&mut self, viewport: Viewport) -> Verdict {

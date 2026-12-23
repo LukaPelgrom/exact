@@ -147,6 +147,16 @@ fn live_exclusion(plan: &Plan) -> String {
     format!("a=>a['aria-hidden']||a.hidden!=null||a.inert!=null||/(^|;)(display:none|visibility:(hidden|collapse));/.test({fixed}a.style)")
 }
 
+// A retained loop has no element of its own. Visit its children at the
+// same depth, stopping at the first real section or row on each path.
+fn through_ranges(plan: &Plan, range: &str, element: &str) -> String {
+    if crate::viewport_list::enabled(plan) {
+        format!("function visit(i){{return i.group?{range}:{element}}}")
+    } else {
+        format!("i=>{element}")
+    }
+}
+
 fn header_id(plan: &Plan, id: usize) -> String {
     direct(plan, id, PropId::Id).map_or_else(|| format!("{HEADER}{id}"), str::to_owned)
 }
@@ -205,19 +215,31 @@ impl Part {
     // so replace a child whose attributes change without mutating its cached row.
     pub(crate) fn wrap(self, plan: &Plan, site: usize, row: String) -> String {
         let row = if self.computed {
-            let project = "g=>{
+            // A selector's change set describes the original items. Changing
+            // the list role also affects rows outside that set.
+            let clear = crate::control_emission::pick(
+                !plan.facts.compared_rows.borrow().is_empty(),
+                "compared:null,",
+            );
+            let range = format!("{{...i,{clear}children:i.children.map(visit)}}");
+            let project = |element| through_ranges(plan, &range, element);
+            let item = project("({...i,attrs:{...i.attrs,role:'none'}})");
+            let section = project("({...i,children:i.children.map(card)})");
+            let body = format!("g=>{{
                 if(g.attrs.role==='list')g.attrs.role='group';
-                else {
-                    const item=i=>({...i,attrs:{...i.attrs,role:'none'}});
-                    const card=c=>c.tag!=='div'?c:{...c,attrs:{...c.attrs,role:'group'},children:c.children.map(item)};
-                    g.children=g.children.map(s=>({...s,children:s.children.map(card)}));
-                }
+                else {{
+                    const item={item};
+                    const card=c=>c.tag!=='div'?c:{{...c,attrs:{{...c.attrs,role:'group'}},children:c.children.map(item)}};
+                    g.children=g.children.map({section});
+                }}
                 return g;
-            }";
-            let body = project.lines().map(str::trim).collect::<String>();
+            }}");
+            let body = body.lines().map(str::trim).collect::<String>();
             format!("({body})({row})")
         } else if self.role == Some("list") && may_be_empty(plan, site) {
-            format!("(c=>{{if(c.children.every(i=>({})(i.attrs)))c.attrs.role='group';return c}})({row})", live_exclusion(plan))
+            let excluded = format!("({})(i.attrs)", live_exclusion(plan));
+            let test = through_ranges(plan, "i.children.every(visit)", &excluded);
+            format!("(c=>{{if(c.children.every({test}))c.attrs.role='group';return c}})({row})")
         } else {
             row
         };
@@ -407,7 +429,7 @@ fn specialize(
     Some(Code { offset, len })
 }
 
-fn is_prop(binding: &exact_plan::BindingsRow, id: PropId) -> bool {
+pub(crate) fn is_prop(binding: &exact_plan::BindingsRow, id: PropId) -> bool {
     binding.kind == BindingKind::Prop && binding.id == id as u16
 }
 

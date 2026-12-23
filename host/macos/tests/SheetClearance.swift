@@ -637,6 +637,15 @@ MainActor.assumeIsolated {
   strip.isLiveScrolling = true
   size(580, 10)
   strip.isLiveScrolling = false
+  // A swipe can leave the clamp and return before the next resize.
+  move(58)
+  size(648, 10)
+  strip.isLiveScrolling = true
+  move(10 - clip.scrollPixel)
+  precondition(abs(clip.scrollPosition.x - 10 + clip.scrollPixel) < clip.scrollPixel / 2)
+  move(10)
+  strip.isLiveScrolling = false
+  size(580, 78)
   move(78)
   size(580, 78, extent: 868)
   size(420, 78, extent: 868)

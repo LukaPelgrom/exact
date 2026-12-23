@@ -453,31 +453,38 @@ fn validate(schema: &Schema) {
 #[path = "src/code_links.rs"]
 mod code_links;
 
-fn flat_code() -> bool {
+fn code_selection() -> (bool, bool) {
     println!("cargo:rerun-if-env-changed=EXACT_ORIGIN_CODE");
     println!("cargo:rerun-if-env-changed=EXACT_CORE_LINKS");
     println!("cargo:rerun-if-changed=src/code_links.rs");
     if let Ok(storage) = std::env::var("EXACT_ORIGIN_CODE") {
-        return match storage.as_str() {
-            "flat" => true,
-            "paged" => false,
-            _ => panic!("regenerate the origin archive with flat or paged code"),
-        };
+        return (
+            match storage.as_str() {
+                "flat" => true,
+                "paged" => false,
+                _ => panic!("regenerate the origin archive with flat or paged code"),
+            },
+            true,
+        );
     }
     let Some(path) = std::env::var_os("EXACT_CORE_LINKS") else {
-        return false;
+        return (false, true);
     };
     let path = Path::new(&path);
     println!("cargo:rerun-if-changed={}", path.display());
     let links = std::fs::read_to_string(path).expect("read the generated core links");
-    links.starts_with(code_links::header(false))
+    (
+        links.starts_with(code_links::header(false)),
+        !links.ends_with(code_links::NO_URL),
+    )
 }
 
 fn main() {
     println!("cargo:rustc-check-cfg=cfg(exact_literal_timers)");
     println!("cargo:rustc-check-cfg=cfg(exact_flat_code)");
     println!("cargo:rustc-check-cfg=cfg(exact_text_root)");
-    if flat_code() {
+    let (flat, url) = code_selection();
+    if flat {
         println!("cargo:rustc-cfg=exact_flat_code");
     }
     println!("cargo:rerun-if-changed={SCHEMA_PATH}");
@@ -996,6 +1003,14 @@ fn main() {
     let table_names: Vec<&str> = schema.tables.iter().map(|t| t.name.as_str()).collect();
     check_code::write_check_code(&mut w, &all_enums, &table_names);
     let _ = writeln!(w, "}}");
+    let body = if url { "$($item)*" } else { "" };
+    writeln!(
+        w,
+        "/// Link the native URL binding for a program that can use it.
+        #[macro_export]
+        macro_rules! link_ibex_url {{ ($($item:tt)*) => {{ {body} }} }}"
+    )
+    .unwrap();
     let out = Path::new(&std::env::var("OUT_DIR").unwrap()).join("format.rs");
     std::fs::write(out, w).unwrap();
 }

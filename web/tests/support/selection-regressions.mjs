@@ -253,4 +253,89 @@ ${column}      if events != "removed":
       });
     }
   }, 20000);
+
+  test(`${mode} a reply removing a loading message preserves the selected text below it`, async () => {
+    const source = `source answer() -> number:
+  url "https://focus.example/answer"
+component App:
+  resource value = answer() as shape number else empty()
+  view:
+    column:
+      if pending(value):
+        text "Loading" testId="loading"
+      input aria-label="Draft"
+      text \`\${value}\` testId="result"
+`;
+    const seed = patch('<head>', `<head><script>
+      window.fetch = () => new Promise(resolve => window.reply = () => resolve(Response.json(7)));
+    </script>`);
+    await page(mode, source, async p => {
+      await fixtureReady(p, 'pending reply', 'window.reply && document.querySelector("[data-testid=loading]") !== null');
+      await p.evaluate("window.draft = document.querySelector('input'); draft.focus()");
+      await p.send('Input.insertText', {text:'abcd'});
+      await p.evaluate("draft.setSelectionRange(1, 3, 'backward'); reply()");
+      await fixtureReady(p, 'accepted reply', "document.querySelector('[data-testid=result]').textContent === '7'");
+      expect(await p.evaluate(`[document.querySelector('[data-testid=loading]'), document.activeElement === draft,
+        draft.selectionStart, draft.selectionEnd, draft.selectionDirection]`)).toEqual([null, true, 1, 3, 'backward']);
+      await key(p, 'x', 'KeyX', 88);
+      expect(await p.evaluate('draft.value')).toBe('axd');
+    }, {seed});
+  });
+
+  test(`${mode} a focused row keeps focus when the rows around it move or leave`, async () => {
+    const viewport = '  resource viewport = exactViewport() as shape Window\n';
+    const field = item => `input keydown=pressed aria-label=${item} testId=${item}`;
+    const cases = {
+      reorder: {row: field('item')},
+      bound: {row: 'input value=draft input=write keydown=pressed aria-label=item testId=item'},
+      viewport: {row: field('item'), resource: viewport},
+      'nested ranges': {row: `for part in [item] key=part:\n          ${field('part')}`, resource: viewport},
+      route: {
+        row: field('item'), routes: 'routes nav:\n  home "/"\n  notfound render=build\n',
+        items: 'derive items = searchParam(top(nav), "order") == "ba" ? ["b", "a"] : ["a", "b"]',
+        change: 'nav = replace(nav, (n % 2 == 0 ? "/?order=ba" : "/"))',
+      },
+      'many rows': {row: field('item'), after: 'for line in range(60) key=line:\n        text `${line}`'},
+      push: {
+        row: field('item'), routes: 'routes nav:\n  home "/" render=build\n  other "/other" render=build\n  notfound render=build\n',
+        items: 'derive items = top(nav).name == "other" ? ["b", "a"] : ["a", "b"]',
+        change: 'nav = push(nav, (n % 2 == 0 ? "/other" : "/"))',
+      },
+      removal: {row: field('item'), change: 'items = ["b"]', fields: ['b']},
+      'removal above': {row: 'text item', change: 'items = ["b"]', fields: ['after'], after: field('"after"')},
+      'key change above': {row: 'text item', loop: '["a"] key=`${item}${n}`', fields: ['after'], after: field('"after"')},
+    };
+    for (const [name, {
+      row, resource = '', routes = '', items = 'state items = ["a", "b"]', loop = 'items key=item',
+      change = 'items = (n % 2 == 0 ? ["b", "a"] : ["a", "b"])', fields = ['a', 'b'], after,
+    }] of Object.entries(cases)) {
+      const source = `${routes}${resource && 'type Window = {\n  width: number,\n}\n'}component App:
+  ${items}
+  state n = 0
+  state draft = ""
+${resource}  action write(value: string):
+    draft = value
+  action pressed(key: string):
+    ${change}
+    n = n + 1
+  view:
+    column:
+      for item in ${loop}:
+        ${row}
+${after ? `      ${after}\n` : ''}      text \`\${n}\` testId="n"
+${resource && '      text `${viewport.width}`\n'}`;
+      for (const id of fields) await page(mode, source, async p => {
+        await p.evaluate(`document.querySelector('[data-testid=${id}]').focus()`);
+        for (const [index, letter] of ['x', 'y', 'z'].entries()) {
+          await key(p, letter, `Key${letter.toUpperCase()}`, letter.toUpperCase().charCodeAt());
+          expect(await p.evaluate(`(() => {
+            const field = document.activeElement;
+            return [field.dataset.testid, field.value, field.selectionStart, document.querySelector('[data-testid=n]').textContent,
+              [...document.querySelectorAll('[data-testid]')].map(node => node.dataset.testid).join()];
+          })()`), `${name} ${id}`).toEqual([id, 'xyz'.slice(0, index + 1), index + 1, String(index + 1),
+            fields.length === 1 ? `${id},n` : index % 2 ? 'a,b,n' : 'b,a,n']);
+        }
+      });
+    }
+  }, 60000);
 }

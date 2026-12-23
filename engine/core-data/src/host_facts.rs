@@ -3,6 +3,7 @@
 //! declare none pay zero bytes.
 use super::{viewport::project_record, *};
 use alloc::borrow::Cow;
+use exact_core_eval::native_props::json_string;
 use exact_plan::{page::Page, Opcode, ResourcesRow, StrId};
 
 const MAX_JSON_DEPTH: usize = 32;
@@ -385,11 +386,9 @@ impl<'a> JsonReader<'a> {
                 .map(|v| self.keep(|| Value::some(v))),
             (None | Some(TypeKind::Record), b'{') => self.object(ty, json_depth, type_depth),
             (None | Some(TypeKind::List), b'[') => self.array(ty, json_depth, type_depth),
-            (None | Some(TypeKind::String), b'"') => {
-                let s = self.str_span()?.unwrap_or(&self.scratch);
-                let Some(row) = row else {
-                    return Some(Value::Unit);
-                };
+            (Some(TypeKind::String), b'"') if self.build || !row?.fields.is_empty() => {
+                let row = row?;
+                let s = self.str_span::<true>()?.unwrap_or(&self.scratch);
                 let ok = row.fields.is_empty()
                     || row
                         .fields
@@ -397,6 +396,7 @@ impl<'a> JsonReader<'a> {
                         .any(|f| self.plan.str(self.plan.field(f).name) == s);
                 ok.then(|| self.keep(|| Value::str(s)))
             }
+            (None | Some(TypeKind::String), b'"') => self.str_span::<false>().map(|_| Value::Unit),
             (None | Some(TypeKind::Number), b'-' | b'0'..=b'9') => self.number().map(Value::Number),
             (None | Some(TypeKind::Bool), b't') => self.lit(b"true").map(|()| Value::Bool(true)),
             (None | Some(TypeKind::Bool), b'f') => self.lit(b"false").map(|()| Value::Bool(false)),
@@ -491,10 +491,7 @@ impl<'a> JsonReader<'a> {
         } else {
             loop {
                 self.ws();
-                if self.peek()? != b'"' {
-                    return None;
-                }
-                let span = self.str_span()?;
+                let span = self.str_span::<true>()?;
                 self.ws();
                 self.lit(b":")?;
                 let matched = find_field(span.unwrap_or(&self.scratch), &mut hint);
@@ -556,54 +553,8 @@ impl<'a> JsonReader<'a> {
             self.items.drain(base..),
         )))
     }
-    /// Borrow plain text directly. Escaped text stays in scratch until the next string.
-    fn str_span(&mut self) -> Option<Option<&'a str>> {
-        self.at += 1;
-        let (bytes, start) = (self.bytes, self.at);
-        let at = exact_plan::value::scan_plain_json_bytes(bytes, start);
-        if at < bytes.len() && bytes[at] == b'"' {
-            self.at = at + 1;
-            return Some(Some(&self.text[start..at]));
-        }
-        self.scratch.clear();
-        self.scratch.push_str(&self.text[start..at]);
-        self.at = at;
-        while self.at < bytes.len() {
-            match bytes[self.at] {
-                b'"' => {
-                    self.at += 1;
-                    return Some(None);
-                }
-                b'\\' => {
-                    self.at += 1;
-                    let esc = *bytes.get(self.at)?;
-                    self.at += 1;
-                    let ch = match esc {
-                        b'"' | b'\\' | b'/' => esc as char,
-                        b'b' => '\u{0008}',
-                        b'f' => '\u{000c}',
-                        b'n' => '\n',
-                        b'r' => '\r',
-                        b't' => '\t',
-                        b'u' => {
-                            let mut chars = bytes[self.at..].iter().copied().map(char::from);
-                            let ch = exact_plan::value::json_unicode_escape(&mut chars)?;
-                            self.at = bytes.len() - chars.len();
-                            ch
-                        }
-                        _ => return None,
-                    };
-                    self.scratch.push(ch);
-                }
-                0..=0x1f => return None,
-                _ => {
-                    let start = self.at;
-                    self.at = exact_plan::value::scan_plain_json_bytes(bytes, start);
-                    self.scratch.push_str(&self.text[start..self.at]);
-                }
-            }
-        }
-        None
+    fn str_span<const COLLECT: bool>(&mut self) -> Option<Option<&'a str>> {
+        json_string::<COLLECT>(self.text, &mut self.at, &mut self.scratch)
     }
     fn digits(&mut self) -> Option<()> {
         let s = self.at;

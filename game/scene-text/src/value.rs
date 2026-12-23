@@ -833,14 +833,16 @@ impl<'a> Ctx<'a> {
                 return self.fail(v.at, path, fault.expected(written));
             }
         };
+        // `from_str_radix` takes a leading sign, which the lexer lets follow an
+        // `e` as in a number: `#1e+5ab` is no colour (K2).
         let byte = |i: usize| u8::from_str_radix(hex.get(i..i + 2).unwrap_or("x"), 16);
         let bytes: Result<Vec<u8>, _> = (0..hex.len()).step_by(2).map(byte).collect();
         match bytes {
-            Ok(mut b) => {
+            Ok(mut b) if hex.bytes().all(|d| d.is_ascii_hexdigit()) => {
                 b.resize(n as usize, 255);
                 self.put(out, &b);
             }
-            Err(_) => self.kind_fault(v, path, "hex digits".into()),
+            _ => self.kind_fault(v, path, "hex digits".into()),
         }
     }
 

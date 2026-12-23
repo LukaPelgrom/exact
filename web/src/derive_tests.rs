@@ -146,6 +146,17 @@ fn a_refused_dependency_leaves_its_caller_uncached() {
 }
 
 #[test]
+fn a_cached_derive_reads_a_visit_draft_once() {
+    let source = include_str!("../tests/fixtures/reply-visits.contract")
+        .replace("action edit", "derive echo = draft + draft\n  action edit")
+        .replace("value=draft", "value=echo");
+    let compiled = contract::compile(&source).unwrap();
+    let plan = Plan::new(&compiled);
+    define(&plan, 0).unwrap();
+    assert_eq!(prelude(&plan).matches("routeLocal(").count(), 1);
+}
+
+#[test]
 fn moving_a_row_preserves_its_field_and_forwarded_argument() {
     let source = "type Row = {\n  id: number,\n  label: string,\n}\ncomponent App:\n  state rows = [Row(id=1, label=\"one\"), Row(id=2, label=\"two\")]\n  view:\n    column:\n      for row in rows key=row.id:\n        Label(value=row.label)\ncomponent Label(value: string):\n  view:\n    Caption(label=value)\ncomponent Caption(label: string):\n  view:\n    text label\n";
     let compiled = contract::compile(source).unwrap();

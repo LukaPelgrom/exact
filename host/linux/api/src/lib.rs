@@ -24,6 +24,7 @@ pub mod providers;
 pub mod regions;
 #[cfg(feature = "script")]
 pub mod script;
+#[cfg(feature = "transfers")]
 mod transfers;
 pub mod workspace;
 mod world;
@@ -612,7 +613,7 @@ fn admit<const MOTION: bool, const DATA: bool>(app: &mut App, p: &Plan) -> Resul
     #[cfg(feature = "transfers")]
     app.images.photos.check(p)?;
     let presenter = app.provider(p);
-    if transfers::requested(p) {
+    if exact_core_plan::native_tables::plan_uses_transfers(p) {
         #[cfg(not(feature = "transfers"))]
         return Err("Linux transfers need a transfer presenter".into());
         #[cfg(feature = "transfers")]
@@ -993,6 +994,7 @@ fn admit<const MOTION: bool, const DATA: bool>(app: &mut App, p: &Plan) -> Resul
                         | GridTemplateColumns
                         | AspectRatio
                         | Display
+                        | SafeArea
                         | BoxSizing
                         | BackgroundColor
                         | FontSize
@@ -1077,7 +1079,8 @@ fn admit<const MOTION: bool, const DATA: bool>(app: &mut App, p: &Plan) -> Resul
                     continue;
                 }
                 #[cfg(feature = "transfers")]
-                if presenter.transfers() && transfers::property(prop) {
+                if presenter.transfers() && exact_core_plan::native_tables::transfer_property(prop)
+                {
                     continue;
                 }
                 if prop == BackgroundMaterial {

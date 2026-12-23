@@ -750,3 +750,60 @@ fn a_rolling_arm_on_a_root_with_no_collider_is_refused_by_the_step() {
     loaded.step(2);
     assert_eq!(sim.save(), loaded.save());
 }
+
+/// A collider under an entity that is no body has no root and no rigid frame
+/// (LLP 1188 D1): its pose is the collide crate's, which may scale a box, and
+/// the step leaves it alone, on a fresh world and after an edit, wherever the
+/// scale is on its path. Under a rigid root the same pose is refused by name.
+#[test]
+fn a_scaled_collider_no_root_owns_does_not_stop_the_step() {
+    let scaled = Pose {
+        scale: Vec3::splat(2.),
+        ..Pose::IDENTITY
+    };
+    let collider = || exact_game_collide::Collider::new(Shape::Sphere { radius: 0.5 });
+    for (parent, child, later) in [
+        (Pose::IDENTITY, scaled, false),
+        (scaled, Pose::IDENTITY, false),
+        (Pose::IDENTITY, Pose::IDENTITY, true),
+    ] {
+        let mut sim = Sim::new::<Scene>((), 0, Identity::default()).unwrap();
+        let part = sim.edit(|w| {
+            spawn_body(
+                w,
+                BodyDef::new(Motion::Dynamic, Pose::IDENTITY),
+                &[sphere(0.5)],
+            )
+            .unwrap();
+            let top = w.spawn(Transform(Pose::IDENTITY));
+            let parent = w.spawn(Transform(parent));
+            w.set_parent(parent, Some(top)).unwrap();
+            let part = w.spawn((Transform(child), collider()));
+            w.set_parent(part, Some(parent)).unwrap();
+            part
+        });
+        if later {
+            sim.edit(|w| step(w).map(drop)).unwrap();
+            sim.edit(|w| w.insert(part, Transform(scaled)));
+        }
+        let result = sim.edit(|w| step(w).map(drop));
+        assert_eq!(
+            result,
+            Ok(()),
+            "parent {parent:?}, child {child:?}, later {later}"
+        );
+    }
+    let mut sim = Sim::new::<Scene>((), 0, Identity::default()).unwrap();
+    let result = sim.edit(|w| {
+        let root = w.spawn((Transform(Pose::IDENTITY),));
+        let body = RigidBody {
+            motion_kind: MotionKind::DYNAMIC,
+            ..Default::default()
+        };
+        set(w, root, body);
+        let part = w.spawn((Transform(scaled), collider()));
+        w.set_parent(part, Some(root)).unwrap();
+        step(w).map(drop)
+    });
+    assert_eq!(result, Err(StepError::Invalid("rigid pose")));
+}

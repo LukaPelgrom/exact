@@ -10,14 +10,16 @@ use crate::no_std_prelude::*;
 /// rectangle a scroll container discards.
 struct Duplicate {
     frame: BlockFrame,
+    seeded: bool,
     folded: usize,
 }
 
 impl SolverFrame for Duplicate {
     fn step(&mut self, ctx: &mut StepContext<'_>, budget: &mut Budget) -> FrameStep {
-        let held = budget.remaining.saturating_sub(1);
-        budget.remaining -= held;
-        let step = self.frame.step(ctx, budget);
+        let step = work_seed::step_once(&mut self.frame, ctx, budget);
+        if !self.seeded {
+            return step;
+        }
         // Publication takes the children; nothing is left to fold then.
         for at in self.folded..self.frame.flow.children.len() {
             let child = *self.frame.flow.children.get(at).unwrap();
@@ -27,59 +29,28 @@ impl SolverFrame for Duplicate {
         self.folded = self.folded.max(self.frame.flow.children.len());
         budget.layout_work.scroll_rectangles +=
             core::mem::take(&mut self.frame.flow.unused_overflow_folds);
-        budget.remaining += held;
         step
     }
 }
 
 fn visits(n: usize, seeded: bool) -> u32 {
-    let mut tree = SimpleTree::default();
-    let px = |v: f32| LengthValue::Px(v);
-    let root = tree.insert(
-        None,
-        BoxStyle {
-            display: Display::Block,
-            overflow: [Overflow::Hidden; 2],
-            size: [px(200.), px(20.)],
-            ..Default::default()
-        },
-    );
-    for _ in 0..n {
-        let child = BoxStyle {
-            display: Display::Block,
-            size: [px(2.), px(1.)],
-            ..Default::default()
-        };
-        tree.insert(Some(root), child);
-    }
-    let registry = SolverRegistry::new(block_factory).with_configured_factory(move |q| {
-        let frame = BlockFrame::new(&q.kind);
-        (q.solver == Solver::Block && seeded && q.node.index == 0)
-            .then(|| Ok(Box::new(Duplicate { frame, folded: 0 }) as Box<dyn SolverFrame>))
-    });
-    let releases = LayoutReleases::default();
-    let mut job = releases.job(1, 1, tree, registry);
-    let available = [
-        Available::Definite(U::from_raw(200 * 64)),
-        Available::MaxContent,
-    ];
-    job.start(
-        root,
-        ConstraintSpace::root(available, EnvRevision(1)),
-        Solver::Block,
-    )
-    .unwrap();
+    let root = BoxStyle {
+        display: Display::Block,
+        overflow: [Overflow::Hidden; 2],
+        size: [LengthValue::Px(200.), LengthValue::Px(20.)],
+        ..Default::default()
+    };
+    let frame = move |frame| -> Box<dyn SolverFrame> {
+        Box::new(Duplicate {
+            frame,
+            seeded,
+            folded: 0,
+        })
+    };
     let mut visits = 0;
-    loop {
-        let mut budget = Budget::new(8);
-        let poll = job.step(&mut budget);
-        visits += budget.layout_work.scroll_rectangles;
-        match poll {
-            Poll::Done(_) => return visits,
-            Poll::Yielded => (),
-            other => panic!("{other:?}"),
-        }
-    }
+    let record = |work: &LayoutWork| visits += work.scroll_rectangles;
+    work_seed::run(work_seed::rows(root, n), (200, 8), frame, record, |_, _| ());
+    visits
 }
 
 /// Two rectangles per in-flow child (its visual and its flow contribution),

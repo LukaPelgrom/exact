@@ -33,32 +33,13 @@ pub enum HttpOwner<'a> {
     Mutation(&'a str),
 }
 
-impl<const EDITS: bool, const ROUTES: bool, const SELECT: u32>
-    CoreEngine<true, EDITS, ROUTES, SELECT>
-{
-    fn live_http(&self, cap: &Capability) -> Option<HttpOwner<'_>> {
-        self.check_reply_admitted(cap).ok()?;
-        let session = self.session.as_ref()?;
-        if !session.is_http(cap.record) {
-            return None;
-        }
-        let target = session.work_target(cap.record)?;
-        let mutation = matches!(target, exact_core_plan::WorkTarget::Mutation { .. });
-        let (name, _) = session.work_source(target);
-        Some(if mutation {
-            HttpOwner::Mutation(name)
-        } else {
-            HttpOwner::Resource(name)
-        })
-    }
-}
 #[cfg(exact_engine_development)]
 mod canonical;
 #[cfg(exact_engine_development)]
 pub use canonical::{CanonicalCore, CanonicalCoreOptions};
-#[cfg(all(feature = "ssr", not(exact_core_no_std), not(exact_core_product)))]
+#[cfg(all(feature = "ssr", exact_dynamic_host))]
 pub mod style_snapshot;
-#[cfg(all(feature = "ssr", not(exact_core_no_std), not(exact_core_product)))]
+#[cfg(all(feature = "ssr", exact_dynamic_host))]
 pub use style_snapshot::{
     project_static_snapshot, project_static_snapshot_at, project_static_snapshot_indexed,
     DevStyleSnapshot, IndexTables, PlanIndex, SsrCollection, SsrCollectionRow, SsrEvalOutcome,
@@ -101,7 +82,10 @@ pub mod forms;
 #[cfg(not(exact_core_no_std))]
 mod host_commands;
 #[cfg(not(exact_core_no_std))]
-pub use host_commands::EditorCommand;
+pub use host_commands::{
+    EditorCommand, HostCommand, RangeMode, ReplacementSelection, RevealPosition, ShareRequest,
+    TextRange, TextReplacement,
+};
 mod input;
 mod journal;
 #[cfg(not(exact_core_no_std))]
@@ -131,7 +115,7 @@ mod transfer;
 #[cfg(all(feature = "development", not(exact_core_no_std)))]
 pub use carried::Offered;
 #[cfg(not(exact_core_no_std))]
-pub use reorder::ReorderPart;
+pub use reorder::{ListAnchor, ReorderPart};
 #[cfg(any(exact_orientationlock, exact_wakelock, feature = "development"))]
 mod screen;
 #[cfg(all(test, exact_engine_development))]
@@ -174,17 +158,19 @@ pub use terminal_companion::{
     TerminalNodeMeta, TerminalSurfaceSample,
 };
 
-use alloc::collections::VecDeque;
+use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
 use exact_core::layout_seam::{Constraints, LayoutRefusalKey, LayoutRetirement, SessionInputs};
+use exact_core::scene_delta::{StringProperty, TextNode};
 use exact_core::style_ir::BodyFont;
-use exact_core::{CoreFault, CoreVerdict, RefusalCause};
+use exact_core::{CoreFault, CoreVerdict, RefusalCause, SlotId};
+use exact_core_plan::vocab::{NodeType, PropId};
 use exact_core_plan::{ActionError, Admitted, IntoPlan, Links, Session};
 use exact_engine_api::*;
 use exact_location::Reason;
-use exact_plan::Plan;
+use exact_plan::{EventKind, Plan, SlotsId, Value};
 #[cfg(exact_native)]
 use exact_scene::Producer;
-use exact_scene::{Kind, Target};
+use exact_scene::{Entry, Kind, Presentation, Target};
 
 const QUEUE_BOUND: usize = 16;
 
@@ -265,7 +251,7 @@ pub struct CoreEngine<
     url: String,
     queue: VecDeque<QueuedInput>,
     #[cfg(exact_back_fence_active)]
-    back_fences: (u64, Vec<(u64, Option<u64>)>, Verdict),
+    back_fences: (u64, Vec<(u64, Option<u64>)>),
     #[cfg(not(exact_core_no_std))]
     receiver: submit::Receiver,
     reply_epoch: Option<reply_authority::ReplyEpoch>,
@@ -291,11 +277,6 @@ pub struct CoreEngine<
 }
 
 pub use data::SurfaceMessage;
-#[cfg(not(exact_core_no_std))]
-pub use state::{
-    HostCommand, RangeMode, ReplacementSelection, RevealPosition, ShareRequest, TextRange,
-    TextReplacement,
-};
 
 /// Opt-in virtualized list row-pair matcher callback (`LLP 1251.000`, P9).
 /// Installed only by Apple list constructors so `CoreEngine` never statically references
@@ -356,14 +337,14 @@ pub struct HostInputs {
 
 impl CoreEngine {
     /// A delivered plan gets its evaluator and launch roots from the dynamic reader.
-    #[cfg(all(not(exact_core_no_std), not(exact_core_product)))]
+    #[cfg(exact_dynamic_host)]
     pub fn new(plan: impl IntoPlan, id: u64, host: HostInputs) -> Result<Self, String> {
         Self::new_with_mask(plan, id, host, !0)
     }
 
     /// Like [`CoreEngine::new`], masking dynamic link property flags (e.g. stripping
     /// `exact_core_plan::IMAGES` when a host builds without image encoding).
-    #[cfg(all(not(exact_core_no_std), not(exact_core_product)))]
+    #[cfg(exact_dynamic_host)]
     pub fn new_with_mask(
         plan: impl IntoPlan,
         id: u64,
@@ -424,7 +405,8 @@ where
         Self::product_with(plan, id, host, links, Admitted::new)
     }
 
-    fn product_with<P: IntoPlan>(
+    /// The app may reuse admission for this immutable input and these resolved links.
+    pub fn product_with<P: IntoPlan>(
         shared: P,
         id: u64,
         host: HostInputs,
@@ -500,7 +482,7 @@ where
             url: String::new(),
             queue: VecDeque::new(),
             #[cfg(exact_back_fence_active)]
-            back_fences: (0, Vec::new(), Verdict::Idle),
+            back_fences: (0, Vec::new()),
             #[cfg(not(exact_core_no_std))]
             receiver: submit::Receiver::new(epoch),
             reply_epoch,
@@ -576,36 +558,10 @@ where
         target: exact_scene::Target,
         size: (f32, f32),
     ) -> Verdict {
-        if self.view.status.in_flight()
-            || self
-                .receiver
-                .refused
-                .binary_search(&target.revision)
-                .is_ok()
-        {
+        if self.view.status.in_flight() {
             return Verdict::Dropped;
         }
-        let Some(id) = self.displayed(target, |scene, t| {
-            t.revision != 0
-                && t.revision == scene.header.revision
-                && scene.item(t.node).is_some_and(|item| {
-                    item.node.kind == exact_scene::Kind::NativeView as u32
-                        && item.node.generation == t.generation
-                })
-        }) else {
-            return Verdict::Dropped;
-        };
-        if !(size.0.is_finite() && size.1.is_finite() && size.0 > 0. && size.1 > 0.) {
-            return Verdict::AppRefused;
-        }
-        let Some(session) = &mut self.session else {
-            return Verdict::Ended;
-        };
-        if session.set_intrinsic_size(id, Some(size)).is_err() {
-            return Verdict::AppRefused;
-        }
-        self.view.status.changed(false);
-        Verdict::Accepted
+        self.apply_native_size(target, Some(size))
     }
 
     /// Set the display grid before opening this session. Sibling scenes inherit it.
@@ -667,13 +623,13 @@ where
     /// Preserve portable symbol roles and `app.forma` `icon|...` tokens in `ImageSource.kind = 2`
     /// for path-drawing hosts instead of collapsing to Apple SF Symbol names (`LLP 1224.000` D2).
     pub fn set_portable_symbols(&mut self, enabled: bool) {
-        self.host.portable_symbols = enabled;
-        if let Some(session) = self.session.as_mut() {
-            session.set_portable_symbols(enabled);
-        }
         #[cfg(exact_canvas_images)]
         {
             self.view.sites.portable_symbols = enabled;
+        }
+        #[cfg(not(exact_canvas_images))]
+        {
+            let _ = enabled;
         }
     }
 
@@ -751,9 +707,31 @@ where
         self.log.action_refusal(turn)
     }
 
+    /// The last recorded turn's inset repair, when the host links it.
+    pub fn inset_error(&self) -> Option<String> {
+        let CoreFault::LayoutRefused(insets) = LayoutRefusalKey::UNSTABLE_INSETS else {
+            return None;
+        };
+        let key = self.refusal(self.recorded().checked_sub(1)?)?;
+        (key == insets.key()).then(|| {
+            let mut error = format!("turn CommitRefused ({key}). {}", insets.fix());
+            exact_core::layout_diagnostics! {
+                if let Some(session) = &self.session {
+                    refusal::describe_insets(&mut error, session);
+                }
+            }
+            error
+        })
+    }
+
     /// Display a refused input after rollback, even when the host has no turn inspector.
     pub fn turn_error(&self, verdict: Verdict) -> String {
         let styles = SELECT & (exact_core_plan::MOUNTED_STYLE | exact_core_plan::BOUND_STYLE) != 0;
+        if verdict == Verdict::CommitRefused {
+            if let Some(error) = self.inset_error() {
+                return error;
+            }
+        }
         if (styles || cfg!(not(exact_literal_timers))) && verdict == Verdict::CommitRefused {
             let last = self.action_refusal(self.recorded().saturating_sub(1));
             match last.map(|r| &r.error) {
@@ -919,10 +897,7 @@ where
         if ROUTES {
             self.view.covered.clear();
             #[cfg(exact_native)]
-            {
-                self.view.covered_headers.clear();
-                self.view.last_top_bar_inset_units = 0;
-            }
+            self.view.covered_headers.clear();
         }
         #[cfg(any(exact_wakelock, feature = "development"))]
         self.wake.open();
@@ -976,30 +951,18 @@ where
 
     fn post(&mut self, event: Event) -> Verdict {
         self.sync_auth_fence();
-        #[cfg(not(exact_core_no_std))]
-        {
-            let is_shown = matches!(&event, Event::Shown { .. });
-            #[cfg(exact_native)]
-            let is_shown = is_shown || matches!(&event, Event::Native { .. });
-            if self.receiver.captured && is_shown {
-                return Verdict::WrongSession;
-            }
-        }
         #[cfg(exact_native)]
-        if self.view.sites.submit {
-            if matches!(&event, Event::Submit { .. }) {
-                return Verdict::WrongSession;
-            }
-            if matches!(&event, Event::Shown{input,..} if matches!(input.as_ref(), Event::Submit{..}))
-            {
-                return self.enqueue(event, false, false);
-            }
+        if !self.receiver.captured
+            && self.view.sites.submit
+            && matches!(&event, Event::Shown { input, .. } if matches!(**input, Event::Submit { .. }))
+        {
+            return self.enqueue(event, false, false);
         }
         #[cfg(not(exact_core_no_std))]
-        if self.refuses_raw_clock(&event) {
-            return Verdict::AppRefused;
-        }
-        if let Some(refused) = self.refused_at_posting(&event) {
+        let refusal = self.refuse_posted(&event);
+        #[cfg(exact_core_no_std)]
+        let refusal = self.refused_at_posting(&event);
+        if let Some(refused) = refusal {
             return refused;
         }
         self.enqueue(event, false, false)
@@ -1016,6 +979,10 @@ where
         let Some(mut queued) = self.queue.pop_front() else {
             return Verdict::Idle;
         };
+        #[cfg(exact_dispatch_receipt)]
+        {
+            self.receiver.dispatched = Verdict::Idle;
+        }
         #[cfg(exact_back_fence_active)]
         let back_fence = self.advance_back_fence_on_pop();
         #[cfg(not(exact_core_no_std))]
@@ -1059,8 +1026,10 @@ where
         } = &mut event
         {
             let node = match **input {
-                Event::Press { node } | Event::Text { node, .. } => node,
-                Event::Field { node, .. } => node,
+                Event::Press { node }
+                | Event::MousePress { node, .. }
+                | Event::Text { node, .. }
+                | Event::Field { node, .. } => node,
                 _ => {
                     #[cfg(not(exact_core_no_std))]
                     self.finish_timed_arrival(false);
@@ -1088,16 +1057,41 @@ where
             #[cfg(not(exact_native))]
             let blocked = false;
             if blocked || (ROUTES && want.is_some_and(|w| self.back_top_visit() != Some(w))) {
-                self.back_fences.2 = Verdict::Dropped;
+                self.receiver.dispatched = Verdict::Dropped;
                 self.finish_timed_arrival(false);
                 return Verdict::Dropped;
             }
         }
+        #[cfg(all(feature = "app-modules", not(exact_core_no_std)))]
+        let origin = if !cfg!(exact_host_appkit)
+            && queued.captured
+            && queued.order == clock_arm::PostedOrder::Arrival
+            && !self.plan.modules.is_empty()
+        {
+            use exact_engine_api::ContentOwnerId;
+            match *input {
+                Event::Press { node } => self
+                    .node_generation(node)
+                    .map(|generation| ContentOwnerId { node, generation }),
+                #[cfg(exact_native)]
+                Event::Native {
+                    target,
+                    kind: exact_scene::NativeEvent::Submit,
+                    ..
+                } => Some(ContentOwnerId {
+                    node: target.node,
+                    generation: target.generation,
+                }),
+                _ => None,
+            }
+        } else {
+            None
+        };
         let mut writes = Vec::new();
         let verdict = self.dispatch(input, &mut writes);
-        #[cfg(exact_back_fence_active)]
+        #[cfg(exact_dispatch_receipt)]
         {
-            self.back_fences.2 = verdict;
+            self.receiver.dispatched = verdict;
         }
         #[cfg(not(exact_core_no_std))]
         self.finish_timed_arrival(verdict == Verdict::Accepted);
@@ -1110,6 +1104,13 @@ where
         #[cfg(exact_core_no_std)]
         let arrival = None;
         let verdict = self.record_with_arrival(Cause::Event(event), verdict, writes, arrival);
+        #[cfg(all(feature = "app-modules", not(exact_core_no_std)))]
+        if let Some(origin) = origin.filter(|_| verdict == Verdict::Accepted) {
+            let turn = self.log.turns.last().expect("recorded input");
+            self.calls
+                .activated
+                .extend(turn.released.iter().map(|&ticket| (ticket, origin)));
+        }
         #[cfg(exact_engine_development)]
         if let Some((target, handler, old)) = dev_aimed {
             #[cfg(exact_native)]
@@ -1398,7 +1399,7 @@ impl<const EDITS: bool, const ROUTES: bool, const SELECT: u32>
             .session
             .as_mut()
             .map_or_else(Vec::new, Session::take_calls);
-        calls
+        let projected = calls
             .into_iter()
             .map(|issued| {
                 let call = Call {
@@ -1409,7 +1410,10 @@ impl<const EDITS: bool, const ROUTES: bool, const SELECT: u32>
                 };
                 project(self, call, issued.call.forced)
             })
-            .collect()
+            .collect();
+        #[cfg(all(feature = "app-modules", not(exact_core_no_std)))]
+        self.calls.activated.clear();
+        projected
     }
 }
 
@@ -1477,6 +1481,8 @@ mod kept_answers_tests;
 mod kept_tests;
 #[cfg(test)]
 mod routing_tests;
+#[cfg(all(test, exact_native))]
+mod scene_wide_tests;
 #[cfg(all(test, exact_native))]
 mod selection_tests;
 #[cfg(all(test, debug_assertions))]

@@ -32,7 +32,7 @@ import AppKit
   private weak var editor: NSTextView?
   private var id: UInt32 = 0
   private var generation: UInt32 = 0
-  private var paragraph: Bool { owner is SceneTextView }
+  private var paragraph: Bool { macSelectsDocuments && owner is SceneTextView }
   private var scheduled = false
   private var changed = false
   private var last: NSRange?
@@ -142,7 +142,7 @@ import AppKit
     if notify { last = range }
     var record =
       "\(offsets.location) \(NSMaxRange(offsets)) \(direction) \(notify ? "change" : "measure")"
-    if !marked, let editor, measured {
+    if !marked, let editor, measured, macMeasuresRanges || paragraph {
       for rect in bounds(editor, range, host) {
         record += " \(rect.minX) \(rect.minY) \(rect.width) \(rect.height)"
       }
@@ -157,41 +157,40 @@ import AppKit
   }
 
   private func bounds(_ editor: NSTextView, _ range: NSRange, _ host: SessionView) -> [NSRect] {
-    guard macMeasuresRanges || paragraph, !editor.isHiddenOrHasHiddenAncestor,
-      let window = editor.window
-    else { return [] }
+    guard !editor.isHiddenOrHasHiddenAncestor, let window = editor.window else { return [] }
     let visible = editor.visibleRect
-    func project(_ box: NSRect) -> NSRect? {
-      guard box.height > 0, visible.intersects(box.insetBy(dx: -0.5, dy: 0)) else { return nil }
+    let canClip = paragraph && range.length > 0
+    var rects = [NSRect]()
+    func append(_ box: NSRect) -> Bool {
+      guard box.height > 0, visible.intersects(box.insetBy(dx: -0.5, dy: 0)) else { return canClip }
+      guard rects.count < 256 else { return false }
       var local = box
       if range.length == 0 { local.size.width = 0 }
-      return editor.convert(local, to: host)
+      rects.append(editor.convert(local, to: host))
+      return true
     }
     if editor.isFieldEditor {
       var actual = NSRange()
       let screen = editor.firstRect(forCharacterRange: range, actualRange: &actual)
-      let local = editor.convert(window.convertFromScreen(screen), from: nil)
-      guard actual == range, let box = project(local) else { return [] }
-      return [box]
+      guard actual == range else { return [] }
+      return append(editor.convert(window.convertFromScreen(screen), from: nil)) ? rects : []
     }
     guard let layout = editor.textLayoutManager, let content = layout.textContentManager,
       let start = content.location(content.documentRange.location, offsetBy: range.location),
       let end = content.location(start, offsetBy: range.length),
-      let span = NSTextRange(location: start, end: end),
-      layout.textViewportLayoutController.viewportRange?.contains(span) != false
+      var span = NSTextRange(location: start, end: end)
     else { return [] }
+    if let viewport = layout.textViewportLayoutController.viewportRange, !viewport.contains(span) {
+      guard canClip, let clip = span.intersection(viewport), !clip.isEmpty else { return [] }
+      span = clip
+    }
     let origin = editor.textContainerOrigin
-    var rects = [NSRect]()
+    var valid = true
     layout.enumerateTextSegments(in: span, type: .selection, options: [.rangeNotRequired]) {
       _, box, _, _ in
-      guard rects.count < 256, let rect = project(box.offsetBy(dx: origin.x, dy: origin.y))
-      else {
-        rects.removeAll()
-        return false
-      }
-      rects.append(rect)
-      return true
+      valid = append(box.offsetBy(dx: origin.x, dy: origin.y))
+      return valid
     }
-    return rects
+    return valid ? rects : []
   }
 }

@@ -53,7 +53,10 @@ Omit credentials, query strings and fragments from the URL.
   bundles the file when it builds a native app from source. The prebuilt
   development host used by `exact build ios` refuses it.
 - On macOS, build from source without a host pack, collections or bundled
-  HTML pages to include the validated file.
+  HTML pages to include the validated file. The build adds the host
+  features it linked to the bundled file's `linked_capabilities`, under
+  `host.macos.v1` (see [Sign a Mac update](#sign-a-mac-update)). Do not
+  declare these names yourself.
 - Static web builds validate and bundle the file unless you build a
   fragment. The generated page stages updates and displays the embedded build.
 - Linux reads `delivery.json` only when `host.linux.updates` is set in
@@ -119,6 +122,41 @@ writes `next/update.json` beside the manifest. It refuses to overwrite a
 file. If writing fails after reserving a sequence, use a higher one.
 Keep the private keys and sequence file together on the signing machine.
 Stage the update to check its blobs and compatibility before publishing.
+
+### Sign a Mac update
+
+A Mac executable runs only the host features its build linked. Build the
+candidate from source with the same `delivery.json`, then copy
+`linked_capabilities` from the candidate's bundled
+`Contents/Resources/delivery.json` into the manifest unchanged. The list
+names the features the candidate's plan selected and has one
+`host.macos.v1.plan:<sha256>` entry, the digest of the candidate's
+`Contents/Resources/plan.bin`. Ship that `plan.bin` as the manifest's
+`plan.bin` asset. If the candidate bundle also has
+`Contents/Resources/app.ibc`, ship it as the `app.ibc` asset: the
+installed app loads the plan and its bytecode as one pair.
+
+`exact push` does not take a Mac target. Review the manifest, use the
+SHA-256 of its bytes as `approved_sha256`, and pass the installed build's
+bundled `delivery.json` to `exact sign`. Publish the resulting
+`update.json` at the `origin` URL and each blob at `blobs/<sha256>` in
+the directory that contains it.
+
+The signer refuses a manifest that lists the features of another
+`plan.bin`. The signer, and the installed app when it fetches the
+update, refuse a manifest without the list (`capability
+host.macos.v1`) and one that names a feature the installed executable
+did not link, for example `capability host.macos.v1.tooltips`. The app
+keeps its current release. Ship a new executable instead, or remove the
+feature from the update.
+
+The list covers the host selection and the engine's native tables. The
+installed app still checks other engine tables, such as expressions and
+properties, when it opens the plan, and returns to the last good release
+after two failed launches. The check compares feature names, not values
+that the build writes into the app, such as route sheet heights. A Mac
+app built before the build recorded its features refuses every update
+that lists them; give it a new executable.
 
 ## Check one pair of updates
 

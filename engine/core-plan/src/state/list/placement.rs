@@ -71,7 +71,7 @@ impl Placement {
         self.planner.stage(self.displacement);
     }
 
-    fn unapplied(&self) -> f64 {
+    pub(super) fn unapplied(&self) -> f64 {
         self.planner.unapplied() + self.staged()
     }
 

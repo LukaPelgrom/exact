@@ -27,11 +27,7 @@ pub(crate) trait MeasureOps {
 
 #[inline]
 pub(crate) fn fallback_metrics(font_size: f32) -> Metrics {
-    Metrics {
-        width: 0.0,
-        height: font_size * 1.25,
-        baseline: font_size,
-    }
+    Metrics::new(0.0, font_size * 1.25, font_size)
 }
 
 /// Invoke `TextMeasurer.measure` through `ops`, clearing any pending Java exception and
@@ -64,11 +60,7 @@ pub(crate) fn guarded_measure<O: MeasureOps>(
         ops.clear_exception();
         return fallback_metrics(style.font_size);
     }
-    Metrics {
-        width: out[0],
-        height: out[1],
-        baseline: out[2],
-    }
+    Metrics::new(out[0], out[1], out[2])
 }
 
 /// Minimal operations required to invoke `AuthFenceWaker.onAuthFenceWake()` safely across JNI.
@@ -121,217 +113,149 @@ mod tests {
 
     #[derive(Default)]
     struct FakeOps {
-        max_lines: u32,
         throw_on_new_string: bool,
         throw_on_invoke: bool,
         pending: bool,
-        cleared: usize,
-        deleted: usize,
-        array_reads: usize,
-        panic_on_array_read: bool,
-        result: [f32; 3],
+        calls: Vec<&'static str>,
     }
 
     impl MeasureOps for FakeOps {
         type JString = u64;
         fn new_string(&mut self, _text: &str) -> Option<Self::JString> {
-            if self.throw_on_new_string {
-                self.pending = true;
-                return None;
-            }
-            Some(42)
+            self.pending = self.throw_on_new_string;
+            (!self.pending).then_some(42)
         }
-        fn invoke_measure(
-            &mut self,
-            _jtext: &Self::JString,
-            _style: ResolvedStyle,
-            _max_width: f32,
-            max_lines: u32,
-        ) {
-            self.max_lines = max_lines;
-            if self.throw_on_invoke {
-                self.pending = true;
-            }
+        fn invoke_measure(&mut self, _: &u64, _: ResolvedStyle, _: f32, max_lines: u32) {
+            assert_eq!(max_lines, 2);
+            self.calls.push("measure");
+            self.pending = self.throw_on_invoke;
         }
-        fn delete_local_ref(&mut self, _jtext: Self::JString) {
-            self.deleted += 1;
+        fn delete_local_ref(&mut self, _: u64) {
+            self.calls.push("delete");
         }
         fn exception_pending(&mut self) -> bool {
             self.pending
         }
         fn clear_exception(&mut self) {
-            self.cleared += 1;
+            self.calls.push("clear");
             self.pending = false;
         }
         fn read_out_array(&mut self, out: &mut [f32; 3]) {
             assert!(
-                !self.panic_on_array_read,
+                !self.pending,
                 "GetFloatArrayRegion must never be called while a JNI exception is pending"
             );
-            self.array_reads += 1;
-            *out = self.result;
+            self.calls.push("read");
+            *out = [88.5, 22.0, 17.5];
         }
     }
 
     #[test]
     fn jni_measure_guard_clears_pending_exception_and_skips_array_read() {
-        let style = |font_size| ResolvedStyle {
-            font_size,
-            ..ResolvedStyle::initial()
+        let measure = |ops: &mut FakeOps, font_size| {
+            let style = ResolvedStyle {
+                font_size,
+                ..ResolvedStyle::initial()
+            };
+            let result = guarded_measure(ops, "hello", style, 300.0, 2);
+            assert!(!ops.pending);
+            result
         };
 
         // 1. Java exception thrown inside `TextMeasurer.measure`: must clear exception,
         //    release local string ref, skip `GetFloatArrayRegion`, and return fallback metrics.
         let mut ops = FakeOps {
             throw_on_invoke: true,
-            panic_on_array_read: true,
             ..FakeOps::default()
         };
-        let got = guarded_measure(&mut ops, "hello", style(16.0), 300.0, 2);
-        assert_eq!(got, fallback_metrics(16.0));
-        assert_eq!(ops.cleared, 1);
-        assert_eq!(ops.deleted, 1);
-        assert_eq!(ops.array_reads, 0);
-        assert!(!ops.pending);
+        assert_eq!(measure(&mut ops, 16.0), fallback_metrics(16.0));
+        assert_eq!(ops.calls, ["measure", "delete", "clear"]);
 
         // 2. NewStringUTF OOM/null failure with pending exception clears cleanly.
-        let mut oom_ops = FakeOps {
+        let mut oom = FakeOps {
             throw_on_new_string: true,
-            panic_on_array_read: true,
             ..FakeOps::default()
         };
-        assert_eq!(
-            guarded_measure(&mut oom_ops, "hello", style(12.0), 300.0, 2),
-            fallback_metrics(12.0)
-        );
-        assert_eq!(oom_ops.cleared, 1);
-        assert_eq!(oom_ops.array_reads, 0);
+        assert_eq!(measure(&mut oom, 12.0), fallback_metrics(12.0));
+        assert_eq!(oom.calls, ["clear"]);
 
         // 3. Normal non-throwing call reads the float array and returns measured metrics.
-        let mut ok_ops = FakeOps {
-            result: [88.5, 22.0, 17.5],
-            ..FakeOps::default()
-        };
-        let measured = guarded_measure(&mut ok_ops, "hello", style(16.0), 300.0, 2);
-        assert_eq!(
-            measured,
-            Metrics {
-                width: 88.5,
-                height: 22.0,
-                baseline: 17.5,
-            }
-        );
-        assert_eq!(ok_ops.max_lines, 2);
-        assert_eq!(ok_ops.cleared, 0);
-        assert_eq!(ok_ops.deleted, 1);
-        assert_eq!(ok_ops.array_reads, 1);
+        let mut clean = FakeOps::default();
+        assert_eq!(measure(&mut clean, 16.0), Metrics::new(88.5, 22.0, 17.5));
+        assert_eq!(clean.calls, ["measure", "delete", "read"]);
+    }
+
+    impl WakeOps for FakeOps {
+        fn invoke_wake(&mut self) {
+            self.calls.push("wake");
+            self.pending = self.throw_on_invoke;
+        }
+        fn exception_pending(&mut self) -> bool {
+            self.pending
+        }
+        fn clear_exception(&mut self) {
+            MeasureOps::clear_exception(self);
+        }
     }
 
     #[test]
     fn jni_callback_clears_pending_exception_and_scoped_env_detaches_transient_threads() {
         // 1. Throwing onAuthFenceWake() must clear the pending JNI exception before returning.
-        struct FakeWake {
-            throws: bool,
-            pending: bool,
-            cleared: usize,
-            invoked: usize,
+        for (throws, calls) in [(false, &["wake"][..]), (true, &["wake", "clear"])] {
+            let mut ops = FakeOps {
+                throw_on_invoke: throws,
+                ..FakeOps::default()
+            };
+            assert_eq!(guarded_wake(&mut ops), !throws);
+            assert_eq!(ops.calls, calls);
+            assert!(!ops.pending);
         }
-        impl WakeOps for FakeWake {
-            fn invoke_wake(&mut self) {
-                self.invoked += 1;
-                if self.throws {
-                    self.pending = true;
-                }
-            }
-            fn exception_pending(&mut self) -> bool {
-                self.pending
-            }
-            fn clear_exception(&mut self) {
-                self.cleared += 1;
-                self.pending = false;
-            }
-        }
-        let mut throwing = FakeWake {
-            throws: true,
-            pending: false,
-            cleared: 0,
-            invoked: 0,
-        };
-        assert!(!guarded_wake(&mut throwing));
-        assert_eq!(throwing.invoked, 1);
-        assert_eq!(throwing.cleared, 1);
-        assert!(!throwing.pending);
-
-        let mut clean = FakeWake {
-            throws: false,
-            pending: false,
-            cleared: 0,
-            invoked: 0,
-        };
-        assert!(guarded_wake(&mut clean));
-        assert_eq!(clean.invoked, 1);
-        assert_eq!(clean.cleared, 0);
-        assert!(!clean.pending);
 
         // 2. ScopedEnv attaches transiently on unattached threads and always detaches on drop,
         //    while leaving already-attached threads attached.
+        #[derive(Default)]
         struct FakeVm {
-            already_attached: bool,
+            env: Option<usize>,
             attaches: usize,
             detaches: usize,
-            active_attached: bool,
         }
         impl VmAttachOps for FakeVm {
             type Env = usize;
             fn get_env(&mut self) -> Option<Self::Env> {
-                if self.already_attached {
-                    Some(0x1000)
-                } else {
-                    None
-                }
+                self.env
             }
             fn attach_current_thread(&mut self) -> Option<Self::Env> {
                 self.attaches += 1;
-                self.active_attached = true;
-                Some(0x2000)
+                self.env = Some(0x2000);
+                self.env
             }
             fn detach_current_thread(&mut self) {
-                assert!(self.active_attached, "detach called without active attach");
+                assert_eq!(
+                    self.env.take(),
+                    Some(0x2000),
+                    "detach called without active attach"
+                );
                 self.detaches += 1;
-                self.active_attached = false;
             }
         }
 
         // Already-attached thread: no attach, no detach.
-        let mut attached_vm = FakeVm {
-            already_attached: true,
-            attaches: 0,
-            detaches: 0,
-            active_attached: false,
-        };
-        let env_ptr = with_scoped_env(&mut attached_vm, |_, env| env).unwrap();
-        assert_eq!(env_ptr, 0x1000);
-        assert_eq!(attached_vm.attaches, 0);
-        assert_eq!(attached_vm.detaches, 0);
-
         // Unattached Rust worker thread: attaches once, executes body, then detaches once.
-        let mut worker_vm = FakeVm {
-            already_attached: false,
-            attaches: 0,
-            detaches: 0,
-            active_attached: false,
-        };
-        let mut saw_attached_inside = false;
-        let worker_env = with_scoped_env(&mut worker_vm, |vm, env| {
-            saw_attached_inside = vm.active_attached;
-            env
-        })
-        .unwrap();
-        assert_eq!(worker_env, 0x2000);
-        assert!(saw_attached_inside);
-        assert_eq!(worker_vm.attaches, 1);
-        assert_eq!(worker_vm.detaches, 1);
-        assert!(!worker_vm.active_attached);
+        for initial in [Some(0x1000), None] {
+            let mut vm = FakeVm {
+                env: initial,
+                ..Default::default()
+            };
+            let env = with_scoped_env(&mut vm, |vm, env| {
+                assert_eq!(vm.env, Some(env));
+                env
+            });
+            assert_eq!(env, initial.or(Some(0x2000)));
+            let transient = usize::from(initial.is_none());
+            assert_eq!(vm.attaches, transient);
+            assert_eq!(vm.detaches, transient);
+            assert_eq!(vm.env, initial);
+        }
 
         // 3. Source contracts: jni.rs uses ScopedEnv with VM_DETACH_CURRENT_THREAD (index 5)
         //    instead of leaking current_env, and jni/window.rs uses guarded_wake + ScopedEnv::attach

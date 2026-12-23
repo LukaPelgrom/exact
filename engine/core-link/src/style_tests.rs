@@ -18,11 +18,7 @@ fn grouped_symbol_metrics_follow_the_apple_host_and_fixed_theme() {
         Some(Declaration::Set(v)) => v,
         _ => panic!("expected a symbol colour"),
     };
-    let label = ink(parse_literal_colours(
-        &plan,
-        &binding,
-        &Value::str("-exact-label"),
-    ));
+    let label = ink(ios_literal(&plan, &binding, &Value::str("-exact-label")));
     for name in [
         "-exact-grouped-symbol-tint",
         "-exact-grouped-checkmark-tint",

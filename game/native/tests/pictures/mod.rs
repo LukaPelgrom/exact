@@ -31,10 +31,14 @@ pub fn differs(
         ));
     }
     let mut found: Option<Differs> = None;
-    let pairs = ours.chunks_exact(4).zip(theirs.chunks_exact(4));
+    let pairs = ours
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(theirs.as_chunks::<4>().0);
     for (at, (a, b)) in pairs.enumerate().filter(|(_, (a, b))| a != b) {
         let (x, y) = (at as u32 % width, at as u32 / width);
-        let (a, b): ([u8; 4], [u8; 4]) = (a.try_into().unwrap(), b.try_into().unwrap());
+        let (a, b) = (*a, *b);
         let by = (0..4).map(|c| a[c].abs_diff(b[c])).max().unwrap();
         let d = found.get_or_insert(Differs {
             pixels: 0,

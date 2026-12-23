@@ -307,6 +307,9 @@ fn dialog_rows(plan: &Plan) -> DialogRows {
         proof.facts.publication_work = plan.facts.publication_work.clone();
     }
     proof.idref_sources = plan.idref_sources;
+    // These declarations only contribute target identities. Reuse the same
+    // derive calls and lazy conditions as the live view during the proof.
+    proof.facts.derive_cache.set(true);
     let mut handlers = std::collections::BTreeSet::new();
     for (site, node) in proof.view_nodes() {
         if node.handlers.len == 0 || !idref::repeated_site(&proof, site) {

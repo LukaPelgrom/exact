@@ -126,6 +126,15 @@ extension ExactMacAppDelegate {
     dialogs.dismissDialog(popover, notifyClose: true)
     let alert = find("alert")
     let counts = find("counts")
+    for destructive in [false, true] {
+      let review = snapshotDialogSpec(scene, alert)!.makeAlert()
+      let roles = review.buttons.map(\.hasDestructiveAction)
+      guard review.alertStyle == .informational, roles == [false, destructive] else {
+        fatalError(
+          "Discard destructive=\(destructive), alert style \(review.alertStyle), roles \(roles)")
+      }
+      press("warn")
+    }
     press("review")
     let first = dialogs.openAlerts[alert]!
     dialogs.dismissDialog(alert, notifyClose: false)

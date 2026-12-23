@@ -1,19 +1,24 @@
 use super::*;
 use exact_windows_form::Form;
 use std::{
-    path::{Path, PathBuf},
+    path::Path,
     time::{Duration, Instant},
 };
 use windows_core::HSTRING;
 
 const SAVE_AS: VIRTUAL_KEY = VIRTUAL_KEY(0x100);
+const FIND_NOTES: VIRTUAL_KEY = VIRTUAL_KEY(0x101);
+const OPEN_FOLDER: VIRTUAL_KEY = VIRTUAL_KEY(0x102);
 
 pub(super) unsafe fn menu(hwnd: HWND, markdown: bool) -> Result<()> {
     use windows_core::Owned;
     let bar = Owned::new(CreateMenu()?);
     let file = Owned::new(CreatePopupMenu()?);
     for (key, label) in [
+        (VK_N, w!("&New…\tCtrl+N")),
         (VK_O, w!("&Open…\tCtrl+O")),
+        #[cfg(feature = "note-search")]
+        (OPEN_FOLDER, w!("Open notes &folder…\tCtrl+Shift+O")),
         (VK_S, w!("&Save\tCtrl+S")),
         (SAVE_AS, w!("Save &As…\tCtrl+Shift+S")),
         (VK_W, w!("&Close\tCtrl+W")),
@@ -33,12 +38,15 @@ pub(super) unsafe fn menu(hwnd: HWND, markdown: bool) -> Result<()> {
     let search = Owned::new(CreatePopupMenu()?);
     for (key, label) in [
         (VK_F, w!("&Find…\tCtrl+F")),
+        #[cfg(feature = "note-search")]
+        (FIND_NOTES, w!("Find in &notes…\tCtrl+Shift+F")),
         (VK_H, w!("&Replace…\tCtrl+H")),
     ] {
         AppendMenuW(*search, MF_STRING, key.0.into(), label)?;
     }
     if markdown {
         for (key, label) in [
+            (VK_G, w!("&Go to heading…\tCtrl+G")),
             (VK_NEXT, w!("&Next heading\tCtrl+Page Down")),
             (VK_PRIOR, w!("&Previous heading\tCtrl+Page Up")),
         ] {
@@ -50,6 +58,13 @@ pub(super) unsafe fn menu(hwnd: HWND, markdown: bool) -> Result<()> {
     SetMenu(hwnd, Some(*bar))?;
     std::mem::forget(bar); // The window destroys the bar.
     Ok(())
+}
+
+pub(super) unsafe fn jump(field: &Control, at: usize) -> Result<()> {
+    let store = field.store();
+    store.select_span(at..at)?;
+    store.reveal_span(at..at, true)?;
+    InvalidateRect(Some(field.hwnd), None, false).ok()
 }
 
 impl Window {
@@ -83,8 +98,12 @@ impl Window {
         }
         let key = VIRTUAL_KEY(msg.wParam.0 as u16);
         let key = match (key, GetKeyState(VK_SHIFT.0.into()) < 0) {
-            (VK_O | VK_W | VK_H | VK_PRIOR | VK_NEXT, false) => key,
+            (VK_N | VK_O | VK_W | VK_H | VK_G | VK_PRIOR | VK_NEXT, false) => key,
             (VK_S, true) => SAVE_AS,
+            #[cfg(feature = "note-search")]
+            (VK_F, true) => FIND_NOTES,
+            #[cfg(feature = "note-search")]
+            (VK_O, true) => OPEN_FOLDER,
             _ => return Ok(false),
         };
         if msg.lParam.0 & (1 << 30) == 0 {
@@ -111,6 +130,8 @@ impl Window {
             self.picker.choose(self, Some(&field))?;
         } else if key == VK_F {
             self.find(&field, true, false, false)?;
+        } else if key == VK_G {
+            self.show_outline(&field)?;
         } else if matches!(key, VK_PRIOR | VK_NEXT) {
             use windows::Win32::System::Diagnostics::Debug::MessageBeep;
             if !field.prepare_command(self)? || self.closing() {
@@ -124,9 +145,7 @@ impl Window {
                 let _ = MessageBeep(MB_ICONINFORMATION);
                 return Ok(());
             };
-            store.select_span(at..at)?;
-            store.reveal_span(at..at, true)?;
-            InvalidateRect(Some(field.hwnd), None, false).ok()?;
+            jump(&field, at)?;
         } else if key == VK_H {
             if field.prepare_command(self)? && !self.closing() {
                 self.find.get_or_init(Default::default).start(
@@ -135,11 +154,21 @@ impl Window {
                     find::Action::Replace,
                 )?;
             }
-        } else if key == VK_O && field.prepare_command(self)? && !self.closing() {
+        } else if (matches!(key, VK_N | VK_O)
+            || cfg!(feature = "note-search") && matches!(key, FIND_NOTES | OPEN_FOLDER))
+            && field.prepare_command(self)?
+            && !self.closing()
+        {
             // An independent picker leaves the current window's save and recovery loop live.
-            let open =
-                std::env::current_exe().and_then(|exe| std::process::Command::new(exe).spawn());
-            if let Err(error) = open {
+            let arg = match key {
+                VK_N => Some("--new"),
+                #[cfg(feature = "note-search")]
+                FIND_NOTES => Some("--find-notes"),
+                #[cfg(feature = "note-search")]
+                OPEN_FOLDER => Some("--notes-folder"),
+                _ => None,
+            };
+            if let Err(error) = crate::files::open_window(arg.map(AsRef::as_ref)) {
                 MessageBoxW(
                     Some(self.hwnd),
                     &HSTRING::from(error.to_string()),
@@ -216,15 +245,41 @@ enum Kind {
 }
 
 impl Saves {
-    pub fn open(form: &mut Form, file: Option<PathBuf>) -> std::result::Result<Self, String> {
+    pub fn open(
+        form: &mut Form,
+        file: Option<crate::files::Document>,
+    ) -> std::result::Result<Self, String> {
         let mut saves = Self {
             name: None,
             deadline: None,
             failed: false,
             notice: None,
         };
-        if let Some(path) = file {
-            form.bind_document(&path)?;
+        if let Some(file) = file {
+            use crate::files::Document;
+            let path = match file {
+                Document::New(path) => {
+                    form.create_document(&path)?;
+                    path
+                }
+                Document::Open(path) => {
+                    form.bind_document(&path)?;
+                    path
+                }
+                #[cfg(feature = "note-search")]
+                Document::Selected(note, _) => {
+                    form.bind_selected(&note)?;
+                    note.path().to_owned()
+                }
+                #[cfg(feature = "note-search")]
+                Document::Named(names, choice) => {
+                    let note = names.choose(&choice).map_err(|_| {
+                        "Cannot open this entry. Choose a local UTF-8 Markdown file up to 16 MiB."
+                    })?;
+                    form.bind_selected(&note)?;
+                    note.path().to_owned()
+                }
+            };
             saves.name = Some(path.file_name().unwrap().to_string_lossy().into_owned());
             saves.report(None, Kind::Save);
         }
@@ -237,6 +292,10 @@ impl Saves {
             self.deadline = Some(Instant::now() + Duration::from_millis(400));
             self.report(None, Kind::Save);
         }
+    }
+
+    pub fn expedite(&mut self) {
+        self.deadline = self.deadline.map(|_| Instant::now());
     }
 
     pub fn wait(&self) -> Option<Duration> {

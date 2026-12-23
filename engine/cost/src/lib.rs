@@ -40,7 +40,59 @@ impl exact_scene::text::StyledPlatform for Font {
 
 mod counter;
 pub use counter::{measured, Cost};
-/// The bracket a take before an acknowledgement is read in.
+/// What a reading splits and keeps beyond the engine's own brackets.
+pub struct Options<E> {
+    /// A layout-only entry, run before each take in its own `layout` bracket, so that the
+    /// take holds publication alone; `None` where the engine has none.
+    pub layout: Option<fn(&mut E)>,
+    /// Keep each applied frame for the comparison.
+    pub frames: bool,
+    /// Take once more before each acknowledgement, in its own [`BLOCKED`] bracket.
+    pub blocked: bool,
+}
+impl<E> Default for Options<E> {
+    fn default() -> Self {
+        Self::with_frames(true)
+    }
+}
+impl<E> Clone for Options<E> {
+    fn clone(&self) -> Self {
+        Self {
+            layout: self.layout,
+            frames: self.frames,
+            blocked: self.blocked,
+        }
+    }
+}
+
+impl<E> Options<E> {
+    pub fn with_frames(frames: bool) -> Self {
+        Self {
+            layout: None,
+            frames,
+            blocked: false,
+        }
+    }
+}
+
+/// The host applies each revision in this bracket. Both engine totals exclude it.
+pub const APPLICATION: &str = "apply";
+
+/// Hosts without an instruction counter still record the phases of a turn.
+/// The driver refuses to read their zero costs as instruction counts.
+pub fn phase<T>(s: &mut Sample, label: &str, f: impl FnOnce() -> T) -> T {
+    if COUNTER {
+        return s.phase(label, f);
+    }
+    let v = f();
+    s.phases.push((label.into(), Cost::default()));
+    v
+}
+/// Whether this host counts retired instructions.
+const COUNTER: bool = cfg!(target_os = "macos");
+
+/// A take before an acknowledgement belongs to the turn. Both drivers exclude
+/// its bracket from the engine total.
 pub const BLOCKED: &str = "blocked-publication";
 #[derive(Clone, Default)]
 pub struct Sample {
@@ -106,14 +158,7 @@ pub fn response(body: &[u8]) -> Reply {
     response_owned(body.to_vec())
 }
 fn present<E: Engine>(e: &mut E, snapshot: &mut Snapshot, sample: &mut Sample) {
-    for _ in 0..64 {
-        let before = sample.revisions;
-        batch(e, snapshot, sample);
-        if sample.revisions == before {
-            return;
-        }
-    }
-    panic!("publication never settles; bound the fill");
+    publish(e, snapshot, sample, None);
 }
 /// Node identities a revision affects: node records, side rows keyed by node, and node removals.
 pub fn changed(r: &exact_scene::Revision) -> usize {
@@ -140,28 +185,50 @@ pub fn changed(r: &exact_scene::Revision) -> usize {
     ids.dedup();
     ids.len()
 }
-fn batch<E: Engine>(e: &mut E, snapshot: &mut Snapshot, sample: &mut Sample) {
-    let r = sample.phase("layout+scene", || e.take_revision().unwrap());
-    let before = sample.changed;
-    if let Some(r) = r {
-        sample.bytes += r.size();
-        sample.changed += changed(&r);
-        sample.revisions += 1;
-        snapshot.apply(&r).unwrap();
-        sample.publications.push(sample.changed - before);
-        if sample.blocked {
-            let again = sample.phase(BLOCKED, || e.take_revision().unwrap());
+/// Without options, measure layout and scene production together and omit host
+/// application. The core driver supplies options to measure application separately.
+pub fn publish<E: Engine>(
+    e: &mut E,
+    snapshot: &mut Snapshot,
+    s: &mut Sample,
+    options: Option<&Options<E>>,
+) {
+    let blocked = options.map_or(s.blocked, |o| o.blocked);
+    let frames = options.is_none_or(|o| o.frames);
+    for _ in 0..64 {
+        let r = if let Some(o) = options {
+            if let Some(layout) = o.layout {
+                phase(s, "layout", || layout(e));
+            }
+            phase(s, "take", || e.take_revision().unwrap())
+        } else {
+            s.phase("layout+scene", || e.take_revision().unwrap())
+        };
+        let count = r.as_ref().map_or(0, changed);
+        s.publications.push(count);
+        let Some(r) = r else { return };
+        s.bytes += r.size();
+        s.changed += count;
+        s.revisions += 1;
+        if options.is_some() {
+            phase(s, APPLICATION, || snapshot.apply(&r).unwrap());
+        } else {
+            snapshot.apply(&r).unwrap();
+        }
+        if blocked {
+            let again = phase(s, BLOCKED, || e.take_revision().unwrap());
             assert!(again.is_none(), "a take before its acknowledgement");
-            sample.publications.push(0);
+            s.publications.push(0);
         }
         let h = r.header;
-        sample.phase("acknowledge", || {
+        phase(s, "acknowledge", || {
             accepted(e.acknowledge(Acknowledgement::new(h.session, h.revision, h.generation)))
         });
-        sample.frames.push((snapshot.tables(), e.url()));
-    } else {
-        sample.publications.push(0);
+        if frames {
+            s.frames.push((snapshot.tables(), e.url()));
+        }
     }
+    panic!("publication never settles; bound the fill");
 }
 fn settle<E: Engine>(e: &mut E, s: &mut Snapshot) {
     present(e, s, &mut Sample::default());
@@ -170,17 +237,23 @@ pub fn press<E: Engine>(e: &mut E, id: &str) {
     let node = find(e, id);
     event(e, Event::Press { node });
 }
-fn listed<E: Engine>(e: &mut E, s: &mut Snapshot, body: &[u8]) {
+pub fn open_list<E: Engine>(e: &mut E, reply: Reply) {
     e.open("/").unwrap();
     let c = work(e, "GET", "/notes");
-    accepted(e.deliver(&c, response(body)));
+    accepted(e.deliver(&c, reply));
+}
+fn listed<E: Engine>(e: &mut E, s: &mut Snapshot, body: &[u8]) {
+    open_list(e, response(body));
     settle(e, s);
 }
 fn detail<E: Engine>(e: &mut E, s: &mut Snapshot) {
+    request_detail(e);
+    settle(e, s);
+}
+pub fn request_detail<E: Engine>(e: &mut E) {
     press(e, "row-1");
     let c = work(e, "GET", "/notes/1");
-    accepted(e.deliver(&c, response(br#"{"id":1,"title":"Note 1"}"#)));
-    settle(e, s);
+    accepted(e.deliver(&c, response(ONE)));
 }
 /// Encode the measured reply in row order. Equal replies reverse the two fields.
 pub fn row_body(n: usize, reverse: bool, row: impl Fn(usize) -> (usize, bool)) -> Vec<u8> {
@@ -205,6 +278,33 @@ pub fn row_body(n: usize, reverse: bool, row: impl Fn(usize) -> (usize, bool)) -
 pub fn bodies(n: usize, changed: bool) -> Vec<u8> {
     row_body(n, false, |i| (i + 1, changed && i == 0))
 }
+pub fn texts(snapshot: &Snapshot) -> Vec<String> {
+    snapshot
+        .tables()
+        .sides
+        .texts
+        .values()
+        .map(|(_, t)| t.clone())
+        .collect()
+}
+
+pub fn title(node: u32, text: &str) -> Event {
+    Event::Text {
+        node,
+        text: text.into(),
+    }
+}
+
+pub const ONE: &[u8] = br#"{"id":1,"title":"Note 1"}"#;
+pub const ONE_X: &[u8] = br#"{"id":1,"title":"Note 1x"}"#;
+
+/// The first note's reply and the refresh it releases.
+pub fn refresh<E: Engine>(e: &mut E, path: &str) -> E::Capability {
+    let c = work(e, "PATCH", path);
+    accepted(e.deliver(&c, response(ONE)));
+    work(e, "GET", "/notes")
+}
+
 pub fn run<E: Engine>(e: E, n: usize, turn: usize) -> Sample {
     run_with(e, n, turn, false)
 }
@@ -222,21 +322,13 @@ pub fn run_with<E: Engine>(mut e: E, n: usize, turn: usize, blocked: bool) -> Sa
     let mut pending = None;
     if turn == 2 || turn == 3 {
         press(&mut e, "save");
-        let c = work(&mut e, "PATCH", "/notes/1");
-        accepted(e.deliver(&c, response(br#"{"id":1,"title":"Note 1"}"#)));
-        pending = Some(work(&mut e, "GET", "/notes"));
+        pending = Some(refresh(&mut e, "/notes/1"));
         event(&mut e, Event::Back);
         settle(&mut e, &mut s);
     }
     if turn == 6 || turn == 7 {
         let node = find(&mut e, "title");
-        event(
-            &mut e,
-            Event::Text {
-                node,
-                text: "Note 1x".into(),
-            },
-        );
+        event(&mut e, title(node, "Note 1x"));
         settle(&mut e, &mut s);
     }
     let node = match turn {
@@ -253,11 +345,7 @@ pub fn run_with<E: Engine>(mut e: E, n: usize, turn: usize, blocked: bool) -> Sa
     match turn {
         1 => {
             let reply = response(&body);
-            sample.phase("open+list-reply", || {
-                e.open("/").unwrap();
-                let c = work(&mut e, "GET", "/notes");
-                accepted(e.deliver(&c, reply));
-            });
+            sample.phase("open+list-reply", || open_list(&mut e, reply));
         }
         2 | 3 => {
             let reply = response(if turn == 2 { &changed } else { &body });
@@ -271,18 +359,10 @@ pub fn run_with<E: Engine>(mut e: E, n: usize, turn: usize, blocked: bool) -> Sa
                 work(&mut e, "GET", "/notes/1")
             });
             present(&mut e, &mut s, &mut sample);
-            let reply = response(br#"{"id":1,"title":"Note 1"}"#);
+            let reply = response(ONE);
             sample.phase("detail-reply", || accepted(e.deliver(&c, reply)));
         }
-        5 => sample.phase("type", || {
-            event(
-                &mut e,
-                Event::Text {
-                    node,
-                    text: "Note 1x".into(),
-                },
-            )
-        }),
+        5 => sample.phase("type", || event(&mut e, title(node, "Note 1x"))),
         6 => sample.phase("back", || event(&mut e, Event::Back)),
         7 => {
             let c = sample.phase("send", || {
@@ -290,7 +370,7 @@ pub fn run_with<E: Engine>(mut e: E, n: usize, turn: usize, blocked: bool) -> Sa
                 work(&mut e, "PATCH", "/notes/1")
             });
             present(&mut e, &mut s, &mut sample);
-            let reply = response(br#"{"id":1,"title":"Note 1x"}"#);
+            let reply = response(ONE_X);
             let c = sample.phase("mutation-reply", || {
                 accepted(e.deliver(&c, reply));
                 work(&mut e, "GET", "/notes")
@@ -312,13 +392,7 @@ pub fn run_with<E: Engine>(mut e: E, n: usize, turn: usize, blocked: bool) -> Sa
             .write_names
             .extend(t.writes.iter().map(|w| w.slot.clone()));
     }
-    sample.texts = s
-        .tables()
-        .sides
-        .texts
-        .values()
-        .map(|(_, t)| t.clone())
-        .collect();
+    sample.texts = texts(&s);
     sample.url = e.url();
     sample
 }

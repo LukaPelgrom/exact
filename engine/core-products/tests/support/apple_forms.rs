@@ -1,5 +1,66 @@
 use super::*;
 
+#[path = "number_tokens.rs"]
+mod number_tokens;
+
+#[cfg(exact_native)]
+#[test]
+fn rotation_guard_selects_only_the_matching_keyed_arrow() {
+    const WITH: Links = include!(concat!(env!("OUT_DIR"), "/rotation-query.with.rs"));
+    const WITHOUT: Links = include!(concat!(env!("OUT_DIR"), "/rotation-query.without.rs"));
+    let plan = Plan::decode(include_bytes!(concat!(
+        env!("OUT_DIR"),
+        "/rotation-query.plan"
+    )))
+    .unwrap();
+    assert_eq!(WITH.selection() ^ WITHOUT.selection(), GUARD_CALLS);
+    let inputs = || HostInputs {
+        column: StyleColumn::Ios,
+        ..measured()
+    };
+    let rejected = CoreEngine::<
+        { WITHOUT.data.is_some() },
+        { edits(&WITHOUT) },
+        { routes(&WITHOUT) },
+        { WITHOUT.selection() },
+    >::product(&plan, 1, inputs(), WITHOUT)
+    .err()
+    .unwrap();
+    assert!(rejected.contains("value.style.rotate"), "{rejected}");
+    let mut selected = CoreEngine::<
+        { WITH.data.is_some() },
+        { edits(&WITH) },
+        { routes(&WITH) },
+        { WITH.selection() },
+    >::product(&plan, 1, inputs(), WITH)
+    .unwrap();
+    let mut full = CoreEngine::new(&plan, 1, inputs()).unwrap();
+    selected.open("/").unwrap();
+    full.open("/").unwrap();
+    let (mut actual, mut expected) = (Snapshot::default(), Snapshot::default());
+    fn toggle(engine: &mut impl Engine) {
+        let node = find(engine, "toggle");
+        assert_eq!(engine.post(Event::Press { node }), Verdict::Queued);
+        assert_eq!(engine.run(), Verdict::Accepted);
+    }
+    for (turn, active) in ["North", "South", "North"].into_iter().enumerate() {
+        if turn > 0 {
+            toggle(&mut selected);
+            toggle(&mut full);
+        }
+        drain_scene(&mut selected, &mut actual);
+        drain_scene(&mut full, &mut expected);
+        assert_eq!(actual.tables(), expected.tables());
+        for name in ["North", "South"] {
+            let node = find(&mut selected, name);
+            let pose = actual
+                .row::<exact_scene::Transform>(node)
+                .map(|(r, _)| r.angle);
+            assert_eq!(pose, (name == active).then_some(90.));
+        }
+    }
+}
+
 #[test]
 fn grouped_button_uses_both_colours_when_disabled_depends_on_trim() {
     use exact_kernel_style::style::roles;
@@ -37,6 +98,105 @@ fn grouped_button_uses_both_colours_when_disabled_depends_on_trim() {
             (role.light, role.dark),
             "{name}"
         );
+    }
+}
+
+#[test]
+fn the_blur_guard_follows_keyed_labels_across_remounts() {
+    const WITH: Links = include!(concat!(env!("OUT_DIR"), "/blur-query.with.rs"));
+    const PLAIN: Links = include!(concat!(env!("OUT_DIR"), "/blur-query.without.rs"));
+    let plan = Plan::decode(include_bytes!(concat!(env!("OUT_DIR"), "/blur-query.plan"))).unwrap();
+    assert_eq!(plan.component_uses.len(), 2);
+    assert_eq!(WITH.selection() ^ PLAIN.selection(), GUARD_CALLS);
+    let uikit = Links {
+        native: Some(&exact_core_plan::native_tables::NativeTables::UIKIT_TEST),
+        ..WITH
+    };
+    assert!(PLAIN.styles.unwrap().display_scope.is_none());
+    const NONE: &exact_core_plan::StyleUnit = &exact_core_plan::StyleUnit {
+        display_scope: None,
+        ..*WITH.styles.unwrap()
+    };
+    const DISPLAY: &exact_core_plan::StyleUnit = &exact_core_plan::StyleUnit {
+        display_scope: Some(exact_core_plan::display_in_scope::<false>),
+        ..*NONE
+    };
+    for (styles, valid) in [
+        (WITH.styles.unwrap(), true),
+        (NONE, false),
+        (DISPLAY, false),
+    ] {
+        let entry = Links {
+            styles: Some(styles),
+            ..uikit
+        };
+        let gaps = entry
+            .admit_linked::<{ WITH.data.is_some() }, { WITH.selection() }>(&plan)
+            .unwrap()
+            .missing;
+        if valid {
+            assert!(gaps.is_empty(), "{gaps:?}");
+        } else {
+            assert_eq!(gaps.get("style-binding.computed"), Some(&2), "{gaps:?}");
+        }
+    }
+    let missing = uikit
+        .admit_linked::<{ WITH.data.is_some() }, { WITH.selection() & !GUARD_CALLS }>(&plan)
+        .unwrap()
+        .missing;
+    assert_eq!(
+        missing.get("style-binding.computed"),
+        Some(&2),
+        "{missing:?}"
+    );
+    #[cfg(exact_native)]
+    {
+        let mut inputs = measured();
+        inputs.column = StyleColumn::Ios;
+        let mut engine = CoreEngine::<
+            { WITH.data.is_some() },
+            { edits(&WITH) },
+            { routes(&WITH) },
+            { WITH.selection() },
+        >::product(&plan, 1, inputs, uikit)
+        .unwrap();
+        engine.open("/").unwrap();
+        let mut scene = Snapshot::default();
+        for (press, radius) in [
+            (None, Some(4.)),
+            (Some("change"), Some(0.)),
+            (Some("toggle"), None),
+            (Some("change"), None),
+            (Some("toggle"), Some(4.)),
+        ] {
+            if let Some(id) = press {
+                let node = find(&mut engine, id);
+                assert_eq!(engine.post(Event::Press { node }), Verdict::Queued);
+                assert_eq!(engine.run(), Verdict::Accepted);
+            }
+            drain_scene(&mut engine, &mut scene);
+            for (name, expected) in [
+                ("Lake", radius),
+                ("Peak", radius.map(|_| 0.)),
+                ("Fixed", radius.map(|_| 0.)),
+                ("Live", radius.map(|r| if r == 0. { 3. } else { 0. })),
+            ] {
+                let q = Question::Find {
+                    test_id: name.into(),
+                };
+                let Answered::Node(node) = engine.sync(q).unwrap() else {
+                    panic!("missing result for {name}")
+                };
+                let actual = node.map(|id| {
+                    scene
+                        .row::<exact_scene::ForegroundBlur>(id)
+                        .unwrap()
+                        .0
+                        .radius
+                });
+                assert_eq!(actual, expected, "{name} after {press:?}");
+            }
+        }
     }
 }
 

@@ -7,7 +7,7 @@
 // in that sequence.
 import { apply, see, facts, SCALAR_SCHEMA } from './session.mjs';
 
-// Route tables. A row is [name, pattern, parent].
+// Route tables. A row is [name, pattern, parent, identity query defaults].
 export const SHOP = [['home', '/'], ['checkout', '/checkout', 'home'], ['receipt', '/receipt', 'home'], ['list', '/list', 'home'],
   ['account', '/account', 'home'], ['pay', '/pay', 'home'], ['item', '/item', 'home'], ['draft', '/draft', 'home'],
   ['a', '/a', 'home'], ['b', '/b', 'home'], ['c', '/c', 'home'], ['more', '/a/more', 'a'], ['x', '/x', 'home'], ['y', '/y', 'home'],
@@ -121,6 +121,11 @@ export const fragmentOpens = [
     { routes: WORDS, schema: { ...SCALAR_SCHEMA, trip: 'fragment-query', query: ['q'] } },
     [['cold', '/?q=blue#x']], (w) => [see(w).url, see(w).stack], ['/?q=blue#x', ['/?q=blue']]],
 ];
+
+const filters = {
+  routes: [['home', '/', null, {rev: ''}], ['other', '/other']],
+  schema: {...SCALAR_SCHEMA, query: ['q'], follow: 'replace'},
+};
 
 export const sequences = [
   // ---- A traversal to an entry whose visit is no longer live.
@@ -283,6 +288,15 @@ export const sequences = [
     (w) => w.screen.own[0], 300],
   ['a new visit\'s reset leaves the scroller of the visit beneath alone', { routes: SHOP },
     [['cold', '/'], ['scroll', 'own', 800], ['push', '/a'], ['frame'], ['replace', '/b']], (w) => w.screen.own[0], 800],
+  ['a query replacement keeps live positions and ends a waiting restore', { routes: SHOP },
+    [['cold', '/'], ['push', '/a'], ['scroll', 'window', 400], ['scroll', 'own', 250],
+      ['edit', w => { w.screen.waiting = w.browser.entries[w.browser.at].key; }], ['replace', '/a?q=x']],
+    (w) => [see(w).url, w.screen.win, w.screen.own[1], w.screen.waiting], ['/a?q=x', 400, 250, null]],
+  ['a link that replaces the query keeps the window on this visit', filters,
+    [['cold', '/'], ['scroll', 'window', 350], ['link', '/?q=x', 'replace']], w => [see(w).ids, w.screen.win], [[0], 350]],
+  ['a replacement that changes an identity query starts a new visit', filters,
+    [['cold', '/'], ['scroll', 'window', 350], ['replace', '/?rev=new'], ['frame']],
+    w => [see(w).ids, w.screen.win, w.screen.focus], [[2], 0, {pane: 2, key: 'heading'}]],
   ['wide: a push from the list lands focus in the detail', { routes: SHOP, split: ['home'], width: 900 },
     [['cold', '/'], ['focus', 'top', 'row'], ['push', '/a'], ['frame']], (w) => w.screen.focus, { pane: 1, key: 'heading' }],
   ['an entry naming a tab the release dropped opens where its screen is live', { routes: TABS },

@@ -263,7 +263,7 @@ pub(crate) fn geometry(
             continue;
         }
         let mut bounds = [[f32::INFINITY; 3], [f32::NEG_INFINITY; 3]];
-        for row in v.chunks_exact(36) {
+        for row in v.as_chunks::<36>().0 {
             for j in 0..3 {
                 let f = f32::from_le_bytes(row[j * 4..j * 4 + 4].try_into().expect("vertex"));
                 bounds[0][j] = bounds[0][j].min(f);

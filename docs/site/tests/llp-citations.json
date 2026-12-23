@@ -1,0 +1,22 @@
+[
+  ["Record feedback (LLP 1172.025 A10).", true],
+  ["See llp 1183.007.", true],
+  ["See LLP-1223.", true],
+  ["See LLP\u00a01183.", true],
+  ["See LLP\n1183.", true],
+  ["Read `llp/AGENTS.md`.", true],
+  ["See [records](../llp/).", true],
+  ["See [root](/llp/1183.007-lit-3d.rfc.md).", true],
+  ["See [dot](./llp/1183.007.md).", true],
+  ["See [parent](../../llp/1183.007.md).", true],
+  ["See [nested](docs/../llp/1183.007.md).", true],
+  ["See [record](<../llp/1183.007.md>).", true],
+  ["See https://github.com/expo/exact/blob/main/llp/1183.007-lit-3d.rfc.md.", true],
+  ["See https://raw.githubusercontent.com/expo/exact/main/llp/1183.007-lit-3d.rfc.md.", true],
+  ["See [RFC](https://github.com/expo/ibex3/blob/main/llp/0006.005-capability-security-model.rfc.md).", false],
+  ["Crate path `apps/llp/src/lib.rs`", false],
+  ["governs.unknown-llp", false],
+  ["callp 1183", false],
+  ["LLP-3d", false],
+  ["callpath", false]
+]

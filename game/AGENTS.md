@@ -39,7 +39,7 @@ Start with [`GUIDE.md`](GUIDE.md) when writing a game. It takes an author from t
 | `exact-game-native` | `native` | The native host: `Host` (one `Sim`, its `Renderer` and views, driven by plain calls), the `Clock`, a world thread that ticks, draws and presents serially, a window whose thread only forwards, and held runs of a script with no window. |
 
 No cargo features, no `build.rs`, no other dependency but the device's commands (`../gpu/device`), and in the render core's tests the executor that draws them (`../gpu/wgpu`). A capability is its own crate.
-The native host alone depends on the executor (`../gpu/wgpu`) and a window library (`winit`); no crate a page links depends on it.
+The native host alone depends on the executor (`../gpu/wgpu`) and a window library (`winit`). Its optional `save-on-signals` feature enables `run_saving_on_signals` and adds `signal-hook` and `libc` on Unix. No crate a page links depends on the native host.
 
 ## Commands (from the repository's root; at most four build jobs)
 

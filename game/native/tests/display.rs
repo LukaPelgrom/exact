@@ -6,7 +6,8 @@ mod common;
 
 use common::*;
 use exact_game_native::{Display, Event, Next, Note, Seed, Side, World, VIEW};
-use exact_gpu_device::{Command as Do, Frame, Handle, Kind, PresentTarget, SurfaceId};
+use exact_gpu_device::SurfaceId;
+use exact_gpu_device::{Command as Do, Frame, Handle, Kind, PresentTarget, Presentation};
 use exact_gpu_wgpu::Presented;
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::Duration;
@@ -281,6 +282,7 @@ enum Acquire {
 fn on_panel(
     args: DriftArgs,
     acquires: &[Presented],
+    presents: &[(Presented, Presentation)],
     seed: Option<Seed>,
 ) -> Result<(Board, exact_game_native::Summary, u64), String> {
     let (gpu, board, notes, surfaces) = panel(0u32, seed);
@@ -288,6 +290,11 @@ fn on_panel(
     let period = Duration::from_millis(20);
     board.lock().unwrap().vsync = Some((time.now.clone(), period));
     board.lock().unwrap().acquires.extend(acquires);
+    for (outcome, answer) in presents.iter().cloned() {
+        let mut board = board.lock().unwrap();
+        board.outcomes.push_back(outcome);
+        board.answers.push_back(answer);
+    }
     let main = Main::new(time, (notes, surfaces), || 1);
     let renews = main.renews.clone();
     let options = drift(args);
@@ -329,7 +336,7 @@ fn acquires(case: Acquire, seed: Option<Seed>) -> Check {
             vec![Shown, Lost],
         ),
     };
-    let (board, summary, asked) = on_panel(args, &outcomes, seed)?;
+    let (board, summary, asked) = on_panel(args, &outcomes, &[], seed)?;
     ensure!(
         board.unheld == 0 && board.acquires.is_empty(),
         "{case:?}: {} presents acquired their own texture",
@@ -340,6 +347,20 @@ fn acquires(case: Acquire, seed: Option<Seed>) -> Check {
         asked == lost as u64 && board.renewals == lost as u64,
         "{case:?}: {asked} surfaces were asked for and {} renewed",
         board.renewals
+    );
+    accounted(&summary)?;
+    let why = match case {
+        Acquire::Again => "no texture acquired",
+        Acquire::LostMoving | Acquire::LostAtRest => "surface unready",
+    };
+    ensure!(
+        skipped(&summary, why) >= 1
+            && summary
+                .skipped
+                .keys()
+                .all(|seen| [why, "nothing to draw"].contains(seen)),
+        "{case:?}: the turns with no frame were counted as {:?}",
+        summary.skipped
     );
     if case == Acquire::LostAtRest {
         ensure!(
@@ -406,6 +427,38 @@ fn seeded_ticks_skipped_at_a_failed_acquire_are_refused() {
         acquires(Acquire::LostMoving, Some(Seed::TicksSkipped)),
         "where the clock owed",
     );
+}
+
+// The fourth reply overtakes the third. Other replies arrive with a device
+// loss and after the last turn. Submission six has no accepted frame.
+#[test]
+fn a_timing_run_gives_each_frame_the_answer_to_its_own_present() -> Check {
+    use Presentation::{NotReported, PresentSkipped, Presented as At};
+    let mut acquires = vec![Presented::Shown; 12];
+    (acquires[4], acquires[8]) = (Presented::Again, Presented::Device);
+    let mut presents: Vec<_> = (1..=100).map(|at| (Presented::Shown, At { at })).collect();
+    (presents[0].1, presents[2].1) = (NotReported, PresentSkipped);
+    presents[3].1 = NotReported;
+    presents[5].0 = Presented::Again;
+    let (board, summary, _) = on_panel(DriftArgs::default(), &acquires, &presents, None)?;
+    accounted(&summary)?;
+    ensure!(
+        board.restores == 1
+            && skipped(&summary, "no texture acquired") == 1
+            && skipped(&summary, "not shown") == 1,
+        "the run lost {} devices and missed {:?}",
+        board.restores,
+        summary.skipped
+    );
+    ensure!(summary.frames > 12, "{} frames", summary.frames);
+    let told: Vec<_> = summary.times.iter().map(|t| t.outcome.clone()).collect();
+    presents.remove(5);
+    let wanted = presents.into_iter().map(|p| Some(p.1)).take(told.len());
+    ensure!(
+        told == wanted.collect::<Vec<_>>(),
+        "the frames were told {told:?}"
+    );
+    Ok(())
 }
 
 // A held run in a window draws again, after a present to a lost surface, only

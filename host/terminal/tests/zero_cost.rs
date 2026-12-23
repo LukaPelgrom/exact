@@ -107,3 +107,16 @@ component App
         vt.text(false)
     );
 }
+
+#[test]
+#[cfg(all(
+    target_os = "macos",
+    target_arch = "aarch64",
+    not(feature = "kernel-override")
+))]
+fn unsplit_terminal_keeps_its_storage() {
+    let plan = contract::compile_terminal("component App:\n  view:\n    text \"hello\"\n").unwrap();
+    let host = Host::boot(plan, "/", (), (), Mode::Fullscreen, 40, 10).unwrap();
+    assert!(std::mem::size_of_val(host.companion()) <= 104);
+    assert!(std::mem::size_of_val(&host) <= 7368);
+}

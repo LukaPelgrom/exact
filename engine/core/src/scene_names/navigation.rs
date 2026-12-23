@@ -245,9 +245,6 @@ impl Navigation {
     pub fn routes(&self) -> impl Iterator<Item = &ChromeRoute> {
         self.routes.iter().map(|(r, _)| r)
     }
-    pub fn children(&self, id: u32) -> &[u32] {
-        &self.nodes[&id].children
-    }
     pub fn facts(&self, id: u32, back: Option<&str>, back_bit: u32) -> u32 {
         let node = &self.nodes[&id];
         node.facts

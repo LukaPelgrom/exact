@@ -63,10 +63,6 @@ impl<T> BatchQueue<T> {
         }
     }
 
-    pub(crate) fn is_empty(&self) -> bool {
-        self.items.is_empty()
-    }
-
     pub(crate) fn front(&self) -> Option<&T> {
         self.items.front()
     }
@@ -93,6 +89,33 @@ pub(crate) struct EncodeScratch {
     instances: Vec<u8>,
     steps: Vec<Step>,
     blur_tiles: Vec<(BlurTile, Option<u32>)>,
+}
+
+#[inline]
+fn record_draw(
+    steps: &mut Vec<Step>,
+    pipeline: u32,
+    scissor: &d::Rect,
+    constant: Option<[f32; 4]>,
+    use_glyph: bool,
+    count: u32,
+) {
+    if let Some(Step::Draw(p, sc, k, n, g)) = steps.last_mut()
+        && *p == pipeline
+        && sc == scissor
+        && *k == constant
+        && *g == use_glyph
+    {
+        *n += count;
+    } else {
+        steps.push(Step::Draw(
+            pipeline,
+            scissor.clone(),
+            constant,
+            count,
+            use_glyph,
+        ));
+    }
 }
 
 #[inline]
@@ -129,41 +152,47 @@ pub(crate) fn encode_with_scratch(
     let instances = &mut scratch.instances;
     let steps = &mut scratch.steps;
     let blur_tiles = &mut scratch.blur_tiles;
-    let mut glyph_upload_bytes = 0u32;
+    // Glyph uploads and blur uniforms share the same staging reservation.
+    let mut extra_bytes = 0u32;
     let dim = state.dim;
     let atlas_base = state.slot * dim * dim / 2;
     let instance_base = state.slot * MIB / 2;
 
     // Drain batches in strict submission order.
     while let Some(batch) = replay.batches.front_mut() {
-        if batch.is_empty() {
-            #[cfg(test)]
-            {
-                if let Some(glyphs) = batch.glyphs.as_ref() {
-                    replay.glyph_moves += glyphs.consumed_moves();
-                }
-                if let Some(tiles) = batch.blur_tiles.as_ref() {
-                    replay.blur_moves += tiles.consumed_moves();
-                }
+        // A rectangle run has no coverage uploads. Reserve its instances
+        // together, allowing for the atlas rows already in this submission.
+        if batch.rects.len() != 0 {
+            let coverage = (atlas.len() as u32).next_multiple_of(STAGING_BLOCK);
+            let limit = STAGING_BYTES
+                .saturating_sub(coverage)
+                .saturating_sub(extra_bytes)
+                .min(MIB / 2);
+            let room = limit.saturating_sub(instances.len() as u32) / STRIDE;
+            let count = batch.rects.len().min(room as usize);
+            if count == 0 {
+                break;
             }
-            replay.batches.pop_front();
+            for (rect, color) in batch.rects.by_ref().take(count) {
+                push_instance(instances, rect, SOLID, color);
+            }
+            record_draw(
+                steps,
+                batch.pipeline,
+                &batch.scissor,
+                batch.constant,
+                false,
+                count as u32,
+            );
             continue;
         }
-        // 1. Span batch (existing solid, masked, shaded, floored, and destination-reading path).
         if let Some(s) = batch.spans.as_slice().first() {
             let used = instances.len() as u32 + STRIDE;
-            if used > MIB / 2 {
+            let staging = used.saturating_add(extra_bytes);
+            if used > MIB / 2 || staging > STAGING_BYTES {
                 break;
             }
-            let staging_used = used.saturating_add(glyph_upload_bytes);
-            if staging_used
-                .checked_add(16)
-                .and_then(|v| v.checked_next_multiple_of(16384))
-                .is_none_or(|r| r > MIB)
-            {
-                break;
-            }
-            let capacity = atlas_capacity(staging_used);
+            let capacity = atlas_capacity(staging);
             let free = capacity.saturating_sub(atlas.len() as u32);
             if atlas.len() as u32 > capacity || (!s.bytes.is_empty() && free == 0) {
                 break;
@@ -172,13 +201,10 @@ pub(crate) fn encode_with_scratch(
             // and every batch of it draws in this submission.
             if let Some((i, a)) = batch.group {
                 let group_instances = (instances.len() as u32).saturating_add(i);
-                let group_staging = group_instances.saturating_add(glyph_upload_bytes);
+                let group_staging = group_instances.saturating_add(extra_bytes);
                 let group_atlas = (atlas.len() as u32).saturating_add(a);
                 if !steps.is_empty()
-                    && (group_staging
-                        .checked_add(16)
-                        .and_then(|v| v.checked_next_multiple_of(16384))
-                        .is_none_or(|r| r > MIB)
+                    && (group_staging > STAGING_BYTES
                         || !fits(group_instances, group_atlas)
                         || group_atlas > atlas_capacity(group_staging))
                 {
@@ -214,21 +240,14 @@ pub(crate) fn encode_with_scratch(
                 origin,
                 batch.ink.sample(x, s.y),
             );
-            if let Some(Step::Draw(pipe, scissor, constant, n, false)) = steps.last_mut()
-                && *pipe == batch.pipeline
-                && *scissor == batch.scissor
-                && *constant == batch.constant
-            {
-                *n += 1;
-            } else {
-                steps.push(Step::Draw(
-                    batch.pipeline,
-                    batch.scissor.clone(),
-                    batch.constant,
-                    1,
-                    false,
-                ));
-            }
+            record_draw(
+                steps,
+                batch.pipeline,
+                &batch.scissor,
+                batch.constant,
+                false,
+                1,
+            );
             if width == left {
                 batch.spans.next();
                 batch.leading = 0;
@@ -239,32 +258,28 @@ pub(crate) fn encode_with_scratch(
         }
 
         // 2. Glyph batch (EXGL dual-atlas quads).
-        if let Some(glyphs) = batch.glyphs.as_mut() {
-            let Some(next_glyph) = glyphs.front() else {
-                #[cfg(test)]
-                {
-                    replay.glyph_moves += glyphs.consumed_moves();
-                }
-                batch.glyphs = None;
-                continue;
-            };
+        if let Some(glyphs) = batch.glyphs.as_mut()
+            && let Some(next_glyph) = glyphs.front()
+        {
             let used = instances.len() as u32 + STRIDE;
             if used > MIB / 2 {
                 break;
             }
-            let est_upload = state
-                .glyph_cache
-                .planned_upload_bytes(next_glyph.key, &next_glyph.bitmap);
-            if !steps.is_empty()
-                && used + glyph_upload_bytes + est_upload + atlas.len() as u32 > MIB - 32768
+            let upload_budget = if steps.is_empty() {
+                u32::MAX
+            } else if let Some(free) =
+                (MIB - 32768).checked_sub(used + extra_bytes + atlas.len() as u32)
             {
+                free
+            } else {
                 break;
-            }
+            };
             match state.glyph_cache.place(
                 next_glyph.key,
                 &next_glyph.bitmap,
                 state.submission,
                 state.in_flight,
+                upload_budget,
             ) {
                 CacheOutcome::Hit {
                     cached,
@@ -287,16 +302,8 @@ pub(crate) fn encode_with_scratch(
                         origin,
                         g.color,
                     );
-                    if let Some(Step::Draw(p, sc, k, n, true)) = steps.last_mut()
-                        && *p == pipe
-                        && *sc == batch.scissor
-                        && k.is_none()
-                    {
-                        *n += 1;
-                    } else {
-                        steps.push(Step::Draw(pipe, batch.scissor.clone(), None, 1, true));
-                    }
-                    glyph_upload_bytes = glyph_upload_bytes.saturating_add(upload_bytes);
+                    record_draw(steps, pipe, &batch.scissor, None, true, 1);
+                    extra_bytes = extra_bytes.saturating_add(upload_bytes);
                 }
                 CacheOutcome::TooLarge => {
                     glyphs.pop_front();
@@ -308,38 +315,50 @@ pub(crate) fn encode_with_scratch(
             continue;
         }
 
-        // 3. GPU two-pass separable Gaussian blur tile batch.
-        if let Some(tiles) = batch.blur_tiles.as_mut() {
-            let Some(next_tile) = tiles.front() else {
-                #[cfg(test)]
-                {
-                    replay.blur_moves += tiles.consumed_moves();
-                }
-                batch.blur_tiles = None;
-                continue;
-            };
-            if blur_tiles.len() >= BLUR_MAX_TILES_PER_SUBMISSION {
+        // A different canvas can reuse the halo textures between submissions.
+        // Reserve the whole blur when it fits in one flight slot.
+        if let Some(tiles) = &mut batch.blur_tiles {
+            let count = tiles.items.len().min(BLUR_MAX_TILES_PER_SUBMISSION);
+            if blur_tiles.len() + count > BLUR_MAX_TILES_PER_SUBMISSION {
                 break;
             }
-            let mask_origin = if let Some(mask_bytes) = next_tile.clip_mask.as_deref() {
-                let staging_used = (instances.len() as u32).saturating_add(glyph_upload_bytes);
-                let capacity = atlas_capacity(staging_used);
-                let needed = mask_bytes.len() as u32;
-                if (atlas.len() as u32).saturating_add(needed) > capacity {
-                    break;
-                }
-                let origin = atlas_base + atlas.len() as u32;
-                atlas.extend_from_slice(mask_bytes);
-                Some(origin)
-            } else {
-                None
-            };
-            let tile = tiles.pop_front().expect("checked front");
-            let idx = blur_tiles.len();
-            blur_tiles.push((tile, mask_origin));
-            steps.push(Step::Blur(idx));
-            continue;
+            let uniforms = count as u32 * 2 * BLUR_UNIFORM_STRIDE;
+            let staging = instances.len() as u32 + extra_bytes + uniforms;
+            let masks: usize = tiles
+                .items
+                .iter()
+                .take(count)
+                .filter_map(|tile| tile.clip_mask.as_ref())
+                .map(Vec::len)
+                .sum();
+            if staging > STAGING_BYTES || atlas.len() + masks > atlas_capacity(staging) as usize {
+                break;
+            }
+            extra_bytes += uniforms;
+            for _ in 0..count {
+                let tile = tiles.pop_front().unwrap();
+                let origin = tile.clip_mask.as_ref().map(|bytes| {
+                    let start = atlas_base + atlas.len() as u32;
+                    atlas.extend_from_slice(bytes);
+                    start
+                });
+                steps.push(Step::Blur(blur_tiles.len()));
+                blur_tiles.push((tile, origin));
+            }
+            if tiles.front().is_some() {
+                break;
+            }
         }
+        #[cfg(test)]
+        {
+            if let Some(glyphs) = &batch.glyphs {
+                replay.glyph_moves += glyphs.consumed_moves();
+            }
+            if let Some(tiles) = &batch.blur_tiles {
+                replay.blur_moves += tiles.consumed_moves();
+            }
+        }
+        replay.batches.pop_front();
     }
 
     if steps.is_empty() {
@@ -419,7 +438,7 @@ pub(crate) fn encode_with_scratch(
     if !blur_tiles.is_empty() {
         let start = f.bytes.len() as u32;
         f.bytes
-            .reserve(blur_tiles.len() * 2 * crate::gpu_blur::BLUR_UNIFORM_STRIDE as usize);
+            .reserve(blur_tiles.len() * 2 * BLUR_UNIFORM_STRIDE as usize);
         for (tile, mask_origin) in blur_tiles.iter() {
             let [hw, hh] = tile.halo_size;
             // Horizontal pass: BLUR_TEX_A -> BLUR_TEX_B over `(0, 0, hw, hh)`.
@@ -500,35 +519,31 @@ pub(crate) fn encode_with_scratch(
         reads.push(r.h(GLYPH_ALPHA_TEXTURE));
         reads.push(r.h(GLYPH_COLOR_TEXTURE));
     }
-    let begin_canvas_pass = |f: &mut Frame, use_glyph: bool| {
-        f.commands.push(Command::BeginRenderPass(d::PassDesc {
+    let begin_pass = |view, reads| {
+        Command::BeginRenderPass(d::PassDesc {
             colors: vec![d::ColorAttachment {
-                view: replay.view,
+                view,
                 resolve: None,
                 load: d::ColorLoad::Load,
                 store: d::Store::Store,
             }],
             depth: None,
-            reads: reads.clone(),
+            reads,
             pass: 0,
-        }));
-        let group0 = if use_glyph {
-            r.h(GLYPH_GROUP_BASE + state.slot)
-        } else {
-            r.h(state.slot)
-        };
-        f.commands.push(Command::SetBindGroup(0, group0));
+        })
     };
 
     f.commands.reserve(steps.len() * 4 + 4);
     let mut offset = instance_base;
-    let (mut open, mut bound_scratch, mut bound_glyph, mut constant) = (false, false, false, None);
+    // Group zero is bound for the lifetime of a canvas pass.
+    let mut group0 = None;
+    let (mut bound_scratch, mut constant) = (false, None);
     for step in steps.drain(..) {
+        if !matches!(step, Step::Draw(..)) && group0.take().is_some() {
+            f.commands.push(Command::EndRenderPass);
+        }
         match step {
             Step::Copy(region) => {
-                if std::mem::take(&mut open) {
-                    f.commands.push(Command::EndRenderPass);
-                }
                 f.commands.push(Command::CopyTexture {
                     source: replay.canvas,
                     x: region.x % SCRATCH,
@@ -538,9 +553,6 @@ pub(crate) fn encode_with_scratch(
                 });
             }
             Step::Blur(tile_idx) => {
-                if std::mem::take(&mut open) {
-                    f.commands.push(Command::EndRenderPass);
-                }
                 let (tile, mask_origin) = &blur_tiles[tile_idx];
                 let idx = tile_idx as u32;
                 let [hw, hh] = tile.halo_size;
@@ -577,17 +589,8 @@ pub(crate) fn encode_with_scratch(
                     });
                 }
                 // 3. Horizontal Gaussian pass: BLUR_TEX_A -> BLUR_TEX_B.
-                f.commands.push(Command::BeginRenderPass(d::PassDesc {
-                    colors: vec![d::ColorAttachment {
-                        view: r.h(BLUR_VIEW_B),
-                        resolve: None,
-                        load: d::ColorLoad::Load,
-                        store: d::Store::Store,
-                    }],
-                    depth: None,
-                    reads: vec![r.h(BLUR_TEX_A)],
-                    pass: 0,
-                }));
+                f.commands
+                    .push(begin_pass(r.h(BLUR_VIEW_B), vec![r.h(BLUR_TEX_A)]));
                 f.commands.extend([
                     Command::SetPipeline(r.h(BLUR_H_PIPELINE)),
                     Command::SetBindGroup(0, r.h(blur_group_offset(state.slot, idx, false))),
@@ -607,40 +610,32 @@ pub(crate) fn encode_with_scratch(
                 } else {
                     BLUR_V_PIPELINE
                 };
-                f.commands.push(Command::BeginRenderPass(d::PassDesc {
-                    colors: vec![d::ColorAttachment {
-                        view: replay.view,
-                        resolve: None,
-                        load: d::ColorLoad::Load,
-                        store: d::Store::Store,
-                    }],
-                    depth: None,
-                    reads: vec![r.h(BLUR_TEX_B), r.h(BLUR_TEX_A), r.h(0)],
-                    pass: 0,
-                }));
+                f.commands.push(begin_pass(
+                    replay.view,
+                    vec![r.h(BLUR_TEX_B), r.h(BLUR_TEX_A), r.h(0)],
+                ));
                 f.commands.extend([
                     Command::SetPipeline(r.h(v_pipe)),
                     Command::SetBindGroup(0, r.h(blur_group_offset(state.slot, idx, true))),
-                    Command::SetScissor(tile.scissor.clone()),
+                    Command::SetScissor(tile.interior.clone()),
                     Command::Draw(d::Span { start: 0, end: 6 }, d::Span { start: 0, end: 1 }),
                     Command::EndRenderPass,
                 ]);
             }
             Step::Draw(pipe, scissor, k, n, use_glyph) => {
-                if !open {
-                    begin_canvas_pass(f, use_glyph);
-                    open = true;
+                if group0.is_none() {
+                    f.commands.push(begin_pass(replay.view, reads.clone()));
                     bound_scratch = false;
-                    bound_glyph = use_glyph;
                     constant = None;
-                } else if bound_glyph != use_glyph {
-                    let group0 = if use_glyph {
-                        r.h(GLYPH_GROUP_BASE + state.slot)
-                    } else {
-                        r.h(state.slot)
-                    };
-                    f.commands.push(Command::SetBindGroup(0, group0));
-                    bound_glyph = use_glyph;
+                }
+                let group = if use_glyph {
+                    GLYPH_GROUP_BASE + state.slot
+                } else {
+                    state.slot
+                };
+                if group0 != Some(group) {
+                    f.commands.push(Command::SetBindGroup(0, r.h(group)));
+                    group0 = Some(group);
                 }
                 if !use_glyph && pipe >= BLENDS.len() as u32 && !bound_scratch {
                     f.commands
@@ -669,7 +664,7 @@ pub(crate) fn encode_with_scratch(
             }
         }
     }
-    if open {
+    if group0.is_some() {
         f.commands.push(Command::EndRenderPass);
     }
     true

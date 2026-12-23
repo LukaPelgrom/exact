@@ -351,7 +351,7 @@ impl DashArray {
                 return None;
             }
             let part = &t[start..i];
-            let n = part.strip_suffix("px").unwrap_or(part);
+            let n = exact_motion::word::strip_unit(part, "px").unwrap_or(part);
             let v = exact_num::parse_f64(n).ok()? as f32;
             if !v.is_finite() || v < 0.0 {
                 return None;
@@ -398,6 +398,15 @@ impl DashArray {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_dash_length_takes_px_in_any_case() {
+        for text in ["5 2", "5px 2px", "5PX 2Px"] {
+            let dash = DashArray::parse(text).unwrap_or_else(|| panic!("{text}"));
+            assert_eq!(dash.css(), "5 2", "{text}");
+        }
+        assert_eq!(DashArray::parse("5pt 2"), None);
+    }
 
     #[test]
     fn a_paint_server_fragment_stays_one_css_url() {

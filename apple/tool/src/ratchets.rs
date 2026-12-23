@@ -168,12 +168,8 @@ fn byte_debt(
     interim: bool,
     measured: u64,
 ) -> std::result::Result<Value, String> {
-    if interim && owed.is_none() {
-        return Err(
-            "device.hello.owed is required while engine names an interim; restore the M0 ceiling"
-                .into(),
-        );
-    }
+    reject_if!(interim && owed.is_none() =>
+        "device.hello.owed is required while engine names an interim; restore the M0 ceiling".into());
     Ok(if let Some(owed) = owed {
         let debt = i128::from(measured) - i128::from(owed);
         eprintln!("hello interim byte debt: {measured} - {owed} = {debt} bytes");
@@ -230,10 +226,8 @@ pub fn check(evidence: &mut Value, products: &[&str]) -> Result<()> {
             Err(error) => failures.push(error.to_string()),
         }
     }
-    let swift_files: Vec<_> = std::fs::read_dir(root().join("apple/swift"))
-        .map_err(|e| e.to_string())?
-        .collect::<std::io::Result<Vec<_>>>()
-        .map_err(|e| e.to_string())?
+    let swift_files: Vec<_> = std::fs::read_dir(root().join("apple/swift"))?
+        .collect::<std::io::Result<Vec<_>>>()?
         .into_iter()
         .map(|entry| entry.path())
         .filter(|path| path.extension().is_some_and(|e| e == "swift"))
@@ -254,8 +248,7 @@ pub fn check(evidence: &mut Value, products: &[&str]) -> Result<()> {
         let lines: usize = files
             .iter()
             .map(|path| std::fs::read_to_string(path).map(|s| s.lines().count()))
-            .collect::<std::result::Result<Vec<_>, _>>()
-            .map_err(|e| e.to_string())?
+            .collect::<std::result::Result<Vec<_>, _>>()?
             .iter()
             .sum();
         if lines > limit {
@@ -272,9 +265,7 @@ pub fn check(evidence: &mut Value, products: &[&str]) -> Result<()> {
 }
 
 fn finish(failures: Vec<String>) -> Result<()> {
-    if failures.is_empty() {
-        return Ok(());
-    }
+    return_if!(failures.is_empty() => Ok(()));
     let rerun = [
         "cargo",
         "test",

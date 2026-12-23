@@ -78,6 +78,7 @@ fn on_panel(run: Run, seed: Option<Seed>) -> Result<(Board, Summary, u64), Strin
         Note::Closed(summary) => summary,
         note => return Err(format!("the world ended with {note:?}")),
     };
+    accounted(&summary)?;
     let board = std::mem::take(&mut *board.lock().unwrap());
     Ok((
         board,
@@ -239,6 +240,13 @@ fn renewed_between(seed: Option<Seed>) -> Check {
         board.renewals
     );
     ordered(&board, &summary)?;
+    // The first turn waits for the surface. The key wakes a second turn whose texture is stale.
+    let counted = ["surface unready", "no texture acquired"].map(|why| skipped(&summary, why));
+    ensure!(
+        counted == [1, 1] && summary.skipped.len() == 2,
+        "the turns with no frame were counted as {:?}",
+        summary.skipped
+    );
     ensure!(
         summary.frames >= 40,
         "a moving world showed {} frames in a second at 50 Hz",
@@ -285,6 +293,11 @@ fn repaint(seed: Option<Seed>) -> Check {
         "a world at rest showed {} frames, not its first and the repaint owed",
         summary.frames
     );
+    ensure!(
+        skipped(&summary, "no texture acquired") == 1,
+        "the acquire that lost the surface was counted as {:?}",
+        summary.skipped
+    );
     ordered(&board, &summary)
 }
 
@@ -314,6 +327,11 @@ fn device_lost(rest: bool, seed: Option<Seed>) -> Check {
         board.restores
     );
     ordered(&board, &summary)?;
+    ensure!(
+        skipped(&summary, "device lost") == 1,
+        "the draw that recovered the device was counted as {:?}",
+        summary.skipped
+    );
     if !rest {
         return ticks_owed(&summary);
     }

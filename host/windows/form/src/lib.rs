@@ -7,10 +7,16 @@ mod document;
 #[path = "../tests/edits/mod.rs"]
 mod edits;
 pub use admit::{AppPlan, FormPlan};
-use display::{Host, Painted, Rect};
+use display::{paint, Frame, Host, Painted, Rect};
+#[cfg(feature = "note-search")]
+pub use document::SelectedNote;
 #[cfg(feature = "documents")]
 pub use document::LIMIT as DOCUMENT_BYTES;
-use exact_scene::{flag, Font, Kind, Text, TextColour};
+use exact_scene::{
+    flag,
+    text::{AxisOffer, Measurement, StyledPlatform, WhiteSpace},
+    Font, Kind, Metrics,
+};
 use exact_windows_editor::{Edit, Field};
 use std::sync::Arc;
 
@@ -32,27 +38,27 @@ pub struct Button {
 
 pub struct Label {
     pub area: Rect,
+    /// Break lines at the width layout measured. `area` has snapped edges.
+    pub width: u32,
     pub text: String,
     pub size: f32,
     pub weight: u16,
     pub wrap: bool,
+    pub break_words: bool,
     pub color: u32,
 }
 
 #[cfg(windows)]
 impl Label {
     pub fn style(&self) -> exact_windows::LabelStyle {
-        use exact_scene::text::WhiteSpace;
+        use exact_scene::text::WhiteSpace::{Pre, PreWrap};
         exact_windows::LabelStyle {
             size: self.size,
             weight: self.weight,
             italic: false,
             rtl: false,
-            space: if self.wrap {
-                WhiteSpace::PreWrap
-            } else {
-                WhiteSpace::Pre
-            },
+            break_words: self.break_words,
+            space: if self.wrap { PreWrap } else { Pre },
         }
     }
 }
@@ -82,6 +88,54 @@ struct Mount {
     initial: Arc<str>,
 }
 
+/// Only a `pre-wrap` label is painted as a paragraph. The others keep one line, so reserve one.
+struct Lines<T>(T);
+
+impl<T: StyledPlatform> StyledPlatform for Lines<T> {
+    fn measure_field(&self, request: &Measurement<'_>) -> Metrics {
+        self.0.measure_field(request)
+    }
+
+    fn measure(&self, request: &Measurement<'_>) -> Metrics {
+        let mut paragraph = request.paragraph;
+        if paragraph.white_space != WhiteSpace::PreWrap {
+            paragraph.overflow_wrap = Default::default();
+            // A row can still shrink the label to its longest word.
+            if !matches!(request.width, AxisOffer::MinContent) {
+                paragraph.white_space = WhiteSpace::Nowrap;
+            }
+        }
+        self.0.measure(&Measurement {
+            paragraph,
+            ..*request
+        })
+    }
+}
+
+/// Take the controls from the paint walk, and each label in the content box it is painted in.
+struct Faces<C, L>(C, L);
+
+impl<C, L> paint::Native for Faces<C, L>
+where
+    C: FnMut(u32, Kind, Rect) -> bool,
+    L: FnMut(paint::Label<'_>),
+{
+    fn delegate(&mut self, node: u32, kind: Kind, area: Rect) -> bool {
+        (self.0)(node, kind, area)
+    }
+
+    fn label(
+        &mut self,
+        _: &paint::View<'_>,
+        _: &mut Frame,
+        label: paint::Label<'_>,
+        _: &mut Option<&mut Vec<paint::Quad>>,
+    ) -> bool {
+        (self.1)(label);
+        true
+    }
+}
+
 type FormHost = Host<(), (), false, false, { cfg!(feature = "apps") }>;
 
 pub struct Form {
@@ -106,17 +160,11 @@ impl FormPlan {
         #[cfg(windows)]
         let measure = exact_windows::LabelMeasurer::new().map_err(|e| e.to_string())?;
         #[cfg(windows)]
-        let host = FormHost::boot_measured(
-            self.plan,
-            url,
-            (),
-            (),
-            size,
-            admit::LINKS,
-            Box::new(measure.clone()),
-        )?;
+        let labels = measure.clone();
         #[cfg(not(windows))]
-        let host = FormHost::boot_product(self.plan, url, (), (), size, admit::LINKS)?;
+        let labels = display::font::platform(&self.plan).map(|_| display::font::Measurer)?;
+        let labels = Box::new(Lines(labels));
+        let host = FormHost::boot_measured(self.plan, url, (), (), size, admit::LINKS, labels)?;
         // The engine has evaluated every root slot, even for fields in hidden branches.
         for name in self.computed_inputs {
             admit::check_input(host.root_string(&name).ok_or("expected a string state")?)?;
@@ -235,6 +283,10 @@ impl Form {
 
     pub fn resize(&mut self, size: (u32, u32)) -> Result<(), String> {
         self.resize_scaled(size, self.desired.1).map(|_| ())
+    }
+
+    pub fn set_dark(&mut self, dark: bool) {
+        self.host.set_dark(dark);
     }
 
     pub fn resize_scaled(&mut self, size: (u32, u32), scale: f32) -> Result<bool, String> {
@@ -376,7 +428,7 @@ impl Form {
         let mut labels = Vec::new();
         let mut buttons = Vec::new();
         let mut mounts = self.fields.iter();
-        let painted = self.host.stage_with(|node, kind, area| {
+        let controls = |node, kind, area| {
             match kind {
                 Kind::Button => buttons.push(Button {
                     id: ButtonId {
@@ -390,55 +442,56 @@ impl Form {
                 }),
                 Kind::Field => {
                     let mount = mounts.next();
-                    fields.push(Face::project(
+                    let mut face = Face::project(
                         snap,
                         &self.host.companion().nodes[&node],
                         node,
                         area,
                         mount.map(|m| m.initial.clone()).unwrap_or_default(),
                         mount.and_then(|m| m.keyboard),
-                    ));
-                }
-                Kind::Text => {
-                    if let Some((_, text)) = snap.row::<Text>(node) {
-                        let size = snap.row::<Font>(node).map_or(16., |(f, _)| f.size);
-                        // A role stores zero in the literal color slot. A literal
-                        // transparent color must still draw no ink.
-                        let color = snap
-                            .row::<exact_scene::ColourRoles>(node)
-                            .and_then(|(roles, _)| (roles.text as u8).checked_sub(1))
-                            .and_then(exact_schema::metrics::role_of)
-                            .map(|role| role.neutral_light)
-                            .or_else(|| snap.row::<TextColour>(node).map(|(c, _)| c.light))
-                            .unwrap_or(0x000000ff);
-                        let meta = self.host.companion().nodes.get(&node);
-                        // Only pre-wrap opts into paragraphs. Live summaries keep one line.
-                        let wrap = display::paint::white_space(meta)
-                            == exact_scene::text::WhiteSpace::PreWrap;
-                        let weight = if wrap {
-                            meta.and_then(|m| m.paragraph)
-                                .map(|p| p.weight)
-                                .filter(|w| *w != 0)
-                                .unwrap_or(400)
-                        } else if size >= 18. {
-                            600
-                        } else {
-                            400
-                        };
-                        labels.push(Label {
-                            weight,
-                            wrap,
-                            area,
-                            text: text.clone(),
-                            size,
-                            color,
-                        });
-                    }
+                    );
+                    face.colors = self.host.dark_field_colors(node);
+                    fields.push(face);
                 }
                 _ => return false,
             }
             true
-        });
+        };
+        let texts = |label: paint::Label<'_>| {
+            let node = label.id;
+            let size = snap.row::<Font>(node).map_or(16., |(f, _)| f.size);
+            let palette = self.host.palette_at(node);
+            let color = palette
+                .text_ink(snap, node)
+                .unwrap_or_else(|| palette.pick([0x000000ff, 0xffffffff]));
+            // Only pre-wrap opts into paragraphs. Live summaries keep one line.
+            let wrap = label.white_space == WhiteSpace::PreWrap;
+            let weight = if wrap {
+                let meta = self.host.companion().node(node);
+                meta.and_then(|m| m.paragraph)
+                    .map(|p| p.weight)
+                    .filter(|w| *w != 0)
+                    .unwrap_or(400)
+            } else if size >= 18. {
+                600
+            } else {
+                400
+            };
+            labels.push(Label {
+                weight,
+                wrap,
+                break_words: wrap && label.break_words,
+                area: label.rect,
+                width: label.width,
+                text: label.text.to_owned(),
+                size,
+                color,
+            });
+        };
+        let mut faces = Faces(controls, texts);
+        let painted = self
+            .host
+            .stage_native(Vec::new(), &mut faces, |_| Default::default());
         if fields.len() != self.fields.len()
             || fields.iter().zip(&self.fields).any(|(f, m)| {
                 f.field != m.field

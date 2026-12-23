@@ -25,6 +25,28 @@ extension ExactMacAppDelegate {
     guard let window, let host = sessionView, let scene = host.snapshot else {
       fatalError("missing product window")
     }
+    let bar = scene.order.first { scene.role($0) == .tablist }!
+    let ids = scene.children(bar)
+    let sections = host.views[bar]!
+    func checkSnapshot(_ index: Int) {
+      let url = URL(fileURLWithPath: "tabs.png")
+      _ = try! host.captureSnapshotPNG(to: url)
+      let bitmap = NSBitmapImageRep(data: try! Data(contentsOf: url))!
+      let scale = CGFloat(bitmap.pixelsWide) / host.bounds.width
+      let frame = host.convert(sections.bounds, from: sections)
+      let center = frame.minX + frame.width * (CGFloat(index) + 0.5) / CGFloat(ids.count)
+      let colors = (-15...15).map { offset in
+        let x = Int((center + CGFloat(offset)) * scale)
+        return bitmap.colorAt(x: x, y: Int(frame.midY * scale))!.usingColorSpace(.genericGray)!
+      }
+      guard colors.allSatisfy({ $0.alphaComponent > 0.9 }),
+        let light = colors.map(\.whiteComponent).max(),
+        let dark = colors.map(\.whiteComponent).min(),
+        light - dark > 0.2
+      else { fatalError("snapshot lost selected label \(index)") }
+    }
+    // A launch probe can request its PNG before AppKit has displayed the window.
+    checkSnapshot(0)
     window.layoutIfNeeded()
     func choice(_ title: String) -> SceneControlView {
       let id = scene.order.first { scene.name($0) == title && host.views[$0] is SceneControlView }!
@@ -131,9 +153,6 @@ extension ExactMacAppDelegate {
     precondition(sort.accessibilityPerformPress())
     checkChoice(sort, true)
     precondition(choice("Reload").accessibilityValue() == nil)
-    let bar = scene.order.first { scene.role($0) == .tablist }!
-    let ids = scene.children(bar)
-    let sections = host.views[bar]!
     func segments(in view: NSView) -> [NSSegmentedControl] {
       if let control = view as? NSSegmentedControl { return [control] }
       return view.subviews.flatMap { segments(in: $0) }
@@ -144,6 +163,19 @@ extension ExactMacAppDelegate {
     }
     precondition((0..<3).map { control.label(forSegment: $0) } == ["Details", "Reviews", "Stock"])
     precondition(control.selectedSegment == 0 && control.accessibilityLabel() == "Sections")
+    #if canImport(AppKit, _version: 2700)
+      if #available(macOS 27, *) {
+        guard filter.role == .valueSelection,
+          control.cell?.accessibilityRole() == .tabGroup,
+          let tabs = control.cell?.accessibilityChildren() as? [NSAccessibilityProtocol],
+          tabs.count == 3, tabs.allSatisfy({ $0.accessibilitySubrole() == .tabButtonSubrole }),
+          filter.cell?.accessibilityRole() == .radioGroup
+        else {
+          let roles = found.map { $0.cell?.accessibilityRole()?.rawValue ?? "missing" }
+          fatalError("Expected Sections tabs and Filter radio buttons, got \(roles)")
+        }
+      }
+    #endif
     precondition(window.makeFirstResponder(control))
     host.rebuildKeyViewLoopIfNeeded()
     precondition(
@@ -155,13 +187,55 @@ extension ExactMacAppDelegate {
     precondition(segments(in: host).first === control && window.firstResponder === control)
     precondition(host.performAccessiblePress(ids[2]) && control.selectedSegment == 2)
     RunLoop.main.run(until: Date().addingTimeInterval(0.1))
-    window.layoutIfNeeded()
+    func checkLiveTabs(rounded: Bool = false) {
+      window.layoutIfNeeded()
+      let selected = ids.indices.filter { index in
+        let row: ExactSceneAuthored? = host.snapshot?.row(ids[index], .authored)
+        return (row?.state ?? 0) & macSelectedMask != 0
+      }
+      precondition(segments(in: sections) == [control] && selected == [control.selectedSegment])
+      #if canImport(AppKit, _version: 2700)
+        if #available(macOS 27, *) {
+          let size = control.intrinsicContentSize
+          guard control.role == (rounded ? .valueSelection : .tabs),
+            control.frame == sections.bounds,
+            control.cell?.accessibilityRole() == .tabGroup,
+            let tabs = control.cell?.accessibilityChildren() as? [NSAccessibilityProtocol],
+            tabs.count == ids.count,
+            tabs.allSatisfy({ $0.accessibilitySubrole() == .tabButtonSubrole }),
+            window.firstResponder === control,
+            abs(tabs.reduce(0) { $0 + $1.accessibilityFrame().width } - size.width) < 0.01,
+            abs(size.width - control.bounds.width) < 0.01
+          else {
+            fatalError(
+              "Sections row \(sections.bounds), strip \(control.frame), intrinsic \(size), expected rounded \(rounded)"
+            )
+          }
+        }
+      #endif
+    }
+    checkLiveTabs()
+    #if canImport(AppKit, _version: 2700)
+      if #available(macOS 27, *) {
+        let original = sections.frame
+        let regular = control.font!
+        for width: CGFloat in [150, 320, 401, original.width] {
+          sections.frame.size.width = width
+          syncMacTabs(host, scene, [bar])
+          checkLiveTabs(rounded: width == 150)
+          precondition(control.font == regular)
+        }
+        control.font = .systemFont(ofSize: 36)
+        checkLiveTabs(rounded: true)
+        control.font = regular
+        checkLiveTabs()
+      }
+    #endif
     let frame = host.convert(control.bounds, from: control)
     let point = host.convert(NSPoint(x: frame.midX, y: frame.midY), to: host.superview)
     guard frame.width > 0 && frame.height > 0, !control.isHiddenOrHasHiddenAncestor,
       let hit = host.hitTest(point), hit === control || hit.isDescendant(of: control)
     else { fatalError("unhittable tab strip: \(String(describing:host.hitTest(point))), \(frame)") }
-    host.layer?.backgroundColor = NSColor.windowBackgroundColor.cgColor
     // When the group wraps, the standalone radios must reappear with their selection intact.
     let openFrame = open.frame
     open.frame.origin.y += 4
@@ -188,10 +262,9 @@ extension ExactMacAppDelegate {
     let filters = segments(in: group)
     precondition(filters.count == 1 && filters[0].selectedSegment == 1)
     precondition(all.isHidden && open.isHidden)
-    let bitmap = host.bitmapImageRepForCachingDisplay(in: host.bounds)!
-    host.cacheDisplay(in: host.bounds, to: bitmap)
-    try! bitmap.representation(using: .png, properties: [:])!.write(
-      to: URL(fileURLWithPath: "tabs.png"))
+    checkSnapshot(2)
+    checkLiveTabs()
+    precondition(window.firstResponder === control && control.selectedSegment == 2)
     precondition(sort.accessibilityPerformPress())
     precondition(!sort.isAccessibilitySelected())
     sort.updateLayer()

@@ -25,7 +25,7 @@ const nativeLink='/*region.native*/',
   const name=target(url.pathname),need=name&&/*redirect{*/[name[1],rows[/*region.source*/][1],/*region.kernel*/]/*}else{*/[[,/*region.kernel*/],name/*single{*//*}else{*/,rows[/*region.source*/]/*}single*/]/*}redirect*/;
   if(!name||!resume&&need.some(/*redirect{*/p=>held.has(p)/*}else{*/([,p])=>held.has(p)/*}redirect*/))return;
   if(!regionCapture(e))return;
-  e.intercept({focusReset:'manual',async handler(){
+  e.intercept({focusReset:'manual',scroll:url.hash?undefined:'manual',async handler(){
     const depart=regionState.depart;
     depart.pending=navigation.currentEntry;
     let loaded=false;

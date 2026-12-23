@@ -133,37 +133,13 @@ pub(super) enum Seed {
     IntervalClock,
 }
 
-pub(super) fn open_clocked(
-    engine: &mut Collecting,
-    url: &str,
-    elapsed: impl FnMut() -> f64 + 'static,
-    mut wall: impl FnMut() -> SystemTime,
-    #[cfg(test)] seed: Option<Seed>,
-) -> Opened {
-    open_live(
-        engine,
-        url,
-        elapsed,
-        |launch, elapsed| seed_wall(launch, || bracket_wall(elapsed, &mut wall)),
-        #[cfg(test)]
-        seed,
-    )
+// Keep the clock choice in the sampler's type so a monotonic open links no wall clock.
+pub(super) fn with_wall<W: FnMut() -> SystemTime>(sample: W) -> impl FnOnce() -> Option<W> {
+    move || Some(sample)
 }
 
-pub(super) fn open_monotonic(
-    engine: &mut Collecting,
-    url: &str,
-    elapsed: impl FnMut() -> f64 + 'static,
-    #[cfg(test)] seed: Option<Seed>,
-) -> Opened {
-    open_live(
-        engine,
-        url,
-        elapsed,
-        |_, _| Ok(()),
-        #[cfg(test)]
-        seed,
-    )
+pub(super) fn no_wall() -> Option<fn() -> SystemTime> {
+    None
 }
 
 /// The boot clock `offset + elapsed`, refused past the runner's clock range: the boot would
@@ -182,11 +158,11 @@ fn boot_clock(offset: f64, elapsed: f64) -> Result<f64, String> {
 /// so what the boot arms (`after(ms)`) is due `ms` from then however long the open ran
 /// before it. A clock the host already supplied reads `offset` where `elapsed` reads zero.
 #[inline(never)]
-fn open_live<S: FnMut() -> f64 + 'static>(
+pub(super) fn open_live<W: FnMut() -> SystemTime>(
     engine: &mut Collecting,
     url: &str,
-    mut elapsed: S,
-    facts: impl FnOnce(&mut Launch, &mut S) -> Result<(), String>,
+    mut elapsed: impl FnMut() -> f64 + 'static,
+    wall: impl FnOnce() -> Option<W>,
     #[cfg(test)] seed: Option<Seed>,
 ) -> Opened {
     if engine.is_open() {
@@ -198,7 +174,9 @@ fn open_live<S: FnMut() -> f64 + 'static>(
     let opened = extending_launch(
         |launch| {
             offset = launch.clock.unwrap_or(0.);
-            facts(launch, &mut elapsed)?;
+            if let Some(mut wall) = wall() {
+                seed_wall(launch, || bracket_wall(&mut elapsed, &mut wall))?;
+            }
             let reading = elapsed();
             #[cfg(test)]
             if seed == Some(Seed::UncheckedRange) {

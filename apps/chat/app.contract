@@ -2,6 +2,7 @@ type Message = {
   number: number,
   author: string,
   body: string,
+  bytes: number,
   preview: string,
   images: string[],
 }
@@ -20,30 +21,102 @@ type History = {
 fn messageAt(messages: Message[], index: number) -> Message:
   match messages.at(index) {
     case some(item) => item,
-    case none => Message(number=0, author="", body="", preview="", images=[])
+    case none => Message(number=0, author="", body="", bytes=0, preview="", images=[])
   }
+
+fn heading(item: Message) -> string:
+  let count = item.images.length
+  let omitted = count == 0 ? "" : count == 1 ? ", 1 image omitted" : `, ${count} images omitted`
+  `## ${item.author} (#${item.number}${omitted})\n\n`
+
+fn summary(item: Message) -> string:
+  let hasImage = item.images.length > 0
+  let empty = hasImage ? "Image" : "Empty message"
+  item.preview == "" ? empty : hasImage ? `Image · ${item.preview}` : item.preview
+
+fn messageLabel(item: Message, selected: bool, starred: bool) -> string:
+  let label = `${item.author}, message ${item.number}, ${summary(item)}`
+  let title = starred ? `${label}, starred` : label
+  selected ? `${title}, selected` : title
+
+fn messageLines(body: string) -> string[]:
+  body.includes("\u000d") ? body.split("\u000d\n").join("\n").split("\u000d").join("\n").split("\n") : body.split("\n")
+
+fn passageStart(prefix: string, at: number) -> string:
+  prefix.length <= 12 || prefix.length == at ? prefix : "… " + prefix.slice(prefix.indexOf(" ") + 1)
+
+fn passage(body: string, at: number) -> string:
+  (passageStart(messageLines(body.slice(max(0, at - 13), at)).at(-1) ?? "", at) + (messageLines(body.slice(at, at + 96)).at(0) ?? "")).trim()
+
+fn filtered(items: Message[], needle: string, onlyReplies: bool, onlyImages: bool, stars: number[], onlyStars: bool) -> Message[]:
+  let scope = onlyStars ? stars.map(n => messageAt(items, n - 1)) : items
+  let searched = needle == "" ? scope : scope.filter(m => m.body.toLowerCase().includes(needle))
+  !onlyReplies && !onlyImages ? searched : searched.filter(m => (!onlyReplies || m.author == "Assistant") && (!onlyImages || m.images.length > 0))
 
 component Chat:
   state cursor = 0
+  state hit = 0
+  state followingMatch = false
+  state reading = false
+  state formatted = false
   state query = ""
   state replies = false
+  state withImages = false
+  state stars: number[] = []
+  state starredOnly = false
   state returnTo = 0
   state picture = 0
+  state wide = false
   resource input = conversationText() as shape string
   resource thread = history(input) when !pending(input) && !failed(input) as shape History else empty()
   derive needle = query.toLowerCase()
-  derive matches = needle == "" ? thread.messages : thread.messages.filter(m => m.body.toLowerCase().includes(needle))
-  derive answers = matches.filter(m => m.author == "Assistant")
-  derive results = replies ? answers : matches
+  derive hasImages = thread.messages.some(m => m.images.length > 0)
+  derive results = filtered(thread.messages, needle, replies, withImages, stars, starredOnly)
+  derive filtering = replies || withImages || starredOnly || query != ""
   derive inContext = returnTo > 0
   derive messages = inContext ? thread.messages : results
+  derive savingStars = starredOnly && !inContext && !reading && messages.length > 0
+  derive noteBytes = savingStars ? sum(messages.map(m => heading(m).length + m.bytes + 2)) - 1 : 0
   derive chosen = messageAt(messages, cursor)
+  derive starred = stars.includes(chosen.number)
+  derive canFormat = picture == 0 && query == "" && chosen.author == "Assistant" && chosen.body != "" && chosen.body.length <= 4096
+  derive page = formatted ? -chosen.number : chosen.number
+  derive lower = needle == "" || inContext ? "" : chosen.body.toLowerCase()
+  derive parts = lower == "" ? [""] : lower.split(needle)
+  derive occurrences = parts.length - 1
+  derive offset = occurrences == 0 ? 0 : parts.slice(0, hit + 1).join(needle).length
+  derive excerpt = occurrences == 0 ? "" : passage(lower.length == chosen.body.length ? chosen.body : lower, offset)
+  derive canLocate = occurrences > 0 && picture == 0 && (chosen.body.includes("\n") || chosen.body.includes("\u000d"))
+  derive locating = followingMatch && canLocate
+  derive activeLine = canLocate ? messageLines(lower.slice(0, offset)).length - 1 : 0
+  derive expanded = picture > 0 && wide
   derive data = picture == 0 ? "" : match chosen.images.at(picture - 1) { case some(bytes) => bytes, case none => "" }
   resource photo = embeddedPicture(data) when picture > 0 as shape Photo
+  task matchLine when locating key=`${chosen.number}-${hit}`:
+    change(revealLine)
+  action revealLine:
+    scrollIntoView("passage-lines", activeLine, block="start", offset=-24)
+  action readHere:
+    followingMatch = !followingMatch
+    focus("detail")
+  action formatReply:
+    if canFormat:
+      formatted = !formatted
+      focus("detail")
+  action resizeImage:
+    if expanded:
+      scrollIntoView("timeline", chosen.number, block="nearest")
+    wide = !expanded
+    focus("selection")
   action advance:
+    if picture == 0:
+      wide = false
+    formatted = false
     picture = picture + 1
     focus("selection")
   action closeImage:
+    if expanded:
+      scrollIntoView("timeline", chosen.number, block="nearest")
     picture = 0
     focus("detail")
   action retry:
@@ -53,93 +126,177 @@ component Chat:
       refresh thread
   action search(value: string):
     query = value
+    followingMatch = false
+    formatted = false
+    hit = 0
+    reading = false
     picture = 0
     cursor = 0
     returnTo = 0
+  action nextHit:
+    if occurrences > 1 && picture == 0:
+      hit = hit + 1 < occurrences ? hit + 1 : 0
+  action findAgain(back: bool):
+    if needle != "" && occurrences > 0 && !inContext && !reading && picture == 0:
+      if back && hit > 0:
+        hit = hit - 1
+      elif !back && hit + 1 < occurrences:
+        hit = hit + 1
+      else:
+        let previous = cursor == 0 ? messages.length - 1 : cursor - 1
+        let following = cursor + 1 == messages.length ? 0 : cursor + 1
+        let index = back ? previous : following
+        let target = messageAt(messages, index)
+        let passageIndex = back ? target.body.toLowerCase().split(needle).length - 2 : 0
+        scrollIntoView("timeline", target.number, block="nearest")
+        cursor = index
+        hit = passageIndex
   action showContext:
+    formatted = false
     picture = 0
     if inContext:
-      scrollIntoView("timeline", messageAt(results, returnTo - 1).number, block="nearest")
-      cursor = returnTo - 1
+      reading = false
+      let before = results.filter(item => item.number < returnTo).length
+      let index = min(before, max(0, results.length - 1))
+      let target = messageAt(results, index).number
+      if target != returnTo:
+        hit = 0
+        followingMatch = false
+      if results.length > 0:
+        scrollIntoView("timeline", target, block="nearest")
+        focus("detail")
+      else:
+        focus("stars")
+      cursor = index
       returnTo = 0
     else:
       let number = chosen.number
       scrollIntoView("timeline", number, block="nearest")
-      returnTo = cursor + 1
+      returnTo = number
       cursor = number - 1
-    focus("detail")
-  action toggle:
+      focus("detail")
+  action toggleStar:
+    let number = chosen.number
+    if starred:
+      if starredOnly && !inContext:
+        if results.length > 1:
+          let next = cursor + 1 < results.length ? cursor + 1 : cursor - 1
+          scrollIntoView("timeline", messageAt(results, next).number, block="nearest")
+          selectMessage(min(next, cursor))
+        else:
+          followingMatch = false
+          formatted = false
+          hit = 0
+          focus("stars")
+      stars = stars.filter(n => n != number)
+    else:
+      stars = sortBy(stars.concat([number]), n => n)
+  action filterResults(onlyReplies: bool, onlyImages: bool, onlyStars: bool):
+    followingMatch = false
+    formatted = false
+    let next = filtered(thread.messages, needle, onlyReplies, onlyImages, stars, onlyStars)
+    starredOnly = onlyStars
+    scrollIntoView("timeline", messageAt(next, 0).number, block="start")
+    hit = 0
     picture = 0
-    scrollIntoView("timeline", messageAt(replies ? matches : answers, 0).number, block="start")
-    replies = !replies
+    withImages = onlyImages
+    replies = onlyReplies
     cursor = 0
   action selectMessage(index: number):
+    formatted = false
+    if !inContext:
+      followingMatch = false
+      hit = 0
     picture = 0
     cursor = index
     focus("detail")
+  action readThread:
+    formatted = false
+    reading = true
+    picture = 0
+    scrollIntoView("thread", chosen.number, block="start")
+    focus("thread")
+  action details(index: number):
+    reading = false
+    scrollIntoView("timeline", messageAt(messages, index).number, block="nearest")
+    selectMessage(index)
   action latest:
     if messages.length > 0:
-      picture = 0
-      cursor = messages.length - 1
+      selectMessage(messages.length - 1)
       scrollIntoView("timeline", messageAt(messages, messages.length - 1).number, block="end")
-      focus("detail")
   action copy:
     copyText(chosen.body)
+  action saveStars:
+    if savingStars && noteBytes <= 65536:
+      let text = messages.map(m => heading(m) + m.body + "\n").join("\n")
+      saveFile("stars-note", text=text, suggestedName="Starred.md")
   action saveNote:
     saveFile("note", text=chosen.body, suggestedName=`Message ${chosen.number}.md`)
   action navigate(key: string, event: KeyboardEvent):
-    if key == "ArrowRight" && picture < chosen.images.length:
-      picture = picture + 1
-      focus("selection")
-      preventDefault()
-    if key == "ArrowLeft" && picture > 0:
-      if picture == 1:
-        closeImage()
-      else:
-        picture = picture - 1
-        focus("selection")
-      preventDefault()
-    if key == "Escape" && picture > 0:
-      closeImage()
-      preventDefault()
     if key == "f" && event.ctrlKey && !event.altKey && !event.shiftKey && !event.metaKey:
       focus("search")
       preventDefault()
-    if key == "Home" || key == "ArrowUp" || key == "ArrowDown":
-      picture = 0
-      focus("detail")
+    if key == "F3" && !event.ctrlKey && !event.altKey && !event.metaKey:
+      findAgain(event.shiftKey)
       preventDefault()
-    if key == "Home" && messages.length > 0:
-      cursor = 0
-      scrollIntoView("timeline", messageAt(messages, 0).number, block="start")
-    if key == "End":
-      latest()
-      preventDefault()
-    if key == "ArrowDown" && cursor + 1 < messages.length:
-      scrollIntoView("timeline", messageAt(messages, cursor + 1).number, block="nearest")
-      cursor = cursor + 1
-    if key == "ArrowUp" && cursor > 0:
-      scrollIntoView("timeline", messageAt(messages, cursor - 1).number, block="nearest")
-      cursor = cursor - 1
+    if !reading:
+      if key == "ArrowRight" && picture < chosen.images.length:
+        advance()
+        preventDefault()
+      if key == "ArrowLeft" && picture > 0:
+        if picture == 1:
+          closeImage()
+        else:
+          picture = picture - 1
+          focus("selection")
+        preventDefault()
+      if key == "Escape" && picture > 0:
+        if expanded:
+          resizeImage()
+        else:
+          closeImage()
+        preventDefault()
+      if key == "Home" || key == "ArrowUp" || key == "ArrowDown":
+        closeImage()
+        preventDefault()
+      if key == "Home" && messages.length > 0:
+        selectMessage(0)
+        scrollIntoView("timeline", messageAt(messages, 0).number, block="start")
+      if key == "End":
+        latest()
+        preventDefault()
+      if key == "ArrowDown" && cursor + 1 < messages.length:
+        scrollIntoView("timeline", messageAt(messages, cursor + 1).number, block="nearest")
+        selectMessage(cursor + 1)
+      if key == "ArrowUp" && cursor > 0:
+        scrollIntoView("timeline", messageAt(messages, cursor - 1).number, block="nearest")
+        selectMessage(cursor - 1)
   view:
     column keydown=navigate width="100%" height="100%" padding=16 gap=14 box-sizing="border-box" background-color="light-dark(#f5f6fb, #171822)":
       head title="Chat history"
-      row height=36 align-items="center" gap=10 flex-shrink=0:
+      row height=36 align-items="center" gap=10 flex-shrink=0 align-self="center" width="100%" max-width=1120:
         column justify-content="center" gap=4 width=26 height=26:
           column width=22 height=10 border-radius=5 background-color="light-dark(#514ab7, #bfb8ff)"
           row justify-content="flex-end":
             column width=18 height=8 border-radius=4 background-color="light-dark(#db6e4b, #ffae91)"
         text "Chat history" font-size=22 font-weight=700 color="light-dark(#202342, #eeedff)" flex=1
-        if !replies && query == "" && messages.length > 1:
-          button "Latest" press=latest aria-keyshortcuts="End" testId="latest" width=80 height=34 appearance="none" display="flex" align-items="center" justify-content="center" font-size=14 font-weight=600 background-color="light-dark(#e4e3fb, #37345f)" color="light-dark(#35308a, #e9e7ff)" border-radius=6
-        if results.length > 0 && (replies || query != ""):
+        if reading:
+          button "Back to message" press=details(cursor) aria-keyshortcuts="Escape" testId="back" width=150 height=34 appearance="none" display="flex" align-items="center" justify-content="center" font-size=14 font-weight=600 background-color="light-dark(#e4e3fb, #37345f)" color="light-dark(#35308a, #e9e7ff)" border-radius=6
+        elif messages.length > 1 && (inContext || !filtering):
+          button "Read thread" press=readThread aria-keyshortcuts="Control+R" testId="read" width=110 height=34 appearance="none" display="flex" align-items="center" justify-content="center" font-size=14 font-weight=600 background-color=(inContext ? "light-dark(#e4e3fb, #37345f)" : "light-dark(#514ab7, #bfb8ff)") color=(inContext ? "light-dark(#35308a, #e9e7ff)" : "light-dark(#ffffff, #282455)") border-radius=6
+          if !inContext:
+            button "Latest" press=latest aria-keyshortcuts="End" testId="latest" width=80 height=34 appearance="none" display="flex" align-items="center" justify-content="center" font-size=14 font-weight=600 background-color="light-dark(#e4e3fb, #37345f)" color="light-dark(#35308a, #e9e7ff)" border-radius=6
+        if inContext || (results.length > 0 && filtering):
           button (inContext ? "Back to results" : "Show in chat") press=showContext aria-keyshortcuts="Control+Enter" testId="context" width=136 height=34 appearance="none" display="flex" align-items="center" justify-content="center" font-size=14 font-weight=600 background-color="light-dark(#514ab7, #bfb8ff)" color="light-dark(#ffffff, #282455)" border-radius=6
-        if !inContext && thread.messages.length > 0:
-          button (replies ? "All messages" : "Replies only") press=toggle aria-keyshortcuts="F5" testId="toggle" width=120 height=34 appearance="none" display="flex" align-items="center" justify-content="center" font-size=14 font-weight=600 background-color="light-dark(#e4e3fb, #37345f)" color="light-dark(#35308a, #e9e7ff)" border-radius=6
-      row height=34 gap=12 align-items="center" flex-shrink=0:
-        input value=query input=search inputmode="search" placeholder="Search messages" aria-label="Search messages" maxlength=256 height=34 flex=1 min-width=0 testId="search"
-        row width=102 height=34 align-items="center" justify-content="flex-end" flex-shrink=0:
-          text (inContext ? "In context" : query == "" ? "Ctrl+F" : messages.length == 1 ? "1 match" : `${messages.length} matches`) font-size=14 font-weight=600 color="light-dark(#4741a9, #cec7ff)" testId="matches"
+        if !reading && !inContext && thread.messages.length > 0:
+          button (replies ? "All messages" : "Replies only") press=filterResults(!replies, withImages, starredOnly) aria-keyshortcuts="F5" testId="toggle" width=120 height=34 appearance="none" display="flex" align-items="center" justify-content="center" font-size=14 font-weight=600 background-color="light-dark(#e4e3fb, #37345f)" color="light-dark(#35308a, #e9e7ff)" border-radius=6
+      row height=34 gap=12 align-items="center" flex-shrink=0 align-self="center" width="100%" max-width=1120:
+        input value=query input=search submit=nextHit inputmode="search" placeholder="Search messages" aria-label="Search messages" maxlength=256 height=34 flex=1 min-width=0 testId="search"
+        if hasImages:
+          button (withImages ? "✓ With images" : "With images") aria-label="With images" aria-pressed=withImages press=filterResults(replies, !withImages, starredOnly) disabled=(reading || inContext) testId="images" width=126 height=34 appearance="none" display="flex" align-items="center" justify-content="center" font-size=14 font-weight=600 border-radius=6 color=(withImages ? "light-dark(#ffffff, #201c48)" : "light-dark(#4741a9, #d9d6ff)") background-color=(withImages ? "light-dark(#514ab7, #c4bffe)" : "light-dark(#e4e3fb, #3d3965)")
+        button (starredOnly ? "✓ Starred" : "Starred") aria-label="Starred messages" aria-pressed=starredOnly press=filterResults(replies, withImages, !starredOnly) disabled=(reading || inContext) testId="stars" width=92 height=34 appearance="none" display="flex" align-items="center" justify-content="center" font-size=14 font-weight=600 border-radius=6 color=(starredOnly ? "light-dark(#ffffff, #201c48)" : "light-dark(#4741a9, #d9d6ff)") background-color=(starredOnly ? "light-dark(#514ab7, #c4bffe)" : "light-dark(#e4e3fb, #3d3965)")
+        row width=116 height=34 align-items="center" justify-content="flex-end" flex-shrink=0:
+          text (inContext ? "In context" : query == "" && !withImages && !starredOnly ? "Ctrl+F" : messages.length == 1 ? "1 message" : `${messages.length} messages`) font-size=14 font-weight=600 color="light-dark(#4741a9, #cec7ff)" testId="matches"
       if failed(input) || failed(thread):
         text "Could not load this conversation." testId="failed" color="light-dark(#922c19, #ffb7ac)"
         button "Try again" press=retry testId="retry" width=108 height=34 appearance="none" display="flex" align-items="center" justify-content="center" font-size=14 font-weight=600 background-color="light-dark(#514ab7, #bfb8ff)" color="light-dark(#ffffff, #282455)" border-radius=6
@@ -151,33 +308,78 @@ component Chat:
             text thread.error testId="error" color="light-dark(#922c19, #ffb7ac)"
           else:
             if messages.length == 0:
-              text (query == "" ? "No assistant replies in this conversation." : (replies ? "No replies match. Try All messages." : "No messages match. Try another search.")) testId="empty-search" color="light-dark(#454960, #c5c9df)"
+              text (starredOnly ? (stars.length == 0 ? "Turn off Starred and press Ctrl+D on a message to star it in this window." : "No starred messages match. Try clearing a filter.") : withImages ? "No matches with images. Clear the image filter to include text messages." : query == "" ? "No assistant replies in this conversation." : (replies ? "No replies match. Try All messages." : "No messages match. Try another search.")) testId="empty-search" color="light-dark(#454960, #c5c9df)"
+            elif reading:
+              list id="thread" listStyle="none" tabindex=0 aria-label="Conversation" virtualized=true estimated-item-height=104 flex=1 min-height=0 width="100%" max-width=768 align-self="center" testId="thread":
+                for item, i in messages key=item.number:
+                  column width="100%" box-sizing="border-box" padding-bottom=10:
+                    column width="100%" padding=16 box-sizing="border-box" gap=8 border-radius=8 background-color=(item.author == "Assistant" ? "light-dark(#ffffff, #242633)" : "light-dark(#eeedff, #302e4b)"):
+                      row height=28 align-items="center" gap=10:
+                        text item.author color=(item.author == "Assistant" ? "light-dark(#4741a9, #cec7ff)" : "light-dark(#913f26, #ffbdad)") font-size=16 font-weight=700
+                        text `#${item.number}` flex=1 color="light-dark(#545870, #c4c6dc)" font-size=13
+                        if item.images.length > 0:
+                          text (item.images.length == 1 ? "1 image" : `${item.images.length} images`) color="light-dark(#545870, #c4c6dc)" font-size=13
+                        button "Details" press=details(i) aria-label=`Details for message ${item.number}` testId=`details-${item.number}` width=76 height=28 appearance="none" display="flex" align-items="center" justify-content="center" font-size=14 font-weight=600 color="light-dark(#4741a9, #d9d6ff)" border-radius=6 background-color="light-dark(#e4e3fb, #3d3965)"
+                      text item.body color="light-dark(#252942, #efeff5)" font-size=16 white-space="pre-wrap" testId=`text-${item.number}`
             else:
               for term in [query] key=term:
-                row flex=1 min-height=0 gap=12:
-                  list id="timeline" width="35%" height="100%" virtualized=true estimated-item-height=62 testId="timeline":
-                    for item, i in messages key=item.number:
-                      button press=selectMessage(i) testId=`choose-${i}` tabindex=-1 aria-label=`${item.author}, message ${item.number}` appearance="none" padding=0 width="100%" height=62:
-                        column width="100%" height=60 padding=10 box-sizing="border-box" gap=4 border-radius=6 background-color=(i == cursor ? "light-dark(#dfdffc, #393661)" : "light-dark(#ffffff, #242633)"):
-                          row align-items="center":
-                            text item.author color=(item.author == "Assistant" ? "light-dark(#4741a9, #cec7ff)" : "light-dark(#913f26, #ffbdad)") flex=1 font-size=14 font-weight=700
-                            text `#${item.number}` font-size=12 color="light-dark(#545870, #c4c6dc)"
-                          text (item.images.length > 0 ? `Image · ${item.preview}` : item.preview) width="100%" min-width=0 font-size=14 color="light-dark(#454960, #d6d7e2)" white-space="nowrap" overflow="hidden" text-overflow="ellipsis"
+                row flex=1 min-height=0 gap=12 align-self="center" width="100%" max-width=1120:
+                  if !expanded:
+                    column width="35%" height="100%" gap=8:
+                      list id="timeline" width="100%" flex=1 min-height=0 virtualized=true estimated-item-height=62 testId="timeline":
+                        for item, i in messages key=item.number:
+                          button press=selectMessage(i) testId=`choose-${i}` tabindex=-1 aria-label=messageLabel(item, i == cursor, stars.includes(item.number)) appearance="none" text-align="start" padding=0 width="100%" height=62:
+                            column width="100%" height=60 padding=10 box-sizing="border-box" gap=4 border-radius=6 background-color=(i == cursor ? "light-dark(#dfdffc, #393661)" : "light-dark(#ffffff, #242633)"):
+                              row align-items="center":
+                                text item.author color=(item.author == "Assistant" ? "light-dark(#4741a9, #cec7ff)" : "light-dark(#913f26, #ffbdad)") flex=1 font-size=14 font-weight=700
+                                text (stars.includes(item.number) ? `★ #${item.number}` : `#${item.number}`) font-size=12 color="light-dark(#545870, #c4c6dc)"
+                              text summary(item) width="100%" min-width=0 font-size=14 color="light-dark(#454960, #d6d7e2)" white-space="nowrap" overflow="hidden" text-overflow="ellipsis"
+                      if savingStars:
+                        if noteBytes > 65536:
+                          text "Over 64 KiB. Narrow the list to save a note." testId="stars-limit" color="light-dark(#75420d, #ffe3ad)" font-size=14
+                        else:
+                          if messages.some(m => m.images.length > 0):
+                            text "Images omitted" font-size=13 testId="text-only" color="light-dark(#535276, #c4c3db)"
+                          button (messages.length == 1 ? "Save 1 as a note" : `Save ${messages.length} as one note`) id=`save-stars-${messages.length}-${replies}-${withImages}` press=saveStars testId="save-stars" aria-label=(messages.length == 1 ? "Save text of 1 starred message as a note" : `Save text of ${messages.length} starred messages as a note`) height=34 width="100%" flex-shrink=0 appearance="none" display="flex" align-items="center" justify-content="center" font-size=14 font-weight=600 background-color="light-dark(#e5e4ff, #3f3e6a)" color="light-dark(#413aab, #dfddff)" border-radius=6
                   column flex=1 min-width=0 height="100%" background-color="light-dark(#ffffff, #242633)" border-radius=8 box-sizing="border-box" padding=16 gap=12:
-                    row height=34 align-items="center" gap=10 flex-shrink=0:
-                      text chosen.author flex=1 color="light-dark(#272b52, #eeedff)" font-size=18 font-weight=700 testId="author"
-                      button "Save note" press=saveNote aria-keyshortcuts="Control+Shift+S" testId="note" width=92 height=32 appearance="none" display="flex" align-items="center" justify-content="center" font-size=14 font-weight=600 background-color="light-dark(#eeedff, #3d3965)" color="light-dark(#4741a9, #d9d6ff)" border-radius=6
-                      button "Copy text" press=copy aria-keyshortcuts="Control+C" testId="copy" width=92 height=32 appearance="none" display="flex" align-items="center" justify-content="center" font-size=14 font-weight=600 background-color="light-dark(#514ab7, #c4bffe)" color="light-dark(#ffffff, #201c48)" border-radius=6
+                    if !expanded:
+                      row height=34 align-items="center" gap=6 flex-shrink=0:
+                        text chosen.author flex=1 color="light-dark(#272b52, #eeedff)" font-size=18 font-weight=700 testId="author"
+                        if canFormat:
+                          button (formatted ? "Source" : "Format") press=formatReply aria-label=(formatted ? "Show reply source" : "Format reply as Markdown") id=`format-${page}` testId="format-reply" width=68 height=32 appearance="none" display="flex" align-items="center" justify-content="center" font-size=14 font-weight=600 background-color="light-dark(#eeedff, #3d3965)" color="light-dark(#4741a9, #d9d6ff)" border-radius=6
+                        button "Save note" id=`note-${page}` press=saveNote aria-keyshortcuts="Control+Shift+S" testId="note" width=80 height=32 appearance="none" display="flex" align-items="center" justify-content="center" font-size=14 font-weight=600 background-color="light-dark(#eeedff, #3d3965)" color="light-dark(#4741a9, #d9d6ff)" border-radius=6
+                        button (formatted ? "Copy source" : "Copy text") id=`copy-${page}` press=copy aria-keyshortcuts="Control+C" testId="copy" width=96 height=32 appearance="none" display="flex" align-items="center" justify-content="center" font-size=14 font-weight=600 background-color="light-dark(#514ab7, #c4bffe)" color="light-dark(#ffffff, #201c48)" border-radius=6
                     if picture == 0:
-                      for number in [chosen.number] key=number:
-                        scroll flex=1 min-height=0 width="100%" padding=6 box-sizing="border-box" tabindex=0 aria-label=`${chosen.author}, message ${number}` testId="detail":
-                          text chosen.body color="light-dark(#252942, #efeff5)" font-size=16 white-space="pre-wrap" testId="body"
+                      if occurrences > 0:
+                        column width="100%" gap=4 padding=10 box-sizing="border-box" flex-shrink=0 border-radius=6 background-color="light-dark(#fff3d8, #47371f)":
+                          row align-items="center" gap=6 height=26:
+                            text (canLocate ? `Line ${activeLine + 1}` : "In this message") testId="match-place" white-space="nowrap" overflow="hidden" text-overflow="ellipsis" font-size=13 font-weight=600 color="light-dark(#75420d, #ffe3ad)" flex=1
+                            if canLocate:
+                              button (locating ? "From top" : "Read here") press=readHere aria-label=(locating ? "Read message from the top" : "Read from the matching line") testId="read-here" height=26 width=84 appearance="none" display="flex" align-items="center" justify-content="center" font-size=14 font-weight=600 background-color="light-dark(#ffe3ad, #75420d)" color="light-dark(#633805, #fff4db)" border-radius=5
+                            text `${hit + 1} of ${occurrences}` testId="hit-count" font-size=13 color="light-dark(#75420d, #ffe3ad)"
+                            if occurrences > 1:
+                              button "Next" press=nextHit testId="next-hit" aria-label="Next match in this message" height=26 width=54 appearance="none" display="flex" align-items="center" justify-content="center" font-size=14 font-weight=600 background-color="light-dark(#75420d, #ffe3ad)" color="light-dark(#ffffff, #47371f)" border-radius=5
+                          text excerpt testId="passage" width="100%" font-size=15 white-space="nowrap" overflow="hidden" text-overflow="ellipsis" color="light-dark(#432809, #fff4db)"
+                      for revision in [page] key=revision:
+                        if locating:
+                          list id="passage-lines" testId="detail" tabindex=0 aria-label=`${chosen.author}, message ${chosen.number}, match on line ${activeLine + 1}` virtualized=true listStyle="none" estimated-item-height=24 flex=1 min-height=0 width="100%":
+                            for line, i in messageLines(chosen.body) key=i:
+                              row min-height=24 width="100%" padding="1px 6px" box-sizing="border-box" background-color=(i == activeLine ? "light-dark(#ffe3ad, #75420d)" : "light-dark(#ffffff, #242633)"):
+                                text line testId=(i == activeLine ? "matched-line" : `source-${i}`) flex=1 min-width=0 font-size=16 white-space="pre-wrap" color="light-dark(#252942, #efeff5)"
+                        else:
+                          scroll flex=1 min-height=0 width="100%" padding=6 box-sizing="border-box" tabindex=0 aria-label=`${chosen.author}, message ${chosen.number}` testId="detail":
+                            if formatted:
+                              text chosen.body markup="markdown" color="light-dark(#252942, #efeff5)" font-size=16 white-space="pre-wrap" testId="body"
+                            else:
+                              text chosen.body color="light-dark(#252942, #efeff5)" font-size=16 white-space="pre-wrap" testId="body"
                     else:
                       column flex=1 min-height=0 width="100%" gap=8:
-                        row align-items="center" gap=8 height=22 flex-shrink=0:
+                        row align-items="center" gap=8 height=28 flex-shrink=0:
                           text `Image ${picture} of ${chosen.images.length}` flex=1 font-size=14 font-weight=600 color="light-dark(#4741a9, #cec7ff)" testId="image-index"
                           if !pending(photo) && !failed(photo):
                             text `${photo.width} × ${photo.height}` font-size=13 color="light-dark(#545870, #c4c6dc)" testId="dimensions"
+                          if expanded || (!pending(photo) && !failed(photo)):
+                            button (expanded ? "Show list" : "Expand") press=resizeImage id=`size-${chosen.number}-${picture}-${expanded ? "wide" : "small"}` aria-label=(expanded ? "Show message list" : "Expand image") aria-keyshortcuts="Control+E" testId="size" height=28 width=92 appearance="none" display="flex" align-items="center" justify-content="center" font-size=13 font-weight=600 border-radius=6 background-color="light-dark(#edecfe, #37345f)" color="light-dark(#4840bd, #e9e7ff)"
                         if pending(photo):
                           text "Opening image…" color="light-dark(#454960, #c5c9df)"
                         else:
@@ -188,8 +390,10 @@ component Chat:
                     row height=28 align-items="center" flex-shrink=0 gap=10:
                       box display="flex" width=114 height=28 align-items="center" justify-content="center" border-radius=6 tabindex=0 testId="selection" aria-label=`${chosen.author}, message ${chosen.number}` background-color="light-dark(#ebeaf8, #34324b)":
                         text `${chosen.number} of ${thread.messages.length}` font-size=13 font-weight=600 color="light-dark(#454565, #eceafc)" testId="position"
+                      if picture == 0:
+                        button (starred ? "Unstar" : "Star") id=`star-${chosen.number}-${starred ? "on" : "off"}` press=toggleStar aria-keyshortcuts="Control+D" aria-label=(starred ? `Unstar message ${chosen.number}` : `Star message ${chosen.number} in this window`) testId="star" width=66 height=28 appearance="none" display="flex" align-items="center" justify-content="center" font-size=14 font-weight=600 border-radius=6 color="light-dark(#684210, #ffdc93)" background-color=(starred ? "light-dark(#ffe1a1, #583b18)" : "light-dark(#fff3d6, #3d321f)")
                       if chosen.images.length == 0:
-                        text "↑ ↓  Select · PgUp PgDn  Read" flex=1 font-size=13 color="light-dark(#545870, #c4c6dc)" white-space="nowrap" overflow="hidden" text-overflow="ellipsis"
+                        text (occurrences > 0 ? "F3 next · Shift+F3 back" : "↑ ↓ Select · PgUp PgDn") flex=1 font-size=13 color="light-dark(#545870, #c4c6dc)" white-space="nowrap" overflow="hidden" text-overflow="ellipsis"
                       else:
                         if picture > 0:
                           button "Back to text" press=closeImage testId="hide-image" flex=1 height=28 appearance="none" display="flex" align-items="center" justify-content="center" font-size=13 font-weight=600 background-color="light-dark(#eeedff, #3d3965)" color="light-dark(#4741a9, #d9d6ff)" border-radius=6

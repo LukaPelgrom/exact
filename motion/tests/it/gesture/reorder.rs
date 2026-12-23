@@ -75,6 +75,76 @@ fn commits(evs: &[GestureProgramEvent]) -> Vec<GestureCommit> {
 }
 
 #[test]
+fn lifted_row_crosses_half_a_row_plus_hysteresis_in_either_direction() {
+    // Crossing either 74-point neighbor takes 37 points plus 5 of hysteresis,
+    // even when the lifted row is shorter.
+    for (height, delta, before) in [
+        (74., -44., Some("b")),
+        (74., -30., None),
+        (74., 30., None),
+        (74., 44., Some("e")),
+        (34., -43., Some("b")),
+        (34., -41., None),
+        (34., 41., None),
+        (34., 43., Some("e")),
+    ] {
+        let mut engine = Engine::new();
+        let mut reorder = ReorderSession::new();
+        let (mut list, handles) = make_list(
+            10,
+            "rows",
+            None,
+            0.,
+            0.,
+            320.,
+            370.,
+            0.,
+            5,
+            0..5,
+            74.,
+            100,
+            200,
+            &["a", "b", "c", "d", "e"],
+        );
+        list.slots[2].height = height;
+        for slot in &mut list.slots[3..] {
+            slot.y += height - 74.;
+        }
+        list.content_extent += height - 74.;
+        let start = list.slots[2].y + height / 2.;
+        reorder.sync_lists(vec![list], handles, &mut engine, 0.);
+        reorder.step_pointer_root(
+            1,
+            PointerPhase::Down,
+            20.,
+            start,
+            0.,
+            &[202],
+            8.,
+            &mut engine,
+        );
+        let y = start + delta;
+        reorder.step_pointer_root(1, PointerPhase::Move, 20., y, 0.05, &[], 8., &mut engine);
+        let (_, events) =
+            reorder.step_pointer_root(1, PointerPhase::Up, 20., y, 0.1, &[], 8., &mut engine);
+        let expected = before.map(|key| GestureCommit {
+            node: 10,
+            kind: GestureCommitKind::ReorderDrop(Box::new(ReorderDropCommit {
+                item_key: "c".into(),
+                before_key: Some(key.into()),
+                from_list_id: "rows".into(),
+                to_list_id: "rows".into(),
+            })),
+        });
+        assert_eq!(
+            commits(&events),
+            expected.as_slice(),
+            "height {height}, drag by {delta}"
+        );
+    }
+}
+
+#[test]
 fn seeded_single_list_reorder_hysteresis_swipe_isolation_and_hold_snap() {
     let mut engine = Engine::new();
     let mut rt = GestureRuntime::new();
@@ -135,8 +205,7 @@ fn seeded_single_list_reorder_hysteresis_swipe_isolation_and_hold_snap() {
     assert!(!claimed);
     assert_eq!(rt.reorder().phase(), ReorderPhase::Idle);
 
-    // 2. Vertical drag of row 0 ("a", y=100..156, center=128) downward past row 1 ("b", mid=84)
-    //    and row 2 ("c", mid=140):
+    // Drag "a" from its center at screen y=128 past "b" and "c".
     rt.reorder_mut().step_pointer_root(
         1,
         PointerPhase::Down,
@@ -161,14 +230,13 @@ fn seeded_single_list_reorder_hysteresis_swipe_isolation_and_hold_snap() {
     assert_eq!(rt.reorder().phase(), ReorderPhase::Dragging);
     assert!(!evs.is_empty(), "expected lift haptic");
 
-    // Hysteresis check: moving to content_y = 85 (just 1px past b's midpoint 84, inside 5px hysteresis)
-    // must NOT flip gap yet!
+    // At content y=57 the center is one point past the first boundary, inside the five-point band.
     let (h_evs, count, _, _) = allocations::measure(|| {
         let (_, events) = rt.reorder_mut().step_pointer_root(
             1,
             PointerPhase::Move,
             20.0,
-            185.0,
+            157.0,
             0.14,
             &[],
             8.0,
@@ -183,8 +251,7 @@ fn seeded_single_list_reorder_hysteresis_swipe_isolation_and_hold_snap() {
         "hysteresis must suppress 1px midpoint jitter"
     );
 
-    // Move clearly past row 2 ("c", mid=140 + 5 = 145 -> screen y = 250 -> content_y = 150)
-    // so target_before_key becomes Some("d") and rows 101 ("b") & 102 ("c") displace by -56!
+    // At content y=150 the gap is before "d". Both "b" and "c" move up 56 points.
     let (_, m_evs) = rt.reorder_mut().step_pointer_root(
         1,
         PointerPhase::Move,
@@ -1221,7 +1288,7 @@ fn virtualized_source_uses_its_known_successor_after_an_index_shift() {
         );
         reorder.sync_lists(vec![next], more, &mut engine, 0.06);
         let (_, events) =
-            reorder.step_pointer_root(1, PointerPhase::Up, 20., 10., 0.08, &[], 8., &mut engine);
+            reorder.step_pointer_root(1, PointerPhase::Up, 20., -10., 0.08, &[], 8., &mut engine);
         assert_eq!(
             commits(&events).len(),
             expected,
@@ -1387,107 +1454,6 @@ fn uncommitted_returns_use_the_measured_source_after_parent_motion() {
     }
 }
 
-#[test]
-fn screen_reader_moves_only_offer_and_commit_known_gaps() {
-    fn payload(event: GestureProgramEvent) -> String {
-        let GestureProgramEvent::Commit(commit) = event else {
-            panic!("expected a reorder commit");
-        };
-        commit.format_payload()
-    }
-
-    use ReorderStepAction::{MoveDown, MoveToList, MoveUp};
-    let mut engine = Engine::new();
-    let mut rt = GestureRuntime::new();
-    let reorder = rt.reorder_mut();
-    let (source, handles) = make_list(
-        10,
-        "tasks",
-        Some("work"),
-        0.,
-        0.,
-        320.,
-        200.,
-        0.,
-        4,
-        0..4,
-        50.,
-        100,
-        200,
-        &["a", "b", "c", "d"],
-    );
-    let (dest, _) = make_list(
-        11,
-        "done",
-        Some("work"),
-        320.,
-        0.,
-        320.,
-        200.,
-        0.,
-        3,
-        0..3,
-        50.,
-        300,
-        400,
-        &["e", "f", "g"],
-    );
-    for (count, window, expected) in [
-        (3, 0..3, Some(r#"["b",null,"tasks","done"]"#)),
-        (3, 0..0, None),
-        (3, 1..2, Some(r#"["b","f","tasks","done"]"#)),
-        (0, 0..0, Some(r#"["b",null,"tasks","done"]"#)),
-    ] {
-        let mut target = dest.clone();
-        target.total_count = count;
-        target.slots = dest.slots[window].to_vec();
-        reorder.sync_lists(
-            vec![source.clone(), target],
-            handles.clone(),
-            &mut engine,
-            0.,
-        );
-        let offered = reorder.available_actions(201).target_lists;
-        let event = reorder.step_action(201, MoveToList(11), 0., &mut engine);
-        let actual = event.map(payload);
-        assert_eq!(
-            actual.as_deref(),
-            expected,
-            "unmounted destination became an append"
-        );
-        assert_eq!(
-            offered.iter().map(|(id, _)| *id).next(),
-            expected.map(|_| 11)
-        );
-    }
-    for (mounted, up, down) in [
-        (&[0, 1, 2, 3][..], true, true),
-        (&[1, 2][..], false, false),
-        (&[0, 1, 3][..], true, false),
-        (&[1, 2, 3][..], false, true),
-    ] {
-        let mut list = source.clone();
-        list.slots.retain(|s| mounted.contains(&s.logical_index));
-        reorder.sync_lists(vec![list], handles.clone(), &mut engine, 0.);
-        let actions = reorder.available_actions(201);
-        assert_eq!(
-            (actions.can_move_up, actions.can_move_down),
-            (up, down),
-            "mounted {mounted:?}"
-        );
-        for (action, expected) in [
-            (MoveUp, up.then_some(r#"["b","a","tasks","tasks"]"#)),
-            (MoveDown, down.then_some(r#"["b","d","tasks","tasks"]"#)),
-        ] {
-            let event = reorder.step_action(201, action, 0., &mut engine);
-            assert_eq!(
-                event.map(payload).as_deref(),
-                expected,
-                "{action:?} with {mounted:?}"
-            );
-        }
-    }
-}
-
+mod actions;
 mod clipping;
 mod landing;

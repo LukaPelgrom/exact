@@ -64,9 +64,7 @@ fn command(op: Op, args: [f64; 6]) -> String {
 
 /// The ordinary scene publisher cannot yet supply a drawing for these nodes.
 pub fn check_plan(plan: &exact_plan::Plan) -> Result<(), String> {
-    if exact_scene::Kind::Canvas.presented(exact_scene::Host::Uikit) {
-        return Ok(());
-    }
+    return_if!(exact_scene::Kind::Canvas.presented(exact_scene::Host::Uikit) => Ok(()));
     let refusals = plan
         .nodes
         .iter()
@@ -80,9 +78,7 @@ pub fn check_plan(plan: &exact_plan::Plan) -> Result<(), String> {
             None => format!("without a surface on plan node {site}"),
         })
         .collect::<Vec<_>>();
-    if refusals.is_empty() {
-        return Ok(());
-    }
+    return_if!(refusals.is_empty() => Ok(()));
     Err(format!(
         "UIKit cannot present Canvas {}. Remove these nodes or use a host that presents their surfaces.",
         refusals.join(", ")

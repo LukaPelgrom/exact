@@ -100,6 +100,14 @@ function observe() {
   };
   globalThis.probe = {
     by, press, faults, errors, snapshot,
+    watchReports() {
+      const report = console.error;
+      probe.reported = [];
+      console.error = (...args) => {
+        probe.reported.push(args.map(arg => arg instanceof Error ? arg.message : arg));
+        report(...args);
+      };
+    },
     onCountWrite(change) {
       // The binding graph's patcher writes the text node's data; the plain patcher, the element's textContent.
       const count = by('count');
@@ -140,6 +148,8 @@ async function draft(page, scrollTop = 37) {
 const settled = page => page.evaluate(() => new Promise(resolve =>
   requestAnimationFrame(() => requestAnimationFrame(resolve))));
 const press = (page, id) => page.evaluate(id => probe.press(id), id);
+const refusalReports = (mode, reason) =>
+  mode === 'development' ? [['exact: refused turn, changes undone.', reason]] : [];
 function developmentVerdict(mode, observed, expected) {
   if (mode === 'development') expect(observed).toBe(expected);
 }
@@ -228,10 +238,13 @@ async function showPopover(page) {
 add('preparation refusal control', 'interaction', async (page, url, mode) => {
   await ready(page, url);
   const before = await draft(page);
+  await page.evaluate(() => probe.watchReports());
   const verdict = await press(page, 'invalid');
   developmentVerdict(mode, verdict, 'CommitRefused');
   const after = await page.evaluate(() => probe.snapshot());
   const recovery = await recover(page, before);
+  expect(await page.evaluate(() => probe.reported)).toEqual(
+    refusalReports(mode, 'NonFiniteValue { name: "count" }'));
   return {before, after, extra: {recovery: recovery.fromSavedCount}, detail: {verdict, recovery}};
 });
 
@@ -1047,7 +1060,7 @@ for (const fixture of ['delivery', 'scalar-delivery']) {
     await ready(page, url);
     await draft(page);
     const before = await page.evaluate(() => {
-      const set = Map.prototype.set, report = console.error, fetch = window.fetch, then = Promise.prototype.then;
+      const set = Map.prototype.set, fetch = window.fetch, then = Promise.prototype.then;
       const deliveries = new WeakSet();
       window.fetch = function (address, ...args) {
         const pending = fetch.call(this, address, ...args);
@@ -1067,14 +1080,10 @@ for (const fixture of ['delivery', 'scalar-delivery']) {
         return next;
       };
       probe.cache = [];
-      probe.reported = [];
+      probe.watchReports();
       Map.prototype.set = function (key, entry) {
         if (entry?.value?.attrs?.['data-testid'] === 'failed') probe.cache.push({map: this, key, entry});
         return set.call(this, key, entry);
-      };
-      console.error = function (error, ...rest) {
-        probe.reported.push(error?.message ?? String(error));
-        return report.call(this, error, ...rest);
       };
       const verdict = probe.press('request');
       return {verdict, snapshot: probe.snapshot()};
@@ -1091,7 +1100,7 @@ for (const fixture of ['delivery', 'scalar-delivery']) {
       verdict: probe.deliveryVerdict,
       exposedVerdict: document.body.exact?.verdict ?? null,
     }));
-    expect(outcome.errors).toEqual(['RangeCount']);
+    expect(outcome.errors).toEqual([...refusalReports(mode, 'RangeCount'), ['RangeCount']]);
     expect(['CommitRefused', 'Accepted']).toContain(outcome.verdict);
     developmentVerdict(mode, outcome.exposedVerdict, outcome.verdict);
     const after = await page.evaluate(() => probe.snapshot());

@@ -46,15 +46,11 @@ fn check_tree(root: &Path, dir: &Path, version: Option<&str>) -> Result<(), Stri
             mac_framework_alias(&path)?;
             continue;
         }
-        if matches!(
+        reject_if!(matches!(
             path.extension().and_then(|ext| ext.to_str()),
             Some("framework" | "dylib" | "appex" | "xpc" | "app")
-        ) {
-            return Err(format!(
-                "nested component {} must be a separate SDK input",
-                path.display()
-            ));
-        }
+        ) =>
+            format!("nested component {} must be a separate SDK input", path.display()));
         if path.is_dir() {
             check_tree(root, &path, version)?;
         } else if !path.is_file() {
@@ -103,9 +99,7 @@ impl<'a> Framework<'a> {
         fs::File::open(&binary)
             .and_then(|mut f| f.read_exact(&mut prefix))
             .map_err(|e| format!("{}: {e}", binary.display()))?;
-        if &prefix == b"!<arch>\n" {
-            return Ok(None);
-        }
+        return_if!(&prefix == b"!<arch>\n" => Ok(None));
         let input = binary.to_str().ok_or("non-UTF-8 framework path")?;
         let arches = tool(&["lipo", "-archs", input])?;
         reject_if!(!arches.split_whitespace().any(|a| a == arch) =>
@@ -168,14 +162,12 @@ impl<'a> Framework<'a> {
         )
         .map_err(|e| format!("{e:?}"))?;
         let info: serde_json::Value = serde_json::from_str(&info).map_err(|e| e.to_string())?;
-        if info["CFBundleExecutable"] != name
+        reject_if!(info["CFBundleExecutable"] != name
             || info["CFBundlePackageType"] != "FMWK"
             || info["CFBundleIdentifier"]
                 .as_str()
-                .is_none_or(str::is_empty)
-        {
-            return Err(format!("expected CFBundleExecutable {name}, CFBundlePackageType FMWK and a bundle identifier"));
-        }
+                .is_none_or(str::is_empty) =>
+            format!("expected CFBundleExecutable {name}, CFBundlePackageType FMWK and a bundle identifier"));
         Ok(Some(Self {
             path,
             name,

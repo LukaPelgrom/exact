@@ -3,6 +3,9 @@
 //! Client `ComponentDef` island state preservation + graceful fallback degradation,
 //! reorder/drop/cancel `actor_v2` streams, offline `keep` cache, and hard profile isolation.
 
+#[path = "../../../layout/api/tests/support/allocations.rs"]
+mod allocations;
+
 use exact_core::sub_arena::{SubArenaId, SubArenaQuota, SubArenaTable};
 use exact_core::CoreSession;
 use exact_sdui_host::{RemoteRegion, WidgetHost, WidgetRegion};
@@ -299,13 +302,13 @@ fn seeded_push_hub_resumable_catchup_keepalives_and_slow_subscriber_eviction_hol
     hub.send_keepalive("feed");
     let live_msg = sub_cold.rx.try_recv().unwrap();
     let ping_msg = sub_cold.rx.try_recv().unwrap();
-    assert_eq!(ping_msg, KEEPALIVE_PING);
+    assert_eq!(ping_msg[..], KEEPALIVE_PING);
     let (applied, keepalives) = remote
         .feed_push_chunk(
             &mut host.session,
             &mut host.arenas,
             1,
-            &[live_msg.as_slice(), ping_msg.as_slice()].concat(),
+            &[&live_msg[..], &ping_msg[..]].concat(),
         )
         .unwrap();
     assert_eq!((applied, keepalives), (1, 1));
@@ -333,6 +336,172 @@ fn seeded_push_hub_resumable_catchup_keepalives_and_slow_subscriber_eviction_hol
         hub.subscriber_count("feed") < before,
         "saturated slow subscriber must be evicted cleanly"
     );
+}
+
+/// A screen of `rows` long fixed texts and 80 named slots, `s0` to `s79`.
+fn push_screen(rows: usize) -> exact_sdui_server::CompiledScreen {
+    use exact_sdui_server::{ScreenTemplate, StyleSpec};
+
+    let mut screen = ScreenTemplate::new("push", "Push", 1);
+    screen.column(StyleSpec::default(), |col| {
+        for _ in 0..rows {
+            col.text(StyleSpec::default(), "x".repeat(1_000));
+        }
+        for i in 0..80 {
+            col.slot_text(format!("s{i}"), StyleSpec::default(), "-");
+        }
+    });
+    screen.compile(1).unwrap()
+}
+
+/// Set every named slot to `value`, in two updates because one patches at most 64 slots.
+fn fill_slots(hub: &exact_sdui_server::PushHub, value: &str) {
+    for half in [0..40, 40..80] {
+        let names: Vec<String> = half.map(|i| format!("s{i}")).collect();
+        let updates: Vec<_> = names
+            .iter()
+            .map(|name| (name.as_str(), ScalarValue::Str(value.into())))
+            .collect();
+        hub.update_session("feed", &updates).unwrap();
+    }
+}
+
+#[test]
+fn seeded_push_update_allocates_the_same_for_every_subscriber_count() {
+    use allocations::measure;
+    use exact_sdui_server::{PushHub, ScreenSession};
+    use exact_sdui_wire::{encode_stream_frame, KEEPALIVE_PING};
+
+    let publish = |subscribers: usize| {
+        let hub = PushHub::with_epoch(1);
+        let screen = push_screen(1);
+        let skeleton = screen.skeleton_id;
+        hub.attach_session("feed", ScreenSession::new(screen));
+        let (_, idle_allocations, _, _) = measure(|| hub.send_keepalive("feed"));
+        assert_eq!(idle_allocations, 0);
+        let subs: Vec<_> = (0..subscribers)
+            .map(|_| hub.subscribe("feed", None, None, 0))
+            .collect();
+        let update = [("s0", ScalarValue::Str("v".repeat(1_000)))];
+        let (sent, count, bytes, _) = measure(|| {
+            let sent = hub.update_session("feed", &update).unwrap().1;
+            hub.send_keepalive("feed");
+            sent
+        });
+        let framed = encode_stream_frame(&sent.unwrap().1);
+        let kept = hub.subscribe("feed", Some(1), Some(skeleton), 0);
+        for sub in &subs {
+            let live = sub.rx.try_recv().unwrap();
+            assert_eq!(live[..], framed[..]);
+            assert_eq!(live.as_ptr(), kept.catchup_frames[0].as_ptr());
+            assert_eq!(sub.rx.try_recv().unwrap()[..], KEEPALIVE_PING);
+        }
+        (count, bytes)
+    };
+    assert_eq!(publish(64), publish(1));
+}
+
+#[test]
+fn seeded_push_catchup_shares_the_screen_and_changed_values() {
+    use allocations::measure;
+    use exact_sdui_server::{PushHub, ScreenSession};
+
+    let join = |rows: usize, value: &str| {
+        let hub = PushHub::with_epoch(1);
+        let screen = push_screen(rows);
+        let skeleton = screen.skeleton_id;
+        hub.attach_session("feed", ScreenSession::new(screen));
+        fill_slots(&hub, value);
+        let first = hub.subscribe("feed", None, None, 0);
+        assert_eq!(first.catchup_frames.len(), 5);
+        let (cold, cold_count, cold_bytes, _) = measure(|| hub.subscribe("feed", None, None, 0));
+        assert_eq!(cold.catchup_frames, first.catchup_frames);
+        for (frame, shared) in cold.catchup_frames.iter().zip(&first.catchup_frames) {
+            assert_eq!(frame.as_ptr(), shared.as_ptr());
+        }
+        let (stream, stream_count, stream_bytes, _) =
+            measure(|| hub.snapshot_stream_for_channel("feed", None, None, None, None));
+        let own_bytes = stream_bytes - stream.unwrap().1.len();
+        let (resumed, resume_count, resume_bytes, _) =
+            measure(|| hub.subscribe("feed", Some(1), Some(skeleton), 0));
+        assert_eq!(resumed.catchup_frames.len(), 2);
+        [
+            (cold_count, cold_bytes),
+            (resume_count, resume_bytes),
+            (stream_count, own_bytes),
+        ]
+    };
+    assert_eq!(join(200, &"v".repeat(1_000)), join(1, "v"));
+}
+
+#[test]
+fn seeded_push_checkpoint_follows_every_later_update() {
+    use exact_sdui_server::{PushHub, ScreenSession};
+
+    let screen = push_screen(1);
+    let id = screen.skeleton_id;
+    let hub = PushHub::with_epoch(1);
+    hub.attach_session("feed", ScreenSession::new(screen.clone()));
+    let set = |slot: &str, value: &str| {
+        hub.update_session("feed", &[(slot, ScalarValue::Str(value.into()))])
+            .map(|(_, sent)| sent.is_some())
+            .map_err(|e| e.code)
+    };
+    let delta = |seq, slots: &[(&str, &str)]| {
+        let patches = slots
+            .iter()
+            .map(|&(slot, value)| (screen.slots[slot], ScalarValue::Str(value.into())))
+            .collect();
+        ScreenBuilder::encode_slot_delta(id, seq, patches)
+    };
+    let cold = |channel| hub.subscribe(channel, None, None, 0).catchup_frames;
+    let check = |seq, slots: &[(&str, &str)]| {
+        let expected = screen.encode_stream_with_deltas(&[delta(seq, slots)]);
+        let frames = cold("feed");
+        assert_eq!(frames.concat(), expected);
+        let stream = hub.snapshot_stream_for_channel("feed", None, None, None, None);
+        assert_eq!(stream.unwrap().1, expected);
+        frames
+    };
+
+    assert_eq!(cold("feed").concat(), screen.stream_bytes);
+    assert_eq!(set("s0", "one"), Ok(true));
+    check(1, &[("s0", "one")]);
+    assert_eq!(set("s79", "two"), Ok(true));
+    let both = [("s0", "one"), ("s79", "two")];
+    let cached = check(2, &both);
+    assert_eq!(set("s79", "two"), Ok(false));
+    assert_eq!(check(2, &both)[2].as_ptr(), cached[2].as_ptr());
+    assert_eq!(set("missing", "three"), Err("UNKNOWN_SLOT"));
+    assert_eq!(check(2, &both)[2].as_ptr(), cached[2].as_ptr());
+    assert_eq!(set("s0", "-"), Ok(true));
+    check(3, &[("s79", "two")]);
+    assert_eq!(set("s79", "-"), Ok(true));
+    check(4, &[]);
+
+    hub.publish_skeleton("legacy", id, 0, &screen.init_bytes, &screen.skeleton_bytes);
+    let patches = (0..64)
+        .map(|i| {
+            (
+                screen.slots[&format!("s{i}")],
+                ScalarValue::Str("one".into()),
+            )
+        })
+        .collect();
+    let first = ScreenBuilder::encode_slot_delta(id, u64::MAX - 1, patches);
+    let last = delta(u64::MAX, &[("s79", "two")]);
+    assert!(hub.publish_delta("legacy", id, u64::MAX - 1, &first));
+    assert_eq!(cold("legacy").len(), 4);
+    assert!(hub.publish_delta("legacy", id, u64::MAX, &last));
+    let cached = cold("legacy");
+    let refused = delta(u64::MAX, &[("s79", "again")]);
+    assert!(!hub.publish_delta("legacy", id, u64::MAX, &refused));
+    let current = cold("legacy");
+    assert_eq!(
+        current.concat(),
+        screen.encode_stream_with_deltas(&[first, last])
+    );
+    assert_eq!(current[3].as_ptr(), cached[3].as_ptr());
 }
 
 #[test]

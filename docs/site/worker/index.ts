@@ -2,13 +2,15 @@ import { site } from '../constants/site.ts';
 import { type AnalyticsEnv, collect, EVENT_PATH } from './analytics.ts';
 import { ask, ASK_PATH } from './ask.ts';
 import { MCP_PATH, SERVER_CARD_PATH, serveMcp, serveServerCard } from './mcp.ts';
+import { type Assets, pageRedirects, withRedirects } from './redirects.ts';
 
 // The Pages worker (dist.pages/_worker.js, which tools/pages.ts bundles from this file with the build's page
 // paths). It serves a page's Markdown when requested, and also offers it at the page's own path to a chat
-// fetcher. A missing page or file can return 404.md or a JSON 404. It forwards the events assets/analytics.js
-// posts (analytics.ts). _routes.json keeps the site's other files away from it.
+// fetcher. A missing page or file can return 404.md or a JSON 404. It redirects a moved page and a page's path with
+// a trailing slash (redirects.ts), and forwards the events assets/analytics.js posts (analytics.ts). _routes.json
+// keeps the site's other files away from it.
 
-export type Env = AnalyticsEnv & { ASSETS: { fetch(request: Request): Promise<Response> } };
+export type Env = AnalyticsEnv & { ASSETS: Assets };
 
 const HOST = site.origin && new URL(site.origin).host;
 const MARKDOWN = 'text/markdown; charset=utf-8';
@@ -71,7 +73,7 @@ async function withBody(page: Response, request: Request, status: number, type: 
   return new Response(request.method === 'HEAD' ? null : body, { status, headers });
 }
 
-async function answer(request: Request, env: Env, url: URL, paths: ReadonlySet<string>): Promise<Response> {
+async function answer(request: Request, env: Pick<Env, 'ASSETS'>, url: URL, paths: ReadonlySet<string>): Promise<Response> {
   const canonical = paths.has(url.pathname);
   const asset = (pathname: string) => {
     const next = new URL(url);
@@ -140,6 +142,7 @@ async function answer(request: Request, env: Env, url: URL, paths: ReadonlySet<s
 
 export default function createWorker(pagePaths: readonly string[], archivedIds: readonly string[] = []) {
   const paths = new Set(pagePaths);
+  const targets = pageRedirects(pagePaths);
   const isArchived = (pathname: string) =>
     archivedIds.some(id => pathname === `/docs/${id}` || pathname === `/docs/${id}.md` || pathname.startsWith(`/docs/${id}/`));
   return {
@@ -149,7 +152,7 @@ export default function createWorker(pagePaths: readonly string[], archivedIds: 
         : url.pathname === ASK_PATH ? await ask(request, url, ctx)
         : url.pathname === MCP_PATH ? await serveMcp(request, url, env.ASSETS, paths, ctx)
         : url.pathname === SERVER_CARD_PATH ? await serveServerCard(request, url)
-        : await answer(request, env, url, paths);
+        : await answer(request, { ASSETS: withRedirects(env.ASSETS, targets) }, url, paths);
       const noindex = url.host !== HOST || isArchived(url.pathname);
       return noindex ? withHeaders(response, response.status, { 'X-Robots-Tag': 'noindex' }) : response;
     },

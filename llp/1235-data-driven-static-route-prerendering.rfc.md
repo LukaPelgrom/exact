@@ -62,7 +62,7 @@ Extend the route `pages=` clause on a single-parameter route (`:param`) to admit
   - Must not contain duplicates (after canonical URL encoding and NFD case-folding matching `web/src/output.rs::folded`; refused with `route-pages-duplicate`).
   - Check declaration order against the evaluated lists so a closed pattern shadows only its listed paths.
   - Each output path belongs to one route. A collision with a literal route, a literal redirect, or another enumerated page is refused with `route-pages-collision`.
-  - Must fit within the build page budget (`MAX_STATIC_PAGES = 4_096` per route, `16_384` total per app; refused with `route-pages-limit`).
+  - All static `pages=` lists share a budget of 32,768 entries per app. Each entry adds one document regardless of how the author groups the routes. One route can use the full budget, which fits `range(32768).map(...)` within the evaluator's 65,536 list steps. Literal routes do not count. The compiler reports `route-pages-limit` on the first list that takes the total over the limit. From there it checks each list that fits on its own for invalid segments, type errors and duplicates.
 
 Open route patterns in the same app must remain disjoint under their declared parameter types, including when an enumerated route emits zero pages. A conflict identifies the later open route.
 
@@ -103,7 +103,8 @@ Note on `LLP 1230` sequencing: all new `LLP 1235` code in `web/` goes strictly t
      - When `routes.json` is emitted, emit concrete exact-URL rows (`{"url": "/articles/layout-solvers", "document": "articles/layout-solvers/index.html"}`) and **omit** any wildcard pattern row for that route.
    - **Pure-static site fast path (`literal_documents`):**
      - Update `web/src/routes.rs::enabled(&plan)` so a route with `render == RenderPolicy::Build && plan.route_static_pages(r).is_some()` does **not** by itself trigger the pattern-shell runtime.
-     - When an app has only literal `render=build` routes, `notfound render=build`, and static `render=build pages="@static"` routes — with no client state, handlers, timers, resources, or URL query inputs — the entire multi-article site compiles through `literal_documents`, emitting `index.html`, `articles/<slug>/index.html`, and `404.html` with **0 B of JavaScript on every page**.
+     - When an app has only literal `render=build` routes, `notfound render=build`, and static `render=build pages="@static"` routes — with no client state, handlers, timers, resources, or live URL inputs — the entire multi-article site compiles through `literal_documents`, emitting `index.html`, `articles/<slug>/index.html`, and `404.html` with **0 B of JavaScript on every page**.
+     - A live read such as `top(nav).url` needs the slug list in the browser. On a stateless site eligible for shared scripts, documents with the same URL reader load one content-hashed script. Each document still contains its own rendered text.
 
 2. **Mixed static + interactive sites (honest scoping):**
    - **Wave 1 (this RFC):**

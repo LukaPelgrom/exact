@@ -139,8 +139,8 @@ impl mesh_windows::Index for Grid {
                 return None;
             }
         }
-        for (i, t) in triangles.chunks_exact(2).enumerate() {
-            if t != cell_triangles(nx, i as u32 % nx, i as u32 / nx) {
+        for (i, t) in triangles.as_chunks::<2>().0.iter().enumerate() {
+            if *t != cell_triangles(nx, i as u32 % nx, i as u32 / nx) {
                 return None;
             }
         }

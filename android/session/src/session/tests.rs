@@ -570,3 +570,22 @@ fn quiet_presses(app: &Arc<App>, retained: usize) {
         );
     }
 }
+
+#[test]
+fn seeded_sessions_share_the_decoded_plan_until_the_last_close() {
+    let app = app(8);
+    let plan = Arc::downgrade(&app.plan);
+    let start = |id| {
+        Boot::from_product::<true, true, { u32::MAX }>(&app, CORE_LINKS, id, VIEWPORT, Measured)
+    };
+    let first = start(17);
+    let second = start(18);
+    let references = plan.strong_count();
+    assert!(references >= 3);
+    crate::app_destroy(app);
+    assert_eq!(plan.strong_count(), references - 1);
+    drop(first);
+    assert!((1..references - 1).contains(&plan.strong_count()));
+    drop(second);
+    assert!(plan.upgrade().is_none());
+}

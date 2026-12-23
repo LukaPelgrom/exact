@@ -299,6 +299,8 @@ define_style_names! {
     ("-exact-hit-slop-left", "exact LLP 1061", AttrTarget::Styles(&[StyleId::HitSlopLeft])),
     // A content owner's clearance of its chrome, per edge (LLP 1123 D4), and
     // the safe area where a box is, as an author sets it (D9).
+    ("-exact-additional-safe-area", "exact LLP 1123 D11", AttrTarget::Styles(&[StyleId::SafeArea])),
+    ("-exact-safe-area-padding", "exact LLP 1123 D11", AttrTarget::Styles(&[StyleId::SafeArea])),
     ("-exact-safe-area-ignore", "exact LLP 1263.001 D2", AttrTarget::Styles(&[StyleId::SafeArea])),
     ("-exact-safe-area", "exact LLP 1123 D4", AttrTarget::Styles(&[StyleId::SafeArea])),
     ("--exact-safe-area-inset-top", "exact LLP 1123 D9", AttrTarget::Styles(&[StyleId::LocalInsetTop])),

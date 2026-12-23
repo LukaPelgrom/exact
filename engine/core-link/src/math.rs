@@ -351,47 +351,25 @@ pub(crate) fn reads_env(ops: &[MathOp]) -> bool {
 
 /// Format one `MathOp` as a valid Rust expression assuming `exact_core_layout::math::{MathOp as Op, ViewportAxis as Axis}` are in scope.
 pub(crate) fn format_op(op: MathOp) -> String {
-    use exact_core_layout::math::{MathOp as Op, ViewportAxis as A};
-    let axis = |a: A| match a {
-        A::Width => "Axis::Width",
-        A::Height => "Axis::Height",
-        A::Min => "Axis::Min",
-        A::Max => "Axis::Max",
-    };
+    use exact_core_layout::math::MathOp as Op;
     let f32_lit = |v: f32| format!("f32::from_bits(0x{:08x})", v.to_bits());
     let f64_lit = |v: f64| format!("f64::from_bits(0x{:016x})", v.to_bits());
     match op {
-        Op::Auto => "Op::Auto".into(),
-        Op::InputPx => "Op::InputPx".into(),
         Op::Points(v) => format!("Op::Points({})", f32_lit(v)),
         Op::Percent(v) => format!("Op::Percent({})", f32_lit(v)),
         Op::Number(v) => format!("Op::Number({})", f64_lit(v)),
         Op::Calc(p, v) => format!("Op::Calc({}, {})", f32_lit(p), f32_lit(v)),
         Op::Env(e, v) => format!("Op::Env({e}, {})", f32_lit(v)),
-        Op::Viewport(a, v) => format!("Op::Viewport({}, {})", axis(a), f32_lit(v)),
+        Op::Viewport(a, v) => format!("Op::Viewport(Axis::{a:?}, {})", f32_lit(v)),
         Op::Rem(v) => format!("Op::Rem({})", f64_lit(v)),
         Op::Px(v) => format!("Op::Px({})", f64_lit(v)),
         Op::PercentF64(v) => format!("Op::PercentF64({})", f64_lit(v)),
-        Op::Container(a, v) => format!("Op::Container({}, {})", axis(a), f64_lit(v)),
-        Op::ViewportF64(a, v) => format!("Op::ViewportF64({}, {})", axis(a), f64_lit(v)),
-        Op::Bar(end) => format!("Op::Bar({end})"),
-        Op::KeyboardBottom => "Op::KeyboardBottom".into(),
-        Op::LocalInset(e) => format!("Op::LocalInset({e})"),
-        Op::WindowInset(s, e, fb) => format!("Op::WindowInset({s}, {e}, {fb:?})"),
-        Op::LocalRegion(r, e) => format!("Op::LocalRegion({r}, {e})"),
-        Op::EnvInset(e) => format!("Op::EnvInset({e})"),
-        Op::Region(r, e) => format!("Op::Region({r}, {e})"),
+        Op::Container(a, v) => format!("Op::Container(Axis::{a:?}, {})", f64_lit(v)),
+        Op::ViewportF64(a, v) => format!("Op::ViewportF64(Axis::{a:?}, {})", f64_lit(v)),
         Op::RegionPlus(r, e, v) => format!("Op::RegionPlus({r}, {e}, {})", f32_lit(v)),
-        Op::Segment(var, x, y) => format!("Op::Segment({var}, {x}, {y})"),
         Op::SegmentPlus(v, x, y, p) => format!("Op::SegmentPlus({v}, {x}, {y}, {})", f32_lit(p)),
-        Op::TitleBar(var, fallback) => format!("Op::TitleBar({var}, {fallback:?})"),
-        Op::Sum(s, l) => format!("Op::Sum({s}, {l})"),
-        Op::Product(s, l) => format!("Op::Product({s}, {l})"),
-        Op::Negate(i) => format!("Op::Negate({i})"),
-        Op::Invert(i) => format!("Op::Invert({i})"),
-        Op::Min(s, l) => format!("Op::Min({s}, {l})"),
-        Op::Max(s, l) => format!("Op::Max({s}, {l})"),
-        Op::Clamp(lo, val, hi) => format!("Op::Clamp({lo}, {val}, {hi})"),
+        // The remaining constructors have no qualified arguments or bit literals.
+        _ => format!("Op::{op:?}"),
     }
 }
 

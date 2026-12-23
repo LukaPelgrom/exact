@@ -6,6 +6,7 @@ license.workspace = true
 publish = false
 
 [features]
+local-photos = ["dep:jpeg-decoder"]
 commands = []
 transfers = ["commands"]
 activities = ["query-clock", "dep:exact-plan-analysis"]
@@ -46,4 +47,5 @@ serde_json = "1"
 http = "1"
 png = "0.18"
 image = { version = "0.25.10", default-features = false, features = ["jpeg", "webp"]}
+jpeg-decoder = { version = "0.3.2", default-features = false, optional = true }
 sha2 = "0.10"

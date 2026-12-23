@@ -34,7 +34,7 @@ pub(crate) fn resolve_alignment(
     };
     match value {
         GridAlignment::Standard(AlignSelf::Auto) => (fallback, false),
-        GridAlignment::Standard(align) => (align, false),
+        GridAlignment::Standard(align) | GridAlignment::Unsafe(align) => (align, false),
         GridAlignment::Safe(align) => (align, true),
         GridAlignment::SelfStart { safe } => (edges[0], safe),
         GridAlignment::SelfEnd { safe } => (edges[1], safe),

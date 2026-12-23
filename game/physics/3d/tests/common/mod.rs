@@ -159,7 +159,7 @@ pub fn resting(w: &mut World, n: usize) -> Vec<Entity> {
 pub fn measured_pile(w: &mut World) -> (Entity, Vec<Entity>) {
     w.resource_mut::<PhysicsConfig>().quiet_ticks = u16::MAX.into();
     let (floor, boxes) = stack(w, 20, 10, true);
-    for (layer, rows) in boxes.chunks_exact(200).enumerate() {
+    for (layer, rows) in boxes.as_chunks::<200>().0.iter().enumerate() {
         for (index, &e) in rows.iter().enumerate() {
             let mut t = *w.require::<Transform>(e);
             t.0.translation.z = (index % 10) as f32 * 1.04 + (layer % 2) as f32 * 0.52;

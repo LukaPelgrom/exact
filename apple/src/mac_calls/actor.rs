@@ -1,6 +1,9 @@
 //! Retain the original caller for each ticket. A provider operation belongs
 //! to the instance even when navigation revokes the first caller.
-use super::{modules::Dispatch, Answers, Batch, Call, Reply, Runtime, Ticket};
+use super::{
+    modules::Dispatch, Answers, Batch, Call, CallFailure, CallFailureKind, Reply, Runtime, Ticket,
+};
+use crate::app_modules::ModuleResult;
 use exact_js_api::{ActorIdentity, EngineConfig, ExecutionMode};
 use exact_js_ibex::{
     actor::{ActorInstance, ActorOperation, ActorTicket},
@@ -154,17 +157,20 @@ impl Actor {
     pub fn complete(
         &mut self,
         (op, lease, cap): (ActorOperation, Lease, Ticket),
-        result: Option<Result<Vec<u8>, String>>,
+        result: Option<ModuleResult>,
         dispatch: &Sender<Dispatch>,
     ) -> Answers {
         if !lease.current() {
             return vec![];
         }
         let token = self.vm.instance();
-        self.vm.complete(
-            &op,
-            result.unwrap_or_else(|| Err("module operation cancelled".into())),
-        );
+        let reply = result.unwrap_or_else(|| {
+            Err(CallFailure::new(
+                CallFailureKind::Unavailable,
+                "module operation cancelled",
+            ))
+        });
+        self.vm.complete_reply(&op, reply);
         self.drain(token, cap, &lease, dispatch)
     }
 

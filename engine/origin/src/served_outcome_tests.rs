@@ -327,11 +327,7 @@ fn bounded(maximum: u32) -> (tempfile::TempDir, Collecting) {
     let (mut plan, decl) = (app.plan.plan().clone(), app.plan.declaration().clone());
     let source = plan.fetches[0].source.0 as usize;
     let list = plan.type_(plan.sources[source].ty).clone();
-    plan.types.push(list);
-    let none = exact_plan::ListMaximaRow { maximum: 0 };
-    plan.list_maxima.resize(plan.types.len(), none);
-    plan.list_maxima.last_mut().unwrap().maximum = maximum;
-    plan.sources[source].ty = TypesId(plan.types.len() as u32 - 1);
+    plan.sources[source].ty = plan.append_type(list, maximum);
     let bytes = CollectionPlan::encode(&plan, std::slice::from_ref(&decl)).unwrap();
     let viewport = exact_engine_api::Viewport {
         width: 390.,

@@ -9,6 +9,7 @@ package = "exact-sdui-server"
 
 paths = [
     "apps/sdui-demo",
+    "layout/api/tests/support/allocations.rs",
     "sdui/server/src/demo.rs",
     "sdui/server/examples/sdui_demo_server.rs",
     "sdui/server/tests/sdui_demo_e2e.rs",

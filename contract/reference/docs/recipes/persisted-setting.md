@@ -1,30 +1,30 @@
 # Recipe: a remembered setting
 
-A setting the app keeps across launches — a tip percentage, °C or °F — is a root
-`state` that ends in `persist` (LLP 1116 D5). There is no data module, grant or
+A setting the app keeps across launches (a tip percentage, °C or °F) is a root
+`state` that ends in `persist`. There is no data module, grant or
 JSON to write: the runner reads the store before the first frame and writes it
 after every commit that changes the state.
 
 ```contract
-component App
+component App:
   state tipPercent = 18 persist
   state units = "C" persist
-  action tip(p: number)
+  action tip(p: number):
     tipPercent = p
-  action unit(u: string)
+  action unit(u: string):
     units = u
-  view
-    column padding=16 gap=12
+  view:
+    column padding=16 gap=12:
       text "Tip" role="heading" aria-level=2
-      row role="radiogroup" aria-label="Tip"
-        for p in [15, 18, 20, 25] key=p
-          button role="radio" aria-checked=(tipPercent == p) press=tip(p) testId=`tip-${p}` flex=1
+      row role="radiogroup" aria-label="Tip":
+        for p in [15, 18, 20, 25] key=p:
+          button role="radio" aria-checked=(tipPercent == p) press=tip(p) testId=`tip-${p}` flex=1:
             text `${p}%`
       text "Temperature" role="heading" aria-level=2
-      row role="radiogroup" aria-label="Temperature"
-        button role="radio" aria-checked=(units == "C") press=unit("C") testId="unit-c" flex=1
+      row role="radiogroup" aria-label="Temperature":
+        button role="radio" aria-checked=(units == "C") press=unit("C") testId="unit-c" flex=1:
           text "°C"
-        button role="radio" aria-checked=(units == "F") press=unit("F") testId="unit-f" flex=1
+        button role="radio" aria-checked=(units == "F") press=unit("F") testId="unit-f" flex=1:
           text "°F"
 ```
 
@@ -32,14 +32,14 @@ The test, in `app.test.contract`. Each test starts from an empty store, as a
 fresh install does; `reload` relaunches on the store the test has so far:
 
 ```contract-test
-test "the settings survive a relaunch"
+test "the settings survive a relaunch":
   tap "tip-20"
   tap "unit-f"
   reload
   expect state tipPercent == 20
   expect state units == "F"
 
-test "a fresh install starts from the declared values"
+test "a fresh install starts from the declared values":
   expect state tipPercent == 18
   expect state units == "C"
 ```
@@ -72,13 +72,17 @@ What to know:
 - **The first frame.** A kept value of the state's type replaces the declared one.
   A missing value keeps the declared one, and so does a value of another shape
   (the state's type changed since it was kept); `logs` names that one.
-- **Where.** The page's `localStorage`, `UserDefaults` on Apple, a file on Linux, keyed by the
-  state's name: renaming the state forgets it.
-- **Only small settings.** A number, string or bool, or an option or list of one,
-  at most 16 KB as JSON. `persist` on a record or a list of records is refused
-  (`type-persist-type`): keep app data in a source. A child component's state
-  cannot persist (`type-persist-child`): keep the setting in the root and pass it
-  down as a prop.
+- **Where.** The page's `localStorage` on the web, app preferences (`UserDefaults`, keyed
+  by `app.id`) on Apple, and private `SharedPreferences` (`exact.state`) on Android.
+  Linux runs the app without saving persisted state across launches. Renaming a state
+  forgets its saved value.
+- **Only small settings.** A number, string, bool, string enum (`enum<"low", "high">`),
+  or an option or list of one. Keep each encoded value within 256 KiB on iOS, Android
+  and macOS, 65,536 UTF-16 code units on the web by default, or 16 KiB of UTF-8 JSON
+  when declared in `web_settings.slots`. `persist` on a declared `enum` type, a record
+  or a list of records is refused (`type-persist-type`): keep app data in a source. A
+  child component's state cannot persist (`type-persist-child`): keep the setting in the
+  root and pass it down as a prop.
 - **A derive is never persisted.** Persist what it reads (`syntax-persist-derive`).
 - **A choice of one value** is a `radiogroup` of radios, each `aria-checked` when it is
   the value: the platform's segmented control, the arrows moving it on the web. A

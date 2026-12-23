@@ -311,7 +311,7 @@ test('Waves 0-2 & Cold-Dormant Wake-Up, fast /order hydration, zero SSR destruct
     }
 
     // 2C. Seeded W1 SRI tamper refusal on Cold-Dormant boot module: tampered regions/<boot>.js
-    // MUST NOT execute, and clicking `<a href="/order">` falls back to location.assign('/order').
+    // MUST NOT execute, and clicking `<a href="/order">` asks for the document of /order.
     {
       tamperBoot = true;
       regionRequests = [];
@@ -452,11 +452,13 @@ test('Request/resource tx_split (control-free Home -> PDP + live resource + muta
     const shopRoutes = JSON.parse(readFileSync(join(shopDir, 'routes.json'), 'utf8'));
 
     let currentRoot = shopDir;
+    let gate, held = [], missing;
     server = Bun.serve({
       hostname: '127.0.0.1',
       port: 0,
-      fetch(req) {
-        const pathname = new URL(req.url).pathname;
+      async fetch(req) {
+        await gate;
+        const pathname = decodeURI(new URL(req.url).pathname);
         let fp = join(currentRoot, pathname === '/' ? 'index.html' : pathname.slice(1));
         if (existsSync(fp) && statSync(fp).isDirectory()) fp = join(fp, 'index.html');
         if (!existsSync(fp) && currentRoot === shopDir) {
@@ -474,7 +476,18 @@ test('Request/resource tx_split (control-free Home -> PDP + live resource + muta
           : ext === '.js' ? 'application/javascript; charset=utf-8'
           : ext === '.png' ? 'image/png'
           : 'application/octet-stream';
-        return new Response(readFileSync(fp), {headers: {'content-type': type}});
+        const body = readFileSync(fp);
+        if (missing && ext === '.js') {
+          // A page that keeps asking gets no more answers, so the test can still read it.
+          if (missing.push(pathname) > 10) await Promise.withResolvers().promise;
+          return new Response('not found', {status: 404});
+        }
+        const wait = ext === '.js' && held.find(({text}) => body.includes(text));
+        if (wait) {
+          wait.asked = true;
+          await wait.promise;
+        }
+        return new Response(body, {headers: {'content-type': type}});
       },
     });
     browser = await cdpBrowser();
@@ -492,6 +505,12 @@ test('Request/resource tx_split (control-free Home -> PDP + live resource + muta
         await call('Page.addScriptToEvaluateOnNewDocument', {
           source: `(() => {
             window.__API = {get: 0, posts: []};
+            window.__REMOVED_MARKDOWN = [];
+            new MutationObserver((records) => {
+              for (const {removedNodes} of records) for (const node of removedNodes) {
+                if (node.dataset?.k?.startsWith('m')) window.__REMOVED_MARKDOWN.push(node.dataset.k);
+              }
+            }).observe(document, {childList: true, subtree: true});
             const orig = window.fetch.bind(window);
             window.fetch = async (url, opts) => {
               const s = String(url);
@@ -519,7 +538,7 @@ test('Request/resource tx_split (control-free Home -> PDP + live resource + muta
       if (mockShopApi) {
         await fixtureReady({evaluate}, 'Shop cart', `document.querySelector('[data-testid="cart-badge"]')?.textContent === 'Bag (2)'`);
       } else {
-        await fixtureReady({evaluate}, route, `location.pathname === '${route}' && document.readyState === 'complete'`);
+        await fixtureReady({evaluate}, route, `location.pathname + location.search === '${route}' && document.readyState === 'complete'`);
       }
       return {targetId, evaluate};
     }
@@ -616,6 +635,56 @@ test('Request/resource tx_split (control-free Home -> PDP + live resource + muta
       }
     }
 
+    // Back restores the box while the interrupted link still waits for its template. The late
+    // reply must not reset it.
+    {
+      const {targetId, evaluate} = await openPage('/', true);
+      const catalog = {text: 'Full Catalog Route', ...Promise.withResolvers()};
+      held = [catalog];
+      try {
+        const box = `document.querySelector('[data-testid="home-box"]')`;
+        await evaluate(`${box}.scrollTop = 600; document.querySelector('[data-testid="nav-catalog"]').click()`);
+        await fixtureReady({evaluate: () => catalog.asked}, 'Held template', 'asked');
+        await evaluate('history.back()');
+        await fixtureReady({evaluate}, 'Return to the box', `location.pathname === '/' && ${box}.scrollTop === 600`);
+        catalog.resolve();
+        // Forward waits for the same template, so the interrupted link's handler has ended by then.
+        await evaluate('history.forward()');
+        await fixtureReady({evaluate}, 'Forward to the template', `document.querySelector('[data-testid="sort-btn"]')`);
+        await evaluate('history.back()');
+        await fixtureReady({evaluate}, 'Back to the box', `${box}?.scrollTop === 600`);
+      } finally {
+        held = [];
+        catalog.resolve();
+        await browser.cdp.send('Target.closeTarget', {targetId});
+      }
+    }
+
+    // The interrupted link's template arrives while the next link still waits for its own.
+    // The next link adds one entry.
+    {
+      const {targetId, evaluate} = await openPage('/', true);
+      const [catalog, product] = held = ['Full Catalog Route', 'go-item-2'].map((text) => ({text, ...Promise.withResolvers()}));
+      try {
+        // The loader revokes a template's URL once the template has run.
+        await evaluate(`self.loaded = 0;
+          const revoke = URL.revokeObjectURL;
+          URL.revokeObjectURL = (url) => {revoke.call(URL, url); self.loaded++;};
+          for (const id of ['nav-catalog', 'go-item-1']) document.querySelector(\`[data-testid="\${id}"]\`).click()`);
+        await fixtureReady({evaluate: () => catalog.asked && product.asked}, 'Both templates', 'asked');
+        catalog.resolve();
+        await fixtureReady({evaluate}, 'The interrupted template', 'self.loaded === 1');
+        product.resolve();
+        await fixtureReady({evaluate}, 'The next link', `document.querySelector('[data-testid="pdp-title"]')`);
+        expect(await evaluate('navigation.entries().map((entry) => new URL(entry.url).pathname)')).toEqual(['/', '/catalog', '/products/item-1']);
+      } finally {
+        held = [];
+        catalog.resolve();
+        product.resolve();
+        await browser.cdp.send('Target.closeTarget', {targetId});
+      }
+    }
+
     // 1B. Direct cold load on head/*.html (/products/item-1) -> live resource + SPA nav to Home!
     {
       const {targetId, evaluate} = await openPage('/products/item-1', true);
@@ -634,6 +703,20 @@ test('Request/resource tx_split (control-free Home -> PDP + live resource + muta
           path: '/',
           heading: 'Storefront Home',
         });
+      } finally {
+        await browser.cdp.send('Target.closeTarget', {targetId});
+      }
+    }
+
+    // 1C. A product without its own document loads the shared one, which keeps the Markdown of each row.
+    {
+      const {targetId, evaluate} = await openPage('/products/item-12', true);
+      try {
+        await fixtureReady({evaluate}, 'shared product', `document.querySelector('[data-testid="pdp-title"]')?.textContent === 'Jacket 12'`);
+        expect(await evaluate(`({
+          text: [...document.querySelectorAll('[data-k^="m"]')].map((node) => node.textContent),
+          removed: window.__REMOVED_MARKDOWN,
+        })`)).toEqual({text: ['Free', ' for members', 'Free', ' for members'], removed: []});
       } finally {
         await browser.cdp.send('Target.closeTarget', {targetId});
       }
@@ -718,6 +801,283 @@ test('Request/resource tx_split (control-free Home -> PDP + live resource + muta
         expect(geo.fixedH.h).toBe(48);
         expect(geo.both.w).toBe(200);
         expect(geo.both.h).toBe(100);
+      } finally {
+        await browser.cdp.send('Target.closeTarget', {targetId});
+      }
+    }
+
+    // Skipping Home on Back creates a new visit for A. Its box has a new row key.
+    // From /%61, Back also writes the address again, as /a.
+    currentRoot = join(dir, 'visits');
+    for (const address of ['/a', '/%61']) {
+      const {targetId, evaluate} = await openPage(address);
+      try {
+        const box = `document.querySelector('[data-testid="box-a"]')`;
+        for (const top of [600, 477]) {
+          await evaluate(`window.sameDocument = true; ${box}.scrollTop = ${top}`);
+          const key = await evaluate(`${box}.dataset.k`);
+          await evaluate(`document.querySelector('a[href="/"]').click()`);
+          await fixtureReady({evaluate}, 'Home', "document.getElementById('home')");
+          await evaluate(`document.querySelector('a[href="/b"]').click()`);
+          await fixtureReady({evaluate}, 'B', "document.getElementById('b')");
+          await evaluate('history.go(-2)');
+          await fixtureReady({evaluate}, 'Return to A', `location.pathname === '/a' && ${box}?.scrollTop === ${top}`);
+          expect(await evaluate('!!window.sameDocument')).toBe(true);
+          expect(await evaluate(`${box}.dataset.k`)).not.toBe(key);
+          if (top === 600) {
+            await evaluate('location.reload()');
+            await fixtureReady({evaluate}, 'Reload A', "!window.sameDocument && document.readyState === 'complete'");
+          }
+        }
+      } finally {
+        await browser.cdp.send('Target.closeTarget', {targetId});
+      }
+    }
+
+    // Forward to an interrupted link keeps the tab that the link left, not the opening one.
+    {
+      const {targetId, evaluate} = await openPage('/away');
+      const [b] = held = [{text: 'id:"b"', ...Promise.withResolvers()}];
+      try {
+        await evaluate(`document.querySelector('a[href="/"]').click()`);
+        await fixtureReady({evaluate}, 'Home', "document.getElementById('home')");
+        await evaluate(`document.querySelector('a[href="/b"]').click()`);
+        await fixtureReady({evaluate: () => b.asked}, 'The template of B', 'asked');
+        await evaluate('history.back()');
+        await fixtureReady({evaluate}, 'Back to Home', "location.pathname === '/'");
+        b.resolve();
+        await evaluate('history.forward()');
+        await fixtureReady({evaluate}, 'Forward to B', "document.getElementById('b')");
+        expect(await evaluate('navigation.currentEntry.getState().router.tab')).toBe('home');
+      } finally {
+        held = [];
+        b.resolve();
+        await browser.cdp.send('Target.closeTarget', {targetId});
+      }
+    }
+
+    // Without its router, a page asks for the document of the link once instead of retrying.
+    for (const awake of [false, true]) {
+      const {targetId, evaluate} = await openPage('/a');
+      try {
+        if (awake) await evaluate("document.body.dispatchEvent(new PointerEvent('pointerdown', {bubbles: true}))");
+        await evaluate('window.sameDocument = true');
+        missing = [];
+        await evaluate(`document.querySelector('a[href="/b"]').click()`);
+        await fixtureReady({evaluate}, 'The document of B', "!window.sameDocument && document.getElementById('b')");
+        expect(await evaluate('location.pathname + navigation.currentEntry.index')).toBe('/b1');
+        expect(new Set(missing).size).toBe(missing.length);
+      } finally {
+        missing = undefined;
+        await browser.cdp.send('Target.closeTarget', {targetId});
+      }
+    }
+
+    // An interrupted link to the opening address is another visit, in the tab that it left.
+    {
+      const {targetId, evaluate} = await openPage('/a');
+      try {
+        await evaluate(`document.querySelector('a[href="/"]').click()`);
+        await fixtureReady({evaluate}, 'Home', "document.getElementById('home')");
+        const away = "navigation.currentEntry.getState()?.router?.tab === 'away'";
+        await evaluate("navigation.navigate('/away'); 0");
+        await fixtureReady({evaluate}, 'Away', away);
+        await evaluate(`for (const url of ['/a', '/away']) navigation.navigate(url).finished.catch(() => {});
+          navigation.transition.finished.then(() => { window.settled = true; }); 0`);
+        await fixtureReady({evaluate}, 'Away again', 'window.settled');
+        await evaluate('history.back()');
+        await fixtureReady({evaluate}, 'The second A', "document.getElementById('a')");
+        expect(await evaluate('navigation.currentEntry.getState().router.tab')).toBe('away');
+      } finally {
+        await browser.cdp.send('Target.closeTarget', {targetId});
+      }
+    }
+
+    // The address that a page opened at can hold a parameter that no link may have.
+    {
+      const {targetId, evaluate} = await openPage('/a?_gl=abc');
+      try {
+        await evaluate(`window.sameDocument = true; document.querySelector('a[href="/b"]').click()`);
+        await fixtureReady({evaluate}, 'B', "document.getElementById('b')");
+        await evaluate('history.back()');
+        await fixtureReady({evaluate}, 'Return to A', "document.getElementById('a')");
+        expect(await evaluate('window.sameDocument && location.search')).toBe('?_gl=abc');
+      } finally {
+        await browser.cdp.send('Target.closeTarget', {targetId});
+      }
+    }
+
+    // A link that replaces the entry leaves no place behind. It can be the first one, or follow
+    // a return that came before the router. Another link can leave the new page before it shows.
+    currentRoot = join(dir, 'boxes');
+    for (const [returned, shown] of [[false, true], [false, false], [true, true], [true, false]]) {
+      const {targetId, evaluate} = await openPage('/');
+      try {
+        const node = `document.querySelector('[data-testid="home"]')`;
+        const link = "document.querySelector('a').click()";
+        let arrive;
+        gate = new Promise(resolve => { arrive = resolve; });
+        await evaluate(`window.sameDocument = true; ${node}.scrollTop = 600`);
+        if (returned) {
+          await evaluate(`${link}; history.back()`);
+          await fixtureReady({evaluate}, 'Return to Home', 'navigation.entries().length === 2 && navigation.currentEntry.index === 0');
+        }
+        await evaluate(`navigation.navigate('/', {history: 'replace'}).finished.then(() => { window.replaced = true; }, () => {});
+          if (!${shown}) ${link}; 0`);
+        arrive();
+        if (shown) {
+          await fixtureReady({evaluate}, 'Home in its own place', 'window.replaced');
+          await evaluate(`${node}.scrollTop = 300; ${link}`);
+        }
+        await fixtureReady({evaluate}, 'Home to the form', `location.pathname === '/secret' && !${node}`);
+        await evaluate('history.back()');
+        await fixtureReady({evaluate}, 'Back to Home', `location.pathname === '/' && !!${node}`);
+        // The router places the boxes in the frame after it shows the page.
+        const top = await evaluate(`new Promise(requestAnimationFrame).then(() => ${node}.scrollTop)`);
+        expect(top).toBe(shown ? 300 : 0);
+        expect(await evaluate('!!window.sameDocument')).toBe(true);
+      } finally {
+        await browser.cdp.send('Target.closeTarget', {targetId});
+      }
+    }
+
+    // A second click on the same URL can replace the first entry. Use two destinations
+    // so Back has to show the interrupted route before restoring the source.
+    for (const [from, box, to] of [['/', 'home', '/secret'], ['/secret', 'b', '/']]) {
+      const {targetId, evaluate} = await openPage(from);
+      try {
+        const node = `document.querySelector('[data-testid="${box}"]')`;
+        const first = `document.querySelector('[data-testid="a"]')`;
+        for (const [top, links] of [[600, 1], [300, 2]]) {
+          const index = await evaluate('navigation.currentEntry.index');
+          // On the second visit to the form, wake the page before the router arrives.
+          if (links === 2 && from === '/secret') {
+            await evaluate("document.querySelector('input').dispatchEvent(new Event('input', {bubbles: true}))");
+            await fixtureReady({evaluate}, 'Form activation', "document.querySelector('input').dataset.k");
+          }
+          await evaluate(`window.sameDocument = true; ${node}.scrollTop = ${top};
+            if (${first}) ${first}.scrollTop = ${top - 100};
+            // The table of published pages does not list the escaped address.
+            const other = document.querySelector('a[href="/other"]');
+            if (location.pathname === '/secret') other.href = '/%6fther';
+            if (${links} === 2) other.click();
+            document.querySelector('a').click()`);
+          await fixtureReady({evaluate}, `${from} to ${to}`, `location.pathname === '${to}' && !${node}`);
+          expect(await evaluate('navigation.currentEntry.index'), from).toBe(index + links);
+          if (links === 2) {
+            await evaluate('history.back()');
+            await fixtureReady({evaluate}, 'Interrupted link', "location.pathname === '/other' && document.getElementById('other')");
+          }
+          await evaluate('history.back()');
+          const restored = `location.pathname === '${from}' && ${node}?.scrollTop === ${top}`;
+          await fixtureReady({evaluate}, `Back to ${from}`, restored);
+          if (from === '/secret') expect(await evaluate(`${first}.scrollTop`)).toBe(top - 100);
+          expect(await evaluate('!!window.sameDocument')).toBe(true);
+          expect(await evaluate('navigation.currentEntry.getState().scroll.nodes.length')).toBe(from === '/' ? 3 : 0);
+          if (links === 1) {
+            await evaluate('history.forward()');
+            await fixtureReady({evaluate}, `Forward to ${to}`, `location.pathname === '${to}' && !${node}`);
+            await evaluate('history.back()');
+            await fixtureReady({evaluate}, `Return to ${from}`, restored);
+            await evaluate('location.reload()');
+            await fixtureReady({evaluate}, `${from} again`, `!window.sameDocument && document.readyState === 'complete'`);
+          }
+        }
+      } finally {
+        await browser.cdp.send('Target.closeTarget', {targetId});
+      }
+    }
+
+    // Back focuses the link that left the page.
+    {
+      const {targetId, evaluate} = await openPage('/');
+      try {
+        const link = (href) => `document.querySelector('a[href="${href}"]')`;
+        await evaluate(`${link('/secret')}.click()`);
+        await fixtureReady({evaluate}, 'Home to the form', "location.pathname === '/secret' && document.querySelector('input')");
+        await evaluate(`${link('/other')}.focus(); ${link('/other')}.click()`);
+        await fixtureReady({evaluate}, 'The form to Other', "document.getElementById('other')");
+        await evaluate('history.back()');
+        await fixtureReady({evaluate}, 'The focused link', `${link('/other')} && document.activeElement === ${link('/other')}`);
+      } finally {
+        await browser.cdp.send('Target.closeTarget', {targetId});
+      }
+    }
+
+    // An action can decline the link. The page that stays keeps the place of its boxes.
+    // Boxes in a component compiled once return to theirs, and its text follows the state.
+    {
+      const {targetId, evaluate} = await openPage('/');
+      const boxes = ['home', 'pane-a', 'pane-b'].map((id) => `document.querySelector('[data-testid="${id}"]')`);
+      const places = `JSON.stringify([${boxes.map((box) => `${box}?.scrollTop`)}])`;
+      try {
+        await evaluate(`document.querySelector('[data-testid="count"]').click()`);
+        await fixtureReady({evaluate}, 'Counted panes', `${boxes[1]}.innerText.startsWith('Total 1') && ${boxes[2]}.innerText.startsWith('Total 1')`);
+        await evaluate(`${boxes.map((box, i) => `${box}.scrollTop = ${[600, 300, 200][i]}`).join(';')};
+          const owner = document.querySelector('[data-route-navigate]'), follow = owner._navigateRun;
+          owner._navigateRun = () => {owner._navigateRun = follow;};
+          navigation.navigate('/other').finished.then(() => {self.declined = true;})`);
+        await fixtureReady({evaluate}, 'Declined link', 'self.declined');
+        await evaluate('new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(done))).then(() => {})');
+        expect(await evaluate(places)).toBe('[600,300,200]');
+        await evaluate(`document.querySelector('a[href="/secret"]').click()`);
+        await fixtureReady({evaluate}, 'Accepted link', `!${boxes[0]}`);
+        await evaluate('history.go(-2)');
+        await fixtureReady({evaluate}, 'Return to the panes', `${places} === '[600,300,200]'`);
+      } finally {
+        await browser.cdp.send('Target.closeTarget', {targetId});
+      }
+    }
+
+    // The second return finds the places that the page Back showed was left with.
+    currentRoot = join(dir, 'panes');
+    {
+      const {targetId, evaluate} = await openPage('/');
+      const boxes = ['a', 'b'].map((id) => `document.querySelector('[data-testid="pane-${id}"]')`);
+      const places = `JSON.stringify([${boxes.map((box) => `${box}?.scrollTop`)}])`;
+      try {
+        for (const [a, b] of [[300, 200], [150, 250]]) {
+          await evaluate(`${boxes[0]}.scrollTop = ${a}; ${boxes[1]}.scrollTop = ${b}; document.querySelector('a').click()`);
+          await fixtureReady({evaluate}, 'Home to Other', "document.getElementById('other')");
+          await evaluate('history.back()');
+          await fixtureReady({evaluate}, 'Return to the panes', `${places} === '[${a},${b}]'`);
+        }
+      } finally {
+        await browser.cdp.send('Target.closeTarget', {targetId});
+      }
+    }
+
+    // A replacement keeps the entry's key. Back finds the place of the page that took it over.
+    currentRoot = join(dir, 'boxes');
+    {
+      const {targetId, evaluate} = await openPage('/');
+      try {
+        const box = `document.querySelector('[data-testid="a"]')`;
+        await evaluate(`document.querySelector('[data-testid="home"]').scrollTop = 600;
+          navigation.navigate('/secret', {history: 'replace'}).finished.then(() => {})`);
+        await fixtureReady({evaluate}, 'Replaced page', `!!${box}`);
+        await evaluate(`${box}.scrollTop = 100; document.querySelector('a[href="/other"]').click()`);
+        await fixtureReady({evaluate}, 'After the replaced page', "document.getElementById('other')");
+        await evaluate('history.back()');
+        await fixtureReady({evaluate}, 'Return to the replaced page', `${box}?.scrollTop === 100`);
+      } finally {
+        await browser.cdp.send('Target.closeTarget', {targetId});
+      }
+    }
+
+    // The address of a campaign has a parameter that the app does not declare.
+    currentRoot = join(dir, 'pages');
+    for (const [href, target] of [['/second', 'document.documentElement'], ['/second#end', "document.getElementById('end')"]]) {
+      const {targetId, evaluate} = await openPage('/?campaign=mail');
+      try {
+        await evaluate(`scrollTo(0, 328); document.querySelector('a[href="${href}"]').click()`);
+        await fixtureReady({evaluate}, href, `document.getElementById('second') && Math.abs(${target}.getBoundingClientRect().top) < 1`);
+        expect(await evaluate(`document.querySelector('[data-testid="shared"]').innerText`)).toBe('One\nTwo');
+        await evaluate('history.back()');
+        await fixtureReady({evaluate}, `Back from ${href}`, "location.pathname === '/' && document.getElementById('home')");
+        // Back shows the first visit again, and adds none.
+        expect(await evaluate('JSON.stringify(navigation.currentEntry.getState().router.stack.map((visit) => visit[2]))')).toBe('["/?campaign=mail"]');
+        expect(await evaluate('location.search')).toBe('?campaign=mail');
       } finally {
         await browser.cdp.send('Target.closeTarget', {targetId});
       }

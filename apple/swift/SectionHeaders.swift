@@ -3,7 +3,7 @@ import UIKit
 /// Only selected when a grouped section can pin. Its section stays in the native
 /// hierarchy, so moving the header also moves its label and accessibility frame.
 class SectionScroll: SectionScrollBase {
-  private struct Header {
+  private struct Header: SectionHeading {
     weak var view: UIView?
     weak var paint: CALayer?
     let natural: CGFloat
@@ -19,14 +19,8 @@ class SectionScroll: SectionScrollBase {
   }
 
   private var headers: [Header] = []
-  private var active: Int?
-  private var topCredit: CGFloat = 0
-
-  fileprivate func setTopCredit(_ amount: CGFloat) {
-    guard amount != topCredit else { return }
-    topCredit = amount
-    positionHeaders()
-  }
+  private var pinned: Range<Int>?
+  fileprivate var topCredit: CGFloat = 0
 
   fileprivate var hasHeaders: Bool { !headers.isEmpty }
 
@@ -40,7 +34,7 @@ class SectionScroll: SectionScrollBase {
         let parent = host.views[section], parent.superview === self, view.superview === parent
       else { continue }
       let slot = header.frame
-      let paint = host.layers[id]
+      let paint = host.independentPaint(id)
       if snapshot.row(id, .paint) as ExactScenePaint? == nil {
         view.layer.backgroundColor = host.layers[owner]?.backgroundColor ?? layer.backgroundColor
       }
@@ -53,12 +47,8 @@ class SectionScroll: SectionScrollBase {
           limit: max(0, container.frame.height - slot.maxY), local: slot.midY))
     }
     headers = next.sorted { $0.natural < $1.natural }
-    active = nil
+    pinned = nil
     positionHeaders()
-    // A jump can expose any intermediate section without making it active.
-    for (index, header) in headers.enumerated() where index != active {
-      header.move(to: header.natural)
-    }
   }
 
   // A drag can change the content offset before the next layout pass.
@@ -73,27 +63,17 @@ class SectionScroll: SectionScrollBase {
     positionHeaders()
   }
 
-  private func positionHeaders() {
+  fileprivate func positionHeaders() {
     guard !headers.isEmpty else { return }
     let edge = bounds.minY + adjustedContentInset.top + topCredit
-    var lo = 0
-    var hi = headers.count
-    while lo < hi {
-      let mid = (lo + hi) / 2
-      if headers[mid].natural <= edge { lo = mid + 1 } else { hi = mid }
-    }
-    let current = lo > 0 ? lo - 1 : nil
-    if let active, active != current {
-      let previous = headers[active]
-      previous.move(to: previous.natural)
-    }
-    if let current { headers[current].move(to: edge) }
-    active = current
+    pinned = headers.pinSections(clipTop: bounds.minY, edge: edge, previous: pinned)
   }
 }
 
 @MainActor func setHeaderCredit(_ scroll: UIScrollView, _ amount: CGFloat) {
-  (scroll as? SectionScroll)?.setTopCredit(amount)
+  guard let list = scroll as? SectionScroll, list.topCredit != amount else { return }
+  list.topCredit = amount
+  list.positionHeaders()
 }
 
 // A colour refresh repaints layers in arbitrary order. Read the owner’s ground

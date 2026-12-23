@@ -35,6 +35,7 @@ mod forms;
 #[cfg(feature = "facts")]
 pub use facts::run_facts;
 mod gesture;
+mod ground;
 mod height;
 mod layers;
 #[cfg(feature = "commands")]
@@ -77,6 +78,7 @@ use futures_util::{
     future::{select, Either},
     StreamExt,
 };
+use ground::Ground;
 use gtk4::{
     accessible::Property, cairo, gdk, glib, graphene, gsk, pango, prelude::*, subclass::prelude::*,
     Button, DrawingArea, Entry, Fixed, Label, Widget, Window,
@@ -109,44 +111,6 @@ fn drawing_area(widget: &Widget) -> DrawingArea {
             })
     } else {
         widget.clone().downcast::<DrawingArea>().unwrap()
-    }
-}
-
-glib::wrapper! {
-    struct Ground(ObjectSubclass<GroundData>)
-        @extends DrawingArea, Widget,
-        @implements gtk4::Accessible, gtk4::Buildable, gtk4::ConstraintTarget;
-}
-
-type Shape = (i32, i32, u16, u32);
-
-#[derive(Default)]
-struct GroundData {
-    #[cfg(feature = "origin")]
-    opening: std::cell::OnceCell<opening::Opening>,
-    shapes: RefCell<HashMap<Shape, gdk::MemoryTexture>>,
-    node: RefCell<Option<gsk::RenderNode>>,
-    drawn: Cell<bool>,
-    pending: Cell<Option<u64>>,
-    first: Cell<bool>,
-    aim: RefCell<Vec<native::aim::Request>>,
-}
-
-#[glib::object_subclass]
-impl ObjectSubclass for GroundData {
-    const NAME: &'static str = "ExactDesktopGround";
-    type Type = Ground;
-    type ParentType = DrawingArea;
-}
-impl ObjectImpl for GroundData {}
-impl DrawingAreaImpl for GroundData {}
-impl WidgetImpl for GroundData {
-    fn snapshot(&self, snapshot: &gtk4::Snapshot) {
-        // Reuse the same node so GTK can exclude unchanged pixels from damage.
-        if let Some(node) = self.node.borrow().as_ref() {
-            snapshot.append_node(node);
-        }
-        self.drawn.set(true);
     }
 }
 
@@ -208,93 +172,6 @@ struct WindowState {
     input: Sender<Action>,
 }
 
-impl Ground {
-    fn fills(&self, fills: &[crate::paint::Quad], size: (u32, u32)) -> gsk::RenderNode {
-        let bounds =
-            |r: crate::Rect| graphene::Rect::new(r.x as f32, r.y as f32, r.w as f32, r.h as f32);
-        let mut previous = self.imp().shapes.borrow_mut();
-        let mut shapes = HashMap::new();
-        let mut nodes = Vec::with_capacity(fills.len() + 1);
-        nodes.push(Self::background(vec![255; 4], size));
-        for &q in fills {
-            let rect = q.rect;
-            if q.radius == 0 {
-                let [r, g, b, _] = q.rgba.to_be_bytes();
-                let color = gdk::RGBA::new(r as f32 / 255., g as f32 / 255., b as f32 / 255., 1.);
-                nodes.push(gsk::ColorNode::new(&color, &bounds(q.clip)).upcast());
-                continue;
-            }
-            // Position and clip change independently of the rounded image.
-            let key = (rect.w, rect.h, q.radius, q.rgba);
-            let image = shapes
-                .entry(key)
-                .or_insert_with(|| previous.remove(&key).unwrap_or_else(|| Self::shape(q)));
-            let node = gsk::TextureNode::new(&*image, &bounds(rect));
-            nodes.push(if rect == q.clip {
-                node.upcast()
-            } else {
-                gsk::ClipNode::new(&node, &bounds(q.clip)).upcast()
-            });
-        }
-        *previous = shapes;
-        gsk::ContainerNode::new(&nodes).upcast()
-    }
-
-    fn shape(fill: crate::paint::Quad) -> gdk::MemoryTexture {
-        let (width, height) = (fill.rect.w as u32, fill.rect.h as u32);
-        let mut image = crate::Frame {
-            width,
-            height,
-            pixels: vec![0; (width * height) as usize],
-        };
-        let rect = image.bounds();
-        crate::paint::Quad {
-            rect,
-            clip: rect,
-            ..fill
-        }
-        .rasterize(&mut image);
-        Self::texture(
-            image
-                .pixels
-                .into_iter()
-                .flat_map(u32::to_ne_bytes)
-                .collect(),
-            (width, height),
-        )
-    }
-
-    fn texture(pixels: Vec<u8>, size: (u32, u32)) -> gdk::MemoryTexture {
-        // The native-endian ARGB words are opaque or transparent black.
-        let format = if cfg!(target_endian = "little") {
-            gdk::MemoryFormat::B8g8r8a8Premultiplied
-        } else {
-            gdk::MemoryFormat::A8r8g8b8Premultiplied
-        };
-        let (w, h) = size;
-        gdk::MemoryTexture::new(
-            w as i32,
-            h as i32,
-            format,
-            &glib::Bytes::from_owned(pixels),
-            w as usize * 4,
-        )
-    }
-
-    fn background(pixels: Vec<u8>, size: (u32, u32)) -> gsk::RenderNode {
-        let (w, h) = (size.0 as i32, size.1 as i32);
-        // Scrolling can allocate more than the painted viewport.
-        let bounds = graphene::Rect::new(0., 0., w as f32, h as f32);
-        if let Ok(pixel) = pixels.as_slice().try_into() {
-            let [_, r, g, b] = u32::from_ne_bytes(pixel).to_be_bytes();
-            let rgb = gdk::RGBA::new(r as f32 / 255., g as f32 / 255., b as f32 / 255., 1.);
-            return gsk::ColorNode::new(&rgb, &bounds).upcast();
-        }
-        let texture = Self::texture(pixels, size);
-        gsk::TextureNode::new(&texture, &bounds).upcast()
-    }
-}
-
 fn place(container: &Fixed, widget: &Widget, rect: crate::Rect) {
     // A gesture or sticky header can have moved the child since its last layout.
     let at = (rect.x as f32, rect.y as f32);
@@ -348,9 +225,11 @@ impl WindowState {
             Some(Background::Fills(fills)) => {
                 let node = self.ground.fills(&fills, frame.size);
                 ground.node.replace(Some(node));
+                ground.fills.replace(Some((fills, frame.size)));
             }
             Some(Background::Pixels(pixels)) => {
                 ground.shapes.borrow_mut().clear();
+                ground.fills.take();
                 self.set_background(pixels, frame.size)?;
             }
             None => (),
@@ -453,11 +332,12 @@ impl WindowState {
             let mut native = if reuse {
                 old.remove(&target).unwrap()
             } else {
-                let mut new = Native::create(
+                let mut new = Native::bind(
                     &c,
                     self.input.clone(),
                     self.serial.clone(),
                     &self.mounts,
+                    None,
                     #[cfg(feature = "providers")]
                     &self.views,
                 )?;
@@ -678,7 +558,7 @@ impl WindowState {
         let receipt = receipt.filter(|_| ground.can_present());
         ground.pending.set(receipt);
         self.ground.queue_draw();
-        if frame.activation {
+        if frame.expedite {
             native::draw_input(self.window.upcast_ref());
         }
         Ok(())
@@ -725,24 +605,19 @@ fn with_sends(
     let name = app.name.clone();
     let start = worker::work::<false, _, _>(plan, false, catalogue, move |plan| {
         let path = data_dir(&app)?.join("submissions");
-        let http = crate::sends::Sends::open(&path, plan, sender)?;
+        let http = crate::sends::Service::open(&path, plan)?.window(
+            1,
+            sender,
+            std::sync::Arc::default(),
+            || {},
+        )?;
         Ok((app.images, calls, http))
     });
     window(name, options, start)
 }
 
 #[cfg(feature = "queries")]
-pub fn run_queries() -> Result<(), String> {
-    queries(api::Provider::Queries)
-}
-
-#[cfg(feature = "query-clock")]
-pub fn run_timed_queries() -> Result<(), String> {
-    queries(api::Provider::TimedQueries)
-}
-
-#[cfg(feature = "queries")]
-fn queries(provider: api::Provider) -> Result<(), String> {
+pub fn run_queries(provider: api::Provider) -> Result<(), String> {
     let Some((bundle, dev, entry)) = package_for::<false>(provider)? else {
         return Ok(());
     };
@@ -867,13 +742,9 @@ fn show<const MOTION: bool, H: Http + 'static>(
     let mut options = Options::single(&app, &plan, entry, dev);
     options.motion::<MOTION>(&plan);
     #[cfg(feature = "wayland-desktop")]
-    if !MOTION
-        && !dev
-        && options.entry.url() == "/"
-        && std::env::var_os("EXACT_WAYLAND").is_some_and(|s| s == "direct")
-    {
-        options.prepare_direct(&plan);
-        if options.direct {
+    if direct::try_root::<MOTION>(&options.entry, dev) {
+        options.prepare_direct(&plan, &app.id);
+        if options.direct_id.is_some() {
             options.first = direct::First::lower(&plan);
         }
     }
@@ -890,7 +761,9 @@ struct Options {
     #[cfg(feature = "wayland-desktop")]
     first: Option<direct::First>,
     #[cfg(feature = "wayland-desktop")]
-    direct: bool,
+    direct_id: Option<String>,
+    #[cfg(feature = "wayland-routes")]
+    routed: bool,
     #[cfg(feature = "wayland-desktop")]
     text_input: bool,
     #[cfg(feature = "transfers")]
@@ -984,11 +857,7 @@ fn window(
     launch: impl FnOnce(text::Font, worker::Channels) -> Result<(), String> + Send + 'static,
 ) -> Result<(), String> {
     #[cfg(feature = "wayland-desktop")]
-    if options.direct
-        && !options.dev
-        && options.gesture.is_none()
-        && std::env::var_os("EXACT_WAYLAND").is_some_and(|s| s == "direct")
-    {
+    if options.direct_id.is_some() && options.gesture.is_none() && direct::requested(options.dev) {
         if let Some(display) = wayland_client::Connection::connect_to_env()
             .ok()
             .and_then(direct::prepare)
@@ -1151,14 +1020,11 @@ async fn session(
         let _ = close.unbounded_send(Ok(()));
         glib::Propagation::Stop
     });
+    let context = window.pango_context();
     let font = text::Font {
         row: text::theme_row(options.skip_theme_row),
-        round: window.pango_context().is_round_glyph_positions(),
-        description: window
-            .pango_context()
-            .font_description()
-            .unwrap_or_default()
-            .to_string(),
+        round: context.is_round_glyph_positions(),
+        theme: Some(context.font_description().unwrap_or_default()),
     };
     #[cfg(feature = "activities")]
     let companion = options
@@ -1170,6 +1036,10 @@ async fn session(
     #[cfg(feature = "commands")]
     let ticket = windows::Ticket::for_port(port.as_ref());
     let channels = worker::Channels {
+        opening: None,
+        open_web: Box::new(|url| {
+            glib::idle_add_once(move || entry::launch(&url, None));
+        }),
         scale: window.scale_factor(),
         drain_on_close: options.drain_on_close,
         system,
@@ -1269,7 +1139,9 @@ async fn session(
     let receipt_tx = state.input.clone();
     #[cfg(feature = "signed-live")]
     let clock_display = display.clone();
-    window.frame_clock().unwrap().connect_after_paint(move |_| {
+    let clock = window.frame_clock().unwrap();
+    clock.connect_paint(|clock| native::mark_paint(clock, false));
+    clock.connect_after_paint(move |frame_clock| {
         let Some(ground) = mounted.upgrade() else {
             return;
         };
@@ -1287,6 +1159,7 @@ async fn session(
                 return;
             }
             if let Some(receipt) = clock.pending.take() {
+                native::mark_paint(frame_clock, true);
                 #[cfg(feature = "signed-live")]
                 if let Some(display) = &clock_display {
                     display.painted(&ground, &receipt_tx, receipt);

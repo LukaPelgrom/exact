@@ -52,6 +52,7 @@ private class TestBoxSpec(
     val rTR: Float = 0f,
     val rBR: Float = 0f,
     val rBL: Float = 0f,
+    val flags: Int = 0,
 )
 
 private fun writeLeInt(out: ByteArrayOutputStream, v: Int) {
@@ -121,7 +122,7 @@ private fun buildDeltaFrame(
         writeLeInt(out, 1) // gen
         out.write(KIND_BOX)
         out.write(ROLE_NONE)
-        writeLeInt(out, 0) // flags
+        writeLeInt(out, b.flags)
         writeLeInt(out, 0) // parentId
         writeLeFloat(out, 0f)
         writeLeFloat(out, 0f)
@@ -152,6 +153,7 @@ private fun buildDeltaFrame(
  * 5. Zero per-frame `LinearGradient` `Shader` allocation when size/spec are unchanged, and clean
  *    reallocation on resize or stop change.
  * 6. Incremental `none` removal, node removal cleanup, and fail-closed rejection of malformed `EXGR`.
+ * 7. Tinted glass fallback, paint replacement and accessibility values in the same delta.
  */
 object GradientCanvasTest {
     private val primitives = CanvasPrimitives(
@@ -161,9 +163,12 @@ object GradientCanvasTest {
     private fun renderBox(scene: SceneState, id: Int): Bitmap {
         val node = scene.nodes.getValue(id)
         val bmp = Bitmap.createBitmap(node.width.toInt(), node.height.toInt(), Bitmap.Config.ARGB_8888)
-        if (!primitives.isInvisibleLeaf(node, scene)) {
+        val canvas = Canvas(bmp)
+        if (!primitives.isInvisibleLeaf(node, scene) &&
+            !primitives.tryDrawSimpleLeaf(canvas, scene, node, 0f, 0f, node.width, node.height)
+        ) {
             val hasRadius = node.radiusTL > 0f || node.radiusTR > 0f || node.radiusBR > 0f || node.radiusBL > 0f
-            primitives.drawBackground(Canvas(bmp), scene, node, node.width, node.height, hasRadius)
+            primitives.drawBackground(canvas, scene, node, node.width, node.height, hasRadius)
         }
         return bmp
     }
@@ -176,7 +181,8 @@ object GradientCanvasTest {
         testBorderRadiusClipping()
         testZeroPerFrameShaderAllocation()
         testRemovalsAndMalformedExgrFailClosed()
-        println("GradientCanvasTest: all 6 suites passed")
+        testTintedGlass()
+        println("GradientCanvasTest: all 7 suites passed")
     }
 
     private fun testLinearDirectionsAndMultiStops() {
@@ -226,6 +232,56 @@ object GradientCanvasTest {
         requireChannelNear(0xFF808080.toInt(), bmpDiag.getPixel(50, 50), 4, "135deg center")
         requireChannelNear(0xFF808080.toInt(), bmpDiag.getPixel(99, 0), 4, "135deg top-right perpendicular")
         requireChannelNear(0xFFFFFFFF.toInt(), bmpDiag.getPixel(99, 99), 4, "135deg bottom-right")
+    }
+
+    private fun testTintedGlass() {
+        val scene = SceneState()
+        val tint = 0xccb4c9d3.toInt()
+        val panel = TestBoxSpec(1, 36f, 20f, tint, 8f, 8f, 8f, 8f)
+        fun frame(revision: Long, tail: ByteArray) =
+            buildDeltaFrame(revision, revision == 1L, intArrayOf(1), listOf(panel), tail = tail)
+        fun record(magic: Int, bits: Int) = ByteBuffer.allocate(16).order(ByteOrder.LITTLE_ENDIAN)
+            .putInt(magic).putInt(1).putInt(1).putInt(bits).array()
+        val blur = record(0x52554c42, 20f.toBits()) + byteArrayOf(0x33, 0x44, 0x55, -1)
+        val value = record(AX_VALUE_TAIL_MAGIC, 500_000)
+        val progress = TestBoxSpec(1, 36f, 20f, tint, flags = FLAG_AX_VALUED)
+        scene.applyDelta(buildDeltaFrame(1, true, intArrayOf(1), listOf(progress), tail = value + blur))
+        requireEquals(500_000, scene.nodes.getValue(1).axValue, "accessibility value before glass")
+        requireTrue(scene.nodes.getValue(1).backdrop != null) { "glass after accessibility value" }
+
+        scene.applyDelta(frame(1, blur))
+        val fallback = renderBox(scene, 1)
+        requireEquals(0xff554433.toInt(), fallback.getPixel(18, 10), "software glass stays solid")
+        requireEquals(0, fallback.getPixel(0, 0), "software glass keeps rounded corners")
+        val node = scene.nodes.getValue(1)
+        fun checkCover(opaque: Boolean) {
+            scene.nodes[2] = SceneNode(2).apply {
+                flags = FLAG_PRESSABLE
+                width = 36f
+                height = 20f
+            }
+            scene.roots = intArrayOf(2, 1)
+            val covered = scene.coveredByLaterSibling(2, 10f, 8f, 24f, 12f)
+            val hit = CanvasAccessibility.hitVirtualAt(scene, 18f, 10f, 36f, 20f)
+            requireTrue(covered == opaque && hit == (if (opaque) -1 else 2)) {
+                "glass opaque=$opaque, covered=$covered, accessibility hit=$hit"
+            }
+        }
+        checkCover(true)
+        node.renderDirty = false
+        scene.applyDelta(frame(2, byteArrayOf()))
+        checkCover(false)
+        requireTrue(node.renderDirty) { "clearing blur must invalidate the display list" }
+        requireEquals(tint, renderBox(scene, 1).getPixel(18, 10), "ordinary alpha fill with same tint")
+        val duplicate = ByteBuffer.wrap(blur + blur.copyOfRange(8, blur.size)).order(ByteOrder.LITTLE_ENDIAN)
+        duplicate.putInt(4, 2)
+        val invalid = ByteBuffer.wrap(blur.copyOf()).order(ByteOrder.LITTLE_ENDIAN).putFloat(12, Float.NaN)
+        for (tail in listOf(blur.copyOf(16), blur.copyOf().apply { this[19] = 0 }, duplicate.array(), invalid.array())) {
+            requireThrows("invalid blur") { SceneState().applyDelta(frame(1, tail)) }
+        }
+        requireThrows("stale blur") {
+            scene.applyDelta(buildDeltaFrame(3, false, intArrayOf(1), emptyList(), tail = blur))
+        }
     }
 
     private fun testTranslucentCompositeAndOcclusion() {

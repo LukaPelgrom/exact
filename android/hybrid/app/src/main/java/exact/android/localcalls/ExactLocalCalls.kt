@@ -53,7 +53,7 @@ internal class LocalCalls(context: Activity) {
     private external fun take(handle: Long): ByteArray?
     private external fun complete(handle: Long, id: Long, reply: ByteArray?, now: Long): Boolean
 
-    private external fun sample(handle: Long, id: Long, sequence: Long, bytes: ByteArray): Boolean
+    private external fun sample(handle: Long, id: Long, sequence: Long, bytes: ByteArray, now: Long): Boolean
 
     fun restoreRequests(state: Bundle?) {
         presentation.restore(state?.getInt("exact.modules.nextCode") ?: 0)
@@ -212,7 +212,8 @@ internal class LocalCalls(context: Activity) {
                 publish = { bytes ->
                     suspendCoroutine { continuation ->
                         val posted = owner.post {
-                            val ok = handle() == h && leases.containsKey(id) && sample(h, id, sequence + 1, bytes)
+                            val ok = handle() == h && leases.containsKey(id) &&
+                                sample(h, id, sequence + 1, bytes, now())
                             if (ok) {
                                 sequence++
                                 drain()
@@ -238,9 +239,6 @@ internal class LocalCalls(context: Activity) {
                 override val context = EmptyCoroutineContext
                 override fun resumeWith(result: Result<ByteArray>) {
                     lease.finishSamples()
-                    result.exceptionOrNull()?.let { err ->
-                        android.util.Log.w("Exact", "LocalCalls $pkg/$op failed", err)
-                    }
                     owner.post {
                         if (retire(id, lease) && !worker.isShutdown && handle() == h) {
                             complete(h, id, result.getOrNull(), now())

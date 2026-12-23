@@ -140,3 +140,14 @@ async function loadStars() {
 
 loadStars();
 revealHeadline();
+
+const controls = document.querySelector('.metrics');
+controls.addEventListener('change', ({ target }) => {
+  document.getElementById('statistic').textContent = target.labels[0].textContent.trim() + ' LCP';
+  for (const row of document.querySelectorAll('#results tr')) {
+    const time = row.dataset[target.value];
+    row.querySelector('.bar').style.setProperty('--time', time);
+    row.lastElementChild.textContent = time + ' ms';
+  }
+});
+controls.hidden = false;

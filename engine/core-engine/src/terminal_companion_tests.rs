@@ -253,3 +253,57 @@ component App
         }
     }
 }
+
+#[test]
+#[cfg(all(target_pointer_width = "64", not(feature = "desktop-audio")))]
+fn unsplit_companion_size() {
+    let bytes = core::mem::size_of::<TerminalCompanion>();
+    assert!(bytes <= 104, "unsplit companion grew to {bytes} bytes");
+}
+
+#[test]
+fn repeated_display_labels_share_equal_metadata_only() {
+    let mut engine = open_terminal(
+        r#"component App:
+  view:
+    column:
+      for n in range(12) key=n:
+        text `Item ${n}` opacity=(n == 0 ? 0.5 : 1)
+"#,
+    );
+    let (_, display) = engine.take_revision_with_display(None).unwrap().unwrap();
+    let mut labels = display.nodes.values().filter(|m| m.paragraph.is_some());
+    let first = labels.next().unwrap();
+    let second = labels.next().unwrap();
+    assert_ne!(first.opacity, second.opacity);
+    assert_eq!(labels.filter(|m| Arc::ptr_eq(m, second)).count(), 10);
+}
+
+#[test]
+fn only_the_height_owner_detaches_from_shared_metadata() {
+    let mut engine = open_terminal(
+        r#"component App:
+  state size = 80
+  action released(height: number, speed: number):
+    size = height
+  view:
+    column:
+      for n in range(3) key=n:
+        column id="panel" height=size box-sizing="border-box":
+          if n == 1:
+            column heightDragFor="panel" heightrelease=released
+"#,
+    );
+    let (_, display) = engine.take_revision_with_display(None).unwrap().unwrap();
+    let panels: Vec<_> = display
+        .nodes
+        .values()
+        .filter(|m| m.id.as_deref() == Some("panel"))
+        .collect();
+    let [first, owner, last] = panels.as_slice() else {
+        panic!("expected three panels")
+    };
+    assert!(owner.height_owner && !first.height_owner && !last.height_owner);
+    assert!(!Arc::ptr_eq(first, owner));
+    assert!(Arc::ptr_eq(first, last));
+}

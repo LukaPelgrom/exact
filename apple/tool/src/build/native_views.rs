@@ -64,9 +64,7 @@ pub const HATCH_HOOKS: &str = "\
 /// Return sorted canonical paths to `modules/apple/*.swift` confined inside `app_dir/modules/apple`.
 pub fn discover_swift_sources(app_dir: &Path) -> Result<Vec<PathBuf>, String> {
     let mod_dir = app_dir.join("modules/apple");
-    if !mod_dir.exists() {
-        return Ok(Vec::new());
-    }
+    return_if!(!mod_dir.exists() => Ok(Vec::new()));
     let app_canon = app_dir
         .canonicalize()
         .map_err(|e| format!("cannot canonicalize app dir {}: {e}", app_dir.display()))?;
@@ -135,9 +133,7 @@ pub(super) fn configure(
     resident: bool,
 ) -> Result<(), String> {
     packages.resident = resident;
-    if !packages.selected() {
-        return Ok(());
-    }
+    return_if!(!packages.selected() => Ok(()));
     reject_if!(canvas =>
         "plans combining Canvas and app-owned native views are not yet supported on Apple");
     reject_if!(resident =>

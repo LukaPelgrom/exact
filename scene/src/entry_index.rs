@@ -227,8 +227,9 @@ impl CompactKeys {
     }
 }
 
-#[derive(Clone, Debug, Default, PartialEq)]
-pub(crate) struct EntryIndex(CompactKeys);
+#[cfg_attr(not(debug_assertions), derive(Clone, Debug, Default, PartialEq))]
+#[cfg_attr(debug_assertions, derive(Debug, Default))]
+pub(crate) struct EntryIndex(CompactKeys, #[cfg(debug_assertions)] std::sync::atomic::AtomicBool);
 
 /// Whether two versions of the same visit produce identical index keys and coverage effects.
 #[inline]
@@ -301,10 +302,14 @@ impl EntryIndex {
     }
 
     fn first(&self, keys: Range<Key>) -> Option<Key> {
+        #[cfg(debug_assertions)]
+        self.record_query(keys.start.0);
         self.0.first(keys)
     }
 
     fn last(&self, keys: Range<Key>) -> Option<Key> {
+        #[cfg(debug_assertions)]
+        self.record_query(keys.start.0);
         self.0.last(keys)
     }
 
@@ -533,4 +538,109 @@ fn references(entry: Entry) -> impl Iterator<Item = u32> {
     [entry.node, if entry.outlet == entry.node { 0 } else { entry.outlet }]
         .into_iter()
         .filter(|&node| node != 0)
+}
+
+// A clone has the same keys and starts its own query history.
+#[cfg(debug_assertions)]
+impl Clone for EntryIndex {
+    fn clone(&self) -> Self {
+        Self(self.0.clone(), Default::default())
+    }
+}
+
+#[cfg(debug_assertions)]
+impl PartialEq for EntryIndex {
+    fn eq(&self, other: &Self) -> bool {
+        self.0 == other.0
+    }
+}
+
+// The outlet mount applies this projection only to plans with splits.
+#[cfg(any(
+    target_os = "linux",
+    target_os = "windows",
+    all(target_os = "macos", not(exact_host_appkit))
+))]
+mod desktop {
+    use super::*;
+
+    /// A pane that was visible before applying the desktop projection.
+    const PANE: u64 = 9 << 56;
+    /// (root order, parent, child index) restores the owner before the next delta.
+    const LAYER: u64 = 10 << 56;
+
+    impl Snapshot {
+        pub fn inactive_panes(&self) -> impl Iterator<Item = u32> + '_ {
+            #[cfg(debug_assertions)]
+            if let Some(index) = &self.entry_index {
+                index.record_query(PANE);
+            }
+            self.entry_index.iter().flat_map(|i| i.0.range(relation(PANE))).map(|k| k.1 as u32)
+        }
+
+        /// Restore the entry tree before the next delta or menu validation.
+        pub fn restore_panes(&mut self) {
+            let Some(index) = &mut self.entry_index else { return };
+            while let Some(key) = index.last(relation(LAYER)) {
+                index.0.remove(&key);
+                let node = self.roots.pop().unwrap();
+                let parent = key.1 as u32;
+                self.parents.insert(node, parent);
+                self.items.get_mut(&parent).unwrap().children.insert(key.2 as usize, node);
+            }
+            while let Some(key) = index.first(relation(PANE)) {
+                index.0.remove(&key);
+                self.covered.remove(&(key.1 as u32));
+            }
+        }
+
+        /// Keep the pane mounted. An open dialog or menu above it has its own root.
+        pub fn cover_panes(
+            &mut self,
+            panes: impl Iterator<Item = u32>,
+            layers: impl Iterator<Item = u32>,
+        ) {
+            let index = self.entry_index.get_or_insert_with(Default::default);
+            for pane in panes {
+                if self.covered.insert(pane) {
+                    index.0.insert(Key(PANE, u64::from(pane), 0));
+                }
+            }
+            if index.first(relation(PANE)).is_none() {
+                return;
+            }
+            for layer in layers {
+                let Some(&parent) = self.parents.get(&layer) else { continue };
+                let mut ancestors =
+                    std::iter::successors(Some(parent), |id| self.parents.get(id).copied());
+                if !ancestors.any(|id| index.first(prefix(PANE, Some(id.into()))).is_some()) {
+                    continue;
+                }
+                let children = &mut self.items.get_mut(&parent).unwrap().children;
+                let at = children.iter().position(|&id| id == layer).unwrap();
+                children.remove(at);
+                self.parents.remove(&layer);
+                self.roots.push(layer);
+                // Undo in reverse order so sibling offsets still refer to the same slots.
+                index.0.insert(Key(LAYER | self.roots.len() as u64, u64::from(parent), at as u64));
+            }
+        }
+    }
+}
+
+#[cfg(debug_assertions)]
+impl EntryIndex {
+    fn record_query(&self, tag: u64) {
+        if tag >= 9 << 56 {
+            self.1.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+}
+
+#[cfg(debug_assertions)]
+impl Snapshot {
+    #[doc(hidden)]
+    pub fn queried_panes(&self) -> bool {
+        self.entry_index.as_ref().is_some_and(|i| i.1.load(std::sync::atomic::Ordering::Relaxed))
+    }
 }

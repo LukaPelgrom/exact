@@ -26,7 +26,7 @@ pub fn frames(mut check: impl FnMut(&Frame, &[Quad])) {
     ] {
         let plan = contract::compile(source).unwrap();
         for size in [(361, 267), (640, 480)] {
-            let host = Host::boot(plan.clone(), path, (), (), size).unwrap();
+            let host = Host::boot(plan.clone(), path, (), Default::default(), size).unwrap();
             let expected = host.stage();
             let mut batch = Vec::new();
             let out = host.stage_static_layers::<true>(Vec::new(), &mut batch);

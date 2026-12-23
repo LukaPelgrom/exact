@@ -47,8 +47,7 @@ final class ExactTextDocument: NSDocument {
     editor = text
     window.contentView = scroll
     window.initialFirstResponder = text
-    let controller = NSWindowController(window: window)
-    addWindowController(controller)
+    addWindowController(NSWindowController(window: window))
   }
 
   static func installCommands() {
@@ -63,34 +62,29 @@ final class ExactTextDocument: NSDocument {
       main.insertItem(item, at: index)
       return menu
     }
-    let menu = section("File", at: 1)
-    let open = menu.addItem(
-      withTitle: "Open…", action: #selector(NSDocumentController.openDocument(_:)),
-      keyEquivalent: "o")
+    @discardableResult
+    func add(_ menu: NSMenu, _ title: String, _ action: Selector, _ key: String = "") -> NSMenuItem
+    {
+      menu.addItem(withTitle: title, action: action, keyEquivalent: key)
+    }
+    let file = section("File", at: 1)
+    let open = add(file, "Open…", #selector(NSDocumentController.openDocument(_:)), "o")
     open.target = NSDocumentController.shared
-    menu.addItem(
-      withTitle: "New Document from Selection",
-      action: #selector(SessionView.copySelectionToDocument(_:)), keyEquivalent: "")
-    menu.addItem(withTitle: "Save", action: #selector(NSDocument.save(_:)), keyEquivalent: "s")
-    menu.addItem(
-      withTitle: "Save As…", action: #selector(NSDocument.saveAs(_:)), keyEquivalent: "S")
+    add(file, "New Document from Selection", #selector(SessionView.copySelectionToDocument(_:)))
+    add(file, "Save", #selector(NSDocument.save(_:)), "s")
+    add(file, "Save As…", #selector(NSDocument.saveAs(_:)), "S")
     let view = section("View", at: main.items.count - 1)
-    view.addItem(
-      withTitle: "Table View", action: #selector(SessionView.toggleWorkspaceTable(_:)),
-      keyEquivalent: "2")
-    view.addItem(
-      withTitle: "Focus Editor", action: #selector(SessionView.focusWorkspaceEditor(_:)),
-      keyEquivalent: "3")
-    view.addItem(
-      withTitle: "Reset Pane Widths", action: #selector(SessionView.resetWorkspacePanes(_:)),
-      keyEquivalent: "")
+    add(view, "Table View", #selector(SessionView.toggleWorkspaceTable(_:)), "2")
+    add(view, "Focus Editor", #selector(SessionView.focusWorkspaceEditor(_:)), "3")
+    add(view, "Reset Pane Widths", #selector(SessionView.resetWorkspacePanes(_:)))
   }
 }
 
 extension SessionView: NSMenuItemValidation {
+  fileprivate var workspace: MacWorkspace? { workspaceStorage as? MacWorkspace }
+
   func validateMenuItem(_ item: NSMenuItem) -> Bool {
-    guard let workspace = workspaceStorage as? MacWorkspace, appOpenDialogsCount(self) == 0
-    else { return false }
+    guard let workspace, appOpenDialogsCount(self) == 0 else { return false }
     switch item.action {
     case #selector(toggleWorkspaceTable(_:)):
       item.state = workspace.showingTable ? .on : .off
@@ -103,26 +97,20 @@ extension SessionView: NSMenuItemValidation {
   }
 
   @objc func resetWorkspacePanes(_ sender: Any?) {
-    (workspaceStorage as? MacWorkspace)?.resetPanes()
+    workspace?.resetPanes()
   }
 
   @objc func focusWorkspaceEditor(_ sender: Any?) {
-    if let workspace = workspaceStorage as? MacWorkspace {
-      _ = workspace.focus(workspace.options.documentField)
-    }
+    if let workspace { _ = workspace.focus(workspace.options.documentField) }
   }
 
   @objc func toggleWorkspaceTable(_ sender: Any?) {
-    (workspaceStorage as? MacWorkspace)?.toggleTable()
+    workspace?.toggleTable()
   }
 
   @objc func copySelectionToDocument(_ sender: Any?) {
-    guard let workspace = workspaceStorage as? MacWorkspace,
-      let body = workspace.text(workspace.options.documentField)
-    else {
-      NSSound.beep()
-      return
-    }
+    guard let workspace, let body = workspace.text(workspace.options.documentField)
+    else { return NSSound.beep() }
     do {
       let controller = NSDocumentController.shared
       let document = try controller.makeUntitledDocument(ofType: "public.plain-text")
@@ -163,8 +151,8 @@ extension MacWorkspace: NSWindowDelegate {
   static func review(windows: [ExactWindow], completion: @escaping @MainActor (Bool) -> Void)
     -> NSApplication.TerminateReply
   {
-    let workspaces = windows.compactMap { $0.sessionView?.workspaceStorage as? MacWorkspace }
-    guard !workspaces.contains(where: { $0.waitingForReview }) else { return .terminateCancel }
+    let workspaces = windows.compactMap(\.sessionView?.workspace)
+    guard !workspaces.contains(where: \.waitingForReview) else { return .terminateCancel }
     return review(workspaces, deadline: .now() + 2, completion: completion)
   }
 
@@ -173,10 +161,9 @@ extension MacWorkspace: NSWindowDelegate {
     completion: @escaping @MainActor (Bool) -> Void
   ) -> NSApplication.TerminateReply {
     // A keystroke can be in flight before the first unsaved indicator appears.
-    let candidates = workspaces.compactMap { $0.host }.filter { $0.window != nil }
+    let candidates = workspaces.compactMap(\.host).filter { $0.window != nil }
     guard candidates.allSatisfy({ $0.commitActiveFieldDraft() && macDraftReady($0) }) else {
-      if DispatchTime.now() < deadline && !candidates.contains(where: { macWorkspaceComposing($0) })
-      {
+      if DispatchTime.now() < deadline && !candidates.contains(where: macWorkspaceComposing) {
         for workspace in workspaces { workspace.waitingForReview = true }
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.01) {
           for workspace in workspaces { workspace.waitingForReview = false }
@@ -198,10 +185,7 @@ extension MacWorkspace: NSWindowDelegate {
     let replies = DispatchGroup()
     var success = true
     let confirmed = MacReview.confirm(
-      hosts,
-      allows: { host in
-        (host.workspaceStorage as? MacWorkspace)?.confirmDiscard() == true
-      },
+      hosts, allows: { $0.workspace?.confirmDiscard() == true },
       discard: { host in
         guard let window = host.window else { return false }
         let sheet = NSPanel(

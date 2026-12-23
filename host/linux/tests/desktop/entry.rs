@@ -197,6 +197,29 @@ fn seeded_large_package_prepares_the_display_on_the_caller() {
         .unwrap();
 }
 
+#[cfg(feature = "wayland-desktop")]
+#[test]
+#[ignore = "requires EXACT_WAYLAND=direct with no GTK display"]
+fn seeded_large_direct_package_opens_without_gtk() {
+    let dir = tempfile::tempdir().unwrap();
+    let caption = "x".repeat(1 << 20);
+    let source = format!("component App:\n  view:\n    text \"{caption}\"\n");
+    let plan = contract::compile(&source).unwrap();
+    let app = api::describe(dir.path(), &plan, false).unwrap();
+    let bytes = api::encode(&app, &plan).unwrap();
+    assert!(bytes.len() >= 1 << 20);
+    let entry = LaunchUrl::default();
+    let (opened, _) = Package(bytes.clone())
+        .open::<false>(api::Provider::Plain, false, &entry)
+        .unwrap();
+    assert_eq!(opened.id, app.id);
+
+    let error = Package(bytes)
+        .open::<false>(api::Provider::Plain, true, &entry)
+        .err();
+    assert_eq!(error.as_deref(), Some("wrong Linux host or launch mode"));
+}
+
 #[test]
 fn seeded_large_package_reports_the_package_error_first() {
     let run = |result: Result<u32, String>| {

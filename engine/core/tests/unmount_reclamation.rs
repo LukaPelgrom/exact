@@ -246,8 +246,10 @@ fn small_post_burst_scroll_reuses_low_slots_and_bounds_retention() {
     // Each window fits below the 16 KiB threshold for bulk edits.
     let mut active = Vec::new();
     let mut max_slot = 0u32;
-    let mut after_warmup = 0isize;
-    for step in 0..30usize {
+    // The heap rises and falls as buffers double and are trimmed, about every 20
+    // windows, so a window's high-water mark is compared with a later one's.
+    let (mut after_warmup, mut end_bytes) = (0isize, 0isize);
+    for step in 0..80usize {
         let added = session
             .turn(|turn| {
                 for id in active.drain(..) {
@@ -277,11 +279,13 @@ fn small_post_burst_scroll_reuses_low_slots_and_bounds_retention() {
             max_slot = max_slot.max(id.slot);
         }
         active = added;
-        if step == 4 {
-            after_warmup = live_stats().0;
+        let bytes = live_stats().0;
+        if (20..40).contains(&step) {
+            after_warmup = after_warmup.max(bytes);
+        } else if step >= 60 {
+            end_bytes = end_bytes.max(bytes);
         }
     }
-    let (end_bytes, _) = live_stats();
     eprintln!(
         "Window max slot {max_slot}, live byte change after warmup {}",
         end_bytes - after_warmup
@@ -298,7 +302,7 @@ fn small_post_burst_scroll_reuses_low_slots_and_bounds_retention() {
     for (i, &id) in active.iter().enumerate() {
         assert_eq!(
             reader.get(id).unwrap().text.try_string().unwrap(),
-            format!("window-row-29-{i}-sliding-payload")
+            format!("window-row-79-{i}-sliding-payload")
         );
     }
 }

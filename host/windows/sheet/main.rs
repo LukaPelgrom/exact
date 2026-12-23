@@ -1,6 +1,8 @@
 #![cfg_attr(all(windows, not(test)), windows_subsystem = "windows")]
 
 use exact_plan::{Plan, Value};
+#[cfg(any(windows, test))]
+use exact_windows::DocumentChoice;
 use std::path::Path;
 
 #[cfg(test)]
@@ -16,9 +18,15 @@ fn plan() -> Result<Plan, String> {
 mod file;
 type Table = file::Document;
 
+const ROOT_GRID: Option<&str> = Some("selection");
+const INPUTS: usize = 2;
+#[cfg(feature = "button-access")]
+const LIST_BUTTONS: bool = false;
+const FIND_KEYS: bool = false;
+const CTRL_ENTER: Option<(&str, &str)> = Some(("draft", "commit"));
 const INPUT: &str = "tableText";
 const EXPORT: &str = "calculate";
-const SOURCES: &[&str] = &[EXPORT, INPUT];
+const SOURCES: &[&str] = &[EXPORT, "sortRows", INPUT];
 const MANIFEST: &str = include_str!("../../../apps/sheet/app.json");
 const MODULE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/sheet.ibc"));
 
@@ -44,16 +52,33 @@ fn read(path: &Path) -> Result<Source, String> {
     Ok(Source { text, csv })
 }
 
+#[cfg(any(windows, test))]
+fn table(
+    paths: impl Iterator<Item = std::path::PathBuf>,
+    choose: impl FnOnce() -> Result<DocumentChoice, String>,
+) -> Result<Option<Source>, String> {
+    Ok(match file::one_path(paths, choose)? {
+        DocumentChoice::Open(path) => Some(read(&path)?),
+        DocumentChoice::New => Some(Source {
+            text: "\t\t\t\t\t\n".repeat(20),
+            csv: false,
+        }),
+        DocumentChoice::Cancel => None,
+    })
+}
+
 #[cfg(windows)]
 fn launch() -> Result<(), String> {
-    let mut args = std::env::args_os().skip(1);
-    let source = match args.next() {
-        None => Source {
-            text: include_str!("../../../apps/sheet/Market.tsv").to_owned(),
-            csv: false,
-        },
-        Some(path) if args.len() == 0 => read(Path::new(&path))?,
-        Some(_) => return Err("Open one table at a time.".into()),
+    let Some(source) = table(file::paths(), || {
+        exact_windows::choose_file_or_new(
+            "Open or create a table",
+            ("Tables", "*.tsv;*.csv"),
+            "New blank table",
+        )
+        .map_err(|e| e.to_string())
+    })?
+    else {
+        return Ok(());
     };
     let plan = plan()?;
     let calls = Table::new(&plan, source)?;
@@ -62,16 +87,7 @@ fn launch() -> Result<(), String> {
 
 #[cfg(windows)]
 fn main() -> Result<(), String> {
-    use windows::core::{w, HSTRING};
-    use windows::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONERROR};
-    launch().inspect_err(|error| unsafe {
-        MessageBoxW(
-            None,
-            &HSTRING::from(error.as_str()),
-            w!("Sheet"),
-            MB_ICONERROR,
-        );
-    })
+    exact_windows::run_desktop("Sheet", launch)
 }
 
 #[cfg(not(windows))]

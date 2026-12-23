@@ -723,7 +723,10 @@ MainActor.assumeIsolated {
       edge.frame.minY == -second.safeAreaInsets.top && second.safeAreaInsets.top >= height)
     precondition(bitmap.superlayer === edge.contentView?.layer && view.frame == rect)
   }
+  let mounted = view.edgeBindings
+  precondition(!mounted.isEmpty && mounted.allSatisfy { $0.isActive })
   view.imageEdges = 0
+  precondition(view.edgeBindings.isEmpty && mounted.allSatisfy { !$0.isActive })
   precondition(bg.superview == nil && bitmap.superlayer === view.layer && bitmap.contents != nil)
   precondition(view.layer!.masksToBounds)
   view.configure(

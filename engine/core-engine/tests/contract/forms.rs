@@ -26,19 +26,21 @@ fn seeded_select_matches_a_live_option_with_a_distinct_value() {
     let first = Choices::read(&scene, popup).expect("choices for the displayed select");
     let rows = &first.options;
     assert_eq!(first.selected, Some(1));
-    assert_eq!(rows.len(), 5);
+    assert_eq!(rows.len(), 7);
     assert_eq!(rows[0].title, rows[1].title);
     assert_eq!(rows[0].value, "west");
     assert_eq!(rows[1].value, "east");
     assert_eq!(rows[3].value, "");
     assert_eq!(rows[4].value, "Museum");
+    assert_eq!(rows[5].value, "\u{304c}");
+    assert_eq!(rows[6].value, "\u{304b}\u{3099}");
     assert!(!rows[2].enabled);
     assert!(!engine.choose(popup, &rows[2]).unwrap());
     assert!(!engine.choose(lock, &rows[0]).unwrap());
     let mut fake = rows[0].clone();
     fake.value = "east".into();
     assert!(!engine.choose(popup, &fake).unwrap());
-    for &i in &[0, 3] {
+    for &i in &[0, 3, 5, 6] {
         assert!(engine.choose(popup, &rows[i]).unwrap());
         update(&mut engine, &mut scene);
         assert_eq!(Choices::read(&scene, popup).unwrap().selected, Some(i));

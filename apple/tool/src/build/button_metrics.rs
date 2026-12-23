@@ -52,9 +52,7 @@ pub(super) fn content(plan: &Plan) -> Content {
     let mut cache = Default::default();
     let mounts = exact_core_plan::Mounts::new(plan, &mut cache);
     let eligible = mounts.button_metrics_eligible_nodes();
-    if !eligible.contains(&true) {
-        return content;
-    }
+    return_if!(!eligible.contains(&true) => content);
     let mut by_node = vec![Vec::new(); eligible.len()];
     for index in (0..eligible.len()).filter(|&i| eligible[i]) {
         let id = NodesId(index as u32);
@@ -104,9 +102,7 @@ pub(crate) fn target_error(
     plan: &Plan,
     manifest: &contract::Manifest,
 ) -> Option<(NodesId, &'static str)> {
-    if !sized(plan) {
-        return None;
-    }
+    return_if!(!sized(plan) => None);
     if let Some(owner) = content(plan).glass {
         let Ok(version) = exact_apple_stamp::plist::minimum_os(manifest, Some("16.0")) else {
             return Some((owner, "Set host.ios.minimumOS to a valid version of 26.0 or later for sized glass buttons."));

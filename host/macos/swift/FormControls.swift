@@ -82,15 +82,11 @@ class MacFormView: NSView, MacFormControl {
   }
 
   private func applyValue(_ snapshot: Snapshot, _ id: UInt32) {
-    if let select = self as? SceneSelectView {
-      select.updateChoices(snapshot)
-      return
-    }
+    if let select = self as? SceneSelectView { return select.updateChoices(snapshot) }
     let row: ExactSceneFormControl? = snapshot.row(id, .formcontrol)
     let flags = row?.flags ?? 0
     if let range = self as? SceneRangeView {
-      range.updateBounds(flags & 4 != 0 ? row : nil)
-      return
+      return range.updateBounds(flags & 4 != 0 ? row : nil)
     }
     let authored: ExactSceneAuthored? = snapshot.row(id, .authored)
     let checked = flags & 1 != 0 || (authored?.state ?? 0) & macFormCheckedMask != 0
@@ -113,6 +109,12 @@ final class SceneSelectView: MacFormView {
   private struct Choice: Equatable {
     let title: String, value: String
     let enabled: Bool
+
+    func hasValue(_ key: String) -> Bool { value.utf8.elementsEqual(key.utf8) }
+
+    static func == (lhs: Choice, rhs: Choice) -> Bool {
+      lhs.enabled == rhs.enabled && lhs.title == rhs.title && lhs.hasValue(rhs.value)
+    }
   }
 
   private var choices: [Choice] = []
@@ -152,7 +154,7 @@ final class SceneSelectView: MacFormView {
       }
     }
     let value = snapshot.text(nodeId)
-    if let index = choices.firstIndex(where: { $0.value == value })
+    if let index = choices.firstIndex(where: { $0.hasValue(value) })
       ?? choices.firstIndex(where: { $0.enabled }) ?? choices.indices.first,
       popup.indexOfSelectedItem != index
     {
@@ -162,7 +164,7 @@ final class SceneSelectView: MacFormView {
 
   func selectValueFromScript(_ value: String) -> Bool {
     guard popup.isEnabled,
-      let index = choices.firstIndex(where: { $0.enabled && $0.value == value })
+      let index = choices.firstIndex(where: { $0.enabled && $0.hasValue(value) })
     else { return false }
     popup.selectItem(at: index)
     selectionChanged()
