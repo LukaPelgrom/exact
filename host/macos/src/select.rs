@@ -185,6 +185,7 @@ selection_flags! {
         audio: false,
         clipboard_writer: false from exact_core_plan::clipboard_writer_required(plan),
         bar_menus: false,
+        leading_titles: false,
         shortcut_rows: false,
         button_hints: false,
         invokers: true,
