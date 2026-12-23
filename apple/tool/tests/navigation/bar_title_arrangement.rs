@@ -13,18 +13,20 @@ pub(crate) fn verify(
 ) {
     let arr_host = fs::read_to_string(repo_root.join("apple/swift/ArrangementHost.swift")).unwrap();
     assert_eq!(
-        arr_host.matches("syncBlankLargeTitle(host, owner,").count(),
+        arr_host
+            .matches("syncArrangementTitle(host, owner,")
+            .count(),
         2,
-        "ArrangementHost must sync blank large title after apply and release"
+        "ArrangementHost must sync the title after apply and release"
     );
     assert!(
         arr_host.contains(
             "let entry = host.entryByNode[pair.ownerNode],\n        host.controllers[entry.visit] === owner"
         ),
-        "ArrangementHost.remove must verify live owner identity before syncing blank title"
+        "ArrangementHost.remove must verify live owner identity before syncing the title"
     );
     if !stdout.contains("CHROME_ARRANGEMENT_REQUIRES_IOS_27_1") {
-        let omitted = harness.replace("syncBlankLargeTitle(session, owner, 20)", "");
+        let omitted = harness.replace("syncArrangementTitle(session, owner, 20)", "");
         assert_ne!(omitted, harness);
         let omitted_harness = tmp_dir.join("HarnessNoArrSync.swift");
         fs::write(&omitted_harness, omitted).unwrap();

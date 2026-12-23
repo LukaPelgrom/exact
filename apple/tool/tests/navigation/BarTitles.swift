@@ -537,23 +537,6 @@ extension ChromeBarItemsMain {
       let inlineSettings = try! JSONDecoder().decode(
         ArrangementSettings.self,
         from: Data("{\"pane-layout\":\"horizontal\",\"title-display\":\"inline\"}".utf8))
-      snap.chromes[20]?.title_mode = 2
-      session.applyNavigationChrome(changed: true, coverage: [])
-      check(item.titleView != nil, "missing leading heading")
-      let leading = item.leftBarButtonItems?.last
-      session.arrangementOwner = owner
-      arr.apply(largeSettings, to: owner, primary: nil, secondary: nil)
-      syncArrangementTitle(session, owner, 20)
-      check(
-        item.titleView == nil && item.leftBarButtonItems?.last !== leading,
-        "arrangement kept a second heading beside its large title")
-      arr.apply(inlineSettings, to: owner, primary: nil, secondary: nil)
-      session.applyNavigationChrome(changed: true, coverage: [])
-      check(item.titleView == nil, "a header update displaced the arranged title")
-      arr.release(owner)
-      session.arrangementOwner = nil
-      syncArrangementTitle(session, owner, 20)
-      check(item.titleView != nil, "releasing the arrangement lost the leading title")
       snap.chromes[20]?.title_mode = 0
       snap.store.texts[key] = "\u{00A0}"
       session.applyNavigationChrome(changed: true, coverage: [])
@@ -580,6 +563,23 @@ extension ChromeBarItemsMain {
         owner.title == "" && item.largeTitle == nil,
         "arrangement release must restore nil largeTitle")
       snap.store.texts[key] = "Detail"
+      snap.chromes[20]?.title_mode = 2
+      session.applyNavigationChrome(changed: true, coverage: [])
+      check(item.titleView != nil, "missing leading heading")
+      let leading = item.leftBarButtonItems?.last
+      session.arrangementOwner = owner
+      arr.apply(largeSettings, to: owner, primary: nil, secondary: nil)
+      syncArrangementTitle(session, owner, 20)
+      check(
+        item.titleView == nil && item.leftBarButtonItems?.last !== leading,
+        "arrangement kept a second heading beside its large title")
+      arr.apply(inlineSettings, to: owner, primary: nil, secondary: nil)
+      session.applyNavigationChrome(changed: true, coverage: [])
+      check(item.titleView == nil, "a header update displaced the arranged title")
+      arr.release(owner)
+      session.arrangementOwner = nil
+      syncArrangementTitle(session, owner, 20)
+      check(item.titleView != nil, "releasing the arrangement lost the leading title")
     } else {
       print("CHROME_ARRANGEMENT_REQUIRES_IOS_27_1")
     }
