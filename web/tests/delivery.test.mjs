@@ -433,6 +433,30 @@ test('a cached blob is verified again before its fetch is skipped', async () => 
   expect(dec.decode(await reader.openAsset('app.html'))).toBe(shared);
 });
 
+test('a hash that cannot be computed for a kept blob is an error, not a damaged blob', async () => {
+  const storage = memoryStorage();
+  const shared = '<h1>shared</h1>';
+  await tab(storage, 'tab-1').applySignedBundle(makeRelease({ seq: 2, payloads: { 'app.html': shared } }));
+  const next = makeRelease({ seq: 3, payloads: { 'app.html': shared, 'b.txt': 'v3' } });
+  const before = stored(storage);
+  const subtle = crypto.subtle;
+  const digest = subtle.digest;
+  let failed = false;
+  subtle.digest = async function (alg, data) {
+    if (!failed && dec.decode(data) === shared) {
+      failed = true;
+      throw new Error('hash unavailable');
+    }
+    return digest.call(subtle, alg, data);
+  };
+  try {
+    await expect(tab(storage, 'tab-1').applySignedBundle(next)).rejects.toThrow(/hash unavailable/);
+  } finally {
+    delete subtle.digest;
+  }
+  expect(stored(storage).active).toEqual(before.active);
+});
+
 test('release blobs are kept in CacheStorage, and a release whose cached blobs are gone is staged again', async () => {
   const storage = memoryStorage();
   const release = () => makeRelease({ seq: 2, payloads: { 'app.html': '<h1>v2</h1>' } });

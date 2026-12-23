@@ -235,7 +235,10 @@ pub(crate) fn fold_function(plan: &Plan, f: Stdlib, args: &[Value]) -> Option<Va
     asm.call(f);
     let bytes = asm.finish();
     let steps = exact_core_eval::lower(&bytes).ok()?;
-    let mut scope = super::calls::CallScope { params: args };
+    let mut scope = crate::bindings::ConstantScope {
+        params: args,
+        ..Default::default()
+    };
     exact_core_eval::run(&steps, plan, &mut scope).ok()
 }
 

@@ -80,17 +80,15 @@ struct AppRouteOwners {
     var allocation: Allocation?
     if let content {
       guard let window = host.window, content.belongs(to: window, owner: id) else { return nil }
-      let size = content.bounds.size
+      let bounds = content.bounds
+      guard !bounds.intersection(content.safeAreaRect).isEmpty else { return nil }
       let safe = content.safeAreaInsets
-      guard size.width > safe.left + safe.right, size.height > safe.top + safe.bottom else {
-        return nil
-      }
       let cover =
         content.dialog
         ? content.window?.styleMask.contains(.fullSizeContentView) == true : host.viewport.cover
       guard let hierarchy = content.source.sample(content, host, safe: safe) else { return nil }
       allocation = Allocation(
-        size: size, safe: safe, cover: cover, hierarchy: hierarchy)
+        size: bounds.size, safe: safe, cover: cover, hierarchy: hierarchy)
     }
     let previous = admitted[id.node]
     let last = previous?.generation == id.generation ? previous?.allocation : nil

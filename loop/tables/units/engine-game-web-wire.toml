@@ -1,0 +1,10 @@
+check = "bun test game/web/tests/publication-wire.test.mjs"
+measured_ms = 274
+budget_ms = 600
+readings_ms = [274, 259, 272, 247, 206]
+
+gate = true
+
+paths = ["game/web/wire.mjs", "game/web/build.mjs", "game/web/tests/publication-wire.test.mjs", "game/web/tests/fixtures/publication-wire.json"]
+
+reason = "The page and the generated worker must agree with Rust bytes and preserve the payload budget."

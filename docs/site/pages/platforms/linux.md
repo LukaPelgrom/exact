@@ -1,6 +1,6 @@
 # Develop and build for Linux
 
-The Linux host is an alpha. It shows an app in a GTK 4 window on Wayland or X11, for Linux on x86-64 only. Check an app for Linux on any computer, then run and build it on Linux.
+The Linux host is an alpha. It shows an app in a window on Wayland or X11, for Linux on x86-64 only. Check an app for Linux on any computer, then run and build it on Linux.
 
 ## Check an app for Linux
 
@@ -26,11 +26,13 @@ On Linux x86-64, install a C compiler, `pkg-config` and the GTK 4.14 or later de
 sudo apt install build-essential pkg-config libgtk-4-dev
 ```
 
-Follow [Install Exact](../start.md#install-exact). The `exact` command looks beside itself for GTK programs called presenters. Install the core presenters from the clone.
+Follow [Install Exact](../start.md#install-exact). The `exact` command looks beside itself for programs called presenters, which show the app. Install the core presenters from the clone.
 
 ```sh
-cargo install --locked --path host/linux --features local,sends,commands,script --bins
+cargo install --locked --profile linux --path host/linux --features local,sends,commands,script,wayland-desktop --bins
 ```
+
+The `linux` profile makes the presenters smaller, and an app with a smaller presenter opens sooner the first time it runs. The `wayland-desktop` feature lets a [plain app draw its own window](#run-and-build-the-app) and adds about 2 MB to every app you build. Leave it out if your apps open in GTK windows.
 
 `exact setup` then reports `linux ready`. Until then it reports `linux unavailable` and names the presenter it is missing, such as `exact-linux-desktop`. On a computer other than Linux x86-64, it reports that Linux builds need one. Apps that use optional Linux capabilities such as collections or accounts need the matching Cargo features from [host/linux/Cargo.toml](https://github.com/expo/exact/blob/main/host/linux/Cargo.toml).
 
@@ -47,6 +49,8 @@ exact build linux
 
 Add `--release` to also write a Debian package, `<app.id>_<version>_amd64.deb`, with `libgtk-4-1` 4.14 or later and `libc6` 2.39 or later as its base dependencies (optional features such as symbols, camera, accounts, Vulkan or updates add extra packages). Pass `--version` with a dotted numeric version to set the `.deb` version; `--build-number` also needs `--release` and is only accepted when the app reads `exactDelivery.buildNumber`.
 
+On Wayland, an app built with the `wayland-desktop` presenters draws its own window when it uses only boxes, text, pictures, vertical scrolling, plain text fields and buttons that set `appearance` to `none`. This keeps long lists and window resizing smooth. Every other app, and any app on X11 or in `exact dev linux`, opens in a GTK window. Fields without a background color and buttons without `appearance="none"` take the platform's look, so they also need GTK. To compare the two, start a built app with `EXACT_WAYLAND=gtk`, which always uses GTK.
+
 A built or installed app keeps its data in `exact/apps/<app.id>` under `$XDG_DATA_HOME` (or `$HOME/.local/share` when that is unset), and `exact dev linux` keeps a separate directory at `exact/dev/<app.id>`.
 
 ## Signed updates
@@ -56,7 +60,7 @@ Place the release operator's [`delivery.json`](../../../@main/toolchain/guides/a
 For an ordinary GTK app, run this command from the clone to install the update presenter beside `exact`. The presenter requires `signed-live` and `signed-network` even for next-launch updates. They enable `signed-updates` automatically.
 
 ```sh
-cargo install --locked --path host/linux --bin exact-linux-updates --features signed-live,signed-network
+cargo install --locked --profile linux --path host/linux --bin exact-linux-updates --features signed-live,signed-network
 ```
 
 Choose one mode under `host.linux.updates` in `app.json`. In `nextLaunch` mode, the app uses a verified update the next time it starts.

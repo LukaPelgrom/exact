@@ -32,9 +32,10 @@ extension ExactMacAppDelegate {
     func fit(_ height: CGFloat, top: CGFloat, bottom: CGFloat) {
       until("body \(height), top \(top), bottom \(bottom)") {
         guard let button = view("finish"), button.window === sheet else { return false }
+        let visible = pane.safeAreaRect.intersection(pane.bounds)
         return pane.safeAreaInsets.top == top && pane.safeAreaInsets.bottom == bottom
-          && pane.safeAreaRect.height == height && form.frame == pane.safeAreaRect
-          && button.convert(button.bounds, to: pane).maxY == pane.safeAreaRect.maxY
+          && visible.height == height && form.frame == visible
+          && button.convert(button.bounds, to: pane).maxY == visible.maxY
           && !host.routeSheets.probePending
       }
       precondition(
@@ -75,6 +76,8 @@ extension ExactMacAppDelegate {
     fit(240, top: 9, bottom: 17)
     press("grow")
     fit(288, top: 9, bottom: 17)
+    pane.additionalSafeAreaInsets.bottom = -13
+    fit(288, top: 9, bottom: -13)
     pane.additionalSafeAreaInsets.bottom = 0
     fit(288, top: 9, bottom: 0)
     pane.additionalSafeAreaInsets = .init()

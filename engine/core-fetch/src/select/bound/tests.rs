@@ -65,6 +65,17 @@ fn a_refused_page_reports_the_envelope_without_projecting_its_data_again() {
     };
     let error = decode(br#"{"errors":[{"message":"offline"}],"data":{}}"#);
     assert_eq!(error.message(), Some("read: offline"));
+    let error = decode(
+        br#"{"errors":[{"message":"denied","extensions":{"errorCode":"LIMIT"}}],"data":{"n":1}}"#,
+    );
+    assert_eq!(
+        crate::Failure::option(Some(&error)),
+        Value::some(Value::record(vec![
+            Value::str("LIMIT"),
+            Value::str("read: denied"),
+            Value::str("LIMIT"),
+        ]))
+    );
     assert_eq!(
         decode(b"{}").message(),
         Some("read: the reply has nothing at `/data`")

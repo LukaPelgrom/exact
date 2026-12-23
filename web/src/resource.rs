@@ -499,6 +499,8 @@ impl<'a> NodeContext<'a> {
         }
         let mut style_parts = crate::bindings::styles::Parts::default();
         let (mut split_key, mut split_width) = (None, None);
+        let form = crate::active::events::form(plan, &node);
+        let mut form_attrs = (form && !plan.route_splits.is_empty()).then(Vec::new);
         let mut always_shown = false;
         let (mut presentation, mut modal_key) = (None, String::from("''"));
         let level = shape.map(|(_, site)| site.level);
@@ -739,9 +741,13 @@ impl<'a> NodeContext<'a> {
                             crate::routes::split::literal_value(plan, b.expr) == Some(key)
                         });
                         if split {
+                            let attrs = form_attrs.as_mut().unwrap_or(&mut attrs);
                             attrs.push(format!("'data-route-top':{value}==={outlet}"));
+                            if !plan.route_splits.is_empty() {
+                                attrs.push(format!("'data-exact-visit':{value}"));
+                            }
                             modal_key = value.clone();
-                            if crate::routes::split::pane_width(plan, node_site, &mut attrs) {
+                            if crate::routes::split::pane_width(plan, node_site, attrs) {
                                 split_key = Some(value.clone());
                             }
                         }
@@ -1201,6 +1207,8 @@ impl<'a> NodeContext<'a> {
                 .map(crate::active::events::event_field)
                 .unwrap_or_default();
             let fields = range_rows::fields(census, scope, id, level, &attrs);
+            let pane = form_attrs.filter(|attrs| !attrs.is_empty());
+            let form_inert = optional(pane.is_some(), || std::mem::take(&mut inert));
             let split_row = split_key.as_ref().map_or("", |_| ",split:splitActive");
             let window = window
                 .map(|window| window.row_fields(plan, scope))
@@ -1231,9 +1239,12 @@ impl<'a> NodeContext<'a> {
                 Some(children) => format!("((children)=>({row}))({children})"),
                 None => row,
             };
-            let row = if crate::active::events::form(plan, &node) {
-                let style = crate::projection::SUBMIT_FORM_STYLE;
-                format!("{{tag:'form',key:'f{id}'+k,attrs:{{novalidate:'',style:'{style}'}},children:[{row}]}}")
+            let row = if form {
+                let attrs = pane.map_or_else(
+                    || format!("style:'{}'", crate::projection::SUBMIT_FORM_STYLE),
+                    |attrs| attrs.join(","),
+                );
+                format!("{{tag:'form',key:'f{id}'+k,attrs:{{novalidate:'',{attrs}}}{form_inert},children:[{row}]}}")
             } else {
                 row
             };

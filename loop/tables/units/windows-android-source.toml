@@ -1,0 +1,18 @@
+check = "cargo.exe test --locked -p exact-cli --test process android_host_pack::windows_builds_ -- --ignored --test-threads=1"
+
+builds = "Run Windows Cargo from the Linux subsystem."
+exclusive = ["build-directory"]
+
+gate = false
+daily = true
+platform = "linux"
+paths = ["cli", "android/tool", "toolchain/android", "apps/hello", "apps/apple-images"]
+requires = [
+    "command -v cargo.exe",
+    "rustc.exe -vV | grep -q 'host: x86_64-pc-windows-msvc'",
+    'cmd.exe /d /c "if not defined ANDROID_HOME exit /b 1"',
+    'cmd.exe /d /c "if not defined JAVA_HOME exit /b 1"',
+    'cmd.exe /d /c "if not defined KOTLIN_HOME exit /b 1"',
+]
+
+reason = "Build Hello and the image card from source with Windows Cargo and the Android toolchain."

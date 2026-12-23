@@ -1,0 +1,8 @@
+check = "cargo test --release -p exact-sdui-host --test slot_delta -- --ignored --exact time_one_patched_slot --nocapture"
+
+gate = false
+daily = true
+package = "exact-sdui-host"
+paths = ["sdui/host", "engine/core"]
+
+reason = "Measure a single slot patch at three screen sizes."

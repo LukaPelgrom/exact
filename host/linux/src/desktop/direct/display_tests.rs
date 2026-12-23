@@ -1,14 +1,34 @@
 use super::*;
 
-fn output(waiting: usize, urgent: bool) -> Output {
-    Output {
-        #[cfg(feature = "wayland-fields")]
-        clipboard: None,
-        viewport: None,
+fn output(waiting: usize, urgent: bool) -> Pace {
+    Pace {
         waiting,
         urgent,
         parallel: false,
     }
+}
+
+/// A window on a display that never answers.
+fn window(registry: &wl_registry::WlRegistry, version: u32, h: &QueueHandle<Surface>) -> Surface {
+    let compositor: wl_compositor::WlCompositor = registry.bind(1, version, h, ());
+    let surface = compositor.create_surface(h, ());
+    let shell = Shell {
+        compositor,
+        shm: registry.bind(2, 1, h, ()),
+        base: registry.bind(3, 1, h, ()),
+        shapes: None,
+    };
+    let parts = registry.bind(6, 1, h, ());
+    let output = Output {
+        asks: Vec::new(),
+        mapped: false,
+        seat: None,
+        chrome: chrome::Chrome::new(&parts, &shell, None, &surface, h),
+        clipboard: None,
+        viewport: None,
+        pace: Pace::default(),
+    };
+    Surface::open("Test", "app.test", shell, surface, output, h)
 }
 
 #[test]
@@ -65,58 +85,6 @@ fn seeded_edit_reply_can_follow_the_local_field_frame() {
     assert!(!output.ready(false, true));
 }
 
-#[test]
-fn seeded_redraw_erases_old_controls_only_on_matching_pages() {
-    let size = (800, 600);
-    let old = Some(((0, 8, size), Rect::new(20, 5, 80, 10)));
-    let moved = Rect::new(10, 20, 50, 20);
-    let next = Some(((0, 8, size), moved));
-    assert_eq!(redraw(old, next, size), Some(Rect::new(10, 5, 90, 35)));
-    assert_eq!(redraw(old, Some(((1, 8, size), moved)), size), None);
-    assert_eq!(redraw(old, Some(((0, 9, size), moved)), size), None);
-    assert_eq!(redraw(old, None, size), None);
-    assert_eq!(redraw(None, next, size), None);
-}
-
-#[test]
-fn seeded_damage_covers_fractional_edges_and_rejects_a_changed_viewport() {
-    let key = (1, 7, (641, 479));
-    let a = Some((key, Rect::new(51, 33, 120, 77)));
-    let moved = Rect::new(17, 51, 22, 80);
-    let b = Some((key, moved));
-    let size = (802, 599);
-    let damage = redraw(a, b, size).unwrap();
-    assert!(damage.x <= 21 && damage.y <= 41);
-    assert!(damage.x + damage.w >= 214 && damage.y + damage.h >= 164);
-    assert!(damage.w < 200 && damage.h < 130);
-    let resized = Some(((1, 7, size), moved));
-    assert_eq!(redraw(a, resized, size), None);
-    let double = redraw(a, b, (1282, 958)).unwrap();
-    assert!(double.contains(34, 66) && double.contains(341, 261));
-    assert!(double.w < 320 && double.h < 204);
-}
-
-#[test]
-fn seeded_damage_includes_the_header_and_the_visible_part_of_each_control() {
-    use super::super::Placed;
-    let header = Rect::new(0, 0, 800, 34);
-    let field = Placed {
-        index: 1,
-        rect: Rect::new(-20, 34, 440, 60),
-        clip: Rect::new(0, 34, 420, 34),
-    };
-    let hidden = Placed {
-        index: 2,
-        rect: Rect::new(0, 650, 20, 80),
-        clip: Rect::new(0, 650, 20, 0),
-    };
-    assert_eq!(controls(&[], Rect::default()), None);
-    assert_eq!(
-        controls(&[field, hidden], header),
-        Some(Rect::new(0, 0, 800, 68))
-    );
-}
-
 delegate_noop!(Surface: ignore wl_registry::WlRegistry);
 
 #[test]
@@ -128,17 +96,9 @@ fn seeded_finger_distance_belongs_to_its_pointer_frame() {
     let q = conn.new_event_queue::<Surface>();
     let h = q.handle();
     let registry = conn.display().get_registry(&h, ());
-    let compositor: wl_compositor::WlCompositor = registry.bind(1, 4, &h, ());
-    let window = compositor.create_surface(&h, ());
-    let shell = Shell {
-        compositor,
-        shm: registry.bind(2, 1, &h, ()),
-        base: registry.bind(3, 1, &h, ()),
-        shapes: None,
-    };
+    let mut state = window(&registry, 4, &h);
     let seat: wl_seat::WlSeat = registry.bind(4, 5, &h, ());
     let pointer = seat.get_pointer(&h, ());
-    let mut state = Surface::open("Test", "app.test", shell, window, output(0, false), &h);
     let send = |state: &mut Surface, event| {
         Surface::event(state, &pointer, event, &(), &conn, &h);
     };
@@ -147,54 +107,67 @@ fn seeded_finger_distance_belongs_to_its_pointer_frame() {
         axis: WEnum::Value(Axis::VerticalScroll),
         value,
     };
-    let finger = || Event::AxisSource {
-        axis_source: WEnum::Value(AxisSource::Finger),
+    let source = |axis_source| Event::AxisSource {
+        axis_source: WEnum::Value(axis_source),
+    };
+    let finger = || source(AxisSource::Finger);
+    let notch = |discrete| Event::AxisDiscrete {
+        axis: WEnum::Value(Axis::VerticalScroll),
+        discrete,
+    };
+    let taken = |state: &mut Surface| match state.input.pop() {
+        Some(Input::Scroll(x, y, travel)) => ((x, y), travel),
+        _ => panic!("no scroll was reported"),
     };
     state.pointer = (3., 8.);
     send(&mut state, axis(48.));
     assert!(state.input.is_empty(), "axis delivered before its source");
     send(&mut state, finger());
     send(&mut state, Event::Frame);
-    assert!(matches!(
-        state.input.pop(),
-        Some(Input::Scroll(3., 8., 48., true))
-    ));
+    let touched = |pixels| Travel {
+        pixels,
+        finger: true,
+        ..Travel::default()
+    };
+    assert_eq!(taken(&mut state), ((3., 8.), touched(48.)));
     send(&mut state, finger());
     send(&mut state, axis(-2.5));
     send(&mut state, axis(-0.25));
     send(&mut state, Event::Frame);
-    assert!(matches!(
-        state.input.pop(),
-        Some(Input::Scroll(_, _, -2.75, true))
-    ));
-    send(&mut state, axis(15.));
-    send(&mut state, Event::Frame);
-    assert!(matches!(
-        state.input.pop(),
-        Some(Input::Scroll(_, _, 15., false))
-    ));
+    assert_eq!(taken(&mut state).1, touched(-2.75));
+    // A lifted finger is reported even when it no longer moves.
     send(&mut state, finger());
-    send(&mut state, Event::Frame);
     send(
         &mut state,
-        Event::AxisSource {
-            axis_source: WEnum::Value(AxisSource::Wheel),
+        Event::AxisStop {
+            time: 0,
+            axis: WEnum::Value(Axis::VerticalScroll),
         },
     );
+    send(&mut state, Event::Frame);
+    let lifted = Travel {
+        ended: true,
+        ..touched(0.)
+    };
+    assert_eq!(taken(&mut state).1, lifted);
+    send(&mut state, source(AxisSource::Wheel));
+    send(&mut state, notch(-1));
     send(&mut state, axis(-15.));
     send(&mut state, Event::Frame);
-    assert!(matches!(
-        state.input.pop(),
-        Some(Input::Scroll(_, _, -15., false))
-    ));
+    let wheel = Travel {
+        pixels: -15.,
+        notches: -1.,
+        ..Travel::default()
+    };
+    assert_eq!(taken(&mut state).1, wheel);
+    send(&mut state, finger());
+    send(&mut state, Event::Frame);
+    assert!(state.input.is_empty());
     // Old pointers have neither axis source nor a terminating frame event.
     let old: wl_seat::WlSeat = registry.bind(5, 4, &h, ());
     let old_mouse = old.get_pointer(&h, ());
     Surface::event(&mut state, &old_mouse, axis(2.), &(), &conn, &h);
-    assert!(matches!(
-        state.input.as_slice(),
-        [Input::Scroll(_, _, 2., false)]
-    ));
+    assert_eq!(taken(&mut state).1.pixels, 2.);
 }
 
 #[test]
@@ -208,18 +181,10 @@ fn seeded_display_survives_a_cleanup_only_read() {
     let mut queue = conn.new_event_queue::<Surface>();
     let h = queue.handle();
     let registry = conn.display().get_registry(&h, ());
-    let compositor: wl_compositor::WlCompositor = registry.bind(1, 6, &h, ());
-    let window = compositor.create_surface(&h, ());
-    let retired = compositor.create_surface(&h, ());
+    let mut state = window(&registry, 6, &h);
+    let retired = state.shell.compositor.create_surface(&h, ());
     let id = retired.id().protocol_id();
     retired.destroy();
-    let shell = Shell {
-        compositor,
-        shm: registry.bind(2, 1, &h, ()),
-        base: registry.bind(3, 1, &h, ()),
-        shapes: None,
-    };
-    let mut state = Surface::open("Test", "app.test", shell, window, output(0, false), &h);
     let (_wake, woken) = UnixStream::pair().unwrap();
     let wait = Some(Duration::from_secs(1).try_into().unwrap());
     let mut event = |words: [u32; 3]| {

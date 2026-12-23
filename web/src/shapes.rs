@@ -567,13 +567,9 @@ const REGION: &str = "\nfunction region(";
 const SHAPE_SAME_INPUTS: &str = "function shapeSameInputs(a,b){if(a.length!==b.length)return false;for(let i=0;i<a.length;i++)if(!cacheEqual(a[i],b[i]))return false;return true;}";
 
 pub(crate) fn scopes(plan: &Plan, source: String) -> Result<String, String> {
-    let runtime = arguments(plan, source, SCOPE)?;
-    if !plan.facts.range_prior.get() {
-        return Ok(runtime);
-    }
-    hooks(
-        runtime,
-        &[
+    let mut runtime = arguments(plan, source, SCOPE)?;
+    if plan.facts.range_prior.get() {
+        runtime.patch_all(&[
             (
                 SCOPE[0].1,
                 "function scopeCapture(identity,compute,site,key,inputs,prior){",
@@ -582,8 +578,9 @@ pub(crate) fn scopes(plan: &Plan, source: String) -> Result<String, String> {
                 SCOPE[1].1,
                 "return {value:compute(site,key,inputs,prior),scope};",
             ),
-        ],
-    )
+        ])?;
+    }
+    Ok(runtime)
 }
 
 pub(crate) fn kept(
@@ -600,7 +597,7 @@ pub(crate) fn kept(
         .filter(|(_, tail)| !tail.contains(REGION))
         .ok_or("Expected one region boundary after kept")?;
     let compute = if scoped { COMPUTE_SCOPED } else { COMPUTE };
-    let mut kept = hooks(kept.to_owned(), &[KEPT, SAME_INPUTS, compute])?;
+    let mut kept = crate::bindings::hooks(kept, &[KEPT, SAME_INPUTS, compute])?;
     if root_only && plan.facts.flat_view.get() && !crate::viewport_list::enabled(plan) {
         kept.patch("const identity=id+'|'+key,", "const identity=id,")?;
     }
@@ -628,8 +625,8 @@ pub(crate) fn kept(
         ));
     }
     let region = if plan.facts.flat_view.get() {
-        let mut region = hooks(
-            region.into(),
+        let mut region = crate::bindings::hooks(
+            region,
             &[
                 ("compute,members){", "compute,members,site){"),
                 SAME_INPUTS,
@@ -638,16 +635,7 @@ pub(crate) fn kept(
             ],
         )?;
         if scoped {
-            region = hooks(
-                region,
-                &[
-                    (
-                        "scopeCovered(identity,old,version,members)",
-                        "scopeCovered(identity,old,version,members,site,key)",
-                    ),
-                    ("members()", "members(site,key)"),
-                ],
-            )?;
+            region.patch_all(crate::bindings::FLAT_MEMBER_HOOKS)?;
         }
         region
     } else {
@@ -662,20 +650,13 @@ fn selected(plan: &Plan) -> bool {
 
 pub(crate) fn arguments(
     plan: &Plan,
-    runtime: String,
+    mut runtime: String,
     rows: &[(&str, &str)],
 ) -> Result<String, String> {
     if selected(plan) || plan.facts.flat_view.get() {
-        hooks(runtime, rows)
-    } else {
-        Ok(runtime)
+        runtime.patch_all(rows)?;
     }
-}
-
-fn hooks(runtime: String, rows: &[(&str, &str)]) -> Result<String, String> {
-    rows.iter().try_fold(runtime, |source, (from, to)| {
-        crate::active::events::replace_once(&source, from, to)
-    })
+    Ok(runtime)
 }
 
 #[cfg(test)]

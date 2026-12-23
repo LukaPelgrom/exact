@@ -1030,6 +1030,7 @@ dependencies = [
  "exact-game-audio",
  "exact-game-camera",
  "exact-game-clips",
+ "exact-game-clips-indexed",
  "exact-game-collide",
  "exact-game-core",
  "exact-game-input",

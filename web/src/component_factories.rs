@@ -350,7 +350,16 @@ pub(crate) fn emit_use_call(
         };
         call_args.push(slot_expr);
     }
-    Ok(format!("...{factory}({})", call_args.join(",")))
+    let call = format!("{factory}({})", call_args.join(","));
+    if let Some(depth) = crate::routes::split::visit_depth(plan, u).filter(|_| split) {
+        let visit = scope.row_item(plan, depth).ok_or("missing split visit")?;
+        let pane = census.view_functions.declare(
+            "id,rows",
+            "const top=id===routeTop()[0];return rows.map(row=>({...row,inert:!top,attrs:{...row.attrs,'data-route-top':top,'data-exact-visit':id}}))",
+        );
+        return Ok(format!("...{pane}({visit}[0],{call})"));
+    }
+    Ok(format!("...{call}"))
 }
 
 #[cfg(test)]

@@ -167,4 +167,6 @@ fn seeded_links_support_assistive_activation() {
     assert_eq!(link.label(), Some("Read article"));
     assert!(link.supports_action(Request::Focus));
     assert!(link.supports_action(Request::Click));
+    let tab = pressable(exact_scene::Role::Tab, "Feed");
+    assert!(tab.supports_action(Request::Click));
 }

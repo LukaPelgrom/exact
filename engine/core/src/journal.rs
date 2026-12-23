@@ -5,7 +5,7 @@ use crate::{
     keyed::Collections,
     layout_seam::{LayoutEnv, LayoutRow},
     scene_delta::{Properties, Text},
-    slot::{Heads, Meta, PagedColumn, Pages, SlotId},
+    slot::{try_box, Heads, Meta, PagedColumn, Pages, SlotId},
     style_ir::BodyFont,
     CoreFault, CoreSession, CoreVerdict, RefusalCause,
 };
@@ -72,17 +72,15 @@ pub struct TxnJournal {
 /// Growing the journal moves only page handles. Keep four preimages for a
 /// recurring small edit and allocate sixteen at a time for a larger turn.
 ///
-/// A boxed slice of one list keeps the session cost at sixteen bytes
-/// and lets the initial allocation fail.
+/// A one-element array lets the journal allocate the directory fallibly
+/// and store only its pointer.
 /// Every page but the last is full, so the length needs no word of its own.
 struct Paged<T> {
-    pages: Box<[Vec<Vec<T>>]>,
+    pages: Option<Box<[Vec<Vec<T>>; 1]>>,
 }
 impl<T> Default for Paged<T> {
     fn default() -> Self {
-        Self {
-            pages: Box::default(),
-        }
+        Self { pages: None }
     }
 }
 impl<T> Paged<T> {
@@ -95,7 +93,9 @@ impl<T> Paged<T> {
         }
     }
     fn pages(&self) -> &[Vec<T>] {
-        self.pages.first().map_or(&[], Vec::as_slice)
+        self.pages
+            .as_deref()
+            .map_or(&[], |[pages]| pages.as_slice())
     }
     fn len(&self) -> usize {
         let pages = self.pages();
@@ -104,13 +104,10 @@ impl<T> Paged<T> {
             .map_or(0, |last| Self::before_last(pages.len()) + last.len())
     }
     fn reserve_one(&mut self) -> Result<(), CoreFault> {
-        if self.pages.is_empty() {
-            let mut holder = Vec::new();
-            holder.try_reserve_exact(1)?;
-            holder.push(Vec::new());
-            self.pages = holder.into_boxed_slice();
+        if self.pages.is_none() {
+            self.pages = Some(try_box(Vec::new())?);
         }
-        let pages = &mut self.pages[0];
+        let [pages] = self.pages.as_deref_mut().unwrap();
         let page_size = |n| if n == 1 { Self::FIRST } else { Self::PAGE };
         if pages
             .last()
@@ -125,11 +122,11 @@ impl<T> Paged<T> {
     }
     /// Write an entry into the room [`Self::reserve_one`] made.
     fn push(&mut self, entry: T) {
-        let page = self.pages[0].last_mut().expect("a reserved page");
-        page.push(entry);
+        let [pages] = self.pages.as_deref_mut().expect("a reserved directory");
+        pages.last_mut().expect("a reserved page").push(entry);
     }
     fn pop(&mut self) -> Option<T> {
-        let pages = self.pages.first_mut()?;
+        let [pages] = self.pages.as_deref_mut()?;
         if pages.len() > 1 && pages.last().is_some_and(Vec::is_empty) {
             pages.pop();
         }
@@ -139,7 +136,7 @@ impl<T> Paged<T> {
     /// it empties, so a recurring turn writes into the page the last one used.
     #[inline(never)]
     fn truncate(&mut self, len: usize) {
-        let Some(pages) = self.pages.first_mut() else {
+        let Some([pages]) = self.pages.as_deref_mut() else {
             return;
         };
         pages.truncate(1 + len.saturating_sub(Self::FIRST).div_ceil(Self::PAGE));
@@ -149,7 +146,7 @@ impl<T> Paged<T> {
         }
     }
     fn shrink_idle(&mut self) {
-        if let Some(pages) = self.pages.first_mut() {
+        if let Some([pages]) = self.pages.as_deref_mut() {
             if pages.capacity() > 8 && pages.len() * 4 <= pages.capacity() {
                 pages.shrink_to_fit();
             }

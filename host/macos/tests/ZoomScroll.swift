@@ -6,6 +6,75 @@ extension SessionView {
   func presentRefusal(_ reason: String) { preconditionFailure(reason) }
 }
 
+// A local guide can extend beyond a scroll view. AppKit clips its automatic allowance there.
+MainActor.assumeIsolated {
+  let frame = NSMakeRect(0, 0, 400, 300)
+  let window = NSWindow(contentRect: frame, styleMask: [.titled], backing: .buffered, defer: false)
+  let pane = window.contentView!
+  let list = SceneScrollView(nodeId: 1, frame: pane.bounds)
+  pane.addSubview(list)
+  list.updateExtent(CGSize(width: 900, height: 800))
+  let reference = NSScrollView(frame: pane.bounds)
+  reference.hasVerticalScroller = true
+  reference.hasHorizontalScroller = true
+  reference.scrollerStyle = .overlay
+  reference.autohidesScrollers = true
+  reference.documentView = FlippedDocumentView(frame: list.flippedDoc.frame)
+  pane.addSubview(reference)
+  let zero = NSEdgeInsets()
+  let track = NSEdgeInsets(top: 7, left: 5, bottom: 3, right: 2)
+  func checkTracks() {
+    pane.layoutSubtreeIfNeeded()
+    let vertical = list.verticalScroller!.frame
+    let horizontal = list.horizontalScroller!.frame
+    let v = reference.verticalScroller!.frame
+    let h = reference.horizontalScroller!.frame
+    precondition(vertical == v, "vertical \(vertical), native \(v)")
+    precondition(horizontal == h, "horizontal \(horizontal), native \(h)")
+  }
+  list.setNavigationInsets(primary: true, creditLimit: zero)
+  for sign: CGFloat in [-1, 1] {
+    let signed = NSEdgeInsets(top: sign * 17, left: sign * 9, bottom: -sign * 19, right: -sign * 11)
+    list.additionalSafeAreaInsets = signed
+    reference.additionalSafeAreaInsets = signed
+    checkTracks()
+    precondition(NSEdgeInsetsEqual(list.safeAreaInsets, signed))
+    let native = reference.contentView.contentInsets
+    precondition(NSEdgeInsetsEqual(list.contentView.contentInsets, native))
+    // AppKit reserves corner space differently when the track carries the clearance.
+    reference.automaticallyAdjustsContentInsets = false
+    reference.contentInsets = zero
+    reference.scrollerInsets = native
+    list.setNavigationInsets(primary: true, creditLimit: native, padding: native, readsInset: true)
+    pane.layoutSubtreeIfNeeded()
+    precondition(
+      NSEdgeInsetsEqual(list.documentCredit, native),
+      "document credit \(list.documentCredit), expected \(native)")
+    precondition(NSEdgeInsetsEqual(list.contentView.contentInsets, zero))
+    checkTracks()
+    list.setNavigationInsets(primary: true, creditLimit: zero)
+    reference.automaticallyAdjustsContentInsets = true
+    let fixed = NSEdgeInsets(
+      top: track.top - native.top, left: track.left - native.left,
+      bottom: track.bottom - native.bottom, right: track.right - native.right)
+    reference.scrollerInsets = fixed
+    list.setScrollPolicy(
+      MacScrollPolicy(manual: false, automaticIndicators: false, content: zero, track: track))
+    checkTracks()
+    reference.additionalSafeAreaInsets = zero
+    reference.scrollerInsets = track
+    list.additionalSafeAreaInsets = zero
+    checkTracks()
+    reference.additionalSafeAreaInsets = signed
+    reference.scrollerInsets = fixed
+    list.additionalSafeAreaInsets = signed
+    checkTracks()
+    list.setScrollPolicy(nil)
+    reference.scrollerInsets = zero
+    checkTracks()
+  }
+}
+
 // AppKit can start and finish a live scroll without changing the legal offset.
 private enum EdgeGesture: CaseIterable {
   case still, bounce, returnToEnd, requestEnd

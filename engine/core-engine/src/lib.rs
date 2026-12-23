@@ -714,8 +714,9 @@ where
         };
         let key = self.refusal(self.recorded().checked_sub(1)?)?;
         (key == insets.key()).then(|| {
-            let mut error = format!("turn CommitRefused ({key}). {}", insets.fix());
+            let error = format!("turn CommitRefused ({key}). {}", insets.fix());
             exact_core::layout_diagnostics! {
+                let mut error = error;
                 if let Some(session) = &self.session {
                     refusal::describe_insets(&mut error, session);
                 }

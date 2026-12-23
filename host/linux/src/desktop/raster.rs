@@ -158,7 +158,7 @@ pub(super) struct Cache {
 
 pub(super) struct Photo {
     asset: Option<Asset>,
-    failed: bool,
+    pub(super) failed: bool,
     fit: u32,
 }
 
@@ -644,6 +644,14 @@ impl Decoded {
     }
 }
 
+/// Mark where a picture that could not load belongs.
+pub(super) fn broken(cr: &cairo::Context) {
+    cr.rectangle(1., 1., 14., 12.);
+    cr.move_to(1., 13.);
+    cr.line_to(15., 1.);
+    let _ = cr.stroke();
+}
+
 pub(super) fn rgba(colour: u32) -> gdk::RGBA {
     let [r, g, b, a] = colour.to_be_bytes().map(|v| f32::from(v) / 255.);
     gdk::RGBA::new(r, g, b, a)
@@ -748,10 +756,7 @@ impl Photo {
             let Some(image) = &asset else {
                 if failed {
                     cr.set_source_color(&area.color());
-                    cr.rectangle(1., 1., 14., 12.);
-                    cr.move_to(1., 13.);
-                    cr.line_to(15., 1.);
-                    let _ = cr.stroke();
+                    broken(cr);
                 }
                 return;
             };
@@ -786,6 +791,66 @@ impl Photo {
             }
         });
         area.queue_draw();
+    }
+}
+
+#[cfg(feature = "wayland-desktop")]
+impl Photo {
+    /// Both would paint the same pixels at the same size.
+    pub fn same(&self, other: &Self) -> bool {
+        let shared = match (&self.asset, &other.asset) {
+            (Some(Asset::Pixels(a)), Some(Asset::Pixels(b))) => Arc::ptr_eq(a, b),
+            (None, None) => true,
+            _ => false,
+        };
+        shared && self.fit == other.fit && self.failed == other.failed
+    }
+
+    /// The picture as a box of `size` layout pixels shows it on `device` pixels.
+    pub fn compose(
+        &self,
+        size: (i32, i32),
+        device: (i32, i32),
+        sources: &mut Sources,
+        dark: bool,
+        ink: gdk::RGBA,
+    ) -> Option<ImageSurface> {
+        let asset = self.asset.as_ref()?;
+        let (w, h) = device;
+        let mut surface = ImageSurface::create(Format::ARgb32, w, h).ok()?;
+        let (iw, ih) = asset.dimensions();
+        let (iw, ih) = (f64::from(iw), f64::from(ih));
+        let [left, top, width, height] = crate::frame::image_box(self.fit, size.0, size.1, iw, ih);
+        {
+            let cr = Context::new(&surface).ok()?;
+            cr.scale(
+                f64::from(w) / f64::from(size.0),
+                f64::from(h) / f64::from(size.1),
+            );
+            cr.translate(left, top);
+            cr.scale(width / iw, height / ih);
+            cr.rectangle(0., 0., iw, ih);
+            cr.clip();
+            match asset {
+                Asset::Pixels(p) => drop(p.paint(&cr, &sources.for_image(p, device)).ok()?),
+                #[cfg(feature = "canvas-trial")]
+                Asset::Canvas(_) => return None,
+                Asset::Illustration(_, graphic) => graphic.draw(&cr, iw, ih, dark, ink).ok()?,
+            }
+        }
+        // Copying an opaque picture is much cheaper than blending it.
+        let opaque = surface
+            .data()
+            .ok()?
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .all(|p| u32::from_ne_bytes(*p) >> 24 == 255);
+        if !opaque {
+            return Some(surface);
+        }
+        let stride = surface.stride();
+        ImageSurface::create_for_data(surface.take_data().ok()?, Format::Rgb24, w, h, stride).ok()
     }
 }
 

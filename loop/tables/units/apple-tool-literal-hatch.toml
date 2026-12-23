@@ -1,0 +1,13 @@
+check = "cargo test -p exact-apple-tool --test simulator -- --ignored --exact core_hello::applier_fixtures_literal_with_web_hatch_opens_on_first_layout"
+
+exclusive = ["simulator"]
+prebuilt = ["cache:apple-simulator"]
+
+gate = false
+daily = true
+platform = "macos"
+package = "exact-apple-tool"
+paths = ["apple", "engine", "scene", "apps/hello"]
+requires = ["xcrun --find simctl"]
+
+reason = "Compare the first layout of a literal root with and without a web hatch on the simulator."

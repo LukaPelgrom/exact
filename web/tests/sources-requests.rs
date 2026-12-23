@@ -1259,7 +1259,7 @@ fn requests_graphql_native_variables_keep_integer_tokens() {
 
 /// The engine's requests and frames when `body` answers the read, the write the button
 /// sends, and the refresh a saved write starts.
-fn graphql_journey(source: &str, body: &str) -> Value {
+fn graphql_journey(source: &str, status: u16, body: &str) -> Value {
     let mut e = boot(source);
     e.open("/").unwrap();
     let mut work = e.take_work();
@@ -1270,7 +1270,7 @@ fn graphql_journey(source: &str, body: &str) -> Value {
     loop {
         if !work.is_empty() {
             let reply = Reply::Response {
-                status: 200,
+                status,
                 headers: vec![],
                 body: body.as_bytes().to_vec(),
             };
@@ -1278,19 +1278,10 @@ fn graphql_journey(source: &str, body: &str) -> Value {
                 e.deliver(&work.remove(0).capability, reply),
                 Verdict::Accepted
             );
-            steps.push(json!({"reply":"body"}));
+            steps.push(json!({"reply":"body","status":status}));
         } else if !pressed {
             pressed = true;
-            let Answered::Node(Some(node)) = e
-                .sync(Question::Find {
-                    test_id: "save".into(),
-                })
-                .unwrap()
-            else {
-                panic!("button")
-            };
-            assert_eq!(e.post(Event::Press { node }), Verdict::Queued);
-            assert_eq!(e.run(), Verdict::Accepted);
+            pages::press(&mut e, "save");
             steps.push(json!({"press":"save"}));
         } else {
             break;
@@ -1309,34 +1300,77 @@ fn requests_graphql_operations_and_errors_match_engine() {
     let (result, out, _dir) = publication(source);
     assert_eq!(result.exit_code, 0, "{:?}", result.findings);
     let html = std::fs::read_to_string(out.join("index.html")).unwrap();
-    for (body, read, saved) in [
+    // A script on the page can supply inherited properties absent from the reply.
+    let inherited = "{code:'inherited',errorCode:'inherited',extensions:{errorCode:'inherited'}}";
+    let html = format!("<script>Object.assign(Object.prototype,{inherited})</script>{html}");
+    for (status, body, failure) in [
         (
+            200,
             r#"{"data":{"answer":{"title":"reply"},"rename":{"title":"renamed"}}}"#,
             "",
-            "",
         ),
         (
+            200,
             r#"{"errors":[{"message":"No such answer","extensions":{"code":"NOT_FOUND"}},{"message":"second"}],"data":null}"#,
-            "read: No such answer|NOT_FOUND",
-            "write: No such answer|NOT_FOUND",
+            "No such answer|NOT_FOUND|NOT_FOUND",
         ),
         (
+            200,
+            r#"{"errors":[{"message":"Unavailable","extensions":{"errorCode":"PLAN_REQUIRED"}}],"data":{"answer":{"title":"partial"}}}"#,
+            "Unavailable|PLAN_REQUIRED|PLAN_REQUIRED",
+        ),
+        (
+            200,
+            r#"{"errors":[{"message":"First","extensions":{"code":"PRIMARY","errorCode":"SECONDARY"}}]}"#,
+            "First|PRIMARY|PRIMARY",
+        ),
+        (
+            200,
+            r#"{"errors":[{"message":"Missing","extensions":{"code":"","errorCode":"ABSENT"}}]}"#,
+            "Missing|ABSENT|ABSENT",
+        ),
+        (
+            200,
+            r#"{"errors":[{"message":"Invalid","extensions":{"code":7,"errorCode":"RESTRICTED"}}]}"#,
+            "Invalid|RESTRICTED|RESTRICTED",
+        ),
+        (
+            200,
+            r#"{"errors":[{"message":"Invalid","extensions":{"errorCode":7}},{"extensions":{"code":"SECOND"}}]}"#,
+            "Invalid||error",
+        ),
+        (
+            200,
             r#"{"errors":[{"extensions":{"code":7}}],"data":{"answer":{"title":"partial"},"rename":{"title":"partial"}}}"#,
-            "read: the GraphQL operation failed|",
-            "write: the GraphQL operation failed|",
+            "the GraphQL operation failed||error",
         ),
         (
+            200,
+            r#"{"errors":[{"message":"Empty","extensions":{"code":"","errorCode":""}}]}"#,
+            "Empty||error",
+        ),
+        (200, r#"{"errors":[{"message":"Bare"}]}"#, "Bare||error"),
+        (
+            200,
             r#"{"errors":[],"data":{"answer":{"title":"none failed"},"rename":{"title":"renamed"}}}"#,
             "",
-            "",
+        ),
+        (
+            403,
+            r#"{"reason":"DENIED","errors":[{"extensions":{"errorCode":"OTHER"}}]}"#,
+            "HTTP 403 from https://requests.example|DENIED|DENIED",
         ),
     ] {
-        let want = graphql_journey(source, body);
+        let want = graphql_journey(source, status, body);
         let last = want["frames"].as_array().unwrap().last().unwrap();
-        assert_eq!(
-            (last["failure"].as_str(), last["broken"].as_str()),
-            (Some(read), Some(saved))
-        );
+        for (field, operation) in [("failure", "read"), ("broken", "write")] {
+            let expected = if failure.is_empty() {
+                String::new()
+            } else {
+                format!("{operation}: {failure}")
+            };
+            assert_eq!(last[field], expected, "{body}");
+        }
         let query = want["requests"][0]["body"].as_str().unwrap();
         assert!(query.starts_with(
             r#"{"query":"query($first: Int!) { answer(first: $first, note: \"</script>\")"#

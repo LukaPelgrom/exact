@@ -164,18 +164,29 @@ fn xrgb(pixels: &[u32]) -> std::borrow::Cow<'_, [u8]> {
     std::borrow::Cow::Owned(pixels.iter().flat_map(|p| p.to_le_bytes()).collect())
 }
 
-#[cfg(feature = "wayland-fields")]
+#[cfg(feature = "wayland-desktop")]
 impl Output {
     fn transfers(&self) -> std::iter::Empty<rustix::event::PollFd<'_>> {
         std::iter::empty()
     }
 }
 
+impl Output {
+    // The panel is one surface.
+    fn origin(&self, _: &wl_surface::WlSurface) -> (f32, f32) {
+        (0., 0.)
+    }
+}
+
 impl Input {
     // The panel already interprets every axis source in surface coordinates.
-    const AXIS: fn(f32, f32, f32, bool) -> Self = |x, y, dy, _| Self::Wheel(x, y, dy);
+    const AXIS: fn(f32, f32, Travel) -> Self = |x, y, by| Self::Wheel(x, y, by.pixels);
+    const TOUCH_MOVE: fn(i32, f32, f32, u32) -> Self = |id, x, y, _| Self::TouchMove(id, x, y);
+    const TOUCH_UP: fn(i32, u32) -> Self = |id, _| Self::TouchUp(id);
+    const MENU: Option<fn(f32, f32) -> Self> = None;
+    const MODE: Option<fn(&[u8]) -> Self> = None;
     const KEY_DOWN: fn(u32, u32) -> Self = |code, _| Self::KeyDown(code);
-    const RESIZE: Option<fn(u32, u32) -> Self> = None;
+    const RESIZE: Option<fn(u32, (u32, u32)) -> Self> = None;
     const KEY_UP: Option<fn(u32) -> Self> = Some(Self::KeyUp);
     fn repeats(code: u32) -> bool {
         Held::bit(code).is_none()

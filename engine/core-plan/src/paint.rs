@@ -1209,6 +1209,7 @@ fn bind<const DYNAMIC: bool, const ROWS: u32>(
     p: &Plan,
     b: &BindingsRow,
     parse: StyleLink,
+    _: Option<crate::Mounted<'_>>,
 ) -> Option<Box<dyn crate::BoundStyle>> {
     let mut keys = Keys::default();
     if let Some((range, _)) = keys.add::<ROWS>(p, b, parse, true, 0) {

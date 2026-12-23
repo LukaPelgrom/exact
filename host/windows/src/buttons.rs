@@ -95,7 +95,7 @@ impl Slot {
 }
 
 /// Whether this window lets another process or a global shortcut reach its commands.
-pub(super) fn exposed<C: Sources>() -> bool {
+pub(super) const fn exposed<C: Sources>() -> bool {
     #[cfg(feature = "fields")]
     if C::INPUTS > 1 {
         return false;
@@ -206,6 +206,14 @@ impl Watch {
     #[cfg(windows)]
     pub(super) fn items(&self) -> Items {
         self.shown.lock().unwrap().items.clone()
+    }
+
+    /// Whether a displayed control is at this window pixel. A window with DirectWrite maps a
+    /// click to the same pixels at any scale.
+    #[cfg(all(windows, feature = "titlebar", not(feature = "warp")))]
+    pub(super) fn covers(&self, x: i32, y: i32) -> bool {
+        let shown = self.shown.lock().unwrap();
+        shown.items.controls.iter().any(|b| b.bounds.contains(x, y))
     }
 
     pub fn current(&self) -> Arc<[Button]> {

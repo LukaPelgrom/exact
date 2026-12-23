@@ -37,7 +37,7 @@ struct MacRouteHeight {
     let bottom = host.viewport.cover || policy?.ignores_bottom == 1 ? 0 : pane.safeAreaInsets.bottom
     let value = detent.resolve(
       content: CGFloat(node.height), available: limit(parent),
-      clearance: origin.y + bottom)
+      clearance: origin.y + max(0, bottom))
     let next = PixelGrid(scale: sheet.backingScaleFactor).snap(value)
     guard next != last else { return }
     request = (detent, next)

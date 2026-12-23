@@ -58,7 +58,7 @@ hello = ["baked"]
 baked = ["dep:contract", "dep:exact-plan"]
 global-shortcuts = ["button-access", "dep:serde_json", "windows-sys/Win32_System_Registry"]
 follow-end = ["display/follow-end"]
-local-chat = ["button-access", "follow-end", "dep:exact-core-link", "script-file", "local-stream", "text-export", "range-text", "before-unload", "post-attention"]
+local-chat = ["button-access", "follow-end", "dep:exact-core-link", "script-file", "local-stream", "text-export", "range-text", "before-unload", "post-attention", "titlebar"]
 post-attention = ["local-form", "display/post-attention"]
 local-stream = ["local-form", "display/loopback-stream", "windows-sys/Win32_System_IO"]
 local-form = ["fields", "loopback", "display/loopback-post"]
@@ -104,6 +104,7 @@ button-access = [
     "windows/Win32_UI_Accessibility",
 ]
 full-screen = []
+titlebar = ["button-access", "directwrite", "windows-sys/Win32_Graphics_Dwm", "windows-sys/Win32_UI_Controls", "windows-sys/Win32_UI_Shell"]
 player = [
     "full-screen",
     "button-access",

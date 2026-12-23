@@ -1,0 +1,7 @@
+check = "cargo test --release -p exact-windows --test scroll_cost -- --ignored --nocapture"
+
+gate = false
+daily = true
+paths = ["host/windows", "host/linux/src", "text/engine"]
+
+reason = "Measure headless scrolling and verify each offset in a 10,000-row list with and without virtualization."

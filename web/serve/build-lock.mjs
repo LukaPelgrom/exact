@@ -6,9 +6,9 @@ import { constants as os } from 'node:os';
 import { toNamespacedPath } from 'node:path';
 
 // flock(2)
-const LOCK_SH = 1, LOCK_EX = 2, LOCK_NB = 4;
+const LOCK_EX = 2, LOCK_NB = 4;
 // Win32 CreateFileW and LockFileEx
-const GENERIC_READ = 0x80000000, GENERIC_WRITE = 0x40000000, FILE_SHARE_READ = 1, FILE_SHARE_WRITE = 2, OPEN_EXISTING = 3, OPEN_ALWAYS = 4;
+const GENERIC_READ = 0x80000000, GENERIC_WRITE = 0x40000000, FILE_SHARE_READ = 1, FILE_SHARE_WRITE = 2, OPEN_ALWAYS = 4;
 const FILE_ATTRIBUTE_NORMAL = 0x80, LOCKFILE_FAIL_IMMEDIATELY = 1, LOCKFILE_EXCLUSIVE_LOCK = 2;
 const ERROR_FILE_NOT_FOUND = 2, ERROR_PATH_NOT_FOUND = 3, ERROR_LOCK_VIOLATION = 33, INVALID_HANDLE_VALUE = 0xffffffffffffffffn;
 
@@ -27,14 +27,13 @@ function kernel() {
     });
     const fail = (operation, code = symbols.GetLastError()) => Object.assign(new Error(`${operation}: Win32 error ${code}`), { code: code === ERROR_FILE_NOT_FOUND || code === ERROR_PATH_NOT_FOUND ? 'ENOENT' : 'EIO' });
     locking = {
-      open(path, create) {
+      open(path) {
         // Read/write sharing keeps all contenders on the same file; deletion is refused while any handle is open.
-        const access = create ? GENERIC_READ + GENERIC_WRITE : GENERIC_READ;
-        const handle = symbols.CreateFileW(Buffer.from(toNamespacedPath(path) + '\0', 'utf16le'), access, FILE_SHARE_READ + FILE_SHARE_WRITE, null, create ? OPEN_ALWAYS : OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, 0);
+        const handle = symbols.CreateFileW(Buffer.from(toNamespacedPath(path) + '\0', 'utf16le'), GENERIC_READ + GENERIC_WRITE, FILE_SHARE_READ + FILE_SHARE_WRITE, null, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, 0);
         if (BigInt(handle) === INVALID_HANDLE_VALUE) throw fail(`open build lock ${path}`);
         return handle;
       },
-      take(handle, exclusive) {
+      take(handle) {
         // Lock the byte at 4 GiB. An exclusive lock denies reads of its range through every handle but the one that
         // took it, this process's others included, and `readFileSync` asks for more bytes than the PID holds, so a
         // lock just past the PID fails the holder's own read of the file (EBUSY). No read of a file this small
@@ -43,7 +42,7 @@ function kernel() {
         // `OVERLAPPED.OffsetHigh` is 20 bytes into the structure on 64-bit Windows; `Offset` and the event stay zero.
         const overlapped = new Uint8Array(32);
         new DataView(overlapped.buffer).setUint32(20, 1, true);
-        if (symbols.LockFileEx(handle, LOCKFILE_FAIL_IMMEDIATELY + (exclusive ? LOCKFILE_EXCLUSIVE_LOCK : 0), 0, 1, 0, overlapped)) return true;
+        if (symbols.LockFileEx(handle, LOCKFILE_FAIL_IMMEDIATELY + LOCKFILE_EXCLUSIVE_LOCK, 0, 1, 0, overlapped)) return true;
         // Read the error in a second call: bun:ffi returns none, and nothing between the calls is expected to set it
         const code = symbols.GetLastError();
         if (code === ERROR_LOCK_VIOLATION) return false;
@@ -63,10 +62,10 @@ function kernel() {
       flock: { args: ['i32', 'i32'], returns: 'i32' }, [errno]: { args: [], returns: 'ptr' },
     });
     locking = {
-      open: (path, create) => openSync(path, create ? 'a+' : 'r'),
-      take(fd, exclusive) {
-        // NFS needs write access for LOCK_EX; inspection uses LOCK_SH.
-        if (symbols.flock(fd, (exclusive ? LOCK_EX : LOCK_SH) + LOCK_NB) === 0) return true;
+      open: path => openSync(path, 'a+'),
+      take(fd) {
+        // NFS needs write access for LOCK_EX.
+        if (symbols.flock(fd, LOCK_EX + LOCK_NB) === 0) return true;
         // Read errno in a second call: bun:ffi returns none, and nothing between the calls is expected to set it
         const code = read.i32(symbols[errno]());
         if (code === os.errno.EWOULDBLOCK || code === os.errno.EINTR) return false;
@@ -85,27 +84,11 @@ export function withLock(lock, fn) {
   try { return fn(); } finally { release(); }
 }
 
-/** Read a recognized build under the producer's shared lock. */
-export function withReadLock(lock, fn, { waitMs = 30000 } = {}) {
-  const osLock = kernel();
-  let handle;
-  try { handle = osLock.open(lock, false); }
-  catch (error) { if (error.code === 'ENOENT') return fn(); throw error; }
-  try {
-    const started = Date.now();
-    while (!osLock.take(handle, false)) {
-      if (Date.now() - started >= waitMs) throw new Error(`${lock}: waiting for the build to finish timed out; retry after publication`);
-      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 10);
-    }
-    return fn();
-  } finally { osLock.close(handle); }
-}
-
 /** `lock` taken, waiting up to 30 s for another holder: what releases it. */
 export function takeLock(lock, { waitMs = 30000 } = {}) {
-  const osLock = kernel(), handle = osLock.open(lock, true), started = Date.now();
+  const osLock = kernel(), handle = osLock.open(lock), started = Date.now();
   try {
-    while (!osLock.take(handle, true)) {
+    while (!osLock.take(handle)) {
       if (Date.now() - started >= waitMs) throw Object.assign(new Error(`${lock}: waited ${waitMs / 1000} s for this build lock, which ${holder(lock)} holds; wait for its build to finish, or stop it if it is stuck`), { code: 'ELOCKED' });
       Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 10);
     }
@@ -121,14 +104,4 @@ function holder(lock) {
   let pid = NaN;
   try { pid = Number.parseInt(readFileSync(lock, 'utf8'), 10); } catch {}
   return Number.isInteger(pid) && pid > 0 ? `process ${pid}` : 'another process';
-}
-
-/** Whether a build owns `lock` now. */
-export function lockHeld(lock) {
-  const osLock = kernel();
-  let handle;
-  try { handle = osLock.open(lock, false); }
-  catch (e) { if (e.code === 'ENOENT') return false; throw e; }
-  try { return !osLock.take(handle, false); }
-  finally { osLock.close(handle); }
 }

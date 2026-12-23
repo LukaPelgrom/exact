@@ -383,6 +383,8 @@ grow = [
   [99, "Clip covered route panes and restore focus and pointer input on traversal (LLP 1172.007.000 D6)."],
   [-169, "Share activation flags, input checks and route emitters. Retain 150 of the 319 lines saved (LLP 1177.010 W5)."],
   [126, "The page canvas takes the opaque background of a web root, so that colour shows behind the status bar, below short pages and in overscroll, and follows state, local mode and development edits."],
+  [7, "Reads, writes and served collections report the first GraphQL error's own code, with errorCode as the fallback, on every host."],
+  [86, "Panes of a split web page keep their identity: one pane root carries the visit, cached panels follow navigation, and a selected tab draws one list."],
 ]
 
 [[piece]]
@@ -2304,6 +2306,7 @@ grow = [
   [273, "Android apps can keep a drag on its original control across sheet movement and finish it once when a dialog covers that control."],
   [111, "Host/macos: 167 lines hand files and pictures pasted into a text field to the app's paste handler, copy them off the main thread, keep one field's pastes in order, and offer the Paste command for them."],
   [93, "Native apps can use Forma number tokens for opacity, flex growth and press feedback even when a conditional action or component argument supplies the token."],
+  [4, "The engine decides from the node a style is mounted at whether the host needs a size that moves no layout box, so that launching an app does not search its whole plan for each computed width and height."],
 ]
 
 [[piece]]
@@ -2333,6 +2336,7 @@ grow = [
   [25, "Allow retiring a top-level pieces.toml row when every tracked file under its directory is deleted in the same change."],
   [115, "Key gate receipts by symlink targets and blocking package directories (unit-inputs-v21), enforce per-unit undeclared-input paths, purge leaked ignored files in queue integration, pass -ww to ps, harden file:// and // comment privacy scanning, and decode diff-tree lossily."],
   [9, "Distinguish unavailable external privacy categories from stale rows while requiring the full list in the queue (LLP 1172.025 B4)."],
+  [11, "Simulator checks for apps with worker calls or HTTP grants compile each app’s generated core links and archive in a private directory isolated from other builds."],
 ]
 
 [[piece]]
@@ -4068,6 +4072,7 @@ grow = [
   [21, "The window and the fixed form copy a CPU frame through one function that checks its size first."],
   [11, "Exact build windows packs Hello and its plan into one executable and lets it admit the plan before it replaces the previous one."],
   [6, "A Rust host can link one consented still of every display through an optional feature."],
+  [329, "A Windows app can draw its page into the title bar, where its buttons keep their clicks, the space beside them moves the window and the system buttons stay visible."],
 ]
 
 [[piece]]
@@ -4348,6 +4353,7 @@ grow = [
   [17, "Share the declared read workers with a display that has no desktop presenter (LLP 1197 D1)."],
   [22, "Ask a still picture provider once while its source stays mounted (LLP 1197 D1)."],
   [35, "Follow one touch contact from its start in the direct window (LLP 1231.000 D3)."],
+  [2318, "Draw pictures, scrolling areas and the window frame in the direct Wayland presenter, the default for plans it can show whole (LLP 1231.000 D3, LLP 1197 D1)."],
   [107, "Direct CPU presenters soften visible content beneath glass while keeping borders and labels sharp as the box scrolls."],
   [14, "Linux averages the pixels of a picture drawn much smaller than its size, so photo thumbnails do not shimmer."],
 ]

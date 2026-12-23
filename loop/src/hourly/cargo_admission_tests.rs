@@ -143,6 +143,34 @@ fn cargo_output_selectors_used_by_hourly_rows_are_admitted() {
     repo.write("target/linking-control/.keep", "");
     let cases: &[(&[&str], &str, i32)] = &[
         (
+            &["apple-tool-app-worker"],
+            r#"product="$EXACT_HOURLY_PRODUCTS/simulator-fixture-core-release"
+directory="$product/rust-core"
+snapshot="$directory/remap-rustc-$digest"
+mkdir -p "$directory" && cp "$published" "$snapshot" && chmod 555 "$snapshot" &&
+RUSTC_WRAPPER="$snapshot" RUSTC_WORKSPACE_WRAPPER= cargo rustc --help \
+  --target-dir "$directory" --config toolchain/device/release.toml \
+  --config "env.EXACT_CORE_LINKS.value=\"$product/core-links.rs\"" --config env.EXACT_CORE_LINKS.force=true \
+  --config "build.rustflags=['--cfg','exact_core_product']" \
+  --config "build.build-dir=\"$directory/inputs-$digest\"" --config "build.rustc-wrapper=\"$snapshot\"""#,
+            0,
+        ),
+        (
+            &["apple-tool-literal-hatch", "apple-tool-publish-simulator"],
+            r#"cargo rustc --help --target-dir "$EXACT_HOURLY_PRODUCTS/simulator-fixture-core-release/rust-core""#,
+            125,
+        ),
+        (
+            &["apple-tool-app-worker"],
+            r#"cargo rustc --help --target-dir "$fixture/products/simulator-fixture-core-release/rust-core""#,
+            125,
+        ),
+        (
+            &["apple-tool-app-worker"],
+            r#"cargo rustc --help --config "env.EXACT_CORE_LINKS.value=\"$fixture/core-links.rs\"""#,
+            125,
+        ),
+        (
             &["android-tool-apk"],
             r#"snapshot="$CARGO_TARGET_DIR/remap-rustc-$digest"; mkdir -p "$CARGO_TARGET_DIR" && rm -f "$snapshot" && cp "$published" "$snapshot" && chmod 555 "$snapshot" && RUSTC_WRAPPER="$snapshot" RUSTC_WORKSPACE_WRAPPER= cargo build --help --config toolchain/device/release.toml --config "build.rustc-wrapper='$snapshot'" --config 'env.EXACT_ANDROID_PLAN.value="/tmp/hello.plan"' --config env.EXACT_ANDROID_PLAN.force=true --config env.EXACT_ANDROID_PLAN.relative=false"#,
             0,

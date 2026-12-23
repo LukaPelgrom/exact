@@ -1,8 +1,9 @@
 //! Per-instance arm-local and framed-component state lowering for the static web route runtime.
+use crate::events::Template;
 use crate::plan::Plan;
 use serde_json::json;
 
-use super::{checked_route_hooks, commit_body, enabled, kept, select_template, InstanceSlots};
+use super::{commit_body, enabled, kept, select_template, InstanceSlots};
 
 pub(crate) fn instances(
     plan: &Plan,
@@ -42,62 +43,39 @@ pub(crate) fn instances(
     let snapshot = slots.snapshot(plan);
     let runtime = kept::instances(plan, development, delayed, startup, slots);
     let own = slots.keeps();
-    let runtime = if plan.facts.binding_graph.get() {
+    let mut runtime = if plan.facts.binding_graph.get() {
         crate::bindings::scope_runtime(plan, &runtime, snapshot.then_some(reached.len()))?
     } else {
         runtime
     };
-    let runtime = if framed_slots {
-        checked_route_hooks(
-            runtime,
-            &[(
-                "JSON.parse(key||'[]').slice(0,routeDepth[slot])",
-                "(routeDepth[slot]<0?JSON.parse(key||'[]'):JSON.parse(key||'[]').slice(0,routeDepth[slot]))",
-            )],
-        )?
-    } else {
-        runtime
-    };
-    let runtime = if delayed {
-        let runtime = if own {
-            checked_route_hooks(
-                runtime,
-                &[("keptValue(slot,key)", "keptValue(slot,key,init)")],
-            )?
-        } else {
-            runtime
-        };
-        checked_route_hooks(
-            runtime,
-            &[
-                (
-                    "function routeLocal(slot,key){",
-                    "function routeLocal(slot,key,init){",
-                ),
-                ("{value:read()[slot]}", "{value:init?init():read()[slot]}"),
-            ],
-        )?
-    } else {
-        runtime
-    };
-    let runtime = if plan.component_def_timers.is_empty() {
-        runtime
-    } else {
-        *tail = checked_route_hooks(
-            std::mem::take(tail),
-            &[(
-                "routeLocals=saved.instances;",
-                "routeLocals=saved.instances;clockDraft=new Map(clockRows);",
-            )],
+    if framed_slots {
+        runtime.patch(
+            "JSON.parse(key||'[]').slice(0,routeDepth[slot])",
+            "(routeDepth[slot]<0?JSON.parse(key||'[]'):JSON.parse(key||'[]').slice(0,routeDepth[slot]))",
         )?;
-        checked_route_hooks(
-            runtime,
-            &[(
-                "routeLocals.set(identity,{value:",
-                "routeLocals.set(identity,{identity,value:",
-            )],
-        )?
-    };
+    }
+    if delayed {
+        if own {
+            runtime.patch("keptValue(slot,key)", "keptValue(slot,key,init)")?;
+        }
+        runtime.patch_all(&[
+            (
+                "function routeLocal(slot,key){",
+                "function routeLocal(slot,key,init){",
+            ),
+            ("{value:read()[slot]}", "{value:init?init():read()[slot]}"),
+        ])?;
+    }
+    if !plan.component_def_timers.is_empty() {
+        tail.patch(
+            "routeLocals=saved.instances;",
+            "routeLocals=saved.instances;clockDraft=new Map(clockRows);",
+        )?;
+        runtime.patch(
+            "routeLocals.set(identity,{value:",
+            "routeLocals.set(identity,{identity,value:",
+        )?;
+    }
     let route_enabled = enabled(plan);
     let locals = !route_enabled
         || reached

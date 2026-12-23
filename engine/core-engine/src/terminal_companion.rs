@@ -866,10 +866,8 @@ where
 
     /// Programmatically close an open modal `id` without firing `EventKind::Cancel`.
     pub fn close_terminal_modal_silently(&mut self, modal_id: &str) -> bool {
-        let Some(session) = self.session.as_mut() else {
-            return false;
-        };
-        let closed = session.close_modal(modal_id);
+        let session = self.session.as_mut();
+        let closed = session.is_some_and(|s| s.close_modal(modal_id));
         if closed {
             self.view.status.changed(false);
         }
@@ -878,12 +876,8 @@ where
 
     /// The Linux host sends Cancel before dismissing and Close only after a transition.
     pub fn terminal_dialog_event(&mut self, node: u32, cancel: bool) -> Result<(), String> {
-        let kind = if cancel {
-            EventKind::Cancel
-        } else {
-            EventKind::Close
-        };
-        self.companion_event(node, kind, None)
+        use EventKind::{Cancel, Close};
+        self.companion_event(node, if cancel { Cancel } else { Close }, None)
     }
 
     pub fn terminal_handles_field(&self, node: u32, action: &FieldAction) -> bool {
@@ -955,6 +949,14 @@ where
                 })
             })
             .collect()
+    }
+
+    /// The authored padding of a mounted node, from its top edge clockwise.
+    /// Percentages count as none.
+    pub fn terminal_padding(&self, node: u32) -> Option<[f32; 4]> {
+        let (session, slot) = self.mounted_node(node)?;
+        let style = session.style_reader().computed_style(slot)?.padding;
+        Some(style.map(|edge| crate::carried::spacing(edge).unwrap_or(0.)))
     }
 
     /// Resolve one current scene node through its compiled declaration.

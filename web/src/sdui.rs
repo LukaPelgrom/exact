@@ -746,6 +746,33 @@ if (!pushHost._x3state?.hasSkeleton || pushHost._x3state.lastSeq !== 5n || pushH
 if (sentHeaders[4]["X-Exact-Push-Epoch"] !== "9001" || sentHeaders[4]["X-Exact-Skeleton-Id"] !== "77" || sentHeaders[4]["X-Exact-Last-Seq"] !== "5") {
   throw new Error(`unexpected resume headers: ${JSON.stringify(sentHeaders[4])}`);
 }
+
+// G. Within one read, what precedes a fault is applied and what follows it is not.
+async function pushOneRead(...parts) {
+  const seen = { host: makeEl("div"), keepalives: 0, errors: [] };
+  seen.host.ownerDocument = mockDoc;
+  const one = subscribeRemotePush(seen.host, "/api/stream", {
+    envelopeDigest: 11n,
+    allowedActions: [],
+    fetch: async () => pushResponse([new Uint8Array(parts.flatMap((part) => [...part]))]),
+    setTimer: () => 0,
+    clearTimer() {},
+    onKeepalive: () => { seen.keepalives++; },
+    onPushError: (e) => seen.errors.push(e.message),
+  });
+  for (let i = 0; i < 8; i++) await Promise.resolve();
+  one.cancel();
+  return seen;
+}
+const committed = await pushOneRead(
+  framed(initF), framed(skelF), framed(delta1F), framed(doneF), new Uint8Array([0xff, 0xff, 0xff, 0xff]),
+);
+assert.deepEqual(committed.errors, ["BudgetExceeded"]);
+if (committed.host._x3state?.lastSeq !== 5n) throw new Error("a later fault dropped a complete checkpoint");
+const otherInit = frame(MAGIC_X3RS, 1, [...str("s"), ...str("S"), ...u64(12)]);
+const refused = await pushOneRead(framed(otherInit), new Uint8Array([0, 0, 0, 0]));
+assert.deepEqual(refused.errors, ["ProfileMismatch"]);
+if (refused.keepalives !== 0) throw new Error("a keepalive after a refused frame was reported");
 console.log("OK");
 "##;
         run_at(p, &[SURFACE, script].concat());

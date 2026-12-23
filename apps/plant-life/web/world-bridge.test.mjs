@@ -330,6 +330,24 @@ describe('Plant Life Web single-source world bridge (LLP 1225.003, LLP 1241 D2)'
     expect(mountCalls).toBe(0);
   });
 
+  test('W1 mount lifecycle: close after mount and before ready closes the handle exactly once', async () => {
+    let resolveReady;
+    let closed = 0;
+    const mounted = Promise.withResolvers();
+    const lazy = createLazyMount(async () => ({
+      mount() {
+        mounted.resolve();
+        return { ready: new Promise((r) => { resolveReady = r; }), post: () => true, close: () => { closed += 1; } };
+      },
+    }));
+    const handle = lazy({}, {});
+    await mounted.promise;
+    handle.close();
+    resolveReady(true);
+    expect(await handle.ready).toBe(false);
+    expect(closed).toBe(1);
+  });
+
   test('W1 mount lifecycle: close during async open() closes late handle exactly once and isolates replacement mount on same view ID', async () => {
     const exact = {
       records: [],

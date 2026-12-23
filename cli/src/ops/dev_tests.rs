@@ -44,14 +44,24 @@ pub(super) fn replace_preserving_time(staged: &Path, path: &Path) {
 }
 
 pub(super) fn http_get(port: u16, path: &str) -> (u16, String, String) {
-    http_get_on(TcpStream::connect(("127.0.0.1", port)).unwrap(), path)
+    http_request(
+        TcpStream::connect(("127.0.0.1", port)).unwrap(),
+        "GET",
+        path,
+        "",
+    )
 }
 
-fn http_get_on(mut stream: TcpStream, path: &str) -> (u16, String, String) {
+pub(super) fn http_request(
+    mut stream: TcpStream,
+    method: &str,
+    path: &str,
+    headers: &str,
+) -> (u16, String, String) {
     let port = stream.peer_addr().unwrap().port();
     write!(
         stream,
-        "GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
+        "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n{headers}\r\n"
     )
     .unwrap();
     let mut raw = String::new();
@@ -495,7 +505,10 @@ fn dev_server_enforces_host_origin_line_bounds_symlinks_and_concurrency() {
     );
     // A browser can open a connection before an edit and send the request afterwards.
     let latest = server.rebuild();
-    assert_eq!(http_get_on(idle, "/__exact_dev/version").2, latest.revision);
+    assert_eq!(
+        http_request(idle, "GET", "/__exact_dev/version", "").2,
+        latest.revision
+    );
 
     server.shutdown();
     let _ = fs::remove_dir_all(&dir);

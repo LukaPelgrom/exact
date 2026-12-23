@@ -177,6 +177,8 @@ pub struct CoreLayoutDriver {
     covered: BTreeSet<SlotId>,
     math: Option<Box<math::BoxMath>>,
     math_slot: Option<(SlotId, bool)>,
+    // `()`, and so unread, unless the core selects layout diagnostics.
+    #[allow(dead_code)]
     inset_changes: exact_core::layout_seam::driver::InsetChanges,
     observations: Option<Rc<observations::Observations>>,
     observations_before: Option<Rc<observations::Observations>>,

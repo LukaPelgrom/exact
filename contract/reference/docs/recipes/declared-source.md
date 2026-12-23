@@ -81,9 +81,14 @@ component App:
     text r.name testId="repo"
 ```
 
-A reply's `errors` fail it. `extensions.code` supplies both `failure(r).code` and
-`failure(r).reason`. Without it, `code` is `"error"`. A `send` can use a GraphQL mutation as
-written: a `graphql` source takes no `method` or `body`.
+A nonempty `errors` list in an HTTP 2xx reply fails the read or write even if
+the reply includes `data`. The first error supplies the message. In `case some(f)`
+of `match failure(r)`, both `f.reason` and `f.code` take the first nonempty string
+from that error's `extensions.code` and `extensions.errorCode`, in that order.
+If neither qualifies, `f.reason` is empty and `f.code` is `"error"`.
+
+A `send` can use a GraphQL mutation as written. A `graphql` source takes no
+`method` or `body`.
 
 To show a proposed value while a write is in flight, use a Contract `derive`
 such as `derive shown = pending(saved) ? proposed : item`. A mutation that

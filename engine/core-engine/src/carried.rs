@@ -399,8 +399,7 @@ fn style_index(set: Option<&dyn Set>, key: PropId, names: &[&str]) -> u32 {
         .map_or(0, |index| (index + 1) as u32)
 }
 
-#[cfg(exact_native)]
-fn spacing(value: exact_core::style_ir::StyleValue) -> Option<f32> {
+pub(crate) fn spacing(value: exact_core::style_ir::StyleValue) -> Option<f32> {
     use exact_core::style_ir::StyleValue;
     match value {
         StyleValue::Length(units) => Some((units as f32 / 64.0).max(0.0)),

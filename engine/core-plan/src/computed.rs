@@ -32,7 +32,17 @@ pub enum Declaration {
 }
 
 type Binding = Box<dyn BoundStyle>;
-pub type Bind = fn(&Plan, &BindingsRow, StyleLink) -> Option<Binding>;
+/// Bind a style for the node it is mounted at, or without one to ask whether it can be bound.
+pub type Bind = fn(&Plan, &BindingsRow, StyleLink, Option<Mounted<'_>>) -> Option<Binding>;
+
+/// The node of a mounted style, and whether the plan has a dataset, which the first height
+/// that needs the answer looks up for the whole mount.
+#[derive(Clone, Copy)]
+pub struct Mounted<'a> {
+    pub(crate) node: &'a NodesRow,
+    pub(crate) datasets: &'a core::cell::OnceCell<bool>,
+}
+
 pub type StyleLink = fn(&Plan, &BindingsRow, &Value) -> Option<Declaration>;
 pub type BlockGuard =
     fn(&Plan, &dyn Fn(BindingsId) -> Option<bool>, Option<StyleColumn>, &mut dyn FnMut(BindingsId));
@@ -138,14 +148,20 @@ impl StyleUnit {
         }
     }
 
-    pub(crate) fn prepare(&self, p: &Plan, b: &BindingsRow, paint: bool) -> Option<Binding> {
+    pub(crate) fn prepare(
+        &self,
+        p: &Plan,
+        b: &BindingsRow,
+        paint: bool,
+        at: Option<Mounted<'_>>,
+    ) -> Option<Binding> {
         let bind = (if paint { self.paint?.bind } else { self.bind })?;
         if !paint && b.id == crate::vocab::StyleId::LineHeight as u16 {
             if let Some(readers) = self.line_height {
                 return (readers.prepare)(self, p, b);
             }
         }
-        bind(p, b, self.parse)
+        bind(p, b, self.parse, at)
     }
 
     fn prepare_height<const OPEN: bool, const THEMED: bool>(
@@ -154,7 +170,7 @@ impl StyleUnit {
         b: &BindingsRow,
     ) -> Option<Binding> {
         if guarded_values::<GUARD_CALLS>(p, b, |_| Some(())).is_some() {
-            return self.bind?(p, b, self.parse);
+            return self.bind?(p, b, self.parse, None);
         }
         let open_height = if let Some(value) = crate::fixed_template(p, b) {
             match (self.parse)(p, b, &value)? {
@@ -198,8 +214,13 @@ pub trait BoundStyle {
 }
 // A product selecting both ordinary and physical-edge bindings keeps each link root.
 #[inline(never)]
-pub fn bind_style(p: &Plan, b: &BindingsRow, parse: StyleLink) -> Option<Binding> {
-    bind_selected_style::<0>(p, b, parse)
+pub fn bind_style(
+    p: &Plan,
+    b: &BindingsRow,
+    parse: StyleLink,
+    at: Option<Mounted<'_>>,
+) -> Option<Binding> {
+    bind_selected_style::<0>(p, b, parse, at)
 }
 
 /// Bind closed alternatives using the product's selected style proofs.
@@ -207,6 +228,7 @@ pub fn bind_selected_style<const SELECT: u32>(
     p: &Plan,
     b: &BindingsRow,
     parse: StyleLink,
+    _: Option<Mounted<'_>>,
 ) -> Option<Binding> {
     Some(Box::new(alternatives::<SELECT>(p, b, parse)?))
 }
@@ -214,8 +236,13 @@ pub fn bind_selected_style<const SELECT: u32>(
 /// [`bind_style`] for a product whose plan has a guard that makes a call of the admission
 /// table's `guards` block ([`crate::guard_calls`]).
 #[inline(never)]
-pub fn bind_guarded_style(p: &Plan, b: &BindingsRow, parse: StyleLink) -> Option<Binding> {
-    bind_selected_style::<GUARD_CALLS>(p, b, parse)
+pub fn bind_guarded_style(
+    p: &Plan,
+    b: &BindingsRow,
+    parse: StyleLink,
+    at: Option<Mounted<'_>>,
+) -> Option<Binding> {
+    bind_selected_style::<GUARD_CALLS>(p, b, parse, at)
 }
 
 pub fn needs_guard_calls(p: &Plan, b: &BindingsRow) -> bool {
@@ -277,7 +304,12 @@ pub fn open_style_supported(p: P) -> bool {
 /// (e.g. compiled-once components taking numeric `width`, `height`, or `border-radius` props)
 /// without linking the full CSS parser into `exact_core_product`.
 #[inline(never)]
-pub fn bind_scalar_style(p: &Plan, b: &BindingsRow, parse: StyleLink) -> Option<Binding> {
+pub fn bind_scalar_style(
+    p: &Plan,
+    b: &BindingsRow,
+    parse: StyleLink,
+    _: Option<Mounted<'_>>,
+) -> Option<Binding> {
     if let Some(table) = alternatives::<GUARD_CALLS>(p, b, parse) {
         return Some(Box::new(table));
     }
@@ -775,16 +807,18 @@ fn parse_scalar(
 
 /// A changed border, gesture-target height or SVG dimension can leave the frame unchanged. Its
 /// selected scalar also belongs to the immutable host row used to decide whether to
-/// publish side rows.
-pub fn bind_painted_style(p: &Plan, b: &BindingsRow, parse: StyleLink) -> Option<Binding> {
+/// publish side rows. Admission binds every width and height of the plan without a node, and
+/// must not search the plan for each.
+pub fn bind_painted_style(
+    p: &Plan,
+    b: &BindingsRow,
+    parse: StyleLink,
+    at: Option<Mounted<'_>>,
+) -> Option<Binding> {
     let property = crate::rule_of(b, None)?.style()?;
     let is_border =
         property.border_width_side().is_some() || property.border_style_side().is_some();
-    let is_gesture_height = property == P::HEIGHT
-        && p.bindings
-            .iter()
-            .any(|x| x.is_prop(crate::vocab::PropId::Dataset));
-    let dimension = is_gesture_height || crate::native_tables::rectangle_dimension(p, b);
+    let dimension = at.is_some_and(|at| crate::native_tables::tracks_dimension(p, b, at));
     let tracked = (is_border || dimension).then_some((b.id, dimension));
     if let Some(table) =
         alternatives::<{ GUARD_CALLS | DISPLAY_TOGGLE | OPTIONAL_DISPLAY }>(p, b, parse)
@@ -848,7 +882,12 @@ impl BoundStyle for DynamicStyle {
 
 /// The product selected a bound physical edge by its schema ordinal.
 #[inline(never)]
-pub fn bind_border(p: &Plan, b: &BindingsRow, parse: StyleLink) -> Option<Binding> {
+pub fn bind_border(
+    p: &Plan,
+    b: &BindingsRow,
+    parse: StyleLink,
+    _: Option<Mounted<'_>>,
+) -> Option<Binding> {
     Some(Box::new(BorderBinding(
         b.id,
         false,
@@ -857,7 +896,12 @@ pub fn bind_border(p: &Plan, b: &BindingsRow, parse: StyleLink) -> Option<Bindin
 }
 
 #[inline(never)]
-pub fn bind_guarded_border(p: &Plan, b: &BindingsRow, parse: StyleLink) -> Option<Binding> {
+pub fn bind_guarded_border(
+    p: &Plan,
+    b: &BindingsRow,
+    parse: StyleLink,
+    _: Option<Mounted<'_>>,
+) -> Option<Binding> {
     Some(Box::new(BorderBinding(
         b.id,
         false,

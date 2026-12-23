@@ -243,7 +243,7 @@ fn seeded_text_projection_sizes_the_leaf_and_keeps_run_order() {
 #[cfg(feature = "wayland-desktop")]
 #[test]
 fn seeded_first_font_on_wayland_waits_for_the_actual_run() {
-    let font = direct::font();
+    let font = direct::font(None);
     assert!(
         font.theme.is_none(),
         "direct windows have no theme face to preload"

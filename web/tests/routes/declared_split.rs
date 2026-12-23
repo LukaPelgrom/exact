@@ -166,6 +166,15 @@ fn declared_split_regression_publication() {
             .replacen("testId=\"detail-scroll\"", "tabindex=0 testId=\"detail-scroll\"", 1),
         "modal-tabs" => MODAL_TABS.to_owned(),
         "empty-tabs" => EMPTY_TABS.to_owned(),
+        "shared-root" => EMPTY_TABS.replacen("split Two ", "split One ", 1),
+        // Share every arm, including the fallback, so no inline visit supplies a navigation key.
+        "shared-stack" => EMPTY_TABS
+            .replace(" empty=Nothing", "")
+            .replace("split Two ", "split One ")
+            .replace("\"/thing\" Thing", "\"/thing\" Item")
+            .replace("        outlet", "          NotFound(url=\"\")\n        outlet")
+            .replace("      button `${count}`", "      Card():\n        button `${count}`")
+            + "\ncomponent Card:\n  slot\n  view:\n    column:\n      children\n",
         tabs @ ("authored-tabs" | "flat-tabs") => {
             let visits = r#"for visit in tab.stack key=visit.id:
             column navigationKey=`${visit.id}` position="absolute" inset=0:
@@ -206,12 +215,17 @@ fn declared_split_regression_publication() {
                 )
         }
         "shared-detail" => EMPTY_TABS.replacen("\"/thing\" Thing", "\"/thing\" Item", 1),
-        "field-tab" => {
+        "field-tab" | "shared-field" => {
             let (first, second) = EMPTY_TABS.split_once("component Two:\n").unwrap();
             let second = second
                 .replacen("  action more:", "  state draft = \"\"\n  state name = \"style\"\n  action edit(value: string):\n    draft = value\n  action more:", 1)
                 .replacen("column width=\"100%\" height=\"100%\" padding-top=40:\n      button `${count}` testId=\"press\" press=more", "input value=draft input=edit submit=more aria-label=\"Search\" id=name margin-top=40 testId=\"press\"", 1);
-            format!("{first}component Two:\n{second}")
+            let source = format!("{first}component Two:\n{second}");
+            if name == "shared-field" {
+                source.replace("split One ", "split Two ")
+            } else {
+                source
+            }
         }
         "guarded-tab" => format!(
             "type Auth = {{ ok: bool }}\nsource check() -> Auth:\n  url \"https://session.example/check\"\n{}",

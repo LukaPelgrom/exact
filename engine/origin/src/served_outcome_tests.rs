@@ -9,7 +9,7 @@ use super::development_tests::{compiled_from, mapped_at, present};
 use super::served::Seed;
 use super::served_tests::PRODUCTS;
 use super::*;
-use exact_data_seam::failure::FailureCode;
+use exact_data_seam::failure::{Failure, FailureCode};
 use exact_data_seam::DataError;
 
 fn origin() -> Origin {
@@ -246,6 +246,13 @@ fn failure_codes_and_reasons_equal_the_ordinary_roads() {
                 r#"{"errors":[{"message":"denied","extensions":{"code":"FORBIDDEN"}}]}"#,
             ),
         ),
+        (
+            "graphql fallback",
+            response(
+                200,
+                r#"{"errors":[{"message":"denied","extensions":{"errorCode":"LIMIT"}}]}"#,
+            ),
+        ),
         ("missing field", response(200, r#"[{"id":1,"sale":false}]"#)),
         (
             "wrong type",
@@ -266,7 +273,7 @@ fn failure_codes_and_reasons_equal_the_ordinary_roads() {
     let mut differ = Vec::new();
     for (name, reply) in cases {
         let source = match name {
-            "graphql errors" => graphql.as_str(),
+            "graphql errors" | "graphql fallback" => graphql.as_str(),
             _ => PRODUCTS,
         };
         let (_dir, mut engine) = match name {
@@ -283,7 +290,14 @@ fn failure_codes_and_reasons_equal_the_ordinary_roads() {
                 Err(why) => panic!("{name}: {why}"),
             };
             match exact_data_seam::decode_source_reply(plan, ty, "products", outcome) {
-                Err(DataError::Failed(code, _, reason)) => (code.name().to_owned(), reason),
+                Err(DataError::Failed(code, message, reason)) => {
+                    let failure = Failure {
+                        code,
+                        message,
+                        reason,
+                    };
+                    (failure.exposed_code().to_owned(), failure.reason)
+                }
                 other => panic!("{name}: the ordinary road refuses it: {other:?}"),
             }
         };

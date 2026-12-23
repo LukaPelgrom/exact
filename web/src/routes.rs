@@ -262,8 +262,8 @@ fn navigation_helpers(
         plan.fetch_named("exactSignOut").is_some(),
         "if(a?.exactSignOut)return;",
     );
-    let mut js = checked_route_hooks(
-        include_str!("route-links.js").into(),
+    let mut js = crate::bindings::hooks(
+        include_str!("route-links.js"),
         &[
             ("/*startup*/", if startup { "adoption||" } else { "" }),
             ("/*native-link*/", NATIVE_LINK),
@@ -1071,6 +1071,9 @@ pub(crate) fn session(plan: &Plan, options: Session) -> Result<String, String> {
         })
         .collect::<Vec<_>>();
     let pane = match frames.as_slice() {
+        _ if !plan.route_splits.is_empty() => {
+            format!(r#"r.querySelector(`[data-exact-visit="${{visit[0]}}"]`)||{root}"#)
+        }
         [] => root,
         [frame] => format!(r#"r.querySelector(`[data-k$=',"${{visit[0]}}:0"]]']{frame}`)||{root}"#),
         _ => format!(
@@ -1111,7 +1114,7 @@ pub(crate) fn session(plan: &Plan, options: Session) -> Result<String, String> {
     )?;
     source = select_template(&source, "overlay-scroll", overlay);
     if !plan.nodes.iter().any(|node| entry_frame(plan, &node)) {
-        source = checked_route_hooks(source, PLAIN_HEADING)?;
+        source.patch_all(PLAIN_HEADING)?;
         // Preserve the shorter Brotli spelling for each existing pane selection.
         let recurse = if frames.is_empty() {
             "const first=routeHeading(child);if(first)return first;"
@@ -1120,7 +1123,7 @@ pub(crate) fn session(plan: &Plan, options: Session) -> Result<String, String> {
         } else {
             "const heading=routeHeading(child);if(heading)return heading;"
         };
-        source = checked_route_hooks(source, &[(HEADING_CHILD, recurse)])?;
+        source.patch(HEADING_CHILD, recurse)?;
     }
     let source = select_template(&source, "embed", plan.facts.embed_non_doc.get());
     let waits = options.data_module && (redirects || !plan.route_guards.is_empty());
@@ -1191,16 +1194,14 @@ pub(crate) fn session(plan: &Plan, options: Session) -> Result<String, String> {
     let other_tabs = multiple_roots(plan);
     let source = select_template(&source, "other-tabs", other_tabs);
     let fixed_root = fallback && !other_tabs && !parameterized;
-    let source = select_template(&source, "fixed-root", fixed_root && root.is_some());
-    let source = if fallback || !expanded {
+    let mut source = select_template(&source, "fixed-root", fixed_root && root.is_some());
+    if fallback || !expanded {
         let root = match root {
             Some(root) if !expanded || fixed_root || !visit_params => format!("routeRows[{root}]"),
             _ => "routeRows.find(r=>!r.notfound&&r.parent===null)".into(),
         };
-        checked_route_hooks(source, &[("/*fallback.root*/", &root)])?
-    } else {
-        source
-    };
+        source.patch("/*fallback.root*/", &root)?;
+    }
     let slots = crate::resource::slots(plan);
     let source = kept::session(plan, &source, plan.facts.development)?;
     let source = select_template(&source, "split-push", !plan.route_splits.is_empty());
@@ -1240,8 +1241,8 @@ pub(crate) fn session(plan: &Plan, options: Session) -> Result<String, String> {
             ",[data-route-top=false],[data-route-top=false] *",
         )
     };
-    checked_route_hooks(
-        source,
+    crate::bindings::hooks(
+        &source,
         &[
             ("/*arrival.cover*/", covered),
             ("/*arrival.pane*/", &pane),
@@ -1283,18 +1284,14 @@ pub(crate) fn commit_body(plan: &Plan, routed: bool) -> &'static str {
     }
 }
 pub(crate) fn session_template() -> Result<String, String> {
-    let hooks = [
-        ("/*route.path*/", include_str!("route-path.js").trim()),
-        ("/*route.valid*/", include_str!("route-valid.js").trim()),
-        ("/*route.ancestor*/", ROUTE_ANCESTOR.trim()),
-    ];
-    checked_route_hooks(include_str!("route-session.js").into(), &hooks)
-}
-
-fn checked_route_hooks(script: String, hooks: &[(&str, &str)]) -> Result<String, String> {
-    hooks
-        .iter()
-        .try_fold(script, |body, &(from, to)| replace_once(&body, from, to))
+    crate::bindings::hooks(
+        include_str!("route-session.js"),
+        &[
+            ("/*route.path*/", include_str!("route-path.js").trim()),
+            ("/*route.valid*/", include_str!("route-valid.js").trim()),
+            ("/*route.ancestor*/", ROUTE_ANCESTOR.trim()),
+        ],
+    )
 }
 #[cfg(test)]
 #[path = "routes_tests.rs"]

@@ -312,6 +312,7 @@ export const sections: NavSection[] = [
           'find-the-closest-pass-in-an-animation': 'Sample a toe and a moving rail through each tick, and fail a test when the gap between them gets too small.',
           'check-a-boot-between-ticks': 'Sample a point on an animated joint at the start, middle and end of a tick, in world coordinates.',
           'draw-a-cable-between-two-animated-characters': 'Follow a hand joint on each of two characters every frame, so both cable ends keep to the arcs the hands make.',
+          'trace-both-hands-through-a-swing': 'Sample a few joints at many times between ticks, with each shared parent sampled once, and leave the drawn pose alone.',
           'check-the-delivered-pixels': 'Read colours back from a held native run, test regions of the picture and set up a software adapter on Linux.',
         },
       },

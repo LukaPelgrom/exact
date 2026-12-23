@@ -27,7 +27,7 @@ struct MacInspectorReader {
     let metrics = clip.scrollMetrics(insets: current)
     let y = metrics.position.y
     guard y > 0, y + band >= metrics.range.height else { return }
-    let next = inset ?? scroll.safeAreaInsets
+    let next = inset ?? scroll.scrollClearance
     let loss = band - (next.top + next.bottom)
     if loss > 0, y + loss >= metrics.range.height { _ = beforeResize(scroll) }
   }

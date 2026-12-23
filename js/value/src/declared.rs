@@ -455,7 +455,8 @@ impl Visit for GqlFirstError {
             if key == "message" {
                 message = members.value(Text::<false>::Value)?;
             } else if key == "extensions" {
-                code = members.value(Text::<false>::Member("code", None))?;
+                let [primary, fallback] = GRAPHQL_REASON_KEYS;
+                code = members.value(Text::<true>::Member(primary, Some(fallback)))?;
             } else {
                 members.skip_value(Self::READ_FLOAT)?;
             }
@@ -618,17 +619,23 @@ pub fn array_index(token: &str) -> Option<usize> {
     }
 }
 
-/// A GraphQL reply's first error (GraphQL §7.1.2), as `(message, code)`:
-/// its `message`, and its `extensions.code` when that is a string.
+/// GraphQL leaves the names in `extensions` to the server. The first nonempty string wins.
+pub const GRAPHQL_REASON_KEYS: [&str; 2] = ["code", "errorCode"];
+
+/// A GraphQL reply's first error (GraphQL §7.1.2), as `(message, reason)`.
 pub fn graphql_error(json: &Json) -> Option<(String, String)> {
     let first = json.get("errors")?.as_array()?.first()?;
     let message = (first.get("message").and_then(Json::as_str))
         .unwrap_or("the GraphQL operation failed")
         .to_string();
-    let code = (first.pointer("/extensions/code").and_then(Json::as_str))
-        .unwrap_or("")
-        .to_string();
-    Some((message, code))
+    let extensions = first.get("extensions");
+    let reason = GRAPHQL_REASON_KEYS
+        .into_iter()
+        .filter_map(|key| extensions?.get(key)?.as_str())
+        .find(|reason| !reason.is_empty())
+        .unwrap_or_default()
+        .to_owned();
+    Some((message, reason))
 }
 
 #[cfg(test)]
@@ -776,6 +783,11 @@ mod tests {
             br#"{"data":{"items":[]},"errors":[{"message":"boom","extensions":{"code":"E_BOOM"}}]}"#,
             br#"{"errors":[{"message":"first"},{"message":"second"}],"data":null}"#,
             br#"{"errors":[{"extensions":{"code":"ONLY_CODE"}}]}"#,
+            br#"{"errors":[{"extensions":{"errorCode":"FALLBACK","code":"FIRST"}}]}"#,
+            br#"{"errors":[{"extensions":{"code":7,"errorCode":"LIMIT"}}]}"#,
+            br#"{"errors":[{"extensions":{"errorCode":false}}]}"#,
+            br#"{"errors":[{"extensions":{"code":"old","errorCode":"FALLBACK","code":null}}]}"#,
+            br#"{"errors":[{"extensions":{"code":"","errorCode":"old","errorCode":3}}]}"#,
             br#"{"errors":["non-object"]}"#,
             br#"{"data":{"items":[],"errors":["nested"]}}"#,
             br#"{"data":{"items":[]},"errors":[{"message":"bad","message":7,"extensions":{"code":"x","code":null}}]}"#,

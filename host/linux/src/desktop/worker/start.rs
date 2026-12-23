@@ -31,7 +31,7 @@ pub(in crate::desktop) fn work_session<const MOTION: bool, H: Http>(
     catalogue: vector::Catalogue,
     images: api::Images,
     font: text::Font,
-    channels: Channels,
+    mut channels: Channels,
     #[cfg(feature = "facts")] installed: Option<exact_core_plan::host_facts::DeliveryFacts>,
     #[cfg(feature = "activities")] activities: Option<Box<activity::Service>>,
 ) -> Result<(), String> {
@@ -47,6 +47,7 @@ pub(in crate::desktop) fn work_session<const MOTION: bool, H: Http>(
             Ok(Action::Size(w, h)) => break (w, h),
             // A sibling may finish a submission before this window maps.
             Ok(Action::Wake) => continue,
+            Ok(Action::Appearance(now)) => channels.system = now,
             #[cfg(feature = "commands")]
             Ok(Action::Active(value)) => focused = value,
             #[cfg(feature = "commands")]

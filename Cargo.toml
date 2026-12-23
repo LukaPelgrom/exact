@@ -272,6 +272,11 @@ inherits = "release"
 opt-level = "z"
 lto = "fat"
 
+# Presenters inside Linux apps. An app waits for the disk to read this code
+# on its first launch, and none of it runs hot enough to repay more.
+[profile.linux]
+inherits = "web"
+
 [profile.dev]
 opt-level = 0
 # File and line for panics and backtraces, without variables and types for a

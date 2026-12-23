@@ -27,6 +27,12 @@ impl Run {
         (self.face.spacing == 0. && self.decoration == 0 && ink & 255 == 255).then_some(ink)
     }
 
+    /// How far a glyph of this size can extend beyond its line.
+    #[cfg(feature = "wayland-desktop")]
+    pub(super) fn reach(&self) -> i32 {
+        self.face.size.ceil() as i32
+    }
+
     #[cfg(feature = "wayland-desktop")]
     pub(super) fn opening(size: u32, ink: u32) -> Self {
         let mut run = Self {
@@ -48,7 +54,7 @@ impl Run {
         attrs
     }
 
-    fn apply(&self, attrs: &pango::AttrList, from: u32) {
+    pub(super) fn apply(&self, attrs: &pango::AttrList, from: u32) {
         let add = |mut attr: pango::Attribute| {
             attr.set_start_index(from);
             attr.set_end_index(self.end);
@@ -416,6 +422,32 @@ pub(super) fn attrs(c: &Control) -> pango::AttrList {
         attrs.insert(pango::AttrInt::new_underline(pango::Underline::Single));
     }
     attrs
+}
+
+/// Break a presenter's own layout exactly where the measurement did, and
+/// return how far across its width the text sits.
+#[cfg(feature = "wayland-desktop")]
+pub(super) fn fit(layout: &pango::Layout, c: &Control, width: f32) -> (f32, ParagraphFacts) {
+    let face = c
+        .meta
+        .paragraph
+        .or_else(|| c.runs.first().map(|r| r.face))
+        .unwrap_or_default();
+    let wrap = !matches!(c.meta.white_space, 1 | 2);
+    layout.set_wrap(pango::WrapMode::WordChar);
+    layout.set_width(units(width));
+    if face.clamp != 0 || !wrap {
+        layout.set_ellipsize(pango::EllipsizeMode::End);
+    }
+    if face.clamp != 0 {
+        layout.set_height(-(face.clamp.min(i32::MAX as u32) as i32));
+    }
+    if face.balance && wrap {
+        balanced(layout, width.ceil() as i32);
+    }
+    let alignment = c.style.map_or(0, |s| s.alignment);
+    let align = crate::font::xalign(alignment, face.rtl == Some(true));
+    (align, face)
 }
 
 pub(super) fn draw_caption(

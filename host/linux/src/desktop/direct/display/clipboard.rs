@@ -104,6 +104,17 @@ impl Clipboard {
             .min()
     }
 
+    fn copy(&mut self, text: &str, serial: u32, handle: &QueueHandle<Surface>) {
+        let copy = Arc::<str>::from(text);
+        let source = self.manager.create_data_source(handle, copy.clone());
+        for mime in TEXT {
+            source.offer(mime.into());
+        }
+        self.device.set_selection(Some(&source), serial);
+        self.select(None, None);
+        self.pending = Some(copy);
+    }
+
     pub(super) fn shortcut(
         &mut self,
         host: &mut Model,
@@ -117,22 +128,22 @@ impl Clipboard {
         if !host.window_active || map.modifiers() != super::super::keyboard::CONTROL {
             return false;
         }
+        let symbol = map.translate(code).symbol;
+        if host.editor.is_none() && matches!(symbol, 67 | 99) {
+            if let Some(text) = host.selected_text() {
+                self.copy(text, serial, handle);
+                return true;
+            }
+        }
         let Some(e) = host.editor.as_mut().filter(|e| e.mark.is_none()) else {
             return false;
         };
         e.compose.cancel();
-        match map.translate(code).symbol {
-            symbol @ (67 | 99 | 88 | 120) => {
+        match symbol {
+            67 | 99 | 88 | 120 => {
                 let text = &e.value[e.anchor.min(e.cursor)..e.anchor.max(e.cursor)];
                 if !text.is_empty() && text.len() <= LIMIT {
-                    let copy = Arc::<str>::from(text);
-                    let source = self.manager.create_data_source(handle, copy.clone());
-                    for mime in TEXT {
-                        source.offer(mime.into());
-                    }
-                    self.device.set_selection(Some(&source), serial);
-                    self.select(None, None);
-                    self.pending = Some(copy);
+                    self.copy(text, serial, handle);
                     if matches!(symbol, 88 | 120) {
                         host.commit_text((0, 0), Some(""));
                     }
@@ -308,26 +319,5 @@ fn nonblocking(fd: &OwnedFd) -> rustix::io::Result<()> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn seeded_clipboard_refuses_changed_fields_and_bad_text() {
-        let intent = Intent {
-            session: 1,
-            sent: 2,
-            selection: (5, 1),
-        };
-        assert!(intent.current(1, 2, 5, 1));
-        assert!(!intent.current(3, 2, 5, 1));
-        assert!(!intent.current(1, 3, 5, 1));
-        assert!(!intent.current(1, 2, 0, 1));
-        assert!(!intent.current(1, 2, 5, 2));
-        assert_eq!(line("💡é\r\nmore".as_bytes(), 1), Some("💡é"));
-        assert_eq!(line("é".as_bytes(), LIMIT / 2), Some("é"));
-        assert_eq!(line("é".as_bytes(), LIMIT / 2 + 1), None);
-        for bytes in [&b""[..], b"\xff", b"\r\n", b"a\0b"] {
-            assert_eq!(line(bytes, 1), None);
-        }
-    }
-}
+#[path = "clipboard_tests.rs"]
+mod tests;

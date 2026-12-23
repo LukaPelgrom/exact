@@ -30,9 +30,6 @@ pub const HOIST_THRESHOLD_BYTES: usize = 4_096;
 /// expressed in integer hundredths (`225 / 100 = 2.25`).
 pub const MAX_BODY_SPAN_RATIO_PERCENT: usize = 225;
 
-/// Small literal specialization ceiling per deduplicated `(component_id, prop_tuple)`.
-pub const MAX_SPECIALIZED_BODY_BYTES: usize = 512;
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FunctionSpan {
     pub nested: bool,

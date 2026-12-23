@@ -309,9 +309,9 @@ component App:
         .find(|b| b.is_style(StyleId::Width))
         .unwrap();
     const STYLES: StyleUnit = StyleUnit {
-        bind: Some(|p, b, parse| {
+        bind: Some(|p, b, parse, at| {
             BINDS.set(BINDS.get() + 1);
-            bind_painted_style(p, b, parse)
+            bind_painted_style(p, b, parse, at)
         }),
         ..*DYNAMIC.styles.unwrap()
     };
@@ -926,5 +926,144 @@ component App
     }
     for (yes, no) in [("unknown", "auto"), ("cover", "unknown")] {
         assert_eq!(missing(yes, no).get("value.prop.viewportFit"), Some(&1));
+    }
+}
+
+/// A size can matter to the host when no layout box moves. The node it is mounted at decides
+/// that. Each bind gets a plan whose nodes name no binding, so a search of them for a
+/// rectangle panics. The plan is searched for datasets once in a mount and never in admission.
+#[test]
+fn a_mounted_node_decides_whether_its_width_and_height_are_tracked() {
+    use crate::native_tables::DATASET_SCANS;
+    const STYLES: StyleUnit = StyleUnit {
+        bind: Some(|p, b, parse, at| {
+            let mut p = p.clone();
+            let past_the_end = p.bindings.len() as u32;
+            for node in p.nodes.to_mut() {
+                node.node_type = NodeType::SvgRect as u8;
+                node.bindings.start = past_the_end;
+                node.bindings.len = 1;
+            }
+            bind_painted_style(&p, b, parse, at)
+        }),
+        ..*DYNAMIC.styles.unwrap()
+    };
+    let links = Links {
+        styles: Some(&STYLES),
+        ..DYNAMIC
+    };
+    let compile = |handle: &str, tall: u32| {
+        contract::compile(&format!(
+            r#"theme:
+  short = "5px"
+  tall = "{tall}px"
+
+component App:
+  state wide = 10
+  action grow:
+    wide = 20
+  view:
+    column testId="root":
+      button "Grow" testId="grow" press=grow
+      view testId="handle" height=20 {handle}
+      svg width=40 height=40 viewBox="0 0 40 40":
+        rect testId="rectangle" width=(wide + 1) height=(wide == 10 ? "short" : "tall") fill="red"
+      view testId="first" width=(wide + 1) height=(wide + 2)
+      view testId="second" width=(wide == 10 ? 3 : 4) height=(wide == 10 ? "short" : "tall")
+"#
+        ))
+        .unwrap()
+    };
+    let tracked = |session: &Session| {
+        ["rectangle", "first", "second"].map(|name| {
+            let slot = session.target(name).unwrap();
+            let node = session.reader().get(slot).unwrap();
+            [StyleId::Width, StyleId::Height].map(|id| {
+                node.properties
+                    .style_choice(id as u16)
+                    .map(|units| units / 64)
+            })
+        })
+    };
+    let gesture = "gesture=\"height-drag(min=0,max=300,detents=0 180)\"";
+    for (handle, any_height) in [("", false), (gesture, true)] {
+        let plan = compile(handle, 6);
+        let height = |points| any_height.then_some(points);
+        DATASET_SCANS.set(0);
+        let admitted = Admitted::<true, { u32::MAX }>::new(&plan, links).unwrap();
+        assert_eq!(DATASET_SCANS.get(), 0, "admission");
+        let mut session = admitted
+            .boot(1, Constraints::new(20480, 40960), "/", 0.)
+            .unwrap();
+        assert_eq!(DATASET_SCANS.get(), 1, "boot");
+        let sizes = |wide: u32, token: u32| {
+            [
+                [Some(wide + 1), Some(token)],
+                [None, height(wide + 2)],
+                [None, height(token)],
+            ]
+        };
+        assert_eq!(tracked(&session), sizes(10, 5), "boot, {handle:?}");
+        let grow = session.target("grow").unwrap();
+        session
+            .dispatch(grow, exact_plan::EventKind::Press, None)
+            .unwrap();
+        assert_eq!(tracked(&session), sizes(20, 6), "turn, {handle:?}");
+        let root = session.target("root").unwrap();
+        session
+            .replace_design_plan(PlanRef::new(compile(handle, 9)), links, &[root])
+            .unwrap();
+        assert_eq!(tracked(&session), sizes(20, 9), "edit, {handle:?}");
+        assert_eq!(DATASET_SCANS.get(), 2, "edit");
+    }
+}
+
+/// The host draws a rectangle at its size whatever the plan's datasets are, and a product whose
+/// sizes all move a layout box binds them without the tracking.
+#[test]
+fn a_boot_searches_for_datasets_only_with_a_style_that_tracks_a_height() {
+    use crate::native_tables::DATASET_SCANS;
+    const STYLES: StyleUnit = StyleUnit {
+        bind: Some(bind_style),
+        ..*DYNAMIC.styles.unwrap()
+    };
+    let links = Links {
+        styles: Some(&STYLES),
+        ..DYNAMIC
+    };
+    let view = "view width=(wide ? 1 : 2) height=(wide ? 3 : 4)";
+    let rectangle = "svg width=40 height=40 viewBox=\"0 0 40 40\":
+        rect width=(wide ? 1 : 2) height=(wide ? 3 : 4)";
+    for (content, links, scans) in [
+        (view, DYNAMIC, 1),
+        (view, links, 0),
+        (rectangle, DYNAMIC, 0),
+    ] {
+        let compile = |color: &str| {
+            contract::compile(&format!(
+                r#"theme:
+  ink = "{color}"
+
+component App:
+  state wide = true
+  view:
+    column testId="root" color="ink":
+      {content}
+"#
+            ))
+            .unwrap()
+        };
+        let plan = compile("#111111");
+        let admitted = Admitted::<true, { u32::MAX }>::new(&plan, links).unwrap();
+        DATASET_SCANS.set(0);
+        let mut session = admitted
+            .boot(1, Constraints::new(20480, 40960), "/", 0.)
+            .unwrap();
+        assert_eq!(DATASET_SCANS.get(), scans, "boot, {content}");
+        let root = session.target("root").unwrap();
+        session
+            .replace_design_plan(PlanRef::new(compile("#222222")), links, &[root])
+            .unwrap();
+        assert_eq!(DATASET_SCANS.get(), 2 * scans, "edit, {content}");
     }
 }

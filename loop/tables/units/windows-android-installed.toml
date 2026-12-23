@@ -1,0 +1,18 @@
+check = "cargo.exe test --locked -p exact-cli --test process android_host_pack::seeded_installed_android_ -- --ignored --test-threads=1"
+
+builds = "Run Windows Cargo from the Linux subsystem."
+exclusive = ["build-directory"]
+
+gate = false
+daily = true
+platform = "linux"
+paths = ["cli", "android/tool", "toolchain/android", "apps/hello", "apps/apple-images"]
+requires = [
+    "command -v cargo.exe",
+    "rustc.exe -vV | grep -q 'host: x86_64-pc-windows-msvc'",
+    'cmd.exe /d /c "if not defined ANDROID_HOME exit /b 1"',
+    'cmd.exe /d /c "if not defined JAVA_HOME exit /b 1"',
+    'cmd.exe /d /c "if not defined EXACT_ANDROID_INSTALLED_ORIGIN exit /b 1"',
+]
+
+reason = "Use the plain Windows kit containing Hello, Counter and Card to check installed builds and refusal of damaged inputs."

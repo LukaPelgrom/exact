@@ -1,4 +1,4 @@
-use exact_game_core::{data, Data};
+use exact_game_core::{data, Data, Inbound, InputEvent, InputKind, Player, Tick};
 #[derive(Clone, Data)]
 struct Record {
     count: u32,
@@ -33,6 +33,14 @@ fn canonical_bridge_fixtures() {
         data::encode(&Some(9u32)),
         data::encode(&[1u32, 2]),
         data::encode(&vec![3u32, 4, 5]),
+        data::encode(&InputEvent {
+            at: Tick(83),
+            player: Player(1),
+            kind: InputKind::Message(Inbound {
+                topic: "duo".into(),
+                payload: vec![0, 128, 255],
+            }),
+        }),
         data::encode(&None::<u32>),
     ];
     let encoded = format!("{rows:?}");

@@ -1,0 +1,11 @@
+check = """cargo test --release --no-fail-fast -p exact-layout-block -p exact-layout-flex -p exact-layout-grid -p exact-text -p exact-text-coretext \
+    -p exact-kernel-style -p exact-painted -p exact-canvas-painter \
+    --test pending_lines_alloc --test hot_path_alloc --test simple_inline_alloc --test prepare_alloc --test word_cache_churn \
+    --test style_hot_paths --test read_perf --test rect_perf -- --ignored --nocapture --test-threads=1"""
+
+gate = false
+daily = true
+platform = "macos"
+paths = ["layout", "text", "kernel/style", "painted", "canvas-painter"]
+
+reason = "Measure allocations in block, flex and grid layout, text preparation, Core Text shaping, style resolution and both painters in optimized builds."

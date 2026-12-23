@@ -334,10 +334,10 @@ fn seeded_shared_cache_requires_once_per_selected_signature() {
         (include_str!("leaf-updates.js"), LEAF),
         (include_str!("host-dev.js"), HOST),
     ] {
-        assert!(hooks(runtime.into(), rows).is_ok());
+        assert!(crate::bindings::hooks(runtime, rows).is_ok());
         for (from, _) in rows {
             for seed in [String::new(), from.repeat(2)] {
-                assert!(hooks(runtime.replace(from, &seed), rows).is_err());
+                assert!(crate::bindings::hooks(&runtime.replace(from, &seed), rows).is_err());
             }
         }
     }

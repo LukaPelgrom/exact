@@ -1302,7 +1302,7 @@ extension SessionView {
     let (_, frame, origin, grid) = placement(id, in: snapshot)
     // AppKit fills a detent even when the dialog's intrinsic content is shorter.
     var bounds = frame
-    bounds.size.height = max(bounds.height, pane.safeAreaRect.height)
+    bounds.size.height = max(bounds.height, pane.safeAreaRect.intersection(pane.bounds).height)
     _ = placeMacView(view, grid.snapRect(bounds, origin: origin, in: pane), id, snapshot)
   }
 

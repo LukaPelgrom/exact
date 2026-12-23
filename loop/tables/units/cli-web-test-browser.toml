@@ -1,0 +1,13 @@
+prepare = """bun install --frozen-lockfile && \
+    bun -e 'import { chromium } from "./tools/browser/launch.mjs"; const { unavailable } = chromium(); if (unavailable) throw Error(unavailable)'"""
+check = "cargo test -p exact-cli --test table -- --ignored --exact web_tests::standalone_web_tests_use_the_selected_root_and_browser_inputs"
+
+builds = "Install the locked browser dependencies before Cargo builds the CLI test."
+exclusive = ["browser", "bun-install", "build-directory"]
+
+gate = false
+platform = "macos"
+paths = ["cli", "session/web", "web", "tools/browser", "package.json", "bun.lock"]
+requires = ["command -v bun"]
+
+reason = "Run an authored web test from a nested component in a browser and check typing, navigation, the initial URL and Back."

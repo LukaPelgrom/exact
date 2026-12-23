@@ -199,7 +199,7 @@ fn seeded_large_package_prepares_the_display_on_the_caller() {
 
 #[cfg(feature = "wayland-desktop")]
 #[test]
-#[ignore = "requires EXACT_WAYLAND=direct with no GTK display"]
+#[ignore = "requires a named Wayland display and no GTK display"]
 fn seeded_large_direct_package_opens_without_gtk() {
     let dir = tempfile::tempdir().unwrap();
     let caption = "x".repeat(1 << 20);

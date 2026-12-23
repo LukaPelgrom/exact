@@ -604,7 +604,6 @@ fn analyze_flow_range(
 
 struct AssetWalker<'a, 'b> {
     plan: &'a Plan<'b>,
-    slot_owners: BTreeMap<exact_plan::RegionsId, ComponentUsesId>,
     writers: BTreeMap<Output, Vec<u32>>,
     action_handlers: BTreeMap<ActionsId, Vec<(NodesId, HandlersId)>>,
     action_slots: BTreeMap<ActionsId, Vec<(ComponentUsesId, usize, ComponentUseActionsId)>>,
@@ -663,12 +662,8 @@ impl<'a, 'b> AssetWalker<'a, 'b> {
                 entry.or_default().push((NodesId(site as u32), hid));
             }
         }
-        let mut slot_owners = BTreeMap::new();
         let mut action_slots: BTreeMap<_, Vec<_>> = BTreeMap::new();
         for uf in &plan.component_use_frames {
-            if let Some(arm) = uf.slot_arm {
-                slot_owners.insert(plan.arm(arm).region, uf.use_id);
-            }
             for (slot_idx, act_id) in uf.action_args.iter().enumerate() {
                 let entry = action_slots.entry(plan.component_use_action(act_id).target);
                 entry.or_default().push((uf.use_id, slot_idx, act_id));
@@ -683,7 +678,6 @@ impl<'a, 'b> AssetWalker<'a, 'b> {
         }
         Self {
             plan,
-            slot_owners,
             writers,
             action_handlers,
             action_slots,
@@ -706,28 +700,11 @@ impl<'a, 'b> AssetWalker<'a, 'b> {
     }
 
     /// Slot fills inherit the caller's scope. Only lexical regions consume depth.
-    fn scope_region(
-        &self,
-        mut arm: Option<ArmsId>,
-        mut depth: u16,
-    ) -> Option<exact_plan::RegionsId> {
-        let mut hops = 0;
-        while let Some(id) = arm {
-            let rid = self.plan.arm(id).region;
-            if let Some(&uid) = self.slot_owners.get(&rid) {
-                hops += 1;
-                (hops <= self.plan.component_use_frames.len()).then_some(())?;
-                let u = self.plan.component_use(uid);
-                arm = self.plan.caller_arm(u);
-            } else if depth == 0 {
-                return Some(rid);
-            } else {
-                depth -= 1;
-                hops = 0;
-                arm = self.plan.region(rid).arm;
-            }
-        }
-        None
+    fn scope_region(&self, arm: Option<ArmsId>, depth: u16) -> Option<exact_plan::RegionsId> {
+        self.plan
+            .lexical_arms(arm)
+            .get(depth as usize)
+            .map(|&(_, rid)| rid)
     }
 
     fn enqueue_action_param(

@@ -538,11 +538,11 @@ pub struct LayoutSeam {
     #[cfg(exact_markdown_runs)]
     markdown_runs: Option<MarkdownRuns>,
     #[cfg(test)]
-    output_reads: core::cell::Cell<usize>,
+    output_reads: core::cell::Cell<u32>,
     #[cfg(test)]
     recomputed: usize,
     #[cfg(test)]
-    pub(crate) mount_cascades: usize,
+    pub(crate) mount_cascades: u32,
     token_work: crate::style_ir::TokenWork,
     /// The session's column of the kernel's text-style table, by its index.
     column: u8,

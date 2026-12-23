@@ -64,6 +64,19 @@ The optional D3D11 and DirectComposition tally measures presentation. W1 still r
   them in a dark scope. Preserve the fill and label inside the
   borders. [Check](../host/windows/tests/labels.rs) the rounded
   corners, label pixels and focus change at 96, 120, 144 and 192 DPI.
+- **Shared title bar.** A packaged window can extend its CPU surface into
+  the caption, as Local Chat does. Use the individual button rectangles in
+  the window’s DPI context for layout, clearing the surface and hit testing.
+  This keeps all three in client pixels at any scale. A disabled button keeps
+  its place because Windows still draws it. Exclude the area from each blit,
+  so a frame of any size leaves it clear, and give the window frame behind it
+  the colour of the page beside it. Windows handles the buttons first, and the
+  resize edge if the window can be resized. Blank space in the remaining band
+  moves the window when none of the buttons this window last displayed is
+  under the pointer. A window without a caption, as in full screen, gives the
+  page its whole client area. Check the [native window](../host/windows/tests/titlebar.rs)
+  against what Windows reports before the frame is extended, then maximize
+  and restore a page.
 - **Window title.** Admit one permanent `head` with only a title
   directly under the root view of a display. Use the shared desktop
   title after a successful turn, including a track change while

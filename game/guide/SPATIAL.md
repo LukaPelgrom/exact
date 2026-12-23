@@ -20,6 +20,7 @@ Use these with a game from [Write a game](../GUIDE.md).
 - [Find the closest pass in an animation](#find-the-closest-pass-in-an-animation): clearance between moving parts.
 - [Check a boot between ticks](#check-a-boot-between-ticks): sample a joint during a tick.
 - [Draw a cable between two animated characters](#draw-a-cable-between-two-animated-characters): follow two joints each frame.
+- [Trace both hands through a swing](#trace-both-hands-through-a-swing): sample a few joints at many times.
 - [Check the delivered pixels](#check-the-delivered-pixels): assert on a native screenshot.
 
 ## Build a compound and drive its load
@@ -1110,6 +1111,134 @@ binding 5. Collapse the strip to a point if the first value’s `w` is zero.
 Otherwise, interpolate between the two world positions along the strip.
 For a sag of `s` metres at the middle, subtract `4 * s * t * (1 - t)` from
 world Y as `t` goes from 0 to 1. Both ends stay on the grips.
+
+## Trace both hands through a swing
+
+A trail behind a two-handed tool needs both wrists at several moments,
+including moments in earlier ticks. `AnimationState::node` reads the tick
+on screen. For other times, sample the clips yourself. This leaves the
+drawn pose alone.
+
+Both arms share the hips and chest, so list each node on the way to the wrists
+once. A record numbers each parent before its children, so sorting the list puts
+parents first. Build it once for each model. Then sample only those nodes at each
+time.
+
+```rust
+use exact_game_asset::{Refused, animation::AnimatedModel, model::NONE, skeleton::Matrix};
+use exact_game_clips::FrameClips;
+use exact_game_clips_indexed::{InPlay, sample_nodes};
+use exact_game_core::math::Pose;
+
+/// A node and the place of its parent in the same list.
+type Step = (u32, Option<usize>);
+
+fn path_to(parent: impl Fn(u32) -> u32, wanted: &[u32]) -> Vec<Step> {
+    let mut nodes = Vec::new();
+    for &node in wanted {
+        let mut at = node;
+        while at != NONE {
+            nodes.push(at);
+            at = parent(at);
+        }
+    }
+    nodes.sort_unstable();
+    nodes.dedup();
+    let place = |node| nodes.binary_search(&node).ok();
+    nodes.iter().map(|&n| (n, place(parent(n)))).collect()
+}
+
+/// Writes one matrix per step for the first phase, then for the next phase.
+fn trace(
+    rig: AnimatedModel<'_>,
+    path: &[Step],
+    clips: &FrameClips,
+    phases: &[f32],
+    out: &mut [Matrix],
+) -> Result<(), Refused> {
+    if path.len().checked_mul(phases.len()) != Some(out.len()) {
+        return Err(Refused::Length);
+    }
+    if !phases.iter().all(|phase| (0.0..=1.0).contains(phase)) {
+        return Err(Refused::Field);
+    }
+    let unused = InPlay {
+        clip: rig.clip(0).ok_or(Refused::Absent)?,
+        position: 0,
+        weight: 0.0,
+    };
+    let mut playing = [unused; 3];
+    for (slot, clip) in playing.iter_mut().zip(clips.at(0.0_f32)) {
+        let art = (0..rig.clip_count())
+            .filter_map(|i| rig.clip(i))
+            .find(|art| art.id == clip.id)
+            .ok_or(Refused::Absent)?;
+        *slot = InPlay::paired(art, clip.id, clip.length, 0, 0.0)?;
+    }
+    for (k, &phase) in phases.iter().enumerate() {
+        let out = &mut out[k * path.len()..][..path.len()];
+        for (slot, clip) in playing.iter_mut().zip(clips.at(phase)) {
+            (slot.position, slot.weight) = (clip.position, clip.weight);
+        }
+        for (i, &(node, parent)) in path.iter().enumerate() {
+            let mut local = [Pose::IDENTITY];
+            sample_nodes(rig, &playing, node, &mut local)?;
+            let local = Matrix::of(local[0]);
+            let matrix = parent.map_or(local, |p| out[p].times(local));
+            if !matrix.0.iter().flatten().all(|v| v.is_finite()) {
+                return Err(Refused::Field);
+            }
+            out[i] = matrix;
+        }
+    }
+    Ok(())
+}
+
+// Hips 0 and chest 1 carry one arm at 2 and 3 and the other at 5 and 6.
+let parents = [NONE, 0, 1, 2, 3, 1, 5, 6];
+let path = path_to(|node| parents[node as usize], &[3, 6]);
+assert_eq!(path, [(0, None), (1, Some(0)), (2, Some(1)), (3, Some(2)), (5, Some(1)), (6, Some(4))]);
+```
+
+Keep a copy of the model’s record before you pass its bytes to
+`ModelArrival::record`, which takes them. Open the copy once with
+`OwnedAnimatedModel::read`. Its `view()` returns the rig without checking the
+record again. The copy costs the size of the record in memory.
+
+[Find the wrists by name](#check-a-boot-between-ticks) and pass
+`|node| rig.parent(node).unwrap()` to `path_to`. For each wrist, save its place
+in the list with `let wrist_place = path.iter().position(|step| step.0 == wrist).unwrap();`.
+
+For each tick of the trail, keep the `FrameClips` that `present` gave to
+`Animate` and the character’s placement. For an instance, that is
+`place.0.admitted()` from its `Place`. For an entity, `FrameData::pair` gives the
+placements before and after the tick on screen. When a tick leaves a value
+unchanged, keep the last one again. If the renderer skips ticks, start a new
+trail at the gap. To capture every tick in a replay, advance one tick at a time.
+
+To sample every quarter tick, give `out` room for exactly `4 * path.len()`
+matrices and call `trace(rig, &path, &previous, &[0.0, 0.25, 0.5, 0.75], &mut out)?`.
+Here `previous` holds the previous tick’s clips, which the renderer plays
+between ticks. At phase 1 the renderer shows the current clips at phase 0.
+After a cut to another clip, advancing the previous clips to phase 1 would
+give the wrong pose. A new character holds its first pose until the next tick.
+
+For sample `k`, read `out[k * path.len() + wrist_place]`. Reuse `out` between
+frames and `trace` allocates nothing. Discard the batch on error. Even finite
+scales can overflow when you combine parent and child transforms.
+
+Each matrix is in the model’s space. Transform a grip offset with
+`Matrix::point`, then with the character’s placement. For a trail that stays
+behind in the world, blend the placements you kept for that tick and the next
+with `character_pose` from
+[Draw a cable](#draw-a-cable-between-two-animated-characters). For a trail that
+moves with the character, use the current placement for every time.
+
+These curves are art, so changing them leaves the simulation hash unchanged. If a
+swing decides a hit, key the tip as a `Vec3` channel of a clip in the game’s
+`Library`. The tick can then read it at any phase with the `sample` method of
+`Playing`, `Fading` or `Blending`. In a test, compare that channel with `trace` so
+the two stay in step.
 
 ## Check the delivered pixels
 

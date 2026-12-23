@@ -1,0 +1,16 @@
+check = "cargo.exe test --locked --release -p exact-windows --features field-drop --lib -- --ignored --exact field::control::receive::tests::seeded_drop_copy_inserts_once_and_restores_the_old_selection_on_undo"
+
+builds = "Run Windows Cargo from the Linux subsystem on the dedicated Windows desktop."
+exclusive = ["build-directory", "windows-desktop"]
+
+gate = false
+daily = true
+platform = "linux"
+paths = ["host/windows", "host/linux/src", "text/engine"]
+requires = [
+    'test "$EXACT_WINDOWS_DESKTOP" = 1',
+    "command -v cargo.exe",
+    "rustc.exe -vV | grep -q 'host: .*windows-msvc'",
+]
+
+reason = "Drop a text copy in an editable field on an unlocked desktop and undo the insertion and selection change together."

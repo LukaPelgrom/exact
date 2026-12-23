@@ -30,11 +30,11 @@ fn release_idle_shrinks_paged_directory_and_scratch_buffers() {
     let mut scratch = TurnScratch::default();
     let pages = &mut scratch.journal.layout_preimages;
     pages.reserve_one().unwrap();
-    pages.pages[0].reserve(128);
+    pages.pages.as_mut().unwrap()[0].reserve(128);
     scratch.touched.reserve(4096);
     scratch.timers.reserve(4096);
     scratch.release_idle();
-    assert!(scratch.journal.layout_preimages.pages[0].capacity() <= 8);
+    assert!(scratch.journal.layout_preimages.pages.unwrap()[0].capacity() <= 8);
     assert!(scratch.touched.capacity() * size_of::<SlotId>() <= IDLE_RETAINED);
     assert!(scratch.timers.capacity() * size_of::<CapabilityRecord>() <= IDLE_RETAINED);
 }
@@ -49,7 +49,7 @@ fn publication_keeps_rows_stable_and_reuses_its_small_pages_after_rollback() {
             rows.push([i as u64; 64]);
         }
     };
-    assert_eq!(core::mem::size_of::<Rows>(), 16);
+    assert_eq!(size_of::<Rows>(), size_of::<usize>());
     fill(&mut rows, 1);
     let first = rows.pages()[0].as_ptr();
     assert_eq!(rows.pages()[0].capacity(), 4);

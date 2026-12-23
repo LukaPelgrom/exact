@@ -294,18 +294,14 @@ fn matches_declared_redirect(plan: &Plan, canonical_url: &str) -> bool {
     if plan.redirects.is_empty() {
         return false;
     }
-    fn split(s: &str) -> Vec<&str> {
-        let p = s.split('?').next().unwrap_or(s);
-        if p == "/" {
-            Vec::new()
-        } else {
-            p.trim_start_matches('/').split('/').collect()
-        }
-    }
-    let parts = split(canonical_url);
+    let parts = crate::routes::codec::split_parts(
+        canonical_url.split('?').next().unwrap_or(canonical_url),
+        false,
+    );
     plan.redirects.iter().any(|rd| {
         let from = exact_route::canonical(plan.str(rd.from_pattern));
-        let fparts = split(&from);
+        let fparts =
+            crate::routes::codec::split_parts(from.split('?').next().unwrap_or(&from), false);
         fparts.len() == parts.len()
             && fparts.iter().zip(&parts).all(|(pat, seg)| {
                 if pat.starts_with(':') {

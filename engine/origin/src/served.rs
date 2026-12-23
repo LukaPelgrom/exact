@@ -278,12 +278,11 @@ impl Served {
     }
 
     pub(super) fn ordinary(&self, outcome: Outcome) -> PortRefusal {
-        let status = matches!(&outcome, Outcome::Response(r) if !(200..300).contains(&r.status));
         let plan = &self.decoding;
         let fetch = &plan.fetches[self.row.0 as usize];
         match exact_data_seam::decode_reply_of(plan, fetch, self.ty, &self.source, outcome) {
             Err(exact_data_seam::DataError::Failed(code, message, reason)) => PortRefusal {
-                code: (!status || reason.is_empty()).then_some(code.name()),
+                code: reason.is_empty().then_some(code.name()),
                 message,
                 reason,
             },

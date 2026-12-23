@@ -1,0 +1,17 @@
+check = "cargo.exe test --locked -p exact-android-tool --test windows_reference -- --ignored --test-threads=1"
+
+builds = "Run Windows Cargo from the Linux subsystem."
+exclusive = ["build-directory"]
+
+gate = false
+daily = true
+platform = "linux"
+paths = ["android/tool"]
+requires = [
+    "command -v cargo.exe",
+    "rustc.exe -vV | grep -q 'host: x86_64-pc-windows-msvc'",
+    'cmd.exe /d /c "if not defined ANDROID_HOME exit /b 1"',
+    'cmd.exe /d /c "if not defined JAVA_HOME exit /b 1"',
+]
+
+reason = "Sign the reference APK with the Windows SDK and JDK and keep the previous APK when signing fails."

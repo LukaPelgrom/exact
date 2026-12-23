@@ -117,7 +117,7 @@ fn classify_binding<const LISTS: bool, const ROWS: u32>(
             if scalar {
                 return Ok(None);
             }
-            unit.and_then(|unit| unit.prepare(p, b, true))
+            unit.and_then(|unit| unit.prepare(p, b, true, None))
                 .map(|_| rule.field(b.written))
                 .ok_or("regions.style-binding.computed")
         }
@@ -137,7 +137,7 @@ fn classify_binding<const LISTS: bool, const ROWS: u32>(
                             // Regional line heights read live values through the mounted table.
                             || (property == exact_core::style_ir::StylePropId::LINE_HEIGHT
                                 && unit.and_then(|u| u.baked).is_none())
-                            || unit.and_then(|u| u.prepare(p, b, false)).is_none())
+                            || unit.and_then(|u| u.prepare(p, b, false, None)).is_none())
                     {
                         return Err("regions.style-binding.computed");
                     }

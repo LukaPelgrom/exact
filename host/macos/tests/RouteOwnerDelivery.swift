@@ -222,5 +222,36 @@ func exact_session_update_owner(
   host.routeOwners.mounts[owner.node] = .init(generation: owner.generation, pane: other)
   precondition(host.reportRoute(owner, content: other))
   precondition(host.samples.last?.cover == 0)
+
+  // A nonempty guide can lie entirely outside the pane during a resize.
+  for view in [column, other] {
+    host.routeOwners.mounts[owner.node] = .init(generation: owner.generation, pane: view)
+    let size = view.bounds.size
+    let last = host.samples.count
+    host.full = true
+    view.additionalSafeAreaInsets.top = 29
+    precondition(host.routeOwners.update(host, owner, content: view) == -2)
+    for edges in [
+      NSEdgeInsets(top: size.height, left: 0, bottom: -20, right: 0),
+      NSEdgeInsets(top: 0, left: -20, bottom: 0, right: size.width + 1),
+    ] {
+      view.additionalSafeAreaInsets = edges
+      view.layoutSubtreeIfNeeded()
+      precondition(
+        !view.safeAreaRect.isEmpty && view.bounds.intersection(view.safeAreaRect).isEmpty)
+      retry()
+      precondition(host.samples.count == last, "retried an empty pane")
+      precondition(!host.reportRoute(owner, content: view), "submitted an empty pane \(edges)")
+    }
+    precondition(host.samples.count == last)
+    view.additionalSafeAreaInsets.right = size.width - 1
+    view.layoutSubtreeIfNeeded()
+    precondition(view.bounds.intersection(view.safeAreaRect).width == 1)
+    precondition(host.reportRoute(owner, content: view))
+    precondition(!host.reportRoute(owner, content: view))
+    let sample = host.samples.last!
+    precondition(sample.safe_area.left == -20 && sample.safe_area.right == Float(size.width - 1))
+    precondition(host.samples.count == last + 1)
+  }
 }
 MainActor.assumeIsolated { checkDelivery() }

@@ -664,6 +664,7 @@ fn assert_replay(make: fn() -> Host) {
             16.,
             Instant::now(),
             Channels {
+                whole: false,
                 opening: None,
                 open_web: Box::new(|_| panic!("unexpected web link")),
                 scale: 1,

@@ -57,6 +57,7 @@ pub(in crate::desktop) fn channels(
         opening: None,
         open_web: Box::new(|_| panic!("unexpected web link")),
         scale: 1,
+        whole: false,
         drain_on_close: true,
         system: Default::default(),
         entry,

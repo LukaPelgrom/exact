@@ -1,0 +1,17 @@
+check = "cargo test -p exact-apple-tool --test carrier_off_main --test http_carrier -- --ignored --test-threads=1"
+
+builds = "Build the worker and HTTP apps with their generated core links and the drawing app with its Canvas archive."
+exclusive = ["simulator", "cache:apple-session"]
+prebuilt = ["cache:apple-simulator"]
+
+gate = false
+daily = true
+platform = "macos"
+package = "exact-apple-tool"
+paths = ["apple", "engine", "js", "apps/hello"]
+requires = [
+    "xcrun --find simctl",
+    'root="${EXACT_TS_TOOLS_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/exact/ts-tools/esbuild-0.28.2-tsc-7.0.2}"; test -x "$root/bin/esbuild" && { test -x "$root/lib/tsc" || test -x "$root/bin/tsc" || test -x "$root/node_modules/@typescript/typescript-darwin-arm64/lib/tsc"; }',
+]
+
+reason = "Exercise app worker replies in UIKit and Canvas and check URLSession grants across redirects."

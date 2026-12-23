@@ -288,9 +288,10 @@ component LocalChat:
       asked = true
       send result = catalogue()
   view:
-    column keydown=cancelLeave beforeunload=requestClose width="100%" height="100%" padding=16 gap=12 box-sizing="border-box" background-color="light-dark(#f5f6fb, #171822)":
+    column keydown=cancelLeave beforeunload=requestClose width="100%" height="100%" padding="8px 16px 16px" gap=12 box-sizing="border-box" background-color="light-dark(#f5f6fb, #171822)":
       head title=(sent && age == 0 && !exporting && !reviewing ? replyTitle : "Local Chat")
-      row height=36 align-items="center" gap=10 flex-shrink=0:
+      // This row shares the title bar with the system buttons, which take about 140 pixels at the right.
+      row height=36 align-items="center" gap=10 flex-shrink=0 padding-right=132:
         column justify-content="center" gap=4 width=26 height=26:
           column width=22 height=10 border-radius=5 background-color="light-dark(#514ab7, #bfb8ff)"
           row justify-content="flex-end":

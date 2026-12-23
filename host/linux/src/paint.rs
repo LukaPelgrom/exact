@@ -340,6 +340,11 @@ pub trait Native {
         false
     }
 
+    /// The delegate shows every box, so this walk paints none of them.
+    fn composes(&self) -> bool {
+        false
+    }
+
     fn replay(&mut self, _frame: &mut Frame, _quads: &[Quad]) {}
 }
 
@@ -350,12 +355,19 @@ impl<F: FnMut(u32, Kind, Rect) -> bool> Native for F {
 }
 
 #[cfg(feature = "desktop")]
-pub(crate) struct Scoped<F>(pub F);
+pub(crate) struct Scoped<F> {
+    pub composes: bool,
+    pub delegate: F,
+}
 
 #[cfg(feature = "desktop")]
 impl<F: FnMut(u32, Kind, Rect, Palette) -> bool> Native for Scoped<F> {
     fn delegate_scoped(&mut self, id: u32, kind: Kind, rect: Rect, palette: Palette) -> bool {
-        (self.0)(id, kind, rect, palette)
+        (self.delegate)(id, kind, rect, palette)
+    }
+
+    fn composes(&self) -> bool {
+        self.composes
     }
 }
 
@@ -498,7 +510,7 @@ pub(crate) fn paint_with<const HARDWARE: bool>(
         sampling,
         palette,
         surface: presentation,
-        moving: false,
+        moving: native.composes(),
         origin: (0.0, 0.0),
         clip: Clip::to(bounds),
         ink: None,

@@ -1,3 +1,4 @@
+use super::admit::Choice;
 use super::*;
 
 const LIST: &str = r##"component Seats:
@@ -91,13 +92,11 @@ fn seeded_keyboard_uses_each_shared_keymap_from_the_start() {
                     "mask {mask}, code {code}"
                 );
             }
-            #[cfg(feature = "wayland-routes")]
             assert_eq!(
                 map.modifiers() == keyboard::ALT,
                 mask == 8,
                 "back, mask {mask}"
             );
-            #[cfg(feature = "wayland-fields")]
             assert_eq!(
                 map.modifiers() == keyboard::CONTROL,
                 mask == 4,
@@ -124,7 +123,7 @@ fn seeded_keyboard_uses_each_shared_keymap_from_the_start() {
 
 #[test]
 fn seeded_fields_keep_native_editing_requirements_on_gtk() {
-    let field = |tag: &str| {
+    let field = |tag: &str, choice| {
         let source = format!(
             r#"component Entry
   state draft = ""
@@ -136,17 +135,25 @@ fn seeded_fields_keep_native_editing_requirements_on_gtk() {
         );
         let plan = contract::compile(&source).unwrap();
         let mut options = Options::default();
-        options.prepare_direct(&plan, "org.example.entry");
+        options.choose(&plan, "org.example.entry", choice);
         (options.direct_id.is_some(), options.text_input)
     };
-    assert_eq!(field("input"), (true, true));
+    // A field with no background of its own takes the platform's look.
+    let own = r##"input background-color="#ffffff""##;
+    for (tag, choice, direct) in [
+        ("input", Choice::Direct, true),
+        ("input", Choice::Default, false),
+        (own, Choice::Default, true),
+    ] {
+        assert_eq!(field(tag, choice), (direct, direct), "{tag}");
+    }
     for tag in [
         r#"input type="password""#,
         "textarea",
         "input readonly=true",
         r#"input autocomplete="off""#,
     ] {
-        assert_eq!(field(tag), (false, false), "{tag}");
+        assert_eq!(field(tag, Choice::Direct), (false, false), "{tag}");
     }
     let mut options = Options::default();
     options.prepare_direct(&contract::compile(LIST).unwrap(), "org.example.seats");
@@ -159,7 +166,7 @@ fn seeded_direct_display_requires_the_shell_and_shared_buffers() {
     use std::io::Read;
     use wayland_client::Connection;
 
-    fn offered(version: u32, buffers: bool, shell: bool) -> bool {
+    fn offered(version: u32, buffers: bool, shell: bool, parts: bool) -> bool {
         let (client, mut server) = UnixStream::pair().unwrap();
         let reply = thread::spawn(move || {
             // Reply to get_registry and sync with just the advertised globals.
@@ -174,6 +181,7 @@ fn seeded_direct_display_requires_the_shell_and_shared_buffers() {
                 (1u32, "wl_compositor", version),
                 (2, "wl_shm", u32::from(buffers)),
                 (3, "xdg_wm_base", u32::from(shell)),
+                (4, "wl_subcompositor", u32::from(parts)),
             ] {
                 if v == 0 {
                     continue;
@@ -200,10 +208,11 @@ fn seeded_direct_display_requires_the_shell_and_shared_buffers() {
         accepted
     }
 
-    assert!(!offered(3, true, true));
-    assert!(!offered(4, false, true));
-    assert!(!offered(4, true, false));
-    assert!(offered(4, true, true));
+    assert!(!offered(3, true, true, true));
+    assert!(!offered(4, false, true, true));
+    assert!(!offered(4, true, false, true));
+    assert!(!offered(4, true, true, false));
+    assert!(offered(4, true, true, true));
 }
 
 #[test]
@@ -237,19 +246,14 @@ fn seeded_routes_use_the_window_visit() {
         std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../apps/notes/app.contract");
     let plan = contract::compile_path(&path).unwrap();
     let mut options = Options::default();
-    options.prepare_direct(&plan, "com.exact.notes");
-    assert_eq!(
-        options.direct_id.as_deref(),
-        cfg!(feature = "wayland-routes").then_some("com.exact.notes")
-    );
+    options.choose(&plan, "com.exact.notes", Choice::Default);
+    assert!(options.direct_id.is_none());
+    options.choose(&plan, "com.exact.notes", Choice::Direct);
+    assert_eq!(options.direct_id.as_deref(), Some("com.exact.notes"));
     assert_eq!(options.text_input, options.direct_id.is_some());
-    #[cfg(feature = "wayland-routes")]
-    {
-        assert!(options.routed);
-        assert!(interaction::current_back(Some(8), 8));
-        assert!(!interaction::current_back(Some(9), 8));
-        assert!(!interaction::current_back(None, 8));
-    }
+    assert!(interaction::current_back(Some(8), 8));
+    assert!(!interaction::current_back(Some(9), 8));
+    assert!(!interaction::current_back(None, 8));
 }
 
 #[test]
@@ -265,10 +269,7 @@ fn seeded_dialog_retains_native_presentation() {
     let routes = "routes nav:\n  home \"/\":\n    note \"/note\"\n\n";
     for prefix in ["", routes] {
         let plan = |body: &str| contract::compile(&format!("{prefix}{page}{body}")).unwrap();
-        assert_eq!(
-            supports(&plan("")),
-            prefix.is_empty() || cfg!(feature = "wayland-routes")
-        );
+        assert!(supports(&plan("")));
         assert!(!supports(&plan(dialog)));
     }
 }

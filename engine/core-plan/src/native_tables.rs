@@ -204,22 +204,25 @@ pub fn key_listeners(plan: &Plan) -> KeyListeners {
     keys
 }
 
-/// An SVG rectangle can resize without changing any layout box.
-pub fn rectangle_dimension(plan: &Plan, binding: &BindingsRow) -> bool {
-    cfg!(any(not(exact_core_product), exact_vectors))
-        && matches!(
-            exact_schema::StyleId::from_bit(binding.id.into()),
-            Some(exact_schema::StyleId::Width | exact_schema::StyleId::Height)
-        )
-        && plan.nodes.iter().any(|node| {
-            node.node_type == NodeType::SvgRect as u8
-                && node.bindings.iter().any(|id| {
-                    let row = plan.binding(id);
-                    row.kind == BindingKind::Style
-                        && row.id == binding.id
-                        && row.expr == binding.expr
-                })
-        })
+/// Whether the host needs a changed width or height that leaves every layout box as it was.
+/// An SVG rectangle is drawn at both. A dataset can hold a gesture that targets a height.
+pub(crate) fn tracks_dimension(p: &Plan, b: &BindingsRow, at: crate::Mounted<'_>) -> bool {
+    use exact_schema::StyleId::{Height, Width};
+    let rectangle = cfg!(any(not(exact_core_product), exact_vectors))
+        && at.node.node_type == NodeType::SvgRect as u8;
+    (b.is_style(Width) && rectangle)
+        || (b.is_style(Height) && (rectangle || *at.datasets.get_or_init(|| has_datasets(p))))
+}
+
+fn has_datasets(p: &Plan) -> bool {
+    #[cfg(test)]
+    DATASET_SCANS.with(|n| n.set(n.get() + 1));
+    p.bindings.iter().any(|b| b.is_prop(PropId::Dataset))
+}
+
+#[cfg(test)]
+std::thread_local! {
+    pub(crate) static DATASET_SCANS: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
 }
 
 pub fn bound_vector_metrics(plan: &Plan) -> bool {

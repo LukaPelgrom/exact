@@ -100,11 +100,12 @@ extension ExactMacAppDelegate {
     func checkFit(_ height: CGFloat, top: CGFloat, bottom: CGFloat) {
       until("content height \(height) plus \(top) and \(bottom)") {
         let frame = view("fit")!.frame
-        let safe = surface.safeAreaRect
+        let safe = surface.safeAreaRect.intersection(surface.bounds)
         let button = view("finish")!
         let end = button.convert(button.bounds, to: surface).maxY
         let content = find("article").flatMap { host.snapshot?.node($0)?.height }
-        return surface.bounds.height == height + top + bottom && safe.minY == top
+        return surface.safeAreaInsets.top == top && surface.safeAreaInsets.bottom == bottom
+          && surface.bounds.height == height + max(0, top) + max(0, bottom)
           && safe.height == height && frame == safe && end == safe.maxY && content == Float(height)
       }
     }
@@ -133,6 +134,8 @@ extension ExactMacAppDelegate {
     checkFit(180, top: 0, bottom: 24)
     press("grow")
     checkFit(268, top: 0, bottom: 24)
+    surface.additionalSafeAreaInsets = .init(top: -13, left: 0, bottom: 7, right: 0)
+    checkFit(268, top: -13, bottom: 7)
     surface.additionalSafeAreaInsets = .init(top: 17, left: 0, bottom: 7, right: 0)
     checkFit(268, top: 17, bottom: 7)
     press("grow")

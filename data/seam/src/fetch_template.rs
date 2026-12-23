@@ -126,7 +126,7 @@ pub fn argument(names: &[&str], args: &[Value], name: &str) -> Option<String> {
     text(args.get(i)?)
 }
 
-pub use exact_js_value::declared::{graphql_error, pointer};
+pub use exact_js_value::declared::{graphql_error, pointer, GRAPHQL_REASON_KEYS};
 
 #[cfg(test)]
 mod tests {
@@ -197,6 +197,9 @@ mod tests {
             graphql_error(&json),
             Some(("no repo".into(), "NOT_FOUND".into()))
         );
+        let fields = serde_json::json!({"errorCode": "LIMIT"});
+        let reply = serde_json::json!({"errors": [{"message": "no", "extensions": fields}]});
+        assert_eq!(graphql_error(&reply), Some(("no".into(), "LIMIT".into())));
         assert_eq!(graphql_error(&serde_json::json!({"data": 1})), None);
         assert_eq!(graphql_error(&serde_json::json!({"errors": []})), None);
     }

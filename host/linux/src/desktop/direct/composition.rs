@@ -153,6 +153,12 @@ pub(super) struct Mark {
     end: i32,
 }
 
+impl Mark {
+    pub(super) fn key(&self) -> (&str, i32, i32) {
+        (&self.text, self.begin, self.end)
+    }
+}
+
 pub(super) struct Method {
     object: ZwpTextInputV3,
     entered: bool,

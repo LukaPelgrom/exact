@@ -728,7 +728,7 @@ Only `fit-content` follows the bottom edge of the positioned page.
 Measure it in the sheet during the settled pane callback. The local
 origin includes the page’s top margin and any top clearance it uses.
 Before the first sheet sample, leave out the document origin. Add the
-bottom inset for a contained page unless the route takes that edge
+nonnegative part of the bottom inset unless the route takes that edge
 (LLP 1123 D4). A covering page uses the full pane.
 Round once to the backing grid. Keep the native width and stop fitting
 if AppKit or the user has chosen another height. Leave the window alone
@@ -743,8 +743,9 @@ top margin without changing the form’s height. The sheet must grow from
 margin and require 240 points. Check the last button against the safe
 edge or the full pane edge each time.
 
-Return to contained layout. Grow the form to 288 points, remove only
-the bottom inset and clear the rest. Limit the fitted form to a 210-point
+Return to contained layout. Grow the form to 288 points. Change the
+bottom inset from 17 to −13 and then to zero. At both −13 and zero, require
+a 297-point sheet with the button at the bottom edge. Clear the insets. Limit the fitted form to a 210-point
 presenter and restore it to 288. Reduce the sheet width by 80 points
 and open a half-height sheet on the form. Require 144 points. Return
 and shrink the form. Keep the narrower width. Resize the sheet height
@@ -846,8 +847,11 @@ the pane detaches.
 
 For `fit-content`, add the sheet content view’s top and bottom safe
 insets to the measured content height before applying the presenter’s
-limit. Without a declared detent, use the opening height plus those
-insets, with a 120 point minimum. Resolving an opening percentage
+limit. Count only positive clearance on each edge. A negative top inset
+cannot cancel space below the article. When filling a detent, intersect
+the safe rectangle with the pane bounds before using its height.
+Without a declared detent, use the opening height plus the same
+clearance, with a 120 point minimum. Resolving an opening percentage
 against the sheet again would compound the percentage on every resize.
 Point heights and shares already specify the outer height.
 
@@ -855,9 +859,11 @@ A change at the bottom can leave every scene box unchanged. Recheck
 the window size when AppKit lays out the pane, then place the root in
 the resulting safe rectangle. In `mail::dialog::dialog_insets` a 180
 point article ends with a button. Adding 24 points below it makes a
-204 point sheet. Grow the article to 268 points, move 17 points of the
-clearance to the top, shrink the article and remove the insets. The
-button’s lower edge must stay on the safe edge throughout.
+204 point sheet. Grow the article to 268 points. With −13 points above
+and 7 below, require a 275-point sheet and a 268-point article starting
+at the pane’s top. Change the top inset to 17 points, shrink the article
+and remove the insets. The button’s lower edge must stay on the safe
+edge throughout.
 
 Keep a medium child open while the same article stays at 180 points.
 With 0, 24 and 12 points below the article, the child must measure

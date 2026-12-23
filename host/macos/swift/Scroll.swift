@@ -597,7 +597,7 @@ final class SceneScrollView: NSScrollView, MacAccessibilityLeaf {
     defer { geometryDepth -= 1 }
     let automatic = primary && automaticallyAdjustsContentInsets
     let fixed = automatic && pendingPolicy == .none && scrollPolicy?.automaticIndicators == false
-    let safe = fixed ? safeAreaInsets : nil
+    let safe = fixed ? scrollClearance : nil
     if automatic, geometryDepth == 1, beforeResize == nil {
       inspectorReader.beforeInsetChange(self, to: safe)
     }
@@ -641,6 +641,14 @@ final class SceneScrollView: NSScrollView, MacAccessibilityLeaf {
     host.enqueueMacScroll(self, allowQuiet: false, interactive: false)
   }
 
+  // AppKit reports signed view edges but only the part inside the clip affects scrolling.
+  var scrollClearance: NSEdgeInsets {
+    let safe = safeAreaInsets
+    return NSEdgeInsets(
+      top: max(0, safe.top), left: max(0, safe.left),
+      bottom: max(0, safe.bottom), right: max(0, safe.right))
+  }
+
   private func applyNavigationInsets(
     previous: NSEdgeInsets?, replacingPolicy: Bool = false,
     creditChanged: (x: Bool, y: Bool) = (false, false)
@@ -652,7 +660,7 @@ final class SceneScrollView: NSScrollView, MacAccessibilityLeaf {
     let automatic =
       primary && !readsInset && NSEdgeInsetsEqual(creditLimit, NSEdgeInsets())
       && scrollPolicy?.manual != true && NSEdgeInsetsEqual(extra, NSEdgeInsets())
-    let safe = primary ? safeAreaInsets : NSEdgeInsets()
+    let safe = primary ? scrollClearance : NSEdgeInsets()
     // Negative margins move safe area into scrollable padding up to the full inset.
     let credit = NSEdgeInsets(
       top: min(safe.top, creditLimit.top - min(0, extra.top)),
@@ -682,19 +690,14 @@ final class SceneScrollView: NSScrollView, MacAccessibilityLeaf {
         pendingPosition = listPosition(mayClamp: inset.top + inset.bottom < clip.top + clip.bottom)
       }
     }
-    let restore =
-      !isLiveScrolling
-      && previous.map {
-        // A larger document alone does not request following its new end.
-        (beforeResize != nil && (creditChanged.x || creditChanged.y)) || update || policy
-          || !NSEdgeInsetsEqual($0, documentPadding)
-      } == true
-    let saved = restore ? beforeResize ?? ClipPosition(self) : nil
-    // A horizontal adjustment must not undo a vertical row edit.
-    let keepListY =
-      listAnchor != nil && !topChanged && previous?.top == documentPadding.top
-      && previous?.bottom == documentPadding.bottom
-      && inset.bottom == clip.bottom
+    // A larger document alone does not request following its new end.
+    var saved: ClipPosition?
+    if !isLiveScrolling, let previous,
+      update || policy || (beforeResize != nil && (creditChanged.x || creditChanged.y))
+        || !NSEdgeInsetsEqual(previous, documentPadding)
+    {
+      saved = beforeResize ?? ClipPosition(self)
+    }
     // Moving a track alone must leave the clip's elastic position alone.
     let tracks = scrollPolicy?.offsets(safe: safe, inset: inset) ?? credit
     policyCredit = scrollPolicy == nil ? nil : credit
@@ -712,11 +715,10 @@ final class SceneScrollView: NSScrollView, MacAccessibilityLeaf {
     let right = documentPadding.right - previous.right
     let bottom = documentPadding.bottom - previous.bottom
     // New rows can replace padding at fixed size. A credit change alone keeps the pin.
-    let fixedX = creditChanged.x && left == 0 && right == 0
-    let fixedY = creditChanged.y && top == 0 && bottom == 0
-    let change = saved.extentChange
-    if !fixedX && change.width > left + right { saved.right = false }
-    if !fixedY && listAnchor == nil && change.height > top + bottom { saved.bottom = false }
+    let preserveRight = creditChanged.x && left == 0 && right == 0
+    let preserveBottom = listAnchor != nil || (creditChanged.y && top == 0 && bottom == 0)
+    if !preserveRight && saved.extentChange.width > left + right { saved.right = false }
+    if !preserveBottom && saved.extentChange.height > top + bottom { saved.bottom = false }
     let range = contentView.scrollRange
     func resolve(_ value: CGFloat, _ start: Bool, _ end: Bool, _ low: CGFloat, _ high: CGFloat)
       -> CGFloat
@@ -726,19 +728,17 @@ final class SceneScrollView: NSScrollView, MacAccessibilityLeaf {
       return min(max(low, value), high)
     }
     // Preserve distance from rest without counting space moved into padding twice.
+    let dx = replacingPolicy && left == 0 ? clip.left + range.minX : left
     let y =
       (replacingPolicy && top == 0) || (listAnchor != nil && saved.visibleTop <= previous.top)
       ? range.minY + saved.offsetY : saved.origin.y + top
-    // Detect reader motion before the new top inset shifts the origin.
+    // A horizontal adjustment must not undo a vertical row edit.
+    let keepListY =
+      listAnchor != nil && !topChanged && top == 0 && bottom == 0 && inset.bottom == clip.bottom
     let reader =
       keepListY ? nil : inspectorReader.recover(self, from: saved.readerY ?? saved.offsetY)
     let point = CGPoint(
-      x: resolve(
-        saved.origin.x
-          + (replacingPolicy && left == 0
-            ? clip.left - contentView.contentInsets.left
-            : left),
-        saved.left, saved.right, range.minX, range.maxX),
+      x: resolve(saved.origin.x + dx, saved.left, saved.right, range.minX, range.maxX),
       y: keepListY
         ? contentView.bounds.minY
         : reader.map { range.minY + $0 }

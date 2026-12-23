@@ -690,8 +690,11 @@ component App
   `code` and `reason`. Add `refusal "error"` to try `error` second. An `api` sets a default
   that a source can override or clear with `refusal none`. Without a matching string,
   `code` is `"error"` and `reason` is `""`.
-- `failure(now)` can also report `offline`, `timeout`, `refused`, a GraphQL error
-  (`extensions.code` supplies `reason`) or `shape` for an answer outside the shape.
+- For a GraphQL error in a 2xx reply, check the first error's `extensions.code`,
+  then `extensions.errorCode`. The first nonempty string supplies both `code` and
+  `reason`. The same defaults apply if neither qualifies.
+- `failure(now)` can also report `offline`, `timeout`, `refused` or `shape` for an
+  answer outside the shape.
   Custom transforms, token refresh, pagination, and offline queues use named
   exports in `app.ts`, or Rust when TypeScript cannot express the work well.
 - A `send` may use one with `method "POST"` and `body json`; rename a field in a `derive`.

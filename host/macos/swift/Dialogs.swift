@@ -277,7 +277,7 @@ final class MacDialogHost {
     let insets = pane.safeAreaInsets
     let height = opening.height.resolve(
       content: content, available: availableHeight(in: surface),
-      clearance: insets.top + insets.bottom)
+      clearance: max(0, insets.top) + max(0, insets.bottom))
     // AppKit aligns window frames to backing pixels.
     let target = PixelGrid(scale: sheet.backingScaleFactor).snap(height)
     if pane.bounds.height != target {

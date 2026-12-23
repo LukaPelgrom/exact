@@ -17,8 +17,22 @@ pub(super) use wayland_protocols::wp::cursor_shape::v1::client::{
 };
 pub(super) use wayland_protocols::xdg::shell::client::{xdg_surface, xdg_toplevel, xdg_wm_base};
 
-/// The pointer's first button (`BTN_LEFT` in `linux/input-event-codes.h`).
+/// The pointer's first two buttons (`linux/input-event-codes.h`).
 const BUTTON: u32 = 0x110;
+const SECOND_BUTTON: u32 = 0x111;
+
+/// How far one pointer frame scrolls, and what moved it.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct Travel {
+    pub pixels: f32,
+    /// Detents of a wheel, for a pointer that reports them.
+    pub notches: f32,
+    pub finger: bool,
+    /// The finger left the surface it was scrolling.
+    pub ended: bool,
+    /// When the last of it happened, in the compositor's milliseconds.
+    pub time: u32,
+}
 
 // Wayland associates each event type with its protocol module. Keep the
 // callback signature here so handlers name only the inputs they consume.
@@ -69,7 +83,8 @@ impl Display {
             // Version 4 supports buffer damage and 6 reports the preferred density.
             compositor: globals.bind(&handle, 4..=6, ()).map_err(missing)?,
             shm: globals.bind(&handle, 1..=1, ()).map_err(missing)?,
-            base: globals.bind(&handle, 1..=1, ()).map_err(missing)?,
+            // Version 2 names the edges of a tiled window.
+            base: globals.bind(&handle, 1..=5, ()).map_err(missing)?,
             shapes: globals.bind(&handle, 1..=1, ()).ok(),
         };
         Ok(Self(globals, queue, shell))
@@ -78,11 +93,15 @@ impl Display {
 
 pub(super) struct Surface {
     pub(super) surface: wl_surface::WlSurface,
-    shell: Shell,
+    pub(super) role: xdg_surface::XdgSurface,
+    #[allow(dead_code, reason = "the panel leaves its window as it opened")]
+    pub(super) window: xdg_toplevel::XdgToplevel,
+    pub(super) shell: Shell,
     pub(super) output: Output,
     pub(super) buffers: Option<Buffers>,
     /// Pair the proposed size with its configure event before applying it.
     pub(super) asked: Option<(u32, u32)>,
+    states: Option<Vec<u8>>,
     pub(super) configured: bool,
     /// A `xdg_surface::Configure` was acknowledged and needs a `wl_surface.commit()`.
     pub(super) pending_configure: bool,
@@ -93,8 +112,14 @@ pub(super) struct Surface {
     touch: Option<wl_touch::WlTouch>,
     /// Where the pointer is on the surface.
     pub(super) pointer: (f32, f32),
-    axis: Option<(f32, f32, f32)>,
-    finger: bool,
+    /// The corner of the part the pointer is on, and of the part each finger landed on.
+    origin: (f32, f32),
+    fingers: std::collections::HashMap<i32, (f32, f32)>,
+    entered: u32,
+    /// The last button press or touch, which a move or a resize continues.
+    pub(super) pressed: u32,
+    shaped: Option<wp_cursor_shape_device_v1::Shape>,
+    axis: Option<(f32, f32, Travel)>,
     /// A single committed image for displays without cursor shapes.
     arrow: Option<(wl_surface::WlSurface, i32, i32)>,
     cursor: Option<wp_cursor_shape_device_v1::WpCursorShapeDeviceV1>,
@@ -121,10 +146,13 @@ impl Surface {
         surface.commit();
         Self {
             surface,
+            role,
+            window,
             shell,
             output,
             buffers: None,
             asked: None,
+            states: None,
             configured: false,
             pending_configure: false,
             input: Vec::new(),
@@ -132,8 +160,12 @@ impl Surface {
             mouse: None,
             touch: None,
             pointer: (0.0, 0.0),
+            origin: (0.0, 0.0),
+            fingers: Default::default(),
+            entered: 0,
+            pressed: 0,
+            shaped: None,
             axis: None,
-            finger: false,
             arrow: None,
             cursor: None,
             held: None,
@@ -156,11 +188,11 @@ impl Surface {
                     rustix::event::PollFd::new(&fd, readable),
                     rustix::event::PollFd::new(woken, readable),
                 ];
-                #[cfg(feature = "wayland-fields")]
+                #[cfg(feature = "wayland-desktop")]
                 let mut more = self.output.transfers().peekable();
-                #[cfg(feature = "wayland-fields")]
+                #[cfg(feature = "wayland-desktop")]
                 let mut extended;
-                #[cfg(feature = "wayland-fields")]
+                #[cfg(feature = "wayland-desktop")]
                 let mut ready = if more.peek().is_some() {
                     extended = ready.into_iter().chain(more).collect::<Vec<_>>();
                     &mut extended[..]
@@ -185,6 +217,29 @@ impl Surface {
         }
         queue.dispatch_pending(self).map_err(lost)?;
         Ok(())
+    }
+
+    fn travel(&mut self) -> &mut Travel {
+        let (x, y) = self.pointer;
+        &mut self.axis.get_or_insert((x, y, Travel::default())).2
+    }
+
+    fn scrolled(&mut self) {
+        if let Some((x, y, travel)) = self.axis.take() {
+            if travel.pixels != 0. || travel.notches != 0. || travel.ended {
+                self.input.push((Input::AXIS)(x, y, travel));
+            }
+        }
+    }
+
+    /// Show the pointer as `shape` where the compositor draws pointers.
+    pub(super) fn shape(&mut self, shape: wp_cursor_shape_device_v1::Shape) {
+        if self.shaped != Some(shape) {
+            if let Some(cursor) = &self.cursor {
+                cursor.set_shape(self.entered, shape);
+                self.shaped = Some(shape);
+            }
+        }
     }
 
     fn load_arrow(&self, handle: &QueueHandle<Self>) -> Option<(wl_surface::WlSurface, i32, i32)> {
@@ -238,7 +293,7 @@ impl Surface {
 }
 
 // Cursor scale notifications must never resize the window.
-struct CursorRole;
+pub(super) struct CursorRole;
 dispatch!(wl_surface::WlSurface, CursorRole, |_, _, _, _| {});
 
 fn pointer_image(name: &str, size: u32) -> ((u32, u32), i32, i32, Vec<u8>) {
@@ -326,7 +381,6 @@ dispatch!(wl_seat::WlSeat, (), |state, seat, event, handle| {
         }
         gone.release();
         state.axis = None;
-        state.finger = false;
         state.input.push(Input::PointerLeave);
     }
     if has.contains(Capability::Touch) {
@@ -346,15 +400,18 @@ dispatch!(wl_pointer::WlPointer, (), |state, mouse, event, handle| {
     match event {
         Event::Enter {
             serial,
+            surface,
             surface_x,
             surface_y,
-            ..
         } => {
-            state.pointer = (surface_x as f32, surface_y as f32);
+            state.origin = state.output.origin(&surface);
+            state.entered = serial;
+            state.shaped = None;
+            let (x, y) = state.origin;
+            state.motion(x + surface_x as f32, y + surface_y as f32);
             // The pointer has no image over a surface until the surface gives it one.
-            if let Some(cursor) = &state.cursor {
-                cursor.set_shape(serial, wp_cursor_shape_device_v1::Shape::Default);
-            } else {
+            state.shape(wp_cursor_shape_device_v1::Shape::Default);
+            if state.cursor.is_none() {
                 if state.arrow.is_none() {
                     state.arrow = state.load_arrow(handle);
                 }
@@ -368,56 +425,101 @@ dispatch!(wl_pointer::WlPointer, (), |state, mouse, event, handle| {
             surface_x,
             surface_y,
             ..
-        } => state.motion(surface_x as f32, surface_y as f32),
+        } => {
+            let (x, y) = state.origin;
+            state.motion(x + surface_x as f32, y + surface_y as f32)
+        }
         Event::Button {
             button: BUTTON,
             state: WEnum::Value(pressed),
+            serial,
             ..
         } => state.input.push(match pressed {
-            wl_pointer::ButtonState::Pressed => Input::PointerDown(x, y),
+            wl_pointer::ButtonState::Pressed => {
+                state.pressed = serial;
+                Input::PointerDown(x, y)
+            }
             _ => Input::PointerUp(x, y),
         }),
+        Event::Button {
+            button: SECOND_BUTTON,
+            state: WEnum::Value(wl_pointer::ButtonState::Pressed),
+            serial,
+            ..
+        } => {
+            state.pressed = serial;
+            state.input.extend(Input::MENU.map(|menu| menu(x, y)));
+        }
         // A frame can identify the source after delivering the displacement.
         Event::AxisSource { axis_source } => {
-            state.finger = axis_source == WEnum::Value(AxisSource::Finger);
+            state.travel().finger = axis_source == WEnum::Value(AxisSource::Finger);
         }
         Event::Axis {
             axis: WEnum::Value(Axis::VerticalScroll),
             value,
-            ..
+            time,
         } => {
+            let travel = state.travel();
+            travel.pixels += value as f32;
+            travel.time = time;
             if mouse.version() < 5 {
-                state.input.push((Input::AXIS)(x, y, value as f32, false));
-            } else {
-                state.axis.get_or_insert((x, y, 0.)).2 += value as f32;
+                state.scrolled();
             }
         }
-        Event::Frame => {
-            let finger = std::mem::take(&mut state.finger);
-            if let Some((x, y, dy)) = state.axis.take() {
-                state.input.push((Input::AXIS)(x, y, dy, finger));
-            }
+        Event::AxisDiscrete {
+            axis: WEnum::Value(Axis::VerticalScroll),
+            discrete,
+        } => {
+            state.travel().notches += discrete as f32;
         }
+        Event::AxisStop {
+            axis: WEnum::Value(Axis::VerticalScroll),
+            time,
+        } => {
+            let travel = state.travel();
+            (travel.ended, travel.time) = (true, time);
+        }
+        Event::Frame => state.scrolled(),
         _ => {}
     }
 });
 
 dispatch!(wl_touch::WlTouch, (), |state, _, event, _| {
     state.input.push(match event {
-        wl_touch::Event::Down { id, x, y, .. } => Input::TouchDown(id, x as f32, y as f32),
-        wl_touch::Event::Motion { id, x, y, .. } => Input::TouchMove(id, x as f32, y as f32),
-        wl_touch::Event::Up { id, .. } => Input::TouchUp(id),
+        wl_touch::Event::Down {
+            id,
+            x,
+            y,
+            surface,
+            serial,
+            ..
+        } => {
+            state.pressed = serial;
+            let (left, top) = state.output.origin(&surface);
+            state.fingers.insert(id, (left, top));
+            Input::TouchDown(id, left + x as f32, top + y as f32)
+        }
+        wl_touch::Event::Motion { id, x, y, time } => {
+            let (left, top) = state.fingers.get(&id).copied().unwrap_or_default();
+            (Input::TOUCH_MOVE)(id, left + x as f32, top + y as f32, time)
+        }
+        wl_touch::Event::Up { id, time, .. } => (Input::TOUCH_UP)(id, time),
         wl_touch::Event::Cancel => Input::TouchCancel,
         _ => return,
     });
 });
 
-dispatch!(xdg_surface::XdgSurface, (), |state, shell, event, _| {
+dispatch!(xdg_surface::XdgSurface, (), |state, _, event, _| {
     if let xdg_surface::Event::Configure { serial } = event {
-        shell.ack_configure(serial);
-        if let Some((resize, (w, h))) = Input::RESIZE.zip(state.asked) {
-            state.asked = None;
-            state.input.push(resize(w, h));
+        if Input::RESIZE.is_none() {
+            state.role.ack_configure(serial);
+        }
+        if let Some((mode, states)) = Input::MODE.zip(state.states.take()) {
+            state.input.push(mode(&states));
+        }
+        if let Some(resize) = Input::RESIZE {
+            let size = state.asked.take().unwrap_or_default();
+            state.input.push(resize(serial, size));
         }
         state.configured = true;
         state.pending_configure = true;
@@ -428,8 +530,13 @@ dispatch!(xdg_toplevel::XdgToplevel, (), |state, _, event, _| {
     // The panel keeps its size unless the compositor specifies both axes.
     let min = i32::from(Input::RESIZE.is_none());
     match event {
-        xdg_toplevel::Event::Configure { width, height, .. } if width >= min && height >= min => {
+        xdg_toplevel::Event::Configure {
+            width,
+            height,
+            states,
+        } if width >= min && height >= min => {
             state.asked = Some((width as u32, height as u32));
+            state.states = Some(states);
         }
         xdg_toplevel::Event::Close => state.closed = true,
         _ => {}

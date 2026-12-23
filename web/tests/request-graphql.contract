@@ -16,8 +16,8 @@ source write(title: string) -> Answer:
 component App:
   resource answer = read(24) as shape Answer
   mutation saved as shape Answer refreshes answer
-  derive readWhy = match failure(answer) { case some(f) => `${f.message}|${f.reason}`, case none => "" }
-  derive saveWhy = match failure(saved) { case some(f) => `${f.message}|${f.reason}`, case none => "" }
+  derive readWhy = match failure(answer) { case some(f) => `${f.message}|${f.reason}|${f.code}`, case none => "" }
+  derive saveWhy = match failure(saved) { case some(f) => `${f.message}|${f.reason}|${f.code}`, case none => "" }
   action save:
     send saved = write("next")
   view:

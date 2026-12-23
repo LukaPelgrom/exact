@@ -2,9 +2,8 @@
 //! and linked capabilities. The plan roster supplies the exhaustive domain.
 
 use super::Disposition;
-use exact_core_eval::{Scope, Step, Trap};
 use exact_plan::bytecode::{stdlib_checks_string_extent, stdlib_list_stepped};
-use exact_plan::{Opcode, SlotsId, Stdlib, Value};
+use exact_plan::{Opcode, Stdlib};
 
 const ACTION: &str = "an action's parameter or effect, lowered into the page's turn; compared by the press, feed and saves fixtures";
 const GEOMETRY: &str = "an action's layout read; the page carries no layout reader";
@@ -154,27 +153,6 @@ pub(crate) const fn check(function: Stdlib) -> CallCheck {
 
 pub(crate) fn can_refuse(function: Stdlib) -> bool {
     check(function) != CallCheck::Total
-}
-
-pub(super) struct CallScope<'a> {
-    pub(super) params: &'a [Value],
-}
-impl Scope for CallScope<'_> {
-    fn slot(&mut self, _: SlotsId, pc: usize) -> Result<Value, Trap> {
-        Err(Trap::Malformed { pc })
-    }
-    fn executable(&self, _: u32) -> Option<std::rc::Rc<[Step]>> {
-        None
-    }
-    fn cut(&self, _: Option<u32>) -> Option<u16> {
-        Some(0)
-    }
-    fn param(&self, index: u16, pc: usize) -> Result<Value, Trap> {
-        self.params
-            .get(index as usize)
-            .cloned()
-            .ok_or(Trap::BadParam { pc, index })
-    }
 }
 
 #[cfg(test)]

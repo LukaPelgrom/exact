@@ -30,7 +30,10 @@ pub(crate) struct ConstantScope<'a> {
     pub slots: &'a [Value],
     pub derives: &'a [Option<Value>],
     pub resources: &'a [Option<Value>],
+    pub params: &'a [Value],
     pub item: Option<(u16, Value)>,
+    /// When set, `LoadDerive` evaluates uncached derives on demand up to depth 64.
+    pub lazy_derives: Option<(usize, std::collections::BTreeMap<u32, Value>)>,
 }
 
 impl Scope for ConstantScope<'_> {
@@ -42,10 +45,31 @@ impl Scope for ConstantScope<'_> {
     }
 
     fn derive(&mut self, index: u32, pc: usize) -> Result<Value, Trap> {
-        self.derives
+        if let Some(val) = self.derives.get(index as usize).and_then(Clone::clone) {
+            return Ok(val);
+        }
+        let (Some(plan), Some((depth, values))) = (self.plan, self.lazy_derives.as_mut()) else {
+            return Err(Trap::Malformed { pc });
+        };
+        if let Some(value) = values.get(&index).cloned() {
+            return Ok(value);
+        }
+        if *depth >= 64 {
+            return Err(Trap::CallDepth { pc });
+        }
+        let body = plan
+            .derives
             .get(index as usize)
-            .and_then(|v| v.clone())
-            .ok_or(Trap::Malformed { pc })
+            .ok_or(Trap::Malformed { pc })?
+            .body;
+        let steps = lower(plan.code(body)).map_err(|_| Trap::Malformed { pc })?;
+        *depth += 1;
+        let result = run(&steps, plan, self);
+        let (depth, values) = self.lazy_derives.as_mut().unwrap();
+        *depth -= 1;
+        let value = result?;
+        values.insert(index, value.clone());
+        Ok(value)
     }
 
     fn resource(&mut self, index: u32, part: ResourcePart, pc: usize) -> Result<Value, Trap> {
@@ -66,7 +90,17 @@ impl Scope for ConstantScope<'_> {
         }
     }
 
+    fn param(&self, index: u16, pc: usize) -> Result<Value, Trap> {
+        self.params
+            .get(index as usize)
+            .cloned()
+            .ok_or(Trap::BadParam { pc, index })
+    }
+
     fn executable(&self, id: u32) -> Option<std::rc::Rc<[Step]>> {
+        if self.lazy_derives.is_some() {
+            return None;
+        }
         let plan = self.plan?;
         let body = plan.derives.get(id as usize)?.body;
         Some(lower(plan.code(body)).ok()?.into())

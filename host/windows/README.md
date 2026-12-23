@@ -107,6 +107,29 @@ before exiting. Finish text composition or a save before retrying Close.
 This hook covers ordinary window close requests. A crash or Windows
 shutdown can still lose work.
 
+## Share the title bar with the page
+
+Enable the `titlebar` feature, which selects DirectWrite text, and set
+`COMMAND_BUTTONS` and `TITLE_BAR` to `true` in your
+[`Sources` implementation](chat/service.rs). The page then starts at the top of
+the window, as in [Local Chat](../../apps/local-chat/app.contract). A build with
+`quads` or `warp` keeps the usual title bar. Windows still draws and handles its
+own Minimize, Maximize and Close buttons. On Windows 11 they sit on the colour
+of the page beside them. Earlier versions show a dark or a light frame there.
+
+Drag or double-click the space beside your buttons to move or maximize the
+window. Use only named buttons in this row, because the host reads their
+places from the buttons it exposes to UI Automation. Leave about 140 pixels
+free at the right for the system buttons and eight at the top for resizing.
+The taskbar still shows the [window title](#name-a-display-window).
+
+On a signed-in desktop, compare the shared title bar with the one Windows
+reports before the change:
+
+```powershell
+cargo test -p exact-windows --features titlebar --test titlebar -- --ignored
+```
+
 ## Follow the Windows colour scheme
 
 Enable `system-theme` for a packaged display. The native form host,

@@ -1,6 +1,8 @@
 use super::*;
 use crate::expr::Scope;
 use crate::plan::Plan;
+use exact_core_eval::{Step, Trap};
+use exact_plan::Value;
 
 #[test]
 fn runner_refusals_are_ordered_standard_calls() {
@@ -48,7 +50,10 @@ fn runner_refusals_are_ordered_standard_calls() {
             if function.localized() {
                 args.push(Value::str(""));
             }
-            let mut scope = CallScope { params: &args };
+            let mut scope = crate::bindings::ConstantScope {
+                params: &args,
+                ..Default::default()
+            };
             if matches!(run(&steps, &plan, &mut scope), Err(error) if !matches!(error, Trap::TypeMismatch { .. } | Trap::MissingCapability { .. }))
             {
                 refuses.push(function);
@@ -277,7 +282,10 @@ component App
     let nested_steps = eval_lower(eval_plan.code(nested_code)).unwrap();
     let run_eval = |steps: &[Step], arg: Value| -> String {
         let params = [arg];
-        let mut s = CallScope { params: &params };
+        let mut s = crate::bindings::ConstantScope {
+            params: &params,
+            ..Default::default()
+        };
         eval_run(steps, &eval_plan, &mut s)
             .unwrap()
             .as_str()

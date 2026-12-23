@@ -1,5 +1,14 @@
 use super::*;
 
+macro_rules! counts {
+    () => {{
+        #[cfg(debug_assertions)]
+        {
+            &mut CoreCounters::default()
+        }
+    }};
+}
+
 #[test]
 fn resolving_a_reused_slot_leaves_the_text_pool_alone() {
     let mut session = crate::CoreSession::new(1);
@@ -55,13 +64,7 @@ fn inspecting_a_scene_row_does_not_retain_its_fields() {
 fn changing_one_sparse_page_keeps_ranks_in_its_siblings() {
     let mut tree = Tree::default();
     let mut set = |slot, value| {
-        tree.set(
-            slot,
-            value,
-            #[cfg(debug_assertions)]
-            &mut CoreCounters::default(),
-        )
-        .unwrap();
+        tree.set(slot, value, counts!()).unwrap();
         tree.clone()
     };
     for slot in [0, 15, 16, 255, 256, 4095] {
@@ -153,15 +156,8 @@ fn removing_the_last_node_asks_for_no_page() {
     assert!(both.get(b).is_some() && both.get(c).is_some());
     // Removing what no page holds changes nothing and asks for nothing.
     let mut tree = Tree::<u32>::default();
-    #[cfg(debug_assertions)]
-    let mut counts = CoreCounters::default();
     tree.pool.refuse_page();
-    let removed = tree.set(
-        7,
-        None,
-        #[cfg(debug_assertions)]
-        &mut counts,
-    );
+    let removed = tree.set(7, None, counts!());
     assert_eq!((removed, tree.len()), (Ok(()), 0));
     assert_eq!(tree.pool.allocated_slots(), 0);
 }
@@ -169,14 +165,7 @@ fn removing_the_last_node_asks_for_no_page() {
 #[test]
 fn refusing_a_higher_slot_preserves_the_root_and_the_snapshot() {
     let mut tree = Tree::default();
-    let set = |tree: &mut Tree<u32>, slot, value| {
-        tree.set(
-            slot,
-            value,
-            #[cfg(debug_assertions)]
-            &mut CoreCounters::default(),
-        )
-    };
+    let set = |tree: &mut Tree<u32>, slot, value| tree.set(slot, value, counts!());
     set(&mut tree, 15, Some(7)).unwrap();
     assert_eq!(tree.pool.allocated_slots(), 1);
     let snapshot = tree.clone();
@@ -216,14 +205,7 @@ fn refusing_a_higher_slot_preserves_the_root_and_the_snapshot() {
 #[test]
 fn scene_directories_refuse_slots_above_the_last_leaf() {
     let mut tree = Tree::default();
-    let set = |tree: &mut Tree<u32>, slot| {
-        tree.set(
-            slot,
-            Some(slot),
-            #[cfg(debug_assertions)]
-            &mut CoreCounters::default(),
-        )
-    };
+    let set = |tree: &mut Tree<u32>, slot| tree.set(slot, Some(slot), counts!());
     set(&mut tree, 0).unwrap();
     set(&mut tree, 0).unwrap();
     assert_eq!(tree.pool.allocated_slots(), 1);
@@ -236,12 +218,7 @@ fn scene_directories_refuse_slots_above_the_last_leaf() {
         for invalid in [SLOT_LIMIT, 1 << 28, u32::MAX] {
             assert_eq!(set(&mut tree, invalid), Err(CoreFault::OutOfBounds));
             let row = tree.values.put(invalid).unwrap();
-            let result = tree.set_handle(
-                invalid,
-                Some(row),
-                #[cfg(debug_assertions)]
-                &mut CoreCounters::default(),
-            );
+            let result = tree.set_handle(invalid, Some(row), counts!());
             assert_eq!(result, Err(CoreFault::OutOfBounds));
             assert_eq!((tree.get(invalid), tree.rank(invalid)), (None, tree.len()));
             assert_eq!(retained.len(), previous);

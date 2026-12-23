@@ -943,7 +943,7 @@ function makeRichEnv(extra = {}) {
     isConnected: true,
     inert: false,
     parentElement: host,
-    dataset: { k: `n1[[0,"${visitId}:0"]]`, routeTop: 'false' },
+    dataset: { exactVisit: String(visitId), routeTop: 'false' },
     style: { props: {}, setProperty(k, v) { this.props[k] = v; } },
     contains: () => false,
     matches: () => false,
@@ -963,7 +963,7 @@ function makeRichEnv(extra = {}) {
     vm.runInContext(`
       nav = { stack: __stack, next: 99 };
       routeSplitNodes.clear();
-      for (const n of __nodes) routeSplitNodes.set(n, { attrs: { 'data-route-top': 'false' }, key: n.dataset.k });
+      for (const n of __nodes) routeSplitRemember(n, { attrs: { 'data-exact-visit': n.dataset.exactVisit } });
       routeSplitDeclCommit();
     `, ctx);
     return {

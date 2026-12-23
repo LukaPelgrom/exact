@@ -1,0 +1,15 @@
+check = "cargo.exe test --locked --offline -p exact-cli --test arguments -- --ignored --exact windows_hello_runs_alone_with_the_admitted_plan"
+
+builds = "Run Windows Cargo from the Linux subsystem."
+exclusive = ["build-directory"]
+
+gate = false
+daily = true
+platform = "linux"
+paths = ["cli", "host/windows", "apps/hello", "toolchain"]
+requires = [
+    "command -v cargo.exe",
+    "rustc.exe -vV | grep -q 'host: x86_64-pc-windows-msvc'",
+]
+
+reason = "Build Hello from source, check its executable against the receipt and verify the embedded plan beside a stale app plan."

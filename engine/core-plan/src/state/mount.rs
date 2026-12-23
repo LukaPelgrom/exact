@@ -691,9 +691,15 @@ fn stateful<const DATA: bool, const SELECT: u32, const CARRY: bool>(
     let layout = PlanLoader::load(layout, &table).map_err(|e| format!("{e:?}"))?;
     let mut mounted = Sites::new(p, lower)?;
     let mut fields = Vec::with_capacity(order.len());
+    let datasets = core::cell::OnceCell::new();
     for &id in order {
         let mut bindings = Vec::new();
-        for index in p.node(id).bindings.iter() {
+        let node = p.node(id);
+        let at = Some(crate::Mounted {
+            node: &node,
+            datasets: &datasets,
+        });
+        for index in node.bindings.iter() {
             let b = p.binding(index);
             let Some(field) = crate::rule_of(&b, links.selected_columns::<SELECT>())
                 .or_else(|| {
@@ -707,7 +713,7 @@ fn stateful<const DATA: bool, const SELECT: u32, const CARRY: bool>(
                         && (crate::theme::contextual(links)
                             || (SELECT & crate::PROPERTY_WORDS != 0
                                 && links.selected_columns::<SELECT>().is_some()
-                                && p.node(id).node_type == crate::vocab::NodeType::TextInput as u8))
+                                && node.node_type == crate::vocab::NodeType::TextInput as u8))
                     {
                         crate::theme::dynamic_control_field(p, &b)
                     } else {
@@ -740,7 +746,7 @@ fn stateful<const DATA: bool, const SELECT: u32, const CARRY: bool>(
                     links
                         .styles
                         .ok_or("link the computed style")?
-                        .prepare(p, &b, paint)
+                        .prepare(p, &b, paint, at)
                         .ok_or_else(|| {
                             format!(
                                 "unrepresented style alternative for {}",

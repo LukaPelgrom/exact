@@ -744,9 +744,8 @@ fn show<const MOTION: bool, H: Http + 'static>(
     #[cfg(feature = "wayland-desktop")]
     if direct::try_root::<MOTION>(&options.entry, dev) {
         options.prepare_direct(&plan, &app.id);
-        if options.direct_id.is_some() {
-            options.first = direct::First::lower(&plan);
-        }
+        let id = options.direct_id.as_ref();
+        options.first = id.and_then(|_| direct::First::lower(&plan));
     }
     let name = app.name.clone();
     let start = worker::work::<MOTION, _, H>(plan, options.reorder, catalogue, move |_| {
@@ -762,8 +761,6 @@ struct Options {
     first: Option<direct::First>,
     #[cfg(feature = "wayland-desktop")]
     direct_id: Option<String>,
-    #[cfg(feature = "wayland-routes")]
-    routed: bool,
     #[cfg(feature = "wayland-desktop")]
     text_input: bool,
     #[cfg(feature = "transfers")]
@@ -1041,6 +1038,7 @@ async fn session(
             glib::idle_add_once(move || entry::launch(&url, None));
         }),
         scale: window.scale_factor(),
+        whole: false,
         drain_on_close: options.drain_on_close,
         system,
         entry: options.entry,
