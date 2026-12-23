@@ -3,9 +3,7 @@ use crate::{diagnostic, lowering, plan::Plan, provenance};
 use exact_data_seam::{DataError, DataSource};
 use exact_diag::Diagnostic;
 use exact_plan::bytecode::instructions;
-use exact_plan::{
-    asm::Asm, builder::PlanBuilder, DerivesId, Opcode, Operand, TypeKind, TypesId, Value,
-};
+use exact_plan::{asm::Asm, builder::PlanBuilder, DerivesId, Opcode, TypeKind, TypesId, Value};
 use std::path::Path;
 
 #[path = "app_data_esm.rs"]
@@ -327,7 +325,7 @@ fn fixed_lifetime(row: &exact_plan::ResourcesRow) -> bool {
 }
 
 fn reads_page(plan: &Plan, step: &exact_plan::bytecode::Instruction) -> bool {
-    step.op.operands() == [Operand::Idx("resources")]
+    crate::active::uses_resource(step.op)
         && plan
             .pagination(exact_plan::ResourcesId(step.args[0] as u32))
             .is_some()
@@ -339,7 +337,7 @@ fn resource_steps(
     let mut reads = Vec::new();
     for step in instructions(&plan.code_bytes()) {
         let step = step.map_err(|error| format!("cannot read plan code ({error:?})"))?;
-        if step.op.operands() != [Operand::Idx("resources")] {
+        if !crate::active::uses_resource(step.op) {
             continue;
         }
         reads.push(step);

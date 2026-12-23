@@ -739,7 +739,7 @@ pub(crate) fn ordered_dom(
     // A fixed text row has no handlers or children. Once its text node
     // exists, change it in place and let the normal cursor step run.
     let matched = pick(plan.facts.range_prior.get() && !crate::leaf_updates::text_preview(plan), "else if(node?._text&&node._row?.attrs===row.attrs&&Object.hasOwn(row,'path')){const value=String(row.text);if(node._text.data!==value)node._text.data=value;node._row=row;}");
-    for (from, to) in [
+    source.patch_all(&[
         (
             "const old=new Map();for(const n of parent.children)old.set(old.has(n.dataset.k)?Symbol():n.dataset.k,n);",
             "let old;",
@@ -753,9 +753,7 @@ pub(crate) fn ordered_dom(
             "if(cursor)old??=remainingRows(parent,cursor,true);if(old)for(const node of old.values())",
         ),
         ATTRIBUTE_KEYS,
-    ] {
-        source.patch(from, to)?;
-    }
+    ])?;
     if plan.facts.fixed_text_range.get() {
         let attrs = ATTRIBUTE_KEYS.1;
         source.patch(
@@ -772,14 +770,12 @@ pub(crate) fn unbound_dom(plan: &Plan, mut source: String) -> Checked<String> {
     if !single_read(plan) || plan.facts.binding_graph.get() || crate::list_window::enabled(plan) {
         return Ok(source);
     }
-    for (from, to) in [
+    source.patch_all(&[
         ("const old=new Map(Array.from(parent.children,n=>[n.dataset.k,n]));",
          "const old=new Map();for(let n=parent.firstElementChild;n;n=n.nextElementSibling)old.set(n.getAttribute('data-k')??undefined,n);"),
         ATTRIBUTE_KEYS,
         WRITE_KEY,
-    ] {
-        source.patch(from, to)?;
-    }
+    ])?;
     // Other door templates can install input or component listeners even
     // when the row has no press action.
     let door = format!("if(!node._door){{{PRESS}}}");
@@ -793,16 +789,14 @@ pub(crate) fn unbound_dom(plan: &Plan, mut source: String) -> Checked<String> {
 // Direct rows never recur by descriptor identity. Keep the normal attribute,
 // event and placement writers, without pinning the prepared subtree on the DOM.
 pub(crate) fn dom(mut source: String) -> Result<String, String> {
-    for (from, to) in [
+    source.patch_all(&[
         ("function patch(parent,rows){", "function patch(parent,rows,direct){"),
         ("parent._rows=rows;", "if(!direct)parent._rows=rows;"),
         ("node._row=row;node._press=row.press;", "if(!direct)node._row=row;node._press=row.press;"),
         ("if(!node._door){", "if(!node._door&&(!direct||row.press)){"),
         ("else patch(node,row.children);",
          "else if(row.children.pick)commitPick(node,row.children);else patch(node,row.children,direct);"),
-    ] {
-        source.patch(from, to)?;
-    }
+    ])?;
     // Only the ordered template compares the cursor key. A direct node
     // keeps the key on the element and has no retained row description.
     let key = "(direct?node.getAttribute('data-k'):node._row?.key)";

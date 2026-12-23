@@ -135,7 +135,7 @@ fn macos_replacement_input_links_only_for_a_trailing_record() {
 
 #[test]
 fn macos_workers_link_the_publication_hold_only_for_replacements() {
-    check_worker(include_str!("mail/replacement.contract"), true, true);
+    check_worker(include_str!("../mail/replacement.contract"), true, true);
     let field = r#"input id="draft" aria-label="Draft""#;
     let dialog = "dialog id=\"details\":\n        text \"Details\"";
     for (command, target, selection, replacements) in [
@@ -193,7 +193,7 @@ fn check_worker(source: &str, selection: bool, replacements: bool) {
 #[test]
 fn macos_prompt_links_only_for_a_field_inside_an_alert() {
     let config = MacosAppConfig::defaults_for("Prompt");
-    let prompt = include_str!("mail/rename.contract");
+    let prompt = include_str!("../mail/rename.contract");
     let separate = r#"component App:
   view:
     column:

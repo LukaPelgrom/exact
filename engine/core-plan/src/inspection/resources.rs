@@ -29,7 +29,13 @@ pub(super) fn inspect<const SELECT: u32>(
             record(key, 1);
         };
         let signature = p.sources.iter().find(|s| s.name == r.source);
-        if r.each.len != 0 && !links.data.is_some_and(|link| link.members) {
+        if r.each.len != 0
+            && !links.data.is_some_and(|link| match link.members {
+                exact_core_data::Members::None => false,
+                exact_core_data::Members::Http => p.fetch_named(p.str(r.source)).is_some(),
+                exact_core_data::Members::Calls => true,
+            })
+        {
             missing_resource("resources.members-unlinked");
         }
         let src = p.str(r.source);

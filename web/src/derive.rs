@@ -688,7 +688,7 @@ pub(crate) fn summarize(plan: &Plan, roots: Vec<Code>) -> Effects {
             Concat => e.concat = true,
             Call if i.args[0] == exact_plan::Stdlib::Range as u64 => e.range = true,
             Call if i.args[0] == exact_plan::Stdlib::ToFixed as u64 => e.to_fixed = true,
-            op => e.resource |= crate::bindings::uses_resource(op),
+            op => e.resource |= crate::active::uses_resource(op),
         }
     }
     e

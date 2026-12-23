@@ -1363,19 +1363,18 @@ fn llp_1258_002_dev_host_hardening_and_release_dsym_contracts_hold() {
     assert!(!exact_macos::build::app_has_worlds(&tmp).unwrap());
     fs::write(tmp.join("app.json"), r#"{"worlds":{"stage":"demo"}}"#).unwrap();
     assert!(exact_macos::build::app_has_worlds(&tmp).unwrap());
-
-    // A broken module must fail before the dev host is built or launched.
-    fs::remove_file(tmp.join("app.json")).unwrap();
-    fs::write(
-        tmp.join("app.contract"),
-        "component App:\n  view:\n    text \"Hi\"\n",
-    )
-    .unwrap();
-    fs::write(tmp.join("app.ts"), "export const x = ;\n").unwrap();
-    let err = exact_macos::build::build_or_stamp_dev_host(&tmp, &tmp.join("cache")).unwrap_err();
-    assert!(err.contains("app.ts") || err.contains("macOS"), "{err}");
-
     let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn a_broken_module_fails_before_the_dev_host_is_built() {
+    let tmp = tempfile::tempdir().unwrap();
+    let app = tmp.path();
+    let source = "component App:\n  view:\n    text \"Hi\"\n";
+    fs::write(app.join("app.contract"), source).unwrap();
+    fs::write(app.join("app.ts"), "export const x = ;\n").unwrap();
+    let err = exact_macos::build::build_or_stamp_dev_host(app, &app.join("cache")).unwrap_err();
+    assert!(err.contains("app.ts") || err.contains("macOS"), "{err}");
 }
 
 #[test]

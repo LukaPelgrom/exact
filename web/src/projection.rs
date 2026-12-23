@@ -53,7 +53,8 @@ pub(crate) struct Page {
     pub row_helpers: String,
     pub shape_data: String,
     pub control_needs: crate::control::Needs,
-    pub(crate) cold_control: Option<bool>,
+    /// Present after projection has established which controls are mounted.
+    pub(crate) cold_control: Option<()>,
     pub(crate) cold: crate::control::ColdControls,
     cold_unread: Vec<u32>,
     selected_options: std::collections::BTreeSet<u32>,
@@ -330,7 +331,7 @@ pub(crate) fn project_plan<'p>(
         }
     }
     let mut page = Page {
-        cold_control: Some(false),
+        cold_control: Some(()),
         head: runner.head(),
         root_mode: crate::window_mode::initial(plan, runner),
         host_head: crate::commands::scheme_head(census.scheme_cookie.as_ref()),
@@ -402,7 +403,6 @@ pub(crate) fn project_plan<'p>(
         emit(node, index, &mut page, &mut context, collect_links, true);
     }
     if crate::control::admission::outside(plan) {
-        page.cold_control = Some(false);
         page.cold = crate::control::ColdControls {
             routed: page.cold.routed,
             discrete: page.cold.discrete,
@@ -559,36 +559,23 @@ fn painted_viewport_reads(plan: &crate::plan::Plan, runner: &DevStyleSnapshot) -
             }
         }
     }
-    viewport_inputs(plan, &mut codes);
-    Reads::of_codes(plan, &codes, &[])
-}
-
-fn viewport_inputs(plan: &crate::plan::Plan, codes: &mut Vec<exact_plan::Code>) {
-    use exact_plan::{Opcode, Operand};
-    use std::collections::BTreeSet;
-
     let mut slots = BTreeSet::new();
     let mut resources = BTreeSet::new();
-    let mut start = 0;
-    while start < codes.len() {
-        let reached = crate::active::walk(plan, codes[start..].to_vec());
-        start = codes.len();
-        for i in reached {
-            if i.op == Opcode::LoadSlot && slots.insert(i.args[0]) {
-                codes.push(plan.slots[i.args[0] as usize].init);
+    crate::active::visit(plan, codes.clone(), |ops, pending| {
+        for i in ops {
+            if i.op == exact_plan::Opcode::LoadSlot && slots.insert(i.args[0]) {
+                let init = plan.slots[i.args[0] as usize].init;
+                pending.push(init);
+                codes.push(init);
             }
-            for (operand, id) in i.op.operands().iter().zip(i.args) {
-                if *operand == Operand::Idx("resources") && resources.insert(id) {
-                    codes.extend(
-                        plan.resources[id as usize]
-                            .gate
-                            .iter()
-                            .map(|a| plan.arg(a).expr),
-                    );
-                }
+            // The walk already follows gates. Count them as independent reads too.
+            if crate::active::uses_resource(i.op) && resources.insert(i.args[0]) {
+                let gate = plan.resources[i.args[0] as usize].gate;
+                codes.extend(gate.iter().map(|a| plan.arg(a).expr));
             }
         }
-    }
+    });
+    Reads::of_codes(plan, &codes, &[])
 }
 
 fn mounted_live_style_choice(
@@ -921,7 +908,6 @@ fn open(
         census.mounted_shadows.insert(site.0 as usize);
     }
     if *live && matches!(node.node_type, NodeType::Control | NodeType::TextInput) && kind != 0 {
-        page.cold_control = Some(true);
         page.cold.mounted = true;
         page.cold.discrete |= kind == 1;
     }

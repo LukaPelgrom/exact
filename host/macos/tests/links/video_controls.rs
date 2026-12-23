@@ -96,9 +96,9 @@ fn seeded_avkit_is_linked_only_for_a_plan_that_can_show_controls() {
     }
 
     // A video without controls compiles no reference to AVKit.
-    let player = include_str!("../swift/VideoView.swift");
+    let player = include_str!("../../swift/VideoView.swift");
     assert!(!player.contains("import AVKit") && !player.contains("AVPlayerView"));
-    assert!(include_str!("../swift/VideoControls.swift").contains("import AVKit"));
+    assert!(include_str!("../../swift/VideoControls.swift").contains("import AVKit"));
 }
 
 #[test]

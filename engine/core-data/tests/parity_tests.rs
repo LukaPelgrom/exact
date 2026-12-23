@@ -1,8 +1,8 @@
 use exact_core::CoreSession;
 use exact_core_data::kept::{self, KeptImage, KEPT_ENTRY_BYTES};
 use exact_core_data::{
-    paginated, stand_in_fits, Book, Demand, FetchLink, HttpRequest, Question, Target, TicketState,
-    Work,
+    data_link, stand_in_fits, Book, Demand, FetchLink, HttpRequest, Members, Question, Target,
+    TicketState, Work,
 };
 use exact_core_eval::{ResourcePart, Scope, Step, Trap};
 use exact_plan::asm::Asm;
@@ -28,7 +28,7 @@ impl Scope for TestScope {
 }
 
 fn lower(plan: &Plan, fetch: Option<FetchLink>) -> Box<dyn Book> {
-    paginated(true, true, true)(
+    data_link::<true, 0>(true, true, Members::Calls)(
         plan,
         exact_core_eval::lower,
         fetch,

@@ -34,14 +34,3 @@ fn only_worker_windows_with_test_ids_link_the_dropped_press_count() {
         }
     }
 }
-
-#[test]
-fn fieldbook_workspace_links_the_dropped_press_count() {
-    let app = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../apps/fieldbook");
-    let (plan, _) = compile_app_plan(&app).unwrap();
-    let config = MacosAppConfig::load(&app).unwrap();
-    let selected = select_for_plan(&plan, &config, true);
-    assert!(selected.worker_engine && selected.native_hints);
-    let (_, swift) = emit_links(&selected);
-    assert!(swift.contains("exact_worker_take_dropped_presses"));
-}

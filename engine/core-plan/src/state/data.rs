@@ -429,10 +429,10 @@ impl<const SELECT: u32> Session<true, SELECT> {
         self.data()?.member_work(family)
     }
 
-    /// The aggregate recorded by a successful member call, while no member is failed.
-    pub fn member_call_write(&self, family: usize) -> Option<&Value> {
-        let data = self.data()?;
-        (!data.failed_family(family)).then(|| data.aggregate(family, None))?
+    /// Record the full array for a successful member call while no member is failed.
+    pub fn member_call_write(&mut self, family: usize, out: &mut String) -> bool {
+        self.data_mut()
+            .is_some_and(|data| data.member_call_write(family, out))
     }
 
     /// The canonical asked arguments currently held for root resource `index`, if any.

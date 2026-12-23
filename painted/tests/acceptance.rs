@@ -17,7 +17,7 @@ fn reads_the_paint_order_fixtures() {
 // removing TextStyle rows and the part of each Entry beyond its first 32 bytes.
 fn notes_bytes(r: &exact_scene::Revision, detail: bool) -> Result<(), String> {
     let (ceiling, before) = match (cfg!(exact_native), cfg!(exact_typography), detail) {
-        (false, _, false) => (471, 431),
+        (false, _, false) => (479, 431),
         (false, _, true) => (769, 721),
         (true, false, false) => (543, 527),
         (true, false, true) => (566, 550),

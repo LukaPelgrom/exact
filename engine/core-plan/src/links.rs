@@ -10,6 +10,7 @@ use exact_core::{
     scene_delta::Field,
     CoreFault, SlotId, Turn,
 };
+use exact_core_data::Members;
 use exact_core_eval::{routes::Routes, Scope, Step, Trap};
 use exact_core_regions::template;
 use exact_plan::{Plan, Value};
@@ -26,7 +27,7 @@ pub struct SourceLinks {
     page: bool,
     pub(crate) accounts: bool,
     pub(crate) public_account: bool,
-    pub(crate) members: bool,
+    pub(crate) members: Members,
     pub(crate) paginated: bool,
     pub(crate) failures: bool,
     pub(crate) lower: exact_core_data::DataLink,
@@ -112,20 +113,23 @@ impl SourceLinks {
     }
 
     const fn select(mut self) -> Self {
-        use exact_core_data::{paginated, sends_link, MEMBER_READS, READS};
+        use exact_core_data::data_link;
         self.lower = match (self.failures, self.paginated) {
-            (true, true) => sends_link::<true, 1>(self.calls, self.members),
-            (true, false) => sends_link::<false, 1>(self.calls, self.members),
-            (false, true) => paginated(self.sends, self.calls, self.members),
-            _ if self.sends => sends_link::<false, 0>(self.calls, self.members),
-            _ if self.members => MEMBER_READS,
-            _ => READS,
+            (true, true) => data_link::<true, 1>(true, self.calls, self.members),
+            (true, false) => data_link::<false, 1>(true, self.calls, self.members),
+            (false, true) => data_link::<true, 0>(self.sends, self.calls, self.members),
+            (false, false) => data_link::<false, 0>(self.sends, self.calls, self.members),
         };
         self
     }
 
+    pub const fn with_http_members(mut self) -> Self {
+        self.members = Members::Http;
+        self.select()
+    }
+
     pub const fn with_members(mut self) -> Self {
-        self.members = true;
+        self.members = Members::Calls;
         self.select()
     }
 
@@ -152,7 +156,7 @@ pub const READS: &SourceLinks = &SourceLinks {
     page: false,
     accounts: false,
     public_account: false,
-    members: false,
+    members: Members::None,
     paginated: false,
     failures: false,
     lower: exact_core_data::READS,
@@ -176,7 +180,7 @@ pub const SOURCES: &SourceLinks = &SourceLinks {
     ..*CALL_SENDS
 };
 pub const DYNAMIC_SOURCES: &SourceLinks = &SourceLinks {
-    members: true,
+    members: Members::Calls,
     paginated: true,
     failures: true,
     lower: exact_core_data::DYNAMIC,

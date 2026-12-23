@@ -217,8 +217,11 @@ pub(crate) fn row_runtime() -> String {
         .unwrap()
 }
 
-pub(crate) fn parts(template: &str, values: &[(&str, &str)]) -> Result<String, String> {
-    let mut text = template.to_owned();
+pub(crate) fn parts(
+    template: impl Into<String>,
+    values: &[(&str, &str)],
+) -> Result<String, String> {
+    let mut text = template.into();
     for (name, body) in values {
         text.patch(&format!("/*control.{name}*/"), body)?;
     }

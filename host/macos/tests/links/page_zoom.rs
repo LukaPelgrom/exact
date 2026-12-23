@@ -22,9 +22,9 @@ fn page_zoom_selects_only_the_window_that_can_present_it() {
     assert!(selected.host_commands && selected.window_commands && selected.viewport);
     assert!(!selected.no_std);
     let (_, swift) = emit_links(&selected);
-    let projection = include_str!("../swift/PageZoom.swift");
+    let projection = include_str!("../../swift/PageZoom.swift");
     assert!(swift.contains(projection));
-    let routed = contract::compile(include_str!("mail/zoom-scroll.contract")).unwrap();
+    let routed = contract::compile(include_str!("../mail/zoom-scroll.contract")).unwrap();
     for worker in [false, true] {
         let mut options = MacosAppConfig::defaults_for("zoom-list");
         options.worker_engine = worker;
@@ -64,10 +64,10 @@ fn page_zoom_preserves_the_scroll_anchor_native_geometry_and_window_insets() {
         .split_once(",\n")
         .unwrap()
         .0;
-    let applier = include_str!("../swift/Applier.swift");
+    let applier = include_str!("../../swift/Applier.swift");
     let grid = &applier[applier.find("struct PixelGrid").unwrap()
         ..applier.find("// Changes to a caption").unwrap()];
-    let (document_grid, _) = include_str!("../swift/DocumentMotion.swift")
+    let (document_grid, _) = include_str!("../../swift/DocumentMotion.swift")
         .split_once("@MainActor struct MacDocumentMotion")
         .unwrap();
     let surfaces = applier
@@ -78,7 +78,7 @@ fn page_zoom_preserves_the_scroll_anchor_native_geometry_and_window_insets() {
         ..applier
             .find("  @discardableResult\n  private func reorderSubviews")
             .unwrap()];
-    let route = include_str!("../swift/RoutePlacement.swift");
+    let route = include_str!("../../swift/RoutePlacement.swift");
     let attach = &route[route.find("  func attachRoute(").unwrap()..];
     let cached = &applier[applier.find("    var parentCache:").unwrap()
         ..applier.find("    var placedCount").unwrap()];
@@ -87,24 +87,24 @@ fn page_zoom_preserves_the_scroll_anchor_native_geometry_and_window_insets() {
         .unwrap()..];
     let snapping = &snapping[..snapping.find("      if !whole").unwrap()];
     // Run the container's placement check up to the point where the factory mounts its child.
-    let native = include_str!("../../../apple/native-views/NativeViewHost.swift");
+    let native = include_str!("../../../../apple/native-views/NativeViewHost.swift");
     let prepare = &native[native.find("  func configure(").unwrap()
         ..native.find("    try mount.configure(").unwrap()];
     // Exercise the native sample before it is rounded to the wire format.
-    let sheet = include_str!("../swift/SheetChain.swift");
+    let sheet = include_str!("../../swift/SheetChain.swift");
     let fields = &sheet[..sheet.find("    @MainActor func submit(").unwrap()];
     let sample = &sheet[sheet.find("  func sample(").unwrap()..];
     let dir = tempfile::tempdir().unwrap();
     let source = dir.path().join("main.swift");
     std::fs::write(&source, [
-        include_str!("../../../apple/selection/TextReplacement.swift"),
-        include_str!("../swift/PageZoom.swift"),
-        include_str!("../swift/PagePopovers.swift"),
-        include_str!("../swift/WindowCommands.swift"),
-        include_str!("../swift/WindowInsets.swift"),
-        include_str!("../swift/GeometryOnly.swift"),
+        include_str!("../../../../apple/selection/TextReplacement.swift"),
+        include_str!("../../swift/PageZoom.swift"),
+        include_str!("../../swift/PagePopovers.swift"),
+        include_str!("../../swift/WindowCommands.swift"),
+        include_str!("../../swift/WindowInsets.swift"),
+        include_str!("../../swift/GeometryOnly.swift"),
         fields, "  }", sample,
-        include_str!("PageZoom.swift"),
+        include_str!("../PageZoom.swift"),
         grid, document_grid, "extension SessionView {", placement, attach,
         "extension SessionView { func appliedFrame(_ id: UInt32, _ snapshot: Snapshot) -> CGRect {",
         "let grid = PixelGrid(scale: textScale); let node = snapshot.node(id)", surfaces, cached, snapping,
@@ -113,7 +113,7 @@ fn page_zoom_preserves_the_scroll_anchor_native_geometry_and_window_insets() {
         "@MainActor func toolbar(_ win: NSWindow, _ th: Toolbar, showBack: Bool) {",
         "let items: [Int] = [], search: Int? = nil", toolbar, "}",
         "extension SceneNativeViewContainer {", prepare, "_ = (generation, deferMount)", "}", "}",
-        include_str!("PageSurfaces.swift"),
+        include_str!("../PageSurfaces.swift"),
     ].join("\n")).unwrap();
     let output = std::process::Command::new("xcrun")
         .arg("swift")

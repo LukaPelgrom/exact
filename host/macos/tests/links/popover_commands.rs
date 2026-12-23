@@ -3,7 +3,7 @@ use exact_macos::{
     MacosAppConfig,
 };
 
-const APP: &str = include_str!("menus/popover_commands.contract");
+const APP: &str = include_str!("../menus/popover_commands.contract");
 
 #[test]
 fn appkit_selects_popover_commands_on_both_session_owners() {

@@ -176,35 +176,45 @@ pub type DataLink = fn(
     Option<terminal_surface::Project>,
     Option<host_facts::Project>,
 ) -> Result<Box<dyn Book>, String>;
-pub const SOURCES: DataLink = lower::<true, true, false, false, 0>;
-pub const READS: DataLink = lower::<false, false, false, false, 0>;
-pub const MEMBER_READS: DataLink = lower::<false, false, true, false, 0>;
-pub const HTTP_SENDS: DataLink = lower::<true, false, false, false, 0>;
+pub const SOURCES: DataLink = lower::<true, true, false, false, 0, 0>;
+pub const READS: DataLink = lower::<false, false, false, false, 0, 0>;
+pub const HTTP_SENDS: DataLink = lower::<true, false, false, false, 0, 0>;
 
 /// Dynamic hosts choose once at mount. Generated products link a single book.
 pub const DYNAMIC: DataLink = |plan, code, fetch, readers, joins, viewport, terminal, host| {
     let link: DataLink = if plan.mutation_failures.is_empty() {
-        lower::<true, true, true, true, 0>
+        lower::<true, true, true, true, 0, 1>
     } else {
-        lower::<true, true, true, true, 1>
+        lower::<true, true, true, true, 1, 1>
     };
     link(plan, code, fetch, readers, joins, viewport, terminal, host)
 };
 
-pub const fn paginated(sends: bool, calls: bool, members: bool) -> DataLink {
-    match (sends, members) {
-        (false, false) => lower::<false, false, false, true, 0>,
-        (false, true) => lower::<false, false, true, true, 0>,
-        (true, _) => sends_link::<true, 0>(calls, members),
-    }
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Members {
+    None,
+    Http,
+    Calls,
 }
 
-pub const fn sends_link<const P: bool, const F: usize>(calls: bool, members: bool) -> DataLink {
-    match (calls, members) {
-        (false, false) => lower::<true, false, false, P, F>,
-        (false, true) => lower::<true, false, true, P, F>,
-        (true, false) => lower::<true, true, false, P, F>,
-        (true, true) => lower::<true, true, true, P, F>,
+pub const fn data_link<const P: bool, const F: usize>(
+    sends: bool,
+    calls: bool,
+    members: Members,
+) -> DataLink {
+    const fn select<const S: bool, const C: bool, const P: bool, const F: usize>(
+        members: Members,
+    ) -> DataLink {
+        match members {
+            Members::None => lower::<S, C, false, P, F, 0>,
+            Members::Http => lower::<S, C, true, P, F, 0>,
+            Members::Calls => lower::<S, C, true, P, F, 1>,
+        }
+    }
+    match (sends, calls) {
+        (false, _) => select::<false, false, P, F>(members),
+        (true, false) => select::<true, false, P, F>(members),
+        (true, true) => select::<true, true, P, F>(members),
     }
 }
 
@@ -683,7 +693,9 @@ struct Data<
     const MEMBERS: bool = true,
     const PAGINATED: bool = false,
     const F: usize = 0,
+    const W: usize = 0,
 > {
+    writes: members::Writes<W>,
     pub resources: Vec<Resource>,
     viewport: Option<Box<Samples<viewport::Sample, viewport::Project>>>,
     terminal_surface: Option<Box<Samples<terminal_surface::Sample, terminal_surface::Project>>>,
@@ -797,7 +809,8 @@ impl<
         const MEMBERS: bool,
         const PAGINATED: bool,
         const F: usize,
-    > Data<SENDS, CALLS, MEMBERS, PAGINATED, F>
+        const W: usize,
+    > Data<SENDS, CALLS, MEMBERS, PAGINATED, F, W>
 {
     /// The target of a live capability, from its issuing record.
     pub fn target(&self, cap: Capability) -> Option<Target> {
@@ -1009,7 +1022,7 @@ impl<
                 pages::install(resource, change);
             } else if MEMBERS {
                 let family = resource.family_mut().expect("prepared family");
-                members::install(&mut family.live, change);
+                self.writes.install(index, &mut family.live, change);
             }
         }
         for ticket in prepared.cancelled {
@@ -1049,6 +1062,7 @@ fn lower<
     const MEMBERS: bool,
     const PAGINATED: bool,
     const F: usize,
+    const W: usize,
 >(
     plan: &Plan,
     lower: Lower,
@@ -1247,7 +1261,7 @@ fn lower<
         });
     }
     let sends = if SENDS { &plan.mutations[..] } else { &[] };
-    Ok(Box::new(Data::<SENDS, CALLS, MEMBERS, PAGINATED, F> {
+    Ok(Box::new(Data::<SENDS, CALLS, MEMBERS, PAGINATED, F, W> {
         viewport: samples,
         terminal_surface: term_samples,
         host_facts: host_samples,

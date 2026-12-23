@@ -1,9 +1,9 @@
 use crate::{
     handle_json_line, FactValue, LookFilter, LookProvider, LookSnapshot, LookSummary, ObserveMask,
-    PlaytestAdapter, PlaytestError, PlaytestSession,
+    PlaytestAdapter, PlaytestError, PlaytestSession, StopOn,
 };
 use exact_game_core::{
-    components, CueKind, Data, Entity, Game, Identity, Input, Outbound, Owner, Player,
+    components, CueKind, Data, Entity, Game, Identity, Input, InputKind, Outbound, Owner, Player,
     PointerPhase, Read, Registration, Settings, Sim, Tick, ViewId, World,
 };
 use exact_game_data::OrderedMap;
@@ -20,6 +20,9 @@ struct State {
     cancels: u32,
     downs: u32,
     right_ticks: u32,
+    moves: u32,
+    ups: u32,
+    cancel_x: i32,
 }
 
 const PING: CueKind = CueKind::named("ping");
@@ -45,19 +48,19 @@ impl Game for TestGame {
     fn tick(w: &mut World, input: &Input, _: &TestArgs) {
         let p0 = input.player(Player(0));
         let right = p0.held("right");
-        let mut downs = 0u32;
-        let mut cancels = 0u32;
+        let mut st = w.resource_mut::<State>();
         for ptr in p0.pointers() {
             match ptr.phase {
-                PointerPhase::Down => downs += 1,
-                PointerPhase::Cancel => cancels += 1,
-                _ => {}
+                PointerPhase::Down => st.downs += 1,
+                PointerPhase::Move => st.moves += 1,
+                PointerPhase::Up => st.ups += 1,
+                PointerPhase::Cancel => {
+                    st.cancels += 1;
+                    st.cancel_x = ptr.position[0];
+                }
             }
         }
-        let mut st = w.resource_mut::<State>();
         st.ticks += 1;
-        st.downs += downs;
-        st.cancels += cancels;
         if right {
             st.right_ticks += 1;
         }
@@ -459,7 +462,7 @@ fn seeded_looks_actionability_matches_click_owner_and_rejects_nan() {
 
     // Round-trip click_owner matches the same actionability verdict.
     let clicked = s
-        .click_owner(Player(0), &e_ok, ViewId(0), 1)
+        .click_owner(Player(0), &e_ok, ViewId(0), 5)
         .expect("e_ok is actionable");
     assert_eq!(clicked, [50.0, 30.0]);
     let occ_err = s
@@ -470,6 +473,13 @@ fn seeded_looks_actionability_matches_click_owner_and_rejects_nan() {
         .click_owner(Player(0), &e_nan, ViewId(0), 1)
         .expect_err("e_nan has no valid action point");
     assert!(matches!(nan_err, PlaytestError::OwnerNotVisible(_)));
+
+    s.run_until(&StopOn::Ticks(2), 5).unwrap();
+    assert_eq!(s.reset_input(Player(0)).unwrap().canceled_pointers, 1);
+    s.step(4).unwrap();
+    let state = *s.sim().world().resource::<State>();
+    assert_eq!((state.cancel_x, state.cancels, state.ups), (50 * 64, 1, 0));
+    assert_replays(&s);
 }
 
 #[test]
@@ -551,4 +561,209 @@ fn seeded_timed_gesture_flick_detent_longpress_leases_and_rollback() {
         hash_before, hash_after,
         "Sim::restore must roll back atomically"
     );
+}
+
+const DRAG: &str = r#"{"op":"input","kind":"drag","from":[0,0],"to":[80,0],"steps":20}"#;
+
+fn assert_replays(s: &PlaytestSession<TestGame, TestAdapter>) {
+    let drive = s.export_drive_bytes().unwrap();
+    let pins = exact_game_scenario::drive::<TestGame>(&drive).unwrap();
+    assert_eq!(pins[0].world, s.world_hash());
+    let capsule = s.export_capsule_bytes().unwrap();
+    let report = s.replay_capsule_bytes(&capsule).unwrap();
+    assert!(report.matched, "{:?}", report.detail);
+    assert_eq!(report.final_hash, s.world_hash());
+}
+
+#[test]
+fn seeded_reset_input_withdraws_the_rest_of_a_queued_gesture() {
+    // Each gesture still has input queued when the reset arrives at tick 5.
+    let gestures = [
+        (
+            r#""kind":"drag","from":[0,0],"to":[80,0],"steps":20"#,
+            5,
+            20,
+        ),
+        (
+            r#""kind":"flick","from":[0,0],"to":[80,0],"steps":20"#,
+            5,
+            20,
+        ),
+        (
+            r#""kind":"flick","from":[0,0],"to":[80,0],"steps":20,"release":false"#,
+            5,
+            20,
+        ),
+        (
+            r#""kind":"detent_drag","from":[0,0],"to":[80,0],"steps":4,"hold_ticks":16"#,
+            4,
+            80,
+        ),
+        (
+            r#""kind":"detent_drag","from":[0,0],"to":[80,0],"steps":20,"release":false"#,
+            5,
+            20,
+        ),
+        (r#""kind":"longpress","at":[80,0],"hold_ticks":20"#, 0, 80),
+    ];
+    for (gesture, moves, cancel_px) in gestures {
+        let mut s = new_session();
+        let queued = handle_json_line(&mut s, &format!(r#"{{"op":"input",{gesture}}}"#));
+        assert!(queued.contains(r#""ok":true"#), "{queued}");
+        s.step(5).unwrap();
+        let observed = handle_json_line(&mut s, r#"{"op":"observe","mask":["state"]}"#);
+        assert!(
+            observed.contains(r#""active_pointers":[[0,0]]"#),
+            "{gesture}: {observed}"
+        );
+        let reset = handle_json_line(&mut s, r#"{"op":"input","kind":"reset_input"}"#);
+        assert!(
+            reset.contains(r#""canceled_pointers":1"#),
+            "{gesture}: {reset}"
+        );
+        // What is left of the old gesture must not move or release the next press.
+        let press = r#"{"op":"input","kind":"pointer","phase":"down","x":40,"y":0}"#;
+        let pressed = handle_json_line(&mut s, press);
+        assert!(pressed.contains(r#""ok":true"#), "{pressed}");
+        s.step(20).unwrap();
+        assert_eq!(
+            *s.sim().world().resource::<State>(),
+            State {
+                ticks: 25,
+                downs: 2,
+                moves,
+                cancels: 1,
+                cancel_x: cancel_px * 64,
+                ..State::default()
+            },
+            "{gesture}"
+        );
+        assert_eq!(s.reset_input(Player(0)).unwrap().canceled_pointers, 1);
+        s.step(1).unwrap();
+        assert_eq!(s.sim().world().resource::<State>().cancel_x, 40 * 64);
+        assert_replays(&s);
+    }
+}
+
+#[test]
+fn a_queued_drag_is_active_from_its_down_to_its_up() {
+    let mut s = new_session();
+    let active = |s: &mut PlaytestSession<TestGame, TestAdapter>| {
+        s.observe(ObserveMask::STATE, &LookFilter::default(), ViewId(0))
+            .active_pointers
+    };
+    handle_json_line(&mut s, DRAG);
+    assert_eq!(active(&mut s), [(0, 0)]);
+    s.step(19).unwrap();
+    assert_eq!(active(&mut s), [(0, 0)]);
+    s.step(1).unwrap();
+    assert_eq!(active(&mut s), []);
+}
+
+#[test]
+fn reset_input_drops_the_release_of_a_queued_tap() {
+    let mut s = new_session();
+    s.tap(Player(0), "right", 10).unwrap();
+    s.step(5).unwrap();
+    assert_eq!(s.reset_input(Player(0)).unwrap().released_actions, 1);
+    let obs = s.observe(ObserveMask::STATE, &LookFilter::default(), ViewId(0));
+    assert!(obs.held_actions.is_empty(), "{:?}", obs.held_actions);
+    assert_eq!(s.reset_input(Player(0)).unwrap().released_actions, 0);
+    s.press(Player(0), "right").unwrap();
+    s.step(20).unwrap();
+    assert_eq!(s.sim().world().resource::<State>().right_ticks, 25);
+    assert_replays(&s);
+}
+
+#[test]
+fn seeded_refused_reset_preserves_overlapping_gestures() {
+    let mut s = new_session();
+    s.tap(Player(0), "right", 20).unwrap();
+    handle_json_line(&mut s, DRAG);
+    s.step(5).unwrap();
+    let drive = s.export_drive_bytes().unwrap();
+    let pins = exact_game_scenario::drive::<TestGame>(&drive).unwrap();
+    assert_eq!(pins[0].world, s.world_hash());
+
+    // Refuse the action release after the pointer cancellation.
+    s.seed_fail_admit_at(Some(1));
+    assert!(matches!(
+        s.reset_input(Player(0)),
+        Err(PlaytestError::InputRefused(_))
+    ));
+    assert_eq!(s.export_drive_bytes().unwrap(), drive);
+    let obs = s.observe(ObserveMask::STATE, &LookFilter::default(), ViewId(0));
+    assert_eq!(obs.active_pointers, [(0, 0)]);
+    assert_eq!(obs.held_actions, [(0, "right".to_string())]);
+
+    s.step(15).unwrap();
+    let reset = s.reset_input(Player(0)).unwrap();
+    assert_eq!((reset.canceled_pointers, reset.released_actions), (0, 0));
+    let last: Vec<_> = s
+        .input_log
+        .iter()
+        .filter(|input| input.enqueue == Tick(20))
+        .map(|input| &input.event.kind)
+        .collect();
+    assert!(matches!(
+        last.as_slice(),
+        [InputKind::Released(_), InputKind::Pointer(_)]
+    ));
+    s.step(1).unwrap();
+    let state = *s.sim().world().resource::<State>();
+    assert_eq!(
+        (state.right_ticks, state.moves, state.ups, state.cancels),
+        (20, 19, 1, 0)
+    );
+    assert_replays(&s);
+}
+
+#[test]
+fn reset_input_leaves_other_players_and_checkpoints_their_queued_input() {
+    let mut s = new_session();
+    handle_json_line(&mut s, DRAG);
+    s.tap(Player(1), "right", 20).unwrap();
+    s.step(5).unwrap();
+    let queued = s.later_input.clone();
+    s.save_checkpoint("mid-drag").unwrap();
+
+    s.reset_input(Player(0)).unwrap();
+    let held = |s: &mut PlaytestSession<TestGame, TestAdapter>| {
+        s.observe(ObserveMask::STATE, &LookFilter::default(), ViewId(0))
+            .held_actions
+    };
+    s.step(10).unwrap();
+    assert_eq!(held(&mut s), [(1, "right".to_string())]);
+    s.step(10).unwrap();
+    assert_eq!(held(&mut s), []);
+    assert_replays(&s);
+
+    s.restore_checkpoint("mid-drag").unwrap();
+    assert!(Rc::ptr_eq(&queued, &s.later_input));
+    s.step(1).unwrap();
+    assert!(Rc::ptr_eq(&queued, &s.later_input));
+    s.step(19).unwrap();
+    let state = *s.sim().world().resource::<State>();
+    assert_eq!((state.moves, state.ups, state.cancels), (19, 1, 0));
+    let observed = s.observe(ObserveMask::STATE, &LookFilter::default(), ViewId(0));
+    assert_eq!(observed.active_pointers, []);
+    assert_replays(&s);
+}
+
+#[test]
+fn a_run_with_a_reset_first_differs_at_the_reset() {
+    let run = |reset: bool| {
+        let mut s = new_session();
+        handle_json_line(&mut s, DRAG);
+        s.step(5).unwrap();
+        if reset {
+            s.reset_input(Player(0)).unwrap();
+        }
+        s.step(10).unwrap();
+        s.export_capsule_bytes().unwrap()
+    };
+    let report = new_session()
+        .compare_capsule_bytes(&run(false), &run(true))
+        .unwrap();
+    assert_eq!(report.first_divergence_tick, Some(5), "{:?}", report.detail);
 }

@@ -374,7 +374,7 @@ pub(crate) fn dataset_mentions(plan: &Plan, binding: &BindingsRow, word: &str) -
     dataset(binding) && mentions(plan, binding, word)
 }
 
-fn mentions(plan: &Plan, binding: &BindingsRow, word: &str) -> bool {
+pub(crate) fn mentions(plan: &Plan, binding: &BindingsRow, word: &str) -> bool {
     exact_plan::bytecode::instructions(plan.code(binding.expr)).any(|ins| {
         ins.is_ok_and(|i| {
             i.op == exact_plan::Opcode::Str && plan.str(exact_plan::StrId(i.args[0] as u32)) == word
@@ -786,14 +786,12 @@ pub(crate) fn retirement_turn(
     // The staged focus actions must be queued before a removed node's blur.
     let (before, after) = if dialog { ("", blur) } else { (blur, "") };
     let release = format!("{before}{}", if hover { "releaseHover();" } else { "" });
-    for (anchor, body) in [
+    runtime.patch_all(&[
         ("/*events.begin*/", reset.as_str()),
         ("/*events.commit*/", release.as_str()),
         ("/*events.after-dialog*/", after),
         ("/*events.refuse*/", reset.as_str()),
-    ] {
-        runtime.patch(anchor, body)?;
-    }
+    ])?;
     Ok(runtime)
 }
 

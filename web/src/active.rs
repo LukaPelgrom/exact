@@ -908,20 +908,17 @@ pub(crate) fn reads_mutation(op: Opcode) -> bool {
     )
 }
 
+// A resource index is the instruction's sole operand, including on the three requests.
+pub(crate) fn uses_resource(op: Opcode) -> bool {
+    op.operands() == [Operand::Idx("resources")]
+}
+
 pub(crate) fn reads_resource(op: Opcode) -> bool {
-    matches!(
-        op,
-        Opcode::LoadResource
-            | Opcode::PendingResource
-            | Opcode::FailedResource
-            | Opcode::FailureResource
-            | Opcode::CurrentResource
-            | Opcode::HasMoreResource
-            | Opcode::CappedResource
-            | Opcode::PendingMoreResource
-            | Opcode::FailedMoreResource
-            | Opcode::FailureMoreResource
-    )
+    uses_resource(op)
+        && !matches!(
+            op,
+            Opcode::Refresh | Opcode::MoreResource | Opcode::RetryResource
+        )
 }
 
 pub(crate) fn reads_host(f: Stdlib) -> bool {
@@ -954,7 +951,11 @@ pub(crate) struct Bodies {
     decoded: std::collections::HashMap<Code, (u64, Box<[Instruction]>, Box<[Code]>)>,
 }
 
-fn visit(plan: &Plan, pending: Vec<Code>, mut emit: impl FnMut(&[Instruction], &mut Vec<Code>)) {
+pub(crate) fn visit(
+    plan: &Plan,
+    pending: Vec<Code>,
+    mut emit: impl FnMut(&[Instruction], &mut Vec<Code>),
+) {
     visit_bodies(plan, pending, |ops, inputs, pending| {
         pending.extend_from_slice(inputs);
         emit(ops, pending);
@@ -980,10 +981,8 @@ fn visit_bodies(
                 if i.op == Opcode::LoadDerive {
                     inputs.push(plan.derives[i.args[0] as usize].body);
                 }
-                for (operand, id) in i.op.operands().iter().zip(i.args) {
-                    if matches!(operand, Operand::Idx("resources")) {
-                        inputs.extend(resource_inputs(plan, &plan.resources[id as usize]));
-                    }
+                if uses_resource(i.op) {
+                    inputs.extend(resource_inputs(plan, &plan.resources[i.args[0] as usize]));
                 }
             }
             (0, ops, inputs.into_boxed_slice())
@@ -1231,16 +1230,7 @@ fn reach(plan: &Plan) -> Reached {
             codes.push(d.body);
         }
     }
-    for r in &plan.resources {
-        codes.extend(resource_inputs(plan, r));
-    }
-    codes.extend(
-        plan.mutations
-            .iter()
-            .filter_map(|m| m.then)
-            .map(|id| plan.action(id).body),
-    );
-    codes.extend(plan.all_timer_codes());
+    extend_async_inputs(plan, &mut codes);
     codes.extend(plan.route_guards.iter().map(|g| g.predicate));
     // Follow initializers only for reached slots. A slot already seeded by a
     // write, mutation or component frame still needs its initializer visited.
@@ -1277,6 +1267,20 @@ fn reach(plan: &Plan) -> Reached {
     result
 }
 
+/// Inputs driven by requests, mutation replies and timers outside the view.
+pub(crate) fn extend_async_inputs(plan: &Plan, codes: &mut Vec<Code>) {
+    for r in &plan.resources {
+        codes.extend(resource_inputs(plan, r));
+    }
+    codes.extend(
+        plan.mutations
+            .iter()
+            .filter_map(|m| m.then)
+            .map(|id| plan.action(id).body),
+    );
+    codes.extend(plan.all_timer_codes());
+}
+
 pub(crate) fn resource_inputs<'a>(
     plan: &'a Plan,
     r: &'a exact_plan::ResourcesRow,
@@ -1296,15 +1300,20 @@ pub(crate) fn resource_inputs<'a>(
                 .flat_map(|row| [row.query_key_expr, row.next_expr]),
         )
 }
+
+pub(crate) fn handler_roots(plan: &Plan, include: impl Fn(EventKind) -> bool) -> Vec<Code> {
+    plan.view_handlers()
+        .filter(|h| include(h.event))
+        .map(|h| h.action)
+        .chain(plan.component_use_actions.iter().map(|a| a.target))
+        .map(|id| plan.action(id).body)
+        .collect()
+}
+
 pub(crate) fn writable<'a>(plan: &'a Plan) -> &'a BTreeSet<u32> {
     plan.facts.writable.get_or_init(|| {
-        let bodies = plan
-            .view_handlers()
-            .map(|h| h.action)
-            .chain(plan.component_use_actions.iter().map(|ua| ua.target))
-            .chain(plan.facts.replies.actions())
-            .map(|action| plan.action(action).body)
-            .collect();
+        let mut bodies = handler_roots(plan, |_| true);
+        bodies.extend(plan.facts.replies.actions().map(|id| plan.action(id).body));
         stores(plan, bodies, false)
     })
 }

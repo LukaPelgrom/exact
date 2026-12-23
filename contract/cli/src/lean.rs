@@ -806,6 +806,15 @@ impl Emitter<'_> {
         }
     }
 
+    fn record_fields(&self, fields: &[Expr]) -> Result<String, CompileError> {
+        list(fields, |field| {
+            let Expr::NamedArg(name, value, _) = field else {
+                return Err(refuse("a record field needs a name", field.span()));
+            };
+            Ok(format!("({}, {})", string(name), self.expr(value)?))
+        })
+    }
+
     fn expr(&self, e: &Expr) -> Result<String, CompileError> {
         let shapes = &self.checked.types.shapes;
         Ok(match e {
@@ -841,18 +850,14 @@ impl Emitter<'_> {
             Expr::Call(name, args, _) if name == "formatId" && !shapes.fns.contains_key(name) => {
                 format!("(.call \"toString\" [{}])", self.expr(&args[0])?)
             }
-            Expr::Call(name, args, _) if contract_types::records::is_record_call(name, shapes) => {
-                let base = match contract_types::records::base(args) {
-                    Some(b) => format!("(.some {})", self.expr(b)?),
-                    None => ".none".into(),
-                };
-                let mut fields = Vec::new();
-                for a in args {
-                    if let Expr::NamedArg(n, v, _) = a {
-                        fields.push(format!("({}, {})", string(n), self.expr(v)?));
-                    }
-                }
-                format!("(.record {} {base} [{}])", string(name), fields.join(", "))
+            Expr::Call(name, args, _)
+                if contract_types::records::constructs(name, args, shapes) =>
+            {
+                format!(
+                    "(.record {} .none {})",
+                    string(name),
+                    self.record_fields(args)?
+                )
             }
             Expr::RecordUpdate { base, fields, span } => {
                 let Some(shape) = shapes.record_update_shape(*span) else {
@@ -861,17 +866,11 @@ impl Emitter<'_> {
                         *span,
                     ));
                 };
-                let base_lean = format!("(.some {})", self.expr(base)?);
-                let mut out = Vec::with_capacity(fields.len());
-                for a in fields {
-                    if let Expr::NamedArg(n, v, _) = a {
-                        out.push(format!("({}, {})", string(n), self.expr(v)?));
-                    }
-                }
                 format!(
-                    "(.record {} {base_lean} [{}])",
+                    "(.record {} (.some {}) {})",
                     string(&shape),
-                    out.join(", ")
+                    self.expr(base)?,
+                    self.record_fields(fields)?
                 )
             }
             Expr::Call(name, args, _) if self.is_text_call(name, args) => {

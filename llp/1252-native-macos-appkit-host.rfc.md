@@ -64,7 +64,7 @@ Bringing up a fast, native macOS AppKit host requires solving three concrete pre
     - `seeded = "cargo test -p exact-macos seeded_"`,
     - Initial Slice 1a `ceiling = 3500` (tracked `.rs` + `.swift` non-test source lines under `host/macos/`, grown explicitly via `grow` pairs per slice `W2`).
   - **Gate vs. hardware units (`loop/tables/units/`):**
-    - `macos-host.toml` blocks on named tests for selection, scene and wire formats, Swift source contracts, packaging and Fieldbook. Share the compiled plan and bytecode within the test binary. Each test owns its app state and store. The revision check formats changed Swift lines on macOS.
+    - `macos-host.toml` blocks on named tests for selection, scene and wire formats, Swift source contracts, packaging and Fieldbook. Its tests start no `swiftc`, `tsc` or `esbuild`; a test that needs one is skipped there and runs in `macos-host-full`. Share the compiled plan and bytecode within the test binary. Put a small suite of link selections in `tests/links`, since every further test binary links the whole contract compiler. Each test owns its app state and store. The revision check formats changed Swift lines on macOS.
     - `macos-host-full.toml` runs the full default suite hourly on macOS. It formats all host and benchmark sources and runs the native probes with their own Swift bindings. A new window probe enters this suite by default. Keep its selection and refusal cases in the gate (LLP 1172.025 B1).
     - Hourly/manual hardware qualification unit `loop/tables/units/macos-host-appkit.toml` (`gate = false`, `platform = "macos"`) compiling, signing, launching, and verifying real `.app` bundles outside the process (`P16`).
   - **`Governs:` rule (`llp/AGENTS.md:15`):** `host/macos/` will be appended to `**Governs:**` in the same commit that adds tracked files under `host/macos/` (and this RFC gets its row in `llp/0000-exact3.explainer.md` immediately).
@@ -263,7 +263,7 @@ at the first unposted listener on the next main queue turn. Revisit a moving cli
 the batch finishes. If the worker cannot accept a reading, retry after 8 ms or as soon
 as the next revision is acknowledged. Before capturing a window with mounted listeners,
 wait for both the main queue deliveries and the worker replies.
-`cargo test -p exact-macos --test geometry_observers` checks selection and native delivery.
+`cargo test -p exact-macos --test links geometry_observers::` checks selection and native delivery.
 `cargo test -p exact-macos --test appkit_hardware geometry:: -- --ignored` checks a
 release window and a virtualized list on the worker.
 

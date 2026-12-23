@@ -49,7 +49,7 @@ fn only_appkit_links_wheel_and_history_input() {
     let (_, swift) = emit_links(&select_for_plan(&hello, &config, true));
     assert!(!swift.contains("trackSwipeEvent(") && !swift.contains("wheelInput.route("));
     assert!(!swift.contains("wheelNode"));
-    assert!(!include_str!("../swift/Text.swift").contains("wheelNode"));
+    assert!(!include_str!("../../swift/Text.swift").contains("wheelNode"));
 }
 
 #[test]
@@ -88,14 +88,14 @@ fn native_wheel_ownership_and_history_tracking_are_session_local() {
     let dir = tempfile::tempdir().unwrap();
     let source = dir.path().join("main.swift");
     let input = [
-        include_str!("../swift/Wheel.swift"),
-        include_str!("../swift/HistorySwipe.swift"),
+        include_str!("../../swift/Wheel.swift"),
+        include_str!("../../swift/HistorySwipe.swift"),
     ]
     .join("\n")
     .replace("NSEvent", "WheelEventDouble")
     .replace("NSWindow", "WheelWindow")
     .replace("history_visit", "historyVisit");
-    std::fs::write(&source, input + include_str!("WheelHistory.swift")).unwrap();
+    std::fs::write(&source, input + include_str!("../WheelHistory.swift")).unwrap();
     let result = std::process::Command::new("xcrun")
         .arg("swift")
         .arg(source)

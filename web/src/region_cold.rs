@@ -4,7 +4,7 @@ use super::{literal, Document};
 use crate::control_emission::pick;
 use crate::events::Template;
 use crate::routes::codec::{emit_codec, CodecSpec, RouteSpec};
-use crate::routes::{first_root, stack_parent};
+use crate::routes::{first_root, stack_parent, tab_contexts};
 use crate::{active, census::Census, plan::Plan, projection, resource};
 use exact_core_engine::DevStyleSnapshot;
 use exact_plan::Opcode;
@@ -237,31 +237,16 @@ pub(super) fn attach_stack(
 fn ancestors(plan: &Plan, index: usize) -> Vec<usize> {
     let row = &plan.routes[index];
     let parent = stack_parent(plan);
-    let mut next = if row.notfound {
+    let first = if row.notfound {
         first_root(plan)
     } else {
         parent(row).map(|id| id as usize)
     };
-    let mut chain = Vec::new();
-    while let Some(i) = next {
-        chain.push(i);
-        next = parent(&plan.routes[i]).map(|id| id as usize);
-    }
-    chain
+    std::iter::successors(first, |&i| parent(&plan.routes[i]).map(|id| id as usize)).collect()
 }
 
 fn captured(plan: &Plan, index: usize) -> bool {
-    plan.str(plan.routes[index].pattern)
-        .split('/')
-        .any(|p| p.starts_with(':'))
-}
-
-fn tab_contexts(plan: &Plan) -> bool {
-    plan.routes
-        .iter()
-        .filter(|r| !r.notfound && r.tab)
-        .nth(1)
-        .is_some()
+    crate::routes::codec::parameterized(plan.str(plan.routes[index].pattern))
 }
 
 pub(super) fn capture(plan: &Plan) -> Result<String, String> {

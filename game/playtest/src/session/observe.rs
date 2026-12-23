@@ -3,8 +3,8 @@ use crate::types::{
     Cmp, FactValue, FactsDelta, LookFilter, LookSnapshot, Observation, ObserveMask,
     PlaytestAdapter, PlaytestError, StopOn, StopReason,
 };
-use exact_game_core::{Game, InputKind, Tick, ViewId};
-use exact_game_data::{shared_sort_by, OrderedMap};
+use exact_game_core::{Game, Tick, ViewId};
+use exact_game_data::OrderedMap;
 
 impl<G: Game, A: PlaytestAdapter<G>> PlaytestSession<G, A> {
     pub(crate) fn snapshot_looks(&mut self, view: ViewId) -> Result<LookSnapshot, PlaytestError> {
@@ -27,16 +27,7 @@ impl<G: Game, A: PlaytestAdapter<G>> PlaytestSession<G, A> {
     /// Materializes only the channels requested in `mask`.
     pub fn observe(&mut self, mask: ObserveMask, filter: &LookFilter, view: ViewId) -> Observation {
         let tick = self.sim.tick();
-        let mut held_actions = Vec::new();
-        for ev in self.sim.holding() {
-            if let InputKind::Pressed(action) = ev.kind {
-                let entry = (ev.player.0, action);
-                if !held_actions.contains(&entry) {
-                    held_actions.push(entry);
-                }
-            }
-        }
-        shared_sort_by(&mut held_actions, |a, b| a.cmp(b));
+        let held_actions = self.held_actions().into_iter().collect();
         let checkpoints: Vec<String> = self.checkpoints.iter().map(|(k, _)| k.clone()).collect();
 
         let need_facts =

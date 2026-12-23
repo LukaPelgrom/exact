@@ -1235,11 +1235,12 @@ fn a_member_reply_counts_the_aggregate_at_the_engine_boundary() {
         });
         let mut engine = CoreEngine::new(&plan, 7, host).unwrap();
         engine.open("/").unwrap();
-        let (cap, reply) = if http {
+        let indices = [count / 2, count - 1];
+        let (caps, reply) = if http {
             let work = engine.take_work();
             assert_eq!(work.len(), count);
             (
-                work.into_iter().nth(count / 2).unwrap().capability,
+                indices.map(|i| work[i].capability.clone()),
                 Reply::Response {
                     status: 200,
                     headers: vec![],
@@ -1250,40 +1251,40 @@ fn a_member_reply_counts_the_aggregate_at_the_engine_boundary() {
             let calls = engine.take_calls();
             assert_eq!(calls.len(), count);
             (
-                calls.into_iter().nth(count / 2).unwrap().capability,
-                Reply::Called(Ok(exact_plan::Value::Number(7.).to_bytes())),
+                indices.map(|i| calls[i].capability.clone()),
+                Reply::Called(Ok(Value::Number(7.).to_bytes())),
             )
         };
-        let start = engine.next_turn_index();
-        let before = engine.session.as_ref().unwrap().member_work(0).unwrap();
-        assert_eq!(engine.deliver(&cap, reply), Verdict::Accepted);
-        let after = engine.session.as_ref().unwrap().member_work(0).unwrap();
-        let turns = engine.turns(start);
-        let [turn] = turns.as_slice() else {
-            panic!("one delivery turn")
-        };
-        let encoded = if http {
-            assert!(turn.writes.is_empty());
-            0
-        } else {
-            let [write] = turn.writes.as_slice() else {
-                panic!("one aggregate write")
+        let mut expected = vec![0u8; count];
+        for (index, cap) in indices.into_iter().zip(caps) {
+            let start = engine.next_turn_index();
+            let before = engine.session.as_ref().unwrap().member_work(0).unwrap();
+            assert_eq!(engine.deliver(&cap, reply.clone()), Verdict::Accepted);
+            let after = engine.session.as_ref().unwrap().member_work(0).unwrap();
+            let turns = engine.turns(start);
+            let [turn] = turns.as_slice() else {
+                panic!("one delivery turn")
             };
-            assert_eq!(write.slot, "answers");
-            let values: Vec<u8> = serde_json::from_str(&write.value).unwrap();
-            assert_eq!(values[count / 2], 7);
-            values.len()
-        };
-        let (reads, writes) = (after.0 - before.0, after.1 - before.1);
-        println!("{count} members, HTTP {http}: {reads} record reads, {writes} reply writes, {encoded} encoded elements");
-        assert_eq!(
-            (reads, writes, encoded),
+            let (reads, writes) = (after.0 - before.0, after.1 - before.1);
+            println!("{count} members, HTTP {http}, index {index}: {reads} record reads, {writes} reply writes");
+            assert_eq!(writes, 1);
             if http {
-                (2, 1, 0)
+                assert!(turn.writes.is_empty());
+                assert_eq!(reads, 2);
             } else {
-                (count + 1, 1, count)
+                let [write] = turn.writes.as_slice() else {
+                    panic!("one aggregate write")
+                };
+                assert_eq!(write.slot, "answers");
+                expected[index] = 7;
+                assert_eq!(write.value, serde_json::to_string(&expected).unwrap());
+                if index == count / 2 {
+                    assert_eq!(reads, count + 1);
+                } else {
+                    assert!(reads <= 17, "second reply read {reads} records");
+                }
             }
-        );
+        }
     }
 }
 

@@ -8,6 +8,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 #[path = "list_window_lazy.rs"]
 mod lazy;
+pub(crate) use lazy::lazy_parent;
 
 #[derive(Clone, Copy)]
 pub(crate) struct Window {
@@ -303,16 +304,9 @@ fn admit(plan: &Plan, id: NodesId, node: &NodesRow) -> Option<Window> {
     let edge_margin =
         end && fixed.is_none() || (start || end) && margin.is_none_or(EdgeMargin::nonzero);
     let fragments = fragment_children || row_id(&row, 0);
-    let (lazy, recycle, item_only_key) = lazy::classify(
-        plan,
-        arm,
-        &row,
-        root,
-        region,
-        fragments,
-        patch_items,
-        &|p, pa, ar, d, f| descendants(p, pa, ar, d, &|n, dep| f(n, dep)),
-    );
+    let (lazy, recycle, item_only_key) =
+        lazy::classify(plan, arm, &row, root, region, fragments, patch_items);
+    let image = |node: &NodesRow, _| lazy::image(plan, node);
     Some(Window {
         pitch,
         port,
@@ -334,21 +328,9 @@ fn admit(plan: &Plan, id: NodesId, node: &NodesRow) -> Option<Window> {
         lazy,
         recycle,
         item_only_key,
-        images: lazy
-            && (lazy::image(plan, &row, 0)
-                || descendants(plan, parent, row.arm, 0, &|node, depth| {
-                    lazy::image(plan, node, depth)
-                })),
+        images: lazy && (image(&row, 0) || descendants(plan, parent, row.arm, 0, &image)),
         row_root: root,
     })
-}
-
-pub(crate) fn lazy_parent(
-    plan: &Plan,
-    parent: Option<NodesId>,
-    has_outlet: bool,
-) -> Option<Window> {
-    lazy::lazy_parent(plan, parent, has_outlet)
 }
 
 fn can_pin(plan: &Plan, node: &NodesRow) -> bool {
@@ -687,10 +669,6 @@ impl Selection {
         self.recycle |= window.recycle;
     }
 
-    pub(crate) fn estimated(self) -> bool {
-        self.estimated
-    }
-
     pub(crate) fn enabled(self) -> bool {
         self.proven || self.estimated
     }
@@ -736,7 +714,7 @@ pub(crate) fn runtime(
     let images = selection.images && selection.lazy;
     let mixed_images = images && selection.no_images;
     let mixed_rows = selection.image_rows && selection.no_image_rows;
-    let lazy_parts = lazy::parts(
+    let (template, lazy_runtime) = lazy::parts(
         development,
         selection,
         mixed_items,
@@ -868,7 +846,7 @@ pub(crate) fn runtime(
     let rearm = pick(selection.end, "const len=rows.length;if(!len||keys.get(before.at(-1)?.key)<len-(len<=before.length))state.arm=true;");
     #[rustfmt::skip]
     let mut source = crate::control_emission::parts(
-        include_str!("list-window.js"),
+        template,
         &[
             ("check-pitch",if selection.resize_pitch {"state.nextPitch=pitch;if(state.next===rows&&pitch!==state.pitch)state.queue();"}else{""}),
             ("declared-pins", if selection.keep {"if(row.windowKeep)windowKeep(state,rows,row.windowKeep);"} else {""}),
@@ -898,21 +876,9 @@ pub(crate) fn runtime(
             ("item-selection", if mixed_items { "patchItems:row.windowPatch," } else { "" }),
             ("padding-selection", padded("padded:row.windowPadded,")),
             ("read-padding", padded("state.inset=state.padded?parseFloat(getComputedStyle(node).paddingTop)||0:0;")),
-            ("recycle-selection", lazy_parts.recycle_selection),
-            ("close-scopes", &lazy_parts.close_scopes),
-            ("discover-open", lazy_parts.discover_open),
             ("discover-start", if selection.page_items_indexed.is_some() { "rows._publish?.(before)??" } else { "" }),
-            ("discover-close", lazy_parts.discover_close),
-            ("slot-scope-drop", lazy_parts.slot_scope_drop),
-            ("clear-stub", lazy_parts.clear_stub),
-            ("leave-slot", &lazy_parts.leave_slot),
             ("pool-init", ""),
-            ("enter-slot", &lazy_parts.enter_slot),
-            ("pool-drain", lazy_parts.pool_drain),
-            ("drop-node-scope", lazy_parts.drop_node_scope),
             ("mounted-items", &mounted_items),
-            ("item-runtime", &lazy_parts.patch_runtime),
-            ("slot-item", &lazy_parts.slot_item),
             // Resize delivery can move existing slots. Band membership and rail size wait for the frame.
             (
                 "resize",
@@ -1121,7 +1087,7 @@ pub(crate) fn runtime(
             source.push_str(runtime);
         }
     }
-    source.push_str(&lazy_parts.lazy_runtime);
+    source.push_str(&lazy_runtime);
     if record_scroll {
         let anchor = crate::routes::select_template(
             include_str!("list-window-anchor.js"),

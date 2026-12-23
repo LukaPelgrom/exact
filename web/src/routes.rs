@@ -949,11 +949,29 @@ pub(crate) fn first_root(plan: &Plan) -> Option<usize> {
     let root = plan.routes.iter().position(|r| r.tab).unwrap_or(0);
     plan.routes.get(root).filter(|r| !r.notfound).map(|_| root)
 }
-pub(crate) fn multiple_roots(plan: &Plan) -> bool {
-    let routes = plan.routes.iter();
-    let mut roots = routes.filter(|r| !r.notfound && r.parent.is_none());
-    roots.nth(1).is_some()
+pub(crate) fn roots<'a>(
+    plan: &'a Plan,
+) -> impl Iterator<Item = (usize, &'a exact_plan::RoutesRow)> + Clone {
+    plan.routes
+        .iter()
+        .enumerate()
+        .filter(|(_, r)| !r.notfound && r.parent.is_none())
 }
+
+pub(crate) fn multiple_roots(plan: &Plan) -> bool {
+    roots(plan).nth(1).is_some()
+}
+
+pub(crate) fn declared_ancestors<'a>(
+    plan: &'a Plan,
+    index: usize,
+) -> impl Iterator<Item = usize> + 'a {
+    std::iter::successors(Some(index), |&i| {
+        Some(plan.routes.get(i)?.parent?.0 as usize)
+    })
+    .skip(1)
+}
+
 pub(crate) fn select_template(mut rest: &str, choice: &str, selected: bool) -> String {
     let start = format!("/*{choice}{{*/");
     let end = format!("/*}}{choice}*/");

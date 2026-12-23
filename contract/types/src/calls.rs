@@ -39,6 +39,9 @@ pub(super) fn infer_call(
     if let Some(t) = failure::check(name, args, span, scope, shapes) {
         return t;
     }
+    if let Some((target, params)) = action_binding(name, args, span, scope, shapes) {
+        return component::action_call(name, target, params, args, span, scope, shapes);
+    }
     if records::is_record_call(name, shapes) {
         return records::infer_record(name, args, span, scope, shapes);
     }
@@ -68,14 +71,7 @@ pub(super) fn infer_call(
         }
         return Ok(ret.clone());
     }
-    // @ref LLP 1038 D3 — adding roster names must not capture existing
-    // scoped action/prop references, e.g. a reader's `open(path)` handler.
-    if let Some((target @ (Ref::Action(_) | Ref::Prop(_)), Ty::Action(params))) = scope
-        .call_binding(name, span, shapes)
-        .filter(|_| !routes::value_call(name, args, scope, shapes))
-    {
-        component::action_call(name, target, params.as_deref(), args, span, scope, shapes)
-    } else if let Some(f) = Stdlib::from_name(name).filter(|f| lists::is_list_op(*f)) {
+    if let Some(f) = Stdlib::from_name(name).filter(|f| lists::is_list_op(*f)) {
         lists::infer_call(f, args, span, scope, shapes)
     } else if let Some(f) = Stdlib::from_name(name) {
         routes::not_the_router(f, args, scope, shapes, span)?;
@@ -228,21 +224,35 @@ impl Scope {
     }
 }
 
-/// The action `e` calls for its value, if it is a call of an action, an
-/// action prop or an injected action: what `infer` would type as an action
-/// reference (`fn`s and the router's verbs first).
+/// A new roster entry must leave scoped actions callable (LLP 1038 D3).
+/// Resolve the same binding when checking arguments and inferring a call.
+fn action_binding<'a>(
+    name: &str,
+    args: &[Expr],
+    span: Span,
+    scope: &'a Scope,
+    shapes: &Shapes,
+) -> Option<(Ref, Option<&'a [Ty]>)> {
+    let (target @ (Ref::Action(_) | Ref::Prop(_)), Ty::Action(params)) =
+        scope.call_binding(name, span, shapes)?
+    else {
+        return None;
+    };
+    if shapes.fns.contains_key(name)
+        || records::constructs(name, args, shapes)
+        || routes::value_call(name, args, scope, shapes)
+    {
+        return None;
+    }
+    Some((target, params.as_deref()))
+}
+
 fn action_head<'e>(e: &'e Expr, scope: &Scope, shapes: &Shapes) -> Option<(&'e str, Span)> {
     let Expr::Call(name, args, span) = e else {
         return None;
     };
-    if shapes.fns.contains_key(name) || routes::value_call(name, args, scope, shapes) {
-        return None;
-    }
-    matches!(
-        scope.call_binding(name, *span, shapes),
-        Some((Ref::Action(_) | Ref::Prop(_), Ty::Action(_)))
-    )
-    .then_some((name.as_str(), *span))
+    action_binding(name, args, *span, scope, shapes)?;
+    Some((name, *span))
 }
 
 /// The first call of an action inside `e`, at any depth.

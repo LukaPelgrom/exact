@@ -78,4 +78,12 @@ test "authenticated avatar downloads and renders"
 
 ## 4. Long lists and grids
 
-Consecutive ready replies to a keyed family (`mediaPath(...) for m in rows key=m.id`) coalesce into one commit per wake (up to 32 per batch), settling only the answering members. For large remote galleries where HTTP fan-out dominates, ask one resource per page.
+Exact 2 can commit up to 32 consecutive replies to a keyed resource family
+together when they are ready in the same wake. In this recipe, the module
+runs one `storage.fs.stat` at a time. Even with every thumbnail on disk,
+each cell can wait for the preceding file check.
+
+For a large grid, ask for a page of paths in one resource. Return the
+cached paths together so the grid can show those thumbnails while missing
+files download. Keep the account and asset versions in the page request
+as well as in the cache paths.

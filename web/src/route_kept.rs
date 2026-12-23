@@ -6,7 +6,7 @@ use crate::{
     route_scroll::entry_tabs,
     visit_writes,
 };
-use exact_plan::{ArmsId, Opcode, RegionKind, RegionsId, SlotsId, StrId};
+use exact_plan::{ArmsId, RegionKind, RegionsId, SlotsId, StrId};
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::{
@@ -98,28 +98,10 @@ fn path_frame<'p>(plan: &'p Plan, path: &[ArmsId]) -> Option<(usize, Vec<&'p str
 fn route_guard<'p>(plan: &'p Plan, arm: ArmsId, stack: RegionsId) -> Option<(&'p str, bool)> {
     let region = plan.region(plan.arm(arm).region);
     (region.kind == RegionKind::When).then_some(())?;
-    let code = crate::plan::decode(plan, region.subject).ok()?;
-    let [first, second, third, compare, end] = code.as_array()?;
-    let (item, field, name) = if first.op == Opcode::Str {
-        (second, third, first)
-    } else {
-        (first, second, third)
-    };
-    let scope = Scope::at_arm(plan, region.arm?);
-    (item.op == Opcode::LoadItem
-        && scope.frame_region(item.args[0]) == Some(stack)
-        && field.op == Opcode::Field
-        && field.args[0] == 1
-        && name.op == Opcode::Str
-        && matches!(compare.op, Opcode::Eq | Opcode::Ne)
-        && end.op == Opcode::Return)
-        .then(|| {
-            let yes = region.arms.iter().next() == Some(arm);
-            (
-                plan.str(StrId(name.args[0] as u32)),
-                yes == (compare.op == Opcode::Eq),
-            )
-        })
+    let (depth, name, equal) = crate::plan::visit_comparison(plan, region.subject)?;
+    (Scope::at_arm(plan, region.arm?).frame_region(depth) == Some(stack)).then_some(())?;
+    let yes = region.arms.iter().next() == Some(arm);
+    Some((plan.str(StrId(name as u32)), yes == equal))
 }
 
 fn eligible<'p>(plan: &'p Plan, check_sensitive: bool) -> Result<Vec<OwnSlot<'p>>, String> {

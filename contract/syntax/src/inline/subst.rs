@@ -293,7 +293,13 @@ pub(super) fn subst_expr<T: SubstitutionValue>(e: &Expr, s: &mut Subst<'_, T>) -
             } else {
                 args.iter().map(|a| subst_expr(a, s)).collect()
             };
-            if !s.calls || s.value_only.contains(n) || s.records.contains(n) || s.binds_call(n) {
+            // Named fields belong to a constructor even when an action prop shares its name.
+            if !s.calls
+                || matches!(args.first(), Some(Expr::NamedArg(..)))
+                || s.value_only.contains(n)
+                || s.records.contains(n)
+                || s.binds_call(n)
+            {
                 return Expr::Call(n.clone(), args, *span);
             }
             match s.get(n) {

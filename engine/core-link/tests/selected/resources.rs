@@ -64,7 +64,7 @@ fn a_member_request_selects_its_reconciler() {
     assert!(links.admit(&plan).unwrap().missing.is_empty());
     assert!(exact_core_link::emit(&plan)
         .unwrap()
-        .contains(".with_members()"));
+        .contains(".with_http_members()"));
     links.data = Some(exact_core_plan::READS);
     assert!(links
         .admit(&plan)
@@ -235,4 +235,47 @@ component App:
     }
     plan.refusals.push(plan.refusals[0].clone());
     assert!(plan.validate().is_err());
+}
+
+#[test]
+fn only_app_members_select_the_array_writer() {
+    let family = "  resource files = path(id) for id in ids key=id as shape string";
+    let http = "  resource answers = read(id) for id in ids key=id as shape number";
+    for (resource, calls) in [
+        (http.to_owned(), false),
+        (family.to_owned(), true),
+        (format!("{http}\n{family}"), true),
+    ] {
+        let plan = contract::compile(&format!(
+            r#"source read(id: number) -> number:
+  url "https://requests.example/{{id}}"
+component App:
+  state ids = range(17)
+{resource}
+  view:
+    text "Grid"
+"#
+        ))
+        .unwrap();
+        let emitted = exact_core_link::emit(&plan).unwrap();
+        assert_eq!(emitted.contains(".with_members()"), calls);
+        assert_eq!(emitted.contains(".with_http_members()"), !calls);
+        let mut links = exact_core_link::DYNAMIC.in_column(exact_core_plan::StyleColumn::Web);
+        links.data = Some(const { &exact_core_plan::READS.with_http_members() });
+        assert_eq!(
+            links
+                .admit(&plan)
+                .unwrap()
+                .missing
+                .contains_key("resources.members-unlinked"),
+            calls
+        );
+        if calls {
+            links.data = Some(const { &exact_core_plan::READS.with_members() });
+        }
+        let mut session =
+            exact_core_plan::boot_selected(&plan, 1, Default::default(), "/", 0., links).unwrap();
+        let last = plan.resources.len() - 1;
+        assert_eq!(session.member_call_write(last, &mut String::new()), calls);
+    }
 }

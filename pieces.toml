@@ -386,6 +386,7 @@ grow = [
   [7, "Reads, writes and served collections report the first GraphQL error's own code, with errorCode as the fallback, on every host."],
   [86, "Panes of a split web page keep their identity: one pane root carries the visit, cached panels follow navigation, and a selected tab draws one list."],
   [31, "A web check or build takes the TypeScript compiler, its declarations and esbuild from the pinned toolchain archive, so that neither needs tools on the PATH."],
+  [41, "A menu shown as an automatic popover takes the keyboard focus from its button and closes when Tab leaves it, so that Enter never presses a control the menu covers."],
 ]
 
 [[piece]]
@@ -2324,6 +2325,7 @@ grow = [
   [34, "Android previews use the natural image ratio when a percentage height has no definite basis."],
   [64, "Let a desktop host opt in to checkbox state, symbol colours and sizes, dialog facts, web links and scroll spacing (LLP 1271.000 D1)."],
   [35, "An iOS app can place a live title beside Back, keep it legible as text size changes and group menu actions with symbols, subtitles and accessible names."],
+  [87, "A scrolling grid reuses unchanged thumbnail paths between replies while HTTP-only lists omit the array writer."],
 ]
 
 [[piece]]

@@ -646,8 +646,11 @@ fn link_product<const EMIT: bool>(
         if public_account {
             selectors.push_str(".with_public_account()");
         }
-        if p.resources.iter().any(|r| r.each.len != 0) {
+        let mut families = p.resources.iter().filter(|r| r.each.len != 0);
+        if families.any(|r| p.fetch_named(p.str(r.source)).is_none()) {
             selectors.push_str(".with_members()");
+        } else if has("resources.each") {
+            selectors.push_str(".with_http_members()");
         }
         if !p.resource_pages.is_empty() {
             selectors.push_str(".with_pages()");

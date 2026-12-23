@@ -25,17 +25,10 @@ pub(crate) fn eligible_indices(plan: &Plan, census: &Census) -> Vec<usize> {
         if !row.keep || row.transient || row.placeholder.is_some() || !row.each.is_empty() {
             continue;
         }
-        if crate::resource::sources::platform(plan, row)
-            || crate::world::resource(plan, row)
-            || crate::app_data::esm::resource(plan, row)
-        {
+        if crate::resource::sources::bypasses_request(plan, row) {
             continue;
         }
-        let Some(fetch) = plan
-            .fetches
-            .iter()
-            .find(|f| plan.str(plan.sources[f.source.0 as usize].name) == plan.str(row.source))
-        else {
+        let Some(fetch) = plan.fetch_named(plan.str(row.source)) else {
             continue;
         };
         let forbidden_header = plan.fetch_parts(fetch.headers).any(|(k, v)| {

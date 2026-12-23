@@ -280,6 +280,15 @@ fn entry(js: String, scalar: bool) -> Entry {
 /// Maximum UTF-8 byte length for folding two literal strings at compile time.
 const FOLD_CONCAT_MAX: usize = 256;
 
+fn fold_concat(args: &[Entry]) -> Option<Entry> {
+    let a = args[0].value.as_ref()?.as_str()?;
+    let b = args[1].value.as_ref()?.as_str()?;
+    if a.len().checked_add(b.len())? > FOLD_CONCAT_MAX {
+        return None;
+    }
+    known(Value::str(&format!("{a}{b}")))
+}
+
 /// A value the build knows, printed as its literal.
 fn known(v: Value) -> Option<Entry> {
     let option = matches!(v, Value::Option(_));
@@ -918,10 +927,7 @@ fn lower_checked(
                         let args = crate::app_data::esm::source_arguments(plan, name, &args)?;
                         statements.push_str(&format!("send({id},{},[{args}]);", quote(name)));
                     } else {
-                        let source = plan
-                            .fetches
-                            .iter()
-                            .position(|f| plan.str(plan.sources[f.source.0 as usize].name) == name)
+                        let source = crate::resource::sources::fetch_index(plan, name)
                             .ok_or("mutation needs a declared source")?;
                         statements.push_str(&format!("send({id},{source},[{}]);", args.join(",")));
                     }
@@ -1000,46 +1006,27 @@ fn lower_checked(
                         ..entry(primitive(i.op, &args, scalar), true)
                     })
                 }
-                Opcode::Add
-                | Opcode::Concat
-                | Opcode::Sub
-                | Opcode::Mul
-                | Opcode::Div
-                | Opcode::Rem
-                | Opcode::Lt
-                | Opcode::Le
-                | Opcode::Gt
-                | Opcode::Ge
-                | Opcode::Neg
-                | Opcode::Not => {
-                    let n = primitive_arity(i.op).expect("a primitive expression");
+                op if let Some(n) = primitive_arity(op) => {
                     let mut args = stack.split_off(stack.len().checked_sub(n).ok_or("operands")?);
-                    let join_choices = scope.string_choices && i.op == Opcode::Concat;
-                    let mut value = if join_choices {
-                        for arg in &mut args {
-                            finite_eval::unfold(plan, arg, scope, traps)?;
-                        }
-                        finite_eval::concat_choices(&args[0], &args[1], scope)?
-                            .unwrap_or_else(|| entry(primitive(i.op, &args, true), true))
-                    } else if i.op == Opcode::Concat
-                        && args[0]
-                            .value
-                            .as_ref()
-                            .and_then(Value::as_str)
-                            .zip(args[1].value.as_ref().and_then(Value::as_str))
-                            .is_some_and(|(a, b)| {
-                                a.len()
-                                    .checked_add(b.len())
-                                    .is_some_and(|n| n <= FOLD_CONCAT_MAX)
-                            })
-                    {
-                        let a = args[0].value.as_ref().unwrap().as_str().unwrap();
-                        let b = args[1].value.as_ref().unwrap().as_str().unwrap();
-                        let mut joined = String::with_capacity(a.len() + b.len());
-                        joined.push_str(a);
-                        joined.push_str(b);
-                        known(Value::str(&joined)).unwrap()
-                    } else if scope.string_choices && i.op == Opcode::Not {
+                    let mut value = if op == Opcode::Concat {
+                        let folded = if scope.string_choices {
+                            for arg in &mut args {
+                                finite_eval::unfold(plan, arg, scope, traps)?;
+                            }
+                            finite_eval::concat_choices(&args[0], &args[1], scope)?
+                        } else {
+                            fold_concat(&args)
+                        };
+                        folded.unwrap_or_else(|| {
+                            let mut value = entry(primitive(op, &args, true), true);
+                            if prove_id_text && !scope.string_choices {
+                                let right = args[1].id_text();
+                                value.id_text =
+                                    Some(Box::new(IdText::concat(args[0].id_text(), right)));
+                            }
+                            value
+                        })
+                    } else if scope.string_choices && op == Opcode::Not {
                         match &args[0].negates {
                             Some(positive) => Entry {
                                 condition_key: positive.key.clone(),
@@ -1051,65 +1038,50 @@ fn lower_checked(
                             },
                         }
                     } else {
-                        let mut value = entry(primitive(i.op, &args, true), true);
-                        if prove_id_text && i.op == Opcode::Concat {
-                            let right = args[1].id_text();
-                            value.id_text =
-                                Some(Box::new(IdText::concat(args[0].id_text(), right)));
-                        }
-                        value
+                        entry(primitive(op, &args, true), true)
                     };
-                    let short_operands = args.iter().all(|a| a.scalar_text);
-                    if matches!(
-                        i.op,
-                        Opcode::Add
-                            | Opcode::Sub
-                            | Opcode::Mul
-                            | Opcode::Div
-                            | Opcode::Rem
-                            | Opcode::Neg
-                    ) && short_operands
-                    {
-                        value.scalar_text = true;
-                    } else if matches!(
-                        i.op,
-                        Opcode::Lt | Opcode::Le | Opcode::Gt | Opcode::Ge | Opcode::Not
-                    ) {
-                        value.scalar_text = true;
-                        value.bool_val = true;
-                    }
-                    if i.op == Opcode::Concat {
+                    if op == Opcode::Concat {
                         value.text_bound = args[0]
                             .text_bound
                             .zip(args[1].text_bound)
                             .and_then(|(a, b)| a.checked_add(b));
-                    }
-                    if scope.numeric_style.is_some() && i.op == Opcode::Concat {
-                        value.template = finite_eval::Template::join(&args[0], &args[1]);
-                    }
-                    if scope.credential_alternatives.is_some() && i.op == Opcode::Concat {
-                        value =
-                            alternatives::attach(value, alternatives::concat(&args[0], &args[1]));
-                    }
-                    if ordered
-                        && i.op == Opcode::Concat
-                        && value
-                            .text_bound
-                            .is_none_or(|b| b > exact_plan::strings::MAX_STRING)
-                    {
-                        Helper::CheckedConcat.require(plan);
-                        *traps = true;
-                        value.value = None;
-                        value.js = checked_concat(&args[0].js, &args[1].js);
-                        // An immediate store evaluates its input once, at this point in the turn.
-                        if !ops
-                            .get(at + 1)
-                            .is_some_and(|next| next.op == Opcode::StoreSlot)
-                        {
-                            materialize(format!("c{}", i.pc), &mut value, &mut statements);
+                        if scope.numeric_style.is_some() {
+                            value.template = finite_eval::Template::join(&args[0], &args[1]);
                         }
-                    } else if ordered && matches!(i.op, Opcode::Div | Opcode::Rem) {
-                        materialize(format!("$v{}", i.pc), &mut value, &mut statements);
+                        if scope.credential_alternatives.is_some() {
+                            value = alternatives::attach(
+                                value,
+                                alternatives::concat(&args[0], &args[1]),
+                            );
+                        }
+                        if ordered
+                            && value
+                                .text_bound
+                                .is_none_or(|b| b > exact_plan::strings::MAX_STRING)
+                        {
+                            Helper::CheckedConcat.require(plan);
+                            *traps = true;
+                            value.value = None;
+                            value.js = checked_concat(&args[0].js, &args[1].js);
+                            // An immediate store evaluates its input once, at this point in the turn.
+                            if !ops
+                                .get(at + 1)
+                                .is_some_and(|next| next.op == Opcode::StoreSlot)
+                            {
+                                materialize(format!("c{}", i.pc), &mut value, &mut statements);
+                            }
+                        }
+                    } else if matches!(
+                        op,
+                        Opcode::Lt | Opcode::Le | Opcode::Gt | Opcode::Ge | Opcode::Not
+                    ) {
+                        value.scalar_text = true;
+                        value.bool_val = true;
+                    } else {
+                        value.scalar_text = args.iter().all(|a| a.scalar_text);
+                        if ordered && matches!(op, Opcode::Div | Opcode::Rem) {
+                            materialize(format!("$v{}", i.pc), &mut value, &mut statements);
+                        }
                     }
                     Some(value)
                 }

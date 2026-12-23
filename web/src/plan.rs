@@ -109,6 +109,26 @@ pub(crate) fn decode(
     exact_plan::bytecode::instructions(plan.code(code)).collect()
 }
 
+pub(crate) fn guard_ops(plan: &Plan, code: Code) -> Option<Vec<(Opcode, u64)>> {
+    exact_plan::bytecode::instructions(plan.code(code))
+        .map(|op| op.map(|op| (op.op, op.args[0])))
+        .collect::<Result<_, _>>()
+        .ok()
+}
+
+/// Depth, string index and equality sense of a comparison with an item's name.
+/// The caller checks that the item belongs to the intended visit.
+pub(crate) fn visit_comparison(plan: &Plan, code: Code) -> Option<(u64, u64, bool)> {
+    use Opcode::{Eq, Field, LoadItem, Ne, Return, Str};
+    match guard_ops(plan, code)?.as_slice() {
+        [(LoadItem, depth), (Field, 1), (Str, name), (op @ (Eq | Ne), _), (Return, _)]
+        | [(Str, name), (LoadItem, depth), (Field, 1), (op @ (Eq | Ne), _), (Return, _)] => {
+            Some((*depth, *name, *op == Eq))
+        }
+        _ => None,
+    }
+}
+
 /// Only a single instruction followed by Return is a direct expression.
 pub(crate) fn direct(plan: &RawPlan, code: Code) -> Option<Instruction> {
     let mut ops = exact_plan::bytecode::instructions(plan.code(code));

@@ -227,11 +227,11 @@ pub(crate) fn prelude_encodes(plan: &Plan) -> bool {
         || plan.route_params.iter().any(|p| p.is_query)
         || !plan.redirects.is_empty()
         || crate::route_window::enabled(plan)
-        || plan.routes.iter().filter(|r| !r.notfound && r.tab).count() >= 2
+        || super::tab_contexts(plan)
         || routes.any(|r| r.notfound || parameterized(plan.str(r.pattern)))
 }
 
-pub(super) fn parameterized(pattern: &str) -> bool {
+pub(crate) fn parameterized(pattern: &str) -> bool {
     pattern.split('/').any(|p| p.starts_with(':'))
 }
 

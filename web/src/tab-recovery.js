@@ -62,5 +62,9 @@ new MutationObserver(records=>{
     }
     dirty.forEach(update);
 }).observe(root,{subtree:true,childList:true,attributeFilter:['role','disabled','aria-disabled','inert','open','hidden','tabindex','style','class']});
-root.addEventListener('toggle',e=>e.target.querySelectorAll(groups).forEach(update),true);
+root.addEventListener('toggle',e=>{
+    const dirty=new Set();
+    scan(e.target,dirty);
+    dirty.forEach(update);
+},true);
 root.querySelectorAll(groups).forEach(update);

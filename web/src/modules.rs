@@ -339,15 +339,12 @@ impl Modules {
     }
 
     pub(crate) fn admits_view(&self, plan: &Plan, node: &NodesRow) -> bool {
-        self.enabled()
-            && node.node_type == NodeType::NativeView as u8
-            && native_view_tag(plan, node).is_some_and(|tag| self.views.contains_key(tag))
+        self.view_tag(plan, node).is_some()
     }
 
     pub(crate) fn view_tag<'a>(&self, plan: &'a Plan, node: &NodesRow) -> Option<&'a str> {
-        self.admits_view(plan, node)
-            .then(|| native_view_tag(plan, node))
-            .flatten()
+        self.enabled().then_some(())?;
+        native_view_tag(plan, node).filter(|tag| self.views.contains_key(*tag))
     }
 
     pub(crate) fn has_operation(&self, source: &str) -> bool {
@@ -698,12 +695,7 @@ pub(crate) fn view_row_field(
     let Some(tag) = plan.facts.modules.view_tag(plan, node) else {
         return Ok(String::new());
     };
-    let props_binding = node.bindings.iter().find_map(|id| {
-        let b = plan.binding(id);
-        (b.kind == exact_plan::BindingKind::Prop
-            && b.id == exact_kernel_style::PropId::NativeViewProps as u16)
-            .then_some(b)
-    });
+    let props_binding = crate::plan::first_prop(plan, node, PropId::NativeViewProps);
     let props_js = match props_binding {
         Some(b) => crate::expr::dataset::collect_native_props(plan, b.expr, scope)?,
         None => "{}".into(),

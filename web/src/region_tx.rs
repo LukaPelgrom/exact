@@ -418,7 +418,7 @@ fn split_tx(
         selected_plan.facts.route_arms = Some(arms);
         selected_plan.facts.tx_split = true;
         selected_plan.facts.release_single_session = true;
-        selected_plan.facts.authored_tab_keys = tabs.authored.clone();
+        selected_plan.facts.authored_tab_keys = tabs.marks(all_tabs.script);
         crate::bindings::share_graph(plan, &selected_plan);
         selected_plan.facts.flat_view.set(flat);
         selected_plan.facts.tx_constant_derives = constant_derives(&selected_plan, &runner);

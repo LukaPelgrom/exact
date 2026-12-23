@@ -1,5 +1,6 @@
 use std::{borrow::Cow, collections::BTreeMap, path::Path};
 
+use contract_syntax::Span;
 use exact_diag::{Diagnostic, Range};
 use serde::{Deserialize, Serialize};
 
@@ -31,10 +32,22 @@ pub(crate) fn range(map: &contract::SourceMap, node: usize, app: &Path) -> Resul
 }
 
 fn node_span(map: &contract::SourceMap, node: usize) -> Result<(&Path, [u32; 4]), String> {
-    let (file, (first, last)) = map
+    let (file, spans) = map
         .node(node)
         .ok_or_else(|| format!("Node {node} has no compiler source range"))?;
-    Ok((file, [first.line, first.col, last.line, last.end_col]))
+    Ok((file, coordinates(spans)))
+}
+
+fn coordinates((first, last): (Span, Span)) -> [u32; 4] {
+    [first.line, first.col, last.line, last.end_col]
+}
+
+pub(crate) fn span(
+    map: &contract::SourceMap,
+    (file, at): (&Path, Span),
+    app: &Path,
+) -> Result<Range, String> {
+    location(map, file, coordinates((at, at)), app)
 }
 
 pub(crate) fn write(
@@ -43,14 +56,8 @@ pub(crate) fn write(
     pc: usize,
     app: &Path,
 ) -> Option<Range> {
-    let (file, (first, last)) = map.write(((action as u64) << 32) | pc as u64)?;
-    location(
-        map,
-        file,
-        [first.line, first.col, last.line, last.end_col],
-        app,
-    )
-    .ok()
+    let (file, spans) = map.write(((action as u64) << 32) | pc as u64)?;
+    location(map, file, coordinates(spans), app).ok()
 }
 
 pub(crate) fn declared(
@@ -58,9 +65,7 @@ pub(crate) fn declared(
     name: &str,
     app: &Path,
 ) -> Result<Option<Range>, String> {
-    map.declared(name)
-        .map(|(file, s)| location(map, file, [s.line, s.col, s.line, s.end_col], app))
-        .transpose()
+    map.declared(name).map(|at| span(map, at, app)).transpose()
 }
 
 pub(crate) fn binding<'a>(
@@ -84,14 +89,7 @@ pub(crate) fn command(
     pc: usize,
     app: &Path,
 ) -> Option<Range> {
-    let (file, span) = map.command(action, pc)?;
-    location(
-        map,
-        file,
-        [span.line, span.col, span.line, span.end_col],
-        app,
-    )
-    .ok()
+    span(map, map.command(action, pc)?, app).ok()
 }
 
 /// One-based `[line, col, end_line, end_col]` of `file` as bytes, the end exclusive.

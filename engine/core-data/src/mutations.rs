@@ -221,9 +221,15 @@ impl<const F: usize> MutationChanges<F> {
 
     /// Each unsettled send is a writer of its declared refresh targets. A
     /// failure reconciles only targets whose last writer has gone.
-    fn adjust_refreshes<const S: bool, const C: bool, const M: bool, const P: bool>(
+    fn adjust_refreshes<
+        const S: bool,
+        const C: bool,
+        const M: bool,
+        const P: bool,
+        const W: usize,
+    >(
         &mut self,
-        data: &Data<S, C, M, P, F>,
+        data: &Data<S, C, M, P, F, W>,
         plan: &Plan,
         index: usize,
         delta: isize,
@@ -254,7 +260,8 @@ impl<
         const MEMBERS: bool,
         const PAGINATED: bool,
         const F: usize,
-    > Data<SENDS, CALLS, MEMBERS, PAGINATED, F>
+        const W: usize,
+    > Data<SENDS, CALLS, MEMBERS, PAGINATED, F, W>
 {
     fn staged<'r>(
         &self,
@@ -506,9 +513,9 @@ impl<
 impl<const F: usize> MutationChanges<F> {
     /// A send starts: it is released, or, when its request cannot be assembled, it is a
     /// writer that ends failed in this turn, as a failed reply would end it.
-    fn start<const S: bool, const C: bool, const M: bool, const P: bool>(
+    fn start<const S: bool, const C: bool, const M: bool, const P: bool, const W: usize>(
         &mut self,
-        data: &Data<S, C, M, P, F>,
+        data: &Data<S, C, M, P, F, W>,
         plan: &Plan,
         index: usize,
         candidate: &mut Mutation<F>,

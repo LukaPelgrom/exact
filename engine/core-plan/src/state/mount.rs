@@ -192,7 +192,9 @@ fn stateful<const DATA: bool, const SELECT: u32, const CARRY: bool>(
     let mutations = delivered::mutations::<DATA, SELECT>(p);
     let (root_order, dependent_joins) = crate::code::derive_order::<DATA, SELECT>(
         p,
-        DATA && links.data.is_some_and(|d| d.members)
+        DATA && links
+            .data
+            .is_some_and(|d| d.members != exact_core_data::Members::None)
             && used.get("resources.each").is_some_and(|&n| n > 1),
     )?;
     // Owned slots live in their instances. A settled derive defines one cell

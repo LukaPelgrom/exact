@@ -117,20 +117,11 @@ pub(crate) fn handler_body(
     (body, captures_row)
 }
 
-fn handler_roots(plan: &Plan, include: impl Fn(EventKind) -> bool) -> Vec<Code> {
-    plan.view_handlers()
-        .filter(|h| include(h.event))
-        .map(|h| h.action)
-        .chain(plan.component_use_actions.iter().map(|a| a.target))
-        .map(|id| plan.action(id).body)
-        .collect()
-}
-
 fn command_roots(plan: &Plan) -> Vec<Code> {
     if plan.facts.cold_region.is_some() {
         return crate::regions::codes(plan);
     }
-    let mut roots = handler_roots(plan, |_| true);
+    let mut roots = crate::active::handler_roots(plan, |_| true);
     let replies = plan.mutations.iter().filter_map(|m| m.then);
     let timers = plan.timers.iter().map(|t| t.action);
     let actions = replies.chain(timers).chain(plan.facts.replies.actions());
@@ -162,33 +153,21 @@ pub(crate) fn selected<'a>(plan: &'a Plan) -> &'a Selection {
             plan.view_bindings(),
             exact_kernel_style::PropId::ContextPopover,
         );
-        seen.focus = seen.context || plan.facts.mounted_refs;
-        seen.browser = seen.focus;
         for instruction in crate::active::walk(plan, roots) {
-            if instruction.op == Opcode::Command
-                && instruction.args[1] == 7
-                && plan.str(exact_plan::StrId(instruction.args[0] as u32)) == "scrollIntoView"
-            {
-                seen.seek = true;
-            }
             if instruction.op == Opcode::Call {
                 use exact_plan::Stdlib;
                 match Stdlib::from_wire(instruction.args[0] as u8) {
                     Some(Stdlib::Frame | Stdlib::Measure) => seen.geometry = true,
                     Some(Stdlib::RangeFrame) => seen.range = true,
-                    Some(Stdlib::QuerySelectorAll) => {
-                        seen.browser = true;
-                        continue;
-                    }
-                    _ => continue,
+                    Some(Stdlib::QuerySelectorAll) => seen.browser = true,
+                    _ => {}
                 }
-                seen.focus = true;
-                seen.browser = true;
             }
             if instruction.op != Opcode::Command {
                 continue;
             }
             let name = plan.str(exact_plan::StrId(instruction.args[0] as u32));
+            seen.seek |= instruction.args[1] == 7 && name == "scrollIntoView";
             match name {
                 "setMode" => seen.window = true,
                 "setScheme" => seen.scheme = true,
@@ -207,7 +186,6 @@ pub(crate) fn selected<'a>(plan: &'a Plan) -> &'a Selection {
                         matches!(name, "scrollBy" | "setSelectionRange" | "showPicker");
                     seen.outbound |= matches!(name, "openURL" | "share");
                     seen.field_command |= matches!(name, "format" | "setRangeText");
-                    seen.focus |= seen.popover || seen.element_command || seen.field_command;
                     seen.dialog |=
                         !plan.facts.mounted_refs && matches!(name, "showModal" | "close");
                     seen.close_dialog |= name == "close";
@@ -221,6 +199,14 @@ pub(crate) fn selected<'a>(plan: &'a Plan) -> &'a Selection {
                 }
             }
         }
+        seen.focus |= seen.context
+            || plan.facts.mounted_refs
+            || seen.geometry
+            || seen.range
+            || seen.popover
+            || seen.element_command
+            || seen.field_command;
+        seen.browser |= seen.focus;
         if plan.router.is_some() && (seen.dialog || seen.open_window) {
             let fields = |e| matches!(e, EventKind::Blur | EventKind::Change);
             for command in routed_commands(plan, fields) {
@@ -232,8 +218,9 @@ pub(crate) fn selected<'a>(plan: &'a Plan) -> &'a Selection {
                     .any(|name| name == "openWindow");
             }
         }
-        let sync_handler_codes =
-            handler_roots(plan, |e| matches!(e, EventKind::Press | EventKind::Submit));
+        let sync_handler_codes = crate::active::handler_roots(plan, |e| {
+            matches!(e, EventKind::Press | EventKind::Submit)
+        });
         seen.activation_gated_handler = reached(plan, sync_handler_codes).any(|name| {
             !matches!(
                 name,

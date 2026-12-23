@@ -775,7 +775,7 @@ pub(crate) fn wire_transport(
         (carrier.as_str(), "", "entry.controller.abort();")
     };
     let mut source = source.to_owned();
-    for (anchor, content) in [
+    source.patch_all(&[
         ("/*request.factory*/", prepare.as_str()),
         ("/*request.encode*/", encode),
         ("/*request.transport*/", direct),
@@ -783,9 +783,7 @@ pub(crate) fn wire_transport(
         ("/*request.grant*/", grant),
         ("/*request.send*/", &send),
         ("/*request.decode*/", decode.as_str()),
-    ] {
-        source.patch(anchor, content)?;
-    }
+    ])?;
     const RETIRE: &str = "entry.controller/*request.retire*/.abort();";
     if source.matches(RETIRE).count() != 2 {
         return Err("Restore both request retirement hooks".into());

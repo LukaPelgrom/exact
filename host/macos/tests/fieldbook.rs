@@ -163,6 +163,12 @@ fn fieldbook_app_declares_the_workspace_and_receives_storage_calls() {
     config.validate_workspace(plan).unwrap();
     assert_eq!(config.store_sources.len(), 6);
     assert!(!config.store_sources.iter().any(|s| s == "writingStats"));
+}
+
+#[test]
+fn the_typescript_source_is_admitted_with_the_pinned_tools() {
+    let app = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../apps/fieldbook");
+    let plan = FIELDBOOK.0.as_ref();
     let admitted = exact_macos::admit_plan(plan, &app, false);
     if exact_js_ts_build::Tools::resolve().is_ok() {
         admitted.unwrap();
@@ -388,6 +394,11 @@ fn edit_save_recover_a_stale_draft_and_reopen_through_the_real_contract() {
     reopened.event("delete-btn", None);
     reopened.event("delete-confirm-btn", None);
     assert_eq!(page(&mut reopened.store, "", 0, 0.)[2], Number(1.));
+}
+
+#[test]
+fn library_pages_search_and_edit_without_truncation() {
+    check_library(2);
 }
 
 #[test]

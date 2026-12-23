@@ -2,7 +2,11 @@
 fn appending_tab_keys_does_not_double_a_large_document() {
     let size = 256 * 1024;
     let mut html = vec![b'x'; size];
-    crate::tab_keys::emit(&mut html, None, crate::tab_keys::Script::Tabs);
+    let script = crate::tab_keys::Script {
+        keys: Some(crate::tab_keys::Keys::Tabs),
+        menu: false,
+    };
+    crate::tab_keys::emit(&mut html, None, script);
     html.extend_from_slice(super::DOCUMENT_END.as_bytes());
     assert!(html.capacity() < 2 * size);
 }

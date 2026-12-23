@@ -97,9 +97,9 @@ fn appkit_samples_only_live_mounts_and_owning_clips() {
     std::fs::write(
         &source,
         [
-            include_str!("../swift/GeometryObservers.swift"),
+            include_str!("../../swift/GeometryObservers.swift"),
             &bridge,
-            include_str!("GeometryObservers.swift"),
+            include_str!("../GeometryObservers.swift"),
         ]
         .join("\n"),
     )

@@ -3,7 +3,26 @@ use exact_macos::{admit_plan, build::compile_app_plan};
 use std::{fs, path::Path};
 
 #[test]
-fn seeded_ibex_admission_requires_compilable_code_and_an_unambiguous_carrier() {
+fn seeded_ibex_admission_refuses_a_missing_or_ambiguous_carrier() {
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../apps/web-fixture/data");
+    let (plan, _) = compile_app_plan(&fixture).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let refusal = |origin| {
+        let refusals = admit_plan(&plan, dir.path(), origin).unwrap_err();
+        refusals[0].message.clone()
+    };
+    assert!(refusal(false).contains("Missing app.ts for countLetters"));
+    fs::copy(fixture.join("app.ts"), dir.path().join("app.ts")).unwrap();
+    assert!(refusal(true).contains("Origin collections cannot run an app.ts"));
+    let settings = r#"{"host":{"macos":{"store":true}}}"#;
+    fs::write(dir.path().join("app.json"), settings).unwrap();
+    assert!(refusal(false).contains("requires store.rs"));
+    fs::write(dir.path().join("store.rs"), "").unwrap();
+    assert!(refusal(false).contains("host.macos.storeSources"));
+}
+
+#[test]
+fn seeded_ibex_admission_requires_compilable_code() {
     let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../apps/web-fixture/data");
     let (plan, _) = compile_app_plan(&fixture).unwrap();
     if !has_ts_tools() {
@@ -14,7 +33,6 @@ fn seeded_ibex_admission_requires_compilable_code_and_an_unambiguous_carrier() {
     admit_plan(&plan, &fixture, false).expect("accept app.ts data fixture");
     let dir = tempfile::tempdir().unwrap();
     let check = || admit_plan(&plan, dir.path(), false);
-    assert!(check().is_err(), "do not launch with unanswered calls");
     let src = dir.path().join("app.ts");
     fs::write(&src, "export function countLetters(").unwrap();
     assert!(check().is_err());
@@ -22,13 +40,6 @@ fn seeded_ibex_admission_requires_compilable_code_and_an_unambiguous_carrier() {
     assert!(check().unwrap_err()[0].message.contains("countLetters"));
     fs::copy(fixture.join("app.ts"), &src).unwrap();
     check().unwrap();
-    assert!(admit_plan(&plan, dir.path(), true).is_err());
-    fs::write(
-        dir.path().join("app.json"),
-        r#"{"host":{"macos":{"store":true}}}"#,
-    )
-    .unwrap();
-    assert!(check().is_err());
 }
 
 #[test]
@@ -235,21 +246,20 @@ fn seeded_store_package_must_be_the_apps_own_library() {
     assert!(check().unwrap_err()[0].message.contains("library"));
 }
 
-#[test]
-fn seeded_mixed_store_and_typescript_must_partition_the_plan() {
-    let root = tempfile::tempdir().unwrap();
-    let app = root.path();
-    let plan = contract::compile(
-        r#"component App:
+const MIXED: &str = r#"component App:
   resource read = loadNote() as shape string
   resource count = countLetters("word") as shape number
   view:
     column:
       text read
       text `${count}`
-"#,
-    )
-    .unwrap();
+"#;
+
+#[test]
+fn seeded_store_sources_must_partition_the_plan() {
+    let root = tempfile::tempdir().unwrap();
+    let app = root.path();
+    let plan = contract::compile(MIXED).unwrap();
     let mut config = exact_macos::MacosAppConfig::defaults_for("letters");
     config.store = true;
     let build = |config: &exact_macos::MacosAppConfig| {
@@ -259,20 +269,35 @@ fn seeded_mixed_store_and_typescript_must_partition_the_plan() {
     assert_eq!(build(&config).unwrap(), None);
     config.store_sources = vec!["loadNote".to_owned()];
     assert!(build(&config).unwrap_err().contains("countLetters"));
+    fs::write(app.join("app.ts"), "").unwrap();
+    for invalid in [vec![], vec!["wrong"], vec!["loadNote", "countLetters"]] {
+        let mut bad = config.clone();
+        bad.store_sources = invalid.into_iter().map(String::from).collect();
+        assert!(build(&bad).unwrap_err().contains("storeSources"));
+    }
+}
+
+#[test]
+fn seeded_mixed_store_and_typescript_must_partition_the_plan() {
+    if !has_ts_tools() {
+        return;
+    }
+    let root = tempfile::tempdir().unwrap();
+    let app = root.path();
+    let plan = contract::compile(MIXED).unwrap();
+    let mut config = exact_macos::MacosAppConfig::defaults_for("letters");
+    config.store = true;
+    config.store_sources = vec!["loadNote".to_owned()];
+    let build = |config: &exact_macos::MacosAppConfig| {
+        exact_macos::calls::compile(&plan, app, config, false, true)
+    };
+    fs::write(app.join("store.rs"), "").unwrap();
     let ts = app.join("app.ts");
     fs::write(
         &ts,
         "export function countLetters(text: string) { return text.length; }",
     )
     .unwrap();
-    for invalid in [vec![], vec!["wrong"], vec!["loadNote", "countLetters"]] {
-        let mut bad = config.clone();
-        bad.store_sources = invalid.into_iter().map(String::from).collect();
-        assert!(build(&bad).unwrap_err().contains("storeSources"));
-    }
-    if !has_ts_tools() {
-        return;
-    }
     assert_eq!(evaluate(&plan, build(&config).unwrap().unwrap()), 5.);
     fs::write(
         &ts,

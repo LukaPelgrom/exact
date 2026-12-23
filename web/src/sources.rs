@@ -76,7 +76,7 @@ pub(crate) fn extended(plan: &Plan) -> bool {
                     && plan.type_(r.ty).kind == TypeKind::Record)
         })
         || plan.mutations.iter().any(|m| rich(plan, m.ty))
-        || plan.fetches.iter().any(|f| !plan.str(f.pointer).is_empty())
+        || has_pointers(plan)
 }
 pub(crate) fn has_record(plan: &Plan) -> bool {
     let record = |mut ty| {
@@ -306,7 +306,7 @@ fn spent(
         "}return verdict;"
     };
     let normal_release = format!("{clock}release();scan(true);verdict='Accepted';");
-    for (from, to) in [
+    runtime.patch_all(&[
         (normal_release.as_str(), release.as_str()),
         ("forced.clear();scan(false);verdict=", on_refusal.as_str()),
         ("}schedule();return verdict;", end),
@@ -320,9 +320,7 @@ fn spent(
                 "failedTurn(entry,turn.error)"
             },
         ),
-    ] {
-        runtime.patch(from, to)?;
-    }
+    ])?;
     // The failed mark is the starting state for the recovery turn.
     if keyed(plan) {
         runtime.push_str("function failedTurn(apply,row){");
@@ -392,36 +390,39 @@ fn spent(
 
 pub(crate) const GATES_END: &str = "/*resource.gates.end*/";
 
+pub(crate) fn bypasses_request(plan: &Plan, row: &exact_plan::ResourcesRow) -> bool {
+    platform(plan, row)
+        || crate::world::resource(plan, row)
+        || crate::app_data::esm::resource(plan, row)
+}
+
 pub(crate) fn request_mount(template: &str, plan: &Plan) -> Checked<String> {
     let requests = !plan.mutations.is_empty()
-        || plan.resources.iter().any(|row| {
-            !platform(plan, row)
-                && !crate::world::resource(plan, row)
-                && !crate::app_data::esm::resource(plan, row)
-        });
+        || plan
+            .resources
+            .iter()
+            .any(|row| !bypasses_request(plan, row));
     let admission = pick(requests, "if(!r.isConnected)return 'OwnerGone';");
-    let mounted = replace_once(template, "/*resource.mount*/", admission)?;
+    let mut runtime = replace_once(template, "/*resource.mount*/", admission)?;
     if plan.fetches.is_empty() || !reads_failure(plan) {
-        return Ok(mounted);
+        return Ok(runtime);
     }
 
     let fallback = !plan.refusals.is_empty();
-    let mut runtime = if template.contains("/*request.decode*/") {
+    if template.contains("/*request.decode*/") {
         let arg = if fallback { ",source" } else { "" };
         let message = "source+': HTTP '+reply.status+' from '+origin";
-        replace_once(
-            &mounted,
+        runtime.patch(
             &format!("['error',{message},'']"),
             &format!("httpFailure(reply.body,{message}{arg})"),
-        )?
+        )?;
     } else {
         let arg = if fallback { ",resource.source" } else { "" };
-        replace_once(
-            &mounted,
+        runtime.patch(
             "resource.failure=kind?",
             &format!("resource.failure=kind==='Status'&&!reply.kind?httpFailure(reply.body,''{arg}):kind?"),
-        )?
-    };
+        )?;
+    }
     if fallback {
         use std::fmt::Write;
         runtime.push_str("const refusalFields={__proto__:null");
@@ -458,11 +459,9 @@ fn reads_failure(plan: &Plan) -> bool {
 
 fn replace_section(runtime: &mut String, from: &str, to: &str, body: &str) -> Checked<()> {
     let once = |hook: &str| {
-        let mut found = runtime.match_indices(hook);
-        match (found.next(), found.next()) {
-            (Some((at, _)), None) => Ok(at),
-            _ => Err(format!("source hook must match exactly once: {hook}")),
-        }
+        crate::events::unique_hook(runtime, hook)
+            .map(|range| range.start)
+            .map_err(|_| format!("source hook must match exactly once: {hook}"))
     };
     let (start, end) = (once(from)?, once(to)?);
     if start >= end {
@@ -472,7 +471,7 @@ fn replace_section(runtime: &mut String, from: &str, to: &str, body: &str) -> Ch
     Ok(())
 }
 
-fn scalar_gate_rows(plan: &Plan, runtime: &str) -> Checked<String> {
+fn scalar_gate_rows(plan: &Plan, runtime: impl Into<String>) -> Checked<String> {
     let mut transition = String::new();
     let mut request = String::new();
     if platforms(plan) {
@@ -490,8 +489,10 @@ fn scalar_gate_rows(plan: &Plan, runtime: &str) -> Checked<String> {
         );
         request.push_str("if(r.appEsm)return;");
     }
-    let runtime = replace_once(runtime, "/*gates.transition*/", &transition)?;
-    replace_once(&runtime, "/*gates.request*/", &request)
+    let mut runtime = runtime.into();
+    runtime.patch("/*gates.transition*/", &transition)?;
+    runtime.patch("/*gates.request*/", &request)?;
+    Ok(runtime)
 }
 
 pub(crate) fn read_only(plan: &Plan) -> bool {
@@ -571,7 +572,7 @@ pub(crate) fn wire(
         }
         replace_section(&mut runtime, head, GATES_END, &gates)?;
     } else {
-        runtime = scalar_gate_rows(plan, &runtime)?;
+        runtime = scalar_gate_rows(plan, runtime)?;
     }
     runtime = platform_wire(plan, runtime)?;
     if routed_reads {

@@ -2,7 +2,7 @@
 use crate::control_emission::{choose, pick};
 use crate::events::Template;
 use crate::{active, plan::Plan, route_scroll};
-use exact_plan::{bytecode::Instruction, Opcode, Operand, Stdlib};
+use exact_plan::{bytecode::Instruction, Opcode, Stdlib};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Drawing arguments participate in binding dependencies. The delivery and
@@ -363,7 +363,7 @@ pub(crate) fn is_unconditional_static_keep(plan: &Plan, id: usize) -> bool {
 pub(crate) fn needs_live_input(ins: &Instruction) -> bool {
     ins.op == Opcode::LoadSlot
         || active::reads_mutation(ins.op)
-        || ins.op.operands().contains(&Operand::Idx("resources"))
+        || active::uses_resource(ins.op)
         || (ins.op == Opcode::Call
             && Stdlib::from_wire(ins.args[0] as u8).is_some_and(active::reads_host_or_url))
 }
@@ -534,12 +534,9 @@ pub(crate) fn cold_nav_core(plan: &Plan, full_session: &str) -> Result<String, S
     let paint = pick(plan.facts.route_blur.get(), "routePaint();");
     let expanded = crate::routes::expanded(plan);
     let tabs_helpers = if expanded {
-        let idx_entries: Vec<_> = plan
-            .routes
-            .iter()
-            .filter(|r| !r.notfound && r.parent.is_none())
+        let idx_entries: Vec<_> = crate::routes::roots(plan)
             .enumerate()
-            .map(|(i, r)| format!("{}:{i}", crate::resource::quote(plan.str(r.name))))
+            .map(|(i, (_, r))| format!("{}:{i}", crate::resource::quote(plan.str(r.name))))
             .collect();
         format!(
             "const routeTabIndex={{{}}};\
@@ -609,22 +606,13 @@ pub(crate) fn cold_nav_init(
     let param_names = crate::routes::codec::CodecSpec::from_plan(plan).param_names();
     let empty_params = serde_json::to_string(&vec![""; param_names.len()]).unwrap();
     let target_params = cold_visit_params(plan, url, &param_names);
-    let tabs = plan
-        .routes
-        .iter()
-        .enumerate()
-        .filter(|(_, r)| !r.notfound && r.parent.is_none());
+    let tabs = crate::routes::roots(plan);
     let (first_root, _) = tabs.clone().next().ok_or("defer_nav: missing root route")?;
     let mut chain = vec![target_idx];
-    let mut cur = &plan.routes[target_idx];
-    if cur.notfound {
+    if plan.routes[target_idx].notfound {
         chain.push(first_root);
     } else {
-        while let Some(parent_id) = cur.parent {
-            let p = parent_id.0 as usize;
-            chain.push(p);
-            cur = &plan.routes[p];
-        }
+        chain.extend(crate::routes::declared_ancestors(plan, target_idx));
     }
     chain.reverse();
     let root_idx = chain[0];
@@ -859,16 +847,7 @@ pub(crate) fn prune_constant_record_fields(
     }
     let mut queue = crate::regions::codes(plan);
     queue.extend(plan.slots.iter().map(|s| s.init));
-    queue.extend(
-        plan.mutations
-            .iter()
-            .filter_map(|m| m.then)
-            .map(|a| plan.action(a).body),
-    );
-    for r in &plan.resources {
-        queue.extend(active::resource_inputs(plan, r));
-    }
-    queue.extend(plan.all_timer_codes());
+    active::extend_async_inputs(plan, &mut queue);
     for d in &plan.derives {
         if d.owner.is_none() && crate::derive::validation_candidate(plan, d.body) {
             queue.push(d.body);
@@ -947,25 +926,20 @@ struct RouteRequests {
 
 /// Include sends reached transitively through mutation handlers.
 fn route_requests(plan: &Plan) -> RouteRequests {
-    let mut queue = crate::regions::codes_with_timer_actions(plan);
     let mut reached = RouteRequests::default();
-    while !queue.is_empty() {
-        for ins in active::walk(plan, std::mem::take(&mut queue)) {
-            if ins.op != Opcode::Send {
-                continue;
-            }
+    let roots = crate::regions::codes_with_timer_actions(plan);
+    active::visit(plan, roots, |ops, pending| {
+        for ins in ops.iter().filter(|i| i.op == Opcode::Send) {
             let m = ins.args[0] as usize;
             let name = plan.str(exact_plan::StrId(ins.args[1] as u32));
             if let Some(index) = crate::resource::sources::fetch_index(plan, name) {
                 reached.fetches.insert(index);
             }
             if reached.mutations.insert(m) {
-                if let Some(id) = plan.mutations[m].then {
-                    queue.push(plan.action(id).body);
-                }
+                pending.extend(plan.mutations[m].then.map(|id| plan.action(id).body));
             }
         }
-    }
+    });
     reached
 }
 

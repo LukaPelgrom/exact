@@ -144,11 +144,7 @@ fn written_out(plan: &Plan, code: Code) -> Vec<(Opcode, u64)> {
 }
 
 pub(super) fn direct_name_guard<'a>(plan: &'a Plan<'_>, code: Code) -> Option<&'a str> {
-    let ops = exact_plan::bytecode::instructions(plan.code(code))
-        .map(|op| op.map(|op| (op.op, op.args[0])))
-        .collect::<Result<Vec<_>, _>>()
-        .ok()?;
-    guarded_name(plan, &ops)
+    guarded_name(plan, &crate::plan::guard_ops(plan, code)?)
 }
 
 /// The route name that a guard compares with the current one.

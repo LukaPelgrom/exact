@@ -3,7 +3,7 @@
 //! Keeps `session.rs` under the 1,500-line file cap while reusing LLP 1214.000
 //! per-player gesture leases, CoW-atomic `admit_events` rollback, and failure honesty.
 
-use crate::session::{make_pointer, ActivePointer, PlaytestSession};
+use crate::session::{make_pointer, PlaytestSession};
 use crate::types::{PlaytestAdapter, PlaytestError};
 use exact_game_core::{Game, InputEvent, InputKind, Owner, Player, PointerPhase, Tick, ViewId};
 
@@ -139,14 +139,6 @@ impl<G: Game, A: PlaytestAdapter<G>> PlaytestSession<G, A> {
         if release {
             self.finish_self_completing_gesture(player, gid.as_deref());
         } else {
-            self.active_pointers.insert(
-                (player.0, view.0),
-                ActivePointer {
-                    pos_px: to_px,
-                    view_size_px,
-                    scale,
-                },
-            );
             self.record_pointer_hold(player, gid.as_deref(), view);
         }
         Ok(())
@@ -229,14 +221,6 @@ impl<G: Game, A: PlaytestAdapter<G>> PlaytestSession<G, A> {
         if release {
             self.finish_self_completing_gesture(player, gid.as_deref());
         } else {
-            self.active_pointers.insert(
-                (player.0, view.0),
-                ActivePointer {
-                    pos_px: to_px,
-                    view_size_px,
-                    scale,
-                },
-            );
             self.record_pointer_hold(player, gid.as_deref(), view);
         }
         Ok(())
@@ -298,14 +282,6 @@ impl<G: Game, A: PlaytestAdapter<G>> PlaytestSession<G, A> {
         if release {
             self.finish_self_completing_gesture(player, gid.as_deref());
         } else {
-            self.active_pointers.insert(
-                (player.0, view.0),
-                ActivePointer {
-                    pos_px: at_px,
-                    view_size_px,
-                    scale,
-                },
-            );
             self.record_pointer_hold(player, gid.as_deref(), view);
         }
         Ok(())

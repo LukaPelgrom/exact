@@ -10,19 +10,13 @@ use crate::types::{
     DEFAULT_MAX_STEP_BUDGET, MAX_CHECKPOINTS, MAX_EVENTS_RETAINED,
 };
 use exact_game_core::{
-    data, Checkpoint, Delivery, Game, Identity, InputEvent, Player, Policy, Settings, Sim, Tick,
+    data, Checkpoint, Delivery, Game, Identity, InputEvent, InputKind, Player, Pointer,
+    PointerPhase, Policy, Settings, Sim, Tick,
 };
-use exact_game_data::OrderedMap;
+use exact_game_data::{shared_sort_by_key, OrderedMap};
 use std::collections::{BTreeMap, BTreeSet};
 use std::marker::PhantomData;
 use std::rc::Rc;
-
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub(crate) struct ActivePointer {
-    pub(crate) pos_px: [f32; 2],
-    pub(crate) view_size_px: [u32; 2],
-    pub(crate) scale: f32,
-}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct GestureLease {
@@ -63,7 +57,8 @@ struct CheckpointSlot<A> {
     settings: Settings,
     input_log: Rc<InputLog>,
     total_ticks_run: u64,
-    active_pointers: BTreeMap<(u8, u32), ActivePointer>,
+    active_pointers: BTreeMap<(u8, u32), Pointer>,
+    later_input: Rc<Vec<InputEvent>>,
     active_gestures: BTreeMap<u8, GestureLease>,
     retired_gestures: Vec<String>,
 }
@@ -86,7 +81,11 @@ pub struct PlaytestSession<G: Game, A: PlaytestAdapter<G>> {
     dropped_events: u64,
     last_observed_facts: Option<(Tick, OrderedMap<String, FactValue>)>,
     checkpoints: OrderedMap<String, CheckpointSlot<A>>,
-    pub(crate) active_pointers: BTreeMap<(u8, u32), ActivePointer>,
+    /// The last sample given to the simulation for each pointer that is down.
+    active_pointers: BTreeMap<(u8, u32), Pointer>,
+    /// Gestures in tick order, shared with checkpoints. The simulation tick
+    /// marks our place so stepping never copies the rest of a gesture.
+    pub(crate) later_input: Rc<Vec<InputEvent>>,
     active_gestures: BTreeMap<u8, GestureLease>,
     retired_gestures: Vec<String>,
     look_provider: Option<Box<dyn LookProvider>>,
@@ -130,6 +129,7 @@ impl<G: Game, A: PlaytestAdapter<G>> PlaytestSession<G, A> {
             last_observed_facts: None,
             checkpoints: OrderedMap::new(),
             active_pointers: BTreeMap::new(),
+            later_input: Rc::default(),
             active_gestures: BTreeMap::new(),
             retired_gestures: Vec::new(),
             look_provider: None,
@@ -334,6 +334,7 @@ impl<G: Game, A: PlaytestAdapter<G>> PlaytestSession<G, A> {
 
     fn step_one_tick(&mut self) -> Vec<String> {
         self.sim.step(1);
+        self.admit_due_input();
         self.total_ticks_run = self.total_ticks_run.saturating_add(1);
         self.looks_dirty = true;
         let now_tick = self.sim.tick();
@@ -354,7 +355,10 @@ impl<G: Game, A: PlaytestAdapter<G>> PlaytestSession<G, A> {
         tick_events
     }
 
-    pub(crate) fn admit_events(&mut self, events: Vec<InputEvent>) -> Result<(), PlaytestError> {
+    pub(crate) fn admit_events(
+        &mut self,
+        mut events: Vec<InputEvent>,
+    ) -> Result<(), PlaytestError> {
         if events.is_empty() {
             return Ok(());
         }
@@ -371,24 +375,92 @@ impl<G: Game, A: PlaytestAdapter<G>> PlaytestSession<G, A> {
                     "seeded mid-sequence admit refusal at event {_idx}"
                 )));
             }
+            if event.at > enqueue {
+                continue;
+            }
             if let Err(e) = self.sim.input(event.clone()) {
                 let _ = self.sim.restore(&cp);
                 self.looks_dirty = true;
                 return Err(PlaytestError::InputRefused(format!("{e:?}")));
             }
         }
-        let inputs = events
-            .into_iter()
-            .map(|event| RecordedInput { enqueue, event });
+        // Each gesture is built in tick order. Publish its log and queue only
+        // after the whole request has passed admission.
+        let due = events.partition_point(|event| event.at <= enqueue);
+        for event in events.drain(..due) {
+            self.record_input(event);
+        }
+        if let Some(first) = events.first() {
+            let queue = Rc::make_mut(&mut self.later_input);
+            let past = queue.partition_point(|event| event.at <= enqueue);
+            queue.drain(..past);
+            let overlaps = queue.last().is_some_and(|last| last.at > first.at);
+            if queue.is_empty() {
+                *queue = events;
+            } else {
+                queue.extend(events);
+            }
+            if overlaps {
+                // Preserve request order for samples due on the same tick.
+                shared_sort_by_key(queue, |event| event.at.0);
+            }
+        }
+        Ok(())
+    }
+
+    fn admit_due_input(&mut self) {
+        if self.later_input.is_empty() {
+            return;
+        }
+        let now = self.sim.tick();
+        let queue = self.later_input.clone();
+        let start = queue.partition_point(|event| event.at < now);
+        for event in &queue[start..] {
+            if event.at > now {
+                return;
+            }
+            self.sim
+                .input(event.clone())
+                .expect("only validated pointer samples and releases wait for a later tick");
+            self.record_input(event.clone());
+        }
+        self.later_input = Rc::default();
+    }
+
+    fn record_input(&mut self, event: InputEvent) {
+        self.track_pointer(&event);
+        let input = RecordedInput {
+            enqueue: self.sim.tick(),
+            event,
+        };
         if let Some(log) = Rc::get_mut(&mut self.input_log) {
-            log.inputs.extend(inputs);
+            log.inputs.push(input);
         } else {
             self.input_log = Rc::new(InputLog {
                 previous: Some(self.input_log.clone()),
-                inputs: inputs.collect(),
+                inputs: vec![input],
             });
         }
-        Ok(())
+    }
+
+    fn track_pointer(&mut self, event: &InputEvent) {
+        let InputKind::Pointer(pointer) = event.kind else {
+            return;
+        };
+        let key = (event.player.0, pointer.view);
+        match pointer.phase {
+            PointerPhase::Down => {
+                self.active_pointers.insert(key, pointer);
+            }
+            PointerPhase::Move => {
+                if let Some(active) = self.active_pointers.get_mut(&key) {
+                    *active = pointer;
+                }
+            }
+            PointerPhase::Up | PointerPhase::Cancel => {
+                self.active_pointers.remove(&key);
+            }
+        }
     }
 
     fn admit_event(&mut self, event: InputEvent) -> Result<(), PlaytestError> {
@@ -411,6 +483,7 @@ impl<G: Game, A: PlaytestAdapter<G>> PlaytestSession<G, A> {
             input_log: self.input_log.clone(),
             total_ticks_run: self.total_ticks_run,
             active_pointers: self.active_pointers.clone(),
+            later_input: self.later_input.clone(),
             active_gestures: self.active_gestures.clone(),
             retired_gestures: self.retired_gestures.clone(),
         };
@@ -430,6 +503,7 @@ impl<G: Game, A: PlaytestAdapter<G>> PlaytestSession<G, A> {
         self.settings = slot.settings;
         self.total_ticks_run = slot.total_ticks_run;
         self.active_pointers = slot.active_pointers.clone();
+        self.later_input = slot.later_input.clone();
         self.active_gestures = slot.active_gestures.clone();
         self.retired_gestures = slot.retired_gestures.clone();
         self.events_ring.clear();

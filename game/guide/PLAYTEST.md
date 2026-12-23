@@ -139,6 +139,17 @@ of 1,280 by 720 unless you pass `view_width` and `view_height`. `entity` is a
 two-element array `[index, generation]`, and `click_owner` or `longpress` with
 `entity` needs a look provider attached with `with_look_provider`.
 
+With `--bin`, a `drag`, `flick`, `detent_drag`, `longpress`, `click_owner`
+or `tap` can span several ticks. To stop one partway through, send
+`{"op":"input","kind":"reset_input"}`. The game receives any sample already
+due for the next tick, then a cancellation at each active pointer's last
+position and a release for each held action. The session drops the rest of
+that player's queued input. Other players keep theirs.
+
+Use a named checkpoint to resume a gesture. An exported save or drive
+includes input due for the next tick and omits later samples. A replay
+capsule covers only completed ticks.
+
 ### Run until something happens
 
 `stop` holds one condition:

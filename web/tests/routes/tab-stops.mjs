@@ -368,6 +368,101 @@ const second = {
   }
 };
 
+// Tab enters an open menu from its button. The browser picks the destination of each Tab, and
+// then every menu that lost the focus closes.
+async function menus(p) {
+  const open = () => p.evaluate("[...document.querySelectorAll(':popover-open')].map(n=>n.id)");
+  // The opened menu gets its Tab stop in the toggle event, which the browser queues.
+  const show = id => p.evaluate(`new Promise(done=>{
+    const opened=e=>{if(e.newState==='open'){removeEventListener('toggle',opened,true);done()}};
+    addEventListener('toggle',opened,true);
+    ${node(id)}.focus({preventScroll:true});${node(id)}.click();
+  })`);
+  for (const [buttons, from, modifiers, to, left] of [
+    [['menu-button'], 'menu-button', 0, 'cut', ['menu']],
+    [['single-button'], 'single-button', 0, 'only', ['single']],
+    [['menu-button'], 'cut', 0, 'single-button', []],
+    [['menu-button'], 'cut', 8, 'menu-button', []],
+    [['menu-button','more-button'], 'paste', 0, 'single-button', []],
+    [['menu-button','more-button'], 'paste', 8, 'more-button', ['menu']],
+    [['menu-button','find-button'], 'find-button', 0, 'next', ['menu','find']],
+    [['menu-button','find-button'], 'next', 0, 'single-button', []],
+    [['single-button'], 'only', 0, 'pinned-button', []],
+    [['menu-button','note-button'], 'note-button', 0, 'write', ['menu','note']],
+    [['menu-button','note-button'], 'write', 0, 'single-button', ['note']],
+    [['pinned-button'], 'kept', 0, 'own-button', ['pinned']],
+    [['own-button'], 'held', 0, 'after', []],
+  ]) {
+    await p.evaluate("document.querySelectorAll(':popover-open').forEach(n=>n.hidePopover())");
+    for (const id of buttons) await show(id);
+    await focus(p, from);
+    await key(p, 'Tab', to, modifiers);
+    assert.deepEqual(await open(), left, `open popovers after Tab from ${from} (${modifiers})`);
+  }
+  await show('menu-button');
+  await focus(p, 'cut');
+  await p.evaluate("window.addEventListener('keydown',e=>e.preventDefault(),{once:true})");
+  await key(p, 'Tab', 'cut');
+  await focus(p, 'after');
+  assert.deepEqual(await open(), ['menu'], 'a canceled Tab closes nothing');
+  await focus(p, 'cut');
+  await p.evaluate(`window.addEventListener('keydown',e=>{${node('after')}.focus();e.preventDefault()},{once:true})`);
+  await key(p, 'Tab', 'after');
+  assert.deepEqual(await open(), ['menu'], 'an action that moves the focus closes nothing');
+  await focus(p, 'cut');
+  await p.evaluate(`for(const type of ['keydown','keyup'])${node('cut')}.dispatchEvent(new KeyboardEvent(type,{key:'Tab',bubbles:true}));${node('after')}.focus()`);
+  assert.deepEqual(await open(), ['menu'], 'a Tab that moved nothing is forgotten');
+  // Alt+Tab switches windows, but moves the focus to a button in Safari.
+  for (const [init, target, left] of [
+    ['altKey:true', null, ['menu']],
+    ['isComposing:true', 'after', ['menu']],
+    ['altKey:true', 'after', []],
+  ]) {
+    await focus(p, 'cut');
+    await p.evaluate(`${node('cut')}.dispatchEvent(new KeyboardEvent('keydown',{key:'Tab',bubbles:true,${init}}));
+      ${target ? node(target)+'.focus()' : node('cut')+'.blur()'}`);
+    assert.deepEqual(await open(), left, `${init}, then focus on ${target}`);
+  }
+  await show('own-button');
+  await focus(p, 'held');
+  await p.evaluate(`${node('after')}.tabIndex=-1`);
+  await key(p, 'Tab');
+  assert.deepEqual(await open(), [], 'Tab off the page closes the menu');
+}
+
+// The routes share one script, whichever of them loaded first.
+async function menuKeys(p) {
+  const menu = async () => {
+    await focus(p, 'menu-button');
+    await key(p, 'Enter');
+    await focus(p, 'cut');
+    await key(p, 'ArrowDown', 'cut');
+    assert.equal(await p.evaluate(`${node('seen')}.textContent`), 'ArrowDown', 'the app handles the key');
+    await key(p, 'Tab', 'copy');
+    await key(p, 'Tab', 'after');
+    assert.equal(await p.evaluate("document.querySelector(':popover-open')"), null, 'Tab closes the menu');
+  };
+  const radios = async () => {
+    await focus(p, 'small');
+    await key(p, 'ArrowRight', 'large');
+  };
+  const visit = async (link, shown) => {
+    await click(p, link);
+    await fixtureReady(p, shown, `!!${node(shown)}`);
+  };
+  await p.evaluate('self.firstDocument = true');
+  if (await p.evaluate("location.pathname==='/'")) {
+    await menu();
+    await visit('other-link', 'small');
+  }
+  await radios();
+  await visit('home-link', 'cut');
+  await menu();
+  await visit('other-link', 'small');
+  await radios();
+  assert.equal(await p.evaluate('self.firstDocument'), true, 'every visit stays in one document');
+}
+
 async function overflow(p, two) {
   await p.evaluate(`Object.assign(${node('tabs')}.style,{width:'120px',overflow:'auto',display:'block'});
     Object.assign(${node('one')}.style,{width:'900px'});
@@ -703,6 +798,7 @@ export function tabStopTests({test,tab,afterAll}) {
         test(`tab lists arrow work/${kind}/${count}`,()=>serve(kind,mode,p=>arrowWork(p,count,kind,mode)),300000);
       }
     }
+    test(`tab lists menu popovers close behind Tab/${mode}`,()=>serve('local-menus',mode,menus),300000);
     test(`tab lists history and reload/${mode}`,()=>serve('routed-history',mode,history),300000);
     test(`tab lists authored key and live hiding/${mode}`,()=>serve('local-live',mode,async p=>{
       await focus(p,'key-tab');
@@ -720,6 +816,14 @@ export function tabStopTests({test,tab,afterAll}) {
       await arrow(p,'one','ArrowRight','two');
       await walk(p,'show','one','two');
     }),300000);
+    for (const path of ['/','/other']) {
+      test(`tab lists leave authored menu keys alone from ${path}/${mode}`,
+        ()=>serve('routed-menu-keys',mode,async(p,origin)=>{
+          await p.navigate(origin+path);
+          await settle(p);
+          await menuKeys(p);
+        },false),300000);
+    }
     for (const kind of ['local-dead','local-dead-live','local-fixed-roles','routed-tab-elsewhere-deferred']) {
       test(`tab lists repair excludes ${kind}/${mode}`,()=>serve(kind,mode,async p=>{
         assert.equal(await p.evaluate("document.querySelector('[role=tablist]')"),null);

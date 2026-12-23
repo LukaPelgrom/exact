@@ -48,7 +48,7 @@ impl Scope for Constant {
 }
 
 fn book(plan: &Plan) -> Box<dyn Book> {
-    paginated(false, false, false)(
+    data_link::<true, 0>(false, false, Members::None)(
         plan,
         exact_core_eval::lower,
         None,

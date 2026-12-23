@@ -122,11 +122,7 @@ impl Worlds {
     }
 
     pub(crate) fn admits(&self, plan: &Plan, node: &NodesRow) -> bool {
-        node.node_type == NodeType::Canvas as u8
-            && node.surface.is_some_and(|id| {
-                let surface = &plan.surfaces[id.0 as usize];
-                self.names.contains(plan.str(surface.name))
-            })
+        self.surface_name(plan, node).is_some()
     }
 
     pub(crate) fn has_live_scale(&self) -> bool {
@@ -143,11 +139,25 @@ impl Worlds {
     }
 
     pub(crate) fn surface_name<'a>(&self, plan: &'a Plan, node: &NodesRow) -> Option<&'a str> {
-        if !self.admits(plan, node) {
-            return None;
-        }
-        let surface = &plan.surfaces[node.surface?.0 as usize];
-        Some(plan.str(surface.name))
+        (node.node_type == NodeType::Canvas as u8).then_some(())?;
+        let name = plan.str(plan.surface(node.surface?).name);
+        self.contains(name).then_some(name)
+    }
+
+    fn canvas_attrs(
+        &self,
+        name: &str,
+        site: usize,
+        tabindex: &str,
+        options: impl FnOnce(&str) -> String,
+    ) -> String {
+        optional(self.bundles.contains_key(name), || {
+            let mut attrs = tabindex.to_owned();
+            if let Some(value) = self.options.get(&site) {
+                attrs.push_str(&options(value));
+            }
+            attrs
+        })
     }
 }
 
@@ -181,26 +191,14 @@ fn press_cursor(plan: &Plan, node: &NodesRow) -> bool {
 
 /// Cold HTML canvas element emitted as the first child of a world canvas wrapper.
 pub(crate) fn cold_canvas_html(plan: &Plan, node: &NodesRow, site: usize, live: bool) -> String {
-    let Some(name) = plan.facts.worlds.surface_name(plan, node) else {
+    let worlds = &plan.facts.worlds;
+    let Some(name) = worlds.surface_name(plan, node) else {
         return String::new();
     };
     let key = optional(live, || format!(" data-k=\"w{site}\""));
-    let attrs = plan
-        .facts
-        .worlds
-        .bundles
-        .contains_key(name)
-        .then(|| {
-            let options = plan
-                .facts
-                .worlds
-                .options
-                .get(&site)
-                .map(|s| format!(" data-world-options=\"{}\"", crate::projection::escape(s)))
-                .unwrap_or_default();
-            format!(" tabindex=\"0\"{options}")
-        })
-        .unwrap_or_default();
+    let attrs = worlds.canvas_attrs(name, site, " tabindex=\"0\"", |s| {
+        format!(" data-world-options=\"{}\"", crate::projection::escape(s))
+    });
     let cursor = pick(press_cursor(plan, node), " data-world-cursor");
     format!(
         "<canvas{key}{attrs}{cursor} data-exact-world=\"{}\" style=\"{CANVAS_STYLE}\"></canvas>",
@@ -217,25 +215,18 @@ pub(crate) fn children(
     census: &mut crate::census::Census,
     children: String,
 ) -> String {
-    let Some(name) = plan.facts.worlds.surface_name(plan, node) else {
+    let worlds = &plan.facts.worlds;
+    let Some(name) = worlds.surface_name(plan, node) else {
         return children;
     };
-    let attrs = optional(plan.facts.worlds.bundles.contains_key(name), || {
-        let options = plan
-            .facts
-            .worlds
-            .options
-            .get(&site)
-            .map(|s| format!(",'data-world-options':{}", quote(s)))
-            .unwrap_or_default();
-        format!(",tabindex:'0'{options}")
+    let attrs = worlds.canvas_attrs(name, site, ",tabindex:'0'", |s| {
+        format!(",'data-world-options':{}", quote(s))
     });
     let cursor = pick(press_cursor(plan, node), ",'data-world-cursor':''");
-    let scale = plan
-        .facts
-        .worlds
-        .scale(plan, node)
-        .map(|code| {
+    let scale = worlds
+        .scales
+        .get(name)
+        .map(|&code| {
             let value = census.expression(plan, code, scope, &format!("node:{site}"));
             format!(",worldScale:{value}")
         })

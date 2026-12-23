@@ -11,14 +11,33 @@ pub(crate) struct Selection {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Script {
+pub(crate) enum Keys {
     Tabs,
     Guarded,
     Roving,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Script {
+    pub(crate) keys: Option<Keys>,
+    /// Close an automatic menu popover when Tab leaves it.
+    pub(crate) menu: bool,
+}
+
+impl Selection {
+    /// The groups with authored keys that the arrow keys of `script` must leave alone.
+    pub(crate) fn marks(&self, script: Option<Script>) -> BTreeSet<u32> {
+        script
+            .and_then(|script| script.keys)
+            .map(|_| self.authored.clone())
+            .unwrap_or_default()
+    }
+}
+
 pub(crate) fn select(plan: &Plan) -> Selection {
-    select_arms(plan, plan.facts.route_arms.clone().unwrap_or_default())
+    let mut all = select_arms(plan, plan.facts.route_arms.clone().unwrap_or_default());
+    all.authored = all.marks(all.script);
+    all
 }
 
 pub(crate) fn select_arms(plan: &Plan, mut arms: BTreeMap<u32, usize>) -> Selection {
@@ -37,7 +56,11 @@ pub(crate) fn select_arms(plan: &Plan, mut arms: BTreeMap<u32, usize>) -> Select
         let role = props::binding(plan, id, PropId::AccessibilityRole);
         let button = node.node_type == NodeType::Control as u8
             || node.node_type == NodeType::Pressable as u8;
-        if (role.is_none() && !button) || !crate::regions::included(&guarded, node.parent, node.arm)
+        let focusable = button
+            || node.node_type == NodeType::TextInput as u8
+            || node.node_type == NodeType::Text as u8 && props::has_prop(plan, id, PropId::Href);
+        if (role.is_none() && !focusable)
+            || !crate::regions::included(&guarded, node.parent, node.arm)
         {
             continue;
         }
@@ -64,14 +87,17 @@ pub(crate) fn select_arms(plan: &Plan, mut arms: BTreeMap<u32, usize>) -> Select
                 authored.insert(id as u32);
             }
             lists.insert(id as u32, roles);
-        } else if button {
-            members.push((id, roles, handles_keys));
+        } else if focusable {
+            members.push((id, roles, handles_keys, button));
         }
     }
     let mut roving = BTreeSet::new();
+    let mut held = BTreeSet::new();
     // A single fixed menu item has no arrow destination.
     let mut seen_menus = BTreeSet::new();
-    for (id, roles, handles_keys) in members {
+    for (id, roles, handles_keys, button) in members {
+        // The nearest group owns the arrow keys. Every menu around it holds the focus.
+        let mut owned = !button;
         let has = |prop| props::binding(plan, id, prop).is_some();
         let indexed = has(PropId::TabIndex);
         let mut changing = indexed || has(PropId::Disabled) || has(PropId::AccessibilityDisabled);
@@ -86,6 +112,10 @@ pub(crate) fn select_arms(plan: &Plan, mut arms: BTreeMap<u32, usize>) -> Select
             let tab = groups.contains("tablist") && roles.contains("tab");
             let radio = groups.contains("radiogroup") && roles.contains("radio");
             let menu = groups.contains("menu");
+            held.insert(parent.0);
+            if owned {
+                continue;
+            }
             if handles_keys && (tab || radio || menu) {
                 authored.insert(parent.0);
             }
@@ -96,31 +126,32 @@ pub(crate) fn select_arms(plan: &Plan, mut arms: BTreeMap<u32, usize>) -> Select
             {
                 roving.insert(parent.0);
             }
-            if groups.len() == 1 {
-                break;
-            }
+            owned = groups.len() == 1;
         }
     }
-    let mut script = None;
+    let mut keys = None;
+    let mut menu = false;
     for (id, groups) in lists {
+        // A menu without a control or link never holds the focus. A shared component can hold one.
+        menu |= groups.contains("menu")
+            && (held.contains(&id) || !plan.component_uses.is_empty())
+            && props::binding(plan, id as usize, PropId::Popover).is_some()
+            && !props::literal(plan, id as usize, PropId::Popover)
+                .is_some_and(|kind| ["manual", "hint"].contains(&&*kind.to_ascii_lowercase()));
         if authored.contains(&id) {
             continue;
         }
         if roving.contains(&id) {
-            script = Some(Script::Roving);
-            break;
-        }
-        if groups.contains("tablist") {
-            script = Some(if authored.is_empty() {
-                Script::Tabs
+            keys = Some(Keys::Roving);
+        } else if groups.contains("tablist") && keys != Some(Keys::Roving) {
+            keys = Some(if authored.is_empty() {
+                Keys::Tabs
             } else {
-                Script::Guarded
+                Keys::Guarded
             });
         }
     }
-    if script.is_none() {
-        authored.clear();
-    }
+    let script = (keys.is_some() || menu).then_some(Script { keys, menu });
     Selection { script, authored }
 }
 
@@ -169,16 +200,27 @@ fn rules() -> String {
 
 fn install(script: Script, fragment: bool) -> String {
     let root = if fragment { "r" } else { "document" };
-    let roving = script == Script::Roving;
     let mut out = String::new();
+    if script.menu {
+        // The browser moves focus once the key's dispatch is over, when the event has no phase.
+        // Alt+Tab switches windows, where the focus goes nowhere, but reaches buttons in Safari.
+        // The lowest menu between the popover that lost focus and the one that gained it closes.
+        out.push_str("(root=>{");
+        out.extend(include_str!("menu-tab.js").lines().map(str::trim));
+        out.push_str(&format!("}})({root});"));
+    }
+    let Some(selected) = script.keys else {
+        return out;
+    };
+    let roving = selected == Keys::Roving;
     if roving {
-        out = format!("(()=>{{const root={root},rules={};", rules());
+        out.push_str(&format!("(()=>{{const root={root},rules={};", rules()));
         out.extend(include_str!("tab-recovery.js").lines().map(str::trim));
     }
     let mut keys = include_str!("tab-keys.js").to_owned();
     for (part, selected) in [
         ("fragment", fragment),
-        ("guarded", script != Script::Tabs),
+        ("guarded", selected != Keys::Tabs),
         ("roving", roving),
     ] {
         keys = crate::routes::select_template(&keys, part, selected);

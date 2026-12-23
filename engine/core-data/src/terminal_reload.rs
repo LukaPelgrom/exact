@@ -24,7 +24,7 @@ struct Snapshot<'a> {
 
 fn as_terminal_data(book: &dyn Book) -> Option<Snapshot<'_>> {
     fn snapshot<const F: usize>(book: &dyn Book) -> Option<Snapshot<'_>> {
-        let data = (book as &dyn Any).downcast_ref::<Data<true, true, true, true, F>>()?;
+        let data = (book as &dyn Any).downcast_ref::<Data<true, true, true, true, F, 1>>()?;
         Some(Snapshot {
             resources: &data.resources,
             live: &data.live,

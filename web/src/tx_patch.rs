@@ -4,7 +4,6 @@
 //! Keeps one `document.createElement(row.tag)` site and every existing `control.rs` / `nodes.rs`
 //! hook intact while skipping empty-parent `Map` allocations, `Object.entries()` array allocations,
 //! and fresh `getAttribute` / `firstChild` / `textContent` reads, and preserving `node.dataset.k`.
-use crate::active::events;
 use crate::control_emission::{choose, optional, pick, FOCUSED_CURSOR};
 use crate::events::Template;
 use crate::plan::Plan;
@@ -33,7 +32,7 @@ pub(crate) fn frame_step(plan: &Plan) -> &'static str {
 /// dead-before-place keyed reconciliation, and in-place single-loop fresh specialization
 /// into `patch()`.
 pub(crate) fn wire_cold_patch(
-    dom: String,
+    mut out: String,
     has_head: bool,
     route_keys: Option<(&str, &str)>,
     artwork: bool,
@@ -60,15 +59,12 @@ pub(crate) fn wire_cold_patch(
     );
     // The cold preamble replaces the cursor declaration. Keep the focused
     // element local to this patch so placement can still skip its subtree.
-    let mut out = if dom.contains(FOCUSED_CURSOR) {
-        events::replace_once(
-            &dom,
+    if out.contains(FOCUSED_CURSOR) {
+        out.patch(
             FOCUSED_CURSOR,
             "let cursor=parent.firstElementChild;let focus;",
-        )?
-    } else {
-        dom
-    };
+        )?;
+    }
 
     // 1. Add `coldPatch` flag, fast positional cold-adoption preamble, and empty-parent check
     // (skipping `new Map()` and `new Set()` whenever `!coldKids && !parent.firstElementChild`).

@@ -2,6 +2,77 @@ use super::exact_runner::{Event, Kernel, Runner};
 use exact_plan::{bytecode::instructions, Opcode, Plan, Value};
 use std::path::Path;
 
+fn boot(plan: Plan) -> Runner {
+    Runner::boot(plan, (), Kernel::with_monospace(), Default::default(), "/").unwrap()
+}
+
+fn press(runner: &mut Runner, button: &str) {
+    let key = runner.kernel().find_by_test_id(button)[0];
+    let view = runner.kernel().node_by_key(key).unwrap().id;
+    runner.dispatch(view, Event::Press).unwrap();
+}
+
+#[test]
+fn an_action_can_add_a_photo_to_a_picked_file_list() {
+    let source = r#"component App:
+  state taken: Picked[] = []
+  action addTaken(p: Picked):
+    taken = taken.concat([p with { name: "cover.jpg" }])
+  action addOne(path: string):
+    addTaken(Picked(name="a.jpg", path=path, type="image/jpeg", size=10, width=none, height=none, duration=none))
+  view:
+    button "Add" press=addOne("app:/tmp/a.jpg") testId="add"
+"#;
+    let mut runner = boot(contract::compile(source).unwrap());
+    press(&mut runner, "add");
+    let file = Value::record(vec![
+        Value::str("app:/tmp/a.jpg"),
+        Value::str("cover.jpg"),
+        Value::str("image/jpeg"),
+        Value::Number(10.),
+        Value::Option(None),
+        Value::Option(None),
+        Value::Option(None),
+    ]);
+    assert_eq!(runner.slot("taken"), Some(&Value::list(vec![file])));
+
+    let measurements = "width=none, height=none, duration=none";
+    let short = source.replace(&format!(", {measurements}"), "");
+    let error = contract::compile(&short).unwrap_err();
+    assert_eq!(error.id, "type-record-missing", "{error}");
+    assert!(error.message.contains(measurements), "{error}");
+    let error = contract::compile(&short.replace(", size=10", "")).unwrap_err();
+    assert!(error.message.contains("`size`"), "{error}");
+    assert!(!error.message.contains("size=none"), "{error}");
+}
+
+#[test]
+fn picked_actions_still_bind_positional_arguments_beside_named_fields() {
+    let source = r#"component App:
+  state label = ""
+  action Picked(prefix: string, file: Picked):
+    label = prefix + file.name
+  provide:
+    save = Picked("Saved ")
+  view:
+    Form()
+component Form:
+  inject:
+    save: action(Picked)
+  view:
+    Photo(Picked=save, path="app:/photo.jpg")
+component Photo(Picked: action(Picked), path: string):
+  view:
+    button "Save" testId="save" press=Picked(Picked(path=path, name="b.jpg", type="image/jpeg", size=4, width=some(2), height=some(1), duration=none))
+"#;
+    let mut runner = boot(contract::compile(source).unwrap());
+    press(&mut runner, "save");
+    assert_eq!(runner.slot("label"), Some(&Value::str("Saved b.jpg")));
+    let lean = contract::lean::lean_components(source, "photo").unwrap();
+    assert!(lean.contains(r#"("save", (.call "Picked" ["#), "{lean}");
+    assert!(lean.contains(r#"(.record "Picked" .none"#), "{lean}");
+}
+
 const NESTED: &str = r#"component App:
   state result = 0
   action accept(n: number):
@@ -72,12 +143,9 @@ fn only_dispatchable_lifted_actions_need_their_own_bodies() {
         }
         assert_eq!(lines, [17, 4]);
     }
-    let mut runner =
-        Runner::boot(plan, (), Kernel::with_monospace(), Default::default(), "/").unwrap();
+    let mut runner = boot(plan);
     for (button, expected) in [("tap-2", 2.), ("tap-7", 7.), ("tap-2", 3.)] {
-        let key = runner.kernel().find_by_test_id(button)[0];
-        let view = runner.kernel().node_by_key(key).unwrap().id;
-        runner.dispatch(view, Event::Press).unwrap();
+        press(&mut runner, button);
         assert_eq!(runner.slot("result"), Some(&Value::Number(expected)));
     }
 }
@@ -283,15 +351,9 @@ component Leaf:
         plan.handlers.iter().map(|h| h.args.len).collect::<Vec<_>>(),
         [1, 4, 1, 4, 3]
     );
-    let mut runner =
-        Runner::boot(plan, (), Kernel::with_monospace(), Default::default(), "/").unwrap();
+    let mut runner = boot(plan);
     for (id, result) in [("bump", ""), ("go", "save=16"), ("clear", "reset=0")] {
-        let kernel = runner.kernel();
-        let view = kernel
-            .node_by_key(kernel.find_by_test_id(id)[0])
-            .unwrap()
-            .id;
-        runner.dispatch(view, Event::Press).unwrap();
+        press(&mut runner, id);
         assert_eq!(runner.slot("result"), Some(&Value::str(result)));
     }
     assert_eq!(runner.slot("count#1"), Some(&Value::Number(4.0)));

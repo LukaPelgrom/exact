@@ -1,12 +1,12 @@
-use super::{ActivePointer, GestureLease, PlaytestSession};
+use super::{GestureLease, PlaytestSession};
 use crate::types::{
     PlaytestAdapter, PlaytestError, ResetInputOutcome, MAX_GESTURE_ID_BYTES, MAX_RETIRED_GESTURES,
 };
 use exact_game_core::{
     data, Game, Inbound, InputEvent, InputKind, Owner, Player, Pointer, PointerPhase, Tick, ViewId,
 };
-use exact_game_data::OrderedSet;
 use std::collections::BTreeSet;
+use std::rc::Rc;
 
 impl<G: Game, A: PlaytestAdapter<G>> PlaytestSession<G, A> {
     fn validate_gesture_id(gesture_id: Option<&str>) -> Result<Option<&str>, PlaytestError> {
@@ -195,73 +195,86 @@ impl<G: Game, A: PlaytestAdapter<G>> PlaytestSession<G, A> {
         let gid = self
             .authorize_gesture(player, gesture_id)?
             .map(str::to_string);
-        let actions = self.held_actions_for_player(player);
-        let at = self.sim.tick();
-        let events: Vec<InputEvent> = actions
-            .iter()
-            .map(|name| InputEvent {
-                at,
-                player,
-                kind: InputKind::Released(name.clone()),
-            })
-            .collect();
+        let events: Vec<_> = self.action_releases(player).collect();
+        let count = events.len();
         self.admit_events(events)?;
         if let Some(lease) = self.active_gestures.get_mut(&player.0) {
             lease.held_actions.clear();
         }
         self.settle_gesture_if_empty(player);
         self.finish_self_completing_gesture(player, gid.as_deref());
-        Ok(actions.len())
+        Ok(count)
     }
 
-    fn held_actions_for_player(&self, player: Player) -> Vec<String> {
-        let mut held = OrderedSet::new();
-        for ev in self.sim.holding() {
-            if ev.player == player {
-                if let InputKind::Pressed(name) = ev.kind {
-                    held.insert(name);
+    pub(super) fn held_actions(&self) -> BTreeSet<(u8, String)> {
+        // holding() lists the previous tick's holds followed by pending input
+        // in order. A release can already be due when the clock is stopped.
+        let mut held = BTreeSet::new();
+        let now = self.sim.tick();
+        for event in self.sim.holding() {
+            if event.at > now {
+                break;
+            }
+            match event.kind {
+                InputKind::Pressed(name) => {
+                    held.insert((event.player.0, name));
                 }
+                InputKind::Released(name) => {
+                    held.remove(&(event.player.0, name));
+                }
+                _ => {}
             }
         }
-        held.iter().cloned().collect()
+        held
     }
 
-    /// Cancels every active pointer for `player`, releases every held action, and retires
-    /// any active gesture lease atomically (`LLP 1214.000` D1, D2).
+    fn action_releases(&self, player: Player) -> impl Iterator<Item = InputEvent> {
+        let at = self.sim.tick();
+        self.held_actions()
+            .into_iter()
+            .filter_map(move |(owner, name)| {
+                (owner == player.0).then_some(InputEvent {
+                    at,
+                    player,
+                    kind: InputKind::Released(name),
+                })
+            })
+    }
+
+    /// Cancels every active pointer for `player`, releases every held action, drops the
+    /// input queued for later ticks, and retires any active gesture lease (`LLP 1214.000` D1, D2).
     pub fn reset_input(&mut self, player: Player) -> Result<ResetInputOutcome, PlaytestError> {
         let at = self.sim.tick();
-        let pointers: Vec<(ViewId, ActivePointer)> = self
-            .active_pointers
-            .iter()
-            .filter_map(|((p, v), ap)| (*p == player.0).then_some((ViewId(*v), *ap)))
-            .collect();
-        let actions = self.held_actions_for_player(player);
-        let mut events = Vec::with_capacity(pointers.len() + actions.len());
-        for (view, ap) in &pointers {
-            let ptr = make_pointer(
-                *view,
-                PointerPhase::Cancel,
-                ap.pos_px[0],
-                ap.pos_px[1],
-                ap.view_size_px,
-                ap.scale,
-            )?;
-            events.push(InputEvent {
-                at,
-                player,
-                kind: InputKind::Pointer(ptr),
-            });
+        let mut events = Vec::new();
+        for ((owner, _), pointer) in &self.active_pointers {
+            if *owner == player.0 {
+                let kind = InputKind::Pointer(Pointer {
+                    phase: PointerPhase::Cancel,
+                    ..*pointer
+                });
+                events.push(InputEvent { at, player, kind });
+            }
         }
-        for name in &actions {
-            events.push(InputEvent {
-                at,
-                player,
-                kind: InputKind::Released(name.clone()),
-            });
-        }
+        let canceled_pointers = events.len();
+        events.extend(self.action_releases(player));
+        let released_actions = events.len() - canceled_pointers;
         self.admit_events(events)?;
-        for (view, _) in &pointers {
-            self.active_pointers.remove(&(player.0, view.0));
+        let keep = |event: &InputEvent| event.at > at && event.player != player;
+        if let Some(queue) = Rc::get_mut(&mut self.later_input) {
+            queue.retain(keep);
+        } else if self
+            .later_input
+            .iter()
+            .any(|e| e.player == player && e.at > at)
+        {
+            // A checkpoint still owns the queue. Copy only the surviving inputs.
+            self.later_input = Rc::new(
+                self.later_input
+                    .iter()
+                    .filter(|e| keep(e))
+                    .cloned()
+                    .collect(),
+            );
         }
         let retired_gesture = self.active_gestures.remove(&player.0).map(|lease| {
             let id = lease.id;
@@ -269,14 +282,13 @@ impl<G: Game, A: PlaytestAdapter<G>> PlaytestSession<G, A> {
             id
         });
         Ok(ResetInputOutcome {
-            canceled_pointers: pointers.len(),
-            released_actions: actions.len(),
+            canceled_pointers,
+            released_actions,
             retired_gesture,
         })
     }
 
-    /// Queues `Pressed` at current tick and `Released` at `now + hold_ticks` (both with
-    /// `enqueue: now`) so `Sim::hash()` and exported `Drive` stay identical mid-tap.
+    /// Queues `Pressed` for the next tick and `Released` for `hold_ticks` after it.
     pub fn tap(
         &mut self,
         player: Player,
@@ -389,26 +401,9 @@ impl<G: Game, A: PlaytestAdapter<G>> PlaytestSession<G, A> {
             kind: InputKind::Pointer(ptr),
         })?;
         match phase {
-            PointerPhase::Down => {
-                self.active_pointers.insert(
-                    (player.0, view.0),
-                    ActivePointer {
-                        pos_px: [x_px, y_px],
-                        view_size_px,
-                        scale,
-                    },
-                );
-                self.record_pointer_hold(player, gid.as_deref(), view);
-            }
-            PointerPhase::Move => {
-                if let Some(ap) = self.active_pointers.get_mut(&(player.0, view.0)) {
-                    ap.pos_px = [x_px, y_px];
-                    ap.view_size_px = view_size_px;
-                    ap.scale = scale;
-                }
-            }
+            PointerPhase::Down => self.record_pointer_hold(player, gid.as_deref(), view),
+            PointerPhase::Move => {}
             PointerPhase::Up | PointerPhase::Cancel => {
-                self.active_pointers.remove(&(player.0, view.0));
                 self.release_pointer_hold(player, view);
                 self.finish_self_completing_gesture(player, gid.as_deref());
             }
@@ -531,59 +526,17 @@ impl<G: Game, A: PlaytestAdapter<G>> PlaytestSession<G, A> {
         scale: f32,
         gesture_id: Option<&str>,
     ) -> Result<(), PlaytestError> {
-        let gid = self
-            .authorize_gesture(player, gesture_id)?
-            .map(str::to_string);
-        if steps == 0 || steps > self.max_step_budget {
-            return Err(PlaytestError::BudgetExceeded {
-                requested: steps,
-                limit: self.max_step_budget,
-            });
-        }
-        let down = make_pointer(
+        self.flick_leased(
+            player,
             view,
-            PointerPhase::Down,
-            from_px[0],
-            from_px[1],
+            from_px,
+            to_px,
+            steps,
+            true,
             view_size_px,
             scale,
-        )?;
-        let up = make_pointer(
-            view,
-            PointerPhase::Up,
-            to_px[0],
-            to_px[1],
-            view_size_px,
-            scale,
-        )?;
-        let now = self.sim.tick();
-        let mut events = Vec::with_capacity((steps as usize).saturating_add(1));
-        events.push(InputEvent {
-            at: now,
-            player,
-            kind: InputKind::Pointer(down),
-        });
-        for i in 1..steps {
-            let t = (i as f64) / (steps as f64);
-            let x =
-                (f64::from(from_px[0]) + (f64::from(to_px[0]) - f64::from(from_px[0])) * t) as f32;
-            let y =
-                (f64::from(from_px[1]) + (f64::from(to_px[1]) - f64::from(from_px[1])) * t) as f32;
-            let mv = make_pointer(view, PointerPhase::Move, x, y, view_size_px, scale)?;
-            events.push(InputEvent {
-                at: Tick(now.0.saturating_add(i)),
-                player,
-                kind: InputKind::Pointer(mv),
-            });
-        }
-        events.push(InputEvent {
-            at: Tick(now.0.saturating_add(steps)),
-            player,
-            kind: InputKind::Pointer(up),
-        });
-        self.admit_events(events)?;
-        self.finish_self_completing_gesture(player, gid.as_deref());
-        Ok(())
+            gesture_id,
+        )
     }
 
     pub fn message(

@@ -293,17 +293,6 @@ fn min_query(plan: &Plan) -> String {
     format!("(min-width:{min_px}px)")
 }
 
-fn is_ancestor_route(plan: &Plan, anc: usize, mut cur: usize) -> bool {
-    while let Some(parent) = plan.routes.get(cur).and_then(|r| r.parent) {
-        let p = parent.0 as usize;
-        if p == anc {
-            return true;
-        }
-        cur = p;
-    }
-    false
-}
-
 // A cold list cannot carry HTML inert because it may open wide. Where CSS
 // interactivity is unavailable, hide focus targets without expanding rows
 // or columns that the table layout has collapsed.
@@ -375,7 +364,8 @@ pub(crate) fn style_for(plan: &Plan, embed: bool) -> String {
         for parent in &plan.route_splits {
             for child in &plan.route_splits {
                 if parent.route != child.route
-                    && is_ancestor_route(plan, parent.route.0 as usize, child.route.0 as usize)
+                    && super::declared_ancestors(plan, child.route.0 as usize)
+                        .any(|i| i == parent.route.0 as usize)
                 {
                     let entry = &mut by_min.entry(threshold(child)).or_default().nested;
                     let tuple = (parent.width, threshold(parent), child.width);
@@ -559,7 +549,8 @@ fn cold_decl_split_info(
             if column < 2
                 && previous == owner
                 && previous.is_some_and(|prev| {
-                    split_for(prev).is_some() && is_ancestor_route(plan, prev, index)
+                    split_for(prev).is_some()
+                        && super::declared_ancestors(plan, index).any(|i| i == prev)
                 })
             {
                 column += 1;

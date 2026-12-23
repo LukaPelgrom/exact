@@ -213,27 +213,22 @@ fn known_at_entry(plan: &web_plan::Plan, row: &exact_plan::ResourcesRow) -> bool
     if !fixed_lifetime(row) {
         return false;
     }
-    let mut pending: Vec<_> = active::resource_inputs(plan, row).collect();
-    let mut slots = BTreeSet::new();
-    while !pending.is_empty() {
-        for op in active::walk(plan, std::mem::take(&mut pending)) {
-            if super::reads_page(plan, &op) {
+    let roots = active::resource_inputs(plan, row).collect();
+    let mut known = true;
+    active::visit(plan, roots, |ops, pending| {
+        known = ops.iter().all(|op| {
+            if super::reads_page(plan, op) || active::reads_mutation(op.op) {
                 return false;
             }
             let index = op.args[0] as usize;
             match op.op {
                 Opcode::LoadSlot => {
                     let slot = &plan.slots[index];
-                    if slot.persist
-                        || slot.owner.is_some()
-                        || slot.late
-                        || plan.router == Some(exact_plan::SlotsId(index as u32))
-                    {
-                        return false;
-                    }
-                    if slots.insert(index) {
-                        pending.push(slot.init);
-                    }
+                    pending.push(slot.init);
+                    !slot.persist
+                        && slot.owner.is_none()
+                        && !slot.late
+                        && plan.router != Some(exact_plan::SlotsId(index as u32))
                 }
                 Opcode::LoadResource
                 | Opcode::CurrentResource
@@ -241,31 +236,24 @@ fn known_at_entry(plan: &web_plan::Plan, row: &exact_plan::ResourcesRow) -> bool
                 | Opcode::FailedResource
                 | Opcode::FailureResource => {
                     let input = &plan.resources[index];
-                    if !fixed_lifetime(input) || !app_source(plan, plan.str(input.source)) {
-                        return false;
-                    }
+                    fixed_lifetime(input) && app_source(plan, plan.str(input.source))
                 }
-                Opcode::LoadDerive if plan.derives[index].owner.is_some() => return false,
+                Opcode::LoadDerive => plan.derives[index].owner.is_none(),
                 Opcode::LoadParam
                 | Opcode::LoadBound
                 | Opcode::LoadItem
                 | Opcode::LoadIndex
-                | Opcode::NativeProps
-                | Opcode::PendingMutation
-                | Opcode::FailedMutation
-                | Opcode::FailureMutation => return false,
-                Opcode::Call => {
-                    if Stdlib::from_wire(index as u8)
-                        .is_some_and(|f| f == Stdlib::T || active::reads_host(f))
-                    {
-                        return false;
-                    }
-                }
-                _ => {}
+                | Opcode::NativeProps => false,
+                Opcode::Call => !Stdlib::from_wire(index as u8)
+                    .is_some_and(|f| f == Stdlib::T || active::reads_host(f)),
+                _ => true,
             }
+        });
+        if !known {
+            pending.clear();
         }
-    }
-    true
+    });
+    known
 }
 
 struct Evaluation<'a, F> {

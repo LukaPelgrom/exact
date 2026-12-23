@@ -315,6 +315,7 @@ export const sections: NavSection[] = [
           'draw-a-cable-between-two-animated-characters': 'Follow a hand joint on each of two characters every frame, so both cable ends keep to the arcs the hands make.',
           'trace-both-hands-through-a-swing': 'Sample a few joints at many times between ticks, with each shared parent sampled once, and leave the drawn pose alone.',
           'check-the-delivered-pixels': 'Read colours back from a held native run, test regions of the picture and set up a software adapter on Linux.',
+          'ship-a-mac-game': 'Verify the Metal shaders, preview the signed Mac app and package the game as a zip file for local testing.',
         },
       },
       {

@@ -1104,10 +1104,11 @@ impl<const EDITS: bool, const ROUTES: bool, const SELECT: u32>
         }
         let mut resource_write = None;
         if let Some(answer) = committed.filter(|_| !http) {
+            let mut value = String::new();
             let landed = match target {
-                WorkTarget::Member { family, .. } => {
-                    session.member_call_write(family).map(|v| (family, v))
-                }
+                WorkTarget::Member { family, .. } => session
+                    .member_call_write(family, &mut value)
+                    .then_some(family),
                 // A page reply belongs to the chain. It is never a scalar slot write.
                 WorkTarget::Resource(index)
                     if SELECT & exact_core_plan::PAGINATED != 0
@@ -1118,14 +1119,12 @@ impl<const EDITS: bool, const ROUTES: bool, const SELECT: u32>
                 {
                     None
                 }
-                _ => resource.map(|i| (i, answer)),
+                _ => resource.inspect(|_| exact_core_plan::untyped(answer, &mut value)),
             };
-            if let Some((index, value)) = landed {
-                let mut text = String::new();
-                exact_core_plan::untyped(value, &mut text);
+            if let Some(index) = landed {
                 resource_write = Some(Write {
                     slot: self.plan.str(self.plan.resources[index].name).into(),
-                    value: text,
+                    value,
                     source: None,
                 });
             }

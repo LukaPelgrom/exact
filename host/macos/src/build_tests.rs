@@ -182,9 +182,7 @@ component App:
     assert_eq!(sites("host.macos.field-submit"), 2);
 }
 
-#[cfg(target_os = "macos")]
-#[test]
-fn image_events_links_typecheck_with_host_sources() {
+fn image_events_release() -> (super::MacosAppConfig, super::SelectedPlan) {
     let config = super::MacosAppConfig::defaults_for("Images");
     let plan = contract::compile(
         r#"component App:
@@ -201,17 +199,46 @@ fn image_events_links_typecheck_with_host_sources() {
     )
     .unwrap();
     let selected = super::select_for_plan(&plan, &config, true);
-    assert!(selected.image_events.load && selected.image_events.error);
+    (config, selected)
+}
+
+fn routed_release() -> (super::MacosAppConfig, super::SelectedPlan) {
+    let config = super::MacosAppConfig::defaults_for("Home");
+    let plan = contract::compile(include_str!("../tests/package/routed/app.contract")).unwrap();
+    let selected = super::select_for_plan(&plan, &config, true);
+    (config, selected)
+}
+
+#[test]
+fn releases_select_image_events_and_a_router_without_native_header() {
+    let events = image_events_release().1.image_events;
+    assert!(events.load && events.error);
+    let routed = routed_release().1;
+    assert!(routed.router && !routed.native_hints);
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn image_events_links_typecheck_with_host_sources() {
+    let (config, selected) = image_events_release();
     typecheck_host(&config, selected);
 }
 
 #[cfg(target_os = "macos")]
 #[test]
 fn router_without_native_header_typechecks_with_minimal_scene() {
-    let config = super::MacosAppConfig::defaults_for("Home");
-    let plan = contract::compile(include_str!("../tests/package/routed/app.contract")).unwrap();
-    let selected = super::select_for_plan(&plan, &config, true);
-    assert!(selected.router && !selected.native_hints);
+    let (config, selected) = routed_release();
+    typecheck_host(&config, selected);
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn account_links_typecheck_with_host_sources() {
+    let dir = super::root().join("apps/notes/release");
+    let app = super::compile_presented_app(&dir, None).unwrap();
+    let mut config = super::MacosAppConfig::load(&dir).unwrap();
+    let selected = app.select(&mut config, true);
+    assert!(selected.account.is_some());
     typecheck_host(&config, selected);
 }
 
@@ -431,13 +458,11 @@ fn delivery_records_the_host_features_a_plan_selects() {
     assert!(has(&stored, "store"), "{stored:?}");
 }
 
+/// Stage a plan with vectors and long text, and return its directory and encoded bytes.
+/// Only a Mac compresses the staged plan.
 #[cfg(target_os = "macos")]
-#[test]
-fn seeded_swift_bundle_plan_decoder() {
-    use std::process::Command;
-
+fn staged_bundle_plan() -> (tempfile::TempDir, super::PresentedApp, Vec<u8>) {
     let dir = tempfile::tempdir().unwrap();
-    let bin = dir.path().join("decoder");
     let source = include_str!("../tests/bound_vectors.contract");
     fs::write(
         dir.path().join("app.contract"),
@@ -446,6 +471,16 @@ fn seeded_swift_bundle_plan_decoder() {
     .unwrap();
     let compiled = super::compile_presented_app(dir.path(), None).unwrap();
     let raw = compiled.plan.encode();
+    fs::create_dir(dir.path().join("Resources")).unwrap();
+    let config = super::MacosAppConfig::defaults_for("reader");
+    compiled.stage(dir.path(), dir.path(), &config).unwrap();
+    (dir, compiled, raw)
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn seeded_bundle_plan_links_one_reader_and_lends_its_bytes() {
+    let (dir, compiled, raw) = staged_bundle_plan();
     let config = super::MacosAppConfig::defaults_for("reader");
     let dedicated = super::select_for_plan(&compiled.plan, &config, true);
     let (_, fixed) = crate::links::emit_with_updates(&dedicated, false, false, compiled.framed());
@@ -453,11 +488,10 @@ fn seeded_swift_bundle_plan_decoder() {
     for links in [fixed, reusable] {
         assert_eq!(links.matches(crate::bundle_plan::READER).count(), 1);
     }
-    let resources = dir.path().join("Resources");
-    fs::create_dir(&resources).unwrap();
-    compiled.stage(dir.path(), dir.path(), &config).unwrap();
+    let staged = |name: &str| fs::read(dir.path().join("Resources").join(name)).unwrap();
+    assert_eq!(staged("plan.bin"), compiled.plan_bytes);
     assert_eq!(
-        fs::read(resources.join("vectors.bin")).unwrap(),
+        staged("vectors.bin"),
         exact_vector::bake_uikit(&compiled.plan).unwrap()
     );
     let plist = fs::read_to_string(dir.path().join("Info.plist")).unwrap();
@@ -465,6 +499,33 @@ fn seeded_swift_bundle_plan_decoder() {
         "<key>ExactPlanSHA256</key><string>{}</string>",
         compiled.plan_digest
     )));
+    let bytes: &'static [u8] = raw.leak();
+    let mapped =
+        exact_plan::input::PlanInput::decode_mapped::<{ exact_plan::table_id::ALL_MASK }>(bytes)
+            .unwrap();
+    let decoded = mapped.plan();
+    let range = bytes.as_ptr_range();
+    assert!(decoded.strings.is_lent());
+    assert!(decoded.strings.iter().all(|s| range.contains(&s.as_ptr())));
+    let code = decoded.code_bytes();
+    assert_eq!(decoded.code_owned_bytes(), 0);
+    assert!(matches!(code, std::borrow::Cow::Borrowed(_)));
+    if !code.is_empty() {
+        assert!(range.contains(&code.as_ptr()));
+    }
+    if !decoded.data.is_empty() {
+        assert!(range.contains(&decoded.data.as_ptr()));
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn seeded_swift_bundle_plan_decoder() {
+    use std::process::Command;
+
+    let (dir, _, raw) = staged_bundle_plan();
+    let bin = dir.path().join("decoder");
+    let resources = dir.path().join("Resources");
     fs::write(resources.join("plain"), &raw).unwrap();
     assert!(Command::new("xcrun")
         .current_dir(env!("CARGO_MANIFEST_DIR"))
@@ -483,27 +544,8 @@ fn seeded_swift_bundle_plan_decoder() {
         .status()
         .unwrap()
         .success());
-    let cached_bytes: &'static [u8] = fs::read(resources.join("plan-cache/exact-plan.expl"))
-        .unwrap()
-        .leak();
-    assert_eq!(cached_bytes, raw.as_slice());
-    let mapped = exact_plan::input::PlanInput::decode_mapped::<{ exact_plan::table_id::ALL_MASK }>(
-        cached_bytes,
-    )
-    .unwrap();
-    let decoded = mapped.plan();
-    let range = cached_bytes.as_ptr_range();
-    assert!(decoded.strings.is_lent());
-    assert!(decoded.strings.iter().all(|s| range.contains(&s.as_ptr())));
-    let code = decoded.code_bytes();
-    assert_eq!(decoded.code_owned_bytes(), 0);
-    assert!(matches!(code, std::borrow::Cow::Borrowed(_)));
-    if !code.is_empty() {
-        assert!(range.contains(&code.as_ptr()));
-    }
-    if !decoded.data.is_empty() {
-        assert!(range.contains(&decoded.data.as_ptr()));
-    }
+    let cached = fs::read(resources.join("plan-cache/exact-plan.expl")).unwrap();
+    assert_eq!(cached, raw);
 }
 
 #[cfg(target_os = "macos")]
@@ -817,10 +859,6 @@ fn seeded_macos_account_selects_one_archive_and_its_own_startup() {
                 assert_eq!(config.url_schemes, ["com.exact.notebookauth"]);
                 assert!(!selected.transport && !selected.worker_engine && !selected.multi_window);
                 account = selected.account.clone();
-                #[cfg(target_os = "macos")]
-                if release {
-                    typecheck_host(&config, selected.clone());
-                }
             }
             let matches = |s: &super::SelectedPlan| {
                 let (header, swift) = emit_links(s);

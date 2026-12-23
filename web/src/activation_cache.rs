@@ -20,7 +20,6 @@ use std::ops::Range;
 pub(crate) struct ActivationInput {
     route_arms: Option<BTreeMap<u32, usize>>,
     cold: crate::control::ColdControls,
-    cold_control: Option<bool>,
     request_head_html: String,
     authored_tab_keys: BTreeSet<u32>,
     fragment_mode: Option<String>,
@@ -39,12 +38,6 @@ struct ActivationOutput {
     control_hooks: Option<crate::control::Hooks>,
     shape_data: String,
     view_helpers: crate::expr::Helpers,
-    viewport_activation: bool,
-    has_inline_script: bool,
-    route_href: bool,
-    deferred_href: bool,
-    rebind_controls: bool,
-    cold_control: Option<bool>,
     boot: crate::tx_lazy::Boot,
     row_helpers: String,
     css_uses_delta: Vec<(usize, usize)>,
@@ -54,20 +47,32 @@ struct ActivationOutput {
     emitted: BTreeMap<String, BTreeSet<&'static str>>,
     document_handlers: BTreeMap<String, BTreeSet<&'static str>>,
     emitted_handlers: usize,
-    root_height: bool,
     local_insets: u32,
-    paired_paint: bool,
-    input: bool,
-    events_multiple: bool,
-    mode_children: bool,
-    editable_button_layout: bool,
     row_tables: BTreeSet<u32>,
     list_windows: crate::list_window::Selection,
+    selections: [bool; 11],
     // Plan fact flags toggled during script generation
     expr_helpers: crate::expr::Helpers,
     flags: ScriptFlags<bool>,
     materials: BTreeSet<String>,
     local_insets_fact: u32,
+}
+
+// These selections accumulate across scripts. Use the same order to capture and replay.
+fn selections<'a>(page: &'a mut Page, census: &'a mut Census) -> [&'a mut bool; 11] {
+    [
+        &mut page.viewport_activation,
+        &mut page.has_inline_script,
+        &mut page.route_href,
+        &mut page.deferred_href,
+        &mut page.rebind_controls,
+        &mut census.root_height,
+        &mut census.paired_paint,
+        &mut census.input,
+        &mut census.events_multiple,
+        &mut census.mode_children,
+        &mut census.editable_button_layout,
+    ]
 }
 
 // Replay enables the flags captured for this script and preserves earlier selections.
@@ -124,7 +129,6 @@ impl ActivationCache {
         ActivationInput {
             route_arms: plan.facts.route_arms.clone(),
             cold: page.cold,
-            cold_control: page.cold_control,
             request_head_html: page.request_head.html.clone(),
             authored_tab_keys: plan.facts.authored_tab_keys.clone(),
             fragment_mode: census.fragment_mode.clone(),
@@ -141,7 +145,6 @@ impl ActivationCache {
                 plan.facts.variable_address,
                 census.defer_cover,
                 census.defer_route_links,
-                census.development,
                 census.test_hooks,
                 census.split_regions,
                 census.data_regions,
@@ -149,6 +152,7 @@ impl ActivationCache {
                 census.shared_region_url,
                 census.region_template,
                 census.route_launch,
+                page.cold_control.is_some(),
                 page.initial_read,
                 page.window_baked,
                 plan.facts.live_style_choice,
@@ -173,9 +177,9 @@ impl ActivationCache {
             let cache = cache_rc.borrow();
             if let Some(output) = cache.entries.get(&key) {
                 apply_output(plan, page, census, output);
-                drop(cache);
                 #[cfg(test)]
                 {
+                    drop(cache);
                     cache_rc.borrow_mut().hits += 1;
                 }
                 return Ok(());
@@ -188,14 +192,39 @@ impl ActivationCache {
         let materials = plan.facts.materials.take();
         crate::resource::script(plan, page, census)?;
         if census.refusals.is_empty() {
-            let output = capture_output(
-                plan,
-                page,
-                census,
-                &prev_mode_css,
-                prev_emitted_handlers,
-                &prev_css_uses,
-            );
+            let mut mode_css = BTreeMap::new();
+            for (k, v) in &census.mode_css {
+                if prev_mode_css.get(k) != Some(v) {
+                    mode_css.insert(k.clone(), v.clone());
+                }
+            }
+            let output = ActivationOutput {
+                activation: page.activation.clone(),
+                activation_view: page.activation_view.clone(),
+                activation_module: page.activation_module,
+                region_edits: page.region_edits.clone(),
+                control_hooks: page.control_hooks.clone(),
+                shape_data: page.shape_data.clone(),
+                view_helpers: page.view_helpers,
+                boot: page.boot,
+                row_helpers: page.row_helpers.clone(),
+                css_uses_delta: census.css_sheet.diff_uses(&prev_css_uses),
+                route_selectors: census.route_selectors.clone(),
+                mode_css,
+                emitted: census.emitted.clone(),
+                document_handlers: census.document_handlers.clone(),
+                emitted_handlers: census
+                    .emitted_handlers
+                    .saturating_sub(prev_emitted_handlers),
+                local_insets: census.local_insets,
+                row_tables: census.row_tables.clone(),
+                list_windows: census.list_windows,
+                expr_helpers: plan.facts.expr_helpers.get(),
+                flags: script_flags(&plan.facts).map(Cell::get),
+                selections: selections(page, census).map(|flag| *flag),
+                materials: plan.facts.materials.borrow().clone(),
+                local_insets_fact: plan.facts.local_insets.get(),
+            };
             let mut cache = cache_rc.borrow_mut();
             #[cfg(test)]
             {
@@ -208,60 +237,6 @@ impl ActivationCache {
     }
 }
 
-fn capture_output(
-    plan: &Plan,
-    page: &Page,
-    census: &Census,
-    prev_mode_css: &BTreeMap<(String, usize), String>,
-    prev_emitted_handlers: usize,
-    prev_css_uses: &[usize],
-) -> ActivationOutput {
-    let mut mode_css = BTreeMap::new();
-    for (k, v) in &census.mode_css {
-        if prev_mode_css.get(k) != Some(v) {
-            mode_css.insert(k.clone(), v.clone());
-        }
-    }
-    ActivationOutput {
-        activation: page.activation.clone(),
-        activation_view: page.activation_view.clone(),
-        activation_module: page.activation_module,
-        region_edits: page.region_edits.clone(),
-        control_hooks: page.control_hooks.clone(),
-        shape_data: page.shape_data.clone(),
-        view_helpers: page.view_helpers,
-        viewport_activation: page.viewport_activation,
-        has_inline_script: page.has_inline_script,
-        route_href: page.route_href,
-        deferred_href: page.deferred_href,
-        rebind_controls: page.rebind_controls,
-        cold_control: page.cold_control,
-        boot: page.boot,
-        row_helpers: page.row_helpers.clone(),
-        css_uses_delta: census.css_sheet.diff_uses(prev_css_uses),
-        route_selectors: census.route_selectors.clone(),
-        mode_css,
-        emitted: census.emitted.clone(),
-        document_handlers: census.document_handlers.clone(),
-        emitted_handlers: census
-            .emitted_handlers
-            .saturating_sub(prev_emitted_handlers),
-        root_height: census.root_height,
-        local_insets: census.local_insets,
-        paired_paint: census.paired_paint,
-        input: census.input,
-        events_multiple: census.events_multiple,
-        mode_children: census.mode_children,
-        editable_button_layout: census.editable_button_layout,
-        row_tables: census.row_tables.clone(),
-        list_windows: census.list_windows,
-        expr_helpers: plan.facts.expr_helpers.get(),
-        flags: script_flags(&plan.facts).map(Cell::get),
-        materials: plan.facts.materials.borrow().clone(),
-        local_insets_fact: plan.facts.local_insets.get(),
-    }
-}
-
 fn apply_output(plan: &Plan, page: &mut Page, census: &mut Census, out: &ActivationOutput) {
     page.activation.clone_from(&out.activation);
     census.css_sheet.replay_uses(&out.css_uses_delta);
@@ -271,12 +246,6 @@ fn apply_output(plan: &Plan, page: &mut Page, census: &mut Census, out: &Activat
     page.control_hooks.clone_from(&out.control_hooks);
     page.shape_data.clone_from(&out.shape_data);
     page.view_helpers = out.view_helpers;
-    page.viewport_activation |= out.viewport_activation;
-    page.has_inline_script |= out.has_inline_script;
-    page.route_href |= out.route_href;
-    page.deferred_href |= out.deferred_href;
-    page.rebind_controls |= out.rebind_controls;
-    page.cold_control = out.cold_control;
     page.boot = out.boot;
     page.row_helpers.clone_from(&out.row_helpers);
 
@@ -303,13 +272,7 @@ fn apply_output(plan: &Plan, page: &mut Page, census: &mut Census, out: &Activat
         }
     }
     census.emitted_handlers += out.emitted_handlers;
-    census.root_height |= out.root_height;
     census.local_insets |= out.local_insets;
-    census.paired_paint |= out.paired_paint;
-    census.input |= out.input;
-    census.events_multiple |= out.events_multiple;
-    census.mode_children |= out.mode_children;
-    census.editable_button_layout |= out.editable_button_layout;
     census.row_tables.extend(out.row_tables.iter().copied());
     census.list_windows.merge_from(&out.list_windows);
 
@@ -320,6 +283,9 @@ fn apply_output(plan: &Plan, page: &mut Page, census: &mut Census, out: &Activat
     facts
         .local_insets
         .set(facts.local_insets.get() | out.local_insets_fact);
+    for (flag, enabled) in selections(page, census).into_iter().zip(out.selections) {
+        *flag |= enabled;
+    }
     for (flag, enabled) in script_flags(facts).into_iter().zip(out.flags) {
         if enabled {
             flag.set(true);

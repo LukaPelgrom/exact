@@ -1281,7 +1281,7 @@ impl<'a> Resolver<'a> {
                 }
             }
             Expr::Call(name, args, span) => {
-                if contract_types::records::is_record_call(name, &self.types.shapes) {
+                if contract_types::records::constructs(name, args, &self.types.shapes) {
                     // `Shape(field=…)` (LLP 1035.005.000 D3): the shape and
                     // each field it names.
                     if self.callee("shape", name, *span) {

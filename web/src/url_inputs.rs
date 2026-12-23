@@ -6,9 +6,7 @@ use std::{
 use crate::{plan::Plan, projection::frame_region};
 use exact_diag::Diagnostic;
 use exact_plan::bytecode::{instructions, Instruction};
-use exact_plan::{
-    ArmsId, Code, NodesId, Opcode, Operand, RegionKind, RegionsId, Stdlib, TypeKind, TypesId,
-};
+use exact_plan::{ArmsId, Code, NodesId, Opcode, RegionKind, RegionsId, Stdlib, TypeKind, TypesId};
 
 use crate::{
     diagnostic::{refusal, STATIC},
@@ -517,13 +515,11 @@ fn shared_href(plan: &Plan, expression: Code, arm: Option<ArmsId>) -> bool {
                 }
                 _ => {}
             }
-            for (operand, id) in op.op.operands().iter().zip(op.args) {
-                if matches!(operand, Operand::Idx("resources")) {
-                    pending.extend(
-                        crate::active::resource_inputs(plan, &plan.resources[id as usize])
-                            .map(|code| (code, None)),
-                    );
-                }
+            if crate::active::uses_resource(op.op) {
+                let resource = &plan.resources[id as usize];
+                pending.extend(
+                    crate::active::resource_inputs(plan, resource).map(|code| (code, None)),
+                );
             }
         }
     }

@@ -102,9 +102,8 @@ pub(crate) fn outlet_key(plan: &Plan) -> Option<Code> {
 pub(crate) fn pane_inputs(plan: &Plan, site: usize) -> Option<Code> {
     (!plan.resources.is_empty() && crate::routes::split::pane(plan, site)).then_some(())?;
     outlet_key(plan).filter(|&code| {
-        active::walk(plan, vec![code]).iter().any(|i| {
-            i.op.operands()
-                .contains(&exact_plan::Operand::Idx("resources"))
-        })
+        active::walk(plan, vec![code])
+            .iter()
+            .any(|i| crate::active::uses_resource(i.op))
     })
 }

@@ -101,6 +101,7 @@ routes nav:
   docsLearnGames3dDrawACableBetweenTwoAnimatedCharacters "/docs/learn/games-3d/draw-a-cable-between-two-animated-characters" render=build
   docsLearnGames3dTraceBothHandsThroughASwing "/docs/learn/games-3d/trace-both-hands-through-a-swing" render=build
   docsLearnGames3dCheckTheDeliveredPixels "/docs/learn/games-3d/check-the-delivered-pixels" render=build
+  docsLearnGames3dShipAMacGame "/docs/learn/games-3d/ship-a-mac-game" render=build
   aseprite "/docs/learn/aseprite" render=build
   twoFinger "/docs/learn/two-finger-input" render=build
   gamesWeb "/docs/learn/games-web" render=build
