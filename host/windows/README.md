@@ -1755,10 +1755,11 @@ Bind the key to one `image` with explicit dimensions and
 `object-fit="contain"`, as in [Files](../../apps/files/app.contract).
 Each publication replaces any unclaimed snapshot. The painter holds
 the displayed picture until it unmounts. Ask for a fresh snapshot
-when reopening the preview. When you resize the window, the painter
-uses bilinear filtering for scaled stills, including thumbnails.
-It weights colours by alpha so transparent pixels leave no fringe.
-At the original size it copies pixels directly.
+when reopening the preview. The painter copies pixels directly at the
+original size. When each displayed pixel covers at least eight source
+pixels on both axes, it averages an eight-by-eight grid of samples.
+Other sizes use bilinear filtering. Both filters weight colours by
+alpha so transparent pixels leave no fringe.
 
 For user-selected local files, enable `local-photos` and construct
 the preview with `PicturePreview::local_files()`. Large sequential

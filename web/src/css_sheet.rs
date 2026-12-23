@@ -49,7 +49,9 @@ fn style_expression(parts: Vec<String>, mut pending: Option<String>) -> String {
 
 /// A split template can remount a row in a document without the original page's class rule.
 pub(crate) fn can_share_class(plan: &Plan, site: NodesId, census: &crate::census::Census) -> bool {
-    census.css_sheet.enabled && !(census.split_regions && plan.node(site).arm.is_some())
+    census.css_sheet.enabled
+        && census.inline_ground != Some(site)
+        && !(census.split_regions && plan.node(site).arm.is_some())
 }
 
 #[derive(PartialEq)]

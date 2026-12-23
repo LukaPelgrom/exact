@@ -16,7 +16,7 @@ fn dialog_rows_follow_published_positions() {
                 id: None,
                 label: None,
                 kind: 1,
-                commanded: true,
+                accepts_modal: true,
                 closes: 0,
                 detents: String::new(),
                 grabber: 0,
@@ -199,6 +199,11 @@ fn a_press_opens_its_newly_mounted_target_once() {
             DialogAction::ShowModal,
         ),
         (
+            r#"commandfor="m" command="show-modal""#,
+            r#"dialog popover="manual""#,
+            DialogAction::ShowModal,
+        ),
+        (
             r#"commandfor="m" command="toggle-popover""#,
             r#"column popover="auto""#,
             DialogAction::Show,
@@ -225,7 +230,7 @@ fn a_press_opens_its_newly_mounted_target_once() {
         host.apply(&Op::Press("show"));
         host.apply(&Op::Take);
         let commands = host.engine.acknowledge_dialogs(host.last.unwrap()).unwrap();
-        assert_eq!(commands.len(), 1, "{button}");
+        assert_eq!(commands.len(), 1, "{button} on {target}");
         assert_eq!(commands[0].target, host.node("sheet"));
         assert_eq!(commands[0].action, action);
         if action == DialogAction::Show {
@@ -308,6 +313,23 @@ fn close_on_a_popover_is_not_a_cancel_button() {
 }
 
 #[test]
+fn an_alert_popover_accepts_a_modal_command() {
+    let mut host = presented(
+        r#"component App:
+  view:
+    main:
+      button "Open" commandfor="m" command="show-modal" testId="open"
+      column id="m" role="alertdialog" popover="auto" aria-label="Notice" testId="alert":
+        text "Update complete"
+        button "OK" popovertarget="m" popovertargetaction="hide"
+"#,
+    );
+    let open = host.node("open");
+    let alert = host.node("alert");
+    assert_eq!(host.scene.row::<Invocation>(open).unwrap().0.target, alert);
+}
+
+#[test]
 fn commands_require_the_right_target_kind_on_mount_and_afterwards() {
     use exact_engine_api::DialogCommands;
     let menu = if cfg!(any(exact_host_appkit, exact_android_canvas)) {
@@ -317,6 +339,7 @@ fn commands_require_the_right_target_kind_on_mount_and_afterwards() {
     };
     for (command, target) in [
         ("show-modal", menu),
+        ("show-modal", r#"column role="alertdialog""#),
         ("close", menu),
         ("request-close", menu),
         ("show-popover", "dialog"),
@@ -340,7 +363,7 @@ fn commands_require_the_right_target_kind_on_mount_and_afterwards() {
         assert!(host.apply(&Op::Press("mount")).contains("Accepted"));
         assert!(host.apply(&Op::Take).starts_with("taken"));
         let commands = host.engine.acknowledge_dialogs(host.last.unwrap()).unwrap();
-        assert!(commands.is_empty(), "{command}: {commands:?}");
+        assert!(commands.is_empty(), "{command} on {target}: {commands:?}");
         let go = host.node("go");
         assert!(host.scene.row::<Invocation>(go).is_none(), "{command}");
         assert!(host.apply(&Op::Press("go")).contains("Accepted"));

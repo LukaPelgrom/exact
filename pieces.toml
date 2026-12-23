@@ -382,6 +382,7 @@ grow = [
   [34, "Share one observer across selected document edges and preserve fractional CSS insets (LLP 1263.000 D2)."],
   [99, "Clip covered route panes and restore focus and pointer input on traversal (LLP 1172.007.000 D6)."],
   [-169, "Share activation flags, input checks and route emitters. Retain 150 of the 319 lines saved (LLP 1177.010 W5)."],
+  [126, "The page canvas takes the opaque background of a web root, so that colour shows behind the status bar, below short pages and in overscroll, and follows state, local mode and development edits."],
 ]
 
 [[piece]]
@@ -4348,6 +4349,7 @@ grow = [
   [22, "Ask a still picture provider once while its source stays mounted (LLP 1197 D1)."],
   [35, "Follow one touch contact from its start in the direct window (LLP 1231.000 D3)."],
   [107, "Direct CPU presenters soften visible content beneath glass while keeping borders and labels sharp as the box scrolls."],
+  [14, "Linux averages the pixels of a picture drawn much smaller than its size, so photo thumbnails do not shimmer."],
 ]
 
 [[piece]]

@@ -207,10 +207,15 @@ These are the system interface's own rules, from its guide to writing an app (`d
   can register a still provider through `Host::smooth_pictures_with`.
   Apps that supply pictures directly in a `View` can enable
   `smooth-view-pictures` for both `paint` and `paint_native`.
-  For resized pictures, map destination centres to source centres and
-  clamp at the edges. Interpolate alpha and premultiplied colour
-  bilinearly before applying opacity. Draw directly into the clipped
-  rows. Keep pixel-for-pixel copies, `Frame::picture` and providers
+  When each destination pixel spans at least eight source pixels on
+  both axes, divide its footprint into eight rows and eight columns.
+  Average the 64 cell centres. When a centre falls on a source pixel
+  boundary, choose the pixel nearer the middle of the footprint so
+  alternating stripes keep both colours at a 16-fold reduction.
+  For smaller reductions and enlargements, use bilinear interpolation
+  at pixel centres, clamping at the edges. Both filters combine alpha and
+  premultiplied colour before opacity. Draw directly into clipped rows.
+  Keep pixel-for-pixel copies, `Frame::picture` and providers
   registered through `pictures_with` on the nearest path.
   [Check both axes, coverage and clipping](../host/linux/tests/pictures.rs).
 

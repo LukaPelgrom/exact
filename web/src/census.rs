@@ -100,6 +100,8 @@ pub(crate) struct Census {
     pub(crate) pointer: crate::viewport_pointer::Sheet,
     pub(crate) css_sheet: crate::css_sheet::Sheet,
     pub(crate) css_sheet_used: Option<BTreeSet<usize>>,
+    /// The canvas observer reads this root's inline paint on initial and live rows.
+    pub(crate) inline_ground: Option<exact_plan::NodesId>,
     pub mode_css: BTreeMap<(String, usize), String>,
     pub ink_order: &'static str,
     pub mode_children: bool,

@@ -1005,10 +1005,16 @@ impl Turn<'_> {
                 _ => {}
             }
         }
-        match kind {
-            DialogTarget::Modal => dialog || (popover && alert),
-            DialogTarget::Popover => popover && !alert,
-            DialogTarget::Anchor => true,
+        kind.accepts(dialog, alert, popover)
+    }
+}
+
+impl crate::DialogTarget {
+    pub fn accepts(self, dialog: bool, alert: bool, popover: bool) -> bool {
+        match self {
+            Self::Modal => dialog || (popover && alert),
+            Self::Popover => popover && !alert,
+            Self::Anchor => true,
         }
     }
 }

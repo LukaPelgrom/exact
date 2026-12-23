@@ -548,7 +548,7 @@ pub struct FragmentArena {
 impl Default for FragmentArena {
     fn default() -> Self {
         let mut store = Storage {
-            fragments: crate::pages::Pages::with_first_page_capacity(256),
+            fragments: crate::pages::Pages::dense(),
             ..Storage::default()
         };
         // Space zero is the session's permanent unconstrained space.

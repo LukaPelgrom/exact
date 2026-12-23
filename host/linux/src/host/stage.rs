@@ -483,11 +483,11 @@ where
         self.engine.node_generation(node)
     }
 
-    /// Use bilinear sampling for scaled stills supplied by this provider.
+    /// Smooth resized stills, averaging a grid of samples for large reductions.
     #[cfg(feature = "smooth-pictures")]
     pub fn smooth_pictures_with(&mut self, pictures: Pictures) {
         self.pictures_with(pictures);
-        self.sampling = crate::frame::Sampling::Linear;
+        self.sampling = crate::frame::Sampling::Smooth;
     }
 
     /// Ask for each source only until it has a picture, and again if it leaves and returns.

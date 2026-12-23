@@ -702,7 +702,7 @@ struct DialogRoot {
     id: Option<Text>,
     label: Option<String>,
     kind: u32,
-    commanded: bool,
+    accepts_modal: bool,
     closes: u32,
     detents: String,
     grabber: u32,
@@ -763,16 +763,15 @@ impl Dialogs {
         let prop = |id: PropId| columns.as_ref()?.get(id as u16);
         let popover = prop(PropId::Popover);
         let has_popover = popover.is_some();
-        let commanded = props
+        let dialog = props
             .string(StringProperty::SemanticTag)
-            .is_some_and(|s| s == "dialog")
-            || has_popover;
+            .is_some_and(|s| s == "dialog");
         let mut entry = DialogEntry {
             root: None,
             id: None,
             part: None,
         };
-        if alert || commanded {
+        if alert || dialog || has_popover {
             let label = props
                 .owned(StringProperty::Label)
                 .map_err(|e| format!("{e:?}"))?;
@@ -801,7 +800,7 @@ impl Dialogs {
                 id: props.string(StringProperty::Id),
                 label,
                 kind,
-                commanded,
+                accepts_modal: exact_core::DialogTarget::Modal.accepts(dialog, alert, has_popover),
                 closes,
                 detents,
                 grabber,
@@ -983,7 +982,7 @@ impl Dialogs {
                 let path = invocation_scope(_core, numbers.id(node)?);
                 let (_, target) = (0..=path.len()).rev().find_map(|i| named.get(&path[..i]))?;
                 let root = self.roots.get(target)?;
-                let valid = (popover && root.popover) || (!popover && root.kind != 3);
+                let valid = (popover && root.popover) || (!popover && root.accepts_modal);
                 valid.then_some(*target)
             }
         };
@@ -1146,7 +1145,7 @@ impl Dialogs {
                 Dialog::new(
                     node,
                     root.kind,
-                    u32::from(root.commanded),
+                    u32::from(root.accepts_modal || root.popover),
                     root.closes,
                     u32::from(has_detents),
                     root.grabber,

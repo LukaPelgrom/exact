@@ -692,6 +692,28 @@ fn published_fixture(source: &str, design: Option<&str>) -> (tempfile::TempDir, 
 }
 
 #[test]
+fn editing_the_root_scheme_keeps_all_route_documents_in_place() {
+    let source = r#"routes nav:
+  home "/" render=build
+  about "/about" render=build
+
+component App:
+  view:
+    column color-scheme="light" background-color="light-dark(#fff, #000)":
+      text top(nav).name
+"#;
+    let (_app, design) = published_fixture(source, None);
+    let edit = design
+        .prepare_source(&source.replace("\"light\"", "\"dark\""))
+        .unwrap();
+    assert!(edit["styles"]["0"]
+        .as_str()
+        .unwrap()
+        .contains("color-scheme:dark"));
+    assert!(edit.get("edit_css").is_none());
+}
+
+#[test]
 fn seeded_short_preparation_drops_an_actual_reader_set() {
     use crate::paint_edit::Seed;
     let source = r#"component App

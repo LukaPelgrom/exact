@@ -159,6 +159,30 @@ component App
 }
 
 #[test]
+fn changing_whether_the_canvas_takes_the_root_background_requires_reopening() {
+    let opaque =
+        "component App\n  view\n    column background-color=\"#225588\"\n      text \"Page\"\n";
+    let translucent = opaque.replace("#225588", "#22558880");
+    for (before, after) in [
+        (opaque, translucent.as_str()),
+        (translucent.as_str(), opaque),
+    ] {
+        let app = app(before);
+        let design = publish(&app);
+        let paint = before.replace("#225588", "#A33528");
+        let actual = design.prepare_source(&paint).unwrap();
+        compare_delta(&full(&app, before), &full(&app, &paint), &actual);
+
+        let expected = Design::read(app.path()).unwrap().prepare_source(after);
+        assert!(expected
+            .as_ref()
+            .unwrap_err()
+            .contains("differs beyond its styles"));
+        assert_eq!(design.prepare_source(after), expected);
+    }
+}
+
+#[test]
 fn literal_colour_and_shadow_match_full_preparation() {
     let before = r##"component App
   view

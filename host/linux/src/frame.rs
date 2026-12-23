@@ -336,43 +336,49 @@ pub(crate) enum Sampling {
     #[default]
     Nearest,
     #[cfg(feature = "smooth-pictures")]
-    Linear,
+    Smooth,
 }
 
 /// Map destination pixel centres to source centres, clamping both taps at
 /// the edges. Keep 32 fractional bits in the step, then round to eight
 /// for the weights. Clipping only changes the first destination index.
 #[cfg(feature = "smooth-pictures")]
-fn axis(source: usize, dest: i32) -> impl Fn(usize) -> (usize, usize, u32) {
-    let step = ((source as u64) << 32) / dest as u64;
-    move |i| {
-        let centre = step * i as u64 + step / 2;
-        let position = (centre.saturating_sub(1 << 31) + (1 << 23)) >> 24;
-        let left = (position >> 8) as usize;
-        (left, (left + 1).min(source - 1), position as u32 & 255)
-    }
+fn axis(step: u64, size: usize, i: usize) -> (usize, usize, u32) {
+    let centre = step * i as u64 + step / 2;
+    let position = (centre.saturating_sub(1 << 31) + (1 << 23)) >> 24;
+    let left = (position >> 8) as usize;
+    (left, (left + 1).min(size - 1), position as u32 & 255)
+}
+
+/// Sample at odd sixteenths of the footprint. Resolve ties towards its
+/// middle so a 16-fold reduction keeps both colours of alternating stripes.
+#[cfg(feature = "smooth-pictures")]
+fn taps(size: u32, dest: i32, i: usize) -> [usize; 8] {
+    let (size, dest) = (u64::from(size), dest as u64);
+    let start = i as u64 * size;
+    // Scale only the remainder by 16 to keep the exact numerator in u64.
+    std::array::from_fn(|k| {
+        let offset = 16 * (start % dest) + (2 * k + 1) as u64 * size;
+        (start / dest + (offset - u64::from(k >= 4)) / (16 * dest)) as usize
+    })
 }
 
 #[cfg(feature = "smooth-pictures")]
-fn filtered([a, b, c, d]: [u32; 4], x: u32, y: u32) -> u32 {
-    if a == b && a == c && a == d {
-        return a;
+fn filtered<const N: usize>(pixels: [u32; N], weights: [u32; N]) -> u32 {
+    if N == 4 && pixels == [pixels[0]; N] {
+        return pixels[0];
     }
-    // The four weights add to 65,536. Even with both alpha and
-    // colour at 255 the weighted sum plus rounding fits in u32.
-    let wa = (256 - x) * (256 - y) * (a & 255);
-    let wb = x * (256 - y) * (b & 255);
-    let wc = (256 - x) * y * (c & 255);
-    let wd = x * y * (d & 255);
-    let coverage = wa + wb + wc + wd;
+    // The weights sum to 65536. Even for opaque white, channel sums
+    // including the half-unit for rounding fit into a u32.
+    let weighted = std::array::from_fn::<_, N, _>(|i| weights[i] * (pixels[i] & 255));
+    let coverage = weighted.iter().sum::<u32>();
     if coverage == 0 {
         return 0;
     }
     let channel = |shift: u32| {
-        let sum = wa * ((a >> shift) & 255)
-            + wb * ((b >> shift) & 255)
-            + wc * ((c >> shift) & 255)
-            + wd * ((d >> shift) & 255);
+        let sum = (0..N)
+            .map(|i| weighted[i] * ((pixels[i] >> shift) & 255))
+            .sum::<u32>();
         ((sum + coverage / 2) / coverage) << shift
     };
     channel(24) | channel(16) | channel(8) | ((coverage + 32768) >> 16)
@@ -639,7 +645,7 @@ impl Frame {
             pixels,
         };
         let dest = Rect::new(left, top, width as i32 * dx, height as i32 * dy);
-        self.linear(&source, dest, &[shape], clip, |pixel, rgba| {
+        self.smooth(&source, dest, &[shape], clip, |pixel, rgba| {
             *pixel = opaque(rgba)
         });
         true
@@ -667,11 +673,11 @@ impl Frame {
         let width = dest.w as usize;
         match sampling {
             #[cfg(feature = "smooth-pictures")]
-            Sampling::Linear if w != width || h != dest.h as usize => {
+            Sampling::Smooth if w != width || h != dest.h as usize => {
                 if dest.is_empty() {
                     return;
                 }
-                return self.linear(src, dest, mask, clip, |pixel, rgba| {
+                return self.smooth(src, dest, mask, clip, |pixel, rgba| {
                     blend(pixel, faded(rgba, alpha))
                 });
             }
@@ -688,7 +694,7 @@ impl Frame {
     }
 
     #[cfg(feature = "smooth-pictures")]
-    fn linear(
+    fn smooth(
         &mut self,
         src: &Picture,
         dest: Rect,
@@ -697,16 +703,28 @@ impl Frame {
         paint: impl Fn(&mut u32, u32),
     ) {
         let (w, h) = (src.width as usize, src.height as usize);
-        let column = axis(w, dest.w);
-        let line = axis(h, dest.h);
+        let dx = (u64::from(src.width) << 32) / dest.w as u64;
+        let dy = (u64::from(src.height) << 32) / dest.h as u64;
         self.rows(mask, clip.within(dest), |x, y, row| {
-            let (top, bottom, fy) = line((y - dest.y) as usize);
-            let upper = &src.pixels[top * w..][..w];
-            let lower = &src.pixels[bottom * w..][..w];
-            for (dx, pixel) in ((x - dest.x) as usize..).zip(row) {
-                let (l, r, fx) = column(dx);
-                let rgba = filtered([upper[l], upper[r], lower[l], lower[r]], fx, fy);
-                paint(pixel, rgba);
+            let j = (y - dest.y) as usize;
+            let pixels = ((x - dest.x) as usize..).zip(row);
+            if dx.min(dy) >= 8 << 32 {
+                let rows = taps(src.height, dest.h, j).map(|y| y * w);
+                for (i, pixel) in pixels {
+                    let columns = taps(src.width, dest.w, i);
+                    let samples = std::array::from_fn(|n| src.pixels[rows[n / 8] + columns[n % 8]]);
+                    paint(pixel, filtered(samples, [1024; 64]));
+                }
+            } else {
+                let (top, bottom, fy) = axis(dy, h, j);
+                let upper = &src.pixels[top * w..][..w];
+                let lower = &src.pixels[bottom * w..][..w];
+                for (i, pixel) in pixels {
+                    let (l, r, fx) = axis(dx, w, i);
+                    let colors = [upper[l], upper[r], lower[l], lower[r]];
+                    let (x, y) = (256 - fx, 256 - fy);
+                    paint(pixel, filtered(colors, [x * y, fx * y, x * fy, fx * fy]));
+                }
             }
         });
     }

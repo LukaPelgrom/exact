@@ -1120,8 +1120,6 @@ impl JobState {
         Self {
             session,
             generation,
-            caches: Pages::with_first_page_capacity(64),
-            leaf_memos: Pages::with_first_page_capacity(64),
             ..Default::default()
         }
     }

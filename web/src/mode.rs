@@ -442,6 +442,7 @@ pub(crate) fn boundary_ink(
 pub(crate) struct Declaration {
     pub text: String,
     pub root_height: bool,
+    pub opaque_background: bool,
     pub paired: bool,
 }
 
@@ -458,6 +459,7 @@ pub(crate) fn leaf(
     let mut first = Declaration {
         text: styles::declaration(&style, id, plan)?,
         root_height: styles::root_value(&style),
+        opaque_background: id == StyleId::BackgroundColor && crate::ground::opaque(&style),
         paired: styles::paired_value(style.get(id)),
     };
     census.local_insets |= plan.facts.local_insets.get();

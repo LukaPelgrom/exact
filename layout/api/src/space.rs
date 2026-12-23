@@ -646,7 +646,7 @@ impl Default for SpaceInterner {
         Self {
             next: 0,
             by_value: HashTable::new(),
-            values: Pages::with_first_page_capacity(256),
+            values: Pages::dense(),
             recent: [(0, EMPTY_SPACE_SLOT); RECENT_SPACES],
             last_id: EMPTY_SPACE_SLOT,
             last_compact: RARE_COMPACT,
@@ -792,10 +792,6 @@ impl SpaceInterner {
         make: impl FnOnce() -> SpaceEntry,
     ) -> SpaceId {
         let values = &mut self.values;
-        if self.by_value.len() == 1 && self.by_value.capacity() < 64 {
-            self.by_value
-                .reserve(64, |&id| values.get(&id).expect("unknown space").hash);
-        }
         let sid = match self.by_value.entry(
             hash,
             |&id| values.get(&id).is_some_and(|e| e.hash == hash && eq(e)),

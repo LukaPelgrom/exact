@@ -572,7 +572,11 @@ Replay the seven original cases that name macOS in separate AppKit windows. At 3
 
 Use the five transfer schedules from R80. Read the committed collection order both immediately after inserting 1018 and after the data settles. The same 1001, 1018, 1021 prefix appeared both times. Leaving Favorites closed its gap. Moving 1012 put it between 1001 and 1021. Collection 1003 cleared its highlight after receiving 1016, offered a JPEG file promise and refused a duplicate. Dropping on its page mounted the tile.
 
-All seven cases passed and each rejected one changed expectation at the intended line. The diagnostic build used the same resources as the standard build. It supplied items to the destination callbacks and read committed state. With no pasteboard server, the two text refusals used a local `NSPasteboardItem` at the host insertion boundary. Neither changed state. These checks leave system pasteboard delivery, gesture recognition and map imagery unmeasured.
+Set the initial content size before creating the session and window. The diagnostic build used the standard build’s plan, bytecode and assets. It supplied items to the destination callbacks and read committed state. All seven cases passed. Changing ten expectations across the seven cases produced ten failures at the intended lines.
+
+On macOS 27.0.1, put the text `Mount Fuji` on a uniquely named system pasteboard. Read it back and pass that board to `performDragOperation` through the dragging information. Both collection 1003 and Favorites refused it. The observed state stayed unchanged after each refusal. After adding 1016 to the empty collection, ask the file promise delegate to write the photo. The 577,720 bytes of `Mount Fuji.jpg` matched the bundled JPEG. This checks the provider without requiring a receiving application.
+
+Check gesture recognition separately in the standard build. Add Mount Fuji to Favorites, open Collections and scroll the strip to the end. Its last card ended 14 points inside the trailing edge. Check that the system and the app agree on the window under the pointer along the drag path. Drag the card to 2023 Trip, open the collection, go back and repeat. Posting mouse events for the drag and click showed one Mount Fuji tile each time. Clicking that tile opened Mount Fuji. Only the destination replay established that the duplicate was refused. For map imagery see R49.
 
 ### R82. A shorter inspector can hide a chosen row
 

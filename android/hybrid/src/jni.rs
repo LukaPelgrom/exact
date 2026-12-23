@@ -817,6 +817,7 @@ session_jni!(Java_exact_android_Native_failHttp(
 });
 
 /// The kernel ignores cores the app may not use, and refuses a mask with no others.
+#[cfg(target_os = "android")]
 #[no_mangle]
 pub extern "C" fn Java_exact_android_Native_runOnCores(_: JNIEnv, _: JClass, mask: JLong) {
     #[cfg(any(target_os = "android", target_os = "linux"))]
@@ -977,12 +978,11 @@ session_jni!(Java_exact_android_Native_back(
     // Valid visit IDs start at 0 (`0 .. 2^53 - 1`); negative values denote unqualified direct Back.
     // Both `back` and `back_if_visit` enforce `no_open_dialogs()` so Activity Back never pops
     // underlying routes while a native dialog is open or opening.
-    let ok = if expected_visit < 0 {
+    u8::from(if expected_visit < 0 {
         session.back(now)
     } else {
         session.back_if_visit(expected_visit as u64, now)
-    };
-    u8::from(ok)
+    })
 });
 
 session_jni!(Java_exact_android_Native_resizeWindow(

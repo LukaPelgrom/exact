@@ -400,6 +400,7 @@ pub(crate) fn project(
                     &viewport,
                     viewport_meta,
                     &page.request_head.html,
+                    &page.ground.script,
                     &page.shape_data,
                     page.edit_activation.as_deref().unwrap_or(&page.activation),
                 ],
@@ -447,7 +448,8 @@ pub(crate) fn project(
         } else {
             &page.split_style
         };
-        let mut root_css = format!("{root_css}{layout_css}{route_css}{}", shared.fonts);
+        let ground = &page.ground.css;
+        let mut root_css = format!("{root_css}{ground}{layout_css}{route_css}{}", shared.fonts);
         if let Some(scheme) = scheme {
             output::append_scheme(&mut root_css, scheme);
         }

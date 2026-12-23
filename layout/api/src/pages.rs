@@ -95,8 +95,7 @@ pub struct Pages<V> {
     /// The primary page number and page index a lookup last resolved: a box's tables
     /// are read many times in a row on one page. `remove_page` forgets it.
     recent: core::cell::Cell<(u32, u32)>,
-    /// Initial slot capacity for the first page pushed into this table.
-    first_cap: u16,
+    dense: bool,
 }
 
 /// No primary page number: they are below `PRIMARY_LIMIT`.
@@ -104,13 +103,6 @@ const NO_RECENT: (u32, u32) = (u32::MAX, 0);
 
 impl<V> Default for Pages<V> {
     fn default() -> Self {
-        Self::with_first_page_capacity(0)
-    }
-}
-
-impl<V> Pages<V> {
-    /// A table whose first page starts full size starts every page so.
-    pub(crate) fn with_first_page_capacity(cap: usize) -> Self {
         Self {
             index: PageIndex::default(),
             chunks: Vec::new(),
@@ -118,7 +110,7 @@ impl<V> Pages<V> {
             live: 0,
             overflow: 0,
             recent: core::cell::Cell::new(NO_RECENT),
-            first_cap: cap.min(PAGES_PER_CHUNK) as u16,
+            dense: false,
         }
     }
 }
@@ -770,6 +762,14 @@ impl NodeMarks {
 }
 
 impl<V> Pages<V> {
+    /// Sequential ids fill later pages during resizes. Only page zero can serve a tiny view.
+    pub(crate) fn dense() -> Self {
+        Self {
+            dense: true,
+            ..Self::default()
+        }
+    }
+
     #[inline(never)]
     #[cold]
     fn push_page(&mut self, number: u128) -> usize {
@@ -778,13 +778,12 @@ impl<V> Pages<V> {
             let cap = if index == 0 { 4 } else { PAGES_PER_CHUNK };
             self.chunks.push(Vec::with_capacity(cap));
         }
-        let cap = if self.pages == 0 || self.first_cap as usize == PAGES_PER_CHUNK {
-            usize::from(self.first_cap)
-        } else if self
-            .chunks
-            .last()
-            .and_then(|c| c.last())
-            .is_some_and(|prev| prev.number.checked_add(1) == Some(number) && prev.live >= 64)
+        let cap = if (self.dense && number != 0)
+            || self
+                .chunks
+                .last()
+                .and_then(|c| c.last())
+                .is_some_and(|prev| prev.number.checked_add(1) == Some(number) && prev.live >= 64)
         {
             PAGES_PER_CHUNK
         } else {
