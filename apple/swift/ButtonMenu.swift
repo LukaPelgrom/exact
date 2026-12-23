@@ -50,7 +50,7 @@ private func menuItemLabels(_ snapshot: Snapshot, _ child: UInt32) -> (String, S
       ((snapshot.row(id, .authored) as ExactSceneAuthored?)?.state ?? 0) & SceneState.displayNone
         == 0
     else { continue }
-    let value = snapshot.text(id)
+    let value = snapshot.text(id).trimmingCharacters(in: .whitespacesAndNewlines)
     if value.isEmpty { continue }
     if let first { return (first, value) }
     first = value
@@ -137,7 +137,7 @@ func menuElements(
       if let pop { return pop(host, deliver) }
       deliver(host)
     }
-    action.accessibilityLabel = name
+    if !name.isEmpty { action.accessibilityLabel = name }
     sections[sections.count - 1].append(action)
   }
   let nonEmpty = sections.filter { !$0.isEmpty }

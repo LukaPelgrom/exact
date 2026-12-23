@@ -537,28 +537,45 @@ extension ChromeBarItemsMain {
       let inlineSettings = try! JSONDecoder().decode(
         ArrangementSettings.self,
         from: Data("{\"pane-layout\":\"horizontal\",\"title-display\":\"inline\"}".utf8))
+      snap.chromes[20]?.title_mode = 2
+      session.applyNavigationChrome(changed: true, coverage: [])
+      check(item.titleView != nil, "missing leading heading")
+      let leading = item.leftBarButtonItems?.last
+      session.arrangementOwner = owner
+      arr.apply(largeSettings, to: owner, primary: nil, secondary: nil)
+      syncArrangementTitle(session, owner, 20)
+      check(
+        item.titleView == nil && item.leftBarButtonItems?.last !== leading,
+        "arrangement kept a second heading beside its large title")
+      arr.apply(inlineSettings, to: owner, primary: nil, secondary: nil)
+      session.applyNavigationChrome(changed: true, coverage: [])
+      check(item.titleView == nil, "a header update displaced the arranged title")
+      arr.release(owner)
+      session.arrangementOwner = nil
+      syncArrangementTitle(session, owner, 20)
+      check(item.titleView != nil, "releasing the arrangement lost the leading title")
       snap.chromes[20]?.title_mode = 0
       snap.store.texts[key] = "\u{00A0}"
       session.applyNavigationChrome(changed: true, coverage: [])
       check(
         owner.title == "" && item.largeTitle == nil, "inline blank must start with nil largeTitle")
       arr.apply(largeSettings, to: owner, primary: nil, secondary: nil)
-      syncBlankLargeTitle(session, owner, 20)
+      syncArrangementTitle(session, owner, 20)
       check(
         owner.title == "" && item.largeTitle == "\u{00A0}",
         "arrangement large mode must reserve blank largeTitle")
       arr.apply(inlineSettings, to: owner, primary: nil, secondary: nil)
-      syncBlankLargeTitle(session, owner, 20)
+      syncArrangementTitle(session, owner, 20)
       check(
         owner.title == "" && item.largeTitle == nil,
         "arrangement inline mode must clear blank largeTitle")
       arr.apply(largeSettings, to: owner, primary: nil, secondary: nil)
-      syncBlankLargeTitle(session, owner, 20)
+      syncArrangementTitle(session, owner, 20)
       check(
         owner.title == "" && item.largeTitle == "\u{00A0}",
         "arrangement large mode restore must reserve blank largeTitle")
       arr.release(owner)
-      syncBlankLargeTitle(session, owner, 20)
+      syncArrangementTitle(session, owner, 20)
       check(
         owner.title == "" && item.largeTitle == nil,
         "arrangement release must restore nil largeTitle")

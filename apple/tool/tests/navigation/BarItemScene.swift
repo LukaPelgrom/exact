@@ -194,7 +194,13 @@ final class FakeModals {
   var navigation: [UInt32: UINavigationController] = [:]
 }
 
+@MainActor
+func arrangementOwnsBar(_ host: SessionView, _ controller: UIViewController) -> Bool {
+  host.arrangementOwner === controller
+}
+
 final class SessionView: UIView {
+  weak var arrangementOwner: UIViewController?
   let editor = UITextField()
   var snapshot: Snapshot?
   var mountedRoots: [UInt32] = []

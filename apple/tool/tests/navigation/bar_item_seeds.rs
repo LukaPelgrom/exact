@@ -6,9 +6,14 @@ pub(super) const SEEDS: &[(&str, &str, &str)] = &[
             "leading title missed a change in text size",
         ),
         (
-            "prepareLeadingTitle(c, row)",
+            "prepareLeadingTitle(c, arranged ? nil : row)",
             "",
             "missing leading heading",
+        ),
+        (
+            "arranged ? nil : row",
+            "row",
+            "arrangement kept a second heading beside its large title",
         ),
         (
             "let hidden = page.toolbarItems?.isEmpty != false",

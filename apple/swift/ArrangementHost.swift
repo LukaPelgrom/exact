@@ -229,7 +229,7 @@ private final class Arrangements {
       }
       pair.bar.apply(settings, to: owner, primary: primary, secondary: secondary)
       pair.ownerNode = ownerNode
-      syncBlankLargeTitle(host, owner, ownerNode)
+      syncArrangementTitle(host, owner, ownerNode)
     }
     if state.pairs.isEmpty {
       objc_setAssociatedObject(host, key, nil, .OBJC_ASSOCIATION_RETAIN_NONATOMIC)
@@ -263,7 +263,7 @@ private final class Arrangements {
       if pair.ownerNode != 0, let entry = host.entryByNode[pair.ownerNode],
         host.controllers[entry.visit] === owner
       {
-        syncBlankLargeTitle(host, owner, entry.node)
+        syncArrangementTitle(host, owner, entry.node)
       }
     }
     pair.controller.willMove(toParent: nil)
@@ -277,4 +277,8 @@ private final class Arrangements {
   }
 }
 
+@MainActor
+private func syncArrangementTitle(_ host: SessionView, _ c: some UIViewController, _ node: UInt32) {
+  syncBlankLargeTitle(host, c, node)
+}
 @MainActor private func syncBlankLargeTitle(_: some UIView, _: UIViewController, _: UInt32) {}

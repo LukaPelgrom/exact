@@ -714,13 +714,14 @@ extension SessionView {
     _ c: UIViewController, _ node: UInt32, in scene: Snapshot, on bar: UINavigationBar
   ) -> ExactSceneChrome? {
     let row = chrome(node)
-    if !arrangementOwnsBar(self, c) {
+    let arranged = arrangementOwnsBar(self, c)
+    if !arranged {
       // UIKit reads both settings when it installs a stack or begins a push.
       if row?.title_mode == 1, !bar.prefersLargeTitles { bar.prefersLargeTitles = true }
       c.navigationItem.largeTitleDisplayMode = row?.title_mode == 1 ? .always : .never
     }
     syncBlankLargeTitle(self, c, node)
-    prepareLeadingTitle(c, row)
+    prepareLeadingTitle(c, arranged ? nil : row)
     let key = ObjectIdentifier(c)
     let prior = ChromeBarCache.attached(to: self)?.titles[key]
     let styled = row.map { $0.mode == 2 || $0.subtitle != 0 || $0.title_weight != 0 } ?? false
@@ -933,7 +934,7 @@ func syncBlankLargeTitle(_ host: SessionView, _ c: UIViewController, _ node: UIn
   -> (button: UIBarButtonItem?, changed: Bool)
 { (nil, false) }
 @MainActor private func leadingSubtitle(_: some UINavigationItem, _: String?) -> Bool { false }
-private func arrangementOwnsBar(_: some UIView, _: UIViewController) -> Bool { false }
+func arrangementOwnsBar(_: some UIView, _: UIViewController) -> Bool { false }
 @MainActor private func chromeReadoutCacheEnabled(_: some AnyObject) -> Bool { false }
 @MainActor private func remountReleasedReadoutsHook(_: some UIView, _: Snapshot) {}
 @MainActor private func nativeRootScrollView(_: some UIView, _: UIView?) -> UIScrollView? { nil }

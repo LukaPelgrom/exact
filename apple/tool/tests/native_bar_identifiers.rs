@@ -637,6 +637,8 @@ final class Snapshot {
   var enabled = true
   var checked = false
   func hrefValue(_ id: UInt32) -> String { destination }
+  var label = "Lake"
+  var name = "Trip"
   var detail: String?
   var symbol = "star"
   func role(_ id: UInt32) -> SceneRole {
@@ -654,13 +656,13 @@ final class Snapshot {
     if id == 4 { return detail == nil ? [5] : [11, 5, 11, 11, 6, 11] }
     return id == 5 && detail != nil ? [12, 13] : []
   }
-  func text(_ id: UInt32) -> String { id == 12 ? "Lake" : detail ?? "" }
+  func text(_ id: UInt32) -> String { id == 12 ? label : detail ?? "" }
   func parent(_ id: UInt32) -> Int64 {
     if id == 2 { return menuParent }
     if id == 4 { return groupParent }
     return id == 5 ? 4 : 2
   }
-  func name(_ id: UInt32) -> String { id == 3 ? "Collections" : "Trip" }
+  func name(_ id: UInt32) -> String { id == 3 ? "Collections" : name }
   func inert(_ id: UInt32) -> Bool { covered }
   func acceptsTarget(_ id: UInt32, generation: UInt32) -> Bool {
     !inert(id) && node(id)?.generation == generation
@@ -825,6 +827,14 @@ final class SessionView: UIView {
           "the page button has no deferred pull-down")
     func pageChoice() -> UIAction { buttonMenuElements(host, button).first as! UIAction }
     scene.detail = "Day trip"
+    scene.label = "   "
+    scene.name = ""
+    let section = buttonMenuElements(host, button).first as! UIMenu
+    let plain = section.children.first as! UIAction
+    check(plain.title == "Day trip" && plain.subtitle == nil, "blank text hid the menu title")
+    check(plain.accessibilityLabel == nil, "an empty label suppressed the accessible title")
+    scene.label = "Lake"
+    scene.name = "Trip"
     let sections = buttonMenuElements(host, button).compactMap { $0 as? UIMenu }
     check(sections.count == 2 && sections.allSatisfy {
       $0.options.contains(.displayInline) && $0.children.count == 1
@@ -1086,6 +1096,18 @@ final class SessionView: UIView {
                 anchor: "live.header.generation == opening.generation",
                 replacement: "($active || live.header.generation == opening.generation)",
                 failure: "a page choice crossed a session generation",
+            },
+            Mutation {
+                file: "ButtonMenu.swift",
+                anchor: "snapshot.text(id).trimmingCharacters(in: .whitespacesAndNewlines)",
+                replacement: "$active ? snapshot.text(id) : snapshot.text(id).trimmingCharacters(in: .whitespacesAndNewlines)",
+                failure: "blank text hid the menu title",
+            },
+            Mutation {
+                file: "ButtonMenu.swift",
+                anchor: "if !name.isEmpty",
+                replacement: "if $active || !name.isEmpty",
+                failure: "an empty label suppressed the accessible title",
             },
             Mutation {
                 file: "ButtonMenu.swift",

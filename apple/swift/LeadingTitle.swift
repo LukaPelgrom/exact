@@ -67,3 +67,17 @@ func leadingSubtitle(_ item: UINavigationItem, _ value: String?) -> Bool {
   title.subtitle.isHidden = value == nil
   return true
 }
+
+// The panes can take or release the bar after the route has projected its heading.
+@MainActor
+func syncArrangementTitle(_ host: SessionView, _ c: UIViewController, _ node: UInt32) {
+  let leading = host.chrome(node)?.title_mode == 2 && !arrangementOwnsBar(host, c)
+  guard leading != (c.navigationItem.titleView is LeadingTitle),
+    let scene = host.snapshot, let bar = c.navigationController?.navigationBar
+  else {
+    syncBlankLargeTitle(host, c, node)
+    return
+  }
+  let row = host.projectChromeTitle(c, node, in: scene, on: bar)
+  host.applyChromeBarItems(c, routeNode: node, chrome: row, in: scene)
+}
