@@ -1474,6 +1474,7 @@ grow = [
   [131, "A full-screen iOS app can count late UIKit updates without drawing over its content and copy the report on demand."],
   [147, "Apps can distinguish provisional text from a confirmed word on UIKit and get a build-time remedy on hosts without a completion signal."],
   [1, "Headings in a bundled or generic font are drawn on iOS at the weight they are measured with."],
+  [167, "An iOS app can place a live title beside Back, keep it legible as text size changes and group menu actions with symbols, subtitles and accessible names."],
 ]
 
 [[piece]]
@@ -2314,6 +2315,7 @@ grow = [
   [124, "Apps can distinguish provisional text from a confirmed word on UIKit and get a build-time remedy on hosts without a completion signal."],
   [1, "The shipping iOS session builds without warnings: the shared spacing reader is compiled only where something reads it."],
   [44, "Headings in a bundled or generic font are drawn on iOS at the weight they are measured with."],
+  [35, "An iOS app can place a live title beside Back, keep it legible as text size changes and group menu actions with symbols, subtitles and accessible names."],
 ]
 
 [[piece]]
@@ -3410,6 +3412,7 @@ grow = [
   [37, "Carry the view reader edge mask and generation through the layout driver (LLP 1263.000 D2)."],
   [12, "Track changes to the reporting axis in the existing layout flags (LLP 1172.002 E7)."],
   [2, "Carry the host’s local list margin with the controller allocation (LLP 1263.004 D6)."],
+  [6, "An iOS app can place a live title beside Back, keep it legible as text size changes and group menu actions with symbols, subtitles and accessible names."],
 ]
 
 [[piece]]
