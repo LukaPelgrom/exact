@@ -1138,3 +1138,26 @@ fn check(case: Case, report: &Value, development: bool) -> std::result::Result<(
     }
     Ok(())
 }
+
+#[test]
+#[ignore = "drives marked and ordinary edits in a mounted UIKit field"]
+fn uikit_composition() -> Result<()> {
+    let product = build::build_app_core_from(
+        Options {
+            simulator: true,
+            development: true,
+            reference: false,
+        },
+        "phase-field-composition",
+        &field_source("composition", include_str!("composition.contract")),
+    )?;
+    let mut device = Simulator::named("field-composition")?;
+    device.install(&product)?;
+    let _ = fs::remove_file(device.documents(&product)?.join("fields.json"));
+    let pid = device.start(&product, &["--fields-suite", "--composition"])?;
+    let row = device.tree(&product, "fields.json", pid)?;
+    device.stop(pid)?;
+    assert_eq!(row["failures"], json!([]), "{row}");
+    assert_eq!(row["comparisons"], 14);
+    Ok(())
+}

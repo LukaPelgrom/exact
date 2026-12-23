@@ -541,7 +541,17 @@ impl<const DATA: bool, const SELECT: u32> Session<DATA, SELECT> {
         payload: Option<Value>,
         now: Option<f64>,
     ) -> Result<Vec<SlotsId>, ActionError> {
-        self.dispatch_input(target, kind, payload, now, None)
+        self.dispatch_input(target, kind, payload, now, None, false)
+    }
+
+    /// A value captured while the editor still had marked text.
+    pub fn dispatch_marked(
+        &mut self,
+        target: SlotId,
+        value: Value,
+        now: Option<f64>,
+    ) -> Result<Vec<SlotsId>, ActionError> {
+        self.dispatch_input(target, EventKind::Input, Some(value), now, None, true)
     }
 
     fn dispatch_input(
@@ -551,6 +561,7 @@ impl<const DATA: bool, const SELECT: u32> Session<DATA, SELECT> {
         payload: Option<Value>,
         now: Option<f64>,
         mouse: Option<&dyn Fn() -> Value>,
+        composing: bool,
     ) -> Result<Vec<SlotsId>, ActionError> {
         let missing = ActionError::Event(EventError::UnknownTarget(target));
         self.sampled(now, missing, |s| {
@@ -564,7 +575,15 @@ impl<const DATA: bool, const SELECT: u32> Session<DATA, SELECT> {
             if input && args.len() + 1 == s.plan.action(action).params.len as usize {
                 if let Some(value) = args.last().filter(|v| v.is_str()) {
                     // A full value alone supplies neither a caret nor an insertion.
-                    args.push(crate::input_record(value, false, [0, 0], "none", "", None));
+                    args.push(crate::input_record(
+                        value,
+                        false,
+                        [0, 0],
+                        "none",
+                        "",
+                        None,
+                        composing,
+                    ));
                 }
             }
             s.invoke(action, &args, context, |_, _| Ok(()))
@@ -1379,6 +1398,8 @@ fn eval(
 
 mod boot;
 use boot::launchable;
+#[cfg(not(exact_core_product))]
+pub use boot::DevelopmentLaunch;
 pub use boot::{boot_linked, boot_product, boot_selected, Admitted};
 
 /// Each distinct refusal is journaled once per commit.

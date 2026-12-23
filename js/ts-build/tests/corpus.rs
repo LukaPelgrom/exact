@@ -1127,7 +1127,8 @@ fn mounted_source_errors_name_the_authored_file() {
 fn driver_and_web_sources_resolve_workspace_packages() {
     use std::fs;
 
-    let Some(_) = resolve_tools_or_skip("driver_and_web_sources_resolve_workspace_packages") else {
+    let Some(tools) = resolve_tools_or_skip("driver_and_web_sources_resolve_workspace_packages")
+    else {
         return;
     };
     let tmp = tempfile::tempdir().unwrap();
@@ -1164,6 +1165,7 @@ export function countLetters(text: string) { return text.length + word.length + 
 
             let mut observed = std::collections::BTreeSet::new();
             let files = exact_js_ts_build::bundle_app_sources(
+                &tools,
                 &app,
                 "org.exact.fixture",
                 &Default::default(),
@@ -1196,7 +1198,8 @@ export function countLetters(text: string) { return text.length + word.length + 
                 dep_root: Some(workspace),
                 ..req
             };
-            let err = exact_js_ts_build::bundle_local_esm(&explicit, &[], None).unwrap_err();
+            let err =
+                exact_js_ts_build::bundle_local_esm(&tools, &explicit, &[], None).unwrap_err();
             assert_eq!(err.code(), "contract-ts-typecheck", "{err}");
             assert_eq!(err.location.unwrap().file, workspace.join(suffix));
         },

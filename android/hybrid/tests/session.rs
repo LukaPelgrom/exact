@@ -860,3 +860,60 @@ fn pre_text_remeasures_when_android_wraps_at_a_narrower_width() {
         assert_eq!(&node.frame[2..], &[width, height]);
     }
 }
+
+#[cfg(exact_native)]
+fn toggle_frames(style: &str) -> [wire::Node; 3] {
+    let plan = compile_plan(&format!(
+        r#"component App:
+  state on = true
+  action toggle:
+    on = !on
+  view:
+    main width="100%" height="100%" viewport-fit="cover" testId="box" {style}:
+      button "Toggle" press=toggle testId="toggle"
+"#
+    ));
+    let viewport = exact_engine_api::DEFAULT_VIEWPORT;
+    let mut session =
+        Session::boot(&plan, 1, viewport, SafeAreaInsets::default(), FixedMeasure).unwrap();
+    let mut scene = wire::Mirror::default();
+    std::array::from_fn(|step| {
+        if step != 0 {
+            let id = scene.by_test_id("toggle").unwrap();
+            assert!(session.press(scene.revision, id, scene.nodes[&id].generation, step as u64));
+        }
+        let delta = scene.apply(&session.take_and_acknowledge_delta().unwrap());
+        assert_eq!(delta.whole, step == 0);
+        scene.nodes[&scene.by_test_id("box").unwrap()].clone()
+    })
+}
+
+#[test]
+#[cfg(exact_native)]
+fn status_style_reaches_the_window_without_a_fill_change() {
+    let frames = toggle_frames(r#"status-bar-style=(on ? "light-content" : "dark-content")"#);
+    let icons = frames.map(|n| n.light_icons);
+    assert_eq!(icons, [Some(true), Some(false), Some(true)]);
+}
+
+#[test]
+#[cfg(exact_native)]
+fn outer_shadow_changes_without_a_fill_change() {
+    let frames = toggle_frames(r##"box-shadow=(on ? "0 12px 22px #06445AC0" : "none")"##);
+    let expected = Some(([0., 12., 22., 0.], 0xc006445a));
+    assert_eq!(frames.map(|n| n.shadow), [expected, None, expected]);
+}
+
+#[test]
+#[cfg(all(exact_native, exact_scene_admission))]
+fn local_scheme_updates_auto_icons_and_shadow_ink() {
+    let frames = toggle_frames(
+        r#"color-scheme=(on ? "dark" : "light") status-bar-style="auto" box-shadow="0 0 0 6px light-dark(#123456,#abcdef)""#,
+    );
+    let paint = |dark, ink| (Some(dark), Some(([0., 0., 0., 6.], ink)));
+    let dark = paint(true, 0xffabcdef);
+    assert_eq!(
+        frames.map(|n| (n.light_icons, n.shadow)),
+        [dark, paint(false, 0xff123456), dark]
+    );
+}

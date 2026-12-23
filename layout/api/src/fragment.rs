@@ -3,7 +3,7 @@ use crate::no_std_collections::HashMap;
 #[cfg(exact_core_no_std)]
 #[allow(unused_imports)]
 use crate::no_std_prelude::*;
-use crate::{child_list::*, space::*, types::*, LineRecord};
+use crate::{child_list::*, space::*, style::NodeInfo, types::*, LineRecord};
 use alloc::{collections::VecDeque, rc::Rc};
 use core::cell::RefCell;
 use exact_layout_unit::*;
@@ -378,6 +378,10 @@ impl ColumnRecord {
     }
 }
 impl Storage {
+    #[inline(always)]
+    fn space(&self, id: SpaceId) -> &ConstraintSpace {
+        self.spaces.get(id).expect("unknown space")
+    }
     fn retain(&mut self, id: FragmentId) {
         self.fragments.get_mut(&id).expect("unknown fragment").1 += 1
     }
@@ -660,6 +664,17 @@ impl FragmentArena {
         let store = self.store.borrow();
         f(&store.fragments.get(&id).expect("unknown fragment").0)
     }
+    /// Reads a fragment and the space it was laid out in, as `with` does.
+    #[inline(always)]
+    pub fn with_space<R>(
+        &self,
+        id: FragmentId,
+        f: impl FnOnce(&Fragment, &ConstraintSpace) -> R,
+    ) -> R {
+        let store = self.store.borrow();
+        let fragment = &store.fragments.get(&id).expect("unknown fragment").0;
+        f(fragment, store.space(fragment.key.0))
+    }
     /// If `parent` has a non-provisional child fragment at `index` for `node`,
     /// returns `(child_id, epoch)`.
     #[inline]
@@ -674,31 +689,30 @@ impl FragmentArena {
         let cf = &s.fragments.get(&cid)?.0;
         (cf.node == node && cf.provisional.is_none()).then_some((cid, cf.key.1))
     }
-    /// If `parent` has a clean, non-provisional child fragment at `index` matching
-    /// `(node, epoch, norm)`, `norm` a normalized space, retains and returns its `FragmentId`.
+    /// The child fragment at `index` of `parent`, retained, if it answers for `node` in
+    /// `space`; if not, what `prev_child_at` returns.
     #[inline]
-    pub fn reuse_child_if_matches(
+    pub fn reuse_child_at(
         &self,
         parent: FragmentId,
         index: usize,
-        node: NodeKey,
-        epoch: Epoch,
-        norm: &ConstraintSpace,
-    ) -> Option<FragmentId> {
+        (node, info): (NodeKey, &NodeInfo<'_>),
+        space: &ConstraintSpace,
+    ) -> Result<FragmentId, Option<FragmentId>> {
         let mut guard = self.store.borrow_mut();
         let s = &mut *guard;
-        let cid = s.fragments.get(&parent)?.0.children.get(index)?.fragment;
-        let (cf, refs) = s.fragments.get_mut(&cid)?;
-        if cf.node == node
-            && cf.key.1 == epoch
-            && cf.provisional.is_none()
-            && s.spaces.get(cf.key.0) == Some(norm)
-        {
-            *refs += 1;
-            Some(cid)
-        } else {
-            None
+        let parent = &s.fragments.get(&parent).ok_or(None)?.0;
+        let id = parent.children.get(index).ok_or(None)?.fragment;
+        let (child, refs) = s.fragments.get_mut(&id).ok_or(None)?;
+        if child.node != node || child.provisional.is_some() {
+            return Err(None);
         }
+        let kept = s.spaces.get(child.key.0).expect("unknown space");
+        if child.key.1 != info.epoch || !kept.answers(space, info) {
+            return Err(Some(id));
+        }
+        *refs += 1;
+        Ok(id)
     }
     /// Reads two fragments under a single arena borrow.
     #[inline]
@@ -843,21 +857,8 @@ impl FragmentArena {
         }
         id
     }
-    /// Whether fragment `id` was laid out in `norm`, a normalized space.
-    pub(crate) fn laid_out_in(&self, id: FragmentId, norm: &ConstraintSpace) -> bool {
-        let store = self.store.borrow();
-        let space = store.fragments.get(&id).expect("unknown fragment").0.key.0;
-        store.spaces.get(space) == Some(norm)
-    }
     pub fn space(&self, id: SpaceId) -> ConstraintSpace {
-        *self.store.borrow().spaces.get(id).expect("unknown space")
-    }
-    /// The space of fragment `id`, and which of its sizes were given there.
-    pub fn given_sizes(&self, id: FragmentId) -> (SpaceId, [bool; 2]) {
-        let store = self.store.borrow();
-        let space = store.fragments.get(&id).expect("unknown fragment").0.key.0;
-        let fixed = store.spaces.get(space).expect("unknown space").fixed;
-        (space, fixed.map(|size| size.is_some()))
+        *self.store.borrow().space(id)
     }
     /// Public for tests.
     pub fn release_space(&self, id: SpaceId) {

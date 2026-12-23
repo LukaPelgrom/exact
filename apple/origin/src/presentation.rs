@@ -210,8 +210,8 @@ impl Presentation {
     #[cfg(any(test, feature = "timer"))]
     fn holds_text(&self, node: u32, generation: u32) -> bool {
         self.clock.waiting.iter().any(|arrival| {
-            matches!(arrival, Arrival::Input { target, input: Event::Text { .. }, .. }
-                if target.node == node && target.generation == generation)
+            matches!(arrival, Arrival::Input { target, input, .. }
+                if input.text_edit_node().is_some() && target.node == node && target.generation == generation)
         })
     }
 

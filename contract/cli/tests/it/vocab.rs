@@ -482,6 +482,7 @@ fn contextual_attributes_are_refused_elsewhere() {
         ("transform", "view", "transform=\"skewX(10deg)\""),
         ("selectionchange", "view", "selectionchange=done"),
         ("beforeinput", "view", "beforeinput=done"),
+        ("compositionend", "view", "compositionend=got"),
         ("name", "view", "name=\"station\""),
         ("markup", "view", "markup=\"markdown\""),
         (

@@ -293,7 +293,9 @@ pub(crate) fn prepare(
             .iter()
             .map(|(js, _)| js.as_str())
             .collect::<Vec<_>>();
-        let bundle = bundle_local_esm(&req, &linked, maps.as_mut()).map_err(|e| e.to_string())?;
+        let tools = super::types::required(root)?;
+        let bundle =
+            bundle_local_esm(&tools, &req, &linked, maps.as_mut()).map_err(|e| e.to_string())?;
         modules.truncate(1);
         modules[0].0 = bundle;
     } else if account {
@@ -304,7 +306,8 @@ pub(crate) fn prepare(
             .iter()
             .zip(&modules)
             .map(|(path, (js, _))| (path.as_str(), js.as_bytes()));
-        let bundle = exact_js_ts_build::account_esm("m0.mjs", graph, maps.as_mut())
+        let tools = super::types::required(root)?;
+        let bundle = exact_js_ts_build::account_esm(&tools, "m0.mjs", graph, maps.as_mut())
             .map_err(|e| e.to_string())?;
         modules.truncate(1);
         modules[0].0 = String::from_utf8(bundle).map_err(|e| e.to_string())?;

@@ -302,6 +302,46 @@ extension FoldHostProbeMain {
     }
   }
 
+  private static func verifyOpposingInsets() {
+    let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 390, height: 844))
+    let root = UIViewController()
+    window.rootViewController = root
+    window.isHidden = false
+    defer { window.isHidden = true }
+    let host = SessionView(frame: window.bounds)
+    root.view.addSubview(host)
+    let child = UIViewController()
+    root.addChild(child)
+    let pane = child.view!
+    pane.frame = CGRect(x: 20, y: 90, width: 300, height: 300)
+    host.addSubview(pane)
+    child.didMove(toParent: root)
+    let guide = pane.safeAreaLayoutGuide
+    func report(_ edges: UIEdgeInsets) {
+      child.additionalSafeAreaInsets = edges
+      window.layoutIfNeeded()
+      pane.layoutIfNeeded()
+      host.reportContentOwner(
+        pane, rect: guide.layoutFrame, node: 7, generation: 2, session: host.session!)
+    }
+    report(.zero)
+    let before = probe_owner_calls()
+    report(UIEdgeInsets(top: 271, left: 0, bottom: 30, right: 0))
+    check(probe_owner_calls() == before, "overlapping vertical edges supplied usable height")
+    report(UIEdgeInsets(top: 269, left: 0, bottom: 30, right: 0))
+    let vertical = probe_owner().safe_area
+    check(
+      probe_owner_calls() == before + 1 && vertical.top == 269 && vertical.bottom == 30,
+      "lost the last point of height")
+    report(UIEdgeInsets(top: 0, left: 30, bottom: 0, right: 271))
+    check(probe_owner_calls() == before + 1, "overlapping horizontal edges supplied usable width")
+    report(UIEdgeInsets(top: 0, left: 30, bottom: 0, right: 269))
+    let horizontal = probe_owner().safe_area
+    check(
+      probe_owner_calls() == before + 2 && horizontal.left == 30 && horizontal.right == 269,
+      "lost the last point of width")
+  }
+
   private static func verifySheetReadings() {
     // A second read exposes a change between the two uses of the same view.
     final class MovingEdge: UIView {
@@ -345,6 +385,16 @@ extension FoldHostProbeMain {
     check(
       probe_owner().safe_area.top == 80 && probe_band(0).insets.top != 80
         && probe_band(0).insets.top != owner, "guide replaced the live safe area")
+    let captured = pane.safeAreaInsets
+    let calls = probe_owner_calls()
+    report(pane.bounds.offsetBy(dx: pane.bounds.width, dy: 0))
+    check(probe_owner_calls() == calls, "guide outside the page supplied usable width")
+    host.reportContentOwner(
+      pane, rect: pane.bounds.insetBy(dx: 0, dy: 60), insets: captured,
+      node: 7, generation: 2, session: host.session!)
+    check(
+      probe_owner().safe_area.top == 60 && probe_band(0).insets.top == Float(captured.top),
+      "guide discarded the page measurement taken during layout")
     sheet.presenter = nil
     root.addChild(sheet)
     sheet.didMove(toParent: root)
@@ -378,6 +428,7 @@ extension FoldHostProbeMain {
       probe_band(1).relation == 2 && probe_band(1).frame.width == Float(host.bounds.width)
         && probe_band(2).relation == 4, "missing session or window")
 
+    verifyOpposingInsets()
     verifySheetReadings()
     if #available(iOS 18.0, *) { verifySidebarReadings(host) }
     let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 390, height: 844))

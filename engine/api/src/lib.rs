@@ -871,6 +871,22 @@ pub struct ShownIdentity {
     pub construction: Construction,
 }
 
+impl Event {
+    /// An editor value waiting for the engine, including a provisional IME edit.
+    pub fn text_edit_node(&self) -> Option<Node> {
+        match self {
+            Self::Text { node, .. } => Some(*node),
+            #[cfg(exact_native)]
+            Self::Native {
+                target,
+                kind: exact_scene::NativeEvent::MarkedInput,
+                ..
+            } => Some(target.node),
+            _ => None,
+        }
+    }
+}
+
 /// Input posted by the trusted host against a displayed target.
 pub struct ShownInput {
     event: Event,

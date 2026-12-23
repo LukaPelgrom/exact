@@ -76,6 +76,8 @@ pub fn motion(plan: &Plan) -> (bool, bool, bool) {
 // include body and heading defaults, and bound the amount of work at launch.
 pub fn worker_font_weights(plan: &Plan) -> Vec<u32> {
     let mut weights = std::collections::BTreeSet::from([400, 700]);
+    // Levels 4 to 6 take 600 from the headline style, which binds no weight.
+    weights.extend(exact_core_link::plan_uses_family_headings(plan).then_some(600));
     for b in plan
         .bindings
         .iter()

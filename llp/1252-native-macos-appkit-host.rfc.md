@@ -2451,7 +2451,7 @@ aligning the edges of mounted views (LLP 1190 C4, LLP 1250.001 D1).
 
 Read a heading's size and authored weight from its heading row. When a
 text style row is present, `own_weight` marks an explicit weight even
-though the row's weight is zero. Without an explicit weight, use the
+if the row's weight is zero. Without an explicit weight, use the
 text style's default if present and the heading's default otherwise.
 Select the weight override for a literal heading or a computed role.
 Hello and a label with only the status role omit it.

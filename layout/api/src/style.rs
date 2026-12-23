@@ -108,10 +108,9 @@ pub enum LengthValue {
 impl LengthValue {
     fn has_nan(self, calc: &CalcTable) -> bool {
         match self {
-            Self::Auto | Self::Keyword(_) => false,
             Self::Px(n) | Self::Percent(n) => n.is_nan(),
-            Self::AuthoredPercent(_) => false,
             Self::Calc(id) => calc.get(id).has_nan(),
+            _ => false,
         }
     }
     pub fn is_percentage(self) -> bool {
@@ -219,6 +218,12 @@ pub struct CalcExpression {
     pub percent: AuthoredPercentage,
 }
 impl CalcExpression {
+    pub fn pixels(px: f64) -> Self {
+        Self {
+            px,
+            ..Self::default()
+        }
+    }
     /// Pixels. Scaling by 64 is exact, so a sum without a percentage term
     /// equals `px + fraction * basis`.
     pub fn at(self, basis: LayoutUnit) -> f64 {
@@ -253,14 +258,12 @@ impl CalcTable {
         if expression.fraction.is_infinite() {
             expression.px = f64::NAN;
         }
-        let id = CalcId(
-            self.expressions
-                .len()
-                .try_into()
-                .expect("calc table exhausted"),
-        );
+        let id = self.next_id();
         self.expressions.push(expression);
         id
+    }
+    pub(crate) fn next_id(&self) -> CalcId {
+        CalcId(u32::try_from(self.expressions.len()).expect("calc table exhausted"))
     }
     pub fn get(&self, id: CalcId) -> &CalcExpression {
         &self.expressions[id.0 as usize]
@@ -357,6 +360,10 @@ pub struct GridContainerStyle {
     pub auto_tracks: [Vec<GridTrackSize>; 2],
     pub auto_repeat: [Option<GridAutoRepeat>; 2],
     pub justify_items: GridAlignment,
+    /// A `-webkit-` text alignment also places normally aligned blocks.
+    /// Store its `Left`, `Center` or `Right` edge in `TextStyle::text_align`.
+    /// Other values place blocks at inline-start.
+    pub legacy_text_align: bool,
     pub align_items: GridAlignment,
     pub flow_tolerance: GridFlowTolerance,
     /// Both axes share parent tracks. The parent places the projected

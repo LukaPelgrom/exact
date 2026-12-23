@@ -1,9 +1,9 @@
 # LLP 1105: The status bar's style, declared from state
 
 **Type:** RFC
-**Status:** Implemented for linked UIKit apps
+**Status:** Implemented for linked UIKit apps and status icon contrast on Android 11 and later
 **Related:** LLP 1172.023.000, LLP 1242
-**Governs:** `apple/system-bars/SystemBars.swift`, `apple/tool/tests/navigation/system_bars.contract`
+**Governs:** `apple/system-bars/SystemBars.swift`, `apple/tool/tests/navigation/system_bars.contract`, `android/hybrid/app/src/main/java/exact/android/window/StatusBar.kt`
 
 ## 1. Declarations
 
@@ -91,3 +91,23 @@ it unchanged. The control must follow the sampled guide within half a point
 at every observation. The last sample must reach the settled guide. Run
 `cargo test -p exact-apple-tool --test navigation_phase status_bar_samples`
 to reject a missing sample, a stale endpoint or a control that moves late.
+
+## 4. Android status icons
+
+On Android 11 and later the last declaration in canvas paint order that
+intersects the status bar chooses its icons. Use the first content pixel
+when the window reserves the top inset. Apply the displayed transform,
+height, scroll position and ancestor clips before testing the intersection.
+A covered page, closed dialog or transparent branch cannot win.
+
+`auto` follows the local colour scheme. Without a visible declaration
+the system theme chooses both sets of icons. Navigation icons always
+follow that theme. Set both bars from the theme before the first frame.
+Keep the last choice throughout predictive Back, even without a preview.
+Sample the settled scene on completion, cancellation or callback removal.
+Android 10 keeps its theme defaults. Android does not animate or hide
+the bars on request.
+
+In the Android canvas probe, moving the badge out of a rounded corner
+must change the winning declaration. Scrolling it past the top edge must
+restore the parent. Removing that parent’s preference leaves no override.

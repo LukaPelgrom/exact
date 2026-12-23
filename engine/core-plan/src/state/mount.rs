@@ -159,8 +159,9 @@ fn stateful<const DATA: bool, const SELECT: u32, const CARRY: bool>(
         let routes = table.as_ref().borrow();
         #[cfg(not(exact_core_product))]
         let initial = admitted
-            .reload_router
-            .as_deref()
+            .development
+            .as_ref()
+            .and_then(|d| d.router.as_ref())
             .map_or(initial, |r| (link.operations.reload_value)(routes, r));
         // The launch router is installed by the check every later router passes.
         if !link.admits(p, routes, &initial) {
@@ -226,7 +227,11 @@ fn stateful<const DATA: bool, const SELECT: u32, const CARRY: bool>(
         #[cfg(not(exact_core_no_std))]
         settings: admitted.settings.clone(),
         #[cfg(not(exact_core_product))]
-        sent: admitted.watch_sends.then(Box::default),
+        sent: admitted
+            .development
+            .as_ref()
+            .filter(|d| d.watch_sends)
+            .map(|_| Box::default()),
         plan: Some(plan.clone()),
         settled_ms: now_ms,
         now_ms,

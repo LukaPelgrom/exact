@@ -1,5 +1,5 @@
 //! Build-time intrinsic `<img>` dimension decoding and geometry-preserving axis policy.
-use crate::plan::Plan;
+use crate::{control_emission::pick, list_window::block_row, plan::Plan};
 use exact_kernel_style::{PropId, StyleId};
 use exact_plan::{BindingKind, NodesId};
 
@@ -249,8 +249,10 @@ pub(crate) fn resolve(plan: &Plan, site: usize, tag: &str) -> Option<ImgPolicy> 
     Some(ImgPolicy { dims, auto_css })
 }
 
-pub(crate) fn auto_css(plan: &Plan, site: usize, tag: &str) -> &'static str {
-    resolve(plan, site, tag).map_or("", |p| p.auto_css)
+/// Defaults that make an inline element a row or give its image one automatic side.
+pub(crate) fn auto_css(plan: &Plan, site: usize, tag: &str) -> String {
+    let row = matches!(tag, "a" | "button" | "img" | "svg") && block_row(plan, site);
+    pick(row, "display:block;").to_owned() + resolve(plan, site, tag).map_or("", |p| p.auto_css)
 }
 
 #[cfg(test)]

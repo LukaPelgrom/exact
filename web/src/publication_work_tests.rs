@@ -1,6 +1,37 @@
 use crate::{census::Census, plan::Plan};
 
 #[test]
+fn url_analysis_checks_reads_after_proving_each_row_type_once() {
+    let raw = contract::compile(
+        r#"routes nav:
+  home "/"
+component App:
+  state flag = false
+  view:
+    column:
+      for a in [top(nav).url] key=a:
+        for b in [flag ? a : a] key=b:
+          for c in [flag ? b : b] key=c:
+            text c
+            text b
+"#,
+    )
+    .unwrap();
+    for (snapshot, expected) in [(false, Some("url")), (true, None)] {
+        let plan = Plan::new(&raw);
+        let input = crate::url_inputs::first_read(&plan, snapshot);
+        assert_eq!(input.map(|(name, _)| name), expected);
+        let visits = &plan.facts.publication_work.url_subject_visits;
+        assert_eq!(visits.get(), 3);
+        if !snapshot {
+            visits.set(0);
+            assert!(crate::url_inputs::in_view(&plan));
+            assert_eq!(visits.get(), 3);
+        }
+    }
+}
+
+#[test]
 fn routed_arm_is_emitted_once_per_document_regardless_of_local_slot_count() {
     for count in [2, 16] {
         let mut source = String::from(

@@ -20,7 +20,9 @@ pub(super) fn record_flex_child_obs(
     ctx: &StepContext<'_>,
     cold: &mut ColdContext<'_>,
 ) {
-    let (child_space_id, given) = ctx.arena.given_sizes(child_id);
+    let (child_space_id, given) = ctx.arena.with_space(child_id, |f, space| {
+        (f.key.0, space.fixed.map(|size| size.is_some()))
+    });
     let mut main_ok = !given[a]
         || (!it.obs_content_main()
             && !it.has_ratio()

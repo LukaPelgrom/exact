@@ -614,10 +614,7 @@ where
         self.queue.iter().any(|item| match &item.event {
             Event::Shown {
                 generation, input, ..
-            } => matches!(
-                input.as_ref(),
-                Event::Text { node, .. } if *node == target.node && *generation == target.generation
-            ),
+            } => input.text_edit_node() == Some(target.node) && *generation == target.generation,
             Event::Text { node, .. } => *node == target.node && live_matches(),
             Event::Observed { record, .. } => {
                 record.node == target.node

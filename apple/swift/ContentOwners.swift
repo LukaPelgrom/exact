@@ -28,7 +28,8 @@ private final class OwnerReport {
     let resizedSheet = current.modal_group != 0 && (lastLayout.map { $0 != layout } ?? false)
     lastLayout = layout
     host.reportContentOwner(
-      content, rect: host.entryContent(current), node: mount.node, generation: mount.generation,
+      content, rect: host.entryContent(current), insets: layout.1, node: mount.node,
+      generation: mount.generation,
       session: session, withParent: withParent, resizedSheet: resizedSheet, publish: publish)
     // A bottom inset can change without moving the route or resizing its content.
     refreshFitOwner(host, mount.node)
@@ -188,24 +189,18 @@ extension SessionView {
   }
 
   func reportContentOwner(
-    _ content: UIView, rect: CGRect, node: UInt32, generation: UInt32,
+    _ content: UIView, rect: CGRect, insets: UIEdgeInsets? = nil, node: UInt32, generation: UInt32,
     session: UnsafeMutableRawPointer, withParent: Bool = false, resizedSheet: Bool = false,
     publish: @MainActor (SessionView) -> Void = { $0.take() }
   ) {
-    let bounds = content.bounds
-    guard bounds.width > 0, bounds.height > 0, rect.width > 0, rect.height > 0 else { return }
-    guard let controller = content.next as? UIViewController, controller.viewIfLoaded === content
+    guard !rect.isEmpty, let controller = content.next as? UIViewController,
+      controller.viewIfLoaded === content
     else { return }
     let cover = viewportCover
-    let guide =
-      cover || rect == bounds
-      ? nil
-      : UIEdgeInsets(
-        top: max(0, rect.minY - bounds.minY), left: max(0, rect.minX - bounds.minX),
-        bottom: max(0, bounds.maxY - rect.maxY), right: max(0, bounds.maxX - rect.maxX))
     guard
       let result = submitControllerSample(
-        controller, content, node, generation, session, guide: guide,
+        controller, content, node, generation, session, safe: insets ?? content.safeAreaInsets,
+        guide: cover || rect == content.bounds ? nil : rect,
         cover: cover && !controller.inPresentedSheet)
     else { return }
     guard result >= 0 else { return refuse(sessionError()) }

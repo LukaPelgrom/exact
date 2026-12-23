@@ -278,15 +278,17 @@ fn seeded_manifest_fields() {
     let mut m = good.clone();
     m.component = Component::Javascript;
     seeds.push(m);
-    let mut m = good.clone();
-    m.parts.insert(
-        "unknown".into(),
-        Part {
-            sha256: "a".repeat(64),
-            archive_bytes: 1,
-        },
-    );
-    seeds.push(m);
+    for name in ["unknown", "core"] {
+        let mut m = good.clone();
+        m.parts.insert(
+            name.into(),
+            Part {
+                sha256: "a".repeat(64),
+                archive_bytes: 1,
+            },
+        );
+        seeds.push(m);
+    }
     let mut m = good.clone();
     m.version = version + 1;
     seeds.push(m);
@@ -473,6 +475,53 @@ fn motion_is_portable_and_only_a_gesture_build_selects_it() {
         Component::WebMotion
             .accepts_host_target("any", host.tag())
             .unwrap();
+    }
+}
+
+#[test]
+fn seeded_typescript_requires_both_commands_and_their_host() {
+    let component = Component::from_part_name("typescript").expect("a TypeScript part");
+    let tree = Tree::new();
+    let request = tree.pack();
+    let pack = || pack_component(&request, component, BTreeMap::new());
+    let checker = request.directory.join(component_entry(component, TARGET));
+    let bundler = request
+        .directory
+        .join("bin/esbuild")
+        .with_extension(std::env::consts::EXE_EXTENSION);
+    lookup::stage(&checker);
+    for lib in ["lib.dom.d.ts", "lib.es2020.d.ts"] {
+        std::fs::write(checker.with_file_name(lib), "library").unwrap();
+    }
+    assert_eq!(pack().unwrap_err().code, "toolchain.manifest-mismatch");
+    lookup::stage(&bundler);
+    let part = pack().unwrap();
+    let dom = checker.with_file_name("lib.dom.d.ts");
+    std::fs::remove_file(&dom).unwrap();
+    assert_eq!(pack().unwrap_err().code, "toolchain.manifest-mismatch");
+    std::fs::write(dom, "library").unwrap();
+    std::fs::remove_file(checker).unwrap();
+    assert_eq!(pack().unwrap_err().code, "toolchain.manifest-mismatch");
+    assert!(component.validate_pack_target("any").is_err());
+    for host in Target::ALL {
+        assert_eq!(
+            component.accepts_host_target(TARGET, host.tag()).is_ok(),
+            host.tag() == TARGET
+        );
+    }
+    let mut core = manifest();
+    core.parts.insert(
+        "typescript".into(),
+        Part {
+            sha256: part.hash.clone(),
+            archive_bytes: part.archive_bytes,
+        },
+    );
+    let fetch = tree.fetch(&part.hash, String::new());
+    assert!(part_directories(&fetch, &core).is_empty());
+    assert_eq!(parts_for(Use::WebTypescript), &["typescript"]);
+    for usage in [Use::Hostless, Use::WebBuild, Use::Browser] {
+        assert!(!parts_for(usage).contains(&"typescript"));
     }
 }
 

@@ -3,7 +3,7 @@ import { once } from './differential.mjs';
 
 export function rearmSource(source, selection, port) {
   const size = selection === '-rearm-proven' ? '50' : '(position == 0 ? 49 : 50)';
-  const maximum = selection === '-rearm-ordinary' ? ' max-height=50' : '';
+  const maximum = selection === '-rearm-ordinary' ? ' min-height="0%"' : '';
   const scroller = port === 'element' ? 'height=100 overflow-y="auto"' : 'max-height="none"';
   return source.slice(0, source.indexOf('component App')) + [
     'component App:',

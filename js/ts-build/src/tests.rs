@@ -774,7 +774,15 @@ fn seeded_only_direct_public_setting_reads_are_replaceable() {
     let app = tempfile::tempdir().unwrap();
     let root = app.path();
     let env = PublicEnv::for_app(BTreeMap::from([("TEST_BASE".into(), None)]), []);
+    let refusal = |source: &str| {
+        fs::write(root.join("app.ts"), source).unwrap();
+        let snapshot = snapshot::stage(root, "app.ts", None, None, None).unwrap();
+        let declared = env.declarations(&snapshot.work.env_reads, "");
+        declared.expect_err(source).message
+    };
     for expr in [
+        "import.meta.env",
+        "import.meta.env['TEST_BASE']",
         "import.meta['env'].TEST_BASE",
         "import.meta.env?.TEST_BASE",
         "import.meta?.env.TEST_BASE",
@@ -782,15 +790,20 @@ fn seeded_only_direct_public_setting_reads_are_replaceable() {
         "delete import.meta.env.TEST_BASE",
         "import.meta.env.TEST_BASE++",
     ] {
-        fs::write(
-            root.join("app.ts"),
-            format!("const a = import.meta.env.TEST_BASE; {expr};"),
-        )
-        .unwrap();
-        let snapshot = snapshot::stage(root, "app.ts", None, None, None).unwrap();
+        let message = refusal(&format!("const a = import.meta.env.TEST_BASE; {expr};"));
         assert!(
-            env.declarations(&snapshot.work.env_reads, "").is_err(),
-            "{expr}"
+            message.contains("import.meta.env.NAME"),
+            "{expr}: {message}"
         );
     }
+    let unknown = refusal("const a = import.meta.env.TEST_BASE + import.meta.env.UNKNOWN;");
+    assert!(
+        unknown.contains("Declare UNKNOWN in app.json env"),
+        "{unknown}"
+    );
+    let unused = refusal("export {};");
+    assert!(
+        unused.contains("Remove unused TEST_BASE from app.json env"),
+        "{unused}"
+    );
 }

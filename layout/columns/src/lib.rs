@@ -128,42 +128,24 @@ impl Gap {
         inline: U,
         calc: &CalcTable,
     ) -> Result<Self, LayoutRefusal> {
-        let terms = match value {
-            LengthValue::Auto => CalcExpression {
-                px: whole_pixels(font)?.to_f64(),
-                ..Default::default()
-            },
+        let mut terms = match value {
+            LengthValue::Auto => CalcExpression::pixels(whole_pixels(font)?.to_f64()),
             LengthValue::Keyword(k) => return Err(LayoutRefusal::UnlinkedSolver(k.name())),
-            LengthValue::Px(px) => CalcExpression {
-                px: f64::from(px),
-                ..Default::default()
-            },
-            LengthValue::Percent(fraction) => CalcExpression {
-                fraction: f64::from(fraction),
-                ..Default::default()
-            },
-            LengthValue::AuthoredPercent(percent) => CalcExpression {
-                percent,
-                ..Default::default()
-            },
             // A comparison entry resolves through the shared resolver.
-            LengthValue::Calc(id) if calc.get(id).fraction.is_infinite() => CalcExpression {
-                px: exact_layout::resolve_length(value, Some(inline), calc)
+            LengthValue::Calc(id) if calc.get(id).fraction.is_infinite() => CalcExpression::pixels(
+                exact_layout::resolve_length(value, Some(inline), calc)
                     .map_err(LayoutRefusal::InvalidLength)?
                     .map_or(f64::NAN, |v| v.to_f64()),
-                ..Default::default()
-            },
-            LengthValue::Calc(id) => *calc.get(id),
+            ),
+            _ => value.sum(calc).unwrap_or_default(),
         };
         let px = terms.at(inline);
         if !px.is_finite() {
             return Err(LayoutRefusal::InvalidLength(UnitDiagnostic::NanInput));
         }
-        let terms = if px < 0. {
-            CalcExpression::default()
-        } else {
-            terms
-        };
+        if px < 0. {
+            terms = CalcExpression::default();
+        }
         Ok(Self(terms, inline))
     }
 

@@ -23,7 +23,7 @@ pub(super) fn bundle(
         .ok_or("missing web provider")?[0];
     let app = app.canonicalize().map_err(|e| e.to_string())?;
     let file = format!("modules/{slug}/{entry}");
-    let tools = exact_js_ts_build::Tools::resolve().map_err(|e| format!("{pkg}: {e}"))?;
+    let tools = crate::app_data::types::required(&app).map_err(|e| format!("{pkg}: {e}"))?;
     let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
     let meta = dir.path().join("graph.json");
     let output = dir.path().join("index.mjs");

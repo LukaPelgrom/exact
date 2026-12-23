@@ -152,6 +152,12 @@ mod seeds {
             "",
             r#"<div id="t" style="width:20px;height:10px" data-expected-width="20"></div>"#,
         );
+        let legacy = simple(
+            "",
+            r#"<div style="position:relative;width:120px;text-align:-webkit-center">
+            <div id="t" style="width:40px;text-align:left" data-offset-x="40">Label</div>
+            </div>"#,
+        );
         let subgrid = format!(
             r#"<!doctype html>{HARNESS}{AHEM}
             <body style="font:20px/1 Ahem" onload="checkLayout('#t')">
@@ -407,6 +413,11 @@ mod seeds {
             Seed {
                 edit: Some(("grid-column-end:1;", "grid-column-end:auto;")),
                 ..same("lost-grid-end", area, "reading-differs")
+            },
+            same("legacy-text-align", legacy.clone(), "pass"),
+            Seed {
+                edit: Some(("text-align:-webkit-center;", "text-align:center;")),
+                ..same("lost-block-alignment", legacy, "reading-differs")
             },
             same("absolute-grid-alignment", aligned.clone(), "pass"),
             Seed {

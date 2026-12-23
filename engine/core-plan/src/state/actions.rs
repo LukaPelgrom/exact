@@ -70,7 +70,7 @@ impl<const DATA: bool, const SELECT: u32> Session<DATA, SELECT> {
         now: Option<f64>,
         record: &dyn Fn() -> Value,
     ) -> Result<Vec<SlotsId>, ActionError> {
-        self.dispatch_input(target, EventKind::Press, None, now, Some(record))
+        self.dispatch_input(target, EventKind::Press, None, now, Some(record), false)
     }
 
     /// Only the resolved action can tell us whether to build a keyboard record.

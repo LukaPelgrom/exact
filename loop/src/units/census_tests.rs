@@ -78,8 +78,8 @@ fn census_accounts_for_every_baseline_blocker() {
     println!("blocking before={} after={current} demoted={demoted}", baseline.len());
     assert!(missing.is_empty(), "baseline commands omitted or changed: {missing:?}");
     // The fixture is every row that blocked before the cut, and each part that one was split into
-    // since. 59 of them now run hourly.
-    assert_eq!((baseline.len(), demoted), (268, 59), "baseline or demotion count changed");
+    // since. 60 of them now run hourly.
+    assert_eq!((baseline.len(), demoted), (268, 60), "baseline or demotion count changed");
 
     let copied = "copied/kernel.toml";
     let mut table: toml::Value =

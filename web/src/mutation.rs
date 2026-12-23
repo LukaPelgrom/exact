@@ -95,20 +95,10 @@ pub(crate) fn script(
         return Err("mutation routes".into());
     }
     let (mut reply_source, app_mutations) = host::mutation_sends(plan)?;
-    let full_plan;
-    let cap_plan = if plan.facts.tx_split {
-        full_plan = plan.selection();
-        &full_plan
-    } else {
-        plan
-    };
-    let (derives, bindings) = crate::bindings::selection(cap_plan);
-    plan.facts.derive_cache.set(derives);
-    plan.facts.binding_graph.set(
-        bindings
-            || crate::resource::sources::platforms(cap_plan)
-            || crate::mode::retained(cap_plan),
-    );
+    let app = plan.facts.tx_split.then(|| plan.selection());
+    let cap_plan = app.as_ref().unwrap_or(plan);
+    crate::bindings::select_graph(cap_plan);
+    crate::bindings::share_graph(cap_plan, plan);
     let instances = crate::bindings::scoped(cap_plan)
         || plan.component_def_frames.iter().any(|df| df.slots.len > 0)
         || authored.map_or_else(

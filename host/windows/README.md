@@ -3482,8 +3482,9 @@ cargo test --release -p exact-windows-editor --test shaping -- --include-ignored
 Use trusted local plans. The preview checks the plan before creating a
 window, including controls behind conditions and unopened routes.
 The loose display accepts one text input with `fields`. The default `exact-windows-form`
-build opens fixed forms. Enable `apps` for routes, conditional fields
-and the general display. Loose plans cannot supply native providers
+build opens fixed forms. Enable `apps` for native menus on fixed forms,
+routes, conditional fields and the general display. A focused editor handles
+its editing shortcuts before the menu. Loose plans cannot supply native providers
 or call `copyText`. A user can still copy selected text from a form.
 
 The form links the carrier's `fields` feature. Its

@@ -63,7 +63,7 @@ fn simple_child_ok(
             if !info.children.is_empty() {
                 return depth < MAX_BLOCK_INLINE_DEPTH
                     && !info.has_leaf
-                    && unaligned(cs.grid_container.justify_items)
+                    && plain_justify_items(cs)
                     && !content_alignment::Alignment::new(cs).is_active();
             }
             return !info.has_leaf
@@ -151,7 +151,7 @@ fn try_answer_cold_block_inner(
         || !zero_gutter_overflow(s)
         // A patched port can resume its own rows even when the parent kept an older placement.
         || (s.is_scroll_container() && cold.has_patched(node))
-        || !unaligned(s.grid_container.justify_items)
+        || !plain_justify_items(s)
         || content_alignment::Alignment::new(s).is_active()
         || info.has_text
         || info.has_leaf
@@ -354,24 +354,15 @@ fn try_answer_cold_block_inner(
         }
         let slot = prev.map(|pf| (pf, child_idx));
         let reused = cold.reuse_child(ctx, slot, (ch, &cinfo), &child_space);
-        let (child_id, child_run, child) = if let Some((id, _)) = reused {
-            (id, 0, ctx.arena.read_child(id, cs)?)
-        } else {
-            if prev.is_some() && !simple_child_ok(tree, ch, &cinfo, depth, solvers) {
+        let (child_id, child_run, child) = match reused {
+            Ok((id, _)) => (id, 0, ctx.arena.read_child(id, cs)?),
+            Err(_) if prev.is_some() && !simple_child_ok(tree, ch, &cinfo, depth, solvers) => {
                 return None;
             }
-            let child_prev = slot
-                .and_then(|(pf, i)| ctx.arena.prev_child_at(pf, i, ch))
-                .map(|(id, _)| id);
-            solve_simple_child(
-                (ch, &cinfo),
-                &child_space,
-                child_prev,
-                ctx,
-                cold,
-                budget,
-                depth,
-            )?
+            Err(earlier) => {
+                let child = (ch, &cinfo);
+                solve_simple_child(child, &child_space, earlier, ctx, cold, budget, depth)?
+            }
         };
 
         let mut lead = sum(strut);
@@ -413,7 +404,7 @@ fn try_answer_cold_block_inner(
                     )
                 });
         }
-        if rec_obs && !(keeps_run && reused.is_some_and(|(_, in_slot)| in_slot)) {
+        if rec_obs && !(keeps_run && reused.is_ok_and(|(_, in_slot)| in_slot)) {
             cold.record_obs(ColdObs {
                 intrinsic_sizes: shrink_intrinsics.get(child_idx).copied().flatten(),
                 ..ColdObs::layout(

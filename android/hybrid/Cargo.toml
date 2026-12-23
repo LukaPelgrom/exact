@@ -9,6 +9,8 @@ publish = false
 crate-type = ["cdylib", "rlib"]
 
 [features]
+status-bar = []
+box-shadows = []
 clipboard-writer = ["dep:exact-pkg-clipboard"]
 inline-text = []
 app-modules = ["exact-core-engine/app-modules"]

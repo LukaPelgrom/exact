@@ -1,6 +1,8 @@
 mod button;
 #[cfg(feature = "documents")]
 mod find;
+#[cfg(feature = "apps")]
+mod menu;
 #[cfg(feature = "documents")]
 mod outline;
 mod paint;
@@ -159,6 +161,8 @@ enum Redraw {
 struct PaintReply {
     #[cfg(feature = "documents")]
     notice: Option<save::Notice>,
+    #[cfg(feature = "apps")]
+    menu: Option<exact_windows_form::Menu>,
     content_height: i32,
     requested: bool,
     fields: Vec<Face>,
@@ -254,6 +258,8 @@ fn engine(
                 .send(PaintReply {
                     #[cfg(feature = "documents")]
                     notice: saves.notice.take(),
+                    #[cfg(feature = "apps")]
+                    menu: page.menu,
                     requested,
                     content_height: page.content_height,
                     fields: page.fields,
@@ -307,6 +313,8 @@ enum Shutdown {
 
 struct Window {
     hwnd: HWND,
+    #[cfg(feature = "apps")]
+    menu: std::cell::OnceCell<menu::Bar>,
     #[cfg(feature = "documents")]
     document: bool,
     #[cfg(feature = "field-drop")]
@@ -400,6 +408,10 @@ impl FieldHost for Window {
         self.clear_tool_target();
         #[cfg(feature = "documents")]
         self.format_target.set(None);
+        #[cfg(feature = "apps")]
+        if let Some(menu) = self.menu.get() {
+            menu.forget_target();
+        }
         self.last.set(hwnd);
         self.reveal()
     }
@@ -472,6 +484,8 @@ impl Window {
     ) -> Self {
         Self {
             hwnd,
+            #[cfg(feature = "apps")]
+            menu: Default::default(),
             routed,
             #[cfg(feature = "documents")]
             document,
@@ -686,6 +700,12 @@ impl Window {
         if !current {
             return Ok(());
         }
+        #[cfg(feature = "apps")]
+        if let (Some(menu), None) = (&page.menu, self.menu.get()) {
+            self.attach_menu(menu.clone(), !page.fields.is_empty(), page.revision)?;
+            // The bar takes its height from the page.
+            return self.request_paint();
+        }
         let mut bar = scroll_info(self.hwnd);
         let height = view.size().1;
         let max = page.content_height - 1;
@@ -779,6 +799,10 @@ impl Window {
         }
         for (button, face) in children.buttons.iter().zip(page.buttons) {
             button.install(view, &face, page.revision)?;
+        }
+        #[cfg(feature = "apps")]
+        if let Some(menu) = self.menu.get() {
+            menu.displayed.set(page.revision);
         }
         if changed {
             #[cfg(feature = "field-drop")]
@@ -946,6 +970,14 @@ impl Window {
                     self.post(Event::Deactivate)?;
                 }
             }
+            #[cfg(feature = "apps")]
+            WM_INITMENUPOPUP if self.menu.get().is_some() && l.0 >> 16 == 0 => {
+                self.prepare_menu(HMENU(w.0 as _), l.0 as i32)?;
+            }
+            #[cfg(feature = "apps")]
+            WM_COMMAND if self.menu.get().is_some() && l.0 == 0 && w.0 <= u16::MAX as usize => {
+                self.menu_command(w.0)?;
+            }
             #[cfg(feature = "documents")]
             WM_INITMENUPOPUP if self.document && l.0 == 1 => {
                 self.prepare_format(HMENU(w.0 as _))?;
@@ -982,10 +1014,14 @@ impl Window {
                     w: 420,
                     h: 446,
                 });
+                #[cfg(feature = "apps")]
+                let menu = self.menu.get().is_some();
+                #[cfg(not(feature = "apps"))]
+                let menu = false;
                 AdjustWindowRectExForDpi(
                     &mut r,
                     WS_OVERLAPPEDWINDOW,
-                    false,
+                    menu,
                     WINDOW_EX_STYLE::default(),
                     view.dpi,
                 )?;
@@ -1232,6 +1268,10 @@ unsafe fn pump<T>(window: &Window, worker: &thread::JoinHandle<T>) -> Result<()>
                 continue;
             }
         } else if window.button_key(&msg)? {
+            continue;
+        }
+        #[cfg(feature = "apps")]
+        if window.menu_key(&msg)? {
             continue;
         }
         if window.page_key(&msg)? || window.back_key(&msg)? {

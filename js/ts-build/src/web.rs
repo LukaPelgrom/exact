@@ -83,11 +83,11 @@ fn staged_sources(root: &Path) -> std::io::Result<BTreeMap<PathBuf, [u8; 32]>> {
 
 /// Wrap a checked graph in the same per-login factory as named app.ts sources.
 pub fn account_esm<'a>(
+    tools: &Tools,
     entry: &str,
     files: impl IntoIterator<Item = (&'a str, &'a [u8])>,
     maps: Option<&mut Vec<crate::SourceMap>>,
 ) -> Result<Vec<u8>, BuildError> {
-    let tools = Tools::resolve()?;
     let stage = tempfile::tempdir()?;
     for (i, (name, bytes)) in files.into_iter().enumerate() {
         if !Path::new(name)
@@ -129,6 +129,7 @@ pub fn account_esm<'a>(
 
 /// Bundle the source methods the web host calls. Account pages instantiate the graph per login.
 pub fn bundle_app_sources(
+    tools: &Tools,
     app: &Path,
     app_id: &str,
     settings: &BTreeMap<String, Option<String>>,
@@ -141,7 +142,6 @@ pub fn bundle_app_sources(
     cache: Option<&mut AppBundleCache>,
     mut observe: impl FnMut(&Path),
 ) -> Result<Files, BuildError> {
-    let tools = Tools::resolve()?;
     let mut types = contract_dts.to_owned();
     crate::define::declare_settings(&mut types, settings);
     types.push_str(include_str!("web-storage.d.ts"));
@@ -193,7 +193,7 @@ pub fn bundle_app_sources(
     crate::define::check_settings(settings, &snapshot.work.env_reads, |key| {
         contract_reads.contains_key(key)
     })?;
-    let stage = check_snapshot(&tools, &req, &mut snapshot, Some(&roots))?;
+    let stage = check_snapshot(tools, &req, &mut snapshot, Some(&roots))?;
     if crate::local::enabled(&stage) {
         return Err(bundle_error(
             "Use the plain app.ts path for local package calls",

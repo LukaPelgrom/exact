@@ -654,3 +654,104 @@ fn a_wrapping_column_breaks_its_lines_at_the_height_of_its_ratio() {
         ],
     );
 }
+
+/// The row is stretched to the height it has already, which gives its item a definite height
+/// and so a least width. An explicit minimum takes that width away.
+#[test]
+fn a_stretched_row_gives_a_ratio_with_a_definite_basis_its_least_width() {
+    for (minimum, width) in [(LengthValue::Auto, 15.), (px(0.), 0.)] {
+        let mut row = style(Display::Flex);
+        row.size[0] = px(50.);
+        let mut item = ratio(Display::Block, 1., 2.);
+        item.flex_basis = px(0.);
+        item.min_size[0] = minimum;
+        let mut tall = style(Display::Block);
+        tall.size[1] = px(30.);
+        let row = node(row, vec![node(item, vec![]), node(tall, vec![])]);
+        assert_boxes(
+            node(style(Display::Flex), vec![row]),
+            &[
+                [0., 0., 320., 30.],
+                [0., 0., 50., 30.],
+                [0., 0., width, 30.],
+                [width, 0., 0., 30.],
+            ],
+        );
+    }
+}
+
+/// The row is as wide as its item's greatest height allows. The item itself is not narrower
+/// than its content; Firefox makes it 10px wide.
+#[test]
+fn a_row_counts_an_item_at_the_width_of_its_greatest_height() {
+    for display in [Display::Block, Display::Flex, Display::Grid] {
+        let mut item = ratio(display, 1., 1.);
+        item.max_size[1] = px(10.);
+        let mut wide = style(Display::Block);
+        wide.size = [px(20.), px(5.)];
+        let item = node(item, vec![node(wide, vec![])]);
+        let row = node(style(Display::Flex), vec![item]);
+        assert_boxes(
+            node(style(Display::Flex), vec![row]),
+            &[
+                [0., 0., 320., 10.],
+                [0., 0., 10., 10.],
+                [0., 0., 20., 10.],
+                [0., 0., 20., 5.],
+            ],
+        );
+    }
+}
+
+/// An image keeps a row as wide as its natural width, whatever part of the row its own width
+/// is. At its narrowest the row leaves the image nothing, unless the image does not shrink.
+/// Firefox makes the third image and the last row 0px wide.
+#[test]
+fn an_image_with_a_percentage_width_keeps_its_row_as_wide_as_it_is() {
+    let auto = LengthValue::Auto;
+    for (row_width, width, basis, shrink, outer, size) in [
+        (auto, 0.25, 30., 1., 40., [30., 15.]),
+        (auto, 1., 30., 1., 40., [40., 20.]),
+        (auto, 0.25, 0., 1., 40., [10., 5.]),
+        (MIN_CONTENT, 0.25, 30., 1., 0., [0., 0.]),
+        (MIN_CONTENT, 0.25, 30., 0., 40., [30., 15.]),
+    ] {
+        let mut part = style(Display::Block);
+        part.size[0] = LengthValue::Percent(width);
+        part.flex_basis = px(basis);
+        part.flex_shrink = shrink;
+        let mut row = style(Display::Flex);
+        row.size[0] = row_width;
+        assert_boxes(
+            node(style(Display::Flex), vec![node(row, vec![image(part)])]),
+            &[
+                [0., 0., 320., size[1]],
+                [0., 0., outer, size[1]],
+                [0., 0., size[0], size[1]],
+            ],
+        );
+    }
+}
+
+/// The content that keeps an item of a column from shrinking is measured without the item's
+/// own height, which here makes the content 25px wide.
+#[test]
+fn the_minimum_of_an_item_with_a_ratio_does_not_read_its_height() {
+    let mut item = ratio(Display::Flex, 2., 1.);
+    item.size[1] = px(50.);
+    for (wrap, height) in [(FlexWrap::Wrap, 10.), (FlexWrap::Nowrap, 50.)] {
+        let mut column = style(Display::Flex);
+        column.flex_direction = FlexDirection::Column;
+        column.flex_wrap = wrap;
+        column.max_size[1] = px(10.);
+        let inside = node(ratio(Display::Block, 1., 2.), vec![]);
+        assert_boxes(
+            node(column, vec![node(item.clone(), vec![inside])]),
+            &[
+                [0., 0., 320., 10.],
+                [0., 0., 320., height],
+                [0., 0., height / 2., height],
+            ],
+        );
+    }
+}

@@ -80,6 +80,32 @@ unsafe fn suggestions(store: &Store) -> Result<Vec<String>> {
     Ok(words)
 }
 
+impl Control {
+    pub fn is_private(&self) -> bool {
+        self.private.is_some()
+    }
+
+    /// The edit commands of a menu with their keys, and whether the field accepts each one now.
+    pub unsafe fn edit_items(store: Option<&Store>, private: bool) -> [(u32, PCWSTR, u8, bool); 7] {
+        let selected = store.is_some_and(|s| !s.selection().is_empty());
+        let writable = store.is_some_and(|s| !s.is_read_only());
+        let public = store.filter(|_| !private);
+        let (undo, redo) = public.map_or((false, false), |s| s.history_steps());
+        let copy = public.is_some() && selected;
+        let paste = writable && clipboard::has_text();
+        let all = store.is_some_and(|s| s.can_select_all());
+        [
+            (WM_UNDO, w!("&Undo\tCtrl+Z"), b'Z', undo),
+            (REDO, w!("&Redo\tCtrl+Y"), b'Y', redo),
+            (WM_CUT, w!("Cu&t\tCtrl+X"), b'X', copy && writable),
+            (WM_COPY, w!("&Copy\tCtrl+C"), b'C', copy),
+            (WM_PASTE, w!("&Paste\tCtrl+V"), b'V', paste),
+            (WM_CLEAR, w!("&Delete\tDel"), 0, writable && selected),
+            (SELECT_ALL, w!("Select &All\tCtrl+A"), b'A', all),
+        ]
+    }
+}
+
 unsafe fn build(
     store: &Store,
     private: bool,
@@ -92,8 +118,6 @@ unsafe fn build(
         AppendMenuW(*menu, flags, id as usize, label)
     };
     let separator = || AppendMenuW(*menu, MF_SEPARATOR, 0, None);
-    let selected = !store.selection().is_empty();
-    let writable = !store.is_read_only();
     if !private {
         for (i, word) in words.iter().enumerate() {
             let label: Vec<_> = word.replace('&', "&&").encode_utf16().chain([0]).collect();
@@ -102,31 +126,20 @@ unsafe fn build(
         if !words.is_empty() {
             separator()?;
         }
-        let (undo, redo) = store.history_steps();
-        add(WM_UNDO, w!("&Undo\tCtrl+Z"), undo)?;
-        add(REDO, w!("&Redo\tCtrl+Y"), redo)?;
-        separator()?;
-        add(WM_CUT, w!("Cu&t\tCtrl+X"), writable && selected)?;
-        add(WM_COPY, w!("&Copy\tCtrl+C"), selected)?;
     }
-    add(
-        WM_PASTE,
-        w!("&Paste\tCtrl+V"),
-        writable && clipboard::has_text(),
-    )?;
-    add(WM_CLEAR, w!("&Delete\tDel"), writable && selected)?;
-    separator()?;
-    add(
-        SELECT_ALL,
-        w!("Select &All\tCtrl+A"),
-        store.can_select_all(),
-    )?;
+    let first = if private { 4 } else { 0 };
+    for (id, label, _, enabled) in &Control::edit_items(Some(store), private)[first..] {
+        if matches!(*id, WM_CUT | SELECT_ALL) {
+            separator()?;
+        }
+        add(*id, *label, *enabled)?;
+    }
     if !private && reconvert {
         separator()?;
         add(RECONVERT, w!("Reco&nvert"), true)?;
     }
     #[cfg(feature = "field-markdown")]
-    if !private && writable && store.markdown()?.is_some() {
+    if !private && !store.is_read_only() && store.markdown()?.is_some() {
         separator()?;
         for (id, label) in Control::markdown_commands().take(STYLES.len()) {
             add(id, label, !store.is_composing())?;

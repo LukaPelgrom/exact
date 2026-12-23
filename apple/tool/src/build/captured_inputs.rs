@@ -282,6 +282,18 @@ pub(super) struct FieldEntries {
     pub shown: bool,
 }
 
+pub(super) fn add_composition_sources(
+    sources: &mut Vec<PathBuf>,
+    plan: &exact_plan::Plan,
+    reloadable: bool,
+) -> bool {
+    let marked = reloadable || crate::selection::marked_input(plan);
+    let end = reloadable || crate::selection::composition_end(plan);
+    sources.swift(marked, "swift/MarkedInput");
+    sources.swift(end, "swift/CompositionEnd");
+    marked || end
+}
+
 pub(super) fn add_event_sources(
     sources: &mut Vec<PathBuf>,
     plan: &exact_plan::Plan,

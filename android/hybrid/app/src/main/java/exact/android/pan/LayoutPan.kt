@@ -93,7 +93,7 @@ private const val PAN_CANCEL = 37
 
 // A failed incremental update clears the pool. The owner can only settle a surviving
 // drag after the replacement snapshot has been acknowledged.
-abstract class CanvasPanState internal constructor() : PlacementOwner() {
+abstract class CanvasPanState internal constructor() : ShadowHost() {
     internal var activePan: LayoutPan? = null
     internal var interruptedPan: LayoutPan? = null
 

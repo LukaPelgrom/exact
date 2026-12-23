@@ -396,3 +396,58 @@ assert.throws(() => links('blue'), /Expected #RRGGBB/);
         String::from_utf8_lossy(&output.stderr)
     );
 }
+
+#[test]
+fn rows_of_a_shared_component_follow_its_parameters() {
+    let compiled = contract::compile(
+        r#"component App:
+  state n = 0
+  action add(by: number):
+    n = n + by
+  view:
+    column:
+      Card(label=`p${n}`, add=add(n)):
+        Caption(value=`c${n}`)
+      Card(label="x", add=add(1)):
+        Caption(value="y")
+component Caption(value: string):
+  view:
+    text value
+component Card(label: string, add: action):
+  slot
+  view:
+    column:
+      text label
+      button "Add" press=add
+      children
+"#,
+    )
+    .unwrap();
+    let plan = Plan::new(&compiled);
+    plan.facts.binding_graph.set(true);
+    let mut census = Default::default();
+    let view = crate::resource::children(&plan, None, None, &mut census).unwrap();
+    let functions = census.view_functions.take();
+    let output = crate::tests::bun::run(&format!(
+        r#"import assert from 'node:assert/strict';
+{EQUALITY}{RUNTIME}{functions}
+const k='',turn=run=>run();
+let s0=0;
+const rows=()=>{view};
+const leaves=row=>row.children ? row.children.flatMap(leaves) : [row];
+const read=()=>rows().flatMap(leaves);
+const text=rows=>rows.map(row=>row.text).join(' ');
+const first=read();
+assert.equal(text(first), 'p0 Add c0 x Add y');
+s0=3;
+const next=read();
+assert.equal(text(next), 'p3 Add c3 x Add y');
+assert.strictEqual(next.at(-1), first.at(-1), 'reuse the unchanged caption');
+"#
+    ));
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}

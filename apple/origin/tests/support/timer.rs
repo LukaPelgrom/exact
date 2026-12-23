@@ -539,6 +539,7 @@ fn a_wake_behind_a_waiting_press_moves_the_clock_to_its_cutoff() {
 /// engine input and whether the field held its edit.
 fn refused_press_then_text(
     seed: Option<Seed>,
+    marked: bool,
 ) -> (bool, String, Option<Value>, (usize, usize, bool)) {
     let app = timed_view(
         &format!("{AFTER_250}  state draft = \"\"\n  action typeDraft(v: string)\n    draft = v\n  action burst\n    write broken = notes.add(Note(updatedAt=sampled / 0))\n"),
@@ -558,12 +559,24 @@ fn refused_press_then_text(
         assert!(exact_origin_view_press(raw, &burst));
         set_host!(50_002.);
         let text = b"kept";
-        assert!(exact_origin_view_text(
-            raw,
-            &draft,
-            text.as_ptr(),
-            text.len()
-        ));
+        if marked {
+            #[cfg(exact_native)]
+            assert!(exact_origin_view_native(
+                raw,
+                &draft,
+                exact_scene::NativeEvent::MarkedInput as u32,
+                0,
+                text.as_ptr(),
+                text.len()
+            ));
+        } else {
+            assert!(exact_origin_view_text(
+                raw,
+                &draft,
+                text.as_ptr(),
+                text.len()
+            ));
+        }
         let (waiting, queued) = {
             let session = &*raw.cast::<Presentation>();
             (
@@ -586,7 +599,10 @@ fn refused_press_then_text(
 
 #[test]
 fn a_refused_press_keeps_the_text_posted_behind_it() {
-    let (ran, error, draft, posted) = refused_press_then_text(None);
+    let unmarked = refused_press_then_text(None, false);
+    #[cfg(exact_native)]
+    assert_eq!(refused_press_then_text(None, true), unmarked);
+    let (ran, error, draft, posted) = unmarked;
     // The input entries only record: both wait for the deferred run and nothing reached the
     // engine, while the field keeps its edit.
     assert_eq!(posted, (2, 0, true));
@@ -594,7 +610,7 @@ fn a_refused_press_keeps_the_text_posted_behind_it() {
     assert!(error.contains("Refused"), "{error}");
     assert_eq!(draft, Some(Value::str("kept")));
     // Seed: a refusal that drops the arrivals behind it loses the text.
-    let (ran, _, draft, _) = refused_press_then_text(Some(Seed::StopAtRefusal));
+    let (ran, _, draft, _) = refused_press_then_text(Some(Seed::StopAtRefusal), false);
     assert!(!ran);
     assert_eq!(draft, Some(Value::str("")));
 }

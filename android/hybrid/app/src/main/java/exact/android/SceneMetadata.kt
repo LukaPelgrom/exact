@@ -4,6 +4,9 @@ import android.os.Build
 import android.view.accessibility.AccessibilityNodeInfo
 import java.nio.ByteBuffer
 
+const val VECTOR_TAIL_MAGIC = 0x45585643
+const val ENTRIES_TAIL_MAGIC = 0x454E5452
+
 class ReorderSlotMeta(
     val rowNode: Int,
     val logicalIndex: Int,

@@ -297,6 +297,23 @@ impl ConstraintSpace {
         }
     }
 
+    /// Whether `self`, a space some box was laid out in, is `asked` normalized for that box.
+    /// Normalizing keeps every fixed size and can only change `available[0]` to max-content,
+    /// so in a resize the width alone mostly answers.
+    #[inline(always)]
+    pub fn answers(&self, asked: &Self, info: &crate::style::NodeInfo<'_>) -> bool {
+        let same_width = self.fixed[0] == asked.fixed[0]
+            && (self.available[0] == asked.available[0]
+                || self.available[0] == Available::MaxContent);
+        debug_assert!(same_width || !self.is_normal_form_of(asked, info));
+        same_width && self.is_normal_form_of(asked, info)
+    }
+
+    #[inline(never)]
+    fn is_normal_form_of(&self, asked: &Self, info: &crate::style::NodeInfo<'_>) -> bool {
+        *self == asked.normalize_for(info.deps, info.hints)
+    }
+
     #[inline]
     pub fn normalize_for(&self, deps: &SubtreeDeps, hints: SubtreeHints) -> Self {
         let mut key = *self;
@@ -523,6 +540,11 @@ pub struct ExclusionRect {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub struct ExclusionSpace {
     pub rects: Box<[ExclusionRect]>,
+    /// Block offset in the shared formatting context from which lines
+    /// and boxes reuse float bands. `None` means no query has needed a
+    /// band. `LayoutUnit::MIN` retains every float. This offset is part
+    /// of the intern key because identical rectangles can yield different gaps.
+    pub bands_from: Option<LayoutUnit>,
 }
 
 fn remove_interned(
@@ -810,6 +832,11 @@ impl SpaceInterner {
                 SpaceId(id)
             }
         };
+        // The 8th space makes room for a screen's, instead of at every doubling.
+        if self.by_value.len() == 7 && self.by_value.capacity() == 7 {
+            self.by_value
+                .reserve(64, |&id| values.get(&id).expect("unknown space").hash);
+        }
         self.recent[slot] = (hash, sid);
         sid
     }

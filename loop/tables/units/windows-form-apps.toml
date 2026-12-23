@@ -1,0 +1,9 @@
+check = "cargo test -p exact-windows-form --features apps,documents"
+measured_ms = 1244
+budget_ms = 2500
+readings_ms = [1244, 1200, 1216, 1176, 1179]
+
+gate = true
+package = "exact-windows-form"
+paths = ["host/windows", "host/linux/src", "apps/notes/document"]
+reason = "Check menu commands, shortcut ownership, draft delivery, routes and conditional fields in the app runner."

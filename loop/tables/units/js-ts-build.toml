@@ -1,12 +1,12 @@
 check = "cargo test -p exact-js-ts-build"
-measured_ms = 758
-budget_ms = 1600
-readings_ms = [752, 758, 701, 703, 716]
+measured_ms = 24853
+budget_ms = 49800
+readings_ms = [17979, 20942, 16761, 24853, 16941]
 
-gate = true
+gate = false
 
 package = "exact-js-ts-build"
 
 paths = ["apps/web-fixture/data", "js/ibex/sdk-matrix/refusals.tsv"]
 
-reason = "The native TypeScript check, bundle, and origin-aware admission crate runs its seeded W1/W10 and corpus tests."
+reason = "The full suite starts the native TypeScript checker and bundler for each of its corpus builds and compiles the refused doctests. js-ts-build-subset blocks."

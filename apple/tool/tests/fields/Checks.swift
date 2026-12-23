@@ -8,6 +8,9 @@ final class FieldChecks {
     DispatchQueue.main.async { self.next() }
   }
   @MainActor func next() {
+    if let host, CommandLine.arguments.contains("--composition") {
+      return checkWord(host, step: 0)
+    }
     guard let host = host, host.acknowledgement == nil, let snapshot = host.snapshot,
       let field = host.views.values.compactMap({ $0 as? UITextField }).first(where: {
         $0.accessibilityLabel == "Name"
@@ -145,10 +148,127 @@ final class FieldChecks {
       host.press(host.views[id] as! UIControl)
       DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { self.next() }
     } else {
-      let row: [String: Any] = ["failures": failures, "comparisons": comparisons]
-      let path = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
-        .appendingPathComponent("fields.json")
-      try! JSONSerialization.data(withJSONObject: row).write(to: path, options: .atomic)
+      finish()
     }
+  }
+
+  @MainActor private func checkWord(
+    _ host: SessionView, step: Int, until: Date = Date().addingTimeInterval(10)
+  ) {
+    let field = host.views.values.compactMap { $0 as? UITextField }.first {
+      $0.accessibilityLabel == "Word"
+    }
+    if step > 0 {
+      let labels = host.views.values.compactMap { ($0 as? UILabel)?.text }
+      var edits = "Mか"
+      if step >= 2 { edits += "Mかな" }
+      if step >= 4 { edits += "Iかな!" }
+      if step >= 6 { edits += "Mかなかな!" }
+      if step >= 7 { edits += "Iかな仮名!" }
+      if step >= 8 { edits += "Mかな仮名かな!" }
+      if step >= 9 { edits += "Iかな仮名!" }
+      if step >= 10 { edits += "Mかな仮名かな!" }
+      var trace = "Ends"
+      if step >= 3 { trace += "[かな|かな]" }
+      if step >= 7 { trace += "[かな仮名!|仮名]" }
+      if step >= 9 { trace += "[かな仮名!|]" }
+      if step >= 12 { trace += "[かな]" }
+      if step >= 14 { trace += "[仮名]" }
+      let marked = [1, 2, 6, 8, 10].contains(step)
+      // Input and completion can publish in separate revisions.
+      if host.acknowledgement != nil || host.postedRuns > 0 || !labels.contains(trace)
+        || !labels.contains(edits)
+        || (field?.markedTextRange != nil) != marked || (field == nil) != (step >= 11)
+        || (step == 3 && field?.isFirstResponder != true)
+      {
+        if Date() < until {
+          DispatchQueue.main.async { self.checkWord(host, step: step, until: until) }
+          return
+        }
+        failures.append(
+          "word edit \(step) expected \(trace) and \(edits), got \(labels), text \(field?.text ?? "missing"), focused \(field?.isFirstResponder == true), marked \(field?.markedTextRange != nil)"
+        )
+        return finish()
+      }
+      comparisons += 1
+    }
+    func press(_ label: String) {
+      host.press(
+        host.views.values.compactMap { $0 as? UIButton }.first { $0.accessibilityLabel == label }!)
+    }
+    if step >= 11,
+      let confirm = host.views.values.compactMap({ $0 as? UITextField }).first(where: {
+        $0.accessibilityLabel == "Confirm"
+      })
+    {
+      switch step {
+      case 11, 12:
+        if step == 12 && confirm.text != "" {
+          failures.append("ignored confirmation kept \(confirm.text ?? "nil")")
+        }
+        confirm.becomeFirstResponder()
+        if !host.textInputPermitsEdit(confirm) {
+          failures.append("composition-only field refused editing")
+        }
+        confirm.selectAll(nil)
+        confirm.setMarkedText("かな", selectedRange: NSRange(location: 2, length: 0))
+        if step == 11 { confirm.unmarkText() } else { press("Assign") }
+      case 13:
+        guard let mark = confirm.markedTextRange, confirm.text == "かな",
+          host.fieldValues[UInt32(confirm.tag)] == "Assigned"
+        else {
+          failures.append("assignment did not wait for the marked edit")
+          return finish()
+        }
+        confirm.replace(mark, withText: "仮名")
+        confirm.unmarkText()
+        confirm.sendActions(for: .editingChanged)
+      default:
+        if confirm.text != "Assigned" {
+          failures.append("conversion lost the assignment, got \(confirm.text ?? "nil")")
+        }
+        return finish()
+      }
+      DispatchQueue.main.async { self.checkWord(host, step: step + 1) }
+      return
+    }
+    guard let field else { return finish() }
+    switch step {
+    case 0, 1, 5, 7, 9:
+      field.becomeFirstResponder()
+      let kana = step == 0 ? "か" : "かな"
+      field.setMarkedText(kana, selectedRange: NSRange(location: kana.utf16.count, length: 0))
+    case 2:
+      field.unmarkText()
+    case 3:
+      field.insertText("!")
+    case 4:
+      field.selectedTextRange = field.textInputRange(NSRange(location: 2, length: 0))
+    case 6, 8:
+      if let mark = field.markedTextRange {
+        field.replace(mark, withText: step == 6 ? "仮名" : "")
+      }
+      field.unmarkText()
+      field.sendActions(for: .editingChanged)
+    case 10:
+      press("Remove")
+      field.unmarkText()
+      host.textInputDidChangeSelection(field)
+    default:
+      return finish()
+    }
+    let afterCommit = CFRunLoopObserverCreateWithHandler(
+      nil, CFRunLoopActivity.beforeWaiting.rawValue, false, 1
+    ) { _, _ in
+      DispatchQueue.main.async { self.checkWord(host, step: step + 1) }
+    }
+    CFRunLoopAddObserver(CFRunLoopGetMain(), afterCommit, .commonModes)
+  }
+
+  private func finish() {
+    let row: [String: Any] = ["failures": failures, "comparisons": comparisons]
+    let path = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+      .appendingPathComponent("fields.json")
+    try! JSONSerialization.data(withJSONObject: row).write(to: path, options: .atomic)
   }
 }

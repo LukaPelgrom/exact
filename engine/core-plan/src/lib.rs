@@ -124,6 +124,8 @@ pub use exact_scroll_placement::{
 };
 #[cfg(not(exact_core_no_std))]
 pub use state::hooks::{geometry_record, ActionHook, CanonicalPlanOptions, RootSettings};
+#[cfg(not(exact_core_product))]
+pub use state::DevelopmentLaunch;
 #[cfg(exact_host_appkit)]
 pub use state::HistoryStep;
 pub use state::{
@@ -151,6 +153,7 @@ pub fn input_record(
     direction: &str,
     kind: &str,
     data: Option<&str>,
+    composing: bool,
 ) -> Value {
     Value::record(vec![
         value.clone(),
@@ -161,7 +164,7 @@ pub fn input_record(
         Value::str(kind),
         data.map_or(Value::NONE, |s| Value::some(Value::str(s))),
         Value::Bool(false),
-        Value::Bool(false),
+        Value::Bool(composing),
     ])
 }
 
@@ -564,7 +567,7 @@ impl Links {
                 .or_else(|| metadata((apple || host == AdmissionHost::AndroidCanvas) && matches!(key, "handlers.event.pan" | "handlers.event.pancancel")))
                 .or_else(|| metadata(host == AdmissionHost::Gtk && key.strip_prefix("command.").and_then(text_method).is_some()))
                 .or_else(|| (SELECT & CARRIED != 0).then(|| support::screen(host, key, self.property_mask)).flatten())
-                .or_else(|| metadata(uikit && matches!(key, "handlers.event.scrolldragstart" | "handlers.event.selectionchange")))
+                .or_else(|| metadata(uikit && matches!(key, "handlers.event.scrolldragstart" | "handlers.event.selectionchange" | "handlers.event.compositionend")))
                 .or_else(|| metadata(image_errors && key == "handlers.event.error"))
                 .or_else(|| (routes && key == "command.stopPropagation").then_some(Lower::Metadata))
                 .or_else(|| metadata((appkit || authored) && matches!(key,

@@ -3,7 +3,7 @@ use exact_core::{scene_delta::Properties, SlotId};
 use exact_core_plan::vocab::PropId;
 
 fn control_event(value: &Value, checked: bool) -> Value {
-    exact_core_plan::input_record(value, checked, [0, 0], "none", "", None)
+    exact_core_plan::input_record(value, checked, [0, 0], "none", "", None, false)
 }
 
 #[cfg(any(not(exact_core_product), exact_native, feature = "form-controls"))]

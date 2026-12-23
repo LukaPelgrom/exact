@@ -57,6 +57,7 @@ Then read the part you need:
 - [Install a device module](#install-a-device-module): the ready-made camera, scanner, storage and other modules.
 - [Port a label scanner](#port-a-label-scanner): read text in a photo on the device.
 - [Keep files between launches](#keep-files-between-launches): durable, cached and account files.
+- [Send a batch to Supabase on Android](#send-a-batch-to-supabase-on-android).
 - [Tell a refresh from a relaunch](#tell-a-refresh-from-a-relaunch): read a process identifier.
 - [Choose the public interface](#choose-the-public-interface): members, records and 64-bit integers.
 - [Cancel a thumbnail read when its key changes](#cancel-a-thumbnail-read-when-its-key-changes): stop work that a row no longer needs.
@@ -210,6 +211,15 @@ exists it never overwrites it. Test upgrading a copy, writing another
 queue item and reopening the app. Verify that both items and the saved
 photo survive before retiring the old files. A reinstall that removes
 the old sandbox needs an export or backup.
+
+## Send a batch to Supabase on Android
+
+The [Android example](../android/hybrid/tests/fixtures/supabase/README.md)
+uses an app-owned `local/supabase` module. A function in `app.ts` calls
+`pushNotes({ login, bodies })`. The module restores the anonymous session,
+refreshes it if needed and saves the new credentials before the insert.
+Only a login identifier crosses into app code. A `secret.keep` grant alone
+doesn't give a TypeScript function a store.
 
 ## Tell a refresh from a relaunch
 

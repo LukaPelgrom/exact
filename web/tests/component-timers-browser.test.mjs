@@ -54,3 +54,71 @@ for(const [name,[def,steps,expected]] of Object.entries(cases))test(`shared comp
     expect(traces[1],name).toBe(expected);
   }finally{await browser?.close();server?.stop(true);rmSync(dir,{recursive:true,force:true});}
 },120000);
+
+// The first script of a page rendered for each request keeps a row until one of its inputs changes.
+// The inputs of a shared component's rows include the props, actions and children it receives.
+const requested=`routes nav:
+  home "/" render=build
+  item "/item/:id" render=request
+component App:
+  state n = 0
+  state got = ""
+  action add:
+    n = n + 1
+  action pick(value: string):
+    got = \`\${got}\${value};\`
+  view:
+    column:
+      link "Home" href="/"
+      button "Add" press=add testId="add"
+      text got testId="got"
+      if top(nav).name == "item":
+        text top(nav).params.id
+        Rows(value=\`\${n}\`, pick=pick)
+        Rows(value="x", pick=pick)
+        for value in [\`v\${n}\`] key=0:
+          Choose(pick=pick(value))
+        Choose(pick=pick("fixed"))
+        for name in ["c", "d"] key=name:
+          Framed():
+            text \`\${name}\${n}\` testId="shown"
+        Framed():
+          text "e" testId="shown"
+component Rows(value: string, pick: action(string)):
+  view:
+    column:
+      for row in ["a", "b"] key=row:
+        button \`\${row}\${value}\` press=pick(\`\${row}\${value}\`) testId="shown"
+component Choose(pick: action):
+  view:
+    button "Choose" press=pick testId="choose"
+component Framed:
+  slot
+  view:
+    column:
+      children
+`;
+
+for(const mode of ['release','development'])test(`shared components on a ${mode} page rendered for each request follow their caller`,async()=>{
+  const dir=mkdtempSync(resolve(tmpdir(),'exact-component-request-')),site=resolve(dir,'site');let browser,server;
+  try{
+    writeFileSync(resolve(dir,'app.json'),app);writeFileSync(resolve(dir,'app.contract'),requested);
+    const out=Bun.spawnSync([webPublisher(process.env.EXACT_BIN),'--static-web','build',dir,'--out',site,'--json',...(mode==='development'?['--dev']:[])],{cwd:root,stdout:'pipe',stderr:'pipe'});
+    expect(out.exitCode,out.stdout.toString()+out.stderr.toString()).toBe(0);
+    server=Bun.serve({hostname:'127.0.0.1',port:0,fetch:request=>{const {pathname}=new URL(request.url);
+      return new Response(Bun.file(resolve(site,pathname==='/item/q'?'routes/1.html':pathname.slice(1))));}});
+    browser=await cdpBrowser();
+    const {sessionId}=await browser.page(),call=(m,p)=>browser.cdp.send(m,p,sessionId);
+    const evaluate=async expression=>{const r=await call('Runtime.evaluate',{expression,returnByValue:true});if(r.exceptionDetails)throw Error(JSON.stringify(r.exceptionDetails));return r.result.value;};
+    const read=()=>evaluate(`['shown','got'].map(id=>[...document.querySelectorAll('[data-testid='+id+']')].map(node=>node.textContent).join(' '))`);
+    const press=(id,index=0)=>evaluate(`document.querySelectorAll('[data-testid=${id}]')[${index}].click()`);
+    await call('Page.enable');await call('Page.navigate',{url:new URL('/item/q',server.url).href});
+    await fixtureReady({evaluate},'requested page',"document.readyState==='complete'&&!!document.querySelector('[data-testid=add]')");
+    expect(await read()).toEqual(['a0 b0 ax bx c0 d0 e','']);
+    await press('add');
+    expect(await read()).toEqual(['a1 b1 ax bx c1 d1 e','']);
+    await press('add');await press('shown',1);await press('shown',2);
+    await press('choose');await press('choose',1);
+    expect(await read()).toEqual(['a2 b2 ax bx c2 d2 e','b2;ax;v2;fixed;']);
+  }finally{await browser?.close();server?.stop(true);rmSync(dir,{recursive:true,force:true});}
+},120000);

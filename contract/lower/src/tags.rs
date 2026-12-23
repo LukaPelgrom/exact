@@ -526,6 +526,7 @@ pub fn attr(name: &str) -> Option<AttrTarget> {
         "cut" => Handler("cut"),
         "paste" => Handler("paste"),
         "beforeinput" => Handler("beforeinput"),
+        "compositionend" => Handler("compositionend"),
         "selectionchange" => Handler("selectionchange"),
         "reachstart" => Handler("reachstart"),
         "intersect" => Handler("intersect"),

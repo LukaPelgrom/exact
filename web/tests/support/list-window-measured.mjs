@@ -22,7 +22,7 @@ function travelSource(source, ordinary, port) {
   if (port === 'element') source = once(source, 'height=480 overflow-y="auto"', 'height=100 overflow-y="auto"');
   source = once(source, 'state count = 0', 'state count = 10');
   source = once(source, 'prepended = prepended + 12', 'prepended = prepended + 1');
-  const maximum = ordinary ? ' max-height=400' : '';
+  const maximum = ordinary ? ' min-height="0%"' : '';
   source = once(source, 'row height=96 gap=8', `row height=(position == 5 ? 400 : 100)${maximum} overflow="hidden" gap=8`);
   source = once(source, 'height=96 flex=1', 'height="100%" flex=1');
   return once(source, 'estimated-item-height=96', 'estimated-item-height=100');
@@ -98,7 +98,7 @@ export function measuredSource(source, selection, port) {
   }
   const height = first ? '(position == 0 ? 1200 : 64)' : deep ? '(position == 2 ? 1200 : 64)' :
     selection === '-approach-short' ? '(position == 0 ? 33 : 32)' : '(position == 0 ? 875 : 876)';
-  const maximum = ordinary ? ` max-height=${deep ? 1200 : 876}` : '';
+  const maximum = ordinary ? ' min-height="0%"' : '';
   source = once(source, 'row height=96 gap=8', `row height=${height}${maximum} overflow="hidden" gap=8`);
   source = once(source, 'height=96 flex=1', 'height="100%" flex=1');
   if (selection.startsWith('-deep-mixed')) source = source.trimEnd() + '\n' + [

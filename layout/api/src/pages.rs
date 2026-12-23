@@ -1,5 +1,8 @@
 //! Sparse tables for the arena's increasing fragment ids and the tree's node keys.
-//! A growing page moves at most 256 slots. Only occupied pages and their chunks are indexed.
+//! A growing page moves at most 256 slots. The list of pages is copied in one step as it
+//! grows, 8 bytes for each page: 32 KB at a million slots in use, 1.2 µs, and at 268 million
+//! still 393,000 instructions of the 1,000,000 a step may take (LLP 1186 §3.3).
+//! Only occupied pages are held and indexed.
 #[cfg(exact_core_no_std)]
 #[allow(unused_imports)]
 use crate::no_std_prelude::*;
@@ -64,6 +67,30 @@ struct Page<V> {
 }
 
 impl<V> Page<V> {
+    /// Room for slot `at`: past the first few slots `next` of them, then the whole page, so that
+    /// a view that outgrows a small page does not move its slots at every doubling.
+    #[inline(always)]
+    fn make_room(&mut self, at: usize, next: usize) {
+        if at >= self.slots.capacity() && at >= 8 {
+            self.grow(if at < next { next } else { PAGES_PER_CHUNK });
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn grow(&mut self, room: usize) {
+        self.slots.reserve_exact(room - self.slots.len());
+    }
+
+    /// Makes slot `at` exist.
+    #[inline(always)]
+    fn reach(&mut self, at: usize) {
+        if at >= self.slots.len() {
+            self.make_room(at, 64);
+            self.slots.resize_with(at + 1, || None);
+        }
+    }
+
     #[inline(always)]
     fn tag_at(&self, at: usize) -> u64 {
         self.tags.get(at).copied().unwrap_or(0)
@@ -82,13 +109,13 @@ impl<V> Page<V> {
     }
 }
 
-/// A chunked table for the pages that have a live slot. Increasing page numbers
+/// A table of the pages that have a live slot. A page keeps its place in memory as the
+/// list of them grows. Increasing page numbers
 /// address a chunked directory directly from its first chunk with a live page; other
 /// page numbers share a chunked 128-bit radix index and never shift or rehash.
 pub struct Pages<V> {
     index: PageIndex,
-    chunks: Vec<Vec<Page<V>>>,
-    pages: usize,
+    pages: Vec<Box<Page<V>>>,
     live: usize,
     /// Live entries on overflow pages (`number >= PRIMARY_LIMIT`).
     overflow: usize,
@@ -105,8 +132,7 @@ impl<V> Default for Pages<V> {
     fn default() -> Self {
         Self {
             index: PageIndex::default(),
-            chunks: Vec::new(),
-            pages: 0,
+            pages: Vec::new(),
             live: 0,
             overflow: 0,
             recent: core::cell::Cell::new(NO_RECENT),
@@ -155,12 +181,12 @@ impl<V> Pages<V> {
 
     #[inline(always)]
     fn page(&self, index: usize) -> &Page<V> {
-        &self.chunks[index / PAGES_PER_CHUNK][index % PAGES_PER_CHUNK]
+        &self.pages[index]
     }
 
     #[inline(always)]
     fn page_mut(&mut self, index: usize) -> &mut Page<V> {
-        &mut self.chunks[index / PAGES_PER_CHUNK][index % PAGES_PER_CHUNK]
+        &mut self.pages[index]
     }
 
     /// The page index and slot of a key's live entry. An overflow key's slot may be
@@ -259,11 +285,9 @@ impl<V> Pages<V> {
             .index
             .get(number)
             .unwrap_or_else(|| self.push_page(number));
-        let page = &mut self.chunks[i / PAGES_PER_CHUNK][i % PAGES_PER_CHUNK];
+        let page = &mut *self.pages[i];
         let at = (slot & 255) as usize;
-        if at >= page.slots.len() {
-            page.slots.resize_with(at + 1, || None);
-        }
+        page.reach(at);
         if page.slots[at].is_none() {
             page.live += 1;
             self.live += 1;
@@ -307,10 +331,8 @@ impl<V> Pages<V> {
             return self.entry_overflow(slot);
         }
         self.live += 1;
-        let page = &mut self.chunks[i / PAGES_PER_CHUNK][i % PAGES_PER_CHUNK];
-        if at >= page.slots.len() {
-            page.slots.resize_with(at + 1, || None);
-        }
+        let page = &mut *self.pages[i];
+        page.reach(at);
         page.set_tag(at, tag);
         page.live += 1;
         &mut page.slots[at]
@@ -350,13 +372,12 @@ impl<V> Pages<V> {
             let i = self
                 .primary_index(pnum)
                 .unwrap_or_else(|| self.push_page(pnum));
-            let page = &mut self.chunks[i / PAGES_PER_CHUNK][i % PAGES_PER_CHUNK];
+            let page = &mut *self.pages[i];
             if at == page.slots.len() {
+                page.make_room(at, PAGES_PER_CHUNK);
                 page.slots.push(Some(make()));
             } else {
-                if at >= page.slots.len() {
-                    page.slots.resize_with(at + 1, || None);
-                }
+                page.reach(at);
                 page.slots[at] = Some(make());
             }
             page.live += 1;
@@ -367,8 +388,9 @@ impl<V> Pages<V> {
             let i = self
                 .primary_index(pnum)
                 .unwrap_or_else(|| self.push_page(pnum));
-            let page = &mut self.chunks[i / PAGES_PER_CHUNK][i % PAGES_PER_CHUNK];
+            let page = &mut *self.pages[i];
             if at == page.slots.len() {
+                page.make_room(at, 64);
                 page.slots.push(Some(make()));
                 page.set_tag(at, tag);
                 page.live += 1;
@@ -376,9 +398,7 @@ impl<V> Pages<V> {
                 return;
             }
             if at > page.slots.len() || page.slots[at].is_none() {
-                if at >= page.slots.len() {
-                    page.slots.resize_with(at + 1, || None);
-                }
+                page.reach(at);
                 page.slots[at] = Some(make());
                 page.set_tag(at, tag);
                 page.live += 1;
@@ -419,7 +439,7 @@ impl<V> Pages<V> {
         take: impl FnOnce(&mut Option<V>) -> Option<R>,
     ) -> Option<R> {
         let (i, at) = self.locate(key.slot())?;
-        let page = &mut self.chunks[i / PAGES_PER_CHUNK][i % PAGES_PER_CHUNK];
+        let page = &mut *self.pages[i];
         let value = take(page.slots.get_mut(at)?)?;
         self.live -= 1;
         page.live -= 1;
@@ -434,7 +454,7 @@ impl<V> Pages<V> {
     }
 
     pub fn pop(&mut self) -> Option<V> {
-        let page = self.chunks.last_mut()?.last_mut()?;
+        let page = self.pages.last_mut()?;
         let value = loop {
             if let Some(value) = page.slots.pop().unwrap() {
                 break value;
@@ -450,12 +470,12 @@ impl<V> Pages<V> {
         page.live -= 1;
         if page.live == 0 {
             let number = page.number;
-            self.remove_page(self.pages - 1, number);
+            self.remove_page(self.pages.len() - 1, number);
         }
         Some(value)
     }
     pub fn iter(&self) -> impl Iterator<Item = (u128, &V)> {
-        self.chunks.iter().flatten().flat_map(|page| {
+        self.pages.iter().flat_map(|page| {
             let base = page.number << 8;
             let primary = page.number < PRIMARY_LIMIT;
             page.slots.iter().enumerate().filter_map(move |(i, slot)| {
@@ -488,7 +508,7 @@ impl<V> Pages<V> {
     }
 
     pub(crate) fn page_count(&self) -> usize {
-        self.pages
+        self.pages.len()
     }
 
     #[cfg(test)]
@@ -773,16 +793,11 @@ impl<V> Pages<V> {
     #[inline(never)]
     #[cold]
     fn push_page(&mut self, number: u128) -> usize {
-        let index = self.pages;
-        if self.chunks.len() == index / PAGES_PER_CHUNK {
-            let cap = if index == 0 { 4 } else { PAGES_PER_CHUNK };
-            self.chunks.push(Vec::with_capacity(cap));
-        }
+        let index = self.pages.len();
         let cap = if (self.dense && number != 0)
             || self
-                .chunks
+                .pages
                 .last()
-                .and_then(|c| c.last())
                 .is_some_and(|prev| prev.number.checked_add(1) == Some(number) && prev.live >= 64)
         {
             PAGES_PER_CHUNK
@@ -790,13 +805,12 @@ impl<V> Pages<V> {
             0
         };
         let slots = Vec::with_capacity(cap);
-        self.chunks.last_mut().unwrap().push(Page {
+        self.pages.push(Box::new(Page {
             number,
             slots,
             tags: Vec::new(),
             live: 0,
-        });
-        self.pages += 1;
+        }));
         self.index.insert(number, index);
         if number < PRIMARY_LIMIT {
             self.recent.set((number as u32, index as u32));
@@ -807,58 +821,28 @@ impl<V> Pages<V> {
     fn remove_page(&mut self, index: usize, number: u128) {
         self.recent.set(NO_RECENT);
         self.index.remove(number);
-        let last_index = self.pages - 1;
-        let last_page = self.chunks.last_mut().unwrap().pop().unwrap();
-        if self.chunks.last().unwrap().is_empty() {
-            self.chunks.pop();
+        self.pages.swap_remove(index);
+        let room = self.pages.capacity();
+        if room > 8 && self.pages.len() * 4 <= room {
+            self.pages.shrink_to(room / 2);
         }
-        self.pages = last_index;
-        if index != last_index {
-            let moved = last_page.number;
-            *self.page_mut(index) = last_page;
-            self.index.update(moved, index);
+        if let Some(moved) = self.pages.get(index) {
+            self.index.update(moved.number, index);
         }
-    }
-}
-
-/// A table's pages, freed from the last: a step drops one page.
-struct PageChunks<V> {
-    chunks: Vec<Vec<Page<V>>>,
-    remaining: usize,
-}
-impl<V> Iterator for PageChunks<V> {
-    type Item = Page<V>;
-    fn next(&mut self) -> Option<Page<V>> {
-        loop {
-            if let Some(page) = self.chunks.last_mut()?.pop() {
-                self.remaining -= 1;
-                return Some(page);
-            }
-            self.chunks.pop();
-        }
-    }
-    fn size_hint(&self) -> (usize, Option<usize>) {
-        (self.remaining, Some(self.remaining))
     }
 }
 
 /// A table's pages, freed from the last: a step drops one slot.
-struct Slots<V>(Vec<Vec<Page<V>>>);
+struct Slots<V>(Vec<Box<Page<V>>>);
 impl<V> Iterator for Slots<V> {
     type Item = ();
     fn next(&mut self) -> Option<()> {
         loop {
-            let Some(chunk) = self.0.last_mut() else {
-                return None;
-            };
-            let Some(page) = chunk.last_mut() else {
-                self.0.pop();
-                continue;
-            };
+            let page = self.0.last_mut()?;
             if page.slots.pop().is_some() {
                 return Some(());
             }
-            chunk.pop();
+            self.0.pop();
         }
     }
 }
@@ -867,16 +851,13 @@ impl<V: 'static> Pages<V> {
     /// Each release advances one owned slot, or frees a whole page of plain values.
     pub fn retire(self, arena: &crate::FragmentArena) {
         self.index.retire(arena);
-        if self.pages == 0 {
+        if self.pages.is_empty() {
             return;
         }
         if !core::mem::needs_drop::<V>() {
-            arena.retire_values(PageChunks {
-                chunks: self.chunks,
-                remaining: self.pages,
-            });
+            arena.retire_values(self.pages.into_iter().rev());
         } else {
-            arena.retire_steps(Slots(self.chunks));
+            arena.retire_steps(Slots(self.pages));
         }
     }
 }

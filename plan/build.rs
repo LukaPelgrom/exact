@@ -451,6 +451,7 @@ fn validate(schema: &Schema) {
 }
 
 #[path = "src/code_links.rs"]
+#[allow(dead_code)] // The engine reads the rest.
 mod code_links;
 
 fn code_selection() -> (bool, bool) {

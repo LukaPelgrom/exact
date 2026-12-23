@@ -48,6 +48,17 @@ pub(super) fn launchable(now_ms: f64, links: crate::Links) -> Result<(), String>
     Ok(())
 }
 
+/// Launch inputs that only development and test engines supply. One pointer holds them,
+/// so an engine without them grows by no more than that.
+#[cfg(not(exact_core_product))]
+#[derive(Clone, Default)]
+pub struct DevelopmentLaunch {
+    /// A reload supplies its visits before guards and initial tasks run.
+    pub router: Option<exact_core_eval::routes::Router>,
+    /// Keep the latest arguments and send count for authored test assertions.
+    pub watch_sends: bool,
+}
+
 /// A plan these links admitted under this selection, with the constructs admission
 /// counted. It boots that plan alone, under those links: admission is a function of the
 /// plan, the links and the selection, so a product that admitted its plan when it was
@@ -58,12 +69,8 @@ pub struct Admitted<const DATA: bool, const SELECT: u32> {
     pub(super) plan: crate::PlanRef,
     pub(super) links: crate::Links,
     pub(super) used: crate::Counts,
-    /// A development reload supplies its visits before guards and initial tasks run.
     #[cfg(not(exact_core_product))]
-    pub reload_router: Option<Box<exact_core_eval::routes::Router>>,
-    /// Keep the latest arguments and send count for authored test assertions.
-    #[cfg(not(exact_core_product))]
-    pub watch_sends: bool,
+    pub development: Option<Box<DevelopmentLaunch>>,
     #[cfg(not(exact_core_no_std))]
     pub(super) settings: Option<alloc::sync::Arc<dyn hooks::RootSettings>>,
 }
@@ -79,9 +86,7 @@ impl<const DATA: bool, const SELECT: u32> Admitted<DATA, SELECT> {
             links,
             used: admission.used,
             #[cfg(not(exact_core_product))]
-            reload_router: None,
-            #[cfg(not(exact_core_product))]
-            watch_sends: false,
+            development: None,
             #[cfg(not(exact_core_no_std))]
             settings: None,
         })

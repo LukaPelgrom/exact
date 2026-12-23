@@ -302,7 +302,7 @@ impl CommitRecord {
             || row
                 .parts
                 .keys()
-                .any(|name| !crate::ALLOWED_PARTS.contains(&name.as_str()))
+                .any(|name| crate::optional_part(name).is_none())
         {
             return Err(invalid());
         }

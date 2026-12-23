@@ -204,6 +204,7 @@ pub(super) fn field_flags(
         };
     }
     flags |= match props.flag(PropId::Editable as u16) {
+        None if site.composition_end => flag::FIELDEDITABLE,
         None => 0,
         Some(true) => flag::FIELDEDITABLE,
         Some(false) => flag::FIELDREADONLY,
@@ -522,6 +523,10 @@ where
         value: &str,
         target: Option<Target>,
     ) -> Option<Verdict> {
+        #[cfg(any(not(exact_core_product), exact_composition))]
+        if kind == NativeEvent::MarkedInput && request > 1 {
+            return Some(Verdict::AppRefused);
+        }
         if kind == NativeEvent::Key && value.len() > MAX_NATIVE_KEY_BYTES {
             return Some(Verdict::AppRefused);
         }
@@ -792,6 +797,29 @@ where
             }),
         }
     }
+    #[cfg(all(exact_native, any(not(exact_core_product), exact_composition)))]
+    pub(super) fn composition_end(
+        &mut self,
+        id: SlotId,
+        request: u64,
+        value: &str,
+        writes: &mut Vec<Write>,
+    ) -> Verdict {
+        // The low bit marks secure text. The rest counts the UTF-8 bytes before the whole value.
+        let Some((data, settled)) = usize::try_from(request >> 1)
+            .ok()
+            .and_then(|n| value.split_at_checked(n))
+        else {
+            return Verdict::AppRefused;
+        };
+        self.deliver_action_args(
+            id,
+            EventKind::Compositionend,
+            &[Value::str(settled), Value::record(vec![Value::str(data)])],
+            writes,
+        )
+    }
+
     #[cfg(exact_native)]
     pub(super) fn field_observation(
         &mut self,

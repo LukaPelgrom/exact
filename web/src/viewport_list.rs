@@ -600,7 +600,7 @@ mod tests {
         let source = crate::events::replace_once(
             include_str!("../tests/fixtures/viewport/paged.contract"),
             "text item height=40",
-            "text item height=40 min-height=0",
+            "text item height=40 position=\"relative\" top=0",
         )
         .unwrap();
         contract::compile(&source).unwrap()

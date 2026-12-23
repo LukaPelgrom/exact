@@ -2,13 +2,15 @@
 
 `exact-toolchain-api` fixes `Pack -> Packed`, `Fetch -> Installed`,
 `Manifest { version, commit, target, files, component, parts }`,
-`Part { sha256, archive_bytes }`, `Component { Core, Javascript, Browser }`,
-`Use { Hostless, WebBuild, Browser }` and `Refusal { code, reason, remedy }`
+`Part { sha256, archive_bytes }`, `Component`,
+`Use` and `Refusal { code, reason, remedy }`
 (`remedy` is what clears it, where the refusal knows; `Refusal::new` makes one with none).
 `pack_component` and `pack_component_verified` pack prepared regular files (verifying native binary ABI payloads per LLP 1214.002); `install_parts` admits the entire
 requested set against its use and core pins before fetching any of it.
 The archive is `<sha256>.tar.gz`; its manifest cannot contain its own hash.
 `app.json` pins the core, whose manifest pins each optional part.
+`Use::WebTypescript` selects `Component::Typescript` for the developer
+host. The web compiler runs its checker and bundler by installed path.
 
 `Target` declares Linux GNU on x86-64 and ARM64, Apple Silicon and Windows x64 MSVC.
 `exact-bootstrap target` prints the compiled-in pack target. The static Linux

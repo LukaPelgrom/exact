@@ -3,8 +3,12 @@ use exact_core_plan::WINDOWS;
 use exact_scene::Snapshot;
 #[cfg(exact_native)]
 use exact_scene::{NativeDecision, Observed};
+#[cfg(exact_native)]
+mod kinds;
 #[cfg(exact_geometry_observers)]
 pub(crate) mod observations;
+#[cfg(exact_native)]
+pub(crate) use kinds::native_kind;
 
 /// Clock batches project each turn immediately but issue window intents together.
 #[derive(Default)]
@@ -35,62 +39,6 @@ pub(super) fn field_kind(action: &FieldAction) -> EventKind {
         Blur => EventKind::Blur,
         Submit => EventKind::Submit,
     }
-}
-
-/// Intrinsic measurements update layout without invoking a handler.
-#[cfg(exact_native)]
-pub(super) fn native_kind(kind: exact_scene::NativeEvent) -> Option<EventKind> {
-    use exact_scene::NativeEvent;
-    Some(match kind {
-        NativeEvent::Activate => EventKind::Press,
-        NativeEvent::Close => EventKind::Close,
-        NativeEvent::Toggle => EventKind::Toggle,
-        NativeEvent::RequestClose | NativeEvent::FileCancel => EventKind::Cancel,
-        NativeEvent::Navigate => EventKind::Navigate,
-        NativeEvent::Key => EventKind::Key,
-        NativeEvent::HoverEnter | NativeEvent::HoverLeave => EventKind::Hover,
-        NativeEvent::PointerDown => EventKind::Pointerdown,
-        NativeEvent::PointerMove => EventKind::Pointermove,
-        NativeEvent::PointerUp => EventKind::Pointerup,
-        NativeEvent::Wheel => EventKind::Wheel,
-        NativeEvent::HistorySwipe => EventKind::Historyswipe,
-        NativeEvent::SwipeRight => EventKind::Swiperight,
-        NativeEvent::SwipeLeft => EventKind::Swipeleft,
-        NativeEvent::DetentRelease => EventKind::Detentrelease,
-        NativeEvent::HeightRelease => EventKind::Heightrelease,
-        NativeEvent::TransformRelease => EventKind::Transformrelease,
-        NativeEvent::TransformGeometry => EventKind::Transformgeometry,
-        NativeEvent::DoubleTap => EventKind::Dblclick,
-        NativeEvent::LongPress => EventKind::Longpress,
-        NativeEvent::Pan => EventKind::Pan,
-        NativeEvent::PanCancel => EventKind::Pancancel,
-        NativeEvent::PanRelease => EventKind::Panrelease,
-        NativeEvent::ReorderDrop => EventKind::Reorderdrop,
-        NativeEvent::Focus => EventKind::Focus,
-        NativeEvent::Blur => EventKind::Blur,
-        NativeEvent::Contextmenu => EventKind::Contextmenu,
-        NativeEvent::DragStart => EventKind::Dragstart,
-        NativeEvent::DragEnd => EventKind::Dragend,
-        NativeEvent::LocalDrop | NativeEvent::LocalDropPreviewed => EventKind::Drop,
-        NativeEvent::LocalEnter => EventKind::Dragenter,
-        NativeEvent::LocalOver => EventKind::Dragover,
-        NativeEvent::LocalLeave => EventKind::Dragleave,
-        NativeEvent::SelectionChange => EventKind::Selectionchange,
-        NativeEvent::ControlInput | NativeEvent::RangeReplacement => EventKind::Input,
-        NativeEvent::ControlChange => EventKind::Change,
-        NativeEvent::Load => EventKind::Load,
-        NativeEvent::ImageError => EventKind::Error,
-        NativeEvent::Message => EventKind::Message,
-        NativeEvent::IntrinsicSize => return None,
-        NativeEvent::Submit => EventKind::Submit,
-        NativeEvent::Paste => EventKind::Paste,
-        NativeEvent::Refresh => EventKind::Refresh,
-        NativeEvent::ScrollDragStart => EventKind::Scrolldragstart,
-        #[cfg(exact_geometry_observers)]
-        NativeEvent::Resize => EventKind::Resize,
-        #[cfg(exact_geometry_observers)]
-        NativeEvent::Intersect => EventKind::Intersect,
-    })
 }
 
 /// What a secure field's typed value is recorded as.
@@ -217,8 +165,19 @@ where
             Event::Text { node, .. } | Event::Paste { node, .. } => *node,
             Event::Shown { input, .. } => return self.secure(input),
             Event::Native {
+                kind: E::MarkedInput | E::CompositionEnd,
+                request,
+                ..
+            } if *request & 1 != 0 => return true,
+            Event::Native {
                 target,
-                kind: E::Key | E::SelectionChange | E::RangeReplacement | E::Paste,
+                kind:
+                    E::Key
+                    | E::SelectionChange
+                    | E::RangeReplacement
+                    | E::Paste
+                    | E::MarkedInput
+                    | E::CompositionEnd,
                 ..
             } => target.node,
             Event::Observed { record, .. }
@@ -325,9 +284,11 @@ where
             if finish.is_some() {
                 return true;
             }
-            let field_event = matches!(kind, E::Focus | E::Blur | E::Key | E::RequestClose)
-                || cfg!(exact_selection_events)
-                    && matches!(kind, E::SelectionChange | E::RangeReplacement);
+            let field_event = matches!(
+                kind,
+                E::Focus | E::Blur | E::Key | E::RequestClose | E::MarkedInput | E::CompositionEnd
+            ) || cfg!(exact_selection_events)
+                && matches!(kind, E::SelectionChange | E::RangeReplacement);
             let chrome = kind == E::Activate
                 || kind == E::Navigate && scene.row::<exact_scene::Href>(t.node).is_some()
                 || field_event && node.kind == Kind::Field as u32;
@@ -781,6 +742,30 @@ where
             }
             NativeEvent::Refresh | NativeEvent::ScrollDragStart => {
                 self.dispatch_scroll_action(target, event_kind, request, value, writes)
+            }
+            #[cfg(any(not(exact_core_product), exact_composition))]
+            NativeEvent::MarkedInput | NativeEvent::CompositionEnd => {
+                let Some(id) = listener() else {
+                    return Verdict::Dropped;
+                };
+                if !matches!(
+                    self.view.sites.site(session.core(), id),
+                    Some((Kind::Field, _))
+                ) {
+                    return Verdict::Dropped;
+                }
+                if event_kind == EventKind::Compositionend {
+                    return self.composition_end(id, request, value, writes);
+                }
+                #[cfg(exact_selection_events)]
+                self.session.as_mut().unwrap().forget_selection_frame();
+                let sample = self.prepare_input();
+                let result =
+                    self.session
+                        .as_mut()
+                        .unwrap()
+                        .dispatch_marked(id, Value::str(value), sample);
+                self.finish_input(id, event_kind, result, writes)
             }
             #[cfg(any(not(exact_core_product), exact_file_cancel))]
             NativeEvent::FileCancel => {

@@ -137,6 +137,15 @@ private enum EdgeGesture: CaseIterable {
   precondition(
     clip.bounds == plain.bounds && clip.animator().bounds.origin == target,
     "reveal to \(target) started at \(clip.bounds), AppKit at \(plain.bounds)")
+  // AppKit does not advance animations while the display sleeps. Go to the end without one.
+  if CGDisplayIsAsleep(CGMainDisplayID()) != 0 {
+    print("The display is asleep: the reveal to \(target) was not animated.")
+    NSAnimationContext.runAnimationGroup { context in
+      context.duration = 0
+      clip.animator().setBoundsOrigin(target)
+      plain.animator().setBoundsOrigin(target)
+    }
+  }
   let deadline = Date().addingTimeInterval(2)
   while !finished && Date() < deadline {
     _ = RunLoop.main.run(mode: .default, before: deadline)

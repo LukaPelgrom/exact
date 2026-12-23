@@ -596,7 +596,7 @@ fn prepare_inner(
             Some(app_data::Input::TypeScript(modules, module)) => {
                 // bundle_local_esm already checks against the generated local module interfaces.
                 if !module.local_imports {
-                    type_warning = app_data::types::check(authored, map, &modules)?;
+                    type_warning = app_data::types::check(app, authored, map, &modules)?;
                 }
                 inputs.extend(modules);
                 app_module = module;

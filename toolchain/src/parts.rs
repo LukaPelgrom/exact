@@ -8,6 +8,7 @@ pub const AIRGAPPED_ORIGIN: &str = "EXACT_TOOLCHAIN_AIRGAPPED_ORIGIN";
 pub fn parts_for(usage: Use) -> &'static [&'static str] {
     match usage {
         Use::Hostless | Use::WebBuild => &[],
+        Use::WebTypescript => &["typescript"],
         Use::WebMotion => &["web-motion"],
         Use::WebBake => &["managed-rust", "web-bake"],
         Use::Browser => &["javascript", "browser"],
@@ -103,8 +104,7 @@ pub fn install_parts(
             _ => error,
         })?;
         let m = manifest_for(&result.directory, &f.target)?;
-        let component = Component::from_part_name(name)
-            .filter(|component| *component != Component::Core)
+        let component = optional_part(name)
             .ok_or_else(|| refuse("toolchain.part-mismatch", format!("unknown part {name:?}")))?;
         if m.component != component
             || m.commit != core.commit
@@ -130,7 +130,7 @@ pub fn install_parts(
 pub fn part_directories(f: &Fetch, core: &Manifest) -> BTreeMap<String, PathBuf> {
     core.parts
         .iter()
-        .filter(|(name, _)| !matches!(name.as_str(), "web-motion" | "web-bake"))
+        .filter(|(name, _)| !matches!(name.as_str(), "web-motion" | "web-bake" | "typescript"))
         .filter(|(name, _)| f.target != Target::WindowsX64.tag() || *name != "android-builder")
         .map(|(name, p)| (name.clone(), f.cache.join(&p.sha256)))
         .filter(|(_, directory)| {

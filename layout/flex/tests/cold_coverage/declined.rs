@@ -541,3 +541,89 @@ fn a_resize_keeps_which_boxes_read_their_height() {
     }
     assert_eq!(known, [[None, None], [None, Some(false)]]);
 }
+
+/// The only item of a column as tall as its content has that height at `100%` too, so the
+/// column is not laid out again once its height is given.
+#[test]
+fn an_only_item_of_full_height_leaves_its_column_as_it_is() {
+    use LengthValue::{Auto, Percent, Px};
+    let cost = |height, change: fn(&mut [BoxStyle; 2])| {
+        let mut styles = [
+            rigid(FlexDirection::Column),
+            BoxStyle {
+                size: [Auto, height],
+                box_sizing: BoxSizing::BorderBox,
+                ..rigid(FlexDirection::Column)
+            },
+        ];
+        change(&mut styles);
+        let [column, full] = &styles;
+        let root_style = BoxStyle {
+            size: [300., 400.].map(Px),
+            ..plain(FlexDirection::Column)
+        };
+        check(|| {
+            let (mut tree, root) = flat(root_style.clone(), &[]);
+            let column = tree.insert(Some(root), column.clone());
+            let full = tree.insert(Some(column), full.clone());
+            tree.insert(Some(full), sized([40., 16.].map(Px)));
+            tree.insert(Some(full), rigid(FlexDirection::Column));
+            (tree, root)
+        })
+        .0
+    };
+    let same: [fn(&mut [BoxStyle; 2]); 3] = [
+        |_| {},
+        |[_, full]| full.padding = [Px(3.); 4],
+        |[column, _]| column.padding = [Px(3.); 4],
+    ];
+    for change in same {
+        assert_eq!(cost(Percent(1.), change), cost(Auto, change));
+    }
+    let taller: [fn(&mut [BoxStyle; 2]); 4] = [
+        |[column, _]| column.min_size[1] = Px(50.),
+        |[_, full]| full.margin[0] = Px(5.),
+        |[_, full]| {
+            full.padding = [Px(3.); 4];
+            full.box_sizing = BoxSizing::ContentBox;
+        },
+        |[_, full]| full.size[1] = Percent(0.5),
+    ];
+    for change in taller {
+        assert!(cost(Percent(1.), change) > cost(Auto, |_| {}));
+    }
+}
+
+/// A column that grows in its own column is taller than its content, and an item at `100%` is
+/// as tall as the column.
+#[test]
+fn an_item_of_full_height_fills_a_column_that_grew() {
+    use LengthValue::{Percent, Px};
+    let min = |outer: &mut BoxStyle, _: &mut BoxStyle| outer.min_size[1] = Px(50.);
+    let margin = |_: &mut BoxStyle, column: &mut BoxStyle| column.margin[0] = Px(-20.);
+    let changes: [fn(&mut BoxStyle, &mut BoxStyle); 2] = [min, margin];
+    for change in changes {
+        let mut outer = rigid(FlexDirection::Column);
+        let mut column = BoxStyle {
+            flex_grow: 1.,
+            ..rigid(FlexDirection::Column)
+        };
+        change(&mut outer, &mut column);
+        check(|| {
+            let root_style = BoxStyle {
+                size: [300., 400.].map(Px),
+                ..plain(FlexDirection::Column)
+            };
+            let (mut tree, root) = flat(root_style, &[]);
+            let outer = tree.insert(Some(root), outer.clone());
+            let column = tree.insert(Some(outer), column.clone());
+            let full = BoxStyle {
+                size: [LengthValue::Auto, Percent(1.)],
+                ..rigid(FlexDirection::Column)
+            };
+            let full = tree.insert(Some(column), full);
+            tree.insert(Some(full), sized([40., 16.].map(Px)));
+            (tree, root)
+        });
+    }
+}

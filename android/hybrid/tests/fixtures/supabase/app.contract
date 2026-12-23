@@ -1,0 +1,44 @@
+use openSession, signOut from "local/supabase"
+
+component App:
+  state login: string? = none
+  state status = "Opening"
+  mutation opened as shape string then ready
+    on failed(e):
+      status = "Could not open the session"
+  mutation sent as shape bool then saved
+    on failed(e):
+      status = "Write unconfirmed. Check the table before retrying."
+  mutation ended as shape bool then cleared
+    on failed(e):
+      status = "Could not confirm sign-out"
+  task start mount:
+    after(1, restore)
+  action restore:
+    send opened = openSession(createAfterSignOut=false)
+  action startAgain:
+    send opened = openSession(createAfterSignOut=true)
+  action ready:
+    login = opened
+    status = opened == some("") ? "Signed out" : "Ready"
+  action push:
+    status = "Sending"
+    send sent = sendBatch(login ?? "")
+  action saved:
+    status = "Sent two notes"
+  action leave:
+    send ended = signOut(login=login ?? "")
+  action cleared:
+    login = some("")
+    status = (ended ?? false) ? "Signed out" : "Signed out locally"
+  view:
+    column padding=24 gap=12:
+      text status testId="status"
+      if !pending(opened) && !pending(sent) && !pending(ended):
+        if login == some(""):
+          button "Start a new guest session" press=startAgain testId="start"
+        elif login != none:
+          button "Send two notes" press=push testId="send"
+          button "Sign out" press=leave testId="leave"
+        elif failed(opened):
+          button "Reopen" press=restore testId="reopen"

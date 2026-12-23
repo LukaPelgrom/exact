@@ -134,13 +134,13 @@ export function __exactLocalPump():boolean {
 /// The generated module factory closes over its host when the root loads the
 /// app. Multiple roots may import the same hashed asset concurrently.
 pub fn bundle_local_esm(
+    tools: &crate::Tools,
     req: &crate::BuildRequest<'_>,
     modules: &[&str],
     maps: Option<&mut Vec<crate::SourceMap>>,
 ) -> Result<String, BuildError> {
-    let tools = crate::Tools::resolve()?;
     let mut snapshot = crate::snapshot::copy(req)?;
-    let stage = crate::web::check_snapshot(&tools, req, &mut snapshot, None)?;
+    let stage = crate::web::check_snapshot(tools, req, &mut snapshot, None)?;
     // Only bundle the modules the browser compiler has admitted and linked.
     let linked = tempfile::tempdir_in(&stage)?;
     for (i, js) in modules.iter().enumerate() {

@@ -26,6 +26,23 @@ pins it as `web-motion`. The first static build with a gesture installs
 this part. A plain Hello build downloads only core. Release builders need the
 WebAssembly Rust target from `rust-toolchain.toml`.
 
+To let a build service check and publish web apps with `app.ts` on a clean
+machine, pass `--ts-tools DIRECTORY` to `pack.py` or set
+`EXACT_TOOLCHAIN_TS_TOOLS` on the publisher. Use the directory prepared by
+the [TypeScript tools guide](https://exact.expo.dev/docs/start#typescript-tools)
+for the pack's host. Include `bin/esbuild`, `lib/tsc`, the standard library
+declarations beside `tsc` and the tools' notices under `licenses/`.
+On Windows both executables have the `.exe` suffix. The packer leaves out
+`node_modules` and the Android build driver.
+
+The core pins these files as one optional `typescript` archive. With the
+bootstrap, the first web operation that needs the checker or bundler
+installs it. Both commands use the verified files even if the machine has
+other tools in `EXACT_TS_TOOLS_DIR`. A missing or damaged archive stops the
+operation. With a core that declares no such part, the web compiler uses
+the local tool search and reports `web.ts-check-skipped` if it cannot
+check an ordinary TypeScript source.
+
 To publish the managed compiler, pass `--managed-rust DIRECTORY` or set
 `EXACT_TOOLCHAIN_MANAGED_RUST` for an hourly pack. Prepare the archive tree
 under `DIRECTORY/rust`, with the release compiler at `bin/rustc` (Windows
@@ -50,8 +67,8 @@ The archive never accepts another Exact executable or a supplied link.
 
 The core manifest pins optional parts by SHA-256 and compressed size. `javascript` contains Bun, used by the browser session driver. `browser`
 contains the session helper, its relative module imports, app schema and wire-format table.
-`exact open web` requires both parts. Static building measures Brotli inside
-Exact and fetches no parts; hostless hello also needs neither.
+`exact open web` requires both parts. A static Hello build measures Brotli
+inside Exact and fetches only the core.
 A part absent from the core manifest, or not required by the requested use, is
 refused before fetching. A wrong hash, size, component or revision is refused
 before its code runs. Fetches are printed as stages on stderr. A browser is not
@@ -105,9 +122,10 @@ The bootstrap is a static musl executable on Linux and a native executable on
 macOS. `exact-bootstrap target` reports the pack target it accepts.
 It verifies the archive and each manifest file before atomically installing it.
 It refuses a missing, unknown or foreign target before the core runs.
-It supplies PATH entries for the core and all pinned
-parts, including parts not installed yet, so an existing session can use a part
+It supplies PATH entries for the core and parts that run commands by name,
+including parts not installed yet, so an existing session can use a part
 fetched later. A part directory that is present and incomplete is left off.
+Web builds use the absolute paths of the pinned TypeScript tools.
 The Rust compiler and Exact runtime sources are absent. The source contributor
 command, `cargo run -p exact-cli --bin exact -- ARGS...`, uses its checkout and
 ignores the pin.
@@ -144,11 +162,12 @@ verification floors. Later roots enter through the signed rotation chain.
 ```sh
 exact-bootstrap trust-root APP ROOT_FILE
 exact-bootstrap APP DIRECTORY CACHE --airgapped-origin -- update --core-only
+exact-bootstrap APP DIRECTORY CACHE --airgapped-origin -- check web app.contract --json
 exact-bootstrap APP DIRECTORY CACHE --airgapped-origin -- --static-web build . --out SITE
 ```
 
 `--core-only` downloads the verified core and records the signed release in
-`app.json`. Browser commands fetch their optional parts when used. To install
+`app.json`. Web and browser commands fetch their optional parts when used. To install
 all archives while applying a new head, run `update` without `--core-only`.
 
 `python3 toolchain/reading.py DIRECTORY HASH` measures fifteen cold and fifteen

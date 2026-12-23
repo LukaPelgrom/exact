@@ -232,7 +232,8 @@ impl Modules {
                     let files = assets.iter().filter_map(|(path, bytes)| {
                         Some((path.strip_prefix("exact-app-modules/")?, bytes.as_slice()))
                     });
-                    let entry = exact_js_ts_build::account_esm(entry_rel, files, None)
+                    let tools = crate::app_data::types::required(app)?;
+                    let entry = exact_js_ts_build::account_esm(&tools, entry_rel, files, None)
                         .map_err(|e| e.to_string())?;
                     assets.insert(format!("exact-app-modules/{entry_rel}"), entry);
                     account_sources = true;
@@ -248,6 +249,7 @@ impl Modules {
                 account_sources = account;
                 account_named = account;
                 let files = exact_js_ts_build::bundle_app_sources(
+                    &crate::app_data::types::required(app)?,
                     app,
                     &plan.app_id,
                     &map.app_settings()?,

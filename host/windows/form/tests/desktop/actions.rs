@@ -1314,3 +1314,129 @@ pub(super) unsafe fn check_split(window: &Window, events: &Receiver<Event>) -> R
     assert!(next_edit().is_none());
     Ok(())
 }
+
+#[cfg(feature = "apps")]
+const FILE_BUTTON: &str = r#"
+      button "Finish" -exact-menu="file" aria-keyshortcuts="Mod+S" press=finish
+"#;
+
+#[cfg(feature = "apps")]
+#[test]
+#[ignore = "run alone in a signed-in Windows session with TSF"]
+fn seeded_menu_command_follows_text_typed_behind_a_queued_key() -> Result<()> {
+    let finish = "  state done = false\n  action finish:\n    done = true\n  view:";
+    let source = include_str!("../../letter.contract").replace("  view:", finish);
+    run_app(&source)
+}
+
+#[cfg(feature = "apps")]
+fn run_app(source: &str) -> Result<()> {
+    let plan = contract::compile(&format!("{source}{FILE_BUTTON}")).unwrap();
+    let app = exact_windows_form::AppPlan::decode(&plan.encode(), "/").unwrap();
+    let exact_windows_form::AppPlan::Form(plan) = app else {
+        panic!("expected a form")
+    };
+    reflow::run_plan(*plan, Trial::Menu)
+}
+
+#[cfg(feature = "apps")]
+#[test]
+#[ignore = "run alone in a signed-in Windows session"]
+fn seeded_menu_without_fields_has_no_edit_commands() -> Result<()> {
+    let source = r#"component App:
+  state done = false
+  action finish:
+    done = true
+  view:
+    column:
+      text (done ? "Finished" : "Open")"#;
+    run_app(source)
+}
+
+#[cfg(feature = "apps")]
+pub(super) unsafe fn check_menu(
+    window: &Window,
+    form: &mut Form,
+    events: &Receiver<Event>,
+    show: impl Fn(&mut Form, Page, Option<Viewport>, bool) -> bool,
+) -> Result<()> {
+    let bar = GetMenu(window.hwnd);
+    let edits = !form.stage().unwrap().fields.is_empty();
+    assert_eq!(GetMenuItemCount(Some(bar)), 1 + i32::from(edits));
+    let command = GetMenuItemID(GetSubMenu(bar, 0), 0);
+    let choose = |id: usize| window.handle(window.hwnd, WM_COMMAND, WPARAM(id), LPARAM(0));
+    let mut input = events.try_iter().filter(|e| !matches!(e, Event::Paint(_)));
+
+    // The first frame brought only the bar, and its page is not installed yet.
+    let shown = form.stage().unwrap().revision;
+    choose(command as usize)?;
+    let Some(Event::Press { button, displayed }) = input.next() else {
+        panic!("expected the command")
+    };
+    assert_eq!(displayed, shown);
+    form.press(button, displayed).unwrap();
+    let view = Viewport::read(window.hwnd)?;
+    // A press that changed the page needs a frame at the old size first.
+    while !form.resize_scaled(view.size(), 1.).unwrap() {
+        let page = form.stage().unwrap();
+        show(form, page, None, false);
+    }
+    let page = form.stage().unwrap();
+    show(form, page, Some(view), true);
+    let fields = &window.children().fields;
+    let Some(note) = fields.get(1).filter(|_| edits) else {
+        assert!(fields.is_empty());
+        return Ok(());
+    };
+
+    window.activate(1);
+    let draft = "one two ".repeat(4096);
+    note.transfer_with(window, WM_PASTE, |_| Ok(Some(draft)))?;
+    // Home waits for the pasted text's layout, and X waits for Home.
+    reflow::press_key(window, note, VK_HOME, false, false, 1)?;
+    note.handle(window, WM_CHAR, WPARAM('X' as usize), LPARAM(1))?;
+    assert!(!note.store().value()?.contains('X'), "nothing was queued");
+    // The high word marks an accelerator, not this menu item.
+    choose(command as usize | 1 << 16)?;
+    assert!(matches!(input.next(), Some(Event::Edit(edit)) if edit.inserted.len() > 1));
+    assert!(input.next().is_none());
+    choose(command as usize)?;
+    assert!(matches!(input.next(), Some(Event::Edit(edit)) if edit.inserted == "X"));
+    assert!(matches!(input.next(), Some(Event::Press { .. })));
+    assert!(input.next().is_none());
+
+    // An accelerator leaves the open Edit menu its field and selection.
+    let selected = note.store().selection();
+    let edit = GetSubMenu(bar, 1);
+    let opened = WPARAM(edit.0 as usize);
+    window.handle(window.hwnd, WM_INITMENUPOPUP, opened, LPARAM(1))?;
+    choose(command as usize | 1 << 16)?;
+    assert_eq!(note.store().selection(), selected);
+    // Undo, Redo, Cut, Copy, Paste, Select All.
+    choose(GetMenuItemID(edit, 5) as usize)?;
+    let units = note.store().value()?.encode_utf16().count();
+    assert_eq!(note.store().selection(), 0..units);
+    assert!(input.next().is_none());
+
+    // Windows owns every chord that holds one of its keys.
+    let mut saved = [0; 256];
+    GetKeyboardState(&mut saved)?;
+    for (held, runs) in [(VK_LWIN, false), (VK_RWIN, false), (VK_CONTROL, true)] {
+        let mut keys = [0; 256];
+        for key in [VK_CONTROL, held] {
+            keys[key.0 as usize] = 0x80;
+        }
+        SetKeyboardState(&keys)?;
+        let taken = window.menu_key(&MSG {
+            hwnd: note.hwnd,
+            message: WM_KEYDOWN,
+            wParam: WPARAM('S' as usize),
+            lParam: LPARAM(1),
+            ..Default::default()
+        });
+        SetKeyboardState(&saved)?;
+        assert_eq!(taken?, runs);
+        assert_eq!(matches!(input.next(), Some(Event::Press { .. })), runs);
+    }
+    Ok(())
+}

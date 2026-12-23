@@ -888,6 +888,10 @@ fn only_virtualized_local_lists_select_the_worker_without_a_store() {
                     expected
                 );
             }
+            let heading = window.replace("text `Row", "h4 `Row");
+            let plan = contract::compile(&heading).unwrap();
+            let weights = select_for_plan(&plan, &opt, true).worker_font_weights;
+            assert_eq!(weights, [400, 600, 700]);
         }
         let dev = select_for_plan(&plan, &opt, false);
         assert!(!dev.worker_engine && !emit_links(&dev).1.contains("WorkerCoreTextMeasurer"));

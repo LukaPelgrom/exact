@@ -237,5 +237,4 @@ pub(crate) fn mix_text_node(
 }
 
 #[cfg(test)]
-#[path = "inline_cache_tests.rs"]
 mod tests;

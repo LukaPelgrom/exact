@@ -606,3 +606,31 @@ test "absent":
         "{rows:?}"
     );
 }
+
+#[test]
+fn compositionend_requires_an_editor_with_a_commit_signal() {
+    let app = include_bytes!("../../../apple/tool/tests/fields/composition.contract");
+    for host in ["ios", "macos", "android", "linux", "web"] {
+        let (report, _) = run(
+            &format!("exact check {host}"),
+            &[
+                ("app.contract", app),
+                ("app.json", include_bytes!("../../../apps/hello/app.json")),
+            ],
+        );
+        assert_eq!(
+            report.exit_code,
+            if host == "ios" { 0 } else { 1 },
+            "{host} {report:?}"
+        );
+        if host != "ios" {
+            assert!(
+                report
+                    .findings
+                    .iter()
+                    .any(|d| d.message.contains("compositionend") && d.message.contains("submit")),
+                "{host} {report:?}"
+            );
+        }
+    }
+}

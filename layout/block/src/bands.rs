@@ -5,12 +5,16 @@ use super::geometry::*;
 #[allow(unused_imports)]
 use crate::no_std_prelude::*;
 use exact_layout::*;
+use exact_text::lines::Settings;
 
 const SMALL_LIMIT: usize = 16;
+/// The gaps a line tries at one height before it takes the full width there. The search for
+/// them is one part of a poll, so a page of narrowing floats must not set its length.
+pub(super) const LINE_GAPS: usize = 32;
 const NONE: u32 = u32::MAX;
 
-#[derive(Clone, Copy)]
-struct Edges {
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) struct Edges {
     left: U,
     right: U,
 }
@@ -25,6 +29,34 @@ impl Edges {
             left: self.left.max(b.left),
             right: self.right.min(b.right),
         }
+    }
+    pub fn clipped(self, origin: U, low: U, high: U) -> (U, U) {
+        let left = if self.left == U::MIN {
+            low
+        } else {
+            low.max(self.left - origin)
+        };
+        let right = if self.right == U::MAX {
+            high
+        } else {
+            high.min(self.right - origin)
+        };
+        (left, right)
+    }
+    pub fn crossed(self) -> bool {
+        self.left > self.right
+    }
+    fn misses(self, rect: LayoutRect) -> bool {
+        rect.x > self.right || rect.x + rect.width < self.left
+    }
+    fn narrows(self, band: Self) -> bool {
+        self.left > band.left || self.right < band.right
+    }
+}
+
+impl Default for Edges {
+    fn default() -> Self {
+        Self::FREE
     }
 }
 
@@ -82,6 +114,30 @@ impl BandTree {
             }
             self.insert_at(right as usize, mid, end, top, bottom, edges);
         }
+    }
+    fn last_obstruction(
+        &self,
+        idx: u32,
+        start: i64,
+        end: i64,
+        limit: i64,
+        gap: Edges,
+    ) -> Option<U> {
+        if idx == NONE || start >= limit {
+            return None;
+        }
+        let node = self.nodes[idx as usize];
+        if !node.subtree.narrows(gap) {
+            return None;
+        }
+        if node.cover.narrows(gap) {
+            debug_assert!(end <= limit);
+            // The low bit reserves a point for zero-height floats.
+            return Some(U::from_raw(end.div_euclid(2) as i32));
+        }
+        let mid = (start + end).div_euclid(2);
+        self.last_obstruction(node.children[1], mid, end, limit, gap)
+            .or_else(|| self.last_obstruction(node.children[0], start, mid, limit, gap))
     }
     fn query(&self, top: i64, bottom: i64) -> Edges {
         if self.nodes.is_empty() {
@@ -141,6 +197,241 @@ fn rect_interval(e: ExclusionRect) -> Option<(i64, i64, Edges)> {
     Some((lo, hi, edge))
 }
 
+/// The interval index combines floats at the same height. For a block the
+/// first float to narrow a gap matters, even among equal tops. Each level
+/// summarizes twice as many consecutive floats as the one below it.
+#[derive(Default)]
+pub(super) struct FloatStarts {
+    levels: Vec<Vec<Edges>>,
+    all: Edges,
+}
+
+impl FloatStarts {
+    pub fn append(&mut self, rects: &[ExclusionRect]) {
+        let Some(&e) = rects.last() else {
+            return;
+        };
+        if let Some((_, _, edge)) = rect_interval(e) {
+            self.all = self.all.intersect(edge);
+        }
+        if !rects.len().is_multiple_of(SMALL_LIMIT) {
+            return;
+        }
+        let mut edges = rects[rects.len() - SMALL_LIMIT..]
+            .iter()
+            .filter_map(|&e| rect_interval(e).map(|(_, _, edge)| edge))
+            .fold(Edges::FREE, Edges::intersect);
+        for level in 0.. {
+            if level == self.levels.len() {
+                self.levels.push(Vec::new());
+            }
+            let groups = &mut self.levels[level];
+            groups.push(edges);
+            if !groups.len().is_multiple_of(2) {
+                break;
+            }
+            edges = edges.intersect(groups[groups.len() - 2]);
+        }
+    }
+
+    /// Find the longest prefix satisfying a monotone test on its inner
+    /// edges. Skip aligned groups in descending size at each boundary.
+    fn prefix(
+        &self,
+        rects: &[ExclusionRect],
+        mut i: usize,
+        mut band: Edges,
+        accept: impl Fn(Edges) -> bool,
+    ) -> (usize, Edges) {
+        'search: while i < rects.len() {
+            if i.is_multiple_of(SMALL_LIMIT) {
+                let group = i / SMALL_LIMIT;
+                let levels = self.levels.len().min(group.trailing_zeros() as usize + 1);
+                for k in (0..levels).rev() {
+                    if let Some(&edges) = self.levels[k].get(group >> k) {
+                        let next = band.intersect(edges);
+                        if accept(next) {
+                            band = next;
+                            i += SMALL_LIMIT << k;
+                            continue 'search;
+                        }
+                    }
+                }
+            }
+            if let Some((_, _, edge)) = rect_interval(rects[i]) {
+                let next = band.intersect(edge);
+                if !accept(next) {
+                    break;
+                }
+                band = next;
+            }
+            i += 1;
+        }
+        (i, band)
+    }
+
+    pub fn can_narrow(&self, band: Edges) -> bool {
+        self.all.narrows(band)
+    }
+}
+
+/// Where one box stands among the gaps at its top.
+#[derive(Default)]
+pub(super) struct GapSearch {
+    /// The narrowest gap left to try.
+    pub min: U,
+    /// The widest gap tried, while a wider one is left.
+    pub tried: Option<U>,
+    /// The height known before the width, once a gap has given another.
+    pub own_height: Option<U>,
+    /// The gap that no later float ends is left, and comes last.
+    pub open_left: bool,
+}
+
+/// The floats as independent boxes and lines read them, built when one asks.
+#[derive(Default)]
+pub(super) struct FloatIndex {
+    /// How many floats are indexed.
+    pub(super) len: usize,
+    pub(super) bands: Bands,
+    pub(super) starts: FloatStarts,
+    pub(super) search: GapSearch,
+}
+
+impl FloatIndex {
+    /// Adds the last of `rects`, whose others are indexed.
+    pub fn append(&mut self, rects: &[ExclusionRect]) {
+        if let Some(&e) = rects.last() {
+            self.bands.add(e);
+        }
+        self.starts.append(rects);
+        self.len = rects.len();
+    }
+
+    /// Whether no later float ends the gap between `top` and `bottom`.
+    pub fn is_open(&self, top: U, bottom: U) -> bool {
+        self.bands.edges(top, U::MAX) == self.bands.edges(top, bottom)
+    }
+
+    /// Whether a line from `top` to `bottom` had only one gap to take at its height, so that
+    /// it passed over none.
+    pub fn is_only_gap(&self, rects: &[ExclusionRect], top: U, bottom: U) -> bool {
+        rects.last().is_none_or(|e| e.rect.y < bottom)
+            && self.bands.edges(top, top + U::from_raw(1)) == self.bands.edges(top, bottom)
+    }
+
+    /// The first `most` gaps a line can take from `top` to `bottom`, in the order it tries
+    /// them, and then the widest. Each is wider than the one before.
+    pub fn line_gaps(
+        &self,
+        rects: &[ExclusionRect],
+        origin: LayoutPoint,
+        [top, bottom]: [U; 2],
+        settings: &Settings,
+        from_top: Option<U>,
+        most: usize,
+    ) -> Vec<(U, U)> {
+        let width = settings.width;
+        let (y, bottom) = (origin.y + top, origin.y + bottom);
+        let band = self.bands.edges(y, bottom);
+        let widest = band.clipped(origin.x, Z, width);
+        if width == Z {
+            let start = match settings.direction {
+                Direction::Ltr => widest.0,
+                Direction::Rtl => widest.1,
+            };
+            return vec![(start, start)];
+        }
+        let later = rects.last().is_some_and(|e| e.rect.y >= bottom);
+        if !later || widest.0 > widest.1 || !self.starts.can_narrow(band) {
+            return vec![widest];
+        }
+        let area = LayoutRect {
+            x: origin.x,
+            y,
+            width,
+            height: bottom - y,
+        };
+        let mut gaps = Vec::new();
+        let mut required = Z;
+        while gaps.len() < most {
+            let Some(edges) = self.opening(rects, area, required, band, from_top) else {
+                return gaps;
+            };
+            let gap = edges.clipped(origin.x, Z, width);
+            if gap == widest || gap.1 - gap.0 < required {
+                break;
+            }
+            gaps.push(gap);
+            required = gap.1 - gap.0 + U::from_raw(1);
+        }
+        gaps.push(widest);
+        gaps
+    }
+
+    pub fn opening(
+        &self,
+        rects: &[ExclusionRect],
+        area: LayoutRect,
+        required: U,
+        band: Edges,
+        from_top: Option<U>,
+    ) -> Option<Edges> {
+        let Self { bands, starts, .. } = self;
+        let top = area.y;
+        let bottom = top + area.height;
+        // Float tops never move up. Among equal tops the first narrowing
+        // float decides whether the gap above it is usable.
+        let from = rects.partition_point(|e| e.rect.y < bottom);
+        let (first, _) = starts.prefix(rects, from, band, |next| next == band);
+        let Some(edge) = rects.get(first) else {
+            return Some(band);
+        };
+        if band.misses(edge.rect) {
+            return None;
+        }
+        let fits = |gap: Edges| {
+            let left = gap.left.max(area.x);
+            let right = gap.right.min(area.x + area.width);
+            right - left >= required || left == area.x && right == area.x + area.width
+        };
+        if first + 1 == rects.len() || !fits(band) || !bands.ends_by(top) {
+            return Some(band);
+        }
+        // A gap bounded below by a float takes precedence in order of its
+        // original top. A later float can restore an edge that ended above
+        // this box, making a narrower gap start earlier than the current one.
+        let (stop, last) = starts.prefix(rects, from, band, fits);
+        if last == band {
+            return Some(band);
+        }
+        let end = match rects.get(stop) {
+            Some(e) if !last.misses(e.rect) => e.rect.y,
+            _ => {
+                let (i, _) = starts.prefix(rects, from, band, |gap| last.narrows(gap));
+                rects[i].rect.y
+            }
+        };
+        if end <= edge.rect.y {
+            return Some(band);
+        }
+        // The narrowest fitting gap reaches the earliest possible top.
+        // Choose the widest gap with that same top.
+        let tight = bands.edges(top, end);
+        let start = bands
+            .last_obstruction(bottom, tight)
+            .max(from_top.unwrap_or(U::MIN));
+        let prior = bands.edges(start, bottom);
+        if !prior.narrows(band) {
+            return Some(band);
+        }
+        let (i, _) = starts.prefix(rects, from, band, |gap| prior.narrows(gap));
+        // The restored gap includes every float starting at this height.
+        let end = rects.get(i).map_or(end, |e| e.rect.y + U::from_raw(1));
+        Some(bands.edges(top, end))
+    }
+}
+
 impl Bands {
     pub fn add(&mut self, e: ExclusionRect) {
         let Some((lo, hi, edge)) = rect_interval(e) else {
@@ -176,19 +467,42 @@ impl Bands {
         use core::ops::Bound::{Excluded, Unbounded};
         self.bottoms.range((Excluded(y), Unbounded)).next().copied()
     }
-    /// The innermost left and right float edges over the half-open block
-    /// interval, in the coordinates the rectangles were added in, or `None`
-    /// where no float covers it. One query reads at most two nodes a level.
-    pub fn edges(&self, top: U, bottom: U) -> [Option<U>; 2] {
-        let (lo, hi) = (i64::from(top.raw()), i64::from(bottom.raw()));
-        if lo >= hi {
-            return [None; 2];
+    /// Last bottom of a float above the probe that intrudes on `gap`.
+    /// The gap already includes every float crossing `bottom`, so an
+    /// obstruction ends at or above that boundary.
+    fn last_obstruction(&self, bottom: U, gap: Edges) -> U {
+        if !self.using_tree {
+            return self
+                .small
+                .iter()
+                .filter_map(|&e| {
+                    let (_, _, edge) = rect_interval(e)?;
+                    (e.rect.y < bottom && edge.narrows(gap)).then_some(e.rect.y + e.rect.height)
+                })
+                .max()
+                .unwrap_or(U::MIN);
         }
-        let e = self.query_edges(lo, hi);
-        [
-            (e.left != U::MIN).then_some(e.left),
-            (e.right != U::MAX).then_some(e.right),
-        ]
+        let limit = 2 * i64::from(bottom.raw());
+        self.tree
+            .last_obstruction(0, START, END, limit, gap)
+            .unwrap_or(U::MIN)
+    }
+
+    fn ends_by(&self, top: U) -> bool {
+        if self.using_tree {
+            self.bottoms.first().is_some_and(|&b| b <= top)
+        } else {
+            self.small.iter().any(|e| e.rect.y + e.rect.height <= top)
+        }
+    }
+
+    /// Innermost float edges over the half-open interval, in the
+    /// coordinates the rectangles were added in.
+    pub fn edges(&self, top: U, bottom: U) -> Edges {
+        if top >= bottom {
+            return Edges::FREE;
+        }
+        self.query_edges(i64::from(top.raw()), i64::from(bottom.raw()))
     }
     #[inline]
     fn query_edges(&self, lo: i64, hi: i64) -> Edges {
@@ -210,108 +524,8 @@ impl Bands {
         }
         self.tree.query(lo, hi)
     }
-    pub fn free(
-        &self,
-        origin: LayoutPoint,
-        top: U,
-        bottom: U,
-        width: U,
-        direction: Direction,
-    ) -> Vec<(U, U)> {
-        let lo = i64::from((origin.y + top).raw());
-        let hi = i64::from((origin.y + bottom).raw());
-        if lo >= hi {
-            return vec![(Z, width)];
-        }
-        let e = self.query_edges(lo, hi);
-        let left = (e.left - origin.x).max(Z);
-        let right = (e.right - origin.x).min(width);
-        if width == Z {
-            let start = match direction {
-                Direction::Ltr => left,
-                Direction::Rtl => right,
-            };
-            vec![(start, start)]
-        } else {
-            vec![(left, right)]
-        }
-    }
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn naive_free(rects: &[ExclusionRect], width: U, top: U, bottom: U) -> Vec<(U, U)> {
-        let mut left = Z;
-        let mut right = width;
-        for e in rects {
-            let r = e.rect;
-            if r.y < bottom && r.y + r.height > top {
-                match e.side {
-                    FloatSide::Left => left = left.max(r.x + r.width),
-                    FloatSide::Right => right = right.min(r.x),
-                    _ => {}
-                }
-            }
-        }
-        vec![(left, right)]
-    }
-
-    #[test]
-    fn small_vec_and_promoted_band_arena_match_naive_scan() {
-        let width = U::from_raw(600 * 64);
-        let mut rects = Vec::new();
-        for count in [1usize, 8, 16, 17, 32, 48] {
-            while rects.len() < count {
-                let i = rects.len() as i32;
-                let side = if i % 2 == 0 {
-                    FloatSide::Left
-                } else {
-                    FloatSide::Right
-                };
-                let y = U::from_raw((i * 15) * 64);
-                let height = U::from_raw(40 * 64);
-                let span = U::from_raw(((i % 5) * 35 + 40) * 64);
-                let x = if side == FloatSide::Left {
-                    Z
-                } else {
-                    width - span
-                };
-                rects.push(ExclusionRect {
-                    side,
-                    rect: LayoutRect {
-                        x,
-                        y,
-                        width: span,
-                        height,
-                    },
-                });
-            }
-            let mut bands = Bands::default();
-            for &r in &rects {
-                bands.add(r);
-            }
-            assert_eq!(bands.using_tree, count > SMALL_LIMIT);
-            for y in (0..count as i32 * 15 + 60).step_by(7) {
-                let top = U::from_raw(y * 64);
-                let bottom = U::from_raw((y + 20) * 64);
-                assert_eq!(
-                    bands.free(LayoutPoint::default(), top, bottom, width, Direction::Ltr),
-                    naive_free(&rects, width, top, bottom),
-                    "count={count} y={y}"
-                );
-                let expected_next = rects
-                    .iter()
-                    .map(|e| e.rect.y + e.rect.height)
-                    .filter(|&b| b > top)
-                    .min();
-                assert_eq!(
-                    bands.next_bottom(top),
-                    expected_next,
-                    "next count={count} y={y}"
-                );
-            }
-        }
-    }
-}
+#[path = "bands_tests.rs"]
+mod tests;

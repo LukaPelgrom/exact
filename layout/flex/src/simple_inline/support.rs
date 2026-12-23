@@ -1373,7 +1373,13 @@ fn reads_percent_inside(
         if cs.writing.mode != WritingMode::HorizontalTb {
             return true;
         }
-        let reads_itself = if !counted {
+        let in_flow = |s: &BoxStyle| s.display != Display::None && crate::fast_path::in_flow(s);
+        let full = keeps_height
+            && counted
+            && keeps_item_full(node_s)
+            && is_full_height(cs)
+            && children.iter().filter(|&&c| in_flow(tree.style(c))).count() == 1;
+        let reads_itself = if !counted || full {
             false
         } else if axis == 1 {
             own_reads_block_basis(cs, col_flex && !fills, calc)
@@ -1399,7 +1405,7 @@ fn reads_percent_inside(
         // No sibling that shares the column's height reads it, so this one keeps its own.
         let same_height = keeps_height
             && (fills || cs.flex_basis == LengthValue::Auto)
-            && cs.size[1] == LengthValue::Auto
+            && (full || cs.size[1] == LengthValue::Auto)
             && cs.max_size[1] == LengthValue::Auto;
         if depth == 0 || reads_percent_inside(tree, &info, axis, same_height, depth - 1) {
             return true;

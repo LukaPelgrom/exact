@@ -413,21 +413,19 @@ impl<'a> ColdContext<'a> {
         self.has_caches() && self.state.caches.contains_key(&node)
     }
 
-    /// Look up an already-cached `Layout` fragment for `node` at `(space, epoch)`,
+    /// Look up an already-cached `Layout` fragment for `node` in `space`,
     /// returning a retained `FragmentId` on hit (e.g. a boundary already revalidated in `TX`).
     #[inline]
     pub fn lookup_cached(
         &mut self,
         ctx: &StepContext<'_>,
-        node: NodeKey,
-        solver: Solver,
-        norm: &ConstraintSpace,
-        epoch: Epoch,
+        (node, info): (NodeKey, &NodeInfo<'_>),
+        space: &ConstraintSpace,
     ) -> Option<FragmentId> {
         let arena = ctx.arena;
         self.state.renew(ctx.tree, node);
         let cache = self.state.caches.get(&node)?;
-        let id = cache.layout_in(solver, norm, epoch)?;
+        let id = cache.layout_in(info.style.display.child_solver(), info, space)?;
         arena.retain(id);
         Some(id)
     }

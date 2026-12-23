@@ -1,9 +1,14 @@
-use std::{collections::BTreeSet, path::Path};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::Path,
+};
 
 use crate::{plan::Plan, projection::frame_region};
 use exact_diag::Diagnostic;
 use exact_plan::bytecode::{instructions, Instruction};
-use exact_plan::{ArmsId, Code, NodesId, Opcode, Operand, RegionKind, Stdlib, TypeKind, TypesId};
+use exact_plan::{
+    ArmsId, Code, NodesId, Opcode, Operand, RegionKind, RegionsId, Stdlib, TypeKind, TypesId,
+};
 
 use crate::{
     diagnostic::{refusal, STATIC},
@@ -136,6 +141,7 @@ struct Analyzer<'a, 'b> {
     query_snapshot: bool,
     pending: Vec<(Code, Option<ArmsId>)>,
     visited: BTreeSet<(u32, u32, Option<ArmsId>)>,
+    frame_types: BTreeMap<RegionsId, AbsTy>,
 }
 
 impl<'a, 'b> Analyzer<'a, 'b> {
@@ -161,23 +167,36 @@ impl<'a, 'b> Analyzer<'a, 'b> {
             query_snapshot,
             pending: Vec::new(),
             visited: BTreeSet::new(),
+            frame_types: BTreeMap::new(),
         }
     }
 
     fn resolve_frame(&mut self, arm: Option<ArmsId>, depth: u64, expected: RegionKind) -> AbsTy {
-        let Some(region) = frame_region(self.plan, arm, depth).filter(|r| r.kind == expected)
-        else {
+        let Some((_, id)) = self.plan.arm_path(arm).nth(depth as usize) else {
             return AbsTy::Unknown;
         };
+        let region = self.plan.region(id);
+        if region.kind != expected {
+            return AbsTy::Unknown;
+        }
+        if let Some(&ty) = self.frame_types.get(&id) {
+            return ty;
+        }
         let kind = match expected {
             RegionKind::Each => TypeKind::List,
             RegionKind::Match => TypeKind::Option,
             _ => return AbsTy::Unknown,
         };
-        self.analyze_body(region.subject, region.arm, false)
+        #[cfg(test)]
+        crate::census::record_visit(&self.plan.facts.publication_work.url_subject_visits);
+        // A type probe leaves the subject's URL reads for the normal visit.
+        let ty = self
+            .analyze_body(region.subject, region.arm, false)
             .ok()
             .and_then(|ty| ty.element(self.plan, kind))
-            .map_or(AbsTy::Unknown, AbsTy::Known)
+            .map_or(AbsTy::Unknown, AbsTy::Known);
+        self.frame_types.insert(id, ty);
+        ty
     }
 
     // Stop at the first refusal. A fully visited body is safe to skip in the same arm.

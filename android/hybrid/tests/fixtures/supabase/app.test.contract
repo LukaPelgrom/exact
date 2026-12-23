@@ -1,0 +1,54 @@
+test "Send a batch and end the login":
+  answer call "openSession" with "first"
+  answer call "pushNotes" with true
+  answer call "signOut" with true
+  clock +1
+  clock settle
+  expect text "status" == "Ready"
+  tap "send"
+  clock settle
+  expect text "status" == "Sent two notes"
+  tap "leave"
+  clock settle
+  expect text "status" == "Signed out"
+  expect no failures
+
+test "Report a refused batch without losing the option to sign out":
+  answer call "openSession" with "first"
+  fail call "pushNotes" as unavailable times 1
+  answer call "signOut" with false
+  clock +1
+  clock settle
+  tap "send"
+  clock settle
+  expect text "status" == "Write unconfirmed. Check the table before retrying."
+  tap "leave"
+  clock settle
+  expect text "status" == "Signed out locally"
+
+test "Retry a failed guest signup after signing out":
+  answer call "openSession" with "first"
+  answer call "signOut" with true
+  clock +1
+  clock settle
+  tap "leave"
+  clock settle
+  fail call "openSession" as unavailable times 1
+  tap "start"
+  clock settle
+  expect text "status" == "Could not open the session"
+  answer call "openSession" with "second"
+  tap "start"
+  clock settle
+  expect text "status" == "Ready"
+
+test "Retry an initial read without creating another guest":
+  fail call "openSession" as unavailable times 1
+  clock +1
+  clock settle
+  expect tree missing "start"
+  answer call "openSession" with ""
+  tap "reopen"
+  clock settle
+  expect text "status" == "Signed out"
+  expect tree has "start"

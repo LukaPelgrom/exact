@@ -116,9 +116,9 @@ where
                 fix: "reload into a fresh session",
             });
         }
-        self.admitted.reload_router = Some(Box::new(router));
+        self.admitted.development.get_or_insert_default().router = Some(router);
         let opened = self.open_with_seed(url, None);
-        self.admitted.reload_router = None;
+        self.admitted.development.get_or_insert_default().router = None;
         opened
     }
 

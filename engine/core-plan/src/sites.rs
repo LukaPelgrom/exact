@@ -202,6 +202,8 @@ pub struct Site {
     pub content_sizing: bool,
     #[cfg(exact_native)]
     pub selection_change: bool,
+    #[cfg(exact_native)]
+    pub composition_end: bool,
 }
 impl Site {
     pub const SELECTION: bool = cfg!(any(not(exact_core_product), exact_selection_events));
@@ -269,6 +271,10 @@ impl Site {
             #[cfg(exact_native)]
             selection_change: node.node_type == NodeType::TextInput as u8
                 && handles(p, &node, EventKind::Selectionchange),
+            #[cfg(exact_native)]
+            composition_end: cfg!(any(not(exact_core_product), exact_composition))
+                && node.node_type == NodeType::TextInput as u8
+                && handles(p, &node, EventKind::Compositionend),
             placeholder_colour: node_bindings(p, &node)
                 .filter(|b| b.is_style(StyleId::PlaceholderColor))
                 .last()

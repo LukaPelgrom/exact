@@ -16,7 +16,7 @@ fn plain_flow(s: &BoxStyle, space: &ConstraintSpace) -> bool {
         && s.aspect_ratio.is_none()
         && s.block.is_none()
         && !content_alignment::Alignment::new(s).is_active()
-        && unaligned(s.grid_container.justify_items)
+        && plain_justify_items(s)
         && space.fragmentainer.is_none()
         && space.incoming_break.is_none()
         && space.exclusions.is_none()

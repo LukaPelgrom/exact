@@ -1,0 +1,12 @@
+check = "cargo test -p exact-js-ts-build --lib --test seeded --test graph --test corpus -- --test-threads=1 tests:: seeded_ only_the_ios_simulator_builder_can_reach_the_build_driver corpus_web_fixture_and_repo_fixture_build_identically corpus_refusal_wrong_param_type data_actor_refuses_the_stateless_http_import"
+measured_ms = 2819
+budget_ms = 5700
+readings_ms = [2819, 2261, 2040, 2384, 2162]
+
+gate = true
+
+package = "exact-js-ts-build"
+
+paths = ["apps/web-fixture/data", "js/ibex/sdk-matrix/refusals.tsv"]
+
+reason = "Every library, seeded and dependency graph test blocks. Where the native tools are installed, so do three end-to-end builds: a release build through the library and the driver, a type error, and the data actor refusal. js-ts-build runs the whole corpus hourly."

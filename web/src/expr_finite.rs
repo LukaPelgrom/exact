@@ -491,6 +491,7 @@ pub(super) fn finite_lower(
             let cond_key = condition.key();
             if let Some(taken) = condition.taken {
                 let chosen = visit(if taken { yes } else { no }, dimension, path, cx, map)?;
+                cx.scope.spend(condition.printed_len() + chosen.len())?;
                 return Ok(condition.select(&chosen, &chosen));
             }
             if dimension {
@@ -507,6 +508,9 @@ pub(super) fn finite_lower(
             if dimension {
                 path.remove(cond_key);
             }
+            // A cached derive can still double the result at each join.
+            cx.scope
+                .spend(condition.printed_len() + yes.len() + no.len())?;
             Ok(condition.select(&yes, &no))
         } else if let Some(value) = &value.value {
             map(value)
@@ -564,11 +568,7 @@ pub(super) fn finite_lower(
         }
     }
 
-    let mut scope = scope.clone();
-    scope.alternatives = true;
-    if scope.string_choices {
-        scope.budget.get_or_insert_default();
-    }
+    let mut scope = scope.clone().probe();
     #[cfg(test)]
     let use_lazy = !plan.facts.inline_finite_conditions_seed.get();
     #[cfg(not(test))]

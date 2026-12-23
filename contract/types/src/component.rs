@@ -954,6 +954,7 @@ fn refine_element_handlers(
                     }
                     "change"
                     | "input"
+                    | "compositionend"
                     | "keydown"
                     | "key"
                     | "keycapture"

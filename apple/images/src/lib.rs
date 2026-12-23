@@ -201,11 +201,11 @@ impl ImageSession {
             self.base.engine()?.engine.restore_posted_events(later);
         }
         if let Ok((verdict, _)) = result {
-            if let (Verdict::Accepted, Pending::Shown(_, target, Event::Text { .. }, ..)) =
-                (verdict, pending)
-            {
-                self.unpublished_edits
-                    .insert((target.node, target.generation));
+            if let (Verdict::Accepted, Pending::Shown(_, target, event, ..)) = (verdict, pending) {
+                if event.text_edit_node().is_some() {
+                    self.unpublished_edits
+                        .insert((target.node, target.generation));
+                }
             }
             if verdict != Verdict::OutOfOrder {
                 self.pending.pop_front();
@@ -520,7 +520,7 @@ impl ImageSession {
     fn field_edit_queued(&mut self, target: Target) -> bool {
         use exact_core_scene::{Observed, Phase};
         self.pending.iter().any(|pending| match pending {
-            Pending::Shown(_, shown, Event::Text { .. }, ..) => {
+            Pending::Shown(_, shown, event, ..) if event.text_edit_node().is_some() => {
                 shown.node == target.node && shown.generation == target.generation
             }
             Pending::Engine(Event::Text { node, .. }) if *node == target.node => {
@@ -533,10 +533,7 @@ impl ImageSession {
             }
             Pending::Engine(Event::Shown {
                 generation, input, ..
-            }) => {
-                *generation == target.generation
-                    && matches!(input.as_ref(), Event::Text { node, .. } if *node == target.node)
-            }
+            }) => *generation == target.generation && input.text_edit_node() == Some(target.node),
             Pending::Engine(Event::Observed { record, .. }) => {
                 record.session == self.images.producer.snapshot().header.session
                     && record.node == target.node

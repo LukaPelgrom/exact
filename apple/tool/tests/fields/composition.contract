@@ -1,0 +1,28 @@
+component App:
+  state draft = ""
+  state edits = ""
+  state ends = ""
+  state saved = ""
+  state mounted = true
+  action edit(value: string, e: InputEvent):
+    draft = value
+    edits = edits + (e.isComposing ? "M" : "I") + value
+  action finish(value: string, e: CompositionEvent):
+    ends = ends + "[" + value + "|" + e.data + "]"
+  action confirmed(value: string):
+    ends = ends + "[" + value + "]"
+  action remove:
+    mounted = false
+  action assign:
+    saved = "Assigned"
+  view:
+    column:
+      if mounted:
+        input value=draft input=edit compositionend=finish aria-label="Word" padding=6
+      input value=saved compositionend=confirmed aria-label="Confirm"
+      text edits
+      text `Ends${ends}`
+      button press=remove aria-label="Remove":
+        text "Remove"
+      button press=assign aria-label="Assign":
+        text "Assign"

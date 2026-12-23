@@ -219,7 +219,7 @@ fn a_flat_list_omits_virtualization_styles() {
         text "Toggle"
       list virtualized=false listStyle="none" height="64px":
         for row in [0, 1] key=row:
-          box width=(selected ? "60px" : "30px") height=32 min-height=24
+          box width=(selected ? "60px" : "30px") height=32 min-height="0%"
 "#;
     let viewport = flat
         .replace(

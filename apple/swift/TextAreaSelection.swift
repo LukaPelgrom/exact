@@ -12,7 +12,7 @@ import UIKit
     let id = UInt32(clamping: input.tag)
     guard let host = input.textInputHost, input.isFirstResponder, input.markedTextRange == nil,
       let scene = host.snapshot, let generation = scene.node(id)?.generation,
-      let hints: ExactSceneFieldHints = scene.row(id, .fieldhints), hints.selection_change != 0,
+      let hints: ExactSceneFieldHints = scene.row(id, .fieldhints), hints.editor_events & 1 != 0,
       let range = input.textInputSelection
     else { return }
     // The search bar checks for commits after the main queue drains. Queue its held write first.
@@ -27,7 +27,7 @@ import UIKit
         input.textInputSelection == range,
         let scene = host.snapshot, let current = scene.node(id), current.generation == generation,
         current.flags & SceneFlag.disabled == 0, !scene.fieldInert(id),
-        let hints: ExactSceneFieldHints = scene.row(id, .fieldhints), hints.selection_change != 0,
+        let hints: ExactSceneFieldHints = scene.row(id, .fieldhints), hints.editor_events & 1 != 0,
         let target = scene.nativeTarget(id)
       else { return }
       let text = input.textInputIsSecure ? "" : input.textInputText

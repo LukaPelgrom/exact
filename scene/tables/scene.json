@@ -2418,10 +2418,10 @@
           "LLP 1253.000 D5. 0 for plain source, 1 for Markdown, 2 for Markdown with paragraph breaks on Return."
         ],
         [
-          "selection_change",
+          "editor_events",
           "u32",
-          [0, 1],
-          "Report the multiline editor's UTF-16 selection with its source text."
+          [0, 3],
+          "Report UTF-16 selection and source text (bit 0) or composition completion (bit 1), independently."
         ],
         [
           "content_sizing",
@@ -6205,6 +6205,14 @@
     [
       "paste",
       49
+    ],
+    [
+      "marked-input",
+      50
+    ],
+    [
+      "composition-end",
+      51
     ]
   ],
   "geometry_events": [

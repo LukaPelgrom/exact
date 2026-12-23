@@ -36,7 +36,8 @@ applier_lines = 20500
 # One step covers idempotent UIKit button face and plain disabled-appearance tracking.
 # One step covers native UIKit popover light-dismissal and queue draining.
 # That step also covers whole-face UIKit symbol button measurement and its acknowledgement flush.
-swift_lines = 29000
+# One step covers composition end events and marked text on UIKit fields.
+swift_lines = 29500
 
 [device.hello]
 owed = 3781968

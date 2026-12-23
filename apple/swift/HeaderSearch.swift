@@ -67,6 +67,7 @@ private final class SearchEvents: NSObject, UISearchBarDelegate, UISearchControl
   static let key = unsafeBitCast(SearchEvents.self, to: UnsafeRawPointer.self)
 
   func unbindEditor() {
+    if let editor { host?.forgetMarkedRange(editor) }
     disabledObservation = nil
     if let editor, editor.delegate === clear { editor.delegate = clear.original }
     clear.pending = false

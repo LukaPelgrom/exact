@@ -382,55 +382,40 @@ impl Session {
             if self.sent_inert.is_empty() && !snapshot.has_authored_inert() {
                 self.sent_entry_nodes.clear();
             }
-            #[cfg(exact_native)]
-            for row in &rev.scroll_positions {
-                add_mask(row.node, MASK_GEOM);
+            macro_rules! mark_rows {
+                ($table:ident, $mask:expr) => {
+                    for row in &rev.$table {
+                        add_mask(row.node, $mask);
+                    }
+                };
             }
+            #[cfg(exact_native)]
+            mark_rows!(scroll_positions, MASK_GEOM);
             #[cfg(exact_native)]
             if crate::core_engine::SNAP {
-                for row in &rev.snapports {
-                    add_mask(row.node, MASK_GEOM);
-                }
-                for row in &rev.snapareas {
-                    add_mask(row.node, MASK_GEOM);
-                }
+                mark_rows!(snapports, MASK_GEOM);
+                mark_rows!(snapareas, MASK_GEOM);
             }
-            for row in &rev.roles {
-                add_mask(row.node, MASK_GEOM);
-            }
+            mark_rows!(roles, MASK_GEOM);
             #[cfg(exact_native)]
             if crate::core_engine::TABS {
-                for row in &rev.tab_bar_items {
-                    add_mask(row.node, MASK_PAINT);
-                }
+                mark_rows!(tab_bar_items, MASK_PAINT);
             }
-            for row in &rev.paints {
-                add_mask(row.node, MASK_PAINT);
-            }
-            for row in &rev.colours {
-                add_mask(row.node, MASK_TEXT_STYLE);
-            }
-            for row in &rev.fonts {
-                add_mask(row.node, MASK_TEXT_STYLE);
-            }
-            for row in &rev.headings {
-                add_mask(row.node, MASK_TEXT_STYLE);
-            }
-            for row in &rev.typography {
-                add_mask(row.node, MASK_TEXT_STYLE);
-            }
+            #[cfg(all(exact_native, any(feature = "status-bar", not(target_os = "android"))))]
+            mark_rows!(system_bars, MASK_META_STR);
+            #[cfg(all(exact_native, any(feature = "box-shadows", not(target_os = "android"))))]
+            mark_rows!(shadows, MASK_META_STR);
+            mark_rows!(paints, MASK_PAINT);
+            mark_rows!(colours, MASK_TEXT_STYLE);
+            mark_rows!(fonts, MASK_TEXT_STYLE);
+            mark_rows!(headings, MASK_TEXT_STYLE);
+            mark_rows!(typography, MASK_TEXT_STYLE);
             #[cfg(exact_native)]
-            for row in &rev.effects {
-                add_mask(row.node, MASK_TEXT_STYLE);
-            }
+            mark_rows!(effects, MASK_TEXT_STYLE);
             #[cfg(exact_native)]
-            for row in &rev.materials {
-                add_mask(row.node, MASK_PAINT);
-            }
+            mark_rows!(materials, MASK_PAINT);
             #[cfg(exact_native)]
-            for row in &rev.button_faces {
-                add_mask(row.node, MASK_PAINT | MASK_META_STR);
-            }
+            mark_rows!(button_faces, MASK_PAINT | MASK_META_STR);
             #[cfg(all(exact_native, exact_scene_admission))]
             let track_scopes =
                 had_sent_scopes || !self.sent_scopes.is_empty() || !rev.scopes.is_empty();
@@ -526,28 +511,18 @@ impl Session {
                 add_mask(id, mask);
             }
             #[cfg(exact_canvas_images)]
-            for row in &rev.images {
-                add_mask(row.node, MASK_META_STR | MASK_TEXT_STYLE);
-            }
+            mark_rows!(images, MASK_META_STR | MASK_TEXT_STYLE);
             #[cfg(all(exact_native, exact_date_input))]
             for row in &rev.form_controls {
                 if crate::fields::is_date(snapshot, row.node) {
                     add_mask(row.node, MASK_META_STR);
                 }
             }
-            for row in &rev.clips {
-                add_mask(row.node, MASK_CLIP);
-            }
-            for row in &rev.texts {
-                add_mask(row.node, MASK_TEXT_STR);
-            }
-            for row in &rev.labels {
-                add_mask(row.node, MASK_META_STR);
-            }
+            mark_rows!(clips, MASK_CLIP);
+            mark_rows!(texts, MASK_TEXT_STR);
+            mark_rows!(labels, MASK_META_STR);
             #[cfg(exact_native)]
-            for row in &rev.fields {
-                add_mask(row.node, MASK_META_STR);
-            }
+            mark_rows!(fields, MASK_META_STR);
             #[cfg(exact_native)]
             for row in &rev.field_insets {
                 if uses_insets(snapshot, row.node) {
@@ -555,9 +530,7 @@ impl Session {
                 }
             }
             #[cfg(exact_canvas_images)]
-            for row in &rev.imagery {
-                add_mask(row.node, MASK_TEXT_STYLE);
-            }
+            mark_rows!(imagery, MASK_TEXT_STYLE);
             #[cfg(any(exact_android_child_order, not(target_os = "android")))]
             children::restack(snapshot, rev, &mut self.sent_children, &mut add_mask);
             for r in &rev.removals {
@@ -573,6 +546,16 @@ impl Session {
                     Some(Table::SnapPort | Table::SnapArea) if crate::core_engine::SNAP => {
                         MASK_GEOM
                     }
+                    #[cfg(all(
+                        exact_native,
+                        any(feature = "status-bar", not(target_os = "android"))
+                    ))]
+                    Some(Table::SystemBars) => MASK_META_STR,
+                    #[cfg(all(
+                        exact_native,
+                        any(feature = "box-shadows", not(target_os = "android"))
+                    ))]
+                    Some(Table::BoxShadow) => MASK_META_STR,
                     Some(Table::Paint) => MASK_PAINT,
                     Some(Table::TextColour | Table::Font | Table::Heading | Table::TextStyle) => {
                         MASK_TEXT_STYLE
@@ -786,6 +769,7 @@ impl Session {
                 host_dark
             };
 
+            let shade = |light, night| if dark { night } else { light };
             let bare = n.flags & flag::FIELDBARE != 0;
             if mask & MASK_GEOM != 0 {
                 let (sg, valued, ax_value) = self.node_sent_geom(id, n, feedback);
@@ -845,7 +829,6 @@ impl Session {
                     .snapshot
                     .row::<Paint>(id)
                     .map_or_else(Paint::default, |(p, _)| *p);
-                let shade = |light, night| if dark { night } else { light };
                 let mut bg = shade(p.background_light, p.background_dark);
                 #[allow(unused_mut)]
                 let mut widths = [p.top, p.right, p.bottom, p.left];
@@ -941,7 +924,7 @@ impl Session {
                 let mut text_color_opt = if !is_raster_image {
                     self.snapshot
                         .row::<TextColour>(id)
-                        .map(|(c, _)| rgba_to_argb(if dark { c.dark } else { c.light }))
+                        .map(|(c, _)| rgba_to_argb(shade(c.light, c.dark)))
                 } else {
                     None
                 };
@@ -959,7 +942,7 @@ impl Session {
                 #[cfg(exact_canvas_images)]
                 let object_fit = self.snapshot.row::<ImageStyle>(id).map_or(0u8, |(s, _)| {
                     if s.tint != 0 {
-                        text_color_opt = Some(rgba_to_argb(if dark { s.dark } else { s.light }));
+                        text_color_opt = Some(rgba_to_argb(shade(s.light, s.dark)));
                     }
                     s.fit.saturating_sub(1) as u8
                 });
@@ -1105,6 +1088,33 @@ impl Session {
                 push_row_str(&mut buf, self.snapshot.row::<FieldHints>(id));
                 #[cfg(not(exact_native))]
                 push_str(&mut buf, "");
+                // Optional paint records precede the field tag (0..=7). Missing records
+                // clear earlier values, including when only the effective scheme changed.
+                #[cfg(all(exact_native, any(feature = "status-bar", not(target_os = "android"))))]
+                if let Some((bars, _)) = self.snapshot.row::<exact_scene::SystemBars>(id) {
+                    match bars.style {
+                        1 => buf.push(0x40 | u8::from(dark)),
+                        2 => buf.push(0x41),
+                        3 => buf.push(0x40),
+                        _ => {}
+                    }
+                }
+                #[cfg(all(exact_native, any(feature = "box-shadows", not(target_os = "android"))))]
+                if let Some((_, wire)) = self.snapshot.row::<exact_scene::BoxShadow>(id) {
+                    let layers =
+                        exact_scene::shadow::decode_base64_wire(wire).expect("scene shadow");
+                    if let [layer] = layers.as_slice() {
+                        if !layer.inset {
+                            let rgba = shade(layer.light_rgba, layer.dark_rgba);
+                            buf.push(0x80);
+                            push_floats(
+                                &mut buf,
+                                [layer.offset_x, layer.offset_y, layer.blur, layer.spread],
+                            );
+                            push_u32(&mut buf, rgba_to_argb(rgba));
+                        }
+                    }
+                }
                 crate::fields::encode_field_hints(
                     &mut buf,
                     &self.snapshot,

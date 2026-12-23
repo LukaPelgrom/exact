@@ -534,6 +534,9 @@ fn non_video_plan_has_plan_uses_video_false_and_source_contracts_hold() {
     let canvas_kt =
         std::fs::read_to_string(root.join("app/src/main/java/exact/android/ExactCanvasView.kt"))
             .unwrap();
+    let primitives_kt =
+        std::fs::read_to_string(root.join("app/src/main/java/exact/android/CanvasPrimitives.kt"))
+            .unwrap();
 
     assert!(!stub.contains("MediaPlayer"));
     assert!(!stub.contains("TextureView"));
@@ -570,7 +573,7 @@ fn non_video_plan_has_plan_uses_video_false_and_source_contracts_hold() {
         );
     }
     assert!(canvas_kt.contains("KIND_VIDEO"));
-    assert!(canvas_kt.contains("PorterDuff.Mode.CLEAR"));
+    assert!(primitives_kt.contains("PorterDuff.Mode.CLEAR"));
     assert!(canvas_kt.contains("videoAncestorCheck"));
     assert!(canvas_kt.contains("videoPreLayerPunch"));
     assert!(canvas_kt.contains("node.isCovered"));

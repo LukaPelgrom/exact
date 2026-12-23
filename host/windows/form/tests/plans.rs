@@ -8,6 +8,15 @@ fn load(src: &str) -> Result<Form, String> {
     FormPlan::decode(&bytes)?.open((640, 480))
 }
 
+#[cfg(feature = "apps")]
+fn load_app(src: &str) -> Result<Form, String> {
+    let bytes = contract::compile(src).unwrap().encode();
+    match AppPlan::decode(&bytes, "/")? {
+        AppPlan::Form(plan) => plan.open((640, 480)),
+        AppPlan::Display(_) => panic!("expected a form"),
+    }
+}
+
 #[test]
 fn seeded_markdown_is_scoped_to_editable_textareas() {
     let src = LETTER.replace("textarea value", r#"textarea markup="markdown" value"#);
@@ -624,6 +633,156 @@ fn seeded_enter_reads_the_draft_between_edits_while_paint_waits() {
         .any(|l| l.text == "Reviewing party of 5"));
 }
 
+#[cfg(feature = "apps")]
+#[test]
+fn seeded_menu_only_app_routes_standard_placements() {
+    let source = r#"component App:
+  state saved = 0
+  action save:
+    saved = saved + 1
+  view:
+    column:
+      button "Save" -exact-menu="file" aria-keyshortcuts="Mod+S" press=save
+      text (saved == 0 ? "Draft" : "Saved")
+"#;
+    for mixed in [
+        format!(r##"{source}      button "Page" press=save background-color="#123456""##),
+        format!(r#"{source}      button "Page" press=save width=10 height=36"#),
+        format!(r#"{source}      button "Page" press=save"#),
+        source.replace("column:", r#"scroll width="100%" height="100%":"#),
+        // The labels of a form do not fade.
+        source.replace("column:", "column opacity=0:"),
+        source
+            .replace(
+                "component App:",
+                "keyframes fade:\n  0% opacity=0\n  100% opacity=1\ncomponent App:",
+            )
+            .replace("column:", r#"column animation="fade 1s":"#),
+    ] {
+        let bytes = contract::compile(&mixed).unwrap().encode();
+        let AppPlan::Display(plan) = AppPlan::decode(&bytes, "/").unwrap() else {
+            panic!("expected the display runner for {mixed}")
+        };
+        let mut display = exact_windows::Display::open(&plan, (640, 480), 96, || {}).unwrap();
+        display
+            .dispatch(exact_windows::Input::Expose, |f, _| Ok(f))
+            .unwrap();
+    }
+    for dest in ["app", "file", "edit", "view", "help", "about"] {
+        let bytes = contract::compile(&source.replace("file", dest))
+            .unwrap()
+            .encode();
+        let AppPlan::Form(plan) = AppPlan::decode(&bytes, "/").unwrap() else {
+            panic!("no menu")
+        };
+        let mut form = plan.open((640, 480)).unwrap();
+        let page = form.stage().unwrap();
+        assert!(page.buttons.is_empty());
+        let item = &page.menu.as_ref().unwrap()[0];
+        assert_eq!(
+            (item.placement.as_str(), item.title.as_str(), item.key),
+            (dest, "Save", Some(b'S'))
+        );
+        form.present(page.painted).unwrap();
+        form.press(item.id, page.revision).unwrap();
+        assert!(form
+            .stage()
+            .unwrap()
+            .labels
+            .iter()
+            .any(|l| l.text == "Saved"));
+    }
+}
+
+#[cfg(feature = "apps")]
+#[test]
+fn seeded_menu_keeps_source_order_when_paint_order_differs() {
+    let source = r#"component App:
+  state saved = 0
+  action save:
+    saved = saved + 1
+  view:
+    row:
+      column position="relative" z-index=2:
+        button "First" -exact-menu="file" press=save
+      column:
+        button "Second" -exact-menu="file" press=save
+        text "Draft"
+"#;
+    let page = load_app(source).unwrap().stage().unwrap();
+    let titles = page.menu.as_ref().unwrap().iter().map(|m| &m.title[..]);
+    assert!(titles.eq(["First", "Second"]));
+    assert!(page.buttons.is_empty() && page.painted.controls.is_empty());
+}
+
+#[cfg(feature = "apps")]
+#[test]
+fn seeded_menu_press_reads_the_draft() {
+    let src = include_str!("../contact.contract").replace(
+        "press=review",
+        r#"-exact-menu="file" aria-keyshortcuts="Mod+S" press=review"#,
+    );
+    let chord = src.replace("Mod+S", "Mod+Shift+S");
+    assert!(load_app(&chord).is_err_and(|e| e.contains("Mod+letter")));
+    let mut form = load_app(&src).unwrap();
+    let page = form.stage().unwrap();
+    assert!(page.buttons.is_empty());
+    let Some([item]) = page.menu.as_deref() else {
+        panic!("expected one command")
+    };
+    assert_eq!(
+        (item.placement.as_str(), item.title.as_str(), item.key),
+        ("file", "Review", Some(b'S'))
+    );
+    assert!(page.painted.controls.iter().all(|c| c.node != item.id.node));
+    let shown = page.revision;
+    let mut doc = Document::new(page.fields[2].field, shown, "").unwrap();
+    assert!(form.press(item.id, shown).is_err());
+    form.present(page.painted).unwrap();
+    form.edit(doc.replace(0..0, "4").unwrap().unwrap()).unwrap();
+    let pending = form.stage().unwrap();
+    assert!(std::sync::Arc::ptr_eq(
+        page.menu.as_ref().unwrap(),
+        pending.menu.as_ref().unwrap()
+    ));
+    form.press(item.id, shown).unwrap();
+    assert!(form.present(pending.painted).unwrap());
+    assert!(form
+        .stage()
+        .unwrap()
+        .labels
+        .iter()
+        .any(|l| l.text == "Reviewing party of 4"));
+}
+
+#[cfg(feature = "apps")]
+#[test]
+fn seeded_nested_menu_keeps_the_first_shortcut_and_page_order() {
+    let src = include_str!("../contact.contract").replace(
+        r#"button "Review" press=review"#,
+        r#"column:
+          button "First" -exact-menu="app" aria-keyshortcuts="Ctrl+s" press=review
+        button "Review" press=review width="6rem" height="1.875rem"
+        button "Last" -exact-menu="file" aria-keyshortcuts="Mod+S" press=review"#,
+    );
+    let page = load_app(&src).unwrap().stage().unwrap();
+    let Some([first, last]) = page.menu.as_deref() else {
+        panic!("expected two menu commands")
+    };
+    assert_eq!((first.title.as_str(), first.key), ("First", Some(b'S')));
+    assert_eq!((last.title.as_str(), last.key), ("Last", None));
+    let [button] = &page.buttons[..] else {
+        panic!("expected one page button")
+    };
+    assert_eq!((button.caption.as_str(), button.index), ("Review", 4));
+    assert_eq!(page.painted.controls.len(), 5);
+    assert_eq!(page.painted.controls[4].node, button.id.node);
+    assert!(!page
+        .labels
+        .iter()
+        .any(|l| matches!(l.text.as_str(), "First" | "Last")));
+}
+
 #[test]
 fn seeded_button_reads_the_draft_but_cannot_replace_it() {
     let src = include_str!("../contact.contract");
@@ -665,6 +824,11 @@ fn seeded_buttons_require_a_fixed_caption_and_a_local_action() {
         ("reviewed = guests", "guests = amount", "live field"),
         ("press=review", "press=count(\"2\")", "without arguments"),
         ("press=review", "disabled=true press=review", "button"),
+        (
+            "press=review",
+            r#"-exact-menu="file" press=review"#,
+            "use the apps runner",
+        ),
         ("\"Review\" press", "guests press", "caption"),
         ("width=\"6rem\"", "width=10", "inside the window"),
         (
@@ -928,6 +1092,11 @@ fn seeded_conditional_admission_checks_inactive_controls() {
             "distinct",
         ),
         ("nav = back(nav)", "reminder = destination", "live field"),
+        (
+            r#"button "Hide reminder""#,
+            r#"button "Hide reminder" -exact-menu="view""#,
+            "plain button",
+        ),
         (
             "button \"Hide reminder\"",
             "for name in [\"one\", \"two\"] key=name:\n          button \"Hide reminder\"",

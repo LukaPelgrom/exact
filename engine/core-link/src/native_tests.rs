@@ -366,6 +366,47 @@ fn android_placement_keeps_the_screen_and_clipboard_providers() {
 }
 
 #[test]
+fn only_a_heading_beside_a_named_family_links_its_text_style_weight() {
+    use exact_plan::code_links::FAMILY_HEADINGS;
+    for (body, linked) in [
+        (r#"h2 "Title" font-family="monospace""#, true),
+        (
+            r#"column font-family="monospace":
+      input role="heading" aria-label="Title""#,
+            true,
+        ),
+        (
+            r#"text "Title" role=(narrow ? "heading" : "status") font-family="monospace""#,
+            true,
+        ),
+        (
+            r#"h2 "Title" font-family=(narrow ? "monospace" : "system-ui")"#,
+            true,
+        ),
+        (r#"h2 "Title" font-weight=500"#, false),
+        (r#"h2 "Title" font-family="system-ui""#, false),
+        (r#"h2 "Title" font-family="inherit""#, false),
+        (r#"h2 "Title" font-family="unset""#, false),
+        (r#"button "Go" font-family="monospace" press=go"#, false),
+        (
+            r#"text "Note" font-family="monospace" font-weight=500"#,
+            false,
+        ),
+    ] {
+        let source = format!(
+            "component App:\n  state narrow = true\n  action go:\n    narrow = false\n  view:\n    {body}\n"
+        );
+        let plan = contract::compile(&source).unwrap();
+        for emit in [emit_uikit, emit_appkit] {
+            let mut links = emit(&plan, false, false, true, false).unwrap();
+            assert_eq!(links.contains(FAMILY_HEADINGS), linked, "{body}");
+            enable_plan_updates(&mut links);
+            assert_eq!(links.matches(FAMILY_HEADINGS).count(), 1, "{body}");
+        }
+    }
+}
+
+#[test]
 fn runtime_translations_select_the_place_without_a_data_source() {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     for (file, localized) in [

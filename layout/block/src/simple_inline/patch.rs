@@ -101,7 +101,7 @@ pub(super) fn try_patch_prev_block(
         let base = cursor.saturate_to_unit();
         let child_space = in_flow_space(cs, &cinfo, m, inner_w, None, strut, sp.env, calc);
         let reused = cold.reuse_child(ctx, None, (ch, &cinfo), &child_space);
-        let (child_id, child_run, child) = if let Some((id, _)) = reused {
+        let (child_id, child_run, child) = if let Ok((id, _)) = reused {
             (id, 0, ctx.arena.read_child(id, cs)?)
         } else {
             if !simple_child_ok(tree, ch, &cinfo, depth, solvers) {

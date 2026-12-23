@@ -1,5 +1,205 @@
 use super::*;
 
+mod float_gaps;
+
+fn aligned_job(tree: SimpleTree) -> LayoutSession {
+    let mut solvers = registry();
+    solvers.block = exact_layout_block::block_factory_with_measured_leaves_and_alignment;
+    LayoutReleases::default().into_job(1, 1, tree, solvers)
+}
+
+fn centered_root(tree: &mut SimpleTree) -> NodeKey {
+    let mut style = block();
+    style.grid_container.legacy_text_align = true;
+    let root = tree.insert(None, style);
+    tree.set_text_style(
+        root,
+        TextStyle {
+            text_align: TextAlign::Center,
+            ..Default::default()
+        },
+    );
+    root
+}
+
+#[test]
+fn an_inherited_float_must_narrow_the_aligned_box_to_limit_its_child() {
+    for (direction, side, start) in [
+        (Direction::Ltr, FloatSide::Left, 3),
+        (Direction::Rtl, FloatSide::Right, 1),
+    ] {
+        for budget in [1, u32::MAX] {
+            let mut tree = SimpleTree::default();
+            let mut style = block();
+            style.writing.direction = direction;
+            let root = tree.insert(None, style.clone());
+            tree.insert(Some(root), float(50., 50., side));
+            style.size[0] = LengthValue::Px(40.);
+            style.margin[start] = LengthValue::Auto;
+            let wrapper = tree.insert(Some(root), style);
+            let mut item = sized(42., 20.);
+            item.display = Display::FlowRoot;
+            tree.insert(Some(wrapper), item);
+            let mut job = session(tree);
+            for (width, y) in [(90, 0), (89, 50), (91, 0)] {
+                let id = run(&mut job, root, width, budget).root;
+                let (at, wrapper) = child(&job, id, 1);
+                let offset = wrapper.children.get(0).unwrap().offset;
+                assert_eq!(at.y + offset.y, px(y), "{direction:?} {width}");
+            }
+        }
+    }
+}
+
+#[test]
+fn an_inline_end_float_leaves_the_start_edge_of_a_zero_width_block_available() {
+    for (direction, side, text_align, x) in [
+        (Direction::Ltr, FloatSide::Right, TextAlign::Right, 200),
+        (Direction::Rtl, FloatSide::Left, TextAlign::Left, -30),
+    ] {
+        for budget in [1, u32::MAX] {
+            let mut tree = SimpleTree::default();
+            let mut parent = block();
+            parent.writing.direction = direction;
+            parent.grid_container.legacy_text_align = true;
+            let root = tree.insert(None, parent.clone());
+            tree.set_text_style(
+                root,
+                TextStyle {
+                    text_align,
+                    ..Default::default()
+                },
+            );
+            tree.insert(Some(root), float(50., 50., side));
+            parent.size[0] = LengthValue::Px(0.);
+            parent.margin[0] = LengthValue::Px(5.);
+            let wrapper = tree.insert(Some(root), parent);
+            let mut inner = sized(30., 20.);
+            inner.display = Display::FlowRoot;
+            inner.margin[0] = LengthValue::Px(17.);
+            tree.insert(Some(wrapper), inner);
+            let mut job = aligned_job(tree);
+            let id = run(&mut job, root, 200, budget).root;
+            let (at, wrapper) = child(&job, id, 1);
+            let offset = wrapper.children.get(0).unwrap().offset;
+            assert_eq!([at.y, wrapper.size.height], [px(17), px(20)]);
+            assert_eq!([at.x + offset.x, offset.y], [px(x), px(0)]);
+        }
+    }
+}
+
+#[test]
+fn a_zero_width_float_stays_inside_the_shifted_block() {
+    for (direction, end, start, x) in [
+        (Direction::Ltr, FloatSide::Right, 3, 200),
+        (Direction::Rtl, FloatSide::Left, 1, 0),
+    ] {
+        for budget in [1, u32::MAX] {
+            let mut tree = SimpleTree::default();
+            let mut style = block();
+            style.writing.direction = direction;
+            let root = tree.insert(None, style.clone());
+            tree.insert(Some(root), float(50., 50., end));
+            style.size[0] = LengthValue::Px(40.);
+            style.margin[start] = LengthValue::Px(200.);
+            let wrapper = tree.insert(Some(root), style);
+            tree.insert(Some(wrapper), float(0., 20., end));
+            let mut job = session(tree);
+            let root = run(&mut job, root, 200, budget).root;
+            let (at, wrapper) = child(&job, root, 1);
+            let offset = wrapper.children.get(0).unwrap().offset;
+            assert_eq!([at.x + offset.x, offset.y], [px(x), px(0)]);
+        }
+    }
+}
+
+#[test]
+fn an_overflowing_start_float_leaves_a_point_for_an_end_float() {
+    for (width, margin, x, y) in [(0., 0., 50, 0), (10., -10., 40, 0), (0., 5., 40, 50)] {
+        for budget in [1, u32::MAX] {
+            let mut tree = SimpleTree::default();
+            let root = tree.insert(None, block());
+            tree.insert(Some(root), float(50., 50., FloatSide::Left));
+            let mut wrapper = block();
+            wrapper.size[0] = LengthValue::Px(40.);
+            let wrapper = tree.insert(Some(root), wrapper);
+            let mut end = float(width, 20., FloatSide::Right);
+            end.margin[3] = LengthValue::Px(margin);
+            tree.insert(Some(wrapper), end);
+            let mut job = session(tree);
+            let root = run(&mut job, root, 200, budget).root;
+            let (_, wrapper) = child(&job, root, 1);
+            let offset = wrapper.children.get(0).unwrap().offset;
+            assert_eq!([offset.x, offset.y], [px(x), px(y)], "margin {margin}");
+        }
+    }
+}
+
+#[test]
+fn crossing_floats_close_even_the_point_inside_a_centered_empty_wrapper() {
+    for (width, x, y) in [(110., 40, 0), (111., 39, 10)] {
+        for budget in [1, u32::MAX] {
+            let mut tree = SimpleTree::default();
+            let root = centered_root(&mut tree);
+            tree.insert(Some(root), float(40., 50., FloatSide::Left));
+            let mut outer = block();
+            outer.size[0] = LengthValue::Px(90.);
+            outer.margin[3] = LengthValue::Px(10.);
+            let outer = tree.insert(Some(root), outer);
+            tree.insert(Some(outer), float(width, 10., FloatSide::Right));
+            let mut empty = block();
+            empty.size[0] = LengthValue::Px(0.);
+            let empty = tree.insert(Some(root), empty);
+            tree.insert(Some(empty), float(10., 20., FloatSide::Right));
+            let mut job = aligned_job(tree);
+            let id = run(&mut job, root, 200, budget).root;
+            let (at, outer) = child(&job, id, 1);
+            assert_eq!(at.x + outer.children.get(0).unwrap().offset.x, px(x));
+            let (at, empty) = child(&job, id, 2);
+            let offset = empty.children.get(0).unwrap().offset;
+            assert_eq!([at.x + offset.x, at.y + offset.y], [px(90), px(y)]);
+        }
+    }
+}
+
+#[test]
+fn a_later_float_closes_the_band_only_if_the_opposite_edges_cross() {
+    for (first, start, width, inner, expected) in [
+        (50., 0., 0., [0., 51.], [50, 0]),
+        (170., 160., 0., [0., 51.], [160, 50]),
+        (170., 160., 0., [30., 51.], [160, 50]),
+        (170., 200., 0., [0., 51.], [200, 50]),
+        (200., 200., 40., [0., 20.], [200, 0]),
+        (201., 200., 40., [0., 20.], [200, 50]),
+    ] {
+        // The zero-height floats share a position and exercise the tree index.
+        for (count, height) in [(1, 80.), (16, 0.)] {
+            for budget in [1, u32::MAX] {
+                let mut tree = SimpleTree::default();
+                let root = tree.insert(None, block());
+                tree.insert(Some(root), float(first, 50., FloatSide::Left));
+                for _ in 0..count {
+                    let mut end = float(50., height, FloatSide::Right);
+                    end.clear = ClearSide::Both;
+                    tree.insert(Some(root), end);
+                }
+                let mut wrapper = block();
+                wrapper.size[0] = LengthValue::Px(width);
+                wrapper.margin[3] = LengthValue::Px(start);
+                let wrapper = tree.insert(Some(root), wrapper);
+                let mut item = sized(inner[0], inner[1]);
+                item.display = Display::FlowRoot;
+                tree.insert(Some(wrapper), item);
+                let mut job = session(tree);
+                let id = run(&mut job, root, 200, budget).root;
+                let (at, wrapper) = child(&job, id, count + 1);
+                let offset = wrapper.children.get(0).unwrap().offset;
+                assert_eq!([at.x + offset.x, at.y + offset.y], expected.map(px));
+            }
+        }
+    }
+}
+
 #[test]
 fn a_zero_width_box_needs_one_inline_position_throughout_its_height() {
     for (height, x, y) in [(30., 1, 0), (31., 50, 30)] {
@@ -1027,6 +1227,37 @@ fn clearing_one_side_can_expose_a_taller_float_on_the_other() {
             let (offset, wide) = child(&job, inner.fragment, 0);
             assert_eq!(offset.y, px(10));
             assert_eq!(wide.size.height, px(10));
+        }
+    }
+}
+
+#[test]
+fn a_float_clears_from_its_place_after_a_negative_margin() {
+    for (height, nested) in [(20., false), (30., false), (30., true), (32., true)] {
+        for budget in [1, u32::MAX] {
+            let mut tree = SimpleTree::default();
+            let root = tree.insert(None, block());
+            tree.insert(Some(root), float(70., 30., FloatSide::Left));
+            let parent = if nested {
+                tree.insert(Some(root), block())
+            } else {
+                root
+            };
+            let mut before = sized(10., height);
+            before.margin[2] = LengthValue::Px(-4.);
+            tree.insert(Some(parent), before);
+            let mut item = float(20., 20., FloatSide::Left);
+            item.clear = ClearSide::Left;
+            tree.insert(Some(parent), item);
+            let mut job = session(tree);
+            let id = run(&mut job, root, 100, budget).root;
+            let y = if nested {
+                let (at, parent) = child(&job, id, 1);
+                at.y + parent.children.get(1).unwrap().offset.y
+            } else {
+                child(&job, id, 2).0.y
+            };
+            assert_eq!(y, px(30), "height {height}, nested {nested}");
         }
     }
 }

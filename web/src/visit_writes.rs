@@ -50,7 +50,6 @@ fn field_matches<'p, const SENSITIVE: bool>(
         if !SENSITIVE {
             return crate::expr::any_finite_alternative(plan(), code, &scope, test);
         }
-        scope.budget = Some(Default::default());
         crate::expr::finite(plan(), code, &scope, &mut |value| match value.as_str() {
             Some(value) if !test(value) => Ok(String::new()),
             _ => Err("field can be sensitive".into()),

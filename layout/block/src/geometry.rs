@@ -58,6 +58,11 @@ pub(super) fn unaligned(a: GridAlignment) -> bool {
     )
 }
 
+#[inline]
+pub(super) fn plain_justify_items(s: &BoxStyle) -> bool {
+    !s.grid_container.legacy_text_align && unaligned(s.grid_container.justify_items)
+}
+
 /// Placement inputs shared by cold block layout and incremental row reuse.
 #[inline]
 pub(super) fn plain_placement(s: &BoxStyle) -> bool {
@@ -387,6 +392,10 @@ impl Metrics {
             specified,
         ))
     }
+    pub(super) fn width_without_content(&self) -> Option<U> {
+        self.size[0].filter(|_| !self.grows[0])
+    }
+
     pub(crate) fn resolve_natural_width(
         &self,
         style: &BoxStyle,

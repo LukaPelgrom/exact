@@ -129,7 +129,7 @@ record!(PositioningContainer {
     scrolls
 });
 record!(ExclusionRect { rect, side });
-record!(ExclusionSpace { rects });
+record!(ExclusionSpace { rects, bands_from });
 record!(PlacedChild { offset, fragment });
 record!(ConstraintSpace {
     available,

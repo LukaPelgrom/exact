@@ -1,0 +1,4 @@
+{
+  "app": { "id": "com.example.batches", "name": "Note batches" },
+  "packages": ["local/supabase"]
+}

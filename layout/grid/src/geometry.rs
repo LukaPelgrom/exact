@@ -146,12 +146,9 @@ impl BoxGeometry {
             }
             limits[0] = limits[0].max(floor);
         } else if !input.ignore_preferred_inline_size
-            && if style.uses_intrinsic_keyword(0) || style.flex_item_keywords.preferred(0).is_some()
-            {
-                !input.ignore_inline_bounds
-            } else {
-                self.basis[1].is_some()
-            }
+            && (!input.ignore_inline_bounds
+                || !style.uses_intrinsic_keyword(0)
+                    && style.flex_item_keywords.preferred(0).is_none())
         {
             if let Some(fit) = self.inline_transfer(style) {
                 sizes = fit.apply(raw);

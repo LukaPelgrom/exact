@@ -154,6 +154,7 @@ class CanvasProbe : Instrumentation() {
                 checkFieldScrolling(targetContext)
                 checkFieldScrolling(targetContext, sheet = true)
             }
+            if (Build.VERSION.SDK_INT >= 30) checkStatusBars()
             uiAutomation.serviceInfo = uiAutomation.serviceInfo.apply {
                 flags = flags or android.accessibilityservice.AccessibilityServiceInfo.FLAG_REQUEST_TOUCH_EXPLORATION_MODE
             }
@@ -203,6 +204,65 @@ class CanvasProbe : Instrumentation() {
         var result: Result<Unit>? = null
         runOnMainSync { result = runCatching(block) }
         checkNotNull(result).getOrThrow()
+    }
+
+    private fun checkStatusBars() {
+        val activity = startActivitySync(
+            Intent(targetContext, Activity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
+        )
+        val scene = SceneState()
+        val root = SceneNode(1).apply {
+            width = 100f
+            height = 100f
+        }
+        scene.nodes[1] = root
+        scene.roots = intArrayOf(1)
+        scene.entries.add(SceneEntry(1, 1, 0, 0f, 0f, 0, 0, 0, 0, true, false, false, isBackTop = true))
+        val mask = WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS
+        lateinit var view: ExactCanvasView
+        fun frame(label: String, change: () -> Unit) {
+            val drawn = CountDownLatch(1)
+            onMain {
+                change()
+                view.viewTreeObserver.registerFrameCommitCallback { drawn.countDown() }
+            }
+            check(drawn.await(5, TimeUnit.SECONDS)) { "Missing status frame after $label" }
+        }
+        fun darkIcons() = activity.window.insetsController!!.systemBarsAppearance and mask != 0
+        try {
+            frame("launch") {
+                val window = android.app.Dialog(activity).window!!
+                window.applyEdgeToEdge(Color.WHITE)
+                val controller = window.insetsController!!
+                controller.setSystemBarsAppearance(0, mask)
+                window.applySystemBarAppearance(false)
+                check(controller.systemBarsAppearance and mask != 0) { "Missing light theme before attachment" }
+                view = probeCanvas(activity, scene)
+                // A video suppresses the preview, but Back still owns the icons.
+                view.videoAncestorCheck = { true }
+                activity.setContentView(view)
+            }
+            for (end in listOf("cancel", "unregister", "pause")) {
+                var wasDark = false
+                frame("Back start") {
+                    wasDark = darkIcons()
+                    view.onPredictiveBackStarted(0, 100f, false)
+                    scene.readStatus(root, ByteBuffer.wrap(byteArrayOf(if (wasDark) 0x41 else 0x40)))
+                    view.invalidate()
+                }
+                frame(end) {
+                    check(darkIcons() == wasDark) { "Changed icons while holding Back before $end" }
+                    when (end) {
+                        "cancel" -> view.onPredictiveBackCancelled()
+                        "unregister" -> view.onPredictiveBackCallbackUnregistered()
+                        else -> view.cancelPredictiveBackImmediate(clearGestureFence = true)
+                    }
+                }
+                onMain { check(darkIcons() != wasDark) { "Stale icons after $end" } }
+            }
+        } finally {
+            onMain { activity.finish() }
+        }
     }
 
     // A press in a stationary list should animate without recording the list each frame.
@@ -461,6 +521,14 @@ class CanvasProbe : Instrumentation() {
     }
 }
 
+private fun probeCanvas(context: Context, scene: SceneState) = ExactCanvasView(
+    context, scene, TextMeasurer(context.resources.displayMetrics.density),
+    ImageStore(context, context.assets, HttpTransport({ error("no requests") }, false), { it }, {}),
+    ExactVectorRenderer(context.assets), ExactThemeState(),
+    onPress = { _, _, _ -> }, onScrollReport = { _, _ -> },
+    onGestureCommit = { _, _, _, _, _ -> }, onLocalScroll = {},
+)
+
 private fun checkBoxClips(context: Context) {
     val density = context.resources.displayMetrics.density
     fun px(dp: Int) = (dp * density).roundToInt()
@@ -536,13 +604,7 @@ private fun checkBoxClips(context: Context) {
         clipW = width - borderRight
     }
     for (id in listOf(2, 4, 6, 11, 13, 15)) scene.nodes.getValue(id).flags = FLAG_PRESSABLE
-    fun canvas(scene: SceneState) = ExactCanvasView(
-        context, scene, TextMeasurer(density),
-        ImageStore(context, context.assets, HttpTransport({ error("no requests") }, false), { it }, {}),
-        ExactVectorRenderer(context.assets), ExactThemeState(),
-        onPress = { _, _, _ -> }, onScrollReport = { _, _ -> },
-        onGestureCommit = { _, _, _, _, _ -> }, onLocalScroll = {},
-    )
+    fun canvas(scene: SceneState) = probeCanvas(context, scene)
     val view = canvas(scene)
     val pixels = Bitmap.createBitmap(px(384), px(64), Bitmap.Config.ARGB_8888)
     view.layout(0, 0, pixels.width, pixels.height)
@@ -603,6 +665,83 @@ private fun checkBoxClips(context: Context) {
     expect(128 + 18, 10, Color.TRANSPARENT)
     expect(128 + 22, 16, Color.BLUE)
     expect(128 + 32, 56, Color.TRANSPARENT)
+
+    val probe = StatusProjection()
+    val paint = CanvasPrimitives(density, TextMeasurer(density), ExactVectorRenderer(context.assets), ExactThemeState())
+    val root = scene.nodes.getValue(1)
+    val badge = scene.nodes.getValue(18)
+    scene.readStatus(root, ByteBuffer.wrap(byteArrayOf(0x41)))
+    scene.readStatus(badge, ByteBuffer.wrap(byteArrayOf(0x40)))
+    fun light() = probe.resolve(scene, view, paint, px(16))
+    check(light() == true) // The rounded corner clips the whole badge.
+    badge.x = 28f
+    check(light() == false)
+    root.flags = FLAG_SCROLLS
+    // Supply only the height sample normally delivered by the native gesture engine.
+    fun field(owner: Any, name: String) =
+        owner.javaClass.getDeclaredField(name).apply { isAccessible = true }.get(owner)
+    val gestures = checkNotNull(field(view, "gestures"))
+    @Suppress("UNCHECKED_CAST")
+    val heights = field(gestures, "sheets") as MutableMap<Int, Int>
+    @Suppress("UNCHECKED_CAST")
+    val samples = field(gestures, "transforms") as MutableMap<Int, GestureController.TransformState>
+    samples[99] = GestureController.TransformState().apply { heightOverride = 0f }
+    for (id in listOf(root.id, badge.id)) {
+        heights[id] = 99
+        check(light() == (if (id == root.id) null else true)) { "Ignored height override on $id" }
+        heights.clear()
+    }
+    samples.clear()
+    root.scrollY = 12f
+    check(light() == true)
+    scene.removeStatus(root)
+    check(light() == null)
+
+    scene.roots = intArrayOf(1)
+    root.flags = 0
+    root.children = SceneNode.EMPTY_INTS
+    root.opacity = 0.5f
+    fun drawShadow(blur: Float, spread: Float = 0f, x: Float = 16f, y: Float = 0f, box: SceneNode = root) {
+        val stamp = ByteBuffer.allocate(21).put(0x80.toByte()).putFloat(x).putFloat(y)
+            .putFloat(blur).putFloat(spread).putInt(Color.RED)
+        stamp.flip()
+        with(scene) {
+            readShadow(box, stamp)
+            indexShadows(false)
+        }
+        pixels.eraseColor(Color.TRANSPARENT)
+        view.draw(Canvas(pixels))
+    }
+    drawShadow(0f)
+    expectPixel(32, 32, Color.TRANSPARENT)
+    expectPixel(72, 2, Color.TRANSPARENT)
+    fun shadowAlpha() = Color.alpha(pixels.getPixel(px(72), px(32)))
+    check(shadowAlpha() in 127..128) { "Shadow alpha was ${shadowAlpha()}" }
+    drawShadow(4f)
+    check(shadowAlpha() in 124..128) { "Blurred shadow alpha was ${shadowAlpha()}" }
+
+    // Fit the top radii to 56 and 8 before spreading. Only the small corner tapers.
+    root.opacity = 1f
+    root.radiusTL = 448f
+    root.radiusTR = 64f
+    root.radiusBL = 0f
+    root.radiusBR = 0f
+    drawShadow(0f, spread = 32f, x = 128f, y = 32f)
+    expectPixel(123, 27, Color.RED)
+    expectPixel(214, 10, Color.RED)
+    expectPixel(220, 4, Color.TRANSPARENT)
+
+    // The caster is beyond the usual 64 dp scroll margin. Its shadow is in the viewport.
+    scene.removeShadow(root)
+    root.radiusTL = 0f
+    root.radiusTR = 0f
+    root.children = intArrayOf(badge.id)
+    root.flags = FLAG_SCROLLS
+    root.scrollY = 0f
+    root.contentHeight = 160f
+    badge.y = 140f
+    drawShadow(0f, x = 0f, y = -128f, box = badge)
+    expectPixel(32, 16, Color.RED)
 
     val changing = SceneState().apply {
         roots = intArrayOf(1)
@@ -1071,8 +1210,10 @@ internal fun checkFieldScrolling(context: Context, sheet: Boolean = false) {
     check(port.scrollY == 0f)
     drag(-64, across = 96)
     check(port.scrollY == 0f)
+    // Only the travel beyond the touch slop scrolls.
+    val slopDp = ViewConfiguration.get(context).scaledTouchSlop / density
     drag(-64)
-    check(abs(port.scrollY - 64f) < 1f) { "A drag from the field moved the form by ${port.scrollY}" }
+    check(abs(port.scrollY - (64f - slopDp)) < 1f) { "A drag from the field moved the form by ${port.scrollY}" }
     drag(64)
     check(abs(port.scrollY) < 1f)
     port.height = 200f
@@ -1086,8 +1227,9 @@ internal fun checkFieldScrolling(context: Context, sheet: Boolean = false) {
             "Expected 20 dp below the ${height} dp editor at offset ${port.scrollY}"
         }
     }
+    val revealed = port.scrollY
     drag(32)
-    check(abs(port.scrollY - 76f) < 1f) { "Focus overrode a later drag" }
+    check(abs(revealed - port.scrollY - (32f - slopDp)) < 1f) { "Focus overrode a later drag" }
     fun tap(travel: Int, hold: SceneNode? = null) = with(Stroke(px(248).toFloat())) {
         send(MotionEvent.ACTION_DOWN, 0, 0)
         send(MotionEvent.ACTION_MOVE, 10, px(travel), returnToStart = true)

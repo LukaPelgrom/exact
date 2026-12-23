@@ -65,6 +65,7 @@ pub(crate) struct PublicationWork {
     pub(crate) handler_node_visits: std::cell::Cell<usize>,
     pub(crate) route_handler_visits: std::cell::Cell<usize>,
     pub(crate) route_binding_visits: std::cell::Cell<usize>,
+    pub(crate) url_subject_visits: std::cell::Cell<usize>,
     pub(crate) arm_emissions: std::cell::Cell<usize>,
     pub(crate) row_label_scans: std::cell::Cell<usize>,
     pub(crate) timer_guard_reads: std::cell::RefCell<std::collections::BTreeMap<String, usize>>,

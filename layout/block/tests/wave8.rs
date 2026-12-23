@@ -385,20 +385,22 @@ fn an_edited_table_cell_changes_the_intrinsic_width_of_its_parent() {
 fn the_fieldset_repositions_its_legend_when_only_text_alignment_changes() {
     let mut tree = SimpleTree::default();
     let root = tree.insert(None, block());
-    let legend = tree.insert(
-        Some(root),
-        BoxStyle {
-            part: Some(BoxPart::RenderedLegend),
-            ..common::sized(30., 10.)
-        },
-    );
+    let mut style = common::sized(30., 10.);
+    style.part = Some(BoxPart::RenderedLegend);
+    let legend = tree.insert(Some(root), style.clone());
     let mut job = new_session(tree);
-    for (text_align, x) in [
-        (TextAlign::Start, 0),
-        (TextAlign::Center, 35),
-        (TextAlign::Right, 70),
+    for (text_align, legacy, x) in [
+        (TextAlign::Start, false, 0),
+        (TextAlign::Center, false, 35),
+        (TextAlign::Right, false, 70),
+        (TextAlign::Right, true, 0),
+        (TextAlign::Right, false, 70),
     ] {
         job.begin_txn();
+        if style.grid_container.legacy_text_align != legacy {
+            style.grid_container.legacy_text_align = legacy;
+            job.txn_set_style(legend, style.clone());
+        }
         job.txn_set_text_style(
             legend,
             TextStyle {

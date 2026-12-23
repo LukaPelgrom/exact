@@ -2,7 +2,6 @@ package exact.android
 
 import android.content.Context
 import android.graphics.Canvas
-import android.graphics.Paint
 import android.graphics.RenderNode
 import exact.android.images.ImageStore
 import android.os.Build
@@ -378,7 +377,7 @@ class ExactCanvasView(
     fun onPredictiveBackCancelled() {
         if (!ExactPredictiveBack.ENABLED) return
         val pb = predictiveBack ?: return
-        val wasActive = pb.isActive
+        val wasActive = pb.isActive || (STATUS_BAR_STYLE && pb.holdsStatus)
         pbRender?.stepRunnable?.let { removeCallbacks(it) }
         if (pb.onCancelled(SystemClock.uptimeMillis())) {
             postOnAnimation(ensurePbRender().stepRunnable)
@@ -468,7 +467,7 @@ class ExactCanvasView(
     fun onPredictiveBackCallbackUnregistered() {
         if (!ExactPredictiveBack.ENABLED) return
         val pb = predictiveBack ?: return
-        val wasActive = pb.isActive
+        val wasActive = pb.isActive || (STATUS_BAR_STYLE && pb.holdsStatus)
         pb.onCallbackUnregistered()
         if (!pb.isActive) {
             clearCommitSafetyTimer()
@@ -489,7 +488,7 @@ class ExactCanvasView(
         pbRender?.discardExitSnapshot()
         swallowingTouchForPredictiveBack = false
         val pb = predictiveBack ?: return
-        val wasActive = pb.isActive
+        val wasActive = pb.isActive || (STATUS_BAR_STYLE && pb.holdsStatus)
         pb.resetImmediate(clearGestureFence)
         if (wasActive) {
             notifyPredictiveBackTransform()
@@ -635,10 +634,6 @@ class ExactCanvasView(
     var isAnnouncementSurfaceActive: () -> Boolean = { true }
     var videoAncestorCheck: ((Int) -> Boolean)? = null
     var videoPreLayerPunch: ((Canvas, SceneNode, Float, Float, Float, Float, Int, (Int) -> GestureController.TransformState?, (Canvas, SceneNode, Float, Float) -> Unit) -> Unit)? = null
-    private var clearVideoPaint: Paint? = null
-    private fun videoClearPaint(): Paint = clearVideoPaint ?: Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        xfermode = android.graphics.PorterDuffXfermode(android.graphics.PorterDuff.Mode.CLEAR)
-    }.also { clearVideoPaint = it }
 
     private var fullPageId = 0
     private var fullPageMount = 0L
@@ -666,6 +661,7 @@ class ExactCanvasView(
         if (gestures.isAnimating()) ax.markGeometryStale()
         val onlyRoot = renderRootOverride
         val pb = if (ExactPredictiveBack.ENABLED && onlyRoot == 0) predictiveBack else null
+        if (STATUS_BAR_STYLE && onlyRoot == 0 && pb?.holdsStatus != true) scene.applyStatus(this, primitives)
         drawPbFrame = when {
             pb == null || !pb.isActive -> null
             pb.outgoingNodeId != 0 && outgoingHasRenderConflict(pb) -> {
@@ -785,6 +781,7 @@ class ExactCanvasView(
             (scene.scrollAncestors.isEmpty() || !scene.scrollAncestors.contains(node.id)) &&
             (scene.gestureAncestors.isEmpty() || !scene.gestureAncestors.contains(node.id)) &&
             !scene.isOverflowAncestor(node.id) &&
+            (!BOX_SHADOWS || !scene.shadowBranch(node)) &&
             (pb == null || !pb.isBypassCacheNode(node.id)) &&
             !isOverlayLeaf &&
             node.kind != KIND_SVG &&
@@ -870,7 +867,7 @@ class ExactCanvasView(
                     if (hasVideoDescendant) invokePreLayerPunch(videoPreLayerPunch, canvas, node, wPx, hPx)
                     if (hasNativeViewDescendant) invokePreLayerPunch(nativeViewPreLayerPunch, canvas, node, wPx, hPx)
                 }
-                canvas.saveLayerAlpha(0f, 0f, wPx, hPx, (gt.opacity * 255f).roundToInt().coerceIn(0, 255))
+                primitives.saveLayer(canvas, scene, node, wPx, hPx, gt.opacity)
             }
         } else {
             canvas.translate(xPx, yPx)
@@ -892,12 +889,12 @@ class ExactCanvasView(
         if (EXACT_NATIVE_VIEWS_ENABLED && node.kind == KIND_NATIVE_VIEW) {
             val s = nativeViewPunchClipOut?.invoke(canvas, node.id, density, wPx, hPx) ?: PUNCH_SKIP_HIDDEN
             if (s == PUNCH_SKIP_HIDDEN) return
-            primitives.punchClearShape(canvas, videoClearPaint(), node, wPx, hPx)
+            primitives.punchClearShape(canvas, node, wPx, hPx)
             if (s >= 0) canvas.restoreToCount(s)
             return
         }
         if (EXACT_NATIVE_VIEWS_ENABLED && node.kind == KIND_VIDEO && videoVisibleCheck?.invoke(node.id) == false) return
-        primitives.punchClearShape(canvas, videoClearPaint(), node, wPx, hPx)
+        primitives.punchClearShape(canvas, node, wPx, hPx)
     }
 
     private fun drawNodeBody(
@@ -925,12 +922,13 @@ class ExactCanvasView(
                 if (hasVideoDescendant) invokePreLayerPunch(videoPreLayerPunch, canvas, node, wPx, hPx)
                 if (hasNativeViewDescendant) invokePreLayerPunch(nativeViewPreLayerPunch, canvas, node, wPx, hPx)
             }
-            canvas.saveLayerAlpha(0f, 0f, wPx, hPx, (node.opacity * 255f).roundToInt().coerceIn(0, 255))
+            primitives.saveLayer(canvas, scene, node, wPx, hPx, node.opacity)
         } else {
             -1
         }
 
         val hasRadius = node.radiusTL > 0f || node.radiusTR > 0f || node.radiusBR > 0f || node.radiusBL > 0f
+        if (BOX_SHADOWS) scene.drawShadow(canvas, primitives, node, wPx, hPx, if (isOverlayLeaf) gestures else null)
         val shouldPunch = !suppressVideoPunch && wPx > 0f && hPx > 0f &&
             ((node.kind == KIND_VIDEO && renderRootOverride == 0) ||
                 (nativeViewsEnabled && node.kind == KIND_NATIVE_VIEW))
@@ -979,10 +977,11 @@ class ExactCanvasView(
                 val scrollX = node.scrollX
                 val scrollY = scene.shownScrollY(node)
                 target.translate(-(scrollX * density).roundToInt().toFloat(), -(scrollY * density).roundToInt().toFloat())
-                val visLeft = scrollX - 64f
-                val visRight = scrollX + node.shownWidth + 64f
-                val visTop = scrollY - 64f
-                val visBottom = scrollY + hPx / density + 64f
+                val margin = if (BOX_SHADOWS) maxOf(64f, scene.shadowOutset) else 64f
+                val visLeft = scrollX - margin
+                val visRight = scrollX + node.shownWidth + margin
+                val visTop = scrollY - margin
+                val visBottom = scrollY + hPx / density + margin
                 drawChildren(
                     target, node.children, canCache = true, cacheDepth = 0,
                     clipLeftDp = visLeft, clipRightDp = visRight,

@@ -57,6 +57,7 @@ unsafe fn exercise(desktop: &HSTRING) -> Result<()> {
     };
     let (reading, pid) = start("/read/navigation")?;
     let root = until("reading list", || find(pid));
+    assert!(GetMenu(root).is_invalid());
     assert!(FindWindowExW(Some(root), None, w!("ExactField"), None).is_err());
     close("Reading list", reading, root, true)?;
 
@@ -141,6 +142,128 @@ unsafe fn exercise(desktop: &HSTRING) -> Result<()> {
     }
     close("Letter", draft, root, true)?;
     assert!(value.CurrentValue().is_err());
+
+    let menu = include_str!("../../contact.contract").replace(
+        "press=review",
+        r#"-exact-menu="file" aria-keyshortcuts="Mod+S" press=review"#,
+    );
+    let menu = menu.replace(
+        "reviewed = guests",
+        r#"reviewed = reviewed == "" ? "7" : """#,
+    );
+    let menu = format!(
+        r#"{menu}
+        button "Review again" -exact-menu="edit" aria-keyshortcuts="Control+Y" press=review
+        button "Zoom" -exact-menu="view" press=review
+        button "About" -exact-menu="about" press=review
+"#
+    );
+    fs::write(&fixture.0, encode(&menu)).unwrap();
+    let (app, pid) = start("/")?;
+    let root = until("menu form", || find(pid));
+    let bar = until("native menu bar", || {
+        let bar = GetMenu(root);
+        (!bar.is_invalid()).then_some(bar)
+    });
+    assert_eq!(GetMenuItemCount(Some(bar)), 4);
+    let all = client.CreateTrueCondition()?;
+    let children = client
+        .ElementFromHandle(root)?
+        .FindAll(TreeScope_Children, &all)?;
+    let mut names = Vec::new();
+    for i in 0..children.Length()? {
+        let child = children.GetElement(i)?;
+        if child.CurrentControlType()? == UIA_MenuBarControlTypeId {
+            let items = child.FindAll(TreeScope_Children, &all)?;
+            for j in 0..items.Length()? {
+                let item = items.GetElement(j)?;
+                if item.CurrentControlType()? == UIA_MenuItemControlTypeId {
+                    names.push(item.CurrentName()?.to_string());
+                }
+            }
+        }
+    }
+    assert!(
+        names.ends_with(&["File".into(), "Edit".into(), "View".into(), "Help".into()]),
+        "{names:?}"
+    );
+    let file = GetSubMenu(bar, 0);
+    let edit = GetSubMenu(bar, 1);
+    assert_eq!(GetMenuItemCount(Some(edit)), 6);
+    assert_ne!(GetMenuState(edit, WM_COPY, MF_BYCOMMAND), u32::MAX);
+    let mut text = [0; 80];
+    let n = GetMenuStringW(file, 0, Some(&mut text), MF_BYPOSITION);
+    assert_eq!(
+        String::from_utf16_lossy(&text[..n as usize]),
+        "&Review\tCtrl+S"
+    );
+    let input = until("menu editor", || {
+        FindWindowExW(Some(root), None, w!("ExactField"), None).ok()
+    });
+    focused(root, input);
+    assert!(FindWindowExW(Some(root), None, w!("Button"), None).is_err());
+    let editor = client.ElementFromHandle(input)?;
+    let value: IUIAutomationValuePattern = editor.GetCurrentPatternAs(UIA_ValuePatternId)?;
+    value.SetValue(&"test".into())?;
+    let range: IUIAutomationTextPattern = editor.GetCurrentPatternAs(UIA_TextPatternId)?;
+    let command = |id| SendMessageW(root, WM_COMMAND, Some(WPARAM(id as usize)), Some(LPARAM(0)));
+    let init = || {
+        SendMessageW(
+            root,
+            WM_INITMENUPOPUP,
+            Some(WPARAM(edit.0 as usize)),
+            Some(LPARAM(1)),
+        )
+    };
+    init();
+    command(GetMenuItemID(edit, 4));
+    assert_eq!(
+        range
+            .GetSelection()?
+            .GetElement(0)?
+            .GetText(-1)?
+            .to_string(),
+        "test"
+    );
+    init();
+    value.SetValue(&"new".into())?;
+    command(GetMenuItemID(edit, 0));
+    assert_eq!(value.CurrentValue()?.to_string(), "new");
+    init();
+    command(GetMenuItemID(edit, 0));
+    assert_eq!(value.CurrentValue()?.to_string(), "test");
+    let sample = sampler(root)?;
+    let heading = || sample(root, 22, 18);
+    let draft = until("draft heading", || {
+        let ink = heading();
+        ink.iter().any(|p| *p != ink[0]).then_some(ink)
+    });
+    command(GetMenuItemID(file, 0));
+    until("File command shows review", || {
+        (heading() != draft).then_some(())
+    });
+
+    // Share only the private desktop's input queue. No system keystrokes.
+    focused(root, input);
+    let current = GetCurrentThreadId();
+    let target = GetWindowThreadProcessId(root, None);
+    AttachThreadInput(current, target, true).ok()?;
+    let mut keys = [0; 256];
+    GetKeyboardState(&mut keys)?;
+    let saved = keys;
+    keys[VK_CONTROL.0 as usize] = 0x80;
+    SetKeyboardState(&keys)?;
+    key(root, input, WM_KEYDOWN, VK_Y, 1)?;
+    until("Ctrl+Y redoes the focused edit", || {
+        (value.CurrentValue().ok()?.to_string() == "new").then_some(())
+    });
+    key(root, input, WM_KEYDOWN, VK_S, 1)?;
+    until("Ctrl+S restores draft", || {
+        (heading() == draft).then_some(())
+    });
+    SetKeyboardState(&saved)?;
+    AttachThreadInput(current, target, false).ok()?;
+    close("menu form", app, root, true)?;
 
     fs::write(&fixture.0, encode(include_str!("../../journal.contract"))).unwrap();
     let (journal, pid) = start("/stop/Bay")?;

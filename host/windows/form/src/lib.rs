@@ -63,7 +63,28 @@ impl Label {
     }
 }
 
+/// A button that the window lists in its menu bar instead of on the page.
+#[cfg(feature = "apps")]
+pub struct MenuItem {
+    pub id: ButtonId,
+    pub placement: String,
+    pub title: String,
+    /// The letter that runs the command together with Control.
+    pub key: Option<u8>,
+}
+
+#[cfg(feature = "apps")]
+pub type Menu = Arc<[MenuItem]>;
+
+#[cfg(feature = "apps")]
+struct Listed {
+    menu: Menu,
+    nodes: std::collections::BTreeSet<u32>,
+}
+
 pub struct Page {
+    #[cfg(feature = "apps")]
+    pub menu: Option<Menu>,
     pub painted: Painted,
     pub content_height: i32,
     pub fields: Vec<Face>,
@@ -146,6 +167,8 @@ pub struct Form {
     measure: exact_windows::LabelMeasurer,
     fields: Vec<Mount>,
     buttons: Vec<(ButtonId, usize, u64)>,
+    #[cfg(feature = "apps")]
+    listed: Option<Box<Listed>>,
     conditional: bool,
     mounted: Option<u64>,
     shown: Option<u64>,
@@ -169,6 +192,28 @@ impl FormPlan {
         for name in self.computed_inputs {
             admit::check_input(host.root_string(&name).ok_or("expected a string state")?)?;
         }
+        // Admission allows only literal placements, captions and shortcuts,
+        // so the commands of the first frame stay right.
+        #[cfg(feature = "apps")]
+        let listed = self.menu.then(|| {
+            let session = host.snapshot().header.session;
+            let placed = host.commands(admit::shortcut).into_iter();
+            let menu: Menu = placed
+                .filter(|command| !command.placement.is_empty())
+                .map(|command| MenuItem {
+                    id: ButtonId {
+                        session,
+                        generation: command.generation,
+                        node: command.node,
+                    },
+                    placement: command.placement,
+                    title: command.title,
+                    key: command.keys.first().copied(),
+                })
+                .collect();
+            let nodes = menu.iter().map(|item| item.id.node).collect();
+            Box::new(Listed { menu, nodes })
+        });
         let mut form = Form {
             host,
             #[cfg(feature = "documents")]
@@ -177,6 +222,8 @@ impl FormPlan {
             measure,
             fields: Vec::new(),
             buttons: Vec::new(),
+            #[cfg(feature = "apps")]
+            listed,
             conditional,
             mounted: None,
             shown: None,
@@ -184,7 +231,9 @@ impl FormPlan {
             text_scale: 1.,
         };
         form.refresh()?;
-        if !conditional && (form.fields.len() != self.fields || form.buttons.len() != self.buttons)
+        let listed = form.listed().count();
+        if !conditional
+            && (form.fields.len() != self.fields || form.buttons.len() + listed != self.buttons)
         {
             return Err("make every field and button visible at startup".into());
         }
@@ -193,6 +242,28 @@ impl FormPlan {
 }
 
 impl Form {
+    /// The buttons that the window lists in its menu bar.
+    fn listed(&self) -> impl Iterator<Item = ButtonId> + '_ {
+        #[cfg(feature = "apps")]
+        return self
+            .listed
+            .iter()
+            .flat_map(|listed| listed.menu.iter().map(|item| item.id));
+        #[cfg(not(feature = "apps"))]
+        std::iter::empty()
+    }
+
+    /// Whether this button is in the menu bar and not on the page.
+    fn in_menu(&self, _node: u32) -> bool {
+        #[cfg(feature = "apps")]
+        return self
+            .listed
+            .as_ref()
+            .is_some_and(|listed| listed.nodes.contains(&_node));
+        #[cfg(not(feature = "apps"))]
+        false
+    }
+
     fn refresh(&mut self) -> Result<(), String> {
         let host = &self.host;
         let snap = host.snapshot();
@@ -207,7 +278,7 @@ impl Form {
         let mut buttons = Vec::new();
         for node in snap.reading_order() {
             let row = snap.item(node).unwrap().node;
-            if Kind::of(row.kind) == Some(Kind::Button) {
+            if Kind::of(row.kind) == Some(Kind::Button) && !self.in_menu(node) {
                 let id = ButtonId {
                     session: header.session,
                     generation: row.generation,
@@ -327,10 +398,11 @@ impl Form {
 
     pub fn accepts_button(&self, id: ButtonId, displayed: u64) -> bool {
         self.shown.is_some_and(|shown| displayed <= shown)
-            && self
+            && (self
                 .buttons
                 .iter()
                 .any(|&(button, _, since)| button == id && since <= displayed)
+                || self.listed().any(|listed| listed == id))
             && (!self.conditional || self.host.live_generation(id.node) == Some(id.generation))
     }
 
@@ -430,6 +502,7 @@ impl Form {
         let mut mounts = self.fields.iter();
         let controls = |node, kind, area| {
             match kind {
+                Kind::Button if self.in_menu(node) => (),
                 Kind::Button => buttons.push(Button {
                     id: ButtonId {
                         session: snap.header.session,
@@ -492,6 +565,15 @@ impl Form {
         let painted = self
             .host
             .stage_native(Vec::new(), &mut faces, |_| Default::default());
+        #[cfg(feature = "apps")]
+        let painted = {
+            let mut painted = painted;
+            if let Some(listed) = &self.listed {
+                let controls = &mut painted.controls;
+                controls.retain(|control| !listed.nodes.contains(&control.node));
+            }
+            painted
+        };
         if fields.len() != self.fields.len()
             || fields.iter().zip(&self.fields).any(|(f, m)| {
                 f.field != m.field
@@ -558,6 +640,8 @@ impl Form {
             }
         }
         Ok(Page {
+            #[cfg(feature = "apps")]
+            menu: self.listed.as_ref().map(|listed| listed.menu.clone()),
             content_height,
             painted,
             fields,

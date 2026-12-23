@@ -70,6 +70,8 @@ fn solve_simple_flex_items(
     let mut n = 0usize;
     // An item to lay out once its siblings are measured.
     let mut grower = None;
+    // Whether a definite height would leave every item as it is laid out here.
+    let mut proved = true;
 
     for &ch in kids {
         let cinfo = tree.node_info(ch);
@@ -265,6 +267,8 @@ fn solve_simple_flex_items(
                 min_content_main =
                     ratio_minimum(r, cs, edges, a, cross_known, min[b], max, size[a]);
             }
+            // A height given to the row later gives the box its width, or its least width.
+            proved &= a != 0 || !stretch || opt_base.is_some() && !automatic_min;
         }
         it.set_needs_auto_min(
             automatic_min && (has_kids || (leaf_src.is_some() && opt_base.is_some())),
@@ -921,7 +925,6 @@ fn solve_simple_flex_items(
     let mut placed = PlacedChildren::with_hint(ctx.arena, n + m.abs_count);
     let mut bounds = ScrollContent::default();
     let mut baselines = Baselines::default();
-    let mut proved = true;
     let mut can_bookmark = cold.recording_obs() && patch::can_bookmark_flex_column(s, m, inner[1]);
     let [m_before, m_after] = [[3, 1], [0, 2], [1, 3], [2, 0]][a + 2 * usize::from(reversed)];
     let [c_before, c_after] = if b == 0 { [3, 1] } else { [0, 2] };
@@ -1110,11 +1113,6 @@ fn solve_simple_flex_items(
                 );
             }
             proved &= child_proof != HeightProof::Unproved;
-            // A height given to the row later gives such a box its width.
-            if a == 0 && it.has_ratio() && it.stretch() && !it.basis_definite() {
-                cold_path();
-                proved = false;
-            }
             if can_bookmark {
                 cold_path();
                 can_bookmark = patch::flex_item_bookmark_ok(

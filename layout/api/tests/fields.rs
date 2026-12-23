@@ -85,9 +85,35 @@ fn exclusion(arena: &FragmentArena, v: i32) -> ExclusionSpaceId {
                 },
             }]
             .into(),
+            bands_from: None,
         })
         .unwrap()
 }
+
+#[test]
+fn a_band_query_changes_the_exclusion_key_and_its_canonical_bytes() {
+    let arena = FragmentArena::default();
+    let cleared = exclusion(&arena, 5);
+    let tested = |top| {
+        let mut space = arena.exclusions(cleared);
+        space.bands_from = Some(top);
+        arena.intern_exclusions(space).unwrap()
+    };
+    let at = tested(LayoutUnit::MIN);
+    let below = tested(u(0));
+    let bytes = |id| {
+        let root = arena.insert(Fragment {
+            exclusions_out: Some(id),
+            ..Default::default()
+        });
+        canonicalize_fragment_tree(&arena, root).to_bytes()
+    };
+    for (a, b) in [(cleared, at), (cleared, below), (at, below)] {
+        assert_ne!(a, b);
+        assert_ne!(bytes(a), bytes(b));
+    }
+}
+
 #[test]
 fn all_fragment_fields_survive_canonical_serialization() {
     let arena = FragmentArena::default();

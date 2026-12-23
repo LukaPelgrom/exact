@@ -212,17 +212,6 @@ pub fn clear_name(value: ClearSide) -> &'static str {
     }
 }
 
-pub fn align_name(value: TextAlign) -> &'static str {
-    match value {
-        TextAlign::End => "end",
-        TextAlign::Left => "left",
-        TextAlign::Right => "right",
-        TextAlign::Center => "center",
-        TextAlign::Justify => "justify",
-        _ => "start",
-    }
-}
-
 pub fn bidi_name(value: UnicodeBidi) -> &'static str {
     match value {
         UnicodeBidi::Embed => "embed",

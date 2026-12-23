@@ -148,8 +148,38 @@ pub(crate) fn slots<'a>(plan: &'a Plan) -> &'a BTreeSet<u32> {
         eligible
     })
 }
+/// Whether the script updates leaves. The pages of a split share the answer.
 pub(crate) fn enabled(plan: &Plan) -> bool {
-    !crate::viewport_list::enabled(plan) && crate::bindings::scoped(plan) && !slots(plan).is_empty()
+    !crate::viewport_list::enabled(plan)
+        && crate::bindings::scoped(plan)
+        && !row_slots(plan).is_empty()
+}
+/// Whether the rows of this view leave a slot to its leaves. A view that gets leaf updates only
+/// because another page needs them still redraws its rows.
+pub(crate) fn left_to_leaves(plan: &Plan, slot: u32) -> bool {
+    enabled(plan)
+        && plan.facts.own_instances.get().is_none_or(|own| *own)
+        && row_slots(plan).contains(&slot)
+}
+/// The slots that some page leaves to its leaves. A row that several pages show must be a leaf on
+/// all of them or on none. If one of them would redraw it, the slots of such rows stay out.
+fn row_slots<'a>(plan: &'a Plan) -> &'a BTreeSet<u32> {
+    plan.facts.leaf_row_slots.get_or_init(|| {
+        let mut left = slots(plan).clone();
+        let agree = |plan| {
+            crate::bindings::app_needs_instances(plan) || crate::regions::every_page_lists(plan)
+        };
+        if plan.facts.tx_split && !left.is_empty() && !agree(plan) {
+            let shared = plan.nodes.iter();
+            for node in shared.filter(|node| !crate::regions::one_page(plan, node.arm)) {
+                for binding in crate::plan::bindings(plan, &node) {
+                    let read = active::access(plan, binding.expr, Opcode::LoadSlot);
+                    left.retain(|slot| !read.contains(slot));
+                }
+            }
+        }
+        left
+    })
 }
 pub(crate) fn indices(plan: &Plan, codes: &[exact_plan::Code]) -> Vec<usize> {
     if !enabled(plan) {
@@ -159,11 +189,11 @@ pub(crate) fn indices(plan: &Plan, codes: &[exact_plan::Code]) -> Vec<usize> {
         .iter()
         .flat_map(|code| active::access(plan, *code, Opcode::LoadSlot))
         .collect::<BTreeSet<_>>();
-    slots(plan)
-        .intersection(&read)
+    read.into_iter()
+        .filter(|id| left_to_leaves(plan, *id))
         .map(|id| {
             crate::resource::slots(plan)
-                .binary_search(id)
+                .binary_search(&id)
                 .expect("a read scalar is reached")
         })
         .collect()
@@ -232,7 +262,7 @@ pub(crate) fn runtime(plan: &Plan, bindings: String) -> Result<String, String> {
     }
     let reached = crate::resource::slots(plan);
     let inputs = crate::resource::comma(
-        slots(plan)
+        row_slots(plan)
             .iter()
             .map(|id| reached.binary_search(id).unwrap()),
     );

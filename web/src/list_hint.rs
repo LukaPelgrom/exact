@@ -272,7 +272,7 @@ fn declared_row_length(plan: &Plan, row: &NodesRow) -> Option<String> {
     None
 }
 
-fn literal_length(plan: &Plan, code: Code, id: StyleId) -> Option<String> {
+pub(crate) fn literal_length(plan: &Plan, code: Code, id: StyleId) -> Option<String> {
     let value = style_literal(plan, code)?;
     let sv = match &value {
         Value::Number(n) if n.is_finite() && *n >= 0.0 => StyleValue::Number(*n),

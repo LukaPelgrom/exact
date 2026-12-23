@@ -327,8 +327,8 @@ pub(super) fn inline_derive(
 ) -> Checked<Entry> {
     let d = &plan.derives[id as usize];
     let option = plan.type_(d.ty).kind == exact_plan::TypeKind::Option;
-    if let Some(cache) = &scope.proof_derives {
-        return super::analysis::proof_read(plan, scope, cache, id, option);
+    if let Some(kind) = scope.proof_kind {
+        return super::analysis::proof_read(plan, scope, kind, id, option);
     }
     let owner = scope.owner(plan, d.owner)?;
     let mut value = super::lower_checked(plan, d.body, &owner, errors, traps, None)?;

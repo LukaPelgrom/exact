@@ -266,11 +266,21 @@ fn a_legend_keeps_its_selector_position_and_logical_padding() {
 
 #[test]
 fn rendered_legend_alignment_uses_its_text_alignment() {
-    for (align, x) in [("start", 50), ("center", 60), ("right", 70), ("end", 50)] {
+    for (direction, align, x) in [
+        ("ltr", "start", 50),
+        ("ltr", "center", 60),
+        ("ltr", "right", 70),
+        ("ltr", "end", 50),
+        ("ltr", "-webkit-center", 50),
+        ("ltr", "-webkit-right", 50),
+        ("rtl", "-webkit-left", 286),
+        ("rtl", "-webkit-center", 286),
+    ] {
         let page = format!(
             r#"<style>
-            #t {{display:flex;align-items:baseline;position:relative;line-height:0}}
-            fieldset {{margin:0;padding:10px;border:10px solid;font-size:44px;text-align:{align}}}
+            #t {{display:flex;width:360px;direction:{direction};align-items:baseline;position:relative;line-height:0}}
+            fieldset {{margin:0;padding:10px;border:10px solid;font-size:44px}}
+            fieldset {{text-align:{align}}}
             span {{display:inline-block;width:1em;height:1em}}
             </style><div id="t">
             <div style="font-size:30px"><span></span></div>
@@ -278,6 +288,10 @@ fn rendered_legend_alignment_uses_its_text_alignment() {
                 <span></span></legend><span></span></fieldset></div>"#
         );
         admit(&page, CHECK);
+        admit(
+            &page.replace("fieldset {text-align:", "legend {text-align:"),
+            CHECK,
+        );
     }
 }
 

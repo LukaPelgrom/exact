@@ -38,7 +38,7 @@ component App
 }
 
 fn containment(source: &str, row_style: &str) -> String {
-    events::replace_once(source, row_style, &format!("min-height=0 {row_style}")).unwrap()
+    events::replace_once(source, row_style, &format!("min-height=\"0%\" {row_style}")).unwrap()
 }
 
 fn reach_document(source: &str) -> String {

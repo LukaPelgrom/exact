@@ -621,6 +621,94 @@ fn seeded_native_bundle_limit_precedes_dependency_admission() {
     assert!(err.message.contains(dep), "{err}");
 }
 
+/// The stand-in bundler reports each output that a build must refuse. The first case builds, so
+/// a refusal comes from the output it names.
+#[test]
+fn seeded_bundler_output_must_match_the_contract() {
+    let app = tempfile::tempdir().unwrap();
+    fs::write(app.path().join("app.ts"), "export function run() {}").unwrap();
+    let tools = fixture_tools(app.path());
+    let req = BuildRequest {
+        app_dir: app.path(),
+        entry_file: "app.ts",
+        contract_dts: "",
+        expected_sources: &["run".into()],
+        dep_root: None,
+        grants: Default::default(),
+        mode: BuildMode::Development {
+            skip_typecheck: true,
+        },
+    };
+    let build = |failed: bool, exports: &[&str], imports: &[&str], extra: &str| {
+        build_with_output(&tools, &req, &|cmd| {
+            let bundling = cmd.get_args().any(|arg| arg == "--bundle");
+            if bundling {
+                let stage = cmd.get_current_dir().unwrap();
+                let code = "function run() { return 1; }\nexport { run };\n";
+                fs::write(stage.join("app.bundle.mjs"), code)?;
+                let map = simple_sourcemap(&["app.ts"], &[Some(0), Some(0)]);
+                fs::write(stage.join("app.bundle.mjs.map"), map)?;
+                let imports: Vec<_> = imports
+                    .iter()
+                    .map(|path| serde_json::json!({"path": path, "external": true}))
+                    .collect();
+                let mut meta = serde_json::json!({
+                    "inputs": {"app.ts": {}},
+                    "outputs": {
+                        "app.bundle.mjs": {"imports": imports, "exports": exports,
+                            "inputs": {"app.ts": {"bytesInOutput": 28}}},
+                        "app.bundle.mjs.map": {}
+                    }
+                });
+                if !extra.is_empty() {
+                    meta["outputs"][extra] = serde_json::json!({});
+                }
+                fs::write(stage.join("meta.json"), meta.to_string())?;
+            }
+            Ok(Output {
+                status: std::process::ExitStatus::from_raw(if bundling && failed { 1 } else { 0 }),
+                stdout: b"1.0.0\n".to_vec(),
+                stderr: b"Could not resolve \"exact:fs\"".to_vec(),
+            })
+        })
+    };
+    assert_eq!(
+        build(false, &["run"], &[], "").unwrap().manifest.exports,
+        ["run"]
+    );
+    for (refusal, code, text) in [
+        (
+            build(false, &[], &[], ""),
+            "contract-ts-exports",
+            "missing required export(s): run",
+        ),
+        (
+            build(false, &["run", "helper"], &[], ""),
+            "contract-ts-exports",
+            "exports undeclared export(s): helper",
+        ),
+        (
+            build(false, &["run"], &[], "app.bundle.css"),
+            "contract-ts-bundle",
+            "app.bundle.css",
+        ),
+        (
+            build(false, &["run"], &["exact:fs"], ""),
+            "contract-ts-bundle",
+            "forbidden external/dynamic imports: [\"exact:fs\"]",
+        ),
+        (
+            build(true, &["run"], &[], ""),
+            "contract-ts-bundle",
+            "Could not resolve \"exact:fs\"",
+        ),
+    ] {
+        let err = refusal.expect_err(text);
+        assert_eq!(err.code(), code, "{err}");
+        assert!(err.message.contains(text), "{err}");
+    }
+}
+
 #[test]
 fn seeded_sqlite_grant_stops_native_and_standalone_builds() {
     let source = r#"export const grants = "sqlite.open app:/data/probe.db";

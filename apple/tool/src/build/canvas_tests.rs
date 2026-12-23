@@ -319,3 +319,39 @@ pub extern "C" fn canvas_source() -> *const u8 { file!().as_ptr() }
             .any(|window| window == remapped));
     }
 }
+
+#[test]
+fn canvas_composition_uses_the_shown_native_entry() {
+    for handler in ["input=edit", "compositionend=finish"] {
+        let plan = contract::compile(&format!(
+            r#"component App:
+  state text = ""
+  action edit(value: string, e: InputEvent):
+    text = value
+  action finish(value: string):
+    text = value
+  view:
+    column:
+      canvas surface=rectangle(2) width=12 height=12
+      input value=text {handler} aria-label="Word"
+"#
+        ))
+        .unwrap();
+        let config = Configuration::for_plan(&plan);
+        assert!(
+            config
+                .swift_input_flags()
+                .any(|f| f.contains("CANVAS_FIELD_EVENTS")),
+            "{handler}"
+        );
+        assert!(config
+            .rust_flags(
+                Host::Standalone {
+                    ibex_carrier: false,
+                    app_http: false
+                },
+                false
+            )
+            .contains("exact_canvas_field_events"));
+    }
+}

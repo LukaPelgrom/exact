@@ -127,6 +127,7 @@ pub const CONTEXTUAL: &[(&str, &str)] = &[
         "`text`, plain text `input` or `textarea`",
     ),
     ("beforeinput", "plain text `input` or `textarea`"),
+    ("compositionend", "plain text `input` or `textarea`"),
     ("name", "`input type=\"radio\"` or `iframe`"),
     ("markup", "`text` or `textarea`"),
     ("-exact-lift-shape", "a draggable link"),

@@ -701,12 +701,12 @@ fn admit<const MOTION: bool, const DATA: bool>(app: &mut App, p: &Plan) -> Resul
         Some(Payload::Providers(_)) => providers::links(p),
         _ => desktop_links(),
     };
-    let admission = links.admit(p)?;
-    if !admission.missing.is_empty() {
-        return Err(format!(
-            "Linux engine does not admit {:?}",
-            admission.missing
-        ));
+    let missing = links.admit(p)?.missing;
+    if missing.contains_key("handlers.event.compositionend") {
+        return Err("Linux cannot report compositionend. Use submit instead.".into());
+    }
+    if !missing.is_empty() {
+        return Err(format!("Linux engine does not admit {missing:?}"));
     }
     if !p.modules.is_empty() && !linked {
         return Err("Linux needs native implementations of the app-owned modules. Use an entry without those packages on this host.".into());

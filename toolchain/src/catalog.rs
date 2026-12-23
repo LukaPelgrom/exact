@@ -12,7 +12,7 @@ use crate::local::{directory, read_confined_optional};
 use crate::release::{
     is_valid_semver_label, read_initial_root, signature_hex, unix_time, CommitRecord, ReleaseHead,
 };
-use crate::{digest, hex, refuse, Result, ALLOWED_PARTS, LIMIT};
+use crate::{digest, hex, optional_part, refuse, Result, LIMIT};
 #[cfg(unix)]
 use crate::{io, release::sync_after_replace};
 use exact_trust::{
@@ -1036,7 +1036,7 @@ fn parse_payload(text: &str, is_head: bool) -> Result<CatalogPage> {
                 let Some((sha, size_s)) = rest.split_once(':') else {
                     return Err(refuse("toolchain.trust-invalid", "malformed part pin"));
                 };
-                if !ALLOWED_PARTS.contains(&name) || !hex(sha, 64) {
+                if optional_part(name).is_none() || !hex(sha, 64) {
                     return Err(refuse("toolchain.trust-invalid", "invalid part pin"));
                 }
                 let archive_bytes = parse_u64_strict(size_s, "part archive_bytes")?;

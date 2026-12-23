@@ -90,6 +90,7 @@ pub(crate) fn markdown_menu(plan: &Plan) -> bool {
         }
         handles(plan, &node, EventKind::Input)
             || handles(plan, &node, EventKind::Change)
+            || handles(plan, &node, EventKind::Compositionend)
             || prop(PropId::Value)
                 .is_none_or(|b| exact_plan::is_literal(plan, &plan.code_at(b.expr)))
     })

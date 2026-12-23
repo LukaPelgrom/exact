@@ -99,6 +99,27 @@ fn label_bound(label: &str) -> Option<LayoutUnit> {
     Some(width)
 }
 
+pub(super) fn insert_anonymous(
+    tree: &mut SimpleTree,
+    parent: NodeKey,
+    display: Display,
+) -> NodeKey {
+    let source = tree.style(parent);
+    let mut style = BoxStyle {
+        display,
+        writing: source.writing,
+        text_orientation: source.text_orientation,
+        ..Default::default()
+    };
+    style.grid_container.legacy_text_align = source.grid_container.legacy_text_align;
+    let mut text = tree.text_style(parent).clone();
+    text.vertical_align = VerticalAlign::Baseline;
+    text.unicode_bidi = UnicodeBidi::Normal;
+    let key = tree.insert(Some(parent), style);
+    tree.set_text_style(key, text);
+    key
+}
+
 impl Build<'_, '_, '_> {
     pub(super) fn insert_before_box(&mut self, index: usize, parent: NodeKey) {
         if let Some((before, _)) = &self.before_boxes[index] {

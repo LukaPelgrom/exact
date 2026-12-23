@@ -120,7 +120,7 @@ function routeRestore(){let node=routeNode(current().focus,current().focusVisit,
 
 function instrument(source, id, profile, archived, seed) {
   if (archived) {
-    const start = id === 'scalar' ? 'const routeRoot=' : 'function routeShape(value)';
+    const start = id === 'scalar' ? 'const routeTop=' : 'function routeShape(value)';
     source = once(source, new RegExp(RegExp.escape(start) + '[\\s\\S]+?(?=let s0=)'), legacy(id, profile));
     if (id === 'scalar') {
       // The old visit runtime took the stamp's values directly and queried the native target.

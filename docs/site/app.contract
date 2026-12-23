@@ -47,6 +47,7 @@ routes nav:
   docsModulesInstallADeviceModule "/docs/modules/install-a-device-module" render=build
   docsModulesPortALabelScanner "/docs/modules/port-a-label-scanner" render=build
   docsModulesKeepFilesBetweenLaunches "/docs/modules/keep-files-between-launches" render=build
+  docsModulesSendABatchToSupabaseOnAndroid "/docs/modules/send-a-batch-to-supabase-on-android" render=build
   docsModulesTellARefreshFromARelaunch "/docs/modules/tell-a-refresh-from-a-relaunch" render=build
   docsModulesChooseThePublicInterface "/docs/modules/choose-the-public-interface" render=build
   docsModulesCancelAThumbnailReadWhenItsKeyChanges "/docs/modules/cancel-a-thumbnail-read-when-its-key-changes" render=build

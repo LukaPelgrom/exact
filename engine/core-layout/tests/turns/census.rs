@@ -101,7 +101,7 @@ const PLACES: &[(&str, Place, &[&str])] = &[
         Read,
         &[
             "get",
-            "given_sizes",
+            "with_space",
             "borrow",
             "with",
             "contains",
@@ -128,7 +128,7 @@ const PLACES: &[(&str, Place, &[&str])] = &[
             "insert_childless",
             "read_child",
             "holds_overflow",
-            "reuse_child_if_matches",
+            "reuse_child_at",
             "known",
             "set_natural_flag",
             "retain",

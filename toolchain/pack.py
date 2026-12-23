@@ -306,7 +306,7 @@ def build_web_bake(managed_rust, target, bootstrap, build, env):
     helper = products / target / BUILD_PROFILE / ("exact-web-bake" + suffix)
     return helper, libraries
 
-def pack(origin, hourly=False, external_parts=None, version=None, managed_rust=None):
+def pack(origin, hourly=False, external_parts=None, version=None, managed_rust=None, ts_tools=None):
     core_target, bootstrap_target = build_targets()
     executable, bootstrap = build_products(ROOT, core_target, bootstrap_target)
     build = ["cargo", "build", "--target-dir", str(ROOT / BUILD_DIRECTORY), "--locked", "--profile", BUILD_PROFILE]
@@ -345,6 +345,7 @@ def pack(origin, hourly=False, external_parts=None, version=None, managed_rust=N
             external_parts=external_parts,
             version=version,
             managed_rust=managed_rust,
+            ts_tools=ts_tools,
         )
 
 def stage_module_guide(core, tracked):
@@ -484,7 +485,23 @@ def stage_android(core, directory, commit):
             dest.parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(source, dest)
 
-def pack_staged(origin, stage, commit, core_target, executable, built_bootstrap, motion_module, external_parts=None, version=None, managed_rust=None, web_bake=None):
+def stage_typescript(stage, source, target):
+    # A developer cache can also contain node_modules and native build drivers.
+    suffix = ".exe" if target == WINDOWS_X64 else ""
+    for name in ("bin/esbuild", "lib/tsc"):
+        command = source / (name + suffix)
+        if not command.is_file():
+            raise SystemExit(f"toolchain.ts-tools-missing: install {name}{suffix} under {source}")
+        destination = stage / (name + suffix)
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy(command, destination, follow_symlinks=False)
+    for library in (source / "lib").glob("lib*.d.ts"):
+        shutil.copyfile(library, stage / "lib" / library.name, follow_symlinks=False)
+    if (source / "licenses").is_dir():
+        shutil.copytree(source / "licenses", stage / "licenses", symlinks=True)
+
+def pack_staged(origin, stage, commit, core_target, executable, built_bootstrap, motion_module,
+                external_parts=None, version=None, managed_rust=None, web_bake=None, ts_tools=None):
     bootstrap = stage / built_bootstrap.name
     shutil.copyfile(built_bootstrap, bootstrap)
     bootstrap.chmod(0o755)
@@ -561,6 +578,9 @@ def pack_staged(origin, stage, commit, core_target, executable, built_bootstrap,
             raise SystemExit("toolchain.not-reproducible: two packs of the same prepared tree differ")
         return first
     inputs = {"javascript": javascript, "browser": browser, "web-motion": motion}
+    if ts_tools is not None:
+        inputs["typescript"] = stage / "typescript"
+        stage_typescript(inputs["typescript"], Path(ts_tools), target)
     if kit := os.environ.get("EXACT_ANDROID_KIT"):
         inputs["android-builder"] = stage / "android-builder"
         if core_target == WINDOWS_X64:
@@ -660,10 +680,11 @@ def retain(origin, keep):
 
 def parse_cli(argv):
     hourly = False
-    usage = "Use pack.py (LOCAL_ORIGIN_DIRECTORY | --hourly) [--external-parts DIR] [--managed-rust DIR] [--version SEMVER]"
+    usage = "Use pack.py (LOCAL_ORIGIN_DIRECTORY | --hourly) [--external-parts DIR] [--managed-rust DIR] [--ts-tools DIR] [--version SEMVER]"
     options = {
         "--external-parts": os.environ.get("EXACT_TOOLCHAIN_EXTERNAL_PARTS") or None,
         "--managed-rust": os.environ.get("EXACT_TOOLCHAIN_MANAGED_RUST") or None,
+        "--ts-tools": os.environ.get("EXACT_TOOLCHAIN_TS_TOOLS") or None,
         "--version": None,
     }
     positional = []
@@ -684,10 +705,10 @@ def parse_cli(argv):
     if len(positional) != (0 if hourly else 1):
         raise SystemExit(usage)
     selected = os.environ.get("EXACT_TOOLCHAIN_PACK_ORIGIN") if hourly else positional[0]
-    return hourly, selected, options["--external-parts"], version, options["--managed-rust"]
+    return hourly, selected, {flag.removeprefix("--").replace("-", "_"): value for flag, value in options.items()}
 
 def main():
-    hourly, selected, external_parts, version, managed_rust = parse_cli(sys.argv[1:])
+    hourly, selected, options = parse_cli(sys.argv[1:])
     if not selected:
         raise SystemExit("toolchain.origin-missing: set EXACT_TOOLCHAIN_PACK_ORIGIN under your home directory")
     origin = Path(selected).resolve()
@@ -702,7 +723,7 @@ def main():
         raise SystemExit("toolchain.retention-invalid: set EXACT_TOOLCHAIN_KEEP to a positive integer")
     origin.mkdir(parents=True, exist_ok=True)
     with locked_origin(origin):
-        packed = pack(origin, hourly, external_parts=external_parts, version=version, managed_rust=managed_rust)
+        packed = pack(origin, hourly, **options)
         retain(origin, keep)
     print(json.dumps(packed, indent=2))
 

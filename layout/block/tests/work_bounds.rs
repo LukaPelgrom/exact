@@ -148,7 +148,10 @@ impl SolverFrame for RepeatedTraversal {
     }
 }
 
-fn seeded_registry(operation: Operation) -> SolverRegistry {
+fn registry_for(operation: Operation, seeded: bool) -> SolverRegistry {
+    if !seeded {
+        return registry();
+    }
     registry().with_configured_factory(move |question| {
         let factory = match (operation, question.solver) {
             (
@@ -274,11 +277,7 @@ fn positioned_replaced_auto_width_asks_only_for_the_layout() {
                 tree.set_measured_leaf(leaf, tree.epoch(leaf), Some(Rc::new(image)))
                     .unwrap();
             }
-            let mut factories = if seeded {
-                seeded_registry(operation)
-            } else {
-                registry()
-            };
+            let mut factories = registry_for(operation, seeded);
             factories.register_measured_leaves();
             let releases = LayoutReleases::default();
             let mut job = releases.job(1, 1, tree, factories);
@@ -317,11 +316,7 @@ fn flexed_ratio_cross_uses_the_existing_child_questions() {
                 );
                 tree.set_text(item, "XX XX".into());
             }
-            let factories = if seeded {
-                seeded_registry(operation)
-            } else {
-                registry()
-            };
+            let factories = registry_for(operation, seeded);
             let releases = LayoutReleases::default();
             let mut job = releases.job(1, 1, tree, factories);
             let (first, cold) = measure(&mut job, root, Solver::Flex, 500, operation);
@@ -392,11 +387,7 @@ fn cyclic_leaf_reads_inline_minimum_once_per_requested_leaf(preferred: bool) {
                 )
                 .unwrap();
             }
-            let mut factories = if seeded {
-                seeded_registry(operation)
-            } else {
-                registry()
-            };
+            let mut factories = registry_for(operation, seeded);
             factories.register_measured_leaves();
             let releases = LayoutReleases::default();
             let mut job = releases.job(1, 1, tree, factories);
@@ -433,11 +424,7 @@ fn line_overflow_has_constant_work_per_published_line() {
                     ..Default::default()
                 },
             );
-            let factories = if seeded {
-                seeded_registry(operation)
-            } else {
-                registry()
-            };
+            let factories = registry_for(operation, seeded);
             let releases = LayoutReleases::default();
             let mut job = releases.job(1, 1, tree, factories);
             for word in ["x", "y"] {
@@ -485,11 +472,7 @@ fn grid_ratio_column_review_bounds_the_work_of_each_turn() {
                     tree.insert(Some(item), sized(10., 70.))
                 })
                 .collect();
-            let factories = if seeded {
-                seeded_registry(operation)
-            } else {
-                registry()
-            };
+            let factories = registry_for(operation, seeded);
             let releases = LayoutReleases::default();
             let mut job = releases.job(1, 1, tree, factories);
             for size in [70, 90] {
@@ -548,11 +531,7 @@ fn capped_column_work(operation: Operation, align_items: AlignItems) {
             for _ in 1..n {
                 tree.insert(Some(columns), item.clone());
             }
-            let factories = if seeded {
-                seeded_registry(operation)
-            } else {
-                registry()
-            };
+            let factories = registry_for(operation, seeded);
             let releases = LayoutReleases::default();
             let mut job = releases.job(1, 1, tree, factories);
             for delta in [0, 10] {
@@ -586,6 +565,49 @@ fn capped_column_work(operation: Operation, align_items: AlignItems) {
 }
 
 #[test]
+fn wider_gaps_at_one_height_take_at_most_one_question_each() {
+    let operation = Operation::Clearance;
+    for n in [8, 64] {
+        for seeded in [false, true] {
+            let mut tree = SimpleTree::default();
+            let root = tree.insert(None, block());
+            let mut add = |side, clear, width, height| {
+                let mut style = sized(width, height);
+                style.float = side;
+                style.clear = clear;
+                tree.insert(Some(root), style);
+            };
+            add(FloatSide::Left, ClearSide::None, 20., (n + 2) as f32);
+            // The right edge recedes a pixel at a time above the box.
+            // Below it the floats restore those edges in reverse order.
+            for width in (1..=n).rev() {
+                add(FloatSide::Right, ClearSide::Right, width as f32, 1.);
+            }
+            for width in 1..=n {
+                add(FloatSide::Right, ClearSide::Both, width as f32, 1.);
+            }
+            add(FloatSide::Left, ClearSide::Both, 190., 1.);
+            let mut item = sized(40., 1.);
+            item.display = Display::FlowRoot;
+            item.margin[0] = LengthValue::Px((n + 1) as f32);
+            item.margin[3] = LengthValue::Px(160.);
+            tree.insert(Some(root), item);
+            let rules = registry_for(operation, seeded);
+            let mut job = LayoutReleases::default().into_job(1, 1, tree, rules);
+            let (id, work) = measure(&mut job, root, Solver::Block, 200, operation);
+            let fragment = job.arena().get(id);
+            let at = fragment.children.get(2 * n + 2).unwrap().offset;
+            assert_eq!([at.x, at.y], [px(160), px(n as i32 + 1)]);
+            println!("{n} narrowing floats, seed {seeded}, {work:?}");
+            // Each of the 2n + 2 floats needs one question. Only the
+            // widest of the n + 1 gaps can fit the box at its margin.
+            assert_eq!(work.questions <= 3 * n as u32 + 3, !seeded, "{work:?}");
+            assert!(work.peak_questions <= SLICE);
+        }
+    }
+}
+
+#[test]
 fn tentative_float_origins_do_not_restart_the_whole_margin_chain() {
     for depth in [8, 32] {
         for padding in [true, false] {
@@ -613,6 +635,40 @@ fn tentative_float_origins_do_not_restart_the_whole_margin_chain() {
             let (id, work) = measure(&mut job, root, Solver::Block, 100, Operation::Clearance);
             assert_eq!(job.arena().get(id).size.height, px((depth + 16).max(30)));
             assert!(work.questions <= 16 * depth as u32 + 16, "{work:?}");
+            assert!(work.peak_questions <= SLICE);
+        }
+    }
+}
+
+#[test]
+fn margin_probes_share_the_intrinsic_width_of_each_aligned_ancestor() {
+    let operation = Operation::Clearance;
+    for depth in [8, 32] {
+        for seeded in [false, true] {
+            let mut tree = SimpleTree::default();
+            let root = tree.insert(None, block());
+            let holder = tree.insert(Some(root), block());
+            let mut float = sized(50., 50.);
+            float.float = FloatSide::Left;
+            tree.insert(Some(holder), float);
+            let mut parent = holder;
+            for _ in 0..depth {
+                let mut style = block();
+                style.size[0] = LengthValue::Keyword(SizeKeyword::MaxContent);
+                style.margin[3] = LengthValue::Auto;
+                parent = tree.insert(Some(parent), style);
+            }
+            let mut inner = sized(30., 20.);
+            inner.display = Display::FlowRoot;
+            inner.margin[0] = LengthValue::Px(17.);
+            tree.insert(Some(parent), inner);
+            let factories = registry_for(operation, seeded);
+            let mut job = LayoutReleases::default().into_job(1, 1, tree, factories);
+            let (id, work) = measure(&mut job, root, Solver::Block, 200, operation);
+            let fragment = job.arena().get(id);
+            assert_eq!(fragment.children.get(0).unwrap().offset.y, px(17));
+            // Keep the same per-level allowance as a chain of ordinary blocks.
+            assert_eq!(work.questions <= 16 * depth + 16, !seeded, "{work:?}");
             assert!(work.peak_questions <= SLICE);
         }
     }
@@ -710,11 +766,7 @@ fn clearance_floor_uses_only_the_existing_block_questions() {
                 for _ in 1..k {
                     tree.insert(Some(holder), item(-31.));
                 }
-                let factories = if seeded {
-                    seeded_registry(operation)
-                } else {
-                    registry()
-                };
+                let factories = registry_for(operation, seeded);
                 let releases = LayoutReleases::default();
                 let mut job = releases.job(1, 1, tree, factories);
                 for edited in [false, true] {
@@ -812,11 +864,7 @@ fn intrinsic_growth_limit_work_follows_contributions() {
                 for _ in 1..n {
                     tree.insert(Some(root), item(54.));
                 }
-                let factories = if seeded {
-                    seeded_registry(operation)
-                } else {
-                    registry()
-                };
+                let factories = registry_for(operation, seeded);
                 let releases = LayoutReleases::default();
                 let mut job = releases.job(1, 1, tree, factories);
                 for edited in [false, true] {
@@ -927,11 +975,7 @@ fn scroll_geometry_visits_only_the_contributing_rectangles() {
                     );
                 }
                 let operation = Operation::ScrollRectangles;
-                let factories = if seeded {
-                    seeded_registry(operation)
-                } else {
-                    registry()
-                };
+                let factories = registry_for(operation, seeded);
                 let releases = LayoutReleases::default();
                 let mut job = releases.job(1, 1, tree, factories);
                 for edited in [false, true] {
@@ -987,11 +1031,7 @@ fn scroll_overflow_visits_each_emitted_line_once() {
             tree.set_text_style(root, style);
             tree.set_text(root, vec!["X"; n].join("\n"));
             let operation = Operation::ScrollRectangles;
-            let registry = if seeded {
-                seeded_registry(operation)
-            } else {
-                registry()
-            };
+            let registry = registry_for(operation, seeded);
             let releases = LayoutReleases::default();
             let mut job = releases.job(1, 1, tree, registry);
             for edit in [false, true] {
@@ -1108,11 +1148,7 @@ fn intrinsic_flex_item_bounds_use_the_existing_item_visits() {
                 );
                 tree.set_text(item, "northbound".into());
             }
-            let factories = if seeded {
-                seeded_registry(Operation::FlexColumns)
-            } else {
-                registry()
-            };
+            let factories = registry_for(Operation::FlexColumns, seeded);
             let releases = LayoutReleases::default();
             let mut job = releases.job(1, 1, tree, factories);
             let (result, reading) =

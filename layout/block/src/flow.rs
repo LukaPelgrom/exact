@@ -12,6 +12,7 @@ enum Stage {
     Clear,
     Intrinsic,
     Band,
+    MarginWidth,
     Layout,
     Receive,
     Export,
@@ -57,10 +58,43 @@ pub(super) struct Child {
     probe_height: U,
     export_origin: LayoutPoint,
     exports: Vec<ExclusionRect>,
-    /// The box's inline alignment and whether it is safe (CSS Box
-    /// Alignment 3 §6.1); none for `normal` and `stretch`.
-    justify: Option<(SelfPosition, bool)>,
+    justify: Justify,
 }
+
+#[derive(Clone, Copy, Default)]
+enum Justify {
+    #[default]
+    Normal,
+    /// Keep the block's used width and place overflow at inline-start.
+    Legacy(SelfPosition),
+    /// A positional alignment fits the content and can request safe overflow.
+    Fit(SelfPosition, bool),
+}
+
+impl Justify {
+    fn position(self) -> Option<(SelfPosition, bool)> {
+        match self {
+            Self::Normal => None,
+            Self::Legacy(edge) => Some((edge, true)),
+            Self::Fit(edge, safe) => Some((edge, safe)),
+        }
+    }
+
+    fn fits_content(self) -> bool {
+        matches!(self, Self::Fit(..))
+    }
+
+    /// Plain left-to-right placement starts at the margin edge at any width.
+    fn uses_width(self, f: &MeasuredBlockFrame, child: &BoxStyle, parent: Writing) -> bool {
+        self.position().is_some()
+            || f.rtl_placement(parent)
+            || parent
+                .axis_sides(0)
+                .iter()
+                .any(|&i| child.margin[i] == LengthValue::Auto)
+    }
+}
+
 #[derive(Clone, Copy, PartialEq)]
 pub(crate) enum SelfPosition {
     Start,
@@ -70,7 +104,7 @@ pub(crate) enum SelfPosition {
 /// Block and static alignment rules, linked only by a frame built with them
 /// (`BlockFrame::with_block_alignment`).
 pub(crate) struct Alignment {
-    pub(crate) block: fn(&BoxStyle, &BoxStyle) -> Option<(SelfPosition, bool)>,
+    block: fn(&StepContext<'_>, &BoxStyle, &BoxStyle) -> Justify,
     /// The static rectangle in physical axes, given the parent's inline size.
     pub(crate) positioned: fn(&BoxStyle, &BoxStyle, U) -> Option<StaticPositionRect>,
 }
@@ -145,30 +179,61 @@ pub(super) fn alignment_offset((position, safe): (SelfPosition, bool), spare: U)
     }
 }
 
-/// Whether a box asks its block container for an inline position, or a
-/// positioned box for a block-axis one: a frame without the alignment rules
-/// refuses it by name.
+/// A frame without alignment rules refuses a box that requests an inline
+/// position or a positioned box that requests a block-axis position.
+/// At `display: contents`, link the parent's rule when scanning DOM edges.
+/// The wrapper's `float` and `position` have no effect on its children.
 #[inline(never)]
 pub fn requests_alignment(child: &BoxStyle, parent: &BoxStyle) -> bool {
     child.part != Some(BoxPart::RenderedLegend)
         && (!plain_align(child.grid_item.justify_self)
             || !plain_align(parent.grid_container.justify_items)
+            || parent.grid_container.legacy_text_align
+                && (child.display == Display::Contents
+                    || in_flow(child)
+                        && legacy_alignment(resolved_alignment(child, parent), parent))
             || positioned(child) && !plain_align(child.grid_item.align_self))
 }
-/// `justify-self` of an in-flow block-level box, `auto` taking its parent's
-/// `justify-items`, in the parent's inline direction. An aligned box fits its
-/// content; auto inline margins then place it instead of the alignment, and
-/// `baseline` falls back to `start`.
-fn block_justify(child: &BoxStyle, parent: &BoxStyle) -> Option<(SelfPosition, bool)> {
-    if positioned(child) || child.float != FloatSide::None {
-        return None;
+
+fn in_flow(child: &BoxStyle) -> bool {
+    !positioned(child) && child.float == FloatSide::None
+}
+
+fn legacy_alignment(alignment: GridAlignment, parent: &BoxStyle) -> bool {
+    parent.grid_container.legacy_text_align
+        && matches!(
+            alignment,
+            GridAlignment::Standard(AlignSelf::Auto | AlignSelf::Normal)
+        )
+}
+
+fn text_position(align: TextAlign, direction: Direction) -> SelfPosition {
+    match align {
+        TextAlign::Center => SelfPosition::Center,
+        TextAlign::Right if direction == Direction::Ltr => SelfPosition::End,
+        TextAlign::Left if direction == Direction::Rtl => SelfPosition::End,
+        _ => SelfPosition::Start,
+    }
+}
+
+fn block_justify(ctx: &StepContext<'_>, child: &BoxStyle, parent: &BoxStyle) -> Justify {
+    if !in_flow(child) {
+        return Justify::Normal;
+    }
+    let alignment = resolved_alignment(child, parent);
+    if legacy_alignment(alignment, parent) {
+        return Justify::Legacy(text_position(
+            ctx.tree.text_style(ctx.node).text_align,
+            parent.writing.direction,
+        ));
     }
     self_position(
-        resolved_alignment(child, parent),
+        alignment,
         usize::from(parent.writing.mode.is_vertical()),
         parent.writing,
         child.writing,
     )
+    .map_or(Justify::Normal, |(edge, safe)| Justify::Fit(edge, safe))
 }
 
 pub(super) fn self_position(
@@ -211,13 +276,19 @@ fn resolved_alignment(child: &BoxStyle, parent: &BoxStyle) -> GridAlignment {
 /// alignment, a block-axis `align-self` or a `text-align` other than start.
 /// Read only by a development frame that leaves out the rule that such a
 /// block's margins adjoin as any block's do.
-fn aligned(s: &BoxStyle, text: &TextStyle, justify: Option<(SelfPosition, bool)>) -> bool {
-    justify.is_some() || !plain_align(s.grid_item.align_self) || text.text_align != TextAlign::Start
+fn aligned(s: &BoxStyle, text: &TextStyle, justify: Justify) -> bool {
+    justify.position().is_some()
+        || !plain_align(s.grid_item.align_self)
+        || text.text_align != TextAlign::Start
 }
 fn has_children(ctx: &StepContext<'_>, node: NodeKey) -> bool {
     !ctx.tree.children(node).is_empty() || !ctx.tree.text(node).is_empty()
 }
 impl MeasuredBlockFrame {
+    fn rtl_placement(&self, writing: Writing) -> bool {
+        writing.direction == Direction::Rtl && self.applies(BlockRule::RightToLeftPlacement)
+    }
+
     pub(super) fn margin_probe(&self) -> bool {
         self.space.leading_margin_only && matches!(self.kind, QuestionTag::Measure)
     }
@@ -227,7 +298,7 @@ impl MeasuredBlockFrame {
 }
 impl Child {
     pub fn new(
-        f: &MeasuredBlockFrame,
+        f: &mut MeasuredBlockFrame,
         ctx: &StepContext<'_>,
         node: NodeKey,
     ) -> Result<Self, UnitDiagnostic> {
@@ -244,20 +315,25 @@ impl Child {
             margin(f.pending, lm.block_start)
         };
         let base = f.cursor();
-        let y = if f.adjoins { base } else { base + sum(strut) };
+        // A float's margins do not collapse, but it starts after the margin before it.
+        let before = if float { f.pending } else { strut };
+        let y = if f.adjoins { base } else { base + sum(before) };
         let justify = if s.part == Some(BoxPart::RenderedLegend) {
-            // Chrome uses the legend's text-align, ignoring justify-self
-            // and the fieldset's justify-items. Overflow keeps inline-start.
-            let rtl = parent_writing.direction == Direction::Rtl;
-            let edge = match ctx.tree.text_style(node).text_align {
-                TextAlign::Center => SelfPosition::Center,
-                TextAlign::Right if !rtl => SelfPosition::End,
-                TextAlign::Left if rtl => SelfPosition::End,
-                _ => SelfPosition::Start,
+            // Only unprefixed left, right and center move the rendered
+            // legend. Its justify-self and the fieldset's justify-items
+            // have no effect (LLP 1186.000 S4.4).
+            let edge = if s.grid_container.legacy_text_align {
+                SelfPosition::Start
+            } else {
+                text_position(
+                    ctx.tree.text_style(node).text_align,
+                    parent_writing.direction,
+                )
             };
-            Some((edge, true))
+            Justify::Fit(edge, true)
         } else {
-            f.justify.and_then(|rules| (rules.block)(s, parent_style))
+            f.justify
+                .map_or(Justify::Normal, |rules| (rules.block)(ctx, s, parent_style))
         };
         let orthogonal = space.orthogonal_flow;
         let block = usize::from(!orthogonal);
@@ -276,7 +352,7 @@ impl Child {
         if !bfc {
             space.clearance_floor = f.space.clearance_floor;
         }
-        let shrink = float || justify.is_some();
+        let shrink = float || justify.fits_content();
         let band = bfc && !float && !f.rects().is_empty() && s.uses_stretch(0);
         let automatic = !orthogonal && s.size[0] == LengthValue::Auto;
         let stretch = automatic
@@ -296,16 +372,7 @@ impl Child {
         // An orthogonal child or one with intrinsic keywords fits its own
         // limits. Its raw content size cannot rule out a float band.
         let need_metrics =
-            (shrink || !f.rects().is_empty()) && !orthogonal && !s.uses_intrinsic_keyword(0);
-        // Ordinary LTR placement starts at the margin edge regardless of the box width.
-        let placement_uses_width = || {
-            justify.is_some()
-                || parent_writing.direction == Direction::Rtl
-                || parent_writing
-                    .axis_sides(0)
-                    .iter()
-                    .any(|&i| s.margin[i] == LengthValue::Auto)
-        };
+            (shrink || bfc && !f.rects().is_empty()) && !orthogonal && !s.uses_intrinsic_keyword(0);
         let (required, inline_fit, inline_limits, probe_height) =
             if stretch && (!s.has_intrinsic_bounds(0) || s.leaf_sizing.is_replaced()) {
                 // Explicit alignment fills the band before ratio transfer. A stretch
@@ -324,7 +391,7 @@ impl Child {
                 && (lm.block_start != Z || lm.block_end != Z)
                 && s.aspect_ratio.is_some()
                 && s.size[0].is_auto_or_intrinsic()
-                && placement_uses_width()
+                && justify.uses_width(f, s, parent_writing)
             {
                 (Z, InlineFit::MeasureAlignment, [Z, U::MAX], Z)
             } else if need_metrics {
@@ -359,6 +426,13 @@ impl Child {
             } else {
                 (Z, InlineFit::Child, [Z, U::MAX], Z)
             };
+        if let Some(index) = f
+            .extras
+            .as_deref_mut()
+            .and_then(|ex| ex.float_index.as_mut())
+        {
+            index.search = Default::default();
+        }
         let mut child = Self {
             node,
             space,
@@ -390,7 +464,7 @@ impl Child {
         let style = ctx.tree.style(self.node);
         let calc = ctx.tree.calc_table();
         let mut space = self.space;
-        if self.justify.is_some() {
+        if self.justify.fits_content() {
             space.auto_inline = AutoInline::FitContent;
         }
         let m = logical::LogicalMargins::from_physical(style.writing, self.m);
@@ -436,9 +510,33 @@ impl Child {
         self.next = None;
         self.stage = Stage::Band;
     }
+    fn reject_band(&mut self, f: &mut MeasuredBlockFrame, next: U, width: U) {
+        let search = &mut f.extras().float_index.get_or_insert_default().search;
+        if let Some(height) = search.own_height {
+            self.probe_height = height;
+        }
+        if let Some(tried) = search.tried.take() {
+            // The measured border box or its aligned position ruled out
+            // this gap. Try only wider gaps at the same top.
+            search.min = width.max(tried + U::from_raw(1));
+        } else if core::mem::take(&mut search.open_left) {
+            search.min = Z;
+            self.probe_height = U::MAX;
+        } else {
+            search.min = Z;
+            self.required = self.required.max(width);
+            self.y = next;
+        }
+        self.reset_band(f);
+    }
     // The first probe and the check at the child's actual height must
     // use the same exclusion edges. Only floats include block margins.
-    fn fit_band(&mut self, f: &mut MeasuredBlockFrame, lm: logical::LogicalMargins) {
+    fn fit_band(
+        &mut self,
+        f: &mut MeasuredBlockFrame,
+        lm: logical::LogicalMargins,
+        parent: Writing,
+    ) {
         let origin = f.origin();
         let start = if self.float { lm.block_start } else { Z };
         let height = if self.float {
@@ -451,28 +549,68 @@ impl Child {
         {
             f.exclusion_visits += 1;
         }
-        let ex = f.extras.as_deref().unwrap();
-        debug_assert_eq!(ex.indexed_edges, ex.rects.len());
-        let bands = &ex.exclusion_bands;
-        let [l, r] = bands.edges(y, y + height.max(U::from_raw(1)));
+        let rtl = f.rtl_placement(parent);
+        let ex = f.extras.as_deref_mut().unwrap();
+        ex.query_bands(y);
+        let index = ex.float_index.as_deref_mut().unwrap();
+        let bands = &index.bands;
         let low = f.metrics.start.x;
         let high = low + f.metrics.inner(0).unwrap_or(U::MAX);
-        self.l = l.map_or(low, |v| low.max(v - origin.x));
-        self.r = r.map_or(high, |v| high.min(v - origin.x));
-        // An overflowing float leaves a point at the inline start.
-        // Only a later edge on the opposite side closes that band.
-        let [left, right] = ex.band_top;
-        self.band_closed = !self.float
-            && self.r < self.l
-            && (self.l > low && right > Some(self.y) || self.r < high && left > Some(self.y));
-        if l.is_some() || r.is_some() {
+        let height = height.max(U::from_raw(1));
+        let bottom = y + height;
+        let active = bands.edges(y, bottom);
+        (self.l, self.r) = active.clipped(origin.x, low, high);
+        self.band_closed = active.crossed();
+        if !self.float && !self.band_closed {
+            if self.l > self.r {
+                #[cfg(debug_assertions)]
+                {
+                    f.exclusion_visits += 1;
+                }
+                let edges = bands.edges(y, U::MAX);
+                self.band_closed = edges.crossed();
+                (self.l, self.r) = edges.clipped(origin.x, low, high);
+            } else if ex.rects.last().is_some_and(|e| e.rect.y >= bottom)
+                && index.starts.can_narrow(active)
+            {
+                #[cfg(debug_assertions)]
+                {
+                    f.exclusion_visits += 1;
+                }
+                let area = LayoutRect {
+                    x: origin.x + low,
+                    width: high - low,
+                    y,
+                    height,
+                };
+                let minimum = self.required.max(index.search.min);
+                match index.opening(&ex.rects, area, minimum, active, ex.bands_from) {
+                    Some(edges) => {
+                        let (l, r) = edges.clipped(origin.x, low, high);
+                        if (l, r) != (self.l, self.r) && r - l >= minimum {
+                            (self.l, self.r) = (l, r);
+                            index.search.tried = index.search.tried.max(Some(r - l));
+                        }
+                    }
+                    None => self.band_closed = true,
+                }
+            }
+        }
+        // Inline-end cannot push the available point past inline-start.
+        if rtl {
+            self.l = self.l.min(if self.float { self.r } else { high });
+        } else {
+            self.r = self.r.max(if self.float { self.l } else { low });
+        }
+        self.band_closed |= (self.r - self.l).max(Z) < index.search.min;
+        if self.band_closed || self.l > low || self.r < high {
             self.next = bands.next_bottom(y).map(|end| end - origin.y + start);
         }
     }
     fn band_capacity(&self, lm: logical::LogicalMargins) -> U {
         let width = self.r - self.l;
         if self.float {
-            (width - lm.inline_low - lm.inline_high).max(Z)
+            width - lm.inline_low - lm.inline_high
         } else {
             width.max(Z)
         }
@@ -501,8 +639,7 @@ impl Child {
     fn inline_offset(&self, f: &MeasuredBlockFrame, ctx: &StepContext<'_>, width: U) -> U {
         let s = ctx.tree.style(self.node);
         let parent_writing = ctx.tree.style(ctx.node).writing;
-        let rtl = parent_writing.direction == Direction::Rtl
-            && f.applies(BlockRule::RightToLeftPlacement);
+        let rtl = f.rtl_placement(parent_writing);
         if f.metrics.inner(0).is_none() {
             return self.x;
         }
@@ -524,10 +661,10 @@ impl Child {
         } else {
             (self.r - self.l).max(Z) - width - lm.inline_low - lm.inline_high
         };
-        let start = match (start_auto, end_auto, self.justify) {
+        let start = match (start_auto, end_auto, self.justify.position()) {
             (true, true, _) => U::from_raw(spare.raw() / 2).max(Z),
             (true, false, _) => spare.max(Z),
-            (false, false, Some(justify)) => start + alignment_offset(justify, spare),
+            (false, false, Some(position)) => start + alignment_offset(position, spare),
             _ => start,
         };
         if rtl {
@@ -544,6 +681,46 @@ impl Child {
         } else {
             self.l + start
         }
+    }
+    // A descendant that drops below a float loses its adjoining margin.
+    // The first margin probe therefore needs the same inline origin as layout.
+    fn probe_margin(
+        &mut self,
+        f: &MeasuredBlockFrame,
+        ctx: &StepContext<'_>,
+        content: Option<MinMaxSizes>,
+    ) -> FrameStep {
+        let style = ctx.tree.style(self.node);
+        let parent = ctx.tree.style(ctx.node).writing;
+        let x = if self.justify.uses_width(f, style, parent) {
+            let calc = ctx.tree.calc_table();
+            let metrics = match Metrics::new(style, &self.space, calc) {
+                Ok(metrics) => metrics,
+                Err(error) => return error.into(),
+            };
+            let width = if let Some(width) = metrics.width_without_content() {
+                width
+            } else if let Some(range) = content {
+                match metrics.resolve_natural_width(style, &self.space, calc, range) {
+                    Ok((width, _)) => width,
+                    Err(error) => return error.into(),
+                }
+            } else {
+                self.stage = Stage::MarginWidth;
+                return MeasuredBlockFrame::natural_width_question(
+                    ctx,
+                    self.node,
+                    &self.space,
+                    &metrics,
+                );
+            };
+            self.inline_offset(f, ctx, width)
+        } else {
+            self.x
+        };
+        self.space.bfc_offset = Some(translate(f.origin(), point(x, self.y)));
+        self.stage = Stage::Layout;
+        FrameStep::Continue
     }
     // Clearance starts a new margin group. Keep any extra distance the
     // preceding margin already put between the content and the cleared edge.
@@ -625,11 +802,33 @@ impl Child {
         let lm = logical::LogicalMargins::from_physical(parent_writing, self.m);
         let [child_inline, child_block] = logical::logical_size(parent_writing, size);
         if self.bfc && child_block > self.probe_height && !f.rects().is_empty() {
-            let previous = (self.l, self.r);
+            let previous = (self.l, self.r, self.band_closed);
+            let axis = usize::from(self.space.orthogonal_flow);
+            let fluid = !self.float
+                && (style.size[axis].is_auto_or_intrinsic()
+                    || style.has_intrinsic_bounds(axis)
+                    || style.uses_stretch(axis));
+            if fluid {
+                let index = f.extras().float_index.get_or_insert_default();
+                index.search.own_height.get_or_insert(self.probe_height);
+            }
             self.probe_height = child_block;
-            self.fit_band(f, lm);
-            if (self.l, self.r) != previous {
-                self.reset_band(f);
+            self.fit_band(f, lm, parent_writing);
+            if (self.l, self.r, self.band_closed) != previous {
+                let top = f.origin().y + self.y;
+                let index = f.extras().float_index.get_or_insert_default();
+                // The box can be shorter in a wider gap, and those come before the one
+                // that no later float ends.
+                if fluid
+                    && index.search.tried.is_some()
+                    && !self.band_closed
+                    && index.is_open(top, top + child_block)
+                {
+                    index.search.open_left = true;
+                    self.reject_band(f, self.y, Z);
+                } else {
+                    self.reset_band(f);
+                }
                 return FrameStep::Continue;
             }
         }
@@ -652,9 +851,7 @@ impl Child {
                     && ((self.l > start || inverted) && x < self.l.min(self.r)
                         || (self.r < end || inverted) && x + child_inline > self.r.max(self.l))
             {
-                self.required = self.required.max(child_inline);
-                self.y = next;
-                self.reset_band(f);
+                self.reject_band(f, next, child_inline);
                 return FrameStep::Continue;
             }
         }
@@ -725,7 +922,7 @@ impl Child {
             if self_collapsing && self.clearance.is_some() && !self.space.leading_margin_only {
                 self.separate_margin(lm.block_start);
             }
-            self.space.bfc_offset = Some(point(origin.x + self.x, y));
+            self.space.bfc_offset = Some(point(origin.x + x, y));
             self.stage = Stage::Layout;
             return FrameStep::Continue;
         }
@@ -783,7 +980,8 @@ impl Child {
             } else {
                 FloatSide::Right
             };
-            f.extras().add_float(ExclusionRect { rect, side }, origin.y);
+            let exclusion = ExclusionRect { rect, side };
+            f.extras().add_float(exclusion, origin.y);
         } else {
             if f.independent {
                 let inner_w = f.metrics.inner(0).unwrap_or(Z);
@@ -836,9 +1034,22 @@ impl Child {
             }
             if !self.bfc && exclusions_out != self.space.exclusions {
                 if let Some(e) = exclusions_out {
-                    self.exports = ctx.arena.exclusions(e).rects.into_vec();
+                    let exported = ctx.arena.exclusions(e);
+                    self.exports = exported.rects.into_vec();
                     self.scan = self.space.exclusions.map_or(0, |_| f.rects().len());
                     self.export_origin = translate(origin, p);
+                    let ex = f.extras();
+                    if let Some(mut from) = exported.bands_from {
+                        if self.space.exclusions.is_none() && from != U::MIN {
+                            from = from + self.export_origin.y;
+                        }
+                        if ex.bands_from != Some(from) {
+                            ex.bands_from = Some(from);
+                            ex.dirty_exclusions = true;
+                        }
+                    } else if ex.bands_from.take().is_some() {
+                        ex.dirty_exclusions = true;
+                    }
                     self.stage = Stage::Export;
                     return FrameStep::Continue;
                 }
@@ -848,6 +1059,10 @@ impl Child {
         FrameStep::Continue
     }
     pub fn step(&mut self, f: &mut MeasuredBlockFrame, ctx: &StepContext<'_>) -> FrameStep {
+        let width_answer = || match ctx.child.unwrap().unwrap() {
+            FrameAnswer::Intrinsic(sizes) => sizes,
+            _ => unreachable!("an intrinsic width query returns the content range"),
+        };
         let s = ctx.tree.style(self.node);
         let parent_writing = ctx.tree.style(ctx.node).writing;
         let lm = logical::LogicalMargins::from_physical(parent_writing, self.m);
@@ -861,7 +1076,7 @@ impl Child {
                     probe.ignore_own_bounds[0] = true;
                     return MeasuredBlockFrame::intrinsic_question(ctx, self.node, &probe);
                 }
-                if !self.float && self.justify.is_none() && f.rects().is_empty() {
+                if !self.float && !self.justify.fits_content() && f.rects().is_empty() {
                     self.l = f.metrics.start.x;
                     self.r = self.l + f.metrics.inner(0).unwrap_or(U::MAX);
                     let available = (self.r - self.l - lm.inline_low - lm.inline_high).max(Z);
@@ -925,10 +1140,9 @@ impl Child {
                 }
                 self.reset_band(f);
             }
+            Stage::MarginWidth => return self.probe_margin(f, ctx, Some(width_answer())),
             Stage::Intrinsic => {
-                let FrameAnswer::Intrinsic(v) = ctx.child.unwrap().unwrap() else {
-                    unreachable!("an intrinsic width query returns the content range")
-                };
+                let v = width_answer();
                 if matches!(self.inline_fit, InlineFit::MeasureAlignment) {
                     if let Err(e) = self.align_ratio(ctx, Some(v)) {
                         return e.into();
@@ -949,22 +1163,14 @@ impl Child {
             }
             Stage::Band => {
                 if self.bfc && !f.rects().is_empty() {
-                    let ex = f.extras.as_deref_mut().unwrap();
-                    if ex.indexed_edges < ex.rects.len() {
-                        let end = (ex.indexed_edges + 16).min(ex.rects.len());
-                        for i in ex.indexed_edges..end {
-                            ex.exclusion_bands.add(ex.rects[i]);
+                    if f.extras().index_floats() {
+                        #[cfg(debug_assertions)]
+                        {
+                            f.exclusion_visits += 1;
                         }
-                        ex.indexed_edges = end;
-                        if ex.indexed_edges < ex.rects.len() {
-                            #[cfg(debug_assertions)]
-                            {
-                                f.exclusion_visits += 1;
-                            }
-                            return FrameStep::Continue;
-                        }
+                        return FrameStep::Continue;
                     }
-                    self.fit_band(f, lm);
+                    self.fit_band(f, lm, parent_writing);
                 }
                 let [low, high, available] = self.band_offer(f, lm);
                 let axis = usize::from(self.space.orthogonal_flow);
@@ -985,8 +1191,7 @@ impl Child {
                 }
                 if self.band_closed || required > self.band_capacity(lm) {
                     if let Some(next) = self.next {
-                        self.y = next;
-                        self.reset_band(f);
+                        self.reject_band(f, next, self.required);
                         return FrameStep::Continue;
                     }
                 }
@@ -1032,9 +1237,15 @@ impl Child {
                                 0
                             };
                         }
-                        if !f.hypothetical() && (self.clearance.is_some() || f.adjoins) {
-                            self.space.bfc_offset =
-                                Some(point(origin.x + self.x, origin.y + self.y));
+                        // Clearing one side can leave a taller float on the
+                        // other. Test the adjoining margin before fixing the
+                        // origin, since that margin can clear both floats.
+                        let [left, right] = f.extras().clear_bottom;
+                        let past_floats = self
+                            .clearance
+                            .is_some_and(|edge| left.max(right) <= Some(origin.y + edge));
+                        if !f.hypothetical() && (f.adjoins || past_floats) {
+                            return self.probe_margin(f, ctx, None);
                         }
                     } else if self.clearance.is_some() {
                         self.space.margin_strut = margin(MarginStrut::default(), lm.block_start);

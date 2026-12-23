@@ -552,3 +552,45 @@ component App:
         assert_eq!(readings, [(cover, cover), (true, true), (false, false)]);
     }
 }
+
+/// A width that `min()` or `max()` takes from 100% reaches into the strip as 100% does.
+#[test]
+fn a_box_sized_by_a_comparison_reaches_into_the_safe_area() {
+    let plan = compile(
+        r#"
+routes nav
+  home "/"
+component App
+  view
+    main width="100%" height="100%"
+      for e in stack(nav) key=e.id
+        column navigationKey=`${e.id}` position="absolute" inset=0 testId="page"
+          row width="100%" height=9 -exact-safe-area-ignore="container right" testId="full"
+          row width="min(100%, 500px)" height=9 -exact-safe-area-ignore="container right" testId="min"
+          row width="max(100%, 200px)" height=9 -exact-safe-area-ignore="container right" testId="max"
+"#,
+    );
+    let sample = sample_at(402., 874.);
+    let mut engine = CoreEngine::new(&plan, 1, host(sample.viewport())).unwrap();
+    engine.open("/").unwrap();
+    let mut scene = Snapshot::default();
+    sync_snapshot(&mut engine, &mut scene);
+    let page = mounted(&mut engine, &scene, "page");
+    for right in [84., 0., 40.] {
+        let owner = OwnerSample {
+            width: 402.,
+            height: 874.,
+            cover: 0,
+            safe_area: SafeAreaInsets {
+                right,
+                ..Default::default()
+            },
+        };
+        let changed = engine.update_owner_with_keyboard(page, Some(owner), 0.);
+        assert_eq!(changed, Verdict::Accepted);
+        sync_snapshot(&mut engine, &mut scene);
+        let mut width = |id| node_frame(&mut engine, &scene, id).2;
+        assert_eq!(width("min"), width("full"));
+        assert_eq!(width("max"), width("full"));
+    }
+}

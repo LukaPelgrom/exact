@@ -6616,9 +6616,38 @@ as well as [local light overrides and transparent labels](../host/windows/form/t
 1. **Preserve `LLP 1177` D6's per-control table:** Windows retains a per-control table rather than a platform-wide override. Because Windows lacks a lightweight windowless modern widget toolkit (Win32 `HWND`s carry legacy look and airspace limits; WinUI 3 XAML Islands require the ~54 MB Windows App Runtime), controls without a lightweight windowless system counterpart enter the table with Forma-spec painted controls (`LLP 1172.015` E15) as their candidate and `"no lightweight windowless system control"` as the reason, measured against a hand-built Fluent screen and the composition test. System dialogs (`IFileOpenDialog`/`IFileSaveDialog`, print, share), system tooltips (`TOOLTIPS_CLASS`), and owned top-level popup menus/flyouts stay open rows. A lightweight windowless OS control API or a failed `LLP 1115` comparison reverses any painted row.
 2. **Order Windows fidelity by what real users hit first:**
    - **Tier 1 (M3 Windows gate):** Light/dark theme + dark title bar, system accent (`UISettings.GetColorValue`) + Fluent colour tokens, High Contrast (`SPI_GETHIGHCONTRAST` / `GetSysColor`), `UISettings.TextScaleFactor` + Fluent type ramp, reduced motion (`SPI_GETCLIENTAREAANIMATION`), reduced transparency (`UISettings.AdvancedEffectsEnabled`, registry fallback), scrollbar auto-hide (`UISettings.AutoHideScrollBars`, registry fallback), caret width/blink and double-click metrics, DirectWrite (`D3`), Mica, DirectManipulation inertia, TSF text editing (`D2`), focus rings + access keys/keyboard cues/system menu/context-menu key (`Shift+F10` / `VK_APPS`), owned top-level popups extending outside window bounds, single-instance handoff + file-open args, Explorer drag-in and drag-out, notification-area status icon + acrylic flyout, global shortcuts, `keepRunning`, desktop utility overlays (`LLP 1185.003` D5), Restart Manager + orderly teardown, and UI Automation. (Toast notifications couple to D6's AppUserModelID + Start shortcut registration.)
-   - **Tier 2 (post-gate, consumer-driven):** Integrated title bar with Snap Layouts, `NavigationView` adaptive pane, declared menu bar row, and Fluent date/time picker zoom animations.
+   - **Tier 2 (post-gate, consumer-driven):** Integrated title bar with Snap Layouts, `NavigationView` adaptive pane, a painted menu bar, and Fluent date/time picker zoom animations.
 3. **Pay for what you use (P9):** Tray icon, global shortcuts, WebView2 hosting, and heavy text-editor services link only when the app's **generated reachability set** (plan, data code, and declared update envelope; `LLP 1172.006` E8, `LLP 1172.014` E7) reaches them.
 4. **Incremental scene-fed UI Automation:** UI Automation updates derive from `exact3`'s scene change receipts, item-keyed identities (`LLP 1172.015` E3, E6, E7), the window-thread live editing store (`D2`), and the displayed scroll offset (`D4`). Conformance is checked semantically against a hand-built Fluent screen and ARIA-AT (internal scene layout nodes and UIA elements are not 1:1). Whether M3 Windows keeps `accesskit-windows` directly (dropping `accesskit_winit`) or writes a direct on-demand UIA provider over `Snapshot` is Open Question 1.
+
+With `apps`, the private [Windows form runner](../host/windows/form/src/desktop/menu.rs)
+uses a [native menu bar](https://learn.microsoft.com/en-us/windows/win32/menurc/using-menus)
+for fixed plans with declared menu buttons, including plans without fields.
+Without fields, use the bar only when every button has a menu placement
+and the page has no scroll area, opacity or keyframes, and leave the
+standard editing commands out of it. Other fieldless plans keep their
+display buttons. A document window has its own menus, so refuse a document
+with menu buttons. Resolve the fixed commands once when the form opens.
+Each frame shares that list and leaves the placed controls out of the page.
+The window owns the bar, keyboard navigation and accessible menu items.
+Keep buttons in declaration order within File (including `app`), Edit,
+View and Help (including `about`). Omit empty menus. The button keeps its
+layout box but has no child window, tab stop or separate page caption.
+Accept one Control or Mod letter per command. Offer the key to the focused
+editor first. The first declared claimant owns the remaining shortcut and
+replaces the corresponding built-in item in the Edit menu. Without `apps`,
+refuse declared menus and omit their commands and native bar from the build.
+
+Send app commands through the displayed button queue after flushing the
+focused editor. For Undo, Redo, Cut, Copy, Paste and Select All, share the
+field menu's availability checks and reject changes to focus, selection
+or draft while the popup is open. Keep document windows on their own
+File, Format and Search menus. Conditional menu mounts remain deferred.
+
+[Check the action and draft](../host/windows/form/tests/plans.rs) and
+[drive the form on a private desktop](../host/windows/form/tests/desktop/runner.rs).
+Expect one menu entry per placed button, zero duplicate button windows
+and zero edits from stale choices.
 
 #### Global Print Screen in a packaged window
 

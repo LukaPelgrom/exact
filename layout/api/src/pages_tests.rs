@@ -303,6 +303,27 @@ fn demoted_dense_chunks_release_directory_storage_when_drained() {
 }
 
 #[test]
+fn the_list_of_pages_shrinks_with_the_pages() {
+    const TOTAL: usize = 4096;
+    for last_first in [false, true] {
+        let mut pages: Pages<usize> = Pages::default();
+        for page in 0..TOTAL {
+            assert_eq!(pages.insert(page_key(page), page), None);
+        }
+        for i in 1..TOTAL {
+            let page = if last_first { TOTAL - i } else { i };
+            assert_eq!(pages.remove(&page_key(page)), Some(page));
+            let (held, room) = (pages.pages.len(), pages.pages.capacity());
+            assert!(
+                room <= 8 || held * 4 > room,
+                "{held} pages, room for {room}"
+            );
+        }
+        assert_eq!(pages.get(&page_key(0)), Some(&0));
+    }
+}
+
+#[test]
 fn recycled_generations_stay_dense_and_handle_collisions() {
     let mut pages: Pages<u64> = Pages::default();
     for i in 0..600u32 {

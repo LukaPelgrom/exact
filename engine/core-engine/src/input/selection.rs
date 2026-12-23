@@ -63,6 +63,7 @@ where
                 sample.direction,
                 input,
                 sample.replacement,
+                false,
             )
         } else {
             let [start, end] = sample.offsets.map(|v| Value::Number(v.into()));

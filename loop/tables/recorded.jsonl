@@ -1551,3 +1551,6 @@
 {"command":"cargo test -p exact-linux --features glass --test native --test pictures","seconds":0.621,"build_seconds":0.0,"evidence":"apportioned"}
 {"command":"bun test game/web/tests/publication-wire.test.mjs","seconds":0.274,"build_seconds":0.0,"evidence":"apportioned"}
 {"command":"prepare: bun install --frozen-lockfile && bun -e 'import { chromium } from \"./tools/browser/launch.mjs\"; const { unavailable } = chromium(); if (unavailable) throw Error(unavailable)'\ncheck: cargo test -p exact-cli --test table -- --ignored --exact web_tests::standalone_web_tests_use_the_selected_root_and_browser_inputs","seconds":0.0,"build_seconds":0.0,"evidence":"apportioned"}
+{"command":"cargo test -p exact-js-ts-build --lib --test seeded --test graph --test corpus -- --test-threads=1 tests:: seeded_ only_the_ios_simulator_builder_can_reach_the_build_driver corpus_web_fixture_and_repo_fixture_build_identically corpus_refusal_wrong_param_type data_actor_refuses_the_stateless_http_import","seconds":2.819,"build_seconds":0.0,"evidence":"apportioned"}
+{"command":"cargo test -p exact-js-ts-build","seconds":24.853,"build_seconds":0.0,"evidence":"apportioned"}
+{"command":"cargo test -p exact-windows-form --features apps,documents","seconds":1.244,"build_seconds":0.0,"evidence":"apportioned"}

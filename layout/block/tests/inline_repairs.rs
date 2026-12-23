@@ -93,27 +93,252 @@ fn vertical_line_centers_split_odd_leading_from_the_right() {
 }
 
 #[test]
-fn a_line_spanning_a_float_ignores_zero_outer_height() {
-    for solvers in [registry, all_solvers] {
-        for (height, x) in [(0., 0), (1., 30)] {
+fn an_overflowing_line_without_height_ends_at_the_float_it_meets() {
+    for line_height in [0, 1, 16] {
+        let mut tree = SimpleTree::default();
+        let root = tree.insert(None, block());
+        let mut float = sized(40., 50.);
+        float.float = FloatSide::Right;
+        tree.insert(Some(root), float);
+        let mut paragraph = sized(0., 16.);
+        paragraph.margin[3] = LengthValue::Px(100.);
+        paragraph.writing.direction = Direction::Rtl;
+        let paragraph = tree.insert(Some(root), paragraph);
+        let style = TextStyle {
+            line_height: Some(px(line_height)),
+            ..TextStyle::default()
+        };
+        tree.set_text_style(paragraph, style);
+        tree.set_text(paragraph, "a".into());
+        let mut job = LayoutReleases::default().into_job(1, 1, tree, registry());
+        job.start(root, space(100), Solver::Block).unwrap();
+        let root = bounded(&mut job, 1, 10_000).unwrap().root;
+        let root = job.arena().get(root);
+        let text = root.children.get(1).unwrap();
+        let line = line_summaries(job.arena(), &job.arena().get(text.fragment))[0];
+        assert_eq!(text.offset.x + line.1, px(44), "line height {line_height}");
+    }
+}
+
+#[test]
+fn a_line_spanning_a_float_stands_beside_it_even_without_outer_height() {
+    // The shape resolver still leaves out a float without height.
+    for (solvers, height, x) in [
+        (registry(), 0., 30),
+        (registry(), 1., 30),
+        (all_solvers(), 0., 0),
+        (all_solvers(), 1., 30),
+    ] {
+        let mut tree = SimpleTree::default();
+        let root = tree.insert(None, block());
+        tree.insert(Some(root), sized(100., 10.));
+        let mut float = sized(30., height);
+        float.float = FloatSide::Left;
+        tree.insert(Some(root), float);
+        let mut paragraph = block();
+        paragraph.margin[0] = LengthValue::Px(-5.);
+        let paragraph = tree.insert(Some(root), paragraph);
+        tree.set_text(paragraph, "a".into());
+        let mut job = LayoutReleases::default().into_job(1, 1, tree, solvers);
+        job.start(root, space(100), Solver::Block).unwrap();
+        let root = bounded(&mut job, 1, 10_000).unwrap().root;
+        let root = job.arena().get(root);
+        let text = root.children.get(2).unwrap();
+        assert_eq!(text.offset.y, px(5));
+        let lines = line_summaries(job.arena(), &job.arena().get(text.fragment));
+        assert_eq!(lines[0].1, px(x));
+    }
+}
+
+/// The place of a line of `length` 16 px characters, after floats of which the last can stand
+/// in a block of its own width.
+fn line_after(
+    floats: &[(f32, f32, FloatSide)],
+    holder: Option<f32>,
+    margin: [f32; 2],
+    length: usize,
+    budget: u32,
+) -> [LayoutUnit; 2] {
+    let mut tree = SimpleTree::default();
+    let root = tree.insert(None, block());
+    for (i, &(width, height, side)) in floats.iter().enumerate() {
+        let mut float = sized(width, height);
+        float.float = side;
+        float.clear = if i < 2 {
+            ClearSide::None
+        } else {
+            ClearSide::Both
+        };
+        let mut parent = root;
+        if let Some(width) = holder.filter(|_| i + 1 == floats.len()) {
+            let mut wrapper = block();
+            wrapper.size[0] = LengthValue::Px(width);
+            parent = tree.insert(Some(root), wrapper);
+            float.clear = ClearSide::Right;
+        }
+        tree.insert(Some(parent), float);
+    }
+    let mut paragraph = block();
+    paragraph.margin[0] = LengthValue::Px(margin[0]);
+    paragraph.margin[3] = LengthValue::Px(margin[1]);
+    let paragraph = tree.insert(Some(root), paragraph);
+    tree.set_text(paragraph, "a".repeat(length));
+    let mut job = LayoutReleases::default().into_job(1, 1, tree, registry());
+    job.start(root, space(200), Solver::Block).unwrap();
+    let root = bounded(&mut job, budget, 10_000).unwrap().root;
+    let root = job.arena().get(root);
+    let text = root.children.get(floats.len()).unwrap();
+    let line = line_summaries(job.arena(), &job.arena().get(text.fragment))[0];
+    [text.offset.x + line.1, text.offset.y + line.2]
+}
+
+#[test]
+fn a_line_tries_the_gaps_between_floats_in_the_order_of_an_independent_box() {
+    // The gap from 110 to 180 px comes first once a later float ends it. Four characters fit
+    // it, five need the gap from 0 to 180 px, and twelve fit neither.
+    for (last, places) in [
+        (0., [[0, 11], [0, 11], [0, 11], [0, 100]]),
+        (30., [[110, 11], [0, 11], [0, 11], [0, 150]]),
+        (170., [[110, 11], [0, 11], [0, 11], [0, 150]]),
+    ] {
+        let floats = [
+            (20., 50., FloatSide::Right),
+            (10., 10., FloatSide::Left),
+            (110., 50., FloatSide::Left),
+            (last, 50., FloatSide::Right),
+        ];
+        let floats = &floats[..if last == 0. { 3 } else { 4 }];
+        for (length, place) in [4, 5, 11, 12].into_iter().zip(places) {
+            for budget in [1, u32::MAX] {
+                assert_eq!(
+                    line_after(floats, None, [11., 0.], length, budget),
+                    place.map(px),
+                    "{length} characters before a {last} px float"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn a_later_float_closes_the_gap_beside_a_line() {
+    // The later right float starts at 150 px, left of the gap from 180 px, or at 160 px in a
+    // wider block, where it still reaches 180 px.
+    for (holder, length, place) in [
+        (170., 1, [130, 50]),
+        (180., 1, [180, 0]),
+        (170., 2, [130, 100]),
+        (180., 2, [130, 100]),
+    ] {
+        let floats = [(180., 50., FloatSide::Left), (20., 50., FloatSide::Right)];
+        for budget in [1, u32::MAX] {
+            assert_eq!(
+                line_after(&floats, Some(holder), [0., 130.], length, budget),
+                place.map(px),
+                "{length} characters after a {holder} px block"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_line_that_passes_over_a_gap_hides_it_from_the_next_block() {
+    // Two characters fit the gap from 160 px at the top. Three move below the first float, and
+    // the line of the next block then prefers the gap from 120 px that starts there.
+    let short: &[(f32, f32)] = &[(160., 50.), (120., 50.), (160., 20.), (140., 60.)];
+    // Here two characters pass over the first gap already.
+    let long: &[(f32, f32)] = &[
+        (180., 40.),
+        (160., 40.),
+        (120., 50.),
+        (160., 20.),
+        (140., 60.),
+    ];
+    for (floats, height, width, indent, text, x) in [
+        (short, 70., 200., 0., "aa", 160),
+        (short, 70., 200., 0., "aaa", 120),
+        // A hanging indent starts the line before the gap it takes.
+        (short, 70., 200., -1., "aa", 160),
+        (short, 70., 200., -8., "aaa", 160),
+        (short, 70., 200., -7., "aaa", 120),
+        // A word overflows the first gap where that gap is as wide as its paragraph.
+        (short, 70., 40., 0., "aaa", 160),
+        (short, 70., 80., 0., "aaa", 120),
+        // The line after a forced break takes the first gap at its own height.
+        (short, 82., 200., 0., "aaa\naa", 120),
+        (short, 70., 200., 0., "aaa\na", 120),
+        // The paragraph is taller than its line. A second line takes the first gap it meets.
+        (long, 100., 200., 0., "aa", 120),
+        (long, 100., 200., 0., "aa\na", 160),
+    ] {
+        for (nested, floating, budget) in [
+            (false, false, 1),
+            (false, true, 1),
+            (true, false, 1),
+            (true, true, u32::MAX),
+        ] {
             let mut tree = SimpleTree::default();
             let root = tree.insert(None, block());
-            tree.insert(Some(root), sized(100., 10.));
-            let mut float = sized(30., height);
-            float.float = FloatSide::Left;
-            tree.insert(Some(root), float);
-            let mut paragraph = block();
-            paragraph.margin[0] = LengthValue::Px(-5.);
-            let paragraph = tree.insert(Some(root), paragraph);
-            tree.set_text(paragraph, "a".into());
-            let mut job = LayoutReleases::default().into_job(1, 1, tree, solvers());
-            job.start(root, space(100), Solver::Block).unwrap();
-            let root = bounded(&mut job, 1, 10_000).unwrap().root;
+            for (i, &(width, height)) in floats.iter().enumerate() {
+                let mut float = sized(width, height);
+                float.float = if i + 1 == floats.len() {
+                    FloatSide::Right
+                } else {
+                    FloatSide::Left
+                };
+                float.clear = ClearSide::Both;
+                tree.insert(Some(root), float);
+            }
+            // An empty independent box reads the gaps at the top first.
+            let mut empty = sized(0., 0.);
+            empty.display = Display::FlowRoot;
+            tree.insert(Some(root), empty);
+            let mut paragraph = sized(width, height);
+            paragraph.margin[3] = LengthValue::Px(200. - width);
+            let mut first = tree.insert(Some(root), paragraph);
+            if nested {
+                first = tree.insert(Some(first), block());
+            }
+            let mut style = TextStyle {
+                white_space: WhiteSpace::PreLine,
+                ..TextStyle::default()
+            };
+            style.properties_mut().indent.amount = LengthValue::Px(indent);
+            tree.set_text_style(first, style.clone());
+            if floating {
+                // A float before the last character breaks the text again from its first line.
+                let inline = BoxStyle {
+                    display: Display::Inline,
+                    ..block()
+                };
+                let mut float = sized(5., 2.);
+                float.float = FloatSide::Left;
+                let outer = tree.insert(Some(first), inline.clone());
+                let (before, last) = text.split_at(text.len() - 1);
+                for part in [Some(before), None, Some(last)] {
+                    let node = part.map_or(&float, |_| &inline).clone();
+                    let node = tree.insert(Some(outer), node);
+                    if let Some(text) = part {
+                        tree.set_text_style(node, style.clone());
+                        tree.set_text(node, text.into());
+                    }
+                }
+            } else {
+                tree.set_text(first, text.into());
+            }
+            let next = tree.insert(Some(root), block());
+            tree.set_text(next, "aa".into());
+            let mut job = LayoutReleases::default().into_job(1, 1, tree, registry());
+            job.start(root, space(200), Solver::Block).unwrap();
+            let root = bounded(&mut job, budget, 10_000).unwrap().root;
             let root = job.arena().get(root);
-            let text = root.children.get(2).unwrap();
-            assert_eq!(text.offset.y, px(5));
-            let lines = line_summaries(job.arena(), &job.arena().get(text.fragment));
-            assert_eq!(lines[0].1, px(x));
+            let next = root.children.get(floats.len() + 2).unwrap();
+            let line = line_summaries(job.arena(), &job.arena().get(next.fragment))[0];
+            assert_eq!(
+                [next.offset.x + line.1, next.offset.y + line.2],
+                [px(x), px(height as i32)],
+                "after {text:?} in {width} by {height} px, indent: {indent}, nested: {nested}, floating: {floating}"
+            );
         }
     }
 }

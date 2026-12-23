@@ -45,7 +45,6 @@ pub(crate) fn select_arms(plan: &Plan, mut arms: BTreeMap<u32, usize>) -> Select
         if let Some(binding) = role {
             let mut scope = crate::expr::Scope::at_arm(&guarded, node.arm);
             scope.finite_items = true;
-            scope.budget = Some(Default::default());
             let _ = expr::finite(&guarded, binding.expr, &scope, &mut |value| {
                 if let Some(role) = value.as_str() {
                     roles.insert(role.to_owned());

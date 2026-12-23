@@ -195,6 +195,61 @@ fn switch_first_layout_reserves_the_fitted_frame_before_flex_distribution() {
     }
 }
 
+/// UIKit picks the face of a family other than the system’s from the text style row.
+#[cfg(exact_typography)]
+#[test]
+fn a_heading_in_a_named_family_publishes_its_weight_in_its_text_style() {
+    use exact_scene::{Heading, Snapshot, TextStyle};
+    let mut s = boot(
+        r#"component App:
+  state weight = 500
+  action thin:
+    weight = 400
+  view:
+    column font-family="Inter":
+      input testId="unset" role="heading" font-family="Inter" aria-label="Unset"
+      column font-weight=800:
+        h2 "Set" testId="set" font-weight=weight
+        h2 "Mono" testId="mono" font-family="monospace" font-weight=600
+        input testId="field" role="heading" font-family="Inter" font-weight=500 aria-label="Title"
+        h4 "Inherited" testId="inherited" font-size=20
+        h4 "Default" testId="default"
+        h2 "System" testId="system" font-family="system-ui" font-weight=500
+      button "Thin" testId="thin" press=thin
+"#,
+    );
+    let mut scene = Snapshot::default();
+    for set in [500, 400] {
+        let next = s.engine().unwrap().take_revision().unwrap().unwrap();
+        scene.apply(&next).unwrap();
+        let h = next.header;
+        let ack = exact_engine_api::Acknowledgement::new(h.session, h.revision, h.generation);
+        assert_eq!(s.engine().unwrap().acknowledge(ack), Verdict::Accepted);
+        for (name, authored, weight) in [
+            ("set", 1, set),
+            ("mono", 1, 600),
+            ("field", 1, 500),
+            ("inherited", 0, 800),
+            ("default", 0, 600),
+            ("unset", 0, 0),
+            ("system", 1, 0),
+        ] {
+            let node = target(&mut s, name).node;
+            let style = scene.row::<TextStyle>(node).unwrap().0;
+            assert_eq!(
+                (style.own_weight, style.weight),
+                (authored, weight),
+                "{name}"
+            );
+            let heading = scene.row::<Heading>(node).unwrap().0.weight;
+            assert!(weight == 0 || heading == weight, "{name}: {heading}");
+        }
+        let thin = target(&mut s, "thin");
+        let verdict = post(&mut s, thin, NativeEvent::Activate, 1);
+        assert_eq!(verdict, Verdict::Accepted);
+    }
+}
+
 #[cfg(exact_apple_markdown)]
 #[test]
 fn markdown_label_publishes_the_lines_and_faces_measured_for_uikit() {

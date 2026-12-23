@@ -87,6 +87,14 @@ fn unsupported(plan: &exact_plan::Plan, ios: bool) -> Vec<&'static str> {
             selection::geometry_scroll(plan),
             "scroll geometry from `exactGeometry`",
         ),
+        (
+            ios && selection::marked_input(plan),
+            "an input handler with an `InputEvent` parameter",
+        ),
+        (
+            ios && selection::composition_end(plan),
+            "a field's `compositionend` handler",
+        ),
         (selection::field_submit(plan), "a field's `submit` handler"),
         (
             selection::separator_keys(plan),

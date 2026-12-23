@@ -736,6 +736,71 @@ fn pair<'a>(words: &[&'a str]) -> Option<(&'a str, &'a str)> {
     }
 }
 
+#[derive(Clone, Copy)]
+pub enum TextAlign {
+    Start,
+    End,
+    Left,
+    Right,
+    Center,
+    Justify,
+    LegacyLeft,
+    LegacyRight,
+    LegacyCenter,
+}
+
+impl TextAlign {
+    pub fn parse(value: &str) -> Option<Self> {
+        use TextAlign::*;
+        [
+            Start,
+            End,
+            Left,
+            Right,
+            Center,
+            Justify,
+            LegacyLeft,
+            LegacyRight,
+            LegacyCenter,
+        ]
+        .into_iter()
+        .find(|align| align.name() == value)
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Start => "start",
+            Self::End => "end",
+            Self::Left => "left",
+            Self::Right => "right",
+            Self::Center => "center",
+            Self::Justify => "justify",
+            Self::LegacyLeft => "-webkit-left",
+            Self::LegacyRight => "-webkit-right",
+            Self::LegacyCenter => "-webkit-center",
+        }
+    }
+
+    pub fn legacy(self) -> bool {
+        matches!(
+            self,
+            Self::LegacyLeft | Self::LegacyRight | Self::LegacyCenter
+        )
+    }
+
+    pub fn line(self) -> exact_layout::TextAlign {
+        use exact_layout::TextAlign::*;
+        match self {
+            Self::Start => Start,
+            Self::End => End,
+            Self::Left | Self::LegacyLeft => Left,
+            Self::Right | Self::LegacyRight => Right,
+            Self::Center | Self::LegacyCenter => Center,
+            Self::Justify => Justify,
+        }
+    }
+}
+
 const ALIGN: &str = "start end center flex-start flex-end";
 fn alignment(value: &str, position: &str, keywords: &str) -> bool {
     let normalized = value.strip_prefix("first ").filter(|v| *v == "baseline");
@@ -876,7 +941,7 @@ fn validate(name: &str, value: &str) -> Result<(), String> {
             "normal embed isolate bidi-override isolate-override plaintext",
         ),
         "overflow-wrap" => one_of(value, "normal anywhere break-word"),
-        "text-align" => one_of(value, "start end left right center justify"),
+        "text-align" => TextAlign::parse(value).is_some(),
         "text-orientation" => one_of(value, "mixed sideways"),
         "caption-side" => one_of(value, "top bottom"),
         "vertical-align" => one_of(value, "baseline top bottom"),

@@ -1,7 +1,7 @@
 import UIKit
 
 let nextFieldTitle: String? = nil
-enum FieldPost { case input, change, submit }
+enum FieldPost { case input, marked, change, submit }
 
 @MainActor
 func postFieldCompletion(
@@ -150,7 +150,7 @@ extension TextAreaProbeMain {
           host.textInputDidEnd(field)
           host.fieldCompletionInputsDrained(0)
           check(
-            host.posts.map(\.2) == [.input, .change]
+            host.posts.map(\.2) == [.marked, .change]
               && host.posts.allSatisfy { $0.1.utf16.elementsEqual(edit.utf16) }
               && field.textInputText.utf16.elementsEqual(edit.utf16),
             "\(name) lost the committed \(edit) with unchanged binding, final edit \(finalEdit)")

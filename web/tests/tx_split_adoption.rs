@@ -107,6 +107,7 @@ fn build_tx_split_browser_fixtures() {
     std::fs::create_dir_all(&base).unwrap();
 
     // 1. Mixed render=build (control-free Home) + render=request (PDP + live resource + controlled input + mutation).
+    // Every page is under Home here. The storefront has several roots.
     let shop_app = base.join("_src_shop");
     std::fs::create_dir_all(&shop_app).unwrap();
     let mut shop_items = String::new();
@@ -133,8 +134,8 @@ fn build_tx_split_browser_fixtures() {
                 "]\n",
                 "routes nav:\n",
                 "  home \"/\" render=build\n",
-                "  catalog \"/catalog\" render=build\n",
-                "  product \"/products/:handle\" render=request\n",
+                "    catalog \"/catalog\" render=build\n",
+                "    product \"/products/:handle\" render=request\n",
                 "  notfound render=build\n",
                 "source fetchCart() -> Cart:\n",
                 "  url \"https://shop.example/api/cart\"\n",
@@ -515,6 +516,118 @@ component App:
     for file in std::fs::read_dir(base.join("panes/regions")).unwrap() {
         let js = std::fs::read_to_string(file.unwrap().path()).unwrap();
         assert!(!js.contains("row.attrs?.['data-route-frame']"));
+    }
+
+    // 4. One page has the keyed list that needs leaf updates. The other shows the same string
+    // without one: in alike columns beside a component, below a list whose role changes, and in a
+    // text that both pages show.
+    let list = concat!(
+        "        for w in [\"x\", \"y\"] key=w:\n",
+        "          text word testId=\"listed\"\n",
+    );
+    let pages = [
+        (
+            "columns",
+            list,
+            concat!(
+                "        row:\n",
+                "          column:\n",
+                "            Badge(label=word)\n",
+                "            button word press=next testId=\"next\"\n",
+                "          column:\n",
+                "            Badge(label=word)\n",
+                "            button word press=next testId=\"next\"\n",
+            ),
+            "",
+        ),
+        (
+            "grouped",
+            list,
+            concat!(
+                "        button \"Next\" press=next testId=\"next\"\n",
+                "        button \"Turn\" press=turn testId=\"turn\"\n",
+                "        list listStyle=\"plain\" role=(on ? \"list\" : \"group\"):\n",
+                "          section:\n",
+                "            text word testId=\"word\"\n",
+                "            text \"Other\"\n",
+            ),
+            "",
+        ),
+        (
+            "shared",
+            "",
+            list,
+            concat!(
+                "      button \"Next\" press=next testId=\"next\"\n",
+                "      text word testId=\"word\"\n",
+            ),
+        ),
+    ];
+    for (name, home, view, both) in pages {
+        let app = base.join(format!("_src_{name}"));
+        std::fs::create_dir_all(&app).unwrap();
+        std::fs::write(
+            app.join("app.json"),
+            format!(r#"{{"name":"Words","app":{{"id":"test.{name}tx","name":"Words"}}}}"#),
+        )
+        .unwrap();
+        std::fs::write(
+            app.join("app.contract"),
+            format!(
+                concat!(
+                    "routes nav:\n",
+                    "  tab home \"/\"\n",
+                    "  tab second \"/second\"\n\n",
+                    "component App:\n",
+                    "  state word = \"a\"\n",
+                    "  state on = false\n",
+                    "  action next:\n",
+                    "    word = `${{word}}b`\n",
+                    "  action turn:\n",
+                    "    on = !on\n",
+                    "  action follow(url: string):\n",
+                    "    nav = go(nav, url)\n",
+                    "  view:\n",
+                    "    column navigationKey=`${{top(nav).id}}` navigate=follow:\n",
+                    "      link \"Second\" href=\"/second\" testId=\"second\"\n",
+                    "      if top(nav).name == \"home\":\n",
+                    "{home}",
+                    "{pad}",
+                    "      if top(nav).name == \"second\":\n",
+                    "        text \"Second page\" testId=\"opened\"\n",
+                    "{view}",
+                    "{pad}",
+                    "{both}",
+                    "component Badge(label: string):\n",
+                    "  view:\n",
+                    "    text label testId=\"word\"\n",
+                ),
+                pad = pad,
+                home = home,
+                view = view,
+                both = both,
+            ),
+        )
+        .unwrap();
+        let built = build(&Build {
+            app,
+            out: base.join(name),
+            development: false,
+            fragment: None,
+        });
+        assert_eq!(
+            built.exit_code, 0,
+            "{name} build failed: {:?}",
+            built.findings
+        );
+        assert!(
+            base.join(name).join("regions").exists(),
+            "{name} must be split"
+        );
+        // No row of `shared` updates a leaf, so its pages can wait to load their script.
+        let home = std::fs::read_to_string(base.join(name).join("index.html")).unwrap();
+        assert_eq!(home.contains("leafInputs"), name != "shared", "{name}");
+        assert_eq!(home.contains("wake()"), name == "shared", "{name}");
     }
 
     if std::env::var_os("EXACT_TX_BROWSER_OUT").is_none() {

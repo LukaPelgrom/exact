@@ -298,6 +298,7 @@ impl Form {
     }
 
     fn start_document(&mut self, source: Source<'_>) -> Result<(), String> {
+        let listed = self.listed().next().is_some();
         let [field] = self.fields.as_mut_slice() else {
             return Err("Give the document one editable textarea.".into());
         };
@@ -305,6 +306,7 @@ impl Form {
         if self.document.is_some()
             || self.shown.is_some()
             || self.conditional
+            || listed
             || !self.buttons.is_empty()
             || !field.multiline
             || field.read_only

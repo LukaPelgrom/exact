@@ -446,14 +446,15 @@ fn verify_walk(
                     verify_ios_unsigned_binary(&read_all()?, rel, simulator)?;
                 }
             }
-            Core | AndroidBuilder | MacosHost | Javascript | WebBake | ManagedRust => {
+            Core | AndroidBuilder | MacosHost | Javascript | Typescript | WebBake | ManagedRust => {
                 let windows = target == Target::WindowsX64.tag();
                 let is_bin = match component {
                     ManagedRust => managed_command(rel, target),
+                    Typescript => crate::typescript_commands(target).contains(&rel),
                     WebBake => rel == crate::component_entry(component, target),
                     _ => rel.starts_with("bin/"),
                 };
-                if matches!(component, ManagedRust | WebBake)
+                if matches!(component, ManagedRust | WebBake | Typescript)
                     && is_bin
                     && strict_host
                     && !crate::archive_executable(&path, &meta, target)

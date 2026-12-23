@@ -12,6 +12,9 @@ pub(crate) struct NameGuards {
     /// Those guards, by route name and site: only their own route's selection emits them.
     pub(super) quiet: BTreeMap<(String, Site), Vec<usize>>,
     pub(super) names: BTreeMap<u32, String>,
+    /// The guards that only one route name passes, with that name. They may read the current
+    /// one through a derive.
+    one_page: BTreeMap<u32, String>,
 }
 
 pub(super) type Site = (Option<u32>, Option<u32>);
@@ -63,6 +66,9 @@ pub(super) fn name_guards<'a>(plan: &'a Plan<'_>) -> &'a NameGuards {
                 continue;
             }
             let id = id as u32;
+            if let Some(name) = guarded_name(plan, &written_out(plan, region.subject)) {
+                guards.one_page.insert(id, name.into());
+            }
             if let Some(name) = direct_name_guard(plan, region.subject) {
                 guards.indexed.insert(id);
                 guards.by_name.entry(name.into()).or_default().push(id);
@@ -96,13 +102,59 @@ pub(super) fn name_guards<'a>(plan: &'a Plan<'_>) -> &'a NameGuards {
     })
 }
 
+/// Whether only one route shows an arm. Any other arm counts as shown by several.
+pub(crate) fn one_page(plan: &Plan, arm: Option<exact_plan::ArmsId>) -> bool {
+    let guards = &name_guards(plan).one_page;
+    plan.lexical_arms(arm).into_iter().any(|(arm, region)| {
+        guards.contains_key(&region.0) && plan.region(region).arms.iter().next() == Some(arm)
+    })
+}
+
+/// Whether every route shows a list. A guard on the route that `one_page` does not know counts
+/// as showing neither of its arms.
+pub(crate) fn every_page_lists(plan: &Plan) -> bool {
+    *plan.facts.view.every_page_lists.get_or_init(|| {
+        let guards = name_guards(plan);
+        let mut names = plan.routes.iter().map(|route| plan.str(route.name));
+        names.all(|name| {
+            let arm = |id| match guards.one_page.get(id) {
+                Some(own) => usize::from(own != name),
+                None => usize::MAX,
+            };
+            let on_route = guards.indexed.iter().chain(&guards.other);
+            let mut view = plan.selection();
+            view.facts.route_arms = Some(on_route.map(|id| (*id, arm(id))).collect());
+            crate::bindings::retained_each(&view)
+        })
+    })
+}
+
+/// The operations of an expression, with each derive it names replaced by its body.
+fn written_out(plan: &Plan, code: Code) -> Vec<(Opcode, u64)> {
+    let ops = |code| exact_plan::bytecode::instructions(plan.code(code)).flatten();
+    ops(code)
+        .flat_map(|op| match op.op {
+            Opcode::LoadDerive => ops(plan.derives[op.args[0] as usize].body)
+                .filter(|op| op.op != Opcode::Return)
+                .collect(),
+            _ => vec![op],
+        })
+        .map(|op| (op.op, op.args[0]))
+        .collect()
+}
+
 pub(super) fn direct_name_guard<'a>(plan: &'a Plan<'_>, code: Code) -> Option<&'a str> {
-    use Opcode::{Call, Eq, Field, LoadSlot, Return, Str};
     let ops = exact_plan::bytecode::instructions(plan.code(code))
         .map(|op| op.map(|op| (op.op, op.args[0])))
         .collect::<Result<Vec<_>, _>>()
         .ok()?;
-    let name = match ops.as_slice() {
+    guarded_name(plan, &ops)
+}
+
+/// The route name that a guard compares with the current one.
+fn guarded_name<'a>(plan: &'a Plan<'_>, ops: &[(Opcode, u64)]) -> Option<&'a str> {
+    use Opcode::{Call, Eq, Field, LoadSlot, Return, Str};
+    let name = match ops {
         [(LoadSlot, slot), (Call, top), (Field, 1), (Str, name), (Eq, _), (Return, _)]
         | [(Str, name), (LoadSlot, slot), (Call, top), (Field, 1), (Eq, _), (Return, _)]
             if *top == Stdlib::Top as u64

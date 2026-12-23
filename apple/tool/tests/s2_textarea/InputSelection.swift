@@ -81,7 +81,7 @@ extension TextAreaProbeMain {
         let b = field.position(from: field.beginningOfDocument, offset: end)!
         field.selectedTextRange = field.textRange(from: a, to: b)
       }
-      scene.hints[1]!.selection_change = 1
+      scene.hints[1]!.editor_events = 3
       enum Commit { case echo, replace, blur }
       for route in [Commit.echo, .replace, .blur] {
         if route == .replace && field is SceneTextArea { continue }
@@ -100,6 +100,8 @@ extension TextAreaProbeMain {
         check(field.markedTextRange != nil && host.selections.isEmpty, "\(name) published a mark")
         commitFromTimer(field, blur: route == .blur ? blur : nil)
         settleSelection()
+        check(host.commits == ["10 a中ca😀a中cb"], "\(name) \(route) composition \(host.commits)")
+        host.commits.removeAll()
         switch route {
         case .echo:
           check(
@@ -115,6 +117,79 @@ extension TextAreaProbeMain {
       }
       field.active = true
       guard let field = field as? UITextField else { continue }
+      if let line = field as? SelectionField {
+        #if SCROLL
+          line.text = ""
+          line.setMarkedText("かな", selectedRange: NSRange(location: 2, length: 0))
+          edit()
+          host.settleFields()
+          // Silence the delegates so only the run-loop fallback can report confirmation.
+          line.delegate = nil
+          line.removeTarget(host, action: #selector(SessionView.edit(_:)), for: .editingChanged)
+          DispatchQueue.main.async {
+            host.caretRequests = 0
+            line.unmarkText()
+            host.installField(line)
+            for _ in 0..<2 {
+              let stop = CFRunLoopObserverCreateWithHandler(
+                nil, CFRunLoopActivity.beforeWaiting.rawValue, false, 1
+              ) { _, _ in CFRunLoopStop(CFRunLoopGetMain()) }
+              CFRunLoopAddObserver(CFRunLoopGetMain(), stop, .defaultMode)
+              CFRunLoopRunInMode(.defaultMode, 1, false)
+            }
+            check(
+              host.caretRequests == 1,
+              "one confirmation requested the caret \(host.caretRequests) times")
+          }
+          settleSelection()
+          settleSelection()
+          check(host.commits == ["12 かなかな"], "unchanged confirmation \(host.commits)")
+          host.commits.removeAll()
+        #endif
+        line.text = "前"
+        select(1, 1)
+        line.setMarkedText("かな", selectedRange: NSRange(location: 2, length: 0))
+        edit()
+        line.unmarkText()
+        line.setMarkedText("ご", selectedRange: NSRange(location: 1, length: 0))
+        edit()
+        line.unmarkText()
+        host.textInputDidChangeSelection(line)
+        settleSelection()
+        check(host.commits == ["6 ご前かなご"], "updated mark \(host.commits)")
+        host.commits.removeAll()
+        line.text = ""
+        line.setMarkedText("かな", selectedRange: NSRange(location: 2, length: 0))
+        edit()
+        host.settleFields()
+        line.unmarkText()
+        host.textInputDidChangeSelection(line)
+        scene.texts[1] = "abcdefghijkl"
+        host.fieldFace(1)
+        settleSelection()
+        check(host.commits == ["12 かなかな"], "assignment replaced commit \(host.commits)")
+        host.commits.removeAll()
+        select(10, 10)
+        line.setMarkedText("か", selectedRange: NSRange(location: 1, length: 0))
+        edit()
+        line.unmarkText()
+        line.text = ""
+        host.textInputDidChangeSelection(line)
+        settleSelection()
+        check(host.commits == ["0 "], "cleared mark \(host.commits)")
+        for (value, data) in [("a😀b", "8 😀"), ("😀b", "0 "), ("a😀", "0 ")] {
+          host.commits.removeAll()
+          line.text = "ab"
+          select(1, 1)
+          line.setMarkedText("か", selectedRange: NSRange(location: 1, length: 0))
+          edit()
+          line.unmarkText()
+          line.text = value
+          host.textInputDidChangeSelection(line)
+          settleSelection()
+          check(host.commits == [data + value], "mark split a surrogate pair \(host.commits)")
+        }
+      }
       for edits in [true, false] {
         host.listenEdits = edits
         scene.texts[1] = "a😀b"
@@ -130,8 +205,8 @@ extension TextAreaProbeMain {
             && host.selections.map(\.2) == ["1 1 none change\nq"],
           "\(name) must report the replacement caret once with edits=\(edits)")
       }
-      scene.hints[1]!.selection_change = 0
-      scene.hints[2]!.selection_change = 1
+      scene.hints[1]!.editor_events = 0
+      scene.hints[2]!.editor_events = 1
       host.fieldFace(1)
       settleSelection()
       host.selections.removeAll()
@@ -141,6 +216,16 @@ extension TextAreaProbeMain {
       check(
         scene.hintReads == 0 && host.selections.isEmpty,
         "\(name) observed a selection without a listener")
+      if field === bar.editor {
+        scene.hints[1]!.editor_events = 2
+        field.setMarkedText("か", selectedRange: NSRange(location: 1, length: 0))
+        edit()
+        field.unmarkText()
+        host.textInputDidChangeSelection(bar.editor)
+        header.bind(SelectionSearchField(frame: frame), host, scene)
+        settleSelection()
+        check(host.commits.isEmpty, "replaced header editor delivered a stale commit")
+      }
     }
   }
 

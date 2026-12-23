@@ -66,7 +66,8 @@ pub(crate) type RangeReads = std::rc::Rc<std::cell::RefCell<std::collections::BT
 #[derive(Clone, Default)]
 pub(crate) struct Scope {
     pub turns: bool,
-    proof_derives: Option<analysis::ProofDerives>,
+    proofs: Option<std::rc::Rc<analysis::ProofCache>>,
+    proof_kind: Option<analysis::ProofKind>,
     pub(crate) pending_derives: Option<crate::derive::Pending>,
     pub(crate) gesture: bool,
     pub(crate) ordered: bool,
@@ -92,9 +93,8 @@ pub(crate) struct Scope {
     pub(crate) finite_items: bool,
     credential_alternatives: Option<fn(&str) -> bool>,
     // Recursive probes share a counter. Ordinary script emission has none.
-    pub(crate) budget: Option<std::rc::Rc<std::cell::Cell<usize>>>,
+    budget: Option<std::rc::Rc<std::cell::Cell<usize>>>,
     pub(crate) command_site: Option<crate::commands::HandlerSite>,
-    prove_id_text: bool,
     command_args: Option<exact_plan::ArgsRange>,
     authored_data: dataset::Scope,
     pub(crate) guarded_resource: bool,
@@ -448,8 +448,8 @@ fn lower_checked(
         out.push_str(&format!("var {name}={};", value.js));
         value.js = name;
     };
-    let prove_id_text =
-        scope.prove_id_text || ops.iter().any(|i| crate::commands::dialog_command(plan, i));
+    let prove_id_text = scope.proof_kind == Some(analysis::ProofKind::IdText)
+        || ops.iter().any(|i| crate::commands::dialog_command(plan, i));
     // Keep branch, opcode and result temporaries off the stack while
     // recursively lowering the body of an uncached derive.
     for (at, i) in ops.iter().enumerate() {

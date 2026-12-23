@@ -1,7 +1,8 @@
 //! Build-time font-stack inspection and shared `font-stacks.json` serialization (`LLP 1019`, `P9`, `P11`).
 use crate::predicates::binds_style;
-use exact_kernel_style::StyleId;
-use exact_plan::{value::quote_json, Plan};
+use exact_core_plan::{literal_value, BindingKey};
+use exact_kernel_style::{generated::PropId, StyleId};
+use exact_plan::{value::quote_json, BindingsRow, Plan, Value};
 use std::fmt::Write;
 
 /// Whether `p` declares any custom font stack (`stacks.len() > 8`), declared font family
@@ -10,6 +11,21 @@ use std::fmt::Write;
 /// generic font descriptors without linking bundled font discovery (`P9`, `LLP 1019`).
 pub fn plan_uses_custom_fonts(p: &Plan) -> bool {
     !p.faces.is_empty() || !p.families.is_empty() || p.stacks.len() > 8
+}
+
+/// Whether `p` can put a heading in a family other than the system's (stacks 0 to 2).
+/// A computed role or family counts. A literal `inherit` or `unset` names no family.
+pub fn plan_uses_family_headings(p: &Plan) -> bool {
+    let heading = |b: BindingsRow| {
+        b.is_prop(PropId::AccessibilityRole) && b.direct_text(p).is_none_or(|r| r == "heading")
+    };
+    let family = |b: BindingsRow| {
+        b.is_style(StyleId::FontFamily)
+            && !literal_value(p, &b).is_some_and(|v| {
+                matches!(v, Value::Number(n) if n < 3.) || crate::style::unsets(b.id, &v)
+            })
+    };
+    p.bindings.iter().any(heading) && p.bindings.iter().any(family)
 }
 
 /// Whether `p` binds `font-family` (including built-in generic families like `monospace`/`serif`)

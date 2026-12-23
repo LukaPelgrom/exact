@@ -507,10 +507,12 @@ unsafe fn check_supplied_plan() -> Result<()> {
     });
     let mut title = [0; 64];
     let len = GetWindowTextW(dialog, &mut title);
-    assert_eq!(
-        String::from_utf16_lossy(&title[..len as usize]),
+    let expected = if cfg!(feature = "note-search") {
+        "Notes"
+    } else {
         "Exact preview error"
-    );
+    };
+    assert_eq!(String::from_utf16_lossy(&title[..len as usize]), expected);
     PostMessageW(Some(dialog), WM_CLOSE, WPARAM(0), LPARAM(0))?;
     assert!(!until("invalid plan exit", || bad.0.try_wait().unwrap()).success());
     Ok(())

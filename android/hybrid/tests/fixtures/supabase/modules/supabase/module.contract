@@ -1,0 +1,4 @@
+module:
+  async openSession(createAfterSignOut: boolean) -> string
+  async pushNotes(login: string, bodies: string[]) -> boolean
+  async signOut(login: string) -> boolean

@@ -19,10 +19,15 @@ impl Platform for Fixed {
 #[derive(Clone, Copy, Debug)]
 enum Input {
     Text,
+    Marked,
     Key,
     Hover,
 }
 impl Input {
+    fn edits_text(self) -> bool {
+        matches!(self, Input::Text | Input::Marked)
+    }
+
     fn event(self, target: Target) -> Event {
         let (kind, value) = match self {
             Self::Text => {
@@ -31,6 +36,7 @@ impl Input {
                     text: "new".into(),
                 }
             }
+            Self::Marked => (NativeEvent::MarkedInput, "new"),
             Self::Key => (NativeEvent::Key, "x\nKeyX\nfalse\nfalse"),
             Self::Hover => (NativeEvent::HoverEnter, ""),
         };
@@ -202,7 +208,7 @@ fn order(input: Input, rows: usize, overtakes: bool) -> Result<(), String> {
     assert_eq!(session.run_next::<0>().unwrap().0, Verdict::WrongSession);
     let before = session.base.engine().unwrap().engine.next_turn_index();
     assert!(input.post(raw, owner, shown));
-    assert_eq!(edit_queued(), matches!(input, Input::Text));
+    assert_eq!(edit_queued(), input.edits_text());
     assert!(!unsafe {
         exact_images_clock_shown_field_edit_queued(raw, owner.node, owner.generation + 1)
     });
@@ -212,9 +218,9 @@ fn order(input: Input, rows: usize, overtakes: bool) -> Result<(), String> {
     }
     let started = std::time::Instant::now();
     assert!(unsafe { exact_images_run(raw) });
-    assert_eq!(matches!(input, Input::Text), edit_queued());
+    assert_eq!(input.edits_text(), edit_queued());
     assert!(unsafe { exact_images_run(raw) });
-    assert_eq!(overtakes && matches!(input, Input::Text), edit_queued());
+    assert_eq!(overtakes && input.edits_text(), edit_queued());
     let revision = session.take(false).cast::<Revision>();
     assert!(!revision.is_null());
     drop(unsafe { Box::from_raw(revision) });
@@ -236,7 +242,7 @@ fn order(input: Input, rows: usize, overtakes: bool) -> Result<(), String> {
 #[test]
 fn an_image_press_retires_the_later_edit_key_and_hover_before_they_run() {
     for rows in [8, 64] {
-        for input in [Input::Text, Input::Key, Input::Hover] {
+        for input in [Input::Text, Input::Marked, Input::Key, Input::Hover] {
             order(input, rows, false).unwrap();
             assert_eq!(
                 order(input, rows, true),

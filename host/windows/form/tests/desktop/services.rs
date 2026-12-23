@@ -458,6 +458,8 @@ enum Trial<'a> {
     Save(&'a std::path::Path),
     #[cfg(feature = "gpu-fields")]
     Recovery,
+    #[cfg(feature = "apps")]
+    Menu,
     TextSize,
     Scroll,
     Spelling,
@@ -509,6 +511,8 @@ unsafe fn check_form(hwnd: HWND, plan: FormPlan, trial: Trial<'_>) -> Result<()>
             content_height: page.content_height,
             fields: page.fields,
             buttons: page.buttons,
+            #[cfg(feature = "apps")]
+            menu: page.menu,
             revision: page.revision,
             view,
             requested,
@@ -529,6 +533,8 @@ unsafe fn check_form(hwnd: HWND, plan: FormPlan, trial: Trial<'_>) -> Result<()>
         Trial::Save(path) => {
             return actions::check_save(&window, &events, &mut form, saves.unwrap(), path)
         }
+        #[cfg(feature = "apps")]
+        Trial::Menu => return actions::check_menu(&window, &mut form, &events, reply),
         Trial::Spelling => return reflow::check_spelling(&window, &events),
         Trial::Scroll => return reflow::check_scroll(&window, &mut form, &events, reply),
         #[cfg(feature = "gpu-fields")]
@@ -839,6 +845,8 @@ unsafe fn check_form(hwnd: HWND, plan: FormPlan, trial: Trial<'_>) -> Result<()>
             content_height: page.content_height,
             fields: page.fields,
             buttons: page.buttons,
+            #[cfg(feature = "apps")]
+            menu: page.menu,
             revision: displayed,
             view: Some(view),
             requested: false,

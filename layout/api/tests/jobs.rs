@@ -776,6 +776,27 @@ fn a_length_grows_by_whole_layout_units() {
             "{value:?}"
         );
     }
+    // min(10%, 1px + 5%) grows as a whole, and once for each amount.
+    let half = CalcExpression {
+        px: 1.,
+        percent: "5".parse().unwrap(),
+        ..Default::default()
+    };
+    let tenth = CalcExpression {
+        percent,
+        ..Default::default()
+    };
+    let min = CalcValue::compare(CalcFunction::Min, vec![tenth.into(), half.into()]).unwrap();
+    let min = LengthValue::Calc(job.intern_calc_value(min));
+    let grown = job.add_length(min, raw(96), LayoutUnit::ZERO);
+    for (basis, sum) in [(640, 64 + 96), (6400, 64 + 320 + 96)] {
+        let calc = job.tree().calc_table();
+        assert_eq!(
+            resolve_length(grown, Some(raw(basis)), calc),
+            Ok(Some(raw(sum)))
+        );
+    }
+    assert_eq!(job.add_length(min, raw(96), LayoutUnit::ZERO), grown);
     let keyword = LengthValue::Keyword(SizeKeyword::MinContent);
     assert_eq!(job.add_length(keyword, raw(64), LayoutUnit::ZERO), keyword);
 }

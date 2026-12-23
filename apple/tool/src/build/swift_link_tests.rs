@@ -1411,7 +1411,7 @@ fn only_observed_editors_link_selection_beside_a_search_field() {
             let links = emitted(hooks);
             assert_eq!(links.contains("struct TextAreaSelections"), !observed);
             assert_eq!(links.contains("extension SearchClear"), observed);
-            assert_eq!(links.contains("r.selection_change"), observed);
+            assert_eq!(links.contains("r.editor_events"), observed);
         }
     }
 }

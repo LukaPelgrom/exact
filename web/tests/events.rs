@@ -41,7 +41,8 @@ fn every_generated_event_has_one_disposition() {
             ),
         }
     }
-    assert_eq!(kinds.len(), 92);
+    assert_eq!(kinds.len(), 93);
+    assert!(admit(E::Compositionend).unwrap_err().contains("submit"));
     assert!(admit(E::Dragstart).is_err());
     assert!(admit(E::Dragend).is_err());
     assert!(admit(E::Dragover).is_err());

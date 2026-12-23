@@ -472,7 +472,10 @@ class ExactActivity : MotionActivity() {
                 splashExit.handoff(separateWindow) {
                     view.remove()
                     // Android 12 restores the appearance saved at attachment, before any theme change.
-                    if (Build.VERSION.SDK_INT <= 32) window.applySystemBarAppearance(darkMode)
+                    if (Build.VERSION.SDK_INT <= 32) {
+                        window.applySystemBarAppearance(darkMode)
+                        if (STATUS_BAR_STYLE) canvasView.invalidate()
+                    }
                 }
                 if (view.parent == null) return@setOnExitAnimationListener
                 view.importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS

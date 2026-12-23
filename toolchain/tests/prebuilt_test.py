@@ -88,7 +88,7 @@ def examine_pack(pack):
     else:
         assert " INTERP " not in passed(command("readelf", "-lW", bootstrap))
     base_parts = {"javascript", "browser", "web-motion"}
-    assert base_parts <= record["parts"].keys() <= base_parts | {"managed-rust", "web-bake"}
+    assert base_parts <= record["parts"].keys() <= base_parts | {"managed-rust", "web-bake", "typescript"}
     assert "web-bake" not in record["parts"] or "managed-rust" in record["parts"]
     print(f"pack {record['commit']}, bootstrap {record['bootstrap_bytes']} bytes {record['bootstrap_sha256']}")
     required = {
@@ -100,6 +100,7 @@ def examine_pack(pack):
         "web-motion": {"motion.wasm"},
         "web-bake": {"libexec/exact-web-bake", "lib/wasm32-unknown-unknown/libexact_plan.rlib"},
         "javascript": {"bin/bun"},
+        "typescript": {"bin/esbuild", "lib/tsc", "lib/lib.es2020.d.ts", "lib/lib.dom.d.ts"},
         "browser": {"session/web/helper.mjs", "tools/browser/app.schema.json", "plan/tables/format.json"},
     }
     for component, row in {"core": record, **record["parts"]}.items():
@@ -841,6 +842,51 @@ def check_packed_rust(root, release, record, origin, env):
     check_publications(root, cache, record, env, build)
 
 
+def check_packed_typescript(root, release, record, origin, env):
+    app, cache = root / "letters", root / "typescript-cache"
+    app.mkdir()
+    fixture = CHECKOUT / "apps/web-fixture/data"
+    config = dict(json.loads((fixture / "app.json").read_bytes()), toolchain="sha256:" + record["hash"])
+    write(app / "app.json", config)
+    shutil.copyfile(fixture / "app.contract", app / "app.contract")
+    entry = app / "app.ts"
+    good = (fixture / "app.ts").read_text()
+    entry.write_text(good)
+    clean = dict(env, PATH="", EXACT_TS_TOOLS_DIR=str(root / "absent"))
+    tools = record["parts"]["typescript"]
+
+    def run(*args):
+        return timed(" ".join(args), [release, app, origin, cache, "--airgapped-origin", "--", *args, "--json"],
+                     cwd=root, env=clean)
+
+    check = ("check", "web", "app.contract")
+    build = ("--static-web", "build", ".", "--out")
+    cold = run(*check)
+    assert json.loads(passed(cold))["findings"] == []
+    assert f"part=typescript fetched_bytes={tools['archive_bytes']} " in cold.stderr
+    assert {k for k, p in record["parts"].items() if (cache / p["hash"]).exists()} == {"typescript"}
+    passed(run(*build, "../first"))
+    entry.write_text(good.replace("  let total", "  const wrong: string = 123;\n  let total"))
+    for result in (run(*check), run(*build, "../bad")):
+        assert result.returncode == 1 and "part=typescript fetched_bytes=0 " in result.stderr, result
+        error, = json.loads(result.stdout)["findings"]
+        assert error["id"] == "contract-ts-typecheck" and "TS2322" in error["message"], error
+        assert error["range"]["file"] == "app.ts" and error["range"]["line"] == 2, error
+    assert not (root / "bad").exists()
+    entry.write_text(good)
+    passed(run(*build, "../again"))
+    assert snapshot(root / "first") == snapshot(root / "again")
+    write(app / "app.json", dict(config, modules=["app-sources"]))
+    passed(run(*build, "../trusted"))
+    assert (root / "trusted/exact-app-modules/index.mjs").is_file()
+    write(app / "app.json", config)
+    (cache / tools["hash"] / "lib/tsc").unlink()
+    damaged = run(*check)
+    error, = json.loads(damaged.stdout)["findings"]
+    assert damaged.returncode == 3 and error["id"] == "web.environment", damaged
+    assert "lib/tsc" in error["message"], error
+
+
 class Prebuilt(unittest.TestCase):
     def test_signed_release_builds_without_rust(self):
         assert PACK, "set EXACT_TOOLCHAIN_TEST_PACK to a pack of the current committed revision"
@@ -893,6 +939,9 @@ class Prebuilt(unittest.TestCase):
                     assert (site / "motion.wasm").read_bytes() == module.read_bytes()
                 else:
                     assert not (site / "motion.wasm").exists()
+
+            if "typescript" in record["parts"]:
+                check_packed_typescript(root, release, record, s.origin, env)
 
             if "web-bake" in record["parts"]:
                 check_packed_rust(root, release, record, s.origin, env)

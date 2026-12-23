@@ -164,6 +164,7 @@ selection_flags! {
         mac_reader: false,
         mac_table: false,
         selection_events: true,
+        composition: false,
         mac_replacements: false,
         mac_text_export: false [shown] from exact_core_plan::text_export_required(plan),
         mac_export_check: false derived(base.archive_plan.mac_text_export

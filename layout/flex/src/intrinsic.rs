@@ -99,7 +99,10 @@ impl Intrinsic {
         let basis = basis.map(|v| (v, item.metrics.clamp(child_inline_axis, v).max(floor)));
         let fits_limits = !orthogonal && (c.main == 1 || reads_offer);
         // A percentage lets a replaced item shrink to its minimum (CSS Sizing 3 §5.2.2).
-        let shrinks = replaced && !orthogonal && s.max_size[0].reads_basis(ctx.tree.calc_table());
+        let calc = ctx.tree.calc_table();
+        let shrinks = replaced
+            && !orthogonal
+            && (s.size[0].reads_basis(calc) || s.max_size[0].reads_basis(calc));
         for (i, contribution) in [sizes.min_content, sizes.max_content]
             .into_iter()
             .enumerate()
@@ -119,6 +122,8 @@ impl Intrinsic {
                 border = item.metrics.min[0].max(item.metrics.edges[0]);
             } else if c.main == 0 {
                 border = border.max(floor);
+            }
+            if c.main == 0 {
                 if let Some((base, hypothetical)) = basis.filter(|_| sum) {
                     let stays = (border > base && s.flex_grow == 0.)
                         || (border < base && s.flex_shrink == 0.);
@@ -269,6 +274,11 @@ impl Intrinsic {
             max_content: max.max(min),
         };
         if !parent.uses_intrinsic_keyword(0) {
+            if !self.input.ignore_preferred_inline_size {
+                if let Some(fit) = self.c.inline_transfer(parent) {
+                    raw = fit.apply(raw);
+                }
+            }
             let sizes = raw.constrained(limits, None, None);
             return FrameStep::Finish(FrameAnswer::Intrinsic(sizes));
         }

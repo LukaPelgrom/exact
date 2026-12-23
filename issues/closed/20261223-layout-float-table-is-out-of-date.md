@@ -1,6 +1,10 @@
 # The table of floats in the layout crates is out of date
 
-**Status** Open · 2026-12-23
+**Status** Closed · 2026-12-23
+
+**Resolution** Safe-area amounts and the `normal` column gap are layout units. The table and the counts in
+LLP 1186 match the code, and the check passes. `LengthValue::sum` and `set_table_tracks` copy an authored
+length, which computed style holds as a float, and the table lists them with that reason.
 
 **Systems** Layout (`layout/unit/floats.toml`)
 
@@ -23,6 +27,3 @@ a new float, which the claim forbids without a reason:
   `normal` gap.
 - `LengthValue::sum` in `layout/api/src/style.rs` and `set_table_tracks` in
   `layout/grid/src/table.rs` copy an authored length without computing with it.
-
-To close this, take the first two out of floats or give them a reason, then bring the table and the
-counts in LLP 1186 up to date.

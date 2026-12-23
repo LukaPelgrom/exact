@@ -934,3 +934,23 @@ fn associated_domains_reach_the_simulator_and_device_signers() {
     sections.remove().unwrap();
     assert!(status.success());
 }
+
+#[test]
+fn account_composition_selects_only_available_entries() {
+    for (from, to, name) in [
+        (
+            "typeTitle(v: string)",
+            "typeTitle(v: string, e: InputEvent)",
+            "InputEvent",
+        ),
+        (
+            "input=typeTitle",
+            "compositionend=typeTitle",
+            "compositionend",
+        ),
+    ] {
+        let app = account_app_with(&[(from, to)]);
+        let error = super::selected(app.path()).unwrap_err();
+        assert!(error.contains(name), "{error}");
+    }
+}
