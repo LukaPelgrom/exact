@@ -1405,7 +1405,7 @@ component App:
                 host,
                 Some(true),
                 false,
-                &mut Vec::new(),
+                &mut exact_core_link::ProductGaps::default(),
             )
             .unwrap();
             let padding = format!(

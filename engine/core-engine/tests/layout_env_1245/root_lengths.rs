@@ -289,6 +289,9 @@ fn dialog_sheet_uses_its_own_safe_rectangle_and_preserves_authored_sizes() {
             engine.update_controller(owner, sample, None, [16., 16.]),
             Verdict::Accepted
         );
+        let work = engine.work().unwrap().1;
+        assert_eq!(work.solver_work, 0);
+        assert_eq!(work.host_measurements, 0);
         sync_snapshot(&mut engine, &mut scene);
         let frame = node_frame(&mut engine, &scene, "sheet");
         assert_eq!(frame.0, 30.);
@@ -304,6 +307,96 @@ fn dialog_sheet_uses_its_own_safe_rectangle_and_preserves_authored_sizes() {
         assert_eq!(original.1, 0.);
         assert_eq!(original.2, if fixed { 230. } else { 680. });
     }
+}
+
+#[cfg(exact_native)]
+#[test]
+fn dialog_sheet_keeps_rows_during_header_motion() {
+    let plan = compile(
+        r#"component App:
+  view:
+    column:
+      button "Open" command="show-modal" commandfor="sheet"
+      dialog id="sheet" navigationDetent="medium large" width="100%" height="100%" testId="sheet":
+        list listStyle="inset-grouped" height="100%" width="100%" testId="list" box-sizing="border-box":
+          section:
+            header position="sticky" top=0:
+              text "Landmarks"
+            row:
+              text "A row whose text must wrap when its available width becomes narrower." testId="label"
+            for k in range(256) key=k:
+              row:
+                text "Mount Fuji"
+            row testId="last":
+              text "More results"
+"#,
+    );
+    let mut engine = grouped::uikit(&plan, host(sample_at(820., 1000.).viewport()));
+    engine.open("/").unwrap();
+    let mut scene = Snapshot::default();
+    sync_snapshot(&mut engine, &mut scene);
+    let owner = mounted(&mut engine, &scene, "sheet");
+    let mut report = OwnerSample {
+        width: 466.,
+        height: 678.,
+        cover: 0,
+        safe_area: SafeAreaInsets {
+            top: 106.,
+            bottom: 34.,
+            ..Default::default()
+        },
+    };
+    let update = |engine: &mut CoreEngine, report| {
+        assert_eq!(
+            engine.update_controller(owner, report, None, [16., 16.]),
+            Verdict::Accepted
+        );
+    };
+    update(&mut engine, report);
+    sync_snapshot(&mut engine, &mut scene);
+    let last = node_frame(&mut engine, &scene, "last");
+    let label = node_frame(&mut engine, &scene, "label");
+    assert!(last.1 > 256. * 44. && label.3 > 0.);
+
+    // Exchange eight points of clearance, then collapse and restore the header.
+    for (top, bottom, moved_only) in [(98., 42., true), (47., 34., false), (106., 34., false)] {
+        report.safe_area.top = top;
+        report.safe_area.bottom = bottom;
+        update(&mut engine, report);
+        let work = engine.work().unwrap().1;
+        assert_eq!(work.host_measurements, 0);
+        if moved_only {
+            assert_eq!(work.solver_work, 0);
+            assert_eq!(work.child_visits, 0);
+        } else {
+            assert!(
+                work.child_visits <= 5,
+                "{} visits at {top}",
+                work.child_visits
+            );
+        }
+        let changed = sync_snapshot(&mut engine, &mut scene);
+        assert_eq!(changed, if moved_only { 1 } else { 2 });
+        let height = report.height - top - bottom;
+        assert_eq!(
+            node_frame(&mut engine, &scene, "sheet"),
+            (0., top, report.width, height)
+        );
+        assert_eq!(
+            node_frame(&mut engine, &scene, "list"),
+            (0., 0., report.width, height)
+        );
+        assert_eq!(node_frame(&mut engine, &scene, "last"), last);
+        assert_eq!(node_frame(&mut engine, &scene, "label"), label);
+    }
+
+    // A narrower sheet must still rewrap the text and move the following rows.
+    report.width = 225.;
+    update(&mut engine, report);
+    sync_snapshot(&mut engine, &mut scene);
+    let growth = node_frame(&mut engine, &scene, "label").3 - label.3;
+    assert!(growth > 0.);
+    assert_eq!(node_frame(&mut engine, &scene, "last").1, last.1 + growth);
 }
 
 #[cfg(exact_native)]

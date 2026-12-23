@@ -1,6 +1,7 @@
 //! What a flex container records of each item it read, for a later edit to ask again.
 use super::support::SimpleItem;
 use crate::geometry::*;
+use core::num::NonZeroU64;
 use exact_layout::*;
 
 /// Out of line: a first layout records nothing.
@@ -20,15 +21,20 @@ pub(super) fn record_flex_child_obs(
     ctx: &StepContext<'_>,
     cold: &mut ColdContext<'_>,
 ) {
-    let (child_space_id, given) = ctx.arena.with_space(child_id, |f, space| {
-        (f.key.0, space.fixed.map(|size| size.is_some()))
-    });
+    let given = [it.given(0), it.given(1)];
+    debug_assert_eq!(
+        given,
+        (ctx.arena).with_space(child_id, |_, space| space.fixed.map(|size| size.is_some()))
+    );
+    // An automatic minimum is no more than the item's own size. It can have raised a smaller
+    // base size to that, which also counts where a row breaks its lines. An item that would
+    // shrink to its minimum is not laid out here.
+    let outer = |inner| inner + it.edges[a];
+    let hides_no_minimum = |size| outer(it.base) >= size || single_line && outer(it.target) > size;
     let mut main_ok = !given[a]
         || (!it.obs_content_main()
             && !it.has_ratio()
-            && (!it.needs_auto_min()
-                || (it.size[a].is_some()
-                    && (it.target + it.edges[a]) >= it.size[a].unwrap_or(ZERO))));
+            && (!it.needs_auto_min() || it.size[a].get().is_some_and(hides_no_minimum)));
     let mut measure_unconstrained_block = false;
     if a == 1
         && !c_definite[1]
@@ -81,13 +87,13 @@ pub(super) fn record_flex_child_obs(
         parent_run: my_serial,
         child: it.node,
         child_solver: it.child_display.child_solver(),
-        child_run: (it.obs_serial != 0).then_some(it.obs_serial),
+        child_run: NonZeroU64::new(it.obs_serial),
         fragment: child_id,
-        space: child_space_id,
         ineligible: !(main_ok && cross_ok),
         measure_unconstrained_block,
         intrinsic_sizes,
         max_content_only: it.min_deferred(),
+        held: false,
     };
     if !keeps_run || !it.obs_reused_prev() || !cold.observed(&obs) {
         cold.record_obs(obs);

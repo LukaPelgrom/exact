@@ -295,7 +295,7 @@ private fun SceneState.subtreeCovers(
     if (EXACT_NATIVE_VIEWS_ENABLED && gt != null && gt.scale <= 0f) return false
     val effAlpha = parentAlpha * n.opacity * (gt?.opacity ?: 1f)
     val effH = gt.heightOr(n.shownHeight)
-    if (n.isCovered || n.isDialogRoot || effAlpha <= 0f) {
+    if ((NATIVE_CONTROLS && n.nativeControl) || n.isCovered || n.isDialogRoot || effAlpha <= 0f) {
         return false
     }
     val hasArea = n.shownWidth > 0f && effH > 0f

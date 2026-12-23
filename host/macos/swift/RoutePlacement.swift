@@ -12,7 +12,7 @@ extension SessionView {
     if let current = routeOwners.pane(id.node, id.generation), current !== pane { return false }
     guard pane.belongs(to: window, owner: id) else { return false }
     let old = placement(id.node, in: snapshot)
-    routeOwners.mounts[id.node] = .init(generation: id.generation, pane: pane)
+    routeOwners.mount(pane, for: id)
     pane.applyAdjustment(snapshot.row(id.node, .controllermargins))
     placeRoute(page, id.node, snapshot, from: old)
     return true

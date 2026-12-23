@@ -1,85 +1,94 @@
 // Fixed-path frozen-input snapshots and immutable generation artifact copies
 // (LLP 1183.008.007 U6, LLP 1183.009 O7/O11, LLP 1229 D4 Slice 2).
+import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import * as fs from 'node:fs';
-import { dirname, join, resolve } from 'node:path';
+import { dirname, join, relative, resolve, sep } from 'node:path';
 import { ownManifest, seedLock } from './new.mjs';
 import { assertLock, checkCargo, readGame, sourced } from './line.mjs';
 
-const SKIP_DIRS = new Set(['target', 'dist', 'dist-kept', 'node_modules', '.git', 'engine']);
-
-// Source paths double as page URLs. Never follow a link while collecting
-// inputs or sweeping stale snapshot files. Keep the engine link in place.
-function* paths(dir, tree, prefix = '') {
-  const source = tree === 'source';
-  const entries = fs.readdirSync(dir, { withFileTypes: true });
-  if (source) entries.sort((a, b) => a.name.localeCompare(b.name));
+/** A delivery may compile data from dist even when the web page writes elsewhere. */
+function collectTree(root, mode, output, dir = root, out = new Map()) {
+  const entries = fs.readdirSync(dir, { withFileTypes: true }).sort((a, b) =>
+    a.name.localeCompare(b.name),
+  );
   for (const entry of entries) {
-    const name = prefix + entry.name;
-    if (name === 'engine') continue;
+    const full = join(dir, entry.name);
+    const rel = relative(root, full).split(sep).join('/');
+    if (rel === output) continue;
+    if (mode !== 'existing' && (rel === '.git' || rel === 'node_modules' || entry.name === '.DS_Store')) continue;
+    const reserved = rel.toLowerCase();
+    if ((reserved === 'engine' || reserved === 'target') &&
+        (rel === reserved || fs.lstatSync(join(root, reserved), { throwIfNoEntry: false })?.ino === fs.lstatSync(full).ino)) continue;
     if (entry.isDirectory()) {
-      if (source && SKIP_DIRS.has(entry.name)) continue;
-      yield* paths(join(dir, entry.name), tree, name + '/');
-    } else if (entry.isFile() || (!source && entry.isSymbolicLink())) {
-      if (source && entry.name === '.DS_Store') continue;
-      yield name;
+      if (mode === 'preview' && !/^tests\/(target|engine|dist|dist-kept)$/.test(rel) &&
+          ['target', 'dist', 'dist-kept', 'node_modules', '.git', 'engine'].includes(entry.name)) continue;
+      if (mode === 'delivery') out.set(rel + '/', Buffer.alloc(0));
+      collectTree(root, mode, output, full, out);
+      if (mode === 'existing') out.set(rel, 'directory');
+    } else if (mode === 'existing') {
+      out.set(rel, entry.isSymbolicLink() ? 'link' : 'file');
+    } else if (entry.isFile()) {
+      out.set(rel, fs.readFileSync(full));
+    } else if (mode === 'delivery') {
+      throw new Error(`cannot freeze ${rel} for delivery; fix: replace the link or special file with an ordinary file`);
     }
   }
+  return out;
 }
 
-/** Writes `bytes` to `file` only if content differs, preserving mtime for Cargo fingerprints. */
-function writeIfChanged(file, bytes) {
-  if (fs.existsSync(file) && bytes.equals(fs.readFileSync(file))) return false;
+/** Refresh Cargo’s mtime fingerprint when either bytes or executable bits change. */
+function writeIfChanged(file, bytes, execute) {
+  const current = fs.lstatSync(file, { throwIfNoEntry: false });
+  const sameMode = execute === undefined || (current?.mode & 0o111) === execute;
+  if (current?.isFile() && sameMode && fs.readFileSync(file).equals(bytes)) return false;
   fs.mkdirSync(dirname(file), { recursive: true });
   fs.writeFileSync(file, bytes);
+  if (execute !== undefined) fs.chmodSync(file, 0o644 | execute);
   return true;
 }
 
-function* sources(dir) {
-  for (const name of paths(dir, 'source')) yield [name, fs.readFileSync(join(dir, name))];
+function ensureSymlink(linkPath, target) {
+  const current = fs.lstatSync(linkPath, { throwIfNoEntry: false });
+  if (current?.isSymbolicLink() && resolve(dirname(linkPath), fs.readlinkSync(linkPath)) === target) return;
+  if (current) fs.rmSync(linkPath, { recursive: true });
+  fs.symlinkSync(target, linkPath);
 }
 
-function sourcesChanged(dir, digest) {
+function digestOf(files, modes) {
+  const hash = createHash('sha256');
+  for (const [path, bytes] of files) {
+    hash.update(JSON.stringify([path, modes?.get(path), bytes.length])).update(bytes);
+  }
+  return hash.digest('hex');
+}
+
+function sourcesChanged(dir, output, digest) {
   try {
-    return digestOf(sources(dir)) !== digest;
+    return digestOf(collectTree(dir, 'preview', output)) !== digest;
   } catch {
     // A file can disappear during the read. The next snapshot reports persistent errors.
     return true;
   }
 }
 
-function linkEngine(dir, engineRoot) {
-  const link = join(dir, 'engine');
-  const current = fs.lstatSync(link, { throwIfNoEntry: false });
-  if (current?.isSymbolicLink() && resolve(dir, fs.readlinkSync(link)) === engineRoot) return;
-  if (current) fs.rmSync(link, { recursive: true });
-  fs.symlinkSync(engineRoot, link);
-}
-
-/**
- * Captures a consistent snapshot of `game.dir` into the fixed-path `snapshotDir` strictly
- * outside `game/`. Unchanged source files retain their mtime so Cargo's incremental cache stays warm;
- * deleted files are removed; `engine` is kept as a symlink; and workspace-member games
- * (`!game.own`) have their standalone `Cargo.toml`, `rust-toolchain.toml`, and `Cargo.lock`
- * prepared as for a new game so both forms share one locked build path.
- */
-export function captureSnapshot(game, snapshotDir, { engineCommit, env = process.env, pageFiles, verifySource } = {}) {
+// Preserve mtimes for Cargo. Turn workspace members into standalone games for the same locked build.
+export function captureSnapshot(game, snapshotDir, { engineCommit, env = process.env, delivery = false, expected, previous, pageFiles, verifySource } = {}) {
   const t0 = performance.now();
   const srcDir = resolve(game.dir);
   const dstDir = resolve(snapshotDir);
   fs.mkdirSync(dstDir, { recursive: true });
 
-  const files = new Map(sources(srcDir));
-  // Member snapshots rewrite the manifest and lock after reading the sources.
+  const target = join(srcDir, 'target');
+  const output = fs.existsSync(target) ? relative(fs.realpathSync(srcDir), fs.realpathSync(target)).split(sep).join('/') : null;
+  if (output === '') throw new Error('target points at game source; use a separate Cargo output directory');
+  const files = collectTree(srcDir, delivery ? 'delivery' : 'preview', output);
+  // A member rewrites the manifest and lock before the build.
   const original = verifySource && !game.own ? digestOf(files) : null;
   const engineRoot = fs.realpathSync(game.engine);
 
   if (!game.own) {
-    const commit =
-      engineCommit ??
-      Bun.spawnSync(['git', '-C', engineRoot, 'rev-parse', 'HEAD'], { stdout: 'pipe' })
-        .stdout.toString()
-        .trim();
+    const commit = engineCommit ?? execFileSync('git', ['-C', engineRoot, 'rev-parse', 'HEAD'], { encoding: 'utf8' }).trim();
     const workspace = Bun.TOML.parse(fs.readFileSync(join(engineRoot, 'game/Cargo.toml'), 'utf8'));
     const rawManifest = files.get('Cargo.toml')?.toString('utf8');
     if (!rawManifest) {
@@ -93,20 +102,27 @@ export function captureSnapshot(game, snapshotDir, { engineCommit, env = process
     files.delete('Cargo.lock');
   }
 
-  linkEngine(dstDir, engineRoot);
+  ensureSymlink(join(dstDir, 'engine'), engineRoot);
 
-  let filesChanged = 0;
-  let filesDeleted = 0;
+  const modes = delivery ? new Map() : undefined;
+  const changes = { filesChanged: 0, filesDeleted: 0 };
 
-  for (const [rel, bytes] of files) {
-    if (writeIfChanged(join(dstDir, rel), bytes)) filesChanged += 1;
+  // Remove the old spelling before writing on a case-insensitive volume.
+  for (const [prev, kind] of collectTree(dstDir, 'existing')) {
+    const path = join(dstDir, prev);
+    if (kind === 'directory') {
+      if (!fs.readdirSync(path).length) fs.rmdirSync(path);
+    } else if (kind === 'link' || (!files.has(prev) && (game.own || prev !== 'Cargo.lock'))) {
+      fs.rmSync(path, { force: true });
+      changes.filesDeleted += 1;
+    }
   }
 
-  for (const prev of paths(dstDir, 'snapshot')) {
-    if (!files.has(prev) && (game.own || prev !== 'Cargo.lock')) {
-      fs.rmSync(join(dstDir, prev), { force: true });
-      filesDeleted += 1;
-    }
+  for (const [rel, bytes] of files) {
+    const execute = delivery && !rel.endsWith('/') ? fs.lstatSync(join(srcDir, rel)).mode & 0o111 : undefined;
+    modes?.set(rel, execute);
+    if (rel.endsWith('/')) fs.mkdirSync(join(dstDir, rel), { recursive: true });
+    else if (writeIfChanged(join(dstDir, rel), bytes, execute)) changes.filesChanged += 1;
   }
 
   if (!game.own) {
@@ -123,59 +139,45 @@ export function captureSnapshot(game, snapshotDir, { engineCommit, env = process
     // The member itself is the one engine package deliberately copied outside the checkout.
     sourced(frozen, packages.filter(p => p.manifest !== frozen.file));
     files.set('Cargo.lock', lock);
-    if (!before?.equals(lock)) filesChanged++;
+    if (!before?.equals(lock)) changes.filesChanged++;
   }
 
-  // Only exact paths in the captured tree can become HTTP responses. The
-  // snapshot excludes symlinks, even when the page lists one explicitly.
   let page;
   if (pageFiles?.size) {
     page = new Map();
     for (const name of pageFiles) {
-      if (!files.has(name)) throw new Error(`Missing page file ${name}. Check files in page.mjs`);
-      page.set(name, files.get(name));
+      const bytes = files.get(name);
+      if (!bytes) throw new Error(`Missing page file ${name}. Check files in page.mjs`);
+      page.set(name, bytes);
     }
   }
-  const digest = digestOf(files);
+  const digest = digestOf(files, modes);
+  if (expected && digest !== expected) throw new Error('game inputs changed during the build; write generated files under OUT_DIR or target');
+  // An older Cargo profile may have skipped the last edit. Never date its inputs before that edit.
+  if (previous?.digest === digest) for (const rel of files.keys()) fs.lutimesSync(join(dstDir, rel), 1, Number(previous.since) / 1000);
   return {
     snapshotDir: dstDir,
+    engineRoot,
     manifestPath: join(dstDir, 'Cargo.toml'),
     digest,
-    sourceChanged: verifySource ? () => sourcesChanged(srcDir, original ?? digest) : undefined,
     page,
     pageDigest: page && digestOf(page),
+    sourceChanged: verifySource ? () => sourcesChanged(srcDir, output, original ?? digest) : undefined,
     fileCount: files.size,
-    filesChanged,
-    filesDeleted,
+    ...changes,
     snapshotMs: Math.round((performance.now() - t0) * 100) / 100,
   };
 }
 
-function digestOf(files) {
-  const hash = createHash('sha256');
-  for (const [rel, bytes] of files) {
-    hash.update(rel);
-    hash.update('\0');
-    hash.update(bytes);
-    hash.update('\0');
-  }
-  return hash.digest('hex');
-}
-
-/**
- * Copies built generation outputs into an immutable `genDir` (`LLP 1183.009 O11`), keeping
- * previous generations readable for `back` rollback and post-commit `O9` witness execution.
- * `entries` is an array of `{ from, to }` where `to` is relative to `genDir`.
- */
+// Keep generations immutable for rollback and witness runs.
 export function copyGenerationArtifacts(entries, genDir) {
   const outDir = resolve(genDir);
   fs.mkdirSync(outDir, { recursive: true });
-  const copied = [];
-  for (const { from, to } of entries) {
+  const copied = entries.map(({ from, to }) => {
     const dest = join(outDir, to);
     fs.mkdirSync(dirname(dest), { recursive: true });
     fs.copyFileSync(from, dest);
-    copied.push(dest);
-  }
+    return dest;
+  });
   return { genDir: outDir, files: copied };
 }

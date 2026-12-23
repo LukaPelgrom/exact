@@ -102,7 +102,10 @@ fn the_sparkline_compiles_to_nodes_rows_and_resolved_animations() {
     );
     // The ring's stroke is inherited from its `g`.
     let computed = ring.computed_style(exact_kernel_style::StyleMask::of(StyleId::Stroke));
-    assert_eq!(computed.stroke, exact_kernel_style::svg::Paint::CurrentColor);
+    assert_eq!(
+        computed.stroke,
+        exact_kernel_style::svg::Paint::CurrentColor
+    );
 }
 
 #[test]
@@ -682,7 +685,10 @@ fn stage_one_geometry_transforms_and_classes() {
         e.style.transform.css(),
         "translate(50px, 25px) rotate(30deg) translate(-50px, -25px)"
     );
-    assert_eq!(e.style.transform_box, exact_kernel_style::TransformBox::FillBox);
+    assert_eq!(
+        e.style.transform_box,
+        exact_kernel_style::TransformBox::FillBox
+    );
     let rect = node("r");
     assert_eq!(
         (rect.style.x.clone(), rect.style.y.clone()),
@@ -702,7 +708,10 @@ fn stage_one_geometry_transforms_and_classes() {
         tick.style.vector_effect,
         exact_kernel_style::VectorEffect::NonScalingStroke
     );
-    assert_eq!(node("g").style.visibility, exact_kernel_style::Visibility::Hidden);
+    assert_eq!(
+        node("g").style.visibility,
+        exact_kernel_style::Visibility::Hidden
+    );
     let inner = node("inner");
     assert_eq!(inner.node_type, NodeType::SvgViewport);
     assert_eq!(inner.style.width, Percent(50.0));
@@ -805,7 +814,10 @@ fn stage_six_events() {
     );
     let k = r.kernel();
     let c = k.node_by_key(k.find_by_test_id("c")[0]).unwrap();
-    assert_eq!(c.style.pointer_events, exact_kernel_style::PointerEvents::Stroke);
+    assert_eq!(
+        c.style.pointer_events,
+        exact_kernel_style::PointerEvents::Stroke
+    );
     let button = k.node_by_key(k.find_by_test_id("draw")[0]).unwrap().id;
     r.dispatch(button, crate::exact_runner::Event::Press)
         .unwrap();
@@ -897,7 +909,10 @@ fn stage_ten_geometry_and_blend() {
     );
     let k = r.kernel();
     let c = k.node_by_key(k.find_by_test_id("c")[0]).unwrap();
-    assert_eq!(c.style.mix_blend_mode, exact_kernel_style::MixBlendMode::Screen);
+    assert_eq!(
+        c.style.mix_blend_mode,
+        exact_kernel_style::MixBlendMode::Screen
+    );
     assert!(c
         .style
         .animation

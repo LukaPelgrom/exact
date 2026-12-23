@@ -148,6 +148,7 @@ mod seeds {
                 .replace("width=\"60\"", "width=\"40\"")
                 .replace("height=\"30\"", "height=\"20\"")
         );
+        let fieldset = simple("", &crate::findings::FLEX_FIELDSET.replace("column", "row"));
         let control = simple(
             "",
             r#"<div id="t" style="width:20px;height:10px" data-expected-width="20"></div>"#,
@@ -326,6 +327,11 @@ mod seeds {
             Seed {
                 edit: Some(("&nbsp;", " ")),
                 ..same("missing-anonymous-item", row, "reading-differs")
+            },
+            same("fieldset-row", fieldset.clone(), "pass"),
+            Seed {
+                edit: Some(("justify-content:center;", "justify-content:flex-start;")),
+                ..same("lost-fieldset-alignment", fieldset, "reading-differs")
             },
             same("flex-minimums", minimums.clone(), "pass"),
             Seed {

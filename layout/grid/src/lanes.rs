@@ -79,7 +79,7 @@ pub(crate) struct LaneState {
 
 /// The lanes an item takes and its start in the stacking axis.
 #[derive(Clone, Copy)]
-struct LanePlace {
+pub(crate) struct LanePlace {
     lane: usize,
     span: usize,
     explicit: bool,
@@ -306,8 +306,8 @@ impl GridFrame {
         self.lanes.as_ref().map(|lanes| 1 - lanes.grid_axis)
     }
 
-    /// Empties the lanes to stack the items: their max-content sizes when these give row
-    /// lanes their width, and otherwise the items themselves.
+    /// Empties the lanes to stack the items. Row lanes without a width size their rows, stack
+    /// the widths that the items have in them, and then size the rows again for the sum.
     pub(crate) fn start_stack(&mut self, ctx: &StepContext<'_>) -> Result<(), UnitDiagnostic> {
         let lanes = self.lanes.as_mut().unwrap();
         let (grid_axis, stack) = (lanes.grid_axis, 1 - lanes.grid_axis);
@@ -340,7 +340,7 @@ impl GridFrame {
         if stack == 1 {
             self.start_layout();
             Ok(())
-        } else if basis.is_some() {
+        } else if basis.is_some() || self.axes[1].is_none() {
             self.start_axis(ctx, 1, None)
         } else {
             self.inline_cursor = 0;
@@ -479,7 +479,21 @@ impl GridFrame {
         lanes.stretched = Some(stretched);
     }
 
-    /// Chooses the lanes of the next item.
+    /// Moves the next item to the lanes that take it.
+    pub(crate) fn choose_lanes(&mut self, index: usize) -> LanePlace {
+        let lanes = self.lanes.as_ref().unwrap();
+        let axis = lanes.grid_axis;
+        let placement = self.placement.as_mut().unwrap();
+        let first = placement.first[axis];
+        let item = &mut placement.items[index];
+        let own = item.range(axis, first);
+        let explicit = (!item.floats(axis)).then_some(own.start);
+        let at = lanes.state.pick(explicit, own.len(), lanes.tolerance);
+        item.place(axis, at.lane, first);
+        at
+    }
+
+    /// The geometry of the next item in its lanes.
     pub(crate) fn lanes_geometry(
         &mut self,
         ctx: &StepContext<'_>,
@@ -490,14 +504,8 @@ impl GridFrame {
         if index.is_multiple_of(LANE_CHECKPOINT_STRIDE) {
             lanes.checkpoints.push(lanes.state.checkpoint(index));
         }
-        let placement = self.placement.as_mut().unwrap();
-        let first = placement.first[axis];
-        let item = &mut placement.items[index];
-        let own = item.range(axis, first);
-        let explicit = (!item.floats(axis)).then_some(own.start);
-        let at = lanes.state.pick(explicit, own.len(), lanes.tolerance);
-        item.place(axis, at.lane, first);
-        let node = item.node;
+        let at = self.choose_lanes(index);
+        let node = self.item(index).node;
         let sizing = self.axes[axis].as_ref().unwrap();
         lanes_item_geometry(
             (self.geometry.as_ref().unwrap(), ctx.tree.style(ctx.node)),

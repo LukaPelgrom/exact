@@ -136,7 +136,7 @@ pub use manifest::{
     Widget, WEB_FIX, WEB_OUTPUT_DIRECTORIES, WEB_PATHS,
 };
 pub use map::{
-    compile_path_mapped_inline, compile_path_mapped_with_omissions,
+    binding_declarations, compile_path_mapped_inline, compile_path_mapped_with_omissions,
     compile_path_mapped_with_omissions_and_warnings, contract_revision, contract_revision_label,
     paint_row, plan_digest, ComponentLocations, DevelopmentLocation, DevelopmentTable, SourceMap,
 };

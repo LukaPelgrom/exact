@@ -863,7 +863,7 @@ impl TrackFit {
         i64::from(self.gap.raw()) * self.active_count.saturating_sub(1) as i64
     }
 
-    fn total(&self) -> i64 {
+    pub fn total(&self) -> i64 {
         self.base_sum.raw() + self.gap_sum()
     }
 

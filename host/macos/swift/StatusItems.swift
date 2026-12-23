@@ -41,11 +41,11 @@ func syncMacStatusItems(
 final class MacStatusItems: NSObject {
   private weak var host: SessionView?
   private(set) var reachable = false
-  private let quitTitle: String? = {
+  private lazy var quitTitle: String? = {
     guard macAccessory else { return nil }
     let removed = Bundle.main.object(forInfoDictionaryKey: "ExactMenuRemove") as? String ?? ""
     guard !removed.split(whereSeparator: \.isWhitespace).contains("status-quit") else { return nil }
-    return "Quit \(macAppName)"
+    return macAppMenuTitle("Quit")
   }()
   private(set) var items: [UInt32: NSStatusItem] = [:]
   private(set) var observed = Set<UInt32>()

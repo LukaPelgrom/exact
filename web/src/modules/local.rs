@@ -1,6 +1,6 @@
 //! Pin a provider and its static and lazy dependencies in one publication asset.
 use super::*;
-use exact_module_schema::{local, Target};
+use exact_module_schema::{local, FieldDecl, ModuleSchema, Target, TypeRef};
 use sha2::{Digest, Sha256};
 use std::{fs, process::Command};
 
@@ -112,36 +112,7 @@ pub(super) fn bundle(
             "{file}: __exact is reserved for generated bindings"
         ));
     }
-    let fields = |fields: &[exact_module_schema::FieldDecl]| {
-        fields
-            .iter()
-            .map(|f| (&f.name, &f.ty))
-            .map(|(name, ty)| (name.clone(), serde_json::json!(ty)))
-            .collect::<BTreeMap<_, _>>()
-    };
-    let mut api = serde_json::json!({"ops":{},"events":{},"commands":{},"streams":{},"props":{},"values":{},"types":{},"grants":schema.slices[0].grants});
-    for op in &schema.operations {
-        api["ops"][&op.name] =
-            serde_json::json!([fields(&op.args), op.result, op.requires_user_activation]);
-    }
-    for shape in &schema.shapes {
-        api["types"][&shape.name] = serde_json::json!(fields(&shape.fields));
-    }
-    for st in &schema.streams {
-        api["streams"][&st.name] = serde_json::json!([st.item, st.contract]);
-    }
-    for value in &schema.published_values {
-        api["values"][&value.name] = serde_json::json!(value.ty);
-    }
-    for view in &schema.views {
-        api["props"][&view.name] = serde_json::json!(fields(&view.props));
-        for event in &view.events {
-            api["events"][&view.name][&event.name] = serde_json::json!(event.payload);
-        }
-        for command in &view.commands {
-            api["commands"][&view.name][&command.name] = serde_json::json!(fields(&command.args));
-        }
-    }
+    let api = provider_api(&schema);
     let bytes = format!("{bytes}\nexport const __exact = {api};\n");
     let digest = Sha256::digest(bytes.as_bytes());
     let name = format!("exact-pkg/local/{slug}/{digest:x}.mjs");
@@ -153,6 +124,56 @@ pub(super) fn bundle(
             .iter()
             .any(|op| op.requires_user_activation),
     ))
+}
+
+// Contract has already checked the entity. Use the browser's string codec
+// even when the ID is nested in a list or option.
+fn wire_type(ty: &TypeRef) -> TypeRef {
+    let mut wire = ty.clone();
+    let mut leaf = &mut wire;
+    while let TypeRef::Option { inner } | TypeRef::List { item: inner, .. } = leaf {
+        leaf = inner;
+    }
+    if matches!(leaf, TypeRef::Id { .. }) {
+        *leaf = TypeRef::String { max_bytes: None };
+    }
+    wire
+}
+
+pub(super) fn provider_api(schema: &ModuleSchema) -> Value {
+    fn fields(fields: &[FieldDecl]) -> BTreeMap<&str, TypeRef> {
+        fields
+            .iter()
+            .map(|f| (f.name.as_str(), wire_type(&f.ty)))
+            .collect()
+    }
+    let mut api = serde_json::json!({"ops":{},"events":{},"commands":{},"streams":{},"props":{},"values":{},"types":{},"grants":schema.slices[0].grants});
+    for op in &schema.operations {
+        api["ops"][&op.name] = serde_json::json!([
+            fields(&op.args),
+            wire_type(&op.result),
+            op.requires_user_activation
+        ]);
+    }
+    for shape in &schema.shapes {
+        api["types"][&shape.name] = serde_json::json!(fields(&shape.fields));
+    }
+    for st in &schema.streams {
+        api["streams"][&st.name] = serde_json::json!([wire_type(&st.item), st.contract]);
+    }
+    for value in &schema.published_values {
+        api["values"][&value.name] = serde_json::json!(wire_type(&value.ty));
+    }
+    for view in &schema.views {
+        api["props"][&view.name] = serde_json::json!(fields(&view.props));
+        for event in &view.events {
+            api["events"][&view.name][&event.name] = serde_json::json!(wire_type(&event.payload));
+        }
+        for command in &view.commands {
+            api["commands"][&view.name][&command.name] = serde_json::json!(fields(&command.args));
+        }
+    }
+    api
 }
 
 pub(crate) fn resource_row(plan: &Plan, row: &ResourcesRow) -> Result<String, String> {

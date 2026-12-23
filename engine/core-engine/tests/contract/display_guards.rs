@@ -218,20 +218,33 @@ fn without_guard_calls(plan: &exact_plan::Plan) -> Result<exact_core_engine::Cor
 #[test]
 fn uikit_blur_tracks_the_query_on_the_same_label() {
     use exact_core_plan::{native_tables::NativeTables, StyleColumn};
-    let source = r#"component App:
+    for (column, local, guard) in [
+        (StyleColumn::Ios, "", "query.trim().isEmpty()"),
+        (
+            StyleColumn::Ios,
+            "let empty = query.trim().isEmpty()",
+            "empty",
+        ),
+        (
+            StyleColumn::Ios,
+            "let clean = query.trim()",
+            "clean.isEmpty()",
+        ),
+        (StyleColumn::Web, "", "query.trim().isEmpty() && 1 + 2 == 3"),
+    ] {
+        let plan = contract::compile(&format!(
+            r#"component App:
   state query = "Cedar"
   action change:
     query = query == "Cedar" ? " " : "Cedar"
   view:
     column:
-      text "Lake" testId="place" filter=(query.trim().isEmpty() ? "none" : "blur(2px)")
+      {local}
+      text "Lake" testId="place" filter=({guard} ? "none" : "blur(2px)")
       button "Change" press=change testId="change"
-"#;
-    for (column, guard) in [
-        (StyleColumn::Ios, "query.trim().isEmpty()"),
-        (StyleColumn::Web, "query.trim().isEmpty() && 1 + 2 == 3"),
-    ] {
-        let plan = contract::compile(&source.replace("query.trim().isEmpty()", guard)).unwrap();
+"#
+        ))
+        .unwrap();
         let mut inputs = host(VIEWPORT);
         inputs.column = column;
         let mut links = if column == StyleColumn::Ios {
@@ -260,6 +273,74 @@ fn uikit_blur_tracks_the_query_on_the_same_label() {
             super::present(&mut engine, &mut scene);
             assert_eq!(radius(&scene), expected);
         }
+    }
+}
+
+#[cfg(all(exact_native, feature = "development"))]
+#[test]
+fn a_design_edit_preserves_the_mounted_row_and_component_blur() {
+    use exact_core_plan::{native_tables::NativeTables, StyleColumn};
+    let source = r#"component App:
+  state query = "Cedar"
+  state items = ["Lake"]
+  state effect = " blur(4px) "
+  state effects = [" blur(5px) "]
+  action change:
+    let clear = query == "Cedar"
+    query = clear ? " " : "Cedar"
+    effect = clear ? " unset " : " blur(4px) "
+    effects = clear ? [" blur(6px) "] : [" blur(5px) "]
+  view:
+    column:
+      for name, i in items key=name:
+        text name testId="row" filter=(i == 0 && !name.trim().isEmpty() && query.trim().isEmpty() ? "none" : "blur(2px)")
+      for fx, i in effects key=i:
+        text "Leaf" testId="leaf" filter=(fx.trim())
+      Tag(q=query, fx=effect)
+      text "Open" testId="open" filter=(effect.trim())
+      button "Change" press=change testId="change"
+component Tag(q: string, fx: string):
+  view:
+    column:
+      text "Tag" testId="prop" filter=(fx.trim())
+      text "Cove" testId="tag" filter=(q.trim().isEmpty() ? "none" : "blur(3px)")
+"#;
+    let plan = contract::compile_at_tier(source, contract::ComponentTier::Frames).unwrap();
+    let design = |colour| {
+        let mut builder = exact_plan::builder::PlanBuilder::from_plan(plan.clone());
+        builder.theme_entry("accent", "", colour);
+        builder.finish().unwrap()
+    };
+    let initial = design("#123456");
+    let mut inputs = host(VIEWPORT);
+    inputs.column = StyleColumn::Ios;
+    let mut links = exact_core_link::development(&initial, inputs.column, false);
+    links.native = Some(&NativeTables::UIKIT_TEST);
+    let mut engine = exact_core_engine::CoreEngine::selected(&initial, 1, inputs, links).unwrap();
+    let mut scene = Snapshot::default();
+    engine.open("/").unwrap();
+    super::present(&mut engine, &mut scene);
+    let [node, row, tag, open, leaf, prop] = ["change", "row", "tag", "open", "leaf", "prop"]
+        .map(|id| super::find(&mut engine, id).unwrap());
+    let check = |scene: &Snapshot, choices, effect| {
+        let radius = |id| {
+            scene
+                .row::<exact_scene::ForegroundBlur>(id)
+                .map(|(b, _)| b.radius)
+        };
+        assert_eq!([row, tag, leaf].map(|id| radius(id).unwrap()), choices);
+        assert_eq!([open, prop].map(radius), [effect; 2]);
+    };
+    check(&scene, [2., 3., 5.], Some(4.));
+    for (colour, expected, effect) in [
+        ("#abcdef", [0., 0., 6.], None),
+        ("#123456", [2., 3., 5.], Some(4.)),
+    ] {
+        super::replace_layout(&mut engine, &mut scene, &design(colour).encode());
+        assert_eq!(engine.post(Event::Press { node }), Verdict::Queued);
+        assert_eq!(engine.run(), Verdict::Accepted);
+        super::present(&mut engine, &mut scene);
+        check(&scene, expected, effect);
     }
 }
 

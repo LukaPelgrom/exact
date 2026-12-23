@@ -1,0 +1,15 @@
+[package]
+name = "exact-windows-raster"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Draws compiled vector records into pixels for the Windows software frame (LLP 1271.003)"
+publish = false
+
+[lib]
+test = false
+bench = false
+
+[dependencies]
+exact-vector = { path = "../../../vector" }
+tiny-skia = { version = "=0.12.0", default-features = false, features = ["std", "simd"] }

@@ -1,10 +1,16 @@
 //! Writes wait for the window thread and expire when focus leaves.
 use std::collections::VecDeque;
 
+pub(crate) enum Output {
+    Copy(String),
+    #[cfg(feature = "outside")]
+    Open(String),
+}
+
 #[derive(Default)]
 pub(crate) struct Pending {
     interval: u64,
-    writes: VecDeque<String>,
+    writes: VecDeque<Output>,
     #[cfg(feature = "text-export")]
     save: Option<(String, String)>,
     #[cfg(feature = "player")]
@@ -32,9 +38,14 @@ impl Pending {
     pub(crate) fn queue(
         &mut self,
         press: Option<u64>,
-        text: &str,
+        output: Output,
         wake: impl FnOnce() -> bool,
     ) -> bool {
+        let text = match &output {
+            Output::Copy(text) => text,
+            #[cfg(feature = "outside")]
+            Output::Open(address) => address,
+        };
         if press != Some(self.interval)
             || text.len() > 64 * 1024
             || text.contains('\0')
@@ -43,11 +54,11 @@ impl Pending {
         {
             return false;
         }
-        self.writes.push_back(text.to_owned());
+        self.writes.push_back(output);
         true
     }
 
-    pub(crate) fn take(&mut self) -> Option<String> {
+    pub(crate) fn take(&mut self) -> Option<Output> {
         self.writes.pop_front()
     }
 

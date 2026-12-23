@@ -226,7 +226,7 @@ Exact 3 has no `exactHost()` global in `app.ts`. In `app.contract`, declare `typ
   resource host = readHost(page.platform) as shape string
 ```
 
-`page.platform` is `"web"` in a browser. Native hosts report names such as `"ios"`, `"android"` and `"macos"`. To keep the two values that `exactHost()` returned, add this function to `app.ts`.
+`page.platform` is `"web"` in a browser. Native hosts report names such as `"ios"`, `"android"`, `"macos"` and `"windows"`. To keep the two values that `exactHost()` returned, add this function to `app.ts`.
 
 ```ts
 export function readHost(platform: string): string {

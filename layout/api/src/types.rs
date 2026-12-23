@@ -522,6 +522,11 @@ impl SubtreeHints {
     /// A box whose own width is the one percentage of a width it reads: none where its width
     /// is given.
     pub const NODE_ONLY_WIDTH_READS_BASIS: u8 = 1 << 3;
+    /// `BoxStyle::is_simple_flex` holds. Read by `NodeInfo::is_simple_flex`.
+    pub(crate) const NODE_SIMPLE_FLEX: u8 = 1 << 4;
+    /// `BoxStyle::is_plain_item` holds, for a measured leaf too. Read by
+    /// `NodeInfo::is_plain_item`.
+    pub(crate) const NODE_PLAIN_ITEM: u8 = 1 << 5;
 
     /// Conservative default-deny summary for trees or synthetic nodes that do not track hints.
     pub const UNPROVEN: Self = Self {

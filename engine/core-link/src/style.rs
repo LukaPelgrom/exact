@@ -12,7 +12,7 @@ use super::{Declaration, Direction, StyleValue};
 use exact_core_plan::{presentation::UIKIT_GROUPED_ROW_INSET, supports_colour_roles, BindingKey};
 use exact_kernel_style::style::{metrics::Column, roles, theme::typeface};
 use exact_kernel_style::{ColorValue, StyleId, StyleProps};
-use exact_plan::{BindingsRow, Plan, Value};
+use exact_plan::{bytecode::returns_value, BindingsRow, Plan, Value};
 
 #[path = "box_values.rs"]
 mod box_values;
@@ -1085,7 +1085,7 @@ pub(super) fn open_lengths<'a>(
             continue;
         };
         if exact_core_eval::instruction(&mut tail).ok()?.0 != Opcode::Concat
-            || !returns(&code, reader.position() + tail.position())
+            || returns_value(&code, reader.position() + tail.position()) != Some(true)
         {
             continue;
         }
@@ -1106,25 +1106,6 @@ pub(super) fn open_lengths<'a>(
         }
     }
     Some(out)
-}
-
-// A helper drops its locals and a branch may jump over its alternative.
-// Never select a host reader from a predicate or a partial concatenation.
-fn returns(code: &[u8], mut at: usize) -> bool {
-    use exact_plan::Opcode;
-    while let Some(rest) = code.get(at..) {
-        let mut reader = exact_plan::bytes::Reader::new(rest);
-        let Ok((op, args)) = exact_core_eval::instruction(&mut reader) else {
-            return false;
-        };
-        match op {
-            Opcode::Return => return true,
-            Opcode::DropLocal => at += reader.position(),
-            Opcode::Jump if args[0] > at as u64 => at = args[0] as usize,
-            _ => return false,
-        }
-    }
-    false
 }
 
 fn length_template<'a>(
@@ -1319,7 +1300,7 @@ pub(super) fn open_padding(
     let mut reader = exact_plan::bytes::Reader::new(&code);
     while !reader.is_empty() {
         let (op, args) = exact_core_eval::instruction(&mut reader).ok()?;
-        if op != Opcode::Str || !returns(&code, reader.position()) {
+        if op != Opcode::Str || returns_value(&code, reader.position()) != Some(true) {
             continue;
         }
         let value = Value::str(plan.str(StrId(args[0] as u32)));

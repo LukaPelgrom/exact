@@ -72,6 +72,10 @@ impl Session {
             | if bare { FLAG_FIELD_BARE } else { 0 }
             | if covered { FLAG_COVERED } else { 0 }
             | if is_dialog_root { FLAG_DIALOG_ROOT } else { 0 };
+        #[cfg(all(exact_native, feature = "material-tabs"))]
+        {
+            wire_flags = crate::material::tab_flags(&self.engine, &self.snapshot, id, wire_flags);
+        }
         for &(src_bit, dst_bit) in &[
             (state::SELECTED, FLAG_AX_SELECTED),
             (state::CHECKED, FLAG_AX_CHECKED),

@@ -19,13 +19,50 @@ use windows::{
     },
 };
 
-const INSTALL: u32 = WM_APP + 5;
+pub(super) const INSTALL: u32 = WM_APP + 5;
 
 /// Each editor with the first frame that showed it.
 #[derive(Default)]
 pub(super) struct Children {
     class: Cell<bool>,
     slots: [RefCell<Option<(u64, Rc<Control>)>>; LIMIT],
+    /// Any number of fields share one editor in place of the slots.
+    #[cfg(feature = "forms")]
+    forms: Option<super::forms::Editor>,
+}
+
+impl Children {
+    pub fn new<C: crate::Sources>() -> Self {
+        Self {
+            #[cfg(feature = "forms")]
+            forms: C::FORMS.then(Default::default),
+            ..Default::default()
+        }
+    }
+
+    #[cfg(feature = "semantics")]
+    pub fn editor(&self) -> Option<super::tree::Editor> {
+        self.forms.as_ref()?.window()
+    }
+
+    pub unsafe fn register(&self) -> Result<()> {
+        if self.class.get() {
+            return Ok(());
+        }
+        let class = WNDCLASSW {
+            style: CS_DBLCLKS,
+            hInstance: GetModuleHandleW(None)?.into(),
+            hCursor: LoadCursorW(None, IDC_IBEAM)?,
+            lpszClassName: w!("ExactField"),
+            lpfnWndProc: Some(child),
+            ..Default::default()
+        };
+        if RegisterClassW(&class) == 0 {
+            return Err(Error::from_thread());
+        }
+        self.class.set(true);
+        Ok(())
+    }
 }
 
 struct Placement {
@@ -47,6 +84,13 @@ pub(super) fn publish<C: crate::Sources>(
     handle: usize,
     display: &mut Display<C>,
 ) -> std::result::Result<(), String> {
+    #[cfg(feature = "forms")]
+    if C::FORMS {
+        return super::forms::publish(handle, display);
+    }
+    if C::INPUTS == 0 {
+        return Ok(());
+    }
     let size = display.view.shown;
     let grid = display::frame::Grid::new(display.host.size(), size);
     let mut faces: [Option<(u64, Face)>; LIMIT] = Default::default();
@@ -120,7 +164,7 @@ impl Face {
 }
 
 impl Port {
-    fn post_field(&self, message: Message) -> Result<()> {
+    pub(super) fn post_field(&self, message: Message) -> Result<()> {
         self.tx
             .try_send(message)
             .map_err(|_| Error::new(E_FAIL, "field input queue is full or closed"))
@@ -149,20 +193,7 @@ impl Port {
         face: &Face,
         version: u64,
     ) -> Result<Rc<Control>> {
-        if !self.children.class.get() {
-            let class = WNDCLASSW {
-                style: CS_DBLCLKS,
-                hInstance: GetModuleHandleW(None)?.into(),
-                hCursor: LoadCursorW(None, IDC_IBEAM)?,
-                lpszClassName: w!("ExactField"),
-                lpfnWndProc: Some(child),
-                ..Default::default()
-            };
-            if RegisterClassW(&class) == 0 {
-                return Err(Error::from_thread());
-            }
-            self.children.class.set(true);
-        }
+        self.children.register()?;
         let field = Rc::new(Control::new(
             HWND(self.hwnd),
             face,
@@ -203,6 +234,10 @@ impl Port {
 
     /// The parent has already stopped handling messages.
     pub(super) unsafe fn close_fields(&self) {
+        #[cfg(feature = "forms")]
+        if let Some(editor) = &self.children.forms {
+            editor.destroy();
+        }
         for field in self.controls() {
             SetWindowLongPtrW(field.hwnd, GWLP_USERDATA, 0);
             let _ = DestroyWindow(field.hwnd);
@@ -221,6 +256,10 @@ impl Port {
         w: usize,
         l: isize,
     ) -> Option<Result<isize>> {
+        #[cfg(feature = "forms")]
+        if let Some(editor) = &self.children.forms {
+            return editor.message(self, hwnd, msg, w, l);
+        }
         if hwnd == self.hwnd && msg == INSTALL {
             return Some(self.install().map(|_| 0));
         }
@@ -238,6 +277,10 @@ impl Port {
     }
 
     pub(super) unsafe fn field_key(&self, msg: &super::MSG) -> Result<bool> {
+        #[cfg(feature = "forms")]
+        if let Some(editor) = &self.children.forms {
+            return editor.key(self, msg);
+        }
         let Some(field) = self.controls().find(|c| c.hwnd.0 == msg.hwnd) else {
             return Ok(false);
         };

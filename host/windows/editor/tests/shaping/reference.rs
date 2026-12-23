@@ -410,6 +410,8 @@ mod suffix;
     reason = "The worker clears the caret. Only the field paints it."
 )]
 mod caret;
+#[path = "../../src/tsf/format.rs"]
+mod format;
 #[path = "worker.rs"]
 mod worker;
 

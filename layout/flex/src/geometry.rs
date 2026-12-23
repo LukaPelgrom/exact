@@ -29,6 +29,9 @@ pub(crate) fn used_gap(
     basis: Option<U>,
     calc: &CalcTable,
 ) -> Result<U, UnitDiagnostic> {
+    if gap.is_zero_px() {
+        return Ok(ZERO);
+    }
     let gap = resolve_length(gap, Some(basis.unwrap_or(ZERO)), calc)?;
     Ok(gap.unwrap_or(ZERO).max(ZERO))
 }
@@ -60,18 +63,21 @@ impl BoxMetrics {
         container: Option<&ConstraintSpace>,
     ) -> Result<Self, UnitDiagnostic> {
         let include_gutter = container.is_some();
-        let padding = if s.padding.iter().all(|v| v.is_zero_px()) {
-            [ZERO; 4]
-        } else {
-            resolve_nonneg_edges(&s.padding, inline_basis, calc)?
-        };
         let padding_edge = if include_gutter {
             s.padding_edge_inset()
         } else {
             s.border
         };
-        let edges = edge_extents(s.writing, padding, padding_edge);
-        let authored_edges = if include_gutter {
+        let mut padding = [ZERO; 4];
+        let mut edges = [ZERO; 2];
+        let padded = !all_zero_edges(&s.padding);
+        if padded {
+            padding = resolve_nonneg_edges(&s.padding, inline_basis, calc)?;
+        }
+        if padded || padding_edge != LayoutSides::default() {
+            edges = edge_extents(s.writing, padding, padding_edge);
+        }
+        let authored_edges = if include_gutter && s.is_scroll_container() {
             [0, 1].map(|a| edges[a] - s.gutter_extent(a))
         } else {
             edges

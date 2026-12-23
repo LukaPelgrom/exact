@@ -108,3 +108,13 @@ pub enum AdmissionSite {
     NodeBinding(exact_plan::NodesId, exact_plan::BindingsId),
     Resource(exact_plan::ResourcesId),
 }
+
+#[cfg(not(exact_core_no_std))]
+impl AdmissionSite {
+    pub fn binding(self, plan: &Plan) -> Option<exact_plan::BindingsRow> {
+        match self {
+            Self::Binding(id) | Self::NodeBinding(_, id) => Some(plan.binding(id)),
+            _ => None,
+        }
+    }
+}

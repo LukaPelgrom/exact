@@ -5,7 +5,7 @@ mod providers;
 #[cfg(test)]
 mod tests;
 mod updates;
-use super::dev::watch::InputWatch;
+use super::{dev::watch::InputWatch, stage};
 use exact_diag::{ids, Diagnostic};
 use exact_js_ts_build::{calls, PublicEnv};
 use exact_linux_api as api;
@@ -14,10 +14,8 @@ use exact_toolchain_api::{plan_host_target, HostEnvironment, ReleasePlatform, Ta
 use serde_json::json;
 use std::{
     fs,
-    io::{BufRead, BufReader},
     path::{Path, PathBuf},
-    process::{Child, Command, Stdio},
-    thread,
+    process::{Child, Command},
     time::Duration,
 };
 
@@ -33,23 +31,14 @@ pub(super) fn probe(provider: api::Provider) -> Result<PathBuf, String> {
 }
 
 fn probe_runner(runner: &str, protocol: &str) -> Result<PathBuf, String> {
-    let path = std::env::current_exe()
-        .map_err(|e| e.to_string())?
-        .with_file_name(runner);
-    let remedy = || {
-        format!(
-            "install the matching Linux toolchain and GTK 4 for {}",
-            path.display()
-        )
-    };
-    let output = Command::new(&path)
-        .arg("--protocol")
-        .output()
-        .map_err(|_| remedy())?;
-    if !output.status.success() || String::from_utf8_lossy(&output.stdout).trim() != protocol {
-        return Err(remedy());
+    let (path, answer) = stage::installed(runner);
+    if answer.as_deref() == Some(protocol) {
+        return Ok(path);
     }
-    Ok(path)
+    Err(format!(
+        "install the matching Linux toolchain and GTK 4 for {}",
+        path.display()
+    ))
 }
 
 struct Product {
@@ -209,7 +198,7 @@ fn ordinary(
     Ok((api::script::prepared(root, plan, dev, bytes, store)?, None))
 }
 
-fn compile_script(
+pub(super) fn compile_script(
     map: &contract::SourceMap,
     plan: &exact_plan::Plan,
     native: &[String],
@@ -761,114 +750,32 @@ fn develop(r: &Request) -> Result<(u64, Option<PathBuf>), String> {
     };
     let mut inputs = InputWatch::new(root);
     inputs.watch_typescript();
-    let mut current = build()?;
+    let current = build()?;
     if r.flag("once") {
         return Ok((1, Some(current.dir.keep().join("app"))));
     }
-    let launch = |app: &Product| launch(app, root);
-    let mut child = launch(&current)?;
-    let mut count = 1;
-    loop {
-        thread::sleep(Duration::from_millis(180));
-        if let Some(status) = child.try_wait().map_err(|e| e.to_string())? {
-            return if status.success() {
-                Ok((count, None))
-            } else {
-                Err(format!("Linux host exited {status}"))
-            };
-        }
-        let mut changed = false;
-        inputs.rebuild(false, |_| changed = true);
-        if !changed {
-            continue;
-        }
-        let next = match build() {
-            Ok(next) => next,
-            Err(e) => {
-                eprintln!("{e}");
-                continue;
-            }
-        };
-        if current.provider.base() == api::Provider::Documents
-            || next.provider.base() == api::Provider::Documents
-        {
-            eprintln!("Document windows remain open to preserve drafts. Close them and run exact dev linux to load this build.");
-            continue;
-        }
-        let candidate = if can_prelaunch(next.provider) {
-            match launch(&next) {
-                Ok(opened) => Some(opened),
-                Err(e) => {
-                    eprintln!("{e}");
-                    continue;
-                }
-            }
-        } else {
-            None
-        };
-        drop(child.stdin.take());
-        let status = child.wait().map_err(|e| e.to_string())?;
-        if !status.success() {
-            if let Some(mut opened) = candidate {
-                drop(opened.stdin.take());
-                let _ = opened.wait();
-            }
-            return Err(format!(
-                "Linux host exited {status} while closing the previous session"
-            ));
-        }
-        match candidate.map_or_else(|| launch(&next), Ok) {
-            Ok(replacement) => {
-                child = replacement;
-                current = next;
-                count += 1;
-            }
-            Err(e) => {
-                eprintln!("{e}");
-                child = launch(&current)?;
-            }
-        }
-    }
+    Ok((stage::develop(root, "Linux", inputs, current, build)?, None))
 }
 
-fn launch(app: &Product, root: &Path) -> Result<Child, String> {
-    let mut command = Command::new(app.executable());
-    if app.provider.base() == api::Provider::Documents {
-        command.current_dir(root);
+impl stage::Product for Product {
+    fn launch(&self, root: &Path) -> Result<Child, String> {
+        let mut command = Command::new(self.executable());
+        if self.provider.base() == api::Provider::Documents {
+            command.current_dir(root);
+        }
+        if self.provider == api::Provider::Regions {
+            command.env("XDG_DATA_HOME", self.dir.path().join("dev-data"));
+        }
+        let world = matches!(self.provider, api::Provider::World(_));
+        let limit = Duration::from_secs(if world { 40 } else { 15 });
+        stage::launch(command.arg("--dev"), limit, "Linux")
     }
-    if app.provider == api::Provider::Regions {
-        command.env("XDG_DATA_HOME", app.dir.path().join("dev-data"));
+
+    fn overlaps(&self) -> bool {
+        can_prelaunch(self.provider)
     }
-    let mut child = command
-        .arg("--dev")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .spawn()
-        .map_err(|e| e.to_string())?;
-    let stdout = child.stdout.take().unwrap();
-    let (sender, receiver) = std::sync::mpsc::channel();
-    thread::spawn(move || {
-        let mut line = String::new();
-        let mut reader = BufReader::new(stdout);
-        let _ = reader.read_line(&mut line);
-        let _ = sender.send(line);
-        // An in-process reload can report another first frame.
-        let _ = std::io::copy(&mut reader, &mut std::io::sink());
-    });
-    if receiver
-        .recv_timeout(Duration::from_secs(
-            if matches!(app.provider, api::Provider::World(_)) {
-                40
-            } else {
-                15
-            },
-        ))
-        .is_ok_and(|s| s.trim() == "ready")
-    {
-        Ok(child)
-    } else {
-        let _ = child.kill();
-        let _ = child.wait();
-        Err("Linux desktop did not present its first frame".into())
+
+    fn held(&self) -> Option<&'static str> {
+        (self.provider.base() == api::Provider::Documents).then_some("Document windows remain open to preserve drafts. Close them and run exact dev linux to load this build.")
     }
 }

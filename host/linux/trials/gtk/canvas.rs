@@ -1119,7 +1119,7 @@ impl<P: Into<Motion> + 'static> Session<P> {
         if let Some(attempt) = &mut self.attempt {
             attempt.drawn |= !frame.drawings.is_empty();
         }
-        self.nav = Navigation::read(&self.scene, &self.display, None, Default::default());
+        self.nav = Navigation::read(&self.scene, &self.display, Default::default());
         self.ack = Some(frame.acknowledgement);
         self.dirty = true;
         Ok(())

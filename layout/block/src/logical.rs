@@ -19,6 +19,9 @@ pub(crate) fn line_offset(mode: WritingMode, span: U, offset: U) -> U {
 
 #[inline]
 pub(crate) fn physical_axis_sides(writing: Writing, s: LayoutSides) -> [[U; 2]; 2] {
+    if writing == Writing::default() {
+        return [[s.left, s.right], [s.top, s.bottom]];
+    }
     let edges = [s.top, s.right, s.bottom, s.left];
     [writing.axis_sides(0), writing.logical_sides(1)].map(|pair| pair.map(|i| edges[i]))
 }

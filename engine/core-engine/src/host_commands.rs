@@ -359,7 +359,10 @@ where
             "setSelectionRange" => !authored && (appkit || (apple && n == 3)),
             "scrollBy" => apple && Self::HOST_REVEALS && n == 3,
             "scrollIntoView" => reveal_targets && !(hostless_lists && n == 7),
-            "openURL" => n == 1 && (apple || exact_core_plan::ANDROID_URL_BRIDGE),
+            "openURL" => {
+                n == 1
+                    && (apple || exact_core_plan::ANDROID_URL_BRIDGE || cfg!(feature = "web-links"))
+            }
             "removeAllRanges" => appkit,
             _ => appkit && exact_core_plan::appkit_command(name),
         });

@@ -1,5 +1,5 @@
 # A missing admission key, an input that exposes it, and what closes it.
-layout.depth	A chain of 129 visible View nodes fits format 6 and exceeds the depth the driver admits	Raise the admitted depth to the format's, with the solvers' budgeted questions bounding the traversal.
+regions.depth	A keyed region or component-use tree reaches 129 recursive render levels	Render keyed regions iteratively before raising this native-stack bound.
 census.fixture-inventory	web/tests/clock-tabs.contract boots in the runner suite outside the app tree	Declare repository-wide standalone fixture roots and compile each with its test's entry mode.
 admission.validation-decodes	For 8 and 64 shared two-instruction bindings, repeating Plan::validate leaves the observed 32 and 256 scan decodes unchanged	Expose per-invocation instruction counts from the format-6 validator and include them in the admission bound and repeated-validation seed.
 derives.computed-or-scoped	A root at-read derive directly requests a row item or index	Provide a lexical owner for the row read.

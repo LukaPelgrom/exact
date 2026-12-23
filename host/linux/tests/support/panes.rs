@@ -202,3 +202,59 @@ fn split_menu_survives_a_fold_but_dismisses_with_its_visit() {
     check_layer(true, true);
     check_layer(true, false);
 }
+
+#[test]
+fn the_second_tabs_empty_pane_takes_its_shown_press() {
+    let source = include_str!("../split.contract")
+        .replace(
+            "  home \"/\"",
+            "  tab start \"/\" Missing\n  tab home \"/library\"",
+        )
+        .replace("\"/item\"", "\"/library/item\"");
+    let mut d = Driver::launch(&source, "/library", 720);
+    assert_eq!(
+        d.host.presented().unwrap().frame.pixel(520, 180),
+        Some(0xff003399)
+    );
+    d.click(520, 22);
+    assert_eq!(d.host.text("total").as_deref(), Some("Total 1"));
+    d.tap("list");
+    assert_eq!(d.host.url(), "/library/item");
+}
+
+const TABS: &str = r##"routes nav:
+  tab home "/"
+  tab saved "/saved"
+component App:
+  state total = 0
+  action pick(name: string):
+    nav = select(nav, name)
+  action add:
+    total = total + 1
+  view:
+    main width="100%" height="100%" display="flex" flex-direction="column":
+      column flex=1 min-height=0 position="relative":
+        for t in nav.tabs key=t.name:
+          column role="tabpanel" id=`panel-${t.name}` position="absolute" inset=0 z-index=(t.name == "home" ? 2 : 1) background-color="#003399":
+            for e in t.stack key=e.id:
+              column navigationKey=`${e.id}` position="absolute" inset=0:
+                row role="heading" aria-level=1 height=40:
+                  text "Title"
+                button `Total ${total}` press=add testId=`add-${t.name}` width="100%" height=44
+      row role="tablist" height=56:
+        for t in nav.tabs key=t.name:
+          button role="tab" aria-controls=`panel-${t.name}` aria-selected=(nav.tab == t.name) press=pick(t.name) testId=`tab-${t.name}` flex=1 display="flex" flex-direction="column":
+            text t.name
+"##;
+
+#[test]
+fn a_hidden_tab_panel_leaves_the_shown_one_in_reach() {
+    let mut d = Driver::launch(TABS, "/saved", 320);
+    for (tab, other) in [("saved", "home"), ("home", "saved"), ("saved", "home")] {
+        let shown = d.host.find(&format!("add-{tab}")).unwrap();
+        assert!(!d.host.snapshot().navigation_covered(shown), "{tab}");
+        d.tap(&format!("add-{tab}"));
+        assert_eq!(d.host.focus(), Some(shown));
+        d.tap(&format!("tab-{other}"));
+    }
+}

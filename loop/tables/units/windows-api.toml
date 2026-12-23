@@ -1,0 +1,5 @@
+check = "cargo test -p exact-windows-api"
+gate = false
+package = "exact-windows-api"
+paths = ["host/windows/api"]
+reason = "The packaged Windows runner unit runs these tests together with its own. This package also compiles independently."

@@ -145,6 +145,9 @@ internal object NativeHandoffTest {
         failedPublicationDuringContact()
         stationaryReleaseAfterRelocation()
         panVelocityAfterHandoff()
+        clippedFieldEdge()
+        fieldUnderAButton()
+        scrolledFieldEdge()
         fieldInOffsetSheet()
         fieldInOffsetSheet(overCoveredPage = true)
         fieldInPanOnlySheet()
@@ -363,6 +366,89 @@ internal object NativeHandoffTest {
         }
     }
 
+    private fun clippedFieldEdge() = with(Fixture(Context())) {
+        pane.flags = 0
+        pane.x = 10f
+        pane.clipEnabled = true
+        pane.clipW = pane.width
+        pane.clipH = pane.height
+        child.kind = KIND_FIELD
+        // At 420 dpi Android rounds the left edge from 26.25 px to 26 px.
+        val x = 26f / 2.625f
+        fun tap(id: Int) = hitTestScene(scene, 0, { null }, x, 20f, editorId = id).fieldId
+        check(tap(0) == 0)
+        check(tap(child.id) == child.id) { "The hidden overflow clip rejected the editor's first pixel" }
+        pane.radiusTL = 8f
+        check(tap(child.id) == child.id) { "The rounded clip rejected the editor's first pixel" }
+        pane.x = 0f
+        pane.clipEnabled = false
+        scene.entryByNode[pane.id] = SceneEntry(1, pane.id, 1, 10f, pane.width, 0, 0, 0, 0, true, false, false)
+        check(tap(child.id) == child.id) { "The split column rejected the editor's first pixel" }
+    }
+
+    private fun fieldUnderAButton() = with(Fixture(Context())) {
+        pane.flags = 0
+        pane.x = 10f
+        child.kind = KIND_FIELD
+        val button = SceneNode(3).apply {
+            parentId = pane.id
+            kind = KIND_BUTTON
+            flags = FLAG_PRESSABLE
+            x = -5f
+            width = child.width
+            height = child.height
+        }
+        scene.nodes[button.id] = button
+        pane.children = intArrayOf(child.id, button.id)
+        fun tap(x: Float) = hitTestScene(scene, 0, { null }, x, 20f, editorId = child.id)
+        scene.gestureAncestors.add(pane.id)
+        check(tap(9.9f).pressableId == button.id) { "The field took a tap on the button over it" }
+        pane.clipEnabled = true
+        pane.clipX = 2f
+        pane.clipW = pane.width
+        pane.clipH = pane.height
+        val hit = tap(11f)
+        check(hit.fieldId == child.id && hit.pressableId == 0) { "A clipped button took the field's tap" }
+        check(tap(13f).pressableId == button.id) { "The visible button lost its tap" }
+    }
+
+    private fun scrolledFieldEdge() = with(Fixture(Context())) {
+        pane.y = 10f
+        pane.scrollY = 48f
+        child.kind = KIND_FIELD
+        child.y = pane.scrollY
+        val button = SceneNode(3).apply {
+            parentId = pane.id
+            kind = KIND_BUTTON
+            flags = FLAG_PRESSABLE
+            width = child.width
+            height = pane.scrollY
+        }
+        scene.nodes[button.id] = button
+        pane.children = intArrayOf(child.id, button.id)
+        fun tap(y: Float) = hitTestScene(scene, 0, { null }, 20f, y, editorId = child.id)
+        val edge = tap(26f / 2.625f)
+        check(edge.fieldId == child.id && edge.scrollId == pane.id) {
+            "The scrolled-out button took the first pixel of the editor (press ${edge.pressableId})"
+        }
+        button.y = 12f
+        check(tap(15f).pressableId == button.id) { "The visible button lost its tap" }
+    }
+
+    private fun FieldScrollLayout.watch(edit: EditText, id: Int, scene: SceneState, canvas: ExactCanvasView) {
+        edit.setOnTouchListener { _, event ->
+            if (event.actionMasked == MotionEvent.ACTION_DOWN) {
+                val hit = hitTestScene(
+                    scene, canvas.renderRootOverride, { null },
+                    event.x + edit.left - canvas.left, event.y + edit.top - canvas.top, editorId = id,
+                )
+                check(hit.fieldId == id)
+                captureDown(edit, scene, canvas, event, hit)
+            }
+            false
+        }
+    }
+
     private enum class FieldChange {
         BOTH, INNER, COVER, INERT, FADE, PAN, VISIBLE, MODAL, AXIS, HANDOFF, REPARENT,
         DISABLED, POINTER_NONE, HEIGHT, DEPTH, REORDER, HANDLE_DISABLED, ROW, LIST,
@@ -385,6 +471,7 @@ internal object NativeHandoffTest {
                 children = intArrayOf(child.id)
             }
             scene.nodes[inner.id] = inner
+            if (pane.inert) scene.entries.add(SceneEntry(1, inner.id, 1, 0f, 0f, 0, 1, 0, 0, true, false, false))
             child.parentId = inner.id
             pane.children = intArrayOf(inner.id)
             if (!pan) scene.scrollableIds.addAll(listOf(pane.id, inner.id))

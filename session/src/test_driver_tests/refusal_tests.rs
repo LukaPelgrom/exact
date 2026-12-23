@@ -63,6 +63,124 @@ test "second":
     assert_eq!(&clock[span.start..span.end], "resource");
 }
 
+const LOADS: &str = r#"source load() -> string:
+  url "https://fixture.example/item"
+component App:
+  resource item = load() as shape string else empty()
+  state count = 1
+  action add:
+    count = count + 1
+  view:
+    column:
+      text(`${count}`, testId="count")
+      button("Add one", press=add, testId="add")
+      text(item, testId="item")
+"#;
+
+/// The file and line each finding points at, with its message.
+fn located(out: &exact_op::Outcome) -> Vec<(&str, usize, &str)> {
+    (out.findings.iter())
+        .map(|finding| {
+            let at = finding.range.as_ref().expect("a source range");
+            (at.file.as_str(), at.line, finding.message.as_str())
+        })
+        .collect()
+}
+
+#[test]
+fn seeded_each_failure_points_at_its_step_in_the_named_file() {
+    let dir = Dir::fresh().unwrap();
+    std::fs::create_dir(dir.0.join("flows")).unwrap();
+    std::fs::write(dir.0.join("app.contract"), LOADS).unwrap();
+    let file = "flows/second.test.contract";
+    let test = r#"test "passes":
+  expect text "count" == "1"
+test "reads":
+  tap "add"
+  expect text "count" == "3"
+  expect state count == 4
+test "stops":
+  fail fetch "https://unmet.example/" times 1
+  fail fetch "https://replaced.example/" times 1
+  expect state count == 2
+  fail fetch "https://replaced.example/" times 2
+  tap "nowhere"
+  expect state count == 9
+"#;
+    std::fs::write(dir.0.join(file), test).unwrap();
+    let out = exact_test(&dir.0, file);
+    assert_eq!(out.text, "3 tests, 2 failed", "{:?}", out.findings);
+    let unmet = |line, url, times| {
+        let step = format!("fail fetch \"https://{url}.example/\" times {times}");
+        (
+            line,
+            format!("stops: line {line}: `{step}` matched no release"),
+        )
+    };
+    let reads = [
+        r#"expected text "count" to be "3", got Some("2")"#,
+        "state count: expected == 4, got 2",
+    ];
+    let wanted = [
+        (5, format!("reads: {}", reads[0])),
+        (6, format!("reads: {}", reads[1])),
+        unmet(11, "replaced", 2),
+        unmet(8, "unmet", 1),
+        unmet(9, "replaced", 1),
+        (
+            12,
+            "stops: the Contract test found no control \"nowhere\"".into(),
+        ),
+        (10, "stops: state count: expected == 2, got 1".into()),
+    ];
+    let wanted: Vec<_> = (wanted.iter())
+        .map(|(line, why)| (file, *line, why.as_str()))
+        .collect();
+    assert_eq!(located(&out), wanted);
+    // Each failure of a row stays one string.
+    assert_eq!(out.result["tests"][1]["failures"], serde_json::json!(reads));
+}
+
+#[test]
+fn seeded_a_failure_before_the_first_step_points_at_the_line_that_caused_it() {
+    let dir = Dir::fresh().unwrap();
+    std::fs::write(dir.0.join("app.contract"), LOADS).unwrap();
+    let elsewhere = r#"answer fetch "https://other.example/" with 200 "1""#;
+    let item = r#"answer fetch "https://fixture.example/item" with 200 "\"a\"""#;
+    let pass = r#"pass fetch "https://fixture.example/item""#;
+    let safe_area = r#"prefer safe-area "1 2 3 4""#;
+    for (steps, line, why) in [
+        (vec![r#"time-zone "Mars/Olympus""#], 1, "Mars/Olympus"),
+        (
+            vec![r#"prefer safe-area "1 2""#, r#"at "/""#],
+            2,
+            "safe-area",
+        ),
+        (
+            vec![safe_area, "prefer prefers-color-scheme sepia", r#"at "/""#],
+            3,
+            "sepia",
+        ),
+        (vec![elsewhere, r#"at "/""#], 3, "No reply for GET"),
+        (vec![r#"at "/""#, elsewhere], 2, "No reply for GET"),
+        (vec![elsewhere], 1, "No reply for GET"),
+        (
+            vec![item, r#"at "/""#, elsewhere, "clock settle", pass, "reload"],
+            7,
+            "No reply for GET",
+        ),
+    ] {
+        let test = format!("test \"launch\":\n  {}\n", steps.join("\n  "));
+        std::fs::write(dir.0.join("app.test.contract"), &test).unwrap();
+        let out = exact_test(&dir.0, "app.test.contract");
+        let [(file, at, said)] = located(&out)[..] else {
+            panic!("{test}{:?}", out.findings);
+        };
+        assert!(said.contains(why), "{test}{said}");
+        assert_eq!((file, at), ("app.test.contract", line), "{test}{said}");
+    }
+}
+
 #[test]
 fn seeded_hostless_tests_stop_at_the_first_command_that_needs_a_presenter() {
     let dir = Dir::fresh().unwrap();

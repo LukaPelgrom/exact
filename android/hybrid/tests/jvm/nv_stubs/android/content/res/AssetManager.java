@@ -1,3 +1,9 @@
 package android.content.res;
 
-public final class AssetManager {}
+import java.io.IOException;
+
+public final class AssetManager {
+    public AssetFileDescriptor openFd(String path) throws IOException {
+        throw new AssertionError("No test plays a packaged asset: " + path);
+    }
+}

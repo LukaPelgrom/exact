@@ -1096,6 +1096,16 @@ Test both orders of the bounds and entry changes. UIKit can still own the second
 
 In separate release runs, tapping Alps while folded opened its detail and reopening kept it in front. Closing search while folded returned to Map with badges open. The map filled the window after reopening. Its button stayed 29 points from the safe right edge and 16 from the safe bottom edge in both sizes.
 
+### R136. Does a sheet keep its editor and keyboard clearance through a fold?
+
+On the iOS 27.1 Duo simulator, open the medium detent in Duo Lab, tap Note once and send one digit to the application at each width. Type `1` at 951 points, fold to 466 and type `2`, then reopen to 951 and type `3`. Addressing the application prevents a fresh tap from hiding a lost responder. Compare the sheet and field with a UIKit page sheet using medium and large detents. Read the docked keyboard from the window’s root view. The keyboard element exposed to XCTest began 44 points below that guide.
+
+The same sheet grew from 385 to 661 points high on focus. The field stayed focused and read `1`, `12` and `123`. The field, sheet, safe frame and keyboard guide matched UIKit at all three stops. In window coordinates, the sheet’s safe frame went from (149, 8, 653, 627) to (8, 8, 374, 636) and back. Both the sheet and presenter ended their scroll frames at the keyboard top, 405, 374 and 405 points. All four edge readings held on both pages at each stop. Dismissal restored the presenter’s scroll frame to (0, 82, 867, 553).
+
+Separate delivery from placement (R103). On reopening, XCTest waited 60 seconds for an animation notification before sending the third digit and another 60 afterward. The digit was visible during the second wait. All 172 samples of the main thread during the first wait were in the event loop. The waits occurred with or without the navigation walk and with the keyboard resize animation disabled.
+
+A smaller Contract app kept just the detent page, its sheet and six placeholder tabs. The fifth tab reproduced the waits. Moving that tab to the first position took 13 seconds for the entire test, as did removing the tabs. A UIKit comparison with seven tabs, the fifth selected, a child navigation stack and a sheet also completed in 14 seconds. These runs narrow the conditions for reproducing the wait. They do not measure touch latency or establish a cause.
+
 ## Confidence and exit criteria
 
 Confidence is high for the reported diagnostics and the measured frames. Other applications and host versions need independent checks. Track each original scenario as unchanged, migrated with a stated equivalence test, or pending. A native screen can serve as an oracle while a declaration is being implemented. Remove that screen only after the same inputs drive the same observable results through Contract. Keep compiler acceptance, emitted host behavior and device evidence separate.

@@ -425,6 +425,15 @@ impl<const SELECT: u32> Sites<SELECT> {
                 .push(self.row_with_site(core, host, site_pair, &mut tables.sides)?);
             core.table_work().count(|c| c.sites_projected += 1);
         }
+        if !self.plan.route_splits.is_empty() {
+            // At most one entry is a pane, and its visit bit sorts it last.
+            if let Some((visit, (mut entry, url))) = tables.sides.entries.pop_last() {
+                if visit & exact_route::PLACEHOLDER_VISIT_BIT != 0 {
+                    structure::unstack_if_absent(&mut entry);
+                }
+                tables.sides.entries.insert(visit, (entry, url));
+            }
+        }
         if self.back_guards && !tables.sides.entries.is_empty() {
             structure::apply_back_guards(
                 &reader,
@@ -1118,13 +1127,16 @@ impl<const SELECT: u32> Sites<SELECT> {
             _ => (flags, (0, 0)),
         };
         #[cfg(all(feature = "painted-range", not(any(exact_native, exact_core_no_std))))]
-        if kind == Kind::Range {
+        if matches!(kind, Kind::Range | Kind::Checkbox | Kind::Switch) {
             use crate::forms::FormState;
-            if let Some(FormState::Range {
-                value, min, max, ..
-            }) = FormState::read(kind, &row.properties)
-            {
-                crate::carried::range_position(value, min, max, &mut state);
+            match FormState::read(kind, &row.properties) {
+                Some(FormState::Range {
+                    value, min, max, ..
+                }) => crate::carried::range_position(value, min, max, &mut state),
+                Some(FormState::Toggle { checked, .. }) if checked => {
+                    state.0 |= exact_scene::state::CHECKED;
+                }
+                _ => {}
             }
         }
         #[cfg(exact_native)]

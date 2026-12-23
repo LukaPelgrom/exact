@@ -128,6 +128,7 @@ pub(crate) fn check_root(
         let scope = types.component_scope(c, ct);
         uses::walk_uses(&c.view, &scope, types, file, &index, true, sink);
     }
+    routes::check_params(file, types, &index, sink);
     let independent = sink.errors.len();
     let expansion = component::Expansion::checked(expanded, file, types);
     types.components[0] =

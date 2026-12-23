@@ -7,74 +7,6 @@ enum ScenePresentation: UInt32 {
   case fullscreen = 2
   case inspector = 4
 }
-enum SceneTable: UInt32 {
-  case dialog = 1
-  case dialogpart = 2
-  case invocation = 3
-  case paintorder = 4
-}
-enum SceneKind: UInt32 {
-  case box = 1
-  case text = 2
-  case button = 3
-  case field = 4
-}
-enum SceneFlag { static let disabled: UInt32 = 1 << 0 }
-enum SceneNativeEvent: UInt32 {
-  case activate = 1
-  case close = 2
-  case requestclose = 3
-}
-
-struct ExactSceneHeader {
-  var session: UInt64 = 1
-  var revision: UInt64 = 1
-  var generation: UInt64 = 1
-  var whole: UInt32 = 0
-}
-struct ExactSceneAcknowledgement {
-  var session: UInt64 = 1
-  var revision: UInt64 = 1
-  var generation: UInt64 = 1
-}
-struct ExactSceneTarget {
-  var revision: UInt64
-  var node: UInt32
-  var generation: UInt32
-}
-struct NativeTarget { var target: ExactSceneTarget }
-struct ExactSceneNode {
-  var node: UInt32
-  var generation: UInt32
-  var kind: UInt32
-  var flags: UInt32
-  var width: Float
-  var height: Float
-}
-struct ExactSceneDialog {
-  var node: UInt32
-  var kind: UInt32
-  var commanded: UInt32
-  var closedby: UInt32
-  var has_detents: UInt32 = 0
-  var grabber: UInt32 = 0
-}
-struct ExactSceneDialogPart {
-  var node: UInt32
-  var owner: UInt32
-  var part: UInt32
-  var style: UInt32
-}
-struct ExactSceneInvocation {
-  var target: UInt32
-  var command: UInt32
-}
-struct ExactSceneNativeDecision {
-  var request: UInt64 = 0
-  var node: UInt32 = 0
-  var generation: UInt32 = 0
-  var allowed: UInt32 = 0
-}
 struct ExactSceneEntry {
   var visit: UInt64 = 0
   var node: UInt32 = 0
@@ -160,7 +92,7 @@ final class Snapshot {
     case .dialog: return dialogs[id] as? T
     case .dialogpart: return parts[id] as? T
     case .invocation: return invocations[id] as? T
-    case .paintorder: return nil
+    case .paint, .paintorder: return nil
     }
   }
 }

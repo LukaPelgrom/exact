@@ -381,6 +381,53 @@ fn fieldset_admission_requires_a_single_in_flow_legend_and_independent_lines() {
 }
 
 #[test]
+fn a_legendless_fieldset_sizes_its_flex_content_box() {
+    admit(FLEX_FIELDSET, CHECK);
+    admit(&FLEX_FIELDSET.replace("column", "row"), CHECK);
+    let definite = FLEX_FIELDSET
+        .replace("min-height", "height")
+        .replace("data-offset-y=\"0\"", "data-offset-y=\"50\"");
+    admit(&definite, CHECK);
+    admit(
+        &FLEX_FIELDSET.replace("height:100px", "height:100px;flex-grow:1"),
+        CHECK,
+    );
+}
+
+#[test]
+fn flex_fieldset_admission_requires_a_plain_body_and_no_legend() {
+    for page in [
+        format!("<body style='width:400px'>{FLEX_FIELDSET}"),
+        format!("<div>{FLEX_FIELDSET}</div>"),
+        FLEX_FIELDSET.replace("data-expected-height", "data-expected-client-height"),
+        FLEX_FIELDSET.replace("<div ", "<legend></legend><div "),
+    ] {
+        refuse(&page, CHECK, "fieldset context");
+    }
+    for page in [
+        FLEX_FIELDSET.replace("padding:0", "padding:1px"),
+        FLEX_FIELDSET.replace("relative", "absolute"),
+    ] {
+        refuse(&page, CHECK, "fieldset box");
+    }
+}
+
+#[test]
+fn fieldset_explanation_with_a_plain_break_must_leave_the_checks_independent() {
+    let page = format!("<p>First line<br>Second line</p>{FLEX_FIELDSET}");
+    admit(&page, CHECK);
+    for dependent in [
+        page.replace("<p>", "<p data-expected-height='36'>"),
+        page.replace("position:relative", "position:static"),
+    ] {
+        refuse(&dependent, CHECK, "font");
+    }
+    for br in ["<br><br>", "<br clear='both'>"] {
+        refuse(&page.replace("<br>", br), CHECK, "br context");
+    }
+}
+
+#[test]
 fn seeded_revealed_atomic_lines_keep_the_forced_break() {
     let page = r#"<style>
         #t {display:none;position:relative;font-size:20px;line-height:0}

@@ -23,7 +23,7 @@ Write each part of an app in the first layer that can express it:
 
 ## Look up the language
 
-`contract vocab` prints the [Contract lookup card](../../@main/contract/reference/CARD.md): every function, tag, part and test step, the session commands and short how-tos, in one read. Run `contract vocab <name>` for one function, tag, style or recipe, and `contract vocab --all` for every table. From the checkout, run it as `cargo run --locked -p contract -- vocab`.
+`contract vocab` prints the [Contract lookup card](../../@main/contract/reference/CARD.md) with functions, tags, parts, common test steps, session commands and short how-tos. The [authored test reference](../../@main/contract/reference/docs/contract-grammar.md#authored-tests) lists every step and the commands that run it. Run `contract vocab <name>` for one function, tag, style or recipe, and `contract vocab --all` for every table. From the checkout, run it as `cargo run --locked -p contract -- vocab`.
 
 ## Drive the app
 

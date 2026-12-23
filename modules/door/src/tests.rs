@@ -1110,6 +1110,19 @@ fn seeded_non_user_origins_cannot_open_interactive_auth_even_with_spoofed_flags(
 }
 
 #[test]
+fn ids_accept_only_json_strings() {
+    let schema = door_test_schema();
+    let ty = TypeRef::Id {
+        entity: "Card".into(),
+    };
+    validate_json_value(&schema, "card", &ty, &json!("01")).unwrap();
+    assert!(matches!(
+        validate_json_value(&schema, "card", &ty, &json!(1)),
+        Err(DoorError::InvalidArgument { field, .. }) if field == "card"
+    ));
+}
+
+#[test]
 fn nested_argument_errors_keep_the_full_field_path() {
     let mut schema = door_test_schema();
     schema.shapes.push(ShapeDecl {

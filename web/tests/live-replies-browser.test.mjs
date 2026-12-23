@@ -692,6 +692,16 @@ component LinkTool:
     await page.evaluate(()=>window.releaseEditor());
     await reader.locator('span').first().waitFor();
     await show('range','1/3');
+    if(styled){
+      const state=await field.evaluate(n=>{
+        const data=new DataTransfer();
+        data.items.add(new File(['x'],'image.png',{type:'image/png'}));
+        n.querySelector('span').dispatchEvent(new ClipboardEvent('paste',{clipboardData:data,bubbles:true,cancelable:true}));
+        return [n.value,n.selectionStart,n.selectionEnd];
+      });
+      expect(state).toEqual(['(🐱)',1,3]);
+      expect(await page.getByTestId('edits').textContent()).toBe('0');
+    }
     await page.getByRole('button',{name:'Bold'}).click();
     expect(await value()).toBe('(**🐱**)');
     await show('offset','5');

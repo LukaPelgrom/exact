@@ -1150,8 +1150,19 @@ fn duo_sheet_buttons_move_the_same_controller() -> Result<()> {
                 custom && i != 2,
                 "{name} {i}"
             );
-            let labels = s["labels"].as_array().unwrap();
+            let labels = compact_sheet::sheet_readings(s, "sheet-detents-");
             assert!(!labels.iter().any(|l| l["text"] == "differs"), "{name} {i}");
+            for root in ["sheet-detents", scroll.strip_suffix("-scroll").unwrap()] {
+                for edge in ["top", "right", "bottom", "left"] {
+                    let id = format!("{root}-root-{edge}-verdict");
+                    let label = labels.iter().find(|l| l["testId"] == id);
+                    assert_eq!(
+                        label.and_then(|l| l["text"].as_str()),
+                        Some("holds"),
+                        "{name} {i} {id}"
+                    );
+                }
+            }
         }
         assert_eq!(states[4]["modalDepth"], 0);
     }
@@ -1312,6 +1323,20 @@ final class Observe: XCTestCase {{
             Ok(None)
         },
     );
+    let result = result.and_then(|record| {
+        if steps
+            .first()
+            .is_some_and(|s| s["check-sheet-access"].is_string())
+        {
+            compact_sheet::replay_buttons(
+                &device,
+                &product.identifier,
+                record["walk"].as_array().unwrap(),
+                name == "custom",
+            )?;
+        }
+        Ok(record)
+    });
     device.delete()?;
     Ok(serde_json::from_value(result?["walk"].take()).unwrap())
 }

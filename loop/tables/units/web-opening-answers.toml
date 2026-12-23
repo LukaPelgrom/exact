@@ -1,0 +1,15 @@
+check = "bun test web/tests/opening-answers.test.mjs"
+measured_ms = 632
+budget_ms = 1300
+readings_ms = [592, 629, 632, 605, 585]
+
+gate = true
+
+paths = [
+  "web/serve/opening-answers.mjs",
+  "web/serve/compression.mjs",
+  "web/serve/serve.mjs",
+  "web/tests/opening-answers.test.mjs",
+]
+
+reason = "A page sent with the answers to its opening requests must carry only what an anonymous browser would read, and every other page must be sent as published (LLP 1153.005)."

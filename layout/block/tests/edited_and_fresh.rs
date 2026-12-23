@@ -3,6 +3,11 @@
 use exact_layout::*;
 use std::rc::Rc;
 
+#[path = "edited_and_fresh/long_lists.rs"]
+mod long_lists;
+#[path = "edited_and_fresh/wrapping_columns.rs"]
+mod wrapping_columns;
+
 fn px(n: f32) -> LengthValue {
     LengthValue::Px(n)
 }

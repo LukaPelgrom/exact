@@ -148,3 +148,46 @@ pub(super) fn advance_frame(source: &glib::Source, now: i64, interval: i64, last
         unsafe { glib::ffi::g_source_set_ready_time(source.to_glib_none().0, ready) };
     }
 }
+
+// The engine has measured this text and its size request holds the result. Asked for its
+// own size, a label would shape the text at several widths.
+pub(super) fn keep_measured(label: &Label) {
+    label.set_layout_manager(Some(glib::Object::new::<Measured>()));
+}
+
+glib::wrapper! {
+    struct Measured(ObjectSubclass<MeasuredLayout>) @extends gtk4::LayoutManager;
+}
+
+#[derive(Default)]
+struct MeasuredLayout;
+
+#[glib::object_subclass]
+impl ObjectSubclass for MeasuredLayout {
+    const NAME: &'static str = "ExactDesktopMeasured";
+    type Type = Measured;
+    type ParentType = gtk4::LayoutManager;
+}
+
+impl ObjectImpl for MeasuredLayout {}
+impl LayoutManagerImpl for MeasuredLayout {
+    fn request_mode(&self, _: &Widget) -> gtk4::SizeRequestMode {
+        gtk4::SizeRequestMode::ConstantSize
+    }
+
+    fn measure(&self, _: &Widget, _: gtk4::Orientation, _: i32) -> (i32, i32, i32, i32) {
+        (0, 0, -1, -1)
+    }
+
+    // The label wraps its lines at the new width here.
+    fn allocate(&self, label: &Widget, width: i32, height: i32, baseline: i32) {
+        if let Some(allocate) = label.class().as_ref().size_allocate {
+            // SAFETY: GTK calls this with the live widget whose own class supplies the function.
+            unsafe { allocate(label.as_ptr(), width, height, baseline) }
+        }
+        // GTK centres a single line even in a box too short for it.
+        let label = label.downcast_ref::<Label>().unwrap();
+        let short = label.layout().pixel_size().1 > height;
+        label.set_yalign(if short { 0. } else { 0.5 });
+    }
+}

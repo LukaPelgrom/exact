@@ -157,6 +157,7 @@ fn an_account_partition_without_a_sign_in_is_refused_at_build() {
     // Through the build's own admission, which the compiler's manifest check answers first.
     let app = account_app(false);
     let refused = origin::compile_for_build(
+        None,
         &app.path().join("app.contract"),
         origin::Target::Standalone(app.path(), false),
         false,
@@ -266,18 +267,21 @@ fn account_sources_require_the_selected_account_archive() {
     let source = app.path().join("app.contract");
     let compile = || {
         origin::compile_for_build(
+            None,
             &source,
             origin::Target::Standalone(app.path(), false),
             false,
             |errors| contract::format_compile_errors(&errors).into(),
         )
     };
-    let ((plan, _), origin) = compile().unwrap();
-    let missing = origin::admit_engine(&plan, None).unwrap_err();
+    let (mapped, origin) = compile().unwrap();
+    let missing = origin::admit_mapped(&mapped, None, Failure::Check)
+        .unwrap_err()
+        .to_string();
     for name in ["exactAccount", "exactSignIn", "exactSignOut"] {
         assert!(missing.contains(name), "{missing}");
     }
-    origin::admit_engine(&plan, origin.as_ref()).unwrap();
+    origin::admit_mapped(&mapped, origin.as_ref(), Failure::Check).unwrap();
     let origin = origin.unwrap();
     origin.check_view(false, true).unwrap();
     assert!(origin.check_view(false, false).is_err());
@@ -291,8 +295,10 @@ fn account_sources_require_the_selected_account_archive() {
             "  action signIn:\n    openURL(\"https://example.com/\", \"status\")",
         );
     fs::write(&source, text).unwrap();
-    let ((plan, _), origin) = compile().unwrap();
-    let error = origin::admit_engine(&plan, origin.as_ref()).unwrap_err();
+    let (mapped, origin) = compile().unwrap();
+    let error = origin::admit_mapped(&mapped, origin.as_ref(), Failure::Check)
+        .unwrap_err()
+        .to_string();
     assert!(error.contains("command.openURL.reply"), "{error}");
     let compiled = contract::compile_path_collection_mapped(&source).unwrap();
     let check = origin::admit_ios_collection(&source, compiled)
@@ -324,6 +330,7 @@ fn a_pkce_manifest_alone_explains_the_account_partition_requirement() {
 fn account_build() -> (exact_plan::Plan, contract::SourceMap, origin::Origin) {
     let app = root().join("contract/tests/fixtures/account");
     let ((plan, map), origin) = origin::compile_for_build(
+        None,
         &app.join("app.contract"),
         origin::Target::Standalone(&app, false),
         false,
@@ -530,6 +537,7 @@ fn an_account_app_using_what_the_account_archive_lacks_is_refused_at_build() {
             .err()
             .expect(named);
         let built = origin::compile_for_build(
+            None,
             &source,
             origin::Target::Standalone(app.path(), false),
             false,

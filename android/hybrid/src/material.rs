@@ -9,6 +9,46 @@ use exact_scene::{ColourScope, Revision, ScopeScheme, Table};
 #[cfg(all(exact_native, exact_scene_admission))]
 use std::collections::{BTreeSet, HashMap};
 
+/// Mark the projected bars again when the room that a page leaves for one can differ.
+#[cfg(feature = "material-tabs")]
+pub(crate) fn tab_changes(
+    rev: &exact_scene::Revision,
+    snapshot: &Snapshot,
+    mut mark: impl FnMut(u32, u8),
+) {
+    // A removed page uncovers another one, and padding can change only the scroll extent.
+    let same = rev.nodes.is_empty() && rev.tab_bars.is_empty() && rev.entries.is_empty();
+    if same && rev.scroll_extents.is_empty() && rev.removals.is_empty() {
+        return;
+    }
+    for (bar, _) in snapshot.rows::<exact_scene::TabBar>().values() {
+        mark(bar.node, crate::delta::MASK_GEOM);
+    }
+}
+
+#[cfg(feature = "material-tabs")]
+pub(crate) fn tab_flags(
+    engine: &crate::core_engine::CoreEngine,
+    snapshot: &Snapshot,
+    id: u32,
+    flags: u32,
+) -> u32 {
+    if !crate::core_engine::TABS {
+        return flags;
+    }
+    let Some((bar, _)) = snapshot.row::<exact_scene::TabBar>(id) else {
+        return flags;
+    };
+    if bar.hidden != 0 || bar.accessory != 0 {
+        return flags;
+    }
+    match engine.tab_bar_slot(bar) {
+        Some(true) => flags | crate::FLAG_TAB_BAR | crate::FLAG_TAB_SLOT,
+        Some(false) => flags | crate::FLAG_TAB_BAR,
+        None => flags,
+    }
+}
+
 #[cfg(exact_scene_admission)]
 #[derive(Clone, Copy, Default, PartialEq)]
 pub(crate) struct ScopeKey {

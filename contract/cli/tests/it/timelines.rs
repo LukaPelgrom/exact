@@ -4,9 +4,9 @@
 //! timeline drives paint rows only (Q1): a bound animation whose keyframes
 //! animate layout or geometry is refused when the app compiles.
 
+use crate::exact_runner::Kernel;
 use crate::exact_runner::{agent, DataError, DataSource, Event, Runner};
 use exact_kernel_style::timeline::{AnimationTimeline, Axis, DragTimeline, TimelineScope};
-use crate::exact_runner::Kernel;
 use exact_plan::{Plan, Value};
 
 struct NoData;

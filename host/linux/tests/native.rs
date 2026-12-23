@@ -102,6 +102,8 @@ fn seeded_double_drawing_leaves_ink_in_a_native_button() {
     assert!(!blank(rect.x + 6));
 }
 
+// A host with `native-fields` draws its own faces.
+#[cfg(not(feature = "native-fields"))]
 #[test]
 fn seeded_inactive_field_labels_keep_spaces_mask_passwords_and_leave_editing_to_the_host() {
     use exact_linux::frame::Frame;
@@ -174,6 +176,8 @@ fn seeded_inactive_field_labels_keep_spaces_mask_passwords_and_leave_editing_to_
     assert_eq!(editing.frame, exact_linux::paint::paint(&view).frame);
 }
 
+// A host with `native-fields` draws its own faces.
+#[cfg(not(feature = "native-fields"))]
 #[test]
 fn seeded_native_fields_keep_the_authored_frame_and_palette() {
     use exact_linux::paint::{paint_native, Label, Native, Quad, Surface, View};

@@ -1,5 +1,7 @@
+// Admission and product generation share the style names and the fields
+// whose values can be read without a closed table of alternatives.
 macro_rules! paint_fields {
-    ($($key:pat => $field:ident,)*) => {
+    ($($name:pat => $field:ident($mode:ident),)*) => {
         #[derive(Clone, Copy, PartialEq, Eq, Debug)]
         pub enum PaintField {
             $($field,)*
@@ -8,11 +10,20 @@ macro_rules! paint_fields {
             VectorMetric(u8),
         }
 
-        /// The physical side/corner order used by Paint. The schema supplies every field name.
+        impl PaintField {
+            #[allow(dead_code)]
+            pub fn supports_open_scalar(self) -> bool {
+                match self {
+                    $(Self::$field => paint_fields!(@open $mode),)*
+                    Self::Border(_) | Self::Corner(_) | Self::VectorMetric(_) => true,
+                }
+            }
+        }
+
         pub fn field<const VECTOR_METRICS: bool>(name: &str) -> Option<PaintField> {
             use PaintField::*;
             Some(match name {
-                $($key => $field,)*
+                $($name => $field,)*
                 "r" if VECTOR_METRICS => VectorMetric(0),
                 "stroke_width" if VECTOR_METRICS => VectorMetric(1),
                 "stroke_opacity" if VECTOR_METRICS => VectorMetric(2),
@@ -34,68 +45,41 @@ macro_rules! paint_fields {
             })
         }
     };
+    (@open open) => { true };
+    (@open closed) => { false };
 }
 
 paint_fields! {
-    "background_color" => Background,
-    "object_fit" => ObjectFit,
-    "symbol_rendering" => SymbolRendering,
-    "symbol_palette" => SymbolPalette,
-    "tint_color" => Tint,
-    "box_shadow" => Shadows,
-    "background_image" => Gradient,
-    "z_index" => ZIndex,
-    "opacity" => Opacity,
-    "press_haptic" => PressHaptic,
-    "filter" => ForegroundBlur,
-    "fill" => Fill,
-    "stroke" => Stroke,
-    "translate" => Translate,
-    "translate_percent" => TranslatePercent,
-    "translate_z" => TranslateZ,
-    "scale" => Scale,
-    "rotate" => Rotate,
-    "transition" | "layout_transition" => Transition,
-    "transform_origin" => TransformOrigin,
-    "color_scheme" => ColorScheme,
-    "accent_color" => AccentColor,
-    "caret_color" => CaretColor,
-    "glass_tint" => GlassTint,
-    "scroll_edge_effect" => ScrollEdgeEffect,
-    "press_opacity" => PressOpacity,
-    "press_opacity_to" => PressOpacityTo,
-    "press_scale" => PressScale,
-    "press_background_color" => PressBackgroundColor,
-    "animation" => Animation,
-    "exit_animation" => ExitAnimation,
-    "scroll_edge_effect_hidden" => ScrollEdgeHidden,
-}
-
-impl PaintField {
-    #[allow(dead_code)]
-    pub fn supports_open_scalar(self) -> bool {
-        matches!(
-            self,
-            Self::Corner(_)
-                | Self::VectorMetric(_)
-                | Self::ZIndex
-                | Self::Opacity
-                | Self::Scale
-                | Self::Translate
-                | Self::TranslatePercent
-                | Self::TranslateZ
-                | Self::Background
-                | Self::AccentColor
-                | Self::GlassTint
-                | Self::Tint
-                | Self::PressOpacity
-                | Self::PressOpacityTo
-                | Self::PressScale
-                | Self::PressBackgroundColor
-                | Self::Border(_)
-                | Self::Shadows
-                | Self::ScrollEdgeEffect
-                | Self::ScrollEdgeHidden
-        )
-    }
+    "background_color" => Background(open),
+    "object_fit" => ObjectFit(closed),
+    "symbol_rendering" => SymbolRendering(closed),
+    "symbol_palette" => SymbolPalette(closed),
+    "tint_color" => Tint(open),
+    "box_shadow" => Shadows(open),
+    "background_image" => Gradient(closed),
+    "z_index" => ZIndex(open),
+    "opacity" => Opacity(open),
+    "press_haptic" => PressHaptic(closed),
+    "filter" => ForegroundBlur(closed),
+    "fill" => Fill(closed),
+    "stroke" => Stroke(closed),
+    "translate" => Translate(open),
+    "translate_percent" => TranslatePercent(open),
+    "translate_z" => TranslateZ(open),
+    "scale" => Scale(open),
+    "rotate" => Rotate(closed),
+    "transition" | "layout_transition" => Transition(closed),
+    "transform_origin" => TransformOrigin(closed),
+    "color_scheme" => ColorScheme(closed),
+    "accent_color" => AccentColor(open),
+    "caret_color" => CaretColor(closed),
+    "glass_tint" => GlassTint(open),
+    "scroll_edge_effect" => ScrollEdgeEffect(open),
+    "press_opacity" => PressOpacity(open),
+    "press_opacity_to" => PressOpacityTo(open),
+    "press_scale" => PressScale(open),
+    "press_background_color" => PressBackgroundColor(open),
+    "animation" => Animation(closed),
+    "exit_animation" => ExitAnimation(closed),
+    "scroll_edge_effect_hidden" => ScrollEdgeHidden(open),
 }

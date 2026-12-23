@@ -635,10 +635,10 @@ impl<const LOW_POWER: bool> WebGame for Courtyard<LOW_POWER> {
 #[cfg(target_arch = "wasm32")]
 exact_game_web::export!(TheGame);
 
-/// The window's keys, as the page binds them in `page.mjs`.
+/// The native hosts use the same keys as `page.mjs`.
 #[cfg(not(target_arch = "wasm32"))]
-pub fn bindings() -> exact_game_native::Bindings {
-    let mut bindings = exact_game_native::Bindings::new();
+pub fn bindings() -> exact_game_input::Bindings {
+    let mut keys = exact_game_input::Bindings::new();
     for (action, key) in [
         ("left", "ArrowLeft"),
         ("left", "KeyA"),
@@ -650,8 +650,7 @@ pub fn bindings() -> exact_game_native::Bindings {
         ("back", "KeyS"),
         ("mood", "Space"),
     ] {
-        let bound = bindings.bind_action(Player(0), action, key);
-        bound.expect("the keys are distinct");
+        keys.bind_action(Player(0), action, key).expect("free key");
     }
-    bindings
+    keys
 }

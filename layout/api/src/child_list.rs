@@ -10,7 +10,7 @@ use core::{
 };
 
 pub const CHUNK_SIZE: usize = 32;
-pub(crate) const INLINE_LIST_CAP: usize = 4;
+pub const INLINE_LIST_CAP: usize = 4;
 const INLINE_UNHELD: u8 = 0;
 const INLINE_HELD: u8 = 1;
 const INLINE_BORROWED: u8 = 2;

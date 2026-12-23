@@ -146,6 +146,7 @@ impl ItemSolvers {
         (supported && non_scrolling_overflow(style)).then_some((has_kids, is_leaf))
     }
 
+    /// What [`Self::supports`] says of an item, and its alignment in each axis.
     fn eligible(
         &self,
         tree: &dyn LayoutTree,
@@ -153,19 +154,7 @@ impl ItemSolvers {
         calc: &CalcTable,
         node: NodeKey,
         info: &NodeInfo<'_>,
-    ) -> Option<(bool, bool)> {
-        let (has_kids, is_leaf, _, _) = self.eligible_aligned(tree, parent, calc, node, info)?;
-        Some((has_kids, is_leaf))
-    }
-
-    fn eligible_aligned(
-        &self,
-        tree: &dyn LayoutTree,
-        parent: &BoxStyle,
-        calc: &CalcTable,
-        node: NodeKey,
-        info: &NodeInfo<'_>,
-    ) -> Option<(bool, bool, [AlignSelf; 2], [bool; 2])> {
+    ) -> Option<((bool, bool), [(AlignSelf, bool); 2])> {
         let style = info.style;
         if !plain_item(info)
             || style.grid_container.projected_subgrid
@@ -175,7 +164,7 @@ impl ItemSolvers {
         {
             return None;
         }
-        let (has_kids, is_leaf) = self.supports(tree, node, info)?;
+        let solved = self.supports(tree, node, info)?;
         let auto = GridAlignment::default();
         let alignments = if style.grid_item.justify_self == auto
             && style.grid_item.align_self == auto
@@ -193,12 +182,7 @@ impl ItemSolvers {
                 return None;
             }
         }
-        Some((
-            has_kids,
-            is_leaf,
-            [alignments[0].0, alignments[1].0],
-            [alignments[0].1, alignments[1].1],
-        ))
+        Some((solved, alignments))
     }
 }
 
@@ -259,9 +243,7 @@ fn try_answer_cold_grid_intrinsic(
                 input.env,
                 calc,
                 cold.leaf_memos,
-                cols,
-                col_start,
-                col_end,
+                &mut cols[col_start..col_end],
             )?;
         }
         item_len += 1;
@@ -381,8 +363,7 @@ pub(crate) fn try_answer_cold_grid(
         if cs.display == Display::None {
             continue;
         }
-        let (has_kids, is_leaf, align, safe) =
-            solvers.eligible_aligned(tree, s, calc, ch, &cinfo)?;
+        let ((has_kids, is_leaf), align) = solvers.eligible(tree, s, calc, ch, &cinfo)?;
         let place =
             parse_simple_placement(cs.grid_item.placement[0], cs.grid_item.placement[1], ncols)?;
         let (row, col_start, col_end) = step_sparse_place(place, ncols, &mut cur_row, &mut cur_col);
@@ -395,9 +376,7 @@ pub(crate) fn try_answer_cold_grid(
                 sp.env,
                 calc,
                 cold.leaf_memos,
-                cols,
-                col_start,
-                col_end,
+                &mut cols[col_start..col_end],
             )?;
         }
         has_containers |= has_kids;
@@ -407,7 +386,6 @@ pub(crate) fn try_answer_cold_grid(
             col_start: col_start as u8,
             col_end: col_end as u8,
             align,
-            safe,
             has_kids,
             is_leaf,
             ..PlacedGridItem::default()
@@ -481,7 +459,6 @@ pub(crate) fn try_answer_cold_grid(
             (&geom, s),
             (cs, it.is_leaf),
             it.align,
-            it.safe,
             [(area_x, col_w), (0, LayoutUnit::ZERO)],
             true,
             None,
@@ -545,6 +522,14 @@ pub(crate) fn try_answer_cold_grid(
 
     // 5. Finalize row heights and positions (matching `AxisSizing`).
     let inner_y = finalize_simple_tracks(rows, row_gap, &geom, 1);
+    if let (Some(first), Some(last)) = (rows.first(), rows.last()) {
+        if geom.shrinks_rows(
+            inner_y,
+            last.start + i64::from(last.base.raw()) - first.start,
+        ) {
+            return None;
+        }
+    }
     let total_size = LayoutSize {
         width: inner_x + geom.edges[0],
         height: inner_y + geom.edges[1],
@@ -581,7 +566,6 @@ pub(crate) fn try_answer_cold_grid(
             (&geom, s),
             (cs, it.is_leaf),
             it.align,
-            it.safe,
             area,
             false,
             measured_x,

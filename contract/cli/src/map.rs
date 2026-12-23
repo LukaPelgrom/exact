@@ -8,6 +8,8 @@ use sha2::{Digest, Sha256};
 use std::io::Write;
 use std::path::Path;
 
+#[path = "admission_sites.rs"]
+mod admission_sites;
 #[path = "component_costs.rs"]
 mod component_costs;
 #[path = "component_locations.rs"]
@@ -21,6 +23,7 @@ mod selection_sites;
 #[path = "style_sites.rs"]
 mod style_sites;
 
+pub use admission_sites::binding_declarations;
 pub use component_locations::ComponentLocations;
 
 /// Whether an attribute writes paint rows alone (LLP 1122 D14): `set-row`
@@ -722,6 +725,33 @@ impl SourceMap {
             .events
             .get(&(node as u32, event as u32))?;
         Some((self.sources.path(span), span))
+    }
+
+    /// Resolve one admission site, falling back to the declaring node when
+    /// the attribute span is absent. Callers expand shared bindings and calls.
+    fn admission_source(
+        &self,
+        plan: &exact_plan::Plan,
+        site: exact_core_plan::AdmissionSite,
+    ) -> Option<(&Path, Span)> {
+        use exact_core_plan::AdmissionSite::*;
+        let (node, source) = match site {
+            NodeBinding(node, id) => {
+                let b = plan.binding(id);
+                (node, self.binding_source(node.0 as usize, b.kind, b.id))
+            }
+            Handler(node, id) => (
+                node,
+                self.handler_source(node.0 as usize, plan.handler(id).event),
+            ),
+            Node(node) => (node, None),
+            Resource(id) => return self.resource_source(id),
+            Binding(_) | ModuleSource(_) | Send(_) => return None,
+        };
+        source.or_else(|| {
+            self.node(node.0 as usize)
+                .map(|(file, (start, _))| (file, start))
+        })
     }
 
     /// Calls of a node's enclosing components, including uses of a shared body.

@@ -4,6 +4,7 @@ use ropey::Rope;
 use ropey::RopeSlice;
 use std::{borrow::Cow, ops::Range};
 
+pub mod draft;
 #[cfg(feature = "markdown")]
 mod markdown;
 #[cfg(windows)]
@@ -21,7 +22,7 @@ pub struct Decoration {
     pub strike: bool,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub struct Field {
     pub session: u64,
     pub generation: u64,

@@ -3,8 +3,8 @@
 //! the box's left edge, as in a bare `<div>`, and the named repair centres it.
 
 use crate::exact_runner::{DataError, DataSource, Runner, Value};
-use crate::warnings::warned;
 use crate::exact_runner::{Kernel, Offer};
+use crate::warnings::warned;
 
 const ID: &str = "lower-flex-on-block";
 

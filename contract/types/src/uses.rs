@@ -520,6 +520,12 @@ pub(crate) fn prefer_call_sites(
             sites.push(e);
         }
     }
+    // What a route passes is a call site too. Substituting a mistyped value also
+    // refuses the reads of it, at the child's lines or at the route's own.
+    let routed = super::routes::mistyped_rows(file, &errors);
+    for e in errors.iter().filter(|e| e.id == super::routes::MISTYPED) {
+        sites.push(e.clone());
+    }
     let call_site_fault = !sites.errors.is_empty();
     for id in [
         "syntax-call-target",
@@ -535,7 +541,10 @@ pub(crate) fn prefer_call_sites(
         return errors;
     }
     for (i, e) in errors.into_iter().enumerate() {
-        if i < independent || !call_site_fault || !in_child(file, e.span) {
+        if i < independent
+            || !call_site_fault
+            || !routed.contains(&e.span) && !in_child(file, e.span)
+        {
             sites.push(e);
         }
     }

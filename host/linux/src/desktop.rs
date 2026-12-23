@@ -607,7 +607,9 @@ fn with_sends(
         let path = data_dir(&app)?.join("submissions");
         let http = crate::sends::Service::open(&path, plan)?.window(
             1,
-            sender,
+            move |notice| {
+                let _ = sender.unbounded_send(notice);
+            },
             std::sync::Arc::default(),
             || {},
         )?;

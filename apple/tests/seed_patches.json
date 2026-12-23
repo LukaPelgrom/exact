@@ -743,8 +743,8 @@
         "keeps-class"
       ],
       "infrastructure": false,
-      "find": "      type = foregroundTextType(self, id, type)\n      if let held = views[id], Swift.type(of: held) != type || hatchBindingLost(self, id, held) {\n        remove(id)\n      }\n      #if APPEARANCE\n",
-      "replace": "      type = foregroundTextType(self, id, type)\n      if let held = views[id],\n        (Swift.type(of: held) != type && !seeded(\"keeps-class\")) || hatchBindingLost(self, id, held)\n      {\n        remove(id)\n      }\n      #if APPEARANCE\n"
+      "find": "      if let held = views[id], Swift.type(of: held) != type || hatchBindingLost(self, id, held) {\n",
+      "replace": "      if let held = views[id],\n        (Swift.type(of: held) != type && !seeded(\"keeps-class\")) || hatchBindingLost(self, id, held)\n      {\n"
     },
     {
       "file": "ApplierApply.swift",

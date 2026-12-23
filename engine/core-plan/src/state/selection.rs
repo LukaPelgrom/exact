@@ -1,5 +1,6 @@
 use alloc::{boxed::Box, string::String};
 use exact_core::layout_seam::LayoutDriver;
+pub use exact_plan::bytecode::direct;
 use exact_plan::{Opcode, Plan};
 
 pub(super) fn event_args(
@@ -18,13 +19,6 @@ pub(super) fn event_args(
         _ => args.len(),
     };
     &args[..args.len().min(count)]
-}
-
-pub fn direct(body: &[u8], load: Opcode) -> Option<u32> {
-    let [op, a, b, c, d, ret] = *body else {
-        return None;
-    };
-    (op == load as u8 && ret == Opcode::Return as u8).then(|| u32::from_le_bytes([a, b, c, d]))
 }
 
 fn session_tables(p: &Plan) -> bool {

@@ -718,7 +718,7 @@ final class SessionView: UIView {
       #endif
       (viewport, self.font) = (size, font)
       if exact_session_resize(session, Float(size.width), Float(size.height), font) {
-        take()
+        take(resizingDialog: changed && hasMeasuredDialog(self))
       } else {
         refuse(sessionError())
       }
@@ -1057,6 +1057,7 @@ private func closeWorkerHost(_: some UIView) {}
 private func closeHapticCommands(_: some UIView) {}
 private func updateHapticWindow(_: some UIView) {}
 private func closeFoldHost(_: some UIView) {}
+private func hasMeasuredDialog(_: some UIView) -> Bool { false }
 typealias SceneAckHandler = (CFRunLoopObserver?, CFRunLoopActivity) -> Void
 func setViewportAck(_: some UIView, _: SceneAckHandler?) {}
 private func disposeAccess(_: some UIView) {}

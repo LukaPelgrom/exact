@@ -15,7 +15,8 @@ pub(super) fn run(
     source: &str,
     test: &TestDecl,
     inputs: &mut Vec<String>,
-) -> Result<TestResult, (Span, String)> {
+    result: &mut TestResult,
+) -> Result<(), (Span, String)> {
     let setup = |why| (test.span, why);
     if !test.hosts.is_empty() && !test.hosts.iter().any(|h| h == "web") {
         return Err(setup(format!(
@@ -73,19 +74,18 @@ pub(super) fn run(
         app
     };
     let mut browser = Running::new(hosts.clone(), dir.path(), Some(app), None);
-    let mut result = TestResult::default();
     let mut incomplete = browser.get("web").err().map(|e| setup(e.message));
     if incomplete.is_none() {
         for (span, step) in steps {
             match step.execute(&mut browser, inputs) {
                 Ok(()) => continue,
-                Err(Problem::Failed(why)) => result.failures.push(format!("{span}: {why}")),
+                Err(Problem::Failed(why)) => result.failures.push((span, format!("{span}: {why}"))),
                 Err(Problem::Incomplete(why)) => incomplete = Some((span, why)),
             }
             break;
         }
-        result.checkpoint = Some(browser.checkpoint("web"));
     }
+    let checkpoint = browser.checkpoint("web");
     let mut cleanup = Vec::new();
     match browser.end_host("web").map(|answer| answer.result) {
         Some(Ok(Hosted::Closed)) => {}
@@ -100,11 +100,13 @@ pub(super) fn run(
         cleanup.insert(0, why);
         return Err((span, cleanup.join(". ")));
     }
-    if !cleanup.is_empty() {
-        result.failures.extend(cleanup);
-        return Err(setup(result.failures.join(". ")));
+    if cleanup.is_empty() || !result.failures.is_empty() {
+        result.checkpoint = Some(checkpoint);
     }
-    Ok(result)
+    if !cleanup.is_empty() {
+        return Err(setup(cleanup.join(". ")));
+    }
+    Ok(())
 }
 
 enum Problem {

@@ -36,6 +36,14 @@ pub(crate) mod track_resizing;
 const AHEM: &str = r#"<link rel="stylesheet" href="/fonts/ahem.css">"#;
 const READY: &str = "<script>document.fonts.ready.then(()=>checkLayout('#t'))</script>";
 
+pub(crate) const FLEX_FIELDSET: &str = r#"<style>
+    fieldset {display:flex;flex-flow:column;justify-content:center;align-items:center;
+              width:200px;min-height:200px;padding:0;border:1px solid;position:relative}
+    </style><fieldset id="t" data-expected-height="202">
+    <div style="width:100px;height:100px" data-offset-x="50" data-offset-y="0"
+         data-expected-height="100"></div>
+    </fieldset>"#;
+
 pub(crate) const STRETCHED_CAPTION: &str = r#"<style>table {border-spacing:0} td {padding:0}
             caption {block-size:stretch}</style>
         <div style="height:80px"><table id="t" data-expected-height="26">

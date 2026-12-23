@@ -62,6 +62,7 @@ object AndroidHybridRegressionTest {
         testOwnerResultsBeforeDraw()
         testSplashExit()
         testOwnerSettleWaiters()
+        testNativePress()
         testVectorIconReuse()
         testRoundedBoxClips()
         testSiblingPaintOrder()

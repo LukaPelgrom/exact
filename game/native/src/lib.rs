@@ -271,19 +271,22 @@ impl Command {
 }
 
 /// A Metal-only app can use the same entry as a development window.
-/// An explicit bundle takes precedence over the app's own resource.
+/// Packaging checks the app's own bundle, so a game that gives a bundle must give that one.
 #[cfg(all(target_os = "macos", not(feature = "wgpu")))]
 pub fn run<G: Game<Args: Send>>(mut options: Options<G>) -> ExitCode {
-    if options.start.bundle().is_none() {
-        let bundle = std::env::current_exe()
-            .and_then(|exe| std::fs::read(exe.with_file_name("../Resources/game.shaders")));
-        match bundle {
-            Ok(bytes) => options.start = options.start.shaders(bytes),
-            Err(e) => return ended(Err(format!(
-                "cannot load Metal shaders ({e}); fix: supply Start::shaders or package Contents/Resources/game.shaders"
-            ))),
-        }
+    let app = std::env::current_exe()
+        .and_then(|exe| std::fs::read(exe.with_file_name("../Resources/game.shaders")));
+    match (options.start.bundle(), app) {
+        (None, Ok(app)) => options.start = options.start.shaders(app),
+        (None, Err(e)) => return ended(Err(format!(
+            "cannot load Metal shaders ({e}); fix: supply Start::shaders or package Contents/Resources/game.shaders"
+        ))),
+        (Some(game), Ok(app)) if game != app => return ended(Err(
+            "Start::shaders differs from Contents/Resources/game.shaders; fix: remove Start::shaders".into(),
+        )),
+        _ => {}
     }
+    eprintln!("screen: direct Metal");
     metal::run(options)
 }
 

@@ -52,6 +52,7 @@ pub(crate) struct Modules {
     clipboard: Option<String>,
     needs_activation: bool,
     pub(crate) file_picker: bool,
+    pub(crate) file_input: bool,
     pub(crate) account_sources: bool,
     file_drop: bool,
     /// Native view tag -> `(extension, view_name)` for both package views and app-owned `modules/web/`.
@@ -204,12 +205,16 @@ impl Modules {
         let file_drop = plan
             .view_handlers()
             .any(|h| h.event == EventKind::Drop && plan.action(h.action).params.len > h.args.len);
-        let file_picker = file_drop
-            || trusted
-                && plan.view_nodes().any(|(site, node)| {
-                    node.node_type == NodeType::Control as u8
-                        && props::literal(plan, site, PropId::Type).as_deref() == Some("file")
-                });
+        let mut inputs = plan
+            .view_nodes()
+            .filter(|(site, node)| is_file_input(plan, *site, node))
+            .peekable();
+        let file_picker = file_drop || trusted && inputs.peek().is_some();
+        let file_input = trusted
+            && inputs.any(|(_, node)| {
+                plan.events(&node)
+                    .any(|event| matches!(event, EventKind::Input | EventKind::Change))
+            });
 
         let account = crate::admission::auth::declared(plan);
         let mut account_sources = false;
@@ -321,6 +326,7 @@ impl Modules {
         Ok(Self {
             account_sources,
             file_picker: file_picker && loaders.contains_key("app"),
+            file_input,
             file_drop,
             loaders,
             configs,
@@ -528,6 +534,11 @@ pub(crate) fn resource(plan: &Plan, row: &ResourcesRow) -> bool {
     plan.facts.modules.is_local(plan, plan.str(row.source))
 }
 
+pub(crate) fn is_file_input(plan: &Plan, site: usize, node: &NodesRow) -> bool {
+    node.node_type == NodeType::Control as u8
+        && props::literal(plan, site, PropId::Type).as_deref() == Some("file")
+}
+
 pub(crate) fn handler(
     plan: &Plan,
     h: &exact_plan::HandlersRow,
@@ -575,10 +586,12 @@ pub(crate) fn runtime(plan: &Plan, census: &crate::census::Census) -> String {
     );
     let grants = quote(&m.grants);
     let host_url = import("exact-modules.mjs");
-    let picker = optional(m.file_picker, || {
-        crate::routes::select_template(include_str!("file-picker.js"), "drop", m.file_drop)
+    let picker = optional(m.file_input || m.file_drop, || {
+        use crate::routes::select_template;
+        let picker = select_template(include_str!("file-picker.js"), "input", m.file_input);
+        let picker = select_template(&picker, "drop", m.file_drop);
+        crate::events::compact_script(&select_template(&picker, "login", m.account_sources))
     });
-    let picker = crate::routes::select_template(&picker, "login", m.account_sources);
     let login = pick(m.account_sources, ",login:accountSource");
     let command = if m.account_sources {
         "function moduleCommand([ext,op,args]){const gen=accountGen;if(accountHold)return;\

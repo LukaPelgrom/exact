@@ -1358,6 +1358,7 @@ class UIViewController {}
 FALLBACK
 SUPPORT
 struct UIWindowScene {}
+typealias UIScene = UIWindowScene
 func makeWindowScreen(_ scene: UIWindowScene) -> ScreenController { ScreenController() }
 struct Context { let url: URL }
 struct Options { let userActivities: [NSUserActivity]; let urlContexts: [Context] }
@@ -1368,9 +1369,16 @@ final class ScreenController: UIViewController {
   var rootedLaunch = false
   var isPrimaryScene = false
   var restorationActivity: NSUserActivity?
+  var sessions: [SessionView] = []
 }
 struct Window { let rootViewController: UIViewController? }
-struct SessionView { let window: Window?; let session: UnsafePointer<UInt8>? }
+struct SessionView {
+  let window: Window?
+  let session: UnsafePointer<UInt8>?
+  func exportWindowRestorationActivity() -> NSUserActivity? {
+    WindowHost().exportRestorationActivity(self)
+  }
+}
 struct WindowHost {
   let committedTargetId: String? = nil
   func exact_session_export_nav(_ ptr: UnsafePointer<UInt8>, _ count: inout Int) -> UnsafePointer<UInt8>? {
@@ -1380,74 +1388,92 @@ struct WindowHost {
   EXPORT
 }
 struct Scene {
+  var window: Window?
+  SAVE
   func sceneLocation(_ controller: ScreenController, _ raw: String, _ count: Int) -> String? {
     count > 1 || raw.hasPrefix("callback:") ? nil : raw
   }
   func connect(_ urls: [String] = [], _ activity: NSUserActivity? = nil,
                saved: NSUserActivity? = NSUserActivity(activityType: "saved"),
+               at expected: String = "exact3:///", restore: Bool = true,
                check: (ScreenController) -> Void = { _ in }) {
     let scene: Any = UIWindowScene()
     let session = Session(stateRestorationActivity: saved)
     let options = Options(userActivities: [activity].compactMap { $0 },
                           urlContexts: urls.map { Context(url: URL(string: $0)!) })
     CONNECT
-    print(controller.location, saved != nil && controller.restorationActivity === saved)
+    precondition(controller.location == expected, "expected \(expected), got \(controller.location)")
+    let delegate = Scene(window: Window(rootViewController: controller))
+    let pending = restore ? saved : nil
+    precondition(delegate.stateRestorationActivity(for: scene) === pending, "save before first layout")
+    precondition(controller.restorationActivity === pending, "save consumed the pending activity")
     check(controller)
   }
   METHOD
   func check() {
     let activity = NSUserActivity(activityType: NSUserActivityTypeBrowsingWeb)
-    print(activityLocation(activity) ?? "none")
-    for url in [
-      "https://example.org/workflows/r#job-j",
-      "https://example.org/a%20b/%3F%23/%2F/?q=a%2Bb%20c#part%202",
-      "https://example.org?x=1&x=2#top",
-      "https://example.org",
+    precondition(activityLocation(activity) == nil)
+    for (suffix, expected) in [
+      ("/workflows/r#job-j", "/workflows/r#job-j"),
+      ("/a%20b/%3F%23/%2F/?q=a%2Bb%20c#part%202", "/a%20b/%3F%23/%2F/?q=a%2Bb%20c#part%202"),
+      ("?x=1&x=2#top", "/?x=1&x=2#top"),
+      ("", "/"),
     ] {
-      activity.webpageURL = URL(string: url)
-      print(activityLocation(activity) ?? "none")
+      activity.webpageURL = URL(string: "https://example.org" + suffix)
+      precondition(activityLocation(activity) == expected, "expected \(expected)")
     }
     activity.userInfo = ["exactUrl": "/window?x=2#state"]
-    print(activityLocation(activity) ?? "none")
+    precondition(activityLocation(activity) == "/window?x=2#state")
     cli = "exact3:///cli"
     UIApplication.shared.delegate = AppDelegate()
-    connect(["exact3:///context"], activity)
-    func roundTrip(_ screen: ScreenController) {
+    connect(["exact3:///context"], activity, at: "exact3:///context", restore: false)
+    func roundTrip(_ screen: ScreenController, rooted: Bool) {
+      precondition(screen.rootedLaunch == rooted)
+      let delegate = Scene(window: Window(rootViewController: screen))
+      let scene = UIWindowScene()
+      screen.sessions = [SessionView(window: nil, session: nil)]
+      precondition(delegate.stateRestorationActivity(for: scene) == nil, "session declined export")
       let saved = withUnsafePointer(to: UInt8(7)) {
-        let view = SessionView(window: Window(rootViewController: screen), session: $0)
-        return WindowHost().exportRestorationActivity(view)!
+        screen.sessions = [SessionView(window: delegate.window, session: $0)]
+        defer { screen.sessions = [] }
+        return delegate.stateRestorationActivity(for: scene)!
       }
+      precondition(saved.requiredUserInfoKeys == ["nav", "rooted"])
       connect(saved: saved) {
-        print($0.rootedLaunch, $0.isPrimaryScene, saved.requiredUserInfoKeys == ["nav", "rooted"])
+        precondition($0.rootedLaunch == rooted)
+        precondition($0.isPrimaryScene != rooted)
       }
-      if screen.rootedLaunch { connect(["exact3:///"], saved: saved) { print($0.rootedLaunch) } }
+      if rooted {
+        connect(["exact3:///"], saved: saved, restore: false) { precondition(!$0.rootedLaunch) }
+      }
     }
-    connect(check: roundTrip)
-    connect([], activity, check: roundTrip)
+    connect { roundTrip($0, rooted: false) }
+    connect([], activity, at: "/window?x=2#state", restore: false) { roundTrip($0, rooted: true) }
     activity.userInfo = nil
-    connect([], activity)
+    connect([], activity, at: "/", restore: false)
     connect(["callback:///done"])
     connect(["exact3:///a", "exact3:///b"])
     UIApplication.shared.delegate = AppDelegate()
-    connect()
+    connect(at: "exact3:///cli", restore: false)
     connect()
     cli = "exact3:///"
     UIApplication.shared.delegate = AppDelegate()
-    connect()
+    connect(restore: false)
     connect()
     cli = ""
     UIApplication.shared.delegate = AppDelegate()
     connect()
-    connect(saved: nil)
+    connect(saved: nil, at: "/gallery?x=1#top")
     connect(["exact3:///"], saved: nil)
     connect(["callback:///done"], saved: nil)
   }
 }
 Scene().check()
-print(supportsWindowRestoration(UIViewController()))
+precondition(!supportsWindowRestoration(UIViewController()))
 "#;
     let probe = probe
         .replace("METHOD", &method(delegate, "private func activityLocation"))
+        .replace("SAVE", &method(delegate, "func stateRestorationActivity"))
         .replace("FIELDS", fields)
         .replace("SUPPORT", support)
         .replace("EXPORT", &export)
@@ -1461,38 +1487,5 @@ print(supportsWindowRestoration(UIViewController()))
         result.status.success(),
         "{}",
         String::from_utf8_lossy(&result.stderr)
-    );
-    let output = String::from_utf8(result.stdout).unwrap();
-    assert_eq!(
-        output.lines().collect::<Vec<_>>(),
-        [
-            "none",
-            "/workflows/r#job-j",
-            "/a%20b/%3F%23/%2F/?q=a%2Bb%20c#part%202",
-            "/?x=1&x=2#top",
-            "/",
-            "/window?x=2#state",
-            "exact3:///context false",
-            "exact3:/// true",
-            "exact3:/// true",
-            "false true true",
-            "/window?x=2#state false",
-            "exact3:/// true",
-            "true false true",
-            "exact3:/// false",
-            "false",
-            "/ false",
-            "exact3:/// true",
-            "exact3:/// true",
-            "exact3:///cli false",
-            "exact3:/// true",
-            "exact3:/// false",
-            "exact3:/// true",
-            "exact3:/// true",
-            "/gallery?x=1#top false",
-            "exact3:/// false",
-            "exact3:/// false",
-            "false",
-        ]
     );
 }

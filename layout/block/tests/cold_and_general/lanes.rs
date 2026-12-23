@@ -215,3 +215,96 @@ fn lanes_align_their_content_in_a_maximum_height_a_column_gives() {
         );
     }
 }
+
+/// Row lanes without a width size their rows first, and are then as wide as their items are in
+/// those rows, one after another. A percentage width counts as automatic there.
+#[test]
+fn row_lanes_are_as_wide_as_their_items_in_their_rows() {
+    let square = |width| {
+        let mut square = style(Display::Block);
+        square.aspect_ratio = Some(AspectRatio::new(1., 1.));
+        square.size[0] = width;
+        square
+    };
+    let sized = |width, height| {
+        let mut sized = style(Display::Block);
+        sized.size = [width, height];
+        sized
+    };
+    let auto = LengthValue::Auto;
+    let half = LengthValue::Percent(0.5);
+    let mut wide = square(auto);
+    wide.aspect_ratio = Some(AspectRatio::new(2., 1.));
+    let mut slim = sized(auto, half);
+    slim.aspect_ratio = Some(AspectRatio::new(1., 2.));
+    let fixed = || vec![GridTrackSize::Length(px(60.))];
+    let one = || vec![GridTrackSize::Auto];
+    let boxes = |rows: Vec<GridTrackSize>, items: Vec<Node>, expected: &[[f32; 4]]| {
+        let mut lanes = justify(style(Display::GridLanes), AlignSelf::Start);
+        lanes.grid.rows = rows;
+        let mut all = vec![[0., 0., 320., expected[0][3]]];
+        all.extend(expected);
+        assert_boxes(node(style(Display::Grid), vec![node(lanes, items)]), &all);
+    };
+    boxes(
+        fixed(),
+        vec![node(wide, vec![]), node(sized(px(10.), auto), vec![])],
+        &[
+            [0., 0., 130., 60.],
+            [0., 0., 120., 60.],
+            [120., 0., 10., 60.],
+        ],
+    );
+    boxes(
+        fixed(),
+        vec![
+            node(square(half), vec![]),
+            node(sized(px(100.), px(10.)), vec![]),
+        ],
+        &[
+            [0., 0., 160., 60.],
+            [0., 0., 80., 80.],
+            [80., 0., 100., 10.],
+        ],
+    );
+    boxes(
+        fixed(),
+        vec![node(sized(px(20.), half), vec![]), node(slim, vec![])],
+        &[[0., 0., 35., 60.], [0., 0., 20., 30.], [20., 0., 15., 30.]],
+    );
+    boxes(
+        [one(), one()].concat(),
+        vec![
+            node(sized(px(20.), px(30.)), vec![]),
+            node(square(auto), vec![]),
+            node(square(auto), vec![]),
+        ],
+        &[
+            [0., 0., 50., 60.],
+            [0., 0., 20., 30.],
+            [0., 30., 30., 30.],
+            [20., 0., 30., 30.],
+        ],
+    );
+    boxes(
+        one(),
+        vec![node(square(LengthValue::Percent(1.)), vec![])],
+        &[[0., 0., 0., 0.], [0., 0., 0., 0.]],
+    );
+    boxes(
+        one(),
+        vec![
+            node(
+                sized(half, auto),
+                vec![node(sized(px(40.), px(10.)), vec![])],
+            ),
+            node(sized(px(60.), px(20.)), vec![]),
+        ],
+        &[
+            [0., 0., 100., 20.],
+            [0., 0., 50., 20.],
+            [0., 0., 40., 10.],
+            [50., 0., 60., 20.],
+        ],
+    );
+}

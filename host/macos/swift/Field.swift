@@ -2,7 +2,8 @@ import AppKit
 
 @MainActor func addMacPlainPaste(to menu: NSMenu) {
   let paste = menu.addItem(
-    withTitle: "Paste and Match Style", action: #selector(NSTextView.pasteAsPlainText(_:)),
+    withTitle: macMenuTitle("Paste and Match Style"),
+    action: #selector(NSTextView.pasteAsPlainText(_:)),
     keyEquivalent: "V")
   paste.keyEquivalentModifierMask = [.command, .option]
 }

@@ -1295,11 +1295,12 @@ pub(crate) fn check_prop_value(
                     tags::PropTy::Float => "a number",
                 },
                 ty,
-                // A number or bool shown as text is interpolated.
-                if want == tags::PropTy::Str && matches!(ty, Ty::Number | Ty::Bool) {
-                    ": interpolate it in a template, `${…}`, or write `x.toString()`"
-                } else {
-                    ""
+                match (want, ty) {
+                    (tags::PropTy::Str, Ty::Id(..)) => ". Use `formatId(...)` to display the ID",
+                    (tags::PropTy::Str, Ty::Number | Ty::Bool) => {
+                        ": interpolate it in a template, `${…}`, or write `x.toString()`"
+                    }
+                    _ => "",
                 }
             ),
             span,

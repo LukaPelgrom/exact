@@ -4,7 +4,9 @@ import { resolve } from 'node:path';
 
 const root = resolve(import.meta.dir, '../..');
 const textJs = readFileSync(resolve(root, 'web/src/control/text.js'), 'utf8');
-const textareaJs = readFileSync(resolve(root, 'web/src/control/textarea.js'), 'utf8');
+const textareaJs = readFileSync(resolve(root, 'web/src/control/textarea.js'), 'utf8')
+  .replace('/*control.unsupported*/', readFileSync(resolve(root, 'web/src/control/unsupported.js'), 'utf8'))
+  .replace('/*control.single*/', "&&n.localName==='input'");
 const controlRs = readFileSync(resolve(root, 'web/src/control.rs'), 'utf8');
 const textRs = readFileSync(resolve(root, 'web/src/control/text.rs'), 'utf8');
 

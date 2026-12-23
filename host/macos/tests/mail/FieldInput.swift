@@ -7,6 +7,8 @@ struct MacBorderLayers {
   func layout(_ view: NSView) {}
 }
 
+func macMenuTitle(_ name: String) -> String { name }
+
 final class SessionView {
   var changes: [String] = []
   var submissions: [UInt32] = []

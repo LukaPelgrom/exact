@@ -1,6 +1,6 @@
 //! What admission reads of a plan's boxes before a session is built: declarations a
-//! box cannot carry, parents that cannot hold children, borders without a colour and
-//! the depth limit. Which geometry a box takes is the solvers' question, not admission's.
+//! box cannot carry, parents that cannot hold children and borders without a colour.
+//! Which geometry a box takes is the solvers' question, not admission's.
 use crate::style_ir::{ComputedStyle, StyleOperand, StylePropId as P, StyleRule, StyleValue as V};
 
 #[derive(Default)]
@@ -301,8 +301,9 @@ pub fn caption_gaps(
         if !b.has(INHERITS_CAPTION) || text == u32::MAX {
             continue;
         }
+        // A component and its caller each have their own site depth limit.
         let mut at = layout_parent(id);
-        for _ in 0..=super::MAX_LAYOUT_DEPTH {
+        for _ in 0..boxes.len() {
             let Some(j) = at else { break };
             if boxes[j].has(DIRECTED) {
                 gap(id, text as usize);
@@ -365,7 +366,7 @@ fn viewport_containing_block(
         return None;
     }
     let mut at = parent(node);
-    for _ in 0..=super::MAX_LAYOUT_DEPTH {
+    for _ in 0..boxes.len() {
         let id = at?;
         let root = &boxes[id];
         if root.has(RELATIVE) {
@@ -456,8 +457,7 @@ pub fn tree_gaps(
     role_paint: bool,
     mut gap: impl FnMut(&str),
 ) {
-    use super::MAX_LAYOUT_DEPTH;
-    use alloc::{vec, vec::Vec};
+    use alloc::vec::Vec;
     for id in repeated_parents {
         if boxes[id].has(LEAF) {
             gap("regions.container");
@@ -470,32 +470,29 @@ pub fn tree_gaps(
             }
         }
     }
-    let mut depths = vec![0; boxes.len()];
-    let mut colours = vec![false; usize::from(!role_paint) * boxes.len()];
+    let mut borders = (0..boxes.len())
+        .filter(|&i| boxes[i].has(CURRENT_BORDER))
+        .peekable();
+    if role_paint || borders.peek().is_none() {
+        return;
+    }
+    let mut colours: Vec<_> = boxes
+        .iter()
+        .map(|b| b.has(HAS_COLOUR).then_some(b.has(LITERAL_COLOUR)))
+        .collect();
     let mut path = Vec::new();
-    for (i, style) in boxes.iter().enumerate() {
+    for i in borders {
         let mut at = Some(i);
-        while let Some(j) = at.filter(|&j| depths[j] == 0) {
+        while let Some(j) = at.filter(|&j| colours[j].is_none()) {
             path.push(j);
             at = parent(j);
         }
-        let mut depth = at.map_or(0, |j| depths[j]);
-        while let Some(j) = path.pop() {
-            depth += 1;
-            depths[j] = depth;
-            if !role_paint {
-                colours[j] = if boxes[j].has(HAS_COLOUR) {
-                    boxes[j].has(LITERAL_COLOUR)
-                } else {
-                    parent(j).is_some_and(|p| colours[p])
-                };
-            }
+        let literal = at.is_some_and(|j| colours[j] == Some(true));
+        for j in path.drain(..) {
+            colours[j] = Some(literal);
         }
-        if !role_paint && !colours[i] && style.has(CURRENT_BORDER) {
+        if !literal {
             gap("paint.border-current-colour");
-        }
-        if depths[i] > MAX_LAYOUT_DEPTH {
-            gap("layout.depth");
         }
     }
 }
@@ -532,6 +529,17 @@ mod tests {
         let mut b = BoxStyle::default();
         declared.iter().for_each(|&(p, v)| b.apply(p, v));
         b.summary(true)
+    }
+
+    #[test]
+    fn a_component_caption_inherits_direction_across_the_call() {
+        let mut boxes = vec![boxed(&[]); 260];
+        boxes[0].flags |= DIRECTED;
+        boxes[258].flags |= BUTTON | INHERITS_CAPTION;
+        boxes[259].flags |= TEXT;
+        let mut gaps = Vec::new();
+        caption_gaps(&boxes, |id| id.checked_sub(1), |b, t| gaps.push((b, t)));
+        assert_eq!(gaps, [(258, 259)]);
     }
 
     #[test]

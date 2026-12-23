@@ -5,20 +5,19 @@ import kotlin.math.sin
 
 internal typealias ListLanding = () -> Pair<Float, Float>?
 
-internal data class CanvasHitResult(
-    var pressableId: Int = 0,
-    var pressableGen: Int = 0,
-    var pressableX: Float = 0f,
-    var pressableY: Float = 0f,
-    var pressableTouchX: Float = 0f,
-    var pressableTouchY: Float = 0f,
-    var pressableW: Float = 0f,
-    var pressableH: Float = 0f,
-    var scrollId: Int = 0,
-    val scrollables: ArrayList<Int> = ArrayList(4),
-    val gestures: ArrayList<Int> = ArrayList(4),
-    private val rootOverride: Int = 0,
-) : CanvasHitState() {
+internal class CanvasHitResult(private val rootOverride: Int = 0) : CanvasHitState() {
+    var pressableId = 0
+    var pressableGen = 0
+    var pressableX = 0f
+    var pressableY = 0f
+    var pressableTouchX = 0f
+    var pressableTouchY = 0f
+    var pressableW = 0f
+    var pressableH = 0f
+    var scrollId = 0
+    val scrollables = ArrayList<Int>(4)
+    val gestures = ArrayList<Int>(4)
+    var fieldId: Int = 0
     var nativeViewId: Int = 0
     var videoTap: VideoTouch? = null
     var hitAny: Boolean = false
@@ -111,7 +110,7 @@ internal data class CanvasHitResult(
         val valid = candidates.filterIndexed { i, _ -> scrollerAt(i, scene, axis) != null }
         if (valid.isEmpty()) return ExactCanvasView.ScrollAxisLock(0, ExactCanvasView.SCROLL_AXIS_NONE)
         val ids = IntArray(valid.size) { valid[it].id }
-        return ExactCanvasView.pickScrollAxisLock(scene, ids, ids[0], dx, dy)
+        return pickCanvasScrollAxisLock(scene, ids, ids[0], dx, dy)
     }
 
     fun gestureChain(): IntArray =
@@ -129,7 +128,11 @@ internal fun hitTestScene(
     yDp: Float,
     nativeViewsEnabled: Boolean = EXACT_NATIVE_VIEWS_ENABLED && scene.trackNativeViews,
     hiddenReorderRowId: Int = 0,
+    editorId: Int = 0,
 ): CanvasHitResult {
+    // Android already tested the editor and its viewport clip in pixels.
+    // Rounding or a layout transition can put that point outside the scene boxes.
+    val fieldPath = if (editorId == 0) null else hashSetOf(editorId).also { scene.markAncestors(editorId, it) }
     val result = CanvasHitResult(rootOverride = renderRootOverride)
     val hasActiveModal = scene.hasActiveModalEntry()
     if (renderRootOverride != 0) {
@@ -151,6 +154,7 @@ internal fun hitTestScene(
                 allowDialogRoot = true,
                 nativeViewsEnabled = nativeViewsEnabled,
                 hiddenReorderRowId = hiddenReorderRowId,
+                fieldPath = fieldPath,
             )
         }
         return result
@@ -169,6 +173,7 @@ internal fun hitTestScene(
                 hasActiveModal = hasActiveModal,
                 nativeViewsEnabled = nativeViewsEnabled,
                 hiddenReorderRowId = hiddenReorderRowId,
+                fieldPath = fieldPath,
             )
         ) {
             break
@@ -193,8 +198,9 @@ private fun hitTestNode(
     allowDialogRoot: Boolean = false,
     nativeViewsEnabled: Boolean = false,
     hiddenReorderRowId: Int = 0,
+    fieldPath: Set<Int>? = null,
 ): Boolean {
-    if (node.isCovered || (node.isDialogRoot && !allowDialogRoot) || node.opacity <= 0f ||
+    if ((NATIVE_CONTROLS && node.nativeControl) || node.isCovered || (node.isDialogRoot && !allowDialogRoot) || node.opacity <= 0f ||
         (EXACT_NATIVE_VIEWS_ENABLED && hiddenReorderRowId != 0 && node.id == hiddenReorderRowId)
     ) {
         return false
@@ -232,24 +238,29 @@ private fun hitTestNode(
         sy = screenOffsetY + dyNode
     }
     val allowOverflow = !node.isScrollable && !node.clipEnabled && node.children.isNotEmpty() && scene.isOverflowAncestor(node.id)
-    if (effH <= 0f && !allowOverflow) return false
-    val inside = effH > 0f && nx >= 0f && ny >= 0f && nx <= node.shownWidth && ny <= effH
-    if (!allowOverflow) {
-        if (!inside && (node.isScrollable || node.clipEnabled || node.id !in scene.gestureAncestors)) return false
-    }
-    if (column != null && (nx > column.colW || (EXACT_NATIVE_VIEWS_ENABLED && (nx < 0f || ny < 0f)))) return false
+    val inBounds = effH > 0f && nx >= 0f && ny >= 0f && nx <= node.shownWidth && ny <= effH
+    val onFieldPath = fieldPath?.contains(node.id) == true
+    val inside = inBounds || onFieldPath
+    val outsideColumn = column != null &&
+        (nx > column.colW || (EXACT_NATIVE_VIEWS_ENABLED && (nx < 0f || ny < 0f)))
+    val outside = outsideColumn || !inBounds && !allowOverflow &&
+        (effH <= 0f || node.isScrollable || node.clipEnabled || node.id !in scene.gestureAncestors)
+    if (outside && !onFieldPath) return false
     if (INLINE_CONTROLS && inside && out.pressInline(scene, node, sx, sy, nx, ny)) return true
     val childX = if (node.isScrollable) nx + node.scrollX else nx
     val scrollY = if (node.isScrollable) scene.shownScrollY(node) else 0f
     val childY = ny + scrollY
     val childSx = if (node.isScrollable) sx - node.scrollX else sx
     val childSy = sy - scrollY
-    val clipped = ROUNDED_CLIPS && scene.outsideRoundedClip(node, nx, ny, effH) ||
+    val clipped = outside || ROUNDED_CLIPS && scene.outsideRoundedClip(node, nx, ny, effH) ||
         node.kind == KIND_SVG || !node.isScrollable && node.clipEnabled &&
         (nx < node.clipX || ny < node.clipY || nx > node.clipX + node.clipW || ny > node.clipY + node.clipH)
     for (i in node.children.size - 1 downTo 0) {
-        if (clipped || INLINE_CONTROLS && node.kind == KIND_TEXT) break
-        val child = scene.nodes[node.children[i]] ?: continue
+        if (clipped && !onFieldPath || INLINE_CONTROLS && node.kind == KIND_TEXT) break
+        // Where this node clips its children, only the editor can claim the extra pixel.
+        val childId = node.children[i]
+        if (clipped && childId !in fieldPath!!) continue
+        val child = scene.nodes[childId] ?: continue
         if (hitTestNode(
                 scene,
                 transformFor,
@@ -262,11 +273,14 @@ private fun hitTestNode(
                 hasActiveModal = hasActiveModal,
                 nativeViewsEnabled = nativeViewsEnabled,
                 hiddenReorderRowId = hiddenReorderRowId,
+                fieldPath = fieldPath,
             )
         ) {
             if (!node.inert) {
                 out.include(node)
-                if (inside && out.pressableId == 0 && node.isPressable && !node.isDisabled && !node.isPointerNone) {
+                if (inside && out.fieldId == 0 && out.pressableId == 0 &&
+                    node.isPressable && !node.isDisabled && !node.isPointerNone
+                ) {
                     out.press(node, sx, sy, nx, ny, effH)
                 }
             }
@@ -274,6 +288,13 @@ private fun hitTestNode(
         }
     }
     if (node.inert || !inside || node.isPointerNone) return false
+    // An editor owns its content box even when its background is transparent.
+    if (node.isEditable) {
+        out.fieldId = node.id
+        out.hitAny = true
+        out.include(node)
+        return true
+    }
     if (EXACT_VIDEO_CONTROLS_ENABLED && node.kind == KIND_VIDEO && !node.isDisabled) {
         val controls = scene.videoControls?.invoke(node.id)
         if (controls != null && pointInsideRoundedNativeNode(node, nx, ny, effH)) {

@@ -452,7 +452,7 @@ impl Selected {
             self.config.bundle_version = exact_core_plan::host_facts::reads_bundle_version(plan);
             self.config.wall_clock = exact_origin_state::time::reads_wall_clock(plan);
             self.config.root_settings = plan.root_settings_required();
-            let mut gaps = Vec::new();
+            let mut gaps = exact_core_link::ProductGaps::default();
             let development = self.development && self.packages.can_reuse_host();
             let links = self.config.emit_links(
                 plan,
@@ -462,15 +462,10 @@ impl Selected {
                 &mut gaps,
             );
             self.links = Some(links.map_err(|reason| {
-                if let Some(failure) =
-                    map.and_then(|map| crate::admit::paint_failure(plan, map, &gaps, &reason))
-                {
-                    return failure;
-                }
-                Failure::finding(
-                    format!("the incremental core does not admit this plan whole: {reason}"),
-                    &build_fix("device"),
-                )
+                let failure = map.and_then(|map| crate::admit::paint_failure(plan, map, &gaps));
+                let message =
+                    format!("the incremental core does not admit this plan whole: {reason}");
+                failure.unwrap_or_else(|| Failure::finding(message, &build_fix("device")))
             })?);
             if !self.development && !self.config.worlds {
                 self.bodies = Some(delivery::linked_bodies(plan, images)?);
@@ -998,7 +993,7 @@ impl CoreArchivePlan {
         tier2: bool,
         scene_admission: Option<bool>,
         development: bool,
-        gaps: &mut Vec<exact_core_plan::AdmissionSite>,
+        gaps: &mut exact_core_link::ProductGaps,
     ) -> std::result::Result<String, String> {
         use exact_core_plan::AdmissionHost::{AppKit, UIKit};
         let (links, mask) = exact_core_link::emit_apple_with_sites(

@@ -523,6 +523,12 @@ enum Source {
     Translate(u16, PaintField),
 }
 
+// Only preview can mount an open filter. A design edit rebuilds the paint
+// table, so its indices cannot identify a radius across two frames.
+fn preview_filter(ordinal: u16) -> bool {
+    cfg!(not(exact_core_product)) && ordinal == crate::vocab::StyleId::Filter as u16
+}
+
 pub(super) fn translate_kind(ordinal: u16) -> Option<PaintField> {
     use crate::vocab::StyleId;
     match ordinal {
@@ -842,6 +848,17 @@ impl PaintRows {
                 Value::Option(None) => Declaration::Clear,
                 _ => (self.parse)(plan, binding, value)?,
             };
+            if preview_filter(id) {
+                return match decl {
+                    Declaration::Paint(PaintOp {
+                        field: PaintField::ForegroundBlur,
+                        value: PaintValue::Points(bits),
+                        ..
+                    }) => Some(bits),
+                    Declaration::Clear => Some(u32::MAX),
+                    _ => None,
+                };
+            }
             self.dynamic_ops.push(Op::from(decl)?)
         };
         let mut cache = self.cache.borrow_mut();
@@ -982,8 +999,31 @@ pub struct PaintUnit {
     pub(crate) rotation: Option<&'static crate::presentation::RotationChecks>,
     #[cfg(not(exact_core_no_std))]
     pub(crate) scale_origin: Option<fn(&Plan, &exact_plan::NodesRow, &BindingsRow) -> bool>,
+    pub(crate) filter: Option<&'static crate::sites::FilterChecks>,
     pub(crate) bind: Option<crate::computed::Bind>,
 }
+
+pub(crate) fn filter_calls(p: &Plan, b: &BindingsRow) -> bool {
+    exact_plan::bytecode::input_instructions(p, &p.code_at(b.expr))
+        .any(|step| step.is_ok_and(|s| s.op == exact_plan::Opcode::Call))
+}
+
+/// A visible call already selects the guard. Otherwise a derive or an
+/// instance initializer can hide one, so the product needs the input walk.
+pub fn direct_filter_calls(p: &Plan, b: &BindingsRow) -> Option<bool> {
+    use exact_plan::Opcode;
+    let mut direct = true;
+    for step in crate::code::Scan::instructions(&p.code_at(b.expr)) {
+        match step.op {
+            Opcode::Call => return Some(true),
+            Opcode::LoadDerive => direct = false,
+            Opcode::LoadSlot if p.slots[step.args[0] as usize].owner.is_some() => direct = false,
+            _ => {}
+        }
+    }
+    direct.then_some(false)
+}
+
 pub const FIXED: PaintUnit = fixed_with::<0>();
 pub const BOUND: PaintUnit = bound_with::<0>();
 /// [`FIXED`] for a plan that declares the rows with no unit `ROWS` names
@@ -995,6 +1035,7 @@ pub const fn fixed_with<const ROWS: u32>() -> PaintUnit {
         rotation: None,
         #[cfg(not(exact_core_no_std))]
         scale_origin: None,
+        filter: None,
         bind: None,
     }
 }
@@ -1002,7 +1043,7 @@ pub const fn fixed_with<const ROWS: u32>() -> PaintUnit {
 pub const fn bound_with<const ROWS: u32>() -> PaintUnit {
     PaintUnit {
         prepare: prepare::<true, false, ROWS>,
-        bind: Some(bind::<false, ROWS>),
+        bind: Some(bind::<ROWS, false, false>),
         ..FIXED
     }
 }
@@ -1010,9 +1051,19 @@ pub const fn bound_with<const ROWS: u32>() -> PaintUnit {
 pub const fn dynamic_bound_with<const ROWS: u32>() -> PaintUnit {
     PaintUnit {
         prepare: prepare::<true, true, ROWS>,
-        bind: Some(bind::<true, ROWS>),
+        bind: Some(bind::<ROWS, true, true>),
         ..FIXED
     }
+}
+
+/// Product preflight uses the loader's colour and scalar readers, but a filter
+/// must have a finite paint table before the archive can select its presenter.
+pub const fn loader_with<const ROWS: u32, const PREVIEW: bool>() -> PaintUnit {
+    PaintUnit {
+        bind: Some(bind::<ROWS, true, PREVIEW>),
+        ..dynamic_bound_with::<ROWS>()
+    }
+    .filter_checks::<true, true, true>()
 }
 
 fn corner_index(ordinal: u16) -> Option<usize> {
@@ -1122,6 +1173,13 @@ fn read<'a, const BOUND: bool>(
                 };
                 rows.ops.get(index)?
             }
+            Source::Dynamic(o) if BOUND && preview_filter(o) => {
+                out.foreground_blur = props
+                    .style_choice(o)
+                    .filter(|&bits| bits != u32::MAX)
+                    .map(f32::from_bits);
+                continue;
+            }
             Source::Dynamic(o) if BOUND => {
                 let Some(op) = props.style_choice(o).and_then(|i| rows.dynamic_ops.get(i)) else {
                     continue;
@@ -1205,16 +1263,20 @@ impl crate::BoundStyle for DynamicChoice {
     }
 }
 
-fn bind<const DYNAMIC: bool, const ROWS: u32>(
+fn bind<const ROWS: u32, const DYNAMIC: bool, const OPEN_FILTERS: bool>(
     p: &Plan,
     b: &BindingsRow,
     parse: StyleLink,
     _: Option<crate::Mounted<'_>>,
 ) -> Option<Box<dyn crate::BoundStyle>> {
+    use crate::{vocab::StyleId, BindingKey};
     let mut keys = Keys::default();
     if let Some((range, _)) = keys.add::<ROWS>(p, b, parse, true, 0) {
         Some(Box::new((keys, range)))
-    } else if DYNAMIC && dynamic_paint::<ROWS>(p, b) {
+    } else if DYNAMIC
+        && (OPEN_FILTERS || !b.is_style(StyleId::Filter))
+        && dynamic_paint::<ROWS>(p, b)
+    {
         Some(Box::new(DynamicChoice(*b)))
     } else {
         None

@@ -9,6 +9,15 @@ import UIKit
 // needs a separate strip, and each strip belongs to the same clip hierarchy.
 private final class InkEdge: CALayer {}
 
+@MainActor func prepareBlurBounds(_ label: PlainTypographyLabel) -> CGRect {
+  (label.layer.sublayers ?? []).reduce(label.bounds) { rect, layer in
+    guard layer is InkEdge else { return rect }
+    // The blurred image includes this ink. Clear the sharp copy underneath it.
+    layer.contents = nil
+    return rect.union(layer.frame)
+  }
+}
+
 extension PlainTypographyLabel {
   override func layoutSubviews() {
     super.layoutSubviews()

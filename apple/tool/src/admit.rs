@@ -2,19 +2,22 @@
 
 use crate::build::native_views::local;
 use crate::{build, selection};
+use contract::binding_declarations;
 use exact_apple_stamp::classify::{touch_action_refusal, TOUCH_ACTION_HINT};
 pub use exact_apple_stamp::popovers::last_prop;
 use exact_apple_stamp::popovers::{self, all_closed_words, node_scope, single_constant_word};
-use exact_core_link as link;
+use exact_core_link::{self as link, PaintGap, COMPUTED, FILTER_VALUE};
+use exact_core_plan::{AdmissionSite, BindingKey};
 use exact_diag::Range;
 use exact_plan::{NodesId, NodesRow, Plan};
 use exact_scene::{Host, Kind, Role};
-use exact_schema::{ControlKind, NodeType, PropId};
+use exact_schema::{ControlKind, NodeType, PropId, StyleId};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
+use AdmissionSite::{Binding, NodeBinding};
 
 /// One structured iOS target admission refusal with actionable guidance.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct IosAdmissionRefusal {
     pub key: Option<String>,
     /// A manifest value has an app-relative source range instead of plan nodes.
@@ -24,19 +27,19 @@ pub struct IosAdmissionRefusal {
     pub nodes: Vec<exact_plan::NodesId>,
     /// Specific operand of a single-node refusal, when the compiler knows it.
     pub binding: Option<exact_plan::BindingsId>,
+    /// An engine refusal can identify a binding, handler or resource without a node.
+    pub site: Option<AdmissionSite>,
 }
 
 impl IosAdmissionRefusal {
     /// Preserve a compiler-selected operand while mapping the other refusals to their nodes.
-    pub fn sites(&self) -> BTreeSet<exact_core_plan::AdmissionSite> {
-        use exact_core_plan::AdmissionSite::{Node, NodeBinding};
-        self.nodes
-            .iter()
-            .map(|&node| match self.binding {
+    pub fn sites(&self) -> impl Iterator<Item = AdmissionSite> + '_ {
+        self.site
+            .into_iter()
+            .chain(self.nodes.iter().map(|&node| match self.binding {
                 Some(id) => NodeBinding(node, id),
-                None => Node(node),
-            })
-            .collect()
+                None => AdmissionSite::Node(node),
+            }))
     }
 }
 
@@ -56,6 +59,8 @@ pub fn format_refusal_guidance(raw: &str) -> (Option<String>, Option<String>) {
         ("value.style.rotate", ROTATION_HINT),
         ("value.style.transform_origin", SCALE_ORIGIN_HINT),
         ("value.style.control_size", CONTROL_SIZE_HINT),
+        (FILTER_VALUE, link::UIKIT_FILTER_REPAIR),
+        ("value.style.background_image", r#"Use a literal linear gradient on a view, as in background-image="linear-gradient(white, black)"."#),
         ("value.style.field_sizing", "use literal `field-sizing=\"content\"` on a textarea with `value` and an `input` handler that updates it, or use fixed sizing"),
         ("value.style.resize", "use literal `resize=\"none\"` on a textarea or omit `resize` to leave sizing to layout"),
         ("style.backdrop_filter", "use `backgroundMaterial=\"thin\"` (or `\"regular\"` / `\"thick\"` / `\"ultra-thin\"`) for a system material or its translucent fallback"),
@@ -79,43 +84,82 @@ pub fn format_refusal_guidance(raw: &str) -> (Option<String>, Option<String>) {
 #[cfg(test)]
 pub(crate) use link::emit_uikit as ios_links;
 
-fn paint_sites(
+/// Report missing paint readers once per declaration, after the host's own checks.
+pub fn collect_paint_refusals(
     plan: &Plan,
-    gaps: &[exact_core_plan::AdmissionSite],
-) -> Vec<(NodesId, exact_plan::BindingsId)> {
-    use exact_core_plan::AdmissionSite::{Binding, NodeBinding};
-    let gaps: BTreeSet<_> = gaps.iter().copied().collect();
-    plan.nodes
-        .iter()
-        .enumerate()
-        .flat_map(|(i, node)| node.bindings.iter().map(move |id| (NodesId(i as u32), id)))
-        .filter(|&(node, id)| gaps.contains(&Binding(id)) || gaps.contains(&NodeBinding(node, id)))
-        .collect()
+    gaps: impl IntoIterator<Item = PaintGap>,
+    reported: impl IntoIterator<Item = AdmissionSite>,
+    refusals: &mut Vec<IosAdmissionRefusal>,
+) -> bool {
+    let gaps: BTreeSet<_> = gaps.into_iter().collect();
+    return_if!(gaps.is_empty() => false);
+    // A literal choice cannot repair a declaration the host cannot present.
+    let mut covered: BTreeSet<_> = reported.into_iter().collect();
+    covered.extend(refusals.iter().flat_map(IosAdmissionRefusal::sites));
+    let uses = gaps.iter().map(|&(_, s)| s).collect();
+    for (node, id) in binding_declarations(plan, uses) {
+        let site = node.map_or(Binding(id), |node| NodeBinding(node, id));
+        if covered.contains(&site) || covered.contains(&Binding(id)) {
+            continue;
+        }
+        let gap = [(FILTER_VALUE, site), (FILTER_VALUE, Binding(id))]
+            .into_iter()
+            .find(|g| gaps.contains(g))
+            .unwrap_or((COMPUTED, site));
+        let (message, hint) = link::paint_refusal(plan, &[gap]);
+        refusals.push(IosAdmissionRefusal {
+            key: Some(gap.0.into()),
+            message,
+            guidance: Some(hint.into()),
+            nodes: node.into_iter().collect(),
+            binding: Some(id),
+            site: node.is_none().then_some(site),
+            ..Default::default()
+        });
+    }
+    true
+}
+
+fn collect_product_refusals(
+    plan: &Plan,
+    gaps: &link::ProductGaps,
+    refusals: &mut Vec<IosAdmissionRefusal>,
+) -> bool {
+    let mut shared = BTreeMap::<exact_plan::BindingsId, Vec<&str>>::new();
+    let mut report = |key: &str, site| {
+        refusals.push(IosAdmissionRefusal {
+            key: Some(key.into()),
+            site,
+            message: format!("The iOS product does not support `{key}` here."),
+            guidance: format_refusal_guidance(key).1,
+            ..Default::default()
+        })
+    };
+    for (key, site) in &gaps.other {
+        if let Some(Binding(id)) = site {
+            shared.entry(*id).or_default().push(key);
+        } else {
+            report(key, *site);
+        }
+    }
+    let uses = shared.keys().copied().map(Binding).collect();
+    for (node, id) in binding_declarations(plan, uses) {
+        let site = node.map_or(Binding(id), |n| NodeBinding(n, id));
+        for &key in &shared[&id] {
+            report(key, Some(site));
+        }
+    }
+    collect_paint_refusals(plan, gaps.paint.iter().copied(), [], refusals) || !gaps.other.is_empty()
 }
 
 pub(crate) fn paint_failure(
     plan: &Plan,
     map: &contract::SourceMap,
-    gaps: &[exact_core_plan::AdmissionSite],
-    reason: &str,
+    gaps: &link::ProductGaps,
 ) -> Option<crate::Failure> {
-    return_if!(gaps.is_empty() => None);
-    let sources: BTreeMap<_, _> = map.compiled_sources().collect();
-    let findings: Vec<_> = paint_sites(plan, gaps)
-        .into_iter()
-        .filter_map(|(node, id)| {
-            let binding = plan.binding(id);
-            let (file, span) = map.binding_source(node.0 as usize, binding.kind, binding.id)?;
-            let text = sources.get(file)?;
-            let (start, end) = contract::edits::span_byte_range(text, span)?;
-            let mut finding = crate::failure::check_failed(reason, &["exact", "check", "ios"])
-                .range(Range::in_text(file.to_string_lossy(), text, start, end));
-            finding.actual = Some("style-binding.computed".into());
-            finding.expected = Some(link::uikit_paint_repair(&binding).into());
-            Some(finding)
-        })
-        .collect();
-    (!findings.is_empty()).then_some(crate::Failure::Admission(findings))
+    let mut refusals = Vec::new();
+    collect_product_refusals(plan, gaps, &mut refusals)
+        .then(|| product_failure(plan, map, refusals, Vec::new(), &["exact", "check", "ios"]))
 }
 
 fn minute_picker_supported(plan: &Plan, node: &NodesRow) -> bool {
@@ -247,12 +291,10 @@ pub fn check_ios_plan(
     check_links: bool,
 ) -> Result<Vec<String>, Vec<IosAdmissionRefusal>> {
     let app_error = |key, message, guidance| IosAdmissionRefusal {
-        range: None,
-        nodes: Vec::new(),
-        binding: None,
         key,
         message,
         guidance,
+        ..Default::default()
     };
     let manifest = contract::Manifest::read(app_dir).map_err(|message| {
         vec![app_error(
@@ -282,10 +324,8 @@ pub fn check_ios_plan(
         error.range = finding.range;
         refusals.push(error);
     }
-    let has_world = manifest
-        .json
-        .get("worlds")
-        .and_then(|v| v.as_object())
+    let has_world = manifest.json["worlds"]
+        .as_object()
         .is_some_and(|worlds| !worlds.is_empty());
     let canvas = !has_world && selection::app_drawers_requested(plan, app_dir, false);
     let standalone = !is_origin && !canvas && !has_world;
@@ -327,38 +367,41 @@ pub fn check_ios_plan(
             .iter()
             .find(|&id| exact_core_plan::button_size_binding(&plan.binding(id)));
         refusals.push(IosAdmissionRefusal {
-            range: None,
             nodes: vec![node],
             binding,
             key: Some("style.control_size".into()),
             message: message.into(),
             guidance: Some(message.into()),
+            ..Default::default()
         });
     }
-    let scene = inspect_scene(plan, canvas, has_world);
-    refusals.extend(scene.refusals);
+    refusals.extend(inspect_scene(plan, canvas, has_world).refusals);
     if selection::has_node(plan, NodeType::Svg) {
         let (_, vector_refusals) = exact_vector::lower::lower_plan(plan, None);
         refusals.extend(
             vector_refusals
                 .into_iter()
                 .map(|issue| IosAdmissionRefusal {
-                    range: None,
                     key: Some("host.ios.vector".into()),
                     message: format!("UIKit cannot draw {}", issue.what),
                     guidance: Some(issue.fix),
                     nodes: vec![NodesId(issue.site)],
                     binding: issue.binding,
+                    ..Default::default()
                 }),
         );
     }
     for (site, name) in selection::style_refusals_for_product(plan, tier2, canvas) {
         let action = touch_action_refusal(plan, site, name);
         let touch_binding = action.as_ref().map(|&(id, _)| id);
+        let binding = touch_binding.or_else(|| {
+            let style = StyleId::from_name(name)?;
+            let ids = plan.node(NodesId(site)).bindings;
+            ids.iter().find(|&id| plan.binding(id).is_style(style))
+        });
         refusals.push(IosAdmissionRefusal {
-            range: None,
-            nodes: touch_binding.map(|_| NodesId(site)).into_iter().collect(),
-            binding: touch_binding,
+            nodes: binding.map(|_| NodesId(site)).into_iter().collect(),
+            binding,
             key: Some(format!("host.ios.node.{site}.style.{name}")),
             message: match action {
                 Some((_, message)) => message,
@@ -380,13 +423,13 @@ pub fn check_ios_plan(
             } else {
                 format!("remove {name} from this node")
             }),
+            ..Default::default()
         });
     }
     let mut omitted = manifest.json["apple"]["permissions"]
         .as_object()
         .map(|entries| entries.keys().cloned().collect::<Vec<_>>())
         .unwrap_or_default();
-    let mut has_hatches = false;
     let mut requests = local::legacy_requests(plan, exact_module_schema::Target::Ios);
     if is_origin {
         requests.uses.clear();
@@ -402,8 +445,7 @@ pub fn check_ios_plan(
         {
             Ok(packages) => {
                 omitted.retain(|key| !packages.purposes.contains_key(key));
-                has_hatches = packages.has_hatches();
-                if has_hatches && !standalone {
+                if packages.has_hatches() && !standalone {
                     refusals.push(app_error(
                         Some("host.ios.hatches.standalone".into()),
                         "UIKit element hatches require a standalone UIKit app".into(),
@@ -422,39 +464,17 @@ pub fn check_ios_plan(
         refusals.push(app_error(None, message, None));
     }
     return_if!(is_origin || !check_links => refusals.is_empty().then_some(omitted).ok_or(refusals));
-    let vectors = selection::native(plan, "Svg");
-    let images = selection::native(plan, "Image") || vectors;
+    let images = selection::native(plan, "Image") || selection::native(plan, "Svg");
     let scene_admission = selection::native(plan, "Head")
         || selection::landmarks(plan)
         || selection::colour_scopes(plan)
         || link::plan_uses_set_scheme(plan);
-    let native_hints = selection::native_hints(plan)
-        || scene.native_hints
-        || plan
-            .bindings
-            .iter()
-            .any(|b| exact_core_plan::presentation::resolves_policy(&b))
-        || scene_admission
-        || selection::alerts(plan)
-        || link::dialog_commands_required(plan)
-        || selection::appearance_effects(plan)
-        || selection::uikit_navigation_chrome(plan)
-        || selection::hrefs(plan)
-        || link::plan_uses_material(plan)
-        || link::plan_uses_box_shadow(plan)
-        || selection::uses_box_transforms(plan)
-        || link::plan_uses_scroll_edge(plan)
-        || link::plan_uses_press_feedback(plan)
-        || link::plan_uses_animations(plan)
-        || exact_core_plan::native_tables::uses_audio(plan)
-        || link::plan_uses_video(plan)
-        || link::plan_uses_native_views(plan)
-        || has_hatches
-        || link::plan_uses_refresh(plan)
-        || selection::viewport(plan);
+    // Preflight discards the generated tables. The shared selector covers
+    // every presenter that the linker requires on UIKit.
+    let native_hints = scene_admission || selection::native_hints(plan);
 
-    let mut paint_gaps = Vec::new();
-    if let Err(err) = link::emit_apple_with_sites(
+    let mut paint_gaps = link::ProductGaps::default();
+    if let Err(raw) = link::emit_apple_with_sites(
         plan,
         images,
         tier2,
@@ -463,21 +483,7 @@ pub fn check_ios_plan(
         false,
         &mut paint_gaps,
     ) {
-        if !paint_gaps.is_empty() {
-            let before = refusals.len();
-            for (node, id) in paint_sites(plan, &paint_gaps) {
-                refusals.push(IosAdmissionRefusal {
-                    range: None,
-                    key: Some("style-binding.computed".into()),
-                    message: err.clone(),
-                    guidance: Some(link::uikit_paint_repair(&plan.binding(id)).into()),
-                    nodes: vec![node],
-                    binding: Some(id),
-                });
-            }
-            reject_if!(refusals.len() > before => refusals);
-        }
-        let raw = err.to_string();
+        reject_if!(collect_product_refusals(plan, &paint_gaps, &mut refusals) => refusals);
         let (key, guidance) = format_refusal_guidance(&raw);
         let message = match &guidance {
             Some(hint) => format!("exact-core-link did not admit plan whole: {raw}; fix: {hint}"),
@@ -491,7 +497,6 @@ pub fn check_ios_plan(
 
 struct SceneAdmission {
     refusals: Vec<IosAdmissionRefusal>,
-    native_hints: bool,
     bar_menus: bool,
 }
 
@@ -504,12 +509,11 @@ fn inspect_scene(plan: &Plan, canvas: bool, has_world: bool) -> SceneAdmission {
     for r in selection::kind_refusals(plan, canvas || has_world) {
         catalogued.extend(r.nodes.iter().copied());
         refusals.push(IosAdmissionRefusal {
-            range: None,
             message: r.message(),
             key: Some(r.key),
             guidance: Some(r.guidance),
             nodes: r.nodes,
-            binding: None,
+            ..Default::default()
         });
     }
     let select_control = selection::select_control(plan, canvas, false);
@@ -521,12 +525,11 @@ fn inspect_scene(plan: &Plan, canvas: bool, has_world: bool) -> SceneAdmission {
     let popovers = popovers::inspect(plan, inactive_site);
     if popovers.invalid_command || !popovers.refused.is_empty() {
         refusals.push(IosAdmissionRefusal {
-            range: None,
             key: Some("host.ios.unpresented-popover".into()),
             message: popovers::MESSAGE.into(),
             guidance: Some(popovers::GUIDANCE.into()),
             nodes: popovers.refused,
-            binding: None,
+            ..Default::default()
         });
     }
     for (idx, node) in plan.nodes.iter().enumerate() {
@@ -543,12 +546,11 @@ fn inspect_scene(plan: &Plan, canvas: bool, has_world: bool) -> SceneAdmission {
                 }
             } else {
                 refusals.push(IosAdmissionRefusal {
-                    range: None,
                     key: Some(key),
                     message,
                     guidance: Some(guidance.into()),
                     nodes: vec![node_id],
-                    binding: None,
+                    ..Default::default()
                 });
             }
         };
@@ -685,12 +687,6 @@ fn inspect_scene(plan: &Plan, canvas: bool, has_world: bool) -> SceneAdmission {
     }
     SceneAdmission {
         refusals,
-        native_hints: bridge
-            || select_control
-            || slider
-            || switch_control
-            || file_picker
-            || date_picker,
         bar_menus: !popovers.menus.is_empty(),
     }
 }
@@ -713,12 +709,11 @@ impl From<local::ViewRefusal> for IosAdmissionRefusal {
             RefusalCause::Configuration => ("host.ios.native-views.configuration".into(), None),
         };
         Self {
-            range: None,
             nodes: error.node.into_iter().collect(),
-            binding: None,
             key: Some(key),
             message: error.message,
             guidance,
+            ..Default::default()
         }
     }
 }
@@ -741,7 +736,7 @@ pub(crate) fn check_product(
 ) -> crate::Result<(bool, local::Packages)> {
     if let Some((full, sites)) = map.unpruned() {
         if let Err(refusals) = admit_ios_plan(full, app_dir, false) {
-            return Err(product_failure(sites, refusals, Vec::new(), fix));
+            return Err(product_failure(full, sites, refusals, Vec::new(), fix));
         }
     }
     let mut scene = inspect_scene(plan, canvas, has_world);
@@ -752,34 +747,31 @@ pub(crate) fn check_product(
         Ok(_) => {}
         Err(errors) => scene.refusals.extend(errors),
     }
-    Err(product_failure(map, scene.refusals, other, fix))
+    Err(product_failure(plan, map, scene.refusals, other, fix))
 }
 
 fn product_failure(
+    plan: &Plan,
     map: &contract::SourceMap,
     refusals: Vec<IosAdmissionRefusal>,
     other: Vec<String>,
     fix: &[&str],
 ) -> crate::Failure {
-    let sources: BTreeMap<_, _> = map.compiled_sources().collect();
-    let range = |(file, span): (&Path, _)| {
-        let text = sources.get(file)?;
-        let (start, end) = contract::edits::span_byte_range(text, span)?;
-        Some(Range::in_text(file.to_string_lossy(), text, start, end))
-    };
     let failed = |message| crate::failure::check_failed(message, fix);
     let mut findings = Vec::new();
     for refusal in refusals {
+        let sites: BTreeSet<_> = refusal.sites().collect();
         let mut finding = failed(refusal.message);
         finding.actual = refusal.key;
         finding.expected = refusal.guidance;
-        let sites: BTreeSet<_> = refusal
-            .nodes
-            .iter()
-            .filter_map(|node| map.node(node.0 as usize))
-            .map(|(file, (span, _))| (file, span))
-            .collect();
-        for range in sites.into_iter().filter_map(range) {
+        finding.range = refusal.range;
+        let ranges = match finding.actual.as_deref() {
+            Some(key) if sites.is_empty() && finding.range.is_none() => {
+                map.admission_key_ranges(plan, "ios", key)
+            }
+            _ => map.admission_ranges(plan, &sites),
+        };
+        for range in ranges {
             finding = if finding.range.is_none() {
                 finding.range(range)
             } else {

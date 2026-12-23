@@ -92,6 +92,40 @@ fn testing_guide_covers_hostless_steps_and_each_example_parses() {
 }
 
 #[test]
+fn grammar_reference_shows_every_authored_test_step() {
+    let examples = examples::authored_tests();
+    let mut shown = std::collections::BTreeSet::new();
+    for source in std::iter::once(examples.opening)
+        .chain(examples.hostless)
+        .chain(examples.unsupported)
+    {
+        let tests = contract::tests(&source).unwrap_or_else(|e| panic!("{e}\n{source}"));
+        shown.extend(tests.iter().flat_map(|t| &t.steps).map(|step| step.kind()));
+    }
+    for kind in contract_syntax::Step::KINDS {
+        assert!(shown.contains(kind), "missing {kind} in Authored tests");
+    }
+
+    for example in examples.properties {
+        let sources = if example.ends_with(':') {
+            vec![format!("{example}\n  expect state count == 1\n")]
+        } else if example.starts_with("never ") {
+            vec![format!("{example}\n")]
+        } else {
+            ["always", "after \"add\""]
+                .map(|kind| format!("{kind} \"example\"\n  {example}\n"))
+                .into()
+        };
+        assert!(
+            sources
+                .iter()
+                .any(|s| contract::properties(s).is_ok_and(|p| p.len() == 1)),
+            "`{example}` is no property form"
+        );
+    }
+}
+
+#[test]
 fn number_field_guides_explain_when_to_supply_stepper_buttons() {
     use crate::exact_runner::from_plan_viewport;
     use crate::vocab::{stdout, vocab};

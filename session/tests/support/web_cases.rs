@@ -337,6 +337,8 @@ fn seeded_web_inputs_need_the_intended_control_and_value() {
     ] {
         let out = run(steps, seed);
         assert_eq!(out["findings"][0]["id"], "verify.false", "{out}");
+        let first_step = APP.lines().count() + 3;
+        assert_eq!(out["findings"][0]["range"]["line"], first_step, "{out}");
         assert!(!out.to_string().contains("private"), "{out}");
         let row = &out["result"]["tests"][0];
         assert_eq!(row["inputs"], json!(["open /"]), "{out}");
@@ -439,6 +441,32 @@ fn seeded_web_container_text_with_fields_is_unknown() {
         );
         assert!(finding["message"].as_str().unwrap().contains(why), "{out}");
     }
+}
+
+#[test]
+#[ignore = "real Chrome and a failing browser close"]
+fn seeded_web_cleanup_keeps_the_failed_step() {
+    let out = run("  tap \"top\"\n  expect text \"hit\" == \"bottom\"", "quit");
+    let findings = &out["findings"];
+    assert_eq!(findings[0]["id"], "verify.false", "{out}");
+    assert_eq!(findings[0]["range"]["line"], APP.lines().count() + 4);
+    assert!(
+        findings[0]["actual"]
+            .as_str()
+            .is_some_and(|trace| trace.starts_with("open /; press top -> checkpoint ")),
+        "{out}"
+    );
+    assert_eq!(findings[1]["id"], "verify.incomplete", "{out}");
+    assert_eq!(findings[1]["range"]["line"], APP.lines().count() + 2);
+    let row = &out["result"]["tests"][0];
+    assert!(row["failures"][0]
+        .as_str()
+        .unwrap()
+        .contains("expected text"));
+    assert!(row["unknown"]
+        .as_str()
+        .unwrap()
+        .contains("persistent quit failure"));
 }
 
 #[test]

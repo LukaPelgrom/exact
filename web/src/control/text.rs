@@ -35,11 +35,24 @@ impl Reader {
 }
 
 impl Hooks {
-    pub(super) fn text_writer_script(&self) -> String {
-        pick(self.text_writer, include_str!("textarea.js"))
-            .lines()
-            .map(str::trim_start)
-            .collect()
+    pub(super) fn text_writer_script(&self) -> Result<String, String> {
+        if !self.text_writer {
+            return Ok(String::new());
+        }
+        let plain_input =
+            self.text && !self.typed_input && !self.other_rows && !self.managed_textarea;
+        let unsupported = if plain_input {
+            "||n.selectionStart==null"
+        } else {
+            include_str!("unsupported.js")
+        };
+        compact_parts(
+            include_str!("textarea.js"),
+            &[
+                ("unsupported", unsupported),
+                ("single", pick(!plain_input, "&&n.localName==='input'")),
+            ],
+        )
     }
 
     pub(super) fn single_line(&self) -> bool {
@@ -96,7 +109,7 @@ impl Hooks {
         let live = pick(self.removable, "if(!n._retired)");
         let closed = self.closed();
         let open = closed.map_or_else(String::new, |closed| format!("!n.matches('{closed}')"));
-        let mut runtime = self.text_writer_script();
+        let mut runtime = self.text_writer_script()?;
         runtime.push_str(&compact_parts(
             include_str!("text.js"),
             &[
@@ -138,6 +151,7 @@ impl Hooks {
                     pick(early, "if(n._hold?.value!==n.value)n._hold=false;"),
                 ),
                 ("ime", self.retire_ime(adopting)),
+                ("paste", include_str!("paste.js")),
                 ("release", release),
             ],
         )?);
@@ -260,15 +274,9 @@ impl Hooks {
             self.activates_early(),
             "if(adopting)controlAdopt(node,value);else ",
         );
-        let reader = self.reader.and_then(Reader::input).unwrap_or_else(|| "row.events?row.events.find(e=>e.event[0]==='input')?.press:!row.event||row.event[0]==='input'?row.press:null".into());
-        let has_reader = if matches!(
-            self.reader,
-            Some(Reader::Multi(_) | Reader::Either(_) | Reader::Single)
-        ) {
-            ""
-        } else {
-            "node._input&&"
-        };
+        let reader = self.reader.and_then(Reader::input);
+        let has_reader = pick(reader.is_none(), "node._input&&");
+        let reader = reader.as_deref().unwrap_or("row.events?row.events.find(e=>e.event[0]==='input')?.press:!row.event||row.event[0]==='input'?row.press:null");
         self.row_record(hooks, early, value, |early| {
             format!(
             "node._control=2;node._input={reader};if({has_reader}!node.oninput)controlEditor(node);\

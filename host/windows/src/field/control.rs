@@ -278,7 +278,7 @@ impl Control {
             #[cfg(feature = "field-drop")]
             marker: Cell::default(),
             line: match &face.placeholder {
-                Some((text, color)) if !face.secure => line.with_placeholder(text, *color)?,
+                Some((text, color)) => line.with_placeholder(text, *color)?,
                 _ => line,
             },
         })
@@ -385,9 +385,42 @@ impl Control {
             self.post(window, edit)?;
         }
         let display = private.password.borrow().display(self.hwnd)?;
+        self.mirror(display)
+    }
+
+    fn mirror(&self, display: ComObject<Store>) -> Result<()> {
         display.set_text_scale(self.store().text_scale())?;
+        display.set_typeface(self.store().typeface())?;
         self.store.replace(display);
         Ok(())
+    }
+
+    /// Whether no text service is changing the text.
+    #[cfg(feature = "forms")]
+    pub fn writable(&self) -> bool {
+        let store = self.store();
+        store.edit_target().is_some() && !store.has_pending_edits()
+    }
+
+    /// Show the app's text in place of the person's. Check `writable` first,
+    /// and set the limit again afterwards.
+    #[cfg(feature = "forms")]
+    pub unsafe fn rewrite(&self, text: &str, caret: usize) -> Result<()> {
+        if let Some(private) = &self.private {
+            let mut password = Password::new(self.id, self.revision.get(), text, i32::MAX as usize)
+                .map_err(|_| E_INVALIDARG)?;
+            // A caret inside a grapheme stays at the end.
+            let _ = password.select(caret..caret);
+            let display = password.display(self.hwnd)?;
+            private.password.replace(password);
+            self.mirror(display)?;
+        } else {
+            self.store().rewrite(text, caret)?;
+        }
+        if let Some(access) = &self.access {
+            access.changed();
+        }
+        self.paint()
     }
 
     unsafe fn take_pending(&self, store: &Store) -> Option<Pending> {
@@ -578,6 +611,10 @@ impl Control {
         };
         content.right -= unit(HORIZONTAL_PADDING);
         content.bottom -= if self.multiline { content.top } else { 2 };
+        if store.typeface().is_some() {
+            // The page draws the border and padding around this window.
+            content = rect;
+        }
         let visible = content.right > content.left && content.bottom > content.top;
         if matches!(request, Draw::Full) {
             let dc = GetDC(Some(self.hwnd));

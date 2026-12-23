@@ -350,6 +350,34 @@ mod native {
     }
 
     #[test]
+    fn seeded_a_word_wider_than_its_box_breaks_only_when_asked() {
+        let source = |wrap: &str| {
+            format!(
+                r##"component App:
+  view:
+    column width=240 height=200 background-color="#ffffff" align-items="start":
+      text "WWWWWWWWWWWWWWWWWWWWWWWW" width=100 font-size=21 {wrap} testId="word"
+"##
+            )
+        };
+        let height = |wrap: &str| {
+            let app = compile(&source(wrap)).with_directwrite();
+            let mut view = Display::open(&app, (240, 200), 96, || {}).unwrap();
+            show(&mut view, Expose);
+            let node = view.host.find("word").unwrap();
+            view.host.snapshot().window_frame(node).unwrap().3
+        };
+        let whole = height("");
+        for wrap in ["break-word", "anywhere"] {
+            assert!(height(&format!("overflow-wrap=\"{wrap}\"")) >= 3. * whole);
+        }
+        // Painting breaks it where measuring did.
+        let frame = render_at(&source("overflow-wrap=\"anywhere\""), (240, 200), 96);
+        let inked = |x: usize| (0..200).any(|y| frame.pixels[y * 240 + x] != 0xffffffff);
+        assert!(inked(50) && !(102..240).any(inked));
+    }
+
+    #[test]
     fn seeded_ellipsis_is_distinct_from_clipping_in_the_same_cache() {
         let source = r##"component App:
   view:

@@ -78,6 +78,117 @@ fn start(p: &Plan) -> Result<exact_core_plan::Session, String> {
     boot(p, 1, Default::default(), exact_core_plan::StyleColumn::Web)
 }
 
+fn views(source: &mut String, indent: &str, count: usize) -> String {
+    let mut pad = indent.to_owned();
+    for _ in 0..count {
+        source.push_str(&format!("{pad}view:\n"));
+        pad.push_str("  ");
+    }
+    pad
+}
+
+#[test]
+fn shared_component_depth_follows_the_mounted_path() {
+    for depth in [126, 127] {
+        let mut source = String::from("component App:\n  view:\n    column:\n      Card()\n");
+        let pad = views(&mut source, "      ", depth);
+        source.push_str(&format!("{pad}Card()\n"));
+        source.push_str("component Card:\n  view:\n    text \"Card\"\n");
+        let plan = compile(&source);
+        assert_eq!(plan.component_uses.len(), 2);
+        // The shared arm and its text add two levels at each call.
+        if depth == 126 {
+            let session = start(&plan).unwrap();
+            let scene = session.reader();
+            assert_eq!(scene.len(), 129);
+            assert_eq!(scene.node_at(1).unwrap().text, "Card");
+            assert_eq!(scene.node_at(128).unwrap().text, "Card");
+        } else {
+            let error = start(&plan)
+                .err()
+                .expect("mounted beyond the recursion limit");
+            assert!(error.contains("regions.depth"), "{error}");
+        }
+    }
+}
+
+#[test]
+fn kept_rows_count_the_enclosing_path_on_replay() {
+    use exact_core_plan::{ActionError, StyleColumn};
+    use exact_plan::{SlotsId, Value};
+
+    for port in [
+        r#"list virtualized=true listStyle="none" width=160 height=96 estimated-item-height=24"#,
+        "view",
+    ] {
+        let mut source = String::from(
+            "component App:\n  state extra = false\n  action deepen:\n    extra = true\n  view:\n",
+        );
+        // The interval starts below 129 flat views. Its inner row reaches
+        // the same component as the outer one, at level 128 or 129.
+        let root = views(&mut source, "    ", 129);
+        source.push_str(&format!(
+            "{root}for outer in range(1) key=outer:\n{root}  Card()\n"
+        ));
+        let pad = views(&mut source, &format!("{root}  "), 63);
+        source.push_str(&format!(
+            "{pad}{port}:
+{pad}  for inner in range(1) key=inner:
+{pad}    view height=24:
+{pad}      if extra:
+{pad}        view:
+{pad}          Card()
+{pad}      else:
+{pad}        Card()
+"
+        ));
+        source.push_str("component Card:\n  view:\n");
+        let label = views(&mut source, "    ", 57);
+        source.push_str(&format!(
+            "{label}Label()\n{label}Label()\ncomponent Label:\n  view:\n    text \"Card\"\n"
+        ));
+        let plan = compile(&source);
+        assert_eq!(plan.component_defs.len(), 2);
+        let space = exact_core::layout_seam::Constraints::new(320 * 64, 640 * 64);
+        let mut session = boot(&plan, 1, space, StyleColumn::Web).unwrap();
+        let scene = session.reader();
+        let cards = (0..scene.len())
+            .filter(|&i| scene.node_at(i).unwrap().text == "Card")
+            .count();
+        assert_eq!(cards, 4);
+        let error = session.action(ActionsId(0), &[]).unwrap_err();
+        assert!(
+            matches!(error, ActionError::Trap(ref trap) if trap.constraint() == Some("regions.depth")),
+            "{error:?}"
+        );
+        assert_eq!(session.slot(SlotsId(0)), Some(&Value::Bool(false)));
+        assert_eq!(session.reader().epoch(), scene.epoch());
+    }
+}
+
+#[test]
+fn component_position_checks_ancestors_above_the_flat_limit() {
+    let mut source = String::from("component App:\n  view:\n    view width=25:\n");
+    let pad = views(&mut source, "      ", 149);
+    // Eight calls keep this component unexpanded. Each chain fits on its
+    // own, but the absolute box has 258 ancestors through its caller.
+    source.push_str(&format!("{pad}Card()\n").repeat(8));
+    source.push_str("component Card:\n  view:\n");
+    let pad = views(&mut source, "    ", 108);
+    source.push_str(&format!(
+        "{pad}view position=\"absolute\" right=0 height=3 width=3\n"
+    ));
+    let plan = contract::compile(&source).unwrap();
+    let plan = Plan::decode(&plan.encode()).unwrap();
+    assert_eq!(plan.component_uses.len(), 8);
+    let gaps = admit(&plan).unwrap().missing;
+    assert_eq!(
+        gaps.get("layout.positioned-viewport-geometry"),
+        Some(&1),
+        "{gaps:?}"
+    );
+}
+
 #[test]
 fn shared_bodies_render_every_row_in_order_through_regions() {
     for distinct in [false, true] {

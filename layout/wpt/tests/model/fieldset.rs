@@ -27,10 +27,25 @@ pub(super) fn prepare(
     {
         return Err("fieldset context".into());
     }
+    let flex_context = !doc.quirks
+        && doc.single_static_check()
+        && crate::compare::only_border_boxes(doc, |_| true);
     for (id, element) in boxes {
         let parent = element.parent.ok_or("fieldset parent")?;
         let style = &mut computed[id].style;
-        if element.name == "legend" {
+        let flex_fieldset = element.name == "fieldset" && style.display == Display::Flex;
+        if flex_fieldset {
+            if !flex_context
+                || doc.elements[parent].name != "body"
+                || !styles[parent].unstyled
+                || styles[parent].display != Display::Block
+                || element.children.iter().any(
+                    |child| matches!(child, Child::Element(i) if doc.elements[*i].name == "legend"),
+                )
+            {
+                return Err("fieldset context".into());
+            }
+        } else if element.name == "legend" {
             if doc.elements[parent].name != "fieldset" {
                 return Err("legend parent".into());
             }
@@ -41,12 +56,22 @@ pub(super) fn prepare(
         {
             return Err("fieldset context".into());
         }
-        if styles[id].hidden
-            || style.display != Display::Block
-            || style.position != Position::Static
+        let supported = if flex_fieldset {
+            let auto_or_px = |v| matches!(v, LengthValue::Auto | LengthValue::Px(_));
+            style.writing == Writing::default()
+                && matches!(style.position, Position::Static | Position::Relative)
+                && style.padding.into_iter().all(LengthValue::is_zero_px)
+                && style.size.into_iter().all(auto_or_px)
+                && auto_or_px(style.min_size[1])
+        } else {
+            style.display == Display::Block
+                && style.position == Position::Static
+                && style.size == [LengthValue::Auto; 2]
+        };
+        if !supported
+            || styles[id].hidden
             || style.float != FloatSide::None
             || style.writing != styles[parent].writing
-            || style.size != [LengthValue::Auto; 2]
             || style.max_size != [LengthValue::Auto; 2]
             || style.aspect_ratio.is_some()
             || style.align_content != AlignContent::Normal
@@ -62,6 +87,26 @@ pub(super) fn prepare(
 }
 
 impl Build<'_, '_, '_> {
+    // The fieldset's minimum constrains the outer box. The anonymous flex
+    // box gets 100% of a definite height and otherwise sizes to its items.
+    pub(super) fn flex_content(&mut self, index: usize, outer: NodeKey) -> NodeKey {
+        let computed = &self.computed[index];
+        let style = &computed.style;
+        let content = BoxStyle {
+            display: Display::Flex,
+            size: [LengthValue::Auto, LengthValue::Percent(1.)],
+            flex_direction: style.flex_direction,
+            flex_wrap: style.flex_wrap,
+            gap: style.gap,
+            justify_content: style.justify_content,
+            align_items: style.align_items,
+            ..Default::default()
+        };
+        let key = self.tree.insert(Some(outer), content);
+        self.tree.set_text_style(key, computed.text.clone());
+        key
+    }
+
     fn fieldset_lines(&self, index: usize, children: &[Child]) -> bool {
         self.atomic_lines(index, children)
             && children.iter().all(|child| match child {

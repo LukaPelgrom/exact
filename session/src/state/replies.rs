@@ -186,7 +186,7 @@ impl<E: Carries + crate::Resolved + crate::Provenance> State<E> {
                 let mut table = faults.lock();
                 match self.inject(capability, reply.clone()) {
                     Ok(work) => table.hits.push(Hit { work, reply }),
-                    Err(why) => table.errors.push(why),
+                    Err(why) => table.error(why),
                 }
             }
         }

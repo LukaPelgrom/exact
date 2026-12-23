@@ -444,8 +444,7 @@ impl Display {
                     *media = engine.engine().image_and_vector_rows()?;
                 }
                 let core = engine.engine();
-                let selected = core.selected_tab_orders();
-                let nav = Navigation::read(&self.scene, &companion, selected, Default::default());
+                let nav = Navigation::read(&self.scene, &companion, Default::default());
                 let previous = std::mem::replace(&mut self.nav, nav);
                 if let Some(visit) = core.back_top_visit() {
                     // The app can read top(nav) without mounting a scene entry for that visit.

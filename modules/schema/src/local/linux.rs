@@ -31,7 +31,7 @@ pub fn linux_access(schema: &ModuleSchema) -> Result<LinuxAccess, String> {
                 && op.requires_user_activation
                 && (op.result == TypeRef::Bool
                     || (access == LinuxAccess::Camera
-                        && matches!(op.result, TypeRef::String { .. })))
+                        && matches!(op.result, TypeRef::Id { .. } | TypeRef::String { .. })))
         })
     {
         return Err(format!(

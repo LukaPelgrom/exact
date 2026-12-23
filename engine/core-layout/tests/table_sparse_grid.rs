@@ -404,6 +404,19 @@ fn columns_take_their_widths_from_the_cells() {
 /// Mounts `parts`, each under an earlier one or else under a 400 px block, and returns
 /// their boxes. The last value of a part is the number of rows it covers.
 fn boxes(parts: &[(Option<usize>, LayoutKind, &[StyleRule], u32)]) -> Vec<Rect> {
+    let (session, slots) = mounted(parts);
+    rects(&session, &slots)
+}
+
+fn rects(session: &CoreSession, slots: &[SlotId]) -> Vec<Rect> {
+    let rect = |&slot| Some(session.reader().get(slot)?.layout?.rect);
+    slots
+        .iter()
+        .map(|slot| rect(slot).unwrap_or_default())
+        .collect()
+}
+
+fn mounted(parts: &[(Option<usize>, LayoutKind, &[StyleRule], u32)]) -> (CoreSession, Vec<SlotId>) {
     let mut session = CoreSession::new(1);
     session.set_layout_factory(Some(driver_all_without_inline));
     let slots = session
@@ -416,6 +429,9 @@ fn boxes(parts: &[(Option<usize>, LayoutKind, &[StyleRule], u32)]) -> Vec<Rect> 
                 let parent = parent.map_or(root, |parent| slots[parent]);
                 let none = Constraints::default();
                 let slot = t.layout_node("", Some(parent), kind, none, site(rules))?;
+                if kind == LayoutKind::Image {
+                    t.set_intrinsic_size(slot, Some((100., 60.)))?;
+                }
                 if rows > 1 {
                     t.set_table_span(slot, true, Some(rows))?;
                 }
@@ -424,8 +440,7 @@ fn boxes(parts: &[(Option<usize>, LayoutKind, &[StyleRule], u32)]) -> Vec<Rect> 
             Ok(slots)
         })
         .unwrap();
-    let rect = |&slot| session.reader().get(slot).unwrap().layout.unwrap().rect;
-    slots.iter().map(rect).collect()
+    (session, slots)
 }
 
 fn px(property: StylePropId, px: i32) -> StyleRule {
@@ -794,4 +809,268 @@ fn a_table_does_not_hold_its_dialog() {
         ),
     ];
     assert_eq!(boxes(&parts)[0].height, 0);
+}
+
+/// A box in a cell can have a container around the table, which places its cells, rows and
+/// row groups itself. The numbers are those of both browsers compared.
+#[test]
+fn an_absolute_box_leaves_a_cell_for_a_container_around_the_table() {
+    use LayoutKind::{Container, Table, TableBody, TableCell, TableRow};
+    let absolute = rule(StylePropId::POSITION, StyleValue::Keyword(2));
+    let corner = [
+        absolute.clone(),
+        px(StylePropId::TOP, 0),
+        px(StylePropId::LEFT, 0),
+    ];
+    let row = |table| {
+        [
+            (Some(table), TableBody, &[][..], 1),
+            (Some(table + 1), TableRow, &[][..], 1),
+            (Some(table + 2), TableCell, &[][..], 1),
+        ]
+    };
+    for (rules, offsets) in [(&corner[..1], [1, 1]), (&corner[..], [-2, -5])] {
+        let start = [(None, Container, &[][..], 1), (Some(0), Table, &[][..], 1)];
+        let mut parts = [&start[..], &row(1)[..]].concat();
+        for expected in offsets {
+            let cell = parts.len() - 1;
+            parts.push((Some(cell), Container, rules, 1));
+            let found = boxes(&parts).pop().unwrap();
+            assert_eq!(
+                [found.x, found.y],
+                [expected * 64; 2],
+                "{} parts",
+                parts.len()
+            );
+            parts.pop();
+            parts.push((Some(cell), Table, &[][..], 1));
+            parts.extend(row(cell + 1));
+        }
+    }
+}
+
+/// Percentages in a cell read its height if the cell has one of its own, or if that of the
+/// table makes it higher than its contents. The numbers are Chromium's with `border-box`.
+#[test]
+fn a_percentage_in_a_cell_reads_the_height_of_the_cell_or_the_table() {
+    use LayoutKind::{Container, Table, TableBody, TableCell, TableRow};
+    let height = |of| Some(px(StylePropId::HEIGHT, of));
+    let half = |property| rule(property, StyleValue::Percent(5000));
+    let low = Some(px(StylePropId::MIN_HEIGHT, 80));
+    let cases = [
+        ([None, None, None, None], 0),
+        ([height(36), None, None, None], 0),
+        ([height(37), None, None, None], 31),
+        ([height(80), None, None, None], 74),
+        ([low, None, None, None], 0),
+        ([None, height(80), None, None], 0),
+        ([None, None, height(80), None], 0),
+        ([None, None, None, height(80)], 78),
+        ([None, None, None, Some(half(StylePropId::HEIGHT))], 0),
+        (
+            [height(80), None, None, Some(half(StylePropId::HEIGHT))],
+            74,
+        ),
+    ];
+    for (at, (rules, basis)) in cases.into_iter().enumerate() {
+        let [table, body, row, cell] = &rules;
+        let boxes = boxes(&[
+            (None, Table, table.as_slice(), 1),
+            (Some(0), TableBody, body.as_slice(), 1),
+            (Some(1), TableRow, row.as_slice(), 1),
+            (Some(2), TableCell, cell.as_slice(), 1),
+            (Some(3), Container, &[px(StylePropId::HEIGHT, 30)], 1),
+            (Some(3), Container, &[half(StylePropId::MIN_HEIGHT)], 1),
+        ]);
+        assert_eq!(boxes[5].height, basis * 32, "case {at}");
+    }
+}
+
+/// An image in a cell with a height reads that height, however high the row is. A box that
+/// scrolls adds nothing to the row and then reads the height of the cell. The numbers are
+/// Chromium's with `border-box`.
+#[test]
+fn an_image_or_a_scrolled_box_in_a_cell_does_not_make_its_row_higher() {
+    use LayoutKind::{Container, Image, Table, TableCell, TableRow};
+    let half = rule(StylePropId::HEIGHT, StyleValue::Percent(5000));
+    let child = [half, rule(StylePropId::OVERFLOW_Y, StyleValue::Keyword(3))];
+    let [cell, content] = [32, 50].map(|height| [px(StylePropId::HEIGHT, height)]);
+    for (kind, neighbour, [height, row]) in [
+        (Image, 0, [15, 32]),
+        (Image, 80, [15, 82]),
+        (Container, 0, [15, 32]),
+        (Container, 80, [40, 82]),
+    ] {
+        let neighbour = [px(StylePropId::HEIGHT, neighbour)];
+        let parts = [
+            (None, Table, &[][..], 1),
+            (Some(0), TableRow, &[], 1),
+            (Some(1), TableCell, &cell, 1),
+            (Some(2), kind, &child, 1),
+            (Some(1), TableCell, &[], 1),
+            (Some(4), Container, &neighbour, 1),
+            (Some(3), Container, &content, 1),
+        ];
+        let boxes = boxes(&parts[..parts.len() - usize::from(kind == Image)]);
+        let found = [boxes[3].height, boxes[1].height];
+        assert_eq!(found, [height * 64, row * 64], "{kind:?} in a row of {row}");
+    }
+}
+
+/// A sum of a length and a percentage says nothing about a table part. The numbers are
+/// Chromium's and Firefox's.
+#[test]
+fn a_length_plus_a_percentage_is_no_size_for_a_table_part() {
+    use LayoutKind::{Container, Table, TableBody, TableCell, TableRow};
+    let content = [px(StylePropId::HEIGHT, 10), px(StylePropId::WIDTH, 20)];
+    let sum = StyleValue::Calc(CalcExpr {
+        length: 60 * 64,
+        basis_points: 1_000,
+    });
+    for (sized, property) in [
+        (1, StylePropId::HEIGHT),
+        (2, StylePropId::HEIGHT),
+        (3, StylePropId::HEIGHT),
+        (3, StylePropId::MIN_WIDTH),
+    ] {
+        let size = [rule(property, sum)];
+        let size = |part| if part == sized { &size[..] } else { &[] };
+        let boxes = boxes(&[
+            (None, Table, &[], 1),
+            (Some(0), TableBody, size(1), 1),
+            (Some(1), TableRow, size(2), 1),
+            (Some(2), TableCell, size(3), 1),
+            (Some(3), Container, &content, 1),
+        ]);
+        let found = [boxes[3].width, boxes[3].height];
+        assert_eq!(found, [22 * 64, 12 * 64], "{property:?} of part {sized}");
+    }
+}
+
+/// An authored `display` makes a cell a plain box. Those next to each other share one anonymous
+/// cell (CSS Tables 3 §2.2.1), and in a block row they stand on their own. A row with one is a box
+/// in an anonymous row and cell. The numbers are where Chromium and Firefox place the content of
+/// each cell in the table.
+#[test]
+fn a_cell_with_a_display_is_a_box_in_an_anonymous_cell() {
+    use LayoutKind::{Container, Table, TableCell, TableRow};
+    let display = |display| rule(StylePropId::DISPLAY, StyleValue::Display(display));
+    let block = [display(Display::Block)];
+    let grid = [display(Display::Grid)];
+    let flex = [display(Display::Flex)];
+    let sized = [
+        flex[0],
+        rule(StylePropId::BOX_SIZING, StyleValue::Keyword(0)),
+        px(StylePropId::HEIGHT, 30),
+        px(StylePropId::WIDTH, 70),
+    ];
+    let contents = [[20, 10], [15, 10], [50, 40]]
+        .map(|[w, h]| [px(StylePropId::WIDTH, w), px(StylePropId::HEIGHT, h)]);
+    let rows: [([&[StyleRule]; 2], [&[StyleRule]; 3], _); 7] = [
+        (
+            [&[], &[]],
+            [&flex, &grid, &[]],
+            [[3., 3.], [3., 15.], [27., 3.]],
+        ),
+        (
+            [&[], &[]],
+            [&flex, &[], &block],
+            [[3., 34.], [27., 18.5], [46., 3.]],
+        ),
+        (
+            [&[], &[]],
+            [&sized, &flex, &[]],
+            [[3., 3.], [3., 35.], [77., 4.]],
+        ),
+        (
+            [&block, &[]],
+            [&grid, &[], &[]],
+            [[3., 3.], [27., 18.], [46., 3.]],
+        ),
+        (
+            [&[], &flex],
+            [&[], &[], &[]],
+            [[3., 3.], [25., 3.], [42., 3.]],
+        ),
+        ([&block; 2], [&block; 3], [[1., 1.], [1., 13.], [1., 25.]]),
+        (
+            [&block; 2],
+            [&[], &block, &[]],
+            [[3., 3.], [1., 17.], [3., 31.]],
+        ),
+    ];
+    for ([table, row], cells, at) in rows {
+        let mut parts = vec![(None, Table, table, 1), (Some(0), TableRow, row, 1)];
+        for (cell, content) in cells.into_iter().zip(&contents) {
+            parts.push((Some(1), TableCell, cell, 1));
+            parts.push((Some(parts.len() - 1), Container, content, 1));
+        }
+        let boxes = boxes(&parts);
+        let place = |mut part: usize| {
+            let mut place = [0, 0];
+            while let Some(parent) = parts[part].0 {
+                place = [place[0] + boxes[part].x, place[1] + boxes[part].y];
+                part = parent;
+            }
+            place.map(|v| v as f32 / 64.)
+        };
+        assert_eq!([3, 5, 7].map(place), at);
+    }
+}
+
+#[test]
+fn a_table_whose_parts_change_their_display_matches_a_fresh_one() {
+    use LayoutKind::{Container, Table, TableBody, TableCell, TableRow};
+    let content = [px(StylePropId::WIDTH, 20), px(StylePropId::HEIGHT, 10)];
+    let displays = [Display::Block, Display::Flex, Display::Grid, Display::None]
+        .map(|display| [rule(StylePropId::DISPLAY, StyleValue::Display(display))]);
+    let mut kinds = vec![(None, Table), (Some(0), TableBody)];
+    for _ in 0..2 {
+        let row = kinds.len();
+        kinds.push((Some(1), TableRow));
+        for _ in 0..3 {
+            kinds.push((Some(row), TableCell));
+            kinds.push((Some(kinds.len() - 1), Container));
+        }
+    }
+    let mut styles: Vec<&[StyleRule]> = kinds
+        .iter()
+        .map(|(_, kind)| {
+            if *kind == Container {
+                &content[..]
+            } else {
+                &[]
+            }
+        })
+        .collect();
+    let build = |styles: &[&[StyleRule]]| {
+        let part = |((parent, kind), style): (&(Option<usize>, LayoutKind), &_)| {
+            (*parent, *kind, *style, 1)
+        };
+        let parts: Vec<_> = kinds.iter().zip(styles).map(part).collect();
+        mounted(&parts)
+    };
+    let (mut session, slots) = build(&styles);
+    let mut seed = 7_u64;
+    let mut next = |count: usize| {
+        seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+        (seed >> 33) as usize % count
+    };
+    for turn in 0..400 {
+        // Mostly cells, and mostly back to a display of their own.
+        let part = if next(4) == 0 {
+            next(3)
+        } else {
+            3 + next(kinds.len() - 3)
+        };
+        if kinds[part].1 == Container {
+            continue;
+        }
+        styles[part] = displays.get(next(6)).map_or(&[], |display| &display[..]);
+        session
+            .turn(|t| t.set_layout_style(slots[part], site(styles[part])))
+            .unwrap();
+        let (fresh, new) = build(&styles);
+        assert_eq!(rects(&session, &slots), rects(&fresh, &new), "turn {turn}");
+    }
 }

@@ -166,6 +166,248 @@ component App:
           text "Search"
 "##;
 
+    #[cfg(feature = "material-tabs")]
+    #[test]
+    fn last_row_meets_the_native_tabs_before_and_after_rotation() {
+        let app = NATIVE_TABS_APP
+            .replace("state miniVisible = true", "state miniVisible = false")
+            .replace("height=56:", r#"height=56 position=(badge == 2 ? "relative" : "absolute") bottom=0 left=0 right=0:"#)
+            .replace(r#"button press=bumpBadge testId="bump-badge":
+                  text "BumpBadge""#, r#"scroll flex=1 min-height=0 overflow-y="auto" testId="list":
+                  row height=900 flex-shrink=0:
+                    text "Earlier"
+                  button height=44 flex-shrink=0 press=bumpBadge testId="last":
+                    text "Last""#);
+        let plan = contract::compile(&app).unwrap();
+        let mut session = Session::boot(
+            &plan.encode(),
+            1,
+            viewport(),
+            SafeAreaInsets::default(),
+            FixedMeasure,
+        )
+        .unwrap();
+        let mut scene = crate::wire::Mirror::default();
+        scene.apply(&session.take_and_acknowledge_delta().unwrap());
+        let [tabs, list, last] =
+            ["tabs", "list", "last"].map(|name| scene.by_test_id(name).unwrap());
+        for in_flow in [true, false] {
+            for (width, height) in [(390., 764.), (844., 194.), (390., 516.)] {
+                let bar = &scene.nodes[&tabs];
+                assert_ne!(bar.flags & exact_android::FLAG_TAB_BAR, 0);
+                assert_eq!(bar.flags & exact_android::FLAG_TAB_SLOT != 0, in_flow);
+                let slot = if in_flow { bar.frame[3] } else { 0. };
+                let page = Viewport {
+                    width,
+                    height: height + slot,
+                    ..viewport()
+                };
+                session.resize(page, SafeAreaInsets::default(), scene.revision + 1);
+                scene.apply(&session.take_and_acknowledge_delta().unwrap());
+                let port = &scene.nodes[&list];
+                let end = scene.nodes[&last].frame;
+                let offset = port.content_height - port.frame[3];
+                assert!(offset > 0. && end[3] == 44.);
+                assert_eq!(port.frame[1] + end[1] + end[3] - offset, height);
+            }
+            assert!(session.press(
+                scene.revision,
+                last,
+                scene.nodes[&last].generation,
+                scene.revision + 1
+            ));
+            scene.apply(&session.take_and_acknowledge_delta().unwrap());
+        }
+    }
+
+    #[cfg(feature = "material-tabs")]
+    #[test]
+    fn only_tabs_along_the_bottom_edge_become_platform_tabs() {
+        let app = NATIVE_TABS_APP.replace("state miniVisible = true", "state miniVisible = false");
+        let (head, body) = app.split_at(app.find("      column flex=1").unwrap());
+        let (page, tabs) = body.split_at(body.find("      row role=\"tablist\"").unwrap());
+        let over = |bottom: &str| {
+            let edges = format!("height=56 position=\"absolute\" left=0 right=0 bottom={bottom}:");
+            tabs.replace("height=56:", &edges)
+        };
+        let column = "      column position=\"absolute\" inset=0:\n";
+        let wrapped = body.lines().map(|line| format!("  {line}\n"));
+        let short = page.replace(
+            "flex=1 min-height=0",
+            "flex=1 min-height=0 margin-bottom=56",
+        );
+        let inset = r#"role="tabpanel" id=`panel-${t.name}` position="absolute" inset=0"#;
+        let panels = page.replace(
+            inset,
+            &inset.replace("inset=0", "top=0 left=0 right=0 bottom=56"),
+        );
+        let apart = panels.replace("bottom=56", "bottom=64");
+        // The first line takes the free space, so the last button ends where the page does.
+        let title = "text e.name testId";
+        let long = page.replace(title, "text e.name flex=1 testId");
+        let entry = r#"navigationBar="none" position="absolute" inset=0"#;
+        let padded = long.replace(entry, &format!("{entry} padding-bottom=56"));
+        let scrolls = |padding| {
+            page.replace(entry, &format!("{entry} padding-bottom={padding}"))
+                .replace("column navigationKey", "scroll navigationKey")
+                .replace(title, "text e.name height=900 flex-shrink=0 testId")
+        };
+        let gap = body.replace("flex=1 min-height=0", "flex=1 min-height=0 margin-bottom=8");
+        // Some(true) means that the page already ends where the tabs begin.
+        for (name, body, slot) in [
+            ("below the page", body.to_owned(), Some(true)),
+            (
+                "with the page in one overlay",
+                column.to_owned() + &wrapped.collect::<String>(),
+                Some(true),
+            ),
+            (
+                "over a page that leaves room",
+                short + &over("0"),
+                Some(true),
+            ),
+            (
+                "over panels that leave room",
+                panels + &over("0"),
+                Some(true),
+            ),
+            (
+                "over panels that end higher",
+                apart + &over("0"),
+                Some(true),
+            ),
+            ("below a gap", gap, Some(true)),
+            ("over padding in the page", padded + &over("0"), Some(true)),
+            (
+                "over a scroll view that pads its end",
+                scrolls(72) + &over("0"),
+                Some(true),
+            ),
+            ("over a scroll view", scrolls(16) + &over("0"), Some(false)),
+            ("over the page", format!("{long}{}", over("0")), Some(false)),
+            (
+                "over a short page",
+                format!("{page}{}", over("0")),
+                Some(false),
+            ),
+            (
+                "above the system bar",
+                format!("{long}{}", over("24")),
+                Some(false),
+            ),
+            (
+                "over the page, raised",
+                format!("{page}{}", over("12")),
+                None,
+            ),
+            ("below the window", format!("{page}{}", over("-56")), None),
+            (
+                "beside a button",
+                format!("{page}{}", over("0").replace("right=0", "right=64")),
+                None,
+            ),
+            ("above the page", format!("{tabs}{page}"), None),
+            (
+                "above a footer",
+                format!("{body}      text \"Offline\" height=40\n"),
+                None,
+            ),
+        ] {
+            let plan = contract::compile(&format!("{head}{body}")).expect(name);
+            let safe = SafeAreaInsets {
+                bottom: 24.,
+                ..Default::default()
+            };
+            let mut session =
+                Session::boot(&plan.encode(), 1, viewport(), safe, FixedMeasure).unwrap();
+            let mut scene = crate::wire::Mirror::default();
+            scene.apply(&session.take_and_acknowledge_delta().unwrap());
+            let bar = &scene.nodes[&scene.by_test_id("tabs").unwrap()];
+            let marked = (bar.flags & exact_android::FLAG_TAB_BAR != 0)
+                .then_some(bar.flags & exact_android::FLAG_TAB_SLOT != 0);
+            assert_eq!(marked, slot, "tabs {name}: {:?}", bar.frame);
+        }
+    }
+
+    #[cfg(feature = "material-tabs")]
+    #[test]
+    fn the_page_on_top_decides_the_room_under_the_tabs() {
+        let entry =
+            r#"column navigationKey=`${e.id}` navigationBar="none" position="absolute" inset=0:"#;
+        let over = "height=56 position=\"absolute\" left=0 right=0 bottom=0:";
+        let app = NATIVE_TABS_APP
+            .replace("state miniVisible = true", "state miniVisible = false")
+            .replace(
+                r#"display=(current.name == "detail" ? "none" : "flex") height=56:"#,
+                over,
+            );
+        let ends = |name: &str| {
+            let bottom = format!("top=0 left=0 right=0 bottom=(e.name == \"{name}\" ? 56 : 0)");
+            app.replace(entry, &entry.replace("inset=0", &bottom))
+        };
+        let guard = r#"
+                if e.name == "workout":
+                  button id="back" press=bumpBadge:
+                    text "Discard""#;
+        let guarded = ends("detail").replace(
+            "bottom=(e.name == \"detail\" ? 56 : 0):",
+            &format!("bottom=(e.name == \"detail\" ? 56 : 0):{guard}"),
+        );
+        assert!(guarded.contains(guard));
+        let padded = app
+            .replace(
+                entry,
+                &entry.replace("column", "scroll").replace(
+                    "inset=0",
+                    "inset=0 padding-bottom=(badge % 2 == 0 ? 0 : 56)",
+                ),
+            )
+            .replace(
+                "text e.name testId",
+                "text e.name height=900 flex-shrink=0 testId",
+            );
+        for (name, app, steps) in [
+            ("pushed", ends("detail"), &[("OpenDetail", true)][..]),
+            ("pushed over a guard", guarded, &[("OpenDetail", true)]),
+            (
+                "of a tab",
+                ends("teams"),
+                &[("Teams", true), ("Workout", false), ("Teams", true)],
+            ),
+            (
+                "with padding",
+                padded,
+                &[
+                    ("BumpBadge", true),
+                    ("BumpBadge", false),
+                    ("BumpBadge", true),
+                ],
+            ),
+        ] {
+            assert!(app.contains(over) && !app.contains(entry), "{name}");
+            let plan = contract::compile(&app).expect(name);
+            let safe = SafeAreaInsets::default();
+            let mut session =
+                Session::boot(&plan.encode(), 1, viewport(), safe, FixedMeasure).unwrap();
+            let mut scene = crate::wire::Mirror::default();
+            scene.apply(&session.take_and_acknowledge_delta().unwrap());
+            for (press, room) in [("", false)].iter().chain(steps) {
+                if !press.is_empty() {
+                    let (id, generation) = find_by_text(&session, press);
+                    assert!(
+                        session.press(scene.revision, id, generation, scene.revision + 1),
+                        "page {name}: {press}"
+                    );
+                    scene.apply(&session.take_and_acknowledge_delta().unwrap());
+                }
+                let flags = scene.nodes[&scene.by_test_id("tabs").unwrap()].flags;
+                assert_ne!(flags & exact_android::FLAG_TAB_BAR, 0, "page {name}");
+                let slot = flags & exact_android::FLAG_TAB_SLOT != 0;
+                assert_eq!(slot, *room, "page {name} after {press:?}");
+            }
+        }
+    }
+
     fn find_by_text(session: &Session, label: &str) -> (u32, u32) {
         // Use live `reading_order()` so we locate the button inside the currently active tab!
         for id in session.snapshot().reading_order() {
@@ -243,6 +485,10 @@ component App:
         assert_eq!(bar.item_count, 3);
         assert_eq!(bar.selected_index, 0);
         assert_eq!(bar.hidden, 0);
+        assert_eq!(
+            scene.nodes[&bar.node].flags & exact_android::FLAG_TAB_BAR,
+            0
+        );
         assert_ne!(bar.outlet, 0, "tab bar must bind its primary outlet");
         assert_ne!(
             bar.accessory, 0,
@@ -295,7 +541,7 @@ component App:
         // Dynamic badge update updates TabBarItem spec.
         let (bump_id, bump_gen) = find_by_text(&session, "BumpBadge");
         assert!(session.press(session.snapshot().header.revision, bump_id, bump_gen, 20));
-        let _ = session.take_and_acknowledge_delta().unwrap();
+        scene.apply(&session.take_and_acknowledge_delta().unwrap());
         let bar = portable_tab_bar(&session).unwrap();
         assert_eq!(bar.selected_index, 1);
         assert_eq!(bar.minimize, 3);
@@ -313,9 +559,13 @@ component App:
             toggle_gen,
             30
         ));
-        let _ = session.take_and_acknowledge_delta().unwrap();
+        scene.apply(&session.take_and_acknowledge_delta().unwrap());
         let bar3 = portable_tab_bar(&session).expect("tab bar after accessory unmount");
         assert_eq!(bar3.minimize, 1);
+        assert_eq!(
+            scene.nodes[&bar.node].flags & exact_android::FLAG_TAB_BAR != 0,
+            cfg!(feature = "material-tabs")
+        );
         assert_eq!(
             bar3.accessory, 0,
             "unmounted navigationTabAccessory must clear TabBar.accessory"
@@ -324,11 +574,15 @@ component App:
         // Switch back to first tab (`workout`), then push `/detail` where tablist has display="none" -> `bar.hidden == 1`.
         let tab1_gen = session.snapshot().item(tab1_node).unwrap().node.generation;
         assert!(session.press(session.snapshot().header.revision, tab1_node, tab1_gen, 35));
-        let _ = session.take_and_acknowledge_delta().unwrap();
+        scene.apply(&session.take_and_acknowledge_delta().unwrap());
         let (open_id, open_gen) = find_by_text(&session, "OpenDetail");
         assert!(session.press(session.snapshot().header.revision, open_id, open_gen, 40));
-        let _ = session.take_and_acknowledge_delta().unwrap();
+        scene.apply(&session.take_and_acknowledge_delta().unwrap());
         let bar4 = portable_tab_bar(&session).expect("tab bar on detail route");
+        assert_eq!(
+            scene.nodes[&bar.node].flags & exact_android::FLAG_TAB_BAR,
+            0
+        );
         assert_eq!(
             bar4.hidden, 1,
             "display=\"none\" tablist sets TabBar.hidden == 1"

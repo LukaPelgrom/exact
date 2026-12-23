@@ -121,8 +121,8 @@ impl<'a, 'b> PatchEnv<'a, 'b> {
     }
 
     pub(super) fn item_eligible(&self, ch: NodeKey, cinfo: &NodeInfo<'_>) -> Option<(bool, bool)> {
-        self.solvers
-            .eligible(self.ctx.tree, self.s, self.calc, ch, cinfo)
+        let (tree, s) = (self.ctx.tree, self.s);
+        Some(self.solvers.eligible(tree, s, self.calc, ch, cinfo)?.0)
     }
 
     pub(super) fn expected_offset(

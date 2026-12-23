@@ -1,16 +1,12 @@
 //! UI-owned HTTP submissions and crash notices (LLP 1231.000 D16).
-use crate::{reads, Http, HttpAnswer};
+use crate::{reads, record::Record, Http, HttpAnswer};
 use exact_core_engine::{Capability, HttpOwner};
 use exact_engine_api::{Reply, Ticket, Work};
-use exact_linux_api::{http_origin, read_url, Raster};
+use exact_linux_api::{http_origin, read_url};
 use exact_plan::Plan;
-use exact_store_api::{Batch, Durability, Operation, Store, StoreDirectory};
-use exact_store_sqlite::{Sqlite, SqliteDirectory};
-use futures_channel::mpsc::UnboundedSender;
 use serde_json::{json, Value};
 use std::{
     collections::{HashMap, VecDeque},
-    path::Path,
     sync::{
         atomic::{AtomicBool, Ordering},
         mpsc, Arc, Mutex,
@@ -18,14 +14,14 @@ use std::{
     thread,
 };
 
-const KEY: &[u8] = b"form-notice";
-
-pub(crate) struct Notice {
+/// The last write may have taken effect. The person answers before the next one.
+pub struct Notice {
     pub detail: String,
     pub acknowledge: mpsc::Sender<()>,
 }
 
 type Wake = Arc<dyn Fn() + Send + Sync>;
+type Notify = Box<dyn Fn(Notice) + Send>;
 
 struct Request {
     work: Work<Capability>,
@@ -34,26 +30,26 @@ struct Request {
     waiting: bool,
 }
 
-pub(crate) struct Sends {
+pub struct Sends {
     service: Service,
     id: u64,
     closing: Arc<AtomicBool>,
-    #[cfg(feature = "commands")]
+    #[cfg(all(target_os = "linux", feature = "commands", feature = "sends"))]
     epoch: u64,
     queue: VecDeque<Request>,
     active: Option<(Ticket, thread::JoinHandle<()>)>,
-    notices: UnboundedSender<Notice>,
+    notices: Notify,
 }
 
 #[derive(Clone)]
-pub(crate) struct Service {
+pub struct Service {
     reads: reads::Reads,
     sources: Arc<HashMap<String, (String, String)>>,
     writer: Arc<Mutex<Writer>>,
 }
 
 struct Writer {
-    db: Sqlite,
+    record: Box<dyn Record>,
     sequence: u64,
     generation: u64,
     state: State,
@@ -120,7 +116,14 @@ fn valid(work: &Work<Capability>) -> bool {
 }
 
 impl Service {
-    pub(crate) fn open(path: &Path, plan: &Plan) -> Result<Self, String> {
+    #[cfg(all(target_os = "linux", feature = "sends"))]
+    pub(crate) fn open(path: &std::path::Path, plan: &Plan) -> Result<Self, String> {
+        let entry = crate::record::database::Entry::open(path, b"form-notice")?;
+        Self::over(Box::new(entry), plan)
+    }
+
+    /// Keep the notice of an unfinished write in `record`.
+    pub fn over(record: Box<dyn Record>, plan: &Plan) -> Result<Self, String> {
         let mut sources = HashMap::new();
         for fetch in &plan.fetches {
             let name = plan.str(plan.sources[fetch.source.0 as usize].name);
@@ -130,15 +133,14 @@ impl Service {
                 (plan.str(fetch.method).to_owned(), origin.to_owned()),
             );
         }
-        let db = SqliteDirectory.open(path, 1).map_err(|e| e.to_string())?;
         let mut writer = Writer {
-            db,
+            record,
             sequence: 0,
             generation: 0,
             state: State::Idle,
             windows: HashMap::new(),
         };
-        if let Some(last) = writer.record()? {
+        if let Some(last) = writer.last()? {
             writer.sequence = last["sequence"]
                 .as_u64()
                 .ok_or("invalid submission number")?;
@@ -159,10 +161,10 @@ impl Service {
         })
     }
 
-    pub(crate) fn window(
+    pub fn window(
         &self,
         id: u64,
-        notices: UnboundedSender<Notice>,
+        notices: impl Fn(Notice) + Send + 'static,
         closing: Arc<AtomicBool>,
         wake: impl Fn() + Send + Sync + 'static,
     ) -> Result<Sends, String> {
@@ -178,8 +180,8 @@ impl Service {
             service: self.clone(),
             id,
             closing,
-            notices,
-            #[cfg(feature = "commands")]
+            notices: Box::new(notices),
+            #[cfg(all(target_os = "linux", feature = "commands", feature = "sends"))]
             epoch: 0,
             queue: VecDeque::new(),
             active: None,
@@ -188,25 +190,21 @@ impl Service {
 }
 
 impl Writer {
-    fn record(&self) -> Result<Option<Value>, String> {
-        self.db
-            .get(KEY)
-            .map_err(|e| e.to_string())?
+    fn last(&self) -> Result<Option<Value>, String> {
+        self.record
+            .read()?
             .map(|b| serde_json::from_slice(&b).map_err(|e| e.to_string()))
             .transpose()
     }
 
     fn store(&mut self, record: &Value) -> Result<(), String> {
         let bytes = serde_json::to_vec(record).map_err(|e| e.to_string())?;
-        let batch = Batch::new([Operation::Put(KEY.into(), bytes)]).map_err(|e| e.to_string())?;
-        self.db
-            .commit(&batch, Durability::Strict)
-            .map_err(|e| e.to_string())
+        self.record.write(&bytes)
     }
 
     fn clear(&mut self) {
         self.state = State::Blocked;
-        if let Ok(Some(mut record)) = self.record() {
+        if let Ok(Some(mut record)) = self.last() {
             record["pending"] = false.into();
             if self.store(&record).is_ok() {
                 self.state = State::Idle;
@@ -312,7 +310,7 @@ impl Sends {
             acknowledge,
         };
         drop(writer);
-        let _ = self.notices.unbounded_send(notice);
+        (self.notices)(notice);
     }
 
     fn start(&mut self, work: Work<Capability>, answer: HttpAnswer, marker: Value) {
@@ -370,15 +368,18 @@ impl Drop for Sends {
 }
 
 impl Http for Sends {
-    fn image(&self, url: String, answer: Box<dyn FnOnce(Option<Raster>) + Send>) -> bool {
+    #[cfg(all(target_os = "linux", feature = "sends"))]
+    fn image(
+        &self,
+        url: String,
+        answer: Box<dyn FnOnce(Option<exact_linux_api::Raster>) + Send>,
+    ) -> bool {
         self.service.reads.image(url, answer)
     }
 
     fn submit(&mut self, work: &Work<Capability>, answer: HttpAnswer) {
         if self.queue.len() >= 32 || !valid(work) {
-            return answer.give(reads::refused(
-                "request outside the Linux submission budget",
-            ));
+            return answer.give(reads::refused("request outside the submission budget"));
         }
         let generation = self.service.writer.lock().ok().and_then(|w| w.generation());
         self.queue.push_back(Request {
@@ -389,7 +390,7 @@ impl Http for Sends {
         });
     }
 
-    #[cfg(feature = "commands")]
+    #[cfg(all(target_os = "linux", feature = "commands", feature = "sends"))]
     fn window_epoch(&mut self, epoch: u64) {
         if self.epoch != epoch {
             self.epoch = epoch;
@@ -468,6 +469,6 @@ impl Http for Sends {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux", feature = "sends"))]
 #[path = "sends_tests.rs"]
 mod tests;

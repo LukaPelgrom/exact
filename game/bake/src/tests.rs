@@ -589,6 +589,16 @@ fn cs(@builtin(global_invocation_id) id: vec3u) {
         }],
     )
     .unwrap();
+    // A registered module with only lazy pipelines can be idle in the opening scene.
+    let mut idle = mixed_frame.clone();
+    idle.commands
+        .retain(|c| matches!(c, Command::CreateShaderModule(..)));
+    let error = capture_from_frames("mixed", &[idle], mixed_table.clone()).unwrap_err();
+    assert!(
+        error.contains("mixed-module") && error.contains("captured no pipeline"),
+        "{error}"
+    );
+
     // A second frame can reuse the module and name a different vertex entry.
     let Command::CreateRenderPipeline(_, mut desc) = mixed_frame.commands[1].clone() else {
         unreachable!()

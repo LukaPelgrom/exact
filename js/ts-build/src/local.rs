@@ -91,7 +91,7 @@ fn ty(t: &TypeRef) -> String {
         TypeRef::Unit => "void".into(),
         TypeRef::Bool => "boolean".into(),
         TypeRef::Int { .. } | TypeRef::Float { .. } | TypeRef::Handle { .. } => "number".into(),
-        TypeRef::String { .. } => "string".into(),
+        TypeRef::Id { .. } | TypeRef::String { .. } => "string".into(),
         TypeRef::Bytes { .. } => "Uint8Array".into(),
         TypeRef::Option { inner } => format!("{} | null", ty(inner)),
         TypeRef::List { item, .. } => format!("Array<{}>", ty(item)),

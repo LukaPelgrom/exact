@@ -11,7 +11,12 @@ use std::net::{IpAddr, Ipv4Addr};
 use std::sync::{Arc, Mutex};
 
 #[derive(Default)]
-struct Recorded(Mutex<Vec<String>>);
+struct Recorded(Mutex<Vec<HttpRequest>>);
+
+/// Every byte value, so a lossy text conversion anywhere on the way changes it.
+fn every_byte() -> Vec<u8> {
+    (0..=255).collect()
+}
 
 impl HttpTransport for Recorded {
     fn resolve_ips(&self, _: &str) -> Result<Vec<IpAddr>, String> {
@@ -23,12 +28,26 @@ impl HttpTransport for Recorded {
         _: IpAddr,
         _: &mut dyn FnMut(usize) -> Result<(), CarrierError>,
     ) -> Result<HttpResponse<Box<dyn std::io::Read>>, CarrierError> {
-        let mut seen = self.0.lock().unwrap();
-        seen.push(format!("{} {}", req.method.as_str(), req.url));
+        self.0.lock().unwrap().push(req.clone());
+        if !req.url.ends_with("/blob") {
+            return Ok(HttpResponse {
+                status: 200,
+                headers: vec![("content-type".into(), "text/plain".into())],
+                body: Box::new(std::io::Cursor::new(b"hello".to_vec())),
+            });
+        }
+        let trace = req.headers.iter().find(|(n, _)| n == "x-trace");
         Ok(HttpResponse {
-            status: 200,
-            headers: vec![("content-type".into(), "text/plain".into())],
-            body: Box::new(std::io::Cursor::new(b"hello".to_vec())),
+            status: 201,
+            headers: vec![
+                ("Content-Type".into(), "application/octet-stream".into()),
+                (
+                    "X-Echo".into(),
+                    trace.map_or(String::new(), |(_, v)| v.clone()),
+                ),
+                ("x-echo".into(), "second".into()),
+            ],
+            body: Box::new(std::io::Cursor::new(every_byte())),
         })
     }
 }
@@ -46,7 +65,62 @@ async function save(url) {
 function sneak(url) {
     try { return fetch(url); } catch (e) { return "refused:" + e.reason; }
 }
-export { label, save, sneak };"#;
+function upload(url) {
+    const bytes = new Uint8Array(4096);
+    for (let i = 0; i < bytes.length; i++) bytes[i] = (i * 31) & 255;
+    const headers = { Authorization: "Bearer t", "Content-Type": "application/octet-stream", "x-trace": "abc", "x-tab": "a\tb" };
+    try {
+        const r = fetch(url, { method: "PUT", headers, body: bytes });
+        if (!Object.isFrozen(r) || !Object.isFrozen(r.headers)) return "mutable response";
+        return [r.status, r.headers["content-type"], r.headers["x-echo"], new Uint8Array(r.body).join(",")].join("|");
+    } catch (e) { return "refused:" + (e.reason || e.message); }
+}
+function parts(url) {
+    const bytes = new Uint8Array([1, 128, 255, 4]);
+    function refuses(bodies) {
+        for (const body of bodies) {
+            try { fetch(url, { method: "POST", body }); }
+            catch (e) { if (e instanceof TypeError) continue; throw e; }
+            throw new Error("sent an unreadable body");
+        }
+    }
+    try {
+        for (const body of [bytes.buffer, bytes.subarray(1, 3), new DataView(bytes.buffer, 2, 1), "é", "語🌐"]) {
+            fetch(url, { method: "POST", body });
+        }
+        const buffer = new ArrayBuffer(12, { maxByteLength: 16 });
+        new Uint8Array(buffer).set(bytes, 4);
+        const words = new Uint16Array(buffer, 4);
+        const data = new DataView(buffer, 4);
+        const fixed = new Int32Array(buffer, 4, 1);
+        fetch(url, { method: "POST", body: fixed });
+        const four = new DataView(buffer, 4, 4);
+        buffer.resize(7);
+        refuses([fixed, four]);
+        for (const body of [words, data]) fetch(url, { method: "POST", body });
+        buffer.resize(8);
+        fetch(url, { method: "POST", body: words });
+        fetch(url, { method: "POST", body: new ArrayBuffer(0) });
+        const whole = new DataView(buffer);
+        buffer.transfer();
+        refuses([buffer, fixed, words, whole]);
+        return "sent";
+    } catch (e) { return e.message; }
+}
+function spoof(url) {
+    for (const headers of [
+        { "Content-Length": "5" }, { "Transfer-Encoding": "chunked" }, { Connection: "close" },
+        { "Keep-Alive": "timeout=1" }, { TE: "trailers" }, { Trailer: "Digest" },
+        { Upgrade: "h2c" }, { Expect: "100-continue" }, { "": "v" }, { "bad name": "v" },
+        { x: "a\rb" }, { x: "a\nb" }, { x: "a\0b" }, { x: "a\x01b" }, { x: "a\x7fb" }, { x: 1 }
+    ]) {
+        try { fetch(url, { headers }); return "sent " + JSON.stringify(headers); }
+        catch (e) { if (!(e instanceof TypeError)) return "unexpected: " + e.message; }
+    }
+    try { return "" + fetch(url, { headers: { Host: "other.example.test" } }).status; }
+    catch (e) { return "refused:" + (e.reason || e.message); }
+}
+export { label, save, sneak, upload, parts, spoof };"#;
 
 fn carrier(grants: &[&str]) -> (IbexAppCarrier, Arc<Recorded>) {
     let mut b = PlanBuilder::new(0, 0);
@@ -54,20 +128,32 @@ fn carrier(grants: &[&str]) -> (IbexAppCarrier, Arc<Recorded>) {
     b.source("label", &[], text);
     b.source("save", &[text], text);
     b.source("sneak", &[text], text);
+    b.source("upload", &[text], text);
+    b.source("parts", &[text], text);
+    b.source("spoof", &[text], text);
     let maybe = b.option(text);
     let none = b.constant(&Value::Option(None));
-    let slot = b.slot("saved", maybe, none);
-    let saved = b.mutation("saved", slot, text);
-    let save = b.str("save");
     let url = b.str("https://api.example.test/items");
-    let mut send = Asm::new();
-    send.op(exact_plan::Opcode::Str, &[exact_plan::asm::Arg::Str(url)])
-        .send(saved, save, 1);
-    let send = b.code(send);
-    b.action("persist", &[], &[], send);
+    // Leave `label` and `sneak` outside the set of operations an action sends.
+    for (mutation, name) in [
+        ("saved", "save"),
+        ("uploaded", "upload"),
+        ("sent", "parts"),
+        ("spoofed", "spoof"),
+    ] {
+        let slot = b.slot(mutation, maybe, none);
+        let target = b.mutation(mutation, slot, text);
+        let source = b.str(name);
+        let mut send = Asm::new();
+        send.op(exact_plan::Opcode::Str, &[exact_plan::asm::Arg::Str(url)])
+            .send(target, source, 1);
+        let send = b.code(send);
+        b.action(name, &[], &[], send);
+    }
     let plan = b.finish().unwrap();
     let range = SOURCE.rfind("export {").unwrap()..SOURCE.len();
-    let bindings = ["label", "save", "sneak"].map(|n| (n.to_owned(), n.to_owned()));
+    let bindings = ["label", "save", "sneak", "upload", "parts", "spoof"]
+        .map(|n| (n.to_owned(), n.to_owned()));
     let input = exact_js_ibex_compile::BundleInput::admit(SOURCE, range.clone(), &bindings)
         .unwrap()
         .with_http();
@@ -133,10 +219,10 @@ fn the_declared_operation_sends_exactly_one_request() {
         call(&mut carrier, "saved", "save", vec![other]),
         "refused:outside_grant"
     );
-    assert_eq!(
-        *transport.0.lock().unwrap(),
-        ["POST https://api.example.test/items"]
-    );
+    let seen = transport.0.lock().unwrap();
+    assert_eq!(seen.len(), 1);
+    assert_eq!(seen[0].method.as_str(), "POST");
+    assert_eq!(seen[0].url, "https://api.example.test/items");
 }
 
 /// The mutation keeps permission across a microtask. A direct call has no issued target.
@@ -171,6 +257,80 @@ fn a_module_without_fetch_grants_has_no_http_capability() {
     assert!(transport.0.lock().unwrap().is_empty());
 }
 
+/// The options form sends its method, headers and binary body unchanged, and reads the
+/// status, the response headers (by lowercase name) and a body that is not valid UTF-8.
+#[test]
+fn the_options_form_carries_headers_and_bytes_both_ways() {
+    let (mut carrier, transport) = carrier(&["net.fetch https://api.example.test"]);
+    let url = Value::str("https://api.example.test/blob");
+    let every: Vec<String> = every_byte().iter().map(u8::to_string).collect();
+    assert_eq!(
+        call(&mut carrier, "uploaded", "upload", vec![url]),
+        format!(
+            "201|application/octet-stream|abc, second|{}",
+            every.join(",")
+        )
+    );
+    let seen = transport.0.lock().unwrap();
+    let [req] = seen.as_slice() else {
+        panic!("{} requests", seen.len());
+    };
+    assert_eq!(req.method.as_str(), "PUT");
+    let headers = [
+        ("Authorization", "Bearer t"),
+        ("Content-Type", "application/octet-stream"),
+        ("x-trace", "abc"),
+        ("x-tab", "a\tb"),
+    ]
+    .map(|(n, v)| (n.to_owned(), v.to_owned()));
+    assert_eq!(req.headers, headers);
+    let sent: Vec<u8> = (0..4096u32).map(|i| (i * 31) as u8).collect();
+    assert_eq!(req.body, sent);
+}
+
+#[test]
+fn a_view_sends_only_the_selected_bytes() {
+    let (mut carrier, transport) = carrier(&["net.fetch https://api.example.test"]);
+    let url = Value::str("https://api.example.test/items");
+    assert_eq!(call(&mut carrier, "sent", "parts", vec![url]), "sent");
+    let seen = transport.0.lock().unwrap();
+    let bodies: Vec<_> = seen.iter().map(|req| req.body.as_slice()).collect();
+    assert_eq!(
+        bodies,
+        [
+            &[1, 128, 255, 4][..],
+            &[128, 255],
+            &[255],
+            "é".as_bytes(),
+            "語🌐".as_bytes(),
+            &[1, 128, 255, 4],
+            &[1, 128],
+            &[1, 128, 255],
+            &[1, 128, 255, 0],
+            &[],
+        ]
+    );
+}
+
+/// A header the transport owns is refused before any request leaves, as is an origin
+/// outside the grants in the options form.
+#[test]
+fn a_transport_header_and_an_ungranted_origin_send_nothing() {
+    let (mut carrier, transport) = carrier(&["net.fetch https://api.example.test"]);
+    let url = Value::str("https://api.example.test/items");
+    let refused = call(&mut carrier, "spoofed", "spoof", vec![url]);
+    assert!(
+        refused.starts_with("refused:") && refused.contains("host"),
+        "{refused}"
+    );
+    let other = Value::str("https://other.example.test/blob");
+    assert_eq!(
+        call(&mut carrier, "uploaded", "upload", vec![other]),
+        "refused:outside_grant"
+    );
+    assert!(transport.0.lock().unwrap().is_empty());
+}
+
 #[test]
 fn replaying_a_durable_send_never_issues_http() {
     let (mut carrier, transport) = carrier(&["net.fetch https://api.example.test"]);
@@ -191,33 +351,45 @@ fn replaying_a_durable_send_never_issues_http() {
 }
 
 #[test]
-fn the_request_body_must_fit_before_the_first_hop() {
+fn the_request_must_fit_before_the_first_hop() {
+    use exact_grants::policy::CarrierBudgetSpec;
+    use exact_js_ibex::capsec::DenialReason;
     use exact_js_ibex::capsec_carriers::ExactHttpCarrier;
     let mut policy = exact_grants::policy::AppGrantPolicy::empty();
     policy.app = exact_grants::GrantSet::parse("net.fetch https://api.example.test").unwrap();
+    policy.limits.insert(
+        "net.fetch".into(),
+        CarrierBudgetSpec {
+            max_request_bytes: Some(31),
+            ..Default::default()
+        },
+    );
     let session =
         exact_js_ibex::CapSecSession::new(Arc::new(policy.resolve(&Default::default()).unwrap()));
     let transport = Arc::new(Recorded::default());
     let carrier = ExactHttpCarrier::new(session, transport.clone());
-    let post = |bytes, limit| {
-        carrier.fetch_simple(
+    let url = "https://api.example.test/items";
+    let post = |bytes, limit| carrier.fetch_simple("app", url, "POST", vec![0; bytes], limit);
+    let upload = |bytes| {
+        carrier.fetch(
             "app",
-            "https://api.example.test/items",
+            url,
             "POST",
+            vec![("X".into(), "é".into())],
             vec![0; bytes],
-            limit,
+            30,
         )
     };
-    assert!(matches!(
-        post(31, 30),
-        Err(CarrierError::HeapBudgetExceeded(_))
-    ));
+    let heap = |result| assert!(matches!(result, Err(CarrierError::HeapBudgetExceeded(_))));
+    heap(post(31, 30));
+    heap(upload(28));
     assert_eq!(post(30, 30).unwrap().body, b"hello");
+    // Only one request byte remains. The name and value use three.
+    assert!(
+        matches!(upload(0), Err(CarrierError::Denied(d)) if d.reason == DenialReason::BudgetExhausted)
+    );
     assert_eq!(transport.0.lock().unwrap().len(), 1);
-    assert!(matches!(
-        post(1, 29),
-        Err(CarrierError::HeapBudgetExceeded(_))
-    ));
+    heap(post(1, 29));
 }
 
 #[test]

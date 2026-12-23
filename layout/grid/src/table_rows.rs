@@ -5,6 +5,7 @@
 use crate::no_std_prelude::*;
 use crate::table_columns::{fill, grow, part, share, Share, WHOLE};
 use crate::tracks::{unit, Track};
+use alloc::collections::BTreeMap;
 use core::ops::Range;
 use exact_layout::*;
 
@@ -35,6 +36,8 @@ pub(crate) struct TableRows {
     wide: Vec<(Range<usize>, i64)>,
     /// The first of `wide` still to apply. None have been before they are sorted.
     next: Option<usize>,
+    /// The heights of the cells before they fill their rows, in a table with a height.
+    pub contents: BTreeMap<NodeKey, LayoutUnit>,
     /// Whether the captions are part of the height to share out.
     captions_inside: bool,
 }

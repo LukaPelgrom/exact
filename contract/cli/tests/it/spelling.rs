@@ -2,12 +2,12 @@
 //! kinds — CSS's (bare), a browser's (its own prefix), or Exact's
 //! (`-exact-`) — and the old spellings are refused with their new ones.
 
+use crate::exact_runner::Kernel;
 use crate::exact_runner::{DataError, DataSource, Runner};
 use contract_lower::style_names::{RENAMED_TOKENS, STYLE_NAMES};
 use exact_kernel_style::corner::{CornerShape, KEYWORDS};
 use exact_kernel_style::style::env::ENV_NAMES;
 use exact_kernel_style::style::roles::{is_css_system, role};
-use crate::exact_runner::Kernel;
 use exact_kernel_style::COLOR_ROLES;
 use exact_motion::parse::EASING_FUNCTIONS;
 use exact_motion::{Keyframes, Property, Transitions};

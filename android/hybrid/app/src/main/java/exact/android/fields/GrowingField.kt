@@ -5,7 +5,6 @@ import android.text.Spannable
 import android.text.SpannableString
 import android.text.Spanned
 import android.text.style.LineHeightSpan
-import android.view.Gravity
 import android.view.View
 import kotlin.math.ceil
 import kotlin.math.roundToInt
@@ -158,7 +157,6 @@ internal class GrowingEditText(context: Context) : ExactFieldHost.ExactEditText(
     var appliedDensity: Float = 0f
     var appliedFontSize: Float = -1f
     var appliedTypeface: Long = -1L
-    var appliedTextAlign: Int = -1
     var savedFallbackLineSpacing: Boolean = true
     var savedElegantTextHeight: Boolean = false
     var tightLineHeightPx: Int = 0
@@ -287,7 +285,6 @@ internal fun syncGrowingField(
             growing.appliedDensity = 0f
             growing.appliedFontSize = -1f
             growing.appliedTypeface = -1L
-            growing.appliedTextAlign = -1
             growing.isFallbackLineSpacing = growing.savedFallbackLineSpacing
             growing.isElegantTextHeight = growing.savedElegantTextHeight
             growing.clearTightLineHeightSpan()
@@ -295,11 +292,6 @@ internal fun syncGrowingField(
             growing.setLineSpacing(0f, 1f)
             growing.isVerticalScrollBarEnabled = node.isFieldMultiline
             growing.overScrollMode = View.OVER_SCROLL_IF_CONTENT_SCROLLS
-            growing.gravity = if (node.isFieldMultiline) {
-                Gravity.TOP or Gravity.START
-            } else {
-                Gravity.CENTER_VERTICAL or Gravity.START
-            }
         }
         return
     }
@@ -319,16 +311,6 @@ internal fun syncGrowingField(
             setFallbackLineSpacing = { growing.isFallbackLineSpacing = it },
             setElegantTextHeight = { growing.isElegantTextHeight = it },
         )
-    }
-    val horiz = when (node.textAlign) {
-        1 -> Gravity.CENTER_HORIZONTAL
-        2 -> Gravity.END
-        else -> Gravity.START
-    }
-    val targetGravity = Gravity.TOP or horiz
-    if (!wasContentSized || growing.appliedTextAlign != node.textAlign || growing.gravity != targetGravity) {
-        growing.appliedTextAlign = node.textAlign
-        growing.gravity = targetGravity
     }
     val fSize = if (node.fontSize > 0f) node.fontSize else 14f
     val face = typefaceKey(node.fontFamily, if (node.fontWeight > 0) node.fontWeight else 400, node.italic)

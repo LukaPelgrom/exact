@@ -1043,6 +1043,7 @@ impl Native {
             Kind::Text => {
                 let text = label(gtk4::Align::Fill);
                 text.set_xalign(0.);
+                content::keep_measured(&text);
                 text.upcast()
             }
             Kind::Progress if c.state & state::VALUED != 0 => ProgressBar::new().upcast(),

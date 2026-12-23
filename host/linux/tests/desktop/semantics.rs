@@ -118,6 +118,27 @@ fn seeded_desktop_roles_keep_native_control_semantics() {
 
 #[gtk4::test]
 #[ignore = "requires a GTK display"]
+fn seeded_text_takes_the_size_the_engine_measured() {
+    use gtk4::Orientation::{Horizontal, Vertical};
+    let mut controls = directory();
+    let home = controls.iter_mut().find(|c| c.name == "Home").unwrap();
+    let (wide, tall) = (home.rect.w, home.rect.h);
+    let mut native = mount(home);
+    let label = native.widget.clone().downcast::<gtk4::Label>().unwrap();
+    for (w, h) in [(wide, tall), (wide / 2, tall + 20), (wide + 30, tall / 2)] {
+        (home.rect.w, home.rect.h) = (w, h);
+        native.apply(home, 0, &mut Default::default());
+        assert_eq!(label.measure(Horizontal, -1).1, w);
+        assert_eq!(label.measure(Vertical, w).1, h);
+        label.allocate(w, h, -1, None);
+        assert_eq!(label.layout().width(), w * pango::SCALE);
+        let spare = h - label.layout().pixel_size().1;
+        assert_eq!(label.layout_offsets().1, (spare / 2).max(0), "{h}");
+    }
+}
+
+#[gtk4::test]
+#[ignore = "requires a GTK display"]
 fn seeded_desktop_roles_reuse_clears_stale_semantics() {
     let mut controls = directory();
     let region = controls

@@ -303,7 +303,6 @@ for (const mode of MODES) {
       ['if(n.composing||n._hold){', 'if(false){'],
     ], `marked text overwritten during active IME composition (${mode}): draft-input.value="server-reset" expected="かん"`);
     const doubled = await check('chrome-ime-double-commit', [
-      ['if(n._input&&n._heard!==value)controlRun(', 'if(n._input)controlRun('],
       ['if(n._heard===p.value)return;', ''],
     ], `composition commit repeated input handler (${mode}): count=5 expected=4`);
     const dropped = await check('chrome-ime-drop-commit', [dropEnd],

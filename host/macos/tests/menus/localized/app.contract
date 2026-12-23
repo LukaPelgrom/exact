@@ -1,0 +1,22 @@
+routes nav:
+  home "/"
+
+component App:
+  state draft = "draft"
+  state marked = 0
+  action mark:
+    marked = marked + 1
+  action open:
+    openWindow("/", reuse=false)
+  view:
+    column navigationKey=`${top(nav).id}` width="100%" height="100%":
+      button -exact-menu="edit" aria-label="既読にする" aria-keyshortcuts="Meta+C" press=mark:
+        text "Mark"
+      button -exact-menu="menu(編集)" aria-label="記録" press=mark:
+        text "Record"
+      button -exact-menu="file" aria-label="Open" press=open testId="open":
+        text "Open"
+      button aria-label="構成" aria-keyshortcuts="Meta+," press=mark:
+        text "Configure"
+      textarea bind=draft testId="draft" aria-label="Draft" width=210 height=60
+      text `${marked}` testId="marked"

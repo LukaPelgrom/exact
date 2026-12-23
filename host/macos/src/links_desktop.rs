@@ -849,7 +849,7 @@ final class MacEditorWait {
 @MainActor private func macStandardEdit(_ event: NSEvent) -> NSMenuItem? {
   guard event.type == .keyDown, event.modifierFlags.contains(.command),
     let key = event.charactersIgnoringModifiers,
-    let menu = NSApp.mainMenu?.items.first(where: { $0.submenu?.title == "Edit" })?.submenu
+    let menu = NSApp.mainMenu?.items.first(where: { $0.identifier?.rawValue == "Edit" })?.submenu
   else { return nil }
   let flags = event.modifierFlags.intersection([.command, .option, .control])
   let equivalent = event.modifierFlags.contains(.shift) ? key.uppercased() : key.lowercased()

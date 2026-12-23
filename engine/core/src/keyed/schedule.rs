@@ -1,5 +1,23 @@
 //! Place a repeated child interval in a validated, acyclic declaration tree.
 use alloc::{collections::BTreeMap, vec, vec::Vec};
+
+/// The renderer recurses once per group below the interval parent.
+pub const MAX_KEYED_DEPTH: u16 = 128;
+
+/// Returns true on the first visit. A known count lets the first visit
+/// reserve the whole set. Pass zero when the walk discovers ids as it goes.
+#[inline]
+pub fn mark_visited(bits: &mut Vec<u64>, count: usize, id: usize) -> bool {
+    let word = id >> 6;
+    if word >= bits.len() {
+        bits.resize((word + 1).max(count.div_ceil(64)), 0);
+    }
+    let bit = 1u64 << (id & 63);
+    let fresh = bits[word] & bit == 0;
+    bits[word] |= bit;
+    fresh
+}
+
 #[derive(Clone, Copy)]
 pub struct Interval<I> {
     pub parent: I,
@@ -431,7 +449,7 @@ impl Topology {
         let mut stack = vec![(self.root, 0u16)];
         let mut visited_arms: Vec<u64> = Vec::new();
         while let Some((group, depth)) = stack.pop() {
-            if depth > 128 {
+            if depth > MAX_KEYED_DEPTH {
                 return Err(depth_err());
             }
             for &packed in self.children(group) {
@@ -446,14 +464,7 @@ impl Topology {
                     Site::Use(id) => {
                         let (def_arm, slot_arm) = use_arms(id);
                         for arm in [def_arm, slot_arm].into_iter().flatten() {
-                            let idx = arm as usize;
-                            let word = idx >> 6;
-                            if word >= visited_arms.len() {
-                                visited_arms.resize(word + 1, 0u64);
-                            }
-                            let bit = 1u64 << (idx & 63);
-                            if visited_arms[word] & bit == 0 {
-                                visited_arms[word] |= bit;
+                            if mark_visited(&mut visited_arms, 0, arm as usize) {
                                 stack.push((Group::Arm(arm), depth + 1));
                             }
                         }
@@ -489,43 +500,6 @@ impl Topology {
     }
 }
 
-#[test]
-fn equal_orders_keep_table_then_row_order_inside_the_interval() {
-    let root = Place {
-        arm: None,
-        parent: None,
-        order: 0,
-    };
-    let child = Place {
-        parent: Some(0),
-        order: 2,
-        ..root
-    };
-    let sibling = Place { order: 3, ..child };
-    let span = Interval::new(core::iter::once((child.parent, child.order))).unwrap();
-    let tree = Topology::with_uses(
-        span,
-        &[root, child, sibling, child],
-        &[child, child],
-        &[sibling, child],
-        &[child],
-        &[true, false],
-    )
-    .unwrap();
-    let unpacked: Vec<Site> = tree
-        .children(tree.root)
-        .iter()
-        .map(|s| s.unpack())
-        .collect();
-    assert!(matches!(
-        unpacked.as_slice(),
-        [
-            Site::Branch(1),
-            Site::Use(1),
-            Site::Slot(0),
-            Site::Node(1),
-            Site::Node(3)
-        ]
-    ));
-    assert!(tree.children(Group::Node(1)).is_empty());
-}
+#[cfg(test)]
+#[path = "schedule_tests.rs"]
+mod tests;

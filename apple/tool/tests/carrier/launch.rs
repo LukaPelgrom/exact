@@ -804,8 +804,8 @@ fn launch_races(
         "apple/swift/ApplierTake.swift",
         &[
             (
-                "  func take() {",
-                r#"  func take() {
+                "  func take(resizingDialog: Bool = false) {",
+                r#"  func take(resizingDialog: Bool = false) {
     if acknowledgement != nil && transport?.launch?.replyReady == true {
       logEvent(["event": "launch-held-ack"])
     }"#,

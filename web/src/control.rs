@@ -384,6 +384,7 @@ pub(crate) struct Hooks {
     textarea: bool,
     managed_textarea: bool,
     text_writer: bool,
+    typed_input: bool,
     unbound_text: bool,
     routed: bool,
     editable: bool,
@@ -547,6 +548,7 @@ impl Hooks {
             hooks.readers |= !node.handlers.is_empty();
             hooks.general_events |= events().any(|event| kind == 1 || event != Input);
             if kind == 2 {
+                hooks.typed_input |= props::has_prop(plan, site, PropId::Type);
                 hooks.text_rows = true;
                 hooks.text_multi |= node.handlers.len > 1;
                 hooks.change_only_text |= change && !input;
@@ -686,13 +688,13 @@ impl Hooks {
         self.shared_activation(adopting)
     }
 
-    fn editor_input(&self, before: &str, observed: &str) -> String {
+    fn editor_input(&self, observed: &str) -> String {
         if !self.text {
             return String::new();
         }
         let reader = pick(self.editable, "if(!n._input&&!n._change)return;");
         format!(
-            "{before}n.oninput=e=>{{{reader}{observed}\
+            "n.oninput=e=>{{{reader}{observed}\
              if(n.composing&&!e.isComposing)return finish(e);\
              if(typeof n._ending==='string'){{const end=n._ending;n._ending=false;if(n.value===end)return}}\
              return controlRun(n,e,n._input);}};"
@@ -721,10 +723,12 @@ impl Hooks {
         let prior_offer = self.tracks_prior_offer();
         // Only a bound change reader can owe a write while it holds an offer.
         let input_writes = text_offer && !mixed && !self.bound_change && !self.editable;
+        // These fields always settle on release, so there is no pending write to track.
+        let plain = self.ordinary_inputs_only();
         let hold = self.activates_early();
         #[rustfmt::skip]
-        let postpone = if input_writes && hold {
-            "if(n.composing||n._hold)return;"
+        let postpone = if (plain || input_writes) && hold {
+            "if(n.composing||n._hold){return}"
         } else if hold {
             "if(n.composing||n._hold){if(write)n._owed=true;return}"
         } else if text_offer || self.editable {
@@ -735,7 +739,7 @@ impl Hooks {
         let click = pick(self.click, "if(n._click)return;");
         let range = self.range_paint();
         let record = pick(self.range, "n._painted=value;");
-        let has_debt = !input_writes && (hold || text_offer || self.editable);
+        let has_debt = !input_writes && !plain && (hold || text_offer || self.editable);
         let clear_owed = pick(has_debt, "n._owed=false;");
         let invalidate = pick(self.range, "n._painted=undefined;");
         #[rustfmt::skip]
@@ -782,18 +786,14 @@ impl Hooks {
             let held = pick(!self.ordinary || hold, "&&!n._hold");
             format!("if({text_field}n._offer&&n._reading===undefined&&!n.composing{held})controlRetire(n);")
         });
-        let shape_arg = pick(mixed, ",shape");
-        let same_shape = pick(mixed, "&&!shape");
+        let (shape_arg, same_shape) = pick(mixed && !text_only, (",shape", "&&!shape"));
         let replay = pick(!self.ordinary && self.presses, "if(n._replay)return;");
         let publish_repair = if !self.ordinary
             && adopting
             && self.startup_restore
             && (self.checked || self.select)
         {
-            include_str!("control/quiet-publish.js")
-                .lines()
-                .map(str::trim)
-                .collect::<String>()
+            crate::events::compact_script(include_str!("control/quiet-publish.js"))
         } else {
             "controlRepair(n,true);".to_owned()
         };
@@ -816,7 +816,10 @@ impl Hooks {
             format!("if(input&&{text_field}!n._input&&n._change&&document.activeElement!==n){{controlOffer(n,null);const edit=n._edit,out={run};n._ended=edit;queueMicrotask(()=>{{if(n._ended===edit)n._ended=undefined;}});return out;}}")
         });
         let hold_in_run = if hold && self.ordinary {
-            format!("if(n._hold&&!e._early){{if(e.isComposing){{n.composing=true;n._hold=false;}}else{{n._hold=false;{}}}}}", pick(self.change, "if(e.type==='change')n._owed=false;"))
+            format!(
+                "if(n._hold&&!e._early){{n._hold=false;if(e.isComposing)n.composing=true;{}}}",
+                pick(self.change, "else if(e.type==='change')n._owed=false;")
+            )
         } else if hold {
             let owed = pick(!input_writes, "else if(e.type==='change')n._owed=false;");
             format!("if(n._hold&&n._hold!==snapshot&&!(n.composing&&n._heard===n.value)){{if(document.hidden)return 'Dropped';n._hold=false;if(e.isComposing)n.composing=true;{owed}}}")
@@ -856,12 +859,11 @@ impl Hooks {
                 ("disabled", pick(self.select_default, "n.disabled&&n.model===undefined?0:")),
                 ("shown", shown),
         ])).transpose()?.unwrap_or_default();
-        let before = pick(self.ordinary, "n.onbeforeinput=()=>{n._ending=false;};");
         let observed = pick(
             !self.ordinary && self.routed && self.presses,
             OBSERVED_INPUT,
         );
-        let editor_input = self.editor_input(before, observed);
+        let editor_input = self.editor_input(observed);
         let prior = pick(prior_offer, "n._before=n.value;n._prior=n._offer;");
         let clear_prior = pick(prior_offer, "n._prior=null;");
         let change_payload = pick(
@@ -873,14 +875,14 @@ impl Hooks {
             "if(n._change&&!n._input&&value===n._before&&!n._retired&&r.contains(n))controlOffer(n,n._prior);n._prior=null;",
         );
         let commit = optional(self.text, || {
+            // controlRun reads the value and skips a duplicate while the field is composing.
+            if plain {
+                return "controlRun(n,e);".to_owned();
+            }
             format!("const value=n.value;if(n._input&&n._heard!==value{change_payload})controlRun(n,e,n._input,{{value}});{restore_prior}")
         });
         let retire = pick(text_offer, "if(value!==n.model)controlRetire(n);");
-        // With no offer to retire and no unread field to test, both arms repair.
-        let plain_debt = self.ordinary && has_debt && self.text && !text_offer && !self.editable;
-        let debt = if plain_debt {
-            "n._owed=false;".to_owned()
-        } else if has_debt {
+        let debt = if has_debt {
             let otherwise = pick(self.text, "else{");
             format!("if(n._owed){{n._owed=false;{retire}controlRepair(n);}}{otherwise}")
         } else {
@@ -889,10 +891,16 @@ impl Hooks {
         let read = pick(self.editable, "if(n._input||n._change)");
         let awaited = pick(prior_offer, "if(!n._offer||n._input)");
         let settle = optional(self.text, || {
-            let end = pick(has_debt && !plain_debt, "}");
+            let end = pick(has_debt, "}");
             format!("{read}{awaited}controlRepair(n);{end}")
         });
-        let end_mark = pick(self.text, "n._ending=n.value;");
+        // Only a completed composition can leave a trailing input to suppress.
+        // Install the reset once, when the field first needs it.
+        let end_mark = match (self.text, self.ordinary) {
+            (true, true) => "n._ending=n.value;n.onbeforeinput??=()=>{n._ending=false;};",
+            (true, false) => "n._ending=n.value;",
+            (false, _) => "",
+        };
         let hold_clear = pick(hold, "n._hold=false;");
         let release_retire = pick(
             text_offer,
@@ -930,9 +938,9 @@ impl Hooks {
             };
             format!("function controlSettle(n,value){{const owed=n._owed;n._owed=false;if(owed&&value!==n.model)controlRetire(n);{settle}}}\
                      function controlRelease(n){{if(n._hold{}){{n._hold=false;controlSettle(n,n._offer?.value);}}}}", pick(live_helper, "&&controlLive(n)"))
-        } else if plain_debt {
+        } else if plain && hold {
             format!(
-                "function controlRelease(n){{if(!n._hold{})return;n._hold=false;n._owed=false;controlRepair(n);}}",
+                "function controlRelease(n){{if(!n._hold{})return;n._hold=false;controlRepair(n);}}",
                 pick(self.removable, "||n._retired||!r.contains(n)")
             )
         } else if hold {
@@ -945,6 +953,7 @@ impl Hooks {
         };
         #[rustfmt::skip]
         let editor = (self.text || self.editable).then(|| compact_parts(include_str!("control/editor.js"), &[
+            ("paste", include_str!("control/paste.js")),
             ("editor-input", &editor_input),
             ("ime", self.retire_ime(!self.ordinary && adopting)),
             ("start-live", &start_live),
@@ -976,7 +985,7 @@ impl Hooks {
         #[rustfmt::skip]
         let script = [
             pick(self.range_reader, include_str!("range-number.js")),
-            &self.text_writer_script(),
+            &self.text_writer_script()?,
             &choices,
             pick(live_helper, "function controlLive(n){return !n._retired&&n.isConnected&&r.contains(n);}"),
             &editor,
@@ -1270,7 +1279,12 @@ impl Hooks {
             let early = self.ordinary && self.activates_early();
             let open = if early { early_read } else { "" };
             let close = pick(early, "}");
-            format!("{choices}const value={value};{open}if({bound}(node.model!==value||{shape}))controlPublish(node,value,{shape});{bind}{close}{clear_bounds}")
+            let publish = if self.text_reader_only() {
+                format!("if({bound}node.model!==value)controlPublish(node,value);")
+            } else {
+                format!("if({bound}(node.model!==value||{shape}))controlPublish(node,value,{shape});")
+            };
+            format!("{choices}const value={value};{open}{publish}{bind}{close}{clear_bounds}")
         } else {
             format!("{choices}const value={value};{before}{early_read}{draft}if({bound}{changed})controlPublish(node,value{argument});{after}{clear_bounds}")
         };

@@ -25,6 +25,47 @@ use url::Url;
 
 const MAX_REDIRECT_HOPS: usize = 10;
 
+/// Only the transport can set the authority, framing and connection fields.
+const TRANSPORT_HEADERS: [&str; 9] = [
+    "connection",
+    "content-length",
+    "expect",
+    "host",
+    "keep-alive",
+    "te",
+    "trailer",
+    "transfer-encoding",
+    "upgrade",
+];
+
+fn header_bytes(headers: &[(String, String)]) -> usize {
+    headers.iter().fold(0usize, |n, (k, v)| {
+        n.saturating_add(k.len()).saturating_add(v.len())
+    })
+}
+
+/// RFC 9110 §5.1 and §5.5.
+fn check_request_headers(headers: &[(String, String)]) -> Result<(), CarrierError> {
+    for (name, value) in headers {
+        let token = !name.is_empty()
+            && name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b));
+        if !token || value.bytes().any(|b| b.is_ascii_control() && b != b'\t') {
+            return Err(CarrierError::InvalidInput(format!(
+                "invalid request header {name:?}"
+            )));
+        }
+        let lower = name.to_ascii_lowercase();
+        if TRANSPORT_HEADERS.contains(&lower.as_str()) {
+            return Err(CarrierError::InvalidInput(format!(
+                "the transport sets the `{lower}` header"
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// Error returned by CapSec carriers (either structured capability denial or transport/bounds error).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CarrierError {
@@ -281,6 +322,7 @@ impl ExactHttpCarrier {
             self.session.emit_denial(&denial);
             return Err(CarrierError::Denied(denial));
         }
+        check_request_headers(&headers)?;
         let mut current_url = url.to_string();
         let mut current_method = HttpMethod::parse(method_str).ok_or_else(|| {
             CarrierError::InvalidInput(format!("unsupported HTTP method `{method_str}`"))
@@ -298,7 +340,15 @@ impl ExactHttpCarrier {
                 }
             }
 
-            let req_bytes = current_body.len() as u64;
+            let size = current_body
+                .len()
+                .saturating_add(header_bytes(&current_headers));
+            if size > vm_heap_headroom {
+                return Err(CarrierError::HeapBudgetExceeded(
+                    "request exceeds VM heap headroom".into(),
+                ));
+            }
+            let req_bytes = size as u64;
             let op = Operation::FetchMethod {
                 origin: current_origin.clone(),
                 method: current_method,
@@ -381,10 +431,7 @@ impl ExactHttpCarrier {
                 .map_err(CarrierError::Denied)?;
             let resp = resp?;
             // Enforce the minimum even for in-memory transports with no delegate.
-            let head = resp.headers.iter().fold(3usize, |n, (k, v)| {
-                n.saturating_add(k.len()).saturating_add(v.len())
-            });
-            reserve(head)?;
+            reserve(header_bytes(&resp.headers).saturating_add(3))?;
             let body = read_response(
                 &self.session,
                 &lease,
@@ -432,11 +479,6 @@ impl ExactHttpCarrier {
         body: Vec<u8>,
         vm_heap_headroom: usize,
     ) -> Result<HttpResponse, CarrierError> {
-        if body.len() > vm_heap_headroom {
-            return Err(CarrierError::HeapBudgetExceeded(
-                "request exceeds VM heap headroom".into(),
-            ));
-        }
         self.fetch(principal, url, method, Vec::new(), body, vm_heap_headroom)
     }
 

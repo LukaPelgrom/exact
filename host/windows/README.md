@@ -1,7 +1,13 @@
-# Windows desktop preview
+# The Windows desktop host
 
-The Win32 host runs a compiled Contract plan in one resizable window. It uses
-the shared engine and defaults to the CPU painter. The Windows x64 developer toolchain and this
+To develop an app for Windows, use `exact check windows`, `exact dev windows` and
+`exact build windows` ([guide](../../docs/site/pages/platforms/windows.md),
+[LLP 1271](../../llp/1271-windows-as-an-app-target.research.md)). Those commands copy a
+prebuilt program from [`app/`](app). [`api/`](api) decides which apps it accepts.
+
+This page covers the library under that program, and the executables that are each
+built for one app. The host runs a compiled Contract plan in one resizable window. It
+uses the shared engine and defaults to the CPU painter. The Windows x64 developer toolchain and this
 app host have separate release criteria.
 
 For remote checks, [reuse one SSH connection](../../llp/1197.001-reusing-ssh-for-windows-tests.research.md)
@@ -9,10 +15,11 @@ for the build, tests and file transfers. Wait on Windows. Interactive
 tests need the signed-in desktop and run one at a time. Record
 [private desktop and foreground results separately](../../llp/1197-the-windows-host-in-exact3.rfc.md#d7-native-windows-msvc-ci-by-capability-class-and-m3-platform-order).
 
-## Build an app from source
+## Open one compiled plan
 
-From `apps/hello` in the checkout that built the CLI, use Windows x64
-MSVC with the Windows SDK and Cargo dependencies cached locally.
+The checkout's own Hello builds differently, into one executable. From `apps/hello`
+in the checkout that built the CLI, use Windows x64 MSVC with the Windows SDK and
+Cargo dependencies cached locally.
 
 ```powershell
 exact build windows --plan --json
@@ -23,17 +30,17 @@ exact build windows
 Copy just `Hello.exe` to run it elsewhere. It contains the compiled plan.
 Use `--out DIR` to choose another output directory. The executable is
 unsigned and for local development only. A blocked plan lists prerequisites
-and builds nothing. Installed toolchains and release builds remain blocked.
+and builds nothing. Installed toolchains and release builds of Hello remain blocked.
 
-For a plain preview of another app with the Contract compiler and
-the Windows runner, run these commands in your app directory.
+For a plain preview of a compiled plan with the Contract compiler and
+the small runner, run these commands in your app directory.
 
 ```powershell
 contract build app.contract --target windows -o app.plan
 exact-windows app.plan
 ```
 
-Apps with native integrations or TypeScript need their own host.
+These apps call Windows directly, so each has its own executable.
 Each guide below includes the build command.
 
 | App | Edit the interface | Edit the logic |

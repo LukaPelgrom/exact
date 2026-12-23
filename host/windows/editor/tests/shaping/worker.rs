@@ -5,7 +5,7 @@ use windows::Win32::UI::WindowsAndMessaging::HWND_MESSAGE;
 #[test]
 fn seeded_undo_during_cancellation_requires_a_new_reply() -> Result<()> {
     let factory: IDWriteFactory = unsafe { DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)? };
-    let format = super::field_format(&factory)?;
+    let format = Format::plain(super::field_format(&factory)?);
     let text = Rope::from_str("A");
     let key = Key {
         revision: 1,
@@ -166,7 +166,7 @@ fn seeded_decorated_worker_keeps_native_font_runs() -> Result<()> {
     use windows_core::Interface;
 
     let factory: IDWriteFactory = unsafe { DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)? };
-    let format = format(&factory, 1.)?;
+    let format = Format::plain(format(&factory, 1.)?);
     let target = exact_windows_editor::tsf::Line::software_target()?;
     let brush = unsafe { target.CreateSolidColorBrush(&Default::default(), None)? };
     let stop = Arc::new(AtomicBool::new(false));
@@ -241,7 +241,7 @@ fn seeded_shared_paragraph_still_checks_its_styles() -> Result<()> {
         },
         number: 0,
         text: source.line(0).into(),
-        format: super::field_format(&factory)?,
+        format: Format::plain(super::field_format(&factory)?),
         effects: None,
     };
     let mut next = request.clone();

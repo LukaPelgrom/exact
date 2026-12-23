@@ -24,4 +24,12 @@ public final class ViewTreeObserver {
             l.onGlobalLayout();
         }
     }
+
+    private final java.util.ArrayList<Runnable> frameCommits = new java.util.ArrayList<>();
+    public void registerFrameCommitCallback(Runnable callback) { frameCommits.add(callback); }
+    public void dispatchFrameCommitForTest() {
+        java.util.List<Runnable> commits = new java.util.ArrayList<>(frameCommits);
+        frameCommits.clear();
+        for (Runnable commit : commits) commit.run();
+    }
 }

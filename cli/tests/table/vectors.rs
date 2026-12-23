@@ -265,7 +265,7 @@ theme
             br#"{"app":{"id":"org.example.palette","name":"Palette"}}"#.as_slice(),
         ),
     ];
-    for host in ["ios", "macos", "android", "linux", "web"] {
+    for host in ["ios", "macos", "android", "linux", "windows", "web"] {
         let (report, _) = run(&format!("exact check {host}"), files);
         assert_eq!(report.exit_code, 0, "{host}: {:?}", report.findings);
     }

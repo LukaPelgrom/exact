@@ -16,9 +16,7 @@ pub(crate) enum Seed {
     /// A scroll is judged by the visits of every tab in one order, and not by the selected
     /// tab's stack.
     FlatTabs,
-    /// A plan with no tab reads its route declarations to learn that it has none.
-    ScannedRoutes,
-    /// A scroll against a waiting change projects the live scene though one was kept.
+    /// Project coverage already known from the published or cached scene.
     RepeatedCoverage,
     /// A scroll reads nothing of the rows a waiting change moves.
     BlindCoverage,

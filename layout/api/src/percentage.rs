@@ -146,6 +146,10 @@ impl AuthoredPercentage {
     }
 
     pub(crate) fn against(self, basis: LayoutUnit) -> LayoutUnit {
+        const WHOLE: AuthoredPercentage = AuthoredPercentage::from_parts(1, 0);
+        if self == WHOLE {
+            return basis;
+        }
         let raw = i128::from(basis.raw()) * i128::from(self.coefficient());
         let raw = if raw == 0 {
             0

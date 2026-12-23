@@ -69,6 +69,9 @@ pub(super) fn gradient(
 
 pub fn plan_uses_foreground_blur(plan: &Plan) -> bool {
     let clear = |value: Value| {
+        if matches!(value, Value::Option(None)) || super::unsets(StyleId::Filter as u16, &value) {
+            return Some(());
+        }
         let filters = FilterList::parse(value.as_str()?)?;
         (foreground_blur_radius(&filters) == Some(0.)).then_some(())
     };

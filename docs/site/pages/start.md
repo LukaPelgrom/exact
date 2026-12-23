@@ -26,7 +26,7 @@ Build one feature at a time. After each one:
 
 At the end, run `exact fmt --canonical`, then `exact check <platform>` for each of `web`, `ios`, `macos`, `android` and `linux` that the app runs on. On macOS or Linux, rerun `exact test` and `exact verify`. Report what each command printed and explain any claim that `exact verify` lists as false or unknown.
 
-Show me the files to edit and how to open the app on each platform. Use `exact dev` for the web, iOS, macOS and Linux. For Android, Windows and the terminal, follow the platform guides at https://exact.expo.dev/docs/platforms.md.
+Show me the files to edit and how to open the app on each platform. Use `exact dev` for the web, iOS, macOS, Linux and Windows. For Android and the terminal, follow the platform guides at https://exact.expo.dev/docs/platforms.md.
 ```
 
 ## Install Exact
@@ -71,7 +71,7 @@ For the web, [create an app](#create-an-app) now. For other platforms, follow th
 | [macOS](platforms/macos.md) | A Mac with Apple silicon | Xcode |
 | [Android](platforms/android.md) | A Mac or Linux computer | JDK 17 or later, the Android SDK and NDK, Kotlin and the Rust target `aarch64-linux-android` |
 | [Linux](platforms/linux.md) | Linux x86-64 | GTK 4.14 development files, and the Linux presenters from the clone |
-| [Windows](platforms/windows.md) | Windows x64 | The Visual Studio C++ build tools, and `contract` and `exact-windows` from the clone |
+| [Windows](platforms/windows.md) | Windows x64 | The Visual Studio C++ build tools, and the Windows programs from the clone |
 | [Terminal](platforms/terminal.md) | A Mac or Linux computer | `exact-tui-build` and `exact-tui-stub` from the clone |
 
 From the clone, add the Rust targets for the platforms you plan to use. To add both the iOS Simulator and Android targets, run the following command.
@@ -149,7 +149,7 @@ Run `exact dev` in the app's directory. It builds the app, serves the web build 
 | `?` | List the keys. |
 | `q` | Quit. |
 
-To start on one platform, name it. Use `exact dev web` for the browser or `exact dev ios` for the iOS Simulator. Use `exact dev macos` or `exact dev linux` to open a native desktop window. Android, Windows and the terminal have their own commands in their guides.
+To start on one platform, name it. Use `exact dev web` for the browser or `exact dev ios` for the iOS Simulator. Use `exact dev macos`, `exact dev linux` or `exact dev windows` to open a native desktop window. Android and the terminal have their own commands in their guides.
 
 ## Edit, check and test
 
@@ -198,10 +198,10 @@ In `app.contract`, change `Hello world` to `Hello Exact`. Check the new greeting
 | macOS | `exact build macos` | An app bundle in `.exact/build/macos/` |
 | Android | `exact build android --profile app-drop` | `.exact/build/android/app.apk`, to install with `adb install -r` |
 | Linux | `exact build linux` | An executable in `target/exact-linux/build/`, and a Debian package with `--release` |
-| Windows | `contract build app.contract --target windows -o app.plan` | A plan that `exact-windows` opens |
+| Windows | `exact build windows` | A folder with the app's program in `target/exact-windows/build/`, and a zip of it with `--release` |
 | Terminal | `exact tui build terminal.contract app.ts -o my-app` | One executable, after you [write the terminal view and data function](platforms/terminal.md#write-a-terminal-app) |
 
-The [iOS](platforms/ios.md), [Android](platforms/android.md), [macOS](platforms/macos.md) and [Linux](platforms/linux.md) guides cover release builds.
+The [iOS](platforms/ios.md), [Android](platforms/android.md), [macOS](platforms/macos.md), [Linux](platforms/linux.md) and [Windows](platforms/windows.md) guides cover release builds.
 
 See the [command reference](../../@main/cli/REFERENCE.md) or run `exact help build` to look up build options.
 

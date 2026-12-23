@@ -1,5 +1,6 @@
 //! Component argument capture and entry shared by ordinary and tabbed renders.
 use super::*;
+use exact_core::keyed::schedule::mark_visited;
 
 /// The frame holds the component's values. Only the outlet needs its caller's children.
 #[derive(Clone, Copy, Default)]
@@ -181,9 +182,7 @@ impl Forest {
         while let Some(group) = stack.pop() {
             match group {
                 Group::Node(id) if p.node(NodesId(id)).bindings.iter().any(&test) => return true,
-                Group::Arm(id) if !store::mark_bit(&mut seen, p.arms.len(), id as usize) => {
-                    continue
-                }
+                Group::Arm(id) if !mark_visited(&mut seen, p.arms.len(), id as usize) => continue,
                 _ => {}
             }
             for child in self.tree.children(group) {

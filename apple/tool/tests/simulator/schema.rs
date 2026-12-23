@@ -332,6 +332,7 @@ pub fn operations() -> Vec<Operation> {
         route: _,
         modal_group: _,
         column: _,
+        presented_stack: _,
     } = Entry::default();
     for action in [
         "push", "pop", "replace", "same-url", "pending", "realise", "inherit", "outlet", "order",
@@ -367,6 +368,7 @@ pub fn operations() -> Vec<Operation> {
                                 100
                             },
                             order: 1,
+                            presented_stack: u32::from(action == "same-url"),
                             ..Default::default()
                         },
                         if action == "same-url" {

@@ -115,7 +115,7 @@ pub fn default_value_for_type(schema: &ModuleSchema, ty: &TypeRef) -> Json {
         TypeRef::Bool => Json::Bool(false),
         TypeRef::Int { min, .. } => json!(min.unwrap_or(0)),
         TypeRef::Float { min, .. } => json!(min.unwrap_or(0.0)),
-        TypeRef::String { .. } => Json::String(String::new()),
+        TypeRef::Id { .. } | TypeRef::String { .. } => Json::String(String::new()),
         TypeRef::Bytes { .. } => Json::Array(vec![]),
         TypeRef::Option { .. } => Json::Null,
         TypeRef::List { .. } => Json::Array(vec![]),

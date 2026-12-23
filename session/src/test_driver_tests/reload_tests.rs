@@ -75,7 +75,7 @@ test "at the limit":
   expect state draft == "{full}"
 "#
     );
-    std::fs::write(dir.0.join("app.contract"), source).unwrap();
+    std::fs::write(dir.0.join("app.contract"), &source).unwrap();
     let out = exact_test(&dir.0, "app.contract");
     assert_eq!(out.text, "6 tests, 5 failed", "{:?}", out.findings);
     let rows = failures(&out);
@@ -85,6 +85,9 @@ test "at the limit":
         .enumerate()
     {
         let error = &rows[i].1[0];
+        let at = out.findings[i].range.as_ref().unwrap();
+        assert_eq!(&source[at.start..at.end], "stored", "{error}");
+        assert_eq!(at.line, 9 + 2 * i);
         assert!(
             error.contains("stored") && error.contains(reason),
             "{error}"
@@ -108,15 +111,13 @@ pub(super) fn single_test_reload(app: &Path, items: &str, build: crate::cli::App
     let plan = crate::startup::ordinary(app, mode).unwrap();
     let mut uncached = SuitePlan::new(plan, true, Some(build));
     uncached.build.cache = None;
-    let error = run_case(
-        (app, app),
-        crate::built_carrier(),
-        &tests[0],
-        mode,
-        Some(&uncached),
-        |_, _| Ok(()),
-    )
+    let (at, error) = TestApp {
+        suite: Some(&uncached),
+        ..TestApp::new(app, &crate::built_carrier())
+    }
+    .run(&tests[0], mode, |_, _| Ok(()))
     .unwrap_err();
+    assert_eq!(at.line, 4);
     assert!(error.contains("missing items.ts"), "{error}");
 
     std::fs::write(app.join("items.ts"), items).unwrap();

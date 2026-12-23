@@ -10,8 +10,9 @@ fn entriesOf(c: Chain) -> ChainEntry[] = match c.entries { case some(list) => li
 fn related(c: Chain, kind: string) -> ChainEntry? = entriesOf(c).filter(e => match e.relation { case some(r) => r == kind, case none => false }).at(0)
 fn relationTop(c: Chain, kind: string) -> number = match related(c, kind) { case some(e) => raw(e), case none => -2 }
 fn relationY(c: Chain, kind: string) -> number = match related(c, kind) { case some(e) => match e.frame { case some(f) => f.y, case none => -1 }, case none => -2 }
+fn presenterHeight(c: Chain) -> number = match related(c, "presenter") { case some(e) => match e.frame { case some(f) => f.height, case none => -1 }, case none => -2 }
 fn firstTop(c: Chain) -> number = match c.entries { case some(es) => match es.at(0) { case some(e) => raw(e), case none => -2 }, case none => -3 }
-fn sheetTops(c: Chain) -> string = `${round(firstTop(c))},${round(relationTop(c, "presenter"))},${round(relationTop(c, "session"))}`
+fn sheetReading(c: Chain) -> string = `${round(firstTop(c))},${round(relationTop(c, "presenter"))},${round(relationTop(c, "session"))},${round(relationY(c, "screen"))},${round(relationY(c, "session"))},${round(presenterHeight(c))}`
 routes nav:
   home "/":
     compose "/compose" modal:
@@ -24,7 +25,7 @@ component App:
   state saved = ""
   action choose(i: number):
     picks = picks + `/${i}`
-    saved = sheetTops(chain)
+    saved = sheetReading(chain)
   action zoom(factor: number):
     setPageZoom(factor)
   action compose:
@@ -60,4 +61,4 @@ component App:
             button "Larger" press=zoom(1.25) testId="larger"
             button "Smaller" press=zoom(0.5) testId="smaller"
             button "Reset" press=zoom(1) testId="reset"
-            text `${sheetTops(chain)},${round(relationTop(chain, "window"))},${round(relationTop(chain, "window-content"))},${round(relationTop(chain, "screen"))},${round(relationY(chain, "presenter"))},${round(relationY(chain, "session"))}` testId="nested-chain"
+            text `${sheetReading(chain)},${round(relationTop(chain, "window"))},${round(relationTop(chain, "window-content"))},${round(relationTop(chain, "screen"))},${round(relationY(chain, "presenter"))}` testId="nested-chain"

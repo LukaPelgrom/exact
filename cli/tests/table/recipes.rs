@@ -1,10 +1,7 @@
 //! Compile the same examples as the guide tests through each named target's
 //! presenter or web publisher. A syntax check alone accepts a sequence clock.
-#[path = "../../../contract/cli/tests/it/docs/examples.rs"]
-mod examples;
-
+use super::examples::{self, Block};
 use super::Scratch;
-use examples::Block;
 use std::fs;
 use std::path::Path;
 

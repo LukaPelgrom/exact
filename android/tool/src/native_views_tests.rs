@@ -96,7 +96,7 @@ fn resolves_two_namespaces_without_parsing_kotlin_and_only_grants_selected_permi
         let dir = app.join("modules").join(slug);
         std::fs::create_dir_all(dir.join("android")).unwrap();
         std::fs::write(dir.join("module.contract"),
-            "module:\n  async read(z: string, a: number) -> unit\n  async unused() -> number\n  present open() -> string\n  stream live: string lossless(3)\n  stream newest: string latest-value\n  view meter-box:\n    prop label: string\n").unwrap();
+            "module:\n  async read(z: string, a: number) -> unit\n  async unused() -> number\n  async verify(key: Id<Meter>) -> Id<Meter>\n  present open() -> string\n  stream live: string lossless(3)\n  stream newest: string latest-value\n  view meter-box:\n    prop label: string\n").unwrap();
         std::fs::write(
             dir.join("android/Meter.kt"),
             format!(
@@ -156,6 +156,10 @@ component App:
     assert!(read("calls.kt")
         .contains(r#""local/two/open" -> setOf<String>("android.permission.CAMERA")"#));
     assert!(body.contains("`unused`(context)"));
+    let verify = body.split_once("\"verify\" -> {").unwrap().1;
+    assert!(verify.contains("val a0: String = args.text()"));
+    assert!(verify.contains("val value: String = exact.local.one.`verify`(context, a0)"));
+    assert!(verify.contains("out.text(value)"));
     assert!(body.contains("`live`(context)"));
     assert!(body.contains("emit(out.finish(), true)"));
     assert!(body.contains("emit(out.finish(), false)"));

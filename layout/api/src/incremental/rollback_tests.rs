@@ -686,3 +686,115 @@ fn refused_burst_keeps_the_committed_free_list() {
     while job.rollback_txn(&mut Budget::new(1)).is_none() {}
     assert_eq!(job.state_text(), before);
 }
+
+/// The kept yes answers follow a box through every change of its style, its leaf and its place,
+/// and through the undoing of a turn.
+#[test]
+fn kept_style_answers_follow_every_change_and_its_undoing() {
+    let plain = BoxStyle {
+        display: Display::Flex,
+        position: Position::Relative,
+        ..Default::default()
+    };
+    let edit = |f: fn(&mut BoxStyle)| {
+        let mut style = plain.clone();
+        f(&mut style);
+        style
+    };
+    let stretch = LengthValue::Keyword(SizeKeyword::Stretch);
+    let content = LengthValue::Keyword(SizeKeyword::MinContent);
+    let mut styles = vec![
+        edit(|s| s.display = Display::Block),
+        edit(|s| s.position = Position::Absolute),
+        edit(|s| s.inset[0] = LengthValue::Px(3.)),
+        edit(|s| s.order = 1),
+        edit(|s| s.float = FloatSide::Left),
+        edit(|s| s.writing.direction = Direction::Rtl),
+        edit(|s| s.writing.mode = WritingMode::VerticalRl),
+        edit(|s| s.flex_wrap = FlexWrap::WrapReverse),
+        edit(|s| s.block = Some(Box::default())),
+        edit(|s| s.flex_basis = LengthValue::Keyword(SizeKeyword::Content)),
+        edit(|s| {
+            s.overflow = [Overflow::Scroll; 2];
+            s.scrollbar_gutter.right = LayoutUnit::from_raw(960);
+        }),
+        edit(|s| {
+            s.overflow = [Overflow::Scroll; 2];
+            s.align_items = AlignItems::Baseline;
+        }),
+    ];
+    for axis in 0..2 {
+        for value in [stretch, content] {
+            for field in 0..3 {
+                let mut style = plain.clone();
+                let sizes = [&mut style.size, &mut style.min_size, &mut style.max_size];
+                sizes.into_iter().nth(field).unwrap()[axis] = value;
+                styles.push(style);
+            }
+        }
+    }
+    let mut tree = SimpleTree::default();
+    let root = tree.insert(None, plain.clone());
+    let boxes: Vec<_> = (styles.iter())
+        .map(|_| tree.insert(Some(root), plain.clone()))
+        .collect();
+    let mut job = LayoutReleases::default().into_job(
+        1,
+        1,
+        tree,
+        SolverRegistry::new(|_, _| unreachable!("no box is laid out")),
+    );
+    let both = SubtreeHints::NODE_SIMPLE_FLEX | SubtreeHints::NODE_PLAIN_ITEM;
+    let check = |job: &LayoutSession, k: NodeKey, step: &str| {
+        let info = job.tree().node_info(k);
+        let style = info.style;
+        let kept = info.hints.node_flags & both;
+        let measured = [both, SubtreeHints::NODE_PLAIN_ITEM][usize::from(info.has_leaf)];
+        assert_eq!(kept, style.cold_flex_flags() & measured, "{step}");
+        // Reading the answers compares each kept one with the style.
+        assert_eq!(info.is_simple_flex(), style.is_simple_flex(), "{step}");
+        assert_eq!(info.is_plain_item(), style.is_plain_item(), "{step}");
+        kept
+    };
+    let leaf = || -> Option<alloc::rc::Rc<dyn MeasureLeaf>> {
+        let metrics = LeafMetrics::fixed([Default::default(); 2]);
+        Some(alloc::rc::Rc::new(metrics))
+    };
+    for (&k, style) in boxes.iter().zip(&styles) {
+        assert_eq!(check(&job, k, "inserted"), both);
+        job.begin_txn();
+        job.txn_set_style(k, style.clone());
+        let kept = check(&job, k, "restyled");
+        assert!(kept != both || style.inset != plain.inset);
+        job.txn_set_leaf(k, leaf());
+        check(&job, k, "measured");
+        job.txn_set_style(k, plain.clone());
+        check(&job, k, "restyled while measured");
+        job.txn_set_style(k, style.clone());
+        job.txn_set_leaf(k, None);
+        check(&job, k, "no longer measured");
+        job.txn_reparent(k, boxes[usize::from(k == boxes[0])], 0);
+        check(&job, k, "moved");
+        let inserted = job.txn_insert(Some(root), style.clone());
+        check(&job, inserted, "inserted with the style");
+        while job.rollback_txn(&mut Budget::new(1)).is_none() {}
+        assert_eq!(check(&job, k, "undone"), both);
+    }
+}
+
+/// Allocators keep freed blocks of up to about a kilobyte at hand. A larger future costs each
+/// turn, a text edit's too, a search of the heap and a merge back into it.
+#[cfg(target_pointer_width = "64")]
+#[test]
+fn the_future_of_a_turn_stays_within_a_small_block() {
+    let mut job = LayoutReleases::default().into_job(
+        1,
+        1,
+        SimpleTree::default(),
+        SolverRegistry::new(|_, _| unreachable!("the future is not polled")),
+    );
+    let slices = LayoutCheckpoints::default();
+    let task = job.txn_revalidate_roots(&[], &slices);
+    let size = core::mem::size_of_val(&*task);
+    assert!(size <= 1032, "{size} bytes");
+}

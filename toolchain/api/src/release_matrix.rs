@@ -154,10 +154,10 @@ pub fn plan_host_target(
             _=>Err(Refusal::new("setup.linux-requires-x64","Linux alpha builds require a Linux x86-64 machine with GTK 4")),
         },
         ReleasePlatform::Windows => match host {
-            Target::WindowsX64 => Ok(HostBuildMode::LocalNoPlatformSdk),
+            Target::WindowsX64 => Ok(HostBuildMode::LocalStampPrebuiltHost),
             _ => Err(Refusal::new(
-                "setup.windows-requires-msvc",
-                "Windows builds require an x86_64-pc-windows-msvc host (conditional on LLP 1197 W1/W2)",
+                "setup.windows-requires-x64",
+                "Running and building need Windows on x64. `exact check windows` works on any computer.",
             )),
         },
     }

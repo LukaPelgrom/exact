@@ -13,6 +13,9 @@ mod guards;
 mod sheets;
 pub(super) use guards::check_route_guards;
 pub use guards::{external_conflict, external_link, host_serves, under_prefix};
+#[path = "routes_params.rs"]
+mod params;
+pub(super) use params::{check_params, mistyped_rows, MISTYPED};
 #[path = "routes_pages.rs"]
 mod pages;
 pub(super) use pages::pages_source;

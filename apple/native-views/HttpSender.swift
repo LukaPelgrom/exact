@@ -22,7 +22,7 @@ private final class HttpHop: NSObject, URLSessionDataDelegate, @unchecked Sendab
   }
 
   func start(head: [String], body: Data) -> URLSessionDataTask? {
-    guard (3...4).contains(head.count), let url = URL(string: head[0]),
+    guard head.count >= 3, head.count % 2 == 1, let url = URL(string: head[0]),
       let port = Int(head[2])
     else {
       _ = send(3, 0, Data("malformed request".utf8))
@@ -41,7 +41,9 @@ private final class HttpHop: NSObject, URLSessionDataDelegate, @unchecked Sendab
     }
     var request = URLRequest(url: url)
     request.httpMethod = head[1]
-    if head.count == 4 { request.setValue(head[3], forHTTPHeaderField: "Host") }
+    for i in stride(from: 3, to: head.count, by: 2) {
+      request.addValue(head[i + 1], forHTTPHeaderField: head[i])
+    }
     if !body.isEmpty { request.httpBody = body }
     let session = URLSession(configuration: config, delegate: self, delegateQueue: nil)
     let task = session.dataTask(with: request)
@@ -62,16 +64,23 @@ private final class HttpHop: NSObject, URLSessionDataDelegate, @unchecked Sendab
   ) {
     guard let http = response as? HTTPURLResponse else { return completionHandler(.cancel) }
     var bytes = 3
-    var location = ""
-    for (key, field) in http.allHeaderFields {
-      guard let name = key as? String, let value = field as? String else {
+    let fields = http.allHeaderFields
+    for (key, field) in fields {
+      guard let name = key as? String, let value = field as? String,
+        !name.utf8.contains(10), !value.utf8.contains(10)
+      else {
         return completionHandler(.cancel)
       }
       bytes += name.utf8.count + value.utf8.count
-      if name.caseInsensitiveCompare("Location") == .orderedSame { location = value }
     }
     guard event(out, 4, 0, nil, bytes) else { return completionHandler(.cancel) }
-    let text = Data(location.utf8)
+    var text = Data(capacity: bytes + fields.count * 2)
+    for case (let name as String, let value as String) in fields {
+      if !text.isEmpty { text.append(10) }
+      text.append(contentsOf: name.utf8)
+      text.append(10)
+      text.append(contentsOf: value.utf8)
+    }
     completionHandler(send(0, UInt16(clamping: http.statusCode), text) ? .allow : .cancel)
   }
 

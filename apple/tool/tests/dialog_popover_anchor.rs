@@ -31,8 +31,6 @@ fn repo_root() -> PathBuf {
 
 struct SimulatorLease {
     udid: String,
-    booted_by_us: bool,
-    created_by_us: bool,
     _guard: std::sync::MutexGuard<'static, ()>,
 }
 
@@ -40,14 +38,9 @@ static SIM_MUTEX: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 impl Drop for SimulatorLease {
     fn drop(&mut self) {
-        if self.booted_by_us || self.created_by_us {
+        for command in ["shutdown", "delete"] {
             let _ = Command::new("xcrun")
-                .args(["simctl", "shutdown", &self.udid])
-                .output();
-        }
-        if self.created_by_us {
-            let _ = Command::new("xcrun")
-                .args(["simctl", "delete", &self.udid])
+                .args(["simctl", command, &self.udid])
                 .output();
         }
     }
@@ -120,8 +113,6 @@ fn create_ephemeral_simulator(name: &str) -> exact_apple_tool::Result<Option<Sim
     let udid = String::from_utf8_lossy(&created.stdout).trim().to_owned();
     let lease = SimulatorLease {
         udid: udid.clone(),
-        booted_by_us: true,
-        created_by_us: true,
         _guard: guard,
     };
     let boot = Command::new("xcrun")
@@ -137,101 +128,6 @@ fn create_ephemeral_simulator(name: &str) -> exact_apple_tool::Result<Option<Sim
         )
         .into());
     }
-    let ready = Command::new("xcrun")
-        .args(["simctl", "bootstatus", &udid, "-b"])
-        .output()
-        .map_err(|e| format!("simctl bootstatus: {e}"))?;
-    if !ready.status.success() {
-        return Err(format!(
-            "simctl bootstatus failed: {}",
-            String::from_utf8_lossy(&ready.stderr)
-        )
-        .into());
-    }
-    Ok(Some(lease))
-}
-
-fn acquire_simulator() -> exact_apple_tool::Result<Option<SimulatorLease>> {
-    let guard = SIM_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
-    let out = Command::new("xcrun")
-        .args(["simctl", "list", "devices", "available", "-j"])
-        .output()
-        .map_err(|e| format!("simctl list devices: {e}"))?;
-    if !out.status.success() {
-        return Err(format!(
-            "simctl list devices failed: {}",
-            String::from_utf8_lossy(&out.stderr)
-        )
-        .into());
-    }
-    let json: serde_json::Value =
-        serde_json::from_slice(&out.stdout).map_err(|e| format!("parse devices: {e}"))?;
-    let devices = json
-        .get("devices")
-        .and_then(|v| v.as_object())
-        .ok_or("missing devices map")?;
-    let mut runtimes: Vec<(&String, &serde_json::Value)> = devices
-        .iter()
-        .filter(|(rt, _)| rt.contains("iOS"))
-        .collect();
-    runtimes.sort_by(|a, b| b.0.cmp(a.0));
-    let mut fallback: Option<String> = None;
-    for (_, list) in runtimes {
-        let Some(arr) = list.as_array() else {
-            continue;
-        };
-        for dev in arr {
-            if !dev
-                .get("isAvailable")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false)
-            {
-                continue;
-            }
-            let Some(udid) = dev.get("udid").and_then(|v| v.as_str()) else {
-                continue;
-            };
-            let state = dev.get("state").and_then(|v| v.as_str()).unwrap_or("");
-            let name = dev.get("name").and_then(|v| v.as_str()).unwrap_or("");
-            if state == "Booted" {
-                return Ok(Some(SimulatorLease {
-                    udid: udid.to_owned(),
-                    booted_by_us: false,
-                    created_by_us: false,
-                    _guard: guard,
-                }));
-            }
-            if fallback.is_none() && (name.contains("iPhone") || name.contains("iPad")) {
-                fallback = Some(udid.to_owned());
-            }
-        }
-    }
-    let Some(udid) = fallback else {
-        drop(guard);
-        return create_ephemeral_simulator(&format!(
-            "dialog-popover-anchor-{}",
-            std::process::id()
-        ));
-    };
-    let boot = Command::new("xcrun")
-        .args(["simctl", "boot", &udid])
-        .output()
-        .map_err(|e| format!("simctl boot: {e}"))?;
-    let already_booted = String::from_utf8_lossy(&boot.stderr)
-        .contains("Unable to boot device in current state: Booted");
-    if !boot.status.success() && !already_booted {
-        return Err(format!(
-            "simctl boot failed: {}",
-            String::from_utf8_lossy(&boot.stderr)
-        )
-        .into());
-    }
-    let lease = SimulatorLease {
-        udid: udid.clone(),
-        booted_by_us: !already_booted,
-        created_by_us: false,
-        _guard: guard,
-    };
     let ready = Command::new("xcrun")
         .args(["simctl", "bootstatus", &udid, "-b"])
         .output()
@@ -297,11 +193,15 @@ fn compile_swift(files: &[&Path], out_bin: &Path) {
     );
 }
 
-const ALERT_ANCHOR_HARNESS: &str = r##"
+const DIALOG_TYPES: &str = r##"
 import Foundation
 import UIKit
 
-enum SceneTable: UInt32 { case dialog = 1, dialogpart = 2, invocation = 3 }
+enum SceneTable: UInt32 { case dialog = 1, dialogpart = 2, invocation = 3, paint = 4 }
+struct ExactScenePaint {
+  var background_light: UInt32 = 0
+  var background_dark: UInt32 = 0
+}
 enum SceneKind: UInt32 { case box = 1, text = 2, button = 3, field = 4 }
 enum SceneFlag { static let disabled: UInt32 = 1 << 0 }
 enum SceneNativeEvent: UInt32 { case activate = 1, close = 2, requestclose = 3 }
@@ -309,8 +209,10 @@ struct ExactSceneHeader { var session: UInt64 = 1; var revision: UInt64 = 1; var
 struct ExactSceneTarget { var revision: UInt64 = 1; var node: UInt32 = 1; var generation: UInt32 = 1 }
 struct NativeTarget { var target: ExactSceneTarget }
 struct ExactSceneNode {
+  var frame: CGRect { CGRect(x: 0, y: 0, width: CGFloat(width), height: CGFloat(height)) }
   var node: UInt32 = 0; var generation: UInt32 = 1; var kind: UInt32 = 1; var flags: UInt32 = 0
-  var width: Float = 200; var height: Float = 160
+  var width: Float
+  var height: Float
 }
 struct ExactSceneDialog { var node: UInt32 = 0; var kind: UInt32 = 0; var commanded: UInt32 = 1; var closedby: UInt32 = 1; var has_detents: UInt32 = 0; var grabber: UInt32 = 0 }
 struct ExactSceneDialogPart { var node: UInt32 = 0; var owner: UInt32 = 0; var part: UInt32 = 0; var style: UInt32 = 0 }
@@ -323,7 +225,10 @@ func exact_snapshot_side_text(_ r: UnsafeRawPointer?, _ t: UInt32, _ k: UInt64, 
   return nil
 }
 func exact_session_native_decision(_ s: UnsafeMutableRawPointer?, _ o: UnsafeMutablePointer<ExactSceneNativeDecision>?) -> Bool { false }
-func stringBytes(_ read: (UnsafeMutablePointer<Int>) -> UnsafePointer<UInt8>?) -> String { "Options" }
+"##;
+
+const ALERT_ANCHOR_HARNESS: &str = r##"
+func stringBytes(_ read: (UnsafeMutablePointer<Int>) -> UnsafePointer<UInt8>?) -> String { "medium large" }
 
 final class Snapshot {
   let raw = UnsafeMutableRawPointer.allocate(byteCount: 1, alignment: 1)
@@ -349,7 +254,7 @@ final class Snapshot {
     switch table {
     case .dialog: return dialogs[id] as? T
     case .dialogpart: return parts[id] as? T
-    case .invocation: return nil
+    case .invocation, .paint: return nil
     }
   }
 }
@@ -583,6 +488,23 @@ struct DialogPopoverAnchorMain {
       "popover centered fallback must clear permittedArrowDirections"
     )
 
+    check(popVC.preferredContentSize == CGSize(width: 200, height: 160), "initial fixed size")
+    snap.dialogs[6] = ExactSceneDialog(node: 6, kind: 3, has_detents: 1, grabber: 1)
+    guard let adaptive = dialogs.make(6),
+      let sheet = adaptive.popoverPresentationController?.adaptiveSheetPresentationController
+    else {
+      check(false, "missing adaptive sheet")
+      return
+    }
+    check(
+      sheet.detents.map(\.identifier) == [.medium, .large] && sheet.prefersGrabberVisible,
+      "adaptive popover must install the requested sheet heights and grabber"
+    )
+    check(
+      adaptive.preferredContentSize != CGSize(width: 200, height: 160),
+      "adaptive popover must leave sizing to UIKit"
+    )
+
     // 4. PageSheet (kind == 1) keeps systemBackground and must not configure popover sourceView.
     guard let pageVC = dialogs.make(4) else {
       check(false, "expected UIViewController for kind 1")
@@ -596,6 +518,8 @@ struct DialogPopoverAnchorMain {
       pageVC.popoverPresentationController?.sourceView == nil,
       "kind 1 (.pageSheet) must not set popoverPresentationController.sourceView"
     )
+
+    check(pageVC.preferredContentSize == CGSize(width: 200, height: 160), "initial page size")
 
     // 5. Showing popover (kind == 3) with visible invoker 99 binds sourceItem and syncs preferredContentSize.
     dialogs.refresh(replaced: [])
@@ -769,7 +693,7 @@ fn dialog_alert_skips_popover_and_action_sheet_uses_safe_anchor_with_w1_seed() {
     )
     .unwrap();
     fs::write(&dialogs_path, &dialogs_src).unwrap();
-    fs::write(&harness_path, ALERT_ANCHOR_HARNESS).unwrap();
+    fs::write(&harness_path, [DIALOG_TYPES, ALERT_ANCHOR_HARNESS].concat()).unwrap();
 
     // Verify Dialogs.swift never attaches popoverPresentationController to `.alert` (`r.kind == 0`),
     // and never passes `host.bounds` as a popover `sourceRect`.
@@ -782,7 +706,7 @@ fn dialog_alert_skips_popover_and_action_sheet_uses_safe_anchor_with_w1_seed() {
         "Dialogs.swift must never anchor popovers to full host.bounds"
     );
 
-    let seeds: [(&str, String, &str); 8] = [
+    let seeds: [(&str, String, &str); 9] = [
         (
             "sheet",
             dialogs_src.replacen(
@@ -811,10 +735,15 @@ fn dialog_alert_skips_popover_and_action_sheet_uses_safe_anchor_with_w1_seed() {
             "popover must leave container backgroundColor nil",
         ),
         (
+            "adaptive",
+            dialogs_src.replacen("if row.kind == 3 && row.has_detents == 0 {", "if row.kind == 3 {", 1),
+            "adaptive popover must install the requested sheet heights and grabber",
+        ),
+        (
             "refresh-size",
             dialogs_src.replacen(
-                "      } else if let controller = controllers[id], let r = row(id), r.kind == 3, !fresh,\n        reframed.contains(id), !controller.isBeingDismissed\n      {\n        updatePreferredSize(controller, id, in: s)\n      }",
-                "      }",
+                "configure(panel, r, resized: reframed.contains(id))",
+                "configure(panel, r, resized: false)",
                 1,
             ),
             "refresh(reframed:) must update popover preferredContentSize",
@@ -822,8 +751,8 @@ fn dialog_alert_skips_popover_and_action_sheet_uses_safe_anchor_with_w1_seed() {
         (
             "show-size",
             dialogs_src.replacen(
-                "    if dialog?.kind == 3, let s = host.snapshot {\n      updatePreferredSize(controller, id, in: s)\n    }\n",
-                "",
+                "configure(panel, dialog, resized: dialog.kind == 3)",
+                "configure(panel, dialog, resized: false)",
                 1,
             ),
             "show() must sync popover preferredContentSize",
@@ -878,7 +807,10 @@ fn dialog_alert_skips_popover_and_action_sheet_uses_safe_anchor_with_w1_seed() {
         }
     });
 
-    let Some(sim) = acquire_simulator().expect("simulator setup failed") else {
+    let Some(sim) =
+        create_ephemeral_simulator(&format!("dialog-popover-anchor-{}", std::process::id()))
+            .expect("simulator setup failed")
+    else {
         eprintln!("no simulator runtime; verified compilation only");
         return;
     };
@@ -908,31 +840,6 @@ fn dialog_alert_skips_popover_and_action_sheet_uses_safe_anchor_with_w1_seed() {
 }
 
 const ALERT_POPOVER_LIFECYCLE_HARNESS: &str = r##"
-import Foundation
-import UIKit
-
-enum SceneTable: UInt32 { case dialog = 1, dialogpart = 2, invocation = 3 }
-enum SceneKind: UInt32 { case box = 1, text = 2, button = 3, field = 4 }
-enum SceneFlag { static let disabled: UInt32 = 1 << 0 }
-enum SceneNativeEvent: UInt32 { case activate = 1, close = 2, requestclose = 3 }
-struct ExactSceneHeader { var session: UInt64 = 1; var revision: UInt64 = 1; var generation: UInt64 = 1 }
-struct ExactSceneTarget { var revision: UInt64 = 1; var node: UInt32 = 1; var generation: UInt32 = 1 }
-struct NativeTarget { var target: ExactSceneTarget }
-struct ExactSceneNode {
-  var node: UInt32 = 0; var generation: UInt32 = 1; var kind: UInt32 = 1; var flags: UInt32 = 0
-  var width: Float = 260; var height: Float = 140
-}
-struct ExactSceneDialog { var node: UInt32 = 0; var kind: UInt32 = 0; var commanded: UInt32 = 1; var closedby: UInt32 = 1; var has_detents: UInt32 = 0; var grabber: UInt32 = 0 }
-struct ExactSceneDialogPart { var node: UInt32 = 0; var owner: UInt32 = 0; var part: UInt32 = 0; var style: UInt32 = 0 }
-struct ExactSceneInvocation { var target: UInt32 = 0; var command: UInt32 = 0 }
-struct ExactSceneNativeDecision { var request: UInt64 = 0; var node: UInt32 = 0; var generation: UInt32 = 0; var allowed: UInt32 = 0 }
-final class SceneContent: UIView { weak var host: SessionView? }
-
-func exact_snapshot_side_text(_ r: UnsafeRawPointer?, _ t: UInt32, _ k: UInt64, _ n: UnsafeMutablePointer<Int>?) -> UnsafePointer<UInt8>? {
-  n?.pointee = 0
-  return nil
-}
-func exact_session_native_decision(_ s: UnsafeMutableRawPointer?, _ o: UnsafeMutablePointer<ExactSceneNativeDecision>?) -> Bool { false }
 func stringBytes(_ read: (UnsafeMutablePointer<Int>) -> UnsafePointer<UInt8>?) -> String { "Notice" }
 
 final class Snapshot {
@@ -1240,7 +1147,11 @@ fn alert_animation_and_popover_lifecycle_with_w1_seeds() -> exact_apple_tool::Re
         applier_helpers::extract_applier_animation_helpers(&applier_src),
     )
     .unwrap();
-    fs::write(&harness_path, ALERT_POPOVER_LIFECYCLE_HARNESS).unwrap();
+    fs::write(
+        &harness_path,
+        [DIALOG_TYPES, ALERT_POPOVER_LIFECYCLE_HARNESS].concat(),
+    )
+    .unwrap();
 
     let anim_off_seed = dialogs_src.replacen(
         "        owner.present(alert, animated: animate) { [weak alert] in\n",
@@ -1252,22 +1163,18 @@ fn alert_animation_and_popover_lifecycle_with_w1_seeds() -> exact_apple_tool::Re
         "      withAnimationsEnabled(true) {\n        owner.present(alert, animated: true) { [weak alert] in\n",
         1,
     );
-    let delegate_s1 = dialogs_src.replacen(
-        "    if !(controller is UIAlertController) {\n      controller.presentationController?.delegate = self\n    }\n",
-        "",
-        1,
-    );
+    // Move the same delegate installation past UIKit's adaptation decision.
+    let delegate = "        panel.presentationController?.delegate = self\n";
+    let after_present = "      presented[id] = (nextSeq, presentedTarget)\n";
+    let without_delegate = dialogs_src.replacen(delegate, "", 1);
     assert_ne!(
-        delegate_s1, dialogs_src,
+        without_delegate, dialogs_src,
         "W1 pre-present delegate seed missed"
     );
-    let delegate_seed = delegate_s1.replacen(
-        "      reportStack()\n      if !fromQueue && !pendingShowOrder.isEmpty { retryPendingShows() }\n",
-        "      reportStack()\n      if !(controller is UIAlertController) { controller.presentationController?.delegate = self }\n      if !fromQueue && !pendingShowOrder.isEmpty { retryPendingShows() }\n",
-        1,
-    );
+    let delegate_seed =
+        without_delegate.replacen(after_present, &format!("{after_present}      if let panel = controller as? ContentController, panel.modalPresentationStyle != .overFullScreen {{\n{delegate}      }}\n"), 1);
     assert_ne!(
-        delegate_seed, delegate_s1,
+        delegate_seed, without_delegate,
         "W1 post-present delegate seed missed"
     );
     let mask_seed = dialogs_src.replacen(

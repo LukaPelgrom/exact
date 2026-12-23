@@ -1,0 +1,32 @@
+routes nav:
+  home "/" render=client:
+    item "/items/:id" render=request
+
+type Reply = {
+  value: string,
+}
+
+source greeting() -> Reply:
+  url "https://answers.example/greeting"
+source item(id: string) -> Reply:
+  url "https://answers.example/item/{id}"
+
+component App:
+  derive route = top(nav)
+  resource hello = greeting() as shape Reply else empty()
+  resource one = item(route.params.id) when route.name == "item" as shape Reply else empty()
+  state count = 0
+  action more:
+    count = count + 1
+  action follow(url: string):
+    nav = go(nav, url)
+  view:
+    main navigationKey=`${top(nav).id}` navigate=follow:
+      text hello.value testId="greeting"
+      text one.value testId="item"
+      link href="/" testId="home":
+        text "Home"
+      link href="/items/7" testId="open":
+        text "Item 7"
+      button press=more testId="count":
+        text `${count}`

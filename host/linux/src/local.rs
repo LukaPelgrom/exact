@@ -1,41 +1,41 @@
 //! A single, versioned, exclusive resource bound by the app (LLP 1231.000 D4).
-use crate::Http;
+use crate::{record::Record, Http};
 use exact_engine_api::Reply;
-use exact_linux_api::{App, Binding, Row};
-use exact_store_api::{Batch, Durability, Operation, Store, StoreDirectory};
-use exact_store_sqlite::{Sqlite, SqliteDirectory};
+use exact_linux_api::{Binding, Row};
 use serde_json::{json, Value};
-use std::path::Path;
 
-const KEY: &[u8] = b"local-resource";
 pub struct Local {
-    db: Sqlite,
+    record: Box<dyn Record>,
     schema: String,
     url: String,
     rows: Vec<Row>,
 }
 
-fn commit(db: &mut Sqlite, schema: &str, rows: &[Row]) -> Result<(), String> {
-    let bytes = serde_json::to_vec(&json!({"format":1,"schema":schema,"rows":rows}))
-        .map_err(|e| e.to_string())?;
-    let batch = Batch::new([Operation::Put(KEY.into(), bytes)]).map_err(|e| e.to_string())?;
-    db.commit(&batch, Durability::Strict)
-        .map_err(|e| e.to_string())
+fn commit(record: &mut dyn Record, schema: &str, rows: &[Row]) -> Result<(), String> {
+    let bytes = serde_json::to_vec(&json!({"format":1,"schema":schema,"rows":rows}));
+    record.write(&bytes.map_err(|e| e.to_string())?)
 }
 
 impl Local {
-    pub fn launch(app: &App) -> Result<Self, String> {
+    #[cfg(all(target_os = "linux", feature = "local"))]
+    pub fn launch(app: &exact_linux_api::App) -> Result<Self, String> {
         let root = crate::desktop::data_dir(app)?;
         Self::open(&root, app.binding.clone().ok_or("missing Linux binding")?)
             .map_err(|e| format!("could not open {}: {e}", root.display()))
     }
 
-    pub fn open(dir: &Path, binding: Binding) -> Result<Self, String> {
+    #[cfg(all(target_os = "linux", feature = "local"))]
+    pub fn open(dir: &std::path::Path, binding: Binding) -> Result<Self, String> {
+        let entry = crate::record::database::Entry::open(dir, b"local-resource")?;
+        Self::over(Box::new(entry), binding)
+    }
+
+    /// Serve the rows that `record` holds, or the seed when it holds none.
+    pub fn over(mut record: Box<dyn Record>, binding: Binding) -> Result<Self, String> {
         let schema = binding.fingerprint();
         let Binding { url, mut rows, .. } = binding;
         let ids = |rows: &[Row]| rows.iter().map(|r| r.id).collect::<Vec<_>>();
-        let mut db = SqliteDirectory.open(dir, 1).map_err(|e| e.to_string())?;
-        if let Some(bytes) = db.get(KEY).map_err(|e| e.to_string())? {
+        if let Some(bytes) = record.read()? {
             let data: Value = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
             let saved: Vec<Row> =
                 serde_json::from_value(data["rows"].clone()).map_err(|e| e.to_string())?;
@@ -44,10 +44,10 @@ impl Local {
             }
             rows = saved;
         } else {
-            commit(&mut db, &schema, &rows)?;
+            commit(&mut *record, &schema, &rows)?;
         }
         Ok(Self {
-            db,
+            record,
             schema,
             url,
             rows,
@@ -92,7 +92,7 @@ impl Http for Local {
                 }
                 let mut next = self.rows.clone();
                 next[index].title = title.into();
-                if commit(&mut self.db, &self.schema, &next).is_err() {
+                if commit(&mut *self.record, &self.schema, &next).is_err() {
                     return response(507, Value::Null);
                 }
                 self.rows = next;

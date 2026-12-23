@@ -93,7 +93,7 @@ private fun hitVirtualNode(
     nativeViewsEnabled: Boolean = false,
 ): Int {
     val hostId = AccessibilityNodeProvider.HOST_VIEW_ID
-    if (node.isCovered || (node.isDialogRoot && !allowDialogRoot) || node.isAxHidden || node.id == hiddenReorderRowId) {
+    if ((NATIVE_CONTROLS && node.nativeControl) || node.isCovered || (node.isDialogRoot && !allowDialogRoot) || node.isAxHidden || node.id == hiddenReorderRowId) {
         return hostId
     }
     if (node.inert && !hasActiveModal) return hostId

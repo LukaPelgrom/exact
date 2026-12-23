@@ -114,6 +114,7 @@ const PLACES: &[(&str, Place, &[&str])] = &[
             "column_record",
             "lanes_record",
             "natural_flag",
+            "natural_flag_pair",
             "prev_child_at",
         ],
     ),

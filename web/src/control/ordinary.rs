@@ -39,6 +39,11 @@ impl Hooks {
             self.text && self.change,
             "else if(n._change){n._edit=(n._edit||0)+1;p.edit=n._edit;controlOffer(n,p);}",
         );
+        let opening_edit = if self.change {
+            "(r._ed.type==='input'||r._ed.type==='change'&&n._change)"
+        } else {
+            "r._ed.type==='input'"
+        };
         let bound_val = pick(self.unbound_text, "value!==undefined&&");
         let persisted = when(self.persisted_text);
         let reload = persisted("const edited=r._draftEdits?.();");
@@ -68,7 +73,7 @@ impl Hooks {
                  if({restored}cur===cold){{if({bound_val}cur!==value)controlRepair(n,true);continue;}}\
                  {editable_guard}\
                  {unread}\
-                 const seen=cur===value||r._ed?.target===n&&(r._ed.type==='input'||r._ed.type==='change'&&n._change);\
+                 const seen=cur===value||r._ed?.target===n&&{opening_edit};\
                  if(n===active){{n._hold=true;n.addEventListener('keyup',e=>{{if(!e.isComposing)controlRelease(n);}});n.addEventListener('blur',()=>controlRelease(n));if(!seen){{{focused}{hold_offer}}}continue;}}\
                  if(seen)continue;\
                  deliveries.push({queued});\

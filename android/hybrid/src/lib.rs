@@ -96,6 +96,14 @@ const _: () = assert!(
         && exact_scene::flag::IMAGELAZY == NODE_WIRE_FLAGS_MASK + 1
 );
 
+/// Marks a tab list that platform tabs can replace. On other nodes, only a read-only field sets it.
+pub const FLAG_TAB_BAR: u32 = exact_scene::flag::FIELDREADONLY;
+const _: () = assert!(FLAG_TAB_BAR == 1 << 9);
+
+/// The page already leaves room for the marked list. Only an editable field sets it elsewhere.
+pub const FLAG_TAB_SLOT: u32 = exact_scene::flag::FIELDEDITABLE;
+const _: () = assert!(FLAG_TAB_SLOT == 1 << 8);
+
 /// Wire flag bit (`1 << 17`, repurposing `AUTHOREDINERT`, which travels in `inert: u8`)
 /// forwarding `exact_scene::flag::FIELDBARE` onto Android `SceneNode.flags`.
 pub const FLAG_FIELD_BARE: u32 = 1 << 17;

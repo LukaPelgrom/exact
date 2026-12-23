@@ -155,8 +155,9 @@ reason = "A host's measurement states its ratio as a float. A ratio equal to the
 
 ["layout/api/src/natural.rs"]
 class = "distribution"
-reason = "The flex factors are tested against zero and one, and an authored percentage against 100%, to find an item that keeps its size or fills its column."
+reason = "The flex factors are tested against zero and one, and an authored percentage against 100%, to find an item that keeps its size or fills its column. A margin in percent is tested for its sign."
 "fills_column" = "comparison 1, constant 1, field 1"
+"has_negative_margin" = "local 1, comparison 1, constant 1"
 "is_full_height" = "constant 1"
 "keeps_item_full" = "comparison 1, constant 1, field 1"
 "natural_height_column_item" = "comparison 2, constant 2, field 2"
@@ -328,9 +329,8 @@ reason = "Independent children have a zero grow factor and zero margins, both re
 
 ["layout/flex/src/intrinsic.rs"]
 class = "distribution"
-reason = "The flex factors are tested against zero to decide which items a container sizes by, and an authored margin to find a negative one; no share is computed from a float."
+reason = "The flex factors are tested against zero to decide which items a container sizes by; no share is computed from a float."
 "accumulate" = "comparison 2, constant 2, field 2"
-"has_negative_margin" = "local 1, comparison 1, constant 1"
 "simple_flex_intrinsic" = "comparison 2, constant 2, field 2"
 
 ["layout/flex/src/item.rs"]
@@ -341,7 +341,7 @@ reason = "The flex factors are copied from computed style into the item that dis
 ["layout/flex/src/layout.rs"]
 class = "distribution"
 reason = "An item's flex factors are tested against zero and one before measuring."
-"measure_base" = "comparison 2, constant 2, field 2"
+"measure_base" = "comparison 4, constant 4, field 4"
 "step" = "comparison 4, constant 4, field 4"
 
 ["layout/flex/src/simple_inline.rs"]

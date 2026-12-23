@@ -146,3 +146,18 @@ impl Snapshot {
         Ok(parents)
     }
 }
+
+#[test]
+fn another_tabs_modal_leaves_the_selected_stack_in_reach_of_both_passes() {
+    let sheet = Entry::new(1, 2, 1, 0, Presentation::Sheet as u32, 1, 1, 0);
+    let mut shown = Entry::new(2, 3, 1, 1, Presentation::Push as u32, 2, 0, 0);
+    shown.presented_stack = 1;
+    let mut scene = Snapshot::default();
+    for entry in [sheet, shown] {
+        scene.sides.entries.insert(entry.visit, (entry, String::new()));
+    }
+    for pass in [Snapshot::cover, Snapshot::cover_reference] {
+        pass(&mut scene);
+        assert!(scene.covered.contains(&2) && !scene.covered.contains(&3));
+    }
+}

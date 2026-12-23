@@ -365,7 +365,7 @@ final class MacMenuHost: NSObject, NSMenuDelegate {
     // Only a command with a shortcut can take one from a standard item.
     var standard: [NSMenuItem] = []
     if projectedItems.contains(where: { $0.chord != nil }) {
-      let edit = mainMenu.items.first { $0.submenu?.title == "Edit" }
+      let edit = mainMenu.items.first { $0.identifier?.rawValue == "Edit" }
       standard = [mainMenu.items.first, edit].flatMap { $0?.submenu?.items ?? [] }
     }
     let sections = Dictionary(grouping: projectedItems, by: \.menuTitle)
@@ -377,8 +377,11 @@ final class MacMenuHost: NSObject, NSMenuDelegate {
       let shared =
         title.isEmpty
         ? mainMenu.items.first?.submenu
-        : mainMenu.items.dropFirst().first { $0.submenu?.title == title }?.submenu
-      let submenu = shared ?? NSMenu(title: title)
+        : mainMenu.items.dropFirst().first { $0.identifier?.rawValue == title }?.submenu
+      let position = Self.menuPositions[title]
+      let label = position == nil ? title : macMenuTitle(title)
+      let topItem = shared == nil ? macMenuSection(title, title: label) : nil
+      guard let submenu = shared ?? topItem?.submenu else { continue }
       var index = 0
       func insert(_ item: NSMenuItem) {
         submenu.insertItem(item, at: index)
@@ -419,11 +422,9 @@ final class MacMenuHost: NSObject, NSMenuDelegate {
         insert(item)
       }
       if title.isEmpty && index < submenu.numberOfItems { insert(.separator()) }
-      if shared != nil { continue }
-      let topItem = NSMenuItem(title: title, action: nil, keyEquivalent: "")
-      topItem.submenu = submenu
+      guard let topItem else { continue }
       let slot = mainMenu.items.dropFirst().firstIndex {
-        (Self.menuPositions[$0.submenu?.title ?? ""] ?? 5) > (Self.menuPositions[title] ?? 5)
+        (Self.menuPositions[$0.identifier?.rawValue ?? ""] ?? 5) > (position ?? 5)
       }
       mainMenu.insertItem(topItem, at: slot ?? mainMenu.numberOfItems)
       inserted.append(topItem)

@@ -77,14 +77,15 @@ test('page listeners and native frames match eleven runner inputs without inject
   expect(await compare()).toBe(12);
   console.info('events: 11 accepted kinds, 12 observations, one real source request, no exceptions');
 },30000);
-test('comparison refuses duplicate frame delivery and a wrong carried key',async()=>{
+test('comparison refuses duplicate frames, canceled typing and a wrong key',async()=>{
   const seeds=[
     ['scroll more than once per frame','if(pending)return;',''],
-    ['beforeinput cancels typing','n.onbeforeinput=()=>{n._ending=false;};','n.onbeforeinput=()=>n._ending=false;'],
+    ['beforeinput cancels typing','n.oninput=e=>{','n.onbeforeinput=()=>false;n.oninput=e=>{'],
     ['wrong carried value','const p0=e.key;write(4,p0);','const p0="wrong";write(4,p0);'],
   ];
   for(const [name,from,to]of seeds){
-    await expect(compare(s=>replaceOnce(s,from,to)),name).rejects.toThrow();
+    const seeded=replaceOnce(data.html,from,to);
+    await expect(compare(()=>seeded),name).rejects.toThrow();
     console.info('events seed refused: '+name);
   }
 },60000);

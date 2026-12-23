@@ -1,25 +1,25 @@
 # Controls on each host
 
-Write a control in Contract with its HTML name, such as `button`, `select` or `input type="range"`. Add an ARIA role where needed, such as `role="tablist"`. A host can accept a control before it can draw it. The table shows both results for the five hosts that `exact check <host>` supports. [Web elements and styles](../../@main/web/ELEMENTS-AND-STYLES.md) covers the HTML and CSS that the web host writes for each element.
+Write a control in Contract with its HTML name, such as `button`, `select` or `input type="range"`. Add an ARIA role where needed, such as `role="tablist"`. A host can accept a control before it can draw it. The table shows both results for the six hosts that `exact check <host>` supports. [Web elements and styles](../../@main/web/ELEMENTS-AND-STYLES.md) covers the HTML and CSS that the web host writes for each element.
 
 ## Which control each host draws
 
-| Control | Web | iOS | macOS | Android | Linux |
-| --- | --- | --- | --- | --- | --- |
-| Button (`button`) | Yes | Yes | Yes | Yes | Yes |
-| Text field (`input`) | Yes | Yes | Yes | Yes | Yes |
-| Text area (`textarea`) | Yes | Yes | Yes | Yes | Yes |
-| Switch (`input type="checkbox" switch`) | Yes | Yes | Yes | Not yet | Yes |
-| Checkbox (`input type="checkbox"`) | Yes | Refused | Yes | Not yet | Yes |
-| Radio button (`input type="radio"`) | Refused | Refused | Refused | Not yet | Refused |
-| Picker (`select`) | Yes | Yes | Yes | Not yet | Yes |
-| Slider (`input type="range"`) | Yes | Yes | Yes | Refused | Yes |
-| Date or time (`input type="date"`, `type="time"`) | Yes | Yes | Yes | Not yet | Yes |
-| Date and time (`input type="datetime-local"`) | Yes | Refused | Refused | Not yet | Refused |
-| Colour (`input type="color"`) | Yes | Not yet | Refused | Not yet | Not yet |
-| File (`input type="file"`) | Refused | Yes | Refused | Refused | Yes |
-| Progress bar (`progress value=…`) | Yes | Yes | Yes | Not yet | Yes |
-| Spinner (`progress`) | Yes | Yes | Yes | Not yet | Yes |
+| Control | Web | iOS | macOS | Android | Linux | Windows |
+| --- | --- | --- | --- | --- | --- | --- |
+| Button (`button`) | Yes | Yes | Yes | Yes | Yes | Yes |
+| Text field (`input`) | Yes | Yes | Yes | Yes | Yes | Yes |
+| Text area (`textarea`) | Yes | Yes | Yes | Yes | Yes | Refused |
+| Switch (`input type="checkbox" switch`) | Yes | Yes | Yes | Not yet | Yes | Yes |
+| Checkbox (`input type="checkbox"`) | Yes | Refused | Yes | Not yet | Yes | Yes |
+| Radio button (`input type="radio"`) | Refused | Refused | Refused | Not yet | Refused | Refused |
+| Picker (`select`) | Yes | Yes | Yes | Not yet | Yes | Yes |
+| Slider (`input type="range"`) | Yes | Yes | Yes | Refused | Yes | Yes |
+| Date or time (`input type="date"`, `type="time"`) | Yes | Yes | Yes | Not yet | Yes | Refused |
+| Date and time (`input type="datetime-local"`) | Yes | Refused | Refused | Not yet | Refused | Refused |
+| Colour (`input type="color"`) | Yes | Not yet | Refused | Not yet | Not yet | Refused |
+| File (`input type="file"`) | Refused | Yes | Refused | Refused | Yes | Refused |
+| Progress bar (`progress value=…`) | Yes | Yes | Yes | Not yet | Yes | Yes |
+| Spinner (`progress`) | Yes | Yes | Yes | Not yet | Yes | Yes |
 
 "Refused" means `exact check` refuses the control, and "Not yet" means `exact check` accepts it without drawing a native widget yet. Each host draws these controls where the table says "Yes":
 
@@ -28,6 +28,7 @@ Write a control in Contract with its HTML name, such as `button`, `select` or `i
 - **macOS:** `NSButtonCell`, `NSTextField`, `NSTextView`, `NSSwitch`, `NSButton` checkbox, `NSPopUpButton`, `NSSlider`, `NSDatePicker` (date or time), a drawn bar (progress), and `NSProgressIndicator` (spinner).
 - **Android:** `EditText` for text fields and text areas, and canvas-drawn buttons. On controls marked "Not yet", TalkBack still reads the control's role and state.
 - **Linux:** `GtkButton`, `GtkEntry`, `GtkTextView`, `GtkSwitch`, `GtkCheckButton`, `GtkDropDown`, `GtkScale`, `GtkProgressBar`, and `GtkSpinner`. A date or time button opens an editable field with a calendar or hour and minute lists. A file button opens a `GtkFileDialog`.
+- **Windows:** drawn by Exact, with a system menu for a `select` and a native text editor over the focused field. A spinner is a still ring.
 
 ## Buttons
 

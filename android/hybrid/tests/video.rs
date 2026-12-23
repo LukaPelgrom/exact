@@ -822,17 +822,17 @@ component NotFound
 
 #[cfg(all(exact_native, exact_video))]
 #[test]
-fn video_nested_below_depth_64_mounts_and_emits_exvd() {
+fn video_at_the_site_depth_limit_mounts_and_emits_exvd() {
     use exact_android::{FixedMeasure, Session};
     use exact_engine_api::{SafeAreaInsets, Viewport};
 
-    // Nest a video 68 columns deep (exceeding the legacy 64-level cap, within core's 128-level layout depth).
+    let columns = exact_plan::MAX_SITE_DEPTH - 1;
     let mut src = String::from("component App\n  view\n");
-    for d in 0..68 {
+    for d in 0..columns {
         let indent = "  ".repeat(d + 2);
         src.push_str(&format!("{indent}column width=250 height=150\n"));
     }
-    let leaf_indent = "  ".repeat(70);
+    let leaf_indent = "  ".repeat(columns + 2);
     src.push_str(&format!(
         "{leaf_indent}video \"assets/videos/deep.mp4\" muted=true loop=true width=120 height=60 testId=\"deep-video\"\n"
     ));
@@ -865,7 +865,7 @@ fn video_nested_below_depth_64_mounts_and_emits_exvd() {
         depth += 1;
         cur = session.snapshot().parent(p);
     }
-    assert!(depth >= 68, "expected video depth >= 68, got {depth}");
+    assert_eq!(depth, columns);
 }
 
 #[cfg(all(not(exact_core_product), not(exact_video)))]

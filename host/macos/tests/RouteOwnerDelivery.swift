@@ -77,7 +77,7 @@ func exact_session_update_owner(
   let pane = AppRoutePane(frame: NSRect(x: 0, y: 0, width: 400, height: 300))
   sheet.contentView = pane
   var owner = snapshot.node(7)!
-  host.routeOwners.mounts[owner.node] = .init(generation: owner.generation, pane: pane)
+  host.routeOwners.mount(pane, for: owner)
   func update(_ width: CGFloat?) -> Int32? {
     if let width { sheet.setContentSize(CGSize(width: width, height: 300)) }
     return host.routeOwners.update(host, owner, content: width == nil ? nil : pane)
@@ -112,7 +112,7 @@ func exact_session_update_owner(
   retry()
   precondition(update(nil) == nil && update(420) == nil)
   owner = snapshot.node(7)!
-  host.routeOwners.mounts[owner.node] = .init(generation: owner.generation, pane: pane)
+  host.routeOwners.mount(pane, for: owner)
   precondition(update(420) == 1)
   precondition(host.received == [400, 420, nil, 420, 420])
   // An idle answer can change scroll clearance without changing the scene.
@@ -170,7 +170,7 @@ func exact_session_update_owner(
   replacement.presenter = outer
   replacement.contentView = other
   precondition(pane.window === sheet && other.window === replacement)
-  host.routeOwners.mounts[owner.node] = .init(generation: owner.generation, pane: other)
+  host.routeOwners.mount(other, for: owner)
   retry()
   precondition(host.received.count == count + 1, "replayed a replaced pane")
   precondition(host.routeOwners.update(host, owner, content: other) == 0)
@@ -184,7 +184,7 @@ func exact_session_update_owner(
 
   // A session refusal must leave the same measurement eligible for delivery.
   outer.presenter = host.window
-  host.routeOwners.mounts[owner.node] = .init(generation: owner.generation, pane: other)
+  host.routeOwners.mount(other, for: owner)
   host.result = -1
   precondition(host.reportRoute(owner, content: other))
   precondition(host.received.count == count + 4)
@@ -210,7 +210,7 @@ func exact_session_update_owner(
   let column = AppRoutePane(frame: host.bounds)
   column.splitOwner = owner
   host.addSubview(column)
-  host.routeOwners.mounts[owner.node] = .init(generation: owner.generation, pane: column)
+  host.routeOwners.mount(column, for: owner)
   for cover in [true, false] {
     host.cover = cover
     precondition(host.reportRoute(owner, content: column))
@@ -219,13 +219,32 @@ func exact_session_update_owner(
   }
   host.cover = true
   other.dialog = true
-  host.routeOwners.mounts[owner.node] = .init(generation: owner.generation, pane: other)
+  host.routeOwners.mount(other, for: owner)
   precondition(host.reportRoute(owner, content: other))
   precondition(host.samples.last?.cover == 0)
 
+  // A detached dialog can reopen before the worker accepts its withdrawal.
+  let before = host.received.count
+  host.routeOwners.mounts[owner.node] = nil
+  refuse(nil)
+  precondition(host.routeOwners.clearing)
+  pane.dialog = true
+  host.routeOwners.mount(pane, for: owner)
+  precondition(!host.routeOwners.clearing, "reopening still blocks sheet presentation")
+  pane.additionalSafeAreaInsets.top = pane.bounds.height
+  pane.layoutSubtreeIfNeeded()
+  precondition(!host.reportRoute(owner, content: pane))
+  retry()
+  precondition(host.received.count == before, "a late withdrawal cleared a reopened pane")
+  pane.additionalSafeAreaInsets.top = 23
+  pane.layoutSubtreeIfNeeded()
+  precondition(host.reportRoute(owner, content: pane))
+  precondition(!host.reportRoute(owner, content: pane))
+  precondition(host.received.count == before + 1 && host.samples.last?.safe_area.top == 23)
+
   // A nonempty guide can lie entirely outside the pane during a resize.
   for view in [column, other] {
-    host.routeOwners.mounts[owner.node] = .init(generation: owner.generation, pane: view)
+    host.routeOwners.mount(view, for: owner)
     let size = view.bounds.size
     let last = host.samples.count
     host.full = true

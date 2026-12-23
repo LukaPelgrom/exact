@@ -54,18 +54,15 @@ final class ExactTextDocument: NSDocument {
     guard Bundle.main.object(forInfoDictionaryKey: "ExactWorkspace") != nil,
       let main = NSApp.mainMenu
     else { return }
-    func section(_ title: String, at index: Int) -> NSMenu {
-      let item = NSMenuItem(title: title, action: nil, keyEquivalent: "")
-      item.identifier = NSUserInterfaceItemIdentifier("ExactWorkspace." + title)
-      let menu = NSMenu(title: title)
-      item.submenu = menu
+    func section(_ name: String, at index: Int) -> NSMenu {
+      let item = macMenuSection(name, title: macMenuTitle(name))
       main.insertItem(item, at: index)
-      return menu
+      return item.submenu!
     }
     @discardableResult
     func add(_ menu: NSMenu, _ title: String, _ action: Selector, _ key: String = "") -> NSMenuItem
     {
-      menu.addItem(withTitle: title, action: action, keyEquivalent: key)
+      menu.addItem(withTitle: macMenuTitle(title), action: action, keyEquivalent: key)
     }
     let file = section("File", at: 1)
     let open = add(file, "Open…", #selector(NSDocumentController.openDocument(_:)), "o")

@@ -3,8 +3,8 @@
 //! author drew it. The rule (`contract/lower/src/disabled_look.rs`): `disabled`, and an
 //! `opacity` written, or a paint style that reads a name `disabled` reads.
 
-use crate::exact_runner::{DataError, DataSource, Runner, Value};
 use crate::exact_runner::Kernel;
+use crate::exact_runner::{DataError, DataSource, Runner, Value};
 use exact_kernel_style::PropId;
 
 struct NoData;

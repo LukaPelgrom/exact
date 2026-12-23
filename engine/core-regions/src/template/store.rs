@@ -2,8 +2,9 @@
 use crate::mounted::{body_hash, FastMap};
 use alloc::rc::Rc;
 use alloc::{string::String, vec::Vec};
+use exact_core::keyed::schedule::{mark_visited, MAX_KEYED_DEPTH};
 use exact_core::keyed::tree::{FieldEntry, FieldRun};
-use exact_core_eval::{op, ResourcePart, Scope, Step, Trap};
+use exact_core_eval::{op, ReadSite, ResourcePart, Scope, Step, Trap};
 use exact_plan::{
     ArmsId, BindingsId, Code, ComponentUsesId, NodesId, Opcode, Plan, RegionKind, SlotsId, Value,
 };
@@ -11,19 +12,9 @@ use exact_plan::{
 use super::components::ComponentScope;
 use super::{selectors::Deferred, Group, Lower, Site};
 
+pub(super) const DEPTH_TRAP: Trap =
+    Trap::Constraint("regions.depth. Reduce nesting to 128 levels.");
 pub(super) const LITERAL_BODY: u32 = u32::MAX;
-
-#[inline]
-pub(super) fn mark_bit(bits: &mut Vec<u64>, len: usize, idx: usize) -> bool {
-    if bits.is_empty() {
-        bits.resize(len.div_ceil(64), 0u64);
-    }
-    let word = &mut bits[idx >> 6];
-    let bit = 1u64 << (idx & 63);
-    let fresh = (*word & bit) == 0;
-    *word |= bit;
-    fresh
-}
 
 /// Admission and lowering must reach the same nodes, including unmounted fills.
 pub(super) fn check_bindings<E: From<&'static str>>(
@@ -53,7 +44,7 @@ pub(super) fn check_bindings<E: From<&'static str>>(
             let node = p.node(NodesId(id));
             check_node(&node)?;
             for b in node.bindings.iter() {
-                if !use_facts || mark_bit(&mut checked_facts, fact_count, fact_slot(b)) {
+                if !use_facts || mark_visited(&mut checked_facts, fact_count, fact_slot(b)) {
                     check_field(&p.binding(b))?;
                 }
             }
@@ -67,14 +58,10 @@ impl super::Forest {
         if !self.checked(arm) {
             self.validate_bodies(p, Group::Arm(arm)).map_err(|reason| {
                 let trap = match reason.as_str() {
-                    "regions.depth" => {
-                        Trap::Constraint("regions.depth. Reduce nesting to 128 levels.")
-                    }
+                    "regions.depth" => DEPTH_TRAP,
                     _ => Trap::ArmBindings(reason),
                 };
-                trap.at(exact_core_eval::ReadSite::Region(
-                    p.arms[arm as usize].region.0,
-                ))
+                trap.at(ReadSite::Region(p.arms[arm as usize].region.0))
             })?;
         }
         Ok(())
@@ -106,7 +93,7 @@ impl super::Forest {
         mut all: Option<&mut Deferred>,
         check: &mut dyn FnMut(Code, Option<ArmsId>) -> Result<(), String>,
     ) -> Result<(), String> {
-        if depth > 128 {
+        if depth > usize::from(MAX_KEYED_DEPTH) {
             return Err("regions.depth".into());
         }
         if let Group::Arm(id) = group {

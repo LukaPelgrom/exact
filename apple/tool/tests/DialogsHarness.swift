@@ -11,6 +11,7 @@ enum SceneTable: UInt32 {
   case dialog = 1
   case dialogpart = 2
   case invocation = 3
+  case paint = 4
 }
 enum SceneKind: UInt32 {
   case box = 1
@@ -35,7 +36,12 @@ struct ExactSceneTarget {
   var generation: UInt32
 }
 struct NativeTarget { var target: ExactSceneTarget }
+struct ExactScenePaint {
+  var background_light: UInt32 = 0
+  var background_dark: UInt32 = 0
+}
 struct ExactSceneNode {
+  var frame: CGRect { CGRect(x: 0, y: 0, width: CGFloat(width), height: CGFloat(height)) }
   var node: UInt32
   var generation: UInt32
   var kind: UInt32
@@ -109,6 +115,7 @@ final class Snapshot {
     case .dialog: return dialogs[id] as? T
     case .dialogpart: return parts[id] as? T
     case .invocation: return invocations[id] as? T
+    case .paint: return nil
     }
   }
 }

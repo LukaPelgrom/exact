@@ -484,6 +484,7 @@ fn native_button_caption_sizing_fits_label_when_policy_enabled_and_preserves_def
     let (long, short) = widths(true, 0, None);
     assert!(long > 160 * 64 && short < long, "{long} -> {short}");
     assert_eq!(widths(true, 63, None), (long, short));
+    assert_eq!(widths(true, 256, None), (long, short));
 
     // A 41.4 pt title draws at 41⅔ pt on a 3× screen. Both button edges
     // can round independently, so keep enough room even when centered.

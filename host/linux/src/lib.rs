@@ -23,7 +23,11 @@ macro_rules! desktop_main {
     };
 }
 
+#[cfg(feature = "web-links")]
+mod address;
 pub mod answer;
+#[cfg(feature = "pointing")]
+pub mod bars;
 #[cfg(all(target_os = "linux", feature = "desktop"))]
 pub mod desktop;
 pub mod font;
@@ -41,7 +45,7 @@ pub mod keymap;
 pub mod keys;
 #[cfg(all(target_os = "linux", feature = "queries"))]
 pub mod live;
-#[cfg(all(target_os = "linux", feature = "local"))]
+#[cfg(any(feature = "web-writes", all(target_os = "linux", feature = "local")))]
 pub mod local;
 mod navigation;
 pub mod paint;
@@ -54,20 +58,31 @@ pub mod reads;
     not(any(feature = "web-reads", all(target_os = "linux", feature = "reads")))
 ))]
 mod reads;
+#[cfg(any(feature = "pointing", all(target_os = "linux", feature = "desktop")))]
+mod snap;
 #[cfg(feature = "loopback")]
 pub use reads::Loopback;
 #[cfg(feature = "loopback-stream")]
 mod ndjson;
 #[cfg(feature = "loopback-stream")]
 pub use exact_core_link::PostStream;
+#[cfg(feature = "place")]
+pub mod place;
+#[cfg(any(
+    feature = "web-writes",
+    all(target_os = "linux", any(feature = "sends", feature = "local"))
+))]
+pub mod record;
 pub mod remote;
-#[cfg(all(target_os = "linux", feature = "sends"))]
-mod sends;
+#[cfg(any(feature = "web-writes", all(target_os = "linux", feature = "sends")))]
+pub mod sends;
 #[cfg(target_os = "linux")]
 pub mod wayland;
 #[cfg(feature = "script-worker")]
 pub mod worker;
 
+#[cfg(feature = "web-links")]
+pub use address::web_address;
 pub use answer::{Answer, HttpAnswer, Typed};
 #[cfg(feature = "desktop-audio")]
 pub use exact_core_engine::{AudioEvent, AudioTrack};

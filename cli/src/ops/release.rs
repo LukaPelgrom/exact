@@ -188,6 +188,7 @@ pub fn setup(request: &Request) -> Outcome {
         ("ios", ReleasePlatform::Ios),
         ("macos", ReleasePlatform::Macos),
         ("linux", ReleasePlatform::Linux),
+        ("windows", ReleasePlatform::Windows),
         ("android", ReleasePlatform::Android),
     ] {
         let readiness = plan_host(platform, None, None)
@@ -198,6 +199,9 @@ pub fn setup(request: &Request) -> Outcome {
                     for kind in [Plain, Local, Reads] {
                         super::linux::probe(kind)?;
                     }
+                }
+                if platform == ReleasePlatform::Windows {
+                    super::windows::setup()?;
                 }
                 Ok(mode)
             });
@@ -712,7 +716,10 @@ fn build_target(request: &Request) -> Outcome {
         if request.flag("unsigned") || request.flag("allow-unpinned-host-pack") {
             return usage("Omit --unsigned and --allow-unpinned-host-pack for Windows.");
         }
-        return windows::build(request, profile);
+        return match windows::source_hello(request) {
+            true => windows::build(request, profile),
+            false => super::windows::build(request),
+        };
     }
     build_mobile(request, platform, profile, release)
 }

@@ -1261,6 +1261,9 @@ impl<const SELECT: u32> Sites<SELECT> {
                 }
             }
             (row.node, row.outlet) = first.map_or((0, 0), |(_, n, o)| (n, o));
+            if lookup_key == exact_route::PLACEHOLDER_VISIT_BIT {
+                unstack_if_absent(row);
+            }
         }
         built.entries = entries;
         if self.back_guards && !built.entries.is_empty() {
@@ -1363,6 +1366,14 @@ fn entry_back_guarded(
         stack.extend((0..order.len()).filter_map(|i| order.get(i)));
     }
     false
+}
+
+/// An app can remove the empty pane of a split without a route change. The pane is then no
+/// visit that waits for its outlet, and on the selected stack it would hold back the root.
+pub(super) fn unstack_if_absent(pane: &mut Entry) {
+    if pane.node == 0 {
+        pane.presented_stack = 0;
+    }
 }
 
 /// Update `Entry::back_guarded` on every entry when `back_guards` is enabled.

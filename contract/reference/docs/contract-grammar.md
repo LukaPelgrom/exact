@@ -177,7 +177,15 @@ On a status outside 200–299, Exact reads only the JSON object's own top-level
 members. A nonempty string in `reason` wins. Otherwise Exact tries the named
 field. A nonempty string supplies both `code` and `reason`. If neither qualifies,
 `code` is `"error"` and `reason` is `""`. Only successful replies use the
-`pointer` and result shape. Without a domain code, `failure(x).code` uses one of the six
+`pointer` and result shape.
+
+For a `graphql` source, a nonempty `errors` list in a 2xx reply is a failure
+even if the reply includes `data`. Exact reads the first error's
+`extensions.code`, then `extensions.errorCode`. The first nonempty string
+supplies both `code` and `reason`. If neither qualifies, `code` is `"error"`
+and `reason` is `""`.
+
+Without a domain code, `failure(x).code` uses one of the six
 [infrastructure codes](../../../data/seam/src/failure.rs) below.
 
 | Code | When |
@@ -310,17 +318,212 @@ plan; a host carries none.
 
 ## Authored tests
 
-In `app.test.contract`, both `exact test` and `exact verify` match outgoing HTTP
-requests by a nonempty URL prefix. The optional `method` restricts matches to
-`GET`, `POST`, `PUT`, `PATCH` or `DELETE`. Matching starts at the test's first
-launch and continues through reloads. It includes requests that are still
-pending, requests the app cancelled and requests a fixture answered or failed.
+`app.test.contract` holds the tests and [properties](#properties) of the app beside it.
+[Test and verify an app](../../../docs/site/pages/testing.md) shows how to write them. In the
+tables, square brackets mark optional parts and `…` marks repetition. Supply a value for
+each capitalized word and each quoted placeholder. `"<id>"` stands for a `testId`.
 
-- `expect fetch "<prefix>" [method METHOD] times == N` counts all matches.
-  `N` is a whole number from 0 through 4294967295.
-- `expect fetch "<prefix>" [method METHOD] has header "<name>"` requires at
-  least one match. It checks the last matching request the app released,
-  regardless of reply order. Field names ignore ASCII case
-  ([RFC 9110 §5.1](https://www.rfc-editor.org/rfc/rfc9110#section-5.1)).
-  The check sees only the presence of the named field when the app releases
-  the request. It cannot compare or print the value.
+```contract-test
+test "Back returns to the search page" on web:
+  type "search" "Soup"
+  expect text "echo" == "Soup"
+  tap "go"
+  expect text "title" == "detail"
+  back
+  expect text "title" == "home"
+
+test "open the other tab by URL":
+  at "/other"
+  expect text "title" == "other"
+```
+
+A `test` line takes a name, then optionally `on` and a comma-separated list of hosts.
+Choose from `web`, `ios`, `macos`, `android`, `linux`, `windows` and `tvos`. Indent the
+steps under the name. If the file also declares components, `exact test FILE` tests
+the first component on its own. It must take no props.
+
+| Command | What it runs |
+| --- | --- |
+| `exact test` | Each test without `on` in a fresh hostless session. It accepts every step below except [those that need a host](#steps-that-need-a-host). |
+| `exact verify` | The same tests in `app.test.contract`, under the same rules, as one claim each. |
+| [`exact test web`](../../../docs/site/pages/testing.md#run-a-file-in-a-browser) | Each test without `on` or with `web` in its list, in a fresh browser context. It accepts only a leading `at`, plain `tap "<id>"`, `type "<id>" "<text>"`, `back` and `expect text`. Any other step makes the whole test `unknown`. |
+
+In this example, `exact test web` runs both tests. The tap opens a detail page so the
+browser has a page to go back to. The two hostless commands report the first test as
+`unknown` and run the second. Put browser-only tests in a separate file and run it with
+`exact test web FILE` to keep them out of the hostless run.
+
+### Launch lines
+
+Put launch lines before the first interaction or check. A top-level launch line applies
+to every test unless the test overrides it. For example, a shared `size` also reaches
+tests marked `on web`, where the browser runner refuses it.
+
+Give each launch setting once per test. You can set one `stored` value per state and
+one `prefer` value per preference. Give one reply or failure per source or per URL
+prefix and method. You can change `answer`, `fail` and `prefer` between steps.
+
+| Form | Rule | Example |
+| --- | --- | --- |
+| `size WIDTHxHEIGHT` | The opening viewport, in positive whole points. | `size 390x844` |
+| `at "<path>"` | The URL the app opens at, starting with `/`, with its query and fragment. | `at "/item/7#moves"` |
+| `before data` | The first step runs before the app's first replies land. | `before data` |
+| `stored NAME JSON` | The stored value of a root state declared with `persist`. | `stored draft "Soup"` |
+| `epoch "<date>"`, `epoch MS`, `epoch now` | Sets the date at clock zero to an ISO date (optionally with a time and offset), whole Unix milliseconds or the current time. Use an instant on or after 1970-01-01 UTC. | `epoch "2026-09-21T12:00:00Z"` |
+| `time-zone "<zone>"` | An IANA time zone. | `time-zone "Asia/Tokyo"` |
+| `prefer NAME VALUE` | `prefers-color-scheme` (`dark`, `light`), `prefers-reduced-motion` (`reduce`, `no-preference`), `visibility-state` (`hidden`, `visible`), `root-font-size`, `safe-area`, `hinge` or `permission.notifications` (`granted`, `denied`). Quote a value that holds a number. | `prefer safe-area "47 0 34 0"` |
+| `answer fetch "<prefix>" [method METHOD] with STATUS [header "<name>" "<value>"]… [BODY]` | Answers matching requests. The longest matching prefix wins. At the same prefix, a rule for the method wins over one for all methods. The status is from 200 through 599, without the redirects 301, 302, 303, 307 and 308. The body is quoted text or JSON, up to 64 KiB, and empty for 204, 205 and 304. | `answer fetch "https://api.example.com/meals" method GET with 200 header "ETag" "1" [{"id": 1}]` |
+| `answer call "<name>" with JSON`, `answer source "<name>" with JSON` | Supplies up to 64 KiB of JSON matching the return type of the named source or module operation. | `answer call "loadMeals" with "Soup"` |
+| `fail fetch "<prefix>" [times N]`, `fail fetch "<prefix>" as KIND times N` | Fails the next `N` matching requests, or all of them until `pass fetch`. With `times`, a line that no request matches fails the test. `N` must be positive. The kind is `timeout`, `refused`, `status` or `decode`. Without one, the connection is lost. | `fail fetch "https://api.example.com/" as timeout times 1` |
+| `fail call "<name>" as KIND times N` | Fails the next `N` calls, where `N` is a positive whole number. If the app makes none, the test fails. The kind is `unknown-source`, `bad-arguments` or `unavailable`. | `fail call "loadMeals" as unavailable times 1` |
+
+### Input, time and device steps
+
+| Form | Rule | Example |
+| --- | --- | --- |
+| `tap "<id>" [contextmenu] [expect refusal]` | Presses the control, or opens its context menu. With no such `testId`, a press takes the one control with that accessible name. A disabled control or a refused action fails the step, or passes it with `expect refusal`. | `tap "save" expect refusal` |
+| `tap "<id>" drag DX DY [from X Y] [press MS] [over MS] [hold MS]` | One finger's drag, from the node's middle or a point from its top left, for a node with its own `pointerdown`, `pointermove` or `pointerup` action. The clock moves by `press` and `over` before the move and by `hold` before the release. A node without such an action makes the test `unknown`. | `tap "talk" drag 0 -80 press 1500 hold 100` |
+| `tap "@browser" dismissed` | Answers the one `openBrowser` call that is waiting with the action `"dismissed"`. In a test with this step, such a call waits if the source takes one string and returns `type BrowserResult = { action: string }`. | `tap "@browser" dismissed` |
+| `scroll "<id>"` | Scrolls the views around the node until it shows, without pressing it. A missing or hidden node fails the step. | `scroll "older"` |
+| `type "<id>" "<text>" [append] [expect refusal]` | Replaces the control's value, or adds to its end. | `type "draft" " and bread" append expect refusal` |
+| `type "<id>" key "Enter"` | Submits the field. | `type "draft" key "Enter"` |
+| `type "<id>" paste "<text>"` | Pastes the text into the field. | `type "draft" paste "Soup"` |
+| `pick "<id>" "<path>"…`, `pick "<id>" cancel` | Chooses JPEG or PNG files under the test file's directory for a file input, or cancels its picker. | `pick "photo" "photo.jpg"` |
+| `back` | Closes the top dialog or sheet, or returns from a pushed route. | `back` |
+| `reload` | Restarts the app at the URL the test launched with, on the same storage, date, viewport and preferences. | `reload` |
+| `clock data` | Lands the replies that are ready. | `clock data` |
+| `clock settle` | Lands replies and runs the work due within a millisecond, up to 16 rounds. | `clock settle` |
+| `clock +MS` | Moves the clock forward, firing the timers on the way. | `clock +5000` |
+| `clock +MS real` | Advances the test clock alongside real time so that a module can reply during the wait. | `clock +100 real` |
+| `clock until state PATH == VALUE within MS` | Waits in real time, with the clock stopped, until the state holds a string, number, `true`, `false` or `null`. Give a positive whole number of milliseconds, up to one hour. | `clock until state saved == true within 100` |
+| `resize WIDTHxHEIGHT` | Changes the viewport. | `resize 844x390` |
+| `rotate ORIENTATION` | `portrait`, `portraitUpsideDown`, `landscapeLeft` or `landscapeRight`. | `rotate landscapeLeft` |
+| `fold DEGREES` | The hinge angle, from 0 through 180. Between the two, the viewport has two panes. | `fold 130` |
+| `keyboard height POINTS`, `keyboard height clear` | Covers the bottom of the viewport as a keyboard does, or stops. | `keyboard height 300` |
+| `pass fetch "<prefix>"` | Removes the answers and failures set for this prefix. | `pass fetch "https://api.example.com/"` |
+| `request METHOD "<path>" [JSON] [as NAME] [expect STATUS]` | The runner sends a setup request directly to [the test server](../../../docs/site/pages/testing.md#set-up-a-test-server). `as` sends the bearer token that `EXACT_TEST_PERSONAS` holds for this name. Any 2xx status passes unless `expect` names one. | `request POST "/meals" {"name": "Soup"} as shopper expect 409` |
+
+### Expectations
+
+| Form | Rule | Example |
+| --- | --- | --- |
+| `expect text "<id>" == "<text>"` | The node's whole text and field values, in order. | `expect text "title" == "Meals"` |
+| `expect name "<id>" == "<name>"` | The control's whole accessible name. | `expect name "add" == "Add a meal"` |
+| `expect tree has "<id>"`, `expect tree missing "<id>"` | Whether the node is in the tree. | `expect tree missing "error"` |
+| `expect disabled "<id>"`, `expect enabled "<id>"` | The control's `disabled`. | `expect disabled "save"` |
+| `expect focused "<id>"` | The node has the keyboard focus. | `expect focused "draft"` |
+| `expect state PATH == VALUE`, `expect state PATH >= NUMBER`, `expect state PATH <= NUMBER`, `expect state PATH in VALUE…` | Start at a root state, derive or resource. Follow dots to a field, a zero-based list index or a list’s `length`. A value is a number, a string, `true`, `false`, `none`, `some(VALUE)` or a list in brackets. | `expect state rows.0.kind in "lunch" "dinner"` |
+| `expect state PATH == state PATH` | Two such values are equal. Each is a number, a string, `true`, `false` or `none`. | `expect state rows.0.id == state selected` |
+| `expect sent SOURCE times == N` | How often the app has sent a mutation to this source since launch or the last `reload`, including sends still in the queue. A refused action sends nothing. | `expect sent save times == 2` |
+| `expect sent SOURCE.INDEX == VALUE` | An argument of the last such send, counted from 0. You can follow the same path segments as in `expect state`. | `expect sent save.0 == "Tea"` |
+| `expect layout "<id>" MEASURE == POINTS [within POINTS]`, `expect layout "<id>" MEASURE == layout "<id>" MEASURE [+ POINTS] [within POINTS]` | Compares boxes in viewport points, also with `>=` or `<=`, and `-` for `+`. A measure is `width`, `height`, `left`, `right`, `top`, `bottom`, `x`, `y`, `centerX`, `centerY` or `baseline`. | `expect layout "row" top == layout "header" bottom + 8 within 0.5` |
+| `expect drag "<id>" has "<type>" [== "<value>"]`, `expect drag "<id>" has "<type>" [name "<file>"]`, `expect drag "<id>" missing "<type>"`, `expect drag "<id>" none` | What a drag source offers. | `expect drag "card" has "text/plain" == "Soup"` |
+| `expect wakelock held`, `expect wakelock released` | Whether a displayed element asks to keep the screen on. | `expect wakelock held` |
+| `expect refusal "<mutation>"` | A send to this mutation failed since launch or the last such check. | `expect refusal "saved"` |
+| `expect no failures` | No unexpected resource or send failures and no refused commits since the last check. | `expect no failures` |
+| `expect request METHOD "<url>" [JSON]` | The app released exactly this request since the last launch, input or check of this kind. | `expect request GET "https://api.example.com/meals"` |
+| `expect no requests` | The app released none since then. | `expect no requests` |
+| `expect fetch "<prefix>" [method METHOD] times == N` | Counts the app's matching requests. | `expect fetch "https://api.example.com/" method GET times == 1` |
+| `expect fetch "<prefix>" [method METHOD] has header "<name>"` | At least one request matched and the last match carried this header. | `expect fetch "https://api.example.com/" has header "Authorization"` |
+
+Fetch checks match a nonempty URL prefix. A method is `GET`, `POST`, `PUT`, `PATCH` or `DELETE`.
+`expect fetch` counts from the first launch through reloads. It includes requests that are still
+pending, requests the app cancelled and requests a fixture answered or failed. `N` is a
+whole number from 0 through 4294967295. `has header` checks the last matching request
+the app released, regardless of reply order, and ignores ASCII case in the name
+([RFC 9110 §5.1](https://www.rfc-editor.org/rfc/rfc9110#section-5.1)). It sees only that the
+field is present, and cannot compare or print the value.
+
+### Steps that need a host
+
+These forms parse, but none of the three commands runs them. `exact test` reports a
+test as `unknown` before launch if it has an `on` list, a gesture listed below or a key
+step other than a single `key "Enter"`. The other forms below fail when the test reaches
+them. Both `exact verify` and `exact test web` report unsupported steps as `unknown`.
+
+Each `tap` below except `drag`, `dragenter`, `drop` and `midi` can end with `expect refusal`.
+
+| Form | Rule | Example |
+| --- | --- | --- |
+| `locale "<tag>"` | Sets the launch locale with a BCP 47 language tag. | `locale "fr-FR"` |
+| `seed N` | Sets `exactTime().seed` at launch to a whole number from 0 through 4294967295. | `seed 7` |
+| `fresh ["<path>"]` | Empties the development data service at launch and loads rows from the file if given. | `fresh "seed.json"` |
+| `tap "<id>" at X Y` | Presses at a point from the node's top left. | `tap "map" at 20 40` |
+| `tap "<id>" modifiers "<keys>"` | Presses with keys held. | `tap "row" modifiers "Shift+Meta"` |
+| `tap "<id>" hover`, `tap "<id>" dblclick` | Moves the pointer over the node, or double-clicks it. | `tap "row" dblclick` |
+| `tap "<id>" pinch SCALE [at X Y]` | Pinches about the node's middle or the point. | `tap "photo" pinch 2 at 10 10` |
+| `tap "<id>" wheel DX DY` | Turns the wheel over the node, in points. | `tap "feed" wheel 0 240` |
+| `tap "<id>" into "<key>"` | Brings the row with this key of a virtualized list into view. | `tap "feed" into "row-90"` |
+| `tap "<id>" history N` | Moves through the browser’s history by a nonzero signed 32-bit integer. | `tap "app" history -1` |
+| `tap "<id>" mediasession "<action>" [SECONDS]` | Sends `play`, `pause`, `seekbackward`, `seekforward`, `seekto`, `previoustrack`, `nexttrack` or `stop`. Only the seeks take seconds, and `seekto` needs them. | `tap "player" mediasession "seekto" 600` |
+| `tap "<id>" dragenter OFFER…`, `tap "<id>" drop OFFER… [refused]` | Holds an offer over the node, or drops it there. An offer is `text "<text>"`, `url "<url>"`, `file "<path>"` or `item "<type>" "<data>"`. | `tap "inbox" drop file "note.txt" text "Soup"` |
+| `tap "<id>" drag DX DY [OPTION]… [then DX DY [OPTION]…]…` | A drag of two to eight moves, or one with `mouse`, `into keyboard` or `during`. | `tap "card" drag 0 120 press 500 over 300 then 40 0 hold 100` |
+| `tap "<id>" drag to "<id>" [at X Y] [OPTION]…` | Drags to the middle of another node, or to a point from its top left. | `tap "card" drag to "bin" at 10 10 mouse` |
+| `type "<id>" key "<key>" [down]`, `type "<id>" key "<key>" up`, `type "<id>" key "<key>" for MS` | Presses a key by its web name, only one half of the press, or holds it. | `type "game" key "ArrowLeft" for 200` |
+| `type "<id>" copy`, `type "<id>" cut` | Copies or cuts at the node. | `type "draft" copy` |
+| `clock MS` | Moves the clock to this reading. | `clock 5000` |
+| `clock held [RESOURCE]… [BOUND]` | Waits in real time for the replies to held requests, 20 s unless a bound in `s` or `ms` follows. | `clock held meals 5s` |
+| `authorize`, `authorize cancel` | Completes or cancels a sign-in that is waiting. | `authorize cancel` |
+| `await keyboard overlap`, `await keyboard no overlap` | Waits for the device's keyboard to cover the app or leave it. | `await keyboard overlap` |
+| `close` | Presses the window's close button. | `close` |
+| `screenshot "<file>"` | Saves the screen. | `screenshot "meals.png"` |
+| `prefer midi.state STATE [midi.inputs "<names>"] [midi.outputs "<names>"]` | The MIDI permission (`prompt`, `granted`, `denied`, `unavailable`) and ports, in any order, one or more of the three. It cannot be written at the top level. | `prefer midi.state granted midi.inputs "keys, pads"` |
+| `tap midi "<input>" BYTE…`, `tap midi "<input>" clock BPM MS` | Sends a message in two-digit hexadecimal bytes or ticks a MIDI clock at a positive tempo for the given duration. | `tap midi "keys" 90 3c 64` |
+| `expect midi sent "<output>" BYTE… [at MS]`, `expect midi missing "<output>" BYTE… [at MS]` | Whether the app queued this message. | `expect midi sent "synth" 90 3c 64 at 500` |
+| `expect mediasession FIELD == "<value>"`, `expect mediasession owner == none` | `owner`, `title`, `artist`, `album`, `artwork` or `playbackState`. | `expect mediasession title == "Soup song"` |
+| `expect mediasession has "<action>"`, `expect mediasession missing "<action>"` | Whether the app offers the action. | `expect mediasession has "nexttrack"` |
+| `expect sound has "<path>" [CLAUSE]…`, `expect sound missing "<path>" [CLAUSE]…` | A sound the app played. A clause is `at MS`, `ends MS`, `gain N`, `playbackRate N`, `pan N` or `by` and `end`, `group`, `cut`, `stop`, `cancelled`, `edit` or `clock`. | `expect sound has "assets/kick.wav" at 0 gain 0.8 by end` |
+
+A drag's options are `mouse`, `from X Y`, `press MS` and `into keyboard`, once each in the
+first move, and `over MS`, `hold MS` and `during "<op>"…` once in each move. `during` comes
+last in its move. Before the pointer lifts, you can run `tree`, `layout`, `state`,
+`logs`, `screenshot`, `clock` and up to 32 assertions per move. Use `expect state`,
+`expect tree` or `expect text` for these assertions.
+
+`perf` counts the work of the steps indented under it. The `expect perf` lines after the
+block compare counts with `==` or `<=`. Follow `query` with a resource name. Follow `built`
+or `evaluated` with a `testId` or component name in quotes.
+
+```contract-test
+test "one more meal builds one row":
+  perf
+    tap "add"
+    clock data
+  expect perf query meals == 1
+  expect perf built "MealRow" <= 1
+  expect perf evaluated "total" <= 1
+```
+
+Keep launch lines and other `perf` blocks outside the block. It also excludes `rotate`,
+`fold`, `await keyboard`, `clock +MS real`, `clock held` and `clock until`.
+
+### Properties
+
+A property states what should hold across runs. Write it at the top level of
+`app.test.contract` and indent its lines beneath it. Names refer to the root component.
+
+| Form | When its lines are checked | Example |
+| --- | --- | --- |
+| `always "<name>":` | After each step. | `always "the count is positive":` |
+| `after "<action>" "<name>":` | After this action commits and its continuations land. | `after "add" "adding counts one more":` |
+| `after clock "<name>":` | After each clock step. | `after clock "time adds no meal":` |
+| `never refuses "<action>"` | It has no lines. The action is never refused. | `never refuses "reset"` |
+
+| Line | Rule | Example |
+| --- | --- | --- |
+| `expect state NAME == VALUE`, `expect state NAME in VALUE…`, `expect state NAME >= NUMBER`, `expect state NAME <= NUMBER` | A root state or derive, without fields or indexes. A value is a number, a string, `true`, `false`, `none` or `[]`. After `in`, `some` stands for any present value. | `expect state result in none some` |
+| `expect state NAME whole` | A whole number. | `expect state count whole` |
+| `expect state NAME stays VALUE` | Once the state has this value, it keeps it. Use only in `always`. | `expect state ready stays true` |
+| `expect state NAME == old`, `expect state NAME == old + NUMBER`, `expect state NAME == not old` | Compares with the value before the step. Use `-` to subtract. These forms require `after`. | `expect state count == old + 1` |
+| `expect EXPRESSION` | A Contract expression that is true. In `after`, `old(NAME)` is the value before the step. | `expect count > old(count)` |
+| `only writes NAME…`, `writes none` | Limits the root states and mutations the step may write. Requires `after`. | `only writes count total` |
+| `command NAME [VALUE]…` | Checks that the step issued this host command. Requires `after`. | `command focus "draft"` |
+
+`contract verify` checks all property forms in `app.test.contract`. In that file,
+`exact verify` selects a property if it has at least one line and every line is
+`only writes`, `writes none` or `expect EXPRESSION`. It skips the entire property if
+even one line uses `expect state` or `command`. It also skips `never refuses`.
+
+You can also write a property inside a component. Only `exact verify` considers those
+properties. It reports `unknown` when it cannot establish a claim. Neither `exact test`
+nor `exact test web` checks properties.

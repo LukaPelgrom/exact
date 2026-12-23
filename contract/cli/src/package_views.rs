@@ -380,7 +380,14 @@ pub(crate) fn local(
         while let TypeRef::Option { inner: t } | TypeRef::List { item: t, .. } = inner {
             inner = t;
         }
-        if let TypeRef::Named { name } = inner {
+        let shape = match inner {
+            TypeRef::Named { name } => Some(name),
+            TypeRef::Id { entity } if declaration["shapes"].get(entity.as_str()).is_some() => {
+                Some(entity)
+            }
+            _ => None,
+        };
+        if let Some(name) = shape {
             if let Some(unique) = own.get(&(Kind::Call, name.clone())) {
                 name.clone_from(unique);
             }

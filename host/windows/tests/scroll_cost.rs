@@ -80,6 +80,94 @@ fn scroll_cost() {
     }
 }
 
+/// Time from a wheel step or a theme change to the return of the present call
+/// (LLP 1271.007 D3). Run it in a signed-in session with `--features directwrite`.
+#[cfg(all(windows, feature = "directwrite", feature = "system-theme"))]
+#[test]
+#[ignore = "release measurement in a signed-in Windows session"]
+fn frame_cost() {
+    use windows::Win32::{Foundation::HWND, Graphics::Gdi::*, UI::WindowsAndMessaging::*};
+    let source = r#"component App:
+  view:
+    list width="100%" height="100%":
+      for n in range(1000) key=n:
+        li padding=4:
+          text `Message ${n}` font-weight=600
+          text `Here is the body of message ${n}. Open it to read the full thread and answer.`
+"#;
+    let plan = contract::compile(source).unwrap();
+    let program = exact_windows::Program::decode(&plan.encode(), "/").unwrap();
+    let program = program.with_directwrite();
+    for (size, dpi, limit) in [((1920, 1032), 96, 16.7), ((3840, 2064), 192, 33.)] {
+        let window = unsafe {
+            let class = windows_core::w!("STATIC");
+            let style = WS_POPUP | WS_VISIBLE;
+            let (w, h) = (size.0 as i32, size.1 as i32);
+            let top = WS_EX_TOPMOST | WS_EX_NOACTIVATE;
+            CreateWindowExW(top, class, None, style, 0, 0, w, h, None, None, None, None).unwrap()
+        };
+        let present = |hwnd: HWND, frame: &exact_windows::Frame| unsafe {
+            let mut info = BITMAPINFO::default();
+            info.bmiHeader.biSize = size_of::<BITMAPINFOHEADER>() as u32;
+            info.bmiHeader.biWidth = frame.width as i32;
+            info.bmiHeader.biHeight = -(frame.height as i32);
+            info.bmiHeader.biPlanes = 1;
+            info.bmiHeader.biBitCount = 32;
+            let (w, h) = (frame.width as i32, frame.height as i32);
+            let bits = frame.pixels.as_ptr().cast();
+            let dc = GetDC(Some(hwnd));
+            let rows = StretchDIBits(
+                dc,
+                0,
+                0,
+                w,
+                h,
+                0,
+                0,
+                w,
+                h,
+                Some(bits),
+                &info,
+                DIB_RGB_COLORS,
+                SRCCOPY,
+            );
+            ReleaseDC(Some(hwnd), dc);
+            assert!(rows > 0);
+        };
+        let mut app = Display::open(&program, size, dpi, || {}).unwrap();
+        app.dispatch(Input::Expose, |f, _| Ok(f)).unwrap();
+        for full in [false, true] {
+            let mut times = Vec::new();
+            for i in 0..240 {
+                let start = Instant::now();
+                if full {
+                    app.host.set_dark(i % 2 == 0);
+                }
+                let input = match full {
+                    true => Input::Tick,
+                    false => Input::Wheel(200, 200, 96. + (i % 5) as f32 * 40.),
+                };
+                let mut shown = false;
+                app.dispatch(input, |frame, _| {
+                    assert_eq!((frame.width, frame.height), size);
+                    present(window, &frame);
+                    shown = true;
+                    Ok(frame)
+                })
+                .unwrap();
+                assert!(shown, "step {i} showed nothing");
+                times.push(start.elapsed().as_secs_f64() * 1000.);
+            }
+            times.sort_by(f64::total_cmp);
+            let what = if full { "redraw" } else { "fling" };
+            let (middle, high, most) = (times[120], times[228], times[239]);
+            println!("{what} {size:?} at {dpi}: p50 {middle:.1} p95 {high:.1} max {most:.1} ms");
+            assert!(high <= limit, "{what} took {high:.1} ms, over {limit}");
+        }
+        unsafe { DestroyWindow(window).unwrap() };
+    }
+}
+
 #[test]
 fn seeded_nested_scroll_matches_a_full_frame_and_preserves_input() {
     for window in [false, true] {

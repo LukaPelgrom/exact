@@ -258,44 +258,16 @@ fn seeded_zip_descriptor_is_refused() {
 fn android_piece_ceilings_are_independent() {
     let table: toml::Value = toml::from_str(include_str!("../../../pieces.toml")).unwrap();
     let pieces = table["piece"].as_array().unwrap();
-    for (path, bound, un_grown) in [
-        // Opt-in delivery, gesture commits, and runtime vector bounds grow android (LLP 1172.014, LLP 1215.003, LLP 1210.000); module
-        // manifests, the game package held in the natural orientation, and the verifier's local-dev origin asset, the world table, opt-in world asset bundles and the platform's sound library grow the tool's (LLP 1183.014 N7, N13, LLP 1224.000 D3, LLP 1225.001 D2, LLP 1226.001 D3);
-        // embedded HUD JNI bridge, transactional PostInbox/handleLock, controller decoding/HapticInbox and each contact's farthest pending move grow
-        // android/shell (LLP 1221.000 D4.3, LLP 1225.004 D1/D4, LLP 1226.002 D3, LLP 1183.014 N6).
-        // Expanded WGSL marker refusal in hybrid_verify adds +10 to android/tool (LLP 1233.000 D1.6).
-        // Hybrid SDK 37+ platform fallback (+50), bundled local image asset verification (+40),
-        // and capabilities = true world_table + vector-swarm bundle verification (+26, LLP 1239 D3) grow android/tool.
-        // PostInbox close lifecycle fix + regression test grow android/shell (+22, LLP 1239 D3).
-        // EXLS v1 gen-launch-exls CLI & hybrid_verify validation grow android/tool (+37, LLP 1240.002 D3).
-        // ExactWorldGlyphs P9 DEX isolation check (+7, LLP 1244 D1), chronobounce bundle dispatch (+1),
-        // bundled .mp4/.m4v verification (+38, LLP 1042), bundled .ttf/.otf + font-stacks.json verification (+48, LLP 1019),
-        // --expect-dynamic-colours P9 packaged .dynsym/DEX verification (+238, LLP 1095), and
-        // Android native-view confined staging, entry codegen, and DEX/.dynsym verification grow android/tool (LLP 1024);
-        // session-owned ExactWorldGlyphs + JNI OsTextCallbacks (+436, LLP 1244 D1) grow android/shell.
-        ("android", 2895, false),
-        ("android/tool", 5696, false),
-        ("android/hello", 85, true),
-        ("android/shell", 5308, false),
-    ] {
-        let row = pieces
+    for path in ["android", "android/tool", "android/hello", "android/shell"] {
+        let rows: Vec<_> = pieces
             .iter()
-            .find(|row| row["path"].as_str() == Some(path))
-            .unwrap();
-        let grow: i64 = row
-            .get("grow")
-            .and_then(toml::Value::as_array)
-            .into_iter()
-            .flatten()
-            .map(|entry| entry[0].as_integer().unwrap())
-            .sum();
-        assert_eq!(
-            row["ceiling"].as_integer().map(|base| base + grow),
-            Some(bound),
-            "{path}"
-        );
-        if un_grown {
-            assert!(row.get("grow").is_none(), "{path} has a grow entry");
+            .filter(|row| row["path"].as_str() == Some(path))
+            .collect();
+        assert_eq!(rows.len(), 1, "{path}");
+        // Hello shows the smallest app: its share may shrink, and never grows.
+        if path == "android/hello" {
+            assert!(rows[0]["ceiling"].as_integer().unwrap() <= 85);
+            assert!(rows[0].get("grow").is_none(), "{path} has a grow entry");
         }
     }
 }

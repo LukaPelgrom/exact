@@ -90,7 +90,8 @@ Every host accepts all seven fields of `exactTime()`.
 | `safeAreaTop`, `safeAreaRight`, `safeAreaBottom`, `safeAreaLeft` | `number` | Web, iOS, Android, macOS | 0 |
 | `keyboardHeight` | `number` | Web, iOS, Android | 0 |
 | `prefersColorScheme` | `string` | Web, iOS, macOS | `"light"` |
-| `prefersReducedMotion`, `prefersReducedTransparency` | `bool` | Web, iOS | `false` |
+| `prefersReducedMotion` | `bool` | Web, iOS, Android | `false` |
+| `prefersReducedTransparency` | `bool` | Web, iOS | `false` |
 | `prefersContrast` | `string` | Web, iOS | `"no-preference"` |
 | `screenReader` | `string` | iOS (`"on"` or `"off"`) | `"unknown"` |
 | `accessibilityTextSize` | `bool` | iOS | `false` |

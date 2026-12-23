@@ -1,0 +1,16 @@
+check = "cargo.exe test --locked --release -p exact-windows-app --features standard --test desktop -- --ignored --test-threads=1 --nocapture"
+
+builds = "Run Windows Cargo from the Linux subsystem on the dedicated Windows desktop."
+exclusive = ["build-directory", "windows-desktop"]
+
+gate = false
+daily = true
+platform = "linux"
+paths = ["host/windows", "host/linux/src"]
+requires = [
+    'test "$EXACT_WINDOWS_DESKTOP" = 1',
+    "command -v cargo.exe",
+    "rustc.exe -vV | grep -q 'host: .*windows-msvc'",
+]
+
+reason = "Use a signed-in, unlocked test desktop. Open the packaged program, operate it by mouse, keyboard and UI Automation, and read its saved values."

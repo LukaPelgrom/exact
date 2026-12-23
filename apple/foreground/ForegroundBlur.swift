@@ -5,6 +5,10 @@ import UIKit
 @MainActor private let blurContextKey = unsafeBitCast(
   BlurredTextLabel.self, to: UnsafeRawPointer.self)
 
+@MainActor func replacesBlurLabel(_: SessionView, _ old: UIView, _ next: UIView.Type) -> Bool {
+  old is ForegroundBlurSurface || next is ForegroundBlurSurface.Type
+}
+
 extension SessionView {
   func blurLabelType(_ id: UInt32, _ base: UIView.Type) -> UIView.Type {
     guard let _: ExactSceneForegroundBlur = snapshot?.row(id, .foregroundblur) else { return base }
@@ -94,12 +98,8 @@ extension CIContext {
     view.setNeedsDisplay()
   }
 
-  func draw(in view: UIView, text: () -> Void) {
-    let bounds = view.bounds
-    guard radius > 0, let renderer, !bounds.isEmpty else {
-      text()
-      return
-    }
+  func draw(in view: UIView, bounds: CGRect, text: () -> Void) {
+    guard let renderer, !view.bounds.isEmpty else { return text() }
     let format = UIGraphicsImageRendererFormat(for: view.traitCollection)
     format.opaque = false
     let source = UIGraphicsImageRenderer(bounds: bounds, format: format).image { _ in text() }
@@ -138,7 +138,11 @@ private final class BlurredTextLabel: PlatformLabel, ForegroundBlurSurface {
     }
   }
 
-  override func drawText(in rect: CGRect) {
-    foregroundInk.draw(in: self) { super.drawText(in: rect) }
+  // A zero radius keeps this label. UIKit draws the sharp edge strips itself.
+  override func draw(_ rect: CGRect) {
+    guard foregroundInk.renderer != nil else { return super.draw(rect) }
+    foregroundInk.draw(in: self, bounds: prepareBlurBounds(self)) { super.drawText(in: bounds) }
   }
 }
+
+@MainActor private func prepareBlurBounds(_ label: some UIView) -> CGRect { label.bounds }

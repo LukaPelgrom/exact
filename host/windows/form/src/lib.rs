@@ -53,9 +53,18 @@ impl Label {
     pub fn style(&self) -> exact_windows::LabelStyle {
         use exact_scene::text::WhiteSpace::{Pre, PreWrap};
         exact_windows::LabelStyle {
-            size: self.size,
-            weight: self.weight,
-            italic: false,
+            face: exact_windows::LabelFace {
+                size: self.size,
+                weight: self.weight,
+                italic: false,
+                family: 0,
+                spacing: 0.,
+                tabular: false,
+                decoration: 0,
+            },
+            clamp: 0,
+            balance: false,
+            height: None,
             rtl: false,
             break_words: self.break_words,
             space: if self.wrap { PreWrap } else { Pre },

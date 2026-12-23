@@ -1122,6 +1122,30 @@ component App:
   view:
     text "home"
 ---
+== route-param-type
+routes nav:
+  home "/"
+  item "/item/:id" Item
+component App:
+  view:
+    main:
+      outlet
+component Item(id: number):
+  view:
+    text(`Item ${id}`)
+---
+== route-param-type
+routes nav:
+  home "/"
+  search "/search" ?page: uint = first Search
+component App:
+  view:
+    main:
+      outlet
+component Search(page: number):
+  view:
+    text(`Page ${page}`)
+---
 == route-pattern
 routes nav:
   home "/"

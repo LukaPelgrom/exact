@@ -4,8 +4,8 @@
 import { afterAll, describe, setDefaultTimeout, test } from 'bun:test';
 import assert from 'node:assert/strict';
 import { stat, utimes } from 'node:fs/promises';
-import { appendFileSync, cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
-import { dirname, join } from 'node:path';
+import { appendFileSync, chmodSync, cpSync, existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
+import { basename, dirname, join } from 'node:path';
 import { BODIES, main as command, NAMES, stripPublishedBanner } from '../tool.mjs';
 import { assertLock, cargoEnv, engineState, holds, INPUTS, OUTPUTS, readGame, Refusal } from '../line.mjs';
 import { gained, scaffold as copy } from '../new.mjs';
@@ -368,17 +368,433 @@ describe('the launcher and the engine command', () => {
     return { code: child.exitCode, out: child.stdout.toString(), err: child.stderr.toString() };
   };
 
+  test('ship --mac selects the Mac delivery alone and still checks the engine pin', async () => {
+    const { game, engine } = fresh();
+    const calls = [], commands = { ship: (_, flags) => calls.push(flags) };
+    const ship = (...options) => main(['ship', ...options], { cwd: game, commands });
+    await ship('--mac');
+    for (const options of [['--mac', 'extra'], ['--mac', '--webgpu', 'hardware'], ['--webgpu', '--mac']]) {
+      await assert.rejects(ship(...options), /invalid ship options/);
+    }
+    appendFileSync(join(engine, 'game/GUIDE.md'), 'dirty input');
+    await assert.rejects(ship('--mac'), Refusal);
+    assert.deepEqual(calls, [['--mac']]);
+  });
+
+  const desktop = 'cfg(not(any(target_arch = "wasm32", target_os = "android", target_os = "ios")))';
+  test('a Mac delivery disables the fallback only in its private snapshot', async () => {
+    const { macSnapshot } = await import('../ship.mjs');
+    const { game, at } = fresh(), source = readGame(game);
+    const original = read(source.file), lock = read(game, 'Cargo.lock');
+    const dir = join(at, 'player');
+    const copy = await macSnapshot(source, dir);
+    const native = doc => doc.target[desktop].dependencies['exact-game-native'];
+    assert.equal(native(copy.manifest)['default-features'], false);
+    assert.equal(native(source.manifest)['default-features'], undefined);
+    assert.equal(read(copy.dir, 'src/main.rs'), read(game, 'src/main.rs'));
+    assert.equal(read(source.file), original);
+    assert.equal(read(game, 'Cargo.lock'), lock);
+    edit(source.file, 'exact-game-native =', 'something-else =');
+    await assert.rejects(macSnapshot(readGame(game), join(at, 'other')), /exact-game-native/);
+  });
+
+  test('the Mac delivery still accepts games with the original non-web host dependency', async () => {
+    const { macSnapshot } = await import('../ship.mjs');
+    const { game, at } = fresh(), source = readGame(game);
+    const legacy = 'cfg(not(target_arch = "wasm32"))';
+    const targets = source.manifest.target;
+    targets[legacy] = targets[desktop];
+    delete targets[desktop];
+    writeFileSync(source.file, Bun.TOML.stringify(source.manifest));
+    const copy = await macSnapshot(readGame(game), join(at, 'legacy'));
+    assert.equal(copy.manifest.target[legacy].dependencies['exact-game-native']['default-features'], false);
+  });
+
+  test('the Mac baker takes a name absent from the game and dependency locks', async () => {
+    const { writeMacBaker } = await import('../ship.mjs');
+    const { game, at } = fresh();
+    const source = { ...readGame(game), name: 'exact-standalone-bake' };
+    const pins = [{ name: source.name }, { name: source.name + '-private' }];
+    const file = join(at, 'baker.toml');
+    const name = writeMacBaker(source, file, pins);
+    const manifest = Bun.TOML.parse(read(file));
+    assert.ok(!pins.some(pin => pin.name === manifest.package.name));
+    assert.equal(manifest.package.name, name);
+    assert.equal(manifest.bin[0].name, name);
+    assert.equal(manifest.dependencies.authored.package, source.name);
+  });
+
+  test('a Mac build keeps the game’s pins while adding packages only the baker needs', async () => {
+    const { macPackages } = await import('../ship.mjs');
+    const pinned = { name: 'art', version: '1.0.0', source: 'registry+local' };
+    const shared = { name: 'math', version: '2.0.1' };
+    const baker = { name: 'bake', version: '1.0.0' };
+    const game = [pinned, shared];
+    const newer = { ...shared, version: '3.0.0' };
+    const engine = [shared, newer, baker];
+    assert.deepEqual(macPackages(game, engine), [pinned, shared, newer, baker]);
+    assert.deepEqual(game, [pinned, shared]);
+    assert.deepEqual(engine, [shared, newer, baker]);
+  });
+
+  test('a Mac delivery refuses changes made in the tested copy', async () => {
+    const { captureSnapshot } = await import('../snapshot.mjs');
+    const { macSnapshot } = await import('../ship.mjs');
+    const { game, at } = fresh();
+    const source = join(at, 'source');
+    const { digest } = captureSnapshot(readGame(game), source, { delivery: true });
+    await macSnapshot(readGame(source), join(at, 'unchanged'), digest);
+    writeFileSync(join(source, 'fixture.bin'), 'changed during test');
+    await assert.rejects(macSnapshot(readGame(source), join(at, 'player'), digest), /changed/);
+  });
+
+  test('a Mac delivery rechecks the original game at publication', async () => {
+    const { freezeMac, publishMac } = await import('../ship.mjs');
+    const { game, at } = fresh();
+    const work = join(at, 'building'), out = join(work, 'product');
+    mkdirSync(work);
+    const { cache, cwd, digest } = await freezeMac(readGame(game), work);
+    mkdirSync(out);
+    appendFileSync(join(game, 'src/lib.rs'), '// changed after proof');
+    await assert.rejects(publishMac(readGame(game), out, dirname(cwd), cache, digest), /game inputs changed/);
+    assert(existsSync(out));
+  });
+
+  test('a Mac delivery rechecks the engine at publication', async () => {
+    const { freezeMac, publishMac } = await import('../ship.mjs');
+    const { game, engine, at } = fresh();
+    const work = join(at, 'building'), out = join(work, 'product');
+    mkdirSync(work);
+    const { cache, cwd, digest } = await freezeMac(readGame(game), work);
+    mkdirSync(out);
+    appendFileSync(join(engine, 'game/GUIDE.md'), 'changed after proof');
+    await assert.rejects(publishMac(readGame(game), out, dirname(cwd), cache, digest), Refusal);
+    assert(existsSync(out));
+  });
+
+  test('a changed checkout output cannot publish under its original fingerprint', async () => {
+    const { freezeMac, publishMac } = await import('../ship.mjs');
+    const { game, at } = fresh();
+    const work = join(at, 'building');
+    const out = join(work, 'product'), output = join(work, 'pin', 'dist');
+    mkdirSync(work);
+    const { cache, cwd, digest } = await freezeMac(readGame(game), work);
+    mkdirSync(out);
+    mkdirSync(output, { recursive: true });
+    writeFileSync(join(output, 'input'), 'changed after checkout');
+    await assert.rejects(publishMac(readGame(game), out, dirname(cwd), cache, digest), /engine inputs changed/);
+    assert(!existsSync(cache));
+    assert(existsSync(out));
+  });
+
+  test('only a verified Mac build of these engine bytes can warm the next delivery', async () => {
+    const { freezeMac, publishMac } = await import('../ship.mjs');
+    const { game, at, engine } = fresh();
+    const work = join(at, 'building');
+    const marker = join(game, 'marker');
+    let previous;
+    const freeze = async (expected, output) => {
+      mkdirSync(work);
+      const { cache, cwd, digest } = await freezeMac(readGame(game), work);
+      if (expected) assert.equal(cwd, previous, 'generated files may refer to absolute output paths');
+      else assert.notEqual(cwd, previous, 'a surviving compiler must not share a directory with its retry');
+      previous = cwd;
+      const checked = cwd, build = dirname(cwd), artifact = join(build, 'object');
+      assert.equal(existsSync(artifact) ? read(artifact) : undefined, expected);
+      if (expected) {
+        assert(!existsSync(cache));
+        assert.equal(read(work, 'retired', 'object'), expected);
+      }
+      assert.equal(read(checked, 'marker'), read(marker));
+      assert.equal(lstatSync(join(checked, 'engine/game/GUIDE.md')).mtimeMs === 1000, !!expected);
+      if (output) {
+        writeFileSync(artifact, output);
+        const out = join(work, 'product');
+        mkdirSync(out);
+        await publishMac(readGame(game), out, build, cache, digest);
+      }
+      rmSync(work, { recursive: true });
+    };
+    writeFileSync(marker, 'before');
+    await freeze(undefined, 'first');
+    writeFileSync(marker, 'second');
+    utimesSync(marker, 1, 1);
+    await freeze('first', 'second');
+    await freeze('second');
+    await freeze(undefined, 'after failure');
+    symlinkSync(join(at, 'external'), join(engine, 'gpu/redirect'));
+    writeFileSync(join(at, 'external'), 'outside the private checkout');
+    git(engine, 'add', 'gpu/redirect');
+    git(engine, 'commit', '-m', 'redirect');
+    edit(join(game, 'Cargo.toml'), readGame(game).line, git(engine, 'rev-parse', 'HEAD').trim());
+    await assert.rejects(freeze(undefined), /outside the private checkout/);
+  });
+
+  test('only identical verified game inputs preserve freshness for both Mac builds', async () => {
+    const { freezeMac, macSnapshot, publishMac } = await import('../ship.mjs');
+    const { game, at } = fresh();
+    const work = join(at, 'building'), out = join(work, 'product');
+    const file = join(game, 'dist', 'input');
+    mkdirSync(dirname(file), { recursive: true });
+    writeFileSync(file, 'one');
+    let published;
+    const build = async (warm, publish = true) => {
+      mkdirSync(work);
+      const { cache, cwd, digest, previous } = await freezeMac(readGame(game), work);
+      const player = await macSnapshot(readGame(cwd), join(work, 'player'), digest, previous);
+      assert.equal(previous?.digest === digest, warm);
+      const receipt = basename(cache);
+      assert.doesNotMatch(receipt, /^[a-f0-9]{64}-/, 'a launcher without game receipts must not be able to claim this cache');
+      assert(Buffer.byteLength(receipt) <= 101, 'leave the same room for a deep game directory');
+      const { since } = JSON.parse(read(dirname(cwd), 'inputs.json'));
+      if (warm) assert.equal(since, published);
+      if (publish) published = since;
+      for (const root of [cwd, player.dir]) {
+        assert.equal(read(root, 'dist/input'), read(file));
+        for (const name of ['src/main.rs', 'dist/input']) {
+          const date = lstatSync(join(root, name)).mtimeMs;
+          assert(date > 1000);
+          if (warm) assert(Math.abs(date - since) < 1, join(root, name));
+        }
+      }
+      if (publish) {
+        mkdirSync(out);
+        await publishMac(readGame(game), out, dirname(cwd), cache, digest);
+      }
+      rmSync(work, { recursive: true });
+      return cache;
+    };
+    const cache = await build(false);
+    writeFileSync(join(cache, 'source/dist/input'), 'ignored');
+    await build(true);
+    writeFileSync(file, 'two');
+    utimesSync(file, 1, 1);
+    await build(false);
+    chmodSync(file, 0o755);
+    await build(false);
+    mkdirSync(join(game, 'empty'));
+    await build(false);
+    await build(true, false);
+    await build(false);
+  });
+
+  test('a Mac game edit invalidates even a Cargo profile skipped during the edit', async () => {
+    const { freezeMac, publishMac } = await import('../ship.mjs');
+    const { at, game } = fresh();
+    const work = join(at, 'building'), out = join(work, 'product');
+    const probe = join(game, 'probe');
+    mkdirSync(probe);
+    writeFileSync(join(probe, 'Cargo.toml'), '[workspace]\n[package]\nname="probe"\nversion="1.0.0"\n[[bin]]\nname="probe"\npath="probe.rs"\n');
+    writeFileSync(join(probe, 'Cargo.lock'), 'version = 4\n[[package]]\nname = "probe"\nversion = "1.0.0"\n');
+    const source = join(probe, 'probe.rs');
+    const build = async (version, ...profile) => {
+      writeFileSync(source, `fn main() { println!("${version}"); }`);
+      utimesSync(source, 1, 1);
+      mkdirSync(work);
+      const { cache, cwd, digest } = await freezeMac(readGame(game), work);
+      const env = { ...process.env, CARGO_HOME: unconfigured, CARGO_TARGET_DIR: join(cwd, 'target') };
+      const result = Bun.spawnSync(['cargo', 'run', '--frozen', '--quiet', ...profile], { cwd: join(cwd, 'probe'), env });
+      assert.equal(result.exitCode, 0, result.stderr.toString());
+      assert.equal(result.stdout.toString().trim(), version);
+      mkdirSync(out);
+      await publishMac(readGame(game), out, dirname(cwd), cache, digest);
+      rmSync(work, { recursive: true });
+    };
+    await build('before');
+    await build('after', '--release');
+    await build('after');
+  });
+
+  test('deep game inputs and compiler outputs fit on both Mac deliveries', async () => {
+    const { freezeMac, publishMac } = await import('../ship.mjs');
+    const { game, at } = fresh();
+    const work = join(at, 'building');
+    let file = 'dist';
+    while (Buffer.byteLength(join(at, 'source', file)) < 850) file += '/' + 'd'.repeat(90);
+    file += '/' + 'f'.repeat(950 - Buffer.byteLength(join(at, 'source', file)) - 1);
+    mkdirSync(dirname(join(game, file)), { recursive: true });
+    writeFileSync(join(game, file), 'placed');
+    for (let run = 0; run < 2; run++) {
+      mkdirSync(work);
+      const { cache, cwd, digest } = await freezeMac(readGame(game), work);
+      assert(Buffer.byteLength(join(cwd, file)) < 1024);
+      assert.equal(read(cwd, file), 'placed');
+      const generated = join(dirname(cwd), 'player', file);
+      if (run === 0) {
+        mkdirSync(dirname(generated), { recursive: true });
+        writeFileSync(generated, 'compiled');
+      } else {
+        assert.equal(read(generated), 'compiled');
+      }
+      const out = join(work, 'product');
+      mkdirSync(out);
+      await publishMac(readGame(game), out, dirname(cwd), cache, digest);
+      rmSync(work, { recursive: true });
+    }
+  });
+
+  test('a redirected cache rebuilds without touching the destination', async () => {
+    const { freezeMac, publishMac } = await import('../ship.mjs');
+    const { game, at } = fresh();
+    const work = join(at, 'building');
+    const out = join(work, 'product'), other = join(at, 'other');
+    mkdirSync(other);
+    writeFileSync(join(other, 'keep'), 'untouched');
+    writeFileSync(join(game, 'marker'), 'in the game');
+    const restore = async (change, reused = false) => {
+      mkdirSync(work);
+      const { cache, cwd, digest } = await freezeMac(readGame(game), work);
+      const checked = cwd, build = dirname(cwd);
+      assert.equal(existsSync(join(build, 'old')), reused);
+      const generated = join(build, 'player/generated');
+      if (existsSync(generated)) writeFileSync(generated, 'rebuilt');
+      assert.equal(read(checked, 'marker'), 'in the game');
+      const marker = lstatSync(join(checked, 'marker'));
+      assert.notEqual(marker.ino, lstatSync(join(game, 'marker')).ino);
+      assert(marker.mtimeMs > 1000);
+      assert.equal(read(other, 'keep'), 'untouched');
+      assert(!existsSync(join(other, 'engine')));
+      writeFileSync(join(build, 'old'), 'discard');
+      mkdirSync(out);
+      await publishMac(readGame(game), out, build, cache, digest);
+      rmSync(work, { recursive: true });
+      change?.(cache);
+    };
+    await restore(cache => {
+      mkdirSync(join(cache, 'player'));
+      symlinkSync(other, join(cache, 'player/release'));
+    });
+    await restore(cache => {
+      rmSync(join(cache, 'source'), { recursive: true });
+      symlinkSync(other, join(cache, 'source'));
+    });
+    await restore(cache => {
+      rmSync(join(cache, 'source/marker'));
+      linkSync(join(game, 'marker'), join(cache, 'source/marker'));
+      utimesSync(join(game, 'marker'), 1, 1);
+    });
+    await restore(cache => {
+      mkdirSync(join(cache, 'player'));
+      linkSync(join(other, 'keep'), join(cache, 'player/generated'));
+    }, true);
+    await restore(cache => symlinkSync('old', join(cache, 'generated')), true);
+    await restore(cache => {
+      rmSync(cache, { recursive: true });
+      symlinkSync(other, cache);
+    });
+    await restore();
+  });
+
+  test('files produced at checkout count even inside ignored outputs', async () => {
+    const { freezeMac } = await import('../ship.mjs');
+    const { game, at } = fresh();
+    const work = join(at, 'building');
+    const hooks = join(at, 'hooks'), config = join(at, 'gitconfig');
+    mkdirSync(hooks);
+    writeFileSync(config, `[core]\n hooksPath = "${hooks}"\n`);
+    const before = process.env.GIT_CONFIG_GLOBAL;
+    const key = async (value, extra = '') => {
+      writeFileSync(join(hooks, 'post-checkout'), `#!/bin/sh\nmkdir -p dist\necho ${value} > dist/input\ntouch -t 200001010000 dist/input\n${extra}\n`, { mode: 0o755 });
+      mkdirSync(work);
+      const { cache } = await freezeMac(readGame(game), work);
+      assert.equal(read(work, 'pin', 'dist', 'input').trim(), value);
+      rmSync(work, { recursive: true });
+      return cache.split('/').at(-1).slice(0, 64);
+    };
+    try {
+      process.env.GIT_CONFIG_GLOBAL = config;
+      const first = await key('first');
+      assert.equal(first, await key('first'));
+      assert.notEqual(first, await key('second'));
+      assert.notEqual(first, await key('first', 'mkdir dist/empty'));
+      assert.notEqual(first, await key('first', 'ln -s .. dist/engine'));
+      await assert.rejects(key('first', 'mkfifo dist/special'), /special file/);
+      rmSync(work, { recursive: true });
+      const shared = join(at, 'shared');
+      writeFileSync(shared, 'private');
+      await assert.rejects(key('first', `ln "${shared}" dist/other`), /outside the private checkout/);
+    } finally {
+      if (before === undefined) delete process.env.GIT_CONFIG_GLOBAL;
+      else process.env.GIT_CONFIG_GLOBAL = before;
+    }
+  });
+
+  test('the Mac build reads the private pin during an edit to the linked engine', async () => {
+    const { freezeMac } = await import('../ship.mjs');
+    const { game, engine, at } = fresh();
+    const guide = join('game', 'GUIDE.md'), before = read(engine, guide);
+    const { cwd: checked } = await freezeMac(readGame(game), at);
+    appendFileSync(join(engine, guide), 'live edit');
+    assert.equal(read(checked, 'engine', guide), before);
+    assert.notEqual(read(engine, guide), before);
+  });
+
+  test('the Mac build checks both private engine links before publishing', async () => {
+    const { freezeMac, checkMacPin } = await import('../ship.mjs');
+    const { captureSnapshot } = await import('../snapshot.mjs');
+    const { game, engine, at } = fresh();
+    const { engineRoot, cwd } = await freezeMac(readGame(game), at);
+    const checked = readGame(cwd);
+    const player = join(at, 'player');
+    captureSnapshot(checked, player, { delivery: true });
+    const source = readGame(player);
+    const verify = () => checkMacPin(engineRoot, checked, source);
+    verify();
+    for (const { engine: link } of [source, checked]) {
+      rmSync(link);
+      symlinkSync(engine, link);
+      assert.throws(verify, /engine link changed/);
+      rmSync(link);
+      symlinkSync(join(at, 'pin'), link);
+      verify();
+    }
+  });
+
+  test('a second Mac delivery preserves the first builder’s source and output', async () => {
+    const { shipMac } = await import('../ship.mjs');
+    const game = readGame(fresh().game);
+    const base = join(cargoEnv(game).CARGO_TARGET_DIR, 'mac');
+    mkdirSync(join(base, 'building'), { recursive: true });
+    writeFileSync(join(base, 'building/source'), 'first');
+    writeFileSync(join(base, 'released'), 'original');
+    await assert.rejects(shipMac(game), error => {
+      assert.match(error.message, /another Mac build/);
+      assert.match(error.message, /Cargo and all build scripts/);
+      return true;
+    });
+    assert.equal(read(base, 'building/source'), 'first');
+    assert.equal(read(base, 'released'), 'original');
+    assert.deepEqual(readdirSync(base).sort(), ['building', 'released']);
+  });
+
+  test('a Mac delivery needs a direct screen, a state hash and a fresh rendered image', async () => {
+    const { macResult } = await import('../ship.mjs');
+    const ok = { exitCode: 0, stderr: 'screen: direct Metal\n', stdout: '0123456789abcdef\n' };
+    const check = (patch, image = true) => macResult({ ...ok, ...patch }, image);
+    assert.equal(check({}), '0123456789abcdef');
+    const audio = 'sound 97723fd147c986cf 1600 frames at 48000 Hz\n';
+    assert.equal(check({ stdout: ok.stdout + audio }), '0123456789abcdef');
+    for (const extra of ['unexpected', audio + audio, 'sound', audio.replace('16','-16'),
+      audio.replace('48000', '0'), audio.replace('9772', 'x772'), '0123456789abcdef\n']) {
+      assert.throws(() => check({ stdout: ok.stdout + extra }), Refusal);
+    }
+    for (const patch of [{ exitCode: 1 }, { stderr: 'adapter Apple (Metal)' }, { stderr: '' }, { stdout: 'no draw' }]) {
+      assert.throws(() => check(patch), Refusal);
+    }
+    assert.throws(() => check({}, false), Refusal);
+  });
+
   test('the launcher runs the engine\'s tool through the link, and a refusal is one line with its fix and exit 2', () => {
     const { engine, game } = fresh();
     const guide = launch(game, 'guide');
     const expectedGuide = stripPublishedBanner(read(engine, 'game/GUIDE.md'));
     assert.deepEqual([guide.code, guide.err, guide.out], [0, '', expectedGuide]);
     assert.equal(guide.out.includes('Published on exact.expo.dev'), false);
-    assert.deepEqual(launch(game, 'play'), { code: 2, out: '', err: 'refused: game has no command "play"; fix: usage: game new <dir> [--starter <kind>] [--member] | game [--dir <game>] test [filter] | prove | inspect | ship [--webgpu hardware|software] | dev | guide | engine --at <path> | engine <commit>\n' });
+    assert.deepEqual(launch(game, 'play'), { code: 2, out: '', err: 'refused: game has no command "play"; fix: usage: game new <dir> [--starter <kind>] [--member] | game [--dir <game>] test [filter] | prove | inspect | ship [--mac | --webgpu hardware|software] | dev | guide | engine --at <path> | engine <commit>\n' });
     for (const flags of [['--webgpu'], ['--webgpu', 'typo'], ['--gpu', 'hardware'], ['--webgpu', 'hardware', '--record']]) {
       const run = launch(game, 'ship', ...flags);
       assert.equal(run.code, 2);
-      assert.equal(run.err, 'refused: invalid ship options; fix: ./game ship [--webgpu hardware|software]\n');
+      assert.equal(run.err, 'refused: invalid ship options; fix: ./game ship [--mac | --webgpu hardware|software]\n');
     }
     const dev = launch(game, 'dev', '--unknown-flag');
     assert.equal(dev.code, 2);

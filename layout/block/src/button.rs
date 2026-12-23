@@ -63,7 +63,6 @@ fn build(make: &MakeFrame, kind: &QuestionKind) -> Box<dyn SolverFrame> {
 /// A question whose inline size is the button's fit-content size, not yet measured.
 struct Fitting {
     space: ConstraintSpace,
-    offer: LayoutUnit,
     measure: bool,
     make: Box<MakeFrame>,
 }
@@ -88,15 +87,14 @@ impl ButtonFrame {
             QuestionKind::Layout(space) | QuestionKind::Measure(space)
                 if fits && space.fragmentainer.is_none() && space.fixed[0].is_none() =>
             {
-                space.inline_offer().map(|offer| (space, offer))
+                space.inline_offer().map(|_| space)
             }
             _ => None,
         };
         let inner = space.is_none().then(|| build(&make, kind));
-        let fitting = space.map(|(space, offer)| {
+        let fitting = space.map(|space| {
             Box::new(Fitting {
                 space: space.clone(),
-                offer,
                 measure: matches!(kind, QuestionKind::Measure(_)),
                 make: Box::new(make),
             })
@@ -141,11 +139,17 @@ impl SolverFrame for ButtonFrame {
             FrameStep::Finish(FrameAnswer::Intrinsic(sizes)) if self.fitting.is_some() => {
                 let Fitting {
                     mut space,
-                    offer,
                     measure,
                     make,
                 } = *self.fitting.take().unwrap();
-                let inline = offer.min(sizes.max_content).max(sizes.min_content);
+                let style = ctx.tree.style(ctx.node);
+                let calc = ctx.tree.calc_table();
+                let mut fit = space;
+                fit.auto_inline = AutoInline::FitContent;
+                let inline = match crate::Metrics::fit_offer(style, fit, calc, Some(sizes)) {
+                    Ok((inline, _)) => inline,
+                    Err(error) => return error.into(),
+                };
                 space.fixed[0] = Some((inline, Definite(true)));
                 let kind = if measure {
                     QuestionKind::Measure(space)

@@ -4,8 +4,8 @@
 //! native button's face keeps its tint (LLP 1115 D4), and a raster's tint is still its
 //! silhouette's paint.
 
-use crate::exact_runner::{DataError, DataSource, Runner};
 use crate::exact_runner::Kernel;
+use crate::exact_runner::{DataError, DataSource, Runner};
 use exact_kernel_style::{Color, ColorValue, StyleId};
 use exact_plan::Value;
 

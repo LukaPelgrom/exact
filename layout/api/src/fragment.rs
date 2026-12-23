@@ -298,6 +298,10 @@ pub(crate) struct Storage {
     pub(crate) lanes: Option<Box<dyn crate::lanes::LanesTable>>,
     /// Cached subtree natural-size predicates, keyed by tree `natural_gen`.
     natural_flags: crate::pages::Pages<(u64, u32)>,
+    /// How many operations the receipt of the last new width had.
+    pub(crate) receipt_len: usize,
+    /// The room of the last receipt's walk.
+    pub(crate) receipt_walk: Vec<crate::receipt::Children>,
 }
 
 /// The column records of an arena.
@@ -467,6 +471,60 @@ impl Storage {
             self.pending.push_back(Release::Items(steps));
         }
     }
+    /// Releases a fragment and, with the last reference, what it holds. The last child of
+    /// a short list is returned for the caller to release.
+    #[inline]
+    fn release_fragment(&mut self, id: FragmentId) -> Option<FragmentId> {
+        debug_assert!(self.fragments.contains_key(&id), "unknown fragment");
+        let mut inline = [FragmentId(0); crate::child_list::INLINE_LIST_CAP];
+        let last = self.fragments.vacate(&id, |slot| {
+            let (f, refs) = slot.as_mut()?;
+            *refs -= 1;
+            if *refs != 0 {
+                return None;
+            }
+            let released = match f.children.inline_slice() {
+                Some(children) => {
+                    for (id, child) in inline.iter_mut().zip(children) {
+                        *id = child.fragment;
+                    }
+                    Err(children.len())
+                }
+                None => Ok(f.children.released()),
+            };
+            let named = f.exclusions_out.is_some() | f.break_token.is_some() | f.lines.is_some();
+            let held = (
+                f.key.0,
+                named.then_some((f.exclusions_out, f.break_token, f.lines)),
+                released,
+            );
+            *slot = None;
+            Some(held)
+        });
+        let (space, named, released) = last?;
+        self.release_space(space);
+        if let Some((exclusions, token, lines)) = named {
+            if let Some(e) = exclusions {
+                self.pending.push_back(Release::Exclusions(e));
+            }
+            if let Some(t) = token {
+                self.pending.push_back(Release::Break(t));
+            }
+            if let Some(l) = lines {
+                self.pending.push_back(Release::Lines(l));
+            }
+        }
+        match released {
+            Err(len) => {
+                let (&last, others) = inline[..len].split_last()?;
+                others.iter().for_each(|&child| self.release(child));
+                return Some(last);
+            }
+            Ok(children) if children.is_empty() => {}
+            Ok(children) => self.pending.push_back(Release::Children(children)),
+        }
+        None
+    }
     fn release_one(&mut self, work: Release) {
         match work {
             Release::Items(_) => unreachable!("drained outside the arena borrow"),
@@ -484,38 +542,8 @@ impl Storage {
                 }
             }
             Release::Fragment(id) => {
-                debug_assert!(self.fragments.contains_key(&id), "unknown fragment");
-                let last = self.fragments.vacate(&id, |slot| {
-                    let (f, refs) = slot.as_mut()?;
-                    *refs -= 1;
-                    if *refs != 0 {
-                        return None;
-                    }
-                    let edges = (f.exclusions_out, f.break_token, f.lines);
-                    let held = (f.key.0, edges, core::mem::take(&mut f.children));
-                    *slot = None;
-                    Some(held)
-                });
-                let Some((space, (exclusions, token, lines), children)) = last else {
-                    return;
-                };
-                self.release_space(space);
-                if let Some(e) = exclusions {
-                    self.pending.push_back(Release::Exclusions(e));
-                }
-                if let Some(t) = token {
-                    self.pending.push_back(Release::Break(t));
-                }
-                if let Some(l) = lines {
-                    self.pending.push_back(Release::Lines(l));
-                }
-                if let Some(inline) = children.inline_slice() {
-                    for child in inline {
-                        self.release(child.fragment);
-                    }
-                } else if !children.is_empty() {
-                    self.pending
-                        .push_back(Release::Children(children.released()))
+                if let Some(child) = self.release_fragment(id) {
+                    self.release(child)
                 }
             }
             Release::Children(mut children) => {
@@ -767,14 +795,6 @@ impl FragmentArena {
     pub fn release(&self, id: FragmentId) {
         self.store.borrow_mut().release(id)
     }
-    pub(crate) fn retain_all(&self, ids: impl Iterator<Item = FragmentId>) {
-        let mut s = self.store.borrow_mut();
-        ids.for_each(|id| s.retain(id));
-    }
-    pub(crate) fn release_all(&self, ids: impl Iterator<Item = FragmentId>) {
-        let mut s = self.store.borrow_mut();
-        ids.for_each(|id| s.release(id));
-    }
     /// Release records containing owned allocations alongside the fragment edges: a
     /// step takes one from the iterator and drops it. An iterator that yields at most
     /// eight is drained here.
@@ -880,7 +900,18 @@ impl FragmentArena {
         if storage.pending.is_empty() {
             return 0;
         }
+        let mut next = None;
         for i in 0..limit {
+            if let Some(id) = next {
+                next = storage.release_fragment(id);
+                continue;
+            }
+            // Most work is a fragment, whose name needs no drop.
+            if let Some(&Release::Fragment(id)) = storage.pending.first.front() {
+                core::mem::forget(storage.pending.pop_front());
+                next = storage.release_fragment(id);
+                continue;
+            }
             let Some(work) = storage.pending.pop_front() else {
                 return i;
             };
@@ -894,6 +925,9 @@ impl FragmentArena {
             } else {
                 storage.release_one(work);
             }
+        }
+        if let Some(id) = next {
+            storage.release(id)
         }
         limit
     }
@@ -1031,13 +1065,21 @@ impl FragmentArena {
     /// Reads a cached natural-size predicate bit for `node` at tree generation `gen`.
     #[inline]
     pub fn natural_flag(&self, node: NodeKey, gen: u64, slot: u8) -> Option<bool> {
+        self.natural_flag_pair(node, gen, [slot; 2])[0]
+    }
+    /// Two of the bits `natural_flag` reads, in one lookup.
+    #[inline]
+    pub fn natural_flag_pair(&self, node: NodeKey, gen: u64, slots: [u8; 2]) -> [Option<bool>; 2] {
         let store = self.store.borrow();
-        let &(entry_gen, bits) = store.natural_flags.get(&node)?;
-        if entry_gen != gen {
-            return None;
-        }
-        let known = 1u32 << (slot * 2);
-        ((bits & known) != 0).then_some((bits & (known << 1)) != 0)
+        let kept = store
+            .natural_flags
+            .get(&node)
+            .filter(|entry| entry.0 == gen);
+        let bits = kept.map_or(0, |entry| entry.1);
+        slots.map(|slot| {
+            let known = 1u32 << (slot * 2);
+            ((bits & known) != 0).then_some((bits & (known << 1)) != 0)
+        })
     }
     /// Stores a cached natural-size predicate bit for `node` at tree generation `gen`.
     #[inline]

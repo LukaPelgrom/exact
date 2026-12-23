@@ -588,6 +588,8 @@ impl MeasuredBlockFrame {
             basis[0].map_or(self.space.available[0], Available::Definite),
             basis[1].map_or(Available::MaxContent, Available::Definite),
         ];
+        let calc = ctx.tree.calc_table();
+        basis[1] = self.metrics.cell_basis(parent, child, basis[1], calc);
         if orthogonal {
             // CSS Writing Modes §7.3.1. Only calculations needing a definite
             // inline basis use the fallback. Auto sizing still fits content.

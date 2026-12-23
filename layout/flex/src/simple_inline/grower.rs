@@ -4,7 +4,6 @@
 //! height is then added up from the layouts of its items.
 use super::support::grows;
 use super::*;
-use crate::fast_path::in_flow;
 
 /// How deep growing items inside each other are followed.
 const LEVELS: u8 = 16;

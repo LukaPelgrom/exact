@@ -307,12 +307,15 @@ component App
     )
     .unwrap();
     let k = r.kernel_mut();
-    let at = |k: &crate::exact_runner::Kernel, t: &str| k.node_by_key(k.find_by_test_id(t)[0]).unwrap().id;
+    let at = |k: &crate::exact_runner::Kernel, t: &str| {
+        k.node_by_key(k.find_by_test_id(t)[0]).unwrap().id
+    };
     let top = at(k, "root");
     k.compute_layout(top, Offer::definite(900.0, 2000.0))
         .unwrap();
     let k = r.kernel();
-    let text = |n: &crate::exact_runner::NodeRef<'_>| n.props.str(PropId::Text).unwrap_or("").to_owned();
+    let text =
+        |n: &crate::exact_runner::NodeRef<'_>| n.props.str(PropId::Text).unwrap_or("").to_owned();
     let find = |t: &str, s: &str| {
         under(k, at(k, t))
             .into_iter()
@@ -553,7 +556,9 @@ component App
         k.node_by_key(k.find_by_test_id("straight")[0]).unwrap().id,
     );
     for text in straight.iter().filter(|n| n.node_type == NodeType::Text) {
-        let hyphens = text.computed_style(exact_kernel_style::StyleMask::ALL).hyphens;
+        let hyphens = text
+            .computed_style(exact_kernel_style::StyleMask::ALL)
+            .hyphens;
         assert_eq!(
             hyphens,
             exact_kernel_style::Hyphens::Auto,
@@ -647,7 +652,9 @@ component App
     )
     .unwrap();
     let k = r.kernel_mut();
-    let at = |k: &crate::exact_runner::Kernel, t: &str| k.node_by_key(k.find_by_test_id(t)[0]).unwrap().id;
+    let at = |k: &crate::exact_runner::Kernel, t: &str| {
+        k.node_by_key(k.find_by_test_id(t)[0]).unwrap().id
+    };
     let top = at(k, "root");
     k.compute_layout(top, Offer::definite(400.0, 400.0))
         .unwrap();
@@ -706,7 +713,9 @@ component App
     )
     .unwrap();
     let k = r.kernel_mut();
-    let at = |k: &crate::exact_runner::Kernel, t: &str| k.node_by_key(k.find_by_test_id(t)[0]).unwrap().id;
+    let at = |k: &crate::exact_runner::Kernel, t: &str| {
+        k.node_by_key(k.find_by_test_id(t)[0]).unwrap().id
+    };
     let top = at(k, "root");
     k.compute_layout(top, Offer::definite(400.0, 800.0))
         .unwrap();
@@ -785,8 +794,8 @@ component App
 /// green against grey; a `tint` says otherwise.
 #[test]
 fn exact_content_draws_a_ring_and_state_as_a_second_colour() {
-    use exact_kernel_style::style::roles::role;
     use crate::exact_runner::Offer;
+    use exact_kernel_style::style::roles::role;
     use exact_kernel_style::{ColorValue, NodeType, PropId};
     let dir = Dir::new("content-state");
     let root = dir.write(
@@ -826,7 +835,9 @@ component App
     )
     .unwrap();
     let k = r.kernel_mut();
-    let at = |k: &crate::exact_runner::Kernel, t: &str| k.node_by_key(k.find_by_test_id(t)[0]).unwrap().id;
+    let at = |k: &crate::exact_runner::Kernel, t: &str| {
+        k.node_by_key(k.find_by_test_id(t)[0]).unwrap().id
+    };
     let top = at(k, "root");
     k.compute_layout(top, Offer::definite(900.0, 2000.0))
         .unwrap();
@@ -958,8 +969,8 @@ component App
 /// press, `disabled` and `testId` through.
 #[test]
 fn exact_content_draws_round_buttons_and_answer_tiles() {
-    use exact_kernel_style::style::roles::role;
     use crate::exact_runner::Offer;
+    use exact_kernel_style::style::roles::role;
     use exact_kernel_style::{ColorValue, NodeType, PropId, PropValue, StyleId};
     let dir = Dir::new("content-controls");
     let root = dir.write(
@@ -994,7 +1005,9 @@ component App
         "/",
     )
     .unwrap();
-    let at = |k: &crate::exact_runner::Kernel, t: &str| k.node_by_key(k.find_by_test_id(t)[0]).unwrap().id;
+    let at = |k: &crate::exact_runner::Kernel, t: &str| {
+        k.node_by_key(k.find_by_test_id(t)[0]).unwrap().id
+    };
     let layout = |r: &mut crate::exact_runner::Runner<NoData>| {
         let k = r.kernel_mut();
         let top = at(k, "root");

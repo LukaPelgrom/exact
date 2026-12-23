@@ -210,7 +210,7 @@ fn snapshot(
     let package = &rust_snapshot::package(&app)?
         .ok_or_else(|| protocol("Declare rust.module.package in app.json"))?;
     let plan = contract::CompileSession::new()
-        .compile_path_ported_for_target(&app.join("app.contract"), "linux")
+        .compile_path_ported(&app.join("app.contract"))
         .map_err(|errors| protocol(contract::format_compile_errors(&errors)))?;
     let contract::PortCompiled::Ordinary(plan, _) = plan else {
         return Err(protocol("Snapshots require an ordinary plan"));

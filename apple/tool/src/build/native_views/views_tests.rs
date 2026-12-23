@@ -25,12 +25,16 @@ fn check_widget_failures(uikit: bool) {
     fs::write(app.join("app.json"), r#"{"packages":["local/editor"]}"#).unwrap();
     fs::write(
         dir.join("module.contract"),
-        "module:\n  view text-editor:\n    prop lines: string[]\n",
+        "module:\n  view text-editor:\n    prop lines: string[]\n    prop card: option<Id<Card>>\n",
     )
     .unwrap();
     let schema = exact_module_schema::local::interface(app, "local/editor").unwrap();
     let framework = if uikit { "UIKit" } else { "AppKit" };
     let mut source = format!("import {framework}\n");
+    let bindings =
+        exact_module_schema::codegen::generate_swift6_package(&schema, &["core"], "Foundation")
+            .unwrap();
+    source.push_str(&bindings[0].content);
     super::emit(&schema, "LocalEditor", "EditorModule", &mut source);
     source.push_str(
         r##"
@@ -78,7 +82,10 @@ final class Editor: LocalEditor_TextEditor {
     return field
   }
   override func update(_ props: Props) throws {
-    guard let text = props.lines.first else { return }
+    guard let text = props.lines.first else {
+      precondition(props.card == ExactId_Card(rawValue: "01"))
+      return
+    }
     if text.hasPrefix("{") {
       _ = try JSONDecoder().decode(Document.self, from: Data(text.utf8))
     }
@@ -110,7 +117,7 @@ final class Editor: LocalEditor_TextEditor {
       #endif
       precondition(text == "Native view unavailable")
     }
-    let good = #"{"lines":[]}"#
+    let good = #"{"lines":[],"card":"01"}"#
     for parkEarly in [false, true] {
       try show(good)
       let editor = mount.instance as! Editor

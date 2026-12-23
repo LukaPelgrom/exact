@@ -852,6 +852,7 @@ pub(super) fn exercise_list_fixture(
     fs::write(
         dir.join("app.json"),
         serde_json::json!({
+            "lang": if case == "Keys" { "ja" } else { "en" },
             "data": if case == "Collection" { vec!["markdown-links"] } else { vec![] },
             "app":{"name":name,"id":format!("org.example.{}",name.to_lowercase())},
             "host":{"macos":{"workerEngine":worker,"window":{"keepRunning":matches!(case, "Windows" | "RenameRetirement"), "compactToolbar":compact_toolbar}}}

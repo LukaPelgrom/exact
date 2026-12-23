@@ -144,8 +144,8 @@ export function movedManifest(text, workspace, commit) {
 
 /** Seeds a game's lock from the engine's: Cargo keeps every version the engine's lock names
  * and drops the packages the game does not reach. Returns what Cargo resolved (`sourced`). */
-export function seedLock(dir, engine, env = process.env) {
-  copyFileSync(join(engine, 'game/Cargo.lock'), join(dir, 'Cargo.lock'));
+export function seedLock(dir, engine, env = process.env, seed = readFileSync(join(engine, 'game/Cargo.lock'))) {
+  writeFileSync(join(dir, 'Cargo.lock'), seed);
   const child = Bun.spawnSync(['cargo', 'metadata', '--format-version', '1', '--manifest-path', join(dir, 'Cargo.toml')], { cwd: dir, stdout: 'pipe', stderr: 'pipe', env: cargoEnv({ own: true, dir }, [], env) });
   if (child.exitCode !== 0) throw new Refusal(`Cargo did not resolve the game against its engine:\n${child.stderr.toString().trim()}`, 'read Cargo\'s message; the game\'s dependencies are paths through its engine link');
   return JSON.parse(child.stdout.toString()).packages.map(p => ({ name: p.name, source: p.source, manifest: p.manifest_path }));

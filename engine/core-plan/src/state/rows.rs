@@ -54,6 +54,7 @@ pub(crate) struct Rows {
     column: Option<Box<positions::Column>>,
     projection: Option<Box<leaves::Projection>>,
     region: u32,
+    depth: u16,
     /// The region's site, which prefixes its frame addresses, and its enclosing context.
     path: String,
     context: Context<Value>,
@@ -237,8 +238,7 @@ fn rows_mut(kept: &mut dyn Any) -> &mut Rows {
 }
 pub(crate) const FNS: Fns = Fns {
     whole: |program, p, region, scope, previous, writes, live| {
-        let root = Context::default();
-        let at = (region, "/0", &root);
+        let at = (region, "/0".into(), Context::default(), 0);
         let (nodes, rows) = program.whole(p, at, scope, previous, writes, live)?;
         Ok((nodes, Box::new(rows)))
     },
@@ -326,7 +326,7 @@ impl Sole for Nest<'_> {
         }
         // The nested region's reads are its own, not its occurrence's.
         let earlier = scope.reads().map(core::mem::take);
-        let at = (site.region, site.path.as_str(), &site.context);
+        let at = (site.region, site.path, site.context, site.depth);
         let enclosing = self.program.window_frames(&site.frames);
         let program = Program {
             enclosing: &enclosing,
@@ -442,7 +442,7 @@ impl<'a> Program<'a> {
     fn render(
         &self,
         p: &Plan,
-        at: (u32, &str, &Context<Value>),
+        rows: &Rows,
         scope: &mut dyn Scope,
         previous: &Instances<Value>,
         writes: &LocalWrites<Value>,
@@ -452,7 +452,8 @@ impl<'a> Program<'a> {
     ) -> Result<(Rendered, Vec<Nested>), Trap> {
         let row = Occurrence {
             plan: p,
-            at,
+            at: (rows.region, &rows.path, &rows.context),
+            depth: rows.depth,
             previous,
             writes,
             keyed,
@@ -476,18 +477,19 @@ impl<'a> Program<'a> {
     fn whole(
         &self,
         p: &Plan,
-        at: (u32, &str, &Context<Value>),
+        at: (u32, String, Context<Value>, u16),
         scope: &mut dyn Scope,
         previous: &Instances<Value>,
         writes: &LocalWrites<Value>,
         live: &mut Instances<Value>,
     ) -> Result<(Vec<Node<Value>>, Rows), Trap> {
-        let (region, path, context) = at;
+        let (region, path, context, depth) = at;
         let (items, subject) = reading(scope, |scope| self.occurrences(p, region, scope, &Fresh))?;
         let mut rows = Rows {
             region,
-            path: path.into(),
-            context: context.clone(),
+            path,
+            context,
+            depth,
             kept: Vec::with_capacity(items.len),
             subject,
             positions: self.positions,
@@ -501,7 +503,8 @@ impl<'a> Program<'a> {
         let mut inner = readers::Edits::default();
         let mut prev_reads = None;
         for (index, keyed) in items.keyed {
-            let (r, nested) = self.render(p, at, scope, previous, writes, live, &keyed, index)?;
+            let (r, nested) =
+                self.render(p, &rows, scope, previous, writes, live, &keyed, index)?;
             rows.bytes = charge(rows.bytes, r.bytes)
                 .map_err(|e| e.at(exact_core_eval::ReadSite::Region(rows.region)))?;
             let width = r.nodes.len();
@@ -1001,10 +1004,9 @@ impl Rows {
             {
                 hook.borrow().before_kept(p, slot, scope, turn)?;
             }
-            let at = (self.region, self.path.as_str(), &self.context);
             let (r, nested) = program.render(
                 p,
-                at,
+                self,
                 scope,
                 previous,
                 writes,

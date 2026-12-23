@@ -1,6 +1,6 @@
 use crate::alignment::*;
 use crate::distribution::{Resolution, Target};
-use crate::fast_path::{in_flow, Admission, Bases, Stack};
+use crate::fast_path::{Admission, Bases, Stack};
 use crate::geometry::*;
 use crate::item::*;
 #[cfg(exact_core_no_std)]
@@ -260,7 +260,7 @@ impl Layout {
                         && in_flow(cs)
                         && cs.writing.mode == WritingMode::HorizontalTb
                         && cs.flex_basis == LengthValue::Auto
-                        && !has_item_keywords(cs)
+                        && !cs.has_item_keywords()
                         && cs.aspect_ratio.is_none())
             })
     }
@@ -440,6 +440,10 @@ impl Layout {
                     !fitted_cross && ctx.prior.is_none(),
                     walk_budget,
                 );
+            // A percentage minimum can hold here, and the base of an item that flexes is its
+            // height without it.
+            let raised = (style.flex_grow > 0. || style.flex_shrink > 0.)
+                && item.metrics.min[1] > item.metrics.edges[1];
             let single_pass_row = self.c.main == 0
                 && matches!(parent.flex_wrap, FlexWrap::Nowrap | FlexWrap::Wrap)
                 && self.space.fragmentainer.is_none()
@@ -485,7 +489,7 @@ impl Layout {
                         unreachable!("a block-axis flex basis needs a block measurement")
                     };
                     space.ignore_own_size[1] = false;
-                    space.ignore_own_bounds[1] &= fitted_cross || ctx.prior.is_some();
+                    space.ignore_own_bounds[1] &= fitted_cross || raised;
                     q.kind = QuestionKind::Layout(space);
                 }
                 q

@@ -32,7 +32,7 @@ pub(crate) fn try_answer_simple_flex(
         return None;
     }
     let id = solve_simple_flex(
-        ctx.node,
+        (ctx.node, &ctx.tree.node_info(ctx.node)),
         space,
         ctx.key,
         ctx,
@@ -47,7 +47,7 @@ pub(crate) fn try_answer_simple_flex(
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
 pub(super) fn solve_simple_flex(
-    node: NodeKey,
+    (node, info): (NodeKey, &NodeInfo<'_>),
     space: &ConstraintSpace,
     key: Option<(SpaceId, Epoch)>,
     ctx: &StepContext<'_>,
@@ -57,9 +57,8 @@ pub(super) fn solve_simple_flex(
     validated: bool,
 ) -> Option<FragmentId> {
     let tree = ctx.tree;
-    let info = tree.node_info(node);
     let s = info.style;
-    if !root_container_is_simple(tree, node, s)
+    if !root_container_is_simple(info)
         || space.block_measurement_target().is_some()
         || space.fragmentainer.is_some()
         || space.exclusions.is_some()
@@ -74,7 +73,7 @@ pub(super) fn solve_simple_flex(
         if kids.len() >= 16 && s.aspect_ratio.is_none() {
             let mark = cold.obs_mark();
             let patched =
-                try_patch_prev_flex(node, s, space, key, &info, pf, ctx, cold, budget, depth);
+                try_patch_prev_flex(node, s, space, key, info, pf, ctx, cold, budget, depth);
             if patched.is_some() {
                 return patched;
             }
@@ -115,7 +114,14 @@ pub(super) fn solve_simple_flex(
     if visible_kids == 0 {
         let obs_mark = cold.obs_mark();
         let res = solve_abs_only_flex(
-            node, s, space, key, kids, abs_count, ctx, cold, budget, depth,
+            (node, info),
+            space,
+            key,
+            abs_count,
+            ctx,
+            cold,
+            budget,
+            depth,
         );
         if res.is_none() {
             cold.truncate_obs(obs_mark);
@@ -197,7 +203,7 @@ pub(super) fn solve_simple_flex(
     let height = c_inner[1].map(|_| Definite(c_definite[1]));
     if s.flex_wrap == FlexWrap::Wrap
         && a == 1
-        && !(c_definite[0] && height_sets_lines(tree, &info, c_size[1], height))
+        && !(c_definite[0] && height_sets_lines(tree, info, c_size[1], height))
     {
         return None;
     }
@@ -260,7 +266,7 @@ pub(super) fn solve_simple_flex(
                 || $item,
                 || $id,
                 node,
-                &info,
+                info,
                 space,
                 key,
                 ctx,
@@ -344,12 +350,12 @@ fn height_sets_lines(
         Some(Definite(true)) => true,
         // At its content's height it keeps the lines it had, though a negative margin can
         // make them overflow it on the way.
-        Some(_) => !crate::intrinsic::has_negative_margin(tree, info.children),
+        Some(_) => !has_negative_margin(tree, info.children),
         // Without a maximum there is a single line, but the height it finds can break it.
         None => {
             own.is_none()
                 && info.style.max_size[1] == LengthValue::Auto
-                && !crate::intrinsic::has_percentage_minimum(tree, info.children)
+                && !has_percentage_minimum(tree, info.children)
         }
     }
 }

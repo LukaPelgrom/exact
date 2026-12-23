@@ -1,0 +1,65 @@
+[package]
+name = "exact-windows-app"
+description = "The prebuilt programs that run a packaged app on Windows (LLP 1271.000)."
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+publish = false
+autobins = false
+
+[lib]
+test = false
+bench = false
+
+# Build each program alone. Cargo joins the features of targets it builds together.
+[[bin]]
+name = "exact-windows-plain"
+path = "src/plain.rs"
+bench = false
+test = false
+
+[[bin]]
+name = "exact-windows-standard"
+path = "src/standard.rs"
+required-features = ["standard"]
+bench = false
+test = false
+
+[[bin]]
+name = "exact-windows-script"
+path = "src/script.rs"
+required-features = ["script"]
+bench = false
+test = false
+
+[features]
+script = ["standard", "exact-windows/script"]
+standard = ["exact-windows/artwork", "exact-windows/controls", "exact-windows/forms", "exact-windows/outside", "exact-windows/place", "exact-windows/storage", "dep:exact-core-plan", "dep:serde_json", "dep:sha2"]
+
+[dependencies]
+exact-core-plan = { path = "../../../engine/core-plan", optional = true }
+exact-plan = { path = "../../../plan" }
+exact-windows = { path = "..", features = ["appearance", "directwrite", "semantics", "shell"] }
+exact-windows-api = { path = "../api" }
+serde_json = { version = "1", optional = true }
+sha2 = { version = "0.10", optional = true }
+
+[dev-dependencies]
+contract = { path = "../../../contract/cli" }
+exact-linux = { path = "../../linux" }
+exact-js-ibex-compile = { path = "../../../js/ibex-compile" }
+exact-windows-editor = { path = "../editor" }
+tempfile = "3"
+
+[target.'cfg(windows)'.dev-dependencies]
+windows-core = "0.62.2"
+windows = { version = "0.62.2", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_System_Com",
+    "Win32_System_StationsAndDesktops",
+    "Win32_System_Threading",
+    "Win32_System_Variant",
+    "Win32_UI_Accessibility",
+    "Win32_UI_WindowsAndMessaging",
+] }

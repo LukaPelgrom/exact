@@ -248,21 +248,16 @@ impl CoreLayoutDriver {
             };
         }
         let dom_parent_key = self.key_of(parent);
+        let (placed_parent, offset) = self.placement_past_tables(meta);
         // A mounted controller already places the pane. Subtracting intervening
         // static boxes again moves its content outside the controller.
-        if meta.placed_parent == dom_parent_key
+        if placed_parent == dom_parent_key
             || self
                 .observations
                 .as_ref()
                 .is_some_and(|s| s.owners.contains_key(&slot))
         {
-            return meta.placed_offset;
-        }
-        if let Some(anon) = self.table_anon_offset(meta.placed_parent, parent) {
-            return LayoutPoint {
-                x: meta.placed_offset.x + anon.x,
-                y: meta.placed_offset.y + anon.y,
-            };
+            return offset;
         }
         let mut sum_x: i64 = 0;
         let mut sum_y: i64 = 0;
@@ -271,24 +266,23 @@ impl CoreLayoutDriver {
             let Some(p_meta) = self.nodes.find(&slot_key(p_slot)) else {
                 break;
             };
-            if p_meta.key == meta.placed_parent {
+            if p_meta.key == placed_parent {
                 break;
             }
-            let at = if p_meta.parent.is_none() || p_meta.viewport().is_some() {
-                self.dom_offset(p_slot, p_meta)
-            } else {
-                p_meta.placed_offset
-            };
+            let (next_parent, mut at) = self.placement_past_tables(p_meta);
+            if p_meta.parent.is_none() || p_meta.viewport().is_some() {
+                at = self.dom_offset(p_slot, p_meta);
+            }
             sum_x += i64::from(at.x.raw());
             sum_y += i64::from(at.y.raw());
-            if p_meta.placed_parent == meta.placed_parent {
+            if next_parent == placed_parent {
                 break;
             }
-            cur = p_meta.parent;
+            cur = self.table_placing(p_slot).or(p_meta.parent);
         }
         LayoutPoint {
-            x: LayoutUnit::from_raw((i64::from(meta.placed_offset.x.raw()) - sum_x) as i32),
-            y: LayoutUnit::from_raw((i64::from(meta.placed_offset.y.raw()) - sum_y) as i32),
+            x: LayoutUnit::from_raw((i64::from(offset.x.raw()) - sum_x) as i32),
+            y: LayoutUnit::from_raw((i64::from(offset.y.raw()) - sum_y) as i32),
         }
     }
 
@@ -361,7 +355,8 @@ impl CoreLayoutDriver {
 fn box_interior(geometry: &Geometry, kind: LayoutKind) -> Option<LayoutInterior> {
     let p = geometry.padding;
     if matches!(kind, LayoutKind::Text | LayoutKind::AbsentText)
-        || cfg!(exact_native) && matches!(kind, LayoutKind::Field | LayoutKind::TextArea)
+        || cfg!(any(exact_native, feature = "field-insets"))
+            && matches!(kind, LayoutKind::Field | LayoutKind::TextArea)
         || cfg!(all(exact_native, exact_select_control)) && kind == LayoutKind::Select
     {
         let b = geometry.border;

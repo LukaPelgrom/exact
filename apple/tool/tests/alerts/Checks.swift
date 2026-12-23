@@ -315,8 +315,24 @@ final class AlertChecks {
           if next.height != height {
             press("Resize")
           } else {
-            controller.additionalSafeAreaInsets = next.insets
-            controller.view.layoutIfNeeded()
+            // UIKit can change the guide twice before the next display update.
+            var intermediate = next.insets
+            intermediate.left += 7
+            let original = host.frame
+            for insets in [intermediate, next.insets] {
+              // A window revision can arrive between the two sheet layouts on Duo.
+              if sheetStep == 1, insets == next.insets {
+                _ = host.resize(original.insetBy(dx: 1, dy: 0))
+              }
+              controller.additionalSafeAreaInsets = insets
+              controller.view.setNeedsLayout()
+              controller.view.layoutIfNeeded()
+              let current = controller.view.safeAreaLayoutGuide.layoutFrame
+              check(
+                root?.frame.origin == current.origin,
+                "sheet step \(sheetStep) left the previous origin at the end of layout")
+            }
+            if host.frame != original { _ = host.resize(original) }
           }
           DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { self.next() }
           return

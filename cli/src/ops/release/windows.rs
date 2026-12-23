@@ -2,6 +2,14 @@
 use super::*;
 use std::{fs, process::Command};
 
+/// Whether this is the checkout's own Hello. Every other app copies an
+/// installed program (LLP 1271.001).
+pub(super) fn source_hello(request: &Request) -> bool {
+    let hello = Path::new(env!("CARGO_MANIFEST_DIR")).join("../apps/hello");
+    let hello = hello.canonicalize().ok();
+    hello.is_some() && hello == request.cwd.canonicalize().ok()
+}
+
 pub(super) fn input(root: &Path, app: &Path) -> Result<Vec<u8>, String> {
     let hello = root.join("apps/hello").canonicalize().ok();
     if !root.join("host/windows/hello.rs").is_file()

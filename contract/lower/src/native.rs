@@ -343,11 +343,22 @@ impl Lowerer<'_> {
         let mut defaults = Vec::new();
         for (name, default) in &view.defaults {
             use contract_syntax::Expr;
-            let value = match default {
-                serde_json::Value::String(v) => Expr::Str(v.clone(), at),
-                serde_json::Value::Number(v) => Expr::Number(v.as_f64().unwrap(), at),
-                serde_json::Value::Bool(v) => Expr::Bool(*v, at),
-                serde_json::Value::Null => continue,
+            use serde_json::Value;
+            let id = view
+                .props
+                .get(name)
+                .and_then(|t| contract_types::native_view::id_entity(t));
+            let value = match (default, id) {
+                (Value::String(v), Some(entity)) => Expr::ParseId {
+                    entity: entity.into(),
+                    carrier: contract_syntax::IdCarrier::String,
+                    expr: Box::new(Expr::Str(v.clone(), at)),
+                    span: at,
+                },
+                (Value::String(v), None) => Expr::Str(v.clone(), at),
+                (Value::Number(v), None) => Expr::Number(v.as_f64().unwrap(), at),
+                (Value::Bool(v), None) => Expr::Bool(*v, at),
+                (Value::Null, None) => continue,
                 _ => {
                     return err(
                         "contract-view-prop",
@@ -372,7 +383,7 @@ impl Lowerer<'_> {
             matches!(
                 t,
                 Ty::String | Ty::Enum(_) | Ty::Number | Ty::Bool | Ty::Unknown
-            )
+            ) || local && matches!(t, Ty::Id(_, contract_syntax::IdCarrier::String))
         };
         for (key, a) in &keyed {
             let ty =

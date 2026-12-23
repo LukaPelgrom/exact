@@ -74,7 +74,10 @@ pub fn sends<const MOTION: bool, const TRANSFER: bool>() -> Result<(), String> {
             options.notices = Some(notices);
             let service = service.clone();
             move |_: &Plan| {
-                let window = service.window(id, sender, closing, move || {
+                let notify = move |notice| {
+                    let _ = sender.unbounded_send(notice);
+                };
+                let window = service.window(id, notify, closing, move || {
                     let _ = input.send(Action::Wake);
                 })?;
                 Ok(((), window))

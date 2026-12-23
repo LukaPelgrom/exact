@@ -940,22 +940,23 @@ fn seeded_export_expires_and_writes_one_new_file_verbatim() {
 #[cfg(feature = "copy-text")]
 #[test]
 fn seeded_delayed_copy_dies_on_focus_loss_and_never_replaces_an_earlier_write() {
+    let copy = |text: &str| copies::Output::Copy(text.into());
     let mut copies = copies::Pending::default();
     let first = copies.interval();
-    assert!(!copies.queue(None, "no press", || true));
-    assert!(!copies.queue(Some(first), "no wake", || false));
-    assert!(copies.queue(Some(first), "early", || true));
+    assert!(!copies.queue(None, copy("no press"), || true));
+    assert!(!copies.queue(Some(first), copy("no wake"), || false));
+    assert!(copies.queue(Some(first), copy("early"), || true));
     copies.cancel();
-    assert!(!copies.queue(Some(first), "late", || true));
+    assert!(!copies.queue(Some(first), copy("late"), || true));
     assert!(copies.take().is_none());
     let next = Some(copies.interval());
-    assert!(!copies.queue(next, &"a".repeat(65537), || true));
+    assert!(!copies.queue(next, copy(&"a".repeat(65537)), || true));
     for i in 0..16 {
-        assert!(copies.queue(next, &i.to_string(), || true));
+        assert!(copies.queue(next, copy(&i.to_string()), || true));
     }
-    assert!(!copies.queue(next, "overflow", || true));
+    assert!(!copies.queue(next, copy("overflow"), || true));
     for i in 0..16 {
-        assert_eq!(copies.take(), Some(i.to_string()));
+        assert!(matches!(copies.take(), Some(copies::Output::Copy(t)) if t == i.to_string()));
     }
     assert!(copies.take().is_none());
 }

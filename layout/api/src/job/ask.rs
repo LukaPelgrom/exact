@@ -97,6 +97,7 @@ impl<T: LayoutTree> Asking<'_, T> {
                 let cached = (!self.state.caches.is_empty())
                     .then(|| self.state.caches.get(&q.node))
                     .flatten()
+                    .filter(|cache| cache.may_answer(epoch))
                     .and_then(|cache| {
                         Some((cache, self.state.arena.lookup_normalized_space(space)?))
                     });

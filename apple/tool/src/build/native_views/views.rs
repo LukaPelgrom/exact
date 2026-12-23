@@ -11,7 +11,7 @@ use std::fmt::Write;
 
 fn raw_string(ty: &TypeRef) -> bool {
     match ty {
-        TypeRef::String { .. } | TypeRef::Bytes { .. } => true,
+        TypeRef::Id { .. } | TypeRef::String { .. } | TypeRef::Bytes { .. } => true,
         TypeRef::Option { inner } => raw_string(inner),
         _ => false,
     }

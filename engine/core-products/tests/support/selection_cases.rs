@@ -24,24 +24,46 @@ pub const UIKIT: &[(&str, &str, &str, &str)] = &[
         "",
     ),
     (
+        "blur-identical",
+        r#"component App:
+  state ok = true
+  state query = ""
+  derive effect = ok ? "blur(2px)" : "blur(2px)"
+  view:
+    column:
+      let empty = query == ""
+      text "Lake" filter=effect
+      text "Peak" filter=(empty ? "none" : "none")
+"#,
+        "blur(2px)",
+        "none",
+    ),
+    (
         "blur-query",
         r#"component App:
   state query = " "
   state shown = true
-  derive effect = query.trim().isEmpty() ? "blur(4px)" : "none"
+  state names: string[2] = ["Lake", "Peak"]
+  derive prefix = names.slice(0, 0)
+  derive rows = prefix.concat(names)
+  derive live = query
+  action swap:
+    names = ["Peak", "Lake"]
   action change:
     query = query == " " ? "Lake" : " "
   action toggle:
     shown = !shown
   view:
     column:
+      let effect = query.trim().isEmpty() ? "blur(4px)" : "none"
+      button "Swap" press=swap testId="swap"
       button "Change" press=change testId="change"
       button "Toggle" press=toggle testId="toggle"
       if shown:
-        for name in ["Lake", "Peak"] key=name:
-          text name testId=name filter=(name == "Lake" ? effect : "none")
+        for name, i in rows key=name:
+          text name testId=name filter=(i == 0 ? effect : "none")
         Panel(label="Fixed", query=" ")
-        Panel(label="Live", query=query)
+        Panel(label="Live", query=live)
 component Panel(label: string, query: string):
   derive effect = query.trim().isEmpty() ? "none" : "blur(3px)"
   view:

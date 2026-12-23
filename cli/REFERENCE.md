@@ -58,7 +58,7 @@ Verbs:
   check            Check Contract files and host admission or emit editor grammars.
   setup            Check host prerequisites.
   release          Inspect, sign or stage a mobile release.
-  build            Build Web, Mac or Linux, stamp iOS, or export mobile packages.
+  build            Build Web, Mac, Linux or Windows, stamp iOS, or export mobile packages.
   keys             Create an offline trust root and release keys.
   sign             Sign an approved update manifest offline.
   push             Check, stage or publish local updates.
@@ -914,7 +914,7 @@ exact setup: Check host prerequisites.
 
 Usage: exact setup [--check]
 
-Checks SDKs and installed hosts, including Linux presenters. Signing is unprobed.
+Checks SDKs and installed hosts, including Linux and Windows presenters. Signing is unprobed.
 
 Hosts: none; it takes no host.
 Target: none.
@@ -1162,10 +1162,10 @@ Watches the app in the current directory and reloads it on edits. The web
 preview uses loopback HTTP by default. In a terminal, press w for web, i
 for iOS Simulator, Shift+I to pick a simulator, m for macOS, r to rebuild,
 l for logs or q to quit. The macOS host starts the web server only when
-you press w. Linux restarts the native window on valid edits and keeps
-development data separate.
+you press w. Linux and Windows restart the native window on valid edits
+and keep development data separate.
 
-Hosts: web, ios, macos, linux; optional (with none, serves the app interactively).
+Hosts: web, ios, macos, linux, windows; optional (with none, serves the app interactively).
 Target: none.
 Arguments:
   --port <integer>  optional. HTTP port. Use 0 for an ephemeral port or omit the flag to scan 8765..=8864.
@@ -1195,6 +1195,7 @@ Its result, when it passes:
         "ios",
         "macos",
         "linux",
+        "windows",
         null
       ]
     },
@@ -1203,7 +1204,7 @@ Its result, when it passes:
       "type": "boolean"
     },
     "product_path": {
-      "description": "Movable Linux executable under --once.",
+      "description": "Movable Linux or Windows executable under --once.",
       "type": [
         "string",
         "null"
@@ -1391,7 +1392,7 @@ Usage: exact check [host] [path] [--sdk <string>] [--profile <string>] [--host-p
 Checks the entry and imports. Omit the host to check configured hosts and
 add --strict for preview. Use --stdin with --stdin-as for editor buffers.
 
-Hosts: web, ios, macos, android, linux; optional (with none, checks Contract and configured hosts).
+Hosts: web, ios, macos, android, linux, windows; optional (with none, checks Contract and configured hosts).
 Target: <path>, optional. Contract file to check (default app.contract).
 Arguments:
   --sdk <string>  optional. iOS SDK for dataActor.
@@ -4802,14 +4803,15 @@ Its result, when it passes:
 ### `build`
 
 ```text
-exact build: Build Web, Mac or Linux, stamp iOS, or export mobile packages.
+exact build: Build Web, Mac, Linux or Windows, stamp iOS, or export mobile packages.
 
 Usage: exact build [host] [--store-input <string>] [--expect <string>] [--profile <string>] [--sdk <string>] [--out <string>] [--host-pack <string>] [--bundle-id <string>] [--version <string>] [--build-number <string>] [--notary-profile <string>] [--sign-identity <string>] [--provisioning-profile <string>] [--device <string>] [--release] [--plan] [--unsigned] [--link-resources] [--allow-unpinned-host-pack] [--export-host-pack] [--dmg]
 
 For play or app-store use --release, --store-input, --expect and a fresh --out.
 --plan checks offline without signing and exits zero even if blocked.
 Linux emits a portable GTK 4 app. --release adds an unsigned x86-64 .deb
-with --version. Xcode links Swift modules. For IPA or APK use --profile app-drop.
+with --version. Windows emits an x64 folder. --release adds a zip of it.
+Xcode links Swift modules. For IPA or APK use --profile app-drop.
 
 Hosts: web, ios, android, macos, windows, linux; optional (with none, builds for the web).
 Target: none.
@@ -4848,6 +4850,9 @@ Its result, when it passes:
 {
   "additionalProperties": false,
   "properties": {
+    "archive": {
+      "type": "string"
+    },
     "blockers": {
       "items": {
         "type": "string"

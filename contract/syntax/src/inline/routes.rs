@@ -676,19 +676,20 @@ fn build_route_arms(file: &File, routes: &RoutesDecl, settled_guards: bool) -> V
 
 fn decode_typed_route_value(
     raw: Expr,
-    kind: &crate::RouteParamKindAst,
-    default_value: Option<&str>,
-    prop_ty: Option<&crate::TypeExpr>,
+    param: crate::RouteParam<'_>,
+    prop_ty: Option<&TypeExpr>,
     span: Span,
 ) -> Expr {
-    use crate::{RouteParamKindAst, TypeExpr};
-    let Some(prop_ty) = prop_ty else {
-        return raw;
+    use crate::RouteParamKindAst;
+    let carrier = match prop_ty {
+        Some(TypeExpr::Named(name, _)) => name.as_str(),
+        Some(TypeExpr::Id(_, IdCarrier::Number, _)) => "number",
+        Some(TypeExpr::Id(_, IdCarrier::String, _)) => "string",
+        _ => return raw,
     };
-    match (kind, prop_ty) {
-        (RouteParamKindAst::SafeUint | RouteParamKindAst::SafeInt, TypeExpr::Named(t, _))
-            if t == "number" =>
-        {
+    let default_value = param.default_value;
+    match (param.kind, carrier) {
+        (RouteParamKindAst::SafeUint | RouteParamKindAst::SafeInt, "number") => {
             let fallback: f64 = default_value
                 .and_then(|d| d.parse::<f64>().ok())
                 .unwrap_or(0.0);
@@ -701,7 +702,7 @@ fn decode_typed_route_value(
                 span,
             }
         }
-        (RouteParamKindAst::Bool, TypeExpr::Named(t, _)) if t == "bool" => {
+        (RouteParamKindAst::Bool, "bool") => {
             if default_value == Some("true") {
                 Expr::Binary(
                     BinOp::Ne,
@@ -718,17 +719,15 @@ fn decode_typed_route_value(
                 )
             }
         }
-        (_, TypeExpr::Named(t, _)) if t == "string" => {
-            if let Some(def) = default_value {
-                if !def.is_empty() {
-                    let is_empty = Expr::Call("isEmpty".into(), vec![raw.clone()], span);
-                    return Expr::Ternary(
-                        Box::new(is_empty),
-                        Box::new(Expr::Str(def.to_owned(), span)),
-                        Box::new(raw),
-                        span,
-                    );
-                }
+        (_, "string") => {
+            if let Some(def) = default_value.filter(|s| !s.is_empty()) {
+                let is_empty = Expr::Call("isEmpty".into(), vec![raw.clone()], span);
+                return Expr::Ternary(
+                    Box::new(is_empty),
+                    Box::new(Expr::Str(def.to_owned(), span)),
+                    Box::new(raw),
+                    span,
+                );
             }
             raw
         }
@@ -741,89 +740,45 @@ fn route_component_args(file: &File, row: &RouteDecl, comp_name: &str) -> Vec<At
     let Some(comp) = file.components.iter().find(|c| c.name == comp_name) else {
         return Vec::new();
     };
-    let params: Vec<&str> = row
-        .pattern
-        .split('/')
-        .filter_map(|s| s.strip_prefix(':'))
-        .collect();
+    let entry = || Expr::Ident(ROUTE_ENTRY_VAR.into(), span);
+    let field = |name: &str| Expr::Member(Box::new(entry()), name.into(), span);
     let mut args = Vec::new();
     for prop in &comp.props {
-        if params.contains(&prop.name.as_str()) {
-            let raw = Expr::Member(
-                Box::new(Expr::Member(
-                    Box::new(Expr::Ident(ROUTE_ENTRY_VAR.into(), span)),
-                    "params".into(),
+        let value = if let Some(param) = row.param(&prop.name) {
+            let raw = if param.is_query {
+                Expr::Call(
+                    "searchParam".into(),
+                    vec![entry(), Expr::Str(prop.name.clone(), span)],
                     span,
-                )),
-                prop.name.clone(),
-                span,
-            );
-            let val = if let Some(pp) = row.path_params.iter().find(|p| p.name == prop.name) {
-                decode_typed_route_value(raw, &pp.kind, None, prop.ty.as_ref(), span)
+                )
             } else {
-                raw
+                Expr::Member(Box::new(field("params")), prop.name.clone(), span)
             };
-            args.push(Attr {
-                name: prop.name.clone(),
-                value: val,
+            decode_typed_route_value(raw, param, prop.ty.as_ref(), span)
+        } else {
+            match prop.name.as_str() {
+                "url" => field("url"),
+                "entry" => entry(),
+                "visitId" => Expr::Template(vec![TemplatePart::Expr(field("id"))], span),
+                _ => continue,
+            }
+        };
+        // Apply the ID type only after decoding the carrier and its default.
+        let value = match &prop.ty {
+            Some(TypeExpr::Id(entity, carrier, _)) => Expr::ParseId {
+                entity: entity.clone(),
+                carrier: *carrier,
+                expr: Box::new(value),
                 span,
-                written: false,
-            });
-        } else if let Some(qp) = row.query_params.iter().find(|q| q.name == prop.name) {
-            let raw = Expr::Call(
-                "searchParam".into(),
-                vec![
-                    Expr::Ident(ROUTE_ENTRY_VAR.into(), span),
-                    Expr::Str(qp.name.clone(), span),
-                ],
-                span,
-            );
-            let val = decode_typed_route_value(
-                raw,
-                &qp.kind,
-                qp.default_value.as_deref(),
-                prop.ty.as_ref(),
-                span,
-            );
-            args.push(Attr {
-                name: prop.name.clone(),
-                value: val,
-                span,
-                written: false,
-            });
-        } else if prop.name == "url" {
-            args.push(Attr {
-                name: "url".into(),
-                value: Expr::Member(
-                    Box::new(Expr::Ident(ROUTE_ENTRY_VAR.into(), span)),
-                    "url".into(),
-                    span,
-                ),
-                span,
-                written: false,
-            });
-        } else if prop.name == "entry" {
-            args.push(Attr {
-                name: "entry".into(),
-                value: Expr::Ident(ROUTE_ENTRY_VAR.into(), span),
-                span,
-                written: false,
-            });
-        } else if prop.name == "visitId" {
-            args.push(Attr {
-                name: "visitId".into(),
-                value: Expr::Template(
-                    vec![TemplatePart::Expr(Expr::Member(
-                        Box::new(Expr::Ident(ROUTE_ENTRY_VAR.into(), span)),
-                        "id".into(),
-                        span,
-                    ))],
-                    span,
-                ),
-                span,
-                written: false,
-            });
-        }
+            },
+            _ => value,
+        };
+        args.push(Attr {
+            name: prop.name.clone(),
+            value,
+            span,
+            written: false,
+        });
     }
     args
 }

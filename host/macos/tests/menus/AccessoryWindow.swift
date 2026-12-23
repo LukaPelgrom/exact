@@ -39,7 +39,7 @@ extension ExactMacAppDelegate {
       guard keptWindow.active, !applicationShouldTerminateAfterLastWindowClosed(NSApp)
       else { fatalError("lost initial window") }
       let entries = menu().items
-      guard entries.map(\.title) == ["Open", "Remove", "", "Quit Agenda"],
+      guard entries.map(\.title) == ["Open", "Remove", "", "Agendaを終了"],
         entries[2].isSeparatorItem, entries[3].action == #selector(NSApplication.terminate(_:)),
         entries[3].target === NSApp
       else { fatalError("missing Quit \(entries)") }

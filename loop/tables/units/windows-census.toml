@@ -1,0 +1,27 @@
+check = "cargo test -p exact-windows-app --features script --test census -- --exact seeded_every_accepted_app_also_passes_the_runner"
+measured_ms = 830
+budget_ms = 1700
+readings_ms = [830, 600, 670, 760, 660]
+
+gate = true
+package = "exact-windows-app"
+paths = [
+    "host/windows",
+    "apps/apple-alerts",
+    "apps/apple-appearance",
+    "apps/apple-fields",
+    "apps/apple-images",
+    "apps/apple-list",
+    "apps/apple-navigation",
+    "apps/apple-tabs",
+    "apps/apple-text",
+    "apps/apple-vectors",
+    "apps/forma-starter",
+    "apps/hello",
+    "apps/navigation-forms",
+    "apps/notes",
+    "apps/product-tabs",
+    "apps/studio",
+    "apps/tier2-text",
+]
+reason = "Check every app under apps/ for Windows, then pack each accepted one and load it as the packaged program does."

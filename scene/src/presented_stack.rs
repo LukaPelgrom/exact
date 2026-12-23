@@ -34,13 +34,6 @@ impl PresentedStack<'_> {
 }
 
 impl crate::Entry {
-    /// In a tabbed router's revision, a nonzero `presented_stack` names the selected
-    /// stack and `order` orders its rows. A zero marks a retained, unpresented visit.
-    /// Untabbed routers use zero throughout and group entries by their explicit outlet.
-    pub fn stack(&self) -> Option<u32> {
-        (self.presented_stack != 0).then_some(self.presented_stack)
-    }
-
     #[cfg(test)]
     pub(crate) fn with_indexed_selection(self, selection: Option<&PresentedIndex>) -> Self {
         self.select_indexed_counted(selection, || {})

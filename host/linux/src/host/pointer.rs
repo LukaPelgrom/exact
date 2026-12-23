@@ -89,6 +89,11 @@ where
         if !self.enabled(node) || self.inert(node) {
             return Ok(());
         }
+        #[cfg(feature = "toggles")]
+        if self.kind(node) == Some(exact_scene::Kind::Select) {
+            self.opened = Some(node);
+            return Ok(());
+        }
         if meta.is_some_and(|m| m.popover.is_some()) {
             let Some(binding) = self.menu_binding(node) else {
                 return Ok(());
@@ -116,6 +121,11 @@ where
             }
             return Ok(());
         }
+        #[cfg(feature = "web-links")]
+        if let Some(address) = meta.filter(|m| !m.has_press).and_then(|m| m.href.clone()) {
+            self.browse(&address);
+            return Ok(());
+        }
         let command = meta.and_then(|m| m.dialog_command.clone());
         self.prevented = false;
         if command.is_none() || meta.is_some_and(|m| m.has_press) {
@@ -139,8 +149,14 @@ where
     /// focus from where it was.
     pub fn pointer_down(&mut self, x: f32, y: f32) -> Result<(), String> {
         self.pointer_leave();
+        #[cfg(feature = "pointing")]
+        if self.grip_bar(x, y) {
+            return self.settle();
+        }
         self.pressed = self.hit(x, y);
         self.aim(self.pressed);
+        #[cfg(feature = "dialogs")]
+        self.press_outside(x, y);
         #[cfg(feature = "slider")]
         self.begin_slider(x);
         self.settle()
@@ -159,6 +175,11 @@ where
 
     /// Use the modifiers sampled with the release, before returning to the display loop.
     pub fn pointer_up_with(&mut self, x: f32, y: f32, held: Held) -> Result<(), String> {
+        #[cfg(feature = "pointing")]
+        if self.release_bar() {
+            self.settle()?;
+            return self.settle_hover();
+        }
         #[cfg(feature = "slider")]
         if self.slider.is_some() {
             return self.release_slider(x);
@@ -177,12 +198,16 @@ where
                 };
                 self.activate(node, event)
             }
+            #[cfg(feature = "dialogs")]
+            None => self.release_outside(x, y),
             _ => Ok(()),
         }
     }
 
     /// The pointer left the display or the seat lost its pointer: nothing stays pressed.
     pub fn pointer_leave(&mut self) {
+        #[cfg(feature = "pointing")]
+        self.release_bar();
         #[cfg(feature = "slider")]
         if self.slider.take().is_some() {
             self.stale = true;
@@ -207,6 +232,10 @@ where
         more: impl Iterator<Item = f32>,
     ) -> Result<(), String> {
         if let Some((node, single)) = self.scroll_target((x, y), dy) {
+            #[cfg(feature = "pointing")]
+            if self.snaps(node, crate::bars::Axis::Down) {
+                return self.wheel_turn(x, y, crate::bars::Axis::Down, dy);
+            }
             if let Some((_, most)) = self.port(node) {
                 let mut next = self.offset(node);
                 for delta in std::iter::once(dy).chain(more) {
@@ -290,13 +319,13 @@ where
     }
 
     /// A disabled control still shields the controls below it.
-    fn hit(&self, x: f32, y: f32) -> Option<u32> {
+    pub(super) fn hit(&self, x: f32, y: f32) -> Option<u32> {
         if !x.is_finite() || !y.is_finite() {
             return None;
         }
         let (x, y) = (x.floor() as i32, y.floor() as i32);
         let mut controls = self.presented()?.controls.iter();
-        let hit = controls.rfind(|c| !c.pointer_ignored && c.rect.intersect(c.clip).contains(x, y));
+        let hit = controls.rfind(|c| c.covers(x, y));
         hit.map(|c| c.node)
     }
 

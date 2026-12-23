@@ -353,7 +353,7 @@ fn emit_host_init_and_window_links(selected: &SelectedPlan, swift: &mut String) 
   (host.workspaceStorage as? MacWorkspace)?.keyView(id) ?? "#, editor, "\n}\n"]
         else &format!("@inline(__always) func workspaceKeyView(_ host: SessionView, _ id: UInt32) -> NSView? {{ {key_view} }}\n"));
     swift_sources!(swift; selected.field || (selected.text_selection && selected.native_hints) => [r#"@MainActor func addMacServices(to menu: NSMenu) {
-  let services = NSMenu(title: "Services")
+  let services = NSMenu(title: macMenuTitle("Services"))
   menu.insertItem(withTitle: services.title, action: nil, keyEquivalent: "", at: 0).submenu =
     services
   menu.insertItem(.separator(), at: 1)
@@ -361,6 +361,17 @@ fn emit_host_init_and_window_links(selected: &SelectedPlan, swift: &mut String) 
   DispatchQueue.main.async { NSApp.servicesMenu = services }
 }
 "#] else "@inline(__always) func addMacServices(to menu: NSMenu) {}\n");
+    // Commands and the replay of early editing keys look menus up. Other apps skip the writes.
+    hooks! { swift, selected.has_menu_host() || (selected.opening_keys && selected.field);
+        "identifyMacMenu(_ item: NSMenuItem, _ name: String)" =>
+            "item.identifier = NSUserInterfaceItemIdentifier(name)";
+    }
+    hooks! { swift, selected.menu_titles;
+        "macMenuTitle(_ name: String) -> String" =>
+            "(Bundle.main.object(forInfoDictionaryKey: \"ExactMenuTitles\") as? [String: String])?[name] ?? name", "name";
+        "macAppMenuTitle(_ verb: String) -> String" =>
+            "macMenuTitle(verb + \" %@\").replacingOccurrences(of: \"%@\", with: macAppName)", "\"\\(verb) \\(macAppName)\"";
+    }
     swift_sources!(swift; !selected.field => [r#"@inline(__always) func addMacPlainPaste(to menu: NSMenu) {}
 @inline(__always) func macWorkspaceComposing(_ host: SessionView) -> Bool { false }
 @inline(__always) func finishAppFieldComposition(_ host: SessionView) -> Bool { false }
@@ -791,7 +802,7 @@ fn emit_dialog_and_menu_links(selected: &SelectedPlan, swift: &mut String) {
         toolTip: macAdvisoryTitle(snapshot, id), inDock: destination.dock)
     } else if (spec?.0 ?? "").isEmpty && chords.contains(.settings) {
       item = MacProjectedMenuItem(
-        menuTitle: "", title: "Settings…", nodeId: id,
+        menuTitle: "", title: macMenuTitle("Settings…"), nodeId: id,
         generation: node.generation, chord: .settings,
         enabled: enabled, checked: false, startsSection: true,
         toolTip: macAdvisoryTitle(snapshot, id), isDefaultSettings: true)

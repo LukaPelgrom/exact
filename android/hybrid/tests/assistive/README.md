@@ -18,6 +18,11 @@ Run with blur enabled and disabled on API 37.2 or later to check both
 paints. Older systems check the opaque fallback. The probe needs no native
 library or network.
 
+On a page and in a sheet, the probe taps the same point with a button above
+and below a scrolled editor. It checks focus at a rounded pixel edge and
+during layout motion. At five densities it measures text, hint and caret
+positions and checks multiline text as the editor leaves content sizing.
+
 On a fresh API 37.2 emulator with blur enabled, add `-e toggleGlass true`
 after `am instrument -w` to detach and reattach the canvas, then toggle
 window blur and high-contrast text on the same view. Android can recreate
@@ -39,6 +44,7 @@ probe=android/hybrid/tests/assistive
 set --
 for file in "$host"/*.kt; do
     case "$file" in
+        */GrowingFieldStub.kt|*/LayoutMotionStub.kt) continue ;;
         */MaterialBackdropStub.kt|*/ExactPredictiveBackStub.kt|*/BoxShadowStub.kt|*/StatusBarStub.kt|*/Tier2Shaper.kt|*/InlineControlsStub.kt|*/ParagraphStub.kt|*/VirtualHitTestStub.kt|*/ListRevealsStub.kt|*/RoundedClipsStub.kt|*/SceneOverflowStub.kt) continue ;;
     esac
     set -- "$@" "$file"
@@ -46,6 +52,7 @@ done
 kotlinc -jvm-target 17 -no-stdlib -no-reflect -classpath "$sdk:$std" -d "$out/test.jar" "$@" \
     "$host"/predictiveback/*.kt \
     "$host/window/StatusBar.kt" "$host/paint/BoxShadow.kt" \
+    "$host/fields/GrowingField.kt" "$host/layout/LayoutMotion.kt" \
     "$host/paragraph/Paragraph.kt" "$host/paragraph/InlineControls.kt" "$host/geometry/VirtualHitTest.kt" \
     "$host/lists/ListReveals.kt" "$host/scroll/SceneOverflow.kt" "$host/scroll/RoundedClips.kt" \
     "$host/glass/MaterialBackdrop.kt" "$host/dialogs/SheetDetentState.kt" "$probe/CanvasProbe.kt" android/hybrid/tests/jvm/AccessibilityScrollTest.kt

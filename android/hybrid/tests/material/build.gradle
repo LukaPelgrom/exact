@@ -1,0 +1,47 @@
+plugins { id 'com.android.library' version '9.4.1' }
+
+def repo = file('../../../..')
+layout.buildDirectory = new File(repo, 'target/android/material-controls')
+
+// Select every optional provider, as the full JVM regression host does.
+def host = tasks.register('hostSources', Sync) {
+    from("$repo/android/hybrid/app/src/main/java") {
+        include '**/*.kt'
+        exclude '**/*Stub.kt'
+    }
+    from("$repo/android/hybrid/app/src/main/java") { include '**/ExactProtocolStub.kt' }
+    from("$repo/android/hybrid/app/src/material/controls") { into 'controls' }
+    from("$repo/android/hybrid/tests/jvm/url/Grants.kt")
+    from("$repo/modules/packages/clipboard/android/ClipboardText.kt")
+    into layout.buildDirectory.dir('host')
+}
+
+android {
+    namespace = 'exact.android.controls'
+    compileSdk = 36
+    defaultConfig { minSdk = 29 }
+    compileOptions {
+        sourceCompatibility = JavaVersion.VERSION_17
+        targetCompatibility = JavaVersion.VERSION_17
+    }
+    sourceSets.main {
+        java.srcDirs = ["$repo/android/shell/java"]
+        kotlin.srcDirs = [layout.buildDirectory.dir('host').get().asFile]
+    }
+    sourceSets.test.kotlin.srcDirs = [projectDir]
+    testOptions.unitTests {
+        includeAndroidResources = true
+        all {
+            maxHeapSize = '2400m'
+            // Robolectric's Android 16 and later sandboxes reach into these JDK packages.
+            jvmArgs '--add-opens=java.base/jdk.internal.access=ALL-UNNAMED', '--add-opens=java.base/java.io=ALL-UNNAMED'
+        }
+    }
+}
+tasks.named('preBuild') { dependsOn host }
+
+dependencies {
+    implementation 'com.google.android.material:material:1.14.0'
+    testImplementation 'junit:junit:4.13.2'
+    testImplementation 'org.robolectric:robolectric:4.17'
+}

@@ -2,10 +2,10 @@
 
 An app can keep two kinds of data on the device: a small value, such as a setting or a draft, and a collection of records that the app adds, changes and removes. Each kind runs on a different set of hosts today.
 
-| Data | Declare it with | Web | iOS | Android | macOS | Linux |
-| --- | --- | --- | --- | --- | --- | --- |
-| A small value | `state name = value persist` | Saved | Saved | Saved | Saved | Not saved |
-| Records | `collection` and `write` | Refused | Only per signed-in account | Refused | Saved | Saved |
+| Data | Declare it with | Web | iOS | Android | macOS | Linux | Windows |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| A small value | `state name = value persist` | Saved | Saved | Saved | Saved | Not saved | Saved |
+| Records | `collection` and `write` | Refused | Only per signed-in account | Refused | Saved | Saved | Refused |
 
 "Not saved" means that the host runs the app, but the value starts from its declared value at each launch. "Refused" means that `exact check <host>` stops at the declaration.
 

@@ -14,7 +14,7 @@ use std::net::{IpAddr, Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream, T
 use std::os::{fd::AsRawFd, unix::net::UnixStream};
 use std::sync::mpsc::{sync_channel, SyncSender};
 
-/// Event 4 reserves the response head. Event 0 carries the status and optional location,
+/// Event 4 reserves the response head. Event 0 carries the status and header pairs,
 /// 1 a body chunk, 2 the end and 3 a transport error. The sender reports 2 or 3 exactly once,
 /// last. A chunk returns false once the carrier has dropped the body.
 type Event = unsafe extern "C" fn(*const c_void, u8, u16, *const u8, usize) -> bool;
@@ -44,8 +44,8 @@ unsafe extern "C" fn event(
         std::slice::from_raw_parts(data, len)
     };
     let events = out.cast::<SyncSender<Message>>();
-    // The serial delegate waits for admission before copying Location. Check its
-    // actual length as well, even if the host omitted or undercounted the field.
+    // The delegate reserves the fields before encoding. Check the actual size
+    // again before copying, excluding the line separators.
     let reserve = |total| {
         let (allow, answer) = sync_channel(0);
         (*events).send(Message::Reserve(total, allow)).is_ok() && answer.recv().is_ok()
@@ -54,8 +54,23 @@ unsafe extern "C" fn event(
     let message = match kind {
         4 => return reserve(len),
         0 if bytes.is_empty() => Message::Head(status, vec![]),
-        0 if !reserve(len.saturating_add(3 + "location".len())) => return false,
-        0 => Message::Head(status, vec![("location".into(), text())]),
+        0 => {
+            let Ok(fields) = std::str::from_utf8(bytes) else {
+                return false;
+            };
+            let mut lines = fields.split('\n');
+            if !reserve(3 + lines.clone().map(str::len).sum::<usize>()) {
+                return false;
+            }
+            let mut pairs = Vec::new();
+            while let Some(name) = lines.next() {
+                let Some(value) = lines.next() else {
+                    return false;
+                };
+                pairs.push((name.to_owned(), value.to_owned()));
+            }
+            Message::Head(status, pairs)
+        }
         // Foundation chooses the callback size. Bound the bytes in each of the four slots.
         1 => {
             return bytes
@@ -101,9 +116,6 @@ impl<C: Send + 'static> HttpTransport for Sender<C> {
         let error = |msg: &str| CarrierError::Transport(msg.into());
         let target = SocketAddr::new(ip, req.origin.port);
         let host = req.origin.host.trim_end_matches('.');
-        if !req.headers.is_empty() {
-            return Err(error("exact:http does not accept custom request headers"));
-        }
         let plain = req.origin.scheme == "http";
         if plain && !ip.is_loopback() {
             return Err(error("Use HTTPS outside loopback"));
@@ -127,16 +139,21 @@ impl<C: Send + 'static> HttpTransport for Sender<C> {
         let address = listener.local_addr().map_err(io_error)?;
         let (cancel, stop) = UnixStream::pair().map_err(io_error)?;
         let method = req.method.as_str();
-        let head = if direct {
+        let mut head = if direct {
             let (scheme, rest) = req
                 .url
                 .split_once("://")
                 .ok_or_else(|| error("Invalid HTTP URL"))?;
             let (authority, path) = rest.split_at(rest.find(['/', '?', '#']).unwrap_or(rest.len()));
-            format!("{scheme}://{address}{path}\n{method}\n0\n{authority}")
+            format!("{scheme}://{address}{path}\n{method}\n0\nHost\n{authority}")
         } else {
             format!("{}\n{method}\n{}", req.url, address.port())
         };
+        // The carrier admits only header names and values without newlines.
+        for (name, value) in &req.headers {
+            use std::fmt::Write;
+            write!(head, "\n{name}\n{value}").unwrap();
+        }
         let (events, received) = sync_channel(4);
         let (data, len) = (req.body.as_ptr(), req.body.len());
         let task = HttpCalls::start(

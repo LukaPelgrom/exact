@@ -128,6 +128,40 @@ fn assert_edit_holds(job: &mut LayoutJob, root: NodeKey, node: NodeKey, width: i
     assert_eq!((waiting(job), width_of(job, node)), (0, px(20)));
 }
 
+/// The run that settles a column and the cold run of an edit in it give the untouched items
+/// the same space, so the first edit keeps their layouts.
+#[test]
+fn the_first_edit_in_a_settled_column_keeps_its_other_items() {
+    let column = BoxStyle {
+        display: Display::Flex,
+        flex_direction: FlexDirection::Column,
+        ..block()
+    };
+    // A column of positioned items is laid out from its start again, by the cold path.
+    let item = BoxStyle {
+        position: Position::Relative,
+        min_size: [LengthValue::Auto, LengthValue::Px(0.)],
+        ..column.clone()
+    };
+    let mut tree = SimpleTree::default();
+    let root = tree.insert(None, column);
+    let [edited, other] = [(); 2].map(|()| {
+        let outer = tree.insert(Some(root), item.clone());
+        let inner = tree.insert(Some(outer), item.clone());
+        [inner, tree.insert(Some(inner), sized(100., 10.))]
+    });
+    let mut registry = SolverRegistry::new(exact_layout_block::block_factory_with_measured_leaves);
+    exact_layout_flex::register_flex(&mut registry);
+    let mut job = LayoutReleases::default().into_job(1, 1, tree, registry);
+    turn(&mut job, root, 200);
+    job.settle();
+    let kept = other.map(|node| job.accepted_fragment(node).unwrap());
+    job.begin_txn();
+    job.txn_set_style(edited[1], sized(100., 20.));
+    revalidated_at(&mut job, root, 200);
+    assert_eq!(other.map(|node| job.accepted_fragment(node).unwrap()), kept);
+}
+
 /// However often the root is resized, only the last layout is recorded.
 #[test]
 fn an_edit_after_resizes_records_the_last_of_them() {

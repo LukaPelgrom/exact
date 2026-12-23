@@ -1,6 +1,7 @@
 function controlEditor(n){
   /*control.ime*/
   if(n._editor)return;n._editor=true;
+  /*control.paste*/
   /*control.editor-input*/
   n.addEventListener('compositionstart',()=>{
     /*control.start-live*/

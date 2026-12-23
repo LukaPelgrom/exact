@@ -684,9 +684,11 @@ fn a_stretched_row_gives_a_ratio_with_a_definite_basis_its_least_width() {
 /// than its content; Firefox makes it 10px wide.
 #[test]
 fn a_row_counts_an_item_at_the_width_of_its_greatest_height() {
-    for display in [Display::Block, Display::Flex, Display::Grid] {
+    let displays = [Display::Block, Display::Flex, Display::Grid];
+    let widest = [LengthValue::Auto, px(160.)];
+    for (display, widest) in displays.into_iter().flat_map(|d| widest.map(|w| (d, w))) {
         let mut item = ratio(display, 1., 1.);
-        item.max_size[1] = px(10.);
+        item.max_size = [widest, px(10.)];
         let mut wide = style(Display::Block);
         wide.size = [px(20.), px(5.)];
         let item = node(item, vec![node(wide, vec![])]);
@@ -728,6 +730,60 @@ fn an_image_with_a_percentage_width_keeps_its_row_as_wide_as_it_is() {
                 [0., 0., 320., size[1]],
                 [0., 0., outer, size[1]],
                 [0., 0., size[0], size[1]],
+            ],
+        );
+    }
+}
+
+/// A percentage maximum takes an image out of its row's narrowest width, not out of its widest.
+#[test]
+fn an_image_with_a_percentage_maximum_keeps_its_row_as_wide_as_it_is() {
+    let auto = LengthValue::Auto;
+    for (row_width, max, basis, shrink, outer, size) in [
+        (auto, 1., 0., 1., 40., [40., 20.]),
+        (auto, 0.5, 10., 1., 40., [20., 10.]),
+        (auto, 0.5, 0., 0., 40., [20., 10.]),
+        (MIN_CONTENT, 1., 0., 1., 0., [0., 0.]),
+        (MIN_CONTENT, 0.5, 0., 0., 0., [0., 0.]),
+    ] {
+        let mut part = style(Display::Block);
+        part.max_size[0] = LengthValue::Percent(max);
+        part.flex_basis = px(basis);
+        part.flex_shrink = shrink;
+        let mut row = style(Display::Flex);
+        row.size[0] = row_width;
+        assert_boxes(
+            node(style(Display::Flex), vec![node(row, vec![image(part)])]),
+            &[
+                [0., 0., 320., size[1]],
+                [0., 0., outer, size[1]],
+                [0., 0., size[0], size[1]],
+            ],
+        );
+    }
+}
+
+/// The height limit of an item with a ratio limits what the item adds to a row that fits its
+/// content, for each kind of item. The item is then wider, as its content keeps it from
+/// shrinking. In Firefox it is 10px wide.
+#[test]
+fn a_height_limit_and_a_ratio_limit_what_an_item_adds_to_its_row() {
+    for display in [Display::Flex, Display::Grid, Display::Block] {
+        let mut item = ratio(display, 1., 2.);
+        item.max_size[1] = px(20.);
+        let mut inside = style(Display::Block);
+        inside.size = [px(60.), px(5.)];
+        let row = node(
+            style(Display::Flex),
+            vec![node(item, vec![node(inside, vec![])])],
+        );
+        assert_boxes(
+            node(style(Display::Flex), vec![row]),
+            &[
+                [0., 0., 320., 20.],
+                [0., 0., 10., 20.],
+                [0., 0., 60., 20.],
+                [0., 0., 60., 5.],
             ],
         );
     }

@@ -463,6 +463,19 @@ impl SavedChildren<'_> {
 }
 
 impl crate::job::JobState {
+    /// Before `node` is measured. At a new epoch that replaces the records of its children, and
+    /// the next layout must not go on with the run that made the accepted one.
+    fn measure_anew(&mut self, tree: &dyn LayoutTree, node: NodeKey) {
+        let obs = self.caches.observation(&node);
+        let made = obs.filter(|obs| obs.run_serial != 0 && !obs.mixed());
+        let made = made.and_then(|obs| obs.accepted());
+        let epoch = tree.epoch(node);
+        if made.is_some_and(|id| self.arena.with(id, |f| f.key.1) != epoch) {
+            self.save_observed_for_txn(node);
+            self.caches.observation_mut(&node).unwrap().set_mixed(true);
+        }
+    }
+
     /// Enters the frame on top of the stack. The frame of a layout question in a
     /// recording layout can use saved placements. Only a resume under the
     /// same constraints keeps the child questions. A frame with more to read is
@@ -502,6 +515,8 @@ impl crate::job::JobState {
                     self.pass_serial = self.pass_serial.wrapping_add(1).max(1);
                     self.pass_serial
                 });
+            } else {
+                self.measure_anew(tree, node);
             }
         }
         self.bookmarks.remove(&self.arena, &node);
@@ -583,7 +598,7 @@ impl LayoutJob {
                         self.state.arena.with(id, |f| f.key.1) == self.tree.epoch(parent)
                     })))
             || above.run_serial != obs.parent_run
-            || isolating && (obs.missed != Missed::Nothing || above.mixed)
+            || isolating && (obs.missed != Missed::Nothing || above.mixed())
         {
             return Err(false);
         }

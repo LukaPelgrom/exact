@@ -58,7 +58,7 @@ pub(crate) const DYNAMIC: Links = Links {
     styles: Some(&StyleUnit {
         borders: Some(exact_core::layout_seam::read_border),
         block: Some(unsupported_blocks::<true>),
-        display_scope: Some(style_in_scope::<true, true>),
+        display_scope: Some(style_in_scope::<true, true, 2>),
         grid: Some(grid::LINK),
         offsets: Some(&OFFSET_BASES),
         math: Some(dynamic_style::math::attach),
@@ -70,7 +70,7 @@ pub(crate) const DYNAMIC: Links = Links {
         baked: Some(baked::prepare_with::<{ GUARD_CALLS | DISPLAY_TOGGLE | OPTIONAL_DISPLAY }>),
         paint: Some(
             const {
-                &paint::dynamic_bound_with::<{ UNREAD_ROWS | GUARD_CALLS }>()
+                &paint::loader_with::<{ UNREAD_ROWS | GUARD_CALLS }, true>()
                     .rotation_checks::<{ presentation::ROTATION_GUARDS }, true>()
                     .with_scale_origin()
             },
@@ -1460,12 +1460,15 @@ fn display_sources_follow_a_single_fill_but_refuse_ambiguous_callers() {
     let mut p = framed_calls();
     let fill = p.component_use_frames[0].slot_arm;
     let arm = p.component_uses[0].arm.unwrap();
-    let source =
-        |p: &Plan, arm| display_scope::guard_source::<true>(p, arm, 0, Opcode::LoadItem).cloned();
+    let source = |p: &Plan, arm| {
+        display_scope::guard_payload::<true, false>(p, None, arm, 0, Opcode::LoadItem).cloned()
+    };
     let expected = Some(p.region(p.arm(arm).region).clone());
     assert_eq!(source(&p, Some(arm)), expected);
     assert_eq!(source(&p, fill), expected);
-    assert!(display_scope::guard_source::<true>(&p, fill, 1, Opcode::LoadItem).is_none());
+    assert!(
+        display_scope::guard_payload::<true, false>(&p, None, fill, 1, Opcode::LoadItem).is_none()
+    );
     p.component_use_frames[1].slot_arm = fill;
     p.validate().unwrap();
     assert_eq!(source(&p, fill), None);

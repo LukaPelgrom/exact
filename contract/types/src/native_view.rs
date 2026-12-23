@@ -53,6 +53,11 @@ pub fn cases(decl: &str) -> Option<Vec<&str>> {
     Some(cases.split('|').map(str::trim).collect())
 }
 
+/// The entity in a string-backed ID declaration.
+pub fn id_entity(decl: &str) -> Option<&str> {
+    decl.strip_prefix("Id<")?.strip_suffix('>')
+}
+
 fn agrees(decl: &str, ty: &Ty, flow: Flow) -> bool {
     let decl = decl.trim();
     if *ty == Ty::Unknown || decl.starts_with("handle<") {
@@ -73,6 +78,9 @@ fn agrees(decl: &str, ty: &Ty, flow: Flow) -> bool {
         return matches!(ty, Ty::List(t) | Ty::BoundedList(t, _) if agrees(inner, t, flow));
     }
     match (ty, flow) {
+        (Ty::Id(entity, contract_syntax::IdCarrier::String), _) => {
+            id_entity(decl) == Some(entity.as_str())
+        }
         (Ty::String, _) => decl == "string",
         // Every case the value can take is one the receiving side names.
         (Ty::Enum(values), Flow::Given) => {

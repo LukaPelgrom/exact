@@ -63,6 +63,7 @@ pub struct Node {
     pub text_color: u32,
     pub has_text_color: bool,
     pub text_flags: u8,
+    pub text_align: u8,
     pub letter_spacing: f32,
     pub max_lines: u32,
     pub pointer_none: bool,
@@ -297,6 +298,7 @@ impl Mirror {
                 node.text_color = r.u32();
                 r.take(4 + 2 + 4);
                 let alignment = r.u8();
+                node.text_align = alignment & 0x7f;
                 node.text_flags = r.u8();
                 node.has_text_color = (node.text_flags & 16) != 0;
                 node.pointer_none = (node.text_flags & 32) != 0;

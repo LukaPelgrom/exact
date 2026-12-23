@@ -54,7 +54,7 @@ export function scratchEngine(root) {
   // checkout of its own, at one commit, and the first goes when its directory does.
   const engine = join(root, 'checkout'), within = scratches.find(dir => root.startsWith(`${dir}/`)), template = within ? join(within, 'engine-made-once') : engine;
   if (!existsSync(template)) {
-    for (const file of ['game/Cargo.toml', 'game/Cargo.lock', 'rust-toolchain.toml', 'package.json', 'bun.lock', 'game/GUIDE.md', 'game/web/bun-pin.mjs', 'game/dev/game.mjs', 'game/dev/tool.mjs', 'game/dev/inspect.mjs', 'game/dev/ship.mjs', 'game/dev/line.mjs', 'game/dev/new.mjs', 'game/scripts/architectures', 'game/scripts/artifact.mjs', ...filesOf(ENGINE, 'game/starter')]) {
+    for (const file of ['game/Cargo.toml', 'game/Cargo.lock', 'rust-toolchain.toml', 'package.json', 'bun.lock', 'game/GUIDE.md', 'game/web/bun-pin.mjs', 'game/dev/game.mjs', 'game/dev/tool.mjs', 'game/dev/inspect.mjs', 'game/dev/ship.mjs', 'game/dev/Info.plist', 'game/dev/snapshot.mjs', 'game/dev/line.mjs', 'game/dev/new.mjs', 'game/scripts/architectures', 'game/scripts/artifact.mjs', ...filesOf(ENGINE, 'game/starter')]) {
       mkdirSync(dirname(join(template, file)), { recursive: true });
       cpSync(join(ENGINE, file), join(template, file));
     }
@@ -94,4 +94,19 @@ export async function withMember(engine, kind, body, own = ownDirectory) {
     place.remove();
     for (const [file, bytes] of kept) writeFileSync(file, bytes);
   }
+}
+
+/**
+ * Gives a game the bundle of its Mac app with another shader text's digest. The game still
+ * draws, so only its packaged player can refuse it, and `ship` then publishes nothing.
+ */
+export async function refusesStaleShaders(dir, app, ship) {
+  const stale = readFileSync(join(app, 'Contents/Resources/game.shaders'));
+  stale[stale.indexOf('EXMTLMNF') - 1] ^= 1;
+  writeFileSync(join(dir, 'src/stale.shaders'), stale);
+  const file = join(dir, 'src/main.rs'), source = readFileSync(file, 'utf8');
+  const given = source.replace('.seed(SEED)', '.seed(SEED).shaders(*include_bytes!("stale.shaders"))');
+  assert.notEqual(given, source, 'give the game a bundle');
+  writeFileSync(file, given);
+  await assert.rejects(ship, /did not draw a verified Metal frame/);
 }

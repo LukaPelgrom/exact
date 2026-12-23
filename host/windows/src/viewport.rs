@@ -9,7 +9,13 @@ impl Viewport {
         if let Some(ticket) = &message.navigation {
             ticket.upgrade()?;
         }
+        #[cfg(any(feature = "slider", feature = "button-access", not(feature = "shell")))]
         let current = self.targets.version.load(Ordering::Acquire);
+        // A press stays good while every control is where the person saw it.
+        #[cfg(feature = "shell")]
+        let stale = message.version < self.placed_since;
+        #[cfg(not(feature = "shell"))]
+        let stale = message.version != current;
         #[cfg(feature = "button-access")]
         if message.button.is_some() && message.version != current {
             return None;
@@ -18,13 +24,18 @@ impl Viewport {
             #[cfg(feature = "slider")]
             Input::Drag(_) if message.version != current => Input::Cancel,
             Input::Wheel(..) if message.version >= self.wheel_since => message.input,
+            #[cfg(feature = "shell")]
+            Input::Pan(..) if message.version < self.wheel_since => Input::Tick,
+            // A key goes to the focus, wherever that is now.
+            #[cfg(feature = "shell")]
+            Input::Stroke(..) if message.version != 0 => message.input,
             Input::Down(..)
             | Input::Up(..)
             | Input::MouseUp(..)
             | Input::Context(..)
             | Input::Wheel(..)
             | Input::Stroke(..)
-                if message.version == 0 || message.version != current =>
+                if message.version == 0 || stale =>
             {
                 Input::Cancel
             }
@@ -32,9 +43,15 @@ impl Viewport {
         })
     }
 
-    pub(super) fn publish(&mut self, changed: bool, same_port: bool) {
+    pub(super) fn publish(&mut self, changed: bool, moved: bool, same_port: bool) {
         if changed || self.shown != self.pixels {
             let version = self.targets.version.fetch_add(1, Ordering::Release) + 1;
+            #[cfg(feature = "shell")]
+            if moved || self.shown != self.pixels {
+                self.placed_since = version;
+            }
+            #[cfg(not(feature = "shell"))]
+            let _ = moved;
             if !same_port || self.shown != self.pixels {
                 self.wheel_since = version;
             }
@@ -50,9 +67,13 @@ impl Targets {
             lift: None,
             #[cfg(feature = "button-access")]
             button: None,
+            #[cfg(feature = "semantics")]
+            element: None,
             input,
             #[cfg(all(windows, feature = "slider"))]
             drag: None,
+            #[cfg(all(windows, feature = "shell"))]
+            moved: None,
             #[cfg(all(windows, feature = "post-attention"))]
             minimized_at: if matches!(input, Input::Size(0, 0)) {
                 self.attention

@@ -668,7 +668,7 @@ fn random_valid_and_refused_sequence_matches_clone_reference() {
     assert_entry_refs_consistent(&actual, "step 0 init");
 
     let (mut valid_steps, mut refused_steps, mut cycles) = (0usize, 0usize, 0usize);
-    for step in 1..=500usize {
+    for step in 1..=1_000usize {
         let base_rev = actual.header.revision;
         let kind = rng.range(100);
         let candidate: Revision = if kind < 5 {
@@ -862,30 +862,17 @@ fn random_valid_and_refused_sequence_matches_clone_reference() {
                         let visits: Vec<u64> = next_tables.sides.entries.keys().copied().collect();
                         let v = visits[rng.range(visits.len())];
                         let entry = &mut next_tables.sides.entries.get_mut(&v).unwrap().0;
-                        #[cfg(exact_native)]
-                        {
-                            entry.presented_stack = if entry.presented_stack == 0 {
-                                1 + rng.range(2) as u32
-                            } else {
-                                0
-                            };
-                        }
-                        #[cfg(not(exact_native))]
-                        {
-                            entry.order = (step as u32) & 0x7fff_ffff;
-                        }
+                        entry.presented_stack =
+                            if entry.presented_stack == 0 { 1 + rng.range(2) as u32 } else { 0 };
                     } else if sub == 5 {
                         // A selected top that waits for its outlet, or an entry not yet placed.
                         let visits: Vec<u64> = next_tables.sides.entries.keys().copied().collect();
                         let v = visits[rng.range(visits.len())];
                         let entry = &mut next_tables.sides.entries.get_mut(&v).unwrap().0;
                         entry.order = (step as u32) & 0x7fff_ffff;
-                        #[cfg(exact_native)]
-                        {
+                        if cfg!(exact_native) || rng.range(2) == 0 {
                             (entry.presented_stack, entry.outlet) = (1, 0);
-                        }
-                        #[cfg(not(exact_native))]
-                        {
+                        } else {
                             (entry.node, entry.outlet) = (0, 0);
                         }
                     } else {

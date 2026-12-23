@@ -429,42 +429,87 @@ fn simple_box_pixels_match_the_masked_path() -> Result<()> {
     Ok(())
 }
 
-#[test]
-#[ignore = "compares blurred and sharp Core Text glyphs on an owned simulator"]
-fn foreground_blur_reaches_the_core_text_renderer() -> Result<()> {
-    let source = root().join("apple/tool/tests/appearance/blur.contract");
-    let options = Options {
-        simulator: true,
-        development: false,
-        reference: false,
-    };
-    let product = build::build_app_from(options, "glyph-blur", &source)?;
-    let mut device =
-        Simulator::named_for_automation(&format!("glyph-blur-{}", std::process::id()))?;
-    device.install(&product)?;
-    let pid = device.start(&product, &[])?;
-    let capture = tempfile::tempdir().map_err(|err| err.to_string())?;
-    let path = capture.path().join("screen.png");
-    let mut tones = [[0usize; 2]; 2];
-    for _ in 0..SCREENSHOT_ATTEMPTS {
-        simctl(&["io", &device.id, "screenshot", &path.to_string_lossy()])?;
-        let image = Pixels::read(&path)?;
-        tones = [[0; 2]; 2];
-        for y in image.height / 3..image.height * 2 / 3 {
-            for x in 0..image.width {
-                let shade = image.rgb(x, y)[0];
-                if shade < 224 {
-                    tones[usize::from(x >= image.width / 2)][usize::from(shade >= 32)] += 1;
-                }
-            }
-        }
-        if tones[1][0] > 100 && tones[0][1] > 100 {
-            break;
+#[derive(Clone, Copy, Debug, Default)]
+struct GlyphInk {
+    dark: usize,
+    edge: usize,
+    total: usize,
+}
+
+fn check_blurred_glyphs(image: &Pixels) -> std::result::Result<(), String> {
+    let mut samples = [GlyphInk::default(); 8];
+    let edges = [image.height / 3, image.height / 2, image.height * 2 / 3];
+    for y in image.height / 10..image.height * 19 / 20 {
+        let row = edges.partition_point(|&edge| y >= edge);
+        for x in 0..image.width {
+            let ink = &mut samples[2 * row + usize::from(x >= image.width / 2)];
+            let shade = image.rgb(x, y)[0];
+            ink.total += usize::from(255 - shade);
+            ink.dark += usize::from(shade < 32);
+            ink.edge += usize::from((32..224).contains(&shade));
         }
     }
-    device.stop(pid)?;
-    let [blur, reference] = tones;
-    assert!(reference[0] > 100, "sharp glyphs never appeared: {tones:?}");
-    assert!(blur[1] > reference[1] * 2, "blurred edges: {tones:?}");
+    let [tight, regular, blur, sharp, filled, cleared, reset, plain] = samples;
+    let blurred = |ink: GlyphInk, reference: GlyphInk| {
+        reference.dark > 100 && ink.edge > 100 && ink.edge > 2 * reference.edge
+    };
+    // Blur redistributes the ink. Cropping to a tight line loses accents and descenders.
+    if !blurred(tight, regular) || tight.total.abs_diff(regular.total) >= regular.total / 20 {
+        return Err(format!(
+            "expected the full line blurred: {tight:?}, {regular:?}"
+        ));
+    }
+    // A label that stayed blurred can have the same total ink as the sharp reference.
+    if plain.dark < 100
+        || reset.dark.abs_diff(plain.dark) > plain.dark / 5
+        || reset.edge.abs_diff(plain.edge) > plain.edge / 5
+        || reset.total.abs_diff(plain.total) >= plain.total / 50
+    {
+        return Err(format!(
+            "clearing blur changed the line: {reset:?}, {plain:?}"
+        ));
+    }
+    if !blurred(blur, sharp) || !blurred(filled, sharp) || cleared.dark + cleared.edge != 0 {
+        return Err(format!(
+            "expected blurred, sharp, filled and cleared labels: {samples:?}"
+        ));
+    }
     Ok(())
+}
+
+#[test]
+#[ignore = "compares blurred and sharp UIKit and Core Text glyphs on an owned simulator"]
+fn foreground_blur_reaches_the_core_text_renderer() -> Result<()> {
+    let _lease = super::super::appearance_lease()?;
+    let glyph = include_str!("blur.contract");
+    // Justifying one paragraph selects Core Text for the whole product.
+    let plain = glyph.replace(" text-align=\"justify\"", "");
+    let mut device =
+        Simulator::named_for_automation(&format!("glyph-blur-{}", std::process::id()))?;
+    let capture = tempfile::tempdir().map_err(|err| err.to_string())?;
+    let path = capture.path().join("screen.png");
+    for (tier2, fixture) in [(false, plain.as_str()), (true, glyph)] {
+        let plan = contract::compile(fixture).unwrap();
+        assert_eq!(exact_apple_tool::selection::needs_tier2_text(&plan), tier2);
+        let source = super::paint_source(fixture)?;
+        let options = Options {
+            simulator: true,
+            development: false,
+            reference: false,
+        };
+        let product = build::build_app_from(options, "glyph-blur", &source)?;
+        device.install(&product)?;
+        let pid = device.start(&product, &[])?;
+        let mut result = Err("no screenshot".to_owned());
+        for _ in 0..SCREENSHOT_ATTEMPTS {
+            simctl(&["io", &device.id, "screenshot", &path.to_string_lossy()])?;
+            result = check_blurred_glyphs(&Pixels::read(&path)?);
+            if result.is_ok() {
+                break;
+            }
+        }
+        device.stop(pid)?;
+        result.map_err(|why| format!("Tier 2 = {tier2}: {why}"))?;
+    }
+    device.delete()
 }

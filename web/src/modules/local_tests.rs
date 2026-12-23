@@ -312,3 +312,30 @@ fn local_view_ignores_unrelated_dependencies_in_parent_and_app_package_json() {
         result.findings
     );
 }
+
+#[test]
+fn local_ids_publish_the_same_wire_types_as_strings() {
+    let tmp = tempfile::tempdir().unwrap();
+    let app = tmp.path();
+    let dir = app.join("modules/cards");
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(app.join("app.json"), r#"{"packages":["local/cards"]}"#).unwrap();
+    let api = |ty: &str| {
+        let source = format!(
+            "type Card = {{ key: {ty} }}
+module:
+  async read(key: {ty}) -> option<{ty}[4]>
+  value selected: {ty}
+  stream picks: {ty} latest-value
+  view card-panel:
+    prop card: {ty}
+    event picked(key: {ty})
+    command select(key: {ty}) once
+"
+        );
+        fs::write(dir.join("module.contract"), source).unwrap();
+        let schema = exact_module_schema::local::interface(app, "local/cards").unwrap();
+        super::local::provider_api(&schema)
+    };
+    assert_eq!(api("Id<Card>"), api("string"));
+}

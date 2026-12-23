@@ -1951,6 +1951,25 @@ component App:
 4:7 [route-parent-param] edit cannot supply its parent's parameters
 ```
 
+### `route-param-type`
+
+```contract
+routes nav:
+  home "/"
+  item "/item/:id" Item
+component App:
+  view:
+    main:
+      outlet
+component Item(id: number):
+  view:
+    text(`Item ${id}`)
+```
+
+```text
+3:3 [route-param-type] `Item` takes `id: number`, but `:id` on route `item` is a `string`: write `:id: uint`, or declare `id: string`
+```
+
 ### `route-pattern`
 
 ```contract

@@ -5,8 +5,8 @@
 //! Incremental evaluation answers what full evaluation does. The nested rows
 //! once failed; these are the shapes an app's port met it in.
 
-use crate::exact_runner::{DataError, DataSource, Event, Runner};
 use crate::exact_runner::Kernel;
+use crate::exact_runner::{DataError, DataSource, Event, Runner};
 use exact_kernel_style::PropValue;
 use exact_plan::Value;
 

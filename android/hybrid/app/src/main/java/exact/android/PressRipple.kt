@@ -32,8 +32,9 @@ internal interface RippleHost {
     val top: Int
     fun layout(l: Int, t: Int, r: Int, b: Int)
     fun setTransform(pivotX: Float, pivotY: Float, rotation: Float, scale: Float)
-    fun invalidate()
-    fun postInvalidateOnAnimation()
+    /** Draw a frame. [queued] runs once it is queued for the display, unless the frame is lost. */
+    fun invalidate(queued: Runnable)
+    fun postOnAnimation(action: Runnable)
     fun postDelayed(action: Runnable, delayMs: Long)
     fun removeCallbacks(action: Runnable)
 }
@@ -49,8 +50,16 @@ internal class ViewRippleHost(private val view: View) : RippleHost {
         view.scaleX = scale
         view.scaleY = scale
     }
-    override fun invalidate() = view.invalidate()
-    override fun postInvalidateOnAnimation() = view.postInvalidateOnAnimation()
+    override fun invalidate(queued: Runnable) {
+        view.invalidate()
+        // A window drawn in software runs no commit callbacks.
+        if (view.isHardwareAccelerated) {
+            view.viewTreeObserver.registerFrameCommitCallback(queued)
+        } else {
+            view.post(queued)
+        }
+    }
+    override fun postOnAnimation(action: Runnable) = view.postOnAnimation(action)
     override fun postDelayed(action: Runnable, delayMs: Long) { view.postDelayed(action, delayMs) }
     override fun removeCallbacks(action: Runnable) { view.removeCallbacks(action) }
 }
@@ -82,7 +91,9 @@ internal class PressRipple(
     private var painted = false
     private var pressHits: CanvasHitResult? = null
     private val begin = Runnable { start(recheckScroller = false) }
-    private val resume = Runnable { host.invalidate() }
+    private var frame = 0
+    private var frameDueMs = UNSET_MS
+    private val step = Runnable { step() }
     private var waiting = false
 
     val isActive: Boolean
@@ -174,19 +185,19 @@ internal class PressRipple(
         // A wave that has spread draws no frames, and its fade starts at once.
         heldUntilMs = minOf(releaseMs + HOLD_MS, startMs + SPREAD_MS.toLong())
         if (heldUntilMs > releaseMs) {
-            host.postDelayed(resume, heldUntilMs - releaseMs)
+            host.postDelayed(step, heldUntilMs - releaseMs)
         } else {
-            host.postInvalidateOnAnimation()
+            postStep()
         }
     }
 
     /** The press became a scroll or a gesture, or the node went away: no wave. */
     fun cancel() {
         if (waiting) host.removeCallbacks(begin)
-        if (heldUntilMs != UNSET_MS) host.removeCallbacks(resume)
+        host.removeCallbacks(step)
         heldUntilMs = UNSET_MS
         waiting = false
-        if (startMs != UNSET_MS) host.invalidate()
+        if (startMs != UNSET_MS) redraw()
         startMs = UNSET_MS
         releaseMs = UNSET_MS
         painted = false
@@ -210,7 +221,28 @@ internal class PressRipple(
         layout()
         host.setTransform(rect.centerX() - bounds.left, rect.centerY() - bounds.top, rotation, scale)
         // Invalidate directly so touch-down joins the current frame's traversal instead of waiting an extra vsync.
-        host.invalidate()
+        redraw()
+    }
+
+    private fun redraw() {
+        val asked = ++frame
+        frameDueMs = nowMs() + LOST_MS
+        host.invalidate { if (asked == frame) frameDueMs = UNSET_MS }
+    }
+
+    private fun postStep() {
+        host.removeCallbacks(step)
+        host.postOnAnimation(step)
+    }
+
+    /**
+     * Draw the wave's next frame, once its last one is queued for the display. Drawn on every
+     * refresh, frames behind a late one stay queued, and the app's answer to the tap waits its turn.
+     */
+    private fun step() {
+        val now = nowMs()
+        if (now < heldUntilMs) return
+        if (now < frameDueMs) postStep() else redraw()
     }
 
     /** Draw for a scene target, dropping feedback if it became disabled or otherwise not live. */
@@ -282,9 +314,7 @@ internal class PressRipple(
         painted = true
         // A layer painted whole stays whole if animations are enabled before the release.
         if (reducedMotion) startMs = minOf(startMs, now - SPREAD_MS.toLong())
-        if (state.needsNextFrame && now >= heldUntilMs) {
-            host.postInvalidateOnAnimation()
-        }
+        if (state.needsNextFrame && now >= heldUntilMs) postStep()
         return true
     }
 
@@ -307,6 +337,9 @@ internal class PressRipple(
          * late frame queue full, and the app's answer to the tap would wait behind it.
          */
         const val HOLD_MS = 33L
+
+        /** How long the wave waits for a frame before it takes it for lost and draws the next. */
+        const val LOST_MS = 100L
         const val PRESSED_OPACITY = 0.1f
         const val INITIAL_OPACITY = 0.5f
 

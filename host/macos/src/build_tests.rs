@@ -392,6 +392,8 @@ fn bundle_plan_keeps_source_and_delivery_digests_distinct() {
 #[test]
 fn delivery_records_the_host_features_a_plan_selects() {
     let mut config = super::MacosAppConfig::defaults_for("linked");
+    // Menu titles come from the installed bundle, whatever plan it runs.
+    config.lang = "ja".to_owned();
     let features = |source: &str, config: &super::MacosAppConfig| {
         let plan = contract::compile(source).unwrap();
         let selected = crate::select::select_for_plan(&plan, config, true);
@@ -404,6 +406,7 @@ fn delivery_records_the_host_features_a_plan_selects() {
         &config,
     );
     assert!(has(&tooltip, "tooltips") && !has(&text, "tooltips"));
+    assert!(!has(&text, "menu_titles"));
     for build in ["core.development", "core.debug_info", "styled_measure"] {
         assert!(!has(&text, build) && !has(&tooltip, build), "{build}");
     }

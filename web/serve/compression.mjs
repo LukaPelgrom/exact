@@ -12,6 +12,12 @@ import { createHash } from 'node:crypto';
 export const COMPRESSIBLE = new Set(['application/wasm', 'text/javascript', 'text/css', 'text/html', 'application/json',
   'application/manifest+json', 'application/vnd.exact.envelope+json', 'image/svg+xml', 'text/wgsl',
   'application/vnd.exact.model', 'application/vnd.exact.texture']);
+/** One body encoded on its request path, at the quality a page made for one request can afford. */
+export const encodeNow = (body, encoding) => new Promise((done, fail) => {
+  const finish = (error, out) => error ? fail(error) : done(out);
+  if (encoding === 'br') brotliCompress(body, { params: { [zlib.BROTLI_PARAM_QUALITY]: 5, [zlib.BROTLI_PARAM_SIZE_HINT]: body.length } }, finish);
+  else gzip(body, finish);
+});
 export function compressionCache(limit = 256 * 1024 * 1024) {
   const variants = new Map(), pending = new Map();
   let held = 0;

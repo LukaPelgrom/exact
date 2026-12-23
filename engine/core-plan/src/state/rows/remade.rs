@@ -154,16 +154,8 @@ impl Rows {
                 hook.borrow().release_outer(bytes);
             }
             let keyed = kept.keyed();
-            let (r, nested) = program.render(
-                p,
-                (self.region, &self.path, &self.context),
-                scope,
-                previous,
-                writes,
-                &mut fresh,
-                &keyed,
-                index,
-            )?;
+            let (r, nested) =
+                program.render(p, self, scope, previous, writes, &mut fresh, &keyed, index)?;
             turn.table_work().count(|c| {
                 c.rows_rendered += r.nodes.len() as u64;
                 c.bindings_run += rendered_fields(&r.nodes);

@@ -14,10 +14,6 @@ pub struct FastPathExitReason {
     pub property: &'static str,
 }
 
-pub(crate) fn in_flow(s: &BoxStyle) -> bool {
-    !matches!(s.position, Position::Absolute | Position::Fixed)
-}
-
 const SIZE: [&str; 2] = ["width", "height"];
 const MIN: [&str; 2] = ["min-width", "min-height"];
 const MAX: [&str; 2] = ["max-width", "max-height"];

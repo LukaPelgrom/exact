@@ -3,7 +3,6 @@ use crate::paint::Palette;
 use exact_core_engine::TerminalCompanion;
 use exact_scene::{PaintOrder, Snapshot};
 use std::collections::BTreeSet;
-use std::ops::Range;
 
 #[derive(Default)]
 pub(crate) struct Navigation {
@@ -16,41 +15,18 @@ pub(crate) struct Navigation {
 }
 
 impl Navigation {
-    pub fn read(
-        scene: &Snapshot,
-        companion: &TerminalCompanion,
-        selected: Option<Range<u32>>,
-        palette: Palette,
-    ) -> Self {
+    pub fn read(scene: &Snapshot, companion: &TerminalCompanion, palette: Palette) -> Self {
         let mut result = Self::default();
-        let mut stack = Vec::new();
-        for (entry, _) in scene.entries() {
-            // Native entries number visits within the selected tab. Other
-            // scenes number them across all tabs in declaration order.
-            #[cfg(exact_native)]
-            let inactive = selected.is_some() && entry.stack().is_none();
-            #[cfg(not(exact_native))]
-            let inactive = selected
-                .as_ref()
-                .is_some_and(|range| !range.contains(&entry.stack_order()));
-            if inactive {
-                if entry.node != 0 {
-                    result.hidden.insert(entry.node);
-                }
-            } else {
-                stack.push(*entry);
-            }
-        }
-        result.visit = stack.last().map_or(0, |entry| entry.visit);
-        if selected.is_some() {
-            result.hidden.extend(Snapshot::covered_entry_roots(stack));
-        } else {
-            result.hidden.extend(scene.cover_roots());
-        }
+        let entries = scene.entries();
+        let active = entries.iter().rfind(|(entry, _)| entry.stack().is_some());
+        result.visit = active
+            .or_else(|| entries.last())
+            .map_or(0, |(entry, _)| entry.visit);
+        result.hidden.extend(scene.cover_roots());
 
         // An inactive panel can still cover the editor before any of its
         // routes mount. Multiple tabs can also share one visible panel.
-        if selected.is_some() {
+        if active.is_some() {
             let mut panels = std::collections::BTreeMap::<&str, bool>::new();
             for (&node, meta) in &companion.nodes {
                 if scene.role(node) != Some(exact_scene::Role::Tab) {
@@ -110,10 +86,10 @@ impl Navigation {
         // A full, opaque panel at a higher paint rank replaces the lower
         // siblings for picking and accessibility as well as drawing.
         for (order, _) in scene.rows::<PaintOrder>().values() {
+            let node = order.node;
             if order.rank <= 1 {
                 continue;
             }
-            let node = order.node;
             let Some(parent) = scene.parent(node).and_then(|id| scene.item(id)) else {
                 continue;
             };
@@ -140,6 +116,7 @@ impl Navigation {
                 || p.top_right_x > 0.
                 || p.bottom_left_x > 0.
                 || p.bottom_right_x > 0.
+                || active.is_some() && result.covered(scene, node)
             {
                 continue;
             }

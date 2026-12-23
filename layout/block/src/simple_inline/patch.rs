@@ -1,6 +1,6 @@
 //! Chunk-shared single-range incremental patch for plain horizontal block containers
 //! in cold-inline mode, with the 4-condition margin-strut early stop.
-use super::{in_flow_space, simple_child_ok, solve_simple_child, ChildSolvers};
+use super::{in_flow_space, simple_child_ok, solve_simple_child};
 use crate::geometry::*;
 #[cfg(exact_core_no_std)]
 #[allow(unused_imports)]
@@ -21,7 +21,6 @@ pub(super) fn try_patch_prev_block(
     cold: &mut ColdContext<'_>,
     budget: &mut Budget,
     depth: u8,
-    solvers: ChildSolvers,
 ) -> Option<FragmentId> {
     let tree = ctx.tree;
     let calc = tree.calc_table();
@@ -104,7 +103,7 @@ pub(super) fn try_patch_prev_block(
         let (child_id, child_run, child) = if let Ok((id, _)) = reused {
             (id, 0, ctx.arena.read_child(id, cs)?)
         } else {
-            if !simple_child_ok(tree, ch, &cinfo, depth, solvers) {
+            if !simple_child_ok(tree, ch, &cinfo, depth, cold) {
                 return None;
             }
             let child_prev = ctx.arena.prev_child_at(pf, i, ch).map(|(id, _)| id);
@@ -134,7 +133,6 @@ pub(super) fn try_patch_prev_block(
         let offset_y = base + lead;
         if let Some(pser) = prev_serial {
             cold.record_obs(ColdObs::layout(
-                ctx.arena,
                 (node, Solver::Block, pser),
                 (ch, cs.display.child_solver(), child_run),
                 child_id,

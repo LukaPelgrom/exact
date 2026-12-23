@@ -1,7 +1,7 @@
 //! @ref LLP 1069.000 D3 — `rem` and `em` from a Contract source to the
 //! kernel, and the root font size a host sets through the runner.
-use crate::exact_runner::{DataError, DataSource, Runner, Value};
 use crate::exact_runner::Kernel;
+use crate::exact_runner::{DataError, DataSource, Runner, Value};
 use exact_kernel_style::{Dimension, RowValue, StyleId};
 
 struct NoData;

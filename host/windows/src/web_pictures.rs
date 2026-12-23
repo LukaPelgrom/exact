@@ -11,7 +11,11 @@ const RETRY: Duration = Duration::from_secs(10);
 
 enum State {
     Loading,
-    Ready(Picture),
+    /// The picture as kept, and its natural size.
+    Ready(
+        Picture,
+        #[cfg_attr(not(feature = "artwork"), expect(dead_code))] (f32, f32),
+    ),
     Failed,
 }
 
@@ -22,7 +26,7 @@ impl Kept {
     /// Forget the oldest results above the budget. A request in flight stays.
     fn trim(&mut self) {
         let cost = |url: &str, state: &State| match state {
-            State::Ready(picture) => 256 + url.len() + picture.pixels.len() * 4,
+            State::Ready(picture, _) => 256 + url.len() + picture.pixels.len() * 4,
             _ => 256 + url.len(),
         };
         let mut total: usize = self.0.iter().map(|(url, (_, s))| cost(url, s)).sum();
@@ -43,25 +47,52 @@ impl Kept {
     }
 }
 
-pub(crate) fn open(wake: Weak<impl Fn() + Send + Sync + 'static>) -> Result<Pictures, String> {
+/// What became of each request.
+#[derive(Clone, Default)]
+pub(crate) struct Web(Arc<Mutex<Kept>>);
+
+impl Web {
+    /// A picture's natural size, or its failure. `None` while it loads.
+    #[cfg(feature = "artwork")]
+    pub(crate) fn outcome(&self, url: &str) -> Option<Result<(f32, f32), ()>> {
+        match self.0.lock().unwrap().0.get(url)?.1 {
+            State::Loading => None,
+            State::Ready(_, size) => Some(Ok(size)),
+            State::Failed => Some(Err(())),
+        }
+    }
+}
+
+pub(crate) fn open(
+    wake: Weak<impl Fn() + Send + Sync + 'static>,
+) -> Result<(Pictures, Web), String> {
     let reads = Reads::open()?;
-    let kept = Arc::new(Mutex::new(Kept::default()));
-    Ok(Box::new(move |url| {
+    let web = Web::default();
+    let kept = web.0.clone();
+    let ask = Box::new(move |url: &str| {
         let mut held = kept.lock().unwrap();
         match held.0.get_mut(url) {
             Some((_, State::Loading)) => return None,
             Some((at, State::Failed)) if at.elapsed() < RETRY => return None,
-            Some((at, State::Ready(picture))) => {
+            Some((at, State::Ready(picture, _))) => {
                 *at = Instant::now();
                 return Some(picture.clone());
             }
             _ => (),
         }
+        if !exact_linux_api::read_url(url) {
+            held.0
+                .insert(url.to_owned(), (Instant::now(), State::Failed));
+            return None;
+        }
         let (kept, wake, key) = (kept.clone(), wake.clone(), url.to_owned());
-        let done = Box::new(move |raster: Option<_>| {
+        let done = Box::new(move |raster: Option<exact_linux_api::Raster>| {
             let state = raster
-                .and_then(|r| crate::picture::fit(r, 1024).ok())
-                .map_or(State::Failed, State::Ready);
+                .and_then(|r| {
+                    let size = (r.width as f32, r.height as f32);
+                    Some((crate::picture::fit(r, 1024).ok()?, size))
+                })
+                .map_or(State::Failed, |(picture, size)| State::Ready(picture, size));
             {
                 let mut kept = kept.lock().unwrap();
                 kept.0.insert(key, (Instant::now(), state));
@@ -77,5 +108,6 @@ pub(crate) fn open(wake: Weak<impl Fn() + Send + Sync + 'static>) -> Result<Pict
                 .insert(url.to_owned(), (Instant::now(), State::Loading));
         }
         None
-    }))
+    });
+    Ok((ask, web))
 }

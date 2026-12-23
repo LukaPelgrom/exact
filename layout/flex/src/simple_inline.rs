@@ -27,13 +27,12 @@ use leaf_cross::measure_leaf_cross;
 use patch::{resolve_flex_child_container, try_patch_prev_flex};
 use record::record_flex_child_obs;
 use support::{
-    all_zero_edges, block_has_only_abs_children, child_layout_space, cold_child_intrinsic,
-    content_minimum, fill_deferred_minimums, fill_minimum, held_max_content_width,
-    item_max_content_width, leaf_widths, ratio_minimum, ratio_transfer, reads_incoming_percent,
-    reads_main, resolve_border_axis, resolve_line_flex, root_container_is_simple,
-    stands_at_its_size, validate_flex_children, ContainerMetrics, OptU, PrebuiltGuard, SimpleItem,
-    SimpleLine, SmallLines, ALLOW_BLOCK, ALLOW_GRID, ALLOW_LEAF, MAX_INLINE_ITEMS,
-    MAX_VEC_INLINE_ITEMS,
+    block_has_only_abs_children, child_layout_space, cold_child_intrinsic, content_minimum,
+    fill_deferred_minimums, fill_minimum, held_max_content_width, item_max_content_width,
+    leaf_widths, ratio_minimum, ratio_transfer, reads_incoming_percent, reads_main,
+    resolve_border_axis, resolve_line_flex, root_container_is_simple, stands_at_its_size,
+    validate_flex_children, ContainerMetrics, OptU, PrebuiltGuard, SimpleItem, SimpleLine,
+    SmallLines, ALLOW_BLOCK, ALLOW_GRID, ALLOW_LEAF, MAX_INLINE_ITEMS, MAX_VEC_INLINE_ITEMS,
 };
 
 #[inline(never)]
@@ -183,7 +182,7 @@ fn solve_simple_flex_items(
         it.flags = 0;
         it.obs_flags = 0;
         it.obs_serial = 0;
-        it.auto_margin = auto_margin;
+        it.sides = auto_margin;
         it.set_stretch(stretch);
         it.set_is_leaf(leaf_src.is_some());
         it.set_is_container(has_kids);
@@ -216,8 +215,8 @@ fn solve_simple_flex_items(
                 cold_path();
                 let max_w = held_max_content_width(it, m, space.env, ctx, cold, budget, depth);
                 match max_w {
-                    Some(w) if w > offer => crate::intrinsic::simple_min_content_width(
-                        ch, space.env, ctx, cold, budget, depth,
+                    Some(w) if w > offer => crate::intrinsic::simple_content_width(
+                        ch, space.env, false, ctx, cold, budget, depth,
                     )
                     .map(|min_w| it.clamp(0, min_w.max(offer))),
                     w => w,
@@ -880,7 +879,7 @@ fn solve_simple_flex_items(
             let relines = b == 0
                 && !single_line
                 && (it.holds_taken_answer() && cold.answers_generally()
-                    || crate::intrinsic::breaks_at_content_height(tree, ctx.arena, it.node));
+                    || breaks_at_content_height(tree, ctx.arena, it.node));
             if reads_height || relines {
                 return None;
             }
@@ -1068,11 +1067,13 @@ fn solve_simple_flex_items(
                 let cid = if let Some(id) = reused {
                     cold_path();
                     it.set_obs_reused_prev(true);
+                    it.set_given(&child_space);
                     it.obs_serial = 0;
                     id
                 } else {
                     it.set_obs_reused_prev(false);
                     it.obs_serial = if cold.recording_obs() {
+                        it.set_given(&child_space);
                         cold.alloc_serial()
                     } else {
                         0

@@ -5,6 +5,10 @@ edition.workspace = true
 license.workspace = true
 publish = false
 
+[features]
+# Publish a field's content box to a host that is not a native shell.
+field-insets = []
+
 [dependencies]
 exact-core = { path = "../core" }
 exact-scene = { path = "../../scene" }

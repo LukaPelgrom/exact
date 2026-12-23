@@ -33,14 +33,6 @@ pub(crate) fn intrinsic_input(
     }
 }
 
-/// Before `Item::new` merges preferred sizes with flex-specific keywords,
-/// both representations can require intrinsic measurement.
-pub(crate) fn has_item_keywords(s: &BoxStyle) -> bool {
-    s.flex_item_keywords != FlexItemKeywords::default()
-        || s.uses_intrinsic_keyword(0)
-        || s.size[1].is_intrinsic_keyword()
-}
-
 pub(crate) struct Item {
     pub node: NodeKey,
     pub mode: WritingMode,
@@ -323,9 +315,10 @@ impl Item {
         } else if self.minimum.is_none() {
             let replaced = s.leaf_sizing.is_replaced();
             let cross = 1 - a;
-            // A percentage width makes a replaced item's least contribution zero, not its
-            // automatic minimum.
-            let mut suggestion = if replaced && a == 0 && !s.size[0].is_non_basis() {
+            // A percentage width or maximum makes a replaced item's least contribution zero,
+            // not its automatic minimum.
+            let cyclic = !s.size[0].is_non_basis() || !s.max_size[0].is_non_basis();
+            let mut suggestion = if replaced && a == 0 && cyclic {
                 max
             } else {
                 min
@@ -1400,7 +1393,7 @@ fn natural_width_flex(
             || cs.float != FloatSide::None
             || cs.writing.mode != WritingMode::HorizontalTb
             || cs.aspect_ratio.is_some()
-            || has_item_keywords(cs)
+            || cs.has_item_keywords()
             || !non_scrolling_overflow(cs)
             || cs.block.is_some()
             || (is_row && cs.flex_basis != LengthValue::Auto)

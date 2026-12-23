@@ -13,19 +13,21 @@ pub(super) fn toggle_follows_the_controller_guide() -> Result<()> {
             hide_bar.clone(),
             show_bar.clone(),
             json!({"back":"yes"}),
+            json!({"scroll":"end","wait-for-clock":"settle"}),
             json!({"press":"Status bar"}),
             hide_bar,
             show_bar,
             json!({"back":"yes"}),
+            json!({"scroll":"end","wait-for-clock":"settle"}),
             json!({"press":"Controller insets"}),
             toggle(hide, "more-scroll"),
             toggle(show, "more-scroll"),
         ],
     )?;
-    assert_eq!(states.len(), 11);
+    assert_eq!(states.len(), 13);
     assert_eq!(states[3]["url"], "/combos");
     let original = &states[0]["contentScroll"]["frame"];
-    for visit in [&states[..3], &states[4..7]] {
+    for visit in [&states[..3], &states[5..8]] {
         check_scroll_transitions(visit);
         assert_eq!(&visit[0]["contentScroll"]["frame"], original);
         assert_eq!(&visit[2]["contentScroll"]["frame"], original);
@@ -52,7 +54,7 @@ pub(super) fn toggle_follows_the_controller_guide() -> Result<()> {
             );
         }
     }
-    let more = &states[8..];
+    let more = &states[10..];
     check_scroll_transitions(more);
     for (index, state) in more.iter().enumerate() {
         assert_eq!(state["url"], "/safe-areas/more");

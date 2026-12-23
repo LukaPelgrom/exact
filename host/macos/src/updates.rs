@@ -6,7 +6,7 @@ use exact_apple_tool::swift_sources;
 /// follows the archive choice that the core flags already name. A native store or data actor
 /// stays in the list: it changes which provider answers a call.
 const BUILD_ONLY: &str =
-    "core.development core.debug_info styled_measure keep_running accessory launch workspace";
+    "core.development core.debug_info styled_measure keep_running accessory launch workspace menu_titles";
 
 /// The final selection's features that a delivered plan can need, and the engine's native
 /// tables, which the core link emits only for a build with native hints.

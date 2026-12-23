@@ -241,8 +241,8 @@ impl File {
 }
 /// `routes <slot>` with rows in declaration order. @ref LLP 1038 D2.
 pub use crate::ast_routes::{
-    RouteDecl, RouteGuardDecl, RouteParamKindAst, RoutePathParamDecl, RouteQueryParamDecl,
-    RouteRedirectDecl, RoutesDecl,
+    RouteDecl, RouteGuardDecl, RouteParam, RouteParamKindAst, RoutePathParamDecl,
+    RouteQueryParamDecl, RouteRedirectDecl, RoutesDecl,
 };
 /// A declared font family: its faces, each one file at a weight or a weight
 /// range, and a style.

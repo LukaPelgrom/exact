@@ -97,6 +97,7 @@ pub struct Keyed {
 pub struct Occurrence<'a> {
     pub plan: &'a Plan,
     pub at: (u32, &'a str, &'a Context<Value>),
+    pub depth: u16,
     pub previous: &'a Instances<Value>,
     pub writes: &'a LocalWrites<Value>,
     pub keyed: &'a Keyed,
@@ -193,7 +194,7 @@ impl<'a> ScopePath<'a> {
         Some((link.context, arm, link.caller))
     }
 
-    fn site(self, region: u32, node: String, context: &Context<Value>) -> SoleSite {
+    fn site(self, region: u32, node: String, context: &Context<Value>, depth: u16) -> SoleSite {
         let mut frames = Vec::new();
         for link in core::iter::successors(self.chain, |link| link.up) {
             frames.push(link.frame.clone());
@@ -201,6 +202,7 @@ impl<'a> ScopePath<'a> {
         frames.reverse();
         SoleSite {
             region,
+            depth,
             path: format!("{node}/0"),
             node,
             frames,
@@ -258,6 +260,8 @@ pub struct Link<'a> {
 #[derive(Clone)]
 pub struct SoleSite {
     pub region: u32,
+    /// Levels below the interval parent, including the node holding these rows.
+    pub depth: u16,
     pub node: String,
     pub path: String,
     pub frames: Vec<Enclosing>,
@@ -269,6 +273,7 @@ impl SoleSite {
     pub fn root(region: u32) -> Self {
         Self {
             region,
+            depth: 0,
             path: "/0".into(),
             node: String::new(),
             frames: Vec::new(),

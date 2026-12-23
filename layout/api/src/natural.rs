@@ -337,7 +337,9 @@ fn natural_box(
         return false;
     }
     if s.display == Display::Grid {
-        return s.grid_container.auto_repeat[1].is_none()
+        // A row gives the grid a width that depends on the height of a column that breaks.
+        return !finds_wrapping_column(tree, node, &mut 64, false, |_, _| true)
+            && s.grid_container.auto_repeat[1].is_none()
             && !s.gap[1].reads_basis(calc)
             && row_basis_independent(tree.deps(node))
             && s.grid
@@ -493,4 +495,97 @@ fn natural_box(
         }
     }
     true
+}
+
+/// Whether an item's margin can be negative. It can take a wrapping row's max-content sum
+/// below the min-content width of its widest item, which bounds it, so the row's max-content
+/// width then reads both.
+pub fn has_negative_margin(tree: &dyn LayoutTree, items: &[NodeKey]) -> bool {
+    items.iter().any(|&item| {
+        !tree.style(item).margin.iter().all(|m| match m {
+            LengthValue::Auto => true,
+            LengthValue::Px(v) => *v >= 0.,
+            _ => false,
+        })
+    })
+}
+
+pub fn in_flow(s: &BoxStyle) -> bool {
+    !matches!(s.position, Position::Absolute | Position::Fixed)
+}
+
+#[inline]
+pub fn wraps_as_column(s: &BoxStyle) -> bool {
+    s.flex_wrap != FlexWrap::Nowrap && s.flex_direction.is_column()
+}
+
+/// Whether a wrapping column that `counts`, or any if a box around it is `capped` at a maximum
+/// height, is in the flow of `node`, itself included. A box with more than 64 candidates
+/// counts as one that holds it.
+fn finds_wrapping_column(
+    tree: &dyn LayoutTree,
+    node: NodeKey,
+    left: &mut u8,
+    mut capped: bool,
+    counts: fn(&dyn LayoutTree, &[NodeKey]) -> bool,
+) -> bool {
+    let info = tree.node_info(node);
+    // The hint includes every wrapping column.
+    if info.hints.intrinsic_depends_on_block == 0 || info.style.display == Display::None {
+        return false;
+    }
+    if *left == 0 || wraps_as_column(info.style) && (capped || counts(tree, info.children)) {
+        return true;
+    }
+    *left -= 1;
+    capped |= info.style.max_size[1] != LengthValue::Auto;
+    let mut kids = info.children.iter();
+    kids.any(|&ch| in_flow(tree.style(ch)) && finds_wrapping_column(tree, ch, left, capped, counts))
+}
+
+/// Kept for the tree under `slot` of [`FragmentArena::natural_flag`].
+#[inline]
+fn wrapping_column(
+    tree: &dyn LayoutTree,
+    arena: &FragmentArena,
+    node: NodeKey,
+    slot: u8,
+    counts: fn(&dyn LayoutTree, &[NodeKey]) -> bool,
+) -> bool {
+    let find = || finds_wrapping_column(tree, node, &mut 64, false, counts);
+    tree.hints(node).intrinsic_depends_on_block != 0 && arena.known(tree, node, slot, find)
+}
+
+pub fn holds_wrapping_column(tree: &dyn LayoutTree, arena: &FragmentArena, node: NodeKey) -> bool {
+    wrapping_column(tree, arena, node, 6, |_, _| true)
+}
+
+/// Whether a wrapping column in the flow of `node` can break at its own content height once
+/// that is definite.
+#[inline(never)]
+pub fn breaks_at_content_height(
+    tree: &dyn LayoutTree,
+    arena: &FragmentArena,
+    node: NodeKey,
+) -> bool {
+    wrapping_column(tree, arena, node, 7, |tree, items| {
+        has_negative_margin(tree, items) || has_percentage_minimum(tree, items)
+    })
+}
+
+/// Whether an item can be taller while its content width is found, which counts a percentage
+/// as nothing, than in its layout, where a percentage minimum widens it or a box inside. A
+/// minimum inside counts only under an item whose own width is a percentage, as in Chromium.
+pub fn has_percentage_minimum(tree: &dyn LayoutTree, items: &[NodeKey]) -> bool {
+    fn inside(tree: &dyn LayoutTree, node: NodeKey) -> bool {
+        may_read_basis(tree, node, 0)
+            && tree.children(node).iter().any(|&ch| {
+                tree.style(ch).min_size[0].reads_basis(tree.calc_table()) || inside(tree, ch)
+            })
+    }
+    let calc = tree.calc_table();
+    items.iter().any(|&item| {
+        let s = tree.style(item);
+        s.min_size[0].reads_basis(calc) || s.size[0].reads_basis(calc) && inside(tree, item)
+    })
 }

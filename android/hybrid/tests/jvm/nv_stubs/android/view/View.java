@@ -162,6 +162,8 @@ public class View {
     }
     public void setFocusableInTouchMode(boolean value) {}
     public void postInvalidateOnAnimation() { invalidate(); }
+    public boolean hardwareForTest = true;
+    public boolean isHardwareAccelerated() { return hardwareForTest; }
     public void postOnAnimation(Runnable task) { frameForTest = task; }
     public void invalidate() { invalidateCount++; }
     public void clearFocus() { clearFocusCount++; }

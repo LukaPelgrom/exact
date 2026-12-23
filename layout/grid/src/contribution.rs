@@ -24,6 +24,10 @@ impl GridFrame {
         axis: usize,
         index: usize,
     ) -> Result<Option<FrameStep>, UnitDiagnostic> {
+        let fills_rows = self.stack_axis() == Some(0);
+        if fills_rows && axis == 0 {
+            self.choose_lanes(index);
+        }
         let item = self.item(index);
         let prior = if axis == 0 {
             self.next_column(index).copied()
@@ -38,7 +42,7 @@ impl GridFrame {
             return Ok(None);
         }
         if axis == 1 {
-            let geometry = self.item_geometry(ctx, item, Some(1))?;
+            let mut geometry = self.item_geometry(ctx, item, Some(1))?;
             let parent = self.geometry.as_ref().unwrap();
             let child = ctx.tree.style(item.node);
             if parent.writing.mode.is_vertical() != child.writing.mode.is_vertical() {
@@ -49,6 +53,12 @@ impl GridFrame {
                     QuestionKind::Intrinsic(inline_content(space, ctx.tree.epoch(item.node)));
                 self.pending = Some(Pending::Contribution(index, ContributionProbe::Row(None)));
                 return Ok(Some(Self::child_question(ctx, item.node, kind)));
+            }
+            if fills_rows && parent.basis[0].is_none() {
+                geometry.space.percent_basis[0] = None;
+                geometry.space.available[0] = Available::Definite(LayoutUnit::MAX);
+                geometry.fit_inline |= !child.leaf_sizing.is_replaced()
+                    && child.size[0].reads_basis(ctx.tree.calc_table());
             }
             if let Some(saved) = self.row_measured.get(index).and_then(Option::as_ref) {
                 if self.try_reuse_row_measured(ctx, saved, &geometry) {
@@ -130,7 +140,12 @@ impl GridFrame {
             self.geometry.as_ref().unwrap().basis[1]
         } else {
             let rows = self.axes[1].as_ref()?;
-            rows.fixed_maximum(&self.range(item, 1))
+            let span = self.range(item, 1);
+            if self.lanes.is_some() {
+                Some(rows.area(span).1)
+            } else {
+                rows.fixed_maximum(&span)
+            }
         }
     }
 
@@ -153,19 +168,23 @@ impl GridFrame {
             row_dependent || child.part == Some(BoxPart::TableCell) && has_inline_sizes(child);
         // A replaced item's ratio can come from its host. Measure the
         // leaf again once the rows supply the missing block constraint.
-        let waits_for_rows = !self.stacks_items()
+        let reads_height = child.part != Some(BoxPart::TableCell) || child.has_cell_height(calc);
+        let waits_for_rows = reads_height
+            && !self.stacks_items()
             && (child.leaf_sizing.is_replaced() || holds_row_dependent(ctx, item));
         let (block_basis, definite_block) = if !waits_for_rows {
             (
-                self.known_area_height(item).filter(|_| !row_dependent),
+                self.known_area_height(item)
+                    .filter(|_| reads_height && !row_dependent),
                 None,
             )
-        } else if matches!(self.phase, Phase::ReviewInline) {
+        } else if self.lanes.is_some() || matches!(self.phase, Phase::ReviewInline) {
             let rows = self.axes[1].as_ref().unwrap();
             let area = self.item_geometry(ctx, item, Some(0))?;
             let fixed = area.space.fixed[1].map(|(v, _)| v);
             let layout = !matches!(self.kind, QuestionKind::Intrinsic(_));
-            let basis = if fixed.is_some()
+            let basis = if self.lanes.is_some()
+                || fixed.is_some()
                 || matches!(self.column_review, Some(ColumnReview::RowArea))
                 || layout && rows.depends_on_resolved_size()
                 || block_reads_percentage(child, calc)

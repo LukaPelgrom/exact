@@ -539,7 +539,7 @@ export const sections: NavSection[] = [
         route: 'contractFunctions',
         path: '/docs/reference/contract-functions',
         source: '@main/contract/reference/docs/contract-grammar.md',
-        description: 'Look up each standard Contract function with its result and an example, and the forms that read and write a collection.',
+        description: 'Look up standard Contract functions, collection operations and test steps, with examples and the commands that run each test.',
       },
       {
         route: 'controls',
@@ -631,7 +631,7 @@ export const sections: NavSection[] = [
         route: 'contractCard',
         path: '/docs/agents/contract-card',
         source: '@main/contract/reference/CARD.md',
-        description: 'Every Contract function, tag, part and test step on one page, as contract vocab prints it.',
+        description: 'Contract functions, tags, parts and common test steps on one page, as contract vocab prints them.',
       },
     ],
   },
@@ -714,7 +714,7 @@ export const homeCards: { route: string; path: string; title: string; descriptio
 
 export const agentRows: { title: string; detail: string; anchor: string }[] = [
   { title: 'Start prompt', detail: 'The one file to read first', anchor: 'start-prompt' },
-  { title: 'Contract lookup card', detail: 'Every function, tag and test step', anchor: 'look-up-the-language' },
+  { title: 'Contract lookup card', detail: 'Functions, tags and common test steps', anchor: 'look-up-the-language' },
   { title: 'Search these docs', detail: 'MCP server, /ask and WebMCP tools', anchor: 'search-these-docs' },
   { title: 'Markdown pages', detail: 'Add .md to any page URL', anchor: 'markdown-pages' },
   { title: 'llms.txt', detail: 'Every page in one index', anchor: 'llmstxt' },

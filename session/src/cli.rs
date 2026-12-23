@@ -99,7 +99,7 @@ pub fn web_test(request: &Request, hosts: crate::Hosts) -> Outcome {
 }
 
 fn run_tests(request: &Request, build: Option<AppBuilder>, web: Option<crate::Hosts>) -> Outcome {
-    use crate::test_driver;
+    use crate::test_driver::{self, messages};
     let mut file = PathBuf::from(request.target.as_deref().unwrap_or("app.test.contract"));
     if request.cwd.join(&file).is_dir() {
         file.push("app.test.contract");
@@ -170,18 +170,22 @@ fn run_tests(request: &Request, build: Option<AppBuilder>, web: Option<crate::Ho
             }
         }
     };
+    let mut range = contract::edits::diagnostic_ranges(file.display().to_string(), &text);
     let mut rows = Vec::with_capacity(tests.len());
     let mut failed = 0;
     let mut unknown = 0;
     for test in &tests {
         let explain = |id, why: &str| explained(id, format!("{}: {why}", test.name));
         let mut inputs = Vec::new();
-        let run = if let Some(hosts) = &web {
-            web_test::run(hosts, &app, &text, test, &mut inputs)
-                .map(|result| (result, vec![]))
-                .map_err(|(span, why)| (span, format!("{}:{span}: {why}", file.display())))
+        let (mut result, mut said) = (test_driver::TestResult::default(), vec![]);
+        if let Some(hosts) = &web {
+            if let Err((span, why)) =
+                web_test::run(hosts, &app, &text, test, &mut inputs, &mut result)
+            {
+                result.unknown = Some((span, format!("{}:{span}: {why}", file.display())));
+            }
         } else if let Some(reason) = test_driver::host_requirement_at(test) {
-            Err(reason)
+            result.unknown = Some(reason);
         } else if let Some((carrying, suite)) = &hostless {
             let cases = test_driver::TestApp {
                 path: &app,
@@ -189,21 +193,11 @@ fn run_tests(request: &Request, build: Option<AppBuilder>, web: Option<crate::Ho
                 carrying,
                 suite: Some(suite),
             };
-            Ok(cases.authored(test).unwrap_or_else(|why| {
-                let mut refused = test_driver::TestResult::default();
-                refused.failures.push(why);
-                (refused, vec![])
-            }))
-        } else {
-            Ok((test_driver::TestResult::default(), vec![]))
-        };
-        let (mut result, said) = run.unwrap_or_else(|reason| {
-            let result = test_driver::TestResult {
-                unknown: Some(reason),
-                ..Default::default()
-            };
-            (result, vec![])
-        });
+            match cases.authored(test) {
+                Ok(ran) => (result, said) = ran,
+                Err(failure) => result.failures.push(failure),
+            }
+        }
         inputs.extend(result.turns.into_iter().map(|turn| turn.input.to_string()));
         let hits: Vec<_> = result
             .hits
@@ -221,8 +215,9 @@ fn run_tests(request: &Request, build: Option<AppBuilder>, web: Option<crate::Ho
         // A launch preference can fail at the initial checkpoint, before any input.
         let end = result.checkpoint.as_deref().filter(|_| !inputs.is_empty());
         let trace = |checkpoint| format!("{} -> checkpoint {checkpoint}", inputs.join("; "));
-        for (index, why) in result.failures.iter().enumerate() {
+        for (index, (span, why)) in result.failures.iter().enumerate() {
             let mut finding = explain(ids::VERIFY_FALSE, why);
+            finding.range = range(*span);
             if let Some(checkpoint) = end {
                 finding = finding.lost("The test failed.");
                 if index == 0 {
@@ -231,8 +226,9 @@ fn run_tests(request: &Request, build: Option<AppBuilder>, web: Option<crate::Ho
             }
             findings.push(finding);
         }
+        let failures = messages(result.failures);
         let mut row = json!({
-            "name": test.name, "failures": result.failures, "injected": hits,
+            "name": test.name, "failures": failures, "injected": hits,
             "carrier_asks": result.carrier_asks, "inputs": inputs, "checkpoint": result.checkpoint,
         });
         if let Some((span, reason)) = result.unknown {
@@ -240,19 +236,19 @@ fn run_tests(request: &Request, build: Option<AppBuilder>, web: Option<crate::Ho
             let mut finding = explain(ids::VERIFY_INCOMPLETE, &reason);
             if let Some(checkpoint) = end {
                 finding = finding.lost("The test did not finish.");
-                if result.failures.is_empty() {
+                if failures.is_empty() {
                     finding = finding.actual(trace(checkpoint));
                 }
             } else if !inputs.is_empty() {
                 finding = finding.lost("The browser test did not finish.");
             }
-            finding.range = source_range(&file, &text, span);
+            finding.range = range(span);
             findings.push(finding);
             row["unknown"] = json!(reason);
         } else if web.is_none() && hostless.is_none() {
             unknown += 1;
             row["unknown"] = json!("The app did not compile.");
-        } else if !result.failures.is_empty() {
+        } else if !failures.is_empty() {
             failed += 1;
         }
         if !said.is_empty() {
@@ -269,12 +265,6 @@ fn run_tests(request: &Request, build: Option<AppBuilder>, web: Option<crate::Ho
     result
 }
 
-fn source_range(file: &Path, text: &str, span: contract_syntax::Span) -> Option<exact_diag::Range> {
-    let (start, end) = contract::edits::span_byte_range(text, span)?;
-    let file = file.to_string_lossy();
-    Some(exact_diag::Range::in_text(file, text, start, end))
-}
-
 fn compile_finding(cwd: &Path, app: &Path, error: contract::CompileError) -> Diagnostic {
     let entry = crate::test_driver::entry(app);
     let file = error.file.as_deref().unwrap_or(&entry);
@@ -287,7 +277,8 @@ fn compile_finding(cwd: &Path, app: &Path, error: contract::CompileError) -> Dia
     let message = format!("[{}] {}", error.id, error.message);
     let mut finding = record(ids::SESSION_REFUSED, message, fix);
     if let Ok(text) = std::fs::read_to_string(file) {
-        finding.range = source_range(relative, &text, error.span);
+        finding.range =
+            contract::edits::diagnostic_ranges(relative.display().to_string(), &text)(error.span);
     }
     finding
 }

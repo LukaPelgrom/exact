@@ -3,8 +3,8 @@
 //! arguments read it; and a prop's declared type, as the `none` passed to
 //! it (LLP 1004 D3).
 
-use crate::exact_runner::{DataError, DataSource, Runner, Value};
 use crate::exact_runner::Kernel;
+use crate::exact_runner::{DataError, DataSource, Runner, Value};
 use exact_kernel_style::PropId;
 
 struct Items;

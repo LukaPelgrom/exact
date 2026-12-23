@@ -399,10 +399,6 @@ fn lower_plan(
     manifest: &contract::Manifest,
     production: bool,
 ) -> Result<(), Box<Diagnostic>> {
-    if !plan.theme.is_empty() {
-        // A new plan can reuse the buffer addresses that key the bridge's theme tables.
-        exact_plan_kernel_helpers::bridge::role_overrides(plan);
-    }
     admission::auth::lower(plan, &manifest.json);
     app_data::delivery(plan, manifest, production)?;
     admission::authored_data(&manifest.json)?;
@@ -609,6 +605,7 @@ fn prepare_inner(
     let location_params = routes::location_params(&compiled);
     let location_rows = routes::location_rows(&compiled, &location_params);
     let locations = routes::CheckedLocations::new(&location_rows);
+    let _theme_tables = exact_plan_kernel_helpers::bridge::hold_theme_tables(&compiled);
     let mut plan = plan::Plan::new(&compiled);
     readers.check_baked(&plan, &mut replies, map, app)?;
     plan.facts.replies = replies;

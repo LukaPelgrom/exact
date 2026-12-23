@@ -21,6 +21,7 @@ pub(super) fn inspect_rows<const DATA: bool, const SELECT: u32>(
     use exact_plan::{BindingsId, Code, EventKind as E, NodesId, ResourcesId, StrId};
     use vocab::{NodeType, PropId, StyleId};
     use AdmissionHost::{AndroidCanvas, AppKit, UIKit};
+    use AdmissionSite::NodeBinding;
     #[cfg(exact_native)]
     let native_tables = links.native.map_or(0, |unit| unit.mask());
     let host = target.presenter();
@@ -28,6 +29,7 @@ pub(super) fn inspect_rows<const DATA: bool, const SELECT: u32>(
     let controls = || SELECT & links.property_mask & CONTROLS != 0;
     let styled = SELECT & STYLE_MASK != 0;
     let (styles, clips) = (links.styles.filter(|_| styled), links.clips);
+    let filters = links.styles.and_then(|s| s.paint?.filter);
     let uikit = native_tables::uikit_scene(host, links.style_column);
     let apple = uikit || host == AppKit;
     let words = SELECT & PROPERTY_WORDS != 0;
@@ -358,11 +360,7 @@ pub(super) fn inspect_rows<const DATA: bool, const SELECT: u32>(
     let (mut missing_typography, mut missing_stacking) = (false, false);
     let named = styles.and_then(|s| s.named);
     let display_scope = styles.and_then(|unit| unit.display_scope);
-    let mut scope = DisplayScope {
-        plan: p,
-        order: &order,
-        inputs: None,
-    };
+    let mut scope = DisplayScope::new(p, &order);
     let grid_guard = styles.and_then(|unit| unit.grid?.guard_in_scope);
     #[cfg(not(exact_core_no_std))]
     let rotations = styles.and_then(|unit| unit.paint?.rotation);
@@ -483,7 +481,9 @@ pub(super) fn inspect_rows<const DATA: bool, const SELECT: u32>(
         let filter = matches!(rule, Some(Lower::Paint(id)) if id == StyleId::Filter as u16);
         let controls_need_style =
             controls() && (filter || matches!(style, Some(P::GRID_COLUMNS | P::DISPLAY)));
-        let unlinked = if !styled && (lowered || style.is_some()) {
+        let unlinked = if filter && (styled || controls()) && filters.is_none() {
+            Some("paint.unlinked")
+        } else if !styled && (lowered || style.is_some()) {
             Some("style.unlinked")
         } else if SELECT & BORDERS == 0 && style.is_some_and(|p| p.border_style_side().is_some()) {
             Some("style.border-unlinked")
@@ -647,17 +647,18 @@ pub(super) fn inspect_rows<const DATA: bool, const SELECT: u32>(
                     if let Some(gap) = environment_gap.filter(|_| closed) {
                         emit(gap);
                     }
-                    // A dynamic binder can know calls that the entry does not link.
-                    let filter_guard = SELECT & GUARD_CALLS != 0
-                        && filter
-                        && closed
-                        && code::closed_values(p, &b, |_| Some(())).is_none();
-                    c.node_check = filter_guard;
-                    let masked = SELECT & GUARD_CALLS != 0
-                        && links.property_mask & GUARD_CALLS == 0
-                        && (filter_guard
-                            || style == Some(P::DISPLAY) && computed::needs_guard_calls(p, &b));
+                    let calls = SELECT & links.property_mask & GUARD_CALLS != 0;
                     let dynamic = links.product.is_none() && SELECT & GUARD_CALLS != 0;
+                    let masked = if filter && closed {
+                        let guard = filters.and_then(|check| (check.inputs?)(p, &b));
+                        c.node_check = dynamic || guard == Some(true);
+                        guard.is_none() || guard == Some(true) && !calls
+                    } else {
+                        SELECT & GUARD_CALLS != 0
+                            && !calls
+                            && style == Some(P::DISPLAY)
+                            && computed::inline_guard_calls(p, &b)
+                    };
                     let paint_ready =
                         paint && (!filter || SELECT & MOUNTED_STYLE != 0 && (closed || dynamic));
                     c.computed = !masked
@@ -825,10 +826,7 @@ pub(super) fn inspect_rows<const DATA: bool, const SELECT: u32>(
             children[parent.0 as usize] += 1;
         }
     }
-    let mount_parents =
-        core::cell::LazyCell::new(|| crate::sites::mount_parents(p).collect::<BTreeSet<_>>());
-    let fixed_children =
-        |i: usize, count| children[i] == count && !mount_parents.contains(&NodesId(i as u32));
+    let fixed_children = sites::fixed_children(p, &children);
     let is_leaf = |i| fixed_children(i, 0);
     let control_ancestors = (SELECT & BOUND_STYLE != 0
         && has_computed
@@ -851,7 +849,7 @@ pub(super) fn inspect_rows<const DATA: bool, const SELECT: u32>(
     };
     let mut opt_outs = StyleOptOuts::new(mounts, if uikit { UIKit } else { host });
     opt_outs.preview = preview;
-    let filters = host == UIKit && has_style(StyleId::Filter);
+    let filters = filters.filter(|_| (styled || controls()) && host == UIKit);
     let has_semantic_tag = words && has_prop(PropId::SemanticTag);
     let has_refreshing = has_prop(PropId::Refreshing);
     let has_submit = lookup("handlers.event.submit").is_some();
@@ -890,26 +888,6 @@ pub(super) fn inspect_rows<const DATA: bool, const SELECT: u32>(
             lists::inspect::<SELECT>(p, node_id, links, target, &fixed_children, &mut record);
         }
         let opt_out = opt_outs.for_node(n);
-        if filters {
-            let linked = |id, b: &_| {
-                rules
-                    .by_index(binding(id).rule_idx)
-                    .1
-                    .and_then(|_| opt_out(b))
-            };
-            for id in n.bindings.iter().filter(|id| {
-                let b = p.binding(*id);
-                b.is_style(StyleId::Filter)
-            }) {
-                if !is_leaf(i)
-                    || (n.node_type != NodeType::Image as u8
-                        && !sites::foreground_text(p, node_id, &linked))
-                {
-                    site(AdmissionSite::Binding(id), "value.style.filter");
-                    a.count_str("value.style.filter", 1, true);
-                }
-            }
-        }
         if SELECT & BOUND_STYLE != 0
             && control_ancestors.get(i) == Some(&true)
             && n.bindings.iter().any(|id| {
@@ -1014,8 +992,8 @@ pub(super) fn inspect_rows<const DATA: bool, const SELECT: u32>(
             Some("Pressable") => (false, sites::button_box(p, &n)),
             _ => (false, false),
         };
-        for h in n.handlers.iter().map(|id| p.handler(id)) {
-            if let Some(key) = match h.event {
+        for id in n.handlers.iter() {
+            if let Some(key) = match p.handler(id).event {
                 E::Drop if !node_bindings(p, &n).any(|b| b.is_prop(PropId::DropAccept)) => {
                     Some("handlers.drop-target")
                 }
@@ -1057,6 +1035,7 @@ pub(super) fn inspect_rows<const DATA: bool, const SELECT: u32>(
                 event if !listening => media.and_then(|t| t.media_target_error(event)),
                 _ => None,
             } {
+                site(AdmissionSite::Handler(node_id, id), key);
                 a.count_str(key, 1, true);
             }
         }
@@ -1091,7 +1070,25 @@ pub(super) fn inspect_rows<const DATA: bool, const SELECT: u32>(
             if cache_boxes {
                 sig.push((page * PAGE + usize::from(row)) as u32);
             }
-            let style = rules.by_index(checked.rule_idx).1.and_then(Lower::style);
+            let rule = rules.by_index(checked.rule_idx).1;
+            if let Some(check) = filters
+                .filter(|_| matches!(rule, Some(Lower::Paint(id)) if id == StyleId::Filter as u16))
+            {
+                let linked = |id, b: &_| {
+                    rules
+                        .by_index(binding(id).rule_idx)
+                        .1
+                        .and_then(|_| opt_out(b))
+                };
+                if !is_leaf(i)
+                    || (n.node_type != NodeType::Image as u8
+                        && !(check.label)(p, index.as_ref(), n, &linked))
+                {
+                    site(NodeBinding(node_id, id), "value.style.filter");
+                    a.count_str("value.style.filter", 1, true);
+                }
+            }
+            let style = rule.and_then(Lower::style);
             if const { links::positions(SELECT) }
                 && style == Some(P::POSITION)
                 && checked.literal.is_none()
@@ -1103,10 +1100,7 @@ pub(super) fn inspect_rows<const DATA: bool, const SELECT: u32>(
                     choices.resize(i + 1, None);
                     choices[i] = Some(known);
                 } else {
-                    site(
-                        AdmissionSite::NodeBinding(node_id, id),
-                        "style-binding.computed",
-                    );
+                    site(NodeBinding(node_id, id), "style-binding.computed");
                     refused_layout += 1;
                 }
             }
@@ -1176,7 +1170,7 @@ pub(super) fn inspect_rows<const DATA: bool, const SELECT: u32>(
             }
             let b = p.binding(id);
             let (bname, rule, _, _) = rules.by_index(checked.rule_idx);
-            let location = AdmissionSite::NodeBinding(node_id, id);
+            let location = NodeBinding(node_id, id);
             let mut mark = |at, key: &str, count: bool| {
                 site(at, key);
                 a.count_str(key, usize::from(count), true);
@@ -1228,8 +1222,9 @@ pub(super) fn inspect_rows<const DATA: bool, const SELECT: u32>(
                 rotations.filter(|_| (uikit || preview) && b.is_prop(PropId::TransformDragFor))
             {
                 if let Some((at, key)) = match check.photo {
-                    Some(photo) => photo(p, node_id)
-                        .map(|(n, b)| (AdmissionSite::NodeBinding(n, b), "value.style.rotate")),
+                    Some(photo) => {
+                        photo(p, node_id).map(|(n, b)| (NodeBinding(n, b), "value.style.rotate"))
+                    }
                     None => Some((location, "style.value-unlinked")),
                 } {
                     mark(at, key, true);

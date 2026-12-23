@@ -7,7 +7,7 @@ import {cdpBrowser} from '../../tools/browser/launch.mjs';
 import {fixtureReady} from './support/browser.mjs';
 import {shopSizes,shopActions,shopFailures} from './turn-shop-laws.mjs';
 const once=(s,a,b)=>{if(s.split(a).length!==2)throw Error('shop probe requires one hook: '+a);return s.replace(a,b)};
-const cardMapping='resources[0].value.map((a0,a1)=>[a0[0],(($parsed(a0,1)!==null)?$fixed($parsed(a0,1),2):"-")])';
+const cardMapping='resources[0].value.map((a0,a1)=>[a0[0],(m0=>((m0!==null)?$fixed(m0,2):"-"))($parsed(a0,1))])';
 const countedCard=cardMapping.slice(0,-1).replace('=>[','=>($work.calls++,[')+'))';
 describe('routed source turn costs',()=>{
  const modules=new Map();
@@ -31,7 +31,7 @@ describe('routed source turn costs',()=>{
  afterAll(async()=>{await browser?.close();server?.stop(true);if(temp)rmSync(temp,{recursive:true,force:true})});
  function instrument(s){
   if(s.includes('function $retain(old,next){'))s=once(s,'function $retain(old,next){','function $retain(old,next){$work.replyVisits++;');
-  s=once(s,'let cursor=parent.firstElementChild;for(const row of rows){','let cursor=parent.firstElementChild;for(const row of rows){$work.patchRows++;');
+  s=once(s,'let cursor=parent.firstElementChild,focus;for(const row of rows){','let cursor=parent.firstElementChild,focus;for(const row of rows){$work.patchRows++;');
   s=once(s,'function kept(id,key,inputs,compute,site){','function kept(id,key,inputs,compute,site){$work.cacheVisits++;');
   s=once(s,'const scopeNew=()=>({','const scopeNew=()=>($work.scopeOps++,{');
   s=once(s,'function scopeUse(kind,identity){','function scopeUse(kind,identity){$work.scopeOps++;');

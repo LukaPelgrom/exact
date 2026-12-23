@@ -1,6 +1,8 @@
 //! Pure `#![no_std]` plan bytecode instruction decoding, extent limits,
 //! and shared JS-target lowering tables (LLP 1230 D2).
 
+pub mod stack;
+
 use alloc::format;
 use alloc::string::String;
 
@@ -83,7 +85,14 @@ pub fn decode(r: &mut Reader<'_>) -> Result<Instruction, DecodeError> {
 /// Every instruction of `code` in order, without following jumps; stops
 /// after the first malformed one.
 pub fn instructions(code: &[u8]) -> impl Iterator<Item = Result<Instruction, DecodeError>> + '_ {
-    let mut r = Reader::new(code);
+    instructions_at(code, 0)
+}
+
+fn instructions_at(
+    code: &[u8],
+    pc: usize,
+) -> impl Iterator<Item = Result<Instruction, DecodeError>> + '_ {
+    let mut r = Reader::at(code, pc);
     let mut failed = false;
     core::iter::from_fn(move || {
         if failed || r.is_empty() {
@@ -93,6 +102,34 @@ pub fn instructions(code: &[u8]) -> impl Iterator<Item = Result<Instruction, Dec
         failed = next.is_err();
         Some(next)
     })
+}
+
+/// The single 32-bit operand of a load followed immediately by a return.
+#[inline]
+pub fn direct(body: &[u8], load: Opcode) -> Option<u32> {
+    let [op, a, b, c, d, ret] = *body else {
+        return None;
+    };
+    (op == load as u8 && ret == Opcode::Return as u8).then(|| u32::from_le_bytes([a, b, c, d]))
+}
+
+/// Does the expression return the value on top of the stack unchanged?
+/// A helper may drop locals and a branch may jump over its alternative.
+/// A malformed exit or a backward jump has no answer.
+pub fn returns_value(code: &[u8], next: usize) -> Option<bool> {
+    let mut reader = Reader::new(code);
+    reader.bytes(next).ok()?;
+    loop {
+        let step = decode(&mut reader).ok()?;
+        match step.op {
+            Opcode::DropLocal => {}
+            Opcode::Jump => {
+                let skip = (step.args[0] as usize).checked_sub(reader.position())?;
+                reader.bytes(skip).ok()?;
+            }
+            op => return Some(op == Opcode::Return),
+        }
+    }
 }
 
 /// Every instruction of an owned [`crate::CodeSlice`] in order without
@@ -178,6 +215,22 @@ pub fn transitive_instructions<'a>(
     plan: &'a Plan,
     code: &'a [u8],
 ) -> impl Iterator<Item = Result<Instruction, DecodeError>> + 'a {
+    dependencies::<false>(plan, code)
+}
+
+/// Follow the calculations that supply an expression, including settled
+/// derives, each component caller's arguments and captured initializers.
+pub fn input_instructions<'a>(
+    plan: &'a Plan,
+    code: &'a [u8],
+) -> impl Iterator<Item = Result<Instruction, DecodeError>> + 'a {
+    dependencies::<true>(plan, code)
+}
+
+fn dependencies<'a, const INPUTS: bool>(
+    plan: &'a Plan,
+    code: &'a [u8],
+) -> impl Iterator<Item = Result<Instruction, DecodeError>> + 'a {
     let mut bodies = SmallStack::<crate::Code, 8>::default();
     let mut seen = SmallSet::<u32, 8>::default();
     let mut current = instructions_of(crate::CodeSlice::borrowed(code));
@@ -187,13 +240,28 @@ pub fn transitive_instructions<'a>(
             current = instructions_of(plan.code_at(bodies.pop()?));
             continue;
         };
-        if let Ok(ins) = &next {
-            if ins.op == Opcode::LoadDerive {
-                let id = ins.args[0] as u32;
-                if let Some(row) = plan.unsettled_body(id) {
-                    if seen.insert(id) {
-                        bodies.push(row.body);
+        let Ok(ins) = &next else { return Some(next) };
+        let id = ins.args[0] as u32;
+        if INPUTS && ins.op == Opcode::LoadSlot {
+            if let Some(slot) = plan.slots.get(id as usize) {
+                if slot.owner.is_some() && seen.insert(plan.derives.len() as u32 + id) {
+                    bodies.push(slot.init);
+                }
+            }
+        } else if ins.op == Opcode::LoadDerive {
+            let row = plan.derives.get(id as usize);
+            if let Some(row) = row.filter(|r| (INPUTS || r.unsettled) && seen.insert(id)) {
+                let prop = (INPUTS && row.unsettled)
+                    .then(|| plan.component_prop(id))
+                    .flatten();
+                if let Some((def, index)) = prop {
+                    for site in plan.component_uses.iter().filter(|site| site.def == def) {
+                        if let Some(arg) = site.args.iter().nth(index as usize) {
+                            bodies.push(plan.arg(arg).expr);
+                        }
                     }
+                } else {
+                    bodies.push(row.body);
                 }
             }
         }
@@ -400,6 +468,494 @@ mod tests {
     use super::*;
     use crate::asm::Asm;
     use crate::builder::PlanBuilder;
+
+    #[test]
+    fn checking_a_missing_input_preserves_the_callback_stack_and_pending_branches() {
+        use stack::{Detail::Plain, Expression, Input, Resume, StackTypes};
+        let builder = PlanBuilder::new(0, 0);
+        let p = builder.plan();
+        let mut body = Asm::new();
+        let end = body.label();
+        let other = body.label();
+        body.number(1.)
+            .list(1)
+            .each_item(Opcode::Map, end)
+            .bool(true)
+            .jump_if_false(other)
+            .load_slot(crate::SlotsId(0))
+            .load_derive(crate::DerivesId(0))
+            .simple(Opcode::Add)
+            .jump(end)
+            .place(other)
+            .load_local(0)
+            .place(end);
+        let code = body.finish();
+        for supplied in [TypeKind::Number, TypeKind::Bool] {
+            let mut types = StackTypes::<32>::default();
+            let mut resume = Resume::default();
+            let mut reads = alloc::vec::Vec::new();
+            let mut check = |resume: &mut Resume, ready: bool| {
+                types.expression::<true>(
+                    p,
+                    &code,
+                    Expression::Producer,
+                    None,
+                    Some(resume),
+                    |op, _, _| {
+                        reads.push(op.op);
+                        match op.op {
+                            Opcode::LoadSlot => Some(Input::Known((TypeKind::Number, Plain))),
+                            Opcode::LoadDerive if ready => Some(Input::Known((supplied, Plain))),
+                            Opcode::LoadDerive => Some(Input::Pending),
+                            _ => panic!("unexpected input {:?}", op.op),
+                        }
+                    },
+                )
+            };
+            assert_eq!(check(&mut resume, false), None);
+            assert!(resume.mode() == Some(Expression::Producer));
+            let result = check(&mut resume, true);
+            assert!(resume.mode().is_none());
+            assert_eq!(
+                reads,
+                [Opcode::LoadSlot, Opcode::LoadDerive, Opcode::LoadDerive]
+            );
+            if supplied == TypeKind::Number {
+                let (kind, detail) = result.unwrap();
+                assert_eq!(kind, TypeKind::List);
+                assert_eq!(types.element(p, detail), Some((TypeKind::Number, Plain)));
+            } else {
+                assert_eq!(result, None);
+            }
+        }
+    }
+
+    #[test]
+    fn invalid_operator_inputs_do_not_fall_through_to_the_resolver() {
+        let builder = PlanBuilder::new(0, 0);
+        for op in [
+            Opcode::Neg,
+            Opcode::Not,
+            Opcode::Eq,
+            Opcode::Lt,
+            Opcode::Add,
+            Opcode::Concat,
+        ] {
+            let mut body = Asm::new();
+            match op {
+                Opcode::Neg => body.bool(true),
+                Opcode::Not => body.number(0.),
+                Opcode::Eq => body.bool(true).number(0.),
+                Opcode::Lt | Opcode::Add => body.bool(true).bool(false),
+                _ => body.number(1.).number(2.),
+            };
+            body.simple(op);
+            let value = stack::StackTypes::<32>::default().expression::<true>(
+                builder.plan(),
+                &body.finish(),
+                stack::Expression::Producer,
+                None,
+                None,
+                |step, _, _| panic!("delegated an invalid {:?}", step.op),
+            );
+            assert_eq!(value, None, "{op:?}");
+        }
+    }
+
+    #[test]
+    fn only_a_forward_exit_preserves_the_value() {
+        let mut body = Asm::new();
+        let end = body.label();
+        body.drop_local().jump(end);
+        let other = body.position() as usize;
+        body.bool(false).place(end).drop_local();
+        let code = body.finish();
+        assert_eq!(returns_value(&code, 0), Some(true));
+        assert_eq!(returns_value(&code, other), Some(false));
+        assert_eq!(returns_value(&code[..other], 0), None);
+
+        let mut cycle = Asm::new();
+        let start = cycle.label();
+        cycle.place(start).drop_local().jump(start);
+        assert_eq!(returns_value(&cycle.finish(), 0), None);
+    }
+
+    #[test]
+    fn a_callback_and_its_caller_can_join_at_the_same_offset() {
+        use stack::{Detail::Plain, Expression, StackTypes};
+        let builder = PlanBuilder::new(0, 0);
+        let p = builder.plan();
+        for damage in [
+            None,
+            Some(Opcode::BindLocal),
+            Some(Opcode::DropLocal),
+            Some(Opcode::Bool),
+        ] {
+            let mut body = Asm::new();
+            let other = body.label();
+            let fallback = body.label();
+            let another = body.label();
+            let end = body.label();
+            body.bool(true)
+                .jump_if_false(other)
+                .number(1.)
+                .list(1)
+                .jump(end)
+                .place(other)
+                .number(2.)
+                .list(1)
+                .each_item(Opcode::Map, end);
+            match damage {
+                Some(Opcode::BindLocal) => {
+                    body.bool(true).bind_local();
+                }
+                Some(Opcode::DropLocal) => {
+                    body.drop_local().number(0.).bind_local();
+                }
+                _ => {}
+            }
+            body.bool(false)
+                .jump_if_false(fallback)
+                .load_local(0)
+                .jump(end)
+                .place(fallback)
+                .bool(false)
+                .jump_if_false(another);
+            if damage == Some(Opcode::Bool) {
+                body.bool(false);
+            } else {
+                body.number(4.);
+            }
+            body.jump(end).place(another).number(3.).place(end);
+            let mut types = StackTypes::<32>::default();
+            let code = body.finish();
+            assert_eq!(
+                stack::inputs_in_scope(&code, |_, _| false),
+                !matches!(damage, Some(Opcode::BindLocal | Opcode::DropLocal))
+            );
+            let value =
+                types
+                    .expression::<true>(p, &code, Expression::Producer, None, None, |_, _, _| None);
+            if damage.is_none() {
+                let (kind, items) = value.unwrap();
+                assert_eq!(kind, TypeKind::List);
+                assert_eq!(types.element(p, items), Some((TypeKind::Number, Plain)));
+            } else {
+                assert_eq!(value, None);
+            }
+            for mode in [Expression::Guard, Expression::Producer] {
+                assert_eq!(
+                    types.expression::<false>(p, &code, mode, None, None, |_, _, _| None),
+                    None
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_computed_input_cannot_query_the_mounted_tree() {
+        use stack::StackTypes;
+        let mut builder = PlanBuilder::new(0, 0);
+        let selector = builder.str(r#"[data-place~="lake"]"#);
+        let mut types = StackTypes::<32>::default();
+        for call in [
+            Stdlib::QuerySelectorAll,
+            Stdlib::ElementFromPoint,
+            Stdlib::ElementsFromPoint,
+        ] {
+            let mut body = Asm::new();
+            if call == Stdlib::QuerySelectorAll {
+                body.str(selector);
+            } else {
+                body.number(1.).number(2.);
+            }
+            body.call(call);
+            let code = body.finish();
+            let value = types.expression::<true>(
+                builder.plan(),
+                &code,
+                stack::Expression::Producer,
+                None,
+                None,
+                |_, _, _| None,
+            );
+            assert_eq!(value, None, "{call:?}");
+        }
+    }
+
+    #[test]
+    fn an_absent_item_cannot_enable_an_unsupported_call() {
+        use stack::{Expression, StackTypes};
+        let builder = PlanBuilder::new(0, 0);
+        for call in [
+            Stdlib::Map,
+            Stdlib::Filter,
+            Stdlib::Frame,
+            Stdlib::RangeFrame,
+            Stdlib::Measure,
+            Stdlib::SharedFiles,
+            Stdlib::QuerySelectorAll,
+        ] {
+            let mut body = Asm::new();
+            let end = body.label();
+            body.list(0).each_item(Opcode::Map, end);
+            for _ in 0..call.arity() {
+                body.load_local(0);
+            }
+            body.call(call).place(end);
+            let result = StackTypes::<32>::default().expression::<true>(
+                builder.plan(),
+                &body.finish(),
+                Expression::Producer,
+                None,
+                None,
+                |_, _, _| None,
+            );
+            assert_eq!(result, None, "{call:?}");
+        }
+    }
+
+    #[test]
+    fn scalar_calls_consume_wire_arguments_in_stack_order() {
+        use crate::TypeKind::{Bool, Number, String};
+        use stack::{Detail::Plain, StackTypes};
+        let mut types = StackTypes::<32>::default();
+        let builder = PlanBuilder::new(0, 0);
+        let p = builder.plan();
+        for (call, args, result) in [
+            (Stdlib::PerformanceNow, vec![], Number),
+            (Stdlib::Trim, vec![String], String),
+            (Stdlib::StartsWith, vec![String, String], Bool),
+            (
+                Stdlib::FormatNumber,
+                vec![Number, String, Number, String],
+                String,
+            ),
+            (
+                Stdlib::FormatNumber,
+                vec![Number, String, String, String],
+                String,
+            ),
+            (
+                Stdlib::FormatDate,
+                vec![String, Number, String, String],
+                String,
+            ),
+            (
+                Stdlib::FormatDate,
+                vec![Number, Number, String, String],
+                String,
+            ),
+        ] {
+            assert_eq!(args.len(), call.arity());
+            let args: Vec<_> = args.into_iter().map(|k| (k, Plain)).collect();
+            let mut stack = args.clone();
+            assert_eq!(types.call(p, call, &mut stack), Some((result, Plain)));
+            assert!(stack.is_empty());
+            for i in 0..args.len() {
+                let mut short = args[i + 1..].to_vec();
+                assert_eq!(types.call(p, call, &mut short), None, "{call:?} {i}");
+                let mut invalid = args.clone();
+                invalid[i] = (Bool, Plain);
+                assert_eq!(types.call(p, call, &mut invalid), None, "{call:?} {i}");
+            }
+        }
+        for call in [Stdlib::At, Stdlib::First, Stdlib::Length, Stdlib::Map] {
+            assert_eq!(
+                call.fixed_result(p, || panic!("requires a polymorphic input")),
+                None
+            );
+        }
+    }
+
+    #[test]
+    fn either_branch_can_supply_the_declared_failure_record() {
+        use stack::{Detail::*, StackTypes};
+        use TypeKind::{Record, String};
+        let mut builder = PlanBuilder::new(0, 0);
+        let text = builder.primitive(String);
+        let fields = Plan::FAILURE_FIELDS.map(|name| (name, text));
+        let declared = (Record, Typed(builder.record("Failure", &fields)));
+        let other = (Record, Typed(builder.record("Other", &fields)));
+        let partial = (Record, Typed(builder.record("Failure", &fields[..2])));
+        let failure = (Record, Failure);
+        let p = builder.plan();
+        let mut types = StackTypes::<32>::default();
+        assert_eq!(types.combine(p, failure, declared), Some(declared));
+        assert_eq!(types.combine(p, declared, failure), Some(declared));
+        for invalid in [other, partial] {
+            assert_eq!(types.combine(p, failure, invalid), None);
+            assert_eq!(types.combine(p, invalid, declared), None);
+        }
+    }
+
+    #[test]
+    fn constructors_check_fields_and_keep_the_common_nested_payload() {
+        use stack::{Detail::*, StackTypes};
+        use TypeKind::{Bool, List, Number, Option as Optional, Record, String};
+        let mut builder = PlanBuilder::new(0, 0);
+        let number = builder.primitive(Number);
+        let numbers = builder.list(number);
+        let label = builder.primitive(String);
+        let row = builder.record("Row", &[("name", label), ("values", numbers)]);
+        let p = builder.plan();
+        let mut types = StackTypes::<32>::default();
+        let marker = (Bool, Plain);
+        let name = (String, Plain);
+        let values = (List, Scalar(Number));
+        let mut stack = vec![marker, name, values];
+        let id = u64::from(row.0);
+        assert_eq!(
+            types.construct(p, Opcode::Record, id, &mut stack),
+            Some((Record, Typed(row)))
+        );
+        assert_eq!(stack, [marker]);
+        let empty = types.construct(p, Opcode::List, 0, &mut stack).unwrap();
+        assert_eq!(empty, (List, Empty));
+        for items in [[empty, values], [values, empty]] {
+            stack.extend(items);
+            let rows = types.construct(p, Opcode::List, 2, &mut stack).unwrap();
+            assert_eq!(types.element(p, rows.1), Some(values));
+            stack.push(rows);
+            let present = types.construct(p, Opcode::Some, 0, &mut stack).unwrap();
+            assert_eq!(present.0, Optional);
+            assert_eq!(types.element(p, present.1), Some(rows));
+            let absent = types.construct(p, Opcode::None, 0, &mut stack).unwrap();
+            assert_eq!(types.combine(p, present, absent), Some(present));
+            assert_eq!(stack, [marker]);
+        }
+        for (op, arg, mut stack) in [
+            (Opcode::Record, id, vec![name, (List, Scalar(String))]),
+            (Opcode::Record, id, vec![values, name]),
+            (Opcode::Record, id, vec![name]),
+            (Opcode::Record, u64::from(numbers.0), vec![]),
+            (Opcode::Some, 0, vec![]),
+            (Opcode::List, 2, vec![values]),
+            (Opcode::List, 2, vec![values, (List, Scalar(String))]),
+        ] {
+            let before = stack.clone();
+            assert_eq!(types.construct(p, op, arg, &mut stack), None, "{op:?}");
+            assert_eq!(stack, before);
+        }
+    }
+
+    #[test]
+    fn list_assignment_preserves_domains_at_joins_and_in_records() {
+        use stack::{declared, type_fits, Detail::*, StackTypes};
+        use TypeKind::{List, Number, String};
+        let mut builder = PlanBuilder::new(0, 0);
+        let single = builder.string_enum(&["Lake".into()]);
+        let both = builder.string_enum(&["Lake".into(), "Hill".into()]);
+        let small = builder.list_with_maximum(single, core::num::NonZeroU32::new(1));
+        let large = builder.list_with_maximum(both, core::num::NonZeroU32::new(2));
+        let limit = builder.list_with_maximum(both, core::num::NonZeroU32::new(u32::MAX));
+        let all = builder.list(both);
+        let row = builder.record("Row", &[("places", large)]);
+        let hill = (String, Literal(builder.str("Hill")));
+        let moon = (String, Literal(builder.str("Moon")));
+        let p = builder.plan();
+        let mut types = StackTypes::<32>::default();
+        assert!(type_fits(p, small, large) && type_fits(p, large, all));
+        assert!(!type_fits(p, large, small) && !type_fits(p, all, large));
+        let lake = declared(p, single);
+        for (mut values, valid) in [
+            (vec![lake, hill], true),
+            (vec![lake, moon], false),
+            (vec![lake, hill, lake], false),
+        ] {
+            let n = values.len() as u64;
+            let list = types.construct(p, Opcode::List, n, &mut values).unwrap();
+            let either = types.combine(p, list, declared(p, small)).unwrap();
+            for source in [list, either] {
+                assert_eq!(types.assign(p, source, large).is_some(), valid);
+                let mut stack = vec![source];
+                let made = types.construct(p, Opcode::Record, row.0.into(), &mut stack);
+                assert_eq!(made.is_some(), valid);
+            }
+        }
+        let mut stack = vec![declared(p, all), (Number, Constant(0)), (Number, Upper(2))];
+        let slice = types.call(p, Stdlib::Slice, &mut stack).unwrap();
+        assert_eq!(slice.0, List);
+        assert!(types.assign(p, slice, large).is_none());
+        for (other, fits) in [(large, true), (limit, false)] {
+            let mut args = vec![declared(p, large), declared(p, other)];
+            let joined = types.call(p, Stdlib::Concat, &mut args).unwrap();
+            assert_eq!(types.assign(p, joined, limit).is_some(), fits);
+            assert!(types.assign(p, joined, all).is_some());
+        }
+    }
+
+    #[test]
+    fn calls_preserve_nested_payloads_and_leave_the_stack_alone_on_failure() {
+        use stack::{Detail::*, StackTypes};
+        use TypeKind::{Bool, List, Number, Option as Optional, String};
+        let builder = PlanBuilder::new(0, 0);
+        let p = builder.plan();
+        let mut types = StackTypes::<32>::default();
+        let numbers = (List, Scalar(Number));
+        let strings = (List, Scalar(String));
+        let rows = (List, types.payload(numbers));
+        let units = (List, types.payload((TypeKind::Unit, Plain)));
+        let boolean = (Bool, Plain);
+        let number = (Number, Plain);
+        let string = (String, Plain);
+        let cases = [
+            (Stdlib::Length, vec![strings], number),
+            (Stdlib::IsEmpty, vec![numbers], boolean),
+            (Stdlib::ToString, vec![boolean], string),
+            (Stdlib::Slice, vec![strings, number, number], strings),
+            (Stdlib::SortBy, vec![rows, numbers, boolean], rows),
+            (Stdlib::Sum, vec![numbers], number),
+            (Stdlib::Sum, vec![(List, Empty)], number),
+            (Stdlib::First, vec![rows], (Optional, rows.1)),
+            (
+                Stdlib::At,
+                vec![strings, number],
+                (Optional, Scalar(String)),
+            ),
+            (Stdlib::Flat, vec![rows], numbers),
+            (Stdlib::Concat, vec![(List, Empty), strings], strings),
+            (Stdlib::Join, vec![strings, string], string),
+            (Stdlib::Includes, vec![numbers, number], boolean),
+            (Stdlib::Includes, vec![(List, Empty), boolean], boolean),
+            (Stdlib::IndexOf, vec![string, string], number),
+            (Stdlib::T, vec![string, string, strings], string),
+        ];
+        for f in Stdlib::ALL {
+            // Map and filter use callback opcodes. Other polymorphic calls
+            // need an operand example because they have no fixed signature.
+            if !matches!(f, Stdlib::Map | Stdlib::Filter)
+                && (f.params().contains(&"any") || f.returns() == "any")
+            {
+                assert!(cases.iter().any(|case| case.0 == f), "missing {f:?}");
+            }
+        }
+        for (call, args, result) in cases {
+            let mut stack = vec![boolean];
+            stack.extend(&args);
+            assert_eq!(args.len(), call.arity());
+            assert_eq!(types.call(p, call, &mut stack), Some(result), "{call:?}");
+            assert_eq!(stack, [boolean]);
+        }
+        for (call, mut args) in [
+            (Stdlib::ToString, vec![units]),
+            (Stdlib::Sum, vec![strings]),
+            (Stdlib::Flat, vec![numbers]),
+            (Stdlib::At, vec![strings, boolean]),
+            (Stdlib::Concat, vec![numbers, strings]),
+            (Stdlib::Join, vec![units, string]),
+            (Stdlib::IndexOf, vec![numbers, string]),
+            (Stdlib::Includes, vec![strings, number]),
+            (Stdlib::Includes, vec![rows, numbers]),
+            (Stdlib::T, vec![string, string, numbers]),
+            (Stdlib::ParseNumber, vec![boolean]),
+            (Stdlib::Range, vec![]),
+        ] {
+            let before = args.clone();
+            assert_eq!(types.call(p, call, &mut args), None, "{call:?}");
+            assert_eq!(args, before, "{call:?}");
+        }
+    }
 
     #[test]
     fn js_number_formatting_handles_signed_zero_and_non_finite() {

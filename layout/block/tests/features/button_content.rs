@@ -269,6 +269,39 @@ mod fitted {
         }
     }
 
+    /// The height limits of a button with a ratio limit the width that fits its content. The
+    /// numbers are those of both browsers compared.
+    #[test]
+    fn a_button_with_a_ratio_fits_its_height_limits() {
+        for display in [Display::Block, Display::Flex, Display::Grid] {
+            for (min, max, content, expected) in [
+                (120., None, None, [240, 120]),
+                (0., Some(20.), None, [0, 0]),
+                (0., Some(20.), Some(60.), [40, 20]),
+            ] {
+                let mut tree = SimpleTree::default();
+                let root = tree.insert(None, block());
+                let mut style = block();
+                style.display = display;
+                style.aspect_ratio = Some(AspectRatio::new(2., 1.));
+                style.min_size[1] = LengthValue::Px(min);
+                style.max_size[1] = max.map_or(LengthValue::Auto, LengthValue::Px);
+                configure_button_content(&mut style).unwrap();
+                let button = tree.insert(Some(root), style);
+                if let Some(width) = content {
+                    tree.insert(Some(button), sized(width, 5.));
+                }
+                let registry = fitted_registry(button, false, Default::default());
+                let releases = LayoutReleases::default();
+                let mut job = releases.job(1, 1, tree, registry);
+                let (id, _) = lay_out(&mut job, root, 300);
+                let placed = job.arena().get(id).children.iter().next().unwrap().fragment;
+                let size = job.arena().get(placed).size;
+                assert_eq!([size.width, size.height], expected.map(px), "{display:?}");
+            }
+        }
+    }
+
     fn law(children: usize, repeat: bool) -> [[u32; 2]; 3] {
         let Built {
             tree,

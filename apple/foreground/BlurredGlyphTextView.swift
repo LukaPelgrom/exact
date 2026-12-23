@@ -15,6 +15,24 @@ private final class BlurredGlyphTextView: GlyphTextView, ForegroundBlurSurface {
   }
 
   override func draw(_ rect: CGRect) {
-    foregroundInk.draw(in: self) { super.draw(rect) }
+    var margin: CGFloat = 0
+    if foregroundInk.renderer != nil, let session = host?.session {
+      for line in decodedLines {
+        for run in line.runs where !run.glyphs.isEmpty {
+          guard let ref = exact_session_font_ref(session, run.faceIndex, run.sizeBits) else {
+            continue
+          }
+          let font = Unmanaged<CTFont>.fromOpaque(ref).takeUnretainedValue()
+          let box = CTFontGetBoundingRectsForGlyphs(
+            font, .horizontal, run.glyphs, nil, run.glyphs.count)
+          for point in run.positions {
+            let y = point.y - line.originY
+            margin = max(margin, box.maxY - y, y - box.minY - line.height)
+          }
+        }
+      }
+    }
+    let ink = bounds.insetBy(dx: 0, dy: -ceil(margin))
+    foregroundInk.draw(in: self, bounds: ink) { super.draw(rect) }
   }
 }

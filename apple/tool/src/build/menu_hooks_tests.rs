@@ -158,7 +158,7 @@ fn invoker_code_is_selected_independently_of_dialogs() {
             ..Default::default()
         };
         archive
-            .emit_links(&plan, false, Some(true), false, &mut Vec::new())
+            .emit_links(&plan, false, Some(true), false, &mut Default::default())
             .unwrap();
         let args = core_archive_recipe("out", &archive, Some("links.rs")).unwrap();
         assert_eq!(

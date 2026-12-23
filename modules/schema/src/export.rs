@@ -194,6 +194,7 @@ pub fn type_string(ty: &TypeRef, enums: &BTreeMap<&str, &[String]>) -> Result<St
     Ok(match ty {
         TypeRef::Bool => "bool".into(),
         TypeRef::Int { .. } | TypeRef::Float { .. } => "number".into(),
+        TypeRef::Id { entity } => format!("Id<{entity}>"),
         TypeRef::String { .. } => "string".into(),
         TypeRef::Bytes { .. } => "bytes".into(),
         TypeRef::Handle { handle_kind, .. } => format!("handle<{handle_kind}>"),

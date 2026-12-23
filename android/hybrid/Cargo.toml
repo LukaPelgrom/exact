@@ -15,6 +15,7 @@ clipboard-writer = ["dep:exact-pkg-clipboard"]
 inline-text = []
 app-modules = ["exact-core-engine/app-modules"]
 back-to-first-tab = []
+material-tabs = []
 tier2-text = ["dep:exact-text-android", "dep:exact-layout"]
 ibex-carrier = ["exact-core-engine/ibex-carrier", "dep:exact-js-api"]
 

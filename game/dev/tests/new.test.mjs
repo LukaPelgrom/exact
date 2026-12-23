@@ -129,8 +129,25 @@ describe('law 1: a scaffold is its starter', () => {
     assert.equal(titleOf('night-heron'), 'Night Heron');
   });
 
+  const lantern = made('lantern', 'games-3d', '3d');
+  test('games share input and only link a desktop window on desktop', () => {
+    for (const dir of [skiff, lantern]) {
+      for (const target of ['aarch64-linux-android', 'aarch64-apple-ios', 'aarch64-apple-darwin', 'wasm32-unknown-unknown']) {
+        const tree = Bun.spawnSync(['cargo', 'tree', '--offline', '--locked', '--target', target,
+          '--edges', 'normal', '--prefix', 'none'], { cwd: dir });
+        assert.equal(tree.exitCode, 0, tree.stderr.toString());
+        const packages = tree.stdout.toString();
+        const label = basename(dir) + ' on ' + target;
+        assert.match(packages, /^exact-game-input /m, label);
+        const desktop = target === 'aarch64-apple-darwin';
+        assert.equal(/^exact-game-native /m.test(packages), desktop, label);
+        if (!desktop) assert.doesNotMatch(packages, /^winit /m, label);
+      }
+    }
+  });
+
   test('two 3d games under two names differ from the 3d starter and from each other only in the list', async () => {
-    const lantern = made('lantern', 'games-3d', '3d'), terrace = made('sun-terrace', 'games-3d', '3d');
+    const terrace = made('sun-terrace', 'games-3d', '3d');
     assert.deepEqual(lawOne(ENGINE, STARTER_3D, [lantern, terrace], commit), []);
     assert.deepEqual([stated(lantern).title, stated(terrace).title, stated(terrace).crate], ['Lantern', 'Sun Terrace', 'sun_terrace']);
     assert.equal(stated(lantern).logic, logicOf('lantern'));

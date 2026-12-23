@@ -1202,7 +1202,8 @@ impl<'a> NodeContext<'a> {
                                 && matches!(tag, "input" | "select"))
                                 || plan.facts.modules.admits_view(plan, &node)))
                         || (*kind == exact_plan::EventKind::Input
-                            && !(census.development || transactional(plan)))
+                            && (!(census.development || transactional(plan))
+                                || crate::modules::is_file_input(plan, id, &node)))
                 })
                 .map(crate::active::events::event_field)
                 .unwrap_or_default();

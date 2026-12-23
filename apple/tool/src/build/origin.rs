@@ -62,40 +62,21 @@ pub(super) fn compile(
     target: Target<'_>,
     compiler_error: impl Fn(Vec<CompileError>) -> Failure,
 ) -> Result<(Plan, SourceMap)> {
-    compile_in(None, source, target, compiler_error)
-}
-
-pub(super) fn compile_in(
-    session: Option<&mut contract::CompileSession>,
-    source: &Path,
-    target: Target<'_>,
-    compiler_error: impl Fn(Vec<CompileError>) -> Failure,
-) -> Result<(Plan, SourceMap)> {
-    compile_for_build_in(session, source, target, false, compiler_error)
-        .map(|(compiled, _)| compiled)
+    compile_for_build(None, source, target, false, compiler_error).map(|(compiled, _)| compiled)
 }
 
 pub(super) fn compile_for_build(
-    source: &Path,
-    target: Target<'_>,
-    qualify: bool,
-    compiler_error: impl Fn(Vec<CompileError>) -> Failure,
-) -> Result<((Plan, SourceMap), Option<Origin>)> {
-    compile_for_build_in(None, source, target, qualify, compiler_error)
-}
-
-pub(super) fn compile_for_build_in(
     session: Option<&mut contract::CompileSession>,
     source: &Path,
     target: Target<'_>,
     qualify: bool,
     compiler_error: impl Fn(Vec<CompileError>) -> Failure,
 ) -> Result<((Plan, SourceMap), Option<Origin>)> {
-    let compiled = match session {
-        Some(session) => session.compile_path_ported_for_target(source, "ios"),
-        None => contract::compile_path_ported_for_target(source, "ios"),
-    }
-    .map_err(&compiler_error)?;
+    // A one-shot build needs the same call and handler locations as the editor.
+    let compiled = session
+        .unwrap_or(&mut contract::CompileSession::new())
+        .compile_path_ported_for_target(source, "ios")
+        .map_err(&compiler_error)?;
     let (plan, map) = match &compiled {
         PortCompiled::Ordinary(plan, map) => (plan, map),
         PortCompiled::Collection(app) => (app.plan.plan(), &app.map),
@@ -139,22 +120,20 @@ pub fn fixed_answers(app: &Path, plan: Plan) -> std::result::Result<Plan, String
     })
 }
 
-pub(super) fn admit_engine(
-    plan: &Plan,
+pub(super) fn admit_mapped(
+    (plan, map): &(Plan, SourceMap),
     origin: Option<&Origin>,
-) -> std::result::Result<(), String> {
-    admit_engine_with_sites(plan, origin, &mut Vec::new())
-}
-
-pub(super) fn admit_engine_with_sites(
-    plan: &Plan,
-    origin: Option<&Origin>,
-    sites: &mut Vec<exact_core_plan::AdmissionSite>,
-) -> std::result::Result<(), String> {
+    fallback: impl FnOnce(String) -> Failure,
+) -> Result<()> {
+    let mut gaps = exact_core_link::ProductGaps::default();
     let account = origin.is_some_and(|o| o.account.is_some());
     let images = exact_core_link::plan_uses_images(plan)
         || !account && crate::selection::native(plan, "Image");
-    exact_core_link::admit_ios_with_sites(plan, images, account, sites).map(drop)
+    exact_core_link::admit_ios_with_sites(plan, images, account, &mut gaps)
+        .map(drop)
+        .map_err(|reason| {
+            crate::admit::paint_failure(plan, map, &gaps).unwrap_or_else(|| fallback(reason))
+        })
 }
 
 /// Apply the ordinary standalone iOS build's collection selection to the editor's compiled source.
@@ -165,7 +144,9 @@ pub fn admit_ios_collection(
     let app = compiled.directory.clone();
     let (mapped, origin) =
         select_collection(source, Target::Standalone(&app, false), compiled, false)?;
-    admit_engine(&mapped.0, Some(&origin)).map_err(|why| refusal(source, origin.range, why))?;
+    admit_mapped(&mapped, Some(&origin), |why| {
+        refusal(source, origin.range.clone(), why)
+    })?;
     Ok(mapped)
 }
 

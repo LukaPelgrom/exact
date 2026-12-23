@@ -395,7 +395,7 @@ component App:
     assert!(neutral.findings[0]
         .message
         .contains("secret.keep app.session"));
-    for host in ["macos", "ios", "android", "linux", "web"] {
+    for host in ["macos", "ios", "android", "linux", "windows", "web"] {
         let (out, _) = super::run(&format!("exact check {host}"), &files);
         assert_eq!(out.verdict, Verdict::Findings);
         let [finding] = out.findings.as_slice() else {

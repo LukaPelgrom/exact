@@ -1,30 +1,188 @@
 use super::*;
 
 #[test]
-fn a_standalone_build_points_to_the_rejected_filter_before_prebuild() {
-    let source = r#"component App:
-  state names: string[] = []
+fn a_clear_filter_leaves_presenter_selection_to_its_sibling() {
+    for (sibling, required) in [
+        ("view", None),
+        (r#"view backgroundMaterial="regular""#, None),
+        (r##"view box-shadow="0px 2px 3px #000000""##, None),
+        (r#"text "Read" user-select="text""#, Some("text presenter")),
+        (r#"view rotate="12deg""#, Some("transform presenter")),
+        (
+            r#"view background-image="linear-gradient(white, black)""#,
+            Some("LinearGradient"),
+        ),
+        (
+            "scroll height=100 scrolldragstart=grab",
+            Some("scroll delegate"),
+        ),
+    ] {
+        let source = format!(
+            r#"component App:
+  state query = " "
+  action grab:
+    query = "Lake"
   view:
-    text "Lake" filter=(names.isEmpty() ? "none" : "blur(2px)")
-"#;
-    let (app, _) = compile_ios_plan(source);
+    column:
+      {sibling}
+      text "Clear" filter=(query.trim().isEmpty() ? "none" : "blur(0px)")
+"#
+        );
+        let (app, plan) = compile_ios_plan(&source);
+        assert!(!link::plan_uses_foreground_blur(&plan));
+        assert_eq!(
+            selection::native_hints(&plan),
+            required.is_some(),
+            "{sibling}"
+        );
+        check_ios_plan(&plan, app.path(), false, true).unwrap();
+        ios_links(&plan, false, false, true, false).unwrap();
+        let plain = ios_links(&plan, false, false, false, false);
+        if let Some(name) = required {
+            let reason = plain.unwrap_err();
+            assert!(reason.contains(name), "{sibling}: {reason}");
+        } else {
+            plain.unwrap();
+        }
+    }
+}
+
+fn refused_release(path: &Path) -> Vec<exact_diag::Diagnostic> {
     let options = build::Options {
         simulator: true,
         development: false,
         reference: false,
     };
-    let path = app.path().join("app.contract");
-    let error = build::build_preparing(options, &path, |_| panic!("reached prebuild")).unwrap_err();
+    let error = build::build_preparing(options, path, |_| panic!("reached prebuild")).unwrap_err();
     let crate::Failure::Admission(findings) = error else {
         panic!("{error:?}");
     };
-    assert_eq!(findings.len(), 1);
-    let finding = &findings[0];
-    let range = finding.range.as_ref().unwrap();
-    assert_eq!(&source[range.start..range.end], "filter");
-    assert_eq!(finding.actual.as_deref(), Some("style-binding.computed"));
-    assert_eq!(finding.expected.as_deref(), Some(link::UIKIT_FILTER_REPAIR));
-    assert!(finding.message.contains("paint reader for filter"));
+    findings
+}
+
+#[test]
+fn a_shared_refusal_survives_an_open_filter_and_a_missing_owner() {
+    use exact_core_plan::AdmissionSite::{Binding, NodeBinding};
+    use exact_plan::{NodesId, Plan};
+
+    let mut plan = contract::compile(
+        r#"component App:
+  state query = "none"
+  view:
+    column:
+      text "Lake" filter=(query.trim())
+      view background-image="radial-gradient(red, green)"
+      view
+"#,
+    )
+    .unwrap();
+    let bindings = plan.node(NodesId(2)).bindings;
+    let id = bindings.iter().next().unwrap();
+    plan.nodes.to_mut()[3].bindings = bindings;
+    let mut gaps = exact_core_link::ProductGaps::default();
+    for owners in [2, 1, 0] {
+        let decoded = Plan::decode(&plan.encode()).unwrap();
+        exact_core_link::admit_ios_with_sites(&decoded, false, true, &mut gaps).unwrap_err();
+        assert_eq!(gaps.paint.len(), 1);
+        let key = "value.style.background_image".to_owned();
+        let expected = if owners == 0 {
+            vec![(key, Some(Binding(id)))]
+        } else {
+            (2..2 + owners)
+                .map(|i| (key.clone(), Some(NodeBinding(NodesId(i), id))))
+                .collect()
+        };
+        let mut errors = Vec::new();
+        assert!(collect_product_refusals(&decoded, &gaps, &mut errors));
+        let observed: Vec<_> = errors
+            .into_iter()
+            .filter(|e| e.key.as_deref() == Some("value.style.background_image"))
+            .map(|e| (e.key.unwrap(), e.site))
+            .collect();
+        assert_eq!(observed, expected);
+        if owners > 0 {
+            plan.nodes.to_mut()[owners as usize + 1].bindings.len = 0;
+        }
+    }
+}
+
+#[test]
+fn a_surface_refusal_takes_priority_only_on_the_decorated_label() {
+    let (app, plan) = compile_ios_plan(
+        r#"component App:
+  state names: string[] = []
+  view:
+    column:
+      text "Lake" background-color="light-dark(#ff0000, #000000)" filter=(names.isEmpty() ? "none" : "blur(4px)")
+      text "Sea" filter="contrast(1.5)"
+"#,
+    );
+    let errors = check_ios_plan(&plan, app.path(), false, true).unwrap_err();
+    assert_eq!(errors.len(), 2, "{errors:?}");
+    for (e, node, hint) in [(&errors[0], 1, "wrapper"), (&errors[1], 2, "64px")] {
+        assert_eq!(e.key.as_deref(), Some("value.style.filter"));
+        assert_eq!(e.nodes, [NodesId(node)]);
+        assert!(e.guidance.as_deref().unwrap().contains(hint), "{e:?}");
+    }
+}
+
+#[test]
+fn partial_source_maps_keep_each_rejected_paint() {
+    let partial = r#"component App:
+  state query = "Lake"
+  view:
+    column:
+      text "First" filter=(query.trim())
+      text "Second""#;
+    let source = format!(
+        r#"{partial} filter=(query.trim())
+      text "Third" filter=(query.trim())
+"#
+    );
+    let (app, plan) = compile_ios_plan(&source);
+    let entry = app.path().join("app.contract");
+    let (_, map) = contract::compile_path_source_mapped(&entry, partial).unwrap();
+    let mut gaps = link::ProductGaps::default();
+    link::admit_ios_with_sites(&plan, false, false, &mut gaps).unwrap_err();
+    let Some(crate::Failure::Admission(findings)) = paint_failure(&plan, &map, &gaps) else {
+        panic!("expected paint refusals");
+    };
+    let names: Vec<_> = findings
+        .iter()
+        .map(|finding| {
+            assert_eq!(finding.expected.as_deref(), Some(link::UIKIT_FILTER_REPAIR));
+            finding.range.as_ref().map(|r| &partial[r.start..r.end])
+        })
+        .collect();
+    assert_eq!(names, [Some("filter"), Some("text"), None]);
+}
+
+#[test]
+fn a_standalone_build_points_to_the_rejected_filter_before_prebuild() {
+    for choice in [
+        r#"(names.isEmpty() ? "none" : "blur(2px)")"#,
+        r#"(query.trim().isEmpty() ? "none" : query.trim())"#,
+        r#"(query.includes("a") ? "none" : "blur(2px)")"#,
+    ] {
+        let source = format!(
+            r#"component App:
+  state names: string[] = []
+  state query = "Lake"
+  view:
+    text "Lake" filter={choice}
+"#
+        );
+        let (app, _) = compile_ios_plan(&source);
+        let path = app.path().join("app.contract");
+        let findings = refused_release(&path);
+        assert_eq!(findings.len(), 1);
+        let finding = &findings[0];
+        let range = finding.range.as_ref().unwrap();
+        assert_eq!(&source[range.start..range.end], "filter");
+        assert_eq!(finding.actual.as_deref(), Some("style-binding.computed"));
+        assert_eq!(finding.expected.as_deref(), Some(link::UIKIT_FILTER_REPAIR));
+        assert!(finding.message.contains("paint reader for filter"));
+    }
 }
 
 #[test]
@@ -55,29 +213,48 @@ fn a_query_can_blur_the_image_and_label_in_a_uikit_product() {
 
     let (app, invalid) = compile_ios_plan(&invalid.replace("column:", "column display=query:"));
     let errors = check_ios_plan(&invalid, app.path(), false, true).unwrap_err();
-    assert!(
-        errors
-            .iter()
-            .any(|r| r.message.contains(r#""style-binding.computed": 2"#)),
-        "{errors:?}"
-    );
+    assert_eq!(errors.len(), 2, "{errors:?}");
+    for (node, hint) in [(0, "display="), (1, "blur(4px)")] {
+        let error = &errors[node];
+        assert_eq!(error.nodes, [NodesId(node as u32)]);
+        assert_eq!(error.key.as_deref(), Some("style-binding.computed"));
+        assert!(error.binding.is_some());
+        assert!(
+            error.guidance.as_deref().unwrap().contains(hint),
+            "{error:?}"
+        );
+        assert!(!error.message.contains("format-7"));
+    }
 }
 
 #[test]
 fn an_unattached_filter_still_reports_a_plan_error() {
-    let (app, mut plan) = compile_ios_plan(
-        r#"component App:
+    let source = r#"component App:
   state query = "Lake"
   view:
-    text "Lake" filter=(query.trim().isEmpty() ? "none" : query.trim())
-"#,
-    );
-    plan.nodes.to_mut()[0].bindings.len = 0;
-    let plan = Plan::decode(&plan.encode()).unwrap();
-    let errors = check_ios_plan(&plan, app.path(), false, true).unwrap_err();
-    assert_eq!(errors.len(), 1, "{errors:?}");
-    assert!(errors[0].nodes.is_empty());
-    assert!(errors[0].message.contains("filter"), "{errors:?}");
+    column:
+      text "Lake" filter=(query.trim().isEmpty() ? "none" : query.trim())
+"#;
+    for sibling in [
+        "",
+        "      view background-image=\"radial-gradient(red, green)\"\n",
+    ] {
+        let (app, mut plan) = compile_ios_plan(&format!("{source}{sibling}"));
+        plan.nodes.to_mut()[1].bindings.len = 0;
+        let plan = Plan::decode(&plan.encode()).unwrap();
+        let errors = check_ios_plan(&plan, app.path(), false, true).unwrap_err();
+        assert_eq!(
+            errors.len(),
+            1 + usize::from(!sibling.is_empty()),
+            "{errors:?}"
+        );
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.nodes.is_empty() && e.message.contains("filter")),
+            "{errors:?}"
+        );
+    }
 }
 
 #[test]

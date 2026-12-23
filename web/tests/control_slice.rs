@@ -88,7 +88,7 @@ fn scalar_typing_publications() {
             let editor = if count == "single" && sibling == "alone" {
                 "n.oninput=e=>{if(n.composing&&!e.isComposing)return finish(e);"
             } else {
-                "n.onbeforeinput=()=>{n._ending=false;};"
+                "n._ending=n.value;n.onbeforeinput??=()=>{n._ending=false;};"
             };
             assert!(pages[0].contains(editor), "typing-{count}-{sibling}");
         }

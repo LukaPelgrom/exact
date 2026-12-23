@@ -675,6 +675,46 @@ fn root_view(root: &NodesRow) -> bool {
         && root.node_type == NodeType::View as u8
 }
 
+/// A component body can have callers with different heights. Only a document
+/// root can resolve a percentage against the viewport at build time.
+pub(super) fn definite_image_height(p: &Plan, mut node: NodesRow) -> bool {
+    use exact_core::style_ir::StylePropId;
+    loop {
+        let mut height = None;
+        let mut in_flow = true;
+        for b in node_bindings(p, &node) {
+            if b.is_prop(PropId::Popover)
+                || b.is_prop(PropId::SemanticTag) && b.direct_text(p) == Some("dialog")
+            {
+                return false;
+            }
+            match b.style_id() {
+                Some(StyleId::Height) if height.is_none() => height = Some(b),
+                Some(StyleId::Height) => return false,
+                Some(StyleId::PositionType) => {
+                    in_flow &= unthemed_literal(p, &b).is_some_and(|v| {
+                        matches!(v.as_str(), Some("static" | "relative" | "sticky"))
+                    });
+                }
+                _ => {}
+            }
+        }
+        let Some(height) = height
+            .and_then(|b| unthemed_literal(p, &b))
+            .and_then(|v| crate::baked::scalar(StylePropId::HEIGHT, &v, None))
+        else {
+            return false;
+        };
+        if let Some(definite) = height.definite_image_height(in_flow) {
+            return definite;
+        }
+        let Some(parent) = crate::sites::enclosing_row(p, &node) else {
+            return node.arm.is_none() && node.surface.is_none();
+        };
+        node = p.node(parent);
+    }
+}
+
 /// Only block flow is proven here. A grid item resolves against its grid area.
 fn definite_root_height(p: &Plan, parent: NodesId, parse: StyleLink, terminal: bool) -> bool {
     let root = p.node(parent);
@@ -925,7 +965,7 @@ pub(super) fn positioned_gaps<const SELECT: u32>(
                     projected[node].set_position(if mask & 4 != 0 { 2 } else { 1 });
                 }
                 let mut at = layout_parent(node);
-                for _ in 0..=MAX_LAYOUT_DEPTH {
+                for _ in 0..boxes.len() {
                     let Some(id) = at else { break };
                     if let Some(c) = choice(id) {
                         projected[id].set_position(u8::from(c.possible(key) & 1 == 0));

@@ -160,8 +160,15 @@ pub fn set_table_tracks(columns: u32, spacing: [f32; 2], out: &mut BoxStyle) {
 
 /// Set what the sizes of a row, row group or cell mean. The part always fills its slots and
 /// its height is a minimum (CSS 2.2 §17.5.3). A cell's inline sizes go to the columns, and
-/// those of a row or group have no effect (§17.5.2).
-pub fn set_part_sizes(part: BoxPart, out: &mut BoxStyle) {
+/// those of a row or group have no effect (§17.5.2). A sum of a length and a percentage
+/// counts as `auto`, as browsers have it (CSS Values 3 §8.1.3).
+pub fn set_part_sizes(part: BoxPart, calc: &CalcTable, out: &mut BoxStyle) {
+    let sizes = [&mut out.size, &mut out.min_size, &mut out.max_size];
+    for size in sizes.into_iter().flatten() {
+        if matches!(size, LengthValue::Calc(_)) && size.reads_basis(calc) {
+            *size = LengthValue::Auto;
+        }
+    }
     out.min_size[1] = core::mem::take(&mut out.size[1]);
     out.max_size[1] = LengthValue::Auto;
     if part != BoxPart::TableCell {
@@ -222,8 +229,15 @@ impl GridFrame {
         let range = self.range(item, axis);
         let calc = ctx.tree.calc_table();
         let style = ctx.tree.style(item.node);
+        let sized = ctx.tree.style(ctx.node).size[1] != LengthValue::Auto
+            && self.geometry.as_ref().unwrap().basis[1].is_some();
         match self.axes[axis].as_mut().unwrap().table.as_deref_mut() {
-            Some(TableTracks::Rows(rows)) => rows.read(range, style, calc),
+            Some(TableTracks::Rows(rows)) => {
+                if sized && style.part == Some(BoxPart::TableCell) {
+                    rows.contents.insert(item.node, contribution.min_content);
+                }
+                rows.read(range, style, calc)
+            }
             Some(TableTracks::Columns(columns)) => {
                 if matches!(style.part, None | Some(BoxPart::TableCell)) {
                     let content = MinMaxSizes {
@@ -238,6 +252,15 @@ impl GridFrame {
                 Ok(false)
             }
             None => Ok(true),
+        }
+    }
+
+    /// Whether the table's own height makes a cell higher than its contents. Percentages in
+    /// the cell then have a basis, as in the pinned browser.
+    pub(crate) fn table_grows_cell(&self, cell: NodeKey, height: LayoutUnit) -> bool {
+        match self.axes[1].as_ref().unwrap().table.as_deref() {
+            Some(TableTracks::Rows(rows)) => rows.contents.get(&cell).is_some_and(|v| *v < height),
+            _ => false,
         }
     }
 }

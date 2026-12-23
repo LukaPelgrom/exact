@@ -988,8 +988,8 @@ fn every_page_without_retirement_holds_its_controls_unconditionally() {
     );
 }
 
-/// Bound single-line `<input>` controls link `writeTextarea` with a selectable-type guard so
-/// controlled updates preserve the caret without throwing on `email`/`number`/`date` (LLP 1245).
+/// An input without a declared type supports selection. Explicit types can include
+/// fields on which setRangeText throws (LLP 1245).
 #[test]
 fn single_line_controlled_input_links_caret_preserving_writer() {
     let state = "  state draft = \"abcdef\"\n";
@@ -1001,10 +1001,12 @@ fn single_line_controlled_input_links_caret_preserving_writer() {
         html.contains("function writeTextarea(") && html.contains("writeTextarea(n,n.model);"),
         "controlled single-line <input> must use writeTextarea: {html}"
     );
-    assert!(
-        html.contains("/^(text|search|url|tel|password)$/.test(n.type)"),
-        "writeTextarea must guard selection APIs to selectable input types"
-    );
+    let types = "/^(text|search|url|tel|password)$/.test(n.type)";
+    assert!(html.contains("n.selectionStart==null") && !html.contains(types));
+    let mixed =
+        format!("{view}      input type=\"email\" value=draft input=edit aria-label=\"Email\"\n");
+    let (html, _) = published(state, actions, &mixed);
+    assert!(html.contains(types), "guard selection on a mixed form");
 }
 
 #[test]

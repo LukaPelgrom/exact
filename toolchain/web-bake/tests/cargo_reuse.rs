@@ -180,3 +180,19 @@ crate-type = ["cdylib"]
         );
     }
 }
+
+#[test]
+fn duo_lab_prepares_fixed_answers_without_a_linux_view() {
+    let app = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../apps/duo-lab");
+    let output = Command::new(env!("CARGO_BIN_EXE_exact-web-bake"))
+        .arg("snapshot")
+        .arg(&app)
+        .output()
+        .unwrap();
+    let prepared: serde_json::Value = serde_json::from_slice(&accepted(output)).unwrap();
+    let saved: serde_json::Value =
+        serde_json::from_slice(&fs::read(app.join("rust/answers.json")).unwrap()).unwrap();
+    for field in ["inputs", "calls"] {
+        assert_eq!(prepared[1][field], saved[1][field], "{field}");
+    }
+}

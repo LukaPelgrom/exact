@@ -1,8 +1,8 @@
 //! `-exact-return-presses` (LLP 1115.000 D7.3): a container's opt-in to
 //! Chromium's Return on a focused button, which the Mac host reads.
 
-use crate::exact_runner::Runner;
 use crate::exact_runner::Kernel;
+use crate::exact_runner::Runner;
 use exact_kernel_style::PropId;
 
 fn app(value: &str) -> String {

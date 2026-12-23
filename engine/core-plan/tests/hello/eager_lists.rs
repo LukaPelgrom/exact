@@ -591,7 +591,12 @@ fn eager_flex_width_requires_room_for_every_item() {
         let gaps = admit(&compile(s)).unwrap().missing;
         assert_eq!(gaps.get("list.eager-cross-size"), Some(&1), "{s}: {gaps:?}");
     };
-    for s in [source.to_owned(), source.replace(" min-width=0", "")] {
+    for s in [
+        source.to_owned(),
+        source.replace(" min-width=0", ""),
+        source.replace("flex=1", "flex=1 padding-top=40 padding-bottom=40"),
+        source.replace("width=120", "width=120 padding-bottom=40"),
+    ] {
         assert!(admit(&compile(&s)).unwrap().missing.is_empty(), "{s}");
     }
     for row in [
@@ -610,6 +615,7 @@ fn eager_flex_width_requires_room_for_every_item() {
         "flex=1 width=0",
         "flex=1 max-width=0",
         "flex=1 margin-right=40",
+        "flex=1 padding-right=40",
         "flex=1 position=\"absolute\"",
         "flex-grow=(wide ? 1 : 0) flex-basis=0",
     ] {

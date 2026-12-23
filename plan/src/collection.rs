@@ -1269,22 +1269,7 @@ fn is_outcome_slot(plan: &Plan, id: SlotsId) -> bool {
         return false;
     }
     let option = plan.type_(slot.ty);
-    let Some(failure) = option.elem.map(|id| plan.type_(id)) else {
-        return false;
-    };
-    option.kind == TypeKind::Option
-        && failure.kind == TypeKind::Record
-        && plan.str(failure.name) == "Failure"
-        && failure.fields.len == 3
-        && failure
-            .fields
-            .iter()
-            .zip(["code", "message", "reason"])
-            .all(|(id, name)| {
-                let field = plan.field(id);
-                let ty = plan.type_(field.ty);
-                plan.str(field.name) == name && ty.kind == TypeKind::String && ty.fields.len == 0
-            })
+    option.kind == TypeKind::Option && option.elem.is_some_and(|id| plan.is_failure_record(id))
 }
 
 fn read_sites(reader: &mut Reader<'_>) -> Result<WriteSites, PlanError> {

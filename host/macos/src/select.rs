@@ -60,7 +60,7 @@ macro_rules! selection_flags {
         }
 
         /// Full-capability selection for the cached dynamic-core `ExactDevHost.app` template.
-        pub(crate) fn dynamic_dev_selection(minimum_os: &str) -> SelectedPlan {
+        pub fn dynamic_dev_selection(minimum_os: &str) -> SelectedPlan {
             SelectedPlan {
                 $($flag: $enabled,)*
                 archive_plan: CoreArchivePlan {
@@ -304,6 +304,7 @@ selection_flags! {
         range_frame: true from exact_core_plan::uses_range_frame(plan),
         replace_text: true,
         context_menus: true [shown],
+        menu_titles: true from !crate::menu_titles::for_language(&config.lang).is_empty(),
         multi_window: true [standard_library] => "macosHasMultiWindow" from exact_core_link::plan_uses_open_window(plan)
             || !plan.route_windows.is_empty()
             || plan_uses_window_links(plan),
@@ -367,7 +368,7 @@ impl SelectedPlan {
             self.tier2,
             self.native_hints.then_some(self.scene_admission),
             development,
-            &mut Vec::new(),
+            &mut Default::default(),
         )
     }
 

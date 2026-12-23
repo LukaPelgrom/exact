@@ -12,6 +12,8 @@ The [Windows preview](../host/windows/README.md) defaults to the CPU comparison 
 
 One `ExactApp` owns shared data. Each window has a session and URL. Use direct Win32, a retained scene and one TSF editor. Prove admission, input, accessibility, text and application behavior on the CPU path. LLP 1197.000 supplies the failure cases. A preview qualifies only the combinations exercised.
 
+[LLP 1271](1271-windows-as-an-app-target.research.md) makes Windows an app target. Its sub-RFCs own the general app runner, its package and admission, the `check`, `dev` and `build` commands, and what that runner draws and operates. This document keeps every decision about the platform underneath, and the executables built for one app.
+
 The optional D3D11 and DirectComposition tally measures presentation. W1 still requires M3 authorization under LLP 1172.023.006 D7. The workspace lacks the proposed Ink implementation. Direct3D 12 remains deferred.
 
 ## 1. Decisions (D1–D7)

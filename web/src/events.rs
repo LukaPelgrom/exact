@@ -485,7 +485,7 @@ fn runtime_for(
         .filter(|k| {
             multi
                 || extended(*k)
-                || (input && *k == EventKind::Input)
+                || ((input || hooks.file_input) && *k == EventKind::Input)
                 || (hooks.native_views && *k == EventKind::Press)
         })
         .filter_map(|k| admit_for(k, true).ok().map(|row| row.attachment))
@@ -847,7 +847,7 @@ pub(crate) fn row_wire(
         "if(node.onclick!==(row.press?node._door:null))",
     );
     click.push_str(press);
-    if rows.native_views || kinds.iter().any(|kind| multi || extended(*kind)) {
+    if rows.native_views || rows.file_input || kinds.iter().any(|kind| multi || extended(*kind)) {
         click = attachment(multi, &click, rows.retain_events, rows.native_views);
     }
     Ok((helper, rows.runtime("", &click, inert)?))

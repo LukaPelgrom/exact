@@ -9,6 +9,7 @@ pub mod delivery;
 #[cfg(feature = "script")]
 pub mod documents;
 mod images;
+mod local;
 mod metadata;
 #[cfg(feature = "bundled-page")]
 pub mod page;
@@ -33,7 +34,11 @@ pub mod origin;
 pub use artwork::illustration;
 use exact_plan::{BindingKind, Plan};
 use exact_schema::{NodeType, PropId, StyleId};
-pub use images::{open_window, origin as http_origin, png, png_pixels, raster, Images, Raster};
+pub use images::{
+    open_window, origin as http_origin, png, png_pixels, raster, sources as image_sources, Images,
+    Raster,
+};
+pub use local::{Binding, Row};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{fs, path::Path};
@@ -60,20 +65,6 @@ pub struct App {
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub vectors: std::collections::BTreeMap<u32, Vec<u8>>,
 }
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Binding {
-    pub version: u32,
-    pub url: String,
-    pub rows: Vec<Row>,
-}
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Row {
-    pub id: u32,
-    pub title: String,
-}
-
 #[derive(Clone, Debug)]
 pub enum Payload {
     #[cfg(feature = "providers")]
@@ -216,14 +207,6 @@ use presenter::package_protocol;
 pub use presenter::{field_groups, DataWindow, MotionWindow};
 mod presenter;
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Source {
-    version: u32,
-    url: String,
-    seed: String,
-}
-
 pub fn describe(root: &Path, plan: &Plan, dev: bool) -> Result<App, String> {
     describe_inner(root, plan, dev, None)
 }
@@ -277,18 +260,7 @@ fn describe_inner(
         if app["id"].as_str().is_none() {
             return Err("local storage requires an explicit app id".into());
         }
-        let Source { version, url, seed } = serde_json::from_value(binding.clone())
-            .map_err(|e| format!("Linux data binding: {e}"))?;
-        let file = root
-            .join(seed)
-            .canonicalize()
-            .map_err(|e| format!("local seed: {e}"))?;
-        if !file.starts_with(root.canonicalize().map_err(|e| e.to_string())?) || !file.is_file() {
-            return Err("local seed must be an app file".into());
-        }
-        let rows = serde_json::from_slice(&fs::read(file).map_err(|e| e.to_string())?)
-            .map_err(|e| format!("local seed: {e}"))?;
-        local = Some(Binding { version, url, rows });
+        local = Some(Binding::read(root, binding)?);
     }
     let mut vectors = std::collections::BTreeMap::new();
     if exact_core_link::plan_uses_vectors(plan) {
@@ -1285,74 +1257,10 @@ fn admit<const MOTION: bool, const DATA: bool>(app: &mut App, p: &Plan) -> Resul
             Ok(())
         }
         None => network(app, p),
-        Some(local) => {
-            let mut slots = window_sources(p, presenter)?;
-            let url = local.url.as_str();
-            let item = format!("{url}/{{id}}");
-            let mut expected = vec![
-                ("GET", url, ""),
-                ("GET", item.as_str(), ""),
-                ("PATCH", item.as_str(), "json"),
-            ];
-            let mut ids = std::collections::BTreeSet::new();
-            if local.version != 1
-                || !url.starts_with("https://")
-                || url.ends_with('/')
-                || p.sources.len() != slots.len() + 3
-                || local.rows.is_empty()
-                || local
-                    .rows
-                    .iter()
-                    .any(|r| r.id == 0 || r.title.contains(['\0', '\n', '\r']) || !ids.insert(r.id))
-            {
-                return Err("local v1 requires a nonempty list with distinct positive ids and three sources".into());
-            }
-            for f in p.fetches.iter() {
-                if f.source.0 as usize >= p.sources.len() || !slots.insert(f.source.0 as usize) {
-                    return Err("unbound local source".into());
-                }
-                let op = (p.str(f.method), p.str(f.url), p.str(f.body));
-                let index = expected
-                    .iter()
-                    .position(|r| *r == op)
-                    .ok_or("unbound local request")?;
-                let parameters: Vec<_> = f
-                    .params
-                    .iter()
-                    .map(|id| p.str(p.fetch_part(id).name))
-                    .collect();
-                let names: &[&str] = if op.0 == "PATCH" {
-                    &["id", "title"]
-                } else if op.1 == url {
-                    &[]
-                } else {
-                    &["id"]
-                };
-                if !f.headers.is_empty() || parameters != names {
-                    return Err("unexpected local request options".into());
-                }
-                expected.remove(index);
-            }
-            if !expected.is_empty() {
-                return Err("missing local request".into());
-            }
-            Ok(())
-        }
+        Some(local) => local.covers(p, window_sources(p, presenter)?),
     }
 }
 
-impl Binding {
-    pub fn fingerprint(&self) -> String {
-        let ids = self.rows.iter().map(|r| r.id).collect::<Vec<_>>();
-        format!(
-            "{:x}",
-            Sha256::digest(format!(
-                "v{}/id:u32/title:string/{}/{ids:?}",
-                self.version, self.url
-            ))
-        )
-    }
-}
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Header<A = App> {

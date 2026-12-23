@@ -29,9 +29,13 @@ name = "wake_allocations"
 path = "tests/wake_allocations.rs"
 
 [features]
+# A vector takes the platform colours that its host resolves.
+vector-roles = []
 desktop-audio = ["exact-core-plan/desktop-audio"]
 display-list-seek = []
 shortcut-menu = []
+dialog-facts = []
+web-links = ["exact-core-plan/web-links"]
 default = []
 app-modules = ["exact-core-plan/app-modules"]
 ibex-carrier = ["dep:exact-js-ibex", "dep:exact-js-api"]

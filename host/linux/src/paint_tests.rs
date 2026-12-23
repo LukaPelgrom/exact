@@ -51,7 +51,7 @@ fn seeded_distant_text_skips_wrap_but_keeps_visible_overflow() {
         wrapped_for_paint(label, scale, |line, _, _| lines.push(line.to_owned()));
         lines
     };
-    use WhiteSpace::*;
+    use exact_scene::text::WhiteSpace::*;
     let height = font::LINE as i32 * 2;
     for space in [Normal, Nowrap, Pre, PreLine, PreWrap] {
         for text in ["a b c", "\n\nA", " \n\n x  ", "ä 文 x", ""] {

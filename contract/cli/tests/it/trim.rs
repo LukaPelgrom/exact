@@ -1,8 +1,8 @@
 //! `trim(text)` (LLP 1054.000.005): a send button disabled on an empty
 //! draft stays disabled on a draft of spaces.
 
-use crate::exact_runner::{DataError, DataSource, Runner, Value};
 use crate::exact_runner::Kernel;
+use crate::exact_runner::{DataError, DataSource, Runner, Value};
 use exact_kernel_style::PropId;
 
 struct NoData;

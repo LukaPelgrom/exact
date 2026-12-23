@@ -326,7 +326,9 @@ impl SimpleTree {
             .set(node, source.map(Some));
         if was != present {
             self.set_node_has_leaf(node, present);
-            self.refresh_node_flags(node, None);
+            if !present {
+                self.refresh_node_flags(node, None);
+            }
         }
         if was != present || old_final != new_final {
             self.bump_natural_gen();
@@ -1210,7 +1212,7 @@ fn answer_complex(
         // The block solver's steps for a preferred ratio (CSS Sizing 4 §§5.1–5.2).
         let mut size = known;
         let mut grows = [false; 2];
-        if size == [None; 2] && !space.ignore_own_bounds[0] {
+        if size == [None; 2] && !space.ignore_own_size[0] {
             if style.min_size[1] != LengthValue::Auto {
                 min[0] = clamp_bounds(0, min, max, transfer(1, min[1])?);
             }

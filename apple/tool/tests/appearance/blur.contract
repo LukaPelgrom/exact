@@ -1,8 +1,31 @@
 component App:
+  state query = " "
+  state switched = false
+  action swap:
+    switched = true
+  task reveal when !switched:
+    after(1, swap)
   view:
-    column height="100%" justify-content="center" background-color="#ffffff":
-      row width="100%":
+    let clean = query.trim()
+    column height="100%" background-color="#ffffff":
+      row width="100%" height="25%" align-items="center":
         column width="50%" align-items="center":
-          text "Meal" text-align="justify" font-size=32 color="#000000" filter="blur(2px)"
+          text "Ág Ép Åj" font-size=36 line-height=0.75 color="#000000" filter=(clean.isEmpty() ? "blur(2px)" : "none")
         column width="50%" align-items="center":
-          text "Meal" text-align="justify" font-size=32 color="#000000"
+          text "Ág Ép Åj" font-size=36 line-height=1.5 color="#000000"
+      column width="100%" height="50%" justify-content="center" gap=44:
+        row width="100%":
+          column width="50%" align-items="center":
+            text "Meal" text-align="justify" font-size=32 color="#000000" filter=(switched ? "blur(2px)" : "")
+          column width="50%" align-items="center":
+            text "Meal" text-align="justify" font-size=32 color="#000000" filter=(switched ? "unset" : "blur(2px)")
+        row width="100%":
+          column width="50%" align-items="center":
+            text (switched ? "Meal" : "") width=104 height=44 text-align="justify" font-size=32 color="#000000" filter="blur(2px)"
+          column width="50%" align-items="center":
+            text (switched ? "" : "Meal") width=104 height=44 text-align="justify" font-size=32 color="#000000" filter="blur(2px)"
+      row width="100%" height="25%" align-items="center":
+        column width="50%" align-items="center":
+          text "Ág Ép Åj" font-size=42 line-height=0.5 color="#000000" filter=(switched ? "none" : "blur(2px)")
+        column width="50%" align-items="center":
+          text "Ág Ép Åj" font-size=42 line-height=0.5 color="#000000"

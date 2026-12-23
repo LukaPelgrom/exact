@@ -163,7 +163,7 @@ fn tapped(app: &str, steps: &str) -> (Vec<String>, String) {
             assert!(result.assertions.is_empty(), "{result:?}");
             match call(client, Op::TestValue("log".into()))? {
                 Answer::TestValue(Ok(crate::api::TestValue::Text(log))) => {
-                    Ok((result.failures, log))
+                    Ok((messages(result.failures), log))
                 }
                 other => Err(format!("the session did not read the log: {other:?}")),
             }

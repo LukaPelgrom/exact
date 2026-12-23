@@ -94,18 +94,8 @@ fn side_clearance_moves_rows_without_revisiting_them() {
                 "visited {} children at {left}, {top}",
                 work.child_visits
             );
-            let revision = engine.take_revision().unwrap().unwrap();
-            assert_eq!(revision.nodes.len(), if grouped { 1 } else { 514 });
-            let header = &revision.header;
-            scene.apply(&revision).unwrap();
-            assert_eq!(
-                engine.acknowledge(Acknowledgement::new(
-                    header.session,
-                    header.revision,
-                    header.generation
-                )),
-                Verdict::Accepted
-            );
+            let changed = sync_snapshot(&mut engine, &mut scene);
+            assert_eq!(changed, if grouped { 1 } else { 514 });
             assert_eq!(
                 node_frame(&mut engine, &scene, moving),
                 (left, y + top - 106., w, h)

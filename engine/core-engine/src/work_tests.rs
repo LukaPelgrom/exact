@@ -1405,13 +1405,9 @@ fn panels(tab: &str, rows: usize) -> Plan {
     contract::compile(&source).unwrap()
 }
 
-/// The entries a clean scroll reads, at 1, 8 and 64 visits. The list of the selected tab's
-/// one visit reads its own, whatever another tab holds; the list under pushed pages reads
-/// its own and the one over it; and a router with no declared tab reads none. Seed: the
-/// visits of every tab in one order are the scene's, and no entry is read.
 #[cfg(not(exact_native))]
 #[test]
-fn a_clean_scroll_reads_the_same_entries_whatever_was_visited() {
+fn a_clean_scroll_reuses_coverage_of_the_published_scene() {
     use crate::failure_tests::{Host, Op};
     let run = |tab: &str, away: bool, visits: usize, seed: Seed| {
         let mut h = Host::new(&panels(tab, 1));
@@ -1428,51 +1424,20 @@ fn a_clean_scroll_reads_the_same_entries_whatever_was_visited() {
         }
         while h.apply(&Op::Present).starts_with("taken") {}
         h.engine.tests.seed = seed;
-        let before = h.engine.tests.entries_read.get();
+        let before = h.engine.table_work().unwrap().pending_projected;
         let said = h.apply(&Op::Scroll("first"));
         assert_eq!(
             said.contains("Dropped"),
-            !away || seed == Seed::FlatTabs,
+            (!away && visits != 0) || seed == Seed::FlatTabs,
             "{said}"
         );
-        h.engine.tests.entries_read.get() - before
+        h.engine.table_work().unwrap().pending_projected - before
     };
-    for visits in [1, 8, 64] {
-        assert_eq!(run("tab ", true, visits, Seed::None), 1, "{visits} visits");
-        assert_eq!(run("tab ", false, visits, Seed::None), 2, "{visits} visits");
-        assert_eq!(run("", false, visits, Seed::None), 0, "{visits} visits");
-        assert_eq!(
-            run("tab ", true, visits, Seed::FlatTabs),
-            0,
-            "{visits} visits"
-        );
-    }
-}
-
-/// The route declarations a clean scroll reads. A routed plan with no declared tab reads
-/// none, at 1, 8 and 64 visits: its links hold no choice between tabs. One with tabs reads to
-/// the first declaration of its selected tab. Seed: the plan with no tab reads every
-/// declaration to learn that.
-#[cfg(not(exact_native))]
-#[test]
-fn a_clean_scroll_with_no_tab_reads_no_declaration() {
-    use crate::failure_tests::{Host, Op};
-    let run = |tab: &str, visits: usize, seed: Seed| {
-        let mut h = Host::new(&panels(tab, 1));
-        h.engine.tests.seed = seed;
-        h.engine.open("/").unwrap();
-        for _ in 1..visits {
-            h.apply(&Op::Press("open"));
+    for visits in [0, 1, 8, 64] {
+        for (tab, away) in [("", false), ("tab ", false), ("tab ", true)] {
+            assert_eq!(run(tab, away, visits, Seed::None), 0, "{visits} visits");
+            assert_ne!(run(tab, away, visits, Seed::RepeatedCoverage), 0);
         }
-        while h.apply(&Op::Present).starts_with("taken") {}
-        let before = h.engine.tests.declarations_read.get();
-        let said = h.apply(&Op::Scroll("first"));
-        assert_eq!(said.contains("Dropped"), visits > 1, "{said}");
-        h.engine.tests.declarations_read.get() - before
-    };
-    for visits in [1, 8, 64] {
-        assert_eq!(run("", visits, Seed::None), 0, "{visits} visits");
-        assert_eq!(run("tab ", visits, Seed::None), 1, "{visits} visits");
-        assert_eq!(run("", visits, Seed::ScannedRoutes), 4, "{visits} visits");
+        run("tab ", true, visits, Seed::FlatTabs);
     }
 }

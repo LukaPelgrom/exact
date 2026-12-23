@@ -8,6 +8,7 @@
 //! kernel's own generated `StyleProps::set_dynamic`. Nothing is redeclared.
 
 pub use exact_core_plan::icons::icon_of;
+use exact_kernel_style::style::theme::Table;
 use exact_kernel_style::{PropId, PropValue, StyleId, StyleProps, StyleValue, StyleValueError};
 use exact_plan::Value;
 use std::collections::HashMap;
@@ -437,78 +438,63 @@ fn apply_pins<'a>(
     Some(digits.iter().fold(0, |tuple, d| tuple * d.radix + d.value))
 }
 
-/// A plan's theme and strings buffers and the theme's length: which plan a
-/// cached table is.
-type PlanAt = (usize, usize, usize);
-
-/// One token's edit: its plan, its name, its default tuple's value and,
-/// when it varies, every tuple's.
-type Edit = (PlanAt, String, String, Vec<String>);
+/// Each mode tuple gets a table on its first read.
+struct HeldTables {
+    plan: *const exact_plan::Plan,
+    holders: usize,
+    tables: Vec<Option<Table>>,
+}
 
 thread_local! {
-    /// The last plan's theme tables, one an app tuple as it is first bound,
-    /// kept so a themed list's thousand rows bind one by pointer instead of
-    /// building it each.
-    static THEME_TABLE: std::cell::RefCell<Option<(PlanAt, Vec<Option<exact_kernel_style::style::theme::Table>>)>> =
-        const { std::cell::RefCell::new(None) };
+    /// Nested builds can read different plans on the same thread.
+    static THEME_TABLES: std::cell::RefCell<Vec<HeldTables>> =
+        const { std::cell::RefCell::new(Vec::new()) };
     /// The app tuple of the rows being set (LLP 1121 D5): the window's,
     /// overridden by the nearest `-exact-mode` pin; the runner sets it
     /// around a node.
     static TUPLE: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
-    /// Tokens edited since a plan was built (LLP 1121 D13), by the plan and
-    /// the token's name: the default tuple's value and, when it varies,
-    /// every tuple's.
-    static EDITS: std::cell::RefCell<Vec<Edit>> =
-        const { std::cell::RefCell::new(Vec::new()) };
 }
 
-/// A token's value from now on, over the plan's (LLP 1121 D13's edit): its
-/// default tuple's and, when it varies, every tuple's. The tables are built
-/// again when next bound. Whether it differs from what the token held.
-pub fn edit_token(plan: &exact_plan::Plan, name: &str, value: &str, slices: &[&str]) -> bool {
-    let at = plan_at(plan);
-    EDITS.with(|edits| {
-        let mut edits = edits.borrow_mut();
-        let held = match edits.iter().find(|(p, n, ..)| *p == at && n == name) {
-            Some((_, _, v, s)) => Some((v.clone(), s.clone())),
-            None => plan
-                .theme
-                .iter()
-                .find(|r| plan.str(r.name) == name)
-                .map(|r| {
-                    let slices =
-                        &plan.theme_slices[r.slices.start as usize..][..r.slices.len as usize];
-                    (
-                        plan.str(r.value).to_string(),
-                        slices
-                            .iter()
-                            .map(|s| plan.str(s.value).to_string())
-                            .collect(),
-                    )
-                }),
-        };
-        let moved = held.is_none_or(|(v, s): (String, Vec<String>)| {
-            v != value || s.iter().map(String::as_str).ne(slices.iter().copied())
-        });
-        edits.retain(|(p, n, ..)| *p != at || n != name);
-        edits.push((
-            at,
-            name.into(),
-            value.into(),
-            slices.iter().map(|s| (*s).into()).collect(),
-        ));
-        THEME_TABLE.with(|cache| cache.borrow_mut().take());
-        moved
+/// The borrow keeps the plan at a stable address with unchanged tokens.
+/// Drop the guard on this thread. Leaking it with `std::mem::forget` would
+/// let a later plan at the same address read these tables.
+pub struct ThemeTables<'p> {
+    plan: &'p exact_plan::Plan,
+    thread: std::marker::PhantomData<std::rc::Rc<()>>,
+}
+
+/// Share tables across rows until the last guard for this plan drops.
+#[must_use]
+pub fn hold_theme_tables(plan: &exact_plan::Plan) -> Option<ThemeTables<'_>> {
+    if plan.theme.is_empty() {
+        return None;
+    }
+    THEME_TABLES.with_borrow_mut(|held| {
+        match held.iter_mut().find(|h| std::ptr::eq(h.plan, plan)) {
+            Some(held) => held.holders += 1,
+            None => held.push(HeldTables {
+                plan,
+                holders: 1,
+                tables: Vec::new(),
+            }),
+        }
+    });
+    Some(ThemeTables {
+        plan,
+        thread: std::marker::PhantomData,
     })
 }
 
-/// A plan's buffers: which plan a cached table or an edit is.
-fn plan_at(plan: &exact_plan::Plan) -> PlanAt {
-    (
-        plan.theme.as_ptr() as usize,
-        plan.theme.len(),
-        plan.strings.identity(),
-    )
+impl Drop for ThemeTables<'_> {
+    fn drop(&mut self) {
+        // Thread shutdown can destroy the cache before the last guard.
+        let _ = THEME_TABLES.try_with(|held| {
+            held.borrow_mut().retain_mut(|h| {
+                h.holders -= usize::from(std::ptr::eq(h.plan, self.plan));
+                h.holders > 0
+            });
+        });
+    }
 }
 
 /// Set the app tuple rows are set in; the one before.
@@ -531,103 +517,82 @@ pub fn tuples(plan: &exact_plan::Plan) -> u32 {
 
 /// `plan`'s theme as a parse binds it, in the current app tuple
 /// ([`theme_table_at`]).
-pub fn theme_table(plan: &exact_plan::Plan) -> exact_kernel_style::style::theme::Table {
+pub fn theme_table(plan: &exact_plan::Plan) -> Table {
     theme_table_at(plan, tuple())
 }
 
 /// `plan`'s theme as a parse binds it in app tuple `tuple`: each entry under
 /// its name, its value that tuple's slice when it varies (LLP 1121 D5), and
-/// an override under its role's spelling too. Built when the plan differs
-/// from the last one this thread bound (known by its buffers' addresses,
-/// nothing scanned per row) or the tuple was not bound yet, else the one
-/// built before.
-pub fn theme_table_at(
-    plan: &exact_plan::Plan,
-    tuple: u32,
-) -> exact_kernel_style::style::theme::Table {
-    use exact_kernel_style::style::roles;
-    // The plan's own buffers: a cached table built from them is this plan's.
-    let at = plan_at(plan);
-    THEME_TABLE.with(|cache| {
-        let mut cache = cache.borrow_mut();
-        if cache.as_ref().is_none_or(|(key, _)| *key != at) {
-            *cache = Some((at, Vec::new()));
-        }
-        let (_, tables) = cache.as_mut().expect("set above");
-        let slot = tuple as usize;
-        if let Some(Some(table)) = tables.get(slot) {
-            return table.clone();
-        }
-        let edits: Vec<_> = EDITS.with(|e| {
-            e.borrow()
-                .iter()
-                .filter(|(p, ..)| *p == at)
-                .cloned()
-                .collect()
-        });
-        use exact_kernel_style::style::theme::Kind;
-        // A type or family token's family as the plan's stack (stage 6 C):
-        // the compiler declared one for each tuple's.
-        let stacks = plan_stacks(plan);
-        let stack = |family: &str| {
-            let key = exact_kernel_style::style::theme::typeface::family_key_of(family);
-            stacks.iter().find(|(k, _)| *k == key).map(|(_, id)| *id)
+/// an override under its role's spelling too. [`hold_theme_tables`] builds
+/// one table per tuple on demand. An unguarded call builds a fresh table.
+pub fn theme_table_at(plan: &exact_plan::Plan, tuple: u32) -> Table {
+    THEME_TABLES.with_borrow_mut(|held| {
+        let Some(held) = held.iter_mut().find(|h| std::ptr::eq(h.plan, plan)) else {
+            return build_theme_table(plan, tuple);
         };
-        let entries: Vec<_> = plan
-            .theme
-            .iter()
-            .flat_map(|row| {
-                // A kind this build does not know is no entry: its rows stand.
-                let kind = Kind::of(row.kind);
-                let (name, role) = (plan.str(row.name), plan.str(row.role));
-                let edit = edits.iter().find(|(_, n, ..)| n == name);
-                let value = match (edit, row.slices.len) {
-                    (Some((_, _, value, slices)), _) => {
-                        slices.get(tuple as usize).unwrap_or(value).as_str()
-                    }
-                    (None, 0) => plan.str(row.value),
-                    (None, len) => plan.str(
-                        plan.theme_slices[(row.slices.start + tuple.min(len - 1)) as usize].value,
-                    ),
-                };
-                // A tint role stays the role in its row (`ColorValue::themed`).
-                let tint = roles::role(role).is_some_and(roles::tint);
-                // Whether it varies by an app axis, as edited (D7: no inherited
-                // row reads such a length or number).
-                let varies =
-                    edit.map_or(row.slices.len > 0, |(_, _, _, slices)| !slices.is_empty());
-                let value: std::borrow::Cow<str> = match kind {
-                    Some(k @ (Kind::Type | Kind::Family)) => {
-                        exact_kernel_style::style::theme::typeface::entry(k, value, stack)
-                            .map_or(std::borrow::Cow::Borrowed(value), std::borrow::Cow::Owned)
-                    }
-                    _ => std::borrow::Cow::Borrowed(value),
-                };
-                kind.filter(|_| !tint)
-                    .map(|kind| (name, value.clone(), false, kind, varies))
-                    .into_iter()
-                    .chain(
-                        (!role.is_empty() && !tint && kind == Some(Kind::Color)).then_some((
-                            role,
-                            value,
-                            true,
-                            Kind::Color,
-                            varies,
-                        )),
-                    )
-            })
-            .collect();
-        let table = exact_kernel_style::style::theme::kinded(
-            entries
-                .iter()
-                .map(|(n, v, r, k, va)| (*n, v.as_ref(), *r, *k, *va)),
-        );
-        if tables.len() <= slot {
-            tables.resize(slot + 1, None);
+        let slot = tuple as usize;
+        if held.tables.len() <= slot {
+            held.tables.resize(slot + 1, None);
         }
-        tables[slot] = Some(table.clone());
-        table
+        held.tables[slot]
+            .get_or_insert_with(|| build_theme_table(plan, tuple))
+            .clone()
     })
+}
+
+fn build_theme_table(plan: &exact_plan::Plan, tuple: u32) -> Table {
+    use exact_kernel_style::style::roles;
+    use exact_kernel_style::style::theme::Kind;
+    // A type or family token's family as the plan's stack (stage 6 C):
+    // the compiler declared one for each tuple's.
+    let stacks = plan_stacks(plan);
+    let stack = |family: &str| {
+        let key = exact_kernel_style::style::theme::typeface::family_key_of(family);
+        stacks.iter().find(|(k, _)| *k == key).map(|(_, id)| *id)
+    };
+    let entries: Vec<_> = plan
+        .theme
+        .iter()
+        .flat_map(|row| {
+            // A kind this build does not know is no entry: its rows stand.
+            let kind = Kind::of(row.kind);
+            let (name, role) = (plan.str(row.name), plan.str(row.role));
+            let value = match row.slices.len {
+                0 => plan.str(row.value),
+                len => plan
+                    .str(plan.theme_slices[(row.slices.start + tuple.min(len - 1)) as usize].value),
+            };
+            // A tint role stays the role in its row (`ColorValue::themed`).
+            let tint = roles::role(role).is_some_and(roles::tint);
+            // Whether it varies by an app axis (D7: no inherited row reads
+            // such a length or number).
+            let varies = row.slices.len > 0;
+            let value: std::borrow::Cow<str> = match kind {
+                Some(k @ (Kind::Type | Kind::Family)) => {
+                    exact_kernel_style::style::theme::typeface::entry(k, value, stack)
+                        .map_or(std::borrow::Cow::Borrowed(value), std::borrow::Cow::Owned)
+                }
+                _ => std::borrow::Cow::Borrowed(value),
+            };
+            kind.filter(|_| !tint)
+                .map(|kind| (name, value.clone(), false, kind, varies))
+                .into_iter()
+                .chain(
+                    (!role.is_empty() && !tint && kind == Some(Kind::Color)).then_some((
+                        role,
+                        value,
+                        true,
+                        Kind::Color,
+                        varies,
+                    )),
+                )
+        })
+        .collect();
+    exact_kernel_style::style::theme::kinded(
+        entries
+            .iter()
+            .map(|(n, v, r, k, va)| (*n, v.as_ref(), *r, *k, *va)),
+    )
 }
 
 /// Whether `text` names one of `plan`'s type or family tokens (stage 6 C):
@@ -751,17 +716,8 @@ pub fn set_role_overrides(
     roles
 }
 
-/// The role overrides `plan`'s theme sets, each as a role and its colour;
-/// the theme-table cache and a fresh boot's token edits start over for it.
+/// The role overrides `plan`'s theme sets, each as a role and its colour.
 pub fn role_overrides(plan: &exact_plan::Plan) -> Vec<(u8, exact_kernel_style::ColorValue)> {
-    // A plan this thread boots or emits is the one its rows are set from
-    // next: the cached table is rebuilt for it (never another plan's whose
-    // buffers it reuses).
-    THEME_TABLE.with(|cache| cache.borrow_mut().take());
-    // A plan booted afresh starts from its own tokens (LLP 1121 D13), though
-    // its buffers may be where an edited one's were.
-    let at = plan_at(plan);
-    EDITS.with(|edits| edits.borrow_mut().retain(|(p, ..)| *p != at));
     let _profiles = exact_kernel_style::style::profiled::declarations(
         plan.profiles
             .iter()

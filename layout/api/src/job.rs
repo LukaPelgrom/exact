@@ -47,8 +47,11 @@ impl LayoutCheckpoints {
         self.advance(|budget| budget.charge(1).then_some(())).await
     }
 
-    pub(crate) async fn advance<T>(&self, mut step: impl FnMut(&mut Budget) -> Option<T>) -> T {
-        core::future::poll_fn(|_| {
+    pub(crate) fn advance<'a, T>(
+        &'a self,
+        mut step: impl FnMut(&mut Budget) -> Option<T> + 'a,
+    ) -> impl core::future::Future<Output = T> + 'a {
+        core::future::poll_fn(move |_| {
             let mut budget = self.0.get();
             if budget.remaining == 0 {
                 return core::task::Poll::Pending;
@@ -57,7 +60,6 @@ impl LayoutCheckpoints {
             self.0.set(budget);
             result.map_or(core::task::Poll::Pending, core::task::Poll::Ready)
         })
-        .await
     }
 }
 

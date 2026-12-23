@@ -13,6 +13,7 @@ mod launch;
 pub mod links;
 mod links_desktop;
 mod links_optional;
+mod menu_titles;
 mod native_views;
 pub mod package;
 pub mod plist;
@@ -88,6 +89,8 @@ pub struct MacosAppConfig {
     pub version: String,
     pub build_number: String,
     pub minimum_os: String,
+    /// The manifest's language, and the development region of the bundle.
+    pub lang: String,
     pub start_url: String,
     pub window: WindowConfig,
     #[serde(default)]
@@ -182,6 +185,7 @@ impl MacosAppConfig {
             (field("version"), &mut config.version),
             (build_number, &mut config.build_number),
             (&macos["minimumOS"], &mut config.minimum_os),
+            (&value["lang"], &mut config.lang),
         ] {
             if let Some(text) = source.as_str().filter(|s| !s.trim().is_empty()) {
                 *target = text.to_owned();
@@ -260,6 +264,7 @@ impl MacosAppConfig {
             version: "1.0.0".to_owned(),
             build_number: "1".to_owned(),
             minimum_os: DEFAULT_MIN_OS.to_owned(),
+            lang: "en".to_owned(),
             start_url: "/".to_owned(),
             window: DEFAULT_WINDOW,
             accessory: false,

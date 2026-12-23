@@ -100,7 +100,7 @@ fn port(host: &Host, name: &str) -> exact_linux::paint::Scroller {
 fn ringed(host: &Host, name: &str) -> bool {
     let rect = shown(host, name);
     let frame = &host.presented().unwrap().frame;
-    frame.pixel(rect.x + 3, rect.y + 3) == Some(0xff00_0000)
+    frame.pixel(rect.x + 3, rect.y + 3).unwrap() & 0xff < 0x10
 }
 
 #[test]

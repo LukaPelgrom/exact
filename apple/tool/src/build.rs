@@ -321,7 +321,7 @@ fn build_at(
             _ => origin::Target::Standalone(app_dir, compile_only),
         };
         let (compiled, selected) =
-            origin::compile_for_build(source, target, qualify_origin, |errors| {
+            origin::compile_for_build(None, source, target, qualify_origin, |errors| {
                 Failure::compilation_refusals(errors, &fix)
             })?;
         reject_if!(qualify_origin && selected.is_none() =>
@@ -414,15 +414,9 @@ fn build_at(
         )
         .map_err(|message| Failure::finding(message.to_string(), &fix))?;
         if resident.is_none() {
-            let mut gaps = Vec::new();
-            if let Err(reason) =
-                origin::admit_engine_with_sites(&compiled.0, origin.as_ref(), &mut gaps)
-            {
-                let failure = crate::admit::paint_failure(&compiled.0, &compiled.1, &gaps, &reason);
-                return Err(failure.unwrap_or_else(|| {
-                    Failure::finding(format!("iOS core engine cannot admit plan: {reason}"), &fix)
-                }));
-            }
+            origin::admit_mapped(&compiled, origin.as_ref(), |reason| {
+                Failure::finding(format!("iOS core engine cannot admit plan: {reason}"), &fix)
+            })?;
         }
         let vector_data = own.vector_data(&compiled.0, resident.is_some(), has_canvas)?;
         Some((compiled, bytes, vector_data))

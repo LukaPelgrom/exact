@@ -812,7 +812,18 @@ fn app_logic_imports_the_http_capability_and_nothing_else_virtual() {
     };
     let app = tempfile::tempdir().unwrap();
     let write = |import: &str| {
-        let source = format!("export const grants = \"net.fetch https://api.example.test\";\nimport {{ fetch }} from \"{import}\";\nexport function load(): string {{ return fetch(\"https://api.example.test/x\"); }}\n");
+        let source = format!(
+            r#"export const grants = "net.fetch https://api.example.test";
+import {{ fetch }} from "{import}";
+export function load(): string {{
+    const url = "https://api.example.test/x";
+    const body = new Uint8Array(4);
+    const r = fetch(url, {{ method: "PUT", headers: {{ "x-k": "v" }}, body }});
+    // @ts-expect-error A response can omit any header.
+    const missing: string = r.headers["x-missing"];
+    return fetch(url) + r.status + r.body.byteLength + (r.headers["content-type"] ?? "");
+}}"#,
+        );
         std::fs::write(app.path().join("app.ts"), source).unwrap();
     };
     let req = BuildRequest {

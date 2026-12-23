@@ -45,10 +45,8 @@ fn a_rotated_window_matches_sparse_keys_across_the_page_threshold() {
         ids.rotate_left(half);
         let new = fragment(&arena, 0, &ids);
         let mut job = ReceiptDiffJob::new(&arena, Some(old), new);
-        let pair = job.initial.take().unwrap();
         {
             let store = arena.store.borrow();
-            job.compare(pair, &store, &mut None, false);
             for _ in 0..half {
                 job.step_diff_batch(&store, &mut None, false, 1);
             }

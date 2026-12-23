@@ -4,8 +4,8 @@
 //! popover, and a literal type the manifest's `orientation` leaves no room
 //! for.
 
-use crate::exact_runner::{DataError, DataSource, Runner};
 use crate::exact_runner::Kernel;
+use crate::exact_runner::{DataError, DataSource, Runner};
 use exact_kernel_style::PropId;
 use exact_plan::Value;
 

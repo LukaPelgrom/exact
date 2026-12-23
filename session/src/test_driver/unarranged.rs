@@ -56,9 +56,9 @@ impl Unarranged {
         Ok(())
     }
 
-    pub(super) fn report(&mut self, assertions: &mut Vec<String>) {
+    pub(super) fn report(&mut self, mut fail: impl FnMut(String)) {
         for failure in self.arrived.drain(..) {
-            assertions.push(format!("expected no failures, but {failure}"));
+            fail(format!("expected no failures, but {failure}"));
         }
     }
 }

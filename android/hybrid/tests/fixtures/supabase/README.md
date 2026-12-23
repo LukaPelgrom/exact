@@ -31,7 +31,7 @@ create policy "insert own notes" on public.notes for insert
   to authenticated with check (author = (select auth.uid()));
 ```
 
-With the [Android build tools](../../../../../docs/site/pages/platforms/android.md)
+With the [Android build tools](https://exact.expo.dev/docs/platforms/android)
 installed, run `exact check android` and `exact build android --profile app-drop`
 from this directory. Install the APK and send a batch. Close and reopen
 the app, send another batch and check that all four rows have the same

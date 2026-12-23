@@ -1203,6 +1203,7 @@ fn only_measurement_typography_selects_the_layout_payload() {
     for (property, attaches) in [
         ("", false),
         (" text-decoration-line=\"underline\"", false),
+        (r#" text-transform="uppercase""#, false),
         (" letter-spacing=2", true),
         (" letter-spacing=\"0.125rem\"", true),
     ] {
@@ -1238,6 +1239,7 @@ fn review_standalone_translation_refuses_session_layout_operands() {
         ),
         ("line-clamp=1", "measurement typography"),
         ("letter-spacing=2", "measurement typography"),
+        (r#"text-transform="uppercase""#, "measurement typography"),
         ("white-space=\"nowrap\"", "measurement typography"),
         ("text-overflow=\"ellipsis\"", "measurement typography"),
     ] {

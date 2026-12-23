@@ -1,0 +1,14 @@
+component App:
+  state rows: number[] = range(100)
+  state blurred = false
+  action show:
+    blurred = true
+  view:
+    column width="100%":
+      button "Blur" press=show
+      list virtualized=true height=96 width="100%" estimated-item-height=32 testId="rows":
+        for row in rows key=row:
+          row height=32 width="100%":
+            text "Left" width="30%"
+            text `Lake ${row}` aria-label=`Row for Lake ${row}` height=32 width="40%" filter=(row < 30 || blurred ? "blur(2px)" : "")
+            text "Right" width="30%"

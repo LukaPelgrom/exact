@@ -147,6 +147,11 @@ popover’s preferred size. A fold can change the presentation while
 preserving the controller, anchor and content.
 
 An anchored panel without heights stays a popover and uses the authored size.
+Apply that size when the panel changes and again before showing it.
+Install the presentation delegate before UIKit chooses an adaptation.
+The two `dialog_popover_anchor` tests check reopening, live resizing,
+a moving control and a partially clipped control. They also check that
+an alert has no anchor and that an action sheet has a fallback anchor.
 The HTML popover mode controls light dismissal independently of this
 choice. The portable document validates the sheet settings and keeps
 its popover. Only UIKit adapts the panel. Keep menu and alert
@@ -154,9 +159,13 @@ presentation separate. Reserve intrinsic
 `fit-content` measurement for a sheet with a content-driven height.
 
 Use the immediate presenter for nested sheets. Follow the presented
-controller through detents, adaptation and dismissal. Determine docking
-at the screen controller. A floating keyboard can span a narrower
-child and touch its bottom. Convert the docked rectangle into the
+controller through detents, adaptation and dismissal. When a dialog
+and a modal route overlap, check both orders of presentation. A new
+panel waits for a live presenter. Check that cancelling dismissal keeps
+the original content attached.
+
+Determine docking at the screen controller. A floating keyboard can
+span a narrower child and touch its bottom. Convert the docked rectangle into the
 child’s coordinates before intersecting it with the child’s bounds. When
 the system has already enlarged or moved the sheet, clear only the
 remaining overlap. A 34-point bottom band inside 200 points of docked
@@ -442,7 +451,7 @@ animation, focus or pixels.
 | C12, C12a, C13, C14 | A projected header vacates its slot. A vertical bar, cover strip and inner bars clear the reported edge. | Duo Lab Vertical bar, Strip and Carousel under LLP 1245.000 S4. Change orientation and strip side independently. |
 | C14a, C15 | Keep occlusion activity independent of the local fold edges. | Camera lists active and inactive regions. Segments checks both axes and restores the fallbacks when the division no longer separates the page. Camera activation on hardware remains open. |
 | C16, C17, C23 | The document keeps its size during a cancelled drag on one segment and through dismissal. | `duo_page_sheet_keeps_the_document_allocation` checks that the page travels and returns while its scroll view follows the local guide. |
-| C18, C24a, C26 | Changing stops changes local bounds, background interaction and residual keyboard clearance. | `duo_sheet_detents_follow_the_live_presentation` checks the undimmed stop and types into the Medium sheet. Compare each scroll view with its own guide and the keyboard. |
+| C18, C24a, C26 | Changing stops changes local bounds, background interaction and residual keyboard clearance. | `duo_sheet_detents_follow_the_live_presentation` checks the undimmed stop and types into the Medium sheet. Require the field to stay focused and check all four edges of both pages. Compare each scroll view with its own guide and the keyboard (LLP 1263 R136). |
 | C19, C20 | Floating and compact-height sheets follow their own guides. | `duo_form_sheet_follows_the_window_edge` and `duo_sheet_detents_follow_the_live_presentation` check floating placement and edge attachment through rotation. |
 | C21, C22 | Full-screen and nested presentations resolve the immediate owner. | `duo_fullscreen_clears_the_window_and_restores_the_presenter` and `duo_nested_sheets_follow_the_immediate_presenter`. |
 | C24, C24b | Content-sized sheets and adapting popovers settle against native placement. | `fit_sheet_measures_children_while_owner_updates_edges_and_width` checks layout. `duo_sheet_detents_follow_the_live_presentation` checks the mounted sheet after growth and shrinkage. `duo_popover_moves_between_anchors_without_inheriting_the_presenter` checks a compact popover on both sides of its anchors. `duo_adaptive_popover_follows_the_granted_sheet` checks the compact sheet, dismissal and a subsequent fixed panel. `document_dialog_and_banner_observe_only_their_overlap` checks geometry and inset lengths inside a clip. `duo_document_dialog_and_banner_follow_the_session` checks placement, modality and taps outside the banner. |
@@ -461,4 +470,4 @@ animation, focus or pixels.
 | C47 | Window chrome and screen exclusions can change independently. | `window_content_and_display_do_not_follow_view_clearance`, `window_content_and_screen_insets` and the D14 AppKit check. |
 | C48 | Mobile browser viewport, local overrides and segments follow the browser. | D17. Compare computed edges on the cover and inner screens with a dialog open. |
 | C49, C49a | Other hosts report their own insets. A painted app bar clears content once. | Compare system and app bars separately on Android and test an unobstructed host. |
-| C50 | Modal focus enters and returns. Reached controls expose their visible accessibility frames. | `duo_sheet_buttons_move_the_same_controller` checks published buttons through detent changes. Check focus order and frames with VoiceOver. |
+| C50 | Modal focus enters and returns. Reached controls expose their visible accessibility frames. | `duo_sheet_buttons_move_the_same_controller` requires all four edge readings on the presenter and the sheet, including readings below the fold. Replay the taps from XCTest. Compare the Done button and the accessible presenter button with their UIKit frames within half a point at each stop. Verify that the presenter accepts taps only when exposed. Check VoiceOver focus order separately. |

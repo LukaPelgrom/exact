@@ -469,16 +469,10 @@ impl Child {
         }
         let m = logical::LogicalMargins::from_physical(style.writing, self.m);
         let offer = space.percent_basis[0].map(|v| (v - m.inline_low - m.inline_high).max(Z));
-        let fit = |mut probe: ConstraintSpace| {
-            probe.available[0] = Available::MaxContent;
-            let metrics = Metrics::new(style, &probe, calc)?;
-            probe.available[0] = offer.map_or(Available::MaxContent, Available::Definite);
-            let sizes = content.unwrap_or_else(|| MinMaxSizes::fixed(metrics.edges[0]));
-            metrics.fit_inline(style, &probe, calc, sizes)
-        };
-        let (used, definite) = fit(space)?;
+        space.available[0] = offer.map_or(Available::MaxContent, Available::Definite);
+        let (used, definite) = Metrics::fit_offer(style, space, calc, content)?;
         space.stretch_fit[1] = None;
-        self.inline_fit = InlineFit::AlignTo(fit(space)?.0);
+        self.inline_fit = InlineFit::AlignTo(Metrics::fit_offer(style, space, calc, content)?.0);
         self.space.fixed[0] = Some((used, Definite(definite)));
         Ok(())
     }

@@ -178,6 +178,7 @@ css/css-flexbox/column-flex-child-with-overflow-scroll.html	pass	2	1
 css/css-flexbox/column-reverse-gap.html	pass	1	1
 css/css-flexbox/columns-height-set-via-top-bottom.html	pass	2	1
 css/css-flexbox/dynamic-grid-flex-abspos.html	pass	8	2
+css/css-flexbox/fieldset-as-container-justify-center.tentative.html	pass	1	1
 css/css-flexbox/flex-aspect-ratio-img-column-011.html	pass	10	1
 css/css-flexbox/flex-base-size-ignores-min-max-width-001.html	pass	4	1
 css/css-flexbox/flex-base-size-ignores-min-max-width-002.html	pass	4	1

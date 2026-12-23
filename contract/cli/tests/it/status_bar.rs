@@ -2,8 +2,8 @@
 //! `system-bars-hidden` lower to props, a literal outside their sets is
 //! refused, and a bound one follows state.
 
-use crate::exact_runner::{DataError, DataSource, Event, Runner};
 use crate::exact_runner::Kernel;
+use crate::exact_runner::{DataError, DataSource, Event, Runner};
 use exact_kernel_style::PropId;
 use exact_plan::Value;
 

@@ -201,6 +201,13 @@ fn encode(
 }
 
 impl Entry {
+    /// In a tabbed router's revision, a nonzero `presented_stack` names the selected
+    /// stack and `order` orders its rows. A zero marks a retained, unpresented visit.
+    /// Untabbed routers use zero throughout and group entries by their explicit outlet.
+    pub fn stack(&self) -> Option<u32> {
+        (self.presented_stack != 0).then_some(self.presented_stack)
+    }
+
     /// Nonzero modal presentation group id for a modal root and its pushed descendants;
     /// `None` for non-modal entries. Distinct from `presented_stack`, which owns tab-stack selection.
     pub fn modal_group_id(&self) -> Option<u32> {

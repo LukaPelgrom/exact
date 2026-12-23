@@ -95,19 +95,17 @@ final class SceneDelegate: UIResponder, UIWindowSceneDelegate {
         "event": "entry", "via": "willConnectTo", "url": location == nil ? "" : (url ?? ""),
       ])
     #endif
-    let rooted =
-      (activity?.userInfo?["rooted"] as? Bool) ?? (activity?.userInfo?["exactUrl"] != nil)
-    controller.rootedLaunch = rooted
-    controller.isPrimaryScene = !rooted && UIApplication.shared.connectedScenes.count <= 1
+    let info = activity?.userInfo
+    var rooted = info?["rooted"] as? Bool ?? (info?["exactUrl"] != nil)
     if restorable, incoming == nil || location == nil {
       controller.restorationActivity = session.stateRestorationActivity
-      if controller.restorationActivity?.userInfo?["rooted"] as? Bool == true {
-        controller.rootedLaunch = true
-        controller.isPrimaryScene = false
-      } else if incoming == nil, controller.restorationActivity == nil {
+      rooted = rooted || controller.restorationActivity?.userInfo?["rooted"] as? Bool == true
+      if incoming == nil, controller.restorationActivity == nil {
         controller.location = freshWindowLocation(controller)
       }
     }
+    controller.rootedLaunch = rooted
+    controller.isPrimaryScene = !rooted && UIApplication.shared.connectedScenes.count <= 1
     prepareAppTransport(controller)
     observeWallClock(controller)
     #if FIELD_KEYS
@@ -125,8 +123,10 @@ final class SceneDelegate: UIResponder, UIWindowSceneDelegate {
     window.makeKeyAndVisible()
   }
   func stateRestorationActivity(for scene: UIScene) -> NSUserActivity? {
-    (window?.rootViewController as? ScreenController)?.sessions.first?
-      .exportWindowRestorationActivity()
+    guard let controller = window?.rootViewController as? ScreenController else { return nil }
+    guard supportsWindowRestoration(controller) else { return nil }
+    guard let session = controller.sessions.first else { return controller.restorationActivity }
+    return session.exportWindowRestorationActivity()
   }
   func scene(_ scene: UIScene, continue userActivity: NSUserActivity) {
     guard let controller = window?.rootViewController as? ScreenController else { return }

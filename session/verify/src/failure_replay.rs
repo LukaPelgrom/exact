@@ -3,7 +3,7 @@ use crate::api::{Counterexample, Replayed};
 use crate::{facts, replay, walk};
 use exact_engine_api::{Call, CapabilityInfo, Work};
 use exact_session::api::{Answer, Op, Range};
-use exact_session::test_driver::{self, Failure, TestApp};
+use exact_session::test_driver::{self, messages, Failure, TestApp};
 
 pub struct Candidate {
     pub target: crate::failure_view::Target,
@@ -86,7 +86,7 @@ impl Candidate {
             if !result.failures.is_empty() {
                 return Err(format!(
                     "failure injection did not run: {}",
-                    result.failures.join("; ")
+                    messages(result.failures).join("; ")
                 ));
             }
             let [hit] = result.hits.as_slice() else {
@@ -100,8 +100,7 @@ impl Candidate {
             {
                 return Err("the fixture failed a different release".into());
             }
-            let missing = format!("expected tree to have {witness:?}");
-            if result.assertions != [missing] {
+            if messages(result.assertions) != [format!("expected tree to have {witness:?}")] {
                 return Err("the expected failure witness was present or did not replay".into());
             }
             let Answer::Turns(turns) = client.call(Op::Turns(0)).map_err(|r| r.message)? else {
@@ -125,5 +124,6 @@ impl Candidate {
         })
         // A check's own session: what its end said that fails nothing is not its finding.
         .map(|(value, _)| value)
+        .map_err(|(_, why)| why)
     }
 }

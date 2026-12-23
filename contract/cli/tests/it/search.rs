@@ -2,8 +2,8 @@
 //! under the web's names, proven on the runner and refused as the web's
 //! method spellings are.
 
-use crate::exact_runner::{DataError, DataSource, Runner, Value};
 use crate::exact_runner::Kernel;
+use crate::exact_runner::{DataError, DataSource, Runner, Value};
 use exact_kernel_style::{Color, PropId};
 use std::path::Path;
 

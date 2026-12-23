@@ -3,6 +3,8 @@
 use exact_layout::*;
 use std::rc::Rc;
 
+#[path = "cold_and_general/flex_bases.rs"]
+mod flex_bases;
 #[path = "cold_and_general/keyword_heights.rs"]
 mod keyword_heights;
 #[path = "cold_and_general/lanes.rs"]

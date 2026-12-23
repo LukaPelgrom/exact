@@ -142,7 +142,6 @@ enum Phase {
     Probe(Candidate),
     Mark(Candidate),
     Placed,
-    LockRows(i64),
     ClearOccupancy,
     Done,
 }
@@ -639,8 +638,9 @@ impl GridPlacement {
                     }
                 }
                 if self.group == 1 && !self.dense {
-                    self.phase = Phase::LockRows(item.start[major]);
-                    return Ok(false);
+                    // Only for items that start in the same row, as browsers do.
+                    let end = item.start[minor] + item.span[minor];
+                    self.locked_cursor.insert(item.start[major], end);
                 }
                 if self.group == 2 {
                     if self.dense {
@@ -658,20 +658,6 @@ impl GridPlacement {
                 }
                 self.index += 1;
                 self.phase = Phase::Start;
-            }
-            Phase::LockRows(row) => {
-                let item = self.items[self.queue[self.group].get(self.index).unwrap()];
-                let end = item.start[minor] + item.span[minor];
-                self.locked_cursor
-                    .entry(row)
-                    .and_modify(|locked| *locked = (*locked).max(end))
-                    .or_insert(end);
-                if row + 1 == item.start[major] + item.span[major] {
-                    self.index += 1;
-                    self.phase = Phase::Start;
-                } else {
-                    self.phase = Phase::LockRows(row + 1);
-                }
             }
             Phase::ClearOccupancy => {
                 for _ in 0..CELLS_PER_CHARGE {

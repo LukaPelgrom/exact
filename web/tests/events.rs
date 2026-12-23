@@ -860,8 +860,8 @@ fn seeded_events_same_trace_refuses_wrong_value_and_extra_frame_work() {
         ),
         (
             "beforeinput cancels typing",
-            "n.onbeforeinput=()=>{n._ending=false;};",
-            "n.onbeforeinput=()=>n._ending=false;",
+            "n.oninput=e=>{",
+            "n.onbeforeinput=()=>false;n.oninput=e=>{",
         ),
     ];
     let mut pages = vec![html.to_string()];

@@ -76,7 +76,7 @@ fn render(config: &MacosAppConfig, has_bundled_fonts: bool, menus: &str) -> Resu
 "#,
     );
     for (key, value) in [
-        ("CFBundleDevelopmentRegion", "en"),
+        ("CFBundleDevelopmentRegion", config.lang.as_str()),
         ("CFBundleDisplayName", &config.name),
         ("CFBundleExecutable", &config.executable_name()),
         ("CFBundleIdentifier", &config.bundle_id),
@@ -101,6 +101,14 @@ fn render(config: &MacosAppConfig, has_bundled_fonts: bool, menus: &str) -> Resu
     flag(&mut xml, otp, config.explicit_otp_autofill, "  ");
     if has_bundled_fonts {
         string_entry(&mut xml, "ATSApplicationFontsPath", "assets/fonts");
+    }
+    let titles = crate::menu_titles::for_language(&config.lang);
+    if !titles.is_empty() {
+        xml.push_str("  <key>ExactMenuTitles</key>\n  <dict>\n");
+        for (name, title) in titles {
+            string_entry(&mut xml, name, title);
+        }
+        xml.push_str("  </dict>\n");
     }
     if let Some(workspace) = &config.workspace {
         let json = serde_json::to_string(workspace).map_err(|e| e.to_string())?;

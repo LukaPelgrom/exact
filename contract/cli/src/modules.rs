@@ -1026,6 +1026,7 @@ fn event_kind(m: &ModuleDecl, span: Span) -> CompileError {
 pub(crate) fn same(a: &TypeExpr, b: &TypeExpr) -> bool {
     match (a, b) {
         (TypeExpr::Named(a, _), TypeExpr::Named(b, _)) => a == b,
+        (TypeExpr::Id(a, ca, _), TypeExpr::Id(b, cb, _)) => a == b && ca == cb,
         (TypeExpr::Enum(a, _), TypeExpr::Enum(b, _)) => a == b,
         (TypeExpr::Option(a, _), TypeExpr::Option(b, _))
         | (TypeExpr::List(a, _), TypeExpr::List(b, _)) => same(a, b),

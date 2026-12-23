@@ -1101,6 +1101,11 @@ fn only_images_missing_an_axis_select_natural_size_reporting() {
         ("height=36 aspect-ratio=2", false),
         (r#"height=36 aspect-ratio="2 / 1""#, false),
         (r#"width="100%" aspect-ratio="3 / 4""#, false),
+        (r#"width="100%" height=36"#, false),
+        (r#"width="100%" height="52%" aspect-ratio="4 / 3""#, false),
+        (r#"width="100%" height="52%""#, true),
+        (r#"width=150 height="52%""#, true),
+        (r#"width=150 height="calc(52% - 1px)""#, true),
         ("height=36", true),
         ("width=150", true),
         ("", true),
@@ -1113,7 +1118,7 @@ fn only_images_missing_an_axis_select_natural_size_reporting() {
         (r#"width=" min-content " height=36"#, true),
         (r#"height=36 aspect-ratio="Auto 2 / 1""#, true),
     ] {
-        let body = format!(r#"image "assets/logo.png" {dimensions}"#);
+        let body = format!("column:\n      image \"assets/logo.png\" {dimensions}");
         let plan = hello_plan(dir.path(), &body);
         let features = Features::for_plan(&plan);
         let root = crate::workspace().unwrap().join(android::KOTLIN);
@@ -1139,6 +1144,45 @@ fn only_images_missing_an_axis_select_natural_size_reporting() {
                 .contains("Java_exact_android_images_ImageNative_report;"),
             needs_size,
             "{dimensions}"
+        );
+    }
+}
+
+#[test]
+fn percentage_images_only_follow_explicit_heights_in_normal_flow() {
+    let root = r#"main height="100%""#;
+    for (outer, container, measure) in [
+        (root, "column flex=1", true),
+        (root, r#"column position="absolute" top=0 bottom=0"#, true),
+        (root, r#"column position="absolute" height="100%""#, true),
+        (root, r#"dialog id="sheet" height="100%""#, true),
+        (root, r#"column popover="auto" height="100%""#, true),
+        (r#"row height=100 flex-wrap="wrap""#, "column", true),
+        (r#"view height=100 display="grid""#, "column", true),
+        (root, r#"column width="100%" aspect-ratio="4 / 3""#, true),
+        (root, r#"column height=(fixed ? 100 : "auto")"#, true),
+        (root, "column height=(fixed ? 100 : 150)", true),
+        (root, r#"column height="calc(50% + 10px)""#, true),
+        (root, r#"column height="100%""#, false),
+        (root, "column height=100", false),
+    ] {
+        let plan = contract::compile(&format!(
+            r#"component App:
+  state fixed = false
+  view:
+    {outer}:
+      {container}:
+        image "assets/card.jpg" width="100%" height="52%"
+        text "Caption"
+"#,
+        ))
+        .unwrap();
+        assert_eq!(
+            Features::for_plan(&plan)
+                .link_flags
+                .contains(&"--cfg=exact_android_image_sizes"),
+            measure,
+            "{outer} / {container}"
         );
     }
 }

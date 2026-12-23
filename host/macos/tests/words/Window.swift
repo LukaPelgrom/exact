@@ -22,6 +22,10 @@ extension ExactMacAppDelegate {
       window.layoutIfNeeded()
     }
     settle()
+    let menus = NSApp.mainMenu!.items.compactMap(\.submenu)
+    precondition(menus.map(\.title) == ["", "ファイル", "編集", "表示", "ウインドウ"])
+    precondition(menus[1].items.map(\.title).starts(with: ["開く…", "選択部分から新規書類", "保存", "別名で保存…"]))
+    precondition(menus[3].items.map(\.title).starts(with: ["表で表示", "エディタに移動", "パネルの幅をリセット"]))
     if !workspace.showingTable { workspace.toggleTable() }
     settle()
     let table = window.firstResponder as! NSTableView

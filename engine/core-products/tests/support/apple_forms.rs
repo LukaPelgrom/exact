@@ -102,6 +102,26 @@ fn grouped_button_uses_both_colours_when_disabled_depends_on_trim() {
 }
 
 #[test]
+fn identical_filter_arms_need_no_guard_calls() {
+    const LINKS: Links = include!(concat!(env!("OUT_DIR"), "/blur-identical.with.rs"));
+    let plan = Plan::decode(include_bytes!(concat!(
+        env!("OUT_DIR"),
+        "/blur-identical.plan"
+    )))
+    .unwrap();
+    assert_eq!(LINKS.selection() & GUARD_CALLS, 0);
+    let uikit = Links {
+        native: Some(&exact_core_plan::native_tables::NativeTables::UIKIT_TEST),
+        ..LINKS
+    };
+    let gaps = uikit
+        .admit_linked::<{ LINKS.data.is_some() }, { LINKS.selection() }>(&plan)
+        .unwrap()
+        .missing;
+    assert!(gaps.is_empty(), "{gaps:?}");
+}
+
+#[test]
 fn the_blur_guard_follows_keyed_labels_across_remounts() {
     const WITH: Links = include!(concat!(env!("OUT_DIR"), "/blur-query.with.rs"));
     const PLAIN: Links = include!(concat!(env!("OUT_DIR"), "/blur-query.without.rs"));
@@ -113,6 +133,25 @@ fn the_blur_guard_follows_keyed_labels_across_remounts() {
         ..WITH
     };
     assert!(PLAIN.styles.unwrap().display_scope.is_none());
+    // Both bodies are linked. Only the empty prefix fits beside two names.
+    let mut oversized = plan.clone();
+    let prefix = plan
+        .derives
+        .iter()
+        .position(|d| plan.str(d.name) == "prefix")
+        .unwrap();
+    let names = plan
+        .slots
+        .iter()
+        .find(|s| plan.str(s.name) == "names")
+        .unwrap();
+    oversized.derives[prefix].body = names.init;
+    let oversized = Plan::decode(&oversized.encode()).unwrap();
+    let gaps = uikit
+        .admit_linked::<{ WITH.data.is_some() }, { WITH.selection() }>(&oversized)
+        .unwrap()
+        .missing;
+    assert_eq!(gaps, [("style-binding.computed".into(), 1)].into());
     const NONE: &exact_core_plan::StyleUnit = &exact_core_plan::StyleUnit {
         display_scope: None,
         ..*WITH.styles.unwrap()
@@ -162,25 +201,26 @@ fn the_blur_guard_follows_keyed_labels_across_remounts() {
         .unwrap();
         engine.open("/").unwrap();
         let mut scene = Snapshot::default();
-        for (press, radius) in [
-            (None, Some(4.)),
-            (Some("change"), Some(0.)),
+        for (press, radii) in [
+            (None, Some([4., 0., 0., 0.])),
+            (Some("swap"), Some([0., 4., 0., 0.])),
+            (Some("change"), Some([0., 0., 0., 3.])),
             (Some("toggle"), None),
             (Some("change"), None),
-            (Some("toggle"), Some(4.)),
+            (Some("toggle"), Some([0., 4., 0., 0.])),
         ] {
+            let keys = |engine: &mut _| ["Lake", "Peak"].map(|name| find(engine, name));
+            let before = (press == Some("swap")).then(|| keys(&mut engine));
             if let Some(id) = press {
                 let node = find(&mut engine, id);
                 assert_eq!(engine.post(Event::Press { node }), Verdict::Queued);
                 assert_eq!(engine.run(), Verdict::Accepted);
             }
             drain_scene(&mut engine, &mut scene);
-            for (name, expected) in [
-                ("Lake", radius),
-                ("Peak", radius.map(|_| 0.)),
-                ("Fixed", radius.map(|_| 0.)),
-                ("Live", radius.map(|r| if r == 0. { 3. } else { 0. })),
-            ] {
+            if let Some(before) = before {
+                assert_eq!(keys(&mut engine), before);
+            }
+            for (i, name) in ["Lake", "Peak", "Fixed", "Live"].into_iter().enumerate() {
                 let q = Question::Find {
                     test_id: name.into(),
                 };
@@ -194,7 +234,7 @@ fn the_blur_guard_follows_keyed_labels_across_remounts() {
                         .0
                         .radius
                 });
-                assert_eq!(actual, expected, "{name} after {press:?}");
+                assert_eq!(actual, radii.map(|r| r[i]), "{name} after {press:?}");
             }
         }
     }

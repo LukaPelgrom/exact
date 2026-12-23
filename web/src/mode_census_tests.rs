@@ -74,7 +74,7 @@ fn mode_binding_shape_census() {
             if raw.theme.is_empty() {
                 continue;
             }
-            bridge::role_overrides(&raw);
+            let _theme_tables = bridge::hold_theme_tables(&raw);
             let plan = Plan::new(&raw);
             let n = bridge::tuples(&plan);
             for (i, node) in plan.nodes.iter().enumerate() {

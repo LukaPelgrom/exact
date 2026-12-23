@@ -2167,10 +2167,10 @@ Watches the app in the current directory and reloads it on edits. The web
 preview uses loopback HTTP by default. In a terminal, press w for web, i
 for iOS Simulator, Shift+I to pick a simulator, m for macOS, r to rebuild,
 l for logs or q to quit. The macOS host starts the web server only when
-you press w. Linux restarts the native window on valid edits and keeps
-development data separate."""
+you press w. Linux and Windows restart the native window on valid edits
+and keep development data separate."""
 handler = "crate::ops::dev::run"
-hosts = ["web", "ios", "macos", "linux"]
+hosts = ["web", "ios", "macos", "linux", "windows"]
 without_host = "serves the app interactively"
 flags = [
   { name = "pick", help = "Open an interactive iOS Simulator picker before launching iOS." },
@@ -2193,8 +2193,8 @@ output = '''
   "required": ["url", "host", "rebuilds", "simulator", "interactive"],
   "properties": {
     "url": { "type": ["string", "null"], "description": "Loopback URL served by `exact dev`, or null under `--once`." },
-    "host": { "enum": ["web", "ios", "macos", "linux", null], "description": "Requested immediate launch host, or null." },
-    "product_path": { "type": ["string", "null"], "description": "Movable Linux executable under --once." },
+    "host": { "enum": ["web", "ios", "macos", "linux", "windows", null], "description": "Requested immediate launch host, or null." },
+    "product_path": { "type": ["string", "null"], "description": "Movable Linux or Windows executable under --once." },
     "rebuilds": { "type": "integer", "minimum": 0, "description": "Number of builds completed." },
     "simulator": {
       "anyOf": [
@@ -2256,7 +2256,7 @@ description = """
 Checks the entry and imports. Omit the host to check configured hosts and
 add --strict for preview. Use --stdin with --stdin-as for editor buffers."""
 handler = "crate::ops::check::run"
-hosts = ["web", "ios", "macos", "android", "linux"]
+hosts = ["web", "ios", "macos", "android", "linux", "windows"]
 without_host = "checks Contract and configured hosts"
 target = { name = "path", required = false, help = "Contract file to check (default app.contract)." }
 flags = [
@@ -2296,7 +2296,7 @@ output = '''
 verb = "setup"
 summary = "Check host prerequisites."
 description = """
-Checks SDKs and installed hosts, including Linux presenters. Signing is unprobed."""
+Checks SDKs and installed hosts, including Linux and Windows presenters. Signing is unprobed."""
 handler = "crate::ops::release::setup"
 hosts = []
 flags = [{ name = "check", help = "Verify readiness without installing packs." }]
@@ -2364,12 +2364,13 @@ output = '''
 
 [[operation]]
 verb = "build"
-summary = "Build Web, Mac or Linux, stamp iOS, or export mobile packages."
+summary = "Build Web, Mac, Linux or Windows, stamp iOS, or export mobile packages."
 description = """
 For play or app-store use --release, --store-input, --expect and a fresh --out.
 --plan checks offline without signing and exits zero even if blocked.
 Linux emits a portable GTK 4 app. --release adds an unsigned x86-64 .deb
-with --version. Xcode links Swift modules. For IPA or APK use --profile app-drop."""
+with --version. Windows emits an x64 folder. --release adds a zip of it.
+Xcode links Swift modules. For IPA or APK use --profile app-drop."""
 handler = "crate::ops::release::build"
 hosts = ["web", "ios", "android", "macos", "windows", "linux"]
 without_host = "builds for the web"
@@ -2451,6 +2452,7 @@ output = '''
     "bundle": { "type": ["string", "null"] },
     "entitlements_path": { "type": ["string", "null"] },
     "cohort_path": { "type": ["string", "null"] },
+    "archive": { "type": "string" },
     "debian_package": { "type": ["string", "null"] },
     "product_path": { "type": ["string", "null"] },
     "build_record_path": { "type": ["string", "null"] },

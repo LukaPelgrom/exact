@@ -279,7 +279,36 @@ impl StyleSite {
             style.color = p.color;
             style.dark = p.dark;
         }
+        if super::ANDROID_IMAGE_SIZES && !kind.is_top_layer() {
+            let definite = style
+                .height
+                .definite_image_height(style.position != 2)
+                .unwrap_or_else(|| {
+                    style.inherits |= super::INHERITS_IMAGE_HEIGHT;
+                    parent.is_none_or(ComputedStyle::has_image_height)
+                });
+            if definite {
+                style.inherits |= super::DEFINITE_IMAGE_HEIGHT;
+            }
+        }
         Ok(style)
+    }
+}
+
+impl StyleValue {
+    /// `None` means an in-flow percentage depends on its parent's height.
+    pub fn definite_image_height(self, in_flow: bool) -> Option<bool> {
+        match self {
+            Self::Length(_) | Self::Points(_) => Some(true),
+            Self::Percent(_) if in_flow => None,
+            _ => Some(false),
+        }
+    }
+}
+
+impl ComputedStyle {
+    pub(super) fn has_image_height(&self) -> bool {
+        self.inherits & super::DEFINITE_IMAGE_HEIGHT != 0
     }
 }
 

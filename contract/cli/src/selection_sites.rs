@@ -1,4 +1,4 @@
-//! Compile-time declaration decisions share the plan-bound development envelope.
+//! Declaration choices recorded in the development envelope.
 use super::SourceMap;
 use contract_lower::{AttributeArms, CaptureSites, Profile};
 use contract_syntax::Span;

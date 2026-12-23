@@ -158,9 +158,13 @@ fn answer_with_address(listener: TcpListener) -> std::thread::JoinHandle<()> {
                 .lines()
                 .find_map(|l| l.strip_prefix("host: "))
                 .unwrap_or("");
+            let trace = text
+                .lines()
+                .find_map(|l| l.strip_prefix("x-trace: "))
+                .unwrap();
             let body = format!("{} {host}", socket.local_addr().unwrap().ip());
             let reply = format!(
-                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}",
+                "HTTP/1.1 200 OK\r\nX-Echo: {trace}\r\nContent-Length: {}\r\n\r\n{body}",
                 body.len()
             );
             socket.write_all(reply.as_bytes()).unwrap();
@@ -192,9 +196,13 @@ fn each_hop_reaches_the_address_the_carrier_selected(sender: &Sender<()>) {
             IpAddr::V4(Ipv4Addr::LOCALHOST),
         ] {
             let url = format!("http://{host}:{port}/");
-            let mut response = sender
-                .send_hop(&request(&url, host, port), ip, &mut |_| Ok(()))
-                .unwrap();
+            let mut req = request(&url, host, port);
+            req.headers.push(("X-Trace".into(), "a:b, c".into()));
+            let mut response = sender.send_hop(&req, ip, &mut |_| Ok(())).unwrap();
+            assert!(response
+                .headers
+                .iter()
+                .any(|(name, value)| { name.eq_ignore_ascii_case("x-echo") && value == "a:b, c" }));
             let mut body = String::new();
             response.body.read_to_string(&mut body).unwrap();
             assert_eq!(body, format!("{ip} {host}:{port}"), "{url}");

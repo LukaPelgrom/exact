@@ -116,3 +116,39 @@ pub struct RouteDecl {
     /// Where.
     pub span: Span,
 }
+
+/// The path or query parameter a route passes to one prop of its component.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RouteParam<'a> {
+    /// Declared type; an untyped path parameter is `string`.
+    pub kind: &'a RouteParamKindAst,
+    /// A query parameter's default, as written.
+    pub default_value: Option<&'a str>,
+    /// Whether the value comes from the query.
+    pub is_query: bool,
+    /// Where.
+    pub span: Span,
+}
+
+impl RouteDecl {
+    /// The parameter called `name`. The path is read before the query.
+    pub fn param(&self, name: &str) -> Option<RouteParam<'_>> {
+        let captured = |part: &str| part.strip_prefix(':') == Some(name);
+        if self.pattern.split('/').any(captured) {
+            let typed = self.path_params.iter().find(|p| p.name == name);
+            return Some(RouteParam {
+                kind: typed.map_or(&RouteParamKindAst::Text, |p| &p.kind),
+                default_value: None,
+                is_query: false,
+                span: typed.map_or(self.span, |p| p.span),
+            });
+        }
+        let query = self.query_params.iter().find(|q| q.name == name)?;
+        Some(RouteParam {
+            kind: &query.kind,
+            default_value: query.default_value.as_deref(),
+            is_query: true,
+            span: query.span,
+        })
+    }
+}

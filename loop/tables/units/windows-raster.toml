@@ -1,0 +1,5 @@
+check = "cargo test -p exact-windows-raster"
+gate = false
+package = "exact-windows-raster"
+paths = ["host/windows/raster"]
+reason = "The packaged Windows runner unit runs these tests together with its own. This package also compiles independently."

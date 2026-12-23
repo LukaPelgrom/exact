@@ -1270,3 +1270,9 @@ Choose a pixel inside the expected parcel at the held viewport size. Check the c
 `held::run` returns the pixels in memory. Borrow them with `as_deref()` so `held::write` can still use `drawn` to write `delivery.png` in the current folder. Omit `held::write` if you only want to check the pixels. It also writes the files for `--report`, `--frames` and `--save`. The command line calls it after every held run.
 
 On Linux, “no adapter” can mean the Vulkan loader or driver is missing from the process's search path. An existing software Vulkan installation also works headlessly. Put its loader directory on `LD_LIBRARY_PATH` and point `VK_ICD_FILENAMES` at its ICD JSON for the run.
+
+## Ship a Mac game
+
+From a standalone game on macOS, run `./game ship --mac`. It tests and proves the game, verifies the Metal shaders and renders the signed app at tick 2. The last lines give the preview and zip paths. Each success creates a new directory so a failed edit leaves the previous game playable. The app is signed for local testing without notarization.
+
+Keep the starter’s `TheGame`, `SEED`, default arguments and `exact_game_native::run` entry. Use the same producers on the page and in the player. The command packages compiled game data and the registered shaders. Games that load external files or change producers after startup need their own packaging. Check later scenes by playing the extracted app or using its held inputs.

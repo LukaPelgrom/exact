@@ -4,7 +4,7 @@ use base64::{engine::general_purpose::STANDARD, Engine};
 use exact_scene::MarkdownRun as Span;
 use windows::Win32::Foundation::E_INVALIDARG;
 
-struct Face {
+struct Piece {
     size: f32,
     weight: u32,
     italic: bool,
@@ -12,11 +12,11 @@ struct Face {
     strike: bool,
 }
 
-impl Face {
+impl Piece {
     fn apply(
         &self,
         layout: &IDWriteTextLayout,
-        base: Style,
+        base: Face,
         range: DWRITE_TEXT_RANGE,
     ) -> Result<()> {
         unsafe {
@@ -45,35 +45,7 @@ impl Face {
     }
 }
 
-pub(super) fn measure(
-    layout: &IDWriteTextLayout,
-    base: Style,
-    request: &Measurement<'_>,
-) -> Result<()> {
-    let mut start = 0u32;
-    for run in request.runs {
-        let style = run.style;
-        let face = Face {
-            size: style.font_size,
-            weight: style.font_weight.into(),
-            italic: style.font_style as u8 != 0,
-            mono: style.font_family == 6,
-            strike: false,
-        };
-        let length = u32::try_from(run.text.encode_utf16().count()).map_err(|_| E_INVALIDARG)?;
-        let range = DWRITE_TEXT_RANGE {
-            startPosition: start,
-            length,
-        };
-        start = start.checked_add(length).ok_or(E_INVALIDARG)?;
-        if length != 0 {
-            face.apply(layout, base, range)?;
-        }
-    }
-    Ok(())
-}
-
-pub(super) fn paint(layout: &IDWriteTextLayout, base: Style, text: &str, wire: &str) -> Result<()> {
+pub(super) fn paint(layout: &IDWriteTextLayout, base: Face, text: &str, wire: &str) -> Result<()> {
     let bytes = STANDARD.decode(wire).map_err(|_| E_INVALIDARG)?;
     let records = bytes.chunks_exact(Span::LAYOUT_SIZE);
     if !records.remainder().is_empty() {
@@ -98,7 +70,7 @@ pub(super) fn paint(layout: &IDWriteTextLayout, base: Style, text: &str, wire: &
         if length == 0 || start != end {
             return Err(E_INVALIDARG.into());
         }
-        Face {
+        Piece {
             size: f32::from_bits(read(Span::OFFSET_SIZE)),
             weight: read(Span::OFFSET_WEIGHT),
             italic: read(Span::OFFSET_SLANT) != 0,

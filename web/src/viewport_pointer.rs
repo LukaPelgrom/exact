@@ -362,6 +362,7 @@ pub(crate) fn lower(plan: &mut exact_plan::Plan) -> Sheet {
         }
     }
 
+    let theme_tables = exact_plan_kernel_helpers::bridge::hold_theme_tables(plan);
     let mut lowered = BTreeMap::new();
     for (site, node) in plan.nodes.iter().enumerate() {
         for id in node.bindings.iter() {
@@ -391,6 +392,8 @@ pub(crate) fn lower(plan: &mut exact_plan::Plan) -> Sheet {
             lowered.insert(id.0, values[0].clone());
         }
     }
+
+    drop(theme_tables);
 
     let mut visibility = Vec::new();
     let mut hidden_sites = BTreeMap::<u32, [bool; 3]>::new();

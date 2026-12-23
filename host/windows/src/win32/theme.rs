@@ -1,7 +1,9 @@
 use super::{Input, Message, Sender, Targets, HWND};
 use std::sync::{atomic::Ordering, Weak};
 use windows::{
+    core::{factory, Interface, Result},
     Foundation::TypedEventHandler,
+    Win32::System::WinRT::IActivationFactory,
     UI::ViewManagement::{UIColorType, UISettings},
 };
 use windows_sys::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE};
@@ -11,6 +13,16 @@ pub(super) struct Watch(UISettings, i64);
 impl Drop for Watch {
     fn drop(&mut self) {
         let _ = self.0.RemoveColorValuesChanged(self.1);
+    }
+}
+
+/// `UISettings::new` caches its factory for the process, and the factory is
+/// freed when a window closes OLE. A second window would then call freed memory.
+pub(super) fn settings() -> Result<UISettings> {
+    unsafe {
+        factory::<UISettings, IActivationFactory>()?
+            .ActivateInstance()?
+            .cast()
     }
 }
 
@@ -25,7 +37,7 @@ fn update(settings: &UISettings, targets: &Targets) -> bool {
 }
 
 pub(super) unsafe fn watch(targets: Targets, tx: Weak<Sender<Message>>) -> Option<Watch> {
-    let settings = UISettings::new().ok()?;
+    let settings = settings().ok()?;
     let window = targets.clone();
     let changed = TypedEventHandler::<UISettings, _>::new(move |source, _| {
         if let (Some(settings), Some(tx)) = (source.as_ref(), tx.upgrade()) {
@@ -41,11 +53,12 @@ pub(super) unsafe fn watch(targets: Targets, tx: Weak<Sender<Message>>) -> Optio
     Some(Watch(settings, cookie?))
 }
 
-pub(super) unsafe fn title_bar(hwnd: HWND) {
+/// Windows draws a dark title bar only while this is set.
+pub(super) unsafe fn title_bar(hwnd: HWND, dark: bool) {
     DwmSetWindowAttribute(
         hwnd,
         DWMWA_USE_IMMERSIVE_DARK_MODE as u32,
-        (&1i32 as *const i32).cast(),
+        (&i32::from(dark) as *const i32).cast(),
         4,
     );
 }

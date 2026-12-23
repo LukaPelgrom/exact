@@ -66,6 +66,7 @@ impl DeviceText {
             for ink in labels {
                 self.fills(&quads[start..ink.at]);
                 target.PushAxisAlignedClip(&bounds(ink.bounds), D2D1_ANTIALIAS_MODE_ALIASED);
+                ink.dye(target)?;
                 ink.draw(target, &self.brush, 0, 0);
                 target.PopAxisAlignedClip();
                 target.SetTransform(&Matrix3x2::identity());

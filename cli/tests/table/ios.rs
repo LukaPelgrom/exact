@@ -1,5 +1,206 @@
 use super::{finding, finding_sites, run};
 
+const ACCOUNT_MANIFEST: &[u8] = include_bytes!("../../../contract/tests/fixtures/account/app.json");
+
+fn account_filter() -> String {
+    include_str!("../../../contract/tests/fixtures/account/app.contract")
+        .replace(
+            "component Notebook:",
+            "component Notebook:\n  state query = \" \"",
+        )
+        .replace(
+            "text profile.subject",
+            "text profile.subject filter=(query.trim())",
+        )
+}
+
+#[test]
+fn ios_locates_a_refused_filter_in_an_account_collection() {
+    let manifest = ACCOUNT_MANIFEST;
+    let source = account_filter();
+    let files = [("app.contract", source.as_bytes()), ("app.json", manifest)];
+    let (out, _) = run("exact check ios", &files);
+    let error = finding(&out, "style-binding.computed").expect("filter refusal");
+    let range = error.range.as_ref().unwrap();
+    assert_eq!(&source[range.start..range.end], "filter");
+    assert!(error.expected.as_deref().unwrap().contains("blur(4px)"));
+    let mixed = source.replace("column:", "column display=query:");
+    let (out, _) = run(
+        "exact check ios",
+        &[("app.contract", mixed.as_bytes()), ("app.json", manifest)],
+    );
+    let mut errors = out
+        .findings
+        .iter()
+        .filter(|f| f.actual.as_deref() == Some("style-binding.computed"));
+    for (name, example) in [("display", "display="), ("filter", "blur(4px)")] {
+        let finding = errors
+            .next()
+            .unwrap_or_else(|| panic!("{:?}", out.findings));
+        let range = finding.range.as_ref().unwrap();
+        assert_eq!(&mixed[range.start..range.end], name);
+        assert!(finding.expected.as_deref().unwrap().contains(example));
+        assert!(finding.message.contains(name));
+        assert!(!finding.message.contains("format-7"));
+    }
+    assert!(errors.next().is_none());
+    let mixed = source.replace(
+        "filter=(query.trim())",
+        "filter=(query.trim())\n        text \"Lake\" filter=\"contrast(1.5)\"",
+    );
+    let (out, _) = run(
+        "exact check ios",
+        &[("app.contract", mixed.as_bytes()), ("app.json", manifest)],
+    );
+    assert_eq!(out.findings.len(), 2, "{:?}", out.findings);
+    for (key, declaration) in [
+        ("style-binding.computed", "filter=(query.trim())"),
+        ("value.style.filter", r#"filter="contrast(1.5)""#),
+    ] {
+        let error = finding(&out, key).unwrap();
+        let range = error.range.as_ref().unwrap();
+        assert_eq!(range.start, mixed.find(declaration).unwrap());
+        assert_eq!(&mixed[range.start..range.end], "filter");
+        assert!(error.expected.as_deref().unwrap().contains("64px"));
+    }
+    let mixed = source.replace(
+        "filter=(query.trim())",
+        r#"filter=(query.trim())
+        text "Sky" background-image=(query.trim())
+        view color-scheme=(query.trim())
+        button "Sync" refresh=signIn"#,
+    );
+    let (out, _) = run(
+        "exact check ios",
+        &[("app.contract", mixed.as_bytes()), ("app.json", manifest)],
+    );
+    assert_eq!(out.findings.len(), 4, "{:?}", out.findings);
+    for (name, key, hint) in [
+        ("filter", "style-binding.computed", "blur(4px)"),
+        ("background-image", "value.style.background_image", "view"),
+        ("color-scheme", "style-binding.computed", "color-scheme="),
+        ("refresh", "handlers.refresh-target", "scroll"),
+    ] {
+        let error = out
+            .findings
+            .iter()
+            .find(|f| {
+                f.range
+                    .as_ref()
+                    .is_some_and(|r| &mixed[r.start..r.end] == name)
+            })
+            .unwrap_or_else(|| panic!("{name}: {:?}", out.findings));
+        assert_eq!(error.actual.as_deref(), Some(key));
+        assert!(
+            error.expected.as_deref().unwrap().contains(hint),
+            "{error:?}"
+        );
+        assert!(!error.message.contains("format-7"));
+    }
+    let fixed = source.replace(
+        "query.trim()",
+        r#"query.trim().isEmpty() ? "none" : "blur(4px)""#,
+    );
+    let (out, _) = run(
+        "exact check ios",
+        &[("app.contract", fixed.as_bytes()), ("app.json", manifest)],
+    );
+    assert_eq!(out.exit_code, 0, "{:?}", out.findings);
+}
+
+#[test]
+fn ios_locates_unsupported_overloads_styles_and_events_beside_an_account_filter() {
+    use exact_apple_tool::{build, Failure};
+
+    let source = account_filter()
+        .replace(
+            "column:",
+            r#"column id="status" intersect=signIn:
+      input id="query" value=query input=typeTitle aria-label="Colors" caret-color="AccentColor""#,
+        )
+        .replace(
+            "  action signIn:",
+            r#"  action typeTitle(v: string):
+    query = v
+  action signIn:
+    openURL("https://example.com/")
+    openURL("https://example.com/", "status")
+    setSelectionRange("query", 1, 3)
+    setSelectionRange("query", 1, 3, "backward")"#,
+        );
+    let files = [
+        ("app.contract", source.as_bytes()),
+        ("app.json", ACCOUNT_MANIFEST),
+    ];
+    let (checked, _) = run("exact check ios", &files);
+    let app = super::Scratch::new(&files);
+    let options = build::Options {
+        simulator: true,
+        development: false,
+        reference: false,
+    };
+    let error = build::build_app_from(options, "account", &app.0.join("app.contract")).unwrap_err();
+    let Failure::Admission(archive) = error else {
+        panic!("{error:?}");
+    };
+    for findings in [&checked.findings, &archive] {
+        assert_eq!(findings.len(), 5, "{findings:?}");
+        for (key, name) in [
+            ("command.openURL.reply", "openURL"),
+            ("command.setSelectionRange.direction", "setSelectionRange"),
+            ("style-binding.computed", "filter"),
+            ("style.caret_color", "caret-color"),
+            ("handlers.event.intersect", "intersect"),
+        ] {
+            let found = findings
+                .iter()
+                .find(|f| f.actual.as_deref() == Some(key))
+                .unwrap();
+            let range = found.range.as_ref().unwrap_or_else(|| panic!("{found:?}"));
+            assert_eq!(range.start, source.rfind(name).unwrap());
+            assert_eq!(&source[range.start..range.end], name);
+            assert!(found.related.is_empty());
+        }
+    }
+}
+
+#[test]
+fn ios_distinguishes_an_invalid_filter_from_an_unsupported_surface() {
+    let source = r##"component App:
+  state query = "none"
+  view:
+    column:
+      text "Lake" filter="contrast(1.5)"
+      text "Sea" background-color="light-dark(#ff0000, #000000)" filter="blur(4px)"
+      view color-scheme=(query.trim())
+"##;
+    let (out, _) = run("exact check ios", &[("app.contract", source.as_bytes())]);
+    assert_eq!(out.findings.len(), 3, "{:?}", out.findings);
+    let scheme = finding(&out, "style-binding.computed").unwrap();
+    assert_eq!(scheme.range.as_ref().unwrap().line, 7);
+    assert!(scheme
+        .expected
+        .as_deref()
+        .unwrap()
+        .contains("color-scheme="));
+    for (line, hint, wrong) in [(5, "64px", "wrapper"), (6, "wrapper", "64px")] {
+        let error = out
+            .findings
+            .iter()
+            .find(|err| err.range.as_ref().is_some_and(|range| range.line == line))
+            .unwrap();
+        assert_eq!(error.actual.as_deref(), Some("value.style.filter"));
+        let cause = if line == 5 {
+            "unsupported filter value"
+        } else {
+            "cannot draw this foreground blur"
+        };
+        assert!(error.message.contains(cause), "{error:?}");
+        let advice = error.expected.as_deref().unwrap();
+        assert!(advice.contains(hint) && !advice.contains(wrong), "{advice}");
+    }
+}
+
 #[test]
 fn ios_locates_a_refused_filter_and_accepts_the_suggested_blur() {
     let source = r#"component App:
@@ -37,16 +238,232 @@ fn ios_locates_a_refused_filter_and_accepts_the_suggested_blur() {
         let fixed = format!("{}{repair}\n", &refused[..range.start]);
         assert_eq!(check(&fixed).exit_code, 0);
     }
-    let mixed = check(&source.replace("column:", "column display=query:"));
-    assert_eq!(
-        finding_sites(&mixed, key),
-        [("app.contract", 4), ("app.contract", 5)]
+    check_filter_and_other_repair(
+        &source.replace("column:", "column display=query:"),
+        "display",
+        "display=",
     );
-    assert!(!finding(&mixed, key)
-        .unwrap()
-        .expected
-        .as_deref()
-        .is_some_and(|s| s.contains(repair)));
+    for condition in [
+        r#"query.trim().isEmpty() ? "none" : query.trim()"#,
+        r#"names.isEmpty() ? "none" : "blur(2px)""#,
+    ] {
+        let two = source.replace("  view:", "  state names: string[] = []\n  view:");
+        let out = check(&format!(
+            "{two}      if false:\n        text \"Peak\" filter=({condition})\n"
+        ));
+        assert_eq!(
+            finding_sites(&out, key),
+            [("app.contract", 6), ("app.contract", 8)]
+        );
+        assert!(finding(&out, key)
+            .unwrap()
+            .expected
+            .as_deref()
+            .unwrap()
+            .contains(repair));
+    }
+}
+
+#[test]
+fn ios_reports_the_open_scheme_and_filter_with_their_own_repairs() {
+    let source = r#"component App:
+  state query = "none"
+  state x = 1
+  view:
+    column:
+      if false:
+        text "Lake" color-scheme=(query.trim()) opacity=(x / 2)
+        text "Peak" filter=(query.trim())
+"#;
+    check_filter_and_other_repair(source, "color-scheme", "color-scheme=");
+}
+
+#[test]
+fn ios_keeps_a_sibling_paint_when_the_host_refuses_a_filter() {
+    let source = br#"component App:
+  state query = "none"
+  view:
+    column filter=(query.trim()):
+      view color-scheme=(query.trim())
+"#;
+    let (out, _) = run("exact check ios", &[("app.contract", source)]);
+    assert_eq!(
+        finding_sites(&out, "style-binding.computed"),
+        [("app.contract", 5)]
+    );
+    let paint = finding(&out, "style-binding.computed").unwrap();
+    assert!(paint.expected.as_deref().unwrap().contains("color-scheme="));
+    assert_eq!(out.findings.len(), 2, "{:?}", out.findings);
+}
+
+#[test]
+fn ios_suggests_a_literal_blur_only_on_a_surface_that_can_draw_it() {
+    let source = r##"component App:
+  state query = "none"
+  state names: string[] = []
+  view:
+    column:
+      text "Lake" background-color="#ff0000" filter=(query.trim())
+      text "Sea" filter=(query.trim())
+"##;
+    for condition in ["query.trim()", r#"names.isEmpty() ? "none" : "blur(2px)""#] {
+        let src = source.replace("query.trim()", condition);
+        let (out, _) = run("exact check ios", &[("app.contract", src.as_bytes())]);
+        let key = "value.style.filter";
+        assert_eq!(finding_sites(&out, key), [("app.contract", 6)]);
+        let computed = "style-binding.computed";
+        assert_eq!(finding_sites(&out, computed), [("app.contract", 7)]);
+        let advice = |key| finding(&out, key).unwrap().expected.as_deref().unwrap();
+        assert!(advice(key).contains("standalone"));
+        assert!(advice(computed).contains("blur(4px)"));
+    }
+}
+
+#[test]
+fn ios_keeps_filter_guidance_after_extracting_a_percentage_repair() {
+    let source = r#"component App:
+  state wide = false
+  state query = " "
+  view:
+    row(width=300):
+      column(width=wide ? "50%" : "33.333%", height=8)
+      text "Lake" filter=(query.trim())
+"#;
+    check_filter_and_other_repair(source, "width", "33.33%");
+}
+
+fn check_filter_and_other_repair(source: &str, other: &str, example: &str) {
+    let out = run("exact check ios", &[("app.contract", source.as_bytes())]).0;
+    let repairs: Vec<_> = out
+        .findings
+        .iter()
+        .filter(|f| f.actual.as_deref() == Some("style-binding.computed"))
+        .map(|f| {
+            let r = f.range.as_ref().unwrap();
+            (
+                &source[r.start..r.end],
+                f.expected.as_deref().unwrap_or_default(),
+            )
+        })
+        .collect();
+    assert_eq!(repairs.len(), 2, "{:?}", out.findings);
+    for (style, hint) in [(other, example), ("filter", "blur(4px)")] {
+        assert!(
+            repairs
+                .iter()
+                .any(|&(name, text)| name == style && text.contains(hint)),
+            "{repairs:?}"
+        );
+    }
+    assert!(finding(&out, "regions.style-binding.computed").is_none());
+}
+
+#[test]
+fn ios_does_not_suggest_literal_values_for_an_unsupported_style() {
+    let source = r##"component App:
+  state tint = "#112233"
+  state query = "none"
+  view:
+    column:
+      input type="text" aria-label="Filter" caret-color=(tint.trim())
+      text "Lake" filter=(query.trim())
+"##;
+    let out = run("exact check ios", &[("app.contract", source.as_bytes())]).0;
+    assert_eq!(out.findings.len(), 2, "{:?}", out.findings);
+    assert_eq!(
+        finding_sites(&out, "style.caret_color"),
+        [("app.contract", 6)]
+    );
+    assert_eq!(
+        finding_sites(&out, "style-binding.computed"),
+        [("app.contract", 7)]
+    );
+}
+
+#[test]
+fn ios_does_not_offer_a_literal_paint_for_a_canvas_refusal() {
+    let source = br#"component App:
+  state query = "none"
+  view:
+    column:
+      text "Lake" filter=(query.trim())
+      canvas surface=rectangle(2) width=100 height=100
+      view background-image=(query.trim())
+"#;
+    let (out, _) = run(
+        "exact check ios",
+        &[("app.contract", source), ("data/Cargo.toml", b"")],
+    );
+    assert_eq!(
+        finding_sites(&out, "host.ios.node.3.style.background_image"),
+        [("app.contract", 7)]
+    );
+    assert_eq!(
+        finding_sites(&out, "style-binding.computed"),
+        [("app.contract", 5)]
+    );
+    assert_eq!(out.findings.len(), 2, "{:?}", out.findings);
+}
+
+#[test]
+fn ios_keeps_independent_paint_repairs_at_their_own_sites() {
+    let check = |styles: &str| {
+        let source = format!(
+            r#"component App:
+  state query = "none"
+  view:
+    column:
+      text "Lake" filter=(query.trim())
+      {styles}
+"#
+        );
+        run("exact check ios", &[("app.contract", source.as_bytes())]).0
+    };
+    let computed = "style-binding.computed";
+    let image = r#"background-image=(query.trim())"#;
+    let scheme = "color-scheme=(query.trim())";
+    for (first, second, key) in [
+        (
+            format!(r#"text "Sky" {image}"#),
+            format!("view {image}"),
+            "value.style.background_image",
+        ),
+        (
+            "view rotate=(query.trim())".into(),
+            format!("view {scheme}"),
+            "value.style.rotate",
+        ),
+        (
+            "view transform-origin=(query.trim())".into(),
+            format!("view {scheme}"),
+            "value.style.transform_origin",
+        ),
+    ] {
+        let out = check(&format!("{first}\n      {second}"));
+        assert_eq!(finding_sites(&out, key), [("app.contract", 6)]);
+        let lines: Vec<_> = out
+            .findings
+            .iter()
+            .filter(|f| f.actual.as_deref() == Some(computed))
+            .map(|f| f.range.as_ref().unwrap().line)
+            .collect();
+        assert_eq!(lines, [5, 7], "{key}");
+    }
+    let mixed = check(&format!("view display=(query.trim())\n      view {scheme}"));
+    assert_eq!(mixed.findings.len(), 3, "{:?}", mixed.findings);
+    for (line, hint) in [(5, "blur(4px)"), (6, "display="), (7, "color-scheme=")] {
+        let error = mixed
+            .findings
+            .iter()
+            .find(|f| f.range.as_ref().is_some_and(|r| r.line == line))
+            .unwrap_or_else(|| panic!("line {line}: {:?}", mixed.findings));
+        assert_eq!(error.actual.as_deref(), Some(computed));
+        assert!(
+            error.expected.as_deref().unwrap().contains(hint),
+            "{error:?}"
+        );
+        assert!(error.related.is_empty());
+    }
 }
 
 #[test]
@@ -149,6 +566,61 @@ fn intersect_refusal_points_to_an_admitted_list_edge() {
     for repair in [fixed.as_str(), offsets] {
         let (ios, _) = run("exact check ios", &[("app.contract", repair.as_bytes())]);
         assert_eq!(ios.exit_code, 0, "{:?}", ios.findings);
+    }
+}
+
+#[test]
+fn a_filter_and_a_missing_module_keep_their_own_declarations() {
+    use exact_apple_tool::{build, Failure};
+
+    let source = r#"use PhotoAsset, pickMedia as attach from "@exact/photos"
+component App:
+  state query = "none"
+  mutation saved as shape PhotoAsset[]
+  action record:
+    send saved = attach()
+  action repeatRecord:
+    send saved = attach()
+  view:
+    column:
+      text "Lake" filter=(query.trim())
+      button "Record" press=record
+      button "Again" press=repeatRecord
+"#;
+    let manifest = br#"{"app":{"id":"org.exact.test","name":"Test"},"packages":["@exact/photos"]}"#;
+    let app = super::Scratch::new(&[("app.contract", source.as_bytes()), ("app.json", manifest)]);
+    let options = build::Options {
+        simulator: true,
+        development: false,
+        reference: false,
+    };
+    let error =
+        build::build_app_from(options, "recorder", &app.0.join("app.contract")).unwrap_err();
+    let Failure::Admission(findings) = error else {
+        panic!("{error:?}");
+    };
+    for (key, name) in [
+        ("style-binding.computed", "filter"),
+        ("modules.send", "attach"),
+        ("send.modules", "attach"),
+        ("completion.modules", "attach"),
+    ] {
+        let mut matching = findings.iter().filter(|f| f.actual.as_deref() == Some(key));
+        let first = matching
+            .next()
+            .unwrap_or_else(|| panic!("{key}: {findings:?}"));
+        assert!(matching.next().is_none(), "{key}: {findings:?}");
+        let sites: Vec<_> = first
+            .range
+            .iter()
+            .chain(first.related.iter().map(|r| &r.range))
+            .map(|r| (r.line, &source[r.start..r.end]))
+            .collect();
+        if name == "filter" {
+            assert_eq!(sites, [(11, name)]);
+        } else {
+            assert_eq!(sites, [(6, name), (8, name)], "{key}");
+        }
     }
 }
 

@@ -1226,6 +1226,7 @@ compile_host() {
         "$stage/classes/exact/android/MotionPreferenceStubKt.class" \
         "$stage/classes/exact/android/MaterialBackdropStubKt.class" \
         "$stage/classes/exact/android/ChildOrderStubKt.class" \
+        "$stage/classes/exact/android/ExactControlsStubKt.class" \
         "$stage/classes/exact/android/InputEditTextStubKt.class" \
         "$stage/classes/exact/android/GrowingFieldStubKt.class"
     (cd "$stage/classes" && zip -q -r "$stage/app-classes.jar" .)

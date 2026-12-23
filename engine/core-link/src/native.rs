@@ -6,16 +6,38 @@ use exact_plan::{
     EventKind::{Compositionend, Scrolldragstart},
     Plan,
 };
-use std::{collections::BTreeSet, fmt::Write};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fmt::Write,
+};
+
+/// A Rust expression for the plan's runtime links. Matching the complete
+/// wire body prevents a different plan's operand from selecting stale code.
+pub fn emit(p: &Plan) -> Result<String, String> {
+    emit_current(p, false, false, false)
+}
+
+/// Emit product-scoped runtime links for a host whose scene catalogue carries
+/// image nodes and sources (`exact_canvas_images`), even when the build tool
+/// itself is compiled without that cfg.
+pub fn emit_images(p: &Plan) -> Result<String, String> {
+    emit_current(p, true, false, false)
+}
+
+/// Emit product-scoped Tier-2 runtime links selecting `driver_*_tier2` for `p`'s exact
+/// solver set (`LLP 1236.000` D1, `P9`, `P18`).
+pub fn emit_tier2(p: &Plan) -> Result<String, String> {
+    emit_current(p, false, true, false)
+}
+
+/// Emit product-scoped Tier-2 runtime links with image nodes enabled (`LLP 1236.000` D1).
+pub fn emit_images_tier2(p: &Plan) -> Result<String, String> {
+    emit_current(p, true, true, false)
+}
 
 // The Android build uses the general emitters. Its compiled configuration
 // selects the canvas tables. An explicit terminal or Apple target takes precedence.
-pub(super) fn emit_current(
-    p: &Plan,
-    images: bool,
-    tier2: bool,
-    development: bool,
-) -> Result<String, String> {
+fn emit_current(p: &Plan, images: bool, tier2: bool, development: bool) -> Result<String, String> {
     let canvas = (cfg!(exact_native)
         && AdmissionHost::CURRENT.presenter() == AdmissionHost::AndroidCanvas)
         .then_some(NativeTarget {
@@ -101,7 +123,8 @@ pub fn admit_appkit(p: &Plan, images: bool, native: bool, scene: bool) -> Result
         scene_admission: native.then_some(scene),
         host: AdmissionHost::AppKit,
     });
-    link_product::<false>(p, false, images, false, target, true, true, &mut Vec::new()).map(drop)
+    let mut sites = ProductGaps::default();
+    link_product::<false>(p, false, images, false, target, true, true, &mut sites).map(drop)
 }
 
 /// Return the generated links and their property mask for archive selection.
@@ -112,7 +135,7 @@ pub fn emit_apple_with_sites(
     host: AdmissionHost,
     scene_admission: Option<bool>,
     dev: bool,
-    gaps: &mut Vec<AdmissionSite>,
+    gaps: &mut ProductGaps,
 ) -> Result<(String, u32), String> {
     let target = Some(NativeTarget {
         host,
@@ -310,19 +333,20 @@ pub(super) fn app_manifest(path: &std::path::Path) -> Result<serde_json::Value, 
 
 /// Use the archive's iOS column and literal colours even on macOS (P13).
 pub fn admit_ios(plan: &Plan, with_images: bool) -> Result<Admission, String> {
-    admit_ios_with_sites(plan, with_images, false, &mut Vec::new())
+    admit_ios_with_sites(plan, with_images, false, &mut ProductGaps::default())
 }
 
 /// The account archive opens its engine with the account door's sources (LLP 1172.026.006 §8).
 pub fn admit_ios_account(plan: &Plan) -> Result<Admission, String> {
-    admit_ios_with_sites(plan, super::plan_uses_images(plan), true, &mut Vec::new())
+    let images = super::plan_uses_images(plan);
+    admit_ios_with_sites(plan, images, true, &mut ProductGaps::default())
 }
 
 pub fn admit_ios_with_sites(
     plan: &Plan,
     with_images: bool,
     account: bool,
-    sites: &mut Vec<AdmissionSite>,
+    sites: &mut ProductGaps,
 ) -> Result<Admission, String> {
     let mut links = DYNAMIC_LITERAL_COLOURS.in_column(StyleColumn::Ios);
     if account {
@@ -337,31 +361,28 @@ pub(super) fn admit_product(
     target: AdmissionHost,
     mut links: super::Links,
     with_images: bool,
-    sites: &mut Vec<AdmissionSite>,
+    sites: &mut ProductGaps,
 ) -> Result<(Admission, u32), String> {
-    sites.clear();
+    *sites = ProductGaps::default();
     let host = target.presenter();
     let providers = provider_mask(host, plan);
     links.property_mask |= providers;
     if with_images {
         links.property_mask |= exact_core_plan::IMAGES;
     }
-    let uikit = host == AdmissionHost::UIKit;
-    let mut computed = Vec::new();
+    let mut reported = Reports::new();
     let admission = links.admit_on(target, plan, |site, key| {
-        if uikit && key == "style-binding.computed" {
-            computed.push(site);
+        if host == AdmissionHost::UIKit {
+            let (count, sites) = reported.entry(key.into()).or_default();
+            *count += 1;
+            sites.insert(site);
         }
     })?;
-    // A partial set of paint sites would hide the other admission findings.
-    if uikit && admission.missing.len() == 1 {
-        if let Some(repair) = admission
-            .missing
-            .get("style-binding.computed")
-            .and_then(|&count| uikit_filter_repair(plan, count, &computed))
-        {
-            *sites = computed;
-            return Err(paint_message(StyleId::Filter.name(), &repair));
+    reported.retain(|key, _| admission.missing.contains_key(key));
+    if refused_filter(plan, |key| reported.get(key).map(|(_, sites)| sites)) {
+        sites.collect(plan, &admission.missing, reported);
+        if sites.other.is_empty() {
+            return Err(paint_refusal(plan, &sites.paint).0);
         }
     }
     exact_core_plan::require_supported::<{ u32::MAX }>(&admission)?;
@@ -377,7 +398,7 @@ pub(super) fn emit_for(
     colours: bool,
     dev: bool,
 ) -> Result<(String, bool), String> {
-    let mut sites = Vec::new();
+    let mut sites = ProductGaps::default();
     link_product::<true>(p, term, images, tier2, target, colours, dev, &mut sites)
         .map(|(src, data, _)| (src, data))
 }
@@ -397,16 +418,54 @@ pub(super) fn supports_open_paint(
             )
 }
 
-pub const UIKIT_PAINT_REPAIR: &str = r#"Choose supported literal values in every branch. For example, use color-scheme=(scheme == "dark" ? "dark" : "light")."#;
-pub const UIKIT_FILTER_REPAIR: &str = r#"Choose none or a literal blur between 0px and 64px. Use a string in scope, as in filter=(query.trim().isEmpty() ? "none" : "blur(4px)")."#;
+pub const COMPUTED: &str = "style-binding.computed";
+pub const FILTER_VALUE: &str = "value.style.filter";
+pub type PaintGap = (&'static str, AdmissionSite);
 
-fn paint_binding(p: &Plan, site: AdmissionSite) -> Option<BindingsRow> {
-    use AdmissionSite::{Binding, NodeBinding};
-    match site {
-        Binding(id) | NodeBinding(_, id) => Some(p.binding(id)),
-        _ => None,
+#[derive(Default)]
+pub struct ProductGaps {
+    pub paint: Vec<PaintGap>,
+    pub other: Vec<(String, Option<AdmissionSite>)>,
+}
+
+// The census counts each call. One Send site can locate several calls of the same module.
+type Reports = BTreeMap<String, (usize, BTreeSet<AdmissionSite>)>;
+
+pub fn refused_filter<'a>(
+    plan: &Plan,
+    sites: impl Fn(&str) -> Option<&'a BTreeSet<AdmissionSite>>,
+) -> bool {
+    sites(FILTER_VALUE).is_some()
+        || sites(COMPUTED).is_some_and(|group| {
+            group
+                .iter()
+                .any(|s| s.binding(plan).is_some_and(|b| b.is_style(StyleId::Filter)))
+        })
+}
+
+impl ProductGaps {
+    fn collect(&mut self, plan: &Plan, missing: &exact_core_plan::Counts, mut reported: Reports) {
+        for (key, &count) in missing {
+            let (covered, sites) = reported.remove(key).unwrap_or_default();
+            if covered < count {
+                self.other.push((key.clone(), None));
+            }
+            let style = [COMPUTED, FILTER_VALUE].into_iter().find(|&k| k == key);
+            for site in sites {
+                match style.filter(|_| site.binding(plan).and_then(|b| b.style_id()).is_some()) {
+                    Some(cause) => self.paint.push((cause, site)),
+                    None => self.other.push((key.clone(), Some(site))),
+                }
+            }
+        }
+        self.paint.extend(unlinked_uikit_paint(plan, missing));
+        self.paint.sort_unstable();
+        self.paint.dedup();
     }
 }
+
+pub const UIKIT_PAINT_REPAIR: &str = r#"Choose supported literal values in every branch. For example, use color-scheme=(scheme == "dark" ? "dark" : "light")."#;
+pub const UIKIT_FILTER_REPAIR: &str = r#"Choose none or a literal blur between 0px and 64px. Use a string in scope, as in filter=(query.trim().isEmpty() ? "none" : "blur(4px)")."#;
 
 /// A grouped diagnostic can suggest a blur only if it covers filters alone.
 pub fn uikit_filter_repair<'a>(
@@ -417,33 +476,80 @@ pub fn uikit_filter_repair<'a>(
     let mut sites = sites.into_iter();
     (count > 0
         && sites.len() == count
-        && sites.all(|&site| paint_binding(p, site).is_some_and(|b| b.is_style(StyleId::Filter))))
+        && sites.all(|&site| site.binding(p).is_some_and(|b| b.is_style(StyleId::Filter))))
     .then(|| UIKIT_FILTER_REPAIR.into())
+}
+
+/// A filter refusal can stop emission before it reports other open paints.
+/// Use the archive's literal parser. A metric or a linked declaration
+/// already has a literal value, and a rejected style needs its own repair.
+pub fn unlinked_uikit_paint<'a>(
+    p: &'a Plan,
+    missing: &'a exact_core_plan::Counts,
+) -> impl Iterator<Item = PaintGap> + 'a {
+    let forms = exact_core_plan::guarded_forms::<{ super::STYLE_CHOICES }>;
+    p.bindings.iter().enumerate().filter_map(move |(index, b)| {
+        let id = b.style_id()?;
+        let field = exact_core_plan::paint::field(id.name());
+        if id == StyleId::Filter
+            || (field.is_none() && id != StyleId::PlaceholderColor)
+            || supports_open_paint(AdmissionHost::UIKit, id, field)
+            || super::literal_value(p, &b).is_some()
+            || missing.contains_key(&format!("style.{}", id.name()))
+            || forms(p, &b, super::style::ios_literal).is_some()
+        {
+            return None;
+        }
+        Some((COMPUTED, AdmissionSite::Binding(BindingsId(index as u32))))
+    })
 }
 
 pub fn uikit_paint_repair(binding: &BindingsRow) -> &'static str {
     match binding.style_id() {
         Some(StyleId::Filter) => UIKIT_FILTER_REPAIR,
+        Some(StyleId::Display) => {
+            r#"Choose a supported display value in each branch, as in display=(visible ? "flex" : "none")."#
+        }
+        Some(id) if !is_paint(id) => "Use a supported literal for this style in each branch.",
         _ => UIKIT_PAINT_REPAIR,
     }
 }
 
-pub(super) fn paint_refusal(p: &Plan, gaps: &[AdmissionSite]) -> String {
-    let mut bindings = gaps.iter().filter_map(|&site| paint_binding(p, site));
-    let fields: BTreeSet<_> = bindings
-        .clone()
-        .filter_map(|binding| binding.style_id())
-        .map(|style| style.name().replace('_', "-"))
-        .collect();
-    let repair = match bindings.next() {
-        Some(first) if fields.len() == 1 => uikit_paint_repair(&first),
-        _ => "Choose supported literal values in every branch.",
-    };
-    paint_message(&fields.into_iter().collect::<Vec<_>>().join(", "), repair)
+fn is_paint(id: StyleId) -> bool {
+    id == StyleId::PlaceholderColor || exact_core_plan::paint::field(id.name()).is_some()
 }
 
-fn paint_message(fields: &str, repair: &str) -> String {
-    format!("The specialized iOS product has no paint reader for {fields}. {repair}")
+pub fn paint_refusal(p: &Plan, gaps: &[PaintGap]) -> (String, &'static str) {
+    use AdmissionSite::NodeBinding;
+    if gaps
+        .iter()
+        .any(|g| matches!(g, &(FILTER_VALUE, NodeBinding(..))))
+    {
+        let hint = "Apply filter to a standalone text label or image. Move the background and border to a wrapper.";
+        let message = format!("UIKit cannot draw this foreground blur ({FILTER_VALUE}). {hint}");
+        return (message, hint);
+    }
+    if !gaps.is_empty() && gaps.iter().all(|(key, _)| *key == FILTER_VALUE) {
+        let message = format!("UIKit received an unsupported filter value. {UIKIT_FILTER_REPAIR}");
+        return (message, UIKIT_FILTER_REPAIR);
+    }
+    let fields = gaps
+        .iter()
+        .filter_map(|(_, site)| site.binding(p)?.style_id());
+    let paint = fields.clone().all(is_paint);
+    let fields: BTreeSet<_> = fields.map(|id| id.name().replace('_', "-")).collect();
+    let repair = match gaps.first().and_then(|(_, site)| site.binding(p)) {
+        Some(b) if fields.len() == 1 => uikit_paint_repair(&b),
+        _ => "Choose supported literal values in every branch.",
+    };
+    let fields = fields.into_iter().collect::<Vec<_>>().join(", ");
+    let problem = if paint {
+        "has no paint reader for"
+    } else {
+        "cannot evaluate"
+    };
+    let message = format!("The specialized iOS product {problem} {fields}. {repair}");
+    (message, repair)
 }
 
 #[path = "android_interactive.rs"]

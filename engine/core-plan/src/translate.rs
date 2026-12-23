@@ -4,7 +4,7 @@ use crate::{
     inspect,
     paint::{PaintField, PaintValue},
     support::{Field, Lower},
-    AdmissionHost, Declaration, Links, RegionLinks, StyleColumn, STYLE_MASK,
+    AdmissionHost, BindingKey, Declaration, Links, RegionLinks, StyleColumn, STYLE_MASK,
 };
 use alloc::{format, string::String, vec, vec::Vec};
 use exact_core::style_ir::literal as styles;
@@ -328,28 +328,6 @@ pub fn names_text_style(p: &Plan, b: &BindingsRow, links: Links) -> bool {
     }
 }
 
-/// Whether a declaration changes how text measures: spacing, clamping, wrapping or
-/// overflow, which only a session's typography rows carry.
-fn measures_text(b: &BindingsRow) -> bool {
-    use StylePropId as P;
-    b.kind == BindingKind::Style
-        && matches!(
-            crate::support::binding(b.kind, b.id).and_then(|rule| rule.style()),
-            Some(
-                P::LETTER_SPACING
-                    | P::LINE_CLAMP
-                    | P::WHITE_SPACE
-                    | P::TEXT_OVERFLOW
-                    | P::OVERFLOW_WRAP
-                    | P::HYPHENS
-                    | P::TEXT_WRAP_STYLE
-                    | P::TEXT_BOX_TRIM
-                    | P::TEXT_BOX_EDGE
-                    | P::TEXT_TRANSFORM
-            )
-        )
-}
-
 pub(super) fn with_support(
     p: &Plan,
     space: Constraints,
@@ -379,8 +357,12 @@ pub(super) fn with_support(
             Some(StyleValue::GridColumns(_)) => "a grid template",
             Some(StyleValue::Inset(_)) => "a safe-area inset",
             Some(StyleValue::Math(_)) => "a calculated length",
-            // The program below measures text with no typography rows.
-            _ if measures_text(&b) => "measurement typography",
+            // Standalone translation also lacks the session's text transformation.
+            _ if crate::style_selection::typography_style(&b)
+                || b.is_style(crate::vocab::StyleId::TextTransform) =>
+            {
+                "measurement typography"
+            }
             _ => continue,
         };
         return Err(format!("{resource} requires a Contract session; use boot"));

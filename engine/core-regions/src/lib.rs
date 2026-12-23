@@ -268,7 +268,7 @@ impl Scope for ComponentFrame<'_> {
                     }
                     return Ok(Some(value.clone()));
                 }
-                if depth >= 64 {
+                if depth >= exact_core_eval::MAX_CALL_DEPTH {
                     return Err(Trap::CallDepth { pc });
                 }
                 let prior = self.outer.reads().map(core::mem::take);

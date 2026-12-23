@@ -191,6 +191,10 @@ impl ResourceKey {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "kebab-case")]
 pub enum TypeRef {
+    /// A Contract identifier with a string carrier on the wire.
+    Id {
+        entity: String,
+    },
     Unit,
     Bool,
     Int {
@@ -1230,6 +1234,14 @@ fn validate_type_ref(
         }
         TypeRef::Option { inner } => validate_type_ref(inner, known, path, errors),
         TypeRef::List { item, .. } => validate_type_ref(item, known, path, errors),
+        TypeRef::Id { entity } if !is_ident(entity) => {
+            errors.push(SchemaError {
+                code: "module.schema.invalid-id",
+                path: path(),
+                message: format!("invalid Id entity {entity:?}"),
+                fix: "use an identifier as the Id entity".into(),
+            });
+        }
         TypeRef::Named { name } if !known.contains(name.as_str()) => {
             errors.push(SchemaError {
                 code: "module.schema.unknown-type",
@@ -1249,7 +1261,8 @@ fn is_slug(s: &str) -> bool {
         && s.as_bytes()[0].is_ascii_lowercase()
 }
 
-fn is_ident(s: &str) -> bool {
+/// A module identifier starts with an ASCII letter and continues with letters, digits or underscores.
+pub fn is_ident(s: &str) -> bool {
     !s.is_empty()
         && s.as_bytes()[0].is_ascii_alphabetic()
         && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')

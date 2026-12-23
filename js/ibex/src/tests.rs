@@ -871,6 +871,28 @@ fn adding_a_number_keeps_unpaired_surrogates() {
     );
 }
 
+/// Spreading a string and grouping its characters keep an unpaired surrogate, as `for...of`
+/// does (https://tc39.es/ecma262/#sec-%stringiteratorprototype%.next).
+#[test]
+fn spreading_a_string_keeps_unpaired_surrogates() {
+    assert_eq!(
+        text_result(
+            r#"
+            export function answer() {
+                const text = "\uD83Dx\uDE00\uD83D\uDE00";
+                const units = (list) => list.map((c) => c.codePointAt(0).toString(16)).join(",");
+                const iterated = [];
+                for (const c of text) iterated.push(c);
+                const spread = ((...list) => list)(...text);
+                const grouped = Object.keys(Object.groupBy(text, (c) => c));
+                return [iterated, [...text], spread, grouped].map(units).join(" ");
+            }
+            "#
+        ),
+        "d83d,78,de00,1f600 d83d,78,de00,1f600 d83d,78,de00,1f600 d83d,78,de00,1f600"
+    );
+}
+
 /// A collection constructor adds its entries through the subclass's own `set` or `add`
 /// (https://tc39.es/ecma262/#sec-map-iterable).
 #[test]

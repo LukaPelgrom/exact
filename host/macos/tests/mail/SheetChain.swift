@@ -38,6 +38,14 @@ extension ExactMacAppDelegate {
       factor = value
       until(action) { host.pageZoom.factor == value }
     }
+    var sheetReading: [CGFloat] {
+      [
+        child.safeAreaInsets.top, pane.safeAreaInsets.top, host.windowInsets.top,
+        options.screen.map { options.frame.maxY - $0.frame.maxY } ?? -1,
+        options.frame.maxY - window.convertToScreen(host.convert(host.bounds, to: nil)).maxY,
+        pane.convert(pane.bounds, to: nil).height,
+      ]
+    }
     func checkScroll() {
       var last = ""
       until("nested list at \(factor) with child insets \(child.safeAreaInsets)") {
@@ -82,7 +90,8 @@ extension ExactMacAppDelegate {
           windowNumber: options.windowNumber, context: nil, eventNumber: 1, clickCount: 1,
           pressure: 1)!
       }
-      let displayed = [child.safeAreaInsets.top, pane.safeAreaInsets.top, host.windowInsets.top]
+      let displayed =
+        sheetReading
         .map { String(Int($0.rounded())) }.joined(separator: ",")
       hit.mouseDown(with: mouse(.leftMouseDown))
       hit.mouseUp(with: mouse(.leftMouseUp))
@@ -106,14 +115,12 @@ extension ExactMacAppDelegate {
         else { return false }
         let top = max(
           0, child.convert(child.bounds, to: nil).maxY - options.contentLayoutRect.maxY)
-        let expected = [
-          child.safeAreaInsets.top, pane.safeAreaInsets.top, host.windowInsets.top,
-          child.safeAreaInsets.top, top, options.screen?.safeAreaInsets.top ?? -1,
-          options.frame.maxY
-            - paneWindow.convertToScreen(pane.convert(pane.bounds, to: nil)).maxY,
-          options.frame.maxY - window.convertToScreen(host.convert(host.bounds, to: nil)).maxY,
-        ]
-        .map { String(Int($0.rounded())) }.joined(separator: ",")
+        let expected =
+          (sheetReading + [
+            child.safeAreaInsets.top, top, options.screen?.safeAreaInsets.top ?? -1,
+            options.frame.maxY
+              - paneWindow.convertToScreen(pane.convert(pane.bounds, to: nil)).maxY,
+          ]).map { String(Int($0.rounded())) }.joined(separator: ",")
         let actual = find("nested-chain").flatMap { host.snapshot?.text($0) } ?? "missing"
         let documentTop = host.windowInsets.top / factor
         if actual == expected && abs(CGFloat(local.height) - localTop) < 0.02
@@ -142,6 +149,20 @@ extension ExactMacAppDelegate {
     }
     checkChain()
     zoom("larger", 1.25)
+    let start = window.frame.origin
+    checkChain { window.setFrameOrigin(NSPoint(x: start.x, y: start.y - 29)) }
+    precondition(window.frame.origin != start)
+    checkChain { window.setFrameOrigin(start) }
+    until("restore document") { window.frame.origin == start }
+
+    // Moving the document and resizing the immediate presenter are independent.
+    let size = pane.bounds.size
+    checkChain {
+      paneWindow.setContentSize(NSSize(width: size.width, height: size.height - 53))
+    }
+    until("shrink presenter") { pane.bounds.height < size.height }
+    checkChain { paneWindow.setContentSize(size) }
+    until("restore presenter") { pane.bounds.size == size }
     let local = child.additionalSafeAreaInsets
     var changed = local
     checkChain {

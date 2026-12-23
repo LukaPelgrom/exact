@@ -672,12 +672,9 @@ pub(super) struct TestState {
     pub(super) policy_scans: core::cell::Cell<u32>,
     pub(super) seed: Seed,
     pub(super) check: Option<(usize, Vec<String>)>,
-    /// Entries inspected for input coverage or a controller allocation.
+    /// Entries inspected for a controller allocation.
     #[cfg(not(exact_native))]
     pub(super) entries_read: core::cell::Cell<u64>,
-    /// The route declarations that coverage has read.
-    #[cfg(not(exact_native))]
-    pub(super) declarations_read: core::cell::Cell<u64>,
     /// As `check`, of each scroll's coverage.
     pub(super) coverage: core::cell::RefCell<Option<(usize, Vec<String>)>>,
 }

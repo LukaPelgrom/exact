@@ -421,6 +421,10 @@ where
         if self.slider_key(name, held, repeat)? {
             return Ok(self.after());
         }
+        #[cfg(feature = "toggles")]
+        if self.choice_key(name, held)? {
+            return Ok(self.after());
+        }
         let back = name == "BrowserBack" || (name == "ArrowLeft" && held.alt && !held.control);
         if (back || name == "Escape") && self.menu_back(repeat) {
             return Ok(self.after());
@@ -466,6 +470,10 @@ where
             let line = font::LINE as f32;
             match name {
                 "ArrowDown" => self.scroll_by(|_| line),
+                #[cfg(feature = "pointing")]
+                "ArrowRight" => self.pan_by(line),
+                #[cfg(feature = "pointing")]
+                "ArrowLeft" => self.pan_by(-line),
                 "ArrowUp" => self.scroll_by(|_| -line),
                 "PageDown" => self.scroll_by(|port| (port - line).max(line)),
                 "PageUp" => self.scroll_by(|port| -(port - line).max(line)),

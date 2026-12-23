@@ -23,7 +23,6 @@ pub(super) struct TreeBuilder<'a> {
     children_by_parent: HashMap<(Option<NodesId>, Option<ArmsId>), Rc<[ChildItem]>>,
     slots_by_owner: HashMap<ArmsId, Vec<SlotsId>>,
     each_by_parent: Vec<Option<RegionsId>>,
-    theme_tables: HashMap<u32, exact_kernel_style::style::theme::Table>,
 }
 
 #[derive(Clone, Copy)]
@@ -100,7 +99,6 @@ impl<'a> TreeBuilder<'a> {
             children_by_parent,
             slots_by_owner,
             each_by_parent,
-            theme_tables: HashMap::new(),
         }
     }
 
@@ -111,6 +109,7 @@ impl<'a> TreeBuilder<'a> {
     }
 
     pub(super) fn build_roots(&mut self) {
+        let _theme_tables = bridge::hold_theme_tables(self.plan);
         let mut frames = Vec::new();
         let children = self.collect_children(None, None, &mut frames, 0);
         for root in children {
@@ -307,12 +306,7 @@ impl<'a> TreeBuilder<'a> {
 
         let prev_tuple = bridge::set_tuple(tuple);
         let _theme_scope = (!self.plan.theme.is_empty()).then(|| {
-            let plan = self.plan;
-            let table = self
-                .theme_tables
-                .entry(tuple)
-                .or_insert_with(|| bridge::theme_table_at(plan, tuple));
-            exact_kernel_style::style::theme::bind(table)
+            exact_kernel_style::style::theme::bind(&bridge::theme_table_at(self.plan, tuple))
         });
 
         let mut style_patch = StyleProps::default();

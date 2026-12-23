@@ -115,6 +115,7 @@ row_hooks! {
     window_margin: (bool, Option<crate::events::reach::EdgeMargin>) = (false, None),
     contained_reach: bool = true,
     row_input: bool = true,
+    file_input: bool = false,
     unbound_multi_input: bool = false,
     settle_cancelled_input: bool = false,
     text_input: bool = false,

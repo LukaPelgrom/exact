@@ -72,7 +72,7 @@ fn accessory_window(worker: bool) {
     std::fs::write(
         app.path().join("app.json"),
         serde_json::json!({
-            "app":{"name":name,"id":"org.example.accessory"},
+            "lang":"ja", "app":{"name":name,"id":"org.example.accessory"},
             "host":{"macos":{"activationPolicy":"accessory", "workerEngine":worker,
                 "window":{"keepRunning":true}}}
         })
@@ -425,6 +425,41 @@ fn links_select_window_support_only_when_the_target_can_open_a_window() {
             "{shortcut}"
         );
     }
+}
+
+#[test]
+fn only_a_japanese_app_or_the_shared_host_links_menu_titles() {
+    use exact_macos::{
+        build::{emit_links, select_for_plan},
+        plist::render_info_plist,
+        select::dynamic_dev_selection,
+        MacosAppConfig, DEFAULT_MIN_OS,
+    };
+    let plan = contract::compile("component App:\n  view:\n    text \"Hi\"\n").unwrap();
+    let mut config = MacosAppConfig::defaults_for("Titles");
+    for (lang, linked) in [("en", false), ("fr", false), ("ja", true), ("ja-JP", true)] {
+        config.lang = lang.to_owned();
+        let (_, links) = emit_links(&select_for_plan(&plan, &config, true));
+        assert_eq!(links.contains("ExactMenuTitles"), linked, "{lang}");
+        let plist = render_info_plist(&config).unwrap();
+        assert_eq!(plist.contains("<string>編集</string>"), linked, "{lang}");
+        assert!(plist.contains(&format!("<string>{lang}</string>")));
+    }
+    let shared = dynamic_dev_selection(DEFAULT_MIN_OS);
+    assert!(emit_links(&shared).1.contains("ExactMenuTitles"));
+}
+
+#[test]
+#[ignore = "reads Japanese standard menus across two offscreen AppKit windows"]
+fn a_japanese_app_keeps_one_edit_menu_across_windows() {
+    let ws = workspace_root();
+    let _home = exercise_window(
+        &ws.join("host/macos/tests/menus/localized"),
+        &ws.join("target/macos-localized-menus"),
+        "LocalMenus",
+        include_str!("localized/LocalizedMenu.swift"),
+        false,
+    );
 }
 
 #[test]

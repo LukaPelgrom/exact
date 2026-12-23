@@ -1005,6 +1005,60 @@ private fun checkInputInk(context: Context, errors: MutableList<String>) {
     editor.clearFocus()
     editor.isCursorVisible = true
 
+    // Change alignment on the same editor. The hint uses a separate Android layout.
+    fun checkAlignment(align: Int, value: String, traits: Int = 0) {
+        node.text = value
+        node.textAlign = align
+        val edit = layout(FieldHints(traits, 0, left = 24f, right = 8f), 64f)
+        if (node.isFieldMultiline) check(edit.lineCount == 2)
+        val caret = value.isEmpty() && node.placeholder.isEmpty()
+        if (caret) {
+            check(edit.requestFocus())
+            edit.onPreDraw()
+        }
+        val frame = Bitmap.createBitmap(edit.width, edit.height, Bitmap.Config.ARGB_8888)
+        root.draw(Canvas(frame))
+        if (caret) edit.clearFocus()
+        val background = frame.getPixel(0, 0)
+        var first = edit.width
+        var last = -1
+        for (y in 0 until edit.height) for (x in 0 until edit.width) {
+            if (frame.getPixel(x, y) == background) continue
+            first = minOf(first, x)
+            last = maxOf(last, x)
+        }
+        frame.recycle()
+        val end = edit.width - edit.paddingRight
+        val leftGap = first - edit.paddingLeft
+        val rightGap = end - last - 1
+        val gap = when (align) {
+            1 -> leftGap - rightGap
+            2 -> rightGap
+            else -> leftGap
+        }
+        if (last < first || abs(gap) > 4 * density) {
+            errors += "Input density=$density align=$align value='$value' caret=$caret traits=$traits " +
+                "drew at $first..$last inside ${edit.paddingLeft}..$end"
+        }
+    }
+    node.placeholder = "HH"
+    checkAlignment(1, "HH")
+    checkAlignment(1, "")
+    checkAlignment(2, "HH")
+    checkAlignment(0, "HH")
+    checkAlignment(3, "שלום")
+    checkAlignment(2, "שלום")
+    node.placeholder = ""
+    checkAlignment(1, "")
+    checkAlignment(2, "")
+    node.flags = FLAG_FIELD_MULTILINE
+    checkAlignment(1, "HH\nHH", CONTENT_SIZING_BIT)
+    checkAlignment(1, "HH\nHH")
+    checkAlignment(2, "HH\nHH")
+    checkAlignment(0, "HH\nHH")
+    node.flags = 0
+    node.textAlign = 0
+
     node.fontSize = 14f
     node.placeholder = "Hint"
     node.text = ""
@@ -1156,12 +1210,12 @@ internal fun checkFieldScrolling(context: Context, sheet: Boolean = false) {
         "Remount or padding change collapsed the backward selection"
     }
     check(edit.requestFocus())
-    class Stroke(val y: Float) {
+    class Stroke(val y: Float, val x: Int = 100) {
         private val start = SystemClock.uptimeMillis()
         fun send(action: Int, t: Long, dy: Int, dx: Int = 0, returnToStart: Boolean = false) {
-            val event = MotionEvent.obtain(start, start + t, action, px(100 + dx).toFloat(), y + dy, 0)
+            val event = MotionEvent.obtain(start, start + t, action, px(x + dx).toFloat(), y + dy, 0)
             try {
-                if (returnToStart) event.addBatch(start + t + 1, px(100).toFloat(), y, 1f, 1f, 0)
+                if (returnToStart) event.addBatch(start + t + 1, px(x).toFloat(), y, 1f, 1f, 0)
                 event.source = InputDevice.SOURCE_TOUCHSCREEN
                 check(root.dispatchTouchEvent(event))
             } finally {
@@ -1186,9 +1240,10 @@ internal fun checkFieldScrolling(context: Context, sheet: Boolean = false) {
         card?.cancelDetentAnimation()
         height
     }
+    val slop = ViewConfiguration.get(context).scaledTouchSlop
+    fun scrollDistance(dp: Int) = (px(dp) - slop) / density
     if (sheet) {
         // The sheet owns the top band even when a move lands exactly on the threshold.
-        val slop = ViewConfiguration.get(context).scaledTouchSlop
         for (first in listOf(slop, slop + px(8))) {
             dragged = 0
             val height = drag(-64, firstPx = -first)
@@ -1210,10 +1265,8 @@ internal fun checkFieldScrolling(context: Context, sheet: Boolean = false) {
     check(port.scrollY == 0f)
     drag(-64, across = 96)
     check(port.scrollY == 0f)
-    // Only the travel beyond the touch slop scrolls.
-    val slopDp = ViewConfiguration.get(context).scaledTouchSlop / density
     drag(-64)
-    check(abs(port.scrollY - (64f - slopDp)) < 1f) { "A drag from the field moved the form by ${port.scrollY}" }
+    check(abs(port.scrollY - scrollDistance(64)) < 1f) { "A drag from the field moved the form by ${port.scrollY}" }
     drag(64)
     check(abs(port.scrollY) < 1f)
     port.height = 200f
@@ -1227,9 +1280,9 @@ internal fun checkFieldScrolling(context: Context, sheet: Boolean = false) {
             "Expected 20 dp below the ${height} dp editor at offset ${port.scrollY}"
         }
     }
-    val revealed = port.scrollY
+    val beforeDrag = port.scrollY
     drag(32)
-    check(abs(revealed - port.scrollY - (32f - slopDp)) < 1f) { "Focus overrode a later drag" }
+    check(abs(beforeDrag - port.scrollY - scrollDistance(32)) < 1f) { "Focus overrode a later drag" }
     fun tap(travel: Int, hold: SceneNode? = null) = with(Stroke(px(248).toFloat())) {
         send(MotionEvent.ACTION_DOWN, 0, 0)
         send(MotionEvent.ACTION_MOVE, 10, px(travel), returnToStart = true)
@@ -1245,6 +1298,68 @@ internal fun checkFieldScrolling(context: Context, sheet: Boolean = false) {
     }
     tap(1)
     check(presses == listOf(footer.id))
+
+    val clear = SceneNode(5).apply {
+        parentId = port.id
+        flags = FLAG_PRESSABLE
+        kind = KIND_PRESSABLE
+        x = 208f
+        y = scene.nodes.getValue(2).y
+        width = 72f
+        height = 48f
+    }
+    scene.nodes[clear.id] = clear
+    fun tapField(x: Int = 244) = with(Stroke(edit.top + px(16).toFloat(), x)) {
+        presses.clear()
+        edit.clearFocus()
+        check(!edit.isFocused)
+        send(MotionEvent.ACTION_DOWN, 0, 0)
+        send(MotionEvent.ACTION_UP, 20, 0)
+    }
+    port.children = intArrayOf(2, clear.id)
+    edit.translationX = px(20).toFloat()
+    tapField(210)
+    edit.translationX = 0f
+    check(presses == listOf(clear.id) && !edit.isFocused) { "Translated field took the button tap" }
+    tapField()
+    check(presses == listOf(clear.id) && !edit.isFocused) { "The editor took the button's tap" }
+    port.children = intArrayOf(clear.id, 2)
+    tapField()
+    check(presses.isEmpty() && edit.isFocused) { "The top editor missed the tap" }
+    port.children = intArrayOf(2)
+    scene.nodes.remove(clear.id)
+
+    val field = scene.nodes.getValue(2)
+    // Round the field's edge down by a quarter pixel, first on the field and then on its parent.
+    for (node in listOf(field, port)) {
+        node.x = (px(10) + 0.25f) / density
+        fields.sync(false)
+        layout()
+        tapField(10)
+        check(edit.isFocused && presses.isEmpty()) { "The editor missed the first pixel of ${node.id}" }
+        node.x = 0f
+    }
+    fields.sync(false)
+    layout()
+    field.layoutSample = doubleArrayOf(60.0, field.y.toDouble(), field.width.toDouble(), field.height.toDouble())
+    check(field.shownX != field.x)
+    tapField(20)
+    check(edit.isFocused && presses.isEmpty()) { "The editor missed a tap during layout motion" }
+    field.layoutSample = null
+
+    port.flags = FLAG_SCROLLS or FLAG_PRESSABLE
+    for (flags in listOf(FLAG_DISABLED, 0)) {
+        field.flags = flags
+        fields.sync(false)
+        layout()
+        tapField()
+        check(presses.isEmpty() && edit.isFocused == !field.isDisabled)
+        val hit = canvas.hitTest(244f, edit.top / density + 16f)
+        check(hit.pressableId == 0 && hit.scrollId == port.id) {
+            "The field hit selected press ${hit.pressableId} and scroller ${hit.scrollId}"
+        }
+    }
+    port.flags = FLAG_SCROLLS
 
     // Half of the editor crosses a fixed header. Only the native view paints green.
     port.y = 56f

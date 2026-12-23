@@ -10,7 +10,7 @@ use std::sync::{mpsc, Arc, Mutex};
 struct Read {
     url: String,
     accept: String,
-    #[cfg(any(feature = "sends", feature = "loopback-post"))]
+    #[cfg(any(feature = "sends", feature = "web-writes", feature = "loopback-post"))]
     body: Option<Vec<u8>>,
     answer: Answer,
 }
@@ -45,7 +45,11 @@ impl Reads {
                 .try_send(Read {
                     url,
                     accept: "image/png, image/jpeg, image/webp".into(),
-                    #[cfg(any(feature = "sends", feature = "loopback-post"))]
+                    #[cfg(any(
+                        feature = "sends",
+                        feature = "web-writes",
+                        feature = "loopback-post"
+                    ))]
                     body: None,
                     answer: Answer::Png(answer),
                 })
@@ -70,7 +74,11 @@ impl Reads {
                     let next = rx.lock().unwrap().recv();
                     let Ok(job) = next else { break };
                     let request = || {
-                        #[cfg(any(feature = "sends", feature = "loopback-post"))]
+                        #[cfg(any(
+                            feature = "sends",
+                            feature = "web-writes",
+                            feature = "loopback-post"
+                        ))]
                         if let Some(body) = &job.body {
                             return submit(agent.post(&job.url), body);
                         }
@@ -121,7 +129,7 @@ impl Http for Reads {
             url: work.url.clone(),
             accept: accept.clone(),
             answer: Answer::Data(answer),
-            #[cfg(any(feature = "sends", feature = "loopback-post"))]
+            #[cfg(any(feature = "sends", feature = "web-writes", feature = "loopback-post"))]
             body: None,
         };
         self.queue(job);
@@ -139,8 +147,34 @@ impl Http for Option<Reads> {
     }
 }
 
+/// An embedding chooses the carrier when it opens the window.
+#[cfg(feature = "web-writes")]
+impl Http for Option<Box<dyn Http>> {
+    fn submit(&mut self, work: &Work<Capability>, answer: HttpAnswer) {
+        match self {
+            Some(http) => http.submit(work, answer),
+            None => answer.give(refused("this session has no HTTP provider")),
+        }
+    }
+
+    fn dispatch<'a>(
+        &mut self,
+        owner: &dyn Fn(&Capability) -> Option<exact_core_engine::HttpOwner<'a>>,
+    ) {
+        if let Some(http) = self {
+            http.dispatch(owner);
+        }
+    }
+
+    fn finished(&mut self, capability: &Capability) {
+        if let Some(http) = self {
+            http.finished(capability);
+        }
+    }
+}
+
 impl Reads {
-    #[cfg(any(feature = "sends", feature = "loopback-post"))]
+    #[cfg(any(feature = "sends", feature = "web-writes", feature = "loopback-post"))]
     pub(crate) fn post_json(&self, url: String, body: Vec<u8>, answer: HttpAnswer) {
         self.queue(Read {
             url,
@@ -309,7 +343,7 @@ impl Loopback {
         self.reads.queue(Read {
             url: work.url.clone(),
             accept: "application/json".into(),
-            #[cfg(any(feature = "sends", feature = "loopback-post"))]
+            #[cfg(any(feature = "sends", feature = "web-writes", feature = "loopback-post"))]
             body: None,
             answer: Answer::Data(answer),
         });
@@ -336,7 +370,7 @@ fn single_json(reply: Response) -> Result<Reply, ureq::Error> {
     response(reply)
 }
 
-#[cfg(all(target_os = "linux", feature = "sends"))]
+#[cfg(any(feature = "web-writes", all(target_os = "linux", feature = "sends")))]
 pub(crate) fn send(
     agent: &ureq::Agent,
     method: &str,
@@ -346,12 +380,12 @@ pub(crate) fn send(
     let request = match method {
         "POST" => agent.post(url),
         "PATCH" => agent.patch(url),
-        _ => return Ok(refused("unsupported Linux submission")),
+        _ => return Ok(refused("unsupported submission")),
     };
     submit(request, body).and_then(response)
 }
 
-#[cfg(any(feature = "sends", feature = "loopback-post"))]
+#[cfg(any(feature = "sends", feature = "web-writes", feature = "loopback-post"))]
 fn submit(
     request: ureq::RequestBuilder<ureq::typestate::WithBody>,
     body: &[u8],

@@ -7,8 +7,8 @@
 //! LLP 1115.002 D4/stage 6d: chevrons are paint. The host reads the shared
 //! list/press rule; the compiler must not invent an author opt-out.
 
-use crate::exact_runner::{DataError, DataSource, Runner};
 use crate::exact_runner::Kernel;
+use crate::exact_runner::{DataError, DataSource, Runner};
 use exact_kernel_style::{Display, PropId};
 use exact_plan::Value;
 

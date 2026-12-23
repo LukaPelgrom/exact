@@ -216,6 +216,8 @@ pub(super) fn resolve_vector_paint(
         Some(l) if l.text.role_ink() => {
             if is_label((l.color - 1) as u8) {
                 (0, 0, 0)
+            } else if cfg!(feature = "vector-roles") {
+                (2, l.color, l.color)
             } else {
                 return Err(
                     "vector paint needs sRGB or light-dark colours; replace the platform or wide-gamut colour"
@@ -253,6 +255,9 @@ pub(super) fn resolve_vector_paint(
             VectorColor::Current => Ok(current),
             VectorColor::Pair([l, d]) => Ok((1, l, d)),
             VectorColor::Role(r) if is_label(r - 1) => Ok((0, 0, 0)),
+            VectorColor::Role(r) if cfg!(feature = "vector-roles") => {
+                Ok((2, r.into(), r.into()))
+            }
             VectorColor::Role(_) => Err(
                 "vector paint needs sRGB or light-dark colours; replace the platform or wide-gamut colour"
                     .into(),

@@ -469,7 +469,7 @@ pub(crate) fn bindings(schema: &ModuleSchema, errors: &mut Vec<SchemaError>) {
             });
         }
     };
-    // Kotlin shares Swift's top-level declarations except the provider and views.
+    // Kotlin shares Swift's top-level declarations except ID wrappers, the provider and views.
     declarations(Language::Swift, &slices, errors);
     for slice in slices {
         declarations(Language::Rust, &[slice], errors);

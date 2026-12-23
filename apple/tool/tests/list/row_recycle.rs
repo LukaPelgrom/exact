@@ -73,6 +73,7 @@ fn row_recycle_seed_wrapper_anchors_match_current_swift_sources() -> Result<()> 
         links.clone(),
         swift_dir.join("RowRecycle.swift"),
         swift_dir.join("Applier.swift"),
+        swift_dir.join("ApplierApply.swift"),
         swift_dir.join("ApplierTake.swift"),
         swift_dir.join("Reports.swift"),
         swift_dir.join("Hover.swift"),
@@ -87,6 +88,8 @@ fn row_recycle_seed_wrapper_anchors_match_current_swift_sources() -> Result<()> 
         ("", "press"),
         ("", "highlight"),
         ("", "access"),
+        ("", "blur-order"),
+        ("", "blur-pair"),
         ("", "adopt-rebuilt"),
         ("", "unchecked-index"),
         ("", "early-mutation"),
@@ -214,10 +217,85 @@ fn build_probe(
 fn run_check(device: &mut Simulator, product: &Product, check: &str) -> Result<Value> {
     let report = device.documents(product)?.join("recycle.json");
     let _ = fs::remove_file(&report);
-    let pid = device.start(product, &["--recycle-check", check])?;
+    let mut args = vec!["--recycle-check", check];
+    let pair;
+    if check == "blur" {
+        pair = paired_blur()?.to_string();
+        args.extend(["--paired-row", &pair]);
+    }
+    let pid = device.start(product, &args)?;
     let reading = device.tree(product, "recycle.json", pid);
     let _ = device.stop(pid);
     reading
+}
+
+/// The row gains blur in a new generation. A changed child list would restore order on its own.
+fn paired_blur() -> Result<Value> {
+    use exact_scene::{
+        flag, row_pairs, Acknowledgement, Authored, Item, Kind, Node, Producer, Replace, Role,
+        Tables, Text,
+    };
+    let mut scene = Tables {
+        roots: vec![1],
+        items: vec![
+            Item {
+                node: Node::new(1, 1, Kind::Box as u32, flag::SCROLLS, 0., 0., 180., 96.),
+                children: vec![2],
+            },
+            Item {
+                node: Node::new(2, 1, Kind::Box as u32, 0, 0., 0., 180., 32.),
+                children: vec![3, 4, 5],
+            },
+        ],
+        ..Tables::default()
+    };
+    scene.sides.roles.insert(
+        2,
+        (Authored::new(2, Role::Listitem as u32, 0, 0), String::new()),
+    );
+    for (id, label) in [(3, "Left"), (4, "Lake"), (5, "Right")] {
+        let x = (id - 3) as f32 * 60.;
+        scene.items.push(Item {
+            node: Node::new(id, 1, Kind::Text as u32, 0, x, 0., 60., 32.),
+            children: vec![],
+        });
+        scene
+            .sides
+            .texts
+            .insert(id.into(), (Text::new(id), label.into()));
+    }
+    let mut producer = Producer::new(1, 1)?;
+    let whole = producer.next(scene.clone())?.ok_or("no whole revision")?;
+    producer.acknowledge(&Acknowledgement::new(1, whole.header.revision, 1))?;
+    let mut next = scene.clone();
+    for child in &mut next.items[1..] {
+        child.node.generation += 1;
+    }
+    let mut delta = producer.next(next)?.ok_or("no change")?;
+    delta.replaces = row_pairs::collect_from_revision(&scene, &delta, &[1], None);
+    assert_eq!(delta.replaces, [Replace::new(2, 2)]);
+
+    // The host reads the native catalogue. A zero mask asks it to read every table.
+    let schema: Value =
+        serde_json::from_str(include_str!("../../../../scene/tables/scene.json")).unwrap();
+    let mut pair = json!({"whole": whole, "delta": delta});
+    for revision in pair.as_object_mut().unwrap().values_mut() {
+        revision["header"]["schema"] = schema["native_version"].clone();
+        revision["header"]["tables"] = json!(0);
+        for table in schema["tables"].as_array().unwrap() {
+            let rows = table["rows"].as_str().unwrap();
+            if (table["feature"] == "native" || rows == "typography")
+                && revision.get(rows).is_none()
+            {
+                revision[rows] = json!([]);
+            }
+        }
+        for text in revision["texts"].as_array_mut().unwrap() {
+            text["selectable"] = json!(0);
+        }
+    }
+    pair["delta"]["foreground_blurs"] = json!([{"node": 4, "radius": 2.0}]);
+    Ok(pair)
 }
 
 /// A whole revision holding a row, then the change that replaces it with another: one
@@ -344,6 +422,7 @@ fn run_suite(
     let scroll = stage_fixture(scratch, fixtures, "scroll", "scroll.contract")?;
 
     let access = stage_fixture(scratch, fixtures, "access", "access.contract")?;
+    let blur = stage_fixture(scratch, fixtures, "blur", "blur.contract")?;
     let mut xctest_products: Vec<(&str, bool, bool, Product)> = Vec::new();
     let mut request_mismatches: Vec<String> = Vec::new();
 
@@ -626,6 +705,23 @@ fn run_suite(
             ),
             ("access", "row-recycle-cards", &cards, "", "", ""),
             ("access", "row-recycle-access", &access, "", "", ""),
+            ("blur", "row-recycle-blur", &blur, "", "", ""),
+            (
+                "blur",
+                "row-recycle-seed-blur-order",
+                &blur,
+                "",
+                "blur-order",
+                "the replacement label lost its position",
+            ),
+            (
+                "blur",
+                "row-recycle-seed-blur-pair",
+                &blur,
+                "",
+                "blur-pair",
+                "the paired row changed child order",
+            ),
             (
                 "access",
                 "row-recycle-seed-access",

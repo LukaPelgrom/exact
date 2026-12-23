@@ -150,6 +150,7 @@ impl List {
             Child::Row(i) => {
                 let row = exact_core_regions::template::Occurrence {
                     plan: p,
+                    depth: self.site.depth,
                     at: (self.site.region, &self.site.path, &self.site.context),
                     previous,
                     writes,

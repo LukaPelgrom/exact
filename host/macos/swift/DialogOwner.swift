@@ -6,7 +6,7 @@ import AppKit
   let pane = AppRoutePane(frame: frame)
   let id = ExactContentOwnerId(node: opening.node, generation: opening.generation)
   pane.dialog = true
-  host.routeOwners.mounts[id.node] = .init(generation: id.generation, pane: pane)
+  host.routeOwners.mount(pane, for: id)
   let observation = pane.observe(\.safeAreaInsets) { view, _ in view.needsLayout = true }
   let presenter = opening.surface?.window.map { pane.observeHeight(of: $0) }
   var queued = false

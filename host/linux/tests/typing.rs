@@ -415,6 +415,8 @@ fn scroll_keys_skip_clipped_and_inert_panes_and_respect_direct_focus() {
     }
 }
 
+// With `native-fields` the window's editor draws the caret.
+#[cfg(not(feature = "native-fields"))]
 #[test]
 fn a_focused_field_shows_where_the_next_key_goes() {
     let mut host = boot(FORM);
@@ -449,6 +451,8 @@ fn a_focused_field_shows_where_the_next_key_goes() {
     assert_eq!(caret(&host), [0i32; 0]);
 }
 
+// With `native-fields` the window's editor draws the caret.
+#[cfg(not(feature = "native-fields"))]
 #[test]
 fn a_long_field_matches_the_full_line_clipped_at_the_caret() {
     use exact_linux::frame::{Clip, SQUARE};

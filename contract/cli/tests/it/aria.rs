@@ -1,7 +1,7 @@
 //! ARIA states the Contract carries by their web names.
 
-use crate::exact_runner::{DataError, DataSource, Event, Runner, Value};
 use crate::exact_runner::Kernel;
+use crate::exact_runner::{DataError, DataSource, Event, Runner, Value};
 use exact_kernel_style::PropId;
 
 struct NoData;

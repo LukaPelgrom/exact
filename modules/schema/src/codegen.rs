@@ -27,16 +27,17 @@ pub struct VocabEntry {
     pub doc: String,
 }
 
-/// The enums and shapes a set of slices reaches, each in schema declaration order.
+/// Reachable ID entities in lexical order and enums and shapes in declaration order.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ReachableTypes<'a> {
+    pub ids: BTreeSet<&'a str>,
     pub enums: Vec<&'a EnumDecl>,
     pub shapes: Vec<&'a ShapeDecl>,
 }
 
 impl ReachableTypes<'_> {
     pub fn is_empty(&self) -> bool {
-        self.enums.is_empty() && self.shapes.is_empty()
+        self.ids.is_empty() && self.enums.is_empty() && self.shapes.is_empty()
     }
 }
 
@@ -55,7 +56,7 @@ fn nested(ty: &TypeRef) -> impl Iterator<Item = &TypeRef> {
     })
 }
 
-/// The enums and shapes `slices` reach: each type named by their operations (arguments,
+/// The types `slices` reach: each type named by their operations (arguments,
 /// result and callbacks), published values, streams and views, and each type named by a
 /// field of a reached shape, to a fixed point. This is a slice's type projection in its
 /// `target_schema_digest` too, so a type no requested slice reaches is neither generated
@@ -85,17 +86,23 @@ pub fn reachable_types<'a>(schema: &'a ModuleSchema, slices: &[&str]) -> Reachab
     } else {
         schema.shapes.iter().map(|s| (s.name.as_str(), s)).collect()
     };
+    let mut ids = BTreeSet::new();
     let mut reached: BTreeSet<&str> = BTreeSet::new();
     while let Some(ty) = pending.pop() {
-        if let Some(TypeRef::Named { name }) = nested(ty).last() {
-            if reached.insert(name) {
+        match nested(ty).last() {
+            Some(TypeRef::Id { entity }) => {
+                ids.insert(entity.as_str());
+            }
+            Some(TypeRef::Named { name }) if reached.insert(name) => {
                 if let Some(shape) = shapes.get(name.as_str()) {
                     pending.extend(shape.fields.iter().map(|f| &f.ty));
                 }
             }
+            _ => {}
         }
     }
     ReachableTypes {
+        ids,
         enums: (schema.enums.iter())
             .filter(|e| reached.contains(e.name.as_str()))
             .collect(),
@@ -153,6 +160,7 @@ fn interface_name(type_prefix: &str, slice: &str) -> String {
 
 #[derive(Clone, Copy)]
 enum DeclSource<'a> {
+    Id(&'a str),
     Enum(&'a str),
     Shape(&'a str),
     OpArgs(&'a str, &'a str),
@@ -168,6 +176,7 @@ enum DeclSource<'a> {
 impl fmt::Display for DeclSource<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::Id(entity) => write!(f, "Id<{entity}>"),
             Self::Enum(name) => write!(f, "enum `{name}`"),
             Self::Shape(name) => write!(f, "shape `{name}`"),
             Self::OpArgs(slice, op) => write!(f, "slice `{slice}` operation `{op}` arguments"),
@@ -232,6 +241,11 @@ fn check_declarations<'a>(
         entries.push((Cow::Borrowed(s.name.as_str()), Shape(&s.name)));
     }
     let mut record = |name: String, source| entries.push((Cow::Owned(name), source));
+    if language == Language::Swift {
+        for &entity in &types.ids {
+            record(format!("ExactId_{entity}"), Id(entity));
+        }
+    }
     for &slice in slices {
         for op in schema.operations.iter().filter(|op| op.slice == slice) {
             let source = OpArgs(slice, &op.name);
@@ -302,7 +316,10 @@ fn native_package(
     let types = reachable_types(schema, slices);
     check_declarations(schema, slices, &types, native.language)?;
     let mut files: Vec<(GeneratedFile, DeclSource<'_>)> = Vec::with_capacity(slices.len() + 1);
-    if !types.is_empty() {
+    if !types.enums.is_empty()
+        || !types.shapes.is_empty()
+        || (native.language == Language::Swift && !types.ids.is_empty())
+    {
         let mut out = (native.header)(&types_label(slices));
         (native.types)(&mut out, &types);
         let path = (native.path)(schema, "types");
@@ -406,6 +423,16 @@ fn swift_header(schema: &ModuleSchema, label: &str, module_alias: &str) -> Strin
 }
 
 fn emit_swift_types(out: &mut String, types: &ReachableTypes) {
+    for entity in &types.ids {
+        writeln!(
+            out,
+            "public struct ExactId_{entity}: Swift.RawRepresentable, Codable, Swift.Hashable, Sendable {{
+    public let rawValue: String
+    public init(rawValue: String) {{ self.rawValue = rawValue }}
+}}\n"
+        )
+        .unwrap();
+    }
     for e in &types.enums {
         emit_swift_enum(out, e);
     }
@@ -593,6 +620,7 @@ impl fmt::Display for SwiftType<'_> {
             TypeRef::Bool => f.write_str("Bool")?,
             TypeRef::Int { .. } => f.write_str("Int64")?,
             TypeRef::Float { .. } => f.write_str("Double")?,
+            TypeRef::Id { entity } => write!(f, "ExactId_{entity}")?,
             TypeRef::String { .. } => f.write_str("String")?,
             TypeRef::Bytes { .. } => f.write_str("[UInt8]")?,
             TypeRef::Option { inner } => {
@@ -782,7 +810,7 @@ impl fmt::Display for KotlinType<'_> {
             TypeRef::Bool => f.write_str("Boolean")?,
             TypeRef::Int { .. } => f.write_str("Long")?,
             TypeRef::Float { .. } => f.write_str("Double")?,
-            TypeRef::String { .. } => f.write_str("String")?,
+            TypeRef::Id { .. } | TypeRef::String { .. } => f.write_str("String")?,
             TypeRef::Bytes { .. } => f.write_str("ByteArray")?,
             TypeRef::Option { inner } => {
                 write!(f, "{}?", KotlinType(inner, false))?;
@@ -984,7 +1012,7 @@ impl fmt::Display for RustType<'_> {
             TypeRef::Bool => f.write_str("bool")?,
             TypeRef::Int { .. } => f.write_str("i64")?,
             TypeRef::Float { .. } => f.write_str("f64")?,
-            TypeRef::String { .. } => f.write_str("String")?,
+            TypeRef::Id { .. } | TypeRef::String { .. } => f.write_str("String")?,
             TypeRef::Bytes { .. } => f.write_str("Vec<u8>")?,
             TypeRef::Option { inner } => write!(f, "Option<{}>", RustType(inner, false))?,
             TypeRef::List { item, .. } => write!(f, "Vec<{}>", RustType(item, false))?,
@@ -1164,7 +1192,7 @@ impl fmt::Display for TsType<'_> {
             TypeRef::Unit => f.write_str("void"),
             TypeRef::Bool => f.write_str("boolean"),
             TypeRef::Int { .. } | TypeRef::Float { .. } => f.write_str("number"),
-            TypeRef::String { .. } => f.write_str("string"),
+            TypeRef::Id { .. } | TypeRef::String { .. } => f.write_str("string"),
             TypeRef::Bytes { .. } => f.write_str("Uint8Array"),
             TypeRef::Option { inner } => write!(f, "{} | null", TsType(inner)),
             TypeRef::List { item, .. } => write!(f, "Array<{}>", TsType(item)),

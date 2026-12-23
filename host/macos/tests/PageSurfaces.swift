@@ -66,7 +66,12 @@ struct RouteOwners {
   struct Mount { let generation: UInt32, pane: AppRoutePane }
   var mounts: [UInt32: Mount] = [:]
   var hasMounts: Bool { !mounts.isEmpty }
-  func pane(_ id: UInt32, _ generation: UInt32) -> NSView? { mounts[id]?.pane }
+  mutating func mount(_ pane: AppRoutePane, for id: ExactContentOwnerId) {
+    mounts[id.node] = Mount(generation: id.generation, pane: pane)
+  }
+  func pane(_ id: UInt32, _ generation: UInt32) -> NSView? {
+    mounts[id]?.generation == generation ? mounts[id]?.pane : nil
+  }
   func localOrigin(_ id: UInt32, _ generation: UInt32, _ origin: CGPoint) -> CGPoint { origin }
 }
 @MainActor enum MacInspector {

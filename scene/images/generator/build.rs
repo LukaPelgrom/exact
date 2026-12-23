@@ -123,8 +123,11 @@ fn record(
     defaults: &[Value],
 ) {
     let all: Vec<_> = fields.iter().chain(extra).flat_map(stored).collect();
-    let plain: Vec<_> =
-        fields.iter().filter(|f| !matches!(s(&f[1]), "str" | "list")).flat_map(stored).collect();
+    let plain: Vec<_> = fields
+        .iter()
+        .filter(|f| !matches!(s(&f[1]), "str" | "list") && !defaults.iter().any(|d| d[0] == f[0]))
+        .flat_map(stored)
+        .collect();
     let params =
         plain.iter().map(|(f, t, n)| format!("{f}: {}, ", rust_type(t, *n))).collect::<String>();
     let names = plain.iter().map(|(f, ..)| format!("{f}, ")).collect::<String>();

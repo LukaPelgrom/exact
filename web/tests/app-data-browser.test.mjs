@@ -865,64 +865,78 @@ component App:
   }
 }, 30000);
 
-test('a hidden file picker sends typed metadata and saves via its app host', async () => {
+async function withPicker(implementation, contract, check) {
   const app = mkdtempSync(join(tmpdir(), 'exact-files-'));
   const site = join(app, 'site');
   let browser;
   try {
     mkdirSync(join(app, 'modules/web'), { recursive: true });
-    writeFileSync(join(app, 'modules/web/index.mjs'), `await new Promise(resolve => window.enablePicker = resolve);
-    export function implementation() {
-      return {
-        pickFiles: files => Array.from(files, f => ({ path: 'picked', name: f.name, type: f.type, size: f.size })),
-        saveFile: (path, name) => (window.saved ??= []).push([path, name]),
-      }
-    }`);
     writeFileSync(join(app, 'app.json'), JSON.stringify({ app: { id: 'dev.example.files', name: 'Files' }, modules: ['app-sources'] }));
-    writeFileSync(join(app, 'app.contract'), `component App:
+    writeFileSync(join(app, 'modules/web/index.mjs'), `await new Promise(resolve => window.enablePicker = resolve);
+${implementation}`);
+    writeFileSync(join(app, 'app.contract'), contract);
+    browser = await suiteBrowser();
+    const page = await publishedPage(app, site, browser);
+    await check(page, app, readFileSync(join(site, 'index.html'), 'utf8'));
+  } finally {
+    await browser?.close();
+    rmSync(app, { recursive: true, force: true });
+  }
+}
+
+test.each(['input', 'change', 'input change'])('a hidden file picker reports %s when the same file is chosen twice', async events => {
+  const kinds = events.split(' ');
+  await withPicker(`export const implementation = () => ({
+    pickFiles: files => Array.from(files, f => ({ path: 'picked', name: f.name, type: f.type, size: f.size })),
+    saveFile: (path, name) => (window.saved ??= []).push([path, name]),
+  });`, `component App:
   state result = ""
   state shown = true
   action toggle:
     shown = !shown
   action pick:
     showPicker("files")
-  action receive(files: Picked[]):
+  action receive(kind: string, files: Picked[]):
     match first(files)
       case some(f)
         result = f.name + " " + f.type
-        saveFile("files", f.path, f.name)
+        saveFile("files", f.path, kind + " " + f.name)
       case none
   view:
     column:
       button "Attach" press=pick
       button "Toggle picker" press=toggle
       if shown:
-        input id="files" aria-label="Files" type="file" multiple=true display="none" change=receive
+        input id="files" aria-label="Files" type="file" multiple=true display="none" ${kinds.map(k => `${k}=receive("${k}")`).join(' ')}
       text result
-`);
-    browser = await suiteBrowser();
-    const page = await publishedPage(app, site, browser);
+`, async (page, app, html) => {
+    // A file path lets the browser compare choices. A buffer always fires both events.
+    writeFileSync(join(app, 'memo.txt'), 'memo');
     async function pick(name) {
       const chooser = page.waitForEvent('filechooser');
       await page.getByRole('button', { name: 'Attach' }).click();
-      await (await chooser).setFiles({ name, mimeType: 'text/plain', buffer: Buffer.from('memo') });
+      await (await chooser).setFiles(join(app, name));
     }
-    expect(readFileSync(join(site, 'index.html'), 'utf8').includes('dataTransfer')).toBe(false);
-    await pick('retired.txt');
+    expect(html.includes('dataTransfer')).toBe(false);
+    await pick('app.json');
     const toggle = page.getByRole('button', { name: 'Toggle picker' });
     await toggle.click();
     await page.locator('input[type=file]').waitFor({ state: 'detached' });
     await toggle.click();
+    // Neither choice can depend on a timer running between them.
+    await page.clock.install({ time: new Date(0) });
+    await page.clock.pauseAt(new Date(10000));
     await pick('memo.txt');
+    expect(await page.locator('#files').inputValue()).toBe('');
+    await pick('memo.txt');
+    await page.clock.resume();
     await page.waitForFunction(() => typeof window.enablePicker === 'function');
     await page.evaluate(() => window.enablePicker());
     await page.getByText('memo.txt text/plain').waitFor();
-    await page.waitForFunction(() => window.saved);
-    expect(await page.evaluate(() => window.saved)).toEqual([['picked', 'memo.txt']]);
-  } finally {
-    await browser?.close();
-    rmSync(app, { recursive: true, force: true });
-  }
+    const choice = kinds.map(kind => ['picked', `${kind} memo.txt`]);
+    await page.waitForFunction(n => window.saved?.length === n, 2 * choice.length);
+    expect(await page.evaluate(() => window.saved)).toEqual([...choice, ...choice]);
+  });
 }, 30000);
 
 test('a web module can show a MediaSource and picked files through object URLs', async () => {
@@ -992,27 +1006,19 @@ test('a web module can show a MediaSource and picked files through object URLs',
 }, 30000);
 
 test('a file drop reaches only the nearest mounted receiver when the picker loads', async () => {
-  const app = mkdtempSync(join(tmpdir(), 'exact-drop-'));
-  const site = join(app, 'site');
-  let browser;
-  try {
-    mkdirSync(join(app, 'modules/web'), { recursive: true });
-    writeFileSync(join(app, 'modules/web/index.mjs'), `await new Promise(resolve => window.enablePicker = resolve);
-    export function implementation() {
-      const files = new Map();
-      window.picked = [];
-      return {
-        pickFiles: list => Array.from(list, f => {
-          const path = 'doc:/' + (files.size + 1);
-          files.set(path, f);
-          window.picked.push(f.name);
-          return { path, name: f.name, type: f.type, size: f.size };
-        }),
-        saveFile: (path, name) => (window.saved ??= []).push([files.get(path).name, files.get(path).size, name]),
-      }
-    }`);
-    writeFileSync(join(app, 'app.json'), JSON.stringify({ app: { id: 'dev.example.drop', name: 'Drop' }, modules: ['app-sources'] }));
-    writeFileSync(join(app, 'app.contract'), `component App:
+  await withPicker(`export function implementation() {
+    const files = new Map();
+    window.picked = [];
+    return {
+      pickFiles: list => Array.from(list, f => {
+        const path = 'doc:/' + (files.size + 1);
+        files.set(path, f);
+        window.picked.push(f.name);
+        return { path, name: f.name, type: f.type, size: f.size };
+      }),
+      saveFile: (path, name) => (window.saved ??= []).push([files.get(path).name, files.get(path).size, name]),
+    }
+  }`, `component App:
   state result = ""
   state shown = true
   action toggle:
@@ -1030,10 +1036,10 @@ test('a file drop reaches only the nearest mounted receiver when the picker load
       if shown:
         column padding=10 drop=got("outer"):
           column width=200 height=200 testId="zone" drop=got("inner")
+      input type="file" aria-label="Upload"
       text result testId="result"
-`);
-    browser = await suiteBrowser();
-    const page = await publishedPage(app, site, browser);
+`, async (page, app, html) => {
+    expect(html.includes('target.files')).toBe(false);
     const zone = page.getByTestId('zone');
     const client = await page.context().newCDPSession(page);
     async function drop(names) {
@@ -1073,10 +1079,7 @@ test('a file drop reaches only the nearest mounted receiver when the picker load
       return ['dragover', 'drop'].map(type =>
         node.dispatchEvent(new DragEvent(type, { bubbles: true, cancelable: true, dataTransfer: transfer })));
     })).toEqual([true, true]);
-  } finally {
-    await browser?.close();
-    rmSync(app, { recursive: true, force: true });
-  }
+  });
 }, 30000);
 
 test('a padded virtual list pins requested keys and observes its outer lane', async () => {

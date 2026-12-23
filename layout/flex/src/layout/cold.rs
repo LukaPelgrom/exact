@@ -72,7 +72,7 @@ impl Layout {
             space.ignore_own_size[1] |= b == 0
                 && item.axis == 1
                 && parent.flex_wrap != FlexWrap::Nowrap
-                && crate::intrinsic::wraps_as_column(style)
+                && wraps_as_column(style)
                 && item.stretched(&self.c, line_cross) != item.natural;
             if item.quirks_bound {
                 // A preferred percentage keeps its original basis.

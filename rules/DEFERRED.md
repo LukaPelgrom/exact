@@ -165,9 +165,8 @@ Without one of the two, a reviewer refuses the change.
   registration and installation remain outside this waiver.
 
 - **HTTP from a stateless TypeScript mutation** (LLP 1209.001 D1).
-  The panel granted this narrow beta waiver under the owner's delegation
-  on 2026-12-20. Owner ratification is pending. It is not yet the owner
-  waiver required by LLP 1207 D8. A Contract action may `send` a
+  The owner waiver of 2026-12-23 covers text, headers and binary bodies
+  on iOS and macOS. A Contract action may `send` a
   non-durable mutation whose TypeScript source uses `exact:http` only
   for origins in the app's `net.fetch` grants. The engine never retries
   the write automatically. The waiver ends when an actor can own request

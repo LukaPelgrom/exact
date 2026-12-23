@@ -1,21 +1,58 @@
-# Run an app on Windows
+# Develop and build for Windows
 
-The Windows preview opens a compiled Contract plan in one resizable Win32 window. It uses the same engine as the other platforms and draws with Exact's CPU painter. Compile the app to a plan and open it with `exact-windows`. There is no `exact dev windows` yet.
+The Windows host is an alpha. It shows an app in a native window on 64-bit x86 Windows 11. Check an app for Windows on any computer, then run and build it on Windows.
+
+## Check an app for Windows
+
+`exact check windows` works on any computer. It reports everything the host cannot show yet, with the line in your app:
+
+```sh
+exact check windows
+```
+
+For example, a column that should scroll produces this message.
+
+```text
+Windows scrolls only a `scroll` or a list. Use one in place of `overflow` on this element.
+```
+
+The build and the window apply the same check, so an app that passes opens.
 
 ## Install the tools
 
-On Windows x64, install [Git](https://git-scm.com), [rustup](https://rustup.rs/), [Bun](https://bun.com/) and the [Visual Studio C++ build tools](https://visualstudio.microsoft.com/visual-cpp-build-tools/). Follow [Install Exact](../start.md#install-exact), then install the Contract compiler and the Windows runner from the clone.
+On Windows x64, install [Git](https://git-scm.com), [rustup](https://rustup.rs/), [Bun](https://bun.com/) and the [Visual Studio C++ build tools](https://visualstudio.microsoft.com/visual-cpp-build-tools/). Follow [Install Exact](../start.md#install-exact). The `exact` command looks beside itself for three programs, one of which it copies into each app. Install them from the clone.
 
 ```sh
-cargo install --locked --path contract/cli
-cargo install --locked --path host/windows --features directwrite,web-pictures,fields
+cargo install --locked --path host/windows/app --bin exact-windows-plain
+cargo install --locked --path host/windows/app --bin exact-windows-standard --features standard
+cargo install --locked --path host/windows/app --bin exact-windows-script --features script
 ```
 
-This installs `contract` and `exact-windows` beside `exact`. The `web-pictures` feature loads data and pictures over HTTP, `fields` shows a text field and `directwrite` draws text with Windows fonts. For data without pictures, use `reads` in place of `web-pictures`. Leave out a feature your app does not use. `exact setup` does not check Windows.
+The last one runs `app.ts`. Building it needs LLVM's `clang-cl`, with `CC_x86_64_pc_windows_msvc=clang-cl` set, and your app needs the [TypeScript tools](../start.md#typescript-tools). Skip it if your apps have no `app.ts`: `exact setup` then names it as missing, and other apps still build.
+
+You need the C++ tools only to install these programs. Building an app copies one of them and compiles nothing in C++ or Rust.
+
+## Run the app
+
+```sh
+exact dev windows
+```
+
+The app opens in its own window and restarts after each valid change. After an error, the previous window stays open and the terminal shows the message. An app that saves data closes before its next copy opens, so that two copies never write the same files.
+
+## Build the app
+
+```sh
+exact build windows
+```
+
+The build writes a folder, `target/exact-windows/build/<app.name>/`, with the app's program and an `app.exact` file that it needs beside it. Move the folder anywhere and open the program. It needs no installer. The first time it opens on a computer, Windows can scan it for up to a minute because it is unsigned. To replace a build that is running, close the app first.
+
+Add `--release` to also write a zip of the folder. The program is not signed, so Windows can warn people who download it. There is no installer or automatic update yet.
 
 ## Build Hello from source
 
-Use the CLI built from the same checkout on Windows x64 with MSVC and the Windows SDK. Start in the root of the checkout.
+`apps/hello` in the checkout that built your CLI is an exception. There, on Windows x64 with MSVC and the Windows SDK, `exact build windows` compiles one executable that holds the app. Start in the root of the checkout.
 
 ```powershell
 cargo fetch --locked
@@ -27,31 +64,49 @@ exact build windows
 
 The plan checks the source and host. The build also checks that the executable can load its embedded plan. If that check fails, fix the reported error in `app.contract` and build again. The previous executable stays in place.
 
-Copy just `Hello.exe` to try it elsewhere. This unsigned development build supports only Hello. Release builds and toolchains selected through `EXACT_TOOLCHAIN_ROOT` remain blocked.
+Copy just `Hello.exe` to try it elsewhere. This build is unsigned. Release builds of Hello and toolchains selected through `EXACT_TOOLCHAIN_ROOT` remain blocked.
 
-## Run the app
+## Set the window
 
-In the app's directory, compile `app.contract` to a plan for Windows and open it.
+In `app.json`, set the opening content size and the smallest size under `host.windows.window`. The defaults are 960 by 720, and 320 by 240.
 
-```sh
-contract build app.contract --target windows -o app.plan
-exact-windows app.plan
+```json
+{
+  "host": {
+    "windows": {
+      "window": { "width": 1100, "height": 760, "minWidth": 360, "minHeight": 420 }
+    }
+  }
+}
 ```
 
-Compile the plan again after each change: the preview does not reload. To open a route other than `/`, pass its path after the plan, as in `exact-windows app.plan /items/a`. Alt+Left returns to the previous route.
+The app opens where the person last left it, and maximized if they left it so. Its title is `app.name` until a `head` in the app sets another.
 
-## What the preview runs
+## What Windows shows
 
-This section covers the plain runner, `exact-windows app.plan`. For images, files, sound and TypeScript, [build an app with its own Windows host](#build-an-app-with-its-own-windows-host).
+| Area | Runs | Refused by the check |
+| --- | --- | --- |
+| Text | Headings, paragraphs with mixed styles, links, lists, fonts, spacing, underline and line limits | `text-transform` |
+| Layout | Columns, rows, grids, `scroll`, long lists, sticky headers and scroll snapping | Scrolling by `overflow` on any other element |
+| Fields | Text, search, email, telephone, URL, number and password fields, any number of them | `textarea`, and date, time, file and color inputs |
+| Controls | Buttons, checkboxes, switches, sliders, `select` and progress bars | Radio buttons |
+| Pictures | Packaged PNG, JPEG and static WebP, pictures over HTTP, `symbol:` icons and static SVG | Animated vectors |
+| Motion | | Animations, transitions and `box-shadow` |
+| Dialogs | `dialog`, alerts, `showModal(id)` and `close(id)` | Popovers |
+| Commands | `copyText`, `openURL`, `saveFile` with text, `setScheme`, `focus`, `blur` and `scrollIntoView` | `scrollIntoView` with a row number, `openWindow` and other host commands |
+| Facts | `exactTime()`, `exactViewport()` and `exactPage()`, whose `platform` is `"windows"` | `exactDelivery()` |
+| Logic | Actions, routes and [TypeScript functions](../typescript.md) | Native modules and canvas drawing |
 
-`exact-windows` checks the whole plan, including controls behind conditions and routes not yet opened, before it opens a window. It refuses a plan that uses something the preview lacks and shows the reason.
+A field's Enter key, input method and undo work as in other Windows programs. Links to web addresses open in the person's browser. The window follows the system's light or dark setting until the app calls `setScheme`. The system's text size enlarges the whole page, and a contrast theme replaces the app's colors with the person's. A `progress` without a value is a still ring. Screen readers can read the page and use its controls through UI Automation.
 
-- **Runs:** views, text, scroll views, lists, buttons, checkboxes, routes and navigation history. An action can call `focus(id)`, `scrollIntoView(id)` and `preventDefault()`. Scrolling to a list row by key requires a host built with the `list-seek` feature. Without `directwrite`, text uses a bitmap font that lacks many symbols.
-- **Data over HTTP:** a `source` or `resource` can load with `GET` over HTTPS, or over HTTP from `127.0.0.1` or `[::1]`. Requests with a body or custom headers, and paths relative to your own server, are refused.
-- **Pictures over HTTP:** an `image` can show a PNG, JPEG or static WebP of up to 8 MiB and 4 megapixels, from the same kinds of address. A picture that fails to load leaves its space empty.
-- **One text field:** declare a single `input` or `textarea` with an `aria-label`. It holds up to 4,096 characters, or fewer with `maxlength`. It can sit in a tab or behind an `if`, outside lists and scroll views. Its text survives a tab change when the state it is bound to does. Its cursor position and undo history start again.
-- **Not yet:** a second text field, sliders, pictures packaged with the app, TypeScript functions, native modules, links with a `target`, resources such as `exactTime()` and `exactViewport()`, and every other host command, such as `copyText` and `openURL`.
-- **Data:** the app keeps its state in memory. Closing the window discards it.
+## Data
+
+- **Small values.** A root `state` with `persist` keeps its value between launches.
+- **HTTP.** A `source` can `GET`, and `POST` or `PATCH` with a JSON body, over HTTPS or to `127.0.0.1` and `[::1]`. Custom headers and paths on your own server are refused. Windows never sends a write twice. If the app stops before the answer arrives, the next launch says that the last change may not have been saved.
+- **Sample rows.** `local` under `host.windows` in `app.json` serves an address from a file in the app and keeps the person's edits, as [Notes](https://github.com/expo/exact/blob/main/apps/notes/app.json) does.
+- **Collections.** An app with a `collection` is refused.
+
+An app that saves anything needs an `app.id` in `app.json`. A built app keeps its data in `%LOCALAPPDATA%\Exact\apps\<app.id>`, and `exact dev windows` keeps separate data in `%LOCALAPPDATA%\Exact\dev\<app.id>`. Opening an app that saves data a second time brings its window forward.
 
 ## Build an app with its own Windows host
 
@@ -76,4 +131,4 @@ The [Windows notes](https://github.com/expo/exact/blob/main/host/windows/README.
 
 ## Before you ship
 
-Windows installers and signed releases are unavailable. DirectWrite text, text services, UI Automation, GPU composition and signed delivery are still being qualified. Direct3D 12 is [out of scope for the beta](index.md#not-in-the-beta).
+Try the app on the oldest computer you support. Windows draws with the CPU, so a very large window full of text costs more there. The host has been tried on Windows 11 x64 only. Arm computers, Windows 10 and signed delivery are still being qualified. Direct3D 12 is [out of scope for the beta](index.md#not-in-the-beta).

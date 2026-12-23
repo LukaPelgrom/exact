@@ -4,9 +4,9 @@
 //! definition wins and must be a length, and a base name is never an app
 //! axis's inherited-row refusal.
 
+use crate::exact_runner::Kernel;
 use crate::exact_runner::{DataError, DataSource, Runner};
 use exact_kernel_style::style::{metrics::Column, scale};
-use crate::exact_runner::Kernel;
 use exact_kernel_style::StyleId;
 use exact_plan::{Plan, Value};
 use std::path::PathBuf;

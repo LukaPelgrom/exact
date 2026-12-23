@@ -23,12 +23,26 @@ internal object PressAndPriorityTest {
 
         override fun setTransform(pivotX: Float, pivotY: Float, rotation: Float, scale: Float) {}
 
-        override fun invalidate() {
+        /** The frames on their way to the display, oldest first, while [queueIsFull]. */
+        val waitingFrames: MutableList<Runnable> = mutableListOf()
+        var queueIsFull = false
+        private var nextRefresh: Runnable? = null
+
+        override fun invalidate(queued: Runnable) {
             invalidateCount++
+            if (queueIsFull) waitingFrames.add(queued) else queued.run()
         }
 
-        override fun postInvalidateOnAnimation() {
+        override fun postOnAnimation(action: Runnable) {
             animationInvalidateCount++
+            nextRefresh = action
+        }
+
+        /** Run what waits for the next refresh, and return the frames it asked for. */
+        fun refresh(): Int {
+            val before = invalidateCount
+            nextRefresh.also { nextRefresh = null }?.run()
+            return invalidateCount - before
         }
 
         override fun postDelayed(action: Runnable, delayMs: Long) {
@@ -37,12 +51,14 @@ internal object PressAndPriorityTest {
 
         override fun removeCallbacks(action: Runnable) {
             delayedCallbacks.removeAll { it.first === action }
+            if (nextRefresh === action) nextRefresh = null
         }
     }
 
     fun run() {
         testFirstFrameDrawAndInvalidate()
         testReleaseHoldsTheWaveForTheAnswer()
+        testWaveWaitsForItsLastFrame()
         testFastCores()
         testReducedMotionQuickTapInScrollableList()
         testNonScrollableContainerImmediateFeedback()
@@ -123,7 +139,7 @@ internal object PressAndPriorityTest {
         ripple.pressNode(scene, btn, hits, 0xFF000000.toInt(), null)
         // Starting on touch-down calls invalidate() directly rather than deferring by an extra vsync.
         requireHybridEquals(1, host.invalidateCount, "touch-down must call invalidate() immediately")
-        requireHybridEquals(0, host.animationInvalidateCount, "touch-down must not defer first frame via postInvalidateOnAnimation()")
+        requireHybridEquals(0, host.animationInvalidateCount, "touch-down must not defer its first frame")
         // Drawing at elapsed == 0 paints a visible non-zero pixel onto the real Canvas and schedules the next frame.
         val (active0, alpha0) = sampleCenterAlpha(ripple)
         requireHybridTrue(active0 && alpha0 > 0) {
@@ -175,6 +191,7 @@ internal object PressAndPriorityTest {
         val (heldActive, heldAlpha) = sampleCenterAlpha(ripple)
         requireHybridTrue(heldActive && heldAlpha > 0) { "a held wave stays painted" }
         requireHybridEquals(1, host.animationInvalidateCount, "a held wave asks for no frame")
+        requireHybridEquals(0, host.refresh(), "a frame asked for before the release is not drawn")
 
         now = 160L + PressRipple.HOLD_MS
         val invalidations = host.invalidateCount
@@ -194,6 +211,51 @@ internal object PressAndPriorityTest {
         ripple.release()
         requireHybridEquals(frames + 1, host.animationInvalidateCount, "a wave that has spread fades at once")
         requireHybridEquals(0, host.delayedCallbacks.size, "and is not held")
+    }
+
+    private fun testWaveWaitsForItsLastFrame() {
+        var now = 100L
+        val host = RecordingRippleHost().apply { queueIsFull = true }
+        val ripple = PressRipple(
+            host = host,
+            density = 1f,
+            nowMs = { now },
+            animatorsEnabled = { true },
+            tapTimeoutMs = { 100L },
+            easeCurve = { it },
+        )
+        val (scene, btn) = buildContainerWithButton(contentHeight = 400f)
+        val hits = hitTestScene(scene, 0, { null }, 60f, 30f)
+        ripple.pressNode(scene, btn, hits, 0xFF000000.toInt(), null)
+        sampleCenterAlpha(ripple)
+        requireHybridEquals(0, host.refresh(), "a wave whose frame waits draws no other")
+        host.waitingFrames.removeAt(0).run()
+        requireHybridEquals(1, host.refresh(), "a wave whose frame is queued draws the next")
+
+        sampleCenterAlpha(ripple)
+        now += PressRipple.LOST_MS - 1
+        requireHybridEquals(0, host.refresh(), "a late frame is still waited for")
+        now += 1
+        requireHybridEquals(1, host.refresh(), "a lost frame does not stop the wave")
+
+        now = 1_000L
+        ripple.pressNode(scene, btn, hits, 0xFF000000.toInt(), null)
+        sampleCenterAlpha(ripple)
+        val newest = host.waitingFrames.removeAt(host.waitingFrames.lastIndex)
+        host.waitingFrames.forEach { it.run() }
+        requireHybridEquals(0, host.refresh(), "an earlier press's frame does not stand for this one's")
+        ripple.release()
+        now += PressRipple.HOLD_MS
+        val drawn = host.invalidateCount
+        host.delayedCallbacks.removeAt(0).first.run()
+        requireHybridEquals(drawn, host.invalidateCount, "the hold ends behind a frame that waits")
+        newest.run()
+        requireHybridEquals(1, host.refresh(), "the wave resumes once that frame is queued")
+
+        sampleCenterAlpha(ripple)
+        ripple.cancel()
+        now += PressRipple.LOST_MS
+        requireHybridEquals(0, host.refresh(), "a cancelled wave draws no frame")
     }
 
     private fun testFastCores() {

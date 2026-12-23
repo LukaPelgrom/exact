@@ -8,6 +8,7 @@ use crate::no_std_collections::{HashMap, HashSet};
 #[cfg(exact_core_no_std)]
 #[allow(unused_imports)]
 use crate::no_std_prelude::*;
+use core::num::NonZeroU64;
 
 #[derive(Default)]
 pub(crate) struct Deferred {
@@ -22,11 +23,55 @@ pub(crate) struct Deferred {
 /// What the last layout of a root at a new size asked of each box.
 pub(crate) struct Resize {
     pub(crate) root: NodeKey,
-    /// Of the last pass, and of the earlier ones those below a layout it reused. Each
-    /// holds its fragment.
+    /// The layout the last pass gave the root. It holds the fragments of the records that
+    /// do not hold their own.
+    pub(crate) layout: FragmentId,
+    /// Of earlier passes, those below a layout that the last pass reused.
+    pub(crate) below: Vec<ColdObs>,
+    /// Of the last pass.
     pub(crate) records: Vec<ColdObs>,
     /// A rollback drops it.
     pub(crate) of_turn: bool,
+}
+
+impl Resize {
+    /// Every record. A box's answer comes after what it asked.
+    pub(crate) fn records(&self) -> impl Iterator<Item = &ColdObs> {
+        self.below.iter().chain(&self.records)
+    }
+
+    fn release(&self, arena: &FragmentArena) {
+        arena.release(self.layout);
+        for rec in self.records().filter(|rec| rec.held) {
+            arena.release(rec.fragment);
+        }
+    }
+}
+
+/// A set of runs, most of them of one pass, which numbered its own from after `base` on.
+struct Runs {
+    base: u64,
+    new: Vec<bool>,
+    /// A box laid out again in the space of its last layout keeps that run's number.
+    old: HashSet<u64>,
+}
+
+impl Runs {
+    fn insert(&mut self, run: u64) {
+        if run > self.base {
+            self.new[(run - self.base - 1) as usize] = true;
+        } else {
+            self.old.insert(run);
+        }
+    }
+
+    fn contains(&self, run: u64) -> bool {
+        if run > self.base {
+            self.new[(run - self.base - 1) as usize]
+        } else {
+            self.old.contains(&run)
+        }
+    }
 }
 
 impl Deferred {
@@ -39,62 +84,78 @@ impl Deferred {
 
     /// Drops the resizes of a turn that rolls back.
     pub(crate) fn drop_turn(&mut self, arena: &FragmentArena) {
-        self.waiting.retain(|resize| {
-            if resize.of_turn {
-                arena.release_all(resize.records.iter().map(|rec| rec.fragment));
-            }
-            !resize.of_turn
-        });
+        while let Some(i) = self.waiting.iter().position(|resize| resize.of_turn) {
+            self.waiting.swap_remove(i).release(arena);
+        }
     }
 
-    /// Takes one waiting record's reference to its fragment.
-    pub(crate) fn pop_waiting(&mut self) -> Option<FragmentId> {
-        while let Some(resize) = self.waiting.last_mut() {
-            if let Some(rec) = resize.records.pop() {
-                return Some(rec.fragment);
+    /// Drops one waiting record, or a resize that has none left. Returns whether one waited.
+    pub(crate) fn retire_waiting(&mut self, arena: &FragmentArena) -> bool {
+        let Some(resize) = self.waiting.last_mut() else {
+            return false;
+        };
+        if let Some(rec) = resize.records.pop().or_else(|| resize.below.pop()) {
+            if rec.held {
+                arena.release(rec.fragment);
             }
+        } else {
+            arena.release(resize.layout);
             self.waiting.pop();
         }
-        None
+        true
     }
 }
 
 impl JobState {
     /// Puts `newer`, the root's next pass, in the place of `older`. A layout that `newer`
-    /// reused keeps the run that made it and the records below it.
-    fn replace_records(&self, mut older: Vec<ColdObs>, newer: &mut Vec<ColdObs>) {
+    /// reused keeps the run that made it and the records below it. Returns the room of
+    /// `older`'s records.
+    fn replace_records(&self, older: Resize, newer: &mut Resize) -> Vec<ColdObs> {
         let mut reused = HashMap::new();
-        let made = older.iter().any(|rec| rec.child_run.is_some());
-        for (i, rec) in newer.iter().enumerate().filter(|_| made) {
+        let made = older.records().any(|rec| rec.child_run.is_some());
+        for (i, rec) in newer.records().enumerate().filter(|_| made) {
             let recorded = || self.caches.observation(&rec.child)?.accepted();
             if rec.child_run.is_none() && recorded() != Some(rec.fragment) {
                 reused.insert(rec.fragment, i);
             }
         }
         if reused.is_empty() {
-            return self.arena.release_all(older.iter().map(|rec| rec.fragment));
+            older.release(&self.arena);
+            return older.records;
         }
+        self.arena.release(older.layout);
         let mut runs = HashSet::new();
-        let mut kept = alloc::vec![false; older.len()];
+        // The run of the last record, and whether it is kept.
+        let mut last = (0, false);
         // A box's answer is recorded after what it asked.
-        for (rec, kept) in older.iter().zip(&mut kept).rev() {
+        let mut keeps = |rec: &ColdObs| {
             if let Some((run, &i)) = rec.child_run.zip(reused.get(&rec.fragment)) {
-                newer[i].child_run = Some(run);
-                runs.insert(run);
+                let at = i.checked_sub(newer.below.len());
+                at.map_or_else(|| &mut newer.below[i], |i| &mut newer.records[i])
+                    .child_run = Some(run);
+                runs.insert(run.get());
             }
-            *kept = runs.contains(&rec.parent_run);
-            runs.extend(rec.child_run.filter(|_| *kept));
-        }
-        let mut kept = kept.into_iter();
-        older.retain(|rec| {
-            let keeps = kept.next() == Some(true);
-            if !keeps {
+            if rec.parent_run != last.0 {
+                last = (rec.parent_run, runs.contains(&rec.parent_run));
+            }
+            if last.1 {
+                runs.extend(rec.child_run.map(NonZeroU64::get));
+            } else if rec.held {
                 self.arena.release(rec.fragment);
             }
-            keeps
-        });
-        older.append(newer);
-        *newer = older;
+            last.1
+        };
+        let mut below = older.below;
+        let from = below.len();
+        below.extend(older.records.iter().rev().filter(|rec| keeps(rec)));
+        below[from..].reverse();
+        let mut stay = (below[..from].iter().rev().map(keeps)).collect::<Vec<_>>();
+        if stay.contains(&false) {
+            below.retain(|_| stay.pop().unwrap_or(true));
+        }
+        below.append(&mut newer.below);
+        newer.below = below;
+        older.records
     }
 
     /// Keeps the records of a resize the turn made as the turn commits; whether there
@@ -107,7 +168,11 @@ impl JobState {
         let mut resize = waiting.swap_remove(i);
         if let Some(i) = waiting.iter().position(|r| r.root == resize.root) {
             let older = waiting.swap_remove(i);
-            self.replace_records(older.records, &mut resize.records);
+            let mut room = self.replace_records(older, &mut resize);
+            if let Some(work) = self.spare_work.as_mut().filter(|_| room.capacity() <= 64) {
+                room.clear();
+                work.cold_obs.records = room;
+            }
         }
         resize.of_turn = false;
         self.deferred.waiting.push(resize);
@@ -116,44 +181,62 @@ impl JobState {
 }
 
 impl<T: LayoutTree> Asking<'_, T> {
-    /// Keeps the records of the root's cold pass until the next edit below it.
-    pub(crate) fn keep_records(&mut self, root: NodeKey, mut records: Vec<ColdObs>) {
+    /// Keeps the records of the root's cold pass, its run `serial`, until the next edit
+    /// below it. The pass numbered its runs from after `base` on. The root's layout holds the
+    /// fragments of each run it consists of.
+    pub(crate) fn keep_records(
+        &mut self,
+        root: NodeKey,
+        (layout, serial): (FragmentId, u64),
+        base: u64,
+        mut records: Vec<ColdObs>,
+    ) {
         let state = &mut *self.state;
-        state
-            .arena
-            .retain_all(records.iter().map(|rec| rec.fragment));
-        // The next pass finds a box's answers in its parent's last layout, or in the cache
-        // where this pass laid the parent out twice.
-        let mut runs: HashMap<NodeKey, u64> = HashMap::with_capacity(records.len());
-        let mut twice = HashSet::new();
-        let mut last = 0;
-        for rec in &records {
-            if rec.parent_run != last {
-                last = rec.parent_run;
-                if *runs.entry(rec.parent).or_insert(last) != last {
-                    twice.insert(rec.parent);
+        state.arena.retain(layout);
+        // Zeroed memory costs more to ask for than to fill, short as the list is.
+        let mut new = Vec::new();
+        new.resize((state.pass_serial - base) as usize, false);
+        let mut runs = Runs {
+            base,
+            new,
+            old: HashSet::new(),
+        };
+        runs.insert(serial);
+        let mut last = (0, false);
+        // A box's answer is recorded after what it asked.
+        for rec in records.iter_mut().rev() {
+            if rec.parent_run != last.0 {
+                last = (rec.parent_run, runs.contains(rec.parent_run));
+            }
+            if last.1 {
+                if let Some(run) = rec.child_run {
+                    runs.insert(run.get());
                 }
+                continue;
+            }
+            // The parent was laid out again. The next pass does not find what this run
+            // asked in the parent's last layout, so the caches keep it.
+            rec.held = true;
+            state.arena.retain(rec.fragment);
+            if rec.child_run.is_some() {
+                let cache = state.caches.cache_for(&state.arena, rec.child);
+                cache.store(rec.child_solver, CacheKind::Layout, rec.fragment);
             }
         }
-        if !twice.is_empty() {
-            for rec in &records {
-                if rec.child_run.is_some() && twice.contains(&rec.parent) {
-                    let cache = state.caches.cache_for(&state.arena, rec.child);
-                    cache.store(rec.child_solver, CacheKind::Layout, rec.fragment);
-                }
-            }
-        }
+        let mut resize = Resize {
+            root,
+            layout,
+            below: Vec::new(),
+            records,
+            of_turn: true,
+        };
         let waiting = &mut self.state.deferred.waiting;
         let same = |r: &Resize| r.of_turn && r.root == root;
         if let Some(i) = waiting.iter().position(same) {
             let older = waiting.swap_remove(i);
-            self.state.replace_records(older.records, &mut records);
+            self.state.replace_records(older, &mut resize);
         }
-        self.state.deferred.waiting.push(Resize {
-            root,
-            records,
-            of_turn: true,
-        });
+        self.state.deferred.waiting.push(resize);
     }
 
     /// Records the resizes that wait. Those of earlier turns are not the open turn's to
@@ -167,9 +250,9 @@ impl<T: LayoutTree> Asking<'_, T> {
         let active = self.state.txn.active;
         for resize in waiting {
             self.state.txn.active = active && resize.of_turn;
+            self.apply_records(&resize.below, Shared(0, &[]));
             self.apply_records(&resize.records, Shared(0, &[]));
-            let arena = &self.state.arena;
-            arena.release_all(resize.records.iter().map(|rec| rec.fragment));
+            resize.release(&self.state.arena);
         }
         self.state.txn.active = active;
     }

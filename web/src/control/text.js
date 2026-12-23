@@ -14,6 +14,7 @@ function controlRun(n,e,run,p){
 }
 function controlEditor(n){
   /*control.ime*/
+  /*control.paste*/
   n.oninput=e=>{
     /*control.observed*/
     if(n.composing&&!e.isComposing)return finish(e);

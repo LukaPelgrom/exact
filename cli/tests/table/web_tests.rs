@@ -1,4 +1,4 @@
-use super::run;
+use super::{examples, run, Scratch};
 
 #[test]
 fn web_tests_preflight_the_whole_case_before_launch() {
@@ -61,7 +61,9 @@ fn only_an_explicit_web_host_selects_browser_tests() {
 #[test]
 #[ignore = "uses a real browser and its same-origin history"]
 fn standalone_web_tests_use_the_selected_root_and_browser_inputs() {
-    let file = br#"use Badge from "../shared/Badge.contract"
+    let tests = examples::authored_tests();
+    let file = format!(
+        r#"use Badge from "../shared/Badge.contract"
 routes nav:
   tab home "/":
     detail "/detail"
@@ -79,25 +81,18 @@ component Card:
       text query testId="echo"
       text top(nav).name testId="title"
       button "Go" press=go testId="go"
-test "edit and return" on web
-  expect text "badge" == "Hello"
-  type "search" "Exact"
-  expect text "echo" == "Exact"
-  tap "go"
-  expect text "title" == "detail"
-  back
-  expect text "title" == "home"
-test "initial URL"
-  at "/other"
-  expect text "title" == "other"
+{}
 test "no previous entry"
+  expect text "badge" == "Hello"
   back
-"#;
+"#,
+        tests.opening
+    );
     let (out, _) = run(
         "exact test web components/Card.contract",
         &[
             ("app.contract", b"broken"),
-            ("components/Card.contract", file),
+            ("components/Card.contract", file.as_bytes()),
             (
                 "shared/Badge.contract",
                 b"component Badge:\n  view:\n    text \"Hello\" testId=\"badge\"\n",
@@ -225,5 +220,51 @@ tap "id" mediasession "play"
             "{}",
             finding.message
         );
+    }
+}
+
+#[test]
+fn the_grammar_reference_separates_the_steps_exact_test_cannot_run() {
+    let examples = examples::authored_tests();
+    let hostless = examples.hostless.len();
+    let mut cases = examples.hostless;
+    cases.extend(examples.unsupported);
+    let suite = cases.concat();
+    let app = br#"component App:
+  state draft = "" persist
+  resource meals = loadMeals() as shape string else empty()
+  view:
+    column:
+      text(meals)
+"#;
+    let dir = Scratch::new(&[
+        ("app.contract", app),
+        ("app.test.contract", suite.as_bytes()),
+    ]);
+    // A request example must never reach the developer's test server.
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_exact"))
+        .args(["test", "--json"])
+        .current_dir(&dir.0)
+        .env_remove("EXACT_TEST_SERVER")
+        .env_remove("EXACT_TEST_PERSONAS")
+        .output()
+        .unwrap();
+    let out: serde_json::Value =
+        serde_json::from_slice(&output.stdout).unwrap_or_else(|e| panic!("{e}: {output:?}"));
+    let tests = out["result"]["tests"]
+        .as_array()
+        .unwrap_or_else(|| panic!("{out}"));
+    assert_eq!(tests.len(), cases.len());
+    for (index, (source, test)) in cases.iter().zip(tests).enumerate() {
+        // A supported step can still fail, for example when its target is absent.
+        let refused = test["unknown"]
+            .as_str()
+            .is_some_and(|s| s.contains("requires a host"))
+            || test["failures"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|f| f.as_str().unwrap().contains("the hostless test cannot"));
+        assert_eq!(refused, index >= hostless, "{source}{test}");
     }
 }

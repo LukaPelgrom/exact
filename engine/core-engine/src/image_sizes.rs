@@ -727,6 +727,13 @@ where
         }
     }
 
+    /// The computed font size of `node`, in points. It sets a symbol's natural size.
+    pub fn font_size(&self, node: u32) -> Option<f32> {
+        let (session, slot) = self.mounted_node(node)?;
+        let layout = session.reader().get(slot)?.layout?;
+        Some(layout.text.size(layout.font_size))
+    }
+
     /// Live generation of host node `node` in the current mounted session, if mounted.
     pub fn node_generation(&self, node: u32) -> Option<u32> {
         self.slot_generation(self.mounted_node(node)?.1)

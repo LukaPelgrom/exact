@@ -27,7 +27,7 @@ fn codec(t: &TypeRef, value: &str, depth: usize) -> Result<(String, String, Stri
         Bool => scalar("Boolean", "boolean"),
         Int { .. } => scalar("Long", "integer"),
         Float { .. } => scalar("Double", "number"),
-        String { .. } => scalar("String", "text"),
+        Id { .. } | String { .. } => scalar("String", "text"),
         Bytes { .. } => scalar("ByteArray", "bytes"),
         Handle { .. } => return Err("Android local calls cannot encode handles".into()),
         Named { name } => (

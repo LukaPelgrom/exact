@@ -44,12 +44,10 @@ in the table:
 
 | Trees with | Grid | Block | Lanes | Flex |
 |---|---|---|---|---|
-| Aspect ratios | 76 | 38 | 73 | 40 |
-| Images | 50 | 5 | 27 | 22 |
+| Aspect ratios | 38 | 31 | 37 | 16 |
+| Images | 36 | 0 | 4 | 5 |
 
-Not all of these are by choice. The largest open cause is the width of row lanes, which Chromium takes
-from the items at the height of their rows. It is about half of the flex and block trees. The ones by
-choice are under "Images and aspect ratios" below.
+Not all of these are by choice. The ones that are stand under "Images and aspect ratios" below.
 
 One more difference is in the cold path alone; the general solver agrees with Chromium. An item of a
 wrapping column can be widened by a percentage width or maximum around a box of fixed width that
@@ -98,6 +96,11 @@ grows. Chromium then breaks the column's line at its content height, and the col
   does not add to an authored minimum. Chromium adds it to one in lanes if the lanes place the item, or
   the one it shares the baseline with.
 
+- A scroll bar takes no room, as on iOS, Android and a Mac with a trackpad, where it is drawn over
+  the content. Chromium on Linux and Windows takes 15px from a box with `overflow: scroll`, and from one
+  with `overflow: auto` whose content is larger. Whether hosts with such bars should take the room is
+  open.
+
 ## Images and aspect ratios
 
 The numbers count the trees among 80,000, with a grid, lanes, flex or block at the root and either
@@ -127,5 +130,10 @@ lanes to compare.
 - 1 tree: `align-content` in a flex container differs by 0.22px, from another order of rounding.
 - 1 tree: a grid 44px wide with a 74px row, an image at `height: 50%` and wrapped text is 106px high
   here and in Firefox, and 154px in Chromium.
-- 1 tree is not settled, since all three differ: `min-block-size: max-content` on a grid 6px high with
-  images at 100%.
+- 1 tree: an image with `max-width: 100%` adds nothing to a `min-content` grid or an automatic lane
+  (CSS Sizing 3 §5.2.2). In Chromium it adds its natural width if it has `width: max-content`, and
+  nothing with any other width.
+- 2 trees are not settled, since all three differ: `min-block-size: max-content` on a grid 6px high
+  with images at 100%, and an empty box at 3:2 in a grid at 1:2 in a grid 300px wide, where the inner
+  grid is 900px wide in Chromium and 300px here and in Firefox, with a box 900px wide here and 300px
+  in Firefox.

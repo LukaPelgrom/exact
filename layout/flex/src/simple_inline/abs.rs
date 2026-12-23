@@ -1,12 +1,10 @@
 //! Simple `position: absolute` child placement and abs-only flex container fast path.
 use super::patch::solve_child_container;
 use super::support::{
-    scroll_axes, simple_childless_box, simple_max_content_width, zero_gutter_overflow,
-    SubtreeCheck, ALLOW_BLOCK, ALLOW_GRID,
+    scroll_axes, simple_childless_box, simple_content_width, SubtreeCheck, ALLOW_BLOCK, ALLOW_GRID,
 };
 use crate::alignment::{cross_packing, Packing};
 use crate::geometry::*;
-use crate::intrinsic::simple_min_content_width;
 #[cfg(exact_core_no_std)]
 #[allow(unused_imports)]
 use crate::no_std_prelude::*;
@@ -38,7 +36,7 @@ pub(super) fn abs_child_is_simple(
         };
         if !solver_ok
             || cinfo.has_leaf
-            || !zero_gutter_overflow(cs)
+            || !cs.has_no_gutter()
             || is_grid && !non_scrolling_overflow(cs)
             || (cs.size[0] == LengthValue::Auto
                 && (cs.inset[3] == LengthValue::Auto || cs.inset[1] == LengthValue::Auto)
@@ -106,14 +104,12 @@ pub(super) fn place_simple_abs_children(
             if abs.shrinks {
                 // The shrink-to-fit width is the max-content width when that fits
                 // (CSS Positioned Layout 3 §5.1); otherwise it reads min-content too.
-                if !shrinks_to_max_content(cs)
-                    || crate::intrinsic::holds_wrapping_column(tree, ctx.arena, ch)
-                {
+                if !shrinks_to_max_content(cs) || holds_wrapping_column(tree, ctx.arena, ch) {
                     return None;
                 }
-                let mut w = simple_max_content_width(ch, env, ctx, cold, budget, depth)?;
+                let mut w = simple_content_width(ch, env, true, ctx, cold, budget, depth)?;
                 if w > abs.room[0] {
-                    w = simple_min_content_width(ch, env, ctx, cold, budget, depth)?
+                    w = simple_content_width(ch, env, false, ctx, cold, budget, depth)?
                         .max(abs.room[0]);
                 }
                 abs.space.available[0] = Available::Definite(w);
@@ -124,7 +120,15 @@ pub(super) fn place_simple_abs_children(
                 Ok((id, _)) => (id, 0),
                 Err(earlier) => {
                     let id = solve_child_container(
-                        ch, cs.display, &abs.space, ctx, cold, earlier, budget, depth, false,
+                        (ch, &cinfo),
+                        cs.display,
+                        &abs.space,
+                        ctx,
+                        cold,
+                        earlier,
+                        budget,
+                        depth,
+                        false,
                     )?;
                     (id, cold.last_serial())
                 }
@@ -132,7 +136,7 @@ pub(super) fn place_simple_abs_children(
             (id, child_run, ctx.arena.read_child(id, cs)?)
         };
         let answer = (id, child_run, false);
-        let item = cold.place_absolute(ctx, &containing, (ch, solver), &abs, answer, child.size);
+        let item = cold.place_absolute(&containing, (ch, solver), &abs, answer, child.size);
         placed.push_retained(item);
         if let Some(port) = port {
             bounds.include_reachable(child.overflow, item.offset, port, scroll_axes(parent));
@@ -148,19 +152,17 @@ pub(super) fn place_simple_abs_children(
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
 pub(super) fn solve_abs_only_flex(
-    node: NodeKey,
-    s: &BoxStyle,
+    (node, info): (NodeKey, &NodeInfo<'_>),
     space: &ConstraintSpace,
     key: Option<(SpaceId, Epoch)>,
-    kids: &[NodeKey],
     abs_count: usize,
     ctx: &StepContext<'_>,
     cold: &mut ColdContext<'_>,
     budget: &mut Budget,
     depth: u8,
 ) -> Option<FragmentId> {
-    let tree = ctx.tree;
-    let c = Container::new(s, space, tree.calc_table()).ok()?;
+    let (s, kids) = (info.style, info.children);
+    let c = Container::new(s, space, ctx.tree.calc_table()).ok()?;
     let w_inner = c.used_inner(0, ZERO);
     let h_inner = c.used_inner(1, ZERO);
     let size = LayoutSize {
@@ -213,9 +215,7 @@ pub(super) fn solve_abs_only_flex(
         children: placed.finish(),
         ..Default::default()
     };
-    let id = ctx
-        .arena
-        .insert_box(key, space, &tree.node_info(node), frag);
+    let id = ctx.arena.insert_box(key, space, info, frag);
     if rec_obs {
         cold.set_last_serial(my_serial);
     }

@@ -29,6 +29,9 @@ struct HeightReaders {
     /// The box, or one inside it, may read the height of a box above it. Hidden and absolute
     /// boxes inside it count too.
     inside: bool,
+    /// The same, but not where the box has a height in pixels that its flex basis replaces:
+    /// that box may have been taken for one that ends the reading.
+    counted: bool,
     /// It is a growing item of a column: beside it, no other is excused.
     grows: bool,
 }
@@ -422,10 +425,12 @@ impl SimpleTree {
         } else {
             Excuse::None
         };
+        let inside = !self.has_given_height(k) && may_read_basis(self, k, 1);
         HeightReaders {
             own,
             excuse,
-            inside: !self.has_given_height(k) && may_read_basis(self, k, 1),
+            inside,
+            counted: inside && !s.size[1].is_nonneg_finite_px(),
             grows: column.is_some() && s.flex_grow > 0.,
         }
     }
@@ -453,7 +458,12 @@ impl SimpleTree {
 
     /// Whether `k`'s percentage heights inside resolve without the boxes above it.
     fn has_given_height(&self, k: NodeKey) -> bool {
-        self.style(k).size[1].is_nonneg_finite_px()
+        let s = self.style(k);
+        s.size[1].is_nonneg_finite_px()
+            && (s.flex_basis == LengthValue::Auto
+                || !self
+                    .parent(k)
+                    .is_some_and(|p| is_flex_column(self.style(p))))
     }
 
     /// Tells the boxes above `k`, up to the first with a given height, that a length in its
@@ -471,7 +481,7 @@ impl SimpleTree {
         let now = self.height_readers(k);
         let began = now.own
             && (!before.own || before.excuse != Excuse::None && now.excuse != before.excuse)
-            || now.inside && !before.inside
+            || now.inside && !before.counted
             || now.grows && !before.grows && self.may_be_beside_excused(k);
         if !began {
             return;
@@ -1148,6 +1158,7 @@ impl SimpleTree {
             | (u8::from(fixed_px_inline) * SubtreeHints::NODE_FIXED_PX_INLINE)
             | (u8::from(no_own_block_basis) * SubtreeHints::NODE_NO_OWN_BLOCK_BASIS)
             | (u8::from(only_width_reads_basis) * SubtreeHints::NODE_ONLY_WIDTH_READS_BASIS)
+            | s.cold_flex_flags()
     }
 
     /// Read before a style edit, while the subtree totals still describe the old box.
@@ -1165,7 +1176,7 @@ impl SimpleTree {
     pub(crate) fn refresh_node_flags(&mut self, k: NodeKey, known: Option<SubtreeDeps>) {
         let n = self.node(k);
         let flags = if n.has_leaf {
-            0
+            n.style.cold_flex_flags() & SubtreeHints::NODE_PLAIN_ITEM
         } else {
             let deps = known.unwrap_or_else(|| n.style.dependencies(&self.calc));
             Self::compute_node_flags(&n.style, &n.text_style, &self.calc, &deps)

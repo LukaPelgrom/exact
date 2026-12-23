@@ -87,6 +87,53 @@ pub(crate) fn read(doc: &Path, shown: &Path) -> Vec<Block> {
     parse(&std::fs::read_to_string(doc).unwrap(), shown)
 }
 
+pub(crate) struct AuthoredTests {
+    pub opening: String,
+    pub hostless: Vec<String>,
+    pub unsupported: Vec<String>,
+    pub properties: Vec<&'static str>,
+}
+
+pub(crate) fn authored_tests() -> AuthoredTests {
+    let guide = include_str!("../../../../reference/docs/contract-grammar.md");
+    let section = guide.split_once("\n## Authored tests\n").unwrap().1;
+    let section = section.split("\n## ").next().unwrap();
+    let (intro, tables) = section.split_once("\n### Launch lines\n").unwrap();
+    let (steps, properties) = tables.split_once("\n### Properties\n").unwrap();
+    let (hostless, unsupported) = steps.split_once("\n### Steps that need a host\n").unwrap();
+
+    fn rows(text: &str) -> impl Iterator<Item = &str> {
+        text.lines().filter_map(|line| {
+            let row = line.strip_prefix("| `")?;
+            let example = row
+                .rsplit_once("| `")
+                .and_then(|(_, cell)| cell.strip_suffix("` |"));
+            Some(example.unwrap_or_else(|| panic!("missing example in {line}")))
+        })
+    }
+    fn fences(text: &str) -> impl Iterator<Item = String> {
+        parse(text, Path::new("contract-grammar.md"))
+            .into_iter()
+            .filter(|b| b.language() == "contract-test")
+            .map(|b| b.body)
+    }
+    fn tests(text: &str) -> Vec<String> {
+        rows(text)
+            .map(|step| format!("test \"example\"\n  {step}\n"))
+            .chain(fences(text))
+            .collect()
+    }
+    let examples = AuthoredTests {
+        opening: fences(intro).collect(),
+        hostless: tests(hostless),
+        unsupported: tests(unsupported),
+        properties: rows(properties).collect(),
+    };
+    assert!(!examples.opening.is_empty(), "missing introductory tests");
+    assert!(!examples.properties.is_empty(), "missing property examples");
+    examples
+}
+
 /// The fenced blocks of a document, in order. A heading ends the section
 /// that pairs TypeScript and Forma with Contract. A Targets line applies
 /// until the next one. Without a label every app gets all three beta targets.

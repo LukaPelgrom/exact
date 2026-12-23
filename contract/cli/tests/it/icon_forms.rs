@@ -3,10 +3,8 @@
 
 #[test]
 fn icon_parse_reads_each_shared_case() {
-    let cases: serde_json::Value = serde_json::from_str(include_str!(
-        "../fixtures/icon-forms.json"
-    ))
-    .unwrap();
+    let cases: serde_json::Value =
+        serde_json::from_str(include_str!("../fixtures/icon-forms.json")).unwrap();
     for case in cases["cases"].as_array().unwrap() {
         let source = case[0].as_str().unwrap();
         let got = exact_kernel_style::Icon::parse(source).map(|i| {

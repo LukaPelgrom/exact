@@ -32,12 +32,22 @@ fn reusable_child_style_ok(cs: &BoxStyle, info: &NodeInfo<'_>) -> bool {
         )
 }
 
-/// The solvers a cold block may ask, besides itself.
-#[derive(Clone, Copy)]
-struct ChildSolvers {
-    flex: bool,
-    grid: bool,
-    leaf: bool,
+fn is_simple_block(tree: &dyn LayoutTree, node: NodeKey, info: &NodeInfo<'_>) -> bool {
+    let s = info.style;
+    (s.display == Display::Block
+        || (s.display == Display::Inline
+            && matches!(s.position, Position::Absolute | Position::Fixed)))
+        && s.writing == Writing::default()
+        && info.deps.viewport == 0
+        && s.aspect_ratio.is_none()
+        && s.block.is_none()
+        && !s.uses_intrinsic_keyword(0)
+        && zero_gutter_overflow(s)
+        && plain_justify_items(s)
+        && !content_alignment::Alignment::new(s).is_active()
+        && !info.has_text
+        && !info.has_leaf
+        && tree.text_style(node).properties.is_none()
 }
 
 #[inline]
@@ -46,7 +56,7 @@ fn simple_child_ok(
     ch: NodeKey,
     info: &NodeInfo<'_>,
     depth: u8,
-    solvers: ChildSolvers,
+    cold: &mut ColdContext<'_>,
 ) -> bool {
     let cs = info.style;
     if !reusable_child_style_ok(cs, info) || cs.uses_intrinsic_keyword(0) {
@@ -67,7 +77,7 @@ fn simple_child_ok(
                     && !content_alignment::Alignment::new(cs).is_active();
             }
             return !info.has_leaf
-                || solvers.leaf
+                || cold.has_builtin_leaf()
                     && !cs.leaf_sizing.is_replaced()
                     && !matches!(cs.leaf_sizing, LeafSizing::Block { .. })
                     && tree
@@ -75,8 +85,10 @@ fn simple_child_ok(
                         .flatten()
                         .is_some_and(|src| src.natural_block_is_final());
         }
-        Display::Flex => solvers.flex && zero_gutter_overflow(cs),
-        Display::Grid | Display::GridLanes => solvers.grid && non_scrolling_overflow(cs),
+        Display::Flex => zero_gutter_overflow(cs) && cold.has_builtin(Solver::Flex),
+        Display::Grid | Display::GridLanes => {
+            non_scrolling_overflow(cs) && cold.has_builtin(Solver::Grid)
+        }
         _ => false,
     };
     supported
@@ -110,14 +122,28 @@ pub(crate) fn try_answer_cold_block(
     let (QuestionKind::Layout(sp) | QuestionKind::Measure(sp)) = kind else {
         return None;
     };
-    let id = try_answer_cold_block_inner(ctx.node, sp, ctx.key, ctx, cold, budget, 0)?;
+    if is_short(cold, budget, 0) {
+        return None;
+    }
+    let node = (ctx.node, &ctx.tree.node_info(ctx.node));
+    let id = try_answer_cold_block_inner(node, sp, ctx.key, ctx, cold, budget, 0)?;
     Some(Ok(FrameAnswer::Layout(id)))
+}
+
+/// Whether the budget left is too small to begin a block at `depth`.
+#[inline]
+fn is_short(cold: &mut ColdContext<'_>, budget: &Budget, depth: u8) -> bool {
+    let short = cold.prev.is_none() && budget.remaining < (u32::from(depth) + 1) * 7;
+    if short {
+        cold.mark_transient_decline();
+    }
+    short
 }
 
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
 fn try_answer_cold_block_inner(
-    node: NodeKey,
+    (node, info): (NodeKey, &NodeInfo<'_>),
     sp: &ConstraintSpace,
     key: Option<(SpaceId, Epoch)>,
     ctx: &StepContext<'_>,
@@ -125,8 +151,7 @@ fn try_answer_cold_block_inner(
     budget: &mut Budget,
     depth: u8,
 ) -> Option<FragmentId> {
-    if cold.prev.is_none() && budget.remaining < (u32::from(depth) + 1) * 7 {
-        cold.mark_transient_decline();
+    if is_short(cold, budget, depth) {
         return None;
     }
     if sp.fragmentainer.is_some()
@@ -138,25 +163,12 @@ fn try_answer_cold_block_inner(
         return None;
     }
     let tree = ctx.tree;
-    let info = tree.node_info(node);
     let s = info.style;
-    if !(s.display == Display::Block
-        || (s.display == Display::Inline
-            && matches!(s.position, Position::Absolute | Position::Fixed)))
-        || s.writing != Writing::default()
-        || info.deps.viewport != 0
-        || s.aspect_ratio.is_some()
-        || s.block.is_some()
-        || s.uses_intrinsic_keyword(0)
-        || !zero_gutter_overflow(s)
-        // A patched port can resume its own rows even when the parent kept an older placement.
-        || (s.is_scroll_container() && cold.has_patched(node))
-        || !plain_justify_items(s)
-        || content_alignment::Alignment::new(s).is_active()
-        || info.has_text
-        || info.has_leaf
-        || tree.text_style(node).properties.is_some()
-    {
+    // A parent has asked `simple_child_ok` of its child, and depends on what it depends on.
+    let simple = || is_simple_block(tree, node, info);
+    debug_assert!(depth == 0 || simple());
+    // A patched port can resume its own rows even when the parent kept an older placement.
+    if depth == 0 && !simple() || s.is_scroll_container() && cold.has_patched(node) {
         return None;
     }
     let shrink_to_fit = s.position == Position::Static
@@ -178,16 +190,10 @@ fn try_answer_cold_block_inner(
         return None;
     }
     let calc = tree.calc_table();
-    let solvers = ChildSolvers {
-        flex: cold.has_builtin(Solver::Flex),
-        grid: cold.has_builtin(Solver::Grid),
-        leaf: cold.has_builtin_leaf(),
-    };
     if let Some(pf) = cold.prev {
         if kids.len() >= 16 {
             let obs_mark = cold.obs_mark();
-            let patched =
-                try_patch_prev_block(node, sp, key, &info, pf, ctx, cold, budget, depth, solvers);
+            let patched = try_patch_prev_block(node, sp, key, info, pf, ctx, cold, budget, depth);
             if patched.is_some() {
                 return patched;
             }
@@ -200,10 +206,19 @@ fn try_answer_cold_block_inner(
         return None;
     }
     let prev = cold.prev;
+    // Both walks read the first child from here, and most blocks have no other.
+    let first = tree.node_info(kids[0]);
     let mut visible_kids = 0usize;
     let mut abs_kids = 0usize;
-    for &ch in kids {
-        let cinfo = tree.node_info(ch);
+    let mut all_simple = true;
+    for (i, &ch) in kids.iter().enumerate() {
+        let other;
+        let cinfo = if i == 0 {
+            &first
+        } else {
+            other = tree.node_info(ch);
+            &other
+        };
         let cs = cinfo.style;
         if cs.display == Display::None {
             continue;
@@ -215,10 +230,11 @@ fn try_answer_cold_block_inner(
             abs_kids += 1;
             continue;
         }
-        if !simple_child_ok(tree, ch, &cinfo, depth, solvers)
-            && !(prev.is_some() && reusable_child_style_ok(cs, &cinfo))
-        {
-            return None;
+        if !simple_child_ok(tree, ch, cinfo, depth, cold) {
+            if prev.is_none() || !reusable_child_style_ok(cs, cinfo) {
+                return None;
+            }
+            all_simple = false;
         }
         visible_kids += 1;
     }
@@ -300,9 +316,10 @@ fn try_answer_cold_block_inner(
     let basis = [Some(inner_w), inner_h];
     let separate = tree.parent(node).is_none() || sp.new_formatting_context || super::separate(s);
     let rec_obs = cold.recording_obs();
-    let (my_serial, keeps_run) = cold.start_run(ctx, (node, &info), sp, total_kids);
+    let (my_serial, keeps_run) = cold.start_run(ctx, (node, info), sp, total_kids);
     // A bookmark names children by their index in the box, hidden ones included.
-    let mut can_bookmark = visible_kids == kids.len()
+    let mut can_bookmark = visible_kids > 1
+        && visible_kids == kids.len()
         && rec_obs
         && !shrink_to_fit
         && super::resume::container(&metrics, s, sp, separate);
@@ -326,17 +343,26 @@ fn try_answer_cold_block_inner(
         })
     });
     let mut scroll_content = scroll_port.map(|_| ScrollContent::default());
-    let kept = prev.and_then(|pf| {
-        ctx.arena.with(pf, |f| {
-            (f.node == node && f.children.len() == total_kids).then(|| f.children.clone())
-        })
-    });
+    // Up to four children share no chunk with the previous list, so they are listed anew.
+    let kept = prev
+        .filter(|_| total_kids > INLINE_LIST_CAP)
+        .and_then(|pf| {
+            ctx.arena.with(pf, |f| {
+                (f.node == node && f.children.len() == total_kids).then(|| f.children.clone())
+            })
+        });
     let patching_list = kept.is_some();
     let mut placed = kept.unwrap_or_else(|| ChildList::with_hint(total_kids));
     let mut vis_idx = 0usize;
 
-    for &ch in kids {
-        let cinfo = tree.node_info(ch);
+    for (i, &ch) in kids.iter().enumerate() {
+        let other;
+        let cinfo = if i == 0 {
+            &first
+        } else {
+            other = tree.node_info(ch);
+            &other
+        };
         let cs = cinfo.style;
         if cs.display == Display::None || cs.position == Position::Absolute {
             continue;
@@ -347,20 +373,21 @@ fn try_answer_cold_block_inner(
         let strut = margin(pending, m.top);
         let child_adjoins = adjoins;
         let base = cursor.saturate_to_unit();
-        let mut child_space = in_flow_space(cs, &cinfo, m, inner_w, inner_h, strut, sp.env, calc);
+        let mut child_space = in_flow_space(cs, cinfo, m, inner_w, inner_h, strut, sp.env, calc);
+        child_space.percent_basis[1] = metrics.cell_basis(s, cs, inner_h, calc);
         let child_bfc = child_space.new_formatting_context;
         if !separate && cs.uses_stretch(1) {
             child_space.stretch_fit[1] = metrics.flow_block_fit(inner_h, m.top, m.bottom);
         }
         let slot = prev.map(|pf| (pf, child_idx));
-        let reused = cold.reuse_child(ctx, slot, (ch, &cinfo), &child_space);
+        let reused = cold.reuse_child(ctx, slot, (ch, cinfo), &child_space);
         let (child_id, child_run, child) = match reused {
             Ok((id, _)) => (id, 0, ctx.arena.read_child(id, cs)?),
-            Err(_) if prev.is_some() && !simple_child_ok(tree, ch, &cinfo, depth, solvers) => {
+            Err(_) if !all_simple && !simple_child_ok(tree, ch, cinfo, depth, cold) => {
                 return None;
             }
             Err(earlier) => {
-                let child = (ch, &cinfo);
+                let child = (ch, cinfo);
                 solve_simple_child(child, &child_space, earlier, ctx, cold, budget, depth)?
             }
         };
@@ -408,7 +435,6 @@ fn try_answer_cold_block_inner(
             cold.record_obs(ColdObs {
                 intrinsic_sizes: shrink_intrinsics.get(child_idx).copied().flatten(),
                 ..ColdObs::layout(
-                    ctx.arena,
                     (node, Solver::Block, my_serial),
                     (ch, cs.display.child_solver(), child_run),
                     child_id,
@@ -513,7 +539,7 @@ fn try_answer_cold_block_inner(
     if let Some(sc) = scroll.as_deref() {
         overflow = sc.border_overflow(size);
     } else {
-        extend_overflow(&mut overflow, border_box(size), LayoutPoint::default());
+        extend_to_box(&mut overflow, size);
     }
 
     budget.charge((total_kids as u32) * 3 + 3);
@@ -538,7 +564,7 @@ fn try_answer_cold_block_inner(
         provisional: ctx.provisional,
         ..Default::default()
     };
-    let id = ctx.arena.insert_box(key, sp, &info, frag);
+    let id = ctx.arena.insert_box(key, sp, info, frag);
     if rec_obs {
         cold.set_last_serial(my_serial);
         if can_bookmark {
@@ -629,8 +655,9 @@ fn solve_simple_child(
                 return None;
             }
             let saved = core::mem::replace(&mut cold.prev, child_prev);
+            let child = (ch, cinfo);
             let res =
-                try_answer_cold_block_inner(ch, child_space, None, ctx, cold, budget, depth + 1);
+                try_answer_cold_block_inner(child, child_space, None, ctx, cold, budget, depth + 1);
             cold.prev = saved;
             let transient = cold.take_transient_decline();
             if res.is_none()

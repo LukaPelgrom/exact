@@ -31,7 +31,7 @@ extension SessionView {
     }
   #endif
 
-  func take() {
+  func take(resizingDialog: Bool = false) {
     // A field's acknowledgement takes a keyboard resize after the edit is current.
     guard !applyingFieldRevision else { return }
     #if VIEWPORT && DEVELOPMENT
@@ -323,7 +323,9 @@ extension SessionView {
     setViewportAck(self, acknowledge)
     // UIKit can commit a push or deliver another drag position before the
     // run loop waits. Finish the measured layout while the scene is held.
-    if flushOwnerLayout(self, revision) { acknowledge(acknowledgement, .beforeWaiting) }
+    if flushOwnerLayout(self, revision) || resizingDialog {
+      acknowledge(acknowledgement, .beforeWaiting)
+    }
   }
 
   @objc func press(_ control: UIControl) {

@@ -1,10 +1,10 @@
 //! LLP 1161.001: `current(x)`, whether a resource shows an answer to its
 //! current call arguments, through each row of D1's table.
 
+use crate::exact_runner::Kernel;
 use crate::exact_runner::{
     Answer, DataError, DataSource, FailureKind, Outcome, Request, Response, Runner, Store, Value,
 };
-use crate::exact_runner::Kernel;
 use exact_kernel_style::PropId;
 
 /// `search(q)` answers later, one request per query; `fail` makes the next

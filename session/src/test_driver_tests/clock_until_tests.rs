@@ -71,7 +71,7 @@ fn clock_until_reports_the_last_value_and_leaves_later_timers_pending() {
         mode,
         |client, result| {
             assert_eq!(
-                result.failures,
+                messages(result.failures),
                 ["clock until state ticks == 1 within 5: not within the bound; last seen: 0"]
             );
             let Answer::Progress(progress) = call(client, Op::Progress)? else {

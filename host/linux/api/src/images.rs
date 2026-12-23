@@ -127,6 +127,24 @@ fn row_images(
     }
 }
 
+/// Every source an image can name, or `None` when data supplies it.
+pub fn sources(
+    plan: &Plan,
+    node: &exact_plan::NodesRow,
+    source: &exact_plan::BindingsRow,
+) -> Option<BTreeSet<String>> {
+    if let Some(id) = direct(plan.code(source.expr), Opcode::Str) {
+        return Some([plan.str(exact_plan::StrId(id)).to_owned()].into());
+    }
+    let mut values = BTreeSet::new();
+    let closed = exact_core_plan::closed_string_words(plan, source, |s| {
+        values.insert(s.to_owned());
+    });
+    (closed && !values.is_empty())
+        .then_some(values)
+        .or_else(|| row_images(plan, node, source))
+}
+
 fn charge(remaining: &mut usize, name: &str, len: usize) -> Result<(), String> {
     if len > 8 * MIB {
         return Err(format!("{name} exceeds 8 MiB"));
@@ -243,13 +261,7 @@ impl Images {
                     }
                     continue;
                 }
-                let mut values = BTreeSet::new();
-                let closed = exact_core_plan::closed_string_words(plan, &item, |s| {
-                    values.insert(s.to_owned());
-                });
-                let domain = (closed && !values.is_empty())
-                    .then_some(values)
-                    .or_else(|| row_images(plan, &node, &item));
+                let domain = sources(plan, &node, &item);
                 let remote = |keys: &BTreeSet<String>| keys.iter().any(|s| read_url(s));
                 if domain.as_ref().is_none_or(remote) {
                     // Only an authored fetch can authorize a computed URL.

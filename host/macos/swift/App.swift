@@ -19,6 +19,14 @@ let macAppName =
   Bundle.main.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String
   ?? ProcessInfo.processInfo.processName
 
+/// A menu bar section. Its identifier is the English or authored name in every language.
+@MainActor func macMenuSection(_ name: String, title: String) -> NSMenuItem {
+  let item = NSMenuItem(title: title, action: nil, keyEquivalent: "")
+  identifyMacMenu(item, name)
+  item.submenu = NSMenu(title: title)
+  return item
+}
+
 let macLaunchAppearance: NSAppearance? = {
   let args = ProcessInfo.processInfo.arguments
   guard let i = args.firstIndex(of: "--exact-appearance"), i + 1 < args.count else { return nil }
@@ -199,32 +207,40 @@ final class ExactMacAppDelegate: NSObject, NSApplicationDelegate {
 
   @MainActor private func installStandardMenuBar() {
     let mainMenu = NSMenu()
-    func add(_ menu: NSMenu, _ entries: [(String, Selector, String)]) {
-      for (t, a, k) in entries { menu.addItem(withTitle: t, action: a, keyEquivalent: k) }
-      mainMenu.addItem(withTitle: "", action: nil, keyEquivalent: "").submenu = menu
+    func section(_ name: String) -> NSMenu {
+      let item = macMenuSection(name, title: macMenuTitle(name))
+      mainMenu.addItem(item)
+      return item.submenu!
     }
-    let appMenu = NSMenu()
-    for (t, a, k) in [
-      ("Hide \(macAppName)", #selector(NSApplication.hide(_:)), "h"),
-      ("Hide Others", #selector(NSApplication.hideOtherApplications(_:)), "h"),
-      ("Show All", #selector(NSApplication.unhideAllApplications(_:)), ""),
-    ] { appMenu.addItem(withTitle: t, action: a, keyEquivalent: k) }
+    func add(_ menu: NSMenu, _ entries: [(String, Selector, String)]) {
+      for (t, a, k) in entries {
+        menu.addItem(withTitle: macMenuTitle(t), action: a, keyEquivalent: k)
+      }
+    }
+    let appMenu = section("")
+    add(
+      appMenu,
+      [
+        (macAppMenuTitle("Hide"), #selector(NSApplication.hide(_:)), "h"),
+        ("Hide Others", #selector(NSApplication.hideOtherApplications(_:)), "h"),
+        ("Show All", #selector(NSApplication.unhideAllApplications(_:)), ""),
+      ])
     appMenu.items[1].keyEquivalentModifierMask = [.command, .option]
     addMacServices(to: appMenu)
     appMenu.addItem(.separator())
-    add(appMenu, [("Quit \(macAppName)", #selector(NSApplication.terminate(_:)), "q")])
-    let editMenu = NSMenu(title: "Edit")
-    for (t, a, k) in [("Undo", Selector(("undo:")), "z"), ("Redo", Selector(("redo:")), "Z")] {
-      editMenu.addItem(withTitle: t, action: a, keyEquivalent: k)
-    }
+    add(appMenu, [(macAppMenuTitle("Quit"), #selector(NSApplication.terminate(_:)), "q")])
+    let editMenu = section("Edit")
+    add(editMenu, [("Undo", Selector(("undo:")), "z"), ("Redo", Selector(("redo:")), "Z")])
     editMenu.addItem(.separator())
-    for (t, a, k) in [
-      ("Cut", #selector(NSText.cut(_:)), "x"), ("Copy", #selector(NSText.copy(_:)), "c"),
-      ("Paste", #selector(NSText.paste(_:)), "v"),
-    ] { editMenu.addItem(withTitle: t, action: a, keyEquivalent: k) }
+    add(
+      editMenu,
+      [
+        ("Cut", #selector(NSText.cut(_:)), "x"), ("Copy", #selector(NSText.copy(_:)), "c"),
+        ("Paste", #selector(NSText.paste(_:)), "v"),
+      ])
     addMacPlainPaste(to: editMenu)
     add(editMenu, [("Select All", #selector(NSText.selectAll(_:)), "a")])
-    let windowMenu = NSMenu(title: "Window")
+    let windowMenu = section("Window")
     add(
       windowMenu,
       [

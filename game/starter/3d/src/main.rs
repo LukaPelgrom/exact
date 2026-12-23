@@ -3,7 +3,7 @@
 //! inspect a deterministic render.
 #![forbid(unsafe_code)]
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "android", target_os = "ios")))]
 fn main() -> std::process::ExitCode {
     use exact_game_native::{run, Options, Start};
     use exact_game_starter_3d::{bindings, Args, TheGame, IDENTITY, SEED};
@@ -20,5 +20,5 @@ fn main() -> std::process::ExitCode {
     })
 }
 
-#[cfg(target_arch = "wasm32")]
+#[cfg(any(target_arch = "wasm32", target_os = "android", target_os = "ios"))]
 fn main() {}
