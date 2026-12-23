@@ -1478,6 +1478,7 @@ grow = [
   [1, "Headings in a bundled or generic font are drawn on iOS at the weight they are measured with."],
   [25, "TypeScript mutations on iOS and macOS can send headers and binary bodies and read response fields within their byte limits."],
   [167, "An iOS app can place a live title beside Back, keep it legible as text size changes and group menu actions with symbols, subtitles and accessible names."],
+  [33, "An iOS app can handle or refuse a tap outside a native dialog sheet with closedby=\"any\"."],
 ]
 
 [[piece]]
@@ -3321,6 +3322,7 @@ grow = [
   [414, "Place blocks under legacy text alignment, and find the gap between floats that Chromium takes for a box or a line, including floats whose edges cross and floats without height (LLP 1186.000 S4.2, S4.4, S7.2)."],
   [119, "Keep per box whether its style suits the cold flex path, so that a first layout does not ask again, and store what a resize replaces once for its root and in smaller records (LLP 1186.006 D6)."],
   [170, "Release, compare and store the layouts a resize replaces with fewer steps and allocations, and keep the rows of a list as places where an edit can stop (LLP 1186, 1186.006)."],
+  [3, "Hold a stretched item with a preferred ratio at the width of its content in a row of definite height, as Chromium does (LLP 1186.000 S5.7)."],
 ]
 
 [[piece]]

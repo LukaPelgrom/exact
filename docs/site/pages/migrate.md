@@ -90,7 +90,7 @@ Then check the app for each platform you ship. A check without a host can pass e
 cargo run --locked -p exact-cli --bin exact -- check ios ../my-app/app.contract
 ```
 
-Exact 3 has 13 `@exact/*` packages: `auth-session`, `background`, `clipboard`, `device`, `keyboard`, `local-auth`, `local-server`, `media`, `notifications`, `oauth`, `photos`, `sign-in` and `webview`.
+Exact 3 has 14 `@exact/*` packages: `auth-session`, `background`, `clipboard`, `device`, `keyboard`, `local-auth`, `local-server`, `maps`, `media`, `notifications`, `oauth`, `photos`, `sign-in` and `webview`.
 
 Check [which operations run on each host](../../@main/modules/PACKAGES.md#where-packages-run) before porting a package call. The web runs selected operations. iOS, Android, macOS and Linux support `writeText` from `@exact/clipboard` as a statement. Standalone iOS builds also support audio recording through `@exact/media`. Standalone iOS and macOS apps without collections support `scheduleLocal`. Adding a grant cannot enable a missing operation.
 

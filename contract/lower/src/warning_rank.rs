@@ -20,6 +20,7 @@ pub fn rank(id: &str, message: &str) -> u8 {
         | "lower-header-no-bar"
         | "lower-navigation-key"
         | "lower-navigation-back-id"
+        | "lower-empty-path-parameter"
         | "lower-screen-by-state"
         | "lower-nested-button"
         | "lower-round-button-label"

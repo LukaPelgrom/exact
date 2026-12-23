@@ -155,7 +155,7 @@ impl fmt::Display for Failure {
             | Failure::Check(m)
             | Failure::Internal(m) => f.write_str(m),
             Failure::ResidentSwift { provider, .. } => write!(f,
-                "The prebuilt iOS development host cannot load app-owned Swift `{provider}`. Build a standalone simulator app."),
+                "The prebuilt iOS development host cannot load Swift provider `{provider}`. Build a standalone simulator app."),
             Failure::Compile(error) => write!(f, "app compilation refused: {error:?}"),
             Failure::Findings(findings) | Failure::Admission(findings) => {
                 let separator = if matches!(self, Failure::Admission(_)) {

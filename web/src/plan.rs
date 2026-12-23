@@ -10,8 +10,9 @@ use exact_location::url::web_path_key;
 use exact_plan::{
     bytecode::Instruction, ActionsId, ArmsId, BindingKind, BindingsRow, Code, HandlersId,
     HandlersRow, NodesId, NodesRow, Opcode, Plan as RawPlan, RegionKind, RegionsId, StrId,
-    TimersRow, TypesId, Value,
+    TimersRow, TypeKind, TypesId, Value,
 };
+use sha2::{Digest, Sha256};
 use std::{
     cell::{Cell, OnceCell, RefCell},
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
@@ -19,6 +20,51 @@ use std::{
     rc::Rc,
     sync::{Arc, OnceLock},
 };
+
+/// Hash a declared type independently of its plan table indices.
+pub(crate) fn type_key<T: serde::Serialize>(
+    plan: &RawPlan,
+    id: TypesId,
+    depth: usize,
+    seen: &mut BTreeMap<u32, [u8; 32]>,
+    kind: fn(TypeKind) -> T,
+) -> Result<[u8; 32], String> {
+    if let Some(key) = seen.get(&id.0) {
+        return Ok(*key);
+    }
+    if depth > 64 {
+        return Err("Type exceeds 64 levels. Simplify the nested type.".into());
+    }
+    let ty = plan.type_(id);
+    let element = ty
+        .elem
+        .map(|id| type_key(plan, id, depth + 1, seen, kind))
+        .transpose()?;
+    let fields = ty
+        .fields
+        .iter()
+        .map(|id| {
+            let field = plan.field(id);
+            Ok((
+                plan.str(field.name),
+                type_key(plan, field.ty, depth + 1, seen, kind)?,
+            ))
+        })
+        .collect::<Result<Vec<_>, String>>()?;
+    let key = Sha256::digest(
+        serde_json::json!([
+            kind(ty.kind),
+            plan.str(ty.name),
+            plan.list_maximum(id),
+            element,
+            fields
+        ])
+        .to_string(),
+    )
+    .into();
+    seen.insert(id.0, key);
+    Ok(key)
+}
 
 pub(crate) fn descendants(
     plan: &Plan,

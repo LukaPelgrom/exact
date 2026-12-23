@@ -27,21 +27,21 @@ use std::sync::Mutex;
 use std::time::Instant;
 
 // ---------------------------------------------------------------------------
-// 1. Locked 13-package Beta roster, pure HostSupportTable, codegen, and E7 receipts
+// 1. Standard package roster, pure HostSupportTable, codegen, and E7 receipts
 // ---------------------------------------------------------------------------
 
 #[test]
-fn full_beta_13_package_roster_validates_generates_and_builds_pure_host_support_table() {
+fn standard_package_roster_validates_generates_and_builds_pure_host_support_table() {
     let roster = all_roster_packages();
     assert_eq!(roster.len(), ROSTER_PACKAGE_COUNT);
 
-    // Verify exact locked Beta-13 tier and wave counts (LLP 1209.003 D1).
+    // The maps package extends Wave 2 without changing Wave 1B.
     assert_eq!(
         roster
             .iter()
             .filter(|p| p.tier == RosterTier::Tier1A)
             .count(),
-        12
+        13
     );
     assert_eq!(
         roster
@@ -62,10 +62,10 @@ fn full_beta_13_package_roster_validates_generates_and_builds_pure_host_support_
             .iter()
             .filter(|p| p.wave == RolloutWave::Wave2)
             .count(),
-        1
+        2
     );
 
-    // Unique IDs, clean validation, all-7-target coverage, and multi-target codegen across all 62.
+    // Unique IDs, clean validation, all-7-target coverage, and multi-target codegen.
     let mut seen_ids = BTreeSet::new();
     for item in &roster {
         assert!(
@@ -176,11 +176,11 @@ fn full_beta_13_package_roster_validates_generates_and_builds_pure_host_support_
 }
 
 // ---------------------------------------------------------------------------
-// 2. E14: Beta-13 multi-artifact containment, preflight, toolchain manifest
+// 2. E14: Multi-artifact containment, preflight, toolchain manifest
 // ---------------------------------------------------------------------------
 
 #[test]
-fn e14_beta_13_capability_app_per_artifact_containment_and_toolchain_manifest() {
+fn e14_multi_capability_app_per_artifact_containment_and_toolchain_manifest() {
     let schemas = all_first_party_schemas();
     let refs: Vec<&ModuleSchema> = schemas.iter().collect();
 
@@ -879,7 +879,7 @@ fn seeded_rfc_properties_release_scan_and_l1_serialized_vs_native_overhead() {
 }
 
 #[test]
-fn exported_declarations_match_all_13_schemas_without_drift() {
+fn exported_declarations_match_all_schemas_without_drift() {
     let dir = Path::new(DECLARATIONS_DIR);
     let schemas = all_first_party_schemas();
     let count = sync_declarations(&schemas, false)

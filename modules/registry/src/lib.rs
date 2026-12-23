@@ -1,4 +1,4 @@
-//! Locked 13-package Beta `@exact/*` roster registry, toolchain package resolver,
+//! Standard `@exact/*` package registry, toolchain package resolver,
 //! public release record sanitizer, and host-support table builder
 //! (LLP 1172.008 E7, E8, E10, E12, E13, E14; LLP 1209.003 D1).
 #![forbid(unsafe_code)]
@@ -13,8 +13,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::Path;
 
-/// Expected total first-party `@exact/*` package count in the locked Beta roster (LLP 1209.003 D1).
-pub const ROSTER_PACKAGE_COUNT: usize = 13;
+pub const ROSTER_PACKAGE_COUNT: usize = 14;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -50,7 +49,7 @@ pub struct ToolchainPackageEntry {
     pub toolchain_uri: String,
 }
 
-/// Complete toolchain manifest resolving all 62 `@exact/*` packages from a pinned toolchain install.
+/// Toolchain manifest resolving standard packages from a pinned toolchain install.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ToolchainPackageManifest {
     pub toolchain_version: String,
@@ -58,7 +57,7 @@ pub struct ToolchainPackageManifest {
     pub packages: BTreeMap<String, ToolchainPackageEntry>,
 }
 
-/// Returns the locked 13 Beta `@exact/*` packages (LLP 1209.003 D1) with their tier and wave.
+/// Standard packages, including the locked Beta roster (LLP 1209.003 D1).
 pub fn all_roster_packages() -> Vec<RosterPackage> {
     use RolloutWave::*;
     use RosterTier::*;
@@ -76,7 +75,8 @@ pub fn all_roster_packages() -> Vec<RosterPackage> {
         entry(Tier1A, Wave1B, exact_pkg_clipboard::schema()),
         entry(Tier1A, Wave1B, exact_pkg_device::schema()),
         entry(Tier1B, Wave1B, exact_pkg_local_server::schema()),
-        // Wave 2 — 1 Tier-1A = 1 package
+        // Wave 2
+        entry(Tier1A, Wave2, exact_pkg_maps::schema()),
         entry(Tier1A, Wave2, exact_pkg_keyboard::schema()),
     ]
 }
@@ -85,7 +85,7 @@ fn entry(tier: RosterTier, wave: RolloutWave, schema: ModuleSchema) -> RosterPac
     RosterPackage { tier, wave, schema }
 }
 
-/// Returns all 62 validated first-party `ModuleSchema` declarations.
+/// Returns the first-party declarations.
 pub fn all_first_party_schemas() -> Vec<ModuleSchema> {
     all_roster_packages()
         .into_iter()
@@ -93,14 +93,14 @@ pub fn all_first_party_schemas() -> Vec<ModuleSchema> {
         .collect()
 }
 
-/// Builds the complete pure source-derived `HostSupportTable` across all 62 `@exact/*` packages (E7).
+/// Builds the complete pure source-derived `HostSupportTable` across all `@exact/*` packages (E7).
 pub fn build_full_host_support_table() -> Result<HostSupportTable, Vec<SchemaError>> {
     let schemas = all_first_party_schemas();
     let refs: Vec<&ModuleSchema> = schemas.iter().collect();
     HostSupportTable::generate(&refs)
 }
 
-/// Resolves all 62 `@exact/*` packages from a pinned toolchain install with zero checkout `file:` URIs (E14).
+/// Resolves standard packages from a pinned toolchain install with zero checkout `file:` URIs (E14).
 pub fn build_toolchain_manifest(
     toolchain_version: &str,
     toolchain_digest: &str,

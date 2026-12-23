@@ -727,7 +727,8 @@ fn keyed_min_width<const COMPONENTS: bool>(p: &Plan, port: NodesId) -> bool {
 #[derive(PartialEq)]
 enum FlexRole {
     Row,
-    Port,
+    // Holds the least width of the row, which a full-width port takes whole.
+    Port(i32),
     Sibling,
 }
 
@@ -774,7 +775,11 @@ fn flex_units(p: &Plan, id: NodesId, role: FlexRole) -> Option<i32> {
             Appearance if v.as_str() == Some("none") => {}
             Display if row && v.as_str() == Some("flex") => {}
             FlexDirection if row && matches!(v.as_str(), Some("row" | "row-reverse")) => {}
-            Width if row && v.as_str() == Some("100%") => {}
+            Width if v.as_str() == Some("100%") => match role {
+                FlexRole::Row => {}
+                FlexRole::Port(row) => width = Some(row),
+                FlexRole::Sibling => return None,
+            },
             Width => width = Some(layout_units(&v)?),
             MinWidth => minimum = Some(layout_units(&v)?),
             FlexGrow if row || v.as_number() == Some(1.) => {}
@@ -790,8 +795,8 @@ fn flex_units(p: &Plan, id: NodesId, role: FlexRole) -> Option<i32> {
         // The port's automatic minimum can only enlarge it. A sibling's
         // automatic minimum could consume the port's share.
         (true, true, None, Some(0)) => Some(1),
-        (true, true, None, None) if role == FlexRole::Port => Some(1),
-        (false, false, Some(n), None | Some(0)) if role == FlexRole::Sibling => Some(n),
+        (true, true, None, None) if role != FlexRole::Sibling => Some(1),
+        (false, false, Some(n), None | Some(0)) if n > 0 || role == FlexRole::Sibling => Some(n),
         _ => None,
     }
 }
@@ -811,9 +816,10 @@ fn positive_flex_width(p: &Plan, port: NodesId) -> bool {
     {
         return false;
     }
-    let Some(mut available) = flex_units(p, row, FlexRole::Row) else {
+    let Some(row_width) = flex_units(p, row, FlexRole::Row) else {
         return false;
     };
+    let mut available = row_width;
     for (i, node) in p
         .nodes
         .iter()
@@ -822,7 +828,7 @@ fn positive_flex_width(p: &Plan, port: NodesId) -> bool {
     {
         let id = NodesId(i as u32);
         let role = if id == port {
-            FlexRole::Port
+            FlexRole::Port(row_width)
         } else {
             FlexRole::Sibling
         };
@@ -1241,7 +1247,7 @@ fn repairs() -> impl Iterator<Item = (&'static str, &'static str)> {
         ("list.intrinsic-row-height", "Give the measured text or its enclosing row a definite row height"),
         ("list.grouped-cells", "Use an ungrouped list or select the grouped-cell host"),
         ("list.scroll-overflow", "Use auto, scroll or hidden vertical overflow on the eager list so the layout supplies its scroll extent"),
-        ("list.eager-cross-size", "Give the list a positive fixed width, or give its keyed block row a positive minimum width without horizontal margins, translation or scaling"),
+        ("list.eager-cross-size", "Give the list a positive fixed width, let it fill a root flex row with `flex=1` or `width=\"100%\"`, or give its keyed block row a positive minimum width without horizontal margins, translation or scaling"),
         ("list.content-alignment", "Start the list content at its block start instead of aligning overflowing rows to the center or end"),
         ("list.collapsing-margin", "Put the vertical spacing inside the row or use a flex parent to contain the list margin"),
         ("list.window-flex-percentage-height", "Give the flex row a fixed height or its descendants fixed height bounds"),

@@ -1243,8 +1243,8 @@ impl std::fmt::Display for FieldPath<'_> {
     }
 }
 
-#[cfg(test)]
-fn validate_json_value(
+/// Check a view payload against the same wire types as an operation.
+pub fn validate_json_value(
     schema: &ModuleSchema,
     field: &str,
     ty: &TypeRef,

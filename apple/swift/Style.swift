@@ -615,9 +615,15 @@ extension SessionView {
       let layer =
         (current as? ScopedPaintLayer) ?? (takePooledLayer() as? ScopedPaintLayer)
         ?? ScopedPaintLayer()
-      layer.traitOwner = views[id] ?? placed?.0 ?? self
+      let owner = views[id] ?? placed?.0 ?? self
+      layer.traitOwner = owner
+      // Before insertion, an inheriting view still reports the device scheme.
+      let useSession = owner.superview == nil && owner.overrideUserInterfaceStyle == .unspecified
+      let traits = useSession ? traitCollection : owner.traitCollection
+      layer.paintedTraits = traits
     #else
       let layer = current ?? takePooledLayer() ?? CALayer()
+      let traits = traitCollection
     #endif
     suppressLayerActions(layer)
     layers[id] = layer
@@ -635,7 +641,7 @@ extension SessionView {
         placeLayer(layer, below: view.layer, in: parent)
       }
     }
-    paint(p, n.frame.size, on: layer, fill: fill, separator: separator)
+    paint(p, n.frame.size, on: layer, fill: fill, separator: separator, in: traits)
     clipPaintCorners(id, layer)
   }
   private func clipPaintCorners(_ id: UInt32, _ layer: CALayer?) {
@@ -682,15 +688,9 @@ extension SessionView {
   }
   func paint(
     _ p: ExactScenePaint, _ size: CGSize, on layer: CALayer, fill: UIColor? = nil,
-    separator: UIColor? = nil
+    separator: UIColor? = nil, in appearance: UITraitCollection? = nil
   ) {
-    #if COLOUR_SCOPES
-      let scoped = layer as? ScopedPaintLayer
-      let traits = scoped?.traitOwner?.traitCollection ?? traitCollection
-      scoped?.paintedTraits = traits
-    #else
-      let traits = traitCollection
-    #endif
+    let traits = appearance ?? traitCollection
     let scheme = traits.userInterfaceStyle.rawValue
     let colour: (UInt32, UInt32) -> UIColor = { self.packedColour($0, $1, in: traits) }
     let key = ObjectIdentifier(layer)

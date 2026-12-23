@@ -1,0 +1,158 @@
+{
+  "enums": {},
+  "kind": "module-schema",
+  "name": "@exact/maps",
+  "operations": [],
+  "publishedValues": {},
+  "schemaVersion": 1,
+  "shapes": {
+    "MapBounds": {
+      "east": {
+        "optional": false,
+        "type": "number",
+        "wire": {
+          "kind": "float",
+          "max": 180.0,
+          "min": -180.0
+        }
+      },
+      "north": {
+        "optional": false,
+        "type": "number",
+        "wire": {
+          "kind": "float",
+          "max": 90.0,
+          "min": -90.0
+        }
+      },
+      "south": {
+        "optional": false,
+        "type": "number",
+        "wire": {
+          "kind": "float",
+          "max": 90.0,
+          "min": -90.0
+        }
+      },
+      "west": {
+        "optional": false,
+        "type": "number",
+        "wire": {
+          "kind": "float",
+          "max": 180.0,
+          "min": -180.0
+        }
+      }
+    },
+    "MapCenter": {
+      "latitude": {
+        "optional": false,
+        "type": "number",
+        "wire": {
+          "kind": "float",
+          "max": 90.0,
+          "min": -90.0
+        }
+      },
+      "longitude": {
+        "optional": false,
+        "type": "number",
+        "wire": {
+          "kind": "float",
+          "max": 180.0,
+          "min": -180.0
+        }
+      }
+    },
+    "MapRegion": {
+      "bounds": {
+        "optional": false,
+        "type": "MapBounds",
+        "wire": {
+          "kind": "named",
+          "name": "MapBounds"
+        }
+      },
+      "center": {
+        "optional": false,
+        "type": "MapCenter",
+        "wire": {
+          "kind": "named",
+          "name": "MapCenter"
+        }
+      },
+      "zoom": {
+        "optional": false,
+        "type": "number",
+        "wire": {
+          "kind": "float",
+          "max": 22.0,
+          "min": 0.0
+        }
+      }
+    }
+  },
+  "slices": {
+    "core": {
+      "adapterSources": {
+        "ios": [
+          "swift/MapProvider.swift"
+        ],
+        "macos": [
+          "swift/MapProvider.swift"
+        ]
+      },
+      "grants": [],
+      "linkUnit": "exact_pkg_maps_mapkit"
+    }
+  },
+  "streams": {},
+  "targetRefusals": {
+    "android": "MapLibre requires native libraries in Android packages. Use the map on iOS or macOS.",
+    "linux": "This host cannot embed a MapLibre Native surface. Use the map on iOS or macOS.",
+    "tvos": "The MapKit camera has no tvOS focus and remote binding. Use the map on iOS or macOS.",
+    "web": "The MapLibre GL JS provider is unavailable. Use the map on iOS or macOS.",
+    "windows": "This host cannot embed a MapLibre Native surface. Use the map on iOS or macOS."
+  },
+  "version": "0.1.0",
+  "views": {
+    "Map": {
+      "commands": [],
+      "doc": "A pan and zoom map.",
+      "events": [
+        {
+          "doc": "Reports the viewport after a move settles.",
+          "name": "onregionchange",
+          "payload": {
+            "kind": "named",
+            "name": "MapRegion"
+          }
+        }
+      ],
+      "grants": [],
+      "name": "Map",
+      "props": [
+        {
+          "doc": "",
+          "name": "center",
+          "optional": false,
+          "type": {
+            "kind": "named",
+            "name": "MapCenter"
+          }
+        },
+        {
+          "doc": "",
+          "name": "zoom",
+          "optional": false,
+          "type": {
+            "kind": "float",
+            "max": 22.0,
+            "min": 0.0
+          }
+        }
+      ],
+      "slice": "core"
+    }
+  }
+}

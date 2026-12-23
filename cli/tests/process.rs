@@ -634,7 +634,7 @@ test "Fail one query":
         "title: string, summary: string",
         "summary: string, title: string",
     );
-    refuse(&swapped, "field order");
+    refuse(&swapped, "Rust inputs changed");
     fs::write(app.join("rust/src/lib.rs"), "").unwrap();
     refuse(source, "Rust inputs changed");
 }

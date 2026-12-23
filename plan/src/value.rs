@@ -403,6 +403,9 @@ impl Value {
         }
     }
 
+    /// Bump when the canonical bytes or their interpretation change.
+    pub const ENCODING_VERSION: u32 = 1;
+
     /// Canonical encoding into `w`: a tag byte then the payload.
     pub fn encode(&self, w: &mut Writer) {
         w.extend_with(|buf| self.encode_into(buf));

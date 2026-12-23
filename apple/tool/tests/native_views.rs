@@ -1098,30 +1098,10 @@ fn duo_keyboard_handoff() -> exact_apple_tool::Result<()> {
 }
 
 #[cfg(target_os = "macos")]
-fn check_native_fixture(
-    name: &str,
-    contract: &str,
-    test: &str,
-    source: &str,
-) -> exact_apple_tool::Result<()> {
-    use exact_apple_tool::{build, simulator::Simulator};
-    let product = build::build_app_core_from(
-        build::Options {
-            simulator: true,
-            development: false,
-            reference: false,
-        },
-        name,
-        &repo_root().join("apple/tool/tests").join(contract),
-    )?;
-    let mut device = Simulator::named(&format!("{name}-{}", std::process::id()))?;
-    let result = device.install(&product).and_then(|()| {
-        let source = source.replace("PRODUCT_IDENTIFIER", &product.identifier);
-        xctest::run_xctest(&device, test, &source)
-    });
-    device.delete()?;
-    result
-}
+#[path = "native_views/simulator.rs"]
+mod simulator;
+#[cfg(target_os = "macos")]
+use simulator::check_native_fixture;
 
 #[cfg(target_os = "macos")]
 #[test]

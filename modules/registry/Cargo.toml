@@ -16,7 +16,7 @@ exact-module-schema = { path = "../schema" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 
-# Locked 13 first-party Beta @exact/* packages (LLP 1209.003 D1)
+# Standard packages (LLP 1172.008.000)
 exact-pkg-auth-session = { path = "../packages/auth-session" }
 exact-pkg-background = { path = "../packages/background" }
 exact-pkg-clipboard = { path = "../packages/clipboard" }
@@ -24,6 +24,7 @@ exact-pkg-device = { path = "../packages/device" }
 exact-pkg-keyboard = { path = "../packages/keyboard" }
 exact-pkg-local-auth = { path = "../packages/local-auth" }
 exact-pkg-local-server = { path = "../packages/local-server" }
+exact-pkg-maps = { path = "../packages/maps" }
 exact-pkg-media = { path = "../packages/media" }
 exact-pkg-notifications = { path = "../packages/notifications" }
 exact-pkg-oauth = { path = "../packages/oauth" }

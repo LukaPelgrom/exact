@@ -13,6 +13,7 @@ use super::{compiler_call, digest, name_error, unknown, ByLocal, Import, Loader,
 use crate::CompileError;
 use crate::RelatedLocation;
 use contract_syntax::scope::{Elsewhere, Kind, Missing, Scope};
+use exact_module_schema::local::{MAPS, MAPS_PROVIDER};
 use std::collections::{HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
 
@@ -658,9 +659,11 @@ impl Loader<'_, '_> {
             let Origin::Pinned(id) = &self.sources.origins[index] else {
                 continue;
             };
-            if !id.starts_with("local/") {
-                continue;
-            }
+            let provider = match id.as_str() {
+                MAPS => MAPS_PROVIDER,
+                name if name.starts_with("local/") => name,
+                _ => continue,
+            };
             let error = |why| {
                 vec![name_error(
                     "contract-use-declaration",
@@ -682,9 +685,13 @@ impl Loader<'_, '_> {
                     .or_insert_with(|| names[&key].clone());
                 names.insert(key, name.clone());
             }
-            for (declared, view) in
-                crate::package_views::local(id, &declaration, names).map_err(error)?
+            for (declared, mut view) in
+                crate::package_views::local(provider, &declaration, names).map_err(error)?
             {
+                // A view-only package has no operation row to carry its pinned schema.
+                if provider == MAPS_PROVIDER {
+                    view.extension = format!("schema:core:{}", self.sources.digests[index]);
+                }
                 for ((kind, name), to) in names.iter_mut() {
                     if *kind == Kind::Call
                         && name
@@ -810,10 +817,15 @@ impl Loader<'_, '_> {
                         self.edge_errors.push(error);
                     }
                     for (kind, to) in found {
-                        if kind == Kind::Component
-                            && self.sources.views.contains_key(&to)
-                            && !contract_lower::is_module_tag(n.local())
-                        {
+                        let view = self
+                            .sources
+                            .views
+                            .get(&to)
+                            .filter(|_| kind == Kind::Component);
+                        let camera =
+                            n.alias.is_none() && view.is_some_and(|v| v.package == MAPS_PROVIDER);
+                        let local = if camera { "map" } else { n.local() };
+                        if view.is_some() && !camera && !contract_lower::is_module_tag(local) {
                             return Err(name_error(
                                 "contract-use-view-tag",
                                 format!(
@@ -823,7 +835,7 @@ impl Loader<'_, '_> {
                                 n.span,
                             ));
                         }
-                        if kind == Kind::Component && self.sources.views.contains_key(&to) {
+                        if view.is_some() {
                             for ((namespace, name), command) in &from.names {
                                 let Some((owner, member)) = name.split_once('.') else {
                                     continue;
@@ -836,7 +848,7 @@ impl Loader<'_, '_> {
                                 }
                             }
                         }
-                        let key = (kind, n.local().to_owned());
+                        let key = (kind, local.to_owned());
                         match names.get(&key) {
                         Some(prior) if *prior == to => {}
                         Some(_) if unique[index].contains_key(&key) => {

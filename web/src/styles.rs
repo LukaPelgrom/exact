@@ -7,7 +7,7 @@
 //! `web/tests/styles-browser.test.mjs`; its recorded verdicts are
 //! `web/tests/styles-chrome.json`.
 
-use crate::control_emission::choose;
+use crate::control_emission::{choose, when};
 use crate::events::Template;
 use contract_lower::{style_names::STYLE_NAMES, tags::AttrTarget};
 use cssparser::{Parser, ParserInput, Token};
@@ -354,14 +354,24 @@ pub(crate) fn control_paint(
         Ok(None)
     };
     for look in plan.looks.iter() {
+        let site = look.node.0 as usize;
         let selector = match look.state {
             1 => ":hover",
             2 => ":focus-visible",
-            _ => return Err((look.node.0 as usize, "a supported control state".into())),
+            _ => return Err((site, "a supported control state".into())),
         };
+        // After a tap, a touch screen leaves `:hover` on the control until the next one.
+        let hover = when(selector == ":hover");
+        let open = hover("@media (any-hover:hover){");
+        census.control_paint.entry(site).or_default().push_str(open);
         for id in look.bindings.iter() {
-            paint(census, look.node.0 as usize, selector, plan.binding(id))?;
+            paint(census, site, selector, plan.binding(id))?;
         }
+        census
+            .control_paint
+            .entry(site)
+            .or_default()
+            .push_str(hover("}"));
     }
     for (site, node) in plan.view_nodes() {
         let mut slop = std::collections::BTreeMap::new();

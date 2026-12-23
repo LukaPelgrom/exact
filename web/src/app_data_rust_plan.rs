@@ -35,7 +35,7 @@ pub struct Entry<'a> {
     pub(super) plan: &'a Plan,
     known: Vec<bool>,
     name: &'a str,
-    names: BTreeSet<&'a str>,
+    pub(super) sources: BTreeMap<&'a str, &'a exact_plan::SourcesRow>,
     reads: Vec<exact_plan::bytecode::Instruction>,
 }
 
@@ -86,21 +86,29 @@ impl<'a> Entry<'a> {
                 );
             return Err(Refusal::new("web.rust-bake-carrier", message).at(name));
         }
+        let sources = plan
+            .sources
+            .iter()
+            .filter_map(|row| {
+                let source = plan.str(row.name);
+                names.contains(source).then_some((source, row))
+            })
+            .collect();
         let reads = resource_steps(plan)
             .map_err(|reason| Refusal::new("web.rust-bake-plan", reason).at(name))?;
         let entry = Self {
             plan,
             known,
             name,
-            names,
+            sources,
             reads,
         };
         entry.check_carrier(&view)?;
         Ok(entry)
     }
 
-    pub fn names(&self) -> &BTreeSet<&'a str> {
-        &self.names
+    pub fn names(&self) -> impl Iterator<Item = &'a str> + '_ {
+        self.sources.keys().copied()
     }
 
     /// Ask the entry's initial resources at the runner seam. An answer whose type
@@ -111,20 +119,9 @@ impl<'a> Entry<'a> {
         &self,
         call: impl FnMut(&[u8]) -> Result<Value, Refusal>,
     ) -> Result<Plan, Refusal> {
-        let types = self
-            .plan
-            .sources
-            .iter()
-            .filter_map(|row| {
-                let source = self.plan.str(row.name);
-                self.names.contains(source).then_some((source, row.ty))
-            })
-            .collect();
         let failure = RefCell::new(None);
         let source = Evaluation {
-            plan: self.plan,
-            known: &self.known,
-            types,
+            entry: self,
             call,
             answers: BTreeMap::new(),
             refusal: &failure,
@@ -272,9 +269,7 @@ fn known_at_entry(plan: &web_plan::Plan, row: &exact_plan::ResourcesRow) -> bool
 }
 
 struct Evaluation<'a, F> {
-    plan: &'a exact_plan::Plan,
-    known: &'a [bool],
-    types: BTreeMap<&'a str, TypesId>,
+    entry: &'a Entry<'a>,
     call: F,
     answers: BTreeMap<Vec<u8>, Value>,
     refusal: &'a RefCell<Option<Refusal>>,
@@ -360,7 +355,7 @@ where
         args: &[Value],
     ) -> Result<Answer, DataError> {
         if !matches!(target, Target::Resource(index)
-            if self.known.get(index) == Some(&true))
+            if self.entry.known.get(index) == Some(&true))
         {
             return Err(DataError::Unavailable(format!(
                 "{name} has no fixed entry arguments"
@@ -370,7 +365,7 @@ where
     }
 
     fn query(&mut self, name: &str, args: &[Value]) -> Result<Value, DataError> {
-        let Some(&ty) = self.types.get(name) else {
+        let Some(source) = self.entry.sources.get(name) else {
             return Err(DataError::Unavailable(format!(
                 "{name} has no publication answer"
             )));
@@ -382,7 +377,9 @@ where
         if let Some(value) = self.answers.get(&request) {
             return Ok(value.clone());
         }
-        match (self.call)(&request).and_then(|value| checked_answer(self.plan, ty, value)) {
+        match (self.call)(&request)
+            .and_then(|value| checked_answer(self.entry.plan, source.ty, value))
+        {
             Ok(value) => {
                 self.answers.insert(request, value.clone());
                 Ok(value)

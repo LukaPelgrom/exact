@@ -401,4 +401,6 @@ The build uses the first value it finds in the process environment, `.env.local`
 - A request to a server: a `source` in Contract.
 - A platform feature, such as the camera or a file: a standard package or an [app-owned module](../../@main/modules/AUTHORING.md).
 
-A data source written in Rust works on one host at a time today (`rust.module.package` on the web, a `logic/` crate on Linux, `store.rs` on macOS), so put logic that every host runs in `app.ts`.
+Use `app.ts` for logic that runs on every host. Rust integrations vary by host. The web publisher can evaluate `rust.module.package` during the build. Live Rust sources use a `logic/` crate on Linux or `store.rs` on macOS.
+
+For fixed queries, iOS and Linux builds can share `rust/answers.json`. Run `exact-web-bake snapshot APP` and save its output there only on success. Prepare it again if the Rust package name, `rust/Cargo.toml`, `rust/src/lib.rs`, query names, arguments or types change. Record field order matters. An Exact update requires fresh answers if it changes the value encoding or how the evaluator runs the module. Adding an unrelated style property leaves the answers valid.

@@ -239,9 +239,12 @@ fn declared_view(
             span: Span::default(),
             written: true,
         };
-        if contract_lower::tags::rows(&attr)
-            .iter()
-            .any(|row| row.affects_layout())
+        // On a map the authored zoom controls the camera. Style rules still scale the box.
+        let camera = package == exact_module_schema::local::MAPS_PROVIDER && name == "zoom";
+        if !camera
+            && contract_lower::tags::rows(&attr)
+                .iter()
+                .any(|row| row.affects_layout())
         {
             return Err(DeclarationError {
                 id: "bake-view-prop-layout",

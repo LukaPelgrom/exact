@@ -1,4 +1,4 @@
-check = "cargo test -p exact-apple-tool --lib --test simulator --test text_styles ink::ink_styles_are_admitted_for_every_interface_value -- build::account_origin::tests::associated_domains build::catalogue::tests:: build::delivery::tests::expression_record build::images::tests:: build::launch_link_tests:: build::swift_hooks::tests::viewport_scroll_selects_the_gesture_base_and_editor_reveal selection::tests:: tests::build_request_checks_the_plan_before_prebuilding fixtures::schema::every_published_field_has_operations_or_a_named_reason paragraph::paragraph_styles_are_admitted_for_every_css_whitespace_mode spacing::letter_spacing_admits_numeric_pixels_and_names_other_forms spacing::spacing_frontend_names_the_property_for_an_unknown_keyword"
+check = "cargo test -p exact-apple-tool --lib --test simulator --test text_styles ink::ink_styles_are_admitted_for_every_interface_value -- build::account_origin::tests::associated_domains build::catalogue::tests:: build::delivery::tests::expression_record build::delivery::tests::signed_map_update build::images::tests:: build::launch_link_tests:: build::swift_hooks::tests::viewport_scroll_selects_the_gesture_base_and_editor_reveal selection::tests:: tests::build_request_checks_the_plan_before_prebuilding fixtures::schema::every_published_field_has_operations_or_a_named_reason paragraph::paragraph_styles_are_admitted_for_every_css_whitespace_mode spacing::letter_spacing_admits_numeric_pixels_and_names_other_forms spacing::spacing_frontend_names_the_property_for_an_unknown_keyword"
 measured_ms = 2031
 budget_ms = 4100
 readings_ms = [2031, 2030, 1989, 2016, 1996]
@@ -31,6 +31,7 @@ paths = [
     "delivery/tests/common",
     "engine/core-link",
     "kernel/tables/schema.json",
+    "modules/packages/maps",
     "scene/tables/scene.json",
     "toolchain/device",
     "toolchain/mobile_release.py",

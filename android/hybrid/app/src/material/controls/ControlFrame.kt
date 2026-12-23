@@ -36,12 +36,18 @@ internal class ControlFrame(private val scene: SceneState, private val density: 
         return box
     }
 
-    /** Whether the node has no opacity, transform, blur, gesture or live region of its own. */
-    fun plain(node: SceneNode) = node.opacity == 1f && node.backdrop == null && !node.hasGesture &&
+    /**
+     * Whether the node has no opacity, transform, blur, gesture or live region of its own. One that
+     * [slides] may be moved sideways.
+     */
+    fun plain(node: SceneNode, slides: Boolean = false) = node.opacity == 1f && node.backdrop == null && !node.hasGesture &&
         !node.isAxLivePolite && !node.isAxLiveAssertive &&
-        (node.motion?.let { it.scale == 1f && it.tx == 0f && it.ty == 0f } ?: true) &&
+        (node.motion?.let { it.scale == 1f && it.ty == 0f } ?: true) &&
         scene.transforms.visual(node.id, null) == null &&
-        scene.transforms.dx(node) == 0f && scene.transforms.dy(node) == 0f
+        (slides || shift(node) == 0f) && scene.transforms.dy(node) == 0f
+
+    /** How far a transform moves the node to the right. */
+    fun shift(node: SceneNode) = if (scene.transforms.hasTransform(node.id)) scene.transforms.dx(node) else node.motion?.tx ?: 0f
 
     private val SceneNode.cutsCorners get() =
         clipEnabled && (radiusTL > 0f || radiusTR > 0f || radiusBR > 0f || radiusBL > 0f)

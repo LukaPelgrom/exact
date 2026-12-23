@@ -249,6 +249,12 @@ impl Item {
         Ok(item)
     }
 
+    /// Whether a row's item has a height of its own, or one that stretching gives it before the
+    /// row is laid out.
+    pub fn has_definite_height(&self) -> bool {
+        self.metrics.size[1].is_some() || self.cross_size_suggestion.is_some()
+    }
+
     fn preferred_ratio_width(&self, s: &BoxStyle) -> Option<U> {
         let m = &self.metrics;
         m.ratio(s, 0, m.clamp(1, m.size[1]?))

@@ -1,24 +1,21 @@
 // A worker frame can supersede a queued report. Start each revision with
 // what the engine actually saw and sample after AppKit has tiled the clip.
 @MainActor final class MacScrollGeometry {
-  private enum Reading: Equatable {
-    case detached
-    case mounted(SIMD4<Float>, SIMD4<Float>, SIMD4<Float>)
+  private struct Reading: Equatable {
+    let insets, frame, content: SIMD4<Float>
 
-    static func mounted(_ sample: ExactScrollMeasurement) -> Reading {
-      let e = sample.adjusted
-      let f = sample.frame
-      let c = sample.content
-      return .mounted(
-        SIMD4(e.top, e.right, e.bottom, e.left), SIMD4(f.x, f.y, f.width, f.height),
-        SIMD4(c.x, c.y, c.width, c.height))
+    init(_ sample: ExactScrollMeasurement) {
+      let (e, f, c) = (sample.adjusted, sample.frame, sample.content)
+      insets = SIMD4(e.top, e.right, e.bottom, e.left)
+      frame = SIMD4(f.x, f.y, f.width, f.height)
+      content = SIMD4(c.x, c.y, c.width, c.height)
     }
   }
 
   private var pending = false
   private var dirty: Set<UInt32> = []
   private var revision: UInt64?
-  private typealias Reader = (id: ExactContentOwnerId, fields: UInt8, reported: Reading)
+  private typealias Reader = (id: ExactContentOwnerId, fields: UInt8, reported: Reading?)
   private var readers: [UInt32: Reader] = [:]
 
   func schedule(_ host: SessionView, node: UInt32? = nil, fields: UInt8 = .max) {
@@ -48,9 +45,9 @@
       guard let port = host.views[id.node] as? SceneScrollView,
         host.snapshot?.node(id.node)?.generation == id.generation
       else { return }
-      let reading: Reading
+      let mounted = port.window != nil
       var sample = ExactScrollMeasurement()
-      if port.window != nil {
+      if mounted {
         func rect(_ r: CGRect, axes: UInt8) -> ExactSegmentRect {
           ExactSegmentRect(
             x: axes & 1 == 0 ? 0 : Float(r.origin.x), y: axes & 2 == 0 ? 0 : Float(r.origin.y),
@@ -68,18 +65,13 @@
         if fields & 4 != 0 {
           sample.content = rect(port.documentView?.frame ?? .zero, axes: fields >> 5)
         }
-        reading = .mounted(sample)
-      } else {
-        reading = .detached
       }
+      let reading = mounted ? Reading(sample) : nil
       guard reading != reported else { return }
-      let status: Int32
-      switch reading {
-      case .mounted:
-        status = exact_session_update_scroll_geometry(session, current, id, &sample)
-      case .detached:
-        status = exact_session_update_scroll_geometry(session, current, id, nil)
-      }
+      let status =
+        mounted
+        ? exact_session_update_scroll_geometry(session, current, id, &sample)
+        : exact_session_update_scroll_geometry(session, current, id, nil)
       if status >= 0 { readers[id.node]?.reported = reading }
       if status == -2 { dirty.insert(id.node) }
       if status > 0 { changed = true }
@@ -96,8 +88,7 @@
       while true {
         let target = nextMacScrollGeometry(session, &cursor, &id, &fields, &prior)
         guard target != 0 else { break }
-        let reported: Reading = target == 2 ? .mounted(prior) : .detached
-        let reader: Reader = (id, fields, reported)
+        let reader: Reader = (id, fields, target == 2 ? Reading(prior) : nil)
         readers[id.node] = reader
         read(reader)
       }

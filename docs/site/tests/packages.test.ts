@@ -307,11 +307,11 @@ test('seeded guide drift mutations are refused', () => {
     validatePackagesGuide(
       guide.replace(
         '## Features without a standard package',
-        '### `@exact/maps`\n\n| Operation | Options | Result | Grants |\n|---|---|---|---|\n| `show` | none | none | none |\n\n## Features without a standard package',
+        '### `@exact/contacts`\n\n| Operation | Options | Result | Grants |\n|---|---|---|---|\n| `show` | none | none | none |\n\n## Features without a standard package',
       ),
       declared,
     ),
-  ).toContain('undeclared package section under ## Packages: @exact/maps');
+  ).toContain('undeclared package section under ## Packages: @exact/contacts');
   expect(validatePackagesGuide(guide.replace('## Packages', '## Package list'), declared)).toContain(
     'missing "## Packages" section',
   );
@@ -339,23 +339,23 @@ test('seeded guide drift mutations are refused', () => {
   expect(
     validatePackagesGuide(
       guide
-        .replace('Exact includes 13 standard packages', 'Exact includes 14 standard packages')
+        .replace('Exact includes 14 standard packages', 'Exact includes 15 standard packages')
         .replace(
           '| [`@exact/webview`](#exactwebview) | Web view storage partitions | Refused |',
-          '| [`@exact/webview`](#exactwebview) | Web view storage partitions | Refused |\n| [`@exact/maps`](#exactmaps) | Maps | Refused |',
+          '| [`@exact/webview`](#exactwebview) | Web view storage partitions | Refused |\n| [`@exact/contacts`](#exactcontacts) | Contacts | Refused |',
         )
         .replace(
           '## Features without a standard package',
-          '### `@exact/maps`\n\n| Operation | Options | Result | Grants |\n|---|---|---|---|\n| `show` | none | none | none |\n\n## Features without a standard package',
+          '### `@exact/contacts`\n\n| Operation | Options | Result | Grants |\n|---|---|---|---|\n| `show` | none | none | none |\n\n## Features without a standard package',
         ),
-      { ...declared, '@exact/maps': ['show'] },
+      { ...declared, '@exact/contacts': ['show'] },
     ),
-  ).toContain('declared package still listed under ## Features without a standard package: @exact/maps');
+  ).toContain('declared package still listed under ## Features without a standard package: @exact/contacts');
   expect(
-    validatePackagesGuide(guide.replace('Exact includes 13 standard packages', 'Exact includes 12 standard packages'), declared),
-  ).toContain('intro states 12 standard packages, but 13 are declared');
+    validatePackagesGuide(guide.replace('Exact includes 14 standard packages', 'Exact includes 12 standard packages'), declared),
+  ).toContain('intro states 12 standard packages, but 14 are declared');
   expect(
-    validatePackagesGuide(guide.replace('Exact includes 13 standard packages', 'Exact includes standard packages'), declared),
+    validatePackagesGuide(guide.replace('Exact includes 14 standard packages', 'Exact includes standard packages'), declared),
   ).toContain('missing "<N> standard packages" count in modules/PACKAGES.md intro');
   expect(
     validatePackagesGuide(
@@ -376,6 +376,6 @@ test('seeded guide drift mutations are refused', () => {
     validateMigratePage(migrate.replace('`keyboard`, ', ''), declaredNames),
   ).toContain('missing package in docs/site/pages/migrate.md: @exact/keyboard');
   expect(
-    validateMigratePage(migrate.replace('Exact 3 has 13 `@exact/*` packages:', 'Exact 3 has 12 `@exact/*` packages:'), declaredNames),
-  ).toContain('migrate.md states 12 @exact/* packages, but 13 are declared');
+    validateMigratePage(migrate.replace('Exact 3 has 14 `@exact/*` packages:', 'Exact 3 has 12 `@exact/*` packages:'), declaredNames),
+  ).toContain('migrate.md states 12 @exact/* packages, but 14 are declared');
 });

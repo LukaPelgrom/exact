@@ -33,8 +33,7 @@
 //!   that the router or `path()` calls.
 //!
 //! Tabs and every other form are the benefit of the
-//! doubt, and a hidden or disabled button is left alone as plainly unused. The file's
-//! other warning is the router's too: [`select_after_push`].
+//! doubt, and a hidden or disabled button is left alone as plainly unused.
 
 use crate::LowerError;
 use contract_syntax::{Attr, BinOp, Component, Expr, Node, Span, Stmt, TemplatePart};
@@ -42,13 +41,120 @@ use contract_types::Checked;
 use exact_route::Table;
 use std::collections::BTreeSet;
 
-/// The router's warnings: [`root_replace`]'s, [`select_after_push`]'s, and
-/// `warn-open-window-activation` (`LLP 1212.002` D3).
 pub(super) fn router(checked: &Checked<'_>) -> Vec<LowerError> {
     let mut out = root_replace(checked);
     out.extend(select_after_push(checked));
     out.extend(open_window_activation(checked));
+    empty_path_parameters(checked, &mut out);
     out
+}
+
+/// Recognize a test of the top route or the current entry of a stack loop.
+fn route_named<'e>(cond: &'e Expr, slot: &str, entry: Option<&str>) -> Option<&'e str> {
+    let Expr::Binary(BinOp::Eq, a, b, _) = cond else {
+        return None;
+    };
+    let named = |visit: &Expr, value: &'e Expr| match (visit, value) {
+        (Expr::Member(base, field, _), Expr::Str(route, _)) if field == "name" => {
+            let visit = match &**base {
+                Expr::Ident(e, _) => Some(e.as_str()) == entry,
+                Expr::Call(top, args, _) => {
+                    top == "top" && matches!(args.as_slice(), [Expr::Ident(n, _)] if n == slot)
+                }
+                _ => false,
+            };
+            visit.then_some(route.as_str())
+        }
+        _ => None,
+    };
+    named(a, b).or_else(|| named(b, a))
+}
+
+/// A route can open directly with the root's initial state. Other conditions
+/// and repeated rows can delay the link until the state has changed.
+fn empty_path_parameters(checked: &Checked<'_>, out: &mut Vec<LowerError>) {
+    let (Some(routes), Some(root)) = (&checked.file.routes, checked.file.components.first()) else {
+        return;
+    };
+    let fns = &checked.types.shapes.fns;
+    if fns.contains_key("path") {
+        return;
+    }
+    let empty: BTreeSet<_> = root
+        .states
+        .iter()
+        .filter(|s| {
+            let mut init = &s.expr;
+            while let Expr::Typed(inner, ..) = init {
+                init = inner;
+            }
+            matches!(init, Expr::Str(value, _) if value.is_empty())
+        })
+        .map(|s| s.name.as_str())
+        .collect();
+    if empty.is_empty() {
+        return;
+    }
+    let mut stack: Vec<_> = root.view.iter().rev().collect();
+    while let Some(node) = stack.pop() {
+        let attrs = match node {
+            Node::Element {
+                attrs, children, ..
+            } => {
+                stack.extend(children.iter().rev());
+                attrs
+            }
+            // A checked view let cannot shadow a state (LLP 1223.001 D5).
+            Node::Let { body, .. } | Node::WithStyle { body, .. } => {
+                stack.extend(body.iter().rev());
+                continue;
+            }
+            Node::When {
+                cond,
+                then,
+                otherwise,
+                ..
+            } if !fns.contains_key("top") && route_named(cond, &routes.slot, None).is_some() => {
+                stack.extend(otherwise.iter().rev());
+                stack.extend(then.iter().rev());
+                continue;
+            }
+            _ => continue,
+        };
+        let Some((route, args)) = link_path(attrs) else {
+            continue;
+        };
+        for arg in args {
+            // Named query arguments can be empty.
+            let Expr::Ident(name, span) = arg else {
+                continue;
+            };
+            if empty.contains(name.as_str()) {
+                out.push(LowerError {
+                    id: "lower-empty-path-parameter",
+                    message: format!(
+                        "`{name}` starts empty. The view cannot open while `path` uses that empty segment for `{route}`. Put the link inside `if {name} != \"\":`."
+                    ),
+                    span: *span,
+                });
+            }
+        }
+    }
+}
+
+fn link_path(attrs: &[Attr]) -> Option<(&str, &[Expr])> {
+    let href = attrs.iter().rev().find(|a| a.name == "href")?;
+    let mut base = &href.value;
+    while let Expr::Binary(BinOp::Add, left, ..) = base {
+        base = left;
+    }
+    let Expr::Call(function, args, _) = base else {
+        return None;
+    };
+    match args.as_slice() {
+        [Expr::Str(route, _), rest @ ..] if function == "path" => Some((route, rest)),
+        _ => None,
+    }
 }
 
 /// `warn-open-window-activation`: `openWindow(...)` reached from a `task` timer
@@ -539,7 +645,7 @@ impl App<'_> {
             else {
                 continue;
             };
-            match self.route_named(cond, entry) {
+            match route_named(cond, self.slot, Some(entry)) {
                 Some(route) if route == self.launched => {
                     for node in then {
                         let Node::Element { attrs, .. } = node else {
@@ -554,28 +660,6 @@ impl App<'_> {
                 None => {}
             }
         }
-    }
-
-    /// The route a condition chooses the visit of: `e.name == "<route>"`
-    /// for the stack's visit, or `top(nav).name == "<route>"`.
-    fn route_named<'e>(&self, cond: &'e Expr, entry: &str) -> Option<&'e str> {
-        let Expr::Binary(BinOp::Eq, a, b, _) = cond else {
-            return None;
-        };
-        let named = |visit: &Expr, value: &'e Expr| match (visit, value) {
-            (Expr::Member(base, field, _), Expr::Str(route, _)) if field == "name" => {
-                let visit = match &**base {
-                    Expr::Ident(e, _) => e == entry,
-                    Expr::Call(top, args, _) => {
-                        top == "top" && matches!(args.as_slice(), [a] if self.is_slot(a))
-                    }
-                    _ => false,
-                };
-                visit.then_some(route.as_str())
-            }
-            _ => None,
-        };
-        named(a, b).or_else(|| named(b, a))
     }
 
     /// The `press` of each `button` reached through elements only, none of

@@ -1,0 +1,4 @@
+{
+  "app": { "id": "example.map.camera", "name": "Camera" },
+  "packages": ["@exact/maps"]
+}

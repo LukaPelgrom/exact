@@ -65,15 +65,15 @@ pub(crate) fn part_rule(plan: &Plan, name: &str, value: &str) -> Result<(), Stri
     let mut rules = plan.facts.part_rules.borrow_mut();
     if matches!(property, "transition" | "box-shadow") {
         // Active wins over hover regardless of the order of the collected rules.
-        let state = match part.split_once("::").map(|(state, _)| state) {
-            Some(":active") => ":enabled:active",
-            Some(":hover") => ":enabled:where(:hover)",
-            _ => "",
+        let (pointer, state) = match part.split_once("::").map(|(state, _)| state) {
+            Some(":active") => ("", ":enabled:active"),
+            Some(":hover") => (" and (any-hover:hover)", ":enabled:where(:hover)"),
+            _ => ("", ""),
         };
         let motion = "(prefers-reduced-motion:no-preference) and ";
         let motion = crate::control_emission::pick(property == "transition", motion);
         for pseudo in ["::-webkit-slider-thumb", "::-moz-range-thumb"] {
-            rules.insert(format!("@media {motion}(forced-colors:none){{input[{name}=\"{value}\"]{state}{pseudo}{{{property}:{value}}}}}"));
+            rules.insert(format!("@media {motion}(forced-colors:none){pointer}{{input[{name}=\"{value}\"]{state}{pseudo}{{{property}:{value}}}}}"));
         }
     } else if part.starts_with("::slider-") {
         let scalar = if matches!(property, "height" | "width") {

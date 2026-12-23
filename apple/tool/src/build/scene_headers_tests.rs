@@ -157,11 +157,7 @@ fn hatches_changes_only_the_hatches_bit_of_each_native_schema_version() {
         let mode = if tier2 { Own::Tier2 } else { Own::Core };
         let mut own = Selected::of(&BuildAction::LinkOwn(mode));
         let [plain, hatches] = [false, true].map(|enabled| {
-            own.packages.hatches = if enabled {
-                vec!["marker".into()]
-            } else {
-                Vec::new()
-            };
+            own.config.hatches = enabled;
             let (header, swift) = own.scene_headers(admission, vectors, true, true, images);
             assert!(header.contains("drag_start"), "{flags:?}");
             assert_eq!(header.contains("ExactSceneHatch"), enabled, "{flags:?}");

@@ -762,6 +762,7 @@ class ExactCanvasView(
         val colOffsetXPx = (colEntry?.colX ?: 0f) * density
         val xPx = (node.shownX + scene.transforms.dx(node)) * density + colOffsetXPx
         val yPx = (node.shownY + scene.transforms.dy(node)) * density
+        if (NATIVE_CONTROLS && buttons?.drawSwitch(canvas, node, xPx, yPx) == true) return
         val wPx = node.shownWidth * density
         val effHeightDp = gt.heightOr(node.shownHeight)
         val hPx = effHeightDp * density

@@ -1,6 +1,8 @@
 """Worker and publisher invariants. Run with python3 toolchain/tests/mobile_products.py."""
+import functools
 import hashlib
 import json
+import os
 import plistlib
 import shlex
 import subprocess
@@ -20,7 +22,13 @@ import expo_handoff as expo
 
 
 class Products(unittest.TestCase):
+    # Before Python 3.11 each parse starts bun, and the tests read the same manifests repeatedly.
+    parse_toml = staticmethod(functools.lru_cache(maxsize=None)(expo.parse_toml))
+
     def setUp(self):
+        parser = patch.object(expo, "parse_toml", self.parse_toml)
+        parser.start()
+        self.addCleanup(parser.stop)
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.root = Path(temp.name)
@@ -696,6 +704,133 @@ class Products(unittest.TestCase):
         with self.assertRaises(ValueError):
             expo.prepare(args)
         self.assertFalse(args.out.exists())
+
+    def test_exact_build_archives_only_the_selected_gpu_crates(self):
+        args = SimpleNamespace(service="exact-build", input=self.app, out=None)
+        plain = expo.prepare(args)
+        package = '[package]\nversion = "1.0.0"\nedition = "2021"\n'
+        sources = {
+            "gpu/Cargo.toml": (package + 'name = "shop-gpu"\nworkspace = "../.exact/gpu"\n'
+                               '[target."cfg(unix)".dependencies]\ndecode = { path = "vendor/decode" }'),
+            "gpu/build.rs": "fn main() {}",
+            "gpu/src/lib.rs": "pub use decode::pixel;",
+            "gpu/src/paint.wgsl": "fn paint() {}",
+            "gpu/vendor/Cargo.toml": "[workspace]",
+            "gpu/vendor/decode/Cargo.toml": (
+                package + 'name = "decode"\n[dependencies]\npixel = { path = "../../../vendor/pixel" }\n'
+                '[dev-dependencies]\nuncached = "1"'),
+            "gpu/vendor/decode/src/lib.rs": "mod target; pub use target::pixel;",
+            "gpu/vendor/decode/src/target/mod.rs": "pub use pixel::pixel;",
+            "gpu/vendor/decode/LICENSE-MIT": "license",
+            "vendor/pixel/Cargo.toml": (package + 'name = "pixel"\n[dev-dependencies]\n'
+                                        'helper = { path = "../../local/helper" }'),
+            "vendor/pixel/src/lib.rs": "pub fn pixel() {}",
+            "Cargo.gpu.lock": (
+                'version = 4\n[[package]]\nname = "decode"\nversion = "1.0.0"\ndependencies = ["pixel"]\n'
+                '[[package]]\nname = "pixel"\nversion = "1.0.0"\n'
+                '[[package]]\nname = "shop-gpu"\nversion = "1.0.0"\ndependencies = ["decode"]\n'),
+        }
+        excluded = ["gpu/.cargo/config.toml", "gpu/src/.tmp/key.rs", "gpu/src/key.p12",
+                    "gpu/target/debug/build/generated.rs", "gpu/vendor/other/src/lib.rs",
+                    "vendor/private/Cargo.toml", "vendor/pixel/.env", "vendor/pixel/target/lib.rs",
+                    "vendor/pixel/src/table.bin", "vendor/pixel/core.rs", "vendor/Cargo.toml"]
+        for name, data in {**sources, **dict.fromkeys(excluded, "private")}.items():
+            path = self.app / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(data)
+        build = expo.prepare(SimpleNamespace(service="build", input=self.app, out=None))
+        self.assertEqual(build["source"], plain["source"])
+        selected = expo.prepare(args)
+        self.assertEqual(set(selected["files"]), set(plain["files"]) | set(sources))
+        self.assertEqual(selected["excluded"], len(excluded))
+        args.out = self.root / "archive"
+        args.expect = selected["source"]
+        self.assertEqual(expo.prepare(args)["status"], "blocked")
+        unpacked = self.root / "unpacked"
+        with tarfile.open(args.out / "app.tar.gz") as tar:
+            self.assertEqual(set(tar.getnames()), set(selected["files"]))
+            for name in selected["files"]:
+                path = unpacked / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                data = tar.extractfile(name).read()
+                self.assertEqual(data, (self.app / name).read_bytes())
+                path.write_bytes(data)
+
+        workspace = unpacked / ".exact/gpu"
+        workspace.mkdir(parents=True)
+        (workspace / "Cargo.toml").write_text('[workspace]\nmembers = ["../../gpu"]\nresolver = "2"')
+        (workspace / "Cargo.lock").write_bytes((unpacked / "Cargo.gpu.lock").read_bytes())
+
+        def metadata(*flags):
+            return subprocess.run(
+                ["cargo", "metadata", "--locked", "--offline", "--format-version", "1", *flags],
+                cwd=workspace, env={**os.environ, "CARGO_HOME": str(self.root / "empty")},
+                capture_output=True, text=True)
+
+        result = metadata()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(len(json.loads(result.stdout)["workspace_members"]), 1)
+        (unpacked / "gpu/vendor/Cargo.toml").unlink()
+        result = metadata()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("uncached", result.stderr)
+        result = metadata("--no-deps")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(len(json.loads(result.stdout)["workspace_members"]), 2)
+
+        args.out = self.root / "changed"
+        (self.app / "vendor/pixel/src/lib.rs").write_text("changed")
+        with self.assertRaisesRegex(ValueError, "approve"):
+            expo.prepare(args)
+        (self.app / "vendor/pixel/Cargo.toml").unlink()
+        with self.assertRaisesRegex(ValueError, "vendor/pixel/Cargo.toml"):
+            expo.prepare(args)
+        (self.app / "gpu/Cargo.toml").write_text("[dependencies")
+        with self.assertRaisesRegex(ValueError, "gpu/Cargo.toml"):
+            expo.prepare(args)
+        self.assertFalse(args.out.exists())
+
+    def test_exact_build_follows_paths_needed_for_the_gpu_lock(self):
+        def selected():
+            return expo.source_inventory(self.app, exact_build=True)["files"]
+
+        gpu = self.app / "gpu"
+        vendor = gpu / "vendor"
+        for crate in ("decode", "build", "tests"):
+            (vendor / crate).mkdir(parents=True)
+            (vendor / crate / "Cargo.toml").write_text(f'[package]\nname = "{crate}"')
+        manifest = gpu / "Cargo.toml"
+        for value in ('"/vendor/foo"', '42', '"../../private"'):
+            manifest.write_text(f'[dependencies]\nkey = {{ path = {value} }}')
+            with self.subTest(value=value), self.assertRaisesRegex(
+                    ValueError, "key.*gpu/Cargo.toml.*relative.*vendor"):
+                selected()
+
+        manifest.write_text('[dependencies]\ndecode = { path = "vendor/decode" }')
+        decode = vendor / "decode/Cargo.toml"
+        paths = ('[build-dependencies]\nbuild = { path = "../build" }\n'
+                 '[dev-dependencies]\ntests = { path = "../tests" }\n')
+        decode.write_text(paths)
+        tests = "gpu/vendor/tests/Cargo.toml"
+        self.assertIn(tests, selected())
+        decode.write_text(paths + "[workspace]")
+        self.assertNotIn(tests, selected())
+        decode.write_text(paths)
+        boundary = vendor / "Cargo.toml"
+        for contents in ("", '[package]\nname = "other"'):
+            with self.subTest(contents=contents):
+                boundary.write_text(contents)
+                files = selected()
+                self.assertIn(tests, files)
+                self.assertNotIn("gpu/vendor/Cargo.toml", files)
+        boundary.write_text("[workspace")
+        with self.assertRaisesRegex(ValueError, "gpu/vendor/Cargo.toml"):
+            selected()
+        decode.write_text(paths + 'helper = { path = "../../../local/helper" }')
+        boundary.write_text("[workspace]")
+        files = selected()
+        self.assertNotIn(tests, files)
+        self.assertIn("gpu/vendor/build/Cargo.toml", files)
 
     def test_static_export_never_copies_a_checkout_or_credentials(self):
         args = SimpleNamespace(input=self.app, out=self.root / "dist", service="hosting",

@@ -1,6 +1,10 @@
 component App:
   state shown = true
   state marked = false
+  state requests = 0
+  action keepOpen:
+    preventDefault()
+    requests = requests + 1
   action mark:
     marked = true
   action removeSheet:
@@ -17,7 +21,8 @@ component App:
             text "Open inner"
           button press=removeSheet width=180 height=44:
             text "Remove outer"
-          dialog id="inner" aria-label="Inner sheet" width=280 height=200:
+          dialog id="inner" aria-label="Inner sheet" closedby="any" cancel=keepOpen width=280 height=200:
             text "Inner content" width=180 height=44
+            text `Requests ${requests}` width=180 height=44
             button press=mark commandfor="inner" command="close" width=180 height=44:
               text "Close inner"

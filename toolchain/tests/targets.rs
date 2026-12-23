@@ -23,11 +23,13 @@ const CORE: &[u8] = b"#!/bin/sh\nprintf 'target fixture ran\\n'\n";
 
 #[cfg(unix)]
 #[test]
-fn seeded_store_signing_checks_the_linked_keychain_group() {
+fn seeded_mobile_products_check_source_and_signing_inputs() {
     assert!(Command::new("python3")
         .args([
             "-IB",
             "tests/mobile_products.py",
+            "Products.test_exact_build_archives_only_the_selected_gpu_crates",
+            "Products.test_exact_build_follows_paths_needed_for_the_gpu_lock",
             "Products.test_store_keychain_groups",
             "Products.test_pinned_apple_profile_has_exact_grants_and_one_identity",
             "Products.test_worker_checks_copied_files_against_the_device_receipt",

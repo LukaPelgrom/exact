@@ -12,7 +12,13 @@ import android.view.accessibility.AccessibilityNodeInfo
 import android.widget.FrameLayout
 import kotlin.math.roundToInt
 
-/** A canvas that draws its platform buttons in the scene's order, not above the scene. */
+/** A platform view that the canvas records with the scene. */
+internal interface SceneView {
+    /** The view's look changed after it was recorded. */
+    fun repaint()
+}
+
+/** A canvas that draws its platform views in the scene's order, not above the scene. */
 abstract class ControlCanvas(context: Context) : ViewGroup(context) {
     internal var buttons: NativeButtons? = null
 
@@ -37,10 +43,10 @@ abstract class ControlCanvas(context: Context) : ViewGroup(context) {
     }
 
     override fun drawChild(canvas: Canvas, child: View, time: Long) =
-        child !is NativeButtons.Face && super.drawChild(canvas, child, time)
+        child !is SceneView && super.drawChild(canvas, child, time)
 
     override fun onDescendantInvalidated(child: View, target: View) {
-        if (child is NativeButtons.Face) child.repaint() else super.onDescendantInvalidated(child, target)
+        if (child is SceneView) child.repaint() else super.onDescendantInvalidated(child, target)
     }
 
     /** The keyboard does not return to the canvas, which shows no focus. */
@@ -86,6 +92,7 @@ internal fun ExactCanvasView.mountButtons(scene: SceneState) {
 internal class NativeButtons(private val canvas: ExactCanvasView, private val scene: SceneState) {
     private val faces = mutableMapOf<Int, Face>()
     private val density = canvas.resources.displayMetrics.density
+    private val switches = NativeSwitches(canvas, scene)
     private val screen = IntArray(2)
     private var placing = false
 
@@ -119,6 +126,7 @@ internal class NativeButtons(private val canvas: ExactCanvasView, private val sc
             if (takesKeys(node)) faces.getOrPut(id) { Face(id, node.generation).also(canvas::hold) }.place()
         }
         placing = false
+        switches.sync(shown)
     }
 
     /** The canvas never draws an empty box, and it draws a link in a paragraph as part of the text. */
@@ -137,6 +145,9 @@ internal class NativeButtons(private val canvas: ExactCanvasView, private val sc
         return order
     }
 
+    /** Draw the switch that replaces this node, or return false. */
+    fun drawSwitch(canvas: Canvas, node: SceneNode, x: Float, y: Float) = switches.draw(canvas, node, x, y)
+
     /** Draw the focus highlight above the node's content, within its corners. */
     fun draw(canvas: Canvas, node: SceneNode, width: Float, height: Float) {
         val face = faces[node.id]?.takeIf { it.isFocused } ?: return
@@ -148,7 +159,7 @@ internal class NativeButtons(private val canvas: ExactCanvasView, private val sc
         canvas.restoreToCount(save)
     }
 
-    inner class Face(private val nodeId: Int, private val generation: Int) : View(canvas.context) {
+    inner class Face(private val nodeId: Int, private val generation: Int) : View(canvas.context), SceneView {
         private var release: (() -> Unit)? = null
         private val seen = Rect()
 
@@ -190,7 +201,7 @@ internal class NativeButtons(private val canvas: ExactCanvasView, private val sc
         override fun dispatchHoverEvent(event: MotionEvent) = false
 
         /** The canvas has recorded the view's old look with the row that holds it. */
-        fun repaint() {
+        override fun repaint() {
             if (placing) return
             scene.markEnclosingRowDirty(nodeId)
             canvas.invalidate()

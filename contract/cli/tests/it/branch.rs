@@ -75,9 +75,8 @@ fn a_key_action_prevents_its_default_by_a_command_without_arguments() {
     assert_eq!(e.id, "type-stop-propagation");
 }
 
-/// A `key` action taking one more parameter hears the `KeyboardEvent`
-/// with its modifiers; one that does not hears the key alone, and the
-/// event is typed: Enter sends while Shift+Enter inserts a newline.
+/// A `key` action can take the key alone or use the extra `KeyboardEvent`
+/// parameter to distinguish Enter from Shift+Enter.
 #[test]
 fn a_key_action_may_take_the_keyboard_event_with_its_modifiers() {
     let src = "component A\n  state seen = \"\"\n  state sent = 0\n  action k(name: string, e: KeyboardEvent)\n    if name == \"Enter\" && !e.shiftKey\n      sent = sent + 1\n      preventDefault()\n    seen = `${e.key} ${e.shiftKey} ${e.ctrlKey} ${e.altKey} ${e.metaKey}`\n  action bare(name: string)\n    seen = name\n  view\n    column keydown=k testId=\"grid\"\n      textarea keydown=bare testId=\"area\" aria-label=\"Area\"\n";
@@ -113,9 +112,32 @@ fn a_key_action_may_take_the_keyboard_event_with_its_modifiers() {
     assert!(e.to_string().contains("key"), "{e}");
     // Another type is no `KeyboardEvent`: the body's field reads are refused.
     contract::compile(&src.replace("e: KeyboardEvent", "e: string")).unwrap_err();
-    // A textarea's Enter breaks the line, as HTML's: no implicit `submit`.
-    let e = contract::compile(&src.replace("keydown=bare", "submit=bare(\"x\")")).unwrap_err();
-    assert!(e.to_string().contains("has no `submit`"), "{e}");
+}
+
+#[test]
+fn textarea_submit_suggests_a_send_button_or_a_single_line_input() {
+    let composer = r#"component Composer:
+  state draft = ""
+  action send():
+    draft = ""
+  view:
+    column:
+"#;
+    let compile = |controls: &str| contract::compile(&format!("{composer}      {controls}\n"));
+    let textarea = "textarea bind=draft";
+    let button = r#"button "Send" press=send"#;
+    let input = "input bind=draft submit=send";
+    let label = r#"aria-label="Message""#;
+    let error = compile(&format!("{textarea} submit=send {label}")).unwrap_err();
+    assert_eq!(error.id, "lower-handler-tag");
+    for hint in [textarea, button, input, "has no `submit`", "newline"] {
+        assert!(error.message.contains(hint), "missing {hint:?} in {error}");
+    }
+    for hint in ["keydown", "preventDefault", "enterkeyhint"] {
+        assert!(!error.message.contains(hint), "found {hint:?} in {error}");
+    }
+    compile(&format!("{textarea} {label}\n      {button}")).unwrap();
+    compile(&format!("{input} {label}")).unwrap();
 }
 
 #[test]

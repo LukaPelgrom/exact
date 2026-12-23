@@ -1,0 +1,8 @@
+check = "cargo test -p exact-pkg-maps"
+measured_ms = 249
+budget_ms = 500
+readings_ms = [235, 239, 249, 220, 249]
+
+gate = true
+
+package = "exact-pkg-maps"

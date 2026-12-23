@@ -39,13 +39,13 @@ impl Lowerer<'_> {
         locals: u16,
         handlers: &mut Vec<(EventKind, ActionsId, Vec<Code>)>,
     ) -> Result<(), LowerError> {
-        // HTML submits implicitly from a single-line input, never a
-        // textarea, whose Enter breaks the line: one behaviour on
-        // every host.
         if event == "submit" && tag == "textarea" {
             return err(
                 "lower-handler-tag",
-                "a `textarea` has no `submit`: its Enter breaks the line, as HTML's does; for Enter to send, take the key's event (`keydown=compose` with `action compose(k: string, e: KeyboardEvent)`) and, when `k == \"Enter\" and not e.shiftKey`, send and call `preventDefault()`",
+                "a `textarea` has no `submit` because Return inserts a newline. \
+                 For multiline text, use `textarea bind=draft` followed by `button \"Send\" press=send`. \
+                 To send on Return, use a single-line `input bind=draft submit=send`. \
+                 Keep the field's label.",
                 a.span,
             );
         }

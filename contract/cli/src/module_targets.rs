@@ -6,6 +6,7 @@ use crate::{
     CompileError, Origin, SourceMap,
 };
 use contract_syntax::Span;
+use exact_module_schema::local;
 use exact_plan::{Opcode, Plan, StrId};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
@@ -15,14 +16,24 @@ use std::path::{Path, PathBuf};
 pub const MODULE_TARGETS: &[&str] = &["ios", "macos", "tvos", "android", "web", "linux", "windows"];
 
 fn reached(plan: &Plan) -> impl Iterator<Item = (&str, &str, &str, &str)> {
-    plan.modules.iter().filter_map(|row| {
+    let calls = plan.modules.iter().filter_map(|row| {
         // Legacy declarations can set substitutes, but cannot set this request mode.
         let schema = plan.str(row.request).strip_prefix("schema:")?;
         let (slice, digest) = schema.split_once(':')?;
         let name = plan.sources[row.source.0 as usize].name;
-        let package = exact_module_schema::local::provider_interface(plan.str(row.package));
+        let package = local::provider_interface(plan.str(row.package));
         Some((package, plan.str(name), slice, digest))
-    })
+    });
+    calls.chain(plan.views.iter().filter_map(|view| {
+        if plan.str(view.package) != local::MAPS_PROVIDER {
+            return None;
+        }
+        let digest = plan
+            .str(view.extension)
+            .strip_prefix("schema:core:")
+            .unwrap_or_default();
+        Some((local::MAPS, plan.str(view.tag), "core", digest))
+    }))
 }
 
 /// Sorted, deduplicated package and slice identities used by a plan.
@@ -31,7 +42,8 @@ pub fn reached_module_slices(plan: &Plan) -> Vec<(String, String)> {
         .map(|(pkg, _, slice, _)| (pkg.into(), slice.into()))
         .chain(plan.views.iter().filter_map(|view| {
             let pkg = plan.str(view.package);
-            pkg.starts_with("local/")
+            local::provider_interface(pkg)
+                .starts_with("local/")
                 .then(|| (pkg.into(), "core".into()))
         }))
         .collect::<BTreeSet<_>>()

@@ -62,7 +62,7 @@ impl Intrinsic {
             [s.min_size[0], s.max_size[0]].contains(&LengthValue::Keyword(SizeKeyword::FitContent));
         let mut contribution = sizes;
         if c.main == 0 && !orthogonal {
-            if !replaced && item.metrics.has_ratio() && item.metrics.size[1].is_none() {
+            if !replaced && item.metrics.has_ratio() && !item.has_definite_height() {
                 sizes = sizes.constrained(item.metrics.ratio_inline_limits(s), None, None);
             }
             let fitted = item.resolve_inline_keywords(s, sizes.max_content, sizes);

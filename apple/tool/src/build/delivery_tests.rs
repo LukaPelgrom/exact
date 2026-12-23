@@ -102,6 +102,55 @@ fn signed_local_updates_check_the_linked_provider_and_restore_the_last_good_plan
     assert_ne!(saved, plan.encode());
 }
 
+#[test]
+fn signed_map_update_requires_the_linked_mapkit_view() {
+    use super::signed::{Fixture, SCHEMA};
+    use exact_delivery::{DeliveryBootstrap, Error};
+    use exact_module_schema::{local, Target};
+
+    let dir = tempfile::tempdir().unwrap();
+    let app = dir.path();
+    let source = root().join("modules/packages/maps/tests/places");
+    for file in ["app.contract", "app.json"] {
+        fs::copy(source.join(file), app.join(file)).unwrap();
+    }
+    fs::write(
+        app.join("delivery.json"),
+        bootstrap(&signed_root()).to_string(),
+    )
+    .unwrap();
+    let map = contract::compile_path(&app.join("app.contract")).unwrap();
+    let plain = contract::compile("component App:\n  view:\n    text \"Places\"\n").unwrap();
+    let candidate = local::inspect(app, &map, Target::Ios).unwrap();
+    let mut fixture = Fixture::new();
+    fixture.envelope.plan_format = exact_plan::FORMAT_VERSION;
+    let mut manifest = fixture.manifest(&[("hello.plan", &map.encode())]);
+    manifest.linked_capabilities = candidate.delivery_capabilities();
+    let update = fixture.signed(1, &manifest);
+    for (plan, linked) in [(&plain, false), (&map, true)] {
+        let packages = native_views::local::ios(plan, app).unwrap();
+        let bytes = prepare(app, &mut String::new(), &mut vec![], &packages)
+            .unwrap()
+            .unwrap();
+        let cfg: DeliveryBootstrap = serde_json::from_slice(&bytes).unwrap();
+        fixture.envelope.linked_capabilities = cfg.linked_capabilities;
+        let result = fixture.open().stage_update(update.input(), SCHEMA);
+        if linked {
+            result.unwrap();
+            assert_eq!(
+                fixture.envelope.linked_capabilities,
+                manifest.linked_capabilities
+            );
+        } else {
+            assert!(matches!(result, Err(Error::Envelope(_))), "{result:?}");
+        }
+    }
+    let view = candidate.surface.entries.first().unwrap();
+    assert_eq!(view.package_id, local::MAPS);
+    assert_eq!(view.symbol_name, "Map");
+    assert!(candidate.implementations.contains_key(local::MAPS));
+}
+
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }

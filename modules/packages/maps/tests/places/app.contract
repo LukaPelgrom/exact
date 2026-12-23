@@ -1,0 +1,37 @@
+use Map, MapCenter, MapRegion from "@exact/maps"
+
+component App:
+  state center = MapCenter(latitude=37.78, longitude=-122.42)
+  state zoom = 12
+  state filtered = false
+  state status = "Waiting"
+  action filter:
+    filtered = true
+  action recenter:
+    center = MapCenter(latitude=37.78, longitude=-122.42)
+    zoom = 12
+  action cross:
+    center = MapCenter(latitude=37.78, longitude=179.99)
+    zoom = 8
+  action moved(region: MapRegion):
+    center = region.center
+    zoom = region.zoom
+    let here = region.center
+    let bounds = region.bounds
+    if bounds.north > here.latitude && here.latitude > bounds.south:
+      if bounds.east < bounds.west && here.longitude > 179 && region.zoom > 7.9 && region.zoom < 8.1:
+        status = "Date line"
+      else:
+        if bounds.east > here.longitude && here.longitude > bounds.west && region.zoom > 11.9 && region.zoom < 12.1:
+          if here.longitude > -122.41:
+            status = "Panned"
+          else:
+            if here.longitude > -122.421 && here.longitude < -122.419 && here.latitude > 37.779 && here.latitude < 37.781:
+              status = "Ready"
+  view:
+    column:
+      map width="100%" height=320 center=center zoom=zoom onregionchange=moved
+      text status
+      button (filtered ? "Filtered" : "Filter") press=filter
+      button "Recenter" press=recenter
+      button "Cross" press=cross

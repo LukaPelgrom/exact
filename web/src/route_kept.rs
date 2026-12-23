@@ -1,7 +1,12 @@
 use crate::control_emission::optional;
 use crate::events::Template;
-use crate::{expr::Scope, plan::Plan, route_scroll::entry_tabs, visit_writes};
-use exact_plan::{ArmsId, Opcode, RegionKind, RegionsId, SlotsId, StrId, TypesId};
+use crate::{
+    expr::Scope,
+    plan::{type_key, Plan},
+    route_scroll::entry_tabs,
+    visit_writes,
+};
+use exact_plan::{ArmsId, Opcode, RegionKind, RegionsId, SlotsId, StrId};
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::{
@@ -117,49 +122,6 @@ fn route_guard<'p>(plan: &'p Plan, arm: ArmsId, stack: RegionsId) -> Option<(&'p
         })
 }
 
-fn type_key(
-    plan: &Plan,
-    id: TypesId,
-    depth: usize,
-    seen: &mut BTreeMap<u32, [u8; 32]>,
-) -> Result<[u8; 32], String> {
-    if let Some(key) = seen.get(&id.0) {
-        return Ok(*key);
-    }
-    if depth > 64 {
-        return Err("kept state type exceeds 64 levels; simplify the state type".into());
-    }
-    let ty = plan.type_(id);
-    let element = ty
-        .elem
-        .map(|id| type_key(plan, id, depth + 1, seen))
-        .transpose()?;
-    let fields = ty
-        .fields
-        .iter()
-        .map(|id| {
-            let field = plan.field(id);
-            Ok((
-                plan.str(field.name),
-                type_key(plan, field.ty, depth + 1, seen)?,
-            ))
-        })
-        .collect::<Result<Vec<_>, String>>()?;
-    let key = Sha256::digest(
-        json!([
-            ty.kind as u8,
-            plan.str(ty.name),
-            plan.list_maximum(id),
-            element,
-            fields
-        ])
-        .to_string(),
-    )
-    .into();
-    seen.insert(id.0, key);
-    Ok(key)
-}
-
 fn eligible<'p>(plan: &'p Plan, check_sensitive: bool) -> Result<Vec<OwnSlot<'p>>, String> {
     if plan.router.is_none() || crate::admission::auth::declared(plan) {
         return Ok(Vec::new());
@@ -189,7 +151,11 @@ fn eligible<'p>(plan: &'p Plan, check_sensitive: bool) -> Result<Vec<OwnSlot<'p>
         let name = plan.str(slot.name);
         // Lifted states append the expansion number to the authored identifier.
         let name = name.split_once('#').map_or(name, |(name, _)| name);
-        let key = (routes, name, type_key(plan, slot.ty, 0, &mut types)?);
+        let key = (
+            routes,
+            name,
+            type_key(plan, slot.ty, 0, &mut types, |kind| kind as u8)?,
+        );
         // Equal declarations on disjoint routes remain distinct. Ambiguous
         // declarations within a route retain their instance keys.
         keys.entry(key)

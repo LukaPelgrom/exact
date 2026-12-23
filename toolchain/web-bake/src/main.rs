@@ -1,4 +1,6 @@
 mod selection;
+#[cfg(test)]
+mod tests;
 
 use exact_plan::Plan;
 use exact_static_web::{rust_snapshot, RustBakeEntry, RustBakeRefusal};
@@ -30,11 +32,7 @@ fn convert(error: Refusal) -> RustBakeRefusal {
 }
 
 fn source_names(entry: &RustBakeEntry<'_>) -> BTreeSet<String> {
-    entry
-        .names()
-        .iter()
-        .map(|name| (*name).to_owned())
-        .collect()
+    entry.names().map(str::to_owned).collect()
 }
 
 fn build_app(
@@ -75,62 +73,6 @@ fn compile_publication(entry: &Path, development: bool) -> Result<Plan, RustBake
     contract::compile_path_mapped_with_omissions(entry, development)
         .map(|(plan, _)| plan)
         .map_err(|errors| protocol(contract::format_compile_errors(&errors)))
-}
-
-#[test]
-fn build_prepares_the_rust_sources_selected_in_each_publication_mode() {
-    use std::fs;
-
-    let directory = tempfile::tempdir().unwrap();
-    let app = directory.path().canonicalize().unwrap();
-    fs::write(
-        app.join("app.json"),
-        r#"{"name":"Mode selection","app":{"id":"org.exact.test.mode","name":"Mode selection"},"rust":{"module":{"package":"mode-data"}}}"#,
-    )
-    .unwrap();
-    let entry = app.join("app.contract");
-    let no_data = "component App\n  view\n    main\n      text \"No data\"\n";
-    fs::write(&entry, no_data).unwrap();
-    let source = |name| {
-        format!(
-            "component App\n  resource answer = {name}(\"b\") as shape number\n  view\n    main\n      text \"${{answer}}\"\n",
-        )
-    };
-
-    for release in [None, Some("releaseAnswer")] {
-        let mut selections = Vec::new();
-        build_app(
-            [app.to_str().unwrap().to_owned()].into_iter(),
-            |path, development| {
-                assert_eq!(path, entry);
-                let selected = if development {
-                    Some("developmentAnswer")
-                } else {
-                    release
-                };
-                let text = selected.map_or_else(|| no_data.to_owned(), source);
-                let mut session = contract::CompileSession::new();
-                session.set_contract_overlay(path, text);
-                session
-                    .compile_path_mapped_with_omissions(path, development)
-                    .map(|(plan, _)| plan)
-                    .map_err(|errors| protocol(contract::format_compile_errors(&errors)))
-            },
-            |path, package, names| {
-                assert_eq!(path, app);
-                assert_eq!(package, "mode-data");
-                selections.push(names.clone());
-                Ok(())
-            },
-        )
-        .unwrap();
-        let expected: Vec<_> = release
-            .into_iter()
-            .chain(["developmentAnswer"])
-            .map(|name| BTreeSet::from([name.to_owned()]))
-            .collect();
-        assert_eq!(selections, expected);
-    }
 }
 
 fn plan(
@@ -196,6 +138,16 @@ fn plan(
     output.flush().map_err(protocol)
 }
 
+fn snapshot_plan(app: &Path) -> Result<Plan, RustBakeRefusal> {
+    let plan = contract::CompileSession::new()
+        .compile_path_ported(&app.join("app.contract"))
+        .map_err(|errors| protocol(contract::format_compile_errors(&errors)))?;
+    let contract::PortCompiled::Ordinary(plan, _) = plan else {
+        return Err(protocol("Snapshots require an ordinary plan"));
+    };
+    Ok(plan)
+}
+
 fn snapshot(
     output: &mut impl Write,
     mut args: impl Iterator<Item = String>,
@@ -209,14 +161,9 @@ fn snapshot(
     }
     let package = &rust_snapshot::package(&app)?
         .ok_or_else(|| protocol("Declare rust.module.package in app.json"))?;
-    let plan = contract::CompileSession::new()
-        .compile_path_ported(&app.join("app.contract"))
-        .map_err(|errors| protocol(contract::format_compile_errors(&errors)))?;
-    let contract::PortCompiled::Ordinary(plan, _) = plan else {
-        return Err(protocol("Snapshots require an ordinary plan"));
-    };
+    let plan = snapshot_plan(&app)?;
     let entry = RustBakeEntry::new(&plan)?;
-    let inputs = rust_snapshot::inputs(&app, package)?;
+    let inputs = rust_snapshot::inputs(&app, package, &entry)?;
     let work = Work::default();
     let wasm =
         selection::build(&app, package, &source_names(&entry), &work, true).map_err(convert)?;
@@ -226,7 +173,7 @@ fn snapshot(
         batch.evaluate(request).map_err(convert)
     })?;
     batch.finish().map_err(convert)?;
-    if rust_snapshot::inputs(&app, package)? != inputs {
+    if rust_snapshot::inputs(&app, package, &entry)? != inputs {
         return Err(protocol("Rust inputs changed during preparation"));
     }
     output.write_all(&data).map_err(protocol)?;

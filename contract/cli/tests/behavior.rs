@@ -32,6 +32,86 @@ mod duo_lab;
 mod route_detents;
 
 #[test]
+fn an_empty_path_segment_points_to_the_link_and_names_its_guard() {
+    let reader = r#"routes nav:
+  home "/"
+  read "/read/:chapter" ?from: string = ""
+component App:
+  state next = ""
+  action answer:
+    next = "2"
+  view:
+    column:
+      if top(nav).name == "read":
+        link "Next" href=path("read", next)
+        button "Answer" press=answer
+"#;
+    let check = |source: &str| {
+        let (plan, warnings) = contract::compile_warned(source);
+        plan.unwrap();
+        warnings
+    };
+    let warnings = check(reader);
+    let [warning] = warnings.as_slice() else {
+        panic!("expected one path warning, got {warnings:?}");
+    };
+    assert!(warning.is_warning());
+    assert_eq!(warning.id, "lower-empty-path-parameter");
+    assert_eq!((warning.span.line, warning.span.col), (11, 39));
+    assert!(warning.message.contains("`read`"));
+    assert!(warning.message.contains(r#"`if next != "":`"#));
+
+    let unconditional = reader.replace("      if top(nav).name == \"read\":\n", "");
+    assert_eq!(check(&unconditional).len(), 1);
+    for source in [
+        reader.replace("link ", "if next != \"\":\n          link "),
+        reader.replace("state next = \"\"", "state next = \"2\""),
+        reader.replace("state next = \"\"", "state next: string = \"2\""),
+        reader.replace("next)", "\"1\", from=next)"),
+        format!("fn path(route: string, value: string) -> string = \"/\"\n{reader}"),
+    ] {
+        assert!(check(&source).is_empty(), "{source}");
+    }
+
+    let blocks = "        view align-items=\"center\":\n          text \"Block\"\n"
+        .repeat(contract_lower::MAX_WARNINGS);
+    let crowded = check(&format!("{reader}{blocks}"));
+    assert_eq!(crowded.len(), contract_lower::MAX_WARNINGS);
+    assert_eq!(crowded[0].id, warning.id);
+    assert!(crowded[1..].iter().all(|w| w.id == "lower-flex-on-block"));
+}
+
+#[test]
+fn empty_path_segments_survive_annotations_view_bindings_and_url_suffixes() {
+    let (plan, warnings) = contract::compile_warned(
+        r##"routes nav:
+  home "/"
+  item "/item/:id"
+component App:
+  state typed: string = ""
+  state id = ""
+  view:
+    column:
+      link "Typed" href=path("item", typed)
+      link "Fragment" href=(path("item", id) + "#top")
+      link "Query" href=(path("item", id) + "?from=1")
+      with style(color="#6E6A63"):
+        link "Styled" href=path("item", id)
+      let label = "Next"
+      link label href=path("item", id)
+      if id != "":
+        link label href=(path("item", id) + "#top")
+"##,
+    );
+    plan.unwrap();
+    assert!(warnings
+        .iter()
+        .all(|w| w.id == "lower-empty-path-parameter"));
+    let lines: Vec<_> = warnings.iter().map(|w| w.span.line).collect();
+    assert_eq!(lines, [9, 10, 11, 13, 15]);
+}
+
+#[test]
 fn watch_buttons_can_disable_reset_at_zero() {
     let source = include_str!("../../../host/trials/watchos/Counter.contract");
     let counter = contract_syntax::parse(source).unwrap();

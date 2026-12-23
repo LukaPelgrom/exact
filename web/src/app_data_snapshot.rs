@@ -1,7 +1,7 @@
 //! Prepared answers are author data. Only the publication tool runs the generator.
 use super::rust_plan::{Entry, Refusal};
 use base64::{engine::general_purpose::STANDARD, Engine};
-use exact_plan::{Plan, Value};
+use exact_plan::{Plan, TypeKind, Value};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{collections::BTreeMap, fs, io::Read, path::Path};
@@ -69,18 +69,40 @@ pub fn fixed_package(root: &Path) -> Result<Option<String>, Refusal> {
     Ok(name)
 }
 
-pub fn inputs(root: &Path, package: &str) -> Result<String, Refusal> {
+pub fn inputs(root: &Path, package: &str, entry: &Entry<'_>) -> Result<String, Refusal> {
+    inputs_with_encoding(root, package, entry, Value::ENCODING_VERSION)
+}
+
+fn inputs_with_encoding(
+    root: &Path,
+    package: &str,
+    entry: &Entry<'_>,
+    encoding: u32,
+) -> Result<String, Refusal> {
     let root = root.canonicalize().map_err(|e| refuse(e.to_string()))?;
     let mut hash = Sha256::new();
-    for bytes in [
-        RECIPE,
-        &exact_plan::FORMAT_DIGEST.to_le_bytes(),
-        package.as_bytes(),
-        &read(&root, "rust/Cargo.toml")?,
-        &read(&root, "rust/src/lib.rs")?,
-    ] {
+    let mut add = |bytes: &[u8]| {
         hash.update((bytes.len() as u64).to_le_bytes());
         hash.update(bytes);
+    };
+    add(RECIPE);
+    add(&encoding.to_le_bytes());
+    add(package.as_bytes());
+    add(&read(&root, "rust/Cargo.toml")?);
+    add(&read(&root, "rust/src/lib.rs")?);
+    // Records cross the module boundary by position. Bind both sides of each
+    // signature even when two fields have identical encoded values.
+    let mut types = BTreeMap::new();
+    // A plan can renumber its type tags without changing their meaning.
+    let mut key =
+        |ty| crate::plan::type_key(entry.plan, ty, 0, &mut types, TypeKind::name).map_err(refuse);
+    for (name, source) in &entry.sources {
+        add(name.as_bytes());
+        add(&source.params.len.to_le_bytes());
+        for id in source.params.iter() {
+            add(&key(entry.plan.source_param(id).ty)?);
+        }
+        add(&key(source.ty)?);
     }
     Ok(format!("{:x}", hash.finalize()))
 }
@@ -112,7 +134,7 @@ fn closed(
         || plan
             .sources
             .iter()
-            .any(|s| app(s.name) && !entry.names().contains(plan.str(s.name)))
+            .any(|s| app(s.name) && !entry.sources.contains_key(plan.str(s.name)))
     {
         return Err(refuse("Every app source must have a fixed Rust query"));
     }
@@ -198,7 +220,7 @@ fn replay(root: &Path, package: &str, entry: &Entry<'_>) -> Result<Plan, Refusal
     let bytes = read(&root, "rust/answers.json")?;
     let (digest, answers): (String, Answers) =
         serde_json::from_slice(&bytes).map_err(|_| refuse("Malformed Rust answers"))?;
-    if answers.inputs != inputs(&root, package)? {
+    if answers.inputs != inputs(&root, package, entry)? {
         return Err(refuse("Rust inputs changed"));
     }
     if answers.calls.len() > MAX_CALLS
@@ -222,63 +244,6 @@ fn replay(root: &Path, package: &str, entry: &Entry<'_>) -> Result<Plan, Refusal
     Ok(baked)
 }
 
-#[test]
-fn seeded_snapshot_requires_exact_coverage_and_preserves_live_resources() {
-    let dir = tempfile::tempdir().unwrap();
-    let root = dir.path();
-    fs::create_dir_all(root.join("rust/src")).unwrap();
-    fs::write(root.join("rust/Cargo.toml"), "").unwrap();
-    fs::write(root.join("rust/src/lib.rs"), "").unwrap();
-    let path = root.join("rust/answers.json");
-    let source = r#"type Viewport = { width: number }
-component App:
-  resource viewport = exactViewport() as shape Viewport
-  resource word = label("a") as shape string
-  view:
-    column:
-      text word
-      text viewport.width.toString()
-"#;
-    let plan = contract::compile(source).unwrap();
-    let data = prepare(
-        &Entry::new(&plan).unwrap(),
-        inputs(root, "letters").unwrap(),
-        b"module",
-        |_| Ok(Value::str("A").to_bytes()),
-    )
-    .unwrap();
-    fs::write(&path, &data).unwrap();
-    let replay = || apply(root, "letters", &plan);
-    let result = replay().unwrap();
-    assert_eq!(result.resources.len(), 1);
-    assert_eq!(result.sources.len(), 1);
-    assert_eq!(result.str(result.sources[0].name), "exactViewport");
-    assert!(apply(root, "other", &plan).is_err());
-    let (hash, mut answers): (String, Answers) = serde_json::from_slice(&data).unwrap();
-    let (key, answer) = answers.calls.pop().unwrap();
-    for calls in [
-        vec![],
-        vec![(key.clone(), answer.clone()); 2],
-        vec![(key.clone(), answer.clone()), ("zz".into(), answer.clone())],
-        vec![(key.clone(), STANDARD.encode(Value::Bool(false).to_bytes()))],
-        vec![(key.clone(), STANDARD.encode([255]))],
-    ] {
-        answers.calls = calls;
-        fs::write(
-            &path,
-            serde_json::to_vec(&(answers.checksum(), &answers)).unwrap(),
-        )
-        .unwrap();
-        assert!(replay().is_err());
-    }
-    answers.calls = vec![(key, STANDARD.encode(Value::str("B").to_bytes()))];
-    fs::write(&path, serde_json::to_vec(&(hash, answers)).unwrap()).unwrap();
-    assert!(replay().is_err());
-    for text in [
-        source.replace("  view:", "  action reload:\n    refresh word\n  view:"),
-        source.replace("label(\"a\")", "label(viewport.width.toString())"),
-    ] {
-        let dynamic = contract::compile(&text).unwrap();
-        assert!(Entry::new(&dynamic).is_err())
-    }
-}
+#[cfg(test)]
+#[path = "app_data_snapshot_tests.rs"]
+mod tests;

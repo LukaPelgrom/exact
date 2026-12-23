@@ -227,9 +227,9 @@ pub(super) fn check_swift(
     let packages = plan.package_extensions();
     if packages.values().any(|id| id.starts_with("local/")) {
         let selected = native_views::local::ios(plan, app)?;
-        if let Some(path) = selected.first_ios_source(app) {
+        if let Some(provider) = selected.first_ios_provider(app) {
             return Err(Failure::ResidentSwift {
-                provider: path.to_string_lossy().replace('\\', "/"),
+                provider,
                 bundle: format!("{}.app", sanitize_bundle_stem(&manifest.name)),
                 identifier: bundle_id_override(manifest)
                     .unwrap_or(&manifest.id)

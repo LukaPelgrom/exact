@@ -8,8 +8,11 @@ gate = true
 package = "exact-module-schema"
 
 paths = [
+  "modules/packages/maps/src/schema.rs",
+  "modules/packages/maps/swift/MapProvider.swift",
   "modules/packages/media/src/identity.rs",
   "modules/packages/notifications/src/test_permission.rs",
+  "modules/registry/declarations/maps.json",
   "modules/registry/declarations/media.json",
   "modules/registry/declarations/notifications.json",
   "modules/schema",

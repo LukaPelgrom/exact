@@ -380,6 +380,7 @@ def stage_mac_sources(core):
         "apple/image-pipeline/ExactAppFiles.swift",
         "apple/vectors/swift/VectorRecord.swift", "apple/clipboard/ClipboardCommands.swift",
         "modules/packages/webview/swift/ExactWebView.swift",
+        "modules/packages/maps/swift/MapProvider.swift",
     ):
         for source in ROOT.glob(pattern):
             dest = core / source.relative_to(ROOT)

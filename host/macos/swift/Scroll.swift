@@ -528,6 +528,7 @@ final class SceneScrollView: NSScrollView, MacAccessibilityLeaf {
     }
   }
   private var beforeResize: ClipPosition?
+  private var paneClamp: (distance: CGFloat, limited: CGFloat)?
 
   func setNavigationInsets(
     primary: Bool, creditLimit: NSEdgeInsets, padding: NSEdgeInsets = NSEdgeInsets(),
@@ -537,7 +538,7 @@ final class SceneScrollView: NSScrollView, MacAccessibilityLeaf {
     defer { geometryDepth -= 1 }
     defer {
       beforeResize = nil
-      if primary { recoverInspectorReader() }
+      if primary { moveReadingRow(y: inspectorReader.recover(self)) }
       navigationGeneration = primary ? listAnchor?.generation : nil
       navigationRows = listRowCount
     }
@@ -606,24 +607,25 @@ final class SceneScrollView: NSScrollView, MacAccessibilityLeaf {
       let tracks = authored.offsets(safe: safe, inset: safe)
       if !NSEdgeInsetsEqual(scrollerInsets, tracks) { scrollerInsets = tracks }
     }
+    let clamp = paneClamp
+    paneClamp = nil
     super.layout()
+    if let clamp, automatic, !isLiveScrolling, contentView.scrollPosition.y == clamp.limited {
+      moveReadingRow(y: clamp.distance)
+    }
     fitRoundedClip()
     flushDeferredDisplays()
     if primary && !automaticallyAdjustsContentInsets {
       applyNavigationInsets(previous: documentPadding)
     } else {
       // AppKit can adjust its own insets without publishing a new document.
-      if primary && beforeResize == nil && geometryDepth == 1 { recoverInspectorReader() }
+      if primary && beforeResize == nil && geometryDepth == 1 {
+        moveReadingRow(y: inspectorReader.recover(self))
+      }
       sectionHeaders.position(self)
     }
     if let host { host.scrollGeometry.schedule(host, node: nodeId) }
     refreshReportedRange()
-  }
-
-  private func recoverInspectorReader() {
-    if let y = inspectorReader.recover(self) {
-      moveReadingRow(x: contentView.scrollPosition.x, y: y)
-    }
   }
 
   // Report range changes on resize without waking a steady list for position alone.
@@ -771,7 +773,10 @@ final class SceneScrollView: NSScrollView, MacAccessibilityLeaf {
   // A request selects the specified position even when AppKit already clamped to it.
   func acceptScrollRequest(_ axes: UInt32) {
     if axes & 1 != 0 { stripReader.cancel() }
-    if axes & 2 != 0 { inspectorReader = MacInspectorReader() }
+    if axes & 2 != 0 {
+      paneClamp = nil
+      inspectorReader = MacInspectorReader()
+    }
   }
 
   // Key repeat and wheel steps have no matching live-scroll end notification.
@@ -972,8 +977,7 @@ final class SceneScrollView: NSScrollView, MacAccessibilityLeaf {
         moveToMeasuredEnd()
       }
     } else if original != nil || shift != 0 {
-      let position = contentView.scrollPosition
-      moveReadingRow(x: position.x, y: (original?.offset ?? position.y) + shift)
+      moveReadingRow(y: (original?.offset ?? contentView.scrollPosition.y) + shift)
     }
     if align && macosHasSnap && snapAxis != 0, let host {
       let cur = contentView.scrollPosition
@@ -1070,12 +1074,13 @@ final class SceneScrollView: NSScrollView, MacAccessibilityLeaf {
     host?.armMacScrollFlush()
   }
 
-  private func moveReadingRow(x: CGFloat, y: CGFloat) {
+  private func moveReadingRow(x: CGFloat? = nil, y: CGFloat?) {
+    guard let y else { return }
     geometryDepth += 1
     defer { geometryDepth -= 1 }
-    let y = max(0, min(contentView.scrollRange.height, y))
-    guard y != contentView.scrollPosition.y else { return }
-    contentView.scrollToPosition(CGPoint(x: x, y: y))
+    let target = max(0, min(contentView.scrollRange.height, y))
+    guard target != contentView.scrollPosition.y else { return }
+    contentView.scrollToPosition(CGPoint(x: x ?? contentView.scrollPosition.x, y: target))
     reflectScrolledClipView(contentView)
   }
 
@@ -1176,11 +1181,15 @@ final class SceneScrollView: NSScrollView, MacAccessibilityLeaf {
         host?.enqueueMacScroll(self, allowQuiet: false, interactive: false)
       }
     } else {
-      // A pane-only resize can clamp the clip against the previous insets.
-      if primary, !isLiveScrolling, resized, !automaticallyAdjustsContentInsets {
-        beforeResize = ClipPosition(self)
-      }
+      let adjusting = resized && primary && !isLiveScrolling
+      let clip = contentView
+      if adjusting && !automaticallyAdjustsContentInsets { beforeResize = ClipPosition(self) }
+      let distance = adjusting && automaticallyAdjustsContentInsets ? clip.scrollPosition.y : nil
       place()
+      // A growing clip can hit the end before AppKit tiles its bottom inset.
+      if let distance, distance > clip.scrollPosition.y, clip.bounds.minY == clip.scrollRange.maxY {
+        paneClamp = (distance, clip.scrollPosition.y)
+      }
     }
     if placed.end {
       inspectorReader = MacInspectorReader()
@@ -1188,7 +1197,7 @@ final class SceneScrollView: NSScrollView, MacAccessibilityLeaf {
       beforeResize?.top = false
       beforeResize?.bottom = true
     } else if let restore {
-      moveReadingRow(x: contentView.scrollPosition.x, y: restore + placed.shift)
+      moveReadingRow(y: restore + placed.shift)
       // Settle the new clearance from the restored row. Keep horizontal edge intent.
       beforeResize?.origin.y = contentView.bounds.minY
       beforeResize?.offsetY = contentView.scrollPosition.y
@@ -1282,6 +1291,7 @@ final class SceneScrollView: NSScrollView, MacAccessibilityLeaf {
     )
     (lastClipOffset, lastReportedOffset, measuredPort, listRowCount) = (.zero, 0, .zero, 0)
     (nodeId, reportAxis, snapAxis, isLiveScrolling) = (newId, 0, 0, false)
+    paneClamp = nil
     incarnation &+= 1
     syncAccessibility(label: "", identifier: "", hidden: false)
     setScrollPolicy(nil)

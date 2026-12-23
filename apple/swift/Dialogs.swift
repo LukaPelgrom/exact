@@ -337,7 +337,7 @@ final class DialogHost: NSObject, UIPopoverPresentationControllerDelegate {
       ? frame.origin : .zero
   }
 
-  final class ContentController: UIViewController {
+  final class ContentController: UIViewController, UIGestureRecognizerDelegate {
     var opener: SheetOpener?
     var lastLayout: (CGSize, UIEdgeInsets)?
     var report: ((ContentController, Bool) -> Void)?
@@ -376,6 +376,37 @@ final class DialogHost: NSObject, UIPopoverPresentationControllerDelegate {
     weak var configuredSheet: UISheetPresentationController?
     var heights: String?
     private(set) var fitHeight: CGFloat?
+
+    // UIKit reports refused swipes but handles taps with the dimming view’s own recognizer.
+    private weak var outsideTap: UITapGestureRecognizer?
+    func watchOutside(_ enabled: Bool) {
+      let container = enabled ? configuredSheet?.containerView : nil
+      guard outsideTap?.view !== container else { return }
+      if let tap = outsideTap { tap.view?.removeGestureRecognizer(tap) }
+      guard let container else { return }
+      let tap = UITapGestureRecognizer(target: self, action: #selector(tappedOutside))
+      tap.delegate = self
+      container.addGestureRecognizer(tap)
+      outsideTap = tap
+    }
+    @objc private func tappedOutside(_ tap: UITapGestureRecognizer) {
+      guard tap === outsideTap, let dialogs = presentationController?.delegate as? DialogHost,
+        let id = dialogs.controllerIDs[ObjectIdentifier(self)], dialogs.row(id)?.closedby == 2
+      else { return }
+      dialogs.requestClose(id)
+    }
+    func gestureRecognizer(_ tap: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
+      guard let sheet = configuredSheet?.presentedView else { return false }
+      return tap === outsideTap && presentedViewController == nil
+        && touch.view?.isDescendant(of: sheet) == false
+    }
+    func gestureRecognizer(
+      _ tap: UIGestureRecognizer, shouldRecognizeSimultaneouslyWith other: UIGestureRecognizer
+    ) -> Bool {
+      guard tap === outsideTap, let container = tap.view else { return false }
+      return (other as? UITapGestureRecognizer)?.numberOfTapsRequired == 1
+        && other.view?.isDescendant(of: container) == true
+    }
 
     func updateFitHeight(_ content: Float?, invalidate: Bool = true) {
       guard let content, heights?.contains("fit-content") == true else { return }
@@ -440,6 +471,7 @@ final class DialogHost: NSObject, UIPopoverPresentationControllerDelegate {
       sheet.detents = detents
       controller.configuredSheet = sheet
     }
+    if row.kind == 1 { controller.watchOutside(row.closedby == 2) }
     let visible = row.grabber == 1 || (row.grabber == 0 && sheet.detents.count > 1)
     if sheet.prefersGrabberVisible != visible { sheet.prefersGrabberVisible = visible }
   }
@@ -853,6 +885,7 @@ final class DialogHost: NSObject, UIPopoverPresentationControllerDelegate {
           guard let self, let controller, self.controllers[id] === controller,
             controller.presentingViewController != nil, !controller.isBeingDismissed
           else { return }
+          (controller as? ContentController)?.watchOutside(self.row(id)?.closedby == 2)
           self.focusSheet("show", controller.view)
           if let content = owner?.viewIfLoaded as? SceneContent {
             self.auditDialogInnerCover(content)
