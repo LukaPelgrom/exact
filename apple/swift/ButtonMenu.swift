@@ -44,19 +44,18 @@ func buttonMenuElements(_ host: SessionView?, _ button: SceneButton?) -> [UIMenu
 
 @MainActor
 private func menuItemLabels(_ snapshot: Snapshot, _ child: UInt32) -> (String, String?) {
-  var texts: [String] = []
+  var first: String?
   for id in snapshot.children(child) {
     guard let node = snapshot.node(id), node.kind == SceneKind.text.rawValue,
       ((snapshot.row(id, .authored) as ExactSceneAuthored?)?.state ?? 0) & SceneState.displayNone
         == 0
     else { continue }
     let value = snapshot.text(id)
-    if !value.isEmpty { texts.append(value) }
+    if value.isEmpty { continue }
+    if let first { return (first, value) }
+    first = value
   }
-  if let first = texts.first {
-    return (first, texts.count > 1 ? texts[1] : nil)
-  }
-  return (snapshot.name(child), nil)
+  return (first ?? snapshot.name(child), nil)
 }
 
 typealias MenuSelection =
@@ -115,7 +114,7 @@ func menuElements(
           valid(live) && current(live) && live.parent(menu.node) == owner
             && live.parent(inner.node) == groupOwner && menuTarget(live, child) == inner.node
         } : []
-      sections[sections.count - 1].append(UIMenu(title: title, image: image, children: items))
+      sections[sections.count - 1].append(UIMenu(title: name, image: image, children: items))
       continue
     }
     var attributes: UIMenuElement.Attributes = enabled ? [] : .disabled

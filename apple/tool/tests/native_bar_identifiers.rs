@@ -649,6 +649,7 @@ final class Snapshot {
   }
   func children(_ id: UInt32) -> [UInt32] {
     if id == 2 { return [3, 4] }
+    if id == 3 { return [12] }
     if id == 4 { return detail == nil ? [5] : [11, 5, 11, 11, 6, 11] }
     return id == 5 && detail != nil ? [12, 13] : []
   }
@@ -866,6 +867,7 @@ final class SessionView: UIView {
     let groups = menuElements(host, scene, scene.node(2)!) { _ in true }
     check(groups.first is UIMenu, "a sibling popover must open a submenu")
     let group = groups.first as! UIMenu
+    check(group.title == "Collections", "the submenu lost its authored name")
     let choice = UIButton(primaryAction: group.children.first as! UIAction)
     scene.groupParent = 9
     choice.sendActions(for: .primaryActionTriggered)
