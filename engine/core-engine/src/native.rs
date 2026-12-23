@@ -6,14 +6,13 @@ use exact_core::{
     style_ir::{ComputedStyle, Display, StyleValue},
 };
 use exact_core_plan::{
-    native_tables::NativeTables, node_bindings, paint::PaintInputs, presentation::Presentation,
-    BindingKey, Site,
+    native_tables::NativeTables, paint::PaintInputs, presentation::Presentation, Site,
 };
-use exact_plan::{EventKind, NodesId, Plan};
+use exact_plan::{EventKind, Plan};
 use exact_scene::{Chrome, ChromeItem, ContextMenu, FieldHints, Kind, Sides, Snapshot};
 use exact_schema::{
     bars::{fact, header_bar, Bar, Tree},
-    NodeType, PropId, StyleId,
+    NodeType, PropId,
 };
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -170,9 +169,7 @@ impl Navigation {
             && facts & fact::HEADING != 0
             && row
                 .layout
-                .is_some_and(|l| l.text.aligned() && matches!(l.text.alignment, 1 | 5))
-            && node_bindings(plan, &plan.node(NodesId(site.declaration)))
-                .any(|b| b.written && b.is_style(StyleId::TextAlign));
+                .is_some_and(|l| l.text.own_alignment() && matches!(l.text.alignment, 1 | 5));
         let name = owned(StringProperty::Id)?;
         let key = owned(StringProperty::NavigationKey)?;
         let scroll_selector = owned(StringProperty::NavigationScroll)?;

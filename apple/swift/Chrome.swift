@@ -223,6 +223,7 @@ private final class ChromeTitle {
     item.compactAppearance = face(1, bar.compactAppearance)
     item.scrollEdgeAppearance = face(2, bar.scrollEdgeAppearance)
     item.compactScrollEdgeAppearance = face(3, bar.compactScrollEdgeAppearance)
+    updateLeadingTitleFont(item)
   }
 }
 
@@ -927,6 +928,7 @@ func syncBlankLargeTitle(_ host: SessionView, _ c: UIViewController, _ node: UIn
   -> UInt32?
 { nil }
 @MainActor private func prepareLeadingTitle(_: some UIViewController, _: ExactSceneChrome?) {}
+@MainActor private func updateLeadingTitleFont(_: some UINavigationItem) {}
 @MainActor private func leadingTitleItem(_: some UINavigationItem)
   -> (button: UIBarButtonItem?, changed: Bool)
 { (nil, false) }

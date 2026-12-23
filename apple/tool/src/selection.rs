@@ -1112,6 +1112,10 @@ pub fn header_shortcuts(plan: &Plan) -> bool {
     plan.router.is_some() && in_header(plan, plan.nodes.iter().filter(bound), true)
 }
 
+pub(crate) fn uikit_navigation_chrome(plan: &Plan) -> bool {
+    navigation_chrome(plan) || leading_titles(plan)
+}
+
 pub fn navigation_chrome(plan: &Plan) -> bool {
     use PropId::{NavigationBar, NavigationScroll, ViewportFit};
     plan.router.is_some()

@@ -638,6 +638,7 @@ final class Snapshot {
   var checked = false
   func hrefValue(_ id: UInt32) -> String { destination }
   var detail: String?
+  var symbol = "star"
   func role(_ id: UInt32) -> SceneRole {
     if id == 11 { return .separator }
     return id == 2 || id == 4 ? .menu : .none
@@ -707,7 +708,12 @@ final class SessionView: UIView {
   }
 }
 
-@MainActor func menuSymbol(_ host: SessionView, _ scene: Snapshot, _ id: UInt32) -> UIImage? { nil }
+@MainActor func menuSymbol(_ host: SessionView, _ scene: Snapshot, _ id: UInt32, render: Bool)
+  -> (source: String?, image: UIImage?)
+{
+  guard id == 5 else { return (nil, nil) }
+  return (scene.symbol, render ? UIImage(systemName: scene.symbol) : nil)
+}
 
 @main enum Test {
   @MainActor static func checkBarReturn(_ host: SessionView, _ scene: Snapshot) {
@@ -826,6 +832,13 @@ final class SessionView: UIView {
     let rich = sections[0].children[0] as! UIAction
     check(rich.title == "Lake" && rich.subtitle == "Day trip" && rich.accessibilityLabel == "Trip",
           "rich choice lost its text or accessible name")
+    check(rich.image != nil, "the page menu lost its symbol")
+    let bar = barMenuElements(host, 7, host.item).first as! UIMenu
+    check((bar.children.first as? UIAction)?.image != nil, "the bar menu lost its symbol")
+    scene.symbol = "heart"
+    UIButton(primaryAction: rich).sendActions(for: .primaryActionTriggered)
+    check(host.presses.isEmpty, "a changed symbol dispatched its old choice")
+    scene.symbol = "star"
     scene.detail = "Overnight"
     UIButton(primaryAction: rich).sendActions(for: .primaryActionTriggered)
     check(host.presses.isEmpty, "a changed subtitle dispatched its old choice")
@@ -1079,6 +1092,18 @@ final class SessionView: UIView {
                 anchor: "menuItemLabels(live, child) == (title, subtitle)",
                 replacement: "($active || menuItemLabels(live, child) == (title, subtitle))",
                 failure: "a changed subtitle dispatched its old choice",
+            },
+            Mutation {
+                file: "ButtonMenu.swift",
+                anchor: "subtitle: subtitle, image: image",
+                replacement: "subtitle: subtitle, image: $active ? nil : image",
+                failure: "the page menu lost its symbol",
+            },
+            Mutation {
+                file: "ButtonMenu.swift",
+                anchor: "menuSymbol(host, live, child, render: false).source == source",
+                replacement: "($active || menuSymbol(host, live, child, render: false).source == source)",
+                failure: "a changed symbol dispatched its old choice",
             },
             Mutation {
                 file: "ButtonMenu.swift",

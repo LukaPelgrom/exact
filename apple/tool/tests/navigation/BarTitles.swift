@@ -340,6 +340,7 @@ extension ChromeBarItemsMain {
     let buttons = item.leftBarButtonItems
     item.backButtonTitle = "Document"
     snap.chromes[20]?.title_mode = 2
+    snap.chromes[20]?.title_weight = 500
     snap.chromes[20]?.subtitle = 31
     snap.subtitles[31] = "  In progress "
     session.applyNavigationChrome(changed: true, coverage: [])
@@ -348,9 +349,29 @@ extension ChromeBarItemsMain {
     let labels = stack?.arrangedSubviews.compactMap { $0 as? UILabel } ?? []
     check(labels.count == 2 && labels.first?.text == "Detail", "missing leading heading")
     check(labels.last?.text == "In progress", "missing leading subtitle")
+    if #available(iOS 26, *) {
+      check(
+        item.subtitle == nil && title?.hidesSharedBackground == true,
+        "leading heading kept the centered subtitle or shared the button background")
+    }
     check(
       item.leftBarButtonItem === buttons?.first && item.titleView != nil, "heading displaced Edit")
     check(item.backButtonTitle == "Document", "heading replaced the document title")
+    if #available(iOS 17, *) {
+      let original = labels[0].font.pointSize
+      session.traitOverrides.preferredContentSizeCategory =
+        session.traitCollection.preferredContentSizeCategory == .accessibilityLarge
+        ? .large : .accessibilityLarge
+      session.updateTraitsIfNeeded()
+      session.refreshChromeTitles(nil)
+      let expected = item.standardAppearance?.titleTextAttributes[.font] as? UIFont
+      check(
+        expected?.pointSize != original && labels[0].font == expected,
+        "leading title missed a change in text size")
+      session.traitOverrides.remove(UITraitPreferredContentSizeCategory.self)
+      session.updateTraitsIfNeeded()
+      session.refreshChromeTitles(nil)
+    }
     snap.subtitles[31] = "Ready"
     session.refreshChromeTitles([31])
     check(

@@ -638,7 +638,7 @@ fn build_at(
         flags.nav_chrome |= (own.config.bar_menus && plan.router.is_some())
             || owner.route_bar
             || search
-            || selection::navigation_chrome(&plan)
+            || selection::uikit_navigation_chrome(&plan)
             || hooks.native_tab_bar
             || (owner.enabled && owner.insets.routed);
         sources.swift(hooks.hrefs, "controls/LinkFeedbackControl");

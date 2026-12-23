@@ -235,3 +235,38 @@ component App:
         }
     }
 }
+
+#[test]
+fn leading_title_requires_the_heading_to_supply_its_own_alignment() {
+    let plan = contract::compile(
+        r#"routes nav:
+  home "/"
+component App:
+  state own = false
+  action toggle:
+    own = !own
+  view:
+    main:
+      column navigationKey="1":
+        header text-align="start":
+          h2 "Build" text-align=(own ? "start" : none)
+        button "Change" press=toggle testId="toggle"
+"#,
+    )
+    .unwrap();
+    let (mut h, _) = host(&plan);
+    for (step, mode) in [0, 2, 0].into_iter().enumerate() {
+        if step > 0 {
+            h.apply(&Op::Press("toggle"));
+            h.apply(&Op::Take);
+            h.apply(&Op::Present);
+        }
+        let (chrome, _) = h
+            .scene
+            .all_reading_order()
+            .into_iter()
+            .find_map(|id| h.scene.row::<exact_scene::Chrome>(id))
+            .unwrap();
+        assert_eq!(chrome.title_mode, mode, "step {step}");
+    }
+}

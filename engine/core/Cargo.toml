@@ -48,6 +48,7 @@ unexpected_cfgs = { level = "warn", check-cfg = [
     'cfg(exact_core_product)',
     'cfg(exact_host_appkit)',
     'cfg(exact_layout_diagnostics)',
+    'cfg(exact_leading_titles)',
     'cfg(exact_literal_timers)',
     'cfg(exact_markdown_runs)',
     'cfg(exact_material_type)',

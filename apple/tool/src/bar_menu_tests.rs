@@ -136,6 +136,25 @@ fn bar_menu_checks_the_header_of_a_route_shared_by_two_parents() {
 }
 
 #[test]
+fn an_inline_heading_alone_can_select_navigation_chrome() {
+    let source = r#"routes nav:
+  home "/"
+component App:
+  view:
+    main:
+      for e in stack(nav) key=e.id:
+        column navigationKey=`${e.id}`:
+          header:
+            h2 "Notes" text-align="start"
+"#;
+    let (dir, plan) = compile_ios_plan(source);
+    assert!(!crate::selection::navigation_chrome(&plan));
+    assert!(crate::selection::leading_titles(&plan));
+    assert!(crate::selection::uikit_navigation_chrome(&plan));
+    admit_ios_plan(&plan, dir.path(), false).unwrap();
+}
+
+#[test]
 fn bar_menu_needs_a_local_target_and_actionable_rows() {
     let source = BAR_MENU;
     let (dir, plan) = compile_ios_plan(source);
@@ -159,7 +178,7 @@ fn bar_menu_needs_a_local_target_and_actionable_rows() {
         .replace("for i in", "hr\n            for i in")
         .replace(
             "text i",
-            "image \"symbol:star\"\n                text i\n                text \"Details\"",
+            "image (checked ? \"symbol:heart\" : \"symbol:star\")\n                text i\n                text \"Details\"",
         );
     assert!(!crate::selection::leading_titles(&plan));
     let large = source.replace("h2 ", r#"h1 text-align="start" "#);

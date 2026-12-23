@@ -253,8 +253,10 @@ impl SwiftHooks {
             chrome && menus => ["@MainActor @inline(__always) func settleBarSelection(_ host: SessionView, _ accepted: Bool) { BarPop.settle(host, accepted) }\n"];
             chrome && !menus => ["@MainActor @inline(__always) func barMenu(_ host: SessionView, _ id: UInt32, _ item: UIBarButtonItem) -> UIMenu? { nil }\n"];
             menus => [
-                "@MainActor func menuSymbol(_ host: SessionView, _ scene: Snapshot, _ id: UInt32) -> UIImage? {\n",
-                swift(images, "var ids = [id] + scene.children(id)\nreturn host.buttonSymbol(scene, &ids)?.1\n", "return nil\n"),
+                "@MainActor func menuSymbol(_ host: SessionView, _ scene: Snapshot, _ id: UInt32, render: Bool) -> (source: String?, image: UIImage?) {\n",
+                swift(images, "var ids = [id] + scene.children(id)\n\
+                    guard let (_, source, style) = host.buttonSymbolEntry(scene, &ids) else { return (nil, nil) }\n\
+                    return (source, render ? host.styledButtonSymbol(source, style) : nil)\n", "return (nil, nil)\n"),
                 "}\n"
             ] else "@inline(__always) func bindButtonMenu(_ host: SessionView, _ view: UIView, _ node: ExactSceneNode?) {}\n";
             !(menus && contexts) => ["@inline(__always) func bindLinkMenu(_ host: SessionView, _ view: UIView, _ node: ExactSceneNode?) {}\n"];

@@ -564,6 +564,7 @@ fn removing_the_last_action_leaves_a_live_page_with_an_empty_menu() {
             text "Done"
             text "Save changes"
         hr testId="rule"
+      hr testId="outside"
       text (done ? "Saved" : "Ready") testId="status"
 "#,
     ).unwrap();
@@ -575,6 +576,8 @@ fn removing_the_last_action_leaves_a_live_page_with_an_empty_menu() {
         let node = h.node(line);
         assert_eq!(h.scene.role(node), Some(exact_scene::Role::Separator));
     }
+    let outside = h.node("outside");
+    assert!(h.scene.row::<exact_scene::Authored>(outside).is_none());
     let last = h.node("last");
     assert_eq!(h.scene.name(last).as_deref(), Some("Finish"));
     h.apply(&Op::Press("last"));

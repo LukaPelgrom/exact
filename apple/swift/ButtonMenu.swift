@@ -88,9 +88,9 @@ func menuElements(
       && (pop != nil || snapshot.acceptsTarget(child, generation: row.generation))
     let name = snapshot.name(child)
     let (title, subtitle) = menuItemLabels(snapshot, child)
-    let image = menuSymbol(host, snapshot, child)
-    @MainActor func current(_ live: Snapshot) -> Bool {
-      guard let owner: ExactSceneDialogPart = live.row(child, .dialogpart),
+    let (source, image) = menuSymbol(host, snapshot, child, render: true)
+    let current: @MainActor (Snapshot) -> Bool = { [weak host] live in
+      guard let host, let owner: ExactSceneDialogPart = live.row(child, .dialogpart),
         owner.owner == menu.node, owner.part == 4, owner.style == part.style,
         live.node(menu.node)?.generation == menu.generation,
         live.parent(child) == Int64(menu.node),
@@ -99,6 +99,7 @@ func menuElements(
       else { return false }
       return menuState(live) == state && live.name(child) == name
         && menuItemLabels(live, child) == (title, subtitle)
+        && menuSymbol(host, live, child, render: false).source == source
     }
     if let binding: ExactSceneInvocation = snapshot.row(child, .invocation) {
       guard allowsGroup, binding.command == 6, let inner = snapshot.node(binding.target)

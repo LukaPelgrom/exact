@@ -1095,7 +1095,7 @@ impl<const SELECT: u32> Sites<SELECT> {
                 flags |= exact_scene::flag::PRESSABLE | exact_scene::flag::FOCUSABLE;
                 Some(exact_scene::Role::Link as u32)
             }
-            _ => crate::carried::separator_role(kind, &row.properties),
+            _ => crate::carried::separator_role(kind, row, core),
         };
         // Carried columns put focus and disabled flags on the node and accessibility state on its row.
         let (flags, mut state) = match (carried_ref.is_some(), self.columns) {

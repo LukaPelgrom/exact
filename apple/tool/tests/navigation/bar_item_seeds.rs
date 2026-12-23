@@ -1,6 +1,11 @@
 //! Single changes that the bar item walk must detect.
 pub(super) const SEEDS: &[(&str, &str, &str)] = &[
         (
+            "updateLeadingTitleFont(item)",
+            "",
+            "leading title missed a change in text size",
+        ),
+        (
             "prepareLeadingTitle(c, row)",
             "",
             "missing leading heading",

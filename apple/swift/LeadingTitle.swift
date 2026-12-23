@@ -38,18 +38,24 @@ func prepareLeadingTitle(_ controller: UIViewController, _ row: ExactSceneChrome
     return
   }
   let title = current ?? LeadingTitle(replacing: item.titleView)
-  if current == nil { item.titleView = title }
+  if current == nil {
+    item.titleView = title
+    updateLeadingTitleFont(item)
+  }
   title.heading.text = item.title
+}
+
+@MainActor
+func updateLeadingTitleFont(_ item: UINavigationItem) {
+  guard let title = item.titleView as? LeadingTitle else { return }
+  title.heading.font =
+    item.standardAppearance?.titleTextAttributes[.font] as? UIFont
+    ?? .preferredFont(forTextStyle: .headline)
 }
 
 @MainActor
 func leadingTitleItem(_ item: UINavigationItem) -> (button: UIBarButtonItem?, changed: Bool) {
   let title = item.titleView as? LeadingTitle
-  if let title {
-    title.heading.font =
-      item.standardAppearance?.titleTextAttributes[.font] as? UIFont
-      ?? .preferredFont(forTextStyle: .headline)
-  }
   let mounted = item.leftBarButtonItems?.first { $0 is LeadingTitleButton }
   return (title?.button, mounted !== title?.button)
 }

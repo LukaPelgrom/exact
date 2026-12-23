@@ -752,6 +752,16 @@ impl TextPresentation {
     pub fn own_weight(self) -> bool {
         self.presence & 8 != 0
     }
+    // Ownership can change without changing the inherited alignment value.
+    // This bit stays local to layout. The wire uses bit 7 for the font face.
+    const OWN_ALIGNMENT: u8 = (cfg!(all(
+        exact_native,
+        any(not(exact_core_product), exact_leading_titles)
+    )) as u8)
+        << 7;
+    pub fn own_alignment(self) -> bool {
+        self.presence & Self::OWN_ALIGNMENT != 0
+    }
     pub fn aligned(self) -> bool {
         self.presence & 64 != 0
     }
@@ -800,6 +810,8 @@ impl TextPresentation {
             self.presence &= !8;
         }
         let align = bit(P::TEXT_ALIGN);
+        self.presence = (self.presence & !Self::OWN_ALIGNMENT)
+            | (u8::from(written & align != 0) * Self::OWN_ALIGNMENT);
         // A painted button keeps its implied centre even when href makes it a link.
         let button = kind == K::ButtonBox || (kind == K::Link && self.alignment == 2);
         if written & align != 0 || (button && implied & align != 0) {
@@ -871,7 +883,7 @@ impl TextPresentation {
         }
     }
     pub(crate) fn flags(self) -> u8 {
-        (self.presence & !(16 | 32))
+        (self.presence & !(16 | 32 | Self::OWN_ALIGNMENT))
             | u8::from(self.start != Default::default()) << 4
             | u8::from(self.precise_size != 0) << 5
             | u8::from(self.face != TextFace::default() || self.ink_flags() != 0) << 7

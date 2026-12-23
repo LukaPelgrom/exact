@@ -438,7 +438,7 @@ pub fn check_ios_plan(
         || selection::alerts(plan)
         || link::dialog_commands_required(plan)
         || selection::appearance_effects(plan)
-        || selection::navigation_chrome(plan)
+        || selection::uikit_navigation_chrome(plan)
         || selection::hrefs(plan)
         || link::plan_uses_material(plan)
         || link::plan_uses_box_shadow(plan)
