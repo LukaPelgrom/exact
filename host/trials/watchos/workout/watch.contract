@@ -1,7 +1,7 @@
 data reps: number[] from "./routine.json"
 
 component Workout:
-  state step = 0
+  state step = 0 persist
   derive title = match reps.at(step) {
     case some(n) => `Set ${step + 1} · ${n} ${n == 1 ? "rep" : "reps"}`,
     case none => "Complete"
@@ -11,7 +11,7 @@ component Workout:
   action restart:
     step = 0
   view:
-    column gap=14 padding=6:
+    column gap=18 padding=6:
       text title
       button press=advance disabled=(step >= reps.length) height=44:
         text "Done"

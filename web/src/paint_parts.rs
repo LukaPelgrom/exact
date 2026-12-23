@@ -1,4 +1,5 @@
 use crate::plan::Plan;
+use exact_kernel_style::PropId;
 
 pub(crate) fn surface_paint(
     plan: &Plan,
@@ -103,8 +104,46 @@ pub(crate) fn part_rule(plan: &Plan, name: &str, value: &str) -> Result<(), Stri
     Ok(())
 }
 
+/// The properties that say what a material is.
+pub(super) const MATERIAL: [PropId; 2] =
+    [PropId::BackgroundMaterial, PropId::ProgressiveBlurRadius];
+
+pub(super) fn is_material(binding: &exact_plan::BindingsRow) -> bool {
+    MATERIAL
+        .into_iter()
+        .any(|id| crate::grouped::is_prop(binding, id))
+}
+
+pub(super) fn material_attribute(
+    plan: Option<&Plan>,
+    id: PropId,
+    value: &exact_kernel_style::PropValue,
+    tag: &str,
+) -> Result<String, String> {
+    if id == PropId::ProgressiveBlurRadius {
+        let radius = value.as_float().or(value.as_int().map(|n| n as f64));
+        let radius = blur_radius(plan, radius)?;
+        return Ok(super::html_attribute("data-exact-blur", &radius));
+    }
+    let name = value.as_str();
+    Ok(if material(plan, name, tag)? {
+        super::html_attribute("data-exact-material", name.unwrap_or_default())
+    } else {
+        String::new()
+    })
+}
+
+/// The tag a material is checked against. A layer inside a box that scrolls moves with its content.
+pub(super) fn layer_tag<'a>(plan: &Plan, site: usize, id: PropId, tag: &'a str) -> &'a str {
+    let scrolls = || crate::route_scroll::scroll_kinds(plan).contains(&site);
+    if id == PropId::BackgroundMaterial && scrolls() {
+        return "scroll";
+    }
+    tag
+}
+
 /// Checks a `backgroundMaterial` name, records its rule on `plan` and tells whether it paints.
-pub(super) fn material(plan: Option<&Plan>, name: Option<&str>) -> Result<bool, String> {
+fn material(plan: Option<&Plan>, name: Option<&str>, tag: &str) -> Result<bool, String> {
     if name == Some("none") {
         return Ok(false);
     }
@@ -120,7 +159,31 @@ pub(super) fn material(plan: Option<&Plan>, name: Option<&str>) -> Result<bool, 
     let [light, dark] = [row.light, row.dark].map(|c| format!("#{:08x}", u32::from_be_bytes(c)));
     let tint = format!("light-dark({light},{dark})");
     let filter = format!("blur({}px) saturate({}%)", row.blur, row.saturate);
-    let (material, opaque) = (paint(&tint, &filter), paint("Canvas", "none"));
+    let (mut material, mut opaque) = (paint(&tint, &filter), paint("Canvas", "none"));
+    if name == "progressive-blur" {
+        if matches!(
+            tag,
+            "input"
+                | "textarea"
+                | "select"
+                | "progress"
+                | "img"
+                | "svg"
+                | "audio"
+                | "video"
+                | "iframe"
+                | "canvas"
+                | "scroll"
+        ) {
+            return Err(format!(
+                "a {tag} cannot show progressive-blur; put it on a box around it"
+            ));
+        }
+        // One element cannot fade its blur without fading its content, so the blur has a layer under
+        // every child. It ends at the centre of the last row of pixels.
+        material = format!(":where({marked}){{position:relative;isolation:isolate;--exact-blur:{}px}}{marked}{{backdrop-filter:none!important}}{marked}::after{{content:\"\";position:absolute;inset:0;z-index:-2147483648;border-radius:inherit;pointer-events:none;backdrop-filter:blur(var(--exact-blur));mask-image:linear-gradient(#000,#0000 calc(100% - .5px))}}", row.blur);
+        opaque.push_str(&format!("{marked}::after{{display:none}}"));
+    }
     let query = "@media (prefers-reduced-transparency:reduce),(forced-colors:active)";
     let rule = format!("{material}{query}{{{opaque}}}");
     if let Some(plan) = plan {
@@ -129,15 +192,37 @@ pub(super) fn material(plan: Option<&Plan>, name: Option<&str>) -> Result<bool, 
     Ok(true)
 }
 
-/// The attribute of a material that state selects.
+/// The attribute of a `progressiveBlurRadius`, held to the range every host draws.
+fn blur_radius(plan: Option<&Plan>, radius: Option<f64>) -> Result<String, String> {
+    let radius = radius
+        .filter(|radius| radius.is_finite())
+        .ok_or("progressiveBlurRadius needs a finite number")?
+        .clamp(0.0, 100.0);
+    if let Some(plan) = plan {
+        let rule = format!("[data-exact-blur=\"{radius}\"]{{--exact-blur:{radius}px}}");
+        plan.facts.materials.borrow_mut().insert(rule);
+    }
+    Ok(radius.to_string())
+}
+
+/// The attribute of a material, or of a blur radius, that state selects.
 pub(super) fn live_material(
     plan: &Plan,
+    site: usize,
+    id: PropId,
     code: exact_plan::Code,
     scope: &crate::expr::Scope,
+    tag: &str,
 ) -> Result<String, String> {
-    let mut paints = false;
+    let tag = layer_tag(plan, site, id, tag);
+    let blur = id == PropId::ProgressiveBlurRadius;
+    let mut paints = blur;
     let mut print = |value: &exact_plan::Value| {
-        paints |= material(Some(plan), value.as_str())?;
+        if blur {
+            let radius = blur_radius(Some(plan), value.as_number())?;
+            return Ok(crate::resource::quote(&radius));
+        }
+        paints |= material(Some(plan), value.as_str(), tag)?;
         Ok(crate::resource::quote(value.as_str().unwrap_or_default()))
     };
     let name = match crate::bindings::fixed_value(plan, code) {
@@ -146,7 +231,9 @@ pub(super) fn live_material(
     };
     // Live attributes must clear the previous material when its branch stops matching.
     Ok(if paints {
-        super::script_attribute("data-exact-material", &name)
+        let attribute =
+            crate::control_emission::choose(blur, "data-exact-blur", "data-exact-material");
+        super::script_attribute(attribute, &name)
     } else {
         "...{}".into()
     })

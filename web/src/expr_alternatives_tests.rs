@@ -351,3 +351,54 @@ fn guard_probes_fold_shared_derives_and_keep_dynamic_arms() {
     assert!(crate::expr::id_text(&plan, code, &scope).is_some());
     assert!(spent.get() - first < first);
 }
+
+#[test]
+fn id_calls_charge_nested_copies_and_cached_props_to_one_probe() {
+    let source = r#"component App:
+  view:
+    column:
+      Panel()
+      Panel()
+component Panel:
+  view:
+    column:
+      Label(target="first-label")
+      Label(target="other-label")
+component Label(target: string):
+  view:
+    text "Label" id=target
+"#;
+    let compiled = contract::compile_at_tier(source, contract::ComponentTier::Frames).unwrap();
+    let plan = Plan::new(&compiled);
+    let arm = |name: &str| {
+        plan.component_defs
+            .iter()
+            .find(|d| plan.str(d.name) == name)
+            .unwrap()
+            .arm
+    };
+    let code = plan
+        .bindings
+        .iter()
+        .find(|b| b.id == exact_kernel_style::PropId::Id as u16)
+        .unwrap()
+        .expr;
+    let calls = Scope::id_calls(&plan);
+    let copies = calls(arm("Label")).unwrap();
+    assert_eq!(copies.len(), 4);
+    let read = || crate::expr::id_text(&plan, code, &copies[3]);
+    assert!(read().is_some());
+    // A derive name fits, but the cached label text does not.
+    let spent = copies[0].budget.as_ref().unwrap();
+    copies[0].spend(BUDGET - spent.get() - 8).unwrap();
+    assert!(read().is_none());
+
+    // The two panel scopes alone fit. Scanning the calls must also cost work.
+    let calls = Scope::id_calls(&plan);
+    let panels = calls(arm("Panel")).unwrap();
+    let spent = panels[0].budget.as_ref().unwrap();
+    panels[0]
+        .spend(BUDGET - spent.get() - 2 * size_of::<Scope>())
+        .unwrap();
+    assert!(calls(arm("Panel")).is_none());
+}

@@ -299,7 +299,8 @@ pub fn profile(
     let f = features(lists);
     let mut worst: Option<(u8, &str)> = None;
     let (mut pixels, mut max) = (0, 0u8);
-    for (i, (p, b)) in bgra.chunks_exact(4).zip(rgba.chunks_exact(4)).enumerate() {
+    for (i, (p, b)) in std::iter::zip(bgra.as_chunks::<4>().0, rgba.as_chunks::<4>().0).enumerate()
+    {
         let a = u32::from(b[3]);
         let premul = |v: u8| ((u32::from(v) * a + 127) / 255) as u8;
         let ours = [p[2], p[1], p[0], p[3]];

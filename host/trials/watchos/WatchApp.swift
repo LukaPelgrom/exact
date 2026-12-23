@@ -61,7 +61,11 @@ private struct WatchContent: View {
                   .font(.system(size: item.font))
                   .accessibilityLabel(Text(verbatim: item.name.isEmpty ? item.title : item.name))
                   .accessibilityHidden(item.hidden)
-                  .frame(width: item.frame.width, height: item.frame.height, alignment: .leading)
+                  // watchOS sets a button's height and greatest width. Centre it in its box.
+                  .frame(
+                    width: item.frame.width, height: item.frame.height,
+                    alignment: item.target == nil ? .leading : .center
+                  )
                   .offset(x: item.frame.minX, y: item.frame.minY)
               }
             }

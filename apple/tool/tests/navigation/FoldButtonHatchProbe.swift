@@ -102,6 +102,7 @@ struct ExactSceneMaterial {
   var tint_light: UInt32 = 0
   var tint_dark: UInt32 = 0
   var group_spacing: Float = 0
+  var blur_radius: Float = 0
 }
 struct ExactSceneEffect {
   var node: UInt32

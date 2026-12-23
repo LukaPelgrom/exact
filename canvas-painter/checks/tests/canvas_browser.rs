@@ -615,7 +615,7 @@ fn evaluate(thin: bool) -> (String, Vec<String>) {
         };
         let browser = unhex(&case.pixels);
         let entry = grid.entry(layers).or_default();
-        for (p, b) in pixels.chunks_exact(4).zip(browser.chunks_exact(4)) {
+        for (p, b) in std::iter::zip(pixels.as_chunks::<4>().0, browser.as_chunks::<4>().0) {
             let a = u32::from(b[3]);
             let premul = |v: u8| ((u32::from(v) * a + 127) / 255) as u8;
             let ours = [p[2], p[1], p[0], p[3]];

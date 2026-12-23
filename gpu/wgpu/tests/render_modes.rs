@@ -32,7 +32,7 @@ fn read_on(device: &mut WgpuDevice, frame: &Frame) -> Vec<u8> {
     }
 }
 fn color(bytes: &[u8], expected: [u8; 4]) -> bool {
-    bytes.len() == 256 && bytes.chunks_exact(4).all(|p| p == expected)
+    bytes.len() == 256 && bytes.as_chunks::<4>().0.iter().all(|p| *p == expected)
 }
 #[test]
 fn four_sample_draw_resolves_and_reads_back() {

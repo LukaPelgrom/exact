@@ -1379,8 +1379,10 @@ fn compute_timestamps_and_transient_attachments_on_vulkan() {
         "Vulkan and wgpu compute outputs must match bit-for-bit"
     );
     let vals: Vec<u32> = vk_bytes[..20]
-        .chunks_exact(4)
-        .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|word| u32::from_le_bytes(*word))
         .collect();
     assert_eq!(&vals[..4], &[30, 61, 92, 123], "RW storage buffer math");
     assert_eq!(

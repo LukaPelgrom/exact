@@ -1,4 +1,4 @@
-check = "cargo test -p exact-linux"
+check = "cargo test -p exact-linux && cargo test -p exact-linux --features headless --test headless"
 measured_ms = 872
 budget_ms = 1800
 readings_ms = [872, 582, 585, 598, 611]

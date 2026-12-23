@@ -55,6 +55,10 @@ public class Canvas {
         return false;
     }
 
+    public void concat(Matrix matrix) {}
+
+    public void drawRenderNode(RenderNode node) {}
+
     public int save() {
         int count = stack.size() + 1;
         stack.push(new Frame(matrix, clipL, clipT, clipR, clipB, null, 255));
@@ -82,6 +86,10 @@ public class Canvas {
             clipR = f.clipR;
             clipB = f.clipB;
         }
+    }
+
+    public void getMatrix(Matrix out) {
+        out.set(matrix);
     }
 
     public void translate(float dx, float dy) {

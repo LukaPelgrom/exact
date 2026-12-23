@@ -3057,6 +3057,7 @@ dependencies = [
  "exact-motion",
  "exact-origin-start",
  "exact-origin-state",
+ "exact-painted",
  "exact-partition-writer",
  "exact-pkg-clipboard",
  "exact-plan",

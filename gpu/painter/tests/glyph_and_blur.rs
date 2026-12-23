@@ -977,7 +977,7 @@ fn drive_external_frame_api(d: &mut impl Device, format: Format) -> Vec<u8> {
 }
 
 fn bgra_to_rgba(mut bytes: Vec<u8>) -> Vec<u8> {
-    for px in bytes.chunks_exact_mut(4) {
+    for px in bytes.as_chunks_mut::<4>().0 {
         px.swap(0, 2);
     }
     bytes
@@ -1220,8 +1220,8 @@ fn nonrectangular_mask_clip_applies_to_glyphs_and_blur_rect() {
             fn rasterize(&mut self, face: u32, _gid: u16, _size_bits: u32) -> Option<GlyphBitmap> {
                 if face == 1 {
                     let mut pixels = vec![0u8; 32 * 32 * 4];
-                    for c in pixels.chunks_exact_mut(4) {
-                        c.copy_from_slice(&[20, 200, 240, 255]);
+                    for c in pixels.as_chunks_mut::<4>().0 {
+                        *c = [20, 200, 240, 255];
                     }
                     Some(GlyphBitmap {
                         width: 32,

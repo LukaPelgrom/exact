@@ -1,5 +1,5 @@
 //! Static and live attribute rows share their element scope and value printer.
-use crate::control_emission::{choose, optional, pick};
+use crate::control_emission::{choose, pick};
 use crate::events::Template;
 use crate::expr::{lower, Scope};
 use crate::plan::Plan;
@@ -116,6 +116,7 @@ pub(crate) const fn disposition(id: PropId) -> Disposition {
         P::ImageSource => Attribute("src", Printer::Image, Target::Image),
         P::Decoding => Attribute("decoding", Printer::String, Target::Image),
         P::DefaultSurface => Inert("the browser paints its default popover surface"),
+        P::ProgressiveBlurRadius => Elsewhere("a rule sets the radius of the material's layer"),
         P::GlassGroup => Inert("a glass group draws nothing and changes no layout off Apple hosts"),
         P::SafeAreaExtend => Inert("the browser paints the image within its authored box"),
         P::Loading => Attribute("loading", Printer::String, Target::Image),
@@ -558,7 +559,7 @@ pub(crate) fn fixed_markup(plan: &Plan, binding: &exact_plan::BindingsRow) -> bo
     inert_binding(binding)
         || dataset(binding)
         || crate::bindings::fixed_style(plan, binding)
-        || crate::grouped::is_prop(binding, PropId::BackgroundMaterial)
+        || paint_parts::is_material(binding)
             && !crate::active::reads_changing_state(plan, binding.expr)
 }
 
@@ -576,8 +577,7 @@ pub(crate) fn live(plan: &Plan) -> bool {
                     Some(PropId::Editable | PropId::RetainFocus)
                 )
                 && crate::active::reads_state(plan, b.expr))
-                || crate::grouped::is_prop(&b, PropId::BackgroundMaterial)
-                    && crate::active::reads_changing_state(plan, b.expr)
+                || paint_parts::is_material(&b) && crate::active::reads_changing_state(plan, b.expr)
                 || (dataset(&b) && crate::active::depends(plan, b.expr))
         })
 }
@@ -656,11 +656,8 @@ pub(crate) fn attribute(
     if matches!(id, PropId::ScrollTop | PropId::ScrollLeft) && plan.is_some() {
         return Ok(String::new());
     }
-    if id == PropId::BackgroundMaterial {
-        let name = value.as_str();
-        return Ok(optional(paint_parts::material(plan, name)?, || {
-            html_attribute("data-exact-material", name.unwrap_or_default())
-        }));
+    if paint_parts::MATERIAL.contains(&id) {
+        return paint_parts::material_attribute(plan, id, value, tag);
     }
     if id == PropId::Dataset {
         let data: std::collections::BTreeMap<String, String> = serde_json::from_str(
@@ -967,8 +964,8 @@ pub(crate) fn expression_scoped(
             .map(|text| Ok(format!("'{name}':{}", crate::resource::quote(&text))))
             .unwrap_or_else(|| Err(format!("property {} has no site value", id.name())));
     }
-    if id == PropId::BackgroundMaterial {
-        return paint_parts::live_material(plan, code, scope);
+    if paint_parts::MATERIAL.contains(&id) {
+        return paint_parts::live_material(plan, site, id, code, scope, tag);
     }
     if tag == "a" && ns == super::nodes::HTML {
         let target_lit = direct(plan, site, PropId::Target);
@@ -1286,29 +1283,27 @@ pub(crate) fn viewport_meta(plan: &Plan, fragment: bool) -> Result<String, (usiz
 }
 
 impl MountedIds {
-    // Shared calls can supply different IDs at one site. Count printed names
-    // across all roots so a reference can precede its target.
+    // A reference can precede its target, including in another root.
     pub(super) fn check(
         &self,
         runner: &exact_core_engine::DevStyleSnapshot,
         census: &mut crate::census::Census,
     ) {
-        if self.references.is_empty() {
-            return;
-        }
-        let mut counts = std::collections::BTreeMap::new();
-        for name in &self.names {
-            *counts.entry(name).or_insert(0) += 1;
+        for (name, &(count, site, id)) in &self.names {
+            if count > 1 {
+                census.refuse(
+                    super::property_owner(runner, site, id),
+                    format!("id {name:?} matches {count} elements; give each target a distinct id"),
+                );
+            }
         }
         for (name, site, id) in &self.references {
-            let why = match counts.get(name) {
-                Some(1) => continue,
-                None => idref::nonconstant(),
-                Some(n) => format!(
-                    "id reference {name:?} matches {n} elements; give each target a distinct id"
-                ),
-            };
-            census.refuse(super::property_owner(runner, *site, *id), why);
+            if !self.names.contains_key(name) {
+                census.refuse(
+                    super::property_owner(runner, *site, *id),
+                    idref::nonconstant(),
+                );
+            }
         }
     }
 }
@@ -1417,9 +1412,7 @@ pub(crate) fn attribute_at(
             }
         };
         let attr = html_attribute("id", &name);
-        if shared {
-            ids.names.push(name);
-        }
+        ids.declare(plan, name, source, id);
         return Ok(attr);
     }
     if id == PropId::AccessibilityLabel
@@ -1427,6 +1420,7 @@ pub(crate) fn attribute_at(
     {
         return Ok(String::new());
     }
+    let tag = paint_parts::layer_tag(plan, site, id, tag);
     let mut out = attribute(Some(plan), id, value, tag, ns)?;
     if id == PropId::Destructive && tag == "button" && destructive::has_local_color(plan, site) {
         out.push_str(" data-exact-own-ink");

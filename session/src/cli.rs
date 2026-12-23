@@ -925,7 +925,12 @@ pub fn wait(request: &Request) -> Outcome {
 pub fn inspect(request: &Request) -> Outcome {
     run(request, |r, client| {
         let subject = selection::subject(r, client)?;
-        let (file, site, sources) = lookup::site(r, client, &subject)?;
+        let lookup::SiteResult {
+            file,
+            site,
+            sources,
+            geometry,
+        } = lookup::site(r, client, &subject, r.flag("text-lines"))?;
         let source = sources.text(&file).ok_or_else(|| {
             explained(
                 ids::SESSION_REFUSED,
@@ -970,6 +975,12 @@ pub fn inspect(request: &Request) -> Outcome {
                 instance["col"],
             );
             result["instance"] = instance;
+        }
+        if let Some(geometry) = geometry {
+            result["geometry"] = json!(geometry);
+            if !r.flag("json") {
+                let _ = writeln!(shown, "{:#}", result["geometry"]);
+            }
         }
         Ok(Outcome::new(result, shown))
     })

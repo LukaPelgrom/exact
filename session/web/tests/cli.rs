@@ -441,23 +441,32 @@ fn presented_wait_waits_for_the_page_web() {
         .prefix("ex-held-")
         .tempdir_in("/tmp")
         .unwrap();
-    let app = scratch.path().join("app");
-    copy(
-        &Path::new(env!("CARGO_MANIFEST_DIR")).join("../../apps/hello"),
-        &app,
-    );
-    let _cleanup = Cleanup(vec![exact_session::default_dir(&app).unwrap()]);
+    let app = scratch.path();
+    std::fs::write(
+        app.join("app.json"),
+        r#"{"name":"Held","app":{"id":"org.example.held","name":"Held"}}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        app.join("app.contract"),
+        "component Hello:\n  view:\n    text \"Hello\" testId=\"title\"\n",
+    )
+    .unwrap();
+    let _cleanup = Cleanup(vec![exact_session::default_dir(app).unwrap()]);
     let held = |words: &[&str]| {
         let output = Command::new(binary())
             .args(words)
             .arg("--json")
             .env("EXACT_SESSION_HOLD_PRESENTATION", "1")
-            .current_dir(&app)
+            .current_dir(app)
             .output()
             .unwrap();
         serde_json::from_slice::<Value>(&output.stdout).unwrap()
     };
     assert_eq!(held(&["open", "web", "/"])["verdict"], "pass");
+    let read = held(&["inspect", "web", "title", "--text-lines"]);
+    assert_eq!(read["result"]["geometry"]["status"], "pending", "{read}");
+    assert!(read["result"]["geometry"].get("nodes").is_none());
     let miss = held(&["wait", "web", "--presented", "--within", "0"]);
     eprintln!("Chrome presented miss while held: {miss}");
     assert_eq!(miss["findings"][0]["id"], "session.wait-missed", "{miss}");
@@ -663,4 +672,102 @@ fn a_receipt_request_to_an_old_resident_refuses_before_writing() {
     let after = legacy(&["show", "web"])["result"]["checkpoint"].clone();
     assert!(failures.is_empty(), "{}", failures.join("\n"));
     assert_eq!(after, checkpoint);
+}
+
+#[test]
+fn inspect_text_lines_uses_the_presented_subtree_without_moving_the_checkpoint() {
+    let scratch = tempfile::tempdir().unwrap();
+    let app = scratch.path();
+    std::fs::write(
+        app.join("app.json"),
+        r#"{"name":"Headline","app":{"id":"org.example.headline","name":"Headline"}}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        app.join("app.contract"),
+        r#"component App:
+  view:
+    column testId="scene" width=1000:
+      text "Hi" testId="left" width=900 text-align="left"
+      text "Hi" testId="right" width=900 text-align="right"
+      column testId="photo" width=80 height=60 margin-left=910:
+        text " "
+      text "WWW WW" testId="wrap" font-size=20 width=64
+      text "   " testId="spaces" white-space="pre-wrap"
+      text "A\n\nB" testId="blank" white-space="pre-wrap"
+      text "Hidden letters" testId="cut" width=24 line-clamp=1
+      input testId="secret" type="password" aria-label="Passcode"
+      scroll height=70 width=280 overflow="auto" testId="view":
+        column height=400:
+          text "Start" testId="start"
+"#,
+    )
+    .unwrap();
+    let _cleanup = Cleanup(vec![exact_session::default_dir(app).unwrap()]);
+    let run = |words: &[&str]| {
+        let reply = exact(app, words).unwrap();
+        assert_eq!(reply["verdict"], "pass", "{reply}");
+        reply["result"].clone()
+    };
+    let opened = run(&["open", "web", "/"]);
+    let plain = run(&["inspect", "web", "scene"]);
+    assert!(plain.get("geometry").is_none());
+    let mut read = run(&["inspect", "web", "scene", "--text-lines"]);
+    let geometry = read.as_object_mut().unwrap().remove("geometry").unwrap();
+    assert_eq!(read, plain);
+    assert_eq!(read["checkpoint"], opened["checkpoint"]);
+    assert_eq!(geometry["status"], "ready");
+    let nodes = geometry["nodes"].as_array().unwrap();
+    let get = |id: &str| nodes.iter().find(|row| row["test_id"] == id).unwrap();
+    let edge = |v: &Value, key: &str| v[key].as_f64().unwrap();
+    let photo = edge(&get("photo")["box"], "left");
+    let clears_photo = |edges: &Value| photo - edge(edges, "right") >= 24.;
+    for id in ["left", "right"] {
+        let row = get(id);
+        let width = edge(&row["box"], "right") - edge(&row["box"], "left");
+        assert_eq!(width, 900.);
+        assert_eq!(row["text"]["kind"], "advance");
+        let line = &row["text"]["lines"][0];
+        let right = edge(line, "right");
+        assert_eq!(clears_photo(line), id == "left");
+        assert!((1.0..80.0).contains(&(right - edge(line, "left"))));
+        let baseline = edge(line, "baseline");
+        assert!(baseline > edge(&row["box"], "top") && baseline < edge(&row["box"], "bottom"));
+        assert!(edge(line, "ascent") > 0. && edge(line, "descent") > 0.);
+    }
+    // Substituting the wrap box for the left-aligned line must fail the same check.
+    assert!(!clears_photo(&get("left")["box"]));
+    let wrapped = get("wrap")["text"]["lines"].as_array().unwrap();
+    assert_eq!(wrapped.len(), 2);
+    assert!(edge(&wrapped[0], "right") > edge(&wrapped[1], "right"));
+    assert!(edge(&wrapped[0], "baseline") < edge(&wrapped[1], "baseline"));
+    let blank = get("blank")["text"]["lines"].as_array().unwrap();
+    assert_eq!(blank.len(), 3);
+    assert_eq!(blank[1]["left"], blank[1]["right"]);
+    let spaces = &get("spaces")["text"]["lines"][0];
+    assert!(edge(spaces, "right") > edge(spaces, "left"));
+    assert_eq!(get("cut")["text"]["kind"], "unsupported");
+    assert_eq!(get("secret")["text"]["kind"], "protected");
+    assert!(get("secret").get("box").is_none());
+    let selected = run(&["select", "web", "right"]);
+    let held = run(&["inspect", "web", "--text-lines"]);
+    assert_eq!(held["checkpoint"], selected["checkpoint"]);
+    assert_eq!(held["geometry"]["nodes"], serde_json::json!([get("right")]));
+
+    let scroll = run(&["scroll", "web", "view", "--to", "end"]);
+    let offset = edge(&scroll["position"], "offset");
+    let moved = run(&["inspect", "web", "start", "--text-lines"]);
+    let start = &moved["geometry"]["nodes"][0];
+    let baseline = |row: &Value| edge(&row["text"]["lines"][0], "baseline");
+    assert!(baseline(start) < 0.);
+    assert_eq!(baseline(start), baseline(get("start")) - offset);
+    assert_eq!(
+        edge(&start["box"], "top"),
+        edge(&get("start")["box"], "top") - offset
+    );
+
+    run(&["open", "/"]);
+    let engine = run(&["inspect", "left", "--text-lines"]);
+    assert_eq!(engine["geometry"]["status"], "unsupported");
+    assert!(engine["geometry"].get("nodes").is_none());
 }

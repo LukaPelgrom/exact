@@ -80,6 +80,7 @@ internal class CanvasPrimitives(
             node.bgColor == 0 &&
             (!BOX_SHADOWS || !scene.castsShadow(node)) &&
             (!EXACT_GRADIENTS_ENABLED || !scene.gradients.hasGradient(node.id)) &&
+            !(EXACT_BACKDROP_BLUR_ENABLED && scene.backdrops.drawn(node.id)) &&
             !hasBorder(node)
 
     /**
@@ -212,6 +213,18 @@ internal class CanvasPrimitives(
         canvas.restoreToCount(save)
     }
 
+    /** Draw the box's blurred backdrop under its own paint. True when the recorded pass stops here. */
+    fun drawBackdropBlur(canvas: Canvas, scene: SceneState, node: SceneNode, wPx: Float, hPx: Float, hasRadius: Boolean): Boolean {
+        val blur = scene.backdrops
+        if (blur.reaches(canvas, node.id, wPx, hPx)) return true
+        if (!blur.drawn(node.id)) return false
+        val save = canvas.save()
+        if (hasRadius) clipCorners(canvas, node, wPx, hPx)
+        blur.draw(canvas, node.id)
+        canvas.restoreToCount(save)
+        return false
+    }
+
     fun drawBackground(canvas: Canvas, scene: SceneState, node: SceneNode, wPx: Float, hPx: Float, hasRadius: Boolean) {
         if (!EXACT_GRADIENTS_ENABLED || (node.bgColor != 0 && !scene.gradients.isOpaque(node.id))) {
             val blurred = MATERIAL_BACKDROPS && node.backdrop != null && drawBackdrop(
@@ -238,6 +251,28 @@ internal class CanvasPrimitives(
             !page.animatingLayout && scene.columnOf(page.id) == null && !scene.transforms.hasTransform(page.id) &&
             !hasGesture && !(EXACT_GRADIENTS_ENABLED && scene.gradients.hasGradient(page.id))
 
+    private var fullPageId = 0
+    private var fullPageMount = 0L
+    private var fullPageHeight = 0
+
+    fun drawBelowPage(canvas: Canvas, scene: SceneState, page: SceneNode, width: Int, height: Int, hasGesture: Boolean) {
+        if (!canUseBelowPage(scene, page, width, hasGesture)) {
+            fullPageId = 0
+            return
+        }
+        val bottom = (page.shownHeight * density).roundToInt()
+        if (bottom >= height) {
+            fullPageId = page.id
+            fullPageMount = page.mountedAt
+            fullPageHeight = height
+        } else if (bottom > 0 && fullPageId == page.id && fullPageMount == page.mountedAt && fullPageHeight == height) {
+            val save = canvas.save()
+            canvas.clipRect(0, bottom, width, height)
+            canvas.drawColor(page.bgColor)
+            canvas.restoreToCount(save)
+        }
+    }
+
     /**
      * Draw a simple solid-fill leaf box directly at `(xPx, yPx)` without `canvas.save` / `translate`
      * / `restoreToCount` overhead. Returns `false` if the node needs the general path (children,
@@ -255,7 +290,8 @@ internal class CanvasPrimitives(
         if (node.kind != KIND_BOX || node.children.isNotEmpty() || node.opacity < 0.999f ||
             hasBorder(node) || (BOX_SHADOWS && scene.castsShadow(node)) ||
             (MATERIAL_BACKDROPS && node.backdrop != null) ||
-            (EXACT_GRADIENTS_ENABLED && scene.gradients.hasGradient(node.id))
+            (EXACT_GRADIENTS_ENABLED && scene.gradients.hasGradient(node.id)) ||
+            (EXACT_BACKDROP_BLUR_ENABLED && scene.backdrops.drawn(node.id))
         ) {
             return false
         }
@@ -573,6 +609,10 @@ internal class CanvasPrimitives(
         corner(4, n.radiusBR)
         corner(6, n.radiusBL)
         return tmpRadii
+    }
+
+    fun clipCorners(canvas: Canvas, node: SceneNode, wPx: Float, hPx: Float) {
+        canvas.clipPath(roundPath(node, wPx, hPx))
     }
 
     fun roundPath(n: SceneNode, wPx: Float, hPx: Float): Path {

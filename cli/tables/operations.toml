@@ -1154,15 +1154,16 @@ output = '''
 
 [[operation]]
 verb = "inspect"
-summary = "Print where a node was declared and the tokens its style read."
+summary = "Inspect a node's source, styles and layout."
 description = """
-The declaring component, its inlined calls from inner to outer, the use site
-of a shared instance, and the style tokens the node reads. The text_color and row_gap observations include the
-presented value and origin. Omit the target to inspect the held selection."""
+Show the declaring component, inlined calls from inner to outer, shared use
+site, style tokens and the presented value and origin of text_color and
+row_gap. Omit the test id to inspect the held selection. iOS requires a test id."""
 handler = "exact_session::cli::inspect"
 hosts = ["web", "ios"]
 engine = true
 target = { name = "test-id", required = false, help = "The node's test id." }
+flags = [{ name = "text-lines", help = "Add web subtree boxes and line advances in viewport CSS pixels. Engine and iOS targets report unsupported." }]
 side_effects = []
 progress = "none"
 cancellation = "instant"
@@ -1184,6 +1185,79 @@ output = '''
     "styles"
   ],
   "properties": {
+    "geometry": {
+      "description": "With --text-lines only. Physical viewport CSS pixels after scrolling, before clipping. Pending means the presentation or fonts are unsettled. Inspecting a target on the engine or iOS reports unsupported.",
+      "oneOf": [
+        {
+          "type": "object", "additionalProperties": false,
+          "required": ["status", "reason"],
+          "properties": {
+            "status": {"enum": ["pending", "unsupported"]},
+            "reason": {"type": "string"}
+          }
+        },
+        {
+          "type": "object", "additionalProperties": false,
+          "required": ["status", "presented", "nodes"],
+          "properties": {
+            "status": {"const": "ready"},
+            "presented": {"type": "integer"},
+            "nodes": {
+              "type": "array",
+              "items": {
+                "type": "object", "additionalProperties": false,
+                "required": ["node", "test_id"],
+                "properties": {
+                  "node": {"type": "integer", "description": "Mounted node number in this presentation."},
+                  "test_id": {"type": ["string", "null"]},
+                  "box": {
+                    "type": "object", "additionalProperties": false,
+                    "required": ["left", "top", "right", "bottom"],
+                    "properties": {
+                      "left": {"type": "number"}, "top": {"type": "number"},
+                      "right": {"type": "number"}, "bottom": {"type": "number"}
+                    }
+                  },
+                  "text": {
+                    "description": "Direct text only. Advances include preserved spaces and exclude ink overhangs. Equal edges mark a blank line.",
+                    "oneOf": [
+                      {
+                        "type": "object", "additionalProperties": false,
+                        "required": ["kind", "lines"],
+                        "properties": {
+                          "kind": {"const": "advance"},
+                          "lines": {
+                            "type": "array",
+                            "items": {
+                              "type": "object", "additionalProperties": false,
+                              "required": ["left", "right", "baseline", "ascent", "descent"],
+                              "properties": {
+                                "left": {"type": "number"}, "right": {"type": "number"},
+                                "baseline": {"type": "number", "description": "Alphabetic baseline y."},
+                                "ascent": {"type": "number"}, "descent": {"type": "number"}
+                              }
+                            }
+                          }
+                        }
+                      },
+                      {
+                        "type": "object", "additionalProperties": false,
+                        "required": ["kind"], "properties": {"kind": {"const": "protected"}}
+                      },
+                      {
+                        "type": "object", "additionalProperties": false,
+                        "required": ["kind", "reason"],
+                        "properties": {"kind": {"const": "unsupported"}, "reason": {"type": "string"}}
+                      }
+                    ]
+                  }
+                }
+              }
+            }
+          }
+        }
+      ]
+    },
     "component": {"type": "string", "description": "The component that declares the node."},
     "chain": {
       "type": "array",

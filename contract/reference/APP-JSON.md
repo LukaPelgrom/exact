@@ -101,7 +101,11 @@ An iOS background handler can await an `async` operation from a `local/*` packag
 
 Keep `app.ts` on the phone. In `app.json`, set `"watch": {"source": "watch.contract", "component": "Workout"}`.
 Put `watch.contract` beside `app.contract` and declare `Workout` first. Use plain text, a column
-and buttons with one text child each. The watch owns its state while the session is open.
+and buttons with one text child each. The watch owns its state. Mark a root state `persist` to keep
+it when the app closes, as the example does for its current set. A value whose
+JSON text is over 256 KiB is not saved.
+watchOS draws a button up to 56 points high, centred in its box. Leave at least 16 points between
+buttons with `height=44`.
 
 The [workout example](../../host/trials/watchos/workout/) reads the same `routine.json` at
 build time in both entries. The phone computes the total in TypeScript. The watch advances

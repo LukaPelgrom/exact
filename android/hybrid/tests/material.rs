@@ -440,10 +440,11 @@ component App
 
     #[test]
     fn schema_material_and_button_style_ordinals_match_glass_host_contract() {
-        assert_eq!(exact_core_plan::vocab::MATERIALS.len(), 36);
+        assert_eq!(exact_core_plan::vocab::MATERIALS.len(), 37);
         assert_eq!(exact_core_plan::vocab::MATERIALS[15], "regular");
         assert_eq!(exact_core_plan::vocab::MATERIALS[20], "glass");
         assert_eq!(exact_core_plan::vocab::MATERIALS[21], "glass-clear");
+        assert_eq!(exact_core_plan::vocab::MATERIALS[36], "progressive-blur");
         let glass_swift = include_str!("../../../apple/glass/GlassHost.swift");
         let buttons = include_str!("../../../apple/glass/ButtonConfiguration.swift");
         assert!(glass_swift.contains("UIGlassEffect"));

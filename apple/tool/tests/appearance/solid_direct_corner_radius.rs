@@ -34,7 +34,7 @@ pub(super) fn compile_swift(files: &[&Path], out: &Path, catalyst: bool) {
     compile_scene(files, out, catalyst, false);
 }
 
-fn compile_scene(files: &[&Path], out: &Path, catalyst: bool, native: bool) {
+pub(super) fn compile_scene(files: &[&Path], out: &Path, catalyst: bool, native: bool) {
     compile_scene_with_defines(files, out, catalyst, native, &[]);
 }
 

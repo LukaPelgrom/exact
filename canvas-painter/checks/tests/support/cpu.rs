@@ -139,6 +139,9 @@ pub fn reference(list: &PaintList, w: u32, h: u32, scale: u32) -> Vec<u8> {
             PainterCommand::Blurred { .. } => {
                 panic!("blurred device draws are read by the Canvas oracle")
             }
+            PainterCommand::GlyphRuns { .. } | PainterCommand::BlurRect { .. } => {
+                panic!("glyph runs and rectangle blurs have no CPU reference")
+            }
             PainterCommand::Clip {
                 path: p,
                 rule: r,
@@ -200,7 +203,13 @@ pub fn reference(list: &PaintList, w: u32, h: u32, scale: u32) -> Vec<u8> {
             // so the destination is replaced wherever the clip admits.
             let a = color.a as f32 / 255. * alpha;
             let source = [color.r, color.g, color.b].map(|c| c as f32 / 255. * a);
-            for (i, px) in dest.data_mut().chunks_exact_mut(4).enumerate() {
+            for (i, px) in dest
+                .data_mut()
+                .as_chunks_mut::<4>()
+                .0
+                .iter_mut()
+                .enumerate()
+            {
                 let (c, m) = (
                     f32::from(covered.data()[i]) / 255.,
                     f32::from(mask.data()[i]) / 255.,
@@ -231,7 +240,13 @@ pub fn reference(list: &PaintList, w: u32, h: u32, scale: u32) -> Vec<u8> {
             let name = crate::blending::OPERATORS[*op as usize - CompositeOp::Multiply as usize];
             let cs = [color.r, color.g, color.b].map(|c| f64::from(c) / 255.);
             let a_s = f64::from(color.a) / 255. * f64::from(*alpha);
-            for (i, px) in dest.data_mut().chunks_exact_mut(4).enumerate() {
+            for (i, px) in dest
+                .data_mut()
+                .as_chunks_mut::<4>()
+                .0
+                .iter_mut()
+                .enumerate()
+            {
                 let c = f64::from(covered.data()[i]) / 255.;
                 let (cb, ab) = crate::blending::unpremultiply([px[0], px[1], px[2], px[3]]);
                 let out = crate::blending::composite(name, cs, a_s, cb, ab, c);
@@ -279,7 +294,7 @@ pub fn reference(list: &PaintList, w: u32, h: u32, scale: u32) -> Vec<u8> {
         dest.fill_rect(full, &paint, sk::Transform::identity(), Some(&covered));
     }
     let mut bytes = dest.take();
-    for p in bytes.chunks_exact_mut(4) {
+    for p in bytes.as_chunks_mut::<4>().0 {
         p.swap(0, 2)
     }
     bytes

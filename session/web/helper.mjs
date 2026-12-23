@@ -450,6 +450,87 @@ function readSelected(host,{expected,property},revision){
     throw Error('The presentation changed while reading the selection; read it again');
   return host.readSelected(expected,property);
 }
+// Runs in the page in one task. Range rectangles follow the browser's breaks,
+// alignment, bidi runs and scrolling. An empty string measures the font ascent
+// and descent without shaping the page's text a second time.
+function textGeometry(root,nodes,at){
+  const {owns}=document.body.sessionHost;
+  if(!owns?.(root))throw Error('Inspect a node mounted by this web session');
+  const pending={status:'pending',reason:'Wait for presentation and font loading, then inspect again.'};
+  if(at.applied!==at.presented||document.fonts.status==='loading')return pending;
+  const range=document.createRange(),fonts=new Map(),rows=[],checked=new Set();
+  let context;
+  const unsupported=reason=>({kind:'unsupported',reason});
+  function readText(element,style){
+    const runs=Array.from(element.childNodes).filter(child=>child.nodeType===Node.TEXT_NODE);
+    if(!runs.length)return;
+    if(element.childElementCount)return unsupported('Mixed inline content');
+    if(style.writingMode!=='horizontal-tb'||!style.font)return unsupported('Writing mode or font');
+    // Ellipsis affects the inline content of the line's own block.
+    let block=style;
+    for(let n=element.parentElement;n&&(block.display==='inline'||block.display==='contents');n=n.parentElement)
+      block=getComputedStyle(n);
+    if(block.textOverflow!=='clip')return unsupported('Ellipsis');
+    for(let n=element;n&&!checked.has(n);n=n.parentElement){
+      const s=n===element?style:getComputedStyle(n);
+      if(s.webkitLineClamp!=='none')return unsupported('Line clamping');
+      if(s.transform!=='none'||s.translate!=='none'||s.rotate!=='none'||s.scale!=='none'||s.zoom!=='1')
+        return unsupported('Transformed text');
+    }
+    for(let n=element;n&&!checked.has(n);n=n.parentElement)checked.add(n);
+    if(!fonts.has(style.font)){
+      context??=document.createElement('canvas').getContext('2d');
+      if(!context)return unsupported('Font metrics unavailable');
+      context.font=style.font;
+      fonts.set(style.font,context.measureText(''));
+    }
+    const {fontBoundingBoxAscent:ascent,fontBoundingBoxDescent:descent}=fonts.get(style.font);
+    const lines=new Map();
+    for(const run of runs){
+      range.selectNodeContents(run);
+      for(const rect of range.getClientRects()){
+        if(rect.height!==ascent+descent)return unsupported('Font metrics differ from the laid-out range');
+        const line=lines.get(rect.top);
+        if(!line)lines.set(rect.top,{left:rect.left,right:rect.right,baseline:rect.top+ascent,ascent,descent});
+        else{
+          line.left=Math.min(line.left,rect.left);
+          line.right=Math.max(line.right,rect.right);
+        }
+      }
+    }
+    return {kind:'advance',lines:[...lines.values()]};
+  }
+  nodes.forEach((element,node)=>{
+    if(!root.contains(element)||!owns(element))return;
+    const style=getComputedStyle(element);
+    if(style.visibility!=='visible'||!element.getClientRects().length)return;
+    const row={node,test_id:element.dataset.testid??null};
+    if(element.closest('input,textarea,select,[contenteditable]:not([contenteditable="false"]),[data-exact-editor]')||style.webkitTextSecurity!=='none'){
+      rows.push({...row,text:{kind:'protected'}});
+      return;
+    }
+    const {left,top,right,bottom}=element.getBoundingClientRect();
+    rows.push({...row,box:{left,top,right,bottom},text:readText(element,style)});
+  });
+  return document.fonts.status==='loading'?pending:{status:'ready',presented:at.presented,nodes:rows};
+}
+
+async function inspectLines(query){
+  return evaluate(`(()=>{
+    const host=${surface},query=${JSON.stringify(query)};
+    const revision=self.exactSessionDocument===${JSON.stringify(documentId)}?
+      query.source_revision:${JSON.stringify(launchRevision)};
+    const nodes=document.body.querySelectorAll('[data-site]');
+    const site=query.expected?
+      (${readSelected})(host,{expected:query.expected,property:null},revision).inspected:
+      host.inspect(query.id);
+    const root=query.expected?nodes[query.expected.node]:host.node(query.id);
+    const at=host.selectionRevision?.()??host.frame().at;
+    const geometry=(${textGeometry})(root,nodes,at);
+    return {at,result:{Ok:{published_site:{...site,source_revision:revision,geometry}}}};
+  })()`);
+}
+
 async function act(record,receipt){
   const [op,value]=typeof record==='string'?[record,undefined]:Object.entries(record)[0];
   if(op==='close'){await stop();return 'closed';}
@@ -702,6 +783,12 @@ try{
         continue;
       }
       if(record.select_node){emit(await selectNode(record.select_node));continue;}
+      if(booted&&record.published_site?.text_lines){
+        const reply=await inspectLines(record.published_site);
+        at=reply.at;
+        emit(reply);
+        continue;
+      }
       if(record.type)receipt={};
       const result=await act(record,receipt);
       let offer_url;

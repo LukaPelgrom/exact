@@ -378,6 +378,7 @@ pub(super) struct SwiftHooks {
     pub file_cancel: bool,
     pub date_picker: selection::DatePickers,
     pub material: bool,
+    pub progressive_blur: bool,
     pub box_shadow: bool,
     pub keyframe_shadows: bool,
     pub transform: bool,
@@ -973,6 +974,8 @@ impl SwiftHooks {
                  @MainActor @inline(__always) func resetRecycledMaterial(_ view: SessionView, _ id: UInt32, _ child: UIView) { view.resetRecycledMaterialView(id, child) }\n\
                  @MainActor @inline(__always) func refreshMaterialAppearanceHook(_ view: SessionView) { view.refreshMaterialAppearance() }\n\
                  @MainActor @inline(__always) func closeMaterialHost(_ view: SessionView) { view.detachMaterialHost() }\n"];
+            self.progressive_blur => ["@MainActor @inline(__always) func progressiveBlurHook(_ view: UIVisualEffectView, _ radius: Float?) { ProgressiveBlur.set(view, radius) }\n\
+                 @MainActor @inline(__always) func layoutProgressiveBlurHook(_ view: UIVisualEffectView) { ProgressiveBlur.layout(view) }\n"];
             self.box_shadow => ["@MainActor @inline(__always) func boxShadowFaceHook(_ view: SessionView, _ id: UInt32) { view.syncBoxShadow(id) }\n\
                  @MainActor @inline(__always) func mountBoxShadowHook(_ view: SessionView, _ id: UInt32) { view.syncBoxShadow(id) }\n\
                  @MainActor @inline(__always) func retireBoxShadowHook(_ view: SessionView, _ id: UInt32) { view.retireBoxShadow(id) }\n\

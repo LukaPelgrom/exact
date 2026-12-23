@@ -967,39 +967,38 @@ impl<const SELECT: u32> Sites<SELECT> {
             return Ok(None);
         }
         built.removed.sort_unstable();
-        let mut rows = last.rows.changes(change.updated).map_err(fault)?;
-        rows.sort_unstable_by_key(|(_, row)| row.id);
+        let mut rows = change.updated;
+        let by_id = |row: &TextNode| row.id;
+        rows.sort_unstable_by_key(by_id);
         let updated = rows.len();
         for &(x, _) in &parents {
-            if rows[..updated]
-                .binary_search_by_key(&x, |(_, row)| row.id)
-                .is_err()
-            {
-                let row = reader.get(x).ok_or("a changed parent is not mounted")?;
-                rows.push((at(x)?, row));
+            if rows[..updated].binary_search_by_key(&x, by_id).is_err() {
+                rows.push(reader.get(x).ok_or("a changed parent is not mounted")?);
             }
         }
+        // A paragraph owns the glyphs of its runs, including runs added or removed below it.
+        #[cfg(exact_tier2_text)]
+        self.add_text_ancestors(core, &mut rows);
         #[cfg(test)]
         if self.rebuild_siblings {
             for &(x, _) in &parents {
                 let order = reader.child_order(x);
                 for c in (0..order.len()).filter_map(|i| order.get(i)) {
-                    if let (false, Some(row), Ok(i)) = (is_created(&c), reader.get(c), at(c)) {
-                        if !rows.iter().any(|(_, r)| r.id == c) {
-                            rows.push((i, row));
-                        }
+                    if !is_created(&c) && !rows.iter().any(|row| row.id == c) {
+                        rows.extend(reader.get(c));
                     }
                 }
             }
         }
         if rows.len() != updated {
-            rows.sort_unstable_by_key(|(_, row)| row.id);
+            rows.sort_unstable_by_key(by_id);
         }
         parents.sort_unstable_by_key(|(id, _)| *id);
         let mut parents = parents.into_iter().peekable();
         let mut scratch_sides = Sides::default();
-        for (i, row) in rows {
+        for row in rows {
             let id = row.id;
+            let i = at(id)?;
             let node = numbers.stage(&reader, &mut staged, id).map_err(fault)?;
             // A back action added to or removed from a node that stays moves the outlet of
             // every keyed node below it: only a walk finds them.

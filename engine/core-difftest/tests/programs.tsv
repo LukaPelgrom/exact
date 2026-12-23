@@ -24,10 +24,10 @@ corpus/routes	22	0	3	2	5
 corpus/rows	16	0	2	0	0
 corpus/shell	2	0	2	0	0
 corpus/text	35	0	0	0	0
-corpus/timers	28	0	0	0	8
+corpus/timers	29	0	0	1	8
 corpus/trace	4	0	0	0	0
 corpus/typescript	192	0	14	0	0
-corpus/views	8	0	0	0	8
+corpus/views	11	0	0	0	6
 departures	2	0	2	1	0
 events	2	0	0	0	0
 expression	2	0	0	0	0
@@ -115,7 +115,7 @@ case	corpus/components	"corpus/components/slot-in-rows.contract: fills per row"	
 case	corpus/components	"corpus/components/state-fn.contract: state values leave function calls intact"	equal
 case	corpus/components	"corpus/components/tab-eligibility.contract: literal panels defer across components and fills, stopping at a route"	equal
 case	corpus/components	"corpus/components/tab-eligibility.contract: literal panels defer across components and fills, stopping at a route (prerendered)"	unverified	launch.prerendered
-case	corpus/components	"corpus/components/tab-list.contract: a virtualized panel keeps its for as its state owner"	differs	line 41: core Some("view \"report-1\" -"), reference Some("text \"bump\"")
+case	corpus/components	"corpus/components/tab-list.contract: a virtualized panel keeps its for as its state owner"	differs	line 55: core Some("view \"report-1\" -"), reference Some("text \"bump\"")
 case	corpus/components	"corpus/components/tab-list.contract: a virtualized panel keeps its for as its state owner (prerendered)"	unverified	launch.prerendered
 case	corpus/components	"corpus/components/tab-order.contract: tab order finds the route and a held route beats aria-selected"	equal
 case	corpus/components	"corpus/components/tab-order.contract: tab order finds the route and a held route beats aria-selected (prerendered)"	unverified	launch.prerendered
@@ -461,6 +461,8 @@ case	corpus/timers	"corpus/timers/gated-every.contract: three ticks, then idle"	
 case	corpus/timers	"corpus/timers/gated-frame.contract: re-armed where the gate turns true"	equal
 case	corpus/timers	"corpus/timers/input-budget.contract: a press shares one firing budget across a change task and its replies"	equal
 case	corpus/timers	"corpus/timers/now.contract: marks"	equal
+case	corpus/timers	"corpus/timers/reconnect.contract: invalid retries leave the pending deadline alone"	unverified	refusal-reason: core `TaskInterval`, reference `refused: a delay must be a whole number of milliseconds in 1..4294967295`
+case	corpus/timers	"corpus/timers/reconnect.contract: reopening the gate resets the deadline"	equal
 case	corpus/timers	"corpus/timers/refused-fire-keeps-time.contract: the clock's readers keep the committed time"	equal
 case	corpus/timers	"corpus/timers/remove-before-press.contract: a held press refuses after its selected button is removed"	equal
 case	corpus/timers	"corpus/timers/rename-before-press.contract: a held press follows the live button when its test id changes"	equal
@@ -688,8 +690,8 @@ case	corpus/typescript	"corpus/typescript/uppercase.contract: 'ᾳ'.toUpperCase(
 case	corpus/typescript	"corpus/typescript/uppercase.contract: 'ὀδυσσεύς'.toUpperCase()"	differs	line 2: core Some("outcome ok"), reference Some("outcome refused")
 case	corpus/typescript	"corpus/typescript/uppercase.contract: 'i̇'.toUpperCase()"	differs	line 2: core Some("outcome ok"), reference Some("outcome refused")
 case	corpus/views	"corpus/views/button-without-press.contract: a button without a press handler refuses and the next press runs"	equal
-case	corpus/views	"corpus/views/delete-row-components.contract: component props preserve list admission and the generated action"	refused	style-binding.computed
-case	corpus/views	"corpus/views/delete-row-components.contract: an enum argument is admitted as its string is"	refused	style-binding.computed
+case	corpus/views	"corpus/views/delete-row-components.contract: component props preserve list admission and the generated action"	equal
+case	corpus/views	"corpus/views/delete-row-components.contract: an enum argument is admitted as its string is"	equal
 case	corpus/views	"corpus/views/delete-row-contexts.contract: delete expands through regions in grouped and cell lists"	refused	list.eager-cross-size
 case	corpus/views	"corpus/views/delete-row-contexts.contract: authored attributes override a class's admission and nested lists start their own context"	refused	list.eager-cross-size
 case	corpus/views	"corpus/views/delete-row-contexts.contract: an authored grouped swipe takes precedence and a cell still expands delete"	refused	list.eager-cross-size
@@ -697,6 +699,7 @@ case	corpus/views	"corpus/views/delete-row-contexts.contract: authored and class
 case	corpus/views	"corpus/views/delete-row-contexts.contract: delete outside an admitted row generates no button"	refused	list.eager-cross-size
 case	corpus/views	"corpus/views/delete-rows.contract: a row's delete button runs its action and respects its lock"	equal
 case	corpus/views	"corpus/views/each-empty.contract: empty each"	equal
+case	corpus/views	"corpus/views/labelled-controls.contract: renaming the switch"	equal
 case	corpus/views	"corpus/views/nested-regions.contract: regions"	equal
 case	corpus/views	"corpus/views/press-on-child.contract: direct dispatch to a label has no press handler"	equal
 case	corpus/views	"corpus/views/testid-dynamic.contract: duplicate testId goes to the first"	equal
@@ -707,7 +710,7 @@ case	generated	"gen-0"	differs	line 3: core Some("slot s0 n3fe0000000000000"), r
 case	generated	"gen-1"	refused	command.stopSounds
 case	generated	"gen-2"	refused	command.setSounds
 case	generated	"gen-3"	differs	line 5: core Some("slot s1 \"`tick`\""), reference Some("slot s1 \"Hello\"")
-case	generated	"gen-4"	differs	line 4: core Some("slot c11#3 {[],n7fefffffffffffff}"), reference Some("slot c11#4 {[],n7fefffffffffffff}")
+case	generated	"gen-4"	differs	line 4: core Some("resource r0 [\" padded \"]"), reference Some("slot c11#4 {[],n7fefffffffffffff}")
 case	generated	"gen-5"	differs	line 4: core Some("derive d0 true"), reference Some("slot c8#2 some(n4004000000000000)")
 case	generated	"gen-6"	refused	command.stopSounds
 case	generated	"gen-7"	refused	command.sendMIDI
@@ -721,7 +724,7 @@ case	generated	"gen-14"	refused	command.stopSounds
 case	generated	"gen-15"	differs	line 3: core Some("slot s0 []"), reference Some("slot s0 [n401c000000000000,n4018000000000000,n4024000000000000,n3fb999999999999a]")
 case	generated	"gen-16"	refused	command.sendMIDI
 case	generated	"gen-17"	equal
-case	generated	"gen-18"	differs	line 9: core Some("derive navUrl \"/\""), reference Some("store s0 false")
+case	generated	"gen-18"	differs	line 7: core Some("derive navUrl \"/\""), reference Some("slot c1#2 n4340000000000000")
 case	generated	"gen-19"	refused	command.playSound
 case	generated	"gen-20"	refused	command.stopSounds
 case	generated	"gen-21"	differs	line 6: core Some("derive navUrl \"/\""), reference Some("store s0 \"back\\\\slash\"")

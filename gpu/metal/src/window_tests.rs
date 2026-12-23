@@ -117,7 +117,9 @@ fn presents(seed: Seed) -> Result<(), String> {
         .filter(|_| !skipped)
         .ok_or("the held drawable was not presented")?;
     let swapped: Vec<u8> = rgba
-        .chunks_exact(4)
+        .as_chunks::<4>()
+        .0
+        .iter()
         .flat_map(|p| [p[2], p[1], p[0], p[3]])
         .collect();
     if read != swapped {

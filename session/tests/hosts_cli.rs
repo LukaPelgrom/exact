@@ -614,6 +614,16 @@ fn ios_inspect_never_joins_a_mounted_use_to_a_reordered_wrapper() {
         mounted["result"]["instance"]["file"], "a.contract",
         "{mounted}"
     );
+    let lines = support::exact(app, &["inspect", "ios", "a", "--text-lines"]).unwrap();
+    assert_eq!(
+        lines["result"]["geometry"]["status"], "unsupported",
+        "{lines}"
+    );
+    let unnamed = support::exact(app, &["inspect", "ios", "--text-lines"]).unwrap();
+    assert_eq!(
+        unnamed["findings"][0]["id"], "session.no-target",
+        "{unnamed}"
+    );
     std::fs::write(
         &entry,
         original.replace(

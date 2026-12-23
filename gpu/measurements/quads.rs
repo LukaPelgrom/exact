@@ -10,7 +10,12 @@ pub fn check(device: &mut impl Device, wire: &[u8]) {
         ([0, 255, 0, 255], 3200),
     ] {
         assert_eq!(
-            pixels.chunks_exact(4).filter(|p| *p == color).count(),
+            pixels
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .filter(|p| **p == color)
+                .count(),
             count
         );
     }

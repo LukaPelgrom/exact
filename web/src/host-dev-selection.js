@@ -50,6 +50,7 @@ function hostMountedSite({file,site},id){
   return {file,site:{...site,instance:{use_id:id,file:call.file,source:{file:0,start,end}}}};
 }
 Object.assign(r.sessionHost,{
+  owns:hostSelectionOwns,
   // Covered rows can differ from the DOM. Check the view used by a named text read.
   declaredFieldUnder(id){
     function first(parent){

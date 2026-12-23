@@ -29,7 +29,7 @@ Verbs:
   wait             Wait for a condition or handle.
   provenance       Look up the compiler nodes at a source place or test id.
   lookup           List the nodes on screen a source place's declaration made.
-  inspect          Print where a node was declared and the tokens its style read.
+  inspect          Inspect a node's source, styles and layout.
   set-token        Set a Forma token or dial.
   set-style        Set or remove an authored style literal on an element.
   undo             Undo the session's last accepted source edit.
@@ -3063,16 +3063,18 @@ Its result, when it passes:
 ### `inspect`
 
 ```text
-exact inspect: Print where a node was declared and the tokens its style read.
+exact inspect: Inspect a node's source, styles and layout.
 
-Usage: exact inspect [host] [test-id]
+Usage: exact inspect [host] [test-id] [--text-lines]
 
-The declaring component, its inlined calls from inner to outer, the use site
-of a shared instance, and the style tokens the node reads. The text_color and row_gap observations include the
-presented value and origin. Omit the target to inspect the held selection.
+Show the declaring component, inlined calls from inner to outer, shared use
+site, style tokens and the presented value and origin of text_color and
+row_gap. Omit the test id to inspect the held selection. iOS requires a test id.
 
 Hosts: web, ios; or none, for the session's engine.
 Target: <test-id>, optional. The node's test id.
+Flags:
+  --text-lines  Add web subtree boxes and line advances in viewport CSS pixels. Engine and iOS targets report unsupported.
 Global flags: --json, --strict, --help.
 Side effects: none.
 Progress: none. Cancellation: instant.
@@ -3128,6 +3130,172 @@ Its result, when it passes:
     },
     "file": {
       "type": "string"
+    },
+    "geometry": {
+      "description": "With --text-lines only. Physical viewport CSS pixels after scrolling, before clipping. Pending means the presentation or fonts are unsettled. Inspecting a target on the engine or iOS reports unsupported.",
+      "oneOf": [
+        {
+          "additionalProperties": false,
+          "properties": {
+            "reason": {
+              "type": "string"
+            },
+            "status": {
+              "enum": [
+                "pending",
+                "unsupported"
+              ]
+            }
+          },
+          "required": [
+            "status",
+            "reason"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "nodes": {
+              "items": {
+                "additionalProperties": false,
+                "properties": {
+                  "box": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "bottom": {
+                        "type": "number"
+                      },
+                      "left": {
+                        "type": "number"
+                      },
+                      "right": {
+                        "type": "number"
+                      },
+                      "top": {
+                        "type": "number"
+                      }
+                    },
+                    "required": [
+                      "left",
+                      "top",
+                      "right",
+                      "bottom"
+                    ],
+                    "type": "object"
+                  },
+                  "node": {
+                    "description": "Mounted node number in this presentation.",
+                    "type": "integer"
+                  },
+                  "test_id": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "text": {
+                    "description": "Direct text only. Advances include preserved spaces and exclude ink overhangs. Equal edges mark a blank line.",
+                    "oneOf": [
+                      {
+                        "additionalProperties": false,
+                        "properties": {
+                          "kind": {
+                            "const": "advance"
+                          },
+                          "lines": {
+                            "items": {
+                              "additionalProperties": false,
+                              "properties": {
+                                "ascent": {
+                                  "type": "number"
+                                },
+                                "baseline": {
+                                  "description": "Alphabetic baseline y.",
+                                  "type": "number"
+                                },
+                                "descent": {
+                                  "type": "number"
+                                },
+                                "left": {
+                                  "type": "number"
+                                },
+                                "right": {
+                                  "type": "number"
+                                }
+                              },
+                              "required": [
+                                "left",
+                                "right",
+                                "baseline",
+                                "ascent",
+                                "descent"
+                              ],
+                              "type": "object"
+                            },
+                            "type": "array"
+                          }
+                        },
+                        "required": [
+                          "kind",
+                          "lines"
+                        ],
+                        "type": "object"
+                      },
+                      {
+                        "additionalProperties": false,
+                        "properties": {
+                          "kind": {
+                            "const": "protected"
+                          }
+                        },
+                        "required": [
+                          "kind"
+                        ],
+                        "type": "object"
+                      },
+                      {
+                        "additionalProperties": false,
+                        "properties": {
+                          "kind": {
+                            "const": "unsupported"
+                          },
+                          "reason": {
+                            "type": "string"
+                          }
+                        },
+                        "required": [
+                          "kind",
+                          "reason"
+                        ],
+                        "type": "object"
+                      }
+                    ]
+                  }
+                },
+                "required": [
+                  "node",
+                  "test_id"
+                ],
+                "type": "object"
+              },
+              "type": "array"
+            },
+            "presented": {
+              "type": "integer"
+            },
+            "status": {
+              "const": "ready"
+            }
+          },
+          "required": [
+            "status",
+            "presented",
+            "nodes"
+          ],
+          "type": "object"
+        }
+      ]
     },
     "instance": {
       "additionalProperties": false,

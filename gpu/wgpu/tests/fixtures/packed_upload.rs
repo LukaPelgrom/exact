@@ -159,11 +159,11 @@ pub fn fill_record(dst: &mut [u8], index: u32, tag: u32) {
     let mut x = index
         .wrapping_mul(0x9e37_79b9)
         .wrapping_add(tag.wrapping_mul(0x85eb_ca6b));
-    for word in dst.chunks_exact_mut(4) {
+    for word in dst.as_chunks_mut::<4>().0 {
         x ^= x << 13;
         x ^= x >> 17;
         x ^= x << 5;
-        word.copy_from_slice(&x.to_le_bytes());
+        *word = x.to_le_bytes();
     }
 }
 

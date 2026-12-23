@@ -1172,6 +1172,8 @@ class ExactCanvasView(context: android.content.Context) : android.view.View(cont
             .arg(root.join("app/src/main/java/exact/android/CanvasMotion.kt"))
             .arg(root.join("app/src/main/java/exact/android/ExactTransformsStub.kt"))
             .arg(root.join("app/src/main/java/exact/android/ExactGradientsStub.kt"))
+            .arg(root.join("app/src/main/java/exact/android/ExactBackdropBlurStub.kt"))
+            .arg(root.join("app/src/main/java/exact/android/CanvasEffects.kt"))
             .arg(root.join("app/src/main/java/exact/android/LayoutMotionStub.kt"))
             .arg(root.join("app/src/main/java/exact/android/ListRevealsStub.kt"))
             .arg(root.join("app/src/main/java/exact/android/PlacementStub.kt"))
@@ -1462,8 +1464,6 @@ fn build_script_uses_positional_args_for_all_optional_kotlin_sources_and_stub_om
     );
     for required in [
         "ibex/ExactIbexBoot.kt",
-        "transforms/ExactTransforms.kt",
-        "gradients/ExactGradients.kt",
         "links/ExactExternalLink.kt",
         "colours/ExactDynamicPalette.kt",
         "vectors/ExactVectorRenderer.kt",
@@ -1475,6 +1475,15 @@ fn build_script_uses_positional_args_for_all_optional_kotlin_sources_and_stub_om
             build_sh.contains(&needle),
             "build.sh missing positional append for {required}"
         );
+    }
+    // These replace their stubs in place.
+    for (flag, source) in [
+        ("transforms", "transforms/ExactTransforms.kt"),
+        ("gradients", "gradients/ExactGradients.kt"),
+        ("backdrop_blur", "backdrop/ExactBackdropBlur.kt"),
+    ] {
+        let entry = format!("\"$has_{flag}:{source}\"");
+        assert!(build_sh.contains(&entry), "build.sh misses {source}");
     }
     let stub = std::fs::read_to_string(
         root.join("app/src/main/java/exact/android/ExactNativeViewHostStub.kt"),

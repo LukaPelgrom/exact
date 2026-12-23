@@ -490,7 +490,6 @@ fn plain_plan_emits_zero_transform_or_href_bytes_and_kotlin_contracts_hold() {
     assert!(video_kt.contains("+ scene.transforms.dx(child)"));
     assert!(build_sh.contains("--has-transforms"));
     assert!(build_sh.contains("--has-hrefs"));
-    assert!(build_sh.contains("ExactTransformsStub.kt"));
     assert!(build_sh.contains("transforms/ExactTransforms.kt"));
     assert!(build_sh.contains("ExactExternalLinkStub.kt"));
     assert!(build_sh.contains("links/ExactExternalLink.kt"));

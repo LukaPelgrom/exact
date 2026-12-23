@@ -13,7 +13,13 @@ unexpected_cfgs = { level = "warn", check-cfg = ['cfg(exact_native)', 'cfg(exact
 [lib]
 bench = false
 
+[[test]]
+name = "headless"
+required-features = ["headless"]
+
 [dependencies]
+contract = { path = "../../contract/cli", optional = true, default-features = false }
+exact-painted = { path = "../../painted", optional = true }
 exact-origin-state = { path = "../../engine/origin-state", optional = true }
 exact-text = { path = "../../text/engine", optional = true }
 exact-core-layout = { path = "../../engine/core-layout", features = ["field-insets"], optional = true }
@@ -49,7 +55,6 @@ exact-gpu-device = { path = "../../gpu/device", optional = true }
 exact-gpu-painter = { path = "../../gpu/painter", optional = true }
 exact-gpu-vulkan = { path = "../../gpu/vulkan", optional = true }
 bytemuck = { version = "1", default-features = false }
-contract = { path = "../../contract/cli", optional = true }
 gstreamer = { version = "0.24", optional = true }
 gstreamer-app = { version = "0.24", optional = true }
 qrcodegen = { version = "=1.8.0", optional = true }
@@ -109,6 +114,7 @@ serde_json = "1"
 
 # Only Linux desktop builds link GTK (LLP 1231.000).
 [features]
+headless = ["bitmap-wrap", "dep:contract", "dep:exact-painted"]
 # Scroll bars, hover, cursors and sideways travel for a window that paints itself (LLP 1271.005).
 pointing = []
 # A plain button takes the size of its caption (LLP 1271.005).
@@ -154,7 +160,7 @@ vulkan-canvas = [
     "dep:exact-gpu-manifest",
 ]
 drawing-activities = ["commands", "canvas-trial", "activity-queries", "exact-linux-api/drawing-activities"]
-activity-trial = ["activity-queries", "dep:contract", "exact-linux-api/activity-compiler"]
+activity-trial = ["activity-queries", "dep:contract", "contract/ts-imports", "exact-linux-api/activity-compiler"]
 copy-output = []
 text-export = ["exact-core-plan/text-export"]
 range-text = ["exact-core-plan/range-text"]

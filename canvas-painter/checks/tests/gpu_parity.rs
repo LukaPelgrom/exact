@@ -274,7 +274,9 @@ fn pinned_browser_canvas_pixels() {
         .flat_map(|row| {
             assert_eq!(row.len(), 64 * 4 * 2);
             row.as_bytes()
-                .chunks_exact(2)
+                .as_chunks::<2>()
+                .0
+                .iter()
                 .map(|pair| u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap())
         })
         .collect();
@@ -288,18 +290,17 @@ fn pinned_browser_canvas_pixels() {
     let mut worst_mean = 0.0f64;
     let mut worst_pct = 0.0f64;
     let mut worst_interior = 0u8;
-    for (scene, reference) in gallery().iter().zip(rgba.chunks_exact(64 * 64 * 4)) {
+    for (scene, reference) in gallery().iter().zip(rgba.as_chunks::<{ 64 * 64 * 4 }>().0) {
         let mut sum = 0u64;
         let mut off32 = 0usize;
         let mut interior = 0u8;
         let mut edge = 0u8;
         let pixels = scene.pixels.len() / 4;
-        for (i, (bgra, exp)) in scene
-            .pixels
-            .chunks_exact(4)
-            .zip(reference.chunks_exact(4))
-            .enumerate()
-        {
+        let (ours, theirs) = (
+            scene.pixels.as_chunks::<4>().0,
+            reference.as_chunks::<4>().0,
+        );
+        for (i, (bgra, exp)) in std::iter::zip(ours, theirs).enumerate() {
             let actual = [bgra[2], bgra[1], bgra[0], bgra[3]];
             let ea = u32::from(exp[3]);
             let expected = [

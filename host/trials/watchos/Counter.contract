@@ -5,7 +5,7 @@ component Counter:
   action reset:
     count = 0
   view:
-    column gap=14 padding=6:
+    column gap=18 padding=6:
       text `Laps: ${count}`
       button press=increment aria-label="Record lap" height=44:
         text "Add"

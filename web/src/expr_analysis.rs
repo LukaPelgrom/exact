@@ -271,6 +271,48 @@ impl Scope {
         self.with_arms(plan, plan.lexical_arms(arm))
     }
 
+    // Only component carriers can lead back to unconditional calls. A loop or
+    // branch on any path leaves the declaration to the ordinary row checks.
+    pub(crate) fn id_calls<'a>(plan: &'a Plan) -> impl Fn(ArmsId) -> Option<Vec<Self>> + 'a {
+        fn calls(plan: &Plan, arm: Option<ArmsId>, root: &Scope) -> Option<Vec<Scope>> {
+            let Some(arm) = arm else {
+                return Some(vec![root.clone()]);
+            };
+            root.spend(plan.component_uses.len()).ok()?;
+            let mut scopes = Vec::new();
+            for call in &plan.component_uses {
+                let def = plan.component_def(call.def);
+                if def.arm != arm {
+                    continue;
+                }
+                for caller in calls(plan, plan.caller_arm(call), root)? {
+                    root.spend(
+                        std::mem::size_of::<Scope>()
+                            + def.props.len as usize * std::mem::size_of::<Proof>(),
+                    )
+                    .ok()?;
+                    let mut body = Scope::at_arm(plan, arm);
+                    body.budget.clone_from(&root.budget);
+                    let mut proofs = ProofCache::default();
+                    // Prop text can complete an ID template without making the
+                    // prop a general constant for string operations.
+                    for (prop, arg) in def.props.iter().zip(call.args.iter()) {
+                        let text = id_text(plan, plan.arg(arg).expr, &caller);
+                        proofs
+                            .derives
+                            .get_mut()
+                            .insert((prop.0, ProofKind::IdText), (None, text.map(Box::new)));
+                    }
+                    body.proofs = Some(proofs.into());
+                    scopes.push(body);
+                }
+            }
+            (!scopes.is_empty()).then_some(scopes)
+        }
+        let root = Self::proof_scan().probe();
+        move |arm| calls(plan, Some(arm), &root)
+    }
+
     pub(crate) fn at_use(plan: &Plan, caller: &exact_plan::ComponentUsesRow) -> Self {
         let arms = plan.lexical_arms(plan.caller_arm(caller));
         let mut scope = Self::default();

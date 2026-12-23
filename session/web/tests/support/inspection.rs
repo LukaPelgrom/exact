@@ -460,3 +460,87 @@ for(const n of [8,64]){{
         );
     }
 }
+
+#[test]
+fn text_lines_read_only_mounted_text_with_matching_metrics() {
+    let mut page = Running::launch("");
+    loaded(&mut page.host);
+    let read = |page: &mut Running, id: &str| {
+        let reply = page.raw(json!({"published_site":{"id":id,"text_lines":true}}));
+        reply["result"]["Ok"]["published_site"]["geometry"].clone()
+    };
+    let ordinal = page.probe(
+        r#"
+            self.host = document.body.sessionHost;
+            self.title = host.node('title-1');
+            self.row = host.node('row-1');
+            title.style.fontSize = '15.375px';
+            title.style.display = 'block';
+            row.style.display = 'block';
+            row.style.textOverflow = 'ellipsis';
+            row.setAttribute('contenteditable','false');
+            const stray = title.cloneNode(true);
+            stray.dataset.testid = 'foreign';
+            row.prepend(stray);
+            [...document.body.querySelectorAll('[data-site]')].indexOf(title)
+        "#,
+    );
+    let subtree = read(&mut page, "row-1");
+    let nodes = subtree["nodes"].as_array().unwrap();
+    assert!(nodes.iter().all(|n| n["test_id"] != "foreign"), "{subtree}");
+    let line = nodes.iter().find(|n| n["test_id"] == "title-1").unwrap();
+    assert_eq!(line["text"]["kind"], "advance", "{line}");
+    assert_eq!(line["node"], ordinal);
+    let foreign = page.raw(json!({"published_site":{"id":"foreign","text_lines":true}}));
+    assert!(foreign["error"].is_string(), "{foreign}");
+    for (change, expected) in [
+        ("title.style.display='inline'", "unsupported"),
+        ("title.style.display='block';row.style.textOverflow='clip'", "advance"),
+        ("row.removeAttribute('contenteditable');row.setAttribute('data-exact-editor','')", "protected"),
+        ("row.removeAttribute('data-exact-editor');row.style.translate='2px 3px'", "unsupported"),
+        ("row.style.translate='none';title.style.transform='scale(2)'", "unsupported"),
+        ("title.style.transform='none';title.style.textOverflow='ellipsis'", "unsupported"),
+        ("title.style.textOverflow='clip';title.append(document.createElement('i'))", "unsupported"),
+        ("title.lastChild.remove();CanvasRenderingContext2D.prototype.measureText=()=>({fontBoundingBoxAscent:1,fontBoundingBoxDescent:1})", "unsupported"),
+    ] {
+        assert_eq!(page.probe(&format!("{change};true")), true);
+        let geometry = read(&mut page, "title-1");
+        assert_eq!(geometry["nodes"][0]["text"]["kind"], expected, "{change}: {geometry}");
+    }
+}
+
+#[test]
+fn text_lines_observe_the_same_host_lifecycle_as_inspection() {
+    let mut page = Running::launch("");
+    let read = |page: &mut Running, id: &str, lines: bool| {
+        page.raw(json!({"published_site":{"id":id,"text_lines":lines}}))
+    };
+    let unopened = read(&mut page, "list", true);
+    assert_eq!(unopened["error"], read(&mut page, "list", false)["error"]);
+    loaded(&mut page.host);
+    assert_eq!(
+        page.probe("self.host=document.body.sessionHost;delete host.selectionRevision"),
+        true
+    );
+    let named = read(&mut page, "title-1", true);
+    assert_eq!(
+        named["result"]["Ok"]["published_site"]["geometry"]["status"], "ready",
+        "{named}"
+    );
+    page.probe(
+        "Object.defineProperty(document.fonts,'status',{value:'loading',configurable:true});true",
+    );
+    let loading = read(&mut page, "title-1", true);
+    assert_eq!(
+        loading["result"]["Ok"]["published_site"]["geometry"]["status"],
+        "pending"
+    );
+    page.probe(
+        "delete document.fonts.status;host.selectionRevision=()=>({applied:12,presented:12});true",
+    );
+    let current = read(&mut page, "title-1", true);
+    let missing = read(&mut page, "missing", true);
+    assert_eq!(current["at"]["presented"], 12);
+    assert!(missing["error"].is_string());
+    assert_eq!(missing["at"], current["at"]);
+}

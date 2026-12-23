@@ -18,6 +18,7 @@
 | `1231/remote` | The arrows move the focus by the rules of LLP 1115.001.003 D4, on the cases exact2 holds its own remote to (D4). | `cargo test -p exact-linux --test remote` | holds |
 | `1231/shown` | A key reaches only what the presented frame shows (D2). | `cargo test -p exact-linux --test session a_button_not_yet_shown_takes_no_key` | holds |
 | `1231/acknowledged` | A revision is acknowledged when its frame is presented, and what changes before that arrives as one revision afterwards (D2). | `cargo test -p exact-linux --test session changes_made_while_a_frame_is_on_its_way_arrive_after_it` | holds |
+| `1231/headless` | An exported frame pairs CPU pixels with the requested revision’s accessibility tree even when the opening frame still awaits presentation (D2). | `cargo test -p exact-linux --features headless --test headless` | holds |
 | `1231/frame-work` | A frame walks each node of the scene once, and one is due only when the session changed (D3, W10). | `cargo test -p exact-linux --test session a_frame_visits_each_node_once` | holds |
 | `1231/late-answer` | An app function's answer given later, from another thread, reaches the page, and one dropped without being given fails its call (D8). | `cargo test -p exact-linux --test answers` | holds |
 | `1231/keyboard` | On a keypad, Ok on a field asks the system's keyboard and types what it gives (D8). | `cargo test -p exact-linux --test keyboard` | holds |
@@ -70,6 +71,22 @@ These are the system interface's own rules, from its guide to writing an app (`d
     with an app path and no press handler opens the URL through the engine.
     The router owns the resulting history and Back behavior.
   - A revision is acknowledged when its frame has been handed to the display, never before. While it waits, the engine keeps what changes and publishes it as one revision afterwards (`1231/acknowledged`).
+  - The opt-in [headless session](../host/linux/src/host/headless.rs) compiles
+    one standalone Contract for a fixed viewport. A caller can render a still
+    or pass an integer frame number to a declared numeric action. The action
+    runs once. Present each pending revision until the host is current, then
+    lend the opaque `0xFFRRGGBB` pixels and the scene together. Read the
+    accessibility tree only on request. An unchanged still reuses its pixels.
+  - Export supports boxes, bitmap text and caller-supplied pictures. Compile
+    only local state and drawing the CPU host can present. Use conditional
+    nodes to omit content from both pixels and tree. Refuse dialogs,
+    `display="none"`, scrolling, routes, persistence, timers and external
+    services. Derive time and dimensions from the template or frame number.
+    Refuse `performanceNow()`, `frame()` and `measure()` at compile time.
+    Check glyphs after whitespace processing and pictures on the
+    requested revision. Supplying a picture for a later frame leaves the
+    current pixels intact. The caller owns timing and encoding. Only the
+    `headless` feature brings the compiler and tree reader into the export path.
   - A caller can stage into pixels retired by an earlier presentation. The painter resets every pixel to the display ground before drawing. Only a successful handoff releases the preceding frame's storage for reuse, so a refused frame leaves the displayed pixels and input targets intact.
   - Keys are aimed at the frame presented: a control the session has mounted and the display has not yet shown takes none (`1231/shown`).
   - Timers use the engine's deadlines: the host lends its clock, sleeps until the armed deadline, and posts the wake.

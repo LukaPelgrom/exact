@@ -119,7 +119,12 @@ fn vertex_layouts() -> Vec<VertexLayout> {
 }
 
 fn count_color(pixels: &[u8], color: [u8; 4]) -> usize {
-    pixels.chunks_exact(4).filter(|p| *p == color).count()
+    pixels
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .filter(|p| **p == color)
+        .count()
 }
 
 #[cfg(debug_assertions)]

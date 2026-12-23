@@ -1480,6 +1480,7 @@ grow = [
   [25, "TypeScript mutations on iOS and macOS can send headers and binary bodies and read response fields within their byte limits."],
   [167, "An iOS app can place a live title beside Back, keep it legible as text size changes and group menu actions with symbols, subtitles and accessible names."],
   [33, "An iOS app can handle or refuse a tap outside a native dialog sheet with closedby=\"any\"."],
+  [455, "A header can blur the content that scrolls beneath it, strongest at its top edge and fading to nothing at its bottom; neither UIKit, Android's canvas nor CSS offers a public blur of varying radius, so each host builds one, and only for an app that names the material."],
 ]
 
 [[piece]]
@@ -1552,6 +1553,7 @@ grow = [
   [93, "Type-check authored source and module replies, apply a notification permission per test, and send explicit setup requests to the selected loopback listener (LLP 1172.025.000 §1.8)."],
   [48, "Rotate an authored hinge with its safe edges and preserve unequal panes on reload (LLP 1245.000 S1)."],
   [255, "Hostless tests can inspect committed sends, compare state paths, reveal controls, drive pointer handlers and dismiss a pending browser call."],
+  [212, "Design checks can compare text lines with nearby elements in one presented browser frame without drawing the text again."],
 ]
 
 [[piece]]
@@ -2326,6 +2328,7 @@ grow = [
   [64, "Let a desktop host opt in to checkbox state, symbol colours and sizes, dialog facts, web links and scroll spacing (LLP 1271.000 D1)."],
   [35, "An iOS app can place a live title beside Back, keep it legible as text size changes and group menu actions with symbols, subtitles and accessible names."],
   [87, "A scrolling grid reuses unchanged thumbnail paths between replies while HTTP-only lists omit the array writer."],
+  [35, "A header can blur the content that scrolls beneath it, strongest at its top edge and fading to nothing at its bottom; neither UIKit, Android's canvas nor CSS offers a public blur of varying radius, so each host builds one, and only for an app that names the material."],
 ]
 
 [[piece]]
@@ -3646,6 +3649,7 @@ grow = [
   [50, "Android apps read the Remove animations setting before their first frame and follow it when it changes."],
   [8, "Android follows the visible page's status bar style and draws a box's outer shadow, each linked only into an app that declares it."],
   [48, "Mark the tab list that a host with the optional controls can show as platform tabs, take the drawn one off the page there, and decide the room under the bar again with each page, scroll extent and padding (LLP 1209.005 D1)."],
+  [41, "A header can blur the content that scrolls beneath it, strongest at its top edge and fading to nothing at its bottom; neither UIKit, Android's canvas nor CSS offers a public blur of varying radius, so each host builds one, and only for an app that names the material."],
 ]
 
 [[piece]]
@@ -4427,6 +4431,7 @@ grow = [
   [186, "Name every painted colour once, for light, dark and contrast themes (LLP 1271.005 D4)."],
   [103, "Contain focus in a dialog and answer Escape (LLP 1271.005 D2)."],
   [93, "Read the date, zone, locale and platform for an app (LLP 1271.004 D2)."],
+  [206, "A server can compile a Contract once and export stills or video frames with matching pixels and accessibility trees without opening a display."],
 ]
 
 [[piece]]

@@ -124,6 +124,23 @@ pub fn plan_uses_material(p: &Plan) -> bool {
     })
 }
 
+/// The bindings that can set `backgroundMaterial="progressive-blur"`. A binding whose words cannot be
+/// listed counts only in a plan that holds this one.
+pub fn progressive_blur_bindings(p: &Plan) -> impl Iterator<Item = exact_plan::BindingsId> + '_ {
+    let named = p.strings.iter().any(|s| s == "progressive-blur");
+    (0..).zip(p.bindings.iter()).filter_map(move |(id, b)| {
+        let blurs = named
+            && b.is_prop(PropId::BackgroundMaterial)
+            && word_binding_active(p, &b, |w| w == "progressive-blur");
+        blurs.then_some(exact_plan::BindingsId(id))
+    })
+}
+
+/// Only an app that names the material links the code that draws it (P9).
+pub fn plan_uses_progressive_blur(p: &Plan) -> bool {
+    progressive_blur_bindings(p).next().is_some()
+}
+
 /// Whether `p` declares any glass `buttonStyle` (`glass`, `prominent-glass`, `clear-glass`,
 /// `prominent-clear-glass`), used by hosts that back glass buttons with a backdrop view.
 pub fn plan_uses_glass_button(p: &Plan) -> bool {

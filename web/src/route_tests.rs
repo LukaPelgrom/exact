@@ -460,7 +460,11 @@ fn seeded_materials_publish_their_table_rows() {
     let publish = |material: &str| publish_on("column", material);
     let glass = publish("\"glass\"");
     assert!(glass.contains("light-dark(#ffffffb3,#262629b3)"));
-    for name in exact_kernel_style::generated::MATERIALS {
+    let tinted = |name: &&&str| **name != "progressive-blur";
+    for name in exact_kernel_style::generated::MATERIALS
+        .iter()
+        .filter(tinted)
+    {
         let row = exact_kernel_style::generated::material(name).unwrap();
         let html = publish(&format!("\"{name}\""));
         assert!(html.contains(&format!(
@@ -481,4 +485,56 @@ fn seeded_materials_publish_their_table_rows() {
         assert!(!publish_on("button press=flip", unpainted).contains("--exact-tint"));
     }
     assert_eq!(publish("(fixed ? \"none\" : \"glass\")"), glass);
+}
+
+/// The blur of a `progressive-blur` box fades out in a layer under the box's content, at the
+/// authored radius or the table's.
+#[test]
+fn seeded_progressive_blur_fades_in_its_own_layer() {
+    let publish = |view: &str| {
+        let source = format!(
+            "component App:\n  state on = false\n  state many = 0\n  action flip:\n    on = !on\n    many = many + 1\n  view:\n    column:\n      button \"Flip\" press=flip\n      {view}\n"
+        );
+        let (_temp, mut request) = regressions_tests::fixture(&source);
+        request.development = false;
+        crate::prepare_recorded(&request, &mut crate::census::Census::default())
+            .map(|site| String::from_utf8(site.files["index.html"].clone()).unwrap())
+    };
+    let blur = r#"backgroundMaterial="progressive-blur""#;
+    let html = publish(&format!("row {blur}")).unwrap();
+    let marked = "[data-exact-material=progressive-blur]";
+    assert!(html.contains(&format!(":where({marked}){{position:relative;isolation:isolate;--exact-blur:16px}}{marked}{{backdrop-filter:none!important}}")));
+    assert!(html.contains(
+        "backdrop-filter:blur(var(--exact-blur));mask-image:linear-gradient(#000,#0000 calc(100% - .5px))"
+    ));
+    assert!(html.contains(&format!("{marked}::after{{display:none}}")));
+    assert!(!html.contains("data-exact-blur"));
+    for (radius, shown) in [("24", "24"), ("0", "0"), ("-4", "0"), ("250", "100")] {
+        let html = publish(&format!("row {blur} progressiveBlurRadius={radius}")).unwrap();
+        assert!(
+            html.contains(&format!(r#"data-exact-blur="{shown}""#)),
+            "{radius}"
+        );
+        assert!(html.contains(&format!(
+            r#"[data-exact-blur="{shown}"]{{--exact-blur:{shown}px}}"#
+        )));
+    }
+    let html = publish(&format!("row {blur} progressiveBlurRadius=(on ? 24 : 0)")).unwrap();
+    for shown in ["24", "0"] {
+        assert!(html.contains(&format!(
+            r#"[data-exact-blur="{shown}"]{{--exact-blur:{shown}px}}"#
+        )));
+    }
+    // Neither a radius without end nor an element without a layer can be published.
+    assert!(publish(&format!("row {blur} progressiveBlurRadius=many")).is_err());
+    for (element, name) in [
+        ("input value=\"A\" aria-label=\"A\"", "input"),
+        ("scroll height=80", "scroll"),
+        ("column height=80 overflow-y=\"auto\"", "scroll"),
+    ] {
+        let refused = format!("{:?}", publish(&format!("{element} {blur}")).unwrap_err());
+        let expected = format!("a {name} cannot show progressive-blur; put it on a box around it");
+        assert!(refused.contains(&expected), "{refused}");
+    }
+    publish(&format!("column overflow=\"hidden\" {blur}")).unwrap();
 }

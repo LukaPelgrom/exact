@@ -518,8 +518,10 @@ fn probe_pipelines_on_this_executor() {
                 .map(|path| std::fs::read(path).unwrap())
                 .map(|bytes| {
                     bytes
-                        .chunks_exact(4)
-                        .map(|w| u32::from_le_bytes(w.try_into().unwrap()))
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .map(|word| u32::from_le_bytes(*word))
                         .collect()
                 })
                 .collect();

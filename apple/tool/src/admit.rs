@@ -500,6 +500,20 @@ struct SceneAdmission {
     bar_menus: bool,
 }
 
+/// Whether the reader can scroll the box. A bound overflow can change to one that scrolls.
+fn scrolls(plan: &Plan, node: &NodesRow) -> bool {
+    use exact_core_plan::BindingKey as _;
+    use exact_schema::StyleId::{OverflowX, OverflowY};
+
+    NodeType::from_wire(node.node_type).is_some_and(NodeType::scrolls_by_default)
+        || exact_core_plan::node_bindings(plan, node).any(|b| {
+            (b.is_style(OverflowX) || b.is_style(OverflowY))
+                && !all_closed_words(plan, &b, |word| {
+                    matches!(word, "visible" | "hidden" | "clip")
+                })
+        })
+}
+
 fn inspect_scene(plan: &Plan, canvas: bool, has_world: bool) -> SceneAdmission {
     use exact_plan::EventKind::{Pan, Pancancel, Panrelease};
 
@@ -532,6 +546,7 @@ fn inspect_scene(plan: &Plan, canvas: bool, has_world: bool) -> SceneAdmission {
             ..Default::default()
         });
     }
+    let faded: Vec<_> = link::progressive_blur_bindings(plan).collect();
     for (idx, node) in plan.nodes.iter().enumerate() {
         let node_id = NodesId(idx as u32);
         let role_binding = last_prop(plan, &node, PropId::AccessibilityRole);
@@ -554,6 +569,17 @@ fn inspect_scene(plan: &Plan, canvas: bool, has_world: bool) -> SceneAdmission {
                 });
             }
         };
+        if faded
+            .iter()
+            .any(|&id| node.bindings.iter().any(|b| b == id))
+            && scrolls(plan, &node)
+        {
+            refuse(
+                "host.ios.progressive-blur".into(),
+                "UIKit would scroll a box's own `progressive-blur` away with its content".into(),
+                "Put the material on a box around the one that scrolls, or on one over it.",
+            );
+        }
         if !bridge && !node.handlers.is_empty() {
             let events = || node.handlers.iter().map(|id| plan.handler(id).event);
             let layout_pan = events().any(|event| event == Pan);

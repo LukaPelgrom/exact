@@ -84,9 +84,7 @@ fn indirect_arguments_match_the_equivalent_direct_draw() {
             }
             let actual = draw(indirect, native, &shaders);
             assert_eq!(actual.len(), expected.len());
-            let count = actual
-                .chunks_exact(4)
-                .zip(expected.chunks_exact(4))
+            let count = std::iter::zip(actual.as_chunks::<4>().0, expected.as_chunks::<4>().0)
                 .filter(|(a, b)| a != b)
                 .count();
             let delta = std::array::from_fn::<_, 4, _>(|i| {

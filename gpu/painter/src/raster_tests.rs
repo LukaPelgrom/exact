@@ -1,15 +1,13 @@
-#[path = "../tests/support/build.rs"]
-mod build;
 use crate::{
-    Color, CompositeOp, FillRule, Ink, PaintList, Painter, PainterCommand, Path, Progress, Replay,
-    Shade, StrokeStyle, Transform,
+    CompositeOp, FillRule, Ink, PaintList, Painter, PainterCommand, Path, Progress, Replay, Shade,
+    Transform,
+    build::{Build, WHITE, copy_scene},
     encode::{EncodeState, encode},
     glyph::GlyphAtlasCache,
     gpu::ATLAS_DIM,
     raster::{raster_contours, rasterize},
     resources::{BLUR_H_PIPELINE, MIB, Resources},
 };
-use build::{Build, WHITE, copy_scene};
 use exact_gpu_device::{Command, Format, Frame, Handle, Reply, ReplyBody, ShaderKey, SubmissionId};
 use std::sync::Arc;
 

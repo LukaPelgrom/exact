@@ -43,7 +43,6 @@ fn a_plain_app_omits_the_gradient_table_and_shader() {
     );
     assert!(build_sh.contains("--has-gradients"));
     assert!(build_sh.contains("--cfg exact_gradients"));
-    assert!(build_sh.contains("ExactGradientsStub.kt"));
     assert!(build_sh.contains("ExactGradientsStubKt.class"));
     assert!(build_sh.contains("gradients/ExactGradients.kt"));
 }

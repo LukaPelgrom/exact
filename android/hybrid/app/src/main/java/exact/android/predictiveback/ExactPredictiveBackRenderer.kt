@@ -78,7 +78,7 @@ internal class ExactPredictiveBackRenderer(
         }
         drawBody(canvas)
         canvas.restoreToCount(innerSave)
-        if (pbFrame.scrimAlpha > 0.001f) {
+        if (pbFrame.scrimAlpha > 0.001f && !scene.backdrops.stopped) {
             scrimPaint.color = ((pbFrame.scrimAlpha * 255f).roundToInt().coerceIn(0, 255) shl 24)
             canvas.drawRect(0f, 0f, clipW, hPx, scrimPaint)
         }

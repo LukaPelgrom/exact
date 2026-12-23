@@ -297,7 +297,9 @@ fn snapshots_follow_the_source(formats: [Format; 2], seed: Seed) -> Result<(), S
             .ok_or(format!("the {format:?} present showed nothing"))?;
         let expected: Vec<u8> = match format {
             Format::Rgba8Unorm => shown
-                .chunks_exact(4)
+                .as_chunks::<4>()
+                .0
+                .iter()
                 .flat_map(|p| [p[2], p[1], p[0], p[3]])
                 .collect(),
             _ => shown,

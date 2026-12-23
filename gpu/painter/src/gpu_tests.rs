@@ -1,7 +1,5 @@
 use super::*;
-#[path = "../tests/support/build.rs"]
-mod build;
-use build::Build;
+use crate::build::Build;
 use exact_gpu_device::{Capabilities, Recorder};
 
 #[test]

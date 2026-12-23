@@ -678,13 +678,17 @@ fn gather_out(@builtin(global_invocation_id) id: vec3u) {
     assert_eq!(actual[0].0, 99);
     let a_f32: Vec<f32> = actual[0]
         .1
-        .chunks_exact(4)
-        .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|c| f32::from_le_bytes(*c))
         .collect();
     let e_f32: Vec<f32> = expected[0]
         .1
-        .chunks_exact(4)
-        .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|c| f32::from_le_bytes(*c))
         .collect();
     assert_eq!(a_f32.len(), 16);
     for (i, (a, e)) in a_f32.iter().zip(&e_f32).enumerate() {

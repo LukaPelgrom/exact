@@ -237,7 +237,11 @@ fn measure(transient: bool) -> (u64, Vec<u8>) {
         .unwrap();
     assert_eq!(bytes.len(), 1170 * 2532 * 4);
     assert!(
-        bytes.chunks_exact(4).all(|p| p == [0, 0, 255, 255]),
+        bytes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .all(|p| *p == [0, 0, 255, 255]),
         "reversed-depth red quad"
     );
     (after.checked_sub(before).unwrap(), bytes)

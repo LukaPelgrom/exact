@@ -1,6 +1,9 @@
 //! Canvas draw lists and sparse analytic coverage (LLP 1187 D5).
 #![forbid(unsafe_code)]
 mod blur;
+#[cfg(test)]
+#[path = "../tests/support/build.rs"]
+mod build;
 mod clip;
 mod destination;
 mod encode;

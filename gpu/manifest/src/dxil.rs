@@ -33,11 +33,10 @@ pub struct BakedDxilShader {
 pub fn container_checksum(container: &[u8]) -> [u8; 16] {
     let data = &container[20.min(container.len())..];
     let mut state = MD5_INIT;
-    let mut blocks = data.chunks_exact(64);
-    for block in &mut blocks {
-        md5_compress(&mut state, block.try_into().expect("64-byte block"));
+    let (blocks, tail) = data.as_chunks::<64>();
+    for block in blocks {
+        md5_compress(&mut state, block);
     }
-    let tail = blocks.remainder();
     let bits = (data.len() as u32).wrapping_mul(8);
     let mut last = [0u8; 64];
     if tail.len() >= 56 {
@@ -53,8 +52,8 @@ pub fn container_checksum(container: &[u8]) -> [u8; 16] {
     last[60..].copy_from_slice(&((bits >> 2) | 1).to_le_bytes());
     md5_compress(&mut state, &last);
     let mut digest = [0; 16];
-    for (word, out) in state.iter().zip(digest.chunks_exact_mut(4)) {
-        out.copy_from_slice(&word.to_le_bytes());
+    for (word, out) in state.iter().zip(digest.as_chunks_mut::<4>().0) {
+        *out = word.to_le_bytes();
     }
     digest
 }
@@ -77,8 +76,10 @@ fn md5_compress(state: &mut [u32; 4], block: &[u8; 64]) {
         0xeb86d391,
     ];
     let m: Vec<u32> = block
-        .chunks_exact(4)
-        .map(|w| u32::from_le_bytes(w.try_into().expect("four-byte word")))
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|w| u32::from_le_bytes(*w))
         .collect();
     let [mut a, mut b, mut c, mut d] = *state;
     for i in 0..64 {
@@ -108,12 +109,12 @@ pub(crate) fn md5(data: &[u8]) -> [u8; 16] {
         padded.push(0);
     }
     padded.extend_from_slice(&((data.len() as u64) * 8).to_le_bytes());
-    for block in padded.chunks_exact(64) {
-        md5_compress(&mut state, block.try_into().unwrap());
+    for block in padded.as_chunks::<64>().0 {
+        md5_compress(&mut state, block);
     }
     let mut digest = [0; 16];
-    for (word, out) in state.iter().zip(digest.chunks_exact_mut(4)) {
-        out.copy_from_slice(&word.to_le_bytes());
+    for (word, out) in state.iter().zip(digest.as_chunks_mut::<4>().0) {
+        *out = word.to_le_bytes();
     }
     digest
 }

@@ -224,8 +224,10 @@ fn clear_readback_thin_slice() {
     };
     assert!(
         draw(&mut device, &frame)
-            .chunks_exact(4)
-            .all(|p| p == [255, 0, 0, 255])
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .all(|p| *p == [255, 0, 0, 255])
     );
 }
 

@@ -258,7 +258,12 @@ mod tests {
         };
         let inspect = |edited: Option<&str>| {
             let subject = subject(&request, &client)?;
-            let (file, site, sources) = super::super::lookup::site(&request, &client, &subject)?;
+            let lookup::SiteResult {
+                file,
+                site,
+                sources,
+                ..
+            } = lookup::site(&request, &client, &subject, false)?;
             assert!(site.contract_revision.is_some());
             if let Some(edited) = edited {
                 std::fs::write(app.path().join("app.contract"), edited).unwrap();

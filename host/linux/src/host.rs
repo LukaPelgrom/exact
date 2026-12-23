@@ -33,6 +33,8 @@ mod dialogs;
 #[cfg(feature = "native-fields")]
 mod fields;
 mod follow;
+#[cfg(feature = "headless")]
+pub mod headless;
 pub mod height;
 mod mount;
 #[cfg(feature = "pointing")]

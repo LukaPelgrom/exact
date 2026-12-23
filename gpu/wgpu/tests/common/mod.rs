@@ -41,7 +41,7 @@ pub fn check_pixels(bytes: &[u8]) -> Result<(), String> {
         return Err("image size".into());
     }
     let mut counts = [0usize; 3];
-    for pixel in bytes.chunks_exact(4) {
+    for pixel in bytes.as_chunks::<4>().0 {
         match pixel {
             [0, 0, 0, 255] => counts[0] += 1,
             [255, 0, 0, 255] => counts[1] += 1,

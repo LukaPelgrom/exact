@@ -148,11 +148,15 @@ fn compare_pixels(
 /// The painter's BGRA readback against the browser's unpremultiplied RGBA.
 pub fn compare(bgra: &[u8], rgba: &[u8], class: &[u8], size: usize) -> Comparison {
     let actual: Vec<_> = bgra
-        .chunks_exact(4)
+        .as_chunks::<4>()
+        .0
+        .iter()
         .map(|p| [p[2], p[1], p[0], p[3]])
         .collect();
     let expected: Vec<_> = rgba
-        .chunks_exact(4)
+        .as_chunks::<4>()
+        .0
+        .iter()
         .map(|p| {
             let a = u32::from(p[3]);
             let premul = |v: u8| ((u32::from(v) * a + 127) / 255) as u8;
@@ -173,7 +177,12 @@ type Coverage = (Vec<[u8; 4]>, Vec<[u8; 4]>, Vec<u8>);
 
 fn coverage(bgra: &[u8], alpha: &[u8], size: usize) -> Coverage {
     let partial: Vec<u8> = alpha.iter().map(|&a| u8::from(a > 0 && a < 255)).collect();
-    let actual: Vec<_> = bgra.chunks_exact(4).map(|p| [0, 0, 0, p[3]]).collect();
+    let actual: Vec<_> = bgra
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|p| [0, 0, 0, p[3]])
+        .collect();
     let expected: Vec<_> = alpha.iter().map(|&a| [0, 0, 0, a]).collect();
     (actual, expected, classes(&partial, size))
 }

@@ -1,5 +1,5 @@
 {
-  "version": 310,
+  "version": 312,
   "paint_styles": [
     "BackgroundColor",
     "BorderWidthTop",
@@ -3172,7 +3172,7 @@
           "u32",
           [
             0,
-            36
+            37
           ],
           "0 none, otherwise 1 + index in kernel MATERIALS"
         ],
@@ -3213,6 +3213,12 @@
         [
           "tint_dark",
           "u32"
+        ],
+        [
+          "blur_radius",
+          "f32",
+          "finite_nonneg",
+          "progressive-blur maximum radius in points at the top; 0 draws no blur"
         ]
       ],
       "raises": {
@@ -5718,8 +5724,8 @@
   "shortcuts_version_bit": 262144,
   "advisory_version_bit": 524288,
   "markdown_labels_version_bit": 1048576,
-  "native_version": 312,
-  "admission_version": 313,
+  "native_version": 317,
+  "admission_version": 318,
   "field_traits": {
     "content": [
       [
@@ -6393,8 +6399,8 @@
   },
   "vector_version": 307,
   "typography_vector_version": 308,
-  "native_vector_version": 314,
-  "admission_vector_version": 315,
+  "native_vector_version": 319,
+  "admission_vector_version": 320,
   "vector_kinds": [
     {
       "name": "Svg",

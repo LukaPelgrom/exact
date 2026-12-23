@@ -2041,6 +2041,12 @@
       "name": "navigationDetentRequest",
       "kind": "int",
       "_comment": "LLP 1212 D3. Change this number to repeat a selection after a manual drag."
+    },
+    {
+      "id": 345,
+      "name": "progressiveBlurRadius",
+      "kind": "float",
+      "_comment": "The maximum blur radius in points at the top of a box with `backgroundMaterial=\"progressive-blur\"`, fading to clear at its bottom. Defaults to 16."
     }
   ],
   "_enums": "Wire discriminant is the 0-based index. An unknown discriminant is a typed decode rejection, never a fallback. refused: keywords the wire carries and the compiler refuses an author, because no presenter builds them (LLP 1043.000 §3 D1); `contract vocab` lists the others. No wire reads it, so it is outside the digest.",
@@ -6437,6 +6443,15 @@
       "180",
       "#e3e3e3b3",
       "#282828b3"
+    ],
+    [
+      "progressive-blur",
+      "regular",
+      "~popover",
+      "16",
+      "100",
+      "#00000000",
+      "#00000000"
     ]
   ],
   "_colors": "@ref LLP 1095 D2, LLP 1115.000 D3.2: the colour roles, CSS's system colours first (written by their CSS names), then Exact's (written `-exact-<name>`). Each row: the name; WebKit's `-apple-system-*` alias or empty; UIColor's and NSColor's class property (`@tint` the view's inherited tint, which on the Mac is the nearest authored `accent-color` and else `controlAccentColor`; `/a` an alpha); Apple's light and dark pair, which an Apple host shows before it reports its own and every other host shows until it says otherwise (measured from UIKit on an iOS 27.0 simulator, in sRGB); the web draws it too, or in Safari WebKit's alias but for the backgrounds (host/web/look.mjs, LLP 1115.000 D4). Then the neutral light and dark pair, no platform's palette: what a host that paints its own controls shows (D17), and what the web's kernel resolves a role to that its page does not report, once a host says so (`roles::set_column`). The last row, `symbol`, is what a symbol nobody tinted draws in, the initial `-exact-tint-color` (LLP 1115.000 D3.9): the tint on iOS, the secondary label colour on the Mac. In the neutral column a text role reads at 4.5:1 or better on every background role of its scheme, and an ink on its own fill does (`AccentColorText` on `AccentColor`, `ButtonText` on `ButtonFace`, `HighlightText` on `Highlight`, `FieldText` on `Field`); `kernel/src/style/roles.rs` holds it to that.",

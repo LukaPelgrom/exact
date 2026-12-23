@@ -314,7 +314,7 @@ fn translucent_shadow(batches: &[Vec<String>]) -> bool {
 /// step more where the painter's own isolated shadow (`own`, BGRA) is
 /// partial and the browser's shape alone (`shape`) leaves it uncovered.
 pub fn step_shadow_edges(bitmap: &mut [u8], own: &[u8], shape: &[u8]) {
-    for (i, p) in bitmap.chunks_exact_mut(4).enumerate() {
+    for (i, p) in bitmap.as_chunks_mut::<4>().0.iter_mut().enumerate() {
         let a = own[i * 4 + 3];
         if a > 0 && a < 255 && shape[i] == 0 {
             p[3] = p[3].saturating_add(1);

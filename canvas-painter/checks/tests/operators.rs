@@ -84,7 +84,9 @@ impl Canvas {
             .replay(d, Handle::new(0, 1), Handle::new(0, 1), w, h, &list)
             .expect("the grid draws");
         run(d, SubmissionId(2), &read(0))
-            .chunks_exact(4)
+            .as_chunks::<4>()
+            .0
+            .iter()
             .map(|p| match self.bgra {
                 true => [p[2], p[1], p[0], p[3]],
                 false => [p[0], p[1], p[2], p[3]],

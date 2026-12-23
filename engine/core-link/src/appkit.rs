@@ -125,6 +125,14 @@ pub fn appkit_presenter_refusals(plan: &Plan, is_origin: bool) -> (Vec<Presenter
         "AppKit must decide whether to scroll before the wheel handler runs",
         "move preventDefault() before any branch or leave the wheel passive",
     );
+    report(
+        crate::progressive_blur_bindings(plan)
+            .map(AdmissionSite::Binding)
+            .collect(),
+        "host.macos.progressive-blur",
+        "AppKit's materials are uniform and cannot fade like `progressive-blur`",
+        "On macOS, choose a uniform material such as `thin`, or `none`.",
+    );
     let presses = report(
         crate::press_feedback_bindings(plan).map(AdmissionSite::Binding).collect(),
         "host.macos.press-feedback",

@@ -3,6 +3,8 @@
 mod bounds_clip;
 #[path = "hourly/mod.rs"]
 mod hourly;
+#[path = "appearance/progressive_blur.rs"]
+mod progressive_blur;
 #[path = "appearance/solid_direct_corner_radius.rs"]
 mod solid_direct_corner_radius;
 use exact_apple_tool::{

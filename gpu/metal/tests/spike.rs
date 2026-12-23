@@ -262,7 +262,12 @@ fn eager_zero_init_unwritten_and_partial_write() {
         .retain(|c| !matches!(c,Command::WriteBuffer{buffer,..} if buffer.index==2));
     let image = &assert_byte_equal_with_wgpu(&[f])[0];
     assert_eq!(
-        image.chunks_exact(4).filter(|p| *p == [0; 4]).count(),
+        image
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .filter(|p| **p == [0; 4])
+            .count(),
         12800
     );
 }
@@ -307,8 +312,10 @@ fn pulled_indexed_draw_with_oob_index_clamps_safely() {
     );
     let pixels = &assert_byte_equal_with_wgpu(&[f])[0];
     let green = pixels
-        .chunks_exact(4)
-        .filter(|p| *p == [0, 255, 0, 255])
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .filter(|p| **p == [0, 255, 0, 255])
         .count();
     assert!(green > 0 && green < 3200);
 }

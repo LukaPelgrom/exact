@@ -21,7 +21,7 @@ enum Conformance {
     precondition(add.name == "Record lap" && add.enabled && !reset.enabled)
     precondition(add.frame.height == 44 && add.frame.minY >= initial.items[0].frame.maxY)
     // Watch buttons draw beyond the 44-point layout box. Keep their edges apart.
-    precondition(reset.frame.minY >= add.frame.maxY + 12)
+    precondition(reset.frame.minY >= add.frame.maxY + 16)
     let idle = try await driver.send(.shown(initial.ack))
     precondition(idle == nil)
     let disabled = try await driver.send(.press(reset.target!))

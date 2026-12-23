@@ -122,6 +122,73 @@ impl<'a> From<&'a StyleChange> for StyleChange<&'a str> {
 
 pub mod selection;
 
+/// Keep an ordinary published site request a test id on the wire.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum SiteRead {
+    Id(String),
+    TextLines {
+        id: String,
+        expected: Option<selection::PresentedNode>,
+    },
+}
+
+impl From<&str> for SiteRead {
+    fn from(id: &str) -> Self {
+        Self::Id(id.into())
+    }
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum Geometry {
+    Ready {
+        presented: u64,
+        nodes: Vec<NodeGeometry>,
+    },
+    Pending {
+        reason: String,
+    },
+    Unsupported {
+        reason: String,
+    },
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct NodeGeometry {
+    pub node: u32,
+    pub test_id: Option<String>,
+    #[serde(rename = "box", skip_serializing_if = "Option::is_none")]
+    pub bounds: Option<Bounds>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub text: Option<TextGeometry>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct Bounds {
+    pub left: f64,
+    pub top: f64,
+    pub right: f64,
+    pub bottom: f64,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum TextGeometry {
+    Advance { lines: Vec<LineAdvance> },
+    Unsupported { reason: String },
+    Protected,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct LineAdvance {
+    pub left: f64,
+    pub right: f64,
+    pub baseline: f64,
+    pub ascent: f64,
+    pub descent: f64,
+}
+
 /// What the session asks of a host.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -166,7 +233,7 @@ pub enum Record {
     },
     /// Where the first node with this test id came from.
     Inspect(String),
-    PublishedSite(String),
+    PublishedSite(SiteRead),
     SelectNode(selection::Candidate),
     /// Read a node only while its presentation and mounted identity still match.
     Selected {
@@ -362,6 +429,8 @@ pub enum Answered {
         file: String,
         site: Site,
         source_revision: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        geometry: Option<Geometry>,
     },
     SelectionRead(Result<selection::Found, selection::Absence>),
     SelectionStale(selection::StaleSelection),

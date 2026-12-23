@@ -271,6 +271,57 @@ fn mounted_hidden_labels_reserve_space_and_stay_out_of_text_queries() {
     }
 }
 
+#[cfg(exact_tier2_text)]
+fn use_tier2(engine: &mut exact_core_engine::CoreEngine) {
+    use std::{cell::RefCell, rc::Rc};
+
+    engine.set_tier2_layout_factory(
+        Box::new(|| {
+            let shaper = exact_layout::DeterministicShaper::default();
+            exact_core_layout::driver_all_with_inline(Rc::new(RefCell::new(shaper)))
+        }),
+        Box::new(()),
+    );
+}
+
+#[cfg(exact_tier2_text)]
+#[test]
+fn paragraph_refreshes_when_a_run_and_a_sibling_change() {
+    use exact_engine_api::Event;
+    use exact_scene::{exgl, GlyphLines};
+
+    let source = r#"component App:
+  state full = false
+  action toggle:
+    full = !full
+  view:
+    column:
+      button "Toggle" press=toggle testId="toggle"
+      text testId="paragraph":
+        text "Banana" font-weight=600
+        text (full ? " - one medium" : " - one m")
+      if full:
+        text "Next" testId="next"
+"#;
+    let plan = contract::compile(source).unwrap();
+    let mut engine = exact_core_engine::CoreEngine::new(plan, 1, host(VIEWPORT)).unwrap();
+    use_tier2(&mut engine);
+    engine.open("/").unwrap();
+    let mut scene = Snapshot::default();
+    super::present(&mut engine, &mut scene);
+    let node = super::find(&mut engine, "toggle").unwrap();
+    let paragraph = super::find(&mut engine, "paragraph").unwrap();
+    for (expected, added) in [("Banana - one medium", true), ("Banana - one m", false)] {
+        assert_eq!(engine.post(Event::Press { node }), Verdict::Queued);
+        assert_eq!(engine.run(), Verdict::Accepted);
+        super::present(&mut engine, &mut scene);
+        assert_eq!(super::find(&mut engine, "next").is_some(), added);
+        let (_, wire) = scene.row::<GlyphLines>(paragraph).unwrap();
+        assert_eq!(exgl::decode_base64(wire).unwrap().source_text, expected);
+        assert_eq!(scene.tables(), engine.project_tables().unwrap().unwrap());
+    }
+}
+
 #[test]
 fn shared_hidden_labels_reflow_like_visible_text_when_their_value_or_width_changes() {
     use exact_engine_api::Event;
@@ -297,15 +348,7 @@ component Line(long: bool):
         assert_eq!(plan.component_uses.len(), 2);
         let mut engine = exact_core_engine::CoreEngine::new(plan, 1, host(VIEWPORT)).unwrap();
         #[cfg(exact_tier2_text)]
-        engine.set_tier2_layout_factory(
-            Box::new(|| {
-                let shaper = exact_layout::DeterministicShaper::default();
-                exact_core_layout::driver_all_with_inline(std::rc::Rc::new(
-                    std::cell::RefCell::new(shaper),
-                ))
-            }),
-            Box::new(()),
-        );
+        use_tier2(&mut engine);
         engine.open("/").unwrap();
         let mut scene = Snapshot::default();
         std::array::from_fn(|step| {

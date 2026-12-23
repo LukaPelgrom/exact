@@ -22,27 +22,26 @@ pub fn sha256(data: &[u8]) -> [u8; 32] {
         0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
         0x5be0cd19,
     ];
-    let mut blocks = data.chunks_exact(64);
-    for block in &mut blocks {
+    let (blocks, tail) = data.as_chunks::<64>();
+    for block in blocks {
         compress(&mut state, block);
     }
-    let tail = blocks.remainder();
     let mut padding = [0u8; 128];
     let end = if tail.len() < 56 { 64 } else { 128 };
     padding[..tail.len()].copy_from_slice(tail);
     padding[tail.len()] = 0x80;
     padding[end - 8..end].copy_from_slice(&(data.len() as u64).wrapping_mul(8).to_be_bytes());
-    for block in padding[..end].chunks_exact(64) {
+    for block in padding[..end].as_chunks::<64>().0 {
         compress(&mut state, block);
     }
     let mut digest = [0; 32];
-    for (word, out) in state.into_iter().zip(digest.chunks_exact_mut(4)) {
-        out.copy_from_slice(&word.to_be_bytes());
+    for (word, out) in state.into_iter().zip(digest.as_chunks_mut::<4>().0) {
+        *out = word.to_be_bytes();
     }
     digest
 }
 
-fn compress(state: &mut [u32; 8], block: &[u8]) {
+fn compress(state: &mut [u32; 8], block: &[u8; 64]) {
     const K: [u32; 64] = [
         0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
         0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
@@ -56,8 +55,8 @@ fn compress(state: &mut [u32; 8], block: &[u8]) {
         0xc67178f2,
     ];
     let mut w = [0u32; 64];
-    for (word, bytes) in w.iter_mut().zip(block.chunks_exact(4)) {
-        *word = u32::from_be_bytes(bytes.try_into().expect("four-byte word"));
+    for (word, bytes) in w.iter_mut().zip(block.as_chunks::<4>().0) {
+        *word = u32::from_be_bytes(*bytes);
     }
     for i in 16..64 {
         let x = w[i - 15];
