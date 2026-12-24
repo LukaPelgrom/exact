@@ -1,0 +1,7 @@
+@keyframes exact-route-slide{from{transform:translateX(100%)}to{transform:translateX(0)}}
+:root:active-view-transition-type(exact-push,exact-pop)::view-transition-group(root),
+:root:active-view-transition-type(exact-push,exact-pop)::view-transition-old(root),
+:root:active-view-transition-type(exact-push,exact-pop)::view-transition-new(root){animation:none;mix-blend-mode:normal}
+:root:active-view-transition-type(exact-push)::view-transition-new(root),
+:root:active-view-transition-type(exact-pop)::view-transition-old(root){z-index:1;animation:exact-route-slide 280ms ease-in-out both}
+:root:active-view-transition-type(exact-pop)::view-transition-old(root){animation-direction:reverse}

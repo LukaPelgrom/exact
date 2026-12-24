@@ -880,6 +880,7 @@ fn build_wrapper_file(
     host.name = format!("__AssertHost_{}", target_ref.name);
     let orig_props = std::mem::take(&mut host.props);
     host.slot = false;
+    host.unnamed_slot = false;
     host.persist.clear();
     host.requires.clear();
     host.properties.clear();

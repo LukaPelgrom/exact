@@ -416,8 +416,8 @@ pub(crate) fn nominal(e: &mut TypeError, shapes: &Shapes, file: &contract_syntax
             .map(|s| s.span.source_id == e.span.source_id)
     };
     let edit = match (here(a), here(b)) {
-        (Some(false), Some(true)) => format!("write `{a}` for `{b}`, naming `{a}` in the `use` of the file that declares it, and delete `shape {b}`"),
-        (Some(true), Some(false)) => format!("write `{b}` for `{a}`, naming `{b}` in the `use` of the file that declares it, and delete `shape {a}`"),
+        (Some(false), Some(true)) => format!("write `{a}` for `{b}`, naming `{a}` in the `use` of the file that declares it, and delete `type {b}`"),
+        (Some(true), Some(false)) => format!("write `{b}` for `{a}`, naming `{b}` in the `use` of the file that declares it, and delete `type {a}`"),
         _ => "declare it once, in a file both use, and `use` it in the other".to_string(),
     };
     e.message.push_str(&format!(

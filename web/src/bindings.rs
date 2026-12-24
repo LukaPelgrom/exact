@@ -33,7 +33,7 @@ fn changing_slots<'a>(plan: &'a Plan<'_>) -> &'a BTreeSet<u32> {
             .timers
             .iter()
             .map(|timer| timer.action)
-            .chain(plan.mutations.iter().filter_map(|mutation| mutation.then))
+            .chain(plan.mutation_actions())
             .flat_map(|action| plan.action(action).writes.iter())
             .map(|write| plan.write(write).slot);
         // Resource values have their own table. Mutation replies also write a slot.

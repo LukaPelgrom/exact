@@ -590,7 +590,7 @@ fn viewport_refresh_action(plan: &Plan) -> bool {
         .iter()
         .map(|h| h.action)
         .chain(plan.timers.iter().map(|timer| timer.action))
-        .chain(plan.mutations.iter().filter_map(|mutation| mutation.then));
+        .chain(plan.mutation_actions());
     actions.into_iter().any(|id| {
         exact_plan::bytecode::instructions(plan.code(plan.action(id).body))
             .flatten()

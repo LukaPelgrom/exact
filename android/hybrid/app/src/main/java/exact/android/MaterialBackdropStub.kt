@@ -11,7 +11,7 @@ typealias BackdropNode = ChildOrder
 internal typealias BackdropCanvas = Any
 internal val SceneNode.paintedBackground: Int get() = bgColor
 internal val SceneNode.backdrop: Any? get() = null
-internal fun SceneNode.updateBackdropLayer(scene: SceneState, gestureOpacity: Float) {}
+internal fun SceneNode.updateBackdropLayer(scene: SceneState, drawnOpacity: Float) {}
 internal fun SceneNode.resetBackdrop(stamp: Long) {}
 internal fun SceneState.readBackdrops(buf: ByteBuffer) {}
 internal fun BackdropCanvas.observeMaterialBackdrop(view: View, scene: SceneState) {}

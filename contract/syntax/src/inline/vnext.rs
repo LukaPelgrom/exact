@@ -141,7 +141,9 @@ pub(super) fn inline_element(
     // arm does, so that state starts when the tab is built.
     let children = if panel {
         let tag = ctx.tag();
-        let then = ctx.in_arm(tag, 0, None, |ctx| inline_nodes(children, subst, ctx));
+        let then = ctx.in_arm(tag, 0, super::Gate::Local, |ctx| {
+            inline_nodes(children, subst, ctx)
+        });
         then.map(|then| {
             vec![Node::When {
                 tag,
@@ -350,6 +352,7 @@ pub(super) fn inline_match_arms(
             let bound = arm.pattern.bindings().iter().filter(|b| *b != "_");
             let depth = ctx.binders.len();
             ctx.binders.extend(bound.cloned());
+            let gate = gate.map_or(super::Gate::Local, super::Gate::Shown);
             let body = ctx.in_arm(tag, i as u8, gate, |ctx| {
                 inline_nodes(&arm.body, subst, ctx)
             });

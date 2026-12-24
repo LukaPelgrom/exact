@@ -10,7 +10,7 @@ use contract_syntax::{Expr, Span, UnOp};
 use std::collections::BTreeSet;
 
 const PLAY: &str = "`playSound(\"assets/kit/hat.wav\", at=performanceNow() + 100, gain=0.8, group=\"hat\", playbackRate=1.5, pan=-0.5)`: a declared sound, then `at=` (runner milliseconds, now if left out), `gain=` (0–1, 1 if left out), `group=`, `playbackRate=` (0.25–4, 1 if left out) and `pan=` (−1 left to 1 right, 0 if left out) by name";
-const HITS: &str = "`playSounds(hits)` takes a list of a shape whose fields are, in order, `src: string`, `at: number`, `gain: number` and `group: string` (`shape Hit` with those four), then optionally `playbackRate: number` and then `pan: number`";
+const HITS: &str = "`playSounds(hits)` takes a list of a shape whose fields are, in order, `src: string`, `at: number`, `gain: number` and `group: string`, then optionally `playbackRate: number` and then `pan: number`, such as `type Hit = { src: string, at: number, gain: number, group: string }`";
 const STOP: &str = "`stopSounds()` ends every voice still sounding or waiting; `stopSounds(group=\"hat\")` ends that group's";
 const SET: &str = "`setSounds(group=\"drag\", gain=0.5, playbackRate=1.2, pan=-0.3, ramp=20)` moves what sounds and waits (in the group, when given) to the values given, by name: `gain=` (0–1), `playbackRate=` (0.25–4), `pan=` (−1–1), at least one of the three, each reached linearly over `ramp=` ms (20 if left out)";
 

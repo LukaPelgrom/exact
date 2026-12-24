@@ -438,7 +438,11 @@ component Card(title: string):
             "segments: Segment[]",
         ),
         ("Segment[][]", "  width: number", "segments: Segment[]"),
-        ("Missing[]", "  width: number", "segments: Segment[]"),
+        (
+            "Missing[]",
+            "  width: number",
+            "`type Segment = { x: number, y: number, width: number, height: number }`",
+        ),
         ("Segment[]", "  x: string", "declare it `x: number`"),
         (
             "Segment[]",

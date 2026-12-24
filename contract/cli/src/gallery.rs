@@ -977,7 +977,7 @@ fn source(
                         literal(name)
                     );
                 };
-                if p.component.slot {
+                if p.component.unnamed_slot {
                     sample(None);
                 }
                 for slot in file.named_slots(&p.component.name) {

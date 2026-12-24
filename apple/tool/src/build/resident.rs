@@ -182,6 +182,8 @@ pub(super) fn admit_manifest(app: &Path) -> Result<contract::Manifest> {
     };
 
     let manifest = contract::Manifest::read(app)?;
+    reject_if!(manifest.json.get("share_target").is_some() =>
+        Failure::check("The resident host cannot embed share_target. Run `exact build ios --sdk simulator` for a standalone app."));
     return_if!(associated_domains(&manifest).next().is_none() => Ok(manifest));
     let sdk = SdkTarget::Simulator;
     let plan = classify::classify(&ClassifyRequest {

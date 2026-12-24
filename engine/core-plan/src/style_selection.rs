@@ -516,7 +516,7 @@ pub fn measures_typography(plan: &Plan) -> bool {
         .any(|binding| typography_style(&binding))
 }
 
-pub(super) fn typography_style(b: &BindingsRow) -> bool {
+pub fn typography_style(b: &BindingsRow) -> bool {
     use StyleId::*;
     matches!(
         b.style_id(),

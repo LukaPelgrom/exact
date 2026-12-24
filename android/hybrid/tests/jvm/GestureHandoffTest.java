@@ -102,7 +102,22 @@ final class Native {
         return true;
     }
 
+    static double[] style;
+    static boolean gestureSetBoxStyle(long handle, long id, int prop, double x, double y, double z,
+            double w, double width, double height, int curve, double duration, double delay,
+            double p1, double p2, double p3, double p4, double now) {
+        if (prop == 0 && (width != 200 || height != 80)) throw new AssertionError("wrong translation box");
+        if (prop != 1) received.add(prop + ":" + curve + ":" + x);
+        return true;
+    }
+    static int gestureAdvance(long handle, double now) { return 0; }
+    static boolean gestureReorderAutoscroll(long handle, double[] sample) { return false; }
+
     static boolean gestureSampleTransform(long handle, long id, double now, double[] sample) {
+        if (style != null) {
+            System.arraycopy(style, 0, sample, 0, style.length);
+            return style[4] != 0;
+        }
         sample[2] = sample[4] = 1;
         sample[5] = Double.NaN;
         return false;

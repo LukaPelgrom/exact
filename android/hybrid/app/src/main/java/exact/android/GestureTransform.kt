@@ -7,6 +7,11 @@ internal fun GestureController.TransformState?.heightOr(layoutHeight: Float): Fl
     return if (sampled.isFinite() && sampled >= 0f) sampled else layoutHeight
 }
 
+internal fun GestureController.TransformState?.opacityOr(authored: Float): Float {
+    val sampled = this?.opacityOverride ?: return authored
+    return if (sampled.isNaN()) authored else sampled
+}
+
 open class GestureTransform {
     var tx: Float = 0f
     var ty: Float = 0f
@@ -14,6 +19,9 @@ open class GestureTransform {
     var rotateDeg: Float = 0f
     var opacity: Float = 1f
     var heightOverride: Float = Float.NaN
+
+    /** The drawn opacity in place of the authored one while an opacity transition runs. */
+    var opacityOverride: Float = Float.NaN
 
     internal fun readSample(values: DoubleArray) {
         tx = values[0].toFloat()
@@ -29,5 +37,6 @@ open class GestureTransform {
             abs(ty) > 0.01f ||
             abs(scale - 1f) > 0.0005f ||
             abs(rotateDeg) > 0.01f ||
-            abs(opacity - 1f) > 0.002f
+            abs(opacity - 1f) > 0.002f ||
+            !opacityOverride.isNaN()
 }

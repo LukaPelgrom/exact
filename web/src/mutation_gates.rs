@@ -12,7 +12,11 @@ pub(crate) fn guarded(plan: &Plan, root: Option<exact_plan::Code>) -> bool {
 
 fn arithmetic(plan: &Plan) -> bool {
     let mut codes = if plan.facts.route_arms.is_some() {
-        crate::regions::codes(plan)
+        let mut roots = crate::regions::codes(plan);
+        if !plan.mutation_failures.is_empty() {
+            roots.extend(plan.mutation_actions().map(|id| plan.action(id).body));
+        }
+        roots
     } else {
         let mut roots: Vec<_> = plan.view_bindings().map(|b| b.expr).collect();
         roots.extend(plan.regions.iter().flat_map(|r| [r.subject, r.key]));

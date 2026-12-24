@@ -16,6 +16,16 @@ final class SceneSelect: UIButton {
   }
 }
 
+extension Snapshot {
+  fileprivate func selectOption(_ id: UInt32) -> (label: String, value: String, disabled: Bool) {
+    let label = text(id)
+    let explicit: ExactSceneLabel? = row(id, .label)
+    let value = explicit == nil ? label : name(id)
+    let disabled = (node(id)?.flags ?? 0) & SceneFlag.disabled != 0
+    return (label.isEmpty ? value : label, value, disabled)
+  }
+}
+
 extension SessionView {
   func resetRecycledSelect(_ view: UIView) {
     (view as? SceneSelect)?.removeOptions()
@@ -25,29 +35,35 @@ extension SessionView {
     guard let snapshot, let select = views[id] as? SceneSelect, let node = snapshot.node(id) else {
       return
     }
-    let current = snapshot.text(id)
-    let options = snapshot.children(id).map { child in
-      let label = snapshot.text(child)
-      let explicit: ExactSceneLabel? = snapshot.row(child, .label)
-      let value = explicit == nil ? label : snapshot.name(child)
-      let disabled = (snapshot.node(child)?.flags ?? 0) & SceneFlag.disabled != 0
-      return (label: label.isEmpty ? value : label, value: value, disabled: disabled)
-    }
+    let options = snapshot.children(id).map(snapshot.selectOption)
     select.isEnabled = node.flags & SceneFlag.disabled == 0
-    var chosen = options.firstIndex { $0.value.utf8.elementsEqual(current.utf8) }
-    if chosen == nil && current.isEmpty {
-      chosen = options.firstIndex { !$0.disabled } ?? options.indices.first
+    let chosen: Int?
+    let bound: ExactSceneText? = snapshot.row(id, .text)
+    if bound != nil {
+      let current = snapshot.text(id)
+      chosen = options.firstIndex { $0.value.utf8.elementsEqual(current.utf8) }
+    } else {
+      chosen = options.firstIndex { !$0.disabled }
     }
+    let generation = node.generation
     let actions = options.enumerated().map { index, option in
       UIAction(
         title: option.label, attributes: option.disabled ? .disabled : [],
         state: index == chosen ? .on : .off
       ) { [weak self] action in
-        // A menu can finish dismissing after the control was reused.
         guard !option.disabled, let self, let button = self.views[id] as? SceneSelect,
-          button.isEnabled, let menu = button.menu,
-          menu.children.contains(where: { ($0 as? UIAction)?.identifier == action.identifier })
+          button.isEnabled, let menu = button.menu
         else { return }
+        // A menu can finish dismissing after a reorder or reuse.
+        if !menu.children.contains(where: { ($0 as? UIAction)?.identifier == action.identifier }) {
+          guard linksLiveOptions(), let live = self.snapshot,
+            live.node(id)?.generation == generation,
+            live.children(id).contains(where: {
+              let item = live.selectOption($0)
+              return !item.disabled && item.value.utf8.elementsEqual(option.value.utf8)
+            })
+          else { return }
+        }
         self.deliverSelectValue(id, option.value)
       }
     }
@@ -72,7 +88,7 @@ extension SessionView {
       top: CGFloat(edges.top), leading: CGFloat(rtl ? edges.right : edges.left),
       bottom: CGFloat(edges.bottom), trailing: CGFloat(rtl ? edges.left : edges.right))
     face.titleLineBreakMode = .byTruncatingTail
-    face.title = chosen.map { options[$0].label } ?? current
+    face.title = chosen.map { options[$0].label } ?? ""
     let ink: ExactSceneTextColour? = snapshot.row(id, .textcolour)
     face.baseForegroundColor = ink.map { packedControlColour($0.light, $0.dark) }
     if let size = snapshot.font(id) {
@@ -97,7 +113,7 @@ extension SessionView {
     // UIKit requires a valid action while automatic selection is on.
     if chosen == nil {
       select.changesSelectionAsPrimaryAction = false
-      select.setTitle(current, for: .normal)
+      select.setTitle(face.title, for: .normal)
     }
     select.configuration = face
     select.showsMenuAsPrimaryAction = !actions.isEmpty

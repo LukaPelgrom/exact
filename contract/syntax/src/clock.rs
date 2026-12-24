@@ -13,11 +13,11 @@ use std::collections::{HashMap, HashSet};
 /// prop, inject, state, derive, resource, mutation, action, or a `for` or
 /// `match` binder of the name shadows the timeline as it shadows any name);
 /// in a style, a bare name that is neither a `timeline`'s nor one of the
-/// style's parameters, which shadow a timeline too, is refused. A quoted
-/// declared name, `animation-timeline="Name"`,
-/// is refused with the unquoted spelling, unless it is a CSS keyword or a
-/// local takes the name: as a string it would be a CSS timeline's name, and
-/// CSS's are `--dashed`.
+/// style's parameters, which shadow a timeline too, is refused, and any other
+/// row takes only a parameter's. A quoted declared name,
+/// `animation-timeline="Name"`, is refused with the unquoted spelling, unless
+/// it is a CSS keyword or a local takes the name: as a string it would be a
+/// CSS timeline's name, and CSS's are `--dashed`.
 pub fn resolve_clock_timelines(file: &mut File) -> Result<(), SyntaxError> {
     let names = file
         .timelines
@@ -37,14 +37,29 @@ pub fn resolve_clock_timelines_in(
     for style in &mut file.styles {
         let params: HashSet<String> = style.params.iter().map(|p| p.name.clone()).collect();
         attrs(names, &params, &mut style.attrs)?;
-        if let Some(a) = style
-            .attrs
-            .iter()
-            .find(|a| matches!(&a.value, Expr::Ident(name, _) if !params.contains(name)))
-        {
-            let Expr::Ident(name, _) = &a.value else {
-                unreachable!()
-            };
+        let unknown = style.attrs.iter().find_map(|a| match &a.value {
+            Expr::Ident(name, span) if !params.contains(name) => Some((a, name, *span)),
+            _ => None,
+        });
+        if let Some((a, name, span)) = unknown {
+            if !is_timeline(a) {
+                let listed: Vec<_> = (style.params.iter())
+                    .map(|p| format!("`{}`", p.name))
+                    .collect();
+                let takes = if listed.is_empty() {
+                    ", which takes no parameters".to_owned()
+                } else {
+                    format!(": a bare name here is a parameter ({})", listed.join(", "))
+                };
+                return Err(SyntaxError {
+                    id: "type-unknown-name",
+                    message: format!(
+                        "unknown name `{name}` in `style {}`{takes}; a CSS keyword is quoted, as in `display=\"flex\"`",
+                        style.name
+                    ),
+                    span,
+                });
+            }
             return Err(SyntaxError {
                 id: "contract-timeline-unknown",
                 message: format!(

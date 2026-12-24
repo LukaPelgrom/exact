@@ -246,10 +246,7 @@ impl Entry {
                 }
             },
             declare: |r, #[cfg(not(exact_baked_shaders))] shader| {
-                match E::STEPS {
-                    Some(_) => r.named_look::<E>(E::NAME),
-                    None => r.look::<E>(),
-                }
+                r.named_look::<E>(E::NAME);
                 #[cfg(not(exact_baked_shaders))]
                 shader.include::<E>();
             },

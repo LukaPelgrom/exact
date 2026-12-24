@@ -291,8 +291,10 @@ fn extend_written(
                 }
                 let mutation = &plan.mutations[mid as usize];
                 written.slots.insert(mutation.slot.0);
-                if let Some(then) = mutation.then.filter(|a| written.actions.insert(a.0)) {
-                    pending.push(then.0);
+                for id in plan.mutation_arms(mid as usize) {
+                    if written.actions.insert(id.0) {
+                        pending.push(id.0);
+                    }
                 }
             }
         }

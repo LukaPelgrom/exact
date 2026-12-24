@@ -316,6 +316,11 @@ fn extract_node(
             }))
         }
         Node::WithStyle { body, span: wspan, .. } => extract_nodes(body, *wspan, templates),
+        Node::Each { .. } if node.is_keyed_use() => err(
+            "lower-a11y-merge-dynamic-list",
+            "To label a parent of a call with `key=`, replace `a11y-merge=true` with an explicit `aria-label=`.",
+            node.span(),
+        ),
         Node::Each { span: espan, .. } => err(
             "lower-a11y-merge-dynamic-list",
             "`a11y-merge=true` cannot merge across a `for` loop: provide an explicit `aria-label=` instead",

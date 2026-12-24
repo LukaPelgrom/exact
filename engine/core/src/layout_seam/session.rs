@@ -773,7 +773,7 @@ impl CoreSession {
         Ok(())
     }
 
-    /// UIKit can show a raw value. AppKit always presents a menu item.
+    /// UIKit shows an option’s value when it has no label.
     #[cfg(all(exact_select_control, not(exact_host_appkit)))]
     pub(crate) fn reserve_select_value(
         &mut self,
@@ -787,7 +787,7 @@ impl CoreSession {
             return Ok(());
         };
         let parent = row.parent.and_then(|p| self.layout.rows.get(p));
-        if row.kind != LayoutKind::Select && !parent.is_some_and(|p| p.kind == LayoutKind::Select) {
+        if !parent.is_some_and(|p| p.kind == LayoutKind::Select) {
             return Ok(());
         }
         if let Some(driver) = self.layout_links.driver.as_mut() {

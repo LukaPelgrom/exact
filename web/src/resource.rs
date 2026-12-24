@@ -994,7 +994,7 @@ impl<'a> NodeContext<'a> {
                     .view_functions
                     .hoist_action(plan, &action_scope, &h, body)?;
                 body = crate::expr::event_arguments(plan, census, &action_scope, &h, &site, body);
-                let mut turn = format!("turn(({mode_arg})=>{{{body}}})");
+                let mut turn = crate::routes::slide::handler(plan, &h, mode_arg, &body, link);
                 if census.data_regions && link {
                     turn = format!("/*split-blur{{*/if(/*}}split-blur*/{turn}/*split-blur{{*/==='Deferred'&&{})e.preventDefault();/*}}split-blur*/", plain_link(plan));
                 }

@@ -22,8 +22,8 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 const MAX_DERIVE_DEPTH: usize = 100;
 const MAX_DERIVE_NODES: usize = 4_096;
 
-/// The derives reachable from `c`'s view, states, or actions, each with
-/// its resolved expression. Dependencies also remain available to lowering
+/// Resolve derives reachable from reads outside the derive declarations.
+/// Dependencies also remain available to lowering
 /// as shared bodies when nothing outside another derive reads them.
 pub fn resolved_derives(c: &Component) -> Result<Vec<(&Binding, Expr)>, SyntaxError> {
     let mut indices = HashMap::with_capacity(c.derives.len());
@@ -890,6 +890,11 @@ fn read_outside_derives<'c>(
     }
     for a in &c.actions {
         stmt_reads(&a.body, &mut out);
+    }
+    for task in &c.tasks {
+        for expr in task.gate.iter().chain(&task.key).chain([&task.timer.0]) {
+            expr_reads(expr, &mut out);
+        }
     }
     for r in &c.resources {
         for name in r.request_reads() {

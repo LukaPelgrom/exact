@@ -539,6 +539,39 @@ internal fun testNativeViewAndVideoGeometryProjectionParity() {
         occScene.coveredByLaterSibling(2, 0f, 0f, 100f, 100f, strictOpaqueUnrounded = true, requirePointerOpaque = true),
         "fully opaque unrounded pointer-auto overlay hides covered native view",
     )
+    val panel = occScene.nodes[1]!!
+    occScene.nodes[2]!!.kind = KIND_VIDEO
+    fun checkCover(node: SceneNode, alpha: Float, phase: String, plain: Boolean, strict: Boolean = plain) {
+        val fade = GestureController.TransformState().apply { opacityOverride = alpha }
+        for (cache in listOf(null, OcclusionSyncCache())) {
+            val label = "$phase at $alpha toward ${node.opacity}, cached=${cache != null}"
+            fun covered(strict: Boolean, ax: Boolean = false) = occScene.coveredByLaterSibling(
+                2, 0f, 0f, 100f, 100f, { if (it == node.id) fade else null },
+                forAccessibility = ax, strictOpaqueUnrounded = strict, cache = cache,
+            )
+            requireHybridEquals(plain, covered(false), "plain $label")
+            requireHybridEquals(strict, covered(true), "strict $label")
+            if (node === cover) requireHybridEquals(cover.opacity == 1f, covered(false, true), "accessibility $label")
+        }
+    }
+    for (target in listOf(1f, 0f)) {
+        panel.opacity = target
+        checkCover(panel, 1f - target, "panel first frame", true)
+        checkCover(panel, 1f - target, "panel delay", true)
+        checkCover(panel, 0.5f, "panel midpoint", true)
+        checkCover(panel, target, "panel end", target > 0f)
+        checkCover(panel, Float.NaN, "panel settled", target > 0f)
+        panel.opacity = 1f
+        cover.opacity = target
+        for (alpha in listOf(0f, 0.5f, 0.995f, 1f)) {
+            checkCover(cover, alpha, "sibling", alpha == 1f)
+        }
+        cover.opacity = 1f
+    }
+    panel.opacity = 0.5f
+    checkCover(panel, Float.NaN, "static panel", plain = false, strict = true)
+    panel.opacity = 1f
+    occScene.nodes[2]!!.kind = KIND_NATIVE_VIEW
     cover.textFlags = 32 // pointer-events: none
     requireHybridEquals(
         false,
@@ -604,6 +637,40 @@ internal fun testFieldPlacement() = with(NestedField()) {
         field.parentId = 0
         check(resolve(scene, field, 0, 2.5f))
         check(port == 0 && left == 0f && top == 0f && right == field.width && bottom == field.height)
+    }
+}
+
+internal fun testSlidingField() = with(NestedField()) {
+    outer.flags = 0
+    inner.flags = 0
+    val target = ByteBuffer.allocate(37).order(ByteOrder.LITTLE_ENDIAN).apply {
+        putInt(0x45585446).put(0).putInt(0).putInt(1)
+        putInt(inner.id).putFloat(20f).putFloat(40f).putFloat(100f).putFloat(0f).putFloat(0f)
+        flip()
+    }
+    scene.transforms.applyTail(target, scene)
+    inner.width = 100f
+    inner.height = 60f
+    field.x = 12f
+    field.y = 8f
+    field.width = 32f
+    field.height = 20f
+    val sample = GestureController.TransformState()
+    with(FieldPlacement()) {
+        for (progress in listOf(0f, 0.5f, 1f)) {
+            sample.tx = (progress - 1f) * 120f
+            sample.ty = (progress - 1f) * 40f
+            check(resolve(scene, field, 0, 2f) { if (it == inner.id) sample else null })
+            requireHybridEquals(12f + progress * 120f, x, "field x at $progress")
+            requireHybridEquals(8f + progress * 40f, y, "field y at $progress")
+        }
+        outer.flags = FLAG_SCROLLS
+        outer.width = 160f
+        outer.height = 64f
+        sample.scale = 0.5f
+        check(resolve(scene, field, 0, 2f) { if (it == inner.id) sample else null })
+        check(x == 151f && y == 59f && scale == 0.5f)
+        check(port == outer.id && portScale == scale && right == 18f && bottom == 10f)
     }
 }
 

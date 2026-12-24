@@ -32,7 +32,7 @@ const cases={
 
 const helpers="const a=document.querySelector('[data-testid=a]');globalThis.read=()=>out.push(a.textContent);globalThis.press=id=>document.querySelector(`[data-testid=${id}]`).click();globalThis.retire=()=>{dispatchEvent(new PageTransitionEvent('pagehide'));document.body.remove();};";
 
-for(const [name,[def,steps,expected]] of Object.entries(cases))test(`shared component tasks match inline execution in Chrome: ${name}`,async()=>{
+async function withClock(check) {
   const dir=mkdtempSync(resolve(tmpdir(),'exact-component-timers-'));let browser,server,html='';
   try{
     const build=(name,source)=>{const at=resolve(dir,name);mkdirSync(at);writeFileSync(resolve(at,'app.json'),app);writeFileSync(resolve(at,'app.contract'),source);
@@ -40,20 +40,43 @@ for(const [name,[def,steps,expected]] of Object.entries(cases))test(`shared comp
       expect(out.exitCode,out.stdout.toString()+out.stderr.toString()).toBe(0);return readFileSync(resolve(at,'site/index.html'),'utf8');};
     server=Bun.serve({hostname:'127.0.0.1',port:0,fetch:()=>new Response(html,{headers:{'content-type':'text/html'}})});
     browser=await cdpBrowser();
-    const run=async(page,steps)=>{html=page;const {targetId,sessionId}=await browser.page();const call=(m,p)=>browser.cdp.send(m,p,sessionId);
+    const run=async(page,steps,id="a")=>{html=page;const {targetId,sessionId}=await browser.page();const call=(m,p)=>browser.cdp.send(m,p,sessionId);
       const evaluate=async expression=>{const r=await call('Runtime.evaluate',{expression:'if(self.clockError) throw self.clockError; '+expression,returnByValue:true});if(r.exceptionDetails)throw Error(JSON.stringify(r.exceptionDetails));return r.result.value;};
       try{await call('Page.enable');await call('Page.addScriptToEvaluateOnNewDocument',{source:injected});await call('Page.navigate',{url:server.url.href});
-        await fixtureReady({evaluate},'component timers',"!!document.querySelector('[data-testid=a]')");
+        await fixtureReady({evaluate},'component timers',`!!document.querySelector('[data-testid=${id}]')`);
         return await evaluate(`globalThis.out=[];${helpers}${steps.join(';')};JSON.stringify(out)`);
       }finally{await browser.cdp.send('Target.closeTarget',{targetId});}};
+    await check(build,run);
+  }finally{await browser?.close();server?.stop(true);rmSync(dir,{recursive:true,force:true});}
+}
+
+for(const [name,[def,steps,expected]] of Object.entries(cases))test(`shared component tasks match inline execution in Chrome: ${name}`,()=>withClock(async(build,run)=>{
     const shared=build(name+'-shared',page(def,['a','b'])),inline=build(name+'-inline',page(def,['a']));
     expect(shared,name+': two uses share the def').toContain('function _c0(');
     expect(inline,name+': one use inlines the def').not.toContain('function _c0(');
     const traces=[await run(shared,steps),await run(inline,steps)];
     expect(traces[0],name+': shared and inline differ').toBe(traces[1]);
     expect(traces[1],name).toBe(expected);
-  }finally{await browser?.close();server?.stop(true);rmSync(dir,{recursive:true,force:true});}
-},120000);
+}),120000);
+
+test('a keyed card owns its hint deadline in Chrome',()=>withClock(async(build,run)=>{
+  const source=readFileSync(resolve(root,'contract/cli/tests/compiled_components/keyed_card.contract'),'utf8');
+  const html=build('card',source);
+  const trace=await run(html,[
+    "const hint=()=>out.push(document.querySelector('[data-testid=hint]').textContent)",
+    'advance(1000)','press("switch")',
+    'advance(2000)','press("switch")',
+    'advance(3000)','hint()','press("edit")','hint()',
+    'advance(4000)','press("invalid")','hint()',
+    'advance(4999)','hint()',
+    'advance(5000)','hint()','press("switch")','hint()',
+    'advance(8000)','hint()',
+  ],'hint');
+  expect(JSON.parse(trace)).toEqual([
+    'first Hidden','second Hidden','second Hidden','second Hidden',
+    'second A','second Hidden','second B',
+  ]);
+}),120000);
 
 // The first script of a page rendered for each request keeps a row until one of its inputs changes.
 // The inputs of a shared component's rows include the props, actions and children it receives.

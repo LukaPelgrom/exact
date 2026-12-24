@@ -108,7 +108,7 @@ pub(super) fn single_test_reload(app: &Path, items: &str, build: crate::cli::App
 "#;
     std::fs::write(app.join("app.test.contract"), reload).unwrap();
     let tests = parse(app, reload, mode).unwrap();
-    let plan = crate::startup::ordinary(app, mode).unwrap();
+    let plan = crate::startup::suite_source(app, mode).unwrap();
     let mut uncached = SuitePlan::new(plan, true, Some(build));
     uncached.build.cache = None;
     let (at, error) = TestApp {
@@ -329,4 +329,82 @@ test "unknown name":
     assert_eq!(launch.lost.as_deref(), Some("Nothing ran."));
     assert!(launch.actual.is_none());
     assert_eq!(out.findings[3].lost.as_deref(), Some("The test failed."));
+}
+
+fn notes_app() -> Dir {
+    let dir = Dir::fresh().unwrap();
+    std::fs::write(
+        dir.0.join("app.json"),
+        r#"{"app":{"id":"dev.exact.notes","name":"Notes"}}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        dir.0.join("app.contract"),
+        r#"type Note = { id: string, title: string }
+collection notes: Note key id origin:
+  order (id)
+component Notes:
+  action add:
+    write added = notes.add(Note(title="Saved"))
+  derive ready = current(notes) && !pending(added)
+  view:
+    column:
+      text "Notes" user-select="text" testId="heading"
+      button "Add" press=add testId="add"
+      list virtualized=true height=200 estimated-item-height=40:
+        for n in notes:
+          text n.title testId=n.title
+"#,
+    )
+    .unwrap();
+    dir
+}
+
+#[test]
+fn collection_tests_mount_selectable_text() {
+    let dir = notes_app();
+    std::fs::write(
+        dir.0.join("app.test.contract"),
+        r#"test "read the heading":
+  expect text "heading" == "Notes"
+"#,
+    )
+    .unwrap();
+    let outcome = exact_test(&dir.0, "app.test.contract");
+    assert_eq!(outcome.text, "1 tests, 0 failed", "{:?}", outcome.findings);
+}
+
+#[test]
+fn collection_cases_and_reloads_share_the_compilation() {
+    let dir = notes_app();
+    let tests = contract::tests(
+        r#"test "a reload keeps the note":
+  clock until state ready == true within 10000
+  tap "add"
+  clock until state ready == true within 10000
+  expect text "Saved" == "Saved"
+  reload
+  clock until state ready == true within 10000
+  expect text "Saved" == "Saved"
+test "a new case starts empty":
+  clock until state ready == true within 10000
+  expect tree missing "Saved"
+"#,
+    )
+    .unwrap();
+    let plan = crate::startup::suite_source(&dir.0, CompileMode::Authored).unwrap();
+    std::fs::write(dir.0.join("app.contract"), "invalid").unwrap();
+    let suite = SuitePlan::new(plan, true, None);
+    let carrier = crate::built_carrier();
+    let app = TestApp {
+        suite: Some(&suite),
+        ..TestApp::new(&dir.0, &carrier)
+    };
+    for test in tests {
+        let (run, _) = app.authored(&test).unwrap();
+        assert!(
+            run.failures.is_empty() && run.assertions.is_empty() && run.unknown.is_none(),
+            "{run:?}"
+        );
+    }
 }

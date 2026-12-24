@@ -1172,7 +1172,7 @@ pub fn expand_path<'a>(
                         "`path()` expects a string, number, or `Id<T>`, given `{arg_ty}`"
                     ),
                     _ => format!(
-                        "`path(\"{name}\", ...)` parameter `:{param_name}` expects `{kind:?}`, given `{arg_ty}`"
+                        "`path(\"{name}\", ...)` parameter `:{param_name}` expects `{kind}`, given `{arg_ty}`"
                     ),
                 };
                 return err("type-argument", message, arg.span());
@@ -1225,7 +1225,7 @@ pub fn expand_path<'a>(
                     return err(
                         "type-argument",
                         format!(
-                            "`path(\"{}\", ...)` query parameter `{qname}` expects `{declared_kind:?}`, given `{arg_ty}`",
+                            "`path(\"{}\", ...)` query parameter `{qname}` expects `{declared_kind}`, given `{arg_ty}`",
                             route.name
                         ),
                         qval.span(),

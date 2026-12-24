@@ -441,7 +441,7 @@ object PlainStubParityTest {
         check(hitTestScene(s, 0, { null }, 150f, 30f).pressableId == 4) { "plain stub hitTest hits button" }
         check(CanvasAccessibility.hitVirtualAt(s, 150f, 30f, 200f, 200f) == 4) { "plain stub TalkBack hitVirtualAt hits button" }
         check(CanvasAccessibility.hitVirtualAt(s, 50f, 50f, 200f, 200f) == View.NO_ID) { "plain stub TalkBack hitVirtualAt returns NO_ID on non-exposable box" }
-        // Plain stub build preserves baseline zero-size occlusion stop and baseline opaque-child check.
+        // Plain stub build preserves baseline zero-size occlusion stop.
         val sZero = SceneState()
         sZero.nodes[1] = SceneNode(1).apply {
             kind = KIND_BOX
@@ -491,10 +491,9 @@ object PlainStubParityTest {
             nodes[11] = opaqueChild
             roots = intArrayOf(10)
         }
-        val movedGt = GestureController.TransformState().apply { tx = 40f }
-        check(isNodeOccludedByOpaqueChild(sOcc, parentBox, false, 0, false) { if (it == 11) movedGt else null }) {
-            "plain stub build keeps baseline opaque-child check"
-        }
+        check(isNodeOccludedByOpaqueChild(sOcc, parentBox, false, 0, false) {
+            error("plain canvas requested a child transform")
+        })
         println("PlainStubParityTest passed")
     }
 }
@@ -608,7 +607,7 @@ object PlainStubParityTest {
         for name in [
             "CaretBinding.class",
             "CaretHint.class",
-            "GestureController$ScaleSlot.class",
+            "GestureController$StyleSlot.class",
             "StatusHost.class",
             "StatusProjection.class",
             "ShadowHost.class",
@@ -625,12 +624,33 @@ object PlainStubParityTest {
             "PageNative.class",
             "MotionNative.class",
             "MotionActivity.class",
+            "ExactDocumentActivity.class",
         ] {
             assert_eq!(host.join(name).exists(), selected, "{name} in {classes:?}");
         }
         let fields = fs::read(host.join("ExactFieldHost.class")).unwrap();
         let sync = b"syncCaret";
         assert_eq!(fields.windows(sync.len()).any(|w| w == sync), selected);
+        let launcher = run_checked(
+            jdk.command("javap")
+                .args(["-p", "-c"])
+                .arg(host.join("ExactWindowLauncherKt.class")),
+            "javap ExactWindowLauncherKt",
+        );
+        let target = if selected {
+            "ExactDocumentActivity"
+        } else {
+            "ExactActivity"
+        };
+        let (class, _) = launcher
+            .lines()
+            .zip(launcher.lines().skip(1))
+            .find(|(_, call)| call.contains("Method android/content/Intent.\"<init>\""))
+            .expect("secondary window Intent constructor");
+        assert!(
+            class.ends_with(&format!("// class exact/android/{target}")),
+            "{class}"
+        );
         // Source maps name the inline stub even when no instruction calls it.
         let activity = run_checked(
             jdk.command("javap")
@@ -685,6 +705,7 @@ object PlainStubParityTest {
         "exact/android/ExactWallClockStubKt.class",
         "exact/android/LinkRoleStubKt.class",
         "exact/android/ExactPageStubKt.class",
+        "exact/android/ExactDocumentActivityStubKt.class",
         "exact/android/MotionPreferenceStubKt.class",
         "exact/android/GrowingFieldStubKt.class",
     ] {
@@ -764,6 +785,8 @@ object PlainStubParityTest {
             "javap on the listener-free host",
         );
         for helper in [
+            "GestureController.setOnTransformUpdated",
+            "ExactFieldHost.syncTransforms",
             "beginSnap",
             "cancelSnapSettle",
             "OverScroller.forceFinished",
@@ -836,7 +859,12 @@ object PlainStubParityTest {
     // deleted to prove plain video apps keep full parity and zero native-view runtime dependencies.
     let mut stub_video_kt: Vec<PathBuf> = stub_kt
         .iter()
-        .filter(|p| p.file_name().and_then(|s| s.to_str()) != Some("ExactVideoHostStub.kt"))
+        .filter(|p| {
+            !p.ends_with("ExactVideoHostStub.kt")
+                && !p.ends_with("GestureControllerStub.kt")
+                && !p.ends_with("ExactTransformsStub.kt")
+                && !p.ends_with("MaterialBackdropStub.kt")
+        })
         .cloned()
         .collect();
     stub_video_kt.push(
@@ -847,6 +875,9 @@ object PlainStubParityTest {
     stub_video_kt
         .push(root.join("android/hybrid/app/src/main/java/exact/android/video/ExactVideoHost.kt"));
     stub_video_kt.push(java.join("images/AppFiles.kt"));
+    stub_video_kt.push(java.join("GestureController.kt"));
+    stub_video_kt.push(java.join("transforms/ExactTransforms.kt"));
+    stub_video_kt.push(java.join("glass/MaterialBackdrop.kt"));
     stub_video_kt.push(root.join("android/hybrid/tests/jvm/VideoCanvasTest.kt"));
     stub_video_kt.sort();
     run_checked(
@@ -866,7 +897,6 @@ object PlainStubParityTest {
     fs::remove_file(stub_video_classes.join("exact/android/SceneOverflowStubKt.class")).unwrap();
     fs::remove_file(stub_video_classes.join("exact/android/ChildOrderStubKt.class")).unwrap();
     fs::remove_file(stub_video_classes.join("exact/android/ProgressStubKt.class")).unwrap();
-    fs::remove_file(stub_video_classes.join("exact/android/MaterialBackdropStubKt.class")).unwrap();
     fs::remove_file(stub_video_classes.join("exact/android/FieldCommandsStubKt.class")).unwrap();
     fs::remove_file(stub_video_classes.join("exact/android/SceneCommandsKt.class")).unwrap();
     fs::remove_file(stub_video_classes.join("exact/android/LayoutPanStubKt.class")).unwrap();
@@ -882,6 +912,16 @@ object PlainStubParityTest {
     if stub_video_growing_facade.exists() {
         fs::remove_file(&stub_video_growing_facade).unwrap();
     }
+    let playback_cp =
+        std::env::join_paths([&gesture_classes, &stub_video_classes, &android_jar, &stdlib])
+            .unwrap();
+    run_checked(
+        jdk.command("java")
+            .arg("-cp")
+            .arg(playback_cp)
+            .arg("exact.android.CanvasHandoffTest$StylePlayback"),
+        "java StylePlayback with video and no native views",
+    );
     let stub_video_run_cp = std::env::join_paths([
         &stub_android_classes,
         &stub_video_classes,

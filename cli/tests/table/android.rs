@@ -295,15 +295,17 @@ fn check_and_build_locate_unplayed_transitions_and_patterned_borders() {
   view:
     column:
       button "Flip" press=flip
-      view translate=(on ? "240px 0px" : "0px 0px") transition="translate 3000ms linear"
-      view opacity=(on ? 0.1 : 1) transition="opacity 3000ms linear"
+      view gesture="pan" translate=(on ? "240px 0px" : "0px 0px") transition="translate 3000ms linear"
+      view gesture="pan" opacity=(on ? 0.1 : 1) transition="opacity 3000ms linear"
       view border-width=3 border-style="dashed" border-color="#ffffff"
       view scale=1.25 transition="scale 150ms ease"
-      view transition="scale 150ms ease, opacity 1s linear"
+      view gesture="pan" transition="scale 150ms ease, opacity 1s linear"
       view border-top-style=(on ? "dotted" : "solid") border-top-color="#ffffff"
       view border="1px solid #ffffff"
       view border-left="1px dashed #ffffff"
       text "Turn" rotate=(on ? "180deg" : "0deg") transition="rotate 200ms ease"
+      view transform-origin="top left" scale=(on ? 1.2 : 1) transition="translate 300ms"
+      view transform-origin="left top" scale=1.25 transition="scale 200ms, translate 300ms"
 "##;
     let files = [("app.contract", source.as_bytes())];
     for command in [
@@ -326,7 +328,7 @@ fn check_and_build_locate_unplayed_transitions_and_patterned_borders() {
         };
         check(
             "host.android.transition.translate",
-            &[8],
+            &[8, 17, 18],
             "transition",
             "translate",
         );
@@ -354,12 +356,13 @@ fn check_and_build_locate_unplayed_transitions_and_patterned_borders() {
 }
 
 #[test]
-fn immediate_changes_and_scale_timing_pass() {
+fn immediate_changes_and_played_timings_pass() {
     let source = br##"component App:
   state on = false
   view:
     column:
       view translate=(on ? "240px 0px" : "0px 0px") opacity=(on ? 0.1 : 1)
+      view translate=(on ? "50% 0px" : "0px 0px") opacity=(on ? 0.1 : 1) transition="opacity 1s, translate -exact-spring()"
       view scale=1.25 transition="scale 150ms ease" -exact-layout-transition="200ms linear"
       view transition="opacity 1s, opacity 0s, translate 0s"
       text "Turn" rotate=(on ? "180deg" : "0deg") transition="rotate 1s, rotate 0s"

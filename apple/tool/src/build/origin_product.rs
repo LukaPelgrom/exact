@@ -160,6 +160,7 @@ pub(super) fn product_archive(
                 archive: selected,
                 origin,
                 button_hints: hooks.button_hints,
+                live_options: hooks.live_options,
             }),
             development,
         ),

@@ -470,7 +470,7 @@ pub(crate) fn request_mount(template: &str, plan: &Plan) -> Checked<String> {
 fn reads_failure(plan: &Plan) -> bool {
     use exact_plan::Opcode::{FailureMoreResource, FailureMutation, FailureResource};
     let readers = [FailureResource, FailureMutation, FailureMoreResource];
-    let mut reads = false;
+    let mut reads = !plan.mutation_failures.is_empty();
     plan.each_code(&mut |body| {
         reads = reads
             || exact_plan::bytecode::instructions(&plan.code_at(body))
@@ -523,7 +523,8 @@ pub(crate) fn read_only(plan: &Plan) -> bool {
 }
 
 fn retry_turn(plan: &Plan) -> bool {
-    !plan.resource_pages.is_empty()
+    !plan.mutation_failures.is_empty()
+        || !plan.resource_pages.is_empty()
         || (plan.facts.covered_regions.get() && !plan.fetches.is_empty())
 }
 
@@ -637,7 +638,8 @@ pub(crate) fn wire(
     let extended = extended(plan);
     // A recovery turn can close a dependent read. Reconcile its request
     // even when the decoder needs the extended type checks.
-    let reuse = !extended
+    let reuse = !plan.mutation_failures.is_empty()
+        || !extended
         || request_helpers(plan)
         || keyed(plan)
         || !plan.resource_pages.is_empty()
@@ -971,7 +973,10 @@ pub(crate) fn request(plan: &Plan, f: &exact_plan::FetchesRow) -> Checked<String
     let mut url = template(plan.str(f.url), &names, true)?;
     if plan.str(f.origin) == exact_plan::Plan::SERVING_ORIGIN {
         // Resolve against the document origin even when markup supplies a different base URL.
-        url = format!("((path)=>{{const origin=globalThis.origin;if(!origin?.startsWith('https://')&&!origin?.startsWith('http://'))throw Error({});return new URL(origin+path).href}})({url})",quote(exact_plan::Plan::MISSING_SERVING_ORIGIN));
+        let message = quote(exact_plan::Plan::MISSING_SERVING_ORIGIN);
+        // A routed send can share the formatter defined in the early request script.
+        let cause = pick(!plan.mutation_failures.is_empty(), ",{cause:'refused'}");
+        url = format!("((path)=>{{const origin=globalThis.origin;if(!origin?.startsWith('https://')&&!origin?.startsWith('http://'))throw Error({message}{cause});return new URL(origin+path).href}})({url})");
     }
     Ok(format!(
         "args=>({{method:{},url:{url},body:{body},headers:$headers([{headers}])}})",

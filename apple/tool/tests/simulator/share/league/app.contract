@@ -1,0 +1,7 @@
+routes nav:
+  home "/"
+  share "/share"
+component App:
+  view:
+    main:
+      text (top(nav).name == "share" ? searchParam(top(nav), "text") : "Home")

@@ -15,6 +15,7 @@ import { dialogHints, followingHints, pointerHints, pointerPolicies, shortcutHin
 import { componentPercent, functionIcons, imageAlternatives, symbolTests } from './support/component-values.mjs';
 import { numericStyles } from './support/numeric-styles.mjs';
 import { registerPublications } from './support/publications.mjs';
+import { routeSlides } from './routes/slide.mjs';
 import { registerSiblingPaths } from './support/sibling-paths.mjs';
 import { unmatchedLinks } from './support/unmatched-links.mjs';
 import { registerTileReorder } from './support/tile-reorder.mjs';
@@ -219,6 +220,7 @@ component App:
 const read = (page, id) => page.getByTestId(id).textContent();
 
 registerPublications(build, visit, read, cli);
+routeSlides(build, visit, cli);
 registerSiblingPaths(build, visit, cli);
 unmatchedLinks(build, visit, read);
 registerTileReorder(build, visit, cli);

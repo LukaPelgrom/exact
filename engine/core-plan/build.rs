@@ -179,6 +179,7 @@ fn binding_index(out: &mut String, keys: &[String], kind: &str, rows: &[(u16, &s
 }
 
 fn main() {
+    println!("cargo:rustc-check-cfg=cfg(exact_live_options)");
     println!("cargo:rustc-check-cfg=cfg(exact_localized)");
     if env::var_os("CARGO_CFG_EXACT_CORE_PRODUCT").is_none() {
         println!("cargo:rustc-cfg=exact_localized");
@@ -222,6 +223,7 @@ fn main() {
     println!("cargo:rustc-check-cfg=cfg(exact_mac_export_check)");
     println!("cargo:rustc-check-cfg=cfg(exact_button_metrics)");
     println!("cargo:rustc-check-cfg=cfg(exact_core_product)");
+    println!("cargo:rustc-check-cfg=cfg(exact_core_dynamic)");
     println!("cargo:rustc-check-cfg=cfg(exact_field_length)");
     println!("cargo:rustc-check-cfg=cfg(exact_mac_table)");
     println!("cargo:rustc-check-cfg=cfg(exact_mac_type_select)");

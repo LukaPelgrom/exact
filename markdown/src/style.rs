@@ -160,7 +160,9 @@ fn touches(reveal: &Option<B>, construct: &B) -> bool {
 #[derive(Default)]
 struct FlattenScratch {
     events: Vec<(usize, i8, usize)>,
-    open: Vec<usize>,
+    /// Open marks with a target. A label nests at most `MAX_LABEL_DEPTH` deep,
+    /// so they stay few however deep emphasis nests.
+    links: Vec<usize>,
 }
 
 /// Marks into sorted spans that never overlap: flags joined, the innermost
@@ -205,21 +207,19 @@ fn flatten(
         scratch.events.push((h.end, -1, usize::MAX));
     }
     scratch.events.sort_unstable();
-    scratch.open.clear();
+    scratch.links.clear();
+    // How many open marks carry each flag bit, and the bits any of them carries.
+    let mut counts = [0usize; u8::BITS as usize];
+    let mut flags = 0u8;
     let mut covered = 0usize;
     let mut at = 0usize;
     for &(pos, delta, mark) in &scratch.events {
-        if pos > at && !scratch.open.is_empty() && covered == 0 {
-            let mut flags = 0u8;
-            let mut best: Option<&Mark> = None;
-            for &m in &scratch.open {
-                let m = &marks[m];
-                flags |= m.flags;
-                if m.href.is_some() && best.is_none_or(|b| m.range.len() < b.range.len()) {
-                    best = Some(m);
-                }
-            }
-            let href = best
+        if pos > at && flags != 0 && covered == 0 {
+            let href = scratch
+                .links
+                .iter()
+                .map(|&m| &marks[m])
+                .min_by_key(|m| m.range.len())
                 .and_then(|m| m.href.as_ref())
                 .map_or("", |h| h.as_str(source));
             match spans.last_mut() {
@@ -232,10 +232,22 @@ fn flatten(
         at = pos.max(at);
         if mark == usize::MAX {
             covered = (covered as isize + delta as isize) as usize;
-        } else if delta > 0 {
-            scratch.open.push(mark);
-        } else if let Some(i) = scratch.open.iter().position(|&m| m == mark) {
-            scratch.open.swap_remove(i);
+            continue;
+        }
+        let m = &marks[mark];
+        let mut bits = m.flags;
+        while bits != 0 {
+            let bit = bits.trailing_zeros() as usize;
+            bits &= bits - 1;
+            counts[bit] = counts[bit].wrapping_add_signed(delta as isize);
+            flags = flags & !(1 << bit) | u8::from(counts[bit] > 0) << bit;
+        }
+        if m.href.is_some() {
+            if delta > 0 {
+                scratch.links.push(mark);
+            } else {
+                scratch.links.retain(|&open| open != mark);
+            }
         }
     }
 }

@@ -1027,3 +1027,65 @@ component App:
     assert_eq!(origin.requests(), ["/metadata.json"]);
     journey.stop(&next);
 }
+
+#[test]
+#[ignore = "builds a standalone release and launches it twice on a Simulator"]
+fn fixed_select_refuses_an_update_that_mounts_options() {
+    let base = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+        - 120;
+    let keys = Keys::new();
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("app.contract");
+    // Both plans already need keyed regions. Only the menu's contents change.
+    let fixed = r#"component App:
+  state plans = ["free", "team"]
+  state plan = "team"
+  view:
+    column:
+      select bind=plan aria-label="Plan":
+        option "Team" value="team"
+      for id in plans key=id:
+        text id
+"#;
+    let update = fixed.replace(
+        r#"option "Team" value="team""#,
+        "for id in plans key=id:\n          option id value=id",
+    );
+    fs::write(&source, update).unwrap();
+    let successor = contract::compile_path(&source).unwrap().encode();
+    let release = keys.release(2, base + 20, &successor);
+    let origin = Origin::start(BTreeMap::from([release.blob.clone()]));
+    write_bootstrap(
+        dir.path(),
+        &keys.root(base),
+        &format!("http://127.0.0.1:{}/metadata.json", origin.port),
+        base,
+    );
+    fs::write(&source, fixed).unwrap();
+    let app = build::build_app_from(OPTIONS, "delivery-select", &source).unwrap();
+    let device = Simulator::fresh_named("delivery-select").unwrap();
+    device.install(&app).unwrap();
+    let mut journey = Journey {
+        device,
+        app,
+        evidence: dir.path().to_owned(),
+        launches: 0,
+    };
+    origin.serve(release.json());
+    let first = journey.launch();
+    assert!(
+        first.texts().iter().any(|text| text == "Team"),
+        "{}",
+        first.tree
+    );
+    journey.until("sequence 2 activated", 30, |r| sequence(&r["a"]) == Some(2));
+    journey.stop(&first);
+    origin.serve(Vec::new());
+    let second = journey.launch();
+    assert_eq!(second.texts(), first.texts(), "{}", second.tree);
+    assert_eq!(journey.record()["q"], 1);
+    journey.stop(&second);
+}

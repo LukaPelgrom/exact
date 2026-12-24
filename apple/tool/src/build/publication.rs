@@ -2,18 +2,15 @@
 use super::*;
 use exact_session_host::{BuildInput, BuildRecord};
 
-pub(super) fn check_extensions(manifest: &serde_json::Value) -> Result<()> {
-    let (key, kind) = if manifest.pointer("/widgets/0").is_some() {
-        ("widgets", "WidgetKit")
-    } else if manifest.get("share_target").is_some() {
-        ("share_target", "share")
-    } else {
-        return Ok(());
-    };
-    Err(Failure::check(format!(
-        "The iOS builder cannot package a {kind} extension (.appex). \
-         Remove `{key}` from app.json to build the app alone."
-    )))
+pub(super) fn check_extensions(
+    manifest: &serde_json::Value,
+    plan: &exact_plan::Plan,
+    standalone: bool,
+) -> Result<()> {
+    reject_if!(manifest.pointer("/widgets/0").is_some() => Failure::check(
+        "The iOS builder cannot package a WidgetKit extension (.appex). Remove `widgets` from app.json to build the app alone."
+    ));
+    share_target::check(manifest, plan, standalone).map_err(Failure::check)
 }
 
 /// Resolve the ID before linking because the Simulator reads its Keychain
@@ -375,14 +372,27 @@ pub fn outcome(product: &Product) -> Result<Outcome> {
     }
     for path in [
         product.bundle.join("hello.plan"),
-        product.bundle.with_file_name("entitlements.plist"),
         product.bundle.with_file_name(delivery::EXPRESSION_RECORD),
     ] {
         if path.exists() {
             outcome.artifacts.push(artifact(&path)?);
         }
     }
+    signing_artifacts(&mut outcome, product)?;
     Ok(outcome)
+}
+
+pub(super) fn signing_artifacts(outcome: &mut Outcome, product: &Product) -> Result<()> {
+    let app = product.bundle.with_file_name("entitlements.plist");
+    if app.exists() {
+        outcome.artifacts.push(artifact(&app)?);
+        if product.bundle.join(share_target::EXTENSION).is_dir() {
+            outcome
+                .artifacts
+                .push(artifact(&app.with_file_name("share-entitlements.plist"))?);
+        }
+    }
+    Ok(())
 }
 
 pub(super) fn stage_font_stacks(bundle: &Path, plan: &exact_plan::Plan) -> Result<()> {
@@ -455,6 +465,7 @@ pub(super) fn record_product(
             exact_apple_stamp::stamp::nested_code(&product.bundle).map_err(|e| e.message)?;
         fs::write(out.join("entitlements.plist"), entitlements.plist(false))?;
         receipt["signing_inputs"] = serde_json::to_value(exact_apple_stamp::stamp::SigningInputs {
+            extensions: share_target::signing_inputs(out, &entitlements)?,
             entitlements,
             nested_code,
         })
@@ -579,6 +590,7 @@ pub(super) fn check_executable_markers(
 pub(super) fn prepare_bundle(bundle: &Path) -> Result<()> {
     reject_if!(bundle.is_symlink() => "product bundle cannot be a symlink");
     if bundle.join("ExactModules.json").is_file()
+        || bundle.join("PlugIns").is_dir()
         || bundle.join("Frameworks").is_dir()
         || bundle.join("Assets.car").is_file()
     {

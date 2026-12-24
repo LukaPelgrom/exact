@@ -1,1 +1,9 @@
 # Each row counts errors by diagnostic ID and leading subject in each publication mode.
+
+# The Segments page reads each segment's frame. The web counts the segments and reads their edges
+# with env(), and does not list their frames yet.
+[[refusal]]
+id = "web.static-required"
+mechanism = "viewport.segments"
+release = 1
+development = 1

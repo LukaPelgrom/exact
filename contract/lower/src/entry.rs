@@ -191,7 +191,7 @@ pub fn lower_admitted(
     };
     lower_admitted_with_options(
         checked,
-        (root, manifest),
+        (Some(root), Some(manifest)),
         capture,
         profile,
         port,
@@ -208,7 +208,7 @@ pub fn lower_admitted(
 #[allow(clippy::too_many_arguments)]
 pub fn lower_admitted_with_options(
     checked: &Checked<'_>,
-    (root, manifest): (&Path, &serde_json::Value),
+    assets: (Option<&Path>, Option<&serde_json::Value>),
     capture: CaptureSites,
     profile: Profile,
     port: bool,
@@ -219,7 +219,6 @@ pub fn lower_admitted_with_options(
     capture_out: Option<&mut LowerCapture>,
 ) -> Result<(LoweredPlan, Option<Sites>), Vec<LowerError>> {
     check_no_typed_holes(checked.file)?;
-    let assets = (Some(root), Some(manifest));
     if port && !checked.file.collections().is_empty() {
         return lower_admitted_port(
             checked,

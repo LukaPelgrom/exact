@@ -910,7 +910,7 @@ impl ColorValue {
     /// `light-dark()` of two legacy colours; a reference is not valid inside
     /// one (LLP 1095 D1).
     pub(crate) fn parse_pair(text: &str) -> Option<ColorValue> {
-        let inner = text.trim().strip_prefix("light-dark(")?.strip_suffix(')')?;
+        let inner = light_dark_args(text.trim())?;
         let comma = top_level_comma(inner)?;
         Some(ColorValue::LightDark(
             Color::parse(&inner[..comma])?,
@@ -919,10 +919,7 @@ impl ColorValue {
     }
 }
 
-/// The comma between two colours, not one inside an `rgb()`.
-pub(crate) fn top_level_comma(inner: &str) -> Option<usize> {
-    exact_svg_parse::color::top_level_comma(inner)
-}
+pub(crate) use exact_svg_parse::color::{light_dark_args, top_level_comma};
 
 impl From<Color> for ColorValue {
     fn from(c: Color) -> ColorValue {

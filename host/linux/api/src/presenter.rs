@@ -9,6 +9,9 @@ use std::collections::BTreeMap;
 pub const VIDEO_REFUSAL: &str = "The Linux host has no video player.";
 
 pub(super) fn unsupported(plan: &Plan, missing: BTreeMap<String, usize>) -> String {
+    if missing.contains_key("select.options") {
+        return "Linux does not support changing options in a select (select.options). Use fixed options or put a button for each choice in a column.".into();
+    }
     if missing.contains_key("handlers.event.compositionend") {
         return "Linux cannot report compositionend. Use submit instead.".into();
     }
@@ -448,4 +451,14 @@ impl App {
             select(Provider::Reads, DataWindow::Reads)
         }
     }
+}
+
+#[test]
+fn changing_select_options_suggest_fixed_choices() {
+    let missing = [("select.options".to_owned(), 1)].into();
+    let error = unsupported(&Plan::default(), missing);
+    assert!(
+        error.contains("select.options") && error.contains("Use fixed options"),
+        "{error}"
+    );
 }

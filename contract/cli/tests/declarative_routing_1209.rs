@@ -335,3 +335,70 @@ style Still:
         );
     }
 }
+
+#[test]
+fn the_shell_empty_pane_and_both_pending_views_can_key_a_call() {
+    let src = r#"type Session = {
+  signedIn: bool,
+}
+source getSession() -> Session:
+  url "https://notes.example/session"
+routes nav shell=Frame pending=Waiting:
+  home "/" split Home width=240 minWidth=600 empty=Blank:
+    detail "/detail" Detail pending=Reading:
+      when canEnter else redirect login
+  login "/login" Login
+component App:
+  resource session = getSession() as shape Session else empty()
+  derive canEnter = session.signedIn
+  view:
+    main:
+      outlet
+component Frame:
+  slot
+  view:
+    column:
+      Header() key=1
+      children
+component Blank:
+  view:
+    column:
+      EmptyCard() key=2
+component Waiting:
+  view:
+    column:
+      Splash() key=3
+component Reading:
+  view:
+    column:
+      LoadCard() key=4
+component Home:
+  view:
+    text "Home"
+component Detail:
+  view:
+    text "Detail"
+component Login:
+  view:
+    text "Login"
+component Header:
+  view:
+    text "Header"
+component EmptyCard:
+  view:
+    text "EmptyCard"
+component Splash:
+  view:
+    text "Splash"
+component LoadCard:
+  view:
+    text "LoadCard"
+"#;
+    let plan = contract::compile(src).unwrap();
+    for name in ["Header", "EmptyCard", "Splash", "LoadCard"] {
+        assert!(
+            plan.component_defs.iter().any(|d| plan.str(d.name) == name),
+            "{name}"
+        );
+    }
+}

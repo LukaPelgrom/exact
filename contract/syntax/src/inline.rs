@@ -30,6 +30,7 @@ mod use_node;
 mod vnext;
 
 pub use derives::resolved_derives;
+use owned::Gate;
 pub use owned::{inlines_shared_calls, or_shared};
 pub use subst::subst_values;
 use subst::{renamed_locals, subst_expr, subst_stmts, Subst};
@@ -93,6 +94,8 @@ pub fn inline(file: &File) -> Result<Vec<Node>, SyntaxError> {
 pub struct Expanded {
     /// The root, with the children's declarations appended.
     pub root: Component,
+    /// Keyed tasks with props substituted for clock analysis. Only their definitions emit timers.
+    pub framed_tasks: Vec<crate::ast::Task>,
     /// At-read instance expressions available for sharing during lowering.
     pub thunks: Vec<Thunk>,
     /// For each of `root.states`, what owns it.
@@ -461,6 +464,7 @@ fn expand_once(
         injects: source.injects.clone(),
         provides: source.provides.clone(),
         slot: source.slot,
+        unnamed_slot: source.unnamed_slot,
         exposes: source.exposes.clone(),
         states: source.states.clone(),
         persist: source.persist.clone(),
@@ -550,6 +554,7 @@ fn expand_once(
         extra_resources: Vec::new(),
         extra_mutations: Vec::new(),
         extra_tasks: Vec::new(),
+        framed_tasks: Vec::new(),
         owned: Vec::new(),
         requests: BTreeMap::new(),
         visits: BTreeMap::new(),
@@ -617,6 +622,7 @@ fn expand_once(
     let errors = ctx.errors;
     let expanded = Expanded {
         root,
+        framed_tasks: ctx.framed_tasks,
         thunks: ctx.thunks,
         owners,
         instances: ctx.instances,
@@ -665,11 +671,8 @@ struct Ctx<'a> {
     fill: Option<Rc<Fill>>,
     /// The region arms enclosing the current site, outermost first.
     arms: Vec<Owner>,
-    /// Beside `arms`, what shows each arm, read in the root's scope: an
-    /// `if`'s condition or its negation, or a view `match` arm's pattern
-    /// ([`vnext::inline_match_arms`]). `None` for a row, an optional `match`
-    /// arm or a tab panel, whose showing no root expression states.
-    gates: Vec<Option<Expr>>,
+    /// One gate per enclosing arm, in the same order as `arms`.
+    gates: Vec<Gate>,
     /// A single enclosing loop can supply a keyed request's list and key.
     row: Option<Box<owned::Row>>,
     /// An enclosing list can omit a row while its key is still present.
@@ -700,6 +703,7 @@ struct Ctx<'a> {
     extra_mutations: Vec<MutationDecl>,
     /// Component-owned `task`s lifted into the root (`owned::lift_tasks`).
     extra_tasks: Vec<crate::ast::Task>,
+    framed_tasks: Vec<crate::ast::Task>,
     /// The component-owned resources among `extra_resources`.
     owned: Vec<OwnedRow>,
     /// `Expanded::requests`.
@@ -777,20 +781,14 @@ impl Ctx<'_> {
 
     /// Inline under arm `arm` of the region tagged `tag`, which `gate`
     /// shows: what a child used there declares, that arm's instance owns.
-    fn in_arm<T>(
-        &mut self,
-        tag: u32,
-        arm: u8,
-        gate: Option<Expr>,
-        f: impl FnOnce(&mut Self) -> T,
-    ) -> T {
+    fn in_arm<T>(&mut self, tag: u32, arm: u8, gate: Gate, f: impl FnOnce(&mut Self) -> T) -> T {
         self.push_arm(tag, arm, gate);
         let out = f(self);
         self.pop_arm();
         out
     }
 
-    fn push_arm(&mut self, tag: u32, arm: u8, gate: Option<Expr>) {
+    fn push_arm(&mut self, tag: u32, arm: u8, gate: Gate) {
         self.arms.push(Owner::Arm { tag, arm });
         self.gates.push(gate);
     }
@@ -883,13 +881,13 @@ fn inline_when(
         Some(false) => (&[], otherwise),
         None => (then, otherwise),
     };
-    ctx.push_arm(tag, 0, Some(cond.clone()));
+    ctx.push_arm(tag, 0, Gate::Shown(cond.clone()));
     let then = inline_nodes(then, subst, ctx);
     ctx.pop_arm();
     if let Some(prev) = prev_route {
         ctx.route_entry = prev;
     }
-    ctx.push_arm(tag, 1, Some(negated));
+    ctx.push_arm(tag, 1, Gate::Shown(negated));
     let otherwise = inline_nodes(otherwise, subst, ctx);
     ctx.pop_arm();
     out.push(Node::When {
@@ -913,8 +911,8 @@ fn inline_match(
     out: &mut Vec<Node>,
 ) -> Result<(), SyntaxError> {
     let tag = ctx.tag();
-    let body = ctx.in_arm(tag, 0, None, |ctx| inline_nodes(&some.1, subst, ctx));
-    let none = ctx.in_arm(tag, 1, None, |ctx| inline_nodes(none, subst, ctx));
+    let body = ctx.in_arm(tag, 0, Gate::Local, |ctx| inline_nodes(&some.1, subst, ctx));
+    let none = ctx.in_arm(tag, 1, Gate::Local, |ctx| inline_nodes(none, subst, ctx));
     out.push(Node::Match {
         tag,
         subject: subst_expr(subject, subst),
@@ -1011,25 +1009,7 @@ fn inline_nodes(
                 span,
                 ..
             } => inline_when(cond, then, otherwise, *span, subst, ctx, &mut out),
-            Node::Each {
-                var,
-                index,
-                list,
-                key,
-                body,
-                span,
-                ..
-            } => owned::inline_each(
-                var,
-                index.as_ref(),
-                list,
-                key,
-                body,
-                *span,
-                subst,
-                ctx,
-                &mut out,
-            ),
+            Node::Each { .. } => owned::inline_each(n, subst, ctx, &mut out),
             Node::Match {
                 subject,
                 some,

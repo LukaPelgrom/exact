@@ -4,7 +4,7 @@ use exact_kernel_style::StyleId;
 use exact_plan::{
     BindingsId, BindingsRow,
     EventKind::{Compositionend, Scrolldragstart},
-    Plan,
+    NodesId, Plan,
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -152,6 +152,115 @@ pub fn emit_apple_with_sites(
     });
     link_product::<true>(p, false, images, tier2, target, true, dev, gaps)
         .map(|(src, _, mask)| (src, mask))
+}
+
+pub(super) fn product_styles(
+    terminal_surface: bool,
+    literal_colours: bool,
+    host: AdmissionHost,
+) -> super::Links {
+    use super::{column_links, terminal, ANDROID_STYLES, APPKIT_LITERAL_COLOURS, BOUND_ROWS};
+    match (terminal_surface, literal_colours, host) {
+        (true, _, _) => terminal(),
+        // Computed choices use the parser directly. Give it the same column as the Android session.
+        (_, false, AdmissionHost::AndroidCanvas) => ANDROID_STYLES,
+        (_, false, _) => {
+            column_links::<BOUND_ROWS, true>(exact_kernel_style::style::metrics::column())
+        }
+        (_, true, AdmissionHost::AppKit) => APPKIT_LITERAL_COLOURS,
+        (_, true, AdmissionHost::UIKit) => DYNAMIC_LITERAL_COLOURS.in_column(StyleColumn::Web),
+        _ => DYNAMIC_LITERAL_COLOURS,
+    }
+}
+
+pub(super) fn math_source(d: &super::Declaration) -> Option<super::style::math::Source> {
+    if let super::Declaration::Set(super::StyleValue::Math(id)) = d {
+        Some(super::style::math::Source::Dimension(*id, None))
+    } else {
+        None
+    }
+}
+
+pub(super) fn named_reader(named: bool, lengths: bool, body: bool, scalar: bool) -> &'static str {
+    match (named, lengths, body) {
+        (true, true, _) => "named: Some(exact_core::style_ir::named::WITH_LENGTHS), ",
+        (false, true, _) => "named: Some(exact_core::style_ir::named::LENGTHS_ONLY), ",
+        (true, false, _) => "named: Some(exact_core_plan::NAMED_STYLES), ",
+        (false, false, true) => "named: Some(exact_core::style_ir::named::BODY_READERS), ",
+        _ if scalar => "",
+        _ => "named: None, ",
+    }
+}
+
+pub(super) fn style_choices(p: &Plan) -> u32 {
+    exact_core_plan::guard_calls(p)
+        | exact_core_plan::display_toggles(p)
+        | exact_core_plan::optional_displays(p)
+        | exact_core_plan::position_choices(p)
+}
+
+/// The styles reached by the plan's computed bindings, lowered before product link.
+pub fn linked_styles(p: &Plan) -> Option<String> {
+    super::style_entries::<true>(
+        p,
+        &exact_core_plan::bound_overflows(p).0,
+        &mut BTreeSet::new(),
+        exact_core_plan::unread_rows(p),
+        style_choices(p),
+        exact_core_plan::needs_offset_bases(&super::DYNAMIC.admit(p).ok()?.used),
+        false,
+        super::DYNAMIC,
+        AdmissionHost::CURRENT,
+        &mut Vec::new(),
+        |_, _, _| Some(()),
+    )
+    .map(|(styles, _)| styles)
+}
+
+/// Visit generated cases and selected reader keys before coalescing identical arms.
+/// A calculation is identified by its own operations. Table indices depend
+/// on which other declarations the product links.
+pub fn each_uikit_style(p: &Plan, visit: &mut dyn FnMut(BindingsId, &str)) -> Result<(), String> {
+    use super::{style::math, style_entries};
+    let mut gaps = Vec::new();
+    let links = product_styles(false, true, AdmissionHost::UIKit);
+    if let Some(styles) = links.styles {
+        require_lengths(p, styles.parse, &mut gaps)?;
+    }
+    let result = style_entries::<false>(
+        p,
+        &exact_core_plan::bound_overflows(p).0,
+        &mut BTreeSet::new(),
+        exact_core_plan::unread_rows(p),
+        style_choices(p),
+        false,
+        false,
+        links,
+        AdmissionHost::UIKit,
+        &mut gaps,
+        |index, case, math| {
+            let id = BindingsId(index as u32);
+            if let Some(source) = math {
+                let b = p.binding(id);
+                let mut key = format!("{} {} {case}", b.id, b.written);
+                let mut ops = Vec::new();
+                source.lower(&mut ops)?;
+                for op in ops {
+                    key.push_str(&math::format_op(op));
+                }
+                visit(id, &key);
+            } else {
+                visit(id, case);
+            }
+            Some(())
+        },
+    );
+    if !gaps.is_empty() {
+        return Err(paint_refusal(p, &gaps).0);
+    }
+    result
+        .map(drop)
+        .ok_or_else(|| "Cannot link UIKit style values. Rebuild the plan.".into())
 }
 
 /// Android supplies its native selection via the tool's own build configuration.
@@ -852,7 +961,10 @@ const REFRESH_REPAIR: &str =
 
 /// Android check and the APK linker must reject the same missing presenters.
 pub fn android_presenter_refusals(p: &Plan) -> impl Iterator<Item = PresenterRefusal> {
-    use exact_core_plan::{binding_closed_values, presentation::transition_text};
+    use exact_core_plan::binding_closed_values;
+    use exact_core_plan::presentation::{
+        carries, drag, may_have_gesture, scale_origin, transition_text,
+    };
     use exact_motion::{Property, Transitions};
     use std::collections::BTreeMap;
 
@@ -883,12 +995,32 @@ pub fn android_presenter_refusals(p: &Plan) -> impl Iterator<Item = PresenterRef
         }
     }
     let mut border_pattern = super::predicates::border_pattern(p);
-    // The canvas receives final translations, rotations and opacity, and the width and colour of each edge.
+    // A gesture's spring owns the translation, scale and opacity of its box, or of the photo it drags.
+    let gestured: BTreeSet<_> = p
+        .nodes
+        .iter()
+        .filter(|node| may_have_gesture(p, node))
+        .chain(
+            (0..p.nodes.len() as u32)
+                .filter_map(|id| drag(p, NodesId(id), true))
+                .map(|(target, _)| p.node(target)),
+        )
+        .flat_map(|node| node.bindings.iter())
+        .collect();
+    // The engine reserves translation for the offset from the centre to the scale pivot.
+    let pivots: BTreeSet<_> = p
+        .nodes
+        .iter()
+        .filter(|node| exact_core_plan::node_bindings(p, node).any(|b| scale_origin(p, node, &b)))
+        .flat_map(|node| node.bindings.iter())
+        .collect();
+    // The canvas receives final rotations, and the width and colour of each edge.
     for (index, b) in p.bindings.iter().enumerate() {
         if b.kind != exact_plan::BindingKind::Style {
             continue;
         }
-        let site = AdmissionSite::Binding(BindingsId(index as u32));
+        let id = BindingsId(index as u32);
+        let site = AdmissionSite::Binding(id);
         if b.is_style(StyleId::Animation) || b.is_style(StyleId::ExitAnimation) {
             if super::literal_value(p, &b).is_none()
                 && product_forms(p, &b, super::ANDROID_STYLES).is_none()
@@ -896,10 +1028,16 @@ pub fn android_presenter_refusals(p: &Plan) -> impl Iterator<Item = PresenterRef
                 record(Gap::OpenAnimation, site);
             }
         } else if b.id == StyleId::Transition as u16 {
+            // One entry the row cannot carry drops the whole list.
+            let plays = carries(p, &b) && !gestured.contains(&id);
             let known = binding_closed_values(p, &b, |value| {
                 let rows = Transitions::parse(transition_text(&value)?).ok()?;
                 for property in [Property::Translate, Property::Opacity, Property::Rotate] {
-                    if rows.matching(property).is_some_and(|row| row.starts()) {
+                    if (property == Property::Rotate
+                        || !plays
+                        || (property == Property::Translate && pivots.contains(&id)))
+                        && rows.matching(property).is_some_and(|row| row.starts())
+                    {
                         record(Gap::Transition(property), site);
                     }
                 }
@@ -920,8 +1058,8 @@ pub fn android_presenter_refusals(p: &Plan) -> impl Iterator<Item = PresenterRef
                 let name = property.name();
                 (
                     format!("host.android.transition.{name}"),
-                    format!("Android cannot animate `{name}` with `transition`."),
-                    format!("Omit `transition` for an immediate `{name}` change. For a scale animation, keep only the `scale` entry."),
+                    format!("Android cannot animate `{name}` with this `transition`."),
+                    format!("Omit `transition` for an immediate `{name}` change. On a box without a `gesture` or `transform-origin`, Android animates `opacity`, `scale` and `translate` with a keyword, `cubic-bezier()` or `-exact-spring()` easing."),
                 )
             }
             Gap::OpenAnimation => (
@@ -932,7 +1070,7 @@ pub fn android_presenter_refusals(p: &Plan) -> impl Iterator<Item = PresenterRef
             Gap::OpenTransition => (
                 "host.android.transition".into(),
                 "Android cannot check every property in this transition.".into(),
-                "Use a literal scale transition or omit `transition`.".into(),
+                "Use a literal transition or omit `transition`.".into(),
             ),
             Gap::BorderPattern => (
                 "host.android.border-pattern".into(),

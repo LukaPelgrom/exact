@@ -848,17 +848,18 @@ fn infer_unbounded(e: &Expr, scope: &Scope, shapes: &Shapes) -> Result<Ty, TypeE
             if t == Ty::Unknown {
                 return Ok(Ty::Unknown);
             }
-            match (op, &t) {
-                (UnOp::Neg, Ty::Number) => Ty::Number,
-                (UnOp::Not, Ty::Bool) => Ty::Bool,
-                _ => {
-                    return err(
-                        "type-operand",
-                        format!("cannot apply `{op:?}` to `{t}`"),
-                        *span,
-                    )
-                }
+            let (sign, takes) = match op {
+                UnOp::Neg => ("-", Ty::Number),
+                UnOp::Not => ("!", Ty::Bool),
+            };
+            if t != takes {
+                return err(
+                    "type-operand",
+                    format!("cannot apply `{sign}` to `{t}`"),
+                    *span,
+                );
             }
+            t
         }
         Expr::Binary(op, a, b, span) => {
             // `==` and `!=` judge a string literal against an enum operand.
@@ -946,9 +947,10 @@ fn infer_unbounded(e: &Expr, scope: &Scope, shapes: &Shapes) -> Result<Ty, TypeE
                 }
                 BinOp::And | BinOp::Or => {
                     if ta != Ty::Bool || tb != Ty::Bool {
+                        let sign = if *op == BinOp::And { "&&" } else { "||" };
                         return err(
                             "type-operand",
-                            format!("`{op:?}` needs bools, given `{ta}` and `{tb}`"),
+                            format!("`{sign}` needs bools, given `{ta}` and `{tb}`"),
                             *span,
                         );
                     }

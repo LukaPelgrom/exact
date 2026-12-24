@@ -96,8 +96,9 @@ object Native {
     @JvmStatic external fun gestureCreate(scaledTouchSlopDp: Double): Long
     @JvmStatic external fun gestureDestroy(handle: Long)
     @JvmStatic external fun gestureRegisterDsl(handle: Long, nodeId: Long, dsl: String, heightHandle: Boolean): Int
-    @JvmStatic external fun gestureSetScale(
-        handle: Long, nodeId: Long, scale: Double, curve: Int, duration: Double,
+    @JvmStatic external fun gestureSetBoxStyle(
+        handle: Long, nodeId: Long, propCode: Int, x: Double, y: Double, z: Double, w: Double,
+        width: Double, height: Double, curve: Int, duration: Double,
         delay: Double, p1: Double, p2: Double, p3: Double, p4: Double, nowS: Double,
     ): Boolean
     @JvmStatic external fun gestureScrollArbitration(handle: Long, gestureId: Int, scrollerAxes: Int): Int
@@ -115,7 +116,7 @@ object Native {
     @JvmStatic external fun gestureAdvance(handle: Long, nowS: Double): Int
     @JvmStatic external fun gestureNextDeadline(handle: Long): Double
     @JvmStatic external fun gestureDetachNode(handle: Long, nodeId: Long)
-    @JvmStatic external fun gestureSampleTransform(handle: Long, nodeId: Long, nowS: Double, out6: DoubleArray): Boolean
+    @JvmStatic external fun gestureSampleTransform(handle: Long, nodeId: Long, nowS: Double, out8: DoubleArray): Boolean
     @JvmStatic external fun gestureHandoffBounds(handle: Long, nodeId: Long, out2: DoubleArray): Boolean
     @JvmStatic external fun gestureTakeHaptics(handle: Long): IntArray?
     @JvmStatic external fun gestureTakeCommits(handle: Long): Array<String>?

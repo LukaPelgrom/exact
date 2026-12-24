@@ -286,10 +286,17 @@ fn android_links_refuse_range_inputs_even_without_explicit_bounds() {
 #[test]
 fn android_links_refuse_missing_canvas_effects() {
     for (style, reason) in [
-        (r#"transition="translate -exact-spring()""#, "translate"),
+        (r#"transition="translate 1s, color 1s""#, "translate"),
+        (
+            r#"transform-origin="top left" scale=1.2 transition="translate 1s""#,
+            "translate",
+        ),
         (r#"transition="all 1s, translate 0s, rotate 0s""#, "opacity"),
         (r#"transition="all 1s, translate 0s, opacity 0s""#, "rotate"),
-        (r#"transition=(on ? "opacity 2s" : "none")"#, "opacity"),
+        (
+            r#"transition=(on ? "opacity 2s steps(2)" : "none")"#,
+            "opacity",
+        ),
         ("transition=timing", "literal"),
         (r#"border-right-style="dashed""#, "solid"),
     ] {
@@ -308,6 +315,28 @@ fn android_links_refuse_missing_canvas_effects() {
             let message = require_presenters(&plan, Some(target)).expect_err(style);
             assert!(message.contains(reason), "{style} received {message}");
         }
+    }
+}
+
+#[test]
+fn android_links_refuse_a_transition_on_a_dragged_photo() {
+    let plan = contract::compile(
+        r#"component App:
+  state width = 0
+  action measure(cw: number, ch: number, pw: number, ph: number):
+    width = cw
+  action place(x: number, y: number, scale: number, vx: number, vy: number, vs: number):
+    width = x
+  view:
+    column overflow="hidden":
+      column id="photo" transition="translate 1s":
+        column transformDragFor="photo" transformgeometry=measure transformrelease=place
+"#,
+    )
+    .unwrap();
+    for target in android_targets() {
+        let message = require_presenters(&plan, Some(target)).unwrap_err();
+        assert!(message.contains("translate"), "{message}");
     }
 }
 
@@ -564,4 +593,29 @@ component Inbox:
         }
     }
     assert!(missing.is_empty(), "{missing:?}");
+}
+
+#[test]
+fn grouped_header_records_its_named_font_reader() {
+    let plan = contract::compile(
+        r#"component App:
+  view:
+    list listStyle="inset-grouped":
+      section:
+        header:
+          text "Card"
+        row:
+          text "Amount"
+"#,
+    )
+    .unwrap();
+    let mut named = false;
+    each_uikit_style(&plan, &mut |id, key| {
+        if key == "named font" {
+            let value = exact_core_plan::literal_value(&plan, &plan.binding(id)).unwrap();
+            named |= value.as_str() == Some("-exact-grouped-header-font");
+        }
+    })
+    .unwrap();
+    assert!(named);
 }

@@ -1,0 +1,13 @@
+{
+  "app": {
+    "id": "com.example.league",
+    "name": "League"
+  },
+  "share_target": {
+    "action": "/share",
+    "method": "GET",
+    "params": {
+      "text": "text"
+    }
+  }
+}

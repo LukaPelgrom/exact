@@ -909,13 +909,10 @@ fn prepare_use<'a>(
         });
         child_subst.insert(derive.name.clone(), expr);
     }
-    // A timer runs outside every arm's frame. Resource arguments and
-    // state initializers must agree on which slots it can reach.
-    let state_owner = if c.tasks.is_empty() {
-        owner
-    } else {
-        Owner::Instance
-    };
+    // A keyed mount runs its tasks in the frame that owns this state.
+    // Only lifted timers need slots that the root can reach.
+    let lift_tasks = !c.tasks.is_empty() && !owned::keyed_mount(ctx);
+    let state_owner = if lift_tasks { Owner::Instance } else { owner };
     if !owned.is_empty() {
         let thens = super::owned::lift(
             c,
@@ -936,10 +933,20 @@ fn prepare_use<'a>(
     let mut child = Subst::new(&child_subst, records)
         .with_value_only(&value_names)
         .with_resources(&lifted_resources);
-    if !c.tasks.is_empty() {
+    if lift_tasks {
         let wrappers = super::owned::lift_tasks(c, n, &mut child, *span, routed, ctx)?;
         ctx.extra_actions
             .extend(wrappers.into_iter().map(|a| (a, instance)));
+    } else {
+        for t in &c.tasks {
+            if t.gate.is_some() || t.key.is_some() {
+                let mut task = t.clone();
+                task.gate = t.gate.as_ref().map(|e| subst_expr(e, &mut child));
+                task.key = t.key.as_ref().map(|e| subst_expr(e, &mut child));
+                task.timer.0 = subst_expr(&t.timer.0, &mut child);
+                ctx.framed_tasks.push(task);
+            }
+        }
     }
     for st in &c.states {
         let expr = subst_expr(&st.expr, &mut child);

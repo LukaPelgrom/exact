@@ -84,6 +84,7 @@ impl SwiftHooks {
         swift_sources! { out;
             self.file_picker => [&flag("FileCancel", self.file_cancel)];
             self.slider => [&flag("SliderText", self.slider_text)];
+            self.select_control => [&flag("LiveOptions", self.live_options)];
             self.radio_segments && self.scroll_touch => ["extension RadioSegments: SceneTapTarget {}\n"];
             !self.radio_segments => [r#"struct RadioGroups {
   @inline(__always) func dispose() {}

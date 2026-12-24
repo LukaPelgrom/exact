@@ -36,12 +36,13 @@ impl fmt::Display for DecodeError {
             Self::UnknownField { ty, tag } => write!(
                 f,
                 "type {ty:#018x} was saved with field tag {tag}, which it no longer declares; \
-                 keep the field or register a migration"
+                 keep each saved field and variant in its place, or register a migration"
             ),
             Self::MissingField { ty, tag } => write!(
                 f,
-                "type {ty:#018x} was saved without field tag {tag}; mark the field \
-                 `#[data(default)]` or register a migration"
+                "type {ty:#018x} was saved without field tag {tag}; put a new field \
+                 or variant last and mark the new field `#[data(default)]`; for any other \
+                 change, register a migration"
             ),
             Self::UnknownVariant { ty, tag } => {
                 write!(

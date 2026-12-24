@@ -798,6 +798,7 @@ for f in "$host_dir"/*.kt; do
         f="$root/android/hybrid/app/src/main/java/exact/android/url/OpenUrl.kt"
     fi
     case "$base" in
+        ExactDocumentActivityStub.kt) [ ! -f "$nv_stage/src/document-activity" ] || f="$host_dir/window/ExactDocumentActivity.kt" ;;
         StatusBarStub.kt) [ "$has_status_bar" = 0 ] || f="$host_dir/window/StatusBar.kt" ;;
         BoxShadowStub.kt) [ "$has_shadows" = 0 ] || f="$host_dir/paint/BoxShadow.kt" ;;
         TextBoxStub.kt) [ "$has_text_box" = 0 ] || f="$host_dir/text/TextBox.kt" ;;
@@ -811,13 +812,9 @@ for f in "$host_dir"/*.kt; do
         CaretStub.kt) [ "$has_caret_color" = 0 ] || f="$host_dir/fields/Caret.kt" ;;
         ProgressStub.kt) [ "$has_progress" = 0 ] || f="$host_dir/controls/Progress.kt" ;;
         MaterialBackdropStub.kt) [ "$material_backdrop" = 0 ] || f="$host_dir/glass/MaterialBackdrop.kt" ;;
+        ExactPickerHostStub.kt) [ "$has_date_picker" != 1 ] || f="$host_dir/pickers/ExactPickerHost.kt" ;;
+        InputEditText.kt) [ "$has_inputs" != 0 ] || f="$host_dir/fields/InputEditTextStub.kt" ;;
     esac
-    if [ "$base" = ExactPickerHostStub.kt ] && [ "$has_date_picker" = 1 ]; then
-        f="$root/android/hybrid/app/src/main/java/exact/android/pickers/ExactPickerHost.kt"
-    fi
-    if [ "$base" = InputEditText.kt ] && [ "$has_inputs" = 0 ]; then
-        f="$root/android/hybrid/app/src/main/java/exact/android/fields/InputEditTextStub.kt"
-    fi
     if [ "$base" = FieldCommandsStub.kt ] && [ "$has_field_commands" = 1 ]; then
         f="$root/android/hybrid/app/src/main/java/exact/android/fields/FieldCommands.kt"
     fi
@@ -1179,7 +1176,7 @@ compile_host() {
             ProgressStubKt.class \
             MaterialBackdropStubKt.class ChildOrderStubKt.class ExactControlsStubKt.class \
             InputEditTextStubKt.class GrowingFieldStubKt.class FieldLengthStubKt.class \
-            WheelScrollStubKt.class
+            WheelScrollStubKt.class ExactDocumentActivityStubKt.class
     )
     if [ "$has_field_commands$has_list_reveals" = "00" ]; then
         rm -f "$stage/classes/exact/android/SceneCommandsKt.class"

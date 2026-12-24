@@ -85,7 +85,7 @@ internal class OcclusionSyncCache {
         val n = scene.nodes[id] ?: return true
         val skipInert = (forAccessibility || requirePointerOpaque) && n.inert
         if (skipInert && !hasActiveModal) return true
-        if (n.isCovered || n.isDialogRoot || n.opacity <= 0f) return true
+        if (n.isCovered || n.isDialogRoot || gt.occlusionAlpha(n, forAccessibility) <= 0f) return true
         val hasArea = n.shownWidth > 0f && n.shownHeight > 0f
         val x0 = baseX + (n.shownX + scene.transforms.dx(n))
         val y0 = baseY + (n.shownY + scene.transforms.dy(n))
@@ -350,7 +350,7 @@ internal class OcclusionSyncCache {
             return false
         }
         val n = scene.nodes[id] ?: return true
-        val effAlpha = n.opacity * (gt?.opacity ?: 1f)
+        val effAlpha = gt.occlusionAlpha(n, forAccessibility = false)
         if (n.isCovered || n.isDialogRoot || effAlpha <= 0f) return true
         val x0 = baseX + (n.shownX + scene.transforms.dx(n))
         val y0 = baseY + (n.shownY + scene.transforms.dy(n))

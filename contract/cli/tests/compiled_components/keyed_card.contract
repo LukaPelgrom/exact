@@ -1,0 +1,26 @@
+component App:
+  state selected = "A"
+  state title = "first"
+  action switchCard:
+    selected = selected == "A" ? "B" : "A"
+  action edit:
+    title = "second"
+  action invalid:
+    selected = "invalid"
+  view:
+    column:
+      button "Switch" press=switchCard testId="switch"
+      button "Edit" press=edit testId="edit"
+      button "Invalid" press=invalid testId="invalid"
+      Card(id=selected, title=title) key=selected
+
+component Card(id: string, title: string):
+  state revealed = false
+  action reveal:
+    revealed = true
+  task hint mount:
+    after(3000, reveal)
+  task check when id == "invalid":
+    after(id == "invalid" ? 0 : 1000, reveal)
+  view:
+    text `${title} ${revealed ? id : "Hidden"}` testId="hint"

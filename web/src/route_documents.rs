@@ -154,6 +154,9 @@ pub(crate) fn sheets(
     };
     let ground = &page.ground.css;
     let mut root_css = format!("{root_css}{ground}{layout_css}{route_css}{}", fonts);
+    if plan.facts.route_options.slide {
+        root_css.extend(include_str!("route-slide.css").lines());
+    }
     if let Some(scheme) = scheme {
         output::append_scheme(&mut root_css, scheme);
     }

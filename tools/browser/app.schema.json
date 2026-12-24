@@ -353,6 +353,7 @@
       "additionalProperties": false,
       "properties": {
         "client_shell": { "type": "boolean", "description": "Publish one shared document for client routes." },
+        "transition": { "type": "string", "const": "slide", "description": "Slide between visits in one web client shell stack on push, Back and Forward." },
         "external_paths": {
           "type": "array",
           "uniqueItems": true,
@@ -1503,7 +1504,7 @@
     },
     "share_target": {
       "type": "object",
-      "description": "The Web App Manifest's share target (LLP 1133.024 D1). A share opens `action` with the fields named in `params`. Files arrive as a token for `sharedFiles(entry, name)`. The published web manifest uses GET with text fields only. Omit `share_target` for iOS. Exact does not build an iOS share extension.",
+      "description": "The Web App Manifest's share target (LLP 1133.024 D1). A share opens `action` with the fields named in `params`. The published web manifest uses GET with text fields only. Standalone iOS apps can receive one plain text item through GET with `params.text`.",
       "required": [
         "action",
         "params"
@@ -1578,7 +1579,7 @@
         },
         "apple": {
           "type": "object",
-          "description": "Share extension settings. Standalone iOS builds refuse `share_target` even when these settings are present.",
+          "description": "Omit these overrides for the standalone iOS text share extension.",
           "properties": {
             "NSExtensionActivationRule": {
               "oneOf": [

@@ -92,7 +92,7 @@ impl Lowerer<'_> {
         // The props the tag's package declares, written on the tag, are the
         // module's; nothing below sees them, so a class's rows of the same
         // names stay its box's (LLP 1024 D1).
-        let split = native::split_declared(&self.cx, tag, attrs);
+        let split = native::split_declared(self, tag, attrs);
         let (declared, attrs) = match &split {
             Some((declared, rest)) => (declared.as_slice(), rest),
             None => (&[][..], attrs),

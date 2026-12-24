@@ -146,6 +146,24 @@ fn seeded_only_json_writes_to_a_safe_address_are_accepted() {
 }
 
 #[test]
+fn changing_options_name_the_select_once_and_offer_fixed_options() {
+    let menu = |options| view(&format!("select aria-label=\"Plan\":\n        {options}"));
+    assert_eq!(refused(&menu("option \"Team\"")), "");
+    let changing = menu(
+        "if true:\n          option \"Team\"\n        for id in [\"pro\"] key=id:\n          option id",
+    );
+    let refusals = admit(&changing, &App::default()).unwrap_err();
+    assert_eq!(refusals.len(), 1, "{refusals:?}");
+    assert!(refusals[0].message.contains("select.options"));
+    assert!(refusals[0].message.contains("Use fixed options"));
+    let parent = changing.regions[0].parent.unwrap();
+    assert_eq!(
+        refusals[0].sites,
+        [exact_core_plan::AdmissionSite::Node(parent)]
+    );
+}
+
+#[test]
 fn a_refusal_names_each_place_once() {
     let plan = plan(
         "component App:\n  view:\n    column:\n      text \"a\" box-shadow=\"0 1px 2px #000\"\n      text \"b\" box-shadow=\"none\"\n",

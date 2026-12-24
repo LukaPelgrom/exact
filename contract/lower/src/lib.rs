@@ -816,6 +816,13 @@ fn lower_body<'a>(
             root_view.get(1).map_or(root.span, Node::span),
         ));
     }
+    if root_view[0].is_keyed_use() {
+        return Err(err_one(
+            "lower-root-region",
+            "A call with `key=` needs a stable parent. Put the call inside a `column` or `main`.",
+            root_view[0].span(),
+        ));
+    }
     if !matches!(root_view[0], Node::Element { .. }) {
         return Err(err_one(
             "lower-root-region",
@@ -1028,6 +1035,16 @@ impl<'a> Lowerer<'a> {
                 name, args, children, *span, parent, arm, order, scope, locals, parent_tag,
             ),
             Node::Children { span } => self.lower_component_slot(*span, parent, arm, order),
+            Node::Each { body, span, .. }
+                if n.is_keyed_use()
+                    && !matches!(body.as_slice(), [Node::Use { span: call, .. }] if call == span) =>
+            {
+                err(
+                    "lower-component-key",
+                    "This call cannot keep a component frame for `key=`. Put the display in `for id in [selected] key=id:` and keep any task in the parent with `key=selected`.",
+                    *span,
+                )
+            }
             Node::When {
                 tag,
                 cond,

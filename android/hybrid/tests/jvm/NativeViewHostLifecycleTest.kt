@@ -1282,6 +1282,9 @@ internal object NativeViewHostLifecycleTest {
         addNode(sNest, 4, parentId = 3, kind = KIND_NATIVE_VIEW, x = 0f, y = 0f, w = 100f, h = 100f).bgColor = 0xFF0000FF.toInt()
         addNode(sNest, 5, parentId = 3, x = 50f, y = 0f, w = 50f, h = 100f).bgColor = 0xFFFF0000.toInt()
         sNest.roots = intArrayOf(1)
+        val fade = GestureController.TransformState().apply { opacityOverride = 0.5f }
+        val fading = resolveNativeBackdropPlan(sNest, 4, cache = OcclusionSyncCache()) { if (it == 5) fade else null }
+        check(fading.finalCutouts.isEmpty() && fading.canvasPunchExclusions.isEmpty()) { "Translucent card cut out native content" }
         val nestPlan = resolveNativeBackdropPlan(sNest, 4, cache = OcclusionSyncCache())
         requireEquals(true, nestPlan.needsRootSaveLayer, "nested opacity group cutout requires rootSave")
         requireEquals(1, nestPlan.finalCutouts.size, "nested opacity group emits finalCutout for RED")
@@ -1344,6 +1347,14 @@ internal object NativeViewHostLifecycleTest {
         requireEquals(View.VISIBLE, nvCont.visibility, "rounded card does not hide native view visually")
         requireEquals(View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS, nvCont.importantForAccessibility, "native view fully inside rounded card opaque interior is hidden from TalkBack")
         requireEquals(true, nvCont.hideAccessibilityHover, "native view fully inside rounded card suppresses Explore-by-Touch hover")
+        card.setUniformRadius(0f)
+        canvasView.samples = mapOf(card.id to fade)
+        for (alpha in listOf(0f, 0.5f, 1f)) {
+            fade.opacityOverride = alpha
+            host.sync()
+            requireEquals(if (alpha < 1f) View.VISIBLE else View.GONE, nvCont.visibility, "card at $alpha")
+        }
+        canvasView.samples = emptyMap()
         // Move native view into circular card's transparent corner -> exposed to TalkBack again!
         card.setUniformRadius(100f)
         nvCtrl.setBounds(0f, 0f, 40f, 40f)

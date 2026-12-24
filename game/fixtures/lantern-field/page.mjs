@@ -13,8 +13,8 @@ export default {
   check: { example: 'capability_refusals', wasm: 'probes.wasm', module: 'web/browser-check.mjs', exports: ['driveTenSeconds'], seeds: ['post-picture', 'bloom-linked'] },
   refusals: { file: 'src/refusal.rs', count: 2, marker: 'use 1 for the normal field' },
   namesHeld: {
-    nightly: ['Args', 'Emit', 'Entity', 'Number', 'Pose', 'Quat', 'Shape', 'Sprite', 'Text', 'Vec2', 'Vec3', 'Vignette', 'WorldPose'],
-    stable: ['Args', 'Emit', 'Entity', 'None', 'Number', 'Pose', 'Quat', 'Shape', 'Sprite', 'Text', 'Vec2', 'Vec3', 'Vignette', 'WorldPose'],
+    nightly: ['Args', 'Emit', 'Entity', 'Number', 'Pose', 'Quat', 'Shape', 'Sprite', 'Text', 'Vec2', 'Vec3', 'WorldPose'],
+    stable: ['Args', 'Emit', 'Entity', 'None', 'Number', 'Pose', 'Quat', 'Shape', 'Sprite', 'Text', 'Vec2', 'Vec3', 'WorldPose'],
   },
   // Stable links slice sorts from the prebuilt standard library. Float formatting is capped separately.
   allowances: { stable: { sort: 21_884, float: 20_694 } },

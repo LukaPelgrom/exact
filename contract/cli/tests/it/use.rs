@@ -144,7 +144,7 @@ fn two_shapes_with_the_same_fields_are_told_a_shape_is_its_name() {
     let e = contract::compile_path(&dir.join("app.contract")).unwrap_err();
     assert_eq!(
         e.message,
-        "`rows` expects `PortRow[]`, given `Port[]`; `PortRow` and `Port` have the same fields, but a shape matches only itself, by name: write `PortRow` for `Port`, naming `PortRow` in the `use` of the file that declares it, and delete `shape Port`"
+        "`rows` expects `PortRow[]`, given `Port[]`; `PortRow` and `Port` have the same fields, but a shape matches only itself, by name: write `PortRow` for `Port`, naming `PortRow` in the `use` of the file that declares it, and delete `type Port`"
     );
     std::fs::write(dir.join("app.contract"), app("", ", PortRow")).unwrap();
     contract::compile_path(&dir.join("app.contract")).unwrap_or_else(|e| panic!("{e}"));

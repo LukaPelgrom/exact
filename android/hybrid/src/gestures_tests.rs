@@ -1,4 +1,7 @@
 use super::*;
+use Property::{Opacity, Scale, Translate};
+
+const BOX: (f64, f64) = (220., 96.);
 
 #[test]
 fn named_height_uses_the_last_position_and_returns_on_no_write() {
@@ -34,10 +37,30 @@ fn named_height_uses_the_last_position_and_returns_on_no_write() {
 }
 
 #[test]
+fn android_style_codes_select_transform_channels() {
+    let mut s = HybridGestureSession::new(8.);
+    for (code, x) in [12., 1.5, 30., 0.5].into_iter().enumerate() {
+        assert!(s.observe_style(9, code as u32, x, 0., 0.));
+    }
+    assert_eq!(s.sample_transform(9, 0.).0[..5], [12., 0., 1.5, 30., 0.5]);
+    assert!(!s.observe_style(9, 5, 1., 0., 0.));
+}
+
+#[test]
 fn ordinary_scale_interrupts_without_a_recognizer() {
     let mut s = HybridGestureSession::new(8.0);
     let set = |s: &mut HybridGestureSession, value, curve, now| {
-        assert!(s.set_scale(4, value, curve, 0.15, 0., [0.; 4], now))
+        assert!(s.set_style(
+            4,
+            Scale,
+            [value, 0., 0., 0.],
+            BOX,
+            curve,
+            0.15,
+            0.,
+            [0.; 4],
+            now
+        ))
     };
     set(&mut s, 1., 1, 0.);
     set(&mut s, 1.25, 1, 0.01);
@@ -47,13 +70,205 @@ fn ordinary_scale_interrupts_without_a_recognizer() {
     assert!((s.sample_transform(4, 0.08).0[2] - mid[2]).abs() < 1e-5);
     let (end, active) = s.sample_transform(4, 1.);
     assert!(!active && end[2] == 1.);
-    assert!(s.set_scale(4, 2., 6, 1., 0., [0.25, 0., 0.75, 0.], 1.));
+    assert!(s.set_style(
+        4,
+        Scale,
+        [2., 0., 0., 0.],
+        BOX,
+        6,
+        1.,
+        0.,
+        [0.25, 0., 0.75, 0.],
+        1.
+    ));
     let (cubic, active) = s.sample_transform(4, 1.5);
     assert!(active && (cubic[2] - 1.125).abs() < 1e-5);
     set(&mut s, 1.25, -1, 1.5);
     assert_eq!(s.sample_transform(4, 1.5).0[2], 1.25);
     s.detach_node(4);
     assert_eq!(s.sample_transform(4, 1.).0[2], 1.);
+}
+
+#[test]
+fn opacity_and_translate_run_and_interrupt_independently() {
+    let mut s = HybridGestureSession::new(8.0);
+    let set = |s: &mut HybridGestureSession, prop, value, duration, now| {
+        assert!(s.set_style(4, prop, value, BOX, 0, duration, 0., [0.; 4], now))
+    };
+    set(&mut s, Opacity, [1., 0., 0., 0.], 0.6, 0.);
+    set(&mut s, Translate, [0.; 4], 1.2, 0.);
+    set(&mut s, Opacity, [0., 0., 0., 0.], 0.6, 0.);
+    set(&mut s, Translate, [120., -60., 50., 0.], 1.2, 0.);
+    let near = |a: f64, b: f64| assert!((a - b).abs() < 1e-5, "{a} != {b}");
+    let (mid, active) = s.sample_transform(4, 0.3);
+    assert!(active);
+    near(mid[4], 0.5);
+    near(mid[0], 30.);
+    near(mid[1], -15.);
+    near(mid[6], 12.5);
+    set(&mut s, Opacity, [1., 0., 0., 0.], 0.6, 0.3);
+    let turned = s.sample_transform(4, 0.3).0;
+    near(turned[4], 0.5);
+    near(turned[0], 30.);
+    let (end, active) = s.sample_transform(4, 1.3);
+    assert!(!active);
+    assert_eq!((end[4], end[0], end[1], end[6]), (1., 120., -60., 50.));
+    // The host sends a negative curve when system animations are off.
+    assert!(s.set_style(4, Opacity, [0.; 4], BOX, -1, 0.6, 0., [0.; 4], 1.3));
+    assert_eq!(s.sample_transform(4, 1.3).0[4], 0.);
+}
+
+#[test]
+fn translation_springs_settle_at_the_resolved_distance() {
+    let frames = |target| {
+        let mut s = HybridGestureSession::new(8.);
+        for value in [[0.; 4], target] {
+            assert!(s.set_style(4, Translate, value, BOX, 5, 0., 0., [100., 12., 1., 0.], 0.));
+        }
+        (1..600)
+            .find(|frame| !s.sample_transform(4, *frame as f64 / 60.).1)
+            .expect("spring must settle")
+    };
+    let points = frames([110., 0., 0., 0.]);
+    assert!(points > 1);
+    assert_eq!(frames([0., 0., 50., 0.]), points);
+    assert_eq!(frames([0., 14., 0., 100.]), points);
+}
+
+#[test]
+fn disabling_animation_ends_an_unchanged_target_on_the_next_frame() {
+    let mut s = HybridGestureSession::new(8.);
+    for node in [7, 8] {
+        for (prop, target) in [(Opacity, 0.5), (Translate, 80.)] {
+            for x in [0., target] {
+                assert!(s.set_style(node, prop, [x, 0., 0., 0.], BOX, 0, 1., 0.1, [0.; 4], 0.));
+            }
+        }
+    }
+    assert_eq!(s.sample_transform(7, 0.05).0[0], 0.);
+    assert_eq!(s.reorder_sibling_offsets(0.05), [0.]);
+    for node in [7, 8] {
+        let (sample, active) = s.sample_transform(node, 0.6);
+        assert!(active);
+        assert_eq!((sample[0], sample[4]), (40., 0.25));
+        for (prop, target) in [(Opacity, 0.5), (Translate, 80.)] {
+            assert!(s.set_style(
+                node,
+                prop,
+                [target, 0., 0., 0.],
+                BOX,
+                -1,
+                0.,
+                0.,
+                [0.; 4],
+                0.6
+            ));
+        }
+        let (sample, active) = s.sample_transform(node, 0.6);
+        assert!(!active);
+        assert_eq!((sample[0], sample[4]), (80., 0.5));
+    }
+}
+
+#[cfg(all(exact_native, exact_android_canvas))]
+#[test]
+fn opacity_and_translate_timings_reach_the_canvas() {
+    use exact_engine_api::{SafeAreaInsets, Viewport};
+    let plan = contract::compile(
+        r#"component App:
+  view:
+    column opacity=0.5 translate="4px 25%" transition="opacity 300ms linear, translate 600ms ease-out" width=80 height=40
+"#,
+    )
+    .unwrap()
+    .encode();
+    let viewport = Viewport {
+        width: 390.,
+        height: 844.,
+        font: 16.,
+    };
+    let insets = SafeAreaInsets::default();
+    let mut session =
+        crate::Session::boot(&plan, 1, viewport, insets, crate::FixedMeasure).unwrap();
+    let bytes = session.take_delta().unwrap();
+    let start = bytes.windows(4).position(|w| w == b"MOTN").unwrap();
+    let word =
+        |at: usize| u32::from_le_bytes(bytes[start + at..start + at + 4].try_into().unwrap());
+    let float = |at| f32::from_bits(word(at));
+    assert_eq!((word(4), word(36)), (1, 4 | 8));
+    // The untimed scale keeps its 24-byte slot. Each timing that follows has its own.
+    assert_eq!((word(64), float(68)), (0, 0.3));
+    assert_eq!((word(88), float(92)), (3, 0.6));
+    assert_eq!((float(24), float(112), float(116)), (4., 0., 25.));
+}
+
+#[cfg(all(exact_native, exact_android_canvas))]
+#[test]
+fn none_disables_all_three_canvas_timings_until_the_next_choice() {
+    use crate::{FixedMeasure, SafeAreaInsets, Session, Viewport};
+    let plan = contract::compile(
+        r#"component App:
+  state still = false
+  action toggle:
+    still = !still
+  view:
+    column:
+      button "Toggle" press=toggle
+      Badge(label="First")
+      Badge(label="Second")
+      column opacity=(still ? 0 : 1) translate=(still ? "40px 25%" : "0px 0px") scale=(still ? 0.5 : 1) transition=(still ? "none" : "opacity 200ms ease, scale 300ms, translate 400ms")
+component Badge(label: string):
+  view:
+    text label
+"#,
+    )
+    .unwrap();
+    assert_eq!(plan.component_defs.len(), 1);
+    let viewport = Viewport {
+        width: 390.,
+        height: 844.,
+        font: 16.,
+    };
+    let mut session = Session::boot(
+        &plan.encode(),
+        1,
+        viewport,
+        SafeAreaInsets::default(),
+        FixedMeasure,
+    )
+    .unwrap();
+    let immediate = 16 | 32;
+    let check = |session: &mut Session, flags| {
+        let bytes = session.take_and_acknowledge_delta().unwrap();
+        let start = bytes.windows(4).position(|w| w == b"MOTN").unwrap();
+        let word = |i| u32::from_le_bytes(bytes[start + i..start + i + 4].try_into().unwrap());
+        assert_eq!((word(4), word(36)), (1, flags), "scale curve {}", word(40));
+        if flags == immediate {
+            assert_eq!(
+                (f32::from_bits(word(24)), f32::from_bits(word(32))),
+                (40., 0.5)
+            );
+            assert_eq!(word(40), 0, "the unused scale slot must still decode");
+            assert_eq!(
+                (f32::from_bits(word(64)), f32::from_bits(word(68))),
+                (0., 25.)
+            );
+        }
+    };
+    let timed = 1 | 4 | 8;
+    check(&mut session, timed);
+    let snap = session.snapshot();
+    let button = snap
+        .all_reading_order()
+        .into_iter()
+        .map(|key| snap.item(key).unwrap().node)
+        .find(|node| node.flags & exact_scene::flag::PRESSABLE != 0)
+        .unwrap();
+    for (time, flags) in [(100, immediate), (200, timed)] {
+        let revision = session.snapshot().header.revision;
+        assert!(session.press(revision, button.node, button.generation, time));
+        check(&mut session, flags);
+    }
 }
 
 #[test]

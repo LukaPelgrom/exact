@@ -5,6 +5,8 @@ mod core_hello;
 mod geometry;
 #[path = "hourly/mod.rs"]
 mod hourly;
+#[path = "simulator/share.rs"]
+mod share;
 #[path = "simulator/url.rs"]
 mod url;
 use exact_apple_tool::{

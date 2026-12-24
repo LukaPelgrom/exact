@@ -51,10 +51,12 @@ fn select_uses_the_native_popup_and_resets_on_reuse() {
         "{}",
         String::from_utf8_lossy(&build.stderr)
     );
-    let run = Command::new(probe).output().unwrap();
-    assert!(
-        run.status.success(),
-        "{}",
-        String::from_utf8_lossy(&run.stderr)
-    );
+    for mode in ["--fixed", "--live"] {
+        let run = Command::new(&probe).arg(mode).output().unwrap();
+        assert!(
+            run.status.success(),
+            "{mode}: {}",
+            String::from_utf8_lossy(&run.stderr)
+        );
+    }
 }

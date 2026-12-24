@@ -93,7 +93,7 @@ fn at(saved: Shape, now: Shape) -> Option<(&'static str, String, u32, bool)> {
     let mut w = data::Writer::new();
     saved.encode(&mut w);
     let saved = Shape::decode(&mut data::Reader::new(w.as_bytes())).unwrap();
-    let at = saved.reshaped(&now)?;
+    let at = saved.reshaped(&now, None)?;
     Some((at.ty, at.field, at.tag, at.grew))
 }
 fn found(
@@ -137,4 +137,79 @@ fn a_variant_added_or_moved_never_counts_as_a_grown_record() {
     assert_eq!(at(phase(), now::Phase::shape()), grown);
     let inserted = found("Stats", "n", 0, false);
     assert_eq!(at(phase(), now::inserted::Phase::shape()), inserted);
+}
+
+/// A record has grown only where no enum above any place it is in gained a variant.
+#[test]
+fn a_decode_errors_field_is_named_and_its_record_grown_in_every_place() {
+    #[derive(Clone, Copy, Data)]
+    #[data(name = "Both")]
+    struct Saved(saved::Stats, saved::Phase);
+    #[derive(Clone, Copy, Data)]
+    #[data(name = "Both")]
+    struct Longer(now::Stats, now::Phase);
+    #[derive(Clone, Copy, Data)]
+    #[data(name = "Both")]
+    struct Inserted(now::Stats, now::inserted::Phase);
+    let at = |now: Shape, ty, tag| {
+        let at = Saved::shape().reshaped(&now, Some((ty, tag)))?;
+        Some((at.ty, at.field, at.tag, at.grew))
+    };
+    let stats = data::fnv1a(b"Stats");
+    assert_eq!(at(Longer::shape(), stats, 1), found("Stats", "a", 1, true));
+    assert_eq!(
+        at(Inserted::shape(), stats, 1),
+        found("Stats", "a", 1, false)
+    );
+    let hit = data::variant_id(data::fnv1a(b"Phase"), 1);
+    assert_eq!(
+        at(Longer::shape(), hit, 7),
+        found("Phase", "Hit.7", 7, false)
+    );
+    assert_eq!(at(Longer::shape(), 0, 1), None);
+}
+
+/// Two types can share a name while they share a layout. A field with a default is
+/// never the one that a save lacks.
+#[test]
+fn a_field_with_a_default_is_not_named_as_missing() {
+    mod other {
+        use super::*;
+        #[derive(Clone, Copy, Data)]
+        pub struct Stats {
+            pub a: u32,
+            #[data(default)]
+            pub limit: u32,
+        }
+    }
+    #[derive(Clone, Copy, Data)]
+    pub struct Stats {
+        pub a: u32,
+        pub gems: u32,
+    }
+    #[derive(Clone, Copy, Data)]
+    #[data(name = "Pair")]
+    struct Saved(saved::Stats, saved::Stats);
+    #[derive(Clone, Copy, Data)]
+    #[data(name = "Pair")]
+    struct Now(other::Stats, Stats);
+    let stats = data::fnv1a(b"Stats");
+    let at = Saved::shape().reshaped(&Now::shape(), Some((stats, 1)));
+    assert_eq!(at.unwrap().field, "gems");
+}
+
+/// A published page gives these texts, without names.
+#[test]
+fn a_nameless_refusal_says_where_a_field_belongs() {
+    let (ty, tag) = (0x1234, 2);
+    assert_eq!(
+        data::DecodeError::MissingField { ty, tag }.to_string(),
+        "type 0x0000000000001234 was saved without field tag 2; put a new field or variant last \
+         and mark the new field `#[data(default)]`; for any other change, register a migration"
+    );
+    assert_eq!(
+        data::DecodeError::UnknownField { ty, tag }.to_string(),
+        "type 0x0000000000001234 was saved with field tag 2, which it no longer declares; keep \
+         each saved field and variant in its place, or register a migration"
+    );
 }

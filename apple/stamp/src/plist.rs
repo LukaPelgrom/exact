@@ -757,10 +757,20 @@ pub struct Entitlements {
     aps_environment: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub keychain_access_groups: Vec<String>,
+    #[serde(
+        rename = "com.apple.security.application-groups",
+        default,
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub application_groups: Vec<String>,
 }
 
 pub fn associated_domains(manifest: &contract::Manifest) -> impl Iterator<Item = &str> {
     strings(&manifest.json["host"]["ios"]["associatedDomains"])
+}
+
+pub fn share_group(identifier: &str) -> String {
+    format!("group.{identifier}.share")
 }
 
 impl Entitlements {
@@ -781,12 +791,31 @@ impl Entitlements {
         let group = (local_modules || account_origin).then(|| application_identifier.clone());
         Self {
             keychain_access_groups: group.into_iter().collect(),
+            application_groups: if manifest.json.get("share_target").is_some() {
+                vec![share_group(identifier)]
+            } else {
+                Vec::new()
+            },
             application_identifier,
             team: "$(TeamIdentifier)".into(),
             get_task_allow: device && development,
             apple_sign_in: Vec::new(),
             aps_environment: None,
             associated_domains: associated_domains(manifest).map(str::to_owned).collect(),
+        }
+    }
+
+    /// The extension can deliver text but cannot use the app's account or push grants.
+    pub fn share_extension(&self) -> Self {
+        Self {
+            application_identifier: format!("{}.share", self.application_identifier),
+            team: self.team.clone(),
+            get_task_allow: self.get_task_allow,
+            application_groups: self.application_groups.clone(),
+            associated_domains: Vec::new(),
+            apple_sign_in: Vec::new(),
+            keychain_access_groups: Vec::new(),
+            aps_environment: None,
         }
     }
 
@@ -821,6 +850,10 @@ impl Entitlements {
         }
         w.str_array("com.apple.developer.applesignin", &self.apple_sign_in);
         w.str_array("keychain-access-groups", &self.keychain_access_groups);
+        w.str_array(
+            "com.apple.security.application-groups",
+            &self.application_groups,
+        );
         format!("{PLIST_HEADER}\n<dict>\n{}</dict>\n</plist>\n", w.0)
     }
 }

@@ -392,8 +392,8 @@
     "fixture": "composition-cancel",
     "edits": [
       {
-        "to": "",
-        "from": "if(n._input&&n._heard!==value)controlRun(n,e,n._input,{value});",
+        "to": "n.composing=false;",
+        "from": "controlRun(n,e);n.composing=false;",
         "count": 1
       }
     ]

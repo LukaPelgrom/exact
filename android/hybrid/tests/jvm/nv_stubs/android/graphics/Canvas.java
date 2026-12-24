@@ -36,6 +36,7 @@ public class Canvas {
         }
     }
 
+    public boolean isHardwareAccelerated() { return true; }
     public final List<DrawOp> ops = new ArrayList<>();
     private int saveCount = 1;
 

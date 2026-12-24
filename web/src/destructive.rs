@@ -69,9 +69,10 @@ pub(crate) fn live(
                     plan.timers
                         .iter()
                         .map(|timer| plan.action(timer.action).body)
-                        .chain(plan.mutations.iter().filter_map(|mutation| {
-                            mutation.then.map(|action| plan.action(action).body)
-                        }))
+                        .chain(
+                            plan.mutation_actions()
+                                .map(|action| plan.action(action).body),
+                        )
                         .collect(),
                 )
                 .iter()

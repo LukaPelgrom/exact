@@ -73,6 +73,8 @@ pub(super) const FORMAT_REPAIR: &str = "Remove `format` here and edit the Markdo
 /// A target may supply a more specific repair for the same binding.
 fn binding_repair(key: &str) -> Option<&'static str> {
     Some(match key {
+        "select.options" => "For a changing list, put a button for each choice in a column.",
+        "select.child" => "Return only option elements inside a select.",
         "command.requestPictureInPicture" | "command.exitPictureInPicture"
         | "handlers.event.enterpictureinpicture" | "handlers.event.leavepictureinpicture"
         | "handlers.event.pictureinpictureerror" => "Keep the video inline on this host. Remove the picture-in-picture commands and listeners.",
@@ -496,4 +498,14 @@ fn span_to_range(
     let (start, end) = contract::edits::span_byte_range(text, span)?;
     let display = rel_display(cwd, &file.to_string_lossy());
     Some(Range::in_text(&display, text, start, end))
+}
+
+#[test]
+fn select_repairs_distinguish_host_support_from_invalid_children() {
+    assert!(binding_repair("select.options")
+        .unwrap()
+        .contains("button for each choice"));
+    assert!(binding_repair("select.child")
+        .unwrap()
+        .contains("only option"));
 }

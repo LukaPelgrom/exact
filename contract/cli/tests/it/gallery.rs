@@ -375,24 +375,69 @@ fn each_named_slot_gets_a_sample() {
     write(
         &dir,
         &[
-            ("node_modules/@acme/lib/package.json", &package("@acme/lib", r#"{".":"./index.contract"}"#)),
-            ("node_modules/@acme/lib/lib.forma", "forma lib\n\ntheme\n  lib.pad = 4px\n"),
-            ("node_modules/@acme/lib/index.contract", "component Framed(@title: view, @slot?: view):\n  slot\n  slot title\n  parts:\n    frame: paint\n  view:\n    column part=\"frame\":\n      @title\n      children\n      @slot\n"),
-            ("app.contract", "use Framed from \"@acme/lib\"\n\ncomponent App:\n  view:\n    column:\n      Framed():\n        @title:\n          text \"a\"\n"),
+            (
+                "node_modules/@acme/lib/package.json",
+                &package("@acme/lib", r#"{".":"./index.contract"}"#),
+            ),
+            (
+                "node_modules/@acme/lib/lib.forma",
+                "forma lib\n\ntheme\n  lib.pad = 4px\n",
+            ),
+            (
+                "node_modules/@acme/lib/index.contract",
+                r#"component Framed(@title: view, @slot?: view):
+  slot
+  slot title
+  parts:
+    frame: paint
+  view:
+    column part="frame":
+      @title
+      children
+      @slot
+
+component Titled(@title: view):
+  parts:
+    frame: paint
+  view:
+    column part="frame":
+      @title
+"#,
+            ),
+            (
+                "app.contract",
+                r#"use Framed, Titled from "@acme/lib"
+
+component App:
+  view:
+    column:
+      Framed():
+        @title:
+          text "a"
+      Titled():
+        @title:
+          text "b"
+"#,
+            ),
             ("app.forma", "forma app\n\ntheme\n  lib.pad = 6px\n"),
         ],
     );
     let out = dir.join("node_modules/.cache/exact-gallery");
     let g = contract::gallery::generate(&dir.join("app.contract"), &out).expect("the gallery");
-    assert_eq!(g.cells.len(), 1);
-    assert_eq!(g.cells[0].refused, None);
+    assert_eq!(g.cells.len(), 2);
+    assert!(g.cells.iter().all(|cell| cell.refused.is_none()), "{g:?}");
     let text = std::fs::read_to_string(&g.source).unwrap();
     assert_eq!(
         text.matches("gallery-Framed-0-slot-title").count(),
         1,
         "{text}"
     );
+    assert!(
+        !text.contains(r#"testId="gallery-Titled-0-slot""#),
+        "{text}"
+    );
     for sample in [
+        "            @title:\n              column testId=\"gallery-Titled-0-slot-title\"",
         "            column testId=\"gallery-Framed-0-slot\"",
         "            @title:\n              column testId=\"gallery-Framed-0-slot-title\"",
         "            @slot:\n              column testId=\"gallery-Framed-0-slot-slot\"",

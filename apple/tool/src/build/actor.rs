@@ -26,6 +26,9 @@ pub fn link(request: &Request) -> super::Result<Outcome> {
             out: Some(&out),
         },
     )?;
+    if !simulator {
+        super::publication::signing_artifacts(&mut outcome, &product)?;
+    }
     outcome.result["bundle"] = json!(product.bundle);
     outcome.result["signed"] = json!(simulator);
     outcome.text = format!("Linked {}", product.bundle.display());

@@ -128,6 +128,8 @@ pub type PrepareSigner<'a> =
 pub struct SigningInputs {
     pub entitlements: crate::plist::Entitlements,
     pub nested_code: Vec<PathBuf>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub extensions: BTreeMap<PathBuf, crate::plist::Entitlements>,
 }
 
 /// The module linker admits only sibling frameworks. Sign each before the app.
@@ -410,6 +412,7 @@ pub fn assemble(
         Some(SigningInputs {
             entitlements: compiled.entitlements,
             nested_code: nested_code(&bundle_path)?,
+            extensions: BTreeMap::new(),
         })
     } else {
         None

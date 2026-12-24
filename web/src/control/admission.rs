@@ -419,11 +419,7 @@ fn classify(plan: &Plan) -> Admission {
     let mut live = BTreeSet::new();
     // An action triggered only on another route or by a mutation reply
     // cannot run during cold adoption and drain.
-    let mut deferred: BTreeSet<_> = plan
-        .mutations
-        .iter()
-        .filter_map(|m| m.then.map(|a| a.0))
-        .collect();
+    let mut deferred: BTreeSet<_> = plan.mutation_actions().map(|a| a.0).collect();
     for (site, node) in plan.nodes.iter().enumerate() {
         let actions = node.handlers.iter().map(|id| plan.handler(id).action.0);
         if !in_doc(node.parent, node.arm) {

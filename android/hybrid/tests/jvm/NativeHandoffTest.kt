@@ -496,10 +496,14 @@ internal object NativeHandoffTest {
                 }
             }
             host.addView(edit)
+            edit.setPositionForTest(2, 10)
+            edit.scaleX = 2f
+            edit.scaleY = 0.5f
             host.watch(edit, child.id, scene, canvas)
             canvas.fieldTouch = { event, hit ->
                 calls.add("canvas:" + event.actionMasked)
                 if (hit != null) {
+                    check(event.x == 18f && event.y == 35f) { "Scaled field handed off at ${event.x},${event.y}" }
                     val expected = if (change == FieldChange.INNER) pane.id else inner.id
                     check(hit.choose(scene, 0f, 40f).nodeId == expected) { "revived owner after $change" }
                     check(hit.live(scene, expected, 0, captured = true)) { "lost captured modal scroll after $change" }

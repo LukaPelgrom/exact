@@ -1364,3 +1364,99 @@ fn frame_health_selects_a_standalone_link_only_for_core() {
         }
     }
 }
+
+#[test]
+fn a_text_share_needs_a_standalone_ios_link_and_a_readable_parameter() {
+    let app = TempDir::new().unwrap();
+    let dir = app.path();
+    let source = dir.join("app.contract");
+    let original = r#"routes nav:
+  home "/"
+  share "/share"
+  box "/box/:id" render=build pages=["saved"]
+  notfound
+component App:
+  view:
+    main:
+      text searchParam(top(nav), "score")
+"#;
+    fs::write(&source, original).unwrap();
+    let mut manifest = serde_json::json!({
+        "app": {"id": "org.example.league", "name": "League"},
+        "share_target": {"action": "/share", "method": "GET", "params": {"text": "score"}}
+    });
+    let run = |cmd: &str| {
+        let args = cmd
+            .split_whitespace()
+            .map(str::to_string)
+            .collect::<Vec<_>>();
+        exact_cli::run(&args, dir)
+    };
+    let refuses = |cmd: &str, remedy: &str| {
+        let out = run(cmd);
+        assert!(
+            out.findings
+                .iter()
+                .any(|f| f.message.contains("share_target") && f.message.contains(remedy)),
+            "{cmd}: {:?}",
+            out.findings
+        );
+    };
+    fs::write(dir.join("app.json"), manifest.to_string()).unwrap();
+    let cmd = "build ios --plan --sdk simulator";
+    let out = run(cmd);
+    assert_eq!(
+        out.result["build_mode"], "local-xcode",
+        "{:?}",
+        out.findings
+    );
+    let release = run("build ios --release --unsigned --plan");
+    assert!(release.result["entitlements"]
+        .as_str()
+        .unwrap()
+        .contains("<string>group.org.example.league.share</string>"));
+    refuses("check ios --host-pack pack", "standalone");
+    for host in ["android", "macos", "windows", "linux"] {
+        refuses(&format!("check {host}"), "Remove");
+        refuses(&format!("build {host} --plan"), "Remove");
+    }
+    for profile in ["app-store", "app-drop"] {
+        let release = run(&format!("build ios --release --profile {profile} --plan"));
+        assert_eq!(release.result["state"], "blocked", "{:?}", release.findings);
+        assert_eq!(release.result["profile"], profile);
+    }
+    assert!(run("check --strict").findings.is_empty());
+    assert!(
+        exact_apple_tool::build::resident::Resident::preflight("share", dir)
+            .unwrap_err()
+            .to_string()
+            .contains("share_target")
+    );
+    manifest["worlds"] = serde_json::json!({"world": "exact-game-plant-life"});
+    fs::write(dir.join("app.json"), manifest.to_string()).unwrap();
+    for command in ["check ios", cmd] {
+        refuses(command, "worlds");
+    }
+    manifest.as_object_mut().unwrap().remove("worlds");
+    fs::create_dir(dir.join("data")).unwrap();
+    fs::write(dir.join("data/Cargo.toml"), "").unwrap();
+    fs::write(
+        &source,
+        format!("{original}      canvas surface=rectangle(2) width=12 height=12\n"),
+    )
+    .unwrap();
+    fs::write(dir.join("app.json"), manifest.to_string()).unwrap();
+    for command in ["check ios", cmd] {
+        refuses(command, "Canvas");
+    }
+    fs::write(source, original).unwrap();
+    manifest["share_target"]["params"]["text"] = "unread".into();
+    fs::write(dir.join("app.json"), manifest.to_string()).unwrap();
+    for command in ["check ios", cmd] {
+        refuses(command, "searchParam");
+    }
+    manifest["share_target"] =
+        serde_json::json!({"action": "/box/missing", "params": {"text": "score"}});
+    fs::write(dir.join("app.json"), manifest.to_string()).unwrap();
+    refuses("check ios", "action");
+}

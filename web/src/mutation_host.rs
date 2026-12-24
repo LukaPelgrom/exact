@@ -269,12 +269,74 @@ pub(super) fn checkpoint(
 pub(super) fn page_request_template(plan: &Plan, writes: bool, managed: bool) -> String {
     // Host-managed pages and writes that can land later need the scheduler.
     let scheduled = managed
+        || !plan.mutation_failures.is_empty()
         || crate::admission::auth::declared(plan)
         || plan
             .mutations
             .iter()
             .any(|m| m.mode == exact_plan::MutationMode::Queue || m.then.is_some());
     request_template(include_str!("mutation.js"), writes, scheduled)
+}
+
+// Each decoded failure is a fresh record. Its identity lets the handler acknowledge
+// that send without overwriting a later answer or cancelling a retry (LLP 1172.013 E11).
+pub(super) fn failure_actions(
+    template: &mut String,
+    preparation: bool,
+    resources: bool,
+) -> Checked<()> {
+    template.patch_all(&[
+        (
+            "if(success&&mutation.then)mutation.due=sample();",
+            "recordReply(mutation,answer.failure);",
+        ),
+        ("result=turn(m.then);", "result=runReply(m);"),
+        (
+            "if(hidden)return verdict='Accepted';",
+            "if(hidden||!r.isConnected)return verdict='Accepted';",
+        ),
+    ])?;
+    // A chain of synchronous failures can keep just one completion outstanding.
+    template.after(
+        "pumping=true;",
+        &format!("let remaining={};", exact_plan_analysis::TIMER_FIRE_LIMIT),
+    )?;
+    template.after("if(!due)break;", "if(--remaining<0)return stopLanding();")?;
+    template.before(
+        "if(mutation.mode==='queue'",
+        "if(mutation.completed?.length>=64)throw Error('completion queue full');",
+    )?;
+    template.patch(
+        "mutation.active.length>=64",
+        "mutation.active.length+(mutation.completed?.length||0)>=64",
+    )?;
+    template.after("m.waiting=[];", "if(m.completed)m.completed=[];")?;
+    if preparation {
+        // A synchronous preparation failure changes status. Wait until the action
+        // has read its snapshot, then prepare every send in statement order.
+        template.patch_all(&[
+            ("function send(", "function prepareSend("),
+            (
+                "/*mode.body*/",
+                "try{/*mode.body*/for(const args of sends)prepareSend(...args);}finally{sends.length=0;}",
+            ),
+            ("head.request=requestFor(source,args);", ""),
+            ("mutation.active.push(head);", "startSend(mutation,head);"),
+            (
+                "head.request=requestFor(head.source,head.args);m.active.push(head);",
+                "startSend(m,head);",
+            ),
+            ("if(m.active.some(e=>!e.capability))m.failure=null;", ""),
+        ])?;
+    }
+    let script =
+        crate::routes::select_template(include_str!("mutation-failures.js"), "refresh", resources);
+    template.push_script(&crate::routes::select_template(
+        &script,
+        "preparation",
+        preparation,
+    ));
+    Ok(())
 }
 
 pub(super) fn request_template(source: &str, writes: bool, scheduled: bool) -> String {
@@ -528,6 +590,9 @@ pub(super) fn route_turn(
         ("gates();", "routeGates();")
     };
     let commit = crate::routes::commit_body(plan, true);
+    if plan.facts.route_options.slide {
+        runtime.before("const saved=snapshot();", "slideFlush();")?;
+    }
     let blur = plan.facts.route_blur.get();
     let paint = pick(blur, "function routePaint(){patch(r,prepared);}");
     runtime.patch(prepare_hook, gates)?;

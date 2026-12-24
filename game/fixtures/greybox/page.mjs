@@ -15,8 +15,8 @@ export default {
   // and a pointer phase the device rules name; stable also keeps panic messages' type names. Each only falls. A build seeded
   // to draw no glow links none of the glow's look.
   namesHeld: {
-    nightly: ['Args', 'Down', 'Entity', 'Environment', 'Fill', 'Glow', 'Grade', 'Pointer', 'Pose', 'Quat', 'Solid', 'ToneMap', 'Vec3'].filter(name => seed !== 'glow-dropped' || name !== 'Glow'),
-    stable: ['Args', 'Down', 'Entity', 'Environment', 'Fill', 'Glow', 'Grade', 'None', 'Pointer', 'Pose', 'Quat', 'Solid', 'ToneMap', 'Vec3', 'WorldPose'].filter(name => seed !== 'glow-dropped' || name !== 'Glow'),
+    nightly: ['Args', 'Down', 'Entity', 'Environment', 'Fill', 'Glow', 'Pointer', 'Pose', 'Quat', 'Solid', 'Vec3'].filter(name => seed !== 'glow-dropped' || name !== 'Glow'),
+    stable: ['Args', 'Down', 'Entity', 'Environment', 'Fill', 'Glow', 'None', 'Pointer', 'Pose', 'Quat', 'Solid', 'Vec3', 'WorldPose'].filter(name => seed !== 'glow-dropped' || name !== 'Glow'),
   },
   // Stable links slice sorts from the prebuilt standard library. Float formatting is capped separately.
   allowances: { stable: { sort: 21_696, float: 18_787 } },

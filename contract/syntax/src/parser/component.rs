@@ -68,6 +68,7 @@ impl Parser<'_> {
             injects: Vec::new(),
             provides: Vec::new(),
             slot: has_inline_slots,
+            unnamed_slot: false,
             exposes: Vec::new(),
             states: Vec::new(),
             persist: Vec::new(),
@@ -228,6 +229,7 @@ impl Parser<'_> {
                                     self.newline()?;
                                     continue;
                                 }
+                                c.unnamed_slot = true;
                                 if !self.at_punct(":") && !matches!(self.peek2(), TokenKind::Indent)
                                 {
                                     self.newline()?;

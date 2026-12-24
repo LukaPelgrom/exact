@@ -45,6 +45,7 @@ pub(crate) fn fast_scopes(plan: &Plan) -> bool {
 pub(crate) fn newest_only_no_resources(plan: &Plan, development: bool) -> bool {
     no_resources(plan, development)
         && !plan.mutations.is_empty()
+        && plan.mutation_failures.is_empty()
         && plan
             .mutations
             .iter()
@@ -240,7 +241,9 @@ pub(crate) fn apply_write(plan: &Plan, development: bool) -> &'static str {
         "function applyWrite(i,v){const a=read();a[i]=v;restore(a);}"
     } else if newest_only_no_resources(plan, development) {
         "function applyWrite(i,v){const a=read();a[i]=v;restore(a);if(writes[i]>=0){const m=mutations[writes[i]];m.failure=null;m.active=[];}}"
-    } else if no_resources(plan, development) {
+    } else if no_resources(plan, development) || !plan.mutation_failures.is_empty() {
+        // With completion handlers, only a settled reply can trigger a refresh.
+        // An assignment that cancels a send has no reply.
         "function applyWrite(i,v){const a=read();a[i]=v;restore(a);if(writes[i]>=0){const m=mutations[writes[i]];m.failure=null;if(m.mode==='newest')m.active=[];}}"
     } else {
         "function applyWrite(i,v){const a=read();a[i]=v;restore(a);if(writes[i]>=0){const m=mutations[writes[i]];m.failure=null;if(m.mode==='newest'){if(m.active.length)ended.add(writes[i]);m.active=[];}}}"
@@ -253,12 +256,12 @@ fn mutation_row(
     development: bool,
     row: &exact_plan::MutationsRow,
     slot: usize,
-    then_fn: &str,
+    handlers: &str,
     dec: &str,
 ) -> String {
     if newest_only_no_resources(plan, development) {
         format!(
-            "{{get value(){{return s{slot}}},set value(v){{s{slot}=v}},pending:false,failure:null,active:[],then:{then_fn},due:Infinity,decode:v=>{dec}}},",
+            "{{get value(){{return s{slot}}},set value(v){{s{slot}=v}},pending:false,failure:null,active:[],{handlers},due:Infinity,decode:v=>{dec}}},",
         )
     } else {
         let refresh = &plan.mutation_refreshes
@@ -270,7 +273,7 @@ fn mutation_row(
         });
         let refs = crate::resource::comma(refresh.iter().map(|r| r.resource.0));
         format!(
-            "{{get value(){{return s{slot}}},set value(v){{s{slot}=v}},mode:{mode},pending:false,failure:null,active:[],waiting:[],then:{then_fn},due:Infinity,next:Infinity,stalled:null,concluded:0,refresh:[{refs}],decode:v=>{dec}}},",
+            "{{get value(){{return s{slot}}},set value(v){{s{slot}=v}},mode:{mode},pending:false,failure:null,active:[],waiting:[],{handlers},due:Infinity,next:Infinity,stalled:null,concluded:0,refresh:[{refs}],decode:v=>{dec}}},",
         )
     }
 }
@@ -977,7 +980,7 @@ fn route_requests(plan: &Plan) -> RouteRequests {
                 reached.fetches.insert(index);
             }
             if reached.mutations.insert(m) {
-                pending.extend(plan.mutations[m].then.map(|id| plan.action(id).body));
+                pending.extend(plan.mutation_arms(m).map(|id| plan.action(id).body));
             }
         }
     });
@@ -989,8 +992,13 @@ fn request_factory(plan: &Plan, fetch: &exact_plan::FetchesRow) -> Result<String
     Ok(crate::admission::auth::factory(plan, fetch, request))
 }
 
-fn mutation_handler(plan: &Plan, census: &mut crate::census::Census, index: usize) -> String {
-    let Some(id) = plan.mutations[index].then else {
+fn mutation_handler(
+    plan: &Plan,
+    census: &mut crate::census::Census,
+    index: usize,
+    action: Option<exact_plan::ActionsId>,
+) -> String {
+    let Some(id) = action else {
         return "null".into();
     };
     let body = census.action_expression(
@@ -999,7 +1007,15 @@ fn mutation_handler(plan: &Plan, census: &mut crate::census::Census, index: usiz
         &crate::expr::Scope::default(),
         &format!("mutation:{index}"),
     );
-    format!("({})=>{{{body}}}", crate::window_mode::argument(plan))
+    let params = match (
+        plan.action(id).params.len,
+        crate::window_mode::argument(plan),
+    ) {
+        (0, mode) => mode,
+        (_, "") => "p0",
+        _ => "p0,mode",
+    };
+    format!("({params})=>{{{body}}}")
 }
 
 pub(crate) const TX_NAV_HANDLER: &str = concat!(
@@ -1085,9 +1101,16 @@ pub(crate) fn emit_source_tables(
             ));
             continue;
         }
-        let then_fn = mutation_handler(plan, census, mutation_id);
+        let mut handlers = format!(
+            "then:{}",
+            mutation_handler(plan, census, mutation_id, row.then)
+        );
+        if let Some(action) = plan.failure_action(mutation_id) {
+            let failed = mutation_handler(plan, census, mutation_id, Some(action));
+            handlers.push_str(&format!(",completed:[],failed:{failed}"));
+        }
         let dec = crate::resource::decode(plan, row.ty, "v", Some(plan.str(row.name)))?;
-        js.push_str(&mutation_row(plan, development, row, slot, &then_fn, &dec));
+        js.push_str(&mutation_row(plan, development, row, slot, &handlers, &dec));
     }
     Ok(reply_source)
 }
@@ -1115,7 +1138,7 @@ pub(crate) fn emit_sibling_mutation_registration(
     for m in route.mutations {
         let row = &plan.mutations[m];
         let dec = crate::resource::decode(plan, row.ty, "v", Some(plan.str(row.name)))?;
-        let then_fn = mutation_handler(plan, census, m);
+        let then_fn = mutation_handler(plan, census, m, row.then);
         muts.push(format!("[{m},v=>{dec},{then_fn}]"));
     }
     let mut registration = format!(

@@ -136,3 +136,46 @@ fn safe_area_keeps_the_native_region_and_alignment_bits() {
             .is_err());
     }
 }
+
+/// CSS reads `light-dark()`'s name in any ASCII case, as it reads `rgb()`'s
+/// and `oklch()`'s: each spelling sets the same value as the lower-case one,
+/// on a colour row, with a wide half, in a shadow and in a gradient stop.
+#[test]
+fn light_dark_is_named_in_any_case() {
+    let set = |id: StyleId, text: &str| {
+        let mut style = StyleProps::default();
+        style
+            .set_dynamic(id, &StyleValue::Text(text.into()))
+            .map(|_| style)
+    };
+    for (id, lower) in [
+        (StyleId::TextColor, "light-dark(#ffffff, #000000)"),
+        (StyleId::BackgroundColor, "light-dark(red, blue)"),
+        (
+            StyleId::TextColor,
+            "light-dark(oklch(0.7 0.1 200), #000000)",
+        ),
+        (StyleId::BoxShadow, "0 1px 2px light-dark(#000, #fff)"),
+        (
+            StyleId::BackgroundImage,
+            "linear-gradient(light-dark(red, blue), green)",
+        ),
+    ] {
+        let want = set(id, lower).unwrap_or_else(|e| panic!("{lower}: {e:?}"));
+        for name in ["LIGHT-DARK(", "Light-Dark(", "light-DARK("] {
+            let text = lower.replace("light-dark(", name);
+            let got = set(id, &text).unwrap_or_else(|e| panic!("{text}: {e:?}"));
+            assert_eq!(got, want, "{text}");
+        }
+    }
+    let pair = ColorValue::parse_light_dark("LIGHT-DARK(#000, #fff)");
+    assert_eq!(pair, ColorValue::parse_light_dark("light-dark(#000, #fff)"));
+    assert!(pair.is_some());
+    for bad in [
+        "LIGHT-DARK (#000, #fff)",
+        "LIGHT-DAR(#000, #fff)",
+        "LIGHT-DARK(#000, #fff",
+    ] {
+        assert_eq!(ColorValue::parse_light_dark(bad), None, "{bad}");
+    }
+}

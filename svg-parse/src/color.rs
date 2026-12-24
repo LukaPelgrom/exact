@@ -45,6 +45,15 @@ pub fn top_level_comma(inner: &str) -> Option<usize> {
     })
 }
 
+/// The text inside `light-dark(…)`, its name in any ASCII case as CSS reads
+/// a function's name (CSS Syntax 3 §4.3.4).
+pub fn light_dark_args(text: &str) -> Option<&str> {
+    let head = text
+        .get(..11)
+        .filter(|h| h.eq_ignore_ascii_case("light-dark("))?;
+    text[head.len()..].strip_suffix(')')
+}
+
 /// A parsed SVG colour value for build-time vector lowering.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ParsedColor {
@@ -77,10 +86,7 @@ pub fn parse_color_value(text: &str) -> Option<ParsedColor> {
         {
             return Some(ParsedColor::Unsupported("profiled"));
         }
-        if let Some(inner) = trimmed
-            .strip_prefix("light-dark(")
-            .and_then(|s| s.strip_suffix(')'))
-        {
+        if let Some(inner) = light_dark_args(trimmed) {
             let comma = top_level_comma(inner)?;
             return Some(
                 match (

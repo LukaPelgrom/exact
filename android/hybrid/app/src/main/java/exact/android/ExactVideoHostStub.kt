@@ -5,6 +5,7 @@ import android.graphics.Canvas
 import android.widget.FrameLayout
 import java.nio.ByteBuffer
 
+internal const val EXACT_VIDEO_ENABLED = false
 internal const val EXACT_VIDEO_CONTROLS_ENABLED = false
 
 /**
@@ -17,7 +18,6 @@ internal class ExactVideoHost(
     @Suppress("UNUSED_PARAMETER") canvasView: ExactCanvasView,
     @Suppress("UNUSED_PARAMETER") address: (String) -> String,
 ) {
-    val enabled: Boolean = false
     fun clear() {}
     fun resetAll() {}
     fun applyTail(@Suppress("UNUSED_PARAMETER") buf: ByteBuffer) {}

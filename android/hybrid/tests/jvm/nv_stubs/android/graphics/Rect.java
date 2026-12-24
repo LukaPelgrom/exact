@@ -29,6 +29,11 @@ public final class Rect {
         right = r;
         bottom = b;
     }
+    public boolean intersect(int l, int t, int r, int b) {
+        if (left >= r || right <= l || top >= b || bottom <= t) return false;
+        set(Math.max(left, l), Math.max(top, t), Math.min(right, r), Math.min(bottom, b));
+        return true;
+    }
     public int width() { return right - left; }
     public int height() { return bottom - top; }
     public boolean isEmpty() { return left >= right || top >= bottom; }

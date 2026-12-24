@@ -4,6 +4,8 @@ import android.graphics.Canvas
 import android.view.MotionEvent
 import android.view.View
 
+internal const val GESTURE_TRANSFORMS = false
+
 @Suppress("UNUSED_PARAMETER")
 class GestureController(
     private val hostView: View,
@@ -30,7 +32,7 @@ class GestureController(
         for (id in scene.motionIds) {
             val motion = scene.nodes[id]?.motion ?: continue
             if (motion.kind != 0) missing("gesture handles")
-            if (motion.timing != null) missing("transitions")
+            if (motion.timing != null || motion.opacityTiming != null || motion.translateTiming != null) missing("transitions")
             if (motion.scale != 1f) missing("scale")
         }
     }

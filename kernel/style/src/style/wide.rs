@@ -209,10 +209,7 @@ pub fn parse_wide(text: &str) -> Option<ColorValue> {
 /// What [`parse_wide`] interns, or with `legacy`, what [`parse_written`] does.
 fn intern(text: &str, legacy: bool) -> Option<ColorValue> {
     let text = text.trim();
-    let (light, dark, canonical, modern) = if let Some(inner) = text
-        .strip_prefix("light-dark(")
-        .and_then(|t| t.strip_suffix(')'))
-    {
+    let (light, dark, canonical, modern) = if let Some(inner) = super::light_dark_args(text) {
         let comma = super::top_level_comma(inner)?;
         let (a, b) = (inner[..comma].trim(), inner[comma + 1..].trim());
         let pa = ParsedHalf::parse(a)?;

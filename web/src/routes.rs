@@ -32,6 +32,8 @@ pub(crate) use fragments::{fragment_link, unmatched_link};
 pub(crate) use moves::{back_or_select, moves_router, operations, Operations};
 #[path = "route_requests.rs"]
 pub(crate) mod requests;
+#[path = "route_slide.rs"]
+pub(crate) mod slide;
 #[path = "route_split.rs"]
 pub(crate) mod split;
 

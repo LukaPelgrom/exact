@@ -2590,7 +2590,7 @@ flags = [
 ]
 args = [
   { name = "set", type = "path", required = false, help = "Release set JSON." },
-  { name = "ios-build", type = "string", required = false, omit_if_absent = true, help = "Check expressions for RECORD_SHA256:EXECUTABLE." },
+  { name = "ios-build", type = "string", required = false, omit_if_absent = true, help = "Check expressions and selected styles for RECORD_SHA256:EXECUTABLE." },
   { name = "fleet-sha256", type = "string", required = false, help = "Pin this digest and require all routes." },
   { name = "profile", type = "string", required = false, help = "Policy check only." },
   { name = "bootstrap", type = "path", required = false, help = "Binary delivery.json." },
@@ -2603,7 +2603,7 @@ side_effects = ["writes-files"]
 progress = "none"
 cancellation = "per-file"
 refusals = ["push.update-refused", "push.unavailable", "push.evolution-refused"]
-refused = '{ "type":"object","required":["ios_expressions"],"properties":{"ios_expressions":{"type":"object","required":["status"],"properties":{"status":{"enum":["not checked","refused"]}}}} }'
+refused = '{ "type":"object","required":["ios_expressions","ios_styles"],"properties":{"ios_expressions":{"type":"object","required":["status"],"properties":{"status":{"enum":["not checked","checked","refused"]}}},"ios_styles":{"type":"object","required":["status"],"properties":{"status":{"enum":["not checked","partial","refused"]}}}} }'
 output = '''
 {
   "type": "object",
@@ -2622,6 +2622,7 @@ output = '''
     "bootstrap_provenance": { "enum": ["unverified"] },
     "plan_decoding": { "enum": ["pending", "passed"] },
     "ios_expressions": { "type": "object", "required":["status"], "properties":{"status":{"enum":["checked","not checked"]}} },
+    "ios_styles": { "type": "object", "required":["status"], "properties":{"status":{"enum":["partial","not checked"]}} },
     "recovery": { "type": "object" },
     "release": { "type": ["object", "null"] },
     "manifest_sha256": { "type": "string" },

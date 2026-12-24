@@ -536,7 +536,8 @@ fn build_topology(
     if root.arm.is_some()
         || root_kind(&root).is_none_or(|k| {
             k == LayoutKind::Metadata
-                || (k.is_leaf() && !matches!(k, LayoutKind::Text | LayoutKind::AbsentText))
+                || !(k.accepts_child(LayoutKind::Container)
+                    || matches!(k, LayoutKind::Text | LayoutKind::AbsentText))
         })
     {
         return Err("regions.container");

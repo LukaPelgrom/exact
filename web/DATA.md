@@ -45,6 +45,18 @@ Give each Contract source a named export in `app.ts`. For example, a call to `he
 
 A mutation can also request a pure result from a named TypeScript export. For example, `send saved = formatDraft(draft)` calls `export function formatDraft(draft)` after the action commits. The reply must match the mutation’s declared shape. On success the mutation refreshes its resources and runs its `then` action.
 
+Use `on failed(e)` to act once per accepted failure. The handler gets that send's error even if a retry has already finished. Inside the handler, `saved = none` clears only that failure. Cancelled or superseded requests and replies to a retired component never call the handler.
+
+```contract
+  state note = ""
+  mutation saved as shape bool then done
+    on failed(e):
+      saved = none
+      note = "Couldn't save."
+  action done:
+    note = "Saved."
+```
+
 When a resource's or mutation's TypeScript export throws or rejects, the `code` of its `Failure` is the error's `code` data property, such as `"E_CONFLICT"`, if that is a string of 1 to 64 printable ASCII characters without spaces. Otherwise the code is `"error"`. Read it with `match failure(saved) { case some(x) => x.code, case none => "" }`.
 
 On an HTTP status outside 200–299, Exact checks the JSON object's own top-level `reason` first, then the field named by `refusal` on the source or its `api`. The first nonempty string supplies both `Failure.code` and `Failure.reason`. For example, with `refusal "error"`, a 409 with `{"error":"duplicate_post"}` gives `"duplicate_post"` for both. If neither field qualifies, `code` is `"error"` and `reason` is `""`. Only successful replies use `pointer`.

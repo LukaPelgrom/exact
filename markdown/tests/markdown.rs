@@ -446,8 +446,9 @@ fn adversarial_input_stays_linear() {
     let brackets = "[".repeat(20_000) + "]";
     let closers = "a* ".repeat(20_000);
     let marks = "**a** ".repeat(20_000);
+    let nested = "*a ".repeat(20_000) + &"b* ".repeat(20_000);
     let url = format!("https://e/{}", ")".repeat(20_000));
-    for source in [&brackets, &closers, &marks, &url] {
+    for source in [&brackets, &closers, &marks, &nested, &url] {
         style(source, None);
         segments(source, 0);
     }

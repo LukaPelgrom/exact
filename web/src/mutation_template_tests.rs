@@ -250,6 +250,25 @@ fn seeded_resource_delivery_keeps_replies_without_a_mutation_queue() {
 }
 
 #[test]
+fn seeded_failure_handlers_need_unique_delivery_and_landing_hooks() {
+    let source = request_template(include_str!("mutation.js"), true, true);
+    assert!(!source.contains("recordReply("));
+    for hook in [
+        "if(success&&mutation.then)mutation.due=sample();",
+        "result=turn(m.then);",
+        "if(hidden)return verdict='Accepted';",
+        "if(mutation.mode==='queue'",
+        "mutation.active.length>=64",
+        "head.request=requestFor(source,args);",
+    ] {
+        for replacement in [String::new(), hook.repeat(2)] {
+            let mut seeded = source.replace(hook, &replacement);
+            assert!(failure_actions(&mut seeded, true, true).is_err(), "{hook}");
+        }
+    }
+}
+
+#[test]
 fn seeded_local_control_selection_requires_the_declared_delivery_alternatives() {
     let source = include_str!("mutation.js");
     let local = transaction_template(source, true).unwrap();
@@ -320,11 +339,13 @@ fn seeded_host_reply_requires_one_template_point() {
 fn seeded_routed_turn_disallows_absent_and_duplicate_template_points() {
     let plan = contract::compile("component App\n  view\n    text \"Gate\"\n").unwrap();
     let runtime = transaction_template(include_str!("mutation.js"), false).unwrap();
-    let plan = crate::plan::Plan::new(&plan);
+    let mut plan = crate::plan::Plan::new(&plan);
+    plan.facts.route_options.slide = true;
     for blur in [false, true] {
         plan.facts.route_blur.set(blur);
         assert!(route_turn(&plan, runtime.clone(), false, false).is_ok());
         for anchor in [
+            "const saved=snapshot();",
             "gates();",
             "commitView();",
             "function commitView(){patch(r,prepared);}",

@@ -495,6 +495,7 @@ fn build_preview_file(base_file: &File, base_types: Option<&Types>, p: &PreviewD
         provides,
         exposes: Vec::new(),
         slot: false,
+        unnamed_slot: false,
         states: Vec::new(),
         persist: Vec::new(),
         derives: Vec::new(),

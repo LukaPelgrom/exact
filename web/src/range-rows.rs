@@ -22,6 +22,7 @@ fn single_read(plan: &Plan) -> bool {
             .mutations
             .iter()
             .all(|m| m.mode == exact_plan::MutationMode::Newest && m.then.is_none())
+        && plan.mutation_failures.is_empty()
         && plan.mutations.len() == 1
         && plan.resources.len() == 1
         && plan.resources[0].gate.is_empty()

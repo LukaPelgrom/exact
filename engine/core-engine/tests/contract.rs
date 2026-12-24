@@ -236,8 +236,8 @@ fn receipt(h: exact_scene::Header) -> Acknowledgement {
     Acknowledgement::new(h.session, h.revision, h.generation)
 }
 
-#[path = "contract/conditional_layout.rs"]
 mod conditional_layout;
+mod select;
 
 #[test]
 fn host_acknowledges_the_taken_image_and_gets_the_suffix_afterward() {
@@ -1341,12 +1341,12 @@ fn popup_titles_reserve_only_the_fallbacks_the_host_displays() {
     present(&mut engine, &mut scene);
     let root = scene.item(scene.tables().roots[0]).unwrap();
     let (select, node) = (root.children[0], root.children[1]);
-    let width = |ios| (if cfg!(exact_host_appkit) { 4. } else { ios }) * 8. + MENU_PAD;
-    assert_eq!(scene.item(select).unwrap().node.width, width(6.));
+    let width = (if cfg!(exact_host_appkit) { 4. } else { 6. }) * 8. + MENU_PAD;
+    assert_eq!(scene.item(select).unwrap().node.width, width);
     assert_eq!(engine.post(Event::Press { node }), Verdict::Queued);
     assert_eq!(engine.run(), Verdict::Accepted);
     received(&mut engine, &mut scene);
-    assert_eq!(scene.item(select).unwrap().node.width, width(9.));
+    assert_eq!(scene.item(select).unwrap().node.width, width);
 }
 
 #[test]

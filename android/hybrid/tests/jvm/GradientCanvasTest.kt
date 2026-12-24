@@ -352,6 +352,10 @@ object GradientCanvasTest {
         }
         fun skipsParentFill() = isNodeOccludedByOpaqueChild(scene, parent, false, 0, false) { null }
         requireTrue(skipsParentFill()) { "an opaque child gradient covers the parent fill" }
+        val moved = GestureController.TransformState().apply { tx = 40f }
+        requireTrue(!isNodeOccludedByOpaqueChild(scene, parent, false, 0, false) { moved }) {
+            "a moving gradient leaves its parent's background visible"
+        }
         checkHit(-1)
         scene.trackNativeViews = true
         val before = scene.nativeViewLayoutSeq

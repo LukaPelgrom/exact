@@ -747,15 +747,12 @@ fn ios_fixture() -> (Fixture, Vec<u8>) {
     (f, bootstrap)
 }
 
-fn expression_record(
-    plan: &[u8],
-    bootstrap: &[u8],
-) -> exact_apple_tool::build::delivery::LinkedExpressions {
-    use exact_apple_tool::build::delivery::{linked_bodies, LinkedExpressions};
+fn build_record(plan: &[u8], bootstrap: &[u8]) -> exact_apple_tool::build::delivery::BuildRecord {
+    use exact_apple_tool::build::delivery::{BuildRecord, LinkedValues};
     let plan = exact_plan::Plan::decode(plan).unwrap();
     exact_core_link::emit_uikit(&plan, false, false, true, false).unwrap();
-    let bodies = linked_bodies(&plan, false).unwrap();
-    LinkedExpressions::new(b"release", Some(bootstrap), bodies)
+    let links = LinkedValues::collect(&plan, false).unwrap();
+    BuildRecord::new(b"release", Some(bootstrap), links)
 }
 
 fn selected_build(raw: &[u8]) -> String {
@@ -795,7 +792,7 @@ fn seeded_ios_expression_coverage_follows_the_release_linker() {
                 (2, &[("evolution.json", STATE), ("hello.plan", &next)]),
             ],
         );
-        let record = expression_record(&prior, &bootstrap);
+        let record = build_record(&prior, &bootstrap);
         let exe = b"release";
         let raw = serde_json::to_vec(&record).unwrap();
         let mut files = pair.inputs();
@@ -814,8 +811,10 @@ fn seeded_ios_expression_coverage_follows_the_release_linker() {
             if reason.contains("body-unlinked") {
                 assert_eq!(detail["status"], "refused");
                 assert_eq!(detail["missing_uses"], 3);
+                assert_eq!(out.result["ios_styles"]["status"], "partial");
             } else {
                 assert_eq!(detail["status"], "not checked");
+                assert_eq!(out.result["ios_styles"]["status"], "not checked");
             }
             assert!(!dir.0.join("stage").exists() && !dir.0.join("origin").exists());
         };
@@ -824,13 +823,24 @@ fn seeded_ios_expression_coverage_follows_the_release_linker() {
         files.push(("linked-expressions.json", &raw));
         if translated {
             let mut edited = serde_json::to_value(&record).unwrap();
-            let keys = edited["bodies"].as_array_mut().unwrap();
+            let keys = edited["links"]["bodies"].as_array_mut().unwrap();
             keys.insert(3, json!([2, 4, 0, 0, 0, 40]));
             keys.insert(5, json!([2, 6, 0, 0, 0, 40]));
             let bytes = serde_json::to_vec(&edited).unwrap();
             let mut tampered = files.clone();
             tampered[sidecar].1 = &bytes;
             refused(&check, &tampered, "Record digest mismatch");
+            let mut old = serde_json::to_value(&record).unwrap();
+            old["version"] = json!(1);
+            old["bodies"] = old.as_object_mut().unwrap().remove("links").unwrap()["bodies"].take();
+            let bytes = serde_json::to_vec(&old).unwrap();
+            let mut legacy = files.clone();
+            legacy[sidecar].1 = &bytes;
+            refused(
+                &format!("{CHECK} {}", selected_build(&bytes)),
+                &legacy,
+                "version 2",
+            );
         }
         let mut damaged = files.clone();
         let mut bad = next.clone();
@@ -858,12 +868,17 @@ fn seeded_ios_expression_coverage_follows_the_release_linker() {
             assert_eq!(out.result["plan_decoding"], "pending");
             let detail = &out.result["ios_expressions"];
             assert_eq!(detail["status"], "checked");
+            let styles = &out.result["ios_styles"];
+            assert_eq!(styles["status"], "partial");
+            assert_eq!(styles["not_checked"], detail["not_checked"]);
+            assert!(out.text.contains("style coverage partial"));
             assert_eq!(detail["builds"], 1);
             assert_eq!(detail["executable_sha256"], encode_hex(blob(exe).sha256));
             assert_eq!(
                 detail["not_checked"],
                 json!([
-                    "styles (including CSS keyframes)",
+                    "other style readers, including display scope and paint options",
+                    "runtime results of open style expressions, animation playback and layout admission",
                     "native providers",
                     "imported modules",
                     "bytecode execution (app.ibc)",
@@ -943,6 +958,7 @@ fn unselected_build_preserves_the_mobile_receipt() {
     let (out, _) = super::run(CHECK, &pair.inputs());
     assert_eq!(out.verdict, Verdict::Pass);
     assert!(out.result.get("ios_expressions").is_none());
+    assert!(out.result.get("ios_styles").is_none());
     assert!(out.receipt.input["args"].get("ios-build").is_none());
     assert!(!out.text.contains("expression coverage"));
 }
@@ -953,7 +969,7 @@ fn large_plan_keeps_its_linked_expressions() {
     let mut plan =
         contract::compile("component App:\n  state n = 1\n  view:\n    text n\n").unwrap();
     let small = plan.encode();
-    let mut raw = serde_json::to_vec(&expression_record(&small, &bootstrap)).unwrap();
+    let mut raw = serde_json::to_vec(&build_record(&small, &bootstrap)).unwrap();
     // An authenticated record can also exceed the release document limit.
     raw.resize((64 << 20) + 1, b' ');
     plan.strings.push("x".repeat(64 << 20));
@@ -1000,8 +1016,8 @@ fn android_first_cannot_stage_a_set_before_ios_coverage() {
         bootstrap.clone(),
         [(1, &assets), (2, &assets)],
     );
-    let mut record = expression_record(&plan, &bootstrap);
-    record.bodies.clear();
+    let mut record = build_record(&plan, &bootstrap);
+    record.links.bodies.clear();
     let raw = serde_json::to_vec(&record).unwrap();
     let mut files = ios.inputs();
     files.extend(android.inputs());
@@ -1035,4 +1051,142 @@ fn android_first_cannot_stage_a_set_before_ios_coverage() {
         out.findings
     );
     assert!(!dir.0.join("origin").exists());
+}
+
+#[test]
+fn seeded_ios_style_coverage_follows_the_release_linker() {
+    let (f, bootstrap) = ios_fixture();
+    let source = r#"component App:
+  state count = 1
+  view:
+    column padding-top=24:
+      text (count == 1 ? "Today" : "Away")
+"#;
+    let top = source.replace("24", r#""env(safe-area-inset-top)""#);
+    let bottom = top.replace("inset-top", "inset-bottom");
+    let template = source.replace("padding-top=24", "width=`calc(10vw + ${count}px)`");
+    let two = top.replace(
+        "text (",
+        "column padding-top=\"env(safe-area-inset-top)\":\n        text (",
+    );
+    let scalar = source.replace(r#"(count == 1 ? "Today" : "Away")"#, "`${count}px`");
+    let animation = r#"keyframes fade:
+  from opacity=0
+  to opacity=1
+component App:
+  view:
+    box animation="fade 200ms linear forwards"
+"#;
+    let grid = r#"component App:
+  state wide = true
+  view:
+    column:
+      view display="grid" grid-template-columns="1fr"
+      view display="grid" grid-template-columns="2fr"
+      text (wide ? "2fr" : "1fr")
+"#;
+    let spacing = scalar.replace("padding-top=24", r#"letter-spacing="2px""#);
+    let pixels = spacing.replace("letter-spacing", "padding-top");
+    let gap = scalar.replace("padding-top=24", "gap=`calc(10vw + ${count}px)`");
+    let moved = two.replace("inset-top", "inset-bottom");
+    let wider = template.replace("10vw", "20vw");
+    let padding = scalar.replace("24", "`${count}px`");
+    let edge = padding.replace("padding-top", "border-top-width");
+    let height = padding.replace("padding-top", "line-height");
+    let tracks = grid.replacen("=\"2fr\"", "=(wide ? \"2fr\" : \"1fr\")", 1);
+    let stop = animation.replace("to opacity=1", "to opacity=0.5");
+    let rem = spacing.replace("2px", "1rem");
+    for (base, edit, property, missing_bodies, missing_styles) in [
+        (source, top.clone(), "padding-top", 2, 1),
+        (top.as_str(), bottom, "padding-top", 0, 1),
+        (&template, wider, "width", 0, 1),
+        (&two, moved, "padding-top", 0, 2),
+        (&padding, edge, "border-top-width", 0, 1),
+        (&scalar, padding.clone(), "padding-top", 0, 1),
+        (&scalar, height, "line-height", 0, 1),
+        (grid, tracks, "grid-template-columns", 0, 1),
+        (animation, stop, "animation", 0, 1),
+        (&spacing, rem, "letter-spacing", 0, 1),
+        (&pixels, spacing.clone(), "letter-spacing", 0, 1),
+        (&scalar, gap, "gap", 0, 0),
+    ] {
+        let prior = contract::compile(base).unwrap().encode();
+        let next = contract::compile(&edit).unwrap().encode();
+        let pair = Pair::signed(
+            &f,
+            f.root.issued_at + 15,
+            bootstrap.clone(),
+            [
+                (1, &[("evolution.json", STATE), ("hello.plan", &prior)]),
+                (2, &[("evolution.json", STATE), ("hello.plan", &next)]),
+            ],
+        );
+        let mut files = pair.inputs();
+        files.push(("App.app/App", b"release"));
+        files.push((
+            "fleet.json",
+            br#"[{"route":"ios","bootstrap":"delivery.json","recovery":"prior/update.json"}]"#,
+        ));
+        files.push(("set.json",br#"{"fleet":"fleet.json","changes":[{"route":"ios","candidate":"next/update.json"}],"exclude":[]}"#));
+        let record = |plan| serde_json::to_vec(&build_record(plan, &bootstrap)).unwrap();
+        let unlinked = record(&prior);
+        if property == "gap" {
+            files.push(("linked-expressions.json", &unlinked));
+            let (out, _) = super::run(&format!("{CHECK} {}", selected_build(&unlinked)), &files);
+            assert_eq!(out.verdict, Verdict::Findings);
+            assert_eq!(out.result["ios_styles"]["status"], "not checked");
+            assert_eq!(out.result["ios_expressions"]["status"], "not checked");
+            let why = &out.findings[0].message;
+            assert!(
+                why.contains("not checked") && why.contains(property) && why.contains("pixel"),
+                "{why}"
+            );
+            continue;
+        }
+        let linked = record(&next);
+        #[cfg(unix)]
+        let set = "exact push --set set.json --out origin";
+        for (check, stage) in [
+            (CHECK.to_owned(), STAGE.to_owned()),
+            #[cfg(unix)]
+            (format!("{set} --check"), format!("{set} --publish")),
+        ] {
+            let run = |command: &str, raw| {
+                let mut inputs = files.clone();
+                inputs.push(("linked-expressions.json", raw));
+                super::run(&format!("{command} {}", selected_build(raw)), &inputs)
+            };
+            let (ok, _) = run(&check, &linked);
+            assert_eq!(ok.verdict, Verdict::Pass, "{:?}", ok.findings);
+            assert_eq!(ok.result["ios_styles"]["status"], "partial");
+            let stage = format!(
+                "{stage} --expect {}",
+                ok.result["comparison"].as_str().unwrap()
+            );
+            for command in [check, stage] {
+                let (out, dir) = run(&command, &unlinked);
+                assert_eq!(out.verdict, Verdict::Findings, "{out:?}");
+                let why = &out.findings[0].message;
+                assert!(
+                    why.contains("style.value-unlinked") && why.contains(property),
+                    "{why}"
+                );
+                assert_eq!(
+                    out.result["ios_expressions"]["missing_uses"],
+                    missing_bodies
+                );
+                assert_eq!(out.result["ios_styles"]["status"], "refused");
+                assert_eq!(out.result["ios_styles"]["missing_bindings"], missing_styles);
+                assert_eq!(
+                    out.result["ios_expressions"]["status"],
+                    if missing_bodies == 0 {
+                        "checked"
+                    } else {
+                        "refused"
+                    }
+                );
+                assert!(!dir.0.join("stage").exists() && !dir.0.join("origin").exists());
+            }
+        }
+    }
 }

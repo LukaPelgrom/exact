@@ -730,7 +730,7 @@ impl<'a> Layout<'a> {
                 .windows(2)
                 .take_while(|pair| !matches!(pair[0].kind, TokenKind::Newline | TokenKind::Eof))
                 .filter(|pair| {
-                    matches!(&pair[0].kind, TokenKind::Ident(name) if name == "key")
+                    matches!(&pair[0].kind, TokenKind::Ident(name) if name == crate::grammar_table::VIEW_KEY)
                         && pair[1].kind == TokenKind::Punct("=")
                 })
                 .map(|pair| pair[0].span),

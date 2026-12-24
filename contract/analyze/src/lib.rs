@@ -266,7 +266,7 @@ pub fn check_all(checked: &Checked<'_>) -> Result<Analysis, Vec<AnalyzeError>> {
         errors.extend(check_mutation_continuations(scoped));
         errors.extend(sends::check(scoped));
         if ci == 0 {
-            errors.extend(gates::check(scoped, &file.fns));
+            errors.extend(gates::check(expanded, &file.fns));
         }
         let view = View {
             file,

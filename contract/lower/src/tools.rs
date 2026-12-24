@@ -87,7 +87,7 @@ impl Lowerer<'_> {
                     return Err(err_one(
                         "tool-condition-type",
                         format!(
-                            "`{clause} when` of `tool {}` is a condition, a bool; this is {ty:?}",
+                            "`{clause} when` of `tool {}` is a condition, a bool; this is `{ty}`",
                             t.name
                         ),
                         t.span,

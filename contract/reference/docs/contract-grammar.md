@@ -223,8 +223,10 @@ mutation accepts, with `e` bound to that send's `Failure`. Late replies to
 cancelled or superseded sends and replies to a retired component do not run
 the handler. It cannot send the same mutation, even through an action it calls.
 
-Static web publication refuses `on failed(e):`. For a mutation named `saved`,
-use `if failed(saved):` in the view to show a retry button.
+The handler runs on a later turn, even if Exact detects the failure while
+preparing the request. For a mutation named `saved`, writing `saved = none`
+in its handler acknowledges only that failure. It preserves the last answer
+and any newer send.
 
 Finite string parameters are written `enum<"draft", "published">`. Members must be
 quoted, distinct strings, with at least one member. A literal call argument must be a

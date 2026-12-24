@@ -66,6 +66,10 @@ fn card(body: &str) -> String {
     format!("component Card\n  slot\n  view\n{body}")
 }
 
+fn bound_card(body: &str) -> String {
+    format!("component Card:\n  slot:\n    tone = 1\n  view:\n{body}")
+}
+
 fn with<'e>(all: &'e [CompileError], id: &str) -> Vec<&'e CompileError> {
     all.iter().filter(|e| e.id == id).collect()
 }
@@ -79,6 +83,25 @@ fn a_library_slot_placed_once_and_shown_compiles() {
         true,
     );
     assert!(all.is_empty(), "{all:?}");
+}
+
+#[test]
+fn slot_bindings_require_a_visible_place_for_children() {
+    for (name, body, id) in [
+        (
+            "bound-absent",
+            "    column\n",
+            "lower-anatomy-slot-placement",
+        ),
+        (
+            "bound-hidden",
+            "    column opacity=0:\n      children\n",
+            "lower-anatomy-slot",
+        ),
+    ] {
+        let all = build(name, &bound_card(body), true, true);
+        assert!(!with(&all, id).is_empty(), "{name}: {all:?}");
+    }
 }
 
 #[test]
@@ -112,6 +135,11 @@ fn the_slot_is_placed_once_unconditionally_never_forwarded() {
             "match",
             "    column\n      match none\n        case some(x)\n          children\n        case none\n          text \"a\"\n",
             "inside a `match`",
+        ),
+        (
+            "keyed",
+            "    column\n      Box() key=1\n        children\n\ncomponent Box\n  slot\n  view\n    column\n      children\n",
+            "key=",
         ),
         (
             "forwarded",
@@ -306,19 +334,42 @@ fn the_ir_records_the_slot_chain() {
         &format!("{at}/package.json"),
         r#"{"name":"@acme/lib","version":"1.0.0","private":true,"exports":{".":"./index.contract"}}"#,
     );
+    let card = bound_card(
+        r#"    column opacity="lib.op" padding="lib.pad":
+      column hidden=false:
+        children
+"#,
+    );
+    // Both views contain `children`. Only Card declares an unnamed slot.
+    let titled = "component Titled:
+  slot title
+  view:
+    column hidden=false:
+      @title
+      children
+";
     dir.write(
         &format!("{at}/index.contract"),
-        &card("    column opacity=\"lib.op\" padding=\"lib.pad\"\n      column hidden=false\n        children\n"),
+        &format!("{card}\n{titled}"),
     );
     dir.write(&format!("{at}/lib.forma"), DESIGN);
     dir.write("app/app.forma", APP_DESIGN);
     let app = dir.write(
         "app/app.contract",
-        "use Card from \"@acme/lib\"\n\ncomponent App\n  view\n    Card()\n      text \"fill\"\n",
+        r#"use Card, Titled from "@acme/lib"
+component App:
+  view:
+    column:
+      Card():
+        text "fill"
+      Titled()
+"#,
     );
     let params = contract::forma_params::params_of(&app);
     let design = exact_forma::parse(APP_DESIGN).unwrap();
     let ir = contract::forma_params::library(&params, Some(&design));
+    assert_eq!(ir[1]["identity"], "@acme/lib/index.contract#Titled", "{ir}");
+    assert_eq!(ir[1]["chain"], serde_json::json!([]), "{ir}");
     assert_eq!(ir[0]["identity"], "@acme/lib/index.contract#Card", "{ir}");
     assert_eq!(
         ir[0]["chain"],

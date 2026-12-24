@@ -95,26 +95,25 @@ pub(crate) fn declared(cx: &crate::cx::LowerCx, tag: &str, a: &Attr) -> bool {
 /// ([`declared`]) and the rest, which lower as any module tag's do; `None`
 /// when there are no declared props among them.
 pub(crate) fn split_declared(
-    cx: &crate::cx::LowerCx,
+    lower: &Lowerer<'_>,
     tag: &str,
     attrs: &[Attr],
 ) -> Option<(Vec<Attr>, Vec<Attr>)> {
+    let cx = &lower.cx;
     let view = cx.declared_views.get(tag)?;
-    let mount = view
-        .extension
-        .starts_with("local/")
-        .then(|| {
-            attrs
-                .iter()
-                .find(|a| a.name == "id" && matches!(a.value, contract_syntax::Expr::Str(..)))
-        })
-        .flatten();
+    // A literal id in the expanded view can still be a prop in a retained body.
+    let mount = attrs.iter().find(|a| {
+        a.name == "id"
+            && view.extension.starts_with("local/")
+            && (lower.components.active_def.is_some()
+                || matches!(a.value, contract_syntax::Expr::Str(..)))
+    });
     if mount.is_none() && !attrs.iter().any(|a| declared(cx, tag, a)) {
         return None;
     }
     let (mut props, rest): (Vec<_>, Vec<_>) =
         attrs.iter().cloned().partition(|a| declared(cx, tag, a));
-    // Keep the box id and send the same literal through the native prop
+    // Keep the box id and send the same value through the native prop
     // channel so hosts can resolve committed view commands.
     if let Some(id) = mount {
         props.push(Attr {
@@ -521,7 +520,10 @@ pub(crate) fn check_command(
                 }
             }
             for list in node.child_lists() {
-                stack.push((list, repeated || matches!(node, Node::Each { .. })));
+                stack.push((
+                    list,
+                    repeated || (matches!(node, Node::Each { .. }) && !node.is_keyed_use()),
+                ));
             }
         }
     }

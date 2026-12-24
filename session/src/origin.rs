@@ -210,7 +210,7 @@ impl exact_origin_start::Collection for Opened {
 type Report = exact_partition_writer::Report<CollectionCapability>;
 
 pub(super) struct PreparedCollection {
-    compiled: contract::CompiledCollection,
+    compiled: Arc<contract::CompiledCollection>,
     authored: bool,
     pub(super) offline_images: bool,
     app_id: String,
@@ -220,20 +220,22 @@ pub(super) struct PreparedCollection {
 
 impl PreparedCollection {
     pub(super) fn compile(app: &Path, data: Option<PathBuf>) -> Result<Self, String> {
-        Self::compile_in(app, data, CompileMode::Development)
+        Self::compile_in(app, data, CompileMode::Development, None)
     }
 
     pub(super) fn compile_in(
         app: &Path,
         data: Option<PathBuf>,
         mode: CompileMode,
+        shared: Option<Arc<contract::CompiledCollection>>,
     ) -> Result<Self, String> {
         let entry = app.join("app.contract");
-        let compiled = match mode {
-            CompileMode::Development | CompileMode::Authored => {
-                contract::compile_path_collection_mapped(&entry).map_err(|why| why.to_string())?
-            }
-            CompileMode::Verification => {
+        let compiled = match (shared, mode) {
+            (Some(app), _) => app,
+            (None, CompileMode::Development | CompileMode::Authored) => Arc::new(
+                contract::compile_path_collection_mapped(&entry).map_err(|why| why.to_string())?,
+            ),
+            (None, CompileMode::Verification) => {
                 let ported = contract::PortCompiled::captured(
                     &entry,
                     contract_lower::CaptureSites::Verification,
@@ -242,7 +244,7 @@ impl PreparedCollection {
                 let contract::PortCompiled::Collection(compiled) = ported else {
                     return Err("the app declares no origin collection; reopen it".into());
                 };
-                compiled
+                Arc::new(compiled)
             }
         };
         let mut prepared = Self::validate(app, compiled, data)?;
@@ -252,7 +254,7 @@ impl PreparedCollection {
 
     pub(super) fn validate(
         app: &Path,
-        compiled: contract::CompiledCollection,
+        compiled: Arc<contract::CompiledCollection>,
         data: Option<PathBuf>,
     ) -> Result<Self, String> {
         let app_id = checked_app_id(app, &compiled)?.to_owned();
@@ -326,8 +328,12 @@ fn dangling_link(path: &Path) -> Result<Option<PathBuf>, String> {
     Ok(None)
 }
 
-pub(super) type PrepareLink =
-    fn(&Path, Option<PathBuf>, CompileMode) -> Result<PreparedCollection, String>;
+pub(super) type PrepareLink = fn(
+    &Path,
+    Option<PathBuf>,
+    CompileMode,
+    Option<Arc<contract::CompiledCollection>>,
+) -> Result<PreparedCollection, String>;
 
 pub(super) type ProcessLink =
     fn(&Begun, &Path, PreparedCollection, AppCarriers) -> Result<Live, String>;
@@ -373,6 +379,7 @@ pub fn verification_collection(
         app,
         Some(dir.path().join("data")),
         CompileMode::Verification,
+        None,
     )?;
     prepared.authored = true;
     prepared.offline_images = offline_images;
@@ -454,7 +461,7 @@ fn launch_in<D: Door>(
     prepare_session: impl FnOnce() -> Result<(), String>,
     door: impl FnOnce(Worker<CollectionCapability>) -> D,
 ) -> Result<Collected<D>, String> {
-    let prepared = PreparedCollection::compile_in(app, data, mode)?;
+    let prepared = PreparedCollection::compile_in(app, data, mode, None)?;
     launch_prepared(tell, app, prepared, prepare_session, door)
 }
 

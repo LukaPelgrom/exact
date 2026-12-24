@@ -79,6 +79,7 @@ public class ViewGroup extends View implements ViewParent {
         dispatchDraw(canvas);
     }
 
+    protected boolean drawChild(Canvas canvas, View child, long drawingTime) { return false; }
     protected void dispatchDraw(Canvas canvas) {
         for (View c : children) {
             if (c.getVisibility() != GONE) c.draw(canvas);

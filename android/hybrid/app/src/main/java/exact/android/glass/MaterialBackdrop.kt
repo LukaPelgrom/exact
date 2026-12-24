@@ -35,9 +35,9 @@ internal val SceneNode.paintedBackground: Int
     get() = if (blurring) bgColor else backdrop?.solid ?: bgColor
 
 // saveLayerAlpha starts transparent. Its children cannot sample the destination behind the group.
-internal fun SceneNode.updateBackdropLayer(scene: SceneState, gestureOpacity: Float) {
+internal fun SceneNode.updateBackdropLayer(scene: SceneState, drawnOpacity: Float) {
     if (backdrop == null && children.isEmpty()) return
-    val isolated = opacity < 0.999f || gestureOpacity < 0.999f ||
+    val isolated = drawnOpacity < 0.999f ||
         (!isDialogRoot && parentId != 0 && scene.nodeById(parentId)?.inAlphaLayer == true)
     if (isolated != inAlphaLayer) {
         inAlphaLayer = isolated

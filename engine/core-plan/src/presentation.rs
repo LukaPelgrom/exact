@@ -559,7 +559,7 @@ pub(crate) fn transition_supported(
         && (host != AdmissionHost::AppKit || policy.transitions & !(64 | 16 | 0b111) == 0)
 }
 
-fn drag(plan: &Plan, handle: NodesId, photo: bool) -> Option<(NodesId, u32)> {
+pub fn drag(plan: &Plan, handle: NodesId, photo: bool) -> Option<(NodesId, u32)> {
     let node = plan.node(handle);
     let (prop, release) = if photo {
         (PropId::TransformDragFor, EventKind::Transformrelease)

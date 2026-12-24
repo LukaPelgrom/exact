@@ -63,7 +63,7 @@ private fun raiseTaskToFront(activity: ExactActivity, targetTaskId: Int) {
 private fun launchSecondaryWindow(activity: ExactActivity, url: String) {
     val appHost = activity.application as? ExactAppHost ?: return
     val token = appHost.mintInternalLaunchToken() ?: return
-    val launch = Intent(activity, ExactActivity::class.java).apply {
+    val launch = Intent(activity, ExactDocumentActivity::class.java).apply {
         putExtra(ExactActivity.EXTRA_INTERNAL_TOKEN, token)
         putExtra(ExactActivity.EXTRA_EXACT_URL, url)
         putExtra(ExactActivity.EXTRA_EXACT_ROOTED, true)

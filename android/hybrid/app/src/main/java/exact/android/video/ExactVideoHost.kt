@@ -23,6 +23,7 @@ import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
 
+internal const val EXACT_VIDEO_ENABLED = true
 internal const val EXACT_VIDEO_CONTROLS_ENABLED = ExactVideoControls.ENABLED
 
 /**
@@ -38,7 +39,6 @@ internal class ExactVideoHost(
     private val canvasView: ExactCanvasView,
     private val address: (String) -> String,
 ) {
-    val enabled: Boolean = true
 
     internal data class VideoSpec(
         val flags: Int,
@@ -169,7 +169,6 @@ internal class ExactVideoHost(
             transformFor = transformFor,
             ancestorCheck = ::isVideoAncestor,
             punchLeaf = punchLeaf,
-            isVisible = if (EXACT_NATIVE_VIEWS_ENABLED) ::isVideoVisible else { _ -> true },
         )
     }
 
@@ -381,7 +380,7 @@ internal class ExactVideoHost(
             }
         }
         if (bindings.isEmpty()) releaseHardwareLayerIfHeld()
-        if (EXACT_NATIVE_VIEWS_ENABLED && visibilityChanged) canvasView.invalidate()
+        if (visibilityChanged) canvasView.invalidate()
     }
 
     private fun syncStackOrder(live: Set<Int>) {
@@ -1232,7 +1231,6 @@ internal class ExactVideoHost(
             ancestorCheck: (Int) -> Boolean,
             punchLeaf: (Canvas, SceneNode, Float, Float) -> Unit,
             depth: Int = 0,
-            isVisible: (Int) -> Boolean = { true },
         ) {
             if (depth >= MAX_SCENE_DEPTH || container.children.isEmpty()) return
             val scSave = canvas.save()
@@ -1275,7 +1273,7 @@ internal class ExactVideoHost(
                 if (colEntry != null && colEntry.colW > 0f) {
                     canvas.clipRect(0f, 0f, colEntry.colW * density, chPx.coerceAtLeast(viewHeightPx))
                 }
-                if (isVideo && isVisible(child.id)) punchLeaf(canvas, child, cwPx, chPx)
+                if (isVideo) punchLeaf(canvas, child, cwPx, chPx)
                 if (isAncestor) {
                     punchVideoDescendants(
                         canvas,
@@ -1290,7 +1288,6 @@ internal class ExactVideoHost(
                         ancestorCheck,
                         punchLeaf,
                         depth + 1,
-                        isVisible,
                     )
                 }
                 canvas.restoreToCount(cSave)

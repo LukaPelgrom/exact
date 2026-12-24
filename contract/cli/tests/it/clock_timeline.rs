@@ -91,9 +91,50 @@ fn a_style_row_reads_a_parameter_by_its_bare_name() {
         node.style.width,
         exact_kernel_style::Dimension::Points(120.0)
     );
-    // A name that is neither a parameter nor a timeline is still refused.
-    let e = contract::compile(&source("width=wide")).unwrap_err();
-    assert_eq!(e.id, "contract-timeline-unknown");
+    // Any other name is refused where it is written: a declared timeline's too,
+    // which only `animation-timeline` takes.
+    for (declared, name) in [("", "wide"), ("timeline wide\n", "wide")] {
+        let source = format!("{declared}{}", source(&format!("width={name}")));
+        let e = contract::compile(&source).unwrap_err();
+        assert_eq!(
+            (e.id.as_str(), e.message.as_str()),
+            ("type-unknown-name", "unknown name `wide` in `style Tile`: a bare name here is a parameter (`w`); a CSS keyword is quoted, as in `display=\"flex\"`")
+        );
+        assert_eq!(
+            &source.lines().nth(e.span.line as usize - 1).unwrap()[e.span.col as usize - 1..],
+            "wide"
+        );
+    }
+    let e = contract::compile(
+        "style Tile():\n  width=wide\ncomponent App:\n  view:\n    box style=Tile\n",
+    )
+    .unwrap_err();
+    assert_eq!(
+        (e.id.as_str(), e.message.as_str()),
+        ("type-unknown-name", "unknown name `wide` in `style Tile`, which takes no parameters; a CSS keyword is quoted, as in `display=\"flex\"`")
+    );
+    let e = contract::compile(&source("animation-timeline=wide")).unwrap_err();
+    assert_eq!(
+        (e.id.as_str(), e.message.as_str()),
+        (
+            "contract-timeline-unknown",
+            "`animation-timeline=wide` in `style Tile`: no `timeline wide` is declared or used"
+        )
+    );
+}
+
+/// A `use` line cannot bring a style's parameter, so the check offers none.
+#[test]
+fn an_unknown_name_in_a_style_row_adds_no_use_line() {
+    let app = App::new("style-row-use");
+    let source = "style Tile(w: number)\n  width=wide\ncomponent App\n  view\n    text \"x\" style=[Tile(120)]\n";
+    let path = app.write("app.contract", source);
+    app.write("sizes.contract", "fn wide() -> number = 120\n");
+    let (report, _) = contract::check_and_fix_path(&path).unwrap();
+    let found = &report.diagnostics[0];
+    assert_eq!(found.error.id, "type-unknown-name");
+    assert!(found.fixes.is_empty(), "{:?}", found.fixes);
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), source);
 }
 
 #[test]

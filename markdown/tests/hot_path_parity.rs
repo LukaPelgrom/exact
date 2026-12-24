@@ -5,8 +5,8 @@
 mod allocations;
 
 use exact_markdown::{
-    pieces, style, style_with, wire, Atoms, ParagraphKind, Range, BOLD, CODE, ITALIC, LINK, MARKER,
-    STRIKE,
+    pieces, style, style_with, wire, Atoms, ParagraphKind, Range, BOLD, CODE, IMAGE, ITALIC, LINK,
+    MARKER, STRIKE,
 };
 
 #[test]
@@ -162,6 +162,59 @@ fn colons_without_slashes_do_not_rescan_the_line() {
         }
     }
     panic!("a line of colons repeatedly took over 16 times as long as plain text");
+}
+
+#[test]
+fn nested_emphasis_costs_no_more_than_the_same_marks_in_a_row() {
+    use std::time::{Duration, Instant};
+
+    const MARKS: usize = 20_000;
+    let time = |source: &str| {
+        let start = Instant::now();
+        let styled = style(source, None);
+        let elapsed = start.elapsed();
+        assert_eq!(styled.delimiters.len(), MARKS);
+        assert!(styled.spans.iter().all(|s| s.style == ITALIC));
+        elapsed
+    };
+    let row = "*a* ".repeat(MARKS);
+    let nested = "*a ".repeat(MARKS) + &"b* ".repeat(MARKS);
+    // Allow for scheduling delays on shared machines.
+    for _ in 0..3 {
+        let limit = time(&row).max(Duration::from_millis(1)) * 8;
+        if time(&nested) <= limit {
+            return;
+        }
+    }
+    panic!("nested emphasis repeatedly took over 8 times as long as the same marks in a row");
+}
+
+#[test]
+fn a_closing_mark_leaves_the_styles_and_link_of_the_marks_around_it() {
+    let source = "*a **b *c* d** [e ![f](g.png) h](https://i) j*";
+    let styled = style(source, None);
+    let spans: Vec<_> = styled
+        .spans
+        .iter()
+        .map(|s| {
+            let text = &source[s.range.start as usize..s.range.end as usize];
+            (text, s.style, s.href.as_str())
+        })
+        .collect();
+    assert_eq!(
+        spans,
+        [
+            ("a ", ITALIC, ""),
+            ("b ", ITALIC | BOLD, ""),
+            ("c", ITALIC | BOLD, ""),
+            (" d", ITALIC | BOLD, ""),
+            (" ", ITALIC, ""),
+            ("e ", ITALIC | LINK, "https://i"),
+            ("f", ITALIC | LINK | IMAGE, "g.png"),
+            (" h", ITALIC | LINK, "https://i"),
+            (" j", ITALIC, ""),
+        ]
+    );
 }
 
 #[test]

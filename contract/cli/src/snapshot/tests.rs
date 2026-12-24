@@ -143,7 +143,9 @@ fn the_family_size_is_injected_and_no_resource_is_declared() {
     }
     // A sole inject is checked as a written `exactViewport()` is at bake:
     // a field the fact does not supply, or of another type, is refused.
+    let written = "type Viewport = { width: number, height: number }";
     for (shape, edit) in [
+        ("", written),
         (
             "type Viewport = {\n  width: number,\n  title: string,\n}",
             "does not supply",
@@ -172,6 +174,21 @@ fn the_family_size_is_injected_and_no_resource_is_declared() {
                 .any(|e| e.id == "snapshot-viewport" && e.message.contains(edit)),
             "{shape}: {errors:?}"
         );
+    }
+    // A shape may take a primitive's name.
+    for (shape, name) in [
+        (written, "Viewport"),
+        ("type unit = { width: number }", "unit"),
+    ] {
+        compile(
+            &source(
+                "    column:\n      text title",
+                shape,
+                &format!("  inject:\n    snapshot_viewport: {name}\n"),
+            ),
+            &widget(),
+        )
+        .unwrap_or_else(|e| panic!("{shape}: {e:?}"));
     }
     let errors = compile(
         &source(

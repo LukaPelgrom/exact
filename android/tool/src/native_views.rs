@@ -257,7 +257,7 @@ pub fn stage_hybrid(plan: &exact_plan::Plan, app: &Path, out: &Path) -> Result<(
     let open_url = exact_core_link::android_open_url(plan, app, false)
         .map_err(|(key, message)| format!("{key}: {message}"))?;
     let orientation = crate::activity::orientation(app)?;
-    protocol::validate(plan, &routes)?;
+    let document = protocol::validate(plan, &routes)?;
     let has_local = packages.values().any(|id| id.starts_with("local/"));
     let has_account = plan.account_call().is_some();
     let folds = needs_window_extensions(plan);
@@ -411,7 +411,7 @@ pub fn stage_hybrid(plan: &exact_plan::Plan, app: &Path, out: &Path) -> Result<(
         fs::create_dir(dir.join("url")).map_err(|e| e.to_string())?;
         write(dir, "url/OpenUrlGrants.kt", &grants)?;
     }
-    let manifest = protocol::stage(dir, manifest, &routes)?;
+    let manifest = protocol::stage(dir, manifest, &routes, document)?;
     write(dir, "AndroidManifest.xml", &manifest)?;
     if let Some(release) = local::release(&root, plan, Target::Android)? {
         let inventory = libraries.resources.link(dir, &release)?;

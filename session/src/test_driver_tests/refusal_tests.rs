@@ -3,18 +3,7 @@ use super::*;
 const SAMPLE_MANIFEST: &str =
     r#"{"app":{"id":"com.example.sample","name":"Sample"},"host":{"ios":{}}}"#;
 
-#[test]
-fn seeded_app_compile_error_is_located_once_and_leaves_tests_unknown() {
-    let dir = Dir::fresh().unwrap();
-    let app = r#"component App:
-  view:
-    Clock()
-
-component Clock:
-  resource time = exactTime()
-  view:
-    text "Time" testId="clock"
-"#;
+fn check_compile_refusal(dir: &Dir, app: &str, code: &str, at: (usize, usize), token: &str) {
     std::fs::write(dir.0.join("app.contract"), app).unwrap();
     std::fs::write(
         dir.0.join("app.test.contract"),
@@ -35,11 +24,11 @@ test "second":
         panic!("{:?}", out.findings);
     };
     assert_eq!(error.id, "session.refused");
-    assert!(error.message.contains("[type-child-resource]"));
+    assert!(error.message.contains(code), "{error:?}");
     let span = error.range.as_ref().unwrap();
     assert_eq!(span.file, "app.contract");
-    assert_eq!((span.line, span.column), (6, 3));
-    assert_eq!(&app[span.start..span.end], "resource");
+    assert_eq!((span.line, span.column), at);
+    assert_eq!(&app[span.start..span.end], token);
     for (i, name) in ["first", "second"].iter().enumerate() {
         let row = &out.result["tests"][i];
         assert_eq!(row["name"], *name);
@@ -48,6 +37,21 @@ test "second":
         assert_eq!(row["inputs"], serde_json::json!([]));
         assert!(row["checkpoint"].is_null());
     }
+}
+
+#[test]
+fn seeded_app_compile_error_is_located_once_and_leaves_tests_unknown() {
+    let dir = Dir::fresh().unwrap();
+    let app = r#"component App:
+  view:
+    Clock()
+
+component Clock:
+  resource time = exactTime()
+  view:
+    text "Time" testId="clock"
+"#;
+    check_compile_refusal(&dir, app, "[type-child-resource]", (6, 3), "resource");
 
     let (root, clock) = app.split_once("\n\n").unwrap();
     std::fs::write(
@@ -61,6 +65,22 @@ test "second":
     let span = imported.findings[0].range.as_ref().unwrap();
     assert_eq!(span.file, "Clock.contract");
     assert_eq!(&clock[span.start..span.end], "resource");
+}
+
+#[test]
+fn collection_compile_error_is_located_once_before_any_test_starts() {
+    let dir = Dir::fresh().unwrap();
+    let app = r#"type Note = { id: string, title: string }
+collection notes: Note key id origin:
+  order (id)
+component Notes:
+  view:
+    list virtualized=true height=200 estimated-item-height=40:
+      for note in notes:
+        text note.title color="notacolor"
+"#;
+    std::fs::write(dir.0.join("app.json"), SAMPLE_MANIFEST).unwrap();
+    check_compile_refusal(&dir, app, "[lower-attr-value]", (8, 25), "color");
 }
 
 const LOADS: &str = r#"source load() -> string:

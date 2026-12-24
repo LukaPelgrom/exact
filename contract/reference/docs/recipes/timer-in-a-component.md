@@ -7,14 +7,20 @@ Run a timer inside a child component, and stop it when the component's own condi
 **Targets** Web, iOS, Android, macOS, Linux
 
 Each use of a child component can run its own [timer](timers.md). Inside
-an `if` or view `match` arm, the timer runs only while the arm shows and
+an `if` or view `match` arm, an unkeyed child's timer runs only while the arm shows and
 the task's own `when` holds. The child's state initializes at launch and
 keeps its value while hidden.
 
-The timer runs at the root. Its schedule, action and the child's state
+An unkeyed child's timer runs at the root. Its schedule, action and the child's state
 initializers cannot use a value bound by the arm or state that belongs
 to the arm (`syntax-child-request-state`). Pass those values and actions
 from outside the arm.
+
+To restart a child's state and timer together, give its call a key.
+With `Card(id=selected, title=title) key=selected`, a title edit keeps the
+deadline of a `mount` task. Switching cards starts a fresh timer, even on a
+return to the first card. This requires a child with local state and
+`after`, `every` or `every(frame)` without scheduling options.
 
 Here, the button starts the charge, and a second press pauses it. Android does not draw
 the `progress` bar yet.

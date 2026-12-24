@@ -594,6 +594,7 @@ component ContactRow(contact: Contact, toggle: action(string), compact: bool = f
 
 - A `props:` block inside the component is the other spelling of the same parameters.
 - A child can have its own `state`, `derive` and `action`. Under a `for`, each row has its own copy, which stays with the row's key when the list changes order and goes away with the row.
+- To show one card at a time, write `Card(id=selected, title=title) key=selected`. Editing the title keeps the child's state and the deadline of a `mount` task. Changing `selected` starts the whole subtree afresh, even when you return to a previous card. Use a string, finite number or Boolean for the key.
 
 ### provide and inject
 
@@ -1016,7 +1017,9 @@ Both forms pass `exact check` without a host. The host checks differ.
 
 ### Timers
 
-Declare a timer with `task`. Each use of a child component gets its own timer. In an `if` or view `match` arm, hiding the child stops the timer and preserves the child's state. The task and state initializers can only use values available at the root.
+Declare a timer with `task`. Each use of a child component gets its own timer. In an `if` or view `match` arm, hiding an unkeyed child stops the timer and preserves the child's state. The task and state initializers can only use values available at the root.
+
+A keyed child owns its state and timers until its key changes or it leaves the view. A child with local state can use `after`, `every` or `every(frame)` without scheduling options. If the compiler refuses the component frame, keep the task in the parent with `key=selected` and put the display inside `for id in [selected] key=id:`.
 
 For a child in a `for` row, an optional `match` arm, a tab panel or a route screen, declare the task in the root and pass values and actions as props.
 

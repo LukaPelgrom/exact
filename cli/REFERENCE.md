@@ -5500,7 +5500,7 @@ Hosts: none; it takes no host.
 Target: none.
 Arguments:
   --set <path>  optional. Release set JSON.
-  --ios-build <string>  optional. Check expressions for RECORD_SHA256:EXECUTABLE.
+  --ios-build <string>  optional. Check expressions and selected styles for RECORD_SHA256:EXECUTABLE.
   --fleet-sha256 <string>  optional. Pin this digest and require all routes.
   --profile <string>  optional. Policy check only.
   --bootstrap <path>  optional. Binary delivery.json.
@@ -5588,6 +5588,20 @@ Its result, when it passes:
         "status": {
           "enum": [
             "checked",
+            "not checked"
+          ]
+        }
+      },
+      "required": [
+        "status"
+      ],
+      "type": "object"
+    },
+    "ios_styles": {
+      "properties": {
+        "status": {
+          "enum": [
+            "partial",
             "not checked"
           ]
         }

@@ -440,3 +440,179 @@ fn an_absent_callback_does_not_create_a_call_to_a_question_mark() {
         );
     }
 }
+
+/// The one `type` declaration a refusal's message writes out.
+fn declaration(message: &str) -> String {
+    let written: Vec<_> = message
+        .split('`')
+        .filter(|quoted| quoted.starts_with("type "))
+        .collect();
+    assert_eq!(written.len(), 1, "{message}");
+    format!("{}\n", written[0])
+}
+
+#[test]
+fn a_record_a_nested_option_is_told_to_declare_holds_it() {
+    let row = |ty: &str| {
+        format!("type Row = {{ v: {ty} }}\ncomponent App:\n  resource row = load() as shape Row\n  view:\n    text \"a\"\n")
+    };
+    // Each message is followed to the letter until the source compiles.
+    for (taken, nested, steps, repaired) in [
+        ("", "option<option<number>>", 1, "option<Maybe>"),
+        ("", "option<option<option<number>>>", 2, "option<Maybe2>"),
+        (
+            "",
+            "option<option<option<option<string>>[]>>",
+            2,
+            "option<Maybe2>",
+        ),
+        (
+            "type Maybe = { a: number }\nenum Maybe2 = Yes | No\n",
+            "option<option<number>>",
+            1,
+            "option<Maybe3>",
+        ),
+    ] {
+        let (mut declared, mut ty) = (taken.to_owned(), nested.to_owned());
+        for _ in 0..steps {
+            let e = refused(&(declared.clone() + &row(&ty)));
+            assert_eq!(e.id, "type-option-option", "{e}");
+            declared += &declaration(&e.message);
+            let quoted: Vec<_> = e.message.split('`').collect();
+            let [.., name, _, inner, _] = quoted[..] else {
+                panic!("{e}")
+            };
+            ty = ty.replacen(inner, name, 1);
+        }
+        assert_eq!(ty, repaired);
+        contract::compile(&(declared + &row(&ty))).unwrap_or_else(|e| panic!("{nested}: {e}"));
+    }
+    let e = refused(&row("string??"));
+    assert_eq!(e.id, "syntax-nested-optional", "{e}");
+    // `T` stands for the author's type.
+    let declared = declaration(&e.message).replace("T?", "string?");
+    contract::compile(&(declared + &row("Maybe?"))).unwrap_or_else(|e| panic!("{e}"));
+    // What `some(none)` holds cannot be written.
+    let e = refused("component App:\n  view:\n    text `${some(none) == none}`\n");
+    assert_eq!(e.id, "type-option-option", "{e}");
+    assert!(e.message.ends_with("in a record field instead"), "{e}");
+}
+
+#[test]
+fn a_shape_a_refusal_writes_out_passes_the_check_that_asked_for_it() {
+    let check = |source: &str| {
+        let file = contract_syntax::parse(source).unwrap();
+        contract_types::check(&file, contract_lower::tags::style).map(|_| ())
+    };
+    let notes = |clauses: &str| {
+        format!("collection notes: Note {clauses}\ncomponent App:\n  view:\n    list virtualized=true height=384 estimated-item-height=48:\n      for n in notes:\n        text n.id\n")
+    };
+    let play = |hit: &str| {
+        format!("component App:\n  action hit:\n    playSounds([{hit}])\n  view:\n    button \"Hit\" press=hit\n")
+    };
+    let scalar = notes("key id origin:\n  order (id)").replace(": Note", ": string");
+    let chosen = format!(
+        "enum Note = A | B\n{}",
+        notes("key id origin:\n  order (id)")
+    );
+    let (by_key, by_field) = (
+        notes("key id origin:\n  order (id)"),
+        notes("key id origin:\n  order (updatedAt desc)"),
+    );
+    let hit = play("Hit(src=\"hat.wav\", at=0, gain=1, group=\"hat\")");
+    for (id, source, declared, repaired) in [
+        (
+            "type-collection-shape",
+            &by_key,
+            "type Note = { id: string }\n",
+            &by_key,
+        ),
+        (
+            "type-collection-shape",
+            &by_field,
+            "type Note = { id: string, updatedAt: string }\n",
+            &by_field,
+        ),
+        (
+            "type-collection-shape",
+            &scalar,
+            "type Row = { id: string }\n",
+            &scalar.replace(": string", ": Row"),
+        ),
+        (
+            "type-collection-shape",
+            &chosen,
+            "type Row = { id: string }\n",
+            &chosen.replace(": Note", ": Row"),
+        ),
+        (
+            "type-play-sound",
+            &play("1"),
+            "type Hit = { src: string, at: number, gain: number, group: string }\n",
+            &hit,
+        ),
+    ] {
+        let e = check(source).unwrap_err();
+        assert_eq!(e.id, id, "{e}");
+        assert_eq!(declaration(&e.message), declared);
+        check(&format!("{declared}{repaired}")).unwrap_or_else(|e| panic!("{declared}: {e}"));
+    }
+}
+
+#[test]
+fn an_operator_is_named_as_it_is_written() {
+    for (value, message) in [
+        ("`${-s}`", "cannot apply `-` to `string`"),
+        ("`${!n}`", "cannot apply `!` to `number`"),
+        (
+            "(n && on) ? \"a\" : \"b\"",
+            "`&&` needs bools, given `number` and `bool`",
+        ),
+        (
+            "(on || s) ? \"a\" : \"b\"",
+            "`||` needs bools, given `bool` and `string`",
+        ),
+    ] {
+        let e = refused(&format!("component App:\n  state s = \"a\"\n  state n = 1\n  state on = true\n  view:\n    text {value}\n"));
+        assert_eq!(
+            (e.id.as_str(), e.message.as_str()),
+            ("type-operand", message)
+        );
+    }
+}
+
+#[test]
+fn a_type_is_named_as_it_is_written() {
+    let app = |guard: &str, tool: &str, view: &str| {
+        format!(
+            "enum Sort = Newest | Oldest\nroutes nav:\n  home \"/\" Home{guard}\n  note \"/n/:id: uint\" ?by: Sort = Newest Note\n  help \"/help\" Home\n  notfound Home\ncomponent App:\n  state n = 1\n  tool more writes \"Adds one.\" = add{tool}\n  action add:\n    n = n + 1\n  view:\n    column:\n      outlet\ncomponent Home:\n  view:\n    {view}\ncomponent Note(id: number, by: string):\n  view:\n    text \"note\"\n"
+        )
+    };
+    let home = "link \"Note\" href=path(\"note\", 1, by=\"Oldest\")";
+    contract::compile(&app("", "", home)).unwrap();
+    for (source, id, message) in [
+        (
+            app(":\n    when n else redirect help", "", home),
+            "type-route-guard-bool",
+            "guard condition on route `home` must have type `bool`, got `number`",
+        ),
+        (
+            app("", "\n    fails when n", home),
+            "tool-condition-type",
+            "`fails when` of `tool more` is a condition, a bool; this is `number`",
+        ),
+        (
+            app("", "", "link \"Note\" href=path(\"note\", \"1\")"),
+            "type-argument",
+            "`path(\"note\", ...)` parameter `:id` expects `uint`, given `string`",
+        ),
+        (
+            app("", "", "link \"Note\" href=path(\"note\", 1, by=true)"),
+            "type-argument",
+            "`path(\"note\", ...)` query parameter `by` expects `Sort`, given `bool`",
+        ),
+    ] {
+        let e = refused(&source);
+        assert_eq!((e.id.as_str(), e.message.as_str()), (id, message));
+    }
+}

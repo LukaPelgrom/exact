@@ -1,5 +1,5 @@
-//! A shared def's tasks run once per mounted instance on the root's clock: each case
-//! compares two shared uses with the inline expansion of the same program.
+//! Each mount runs its own tasks on the root's clock. Unkeyed calls can
+//! also run inline, giving both implementations the same clock trace.
 
 use super::super::*;
 
@@ -292,4 +292,167 @@ component Alarm(callback: action()):
     let mut runner = boot(contract::compile(src).unwrap()).unwrap();
     runner.advance(100.).unwrap();
     assert_eq!(runner.slot("total"), Some(&Value::Number(2.)));
+}
+
+const KEYED_CARD: &str = include_str!("keyed_card.contract");
+
+#[test]
+fn a_keyed_card_restarts_on_replacement_and_keeps_its_deadline_on_edit_or_refusal() {
+    let nested = KEYED_CARD.replace(
+        "  state revealed",
+        "  view:
+    column:
+      Hint(id=id, title=title)
+
+component Hint(id: string, title: string):
+  state revealed",
+    );
+    for source in [KEYED_CARD, &nested] {
+        check_card_deadline(source);
+    }
+}
+
+fn check_card_deadline(source: &str) {
+    let plan = contract::compile(source).unwrap();
+    assert_eq!(plan.root_timers(), 0);
+    assert_eq!(plan.component_def_timers.len(), 1);
+    let mut host = exact_core_link::dynamic(exact_core_plan::StyleColumn::Web);
+    host.property_mask &= !exact_core_plan::TIMERS;
+    assert!(!host.admit(&plan).unwrap().missing.is_empty());
+
+    let mut r = boot(plan.redecode().unwrap()).unwrap();
+    let press = |r: &mut Runner<StubData>, id| {
+        let button = find_by_test_id(r, id).unwrap();
+        r.dispatch(button, Event::Press)
+    };
+    let hint = |r: &Runner<StubData>| {
+        let [text] = texts(r, ["hint"]);
+        text.unwrap()
+    };
+    for at in [1000., 2000.] {
+        r.advance(at).unwrap();
+        press(&mut r, "switch").unwrap();
+        assert_eq!(r.timer_due_ms(), Some(at + 3000.));
+    }
+    r.advance(3000.).unwrap();
+    assert_eq!(hint(&r), "first Hidden");
+    press(&mut r, "edit").unwrap();
+    assert_eq!(hint(&r), "second Hidden");
+    assert_eq!(r.timer_due_ms(), Some(5000.));
+    r.advance(4000.).unwrap();
+    assert!(press(&mut r, "invalid").is_err());
+    assert_eq!(r.timer_due_ms(), Some(5000.));
+    r.advance(4999.).unwrap();
+    assert_eq!(hint(&r), "second Hidden");
+    r.advance(5000.).unwrap();
+    assert_eq!(hint(&r), "second A");
+    press(&mut r, "switch").unwrap();
+    assert_eq!(hint(&r), "second Hidden");
+    assert_eq!(r.timer_due_ms(), Some(8000.));
+}
+
+#[test]
+fn a_keyed_task_needs_one_supported_frame() {
+    let rows = KEYED_CARD.replace(
+        "      Card(",
+        "      for row in [1, 2] key=row:\n        Card(",
+    );
+    assert_eq!(
+        contract::compile(&rows).unwrap_err().id,
+        "syntax-child-request-place"
+    );
+    let unsupported = KEYED_CARD.replace("3000, reveal", "3000, reveal, wait=idle");
+    assert_eq!(
+        contract::compile(&unsupported).unwrap_err().id,
+        "lower-component-key"
+    );
+    let request = KEYED_CARD.replace(
+        "  state revealed",
+        "  resource items = items() as shape string[]\n  state revealed",
+    );
+    let err = contract::compile(&request).unwrap_err();
+    assert_eq!(err.id, "syntax-child-request-place");
+    assert!(err.message.contains("component `key=`"), "{err}");
+}
+
+#[test]
+fn a_constant_delay_is_checked_at_the_keyed_childs_task() {
+    let source = KEYED_CARD
+        .replace("id == \"invalid\" ? 0 : 1000", "100 + 200")
+        .replace("check when id == \"invalid\"", "check when !revealed");
+    let runner = boot(contract::compile(&source).unwrap()).unwrap();
+    assert_eq!(runner.timer_due_ms(), Some(300.));
+    let bad = source.replace("100 + 200", "100 - 100");
+    let error = contract::compile(&bad).unwrap_err();
+    assert_eq!(error.id, "lower-timer-interval");
+    assert!(bad
+        .lines()
+        .nth(error.span.line as usize - 1)
+        .unwrap()
+        .contains("100 - 100"));
+}
+
+#[test]
+fn an_inlined_delay_keeps_its_span_after_a_retained_call() {
+    let source = r#"component App:
+  view:
+    column:
+      First() key=1
+      Later()
+component First:
+  state n = 0
+  action act:
+    n = 1
+  task t mount:
+    after(3000, act)
+  view:
+    text n.toString()
+component Later:
+  state n = 0
+  action act:
+    n = 1
+  task t when n == 0:
+    after(100 - 100, act)
+  view:
+    text n.toString()
+"#;
+    let shared = source.replace("First() key=1", "First()\n      First()");
+    for src in [source, &shared] {
+        let error = contract::compile(src).unwrap_err();
+        assert_eq!(error.id, "lower-timer-interval");
+        assert_eq!(
+            src.lines().nth(error.span.line as usize - 1),
+            Some("    after(100 - 100, act)")
+        );
+    }
+}
+
+#[test]
+fn keyed_tasks_cannot_read_the_clock_at_commit() {
+    let card = format!("fn clock() -> number = performanceNow()\n{KEYED_CARD}")
+        .replace(
+            "  action reveal:",
+            "  derive now = clock()\n  action reveal:",
+        )
+        .replace("title=title", "title=performanceNow().toString()");
+    contract::compile(&card).unwrap();
+    for (gate, delay, id) in [
+        (
+            "when performanceNow() > 0",
+            "3000",
+            "analyze-task-gate-clock",
+        ),
+        ("key=now", "3000", "analyze-task-gate-clock"),
+        ("key=id", "clock()", "analyze-task-delay-clock"),
+        ("when title == \"first\"", "3000", "analyze-task-gate-clock"),
+    ] {
+        let source = card
+            .replace("hint mount", &format!("hint {gate}"))
+            .replace("3000, reveal", &format!("{delay}, reveal"));
+        assert_eq!(
+            contract::compile(&source).err().expect(gate).id,
+            id,
+            "{gate}"
+        );
+    }
 }

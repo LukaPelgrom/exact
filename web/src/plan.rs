@@ -717,6 +717,20 @@ impl<'p> Plan<'p> {
             .delay_for_timer(exact_plan::TimersId(self.timers.original(index) as u32))
     }
 
+    pub(crate) fn mutation_actions(&self) -> impl Iterator<Item = ActionsId> + '_ {
+        self.mutations
+            .iter()
+            .filter_map(|m| m.then)
+            .chain(self.mutation_failures.iter().map(|row| row.action))
+    }
+
+    pub(crate) fn mutation_arms(&self, index: usize) -> impl Iterator<Item = ActionsId> {
+        self.mutations[index]
+            .then
+            .into_iter()
+            .chain(self.failure_action(index))
+    }
+
     pub(crate) fn timer_inputs(&self, index: usize) -> impl Iterator<Item = exact_plan::Code> {
         let t = &self.timers[index];
         [t.gate, t.key].into_iter().chain(self.delay_code(index))

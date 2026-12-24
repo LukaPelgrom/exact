@@ -288,7 +288,8 @@ fn column(plan: &Plan, proof: &Plan, census: &Census, id: usize) -> Option<Colum
     let dialogs = &plan.facts.dialog_row_handlers;
     (!dialogs.borrow().contains(&handler_id.0)).then_some(())?;
     let handler = plan.handler(handler_id);
-    (handler.event == EventKind::Press).then_some(())?;
+    (handler.event == EventKind::Press && !crate::routes::slide::press(plan, &handler))
+        .then_some(())?;
     let action = plan.action(handler.action);
     (handler.args.len == action.params.len).then_some(())?;
     let body = action.body;

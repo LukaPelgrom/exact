@@ -3,7 +3,7 @@
 
 use exact_game_core::data::{migrate, DecodeError, Reader, Str, Wire, Writer};
 use exact_game_core::{
-    components, Data, Game, Identity, Input, LoadError, Registration, Sim, SimError, World,
+    components, Data, Game, Identity, Input, Registration, Sim, SimError, World,
 };
 
 // ---------------------------------------------------------------------------
@@ -164,14 +164,15 @@ fn retired_field_load_and_report_parity() {
     assert_eq!(reloaded.hash(), ordinary.hash());
     assert!(clean_report.fields.is_empty());
 
-    // Fail-closed: an unlisted removed tag (tag 2) is refused with UnknownField.
+    // Fail-closed: an unlisted removed tag (tag 2) is refused.
     let err = Sim::load::<s1_unlisted_removal::BadV2>(&save_v1)
         .err()
         .unwrap();
-    assert!(matches!(
-        err,
-        LoadError::Decode(DecodeError::UnknownField { tag: 2, .. })
-    ));
+    assert_eq!(
+        err.to_string(),
+        "`llp1183_017.Plant` has no field tag `2` in this build, but the save holds one; keep \
+         each saved field and variant in its place, or register a migration"
+    );
 
     // Bounded-work check: truncated Vec/Str inside a retired field is refused without OOM.
     #[derive(Clone, Debug, Data)]

@@ -98,6 +98,9 @@ public class View {
         left = x;
         top = y;
     }
+    public float getX() { return left; }
+    public float getY() { return top; }
+    public long getDrawingTime() { return 0; }
     public int getLeft() { return left; }
     public int getTop() { return top; }
     public Matrix getMatrix() { return matrix; }
@@ -166,6 +169,7 @@ public class View {
     public boolean isHardwareAccelerated() { return hardwareForTest; }
     public void postOnAnimation(Runnable task) { frameForTest = task; }
     public void invalidate() { invalidateCount++; }
+    public void requestLayout() {}
     public void clearFocus() { clearFocusCount++; }
     public boolean post(Runnable r) {
         if (r != null) r.run();

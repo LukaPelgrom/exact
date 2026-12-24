@@ -590,8 +590,9 @@ component App
 
 - Store `performanceNow()` in state. A derive does not update as time passes.
   Missed ticks fire once on resume. In tests, advance time with `clock +N`.
-- Each child use gets its own timer. An `if` or view `match` arm stops it
-  while hidden and keeps the child's state. In a `for` row, an optional
+- Each child use gets its own timer. Changing the key in `Card(id=selected) key=selected`
+  restarts the child's state and timers together. An `if` or view `match` arm stops
+  an unkeyed child's timer while hidden and keeps its state. In a `for` row, an optional
   `match` arm, a tab panel or a route screen, keep the task in the root.
 
 More: docs/recipes/timers.md, docs/recipes/timer-in-a-component.md
@@ -849,6 +850,10 @@ for matching `inject:` declarations in the default fill. Write the action parame
 in the group. A plain `slot` keeps only the caller's providers. A slot cannot replace a
 provider or a different component's slot binding. Nested uses of the same group read the
 nearest group.
+
+In `Card(id=selected) key=selected`, the suffix gives the child a string, finite number or
+Boolean key. Changing the key starts the child and its descendants with fresh state.
+Changing only a prop keeps their state. A `key` inside the parentheses is a prop.
 
 ```contract
 component App

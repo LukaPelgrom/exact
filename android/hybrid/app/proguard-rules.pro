@@ -12,12 +12,13 @@
 }
 -keep class exact.android.ChildOrder
 -keep class exact.android.MaterialBackdrop
--keep class exact.android.GestureController$ScaleSlot
+-keep class exact.android.GestureController$StyleSlot
 -keep class exact.android.ProgressKt
 -keep class exact.android.ExactPickerHost
 -keep class exact.android.ExactActivity {
     public *;
 }
+-keep class exact.android.ExactDocumentActivity { public <init>(); }
 -keep class exact.android.HapticNative {
     public static native <methods>;
 }

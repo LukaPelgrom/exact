@@ -1367,6 +1367,8 @@ fn sibling_use_fix(
         "type-unknown-component" => "component",
         "type-unknown-type" | "type-unknown-shape" => "type",
         "type-unknown-style" | "lower-unknown-style" => "style",
+        // A style's row takes a parameter, which no `use` line brings.
+        "type-unknown-name" if error.message.contains("` in `style ") => return None,
         "type-unknown-fn" | "type-unknown-call" | "type-unknown-ident" | "type-unknown-name" => {
             "any"
         }

@@ -500,6 +500,8 @@ component App:
   view:
     column width="env(viewport-segment-width 0 0)":
       text link
+      link href="/details" target="_blank":
+        text "New order"
 "#,
     )
     .unwrap();
@@ -545,13 +547,13 @@ component App:
     assert_eq!(required, ["false"]);
 
     let expected = exact_module_schema::local::protocol_routes(&app).unwrap();
-    verify(&tree, "exact.android.ExactActivity", expected.clone()).unwrap();
-    assert!(verify(
-        &tree.replace("orders+payment", "undeclared"),
-        "exact.android.ExactActivity",
-        expected
-    )
-    .is_err());
+    let check = |xml: &str| verify(xml, "exact.android.ExactActivity", expected.clone(), true);
+    check(&tree).unwrap();
+    assert!(check(&tree.replace("orders+payment", "undeclared")).is_err());
+    assert!(check(&tree.replace("ExactDocumentActivity", "ExactActivity")).is_err());
+    assert!(
+        check(&tree.replace("exported(0x01010010)=false", "exported(0x01010010)=true")).is_err()
+    );
 }
 
 #[test]

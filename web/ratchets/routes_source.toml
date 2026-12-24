@@ -81,4 +81,5 @@
 # Address checks, publication and retained visit placement add 258 Rust lines.
 # Route tests cover template hooks, split publication and scroller selection (+310).
 # The links that can miss every route are found at publication and marked on the page (+167).
-lines = 6166
+# Page slides add a script, a stylesheet and their emission (+127).
+lines = 6293

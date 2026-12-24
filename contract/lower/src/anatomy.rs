@@ -560,7 +560,7 @@ impl Lowerer<'_> {
                 self.library_buttons.extend(controls.buttons);
             }
 
-            if library && c.slot {
+            if library && c.unnamed_slot {
                 // A token's values over the tuples (a param's is its
                 // token's, the rows already name it), each base name or
                 // expression over one in every column of the scale.
@@ -722,7 +722,7 @@ pub fn described(c: &Component, file: &File) -> Described {
         .identity
         .as_ref()
         .is_some_and(|i| file.library.contains(i));
-    let chain = if c.slot && library {
+    let chain = if c.unnamed_slot && library {
         slot::chain(c, file)
     } else {
         Vec::new()

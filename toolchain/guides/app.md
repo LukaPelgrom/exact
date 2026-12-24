@@ -191,7 +191,7 @@ and the file receipts. The local result contains `stage/candidate.json` and
 verified blobs. Neither command changes a live origin, verifies that a device
 runs the named predecessor or tests recovery on hardware.
 
-### Check expressions for an iOS build
+### Check expressions and style values for an iOS build
 
 Keep the unsigned `.app`, its sibling `linked-expressions.json` and a
 trusted copy of the release build receipt. Signing changes the executable
@@ -202,7 +202,7 @@ Set `record_sha256` to the 64 hex digits in the build receipt's artifact
 revision for `linked-expressions.json` (omit the `sha256:` prefix). For
 a worker build, use `files["linked-expressions.json"].sha256` from the
 verified `input.json`. Calculating the digest from the record you are
-checking would let edits to the body list pass undetected.
+checking would let edits to the link record pass undetected.
 
 Use the bundled bootstrap, which can differ from the source file.
 
@@ -212,22 +212,38 @@ exact push --check --ios-build "$record_sha256:App.app/App" \
   --candidate next/manifest.json --json
 ```
 
-Require `result.ios_expressions.status` to be `checked` for each compatible
-installed build before signing. Each invocation checks one build. The signer
-runs independently. Pass the same option and bootstrap to `--stage`. For
-a local set, supply the option to both `--check` and `--publish`. Coverage
-must pass before any route stages. Changing or dropping the record invalidates
-approval. An unchanged publication retry acknowledges the earlier check.
+Run the check for each installed build. When the recorded keys match,
+`result.ios_expressions.status` reads `checked` and `result.ios_styles.status`
+reads `partial`. The check covers generated style cases and selected readers.
+Other readers, including display scope and paint options, can still prevent
+the app from opening the plan. Test the signed update on each build through
+an isolated feed before rollout.
 
-A missing or mismatched record stops the command with `not checked`.
+Pass the same option and bootstrap to `--stage`. For a local set, supply
+the option to both `--check` and `--publish`. A missing key stops the
+command before any route stages. Changing or dropping the record
+invalidates approval. An unchanged publication retry acknowledges the
+earlier check.
+
+Use a version 2 record. A missing, mismatched or expression-only record
+stops the command with `not checked`.
 Dynamic world products and separate Canvas archives have no fixed record.
 Omitting the option skips the check and leaves the receipt unchanged.
 
-The check counts missing expression uses in `hello.plan`. If it reports
-`evaluator.body-unlinked`, ship a new binary or revert the edit. Coverage
-cannot establish update safety. It excludes styles and CSS keyframes,
-native providers, imported modules, `app.ibc` execution, origin collection
-writes, other builds and Android. Full `plan_decoding` stays `pending`.
+The check counts missing expression uses and style bindings that need
+a value or reader key absent from the record. Changing `padding-top` from
+`env(safe-area-inset-top)` to `env(safe-area-inset-bottom)` can keep the
+same expression bytes and still need a new style value. Reusing a text
+expression for padding can require a computed length reader. The check also
+catches a first `letter-spacing` without typography support, a computed
+border width on an unlinked edge and changes to linked keyframe stops.
+If the check reports `evaluator.body-unlinked` or `style.value-unlinked`,
+ship a new binary or revert the edit.
+
+Coverage excludes animation playback, runtime results of open style
+expressions, layout admission, native providers, imported modules,
+`app.ibc` execution, origin collection writes, other builds and Android.
+Full `plan_decoding` stays `pending`.
 
 ## Show the release in the app
 

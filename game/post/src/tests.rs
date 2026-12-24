@@ -229,3 +229,23 @@ fn seeded_scene_coverage_leaves_other_clears_opaque() {
     assert_eq!(alpha(false, true), 1.);
     assert_eq!(alpha(true, true), 0.);
 }
+
+#[test]
+#[should_panic(expected = "declares the look `vignette`, which `other` already draws")]
+fn duplicate_effect_reports_its_public_name() {
+    struct Other;
+    impl Producer for Other {
+        fn register(&mut self, r: &mut Registrar<'_>) {
+            r.pipeline(Pipeline::new(Role::Color, "vertex", &[]).fragment("fragment"));
+            r.name("other");
+            r.look::<Vignette>();
+        }
+
+        fn sync(&mut self, _: &Changes<'_>, _: &mut Records<'_>) {}
+        fn draw(&self, _: Role, _: &mut Pass<'_>) {}
+        fn report(&self, _: &ViewMath, _: &mut Reported<'_>) {}
+    }
+    let mut renderer = exact_game_render_core::Renderer::new(Default::default(), 1, 1);
+    renderer.add(Other);
+    renderer.add(Post::new().effect::<Vignette>());
+}

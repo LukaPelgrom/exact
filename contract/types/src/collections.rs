@@ -165,11 +165,28 @@ pub(super) fn declare(file: &File, shapes: &Shapes) -> Result<Option<Box<Collect
     };
     for decl in &checked.declarations {
         if !shapes.declared.contains(&decl.shape) {
+            let mut fields = vec![decl.key.as_str()];
+            fields.extend(decl.second_key.iter().map(|(key, _)| key.as_str()));
+            if !decl.order.is_empty() && !fields.contains(&decl.order.as_str()) {
+                fields.push(&decl.order);
+            }
+            let fields = fields.join(": string, ");
+            let shape = &decl.shape;
+            // A built-in type, an enum or a compiler's shape already has the name.
+            let taken = matches!(shape.as_str(), "string" | "number" | "bool" | "unit")
+                || !shapes.is_free(shape);
+            let (not, name, write) = if taken {
+                let name = shapes.free_name("Row");
+                let write = format!(", write `{name}` for `{shape}`,");
+                (format!(", not `{shape}`"), name, write)
+            } else {
+                (String::new(), shape.clone(), String::new())
+            };
             return err(
                 "type-collection-shape",
                 format!(
-                    "`{}` needs a declared row shape; declare `shape {}`",
-                    decl.name, decl.shape
+                    "`{}` needs a declared row shape{not}; declare `type {name} = {{ {fields}: string }}`{write} and add the row's other fields",
+                    decl.name
                 ),
                 decl.shape_span,
             );

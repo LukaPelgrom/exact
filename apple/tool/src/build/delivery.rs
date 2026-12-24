@@ -3,27 +3,56 @@ use sha2::{Digest, Sha256};
 
 pub const EXPRESSION_RECORD: &str = "linked-expressions.json";
 
-/// The exact wire keys selected for this executable. Only builds with a
-/// bootstrap can serve as delivery evidence.
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-pub struct LinkedExpressions<B = Vec<Vec<u8>>> {
+pub struct LinkedValues {
+    pub bodies: Vec<Vec<u8>>,
+    pub styles: Vec<String>,
+}
+
+impl LinkedValues {
+    pub fn collect(plan: &exact_plan::Plan, images: bool) -> std::result::Result<Self, String> {
+        let bodies = linked_bodies(plan, images)?;
+        let mut styles = std::collections::BTreeSet::new();
+        each_style(plan, |_, key| {
+            styles.insert(key);
+        })?;
+        Ok(Self {
+            bodies,
+            styles: styles.into_iter().collect(),
+        })
+    }
+}
+
+fn each_style(
+    plan: &exact_plan::Plan,
+    mut visit: impl FnMut(exact_plan::BindingsId, String),
+) -> std::result::Result<(), String> {
+    exact_core_link::each_uikit_style(plan, &mut |id, key| {
+        visit(id, format!("{:x}", Sha256::digest(key.as_bytes())));
+    })
+}
+
+/// Only builds with a bootstrap can serve as delivery evidence.
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct BuildRecord<L = LinkedValues> {
     pub version: u32,
     pub target: String,
     pub executable_sha256: String,
     pub bootstrap_sha256: Option<String>,
-    pub bodies: B,
+    pub links: L,
 }
 
-impl<B> LinkedExpressions<B> {
-    pub fn new(executable: &[u8], bootstrap: Option<&[u8]>, bodies: B) -> Self {
+impl<L> BuildRecord<L> {
+    pub fn new(executable: &[u8], bootstrap: Option<&[u8]>, links: L) -> Self {
         let digest = |bytes: &[u8]| format!("{:x}", Sha256::digest(bytes));
         Self {
-            version: 1,
+            version: 2,
             target: "ios-arm64".into(),
             executable_sha256: digest(executable),
             bootstrap_sha256: bootstrap.map(digest),
-            bodies,
+            links,
         }
     }
 }
@@ -41,7 +70,27 @@ pub fn linked_bodies(
     Ok(bodies.into_iter().map(|key| key.to_vec()).collect())
 }
 
-impl LinkedExpressions {
+impl BuildRecord {
+    /// One binding can lack several alternatives or metric columns.
+    pub fn each_missing_style(
+        &self,
+        plan: &exact_plan::Plan,
+        mut missing: impl FnMut(&'static str, u32),
+    ) -> std::result::Result<(), String> {
+        use exact_core_plan::BindingKey;
+        let mut last = None;
+        each_style(plan, |id, key| {
+            if last != Some(id) && self.links.styles.binary_search(&key).is_err() {
+                last = Some(id);
+                let row = plan.binding(id);
+                missing(
+                    row.style_id().map_or("style", |id| id.name()),
+                    row.expr.offset,
+                );
+            }
+        })
+    }
+
     /// Count repeated references separately and retain their offsets for diagnostics.
     pub fn each_missing(
         &self,
@@ -59,6 +108,7 @@ impl LinkedExpressions {
             |_| true,
             |offset, key| {
                 if self
+                    .links
                     .bodies
                     .binary_search_by(|b| b.as_slice().cmp(&key))
                     .is_err()
@@ -86,20 +136,20 @@ fn each_expression<'a>(
     }
 }
 
-pub(super) fn record_expressions(
+pub(super) fn record_links(
     product: &Product,
     bootstrap: Option<&[u8]>,
-    bodies: Option<&[Vec<u8>]>,
+    links: Option<&LinkedValues>,
 ) -> Result<()> {
     let path = product.bundle.with_file_name(EXPRESSION_RECORD);
-    let Some(bodies) = bodies else {
+    let Some(links) = links else {
         if path.try_exists()? {
             fs::remove_file(path)?;
         }
         return Ok(());
     };
     let executable = fs::read(&product.executable)?;
-    let record = LinkedExpressions::new(&executable, bootstrap, bodies);
+    let record = BuildRecord::new(&executable, bootstrap, links);
     let dir = path.parent().unwrap();
     let temp = tempfile::NamedTempFile::new_in(dir)?;
     let mut writer = std::io::BufWriter::new(temp);
@@ -322,6 +372,7 @@ pub(super) struct AccountArchive<'a> {
     pub archive: crate::selection::OriginArchive,
     pub origin: &'a origin::Origin,
     pub button_hints: bool,
+    pub live_options: bool,
 }
 
 /// Builds the opt-in link unit `exact-apple-<unit>` (`delivery`, `auth` or `account-origin`)
@@ -353,7 +404,10 @@ pub(super) fn build_archive(
     if let Some(account) = account {
         let app = account.origin;
         catalogue_flags(&mut flags, catalogue, app.account_images);
-        flags.extend(cfgs([(account.button_hints, "exact_advisory")]));
+        flags.extend(cfgs([
+            (account.button_hints, "exact_advisory"),
+            (account.live_options, "exact_live_options"),
+        ]));
         let clipboard = app.account_clipboard;
         for feature in selected([
             (clipboard, "exact-apple-session/clipboard-writer"),

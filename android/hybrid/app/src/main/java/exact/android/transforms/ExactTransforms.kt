@@ -148,6 +148,7 @@ internal class ExactTransforms {
         out.rotateDeg = entry.angle + (base?.rotateDeg ?: 0f)
         out.opacity = base?.opacity ?: 1f
         out.heightOverride = base?.heightOverride ?: Float.NaN
+        out.opacityOverride = base?.opacityOverride ?: Float.NaN
         return out
     }
 

@@ -728,11 +728,11 @@ private fun collectSubtreeBackdropShapes(
     val n = scene.nodes[id] ?: return
     val gt = transformFor(id)
     if (gt != null && gt.scale <= 0f) return
-    val selfAlpha = n.opacity.coerceIn(0f, 1f) * (gt?.opacity ?: 1f).coerceIn(0f, 1f)
+    val selfAlpha = gt.occlusionAlpha(n, forAccessibility = false).coerceIn(0f, 1f)
     val effH = gt.heightOr(n.shownHeight)
     if (n.isCovered || n.isDialogRoot) return
     if (opaqueOnly) {
-        if (selfAlpha < 0.999f) return
+        if (selfAlpha < 0.999f || (gt != null && gt.opacityOverride < 1f)) return
     } else if (selfAlpha <= 0f) {
         return
     }

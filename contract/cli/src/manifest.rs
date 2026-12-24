@@ -129,10 +129,16 @@ impl Manifest {
         self.json["frame_health"]["mode"] == "core"
     }
 
-    /// Select a local source build before resolving a prebuilt host pack.
-    pub fn needs_standalone_build(dir: &Path, ios_development: bool) -> bool {
+    /// Check standalone features before dispatch to a linker or desktop packager.
+    pub fn needs_standalone_build(dir: &Path, host: &str, release: bool) -> bool {
+        let ios_development = host == "ios" && !release;
         match Self::read_diagnostics(dir) {
-            Ok(m) => m.data_actor().is_some() || (ios_development && m.frame_health_core()),
+            Ok(m) => {
+                m.data_actor().is_some()
+                    || (ios_development && m.frame_health_core())
+                    || ((ios_development || matches!(host, "macos" | "linux" | "windows"))
+                        && m.json.get("share_target").is_some())
+            }
             Err(errors) => errors.iter().any(|d| d.pointer.starts_with("/dataActor")),
         }
     }

@@ -242,7 +242,14 @@ fn placement<'c>(c: &'c Component, out: &mut Vec<LowerError>) -> Option<Vec<&'c 
                     walk(then, path, w, found);
                     walk(otherwise, path, w, found);
                 }
-                Node::Each { body, .. } => walk(body, path, why.or(Some("inside a `for`")), found),
+                Node::Each { body, .. } => {
+                    let place = if n.is_keyed_use() {
+                        "inside a call with `key=`"
+                    } else {
+                        "inside a `for`"
+                    };
+                    walk(body, path, why.or(Some(place)), found);
+                }
                 Node::Match { some, none, .. } => {
                     let w = why.or(Some("inside a `match`"));
                     walk(&some.1, path, w, found);

@@ -1,11 +1,14 @@
 import UIKit
 
+func linksLiveOptions() -> Bool { CommandLine.arguments.contains("--live") }
+
 final class Snapshot {
   var select = ExactSceneNode()
   var style = ExactSceneTextStyle()
   var insets: ExactSceneFieldInsets?
   var ink: ExactSceneTextColour?
   var size: Float?
+  var bound = true
   var value = "p"
   var options: [UInt32] = [2, 3]
   var disabled: Set<UInt32> = [2]
@@ -22,6 +25,7 @@ final class Snapshot {
     return option
   }
   func row<T>(_ id: UInt32, _ table: SceneTable) -> T? {
+    if table == .text && bound { return ExactSceneText() as? T }
     if table == .label && values[id] != nil { return ExactSceneLabel() as? T }
     if table == .fieldinsets { return insets as? T }
     if table == .textstyle { return style as? T }
@@ -140,7 +144,7 @@ struct Probe {
     precondition(button.titleLabel!.font.pointSize == 23)
     scene.value = "other"
     sync()
-    precondition(button.currentTitle == "other" && !button.changesSelectionAsPrimaryAction)
+    precondition(button.currentTitle?.isEmpty != false && !button.changesSelectionAsPrimaryAction)
     scene.options = [2]
     scene.value = "l"
     sync()
@@ -148,13 +152,15 @@ struct Probe {
     precondition((button.menu?.children.first as? UIAction)?.attributes.contains(.disabled) == true)
     scene.options = []
     sync()
-    precondition(button.currentTitle == "l", "the bound value outlives its options")
+    precondition(button.currentTitle?.isEmpty != false, "hide the unmatched value")
     scene.value = ""
     sync()
     precondition(button.menu == nil && !button.showsMenuAsPrimaryAction)
     precondition(!button.changesSelectionAsPrimaryAction)
     scene.select.flags = 0
     scene.style.alignment = 0
+    scene.select.generation += 1
+    scene.value = "p"
     scene.options = [3]
     scene.size = nil
     scene.ink = nil
@@ -195,6 +201,9 @@ struct Probe {
     precondition(host.choices == ["p", ""])
     scene.values[3] = nil
     sync()
+    precondition(button.currentTitle?.isEmpty != false, "no match for the empty value")
+    scene.bound = false
+    sync()
     precondition(button.currentTitle == "Landscape")
     scene.disabled = [2]
     sync()
@@ -203,7 +212,8 @@ struct Probe {
     precondition(host.choices == ["p", "", "Portrait"])
     scene.disabled = [2, 3]
     sync()
-    precondition(button.currentTitle == "Landscape", "all options are disabled")
+    precondition(button.currentTitle?.isEmpty != false, "all options are disabled")
+    scene.bound = true
     scene.disabled = []
     scene.values[3] = ""
     scene.portraitTitle = ""
@@ -211,6 +221,39 @@ struct Probe {
     precondition(button.menu?.children.count == 2)
     button.sendAction(button.menu!.children[1] as! UIAction)
     precondition(host.choices == ["p", "", "Portrait", ""])
+
+    scene.value = "p"
+    scene.options = [2]
+    sync()
+    precondition(button.currentTitle?.isEmpty != false)
+    scene.portraitTitle = "Portrait"
+    scene.values[3] = "p"
+    scene.options = [2, 3, 4]
+    scene.values[4] = "square"
+    sync()
+    precondition(button.currentTitle == "Portrait")
+    let open = button.menu!.children.compactMap { $0 as? UIAction }
+    scene.options = [4, 2]
+    sync()
+    precondition(button.currentTitle?.isEmpty != false)
+    let count = host.choices.count
+    button.sendAction(open[1])
+    precondition(host.choices.count == count, "the option was removed")
+    scene.disabled.insert(4)
+    sync()
+    button.sendAction(open[2])
+    precondition(host.choices.count == count, "the option is now disabled")
+    scene.disabled.remove(4)
+    sync()
+    button.sendAction(open[2])
+    if linksLiveOptions() {
+      precondition(host.choices.last == "square", "the option moved to the first position")
+    } else {
+      precondition(host.choices.count == count, "a fixed menu ignores replaced actions")
+    }
+    button.sendAction(button.menu!.children[1] as! UIAction)
+    precondition(host.choices.last == "l")
+    scene.options = [2, 3]
 
     let decomposed = "\u{304b}\u{3099}"
     scene.portraitTitle = "Portrait"

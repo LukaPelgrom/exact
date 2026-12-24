@@ -499,6 +499,60 @@ impl Trace {
 }
 fn cases(t: &mut Trace, s: &Scenario) {
     match s.case.as_str() {
+        "failure-arm" => {
+            t.act("save");
+            match s.mode.as_str() {
+                "newest" => {
+                    t.answer("PATCH", 0);
+                    t.act("save");
+                    t.answer("PATCH", 1);
+                    t.act("save");
+                    t.land();
+                    t.answer("PATCH", 200);
+                    t.land();
+                    t.act("save");
+                    t.answer("PATCH", 500);
+                    t.act("save");
+                    t.answer("PATCH", 200);
+                    t.land();
+                    t.act("save");
+                    let old = t.latest("PATCH").unwrap();
+                    t.act("save");
+                    let cancelled = t.latest("PATCH").unwrap();
+                    t.act("assign0");
+                    t.deliver(old, 0);
+                    t.deliver(cancelled, 1);
+                }
+                "parallel" => {
+                    let first = t.latest("PATCH").unwrap();
+                    t.act("save");
+                    t.answer("PATCH", 1);
+                    t.deliver(first, 0);
+                    t.deliver(first, 0);
+                }
+                "queue" => {
+                    t.act("save");
+                    t.answer("PATCH", 0);
+                    t.land();
+                    t.answer("PATCH", 1);
+                    t.land();
+                    // The second mutation has no handler. A failed head must let the next send start.
+                    t.act("invalid");
+                    t.act("valid");
+                    t.act("invalid");
+                    t.act("valid");
+                    t.answer("PATCH", 200);
+                    t.land();
+                    t.answer("PATCH", 200);
+                }
+                _ => unreachable!(),
+            }
+            t.land();
+            t.act("save");
+            let pending = t.latest("PATCH").unwrap();
+            t.hide();
+            t.deliver(pending, 0);
+        }
         "unhandled-input" => {
             t.steps
                 .push(json!({"action":"unhandled","value":"Typed freely"}));

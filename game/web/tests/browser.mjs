@@ -224,7 +224,7 @@ export async function refusalCases(browser, origin, profile, aborts, served) {
     assert.equal(incompatible, `${reshaped}; register a migration; fix: load a compatible save`, 'an incompatible save names its type, and its field where the build has names');
     if (profile === 'release') {
       const table = await (await fetch(`${origin}/refusals.json`)).json();
-      assert(!table.E0147, 'a published page omits the diagnostic that needs field names');
+      assert(!table.E0147 && !table.E0148, 'a published page omits the diagnostics that need field names');
     }
     const pastBytes = await page.evaluate(async () => {
       const { encode, input } = await import('/worker.mjs');

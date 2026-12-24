@@ -60,6 +60,10 @@ fn a_named_slot_nothing_declares_is_refused() {
             )],
         ),
         (
+            "    column:\n      @footer:\n",
+            vec!["4:7 [type-misplaced-slot] Indent content under `@footer:` directly inside the component use or `list` it fills".to_owned()],
+        ),
+        (
             "    column:\n      @footer:\n        text \"a\"\n",
             vec![format!(
                 "4:7 [type-misplaced-slot] `@footer` {misplaced}"
@@ -209,6 +213,10 @@ component Row(@head?: view, @footer: view):
         Vec::<String>::new()
     );
     // A placeholder written wrong is the one thing said about its slot.
+    assert_eq!(
+        refusals(&app("      @head:\n      @footer\n")),
+        ["8:7 [type-misplaced-slot] Remove the colon after `@head` to draw this component's own slot"]
+    );
     assert_eq!(
         refusals(&app("      @hed\n      @footer when on\n")),
         [
@@ -409,6 +417,10 @@ component Row({footer}: view):
     assert!(hidden[0].starts_with("9:7 [type-misplaced-slot]"));
     let (_, r) = boot(&wrapped("      @footer:\n        children"), EmptySource);
     assert_eq!(text_of(&r, "foot"), "foot");
+    let errors = refusals(&app("footer", "@footer:", "@footer?", both));
+    let missing =
+        "9:7 [type-misplaced-slot] Indent content under `@footer` to fill the slot of `Row`";
+    assert!(errors.iter().any(|e| e == missing), "{errors:?}");
     let (_plan, r) = boot(&app("footer", "@footer", "@footer?", both), EmptySource);
     assert_eq!(text_of(&r, "foot"), "foot");
 }

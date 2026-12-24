@@ -520,22 +520,43 @@ component App:
       scanner-view id="camera" height=90
       button "Aim" press=aim
 "#;
-    app.write("app.contract", source);
-    app.run(BUILD, 0);
-    let plan = exact_plan::Plan::decode(&std::fs::read(app.0.join("app.plan")).unwrap()).unwrap();
+    let build = |src: &str| {
+        app.write("app.contract", src);
+        app.run(BUILD, 0);
+        let plan =
+            exact_plan::Plan::decode(&std::fs::read(app.0.join("app.plan")).unwrap()).unwrap();
+        assert!(plan.strings.iter().any(|s| s == "@exact:id"));
+        plan
+    };
+    let plan = build(source);
     let [module] = plan.modules.as_slice() else {
         panic!("expected one command")
     };
     assert_eq!(plan.str(module.declared), "camera-view.focus");
     assert_eq!(plan.str(module.package), "local/one");
-    assert!(plan.strings.iter().any(|s| s == "@exact:id"));
     let sub: Value = serde_json::from_str(plan.str(module.substitute)).unwrap();
     assert_eq!(
         sub["viewCommand"],
         json!({"tag":"local-s3-one-camera-view","command":"focus","replay":"once"})
     );
     assert_eq!(sub["compiledEffect"], true);
+    let camera = r#"scanner-view id="camera" height=90"#;
+    let keyed = format!(
+        "{}\ncomponent Card:\n  view:\n    column:\n      {camera}\n",
+        source.replace(camera, "Card() key=1")
+    );
+    let via_prop = format!(
+        "{}\ncomponent Card(target: string):\n  view:\n    scanner-view id=target height=90\n",
+        source.replace(camera, r#"Card(target="camera") key=1"#)
+    );
+    build(&keyed);
+    build(&via_prop);
     for wrong in [
+        keyed.replace("Card() key=1", "Card() key=1\n      Card() key=2"),
+        keyed.replace(
+            "Card() key=1",
+            "for i in [1, 2] key=i:\n        Card() key=i",
+        ),
         source.replace("scale=2", "scale=\"two\""),
         source.replace("target=\"camera\"", "target=\"absent\""),
         source.replace("scanner-view.focus", "scanner-view.missing"),

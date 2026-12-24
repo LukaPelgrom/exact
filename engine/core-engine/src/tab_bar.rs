@@ -52,7 +52,7 @@ impl<const SELECT: u32> Sites<SELECT> {
         let reads = BarReads::new(nav, &last.tables.sides, scene);
         let away = |row: &TextNode| numbers.held(row.id).is_some_and(|n| !reads.touch(n));
         let same = |row: &TextNode| {
-            let (node, site) = (numbers.held(row.id)?, self.site(core, row.id)?);
+            let (node, (_, site)) = (numbers.held(row.id)?, self.site(core, row.id)?);
             let update = Navigation::extract(node, row, site, &self.plan, None).ok()?;
             Some(nav.same_row(node, &update))
         };

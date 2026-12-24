@@ -324,6 +324,20 @@ component A:
     text "a"
     text "b"
 ---
+== lower-component-key
+component App:
+  view:
+    column:
+      Card() key=1
+component Card:
+  state shown = false
+  action show:
+    shown = true
+  task hint mount:
+    after(3000, show, wait=idle)
+  view:
+    text (shown ? "Hint" : "Hidden")
+---
 == lower-timer-literal
 component A:
   state n = 1
@@ -2718,3 +2732,25 @@ component A:
   resource notes = mine() as shape Note[] else empty() keep
   view:
     text "a"
+---
+== type-option-option
+type Reply = {
+  read: option<option<number>>,
+}
+component A:
+  view:
+    text "a"
+---
+== type-collection-shape
+collection notes: Note key id origin:
+  order (id)
+component A:
+  view:
+    text "a"
+---
+== contract-timeline-unknown
+style Waiting:
+  animation-timeline=Pending
+component A:
+  view:
+    text "a" class=Waiting

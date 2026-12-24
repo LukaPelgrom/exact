@@ -634,7 +634,7 @@ fn build_target(request: &Request) -> Outcome {
         return usage("--link-resources requires android --host-pack STAGE.");
     }
     let ios_development = host_str == "ios" && !request.flag("release");
-    if contract::Manifest::needs_standalone_build(&request.cwd, ios_development) {
+    if contract::Manifest::needs_standalone_build(&request.cwd, host_str, request.flag("release")) {
         let direct = request.string("profile").unwrap_or("direct") == "direct";
         if cfg!(windows) && ios_development && direct && !request.flag("plan") {
             return host_unavailable(Refusal::new("setup.remote-ios-required", WINDOWS_IOS));
@@ -1339,9 +1339,9 @@ pub fn push(request: &Request) -> Outcome {
     };
     match expressions::Build::load(&request.cwd, selected) {
         Ok(build) => build.receipt(compare(request, Some(&build))),
-        Err(error) => {
-            expressions::unchecked(refuse(format!("iOS expressions not checked. {error}")))
-        }
+        Err(error) => expressions::unchecked(refuse(format!(
+            "iOS expressions and styles not checked. {error}"
+        ))),
     }
 }
 

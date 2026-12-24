@@ -73,6 +73,43 @@ fn apk_contract_build_selects_android_package_admission() {
 
 #[cfg(unix)]
 #[test]
+fn document_activity_selection_follows_the_staged_manifest() {
+    let script = include_str!("../build.sh");
+    let (_, cases) = script.split_once("case \"$base\" in").unwrap();
+    let (cases, _) = cases.split_once("esac").unwrap();
+    let stage = std::env::temp_dir().join(format!("exact-document-{}", std::process::id()));
+    let probe = format!(
+        r#"host_dir=host
+base=ExactDocumentActivityStub.kt
+f="$host_dir/$base"
+case "$base" in{cases}esac
+printf '%s' "$f""#
+    );
+    let select = || {
+        let out = std::process::Command::new("/bin/sh")
+            .args(["-eu", "-c", &probe])
+            .env("nv_stage", &stage)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap()
+    };
+    std::fs::create_dir(&stage).unwrap();
+    std::fs::create_dir(stage.join("src")).unwrap();
+    let plain = select();
+    std::fs::write(stage.join("src/document-activity"), "").unwrap();
+    let document = select();
+    std::fs::remove_dir_all(stage).unwrap();
+    assert_eq!(plain, "host/ExactDocumentActivityStub.kt");
+    assert_eq!(document, "host/window/ExactDocumentActivity.kt");
+}
+
+#[cfg(unix)]
+#[test]
 fn hybrid_link_keeps_the_version_script_path_in_one_argument() {
     let script = include_str!("../build.sh");
     let helper = &script[script.find("run_locked_cdylib_build() {").unwrap()..];

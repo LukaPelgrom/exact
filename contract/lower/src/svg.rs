@@ -14,6 +14,7 @@ use contract_syntax::{Attr, BinOp, Expr, File, Span, TemplatePart};
 use exact_motion::animation::LONGHANDS;
 use exact_motion::{Animation, Animations, Keyframes, Property};
 use std::cell::Cell;
+use std::collections::btree_map::Entry;
 
 /// The filter primitives and their children (LLP 1055.000 D14), each a
 /// `SvgFe` node whose `fe` prop is its tag.
@@ -360,14 +361,16 @@ impl Lowerer<'_> {
         // A keyframe takes any colour a row does (`values.rs` links them for rows).
         exact_kernel_style::style::link_wide_colors();
         for decl in &file.keyframes {
-            if self.keyframes.contains_key(&decl.name) {
+            let Entry::Vacant(entry) = self.keyframes.entry(decl.name.clone()) else {
                 errors.push(LowerError {
                     id: "lower-keyframes-duplicate",
                     message: format!("`keyframes {}` is declared twice", decl.name),
                     span: decl.span,
                 });
                 continue;
-            }
+            };
+            // Keep the name if lowering fails so uses don't report it as undeclared.
+            let properties = entry.insert(Vec::new());
             let mut css = String::new();
             let mut ok = true;
             for frame in &decl.frames {
@@ -503,7 +506,7 @@ impl Lowerer<'_> {
             match Keyframes::parse(&css) {
                 Ok(rule) => {
                     self.b.keyframes(&decl.name, &rule.css());
-                    self.keyframes.insert(decl.name.clone(), rule.properties());
+                    *properties = rule.properties();
                 }
                 Err(e) => errors.push(LowerError {
                     id: "lower-keyframes",

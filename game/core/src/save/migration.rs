@@ -397,7 +397,12 @@ impl<'a> Plan<'a> {
             }
             let mut wire = Wire::default();
             if let Some((shape, _)) = step.shapes() {
-                evolved(&p.now, shape, p.id, &mut wire)?;
+                let read = p.now.evolved(shape, p.id, &mut wire);
+                // The build can have a field that the step's source type lacks.
+                read.map_err(|e| match e {
+                    DecodeError::Reshaped { .. } => named(e, &p.now, shape),
+                    _ => e.into(),
+                })?;
             }
             p.steps.push((step, wire));
             let Some(id) = step.destination() else {
@@ -423,6 +428,17 @@ impl<'a> Plan<'a> {
             self.convert = Some(std::mem::replace(&mut self.now, now));
         }
         Ok(wire)
+    }
+    /// Why a row was refused. With no step that reads a value, only the conversion to
+    /// the build's shape can refuse it by a field, which is named. A step that reads one
+    /// has its own source type, which can share an id with the build's, so its refusal
+    /// keeps the id.
+    fn refused(&self, error: DecodeError) -> Named {
+        let unread = self.steps.iter().all(|(step, _)| step.shapes().is_none());
+        match &self.convert {
+            Some(saved) if unread => named(error, saved, &self.now),
+            _ => error.into(),
+        }
     }
     fn row<const REPORT: bool>(
         &self,
@@ -728,7 +744,8 @@ fn prepare<const REPORT: bool>(
     let queued_wire = args.finish::<REPORT>((calls.args_shape)())?;
     let mut argument = |bytes: &[u8]| -> Result<Vec<u8>, LoadError> {
         let (mut r, mut w) = (Reader::new(bytes), Writer::new());
-        if !args.row::<REPORT>(&mut r, &mut w, report)? {
+        let kept = args.row::<REPORT>(&mut r, &mut w, report);
+        if !kept.map_err(|e| args.refused(e))? {
             return Err(DecodeError::Reshaped { ty: args.id }.into());
         }
         r.finish()?;
@@ -828,10 +845,14 @@ fn prepare<const REPORT: bool>(
             let mut value = if column {
                 exact_game_store::Column::rewrite_saved(bytes, &allocator, |r, w| {
                     plan.row::<REPORT>(r, w, report)
-                })?
+                })
+                .map_err(|e| plan.refused(e))?
             } else {
                 let (mut r, mut w, mut value) = (Reader::new(bytes), Writer::new(), Writer::new());
-                let present = r.bool()? && plan.row::<REPORT>(&mut r, &mut value, report)?;
+                let present = r.bool()?
+                    && plan
+                        .row::<REPORT>(&mut r, &mut value, report)
+                        .map_err(|e| plan.refused(e))?;
                 r.finish()?;
                 w.bool(present);
                 w.raw(value.as_bytes());

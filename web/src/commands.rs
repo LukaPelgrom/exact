@@ -75,7 +75,7 @@ pub(crate) fn browser(plan: &Plan) -> bool {
 }
 /// Whether a synchronous handler reaches an activation-requiring browser command
 /// (`openWindow` / `focus`). `showModal` requires no transient user activation under the
-/// HTML Living Standard and async reply turns (`mutation.then`) run without user activation.
+/// HTML Living Standard and mutation completion turns run without user activation.
 pub(crate) fn requires_sync_activation(plan: &Plan) -> bool {
     selected(plan).activation_gated_handler
 }
@@ -127,7 +127,7 @@ fn command_roots(plan: &Plan) -> Vec<Code> {
         return crate::regions::codes(plan);
     }
     let mut roots = crate::active::handler_roots(plan, |_| true);
-    let replies = plan.mutations.iter().filter_map(|m| m.then);
+    let replies = plan.mutation_actions();
     let timers = plan.timers.iter().map(|t| t.action);
     let actions = replies.chain(timers).chain(plan.facts.replies.actions());
     roots.extend(actions.map(|id| plan.action(id).body));

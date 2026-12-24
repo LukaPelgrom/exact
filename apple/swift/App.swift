@@ -143,6 +143,7 @@ final class SceneDelegate: UIResponder, UIWindowSceneDelegate {
     refreshWallClock(screen)
     screen.sessions.forEach { $0.syncWindowAuthFence() }
     observeLaunchForeground(screen)
+    receiveSharedText(screen, foreground: true)
   }
   func sceneDidDisconnect(_ scene: UIScene) {
     (window?.rootViewController as? ScreenController)?.sessions.forEach { $0.dispose() }
@@ -224,6 +225,7 @@ func openKeyboardMinY(in host: UIView) -> CGFloat? {
 @MainActor private func observeWallClock(_: some UIViewController) {}
 @MainActor private func observeFrameHealth(_: some UIView) {}
 @MainActor private func refreshWallClock(_: some UIViewController) {}
+@MainActor private func receiveSharedText(_: some UIViewController, foreground: Bool) {}
 
 @MainActor private func makeWindowScreen<T: UIScene>(_: T) -> ScreenController {
   ScreenController()
@@ -322,6 +324,7 @@ class ScreenController: WindowScreen {
       attachScreenAcceptanceSuites(in: area)
     #endif
     handled(location)
+    receiveSharedText(self, foreground: false)
     #if NOTES && DEVELOPMENT && !RESIDENT
       if CommandLine.arguments.contains("--notes-suite"), let first = sessions.first {
         notes = NotesDrive(first)

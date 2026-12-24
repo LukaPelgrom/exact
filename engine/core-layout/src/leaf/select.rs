@@ -16,28 +16,19 @@ impl CoreLayoutDriver {
             return None;
         }
         let select = self.nodes.find(&crate::slot_key(id))?;
-        let current = self.reservations.get(&id).map_or("", |s| s.as_ref());
-        let mut matched = false;
         let mut labels = String::new();
         for child in select.captions.iter().flat_map(|ids| ids.iter()) {
             let Some(option) = self.nodes.find(&crate::slot_key(*child)) else {
                 continue;
             };
-            let value = self
-                .reservations
-                .get(child)
-                .filter(|s| !s.is_empty())
-                .map_or(&*option.text, |s| s.as_ref());
-            matched |= current == value;
-            labels.push_str(match (&*option.text, value) {
-                ("", "") => continue,
-                ("", value) => value,
-                (label, _) => label,
-            });
-            labels.push('\n');
-        }
-        if !matched {
-            labels.push_str(current);
+            let label = match &*option.text {
+                "" => self.reservations.get(child).map_or("", |s| s.as_ref()),
+                text => text,
+            };
+            if !label.is_empty() {
+                labels.push_str(label);
+                labels.push('\n');
+            }
         }
         Some(Rc::from(labels))
     }

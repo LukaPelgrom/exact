@@ -113,6 +113,10 @@ fn parse_hex_and_parse_color_value_wide_gamut_and_light_dark_parity() {
         Some(ParsedColor::Unsupported(_))
     ));
     assert_eq!(
+        parse_color_value("Light-DARK(#112233, #ddeeff)"),
+        parse_color_value("light-dark(#112233, #ddeeff)")
+    );
+    assert_eq!(
         parse_color_value("light-dark(#112233, #ddeeff)"),
         Some(ParsedColor::LightDark(0x1122_33ff, 0xddee_ffff))
     );

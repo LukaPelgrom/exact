@@ -149,20 +149,23 @@ fn run_tests(request: &Request, build: Option<AppBuilder>, web: Option<crate::Ho
     let hostless = if web.is_some() || tests.iter().all(needs_host) {
         None
     } else {
-        match crate::startup::ordinary(&app, mode) {
+        match crate::startup::suite_source(&app, mode) {
             Err(error) if root.is_some() => return refused(error.to_string()),
             Err(error) => {
                 findings.push(compile_finding(&request.cwd, &app, error));
                 None
             }
             Ok(compiled) => {
-                let plan = compiled.as_ref().map(|(plan, _)| plan);
-                if let (Some(name), Some(plan)) = (&root, plan) {
+                let plan = match &compiled {
+                    contract::PortCompiled::Ordinary(plan, _) => plan,
+                    contract::PortCompiled::Collection(app) => app.plan.plan(),
+                };
+                if let Some(name) = &root {
                     if let Err(why) = test_driver::standalone(name, plan) {
                         return refused(why);
                     }
                 }
-                if let Err(why) = test_driver::check_calls(&tests, &app, mode, plan) {
+                if let Err(why) = test_driver::check_calls(&tests, &app, mode, Some(plan)) {
                     return refused(why);
                 }
                 let shared = tests.len() > 1 || tests.iter().any(test_driver::reloads);

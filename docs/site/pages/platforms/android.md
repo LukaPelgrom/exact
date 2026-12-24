@@ -87,7 +87,7 @@ Give a `role="menu"` popover an `aria-label`. Android exposes the menu as a list
 `exact check android` refuses these, which other platforms accept:
 
 - `input type="file"`: Android has no document picker for it yet.
-- A `transition` that animates `translate`, `opacity` or `rotate`. Keep only the `scale` entry or omit `transition` for an immediate change.
+- A `transition` that animates `rotate`, or that animates `opacity` or `translate` on a box with a `gesture` or beside an entry Android cannot play. Remove `transform-origin` from a box that slides. See [Motion](../motion.md).
 - A `rotate` that reads its angle directly from state, rotates outside the z axis or sits on an element with children. On a painted leaf (`view`, `text`, `image` or `button` with no children), state can choose between literal angles, as in `rotate=(picked ? "90deg" : "0deg")`.
 - `-exact-layout-transition` on a container or native control. Android animates layout changes only on painted leaves.
 - `copyText` unless clipboard write access is granted in `app.json`.

@@ -4,13 +4,14 @@
 
 use super::AnalyzeError;
 use contract_syntax::inline::routes::collect_expr_idents;
-use contract_syntax::{Component, Expr, FnDecl, Stmt, TaskKind};
+use contract_syntax::{Component, Expanded, Expr, FnDecl, Stmt, TaskKind};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Task and sequence expressions that cannot observe a moving clock.
-pub(super) fn check(c: &Component, fns: &[FnDecl]) -> Vec<AnalyzeError> {
+pub(super) fn check(expanded: &Expanded, fns: &[FnDecl]) -> Vec<AnalyzeError> {
+    let c = &expanded.root;
     let mut errors = reactive_cycles(c, fns);
-    for t in &c.tasks {
+    for t in c.tasks.iter().chain(&expanded.framed_tasks) {
         let delay = (t.kind == TaskKind::After && (t.gate.is_some() || t.key.is_some()))
             .then_some(&t.timer.0);
         for (what, e) in [
@@ -330,7 +331,7 @@ mod tests {
         );
         let file = contract_syntax::parse(&src).unwrap();
         let checked = contract_types::check(&file, |_| false).unwrap();
-        check(&checked.expanded.root, &file.fns)
+        check(&checked.expanded, &file.fns)
     }
 
     #[test]

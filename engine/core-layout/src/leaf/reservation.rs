@@ -86,10 +86,9 @@ impl crate::CoreLayoutDriver {
             return Ok(());
         };
         let kind = meta.kind;
-        let popup = cfg!(exact_select_control) && kind == LayoutKind::Select;
         let editor = matches!(kind, LayoutKind::TextArea | LayoutKind::Field)
             && meta.style.content_sized_field();
-        if !popup && !editor && !matches!(kind, LayoutKind::Text | LayoutKind::AbsentText) {
+        if !editor && !matches!(kind, LayoutKind::Text | LayoutKind::AbsentText) {
             return Ok(());
         }
         if self.reservations.get(&id).map(|s| s.as_ref()) == reservation {
@@ -103,7 +102,7 @@ impl crate::CoreLayoutDriver {
         if self.txn_active {
             self.undo.push(crate::DriverUndo::Reservation(id, old));
         }
-        if popup || (cfg!(exact_select_control) && meta.is_caption) {
+        if cfg!(exact_select_control) && meta.is_caption {
             self.mark_button_dirty(id);
         } else if let Some(key) = key {
             if !self.is_tier2_text(kind, &meta.style) {

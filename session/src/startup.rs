@@ -1,5 +1,6 @@
 //! Select the app's carrier when a session needs a new engine.
 use super::*;
+use contract::PortCompiled;
 use exact_core_engine::Compiled;
 use origin::PreparedCollection;
 use std::borrow::Cow;
@@ -95,11 +96,8 @@ pub(super) enum AppPlan {
 
 type Mapped = (exact_plan::Plan, contract::SourceMap);
 
-/// Collections need their own compiler and an isolated store at each launch.
-pub(super) fn ordinary(
-    app: &Path,
-    mode: CompileMode,
-) -> Result<Option<Mapped>, contract::CompileError> {
+/// Only a missing collection port selects the collection compiler.
+fn ordinary(app: &Path, mode: CompileMode) -> Result<Option<Mapped>, contract::CompileError> {
     let entry = crate::test_driver::entry(app);
     let compiled = match mode {
         CompileMode::Development => contract::compile_path_mapped(&entry),
@@ -112,6 +110,17 @@ pub(super) fn ordinary(
     }
 }
 
+pub(super) fn suite_source(
+    app: &Path,
+    mode: CompileMode,
+) -> Result<PortCompiled, contract::CompileError> {
+    match ordinary(app, mode)? {
+        Some((plan, map)) => Ok(PortCompiled::Ordinary(plan, map)),
+        None => contract::compile_path_collection_mapped(&test_driver::entry(app))
+            .map(PortCompiled::Collection),
+    }
+}
+
 fn prepare(
     app: &Path,
     data: Option<PathBuf>,
@@ -119,19 +128,22 @@ fn prepare(
     carriers: &AppCarriers,
     suite: Option<&SuitePlan>,
 ) -> Result<AppPlan, String> {
+    let collection = |compiled| {
+        let prepare = carriers
+            .prepare_collection
+            .ok_or(carried::COLLECTION_LINK)?;
+        prepare(app, data, mode, compiled).map(AppPlan::Collection)
+    };
     let compiled = match suite.map(|s| &s.source) {
         Some(Source::Shared(plan, map)) => Some((plan.as_ref().clone(), map.clone())),
         Some(Source::Single(plan)) => Some(plan.take().ok_or("the test plan was already used")?),
-        Some(Source::Collection) => None,
+        Some(Source::Collection(app)) => return collection(Some(Arc::clone(app))),
         None => ordinary(app, mode).map_err(|error| error.to_string())?,
     };
-    if let Some((plan, map)) = compiled {
-        return Ok(AppPlan::Ordinary(plan, map));
+    match compiled {
+        Some((plan, map)) => Ok(AppPlan::Ordinary(plan, map)),
+        None => collection(None),
     }
-    let compile = carriers
-        .prepare_collection
-        .ok_or(carried::COLLECTION_LINK)?;
-    Ok(AppPlan::Collection(compile(app, data, mode)?))
 }
 
 pub(super) fn app_calls(plain: &CoreEngine, _: &Path) -> bool {
@@ -240,8 +252,7 @@ fn process(
 
 pub type HostEngine = fn(&[u8], u64) -> Result<CoreEngine, String>;
 
-/// One test file shares only its ordinary compilation. Collections prepare their
-/// own storage and validate its location on each launch.
+/// Tests share their compilation. Each launch validates and opens its own store.
 pub struct SuitePlan<'a> {
     source: Source<'a>,
     pub(super) build: SuiteBuild,
@@ -250,7 +261,7 @@ pub struct SuitePlan<'a> {
 enum Source<'a> {
     Single(Cell<Option<Mapped>>),
     Shared(Cow<'a, exact_plan::Plan>, contract::SourceMap),
-    Collection,
+    Collection(Arc<contract::CompiledCollection>),
 }
 
 impl<'a> SuitePlan<'a> {
@@ -286,15 +297,17 @@ impl<'a> SuitePlan<'a> {
     }
 
     pub(super) fn new(
-        compiled: Option<Mapped>,
+        compiled: PortCompiled,
         shared: bool,
         build: Option<crate::cli::AppBuilder>,
     ) -> Self {
         Self {
             source: match compiled {
-                Some((plan, map)) if shared => Source::Shared(Cow::Owned(plan), map),
-                Some(one) => Source::Single(Cell::new(Some(one))),
-                None => Source::Collection,
+                PortCompiled::Ordinary(plan, map) if shared => {
+                    Source::Shared(Cow::Owned(plan), map)
+                }
+                PortCompiled::Ordinary(plan, map) => Source::Single(Cell::new(Some((plan, map)))),
+                PortCompiled::Collection(app) => Source::Collection(Arc::new(app)),
             },
             build: SuiteBuild {
                 bundle: build,

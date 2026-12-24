@@ -56,7 +56,7 @@ object AndroidHybridRegressionTest {
             return
         }
         require(args.size == 4) { "Expected the R8 rules path and three pan event tags" }
-        testMeasurementKeepRules(java.io.File(args.first()).readText())
+        testKeepRules(java.io.File(args.first()).readText())
         testUnboxedFieldDispatch()
         testFieldResults()
         testOwnerGateCommands()
@@ -121,6 +121,7 @@ object AndroidHybridRegressionTest {
         testFieldReveal()
         testKeyboardMotion()
         testFieldPlacement()
+        testSlidingField()
         testFieldBackgroundAndAutofocus()
         testWholeDeltaPreservesScrollAcrossSameGenAndDropsOnRenewal()
         testKeptSnapshotReplacement()
@@ -661,9 +662,14 @@ object AndroidHybridRegressionTest {
         requireHybridEquals("A line\nwith several words", label.layoutText(label.text), "normal wrapping")
     }
 
-    // JNI looks these methods up by name. R8 sees no caller in a plain app.
-    private fun testMeasurementKeepRules(source: String) {
+    private fun testKeepRules(source: String) {
         val rules = source.lineSequence().joinToString(" ") { it.substringBefore('#') }
+        // Android instantiates the activity by name from the manifest.
+        val activity = "-keep class exact.android.ExactDocumentActivity { public <init>(); }"
+        requireHybridTrue(activity.filterNot(Char::isWhitespace) in rules.filterNot(Char::isWhitespace)) {
+            "R8 must keep the document activity and its public constructor"
+        }
+        // JNI looks these methods up by name. R8 sees no caller in a plain app.
         fun checkMethod(owner: Class<*>, name: String) {
             val method = owner.declaredMethods.single { it.name == name }
             val arguments = method.parameterTypes.joinToString { it.typeName }

@@ -103,7 +103,8 @@ else if(changed)routeBlur.restore=null;
     }else /*}else{*//*}shell-travel*/stamp(url/*retry-receipt{*/,false,true/*}else{*//*}retry-receipt*/);
   }else/*}else{*//*}native-pop*/{/*native-pop{*/requests.clear();pending=null;/*}else{*//*}native-pop*/
 /*continuation{*/    /*route-scroll{*/previous=routeTop();/*}else{*//*}route-scroll*/
-/*}else{*//*}continuation*/    /*tx-split{*/const txRaw=routeAddress(),txFrom=current().router,txTop=txFrom?.stack?.at(-1);let txAt;try{txAt=routeURL(txRaw,true);}catch(e){if(txTop?.[2]!==txRaw)throw e;}const txTarget=txAt?txAt.row.name:txTop[1];
+/*}else{*//*}continuation*/    /*slide{*/return routeSlide(()=>{
+    /*}else{*//*}slide*//*tx-split{*/const txRaw=routeAddress(),txFrom=current().router,txTop=txFrom?.stack?.at(-1);let txAt;try{txAt=routeURL(txRaw,true);}catch(e){if(txTop?.[2]!==txRaw)throw e;}const txTarget=txAt?txAt.row.name:txTop[1];
     const txCommit=()=>{traversing=true;try{turn(()=>{nav=routeMove('go',nav,txRaw,txAt,txFrom);/*stack-hash{*/routeReadHash();/*}else{*//*}stack-hash*/});}finally{traversing=false;}routeRestore();};
     const txSeq=++regionNavSeq;if(regionViews.has(txTarget))txCommit();else regionLoad(txTarget).then(()=>{if(txSeq===regionNavSeq&&!hidden)txCommit();},()=>{if(txSeq===regionNavSeq&&!hidden)location.reload();});return;/*}else{*/traversing=true;/*auth-fence{*/let fenced=false;/*}else{*//*}auth-fence*/
     try{/*shell-travel{*/const owner=r.querySelector('[data-route-navigate]');
@@ -118,7 +119,9 @@ else if(changed)routeBlur.restore=null;
       /*}else{*/nav=routeMove('go',nav,routeAddress(),undefined,current().router);/*}continuation*//*stack-hash{*/routeReadHash();/*}else{*//*}stack-hash*/
     })/*split-blur{*/==='Deferred')return/*}else{*//*}split-blur*/;}finally{traversing=false;}
     /*commit-blur{*/if(historyEntry().key!==routeBlur.restore)return;
-    /*}else{*//*}commit-blur*//*auth-fence{*/if(fenced)return;/*}else{*//*}auth-fence*//*}tx-split*/
+    /*}else{*//*}commit-blur*//*auth-fence{*/if(fenced)return;/*}else{*//*}auth-fence*//*}tx-split*//*slide{*/
+    routeRestore();
+    },true);/*}else{*//*}slide*/
   }
   routeRestore(/*continuation{*//*route-scroll{*/undefined,previous===routeTop()/*}else{*//*}route-scroll*//*}else{*//*}continuation*/);
 });

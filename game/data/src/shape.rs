@@ -161,7 +161,7 @@ pub struct Reshaped {
     /// The field's name, after its variant's in an enum: `gold`, `Hit.by`.
     pub field: String,
     pub tag: u32,
-    /// Whether a record declares more fields than were saved. It is false for a
+    /// Whether a record declares a field that was not saved. It is false for a
     /// variant, and below an enum that gained or lost one: a variant added or moved
     /// gives the saved value another's fields, which defaults would accept.
     pub grew: bool,
@@ -447,53 +447,72 @@ impl Shape {
         }
     }
 
-    /// Where a value saved in this shape first stops fitting `current`, a build's
-    /// shape with its names, once [`Shape::evolved`] has refused it as reshaped.
-    /// `None` where the difference is in no field.
+    /// Where a value saved in this shape stops fitting `current`, a build's shape with
+    /// its names. Without `lacks`, that is the first field that [`Shape::evolved`]
+    /// refused as reshaped, or `None` where the difference is in no field. With it, it
+    /// is the field `lacks.1` of the record or variant `lacks.0`, which a
+    /// [`DecodeError`] says the save or the build lacks; one the build does not declare
+    /// is given by its tag.
     #[doc(hidden)]
-    pub fn reshaped(&self, current: &Shape) -> Option<Reshaped> {
-        fn within(
-            saved: &[Field],
-            now: &[Field],
-            by_tag: bool,
-            name: impl FnOnce(&Field) -> Reshaped,
-        ) -> Option<Reshaped> {
-            for f in saved {
-                let Some(n) = now.iter().find(|n| n.tag == f.tag) else {
-                    continue;
-                };
-                let wire = &mut Wire::default();
-                if f.shape.evolved(&n.shape, 0, wire).is_err() {
-                    return f.shape.reshaped(&n.shape).or_else(|| Some(name(n)));
+    pub fn reshaped(&self, current: &Shape, lacks: Option<(u64, u32)>) -> Option<Reshaped> {
+        // The error does not say which place of a type it means, so a type in several
+        // has grown only where it has in each.
+        let pick = |found: &mut dyn Iterator<Item = Reshaped>| match lacks {
+            None => found.next(),
+            Some(_) => found.reduce(|a, b| Reshaped {
+                grew: a.grew && b.grew,
+                ..a
+            }),
+        };
+        let within = |id: u64, saved: &[Field], now: &[Field], name: &dyn Fn(&str, u32) -> _| {
+            if let Some((_, tag)) = lacks.filter(|(ty, _)| *ty == id) {
+                let field = now.iter().find(|n| n.tag == tag);
+                // Types of one name share an id. The one whose field has a default lacks none.
+                if field.is_some_and(|n| n.default.is_some()) {
+                    return None;
                 }
+                return Some(
+                    field.map_or_else(|| name(&tag.to_string(), tag), |n| name(n.name, tag)),
+                );
             }
-            let mut tags = saved.iter().map(|f| f.tag);
-            let moved = now.iter().find(|n| tags.next() != Some(n.tag));
-            moved.filter(|_| by_tag).map(name)
-        }
+            pick(&mut saved.iter().filter_map(|f| {
+                let n = now.iter().find(|n| n.tag == f.tag)?;
+                if lacks.is_some() {
+                    return f.shape.reshaped(&n.shape, lacks);
+                }
+                let fits = f.shape.evolved(&n.shape, 0, &mut Wire::default()).is_ok();
+                let below = || f.shape.reshaped(&n.shape, None);
+                (!fits).then(|| below().unwrap_or_else(|| name(n.name, n.tag)))
+            }))
+        };
         match (self, current) {
             (Shape::Seq(a, _), Shape::Seq(b, _)) | (Shape::Option(a), Shape::Option(b)) => {
-                a.reshaped(b)
+                a.reshaped(b, lacks)
             }
-            (Shape::Array(a, n), Shape::Array(b, m)) if n == m => a.reshaped(b),
+            (Shape::Array(a, n), Shape::Array(b, m)) if n == m => a.reshaped(b, lacks),
             (Shape::Record(a), Shape::Record(b)) if a.id == b.id => {
-                within(&a.fields, &b.fields, false, |n| Reshaped {
+                within(a.id, &a.fields, &b.fields, &|field, tag| Reshaped {
                     ty: b.name,
-                    field: n.name.to_string(),
-                    tag: n.tag,
-                    grew: b.fields.len() > a.fields.len(),
+                    field: field.to_string(),
+                    tag,
+                    grew: lacks.is_some() || b.fields.len() > a.fields.len(),
                 })
             }
             (Shape::Enum(a), Shape::Enum(b)) if a.id == b.id => {
-                let mut at = a.variants.iter().find_map(|v| {
+                let mut at = pick(&mut a.variants.iter().filter_map(|v| {
                     let now = b.variants.iter().find(|n| n.tag == v.tag)?;
-                    within(&v.fields, &now.fields, !now.planned.0, |n| Reshaped {
+                    let name = |field: &str, tag| Reshaped {
                         ty: b.name,
-                        field: format!("{}.{}", now.name, n.name),
-                        tag: n.tag,
+                        field: format!("{}.{field}", now.name),
+                        tag,
                         grew: false,
-                    })
-                })?;
+                    };
+                    let mut tags = v.fields.iter().map(|f| f.tag);
+                    let moved = now.fields.iter().find(|n| tags.next() != Some(n.tag));
+                    let moved = moved.filter(|_| lacks.is_none() && !now.planned.0);
+                    within(variant_id(a.id, v.tag), &v.fields, &now.fields, &name)
+                        .or_else(|| moved.map(|n| name(n.name, n.tag)))
+                }))?;
                 at.grew &= a.variants.len() == b.variants.len();
                 Some(at)
             }

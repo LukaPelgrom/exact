@@ -1139,6 +1139,10 @@ impl<'a> Resolver<'a> {
                     self.nodes(then);
                     self.nodes(otherwise);
                 }
+                Node::Each { key, body, .. } if node.is_keyed_use() => {
+                    self.expr(key);
+                    self.nodes(body);
+                }
                 Node::Each {
                     var,
                     index,

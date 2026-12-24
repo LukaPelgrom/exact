@@ -67,7 +67,7 @@ pub(crate) fn check_route_guards(file: &File, scope: &Scope, types: &Types, sink
                     sink.errors.push(TypeError::new(
                         "type-route-guard-bool",
                         format!(
-                            "guard condition on route `{}` must have type `bool`, got `{other:?}`",
+                            "guard condition on route `{}` must have type `bool`, got `{other}`",
                             row.name
                         ),
                         guard.span,

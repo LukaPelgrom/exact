@@ -22,8 +22,8 @@ export default {
   // Names its delivery holds until their owners change: the engine's hand-written shapes and the looks it declares by type name;
   // stable also keeps panic messages' type names. Each only falls.
   namesHeld: {
-    nightly: ['Args', 'Atmosphere', 'Emitter3D', 'Entity', 'Environment', 'Fill', 'Fruit', 'Grade', 'Lamp', 'ModelLook', 'Outline', 'Pose', 'Quat', 'Rain', 'Solid', 'Spot', 'ToneMap', 'Vec3', 'Water'].filter(name => seed !== 'unlit-post' || !['Grade', 'ToneMap'].includes(name)),
-    stable: ['Args', 'Atmosphere', 'Emitter3D', 'Entity', 'Environment', 'Fill', 'Fruit', 'Grade', 'Lamp', 'ModelLook', 'None', 'Outline', 'Pose', 'Quat', 'Rain', 'Solid', 'Spot', 'ToneMap', 'Vec3', 'Water', 'World', 'WorldPose'].filter(name => seed !== 'unlit-post' || !['Grade', 'ToneMap'].includes(name)),
+    nightly: ['Args', 'Atmosphere', 'Emitter3D', 'Entity', 'Environment', 'Fill', 'Fruit', 'Lamp', 'ModelLook', 'Pose', 'Quat', 'Rain', 'Solid', 'Spot', 'Vec3', 'Water'],
+    stable: ['Args', 'Atmosphere', 'Emitter3D', 'Entity', 'Environment', 'Fill', 'Fruit', 'Lamp', 'ModelLook', 'None', 'Pose', 'Quat', 'Rain', 'Solid', 'Spot', 'Vec3', 'Water', 'World', 'WorldPose'],
   },
   // Stable keeps slice sorts that nightly's rebuilt library drops.
   allowances: { stable: { sort: 13_629 } },

@@ -10,6 +10,14 @@ pub(crate) fn moves_router(f: Stdlib) -> bool {
     matches!(f, Stdlib::Push | Stdlib::Replace) || shortens(f)
 }
 
+pub(super) fn statement(op: Opcode) -> bool {
+    use Opcode::*;
+    matches!(
+        op,
+        StoreSlot | Command | CallActionProp | Send | Refresh | MoreResource | RetryResource
+    )
+}
+
 #[derive(Default)]
 pub(crate) struct Operations {
     pub(super) back: bool,
@@ -130,7 +138,7 @@ pub(super) fn stores_live(
         }
         values.truncate(first);
         values.extend(push);
-        if matches!(inst.op, O::StoreSlot | O::Command | O::CallActionProp | O::Send | O::Refresh | O::MoreResource | O::RetryResource) {
+        if statement(inst.op) {
             values.fill(Other);
         }
         Some(())
