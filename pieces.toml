@@ -1567,6 +1567,7 @@ grow = [
   [20, "The iOS builder and installed SDK include background audio for linked app-owned players, explain incompatible requests and show the selected mode in module inspection."],
   [48, "An iOS or macOS app can accept input while a live query snapshot encodes and retire the subscription without waiting for the provider to produce another value."],
   [264, "Apple providers and the Mac release host can import Swift packages that depend on C libraries by using the selected destination’s module maps, header paths and system links."],
+  [246, "iOS apps can keep a live heading beside Back and show accessible menu sections with symbols and subtitles while macOS omits the UIKit presenter."],
 ]
 
 [[piece]]
@@ -5080,6 +5081,7 @@ grow = [
   [146, "Mac apps can bundle a stdio helper and serve local MCP calls over a private socket with separate consent for connections and approval for writes."],
   [16, "Apps get the source location and remedy for each unsupported video setting while Mac builds preserve other linker errors and iOS plans distinguish a missing player from an unsupported setting."],
   [32, "Stores where a window opened with a target name was closed, and keeps a window's top edge when its page covers the title bar or attaches a toolbar, so that the window reopens in the same place."],
+  [1, "iOS apps can keep a live heading beside Back and show accessible menu sections with symbols and subtitles while macOS omits the UIKit presenter."],
 ]
 
 [[piece]]
