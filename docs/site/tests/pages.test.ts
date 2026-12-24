@@ -123,6 +123,13 @@ test('an Exact 2 path goes to the Exact 3 page that covers it, or else to its ar
     ['/docs/recipes/foldables.md', '/docs/learn/styles.md#foldables'],
     ['/docs/reference/developer/contract-evaluation-limits', '/docs/learn/contract-for-humans/state-derives-and-actions#evaluation-limits'],
     ['/docs/learn/contract-for-agents/the-drivers-operations', '/docs/agents#drive-the-app'],
+    ['/learn/contract-for-agents/tabs-and-stacks', '/docs/learn/navigation#tabs'],
+    ['/docs/learn/contract-for-agents/menus-dialogs-and-popovers', '/docs/learn/interactions#dialogs-menus-and-sheets'],
+    ['/docs/learn/contract-for-agents/geometry-reads-and-native-extensions', '/docs/learn/geometry'],
+    ['/recipes/announce', '/docs/learn/accessibility#announce-a-result'],
+    ['/reference/developer/access-hatches', '/docs/learn/access-hatches'],
+    ['/reference/developer/apple-privacy-manifests', '/docs/platforms/ios#privacy-manifest-and-permission-text'],
+    ['/reference/developer/rust-data-sources', '/docs/learn/rust-data'],
     ['/docs/recipes/nfc', '/docs/exact2/recipes/nfc'],
     ['/recipes/nfc', '/docs/exact2/recipes/nfc'],
   ]) {

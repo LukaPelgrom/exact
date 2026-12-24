@@ -126,6 +126,7 @@ members = [
     "modules/packages/background",
     "modules/packages/clipboard",
     "modules/packages/device",
+    "modules/packages/in-app-browser",
     "modules/packages/keyboard",
     "modules/packages/local-auth",
     "modules/packages/local-server",

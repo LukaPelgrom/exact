@@ -1,42 +1,6 @@
 //! Project only the app approvals used by a selected Apple provider.
 use super::*;
 
-const NOTIFICATIONS: &str = "@exact/notifications";
-const SCHEDULE: &str = "scheduleLocal";
-const SUBSCRIBE: &str = "subscribePush";
-const UNSUBSCRIBE: &str = "unsubscribePush";
-
-/// A scoped name after `local/` is reserved for a linked Swift provider.
-/// It cannot collide with an app-owned slug. Keep the declaration identity
-/// for target checks and exclude the provider from app source discovery.
-pub fn provider_interface(id: &str) -> &str {
-    match id.strip_prefix("local/") {
-        Some(name @ (media::PACKAGE_ID | NOTIFICATIONS | MAPS)) => name,
-        _ => id,
-    }
-}
-
-pub fn bind_apple_calls(file: &mut contract_syntax::File, ios: bool) {
-    for m in &mut file.modules {
-        let Some((slice, _)) = m
-            .request
-            .strip_prefix("schema:")
-            .and_then(|s| s.split_once(':'))
-        else {
-            continue;
-        };
-        let linked = match (m.package.as_str(), slice, m.declared.as_str()) {
-            (media::PACKAGE_ID, media::AUDIO, media::START | media::STOP) => ios,
-            (NOTIFICATIONS, "local", SCHEDULE) => true,
-            (NOTIFICATIONS, "push", SUBSCRIBE | UNSUBSCRIBE) => ios,
-            _ => false,
-        };
-        if linked {
-            m.package.insert_str(0, "local/");
-        }
-    }
-}
-
 #[derive(Default, serde::Serialize)]
 pub struct AppleAccess {
     pub names: Vec<String>,
@@ -235,7 +199,8 @@ pub fn apple_provider(
     plan: &exact_plan::Plan,
     id: &str,
     root: &Path,
-    (media_schema, notification_schema): (
+    (media_schema, notification_schema, browser_schema): (
+        impl FnOnce() -> ModuleSchema,
         impl FnOnce() -> ModuleSchema,
         impl FnOnce() -> ModuleSchema,
     ),
@@ -252,6 +217,14 @@ pub fn apple_provider(
         let folder = root.join("modules/packages/media/swift");
         let sources = ["ExactMedia.swift", "RecordingProvider.swift"].map(|name| folder.join(name));
         (schema, folder, sources.into())
+    } else if provider_interface(id) == browser::PACKAGE_ID {
+        let schema = browser_provider(plan, id, browser_schema())?;
+        let folder = root.join("modules/packages/in-app-browser");
+        let paths = schema.slices[0]
+            .adapter_sources(target)
+            .ok_or_else(|| format!("No browser provider for {}", target.as_str()))?;
+        let sources = paths.iter().map(|path| folder.join(path)).collect();
+        (schema, folder, sources)
     } else if matches!(target, Target::Ios | Target::Macos)
         && provider_interface(id) == NOTIFICATIONS
     {
@@ -330,46 +303,4 @@ pub fn apple_provider(
         directory: folder.join(target.as_str()),
         sources,
     })
-}
-
-/// Verify the declaration before generating a decoder. A stored plan can only
-/// link operations from the selected slice of the installed package.
-fn linked_slice(
-    plan: &exact_plan::Plan,
-    id: &str,
-    mut schema: ModuleSchema,
-    allowed: &[(&str, &[&str])],
-    declaration: &[u8],
-) -> Result<ModuleSchema, String> {
-    use sha2::{Digest, Sha256};
-    let digest = Sha256::digest(declaration);
-    let mut selected = BTreeSet::new();
-    for row in plan.modules.iter().filter(|m| plan.str(m.package) == id) {
-        let Some(&(slice, _)) = allowed
-            .iter()
-            .find(|(_, names)| names.contains(&plan.str(row.declared)))
-        else {
-            return Err(format!(
-                "{id} has no provider for {}",
-                plan.str(row.declared)
-            ));
-        };
-        if !row.send || row.live || plan.str(row.request) != format!("schema:{slice}:{digest:x}") {
-            return Err(format!("Recompile {id} with the installed {slice} schema"));
-        }
-        selected.insert(slice);
-    }
-    schema.slices.retain(|s| selected.contains(s.name.as_str()));
-    schema.operations.retain(|op| {
-        selected.contains(op.slice.as_str())
-            && allowed
-                .iter()
-                .any(|(slice, names)| *slice == op.slice && names.contains(&op.name.as_str()))
-    });
-    if schema.slices.is_empty() {
-        return Err(format!("No linked operations in {id}"));
-    }
-    schema.streams.clear();
-    schema.views.clear();
-    Ok(schema)
 }

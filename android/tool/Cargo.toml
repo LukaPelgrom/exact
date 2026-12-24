@@ -6,6 +6,7 @@ license.workspace = true
 publish = false
 
 [dependencies]
+exact-pkg-in-app-browser = { path = "../../modules/packages/in-app-browser" }
 exact-toolchain-api = { path = "../../toolchain/api" }
 exact-core-link = { path = "../../engine/core-link" }
 exact-core-route = { path = "../../engine/core-route" }

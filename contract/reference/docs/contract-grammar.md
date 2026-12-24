@@ -86,7 +86,7 @@ others are called as functions.
 | `t("key", name=value, …)` | Looks up text using the launch locale on iOS, Android, macOS and Linux, and the browser's language on the web. | `t("greeting", name=user.name)` is the `greeting` string of the app's locale with `{name}` filled |
 | `frame(id)` | `Geometry`, actions only; last layout where the viewer sees it, as `getBoundingClientRect`: in the viewport, every scroll offset and transform applied | `frame("card").height`, in an action, is the card's height as drawn |
 | `rangeFrame(id, start, end)` | `Geometry` (actions only). The web host reads `start` and `end` as UTF-16 offsets in a text control such as a `textarea` and returns the range's bounding rectangle. Equal offsets give the caret's rectangle. A missing control or a range past the text sets `unavailable`. Browsers without `createValueRange` measure a temporary text node and set `provisional`. | `rangeFrame("composer", caret, caret)`, in an action, is where a mention popover goes |
-| `measure("id")` | `Geometry`, actions only; literal id, the border box as if `height` were `auto`, other styles kept (padding, border, `min-height`, `max-height`, insets): 0 for a bare box whose children are all absolutely positioned (a navigation root); `frame` is the laid-out box | `measure("note").height`, in an action, is the note's natural height |
+| `measure("id")` | `Geometry`, actions only; literal id, the border box as if `height` were `auto`, other styles kept (padding, border, `min-height`, `max-height`, insets): 0 for a bare box whose children are all absolutely positioned (a navigation root). The web measures this natural height. The other hosts and `exact test` give the height the element has now, as `frame` does | `measure("note").height`, in an action, is the note's natural height on the web |
 | `elementFromPoint(x, y)` | `option<string>`, actions only; the `id` of the front-most of `frame`'s boxes at the viewport point, or of its nearest ancestor with one (DOM's `elementFromPoint(x, y)?.closest("[id]")?.id`): a box reaches as far as its `-exact-hit-slop`, ancestors' overflow clips apply, `pointer-events: none` and hidden boxes are passed over. The front modal's host-reported backdrop also hits where it accepts input, beneath later top-layer content | `elementFromPoint(x, y)`, in a pointer action, is `some("card-3")` over that card |
 | `elementsFromPoint(x, y)` | `string[]`, actions only; own ids of every hit box, including hit ancestors, front to back; id-less boxes skipped, with `elementFromPoint`'s clips, transforms and skips. The front modal's host-reported backdrop includes its own id once where it accepts input, beneath later top-layer content | `elementsFromPoint(e.clientX, e.clientY)` sees through an Inspect overlay |
 | `querySelectorAll(selector)` | `string[]`, actions only; only `[data-word~="value"]` for a declared `data-*` word; own ids of mounted, displayed, non-inert matches in tree order, excluding covered routes and unselected tabs; any other dynamic selector gives `[]` | `querySelectorAll("[data-paint~=\"accent\"]")` lists the accent nodes |
@@ -263,9 +263,9 @@ The Contract compiler accepts every function in the table above, while individua
 Exact 3 runtimes do not yet execute all of them:
 
 - **Native core evaluator (`engine/core-eval/` and `engine/core-plan/`):**
-  `rangeFrame`, `elementFromPoint`, `elementsFromPoint`, `querySelectorAll`,
-  and `sharedFiles` are not yet wired into the core evaluator; geometry hooks
-  currently implement `frame` and `measure` only, and `formatTime`, `formatDate`,
+  `elementFromPoint`, `elementsFromPoint`, `querySelectorAll` and `sharedFiles`
+  are not yet wired into the core evaluator. `rangeFrame` answers on macOS only,
+  for the current selection. `frame` and `measure` answer on every host, and `formatTime`, `formatDate`,
   `formatNumber`, and `formatDay` currently accept the default `en-US` locale only.
 - **Static web compiler (`web/`)** — For expressions that run in the browser,
   the compiler refuses `sin`, `cos`, `depth`, `params`,

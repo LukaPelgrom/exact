@@ -217,7 +217,7 @@ pub use links::{
     TEXT_ROOT, THEME, TIMERS, UNREAD_ROWS, VIEWPORT_MINIMA, WAKELOCK, WINDOWS,
 };
 pub(crate) use links::{forest, held};
-pub use regions::{DescriptionMargins, RegionLinks, RegionTree};
+pub use regions::{paragraph_regions, DescriptionMargins, RegionLinks, RegionTree};
 pub use theme::{
     fixed_literal as theme_fixed_literal, fixed_number as theme_fixed_number,
     fixed_scalar as theme_fixed_scalar, fixed_value as theme_fixed_value, generic_font_stack,

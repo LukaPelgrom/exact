@@ -53,17 +53,13 @@ fn check_standalone(
 }
 
 fn diag_id_for(error: &contract::CompileError) -> Id {
-    if error.is_warning() {
-        return match error.id.as_str() {
-            "lower-termination-bound" => ids::LOWER_TERMINATION_BOUND,
-            _ => ids::CHECK_WARNING,
-        };
-    }
-    match error.id.as_str() {
-        "analyze-read-after-assign" => ids::ANALYZE_READ_AFTER_ASSIGN,
-        "lower-control-unnamed" => ids::LOWER_CONTROL_UNNAMED,
-        "lower-control-image-unnamed" => ids::LOWER_CONTROL_IMAGE_UNNAMED,
-        "lower-press-not-control" => ids::LOWER_PRESS_NOT_CONTROL,
+    match (error.is_warning(), error.id.as_str()) {
+        (true, "lower-termination-bound") => ids::LOWER_TERMINATION_BOUND,
+        (true, _) => ids::CHECK_WARNING,
+        (false, "analyze-read-after-assign") => ids::ANALYZE_READ_AFTER_ASSIGN,
+        (false, "lower-control-unnamed") => ids::LOWER_CONTROL_UNNAMED,
+        (false, "lower-control-image-unnamed") => ids::LOWER_CONTROL_IMAGE_UNNAMED,
+        (false, "lower-press-not-control") => ids::LOWER_PRESS_NOT_CONTROL,
         _ => ids::CHECK_FINDING,
     }
 }
@@ -365,6 +361,10 @@ pub(super) fn check_source(
         });
         lookup(span)
     };
+    let mut source_range = |file, span| {
+        let text = report.files.get(Path::to_string_lossy(file).as_ref())?;
+        locate(file, text.as_str(), span)
+    };
     for item in &report.diagnostics {
         let err = &item.error;
         if let Some(finding) = err.module_finding() {
@@ -385,8 +385,12 @@ pub(super) fn check_source(
             h["end_col"] = json!(err.span.end_col);
             holes.push(h);
         }
-        if let Some(text) = report.files.get(key.as_ref()) {
-            diag.range = locate(file, text.as_str(), err.span);
+        diag.range = source_range(file, err.span);
+        for related in &err.related {
+            let path = related.file.as_deref().unwrap_or(file);
+            if let Some(range) = source_range(path, related.span) {
+                diag = diag.related(range, &related.note);
+            }
         }
 
         if item.fixes.is_empty() && !is_generic {

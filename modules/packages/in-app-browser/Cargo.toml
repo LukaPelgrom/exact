@@ -1,0 +1,12 @@
+[package]
+name = "exact-pkg-in-app-browser"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+exact-module-schema = { path = "../../schema" }
+
+[dev-dependencies]
+exact-module-door = { path = "../../door" }

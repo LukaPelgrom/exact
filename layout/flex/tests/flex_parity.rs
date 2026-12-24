@@ -712,6 +712,9 @@ fn every_slice_matches_uninterrupted_layout() {
     );
 }
 
+#[path = "support/balance.rs"]
+mod balance;
+
 #[path = "support/captures.rs"]
 mod captures;
 

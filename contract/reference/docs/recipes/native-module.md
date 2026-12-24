@@ -1,7 +1,7 @@
 # Recipe: native modules and device packages in Swift
 
 Check the [standard package operations](../../../../modules/PACKAGES.md#where-packages-run)
-before choosing a Swift implementation. The toolchain declares 13 packages
+before choosing a Swift implementation. The toolchain declares 14 packages
 under `modules/registry/declarations/`. LLP 1209.003 D1 describes the beta
 plan. Each host needs a working implementation for the operation it runs
 (LLP 1172.008 E7).

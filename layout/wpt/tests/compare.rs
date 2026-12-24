@@ -1,4 +1,5 @@
 mod margins;
+mod positioned;
 
 use crate::{
     document::{js_space, AhemLoad, Document, DomNode},
@@ -478,6 +479,44 @@ fn relative_inline_top(
             .all(|&i| tree.style(nodes[i]).writing.mode == WritingMode::HorizontalTb)
 }
 
+// check-layout-th.js accumulates checkedLayout across the call. A flex
+// item can take part in sizing its siblings without a size assertion of
+// its own. Require the selector to cover the entire in-flow item list.
+fn complete_flex_group(
+    doc: &Document<'_>,
+    tree: &SimpleTree,
+    nodes: &[NodeKey],
+    hidden: &[bool],
+) -> bool {
+    let Some(&[parent, _]) = doc.checked.first().map(Vec::as_slice) else {
+        return false;
+    };
+    if doc.calls != 1
+        || !doc.checks_during_parse()
+        || !doc.stable_when_logging()
+        || hidden[parent]
+        || !flex(tree.style(nodes[parent]).display)
+    {
+        return false;
+    }
+    let children = tree.children(nodes[parent]);
+    children.len() == doc.checked.len()
+        && children.iter().zip(&doc.checked).all(|(&child, visits)| {
+            let &[p, target] = visits.as_slice() else {
+                return false;
+            };
+            let style = tree.style(child);
+            p == parent
+                && nodes[target] == child
+                && !hidden[target]
+                && style.display != Display::Contents
+                && matches!(style.position, Position::Static | Position::Relative)
+        })
+        && only_item_metrics(doc, |p, metric| {
+            p == parent && matches!(metric, Metric::OffsetSize(_) | Metric::Bounds(_))
+        })
+}
+
 impl Checks {
     pub fn new(doc: &Document<'_>, case: &Case, writes: &AttributeWrites) -> Result<Self, String> {
         let checks = Self::from_visits_with_overrides(
@@ -529,6 +568,7 @@ impl Checks {
         progress: Progress<'_>,
     ) -> Result<Self, String> {
         let mut by_element = Vec::new();
+        let group = complete_flex_group(doc, tree, nodes, hidden);
         for visits in visit_lists {
             let before = by_element.len();
             Self::visit(
@@ -552,6 +592,7 @@ impl Checks {
                     [_, grid, ..],
                 ) => grids.contains(grid),
                 (Progress::Static(Some(log)), [_, target]) => *target == log,
+                (Progress::Static(None), _) => group,
                 _ => false,
             };
             if !allowed {
@@ -815,6 +856,7 @@ impl Checks {
         laid: &LaidOut,
         select: impl Fn(&str) -> bool,
     ) -> Result<Reading, String> {
+        positioned::check_flex(doc, laid, nodes, hidden)?;
         let mut frames = frames(laid);
         // A baseline at least one em below the top clears the default
         // serif ascent. Its descent can still change the row's height

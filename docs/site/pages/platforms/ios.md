@@ -63,9 +63,23 @@ If `apple.environment` reports a missing catalogue or a stale stamp, rerun the p
 | `host.ios.minimumOS` | The oldest iOS version the app supports | `"16.0"` for linked apps, the [host's minimum](../../../@main/contract/reference/APP-JSON.md#identity-and-install) for stamped apps |
 | `host.ios.deviceFamily` | Array of `iphone`, `ipad` or both (for example `["iphone"]`) | `["iphone", "ipad"]` |
 
-The build derives the app's privacy manifest (`PrivacyInfo.xcprivacy`) from the compiled Contract plan and host APIs. It refuses raw `host.ios.infoPlist` and `host.ios.entitlements` dictionaries: an app asks for access through grants and [packages](../../../@main/modules/AUTHORING.md#ask-for-access) instead.
+The build writes `Info.plist` and the entitlements from these settings and from the [packages](../../../@main/modules/AUTHORING.md#ask-for-access) the app uses. It refuses raw `host.ios.infoPlist` and `host.ios.entitlements` dictionaries with `build.stamp-refused`, although `exact check ios` accepts them. To see what it will write, run `exact build ios --plan --json` and read `privacy_manifest` and `entitlements` in the `result`.
 
 To play your own haptic patterns, bind cues to AHAP files under `apple.haptics`, as in [Core Haptics patterns on iOS](../ios-haptics.md). The [host settings](../../../@main/contract/reference/APP-JSON.md#hosts-and-release) reference lists the keys that `host` takes for each platform.
+
+## Privacy manifest and permission text
+
+The privacy manifest, `PrivacyInfo.xcprivacy`, lists the data an app collects and why it calls certain system APIs. The build determines where the file comes from.
+
+| Build | Privacy manifest |
+| --- | --- |
+| `exact build ios` | Written for you. It declares no tracking and no collected data. An app with `persist` state also declares the file timestamp API, with reason `C617.1`. |
+| `exact-apple-tool` from a clone | None |
+| [An App Store package](../../../@main/toolchain/guides/store.md#prepare-on-a-mac) | With `mobile_worker.py ios`, supply the file with `--privacy`. With `ios-archive`, include it in the signed archive. |
+
+The build ignores a `PrivacyInfo.xcprivacy` beside `app.json`, and `app.json` has no key for it. For the App Store, write the file yourself: list what your app and its Swift packages collect, because the build does not read their manifests.
+
+The sentence iOS shows when an app asks for the camera or another protected feature goes in `apple.permissions` in `app.json`. The build adds it only when a package in the app uses that feature, and warns about any other. A `device.*` grant in `app.ts` does not add one on iOS. [Ask for access](../../../@main/modules/AUTHORING.md#ask-for-access) shows a complete example.
 
 ## Build the app
 
@@ -100,7 +114,7 @@ To [sign a development build for your iPhone](../../../@main/modules/AUTHORING.m
 
 The device and Simulator templates support gestures, layout pans, built-in haptic cues, SVG, images and custom fonts. Older packs may lack these features. If your app combines a module such as the clipboard writer with gestures, layout pans, images or custom fonts, build it from source. This includes fonts bundled under `assets/fonts`. An `app.ts`, custom Swift files, collections, canvas worlds, `wakelock`, `copyText` or `delivery.json` can still require a native build. When stamping is refused, `exact build ios` stops with `build.stamp-refused` and names the blockers. Run `exact build ios --plan --json` to inspect them in advance.
 
-A stamped app keeps one scene on iPad. When a button calls `openWindow`, the route opens in the current window. To try a second scene in the iPad Simulator, build a standalone `core` app from the root of the clone.
+A stamped app keeps one scene on iPad. When a button calls `openWindow`, the route opens in the current window. A route with [`split`](../navigation.md#show-a-list-beside-its-detail) also shows one screen at a time, in this app and in `exact dev ios`. To try a second scene or a split in the iPad Simulator, build a standalone `core` app from the root of the clone.
 
 ```sh
 cargo run --locked -p exact-apple-tool -- build simulator --app ../my-app/app.contract core

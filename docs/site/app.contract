@@ -29,10 +29,17 @@ routes nav:
   studio "/docs/learn/studio" render=build
   data "/docs/learn/data" render=build
   webData "/docs/learn/data-on-the-web" render=build
+  rustData "/docs/learn/rust-data" render=build
+  serverDrivenUi "/docs/learn/server-driven-ui" render=build
   signIn "/docs/learn/sign-in" render=build
   interactions "/docs/learn/interactions" render=build
   webInteractions "/docs/learn/browser-interactions" render=build
+  navigation "/docs/learn/navigation" render=build
+  windows "/docs/learn/windows" render=build
+  geometry "/docs/learn/geometry" render=build
+  accessibility "/docs/learn/accessibility" render=build
   iosHaptics "/docs/learn/ios-haptics" render=build
+  accessHatches "/docs/learn/access-hatches" render=build
   testing "/docs/learn/testing" render=build
   platforms "/docs/platforms" render=build
   platformIos "/docs/platforms/ios" render=build

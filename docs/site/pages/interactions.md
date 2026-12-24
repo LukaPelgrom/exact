@@ -2,7 +2,7 @@
 
 Text fields, buttons, dialogs and long lists work on the web, iOS, Android, macOS, Linux and Windows. Run `exact check <host> app.contract` to check your controls and events. Some hosts accept an event without sending it yet. This guide points out those cases.
 
-[Browser interactions](../../@main/web/INTERACTIONS.md) covers what only the web does, such as input made before the page's script runs, keyboard shortcuts on buttons and tooltips.
+[Browser interactions](../../@main/web/INTERACTIONS.md) covers what only the web does, such as input made before the page's script runs, keyboard shortcuts on buttons and tooltips. [Accessibility and screen readers](accessibility.md) covers what each host reads out.
 
 ## Forms and controlled inputs
 
@@ -68,8 +68,8 @@ component Search:
       text (typing ? "Typing" : "Not typing")
 ```
 
-- Every host sends `focus` and `blur`. The web, iOS, macOS and Linux carry out `focus("id")` and `blur()`. Android accepts them, but does not move focus yet.
-- `selectText("id")` selects a field's text on the web and macOS. `setSelectionRange` and `setRangeText`, and the `select` and `selectionchange` events, are web only.
+- Every host sends `focus` and `blur`, and carries out `focus("id")` and `blur()`. On iOS and Android, `focus("id")` reaches only a text field.
+- The web, iOS, macOS and Linux accept [commands to select or replace text](contract-grammar.md#focus-and-selection). A field can report `selectionchange` on the web, iOS and macOS. The `select` event is web only.
 
 ## Keyboard
 
@@ -153,9 +153,60 @@ component App:
       text picked
 ```
 
+The web refuses this example. For an app that also ships there, write each item out instead of using `for`, and [choose a literal `aria-checked` with `if`](controls.md#state-bound-attributes-on-the-web).
+
 - iOS also draws a native menu in a routed navigation bar (`header` `row role="group"` inside a `navigationKey`).
 - A long-press menu is the same column, named by `contextPopover` on the element, with a `contextmenu` action. The web, macOS and Android draw it on elements, and iOS draws it on routed `link` elements.
 - A route with `navigationPresentation="modal"` is a sheet. The web, iOS, macOS and Android present it, and Linux refuses it. `contract vocab modal` shows one.
+
+### Popovers
+
+A popover is a small panel that opens over the page and closes when the person presses outside it. Any element can be one: give it an `id` and `popover="auto"`, and name it in a button's `popovertarget`.
+
+```contract
+type Mail = { id: string, from: string, subject: string, sent: string }
+
+component App:
+  state inbox: Mail[50] = [
+    Mail(id="1", from="Garden club", subject="Lunch", sent="09:12"),
+    Mail(id="2", from="Travel desk", subject="Tickets", sent="08:40"),
+  ]
+  state openId = ""
+  derive openMail = inbox.filter(m => m.id == openId)
+  action inspect(id: string):
+    openId = id
+  action archive:
+    inbox = inbox.filter(m => m.id != openId)
+  view:
+    column padding=16 gap=8:
+      for m in inbox key=m.id:
+        row gap=8 align-items="center":
+          text m.subject flex=1
+          button "Details" press=inspect(m.id) popovertarget="details" testId=`details-${m.id}`
+      column id="details" popover="auto" position-area="bottom span-left" padding=16 gap=8 testId="details":
+        for m in openMail key=m.id:
+          text `From ${m.from}, ${m.sent}` testId="from"
+        button "Archive" press=archive popovertarget="details" popovertargetaction="hide" testId="archive"
+```
+
+This app passes `exact check` on the web, iOS, macOS and Android. Linux refuses every popover that is not a `role="menu"`.
+
+The rows share one panel, which sits outside the loop. The button's `press` action runs as the panel opens, so it can choose what the panel shows. iOS needs this shape: it refuses a panel inside a `for` or an `if`, one with a computed `id`, and `popover="hint"`.
+
+| `popover` | A press outside | Use it for |
+| --- | --- | --- |
+| `auto` | Closes it | Details, pickers and menus |
+| `manual` | Leaves it open | A message that stays until you close it |
+
+An action opens and closes one too. `showPopover("details", source="details-button")` opens it beside the element with that `id`, and `hidePopover("details")` closes it. They work on the web, iOS and macOS. On iOS, the `source` also needs a constant `id` outside any `for` or `if`. `togglePopover` works only on the web.
+
+**Appearance.** Without a `background`, `border` or `box-shadow` of its own, the panel gets the platform's look: the browser's default, a bubble with an arrow on iOS, an `NSPopover` on macOS, and a rounded panel on Android. Set your own to replace it. On iOS, a `manual` popover with a background stays where the layout puts it, which suits a banner.
+
+**Position.** `position-area` says which side of its button the panel opens on, and [Popover position-area](contract-grammar.md#popover-position-area) lists the values. Only the web follows it. iOS and macOS choose a side with room, and Android opens every popover in the middle of the screen. The three accept `position-area` and ignore it, so you can leave it in an app that also ships there. To place a panel at an exact point, [read the button's position](geometry.md) and set the panel's own.
+
+If there is no room on the web, `position-try-fallbacks="flip-block"` opens the panel on the opposite side, and `flip-inline` flips it left to right. Every native host refuses `position-try-fallbacks`, so use it only in an app for the web.
+
+`exact test` keeps a popover's content in the page while it is closed, so a test cannot check that one closed.
 
 ## Scrolling
 

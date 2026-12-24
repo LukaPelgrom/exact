@@ -141,8 +141,7 @@ where
             scene: &self.view.scene.snapshot(),
             dup_keys: core::cell::OnceCell::new(),
             #[cfg(exact_native)]
-            tab_routes: last.nav.is_some()
-                && self.plan.routes.iter().filter(|r| r.tab).nth(1).is_some(),
+            bars: core::cell::OnceCell::new(),
         };
         let preserved = core.visit_pending(|item| guard.preserves(item).is_some()) == Some(true);
         self.view.covered.preserved.set(Some((head, preserved)));
@@ -426,7 +425,7 @@ struct PendingInput<'a, const SELECT: u32> {
     scene: &'a exact_scene::Snapshot,
     dup_keys: core::cell::OnceCell<bool>,
     #[cfg(exact_native)]
-    tab_routes: bool,
+    bars: core::cell::OnceCell<super::tab_bar::BarReads<'a>>,
 }
 
 impl<'a, const SELECT: u32> PendingInput<'a, SELECT> {
@@ -487,11 +486,15 @@ impl<'a, const SELECT: u32> PendingInput<'a, SELECT> {
             return None;
         }
         #[cfg(exact_native)]
-        if self.last.nav.as_ref().is_some_and(|nav| {
-            nav.touches_chrome(node, self.tab_routes, &self.last.tables.sides, self.scene)
-        }) || (self.view.sites.dialogs
-            && (self.last.dialogs.has_dialog_binding(node)
-                || self.last.dialogs.in_dialog(self.scene, node)))
+        if const { SELECT & exact_core_plan::NATIVE_BAR != 0 }
+            && self.last.nav.as_ref().is_some_and(|nav| {
+                let reads =
+                    || super::tab_bar::BarReads::new(nav, &self.last.tables.sides, self.scene);
+                self.bars.get_or_init(reads).touch(node)
+            })
+            || (self.view.sites.dialogs
+                && (self.last.dialogs.has_dialog_binding(node)
+                    || self.last.dialogs.in_dialog(self.scene, node)))
         {
             return None;
         }

@@ -255,7 +255,7 @@ source-line = ( "url" STRING
 | `next from "/cursor" query "cursor"` | Reads the next cursor at the given JSON Pointer and sends it as a query parameter. Use a separate `pointer` for the items. |
 | `max-pages 25` | Limits a source with `next` to 25 pages. The default is 50 and the range is 1 to 1,000. |
 
-Only `header` can appear more than once in a source. [Resources and mutations](contract.md#resources-and-mutations) shows `source` and `api` in an app. Use `as remote X3RS` for a [server-driven screen](sdui.md) over HTTPS.
+Only `header` can appear more than once in a source. [Resources and mutations](contract.md#resources-and-mutations) shows `source` and `api` in an app. The [server-driven UI demo](sdui.md) declares a source with `as remote X3RS`. On the web, [mount the screen with a script](server-driven-ui.md#draw-the-screen). The declaration alone does not fill a `remote-surface`.
 
 ### collection
 
@@ -1160,7 +1160,7 @@ An element accepts `@media` with `min-width` or `max-width`. Put `prefers-reduce
 
 ### Popover position-area
 
-`position-area` places a popover beside the button that opens it. The web, iOS, macOS and Android accept it, and Linux refuses it.
+`position-area` says which side of its button a [popover](interactions.md#popovers) opens on. The web follows it. iOS, macOS and Android accept every value and place the popover themselves. Linux accepts only `right span-bottom`, on a menu.
 
 | Side | Values |
 | --- | --- |
@@ -1264,7 +1264,7 @@ These events end a drag that resizes or moves an element:
 
 | Event | On | Values | Record | Hosts |
 | --- | --- | --- | --- | --- |
-| `scroll` | `scroll`, `list` | `scrollLeft: number`, `scrollTop: number` | `ScrollEvent` | All five on a virtualized `list`. The web refuses it on a `scroll`. |
+| `scroll` | `scroll`, `list` | `scrollLeft: number`, `scrollTop: number` | `ScrollEvent` | All five. On a `scroll`, the web needs a view that chooses between fixed results, such as `opacity=(stuck ? 1 : 0)`. |
 | `scrollend` | `scroll`, `list` | | | All five |
 | `scrolldragstart` | `scroll` | | | iOS |
 | `scrolldragend` | `scroll` | | `ScrollDragEvent` | None yet |
@@ -1313,7 +1313,7 @@ To put text on the clipboard, call [`copyText`](#text-and-the-clipboard).
 | `loadedmetadata`, `canplay`, `play`, `playing`, `pause`, `waiting`, `ended`, `seeking`, `seeked`, `ratechange`, `volumechange` | `video`, `audio` | | Web |
 | `timeupdate` | `video`, `audio` | `currentTime: number` | Web |
 | `durationchange` | `video`, `audio` | `duration: number` | Web |
-| `fullscreenchange` | `video` | `fullscreen: bool` | Web |
+| `fullscreenchange` | The element entering or leaving full screen | `fullscreen: bool` | Web |
 | `enterpictureinpicture`, `leavepictureinpicture` | `video`, `image` | | None yet |
 | `pictureinpictureerror` | `image` | `message: string` | None yet |
 | `seekbackward`, `seekforward`, `seekto`, `previoustrack`, `nexttrack`, `stop` | `video` or `audio` with `metadata` | Record: `MediaSessionActionDetails` | None yet |
@@ -1435,9 +1435,15 @@ A host can accept a command and do nothing. For example, `haptic` plays only on 
 | `close()` | Closes the window. | iOS, macOS, Android, Linux |
 | `hideWindow()` | Hides the window. | macOS |
 | `setWindowOpacity(value)` | Sets the window's opacity, from 0 to 1. | macOS |
-| `exitFullscreen()` | Leaves full screen. | macOS |
+| `exitFullscreen()` | Leaves full screen for the app's element on the web or the window on macOS. | Web, macOS |
 
 ### Links, sharing and files
+
+To resume an action when a reader closes a web page, use
+[`openBrowser(url=link)`](../../@main/modules/PACKAGES.md#exactin-app-browser)
+from `@exact/in-app-browser`. It opens Safari on iOS, a Custom Tab on Android
+or a new tab on the web. On macOS it hands the link to the default browser
+and returns immediately.
 
 | Command | Does | Hosts |
 | --- | --- | --- |
@@ -1476,7 +1482,7 @@ A host can accept a command and do nothing. For example, `haptic` plays only on 
 | Command | Does | Hosts |
 | --- | --- | --- |
 | `load(id)`, `fastSeek(id, seconds)` | Loads a `video` or `audio` again, or moves it to a time. | None yet |
-| `requestFullscreen(id)` | Shows a `video` full screen. | None yet |
+| `requestFullscreen(id)` | Asks the browser to show an element full screen. Call it from a press. To [keep custom video controls visible](migrate.md#keep-custom-video-controls-in-full-screen-on-the-web), pass the container's ID. | Web |
 | `requestPictureInPicture(id[, presentation=, title=, width=, height=])`, `exitPictureInPicture()` | Opens and closes a floating picture. | None yet |
 | `playSound(src[, at=, gain=, group=, playbackRate=, pan=])`, `playSounds(hits)` | Plays one or more declared sounds. | None yet |
 | `setSounds(group=, gain=, playbackRate=, pan=, ramp=)`, `stopSounds([group=])` | Changes and stops sounds. | None yet |

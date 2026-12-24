@@ -567,3 +567,71 @@ component Beat:
     exact_core_link::emit_uikit(&plan, false, false, true, true).unwrap();
     exact_core_link::emit_native(&plan, false, false, true, true).unwrap();
 }
+
+#[test]
+fn admission_names_invalid_mount_parents_with_or_without_paragraphs() {
+    use exact_core_plan::{
+        keyed_regions_with, regions_with, vocab::NodeType, AdmissionSite, Links,
+    };
+    let mut plan = contract::compile_at_tier(
+        r#"component App:
+  state show = false
+  view:
+    column:
+      view:
+        if show:
+          text "Title"
+      Wrap():
+        text "First"
+      view:
+        Wrap():
+          text "Second"
+component Wrap:
+  slot
+  view:
+    view:
+      children
+"#,
+        contract::ComponentTier::Frames,
+    )
+    .unwrap();
+    // The outer column stays valid as each nested mount loses its container.
+    let region = plan.regions.iter().find_map(|r| r.parent).unwrap();
+    let call = plan.component_uses[1].parent.unwrap();
+    let outlet = plan.component_slots[0].parent.unwrap();
+    let dynamic = exact_core_link::DYNAMIC;
+    dynamic.admit(&plan).unwrap().require_supported().unwrap();
+    let mut check = |id: exact_plan::NodesId, kind, regions| {
+        let index = id.0 as usize;
+        let original = plan.node(id).node_type;
+        plan.nodes.to_mut()[index].node_type = kind as u8;
+        let mut sites = Vec::new();
+        let links = Links { regions, ..dynamic };
+        let report = links
+            .admit_with_sites(&plan, |site, key| {
+                if key == "regions.container" {
+                    sites.push(site);
+                }
+            })
+            .unwrap();
+        plan.nodes.to_mut()[index].node_type = original;
+        assert!(
+            report.missing.contains_key("regions.container"),
+            "{id:?} {kind:?}: {:?}",
+            report.missing
+        );
+        assert_eq!(sites, [AdmissionSite::Node(id)]);
+    };
+    check(region, NodeType::Image, None);
+    for parent in [call, outlet] {
+        for kind in [NodeType::Image, NodeType::TextInput, NodeType::Head] {
+            check(parent, kind, dynamic.regions);
+        }
+        for link in [
+            regions_with::<COMPONENTS>(),
+            keyed_regions_with::<COMPONENTS>(),
+        ] {
+            check(parent, NodeType::Text, Some(link));
+        }
+    }
+}

@@ -13,12 +13,20 @@ fn conditional() -> (PlanBuilder, [ArmsId; 2]) {
 }
 
 #[test]
-fn a_region_requires_a_layout_container() {
+fn a_region_requires_a_container_or_paragraph() {
     let (builder, _) = conditional();
     let plan = builder.finish().unwrap();
     let admit = |kind| Template::check(&plan, Vec::new(), |_| kind, |_| Ok(None));
-    assert_eq!(admit(Some(LayoutKind::Dialog)), Ok(()));
-    for kind in [None, Some(LayoutKind::Text), Some(LayoutKind::Metadata)] {
+    for kind in [LayoutKind::Dialog, LayoutKind::Text, LayoutKind::AbsentText] {
+        assert_eq!(admit(Some(kind)), Ok(()));
+    }
+    for kind in [
+        None,
+        Some(LayoutKind::Field),
+        Some(LayoutKind::TextArea),
+        Some(LayoutKind::Image),
+        Some(LayoutKind::Metadata),
+    ] {
         assert_eq!(admit(kind), Err("regions.container"), "{kind:?}");
     }
 }

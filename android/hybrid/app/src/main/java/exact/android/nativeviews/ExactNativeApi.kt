@@ -89,12 +89,14 @@ internal class ExactPresentationGate {
 
     fun cancelPermission(code: Int): Boolean = permission != null && take(code, permission)
 
-    fun release(ticket: Long): Boolean {
+    fun release(ticket: Long, finish: (Int) -> Unit): Boolean {
         if (owner != ticket || owner == 0L) return false
+        val activity = if (permission == null) pending else 0
         owner = 0
         buffered = null
         pending = 0
         permission = null
+        if (activity != 0) finish(activity)
         return true
     }
 }

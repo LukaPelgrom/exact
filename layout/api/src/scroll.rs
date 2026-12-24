@@ -46,13 +46,13 @@ impl BoxStyle {
             return None;
         }
         let mut low = self.writing.reversed_physical_axes();
-        if self.display == Display::Flex {
+        if matches!(self.display, Display::Flex | Display::InlineFlex) {
             use FlexDirection::{Column, ColumnReverse, RowReverse};
-            let vertical = self.writing.mode != WritingMode::HorizontalTb;
+            let vertical = self.writing.mode.is_vertical();
             let main =
                 usize::from(matches!(self.flex_direction, Column | ColumnReverse) != vertical);
             low[main] ^= matches!(self.flex_direction, RowReverse | ColumnReverse);
-            low[1 - main] ^= self.flex_wrap == FlexWrap::WrapReverse;
+            low[1 - main] ^= self.flex_wrap.is_reverse();
         }
         Some(low)
     }

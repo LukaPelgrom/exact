@@ -170,7 +170,8 @@ pub const DYNAMIC: Links = Links {
     styles: Some(&DYNAMIC_STYLES),
     routes: Some(ROUTES),
     regions: Some(exact_core_plan::delivering(
-        exact_core_plan::tab_regions_with::<{ IMAGE_ROWS | COMPONENTS | HIDDEN_TEXT }>()
+        exact_core_plan::tab_regions_with::<REGION_ROWS>()
+            .with_paragraphs::<REGION_ROWS>()
             .with_descriptions(),
         |program, p, region, scope, kept| {
             exact_core_plan::delivered_tabs(program, p, region, scope, kept, |p, region| {
@@ -245,6 +246,7 @@ fn delivered(p: &Plan) -> impl Iterator<Item = (u32, u32)> {
 const BOUND_ROWS: u32 =
     exact_core_plan::UNREAD_ROWS | exact_core_plan::GUARD_CALLS | exact_core_plan::ROOT_FONT;
 const IMAGE_ROWS: u32 = BOUND_ROWS | exact_core_plan::IMAGES;
+const REGION_ROWS: u32 = IMAGE_ROWS | COMPONENTS | HIDDEN_TEXT;
 
 const fn loader_paint<const ROWS: u32, const PREVIEW: bool>() -> paint::PaintUnit {
     paint::loader_with::<ROWS, PREVIEW>()
@@ -578,12 +580,13 @@ fn link_product<const EMIT: bool>(
     } else {
         Some("regions_with")
     };
-    // The region links by their public names shape an arm with every such row.
-    let descriptions = if regions.is_some() && exact_core_plan::needs_conditional_descriptions(p) {
-        ".with_descriptions()"
-    } else {
-        ""
-    };
+    let mut options = String::new();
+    if regions.is_some() && exact_core_plan::needs_conditional_descriptions(p) {
+        options.push_str(".with_descriptions()");
+    }
+    if exact_core_plan::paragraph_regions(p) {
+        write!(options, ".with_paragraphs::<{rows}>()").unwrap();
+    }
     let regions = match regions {
         None => "None".to_owned(),
         Some(with) if delivers => {
@@ -599,10 +602,10 @@ fn link_product<const EMIT: bool>(
                 })
                 .collect::<String>();
             format!(
-                "Some(exact_core_plan::delivering(exact_core_plan::RegionLinks {{ interval: |p| exact_core_plan::delivered_interval(p, &[{own}]), ..exact_core_plan::{with}::<{rows}>(){descriptions} }}, |program, p, region, scope, kept| exact_core_plan::delivered_{occurrences}(program, p, region, scope, kept, |_, region| match region {{ {fed}_ => None }})))"
+                "Some(exact_core_plan::delivering(exact_core_plan::RegionLinks {{ interval: |p| exact_core_plan::delivered_interval(p, &[{own}]), ..exact_core_plan::{with}::<{rows}>(){options} }}, |program, p, region, scope, kept| exact_core_plan::delivered_{occurrences}(program, p, region, scope, kept, |_, region| match region {{ {fed}_ => None }})))"
             )
         }
-        Some(with) => format!("Some(exact_core_plan::{with}::<{rows}>(){descriptions})"),
+        Some(with) => format!("Some(exact_core_plan::{with}::<{rows}>(){options})"),
     };
     let mut edges = BTreeSet::new();
     let (styles, rotation_calls) = style_entries(

@@ -136,7 +136,7 @@ Exact is an early preview under active development, released under the [MIT Lice
 - **Most mature:** iOS, the web, and macOS (active bring-up).
 - **Ready to try:** Android, Windows, and the terminal.
 - **In progress:** Linux.
-- **Beta focus:** two real apps (`apps/shop` and offline-capable `apps/notes` with `ibex3` TypeScript logic, Exact's byte store, and 13 locked device packages) plus two in-tree games across the web, iOS, and Android ([LLP 1207](llp/1207-refocusing-exact3-around-shipped-apps.rfc.md), [`rules/DEFERRED.md`](rules/DEFERRED.md)).
+- **Beta focus:** two real apps (`apps/shop` and offline-capable `apps/notes` with `ibex3` TypeScript logic, Exact's byte store, and the standard packages) plus two in-tree games across the web, iOS, and Android ([LLP 1207](llp/1207-refocusing-exact3-around-shipped-apps.rfc.md), [`rules/DEFERRED.md`](rules/DEFERRED.md)).
 - **Templates:** starter apps live at [github.com/expo/exact-templates](https://github.com/expo/exact-templates).
 - **Preview post:** read the walkthrough and see demos at [ccheever.expo.app](https://ccheever.expo.app/).
 
@@ -189,7 +189,7 @@ Diaries go to Expo's collector. To use another one, such as a local test server,
 
 - **Engine, layout, text, and scene:** `engine/core*` (the single shipping UI engine), `layout/` (CSS block/flex/grid/columns solvers), `text/` (shaping and typesetting), `scene/`, `painted/`, `vector/`, `motion/`.
 - **Authoring and JS runtime:** `contract/` (Contract compiler and CLI), `forma/` (design tokens), `js/` (`ibex3` integration behind `js/api` and static admission in `js/admit`), `sdui/` (opt-in server-driven UI and streamed widgets).
-- **Hosts and packages:** `web/` (`exact-static-web`, zero-script static routes), `apple/` (iOS UIKit applier and tool), `android/` (`android/session`, `android/hybrid`, `android/tool`), `modules/` (13 locked Beta packages and registry), `auth/`, `secrets/`.
+- **Hosts and packages:** `web/` (`exact-static-web`, zero-script static routes), `apple/` (iOS UIKit applier and tool), `android/` (`android/session`, `android/hybrid`, `android/tool`), `modules/` (14 locked Beta packages and registry), `auth/`, `secrets/`.
 - **Data, delivery, and tooling:** `store/` (native Format 2 and web OPFS byte store + collections), `delivery/`, `toolchain/` (signed prebuilt packs and updates), `cli/`, `diag/`, `session/`, `studio/`, `agent/mcp/`, `loop/`.
 - **GPU and games (separate Cargo workspaces):** `gpu/` (`Metal`, `Vulkan`, and WebGPU command ring over `#![forbid(unsafe_code)]` `gpu/device`) and `game/` (deterministic ECS, 2D/3D/post/physics/audio/playtest/bake; see [LLP 1233](llp/1233-text-2d-gpu-and-game-graphics-architecture.research.md)).
 - **Reference copies.** The [beta scope](rules/DEFERRED.md#substrates) identifies the shipping engine and retired implementations. Each remaining [copy record](copied/) names its oracle.

@@ -268,6 +268,9 @@ impl BoxSummary {
     fn has(&self, flag: u16) -> bool {
         self.flags & flag != 0
     }
+    pub fn is_leaf(&self) -> bool {
+        self.has(LEAF)
+    }
     pub fn button(&self) -> bool {
         self.has(BUTTON)
     }
@@ -439,23 +442,17 @@ fn grid_track_limit(children: usize, mut tracks: [usize; 2], minor: usize) -> bo
         .any(|count| count > super::GRID_TRACK_LIMIT)
 }
 
-/// Check a validated acyclic tree, including parents with repeated children.
+/// Check the direct children of a validated acyclic tree.
 pub fn tree_gaps(
     boxes: &[BoxSummary],
     parent: impl Fn(usize) -> Option<usize>,
-    repeated_parents: impl Iterator<Item = usize>,
     role_paint: bool,
     mut gap: impl FnMut(&str),
 ) {
     use alloc::vec::Vec;
-    for id in repeated_parents {
-        if boxes[id].has(LEAF) {
-            gap("regions.container");
-        }
-    }
     for (node, b) in boxes.iter().enumerate() {
         if let Some(i) = parent(node) {
-            if boxes[i].has(LEAF) && !(boxes[i].has(PLAIN_TEXT) && b.has(PLAIN_TEXT)) {
+            if boxes[i].is_leaf() && !(boxes[i].has(PLAIN_TEXT) && b.has(PLAIN_TEXT)) {
                 gap("nodes.parent.non-container");
             }
         }

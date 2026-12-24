@@ -341,26 +341,37 @@ pub(crate) fn held(a: &Value, b: &Value) -> bool {
 
 pub(crate) const REGION_ROWS: u32 = UNREAD_ROWS | GUARD_CALLS | COMPONENTS | HIDDEN_TEXT;
 
+pub(super) const fn tree<const INLINE: bool, const ROWS: u32>() -> &'static regions::RegionTree {
+    const {
+        &regions::RegionTree {
+            paragraphs: if INLINE {
+                Some(regions::paragraphs::<ROWS>)
+            } else {
+                None
+            },
+            attach: exact_core::keyed::tree::attach,
+            reconcile: |turn, parent, rows, old, live, siblings, publish, literals| {
+                exact_core::keyed::tree::reconcile_siblings(
+                    siblings,
+                    turn,
+                    parent,
+                    rows,
+                    old,
+                    live,
+                    Value::text,
+                    held,
+                    publish,
+                    literals,
+                )
+            },
+        }
+    }
+}
+
 pub const REGIONS: regions::RegionLinks = regions::RegionLinks {
     #[cfg(not(exact_core_product))]
     hostless_lists: false,
-    tree: &regions::RegionTree {
-        attach: exact_core::keyed::tree::attach,
-        reconcile: |turn, parent, rows, old, live, siblings, publish, literals| {
-            exact_core::keyed::tree::reconcile_siblings(
-                siblings,
-                turn,
-                parent,
-                rows,
-                old,
-                live,
-                Value::text,
-                held,
-                publish,
-                literals,
-            )
-        },
-    },
+    tree: tree::<true, REGION_ROWS>(),
     shape: regions::check::<false, REGION_ROWS>,
     interval: template::interval,
     lower: regions::lower::<REGION_ROWS>,

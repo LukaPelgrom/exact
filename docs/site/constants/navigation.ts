@@ -133,6 +133,18 @@ export const sections: NavSection[] = [
         description: 'Connect a page to files, TypeScript, collections and network requests.',
       },
       {
+        route: 'rustData',
+        path: '/docs/learn/rust-data',
+        source: 'site/pages/rust-data.md',
+        description: 'Answer a resource from a Rust crate, with answers saved before the build or a live query on Linux.',
+      },
+      {
+        route: 'serverDrivenUi',
+        path: '/docs/learn/server-driven-ui',
+        source: 'site/pages/server-driven-ui.md',
+        description: 'Send a screen from a Rust server to a web page, handle its buttons and place your own components in it.',
+      },
+      {
         route: 'signIn',
         path: '/docs/learn/sign-in',
         source: 'site/pages/sign-in.md',
@@ -152,10 +164,40 @@ export const sections: NavSection[] = [
         description: 'Build interactive controls with events, state and browser navigation.',
       },
       {
+        route: 'navigation',
+        path: '/docs/learn/navigation',
+        source: 'site/pages/navigation.md',
+        description: 'Add native bars, tabs, sheets and a list beside its detail screen, and see what each host draws for them.',
+      },
+      {
+        route: 'windows',
+        path: '/docs/learn/windows',
+        source: 'site/pages/windows.md',
+        description: 'Open a route in a second window, choose which window comes forward and give a Mac app a Settings window.',
+      },
+      {
+        route: 'geometry',
+        path: '/docs/learn/geometry',
+        source: 'site/pages/geometry.md',
+        description: 'Read the position and size of an element in an action, and scroll, place a panel or show a toolbar from it.',
+      },
+      {
+        route: 'accessibility',
+        path: '/docs/learn/accessibility',
+        source: 'site/pages/accessibility.md',
+        description: 'Name controls, group rows, announce results and adapt to a reader who uses VoiceOver, TalkBack or Orca.',
+      },
+      {
         route: 'iosHaptics',
         path: '/docs/learn/ios-haptics',
         source: 'site/pages/ios-haptics.md',
         description: 'Bind iOS haptic cues to custom AHAP files in app.json, validate patterns with exact check ios, and fall back cleanly to UIKit.',
+      },
+      {
+        route: 'accessHatches',
+        path: '/docs/learn/access-hatches',
+        source: 'site/pages/access-hatches.md',
+        description: 'Hand the UIKit view of one element to your Swift code to set a property that Contract has no attribute for.',
       },
       {
         route: 'testing',

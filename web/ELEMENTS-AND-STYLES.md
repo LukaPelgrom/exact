@@ -12,6 +12,8 @@ During the beta, the web publisher accepts `-exact-exit-animation` and `-exact-l
 
 Use values the publisher can check, such as a choice between literal strings. Both `exact check web` and the web build give one notice per app that uses either style. It counts each kind in the source files before shared components expand. Exact still computes the resources, derives and props the expressions read. Passing either style through a prop expands the shared component for each use. In a release build with 500 uses of one row, omitting the exit or writing it literally produced 31,936 bytes. Passing the exit through a prop produced 44,153 bytes.
 
+On the web, define an SVG `filter id="raised"` inside `defs` and apply it with `filter="url(#raised)"`. A fixed filter needs no script. To move a shadow, bind its offset to numeric state with `feOffset dy=shift`. A horizontal path has a bounding box of zero height. Use `filterUnits="userSpaceOnUse"` and give the filter a region that covers the stroke, such as `x=0 y=0 width=160 height=80` for a `viewBox="0 0 160 80"` drawing.
+
 ## Text, dates, images and lists
 
 Write numeric `line-height` without quotes.
@@ -104,13 +106,13 @@ Use a Contract `keyframes` declaration and the `animation` shorthand on a standa
 | `h5`, `h6`, `header`, `hr`, `iframe`, `input`, `li`, `main`, `nav`, `ol`, `option`, `progress` | HTML element of the same name |
 | `section`, `select`, `strong`, `table`, `tbody`, `td`, `textarea`, `tfoot`, `th`, `thead`, `time`, `tr` | HTML element of the same name |
 | `ul`, `video` | HTML element of the same name |
-| `feBlend`, `feColorMatrix`, `feComponentTransfer`, `feComposite`, `feConvolveMatrix`, `feDiffuseLighting`, `feDisplacementMap`, `feDistantLight`, `feDropShadow`, `feFlood`, `feFuncA`, `feFuncB` | Refused. SvgFe projection: filter primitives need their fe tag and lighting child cases. |
-| `feFuncG`, `feFuncR`, `feGaussianBlur`, `feMergeNode`, `feMerge`, `feMorphology`, `feOffset`, `fePointLight`, `feSpecularLighting`, `feSpotLight`, `feTile`, `feTurbulence` | Refused. SvgFe projection: filter primitives need their fe tag and lighting child cases. |
 | `input type="radio"` | Refused. control Radio projection: radio needs controlled group selection; use a select. |
 | `dd` | Refused. semantic element dd needs its web cases. |
 | `dl` | Refused. semantic element dl needs its web cases. |
 | `dt` | Refused. semantic element dt needs its web cases. |
-| `circle`, `clipPath`, `defs`, `ellipse`, `filter`, `foreignObject`, `g`, `line`, `linearGradient`, `marker`, `mask`, `path` | SVG element of the same name |
+| `circle`, `clipPath`, `defs`, `ellipse`, `feBlend`, `feColorMatrix`, `feComponentTransfer`, `feComposite`, `feConvolveMatrix`, `feDiffuseLighting`, `feDisplacementMap`, `feDistantLight` | SVG element of the same name |
+| `feDropShadow`, `feFlood`, `feFuncA`, `feFuncB`, `feFuncG`, `feFuncR`, `feGaussianBlur`, `feMergeNode`, `feMerge`, `feMorphology`, `feOffset`, `fePointLight` | SVG element of the same name |
+| `feSpecularLighting`, `feSpotLight`, `feTile`, `feTurbulence`, `filter`, `foreignObject`, `g`, `line`, `linearGradient`, `marker`, `mask`, `path` | SVG element of the same name |
 | `pattern`, `polygon`, `polyline`, `radialGradient`, `rect`, `stop`, `svg`, `symbol`, `tspan`, `use` | SVG element of the same name |
 | `link` | `<a>` |
 | `blockquote`, `box`, `column`, `list`, `p`, `row`, `scroll`, `text`, `view`, `widget-surface` | `<div>` |

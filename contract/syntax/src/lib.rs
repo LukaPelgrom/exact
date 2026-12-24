@@ -189,9 +189,8 @@ pub const HOST_COMMANDS: &[&str] = &[
     "openURL",
     "openWindow",
     "load",
-    // `requestFullscreen("id")`: the `video` with that HTML id takes the
-    // screen, as HTML's Element.requestFullscreen(); `fullscreenchange` says
-    // when it did and when it left.
+    // The browser reports entry and exit on the requested element through
+    // `fullscreenchange`, including when the user leaves with Escape.
     "requestFullscreen",
     // @ref LLP 1069.010 — `exitFullscreen()`: the document leaves full
     // screen, as the web's `document.exitFullscreen()`; on the Mac the

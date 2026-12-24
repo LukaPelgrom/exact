@@ -975,6 +975,9 @@ fn run_native_panel(source: &Path, fixture: &str) -> exact_apple_tool::Result<()
 }
 
 #[cfg(target_os = "macos")]
+#[path = "native_views/browser.rs"]
+mod browser;
+#[cfg(target_os = "macos")]
 #[path = "native_views/fixture.rs"]
 mod local_fixture;
 

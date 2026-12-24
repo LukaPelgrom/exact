@@ -169,8 +169,8 @@ final class SessionView: UIView {
   var rested: [Float] = []
   var animatedHeights: [CGFloat] = []
   #if VIEWPORT
-    func publishPendingViewport(forKeyboard: Bool) {
-      if forKeyboard && KeyboardHost.animatingResize(self) { animatedHeights.append(frame.height) }
+    func publishKeyboardResize() {
+      if KeyboardHost.animatingResize(self) { animatedHeights.append(frame.height) }
     }
   #endif
   var resizeCount = 0
@@ -1064,7 +1064,7 @@ fn ios_keyboard_notifications_resize_viewport_and_update_fold_host() {
         ),
         (
             "keyboard_late",
-            "view.publishPendingViewport(forKeyboard: true)",
+            "view.publishKeyboardResize()",
             "_ = view",
             "viewport missed the keyboard animation",
         ),

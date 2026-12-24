@@ -237,6 +237,13 @@ release reaches the app.
 
 ## Open a link and share
 
+To let a reader return to the same screen after reading a source, call
+[`openBrowser(url=link)`](PACKAGES.md#exactin-app-browser) from
+`@exact/in-app-browser`. It presents Safari on iOS, a Custom Tab on
+Android or a new tab on the web. The result tells you when the reader
+closes it. On macOS, the default browser opens and the app gets
+`dismissed: false` immediately.
+
 `openURL(url)` asks the system to open a link. On the web, it opens
 only `http` and `https` links, from an action that a person starts.
 

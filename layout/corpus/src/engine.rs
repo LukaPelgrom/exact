@@ -300,6 +300,12 @@ fn lay_out(
     let panicking = seeds.panicking_solver;
     let mut registry = SolverRegistry::new(exact_layout_block::block_factory);
     exact_layout_flex::register_flex(&mut registry);
+    if keys
+        .iter()
+        .any(|&node| tree.style(node).flex_wrap.is_balanced())
+    {
+        registry.flex = exact_layout_flex::balanced_flex_factory;
+    }
     exact_layout_grid::register_grid(&mut registry);
     let columns = keys
         .iter()
@@ -821,7 +827,7 @@ pub(crate) fn overflow_directions(style: &BoxStyle) -> (bool, bool) {
         style.flex_direction,
         FlexDirection::RowReverse | FlexDirection::ColumnReverse
     );
-    let cross = style.flex_wrap == FlexWrap::WrapReverse;
+    let cross = style.flex_wrap.is_reverse();
     (
         rtl ^ (row && main) ^ (!row && cross),
         (!row && main) ^ (row && cross),

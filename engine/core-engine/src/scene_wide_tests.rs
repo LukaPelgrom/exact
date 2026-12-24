@@ -3,20 +3,23 @@ use super::*;
 use crate::failure_tests::{Host, Op};
 use crate::kept_tests::{booted, present_one, settle};
 
-fn compare(delta: &mut Host, whole: &mut Host, step: &'static str) {
+/// Press on both hosts, and return what the delta projected, copied and compared.
+fn compare(delta: &mut Host, whole: &mut Host, step: &'static str) -> [u64; 3] {
     let press = |host: &mut Host| {
         let before = host.engine.table_work().unwrap();
         assert_eq!(host.apply(&Op::Press(step)), "(Queued, Accepted)", "{step}");
         let bytes = present_one(host);
         let after = host.engine.table_work().unwrap();
-        (
-            bytes,
+        let work = [
             after.sites_projected - before.sites_projected,
             after.bytes_copied - before.bytes_copied,
-        )
+            after.entries_compared - before.entries_compared,
+        ];
+        (bytes, work)
     };
-    let (bytes, projected, copied) = press(delta);
-    let (reference, full, walked) = press(whole);
+    let (bytes, work) = press(delta);
+    let (reference, walk) = press(whole);
+    let ([projected, copied, _], [full, walked, _]) = (work, walk);
     assert_eq!(bytes, reference, "{step}");
     assert_eq!(delta.scene.tables(), whole.scene.tables(), "{step}");
     if cfg!(debug_assertions) {
@@ -33,6 +36,7 @@ fn compare(delta: &mut Host, whole: &mut Host, step: &'static str) {
     }
     #[cfg(debug_assertions)]
     crate::work_tests::in_place_equals_rebuild(&mut delta.engine);
+    work
 }
 
 // Moving just the wrapper changes every snap target inside it.
@@ -139,6 +143,122 @@ fn a_delta_publishes_the_snap_reorder_and_paint_order_rows_of_a_whole_projection
         assert!(!sides.reorders.is_empty(), "{step}");
         assert!(!sides.stacking.is_empty(), "{step}");
     }
+}
+
+const BARS: &str = r#"routes nav
+  home "/"
+    detail "/detail"
+  notfound
+component App
+  state reply = "a"
+  state heading = "Inbox"
+  state feed = true
+  state off = false
+  action open
+    nav = push(nav, "/detail")
+  action close
+    nav = back(nav)
+  action type
+    reply = `${reply}b`
+  action rename
+    heading = `${heading}!`
+  action unname
+    feed = !feed
+  action disable
+    off = !off
+  view
+    main navigationBack="back"
+      for e in stack(nav) key=e.id
+        column navigationKey=`${e.id}` navigationBar="auto" navigationScroll="feed"
+          header
+            button id="back" press=close
+              text "Back"
+            text heading role="heading" aria-level=1
+            button press=type disabled=off
+              text "Send"
+          list id=(feed ? "feed" : "other") height=300
+            for n in range(ROWS) key=n
+              text `Note ${n}`
+            text reply
+          button "Open" press=open testId=`open-${e.name}`
+          button "Type" press=type testId=`type-${e.name}`
+          button "Rename" press=rename testId=`rename-${e.name}`
+          button "Unname" press=unname testId=`unname-${e.name}`
+          button "Disable" press=disable testId=`disable-${e.name}`
+"#;
+
+/// An edit in place reads the bars' own rows: it publishes its row alone, whatever the length
+/// of the page, unless a bar shows it.
+#[test]
+fn an_edit_beside_native_bars_costs_the_same_in_a_page_of_any_length() {
+    let work = [40, 400].map(|rows| {
+        let plan = contract::compile(&BARS.replace("ROWS", &rows.to_string())).unwrap();
+        let (mut delta, mut whole) = (booted(&plan), booted(&plan));
+        whole.engine.tests.seed = Seed::FullProjection;
+        compare(&mut delta, &mut whole, "open-home");
+        let mut bars = delta.scene.tables().sides.chrome.clone();
+        for step in ["rename-detail", "unname-detail", "unname-detail"] {
+            compare(&mut delta, &mut whole, step);
+            let now = delta.scene.tables().sides.chrome.clone();
+            assert_ne!(now, bars, "{step}");
+            bars = now;
+        }
+        let items = delta.scene.tables().sides.chrome_items.clone();
+        compare(&mut delta, &mut whole, "disable-detail");
+        assert_ne!(delta.scene.tables().sides.chrome_items, items);
+        let work = compare(&mut delta, &mut whole, "type-detail");
+        assert_eq!(delta.scene.tables().sides.chrome, bars);
+        work
+    });
+    assert_eq!(work[0], work[1], "projected, copied and compared");
+    // A release build counts nothing.
+    assert!(work[0][0] > 0 || !cfg!(debug_assertions));
+}
+
+/// A caption's alignment also republishes the button around it. Without a router that button can
+/// be the visit, and its bar has to stay.
+#[test]
+fn a_caption_edited_in_a_keyed_button_keeps_its_bar() {
+    let plan = contract::compile(
+        r#"component App
+  state wide = false
+  action widen
+    wide = !wide
+  view
+    button press=widen navigationKey="1" testId="widen"
+      text "Widen" text-align=(wide ? "right" : "left")
+"#,
+    )
+    .unwrap();
+    let viewport = Viewport {
+        width: 320.,
+        height: 640.,
+        font: 16.,
+    };
+    let inputs = crate::failure_tests::test_host(viewport);
+    let links = exact_core_link::dynamic(inputs.column);
+    let mut engine = CoreEngine::<true, false, false>::product(&plan, 7, inputs, links).unwrap();
+    engine.open("/").unwrap();
+    let mut scene = exact_scene::Snapshot::default();
+    let mut take = |engine: &mut CoreEngine<true, false, false>| {
+        let revision = engine.take_revision().unwrap().unwrap();
+        scene.apply(&revision).unwrap();
+        let h = revision.header;
+        let ack = Acknowledgement::new(h.session, h.revision, h.generation);
+        assert_eq!(engine.acknowledge(ack), Verdict::Accepted);
+        scene.tables().sides
+    };
+    let before = take(&mut engine);
+    assert_eq!(before.chrome.len(), 1);
+    let test_id = "widen".into();
+    let Ok(Answered::Node(Some(node))) = engine.sync(Question::Find { test_id }) else {
+        panic!("the button")
+    };
+    assert_eq!(engine.post(Event::Press { node }), Verdict::Queued);
+    assert_eq!(engine.run(), Verdict::Accepted);
+    let after = take(&mut engine);
+    assert_ne!(after.button_faces, before.button_faces);
+    assert_eq!(after.chrome, before.chrome);
 }
 
 #[test]

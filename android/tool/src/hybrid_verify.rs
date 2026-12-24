@@ -851,7 +851,7 @@ pub(crate) fn verify_hybrid_with(
     let local_ids = decoded_plan
         .package_extensions()
         .into_values()
-        .filter(|id| id.starts_with("local/"))
+        .filter(|id| local::app_owned(id))
         .collect::<BTreeSet<_>>();
     let mut routes = BTreeMap::new();
     let mut local_calls = false;

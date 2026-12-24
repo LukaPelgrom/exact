@@ -136,13 +136,38 @@ final class WalkKeyboard {
 
     func walkFieldKeys(_ step: [String: String], _ h: SessionView) throws {
       if let name = step["keyboard-return"] { try walkFieldReturn(name, step, h) }
-      guard let phase = step["keyboard-fit"], let window = h.window,
-        let field = editField(h, named: "Secret")
-      else { return }
+      guard let phase = step["keyboard-fit"], let window = h.window else { return }
+      let area = h.views.values.first { $0 is UITextView }
+      guard let field = area ?? editField(h, named: "Secret") else {
+        throw NSError(domain: "keyboard resize needs a mounted editor", code: 1)
+      }
+      let list = h.views.values.first { $0 is UIScrollView && !($0 is UITextView) }
       let layer = window.layer
       let index = walk.count - 1
+      func record(_ when: String) {
+        // The composer can move with its parent while its own frame stays fixed.
+        func box(_ view: UIView) -> CGRect? {
+          if when != "shown" { return view.convert(view.bounds, to: window) }
+          guard let shown = view.layer.presentation(), let root = layer.presentation() else {
+            return nil
+          }
+          return shown.convert(shown.bounds, to: root)
+        }
+        guard let editor = box(field) else { return }
+        walk[index][when + "Y"] = editor.midY
+        if let list, let port = box(list) {
+          walk[index][when + "Gap"] = editor.minY - port.maxY
+        }
+      }
+      let tick = 1.0 / 60
+      if phase == "tick" {
+        record("shown")
+        if step["lag-list"] != nil { list?.layer.timeOffset += tick }
+        layer.timeOffset += 0.5 - tick
+        return
+      }
       if phase == "read" {
-        walk[index]["shownY"] = field.layer.presentation()?.frame.midY
+        record("shown")
         let end = layer.timeOffset + 1
         layer.speed = 1
         layer.timeOffset = 0
@@ -150,7 +175,7 @@ final class WalkKeyboard {
         layer.beginTime = layer.convertTime(CACurrentMediaTime(), from: nil) - end
         return
       }
-      // Hold the layer clock halfway through a linear keyboard transition.
+      // Hold the linear keyboard transition after one tick, then halfway through.
       let start = layer.convertTime(CACurrentMediaTime(), from: nil)
       layer.speed = 0
       layer.timeOffset = start
@@ -158,7 +183,7 @@ final class WalkKeyboard {
       let name =
         phase == "show"
         ? UIResponder.keyboardWillChangeFrameNotification : UIResponder.keyboardWillHideNotification
-      walk[index]["startY"] = field.frame.midY
+      record("start")
       NotificationCenter.default.post(
         name: name, object: nil,
         userInfo: [
@@ -167,10 +192,11 @@ final class WalkKeyboard {
           UIResponder.keyboardAnimationDurationUserInfoKey: 1.0,
           UIResponder.keyboardAnimationCurveUserInfoKey: UIView.AnimationCurve.linear.rawValue,
         ])
-      walk[index]["endY"] = field.frame.midY
+      record("end")
       if step["snap-field"] != nil { field.layer.removeAllAnimations() }
       CATransaction.flush()
-      layer.timeOffset = start + 0.5
+      if step["lag-list"] != nil { list?.layer.timeOffset -= tick }
+      layer.timeOffset = start + tick
     }
 
     func walkFieldReturn(_ name: String, _ step: [String: String], _ h: SessionView) throws {

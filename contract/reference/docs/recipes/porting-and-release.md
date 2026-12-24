@@ -16,7 +16,7 @@ On Windows, `EXACT_REMOTE_IOS_HOST` affects planning only. Run iOS builds on a M
 
 **What ships.** `exact build ios --release --plan --json` inspects release build
 requirements and native blockers without downloading hosts; release iOS builds
-use per-app dead-stripped catalogue linking on macOS with Xcode and emit `PrivacyInfo.xcprivacy` and a sidecar symbol
+use per-app dead-stripped catalogue linking on macOS with Xcode and emit a sidecar symbol
 archive (`exact symbolicate <fault.json> --symbols <archive.json>`). For
 development-flavor simulator or device bundles, `exact build ios --sdk simulator`
 or `exact build ios --sdk device --unsigned` stamps a prebuilt host.
@@ -25,8 +25,8 @@ or `exact build ios --sdk device --unsigned` stamps a prebuilt host.
 AppKit `.app` bundle (and optional `.dmg`). On the web, `exact build web --release`
 or `exact --static-web build . --out dist` publishes the static bundle.
 
-Add app-specific required-reason disclosures in `PrivacyInfo.xcprivacy` beside
-`app.json`. If a simulator launch is unexpectedly slow because UIKit's
+For the App Store, write `PrivacyInfo.xcprivacy` and [supply it when you package the app](../../../../docs/site/pages/platforms/ios.md#privacy-manifest-and-permission-text).
+If a simulator launch is unexpectedly slow because UIKit's
 accessibility runtime was left enabled, clear those defaults:
 
 ```sh

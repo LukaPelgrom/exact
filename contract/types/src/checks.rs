@@ -1017,6 +1017,7 @@ pub(super) fn check_command(
     if [
         "fastSeek",
         "load",
+        "requestFullscreen",
         "requestPictureInPicture",
         "exitPictureInPicture",
     ]

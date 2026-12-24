@@ -1,0 +1,10 @@
+use openBrowser, BrowserResult from "@exact/in-app-browser"
+component App:
+  mutation reader as shape BrowserResult
+  derive done = match reader { case some(r) => r.dismissed, case none => false }
+  action read:
+    send reader = openBrowser(url="https://example.org/")
+  view:
+    column:
+      button "Source" press=read testId="source"
+      text (failed(reader) ? "Failed" : done ? "Dismissed" : "Ready") testId="status"

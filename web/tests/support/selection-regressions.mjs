@@ -1,7 +1,126 @@
 import {fixtureReady} from './browser.mjs';
 import {expect, test} from 'bun:test';
 
-export function registerSelectionRegressions({mode, app, column, page, key, activeTestId, read, readLog, press, patch}) {
+async function fullscreenChange(p, action) {
+  await p.evaluate(`window.changed = new Promise(done => document.addEventListener(
+    'fullscreenchange', () => done(), {capture:true, once:true})); void 0`);
+  await action();
+  await p.evaluate('changed');
+}
+
+export function registerSelectionRegressions({mode, app, column, page, publish, key, activeTestId, read, readLog, press, patch}) {
+  async function enterFromPage(p, selector) {
+    await p.evaluate(`document.querySelector('${selector}').addEventListener('click',
+      e => e.currentTarget.requestFullscreen(), {once:true})`);
+    await fullscreenChange(p, () => press(p, selector));
+  }
+
+  test(`${mode} full screen follows the requested element and browser exit`, async () => {
+    const source = target => `component App:
+  state full = false
+  action changed(active: bool):
+    full = active
+  action toggle(id: string):
+    if full:
+      exitFullscreen()
+    else:
+      requestFullscreen(id)
+  view:
+    column id="player"${target === 'player' ? ' fullscreenchange=changed' : ''}:
+      video id="clip" src="/clip.webm" width=160 height=90${target === 'clip' ? ' fullscreenchange=changed' : ''}
+      button (full ? "Exit" : "Enter") id="toggle" press=toggle("player")
+      button "Video" id="video" press=toggle("clip")
+`;
+    const media = {onRequest: path => path === '/clip.webm' ? new Response(null, {status:204}) : null};
+    async function change(p, action, id, label) {
+      await fullscreenChange(p, action);
+      expect(await p.evaluate('[document.fullscreenElement?.id ?? null, document.getElementById("toggle").textContent]'))
+        .toEqual([id, label]);
+    }
+    await page(mode, source('player'), async p => {
+      // A scripted click has no user activation. A real press must still work afterwards.
+      expect(await p.evaluate(`new Promise(done => {
+        addEventListener('unhandledrejection', e => pageErrors.push(String(e.reason)));
+        const button = document.getElementById('toggle');
+        document.addEventListener('fullscreenerror', () => done([document.fullscreenElement, button.textContent]), {once:true});
+        button.click();
+      })`)).toEqual([null, 'Enter']);
+      const toggle = () => press(p, '#toggle');
+      await change(p, toggle, 'player', 'Exit');
+      await change(p, toggle, null, 'Enter');
+      await change(p, () => press(p, '#video'), 'clip', 'Enter');
+      await change(p, () => p.evaluate('document.exitFullscreen()'), null, 'Enter');
+    }, media);
+    await page(mode, source('clip'), async p => {
+      await change(p, () => press(p, '#video'), 'clip', 'Exit');
+      await change(p, () => p.evaluate('document.exitFullscreen()'), null, 'Enter');
+    }, media);
+  });
+
+  test(`${mode} full screen changes reach a container without media or commands`, async () => {
+    const product = await publish(mode, `component App:
+  state full = false
+  action changed(active: bool):
+    full = active
+  view:
+    column id="player" fullscreenchange=changed:
+      text (full ? "Full screen" : "In page") id="status"
+`);
+    expect(product.html).not.toMatch(/requestFullscreenById|leaveFullscreen/);
+    await page(mode, product, async p => {
+      const label = () => p.evaluate('document.getElementById("status").textContent');
+      await enterFromPage(p, '#player');
+      expect(await label()).toBe('Full screen');
+      await fullscreenChange(p, () => p.evaluate('document.exitFullscreen()'));
+      expect(await label()).toBe('In page');
+    });
+  });
+
+  test(`${mode} full screen requests select their row once and another mount cannot exit`, async () => {
+    const list = await publish(mode, `component App:
+  action enter:
+    requestFullscreen("player")
+  view:
+    column:
+      for item in ["a", "b"] key=item:
+        column id="player" testId=item:
+          button "Enter" press=enter
+`, undefined, {fragment:'list'});
+    const other = await publish(mode, `component App:
+  action leave:
+    exitFullscreen()
+  view:
+    button "Exit" press=leave
+`, undefined, {fragment:'other'});
+    expect(list.html).not.toContain('leaveFullscreen');
+    expect(other.html).not.toMatch(/requestFullscreenById|focusById/);
+    const html = `<!doctype html><div id="list">${list.html}</div><div id="other">${other.html}</div>`;
+    await page(mode, {html}, async p => {
+      await p.evaluate(`{
+        window.calls = [];
+        const request = Element.prototype.requestFullscreen;
+        Element.prototype.requestFullscreen = function() {
+          calls.push(this.dataset.testid);
+          return request.call(this);
+        };
+        const exit = document.exitFullscreen.bind(document);
+        document.exitFullscreen = () => { calls.push('exit'); return exit(); };
+      }`);
+      const enter = () => press(p, '[data-testid=b] button');
+      await fullscreenChange(p, async () => {
+        await enter();
+        expect(await p.evaluate('calls')).toEqual(['b']);
+      });
+      await enter();
+      await p.evaluate('document.querySelector("#other button").click()');
+      expect(await p.evaluate('[calls, document.fullscreenElement?.dataset.testid]')).toEqual([['b'], 'b']);
+      await fullscreenChange(p, () => p.evaluate('document.exitFullscreen()'));
+      await enterFromPage(p, '#other button');
+      await fullscreenChange(p, () => press(p, '#other button'));
+      expect(await p.evaluate('document.fullscreenElement')).toBeNull();
+    });
+  });
+
   const editor = binding => app + `  state shown = true
   state events = ""
   state draft = ""

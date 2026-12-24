@@ -66,6 +66,9 @@ fn the_commands_are_checked_by_name() {
         (r#"load("player")"#, r#"load()"#),
         (r#"load("player")"#, r#"load("player", 1)"#),
         (r#"load("player")"#, r#"load(hush)"#),
+        (r#"load("player")"#, "requestFullscreen()"),
+        (r#"load("player")"#, "requestFullscreen(hush)"),
+        (r#"load("player")"#, r#"requestFullscreen("player", 1)"#),
     ] {
         let source = APP.replace(from, statement);
         let error = contract::compile(&source).unwrap_err().to_string();

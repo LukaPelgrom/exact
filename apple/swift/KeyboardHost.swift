@@ -255,7 +255,7 @@ final class KeyboardHost: NSObject {
           defer { self.fitting = previous }
           root.layoutIfNeeded()
           #if VIEWPORT
-            for view in controller.sessions { view.publishPendingViewport(forKeyboard: true) }
+            for view in controller.sessions { view.publishKeyboardResize() }
           #endif
         }
         resize = animator

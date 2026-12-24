@@ -1,5 +1,6 @@
 use std::fs;
 use std::path::{Path, PathBuf};
+mod keyboard_pages;
 
 pub const CLOCK: &str = include_str!("FoldClock.swift");
 pub const STRIPS: &str = concat!(
@@ -8,6 +9,7 @@ pub const STRIPS: &str = concat!(
     include_str!("../../../swift/Reveal.swift"),
     include_str!("../ScrollPositionScene.swift"),
     include_str!("InsetStrips.swift"),
+    include_str!("KeyboardPages.swift"),
     include_str!("CompactStrip.swift"),
 );
 
@@ -975,6 +977,7 @@ pub fn compile_seeds(
         compile(fold_path, &out);
         seeds.push((out, expected, false));
     }
+    keyboard_pages::compile_seeds(tmp, owners, fold_path, compile, &mut seeds);
     seeds
 }
 

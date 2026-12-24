@@ -663,7 +663,7 @@ impl<'a> NodeContext<'a> {
                                 || crate::routes::joined(plan)
                                 || crate::routes::has_navigate_handler(plan))
                             || prop == PropId::Value && tag == "select" && !controlled()
-                            || prop == PropId::SemanticTag
+                            || matches!(prop, PropId::SemanticTag | PropId::Fe)
                             || prop == PropId::AccessibilityRole && part.role.is_some()
                             || matches!(
                                 prop,

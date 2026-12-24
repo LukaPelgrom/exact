@@ -157,7 +157,7 @@ pub(crate) fn is_length_prop(attr: &str) -> bool {
 }
 
 /// A filter primitive's attributes, as props holding authored text.
-const FE_ATTRS: [&str; 47] = [
+const FE_ATTRS: [&str; 48] = [
     "in",
     "in2",
     "result",
@@ -187,6 +187,7 @@ const FE_ATTRS: [&str; 47] = [
     "yChannelSelector",
     "feOrder",
     "kernelMatrix",
+    "kernelUnitLength",
     "divisor",
     "bias",
     "targetX",

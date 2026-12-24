@@ -250,7 +250,17 @@ export function modules(rows = {}, bound = {}, views = {}, events = {}, options 
   function mounted(root) { mountRoot = root ?? null; prime(); }
   mounted.dataSources = async () => (await ensure("app")).impl;
   mounted.call = (extension, op, args = [], signal, command, sample) => {
-    /*local{*/
+    /*browser{*/
+    // A presentation waits for dismissal. Other calls must not queue behind it.
+    if (extension === "in-app-browser") {
+      const ready = instances.get(extension);
+      if (ready) return ready.impl[op](args[0], signal);
+      return ensure(extension).then(entry => {
+        if (!entry || destroyed) throw Error("Cancelled");
+        return entry.impl[op](args[0], signal);
+      });
+    }
+    /*}else{*//*}browser*//*local{*/
     if (extension.startsWith("local/")) {
       if (destroyed || signal?.aborted) return Promise.reject(Error("module-cancelled"));
       const lease = new AbortController(), cancel = () => lease.abort();

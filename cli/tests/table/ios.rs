@@ -1,5 +1,86 @@
 use super::{finding, finding_sites, run};
 
+fn diagnostic_sites<'a>(out: &'a super::Envelope, name: &str) -> Vec<(&'a str, usize)> {
+    let error = out
+        .findings
+        .iter()
+        .find(|f| f.message.contains(name))
+        .unwrap_or_else(|| panic!("missing {name}: {:?}", out.findings));
+    error
+        .range
+        .iter()
+        .chain(error.related.iter().map(|r| &r.range))
+        .map(|r| (r.file.as_str(), r.line))
+        .collect()
+}
+
+#[test]
+fn ios_reports_repeated_filter_elements_alongside_other_host_limits() {
+    let source = br#"component App:
+  state clicks = 0
+  action count(event: MouseEvent):
+    clicks = event.detail
+  view:
+    column:
+      button "Count" press=count
+      dialog:
+        ::backdrop:
+          background-color="red"
+        svg:
+          filter id="shadow":
+            feOffset dy=clicks
+            feOffset dy=2
+"#;
+    let (out, _) = run("exact check ios", &[("app.contract", source)]);
+    assert_eq!(
+        diagnostic_sites(&out, "`feOffset`"),
+        [("app.contract", 13), ("app.contract", 14)]
+    );
+    assert_eq!(diagnostic_sites(&out, "::backdrop"), [("app.contract", 10)]);
+    assert_eq!(
+        diagnostic_sites(&out, "MouseEvent.detail"),
+        [("app.contract", 4)]
+    );
+}
+
+#[test]
+fn native_checks_locate_filter_elements_across_imports() {
+    let entry = br#"use Panel from "./Panel.contract"
+component App:
+  view:
+    column:
+      svg:
+        filter id="shape":
+          feOffset dy=1
+      Panel()
+"#;
+    let panel = r#"component Panel:
+  view:
+    svg:
+      filter id="shade":
+        feOffset dy=2
+"#;
+    for (prefix, sites) in [
+        ("", [("Panel.contract", 4), ("app.contract", 6)]),
+        ("\n\n\n", [("app.contract", 6), ("Panel.contract", 7)]),
+    ] {
+        let imported = format!("{prefix}{panel}");
+        let files: super::Files = &[
+            ("app.contract", entry),
+            ("Panel.contract", imported.as_bytes()),
+        ];
+        for host in ["ios", "android", "macos", "linux"] {
+            let (out, _) = run(&format!("exact check {host}"), files);
+            assert_eq!(diagnostic_sites(&out, "`filter`"), sites, "{host}");
+            assert_eq!(
+                diagnostic_sites(&out, "`feOffset`"),
+                sites.map(|(file, line)| (file, line + 1)),
+                "{host}"
+            );
+        }
+    }
+}
+
 const ACCOUNT_MANIFEST: &[u8] = include_bytes!("../../../contract/tests/fixtures/account/app.json");
 
 fn account_filter() -> String {
@@ -1076,6 +1157,57 @@ test "absent":
     assert!(
         !rows[2]["failures"].as_array().unwrap().is_empty(),
         "{rows:?}"
+    );
+}
+
+#[test]
+fn source_link_returns_a_browser_result_on_supported_hosts() {
+    let entry =
+        include_bytes!("../../../modules/packages/in-app-browser/tests/reader/app.contract");
+    let manifest = include_bytes!("../../../modules/packages/in-app-browser/tests/reader/app.json");
+    let files = [("app.json", &manifest[..]), ("app.contract", &entry[..])];
+    for op in [
+        "exact check ios",
+        "exact check android",
+        "exact check macos",
+        "exact check web",
+    ] {
+        let (out, _) = run(op, &files);
+        assert_eq!(out.exit_code, 0, "{op}: {:?}", out.findings);
+    }
+    let tests =
+        include_bytes!("../../../modules/packages/in-app-browser/tests/reader/app.test.contract");
+    let (out, _) = run(
+        "exact test",
+        &[files[0], files[1], ("app.test.contract", tests)],
+    );
+    assert_eq!(out.exit_code, 0, "{:?}", out.findings);
+    let (out, _) = run("exact check linux", &files);
+    assert!(
+        finding(&out, "[contract-module-target-unsupported]").is_some(),
+        "{:?}",
+        out.findings
+    );
+    let collection = String::from_utf8_lossy(entry).replace(
+        "component App:",
+        "type Note = { id: string, title: string }
+collection notes: Note key id origin:
+  order (title desc)
+component App:",
+    ) + "      list virtualized=true height=384 estimated-item-height=48:
+        for n in notes:
+          text n.title
+";
+    let (out, _) = run(
+        "exact check macos",
+        &[files[0], ("app.contract", collection.as_bytes())],
+    );
+    assert!(
+        out.findings
+            .iter()
+            .any(|f| f.message.contains("openBrowser") && f.message.contains("collections")),
+        "{:?}",
+        out.findings
     );
 }
 

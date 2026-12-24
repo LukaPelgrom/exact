@@ -1,5 +1,6 @@
 //! Resolve plan admission failures to the declarations that supplied them.
 use super::SourceMap;
+use crate::{CompileError, RelatedLocation};
 use contract_syntax::Span;
 use exact_core_plan::AdmissionSite;
 use exact_kernel_style::{NodeType, PropId, StyleId};
@@ -39,6 +40,75 @@ pub fn binding_declarations(
 }
 
 impl SourceMap {
+    /// Name each authored construct that `target` cannot run.
+    pub(crate) fn check_host_support(&self, target: &str) -> Result<(), Vec<CompileError>> {
+        if target == "web" {
+            return Ok(());
+        }
+        let sites = self.unpruned().map_or(&self.sites, |(_, map)| &map.sites);
+        let mut errors = Vec::new();
+        let refusal = |id, span, message| {
+            CompileError::from(contract_lower::LowerError { id, message, span })
+        };
+        if matches!(target, "ios" | "macos") && !sites.share_paths.is_empty() {
+            let message = format!(
+                "`{target}` cannot share files yet. `exactPage().canShareFiles` is false even with `fs.read`. \
+                 Share text with `text=` or a picture with `files=[\"#id\"]`."
+            );
+            for &span in &sites.share_paths {
+                errors.push(refusal("share-file-target", span, message.clone()));
+            }
+        }
+        for (tag, uses) in &sites.svg_filters {
+            let mut uses = uses.iter().copied();
+            let Some(span) = uses.next() else { continue };
+            let message = format!(
+                "`{target}` cannot draw SVG `{tag}`. Remove the inline filter and its references or target web."
+            );
+            let mut error = refusal("lower-svg-content", span, message);
+            error.related = uses
+                .map(|span| RelatedLocation {
+                    span,
+                    file: None,
+                    note: format!("Another use of `{tag}`."),
+                })
+                .collect();
+            errors.push(error);
+        }
+        for &span in &sites.frame_sizing {
+            errors.push(refusal(
+                "lower-attr-tag",
+                span,
+                format!(
+                    "`{target}` does not support `frame-sizing`. Omit `frame-sizing` or target web."
+                ),
+            ));
+        }
+        if let Some(span) = sites.backdrop {
+            errors.push(refusal(
+                "lower-attr-tag",
+                span,
+                format!(
+                    "`{target}` cannot paint a dialog's `::backdrop`. Omit the part or target web."
+                ),
+            ));
+        }
+        if let Some(span) = sites.mouse_detail.filter(|_| target != "macos") {
+            errors.push(refusal(
+                "mouse-detail-target", span,
+                format!("`{target}` cannot distinguish clicks from keyboard or assistive presses. Omit `MouseEvent.detail` or target web or macOS."),
+            ));
+        }
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(errors
+                .into_iter()
+                .map(|e| self.sources.resolve(e))
+                .collect())
+        }
+    }
+
     /// Resolve a host style key that already names the node that rejected it.
     pub fn named_binding_source(&self, index: usize, name: &str) -> Option<(&Path, Span)> {
         let (kind, id) = style_id_by_key(name)

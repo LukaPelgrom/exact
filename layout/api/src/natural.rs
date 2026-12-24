@@ -516,7 +516,28 @@ pub fn in_flow(s: &BoxStyle) -> bool {
 
 #[inline]
 pub fn wraps_as_column(s: &BoxStyle) -> bool {
-    s.flex_wrap != FlexWrap::Nowrap && s.flex_direction.is_column()
+    s.flex_wrap != FlexWrap::Nowrap
+        && matches!(s.display, Display::Flex | Display::InlineFlex)
+        && s.flex_direction.is_column()
+}
+
+/// Whether the lines of a wrapping column, measured while its percentages do not resolve,
+/// can break elsewhere at the height it is given: by a percentage maximum or, as a percentage
+/// minimum has it fit its content height again, at that height.
+#[inline]
+pub fn breaks_by_percentage(tree: &dyn LayoutTree, info: &NodeInfo<'_>, calc: &CalcTable) -> bool {
+    let s = info.style;
+    wraps_as_column(s)
+        && (s.max_size[1].reads_basis(calc)
+            || s.min_size[1].reads_basis(calc) && breaks_at_own_height(tree, info))
+}
+
+/// Whether a wrapping column can break at its own content height once that is definite. A
+/// balanced column can, because a zero inner height puts each item on its own line.
+fn breaks_at_own_height(tree: &dyn LayoutTree, info: &NodeInfo<'_>) -> bool {
+    info.style.flex_wrap.is_balanced()
+        || has_negative_margin(tree, info.children)
+        || has_percentage_minimum(tree, info.children)
 }
 
 /// Whether a wrapping column that `counts`, or any if a box around it is `capped` at a maximum
@@ -527,14 +548,14 @@ fn finds_wrapping_column(
     node: NodeKey,
     left: &mut u8,
     mut capped: bool,
-    counts: fn(&dyn LayoutTree, &[NodeKey]) -> bool,
+    counts: fn(&dyn LayoutTree, &NodeInfo<'_>) -> bool,
 ) -> bool {
     let info = tree.node_info(node);
     // The hint includes every wrapping column.
     if info.hints.intrinsic_depends_on_block == 0 || info.style.display == Display::None {
         return false;
     }
-    if *left == 0 || wraps_as_column(info.style) && (capped || counts(tree, info.children)) {
+    if *left == 0 || wraps_as_column(info.style) && (capped || counts(tree, &info)) {
         return true;
     }
     *left -= 1;
@@ -550,7 +571,7 @@ fn wrapping_column(
     arena: &FragmentArena,
     node: NodeKey,
     slot: u8,
-    counts: fn(&dyn LayoutTree, &[NodeKey]) -> bool,
+    counts: fn(&dyn LayoutTree, &NodeInfo<'_>) -> bool,
 ) -> bool {
     let find = || finds_wrapping_column(tree, node, &mut 64, false, counts);
     tree.hints(node).intrinsic_depends_on_block != 0 && arena.known(tree, node, slot, find)
@@ -560,17 +581,14 @@ pub fn holds_wrapping_column(tree: &dyn LayoutTree, arena: &FragmentArena, node:
     wrapping_column(tree, arena, node, 6, |_, _| true)
 }
 
-/// Whether a wrapping column in the flow of `node` can break at its own content height once
-/// that is definite.
+/// Whether [`breaks_at_own_height`] holds for a wrapping column in the flow of `node`.
 #[inline(never)]
 pub fn breaks_at_content_height(
     tree: &dyn LayoutTree,
     arena: &FragmentArena,
     node: NodeKey,
 ) -> bool {
-    wrapping_column(tree, arena, node, 7, |tree, items| {
-        has_negative_margin(tree, items) || has_percentage_minimum(tree, items)
-    })
+    wrapping_column(tree, arena, node, 7, breaks_at_own_height)
 }
 
 /// Whether an item can be taller while its content width is found, which counts a percentage

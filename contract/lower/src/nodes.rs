@@ -1399,6 +1399,7 @@ impl Lowerer<'_> {
             }
             let origins = origins.as_deref().expect("site origins");
             crate::overflow::record_scroll_box(sites, id, &t, expanded);
+            sites.record_filter(&t, *span);
             sites.record_bindings(id, self.b.plan(), attrs, &bindings, origins);
             debug_assert_eq!(sites.nodes.len(), id.0 as usize);
             let mut site = sites::node_site(

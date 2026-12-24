@@ -106,7 +106,52 @@ component App:
 
 Write a duration, such as `1s`, even though the scroll position sets the pace. Without one the animation has no length, so the text shows its final position and never moves.
 
-No host plays a custom clock yet. Contract has two ways to name one, and `contract build` accepts both:
+### Follow one scroller or one element
+
+`scroll()` follows the nearest scroller around the animated element. To follow another one, give that scroller a name with `scroll-timeline` and use the name as the `animation-timeline`. This bar fills as the article scrolls:
+
+```contract
+keyframes fill:
+  from translate="-100% 0"
+  to translate="0 0"
+
+style Progress:
+  animation="fill 1s linear both"
+  animation-timeline="--article"
+  @media (prefers-reduced-motion: reduce):
+    animation="none"
+
+component App:
+  view:
+    column height=400 timeline-scope="--article":
+      view height=4 overflow="hidden":
+        view class=Progress height=4 background-color="AccentColor"
+      scroll flex=1 min-height=0 scroll-timeline="--article block":
+        for n in range(40) key=n.toString():
+          text `Paragraph ${n}` padding=12
+```
+
+| Attribute | Goes on | Meaning |
+| --- | --- | --- |
+| `scroll-timeline="--name block"` | A scroller | Names its scroll position. `block` is the direction that text flows down the page, and `inline` the other one. |
+| `view-timeline="--name block 20px"` | An element inside a scroller | Names its trip through the visible area. The optional inset shrinks that area at both ends. |
+| `timeline-scope="--name"` | A parent of both | Lets an element outside the scroller use the name |
+| `animation-timeline` | The animated element | `scroll()`, `view()`, a `--name`, or `auto` for the document's clock |
+| `animation-range` | The animated element | The part of the trip to play over, such as `entry` or `0% 50%` |
+
+`animation-timeline="view()"` follows the element itself as it crosses the visible area, with no name.
+
+- These are for the web only. iOS, macOS, Android and Linux refuse all of them.
+- A name that nothing declares passes the check, and the animation never moves.
+- Keyframes on a timeline can change `opacity`, `translate`, `scale`, `rotate`, colours and `box-shadow`, but not a size (`lower-timeline-row`). That is why the bar slides into view rather than growing wider.
+- An `infinite` animation cannot follow a timeline (`lower-timeline-endless`).
+- The browser does not stop the motion for a person who asks for less. Turn it off as `Progress` does.
+
+On a device, store the offset from a [`scroll` event](interactions.md#scrolling) in state and style from it, or keep a header in view with `position="sticky"`. Both work on every host. The web needs a choice between fixed values there, such as `opacity=(stuck ? 1 : 0)`.
+
+### Clocks that no host plays yet
+
+Contract has two ways to name a clock of your own. `contract build` accepts both, and no host plays them:
 
 - `use Activity from "exact:motion"` brings in a shared clock for loading indicators, so that they keep the same beat.
 - `timeline Beat` at the top of a file declares your own.

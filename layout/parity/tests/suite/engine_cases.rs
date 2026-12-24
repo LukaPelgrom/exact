@@ -408,6 +408,84 @@ fn normal_grid_inline_size_transfers_to_a_measured_leafs_block_axis() {
     assert_eq!([size.width, size.height], [180., 60.].map(unit));
 }
 
+fn grid_flex_sizes(direction: FlexDirection, slice: u32) -> [[LayoutUnit; 2]; 3] {
+    use LengthValue::{Auto, Calc, Px};
+    let mut tree = SimpleTree::default();
+    let mut grid = BoxStyle {
+        display: Display::Grid,
+        size: [Px(100.), Auto],
+        ..Default::default()
+    };
+    grid.grid.columns.push(GridTrackSize::Fr(1.));
+    let root = tree.insert(None, grid);
+    let gap = tree.calc.insert(CalcExpression {
+        px: 50.,
+        fraction: 0.1,
+        ..Default::default()
+    });
+    let row = tree.insert(
+        Some(root),
+        BoxStyle {
+            display: Display::Flex,
+            flex_direction: direction,
+            gap: [Calc(gap), Px(0.)],
+            ..Default::default()
+        },
+    );
+    let card = |width| BoxStyle {
+        display: Display::Block,
+        size: [Px(width), Px(10.)],
+        flex_shrink: 0.,
+        ..Default::default()
+    };
+    let first = tree.insert(Some(row), card(30.));
+    tree.insert(Some(row), card(30.));
+    // Four rows let the incremental solver reuse the other three.
+    for _ in 0..3 {
+        tree.insert(Some(root), card(0.));
+    }
+    let mut registry = SolverRegistry::new(exact_layout_block::block_factory);
+    exact_layout_flex::register_flex(&mut registry);
+    exact_layout_grid::register_grid(&mut registry);
+    let mut job = LayoutReleases::default().into_job(1, 1, tree, registry);
+    [None, Some(10.), Some(30.)].map(|width| {
+        if let Some(w) = width {
+            assert_eq!(
+                job.write(move |tree| tree.set_style(first, card(w))),
+                WriteDisposition::Applied
+            );
+        }
+        job.start(root, ConstraintSpace::default(), Solver::Grid)
+            .unwrap();
+        let placed = loop {
+            match job.step(&mut Budget::new(slice)) {
+                Poll::Done(a) => break a.root,
+                Poll::Yielded => (),
+                other => panic!("unexpected grid layout {other:?}"),
+            }
+        };
+        let cell = job.arena().get(placed).children.get(0).unwrap().fragment;
+        let flex = job.arena().get(cell);
+        [flex.size.width, flex.children[1].x]
+    })
+}
+
+#[test]
+fn a_grid_tracks_the_fixed_part_of_a_flex_gap_in_its_automatic_minimum() {
+    for slice in [1, u32::MAX] {
+        for (direction, wide, narrow) in [
+            (FlexDirection::RowReverse, [110., -11.], [100., 0.]),
+            (FlexDirection::Row, [110., 91.], [100., 70.]),
+        ] {
+            assert_eq!(
+                grid_flex_sizes(direction, slice),
+                [wide, narrow, wide].map(|pair| pair.map(unit)),
+                "{direction:?} at {slice}"
+            );
+        }
+    }
+}
+
 fn assert_frames(nodes: &[(Option<u32>, &str)], frames: &[[f64; 4]]) {
     let case = super::super::Case {
         nodes: nodes

@@ -1,4 +1,5 @@
 //! Static and live attribute rows share their element scope and value printer.
+pub(crate) use super::nodes::Target;
 use crate::control_emission::{choose, pick};
 use crate::events::Template;
 use crate::expr::{lower, Scope};
@@ -29,24 +30,6 @@ pub(crate) enum Printer {
     Href,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Target {
-    Any,
-    Input,
-    FormControl,
-    Disableable,
-    Field,
-    Value,
-    Button,
-    HtmlButton,
-    Dialog,
-    Html(&'static str),
-    Image,
-    Media,
-    Video,
-    Link,
-    Svg(&'static str),
-}
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Disposition {
     Attribute(&'static str, Printer, Target),
     List(&'static str, Printer),
@@ -62,9 +45,11 @@ pub(crate) enum Disposition {
 }
 
 #[rustfmt::skip]
-pub(crate) const fn disposition(id: PropId) -> Disposition {
+pub(crate) fn disposition(id: PropId) -> Disposition {
     use Disposition::*;
     use PropId as P;
+    let named = |name, tags| Attribute(name, Printer::String, Target::Svg(tags));
+    let svg = |tags| named(id.name(), tags);
     match id {
         P::Id => Attribute("id", Printer::String, Target::Any),
         P::TestId => Attribute("data-testid", Printer::String, Target::Any),
@@ -123,7 +108,7 @@ pub(crate) const fn disposition(id: PropId) -> Disposition {
         P::Fetchpriority => Attribute("fetchpriority", Printer::String, Target::Image),
         P::Placeholder => Attribute("placeholder", Printer::String, Target::Input),
         P::Value => Attribute("value", Printer::String, Target::Value),
-        P::Type => Attribute("type", Printer::String, Target::FormControl),
+        P::Type => Attribute("type", Printer::String, Target::Type),
         P::InputMode => Attribute("inputmode", Printer::String, Target::Input),
         P::Autocapitalize => Attribute("autocapitalize", Printer::String, Target::Input),
         P::Autocorrect => Attribute("autocorrect", Printer::String, Target::Input),
@@ -152,39 +137,56 @@ pub(crate) const fn disposition(id: PropId) -> Disposition {
         P::Target => Attribute("target", Printer::String, Target::Link),
         P::Rel => Attribute("rel", Printer::String, Target::Link),
         P::Href => Attribute("href", Printer::Href, Target::Link),
-        P::ViewBox => Attribute("viewBox", Printer::String, Target::Svg("svg symbol marker pattern")),
-        P::PreserveAspectRatio => Attribute("preserveAspectRatio", Printer::String, Target::Svg("svg symbol image marker pattern")),
-        P::Points => Attribute("points", Printer::String, Target::Svg("polyline polygon")),
-        P::D => Attribute("d", Printer::String, Target::Svg("path")),
-        P::X1 => Attribute("x1", Printer::String, Target::Svg("line linearGradient")),
-        P::X2 => Attribute("x2", Printer::String, Target::Svg("line linearGradient")),
-        P::Y1 => Attribute("y1", Printer::String, Target::Svg("line linearGradient")),
-        P::Y2 => Attribute("y2", Printer::String, Target::Svg("line linearGradient")),
-        P::Fx => Attribute("fx", Printer::String, Target::Svg("radialGradient")),
-        P::Fy => Attribute("fy", Printer::String, Target::Svg("radialGradient")),
-        P::Fr => Attribute("fr", Printer::String, Target::Svg("radialGradient")),
-        P::GradientUnits => Attribute("gradientUnits", Printer::String, Target::Svg("linearGradient radialGradient")),
-        P::GradientTransform => Attribute("gradientTransform", Printer::String, Target::Svg("linearGradient radialGradient")),
-        P::SpreadMethod => Attribute("spreadMethod", Printer::String, Target::Svg("linearGradient radialGradient")),
-        P::Offset => Attribute("offset", Printer::String, Target::Svg("stop")),
-        P::ClipPathUnits => Attribute("clipPathUnits", Printer::String, Target::Svg("clipPath")),
-        P::TextX => Attribute("x", Printer::String, Target::Svg("text tspan")),
-        P::TextY => Attribute("y", Printer::String, Target::Svg("text tspan")),
-        P::TextDx => Attribute("dx", Printer::String, Target::Svg("text tspan")),
-        P::TextDy => Attribute("dy", Printer::String, Target::Svg("text tspan")),
-        P::MarkerWidth => Attribute("markerWidth", Printer::String, Target::Svg("marker")),
-        P::MarkerHeight => Attribute("markerHeight", Printer::String, Target::Svg("marker")),
-        P::RefX => Attribute("refX", Printer::String, Target::Svg("marker")),
-        P::RefY => Attribute("refY", Printer::String, Target::Svg("marker")),
-        P::Orient => Attribute("orient", Printer::String, Target::Svg("marker")),
-        P::MarkerUnits => Attribute("markerUnits", Printer::String, Target::Svg("marker")),
-        P::MaskUnits => Attribute("maskUnits", Printer::String, Target::Svg("mask")),
-        P::MaskContentUnits => Attribute("maskContentUnits", Printer::String, Target::Svg("mask")),
-        P::PatternUnits => Attribute("patternUnits", Printer::String, Target::Svg("pattern")),
-        P::PatternContentUnits => Attribute("patternContentUnits", Printer::String, Target::Svg("pattern")),
-        P::PatternTransform => Attribute("patternTransform", Printer::String, Target::Svg("pattern")),
-        P::FilterUnits => Attribute("filterUnits", Printer::String, Target::Svg("filter")),
-        P::PrimitiveUnits => Attribute("primitiveUnits", Printer::String, Target::Svg("filter")),
+        P::ViewBox => svg("svg symbol marker pattern"),
+        P::PreserveAspectRatio => svg("svg symbol image marker pattern"),
+        P::Points => svg("polyline polygon"),
+        P::D => svg("path"),
+        P::X1 | P::X2 | P::Y1 | P::Y2 => svg("line linearGradient"),
+        P::Fx | P::Fy | P::Fr => svg("radialGradient"),
+        P::GradientUnits | P::GradientTransform | P::SpreadMethod => svg("linearGradient radialGradient"),
+        P::Offset => svg("stop feFuncR feFuncG feFuncB feFuncA"),
+        P::ClipPathUnits => svg("clipPath"),
+        P::TextX => named("x", "text tspan"),
+        P::TextY => named("y", "text tspan"),
+        P::TextDx => named("dx", "text tspan"),
+        P::TextDy => named("dy", "text tspan"),
+        P::MarkerWidth | P::MarkerHeight | P::RefX | P::RefY | P::Orient | P::MarkerUnits => svg("marker"),
+        P::MaskUnits | P::MaskContentUnits => svg("mask"),
+        P::PatternUnits | P::PatternContentUnits | P::PatternTransform => svg("pattern"),
+        P::FilterUnits | P::PrimitiveUnits => svg("filter"),
+        P::Fe => Element,
+        P::In => svg("feBlend feColorMatrix feComponentTransfer feComposite feConvolveMatrix \
+             feDiffuseLighting feDisplacementMap feDropShadow \
+             feGaussianBlur feMergeNode feMorphology feOffset feSpecularLighting feTile"),
+        P::In2 => svg("feBlend feComposite feDisplacementMap"),
+        P::Result => svg("feBlend feColorMatrix feComponentTransfer feComposite feConvolveMatrix \
+             feDiffuseLighting feDisplacementMap feDropShadow feFlood \
+             feGaussianBlur feMerge feMorphology feOffset feSpecularLighting feTile feTurbulence"),
+        P::StdDeviation => svg("feGaussianBlur feDropShadow"),
+        P::FeDx => named("dx", "feOffset feDropShadow"),
+        P::FeDy => named("dy", "feOffset feDropShadow"),
+        P::Operator => svg("feComposite feMorphology"),
+        P::K1 | P::K2 | P::K3 | P::K4 => svg("feComposite"),
+        P::Mode => svg("feBlend"),
+        P::Values => svg("feColorMatrix"),
+        P::EdgeMode => svg("feGaussianBlur feConvolveMatrix"),
+        P::FeRadius => named("radius", "feMorphology"),
+        P::TableValues | P::Slope | P::Intercept | P::Amplitude | P::Exponent => svg("feFuncR feFuncG feFuncB feFuncA"),
+        P::BaseFrequency | P::NumOctaves | P::Seed | P::StitchTiles => svg("feTurbulence"),
+        P::FeScale => named("scale", "feDisplacementMap"),
+        P::XChannelSelector | P::YChannelSelector => svg("feDisplacementMap"),
+        P::FeOrder => named("order", "feConvolveMatrix"),
+        P::KernelMatrix | P::Divisor | P::Bias | P::TargetX | P::TargetY | P::PreserveAlpha => svg("feConvolveMatrix"),
+        P::KernelUnitLength => svg("feConvolveMatrix feDiffuseLighting feSpecularLighting"),
+        P::SurfaceScale => svg("feDiffuseLighting feSpecularLighting"),
+        P::DiffuseConstant => svg("feDiffuseLighting"),
+        P::SpecularConstant => svg("feSpecularLighting"),
+        P::SpecularExponent => svg("feSpecularLighting feSpotLight"),
+        P::Azimuth | P::Elevation => svg("feDistantLight"),
+        P::LightX => named("x", "fePointLight feSpotLight"),
+        P::LightY => named("y", "fePointLight feSpotLight"),
+        P::LightZ => named("z", "fePointLight feSpotLight"),
+        P::PointsAtX | P::PointsAtY | P::PointsAtZ | P::LimitingConeAngle => svg("feSpotLight"),
         P::PathLength => Attribute("pathLength", Printer::Number, Target::Svg("path circle ellipse rect line polyline polygon")),
         P::Text => Text,
         P::Markup => Elsewhere("constant reader pieces lower into ordinary child elements"),
@@ -276,16 +278,7 @@ pub(crate) const fn disposition(id: PropId) -> Disposition {
         P::ScrollLeft | P::EmojiPicker | P::NavigationSource | P::ListItemKey |
         P::EstimatedItemWidth | P::InitialItemCount |
         P::NavigationSplit | P::ScrollRestoration | P::ScrollStart | P::Action | P::ScrollDocument |
-        P::BitmapWidth | P::BitmapHeight | P::Fe | P::In | P::In2 | P::Result |
-        P::StdDeviation | P::FeDx | P::FeDy | P::Operator | P::K1 | P::K2 | P::K3 | P::K4 |
-        P::Mode | P::Values | P::EdgeMode | P::FeRadius | P::TableValues |
-        P::Slope | P::Intercept | P::Amplitude | P::Exponent | P::BaseFrequency |
-        P::NumOctaves | P::Seed | P::StitchTiles | P::FeScale | P::XChannelSelector |
-        P::YChannelSelector | P::FeOrder | P::KernelMatrix | P::Divisor | P::Bias |
-        P::TargetX | P::TargetY | P::PreserveAlpha | P::SurfaceScale | P::DiffuseConstant |
-        P::SpecularConstant | P::SpecularExponent | P::Azimuth | P::Elevation | P::LightX |
-        P::LightY | P::LightZ | P::PointsAtX | P::PointsAtY | P::PointsAtZ |
-        P::LimitingConeAngle | P::SymbolEffectValue | P::SharedElement |
+        P::BitmapWidth | P::BitmapHeight | P::SymbolEffectValue | P::SharedElement |
         P::MediaTitle | P::MediaArtist | P::MediaAlbum | P::MediaArtwork | P::SeekbackwardOffset |
         P::SeekforwardOffset | P::ColorSpace | P::ColorType | P::StatusBarStyle | P::StatusBarAnimation |
         P::ListRows | P::Wakelock | P::MidiInputs | P::NavigationInitialDetent |
@@ -554,12 +547,26 @@ pub(crate) fn offsets(plan: &Plan) -> bool {
     })
 }
 
+fn state_attribute(node: &exact_plan::NodesRow, binding: &exact_plan::BindingsRow) -> bool {
+    use exact_kernel_style::NodeType;
+    paint_parts::is_material(binding)
+        || binding.kind == exact_plan::BindingKind::Prop
+            && matches!(
+                NodeType::from_wire(node.node_type),
+                Some(NodeType::SvgFilter | NodeType::SvgFe)
+            )
+}
+
 /// The document's markup already holds everything this binding can show.
-pub(crate) fn fixed_markup(plan: &Plan, binding: &exact_plan::BindingsRow) -> bool {
+pub(crate) fn fixed_markup(
+    plan: &Plan,
+    node: &exact_plan::NodesRow,
+    binding: &exact_plan::BindingsRow,
+) -> bool {
     inert_binding(binding)
         || dataset(binding)
         || crate::bindings::fixed_style(plan, binding)
-        || paint_parts::is_material(binding)
+        || state_attribute(node, binding)
             && !crate::active::reads_changing_state(plan, binding.expr)
 }
 
@@ -569,39 +576,18 @@ pub(crate) fn live(plan: &Plan) -> bool {
             node.node_type == exact_kernel_style::NodeType::Image as u8
                 && artwork::role_inputs(plan, exact_plan::NodesId(id as u32))
                     .any(|code| crate::active::depends(plan, code))
+                || crate::plan::bindings(plan, &node).any(|b| {
+                    (b.kind == exact_plan::BindingKind::Prop
+                        && matches!(
+                            PropId::from_wire(b.id),
+                            Some(PropId::Editable | PropId::RetainFocus)
+                        )
+                        && crate::active::reads_state(plan, b.expr))
+                        || state_attribute(&node, &b)
+                            && crate::active::reads_changing_state(plan, b.expr)
+                        || (dataset(&b) && crate::active::depends(plan, b.expr))
+                })
         })
-        || plan.view_bindings().any(|b| {
-            (b.kind == exact_plan::BindingKind::Prop
-                && matches!(
-                    PropId::from_wire(b.id),
-                    Some(PropId::Editable | PropId::RetainFocus)
-                )
-                && crate::active::reads_state(plan, b.expr))
-                || paint_parts::is_material(&b) && crate::active::reads_changing_state(plan, b.expr)
-                || (dataset(&b) && crate::active::depends(plan, b.expr))
-        })
-}
-
-pub(crate) fn accepts(target: Target, tag: &str, namespace: &str) -> bool {
-    match target {
-        Target::Any => true,
-        Target::Input => matches!(tag, "input" | "textarea"),
-        Target::FormControl => matches!(tag, "input" | "textarea" | "button" | "select"),
-        Target::Disableable => matches!(tag, "input" | "textarea" | "button" | "select" | "option"),
-        Target::Field => matches!(tag, "input" | "textarea" | "select"),
-        Target::Value => matches!(tag, "input" | "textarea" | "select" | "option" | "progress"),
-        Target::Button => matches!(tag, "button" | "input"),
-        Target::HtmlButton => tag == "button" && namespace == super::nodes::HTML,
-        Target::Dialog => tag == "dialog",
-        Target::Html(name) => tag == name && namespace == super::nodes::HTML,
-        Target::Image => tag == "img",
-        Target::Media => matches!(tag, "video" | "audio") && namespace == super::nodes::HTML,
-        Target::Video => tag == "video" && namespace == super::nodes::HTML,
-        Target::Link => matches!(tag, "a" | "use" | "image"),
-        Target::Svg(tags) => {
-            namespace == super::nodes::SVG && tags.split_ascii_whitespace().any(|t| t == tag)
-        }
-    }
 }
 
 fn row(id: PropId, tag: &str, namespace: &str) -> Result<(&'static str, Printer), String> {
@@ -618,7 +604,7 @@ fn row(id: PropId, tag: &str, namespace: &str) -> Result<(&'static str, Printer)
         {
             Ok((name, printer))
         }
-        Disposition::Attribute(name, printer, target) if accepts(target, tag, namespace) => {
+        Disposition::Attribute(name, printer, target) if target.accepts(tag, namespace) => {
             Ok((name, printer))
         }
         Disposition::Attribute(..) => Err(format!(

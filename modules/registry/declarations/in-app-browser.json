@@ -1,0 +1,68 @@
+{
+  "enums": {},
+  "kind": "module-schema",
+  "name": "@exact/in-app-browser",
+  "operations": [
+    {
+      "answers": "BrowserResult",
+      "grants": [],
+      "name": "openBrowser",
+      "options": {
+        "url": {
+          "optional": false,
+          "type": "string",
+          "wire": {
+            "kind": "string",
+            "max_bytes": 4096
+          }
+        }
+      },
+      "result": {
+        "kind": "named",
+        "name": "BrowserResult"
+      },
+      "slice": "core"
+    }
+  ],
+  "publishedValues": {},
+  "schemaVersion": 1,
+  "shapes": {
+    "BrowserResult": {
+      "dismissed": {
+        "optional": false,
+        "type": "bool",
+        "wire": {
+          "kind": "bool"
+        }
+      }
+    }
+  },
+  "slices": {
+    "core": {
+      "adapterSources": {
+        "android": [
+          "android/Browser.kt"
+        ],
+        "ios": [
+          "swift/Browser.swift"
+        ],
+        "macos": [
+          "swift/Browser.swift"
+        ],
+        "web": [
+          "web/in-app-browser.mjs"
+        ]
+      },
+      "grants": [],
+      "linkUnit": "exact_pkg_in_app_browser_core"
+    }
+  },
+  "streams": {},
+  "targetRefusals": {
+    "linux": "Remove openBrowser from the linux build or display the URL as text.",
+    "tvos": "Remove openBrowser from the tvos build or display the URL as text.",
+    "windows": "Remove openBrowser from the windows build or display the URL as text."
+  },
+  "version": "0.1.0",
+  "views": {}
+}

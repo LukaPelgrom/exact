@@ -222,6 +222,16 @@ mod seeds {
             &crate::findings::flex_lines::COLUMNS.replace(r#", "column-reverse""#, ""),
         );
         let minimums = scripted(crate::findings::flex_basis::MINIMUMS);
+        let balanced = simple("", crate::findings::flex_balance::BALANCED);
+        let reversed_scroll = simple("", crate::findings::flex_balance::REVERSED_SCROLL);
+        let unsafe_center = simple("", crate::findings::flex_balance::UNSAFE_CENTER);
+        let siblings = page(
+            "",
+            "",
+            &crate::findings::flex_balance::BALANCED_ITEMS
+                .replace("width:150px", "width:150px;height:11px"),
+            "checkLayout('#t > div')",
+        );
         let groups = scripted(&format!(
             "{}{}",
             crate::findings::block_in_inline::TEMPLATE,
@@ -337,6 +347,26 @@ mod seeds {
             Seed {
                 edit: Some(("width:32px;", "width:40px;")),
                 ..same("changed-flex-offer", minimums, "reading-differs")
+            },
+            same("balanced-flex-lines", balanced.clone(), "pass"),
+            Seed {
+                edit: Some(("flex-wrap:balance;", "flex-wrap:wrap;")),
+                ..same("greedy-flex-lines", balanced, "reading-differs")
+            },
+            same("reversed-flex-scroll", reversed_scroll.clone(), "pass"),
+            Seed {
+                edit: Some(("flex-wrap:wrap-reverse balance;", "flex-wrap:balance;")),
+                ..same("lost-scroll-direction", reversed_scroll, "reading-differs")
+            },
+            same("unsafe-flex-center", unsafe_center.clone(), "pass"),
+            Seed {
+                edit: Some(("align-self:unsafe center;", "align-self:center;")),
+                ..same("lost-flex-overflow", unsafe_center, "reading-differs")
+            },
+            same("flex-siblings", siblings.clone(), "pass"),
+            Seed {
+                edit: Some(("height:11px;", "height:12px;")),
+                ..same("unmeasured-flex-item", siblings, "reading-differs")
             },
             same("split-inline-copy", groups.clone(), "pass"),
             lost_edge("original-inline-edge", "frame"),

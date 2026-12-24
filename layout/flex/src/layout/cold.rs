@@ -253,9 +253,8 @@ impl Layout {
                     }
                 }
                 Phase::Rebreak => {
-                    if self.rebreak(ctx.tree, parent) {
-                        self.main = self.used_inner(a, self.natural_main);
-                        self.phase = Phase::Line;
+                    if let Err(refusal) = self.rebreak(ctx.tree, parent) {
+                        return Some(FrameStep::Refuse(refusal));
                     }
                 }
                 Phase::ResumeCheck => {
@@ -388,13 +387,6 @@ impl Layout {
                         self.space.available[0] =
                             Available::Definite(width + self.c.metrics.edges[0]);
                     }
-                    if self.c.definite[0] {
-                        let calc = ctx.tree.calc_table();
-                        self.c.gap[0] = match used_gap(parent.gap[0], self.c.inner[0], calc) {
-                            Ok(gap) => gap,
-                            Err(error) => return Some(error.into()),
-                        };
-                    }
                     self.phase = Phase::Collect;
                 }
                 Phase::BaseFitAnswer(offer, fitted_minimum, max_first) => {
@@ -483,31 +475,11 @@ impl Layout {
                     self.phase = Phase::Minimum;
                 }
                 Phase::CrossFitAnswer(offer) => {
-                    let FrameAnswer::Intrinsic(sizes) = child_answer(ctx) else {
-                        panic!("expected hypothetical cross contributions")
-                    };
                     let item = &mut self.items[self.i];
                     let style = ctx.tree.style(item.node);
-                    let sizes = item.column_sizes(style, &self.c, sizes);
-                    let preferred = item.cross_preference(
-                        style,
-                        match offer {
-                            Available::Definite(width) => width,
-                            Available::MaxContent => sizes.max_content,
-                            Available::MinContent => sizes.min_content,
-                        },
-                        sizes,
-                    );
+                    let fitted = item.read_cross_fit(style, &self.c, ctx, offer);
                     // The final line can still change a stretch size or limit.
                     let measure = item.stretch || item.stretch_bound;
-                    let fitted = item.metrics.clamp(0, preferred);
-                    if !item.stretch {
-                        item.cross = Some(if item.stretch_bound {
-                            preferred
-                        } else {
-                            fitted
-                        });
-                    }
                     let mut question = item.layout_question(
                         style,
                         &self.c,
@@ -612,7 +584,7 @@ impl Layout {
             parent,
             self.space.clone(),
             ctx,
-            self.mode,
+            self.links,
             None,
             self.children.restarted(ctx.node),
             scratch,

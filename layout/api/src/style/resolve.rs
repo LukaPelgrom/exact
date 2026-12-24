@@ -128,7 +128,7 @@ impl BoxStyle {
             return 0;
         }
         let flex = self.display == Display::Flex
-            && self.flex_wrap != FlexWrap::WrapReverse
+            && matches!(self.flex_wrap, FlexWrap::Nowrap | FlexWrap::Wrap)
             && self.has_no_gutter();
         let item = matches!(self.position, Position::Static | Position::Relative)
             & (self.order == 0)

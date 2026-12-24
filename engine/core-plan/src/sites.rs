@@ -44,20 +44,6 @@ pub fn mount_parents(p: &Plan) -> impl Iterator<Item = NodesId> + '_ {
         .chain(p.component_slots.iter().filter_map(|s| s.parent))
 }
 
-pub(super) fn fixed_children<'p>(
-    plan: &'p Plan,
-    children: &'p [usize],
-) -> impl Fn(usize, usize) -> bool + 'p {
-    let dynamic = core::cell::LazyCell::new(move || {
-        let mut parents = exact_core::vm::KeyTable::new();
-        for parent in mount_parents(plan) {
-            parents.get_or_insert_with(parent.0.into(), || ());
-        }
-        parents
-    });
-    move |i, count| children[i] == count && !dynamic.contains_key(i as u128)
-}
-
 pub(super) fn svg_part(n: &NodesRow) -> bool {
     NodeType::from_wire(n.node_type).is_some_and(|ty| ty == NodeType::SvgGroup || ty.is_svg_shape())
 }

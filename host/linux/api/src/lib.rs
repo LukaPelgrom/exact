@@ -678,7 +678,7 @@ fn admit<const MOTION: bool, const DATA: bool>(app: &mut App, p: &Plan) -> Resul
         return Err("Linux cannot report compositionend. Use submit instead.".into());
     }
     if !missing.is_empty() {
-        return Err(format!("Linux engine does not admit {missing:?}"));
+        return Err(format!("Remove {missing:?} from the Linux entry"));
     }
     if !p.modules.is_empty() && !linked {
         return Err("Linux needs native implementations of the app-owned modules. Use an entry without those packages on this host.".into());

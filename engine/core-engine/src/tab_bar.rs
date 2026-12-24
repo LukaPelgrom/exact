@@ -7,13 +7,15 @@
 //! fixtures, mixed/non-tab bars, vertical rails, and `appearance="none"` hand-drawn tab
 //! bars unchanged.
 
-use super::publication::{insert, side, Sites};
+use super::native::{NavUpdate, Navigation};
+use super::publication::{insert, side, Projection, Sites};
 use exact_core::{
-    scene_delta::{columns::Value, ReaderProjection, StringProperty},
+    scene_delta::{columns::Value, ReaderProjection, StringProperty, TextNode},
     scene_names::NodeNumbers,
     style_ir::Display,
 };
-use exact_scene::{Covered, TabBar, TabBarAccessory, TabBarItem, Tables};
+use exact_core_plan::paint::Reader;
+use exact_scene::{Covered, Sides, Snapshot, TabBar, TabBarAccessory, TabBarItem, Tables};
 use exact_schema::PropId;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -23,79 +25,135 @@ impl<const SELECT: u32> Sites<SELECT> {
         reader: &ReaderProjection,
         numbers: &NodeNumbers,
         tables: &mut Tables,
+        tabbed: bool,
     ) {
-        publish(&self.plan, reader, numbers, tables, !self.drawn_bars);
+        publish(tabbed, reader, numbers, tables, !self.drawn_bars);
+    }
+
+    /// Whether rows edited in place leave every native bar as `last` published it.
+    pub(super) fn keeps_bars(
+        &self,
+        core: &Reader<'_>,
+        numbers: &NodeNumbers,
+        last: &Projection,
+        updates: &[TextNode],
+        pushed: &BTreeSet<u64>,
+        scene: &Snapshot,
+    ) -> bool {
+        if const { SELECT & exact_core_plan::NATIVE_BAR == 0 } {
+            return true;
+        }
+        let Some(nav) = &last.nav else {
+            return !self.navigation;
+        };
+        if nav.last_pushed != *pushed {
+            return false;
+        }
+        let reads = BarReads::new(nav, &last.tables.sides, scene);
+        let away = |row: &TextNode| numbers.held(row.id).is_some_and(|n| !reads.touch(n));
+        let same = |row: &TextNode| {
+            let (node, site) = (numbers.held(row.id)?, self.site(core, row.id)?);
+            let update = Navigation::extract(node, row, site, &self.plan, None).ok()?;
+            Some(nav.same_row(node, &update))
+        };
+        updates.iter().all(away) && updates.iter().all(|row| same(row) == Some(true))
     }
 }
 
-impl crate::native::Navigation {
-    /// True when a structural delta cannot alter `chrome`, `chrome_items`, `covered`,
+impl Navigation {
+    /// True when a delta cannot alter `chrome`, `chrome_items`, `covered`,
     /// `tab_bars`, or navigation coverage, allowing direct delta publication without cloning
     /// the whole projection.
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn unchanged(
         &self,
         removed: &[(usize, u32, u64)],
         rebuilt: &[u32],
-        nav_updates: &[(u32, crate::native::NavUpdate)],
+        nav_updates: &[(u32, NavUpdate)],
         pushed: &BTreeSet<u64>,
-        has_tab_routes: bool,
-        sides: &exact_scene::Sides,
-        scene: &exact_scene::Snapshot,
+        sides: &Sides,
+        scene: &Snapshot,
     ) -> bool {
-        let watched = |name: Option<&str>| name.is_some_and(|n| self.watched_names.contains(n));
         if self.last_pushed != *pushed
             || removed.iter().any(|&(_, node, _)| {
                 self.routes.contains_key(&node)
-                    || watched(self.nodes.get(&node).and_then(|n| n.props.name.as_deref()))
+                    || self.watches(self.nodes.get(&node).and_then(|n| n.props.name.as_deref()))
             })
-            || nav_updates.iter().any(|(node, update)| {
-                update.route.is_some()
-                    || self.routes.contains_key(node)
-                    || self.nodes.get(node).map_or_else(
-                        || watched(update.props.name.as_deref()),
-                        |old| old.props != update.props,
-                    )
-            })
+            || !nav_updates
+                .iter()
+                .all(|(n, update)| self.same_row(*n, update))
         {
             return false;
         }
-        rebuilt
-            .iter()
-            .all(|&node| !self.touches_chrome(node, has_tab_routes, sides, scene))
+        let reads = BarReads::new(self, sides, scene);
+        !rebuilt.iter().any(|&node| reads.touch(node))
     }
 
-    pub(super) fn touches_chrome(
-        &self,
-        node: u32,
-        has_tab_routes: bool,
-        sides: &exact_scene::Sides,
-        scene: &exact_scene::Snapshot,
-    ) -> bool {
-        let ancestor_of =
-            |tip: u32| core::iter::successors(Some(tip), |&n| scene.parent(n)).any(|n| n == node);
-        if self.routes.keys().any(|&r| ancestor_of(r))
-            || sides
-                .chrome
-                .values()
-                .any(|(c, _)| c.back != 0 && ancestor_of(c.back))
-        {
+    fn watches(&self, name: Option<&str>) -> bool {
+        name.is_some_and(|n| self.watched_names.contains(n))
+    }
+
+    /// Whether a row says what it said when the bars were published, or is new and not named.
+    fn same_row(&self, node: u32, update: &NavUpdate) -> bool {
+        update.route.is_none()
+            && !self.routes.contains_key(&node)
+            && self.nodes.get(&node).map_or_else(
+                || !self.watches(update.props.name.as_deref()),
+                |old| old.props == update.props,
+            )
+    }
+}
+
+/// Where native bars read the published scene, found once for all rows of a change.
+pub(super) struct BarReads<'a> {
+    nav: &'a Navigation,
+    sides: &'a Sides,
+    scene: &'a Snapshot,
+    /// The visits, the back actions and every node above one.
+    above: BTreeSet<u32>,
+    /// The nodes of the entries. A tab bar reads only outside them.
+    entries: BTreeSet<u32>,
+}
+
+impl<'a> BarReads<'a> {
+    pub(super) fn new(nav: &'a Navigation, sides: &'a Sides, scene: &'a Snapshot) -> Self {
+        let mut above = BTreeSet::new();
+        let backs = sides.chrome.values().map(|(c, _)| c.back);
+        for tip in backs.filter(|&n| n != 0).chain(nav.routes.keys().copied()) {
+            let mut next = Some(tip);
+            while let Some(node) = next.filter(|&n| above.insert(n)) {
+                next = scene.parent(node);
+            }
+        }
+        let entries = match nav.tabbed {
+            true => sides.entries.values().map(|(e, _)| e.node).collect(),
+            false => BTreeSet::new(),
+        };
+        Self {
+            nav,
+            sides,
+            scene,
+            above,
+            entries,
+        }
+    }
+
+    /// Whether a bar reads `node`, a node inside it or a node around it.
+    pub(super) fn touch(&self, node: u32) -> bool {
+        if self.above.contains(&node) {
             return true;
         }
         let (mut cur, mut in_entry) = (node, false);
         loop {
-            if self.nodes.get(&cur).is_some_and(|n| {
+            if self.nav.nodes.get(&cur).is_some_and(|n| {
                 n.props.bottom_toolbar || n.props.facts & exact_schema::bars::fact::HEADER != 0
-            }) || sides.covered.contains_key(&u64::from(cur))
-                || sides.chrome_items.contains_key(&u64::from(cur))
+            }) || self.sides.covered.contains_key(&u64::from(cur))
+                || self.sides.chrome_items.contains_key(&u64::from(cur))
             {
                 return true;
             }
-            if has_tab_routes && cur != node {
-                in_entry |= sides.entries.values().any(|(e, _)| e.node == cur);
-            }
-            let Some(p) = scene.parent(cur) else {
-                return has_tab_routes && !in_entry;
+            in_entry |= cur != node && self.entries.contains(&cur);
+            let Some(p) = self.scene.parent(cur) else {
+                return self.nav.tabbed && !in_entry;
             };
             cur = p;
         }
@@ -105,7 +163,7 @@ impl crate::native::Navigation {
 /// Publish `Table::TabBar`, `Table::TabBarItem`, `Table::TabBarAccessory`, and `Table::Covered`
 /// for a qualifying horizontal root `role="tablist"` in a tabbed router plan.
 fn publish(
-    plan: &exact_plan::Plan,
+    tabbed: bool,
     reader: &ReaderProjection,
     numbers: &NodeNumbers,
     tables: &mut Tables,
@@ -116,7 +174,7 @@ fn publish(
     tables.sides.tab_bar_accessories.clear();
 
     // Only project native tab bar chrome for plans declaring >= 2 `tab` routes (`LLP 1212`).
-    if plan.routes.iter().filter(|r| r.tab).nth(1).is_none() {
+    if !tabbed {
         return;
     }
 

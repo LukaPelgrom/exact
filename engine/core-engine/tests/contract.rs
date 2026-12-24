@@ -23,6 +23,7 @@ fn host(viewport: Viewport) -> exact_core_engine::HostInputs {
             let advance = size / 2.;
             let wrap = ((width / advance).floor() as usize).max(1);
             let (mut widest, mut lines) = (0, 0);
+            let clamp = r.paragraph.line_clamp as usize;
             for line in text.split('\n') {
                 let n = line.chars().count();
                 widest = widest.max(n.min(wrap));
@@ -30,7 +31,7 @@ fn host(viewport: Viewport) -> exact_core_engine::HostInputs {
             }
             exact_engine_api::Metrics::new(
                 (advance * widest as f32).min(width),
-                size * lines as f32,
+                size * if clamp == 0 { lines } else { lines.min(clamp) } as f32,
                 size - size / 4.,
             )
         }

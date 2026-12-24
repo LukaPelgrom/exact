@@ -198,7 +198,7 @@ fn grid_line(value: &str, names: Option<&GridLineNames>, end: bool) -> Result<Gr
     })
 }
 
-fn grid_alignment(value: &str) -> Result<GridAlignment, Missing> {
+pub fn grid_alignment(value: &str) -> Result<GridAlignment, Missing> {
     let safe = value.starts_with("safe ");
     let is_unsafe = value.starts_with("unsafe ");
     let value = value
@@ -369,8 +369,10 @@ pub fn compute_for_node_with_columns(
                 s.flex_direction = keyword!(v,FlexDirection,"row"=>Row,"row-reverse"=>RowReverse,"column"=>Column,"column-reverse"=>ColumnReverse)
             }
             "flex-wrap" => {
-                s.flex_wrap =
-                    keyword!(v,FlexWrap,"wrap"=>Wrap,"nowrap"=>Nowrap,"wrap-reverse"=>WrapReverse)
+                s.flex_wrap = keyword!(
+                    v, FlexWrap, "wrap" => Wrap, "nowrap" => Nowrap, "wrap-reverse" => WrapReverse,
+                    "balance" => Balance, "wrap-reverse balance" => BalanceReverse
+                )
             }
             "flex-grow" => s.flex_grow = number(v),
             "flex-shrink" => s.flex_shrink = number(v),
@@ -625,6 +627,16 @@ pub fn compute_for_node_with_columns(
                 })
             });
         s.align_self = if let Some(edge) = self_edge {
+            // The resolved flex edge sets the static position. Between
+            // insets, auto acts as normal and an explicit edge uses the
+            // containing block's axis (CSS Box Alignment 3 §6.4).
+            if matches!(s.position, Position::Absolute | Position::Fixed) {
+                s.grid_item.align_self = if align_self == "auto" {
+                    GridAlignment::Standard(AlignSelf::Normal)
+                } else {
+                    grid_alignment(align_self)?
+                };
+            }
             edge
         } else {
             keyword!(align_self,AlignSelf,"auto"=>Auto,"normal"=>Normal,"stretch"=>Stretch,"start"=>Start,"end"=>End,"center"=>Center,"flex-start"=>FlexStart,"flex-end"=>FlexEnd,"baseline"=>Baseline,"first baseline"=>Baseline,"last baseline"=>LastBaseline)

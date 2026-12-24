@@ -1,0 +1,14 @@
+routes nav:
+  home "/"
+
+component App:
+  state rows: number[] = range(80)
+  view:
+    main interactive-widget="resizes-content" navigationKey=`${top(nav).id}` navigationBack="back" position="absolute" inset=0:
+      for entry in stack(nav) key=entry.id:
+        column navigationKey=`${entry.id}` position="absolute" inset=0 display="flex" flex-direction="column":
+          list listStyle="none" flex=1 min-height=0:
+            for r in rows key=r:
+              text `Message number ${r}` padding="14px 16px"
+          row padding=12:
+            textarea rows=1 flex=1 placeholder="Message" aria-label="Message"

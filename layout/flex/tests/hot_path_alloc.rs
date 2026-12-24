@@ -1,6 +1,6 @@
 //! Allocation and wall-time benchmarks for simple flex containers.
 use exact_layout::*;
-use exact_layout_flex::{general_flex_factory, register_flex};
+use exact_layout_flex::{balanced_flex_factory, general_flex_factory};
 
 #[path = "../../api/tests/support/allocations.rs"]
 mod allocations;
@@ -44,7 +44,7 @@ fn make_registry(general: bool) -> SolverRegistry {
     if general {
         reg.flex = general_flex_factory;
     } else {
-        register_flex(&mut reg);
+        reg.flex = balanced_flex_factory;
     }
     reg
 }
@@ -73,6 +73,75 @@ fn simple_flex_medium_counts_match_general() {
                 solve_once(t1, r1, false),
                 solve_once(t2, r2, true),
                 "parity mismatch count={count} column={column}"
+            );
+        }
+    }
+}
+
+fn wrap_allocations(count: i32, wrap: FlexWrap, width: i32) -> (usize, usize) {
+    let mut tree = SimpleTree::default();
+    let root = tree.insert(
+        None,
+        BoxStyle {
+            display: Display::Flex,
+            flex_wrap: wrap,
+            ..Default::default()
+        },
+    );
+    for _ in 0..count {
+        tree.insert(
+            Some(root),
+            BoxStyle {
+                size: [LengthValue::Px(20.), LengthValue::Px(10.)],
+                ..Default::default()
+            },
+        );
+    }
+    let mut job = LayoutReleases::default().into_job(1, 1, tree, make_registry(true));
+    let mut layout = |width| {
+        let space = ConstraintSpace {
+            available: [Available::Definite(px(width)), Available::MaxContent],
+            ..Default::default()
+        };
+        job.start(root, space, Solver::Flex).unwrap();
+        let Poll::Done(result) = job.step(&mut Budget::new(u32::MAX)) else {
+            panic!("incomplete layout");
+        };
+        let per_line = width / 20;
+        let lines = (count + per_line - 1) / per_line;
+        assert_eq!(job.arena().get(result.root).size.height, px(10 * lines));
+    };
+    // Fit every item on the final resize to exercise the deepest break search.
+    let cold = measure(|| layout(width)).1;
+    let warm = measure(|| (width + 1..width + 20).chain([20 * count]).for_each(layout)).1;
+    (cold, warm)
+}
+
+#[test]
+fn balanced_wrapping_skips_a_single_item_and_reuses_the_search() {
+    for count in [1, 24, 48] {
+        let (cold, warm) = wrap_allocations(count, FlexWrap::BalanceReverse, 120);
+        let (ordinary, resized) = wrap_allocations(count, FlexWrap::WrapReverse, 120);
+        if count == 1 {
+            assert!(cold <= ordinary, "balanced {cold}, ordinary {ordinary}");
+        }
+        assert!(
+            warm <= resized,
+            "{count} items, balanced {warm}, ordinary {resized}"
+        );
+    }
+}
+
+#[test]
+fn the_line_buffer_is_reused_up_to_seventeen_lines() {
+    for wrap in [FlexWrap::WrapReverse, FlexWrap::BalanceReverse] {
+        for (count, reused) in [(10, true), (17, true), (18, false)] {
+            let (_, few) = wrap_allocations(count, wrap, 40);
+            let (_, resized) = wrap_allocations(count, wrap, 20);
+            assert_eq!(
+                resized <= few,
+                reused,
+                "{wrap:?}, {count} lines {resized}, half as many {few}"
             );
         }
     }

@@ -96,6 +96,19 @@ private final class OwnerReport {
   OwnerReport.forContent(content).deliver(content)
 }
 
+// A page that keeps its size can still read the keyboard. Modal pages keep their own path.
+@MainActor func reportKeyboardPages(_ host: SessionView) -> Bool {
+  var changed = false
+  for page in host.controllers.values {
+    guard let content = page.viewIfLoaded as? SceneContent, content.window != nil,
+      let node = UInt32(exactly: content.tag), host.entryByNode[node]?.modal_group == 0
+    else { continue }
+    host.scheduleOwnerReport(content)
+    OwnerReport.forContent(content).deliver(content) { _ in changed = true }
+  }
+  return changed
+}
+
 // The window revision can replace the stacks. Measure the pages it mounted
 // together, after the engine has supplied the new column widths.
 @MainActor func flushResizedPages(_ host: SessionView) {

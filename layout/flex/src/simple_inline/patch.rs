@@ -1,8 +1,6 @@
 //! Reuse of earlier layouts and chunk-shared incremental patching for `simple_inline` flex.
 use super::solve_simple_flex;
-use super::support::{
-    height_sets_width, prebuilt_info, resolve_border_axis, ContainerMetrics, SimpleItem,
-};
+use super::support::{height_sets_width, prebuilt_info, ContainerMetrics, SimpleItem};
 use crate::geometry::*;
 #[cfg(exact_core_no_std)]
 #[allow(unused_imports)]
@@ -50,19 +48,14 @@ pub(super) fn resolve_flex_child_container(
     prev: Option<FragmentId>,
     again: Option<FragmentId>,
     ctx: &StepContext<'_>,
+    calc: &CalcTable,
     cold: &mut ColdContext<'_>,
     budget: &mut Budget,
     depth: u8,
 ) -> Option<FragmentId> {
     let ch = it.node;
-    // Its lines break at its maximum, which does not resolve while its content is measured.
     let info = ctx.tree.node_info(ch);
-    let cs = info.style;
-    if cs.max_size[1] != LengthValue::Auto
-        && child_space.fixed[1].is_none()
-        && wraps_as_column(cs)
-        && cs.max_size[1].reads_basis(ctx.tree.calc_table())
-    {
+    if child_space.fixed[1].is_none() && breaks_by_percentage(ctx.tree, &info, calc) {
         return None;
     }
     it.set_obs_reused_prev(false);

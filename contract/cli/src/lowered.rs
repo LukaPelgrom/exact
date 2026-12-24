@@ -242,7 +242,7 @@ pub(crate) fn compile_publication_in(
     })?;
     let mut own = Vec::new();
     let collect = warned.is_some().then_some(&mut own);
-    let compiled = loaded.and_then(|(mut file, mut sources)| {
+    let compiled = loaded.and_then(|(file, mut sources)| {
         if let Some(snapshot) = &mut cx.diagnostic_sources {
             snapshot.extend(
                 sources
@@ -253,9 +253,6 @@ pub(crate) fn compile_publication_in(
             );
         }
         sources.allow_web_options = target == Some("web");
-        if matches!(target, Some("ios" | "macos")) && file.collections().is_empty() {
-            exact_module_schema::local::bind_apple_calls(&mut file, target == Some("ios"));
-        }
         // All shipping targets (`CoreEngine` on Apple/Android/Desktop and `exact-static-web`)
         // execute Format-6 `FRAMES_FORMAT_DIGEST` framed components natively (`LLP 1243.002` D2/D3).
         // Collection-port builds still keep components inline inside `CollectionPlan` (via
@@ -360,6 +357,11 @@ fn compile_loaded_lowered_with_holes(
     holes_out: Option<&mut TypedHoles>,
     refused: &mut sources::Refused,
 ) -> Result<(LoweredPlan, Option<SourceMap>), Vec<CompileError>> {
+    if let Some(target @ ("ios" | "macos" | "android")) = host {
+        if file.collections().is_empty() {
+            exact_module_schema::local::bind_native_calls(&mut file, target);
+        }
+    }
     let invalid_manifest = |message, file: &Path| {
         vec![CompileError {
             pass: "app",

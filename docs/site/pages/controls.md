@@ -82,7 +82,9 @@ This app passes `exact check` on the web, iOS, Android, macOS and Linux. A `sele
 
 ### State-bound attributes on the web
 
-From state, the web host updates text, a control's `value` or `checked`, an image's source and `aria-invalid`. `exact check web` refuses `disabled`, `aria-selected`, `aria-checked` or `aria-pressed` bound to state, such as `disabled=(count >= 3)` (`web.static-required`). iOS, Android, macOS and Linux accept them, and every host accepts a literal, such as `disabled=true`.
+The web host can update `aria-invalid` and `aria-pressed` from state. In a component like the one below, `exact check web` refuses `disabled`, `aria-selected` or `aria-checked` bound to state, such as `disabled=(count >= 3)` (`web.static-required`). iOS, Android, macOS and Linux accept them, and every host accepts a literal, such as `disabled=true`.
+
+For [routed tabs](navigation.md#tabs), the web accepts `aria-selected=(nav.tab == "mail")` directly.
 
 To pass on every host, write the control twice with literal values and pick one with `if`. The tab bar in the next section does this.
 
@@ -121,7 +123,7 @@ This app passes `exact check` on the web, iOS, Android, macOS and Linux.
 
 - On the web, the arrow keys move focus between the tabs of a `tablist`: left and right, or up and down with `aria-orientation="vertical"`.
 - On Linux, the arrow keys move to the next or previous `tab` or `radio` button in its group and press it.
-- On macOS, a `tablist` or `radiogroup` is an `NSSegmentedControl` when it holds two or more native buttons with the matching role, and neither the group nor its buttons have a background or border of their own or a key or hover action.
+- On macOS, a `tablist` or `radiogroup` is an `NSSegmentedControl` when it holds two or more native buttons with the matching role and only text inside, and neither the group nor its buttons have a background or border of their own or a key or hover action.
 
 Exact supplies no arrow keys for other group roles, such as `listbox` and `toolbar`. `exact check` warns `lower-role-keys` unless the group or its members have a `keydown` action.
 
@@ -155,14 +157,16 @@ This app passes `exact check` on the web, iOS, macOS and Linux. Android refuses 
 
 A `placeholder` is not a name, and neither is a symbol's own name, so a button that holds only `image "symbol:add"` needs an `aria-label`. A control with `aria-hidden` needs none. [`lower-control-unnamed`](../../@main/diag/REFERENCE.md#lower-control-unnamed) reports a control that nothing names, and [`lower-control-image-unnamed`](../../@main/diag/REFERENCE.md#lower-control-image-unnamed) a control that shows only an image.
 
-Linux refuses `aria-labelledby`, so name a control with `aria-label` in an app that ships on Linux. Linux also refuses `aria-valuetext` and `aria-activedescendant`.
+Linux refuses `aria-labelledby`, so name a control with `aria-label` in an app that ships on Linux. Linux also refuses `aria-description`, `aria-describedby`, `aria-current`, `aria-required`, `aria-disabled`, `aria-valuetext` and `aria-activedescendant`. [Accessibility and screen readers](accessibility.md#states) shows which states each host reads out.
 
 A `role` must be an ARIA role: `exact check` refuses a misspelt one, such as `role="buton"` (`lower-unknown-role`). iOS and macOS refuse some roles:
 
 | Roles | Refused on |
 | --- | --- |
-| `article`, `combobox`, `figure`, `img`, `meter`, `navigation`, `note`, `region`, `search`, `toolbar`, `tooltip`, and `slider` on a button | iOS and macOS |
-| `listbox`, and `menuitem` or `option` on a button | iOS |
+| `banner`, `combobox`, `contentinfo`, `figure`, `form`, `log`, `region`, `timer`, and `slider` or `spinbutton` on a button | iOS and macOS |
+| `article`, `complementary`, `dialog`, `grid`, `listbox`, `main`, `meter`, `navigation`, `note`, `search`, `table`, `toolbar`, `tooltip`, `tree`, and `option` or `treeitem` on a button | iOS |
+| `menu` and `menuitem`, except in a [menu](interactions.md#dialogs-menus-and-sheets) | iOS |
+| `img` | macOS |
 
 These roles pass on every host: `alert`, `group`, `heading`, `list`, `listitem`, `progressbar`, `radiogroup`, `separator`, `status`, `tablist` and `tabpanel`, and on a button, `button`, `checkbox`, `link`, `radio`, `switch` and `tab`.
 

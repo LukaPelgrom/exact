@@ -766,12 +766,7 @@ fn simple_leaf_intrinsic(
 #[inline]
 fn flex_row_gap(s: &BoxStyle, active: bool, calc: &CalcTable) -> Option<LayoutUnit> {
     if active && !s.gap[0].is_zero_px() {
-        Some(
-            resolve_length(s.gap[0], None, calc)
-                .ok()?
-                .unwrap_or(LayoutUnit::ZERO)
-                .max(LayoutUnit::ZERO),
-        )
+        used_gap(s.gap[0], None, calc).ok()
     } else {
         Some(LayoutUnit::ZERO)
     }

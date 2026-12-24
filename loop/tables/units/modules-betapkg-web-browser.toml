@@ -14,6 +14,7 @@ paths = [
   "modules/packages/background/web",
   "modules/packages/clipboard/web",
   "modules/packages/device/web",
+  "modules/packages/in-app-browser/web",
   "modules/packages/keyboard/web",
   "modules/packages/local-auth/web",
   "modules/packages/local-server/web",
@@ -36,4 +37,4 @@ paths = [
   "web/src/app_data_esm.rs",
 ]
 
-reason = "Run the thirteen Beta Web adapters in real Chromium and Firefox pages under a no-eval policy, with their W1 seeds, in the daily tier."
+reason = "Run the Beta Web adapters in real Chromium and Firefox pages under a no-eval policy, with their W1 seeds, in the daily tier."

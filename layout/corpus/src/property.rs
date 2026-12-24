@@ -125,7 +125,10 @@ keywords! {
     FloatSide { None => "none", Left => "left", Right => "right", InlineStart => "inline-start", InlineEnd => "inline-end" }
     ClearSide { None => "none", Left => "left", Right => "right", Both => "both", InlineStart => "inline-start", InlineEnd => "inline-end" }
     FlexDirection { Row => "row", RowReverse => "row-reverse", Column => "column", ColumnReverse => "column-reverse" }
-    FlexWrap { Nowrap => "nowrap", Wrap => "wrap", WrapReverse => "wrap-reverse" }
+    FlexWrap {
+        Nowrap => "nowrap", Wrap => "wrap", WrapReverse => "wrap-reverse",
+        Balance => "balance", BalanceReverse => "wrap-reverse balance",
+    }
     JustifyContent {
         Normal => "normal", FlexStart => "flex-start", FlexEnd => "flex-end", Start => "start", End => "end",
         Center => "center", SpaceBetween => "space-between", SpaceAround => "space-around",

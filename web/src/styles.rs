@@ -431,12 +431,32 @@ pub(crate) fn control_paint(
     Ok(())
 }
 
-/// SVG pattern tiles take geometry from XML length attributes.
-pub(crate) fn pattern_length(id: StyleId) -> bool {
+/// SVG tiles and filter regions take their bounds from XML attributes.
+pub(crate) fn svg_region(kind: exact_kernel_style::NodeType) -> bool {
+    use exact_kernel_style::NodeType::*;
+    matches!(kind, SvgPattern | SvgFilter | SvgFe)
+}
+
+pub(crate) fn region_length(id: StyleId) -> bool {
     matches!(
         id,
         StyleId::X | StyleId::Y | StyleId::Width | StyleId::Height
     )
+}
+
+pub(crate) fn region_value(
+    tag: &str,
+    style: &StyleProps,
+    id: StyleId,
+    plan: &crate::plan::Plan,
+) -> Result<String, String> {
+    // A numeric filter binding writes SVG user units on each update.
+    if tag != "pattern" && style.relative.get(id).is_none() {
+        if let RowValue::Dimension(Dimension::Points(n)) = style.get(id) {
+            return Ok(crate::css_sheet::fmt_css_num(n));
+        }
+    }
+    value(style, id, Printer::Length, plan)
 }
 
 pub(crate) fn node_styles(
@@ -468,7 +488,7 @@ pub(crate) fn node_styles(
         census.want(key.clone());
         if part(id).is_some()
             || census.pointer.supplies_default(site, id)
-            || (node.node_type == exact_kernel_style::NodeType::SvgPattern && pattern_length(id))
+            || (svg_region(node.node_type) && region_length(id))
         {
             census.record(key, "markup");
             continue;

@@ -582,6 +582,9 @@ routes nav
   notfound
 component App
   state unread = 2
+  state label = ""
+  action nameTab
+    label = "Settings"
   action pick(name: string)
     nav = select(nav, name)
   action bumpUnread
@@ -606,14 +609,29 @@ component App
         button role="tab" aria-selected=(nav.tab == "feed") press=pick("feed") testId="tab-feed"
           image "symbol:sf/tray" width=18 height=18
           text "Feed"
-          text `${unread}` role="status"
+          row
+            text `${unread}` role="status"
         button role="tab" aria-selected=(nav.tab == "settings") press=pick("settings") testId="tab-settings"
           image "symbol:sf/gear" width=18 height=18
-          text "Settings"
+          text label
       button press=bumpUnread testId="bump-unread"
         text "+1"
+      button press=nameTab testId="name-tab"
+        text "Name"
 "##;
         let (mut fast, mut s_fast, mut oracle, mut s_oracle) = boot_pair(src);
+        // Every tab needs a title. No bar stands yet, and the row that completes one is outside
+        // every page.
+        assert!(s_fast.tables().sides.tab_bars.is_empty());
+        step_press(
+            &mut fast,
+            &mut s_fast,
+            &mut oracle,
+            &mut s_oracle,
+            "name-tab",
+            "tab title",
+        );
+        assert!(!s_fast.tables().sides.tab_bars.is_empty());
         for offset in [140., 280., 420., 560., 140., 0.] {
             step_scroll(
                 &mut fast,
@@ -625,6 +643,7 @@ component App
             );
         }
         // Mutating tab badge outside route content must fall back and stay bit-for-bit identical.
+        let tabs = s_fast.tables().sides.tab_bar_items.clone();
         step_press(
             &mut fast,
             &mut s_fast,
@@ -633,6 +652,7 @@ component App
             "bump-unread",
             "tab badge",
         );
+        assert_ne!(s_fast.tables().sides.tab_bar_items, tabs);
         step_scroll(
             &mut fast,
             &mut s_fast,

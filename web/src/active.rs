@@ -247,7 +247,7 @@ impl Active {
         let is_text_input = node.node_type == NodeType::TextInput as u8;
         for id in node.bindings.iter() {
             let binding = plan.binding(id);
-            if crate::projection::props::fixed_markup(plan, &binding) {
+            if crate::projection::props::fixed_markup(plan, &node, &binding) {
                 census.record(format!("binding {}", id.0), "markup");
                 continue;
             }

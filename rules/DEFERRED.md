@@ -124,12 +124,13 @@ Without one of the two, a reviewer refuses the change.
 ## Packages
 
 - **Push registration events for app-owned modules** are deferred to 1.0. Until then, iOS, macOS and Android refuse `requires notifications.push` on selected app-owned modules (LLP 1209.003 D2).
-- **More than the beta's packages.** The beta ships the locked 13 consumer-derived packages
+- **More than the beta's packages.** The beta ships the locked 14 consumer-derived packages
   ([LLP 1209.003](../llp/1209.003-beta-packages-lifecycle-and-external-distribution.rfc.md) D1,
   amending LLP 1207 D5), each qualified on the web, iOS and Android on a device (or an explicit
   schema-declared refusal on the web). Any additional beta package requires a recorded trade or
   waiver. A package directory that is a schema and a reducer double with no native code is not a
-  package. Last commit holding the 49 retired schema-only stub package directories: `700ac3ab9`.
+  package. The owner waiver of 2026-12-23 admits `@exact/in-app-browser` for
+  the food log's source links. Last commit holding the 49 retired schema-only stub package directories: `700ac3ab9`.
 
 ## Recorded beta waivers (2026-12-04, amended 2026-12-23)
 
@@ -279,7 +280,7 @@ Without one of the two, a reviewer refuses the change.
 
 - **App-owned native modules** (owner waiver 2026-12-14, LLP 1172.008.003).
   Shop item lookup may use app-local packages on web, iOS and Android.
-  Qualify macOS independently. Keep the thirteen standard packages locked
+  Qualify macOS independently. Keep the standard package roster locked
   and require separate service and view evidence on each app host.
 
 - **Native Windows app host and its checks** ([LLP 1197](../llp/1197-the-windows-host-in-exact3.rfc.md),

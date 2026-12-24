@@ -1,6 +1,52 @@
 use super::{examples, run, Scratch};
 
 #[test]
+fn fullscreen_commands_and_changes_name_their_supported_hosts() {
+    let app = br#"component App:
+  state full = false
+  action changed(active: bool):
+    full = active
+  action toggle:
+    if full:
+      exitFullscreen()
+    else:
+      requestFullscreen("player")
+  view:
+    column id="player" fullscreenchange=changed:
+      button "Toggle" press=toggle
+"#;
+    let files: super::Files = &[
+        ("app.contract", app),
+        (
+            "app.json",
+            br#"{"app":{"id":"org.example.player","name":"Player"}}"#,
+        ),
+    ];
+    for host in ["ios", "android", "linux", "macos", "web"] {
+        let (out, _) = run(&format!("exact check {host}"), files);
+        assert_eq!(
+            out.exit_code == 0,
+            host == "web",
+            "{host}: {:?}",
+            out.findings
+        );
+        for name in ["requestFullscreen", "exitFullscreen", "fullscreenchange"] {
+            let supported = host == "web" || host == "macos" && name == "exitFullscreen";
+            let refusal = out.findings.iter().find(|f| f.message.contains(name));
+            assert_eq!(
+                refusal.is_none(),
+                supported,
+                "{host}: {name} {:?}",
+                out.findings
+            );
+            if let Some(f) = refusal {
+                assert!(f.message.contains("Remove"), "{host}: {f:?}");
+            }
+        }
+    }
+}
+
+#[test]
 fn web_tests_preflight_the_whole_case_before_launch() {
     let suite = br#"test "point" on web
   tap "go"

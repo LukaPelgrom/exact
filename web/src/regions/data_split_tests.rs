@@ -383,6 +383,36 @@ fn the_views_check_refuses_views_left_in_the_runtime() {
     assert!(reading.views.is_empty(), "{reading:?}");
 }
 
+#[test]
+fn fullscreen_entry_keeps_the_press_synchronous_but_exit_can_split() {
+    let pages: String = (1..8)
+        .map(|n| format!("  page{n} \"/p{n}\" render=build\n"))
+        .collect();
+    for (command, split) in [
+        ("requestFullscreen(\"player\")", false),
+        ("exitFullscreen()", true),
+    ] {
+        let source = format!(
+            r#"routes nav:
+  home "/" render=build
+{pages}
+component App:
+  action change:
+    {command}
+  action next:
+    nav = push(nav, "/p1")
+  view:
+    column id="player":
+      button "Full screen" press=change
+      button "Next" press=next
+"#
+        );
+        let compiled = contract::compile(&source).unwrap();
+        let plan = crate::plan::Plan::new(&compiled);
+        assert_eq!(crate::regions::data_eligible(&plan), split, "{command}");
+    }
+}
+
 /// An app that only reads data is admitted by the data rule.
 #[test]
 fn a_routed_app_that_only_reads_is_admitted() {

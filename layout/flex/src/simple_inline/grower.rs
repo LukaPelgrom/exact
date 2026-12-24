@@ -118,6 +118,7 @@ pub(super) fn lay_out_grower(
     m: &ContainerMetrics,
     env: EnvRevision,
     ctx: &StepContext<'_>,
+    calc: &CalcTable,
     cold: &mut ColdContext<'_>,
     budget: &mut Budget,
     depth: u8,
@@ -137,8 +138,9 @@ pub(super) fn lay_out_grower(
     if left >= i64::from(it.hypothetical.raw()) && !outgrew {
         it.target = unit(left);
         let space = child_layout_space(env, m, it, true, None);
-        let id =
-            resolve_flex_child_container(it, idx, &space, prev, None, ctx, cold, budget, depth)?;
+        let id = resolve_flex_child_container(
+            it, idx, &space, prev, None, ctx, calc, cold, budget, depth,
+        )?;
         let settled = it.read_layout(arena, id, cs);
         guard.set(idx, id);
         if !settled {
@@ -153,8 +155,9 @@ pub(super) fn lay_out_grower(
         let mut space = child_layout_space(env, m, it, false, Some(it.cross_known.get()?));
         space.percent_basis = m.item_basis;
         let again = guard.ids[idx];
-        let id =
-            resolve_flex_child_container(it, idx, &space, prev, again, ctx, cold, budget, depth)?;
+        let id = resolve_flex_child_container(
+            it, idx, &space, prev, again, ctx, calc, cold, budget, depth,
+        )?;
         let laid_out = it.read_layout(arena, id, cs);
         guard.set(idx, id);
         if !laid_out || it.prebuilt_proof == HeightProof::Unproved {

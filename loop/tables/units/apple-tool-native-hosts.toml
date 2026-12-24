@@ -9,7 +9,7 @@ gate = false
 daily = true
 platform = "macos"
 package = "exact-apple-tool"
-paths = ["apple", "scene", "engine", "modules/apple-runtime", "modules/packages/maps"]
+paths = ["apple", "scene", "engine", "modules/apple-runtime", "modules/packages/in-app-browser", "modules/packages/maps", "modules/schema/src/local"]
 requires = ["xcrun --find simctl"]
 
 reason = "Exercise image delivery, whole-face UIButton measurement, and keyboard resizing in UIKit, then check the controls and accessibility tree of a native view in a running app."

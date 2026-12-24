@@ -36,6 +36,8 @@ pub(crate) struct Selection {
     replayed_window: bool,
     pub(crate) focus: bool,
     select_text: bool,
+    request_fullscreen: bool,
+    exit_fullscreen: bool,
     reveal: bool,
     seek: bool,
     geometry: bool,
@@ -189,9 +191,14 @@ pub(crate) fn selected<'a>(plan: &'a Plan) -> &'a Selection {
                     seen.dialog |=
                         !plan.facts.mounted_refs && matches!(name, "showModal" | "close");
                     seen.close_dialog |= name == "close";
-                    seen.focus |= matches!(name, "focus" | "selectText" | "scrollIntoView");
+                    seen.request_fullscreen |= name == "requestFullscreen";
+                    seen.exit_fullscreen |= name == "exitFullscreen";
                     seen.reveal |= name == "scrollIntoView";
                     seen.select_text |= name == "selectText";
+                    seen.focus |= name == "focus"
+                        || seen.select_text
+                        || seen.reveal
+                        || seen.request_fullscreen;
                     seen.blur |= name == "blur";
                     seen.root_font |= name == "setRootFontSize";
                     seen.haptic |= name == "haptic";
@@ -230,6 +237,7 @@ pub(crate) fn selected<'a>(plan: &'a Plan) -> &'a Selection {
                     | "haptic"
                     | "showModal"
                     | "close"
+                    | "exitFullscreen"
                     | "blur"
                     | "scrollIntoView"
             )
@@ -491,12 +499,13 @@ pub(crate) fn lower(
                 "browserCommands.push([revealById,[{id},{block},{inline},{behavior}],{key}]);"
             ));
         }
-        ("focus" | "selectText", [id]) => {
+        ("focus" | "selectText" | "requestFullscreen", [id]) => {
             if let Ok(target) = serde_json::from_str::<String>(id) {
                 crate::focus::validate(plan, handler.map(|site| site.node), &target, name)?;
             }
             return Ok(format!("browserCommands.push([{name}ById,{id},{key}]);"));
         }
+        ("exitFullscreen", []) => return Ok("browserCommands.push([leaveFullscreen]);".into()),
         ("setRootFontSize", [value]) => {
             return Ok(format!("browserCommands.push([setRootFontSize,{value}]);"));
         }
@@ -573,6 +582,7 @@ impl Selection {
     fn ordered(&self) -> bool {
         self.focus
             || self.blur
+            || self.exit_fullscreen
             || self.outbound
             || self.event_commands
             || self.post_message
@@ -722,6 +732,7 @@ pub(crate) fn wire(
             selection.popover
                 || selection.context
                 || selection.element_command
+                || selection.request_fullscreen
                 || selection.range
                 || selection.field_command,
             plan.facts.mounted_refs,
@@ -750,6 +761,10 @@ pub(crate) fn wire(
         }
         script.push_if(selection.range, include_str!("range-frame.js"));
         script.push_if(selection.field_command, include_str!("field-command.js"));
+        script.push_if(
+            selection.request_fullscreen,
+            include_str!("request-fullscreen.js"),
+        );
         script.push_if(selection.element_command, "function elementCommand([method,id,...args],key){focusById(id,key,node=>{if(method==='showPicker'){if(node.type==='file')node.value='';node.showPicker?.()}else if(method==='scrollBy'||node.selectionStart!=null)node[method](...args)})}");
     }
     if popovers
@@ -760,6 +775,10 @@ pub(crate) fn wire(
         script.push_str(include_str!("popover-tab.js"));
     }
     script.push_if(selection.outbound, include_str!("outbound.js"));
+    script.push_if(
+        selection.exit_fullscreen,
+        include_str!("exit-fullscreen.js"),
+    );
     if plan.facts.route_options.client_shell
         && plan
             .view_handlers()

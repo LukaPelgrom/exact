@@ -90,3 +90,39 @@ fn a_keyword_basis_stretch_size_or_intrinsic_limit_requires_general_sizing() {
         }
     }
 }
+
+#[test]
+fn simple_flex_limits_match_the_general_solver_with_an_indefinite_height() {
+    use LengthValue::{Calc, Percent, Px};
+    let mut calc = CalcTable::default();
+    let limit = Calc(calc.insert(CalcExpression {
+        px: 13.,
+        percent: "10".parse().unwrap(),
+        ..Default::default()
+    }));
+    for box_sizing in [BoxSizing::ContentBox, BoxSizing::BorderBox] {
+        let style = BoxStyle {
+            display: Display::Flex,
+            box_sizing,
+            size: [Percent(0.5), LengthValue::Auto],
+            min_size: [limit, limit],
+            max_size: [Px(74.), Percent(0.75)],
+            padding: [Px(2.), Percent(0.05), Px(4.), Px(1.)],
+            ..Default::default()
+        };
+        for ignore_own_bounds in [[false, false], [false, true], [true, false]] {
+            let space = ConstraintSpace {
+                percent_basis: [Some(U::from_raw(100 * U::SCALE)), None],
+                ignore_own_bounds,
+                ..Default::default()
+            };
+            let simple = SimpleBox::container(&style, &space, &calc).unwrap();
+            let fresh = Container::new(&style, &space, &calc).unwrap().metrics;
+            assert_eq!(simple.padding, side_array(fresh.padding));
+            assert_eq!(simple.edges, fresh.edges);
+            assert_eq!(simple.size, fresh.size);
+            assert_eq!(simple.min, fresh.min);
+            assert_eq!(simple.max, fresh.max);
+        }
+    }
+}

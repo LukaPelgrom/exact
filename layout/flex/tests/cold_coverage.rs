@@ -18,7 +18,7 @@ mod widths;
 #[path = "cold_coverage/wrapping.rs"]
 mod wrapping;
 use exact_layout::*;
-use exact_layout_flex::{flex_factory, general_flex_factory};
+use exact_layout_flex::{balanced_flex_factory as flex_factory, general_flex_factory};
 use support::{container, flat, item, px};
 
 std::thread_local! {

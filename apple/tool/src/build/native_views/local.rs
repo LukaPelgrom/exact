@@ -14,6 +14,7 @@ use std::path::{Path, PathBuf};
 pub struct Packages {
     providers: Vec<Provider>,
     temporary_files: bool,
+    safari_services: bool,
     pub apple_sign_in: bool,
     pub(in crate::build) receipt: Option<Vec<u8>>,
     graph: super::sdk::Graph,
@@ -227,8 +228,21 @@ fn resolve_packages(
     mut result: Packages,
 ) -> Result<Packages, ViewRefusal> {
     let mut seen = BTreeMap::new();
+    if let Some(id) = plan
+        .package_extensions()
+        .into_values()
+        .find(|id| *id == local::browser::PACKAGE_ID)
+    {
+        return Err(
+            format!("Use openBrowser from {id} in a standalone app without collections.").into(),
+        );
+    }
     for id in local::provider_ids(plan) {
-        let schemas = (exact_pkg_media::schema, exact_pkg_notifications::schema);
+        let schemas = (
+            exact_pkg_media::schema,
+            exact_pkg_notifications::schema,
+            exact_pkg_in_app_browser::schema,
+        );
         let mut provider = local::apple_provider(app, target, plan, id, &root(), schemas)?;
         let schema = provider.schema;
         if cfg!(test)
@@ -245,6 +259,8 @@ fn resolve_packages(
         let access = provider.access;
         result.apple_sign_in |= access.names.iter().any(|name| name == APPLE_SIGN_IN);
         result.temporary_files |= provider.temporary_files;
+        result.safari_services |=
+            target == Target::Ios && schema.package_id == local::browser::PACKAGE_ID;
         result.purposes.extend(access.purposes);
         result.background_modes.extend(access.background_modes);
         result.callbacks.extend(access.schemes);
@@ -755,6 +771,9 @@ impl Packages {
                     format!("-l{name}")
                 });
             }
+        }
+        if self.safari_services {
+            args.extend(strings(&["-framework", "SafariServices"]));
         }
         args.extend(libs);
         args.extend(frameworks);

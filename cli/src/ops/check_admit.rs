@@ -71,6 +71,8 @@ pub(super) fn source_finding(host: &str, message: String) -> Outcome {
 /// A target may supply a more specific repair for the same binding.
 fn binding_repair(key: &str) -> Option<&'static str> {
     Some(match key {
+        "command.requestFullscreen" | "handlers.event.fullscreenchange" => "Remove this use from the native entry. Only the web can show an individual element full screen.",
+        "command.exitFullscreen" => "Remove this call from this entry. Only the web and macOS support it.",
         "handlers.event.compositionend" => "Use submit on a single-line input.",
         "command.showModal.target" => "Give this id to a `dialog` for `showModal`. To open this popover, use a button with `popovertarget`.",
         "style.field_sizing" => "Omit `field-sizing`. For a fixed-height textarea set `rows` to the desired line count.",
@@ -297,17 +299,22 @@ pub(super) fn push_admission_missing(
             Some(ids) => mapped_ranges(ctx, ids),
             None => ranges_for_key(ctx, &sources, key),
         };
-        let uses = occurrences(count);
+        // One rejected region template can contain several authored sites.
+        let region = key == "regions.container" && !ranges.is_empty();
+        let uses = occurrences(if region { ranges.len() } else { count });
         let (msg, hint) = if host == "ios" && key == "handlers.event.paste" {
             let repair = format!("{} For attachments from Files, use a separate image picker (`input type=\"file\" accept=\"image/*\" change=picked`).", binding_repair(key).unwrap_or_default());
             let message = format!("iOS does not support `paste=` handlers ({uses}). {repair}");
             (message, Some(repair))
         } else {
-            let hint = if key == "regions.container"
-                && !ranges.is_empty()
-                && !admission_sites.contains_key(key)
-            {
-                Some("Wrap the root `svg` in a `column`. The conditional selects whole drawings and needs a stable parent.".into())
+            let hint = if region {
+                if sites.is_some() {
+                    Some("Keep only text runs inside the paragraph. Move other elements to a surrounding `column`.".into())
+                } else if (exact_core_plan::REGIONS.interval)(ctx.plan).is_some() {
+                    Some("Move the conditional or loop to a container such as a `column`.".into())
+                } else {
+                    Some("Wrap the root `svg` in a `column`. The conditional selects whole drawings and needs a stable parent.".into())
+                }
             } else {
                 guidance_for(key, count, sites).or_else(|| binding_repair(key).map(String::from))
             };
@@ -403,6 +410,19 @@ fn ranges_for_key(
     if let Some(mut range) = exact_macos::admit::declaration_range(ctx.map, key) {
         range.file = rel_display(ctx.cwd, &range.file);
         return vec![range];
+    }
+    if key == "regions.container" {
+        if let Some(span) = (exact_core_plan::REGIONS.interval)(ctx.plan) {
+            return ctx
+                .plan
+                .regions
+                .iter()
+                .enumerate()
+                .filter(|(_, r)| r.parent == Some(span.parent))
+                .filter_map(|(i, _)| ctx.map.region(i))
+                .filter_map(|(file, (start, _))| to_range((file, start)))
+                .collect();
+        }
     }
     if key == "table.tools" {
         return ctx.map.tool_names().filter_map(to_range).collect();

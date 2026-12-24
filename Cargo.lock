@@ -1547,6 +1547,7 @@ dependencies = [
  "exact-loader",
  "exact-module-schema",
  "exact-origin-state",
+ "exact-pkg-in-app-browser",
  "exact-pkg-notifications",
  "exact-plan",
  "exact-toolchain-api",
@@ -1835,6 +1836,7 @@ dependencies = [
  "exact-partition-writer",
  "exact-pkg-background",
  "exact-pkg-clipboard",
+ "exact-pkg-in-app-browser",
  "exact-pkg-media",
  "exact-pkg-notifications",
  "exact-plan",
@@ -3275,6 +3277,7 @@ dependencies = [
  "exact-pkg-background",
  "exact-pkg-clipboard",
  "exact-pkg-device",
+ "exact-pkg-in-app-browser",
  "exact-pkg-keyboard",
  "exact-pkg-local-auth",
  "exact-pkg-local-server",
@@ -3472,6 +3475,14 @@ dependencies = [
  "exact-module-schema",
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "exact-pkg-in-app-browser"
+version = "0.1.0"
+dependencies = [
+ "exact-module-door",
+ "exact-module-schema",
 ]
 
 [[package]]

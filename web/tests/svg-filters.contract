@@ -1,0 +1,18 @@
+component App:
+  view:
+    svg width=160 height=80 viewBox="0 0 160 80" background-color="#808080":
+      defs:
+        filter id="raised" filterUnits="userSpaceOnUse" x=0 y=0 width=160 height=80 color-interpolation-filters="sRGB":
+          feOffset in="SourceAlpha" dy=3
+          feGaussianBlur stdDeviation=1.2
+          feComposite in="SourceAlpha" operator="out"
+          feColorMatrix values="0 0 0 0 1  0 0 0 0 1  0 0 0 0 1  0 0 0 0.8 0" result="light"
+          feOffset in="SourceAlpha" dy=-3.6
+          feGaussianBlur stdDeviation=2.4
+          feComposite in="SourceAlpha" operator="out"
+          feColorMatrix values="0 0 0 0 0  0 0 0 0 0  0 0 0 0 0  0 0 0 0.15 0" result="dark"
+          feMerge:
+            feMergeNode in="SourceGraphic"
+            feMergeNode in="dark"
+            feMergeNode in="light"
+      path d="M20 40H140" fill="none" stroke="#406090" stroke-width=12 stroke-linecap="round" filter="url(#raised)"

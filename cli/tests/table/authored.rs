@@ -406,11 +406,7 @@ fn conditional_root_drawing_names_a_parent_that_admits_the_same_shapes() {
 "#;
     let check = |src: &str| run("exact check ios", &[("app.contract", src.as_bytes())]).0;
     let refused = check(source);
-    let issue = refused
-        .findings
-        .iter()
-        .find(|f| f.actual.as_deref() == Some("regions.container"))
-        .unwrap();
+    let issue = finding(&refused, "regions.container").unwrap();
     let span = issue.range.as_ref().unwrap();
     assert_eq!(&source[span.start..span.end], "svg");
     assert!(issue.message.contains("column"), "{issue:?}");
@@ -420,8 +416,13 @@ fn conditional_root_drawing_names_a_parent_that_admits_the_same_shapes() {
     let accepted = check(&fixed);
     assert_eq!(accepted.exit_code, 0, "{accepted:?}");
     // An unrelated region failure must not blame the already-parented drawing.
-    let sibling = format!("{fixed}      svg width=20 height=20:\n        g:\n          if on:\n            circle cx=5 cy=5 r=4\n");
-    let nested = check(&sibling);
+    let group = "      svg width=20 height=20:\n        g:\n          if on:\n            circle cx=5 cy=5 r=4\n";
+    let alone = check(&format!("{view}    column:\n{group}"));
+    assert_eq!(
+        finding_sites(&alone, "regions.container"),
+        [("app.contract", 7)]
+    );
+    let nested = check(&format!("{fixed}{group}"));
     assert_ne!(nested.exit_code, 0);
     assert!(
         nested

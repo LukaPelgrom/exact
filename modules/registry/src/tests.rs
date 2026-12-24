@@ -35,13 +35,13 @@ fn standard_package_roster_validates_generates_and_builds_pure_host_support_tabl
     let roster = all_roster_packages();
     assert_eq!(roster.len(), ROSTER_PACKAGE_COUNT);
 
-    // The maps package extends Wave 2 without changing Wave 1B.
+    // The browser and maps packages extend Wave 2 without changing Wave 1B.
     assert_eq!(
         roster
             .iter()
             .filter(|p| p.tier == RosterTier::Tier1A)
             .count(),
-        13
+        14
     );
     assert_eq!(
         roster
@@ -62,7 +62,7 @@ fn standard_package_roster_validates_generates_and_builds_pure_host_support_tabl
             .iter()
             .filter(|p| p.wave == RolloutWave::Wave2)
             .count(),
-        2
+        3
     );
 
     // Unique IDs, clean validation, all-7-target coverage, and multi-target codegen.

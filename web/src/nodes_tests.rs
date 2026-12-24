@@ -33,6 +33,7 @@ fn literal(kind: N) -> &'static str {
         N::SvgClipPath => "<clipPath></clipPath>", N::SvgText => "<text></text>",
         N::SvgTSpan => "<tspan></tspan>", N::SvgMarker => "<marker></marker>",
         N::SvgMask => "<mask></mask>", N::SvgPattern => "<pattern></pattern>",
+        N::SvgFe => "<feFlood></feFlood>",
         N::SvgForeignObject => "<foreignObject></foreignObject>", N::SvgFilter => "<filter></filter>",
         N::WebView => r#"<iframe src="https://preview.invalid/" sandbox="" referrerpolicy="no-referrer"></iframe>"#,
         N::Video => "<video></video>",
@@ -40,7 +41,7 @@ fn literal(kind: N) -> &'static str {
     }
 }
 
-fn projection(kind: N, property: Option<(P, &str)>, svg: bool) -> (String, String) {
+fn projection(kind: N, property: Option<(P, &str)>, tag_name: &str) -> (String, String) {
     if let Some((id @ (P::Scope | P::Datetime | P::TimeFormat), value)) = property {
         let app = root().join("apps/web-fixture/nodes");
         let source = match id {
@@ -80,13 +81,15 @@ fn projection(kind: N, property: Option<(P, &str)>, svg: bool) -> (String, Strin
     } else {
         "view"
     };
-    let image = if kind == N::Image && property.is_none_or(|(p, _)| p.image_hint().is_some()) {
-        " lang=\"/image.svg\""
+    let extra = if kind == N::SvgFe {
+        format!(" lang=\"{tag_name}\"")
+    } else if kind == N::Image && property.is_none_or(|(p, _)| p.image_hint().is_some()) {
+        " lang=\"/image.svg\"".into()
     } else {
-        ""
+        String::new()
     };
     let source = format!(
-        "component Case\n  view\n    view id=\"target\"\n      {tag} {authored}{image}{}\n",
+        "component Case\n  view\n    view id=\"target\"\n      {tag} {authored}{extra}{}\n",
         if kind == N::WebView {
             r#" src="https://preview.invalid/" sandbox="""#
         } else if kind == N::Control {
@@ -99,7 +102,7 @@ fn projection(kind: N, property: Option<(P, &str)>, svg: bool) -> (String, Strin
     let (mut plan, map) =
         contract::compile_path_source_mapped(&app.join("app.contract"), &source).unwrap();
     plan.nodes.to_mut()[1].node_type = kind as u8;
-    if svg {
+    if kind.is_svg_element() {
         plan.nodes.to_mut()[0].node_type = N::Svg as u8;
     }
     let source_prop = if value == "true" || value == "false" {
@@ -110,6 +113,12 @@ fn projection(kind: N, property: Option<(P, &str)>, svg: bool) -> (String, Strin
         P::TabIndex
     };
     for binding in plan.bindings.to_mut().iter_mut() {
+        if kind == N::SvgFe
+            && binding.kind == exact_plan::BindingKind::Prop
+            && binding.id == P::Lang as u16
+        {
+            binding.id = P::Fe as u16;
+        }
         if kind == N::Image
             && property.is_none_or(|(p, _)| p.image_hint().is_some())
             && binding.id == P::Lang as u16
@@ -208,9 +217,9 @@ fn cases() -> Value {
     for kind in N::ALL {
         match nodes::disposition(kind) {
             nodes::Disposition::Element(..) if kind == N::Head => {} // Document metadata is compared with the runner by the root head journey.
-            nodes::Disposition::Element(_, ns) => {
-                let svg = ns == nodes::SVG && kind != N::Svg;
-                let (generated, live) = projection(kind, None, svg);
+            nodes::Disposition::Element(..) | nodes::Disposition::FilterPrimitive => {
+                let svg = kind.is_svg_element();
+                let (generated, live) = projection(kind, None, "feFlood");
                 // The ordinary title is shared context, outside the row under test.
                 let reference = literal(kind).replacen('>', " title=\"sample\">", 1);
                 let outer = if svg { "svg" } else { "div" };
@@ -219,7 +228,7 @@ fn cases() -> Value {
                     "reference":format!("<{outer} id=\"target\">{reference}</{outer}>")}),
                 );
             }
-            nodes::Disposition::Behaviour(why) | nodes::Disposition::NotYet(why) => {
+            nodes::Disposition::Behaviour(why) => {
                 assert!(!why.is_empty());
                 refused.push(json!({"kind":format!("{kind:?}"),"reason":why}));
             }
@@ -229,6 +238,7 @@ fn cases() -> Value {
         if let props::Disposition::Attribute(name, printer, target) = props::disposition(id) {
             let (kind, tag) = match target {
                 props::Target::Input
+                | props::Target::Type
                 | props::Target::FormControl
                 | props::Target::Disableable
                 | props::Target::Field
@@ -249,6 +259,7 @@ fn cases() -> Value {
                     "pattern" => (N::SvgPattern, "pattern"),
                     "filter" => (N::SvgFilter, "filter"),
                     "path" => (N::SvgPath, "path"),
+                    tag if tag.starts_with("fe") => (N::SvgFe, tag),
                     _ => panic!("SVG scope needs a literal reference"),
                 },
                 props::Target::Button | props::Target::HtmlButton => (N::Control, "button"),
@@ -258,10 +269,10 @@ fn cases() -> Value {
                 props::Target::Any => (N::View, "div"),
             };
             for (authored, text) in prop_values(printer, id) {
-                let svg = matches!(target, props::Target::Svg(_) | props::Target::Link);
+                let svg = kind.is_svg_element();
                 // A dialog's semantic tag is fixed by the element table. Supply it
                 // through the same plan path rather than a browser-created twin.
-                let (generated, live) = projection(kind, Some((id, &authored)), svg);
+                let (generated, live) = projection(kind, Some((id, &authored)), tag);
 
                 let attribute = if matches!(
                     printer,
@@ -347,6 +358,30 @@ fn cases() -> Value {
 #[ignore = "run by web/tests/nodes-browser.test.mjs"]
 fn nodes_cases_for_browser() {
     let mut data = cases();
+    data["filters"] = filter_page(FILTERS).into();
+    let live = |region: &str, offset: &str| {
+        filter_page(&format!(
+            r##"component App:
+  state shift = 3
+  action move:
+    shift = 4
+  view:
+    column:
+      button "Move" press=move
+      svg width=160 height=80:
+        defs:
+          filter id="shadow" filterUnits="userSpaceOnUse" {region}:
+            feOffset dy=shift {offset}
+        rect width=50 height=50 filter="url(#shadow)"
+"##
+        ))
+    };
+    data["live_filter"] = live(
+        "height=(shift * 20)",
+        r#"width=(shift == 3 ? "60%" : "80%")"#,
+    )
+    .into();
+    data["live_offset"] = live("height=80", "").into();
     let temp = std::env::temp_dir().join(format!(
         "exact-node-export-{}-{}",
         std::process::id(),
@@ -796,3 +831,134 @@ fn grouped_separator_uses_its_site_presentation() {
 
 #[path = "../tests/support/author.rs"]
 mod author;
+
+const FILTERS: &str = include_str!("../tests/svg-filters.contract");
+
+fn filter_page(source: &str) -> String {
+    let (_temp, mut request) = crate::regressions_tests::fixture(source);
+    request.development = false;
+    let mut site = crate::prepare(&request).unwrap();
+    String::from_utf8(site.files.remove("index.html").unwrap()).unwrap()
+}
+
+#[test]
+fn svg_filters_use_local_definitions_without_script() {
+    let html = filter_page(FILTERS);
+    assert!(!html.contains("<script"));
+    for expected in [
+        r#"id="raised""#,
+        r#"height="80""#,
+        r#"filterUnits="userSpaceOnUse""#,
+        r#"stdDeviation="1.2""#,
+        r#"dy="-3.6""#,
+        r#"<feMergeNode in="light""#,
+        "url(#raised)",
+    ] {
+        assert!(html.contains(expected), "{expected} in {html}");
+    }
+    let fixed = FILTERS
+        .replace("  view:", "  state shift = 3\n  view:")
+        .replace("dy=3", "dy=shift");
+    assert_eq!(filter_page(&fixed), html);
+}
+
+const LIGHTING: &str = r##"component App:
+  view:
+    svg width=40 height=40:
+      filter id="lit" primitiveUnits="userSpaceOnUse":
+        feTurbulence type="fractalNoise" baseFrequency="0.05 0.1" numOctaves=2 seed=1 stitchTiles="stitch" result="noise"
+        feDisplacementMap in="SourceGraphic" in2="noise" scale=2 xChannelSelector="R" yChannelSelector="G"
+        feMorphology operator="dilate" radius="1 2"
+        feDiffuseLighting surfaceScale=2 diffuseConstant=1 lighting-color="white" kernelUnitLength="1 2":
+          fePointLight x=3 y=4 z=5
+        feSpecularLighting specularConstant=1 specularExponent=4:
+          feSpotLight x=5 y=6 z=7 pointsAtX=1 pointsAtY=2 pointsAtZ=3 limitingConeAngle=50
+        feDiffuseLighting:
+          feDistantLight azimuth=45 elevation=50
+        feFlood flood-color="red" flood-opacity=0.5 x="10%" width="25%"
+        feBlend in2="noise" mode="multiply"
+        feDropShadow dx=2 dy=3 stdDeviation=4
+        feComponentTransfer:
+          feFuncR type="linear" slope=1 intercept=0
+          feFuncG type="gamma" amplitude=1 exponent=2 offset=0
+          feFuncB type="table" tableValues="0 1"
+          feFuncA type="identity"
+        feTile
+        feConvolveMatrix order=1 kernelMatrix="1" preserveAlpha="true"
+        feColorMatrix type="saturate" values="0.8"
+      rect width=30 height=30 filter="url(#lit)"
+"##;
+
+#[test]
+fn svg_filters_name_the_unsupported_elements_on_native_targets() {
+    let fixtures = [FILTERS, LIGHTING].map(crate::regressions_tests::fixture);
+    let mut tags = contract_lower::vocab::tags();
+    tags.retain(|(_, tag)| matches!(tag.node_type, N::SvgFilter | N::SvgFe));
+    assert_eq!(tags.len(), 25);
+    for host in ["ios", "macos", "android", "linux", "windows"] {
+        let mut errors = Vec::new();
+        for (_, request) in &fixtures {
+            let entry = request.app.join("app.contract");
+            errors.extend(
+                contract::compile_path_ported_for_target(&entry, host)
+                    .err()
+                    .unwrap(),
+            );
+        }
+        for (tag, _) in &tags {
+            let name = format!("`{tag}`");
+            assert!(
+                errors.iter().any(|e| e.message.contains(&name)
+                    && e.message.contains(host)
+                    && e.message.contains("web")),
+                "{host} did not name {tag}: {errors:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn svg_filters_keep_primitive_attributes_and_nested_children() {
+    let (_temp, request) = crate::regressions_tests::fixture(LIGHTING);
+    let site = crate::prepare(&request).unwrap();
+    let html = std::str::from_utf8(&site.files["index.html"]).unwrap();
+    for attr in [
+        "type=\"fractalNoise\"",
+        "xChannelSelector=\"R\"",
+        "scale=\"2\"",
+        "radius=\"1 2\"",
+        "kernelUnitLength=\"1 2\"",
+        "z=\"5\"",
+        "pointsAtY=\"2\"",
+        "width=\"25%\"",
+        "dx=\"2\"",
+        "order=\"1\"",
+        "type=\"saturate\"",
+    ] {
+        assert!(html.contains(attr), "{attr} in {html}");
+    }
+}
+
+#[test]
+fn svg_filters_reject_foreign_tags_and_attributes() {
+    for tag in ["script", "feImage", "path", "feFlood onclick=alert"] {
+        let mut props = exact_kernel_style::PropList::new();
+        props.set(P::Fe, tag.into());
+        assert!(nodes::element(N::SvgFe, &props).is_err(), "{tag}");
+    }
+    let external = FILTERS.replace("url(#raised)", "url(https://example.com/art.svg#raised)");
+    let (_temp, request) = crate::regressions_tests::fixture(&external);
+    assert!(crate::prepare(&request).is_err());
+    for seed in [
+        "feFlood href=\"https://example.com/image\"",
+        "feImage href=\"https://example.com/image\"",
+        "feOffset onclick=\"run()\"",
+        "feOffset stdDeviation=4",
+        "fePointLight z=1",
+    ] {
+        let (_temp, request) = crate::regressions_tests::fixture(
+            &FILTERS.replace("feGaussianBlur stdDeviation=1.2", seed),
+        );
+        assert!(crate::prepare(&request).is_err(), "{seed}");
+    }
+}

@@ -323,7 +323,17 @@ The web refuses each "No" when it builds the app, with `web.static-required`. Th
 
 For HTTP reads, use a Contract source with a `url`. In a standalone iOS or macOS app with neither a collection nor `dataActor`, you can use `import { fetch } from "exact:http"` for a mutation. Android rejects this import at check time.
 
-The URL must match a `net.fetch` grant in `app.ts`. Only a non-durable mutation issued by a Contract action with `send` can make a request. Module initialization and resource reads cannot send requests, even when the resource calls the same function as the mutation.
+`exact:http` is the only `exact:` import that `app.ts` can use. The build refuses every other one, including `exact:env`, `exact:fs` and `exact:mod/*`, with `Cannot find module`. `exact check ios` and `exact check android` do not compile an ordinary `app.ts`, so they can miss it. Use one of these instead:
+
+| To | Use |
+| --- | --- |
+| Read a setting | [`import.meta.env`](#read-a-public-setting) |
+| Keep data on the device | [`persist` or a `collection`](data.md) in Contract |
+| Read a file, or use a device feature such as haptics | [A standard package](../../@main/modules/PACKAGES.md) called from Contract, or [a module of your own](../../@main/modules/AUTHORING.md) |
+| Show an empty state | [`use EmptyState from "exact:content"`](controls.md#content-helpers) in a Contract file |
+| Animate a loading indicator | [Contract keyframes](motion.md#play-a-sequence-with-keyframes). No host plays the shared clock from `exact:motion` yet. |
+
+The `fetch` URL must match a `net.fetch` grant in `app.ts`. Only a non-durable mutation issued by a Contract action with `send` can make a request. Module initialization and resource reads cannot send requests, even when the resource calls the same function as the mutation.
 
 Use `fetch(url, method?, body?)` to send text and read the response as text. To set headers, send bytes or read the status, pass an options object.
 
@@ -401,6 +411,4 @@ The build uses the first value it finds in the process environment, `.env.local`
 - A request to a server: a `source` in Contract.
 - A platform feature, such as the camera or a file: a standard package or an [app-owned module](../../@main/modules/AUTHORING.md).
 
-Use `app.ts` for logic that runs on every host. Rust integrations vary by host. The web publisher can evaluate `rust.module.package` during the build. Live Rust sources use a `logic/` crate on Linux or `store.rs` on macOS.
-
-For fixed queries, iOS and Linux builds can share `rust/answers.json`. Run `exact-web-bake snapshot APP` and save its output there only on success. Prepare it again if the Rust package name, `rust/Cargo.toml`, `rust/src/lib.rs`, query names, arguments or types change. Record field order matters. An Exact update requires fresh answers if it changes the value encoding or how the evaluator runs the module. Adding an unrelated style property leaves the answers valid.
+Put logic that every host runs in `app.ts`. [Data answered in Rust](rust-data.md) reaches only some hosts: fixed answers run on the web, iOS and Linux, and live queries on Linux. macOS reads live data from `store.rs`.

@@ -236,9 +236,13 @@ impl CompileSession {
                 target,
             );
             if let Err(errors) = &compiled {
-                let sources = cx.diagnostic_sources.take().unwrap();
-                for path in errors.iter().filter_map(|error| error.file.as_deref()) {
-                    if let Some(text) = sources.get(path) {
+                let mut sources = cx.diagnostic_sources.take().unwrap();
+                let paths = errors.iter().flat_map(|error| {
+                    let related = error.related.iter().filter_map(|r| r.file.as_deref());
+                    error.file.as_deref().into_iter().chain(related)
+                });
+                for path in paths {
+                    if let Some(text) = sources.remove(path) {
                         files.insert(path.to_string_lossy().into_owned(), text.to_string());
                     }
                 }

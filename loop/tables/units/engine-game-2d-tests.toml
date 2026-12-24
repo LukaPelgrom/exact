@@ -5,6 +5,6 @@ readings_ms = [7850, 7517, 7601, 7641, 7611]
 
 gate = true
 
-paths = ["game/2d"]
+paths = ["game/2d", "game/post"]
 
-reason = "The two-dimensional render preparation laws block changes to the 2D crate."
+reason = "The two-dimensional render preparation laws block changes to the 2D crate, and to the post effects whose shader text a pinned frame carries."

@@ -739,6 +739,18 @@ component App
           text `Submit: ${submitted} (${returns})` width=240 height=32
 "#;
 
+fn field_product(name: &str, source: &Path, development: bool) -> Result<Product> {
+    build::build_app_from(
+        Options {
+            simulator: true,
+            development,
+            reference: false,
+        },
+        name,
+        source,
+    )
+}
+
 fn composition_products(
     device: &mut Simulator,
     fixture: &str,
@@ -747,15 +759,7 @@ fn composition_products(
 ) -> Result<()> {
     let source = source_with(fixture, name, "", false, false);
     for development in [true, false] {
-        let product = build::build_app_from(
-            Options {
-                simulator: true,
-                development,
-                reference: false,
-            },
-            name,
-            &source,
-        )?;
+        let product = field_product(name, &source, development)?;
         check(device, &product, development)?;
     }
     Ok(())
@@ -993,12 +997,10 @@ component App
 #[test]
 #[ignore = "runs Return, edit, revert and blur through both UIKit builds"]
 fn a_change_only_field_keeps_its_return_value_as_the_next_baseline() -> Result<()> {
-    prepare_native()?;
-    let mut device = Simulator::named("field-change-return")?;
-    let result = change_only_field_keeps_return_baseline(&mut device);
-    let deleted = device.delete();
-    result?;
-    deleted
+    composition_device(
+        "field-change-return",
+        change_only_field_keeps_return_baseline,
+    )
 }
 
 pub(super) fn change_only_field_keeps_return_baseline(device: &mut Simulator) -> Result<()> {
@@ -1017,15 +1019,7 @@ pub(super) fn change_only_field_keeps_return_baseline(device: &mut Simulator) ->
         json!({"focus":"Other"}),
     ];
     for development in [true, false] {
-        let product = build::build_app_from(
-            Options {
-                simulator: true,
-                development,
-                reference: false,
-            },
-            "phase-field-change-return",
-            &source,
-        )?;
+        let product = field_product("phase-field-change-return", &source, development)?;
         for seed in if development {
             &["", "field-forgets-return-value"][..]
         } else {
@@ -1054,12 +1048,60 @@ pub(super) fn change_only_field_keeps_return_baseline(device: &mut Simulator) ->
 #[test]
 #[ignore = "checks the relative order of native text and field answers in both publications"]
 fn controlled_field_answer_identity() -> Result<()> {
-    prepare_native()?;
-    let mut device = Simulator::named(&format!("field-answers-{}", std::process::id()))?;
-    let result = field_answer_identity(&mut device);
-    let deleted = device.delete();
-    result?;
-    deleted
+    composition_device("field-answers", field_answer_identity)
+}
+
+fn keyboard_fit(device: &mut Simulator, product: &Product, chat: bool) -> Result<()> {
+    let mut fit = Vec::new();
+    for phase in ["show", "hide", "show"] {
+        fit.extend([phase, "tick", "read"].map(|step| json!({"keyboard-fit":step})));
+    }
+    if chat {
+        // Hold just the list at the start for one tick, then let it catch up.
+        fit[6]["lag-list"] = json!("yes");
+        fit[7]["lag-list"] = json!("yes");
+    } else {
+        fit[6]["snap-field"] = json!("yes");
+    }
+    let motion = walk_capturing(device, product, "/", &fit, "", |_| false)?;
+    let sample = |row: usize, key: &str| motion["walk"][row][key].as_f64().expect(key);
+    for (i, direction) in [(0, -1.0), (3, 1.0), (6, -1.0)] {
+        let from = sample(i, "startY");
+        let travel = sample(i, "endY") - from;
+        assert!(
+            direction * travel > 150.0,
+            "editor did not resize in the notification"
+        );
+        if chat {
+            for key in ["startGap", "endGap"] {
+                assert!(
+                    (sample(i, key) - 12.0).abs() < 1.0,
+                    "{key}: list missed the editor"
+                );
+            }
+        }
+        for (row, fraction) in [(i + 1, 1.0 / 60.0), (i + 2, 0.5)] {
+            let moved = sample(row, "shownY") - from;
+            let expected = if i == 6 && !chat {
+                travel
+            } else {
+                travel * fraction
+            };
+            assert!(
+                (moved - expected).abs() < 1.0,
+                "editor moved {moved}, expected {expected} at step {row}"
+            );
+            if chat {
+                let gap = sample(row, "shownGap");
+                let expected = if row == 7 { 12.0 + moved } else { 12.0 };
+                assert!(
+                    (gap - expected).abs() < 1.0,
+                    "list gap {gap}, expected {expected} at step {row}"
+                );
+            }
+        }
+    }
+    Ok(())
 }
 
 pub(super) fn field_answer_identity(device: &mut Simulator) -> Result<()> {
@@ -1073,39 +1115,8 @@ pub(super) fn field_answer_identity(device: &mut Simulator) -> Result<()> {
             !development,
             false,
         );
-        let product = build::build_app_from(
-            Options {
-                simulator: true,
-                development,
-                reference: false,
-            },
-            "phase-field-lifetime",
-            &source,
-        )?;
-        let fit = [
-            json!({"keyboard-fit":"show"}),
-            json!({"keyboard-fit":"read"}),
-            json!({"keyboard-fit":"hide"}),
-            json!({"keyboard-fit":"read"}),
-            json!({"keyboard-fit":"show","snap-field":"yes"}),
-            json!({"keyboard-fit":"read"}),
-        ];
-        let motion = walk_capturing(device, &product, "/", &fit, "", |_| false)?;
-        for (i, direction) in [(0, -1.0), (2, 1.0), (4, -1.0)] {
-            let sample = |row: usize, key: &str| motion["walk"][row][key].as_f64().expect(key);
-            let (from, to, shown) = (
-                sample(i, "startY"),
-                sample(i, "endY"),
-                sample(i + 1, "shownY"),
-            );
-            eprintln!("field travel {i} development={development}: {from} -> {to} via {shown}");
-            assert!(direction * (to - from) > 150.0);
-            let expected = if i == 4 { to } else { (from + to) / 2.0 };
-            assert!(
-                (shown - expected).abs() < 1.0,
-                "editor missed the keyboard transition"
-            );
-        }
+        let product = field_product("phase-field-lifetime", &source, development)?;
+        keyboard_fit(device, &product, false)?;
         let steps = [
             // Let focus settle so the pending acknowledgement belongs to the edits.
             json!({"focus":"Edit"}),
@@ -1134,16 +1145,27 @@ pub(super) fn field_answer_identity(device: &mut Simulator) -> Result<()> {
         }
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
+    // The window sizes the first page. The second one owns its viewport.
+    for (name, contract) in [
+        (
+            "phase-keyboard-chat",
+            include_str!("keyboard_chat.contract"),
+        ),
+        (
+            "phase-keyboard-routed",
+            include_str!("keyboard_routed.contract"),
+        ),
+    ] {
+        let product = field_product(name, &fixture(name, contract), false)?;
+        keyboard_fit(device, &product, true)?;
+    }
     Ok(())
 }
 
 #[test]
 #[ignore = "counts settled marked edits on a UIKit editor"]
 fn marked_field_edits_retire_when_their_posts_drain() -> Result<()> {
-    prepare_native()?;
-    let mut device = Simulator::named(&format!("marked-edits-{}", std::process::id()))?;
-    marked_edit_walks(&mut device)?;
-    device.delete()
+    composition_device("marked-edits", marked_edit_walks)
 }
 
 pub(super) fn marked_edit_walks(device: &mut Simulator) -> Result<()> {
@@ -1159,15 +1181,7 @@ pub(super) fn marked_edit_walks(device: &mut Simulator) -> Result<()> {
     );
     let mut findings = Vec::new();
     for development in [true, false] {
-        let product = build::build_app_from(
-            Options {
-                simulator: true,
-                development,
-                reference: false,
-            },
-            "phase-field-lifetime",
-            &source,
-        )?;
+        let product = field_product("phase-field-lifetime", &source, development)?;
         for edits in [25, 200] {
             // Becoming first responder can resize the viewport before any text is posted.
             let mut steps = vec![json!({"focus": "Edit"})];
@@ -1296,15 +1310,7 @@ pub(super) fn field_echo_keeps_program_writes_and_lifetime(device: &mut Simulato
         false,
     );
     for development in [true, false] {
-        let product = build::build_app_from(
-            Options {
-                simulator: true,
-                development,
-                reference: false,
-            },
-            "phase-field-lifetime",
-            &source,
-        )?;
+        let product = field_product("phase-field-lifetime", &source, development)?;
         let steps = [
             json!({"probe-field-writes":"yes", "edit":"mixed"}),
             json!({"append-text":"x"}),

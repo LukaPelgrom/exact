@@ -339,7 +339,7 @@ test('seeded guide drift mutations are refused', () => {
   expect(
     validatePackagesGuide(
       guide
-        .replace('Exact includes 14 standard packages', 'Exact includes 15 standard packages')
+        .replace('Exact includes 15 standard packages', 'Exact includes 16 standard packages')
         .replace(
           '| [`@exact/webview`](#exactwebview) | Web view storage partitions | Refused |',
           '| [`@exact/webview`](#exactwebview) | Web view storage partitions | Refused |\n| [`@exact/contacts`](#exactcontacts) | Contacts | Refused |',
@@ -352,10 +352,10 @@ test('seeded guide drift mutations are refused', () => {
     ),
   ).toContain('declared package still listed under ## Features without a standard package: @exact/contacts');
   expect(
-    validatePackagesGuide(guide.replace('Exact includes 14 standard packages', 'Exact includes 12 standard packages'), declared),
-  ).toContain('intro states 12 standard packages, but 14 are declared');
+    validatePackagesGuide(guide.replace('Exact includes 15 standard packages', 'Exact includes 12 standard packages'), declared),
+  ).toContain('intro states 12 standard packages, but 15 are declared');
   expect(
-    validatePackagesGuide(guide.replace('Exact includes 14 standard packages', 'Exact includes standard packages'), declared),
+    validatePackagesGuide(guide.replace('Exact includes 15 standard packages', 'Exact includes standard packages'), declared),
   ).toContain('missing "<N> standard packages" count in modules/PACKAGES.md intro');
   expect(
     validatePackagesGuide(
@@ -376,6 +376,6 @@ test('seeded guide drift mutations are refused', () => {
     validateMigratePage(migrate.replace('`keyboard`, ', ''), declaredNames),
   ).toContain('missing package in docs/site/pages/migrate.md: @exact/keyboard');
   expect(
-    validateMigratePage(migrate.replace('Exact 3 has 14 `@exact/*` packages:', 'Exact 3 has 12 `@exact/*` packages:'), declaredNames),
-  ).toContain('migrate.md states 12 @exact/* packages, but 14 are declared');
+    validateMigratePage(migrate.replace('Exact 3 has 15 `@exact/*` packages:', 'Exact 3 has 12 `@exact/*` packages:'), declaredNames),
+  ).toContain('migrate.md states 12 @exact/* packages, but 15 are declared');
 });

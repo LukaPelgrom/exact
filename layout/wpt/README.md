@@ -212,10 +212,9 @@ refuse lost matches by name, and the ordinary replay names new matches.
   Only the named logical box properties map to physical properties. The root
   must have zero margin and retain normal placement in the initial containing
   block. [CSS Values 4 §10](https://www.w3.org/TR/css-values-4/#calc-notation)
-- **[Flex basis](flex-columns.md#flex-basis).** Keep the flex factors
-  together. On in-flow items, `content` measures the content even when
-  `auto` would use a preferred size. With `stretch`, fit the margin box
-  to the container's inner main size.
+- **[Flex items and lines](flex-columns.md).** Keep the grow and shrink
+  factors together. Resolve the flex basis before balancing lines.
+  Distribute free space separately on each line.
 - **Size containment.** A horizontal inline block directly under an
   unstyled body can use `contain: size`. Its generated contents can still
   overflow. With `content-visibility: hidden` the box skips those contents.
@@ -398,8 +397,7 @@ refuse lost matches by name, and the ordinary replay names new matches.
   insets and checks unaffected by the harness log. A table needs four
   automatic margins so overflow alignment cannot move it. For other
   absolute boxes without four automatic margins, require `auto`, `normal`
-  or an explicit `safe` or `unsafe` alignment on each axis. The solver
-  cannot yet distinguish `center` from `unsafe center` on overflow.
+  or an explicit `safe` or `unsafe` alignment on each axis.
   [CSS Position 3 §4.2](https://www.w3.org/TR/css-position-3/#abspos-margins)
   An HTML `table` can contain unstyled `tbody` groups and `tr` rows with
   equal counts of unspanned, automatically sized `td` cells. It defaults
@@ -1280,7 +1278,7 @@ a nonnumeric attribute fails against a finite CSSOM observation.
 | Order | Attribute or step | Pinned expression | Observation |
 | --- | --- | --- | --- |
 | Before checks | Selector | `document.querySelectorAll(selectorList)` | Snapshot at the call, in document order |
-| Per selected node | Visit | `checkExpectedValues(t, node.parentNode, prefix)`, then `checkSubtreeExpectedValues(t, node, prefix)` | Parent, then the selected node and descendants in preorder. Require an expectation per target except for the isolated flex progress log and grids awaiting their first track edit. Limit all calls together to 65,536 visits. |
+| Per selected node | Visit | `checkExpectedValues(t, node.parentNode, prefix)`, then `checkSubtreeExpectedValues(t, node, prefix)` | Parent, then the selected node and descendants in preorder. Require an expectation per target except for a [complete group of flex items](flex-columns.md#balanced-wrapping), the isolated flex progress log and grids awaiting their first track edit. Limit all calls together to 65,536 visits. |
 | Per visited node | Keys and presence | `assert_true(validData.has(name), name + " is a valid data attribute")`, then `output.checked \|= !!result` | Recognized keys, with the checker's `data-test*` exception |
 | 1 | `data-expected-width` | `assert_tolerance(node.offsetWidth, expectedWidth, ...)` | Snapped border-box width |
 | 2 | `data-expected-height` | `assert_tolerance(node.offsetHeight, expectedHeight, ...)` | Snapped border-box height |

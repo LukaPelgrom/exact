@@ -132,7 +132,7 @@ pub(crate) const fn disposition(kind: EventKind) -> Disposition {
         E::Previoustrack => Disposition::Refused("previoustrack needs its own web delivery mechanism"),
         E::Nexttrack => Disposition::Refused("nexttrack needs its own web delivery mechanism"),
         E::Stop => Disposition::Refused("stop needs its own web delivery mechanism"),
-        E::Fullscreenchange => Disposition::Lowered(Lowered { dom: "fullscreenchange", inline: false, carried: Carried::Fixed(&["document.fullscreenElement===e.target"]), attachment: Attachment::Listener }),
+        E::Fullscreenchange => Disposition::Lowered(Lowered { dom: "fullscreenchange", inline: false, carried: Carried::Fixed(&["e.target.getRootNode().fullscreenElement===e.target"]), attachment: Attachment::Listener }),
         E::Keyup => Disposition::Lowered(Lowered { dom: "keyup", inline: false, carried: Carried::Key, attachment: Attachment::Listener }),
         E::Keycapture => Disposition::Lowered(Lowered { dom: "keydown", inline: false, carried: Carried::Key, attachment: Attachment::Capture }),
         E::Intersect => Disposition::Lowered(Lowered { dom: "intersect", inline: false, carried: Carried::Fixed(INTERSECTION_ARGS), attachment: Attachment::Intersection }),
@@ -345,6 +345,7 @@ pub(crate) fn extended_events(
         EventKind::Submit,
         EventKind::Select,
         EventKind::Selectionchange,
+        EventKind::Fullscreenchange,
         EventKind::Wheel,
         EventKind::Resize,
         EventKind::Pointerdown,
@@ -606,8 +607,13 @@ fn runtime_for(
         "if(n._eventAttached)return;n._eventAttached=true;",
     );
     let call = choose(multi, "n._events[id]", "n._eventRun");
-    // Keep the modal boundary for this event even if a handler closes the dialog.
     let mut guard = String::new();
+    // A video's event bubbles to the player even when only the video fills the screen.
+    guard.push_if(
+        kinds.contains(&EventKind::Fullscreenchange),
+        "(e.type!=='fullscreenchange'||e.target===n)&&",
+    );
+    // Keep the modal boundary for this event even if a handler closes the dialog.
     if hooks.modal_keys {
         // WebKit can release a key on the button that closed the dialog.
         let selector = choose(

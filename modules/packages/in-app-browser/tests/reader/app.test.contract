@@ -1,0 +1,7 @@
+test "Dismiss":
+  answer call "openBrowser" with {"dismissed":true}
+  tap "source"
+  expect text "status" == "Dismissed"
+  fail call "openBrowser" as unavailable times 1
+  tap "source"
+  expect text "status" == "Failed"

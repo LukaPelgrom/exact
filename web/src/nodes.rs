@@ -13,7 +13,7 @@ pub(crate) const FILE_INPUT: &str =
 pub(crate) enum Disposition {
     Element(&'static str, &'static str),
     Behaviour(&'static str),
-    NotYet(&'static str),
+    FilterPrimitive,
 }
 
 pub(crate) fn heading_tag(props: &exact_kernel_style::PropList) -> Result<Option<String>, String> {
@@ -63,12 +63,64 @@ pub(crate) const fn disposition(kind: NodeType) -> Disposition {
         SvgPattern => Element("pattern", SVG),
         SvgForeignObject => Element("foreignObject", SVG),
         SvgFilter => Element("filter", SVG),
-        SvgFe => NotYet("filter primitives need their fe tag and lighting child cases"),
+        SvgFe => FilterPrimitive,
         Head => Element("template", HTML),
         NativeView => Behaviour("a native module needs its own web implementation"),
         Canvas => Behaviour("a drawing surface needs its renderer and lifecycle"),
         WebView => Element("iframe", HTML),
         Video => Element("video", HTML),
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Target {
+    Any,
+    Input,
+    FormControl,
+    Type,
+    Disableable,
+    Field,
+    Value,
+    Button,
+    HtmlButton,
+    Dialog,
+    Html(&'static str),
+    Image,
+    Media,
+    Video,
+    Link,
+    Svg(&'static str),
+}
+
+impl Target {
+    pub(super) fn accepts(self, tag: &str, namespace: &str) -> bool {
+        match self {
+            Target::Any => true,
+            Target::Input => matches!(tag, "input" | "textarea"),
+            Target::Type if namespace == SVG => matches!(
+                tag,
+                "feColorMatrix" | "feTurbulence" | "feFuncR" | "feFuncG" | "feFuncB" | "feFuncA"
+            ),
+            Target::Type | Target::FormControl => {
+                matches!(tag, "input" | "textarea" | "button" | "select")
+            }
+            Target::Disableable => {
+                matches!(tag, "input" | "textarea" | "button" | "select" | "option")
+            }
+            Target::Field => matches!(tag, "input" | "textarea" | "select"),
+            Target::Value => matches!(tag, "input" | "textarea" | "select" | "option" | "progress"),
+            Target::Button => matches!(tag, "button" | "input"),
+            Target::HtmlButton => tag == "button" && namespace == HTML,
+            Target::Dialog => tag == "dialog",
+            Target::Html(name) => tag == name && namespace == HTML,
+            Target::Image => tag == "img",
+            Target::Media => matches!(tag, "video" | "audio") && namespace == HTML,
+            Target::Video => tag == "video" && namespace == HTML,
+            Target::Link => matches!(tag, "a" | "use" | "image"),
+            Target::Svg(tags) => {
+                namespace == SVG && tags.split_ascii_whitespace().any(|t| t == tag)
+            }
+        }
     }
 }
 
@@ -100,16 +152,20 @@ pub(crate) fn keep_style(tag: &str, id: u16, written: bool) -> bool {
 }
 
 /// Native control selection is a row, shared by cold and live projection.
-pub(crate) const fn control_row(kind: exact_kernel_style::ControlKind) -> Disposition {
+fn control_row(kind: exact_kernel_style::ControlKind) -> Result<&'static str, String> {
     use exact_kernel_style::ControlKind::*;
-    use Disposition::*;
-    match kind {
-        Button => Element("button", HTML),
-        Progress | ProgressBar => Element("progress", HTML),
-        Select => Element("select", HTML),
-        Checkbox | Switch | File | Range | Date | Time | DateTimeLocal => Element("input", HTML),
-        Radio => Behaviour("radio needs controlled group selection; use a select"),
-    }
+    Ok(match kind {
+        Button => "button",
+        Progress | ProgressBar => "progress",
+        Select => "select",
+        Checkbox | Switch | File | Range | Date | Time | DateTimeLocal => "input",
+        Radio => {
+            return Err(
+                "control Radio projection: radio needs controlled group selection; use a select"
+                    .into(),
+            )
+        }
+    })
 }
 
 // Returning to the implicit role must clear the previous attribute on a retained select.
@@ -149,9 +205,16 @@ pub(crate) fn element(kind: NodeType, props: &PropList) -> Result<(&str, &'stati
     )?;
     let (tag, ns) = match disposition(kind) {
         Disposition::Element(tag, ns) => (tag, ns),
-        Disposition::Behaviour(why) | Disposition::NotYet(why) => {
-            return Err(format!("{kind:?} projection: {why}"));
+        Disposition::FilterPrimitive => {
+            let tag = props
+                .str(PropId::Fe)
+                .ok_or("missing SVG filter primitive")?;
+            if !contract_lower::tags::tag(tag).is_some_and(|t| t.node_type == NodeType::SvgFe) {
+                return Err(format!("unknown SVG filter primitive `{tag}`"));
+            }
+            (tag, SVG)
         }
+        Disposition::Behaviour(why) => return Err(format!("{kind:?} projection: {why}")),
     };
     if kind == NodeType::Image {
         let source = props.str(PropId::ImageSource).unwrap_or_default();
@@ -162,12 +225,7 @@ pub(crate) fn element(kind: NodeType, props: &PropList) -> Result<(&str, &'stati
     if kind == NodeType::Control {
         let control =
             exact_kernel_style::control::control_kind(kind, props).expect("a control has its kind");
-        return match control_row(control) {
-            Disposition::Element(tag, ns) => Ok((tag, ns)),
-            Disposition::Behaviour(why) | Disposition::NotYet(why) => {
-                Err(format!("control {control:?} projection: {why}"))
-            }
-        };
+        return Ok((control_row(control)?, HTML));
     }
     if kind == NodeType::Pressable && props.str(PropId::Href).is_some() {
         return Ok(("a", HTML));
@@ -516,8 +574,12 @@ pub(crate) fn runtime(plan: &crate::plan::Plan, dom: &mut String) -> Result<(), 
     }
     let svg = artwork
         || plan.view_nodes().any(|(_, n)| {
-            NodeType::from_wire(n.node_type)
-                .is_some_and(|kind| matches!(disposition(kind), Disposition::Element(_, SVG)))
+            NodeType::from_wire(n.node_type).is_some_and(|kind| {
+                matches!(
+                    disposition(kind),
+                    Disposition::Element(_, SVG) | Disposition::FilterPrimitive
+                )
+            })
         });
     if svg || plan.facts.tx_split {
         let from = "document.createElement(row.tag)";
@@ -649,7 +711,9 @@ pub(crate) fn plan_element_in(
                 props.set(id, source.into());
             }
         }
-        if matches!(id, PropId::Type | PropId::SemanticTag) {
+        if matches!(id, PropId::SemanticTag | PropId::Fe)
+            || id == PropId::Type && node.node_type != NodeType::SvgFe as u8
+        {
             let value = match crate::lowering::text(plan, b.expr) {
                 Ok(Some(value)) => value,
                 _ if id == PropId::Type

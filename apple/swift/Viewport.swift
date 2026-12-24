@@ -1050,6 +1050,7 @@ func rotatesViewport(from old: CGSize, to size: CGSize, transform: CGAffineTrans
 }
 
 private func flushResizedPages(_: some UIView) {}
+private func reportKeyboardPages(_: some UIView) -> Bool { false }
 @MainActor func resizingColumns(_ view: SessionView) -> Bool { view.resizingWindow }
 
 extension SessionView {
@@ -1099,14 +1100,31 @@ extension SessionView {
     DispatchQueue.main.async { [weak self] in self?.publishPendingViewport() }
   }
 
+  // Layout in the keyboard's animation has sized the view and its pages. Publish them inside it.
+  func publishKeyboardResize() {
+    // Only a height change belongs to the keyboard. Let rotation and new safe areas settle.
+    guard !applyingFieldRevision, contentRect.width == viewport.width, settleWaitingRevision(),
+      reportKeyboardPages(self) || contentRect.height != viewport.height
+    else { return }
+    publishPendingViewport(forKeyboard: true)
+    if acknowledgement == nil { take() }
+    // The window's revision can place a navigation root. Measure its page again.
+    layoutIfNeeded()
+    if reportKeyboardPages(self), settleWaitingRevision() { take() }
+  }
+
+  // The field's focus can have published a revision that still waits for its frame. An invalid
+  // observer means that its acknowledgement is running. Do not enter it again.
+  private func settleWaitingRevision() -> Bool {
+    if let held = acknowledgement, CFRunLoopObserverIsValid(held) {
+      UIView.performWithoutAnimation { acknowledgeViewport?(held, .beforeWaiting) }
+    }
+    return acknowledgement == nil
+  }
+
   func publishPendingViewport(forKeyboard: Bool = false) {
-    guard viewportUpdatePending else { return }
-    if forKeyboard {
-      // Only a height change belongs to the keyboard. Let rotation and new safe areas settle.
-      let size = contentRect.size
-      guard !applyingFieldRevision, size.width == viewport.width, size.height != viewport.height
-      else { return }
-    } else {
+    guard viewportUpdatePending || forKeyboard else { return }
+    if !forKeyboard {
       window?.layoutIfNeeded()
       layoutIfNeeded()
     }

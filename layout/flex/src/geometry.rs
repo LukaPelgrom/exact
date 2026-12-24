@@ -41,6 +41,26 @@ pub(crate) fn side_array(s: LayoutSides) -> [U; 4] {
     [s.top, s.right, s.bottom, s.left]
 }
 
+/// A keyword needs the general solver. An unresolved percentage has no definite size.
+#[inline]
+pub(crate) fn resolve_border_axis(
+    value: LengthValue,
+    basis: Option<U>,
+    box_sizing: BoxSizing,
+    edge: U,
+    calc: &CalcTable,
+) -> Option<Option<U>> {
+    match value {
+        LengthValue::Auto => Some(None),
+        LengthValue::Keyword(_) => None,
+        _ => Some(
+            resolve_length(value, basis, calc)
+                .ok()?
+                .map(|n| box_sizing.border_size(n, edge)),
+        ),
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(crate) struct BoxMetrics {
     pub padding: LayoutSides,
@@ -185,6 +205,21 @@ pub(crate) struct Container {
     pub text_orientation: TextOrientation,
 }
 
+// Each gap is indexed by the logical axis along which it adds space.
+pub(crate) fn gaps(
+    style: &BoxStyle,
+    basis: [Option<U>; 2],
+    calc: &CalcTable,
+) -> Result<[U; 2], UnitDiagnostic> {
+    if style.gap[0].is_zero_px() && style.gap[1].is_zero_px() {
+        return Ok([ZERO; 2]);
+    }
+    Ok([
+        used_gap(style.gap[0], basis[0], calc)?,
+        used_gap(style.gap[1], basis[1], calc)?,
+    ])
+}
+
 impl Container {
     #[inline(never)]
     pub fn new(
@@ -201,13 +236,7 @@ impl Container {
         )?;
         // A percentage does not resolve while the content is measured.
         let measuring = space.ignore_own_size[1] || space.ignore_own_bounds[1];
-        let resolves = |v: LengthValue| {
-            !measuring
-                || match v {
-                    LengthValue::Calc(id) => !calc.get(id).reads_basis(),
-                    v => !v.is_percentage(),
-                }
-        };
+        let resolves = |v: LengthValue| !measuring || !v.reads_basis(calc);
         let bounded = metrics;
         for a in 0..2 {
             if space.ignore_own_bounds[a] {
@@ -235,7 +264,9 @@ impl Container {
                     inner[1 - a].and_then(|v| metrics.ratio(s, a, v + metrics.edges[1 - a]))
                 {
                     inner[a] = Some(metrics.clamp(a, v) - metrics.edges[a]);
-                    definite[a] = definite[1 - a];
+                    // A parent can fit the inline size without making the flex
+                    // basis definite. The ratio still gives items a block basis.
+                    definite[a] = a == 1 || definite[1 - a];
                     ratio_axis = Some(a);
                 } else if a == 0 && s.display == Display::Flex && !space.orthogonal_flow {
                     if let Available::Definite(offer) = space.available[a] {
@@ -282,15 +313,10 @@ impl Container {
             s.flex_direction,
             FlexDirection::RowReverse | FlexDirection::ColumnReverse
         );
-        flex_reverse[1 - main] = s.flex_wrap == FlexWrap::WrapReverse;
+        flex_reverse[1 - main] = s.flex_wrap.is_reverse();
         let reverse = [
             flex_reverse[0] ^ (s.writing.direction == Direction::Rtl),
             flex_reverse[1] ^ (s.writing.mode == WritingMode::VerticalRl),
-        ];
-        // The style table indexes gaps by the logical axis in which space is inserted.
-        let gap = [
-            used_gap(s.gap[0], inner[0].filter(|_| definite[0]), calc)?,
-            used_gap(s.gap[1], block_basis, calc)?,
         ];
         Ok(Self {
             metrics,
@@ -303,7 +329,8 @@ impl Container {
             main,
             reverse,
             flex_reverse,
-            gap,
+            // A fitted width resolves a column gap even when the flex basis is indefinite.
+            gap: gaps(s, [inner[0], block_basis], calc)?,
             writing: s.writing,
             text_orientation: s.text_orientation,
         })
@@ -378,8 +405,8 @@ impl Container {
             self.inner[1] = Some(block);
             self.block_basis = Some(block);
             self.definite[1] = true;
-            self.gap[1] = used_gap(style.gap[1], Some(block), calc)?;
         }
+        self.gap = gaps(style, self.item_basis(), calc)?;
         Ok(())
     }
     pub fn basis(&self) -> [Option<U>; 2] {

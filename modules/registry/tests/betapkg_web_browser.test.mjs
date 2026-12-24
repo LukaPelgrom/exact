@@ -1,4 +1,4 @@
-// The thirteen Beta packages' Web adapters in real browsers (LLP 1172.008 E7).
+// The Beta packages' Web adapters in real browsers (LLP 1172.008 E7).
 //
 // A loopback server serves each adapter as written, under `script-src 'self'` with no
 // `unsafe-eval`, to a page whose driver (`betapkg_web_browser/driver.mjs`) loads every adapter,
@@ -18,7 +18,7 @@ import { withStaticHandler } from "../../../web/tests/route-loading/publication-
 
 const ROOT = resolve(import.meta.dir, "../../..");
 const HERE = resolve(import.meta.dir, "betapkg_web_browser");
-const PACKAGES = ["auth-session", "background", "clipboard", "device", "keyboard", "local-auth", "local-server", "media", "notifications", "oauth", "photos", "sign-in", "webview"];
+const PACKAGES = ["auth-session", "background", "clipboard", "device", "in-app-browser", "keyboard", "local-auth", "local-server", "media", "notifications", "oauth", "photos", "sign-in", "webview"];
 const FRAME_ORIGIN = "https://frame.exact.test";
 const CSP = `default-src 'self'; script-src 'self'; connect-src 'self' blob:; frame-src ${FRAME_ORIGIN}; img-src 'self' blob:; media-src 'self' blob:`;
 const PAGE = `<!doctype html><meta charset="utf-8"><title>Beta packages</title>
@@ -192,10 +192,12 @@ for (const engine of Object.keys(ENGINES)) {
   }, 180_000);
 }
 
-const EXPECTED_CHECKS = 115;
+const EXPECTED_CHECKS = 125;
 
 /** One guard removed from a served adapter, and the check written for it. */
 const SEEDS = [
+  { tag: "browser-opener", file: "in-app-browser/web/in-app-browser.mjs", edits: [["tab.opener = null;", ""]], fails: "in-app-browser: the tab has no opener" },
+  { tag: "browser-listener", file: "in-app-browser/web/in-app-browser.mjs", edits: [['signal?.removeEventListener("abort", cancel);', ""]], fails: "in-app-browser: destroy leaves no listener or interval" },
   { tag: "oauth-state", file: "oauth/web/oauth.mjs", edits: [["if (!constantTimeEqual(returnedState, state)) {", "if (false) {"]], fails: "oauth: a callback with another state is refused before the token exchange" },
   { tag: "oauth-s256", file: "oauth/web/oauth.mjs", edits: [["return base64UrlEncode(new Uint8Array(digest));", "return base64UrlEncode(new Uint8Array(digest).reverse());"]], fails: "oauth: WebCrypto S256 challenge matches RFC 7636" },
   { tag: "auth-session-destroy", file: "auth-session/web/auth-session.mjs", edits: [['activeCleanup(makeError("SESSION_DESTROYED"', 'void (makeError("SESSION_DESTROYED"']], fails: "auth-session: destroy ends an open sheet" },
@@ -467,6 +469,81 @@ component App:
       }
       await page.close();
       expect(replies).toEqual([apple, google]);
+    });
+  } finally {
+    await browser.close();
+    rmSync(app, {recursive: true, force: true});
+  }
+}, 30000);
+
+test("published source links isolate the tab and answer when it closes", async () => {
+  const exact = tool(ROOT, "exact", ["-p", "exact-cli", "--bin", "exact"]);
+  const app = mkdtempSync(join(tmpdir(), "exact-reader-"));
+  const site = join(app, "site");
+  const browser = await suiteBrowser();
+  try {
+    writeFileSync(join(app, "app.json"), JSON.stringify({
+      app: {id: "dev.exact.reader", name: "Reader"}, packages: ["@exact/in-app-browser"],
+    }));
+    writeFileSync(join(app, "app.contract"), `use openBrowser, BrowserResult from "@exact/in-app-browser"
+component App:
+  mutation reader as shape BrowserResult
+  derive done = match reader { case some(r) => r.dismissed, case none => false }
+  action read(link: string):
+    send reader = openBrowser(url=link)
+  view:
+    column:
+      button "Invalid" press=read("file:///private")
+      button "Source" press=read("https://example.org/article")
+      text (done ? "Dismissed" : failed(reader) ? "Failed" : "Ready")
+`);
+    const result = Bun.spawnSync([exact, "--static-web", "build", app, "--out", site, "--json"]);
+    expect(result.exitCode, result.stdout.toString()).toBe(0);
+    writeFileSync(site + ".json", result.stdout);
+    await withStaticHandler(site, async origin => {
+      const page = await browser.newPage();
+      await page.context().route("https://example.org/article", route => route.fulfill({body: "Source"}));
+      await page.goto(origin);
+      // Simulate a browser that accepts popups only in the press handler.
+      await page.getByRole("button", {name: "Source"}).evaluate(button => {
+        const press = button.onclick;
+        let active = false;
+        button.onclick = event => {
+          active = event.isTrusted && navigator.userActivation.isActive;
+          try { return press.call(button, event); }
+          finally { active = false; }
+        };
+        window.open = () => {
+          window.openedFromPress = active;
+          return null;
+        };
+      });
+      await page.getByText("Source").click();
+      await page.getByText("Failed").waitFor();
+      expect(await page.evaluate(() => window.openedFromPress)).toBe(true);
+      await page.reload();
+      await page.getByText("Invalid").click();
+      await page.getByText("Failed").waitFor();
+      expect(page.context().pages()).toHaveLength(1);
+      const popup = page.waitForEvent("popup");
+      await page.getByText("Source").click();
+      const tab = await popup;
+      await tab.waitForURL("https://example.org/article");
+      expect(await tab.evaluate(() => window.opener === null)).toBe(true);
+      expect(await page.getByText("Dismissed").count()).toBe(0);
+      await tab.close();
+      await page.getByText("Dismissed").waitFor();
+      // Browsers allow closing a detached tab that returned to the app's origin.
+      await page.context().route("https://example.org/article", route =>
+        route.fulfill({status: 302, headers: {location: origin}}));
+      const next = page.waitForEvent("popup");
+      await page.getByText("Source").click();
+      const pending = await next;
+      await pending.waitForURL(origin);
+      const closed = pending.waitForEvent("close");
+      await page.reload();
+      await closed;
+      await page.close();
     });
   } finally {
     await browser.close();

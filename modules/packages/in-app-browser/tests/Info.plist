@@ -1,0 +1,7 @@
+<plist version="1.0"><dict>
+<key>CFBundleIdentifier</key><string>dev.exact.reader</string>
+<key>CFBundleExecutable</key><string>Reader</string>
+<key>CFBundleName</key><string>Reader</string><key>CFBundlePackageType</key><string>APPL</string>
+<key>CFBundleVersion</key><string>1</string><key>CFBundleShortVersionString</key><string>1.0</string>
+<key>UILaunchScreen</key><dict/><key>UIApplicationSceneManifest</key><dict><key>UIApplicationSupportsMultipleScenes</key><false/></dict>
+</dict></plist>

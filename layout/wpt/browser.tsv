@@ -172,6 +172,7 @@ css/css-flexbox/alignment/flex-align-baseline-table-001.html	pass	8	1
 css/css-flexbox/alignment/flex-align-baseline-table-002.html	pass	4	1
 css/css-flexbox/alignment/flex-align-baseline-table-003.html	pass	4	1
 css/css-flexbox/alignment/flex-content-alignment-with-abspos-001.html	pass	1	1
+css/css-flexbox/balance/balance-negative-margin-002.html	pass	4	1
 css/css-flexbox/box-sizing-min-max-sizes-001.html	pass	2	1
 css/css-flexbox/change-column-flex-width.html	pass	1	1
 css/css-flexbox/column-flex-child-with-overflow-scroll.html	pass	2	1

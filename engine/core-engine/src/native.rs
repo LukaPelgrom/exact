@@ -69,6 +69,8 @@ pub(super) struct Navigation {
     pub(super) last_pushed: BTreeSet<u64>,
     pub(super) watched_names: BTreeSet<String>,
     drawn_bars: bool,
+    /// The plan has the two or more tab routes that a native tab bar needs.
+    pub(super) tabbed: bool,
 }
 
 type NamedNodes = BTreeMap<String, BTreeSet<u32>>;
@@ -104,6 +106,7 @@ impl Navigation {
     pub fn new(plan: &Plan, drawn_bars: bool) -> Self {
         Self {
             drawn_bars,
+            tabbed: plan.routes.iter().filter(|r| r.tab).nth(1).is_some(),
             column_routes: plan
                 .route_splits
                 .iter()

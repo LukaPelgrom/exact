@@ -36,7 +36,7 @@ keywords! {
     BoxSizing { ContentBox, BorderBox };
     Position { Static, Relative, Absolute, Fixed, Sticky };
     FlexDirection { Row, RowReverse, Column, ColumnReverse };
-    FlexWrap { Nowrap, Wrap, WrapReverse };
+    FlexWrap { Nowrap, Wrap, WrapReverse, Balance, BalanceReverse };
     JustifyContent { Normal, FlexStart, FlexEnd, Start, End, Center, SpaceBetween, SpaceAround, SpaceEvenly, Stretch };
     AlignItems { Normal, Stretch, Start, End, FlexStart, FlexEnd, Center, Baseline, LastBaseline };
     AlignSelf { Auto, Normal, Stretch, Start, End, FlexStart, FlexEnd, Center, Baseline, LastBaseline };
@@ -63,6 +63,17 @@ impl FlexDirection {
         matches!(self, Self::RowReverse | Self::ColumnReverse)
     }
 }
+
+impl FlexWrap {
+    pub fn is_balanced(self) -> bool {
+        matches!(self, Self::Balance | Self::BalanceReverse)
+    }
+
+    pub fn is_reverse(self) -> bool {
+        matches!(self, Self::WrapReverse | Self::BalanceReverse)
+    }
+}
+
 impl Display {
     /// Route a child after its parent has checked eligibility for the layout path.
     #[inline]

@@ -2,6 +2,20 @@
 use super::*;
 use exact_core::layout_seam::eligibility::{BoxKind, BoxSummary};
 
+/// A dynamic mount cannot prove a fixed child count, even when its arm is empty.
+pub(super) const VARIABLE_CHILDREN: usize = usize::MAX;
+
+pub(super) fn child_counts(p: &Plan) -> Vec<usize> {
+    let mut counts = alloc::vec![0; p.nodes.len()];
+    for id in p.nodes.iter().filter_map(|n| n.parent) {
+        counts[id.0 as usize] += 1;
+    }
+    for id in crate::mount_parents(p) {
+        counts[id.0 as usize] = VARIABLE_CHILDREN;
+    }
+    counts
+}
+
 #[derive(Default, PartialEq)]
 pub(super) struct CheckedBinding {
     pub(super) rule_idx: u32,

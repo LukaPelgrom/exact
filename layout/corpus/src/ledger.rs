@@ -9,7 +9,7 @@ use crate::{
     property::{Css, Kind, Property},
     ranges::{Corpus, Set, CORPORA, PER_FAMILY},
 };
-use exact_layout::{Direction, Display, FlexDirection, FlexWrap};
+use exact_layout::{Direction, Display, FlexDirection};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fmt::Write,
@@ -158,13 +158,12 @@ pub fn strata(document: &Node) -> [bool; 7] {
         any(&|n, _| n.get(Kind::Direction) == Some(&Property::Direction(Direction::Rtl))),
         any(&|n, _| {
             matches!(n.display(), Display::Flex)
-                && n.properties.iter().any(|p| {
-                    matches!(
-                        p,
-                        Property::FlexDirection(
-                            FlexDirection::RowReverse | FlexDirection::ColumnReverse
-                        ) | Property::FlexWrap(FlexWrap::WrapReverse)
-                    )
+                && n.properties.iter().any(|p| match p {
+                    Property::FlexDirection(
+                        FlexDirection::RowReverse | FlexDirection::ColumnReverse,
+                    ) => true,
+                    Property::FlexWrap(wrap) => wrap.is_reverse(),
+                    _ => false,
                 })
         }),
     ]
