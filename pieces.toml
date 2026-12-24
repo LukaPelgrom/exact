@@ -1554,6 +1554,7 @@ grow = [
   [1, "Let empty iOS header search scroll away unless pinned. Use the sticky position and zero top inset to pin search below the title."],
   [147, "UIKit keeps the editor’s selection and composition intact when its container flattens, and Core identifies which dialog must wait for the requested blur."],
   [6, "Mac apps follow the outer corners of buttons and materials, keep motion continuous when a scale keyframe changes and include focus, navigation and paste handling only where needed."],
+  [248, "iOS apps can keep a live heading beside Back and show accessible menu sections with symbols and subtitles while macOS omits the UIKit presenter."],
 ]
 
 [[piece]]
@@ -2442,6 +2443,7 @@ grow = [
   [4, "Let empty iOS header search scroll away unless pinned. Use the sticky position and zero top inset to pin search below the title."],
   [37, "UIKit keeps the editor’s selection and composition intact when its container flattens, and Core identifies which dialog must wait for the requested blur."],
   [17, "Mac apps follow the outer corners of buttons and materials, keep motion continuous when a scale keyframe changes and include focus, navigation and paste handling only where needed."],
+  [35, "iOS apps can keep a live heading beside Back and show accessible menu sections with symbols and subtitles while macOS omits the UIKit presenter."],
 ]
 
 [[piece]]
@@ -5058,6 +5060,7 @@ grow = [
   [170, "AppKit opens the hint belonging to a control in a component, row or sheet while preserving its press action and window commands."],
   [1, "Apps can load iOS select options from data and preserve choices by value, while fixed iOS builds and hosts without changing menus refuse lists they cannot display."],
   [124, "Mac apps follow the outer corners of buttons and materials, keep motion continuous when a scale keyframe changes and include focus, navigation and paste handling only where needed."],
+  [1, "iOS apps can keep a live heading beside Back and show accessible menu sections with symbols and subtitles while macOS omits the UIKit presenter."],
 ]
 
 [[piece]]
