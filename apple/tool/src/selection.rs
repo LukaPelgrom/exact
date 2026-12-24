@@ -1140,11 +1140,6 @@ pub(crate) fn prominent_header_button(plan: &Plan) -> bool {
     in_header(plan, styled, false)
 }
 
-fn is_header(plan: &Plan, node: &NodesRow) -> bool {
-    node_props(plan, node)
-        .any(|b| b.is_prop(PropId::SemanticTag) && literal_string(plan, b.expr) == Some("header"))
-}
-
 fn bar_disabled(plan: &Plan, route: &NodesRow) -> bool {
     node_props(plan, route)
         .any(|b| b.is_prop(PropId::NavigationBar) && literal_string(plan, b.expr) == Some("none"))
