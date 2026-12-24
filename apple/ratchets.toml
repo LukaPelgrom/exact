@@ -15,7 +15,8 @@
 # One step covers UIKit element hatch hooks, retained editor/prompt restoration, and deferred test-identifier projection (LLP 1075.003.000).
 # One step covers whole-face UIKit symbol button measurement, generation-matched clearing, and its acknowledgement flush (LLP 1069.011.001).
 # One step covers UIKit scroll edges under overlays, list drags during paging, editor focus and insets, Back swipes, initial safe areas and pickers in sheets.
-applier_lines = 20500
+# One step covers leading titles beside Back, and menu sections with symbols and subtitles (LLP 1172.007 E7).
+applier_lines = 21000
 # The full Swift host also covers keyboard layout, gesture delivery and scroll reporting.
 # One step covers the share presenter and bar menus. Device product byte ceilings live in apple/ledger.toml.
 # One step covers native link context menus and their shared action reader.
