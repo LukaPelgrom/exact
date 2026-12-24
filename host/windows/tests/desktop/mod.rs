@@ -41,6 +41,62 @@ mod process;
 #[path = "../../src/win32/menu.rs"]
 mod menu;
 
+#[test]
+fn seeded_rejected_window_releases_its_class_for_the_next_tally() {
+    unsafe extern "system" fn refuse(_: HWND, _: u32, _: usize, _: isize) -> isize {
+        0 // Reject WM_NCCREATE.
+    }
+
+    let plan = contract::compile(include_str!("../tally.contract")).unwrap();
+    let name = w!("TallyWindow");
+    let title = w!("Visitors");
+    let size = (512, 384);
+    unsafe {
+        // Choose a different context from the preview's per-monitor v2.
+        let dpi = DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE;
+        let previous = SetThreadDpiAwarenessContext(dpi);
+        assert!(!previous.is_null());
+        let rejected = exact_windows::with_window_class(Some(refuse), name, title, 0, size, |_| {
+            panic!("refused window entered the pump")
+        });
+        let error = rejected.unwrap_err();
+        assert!(error.contains("CreateWindowExW"), "{error}");
+        assert!(!error.contains("(os error 0)"), "{error}");
+        let mut window = null_mut();
+        let show = |hwnd| {
+            window = hwnd;
+            assert_ne!(
+                AreDpiAwarenessContextsEqual(dpi, GetWindowDpiAwarenessContext(hwnd)),
+                0
+            );
+            let mut text = [0; 32];
+            let len = GetClassNameW(hwnd, text.as_mut_ptr(), text.len() as i32);
+            assert_eq!(
+                String::from_utf16_lossy(&text[..len as usize]),
+                "TallyWindow"
+            );
+            let len = GetWindowTextW(hwnd, text.as_mut_ptr(), text.len() as i32);
+            assert_eq!(String::from_utf16_lossy(&text[..len as usize]), "Visitors");
+            let mut rect = RECT::default();
+            assert_ne!(GetWindowRect(hwnd, &mut rect), 0);
+            assert_eq!((rect.right - rect.left, rect.bottom - rect.top), size);
+            assert_ne!(GetClientRect(hwnd, &mut rect), 0);
+            let pixels = exact_windows::client_size(hwnd).unwrap();
+            assert_eq!(pixels, (rect.right as u32, rect.bottom as u32));
+            let display = reference(&plan.encode(), "/", pixels, GetDpiForWindow(hwnd));
+            assert_eq!(display.host.text("total").as_deref(), Some("Total: 0"));
+            Err("pump stopped".to_owned())
+        };
+        let result =
+            exact_windows::with_window_class(Some(DefWindowProcW), name, title, 0, size, show);
+        assert!(!SetThreadDpiAwarenessContext(previous).is_null());
+        assert_eq!(result.unwrap_err(), "pump stopped");
+        assert_eq!(IsWindow(window), 0);
+        exact_windows::with_window_class(Some(DefWindowProcW), name, title, 0, size, |_| Ok(()))
+            .expect("the class must be reusable after a pump error");
+    }
+}
+
 #[cfg(feature = "file-picker")]
 #[test]
 fn seeded_picker_teardown_keeps_the_startup_apartment_until_window_exit() {

@@ -461,6 +461,19 @@ pub(super) fn try_patch_prev_grid(
         cold.leaf_memos,
     )?;
 
+    // A changed item can leave the baseline it shared with others in its rows.
+    let near = |c: &ItemCell| {
+        let meets = |&d: &usize| c.row_start < cells[d].row_end && cells[d].row_start < c.row_end;
+        dirty.iter().any(meets)
+    };
+    let shares = |k: usize| {
+        let align = item_alignment(s, tree.style(kids[k]), 1).0;
+        matches!(align, AlignSelf::Baseline | AlignSelf::LastBaseline)
+    };
+    if (0..kids.len()).any(|k| near(&cells[k]) && !dirty.contains(&k) && shares(k)) {
+        return None;
+    }
+
     let solvers = super::ItemSolvers::new(cold, s);
     let mut dirty_flags = [(false, false); MAX_DIRTY];
     for (k, &di) in dirty.iter().enumerate() {

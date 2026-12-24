@@ -387,6 +387,9 @@ grow = [
   [86, "Panes of a split web page keep their identity: one pane root carries the visit, cached panels follow navigation, and a selected tab draws one list."],
   [31, "A web check or build takes the TypeScript compiler, its declarations and esbuild from the pinned toolchain archive, so that neither needs tools on the PATH."],
   [41, "A menu shown as an automatic popover takes the keyboard focus from its button and closes when Tab leaves it, so that Enter never presses a control the menu covers."],
+  [24, "Keep a web context menu open through the release of its press. WebKit and Firefox hide an automatic popover on the release of the right button that opened it, just before they send `pointerup`."],
+  [79, "Size sandboxed web previews to the guest document. A message reader can set frame-sizing=\"content-height\" without letting the guest run scripts."],
+  [23, "Keep drafts with nested list rows on web routes. When an inner list shares its parent element with other outer rows, its keys can repeat in that parent."],
 ]
 
 [[piece]]
@@ -1478,9 +1481,9 @@ grow = [
   [147, "Apps can distinguish provisional text from a confirmed word on UIKit and get a build-time remedy on hosts without a completion signal."],
   [1, "Headings in a bundled or generic font are drawn on iOS at the weight they are measured with."],
   [25, "TypeScript mutations on iOS and macOS can send headers and binary bodies and read response fields within their byte limits."],
-  [167, "An iOS app can place a live title beside Back, keep it legible as text size changes and group menu actions with symbols, subtitles and accessible names."],
   [33, "An iOS app can handle or refuse a tap outside a native dialog sheet with closedby=\"any\"."],
   [455, "A header can blur the content that scrolls beneath it, strongest at its top edge and fading to nothing at its bottom; neither UIKit, Android's canvas nor CSS offers a public blur of varying radius, so each host builds one, and only for an app that names the material."],
+  [34, "On iOS and Mac, Back follows the interface direction and uses the system’s localized name or the app’s current accessibility label."],
 ]
 
 [[piece]]
@@ -1554,6 +1557,7 @@ grow = [
   [48, "Rotate an authored hinge with its safe edges and preserve unequal panes on reload (LLP 1245.000 S1)."],
   [255, "Hostless tests can inspect committed sends, compare state paths, reveal controls, drive pointer handlers and dismiss a pending browser call."],
   [212, "Design checks can compare text lines with nearby elements in one presented browser frame without drawing the text again."],
+  [137, "Hostless tests can keep a mutation pending while the app handles a second press and then deliver the original reply."],
 ]
 
 [[piece]]
@@ -2326,7 +2330,6 @@ grow = [
   [7, "IOS accepts a grouped list that fills a flex row again: its default bottom padding cannot change its width."],
   [34, "Android previews use the natural image ratio when a percentage height has no definite basis."],
   [64, "Let a desktop host opt in to checkbox state, symbol colours and sizes, dialog facts, web links and scroll spacing (LLP 1271.000 D1)."],
-  [35, "An iOS app can place a live title beside Back, keep it legible as text size changes and group menu actions with symbols, subtitles and accessible names."],
   [87, "A scrolling grid reuses unchanged thumbnail paths between replies while HTTP-only lists omit the array writer."],
   [35, "A header can blur the content that scrolls beneath it, strongest at its top edge and fading to nothing at its bottom; neither UIKit, Android's canvas nor CSS offers a public blur of varying radius, so each host builds one, and only for an app that names the material."],
 ]
@@ -3431,7 +3434,6 @@ grow = [
   [12, "Track changes to the reporting axis in the existing layout flags (LLP 1172.002 E7)."],
   [2, "Carry the host’s local list margin with the controller allocation (LLP 1263.004 D6)."],
   [7, "Android previews use the natural image ratio when a percentage height has no definite basis."],
-  [6, "An iOS app can place a live title beside Back, keep it legible as text size changes and group menu actions with symbols, subtitles and accessible names."],
 ]
 
 [[piece]]
@@ -3650,6 +3652,7 @@ grow = [
   [8, "Android follows the visible page's status bar style and draws a box's outer shadow, each linked only into an app that declares it."],
   [48, "Mark the tab list that a host with the optional controls can show as platform tabs, take the drawn one off the page there, and decide the room under the bar again with each page, scroll extent and padding (LLP 1209.005 D1)."],
   [41, "A header can blur the content that scrolls beneath it, strongest at its top edge and fading to nothing at its bottom; neither UIKit, Android's canvas nor CSS offers a public blur of varying radius, so each host builds one, and only for an app that names the material."],
+  [7, "Android content moves with the software keyboard frame by frame."],
 ]
 
 [[piece]]
@@ -3672,6 +3675,7 @@ grow = [
   [13, "Give the release wrapper and staged plan precedence in Cargo."], [42, "Bind the wrapper and handle both Cargo plan settings in 41 lines, with one line from the integrated catalogue check."], [14, "Read the Cargo plan setting from the resolved env table as JSON."], [2, "Take the app and ceiling an APK is built from, and the manifest its library is exported for."], [30, "Sign an APK only when Hello's build script admitted the plan it stages."], [2, "Enable android+relr dynamic relocation packing in android/tool/src/build.rs."], [215, "Link opt-in delivery through exact-android-hello, measure it against its own ledger row, and build it hourly, per LLP 1172.014."], [14, "Link the manifest the app's resolved module slices contribute to, per LLP 1172.008 E10."], [568, "Package the game: ExactSurfaceActivity, libexact_surface.so linked for Android, and each game's baked Vulkan bundle as an asset, signed with a development key kept outside the tree, made owner-only and never the published package, and verified from the signed package's own entries by name, storage, the Activity's class, bundle framing and the host's decode, load alignment, exports and needed libraries, badging with target API 35, and signature, per LLP 1183.014 N11, N12, N13."], [1, "Pass --cfg=exact_baked_shaders when building release libexact_surface.so (LLP 1221.000 D3.1)."], [594, "Add two-stage, race-free, non-circular verify-hybrid command and W1 tests for hybrid and embedded-world APKs (LLP 1224.000 D3)."], [16, "Hold the game's sole Activity in the display's natural orientation and refuse a signed package with missing/rotating orientation or duplicate activity/application elements, read through one manifest-tree attribute reader shared with the native-extraction check (LLP 1183.014 N7)."], [9, "Admit the local-dev origin rewrite asset in a hybrid APK only with --allow-cleartext (LLP 1224.000 D3)."], [413, "Add canonical fail-closed app.json worlds parser, gen-world-table generator, cross-world symbol isolation checks, and W1 tests (LLP 1225.001 D2)."], [85, "LLP 1226.001 D3: Android world_table and hybrid_verify support for opt-in EXASBND1 world assets"], [14, "LLP 1227 D3: wire open_aaudio_stream into generated exact-android-world-table Library::open_audio"], [1, "Name libaaudio.so among the libraries the platform provides to the game package, which links it since AAudio landed (LLP 1183.014 N13)."], [2, "LLP 1232.002 D2: refuse raw @compute and @workgroup_size WGSL markers in Android hybrid release binaries in android/tool/src/hybrid_verify.rs."], [10, "Widen Android hybrid_verify.rs WGSL markers with 10 high-specificity binding and helper tokens (LLP 1233.000 D1.6)."], [50, "Allow hybrid APK verification to fall back from Android platform TARGET_SDK to the highest installed platforms/android-N (N >= TARGET_SDK) while preserving the strict pin for Hello and game builds."], [40, "Allow bundled local image assets under assets/app_assets/ in hybrid APK verification with preserved <=16 non-image entry bound, uncompressed-size empty check, and path traversal/extension validation."], [19, "LLP 1239 D3: support [package.metadata.exact.world] capabilities = true in android/tool/src/world_table.rs."], [7, "LLP 1239 D3: dispatch vector-swarm Vulkan shader bundle verification in android/tool/src/hybrid_verify.rs."], [37, "Add gen-launch-exls CLI and hybrid_verify.rs EXLS v1 allowlist, digest verification, and P9 zero-launch enforcement (LLP 1240.002 D3)."], [7, "LLP 1244 D1: verify P9 zero-world DEX isolation for ExactWorldGlyphs in android/tool/src/hybrid_verify.rs."], [1, "Dispatch chronobounce Vulkan shader bundle verification in android/tool/src/hybrid_verify.rs."], [38, "Allow uncompressed bundled .mp4/.m4v assets under assets/app_assets/ with per-clip and total size caps and seeded tests in android/tool/src/hybrid_verify.rs (LLP 1042)."], [48, "Allow uncompressed bundled .ttf/.otf font assets and JSON-validated assets/font-stacks.json with per-file/total caps and seeded tests in android/tool/src/hybrid_verify.rs (LLP 1019)."], [8, "Require uncompressed storage for assets/app.plan and assets/font-stacks.json in verify-hybrid so JSON and EXLS plan-digest validation always run."], [24, "Unify all 5 built-in worlds in check_surface_world_isolation and switch verify-hybrid check_cleartext to a fail-closed allowlist."], [97, "Bake and verify SVG assets against the compiled plan (LLP 1115.003)."], [92, "Check plan, bytecode and Android native entry points together (LLP 1208)."], [238, "Check palette selection against the Android package and source plan (LLP 1095)."], [13, "Refuse missing project directories and unreadable or non-file app manifests in hybrid verification."],
   [2, "Verify P9 WallClockNative class and JNI export parity against exactTime() plans (LLP 1027.000.000)."],
   [18, "Stage Android URL grants and verify both sides of the selected JNI bridge (LLP 1247.000 D2)."],
+  [1, "Android content moves with the software keyboard frame by frame."],
 ]
 
 [[piece]]
@@ -4905,6 +4909,8 @@ grow = [
   [26, "An app on iPhone, iPad or the Mac can set and change a video's speed, volume and time while it plays, and Play starts from the time it asked for."],
   [209, "167 lines hand files and pictures pasted into a text field to the app's paste handler, copy them off the main thread, keep one field's pastes in order, and offer the Paste command for them."],
   [74, "Gives a Mac app that declares Japanese the standard menus in Japanese, and finds a standard menu by a fixed identifier so that a translated title never decides where a command goes."],
+  [11, "On iOS and Mac, Back follows the interface direction and uses the system’s localized name or the app’s current accessibility label."],
+  [1, "Keep Mac draft text visible across appearance changes. AppKit can refresh the session while the editor still reports its previous appearance."],
 ]
 
 [[piece]]

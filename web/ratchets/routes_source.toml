@@ -80,4 +80,5 @@
 # Session, focus, capture and receipt handling add 265 lines of browser code.
 # Address checks, publication and retained visit placement add 258 Rust lines.
 # Route tests cover template hooks, split publication and scroller selection (+310).
-lines = 5999
+# The links that can miss every route are found at publication and marked on the page (+167).
+lines = 6166

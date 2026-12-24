@@ -231,6 +231,9 @@ fn run_tests(request: &Request, build: Option<AppBuilder>, web: Option<crate::Ho
             "name": test.name, "failures": failures, "injected": hits,
             "carrier_asks": result.carrier_asks, "inputs": inputs, "checkpoint": result.checkpoint,
         });
+        if !result.held_sends.is_empty() {
+            row["held_sends"] = json!(result.held_sends);
+        }
         if let Some((span, reason)) = result.unknown {
             unknown += 1;
             let mut finding = explain(ids::VERIFY_INCOMPLETE, &reason);

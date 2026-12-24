@@ -116,14 +116,7 @@ pub(super) fn measure_leaf_cross(
     } else {
         it.target + it.edges[1]
     };
-    it.baselines.first = baseline.map(|bl| {
-        let bl = bl + it.padding.top + it.border.top;
-        // A scroll container's stays in its border box (CSS Align 3 §9.1).
-        if bl > height && tree.style(it.node).is_scroll_container() {
-            height
-        } else {
-            bl
-        }
-    });
+    let top = it.padding.top + it.border.top;
+    it.baselines.first = baseline.map(|b| leaf_baseline(tree, it.node, height, top, b));
     Some(())
 }

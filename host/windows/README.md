@@ -3158,7 +3158,9 @@ The preview does not launch an external browser or open additional windows.
 
 ## Verify the host
 
-`cargo test -p exact-windows` exercises the display without opening a window.
+`cargo test -p exact-windows` exercises the display on any build host.
+On Windows it also opens a hidden window to check that the same class
+name works after a failed creation and after a message pump error.
 On an unlocked Windows desktop, also run the following check.
 
 ```powershell

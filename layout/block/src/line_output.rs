@@ -769,7 +769,7 @@ impl LineOutput {
         let source = piece.extent_of.unwrap_or(piece.node);
         let style = ctx.tree.style(source);
         let calc = ctx.tree.calc_table();
-        let mut padding = sides(style.padding, f.metrics.inner(0), calc)?;
+        let mut padding = paddings(style, f.metrics.inner(0), calc)?;
         let mut border = style.border;
         if !piece.edges[0] {
             padding.left = Z;

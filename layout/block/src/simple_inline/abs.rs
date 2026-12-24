@@ -1,5 +1,4 @@
 //! Simple `position: absolute` child placement for the cold block fast path.
-use super::super::geometry::*;
 use super::{place_child, zero_gutter_overflow};
 #[cfg(exact_core_no_std)]
 #[allow(unused_imports)]
@@ -19,8 +18,8 @@ pub(super) fn place_simple_abs_children(
     run: (u64, bool),
     patching_list: bool,
     placed: &mut ChildList,
-    overflow: &mut LayoutRect,
-    mut scroll: Option<(&mut ScrollContent, LayoutRect)>,
+    content: &mut ScrollContent,
+    scroll_port: Option<LayoutRect>,
     ctx: &StepContext<'_>,
     cold: &mut ColdContext<'_>,
     budget: &mut Budget,
@@ -85,10 +84,10 @@ pub(super) fn place_simple_abs_children(
         let solver = cs.display.child_solver();
         let answer = (cid, child_run, in_slot);
         let item = cold.place_absolute(&containing, (ch, solver), &abs, answer, child.size);
-        if let Some((content, port)) = &mut scroll {
-            content.include_reachable(child.overflow, item.offset, *port, [false; 2]);
-        } else if has_scrollable_area(child.overflow) {
-            extend_overflow(overflow, child.overflow, item.offset);
+        if let Some(port) = scroll_port {
+            content.include_reachable(child.overflow, item.offset, port, [false; 2]);
+        } else {
+            content.include(child.overflow, item.offset);
         }
         place_child(ctx.arena, placed, patching_list, slot, item);
     }

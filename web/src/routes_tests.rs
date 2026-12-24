@@ -273,6 +273,61 @@ fn fragment_link_tracks_page_failure_messages() {
 }
 
 #[test]
+fn only_a_link_that_can_miss_every_route_selects_the_mark_for_the_browser() {
+    let opens = |more: &str, link: &str| {
+        let app = format!(
+            r#"routes nav:
+  home "/"
+  item "/items/:id: uint"
+  zero "/files/0"
+  search "/search" ?q: string
+  doc "/docs/:slug" render=build pages=["a", "b"]
+  {more}
+component App:
+  state to = "/"
+  state id = 3
+  state shown = "/items/3"
+  state listed = "/docs/a"
+  action choose(address: string):
+    to = address
+    listed = "/docs/c?page=2"
+    id = id + 1
+    shown = "/items/4#top"
+  view:
+    column:
+      Go(address="/items/3")
+      Go(address="/")
+      link "Open" href={link}
+component Go(address: string):
+  view:
+    link "Go" href=address
+"#
+        );
+        let compiled = contract::compile(&app).unwrap_or_else(|e| panic!("{link}: {e:?}"));
+        opens_unmatched(&Plan::new(&compiled))
+    };
+    let missing = [
+        "to",
+        "listed",
+        "\"/\"\n      Go(address=to)",
+        r#"(id == 3 ? "/" : `/files/${encodeRouteSegment(to)}`)"#,
+        r#"(id == 3 ? "/" : `${shown}/report.pdf`)"#,
+        r#"(id == 3 ? "/" : shown.replaceAll("items", "files"))"#,
+    ];
+    assert_eq!(missing.map(|link| opens("", link)), [true; 6]);
+    let known = [
+        r#"path("item", id)"#,
+        r#"`mailto:${to}`"#,
+        r#"path("doc", id == 3 ? "a" : "b")"#,
+        r#"path("search", q=to)"#,
+        "shown",
+        r##"(id == 3 ? "/" : (shown + "#top"))"##,
+    ];
+    assert_eq!(known.map(|link| opens("", link)), [false; 6]);
+    assert!(!opens("notfound render=build", "to"));
+}
+
+#[test]
 fn seeded_fragment_href_hook_refuses_missing_and_duplicate_names() {
     let source = include_str!("route-href.js");
     let anchor = "function routeHref(";

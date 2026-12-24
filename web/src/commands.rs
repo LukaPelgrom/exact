@@ -737,11 +737,16 @@ pub(crate) fn wire(
             script.push_str("return seek;})();\n");
         }
         if selection.popover || selection.context {
-            script.push_str(&crate::routes::select_template(
+            let popover = crate::routes::select_template(
                 include_str!("popover.js"),
                 "context",
                 selection.context,
-            ));
+            );
+            script.push_str(&if selection.context {
+                crate::events::compact_script(&popover)
+            } else {
+                popover
+            });
         }
         script.push_if(selection.range, include_str!("range-frame.js"));
         script.push_if(selection.field_command, include_str!("field-command.js"));

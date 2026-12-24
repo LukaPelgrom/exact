@@ -361,6 +361,15 @@ fn step_json(step: &Step, s: &mut String) {
             q(kind.word(), s);
             s.push_str(&format!(",\"times\":{times}"));
         }
+        Step::DeferSend { slot, .. } | Step::ReleaseSend { slot, .. } => {
+            let op = if matches!(step, Step::DeferSend { .. }) {
+                "defer-send"
+            } else {
+                "release-send"
+            };
+            s.push_str(&format!(r#"{{"op":"{op}","slot":"#));
+            q(slot, s);
+        }
         Step::PassFetch { prefix, .. } => {
             s.push_str("{\"op\":\"pass-fetch\",\"prefix\":");
             q(prefix, s);

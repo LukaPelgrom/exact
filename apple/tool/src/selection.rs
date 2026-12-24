@@ -1137,8 +1137,33 @@ pub fn navigation_chrome(plan: &Plan) -> bool {
     use PropId::{NavigationBar, NavigationScroll, ViewportFit};
     plan.router.is_some()
         && (native_property(plan, &[NavigationBar, NavigationScroll, ViewportFit])
-            || listens(plan, EventKind::Navigate))
+            || listens(plan, EventKind::Navigate)
+            || replacement_back(plan))
 }
+
+fn replacement_back(plan: &Plan) -> bool {
+    use PropId::{AccessibilityLabel, Disabled, Id, NavigationBack, TestId};
+    let replaces = |node: &NodesRow| {
+        let prop = |key| crate::admit::last_prop(plan, node, key);
+        prop(AccessibilityLabel)
+            .is_some_and(|b| literal_string(plan, b.expr).is_none_or(|s| !s.trim().is_empty()))
+            || prop(TestId).is_some_and(|b| literal_string(plan, b.expr) != Some(""))
+            || prop(Disabled).is_some_and(|b| {
+                exact_core_plan::literal_value(plan, &b) != Some(exact_plan::Value::Bool(false))
+            })
+    };
+    property_values(plan, NavigationBack).any(|code| {
+        let name = literal_string(plan, code);
+        return_if!(name == Some("") => false);
+        plan.nodes.iter().any(|node| {
+            let Some(id) = crate::admit::last_prop(plan, &node, Id) else {
+                return false;
+            };
+            name.is_none_or(|s| may_return_word(plan, &id, s)) && replaces(&node)
+        })
+    })
+}
+
 /// Whether a page can hide its navigation bar.
 pub fn hidden_bars(plan: &Plan) -> bool {
     plan.nodes.iter().any(|node| {

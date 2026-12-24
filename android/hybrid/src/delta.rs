@@ -819,7 +819,7 @@ impl Session {
                     if let Some((a, _)) = self.snapshot.row::<SnapArea>(id) {
                         buf[flags_at] |= 1 << 6;
                         push_u32(&mut buf, a.owner);
-                        buf.extend([a.x_align as u8, a.y_align as u8]);
+                        buf.extend([a.x_align as u8, a.y_align as u8, a.stop_always as u8]);
                         push_floats(&mut buf, [a.x, a.y, a.width, a.height]);
                     }
                 }

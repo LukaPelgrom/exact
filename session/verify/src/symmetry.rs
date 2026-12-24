@@ -73,7 +73,7 @@ pub fn analyze_file(
     for c in &file.components {
         params(&c.props, &mut entities);
         params(&c.injects, &mut entities);
-        for binding in c.states.iter().chain(&c.derives).chain(&c.provides) {
+        for binding in c.bindings() {
             scan.expr(&binding.expr);
         }
         for resource in &c.resources {

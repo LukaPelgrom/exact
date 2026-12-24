@@ -1,0 +1,10 @@
+check = "cargo test -p exact-session-ios --test navigation_forms"
+measured_ms = 365
+budget_ms = 800
+readings_ms = [365, 337, 349, 354, 355]
+
+gate = true
+
+paths = ["session/ios/Cargo.toml", "session/ios/src", "session/ios/tests/navigation_forms.rs", "session/ios/tests/support/navigation_forms.rs", "session/ios/tests/support/witness.rs", "apple/tool/tests/navigation_forms", "apps/navigation-forms"]
+
+reason = "Compile the copies of the app, Back and dialog fixtures that the iOS tests make by replacing exact text. Check that both journeys still run when one publication fails."

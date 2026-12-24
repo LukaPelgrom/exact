@@ -339,7 +339,9 @@ internal class ExactFieldHost(
             val absY = placement.y
             val axHidden = scene.isEffectivelyAxHidden(id)
             val cv = canvasView
-            if (!promptOnly && cv != null && scene.coveredByLaterSibling(
+            // A box that only passes over a field while the keyboard moves must not dismiss the keyboard.
+            val keep = scene.keyboardMotion.isMoving && id in bindings
+            if (!promptOnly && cv != null && !keep && scene.coveredByLaterSibling(
                     id,
                     absX,
                     absY,

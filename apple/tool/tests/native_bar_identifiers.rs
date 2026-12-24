@@ -19,6 +19,44 @@ fn repo_root() -> PathBuf {
         .unwrap()
 }
 
+#[test]
+fn a_bound_back_can_select_its_own_replacement() {
+    let selects = |id: &str, attrs: &str| {
+        let plan = contract::compile(&format!(
+            r#"routes nav:
+  home "/"
+  book "/book"
+component App:
+  state named = false
+  action previous:
+    nav = back(nav)
+  view:
+    main navigationBack="back":
+      for e in stack(nav) key=e.id:
+        column navigationKey=`${{e.id}}`:
+          header:
+            button id="{id}" press=previous {attrs}:
+              text "Library"
+            h1 "Book"
+"#
+        ))
+        .unwrap();
+        exact_apple_tool::selection::navigation_chrome(&plan)
+    };
+    assert!(!selects("back", ""));
+    assert!(!selects("back", "disabled=false"));
+    assert!(!selects("back", r#"aria-label=" ""#));
+    for attrs in [
+        r#"aria-label="Return to Library""#,
+        r#"aria-label=(named ? "Return" : "")"#,
+        r#"testId="return""#,
+        "disabled=true",
+    ] {
+        assert!(selects("back", attrs), "{attrs}");
+        assert!(!selects("other", attrs), "{attrs}");
+    }
+}
+
 struct Mutation {
     file: &'static str,
     anchor: &'static str,
@@ -121,9 +159,7 @@ fn prepare(
     }
 }
 
-// A spawned process reports its exit status for the mutations, but only a
-// foreground scene drives UIKit's animated transition to completion.
-fn hosted_bar(device: &Simulator, program: &Path, case: &str) -> std::process::Output {
+fn install_bar(device: &Simulator, program: &Path, case: &str) -> &'static str {
     let identifier = "org.exact.native-bars";
     let bundle = program.with_extension(format!("{case}.app"));
     fs::create_dir(&bundle).unwrap();
@@ -135,6 +171,7 @@ fn hosted_bar(device: &Simulator, program: &Path, case: &str) -> std::process::O
 <key>CFBundleExecutable</key><string>Bars</string>
 <key>CFBundleIdentifier</key><string>{identifier}</string>
 <key>CFBundleName</key><string>Bars</string>
+<key>CFBundleLocalizations</key><array><string>en</string><string>ja</string><string>ar</string></array>
 <key>CFBundlePackageType</key><string>APPL</string>
 <key>CFBundleVersion</key><string>1</string>
 <key>CFBundleShortVersionString</key><string>1.0</string>
@@ -151,12 +188,14 @@ fn hosted_bar(device: &Simulator, program: &Path, case: &str) -> std::process::O
         &strings(&["--force", "--sign", "-", bundle.to_str().unwrap()]),
     )
     .unwrap();
-    let install = simctl_output(
-        &["install", &device.id, bundle.to_str().unwrap()],
-        Duration::from_secs(60),
-    )
-    .unwrap();
-    assert!(install.status.success(), "{install:?}");
+    observer::install(&device.id, &bundle).unwrap();
+    identifier
+}
+
+// A spawned process reports its exit status for the mutations, but only a
+// foreground scene drives UIKit's animated transition to completion.
+fn hosted_bar(device: &Simulator, program: &Path, case: &str) -> std::process::Output {
+    let identifier = install_bar(device, program, case);
     let output = simctl_output(
         &["launch", "--console", &device.id, identifier, case],
         Duration::from_secs(60),
@@ -172,6 +211,8 @@ fn hosted_bar(device: &Simulator, program: &Path, case: &str) -> std::process::O
 
 #[path = "support/automation.rs"]
 mod automation;
+#[path = "navigation_forms/observer.rs"]
+mod observer;
 
 fn exercise(probe: Probe) {
     automation::with_simulator(probe.name, |device| check_probe(device, probe));
@@ -307,6 +348,15 @@ fn search_fonts() -> Probe {
 fn native_back_and_tab_bar_identifiers_bind_rename_clear_with_w1_seeds() {
     let (native, shared) = bar_identifiers();
     automation::with_simulator(native.name, |device| {
+        let dir = native.binaries.path();
+        install_bar(device, &dir.join(native.name), "localized");
+        observer::observe(
+            &device.id,
+            dir,
+            include_str!("navigation/BackLabel.swift"),
+            "Back label",
+        )
+        .unwrap();
         check_probe(device, native);
         check_probe(device, shared);
     });
@@ -359,6 +409,12 @@ fn bar_identifiers() -> (Probe, Probe) {
                 anchor: "backButton.accessibilityIdentifier = back.testId",
                 replacement: "if !$active { backButton.accessibilityIdentifier = back.testId }",
                 failure: "native Back item must bind authored-back; got nil",
+            },
+            Mutation {
+                file: "Chrome.swift",
+                anchor: "localizedString(forKey: \"Back\"",
+                replacement: "localizedString(forKey: $active ? \"Wrong key\" : \"Back\"",
+                failure: "native Back lost its localized name",
             },
             Mutation {
                 file: "Chrome.swift",
@@ -425,6 +481,12 @@ fn bar_identifiers() -> (Probe, Probe) {
                 anchor: "if !keep { ui.projectBackTestIdentifier(id, native: false) }",
                 replacement: "if !$active && !keep { ui.projectBackTestIdentifier(id, native: false) }",
                 failure: "root lost its former Back identifier",
+            },
+            Mutation {
+                file: "Chrome.swift",
+                anchor: "for node in touched where !gates.contains(node)",
+                replacement: "for node in touched where !$active && !gates.contains(node)",
+                failure: "Back missed the authored label",
             },
             Mutation {
                 file: "Chrome.swift",

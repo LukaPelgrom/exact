@@ -461,9 +461,30 @@ impl Graph<'_> {
                     children,
                     ..
                 } => {
-                    // Slot fills are expanded in the caller's lexical/provider scope.
-                    self.nodes(ci, children, scope, providers)?;
                     let target = self.component_ids[name.as_str()];
+                    let receiver = &self.file.components[target];
+                    if receiver.exposes.is_empty() || children.is_empty() {
+                        self.nodes(ci, children, scope, providers)?;
+                    } else {
+                        let group = self
+                            .types
+                            .component_scope(receiver, &self.types.components[target]);
+                        let mut fill = providers.clone();
+                        for b in &receiver.exposes {
+                            fill.insert(
+                                b.name.clone(),
+                                self.binding(target, &b.expr, &group, b.span),
+                            );
+                        }
+                        for child in children {
+                            let active = if matches!(child, Node::Section { .. }) {
+                                providers
+                            } else {
+                                &fill
+                            };
+                            self.nodes(ci, std::slice::from_ref(child), scope, active)?;
+                        }
+                    }
                     for (i, p) in self.file.components[target].props.iter().enumerate() {
                         let Some(id) = self.params[target][i] else {
                             continue;

@@ -833,6 +833,11 @@ pub(super) fn exercise_list_fixture(
     fixture: &str,
 ) -> tempfile::TempDir {
     let name = format!("List{case}");
+    let language = match (case, worker) {
+        ("Keys", _) | ("Navigation", false) => "ja",
+        ("Navigation", true) => "ar",
+        _ => "en",
+    };
     let compact_toolbar = worker && matches!(case, "Search" | "Regions");
     let app = tempfile::tempdir().unwrap();
     let dir = app.path();
@@ -852,7 +857,7 @@ pub(super) fn exercise_list_fixture(
     fs::write(
         dir.join("app.json"),
         serde_json::json!({
-            "lang": if case == "Keys" { "ja" } else { "en" },
+            "lang": language,
             "data": if case == "Collection" { vec!["markdown-links"] } else { vec![] },
             "app":{"name":name,"id":format!("org.example.{}",name.to_lowercase())},
             "host":{"macos":{"workerEngine":worker,"window":{"keepRunning":matches!(case, "Windows" | "RenameRetirement"), "compactToolbar":compact_toolbar}}}

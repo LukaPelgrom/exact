@@ -222,6 +222,10 @@ component App:
         prefer.clone(),
         Op::TestPointerMount(1),
         Op::TestDismissBrowser,
+        Op::TestSend {
+            slot: "saved".into(),
+            defer: true,
+        },
         Op::TestViewport(size, None, false, None, Default::default()),
     ] {
         assert_eq!(wired_verdict(&mut state, op), Verdict::AppRefused);
@@ -327,4 +331,37 @@ component App:
     let waiting = state.waiting_for_calls();
     let dismissal = wired_verdict(&mut state, Op::TestDismissBrowser);
     assert_eq!((waiting, dismissal), (true, Verdict::Dropped));
+}
+
+#[test]
+fn seeded_reopening_a_superseded_send_reuses_its_deferred_result() {
+    let (_app, mut state) = clock_fixture(
+        "send-rewind",
+        r#"component App:
+  mutation saved as shape string
+  action save:
+    send saved = writeItem("A")
+  view:
+    button("Save", press=save, testId="save")
+"#,
+    );
+    state.enable_test_work(&Default::default());
+    state.test_send("saved".into(), true).unwrap();
+    let press = |state: &mut State<CapturedEngine>| {
+        let node = state.test_node("save").unwrap();
+        assert_eq!(
+            wired_verdict(state, Op::Input(Event::Press { node })),
+            Verdict::Accepted
+        );
+        state.take_asked().pop().unwrap()
+    };
+    let first = press(&mut state);
+    let reply = Reply::Called(Ok(exact_plan::Value::str("A").to_bytes()));
+    assert!(!state.called(first.epoch, first.ticket, reply.clone()));
+    let before = state.checkpoint();
+    press(&mut state);
+    state.handle(Op::Reopen(before)).unwrap();
+    let restored = state.take_asked().pop().expect("restore the first call");
+    assert_eq!(restored.ticket, first.ticket);
+    assert_eq!(restored.saved, Some(reply));
 }

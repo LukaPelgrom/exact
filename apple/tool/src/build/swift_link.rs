@@ -1166,7 +1166,6 @@ fn link_and_finalize(
     let mut opts = publication::plist_options(
         ctx.identifier,
         &names.product,
-        ctx.hooks.images,
         !ctx.app_worlds.is_empty(),
         ctx.multiple_scenes,
         ctx.hooks.app_fonts.clone(),

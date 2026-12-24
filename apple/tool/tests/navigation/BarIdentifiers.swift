@@ -5,6 +5,7 @@ enum SceneTable: UInt32 {
   case chrome = 1
   case chromeitem = 2
   case node = 6
+  case label = 7
   case covered = 3
   case tabbar = 4
   case tabbaritem = 5
@@ -16,6 +17,8 @@ enum SceneRole: UInt32 {
   case list, listitem, group
 }
 enum SceneKind: UInt32 { case button, field }
+
+struct ExactSceneLabel {}
 
 struct ExactSceneEntry {
   var visit: UInt64
@@ -125,6 +128,8 @@ func stringBytes(_ read: (UnsafeMutablePointer<Int>) -> UnsafePointer<UInt8>?) -
 final class Snapshot {
   var entries: [ExactSceneEntry] = []
   func text(_ id: UInt32) -> String { "" }
+  var labels: [UInt32: String] = [:]
+  func name(_ id: UInt32) -> String { labels[id] ?? "Inbox" }
   let store = TextStore()
   var raw: UnsafeMutableRawPointer { Unmanaged.passUnretained(store).toOpaque() }
   var chromes: [UInt32: ExactSceneChrome] = [:]
@@ -141,6 +146,7 @@ final class Snapshot {
     case .chrome: return chromes[id] as? T
     case .chromeitem: return chromeItems[id] as? T
     case .node: return node(id) as? T
+    case .label: return labels[id].map { _ in ExactSceneLabel() } as? T
     case .covered: return covered[id] as? T
     case .tabbar: return tabBars[id] as? T
     case .tabbaritem: return tabBarItems[id] as? T
@@ -541,6 +547,30 @@ enum Main {
 
     // The applier mounts both bars before it receives the identifier table.
     session.applyNavigationChrome(changed: true, coverage: [])
+    if CommandLine.arguments.contains("hosted-label") {
+      window.rootViewController = nav
+      window.overrideUserInterfaceStyle = .light
+      detailVC.view.backgroundColor = .white
+      let change = UIButton(type: .system)
+      change.frame = CGRect(x: 40, y: 200, width: 160, height: 44)
+      change.setTitle("Change", for: .normal)
+      change.addAction(
+        UIAction { _ in
+          if session.testIdentifiers.names[30] == nil {
+            session.testIdentifiers.names[30] = (1, "authored-back")
+            session.updateTestIdentifier(30)
+          } else if snap.labels[30] == nil {
+            snap.labels[30] = "Return to Library"
+            session.applyNavigationChrome(changed: false, coverage: [], touched: [30])
+          } else {
+            snap.labels[30] = " "
+            session.testIdentifiers.names[30] = nil
+            session.updateTestIdentifier(30)
+          }
+        }, for: .touchUpInside)
+      detailVC.view.addSubview(change)
+      return
+    }
     session.syncTabBarHost()
     nav.view.layoutIfNeeded()
 
@@ -564,8 +594,10 @@ enum Main {
       "native Back item must bind authored-back; got \(String(describing: initialBackItem?.accessibilityIdentifier))"
     )
     check(
-      initialBackItem?.accessibilityLabel == "Back",
-      "native Back item must preserve Back label; got \(String(describing: initialBackItem?.accessibilityLabel))"
+      initialBackItem?.accessibilityLabel
+        == Bundle(for: UINavigationBar.self)
+        .localizedString(forKey: "Back", value: nil, table: nil),
+      "native Back lost its localized name"
     )
     check(initialBackItem?.image != nil, "guarded Back must show its chevron")
     check(
@@ -674,6 +706,21 @@ enum Main {
     )
     check(
       detailVC.navigationItem.backAction != nil, "clearing the identifier must restore the guard")
+    for name in ["Return to Library", "Return home", " \t\n", "Return home", ""] {
+      snap.labels[30] = name
+      session.applyNavigationChrome(changed: false, coverage: [], touched: [30])
+      let item = detailVC.navigationItem
+      if name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+        check(
+          !item.hidesBackButton && item.leftBarButtonItem == nil && item.backAction != nil,
+          "blank label kept custom Back")
+      } else {
+        check(
+          item.leftBarButtonItems?.count == 1 && item.leftBarButtonItem?.accessibilityLabel == name
+            && item.hidesBackButton && item.backAction == nil, "Back missed the authored label")
+      }
+    }
+    snap.labels[30] = nil
     session.stackReads = 0
     snap.nodes[30]?.flags = SceneFlag.disabled
     session.applyNavigationChrome(changed: false, coverage: [], gates: [30])

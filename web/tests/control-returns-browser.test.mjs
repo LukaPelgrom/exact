@@ -5,6 +5,7 @@ import {tmpdir} from 'node:os';
 import {join, resolve} from 'node:path';
 import {suiteBrowser} from '../../tools/browser/launch.mjs';
 import {tool} from '../../tools/browser/paths.mjs';
+import {contextMenu, staysOpen, staysOpenInShadow} from './support/context-menu.mjs';
 
 const exact = process.env.EXACT_BIN === undefined
   ? tool(resolve(import.meta.dir, '../..'), 'exact', ['-p', 'exact-cli', '--bin', 'exact'])
@@ -90,7 +91,7 @@ beforeAll(async () => {
     const file = publications.get(url.pathname);
     if (!file) return new Response(null, {status:404});
     const body = activeMutate ? activeMutate(readFileSync(file, 'utf8')) : Bun.file(file);
-    return new Response(body, {headers:{'content-type':'text/html'}});
+    return new Response(body, {headers:{'content-type':file.endsWith('.js') ? 'text/javascript' : 'text/html'}});
   }});
   chromium = await suiteBrowser('chromium', {needs:['bfcache'], ignoreDefaultArgs:['--disable-back-forward-cache']});
   firefox = await suiteBrowser('firefox', process.env.FIREFOX_BIN ? {executablePath:process.env.FIREFOX_BIN} : {});
@@ -103,14 +104,14 @@ afterAll(async () => {
   server?.stop(true);
   if (root) rmSync(root, {recursive:true, force:true});
 });
-function publish(name, mode, source) {
+function publish(name, mode, source, ...options) {
   const app = join(root, name + '-' + mode);
   const out = join(app, 'site');
   if (!publications.has('/' + name + '-' + mode)) {
     mkdirSync(app);
     writeFileSync(join(app, 'app.json'), config);
     writeFileSync(join(app, 'app.contract'), source);
-    const build = spawnSync(exact, ['--static-web','build',app,'--out',out,'--json',...(mode === 'development' ? ['--dev'] : [])], {encoding:'utf8'});
+    const build = spawnSync(exact, ['--static-web','build',app,'--out',out,'--json',...options,...(mode === 'development' ? ['--dev'] : [])], {encoding:'utf8'});
     expect(build.status, build.stdout + build.stderr).toBe(0);
     publications.set('/' + name + '-' + mode, join(out, 'index.html'));
     const built = JSON.parse(build.stdout);
@@ -186,7 +187,23 @@ async function replace(page, letters) {
 async function compose(cdp, value) {
   await cdp.send('Input.imeSetComposition', {text:value,selectionStart:value.length,selectionEnd:value.length});
 }
+if (process.platform !== 'win32') for (const engine of browserEngines) test(`0 embed ${engine} a context menu stays open without a focus event`, async () => {
+  const {url} = publish('context-embed', 'release', contextMenu, '--embed');
+  const app = join(root, 'context-embed-release');
+  writeFileSync(join(app, 'host.html'), '<div id=host></div><script type=module>import {mount} from "/context-embed.js"; mount(document.getElementById("host"), {});</script>');
+  publications.set('/context-embed.js', join(app, 'site/index.js'));
+  publications.set('/context-embed-release', join(app, 'host.html'));
+  await drive(engineBrowser(engine), {url}, page => staysOpenInShadow(page, engine));
+}, 30000);
 for (const mode of ['release','development']) {
+  // Windows opens a context menu on the release, so nothing there can close it.
+  if (process.platform !== 'win32') for (const engine of browserEngines) test(`0 ${mode} ${engine} a context menu stays open through the release that follows it`, async () => {
+    const published = publish('context', mode, contextMenu);
+    const script = readFileSync(publications.get('/context-' + mode), 'utf8');
+    expect(script).toContain('function contextPopover');
+    expect(script).not.toContain('// WebKit and Firefox');
+    await drive(engineBrowser(engine), published, page => staysOpen(page, engine));
+  }, 30000);
   test(`1 ${mode} key wiring crosses the control classes`, async () => {
     const failures = [];
     for (const [kind, sibling] of [

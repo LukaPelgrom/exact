@@ -544,10 +544,7 @@ fn grid_style_edit_matches_a_fresh_solve_and_refusal_preserves_the_old_fragment(
 
     assert_eq!(
         job.write(move |tree| {
-            tree.set_style(
-                root,
-                repeated_positioned_grid(MAX_GRID_TRACKS + 1, Some(false)),
-            )
+            tree.set_style(root, repeated_positioned_grid(MAX_GRID_TRACKS + 1, None))
         }),
         WriteDisposition::Applied
     );

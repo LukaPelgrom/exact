@@ -635,6 +635,45 @@ component Section(title: string):
       children
 ```
 
+### Let a group own the selection
+
+Use a `slot:` block when the caller arranges the items and the group keeps their state. The group lists the values and actions it shares. Each item asks for them by name in `inject:`. Two groups on the same screen keep separate selections.
+
+```contract
+component App:
+  view:
+    ToggleGroup(label="Formatting"):
+      ToggleItem(value="bold", label="Bold")
+      ToggleItem(value="italic", label="Italic")
+
+component ToggleGroup(label: string):
+  state current = "bold"
+  action select(v: string):
+    current = v
+  slot:
+    groupValue = current
+    groupSelect = select
+  view:
+    row(role="group", aria-label=label):
+      children
+
+component ToggleItem(value: string, label: string):
+  inject:
+    groupValue: string
+    groupSelect: action(string)
+  derive on = groupValue == value
+  view:
+    button(label, aria-pressed=on, press=groupSelect(value))
+```
+
+The bindings reach only matching injects in the content drawn by `children`. Other names come from the caller as usual. A `provide:` in the group serves the group's own view. If the caller or another component's slot already supplies a name, rename the binding and the matching inject. Inside nested groups of the same component, items use the nearest group.
+
+### Copy components into an app
+
+A registry can supply source files, the design tokens they read and the data words they use. To keep the example in the app, move both child components to `ui/toggles.contract` and start `app.contract` with `use ToggleGroup, ToggleItem from "./ui/toggles.contract"`.
+
+Merge the tokens and their dependencies into [the app's design](forma.md#bring-in-a-css-theme). Keep `aria-pressed` for the button's accessible state. If another tool reads `data-state`, add `state` to the `data` array in `app.json` and write `data-state=(on ? "on" : "off")` on the button. Run `exact check <host>` for each target.
+
 ## Routes and overlays
 
 A screen that a person moves to is a route. `routes` gives each screen a name and a path, and the router value it declares (`nav` here) is the app's navigation state. Routes give the web its Back button and a URL for each screen, iOS its navigation bar, Back button and edge swipe, macOS its toolbar Back navigation, and Android predictive Back.

@@ -139,30 +139,25 @@ extension GestureSessionHost {
     let previous = CATransaction.disableActions()
     CATransaction.setDisableActions(true)
     defer { CATransaction.setDisableActions(previous) }
-    if lifted {
+    if !lifted || preview.row != nodes[0] { preview.clear() }
+    if lifted && preview.overlay == nil {
       let rect = CGRect(x: v[0], y: v[1], width: v[2], height: v[3])
-      if preview.overlay == nil || preview.row != nodes[0] {
-        preview.clear()
-        if let layer = reorderImage(UInt32(nodes[0]), rect.size, in: sv) {
-          layer.zPosition = 10_000
-          layer.bounds = CGRect(origin: .zero, size: rect.size)
-          layer.position = CGPoint(x: rect.midX, y: rect.midY)
-          layer.shadowOffset = CGSize(width: 0, height: 6)
-          layer.shadowPath = CGPath(rect: layer.bounds, transform: nil)
-          sv.reorderRoot?.addSublayer(layer)
-          preview.overlay = layer
-          preview.row = nodes[0]
-        }
+      if let layer = reorderImage(UInt32(nodes[0]), rect.size, in: sv) {
+        layer.zPosition = 10_000
+        layer.frame = rect
+        layer.shadowOffset = CGSize(width: 0, height: 6)
+        layer.shadowPath = CGPath(rect: layer.bounds, transform: nil)
+        sv.reorderRoot(forList: UInt32(nodes[1]))?.addSublayer(layer)
+        preview.overlay = layer
+        preview.row = nodes[0]
       }
-      if let layer = preview.overlay {
-        layer.setAffineTransform(
-          CGAffineTransform(translationX: v[4], y: v[5]).scaledBy(x: v[6], y: v[6]))
-        layer.opacity = Float(min(1, max(0, v[8])))
-        layer.shadowOpacity = Float(0.22 * v[7])
-        layer.shadowRadius = 12 * v[7]
-      }
-    } else {
-      preview.clear()
+    }
+    if let layer = preview.overlay {
+      layer.setAffineTransform(
+        CGAffineTransform(translationX: v[4], y: v[5]).scaledBy(x: v[6], y: v[6]))
+      layer.opacity = Float(min(1, max(0, v[8])))
+      layer.shadowOpacity = Float(0.22 * v[7])
+      layer.shadowRadius = 12 * v[7]
     }
     var offsets: [UInt32: Double] = [:]
     let active = withUnsafeMutablePointer(to: &offsets) { ptr in

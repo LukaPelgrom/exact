@@ -68,6 +68,7 @@ impl Parser<'_> {
             injects: Vec::new(),
             provides: Vec::new(),
             slot: has_inline_slots,
+            exposes: Vec::new(),
             states: Vec::new(),
             persist: Vec::new(),
             derives: Vec::new(),
@@ -216,9 +217,28 @@ impl Parser<'_> {
                         }
                         // @ref LLP 1035.005.000 D9 — one binding per line; a
                         // bare name provides the in-scope value of that name.
-                        "provide" => {
+                        "provide" | "slot" => {
+                            let slot = w == "slot";
                             self.bump();
-                            let mut provides = Vec::new();
+                            if slot {
+                                c.slot = true;
+                                if matches!(self.peek_kind(), TokenKind::Ident(_)) {
+                                    let (name, _) = self.ident()?;
+                                    self.names.vnext_mut().declare_slot(&c.name, name, false);
+                                    self.newline()?;
+                                    continue;
+                                }
+                                if !self.at_punct(":") && !matches!(self.peek2(), TokenKind::Indent)
+                                {
+                                    self.newline()?;
+                                    continue;
+                                }
+                            }
+                            let bindings = if slot {
+                                &mut c.exposes
+                            } else {
+                                &mut c.provides
+                            };
                             let mut names = std::collections::HashMap::new();
                             for b in self.block_or_brace(|p| {
                                 let start = p.pos;
@@ -236,18 +256,8 @@ impl Parser<'_> {
                                 if let Some(first) = names.insert(b.name.clone(), b.span) {
                                     return duplicate("provided name", &b.name, b.span, first);
                                 }
-                                provides.push(b);
+                                bindings.push(b);
                             }
-                            c.provides = provides;
-                        }
-                        "slot" => {
-                            self.bump();
-                            if matches!(self.peek_kind(), TokenKind::Ident(_)) {
-                                let (sname, _) = self.ident()?;
-                                self.names.vnext_mut().declare_slot(&c.name, sname, false);
-                            }
-                            self.newline()?;
-                            c.slot = true;
                         }
                         "in" => self.parse_directional_member(&mut c, "in")?,
                         "in-out" => self.parse_directional_member(&mut c, "in-out")?,

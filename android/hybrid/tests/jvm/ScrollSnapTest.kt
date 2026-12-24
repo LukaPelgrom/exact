@@ -31,7 +31,7 @@ internal fun testScrollSnap() {
     metadata()
     repeat(3) { i ->
         geometry(i + 2, 1, i * 240f, 64)
-        buf.putInt(1).put(1).put(0).putFloat(i * 240f).putFloat(0f).putFloat(240f).putFloat(120f)
+        buf.putInt(1).put(1).put(0).put(0).putFloat(i * 240f).putFloat(0f).putFloat(240f).putFloat(120f)
         metadata()
     }
     applyDelta()
@@ -51,6 +51,43 @@ internal fun testScrollSnap() {
     release(940, 1200f, 1350)
     release(675, 0f, 675)
     check(scene.snapTarget(rail, false, 70f) == 70f)
+
+    fun stop(id: Int, always: Int) {
+        val x = (id - 2) * 240f
+        val row = ByteBuffer.allocate(23).order(ByteOrder.LITTLE_ENDIAN)
+        row.putInt(1).put(1).put(0).put(always.toByte()).putFloat(x).putFloat(0f).putFloat(240f).putFloat(120f)
+        row.flip()
+        scene.readSnap(id, 64, row)
+    }
+    fun drag(from: Int, px: Int, velocity: Float, expected: Int) {
+        scene.cancelSnapSettle()
+        rail.moveScroll(from / density, 32f)
+        scene.beginSnap(rail, true, scroller, density)
+        release(px, velocity, expected)
+    }
+    drag(0, 100, 8000f, 1350) // `normal` lets a fast fling pass a card.
+    stop(3, 1)
+    drag(0, 100, 8000f, 675)
+    drag(1350, 1250, -8000f, 675)
+    drag(675, 775, 8000f, 1350) // The card the drag leaves does not stop it.
+    drag(674, 775, 8000f, 1350) // Nor when a pixel's rounding left it just short.
+    drag(673, 775, 8000f, 675) // Two display pixels are outside the rounding allowance.
+    fun interrupt(offset: Int, expected: Int) {
+        rail.moveScroll(offset / density, 32f)
+        scroller.startScroll(400, 90, scroller.finalX - 400, 0)
+        scene.beginSnap(rail, true, scroller, density)
+        release(450, 8000f, expected)
+    }
+    drag(0, 100, 8000f, 675)
+    interrupt(400, 1350)
+    drag(0, 100, 2300f, 675) // The fling lands exactly on the stop without a correction.
+    interrupt(400, 1350)
+    drag(0, 100, 8000f, 675)
+    interrupt(0, 675) // The app moved the strip.
+    // Start at the middle card and drag back before flinging forward past it.
+    drag(675, 300, 8000f, 1350)
+    interrupt(400, 675) // A fling toward a normal card can still be stopped at the middle card.
+    stop(3, 0)
     rail.moveScroll(120f, 32f)
     check(scroller.releaseScroll(scene, rail, true, 0f, 140, density))
     check(scroller.finalX == 0) // Exact tie at half a pixel.
@@ -70,9 +107,9 @@ internal fun testScrollSnap() {
     buf.put(2).put(0).putFloat(10f).putFloat(0f).putFloat(20f).putFloat(0f)
     buf.flip()
     scene.readSnap(1, 32, buf)
-    fun area(owner: Int, align: Int, height: Float) {
+    fun area(owner: Int, align: Int, height: Float, stop: Byte = 0) {
         buf.clear()
-        buf.putInt(owner).put(0).put(align.toByte()).putFloat(0f).putFloat(200f).putFloat(20f).putFloat(height)
+        buf.putInt(owner).put(0).put(align.toByte()).put(stop).putFloat(0f).putFloat(200f).putFloat(20f).putFloat(height)
         buf.flip()
         scene.readSnap(2, 64, buf)
     }
@@ -86,6 +123,22 @@ internal fun testScrollSnap() {
     area(1, 1, 150f)
     check(scene.snapTarget(rail, false, 210f) == 210f)
     check(scene.snapTarget(rail, false, 260f) == 250f)
+    area(1, 1, 30f, 1)
+    rail.moveScroll(12f, 190f)
+    scene.beginSnap(rail, false, scroller, 1f)
+    rail.moveScroll(12f, 100f)
+    check(scroller.releaseScroll(scene, rail, false, 800f, 50, 1f))
+    check(scroller.finalY == 300) // Outside proximity, the native fling continues.
+    scroller.startScroll(12, 130, 0, 170)
+    rail.moveScroll(12f, 130f)
+    scene.beginSnap(rail, false, scroller, 1f)
+    requireHybridEquals(140f, scene.snapTarget(rail, false, 140f), "slow drag after a free fling")
+    area(1, 1, 150f, 1)
+    scene.beginSnap(rail, false, scroller, 1f)
+    check(scene.snapTarget(rail, false, 300f) == 190f)
+    rail.moveScroll(12f, 300f)
+    scene.beginSnap(rail, false, scroller, 1f)
+    check(scene.snapTarget(rail, false, 100f) == 250f)
     area(4, 1, 150f)
     check(scene.snapTarget(rail, false, 260f) == 260f)
 }

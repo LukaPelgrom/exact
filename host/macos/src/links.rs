@@ -767,7 +767,7 @@ func matchesMacFieldView(_ view: NSView, multiline: Bool, hints: MacFieldHints?)
   draft.changeOnly = policy && node.flags & SceneFlag.fieldInput == 0
   let ts: ExactSceneTextStyle? = snapshot.row(id, .textstyle)
   let font = fonts.textFont(host, snapshot, id, ts, ts.map(snapshotTextStyleExtra))
-  let dark = view.superview != nil ? macViewIsDark(view) : host.isDarkAppearance
+  let dark = macAppearanceScope(view).map(macAppearanceIsDark) ?? host.isDarkAppearance
   let ink: ExactSceneTextColour? = snapshot.row(id, .textcolour)
   let color = ink.map { packedNSColor(dark ? $0.dark : $0.light) } ?? .labelColor
   let hints = snapshotFieldHints(snapshot, id)
@@ -803,7 +803,7 @@ func matchesMacFieldView(_ view: NSView, multiline: Bool, hints: MacFieldHints?)
     if macFieldSettled(host, node) { area.applyControlledValue(snapshot.text(id)) }
     if area.alignment != alignment { area.alignment = alignment }
     areaScroll.writingSettings = MacWritingSettings(hints)
-    area.applyPlaceholder(hints?.placeholder ?? "", colour: phColor)
+    area.applyPlaceholder(hints?.placeholder ?? "", colour: phColor, dark: dark)
 "#,
         optional(selected.growing_textarea, "    if hints?.contentSizing == 1 { area.applyGrowingEditor(ts) }\n"),
         r#"  }

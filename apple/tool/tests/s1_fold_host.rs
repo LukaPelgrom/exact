@@ -1247,7 +1247,7 @@ fn fold_host_and_viewport_verify_regions_segments_and_w1_seeds_on_simulator_1245
     );
     let anim = include_str!("navigation/FoldLayoutAnimation.swift");
     let (geometry, _) = include_str!("../../motion/ReorderGesture.swift")
-        .split_once("@MainActor\nprivate func reorderLiftRect")
+        .split_once("@MainActor\nclass ReorderGrip")
         .unwrap();
 
     let tmp = tempfile::tempdir().unwrap();

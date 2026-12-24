@@ -541,6 +541,7 @@ fn split_tx(
         "regionRegisterMutations",
         "act",
         "routeHref",
+        "routeLink",
         "routeMove",
         "routePaint",
         "routeRevision",

@@ -151,7 +151,7 @@ pub(crate) fn check_root(
     });
     let root = &file.components[0];
     uses::walk_uses(&root.view, &scope, types, file, &index, true, sink);
-    for b in &root.provides {
+    for b in root.provider_bindings() {
         sink.keep(infer(&b.expr, &scope, &types.shapes));
     }
     sink.keep_unit(check_injects(

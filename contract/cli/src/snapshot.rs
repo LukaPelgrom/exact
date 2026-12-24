@@ -145,7 +145,7 @@ fn check(file: &File, styles: &HashSet<String>) -> Result<(), Vec<CompileError>>
         if !c.mutations.is_empty() || !c.sequences.is_empty() || !c.persist.is_empty() {
             errors.push(refusal("snapshot-effect", "a snapshot render is read-only; move mutations, sequences and persisted writes into the refresh function", c.span));
         }
-        for b in c.states.iter().chain(&c.derives).chain(&c.provides) {
+        for b in c.bindings() {
             if b.name == PROPS_SLOT || b.name == STATE_SLOT || b.name == CONFIGURATION_SLOT {
                 errors.push(refusal(
                     "snapshot-props-name",

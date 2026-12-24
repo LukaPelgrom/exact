@@ -98,6 +98,7 @@ private struct ChromeBarItemKey: Equatable {
 private struct ChromeBackKey: Equatable {
   let id: UInt32
   let testId: String?
+  let label: String?
   let disabled: Bool
 }
 
@@ -542,8 +543,12 @@ extension SessionView {
       {
         let identifier = barIdentifier(testIdentifier(backNode))
         let disabled = node.flags & SceneFlag.disabled != 0
-        if disabled || identifier != nil {
-          backKey = ChromeBackKey(id: backNode, testId: identifier, disabled: disabled)
+        let explicit: ExactSceneLabel? = s.row(backNode, .label)
+        let name = explicit == nil ? "" : s.name(backNode)
+        let label = name.allSatisfy(\.isWhitespace) ? nil : name
+        if disabled || identifier != nil || label != nil {
+          backKey = ChromeBackKey(
+            id: backNode, testId: identifier, label: label, disabled: disabled)
         }
       }
     #endif
@@ -661,7 +666,9 @@ extension SessionView {
         }
       }
       backButton.isEnabled = !back.disabled
-      backButton.accessibilityLabel = "Back"
+      backButton.accessibilityLabel =
+        back.label
+        ?? Bundle(for: UINavigationBar.self).localizedString(forKey: "Back", value: nil, table: nil)
       backButton.accessibilityIdentifier = back.testId
       leftItems.append(backButton)
     }
@@ -850,11 +857,15 @@ extension SessionView {
       #endif
       refreshChromeBadges(self, touched, ancestors)
     }
-    if !changed, !gates.isEmpty, let back = ChromeBarCache.attached(to: self)?.backByNode {
-      for node in gates {
-        guard let binding = back[node], !itemRoutes.contains(binding.routeNode) else { continue }
+    if !changed, !gates.isEmpty || !touched.isEmpty,
+      let back = ChromeBarCache.attached(to: self)?.backByNode, !back.isEmpty
+    {
+      func refreshBack(_ node: UInt32) {
+        guard let binding = back[node], !itemRoutes.contains(binding.routeNode) else { return }
         refreshBarItems(binding.controller, binding.routeNode, s)
       }
+      for node in gates { refreshBack(node) }
+      for node in touched where !gates.contains(node) { refreshBack(node) }
     }
     if changed {
       ChromeBarCache.attached(to: self)?.titles.values.forEach { $0.projected = false }

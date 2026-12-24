@@ -316,7 +316,6 @@ impl ProductNames {
 pub(super) fn plist_options(
     identifier: &str,
     name: &str,
-    images: bool,
     high_refresh: bool,
     multiple_scenes: bool,
     app_fonts: Vec<String>,
@@ -324,15 +323,11 @@ pub(super) fn plist_options(
 ) -> Result<exact_apple_stamp::plist::PlistOptions> {
     let mut opts = exact_apple_stamp::plist::PlistOptions::minimal(identifier, name);
     opts.url_schemes = vec![app_url_scheme(identifier), "exact3".into()];
-    opts.allows_local_networking = images;
     opts.high_refresh = high_refresh;
     opts.multiple_scenes = multiple_scenes;
     opts.app_fonts = app_fonts;
-    opts.with_app_preferences(manifest)
-        .with_url_schemes(manifest)
-        .with_open_url_schemes(manifest)
-        .with_background_tasks(manifest)
-        .map_err(|e| e.to_string().into())
+    opts.with_manifest(manifest)
+        .map_err(|error| Failure::check(error.message))
 }
 
 pub(super) fn worlds(

@@ -649,6 +649,19 @@ component Label:
   view:
     text text color=accent
 ---
+== syntax-slot-name-taken
+component App:
+  provide:
+    tone = "light"
+  view:
+    Group():
+      text "Item"
+component Group:
+  slot:
+    tone = "dark"
+  view:
+    children
+---
 == type-unknown-name
 # An arm that can never show is still checked.
 component App

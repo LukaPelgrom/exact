@@ -1238,3 +1238,20 @@ fn image_sizing_can_become_automatic() {
         );
     }
 }
+
+#[test]
+fn only_a_field_selects_keyboard_motion() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = crate::workspace().unwrap().join(android::KOTLIN);
+    for (body, moves) in [
+        (r#"text "Hello""#, false),
+        (r#"input value="" aria-label="Name""#, true),
+    ] {
+        let sources = Features::for_plan(&hello_plan(dir.path(), body))
+            .kotlin_sources(&root, dir.path())
+            .unwrap();
+        let has = |name: &str| sources.iter().any(|p| p.ends_with(name));
+        assert_eq!(has("KeyboardMotionStub.kt"), !moves);
+        assert_eq!(has("keyboard/KeyboardMotion.kt"), moves);
+    }
+}

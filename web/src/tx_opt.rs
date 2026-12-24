@@ -501,6 +501,8 @@ pub(crate) fn defer_nav_eligible(
         && plan.route_guards.is_empty()
         && plan.redirects.is_empty()
         && plan.query_params.is_empty()
+        // A link that changes on the page needs the codec to tell whether a route matches it.
+        && !crate::routes::opens_unmatched(plan)
         // The scroll boxes of the pages it keeps register with the router as they mount.
         && !route_scroll::enabled(plan)
         // A measured band retries restoration before the first navigation.

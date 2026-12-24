@@ -62,6 +62,7 @@ pub fn assert_route_source(limits: &toml::Value) {
         "route-dev.js",
         "route-links.js",
         "route-href.js",
+        "route-link.js",
         "route_scroll.rs",
         "route-retained-scroll.js",
         "visit_writes.rs",

@@ -366,6 +366,24 @@ fn overflow_shows_once_its_container_is_shorter() {
     }
 }
 
+/// An item that no longer aligns by its baseline gives the other one in its row its place back,
+/// at the top of the row in Chromium.
+#[test]
+fn an_item_moves_back_when_no_other_shares_its_baseline() {
+    let mut container = grid(Display::Grid, 2);
+    container.align_items = AlignItems::Baseline;
+    let tall = sized(LengthValue::Auto, px(10.));
+    let mut stretched = tall.clone();
+    stretched.align_self = AlignSelf::Stretch;
+    // Their heights tell a later layout where the row above ends.
+    let below = sized(LengthValue::Auto, LengthValue::Percent(1.));
+    let items = [style(Display::Block), tall, below.clone(), below];
+    assert_fresh(
+        node(container, items.map(|s| node(s, vec![])).into()),
+        &[Edit::Style(2, stretched)],
+    );
+}
+
 #[test]
 fn a_grid_held_at_its_maximum_height_sizes_its_rows_for_it() {
     let mut limited = grid(Display::Grid, 1);
@@ -1431,6 +1449,22 @@ fn a_text_that_gets_a_height_shows_all_its_lines() {
     assert_fresh(
         node(flex(FlexDirection::Row), vec![inner]),
         &[Edit::Style(3, edited)],
+    );
+}
+
+/// A word 1/64px wider than its box fits, whether the text is measured or remembered.
+#[test]
+fn a_line_that_fits_by_a_unit_reaches_no_further_after_an_edit() {
+    let narrow = LengthValue::Px(40. - 1. / 64.);
+    let lines = text(sized(LengthValue::Percent(1.), LengthValue::Auto), 5);
+    let mut row = flex(FlexDirection::Row);
+    row.size = [narrow, px(20.)];
+    assert_fresh(
+        node(
+            style(Display::Block),
+            vec![node(sized(narrow, LengthValue::Auto), vec![lines])],
+        ),
+        &[Edit::Style(1, row)],
     );
 }
 

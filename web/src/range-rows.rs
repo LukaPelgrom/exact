@@ -37,6 +37,11 @@ pub(crate) fn each_runtime(plan: &Plan, source: &str, flat: bool) -> Checked<Str
         let named = "return emit(v,id+':'+ordinal,site);";
         each.patch(emit, named)?;
         emit = named;
+    } else if plan.facts.each_prefix.get() {
+        each.patch("function each(rows", "function each(p,rows")?;
+        let prefixed = "return emit(v,p+id+':'+ordinal);";
+        each.patch(emit, prefixed)?;
+        emit = prefixed;
     }
     if crate::projection::nodes::scoped_ids(plan) {
         each.before("function each(", "const $ids=[];")?;

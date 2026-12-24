@@ -37,7 +37,7 @@ function update(host) {
   frames.set(host, frame);
   const current = () => host.isConnected && frames.get(host) === frame &&
     host.getAttribute('src') === frame.authored && host.getAttribute('sandbox') === sandbox;
-  element.setAttribute('sandbox', sandbox);
+  /*preview.part*/element.setAttribute('sandbox', sandbox);
   element.referrerPolicy = 'no-referrer';
   element.title = host.title;
   element.style.cssText = 'display:block;width:100%;height:100%;border:0';

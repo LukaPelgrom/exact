@@ -63,6 +63,10 @@ pub(crate) fn part_rule(plan: &Plan, name: &str, value: &str) -> Result<(), Stri
     if !contract_lower::dataset::part_value(property, value) {
         return Err(format!("invalid {part}"));
     }
+    if property == contract_lower::dataset::FRAME_SIZING {
+        // The preview head includes the rules for frames first mounted on another route.
+        return Ok(());
+    }
     let mut rules = plan.facts.part_rules.borrow_mut();
     if matches!(property, "transition" | "box-shadow") {
         // Active wins over hover regardless of the order of the collected rules.

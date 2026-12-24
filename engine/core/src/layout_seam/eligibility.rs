@@ -208,11 +208,10 @@ const DIRECTED: u16 = 1 << 7;
 const BLOCK_OFFSET: u16 = 1 << 8;
 const RELATIVE: u16 = 1 << 9;
 const AUTO_HEIGHT: u16 = 1 << 10;
-const SELF_ALIGNED: u16 = 1 << 11;
-const CONSTRAINED: u16 = 1 << 12;
-const FILLS_VIEWPORT: u16 = 1 << 13;
-const ZERO_MINIMA: u16 = 1 << 14;
-const CURRENT_BORDER: u16 = 1 << 15;
+const CONSTRAINED: u16 = 1 << 11;
+const FILLS_VIEWPORT: u16 = 1 << 12;
+const ZERO_MINIMA: u16 = 1 << 13;
+const CURRENT_BORDER: u16 = 1 << 14;
 
 impl BoxStyle {
     #[inline]
@@ -244,7 +243,6 @@ impl BoxStyle {
             (BLOCK_OFFSET, self.computed_block_offset),
             (RELATIVE, s.relative),
             (AUTO_HEIGHT, s.height == V::Auto),
-            (SELF_ALIGNED, !matches!(s.align_self, 0 | 1 | 7)),
             (CONSTRAINED, constrained),
             (FILLS_VIEWPORT, self.fills_viewport()),
             (ZERO_MINIMA, zero_minima && self.viewport_with_zero_minima()),
@@ -386,9 +384,8 @@ fn viewport_containing_block(
 
 /// The boxes a solver refuses, where the plan states them, under the key the
 /// solver's refusal carries across the seam: a grid whose auto-placement exceeds an
-/// axis's track limit, and an absolutely positioned box with its own
-/// block-axis alignment in a block, which no block frame aligns. Children a region
-/// repeats are counted when they are made, by the solver.
+/// axis's track limit. Children a region repeats are counted when they are made, by
+/// the solver.
 pub fn solver_gaps(
     boxes: &[BoxSummary],
     layout_parent: impl Fn(usize) -> Option<usize>,
@@ -416,13 +413,6 @@ pub fn solver_gaps(
             if let Some(p) = parent.filter(|_| may_flow && b.display != Display::None) {
                 in_flow[p] += 1;
             }
-        }
-        // Automatic, normal and stretch ask for no alignment.
-        if absolute
-            && b.has(SELF_ALIGNED)
-            && parent.is_none_or(|p| boxes[p].display == Display::Block)
-        {
-            gap(Key::PositionedBlockAlignment.key());
         }
     }
     if has_grid {
@@ -575,23 +565,6 @@ mod tests {
             assert!(!grid_track_limit(limit * 2, tracks, minor));
             assert!(grid_track_limit(limit * 2 + 1, tracks, minor));
         }
-    }
-
-    #[test]
-    fn a_positioned_boxs_own_alignment_in_a_block_is_refused_at_admission() {
-        use crate::style_ir::Display;
-        let end = [(P::POSITION, V::Keyword(2)), (P::ALIGN_SELF, V::Keyword(3))];
-        let within = |parent: &[(P, V)], child: &[(P, V)]| {
-            let boxes = [boxed(parent), boxed(child)];
-            solver_keys(&boxes, |node| (node != 0).then_some(0))
-        };
-        assert_eq!(within(&[], &end), ["layout.positioned-block-alignment"]);
-        // A flex container aligns its positioned children itself.
-        let flex = [(P::DISPLAY, V::Display(Display::Flex))];
-        assert!(within(&flex, &end).is_empty());
-        // In flow, or with no alignment of its own, a box asks a block for nothing.
-        assert!(within(&[], &[(P::ALIGN_SELF, V::Keyword(3))]).is_empty());
-        assert!(within(&[], &[(P::POSITION, V::Keyword(2))]).is_empty());
     }
 
     #[test]

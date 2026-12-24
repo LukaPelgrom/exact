@@ -74,6 +74,7 @@ fn walk_file(file: &mut File, f: &mut dyn FnMut(&mut Expr, Role) -> bool) -> boo
             .iter_mut()
             .chain(c.derives.iter_mut())
             .chain(c.provides.iter_mut())
+            .chain(c.exposes.iter_mut())
             .map(|b| &mut b.expr)
             .chain(c.resources.iter_mut().flat_map(|r| r.args.iter_mut()))
             .chain(c.tasks.iter_mut().flat_map(|t| {

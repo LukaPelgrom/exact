@@ -553,7 +553,7 @@ internal fun OverScroller.releaseScroll(
         across -> finalX / density
         else -> finalY / density
     }
-    val target = scene.snapTarget(node, across, projected)
+    val target = scene.keyboardMotion.settled { scene.snapTarget(node, across, projected) }
     if (target == projected) return coast
     val delta = (target * density).roundToInt() - (if (across) x else y)
     if (delta == 0) {

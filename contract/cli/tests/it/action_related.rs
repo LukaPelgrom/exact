@@ -333,3 +333,27 @@ fn unused_action_parameters_do_not_acquire_an_invented_arity() {
     ))
     .unwrap();
 }
+
+#[test]
+fn a_slot_action_gets_its_arity_from_the_group() {
+    let source = root(
+        "Group():\n      Item()",
+        r#"component Group:
+  state value = 0
+  action pick(n: number):
+    value = n
+  slot:
+    callback = pick
+  view:
+    children
+component Item:
+  inject:
+    callback: action
+  view:
+    button "Pick" press=callback()
+"#,
+    );
+    let error = refusal(&source);
+    assert!(error.message.contains("pick"), "{error}");
+    contract::compile(&source.replace("callback()", "callback(1)")).unwrap();
+}

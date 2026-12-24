@@ -261,7 +261,7 @@ fn seeded_path_build_uses_manifest_identity_in_the_receipt_and_plist() {
 
 #[cfg(target_os = "macos")]
 #[test]
-fn direct_links_publish_only_the_declared_app_icon() {
+fn direct_links_publish_the_declared_icon_without_relaxing_image_transport() {
     let temp = tempfile::tempdir().unwrap();
     let tools = temp.path();
     install_link_tools(tools);
@@ -273,7 +273,7 @@ fn direct_links_publish_only_the_declared_app_icon() {
     )
     .unwrap();
     let source = app.join("app.contract");
-    fs::write(&source, "component App:\n  view:\n    text \"Food\"\n").unwrap();
+    fs::write(&source, include_str!("ratchet_inputs/images.contract")).unwrap();
 
     let write_icon = |size: &str| {
         let json = serde_json::json!({
@@ -303,6 +303,7 @@ fn direct_links_publish_only_the_declared_app_icon() {
     let check = |target: &str, sdk: &str| {
         let bundle = build(target, "linker");
         let plist = fs::read_to_string(bundle.join("Info.plist")).unwrap();
+        assert!(!plist.contains("NSAppTransportSecurity"), "{plist}");
         assert!(
             plist.contains("<key>CFBundleIconName</key><string>AppIcon</string>"),
             "{plist}"

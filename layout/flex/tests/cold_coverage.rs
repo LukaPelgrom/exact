@@ -86,7 +86,7 @@ fn flush(job: &mut LayoutSession, root: NodeKey, whole: bool) {
 
 /// Lays out `tree` from `root` in a transaction, as [`flush`] does.
 fn turn(tree: SimpleTree, root: NodeKey, flex: SolverFactory, whole: bool) -> CanonicalTree {
-    let block = exact_layout_block::block_factory_with_measured_leaves_and_alignment;
+    let block = exact_layout_block::block_factory_with_measured_leaves;
     let mut registry = SolverRegistry::new(block);
     registry.flex = flex;
     registry.register_measured_leaves();

@@ -70,17 +70,13 @@ impl AbsoluteParent {
             margin = resolve_signed_edges(&style.margin, width, calc).ok()?;
             room = simple_positioned_room(cb, insets, margin);
         }
-        let padding = resolve_nonneg_edges(&style.padding, width, calc).ok()?;
+        let (padding, edges) = pad_and_edges(&style.padding, style.border, width, calc).ok()?;
         let mut space = ConstraintSpace {
             percent_basis: [width, height],
             new_formatting_context: true,
             env: self.env,
             ..Default::default()
         };
-        let edges = [
-            padding[3] + padding[1] + style.border.left + style.border.right,
-            padding[0] + padding[2] + style.border.top + style.border.bottom,
-        ];
         let ends = [(3, 1, cb.x, cb.width), (0, 2, cb.y, cb.height)];
         for (axis, (low, high, origin, extent)) in ends.into_iter().enumerate() {
             match (insets[low], insets[high]) {

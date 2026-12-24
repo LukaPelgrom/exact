@@ -772,8 +772,7 @@ component Detail:
     assert!(applier.contains("clamp: Int(clampInfo.clamp)"));
     assert!(text.contains("macWhitespaceIsNowrap(whitespace) ? 1 : clamp"));
     assert!(fonts.contains("postScriptName"));
-    let appearance =
-        "let dark = view.superview != nil ? macViewIsDark(view) : host.isDarkAppearance";
+    let appearance = "macAppearanceScope(view).map(macAppearanceIsDark) ?? host.isDarkAppearance";
     let (_, themed) = links_full.split_once(appearance).unwrap();
     assert!(themed.contains("applyMacFieldBox(field, node, snapshot, dark)"));
     assert!(themed.contains("applyMacFieldBox(areaScroll, node, snapshot, dark,"));
@@ -1273,7 +1272,7 @@ fn macos_wave6_dogfood_regressions_hold() {
     assert!(!links_all.contains("else if hasPolicy ||"));
     assert!(links_all.contains("func macFieldNodeId(_ view: NSView) -> UInt32?"));
     assert!(links_all.contains("if disabled && view.alphaValue == 1 { view.alphaValue = 0.45 }"));
-    assert!(field.contains("superview != nil ? macViewIsDark(self) : (host?.isDarkAppearance"));
+    assert!(field.contains("colour ?? (dark ? macAreaDark : macAreaLight)"));
     assert!(input.contains("if modalOpen && (event.keyCode == 53"));
     assert!(input.contains("requestCloseTopmostAppDialog(self)"));
     assert!(input.contains("var current = activeFocusedMacNodeId()"));

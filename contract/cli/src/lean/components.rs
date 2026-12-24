@@ -113,10 +113,14 @@ impl Emitter<'_> {
         };
         let props: Vec<String> = c.props.iter().map(prop).collect();
         let injects: Vec<String> = c.injects.iter().map(prop).collect();
-        let mut provides = Vec::new();
-        for b in &c.provides {
-            provides.push(format!("({}, {})", string(&b.name), self.expr(&b.expr)?));
-        }
+        let binding = |b: &contract_syntax::Binding| {
+            Ok(format!("({}, {})", string(&b.name), self.expr(&b.expr)?))
+        };
+        let exposes = if c.exposes.is_empty() {
+            String::new()
+        } else {
+            format!(" exposes := {},", list(&c.exposes, binding)?)
+        };
         let mut states = Vec::new();
         for (i, s) in c.states.iter().enumerate() {
             states.push(format!(
@@ -140,13 +144,13 @@ impl Emitter<'_> {
             ("[]".into(), "[]".into())
         };
         Ok(format!(
-            "{{\n      name := {}, props := [{}], injects := [{}], provides := [{}], slot := {},\n      \
+            "{{\n      name := {}, props := [{}], injects := [{}], provides := {}, slot := {},{exposes}\n      \
              states := [{}],\n      derives := {},\n      resources := {},\n      mutations := {},\n      \
              actions := {},\n      tasks := {},\n      view := {} }}",
             string(&c.name),
             props.join(", "),
             injects.join(", "),
-            provides.join(", "),
+            list(&c.provides, binding)?,
             c.slot,
             states.join(",\n        "),
             self.derives_list(c, ct)?,

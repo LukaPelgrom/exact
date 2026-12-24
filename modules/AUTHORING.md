@@ -842,7 +842,7 @@ a module in `packages` alone does not link it.
 Run `exact build ios --plan --json` for a device or add `--sdk simulator`
 for the Simulator. If both `stampable` and `module_link` are false, check
 `native_reasons` for blockers. To use these features together,
-[build a standalone Simulator app from a clone of Exact](../docs/site/pages/platforms/ios.md#run-the-app-in-the-simulator)
+[build a standalone Simulator app from a clone of Exact](https://exact.expo.dev/docs/platforms/ios#run-the-app-in-the-simulator)
 with `exact-apple-tool`.
 
 With a source toolchain, set `ANDROID_HOME` to the installed Android SDK

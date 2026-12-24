@@ -1217,7 +1217,9 @@ fn serve(begun: Begun, mut local: Option<Live>, demand: Option<&Deferred>) {
                         return false;
                     }
                 }
-                if w.asked && !moved && w.by > now {
+                // A deferred reply can finish the last call without committing a turn.
+                let data_ready = quiet && matches!(w.until, api::Until::TestData);
+                if w.asked && !moved && !data_ready && w.by > now {
                     return true;
                 }
                 w.asked = true;

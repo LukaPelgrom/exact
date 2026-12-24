@@ -40,6 +40,7 @@ internal class LayoutMotion(private val scene: SceneState) : Choreographer.Frame
     private val scratch = DoubleArray(4)
     private var handle = 0L
     private var scheduled = false
+    val running get() = scheduled
     private var topologyChanged = false
     private var invalidate: (() -> Unit)? = null
 

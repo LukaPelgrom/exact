@@ -808,11 +808,7 @@ fn expression(
         if !plan.facts.fragment_href.get() && routes::fragment_link(plan, code) {
             plan.facts.fragment_href.set(true);
         }
-        return Ok(if plan.facts.route_options.external_paths.is_empty() {
-            format!("href:routeHref({value})")
-        } else {
-            format!("...((s,h=routeHref(s))=>({{href:h,'data-exact-local':+(s!==h)}}))({value})")
-        });
+        return Ok(routes::link(plan, code, value).0);
     }
     let (name, printer) = row(id, tag, namespace)?;
     let value = if matches!(printer, Printer::Presence | Printer::InversePresence) {

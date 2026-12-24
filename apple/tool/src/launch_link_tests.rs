@@ -1,23 +1,10 @@
 use super::*;
 use serde_json::json;
 
-pub(super) fn plist(identifier: &str, images: bool) -> String {
-    plist_for_world(identifier, images, false)
-}
-fn plist_for_world(identifier: &str, images: bool, high_refresh: bool) -> String {
-    plist_with_network(identifier, "Hello", images, high_refresh, false)
-}
-fn plist_with_network(
-    identifier: &str,
-    name: &str,
-    images: bool,
-    high_refresh: bool,
-    multiple_scenes: bool,
-) -> String {
+pub(super) fn plist(identifier: &str, high_refresh: bool, multiple_scenes: bool) -> String {
     let opts = publication::plist_options(
         identifier,
-        name,
-        images,
+        "Hello",
         high_refresh,
         multiple_scenes,
         Vec::new(),
@@ -316,9 +303,9 @@ fn worlds_manifest_plist_and_swift_hooks_add_zero_cost_to_hello() {
     assert_eq!(schema["properties"]["worlds"]["type"], "object");
 
     // Info.plist emits CADisableMinimumFrameDurationOnPhone ONLY when high_refresh is true.
-    let hello_plist = plist_for_world("org.exact.hello", false, false);
+    let hello_plist = plist("org.exact.hello", false, false);
     assert!(!hello_plist.contains("CADisableMinimumFrameDurationOnPhone"));
-    let world_plist = plist_for_world("org.exact.plant-life", false, true);
+    let world_plist = plist("org.exact.plant-life", true, false);
     assert!(world_plist.contains("<key>CADisableMinimumFrameDurationOnPhone</key><true/>"));
 
     // Info.plist registers a unique per-app URL scheme before the fallback `exact3` scheme
@@ -353,7 +340,7 @@ fn worlds_manifest_plist_and_swift_hooks_add_zero_cost_to_hello() {
 
     // LLP 1212.003 D2 / P9: UIApplicationSupportsMultipleScenes flips true ONLY on multi-window plans.
     assert!(hello_plist.contains("<key>UIApplicationSupportsMultipleScenes</key><false/>"));
-    let multi_plist = plist_with_network("org.exact.notes", "Hello", false, false, true);
+    let multi_plist = plist("org.exact.notes", false, true);
     assert!(multi_plist.contains("<key>UIApplicationSupportsMultipleScenes</key><true/>"));
 
     let hello_plan = contract::compile("component App\n  view\n    text \"Hello\"\n").unwrap();
@@ -450,28 +437,84 @@ component ReadNote
     }
 }
 
-#[test]
-fn declared_ios_url_schemes_open_the_app_after_its_own() {
-    let manifest = |json| contract::Manifest {
+fn linked_plist(json: serde_json::Value) -> Result<String> {
+    let manifest = contract::Manifest {
         json,
         ..contract::Manifest::default()
     };
-    let render = |json: serde_json::Value| {
-        let manifest = manifest(json);
-        let opts = publication::plist_options(
-            "org.exact.hello",
-            "Hello",
-            false,
-            false,
-            false,
-            Vec::new(),
-            &manifest,
-        )
-        .unwrap();
-        exact_apple_stamp::plist::render_info_plist(&opts)
+    let opts = publication::plist_options(
+        "org.exact.hello",
+        "Hello",
+        false,
+        false,
+        Vec::new(),
+        &manifest,
+    )?;
+    Ok(exact_apple_stamp::plist::render_info_plist(&opts))
+}
+
+#[test]
+fn seeded_linked_device_family_controls_ipad_orientations() {
+    let render = |family| {
+        linked_plist(json!({
+            "orientation": "portrait", "host": {"ios": {"deviceFamily": [family]}}
+        }))
+        .unwrap()
     };
+    let phone = render("iphone");
+    assert!(phone.contains("<key>UIDeviceFamily</key><array><integer>1</integer></array>"));
+    assert!(!phone.contains("UISupportedInterfaceOrientations~ipad"));
+    let tablet = render("ipad");
+    assert!(tablet.contains("<key>UIDeviceFamily</key><array><integer>2</integer></array>"));
+    assert!(tablet.contains("UISupportedInterfaceOrientations~ipad"));
+}
+
+#[test]
+fn seeded_linked_local_networking_respects_explicit_transport_settings() {
+    let render = |ios| linked_plist(json!({"host": {"ios": ios}})).unwrap();
+    let usage =
+        "<key>NSLocalNetworkUsageDescription</key><string>Sync music &amp; photos.</string>";
+    let local =
+        "<key>NSAppTransportSecurity</key><dict><key>NSAllowsLocalNetworking</key><true/></dict>";
+    let plain = render(json!({}));
+    assert!(plain.contains(
+        "<key>UIDeviceFamily</key><array><integer>1</integer><integer>2</integer></array>"
+    ));
+    assert!(!plain.contains("NSAppTransportSecurity"));
+    assert!(!plain.contains("NSLocalNetworkUsageDescription"));
+    let implied = render(json!({"localNetworking": "Sync music & photos."}));
+    assert!(implied.contains(usage) && implied.contains(local));
+    let explicit = render(json!({"appTransportSecurity": {"allowsLocalNetworking": true}}));
+    assert!(explicit.contains(local));
+    assert!(!explicit.contains("NSLocalNetworkUsageDescription"));
+    let disabled = render(json!({
+        "localNetworking": "Sync music & photos.",
+        "appTransportSecurity": {"allowsLocalNetworking": false}
+    }));
+    assert!(disabled.contains(usage));
+    assert!(!disabled.contains("NSAppTransportSecurity"));
+    let overridden = render(json!({
+        "localNetworking": "Sync music & photos.",
+        "appTransportSecurity": {"allowsArbitraryLoads": true}
+    }));
+    assert!(overridden.contains(usage));
+    assert!(!overridden.contains("NSAllowsLocalNetworking"));
+    assert!(overridden.contains("<key>NSAllowsArbitraryLoads</key><true/>"));
+}
+
+#[test]
+fn seeded_linked_local_networking_refuses_invalid_plist_text() {
+    let error = linked_plist(json!({"host": {"ios": {"localNetworking": "Bad\u{1}"}}}))
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("host.ios.localNetworking") && error.contains("U+0001"));
+}
+
+#[test]
+fn declared_ios_url_schemes_open_the_app_after_its_own() {
+    let render = |json| linked_plist(json).unwrap();
     // An app that declares no scheme of its own keeps exactly the Info.plist it had.
-    let plain = plist("org.exact.hello", false);
+    let plain = plist("org.exact.hello", false, false);
     assert_eq!(render(json!({})), plain);
     // open_url.schemes names other apps' schemes to open, never schemes this app answers.
     // The opener reads them back from LSApplicationQueriesSchemes, as in a stamped host.

@@ -101,6 +101,18 @@ module subject to the same export checks.
 
 ## Sandboxed preview documents
 
+On web, an `iframe` accepts the literal [CSS `frame-sizing`](https://drafts.csswg.org/css-sizing-4/#responsive-iframes)
+values `auto` (the default) and `content-height`. The browser checks the guest’s
+[permission for the embedding origin](https://developer.chrome.com/blog/responsive-iframes)
+at load. No script runs to measure the document. For a managed preview, the wrapper
+resolves the height limits once and its single grid row constrains the guest.
+The wrapper stays inline when `display` is unset. Changes in pointer type or
+app state can hide the frame without changing how it fits when visible.
+Omitting the declaration or choosing `auto` adds no bytes. Other targets flag
+each explicit declaration. The preview tests in `web/tests/mounted-taps-browser.test.mjs`
+check a 480 px document with scripts blocked, a 240 px cap, a percentage cap
+when the pointer changes and a replacement without permission.
+
 A standalone publication may embed a literal HTTPS or loopback HTTP URL with a literal sandbox. A passive frame emits an iframe directly. The publisher admits the sandbox tokens `allow-scripts`, `allow-forms` and `allow-same-origin`. Bound URLs and frames that retain their origin require a dedicated preview origin declared in the app manifest. The manifest sets either `web_previews.origin` or a nonempty `web_previews.origins` list. A literal URL contributes its own origin to the document policy. A bound URL admits the fixed list, including on pages with only scalar state and buttons. The document sets `frame-src` to the approved origins before the first frame. A frame that retains its origin loads only on a separate origin. An HTTP preview that retains its origin requires an HTTP editor.
 
 Each mounted interactive preview owns a browsing context. Changing its URL replaces that context. After each load, the publisher gives the current document a new message port using the declared target origin. Only strings on that port reach the frame’s Contract `message` handler. Removing, replacing or navigating the frame retires the previous port. The HTML sandbox, Content Security Policy and window messaging rules define these browser boundaries ([HTML iframe](https://html.spec.whatwg.org/multipage/iframe-embed-object.html#the-iframe-element), [CSP source matching](https://www.w3.org/TR/CSP3/#match-url-to-source-expression), [web messaging](https://html.spec.whatwg.org/multipage/web-messaging.html)).

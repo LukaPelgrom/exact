@@ -55,6 +55,12 @@ pub fn needs_gestures(plan: &Plan) -> bool {
         })
 }
 
+/// Whether the app has a field that can raise the software keyboard.
+pub fn uses_ime(plan: &Plan) -> bool {
+    use exact_core_plan::vocab::NodeType::TextInput;
+    plan.nodes.iter().any(|n| n.node_type == TextInput as u8)
+}
+
 pub fn read_plan(path: &Path) -> crate::Result<Plan> {
     let bytes = std::fs::read(path).map_err(|e| format!("read plan {}: {e}", path.display()))?;
     Plan::decode(&bytes).map_err(|e| format!("decode plan {}: {e}", path.display()))

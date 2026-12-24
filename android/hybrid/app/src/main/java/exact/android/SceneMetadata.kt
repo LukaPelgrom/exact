@@ -245,7 +245,10 @@ internal fun SceneState.readScrollRequest(node: SceneNode, geometry: Int, buf: B
     check(node.isScrollable && left?.isFinite() != false && top?.isFinite() != false)
     val requests = scrollRequests ?: HashMap<Int, ScrollRequest>().also { scrollRequests = it }
     val previous = requests[node.id]?.takeIf { it.generation == node.generation }
-    return ScrollRequest(node.generation, left, top, applyStamp, node.reportsScrollX, previous).also { requests[node.id] = it }
+    return ScrollRequest(node.generation, left, top, applyStamp, node.reportsScrollX, previous).also {
+        if (SCROLL_SNAP) cancelSnapSettle(node, it.writeX, it.writeY)
+        requests[node.id] = it
+    }
 }
 
 internal fun SceneNode.applyScrollBounds(saved: SavedScroll?, request: ScrollRequest?, deferY: Boolean): Boolean {

@@ -235,7 +235,7 @@ pub(super) fn check_authored_root(
         let scope = types.component_scope(&expanded.root, &types.components[0]);
         let index = super::uses::component_index(file);
         super::uses::walk_uses(&root.view, &scope, types, file, &index, true, &mut authored);
-        for b in &root.provides {
+        for b in root.provider_bindings() {
             authored.keep(infer(&b.expr, &scope, &types.shapes));
         }
         for error in authored.errors {

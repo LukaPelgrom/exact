@@ -55,6 +55,8 @@ structure CComponent where
   component used in this one's view, unless a nearer one provides it. -/
   provides : List (String × Expr) := []
   slot : Bool := false
+  /-- Bindings the receiver supplies only to injects in its fill. -/
+  exposes : List (String × Expr) := []
   states : List StateDecl := []
   derives : List DeriveDecl := []
   resources : List ResourceDecl := []

@@ -10,6 +10,7 @@ use exact_engine_api::{Answered, Event, Question, TestClock, Verdict, Viewport, 
 use exact_origin_state::time::WallTime;
 use exact_plan::{Plan, SlotsId, Value};
 use exact_plan_observe::{decode, encode, PERSIST_LIMIT};
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
@@ -19,6 +20,7 @@ pub use crate::startup::SuitePlan;
 pub use crate::test_faults::offline_account;
 pub use crate::test_faults::{Failure, Hit};
 
+mod clock;
 mod drag;
 mod request;
 mod unarranged;
@@ -235,6 +237,7 @@ pub struct TestResult {
     pub failures: Vec<(Span, String)>,
     pub hits: Vec<Hit>,
     pub carrier_asks: usize,
+    pub held_sends: BTreeMap<u32, BTreeMap<String, usize>>,
     /// Preserve exact request bytes for replay, including non-UTF-8 bodies.
     pub request_mismatches: Vec<(u32, Vec<Request>)>,
     pub turns: Vec<Recorded>,
@@ -602,7 +605,7 @@ fn run_lines(
 ) -> Result<(), String> {
     let mut table = faults.lock();
     let (mut location, mut opening) = ("/", table.active_step);
-    let mut environment = std::collections::BTreeMap::new();
+    let mut environment = BTreeMap::new();
     let mut viewport = DEFAULT_VIEWPORT;
     let mut edges = None;
     let mut fold = Fold::default();
@@ -635,7 +638,7 @@ fn run_lines(
                   viewport,
                   edges: Option<[f32; 4]>,
                   fold: Fold,
-                  settings: &std::collections::BTreeMap<&String, &Step>| {
+                  settings: &BTreeMap<&String, &Step>| {
         if viewport != DEFAULT_VIEWPORT || edges.is_some() || fold.active {
             resize(client, viewport, edges, fold)?;
         }
@@ -827,7 +830,7 @@ fn run_lines(
                     take_requests(client)?;
                 }
                 match call(client, Op::TestDismissBrowser)? {
-                    Answer::Verdict(Verdict::Accepted) => settle(client)?,
+                    Answer::Verdict(Verdict::Accepted | Verdict::Delayed) => settle(client)?,
                     Answer::Verdict(Verdict::Dropped) => fail("no open browser to dismiss".into()),
                     Answer::Verdict(Verdict::AppRefused) => {
                         fail("dismissal needs exactly one open browser".into())
@@ -1048,7 +1051,7 @@ fn run_lines(
                 {
                     let _ = take_requests(client)?;
                 }
-                if let Err(err) = drive(client, step, Some(fixtures)) {
+                if let Err(err) = drive(client, step, Some((fixtures, result))) {
                     if let Some(t) = target.filter(|_| err.contains("found no ")) {
                         return Err(format!("{err}{}", did_you_mean(t, &known_ids)));
                     }
@@ -1225,14 +1228,18 @@ pub fn run_step(client: &Client, step: &Step) -> Result<(), String> {
     drive(client, step, None)
 }
 
-fn drive(client: &Client, step: &Step, fixtures: Option<&Path>) -> Result<(), String> {
+fn drive(
+    client: &Client,
+    step: &Step,
+    case: Option<(&Path, &mut TestResult)>,
+) -> Result<(), String> {
     let require = |target: &str, kind: &str| {
         find(client, target)?.ok_or_else(|| format!("the Contract test found no {kind} {target:?}"))
     };
     let event = match step {
         Step::Pick { target, paths, .. } => {
             let node = require(target, "file input")?;
-            let root = fixtures.ok_or("pick needs a test file")?;
+            let (root, _) = case.ok_or("pick needs a test file")?;
             let root = root.canonicalize().map_err(|err| err.to_string())?;
             let batch = step.span().line;
             let mut rows = Vec::new();
@@ -1313,9 +1320,26 @@ fn drive(client: &Client, step: &Step, fixtures: Option<&Path>) -> Result<(), St
         }
         Step::Back { .. } => Event::Back,
         Step::Clock { arg, .. } if arg == "data" => return settle(client),
-        Step::Clock { arg, .. } if arg == "settle" => return clock_settle(client),
+        Step::Clock { arg, span } if arg == "settle" => {
+            let held = clock::settle(client)?;
+            if let Some((_, result)) = case.filter(|_| !held.is_empty()) {
+                result.held_sends.insert(span.line, held);
+            }
+            return Ok(());
+        }
+        Step::DeferSend { slot, .. } | Step::ReleaseSend { slot, .. } => {
+            let defer = matches!(step, Step::DeferSend { .. });
+            let op = Op::TestSend {
+                slot: slot.clone(),
+                defer,
+            };
+            if !matches!(call(client, op)?, Answer::Verdict(Verdict::Accepted)) {
+                return Err(format!("The session refused {} for {slot}", step.kind()));
+            }
+            return if defer { Ok(()) } else { settle(client) };
+        }
         Step::Clock { arg, .. } if arg.starts_with("until ") => {
-            return clock_until(client, arg);
+            return clock::until(client, arg);
         }
         Step::Clock { arg, .. } if arg == "held" || arg.starts_with("held ") => {
             return Err("the hostless test cannot wait for held requests with `clock held`".into());
@@ -1375,62 +1399,6 @@ fn advance(client: &Client, mut step: TestClock) -> Result<(), String> {
         settle(client)?;
         step = next;
     }
-}
-
-fn clock_settle(client: &Client) -> Result<(), String> {
-    let mut rounds = 0;
-    loop {
-        settle(client)?;
-        let Answer::TestDeadline(next) = call(client, Op::TestDeadline)? else {
-            return Err("the session did not return its next deadline".into());
-        };
-        let Some(next) = next?.filter(|d| d.at_ms <= d.now_ms + 1.) else {
-            return Ok(());
-        };
-        if rounds == 16 {
-            return Err(format!(
-                "After {rounds} rounds of `clock settle`, work is still due within 1 ms. Use `clock +N` to advance explicitly."
-            ));
-        }
-        let by_ms = (next.at_ms - next.now_ms).max(0.);
-        advance(client, TestClock::Advance(by_ms))?;
-        rounds += 1;
-    }
-}
-
-/// The parser writes the scalar as JSON. It can itself contain ` == ` or ` within `.
-fn clock_until(client: &Client, arg: &str) -> Result<(), String> {
-    use crate::api::TestValue;
-
-    let (path, rest) = arg
-        .strip_prefix("until state ")
-        .and_then(|s| s.split_once(" == "))
-        .ok_or("`clock until` takes `state <path> == <literal> within <ms>`")?;
-    let (literal, bound) = rest
-        .rsplit_once(" within ")
-        .ok_or("missing `within <ms>`")?;
-    let within_ms = bound
-        .parse::<u64>()
-        .ok()
-        .filter(|ms| (1..=3_600_000).contains(ms))
-        .ok_or("`within` takes positive whole milliseconds up to an hour")?;
-    let expected = match serde_json::from_str(literal) {
-        Ok(serde_json::Value::Null) => TestValue::None,
-        Ok(serde_json::Value::Bool(b)) => TestValue::Bool(b),
-        Ok(serde_json::Value::String(s)) => TestValue::Text(s),
-        Ok(serde_json::Value::Number(n)) => {
-            TestValue::Number(n.as_f64().ok_or("expected a finite number")?)
-        }
-        _ => return Err("`clock until state` needs a scalar literal".into()),
-    };
-
-    // The session checks on admission, on committed turns and at the wall-clock bound.
-    // Posting a clock event here would fire app timers while the test waits.
-    let until = Until::TestState {
-        path: path.into(),
-        expected,
-    };
-    wait(client, until, within_ms).map_err(|why| format!("clock {arg}: {why}"))
 }
 
 /// The interval of a `clock +N` or `clock +N real` argument, spelled as the parser writes

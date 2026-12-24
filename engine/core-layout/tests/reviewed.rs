@@ -462,36 +462,6 @@ fn refused(verdict: Result<SlotId, CoreVerdict>) -> Option<&'static str> {
     }
 }
 
-/// An absolutely positioned box with `align-self: end` and automatic insets, in a
-/// positioned block: the block solver has no positioned alignment and says so. The
-/// box is not published at its static position as if the property were absent.
-#[test]
-fn a_positioned_boxs_own_alignment_reaches_the_solver_and_is_refused_by_name() {
-    let mut s = session();
-    let verdict = s.turn(|t| {
-        let space = Constraints::new(800 * 64, 600 * 64);
-        let parent = site(&[
-            (StylePropId::POSITION, StyleValue::Keyword(1)),
-            (StylePropId::WIDTH, px(400)),
-            (StylePropId::HEIGHT, px(200)),
-        ]);
-        let parent = t.layout_node("", None, LayoutKind::Container, space, parent)?;
-        let child = site(&[
-            (StylePropId::POSITION, StyleValue::Keyword(2)),
-            (StylePropId::WIDTH, px(30)),
-            (StylePropId::HEIGHT, px(40)),
-            (StylePropId::ALIGN_SELF, StyleValue::Keyword(3)),
-        ]);
-        let child = t.layout_node("", Some(parent), LayoutKind::Container, NONE, child)?;
-        t.into_view(|q| q.layout(child).map(|_| child))
-    });
-    assert_eq!(refused(verdict), Some("layout.positioned-block-alignment"));
-    assert_eq!(
-        LayoutRefusalKey::PositionedBlockAlignment.key(),
-        "layout.positioned-block-alignment"
-    );
-}
-
 /// `flex-basis` applies only to flex items (CSS Flexbox 1 §7.2.3): a block's child
 /// fills its width whatever the basis says.
 #[test]

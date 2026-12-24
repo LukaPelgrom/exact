@@ -531,6 +531,20 @@ fn a_text_taller_than_its_box_keeps_its_baseline() {
         s.overflow = [Overflow::Hidden; 2];
     };
     case("scroll container", text(scrolls), 8., 8.);
+    let block = flex(|s| s.display = Display::Block, vec![text(scrolls)]);
+    check(
+        "scroll container in a block",
+        flex(
+            |s| s.align_items = AlignItems::Baseline,
+            vec![block, sized(10., 0.)],
+        ),
+        &[
+            [50., 8., 0., 0.],
+            [40., 8., 0., 0.],
+            [40., 8., 0., 0.],
+            [10., 0., 40., 8.],
+        ],
+    );
 }
 
 #[test]

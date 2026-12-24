@@ -5,14 +5,9 @@
 //! Purely syntactic, so both type inference (which needs to see a handler's
 //! real call site through a prop) and lowering run on the same expansion.
 //!
-//! LLP 1017 P4a/P4b live here too: an `inject` is filled from the nearest
-//! enclosing component's `provide` section on the way down (the compiler's
-//! context — no runtime lookup, a missing provider a refusal; LLP
-//! 1035.005.000 D9), and a `slot` component's
-//! `children` node is replaced by the nodes indented under its use, inlined
-//! in the *use site's* scope — afresh at each `children` node, under the
-//! region arms around it, so each place a fill renders is its own instance
-//! with its own state (see [`Owner`]).
+//! Injects resolve at compile time. Each `children` renders a fresh instance
+//! in the caller's scope, plus the bindings the receiver lists under `slot`.
+//! The region around that outlet owns the instance (LLP 1243.002 D4).
 
 use crate::ast::{
     Action, Attr, Binding, Component, Expr, File, MutationDecl, Node, Param, ResourceDecl, Stmt,
@@ -22,6 +17,7 @@ use crate::notfound::{implicit_notfound, implicit_notfound_view};
 use crate::parser::SyntaxError;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::rc::Rc;
+use use_node::Provided;
 
 pub mod calls;
 mod derives;
@@ -453,6 +449,7 @@ fn expand_prepared(
         injects: source.injects.clone(),
         provides: source.provides.clone(),
         slot: source.slot,
+        exposes: source.exposes.clone(),
         states: source.states.clone(),
         persist: source.persist.clone(),
         derives: source.derives.clone(),
@@ -559,10 +556,7 @@ fn expand_prepared(
     };
     let none = BTreeMap::new();
     let mut subst = Subst::new(&none, &records);
-    for b in &source.provides {
-        ctx.provides
-            .push((b.name.clone(), subst_expr(&b.expr, &mut subst)));
-    }
+    use_node::root_providers(&mut ctx, &mut subst, app_root);
     // The implicit not-found screen wraps the expanded outlet (LLP 1116.009 D2).
     let outlet_view = routes::expand_outlets(file, &source.view);
     let view_after_outlet = outlet_view.as_deref().unwrap_or(&source.view);
@@ -642,7 +636,7 @@ struct Ctx<'a> {
     site_depth: usize,
     /// Provided bindings in force, outermost component first, each already
     /// substituted into the scope of the component that provides it.
-    provides: Vec<(String, Expr)>,
+    provides: Vec<Provided>,
     /// What fills `children` here: `Some` inside a slot view that can render
     /// the supplied nodes, `None` elsewhere.
     fill: Option<Rc<Fill>>,
@@ -724,6 +718,7 @@ struct Fill {
     value_only: BTreeSet<String>,
     /// The caller's providers remain below the callee's on the stack.
     provider_depth: usize,
+    exposes: Vec<Provided>,
     outer: Option<Rc<Fill>>,
     instance: u32,
     /// The use site's component path: a use in the fill is that site's.
@@ -846,11 +841,15 @@ fn inline_fill(
         return Ok(());
     };
     let hidden = ctx.provides.split_off(fill.provider_depth);
+    if slot_name.is_none() {
+        ctx.provides.extend_from_slice(&fill.exposes);
+    }
     let outer_fill = std::mem::replace(&mut ctx.fill, fill.outer.clone());
     let outer_instance = std::mem::replace(&mut ctx.instance, fill.instance);
     let outer_path = std::mem::replace(&mut ctx.path, fill.path.clone());
     let mut site = Subst::new(&fill.subst, ctx.records).with_value_only(&fill.value_only);
     let body = inline_nodes(nodes, &mut site, ctx);
+    ctx.provides.truncate(fill.provider_depth);
     ctx.provides.extend(hidden);
     ctx.fill = outer_fill;
     ctx.instance = outer_instance;

@@ -60,7 +60,11 @@ pub(super) fn run(
                     .lines()
                     .nth(span.line as usize - 1)
                     .unwrap_or(step.kind());
-                return Err((span, format!("web tests do not support `{}`", line.trim())));
+                let mut why = format!("web tests do not support `{}`", line.trim());
+                if matches!(step, Step::DeferSend { .. } | Step::ReleaseSend { .. }) {
+                    why.push_str(". Run this case with `exact test` without a host.");
+                }
+                return Err((span, why));
             }
         };
         steps.push((step.span(), action));

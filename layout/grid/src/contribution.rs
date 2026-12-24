@@ -515,14 +515,17 @@ impl GridFrame {
         reads_row: bool,
         stretches: bool,
     ) {
-        let mut repeats = true;
+        let (mut repeats, mut assumed) = (true, false);
         if reads_row {
             let span = self.range(item, 1);
             let uses_content = self.column_uses_content(item);
             let rows = self.axes[1].as_mut().unwrap();
+            // Browsers size columns first as if rows had their fixed maximum (CSS Grid 2
+            // §12.1), so rows of that size tell them nothing new.
+            assumed = rows.fixed_maximum(&span) == Some(rows.area(span.clone()).1);
             if uses_content {
                 // The column used the row even if its contribution stayed the same.
-                rows.used_by_columns |= stretches;
+                rows.used_by_columns |= stretches && !assumed;
             } else if rows.intrinsic_or_flexible(&span) {
                 // An explicit minimum that helped size the row it now depends on
                 // changes only if another item repeats the columns.
@@ -533,7 +536,7 @@ impl GridFrame {
         if contribution != stored.initial {
             stored.revised = Some((self.intrinsic_min.is_some(), contribution));
             self.repeat_columns |= repeats;
-            self.axes[1].as_mut().unwrap().used_by_columns |= repeats;
+            self.axes[1].as_mut().unwrap().used_by_columns |= repeats && !assumed;
         }
     }
 }

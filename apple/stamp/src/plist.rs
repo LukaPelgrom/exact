@@ -423,12 +423,47 @@ pub(crate) fn strings(value: &Value) -> impl Iterator<Item = &str> {
     entries(value).iter().filter_map(Value::as_str)
 }
 
+fn invalid_manifest(message: impl Into<String>) -> StampError {
+    StampError::new("stamp.invalid-manifest", message)
+}
+
 impl PlistOptions {
-    /// Apply the app's iOS preferences in both linked and stamped bundles.
-    pub fn with_app_preferences(mut self, manifest: &contract::Manifest) -> Self {
-        self.status_bar_hidden = manifest.json["host"]["ios"]["statusBarHidden"]
+    /// Apply the manifest settings common to linked apps and stamped hosts.
+    pub fn with_manifest(mut self, manifest: &contract::Manifest) -> Result<Self, StampError> {
+        let ios = &manifest.json["host"]["ios"];
+        self.device_family = match entries(&ios["deviceFamily"]) {
+            [] => self.device_family,
+            family => family
+                .iter()
+                .map(|item| match item.as_str() {
+                    Some("iphone") => Ok(1),
+                    Some("ipad") => Ok(2),
+                    _ => Err(invalid_manifest(
+                        "Use iphone or ipad in host.ios.deviceFamily.",
+                    )),
+                })
+                .collect::<Result<_, _>>()?,
+        };
+        let ats = &ios["appTransportSecurity"];
+        self.local_network_usage = ios["localNetworking"].as_str().map(str::to_owned);
+        if let Some(text) = &self.local_network_usage {
+            validate_plist_xml_string("host.ios.localNetworking", text)
+                .map_err(invalid_manifest)?;
+        }
+        self.allows_local_networking = ats["allowsLocalNetworking"]
             .as_bool()
-            .unwrap_or(false);
+            .unwrap_or(self.local_network_usage.is_some());
+        self.allows_arbitrary_loads = ats["allowsArbitraryLoads"].as_bool().unwrap_or(false);
+        self.with_app_preferences(manifest)
+            .with_url_schemes(manifest)
+            .with_open_url_schemes(manifest)
+            .with_background_tasks(manifest)
+    }
+
+    /// Read the app's status bar, orientation and spoken names.
+    pub fn with_app_preferences(mut self, manifest: &contract::Manifest) -> Self {
+        let ios = &manifest.json["host"]["ios"];
+        self.status_bar_hidden = ios["statusBarHidden"].as_bool().unwrap_or(false);
         self.orientations = phone_orientations(manifest.json["orientation"].as_str())
             .iter()
             .map(|word| (*word).to_owned())
@@ -679,11 +714,11 @@ pub fn render_info_plist(opts: &PlistOptions) -> String {
     }
     if opts.allows_local_networking || opts.allows_arbitrary_loads {
         w.0.push_str("<key>NSAppTransportSecurity</key><dict>");
-        if opts.allows_local_networking {
-            w.bool_entry("NSAllowsLocalNetworking", true);
-        }
+        // iOS ignores NSAllowsArbitraryLoads when NSAllowsLocalNetworking is present.
         if opts.allows_arbitrary_loads {
             w.bool_entry("NSAllowsArbitraryLoads", true);
+        } else {
+            w.bool_entry("NSAllowsLocalNetworking", true);
         }
         w.0.push_str("</dict>");
     }
@@ -942,38 +977,17 @@ pub(crate) fn options_from_manifest(
     let bundle_id = overrides
         .bundle_id
         .or_else(|| bundle_id_override(manifest))
-        .unwrap_or(&manifest.id)
-        .to_owned();
-    validate_bundle_id(&bundle_id)?;
+        .unwrap_or(&manifest.id);
+    validate_bundle_id(bundle_id)?;
     let (short_version, build_version) = overrides.versions(manifest)?;
 
     let ios = &manifest.json["host"]["ios"];
     let (display_key, display_raw) = manifest_display_entry(manifest);
-    validate_plist_xml_string(display_key, display_raw)
-        .map_err(|msg| StampError::new("stamp.invalid-manifest", msg))?;
+    validate_plist_xml_string(display_key, display_raw).map_err(invalid_manifest)?;
     validate_plist_xml_string(manifest_name_key(manifest), &manifest.name)
-        .map_err(|msg| StampError::new("stamp.invalid-manifest", msg))?;
-    validate_plist_xml_string("CFBundleExecutable", executable_name)
-        .map_err(|msg| StampError::new("stamp.invalid-manifest", msg))?;
-    let minimum_os = minimum_os(
-        manifest,
-        sdk.as_ref().map(|s| s.minimum_os_version.as_str()),
-    )?;
-
-    let device_family = match entries(&ios["deviceFamily"]) {
-        [] => vec![1, 2],
-        arr => arr
-            .iter()
-            .map(|item| match item.as_str() {
-                Some("iphone") => Ok(1u8),
-                Some("ipad") => Ok(2u8),
-                other => Err(StampError::new(
-                    "stamp.invalid-manifest",
-                    format!("invalid deviceFamily: {other:?}"),
-                )),
-            })
-            .collect::<Result<Vec<_>, _>>()?,
-    };
+        .map_err(invalid_manifest)?;
+    validate_plist_xml_string("CFBundleExecutable", executable_name).map_err(invalid_manifest)?;
+    let host_minimum = sdk.as_ref().map(|s| s.minimum_os_version.as_str());
 
     let user_interface_style = match manifest.json["userInterfaceStyle"].as_str() {
         Some("light") => Some("Light".into()),
@@ -984,33 +998,20 @@ pub(crate) fn options_from_manifest(
     let game_mode = ios["gameMode"]
         .as_bool()
         .unwrap_or_else(|| category.as_deref().is_some_and(|c| c.contains("games")));
-    let ats = &ios["appTransportSecurity"];
-    let local_network_usage = ios["localNetworking"].as_str().map(str::to_owned);
-    let allows_local_networking = ats["allowsLocalNetworking"]
-        .as_bool()
-        .unwrap_or(local_network_usage.is_some());
-    let allows_arbitrary_loads = ats["allowsArbitraryLoads"].as_bool().unwrap_or(false);
     PlistOptions {
         display_name: Some(display_raw.to_owned()),
         executable_name: executable_name.into(),
         short_version,
         build_version,
-        minimum_os,
-        device_family,
+        minimum_os: minimum_os(manifest, host_minimum)?,
         user_interface_style,
         category,
-        allows_local_networking,
-        allows_arbitrary_loads,
-        local_network_usage,
         high_refresh: game_mode,
         game_mode,
         sdk,
         ..PlistOptions::minimal(bundle_id, &manifest.name)
     }
-    .with_app_preferences(manifest)
-    .with_url_schemes(manifest)
-    .with_open_url_schemes(manifest)
-    .with_background_tasks(manifest)
+    .with_manifest(manifest)
 }
 
 fn parse_ver(s: &str) -> [u32; 3] {

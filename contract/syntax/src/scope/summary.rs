@@ -148,7 +148,7 @@ fn collect_component(
             .chain(c.mutations.iter().map(|m| m.name.clone()))
             .chain(c.actions.iter().map(|a| a.name.clone())),
     );
-    for b in c.provides.iter().chain(&c.derives) {
+    for b in c.provider_bindings().chain(&c.derives) {
         collect_expr(&b.expr, bound, called);
     }
     for res in &c.resources {

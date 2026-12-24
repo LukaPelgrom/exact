@@ -608,7 +608,7 @@ impl Paragraph {
             }
             let basis = f.inline_basis();
             let calc = ctx.tree.calc_table();
-            let p = sides(s.padding, basis, calc)?;
+            let p = paddings(s, basis, calc)?;
             let m = sides(s.margin, basis, calc)?;
             let start = |sides: LayoutSides| match s.writing.direction {
                 Direction::Ltr => sides.left,
@@ -678,7 +678,7 @@ impl Paragraph {
             self.push(
                 ItemKind::InlineBoxEnd {
                     node: top.node,
-                    padding_end: end(sides(s.padding, basis, calc)?),
+                    padding_end: end(paddings(s, basis, calc)?),
                     border_end: end(s.border),
                     margin_end: end(sides(s.margin, basis, calc)?),
                 },

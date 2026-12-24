@@ -263,7 +263,7 @@ component App:
         if e.name == "detail":
           column navigationKey=`${e.id}` position="absolute" inset=0 navigationBar="auto" navigationScroll="conversation" testId="detail":
             header inert=paused testId="detail-header":
-              button id="back" press=previous disabled=editing testId="previous":
+              button id="back" press=previous disabled=editing testId="previous" aria-label=(ranked ? "Return to Library" : minimum ? " " : ""):
                 text "Inbox"
               h1 "Conversation"
               if editing:

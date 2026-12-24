@@ -1311,16 +1311,12 @@ fn computed_position_checks_geometry_even_when_absolute_is_inactive() {
   state raised = false
   view:
     view max-height=240:
-      view position=(raised ? "absolute" : "static") align-self="end"
+      view position=(raised ? "absolute" : "static")
 "#,
     );
     let missing = admit(&p).unwrap().missing;
-    for key in [
-        "layout.positioned-viewport-geometry",
-        "layout.positioned-block-alignment",
-    ] {
-        assert_eq!(missing.get(key), Some(&1), "{missing:?}");
-    }
+    let key = "layout.positioned-viewport-geometry";
+    assert_eq!(missing.get(key), Some(&1), "{missing:?}");
 }
 
 #[test]

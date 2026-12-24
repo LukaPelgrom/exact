@@ -2030,6 +2030,8 @@ output = """
     "properties":{"name":{"type":"string"},"failures":{"type":"array","items":{"type":"string"}},
       "unknown":{"type":"string","description":"Why the test could not run."},
       "injected":{"type":"array","items":{"type":"object"}},"carrier_asks":{"type":"integer"},
+      "held_sends":{"type":"object","description":"Pending reply counts by clock settle line and mutation slot.",
+        "additionalProperties":{"type":"object","additionalProperties":{"type":"integer"}}},
       "inputs":{"type":"array","items":{"type":"string"}},"checkpoint":{"type":["string","null"]}}
   }}
 }}"""

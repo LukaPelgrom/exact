@@ -81,10 +81,12 @@ impl Graph {
         owner: Option<&str>,
     ) -> usize {
         let index = self.definitions.len();
-        // Locals use the lexical stack; IDs use the multi-target index below.
-        // testId/provide are declarations only. All stay in navigation output,
-        // without unused entries in the named-declaration lookup index.
-        if !matches!(kind, "local" | "parameter" | "id" | "testId" | "provide") {
+        // Locals use the lexical stack and IDs use the multi-target index.
+        // Test IDs and provider bindings appear only as declarations.
+        if !matches!(
+            kind,
+            "local" | "parameter" | "id" | "testId" | "provide" | "slot"
+        ) {
             let names = (self.index.entry(kind).or_default())
                 .entry(component.unwrap_or("").into())
                 .or_default()
@@ -973,9 +975,9 @@ impl<'a> Resolver<'a> {
             }
             // A provided name is a declaration; its value reads the
             // component's scope (a bare name reads the name it spells).
-            for b in &c.provides {
+            for (kind, b) in crate::vnext::providers(c) {
                 self.graph
-                    .define("provide", &b.name, b.span, Some(c.name.as_str()), None);
+                    .define(kind, &b.name, b.span, Some(c.name.as_str()), None);
                 self.expr(&b.expr);
             }
             self.nodes(&c.view);

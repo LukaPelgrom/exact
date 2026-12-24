@@ -578,7 +578,8 @@ end
 /-- Every name the component's view, states, provides and actions write. -/
 def readOutsideDerives (c : CComponent) : List String :=
   nodesNames c.view ++ (c.states.flatMap fun s => exprNames s.init) ++
-    (c.provides.flatMap fun (_, e) => exprNames e) ++ (c.actions.flatMap fun a => stmtsNames a.body)
+    ((c.provides ++ c.exposes).flatMap fun (_, e) => exprNames e) ++
+    (c.actions.flatMap fun a => stmtsNames a.body)
 
 /-- Dependency order, dependencies first; a cycle is refused. -/
 def visitOrder (kind : String) (reads : List (List Nat)) (names : List String) :
@@ -1127,7 +1128,9 @@ def inlineNode (p : CProgram) : Nat → Subst → CNode → ExM (List Node)
         let actions := c.actions.map (·.name) ++ ((c.props ++ c.injects).filter (·.action)).map (·.name)
         shareViewProps p ds shared actions renamed
       let outer ← get
-      let fill' := if c.slot then Option.some (Fill.mk fill s outer.provides outer.fill) else Option.none
+      let exposed := c.exposes.map fun (x, e) => (x, substExpr cs e)
+      let fill' := if c.slot then
+        Option.some (Fill.mk fill s (outer.provides ++ exposed) outer.fill) else Option.none
       let provided : List (String × Expr) := c.provides.map fun (x, e) => (x, substExpr cs e)
       set { outer with fill := fill', depth := outer.depth + 1, provides := outer.provides ++ provided }
       let body ← inlineNodes p fuel cs renamed

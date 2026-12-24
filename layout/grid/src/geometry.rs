@@ -180,15 +180,8 @@ impl BoxGeometry {
             }
         }
         let writing = space.writing;
-        let padding = if all_zero_edges(&style.padding) {
-            LayoutSides::default()
-        } else {
-            physical_sides(resolve_nonneg_edges(
-                &style.padding,
-                space.padding_basis(),
-                calc,
-            )?)
-        };
+        let padding = resolve_nonneg_edges(&style.padding, space.padding_basis(), calc)?;
+        let padding = physical_sides(padding);
         let border = style.padding_edge_inset();
         let padding_sides = logical_sides(writing, padding);
         let border_sides = logical_sides(writing, border);
@@ -214,15 +207,21 @@ impl BoxGeometry {
                     .map(|size| size.map(|v| (v - edges[axis]).max(LayoutUnit::ZERO)))
             };
             // Even an unclamped intrinsic contribution counts complete
-            // repeats against definite limits (CSS Grid 2 §7.2.3.2).
+            // repeats against definite limits (CSS Grid 2 §7.2.3.2). A
+            // percentage of a height is none.
             let constrain = !space.ignore_own_size[axis] && !space.ignore_own_bounds[axis];
             if constrain || style.grid_container.auto_repeat[axis].is_some() {
+                let counts =
+                    |limit: &LengthValue| constrain || axis == 0 || !limit.reads_basis(calc);
                 let min = space
                     .border_minimum(style, axis, box_edges[axis], calc)?
+                    .filter(|_| counts(&style.min_size[axis]))
                     .map_or(LayoutUnit::ZERO, |v| {
                         (v - edges[axis]).max(LayoutUnit::ZERO)
                     });
-                let max = resolve(style.max_size[axis])?.unwrap_or(LayoutUnit::MAX);
+                let max = resolve(style.max_size[axis])?
+                    .filter(|_| counts(&style.max_size[axis]))
+                    .unwrap_or(LayoutUnit::MAX);
                 repeat_limits[axis] = [min, max.max(min)];
                 if constrain {
                     limits[axis] = repeat_limits[axis];

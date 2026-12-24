@@ -137,6 +137,8 @@ answer fetch "/a" with 200 {}
 fail fetch "/a"
 answer call "op" with 1
 fail call "op" as unavailable times 1
+defer send saved
+release send saved
 pass fetch "/a"
 request POST "/a" {}
 fresh
@@ -211,6 +213,13 @@ tap "id" mediasession "play"
     assert_eq!(out.findings.len(), tests.len());
     for (case, finding) in tests.iter().zip(out.findings) {
         assert_eq!(finding.id, "verify.incomplete");
+        if matches!(
+            case.steps[0],
+            Step::DeferSend { .. } | Step::ReleaseSend { .. }
+        ) {
+            assert!(finding.message.contains("send saved"));
+            assert!(finding.message.contains("`exact test` without a host"));
+        }
         assert_eq!(
             finding.range.unwrap().line,
             case.steps[0].span().line as usize

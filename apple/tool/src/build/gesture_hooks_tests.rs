@@ -245,6 +245,22 @@ fn only_reorder_and_reloadable_gestures_link_the_grip_host() {
 }
 
 #[test]
+fn reorder_looks_up_the_owning_modal_only_with_navigation() {
+    for (window_host, root) in [(false, "self"), (true, "modals.reorderView(layer) ?? self")] {
+        let mut links = String::new();
+        SwiftHooks {
+            gestures: true,
+            window_host,
+            ..Default::default()
+        }
+        .emit(&mut links);
+        assert!(links.contains(&format!(
+            "func reorderView(_ layer: CALayer?) -> UIView {{ {root} }}"
+        )));
+    }
+}
+
+#[test]
 fn grouped_paint_changes_only_the_selected_reorder_and_sheet_hooks() {
     for (opacity, grouped) in [
         ("", false),

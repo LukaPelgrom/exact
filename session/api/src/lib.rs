@@ -115,13 +115,17 @@ pub enum Op {
     State(exact_session_host::StateRead),
     /// Only available in an authored test session.
     TestValue(String),
+    TestSend {
+        slot: String,
+        defer: bool,
+    },
     TestDismissBrowser,
     TestPointerMount(u32),
     TestPreference {
         name: String,
         value: String,
     },
-    /// Read the next deadline without advancing the authored test's clock.
+    /// Read the next deadline and any held replies without advancing the test clock.
     TestDeadline,
     /// Advance through the next release or the end of the authored interval.
     TestClock(TestClock),
@@ -353,7 +357,7 @@ pub enum Answer {
     PublishedSite(Result<(String, exact_engine_api::Site, String), String>),
     State(Result<Vec<String>, String>),
     TestValue(Result<TestValue, String>),
-    TestDeadline(Result<Option<exact_engine_api::Deadline>, String>),
+    TestDeadline(Result<TestSchedule, String>),
     TestClock(Result<Option<TestClock>, String>),
     TestMatches(Result<(), String>),
     TestFailures(Result<Vec<TestFailure>, String>),
@@ -467,6 +471,12 @@ pub struct Ended {
 
 fn is_zero(n: &usize) -> bool {
     *n == 0
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct TestSchedule {
+    pub next: Option<exact_engine_api::Deadline>,
+    pub held_sends: std::collections::BTreeMap<String, usize>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

@@ -174,15 +174,14 @@ pub(crate) fn authored_action_hint(file: &File, mut error: CompileError) -> Comp
         }
         None
     }
-    // A provided value is written in the component's `provide` section,
-    // where no view local shadows an action (LLP 1035.005.000 D9).
+    // View locals cannot shadow an action in a provider binding.
     fn provided(
         file: &File,
         c: &Component,
         span: Span,
         context: HintContext<'_>,
     ) -> Option<(String, Option<String>)> {
-        let b = c.provides.iter().find(|b| b.expr.span() == span)?;
+        let b = c.provider_bindings().find(|b| b.expr.span() == span)?;
         (context.provider && expression_name(&b.expr) == Some(context.refused)).then(|| {
             (
                 context.refused.to_owned(),
@@ -197,7 +196,7 @@ pub(crate) fn authored_action_hint(file: &File, mut error: CompileError) -> Comp
         }
     }
     fn authored_expr(c: &Component, span: Span) -> Option<&Expr> {
-        if let Some(b) = c.provides.iter().find(|b| b.expr.span() == span) {
+        if let Some(b) = c.provider_bindings().find(|b| b.expr.span() == span) {
             return Some(&b.expr);
         }
         let mut found = None;
@@ -210,32 +209,59 @@ pub(crate) fn authored_action_hint(file: &File, mut error: CompileError) -> Comp
         });
         found
     }
-    /// What the use at `use_span` in `c`'s view is given for `name`: its
-    /// argument, or for an inject `c`'s own provided value (a section covers
-    /// the whole view, LLP 1035.005.000 D9).
-    fn supplied<'a>(
-        c: &'a Component,
-        use_span: Span,
+    fn supplied(
+        file: &File,
+        instances: &[contract_syntax::Instance],
+        parent: u32,
+        child: u32,
         name: &str,
         inject: bool,
-    ) -> Option<&'a Expr> {
-        let mut args = None;
-        Node::walk(&c.view).for_each(|node| {
-            if let Node::Use {
-                args: given, span, ..
-            } = node
-            {
-                if *span == use_span {
-                    args = Some(given);
-                }
-            }
-        });
-        let args = args?;
-        if inject {
-            c.provides.iter().find(|b| b.name == name).map(|b| &b.expr)
-        } else {
-            args.iter().find(|a| a.name == name).map(|a| &a.value)
+    ) -> Option<(u32, Span)> {
+        let c = file
+            .components
+            .iter()
+            .find(|c| c.name == instances[parent as usize].component)?;
+        let use_span = instances[child as usize].span?;
+        if !inject {
+            return Node::walk(&c.view).find_map(|node| match node {
+                Node::Use { args, span, .. } if *span == use_span => args
+                    .iter()
+                    .find(|a| a.name == name)
+                    .map(|a| (parent, a.value.span())),
+                _ => None,
+            });
         }
+        if let Some(b) = c.provides.iter().find(|b| b.name == name) {
+            return Some((parent, b.expr.span()));
+        }
+        // A fill and its receiver share a caller. Find the nearest receiver
+        // whose default fill contains this use, then follow its own arguments.
+        let (call, binding) = Node::walk(&c.view)
+            .filter_map(|node| {
+                let Node::Use {
+                    name: target,
+                    children,
+                    span,
+                    ..
+                } = node
+                else {
+                    return None;
+                };
+                let receiver = file.components.iter().find(|c| c.name == *target)?;
+                let b = receiver.exposes.iter().find(|b| b.name == name)?;
+                children
+                    .iter()
+                    .any(|child| {
+                        !matches!(child, Node::Section { .. })
+                            && Node::walk(std::slice::from_ref(child)).any(|n| n.span() == use_span)
+                    })
+                    .then_some((*span, b.expr.span()))
+            })
+            .last()?;
+        let owner = instances[..child as usize]
+            .iter()
+            .rposition(|i| i.parent == Some(parent) && i.span == Some(call))?;
+        Some((owner as u32, binding))
     }
     fn origin(
         file: &File,
@@ -260,13 +286,8 @@ pub(crate) fn authored_action_hint(file: &File, mut error: CompileError) -> Comp
             loop {
                 let site = &instances[child as usize];
                 let parent = site.parent?;
-                let c = file
-                    .components
-                    .iter()
-                    .find(|c| c.name == instances[parent as usize].component)?;
-                if let Some(expr) = supplied(c, site.span?, name, inject) {
-                    instance = parent;
-                    span = expr.span();
+                if let Some(source) = supplied(file, instances, parent, child, name, inject) {
+                    (instance, span) = source;
                     break;
                 }
                 if !inject {

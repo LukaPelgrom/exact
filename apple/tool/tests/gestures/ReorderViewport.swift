@@ -7,19 +7,36 @@
   }
 }
 
-@MainActor final class ResetProbe: ReorderGrip {
-  let handleNode: UInt64 = 42
-  var hostSession: ResetHost!
+final class GripTouch: UITouch {
+  let grip: UIView
 
-  // Recognizer reset implementation
+  init(_ grip: UIView) {
+    self.grip = grip
+    super.init()
+  }
+
+  override func location(in view: UIView?) -> CGPoint {
+    grip.convert(CGPoint(x: 22, y: 22), to: view)
+  }
 }
 
-@MainActor final class ResetHost {
+@MainActor final class GestureSessionHost {
   @MainActor struct State { var contact = ReorderContact() }
   var reorder = State()
-  var raw: ResetHost? { self }
+  var raw: GestureSessionHost? { self }
+  var sessionView: SessionView?
   var sample: (() -> Bool)!
   var cancelled = false
+  var location: CGPoint?
+
+  func feedReorder(_ id: UInt64, _ phase: UInt32, _ point: CGPoint, _ now: Double, pointer: UInt32)
+    -> UInt32
+  {
+    location = point
+    return 2
+  }
+
+  func finishReorder(_ now: Double, active: Bool) {}
 
   func refreshReorder(now: Double, inputHandle: UInt64) -> Bool {
     precondition(reorder.contact.allowsAction && inputHandle == 42)
@@ -27,11 +44,70 @@
   }
 }
 
-@MainActor func exact_gesture_reorder_cancel(_ host: ResetHost, _ now: Double) {
+@MainActor func exact_gesture_reorder_cancel(_ host: GestureSessionHost, _ now: Double) {
   host.cancelled = true
 }
 
+final class SessionView: UIView {
+  var views: [UInt32: UIView] = [:]
+  let modals = ModalChain()
+  func reorderView(_ layer: CALayer?) -> UIView { modals.reorderView(layer) ?? self }
+  func reorderPaintLayer(_ id: UInt32) -> CALayer? { nil }
+}
+
+func reorderCredit(_ host: SessionView, _ id: UInt32) -> UIEdgeInsets { .zero }
+
 @main struct Probe {
+  @MainActor static func checkPresentation() {
+    let root = UIWindow(frame: CGRect(x: 0, y: 0, width: 390, height: 840))
+    let host = SessionView(frame: root.bounds)
+    root.addSubview(host)
+    let list = UIScrollView(frame: CGRect(x: 12, y: 48, width: 320, height: 300))
+    let row = UIView(frame: CGRect(x: 0, y: 52, width: 320, height: 52))
+    list.addSubview(row)
+    host.views = [1: list, 2: row]
+    func check(_ surface: UIView) {
+      var g = [Double](repeating: 0, count: 9)
+      surface.addSubview(list)
+      precondition(
+        host.reorderRoot(forList: 1) === surface.layer, "lift attached outside the list’s route")
+      precondition(host.measureReorder(1, &g))
+      precondition(g[0] == list.frame.minX && g[1] == list.frame.minY)
+      precondition(host.measureReorderRow(2, &g))
+      let rect = row.convert(row.bounds, to: surface)
+      precondition(CGRect(x: g[0], y: g[1], width: g[2], height: g[3]) == rect)
+      let session = GestureSessionHost()
+      session.sessionView = host
+      let grip = ExactReorderRecognizer(handleNode: 42, host: session)
+      row.addGestureRecognizer(grip)
+      let touch = GripTouch(row)
+      grip.touchesBegan([touch], with: UIEvent())
+      precondition(
+        session.location == touch.location(in: surface), "touch outside the lift’s space")
+      row.removeGestureRecognizer(grip)
+    }
+    check(host)
+    let sheet = UIView(frame: CGRect(x: 16, y: 96, width: 358, height: 744))
+    root.addSubview(sheet)
+    host.transform = CGAffineTransform(scaleX: 0.9, y: 0.9)
+    // Keep the sheet in its window while the chain waits to dismiss it.
+    final class Sheet: UINavigationController {
+      let presenter = UIViewController()
+      override var presentingViewController: UIViewController? { presenter }
+      override var isBeingPresented: Bool { true }
+    }
+    let nav = Sheet()
+    nav.view = sheet
+    host.modals.navigation[1] = nav
+    host.modals.order = [1]
+    precondition(host.modals.windowedView === sheet)
+    check(host)
+    check(sheet)
+    host.modals.retire(keeping: [])
+    precondition(host.modals.isRetiring(nav) && host.modals.windowedView === sheet)
+    check(host)
+  }
+
   @MainActor static func checkClipping(
     _ root: UIView, _ parent: UIScrollView, _ list: UIScrollView, _ row: UIView
   ) {
@@ -86,7 +162,8 @@
   }
 
   @MainActor static func main() {
-    let root = UIView(frame: CGRect(x: 0, y: 0, width: 390, height: 840))
+    checkPresentation()
+    let root = SessionView(frame: CGRect(x: 0, y: 0, width: 390, height: 840))
     let parent = UIScrollView(frame: CGRect(x: 10, y: 30, width: 360, height: 500))
     parent.contentSize = CGSize(width: 360, height: 1200)
     root.addSubview(parent)
@@ -115,16 +192,16 @@
     precondition(g[0] + g[2] <= edge, "left inset moved hit testing into the adjacent list")
     let actualRow = row.convert(row.bounds, to: root)
     precondition(g[2] == 276)
-    precondition(reorderLiftRect(row.layer, in: root, &g))
+    root.views[2] = row
+    precondition(root.measureReorderRow(2, &g))
     precondition(
       g[2] == actualRow.width && g[0] + g[2] * 0.5 == actualRow.midX, "hit interval clipped lift")
     list.contentOffset.x = 0
     precondition(reorderViewport(list, in: root, &g))
     precondition(g[7] == row.convert(row.bounds, to: root).minX && g[0] == g[7] + 44)
     for covered in [false, true] {
-      let grip = ResetProbe(target: nil, action: nil)
-      let host = ResetHost()
-      grip.hostSession = host
+      let host = GestureSessionHost()
+      let grip = ExactReorderRecognizer(handleNode: 42, host: host)
       grip.activeTouch = UITouch()
       precondition(host.reorder.contact.pointer(for: grip, begin: true) != nil)
       var sampled = false

@@ -853,3 +853,48 @@ fn a_button_that_shows_a_derived_state_also_announces_it() {
     );
     assert!(errors.is_empty(), "{errors:?}");
 }
+
+#[test]
+fn a_library_slot_cannot_hide_a_host_read_in_a_callers_fill() {
+    let source = r#"type Size = { displayMode: string }
+
+component Panel:
+  resource viewport = exactViewport() as shape Size
+  slot:
+    info = viewport
+  view:
+    column:
+      children
+
+component Line:
+  inject:
+    info: Size
+  view:
+    text info.displayMode
+"#;
+    let app = r#"use Panel, Line, Size from "@acme/lib"
+component App:
+  view:
+    Panel():
+      row:
+        Line()
+"#;
+    let wrapped = app.replace("Line()", "MyRow()") + "component MyRow:\n  view:\n    Line()\n";
+    for caller in [app, &wrapped] {
+        let errors = build("slot-display", source, caller, PLAIN);
+        assert_eq!(
+            ids(&errors, "lower-library-platform").len(),
+            1,
+            "{caller}\n{errors:?}"
+        );
+    }
+    let shadowed = wrapped.replace(
+        "component MyRow:",
+        "component MyRow:\n  provide:\n    info = Size(displayMode=\"preview\")",
+    );
+    let errors = build("slot-shadow", source, &shadowed, PLAIN);
+    assert!(errors.is_empty(), "{errors:?}");
+    let safe = source.replace("info = viewport", "info = Size(displayMode=\"preview\")");
+    let errors = build("slot-safe", &safe, app, PLAIN);
+    assert!(errors.is_empty(), "{errors:?}");
+}

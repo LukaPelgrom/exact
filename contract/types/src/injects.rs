@@ -141,14 +141,13 @@ impl<'a> Provider<'a> {
     }
 }
 
-/// A slot's fill, checked where `children` stands with its caller's scope
-/// and providers (LLP 1035.005.000 D9: the slot's own section does not
-/// reach it).
+/// Only explicit slot bindings augment the caller's providers (LLP 1243.002 D4).
 #[derive(Clone)]
 struct Fill<'a> {
     nodes: &'a [Node],
     scope: Scope,
     provides: Vec<Provider<'a>>,
+    exposes: Vec<Provider<'a>>,
     outer: Option<Box<Fill<'a>>>,
 }
 
@@ -231,9 +230,13 @@ fn check_inject_nodes<'a>(
                 next_site_depth,
                 cache,
             )?,
-            Node::Children { .. } => {
+            Node::Children { .. } | Node::Slot { .. } => {
                 if let Some(fill) = fill {
-                    check_inject_fill(fill, types, file, depth, next_site_depth, cache)?;
+                    let name = match node {
+                        Node::Slot { name, .. } => name.as_deref(),
+                        _ => None,
+                    };
+                    check_inject_fill(fill, name, types, file, depth, next_site_depth, cache)?;
                 }
             }
             Node::When {
@@ -346,7 +349,7 @@ fn check_inject_nodes<'a>(
                     cache,
                 )?;
             }
-            Node::Empty(_) | Node::Hole(_) | Node::Slot { .. } => {}
+            Node::Empty(_) | Node::Hole(_) => {}
         }
     }
     Ok(())
@@ -444,10 +447,16 @@ fn check_inject_use<'a>(
         }
     }
     let target_scope = cache.scope(target, types, file);
+    let exposes = target_c
+        .exposes
+        .iter()
+        .map(|b| Provider::new(b, &target_scope, types, file))
+        .collect::<Result<_, _>>()?;
     let child_fill = target_c.slot.then(|| Fill {
         nodes: children,
         scope: scope.clone(),
         provides: provides.snapshot(),
+        exposes,
         outer: fill.cloned().map(Box::new),
     });
     let outer = provides.len();
@@ -478,24 +487,38 @@ fn check_inject_use<'a>(
 #[inline(never)]
 fn check_inject_fill<'a>(
     fill: &Fill<'a>,
+    name: Option<&str>,
     types: &Types,
     file: &'a File,
     depth: u32,
     next_site_depth: usize,
     cache: &mut InjectCache<'a>,
 ) -> Result<(), TypeError> {
-    let mut fill_env = ProvideEnv::from_vec(fill.provides.clone());
-    check_inject_nodes(
-        fill.nodes,
-        &fill.scope,
-        types,
-        file,
-        &mut fill_env,
-        fill.outer.as_deref(),
-        depth,
-        next_site_depth,
-        cache,
-    )
+    let mut env = ProvideEnv::from_vec(fill.provides.clone());
+    if name.is_none() {
+        for p in &fill.exposes {
+            env.push(p.clone());
+        }
+    }
+    for node in fill.nodes {
+        let nodes = match (node, name) {
+            (Node::Section { name, body, .. }, Some(slot)) if name == slot => body.as_slice(),
+            (Node::Section { .. }, _) | (_, Some(_)) => continue,
+            _ => std::slice::from_ref(node),
+        };
+        check_inject_nodes(
+            nodes,
+            &fill.scope,
+            types,
+            file,
+            &mut env,
+            fill.outer.as_deref(),
+            depth,
+            next_site_depth,
+            cache,
+        )?;
+    }
+    Ok(())
 }
 
 #[inline(never)]

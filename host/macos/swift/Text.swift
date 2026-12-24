@@ -939,14 +939,18 @@ final class SceneLinkTextView: SceneControlView {
   }
 }
 
-// An ancestor’s colour scope takes precedence over the window appearance.
 func macViewAppearance(_ view: NSView) -> NSAppearance {
+  macAppearanceScope(view) ?? view.window?.appearance ?? view.effectiveAppearance
+}
+
+// Inline the scope walk so the field-specific fallback costs nothing in apps without fields.
+@inline(__always) func macAppearanceScope(_ view: NSView) -> NSAppearance? {
   var cur: NSView? = view
   while let next = cur {
     if let explicit = next.appearance { return explicit }
     cur = next.superview
   }
-  return view.window?.appearance ?? view.effectiveAppearance
+  return nil
 }
 
 // Vibrant surfaces can use different label opacity within the same light or dark scheme.

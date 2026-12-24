@@ -84,21 +84,9 @@ impl RepeatPlan {
                 let copies = free.saturating_mul(64) / self.repeat_size;
                 (copies + 63) / 64
             };
-            let mut repetitions = repetitions.max(1) as usize;
+            // Copies past the limit are left out (CSS Grid 2 §5.4).
             let most = room / repeat.tracks.len();
-            // Percentages of no width count as one pixel each, too many of which are left out
-            // (CSS Grid 2 §5.4).
-            if geometry.basis[axis].is_none()
-                && repeat
-                    .tracks
-                    .iter()
-                    .any(|t| tracks::track_reads_basis(t, calc))
-            {
-                repetitions = repetitions.min(most);
-            }
-            if repetitions > most {
-                return Err(placement::track_limit());
-            }
+            let repetitions = (repetitions.max(1) as usize).min(most);
             self.expanded = repetitions * repeat.tracks.len();
             return Ok(true);
         }

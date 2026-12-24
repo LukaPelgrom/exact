@@ -168,7 +168,8 @@ pub(super) fn script(
             if crate::routes::fragment_link(plan, binding.expr) {
                 plan.facts.fragment_href.set(true);
             }
-            urls.push((site, value));
+            let (attributes, away) = crate::routes::link(plan, binding.expr, &value);
+            urls.push((site, value, away.then_some(attributes)));
         }
     }
     let encodes = (literal_build || !urls.is_empty()) && crate::routes::prelude_encodes(plan);
@@ -183,7 +184,11 @@ pub(super) fn script(
             js.push_str("let d;try{d=routeURL(location.pathname+location.search,true);}catch(refusal){r.textContent=JSON.stringify(refusal);return;}const routeTop=()=>[0,d.row.name,d.url,'',paramNames.map(n=>d.params[n]||''),''];");
         }
         js.push_str(&crate::routes::href_helper(plan)?);
-        for (site, value) in urls {
+        for (site, value, away) in urls {
+            if let Some(link) = away {
+                js.push_str(&format!(r#"for(const [k,v]of Object.entries({{{link}}}))r.querySelector('[data-k="n{}"]').setAttribute(k,v);"#,site.0));
+                continue;
+            }
             if !plan.facts.route_options.external_paths.is_empty() {
                 js.push_str(&format!(r#"{{const a=r.querySelector('[data-k="n{}"]'),s={value};a.setAttribute('href',routeHref(s));a.dataset.exactLocal=+(s!==a.getAttribute('href'));}}"#,site.0));
                 continue;

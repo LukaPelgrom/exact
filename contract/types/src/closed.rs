@@ -119,6 +119,7 @@ fn is_closed_candidate(file: &File, c: &Component, ct: &ComponentTypes) -> bool 
         && c.sequences.is_empty()
         && c.tools.is_empty()
         && c.provides.is_empty()
+        && c.exposes.is_empty()
         && c.injects.is_empty()
         && c.params.list.is_empty()
         && c.anatomy.is_empty()

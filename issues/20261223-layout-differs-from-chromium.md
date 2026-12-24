@@ -33,8 +33,12 @@ do. A rate below 1 comes from 100,000 trees or more.
 Without these cases no block, grid or lanes difference is left in 200,000 trees of each kind. What
 still differs there is inside flex containers: 9, 4 and 5 trees of the 200,000.
 
-The trees above have no wrapping flex columns. With them, 7 more grid, 7 more block, 6 more lanes and
-24 more flex trees of 10,000 differ, mostly in the width of the wrapping column or its items.
+The trees above have no wrapping flex columns. With them, 14 flex, 5 grid, 1 block and 1 lanes tree of
+10,000 differ, nearly all in the width of an item of such a column. Firefox agrees with Exact on each
+it can lay out.
+
+Trees with `calc()`, `min()`, `max()` and `clamp()` in place of half their percentages differ no more
+often than trees without.
 
 The trees also have no floats, tables, vertical text, subgrids, scroll bars, fragmentation or
 `flow-tolerance` other than 0. The gaps that LLP 1186.000 names are not counted.
@@ -95,7 +99,14 @@ grows. Chromium then breaks the column's line at its content height, and the col
 - The space that sharing a baseline puts before an item counts in lanes as it does in a grid, where it
   does not add to an authored minimum. Chromium adds it to one in lanes if the lanes place the item, or
   the one it shares the baseline with.
-
+- The flex base size of a grid is its content's size without its `min-width` or `min-height` (CSS
+  Flexbox 1 §9.2, step 3). Chromium stretches the grid's automatic tracks to that minimum (CSS Grid 2
+  §12.8) and takes the result as the base: in a column 200px high, a grid at `min-height: 60px` and a
+  box, both with 20px of content and `flex-grow: 1`, are 120 and 80px high there, and 100px each here
+  and in Firefox. This is about 1 of 10,000 trees with flex at the root.
+- An item of a wrapping flex column that does not stretch fits its content into the container's width
+  (CSS Flexbox 1 §9.4, step 7). In Chromium it can be as wide as its line: next to a box 150px wide in a
+  column 136px wide, a 200px text is 150px wide there, and 136px here and in Firefox.
 - A scroll bar takes no room, as on iOS, Android and a Mac with a trackpad, where it is drawn over
   the content. Chromium on Linux and Windows takes 15px from a box with `overflow: scroll`, and from one
   with `overflow: auto` whose content is larger. Whether hosts with such bars should take the room is
@@ -137,3 +148,9 @@ lanes to compare.
   with images at 100%, and an empty box at 3:2 in a grid at 1:2 in a grid 300px wide, where the inner
   grid is 900px wide in Chromium and 300px here and in Firefox, with a box 900px wide here and 300px
   in Firefox.
+
+## Out of an app's reach
+
+A table keeps its size when a `tbody` or `tr` is removed and the boxes in it are not. No turn an app
+can make does this: a removed row takes everything in it along (`retire_row` in
+`engine/core/src/keyed.rs`). Only a direct call of `Turn::remove` with that one box can.

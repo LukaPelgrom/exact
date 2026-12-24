@@ -140,20 +140,21 @@ pub(crate) fn emit_pattern_cond(
                 asm.bool(false);
                 return Ok(());
             }
-            let matched = asm.label();
+            // Joined cases nest like `a || b`. The web cannot print branches that cross.
             let done = asm.label();
-            for lit in lits {
+            for (i, lit) in lits.iter().enumerate() {
                 load_subject(l, asm, scope, locals)?;
                 let sid = l.b.str(lit);
                 asm.str(sid);
                 asm.simple(Opcode::Eq);
-                asm.simple(Opcode::Not);
-                asm.jump_if_false(matched);
+                if i + 1 < lits.len() {
+                    let next = asm.label();
+                    asm.jump_if_false(next);
+                    asm.bool(true);
+                    asm.jump(done);
+                    asm.place(next);
+                }
             }
-            asm.bool(false);
-            asm.jump(done);
-            asm.place(matched);
-            asm.bool(true);
             asm.place(done);
             Ok(())
         }

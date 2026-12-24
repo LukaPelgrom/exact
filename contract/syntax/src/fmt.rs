@@ -118,7 +118,7 @@ fn shorten_provides(file: &File, tokens: &mut Vec<Token>) {
     let mut prefixes: Vec<_> = file
         .components
         .iter()
-        .flat_map(|c| &c.provides)
+        .flat_map(|c| c.provider_bindings())
         .filter_map(|binding| {
             let start = tokens
                 .binary_search_by_key(&binding.span, |t| t.span)

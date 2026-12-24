@@ -1,6 +1,8 @@
 package exact.android
 
 import android.text.TextPaint
+import android.view.Display
+import android.view.Window
 
 import exact.android.images.ImageCacheKey
 import exact.android.images.ImageStore
@@ -114,7 +116,9 @@ object AndroidHybridRegressionTest {
         testBidiUtf16SelectionPreservation()
         testTextareaViewport()
         testKeyboardInsets()
+        testWindowRefresh()
         testFieldReveal()
+        testKeyboardMotion()
         testFieldPlacement()
         testFieldBackgroundAndAutofocus()
         testWholeDeltaPreservesScrollAcrossSameGenAndDropsOnRenewal()
@@ -126,6 +130,35 @@ object AndroidHybridRegressionTest {
         testCaretColour()
         Wave3AccessibilityTest.runAll()
         println("AndroidHybridRegressionTest passed")
+    }
+
+    @Suppress("DEPRECATION")
+    private fun testWindowRefresh() {
+        // The SDK hides the constructors. The JVM doubles expose them for this fixture.
+        val window = Window::class.java.getConstructor().newInstance()
+        val display = window.windowManager.defaultDisplay
+        val mode = Display.Mode::class.java.getConstructor(Int::class.java, Int::class.java, Float::class.java)
+        val current = mode.newInstance(1080, 2400, 60f)
+        val wide = mode.newInstance(1440, 2400, 144f)
+        val tall = mode.newInstance(1080, 2560, 165f)
+        val fast = mode.newInstance(1080, 2400, 89.9f)
+        display.javaClass.getField("current").set(display, current)
+        display.javaClass.getField("modes").set(display, arrayOf(wide, fast, current, tall))
+        val updates = window.javaClass.getField("updates")
+        window.preferFastestRefresh(false)
+        window.preferFastestRefresh(true)
+        window.preferFastestRefresh(true)
+        requireHybridEquals(89.9f, window.attributes.preferredRefreshRate, "fastest at this resolution")
+        requireHybridEquals(0, window.attributes.preferredDisplayModeId, "no mode switch")
+        requireHybridEquals(1, updates.getInt(window), "one window update during motion")
+        display.javaClass.getField("current").set(display, wide)
+        window.preferFastestRefresh(true, displayChanged = true)
+        requireHybridEquals(144f, window.attributes.preferredRefreshRate, "new resolution during motion")
+        window.preferFastestRefresh(false)
+        requireHybridEquals(0f, window.attributes.preferredRefreshRate, "release at rest")
+        display.javaClass.getField("modes").set(display, arrayOf(tall))
+        window.preferFastestRefresh(true)
+        requireHybridEquals(3, updates.getInt(window), "no vote without a matching mode")
     }
 
     private fun testRootSettingsEntry() {

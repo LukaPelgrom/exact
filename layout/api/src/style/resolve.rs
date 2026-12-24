@@ -732,13 +732,49 @@ pub fn all_zero_edges(edges: &[LengthValue; 4]) -> bool {
 }
 
 /// Resolve four non-negative edge lengths (such as padding) against a shared basis.
-#[inline(never)]
+#[inline]
 pub fn resolve_nonneg_edges(
     values: &[LengthValue; 4],
     basis: Option<LayoutUnit>,
     calc: &CalcTable,
 ) -> Result<[LayoutUnit; 4], UnitDiagnostic> {
+    if all_zero_edges(values) {
+        return Ok([LayoutUnit::ZERO; 4]);
+    }
+    resolve_nonneg_edges_slow(values, basis, calc)
+}
+
+#[inline(never)]
+fn resolve_nonneg_edges_slow(
+    values: &[LengthValue; 4],
+    basis: Option<LayoutUnit>,
+    calc: &CalcTable,
+) -> Result<[LayoutUnit; 4], UnitDiagnostic> {
     resolve_edges::<false>(values, basis, calc)
+}
+
+/// A horizontal box's padding, and `padding` and `border` together in each axis.
+#[inline(always)]
+pub fn pad_and_edges(
+    padding: &[LengthValue; 4],
+    b: LayoutSides,
+    basis: Option<LayoutUnit>,
+    calc: &CalcTable,
+) -> Result<([LayoutUnit; 4], [LayoutUnit; 2]), UnitDiagnostic> {
+    if all_zero_edges(padding) {
+        let edges = if b == LayoutSides::default() {
+            [LayoutUnit::ZERO; 2]
+        } else {
+            [b.left + b.right, b.top + b.bottom]
+        };
+        return Ok(([LayoutUnit::ZERO; 4], edges));
+    }
+    let pad = resolve_nonneg_edges(padding, basis, calc)?;
+    let edges = [
+        pad[3] + pad[1] + b.left + b.right,
+        pad[0] + pad[2] + b.top + b.bottom,
+    ];
+    Ok((pad, edges))
 }
 
 /// Resolve four signed edge lengths (such as margin, with `auto` mapped to zero) against a shared basis.

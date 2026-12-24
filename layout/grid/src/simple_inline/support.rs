@@ -869,14 +869,9 @@ pub(super) fn upper_min_content_inline(
                 cw = cw.max(cs.specified_border_size(fb, 0, cedges));
             }
         }
-        let m = if all_zero_edges(&cs.margin) {
-            0i64
-        } else {
-            let mv = resolve_lengths(cs.margin, [None; 4], calc).ok()?;
-            i64::from(mv[3].unwrap_or_default().max(LayoutUnit::ZERO).raw())
-                + i64::from(mv[1].unwrap_or_default().max(LayoutUnit::ZERO).raw())
-        };
-        let outer = i64::from(cw.raw()) + m;
+        // A bound leaves out what a negative margin takes off.
+        let [_, right, _, left] = resolve_nonneg_edges(&cs.margin, None, calc).ok()?;
+        let outer = i64::from(cw.raw()) + i64::from(left.raw()) + i64::from(right.raw());
         if is_nowrap_row {
             if count > 0 {
                 acc += i64::from(gap.raw());
@@ -1005,12 +1000,7 @@ pub(super) fn item_min_inline_upper(
     let calc = tree.calc_table();
     let bounds = intrinsic_inline_bounds(cs, calc)?;
     let (edges, min_bound, max_bound) = bounds;
-    let margins = if all_zero_edges(&cs.margin) {
-        0i64
-    } else {
-        let mv = resolve_lengths(cs.margin, [None; 4], calc).ok()?;
-        i64::from(mv[3].unwrap_or_default().raw()) + i64::from(mv[1].unwrap_or_default().raw())
-    };
+    let margins = i64::from(signed_h_margin(cs, calc)?.raw());
     let content_minimum = matches!(cs.overflow[0], Overflow::Visible | Overflow::Clip);
     let minimum = if let Some(minimum) = specified_minimum(cs, calc, bounds)? {
         minimum
@@ -1077,16 +1067,8 @@ fn box_pad_edges(
     basis_x: Option<LayoutUnit>,
     calc: &CalcTable,
 ) -> Option<([LayoutUnit; 4], LayoutSides, [LayoutUnit; 2])> {
-    let pad = if all_zero_edges(&cs.padding) {
-        [LayoutUnit::ZERO; 4]
-    } else {
-        resolve_nonneg_edges(&cs.padding, basis_x, calc).ok()?
-    };
     let border = cs.padding_edge_inset();
-    let edges = [
-        pad[3] + pad[1] + border.left + border.right,
-        pad[0] + pad[2] + border.top + border.bottom,
-    ];
+    let (pad, edges) = pad_and_edges(&cs.padding, border, basis_x, calc).ok()?;
     Some((pad, border, edges))
 }
 
@@ -1179,6 +1161,6 @@ fn solve_leaf_grid_item(
     }
     let ([w, h], baseline, proof) =
         measure_simple_leaf(tree, ch, src.as_ref(), space, edges, leaf_memos)?;
-    let bl_box = baseline.map(|b| b + pad[0] + border.top);
+    let bl_box = baseline.map(|b| leaf_baseline(tree, ch, h, pad[0] + border.top, b));
     Some((w, h, physical_sides(pad), bl_box, proof))
 }

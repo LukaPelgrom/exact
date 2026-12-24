@@ -186,6 +186,15 @@ import UIKit
     navigation.first { $0.value === controller }?.key
   }
 
+  // An undimmed sheet can leave the presenter or a lower sheet interactive.
+  func reorderView(_ layer: CALayer?) -> UIView? {
+    guard let layer else { return nil }
+    return navigation.values.first { nav in
+      guard let view = nav.viewIfLoaded, view.window != nil, !view.isHidden else { return false }
+      return sequence(first: layer, next: \.superlayer).contains(view.layer) && !isRetiring(nav)
+    }?.viewIfLoaded
+  }
+
   /// The topmost visible window-attached modal view across active, retiring, and displaced chains.
   var windowedView: UIView? {
     let isVisible: (UIView?) -> Bool = { $0?.window != nil && $0?.isHidden == false }

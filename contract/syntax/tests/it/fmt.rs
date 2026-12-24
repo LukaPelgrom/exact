@@ -495,6 +495,18 @@ preview "Wallet":
 }
 
 #[test]
+fn slot_bindings_shorten_in_both_modes_and_gain_a_colon_in_canonical_mode() {
+    let src =
+        "component Wallet:\n  state coins = 3\n  slot\n    coins = coins\n  view:\n    children\n";
+    let short = src.replace("coins = coins", "coins");
+    assert_eq!(format(src).unwrap(), short);
+    assert_eq!(
+        format_canonical(src).unwrap(),
+        short.replace("slot", "slot:")
+    );
+}
+
+#[test]
 fn provides_shorten_in_one_pass_when_the_root_is_declared_last() {
     let src = r#"app Root uses []
 

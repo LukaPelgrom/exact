@@ -45,7 +45,11 @@ struct Scratch(std::path::PathBuf);
 
 impl Scratch {
     fn create() -> Result<Self> {
-        let path = std::env::temp_dir().join(format!("exact-forms-{}", std::process::id()));
+        Self::named("exact-forms")
+    }
+
+    fn named(name: &str) -> Result<Self> {
+        let path = std::env::temp_dir().join(format!("{name}-{}", std::process::id()));
         std::fs::create_dir(&path).map_err(|error| format!("create test directory: {error}"))?;
         Ok(Self(path))
     }
@@ -268,6 +272,45 @@ fn report<const N: usize>(checks: [(&str, Result<()>); N]) -> Result<()> {
     } else {
         Err(failures.join("\n").into())
     }
+}
+
+#[test]
+fn app_and_dialog_seeds_match_and_compile() -> Result<()> {
+    let scratch = Scratch::named("exact-forms-seeds")?;
+    let [counted, seeded, without_submit] =
+        ["counted", "seeded", "without-submit"].map(|name| scratch.0.join(name));
+    products::counted_source(&root().join("apps/navigation-forms"), &counted)?;
+    products::seeded_source(&counted, &seeded)?;
+    products::without_submit_source(&counted, &without_submit)?;
+    for app in [counted, seeded, without_submit] {
+        contract::compile_path(&app.join("app.contract")).map_err(|error| error.to_string())?;
+    }
+
+    let compile = |name: &str, source: &str| {
+        contract::compile_path_source(&scratch.0.join(name), source)
+            .map(drop)
+            .map_err(|error| error.to_string())
+    };
+    let (ordinary, image, stock) = commands::guard_only_sources()?;
+    compile("ordinary.contract", ordinary)?;
+    compile("image.contract", &image)?;
+    compile("stock.contract", &stock)?;
+    for retained in [8, 64] {
+        let guarded = products::guarded_source(&scratch.0, retained)?;
+        contract::compile_path(&guarded).map_err(|error| error.to_string())?;
+        compile(
+            &format!("unselected-{retained}.contract"),
+            &commands::unselected_source(retained)?,
+        )?;
+        for (companion, clock) in [(false, false), (true, false), (true, true)] {
+            let dialogs = commands::dialog_source(companion, clock, retained)?;
+            compile(
+                &format!("dialogs-{companion}-{clock}-{retained}.contract"),
+                &dialogs,
+            )?;
+        }
+    }
+    Ok(())
 }
 
 #[test]

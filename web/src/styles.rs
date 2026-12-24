@@ -401,8 +401,12 @@ pub(crate) fn control_paint(
                 }
             } else if super::props::dataset(&b) {
                 for (property, value) in
-                    crate::expr::dataset::surface_colors(plan, b.expr).map_err(|why| (site, why))?
+                    crate::expr::dataset::surface_parts(plan, b.expr).map_err(|why| (site, why))?
                 {
+                    if property == contract_lower::dataset::FRAME_SIZING {
+                        census.frame_sizing.record(plan, site, &node);
+                        continue;
+                    }
                     super::props::surface_paint(plan, census, site, b, property, value)
                         .map_err(|why| (site, why))?;
                 }
@@ -487,6 +491,7 @@ pub(crate) fn node_styles(
             declaration(node.style, id, plan)
         };
         let declaration = match declaration {
+            Ok(css) if id == StyleId::Display => census.frame_sizing.display(site as usize, css),
             Ok(css) => css,
             Err(reason) => {
                 let owner =

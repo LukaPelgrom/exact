@@ -891,7 +891,8 @@ component Card
   view
     text own testId="own"
 "#;
-/// One digest of every file `source` publishes with `manifest`, by path and bytes.
+/// One digest of every file `source` publishes with `manifest`, by path and bytes, without the
+/// digest of its inputs.
 fn site_digest(source: &str, manifest: &str, development: bool) -> String {
     use sha2::{Digest, Sha256};
     // A development site's provenance names the app's directory: one name
@@ -929,7 +930,15 @@ fn site_digest(source: &str, manifest: &str, development: bool) -> String {
             .to_string_lossy()
             .into_owned();
         hash.update(format!("{name}\0").as_bytes());
-        hash.update(std::fs::read(&file).unwrap());
+        let mut bytes = std::fs::read(&file).unwrap();
+        // The record's input digest covers the encoded plan: it moves with every change of the
+        // plan format, while the pages stay the same.
+        if name == "provenance.json" {
+            let record = String::from_utf8(bytes).unwrap();
+            let (before, digest) = record.split_once(r#""inputs_sha256":""#).unwrap();
+            bytes = [before, &digest[64..]].concat().into_bytes();
+        }
+        hash.update(bytes);
     }
     format!("{:x}", hash.finalize())
 }

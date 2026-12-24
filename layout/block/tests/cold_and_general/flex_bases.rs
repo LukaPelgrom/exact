@@ -37,3 +37,43 @@ fn a_percentage_minimum_height_is_not_an_items_base() {
         ],
     );
 }
+
+/// A percentage limit counts no repeated rows in a grid's flex base size, and one in pixels does.
+/// The numbers are Chromium's, and for the percentages Firefox's too.
+#[test]
+fn a_percentage_limit_repeats_no_rows_in_an_items_base() {
+    let rows = |limit: fn(&mut BoxStyle), height: f32, item: f32| {
+        let mut column = style(Display::Flex);
+        column.flex_direction = FlexDirection::Column;
+        column.size[1] = px(154.);
+        let mut grid = style(Display::Grid);
+        limit(&mut grid);
+        grid.grid_container.auto_repeat[1] = Some(GridAutoRepeat {
+            at: 0,
+            tracks: vec![GridTrackSize::Length(px(20.))],
+            fit: false,
+        });
+        let mut spanning = style(Display::Block);
+        spanning.grid_item.placement[1][0] = GridLine::Span(2);
+        assert_boxes(
+            node(column, vec![node(grid, vec![node(spanning, vec![])])]),
+            &[
+                [0., 0., 320., 154.],
+                [0., 0., 320., height],
+                [0., 0., 320., item],
+            ],
+        );
+    };
+    rows(
+        |grid| grid.max_size[1] = LengthValue::Percent(0.25),
+        20.,
+        20.,
+    );
+    rows(
+        |grid| grid.min_size[1] = LengthValue::Percent(0.5),
+        77.,
+        40.,
+    );
+    rows(|grid| grid.max_size[1] = px(50.), 40., 40.);
+    rows(|grid| grid.min_size[1] = px(77.), 80., 40.);
+}

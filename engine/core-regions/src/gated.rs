@@ -11,7 +11,7 @@ use exact_core::keyed::instances::{Context, Instances, LocalWrites};
 use exact_core::keyed::schedule::{Group, Site, MAX_KEYED_DEPTH};
 use exact_core::keyed::tree::Node;
 use exact_core_eval::{ReadSite, Scope, Trap};
-use exact_plan::{NodesId, Opcode, Plan, RegionKind, Value};
+use exact_plan::{ArmsId, NodesId, Opcode, Plan, RegionKind, Value};
 
 /// How a node stands at a gate.
 #[derive(Clone, Copy, PartialEq)]
@@ -119,7 +119,7 @@ pub fn render<G: Gate>(
         row_region: None,
     };
     walk.append(
-        (forest.tree.root, Cow::Borrowed(""), None),
+        (forest.tree.root, Cow::Borrowed("")),
         scope,
         &Context::default(),
         &mut rows,
@@ -182,7 +182,6 @@ pub fn occurrence<G: Gate>(
             &mut rows,
             &mut run,
             ScopePath::default(),
-            None,
         )
     })();
     let reads = crate::finish_reads(scope, earlier);
@@ -195,34 +194,26 @@ pub fn occurrence<G: Gate>(
     })
 }
 
-fn choice_wrappers(forest: &Forest, p: &Plan, group: Group) -> Option<[u32; 2]> {
-    let Group::Arm(arm) = group else {
-        return None;
-    };
-    let outer = &p.regions[p.arms[arm as usize].region.0 as usize];
-    if outer.kind != RegionKind::Each || !forest.arm_slots(arm).is_empty() {
-        return None;
+/// An arm with a single root can pass its span through a condition or
+/// component to the container that owns the next collection.
+fn forwards_children(forest: &Forest, p: &Plan, arm: ArmsId) -> bool {
+    match only_site(&forest.tree, Group::Arm(arm.0)) {
+        Some(Site::Branch(i)) => p.regions[i as usize].kind == RegionKind::When,
+        Some(Site::Use(_)) => true,
+        Some(Site::Node(id)) => {
+            // A keyed row of plain leaves needs only the row's own subscriptions.
+            p.region(p.arm(arm).region).kind != RegionKind::Each
+                || forest
+                    .tree
+                    .children(Group::Node(id))
+                    .iter()
+                    .any(|child| match child.unpack() {
+                        Site::Node(n) => !forest.tree.children(Group::Node(n)).is_empty(),
+                        _ => true,
+                    })
+        }
+        _ => false,
     }
-    let Site::Branch(i) = only_site(&forest.tree, group)? else {
-        return None;
-    };
-    let r = &p.regions[i as usize];
-    if r.kind != RegionKind::When || r.arms.len != 2 {
-        return None;
-    }
-    let [a, b] = [r.arms.start, r.arms.start + 1];
-    Some([
-        single_node(forest, Group::Arm(a))?,
-        single_node(forest, Group::Arm(b))?,
-    ])
-}
-
-fn guard_site(forest: &Forest, p: &Plan, region: u32, branch: usize) -> Option<Site> {
-    let arm = p.regions[region as usize].arms.iter().nth(branch)?.0;
-    if !forest.arm_slots(arm).is_empty() {
-        return None;
-    }
-    only_site(&forest.tree, Group::Arm(arm))
 }
 
 pub(super) fn binding_value(
@@ -265,7 +256,6 @@ impl<G: Gate> Walk<'_, G> {
 
     /// One branch of a region at `path`, keyed `key`, in its frame: the arm's state and
     /// its nodes, appended to `rows`.
-    #[allow(clippy::too_many_arguments)]
     fn arm(
         &mut self,
         at: Arm,
@@ -274,7 +264,6 @@ impl<G: Gate> Walk<'_, G> {
         rows: &mut Vec<Node<Value>>,
         run: &mut Run<'_, '_>,
         slots: ScopePath<'_>,
-        split_node: Option<u32>,
     ) -> Result<(), Trap> {
         let (forest, p) = (self.forest, self.p);
         frame.track_owned = run.hook.as_deref().is_some_and(Sole::tracks_owned);
@@ -317,9 +306,8 @@ impl<G: Gate> Walk<'_, G> {
                 chain: link.as_ref(),
                 ..slots
             };
-            frame.forward_siblings |= split_node.is_some();
             this.append(
-                (Group::Arm(arm.0), Cow::Owned(prefix), split_node),
+                (Group::Arm(arm.0), Cow::Owned(prefix)),
                 frame,
                 &context,
                 rows,
@@ -418,7 +406,7 @@ impl<G: Gate> Walk<'_, G> {
             let inside = this.inside_panel;
             this.inside_panel |= stand == Stand::Open;
             let result = this.append(
-                (group, Cow::Borrowed(&node.row.key), None),
+                (group, Cow::Borrowed(&node.row.key)),
                 scope,
                 context,
                 &mut node.children,
@@ -434,7 +422,7 @@ impl<G: Gate> Walk<'_, G> {
 
     fn append(
         &mut self,
-        (at, mut prefix, wrapper): (Group, Cow<'_, str>, Option<u32>),
+        (at, mut prefix): (Group, Cow<'_, str>),
         scope: &mut dyn Scope,
         context: &Context<Value>,
         rows: &mut Vec<Node<Value>>,
@@ -442,19 +430,11 @@ impl<G: Gate> Walk<'_, G> {
         slots: ScopePath<'_>,
     ) -> Result<(), Trap> {
         let (forest, p) = (self.forest, self.p);
-        if let Some(id) = wrapper {
-            prefix.to_mut().push_str("/0");
-            return self.emit_node(id, prefix.into_owned(), scope, context, rows, run, slots);
-        }
         let children = forest.tree.children(at);
         let available = !children.is_empty() && scope.siblings().is_some();
-        let choice = available.then(|| choice_wrappers(forest, p, at)).flatten();
-        // A chain of conditions owns one span in the enclosing collection.
-        // Only the selected wrapper's children start a new sibling list.
-        let chained = available
-            && matches!(at, Group::Arm(a)
-            if p.regions[p.arms[a as usize].region.0 as usize].kind == RegionKind::When);
-        let split = available && choice.is_none() && !chained;
+        // An item and its chain of conditions own one span. Only the
+        // selected container's children start a new sibling list.
+        let split = available && matches!(at, Group::Node(_));
         for (position, &packed) in children.iter().enumerate() {
             // Only the final sibling can extend the arm address in place.
             let mut path = match &mut prefix {
@@ -480,12 +460,10 @@ impl<G: Gate> Walk<'_, G> {
                         let mut selected = None;
                         let mut guard = split_rows.then(|| forest.empty_guard(i, p)).flatten();
                         let spec = &p.regions[i as usize];
-                        let group = Group::Arm(spec.arms.start);
-                        let forward_choice = split_rows
-                            && spec.arms.len == 1
-                            && choice_wrappers(forest, p, group).is_some();
+                        let forward = |arm| forwards_children(forest, p, arm);
+                        let forward_row = split_rows && forward(ArmsId(spec.arms.start));
                         let is_when = spec.kind == RegionKind::When;
-                        let split_when = (split || chained) && is_when;
+                        let split_when = available && is_when;
                         let watch_row = is_when.then_some(self.row_region).flatten();
                         region.visit(
                             p,
@@ -494,6 +472,8 @@ impl<G: Gate> Walk<'_, G> {
                             run,
                             |branch, prefix, frame, run| {
                                 let row = frame.index.filter(|_| split_rows);
+                                // A nested row's empty arm says nothing about the enclosing row.
+                                let enclosing = self.first_branch;
                                 if let Some(index) = row {
                                     if index == 0
                                         && frame
@@ -517,14 +497,13 @@ impl<G: Gate> Walk<'_, G> {
                                         return Ok(());
                                     }
                                     self.first_branch = None;
-                                    frame.forward_siblings = forward_choice;
                                 } else {
                                     self.first_branch.get_or_insert(branch);
                                 }
-                                if choice.is_some() || split_when {
-                                    if let Some((parts, _)) = frame.outer.siblings() {
-                                        parts.enter_choice(&prefix);
-                                    }
+                                if forward_row || split_when {
+                                    frame.outer.siblings().unwrap().0.enter_arm(&prefix);
+                                    frame.forward_siblings = forward_row
+                                        || spec.arms.iter().nth(branch).is_some_and(forward);
                                 }
                                 let at = Arm {
                                     region: i,
@@ -532,21 +511,7 @@ impl<G: Gate> Walk<'_, G> {
                                     prefix,
                                     subject_pc,
                                 };
-                                let split_node = if split_when {
-                                    match guard_site(forest, p, i, branch) {
-                                        Some(Site::Node(id)) => Some(id),
-                                        Some(Site::Branch(sub))
-                                            if p.regions[sub as usize].kind == RegionKind::When =>
-                                        {
-                                            frame.forward_siblings = true;
-                                            None
-                                        }
-                                        _ => None,
-                                    }
-                                } else {
-                                    choice.map(|ids| ids[branch])
-                                };
-                                self.arm(at, frame, context, rows, run, slots, split_node)?;
+                                self.arm(at, frame, context, rows, run, slots)?;
                                 if let Some(index) = row {
                                     run.finish(
                                         frame.outer,
@@ -554,6 +519,7 @@ impl<G: Gate> Walk<'_, G> {
                                         rows.len(),
                                         self.first_branch == Some(1),
                                     );
+                                    self.first_branch = enclosing;
                                 }
                                 Ok(())
                             },
@@ -573,12 +539,10 @@ impl<G: Gate> Walk<'_, G> {
                     )?;
                     let child = call.frame.context.clone();
                     let next_slots = ScopePath::enter(&call.link);
-                    let wrapper = (split && call.can_split)
-                        .then(|| single_node(forest, call.body))
-                        .flatten();
-                    call.frame.forward_siblings = wrapper.is_some();
+                    call.frame.forward_siblings =
+                        available && call.can_split && single_node(forest, call.body).is_some();
                     let result = this.append(
-                        (call.body, Cow::Owned(call.path), wrapper),
+                        (call.body, Cow::Owned(call.path)),
                         &mut call.frame,
                         &child,
                         rows,
@@ -601,7 +565,7 @@ impl<G: Gate> Walk<'_, G> {
                         let mut caller = run.caller(context, scope);
                         self.descend(true, |this| {
                             this.append(
-                                (Group::Arm(fill_arm), Cow::Owned(slot_path), None),
+                                (Group::Arm(fill_arm), Cow::Owned(slot_path)),
                                 &mut caller,
                                 context,
                                 rows,

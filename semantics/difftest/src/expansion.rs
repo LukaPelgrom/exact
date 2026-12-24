@@ -189,7 +189,8 @@ fn verdict(lines: &[String], rust: Option<&[String]>) -> (Verdict, Option<String
         .position(|(a, b)| a != b)
         .or((flat.len() != comp.len()).then(|| flat.len().min(comp.len())));
     let runner_diff = rust.and_then(|r| {
-        let r = comparable(r, false);
+        // A shared item can still have an inline parent with lifted slots.
+        let r = comparable(r, true);
         r.iter()
             .zip(&comp)
             .position(|(a, b)| a != b)
@@ -422,7 +423,13 @@ mod tests {
             "slot count n3ff0000000000000",
         ]
         .map(str::to_string);
-        assert!(matches!(verdict(&lines, None).0, Verdict::Agree));
+        let mut runner = lines[2..9].to_vec();
+        assert!(matches!(verdict(&lines, Some(&runner)).0, Verdict::Agree));
+        runner[5] = "slot count n4000000000000000".into();
+        assert!(matches!(
+            verdict(&lines, Some(&runner)).0,
+            Verdict::Diverge { .. }
+        ));
     }
 
     #[test]

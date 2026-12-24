@@ -718,10 +718,14 @@ object PlainStubParityTest {
                     "exact.android.CanvasHitResult",
                     "exact.android.CanvasHitTestKt",
                     "exact.android.SceneState",
+                    "exact.android.SceneMetadataKt",
                 ]),
             "javap on the listener-free host",
         );
         for helper in [
+            "beginSnap",
+            "cancelSnapSettle",
+            "OverScroller.forceFinished",
             "LayoutPanStubKt",
             "beginLayoutPan",
             "startPanVelocity",

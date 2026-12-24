@@ -108,6 +108,7 @@ fn declaration(
     binding: &exact_plan::BindingsRow,
     style: StyleId,
     value: &Value,
+    preview_grid: bool,
 ) -> Option<String> {
     let mut patch = exact_kernel_style::StyleProps::default();
     let (applied, names) = exact_kernel_style::style::theme::recorded(|| {
@@ -118,6 +119,11 @@ fn declaration(
     (names.is_empty() && !styles::root_value(&patch) && !styles::paired_shadow(&patch))
         .then_some(())?;
     let text = styles::declaration(&patch, style, plan).ok()?;
+    let text = if preview_grid {
+        crate::preview::grid_display(text)
+    } else {
+        text
+    };
     let text = text.strip_suffix(';')?;
     (!text.contains(';')).then(|| text.to_owned())
 }
@@ -154,7 +160,7 @@ impl Sheet {
                 let Some((query, yes, no)) = size_choice(plan, binding.expr) else {
                     continue;
                 };
-                let render = |value: &Value| declaration(&view, &binding, style, value);
+                let render = |value: &Value| declaration(&view, &binding, style, value, false);
                 let (Some(on), Some(off)) = (render(&yes), render(&no)) else {
                     continue;
                 };
@@ -381,7 +387,8 @@ pub(crate) fn lower(plan: &mut exact_plan::Plan) -> Sheet {
             let Some(values) = inputs.read(binding.expr) else {
                 continue;
             };
-            let render = |value: &Value| declaration(&view, &binding, style, value);
+            let grid = style == StyleId::Display && crate::preview::pointer_grid(&view, &node);
+            let render = |value: &Value| declaration(&view, &binding, style, value, grid);
             let [Some(fine), Some(coarse), Some(none)] = values.each_ref().map(render) else {
                 continue;
             };

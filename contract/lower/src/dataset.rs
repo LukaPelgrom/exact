@@ -288,8 +288,14 @@ fn gesture_refusal(tag: &str, a: &Attr) -> Option<LowerError> {
     None
 }
 
-/// Reserved dataset keys carry literal part paint without adding layout nodes.
+/// CSS sizing of an embedded document (LLP 1241).
+pub const FRAME_SIZING: &str = "frame-sizing";
+/// Reserved dataset key for frames that request the document's height.
+pub const FRAME_SIZING_KEY: &str = "exact-frame-sizing";
+
+/// Reserved dataset keys carry literal browser declarations without adding layout nodes.
 pub const PAINT_PARTS: &[(&str, &str, &str)] = &[
+    (FRAME_SIZING, FRAME_SIZING_KEY, FRAME_SIZING),
     (
         "::slider-track height",
         "exact-slider-track-height",
@@ -360,6 +366,7 @@ pub(crate) fn part_key(name: &str) -> Option<&'static str> {
 /// Check the literal before using it in both a CSS attribute selector and a declaration.
 pub fn part_value(property: &str, value: &str) -> bool {
     match property {
+        FRAME_SIZING => matches!(value, "auto" | "content-height"),
         "transition" => {
             use exact_motion::{Property, TimingFunction, TransitionProperty, Transitions};
             !value.contains(['"', '\\', '<', '>'])
@@ -396,7 +403,7 @@ pub fn part_value(property: &str, value: &str) -> bool {
 
 pub(crate) fn paint_part(name: &str) -> bool {
     name.starts_with("::selection ")
-        || name == "scrollbar-color"
+        || matches!(name, "scrollbar-color" | FRAME_SIZING)
         || name.starts_with("::backdrop ")
         || name.starts_with("::color-swatch ")
         || name.starts_with("::slider-")
@@ -434,6 +441,30 @@ impl Lowerer<'_> {
         }
         let mut words: Vec<&Attr> = attrs.iter().filter(|a| word(&a.name).is_some()).collect();
         for a in attrs.iter().filter(|a| paint_part(&a.name)) {
+            if a.name == FRAME_SIZING {
+                match (tag, &a.value) {
+                    ("iframe", Expr::Str(value, _)) if part_value(FRAME_SIZING, value) => {
+                        if let Some(sites) = &mut self.sites {
+                            sites.frame_sizing.insert(a.span);
+                        }
+                        if value != "auto" {
+                            words.push(a);
+                        }
+                    }
+                    ("iframe", _) => self.errors.push(LowerError {
+                        id: "lower-attr-value",
+                        message: "Set `frame-sizing` to the literal `auto` or `content-height`."
+                            .into(),
+                        span: a.span,
+                    }),
+                    _ => self.errors.push(LowerError {
+                        id: "lower-attr-tag",
+                        message: "Use `frame-sizing` only on an `iframe`.".into(),
+                        span: a.span,
+                    }),
+                }
+                continue;
+            }
             if a.name.starts_with("::backdrop ") {
                 if tag != "dialog" {
                     self.errors.push(LowerError {

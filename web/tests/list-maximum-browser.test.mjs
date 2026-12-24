@@ -15,6 +15,7 @@ import { dialogHints, followingHints, pointerHints, pointerPolicies, shortcutHin
 import { componentPercent, functionIcons, imageAlternatives, symbolTests } from './support/component-values.mjs';
 import { registerPublications } from './support/publications.mjs';
 import { registerSiblingPaths } from './support/sibling-paths.mjs';
+import { unmatchedLinks } from './support/unmatched-links.mjs';
 import { appShortcuts } from './support/app-shortcuts.mjs';
 
 for (const engine of ['chromium','firefox']) for (const dev of [false,true]) {
@@ -217,6 +218,7 @@ const read = (page, id) => page.getByTestId(id).textContent();
 
 registerPublications(build, visit, read, cli);
 registerSiblingPaths(build, visit, cli);
+unmatchedLinks(build, visit, read);
 for (const engine of ['chromium', 'firefox']) {
   test(`a native color well fills its cell and keeps keyboard focus in ${engine}`, async () => {
     const html = publish(`color-well-${engine}`, `component App:

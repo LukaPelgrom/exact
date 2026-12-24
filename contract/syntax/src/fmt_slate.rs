@@ -701,6 +701,7 @@ fn next_is_continued_attr_only(lines: &[&str], start: usize, parent_indent: usiz
         "style"
             | "theme"
             | "provide"
+            | "slot"
             | "chrome"
             | "decoration"
             | "keyframes"

@@ -274,6 +274,7 @@ pub(crate) struct State<E: Engine> {
     work: Vec<Seen>,
     test_work: Option<Vec<Seen>>,
     browsers: BTreeSet<Ticket>,
+    sends: crate::test_faults::DeferredSends,
     /// Some until the first data wait in a test that opens with `before data`.
     deferred: Option<Vec<(CapabilityInfo, Reply)>>,
     pending_failures: Option<Result<Vec<api::TestFailure>, String>>,
@@ -340,6 +341,7 @@ impl<E: Carries + crate::Resolved + crate::Provenance> State<E> {
             work: vec![],
             test_work: None,
             browsers: BTreeSet::new(),
+            sends: Default::default(),
             deferred: None,
             pending_failures: None,
             cancelled: vec![],
@@ -492,10 +494,7 @@ impl<E: Carries + crate::Resolved + crate::Provenance> State<E> {
             Op::State(read) => Answer::State(self.read_state(&read)),
             Op::TestValue(path) => return Ok(Answer::TestValue(self.read_test_value(&path))),
             Op::TestPreference { .. } | Op::TestViewport(..) => return Ok(self.configure_test(op)),
-            Op::TestDeadline => {
-                let engine = self.require_test().map(|()| self.engine.read_engine());
-                return Ok(Answer::TestDeadline(engine.map(Deadlines::deadline)));
-            }
+            Op::TestDeadline => return Ok(Answer::TestDeadline(self.test_schedule())),
             Op::TestClock(step) => Answer::TestClock(
                 self.require_test()
                     .and_then(|()| self.engine.test_clock(step)),
@@ -506,8 +505,15 @@ impl<E: Carries + crate::Resolved + crate::Provenance> State<E> {
                         .and_then(|()| self.engine.test_matches(&path, &comparison)),
                 ));
             }
-            Op::TestPointerMount(_) | Op::TestDismissBrowser if self.require_test().is_err() => {
+            Op::TestPointerMount(_) | Op::TestDismissBrowser | Op::TestSend { .. }
+                if self.require_test().is_err() =>
+            {
                 return Ok(Answer::Verdict(Verdict::AppRefused));
+            }
+            Op::TestSend { slot, defer } => {
+                self.test_send(slot, defer)
+                    .map_err(|why| Refused::new(Code::Malformed, why))?;
+                return Ok(Answer::Verdict(Verdict::Accepted));
             }
             Op::TestPointerMount(node) => {
                 return Ok(self
@@ -769,8 +775,17 @@ impl<E: Carries + crate::Resolved + crate::Provenance> State<E> {
         #[cfg(not(test))]
         let generation = None;
         let work = self.test_work.as_mut().unwrap_or(&mut self.work);
+        let cancelled = self.cancelled.len();
         let sinks = Some((work, &mut self.cancelled, &mut self.asked));
         self.books.take(&mut self.engine, generation, sinks);
+        if self.cancelled.len() > cancelled {
+            self.sends
+                .retain_live(&self.books.outstanding, |ticket, reply| {
+                    if self.books.is_call(&ticket) {
+                        self.saved_calls.insert(ticket, reply);
+                    }
+                });
+        }
         let turns = self.engine.turns(self.turns());
         let moved = !turns.is_empty();
         for turn in turns {
@@ -1138,6 +1153,7 @@ impl<E: Carries + crate::Resolved + crate::Provenance> State<E> {
             .retain(|ticket| books.held.contains_key(ticket));
         self.browsers
             .retain(|ticket| books.outstanding.contains(ticket));
+        self.sends.retain_live(&books.outstanding, |_, _| {});
         self.asked = books
             .outstanding
             .iter()

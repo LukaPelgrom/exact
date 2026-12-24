@@ -25,7 +25,7 @@ impl Shadow {
     pub(super) fn hides(&self, span: Span, target: &Definition) -> bool {
         let kind = matches!(
             target.kind,
-            "local" | "parameter" | "field" | "id" | "testId" | "provide"
+            "local" | "parameter" | "field" | "id" | "testId" | "provide" | "slot"
         );
         let scope = match (&self.component, self.site) {
             (Some(component), _) => target.component.as_ref() == Some(component),

@@ -1,5 +1,5 @@
 extension SessionView {
-  var reorderRoot: CALayer? { pointerRoot.layer }
+  func reorderRoot(forList _: UInt32) -> CALayer? { pointerRoot.layer }
   func reorderPaintLayer(_ id: UInt32) -> CALayer? { nil }
 
   func measureReorderRow(_ id: UInt32, _ out: UnsafeMutablePointer<Double>) -> Bool {

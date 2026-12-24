@@ -216,7 +216,7 @@ fn bindings(file: &mut File, mut visit: impl FnMut(usize, Option<Name>, &mut Exp
 }
 
 fn extra_reads(c: &Component, id: usize, reads: &mut Reads) {
-    for e in c.provides.iter().map(|b| &b.expr).chain(
+    for e in c.provider_bindings().map(|b| &b.expr).chain(
         c.resources
             .iter()
             .flat_map(|r| r.args.iter().chain(&r.gate)),

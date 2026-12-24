@@ -668,7 +668,7 @@ extension ExactMacAppDelegate {
     let inserted = NSAttributedString(attributedString: plain.textStorage!)
     MacMarkdownEditor.configure(plain, face, .labelColor, enabled: false)
     precondition(inserted.isEqual(to: plain.textStorage!), "plain style replaced inserted runs")
-    scratch.applyPlaceholder("Title", colour: nil)
+    scratch.applyPlaceholder("Title", colour: nil, dark: true)
     precondition(scratch.placeholderField?.superview == nil, "nonempty text attached its prompt")
     scratch.applyControlledValue("")
     precondition(
@@ -819,10 +819,19 @@ extension ExactMacAppDelegate {
       let frame = host.convert(view.bounds, from: view)
       precondition(host.bounds.contains(frame), "clipped \(name): \(frame)")
     }
-    window.appearance = NSAppearance(named: .darkAqua)
-    host.appearance = window.appearance
-    host.refreshAllAppearances()
+    let draftSelection = editor.selectedRange()
+    let lightPrompt = editor.placeholderField!.textColor!
+    let owner: any NSAppearanceCustomization = macCoreOffMain ? NSApplication.shared : window
+    owner.appearance = NSAppearance(named: .darkAqua)
+    until { macAppearanceIsDark(editor.effectiveAppearance) }
     capture("dark")
+    precondition(window.firstResponder === editor && editor.selectedRange() == draftSelection)
+    let ink =
+      editor.textStorage!.attribute(.foregroundColor, at: 2, effectiveRange: nil) as? NSColor
+    precondition(ink == packedNSColor(0xE2E4_EAFF), "stale editor appearance")
+    precondition(editor.placeholderField!.textColor! != lightPrompt, "stale draft prompt")
+    let search = host.views[find("search-input")!]!
+    precondition(search.layer?.backgroundColor == packedCGColor(0x2225_2CFF), "stale search fill")
     checkGlass(false)
     precondition(folders() === picker && picker.frame.width <= picker.superview!.bounds.width)
     guard let timerGroup = timer.superview, timer.frame.maxX <= timerGroup.bounds.maxX,
@@ -831,9 +840,6 @@ extension ExactMacAppDelegate {
       fatalError("Timer \(timer.frame) outside \(String(describing: timer.superview?.bounds))")
     }
     checkPicture(editor)
-    let ink =
-      editor.textStorage!.attribute(.foregroundColor, at: 2, effectiveRange: nil) as! NSColor
-    precondition(ink.usingColorSpace(.deviceRGB)!.redComponent > 0.75, "stale editor appearance")
     precondition(range.slider.doubleValue < 252, "pane failed to shrink")
     window.setContentSize(NSSize(width: 1160, height: 760))
     window.layoutIfNeeded()

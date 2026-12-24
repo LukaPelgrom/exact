@@ -306,11 +306,6 @@ impl Intrinsic {
 }
 
 #[inline]
-fn all_zero(edges: &[LengthValue; 4]) -> bool {
-    edges[0].is_zero_px() && edges[1].is_zero_px() && edges[2].is_zero_px() && edges[3].is_zero_px()
-}
-
-#[inline]
 fn resolve_x(
     v: LengthValue,
     basis: Option<U>,
@@ -403,11 +398,7 @@ fn padding_reads_width(s: &BoxStyle) -> bool {
 
 /// The padding and borders of a box across, and the limits of its border-box width.
 fn inline_box(s: &BoxStyle, basis: Option<U>, calc: &CalcTable) -> Option<[U; 3]> {
-    let pad = if all_zero(&s.padding) {
-        [ZERO; 4]
-    } else {
-        resolve_nonneg_edges(&s.padding, basis, calc).ok()?
-    };
+    let pad = resolve_nonneg_edges(&s.padding, basis, calc).ok()?;
     let edges = pad[3] + pad[1] + s.border.left + s.border.right;
     let floor = basis.or(Some(ZERO));
     let min = resolve_x(s.min_size[0], floor, s.box_sizing, edges, calc)?.unwrap_or(edges);
@@ -644,13 +635,9 @@ fn simple_flex_intrinsic(
         {
             return None;
         }
-        let cpad = if all_zero(&cs.padding) {
-            [ZERO; 4]
-        } else {
-            resolve_nonneg_edges(&cs.padding, None, calc).ok()?
-        };
+        let cpad = resolve_nonneg_edges(&cs.padding, None, calc).ok()?;
         let cedges = cpad[3] + cpad[1] + cs.border.left + cs.border.right;
-        let cm_x = if all_zero(&cs.margin) {
+        let cm_x = if all_zero_edges(&cs.margin) {
             0
         } else {
             let cm = resolve_lengths(cs.margin, [Some(ZERO); 4], calc).ok()?;

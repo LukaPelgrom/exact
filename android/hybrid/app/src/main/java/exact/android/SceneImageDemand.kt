@@ -74,8 +74,8 @@ internal fun syncSceneImageDemands(
             specs.add(
                 ImageDemandSpec(
                     url = url,
-                    widthPx = ceil(n.width * density).toInt(),
-                    heightPx = ceil(n.height * density).toInt(),
+                    widthPx = ceil((scene.keyboardMotion.imageWidth(n) ?: n.width) * density).toInt(),
+                    heightPx = ceil((scene.keyboardMotion.imageHeight(n) ?: n.height) * density).toInt(),
                     fit = n.objectFit,
                     priority = if (visible) HTTP_PRIORITY_HIGH else HTTP_PRIORITY_NORMAL,
                 ),

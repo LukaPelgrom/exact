@@ -4671,6 +4671,16 @@ Its result, when it passes:
             },
             "type": "array"
           },
+          "held_sends": {
+            "additionalProperties": {
+              "additionalProperties": {
+                "type": "integer"
+              },
+              "type": "object"
+            },
+            "description": "Pending reply counts by clock settle line and mutation slot.",
+            "type": "object"
+          },
           "injected": {
             "items": {
               "type": "object"

@@ -426,3 +426,34 @@ fn an_item_in_a_row_can_go_before_one_that_starts_above_it() {
         ],
     );
 }
+
+/// Columns are sized first as if rows had their fixed maximum, so an image stretched over such
+/// rows does not have them sized again within the maximum height. The numbers are Chromium's and
+/// Firefox's.
+#[test]
+fn an_image_over_rows_with_a_fixed_maximum_leaves_their_heights() {
+    let mut grid = style(Display::Grid);
+    grid.max_size[1] = px(144.);
+    grid.grid_container.auto_tracks[1] = vec![GridTrackSize::MinMax(Box::new((
+        GridTrackSize::Auto,
+        GridTrackSize::Length(px(29.)),
+    )))];
+    let mut picture = style(Display::Block);
+    picture.grid_item.placement[1][0] = GridLine::Span(2);
+    picture.grid_item.align_self = GridAlignment::Standard(AlignSelf::Stretch);
+    let mut high = style(Display::Block);
+    high.size[1] = px(64.);
+    let last = style(Display::Block);
+    assert_boxes(
+        node(
+            grid,
+            vec![image(picture), node(high, vec![]), node(last, vec![])],
+        ),
+        &[
+            [0., 0., 320., 144.],
+            [0., 0., 116., 58.],
+            [0., 58., 320., 64.],
+            [0., 122., 320., 29.],
+        ],
+    );
+}

@@ -1199,7 +1199,10 @@ pub(super) fn inspect<const SELECT: u32>(
         count("list.nested-window".into(), AdmissionSite::Node(id));
     }
     if !crate::theme::contextual(links) {
-        let vpad = host == AdmissionHost::AppKit || host.uikit_viewport(links.style_column);
+        let vpad = matches!(
+            host.presenter(),
+            AdmissionHost::AppKit | AdmissionHost::AndroidCanvas
+        ) || host.uikit_viewport(links.style_column);
         for (site, b) in binding_sites(p, id) {
             let vertical = vpad
                 && b.kind == BindingKind::Style

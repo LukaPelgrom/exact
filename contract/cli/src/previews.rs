@@ -432,18 +432,9 @@ fn verify_one_preview(
 /// route-only `chrome` refusals.
 fn build_preview_file(base_file: &File, base_types: Option<&Types>, p: &PreviewDecl) -> File {
     let mut synth = base_file.clone();
-    if let Some(vn) = synth.names.vnext_mut_if_present() {
-        vn.asserts.clear();
-        vn.assert_scenarios.clear();
-        vn.previews.clear();
-        vn.app = None;
-        vn.chrome.clear();
-    }
-
     let mut stub_actions: Vec<Action> = Vec::new();
     let mut provides = p.provides.clone();
     let mut body = p.body.clone();
-    let mut provided_names: BTreeSet<String> = provides.iter().map(|b| b.name.clone()).collect();
 
     fill_omitted_action_props(
         base_file,
@@ -451,8 +442,16 @@ fn build_preview_file(base_file: &File, base_types: Option<&Types>, p: &PreviewD
         &mut body,
         &mut stub_actions,
         &mut provides,
-        &mut provided_names,
+        &mut Vec::new(),
     );
+
+    let vn = synth.names.vnext_mut();
+    vn.asserts.clear();
+    vn.assert_scenarios.clear();
+    vn.previews.clear();
+    vn.app = None;
+    vn.chrome.clear();
+    vn.preview_fallbacks = p.provides.len()..provides.len();
 
     // Keep only components transitively referenced by `p.body` so the app's original
     // root (which may own `resource`s, `mutation`s, `task`s, and `routes`) does not fail
@@ -494,6 +493,7 @@ fn build_preview_file(base_file: &File, base_types: Option<&Types>, p: &PreviewD
         props: Vec::new(),
         injects: Vec::new(),
         provides,
+        exposes: Vec::new(),
         slot: false,
         states: Vec::new(),
         persist: Vec::new(),
@@ -516,174 +516,85 @@ fn build_preview_file(base_file: &File, base_types: Option<&Types>, p: &PreviewD
     synth
 }
 
-trait VNextOptMut {
-    fn vnext_mut_if_present(&mut self) -> Option<&mut contract_syntax::ast::vnext::VNextSyntax>;
-}
-
-impl VNextOptMut for contract_syntax::NameSpans {
-    fn vnext_mut_if_present(&mut self) -> Option<&mut contract_syntax::ast::vnext::VNextSyntax> {
-        if self.vnext().is_some() {
-            Some(self.vnext_mut())
-        } else {
-            None
-        }
-    }
-}
-
-fn fill_omitted_action_props(
-    base_file: &File,
+fn fill_omitted_action_props<'a>(
+    base_file: &'a File,
     base_types: Option<&Types>,
     nodes: &mut [Node],
     stub_actions: &mut Vec<Action>,
     provides: &mut Vec<contract_syntax::Binding>,
-    provided_names: &mut BTreeSet<String>,
+    slots: &mut Vec<&'a contract_syntax::Binding>,
 ) {
-    for node in nodes.iter_mut() {
-        match node {
-            Node::Use {
-                name,
-                args,
-                children,
-                span,
-            } => {
-                if let Some((ci, target_c)) = base_file
-                    .components
-                    .iter()
-                    .enumerate()
-                    .find(|(_, c)| c.name == *name)
-                {
-                    let target_t = base_types.and_then(|t| t.components.get(ci));
-                    for (pi, prop) in target_c.props.iter().enumerate() {
-                        let is_action = matches!(prop.ty, Some(TypeExpr::Action(..)))
-                            || matches!(
-                                target_t.and_then(|t| t.props.get(pi)),
-                                Some(Ty::Action(_))
-                            );
-                        if !is_action || args.iter().any(|a| a.name == prop.name) {
-                            continue;
-                        }
-                        let stub_name = format!("__preview_noop_{}", stub_actions.len());
-                        let params = stub_params_for_action(
-                            prop.ty.as_ref(),
-                            target_t.and_then(|t| t.props.get(pi)),
-                            *span,
-                        );
-                        stub_actions.push(Action {
-                            name: stub_name.clone(),
-                            params,
-                            requires: Vec::new(),
-                            body: Vec::new(),
+    for node in nodes {
+        let mut exposes = &[][..];
+        if let Node::Use {
+            name, args, span, ..
+        } = node
+        {
+            if let Some((ci, target_c)) = base_file
+                .components
+                .iter()
+                .enumerate()
+                .find(|(_, c)| c.name == *name)
+            {
+                exposes = &target_c.exposes;
+                let target_t = base_types.and_then(|t| t.components.get(ci));
+                for (i, param) in target_c.props.iter().chain(&target_c.injects).enumerate() {
+                    let ty = target_t.and_then(|t| t.props.get(i));
+                    if !matches!(param.ty, Some(TypeExpr::Action(..)))
+                        && !matches!(ty, Some(Ty::Action(_)))
+                    {
+                        continue;
+                    }
+                    let inject = i >= target_c.props.len();
+                    let supplied = if inject {
+                        slots.iter().any(|b| b.name == param.name)
+                            || provides.iter().any(|b| b.name == param.name)
+                    } else {
+                        args.iter().any(|a| a.name == param.name)
+                    };
+                    if supplied {
+                        continue;
+                    }
+                    let stub = format!("__preview_noop_{}", stub_actions.len());
+                    stub_actions.push(Action {
+                        name: stub.clone(),
+                        params: stub_params_for_action(param.ty.as_ref(), ty, *span),
+                        requires: Vec::new(),
+                        body: Vec::new(),
+                        span: *span,
+                    });
+                    let value = Expr::Ident(stub, *span);
+                    if inject {
+                        provides.push(contract_syntax::Binding {
+                            name: param.name.clone(),
+                            expr: value,
                             span: *span,
                         });
+                    } else {
                         args.push(Attr {
-                            name: prop.name.clone(),
-                            value: Expr::Ident(stub_name, *span),
+                            name: param.name.clone(),
+                            value,
                             written: false,
                             span: *span,
                         });
                     }
-                    // Stub omitted `inject`ed actions so injected screens can be previewed cleanly.
-                    for (ii, inj) in target_c.injects.iter().enumerate() {
-                        if provided_names.contains(&inj.name) {
-                            continue;
-                        }
-                        let inj_ty = target_t.and_then(|t| t.props.get(target_c.props.len() + ii));
-                        let is_action = matches!(inj.ty, Some(TypeExpr::Action(..)))
-                            || matches!(inj_ty, Some(Ty::Action(_)));
-                        if !is_action {
-                            continue;
-                        }
-                        let stub_name = format!("__preview_noop_{}", stub_actions.len());
-                        let params = stub_params_for_action(inj.ty.as_ref(), inj_ty, *span);
-                        stub_actions.push(Action {
-                            name: stub_name.clone(),
-                            params,
-                            requires: Vec::new(),
-                            body: Vec::new(),
-                            span: *span,
-                        });
-                        provided_names.insert(inj.name.clone());
-                        provides.push(contract_syntax::Binding {
-                            name: inj.name.clone(),
-                            expr: Expr::Ident(stub_name, *span),
-                            span: *span,
-                        });
-                    }
-                }
-                fill_omitted_action_props(
-                    base_file,
-                    base_types,
-                    children,
-                    stub_actions,
-                    provides,
-                    provided_names,
-                );
-            }
-            Node::Element { children, .. }
-            | Node::Each { body: children, .. }
-            | Node::Let { body: children, .. }
-            | Node::WithStyle { body: children, .. }
-            | Node::Section { body: children, .. } => {
-                fill_omitted_action_props(
-                    base_file,
-                    base_types,
-                    children,
-                    stub_actions,
-                    provides,
-                    provided_names,
-                );
-            }
-            Node::When {
-                then, otherwise, ..
-            } => {
-                fill_omitted_action_props(
-                    base_file,
-                    base_types,
-                    then,
-                    stub_actions,
-                    provides,
-                    provided_names,
-                );
-                fill_omitted_action_props(
-                    base_file,
-                    base_types,
-                    otherwise,
-                    stub_actions,
-                    provides,
-                    provided_names,
-                );
-            }
-            Node::Match { some, none, .. } => {
-                fill_omitted_action_props(
-                    base_file,
-                    base_types,
-                    &mut some.1,
-                    stub_actions,
-                    provides,
-                    provided_names,
-                );
-                fill_omitted_action_props(
-                    base_file,
-                    base_types,
-                    none,
-                    stub_actions,
-                    provides,
-                    provided_names,
-                );
-            }
-            Node::MatchArms { arms, .. } => {
-                for arm in arms {
-                    fill_omitted_action_props(
-                        base_file,
-                        base_types,
-                        &mut arm.body,
-                        stub_actions,
-                        provides,
-                        provided_names,
-                    );
                 }
             }
-            Node::Children { .. } | Node::Empty(_) | Node::Slot { .. } | Node::Hole(_) => {}
+        }
+        for child in node.child_lists_mut().flatten() {
+            let depth = slots.len();
+            if !matches!(child, Node::Section { .. }) {
+                slots.extend(exposes);
+            }
+            fill_omitted_action_props(
+                base_file,
+                base_types,
+                std::slice::from_mut(child),
+                stub_actions,
+                provides,
+                slots,
+            );
+            slots.truncate(depth);
         }
     }
 }

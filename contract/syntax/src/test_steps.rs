@@ -295,6 +295,20 @@ pub enum Step {
         /// Where.
         span: Span,
     },
+    /// Keep a mutation's replies pending until `release send`.
+    DeferSend {
+        /// The mutation name in the app.
+        slot: String,
+        /// Where.
+        span: Span,
+    },
+    /// Resume delivery and land the slot's live replies in readiness order.
+    ReleaseSend {
+        /// The mutation name in the app.
+        slot: String,
+        /// Where.
+        span: Span,
+    },
     /// `pass fetch "…"`: the prefix stops failing (LLP 1103).
     PassFetch {
         /// The prefix a `fail fetch` armed.

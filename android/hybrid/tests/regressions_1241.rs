@@ -269,17 +269,17 @@ fn boot_scroll_listener(source: &str) -> (Session, Mirror) {
 #[test]
 fn scroll_snap_targets_reach_android_through_a_row_and_follow_style_changes() {
     let source = r#"component App:
-  state active = true
+  state stage = 0
   action toggle:
-    active = !active
+    stage = stage + 1
   view:
     column padding=24:
       input autofocus=true aria-label="Search" testId="search"
       button "Toggle" press=toggle testId="toggle"
-      scroll width=240 height=120 overflow-x="auto" overflow-y="hidden" scroll-snap-type=(active ? "x mandatory" : "none") testId="rail":
+      scroll width=240 height=120 overflow-x="auto" overflow-y="hidden" scroll-snap-type=(stage == 2 ? "none" : "x mandatory") testId="rail":
         row width=720 flex-shrink=0:
           for label in ["One", "Two", "Three"] key=label:
-            column width=240 height=120 flex-shrink=0 scroll-snap-align="start" testId=label:
+            column width=240 height=120 flex-shrink=0 scroll-snap-align="start" scroll-snap-stop=(stage > 0 && label == "Two" ? "always" : "normal") testId=label:
               text label
 "#;
     let (mut session, mut mirror) = boot_scroll_listener(source);
@@ -288,7 +288,7 @@ fn scroll_snap_targets_reach_android_through_a_row_and_follow_style_changes() {
     let search = &mirror.nodes[&mirror.by_test_id("search").unwrap()];
     assert!(search.autofocus && search.snap_port.is_none());
     assert!(!mirror.nodes[&rail].autofocus);
-    for at in 0..3 {
+    for at in 0..4 {
         if at > 0 {
             assert!(session.press(
                 mirror.revision,
@@ -302,16 +302,17 @@ fn scroll_snap_targets_reach_android_through_a_row_and_follow_style_changes() {
                     .whole
             );
         }
-        let active = at != 1;
+        let active = at != 2;
         assert_eq!(
             mirror.nodes[&rail].snap_port,
             active.then_some((1, 1, [0.; 4]))
         );
         for (id, x) in [("One", 0.), ("Two", 240.), ("Three", 480.)] {
             let card = &mirror.nodes[&mirror.by_test_id(id).unwrap()];
+            let stop = u8::from(at > 0 && id == "Two");
             assert_eq!(
                 card.snap_area,
-                active.then_some((rail, 1, 0, [x, 0., 240., 120.]))
+                active.then_some((rail, [1, 0], stop, [x, 0., 240., 120.]))
             );
         }
     }

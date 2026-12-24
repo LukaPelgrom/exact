@@ -16,6 +16,7 @@ type Checked<T> = Result<T, String>;
 pub(crate) mod range_rows;
 #[path = "view-arms.rs"]
 mod view_arms;
+pub(crate) use view_arms::repeat_keys_qualified;
 /// Write a JavaScript argument or field list without staging the rendered items.
 pub(crate) fn comma(items: impl IntoIterator<Item = impl std::fmt::Display>) -> String {
     use std::fmt::Write;
@@ -245,23 +246,6 @@ pub(crate) fn children(
     view(plan, parent, arm, census, false)
 }
 
-pub(crate) fn repeat_keys_qualified(plan: &Plan, instances: bool, session_selection: bool) -> bool {
-    if plan.facts.variable_address || session_selection && !plan.component_uses.is_empty() {
-        return true;
-    }
-    let joined = crate::routes::joined(plan);
-    if joined && !crate::expr::indexed(plan) {
-        instances
-    } else {
-        crate::bindings::scoped(plan)
-            || plan.component_def_frames.iter().any(|df| df.slots.len > 0)
-            || plan
-                .slots
-                .iter()
-                .any(|s| s.owner.is_some() && (joined || sources::delayed(plan, s)))
-    }
-}
-
 pub(crate) fn view(
     plan: &Plan,
     parent: Option<NodesId>,
@@ -275,6 +259,7 @@ pub(crate) fn view(
     scope.flat = plan.facts.flat_view.get();
     scope.instances = instances;
     scope.qualified_keys = repeat_keys_qualified(plan, instances, census.session_selection);
+    plan.note_nested_rows(scope.qualified_keys);
     let split = crate::routes::split::active(plan, census);
     scope.root_text =
         scope.flat && instances && !split && arm.is_none() && range_rows::root_text(plan);

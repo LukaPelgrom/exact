@@ -2,12 +2,14 @@ import Foundation
 import UIKit
 
 struct ExactSceneRemoval { let table: UInt32, key: UInt64 }
+struct ExactSceneLabel {}
 enum SceneTable: UInt32 {
   case node = 0
   case chrome = 1
   case chromeitem = 2
   case covered = 3
   case paint = 4
+  case label = 5
 }
 enum SceneKind: UInt32 { case button, field, box, image, text }
 enum SceneFlag { static let disabled: UInt32 = 1 << 1 }

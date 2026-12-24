@@ -419,13 +419,13 @@ class GestureController(
     }
 
     private fun queueGeometry(id: Int, binding: MotionBinding) {
-        val size = scene.geometry(binding) ?: return
+        val size = scene.keyboardMotion.settled { scene.geometry(binding) } ?: return
         if (size == delivered[id] || !pending.add(id)) return
         hostView.post {
             if (registrations[id] !== binding || !pending.remove(id)) return@post
             val node = scene.nodes[id] ?: return@post
             if (scene.motionBinding(node, canvasRoot) != binding) return@post
-            val latest = scene.geometry(binding) ?: return@post
+            val latest = scene.keyboardMotion.settled { scene.geometry(binding) } ?: return@post
             if (latest == delivered[id]) return@post
             delivered[id] = latest
             onCommit(id, binding.kind, latest.payload())

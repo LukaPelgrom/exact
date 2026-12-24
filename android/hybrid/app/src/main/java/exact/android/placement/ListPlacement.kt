@@ -5,11 +5,12 @@ import java.nio.ByteBuffer
 internal const val LIST_PLACEMENT = true
 
 // Without list placement the scene inherits the selected scroll snap base directly.
-open class PlacementOwner : ScrollSnapHost() {
+open class PlacementOwner : KeyboardOwner() {
     internal val placements = ListPlacement()
 }
 
-internal fun SceneState.shownScrollY(node: SceneNode) = placements.shownScrollY(this, node)
+internal fun SceneState.shownScrollY(node: SceneNode) =
+    keyboardMotion.shownScrollY(node, placements.shownScrollY(this, node))
 
 internal object PlacementNative {
     @JvmStatic external fun scale(h: Long, density: Float)

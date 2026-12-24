@@ -133,16 +133,8 @@ pub(super) fn solve_simple_flex(
     }
 
     let calc = tree.calc_table();
-    let c_pad = if all_zero_edges(&s.padding) {
-        [ZERO; 4]
-    } else {
-        resolve_nonneg_edges(&s.padding, space.padding_basis(), calc).ok()?
-    };
     let c_border = s.border;
-    let c_edges = [
-        c_pad[3] + c_pad[1] + c_border.left + c_border.right,
-        c_pad[0] + c_pad[2] + c_border.top + c_border.bottom,
-    ];
+    let (c_pad, c_edges) = pad_and_edges(&s.padding, c_border, space.padding_basis(), calc).ok()?;
     let mut c_min = c_edges;
     let mut c_max = [None; 2];
     let mut c_size = [None; 2];

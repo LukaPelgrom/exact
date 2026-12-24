@@ -65,6 +65,7 @@ Put `prefer` lines first to set preferences before the app opens, or between ste
 | `pick "photo" cancel` | Cancels the picker and keeps the previous selection. |
 | `back` | Goes Back, as the platform's Back does. |
 | `reload` | Reloads the app on the same storage. |
+| `defer send saved`, `release send saved` | Keeps replies to the mutation `saved` pending, then delivers them. |
 | `clock data`, `clock settle`, `clock +5000` | Lands replies, ends transitions, or moves virtual time forward in milliseconds. |
 | `expect text "id" == "…"` | Checks the text the node shows. |
 | `expect name "increment" == "Add one"` | Checks a control's full accessible name by test ID. Both strings must be nonblank. |
@@ -81,6 +82,31 @@ Put `prefer` lines first to set preferences before the app opens, or between ste
 For each photo, `pick` supplies a file handle, name, media type and byte count. Opening or decoding the photo requires a host.
 
 The [authored test reference](../../@main/contract/reference/docs/contract-grammar.md#authored-tests) lists every step and which commands run it. `exact test` names the step when it cannot run one without a host.
+
+## Press Save while a send is pending
+
+If a button uses `disabled=pending(saved)`, a local function can finish
+before the test gets to the second tap. Put `defer send saved` before the
+first tap. In `send saved = save()`, `saved` names the mutation and `save`
+names the function. The function runs as usual.
+
+```contract-test
+test "a second press while sending sends nothing":
+  defer send saved
+  tap "save"
+  clock settle
+  expect disabled "save"
+  tap "save" expect refusal
+  expect sent save times == 1
+  release send saved
+  expect enabled "save"
+```
+
+In hostless `exact test` and `exact verify`, the mutation stays pending
+and its `then` action waits. `clock settle` lets other work finish.
+`exact test --json` lists the held reply counts by line and slot in
+`held_sends`. Release delivers each live reply in the order it became
+ready. A reload clears the deferral and discards its replies.
 
 ## Answer a source or module
 

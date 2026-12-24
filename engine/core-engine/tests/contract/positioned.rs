@@ -343,3 +343,47 @@ fn computed_position_shared_guard_paints_only_the_reachable_pairs() {
         );
     }
 }
+
+/// A block aligns an absolute child on both axes, and with `justify-items` its other children
+/// too, whether the plan states it or a press makes it so. The places are Chromium's.
+#[test]
+fn a_block_aligns_its_children() {
+    let written = ["\"center\"", "\"center\""];
+    let bound = [
+        r#"(on ? "center" : "auto")"#,
+        r#"(on ? "center" : "stretch")"#,
+    ];
+    for ([own, items], presses) in [(written, 0), (bound, 1)] {
+        let source = format!(
+            r#"component App:
+  state on = false
+  action flip:
+    on = !on
+  view:
+    view width="100%" height="100%":
+      view position="relative" width=200 height=100 justify-items={items}:
+        view width=20 height=20
+        view position="absolute" top=10 bottom=0 width=20 height=40 align-self={own}
+      button "Flip" press=flip
+"#
+        );
+        let plan = contract::compile(&source).unwrap();
+        let mut engine = exact_core_engine::CoreEngine::new(&plan, 1, host(VIEWPORT)).unwrap();
+        engine.open("/").unwrap();
+        let mut scene = Snapshot::default();
+        super::present(&mut engine, &mut scene);
+        for _ in 0..presses {
+            let node = scene.item(scene.tables().roots[0]).unwrap().children[1];
+            assert_eq!(engine.post(Event::Press { node }), Verdict::Queued);
+            assert_eq!(engine.run(), Verdict::Accepted);
+            super::present(&mut engine, &mut scene);
+        }
+        let root = scene.item(scene.tables().roots[0]).unwrap();
+        let block = scene.item(root.children[0]).unwrap();
+        let place = |i: usize| {
+            let child = &scene.item(block.children[i]).unwrap().node;
+            (child.x, child.y)
+        };
+        assert_eq!([place(0), place(1)], [(90., 0.), (90., 35.)]);
+    }
+}

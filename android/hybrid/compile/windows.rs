@@ -14,6 +14,7 @@ pub(crate) const KOTLIN: &str = "android/hybrid/app/src/main/java/exact/android"
 #[derive(Default)]
 pub(crate) struct Features {
     stub_inputs: bool,
+    keyboard: bool,
     images: bool,
     image_sizes: bool,
     paragraphs: bool,
@@ -73,6 +74,7 @@ impl Features {
         }
         Self {
             stub_inputs: !crate::uses_single_line_inputs(plan),
+            keyboard: crate::uses_ime(plan),
             images,
             image_sizes,
             tier2,
@@ -126,6 +128,7 @@ impl Features {
             (self.inline_controls, "paragraph", "InlineControls"),
             (hit_test, "geometry", "VirtualHitTest"),
             (self.decoration, "text", "TextDecoration"),
+            (self.keyboard, "keyboard", "KeyboardMotion"),
         ] {
             if selected {
                 let stub = format!("{name}Stub.kt");

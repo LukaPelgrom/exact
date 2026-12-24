@@ -42,6 +42,9 @@ extension MacToolbarHost {
       }
       if key == chrome.header {
         let parent = UInt32(exactly: snapshot.parent(key))
+        let explicit: ExactSceneLabel? = snapshot.row(id, .label)
+        let label = explicit == nil ? "" : snapshot.name(id)
+        backLabel = label.allSatisfy(\.isWhitespace) ? nil : label
         back = (id, enabled && parent.map { !snapshot.inert($0) } == true)
         return
       }

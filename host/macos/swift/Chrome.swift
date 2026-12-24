@@ -33,12 +33,21 @@ final class MacToolbarHost: NSObject, NSToolbarDelegate, NSToolbarItemValidation
   private var showBackButton = false
   var confirmingField: (id: UInt32, generation: UInt32)?
   var back: (id: UInt32, enabled: Bool)? {
-    didSet { if oldValue?.enabled != back?.enabled { refreshBack() } }
+    didSet { if back == nil { backLabel = nil } }
+  }
+  var backLabel: String? {
+    didSet { if oldValue != backLabel, let backItem { nameBack(backItem) } }
   }
 
-  private func refreshBack() {
-    guard let item = toolbar.items.first, item.itemIdentifier == Self.backId else { return }
-    item.isEnabled = validateToolbarItem(item)
+  private var backItem: NSToolbarItem? {
+    guard let item = toolbar.items.first, item.itemIdentifier == Self.backId else { return nil }
+    return item
+  }
+
+  private func nameBack(_ item: NSToolbarItem) {
+    let image = NSImage(systemSymbolName: "chevron.backward", accessibilityDescription: backLabel)
+    item.label = backLabel ?? image?.accessibilityDescription ?? "Back"
+    item.image = image
   }
 
   func validateToolbarItem(_ item: NSToolbarItem) -> Bool {
@@ -57,12 +66,12 @@ final class MacToolbarHost: NSObject, NSToolbarDelegate, NSToolbarItemValidation
 
   /// Keep Back visible but disabled while the root withholds it.
   func sync(items newItems: [ItemSpec], showBack: Bool, search: NSToolbarItem? = nil) {
-    refreshBack()
+    if let backItem { backItem.isEnabled = validateToolbarItem(backItem) }
     guard newItems != items || showBack != showBackButton || search !== searchItem else { return }
     items = newItems
     showBackButton = showBack
     // Leave the live field and its shared editor in the toolbar as actions change.
-    let start = showBack && toolbar.items.first?.itemIdentifier == Self.backId ? 1 : 0
+    let start = showBack && backItem != nil ? 1 : 0
     let keptSearch = search != nil && search === searchItem ? 1 : 0
     while toolbar.items.count > start + keptSearch {
       toolbar.removeItem(at: start)
@@ -96,9 +105,8 @@ final class MacToolbarHost: NSObject, NSToolbarDelegate, NSToolbarItemValidation
     if itemIdentifier == searchItem?.itemIdentifier { return searchItem }
     if itemIdentifier == Self.backId {
       let item = NSToolbarItem(itemIdentifier: itemIdentifier)
-      item.label = "Back"
+      nameBack(item)
       item.isNavigational = true
-      item.image = NSImage(systemSymbolName: "chevron.left", accessibilityDescription: "Back")
       item.target = self
       item.action = #selector(handleBack(_:))
       item.isEnabled = validateToolbarItem(item)

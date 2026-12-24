@@ -21,7 +21,8 @@ by all instances in the root's resource environment). A prop or inject is
 a thunk: the expression the use (or the providing component) wrote, with
 the frame and the locals where it was written, evaluated at each read. A `slot`
 component's fill is rendered where its `children` node stands, in the use
-site's frame, locals, providers and fill. A handler names an action of its
+site's frame and locals. The receiver adds its slot bindings to the caller's
+providers, each with the receiver's frame. A handler names an action of its
 component or an `action` prop, resolved through the props to the action
 it names with the arguments curried on the way; its arguments are
 evaluated at dispatch, each in its own frame. A child's action writes its
@@ -575,11 +576,13 @@ def crender : Nat → RCx → Locals → List CNode → Store → Result (List C
           | .none => .error (.refused s!"nothing provides `{pd.name}`")
         let f := Frame.inst name path (ibinds ++ pbinds)
         let slots ← instSlots fuel cx C f path
+        let exposed : List Provided := C.exposes.map fun (x, e) => (x, e, f, [])
         let cx' : RCx := { cx with
           env := { cx.env with store := (path, slots) :: cx.env.store },
           frame := f, comp := name, path, tabs := cx.tabs.enter,
           provides := cx.provides ++ C.provides.map fun (x, e) => (x, e, f, []),
-          fill := if C.slot then Option.some (.mk fill cx.frame ls cx.provides cx.fill) else Option.none }
+          fill := if C.slot then Option.some (.mk fill cx.frame ls (cx.provides ++ exposed) cx.fill)
+                  else Option.none }
         crender fuel cx' [] C.view (live ++ [(path, slots)])
       | .children id =>
         match cx.fill with

@@ -170,6 +170,56 @@ fn manifest_display_name_skips_blank_short_name() {
     assert!(bad_native.message.contains("`app.name`") && bad_native.message.contains("U+0001"));
 }
 
+fn ios_options(ios: Value) -> Result<PlistOptions, StampError> {
+    PlistOptions::minimal("org.example.music", "Music").with_manifest(&contract::Manifest {
+        json: serde_json::json!({"host": {"ios": ios}}),
+        ..Default::default()
+    })
+}
+
+#[test]
+fn seeded_manifest_checks_device_families_and_local_network_text() {
+    use serde_json::json;
+
+    assert_eq!(ios_options(json!({})).unwrap().device_family, [1, 2]);
+    for (family, id) in [("iphone", 1), ("ipad", 2)] {
+        let opts = ios_options(json!({"deviceFamily": [family]})).unwrap();
+        assert_eq!(opts.device_family, [id]);
+    }
+    let bad = ios_options(json!({"deviceFamily": ["phone"]})).unwrap_err();
+    assert!(bad.message.contains("host.ios.deviceFamily"));
+    let bad = ios_options(json!({"localNetworking": "Bad\u{1}"})).unwrap_err();
+    assert!(bad.message.contains("host.ios.localNetworking") && bad.message.contains("U+0001"));
+}
+
+#[test]
+fn seeded_local_network_description_preserves_explicit_transport_settings() {
+    use serde_json::json;
+
+    let render = |ats| {
+        let opts = ios_options(json!({
+            "localNetworking": "Sync music & photos.",
+            "appTransportSecurity": ats
+        }))
+        .unwrap();
+        let xml = render_info_plist(&opts);
+        assert!(xml.contains(
+            "<key>NSLocalNetworkUsageDescription</key><string>Sync music &amp; photos.</string>"
+        ));
+        xml
+    };
+    assert!(render(json!({})).contains("<key>NSAllowsLocalNetworking</key><true/>"));
+    assert!(!render(json!({"allowsLocalNetworking": false})).contains("NSAppTransportSecurity"));
+    for ats in [
+        json!({"allowsArbitraryLoads": true}),
+        json!({"allowsArbitraryLoads": true, "allowsLocalNetworking": true}),
+    ] {
+        let xml = render(ats);
+        assert!(xml.contains("<key>NSAllowsArbitraryLoads</key><true/>"));
+        assert!(!xml.contains("NSAllowsLocalNetworking"), "{xml}");
+    }
+}
+
 #[test]
 fn plist_minimal_keeps_prebuilt_defaults_and_renders_parameterized_scene_delegate() {
     let mut opts = PlistOptions::minimal("org.example.plant-life", "Plant Life");

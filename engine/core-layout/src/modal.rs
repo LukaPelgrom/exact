@@ -392,10 +392,6 @@ pub(crate) fn refused(refusal: LayoutRefusal) -> CoreFault {
     CoreFault::LayoutRefused(match refusal {
         LayoutRefusal::GridTrackLimit { .. } => Key::GridTrackLimit,
         LayoutRefusal::UnsupportedWritingMode => Key::WritingMode,
-        // The core hands a block one alignment only: a positioned box's own.
-        LayoutRefusal::UnlinkedSolver("block alignment" | "positioned block alignment") => {
-            Key::PositionedBlockAlignment
-        }
         LayoutRefusal::UnlinkedSolver("flex") => Key::UnlinkedFlex,
         LayoutRefusal::UnlinkedSolver("grid") => Key::UnlinkedGrid,
         LayoutRefusal::UnlinkedSolver("inline" | "shaping") => Key::UnlinkedInline,

@@ -715,7 +715,6 @@ fn prepare_inner(
         !options.development && options.fragment.is_none() && window_mode::bare(&plan).is_some();
     let style_candidate = resource::has_live_style(&plan);
     let previews = preview::Previews::admit(&plan, manifest, map, app, standalone)?;
-    let preview_head = previews.document_head(&mut assets);
     let drag = height_drag::admit(&plan, map, app, snapshot.is_some())?;
     admission::admit(
         &plan,
@@ -726,6 +725,7 @@ fn prepare_inner(
         style_candidate || drag,
         census,
     )?;
+    let preview_head = previews.document_head(&census.frame_sizing, &mut assets);
     let control_mode_css = std::mem::take(&mut census.mode_css);
     let control_paired_paint = census.paired_paint;
     let base_live = (drag || resource::live(&plan, snapshot.is_some())) && !literal_mode;

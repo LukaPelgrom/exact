@@ -4,7 +4,7 @@ mod float_gaps;
 
 fn aligned_job(tree: SimpleTree) -> LayoutSession {
     let mut solvers = registry();
-    solvers.block = exact_layout_block::block_factory_with_measured_leaves_and_alignment;
+    solvers.block = exact_layout_block::block_factory_with_measured_leaves;
     LayoutReleases::default().into_job(1, 1, tree, solvers)
 }
 

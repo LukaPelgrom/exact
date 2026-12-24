@@ -3,6 +3,8 @@
 use exact_layout::*;
 use std::rc::Rc;
 
+#[path = "cold_and_general/calculations.rs"]
+mod calculations;
 #[path = "cold_and_general/flex_bases.rs"]
 mod flex_bases;
 #[path = "cold_and_general/keyword_heights.rs"]
@@ -113,8 +115,7 @@ fn insert(tree: &mut SimpleTree, parent: Option<NodeKey>, node: &Node) -> NodeKe
 }
 
 fn registry() -> SolverRegistry {
-    let mut registry =
-        SolverRegistry::new(exact_layout_block::block_factory_with_measured_leaves_and_alignment);
+    let mut registry = SolverRegistry::new(exact_layout_block::block_factory_with_measured_leaves);
     registry.flex = exact_layout_flex::flex_factory;
     exact_layout_grid::register_grid(&mut registry);
     registry.register_measured_leaves();
@@ -131,18 +132,20 @@ fn viewport() -> ConstraintSpace {
     }
 }
 
-/// `calc(10% + 6px)`, once it is the first expression of a tree's table.
-fn tenth_and_six(table: &mut CalcTable) -> LengthValue {
-    LengthValue::Calc(table.insert(CalcExpression {
-        px: 6.,
-        percent: "10".parse().unwrap(),
-        ..Default::default()
-    }))
+/// `calc(10% + 6px)` and `calc(30px - 10%)`, once they are the first expressions of a tree's table.
+fn calculations(table: &mut CalcTable) -> [LengthValue; 2] {
+    [(6., "10"), (30., "-10")].map(|(px, percent)| {
+        LengthValue::Calc(table.insert(CalcExpression {
+            px,
+            percent: percent.parse().unwrap(),
+            ..Default::default()
+        }))
+    })
 }
 
 fn solve(root: &Node, budget: u32) -> CanonicalTree {
     let mut tree = SimpleTree::default();
-    tenth_and_six(&mut tree.calc);
+    calculations(&mut tree.calc);
     let key = insert(&mut tree, None, root);
     let solver = tree.style(key).display.child_solver();
     let mut job = LayoutReleases::default().into_job(1, 1, tree, registry());
@@ -811,7 +814,7 @@ fn an_item_over_min_content_columns_has_no_automatic_minimum() {
 /// 26px and 46px here. Lanes do not.
 #[test]
 fn a_calc_gap_keeps_its_pixels_while_the_size_is_indefinite() {
-    let gap = [tenth_and_six(&mut CalcTable::default()); 2];
+    let gap = [calculations(&mut CalcTable::default())[0]; 2];
     let boxes = |display, second| {
         let mut item = style(Display::Block);
         item.size[1] = px(10.);

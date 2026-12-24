@@ -63,7 +63,7 @@ pub(super) fn rewrite_component_outcomes(c: &mut Component, shapes: &[ShapeDecl]
     for s in &mut c.states {
         rewrite_outcome_expr(&mut s.expr, &mut ctx);
     }
-    for p in &mut c.provides {
+    for p in c.provides.iter_mut().chain(&mut c.exposes) {
         rewrite_outcome_expr(&mut p.expr, &mut ctx);
     }
     for d in &mut c.derives {

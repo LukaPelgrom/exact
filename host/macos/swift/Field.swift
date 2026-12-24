@@ -421,7 +421,7 @@ class SceneTextAreaView: NSTextView {
     autoresizingMask = [.width]
   }
 
-  func applyPlaceholder(_ text: String, colour: NSColor?) {
+  func applyPlaceholder(_ text: String, colour: NSColor?, dark: Bool) {
     guard !text.isEmpty else {
       if let placeholderField, placeholderCache != nil {
         placeholderCache = nil
@@ -438,10 +438,7 @@ class SceneTextAreaView: NSTextView {
       placeholderField.maximumNumberOfLines = 0
       self.placeholderField = placeholderField
     }
-    let resolved =
-      colour
-      ?? ((superview != nil ? macViewIsDark(self) : (host?.isDarkAppearance ?? macViewIsDark(self)))
-        ? macAreaDark : macAreaLight)
+    let resolved = colour ?? (dark ? macAreaDark : macAreaLight)
     let targetFont = authoredStyle?.font ?? font ?? .systemFont(ofSize: NSFont.systemFontSize)
     let key = MacPlaceholderCache(
       alignment: alignment, lineBreakMode: .byWordWrapping, color: resolved, font: targetFont,

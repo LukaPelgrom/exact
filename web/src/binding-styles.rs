@@ -366,7 +366,9 @@ impl Site<'_> {
             if themed {
                 tokens.insert(style.name(), value.text().to_string());
             }
-            let css = if style == StyleId::TextColor {
+            let css = if style == StyleId::Display {
+                census.frame_sizing.display(node_site, css.text)
+            } else if style == StyleId::TextColor {
                 demand.color(plan, ink, css.text, themed.then_some((b, value)))?
             } else {
                 css.text

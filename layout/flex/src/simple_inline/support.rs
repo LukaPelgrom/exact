@@ -721,6 +721,12 @@ fn read_stands(
     }
 }
 
+/// The indices of a box's sides along `axis`, from its low edge.
+#[inline(always)]
+pub(super) fn sides_along(axis: usize) -> [usize; 2] {
+    [3 * (1 - axis), 1 + axis]
+}
+
 /// The physical axes a scroll container scrolls from their end.
 #[inline]
 pub(super) fn scroll_axes(s: &BoxStyle) -> [bool; 2] {

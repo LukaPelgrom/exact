@@ -139,18 +139,33 @@ fn image_dialog_commands_with_a_clock_and_scroller() -> Result<()> {
     check_dialog_commands(true, true)
 }
 
-#[test]
-#[ignore = "compares guard-only Back and UIKit's stock slide on an owned simulator"]
-fn guard_only_back_and_swipe_match_both_publications() -> Result<()> {
-    let started = std::time::Instant::now();
-    let scratch = super::Scratch::create()?;
-    build::prebuild(true)?;
+pub(super) fn guard_only_sources() -> Result<(&'static str, String, String)> {
     let source = include_str!("guard_only.contract");
     let image = super::products::replace_once(
         source,
         "            text (allow ? \"Allowed\" : \"Held\")",
         "            text (allow ? \"Allowed\" : \"Held\")\n            image \"symbol:sf/star.fill\" width=8 height=8",
     )?;
+    let stock = super::products::replace_once(source, " navigationBack=\"back\"", "")?;
+    Ok((source, image, stock))
+}
+
+#[test]
+#[ignore = "compares guard-only Back and UIKit's stock slide on an owned simulator"]
+fn guard_only_back_and_swipe_match_both_publications() -> Result<()> {
+    let started = std::time::Instant::now();
+    let scratch = super::Scratch::create()?;
+    let (source, image, stock) = guard_only_sources()?;
+    build::prebuild(true)?;
+    // The hidden route selects native navigation chrome even in the stock copy.
+    let check_archive = |map: &str, name: &str, piece: &str| -> Result<()> {
+        let archive =
+            format!("/rust-native/aarch64-apple-ios-sim/release/libexact_apple_{piece}.a(");
+        if !map.contains(&archive) {
+            return Err(format!("{name} must link the native {piece} catalogue").into());
+        }
+        Ok(())
+    };
     let mut profiles = Vec::new();
     let mut products = Vec::new();
     for (carrier, fixture) in [("ordinary", source), ("image", image.as_str())] {
@@ -183,10 +198,7 @@ fn guard_only_back_and_swipe_match_both_publications() -> Result<()> {
             } else {
                 "shown"
             };
-            let archive = format!("/rust/aarch64-apple-ios-sim/release/libexact_apple_{piece}.a(");
-            if !map.contains(&archive) {
-                return Err(format!("{name} must link the base {piece} catalogue").into());
-            }
+            check_archive(&map, &name, piece)?;
             if carrier == "ordinary" && development {
                 for seed in ["premature-pop", "swipe", "no-animation", "stale-action"] {
                     profiles.push((format!("guard-only-{seed}"), product.identifier.clone()));
@@ -196,7 +208,6 @@ fn guard_only_back_and_swipe_match_both_publications() -> Result<()> {
             products.push(product);
         }
     }
-    let stock = super::products::replace_once(source, " navigationBack=\"back\"", "")?;
     let stock_source = scratch.0.join("stock.contract");
     fs::write(&stock_source, stock).map_err(|error| error.to_string())?;
     let stock = build::build_app_from(
@@ -210,7 +221,9 @@ fn guard_only_back_and_swipe_match_both_publications() -> Result<()> {
     )?;
     let map = stock.bundle.parent().unwrap().join("link.map");
     let map = fs::read(map).map_err(|error| error.to_string())?;
-    if String::from_utf8_lossy(&map).contains("GuardedNavigationController") {
+    let map = String::from_utf8_lossy(&map);
+    check_archive(&map, "stock-back", "shown")?;
+    if map.contains("GuardedNavigationController") {
         return Err("stock Back must link a plain UINavigationController".into());
     }
     profiles.push(("stock-back".into(), stock.identifier.clone()));
@@ -396,31 +409,55 @@ fn guarded_pop_retirement_checks_use_removed_attachments() -> Result<()> {
     }
 }
 
-fn check_dialog_commands(companion: bool, clock: bool) -> Result<()> {
-    let scratch = super::Scratch::create()?;
-    build::prebuild(true)?;
-    let mut profiles = Vec::new();
-    let mut witnesses = Vec::new();
-    let mut fixture = include_str!("dialog_commands.contract").to_owned();
+pub(super) fn unselected_source(retained: usize) -> Result<String> {
+    super::products::replace_once(
+        include_str!("unselected_dialog_features.contract"),
+        "range(8)",
+        &format!("range({retained})"),
+    )
+}
+
+pub(super) fn dialog_source(companion: bool, clock: bool, retained: usize) -> Result<String> {
+    use super::products::replace_once;
+    let mut source = replace_once(
+        include_str!("dialog_commands.contract"),
+        "range(8)",
+        &format!("range({retained})"),
+    )?;
     if companion {
-        fixture = super::products::replace_once(
-            &fixture,
+        source = replace_once(
+            &source,
             "      text `Quiet ${quiet}`",
             "      image \"symbol:sf/star.fill\" width=8 height=8\n      text `Quiet ${quiet}`",
         )?;
     }
     if clock {
-        fixture = super::products::replace_once(
-            &fixture,
-            "  view\n",
-            "  task later when quiet == 999\n    after(1000, idleClose)\n  view\n",
+        source = replace_once(
+            &source,
+            "  view:\n",
+            "  task later when quiet == 999:\n    after(1000, idleClose)\n  view:\n",
         )?;
-        fixture = super::products::replace_once(
-            &fixture,
+        source = replace_once(
+            &source,
             "      column height=20 overflow=\"hidden\"",
             "      scroll height=20 width=\"100%\" overflow=\"hidden\"",
         )?;
     }
+    if retained == 64 {
+        source = replace_once(
+            &source,
+            "closedby=\"any\" role=\"alertdialog\" aria-label=\"Discard changes?\":\n",
+            "closedby=\"closerequest\" role=\"alertdialog\" aria-label=\"Discard changes?\":\n        text \"Your draft will be cleared.\"\n",
+        )?;
+    }
+    Ok(source)
+}
+
+fn check_dialog_commands(companion: bool, clock: bool) -> Result<()> {
+    let scratch = super::Scratch::create()?;
+    build::prebuild(true)?;
+    let mut profiles = Vec::new();
+    let mut witnesses = Vec::new();
     let device = exact_session_ios::IsolatedSimulator::create(
         &scratch.0,
         "dialog-commands",
@@ -439,18 +476,8 @@ fn check_dialog_commands(companion: bool, clock: bool) -> Result<()> {
     };
     for retained in [8, 64] {
         let source = scratch.0.join(format!("retained-{retained}.contract"));
-        let variant =
-            super::products::replace_once(&fixture, "range(8)", &format!("range({retained})"))?;
-        let variant = if retained == 64 {
-            super::products::replace_once(
-                &variant,
-                "closedby=\"any\" role=\"alertdialog\" aria-label=\"Discard changes?\"",
-                "closedby=\"closerequest\" role=\"alertdialog\" aria-label=\"Discard changes?\"\n        text \"Your draft will be cleared.\"",
-            )?
-        } else {
-            variant
-        };
-        fs::write(&source, variant).map_err(|error| error.to_string())?;
+        fs::write(&source, dialog_source(companion, clock, retained)?)
+            .map_err(|error| error.to_string())?;
         for development in [false, true] {
             let product = build::build_app_from(
                 Options {
@@ -558,13 +585,8 @@ fn check_dialog_commands(companion: bool, clock: bool) -> Result<()> {
                 r#"{"app":{"id":"org.exact.unselected-dialog-features","name":"Unselected dialog features"}}"#,
             )
             .map_err(|error| error.to_string())?;
-            let fixture = super::products::replace_once(
-                include_str!("unselected_dialog_features.contract"),
-                "range(8)",
-                &format!("range({retained})"),
-            )?;
             let source = variant.join("app.contract");
-            fs::write(&source, fixture).map_err(|error| error.to_string())?;
+            fs::write(&source, unselected_source(retained)?).map_err(|error| error.to_string())?;
             let product = build::build_resident_from(&name, &variant.join("stamp"), &source)?;
             super::journey::install(device.id(), &product.bundle)?;
             let directory = simctl(&[

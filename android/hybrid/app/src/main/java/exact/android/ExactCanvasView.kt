@@ -4,7 +4,6 @@ import android.content.Context
 import android.graphics.Canvas
 import android.graphics.RenderNode
 import exact.android.images.ImageStore
-import android.os.Build
 import android.os.SystemClock
 import android.view.InputDevice
 import android.view.MotionEvent
@@ -147,6 +146,10 @@ class ExactCanvasView(
     private var lastY: Float = 0f
     private var dragging: Boolean = false
     private var flinging: Boolean = false
+    internal var onMotion: (() -> Unit)? = null
+    internal val inMotion: Boolean
+        get() = flinging || gestures.isAnimating() || scene.layoutMotion.running ||
+            (ExactPredictiveBack.ENABLED && predictiveBack?.isActive == true)
     private var lastGesturesVersion: Int = -1
 
     // Give the ripple its own display list so its frames can reuse the recorded scene.
@@ -504,12 +507,14 @@ class ExactCanvasView(
     private fun stopFling(report: Boolean = true) {
         if (!flinging) return
         flinging = false
+        // A fling can end without changing the offset or drawing another frame.
+        onMotion?.invoke()
         if (LIST_REVEALS && downHit?.landing != null) {
             val owner = scene.glideOwner(downHit, activeScrollId, renderRootOverride)
             if (report && owner != null) reports.offer(owner, true)
             else if (downHit?.owns(scene.nodes[activeScrollId]) == true) reports.discardDeferred(activeScrollId)
         }
-        scroller.abortAnimation()
+        if (SCROLL_SNAP) scroller.forceFinished(true) else scroller.abortAnimation()
         removeCallbacks(flingRunnable)
         reportVelocity(0f)
         if (LIST_PLACEMENT) scene.placements.rest(scene, activeScrollId, downHit)
@@ -566,6 +571,7 @@ class ExactCanvasView(
 
     private fun applyScrollStep(node: SceneNode, step: ScrollStepResult, syncOverlays: Boolean = true) {
         if (!LIST_PLACEMENT || node.id == activeScrollId) stopFling()
+        if (SCROLL_SNAP) scene.cancelSnapSettle(node, step.nextX != node.scrollX, step.nextY != node.scrollY)
         val report = node.moveScroll(step.nextX, step.nextY)
         scrolledLocally(node, syncOverlays)
         if (report) reports.offer(node, force = true)
@@ -580,15 +586,6 @@ class ExactCanvasView(
         reports.complete(nodeId, hasDelta, quietLo, quietHi)
         reports.sendPending(renderRootOverride, capturedScroll, movingScroll)
         reports.flush(renderRootOverride, !dragging && !flinging && !gestures.isReorderAutoScrolling(), capturedScroll)
-    }
-
-    private fun reportVelocity(pxPerSec: Float) {
-        if (Build.VERSION.SDK_INT >= 35) {
-            try {
-                frameContentVelocity = abs(pxPerSec)
-            } catch (_: Throwable) {
-            }
-        }
     }
 
     private val flingRunnable: Runnable = object : Runnable {
@@ -636,6 +633,7 @@ class ExactCanvasView(
     var videoPreLayerPunch: ((Canvas, SceneNode, Float, Float, Float, Float, Int, (Int) -> GestureController.TransformState?, (Canvas, SceneNode, Float, Float) -> Unit) -> Unit)? = null
 
     override fun onDraw(canvas: Canvas) {
+        onMotion?.invoke()
         if (gestures.isAnimating()) ax.markGeometryStale()
         val onlyRoot = renderRootOverride
         val pb = if (ExactPredictiveBack.ENABLED && onlyRoot == 0) predictiveBack else null
@@ -943,8 +941,8 @@ class ExactCanvasView(
             if (node.imageUrl.startsWith("exact-vec:")) {
                 primitives.drawSymbol(canvas, node, wPx, hPx, symbols, ink())
             } else {
-                val requestW = if (node.animatingLayout) node.width * density else wPx
-                val requestH = if (node.animatingLayout) node.height * density else hPx
+                val requestW = scene.keyboardMotion.imageWidth(node)?.times(density) ?: if (node.animatingLayout) node.width * density else wPx
+                val requestH = scene.keyboardMotion.imageHeight(node)?.times(density) ?: if (node.animatingLayout) node.height * density else hPx
                 val bmp = images.getOrFetch(node.imageUrl, ceil(requestW).toInt(), ceil(requestH).toInt(), node.objectFit)
                 if (bmp != null) {
                     primitives.drawFittedBitmap(canvas, bmp, node, wPx, hPx, hasRadius)
@@ -1172,6 +1170,7 @@ class ExactCanvasView(
         }
         when (action) {
             MotionEvent.ACTION_DOWN -> {
+                if (SCROLL_SNAP && (!flinging || LIST_REVEALS && downHit?.landing != null)) scene.cancelSnapSettle()
                 stopScroll()
                 downX = event.x
                 downY = event.y
@@ -1179,9 +1178,7 @@ class ExactCanvasView(
                 lastY = y
                 dragging = false
                 activeScrollAxis = SCROLL_AXIS_NONE
-                val hitX = event.x / density
-                val hitY = event.y / density
-                val hits = handoffHit ?: hitTest(hitX, hitY)
+                val hits = handoffHit ?: hitTest(event.x / density, event.y / density)
                 if ((nativeViewsEnabled || EXACT_VIDEO_CONTROLS_ENABLED) && handoffHit == null && hits.nativeViewId != 0) {
                     downTargetId = 0
                     downTargetGen = 0
@@ -1259,6 +1256,7 @@ class ExactCanvasView(
                     val node = scene.nodes[activeScrollId]
                     if (node != null) {
                         val across = activeScrollAxis == SCROLL_AXIS_X
+                        if (SCROLL_SNAP && starting) scene.beginSnap(node, across, scroller, density)
                         val delta = if (across) canvasScrollDelta(x, lastX, downX, touchSlop, starting)
                             else canvasScrollDelta(y, lastY, downY, touchSlop, starting)
                         val prev = if (across) node.scrollX else node.scrollY

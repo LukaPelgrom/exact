@@ -8,6 +8,7 @@ import android.view.View
 import android.view.Window
 import android.view.WindowInsets
 import android.view.WindowInsetsController
+import kotlin.math.abs
 import kotlin.math.roundToInt
 
 internal data class WindowSample(
@@ -129,6 +130,36 @@ internal fun Window.applyEdgeToEdge(background: Int) {
     }
     if (Build.VERSION.SDK_INT >= 29) isNavigationBarContrastEnforced = false
     decorView.setBackgroundColor(background)
+}
+
+internal fun View.reportVelocity(pxPerSec: Float) {
+    if (Build.VERSION.SDK_INT >= 35) {
+        try {
+            frameContentVelocity = abs(pxPerSec)
+        } catch (_: Throwable) {
+        }
+    }
+}
+
+/** Some phones keep a window at 60 Hz unless it asks for a faster rate. */
+@Suppress("DEPRECATION")
+internal fun Window.preferFastestRefresh(active: Boolean, displayChanged: Boolean = false) {
+    val params = attributes
+    if (!displayChanged && active == (params.preferredRefreshRate != 0f)) return
+    var fastest = 0f
+    if (active) {
+        val display = windowManager.defaultDisplay
+        val size = display.mode
+        for (mode in display.supportedModes) {
+            if (mode.physicalWidth == size.physicalWidth && mode.physicalHeight == size.physicalHeight &&
+                mode.refreshRate > fastest
+            ) fastest = mode.refreshRate
+        }
+    }
+    if (params.preferredRefreshRate != fastest) {
+        params.preferredRefreshRate = fastest
+        attributes = params
+    }
 }
 
 @Suppress("DEPRECATION")

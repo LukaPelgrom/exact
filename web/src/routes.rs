@@ -27,7 +27,7 @@ mod fragments;
 #[path = "route_moves.rs"]
 mod moves;
 use crate::sanitize::wrap_fragment_href as fragment_href;
-pub(crate) use fragments::fragment_link;
+pub(crate) use fragments::{fragment_link, unmatched_link};
 pub(crate) use moves::{back_or_select, moves_router, operations, Operations};
 #[path = "route_requests.rs"]
 pub(crate) mod requests;
@@ -109,8 +109,43 @@ fn forward<T: Clone + Default>(
     Some(joins.is_empty())
 }
 
+/// The attributes of a link with a computed address, and whether the browser can have to open it.
+pub(crate) fn link(plan: &Plan, code: exact_plan::Code, value: &str) -> (String, bool) {
+    let away = opens_unmatched(plan) && unmatched_link(plan, code);
+    let (helper, marks, href) = if away {
+        ("routeLink", "...h", "h.href")
+    } else {
+        ("routeHref", "href:h", "h")
+    };
+    let attributes = if plan.facts.route_options.external_paths.is_empty() {
+        format!("{}{helper}({value})", if away { "..." } else { "href:" })
+    } else {
+        format!("...((s,h={helper}(s))=>({{{marks},'data-exact-local':+(s!=={href})}}))({value})")
+    };
+    (attributes, away)
+}
+
 fn external_anchor(plan: &Plan, anchor: &str) -> Option<String> {
-    external_test(&plan.facts.route_options.external_paths).map(|test| format!("(a=>a?.origin===location.origin&&a.dataset.exactLocal!=='1'&&{test}(a.getAttribute('href')||''))({anchor})"))
+    let external = external_test(&plan.facts.route_options.external_paths).map(|test| format!("(a=>a?.origin===location.origin&&a.dataset.exactLocal!=='1'&&{test}(a.getAttribute('href')||''))({anchor})"));
+    if !opens_unmatched(plan) {
+        return external;
+    }
+    let away = format!("{anchor}?.dataset.exactAway==='1'");
+    Some(external.map_or_else(|| format!("({away})"), |test| format!("({away}||{test})")))
+}
+
+/// Whether a link can take an address that no route matches. The app has no `notfound` route to
+/// show for it, so `routeLink` marks the link and every listener leaves it to the browser.
+pub(crate) fn opens_unmatched(plan: &Plan) -> bool {
+    *plan.facts.view.opens_unmatched.get_or_init(|| {
+        plan.router.is_some()
+            && !plan.routes.iter().any(|route| route.notfound)
+            && plan.view_nodes().any(|(_, node)| {
+                node.node_type != exact_kernel_style::NodeType::SvgUse as u8
+                    && crate::plan::first_prop(plan, &node, exact_kernel_style::PropId::Href)
+                        .is_some_and(|href| unmatched_link(plan, href.expr))
+            })
+    })
 }
 
 pub(crate) fn external_guard(plan: &Plan, anchor: &str) -> String {
@@ -237,6 +272,7 @@ pub(crate) fn href_helper(plan: &Plan) -> Result<String, String> {
         let start = "function routeHref(r){";
         source.patch(start, &format!("{start}{guard}"))?;
     }
+    source.push_if(opens_unmatched(plan), include_str!("route-link.js"));
     Ok(source)
 }
 
@@ -828,8 +864,8 @@ pub(crate) fn script(plan: &Plan, page: &mut Page, census: &mut Census) -> Resul
         .0;
     let runtime = format!("{helper}{runtime}").replace("node.onclick=row.press||null;", "");
     let runtime = crate::head::simple_patch(plan, &runtime, census)?;
-    let mut runtime = crate::resource::each_runtime(plan, &runtime, false)?;
     let view = crate::resource::children(plan, None, None, census)?;
+    let mut runtime = crate::resource::each_runtime(plan, &runtime, false)?;
     crate::projection::nodes::specialize(plan, page, &mut runtime)?;
     js.push_str(&runtime);
     crate::list_maximum::route_helpers(plan, &mut js);

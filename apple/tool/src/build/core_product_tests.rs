@@ -523,7 +523,7 @@ fn every_other_product_links_the_catalogue_archive() {
 /// observed and named on a device.
 #[test]
 fn only_the_observed_link_reports_a_mark() {
-    let list = || plist("id", false);
+    let list = || plist("id", false, false);
     let marks = |selected: &Selected| {
         let mut sources = vec![];
         selected.mark(&mut sources);

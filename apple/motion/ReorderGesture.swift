@@ -50,18 +50,6 @@ private func reorderViewport(
 }
 
 @MainActor
-private func reorderLiftRect(_ layer: CALayer, in root: UIView, _ out: UnsafeMutablePointer<Double>)
-  -> Bool
-{
-  let rect = layer.convert(layer.bounds, to: root.layer)
-  out[0] = rect.minX
-  out[1] = rect.minY
-  out[2] = rect.width
-  out[3] = rect.height
-  return true
-}
-
-@MainActor
 class ReorderGrip: UIGestureRecognizer {
   fileprivate var activeTouch: UITouch?
 
@@ -114,13 +102,17 @@ private func finishedReorderScroll(_ current: inout UInt32?, next: UInt32?) -> U
 extension SessionView {
   func measureReorder(_ id: UInt32, _ out: UnsafeMutablePointer<Double>) -> Bool {
     guard let list = views[id] else { return false }
-    return reorderViewport(list, in: self, out, credit: reorderCredit(self, id))
+    return reorderViewport(
+      list, in: reorderView(list.layer), out, credit: reorderCredit(self, id))
   }
 
-  var reorderRoot: CALayer? { layer }
+  func reorderRoot(forList list: UInt32) -> CALayer? { reorderView(views[list]?.layer).layer }
+
   func measureReorderRow(_ id: UInt32, _ out: UnsafeMutablePointer<Double>) -> Bool {
     guard let layer = views[id]?.layer ?? reorderPaintLayer(id) else { return false }
-    return reorderLiftRect(layer, in: self, out)
+    let rect = layer.convert(layer.bounds, to: reorderView(layer).layer)
+    out.update(from: [rect.minX, rect.minY, rect.width, rect.height], count: 4)
+    return true
   }
 }
 
@@ -243,8 +235,7 @@ extension GestureSessionHost {
   func reorderImage(_ originRow: UInt32, _ size: CGSize, in sv: SessionView) -> CALayer? {
     guard size.width > 0, size.height > 0 else { return nil }
     let img = UIGraphicsImageRenderer(size: size).image { ctx in
-      for layer in [sv.reorderPaintLayer(originRow), sv.views[originRow]?.layer].compactMap({ $0 })
-      {
+      for case let layer? in [sv.reorderPaintLayer(originRow), sv.views[originRow]?.layer] {
         let saved = layer.opacity
         layer.opacity = 1
         layer.render(in: ctx.cgContext)
@@ -302,7 +293,8 @@ final class ExactReorderRecognizer: ReorderGrip, UIGestureRecognizerDelegate {
     }
     if phase == 0 { activeTouch = touch }
     let bits = hostSession.feedReorder(
-      handleNode, phase, touch.location(in: sv), touch.timestamp, pointer: pointerId)
+      handleNode, phase, touch.location(in: sv.reorderView(view?.layer)), touch.timestamp,
+      pointer: pointerId)
     if phase >= 2 {
       activeTouch = nil
       hostSession.reorder.contact.release(self)

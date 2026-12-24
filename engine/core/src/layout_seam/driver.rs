@@ -237,7 +237,6 @@ impl OwnerBlock {
 pub enum LayoutRefusalKey {
     GridTrackLimit,
     WritingMode,
-    PositionedBlockAlignment,
     UnlinkedFlex,
     UnlinkedGrid,
     UnlinkedInline,
@@ -284,10 +283,6 @@ impl LayoutRefusalKey {
     const KEYS: &'static [(Self, &'static str)] = &[
         (Self::GridTrackLimit, "layout.grid-track-limit"),
         (Self::WritingMode, "layout.writing-mode"),
-        (
-            Self::PositionedBlockAlignment,
-            "layout.positioned-block-alignment",
-        ),
         (Self::UnlinkedFlex, "layout.solver.flex"),
         (Self::UnlinkedGrid, "layout.solver.grid"),
         (Self::UnlinkedInline, "layout.solver.inline"),

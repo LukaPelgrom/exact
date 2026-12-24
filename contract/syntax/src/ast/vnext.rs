@@ -178,6 +178,9 @@ pub struct VNextSyntax {
     pub assert_scenarios: Vec<AssertScenarioDecl>,
     /// Source-resident component preview declarations (`preview "Name" (...)`).
     pub previews: Vec<PreviewDecl>,
+    /// Root providers synthesized for omitted actions in a verified preview.
+    /// A slot can supply the real action in its own fill.
+    pub preview_fallbacks: std::ops::Range<usize>,
     /// Explicit root & capability header (`app Root uses [...]`).
     pub app: Option<AppDecl>,
     /// Spans of dev-only typed holes (`?`) written in the file.

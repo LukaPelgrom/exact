@@ -1554,6 +1554,7 @@
 {"command":"cargo test -p exact-js-ts-build --lib --test seeded --test graph --test corpus -- --test-threads=1 tests:: seeded_ only_the_ios_simulator_builder_can_reach_the_build_driver corpus_web_fixture_and_repo_fixture_build_identically corpus_refusal_wrong_param_type data_actor_refuses_the_stateless_http_import","seconds":2.819,"build_seconds":0.0,"evidence":"apportioned"}
 {"command":"cargo test -p exact-js-ts-build","seconds":24.853,"build_seconds":0.0,"evidence":"apportioned"}
 {"command":"cargo test -p exact-windows-form --features apps,documents","seconds":1.244,"build_seconds":0.0,"evidence":"apportioned"}
+{"command":"cargo test -p exact-session-ios --test navigation_forms","seconds":0.365,"build_seconds":0.0,"evidence":"apportioned"}
 {"command":"cargo test -p exact-windows-api -p exact-windows-app -p exact-windows-raster --features exact-windows-app/script -- --skip seeded_every_accepted_app_also_passes_the_runner","seconds":3.46,"build_seconds":0.0,"evidence":"apportioned"}
 {"command":"cargo test -p exact-windows-app --features script --test census -- --exact seeded_every_accepted_app_also_passes_the_runner","seconds":0.83,"build_seconds":0.0,"evidence":"apportioned"}
 {"command":"cargo test -p exact-windows-api","seconds":0.05,"build_seconds":0.0,"evidence":"apportioned"}

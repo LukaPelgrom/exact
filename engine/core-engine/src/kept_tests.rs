@@ -1100,3 +1100,59 @@ fn unrelated_opacity_does_not_reread_the_rows_of_a_keyed_move() {
     assert!(plain > 0);
     assert_eq!(reads("opacity=0.6"), plain);
 }
+
+#[cfg(debug_assertions)]
+#[test]
+fn growing_a_reply_skips_the_previous_messages_inside_a_route() {
+    let plan = contract::compile(
+        r#"routes nav:
+  home "/"
+  notfound
+
+component App:
+  state reply = "a"
+  action grow:
+    reply = `${reply} word`
+  view:
+    main navigationKey=`${top(nav).id}`:
+      for e in stack(nav) key=e.id:
+        column navigationKey=`${e.id}` navigationBar="auto" position="absolute" inset=0:
+          button press=grow:
+            text "Grow"
+          list height=600:
+            for n in range(500) key=n:
+              column padding="4px 12px":
+                text `Note ${n}` font-weight=600
+                text "One line of earlier talk"
+            text reply
+      if reply == "":
+        text "Empty"
+"#,
+    )
+    .unwrap();
+    let mut host = booted(&plan);
+    let tables = host.scene.tables();
+    assert_eq!(tables.items.len(), 1506);
+    let button = tables
+        .items
+        .iter()
+        .find(|i| i.node.flags & exact_scene::flag::PRESSABLE != 0)
+        .unwrap()
+        .node
+        .node;
+    for reply in ["a word", "a word word", "a word word word"] {
+        let before = host.engine.table_work().unwrap();
+        assert_eq!(host.apply(&Op::PressNode(button)), "(Queued, Accepted)");
+        let after = host.engine.table_work().unwrap();
+        settle(&mut host).unwrap();
+        let scene = host.scene.tables();
+        assert_eq!(scene.items.len(), tables.items.len());
+        assert!(scene.sides.texts.values().any(|(_, text)| text == reply));
+        let bindings = after.bindings_run - before.bindings_run;
+        let keys = after.keys_compared - before.keys_compared;
+        assert!(
+            bindings < 32 && keys < 32,
+            "{bindings} bindings, {keys} key comparisons"
+        );
+    }
+}

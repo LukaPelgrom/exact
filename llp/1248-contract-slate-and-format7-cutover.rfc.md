@@ -70,7 +70,8 @@ A block colon ends the element header, even when indented attributes follow it. 
    - Sources & APIs: `source name(params) -> ReturnType:` (and `api name:` groups, `as remote X3RS`).
    - Collections: `collection name: RowType key field [origin]:` (`order(...)`, `partition account [keep-sealed]`, etc.).
    - Styles & tokens: `style Name:`, `style Child = Base with:`, `style name(p: T):` with `prop = value`, `when env.reducedMotion:`, `&:hover:`, and `#hex` color literals in style/color value positions.
-   - Components: `component Name(prop: T = default, onPick: action(string)):` with `state`, `derive`, `resource`, `mutation`, `task`, `provide:`, `inject:`, `chrome:`, `action name(params):`, `fragment name(params):`, `view:` (`tag#id(attrs):`, positional content `text "Hi"` or `text("Hi", font-size=14)`, `if ...: / elif ...: / else:`, `for x in xs key=k: / empty:`, `match expr:` with `Pattern: ...` arms, `let x = expr`, `with style(...):`, `slot`, `@section:`, `outlet`, component calls `Card(a=1):`).
+   - Components: `component Name(prop: T = default, onPick: action(string)):` with `state`, `derive`, `resource`, `mutation`, `task`, `provide:`, `inject:`, `slot` or `slot:`, `chrome:`, `action name(params):`, `fragment name(params):`, `view:` (`tag#id(attrs):`, positional content `text "Hi"` or `text("Hi", font-size=14)`, `if ...: / elif ...: / else:`, `for x in xs key=k: / empty:`, `match expr:` with `Pattern: ...` arms, `let x = expr`, `with style(...):`, `children`, `@section:`, `outlet`, component calls `Card(a=1):`).
+   - A `slot:` block takes the same bindings as `provide:`, one per line. Only the default fill receives them (LLP 1243.002 D4). A bare `slot` adds no bindings.
    - Existing top-level forms on `main` (`use`, `app`, `assert`, `preview`, `tokens`, `operation`, `test`, `always`/`never`/`after`, `font`, `keyframes`, `decoration`, `atom`, `parts`, `theme`, `color-profile`) take uniform trailing-`:` Slate block syntax.
    - Boolean operators standardize on `&&`, `||`, `!` alongside `?.`, `??`, `==`, `!=`, `<`, `<=`, `>`, `>=`, `? :`, template strings, and lambdas `x => expr`.
    - **Deferred out of D1:** record literals `{ a: 1 }` and record update `x with { a: 2 }` (which have no `contract_syntax::Expr` variant or Lean semantics row today) remain deferred to the follow-up semantics RFC; record construction continues to use `Ticket(t, status=...)` / `Ticket(id=..., ...)`.
@@ -95,7 +96,7 @@ A block colon ends the element header, even when indented attributes follow it. 
 
 ### D3. Explicit Equivalence & Refusal Gates (`W1`, `W4`, `P11`, `P13`)
 
-In a component's `provide:` block, both formatter modes shorten `coins = coins` to `coins` only when the author wrote that identifier alone. A mutation read such as `saved = saved.ok` keeps its member access even though normalization reduces `saved.ok` to `saved`. A preview requires an explicit assignment, so its bindings keep `=`.
+In a component's `provide:` or `slot:` block, both formatter modes shorten `coins = coins` to `coins` only when the author wrote that identifier alone. A mutation read such as `saved = saved.ok` keeps its member access even though normalization reduces `saved.ok` to `saved`. A preview requires an explicit assignment, so its bindings keep `=`.
 
 When a style needs module scope, both formatting commands resolve imports before and after rewriting. They compare the authored syntax trees without expanding the imported declarations into the file. A missing or private style stops the rewrite.
 

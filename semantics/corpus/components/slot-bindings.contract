@@ -1,0 +1,43 @@
+component App:
+  provide:
+    prefix = "caller"
+  view:
+    column:
+      Group():
+        Item(label="one")
+        Group():
+          Item(label="two")
+        Item(label="three")
+      Group():
+        Item(label="four")
+
+component Group:
+  state current = "none"
+  action select(value: string):
+    current = value
+  slot:
+    chosen = current
+    pick = select
+  provide:
+    prefix = "group"
+  view:
+    row:
+      children
+
+component Item(label: string):
+  inject:
+    prefix: string
+    chosen: string
+    pick: action(string)
+  view:
+    button aria-pressed=(chosen == label) press=pick(label) testId=label:
+      text `${prefix}/${chosen}` testId=`value-${label}`
+
+test "selection belongs to the nearest group":
+  tap "two"
+  tap "three"
+  tap "four"
+  expect text "value-one" == "caller/three"
+  expect text "value-two" == "caller/two"
+  expect text "value-three" == "caller/three"
+  expect text "value-four" == "caller/four"

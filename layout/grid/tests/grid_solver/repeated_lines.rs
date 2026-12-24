@@ -312,3 +312,23 @@ fn intrinsic_auto_fill_counts_the_same_tracks_at_every_budget() {
         }
     }
 }
+
+/// A table measures its rows at up to 1,000,000px when its percentages leave its other columns
+/// no width. A grid that wide keeps the tracks within the limit.
+#[test]
+fn an_auto_repeat_stops_at_the_track_limit() {
+    let mut grid = source(vec![], vec![length(10.); 2]);
+    grid.size[0] = LengthValue::Px(1_000_000.);
+    grid.grid_container.auto_repeat[0] = Some(GridAutoRepeat {
+        at: 0,
+        tracks: vec![length(20.)],
+        fit: false,
+    });
+    let (tree, root, _) = fixture(grid, MAX_GRID_TRACKS + 1);
+    let mut job = LayoutReleases::default().into_job(1, 1, tree, registry());
+    let (id, _, _) = run(&mut job, root, 1);
+    let at = |item: usize| geometry(&job, id)[item].0;
+    let last = MAX_GRID_TRACKS - 1;
+    assert_eq!([at(last).x, at(last).y], [px(20 * last as i32), px(0)]);
+    assert_eq!([at(last + 1).x, at(last + 1).y], [px(0), px(10)]);
+}

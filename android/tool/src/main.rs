@@ -84,6 +84,7 @@ fn run() -> Result<()> {
             println!("min_sdk={min_sdk}");
             let inputs = exact_android_tool::uses_single_line_inputs(&plan);
             println!("single_line_inputs={}", u8::from(inputs));
+            println!("keyboard={}", u8::from(exact_android_tool::uses_ime(&plan)));
             println!("child_order={}", u8::from(needs_child_order(&plan)));
             let backdrop = exact_android_tool::needs_material_backdrop(&plan);
             println!("material_backdrop={}", u8::from(backdrop));

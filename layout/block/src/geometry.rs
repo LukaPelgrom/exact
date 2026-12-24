@@ -11,10 +11,19 @@ pub fn sides(
     basis: Option<U>,
     calc: &CalcTable,
 ) -> Result<LayoutSides, UnitDiagnostic> {
-    if values.iter().all(|v| v.is_zero_px()) {
+    if all_zero_edges(&values) {
         return Ok(LayoutSides::default());
     }
     resolve_signed_edges(&values, basis, calc).map(physical_sides)
+}
+/// A calculated padding below zero is zero (CSS Values 4 §10.12).
+#[inline]
+pub(crate) fn paddings(
+    style: &BoxStyle,
+    basis: Option<U>,
+    calc: &CalcTable,
+) -> Result<LayoutSides, UnitDiagnostic> {
+    resolve_nonneg_edges(&style.padding, basis, calc).map(physical_sides)
 }
 #[inline]
 pub(crate) fn block_margins(
@@ -22,7 +31,7 @@ pub(crate) fn block_margins(
     basis: Option<U>,
     calc: &CalcTable,
 ) -> Result<LayoutSides, UnitDiagnostic> {
-    if style.margin.iter().all(|v| v.is_zero_px()) {
+    if all_zero_edges(&style.margin) {
         return Ok(LayoutSides::default());
     }
     resolve_margins(style, basis, calc).map(physical_sides)
@@ -145,18 +154,6 @@ pub(crate) fn extend_overflow(acc: &mut LayoutRect, r: LayoutRect, offset: Layou
         y,
         width: (before.x + before.width).max(left + r.width) - x,
         height: (before.y + before.height).max(top + r.height) - y,
-    };
-}
-
-/// Extends `acc` by a border box at its origin.
-#[inline]
-pub(crate) fn extend_to_box(acc: &mut LayoutRect, size: LayoutSize) {
-    let [x, y] = [acc.x.min(Z), acc.y.min(Z)];
-    *acc = LayoutRect {
-        x,
-        y,
-        width: (acc.x + acc.width).max(size.width) - x,
-        height: (acc.y + acc.height).max(size.height) - y,
     };
 }
 
@@ -307,13 +304,19 @@ impl Metrics {
         sp: &ConstraintSpace,
         calc: &CalcTable,
     ) -> Result<Self, UnitDiagnostic> {
-        let brd = crate::logical::physical_axis_sides(s.writing, s.padding_edge_inset());
+        let inset = s.padding_edge_inset();
+        let mut brd = [[Z; 2]; 2];
         // Logical inline-low and block-start insets from the container's own edges.
-        let mut start = point(brd[0][0], brd[1][0]);
-        let mut edges = [start.x + brd[0][1], start.y + brd[1][1]];
+        let mut start = LayoutPoint::default();
+        let mut edges = [Z; 2];
+        if inset != LayoutSides::default() {
+            brd = crate::logical::physical_axis_sides(s.writing, inset);
+            start = point(brd[0][0], brd[1][0]);
+            edges = [start.x + brd[0][1], start.y + brd[1][1]];
+        }
         let mut padding = LayoutSides::default();
         if !all_zero_edges(&s.padding) {
-            padding = sides(s.padding, sp.padding_basis(), calc)?;
+            padding = paddings(s, sp.padding_basis(), calc)?;
             let pad = crate::logical::physical_axis_sides(s.writing, padding);
             start = point(pad[0][0] + brd[0][0], pad[1][0] + brd[1][0]);
             edges = [

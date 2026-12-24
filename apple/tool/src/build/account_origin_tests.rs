@@ -932,15 +932,20 @@ fn associated_domains_reach_the_simulator_and_device_signers() {
         "device": grants(Device, true),
         "release": grants(Device, false).plist(false),
     });
-    let status = std::process::Command::new("/usr/bin/python3")
+    // Captured, because its test lines would otherwise split those of the tests beside this one.
+    let checked = std::process::Command::new("/usr/bin/python3")
         .arg("-IB")
         .arg(root().join("cli/tests/build_ios/development.py"))
         .arg("domains")
         .arg(inputs.to_string())
-        .status()
+        .output()
         .unwrap();
     sections.remove().unwrap();
-    assert!(status.success());
+    assert!(
+        checked.status.success(),
+        "{}",
+        String::from_utf8_lossy(&checked.stderr)
+    );
 }
 
 #[test]

@@ -1020,7 +1020,6 @@ fn product_names_derive_from_manifest_and_keep_shared_hosts_fixed() {
         &notes.name,
         false,
         false,
-        false,
         Vec::new(),
         &notes,
     )
@@ -1061,7 +1060,6 @@ fn product_names_derive_from_manifest_and_keep_shared_hosts_fixed() {
     let mut local_opts = super::publication::plist_options(
         "org.exact.localfoo",
         &resolved.product,
-        false,
         false,
         false,
         Vec::new(),

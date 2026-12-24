@@ -189,33 +189,46 @@ pub fn contract_revision_label(revision: &[u8; 32]) -> String {
 impl SourceMap {
     pub(crate) fn check_host_support(&self, target: &str) -> Result<(), Vec<CompileError>> {
         let sites = self.unpruned().map_or(&self.sites, |(_, map)| &map.sites);
-        let refusal = |id, span, message| {
-            self.sources
-                .resolve(contract_lower::LowerError { id, message, span }.into())
-        };
-        if matches!(target, "ios" | "macos") && !sites.share_paths.is_empty() {
-            let message = format!(
-                "`{target}` cannot share files yet. `exactPage().canShareFiles` is false even with `fs.read`. \
-                 Share text with `text=` or a picture with `files=[\"#id\"]`."
-            );
-            return Err(sites
-                .share_paths
-                .iter()
-                .map(|&span| refusal("share-file-target", span, message.clone()))
-                .collect());
+        if target == "web" {
+            return Ok(());
         }
-        let (id, span, message) = match (sites.backdrop, sites.mouse_detail) {
-            (Some(span), _) if target != "web" => (
-                "lower-attr-tag", span,
-                format!("`{target}` cannot paint a dialog's `::backdrop`. Omit the part or target web."),
-            ),
-            (_, Some(span)) if !matches!(target, "web" | "macos") => (
-                "mouse-detail-target", span,
-                format!("`{target}` cannot distinguish clicks from keyboard or assistive presses. Omit `MouseEvent.detail` or target web or macOS."),
-            ),
-            _ => return Ok(()),
+        let mut errors = Vec::new();
+        let mut refuse = |id, span, message| {
+            errors.push(
+                self.sources
+                    .resolve(contract_lower::LowerError { id, message, span }.into()),
+            );
         };
-        Err(vec![refusal(id, span, message)])
+        if matches!(target, "ios" | "macos") {
+            for &span in &sites.share_paths {
+                refuse("share-file-target", span, format!(
+                    "`{target}` cannot share files yet. `exactPage().canShareFiles` is false even with `fs.read`. \
+                     Share text with `text=` or a picture with `files=[\"#id\"]`."
+                ));
+            }
+        }
+        for &span in &sites.frame_sizing {
+            refuse("lower-attr-tag", span,
+                format!("`{target}` does not support `frame-sizing`. Omit `frame-sizing` or target web."));
+        }
+        if let Some(span) = sites.backdrop {
+            refuse(
+                "lower-attr-tag",
+                span,
+                format!(
+                    "`{target}` cannot paint a dialog's `::backdrop`. Omit the part or target web."
+                ),
+            );
+        }
+        if let Some(span) = sites.mouse_detail.filter(|_| target != "macos") {
+            refuse("mouse-detail-target", span,
+                format!("`{target}` cannot distinguish clicks from keyboard or assistive presses. Omit `MouseEvent.detail` or target web or macOS."));
+        }
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(errors)
+        }
     }
 
     pub(crate) fn parts(&self) -> (&Sites, &Sources) {

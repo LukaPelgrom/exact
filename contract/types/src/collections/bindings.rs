@@ -115,12 +115,8 @@ impl Collections {
                 expression(expr)?;
             }
         }
-        let bindings = component
-            .states
-            .iter()
-            .chain(&component.derives)
-            .chain(&component.provides);
-        for expr in bindings
+        for expr in component
+            .bindings()
             .map(|b| &b.expr)
             .chain(component.requires.iter().map(|r| &r.expr))
         {

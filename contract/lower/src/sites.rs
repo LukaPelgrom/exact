@@ -112,6 +112,8 @@ pub struct Sites {
     pub share_paths: std::collections::BTreeSet<Span>,
     /// First applied dialog backdrop declaration.
     pub backdrop: Option<Span>,
+    /// Explicit iframe sizing declarations, including the default `auto`.
+    pub frame_sizing: std::collections::BTreeSet<Span>,
     /// Authored translation calls that contribute keys to the locale tables.
     pub translations: Option<std::collections::BTreeSet<Span>>,
     /// Authored commands and sends keyed by action and instruction offset.
@@ -414,6 +416,7 @@ impl Sites {
             mouse_detail: None,
             share_paths: Default::default(),
             backdrop: None,
+            frame_sizing: Default::default(),
             translations: (capture == CaptureSites::Admission).then(Default::default),
             commands: matches!(
                 capture,

@@ -656,7 +656,7 @@ A plain layout (`start`, `step`, `write`) is made by tests and the corpus, with 
 
 ### 3.2 Checkpoints
 
-The grid accepts at most 4,096 tracks per axis across its explicit and implicit extent. Placement refuses a wider extent with `GridTrackLimit` before reserving track storage.
+The grid accepts at most 4,096 tracks per axis across its explicit and implicit extent. Placement refuses a wider extent with `GridTrackLimit` before reserving track storage. An `auto-fill` or `auto-fit` repetition stops at the limit instead ([CSS Grid 2 §5.4](https://www.w3.org/TR/css-grid-2/#overlarge-grids)): a table measures its rows at up to 1,000,000 px when its percentages leave its other columns no width.
 
 A checkpoint sits in every loop whose trip count the input sets, and every inner operation is charged to the budget:
 

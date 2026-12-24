@@ -154,9 +154,15 @@ test('preview publication checks origin and sandbox before emitting a page', () 
       ['src="https://other.example/" sandbox=""', list, null, other],
       ['src=url sandbox=""', {origin}, null, origin],
       ['src="http://preview.example/" sandbox=""', undefined, 'absolute HTTPS'],
+      ['src="data:text/html,hi" sandbox="" frame-sizing="content-height"', undefined, 'absolute HTTPS'],
+      ['src="https://preview.example/" sandbox="" frame-sizing="fit"', undefined, 'frame-sizing'],
+      ['src="https://preview.example/" sandbox="" frame-sizing=url', undefined, 'frame-sizing'],
+      ['"Message" frame-sizing="auto"', undefined, 'iframe', null, 'text'],
+      ['src="https://preview.example/" sandbox="" frame-sizing="content-height"', list, null, origin],
+      ['src=url sandbox="" frame-sizing="auto"', {origin}, null, origin],
       ['src="https://preview.example/" sandbox="allow-scripts" title="Proof"', undefined, null],
     ];
-    for (const [index, [attrs, policy, refusal, expectedOrigin]] of cases.entries()) {
+    for (const [index, [attrs, policy, refusal, expectedOrigin, tag = 'iframe']] of cases.entries()) {
       const site = resolve(app, 'out-' + index);
       writeFileSync(resolve(app, 'app.json'), JSON.stringify({...manifest,
         ...(policy && {web_previews:policy})}));
@@ -166,7 +172,7 @@ test('preview publication checks origin and sandbox before emitting a page', () 
   action ready(payload: string):
     value = payload
   view:
-    iframe ${attrs}
+    ${tag} ${attrs}
 `);
       const result = Bun.spawnSync([cli,'--static-web','build',app,'--out',site,'--json'], {cwd:root});
       const record = JSON.parse(result.stdout.toString());
@@ -185,6 +191,13 @@ test('preview publication checks origin and sandbox before emitting a page', () 
         expect(html).toContain('frame-src ' + (expectedOrigin ?? origin) + '"');
         const bound = attrs.startsWith('src=url ');
         expect(html).toContain(bound ? '<exact-preview' : '<iframe');
+        if (attrs.includes('frame-sizing="content-height"')) {
+          expect(html).toContain('frame-sizing:content-height');
+          expect(html).not.toContain('<script');
+        } else {
+          expect(html).not.toContain('frame-sizing');
+          if (bound) expect(readFileSync(resolve(site,'exact-preview.mjs'), 'utf8')).not.toContain('.part.add(');
+        }
         if (!policy) {
           expect(html).toContain('title="Proof"');
           expect(html).toContain('sandbox="allow-scripts"');
@@ -197,7 +210,7 @@ test('preview publication checks origin and sandbox before emitting a page', () 
   }
 });
 
-test('two sandboxed previews deliver readiness only from their current documents', async () => {
+test('sandboxed previews size and deliver readiness only from the current document', async () => {
   const app = mkdtempSync(resolve(tmpdir(), 'exact-previews-'));
   let site = resolve(app, 'out');
   let browser, editor, preview, secondPreview, unlisted;
@@ -208,6 +221,13 @@ test('two sandboxed previews deliver readiness only from their current documents
     }});
     const servePreview = () => Bun.serve({hostname:'127.0.0.1', port:0, fetch(request) {
       const path = new URL(request.url).pathname;
+      if (['/initial', '/selected', '/message', '/bare'].includes(path)) {
+        const parent = path === '/selected' ? 'https://other.example' : editor.url.origin;
+        const permission = path === '/bare' ? '' : `content="allow-origins=${parent}"`;
+        return new Response(`<!doctype html><meta name="responsive-embedded-sizing" ${permission}>
+          <body style="height:480px;margin:0"><script>document.body.style.height="900px"</script>`,
+          {headers:{'content-type':'text/html'}});
+      }
       return new Response(`<!doctype html><script>
         addEventListener('message', e => {
           if (e.origin !== ${JSON.stringify(editor.url.origin)} || e.source !== parent ||
@@ -283,25 +303,83 @@ test('two sandboxed previews deliver readiness only from their current documents
 
       await page.goto('about:blank');
       site = resolve(app, 'scalar');
-      writeFileSync(resolve(app,'app.contract'), `component App:
+      writeFileSync(resolve(app,'app.contract'), `type Viewport = { pointer: string }
+component App:
+  resource vp = exactViewport() as shape Viewport
   state url = "${origin}/initial"
   action next:
     url = "${secondOrigin}/selected"
   view:
     column:
-      iframe src=url sandbox=""
       button "Switch project" press=next
+      iframe src=url sandbox="" frame-sizing="content-height" max-height=240
+      iframe src=url sandbox="" frame-sizing="content-height" display=(url == "${origin}/initial" ? "block" : "none") max-height=190
+      column height=200:
+        iframe src=url sandbox="" frame-sizing="content-height" height="40%"
+        iframe src=url sandbox="" frame-sizing="content-height" display="flex" max-height="40%"
+      iframe src="${origin}/message" sandbox="" frame-sizing="content-height"
+      iframe src="${origin}/message" sandbox="" frame-sizing="content-height" max-height=210
+      iframe src="${origin}/message" sandbox="" frame-sizing="auto"
+      iframe src="${origin}/bare" sandbox="" frame-sizing="content-height"
+      iframe src="${origin}/selected" sandbox="" frame-sizing="content-height"
+      box display="block":
+        iframe src=url sandbox="" frame-sizing="content-height" display="unset" width=140 max-height=105
+        iframe src=url sandbox="" frame-sizing="content-height" display=(url == "${origin}/initial" ? "unset" : "none") width=140 max-height=105
+      column height=200:
+        iframe src=url sandbox="" frame-sizing="content-height" display=(vp.pointer == "coarse" ? "block" : "none") max-height="40%"
 `);
       publish();
+      await page.setViewportSize({width:640, height:2100});
       const at = url => frame => frame.parentFrame() === page.mainFrame() && frame.url() === url;
       await Promise.all([
         page.waitForEvent('framenavigated', at(origin + '/initial')),
         page.goto(editor.url.href),
       ]);
+      const heights = expected => page.waitForFunction(expected => {
+        const frames = document.querySelectorAll('iframe,exact-preview');
+        return frames.length === expected.length && expected.every((height, i) => {
+          const host = frames[i];
+          const frame = host.shadowRoot?.querySelector('iframe') ?? host;
+          return frame.clientHeight === height && host.clientHeight === height &&
+            frame.getAttribute('sandbox') === '';
+        });
+      }, expected, {timeout:5000});
+      await heights([240, 190, 80, 80, 480, 210, 150, 150, 150, 105, 105, 0]);
+      const cdp = await page.context().newCDPSession(page);
+      await cdp.send('Emulation.setTouchEmulationEnabled', {enabled:true});
+      await page.waitForFunction(() => matchMedia('(pointer: coarse)').matches);
+      expect(await page.locator('exact-preview').evaluateAll(frames => {
+        const [first, second, touch] = frames.slice(-3);
+        return [first.offsetTop === second.offsetTop, touch.clientHeight,
+          touch.shadowRoot.querySelector('iframe').clientHeight];
+      })).toEqual([true, 80, 80]);
+      await cdp.send('Emulation.setTouchEmulationEnabled', {enabled:false});
       await Promise.all([
         page.waitForEvent('framenavigated', at(secondOrigin + '/selected')),
         page.getByRole('button',{name:'Switch project'}).click(),
       ]);
+      await heights([150, 0, 80, 80, 480, 210, 150, 150, 150, 105, 0, 0]);
+
+      site = resolve(app, 'reader');
+      writeFileSync(resolve(app,'app.contract'), `routes nav:
+  home "/" render=client
+  mail "/mail" render=client
+component App:
+  state url = "${origin}/message"
+  action visit(path: string):
+    nav = push(nav, path)
+  view:
+    main navigationKey=top(nav).id.toString() navigate=visit:
+      button "Read" press=visit("/mail")
+      if top(nav).name == "mail":
+        iframe src="${origin}/message" sandbox="" frame-sizing="content-height"
+        iframe src=url sandbox="" frame-sizing="content-height" display="block" max-height=235
+`);
+      publish();
+      await page.goto(editor.url.href);
+      expect(await page.locator('iframe').count()).toBe(0);
+      await page.getByRole('button',{name:'Read'}).click();
+      await heights([480, 235]);
     } finally { await page.close(); }
   } finally {
     await browser?.close();

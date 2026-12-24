@@ -235,6 +235,23 @@ pub(super) fn emit(
     Ok(format!("...{got}"))
 }
 
+pub(crate) fn repeat_keys_qualified(plan: &Plan, instances: bool, session_selection: bool) -> bool {
+    if plan.facts.variable_address || session_selection && !plan.component_uses.is_empty() {
+        return true;
+    }
+    let joined = crate::routes::joined(plan);
+    if joined && !crate::expr::indexed(plan) {
+        instances
+    } else {
+        crate::bindings::scoped(plan)
+            || plan.component_def_frames.iter().any(|df| df.slots.len > 0)
+            || plan
+                .slots
+                .iter()
+                .any(|s| s.owner.is_some() && (joined || super::sources::delayed(plan, s)))
+    }
+}
+
 pub(super) fn regions(
     view: super::View<'_>,
     census: &mut Census,
@@ -395,37 +412,39 @@ pub(super) fn regions(
                         "...({subject}?((items)=>{a})([undefined,...items]):((items)=>{b})([undefined,...items]))"
                     ),
                     (RegionKind::When, [a, b]) => format!("...({subject}?{a}:{b})"),
-                    (RegionKind::Each, [a]) if indexed && scope.qualified_keys => {
-                        format!(
-                            "...each({subject},([v,x])=>((items,indices)=>{})([v,...items],[x,...indices]),([v,x],key)=>((items,indices,parentKey)=>{{const k=JSON.stringify([...JSON.parse(parentKey||'[]'),[{id},key]]);return {a}}})([v,...items],[x,...indices],k))",
-                            key()?
-                        )
-                    }
-                    (RegionKind::Each, [a]) if indexed => format!(
-                        "...each({subject},([v,x])=>((items,indices)=>{})([v,...items],[x,...indices]),([v,x],key)=>((items,indices)=>{{const k='r{id}:'+key;return {a}}})([v,...items],[x,...indices]))",
-                        key()?
-                    ),
-                    (RegionKind::Each, [a]) if joined && scope.qualified_keys => format!(
-                        "...each({subject},v=>((items)=>{})([v,...items]),(v,key)=>((items,parentKey)=>{{const k=JSON.stringify([...JSON.parse(parentKey||'[]'),[{id},key]]);return {a}}})([v,...items],k))",
-                        key()?
-                    ),
-                    (RegionKind::Each, [a]) if joined => format!(
-                        "...each({subject},v=>((items)=>{})([v,...items]),(v,key)=>((items)=>{{const k='r{id}:'+key;return {a}}})([v,...items]))",
-                        key()?
-                    ),
                     (RegionKind::Each, [a]) => {
+                        let (names, values) = if indexed {
+                            ("items,indices", "[v,...items],[x,...indices]")
+                        } else if joined {
+                            ("items", "[v,...items]")
+                        } else {
+                            ("", "")
+                        };
+                        let (open, close) = if joined {
+                            (format!("(({names})=>"), format!(")({values})"))
+                        } else {
+                            (String::new(), String::new())
+                        };
                         let param = if index.is_some() {
                             format!("({row})")
                         } else {
                             row.clone()
                         };
-                        let call = format!("...each({subject},{param}=>{},({row},key)=>", key()?);
+                        let key = format!("{param}=>{open}{}{close}", key()?);
                         if scope.qualified_keys {
-                            format!("{call}((parentKey)=>{{const k=JSON.stringify([...JSON.parse(parentKey||'[]'),[{id},key]]);return {a}}})(k))")
-                        } else if super::adopts_by_key(plan, census.development) && crate::viewport_list::nested_each(plan, id) {
-                            format!("{call}(k=>{a})(k+':'+key))")
+                            let comma = choose(joined, ",", "");
+                            format!(
+                                "...each({subject},{key},({row},key)=>(({names}{comma}parentKey)=>{{const k=JSON.stringify([...JSON.parse(parentKey||'[]'),[{id},key]]);return {a}}})({values}{comma}k))"
+                            )
+                        } else if plan.facts.each_prefix.get() {
+                            let prefix = if crate::viewport_list::nested_each(plan, id) {
+                                "k+':'".into()
+                            } else {
+                                format!("'r{id}:'")
+                            };
+                            format!("...each({prefix},{subject},{key},({row},k)=>{open}{a}{close})")
                         } else {
-                            format!("{call}{{const k='r{id}:'+key;return {a}}})")
+                            format!("...each({subject},{key},({row},key)=>{open}{{const k='r{id}:'+key;return {a}}}{close})")
                         }
                     }
                     (RegionKind::Match, [a, b]) if indexed => format!(

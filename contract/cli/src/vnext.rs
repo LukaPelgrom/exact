@@ -440,6 +440,15 @@ fn attach_span(obj: &mut serde_json::Value, span: Span, prov: Option<&Provenance
     obj["end_col"] = serde_json::json!(span.end_col);
 }
 
+pub(crate) fn providers(
+    c: &Component,
+) -> impl Iterator<Item = (&'static str, &contract_syntax::Binding)> {
+    c.provides
+        .iter()
+        .map(|b| ("provide", b))
+        .chain(c.exposes.iter().map(|b| ("slot", b)))
+}
+
 fn collect_why_matches(
     file: &File,
     types: Option<&Types>,
@@ -452,7 +461,7 @@ fn collect_why_matches(
     let mut providers_of: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let mut injectors_of: BTreeMap<String, Vec<String>> = BTreeMap::new();
     for c in &file.components {
-        for p in &c.provides {
+        for p in c.provider_bindings() {
             providers_of
                 .entry(p.name.clone())
                 .or_default()
@@ -671,6 +680,10 @@ fn collect_why_matches(
                 "actions": c.actions.iter().map(|a| a.name.clone()).collect::<Vec<_>>(),
                 "renderedBy": rendered_by,
             });
+            if !c.exposes.is_empty() {
+                item["exposes"] =
+                    serde_json::json!(c.exposes.iter().map(|b| &b.name).collect::<Vec<_>>());
+            }
             attach_span(&mut item, c.span, prov);
             matches.push(item);
         }
@@ -713,10 +726,10 @@ fn collect_why_matches(
                 matches.push(item);
             }
         }
-        for b in &c.provides {
+        for (kind, b) in providers(c) {
             if b.name == query || format!("{}.{}", c.name, b.name) == query {
                 let mut item = serde_json::json!({
-                    "kind": "provide",
+                    "kind": kind,
                     "component": c.name,
                     "name": b.name,
                     "reads": collect_ident_refs(&b.expr),
@@ -853,7 +866,7 @@ fn collect_why_matches(
                     "refreshes": refreshes.into_iter().collect::<Vec<_>>(),
                     "reads": reads.into_iter().collect::<Vec<_>>(),
                     "invokedBy": component_readers(c, &a.name),
-                    "injectedBy": c.provides.iter()
+                    "injectedBy": c.provider_bindings()
                         .filter(|b| collect_ident_refs(&b.expr).iter().any(|id| id == &a.name))
                         .flat_map(|b| injectors_of.get(&b.name).cloned().unwrap_or_default())
                         .collect::<Vec<_>>(),
@@ -1159,9 +1172,9 @@ fn component_blast_radius(
                 queue.push(r.name.clone());
             }
         }
-        for b in &c.provides {
+        for (kind, b) in providers(c) {
             if collect_ident_refs(&b.expr).iter().any(|n| n == &sym) {
-                blast.insert(format!("{}.provide:{}", c.name, b.name));
+                blast.insert(format!("{}.{kind}:{}", c.name, b.name));
                 if let Some(injs) = injectors_of.get(&b.name) {
                     for inj_comp in injs {
                         blast.insert(format!("{inj_comp}.inject:{}", b.name));
@@ -1222,9 +1235,9 @@ fn component_readers(c: &contract_syntax::Component, target: &str) -> Vec<String
             readers.push(format!("resource:{}", r.name));
         }
     }
-    for p in &c.provides {
+    for (kind, p) in providers(c) {
         if collect_ident_refs(&p.expr).iter().any(|n| n == target) {
-            readers.push(format!("provide:{}", p.name));
+            readers.push(format!("{kind}:{}", p.name));
         }
     }
     for t in &c.tasks {

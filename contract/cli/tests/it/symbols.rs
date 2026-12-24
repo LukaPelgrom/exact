@@ -178,9 +178,12 @@ component Row:
     onPick: action
   inject:
     accent: string
+  slot:
+    tone = accent
   view:
     button press=onPick(item) background-color=accent:
       text label(item)
+      children
 "##;
 
 #[test]
@@ -205,6 +208,7 @@ fn exact_ranges_cover_declarations_sources_locals_fields_and_ids() {
         ("task", "ticker"),
         ("provide", "accent"),
         ("inject", "accent"),
+        ("slot", "tone"),
         ("id", "entry"),
         ("testId", "entry-test"),
     ] {

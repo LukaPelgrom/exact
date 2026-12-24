@@ -278,6 +278,7 @@ pub(crate) fn prune_nested_dag(file: &contract_syntax::File, keep: &mut BTreeSet
             && c.sequences.is_empty()
             && c.tools.is_empty()
             && c.provides.is_empty()
+            && c.exposes.is_empty()
             && c.injects.is_empty()
             && c.params.list.is_empty()
             && c.anatomy.is_empty()

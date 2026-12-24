@@ -4,6 +4,8 @@ import android.content.Context;
 import android.content.res.AssetManager;
 import android.view.MotionEvent;
 import android.view.VelocityTracker;
+import android.view.accessibility.AccessibilityNodeInfo;
+import android.widget.OverScroller;
 import exact.android.images.ImageStore;
 import java.nio.ByteBuffer;
 import java.util.ArrayList;
@@ -14,7 +16,12 @@ import static exact.android.SceneKt.*;
 
 // Exercise hit testing, gesture arbitration, scroll reports and release on the production canvas.
 final class CanvasHandoffTest {
-    private final Context context = new Context();
+    private static final class ScrollContext extends Context implements OverScroller.Frames {
+        boolean halfway;
+        public boolean halfway() { return halfway; }
+    }
+
+    private final ScrollContext context = new ScrollContext();
     private final SceneState scene = new SceneState();
     private final SceneNode list = new SceneNode(3);
     private final ExactCanvasView canvas;
@@ -366,9 +373,88 @@ final class CanvasHandoffTest {
         boolean across = list.getReportsScrollX();
         scene.readSnap$main(3, 32, ByteBuffer.allocate(18).put((byte) (across ? 1 : 2)).put((byte) 1)
                 .putFloat(0).putFloat(0).putFloat(0).putFloat(0).flip());
-        scene.readSnap$main(4, 64, ByteBuffer.allocate(22).putInt(3)
-                .put((byte) (across ? 1 : 0)).put((byte) (across ? 0 : 1))
-                .putFloat(100).putFloat(100).putFloat(40).putFloat(40).flip());
+        snapArea(4, 100, false);
+    }
+
+    private void snapArea(int id, int offset, boolean always) {
+        boolean across = list.getReportsScrollX();
+        scene.readSnap$main(id, 64, ByteBuffer.allocate(23).putInt(3)
+                .put((byte) (across ? 1 : 0)).put((byte) (across ? 0 : 1)).put((byte) (always ? 1 : 0))
+                .putFloat(offset).putFloat(offset).putFloat(40).putFloat(40).flip());
+    }
+
+    private void scrollFrame(boolean halfway) {
+        var frame = canvas.frameForTest;
+        expect(frame != null, "missing scroll frame");
+        canvas.frameForTest = null;
+        context.halfway = halfway;
+        frame.run();
+    }
+
+    private void horizontalDrag(int distance) {
+        int x = 300 - 16 - distance;
+        sendAt(ACTION_DOWN, 7, 300, 300, -1, 0, 0, 0);
+        sendAt(ACTION_MOVE, 7, x, 300, -1, 0, 0, 0);
+        sendAt(ACTION_UP, 7, x, 300, -1, 0, 0, 0);
+    }
+
+    private void interruptedHorizontalSnap() {
+        list.setContentWidth(700);
+        list.scrollFlags = 2;
+        enableSnap();
+        snapArea(4, 100, true);
+        snapArea(5, 200, true);
+        horizontalDrag(40);
+        scrollFrame(true);
+        expect(list.getScrollX() == 70 && canvas.frameForTest != null, "halfway to the first stop");
+        horizontalDrag(180);
+        scrollFrame(false);
+        expect(list.getScrollX() == 200, "second horizontal stop");
+    }
+
+    private enum Interruption { FLICK, TAP, REVERSE, WRITE, ACCESSIBILITY, COAST }
+
+    private void interruptedSnap(Interruption action) {
+        list.setContentHeight(1600);
+        enableSnap();
+        snapArea(4, 100, true);
+        snapArea(5, 200, true);
+        snapArea(6, 300, true);
+        snapArea(7, 0, true);
+        if (action == Interruption.COAST) scene.removeSnap$main(3);
+        VelocityTracker.yForTest.put(7, -1200f);
+        drag();
+        owner(ACTION_UP, 260);
+        scrollFrame(true);
+        expect(list.getScrollY() == (action == Interruption.COAST ? 190 : 70)
+                && canvas.frameForTest != null, "missing intermediate frame");
+        if (action == Interruption.COAST) enableSnap();
+        if (action == Interruption.TAP) freshTap();
+        owner(ACTION_DOWN, 316);
+        if (action == Interruption.WRITE) {
+            var row = ByteBuffer.allocate(4).putFloat(70).flip();
+            var write = SceneMetadataKt.readScrollRequest(scene, list, 8, row);
+            SceneMetadataKt.applyScrollBounds(list, null, write, false);
+            canvas.applyAuthoredScroll$main();
+        }
+        if (action == Interruption.ACCESSIBILITY) {
+            var ax = canvas.getAccessibilityNodeProvider();
+            expect(ax.performAction(3, AccessibilityNodeInfo.ACTION_SCROLL_FORWARD, null)
+                    && ax.performAction(3, AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD, null)
+                    && list.getScrollY() == 70, "page away and back");
+        }
+        boolean reverse = action == Interruption.REVERSE;
+        if (reverse) VelocityTracker.yForTest.put(7, 1200f);
+        int y = reverse ? 372 : 260;
+        owner(ACTION_MOVE, y);
+        owner(ACTION_UP, y);
+        scrollFrame(false);
+        int expected = switch (action) {
+            case FLICK, COAST -> 200;
+            case REVERSE -> 0;
+            default -> 100;
+        };
+        expect(list.getScrollY() == expected, "wrong stop after " + action);
     }
 
     private void finishFrame(float at) {
@@ -861,6 +947,8 @@ final class CanvasHandoffTest {
         new CanvasHandoffTest().listRemovedBeforeSheet();
         new CanvasHandoffTest().snapAfterCancel();
         new CanvasHandoffTest().horizontalSnap();
+        new CanvasHandoffTest(false).interruptedHorizontalSnap();
+        for (var action : Interruption.values()) new CanvasHandoffTest(false).interruptedSnap(action);
         new CanvasHandoffTest().sheetOverCoveredPage();
         new CanvasHandoffTest().smoothRevealInSheet();
         new CanvasHandoffTest().sheetRemovedBeforeLift();

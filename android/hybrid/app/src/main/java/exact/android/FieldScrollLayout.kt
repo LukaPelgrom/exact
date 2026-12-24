@@ -75,9 +75,13 @@ internal class FieldFocus(private val id: Int, private val generation: Int) {
     private var marginBottom = 0f
     private val heights = HashMap<Int, Pair<Int, Float>>(2)
 
-    inline fun reveal(scene: SceneState, root: Int, scroll: (SceneNode, Float) -> Unit): Boolean {
+    inline fun reveal(scene: SceneState, root: Int, crossinline scroll: (SceneNode, Float) -> Unit): Boolean {
         if (revision == scene.revision) return false
         revision = scene.revision
+        return scene.keyboardMotion.settled { fit(scene, root) { node, y -> scroll(node, y) } }
+    }
+
+    private inline fun fit(scene: SceneState, root: Int, scroll: (SceneNode, Float) -> Unit): Boolean {
         val field = scene.nodes[id] ?: return false
         if (!field.isEditable || field.isDisabled || field.width <= 0f || field.height <= 0f ||
             !isCanvasTargetLive(scene, id, generation, root)

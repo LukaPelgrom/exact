@@ -311,38 +311,40 @@ fn layout_words(plan: &Plan, code: Code, mut scope: super::Scope) -> Checked<Vec
     .data_words)
 }
 
-/// Reserved part colors are literal, even beside live authored data words.
-pub(crate) fn surface_colors<'a>(
+/// Reserved CSS declarations stay literal beside live data words.
+pub(crate) fn surface_parts<'a>(
     plan: &'a Plan,
     code: Code,
 ) -> Checked<Vec<(&'static str, &'a str)>> {
+    use contract_lower::dataset::{FRAME_SIZING, FRAME_SIZING_KEY};
     use exact_plan::{Opcode, StrId};
+    let property = |key: &str| match key {
+        FRAME_SIZING_KEY => Some(FRAME_SIZING),
+        _ => contract_lower::part_colors::property(key),
+    };
     let bytes = plan.code(code);
     let string = |i: Instruction| (i.op == Opcode::Str).then(|| plan.str(StrId(i.args[0] as u32)));
     if !exact_plan::bytecode::instructions(bytes)
         .flatten()
         .filter_map(&string)
-        .any(|s| contract_lower::part_colors::property(s).is_some())
+        .any(|s| property(s).is_some())
     {
         return Ok(Vec::new());
     }
-    let mut colors = Vec::new();
+    let mut parts = Vec::new();
     for Word { name, range } in layout_words(plan, code, Default::default())? {
-        if let Some(prop) = name
-            .strip_prefix("data-")
-            .and_then(contract_lower::part_colors::property)
-        {
+        if let Some(prop) = name.strip_prefix("data-").and_then(property) {
             let mut ops = exact_plan::bytecode::instructions(&bytes[range]);
             let text = ops
                 .next()
                 .and_then(Result::ok)
                 .and_then(&string)
                 .filter(|_| ops.next().is_none())
-                .ok_or_else(|| format!("{prop} needs literal colors"))?;
-            colors.push((prop, text));
+                .ok_or_else(|| format!("{prop} needs a literal value"))?;
+            parts.push((prop, text));
         }
     }
-    Ok(colors)
+    Ok(parts)
 }
 
 pub(crate) fn snapshot_words(plan: &Plan, code: Code, scope: super::Scope) -> Checked<Vec<String>> {

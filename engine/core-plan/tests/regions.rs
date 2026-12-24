@@ -658,6 +658,8 @@ fn virtual_list_padding_follows_the_presenter_with_shared_metrics() {
             (Host::UIKit, Column::Web, vertical),
             (Host::AppKit, Column::Web, vertical),
             (Host::AppKit, Column::Ios, vertical),
+            (Host::AndroidCanvas, Column::Web, vertical),
+            (Host::AndroidHybrid, Column::Web, vertical),
             (Host::Portable, Column::Web, false),
             (Host::Portable, Column::Ios, vertical),
         ] {
