@@ -740,7 +740,7 @@ extension SessionView {
     return row
   }
 
-  private func notifyNavigationObservers(_ controller: UIViewController) {
+  func notifyNavigationObservers(_ controller: UIViewController) {
     let item = controller.navigationItem
     let back = item.leftBarButtonItem as? BoundBackItem
     projectNativeNavigationItem(self, controller)

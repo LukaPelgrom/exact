@@ -567,19 +567,25 @@ extension ChromeBarItemsMain {
       session.applyNavigationChrome(changed: true, coverage: [])
       check(item.titleView != nil, "missing leading heading")
       let leading = item.leftBarButtonItems?.last
+      session.projectedSubtitles.removeAll()
       session.arrangementOwner = owner
       arr.apply(largeSettings, to: owner, primary: nil, secondary: nil)
       syncArrangementTitle(session, owner, 20)
       check(
         item.titleView == nil && item.leftBarButtonItems?.last !== leading,
         "arrangement kept a second heading beside its large title")
+      check(
+        session.projectedSubtitles == [item.subtitle] && item.subtitle != nil,
+        "module missed the arranged subtitle")
       arr.apply(inlineSettings, to: owner, primary: nil, secondary: nil)
       session.applyNavigationChrome(changed: true, coverage: [])
       check(item.titleView == nil, "a header update displaced the arranged title")
       arr.release(owner)
+      session.projectedSubtitles.removeAll()
       session.arrangementOwner = nil
       syncArrangementTitle(session, owner, 20)
       check(item.titleView != nil, "releasing the arrangement lost the leading title")
+      check(session.projectedSubtitles == [nil], "module missed the restored leading title")
     } else {
       print("CHROME_ARRANGEMENT_REQUIRES_IOS_27_1")
     }

@@ -152,6 +152,21 @@ component App:
     assert!(crate::selection::leading_titles(&plan));
     assert!(crate::selection::uikit_navigation_chrome(&plan));
     admit_ios_plan(&plan, dir.path(), false).unwrap();
+    let selects = |header: &str| {
+        let fixture = source.replace("header:\n            h2", header);
+        let (_, plan) = compile_ios_plan(&fixture);
+        crate::selection::uikit_navigation_chrome(&plan)
+    };
+    assert!(selects(
+        "head title=\"History\"\n          header:\n            h2"
+    ));
+    assert!(selects(
+        "if e.name == \"home\":\n            header:\n              h2"
+    ));
+    let other = ["column", "dialog id=\"sheet\""]
+        .map(|parent| selects(&format!("{parent}:\n            header:\n              h2")));
+    assert_eq!(other, [false, false]);
+    assert!(!selects("text \"Body\"\n          header:\n            h2"));
 }
 
 #[test]

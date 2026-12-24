@@ -43,7 +43,10 @@ func buttonMenuElements(_ host: SessionView?, _ button: SceneButton?) -> [UIMenu
 }
 
 @MainActor
-private func menuItemLabels(_ snapshot: Snapshot, _ child: UInt32) -> (String, String?) {
+private func menuItemLabels(_ snapshot: Snapshot, _ child: UInt32) -> (String, String?, String) {
+  let explicit: ExactSceneLabel? = snapshot.row(child, .label)
+  let name =
+    explicit == nil ? "" : snapshot.name(child).trimmingCharacters(in: .whitespacesAndNewlines)
   var first: String?
   for id in snapshot.children(child) {
     guard let node = snapshot.node(id), node.kind == SceneKind.text.rawValue,
@@ -52,10 +55,10 @@ private func menuItemLabels(_ snapshot: Snapshot, _ child: UInt32) -> (String, S
     else { continue }
     let value = snapshot.text(id).trimmingCharacters(in: .whitespacesAndNewlines)
     if value.isEmpty { continue }
-    if let first { return (first, value) }
+    if let first { return (first, value, name) }
     first = value
   }
-  return (first ?? snapshot.name(child), nil)
+  return (first ?? name, nil, name)
 }
 
 typealias MenuSelection =
@@ -86,9 +89,8 @@ func menuElements(
     let enabled =
       row.flags & SceneFlag.disabled == 0 && (row.flags | menu.flags) & SceneFlag.authoredInert == 0
       && (pop != nil || snapshot.acceptsTarget(child, generation: row.generation))
-    let name = snapshot.name(child)
-    let (title, subtitle) = menuItemLabels(snapshot, child)
-    let (source, image) = menuSymbol(host, snapshot, child, render: true)
+    let (title, subtitle, name) = menuItemLabels(snapshot, child)
+    let (symbol, image) = menuSymbol(host, snapshot, child, render: true)
     let current: @MainActor (Snapshot) -> Bool = { [weak host] live in
       guard let host, let owner: ExactSceneDialogPart = live.row(child, .dialogpart),
         owner.owner == menu.node, owner.part == 4, owner.style == part.style,
@@ -97,9 +99,9 @@ func menuElements(
         live.acceptsTarget(child, generation: row.generation),
         let node = live.node(child), node.flags & SceneFlag.disabled == 0
       else { return false }
-      return menuState(live) == state && live.name(child) == name
-        && menuItemLabels(live, child) == (title, subtitle)
-        && menuSymbol(host, live, child, render: false).source == source
+      return menuState(live) == state
+        && menuItemLabels(live, child) == (title, subtitle, name)
+        && menuSymbol(host, live, child, render: false).key == symbol
     }
     if let binding: ExactSceneInvocation = snapshot.row(child, .invocation) {
       guard allowsGroup, binding.command == 6, let inner = snapshot.node(binding.target)
@@ -115,7 +117,8 @@ func menuElements(
           valid(live) && current(live) && live.parent(menu.node) == owner
             && live.parent(inner.node) == groupOwner && menuTarget(live, child) == inner.node
         } : []
-      sections[sections.count - 1].append(UIMenu(title: name, image: image, children: items))
+      sections[sections.count - 1].append(
+        UIMenu(title: name.isEmpty ? title : name, image: image, children: items))
       continue
     }
     var attributes: UIMenuElement.Attributes = enabled ? [] : .disabled

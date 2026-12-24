@@ -1068,18 +1068,56 @@ pub(crate) fn may_return_word(plan: &Plan, binding: &exact_plan::BindingsRow, wo
 }
 
 pub(crate) fn leading_titles(plan: &Plan) -> bool {
+    if plan.router.is_none() {
+        return false;
+    }
+    let mut cache = ComponentCache::default();
+    let mounts = Mounts::new(plan, &mut cache);
     let aligned = plan.nodes.iter().filter(|node| {
-        node_styles(plan, node).any(|b| {
-            b.written
-                && b.is_style(StyleId::TextAlign)
-                && (may_return_word(plan, &b, "start") || may_return_word(plan, &b, "left"))
-        }) && node_props(plan, node)
-            .any(|b| b.is_prop(PropId::AccessibilityRole) && may_return_word(plan, &b, "heading"))
+        node.node_type == NodeType::Text as u8
+            && node_styles(plan, node).any(|b| {
+                b.written
+                    && b.is_style(StyleId::TextAlign)
+                    && (may_return_word(plan, &b, "start") || may_return_word(plan, &b, "left"))
+            })
+            && node_props(plan, node).any(|b| {
+                b.is_prop(PropId::AccessibilityRole) && may_return_word(plan, &b, "heading")
+            })
             && exact_apple_stamp::popovers::last_prop(plan, node, PropId::AccessibilityHeadingLevel)
                 .and_then(|b| exact_core_plan::literal_numbers(plan, &b))
                 .is_none_or(|levels| levels.iter().any(|&level| level != 1.0))
     });
-    plan.router.is_some() && in_header(plan, aligned, true)
+    let headers: std::collections::BTreeSet<_> = aligned
+        .flat_map(|node| mounts.ancestors(&node))
+        .filter(|&id| {
+            let header = plan.node(id);
+            is_header(plan, &header) && !appearance_none(plan, &header)
+        })
+        .collect();
+    if headers.is_empty() {
+        return false;
+    }
+
+    // The first non-metadata child supplies the bar. A conditional child can
+    // disappear, so only an earlier fixed sibling rules out a header.
+    let mut first = vec![u32::MAX; plan.nodes.len()];
+    for node in plan.nodes.iter() {
+        if let Some(parent) = node.parent {
+            if !NodeType::from_wire(node.node_type).is_some_and(NodeType::is_metadata) {
+                let slot = &mut first[parent.0 as usize];
+                *slot = (*slot).min(node.order);
+            }
+        }
+    }
+    let mut selected = false;
+    mounts.visit_child_sites(|id, parent, order| {
+        if headers.contains(&id) && order <= first[parent.0 as usize] {
+            let route = plan.node(parent);
+            selected |=
+                has_prop(plan, &route, PropId::NavigationKey) && !bar_disabled(plan, &route);
+        }
+    });
+    selected
 }
 
 pub(crate) fn prominent_header_button(plan: &Plan) -> bool {
@@ -1092,13 +1130,21 @@ pub(crate) fn prominent_header_button(plan: &Plan) -> bool {
     in_header(plan, styled, false)
 }
 
+fn is_header(plan: &Plan, node: &NodesRow) -> bool {
+    node_props(plan, node)
+        .any(|b| b.is_prop(PropId::SemanticTag) && literal_string(plan, b.expr) == Some("header"))
+}
+
+fn bar_disabled(plan: &Plan, route: &NodesRow) -> bool {
+    node_props(plan, route)
+        .any(|b| b.is_prop(PropId::NavigationBar) && literal_string(plan, b.expr) == Some("none"))
+}
+
 fn projects_bar(plan: &Plan, header: &NodesRow) -> bool {
     !appearance_none(plan, header)
-        && !header.parent.is_some_and(|route| {
-            node_props(plan, &plan.node(route)).any(|b| {
-                b.is_prop(PropId::NavigationBar) && literal_string(plan, b.expr) == Some("none")
-            })
-        })
+        && !header
+            .parent
+            .is_some_and(|route| bar_disabled(plan, &plan.node(route)))
 }
 
 fn in_header(plan: &Plan, mut nodes: impl Iterator<Item = NodesRow>, bar: bool) -> bool {
@@ -1107,9 +1153,7 @@ fn in_header(plan: &Plan, mut nodes: impl Iterator<Item = NodesRow>, bar: bool) 
     nodes.any(|node| {
         mounts.ancestors(&node).into_iter().any(|parent| {
             let header = plan.node(parent);
-            node_props(plan, &header).any(|b| {
-                b.is_prop(PropId::SemanticTag) && literal_string(plan, b.expr) == Some("header")
-            }) && (!bar || projects_bar(plan, &header))
+            is_header(plan, &header) && (!bar || projects_bar(plan, &header))
         })
     })
 }

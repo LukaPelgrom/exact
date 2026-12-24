@@ -80,4 +80,5 @@ func syncArrangementTitle(_ host: SessionView, _ c: UIViewController, _ node: UI
   }
   let row = host.projectChromeTitle(c, node, in: scene, on: bar)
   host.applyChromeBarItems(c, routeNode: node, chrome: row, in: scene)
+  host.notifyNavigationObservers(c)
 }
