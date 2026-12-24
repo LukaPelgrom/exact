@@ -1,8 +1,8 @@
 {
   "apps/web-fixture/saves/index.html": {
-    "after_brotli": 7848,
+    "after_brotli": 7851,
     "after_raw": 33292,
-    "after_reason": "Preserving the original reply verdict adds 17 raw bytes and adds 6 Brotli bytes.\nThe control writer of 9698695b0 is linked by the bound, read field (LLP 1172.011.000 §7): +3,038 raw and +840 Brotli bytes; it links only the parts the page's fields can reach: -866 raw and -189 Brotli bytes.\nActivation attaches the held field's release listeners in place of every editor field's: equal raw, -10 Brotli bytes.",
+    "after_reason": "Preserving the original reply verdict adds 17 raw bytes and adds 6 Brotli bytes.\nThe control writer of 9698695b0 is linked by the bound, read field (LLP 1172.011.000 §7): +3,038 raw and +840 Brotli bytes; it links only the parts the page's fields can reach: -866 raw and -189 Brotli bytes.\nActivation attaches the held field's release listeners in place of every editor field's: equal raw, -10 Brotli bytes.\nThe page uses the function that keeps the records that an answer repeats: +69 Brotli bytes. Shorter spellings of the function compress larger.",
     "after_script": 30191,
     "after_script_brotli": 7437,
     "before_brotli": 5110,

@@ -175,6 +175,7 @@ component Login
         let plan = contract::compile(TRANSFORM_HREF_APP).expect("compile transform/href contract");
         assert!(exact_core_link::plan_uses_standalone_translate(&plan));
         assert!(exact_core_link::plan_uses_hrefs(&plan));
+        assert!(exact_core_link::plan_uses_link_role(&plan));
         let encoded = plan.encode();
 
         let mut session = Session::boot(
@@ -349,6 +350,7 @@ fn plain_plan_emits_zero_transform_or_href_bytes_and_kotlin_contracts_hold() {
         .expect("compile plain contract");
     assert!(!exact_core_link::plan_uses_standalone_translate(&plan));
     assert!(!exact_core_link::plan_uses_hrefs(&plan));
+    assert!(!exact_core_link::plan_uses_link_role(&plan));
 
     // Internal-only route hrefs and gesture-owned detents translate do NOT trigger EXTF/href gating.
     let internal_href_plan = contract::compile(
@@ -356,6 +358,26 @@ fn plain_plan_emits_zero_transform_or_href_bytes_and_kotlin_contracts_hold() {
     )
     .expect("compile internal href contract");
     assert!(!exact_core_link::plan_uses_hrefs(&internal_href_plan));
+    assert!(exact_core_link::plan_uses_link_role(&internal_href_plan));
+    for (role, expected) in [
+        (r#""link""#, true),
+        (r#""button""#, false),
+        (r#"(active ? "button" : "link")"#, true),
+    ] {
+        let plan = contract::compile(&format!(
+            r#"component App:
+  state active = true
+  view:
+    text "Details" role={role}
+"#
+        ))
+        .unwrap();
+        assert_eq!(
+            exact_core_link::plan_uses_link_role(&plan),
+            expected,
+            "{role}"
+        );
+    }
 
     let gesture_translate_plan = contract::compile(
         "component App\n  state y = 0\n  action snap(t, v)\n    y = t\n  view\n    column width=200 height=80 gesture=\"detents(translate, -100, 0)\" detentrelease=snap translate=`0px ${y}px`\n      text \"Sheet\"\n",
@@ -629,4 +651,19 @@ fn transforms_only_build_still_encodes_pointer_none_without_hrefs_cfg() {
         mirror.nodes[&blocked_id].pointer_none,
         "wire textFlags bit 5 must encode pointer-events=none even when exact_hrefs is off"
     );
+}
+
+#[test]
+fn role_fallbacks_select_the_first_recognized_word() {
+    for (role, link) in [
+        ("button link", false),
+        ("future LINK", true),
+        ("link button", true),
+    ] {
+        let plan = contract::compile(&format!(
+            "component App\n  view\n    text \"Details\" role=\"{role}\"\n"
+        ))
+        .unwrap();
+        assert_eq!(exact_core_link::plan_uses_link_role(&plan), link, "{role}");
+    }
 }

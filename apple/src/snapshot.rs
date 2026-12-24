@@ -629,6 +629,8 @@ pub unsafe extern "C" fn exact_snapshot_side_text(
             Table::Reorder => read::<exact_scene::Reorder>(scene, node),
             Table::Chrome => read::<exact_scene::Chrome>(scene, node),
             Table::ChromeItem => read::<exact_scene::ChromeItem>(scene, node),
+            #[cfg(exact_mac_type_select)]
+            Table::KeyboardHints => read::<exact_scene::KeyboardHints>(scene, node),
             Table::PointerTarget => read::<exact_scene::PointerTarget>(scene, node),
             Table::AdvisoryTitle => read::<exact_scene::AdvisoryTitle>(scene, node),
             Table::MenuCommand => read::<exact_scene::MenuCommand>(scene, node),

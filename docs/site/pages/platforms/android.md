@@ -41,9 +41,10 @@ The first build compiles the Android host, which takes a few minutes. After an e
 
 ## Diagnose a style refusal
 
+For `animation` and `-exact-exit-animation`, check and build require a complete literal or a [choice between complete strings](../motion.md#play-a-sequence-with-keyframes). For a fixed delay, write `animation="wiggle 5000ms ease-in-out 1200ms infinite"`.
+
 Run `adb logcat -s Exact:W` with a development build. Each refusal below logs one warning naming `launch` or the action, the property and the fix.
 
-- A computed `animation` must return only strings the app also spells out as literal `animation` values or as arms of a [closed choice](../motion.md#play-a-sequence-with-keyframes). For a fixed delay, write `animation="wiggle 5000ms ease-in-out 1200ms infinite"`.
 - For `background-image`, write a complete gradient such as `background-image="linear-gradient(red, blue)"`. To switch gradients, put a complete literal in each arm of a choice. Interpolating the angle or computing the whole string can leave Android without a gradient to draw.
 - For `border-width`, write a number such as `border-width=0.5` or include the unit in the string, as in `border-width="0.5px"`. A nonzero width like `"0.5"` lacks a unit.
 - For `z-index`, write an integer such as `z-index=2` or use `z-index="auto"`. A fractional level such as `"0.5"` is invalid.
@@ -65,9 +66,9 @@ Exact draws most of an Android app itself, on one canvas: boxes, text, buttons, 
 - Alerts and action sheets, and the window that holds a sheet or popover
 - Pickers that a package opens, such as the photo picker
 - Web views and video
-- Haptic feedback for gestures, predictive back, dynamic color and scroll physics
+- Haptic feedback for gestures and the `haptic` command, predictive back, dynamic color and scroll physics
 
-Checkboxes, switches, radio buttons, selects, date and time inputs and progress bars do not appear on Android yet, and `exact check android` does not report them. It refuses a slider (`input type="range"`, `input.range`): use buttons that set the value or change it by one step. Which controls Android draws next is decided by measurement on phones.
+The canvas draws progress bars and spinners in the accent colour. Checkboxes, switches, radio buttons, selects and date and time inputs do not appear on Android yet, and `exact check android` does not report them. It refuses a slider (`input type="range"`, `input.range`): use buttons that set the value or change it by one step. Which controls Android draws next is decided by measurement on phones.
 
 ### Popovers and menus
 

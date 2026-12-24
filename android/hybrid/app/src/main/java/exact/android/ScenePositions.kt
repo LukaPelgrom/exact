@@ -254,6 +254,7 @@ internal fun SceneState.readAxValTail(
                 }
                 val vnode = nodeById(vid)
                 check(vnode != null) { "missing node $vid for AXVL entry" }
+                if (PROGRESS && vnode.kind == KIND_PROGRESS && vnode.axValue != value) markEnclosingRowDirty(vid)
                 vnode.axValue = value
                 val prevVal = valuedPrev?.get(vid)
                 if (prevVal != null && prevVal != value && stateChanged != null) {

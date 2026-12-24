@@ -185,3 +185,45 @@ test "missing":
         assert!(matches!(claim.outcome(), super::Outcome::False { .. }), "{claim}");
     }
 }
+
+#[test]
+fn burst_replays_a_stale_focus_copy_before_the_typescript_answer() {
+    let dir = crate::replay::Dir(crate::replay::fresh().unwrap());
+    let source = include_str!("../../tests/fixtures/burst/app.contract");
+    std::fs::write(dir.0.join("app.contract"), source.replace("&& current", "&& copied")).unwrap();
+    std::fs::write(dir.0.join("app.ts"), "export function leave(): boolean { return true; }")
+        .unwrap();
+    let tests = contract::tests(
+        r#"test "stale"
+  burst
+    type "search" key "Escape"
+    type "list" key "j"
+  expect no requests
+  expect state copied == true
+  expect state selected == 1
+"#,
+    )
+    .unwrap();
+    let carrier = exact_session::built_carrier();
+    let app = super::TestApp::new(&dir.0, &carrier);
+    let claim = super::check(&tests[0], app, false, &super::Journal::default());
+    let super::Outcome::False { counterexample, .. } = claim.outcome() else {
+        panic!("{claim}");
+    };
+    assert_eq!(claim.detail(), "state selected: expected == 1, got 0");
+    assert_eq!(
+        serde_json::json!(counterexample)["inputs"],
+        serde_json::json!([
+            "open /",
+            "key search \"Escape\"",
+            "key list \"j\"",
+            "deliver 1 called"
+        ])
+    );
+}
+
+#[test]
+fn burst_keys_need_a_handler_to_support_request_claims() {
+    let key = super::Input::Key { target: "list".into(), key: "j".into() };
+    assert!(super::require_handler(&key, &super::Handler::Absent).is_err());
+}

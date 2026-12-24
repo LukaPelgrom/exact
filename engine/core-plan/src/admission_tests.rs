@@ -5,6 +5,16 @@ use exact_plan::{BindingKind, BindingsId, BindingsRow, NodesId, TypeKind};
 use exact_schema::{NodeType, PropId, StyleId};
 
 #[test]
+fn the_uikit_viewport_follows_the_presenter_even_with_shared_web_metrics() {
+    let web = Some(StyleColumn::Web);
+    let ios = Some(StyleColumn::Ios);
+    assert!(AdmissionHost::UIKit.uikit_viewport(web));
+    assert!(AdmissionHost::Portable.uikit_viewport(ios));
+    assert!(!AdmissionHost::Portable.uikit_viewport(web));
+    assert!(!AdmissionHost::AppKit.uikit_viewport(ios));
+}
+
+#[test]
 fn tier2_and_progress_scan_only_the_binding_body() {
     let mut plan = contract::compile(
         r#"component App:
@@ -656,6 +666,18 @@ fn native_dialog_sheets_admit_closed_heights_and_grabbers() {
 }
 
 #[test]
+fn an_action_that_nothing_calls_links_no_haptics() {
+    for (press, required) in [(" press=go", true), ("", false)] {
+        let plan = contract::compile(&format!(
+            "component App:\n  action go:\n    haptic(\"success\")\n  view:\n    button \"Go\"{press}\n"
+        ))
+        .unwrap();
+        assert!(any_command(&plan, |name, _| name == "haptic"));
+        assert_eq!(haptic_commands_required(&plan), required);
+    }
+}
+
+#[test]
 fn android_open_url_needs_the_command_drain() {
     let compile = |args: &str| {
         contract::compile(&format!(
@@ -1065,5 +1087,78 @@ component App:
             .replace_design_plan(PlanRef::new(compile("#222222")), links, &[root])
             .unwrap();
         assert_eq!(DATASET_SCANS.get(), 2 * scans, "edit, {content}");
+    }
+}
+
+#[test]
+fn appkit_wheel_events_require_native_rows_in_products() {
+    let lookup = DYNAMIC.target_lookup::<UNREAD_ROWS>(AdmissionHost::AppKit);
+    for key in APPKIT_WHEEL_KEYS.split_whitespace() {
+        assert_eq!(
+            lookup(key).is_some(),
+            cfg!(any(not(exact_core_product), exact_native)),
+            "{key}"
+        );
+    }
+}
+
+#[test]
+fn android_controls_cannot_present_motion_on_an_overlay() {
+    for (node, leaf) in [("view", true), (r#"input aria-label="Title""#, false)] {
+        let plan = contract::compile(&format!(
+            "component App:\n  view:\n    {node} rotate=\"30deg\" -exact-layout-transition=\"1s linear\"\n"
+        ))
+        .unwrap();
+        for controls in [0, CONTROLS] {
+            let mut links = DYNAMIC;
+            links.property_mask |= controls;
+            let report = links
+                .admit_on(AdmissionHost::AndroidCanvas, &plan, |_, _| {})
+                .unwrap();
+            for key in [
+                "value.style.rotate",
+                "value.style.rotate_axis",
+                "value.style.layout_transition",
+            ] {
+                assert_eq!(
+                    report.missing.contains_key(key),
+                    !leaf,
+                    "{node} {controls} {key}"
+                );
+            }
+        }
+    }
+}
+
+#[cfg(any(not(exact_core_product), exact_vectors))]
+#[test]
+fn android_bakes_only_literal_transforms_inside_an_svg() {
+    let plan = contract::compile(
+        r#"component App:
+  state matrix = "scale(2)"
+  view:
+    svg width=24 height=24 transform="scale(2)":
+      g transform="scale(2)":
+        path transform="skewX(20)" d="M0 0L4 4"
+        rect width=2 height=2 transform=matrix
+"#,
+    )
+    .unwrap();
+    for controls in [0, CONTROLS] {
+        let mut sites = Vec::new();
+        let mut links = DYNAMIC;
+        links.property_mask |= controls;
+        let report = links
+            .admit_on(AdmissionHost::AndroidCanvas, &plan, |site, key| {
+                if let (AdmissionSite::NodeBinding(node, _), "value.style.transform") = (site, key)
+                {
+                    sites.push(node.0);
+                }
+            })
+            .unwrap();
+        assert_eq!(report.used["style.transform"], 4);
+        assert!(!report.missing.contains_key("style.transform"));
+        assert_eq!(report.missing["value.style.transform"], 2);
+        assert_eq!(sites, [0, 3]);
     }
 }

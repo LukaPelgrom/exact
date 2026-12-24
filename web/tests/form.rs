@@ -536,9 +536,9 @@ fn the_small_emitter_names_every_refused_operation_on_the_same_node() {
         r#"component App
   state n = 1
   action change
-    n = cos(n)
+    n = n + 1
   view
-    button press=change aria-label=(sin(n).toString())
+    button press=change aria-label=(sin(n).toString()) aria-pressed=(cos(n) > 0)
       text "Change"
 "#,
     )

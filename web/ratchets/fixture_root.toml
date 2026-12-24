@@ -5,8 +5,9 @@
 [fixture_root]
 # Zero-specificity heading margins and pressable sizing in the reset stylesheet.
 # Content-hashed asset URLs, hero <link rel=preload>, image decoding/dimensions, and CSS sheet hoisting (LLP 1240.006, #228): raw shrinks (-225), Brotli grows (+80).
-raw = 1739
+# The default link colour is a light and dark pair in place of `AccentColor`: +21 B raw wherever a page writes it.
+raw = 1760
 brotli = 623
-closure_raw = 2247
+closure_raw = 2268
 closure_brotli = 895
 script = 0

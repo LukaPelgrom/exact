@@ -6,7 +6,7 @@ import UIKit
 
 private final class BlurredGlyphTextView: GlyphTextView, ForegroundBlurSurface {
   let foregroundInk = ForegroundBlurInk()
-  var hasBlurText: Bool { !decodedLines.isEmpty }
+  var hasInk: Bool { !decodedLines.isEmpty }
 
   override var bounds: CGRect {
     didSet {

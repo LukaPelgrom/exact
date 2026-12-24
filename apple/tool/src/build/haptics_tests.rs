@@ -47,6 +47,8 @@ fn seeded_haptic_admission_requires_a_cue_source_and_valid_resource() {
         assert_eq!(issue.key.as_deref(), Some("apple.haptics"));
         assert!(issue.message.contains("haptic action"), "{issue:?}");
     }
+    // A manifest that names a cue stays valid while no control calls its action.
+    check(&contract::compile(&PLAY.replace(" press=play", "")).unwrap()).unwrap();
     let source = app.join("app.contract");
     let preflight = || crate::build::resident::Resident::preflight("harvest", app);
     for standalone in [

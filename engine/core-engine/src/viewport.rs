@@ -5,15 +5,18 @@ use core::any::Any;
 #[cfg(exact_tier2_text)]
 use exact_core::layout_seam::{LayoutDriver, ShaperAttachHook};
 use exact_core::layout_seam::{LayoutEnv, MeasurePoints, TextRequest};
-use exact_core_plan::{viewport_data::Sample, NativeBand, NativeReport};
+use exact_core::CoreFault;
+use exact_core_plan::{viewport_data::Sample, ActionError, NativeBand, NativeReport};
 use exact_engine_api::{
     ContentOwnerId, EnvViewport, InsetViewport, OwnerSample, SafeAreaInsets, ViewportSample,
 };
-use exact_scene::{text::StyledPlatform, ClipRect, ScrollExtent, Sides};
+use exact_scene::{flag, text::StyledPlatform, ClipRect, ScrollExtent, Sides};
 
 mod keyboard;
 mod owner;
 mod window;
+
+pub(super) const SCROLL_OWNERS: u32 = flag::SCROLLS | flag::FIELDMULTILINE;
 
 fn inset_points(edges: [i32; 4]) -> SafeAreaInsets {
     insets(edges.map(|v| v as f32 / 64.))
@@ -201,9 +204,9 @@ where
         let mut end = 0f32;
         while let Some(node) = nodes.pop() {
             let item = snapshot.item(node)?;
-            if item.children.is_empty() || item.node.flags & exact_scene::flag::SCROLLS != 0 {
+            if item.children.is_empty() || item.node.flags & flag::SCROLLS != 0 {
                 let port = self
-                    .published_target(snapshot.header.revision, node, exact_scene::flag::SCROLLS)
+                    .published_target(snapshot.header.revision, node, flag::SCROLLS)
                     .and_then(|slot| self.session.as_ref()?.core().scroll_port(slot));
                 end = end.max(edges(node)?.1 - port.map_or(0., |port| port.padding[2]));
             } else {
@@ -228,7 +231,7 @@ where
 
     /// A desktop display can follow a growing, non-virtual vertical scroll.
     pub fn scroll_follows_end(&self, revision: u64, node: u32) -> bool {
-        self.published_target(revision, node, exact_scene::flag::SCROLLS)
+        self.published_target(revision, node, flag::SCROLLS)
             .and_then(|slot| self.session.as_ref()?.node_site(slot))
             .is_some_and(|site| {
                 exact_core_plan::lists::plain_follow_end(&self.plan, &self.plan.node(site))
@@ -253,8 +256,7 @@ where
     }
 
     pub fn navigation_clearance(&self, revision: u64, node: u32) -> Option<NavigationClearance> {
-        use exact_scene::flag::{FIELDMULTILINE, SCROLLS};
-        let slot = self.published_target(revision, node, SCROLLS | FIELDMULTILINE)?;
+        let slot = self.published_target(revision, node, SCROLL_OWNERS)?;
         let core = self.session.as_ref()?.core();
         let style = core.computed_style(slot)?;
         let (used, limits) = core.layout_driver()?.scroll_padding(slot);
@@ -279,7 +281,7 @@ where
 
     /// Query only a scroll port in the published scene, including a revision being applied.
     pub fn scroll_terms(&self, revision: u64, node: u32) -> Option<ScrollTerms> {
-        let slot = self.published_target(revision, node, exact_scene::flag::SCROLLS)?;
+        let slot = self.published_target(revision, node, flag::SCROLLS)?;
         let session = self.session.as_ref()?;
         let env = self.window.layout_env();
         let document = exact_core_plan::OwnerBlock::from_points(
@@ -816,7 +818,7 @@ where
             .values()
             .filter_map(|(row, _)| {
                 let item = snapshot.item(row.node)?;
-                if item.node.flags & exact_scene::flag::FIELDMULTILINE == 0 {
+                if item.node.flags & flag::FIELDMULTILINE == 0 {
                     return None;
                 }
                 let value = measured(row.node)?;
@@ -1230,7 +1232,7 @@ pub(super) fn publish_overflow<const SELECT: u32>(
     use exact_core::scene_delta::columns::Value;
     let (node, row) = (host.node, &host.row);
     let (width, height) = (item.width, item.height);
-    if item.flags & exact_scene::flag::SCROLLS == 0 {
+    if item.flags & SCROLL_OWNERS == 0 {
         // An overflow clip can have no scrollport. Its padding edge is
         // the inner edge of each painted border, even without travel.
         // Text paints its own ink. Module children live in the platform view tree.
@@ -1276,8 +1278,7 @@ pub(super) fn publish_overflow<const SELECT: u32>(
     // A native offset is scalar. Send the same axis that will interpret it,
     // even when all travel comes from insets and the layout has no overflow.
     let report_axis = if SELECT & exact_core_plan::SCROLL_ACTIONS == 0
-        || item.flags & (exact_scene::flag::SCROLLCHANGES | exact_scene::flag::SCROLLCOMPLETION)
-            == 0
+        || item.flags & (flag::SCROLLCHANGES | flag::SCROLLCOMPLETION) == 0
     {
         0
     } else if extended.is_some_and(|e| e.horizontal_scroll())

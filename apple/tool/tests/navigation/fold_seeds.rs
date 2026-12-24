@@ -299,7 +299,7 @@ pub fn viewport_seeds(
         ),
         (
             "reset_strip",
-            "strip.rememberStripReader(.init(strip))",
+            "strip.rememberStripReader(.init(strip, destination: destination))",
             "_ = strip",
             "sidebar resize expected 0.0 at 40.0 points of travel, got 21.0",
         ),
@@ -981,6 +981,13 @@ pub fn compile_seeds(
     seeds
 }
 
+fn scroll_methods() -> String {
+    let source = include_str!("../../../swift/Applier.swift");
+    let start = source.find("  #if SCROLL || NOTES").unwrap();
+    let end = source.rfind("#if SCROLL && VIEWPORT").unwrap();
+    format!("extension SessionView {{\n{}", &source[start..end])
+}
+
 /// Compile the production `ApplierApply.swift` + `FoldHost.swift` mount/reversal probe and its
 /// paired W1 seeds forcing `instantFrame = false` and bypassing `applyFoldLayout`.
 pub fn compile_applier_probe(
@@ -996,15 +1003,9 @@ pub fn compile_applier_probe(
     let probe_path = root.join("apple/tool/tests/navigation/FoldApplierProbe.swift");
     let links_path = tmp.join("FoldLinks.swift");
     fs::write(&applier_path, &applier_src).unwrap();
-    let applier = include_str!("../../../swift/Applier.swift");
-    let extents = &applier[applier.find("    func preGrowScrollExtents").unwrap()..];
-    let (extents, _) = extents.split_once("\n  #endif\n}").unwrap();
+    let extents = scroll_methods();
     let hooks = exact_apple_tool::build::emit_fold_hooks(true);
-    fs::write(
-        &links_path,
-        format!("{hooks}\nextension SessionView {{\n{extents}}}\n"),
-    )
-    .unwrap();
+    fs::write(&links_path, format!("{hooks}\n{extents}\n")).unwrap();
 
     let compile = |applier: &Path, probe: &Path, out: &Path| {
         let files = [applier, fold_path, &links_path, &no_test_ids, probe];
@@ -1335,9 +1336,7 @@ void exact_session_free(void *raw) { (void)raw; }
     );
 
     let links_path = tmp.join("FoldButtonHatchLinks.swift");
-    let applier = include_str!("../../../swift/Applier.swift");
-    let extents = &applier[applier.find("    func preGrowScrollExtents").unwrap()..];
-    let (extents, _) = extents.split_once("\n  #endif\n}").unwrap();
+    let extents = scroll_methods();
     let fold_hooks = exact_apple_tool::build::emit_fold_hooks(true);
     let hatch_hooks = exact_apple_tool::build::native_views::HATCH_HOOKS;
     fs::write(
@@ -1345,7 +1344,7 @@ void exact_session_free(void *raw) { (void)raw; }
         format!(
             "{fold_hooks}\n{hatch_hooks}\n\
              @MainActor @inline(__always) func materialFace(_ view: SessionView, _ id: UInt32) {{ view.syncMaterialFace(id) }}\n\
-             extension SessionView {{\n{extents}}}\n"
+             {extents}\n"
         ),
     )
     .unwrap();

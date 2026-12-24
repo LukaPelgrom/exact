@@ -20,6 +20,7 @@ use crate::world_table::{
 };
 use crate::{Result, TARGET_SDK};
 use exact_module_schema::{local, Target};
+use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::io::{Cursor, Read, Seek};
@@ -30,6 +31,7 @@ const SURFACE_LIB: &str = "lib/arm64-v8a/libexact_surface.so";
 pub(crate) const HYBRID_PLAN: &str = "assets/app.plan";
 const INVENTORY: &str = "assets/ExactResources.json";
 const MODULES: &str = "assets/ExactModules.json";
+const NOTICES: &str = "assets/ExactNotices.txt";
 const HYBRID_ADMISSION: &str = "assets/app.plan.admission.json";
 const HYBRID_VECTORS: &str = "assets/vectors.bin";
 const HYBRID_IBC: &str = "assets/app.ibc";
@@ -106,7 +108,7 @@ impl HybridVerifyOptions {
         Self {
             precompiled_host: true,
             expected_plan: plan.map(exact_plan::Plan::encode),
-            expect_dynamic_colours: plan.is_some_and(exact_core_link::plan_uses_colour_roles),
+            expect_dynamic_colours: plan.is_some_and(exact_core_link::plan_uses_android_palette),
             expect_native_views: Some(false),
             ..Self::default()
         }
@@ -684,6 +686,7 @@ pub(crate) fn verify_hybrid_with(
     };
     let mut dex_entries = Vec::new();
     let mut resources = native_views::resources::Receipt::default();
+    let mut notices = None;
     let mut shader_entry = None;
     let mut asset_entry = None;
     let descriptor =
@@ -706,6 +709,11 @@ pub(crate) fn verify_hybrid_with(
             }
             name if name.starts_with("res/") => {
                 resources.record(&item)?;
+                sizes.resources += len;
+                continue;
+            }
+            NOTICES => {
+                notices = Some(item);
                 sizes.resources += len;
                 continue;
             }
@@ -834,7 +842,16 @@ pub(crate) fn verify_hybrid_with(
         )?;
     }
 
-    native_views::check_release_class(&dex_classes, modules, resource_inventory)?;
+    let notice_digest = if let Some(item) = notices {
+        reject_if!(modules.is_none() => "{NOTICES} without Android providers. Rebuild the app.");
+        let mut hash = Sha256::new();
+        item.extract(&mut hash)
+            .map_err(|e| format!("{e} Rebuild the app."))?;
+        Some(hash.finalize().into())
+    } else {
+        None
+    };
+    native_views::check_release_class(&dex_classes, modules, resource_inventory, notice_digest)?;
 
     // Fail-closed app.plan / app.ibc / IbexNative DEX & ELF P9 parity.
     let android_exports_raw = tools.exported(HYBRID_LIB, android_lib)?;

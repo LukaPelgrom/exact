@@ -1,7 +1,46 @@
-//! Checked typed edits and their source replay.
+//! Style reads, checked typed edits and their source replay.
 use super::*;
 
 impl<E: Carries + crate::Resolved + crate::Provenance> State<E> {
+    pub(super) fn style_trace(
+        &mut self,
+        target: &str,
+        property: &str,
+    ) -> Result<exact_style_api::StyleTrace, String> {
+        exact_style::style_property(property)?;
+        let node = target
+            .strip_prefix("node ")
+            .unwrap_or(target)
+            .parse::<u32>()
+            .ok()
+            .or_else(|| record::shown_node(&self.engine.scene(), target).map(|(node, _)| node))
+            .ok_or_else(|| format!("no node has test id `{target}`"))?;
+        self.engine.style_trace(node, property)
+    }
+
+    /// The value `property` resolves to on the first node with `test_id`, in the engine's
+    /// resolved scene: none where no node has it.
+    pub(super) fn style(&mut self, test_id: &str, property: &str) -> Result<Answer, Refused> {
+        let found = self.engine.sync(Question::Find {
+            test_id: test_id.into(),
+        });
+        // A question drains posted input, so it may have run turns.
+        self.absorb(None);
+        let Ok(Answered::Node(Some(node))) = found else {
+            return Ok(Answer::Style(Ok(None)));
+        };
+        if property == "row_gap" {
+            // A length is read from the scene laid out at the viewport the engine stands at,
+            // which nothing else lays out until a client takes a revision.
+            let viewport = self.engine.read_engine().viewport_sample().viewport();
+            self.engine.resize(viewport);
+        }
+        let refused = |e: String| Refused::new(Code::Malformed, format!("the scene: {e}"));
+        let scene = self.engine.resolved().map_err(refused)?;
+        let read = |s: exact_scene::Tables| crate::resolved(&s, node, property);
+        Ok(Answer::Style(scene.map_or(Ok(None), read)))
+    }
+
     /// The source as opened with each typed edit before between-turn call `cursor` applied.
     pub(super) fn source_at(&self, opened: &[u8], cursor: usize) -> Result<Vec<u8>, String> {
         let mut text = String::from_utf8_lossy(opened).into_owned();

@@ -168,7 +168,7 @@ impl GridFrame {
             row_dependent || child.part == Some(BoxPart::TableCell) && has_inline_sizes(child);
         // A replaced item's ratio can come from its host. Measure the
         // leaf again once the rows supply the missing block constraint.
-        let reads_height = child.part != Some(BoxPart::TableCell) || child.has_cell_height(calc);
+        let reads_height = child.part != Some(BoxPart::TableCell);
         let waits_for_rows = reads_height
             && !self.stacks_items()
             && (child.leaf_sizing.is_replaced() || holds_row_dependent(ctx, item));

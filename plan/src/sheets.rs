@@ -17,6 +17,34 @@ impl crate::RouteSheetOptionsRow {
 }
 
 impl Plan {
+    /// A compiler-owned viewport record. Its sole field names a zero-based split row.
+    pub const SPLIT_READ: &str = "@splitCollapsed";
+
+    /// Whether the app reads the collapse decision of any declared split.
+    pub fn reads_split(&self) -> bool {
+        self.resources
+            .iter()
+            .any(|r| self.str(self.type_(r.ty).name) == Self::SPLIT_READ)
+    }
+
+    /// A split query cannot grant a presenter access to other viewport fields.
+    pub fn split_source(&self, source: crate::StrId) -> bool {
+        if self.str(source) != "exactViewport" {
+            return false;
+        }
+        let mut found = false;
+        for r in self.resources.iter().filter(|r| r.source == source) {
+            if self.str(self.type_(r.ty).name) != Self::SPLIT_READ {
+                return false;
+            }
+            found = true;
+        }
+        found
+    }
+
+    /// Guidance for targets without a split reader.
+    pub const SPLIT_REMEDY: &str = "This host cannot read splitCollapsed. Use empty= for the initial detail or a host bridge for the split state.";
+
     /// The authored order is stable even when the host sorts the stops by height.
     pub fn sheet_stops(&self, route: &crate::RoutesRow) -> impl Iterator<Item = &str> {
         self.str(route.detents)

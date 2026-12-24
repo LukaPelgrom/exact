@@ -11,7 +11,7 @@ use exact_game_replay::MAX_CAPSULE_BYTES;
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 
-const MALFORMED_CASES: usize = 10;
+const MALFORMED_CASES: usize = 11;
 
 thread_local! {
     /// Bytes this thread holds, and the most it has held since the last reset.

@@ -3,6 +3,28 @@ use super::live;
 #[cfg(feature = "wall-clock")]
 use super::services;
 use super::{interactions, App, Interactions, Payload, Plan, Provider};
+use exact_core_plan::{lists, locale_repair};
+use std::collections::BTreeMap;
+
+pub const VIDEO_REFUSAL: &str = "The Linux host has no video player.";
+
+pub(super) fn unsupported(plan: &Plan, missing: BTreeMap<String, usize>) -> String {
+    if missing.contains_key("handlers.event.compositionend") {
+        return "Linux cannot report compositionend. Use submit instead.".into();
+    }
+    let mut advice = String::new();
+    lists::repair::<{ u32::MAX }>(&missing, &mut advice);
+    for hint in missing.keys().filter_map(|key| locale_repair(key)) {
+        advice.push_str(". ");
+        advice.push_str(hint);
+    }
+    if exact_core_link::plan_uses_video(plan) {
+        let names = missing.into_keys().collect::<Vec<_>>().join(", ");
+        let message = format!("{VIDEO_REFUSAL} Linux also cannot handle {names}{advice}");
+        return format!("{}.", message.trim_end_matches('.'));
+    }
+    format!("Remove {missing:?} from the Linux entry{advice}")
+}
 
 #[derive(Default)]
 pub(super) struct Commands {
@@ -18,6 +40,14 @@ pub(super) fn commands(plan: &Plan) -> Commands {
         found.editor && found.open_window
     });
     found
+}
+
+pub(super) fn viewport_only(plan: &Plan) -> bool {
+    plan.fetches.is_empty()
+        && plan
+            .sources
+            .iter()
+            .all(|s| plan.str(s.name) == "exactViewport")
 }
 
 pub(super) fn package_protocol(app: &App, plan: &Plan) -> String {

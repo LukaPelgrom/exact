@@ -46,6 +46,27 @@ impl LayoutJob {
         }
     }
 
+    /// Whether `above` changes its height whenever `node` in it does: it adds up its children,
+    /// and nothing limits the sum. An edit may miss such a box, or take another for one: both
+    /// only cost it a layout.
+    fn height_follows(&self, node: NodeKey, above: NodeKey) -> bool {
+        use LengthValue::{Auto, Px};
+        let style = self.tree.style(above);
+        let only = self.tree.children(above).len() == 1;
+        (style.display == Display::Block
+            || style.display == Display::Flex && (only || style.flex_direction.is_column()))
+            && in_flow(self.tree.style(node))
+            && style.size[1] == Auto
+            && matches!(style.min_size[1], Auto | Px(0.))
+            && style.max_size[1] == Auto
+            && self.state.caches.observation(&above).is_some_and(|obs| {
+                !obs.questions.iter().any(|q| {
+                    matches!(q, ObservedEntry::Box(_, _, space, _)
+                        if self.state.arena.space(*space).fixed[1].is_some())
+                })
+            })
+    }
+
     async fn validate(
         &mut self,
         roots: &[(NodeKey, ConstraintSpace, Solver)],
@@ -125,7 +146,7 @@ impl LayoutJob {
                     continue;
                 }
                 if posts && self.isolates(node, slices).await {
-                    self.state.txn.walked = Some(node);
+                    self.state.txn.walked = Some((node, false));
                     let leaves = self.tree.leaves.as_ref().unwrap();
                     let old = leaves.saved(self.state.txn.dirty.len());
                     if let Some(size) = old.text_offer(None).map_err(LayoutRefusal::Leaf)? {
@@ -162,7 +183,7 @@ impl LayoutJob {
         let result: Result<(), LayoutRefusal> = async {
             while let Some((depth, node)) = single_root.take().map(|n| (0, n)).or_else(|| heap.pop()) {
                 slices.charge().await;
-                let walked_here = self.state.txn.walked.take() == Some(node);
+                let walked = self.state.txn.walked.take().filter(|w| w.0 == node).map(|w| w.1);
                 if !self.tree.contains(node) {
                     continue;
                 }
@@ -237,7 +258,8 @@ impl LayoutJob {
                 // Non-root node: check if we can revalidate in isolation at this boundary.
                 let isolated = self.state.caches.observation(&node).and_then(|obs| {
                     let parent = obs.parent()?;
-                    let refused = obs.missed != Missed::Nothing
+                    let refused = walked == Some(true)
+                        || obs.missed != Missed::Nothing
                         || obs.questions.is_empty()
                         || !self.tree.contains(parent)
                         || self.tree.style(node).display == Display::None
@@ -252,11 +274,11 @@ impl LayoutJob {
                                 matches!(q, ObservedEntry::Box(_, _, space, _)
                                     if self.state.arena.space(*space).fixed[1].is_some_and(|f| f.1.0))
                             });
-                    debug_assert!(!walked_here || self.asked_by_accepted_layout(node, obs, true));
+                    debug_assert!(walked.is_none() || self.asked_by_accepted_layout(node, obs, true));
                     (!refused).then_some(parent)
                 });
                 let parent = match isolated {
-                    Some(parent) if walked_here || self.isolates(node, slices).await => {
+                    Some(parent) if walked.is_some() || self.isolates(node, slices).await => {
                         Some(parent)
                     }
                     _ => None,
@@ -267,6 +289,9 @@ impl LayoutJob {
                     let parent = asked_by.or_else(|| self.tree.parent(node));
                     self.touch_local_with_undo(node);
                     if let Some(p) = parent.filter(|&p| self.tree.contains(p)) {
+                        if walked == Some(true) {
+                            self.state.txn.walked = Some((p, self.height_follows(node, p)));
+                        }
                         self.queue_above((depth, node), p, &mut heap, slices).await;
                     }
                     continue;
@@ -325,6 +350,14 @@ impl LayoutJob {
                             let placed = layout && Some(*old_frag) == accepted;
                             let differs = placed && layout_diff.is_some_and(|d| d.1 != new_frag);
                             if !equal || differs {
+                                if placed
+                                    && self.state.arena.with_pair(*old_frag, new_frag, |a, b| {
+                                        a.size.height != b.size.height
+                                    })
+                                {
+                                    let follows = self.height_follows(node, parent);
+                                    self.state.txn.walked = Some((parent, follows));
+                                }
                                 self.state.arena.release(new_frag);
                                 break;
                             }
@@ -404,19 +437,27 @@ impl LayoutJob {
                             }
                         }
                     }
-                    self.state.save_observed_for_txn(node);
+                    // The record as it was keeps its references for a rollback.
+                    let moved = self.state.txn.saves_observed(node);
                     let obs = self.state.caches.observation_mut(&node).unwrap();
+                    if moved {
+                        let old = Some(Box::new(obs.clone()));
+                        let undo = TxnUndo::Observed { key: node, old };
+                        self.state.txn.undo.push(undo);
+                    }
                     // Replay replaces each answer in order, including the standing prefix.
-                    updated.install_into(&mut obs.questions);
+                    updated.install_into(&mut obs.questions, moved);
                     if layout_run_serial != 0 {
-                        obs.run_serial = layout_run_serial;
+                        obs.set_run(layout_run_serial, true);
                         obs.set_mixed(false);
                     }
                     if let Some((_, new_frag)) = layout_diff {
                         self.state.arena.retain(new_frag);
-                        if let Some(old) = obs.replace_accepted(Some(new_frag)) {
+                        if let Some(old) = obs.replace_accepted(Some(new_frag)).filter(|_| !moved) {
                             self.state.arena.release(old);
                         }
+                    } else if let Some(accepted) = obs.accepted().filter(|_| moved) {
+                        self.state.arena.retain(accepted);
                     }
                     self.mark_patched_ancestors(node, Some(parent), slices)
                         .await;
@@ -427,7 +468,7 @@ impl LayoutJob {
                     }
                     self.queue_above((depth, node), parent, &mut heap, slices)
                         .await;
-                    self.state.txn.walked = Some(parent);
+                    self.state.txn.walked.get_or_insert((parent, false));
                 }
             }
             Ok(())
@@ -473,12 +514,14 @@ impl HeldAnswers {
             held: 0,
         }
     }
-    fn install_into(mut self, target: &mut ObservedQuestions) {
+    /// `moved`: the answers replaced still belong to the turn's record.
+    fn install_into(mut self, target: &mut ObservedQuestions, moved: bool) {
         debug_assert_eq!(self.held as usize, target.len());
         for (i, slot) in self.answers[..self.held as usize].iter_mut().enumerate() {
-            target
-                .replace_at(i, slot.take().unwrap())
-                .release(&self.arena);
+            let old = target.replace_at(i, slot.take().unwrap());
+            if !moved {
+                old.release(&self.arena);
+            }
         }
     }
 }

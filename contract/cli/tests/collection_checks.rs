@@ -228,3 +228,16 @@ fn an_omitted_style_row_is_in_both_maps() {
         "the ordinary map's omissions, then the collection's"
     );
 }
+
+#[test]
+fn field_defaults_leave_the_add_key_to_the_collection() {
+    let source = NOTES.replace("id: string,", "id: string = \"fallback\",");
+    let app = App::new("default-key", &source, &[("app.json", MANIFEST)]);
+    contract::compile_path_collection_mapped(&app.path()).unwrap();
+    let explicit = source.replace("Note(title=", "Note(id=\"manual\", title=");
+    let app = App::new("supplied-key", &explicit, &[("app.json", MANIFEST)]);
+    let error = contract::compile_path_collection_mapped(&app.path())
+        .err()
+        .unwrap();
+    assert_eq!(error.id, "type-write-add-key");
+}

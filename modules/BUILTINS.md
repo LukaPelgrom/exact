@@ -23,7 +23,7 @@ nothing.
 | `openWindow` | Yes | Yes | Yes | Yes | Yes |
 | `saveFile` | With an app module | No | No | Text only | No |
 | `setScheme` | Yes | Yes | Accepted | Yes | Yes |
-| `haptic` | Yes | Yes | Accepted | Accepted | Accepted |
+| `haptic` | Yes | Yes | Yes | Accepted | Accepted |
 | `wakelock` attribute | No | Yes | Yes | Yes | No |
 | `orientationlock` attribute | No | Yes | No | No | No |
 | `video` element | Yes | Yes | Yes | Yes | No |
@@ -116,6 +116,7 @@ Every host accepts all seven fields of `exactTime()`.
 | `visibilityState` | `string` | Web, Android, macOS | `"visible"` |
 | `hasFocus` | `bool` | Web, Android, macOS, Linux | `true` |
 | `canShare` | `bool` | Web | `true` on iOS and macOS, `false` on Android and Linux |
+| [`pictureInPictureEnabled`](../web/INTERACTIONS.md#float-a-video) | `bool` | Web | `false` |
 | `onLine` | `bool` | Web | `true` |
 | `navigationType` | `string` | Web | `""` |
 | `name` | `string` | macOS (the window's name) | `""`. The web refuses it |
@@ -375,6 +376,9 @@ On the web, the command calls `navigator.vibrate` if the browser has it.
 Selection and impacts request one pulse, success and warning request two,
 and error requests three. The browser and device decide whether to
 vibrate.
+
+On Android, the command plays the closest system effect. It needs no
+permission and follows the phone's touch feedback setting.
 
 On iOS, you can [bind a cue to your own Core Haptics
 pattern](../docs/site/pages/ios-haptics.md) in `app.json`.

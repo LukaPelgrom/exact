@@ -22,6 +22,7 @@ struct Known<'a> {
     scopes: &'a [Scope],
     surfaces: Vec<String>,
     shapes: HashMap<String, ShapeDecl>,
+    field_defaults: contract_syntax::FieldDefaults,
 }
 
 impl Known<'_> {
@@ -64,8 +65,13 @@ pub(crate) fn desugar(file: &mut File, scopes: &[Scope]) -> Result<(), Vec<Compi
             .iter()
             .map(|s| (s.name.clone(), s.clone()))
             .collect(),
+        field_defaults: file
+            .names
+            .vnext()
+            .map(|vn| vn.field_defaults.clone())
+            .unwrap_or_default(),
     };
-    crate::shape_schema::tool_inputs(file, &surfaces.shapes);
+    crate::shape_schema::tool_inputs(file, &surfaces.shapes, &surfaces.field_defaults);
     for c in &mut file.components {
         for r in &mut c.resources {
             if let Some(p) = &r.placeholder {
@@ -416,6 +422,7 @@ fn call(
         &paths,
         &mut options,
         &known.shapes,
+        &known.field_defaults,
         &mut errors,
     );
     if !errors.is_empty() {

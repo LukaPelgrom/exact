@@ -53,7 +53,8 @@ pub(super) fn place_simple_abs_children(
         {
             return None;
         }
-        let mut abs = containing.resolve(cs, None, tree.calc_table())?;
+        let mut abs = containing.resolve(cs, None, tree.calc_table());
+        let abs = abs.as_mut()?;
         let slot = abs_start + abs_idx;
         abs_idx += 1;
         let (cid, child_run, in_slot, child) = if !cinfo.children.is_empty() {
@@ -76,14 +77,13 @@ pub(super) fn place_simple_abs_children(
             {
                 return None;
             }
-            let (cid, child_run, child) =
-                cold.solve_childless_absolute(ctx, (ch, &cinfo), &mut abs)?;
+            let (cid, child_run, child) = cold.solve_childless_absolute(ctx, (ch, &cinfo), abs)?;
             (cid, child_run, false, child)
         };
 
         let solver = cs.display.child_solver();
         let answer = (cid, child_run, in_slot);
-        let item = cold.place_absolute(&containing, (ch, solver), &abs, answer, child.size);
+        let item = cold.place_absolute(&containing, (ch, solver), abs, answer, child.size);
         if let Some(port) = scroll_port {
             content.include_reachable(child.overflow, item.offset, port, [false; 2]);
         } else {

@@ -197,12 +197,14 @@ pub enum Record {
     Build,
     /// The committed values of these root state paths, in the persisted text form.
     State(StateRead),
-    /// Boot the app at a URL, or navigate it there.
     StyleTrace {
         test_id: String,
         property: String,
     },
+    /// Boot the app at a URL, or navigate it there.
     Open(String),
+    /// Open with native time and timer delivery. The host cannot replay this run.
+    OpenLive(String),
     /// Press the first node with this test id.
     Press(String),
     /// Type `text` as the whole value of the field with this test id.
@@ -340,7 +342,7 @@ impl Record {
         Some(match self {
             Record::Build => "why",
             Record::StyleTrace { .. } => "style",
-            Record::Open(_) => "open",
+            Record::Open(_) | Record::OpenLive(_) => "open",
             Record::Press(_) => "press",
             Record::Type { .. } => "type",
             Record::Back => "back",

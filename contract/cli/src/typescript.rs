@@ -40,39 +40,14 @@ pub fn typescript_exporting(
     // First-party storage declaration source; compiler needs no native runtime.
     out.push_str(include_str!("../../../data/storage.d.ts"));
     out.push('\n');
-    for (i, row) in plan.types.iter().enumerate() {
-        write!(out, "type T{i} = ").unwrap();
-        match row.kind {
-            TypeKind::Number => out.push_str("number"),
-            TypeKind::Bool => out.push_str("boolean"),
-            TypeKind::String => out.push_str(&string_type(plan, row)),
-            TypeKind::Unit => out.push_str("null"),
-            TypeKind::Option | TypeKind::List => {
-                let elem = row.elem.ok_or_else(|| format!("type {i} has no element"))?;
-                write!(
-                    out,
-                    "T{}{}",
-                    elem.0,
-                    if row.kind == TypeKind::Option {
-                        " | null"
-                    } else {
-                        "[]"
-                    }
-                )
-                .unwrap();
-            }
-            TypeKind::Record => {
-                out.push_str("{ ");
-                for field in &plan.fields
-                    [row.fields.start as usize..row.fields.start as usize + row.fields.len as usize]
-                {
-                    write!(out, "{}: T{}; ", quoted(plan.str(field.name)), field.ty.0).unwrap();
-                }
-                out.push('}');
-            }
-        }
-        out.push_str(";\n");
-    }
+    emit_type_rows(plan, "T", false, &mut out)?;
+    // Named record exports can include A0. The compiler reserves names starting with __.
+    let answer = if !plan.declared_defaults().is_empty() {
+        emit_type_rows(plan, "__A", true, &mut out)?;
+        "__A"
+    } else {
+        "T"
+    };
     emit_named_record_exports(plan, &mut out);
     let mutation_sources: BTreeSet<_> = plan
         .actions
@@ -142,7 +117,12 @@ pub fn typescript_exporting(
             }
             write!(out, "T{}", param.ty.0).unwrap();
         }
-        writeln!(out, "]; result: T{} }};", row.ty.0).unwrap();
+        let id = row.ty.0;
+        if answer == "T" {
+            writeln!(out, "]; result: T{id} }};").unwrap();
+        } else {
+            writeln!(out, "]; result: {answer}{id}; settled: T{id} }};").unwrap();
+        }
     }
     out.push_str(
         "}\n\n\
@@ -203,6 +183,9 @@ pub fn typescript_exporting(
          export type Sources = { [S in Source]: (...args: Args<S>) => Result<S> | Promise<Result<S>> };\n\
          export type Answer = <S extends Source>(source: S, ...args: Args<S>) => Result<S> | Promise<Result<S>>;\n",
     );
+    if answer != "T" {
+        out.push_str("export type Settled<S extends Source> = SourceMap[S]['settled'];\n");
+    }
     let rust: BTreeSet<_> = rust_sources.iter().map(|s| quoted(s)).collect();
     writeln!(
         out,
@@ -246,6 +229,18 @@ fn language_model_tools(plan: &Plan, out: &mut String) {
     out.push_str(concat!(
         "type SchemaInput<S, D = S extends { $defs: infer Defs } ? Defs : {}> =\n",
         "    S extends { $ref: `#/$defs/${infer N}` } ? N extends keyof D ? SchemaInput<D[N], D> : any\n",
+    ));
+    fn nullable(schema: &serde_json::Value) -> bool {
+        schema["type"].is_array()
+            || schema.get("items").is_some_and(nullable)
+            || schema["properties"]
+                .as_object()
+                .is_some_and(|p| p.values().any(nullable))
+    }
+    if tools.iter().any(|tool| nullable(&tool["inputSchema"])) {
+        out.push_str("  : S extends { type: readonly [infer T, 'null'] } ? SchemaInput<{ type: T }, D> | null\n");
+    }
+    out.push_str(concat!(
         "  : S extends { enum: readonly (infer E)[] } ? E\n",
         "  : S extends { type: 'string' } ? string\n",
         "  : S extends { type: 'number' | 'integer' } ? number\n",
@@ -480,6 +475,59 @@ fn string_type(plan: &Plan, row: &TypesRow) -> String {
     string_union(&values)
 }
 
+fn emit_type_rows(
+    plan: &Plan,
+    prefix: &str,
+    optional_defaults: bool,
+    out: &mut String,
+) -> Result<(), String> {
+    let quoted = |s: &str| serde_json::to_string(s).expect("a string is JSON");
+    for (i, row) in plan.types.iter().enumerate() {
+        write!(out, "type {prefix}{i} = ").unwrap();
+        match row.kind {
+            TypeKind::Number => out.push_str("number"),
+            TypeKind::Bool => out.push_str("boolean"),
+            TypeKind::String => out.push_str(&string_type(plan, row)),
+            TypeKind::Unit => out.push_str("null"),
+            TypeKind::Option | TypeKind::List => {
+                let elem = row.elem.ok_or_else(|| format!("type {i} has no element"))?;
+                write!(
+                    out,
+                    "{prefix}{}{}",
+                    elem.0,
+                    if row.kind == TypeKind::Option {
+                        " | null"
+                    } else {
+                        "[]"
+                    }
+                )
+                .unwrap();
+            }
+            TypeKind::Record => {
+                out.push_str("{ ");
+                for id in row.fields.iter() {
+                    let field = plan.field(id);
+                    let opt = if optional_defaults && plan.default_for(id).is_some() {
+                        "?"
+                    } else {
+                        ""
+                    };
+                    write!(
+                        out,
+                        "{}{opt}: {prefix}{}; ",
+                        quoted(plan.str(field.name)),
+                        field.ty.0
+                    )
+                    .unwrap();
+                }
+                out.push('}');
+            }
+        }
+        out.push_str(";\n");
+    }
+    Ok(())
+}
+
 fn string_union(values: &[&str]) -> String {
     if values.is_empty() {
         "string".into()
@@ -615,6 +663,10 @@ pub(crate) fn parameter(name: &str) -> Option<String> {
     (key(name) == name && !RESERVED.contains(&name)).then(|| name.into())
 }
 
+pub(crate) fn binding_name(name: &str) -> bool {
+    !name.is_empty() && !name.starts_with('@')
+}
+
 /// Export `export type <Name> = T<id>;` for every uniquely named `TypeKind::Record` in
 /// `plan.types` that does not collide with reserved `app.d.ts` or TypeScript identifiers
 /// (`LLP 1259.005`).
@@ -709,11 +761,11 @@ fn emit_named_record_exports(plan: &Plan, out: &mut String) {
             continue;
         }
         let name = plan.str(row.name);
-        if name.is_empty()
-            || name.starts_with('@')
+        if !binding_name(name)
             || name.starts_with("__")
             || counts.get(name).copied().unwrap_or(0) != 1
             || BUILTIN_EXPORTS.contains(&name)
+            || (name == "Settled" && !plan.declared_defaults().is_empty())
             || parameter(name).is_none()
             || (name.starts_with('T')
                 && name.len() > 1

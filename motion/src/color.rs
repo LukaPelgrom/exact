@@ -1,11 +1,6 @@
-//! CSS colours as motion values: any colour a row admits, premultiplied.
+//! CSS colours as premultiplied motion values.
 //!
-//! @ref LLP 1055.000 D6; CSS Color 4 §12.2 (legacy colours interpolate in
-//! premultiplied sRGB)
-//!
-//! [`css`] is the one CSS colour parser: the kernel's colour rows read with
-//! it, and so does a keyframe, so a colour a node can hold is a colour it can
-//! animate to. Motion sits below the kernel, so the parser lives here.
+//! @ref LLP 1055.000 D6, CSS Color 4 §12.2
 
 pub mod css;
 
@@ -13,10 +8,9 @@ use crate::property::Value;
 use exact_num::Shortest;
 use std::fmt::Write as _;
 
-/// A CSS colour [`css::parse`] admits, as a motion value: a legacy colour in
-/// premultiplied sRGB, a modern one in premultiplied Oklab, unclipped (CSS
-/// Color 4 §12.1). `None` for anything else, and for `currentColor`, which
-/// is the caller's to resolve.
+/// Parse a legacy colour in premultiplied sRGB or, after [`css::link_wide`],
+/// a modern colour in unclipped premultiplied Oklab (CSS Color 4 §12.1).
+/// Return `None` for invalid input and for `currentColor`, which the caller resolves.
 pub fn parse(text: &str) -> Option<Value> {
     let c = match exact_color::parse(text)? {
         exact_color::Parsed::Legacy(c, _) => c,

@@ -905,3 +905,38 @@ if (!errors.some(e => e.includes('exact: unhandled resource failure [shape]') &&
         String::from_utf8_lossy(&output.stderr)
     );
 }
+
+#[test]
+fn field_defaults_match_source_answers() {
+    let source = r#"type Row = { pin: bool = true, seen: bool? = false, count: number = -12.50, title: string = "x" }
+source load() -> Row[]:
+  url "https://sources.example/rows"
+component App:
+  resource rows = load() as shape Row[] else empty()
+  view:
+    column:
+      match failure(rows):
+        some(f):
+          text "error" testId="failure"
+        none:
+          text "ok" testId="failure"
+      for r, i in rows key=i:
+        text `${r.pin}:${r.seen ?? true}:${r.count}:${r.title}` testId=`row-${i}`
+"#;
+    let ids = ["failure", "row-0", "row-1"].map(String::from);
+    let html = build(source);
+    for body in [
+        r#"[{},{"pin":false,"seen":null,"count":0,"title":""}]"#,
+        r#"[{"pin":null}]"#,
+    ] {
+        let native = engine(source, body, 200, &ids);
+        let web = page(&html, body);
+        assert_eq!(differences(&native, &web), Vec::<String>::new());
+        if body.starts_with("[{}") {
+            assert_eq!(web["row-0"], "true:false:-12.5:x");
+            assert_eq!(web["row-1"], "false:true:0:");
+        } else {
+            assert_eq!(web["failure"], "error");
+        }
+    }
+}

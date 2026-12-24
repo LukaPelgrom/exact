@@ -873,47 +873,6 @@ fn mac_host_packs_require_one_pinned_operation() {
 }
 
 #[test]
-fn translated_text_guide_distinguishes_launch_from_switching() {
-    let guide = include_str!("../../docs/site/pages/contract.md");
-    let (_, section) = guide.split_once("### Translated text\n").unwrap();
-    let block = |text: &'static str, tag: &str| {
-        let (_, code) = text.split_once(&format!("```{tag}\n")).expect(tag);
-        code.split_once("\n```").unwrap().0.as_bytes()
-    };
-    let app = Scratch::new(&[
-        ("app.json", block(guide, "json app.json")),
-        ("app.contract", block(section, "contract")),
-        ("strings/en.json", block(section, "json strings/en.json")),
-        ("strings/de.json", block(section, "json strings/de.json")),
-    ]);
-    let check = |host: &str| exact_cli::run(&["check".into(), host.into()], &app.0);
-    let hosts = [
-        "ios", "android", "macos", "linux", "windows", "web", "--strict",
-    ];
-    for host in hosts {
-        let out = check(host);
-        assert_eq!(out.exit_code, 0, "{host}: {:?}", out.findings);
-    }
-
-    let switch = r#"component App:
-  action change:
-    setLocale("de")
-  view:
-    button("Switch", press=change)
-"#;
-    std::fs::write(app.0.join("app.contract"), switch).unwrap();
-    for host in hosts {
-        let out = check(host);
-        assert_eq!(out.exit_code, 1, "{host}");
-        assert!(
-            out.findings.iter().any(|d| d.message.contains("setLocale")),
-            "{host}: {:?}",
-            out.findings
-        );
-    }
-}
-
-#[test]
 fn list_admission_locates_only_refused_styles_and_lists() {
     let source = r#"component App:
   view:

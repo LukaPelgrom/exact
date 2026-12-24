@@ -134,8 +134,7 @@ fn record(
     let rest = if plain.len() < all.len() { "..Self::default()" } else { "" };
     let derive = "Clone, Copy, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize";
     let pub_fields = lines(&all, |(f, ty, n)| {
-        let attr =
-            if defaults.iter().any(|field| field[0] == *f) { "#[serde(default)]\n" } else { "" };
+        let attr = native_build::attributes(fields, defaults, f);
         format!("{attr}pub {f}: {},", rust_type(ty, *n))
     });
     w!(
@@ -156,7 +155,7 @@ fn record(
     };
     let fields = lines(&all, |(f, ty, n)| {
         if *n == 1 {
-            format!("{} {f};", c_type(ty))
+            native_build::member(fields, f, &c_type(ty))
         } else {
             format!("{} {f}[{n}];", c_type(ty))
         }
@@ -759,7 +758,10 @@ fn main() {
     fs::write(out.join("MotionWire.swift"), motion_swift).unwrap();
     fs::copy("src/revision.rs", out.join("body-images.rs")).unwrap();
     let mut table = read_table("tables/scene.json");
+    native_build::select_fields(&mut table);
+    codegen_layout::select_keyboard_text(&mut table);
     select_geometry(&mut table, env::var_os("CARGO_CFG_EXACT_GEOMETRY_OBSERVERS").is_some());
+    native_build::select_interest(&mut table);
     table["uikit_styles"]["native"] =
         table["native_style_groups"].as_object().unwrap().keys().cloned().collect();
     if !images && env::var_os("CARGO_FEATURE_NATIVE_HEADERS").is_some() {
@@ -1361,20 +1363,10 @@ fn generate_catalogue(table: &Value, suffix: &str, colours: bool) {
     for (r, layout) in rows().zip(layouts) {
         let extra = r["native_fields"].as_array().filter(|_| native);
         let extra = extra.map_or(&[][..], Vec::as_slice);
-        let geometry = r["geometry_fields"].as_array().filter(|_| native);
-        if let Some(fields) = geometry {
-            w!(c, "#ifdef EXACT_GEOMETRY_OBSERVERS\n");
-            let expanded = [extra, fields.as_slice()].concat();
-            record(&mut String::new(), &mut c, s(r), list(&r["fields"]), &expanded, &[]);
-            for event in list(&table["geometry_events"]) {
-                let name = s(&event[0]).to_uppercase();
-                w!(c, "#define EXACT_GEOMETRY_{name} {}U\n", event[1]);
-            }
-            w!(c, "#else\n");
-        }
+        let conditional = native && codegen_layout::optional_record(&mut c, table, r, extra);
         let defaults = r["default_fields"].as_array().map_or(&[][..], Vec::as_slice);
         record(&mut rust, &mut c, s(r), list(&r["fields"]), extra, defaults);
-        if geometry.is_some() {
+        if conditional {
             w!(c, "#endif\n");
         }
         layout.rust(&mut layout_code);

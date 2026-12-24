@@ -38,6 +38,22 @@ public final class NAMEModule: ExactModule {
   func report(context: CallContext, args: LocalNAME_ReportArgs) async throws -> Report {
     args.input
   }
+  func deadline(context: CallContext, args: LocalNAME_DeadlineArgs) async throws -> Deadline {
+    struct Row: Codable, Equatable {
+      let due: Date?
+      let day: String
+    }
+    let instant = Date(timeIntervalSinceReferenceDate: 0)
+    let row = Row(due: args.present ? instant : nil, day: "2024-02-29")
+    let encoder = JSONEncoder()
+    encoder.dateEncodingStrategy = .millisecondsSince1970
+    let reply = try JSONDecoder().decode(Deadline.self, from: encoder.encode(row))
+    let decoder = JSONDecoder()
+    decoder.dateDecodingStrategy = .millisecondsSince1970
+    let saved = try decoder.decode(Row.self, from: JSONEncoder().encode(reply))
+    precondition(saved == row)
+    return reply
+  }
   func latest(context: CallContext, args: LocalNAME_LatestArgs) async throws -> Row {
     Row(id: 1, exactCheckedIntegers: true)
   }

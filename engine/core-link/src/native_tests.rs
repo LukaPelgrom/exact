@@ -21,13 +21,17 @@ fn plain_dialog_header_selects_the_row_solver_only_on_uikit() {
         buttons: false,
         bound_edges: &[],
     });
+    let flex = |host| {
+        let report = missing.admit_on(host, &plan, |_, _| {}).unwrap();
+        report.missing.get("layout.solver.flex").copied()
+    };
+    assert_eq!(flex(AdmissionHost::UIKit), Some(1));
+    assert_eq!(flex(AdmissionHost::Portable), Some(1));
+    assert_eq!(flex(AdmissionHost::AndroidCanvas), None);
+    let current = missing.admit(&plan).unwrap();
     assert_eq!(
-        missing
-            .admit(&plan)
-            .unwrap()
-            .missing
-            .get("layout.solver.flex"),
-        Some(&1)
+        current.missing.get("layout.solver.flex").copied(),
+        flex(AdmissionHost::CURRENT)
     );
     let appkit = emit_appkit(&plan, false, false, true, false).unwrap();
     assert!(!appkit.contains(".with_sheet_headers()"));
@@ -215,6 +219,48 @@ fn android_links_the_reader_for_open_vector_paint_and_colour_scheme() {
 }
 
 #[test]
+fn bundled_page_refuses_navigation_without_changing_its_sandbox() {
+    let source = r#"component App
+  state note = ""
+  action receive(data: string)
+    note = data
+  action went(e: FrameNavigation)
+    note = e.destination
+  view
+    iframe "/deck/index.html" sandbox="allow-scripts allow-same-origin" message=receive navigate=went
+"#;
+    let check =
+        |src: &str| crate::reader::bundled_entry(&contract::compile(src).unwrap()).map(|_| ());
+    let error = check(source).unwrap_err();
+    assert!(
+        error.contains("does not support the `navigate=` handler") && !error.contains("sandbox"),
+        "{error}"
+    );
+    check(&source.replace(" navigate=went", "")).unwrap();
+}
+
+#[test]
+fn android_links_refuse_navigation_on_a_passive_frame() {
+    let plan = contract::compile(
+        r#"component App
+  state last = ""
+  action went(e: FrameNavigation)
+    last = e.destination
+  view
+    iframe "data:text/html,Hello" sandbox="" navigate=went
+"#,
+    )
+    .unwrap();
+    for target in android_targets() {
+        let error = require_presenters(&plan, Some(target)).unwrap_err();
+        assert!(
+            error.contains("`navigate=`") && error.contains("iframe"),
+            "{error}"
+        );
+    }
+}
+
+#[test]
 fn android_links_refuse_range_inputs_even_without_explicit_bounds() {
     let plan = contract::compile(
         r#"component App:
@@ -302,6 +348,48 @@ fn links_without_a_refresh_presenter_refuse_either_attribute_and_suggest_a_butto
                 "{error}"
             );
         }
+    }
+}
+
+#[test]
+fn android_link_checks_both_animation_bindings() {
+    for key in ["animation", "-exact-exit-animation"] {
+        let source = format!("view {key}=`breathe 1s ${{count}}ms`");
+        let refusal = emit_android(&feedback_plan(&source)).unwrap_err();
+        assert!(refusal.contains("complete animation string"), "{refusal}");
+    }
+}
+
+#[test]
+fn open_and_baked_button_families_preserve_explicit_inheritance() {
+    let plan = contract::compile(
+        r#"component App:
+  state fam = "inherit"
+  view:
+    button "Go" appearance="auto" font-family=fam
+"#,
+    )
+    .unwrap();
+    let binding = plan
+        .bindings
+        .iter()
+        .find(|b| b.is_style(StyleId::FontFamily))
+        .unwrap();
+    for family in ["inherit", "unset", ""] {
+        let value = exact_plan::Value::str(family);
+        let inherited = Some(exact_core_plan::Declaration::Set(
+            exact_core_plan::StyleValue::Auto,
+        ));
+        assert_eq!(
+            crate::parse_style(&plan, &binding, &value),
+            inherited,
+            "{family}"
+        );
+        assert_eq!(
+            exact_core_plan::parse_scalar_open(&plan, &binding, &value),
+            inherited,
+            "{family}"
+        );
     }
 }
 

@@ -46,7 +46,12 @@ impl Hooks {
         };
         let bound_val = pick(self.unbound_text, "value!==undefined&&");
         let persisted = when(self.persisted_text);
-        let reload = persisted("const edited=r._draftEdits?.();");
+        let reload = persisted(if self.atoms {
+            "const upgrades=r._draftEdits?.upgrades,edited=r._draftEdits?.();\
+             if(upgrades)for(const [field,n]of upgrades)if(edited.has(field))edited.add(n);"
+        } else {
+            "const edited=r._draftEdits?.();"
+        });
         let restored = persisted("edited&&n.hasAttribute('data-exact-persist')?!edited.has(n):");
         let discrete = pick(
             self.checked || self.range || self.calendar || self.select,

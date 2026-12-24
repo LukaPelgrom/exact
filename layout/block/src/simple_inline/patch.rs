@@ -37,7 +37,7 @@ pub(super) fn try_patch_prev_block(
     let inner_w = metrics.inner(0)?;
     let target_w = metrics.used(0, Z);
     let norm = sp.normalize_for(info.deps, info.hints);
-    let prev_space_id = ctx.arena.with(pf, |f| {
+    let (prev_space_id, laid_out) = ctx.arena.with(pf, |f| {
         let ok = f.node == node
             && info.style_epoch <= f.key.1
             && f.children.len() == kids.len()
@@ -48,7 +48,7 @@ pub(super) fn try_patch_prev_block(
             && f.provisional == ctx.provisional
             && f.out_of_flow.is_empty()
             && f.overflow == border_box(f.size);
-        ok.then_some(f.key.0)
+        ok.then_some(f.key)
     })?;
     if ctx.arena.space(prev_space_id) != norm {
         return None;
@@ -57,7 +57,7 @@ pub(super) fn try_patch_prev_block(
     let mut last_dirty = 0usize;
     for (i, &ch) in kids.iter().enumerate() {
         let placed = ctx.arena.prev_child_at(pf, i, ch);
-        if !placed.is_some_and(|(id, _)| cold.stands(ctx, ch, id)) {
+        if !placed.is_some_and(|(id, _)| cold.stands(ctx, ch, id, laid_out)) {
             if first_dirty.is_none() {
                 first_dirty = Some(i);
             }
@@ -214,7 +214,7 @@ pub(super) fn try_patch_prev_block(
     let end_cursor = cursor.add_unit(sum(pending));
     let height = metrics.used(1, end_cursor.sub_unit(metrics.start.y).saturate_to_unit());
     if height < ctx.arena.with(pf, |f| f.size.height)
-        && !ctx.arena.holds_overflow(tree, &list, last_dirty, height)
+        && !ctx.arena.holds_overflow(tree, &list, height)
     {
         return None;
     }

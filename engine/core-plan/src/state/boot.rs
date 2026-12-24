@@ -48,6 +48,15 @@ pub(super) fn launchable(now_ms: f64, links: crate::Links) -> Result<(), String>
     Ok(())
 }
 
+impl crate::Links {
+    /// A request session keeps the view for validation and projection.
+    /// Products always mount their admitted scene.
+    #[inline]
+    pub fn mounts_scene(&self) -> bool {
+        cfg!(exact_core_product) || self.layout.is_some()
+    }
+}
+
 /// Launch inputs that only development and test engines supply. One pointer holds them,
 /// so an engine without them grows by no more than that.
 #[cfg(not(exact_core_product))]
@@ -78,8 +87,27 @@ pub struct Admitted<const DATA: bool, const SELECT: u32> {
 impl<const DATA: bool, const SELECT: u32> Admitted<DATA, SELECT> {
     /// Admit `p` under `links`, refusing a construct the links do not support.
     pub fn new(p: impl crate::IntoPlan, links: crate::Links) -> Result<Self, String> {
+        Self::admit::<false>(p, links)
+    }
+
+    /// A document settles its root graph without publishing a scene revision.
+    /// The caller must validate the view separately. This path skips scene
+    /// checks for nodes, bindings, regions, components and control looks.
+    #[cfg(not(exact_core_product))]
+    pub fn document_graph(
+        p: impl crate::IntoPlan,
+        mut links: crate::Links,
+    ) -> Result<Self, String> {
+        links.layout = None;
+        Self::admit::<true>(p, links)
+    }
+
+    fn admit<const DOCUMENT: bool>(
+        p: impl crate::IntoPlan,
+        links: crate::Links,
+    ) -> Result<Self, String> {
         let input = p.into_input();
-        let admission = links.inspect_input::<DATA, SELECT>(input.view())?;
+        let admission = links.inspect_input::<DATA, SELECT, DOCUMENT>(input.view())?;
         crate::require_supported::<SELECT>(&admission)?;
         Ok(Self {
             plan: crate::IntoPlan::into_plan(input),

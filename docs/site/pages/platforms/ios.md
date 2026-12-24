@@ -33,7 +33,9 @@ The development host cannot do everything a built app can. `exact dev ios` stops
 - App-owned Swift files: `prebuilt iOS development host cannot load app-owned Swift`.
 - Gestures, `wakelock`, `scroll-start="end"`, collections or declared game worlds.
 
-For an HTTP data source or an `app.ts`, build a standalone Simulator app from the clone. Install the [TypeScript tools](../start.md#typescript-tools) first if the app uses `app.ts`.
+### Build a standalone Simulator app
+
+Use this build for an HTTP data source, `app.ts` or Swift files in `modules/apple/`. Install the [TypeScript tools](../start.md#typescript-tools) first if the app uses `app.ts`.
 
 From the root of a fresh clone, prebuild the Simulator catalogue of Rust libraries. The first run can take several minutes. Cargo can download missing packages when it resolves the catalogue’s locked dependencies. For offline work, run `cargo fetch --locked` from the clone while online.
 

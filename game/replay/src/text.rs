@@ -35,13 +35,12 @@ pub(crate) fn unhex(s: &str) -> Result<Vec<u8>, Error> {
         return Err(refusal::half_byte());
     }
     let (pairs, _) = s.as_bytes().as_chunks::<2>();
+    let digit = |b: u8| char::from(b).to_digit(16);
     pairs
         .iter()
-        .map(|p| {
-            let s = std::str::from_utf8(p).map_err(utf8)?;
-            u8::from_str_radix(s, 16).map_err(|e| refusal::text_cause(cause::int(e)))
-        })
-        .collect()
+        .map(|&[high, low]| Some((digit(high)? << 4 | digit(low)?) as u8))
+        .collect::<Option<_>>()
+        .ok_or_else(|| refusal::text_cause(refusal::int_digit().0))
 }
 pub(crate) fn name(s: &str) -> String {
     if s.is_empty() {

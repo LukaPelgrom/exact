@@ -1,0 +1,17 @@
+component App:
+  state guide = 0
+  state taps = 0
+  action next:
+    guide = (guide + 1) % 3
+  action count:
+    taps = taps + 1
+  view:
+    main:
+      column align-items="center":
+        button "Change guide" press=next
+        text `Guide ${guide} taps ${taps}`
+        column position="relative" width=220 height=160 background-color="#ffffff":
+          button "Behind" press=count position="absolute" inset=0 appearance="none" background-color="#00ff00"
+          if guide != 2:
+            view position="absolute" top=0 left=(guide == 0 ? 64 : 140) width=16 height=160 background-color="#ff0000"
+          ink-canvas position="absolute" inset=0

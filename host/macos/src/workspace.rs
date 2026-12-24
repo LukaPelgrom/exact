@@ -49,18 +49,33 @@ impl MacosAppConfig {
         &self,
         plan: &Plan,
     ) -> Result<Vec<String>, MacosAdmissionRefusal> {
-        use exact_core_plan::{native_tables::workspace_columns, node_bindings, BindingKey};
+        let table = self.workspace_table(plan)?;
+        if let Some(r) = exact_core_link::appkit_workspace_refusal(plan, &table) {
+            return Err(MacosAdmissionRefusal {
+                sites: r.sites,
+                guidance: Some(r.repair),
+                ..keyed(r.key, r.message)
+            });
+        }
+        Ok(table.columns)
+    }
+
+    fn workspace_table(
+        &self,
+        plan: &Plan,
+    ) -> Result<exact_core_plan::native_tables::WorkspaceTable, MacosAdmissionRefusal> {
+        use exact_core_plan::{native_tables::workspace_table, node_bindings, BindingKey};
         use exact_schema::{NodeType, PropId};
         use NodeType::{Control, TextInput, View};
         let Some(w) = &self.workspace else {
-            return Ok(Vec::new());
+            return Ok(Default::default());
         };
         let mut missing = w.validate().map_err(|e| keyed("host.macos.workspace", e))?;
         let at = |node, message| MacosAdmissionRefusal {
             sites: [exact_core_plan::AdmissionSite::Node(node)].into(),
             ..keyed("host.macos.workspace", message)
         };
-        let mut columns = Vec::new();
+        let mut table = Default::default();
         for (index, node) in plan.nodes.iter().enumerate() {
             let property = |prop| {
                 node_bindings(plan, &node)
@@ -79,7 +94,7 @@ impl MacosAppConfig {
             let kind = NodeType::from_wire(node.node_type);
             let ty = property(PropId::Type);
             let (valid, description) = if w.rows == id {
-                columns = workspace_columns(plan, site).map_err(|(node, e)| {
+                table = workspace_table(plan, site).map_err(|(node, e)| {
                     at(node, format!("host.macos.workspace.rows {id:?}: {e}"))
                 })?;
                 continue;
@@ -109,7 +124,7 @@ impl MacosAppConfig {
                 format!("host.macos.workspace references missing literal testId {id:?}"),
             ));
         }
-        Ok(columns)
+        Ok(table)
     }
 }
 

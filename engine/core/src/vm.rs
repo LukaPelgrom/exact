@@ -93,22 +93,28 @@ impl Admission {
     }
 
     /// Record `count` uses of `key`, allocating only on the first sighting.
+    #[inline(never)]
     pub fn count_str(&mut self, key: &str, count: usize, supported: bool) {
         if count == 0 {
             return;
         }
-        if !supported {
-            if let Some(n) = self.missing.get_mut(key) {
+        let add = |counts: &mut Counts| {
+            if let Some(n) = counts.get_mut(key) {
                 *n += count;
             } else {
-                self.missing.insert(key.into(), count);
+                Self::set_count(counts, key, count);
             }
+        };
+        if !supported {
+            add(&mut self.missing);
         }
-        if let Some(n) = self.used.get_mut(key) {
-            *n += count;
-        } else {
-            self.used.insert(key.into(), count);
-        }
+        add(&mut self.used);
+    }
+
+    /// Share the map insertion code across all specialized plan readers.
+    #[inline(never)]
+    pub fn set_count(counts: &mut Counts, key: &str, count: usize) {
+        counts.insert(key.into(), count);
     }
 }
 

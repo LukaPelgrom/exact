@@ -72,29 +72,14 @@ fn geometry_retries_the_second_listener_after_publication_between_posts() {
         assert!(revision_texts(&second).contains(&"1:0".into()));
         assert!(!cached, "an unread revision invalidates the second reading");
         barrier();
-        // Hold the wake after resize. The acknowledgement and identical
-        // viewport updates fill the queue without changing the new mount.
-        let hold = wake.count.lock().unwrap();
-        let viewport = Viewport {
-            width: 410.,
-            height: 700.,
-            font: 16.,
-        };
-        let session = &mut *raw.cast::<WorkerSession>();
-        session.worker.as_ref().unwrap().resize(viewport).unwrap();
-        let resized = session.take_waiting_ms(5000).expect("resize");
-        assert!(exact_worker_acknowledge(raw, &receipt(&resized)));
-        let worker = (*raw.cast::<WorkerSession>()).worker.as_ref().unwrap();
-        for _ in 2..WORKER_QUEUE_CAPACITY {
-            worker.resize(viewport).unwrap();
-        }
-        let crossing = || post(resized.header.revision, NativeEvent::Intersect, "1,1");
+        let (hold, revision) = hold_full_queue(raw, &wake);
+        let crossing = || post(revision, NativeEvent::Intersect, "1,1");
         let node = first
             .nodes
             .iter()
             .find(|n| n.flags & exact_scene::flag::PRESSABLE != 0)
             .unwrap();
-        let target = Target::new(resized.header.revision, node.node, node.generation);
+        let target = Target::new(revision, node.node, node.generation);
         let shown = (*raw.cast::<WorkerSession>()).shown().unwrap();
         let deferred = !crossing();
         let mut queued = false;

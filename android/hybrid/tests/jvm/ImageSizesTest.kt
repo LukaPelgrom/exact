@@ -162,7 +162,13 @@ internal object ImageSizesTest {
                 check(ready.poll(5, TimeUnit.SECONDS) != null)
                 store.onTrimMemory(80)
                 store.drainReadyUrls(urls)
-                if (gen == 5) check(urls.single() == logo.imageUrl) { "missing fresh decode after eviction" }
+                // The worker publishes the size, which schedules a frame, before it queues the address.
+                while (gen == 5 && urls.isEmpty()) {
+                    check(ready.poll(5, TimeUnit.SECONDS) != null) { "missing fresh decode after eviction" }
+                    store.drainReadyUrls(urls)
+                }
+                // A request that misses the cache while the decode ends delivers the address again.
+                check(urls.all { it == logo.imageUrl })
                 check(reports.sortedBy { it.id } == (1..50).map { expected.copy(id = it, generation = gen) }) {
                     "trim lost the natural dimensions for mount $gen"
                 }

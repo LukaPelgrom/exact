@@ -17,6 +17,7 @@ exact-trust = { path = "../trust" }
 ring = "0.17"
 exact-android-tool = { path = "../android/tool" }
 exact-linux-api = { path = "../host/linux/api", features = ["transfers","account","script","providers","query-clock","activity-compiler","signed-updates","signed-live","page-activities"] }
+same-file = "1"
 tempfile = "3"
 png = "0.18"
 zlib-rs = "0.6"

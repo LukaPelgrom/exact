@@ -1277,6 +1277,8 @@ impl WorkerSession {
         };
         #[cfg(all(exact_native, exact_geometry_observers, any(exact_host_appkit, test)))]
         let geometry = geometry_observation(&input);
+        #[cfg(exact_mac_reader)]
+        let reader = mac::reader_target(&input);
         let event = Event::Shown {
             revision: target.revision,
             generation: target.generation,
@@ -1319,6 +1321,9 @@ impl WorkerSession {
             // The observer keeps the unposted reading and reports it on a later pass.
             #[cfg(all(exact_native, exact_geometry_observers, any(exact_host_appkit, test)))]
             Err(Verdict::QueueFull | Verdict::Dropped) if geometry => false,
+            // Only a live reader retains these events for retry.
+            #[cfg(exact_mac_reader)]
+            Err(Verdict::QueueFull) if reader.is_some_and(|t| meta.appkit.has_reader(t)) => false,
             Err(v) => {
                 self.error = format!("worker input {v:?}");
                 false

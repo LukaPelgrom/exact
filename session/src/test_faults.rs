@@ -495,7 +495,7 @@ impl Table {
     pub fn deliver(
         &mut self,
         release: Release<'_>,
-        door: impl FnOnce(Reply) -> Result<Option<Work<CapabilityInfo>>, String>,
+        door: impl FnOnce(Reply, bool) -> Result<Option<Work<CapabilityInfo>>, String>,
     ) -> bool {
         #[cfg(test)]
         if self.counts.seed {
@@ -513,24 +513,24 @@ impl Table {
                                 permission.denial,
                             ))
                         };
-                        if let Err(why) = door(Reply::Called(answer)) {
+                        if let Err(why) = door(Reply::Called(answer), false) {
                             self.error(why);
                         }
                         return true;
                     }
                 }
                 if let Some(reply) = self.accounts.get(source) {
-                    if let Err(why) = door(reply.clone()) {
+                    if let Err(why) = door(reply.clone(), false) {
                         self.error(why);
                     }
                     return true;
                 }
                 if self.modules.iter().any(|n| n == source) {
                     let why = self.missing_module(source);
-                    let _ = door(Reply::Called(Err(CallFailure::new(
-                        CallFailureKind::Unavailable,
-                        why,
-                    ))));
+                    let _ = door(
+                        Reply::Called(Err(CallFailure::new(CallFailureKind::Unavailable, why))),
+                        false,
+                    );
                     return true;
                 }
             }
@@ -543,11 +543,13 @@ impl Table {
             return false;
         };
         let reply = armed.reply(name);
-        match door(reply.clone()) {
-            Ok(None) => {}
-            Ok(Some(work)) => {
+        match door(reply.clone(), true) {
+            Ok(work) => {
+                // Reserve a counted fault once, even if delivery waits for the last input.
                 armed.accept();
-                self.hits.push(Hit { work, reply });
+                if let Some(work) = work {
+                    self.hits.push(Hit { work, reply });
+                }
             }
             Err(why) => {
                 let refusal = format!("{}: {why}", armed.word);

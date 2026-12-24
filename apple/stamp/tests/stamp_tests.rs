@@ -533,7 +533,7 @@ fn loaded_scroll_policies_require_a_capable_template() {
 }
 
 #[test]
-fn seeded_end_placement_and_wakelock_require_a_per_app_host() {
+fn development_hosts_refuse_unlinked_features() {
     let app = TempDir::new().unwrap();
     write_hello_app(
         app.path(),
@@ -541,6 +541,17 @@ fn seeded_end_placement_and_wakelock_require_a_per_app_host() {
     );
     for sdk in [SdkTarget::Device, SdkTarget::Simulator] {
         let manifest = HostPackManifest::default_for(sdk);
+        fs::write(
+            app.path().join("app.contract"),
+            include_str!("../../../host/linux/tests/split.contract"),
+        )
+        .unwrap();
+        let split = classify_template(app.path(), sdk, &manifest);
+        assert!(!split.stampable, "{sdk:?}");
+        assert!(split
+            .native_reasons
+            .iter()
+            .any(|r| r.kind == "split_reader_unlinked" && r.detail.contains("splitCollapsed")));
         for (start, extra, refusal) in [
             ("start", "", None),
             ("end", "", Some("list_placement_unlinked")),

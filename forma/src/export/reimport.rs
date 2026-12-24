@@ -137,6 +137,16 @@ fn reimport_within(
         }
         None => baseline_for(&doc, kept, &fresh, &refuse)?,
     };
+    let file = header(&doc);
+    let curves = header(&base)
+        .filter(|saved| file.is_none_or(|h| h["digest"] == saved["digest"]))
+        .map(|saved| {
+            (
+                file.map_or(&Value::Null, |h| &h["bezierSources"]),
+                &saved["bezierSources"],
+            )
+        })
+        .filter(|(a, b)| a != b);
     let contexts =
         context_map(&base).ok_or_else(|| refuse("the baseline is no Forma export".into()))?;
     let axes = header(&base)
@@ -278,6 +288,29 @@ fn reimport_within(
         if !in_base(name) {
             return refuse("", "not in the export it came from: a new token is added to the design, not by re-import");
         }
+        // Reconstruct the value this file started with before testing
+        // for changes. A tool can leave the loss marker in either mode.
+        let curve = curves.and_then(|(incoming, saved)| {
+            let marked = |tokens: &Lasts, css: &str| {
+                contexts.iter().any(|(c, ..)| {
+                    tokens
+                        .get(c.as_str())
+                        .and_then(|all| all.get(name.as_str()))
+                        .is_some_and(|t| t["$extensions"]["exact"]["lossy"] == css)
+                })
+            };
+            let linear = || json!(crate::export_kinds::LINEAR);
+            match (incoming[name].as_str(), saved[name].as_str()) {
+                (None, Some(css)) if file.is_some() || marked(&their, css) => Some(linear()),
+                (Some(css), None)
+                    if marked(&our, css) && same(value(&our, &first, name)?, &linear()) =>
+                {
+                    Some(json!(crate::export_kinds::bezier(css)?))
+                }
+                _ => None,
+            }
+        });
+        let original = |c: &str| curve.as_ref().or_else(|| value(&our, c, name));
         let mut missing_count = 0usize;
         let mut first_missing: Option<&str> = None;
         let mut any_changed = false;
@@ -289,7 +322,7 @@ fn reimport_within(
                     first_missing = Some(c.as_str());
                 }
             } else if !any_changed {
-                let ov = value(&our, c, name);
+                let ov = original(c);
                 if !matches!((tv, ov), (Some(a), Some(b)) if same(a, b)) {
                     any_changed = true;
                 }
@@ -315,7 +348,7 @@ fn reimport_within(
         let moved: std::collections::HashSet<&str> = contexts
             .iter()
             .map(|(c, ..)| c.as_str())
-            .filter(|c| !matches!((value(&their, c, name), value(&our, c, name)), (Some(a), Some(b)) if same(a, b)))
+            .filter(|c| !matches!((value(&their, c, name), original(c)), (Some(a), Some(b)) if same(a, b)))
             .collect();
         let changed = |context: &str| moved.contains(context);
         // The design's own spelling: exactly, or a role's row in any case.
@@ -500,6 +533,7 @@ fn reimport_within(
             }
         }
         let mut narrow: Vec<&Modes> = Vec::new();
+        let mut changed_lights = Vec::new();
         for (b, members) in &branches {
             if why.is_some() {
                 break;
@@ -532,17 +566,27 @@ fn reimport_within(
             };
             match (side_new(false), side_new(true)) {
                 (Ok(l), Ok(d)) => {
+                    if let Some(light) = &l {
+                        changed_lights.push((*b, light.clone()));
+                    }
                     let source = text_of(*b);
-                    let kept = |dark: bool| {
-                        sides_of(&source).map_or(source.clone(), |p| p[usize::from(dark)].clone())
+                    let pair = sides_of(&source);
+                    let was_single = pair.is_none();
+                    let [old_light, old_dark] = pair.unwrap_or_else(|| [source.clone(), source]);
+                    let l = l.unwrap_or(old_light);
+                    let d = d.unwrap_or(old_dark);
+                    // Under scheme=dark a single colour inherits its light side.
+                    // A pair must still follow a light edit in the same import.
+                    let single = if members.iter().all(|(_, dark, _)| *dark) {
+                        was_single
+                    } else {
+                        l == d
                     };
-                    let l = l.unwrap_or_else(|| kept(false));
-                    let d = d.unwrap_or_else(|| kept(true));
                     token_ops.push(Op::SetToken {
                         name: written.clone(),
                         when: b.map_or(Vec::new(), |w| decl.whens[w].conds.clone()),
-                        value: if l == d {
-                            l
+                        value: if single {
+                            d
                         } else {
                             format!("light-dark({l}, {d})")
                         },
@@ -559,25 +603,8 @@ fn reimport_within(
                 }
             }
         }
-        // A `when` naming an axis under scheme=dark keeps the light side of
-        // the line its tuples show light from: when that line's light moved,
-        // its own light follows.
-        let moved: Vec<(Option<usize>, String)> = token_ops
-            .iter()
-            .filter_map(|op| match op {
-                Op::SetToken { when, value, .. } => {
-                    let b = if when.is_empty() {
-                        None
-                    } else {
-                        decl.whens.iter().position(|w| &w.conds == when)
-                    };
-                    let light = sides_of(value).map_or(value.clone(), |p| p[0].clone());
-                    Some((b, light))
-                }
-                _ => None,
-            })
-            .collect();
-        for (w, line_w) in decl.whens.iter().enumerate() {
+        // An explicit light side under scheme=dark must follow its base.
+        for line_w in &decl.whens {
             if !line_w
                 .conds
                 .iter()
@@ -594,25 +621,30 @@ fn reimport_within(
                 continue;
             };
             let base_branch = branch(decl, &under, modes, false);
-            let own = text_of(Some(w));
-            let Some((_, light)) = moved.iter().find(|(b, l)| {
-                *b == base_branch && sides_of(&own).map_or(own.clone(), |p| p[0].clone()) != *l
-            }) else {
+            let Some((_, light)) = changed_lights.iter().find(|(b, _)| *b == base_branch) else {
                 continue;
             };
-            let dark = sides_of(&own).map_or(own.clone(), |p| p[1].clone());
-            match token_ops
-                .iter_mut()
-                .find(|op| matches!(op, Op::SetToken { when, .. } if *when == line_w.conds))
-            {
-                Some(Op::SetToken { value, .. }) => {
-                    let d = sides_of(value).map_or(value.clone(), |p| p[1].clone());
-                    *value = format!("light-dark({light}, {d})");
-                }
-                _ => token_ops.push(Op::SetToken {
+            let edit = token_ops.iter_mut().find_map(|op| match op {
+                Op::SetToken { when, value, .. } if *when == line_w.conds => Some(value),
+                _ => None,
+            });
+            let source = edit
+                .as_deref()
+                .map_or(line_w.value.value.trim(), String::as_str);
+            let dark = match sides_of(source) {
+                Some([old, _]) if old == *light => continue,
+                Some([_, dark]) => dark,
+                None if read_css(source).is_some() => continue,
+                // A reference can resolve to a pair. Keep it as the dark side.
+                None => source.to_string(),
+            };
+            let value = format!("light-dark({light}, {dark})");
+            match edit {
+                Some(edited) => *edited = value,
+                None => token_ops.push(Op::SetToken {
                     name: written.clone(),
                     when: line_w.conds.clone(),
-                    value: format!("light-dark({light}, {dark})"),
+                    value,
                     at: None,
                     comment: None,
                 }),

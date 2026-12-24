@@ -545,6 +545,50 @@ fn compile_call(
     if name == "formatId" && !l.fns.contains_key(name) {
         return crate::tagged_enums::compile_format_id(l, asm, args, span, scope, locals);
     }
+    if name == "splitCollapsed" && !l.fns.contains_key(name) {
+        let [_, Expr::Str(route, _)] = args else {
+            return err(
+                "type-argument",
+                "splitCollapsed needs a literal split name",
+                span,
+            );
+        };
+        // Share a synchronous source across components and visits. The reader is
+        // qualified by its record shape even when a host loads a plan directly.
+        let Some(&index) = l.types.shapes.route_splits.get(route) else {
+            return err(
+                "type-argument",
+                "splitCollapsed needs a declared split",
+                span,
+            );
+        };
+        if let Some(sites) = &mut l.sites {
+            sites.split_read.get_or_insert(span);
+        }
+        let name = format!("{}:{index}", exact_plan::Plan::SPLIT_READ);
+        let plan = l.b.plan();
+        let existing = plan.resources.iter().position(|r| plan.str(r.name) == name);
+        let id = if let Some(i) = existing {
+            exact_plan::ResourcesId(i as u32)
+        } else {
+            let has_source = plan
+                .sources
+                .iter()
+                .any(|s| plan.str(s.name) == "exactViewport");
+            let boolean = l.ty_id(&Ty::Bool)?;
+            let ty = l.b.record(
+                exact_plan::Plan::SPLIT_READ,
+                &[(&index.to_string(), boolean)],
+            );
+            if !has_source {
+                l.b.source("exactViewport", &[], ty);
+            }
+            l.b.resource(&name, "exactViewport", &[], ty, None)
+        };
+        asm.load_resource(id);
+        asm.field(0);
+        return Ok(Ty::Bool);
+    }
     if name == "path" && !l.fns.contains_key(name) {
         return l.compile_path(asm, args, span, scope, locals);
     }
@@ -643,7 +687,7 @@ fn compile_call(
         };
         return Ok(Ty::Bool);
     }
-    if contract_types::records::is_record_call(name, &l.types.shapes) {
+    if contract_types::records::builds_record(name, args, span, scope, &l.types.shapes) {
         return record(l, asm, name, args, scope, locals);
     }
     if let Some((f, shared)) = l.fns.get(name).copied() {

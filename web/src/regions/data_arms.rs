@@ -229,7 +229,8 @@ pub(super) fn split(
             && uses.iter().all(|r| r == route)
             && a.statements[at].hoisted
             && at != turn
-            && members.split('+').all(|name| modules.contains_key(name))
+            && (plan.facts.route_options.client_shell
+                || members.split('+').all(|name| modules.contains_key(name)))
         {
             #[cfg(test)]
             if census.publication_work.keep_data_views
@@ -308,7 +309,11 @@ pub(super) fn split(
     }
     let blur = declares.contains_key("routeBlur");
     let fields = a.context_fields(&declares, &context);
-    let mut out = HEAD.to_owned();
+    let mut out = if plan.facts.route_options.client_shell {
+        "function regionLibrary(regionModule,$c){".to_owned()
+    } else {
+        HEAD.to_owned()
+    };
     for (i, s) in a.statements.iter().enumerate() {
         if let Some(route) = stubs.get(&i) {
             out.push_str(&format!(

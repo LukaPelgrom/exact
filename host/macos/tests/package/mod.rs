@@ -1331,3 +1331,85 @@ fn probe_submits_a_field_without_a_scroll_view() {
         assert!(probe_texts(&probe).contains(&"Count 2"), "{name} {probe}");
     }
 }
+
+#[test]
+#[ignore = "builds and launches a localized development app"]
+fn development_window_uses_the_device_language_and_hour_cycle() {
+    localized_window("", "")
+}
+
+#[test]
+#[ignore = "builds and launches a localized collection app"]
+fn collection_window_uses_the_device_language_and_hour_cycle() {
+    localized_window(
+        r#"type Note = { id: string }
+collection notes: Note key id origin:
+  order (id)
+"#,
+        r#"      list virtualized=true height=240 estimated-item-height=48:
+        for n in notes:
+          row height=48:
+            text n.id
+"#,
+    )
+}
+
+fn localized_window(declarations: &str, list: &str) {
+    let dir = tempfile::tempdir().unwrap();
+    let app = dir.path().join("app");
+    let strings = app.join("strings");
+    fs::create_dir_all(&strings).unwrap();
+    fs::write(strings.join("en.json"), r#"{"label":"Title"}"#).unwrap();
+    fs::write(strings.join("de.json"), r#"{"label":"Titel"}"#).unwrap();
+    fs::copy(
+        workspace_root().join("apps/notes/fixtures/local/app.json"),
+        app.join("app.json"),
+    )
+    .unwrap();
+    let source = r#"component App:
+  state initial = t("label")
+  action english:
+    setLocale("en")
+  action restore:
+    setLocale("")
+  view:
+    column:
+      text initial
+      text t("label")
+      text formatTime(46800000, 0, "short")
+      button "English" press=english testId="english"
+      button "System" press=restore testId="restore"
+"#;
+    fs::write(
+        app.join("app.contract"),
+        format!("{declarations}{source}{list}"),
+    )
+    .unwrap();
+    let host =
+        exact_macos::build::build_or_stamp_dev_host(&app, &dir.path().join("cache")).unwrap();
+    for (script, label) in [
+        ("press:english", "Title"),
+        ("press:english;press:restore", "Titel"),
+    ] {
+        let report = dir.path().join("probe.json");
+        let mut cmd = Command::new(&host.executable);
+        cmd.args([
+            "-AppleLanguages",
+            "(de-AT)",
+            "-AppleLocale",
+            "en_US@hours=h23",
+            "--exact-background",
+            "--exact-script",
+            script,
+            "--exact-exit-after-probe",
+            "--exact-probe",
+        ])
+        .arg(&report)
+        .arg("--exact-origin-dir")
+        .arg(dir.path().join("data"));
+        assert!(run_probe_command(&host.executable, &mut cmd).success());
+        let probe = serde_json::from_slice(&fs::read(report).unwrap()).unwrap();
+        let texts = probe_texts(&probe);
+        assert!(texts.starts_with(&["Titel", label, "13:00"]), "{texts:?}");
+    }
+}

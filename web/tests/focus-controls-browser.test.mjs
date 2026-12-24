@@ -117,7 +117,7 @@ async function publish(mode, source, exact = publisher, {fragment, refused, insp
   return product;
 }
 
-async function page(mode, source, run, {seed = html => html, cold = false, path = '/', onRequest, exact} = {}) {
+async function page(mode, source, run, {seed = html => html, cold = false, path = '/', file: published, onRequest, exact} = {}) {
   const product = typeof source === 'string' ? await publish(mode, source, exact) : source;
   const server = Bun.serve({hostname:'127.0.0.1',port:0, fetch(request) {
     const path = new URL(request.url).pathname;
@@ -125,7 +125,7 @@ async function page(mode, source, run, {seed = html => html, cold = false, path 
     if (response) return response;
     if (path === '/favicon.ico') return new Response(null, {status:204});
     if (!path.endsWith('.js') && !path.endsWith('.json')) {
-      const file = path === '/' ? product.html : readFileSync(resolve(product.output, '.' + path, 'index.html'), 'utf8');
+      const file = path === '/' ? product.html : readFileSync(resolve(product.output, published ?? `.${path}/index.html`), 'utf8');
       const html = cold ? file.replace(/<script\b[^>]*>[\s\S]*?<\/script>/g, '') : seed(file);
       return new Response(html, {headers:{'content-type':'text/html'}});
     }

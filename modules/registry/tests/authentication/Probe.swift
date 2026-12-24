@@ -49,6 +49,11 @@ struct Probe {
     }
     let reply = try await run("ok")
     precondition(reply.query?.hasSuffix("&code=fixture") == true)
+    // The host adds state after the provider's query, as written.
+    let query =
+      "login_hint=user%2Btag%40example.com&nonce=q%2B%2Fw%3D%3D&raw=caf%E9&scope=openid+email&empty="
+    let kept = try await run("query?" + query)
+    precondition(kept.query?.hasSuffix("&code=fixture") == true)
     for invalid in ["mismatch", "duplicate", "route", "slash", "fragment"] {
       do {
         _ = try await run(invalid)

@@ -283,6 +283,48 @@ fn ios_distinguishes_an_invalid_filter_from_an_unsupported_surface() {
 }
 
 #[test]
+fn ios_explains_where_to_put_a_blurred_box_margin() {
+    let source = "component App:\n  view:\n    column margin-top=5 filter=\"blur(3px)\"\n";
+    let out = run("exact check ios", &[("app.contract", source.as_bytes())]).0;
+    let error = finding(&out, "value.style.filter").unwrap();
+    assert!(error.message.contains("parent"), "{error:?}");
+}
+
+#[test]
+fn native_targets_report_each_unlinked_gap_at_its_authored_span() {
+    let source = r#"component App:
+  state n = 0
+  view:
+    column gap=(n == 0 ? "24px" : `calc(10vw + ${n}px)`):
+      row row-gap=`calc(10vw + ${n}px)`
+"#;
+    let repaired = source.replace("`calc(10vw + ${n}px)`", "`${n}px`");
+    for command in [
+        "exact check ios",
+        "exact check android",
+        "exact check macos",
+        "exact build ios --release --plan",
+        "exact build android --release --plan",
+    ] {
+        let errors = run(command, &[("app.contract", source.as_bytes())])
+            .0
+            .findings;
+        assert_eq!(errors.len(), 2, "{command}: {errors:?}");
+        for (error, name) in errors.iter().zip(["gap", "row-gap"]) {
+            assert!(error.message.contains(" for column-gap, row-gap.") || name == "row-gap");
+            let range = error.range.as_ref().unwrap();
+            assert_eq!(&source[range.start..range.end], name);
+            assert_eq!(error.actual.as_deref(), Some("style-binding.computed"));
+            assert!(error.expected.as_ref().unwrap().contains("pixel"));
+        }
+        if command.starts_with("exact check") {
+            let (outcome, ..) = run(command, &[("app.contract", repaired.as_bytes())]);
+            assert_eq!(outcome.exit_code, 0, "{command}");
+        }
+    }
+}
+
+#[test]
 fn ios_locates_a_refused_filter_and_accepts_the_suggested_blur() {
     let source = r#"component App:
   state query = " "
@@ -1161,6 +1203,29 @@ test "absent":
 }
 
 #[test]
+fn scroll_behavior_refusals_name_the_declaration_and_repair() {
+    let source = r#"component App:
+  view:
+    scroll height=100 scroll-behavior="smooth":
+      text "Today"
+"#;
+    for host in ["macos", "android"] {
+        let (report, _) = run(
+            &format!("exact check {host}"),
+            &[("app.contract", source.as_bytes())],
+        );
+        let error = finding(&report, "style.scroll_behavior").unwrap();
+        let range = error.range.as_ref().unwrap();
+        assert_eq!(&source[range.start..range.end], "scroll-behavior");
+        assert!(error
+            .expected
+            .as_deref()
+            .unwrap()
+            .contains("Omit `scroll-behavior`"));
+    }
+}
+
+#[test]
 fn source_link_returns_a_browser_result_on_supported_hosts() {
     let entry =
         include_bytes!("../../../modules/packages/in-app-browser/tests/reader/app.contract");
@@ -1237,4 +1302,75 @@ fn compositionend_requires_an_editor_with_a_commit_signal() {
             );
         }
     }
+}
+
+#[test]
+fn markdown_block_moves_need_a_web_entry() {
+    let source = br#"component App:
+  state body = "top\n\nbottom"
+  action up:
+    format("draft", "moveBlockUp")
+  action down:
+    format("draft", "moveBlockDown")
+  view:
+    column:
+      textarea id="draft" aria-label="Draft" markup="markdown" bind=body
+      button "Up" press=up
+      button "Down" press=down
+"#;
+    let files = [("app.contract", &source[..])];
+    for host in ["ios", "macos", "android", "linux"] {
+        let (out, _) = run(&format!("exact check {host}"), &files);
+        let key = "command.format";
+        assert_eq!(out.findings.len(), 1, "{host} {:?}", out.findings);
+        assert_eq!(
+            finding_sites(&out, key),
+            [("app.contract", 4), ("app.contract", 6)],
+            "{host} {:?}",
+            out.findings
+        );
+        let hint = finding(&out, key).unwrap().expected.as_deref().unwrap();
+        assert!(hint.contains("web") && hint.contains("Remove"));
+    }
+}
+
+#[test]
+fn markdown_format_keeps_other_linux_refusals() {
+    let source = r#"component App:
+  action apply:
+    format("draft", "bold")
+  view:
+    column wakelock="screen":
+      textarea id="draft" aria-label="Draft" markup="markdown"
+      button "Bold" press=apply
+"#;
+    let manifest = br#"{"app":{"id":"dev.exact.editor","name":"Editor"}}"#;
+    let check = |app: &str| {
+        let files = [
+            ("app.contract", app.as_bytes()),
+            ("app.json", &manifest[..]),
+        ];
+        run("exact check linux", &files).0
+    };
+    let out = check(source);
+    let key = "command.format";
+    assert_eq!(finding_sites(&out, key), [("app.contract", 3)]);
+    let hint = finding(&out, key).unwrap().expected.as_deref().unwrap();
+    assert!(
+        hint.contains("web") && !hint.contains("moveBlock"),
+        "{hint}"
+    );
+    assert!(
+        out.findings
+            .iter()
+            .any(|f| f.message.contains("prop.wakelock")),
+        "{out:?}"
+    );
+
+    let origin = include_str!("../../../contract/corpus/origin-collection.contract")
+        .replace("    draft = v", r#"    format("draft", "moveBlockUp")"#);
+    let out = check(&origin);
+    let range = finding(&out, key).unwrap().range.as_ref().unwrap();
+    assert_eq!(&origin[range.start..range.end], "format");
+    assert_eq!(out.findings.len(), 1);
 }

@@ -58,8 +58,10 @@ fn uikit_blurs_standalone_text_and_refuses_other_filter_surfaces() {
 fn a_product_checks_filter_surfaces_only_with_styles_or_host_controls() {
     use exact_core_plan::{native_tables::NativeTables, StyleColumn, CONTROLS};
 
-    let plan =
-        contract::compile("component App:\n  view:\n    view filter=\"blur(2px)\"\n").unwrap();
+    let plan = contract::compile(
+        "component App:\n  view:\n    view filter=\"blur(2px)\":\n      text \"Child\"\n",
+    )
+    .unwrap();
     let mut links = exact_core_link::dynamic(StyleColumn::Ios);
     links.native = Some(&NativeTables::UIKIT_TEST);
     links.property_mask &= !CONTROLS;
@@ -878,4 +880,35 @@ fn foreground_blur_preserves_passive_label_styles() {
     assert!(emit(r#"user-select="text""#)
         .unwrap_err()
         .contains("value.style.filter"));
+}
+
+#[test]
+fn uikit_blurs_a_static_decorative_fill() {
+    let emit = |extra: &str| {
+        let source = format!(
+            r#"component App:
+  view:
+    column:
+      column width=30 height=30 filter="blur(10px)"{extra}
+      textarea outline="none" aria-label="Note"
+"#
+        );
+        let plan = contract::compile(&source).unwrap();
+        exact_core_link::emit_uikit(&plan, false, false, true, false)
+    };
+    for extra in [
+        "",
+        r##" background-color="#ff0000" border-radius=15"##,
+        r#" testId="halo" aria-hidden=true"#,
+    ] {
+        assert!(emit(extra).unwrap().contains("PaintOp::foreground_blur("));
+    }
+    for extra in [
+        ":\n        text \"Child\"",
+        " border-width=1",
+        " border-top-left-radius=5",
+        r#" border-radius="50%""#,
+    ] {
+        assert!(emit(extra).unwrap_err().contains("value.style.filter"));
+    }
 }

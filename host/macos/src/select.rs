@@ -50,9 +50,11 @@ macro_rules! selection_flags {
             pub image_events: exact_apple_tool::build::ImageEvents,
             pub route_heights: Vec<(u32, String)>,
             pub reader_loads: Vec<usize>,
+            pub reader_navigations: Vec<usize>,
             pub reader_messages: Vec<usize>,
             pub reader_closes: Vec<usize>,
             pub launch: Vec<String>,
+            pub tooltip_delays: [Option<u16>; 2],
             pub(crate) world_selector: String,
             pub captured: Option<CapturedInputs>,
             $(pub $flag: bool,)*
@@ -95,10 +97,12 @@ macro_rules! selection_flags {
                     },
                     $($($flag: $predicate,)?)*
                     reader_loads: crate::reader::listeners($plan, Load),
+                    reader_navigations: crate::reader::listeners($plan, Navigate),
                     reader_messages: crate::reader::listeners($plan, Message),
                     reader_closes: crate::reader::listeners($plan, Close),
                     worker_font_weights: worker_font_weights($plan),
                     launch: $config.launch.clone(),
+                    tooltip_delays: $config.tooltip_delays,
                     world_selector: exact_apple_tool::build::world_surface_selector($plan, "world"),
                     ..Self::default()
                 };
@@ -142,8 +146,10 @@ macro_rules! selection_flags {
                 add("captured_shown", self.captured.is_some_and(|c| c.shown));
                 add("store", mac_store.is_some() || mac_store_package.is_some() || !mac_store_sources.is_empty());
                 add("launch", !self.launch.is_empty());
+                add("tooltip_delays", self.archive_plan.interest && self.tooltip_delays != [None; 2]);
                 add("route_heights", !self.route_heights.is_empty());
-                add("reader", !self.reader_loads.is_empty() || !self.reader_messages.is_empty() || !self.reader_closes.is_empty());
+                add("reader", !self.reader_loads.is_empty() || !self.reader_navigations.is_empty()
+                    || !self.reader_messages.is_empty() || !self.reader_closes.is_empty());
                 flags
             }
         }
@@ -162,9 +168,12 @@ selection_flags! {
         debug_info: false from release,
         appkit_host: true from true,
         mac_reader: false,
+        reader_links: false [shown] derived(!base.reader_navigations.is_empty()),
         mac_table: false,
+        mac_type_select: false [hint] from selection::native_property(plan, &[PropId::TypeSelect]),
         selection_events: true,
         composition: false,
+        field_length: false,
         mac_replacements: false,
         mac_text_export: false [shown] from exact_core_plan::text_export_required(plan),
         mac_export_check: false derived(base.archive_plan.mac_text_export
@@ -190,6 +199,7 @@ selection_flags! {
         shortcut_rows: false,
         button_hints: false,
         invokers: true,
+        interest: true [input] from selection::native_property(plan, &[PropId::Interestfor]),
         arrangement: false,
         hatches: false,
         key_routes: false,
@@ -202,7 +212,8 @@ selection_flags! {
         select_control: true from exact_core_link::plan_uses_select(plan),
         switch_control: false,
         grouped_rows: false,
-        wall_clock: true from selection::reads_wall_clock(plan),
+        localized: false from plan.locale.is_some(),
+        wall_clock: true from plan.locale.is_some() || selection::reads_wall_clock(plan),
         bundle_version: false from exact_core_plan::host_facts::reads_bundle_version(plan),
         button_metrics: false,
         sheet_return: false,
@@ -318,6 +329,7 @@ selection_flags! {
         nav_chrome: true [hint] => "macosHasNavChrome" from selection::navigation_chrome(plan),
         navigation_scroll: true,
         hidden_bars: true from selection::hidden_bars(plan),
+        header_subtitle: true from selection::header_subtitle(plan),
         header_search: true derived(base.nav_chrome && base.field && selection::header_search(plan)),
         hrefs: true [shown] => "macosHasHrefs" from selection::hrefs(plan),
         drag_links: true from selection::drag_links(plan),
@@ -326,6 +338,7 @@ selection_flags! {
         material: true [hint] => "macosHasMaterial" from exact_core_link::plan_uses_material(plan)
             || exact_core_link::plan_uses_glass_button(plan),
         button_face: true [hint] from exact_core_link::plan_uses_button_face(plan),
+        button_accent: true derived(base.button_face && uses_accent_button(plan)),
         box_shadow: true [hint] from exact_core_link::plan_uses_box_shadow(plan),
         gradient: true from exact_core_link::plan_uses_gradient(plan),
         text_selection: true from exact_core_plan::uses_text_selection(plan),
@@ -353,6 +366,7 @@ selection_flags! {
         worlds: false,
         origin: false => "macosUsesOrigin",
         workspace: true from config.workspace.is_some(),
+        workspace_activation: false [shown],
         styled_measure: true,
         tier2: false from selection::needs_tier2_text(plan),
     }
@@ -446,6 +460,20 @@ fn has_style(plan: &Plan, id: StyleId) -> bool {
     plan.bindings.iter().any(|b| b.is_style(id))
 }
 
+fn uses_accent_button(plan: &Plan) -> bool {
+    plan.bindings
+        .iter()
+        .filter(|b| b.is_prop(PropId::ButtonStyle))
+        .any(|b| {
+            let mut accent = false;
+            let closed = exact_core_plan::closed_words(plan, &b, |name| {
+                accent |= exact_schema::button_style(name)
+                    .is_some_and(|style| style.macos.trim_start_matches('~') == "push-accent");
+            });
+            accent || !closed
+        })
+}
+
 pub(crate) fn select_with_modules(
     plan: &Plan,
     config: &MacosAppConfig,
@@ -459,7 +487,11 @@ pub(crate) fn select_with_modules(
     let context_popover = has_prop(PropId::ContextPopover);
     use exact_plan::EventKind::*;
     s.context_menus = context_popover || handles(plan, &[Contextmenu]);
-    s.dialogs = selection::alerts(plan) || s.dialog_commands || s.toggle_events || context_popover;
+    s.dialogs = selection::alerts(plan)
+        || s.dialog_commands
+        || s.toggle_events
+        || context_popover
+        || s.archive_plan.interest;
     s.dialog_sheets = s.dialogs && selection::dialog_sheet(plan);
     s.prompt_fields = s.dialogs && s.field && selection::prompt_fields(plan);
     (s.layout_transitions, s.transitions, s.transform) = selection::appkit::motion(plan);
@@ -495,6 +527,9 @@ pub(crate) fn select_with_modules(
     s.document_selection = s.text_selection
         && (s.range_frame || command("removeAllRanges") || listens(NodeType::Text));
     let selection_input = s.field_selection || s.document_selection;
+    s.workspace_columns = config.workspace_columns(plan).unwrap_or_default();
+    s.archive_plan.mac_table = !s.workspace_columns.is_empty();
+    s.workspace_activation = s.archive_plan.mac_table && handles(plan, &[Dblclick]);
     let needs = s.requirements();
     let shown = selection_input || needs.shown || needs.input;
     s.native_events = shown;
@@ -504,6 +539,8 @@ pub(crate) fn select_with_modules(
         || s.image_events.any()
         || selection::shared_native_hints(plan)
         || node_has(plan, NodeType::TextInput, PropId::Type);
+    // The minimal engine leaves the header in the page.
+    s.header_subtitle &= s.native_hints;
 
     s.captured =
         CapturedInputs::for_plan(plan, s.clock || s.dialog_commands, s.scroll, false, shown);
@@ -574,8 +611,6 @@ pub(crate) fn select_with_modules(
                     matches!(name, "focus" | "blur" | "setRangeText")
                 })));
     s.archive_plan.mac_replacements = s.worker_engine && s.replace_text;
-    s.workspace_columns = config.workspace_columns(plan).unwrap_or_default();
-    s.archive_plan.mac_table = !s.workspace_columns.is_empty();
     s.archive_plan.mac_reader = s.worker_engine && s.webview;
 
     s.opening_cover = s.worker_engine

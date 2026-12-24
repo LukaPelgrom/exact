@@ -140,6 +140,7 @@ test('preview publication checks origin and sandbox before emitting a page', () 
       ['src="https://preview.example/"', undefined, 'literal sandbox'],
       ['src="https://preview.example/" sandbox="allow-top-navigation"', undefined, 'sandbox tokens'],
       ['src=url sandbox="allow-scripts" message=ready', {origin}, 'readiness messages need'],
+      ['src=url sandbox="" navigate=went', {origin}, 'Remove `navigate=`'],
       ['src="https://other.example/" sandbox=""', {origin}, 'origin declared'],
       ['src=url sandbox=""', {origin:origin + '/path'}, 'canonical HTTPS'],
       ['src=url sandbox=""', {origin, ...list}, 'manifest'],
@@ -171,6 +172,8 @@ test('preview publication checks origin and sandbox before emitting a page', () 
   state value = ""
   action ready(payload: string):
     value = payload
+  action went(e: FrameNavigation):
+    value = e.destination
   view:
     ${tag} ${attrs}
 `);

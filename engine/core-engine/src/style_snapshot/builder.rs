@@ -155,6 +155,11 @@ impl<'a> Builder<'a> {
         let items = self.index.children(parent, arm);
         out.reserve(items.len());
         for &item in items {
+            let scope = self
+                .eval
+                .failure_reads
+                .as_ref()
+                .map(|r| (r, r.begin(), out.len()));
             match item.unpack() {
                 Site::Node(id) => out.push(self.emit_node(NodesId(id), tuple, use_id)),
                 Site::Branch(id) => self.emit_region(RegionsId(id), tuple, use_id, out),
@@ -184,7 +189,8 @@ impl<'a> Builder<'a> {
                     self.pop_frame();
                 }
                 Site::Slot(id) => {
-                    let def = self.plan.component_slots[id as usize].def;
+                    let slot = ComponentSlotsId(id);
+                    let def = self.plan.component_slot(slot).def;
                     let Some(pos) = self.slot_links.iter().rposition(|l| l.0 == def) else {
                         continue;
                     };
@@ -193,6 +199,8 @@ impl<'a> Builder<'a> {
                     };
                     let (mut saved_frames, caller_use) =
                         (self.slot_links[pos].2.clone(), self.slot_links[pos].3);
+                    let shown = Rc::from(&self.frames[saved_frames.len()..]);
+                    saved_frames.push(Rc::new(DevFrame::new(FrameKind::Fill { slot, shown })));
                     let saved_cached = self.frames_cached.take();
                     let tail = self.slot_links.split_off(pos);
                     std::mem::swap(&mut self.frames, &mut saved_frames);
@@ -201,6 +209,9 @@ impl<'a> Builder<'a> {
                     self.frames_cached = saved_cached;
                     self.slot_links.extend(tail);
                 }
+            }
+            if let Some((reads, start, first)) = scope {
+                reads.finish(start, &out[first..]);
             }
         }
     }

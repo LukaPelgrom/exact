@@ -2474,6 +2474,7 @@
         ],
         ["scroll_margin_top", "f32"],
         ["scroll_margin_bottom", "f32"],
+        ["max_length_plus_one", "u32", {"optional": "field_length"}],
         [
           "placeholder",
           "str"
@@ -2588,6 +2589,16 @@
       "name": "Invocation",
       "rows": "invocations",
       "feature": "native",
+      "interest_commands": [0, 6],
+      "interest_fields": [
+        [
+          "interest",
+          "u32"
+        ]
+      ],
+      "rules": {
+        "interest": "The optional AppKit field names a mounted tooltip. Zero means none. Command zero leaves activation to the control."
+      },
       "presented": true,
       "key": [
         "node"
@@ -4385,7 +4396,14 @@
           "i64"
         ]
       ],
+      "type_select_fields": [
+        [
+          "type_select",
+          "str"
+        ]
+      ],
       "rules": {
+        "type_select": "The macOS workspace table uses this string for keyboard selection independently of cell text and accessible names.",
         "flags": "Bit 0 marks an explicit Tab rank, including zero. Bit 1 retains focus on a click. Bits 2 and 3 govern Return on descendants, with 0 for inheritance, 1 for platform handling and 2 for activation as with Space. Bit 4 marks a field with a `paste` handler."
       }
     },
@@ -4713,7 +4731,7 @@
           "u32",
           [
             1,
-            3
+            6
           ]
         ],
         [
@@ -4732,7 +4750,7 @@
         "android": "Nothing"
       },
       "rules": {
-        "axes": "bit 0 scrollLeft, bit 1 scrollTop. Apply changed axes once after layout."
+        "axes": "1 left, 2 top, 3 both. Add 3 for smooth UIKit updates. Apply changed axes once after layout."
       }
     },
     {
@@ -6004,6 +6022,7 @@
     "scrollLeft",
     "scrollTop",
     "placeholder",
+    "maxlength",
     "autocapitalize",
     "autocomplete",
     "autocorrect",

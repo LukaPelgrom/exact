@@ -1462,3 +1462,29 @@ component App:
         assert_eq!(publish().unwrap_err()[0].id, expected, "{href}");
     }
 }
+
+#[test]
+fn field_defaults_match_inline_and_file_backed_records() {
+    let app = TempApp::new("field-defaults");
+    let entry = app.write(
+        "app.contract",
+        r#"type Row = { pinned: bool? = true, count: number = -1.5, label: string = "ok" }
+type Group = { rows: Row[] }
+data group: Group from "./group.json"
+data inline: Row[] = [Row(), Row(pinned=none, count=0, label="")]
+assert group.rows === inline
+component App:
+  view:
+    text "ready"
+"#,
+    );
+    app.write(
+        "group.json",
+        r#"{"rows":[{},{"pinned":null,"count":0,"label":""}]}"#,
+    );
+    contract::compile_path(&entry).unwrap();
+    app.write("group.json", r#"{"rows":[{"count":null}]}"#);
+    let error = contract::compile_path(&entry).unwrap_err();
+    assert_eq!(error.id, "data-type-mismatch");
+    assert!(error.message.contains("/rows/0/count"), "{error}");
+}

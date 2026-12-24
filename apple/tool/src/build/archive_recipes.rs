@@ -65,6 +65,14 @@ fn push_rustflags(args: &mut Vec<String>, flags: &[&str]) {
     }
 }
 
+fn session_readers(field_defaults: bool) -> Vec<&'static str> {
+    cfgs([
+        (true, "exact_literal_timers"),
+        (!field_defaults, "exact_no_field_defaults"),
+    ])
+    .collect()
+}
+
 #[cfg(any(unix, test))]
 fn archive_recipes(simulator: bool) -> Vec<Vec<String>> {
     let mut recipes = Vec::new();
@@ -89,7 +97,7 @@ fn archive_recipes(simulator: bool) -> Vec<Vec<String>> {
             } else {
                 push_rustflags(&mut args, &flags);
             }
-            push_rustflags(&mut args, &["--cfg", "exact_literal_timers"]);
+            push_rustflags(&mut args, &session_readers(false));
             push_rustflags(&mut args, release_size_flags(target, false));
             recipes.push(args);
         }

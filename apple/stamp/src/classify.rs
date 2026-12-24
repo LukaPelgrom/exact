@@ -679,6 +679,13 @@ pub fn unlinked_list_placement(plan: &Plan) -> Option<(&'static str, &'static st
     ))
 }
 
+pub fn unlinked_split_reader(plan: &Plan) -> Option<(&'static str, &'static str)> {
+    plan.reads_split().then_some((
+        "splitCollapsed",
+        "To use splitCollapsed, build a standalone UIKit app with the split presenter.",
+    ))
+}
+
 pub fn unlinked_audio(plan: &Plan) -> Option<(&'static str, &'static str)> {
     exact_core_plan::native_tables::uses_audio(plan).then_some((
         "node.Audio",
@@ -774,6 +781,7 @@ fn classify_plan(
         ("delivery_check_unlinked", unlinked_delivery(plan)),
         ("audio_unlinked", unlinked_audio(plan)),
         ("list_placement_unlinked", unlinked_list_placement(plan)),
+        ("split_reader_unlinked", unlinked_split_reader(plan)),
         ("orientationlock_unlinked", unlinked_orientationlock(plan)),
         ("wakelock_unlinked", unlinked_wakelock(plan)),
     ] {
@@ -927,11 +935,7 @@ fn classify_plan(
         push(reasons, "uikit_style_unsupported", detail, Some(path), None);
     }
     let column = template.parse_style_column()?;
-    let links = if template.has_image_reader() {
-        exact_core_link::dynamic_images(column)
-    } else {
-        exact_core_link::dynamic(column)
-    };
+    let links = exact_core_link::dynamic_window(column, template.has_image_reader());
     // Only UIKit style values apply to the resident simulator's own engine.
     let relevant = |key: &str| core || key.starts_with("value.style.");
     let mut style_sites = BTreeSet::new();
@@ -1157,8 +1161,7 @@ pub fn uikit_node_style<'p, 'plan>(
             || (exact_core_plan::selection_binding(plan, binding)
                 && exact_core_plan::selectable_text::<{ u32::MAX }>(plan, site))
             || (exact_core_plan::visibility::declaration(binding)
-                && leaf(site)
-                && opt_outs.hidden_label(&node))
+                && opt_outs.mounts.hidden_content(site, leaf))
             || (heading_only && has_heading(plan, &node));
         (name, carried)
     }

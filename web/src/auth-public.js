@@ -5,6 +5,11 @@ const publicOrigins = new Set([publicClient, ...publicClient.additionalClients].
 clientWorker.postMessage(publicClient);
 const clientFailed = new AbortController();
 clientWorker.onerror = () => clientFailed.abort();
+clientWorker.onmessage = ({data}) => {
+  if (data.expired === accountLogin) accountFenceTurn();
+  // Expiry can overtake a pending session read on its separate message port.
+  if (accountLogin === null) accountAsk();
+};
 function publicSend(request, options) {
   return new Promise((resolve, reject) => {
     const popup = request.change === 'exactSignIn' ? window.open('about:blank', '_blank', 'popup') : null;

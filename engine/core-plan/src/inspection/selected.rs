@@ -114,8 +114,9 @@ pub(super) fn needs_node_check<const SELECT: u32>(
         #[cfg(any(not(exact_core_product), exact_vectors))]
         Some(Transform) => rule.is_some(),
         Some(
-            ControlSize | ClipRule | FieldSizing | Resize | BackgroundImage | TransformOrigin
-            | SymbolRendering | SymbolPalette | Rotate | RotateAxis | LayoutTransition,
+            ControlSize | ClipRule | ScrollBehavior | FieldSizing | Resize | BackgroundImage
+            | TransformOrigin | SymbolRendering | SymbolPalette | Rotate | RotateAxis
+            | LayoutTransition,
         ) => true,
         Some(OverflowX | GridTemplateColumns | Display) => SELECT & BOUND_STYLE != 0 && computed,
         _ => {
@@ -125,4 +126,33 @@ pub(super) fn needs_node_check<const SELECT: u32>(
                 || (SELECT & HIDDEN_TEXT != 0 && visibility::declaration(b))
         }
     }
+}
+
+pub(super) fn style_refusal<const SELECT: u32>(
+    p: &Plan,
+    n: &exact_plan::NodesRow,
+    b: &exact_plan::BindingsRow,
+    supported: bool,
+) -> Option<&'static str> {
+    use crate::sites::BindingKey;
+    use vocab::{NodeType, StyleId};
+    if b.is_style(StyleId::ControlSize) && supported && !sites::control_sizing::<SELECT>(p, n, b) {
+        return Some("value.style.control_size");
+    }
+    if b.is_style(StyleId::ScrollBehavior)
+        && supported
+        && (n.node_type != NodeType::ScrollView as u8
+            || !matches!(b.direct_text(p), Some("auto" | "smooth")))
+    {
+        return Some("value.style.scroll_behavior");
+    }
+    if b.is_style(StyleId::ClipRule) {
+        let svg = n.node_type == NodeType::Svg as u8 || sites::svg_part(n);
+        let valid =
+            literal_value(p, b).is_some_and(|v| matches!(v.as_str(), Some("nonzero" | "evenodd")));
+        if !svg || !valid {
+            return Some("value.style.clip_rule");
+        }
+    }
+    None
 }

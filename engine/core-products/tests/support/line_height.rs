@@ -58,6 +58,40 @@ fn check<const N: usize>(mut engine: impl Engine, initial: Option<f32>, updates:
     }
 }
 
+/// A call in the condition leaves the choice open, but the source still writes each size.
+#[test]
+fn sizes_chosen_by_a_call_mount_and_change_with_the_press() {
+    const LINKS: Links = include!(concat!(env!("OUT_DIR"), "/called-size.with.rs"));
+    let plan = Plan::decode(include_bytes!(concat!(
+        env!("OUT_DIR"),
+        "/called-size.plan"
+    )))
+    .unwrap();
+    let sizes = [(20., 15.), (44., 30.)];
+    check(CoreEngine::new(&plan, 7, host()).unwrap(), Some(44.), sizes);
+    check(product!(plan, LINKS), Some(44.), sizes);
+}
+
+/// The condition keeps the theme name in state, which the product cannot read, out of the height.
+#[test]
+fn a_size_replaces_the_text_that_its_condition_tests() {
+    const LINKS: Links = include!(concat!(env!("OUT_DIR"), "/tested-size.with.rs"));
+    let plan = Plan::decode(include_bytes!(concat!(
+        env!("OUT_DIR"),
+        "/tested-size.plan"
+    )))
+    .unwrap();
+    check(product!(plan, LINKS), Some(20.), [(44., 15.)]);
+}
+
+/// The calculation that this app keeps for the web is outside the math table of a product.
+#[test]
+fn a_calculation_for_another_platform_leaves_the_other_styles_linked() {
+    const LINKS: Links = include!(concat!(env!("OUT_DIR"), "/web-size.with.rs"));
+    let plan = Plan::decode(include_bytes!(concat!(env!("OUT_DIR"), "/web-size.plan"))).unwrap();
+    check(product!(plan, LINKS), Some(20.), [(44., 15.)]);
+}
+
 #[test]
 fn pixel_line_height_mounts_without_other_style_tables() {
     const LINKS: Links = include!(concat!(env!("OUT_DIR"), "/mounted-leading.with.rs"));
@@ -412,16 +446,13 @@ fn live_line_height_keeps_linked_calculations_and_theme_tokens() {
                 );
             } else if i > 1 {
                 if generated && i == 5 {
-                    for id in ["broken", "go"] {
-                        let node = find(&mut engine, id);
-                        assert_eq!(engine.post(Event::Press { node }), Verdict::Queued);
-                        assert_eq!(engine.run(), Verdict::CommitRefused);
-                        drain_scene(&mut engine, &mut scene);
-                        for node in nodes {
-                            assert_eq!(scene.item(node).unwrap().node.height, 40.);
-                        }
+                    let node = find(&mut engine, "broken");
+                    assert_eq!(engine.post(Event::Press { node }), Verdict::Queued);
+                    assert_eq!(engine.run(), Verdict::CommitRefused);
+                    drain_scene(&mut engine, &mut scene);
+                    for node in nodes {
+                        assert_eq!(scene.item(node).unwrap().node.height, 40.);
                     }
-                    return;
                 }
                 let node = find(&mut engine, "go");
                 assert_eq!(engine.post(Event::Press { node }), Verdict::Queued);

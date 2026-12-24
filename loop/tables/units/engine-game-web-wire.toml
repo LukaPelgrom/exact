@@ -3,6 +3,10 @@ measured_ms = 274
 budget_ms = 600
 readings_ms = [274, 259, 272, 247, 206]
 
+builds = "The test reads files of the checkout and builds nothing."
+
+exclusive = ["build-directory"]
+
 gate = true
 
 paths = ["game/web/wire.mjs", "game/web/build.mjs", "game/web/tests/publication-wire.test.mjs", "game/web/tests/fixtures/publication-wire.json"]

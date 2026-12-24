@@ -37,7 +37,7 @@ pub(crate) fn cold_component_key(
     node: &SsrNode<'_>,
     site: exact_plan::NodesId,
 ) -> Option<exact_kernel_style::PropValue> {
-    use exact_core_engine::style_snapshot::SsrOccurrence::{Component, Row};
+    use exact_core_engine::style_snapshot::SsrOccurrence::{Component, Fill, Row};
     if plan.route_splits.is_empty()
         || node.props.str(PropId::NavigationKey).is_some()
         || crate::mode::parent(plan, &plan.node(site)).is_some()
@@ -56,6 +56,7 @@ pub(crate) fn cold_component_key(
                     .then(|| id.to_string().into());
             }
             Row(..) => return None,
+            Fill(..) => {}
         }
     }
     None

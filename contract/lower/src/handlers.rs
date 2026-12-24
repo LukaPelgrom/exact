@@ -50,7 +50,7 @@ impl Lowerer<'_> {
             );
         }
         if (matches!(event, "beforeinput" | "compositionend")
-            || event == "selectionchange" && !crate::tags::paragraph(tag))
+            || event == "selectionchange" && matches!(tag, "input" | "textarea"))
             && !contract_syntax::edits_text(control)
         {
             return err(

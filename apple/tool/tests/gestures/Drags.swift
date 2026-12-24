@@ -50,6 +50,45 @@ final class Observe: XCTestCase {
   /// Flicks to the next page and starts `drag` while the pager coasts. One recorded event holds
   /// both touches because XCTest waits for the app to settle between separate gestures.
   private func interrupt(_ frame: CGRect, with drag: CGVector) throws {
+    let start = CGPoint(x: frame.minX + frame.width * 0.95, y: frame.midY)
+    // Cross the page midpoint before the second touch stops the pager.
+    let flick = CGPoint(x: start.x - 320, y: start.y)
+    let stop = CGPoint(x: start.x + drag.dx, y: start.y + drag.dy)
+    try touches([[(start, 0), (flick, 0.1)], [(start, 0.15), (stop, 0.25)]])
+  }
+
+  func testTextAreaDismissal() throws {
+    let app = XCUIApplication(bundleIdentifier: "PRODUCT_IDENTIFIER")
+    app.launch()
+    defer { app.terminate() }
+    let editor = app.textViews.firstMatch
+    let keyboard = app.keyboards.firstMatch
+    XCTAssertTrue(editor.waitForExistence(timeout: 10))
+    for (lines, marker) in [(0, "7"), (48, "8")] {
+      editor.tap()
+      XCTAssertTrue(keyboard.waitForExistence(timeout: 10))
+      app.typeText(String(repeating: "1\n", count: lines) + marker)
+      let value = try XCTUnwrap(editor.value as? String)
+      XCTAssertEqual(value.filter { $0 == "\n" }.count, lines)
+      XCTAssertTrue(value.contains(marker))
+
+      let frame = keyboard.frame
+      let start = CGPoint(x: editor.frame.midX, y: frame.minY - 130)
+      let partial = CGPoint(x: start.x, y: frame.minY + frame.height * 0.42)
+      try touches([[(start, 0), (partial, 0.45), (start, 0.9)]])
+      XCTAssertTrue(keyboard.exists)
+      app.typeText("2")
+      XCTAssertEqual(
+        editor.value as? String, value.replacingOccurrences(of: marker, with: marker + "2"))
+
+      let end = CGPoint(x: start.x, y: frame.maxY - 14)
+      try touches([[(start, 0), (end, 0.45)]])
+      XCTAssertTrue(keyboard.waitForNonExistence(timeout: 5))
+      print("UIKIT FIELD dismissal lines=\(lines + 1)")
+    }
+  }
+
+  private func touches(_ paths: [[(CGPoint, Double)]]) throws {
     typealias Point = @convention(c) (AnyObject, Selector, CGPoint, Double) -> Unmanaged<AnyObject>
     typealias Move = @convention(c) (AnyObject, Selector, CGPoint, Double) -> Void
     typealias Lift = @convention(c) (AnyObject, Selector, Double) -> Void
@@ -65,18 +104,16 @@ final class Observe: XCTestCase {
     }
     let blank = try allocate("XCSynthesizedEventRecord")
     let (named, record) = try method(blank, "initWithName:interfaceOrientation:", Record.self)
-    let event = record(blank, named, "settling pager", 1).takeRetainedValue()
-    let start = CGPoint(x: frame.minX + frame.width * 0.95, y: frame.midY)
-    // XCTest fills in the points between a touch and its one move. The flick crosses most of the
-    // page, so the pager is past the midpoint when the second touch stops it.
-    for (travel, time) in [(CGVector(dx: -320, dy: 0), 0.0), (drag, 0.15)] {
+    let event = record(blank, named, "drag", 1).takeRetainedValue()
+    for points in paths {
+      let (start, time) = try XCTUnwrap(points.first)
       let raw = try allocate("XCPointerEventPath")
       let (touch, begin) = try method(raw, "initForTouchAtPoint:offset:", Point.self)
       let path = begin(raw, touch, start, time).takeRetainedValue()
       let (step, move) = try method(path, "moveToPoint:atOffset:", Move.self)
-      move(path, step, CGPoint(x: start.x + travel.dx, y: start.y + travel.dy), time + 0.1)
+      for (point, offset) in points.dropFirst() { move(path, step, point, offset) }
       let (end, lift) = try method(path, "liftUpAtOffset:", Lift.self)
-      lift(path, end, time + 0.1)
+      lift(path, end, try XCTUnwrap(points.last).1)
       _ = event.perform(NSSelectorFromString("addPointerEventPath:"), with: path)
     }
     let (send, synthesize) = try method(event, "synthesizeWithError:", Send.self)

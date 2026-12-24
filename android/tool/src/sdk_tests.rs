@@ -287,22 +287,40 @@ fn exports_the_link_when_cargo_uses_an_external_target() {
         "manifest_path": manifest,
         "filenames": [external.join("libhello_android.so")],
     });
-    let plan_bytes = b"compiled plan";
-    fs::write(&plan, plan_bytes).unwrap();
-    let command = build::staged_hello_command(
-        || {
-            let mut cargo = Command::new(env!("CARGO"));
-            cargo
-                .current_dir(&workspace)
-                .env_remove("CARGO_TARGET_DIR")
-                .env_remove("CARGO_BUILD_TARGET_DIR");
-            cargo
-        },
-        &workspace,
-        Path::new("clang"),
-        &plan,
-    )
-    .unwrap();
+    let plan_bytes = contract::compile("component App:\n  view:\n    text \"Hello\"\n")
+        .unwrap()
+        .encode();
+    fs::write(&plan, &plan_bytes).unwrap();
+    let stage = || {
+        build::staged_hello_command(
+            || {
+                let mut cargo = Command::new(env!("CARGO"));
+                cargo
+                    .current_dir(&workspace)
+                    .env_remove("CARGO_TARGET_DIR")
+                    .env_remove("CARGO_BUILD_TARGET_DIR");
+                cargo
+            },
+            &workspace,
+            Path::new("clang"),
+            &plan,
+        )
+        .unwrap()
+    };
+    let command = stage();
+    let code = |command: &Command| {
+        command
+            .get_envs()
+            .find(|(name, _)| *name == "EXACT_ORIGIN_CODE")
+            .unwrap()
+            .1
+            .unwrap()
+            .to_owned()
+    };
+    assert_eq!(code(&command), "paged");
+    let row = contract::compile("type Row = { pin: bool = false }\ncomponent App:\n  state row = Row()\n  view:\n    text (row.pin ? \"yes\" : \"no\")\n").unwrap();
+    fs::write(&plan, row.encode()).unwrap();
+    assert_eq!(code(&stage()), "paged+defaults");
     use sha2::{Digest, Sha256};
     let snapshot = Path::new(
         command

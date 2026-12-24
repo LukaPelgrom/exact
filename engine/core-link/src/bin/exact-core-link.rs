@@ -6,7 +6,7 @@ fn main() {
     let args: Vec<String> = env::args().collect();
     if args.len() < 3 {
         eprintln!(
-            "usage: exact-core-link <app.plan> <core-links.rs> [--images] [--tier2] [--app-module-development] | --font-stacks <app.plan> <out.json> | <query>... <app.plan>\nqueries: --has-images --has-image-sizes --has-image-events --has-pan --has-tier2 --has-clock --has-wall-clock --has-wakelock --has-root-settings --has-app-sources --has-video --has-video-controls --has-transforms --has-gradients --has-backdrop-blur --has-status-bar-style --has-box-shadows --has-scene-overflow --has-rounded-clips --has-scroll-snap --has-layout-motion --has-list-reveals --has-field-commands --has-list-placement --has-clipboard-writer=<app.json> --has-hrefs --has-vectors --has-fonts --has-font-typography --has-text-decoration --has-text-box --material-sp --has-color-scheme --has-caret-color --has-accent-color --has-colour-roles --has-dialogs --has-popovers --has-invokers --has-date-picker --has-routes --tier2-text --has-markdown --has-paragraphs --has-inline-controls --has-field-sizing --has-page --has-bundle-version --has-reduced-motion"
+            "usage: exact-core-link <app.plan> <core-links.rs> [--images] [--tier2] [--app-module-development] | --font-stacks <app.plan> <out.json> | <query>... <app.plan>\nqueries: --has-images --has-image-sizes --has-image-events --has-pan --has-tier2 --has-clock --has-wall-clock --has-wakelock --has-root-settings --has-app-sources --has-video --has-video-controls --has-transforms --has-gradients --has-backdrop-blur --has-status-bar-style --has-box-shadows --has-scene-overflow --has-rounded-clips --has-scroll-snap --has-layout-motion --has-list-reveals --has-field-commands --has-list-placement --has-clipboard-writer=<app.json> --has-hrefs --has-link-role --has-vectors --has-fonts --has-font-typography --has-text-decoration --has-text-box --material-sp --has-color-scheme --has-caret-color --has-accent-color --has-colour-roles --has-progress --has-dialogs --has-popovers --has-invokers --has-date-picker --has-routes --tier2-text --has-markdown --has-paragraphs --has-inline-controls --has-field-sizing --has-page --has-bundle-version --has-reduced-motion --has-haptic-commands"
         );
         process::exit(2);
     }
@@ -21,6 +21,7 @@ fn main() {
                 "--has-image-sizes" => native_tables::uses_image_sizes(&plan),
                 "--has-pan" => exact_core_plan::presentation::hears_pan(&plan),
                 "--has-images" => exact_core_link::plan_uses_images(&plan),
+                "--has-haptic-commands" => exact_core_plan::haptic_commands_required(&plan),
                 "--has-wakelock" => exact_core_plan::wakelock_required(&plan),
                 "--has-root-settings" => plan.root_settings_required(),
                 "--has-clock" => !exact_core_plan::never_wakes(&plan),
@@ -46,6 +47,7 @@ fn main() {
                     exact_core_link::app_clipboard_writer(&plan, path).unwrap_or_else(|e| fail(e))
                 }
                 "--has-hrefs" => exact_core_link::plan_uses_hrefs(&plan),
+                "--has-link-role" => exact_core_link::plan_uses_link_role(&plan),
                 "--has-app-sources" => exact_core_plan::has_app_sources(&plan),
                 "--has-vectors" => exact_core_link::plan_uses_vectors(&plan),
                 "--has-fonts" => exact_core_link::plan_uses_custom_fonts(&plan),
@@ -59,7 +61,8 @@ fn main() {
                 "--has-color-scheme" => exact_core_link::plan_uses_color_scheme(&plan),
                 "--has-caret-color" => bindings.iter().any(|b| b.is_style(StyleId::CaretColor)),
                 "--has-accent-color" => exact_core_link::plan_uses_accent_color(&plan),
-                "--has-colour-roles" => exact_core_link::plan_uses_colour_roles(&plan),
+                "--has-colour-roles" => exact_core_link::plan_uses_android_palette(&plan),
+                "--has-progress" => exact_core_link::plan_uses_android_progress(&plan),
                 "--has-date-picker" => exact_core_plan::needs_date_picker(&plan),
                 "--has-invokers" => native_tables::uses_invokers(&plan),
                 "--has-dialogs" => exact_core_link::plan_uses_dialogs(&plan),
@@ -93,13 +96,9 @@ fn main() {
         return;
     }
     if args.len() == 4 && args[1] == "--font-stacks" {
-        let plan = read_plan(&args[2]);
-        if let Some(json) = exact_core_link::serialize_custom_font_stacks(&plan) {
-            write(&args[3], json);
-            println!("1");
-        } else {
-            println!("0");
-        }
+        let stacks = exact_core_link::serialize_custom_font_stacks(&read_plan(&args[2]));
+        let written = stacks.map(|json| write(&args[3], json)).is_some();
+        println!("{}", u8::from(written));
         return;
     }
     let plan = read_plan(&args[1]);

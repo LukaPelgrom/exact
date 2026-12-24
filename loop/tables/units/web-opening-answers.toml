@@ -3,6 +3,10 @@ measured_ms = 632
 budget_ms = 1300
 readings_ms = [592, 629, 632, 605, 585]
 
+builds = "The test reads files of the checkout and builds nothing."
+
+exclusive = ["build-directory"]
+
 gate = true
 
 paths = [

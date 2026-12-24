@@ -83,21 +83,18 @@ impl FragmentArena {
         Some(child)
     }
 
-    /// Whether the children of `list` before `end` overflow no further down than `height`,
-    /// the height of a patched box that got shorter: what they overflowed was inside it.
+    /// Whether the children of `list` overflow neither edge of a patched box that got shorter,
+    /// to `height`. What they overflowed was inside it, and the later ones have moved up.
     pub fn holds_overflow(
         &self,
         tree: &dyn LayoutTree,
         list: &ChildList,
-        end: usize,
         height: LayoutUnit,
     ) -> bool {
-        list.iter().take(end).all(|c| {
-            let below = self.with(c.fragment, |f| {
-                let r = f.overflow_for_parent(tree.style(f.node));
-                i64::from(r.y.raw()) + i64::from(r.height.raw())
-            });
-            i64::from(c.offset.y.raw()) + below <= i64::from(height.raw())
+        list.iter().all(|c| {
+            let overflow = self.with(c.fragment, |f| f.overflow_for_parent(tree.style(f.node)));
+            let above = i64::from(c.offset.y.raw()) + i64::from(overflow.y.raw());
+            above >= 0 && above + i64::from(overflow.height.raw()) <= i64::from(height.raw())
         })
     }
 

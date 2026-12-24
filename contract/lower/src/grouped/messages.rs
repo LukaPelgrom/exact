@@ -6,7 +6,7 @@ use std::collections::HashSet;
 
 /// LLP 1116.014 D1: the edit that puts a `header` or `footer` where UIKit
 /// draws one. Its words may change (`text (on ? "A" : "B")`); what comes and
-/// goes is a section, since a `header` holds one `text` and nothing else.
+/// goes is the whole section.
 pub(super) fn stray_message(stray: &Stray) -> String {
     let (tag, place) = (
         &stray.tag,
@@ -50,6 +50,9 @@ fn texts_chosen(node: &Node) -> Option<usize> {
 /// `text`. A repair told only the rule moved or dropped the status a chain of
 /// texts showed; this names the edit that keeps every arm.
 pub(super) fn label(tag: &str, children: &[Node]) -> String {
+    if tag == "header" && !matches!(children, [Node::When { .. }]) {
+        return "Put one `text` or a `column` of text labels in the section header.".into();
+    }
     match children {
         [chain] => match texts_chosen(chain) {
             Some(n) => format!(
@@ -66,10 +69,19 @@ pub(super) fn label(tag: &str, children: &[Node]) -> String {
     }
 }
 
-/// Whether a label's children are the one text UIKit draws: a `text`, or,
-/// after [`fold_label`], a chain of texts kept as written because an arm
-/// owns a declaration, which shows one text at a time.
-pub(super) fn text_label(children: &[Node]) -> bool {
+/// A column keeps each header label independent. A conditional label
+/// still chooses one text at a time.
+pub(super) fn text_label(tag: &str, children: &[Node]) -> bool {
+    if let [Node::Element {
+        tag: column,
+        children: labels,
+        ..
+    }] = children
+    {
+        if tag == "header" && column == "column" {
+            return !labels.is_empty() && labels.iter().all(|label| is(label, "text"));
+        }
+    }
     matches!(children, [only] if is(only, "text") || fold(only).is_some())
 }
 

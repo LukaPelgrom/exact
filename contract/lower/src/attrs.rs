@@ -231,6 +231,13 @@ impl Lowerer<'_> {
     ) -> Result<(), LowerError> {
         match a.name.as_str() {
             "decorations" => return self.bind_decorations(tag, a, scope, locals, bindings),
+            "markup"
+                if tag == "textarea"
+                    && siblings.iter().any(|a| a.name == "atoms")
+                    && matches!(&a.value, Expr::Str(m, _) if m == "none") =>
+            {
+                return Ok(())
+            }
             "atoms" => return self.bind_atoms(a, scope, locals, bindings),
             "atomFaces" => return self.bind_atom_faces(a, scope, locals, bindings),
             "keep-mounted" => return self.bind_keep_mounted(a, scope, locals, bindings),
@@ -484,15 +491,36 @@ impl Lowerer<'_> {
                 a.span,
             );
         }
-        if !tags::paragraph(tag)
+        if a.name == "selectionchange"
+            && !tags::paragraph(tag)
             && !matches!(tag, "input" | "textarea")
-            && a.name == "selectionchange"
         {
-            return err(
-                "lower-attr-tag",
-                format!("`selectionchange` belongs to `text`: it reports the part of the reader's text selection inside one paragraph, not `{tag}`"),
-                a.span,
-            );
+            let Some(source) = siblings
+                .iter()
+                .rev()
+                .find(|attr| tag == "column" && attr.name == "data-markdown-source")
+            else {
+                return err(
+                    "lower-attr-tag",
+                    format!("For `selectionchange` on `{tag}`, use a text field, a `text` paragraph or a web preview `column` with `data-markdown-source`"),
+                    a.span,
+                );
+            };
+            if !self.cx.web_target || self.profile == crate::Profile::Terminal {
+                return err(
+                    "lower-attr-tag",
+                    "Only the web reports `selectionchange` across a `column` with `data-markdown-source`. Remove the column handler or use a web entry for this preview.",
+                    source.span,
+                );
+            }
+            let ty = contract_types::infer(&source.value, scope, &self.types.shapes);
+            if !matches!(ty, Ok(Ty::String | Ty::Enum(_))) {
+                return err(
+                    "lower-attr-type",
+                    "Give `data-markdown-source` the full Markdown string for `selectionchange`",
+                    source.span,
+                );
+            }
         }
         // @ref LLP 1045 D3 — `none` or `markdown`, styling a `text`'s or a
         // `textarea`'s own string; another word did nothing.
@@ -621,6 +649,11 @@ impl Lowerer<'_> {
             }
             tags::AttrTarget::Prop(prop) => {
                 use exact_kernel_style::PropId;
+                if tag == "textarea" && prop == PropId::KeyboardDismissMode {
+                    if let Some(sites) = &mut self.sites {
+                        sites.textarea_dismissal.get_or_insert(a.span);
+                    }
+                }
                 if prop == PropId::LiftInset {
                     let Some((inset, radius)) = lift_geometry(a) else {
                         return err(

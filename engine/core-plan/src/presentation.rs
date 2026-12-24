@@ -23,6 +23,7 @@ pub struct Presentation {
     /// The declaration owns edge overrides. The mounted order decides adjacency.
     pub grouped_edges: u32,
     pub continuous: bool,
+    pub smooth_scroll: bool,
     /// Fixed control hit extensions in top, right, bottom, left order.
     pub slop: [f32; 4],
     /// A local selection boundary. Unspecified children inherit from their owner.
@@ -196,6 +197,7 @@ pub fn resolves_policy(b: &BindingsRow) -> bool {
         || matches!(
             id,
             StyleId::CornerShape
+                | StyleId::ScrollBehavior
                 | StyleId::TouchAction
                 | StyleId::Transition
                 | StyleId::LayoutTransition
@@ -402,6 +404,13 @@ impl Presentation {
         }
         let text = literal?;
         match id {
+            StyleId::ScrollBehavior => {
+                self.smooth_scroll = match text {
+                    "smooth" => true,
+                    "auto" => false,
+                    _ => return None,
+                }
+            }
             StyleId::TouchAction => {
                 self.touch = match text {
                     "auto" => 0,
@@ -739,6 +748,7 @@ pub fn resolve_for(plan: &Plan, parse: Option<StyleLink>, host: AdmissionHost) -
             row.selection = crate::style_selection::selection_boundary(plan, &node);
         }
         if row.styled()
+            || row.smooth_scroll
             || row.slop != [0.; 4]
             || row.depth != 0
             || row.selection.is_some()
@@ -787,7 +797,7 @@ enum DatasetKey {
 pub fn uses_box_transform(plan: &Plan, node: &NodesRow, vector: bool) -> bool {
     let (mut rotation, mut scale) = (None, None);
     for b in node_bindings(plan, node) {
-        if resolves_policy(&b) {
+        if resolves_policy(&b) && !b.is_style(StyleId::ScrollBehavior) {
             return true;
         }
         if b.is_style(StyleId::Rotate) {

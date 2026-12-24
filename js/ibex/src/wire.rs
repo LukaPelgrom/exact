@@ -4,9 +4,11 @@
 //!   VM heap without building intermediate Rust `exact_plan::Value` trees.
 //! - Reads JS replies directly into canonical `exact_plan::Value` bytes using ordinary
 //!   ECMAScript `[[Get]]` (`ibex_vm::object::get_prop_result`), honoring getters, `Proxy` traps,
-//!   prototype chains, and `LLP 1198.001` D2 declared-order reads without enumerating `ownKeys`
-//!   in release builds.
+//!   and `LLP 1198.001` D2 declared-order reads. Only a field with a default tests ownership
+//!   before reading, so an inherited member cannot hide an omission.
 
+#[cfg(exact_field_defaults)]
+mod fields;
 mod strings;
 
 use exact_js_api::RuntimeFault;
@@ -80,6 +82,7 @@ fn plan_value_to_js(
             detail: "argument nests deeper than 64".into(),
         });
     }
+    let shape = shape.map(Shape::without_default);
     match (val, shape) {
         (PlanValue::Number(n), None | Some(Shape::Number)) => {
             if !n.is_finite() {
@@ -456,6 +459,7 @@ impl<'a> PlanBytesReader<'a> {
         depth: usize,
     ) -> Result<JsValue, RuntimeFault> {
         let tag = self.read_value_tag(depth)?;
+        let shape = shape.map(Shape::without_default);
         match (tag, shape) {
             (0, None | Some(Shape::Number)) => Ok(JsValue::from_f64(self.read_number()?)),
             (1, None | Some(Shape::Bool)) => Ok(JsValue::from_bool(self.read_u8()? != 0)),
@@ -618,11 +622,13 @@ fn encode_reply(
 }
 
 fn min_elem_bytes(shape: Option<&Shape>) -> usize {
-    match shape {
+    match shape.map(Shape::without_default) {
         Some(Shape::Number) => 9,
         Some(Shape::Bool) => 2,
         Some(Shape::String | Shape::List(_) | Shape::Record(_)) => 5,
         Some(Shape::Unit | Shape::Option(_)) | None => 1,
+        #[cfg(exact_field_defaults)]
+        Some(Shape::Default(..)) => unreachable!("without_default unwraps Shape::Default"),
     }
 }
 
@@ -810,7 +816,7 @@ fn write_js_value(
     }
     out.charge(vm, 1)?;
 
-    match shape {
+    match shape.map(Shape::without_default) {
         Some(Shape::Unit) => {
             if val.is_undefined() || val.is_null() {
                 out.push(3)
@@ -931,14 +937,26 @@ fn write_js_value(
                     }
                 }
                 let atom = vm.roots.atoms.intern(name);
-                let live_obj = vm.root_at(r_obj);
-                let prop = match get_prop_checked(vm, live_obj, atom) {
+                #[cfg(exact_field_defaults)]
+                let read = fields::read(vm, r_obj, atom, field_shape);
+                #[cfg(not(exact_field_defaults))]
+                let read = get_prop_checked(vm, vm.root_at(r_obj), atom);
+                let prop = match read {
                     Ok(v) => v,
                     Err(e) => {
                         vm.pop_roots(r_obj);
                         return Err(e);
                     }
                 };
+                if prop.is_undefined() {
+                    if let Some(default_bytes) = field_shape.default_bytes() {
+                        if let Err(e) = out.extend(default_bytes) {
+                            vm.pop_roots(r_obj);
+                            return Err(e);
+                        }
+                        continue;
+                    }
+                }
                 if let Err(e) = write_js_value(
                     vm,
                     prop,
@@ -1049,6 +1067,8 @@ fn write_js_value(
                 ))
             }
         }
+        #[cfg(exact_field_defaults)]
+        Some(Shape::Default(..)) => unreachable!("without_default unwraps Shape::Default"),
     }
 }
 

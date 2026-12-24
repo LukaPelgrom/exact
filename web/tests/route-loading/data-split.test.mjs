@@ -18,7 +18,7 @@ import {afterAll, beforeAll, test} from 'bun:test';
 import {createHash} from 'node:crypto';
 import {mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync} from 'node:fs';
 import {join, relative, resolve} from 'node:path';
-import {policyOf, withPublicationHost} from './publication-host.mjs';
+import {policyOf, refusesToListen, withPublicationHost} from './publication-host.mjs';
 import {suiteBrowser} from '../../../tools/browser/launch.mjs';
 
 const root = resolve(import.meta.dir, '../../..');
@@ -103,6 +103,30 @@ ${Array.from({length: 330}, (_, i) => '        text "Valuation workspace entry n
     writeFileSync(join(app, 'app.contract'), tools.replace('      text count', field + '      text count'));
     sites[name] = publish(name, relative(root, app));
   }
+  const read = readFileSync(join(root, 'web/tests/route-loading/read-routes/app.contract'), 'utf8');
+  const rows = Array.from({length: 32}, (_, i) => '        text "Home row ' + i + '"').join('\n');
+  const shell = read.replace('      if entry.name == "about":', rows + '\n      if entry.name == "about":');
+  const client = (name, source, options = {}) => {
+    writeFileSync(join(app, 'app.contract'), source);
+    writeFileSync(join(app, 'app.json'), JSON.stringify({
+      app: {id: 'test.route.shell', name: 'Shell'}, web_routes: {client_shell: true, ...options},
+    }));
+    return publish(name, relative(root, app));
+  };
+  sites.shell = client('shell', shell);
+  sites.shellRecord = client('shell-record', shell);
+  sites.launch = client('launch', shell.replace('entry.params.id : ""', 'entry.params.id : "root"')
+    .replace('text "Home" testId="heading"', 'text item.title testId="heading"'));
+  sites.windows = client('windows', shell.replace('item "/items/:id"', 'item "/items/:id" ?rev: string = "" identity')
+    .replace('      text entry.url', `      link "First" href="/items/a?rev=one" window="reuse"
+      link "Second" href="/items/a?rev=two" window="reuse"
+      text entry.url`));
+  const stack = readFileSync(join(root, 'web/tests/route-loading/stack-routes/app.contract'), 'utf8');
+  sites.stackShell = client('stack-shell', stack.replace('    item "/items/:id"', `    create "/items/new"
+    item "/items/:id":
+      edit "/items/:id/edit"`).replace('        if e.name == "item":', `        if e.name == "edit":
+          text "Edit" testId="edit"
+        if e.name == "item":`), {reserved_literals: true});
 }, 300000);
 afterAll(() => { if (work) rmSync(work, {force: true, recursive: true}); });
 
@@ -126,8 +150,9 @@ async function serveNotes(page, saves = [], reads = []) {
 }
 
 // Serves the routed fixtures' origin: each item is titled by its id.
-const serveItems = page => page.route('https://routes.example/**', route => {
+const serveItems = (page, reads) => page.route('https://routes.example/**', route => {
   const id = new URL(route.request().url()).pathname.split('/')[2];
+  reads?.push(id);
   return route.fulfill(json({id, title: 'Item ' + id}));
 });
 
@@ -420,7 +445,156 @@ const stayedReplaced = reading => assert.deepEqual(reading, {url: 'about', headi
 const stayedBack = reading => assert.deepEqual(reading, {url: '', heading: 'Home', forward: 'about', errors: []});
 const landedOnce = reading => assert.deepEqual(reading, {refused: '0', landed: '1', fetches: 2, errors: []});
 
+test('a shared client shell must name every served route and its opening module', async () => {
+  const {out} = sites.shellRecord;
+  const record = out + '.json', original = readFileSync(record, 'utf8');
+  const refuse = async (seed, reason) => {
+    const changed = JSON.parse(original);
+    seed(changed.result.regions);
+    writeFileSync(record, JSON.stringify(changed));
+    try {
+      await refusesToListen(out, reason);
+    } finally {
+      writeFileSync(record, original);
+    }
+  };
+  await refuse(r => { r.patterns.item = '/wrong'; }, /different client shell pattern/);
+  await refuse(r => { r.continuation = r.templates.about; }, /Invalid shared client shell/);
+  await refuse(r => { r.templates.item = r.templates.about; }, /opens item with another template/);
+});
+
 for (const engine of Object.keys(engines)) {
+  test(`${engine} a client shell shares its launch request URL reader on both entry paths`, async () => {
+    const {out, regions: {continuation, templates}} = sites.launch;
+    const html = readFileSync(join(out, 'index.html'), 'utf8');
+    assert.match(html, /<script data-exact-route-requests>/);
+    assert.equal(html.match(/function routeURL\(/g)?.length, 1);
+    const browser = await suiteBrowser(engine, engines[engine]);
+    await withPublicationHost(out, async origin => {
+      for (const [path, id, view] of [['', 'root', templates.home], ['items/a?q=first', 'a', templates.item]]) {
+        const {page, errors, modules} = await openPage(browser);
+        const reads = [];
+        await serveItems(page, reads);
+        await page.goto(origin + path);
+        await texted(page, 'heading', 'Item ' + id);
+        if (path) await texted(page, 'query', 'first');
+        assert.deepEqual(reads, [id]);
+        assert.deepEqual(sorted(modules), sorted([continuation, view]));
+        assert.deepEqual(errors, []);
+        await page.close();
+      }
+    });
+  }, 30000);
+
+  test(`${engine} a client shell distinguishes window identities by query`, async () => {
+    const {out, regions} = sites.windows;
+    assert.ok(regions.client_shell);
+    await withPublicationHost(out, async origin => {
+      const {page, errors} = await openPage(await suiteBrowser(engine, engines[engine]));
+      await page.addInitScript(() => {
+        window.names = [];
+        window.open = (_, name) => { window.names.push(name); return null; };
+      });
+      await page.goto(origin);
+      await page.waitForFunction(() => !!document.querySelector('[data-testid=push]').onclick);
+      for (const name of ['First', 'Second', 'First']) await page.getByRole('link', {name}).click();
+      const names = await page.evaluate(() => window.names);
+      assert.equal(names.length, 3);
+      assert.notEqual(names[0], names[1]);
+      assert.equal(names[0], names[2]);
+      assert.deepEqual(errors, []);
+      await page.close();
+    });
+  }, 30000);
+
+  test(`${engine} a client shell loads the linked view alongside the runtime and restores visits`, async () => {
+    const {out, regions} = sites.shell;
+    assert.ok(regions?.data);
+    const {continuation, templates: {home, item}} = regions;
+    const browser = await suiteBrowser(engine, engines[engine]);
+    await withPublicationHost(out, async origin => {
+      const {page, errors, modules} = await openPage(browser);
+      await serveItems(page);
+      const held = Promise.withResolvers();
+      await page.route('**' + continuation, async route => {
+        await held.promise;
+        await route.continue();
+      });
+      const opening = page.waitForRequest('**' + item);
+      await page.goto(origin + 'items/a?q=first', {waitUntil: 'domcontentloaded'});
+      await opening;
+      held.resolve();
+      await texted(page, 'heading', 'Item a');
+      await texted(page, 'query', 'first');
+      assert.deepEqual(sorted(modules), sorted([continuation, item]));
+      await page.getByTestId('destination').fill('/');
+      await page.getByTestId('push').click();
+      await texted(page, 'heading', 'Home');
+      assert.deepEqual(modules.slice(2), [home]);
+      modules.length = 0;
+      await page.reload();
+      await page.waitForFunction(() => !!document.querySelector('[data-testid=push]').onclick);
+      assert.deepEqual(sorted(modules), sorted([continuation, home, item]));
+      await page.goBack();
+      await texted(page, 'heading', 'Item a');
+      await page.goForward();
+      await texted(page, 'heading', 'Home');
+      assert.deepEqual(sorted(modules), sorted([continuation, home, item]));
+      await noViolations(page, 'client shell');
+      assert.deepEqual(errors, []);
+      await page.close();
+    });
+  }, 30000);
+
+  test(`${engine} a client shell loads the ancestors a stack draws on a direct visit`, async () => {
+    const {out, regions: {continuation, templates}} = sites.stackShell;
+    await withPublicationHost(out, async origin => {
+      const {page, errors, modules} = await openPage(await suiteBrowser(engine, engines[engine]));
+      await serveItems(page);
+      await page.goto(origin + 'items/a');
+      await texted(page, 'item-second-id', 'Second stack view of a');
+      assert.deepEqual(sorted(modules), sorted([continuation, templates.home, templates.item]));
+      await page.getByTestId('back').click();
+      await page.waitForURL(origin);
+      await texted(page, 'heading', 'Home');
+      assert.equal(modules.length, 3);
+      for (const id of ['new', 'a']) {
+        modules.length = 0;
+        await page.goto(origin + 'items/' + id + '/edit');
+        await texted(page, 'edit', 'Edit');
+        const expected = new Set([continuation, templates.home, templates.edit]);
+        if (id === 'a') expected.add(templates.item);
+        assert.deepEqual(sorted(modules), sorted(expected));
+      }
+      assert.deepEqual(errors, []);
+      await page.close();
+    });
+  }, 30000);
+
+  test(`${engine} a client shell retries a failed import and delivers only the new press with its draft`, async () => {
+    const {out, regions: {templates}} = sites.shell;
+    await withPublicationHost(out, async origin => {
+      const {page, errors, modules} = await openPage(await suiteBrowser(engine, engines[engine]));
+      const held = Promise.withResolvers();
+      await page.route('**' + templates.home, async route => {
+        await held.promise;
+        await route.abort();
+      }, {times: 1});
+      const refused = page.waitForEvent('console', m => m.type() === 'error' && m.args().length > 0);
+      await page.goto(origin, {waitUntil: 'domcontentloaded'});
+      await page.getByTestId('clear').click();
+      held.resolve();
+      await refused;
+      await page.getByTestId('destination').fill('/about');
+      await page.getByTestId('push').click();
+      await texted(page, 'heading', 'About');
+      await texted(page, 'clicks', '');
+      assert.equal(modules.filter(path => path === templates.home).length, 2);
+      assert.deepEqual(errors, []);
+      await page.close();
+    });
+  }, 30000);
+
   for (const action of ['next', 'link', 'plain', 'form']) {
     test(`${engine} deferred route turn from ${action}`, async () => {
       const site = action === 'form' ? sites.form : sites.tools;

@@ -279,3 +279,39 @@ component App:
         assert_eq!(session.member_call_write(last, &mut String::new()), calls);
     }
 }
+
+#[test]
+fn field_defaults_require_their_own_decoder() {
+    let app = r#"type Row = { pin: bool = true }
+component App:
+  resource item = read() as shape Row
+  view:
+    text "item"
+"#;
+    for enabled in [false, true] {
+        let p = contract::compile(&if enabled {
+            app.into()
+        } else {
+            app.replace(" = true", "")
+        })
+        .unwrap();
+        let bytes = p.encode();
+        let schema = exact_plan::Plan::decode_schema(&bytes).unwrap();
+        assert_eq!(schema.fields, p.fields);
+        let links = exact_core_link::emit(&p).unwrap();
+        assert_eq!(links.contains(".with_field_defaults()"), enabled);
+        let base = exact_plan::Plan::decode_admitted::<{ exact_plan::table_id::BASE_MASK }>(&bytes);
+        if enabled {
+            assert!(matches!(
+                base,
+                Err(exact_plan::PlanError::UnadmittedTable {
+                    table: "field_defaults",
+                    ..
+                })
+            ));
+        } else {
+            base.unwrap();
+        }
+        assert_eq!(exact_plan::Plan::decode(&bytes).unwrap().encode(), bytes);
+    }
+}

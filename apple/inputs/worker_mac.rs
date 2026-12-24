@@ -591,9 +591,9 @@ worker_ffi! {
 }
 
 #[cfg(exact_mac_reader)]
-pub(super) use reader::ReaderSize;
-#[cfg(exact_mac_reader)]
 use reader::Readers;
+#[cfg(exact_mac_reader)]
+pub(super) use reader::{reader_target, ReaderSize};
 #[cfg(exact_mac_reader)]
 mod reader {
     use super::*;
@@ -685,28 +685,42 @@ mod reader {
         }
     }
 
+    pub(crate) fn reader_target(input: &Event) -> Option<Target> {
+        use exact_scene::NativeEvent;
+        let Event::Native { target, kind, .. } = input else {
+            return None;
+        };
+        match kind {
+            NativeEvent::Message | NativeEvent::Load | NativeEvent::Close => Some(*target),
+            #[cfg(exact_reader_links)]
+            NativeEvent::Navigate => Some(*target),
+            _ => None,
+        }
+    }
+
+    impl Projection {
+        pub(crate) fn has_reader(&self, target: Target) -> bool {
+            self.visible.as_ref().is_some_and(|frame| {
+                let readers = &frame.readers;
+                readers.lookup(readers.session, target).is_some()
+            })
+        }
+    }
+
     impl WorkerCore {
         pub(crate) fn reader_event_current(&self, input: &Event) -> bool {
-            use exact_scene::NativeEvent;
-            let Event::Native {
-                target,
-                kind: NativeEvent::Message | NativeEvent::Load | NativeEvent::Close,
-                ..
-            } = input
-            else {
-                return true;
-            };
+            let_or_return!(Some(target) = reader_target(input) => true);
             let (session, source) = {
                 let meta = self.meta.0.lock().unwrap();
                 let_or_return!(Some(frame) = meta.appkit.visible.as_ref() => false);
                 let readers = &frame.readers;
                 return_if!(!readers.documents.contains_key(&target.node) => true);
-                let_or_return!(Some(doc) = readers.lookup(readers.session, *target) => false);
+                let_or_return!(Some(doc) = readers.lookup(readers.session, target) => false);
                 (readers.session, doc.source.clone())
             };
             self.loaded
                 .engine
-                .webview_source_matches(session, *target, &source)
+                .webview_source_matches(session, target, &source)
         }
     }
 

@@ -60,6 +60,7 @@ extension SessionView {
     DispatchQueue.main.async { [weak self, weak input, weak mark] in
       guard let self, let input, let mark else { return }
       guard input.markedTextRange == nil else { return self.observeMarkedRange(input) }
+      self.settleFieldLength(input)
       self.forgetMarkedRange(input)
       guard self.views[id] === input, let scene = self.snapshot, let current = scene.node(id),
         mark.generation == current.generation, current.flags & SceneFlag.disabled == 0,

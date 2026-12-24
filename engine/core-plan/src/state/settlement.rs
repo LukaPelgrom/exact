@@ -137,6 +137,10 @@ impl<const DATA: bool, const SELECT: u32> Session<DATA, SELECT> {
             return Err(ActionError::MissingRouter);
         }
         let (state, font) = self.state.parts_mut().ok_or(ActionError::MissingRouter)?;
+        #[cfg(exact_localized)]
+        let mut previous_locale = None;
+        #[cfg(exact_localized)]
+        let mut locale_override = None;
         let mut next_size = None;
         let paint_rows = self.styles.as_ref().and_then(|s| s.paint());
         let refused_style = crate::field::RefusedStyle::default();
@@ -207,6 +211,8 @@ impl<const DATA: bool, const SELECT: u32> Session<DATA, SELECT> {
                 sends,
                 mut commands,
                 head,
+                #[cfg(exact_localized)]
+                    locale_override: choice,
                 did_reset: action_did_reset,
             } = writes(&self.plan, state).map_err(|e| refuse(e, CoreFault::InvalidPlan))?;
             #[cfg(not(exact_core_no_std))]
@@ -286,6 +292,13 @@ impl<const DATA: bool, const SELECT: u32> Session<DATA, SELECT> {
             if let Some((routes, link)) = state.routing() {
                 (link.operations.windows)(routes, &mut commands)
                     .map_err(|e| refuse(e, CoreFault::InvalidPlan))?;
+            }
+            #[cfg(exact_localized)]
+            if choice.is_some() {
+                locale_override = choice;
+                if DATA {
+                    previous_locale = locale::project(&self.plan, state, &writes, &mut demands);
+                }
             }
             let clock = state.graph.clock_source();
             let clock_changed = state.now_ms != state.settled_ms;
@@ -389,6 +402,26 @@ impl<const DATA: bool, const SELECT: u32> Session<DATA, SELECT> {
                     context.stage(&mut locals, id.0, value, exact_core_eval::equivalent)?;
                 }
             }
+            let edited_visit = DATA && state.visit_inputs.is_some() && !locals.is_empty();
+            if edited_visit {
+                let data = state.data.as_ref().ok_or(CoreFault::InvalidPlan)?;
+                for input in &self.plan.visit_inputs {
+                    if !input.initial_only
+                        && locals
+                            .values()
+                            .any(|writes| writes.contains_key(&input.slot.0))
+                    {
+                        staging
+                            .affected
+                            .insert(data.binding(input.resource.0 as usize));
+                    }
+                }
+            }
+            // A demand can wake other requests through a root resource's flags.
+            let local_only = edited_visit
+                && demands.is_empty()
+                && staging.candidate.changes.is_empty()
+                && !clock_changed;
             let mut names = self.mounted.names.clone();
             let mut runs = 0;
             let mut scratch = exact_core_eval::Scratch::default();
@@ -430,6 +463,12 @@ impl<const DATA: bool, const SELECT: u32> Session<DATA, SELECT> {
                     scope.questions = Some(&staging.questions);
                     if let (true, Destination::Resource(resource)) = (DATA, &binding.target) {
                         let resource = *resource;
+                        // Earlier requests can change a shared input during settlement.
+                        let local_only = local_only
+                            && !binding
+                                .reads
+                                .iter()
+                                .any(|id| staging.candidate.changes.contains_key(id));
                         let question = data::ask(
                             &self.plan,
                             state,
@@ -437,6 +476,11 @@ impl<const DATA: bool, const SELECT: u32> Session<DATA, SELECT> {
                             &mut scope,
                             demands.get(&resource).copied().unwrap_or(Demand::Observe),
                             staging.questions.get(&resource),
+                            Some(visits::Edits {
+                                state,
+                                writes: &locals,
+                                only: local_only.then_some(context),
+                            }),
                         )
                         .map_err(|e| {
                             refuse(
@@ -444,7 +488,11 @@ impl<const DATA: bool, const SELECT: u32> Session<DATA, SELECT> {
                                 CoreFault::InvalidPlan,
                             )
                         })?;
-                        let reads = scope.reads;
+                        let mut reads = scope.reads;
+                        if local_only {
+                            // A skipped sibling still owns its root subscriptions.
+                            reads.extend(&binding.reads);
+                        }
                         finish(&mut staging.candidate, index, reads, &mut pool);
                         if let Some(question) = question {
                             staging.question::<SELECT>(turn, resource, question)?;
@@ -897,6 +945,10 @@ impl<const DATA: bool, const SELECT: u32> Session<DATA, SELECT> {
             }
         }
         if result.is_err() {
+            #[cfg(exact_localized)]
+            if let (Some(tag), Some(data)) = (previous_locale, state.data.as_mut()) {
+                data.replace_resolved_locale(tag);
+            }
             if let Some(prev) = pane_styles_before {
                 state.split_saved_styles = prev;
             }
@@ -917,6 +969,10 @@ impl<const DATA: bool, const SELECT: u32> Session<DATA, SELECT> {
             if let (Some((resource, value)), Some(data)) = (account_landed, state.data.as_mut()) {
                 data.note_account_answer(resource, &value);
             }
+        }
+        #[cfg(exact_localized)]
+        if let (Some(choice), Some(device)) = (locale_override, state.locale.as_mut()) {
+            device.overridden = choice;
         }
         state.last_turn_reset = turn_did_reset;
         state.settled_guard_resources = settled_view;

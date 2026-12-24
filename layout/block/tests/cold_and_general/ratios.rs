@@ -856,3 +856,109 @@ fn the_minimum_of_an_item_with_a_ratio_does_not_read_its_height() {
         );
     }
 }
+
+/// The columns of a table read percentage heights in a cell from the cell's own height, also in a
+/// higher row. The widths of the columns are Chromium's and Firefox's.
+#[test]
+fn a_ratio_in_a_table_cell_gives_its_column_a_width_by_the_cells_height() {
+    let cell = |height, content| {
+        let mut cell = style(Display::Block);
+        cell.part = Some(BoxPart::TableCell);
+        cell.min_size[1] = height;
+        node(cell, vec![content])
+    };
+    let table = |neighbour: f32| {
+        let mut ratio = style(Display::Block);
+        ratio.size[1] = LengthValue::Percent(0.5);
+        ratio.aspect_ratio = Some(AspectRatio::new(14., 1.));
+        let mut plain = style(Display::Block);
+        plain.size = [px(10.), px(neighbour)];
+        let mut table = style(Display::Grid);
+        table.grid.columns = vec![GridTrackSize::MaxContent; 2];
+        node(
+            table,
+            vec![
+                cell(px(32.), text(ratio)),
+                cell(LengthValue::Auto, node(plain, vec![])),
+            ],
+        )
+    };
+    // In the higher row the box itself is as wide as in Chromium. Firefox keeps it at 224.
+    for (row, width) in [(32., 224.), (64., 448.)] {
+        assert_boxes(
+            table(row),
+            &[
+                [0., 0., 320., row],
+                [0., 0., 224., row],
+                [0., 0., width, row / 2.],
+                [224., 0., 10., row],
+                [0., 0., 10., row],
+            ],
+        );
+    }
+}
+
+/// The box's own padding is a least height, so it gives the box a least width through the
+/// ratio, whatever the box holds (CSS Sizing 4 §5.1): an item grows and shrinks from it.
+#[test]
+fn an_items_own_padding_gives_it_a_width_through_its_ratio() {
+    let row = |width: f32| {
+        let mut row = style(Display::Flex);
+        row.size[0] = px(width);
+        row.align_items = AlignItems::Start;
+        row
+    };
+    let item = |display, wide: f32, edit: fn(&mut BoxStyle)| {
+        let mut item = ratio(display, wide, 1.);
+        item.box_sizing = BoxSizing::BorderBox;
+        item.padding[0] = px(6.);
+        edit(&mut item);
+        item
+    };
+    let small = |width| {
+        let mut small = style(Display::Block);
+        small.size = [px(width), px(1.)];
+        node(small, vec![])
+    };
+    let grows: fn(&mut BoxStyle) = |s| s.flex_grow = 0.5;
+    let no_minimum: fn(&mut BoxStyle) = |s| s.min_size[0] = px(0.);
+    for display in [Display::Block, Display::Flex, Display::Grid] {
+        let whole = [0., 0., 90., 25.5];
+        let grown = [0., 0., 51., 25.5];
+        assert_boxes(
+            node(row(90.), vec![node(item(display, 2., grows), vec![])]),
+            &[whole, grown],
+        );
+        assert_boxes(
+            node(
+                row(90.),
+                vec![node(item(display, 2., grows), vec![small(4.)])],
+            ),
+            &[whole, grown, [0., 6., 4., 1.]],
+        );
+        assert_boxes(
+            node(row(90.), vec![node(item(display, 2., no_minimum), vec![])]),
+            &[[0., 0., 90., 6.], [0., 0., 12., 6.]],
+        );
+        let shrunk = node(item(display, 4., no_minimum), vec![]);
+        let share = 853. / 64.;
+        assert_boxes(
+            node(row(20.), vec![shrunk, small(12.)]),
+            &[
+                [0., 0., 20., 6.],
+                [0., 0., share, 6.],
+                [share, 0., 20. - share, 1.],
+            ],
+        );
+        let mut column = row(90.);
+        column.size[0] = LengthValue::Keyword(SizeKeyword::FitContent);
+        column.flex_direction = FlexDirection::Column;
+        assert_boxes(
+            node(
+                style(Display::Block),
+                vec![node(column, vec![node(item(display, 2., |_| {}), vec![])])],
+            ),
+            &[[0., 0., 320., 6.], [0., 0., 12., 6.], [0., 0., 12., 6.]],
+        );
+    }
+}

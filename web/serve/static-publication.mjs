@@ -80,8 +80,7 @@ function servesPattern(row, pattern, shapes) {
   return pattern === '' || matchesShape(patternShape(pattern), parts);
 }
 
-// The route-to-template manifest a continuation opens later routes by: its first statement,
-// a JSON object or, in a literal publication, a map of JSON pairs. Read at that one place.
+// The manifest starts the continuation or follows its address in the client shell.
 function continuationPaths(source) {
   const prefix = 'const regionPaths=', map = 'new Map(';
   if (!source.startsWith(prefix)) throw Error('The region continuation must begin with its template manifest');
@@ -222,16 +221,23 @@ export function staticPublication(dist) {
   };
   const {continuation, templates = {}, patterns = {}, shared_url: sharedURL, press, entries} = result.regions ?? {};
   const templateURLs = new Set(Object.values(templates));
-  if (result.regions) {
-    moduleTarget(continuation, 'The region continuation');
-    for (const url of templateURLs) moduleTarget(url, 'A region template');
-    // Each route's template is the one the content-addressed continuation opens it with.
-    const opened = continuationPaths(checked(continuation.slice(1)).toString('utf8'));
+  const shell = result.regions?.client_shell === true;
+  const checkPaths = source => {
+    const opened = continuationPaths(source);
     for (const route of new Set([...opened.keys(), ...Object.keys(templates)])) {
       if (!opened.has(route) || templates[route] !== '/' + opened.get(route)) {
         throw Error('The region continuation opens ' + route + ' with another template than the envelope records');
       }
     }
+  };
+  if (result.regions) {
+    moduleTarget(continuation, 'The region continuation');
+    for (const url of templateURLs) moduleTarget(url, 'A region template');
+    if (shell) {
+      if (!result.regions.data || sharedURL || press || !policies.has('index.html') || policies.size !== 1) {
+        throw Error('Invalid shared client shell');
+      }
+    } else checkPaths(checked(continuation.slice(1)).toString('utf8'));
   }
 
   const table = routed ? JSON.parse(checked('routes.json')) : [];
@@ -319,7 +325,25 @@ export function staticPublication(dist) {
           || typeof patterns[entry.route] !== 'string') {
         throw Error(source + ' names a template other than its route\'s');
       }
-      for (const row of servedBy.get(file) ?? []) {
+      if (shell) {
+        const boots = scripts.filter(({body}) => body.startsWith('{const regionContinuation='));
+        if (servedBy.size !== 1 || patterns[entry.route] !== '/' || boots.length !== 1
+            || openedContinuation(boots[0].body.slice(1), file) !== continuation) {
+          throw Error('Invalid shared client shell for ' + file);
+        }
+        const {body} = boots[0];
+        checkPaths(body.slice(body.indexOf(';') + 1));
+        const expected = new Set(Object.entries(patterns).map(([name, pattern]) => {
+          if (!Object.hasOwn(templates, name)) throw Error('Missing client shell template for ' + name);
+          return pattern;
+        }));
+        for (const row of servedBy.get(file) ?? []) {
+          if (!expected.delete(row.notfound ? '' : row.pattern)) {
+            throw Error('The route table names a different client shell pattern');
+          }
+        }
+        if (expected.size) throw Error('The route table omits a client shell pattern');
+      } else for (const row of servedBy.get(file) ?? []) {
         if (!servesPattern(row, patterns[entry.route], shapes)) {
           throw Error('The route table serves ' + file + ' for a route other than ' + entry.route);
         }

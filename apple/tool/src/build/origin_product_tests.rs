@@ -2,6 +2,19 @@ use super::*;
 use crate::selection::OriginCollection;
 
 #[test]
+fn appkit_origin_uses_the_installed_keyboard_hints_layout() {
+    for mac_type_select in [false, true] {
+        let flags = origin_product::target_flags(&CoreArchivePlan {
+            appkit_host: true,
+            catalogue: "rust-native".into(),
+            mac_type_select,
+            ..Default::default()
+        });
+        assert_eq!(flags.contains(&"exact_mac_type_select"), mac_type_select);
+    }
+}
+
+#[test]
 fn origin_archives_have_distinct_directories_under_a_shared_target() {
     use OriginCollection::{Flat, Projected};
     let target = Path::new("shared");

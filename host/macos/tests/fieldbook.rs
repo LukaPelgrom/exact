@@ -930,6 +930,58 @@ fn glass_link_covers_each_native_button_style_and_leaves_plain_boxes_alone() {
     assert!(!plain.contains("SceneTable.dialog"));
     assert!(!plain.contains("view is MacMaterialView"));
     assert!(!plain.contains("NSGlassEffectContainerView"));
+    let ordinal = |name: &str| {
+        exact_schema::BUTTON_STYLES
+            .iter()
+            .position(|s| *s == name)
+            .unwrap()
+            + 1
+    };
+    let check_accent = |links: &str, expected: bool, case: &str| {
+        assert_eq!(links.contains("face.applyAccent("), expected, "{case}");
+        assert_eq!(links.contains("return .accent"), expected, "{case}");
+    };
+    for attr in [
+        "",
+        r#"buttonStyle="bordered""#,
+        r#"-exact-control-size="small""#,
+    ] {
+        let links = emit(&format!(
+            "component App:\n  view:\n    button \"Go\" {attr}\n"
+        ));
+        check_accent(&links, false, attr);
+        assert!(!links.contains("NSGlassEffectView"));
+    }
+    for (name, bezel) in [
+        ("filled", "accent"),
+        ("bordered-prominent", "accent"),
+        ("plain", "borderless"),
+        ("borderless", "borderless"),
+    ] {
+        let links = emit(&format!(
+            "component App:\n  view:\n    button \"Go\" buttonStyle=\"{name}\"\n"
+        ));
+        check_accent(&links, bezel == "accent", name);
+        let mapping = links.split_once("func macButtonBezel(").expect(name).1;
+        let mapping = mapping.split_once("default: return .push").expect(name).0;
+        assert!(
+            mapping.contains(&format!("case {}: return .{bezel}", ordinal(name))),
+            "{name}"
+        );
+        assert!(!links.contains("NSGlassEffectView"));
+    }
+    for (style, accent) in [("plain", false), ("filled", true)] {
+        let links = emit(&format!(
+            r#"component App:
+  state active = false
+  action toggle:
+    active = !active
+  view:
+    button "Go" buttonStyle=(active ? "{style}" : "bordered") press=toggle
+"#
+        ));
+        check_accent(&links, accent, style);
+    }
     let dialog = r#"component App:
   action show:
     showModal("sheet")
@@ -969,16 +1021,13 @@ fn glass_link_covers_each_native_button_style_and_leaves_plain_boxes_alone() {
 "#
         );
         let links = emit(&source);
+        check_accent(&links, false, name);
         assert!(!links.contains(panel));
         assert!(!links.contains(field_effect));
         let clip = links.split_once("struct MacMaterialCapture").expect(name).1;
         assert!(clip.contains("view is MacMaterialView"), "{name}");
         let buttons = links.split_once("switch row.style").expect(name).1;
-        let ordinal = exact_schema::BUTTON_STYLES
-            .iter()
-            .position(|s| *s == name)
-            .unwrap()
-            + 1;
+        let ordinal = ordinal(name);
         assert!(
             buttons.contains(&format!(
                 "case {ordinal}: return .glass(clear: {clear}, prominent: {prominent})"

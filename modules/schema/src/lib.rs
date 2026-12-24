@@ -431,6 +431,26 @@ pub enum BundleContribution {
     AndroidPermission {
         name: String,
     },
+    AndroidFeature {
+        name: String,
+        required: bool,
+    },
+    AndroidQueryAction {
+        name: String,
+    },
+    AndroidQueryPackage {
+        name: String,
+    },
+    AndroidMetadata {
+        name: String,
+        value: String,
+    },
+    AndroidActivity {
+        name: String,
+        config_changes: Option<String>,
+        launch_mode: Option<String>,
+        theme: Option<String>,
+    },
     AndroidForegroundService {
         service_type: String,
     },

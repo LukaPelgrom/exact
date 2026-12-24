@@ -683,19 +683,26 @@ fn cold_home(app: &str, work: PublicationWork) -> (String, BTreeMap<String, Stri
     (cold.concat(), modules.collect())
 }
 
-#[test]
-fn local_state_routes_leave_other_screens_out_of_the_cold_load() {
+fn local_app(shell: bool, body: &str) -> tempfile::TempDir {
     let app = tempfile::tempdir().unwrap();
     std::fs::write(
         app.path().join("app.json"),
-        r#"{"app":{"id":"test.local.routes","name":"Routes"}}"#,
+        serde_json::json!({"app":{"id":"test.local.routes","name":"Routes"},
+            "web_routes":{"client_shell":shell}})
+        .to_string(),
     )
     .unwrap();
     let mut source = String::from("routes nav:\n  home \"/\" render=client\n");
     for i in 1..8 {
         source.push_str(&format!("  page{i} \"/page{i}\" render=client\n"));
     }
-    source.push_str(
+    source.push_str(body);
+    std::fs::write(app.path().join("app.contract"), source).unwrap();
+    app
+}
+
+fn local_routes(shell: bool, rows: usize) -> tempfile::TempDir {
+    let mut source = String::from(
         r#"component App:
   state count = 0
   action increment:
@@ -712,11 +719,16 @@ fn local_state_routes_leave_other_screens_out_of_the_cold_load() {
     );
     for i in 1..8 {
         source.push_str(&format!("      if top(nav).name == \"page{i}\":\n"));
-        for row in 0..20 {
+        for row in 0..rows {
             source.push_str(&format!("        text \"Screen {i} row {row}\"\n"));
         }
     }
-    std::fs::write(app.path().join("app.contract"), source).unwrap();
+    local_app(shell, &source)
+}
+
+#[test]
+fn local_state_routes_leave_other_screens_out_of_the_cold_load() {
+    let app = local_routes(false, 20);
     let (cold, modules) = cold_home(app.path().to_str().unwrap(), Default::default());
     assert!(!cold.contains("Screen "), "home fetches another screen");
     assert!(cold.contains("routeRows"));
@@ -726,6 +738,78 @@ fn local_state_routes_leave_other_screens_out_of_the_cold_load() {
         assert_eq!(module.matches("Screen ").count(), 20);
         assert!(!module.contains("routeRows"), "page {i} repeats the router");
     }
+}
+
+#[test]
+fn seeded_client_shell_shares_one_session_and_splits_large_views() {
+    let app = local_routes(true, 48);
+    let (regions, files) = published(app.path(), Default::default());
+    assert_eq!(regions["data"], true);
+    assert_eq!(regions["entries"].as_object().unwrap().len(), 1);
+    let read = |url: &Value| {
+        std::str::from_utf8(&files[Path::new(url.as_str().unwrap().trim_start_matches('/'))])
+            .unwrap()
+    };
+    let html = read(&Value::from("index.html"));
+    let runtime = read(&regions["continuation"]);
+    assert!(!runtime.contains("const regionPaths="));
+    assert_eq!(
+        html.matches("function routeURL(").count() + runtime.matches("function routeURL(").count(),
+        1
+    );
+    assert!(!html.contains("Screen ") && !runtime.contains("Screen "));
+    for i in 1..8 {
+        let view = read(&regions["templates"][format!("page{i}")]);
+        assert!(view.contains(&format!("Screen {i} row 0")));
+        assert_eq!(view.matches("Screen ").count(), 48);
+    }
+    assert_cached_session(local_routes(true, 1).path());
+    let seeded = PublicationWork {
+        keep_data_views: true,
+        ..Default::default()
+    };
+    assert!(published(app.path(), seeded).0.is_null());
+}
+
+fn assert_cached_session(app: &Path) {
+    let (regions, files) = published(app, Default::default());
+    assert!(regions.is_null());
+    assert!(files.keys().any(|path| path.starts_with("assets")));
+    let (_, reference) = publish_at(app, ColdEntries::Full, Default::default());
+    for (path, body) in files {
+        let expected = std::fs::read(site(&reference).join(&path));
+        assert!(
+            expected.is_ok_and(|bytes| bytes == body),
+            "changed {}",
+            path.display()
+        );
+    }
+}
+
+#[test]
+fn client_shell_with_an_extra_document_keeps_each_activation() {
+    let app = local_routes(true, 48);
+    let path = app.path().join("app.json");
+    let mut manifest: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    manifest["web_entries"] = serde_json::json!(["/page1"]);
+    std::fs::write(path, manifest.to_string()).unwrap();
+    assert_cached_session(app.path());
+}
+
+#[test]
+fn standalone_client_shell_keeps_a_classic_script() {
+    let app = local_app(
+        true,
+        r#"  redirect "/old" -> home
+component App:
+  state count = 0
+  action increment:
+    count = count + 1
+  view:
+    button count.toString() press=increment
+"#,
+    );
+    assert_cached_session(app.path());
 }
 
 #[test]

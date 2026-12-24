@@ -95,7 +95,7 @@ internal fun SceneState.revealRows(
     dragId: Int,
     reportDrag: (SceneNode) -> Unit,
     glideId: Int,
-    stopGlide: () -> Unit,
+    onGlideTarget: (moving: Boolean) -> Unit,
     root: Int = 0,
     move: (SceneNode, Float, Float, ListLanding?) -> Unit,
 ) {
@@ -114,10 +114,10 @@ internal fun SceneState.revealRows(
         val row = nodes[id]
         if (row != null) {
             val reveal = RowReveal(id, row.generation, block, inline, if (kind == 2) Float.fromBits(block) else null, edges)
-            // The new destination can be exactly where a previous glide is passing.
+            // Identify a replacement on the outer scroller before moving the inner one.
             val steps = reveal.steps(this, root).filter { step ->
                 val moving = step.left != step.owner.scrollX || step.top != step.owner.scrollY
-                if (!moving && step.owner.id == glideId) stopGlide()
+                if (step.owner.id == glideId) onGlideTarget(moving)
                 moving
             }
             for ((owner, left, top) in steps) {

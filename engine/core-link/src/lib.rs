@@ -18,7 +18,7 @@ mod android_url;
 mod android_url_tests;
 pub use android_url::android_open_url;
 mod appkit;
-pub use appkit::appkit_presenter_refusals;
+pub use appkit::{appkit_presenter_refusals, appkit_workspace_refusal};
 mod development;
 #[cfg(feature = "desktop")]
 mod dynamic_desktop;
@@ -48,12 +48,14 @@ mod predicates;
 pub mod reader;
 mod style;
 pub use style::app_accent;
+mod terminal;
 pub mod tier2;
 
-pub use development::development;
+pub use development::{development, dynamic_window, split_readers};
 pub use fonts::*;
 pub use predicates::*;
 pub use style::paint_values::*;
+pub use terminal::{emit_terminal, emit_terminal_module, terminal};
 
 pub use tier2::{
     format_tier2_promotion_diagnostic, plan_needs_tier2_text, plan_tier2_text_promotions,
@@ -134,7 +136,8 @@ pub const DYNAMIC: Links = Links {
         exact_plan::code_pool::PAGING_AVAILABLE,
         true,
     )
-    .with_refusals(),
+    .with_refusals()
+    .with_field_defaults(),
     product: None,
     clipboard: Some(exact_core_plan::admit_clipboard::<true>),
     opcodes: exact_core_eval::supports,
@@ -325,31 +328,6 @@ const fn column_links<const ROWS: u32, const PRODUCT: bool>(column: StyleColumn)
     }
 }
 
-const TERMINAL_STYLES: StyleUnit = StyleUnit {
-    grid: Some(grid::TERMINAL_LINK),
-    typography: Some(exact_core_layout::terminal::with_typography),
-    parse: parse_in::<5>,
-    line_height: Some(exact_core_plan::LineHeights::with_theme(parse_in::<5>)),
-    ..DYNAMIC_STYLES
-};
-
-const TERMINAL_DATA: exact_core_plan::SourceLinks = exact_core_plan::DYNAMIC_SOURCES
-    .with_viewport()
-    .with_terminal_surface();
-
-/// Dynamic links for a terminal session (LLP 1211 D2, D6): selects `StyleColumn::Terminal`,
-/// the cell-quantized `driver_terminal` layout driver, and synchronous `exactSurface("terminal")`
-/// projection. Kept separate from [`dynamic`] so mobile and web hosts link zero bytes of
-/// terminal code (P9).
-pub const fn terminal() -> Links {
-    Links {
-        layout: Some(exact_core_layout::driver_terminal),
-        styles: Some(&TERMINAL_STYLES),
-        data: Some(&TERMINAL_DATA),
-        ..dynamic(StyleColumn::Terminal)
-    }
-}
-
 /// The column a call that builds no session is in: the one the process shows, read once
 /// as the call's input.
 fn hostless() -> Links {
@@ -413,50 +391,6 @@ pub fn boot_at_with_facts(
     admitted.boot_with_facts(inputs, space, location, now, host_facts)
 }
 
-/// Emit product-scoped terminal [`Links`] for `p` (LLP 1211): selects
-/// `StyleColumn::Terminal`, `exact_core_layout::driver_terminal`, and only the
-/// evaluators, styles, regions, clips, and sources `p` actually uses so shipped TUI
-/// binaries omit `exact-core-link` and the runtime style parser (P9).
-pub fn emit_terminal(p: &Plan) -> Result<String, String> {
-    emit_for(p, true, false, false, None, false, false).map(|(src, _)| src)
-}
-
-/// Emit a self-contained Rust module defining `LINKS`, `DATA`, `EDITS`, `ROUTES`,
-/// `SELECT`, `TerminalHost`, and `boot` for a product-linked terminal binary.
-pub fn emit_terminal_module(p: &Plan) -> Result<String, String> {
-    let (links, uses_data) = emit_for(p, true, false, false, None, false, false)?;
-    let mut out = String::new();
-    writeln!(
-        out,
-        "// Generated at build time by exact_core_link::emit_terminal_module.\n\
-         #[allow(unused_imports)]\n\
-         use exact_terminal::__links::{{\n\
-             exact_core, exact_core_engine, exact_core_eval, exact_core_fetch,\n\
-             exact_core_layout, exact_core_plan, exact_plan,\n\
-         }};\n\n\
-         pub const LINKS: exact_core_plan::Links = {links};\n\
-         pub const DATA: bool = {uses_data};\n\
-         pub const EDITS: bool = exact_core_engine::edits(&LINKS);\n\
-         pub const ROUTES: bool = exact_core_engine::routes(&LINKS);\n\
-         pub const SELECT: u32 = LINKS.selection();\n\n\
-         pub type TerminalHost<C, H = ()> =\n\
-             exact_terminal::Host<C, H, DATA, EDITS, ROUTES, SELECT>;\n\n\
-         pub fn boot<C: exact_terminal::CallHandler, H: exact_terminal::HttpHandler>(\n\
-             plan: exact_plan::Plan,\n\
-             url: &str,\n\
-             calls: C,\n\
-             http: H,\n\
-             mode: exact_terminal::Mode,\n\
-             cols: usize,\n\
-             rows: usize,\n\
-         ) -> Result<TerminalHost<C, H>, String> {{\n\
-             exact_terminal::Host::boot_product(plan, url, calls, http, mode, cols, rows, LINKS)\n\
-         }}"
-    )
-    .unwrap();
-    Ok(out)
-}
-
 fn selected(enabled: bool, link: &str) -> &str {
     if enabled {
         link
@@ -482,7 +416,7 @@ fn link_product<const EMIT: bool>(
     let (style_links, column) = match (terminal_surface, literal_colours, host) {
         (true, _, _) => (terminal(), StyleColumn::Terminal),
         // Computed choices use the parser directly. Give it the same column as the Android session.
-        (_, false, AdmissionHost::AndroidCanvas) => (dynamic(StyleColumn::Web), StyleColumn::Web),
+        (_, false, AdmissionHost::AndroidCanvas) => (ANDROID_STYLES, StyleColumn::Web),
         (_, false, _) => {
             let column = exact_kernel_style::style::metrics::column();
             (column_links::<BOUND_ROWS, true>(column), column)
@@ -492,7 +426,11 @@ fn link_product<const EMIT: bool>(
     };
     let mut base_links = style_links.in_column(column);
     let public_account = host == AdmissionHost::AndroidCanvas && p.account_call().is_some();
-    if public_account {
+    if matches!(host, AdmissionHost::UIKit | AdmissionHost::AppKit) {
+        base_links = split_readers(base_links, false);
+    } else if p.reads_split() {
+        return Err(Plan::SPLIT_REMEDY.into());
+    } else if public_account {
         base_links = android_accounts(base_links, p);
     }
     let (admission, providers) = native::admit_product(p, target, base_links, with_images, sites)?;
@@ -503,6 +441,10 @@ fn link_product<const EMIT: bool>(
         return Err("Android openURL requires --cfg exact_android_open_url".into());
     }
     native::require_presenters(p, native_target)?;
+    // `appkit_presenter_refusals` reports these when AppKit admission emits no product.
+    if EMIT {
+        native::require_lengths(p, style_links.styles.unwrap().parse, &mut sites.paint)?;
+    }
     let session = exact_core_plan::needs_session(p, used, base_links.opcodes);
     let mut out = native::body_links(p, session, module_development)?;
     if module_development || plan_uses_family_headings(p) {
@@ -655,13 +597,16 @@ fn link_product<const EMIT: bool>(
         } else if has("resources.each") {
             selectors.push_str(".with_http_members()");
         }
+        if !p.visit_inputs.is_empty() {
+            selectors.push_str(".with_visit_inputs()");
+        }
         if !p.resource_pages.is_empty() {
             selectors.push_str(".with_pages()");
         }
         if !p.mutation_failures.is_empty() {
             selectors.push_str(".with_failures()");
         }
-        development::layout_readers(&mut selectors, &admission);
+        development::layout_readers(&mut selectors, p, &admission);
         if terminal_surface && has("resource.exactSurface") {
             selectors.push_str(".with_terminal_surface()");
         }
@@ -789,6 +734,9 @@ fn link_product<const EMIT: bool>(
     } else {
         format!("with_timer_delays({property_mask}, PAGED_CODE, {failures})")
     };
+    if !p.declared_defaults().is_empty() {
+        decoder.push_str(exact_plan::code_links::FIELD_DEFAULTS);
+    }
     if !p.refusals.is_empty() {
         decoder.push_str(".with_refusals()");
     }
@@ -823,6 +771,8 @@ pub fn linked_styles(p: &Plan) -> Option<String> {
     )
     .map(|(styles, _)| styles)
 }
+
+const ANDROID_STYLES: Links = dynamic(StyleColumn::Web);
 
 fn style_entries(
     p: &Plan,
@@ -885,6 +835,7 @@ fn style_entries(
     let mut open_edge = false;
     let mut paints = false;
     let mut bound_paint = false;
+    let mut selection = unread;
     let mut open_paint = false;
     let mut rotation = None;
     let mut photo = false;
@@ -1152,8 +1103,10 @@ fn style_entries(
             open_edge = true;
         }
         let edge = border_style || operand.is_some_and(|p| p.border_width_side().is_some());
-        let forms = exact_core_plan::guarded_forms::<STYLE_CHOICES>;
-        let Some(forms) = forms(p, &b, parse_fn) else {
+        let forms = native::product_forms(p, &b, base_links).or_else(|| {
+            paint::optional_scheme(p, &b, parse_fn).inspect(|_| selection |= paint::OPTIONAL_SCHEME)
+        });
+        let Some(forms) = forms else {
             if literal.is_none() {
                 open_numbers |= exact_core_plan::theme_takes_number(b.id);
                 if id == StyleId::TextColor
@@ -1198,6 +1151,13 @@ fn style_entries(
                     {
                         table_choices.insert(binding);
                     }
+                    style::open_literals(p, &b, parse_fn, &mut |v, d| {
+                        let table = |prop| exact_core_plan::baked::needs_table(prop, v, &d);
+                        if !p.regions.is_empty() && operand.is_some_and(table) {
+                            table_choices.insert(binding);
+                        }
+                        arm(v, d)
+                    })?;
                     if id == StyleId::LineHeight {
                         table_choices.insert(binding);
                         if let Some(v) = exact_core_plan::fixed_template(p, &b) {
@@ -1209,16 +1169,10 @@ fn style_entries(
                         }
                         continue;
                     }
-                    if let Some(v) = exact_core_plan::fixed_template(p, &b) {
-                        if let Some(
-                            d @ Declaration::Set(StyleValue::Math(_) | StyleValue::Inset(_)),
-                        ) = parse_fn(p, &b, &v)
-                        {
-                            arm(&v, d)?;
-                            continue;
-                        }
+                    if let Some((v, d)) = style::fixed_length(p, &b, parse_fn) {
+                        arm(&v, d)?;
+                        continue;
                     }
-                    style::open_padding(p, &b, parse_fn, &mut arm)?;
                     for term in style::open_lengths(p, &b, parse_fn)? {
                         let (prefix, suffix, subtract) = (term.prefix, term.suffix, term.subtract);
                         table_choices.insert(binding);
@@ -1399,7 +1353,6 @@ fn style_entries(
     } else {
         out.push_str(", baked: Some(exact_core_plan::baked::prepare)");
     }
-    let mut selection = unread;
     if root_paint {
         selection |= exact_core_plan::ROOT_FONT;
     }

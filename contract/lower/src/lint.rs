@@ -368,6 +368,9 @@ pub(crate) fn unknown_attr(tag: &str, a: &Attr) -> LowerError {
 
 pub(crate) fn attr_refusal(tag: &str, a: &Attr, replacement: Option<&str>) -> LowerError {
     let hint = match replacement {
+        None if a.name == "swipeIndicator" => {
+            ". Remove `swipeIndicator` and put the action on a visible button".into()
+        }
         None if a.name.starts_with("--")
             && matches!(&a.value, Expr::Str(text, _) if crate::var_tokens::reads_owner(text)) =>
         {

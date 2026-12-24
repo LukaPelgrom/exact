@@ -1224,6 +1224,25 @@ fn a_fn_t_stays_a_fn_beside_any_import() {
 }
 
 #[test]
+fn field_defaults_leave_a_handler_named_like_an_imported_shape() {
+    let dir = Dir::new("alias-handler");
+    dir.write("shape.contract", "type Item = { n: number = 7 }\n");
+    let root = dir.write(
+        "app.contract",
+        r#"use Item as Pick from "./shape.contract"
+component App:
+  state n = 0
+  action Pick:
+    n = n + 1
+  view:
+    button press=Pick() testId="pick":
+      text n.toString() testId="result"
+"#,
+    );
+    contract::compile_path(&root).unwrap();
+}
+
+#[test]
 fn an_aliased_shape_spelled_path_is_still_its_constructor() {
     let dir = Dir::new("alias-path");
     dir.write("ui.contract", "type path = {\n  n: number,\n}\n");

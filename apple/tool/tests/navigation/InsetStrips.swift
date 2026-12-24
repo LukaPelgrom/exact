@@ -11,9 +11,9 @@ private final class StripScroll: UIScrollView {
 
 extension Snapshot {
   @MainActor fileprivate func publish(
-    _ host: SessionView, node: UInt32 = 11, left: Float, top: Float
+    _ host: SessionView, node: UInt32 = 11, left: Float, top: Float, axes: UInt32 = 3
   ) {
-    let row = ExactSceneScrollPosition(node: node, axes: 3, left: left, top: top)
+    let row = ExactSceneScrollPosition(node: node, axes: axes, left: left, top: top)
     let writes = ScrollPositionWrites(Revision(scroll_positions: [row]), self)
     position = row
     writes.apply(to: host)
@@ -455,7 +455,7 @@ extension FoldHostProbeMain {
     resizeSidebar(40, expected: 21)
     resizeSidebar(0, expected: 0)
     let settled = strip.originWrites
-    requests.publish(host, left: 0, top: 14)
+    requests.publish(host, left: 0, top: 14, axes: 6)
     check(strip.originWrites == settled, "a gallery reset rewrote the fitted offset")
     resizeSidebar(40, expected: 0)
     // The same width change on an ordinary vertical list belongs to UIKit.
@@ -769,7 +769,7 @@ extension FoldHostProbeMain {
     resize(374, 565, 673)
     check(list.contentOffset.y == 69, "an unrelated request lost the inspector row")
     resize(280, 564, 550)
-    requests.publish(host, left: 14, top: 0)
+    requests.publish(host, left: 14, top: 0, axes: 6)
     resize(374, 565, 673)
     check(
       list.contentOffset.y == 0,

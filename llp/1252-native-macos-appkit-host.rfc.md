@@ -550,6 +550,23 @@ When a header has a search field, use the field’s own scene identity and gener
 
 The scene accepts the field through its own header cover. Keep that exception local to the installed item. A disabled field, inert ancestor, blocking modal or detached editor cannot use it. Reuse the single-line field’s composition and draft handling. A covered input has no second editor in the document.
 
+#### The subtitle in a native header
+
+The window's subtitle is the first plain text after the heading of the
+page in front (LLP 1172.007 E7), with white space collapsed. Choose the
+page as the Settings title does. Read the text on every applied revision
+of an app that may have one. The native engine takes the header out of
+the page even when the app links no toolbar, so the subtitle does not
+depend on the navigation chrome. The minimal engine keeps the header in
+the page, and the subtitle must not select the native one. A page without a subtitle clears it, and a change
+on a covered page appears when that page returns. A sheet shows the
+subtitle of its own page. Check two widths, a changing count, a page
+without a subtitle, a change on a covered page, Back, a sheet and a
+visit whose page is not on screen with
+`a_header_subtitle_follows_the_page_in_front`. Check an app with neither
+document titles nor navigation chrome with
+`a_header_subtitle_shows_without_navigation_chrome`.
+
 #### Back in a native header
 
 When one presented stack can go back, its visible header may name the

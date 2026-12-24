@@ -90,7 +90,11 @@ in the header and check that the keyboard closes and **Add Guest** returns.
 - **`focus=` and `blur=`** say when a field is being edited: here the bar shows Done meanwhile.
 - **Search** lives in the bar: `contract vocab search`. Native iOS Back commits its edit and blur before removing the route.
 - Put live results above the editor.
-- **On scroll,** an iOS drag on a `list` or `scroll` that reaches the keyboard pulls it down;
-  Android's leaves it. `keyboardDismissMode`: `"on-drag"` puts it away as the drag starts,
-  `"interactive"` pulls it down on both, `"none"` keeps it up.
-  Composer: [chat thread](chat-thread.md).
+- On a `list` or `scroll`, dragging down to the keyboard pulls it down on iOS
+  and leaves it up on Android. Set `keyboardDismissMode` to `"interactive"` to
+  pull it down on both, `"on-drag"` to dismiss as the drag starts, or `"none"`
+  to keep it up. See the [chat thread](chat-thread.md) for a composer.
+- On iOS, use `textarea bind=definition keyboardDismissMode="interactive"`
+  to drag from inside the editor, even with one line of text. Reverse the drag
+  to keep typing at the same caret. The editor needs no enclosing `scroll`.
+  Omit the attribute on a `textarea` for other targets.

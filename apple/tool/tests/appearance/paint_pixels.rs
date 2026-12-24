@@ -401,7 +401,7 @@ fn simple_box_pixels_match_the_masked_path() -> Result<()> {
     let hover = build::build_app_from(
         development,
         "apple-appearance",
-        &super::super::styled_hover_source()?,
+        &super::super::hover::styled_hover_source()?,
     )?;
     assert_eq!(dev.bundle, hover.bundle);
     device.install(&dev)?;
@@ -438,16 +438,26 @@ struct GlyphInk {
 
 fn check_blurred_glyphs(image: &Pixels) -> std::result::Result<(), String> {
     let mut samples = [GlyphInk::default(); 8];
+    let mut fills = [[0usize; 2]; 2];
     let edges = [image.height / 3, image.height / 2, image.height * 2 / 3];
     for y in image.height / 10..image.height * 19 / 20 {
         let row = edges.partition_point(|&edge| y >= edge);
         for x in 0..image.width {
-            let ink = &mut samples[2 * row + usize::from(x >= image.width / 2)];
-            let shade = image.rgb(x, y)[0];
+            let half = usize::from(x >= image.width / 2);
+            let ink = &mut samples[2 * row + half];
+            let rgb = image.rgb(x, y);
+            let shade = rgb[0];
+            // The red indicators leave the red channel white for the glyph comparison.
+            if shade >= 224 && rgb[1] < 224 {
+                fills[half][usize::from(rgb[1] >= 32)] += 1;
+            }
             ink.total += usize::from(255 - shade);
             ink.dark += usize::from(shade < 32);
             ink.edge += usize::from((32..224).contains(&shade));
         }
+    }
+    if fills[1][0] <= 100 || fills[0][1] <= 100 || fills[0][1] <= 2 * fills[1][1] {
+        return Err(format!("expected blurred and sharp fills: {fills:?}"));
     }
     let [tight, regular, blur, sharp, filled, cleared, reset, plain] = samples;
     let blurred = |ink: GlyphInk, reference: GlyphInk| {
@@ -478,7 +488,7 @@ fn check_blurred_glyphs(image: &Pixels) -> std::result::Result<(), String> {
 }
 
 #[test]
-#[ignore = "compares blurred and sharp UIKit and Core Text glyphs on an owned simulator"]
+#[ignore = "compares blurred and sharp glyphs and fills on an owned simulator"]
 fn foreground_blur_reaches_the_core_text_renderer() -> Result<()> {
     let _lease = super::super::appearance_lease()?;
     let glyph = include_str!("blur.contract");

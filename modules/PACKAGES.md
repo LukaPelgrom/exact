@@ -307,6 +307,8 @@ Add `"packages": ["@exact/maps"]` to `app.json`. On iOS and macOS,
 For the iOS simulator, build a standalone app with `exact build ios --sdk simulator`.
 The prebuilt host used by `exact dev ios` cannot load the map provider.
 Other targets refuse any import from `@exact/maps`, including a type alone.
+To draw routes and areas under tappable markers on the web,
+[install the app-owned maps view](AUTHORING.md#draw-routes-and-areas-on-the-web).
 
 ```contract
 use Map, MapCenter, MapRegion from "@exact/maps"
@@ -358,8 +360,13 @@ grant `"fs.write app:/tmp"`. Each read returns a fresh copy. The session
 deletes any remaining clips when it ends.
 
 - On iOS, add `apple.permissions.NSMicrophoneUsageDescription` to
-  `app.json` and start recording from a foreground user action. In the
-  Swift provider, use `try await self.context.readFile(path, for: call)`
+  `app.json` and start recording from a foreground user action. Capture
+  stops after ten minutes or when iOS interrupts it. Call
+  `stopAudioRecording()` to finish early or collect the finished clip
+  before starting another. Its duration comes from the audio frames.
+  An interruption can leave a shorter clip. If the encoder fails or
+  the file has no frames, the call fails.
+  In the Swift provider, use `try await self.context.readFile(path, for: call)`
   for the bytes and `try await self.context.removeFile(path, for: call)`
   to discard them. Pass the operation's `CallContext` as `call`.
 - On the web, use `await storage.fs.readFile(path)` and

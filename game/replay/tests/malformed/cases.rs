@@ -223,6 +223,16 @@ pub fn cases() -> Vec<Case> {
             bytes: nothing_held(&capsule, "4294967296").into_bytes(),
             text: true,
         },
+        Case {
+            name: "a sign in place of a hexadecimal digit",
+            code: text_code("E0952"),
+            bytes: capsule
+                .to_text()
+                .unwrap_or_default()
+                .replace("arguments 01", "arguments +1")
+                .into_bytes(),
+            text: true,
+        },
     ]
 }
 

@@ -96,10 +96,11 @@ pub(super) fn place_simple_abs_children(
         let automatic = |side: usize| cs.inset[side] == LengthValue::Auto;
         let entry = (automatic(3) && automatic(1) || automatic(0) && automatic(2))
             .then(|| static_entry(parent, ch, cs, content));
-        let mut abs = containing.resolve(cs, entry, tree.calc_table())?;
+        let mut abs = containing.resolve(cs, entry, tree.calc_table());
+        let abs = abs.as_mut()?;
         let solver = cs.display.child_solver();
         let (id, child_run, child) = if cinfo.children.is_empty() {
-            cold.solve_childless_absolute(ctx, (ch, &cinfo), &mut abs)?
+            cold.solve_childless_absolute(ctx, (ch, &cinfo), abs)?
         } else {
             if abs.shrinks {
                 // The shrink-to-fit width is the max-content width when that fits
@@ -136,7 +137,7 @@ pub(super) fn place_simple_abs_children(
             (id, child_run, ctx.arena.read_child(id, cs)?)
         };
         let answer = (id, child_run, false);
-        let item = cold.place_absolute(&containing, (ch, solver), &abs, answer, child.size);
+        let item = cold.place_absolute(&containing, (ch, solver), abs, answer, child.size);
         placed.push_retained(item);
         if let Some(port) = port {
             bounds.include_reachable(child.overflow, item.offset, port, scroll_axes(parent));

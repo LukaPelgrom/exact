@@ -11,6 +11,8 @@ routes nav:
 type Note = {
   id: Id<Note, number>,
   title: string,
+  // Replies written before notes could be pinned omit it.
+  pinned: bool = false,
 }
 
 enum Draft = Clean | Editing(noteId: Id<Note, string>, text: string)
@@ -85,6 +87,8 @@ component NotesList:
       for n in list key=n.id:
         button press=open(n.id) appearance="none" testId=`row-${formatId(n.id)}`:
           text n.title color="note.ink" testId=`title-${formatId(n.id)}`
+        if n.pinned:
+          text "Pinned" testId=`pinned-${formatId(n.id)}`
 
 component NoteDetail:
   inject:

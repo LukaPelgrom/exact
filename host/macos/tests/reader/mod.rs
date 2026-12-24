@@ -41,7 +41,12 @@ fn exercise_reader(worker: bool) {
     finished = finished + 1
   action closed:
     active = false
-  state body = "data:text/html,%3Cstyle%3Ebody{margin:0;height:90px}%3C/style%3EShort"
+  state body = "data:text/html,<style>body{margin:0;height:90px}</style>Hello <a href='https://example.com/'>a link</a>"
+  state last = ""
+  action went(e: FrameNavigation):
+    last = `${e.url}|${e.destination}|${e.navigationId}`
+    preventDefault()
+    openURL(e.destination)
   action reveal:
     loads = loads + 1
   action next:
@@ -63,7 +68,8 @@ fn exercise_reader(worker: bool) {
       button press=reset testId="reset":
         text "Reset"
       text `${loads}` testId="loads"
-      iframe src=body sandbox="" width="100%" testId="inline" load=reveal
+      text last testId="last"
+      iframe src=body sandbox="" width="100%" testId="inline" load=reveal navigate=went
       if showing:
         iframe "/message.html" sandbox="" width="100%" testId="message"
       button press=start testId="start":

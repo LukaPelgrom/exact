@@ -2,7 +2,7 @@
 //! point's cell ring by ring, together with the others of its batch, until no
 //! box past the ring can be nearer than what it holds.
 
-use crate::index::Key;
+use crate::index::{cell, Key};
 use crate::members::{Item, Members};
 use crate::query::{Nearest, Scratch, View};
 use crate::search::{apart, cube, within, Fallback, Held, SLACK};
@@ -335,7 +335,7 @@ impl View<'_> {
             self.point("the point a nearest query asks about", r.point);
             let max = self.greatest("a nearest query's greatest distance", r.max);
             let p = wide(r.point);
-            let c = axes(|i| self.index.cell(p[i]));
+            let c = axes(|i| cell(self.index.size, p[i]));
             front.best.clear();
             front.far.clear();
             front.found.clear();

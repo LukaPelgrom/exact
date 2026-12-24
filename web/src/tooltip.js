@@ -5,7 +5,13 @@
     if (current && !valid(current)) dismiss();
   });
   function tooltipFor(anchor) {
-    for (const attribute of ['aria-controls', 'aria-describedby']) {
+    /*interest{*/const id = anchor.getAttribute('data-exact-interestfor');
+    if (id) {
+      const tip = document.getElementById(id);
+      if (tip?.matches('[popover=hint],[role=tooltip][popover=manual]') && root.contains(tip)) return tip;
+      return;
+    }
+    /*}else{*//*}interest*/for (const attribute of ['aria-controls', 'aria-describedby']) {
       for (const id of anchor.getAttribute(attribute)?.split(/\s+/) ?? []) {
         const tip = document.getElementById(id);
         if (tip?.matches('[role=tooltip][popover=manual]') && root.contains(tip)) return tip;
@@ -42,7 +48,8 @@
     observer.disconnect();
     if (current?.tip.matches(':popover-open')) current.tip.hidePopover();
     /*chord{*/current?.tip.removeAttribute('data-tooltip-shortcut');/*}else{*//*}chord*/
-    restoreLimits(current);
+    /*interest{*/current?.tip.removeAttribute('data-exact-hint');
+    /*}else{*//*}interest*/restoreLimits(current);
     /*follow{*/resizeObserver?.disconnect(); cancelAnimationFrame(tracking);/*}else{*//*}follow*/
     current = undefined;
   }
@@ -88,14 +95,14 @@
     }
   }/*}else{*//*}follow*/
   function arm(event, keyboard) {
-    const anchor = event.target.closest?.('[aria-controls],[aria-describedby]');
+    const anchor = event.target.closest?.('[aria-controls],[aria-describedby]/*interest{*/,[data-exact-interestfor]/*}else{*//*}interest*/');
     /*background{*/if (!keyboard && !anchor && current?.keyboard && event.target.getClientRects().length) return dismiss();/*}else{*//*}background*/
     if (!anchor || keyboard && !anchor.matches(':focus-visible')) return;
     if (current?.anchor === anchor && current.keyboard === keyboard) return;
-    if (!keyboard && !current && event.relatedTarget?.closest?.('[aria-controls],[aria-describedby]') === anchor) return;
+    if (!keyboard && !current && event.relatedTarget?.closest?.('[aria-controls],[aria-describedby]/*interest{*/,[data-exact-interestfor]/*}else{*//*}interest*/') === anchor) return;
     dismiss();
     const tip = tooltipFor(anchor);
-    if (!tip || typeof tip.showPopover !== 'function') return;
+    if (!tip || typeof tip.showPopover !== 'function'/*interest{*/ || tip.matches(':popover-open')/*}else{*//*}interest*/) return;
     const rect = anchor.getBoundingClientRect();
     const fraction = keyboard || !rect.width ? 0.5 : Math.min(1, Math.max(0, (event.clientX - rect.left) / rect.width));
     const entry = {anchor, tip, keyboard, fraction, dialog: anchor.closest('dialog')};
@@ -106,14 +113,16 @@
         const label = shortcutLabel(anchor);
         if (label) tip.setAttribute('data-tooltip-shortcut',label);
       }/*}else{*//*}chord*/
-      tip.showPopover();
+      /*interest{*/entry.showing = true;
+      if (tip.matches('[popover=hint]')) tip.setAttribute('data-exact-hint', '');
+      /*}else{*//*}interest*/tip.showPopover();
       position(entry);
       /*follow{*/tracking = requestAnimationFrame(trackPosition);
       resizeObserver = new ResizeObserver(follow);
       resizeObserver.observe(anchor);
       resizeObserver.observe(tip, {box:'border-box'});
       if (anchor.parentElement) resizeObserver.observe(anchor.parentElement);/*}else{*//*}follow*/
-      observer.observe(root, {subtree: true, childList: true, characterData: true, attributes: true, attributeFilter: ['aria-controls','aria-describedby','id','open','popover','role','hidden']});
+      observer.observe(root, {subtree: true, childList: true, characterData: true, attributes: true, attributeFilter: [/*interest{*/'data-exact-interestfor',/*}else{*//*}interest*/'aria-controls','aria-describedby','id','open','popover','role','hidden']});
     }, keyboard ? /*focus*/180 : /*hover*/380);
   }
   function leave(event, keyboard) {
@@ -141,10 +150,17 @@
   for (const type of ['pointerdown', 'pointercancel', 'scroll', 'close'])
     root.addEventListener(type, dismiss, true);
   root.addEventListener('beforetoggle', event => {
-    if (current && event.newState === 'open' && event.target !== current.tip && event.target.popover === 'auto') dismiss();
+    /*interest{*/// An explicit opening during the delay belongs to the press, even after the pointer leaves.
+    if (current && event.target === current.tip && !current.showing && event.newState === 'open') dismiss();
+    if (current && event.target === current.tip && event.newState === 'closed') {
+      queueMicrotask(() => { if (current?.tip === event.target && !event.target.matches(':popover-open')) dismiss(); });
+    }
+    /*}else{*//*}interest*/if (current && event.newState === 'open' && event.target !== current.tip && event.target.popover === 'auto') dismiss();
   }, true);
   root.addEventListener('keydown', event => {
-    /*keydown{*/if (current) dismiss();/*}else{*/if (event.key !== 'Escape' || !current) return;
+    /*keydown{*/if (current) dismiss();/*}else{*/if (!current) return;
+    if ((event.key === 'Enter' || event.key === ' ') && current.anchor.contains(event.target)) return dismiss();
+    if (event.key !== 'Escape') return;
     if (current.tip.matches(':popover-open')) event.preventDefault();
     dismiss();/*}keydown*/
   }, true);

@@ -47,7 +47,7 @@ impl Hooks {
             include_str!("unsupported.js")
         };
         compact_parts(
-            include_str!("textarea.js"),
+            &crate::routes::select_template(include_str!("textarea.js"), "atoms", self.atoms),
             &[
                 ("unsupported", unsupported),
                 ("single", pick(!plain_input, "&&n.localName==='input'")),

@@ -220,6 +220,20 @@ fn seeded_sources(
         "readonly textarea must set UITextView.isEditable = false",
     );
     seed(
+        "no-dismissal",
+        "TextArea.swift",
+        "syncTextAreaDismissal(self, reset: false)",
+        "if !$active { syncTextAreaDismissal(self, reset: false) }",
+        "short textarea must accept a dismissal drag",
+    );
+    seed(
+        "sticky-dismissal",
+        "TextAreaDismissal.swift",
+        "applyKeyboardDismissal(area, row)",
+        "if !$active || row != nil { applyKeyboardDismissal(area, row) }",
+        "removing dismissal must restore a fitting composer",
+    );
+    seed(
         "restyled",
         "GrowingTextArea.swift",
         "guard markedTextRange == nil else { return }",
@@ -523,6 +537,13 @@ fn textarea_shared_protocol_ime_readonly_and_w1_seeds_on_simulator_1245_s2() {
     let bridge = dir.join("Scene.h");
     fs::write(&bridge, header).unwrap();
     fs::write(dir.join("Scene.swift"), scene).unwrap();
+    let applier = include_str!("../../swift/Applier.swift");
+    let start = applier
+        .find("@MainActor func applyKeyboardDismissal")
+        .unwrap();
+    let (dismissal, _) = applier[start..]
+        .split_once("#if SCROLL && VIEWPORT")
+        .unwrap();
     let links = dir.join("Links.swift");
     let methods = [
         text_input_hints(true).as_str(),
@@ -532,7 +553,7 @@ fn textarea_shared_protocol_ime_readonly_and_w1_seeds_on_simulator_1245_s2() {
     .concat();
     fs::write(
         &links,
-        format!("import UIKit\nextension SessionView {{\n{methods}}}\n"),
+        format!("import UIKit\n{dismissal}\nextension SessionView {{\n{methods}}}\n"),
     )
     .unwrap();
     let sdk = sdk_tool(
@@ -601,6 +622,7 @@ fn textarea_shared_protocol_ime_readonly_and_w1_seeds_on_simulator_1245_s2() {
         "ReplaceText.swift",
         "SelectEditorText.swift",
         "TextArea.swift",
+        "TextAreaDismissal.swift",
         "TextAreaSelection.swift",
         "MarkdownMenu.swift",
         "InsetTextField.swift",
@@ -611,6 +633,7 @@ fn textarea_shared_protocol_ime_readonly_and_w1_seeds_on_simulator_1245_s2() {
     .map(|file| swift.join(file))
     .to_vec();
     sources.push(manifest.join("tests/s2_textarea/Normalization.swift"));
+    sources.push(manifest.join("tests/s2_textarea/Scrolling.swift"));
     sources.push(manifest.join("../selection/TextReplacement.swift"));
     sources.push(manifest.join("../selection/MarkdownEdit.swift"));
     sources.push(dir.join("Scene.swift"));

@@ -882,7 +882,7 @@ component App:
 }
 
 #[test]
-fn a_partial_position_calculation_does_not_select_a_reader() {
+fn a_partial_position_calculation_cannot_supply_the_returned_length() {
     let source = r#"
 component App:
   state gap = 12
@@ -890,9 +890,8 @@ component App:
   view:
     view position="absolute" top=`calc(env(safe-area-inset-top) + ${gap}px)${suffix}`
 "#;
-    let links = exact_core_link::emit_tier2(&contract::compile(source).unwrap()).unwrap();
-    assert!(!links.contains("Op::InputPx"));
-    assert!(!links.contains("enable_insets"));
+    let error = exact_core_link::emit_tier2(&contract::compile(source).unwrap()).unwrap_err();
+    assert!(error.contains("top") && error.contains("pixel"), "{error}");
 }
 
 #[test]

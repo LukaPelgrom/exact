@@ -13,6 +13,7 @@ impl Held {
         selected: Option<SelectedSite>,
         expect: Option<&str>,
     ) -> Result<Said, Refused> {
+        self.require_replay("set-style", Code::EditRefused)?;
         let (
             Record::SetStyle {
                 test_id,

@@ -552,15 +552,19 @@ component App:
 "#;
 
 pub(crate) fn clock_fixture(source: &str) -> contract::CompiledCollection {
+    let dir = clock_app(source);
+    contract::compile_path_collection_mapped(&dir.path().join("app.contract")).unwrap()
+}
+
+fn clock_app(source: &str) -> tempfile::TempDir {
     let dir = tempfile::tempdir().unwrap();
-    let source_path = dir.path().join("app.contract");
-    std::fs::write(&source_path, source).unwrap();
+    std::fs::write(dir.path().join("app.contract"), source).unwrap();
     std::fs::copy(
         Path::new(env!("CARGO_MANIFEST_DIR")).join("../../apps/notes/fixtures/local/app.json"),
         dir.path().join("app.json"),
     )
     .unwrap();
-    contract::compile_path_collection_mapped(&source_path).unwrap()
+    dir
 }
 
 fn clock_engine(app: &contract::CompiledCollection) -> Collecting {
@@ -624,6 +628,42 @@ fn clocked_origin_open_uses_the_first_supplied_exact_time_answer() {
             Value::str("fr-FR"),
         ])),
     );
+}
+
+#[test]
+fn a_localized_clock_without_a_time_resource_follows_regional_changes() {
+    use exact_plan::Value;
+    let source = CLOCK_FIXTURE
+        .replace(
+            "resource wall = exactTime() as shape Clock",
+            r#"derive time = formatTime(46800000, 0, "short")"#,
+        )
+        .replace("      button", "      text time\n      button");
+    let dir = clock_app(&source);
+    let strings = dir.path().join("strings");
+    std::fs::create_dir(&strings).unwrap();
+    for tag in ["en", "de"] {
+        std::fs::write(strings.join(format!("{tag}.json")), "{}").unwrap();
+    }
+    let app = contract::compile_path_collection_mapped(&dir.path().join("app.contract")).unwrap();
+    assert!(app.plan.plan().texts.is_empty());
+    assert!(ClockEntries::for_plan(&app.plan).wall);
+    let mut engine = clock_engine(&app);
+    clock::open_wall(&mut engine, "/", || (std::time::SystemTime::now(), 0.)).unwrap();
+    for (format, expected) in [("en-US-u-hc-h23", "13:00"), ("en-US-u-hc-h12", "1:00 PM")] {
+        clock::refresh_wall(
+            &mut engine,
+            std::time::SystemTime::now,
+            "UTC".into(),
+            Some(("en-US".into(), format.into())),
+        )
+        .unwrap();
+        assert_eq!(
+            engine.derive("time"),
+            Some(&Value::str(expected)),
+            "{format}"
+        );
+    }
 }
 
 #[test]
@@ -856,7 +896,7 @@ fn wall_correction_reaches_the_next_tick_without_moving_its_deadline() {
     now.set(500.);
     let corrected = 10_000. + 86_400_000.;
     let date = UNIX_EPOCH + std::time::Duration::from_millis(86_410_500);
-    clock::refresh_wall(&mut engine, || date, "America/Vancouver".into()).unwrap();
+    clock::refresh_wall(&mut engine, || date, "America/Vancouver".into(), None).unwrap();
     assert_eq!(engine.now_ms(), 0.);
     assert_eq!(
         engine.resource("wall"),

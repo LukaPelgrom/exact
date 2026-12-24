@@ -1,6 +1,6 @@
 // Without a focused control the browser delivers keys to body, outside the route host.
 function routeKey(e){
-  if(e.target!==r||e.defaultPrevented||r.querySelector('dialog:modal'))return;
+  if(e.target!==r||e.key==null||e.defaultPrevented||r.querySelector('dialog:modal'))return;
   const hosts=[...r.querySelectorAll('[data-route-navigate]')].filter(n=>
     n._navigateRun&&!n.closest('[inert]')&&n.getClientRects().length&&getComputedStyle(n).visibility==='visible');
   if(hosts.length!==1)return;

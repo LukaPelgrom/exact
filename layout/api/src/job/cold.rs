@@ -277,11 +277,19 @@ impl<'a> ColdContext<'a> {
                     .is_some_and(|o| o.held == Held::Renewed && o.accepted() != Some(fragment))
     }
 
-    /// Whether `node` stands as an earlier layout placed it in `fragment`.
+    /// Whether `node` stands as a layout of its container at `placed` put it, in `fragment`.
+    /// A new inset moves a relative box, whose own layout keeps its epoch.
     #[inline]
-    pub fn stands(&self, ctx: &StepContext<'_>, node: NodeKey, fragment: FragmentId) -> bool {
+    pub fn stands(
+        &self,
+        ctx: &StepContext<'_>,
+        node: NodeKey,
+        fragment: FragmentId,
+        placed: Epoch,
+    ) -> bool {
         let epoch = ctx.tree.epoch(node);
-        !self.outdated(node, fragment)
+        ctx.tree.style_epoch(node) <= placed
+            && !self.outdated(node, fragment)
             && (ctx.arena).with(fragment, |f| f.node == node && f.key.1 == epoch)
     }
 

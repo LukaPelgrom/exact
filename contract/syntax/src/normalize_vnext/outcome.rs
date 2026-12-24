@@ -16,6 +16,7 @@ struct OutcomeCtx {
     muts: BTreeSet<String>,
     shadowed: BTreeSet<String>,
     used_gates: BTreeSet<String>,
+    idle_tests: BTreeSet<String>,
 }
 
 /// Hoist gated resource `when cond` into the declaring component's `derives` (`__gate_<r>`)
@@ -59,6 +60,7 @@ pub(super) fn rewrite_component_outcomes(c: &mut Component, shapes: &[ShapeDecl]
         muts,
         shadowed: BTreeSet::new(),
         used_gates: BTreeSet::new(),
+        idle_tests: BTreeSet::new(),
     };
     for s in &mut c.states {
         rewrite_outcome_expr(&mut s.expr, &mut ctx);
@@ -116,9 +118,10 @@ pub(super) fn rewrite_component_outcomes(c: &mut Component, shapes: &[ShapeDecl]
 
     // Only hoist `when cond` into `derive __gate_<r>` for gated resources actually observed
     // by `Outcome` constructs (`P9`: zero extra bytes or unconditional boot eval otherwise).
-    if !ctx.used_gates.is_empty() {
+    if !ctx.used_gates.is_empty() || !ctx.idle_tests.is_empty() {
         let mut hoisted_gates = Vec::new();
         for r in &mut c.resources {
+            r.tests_idle |= ctx.idle_tests.contains(&r.name);
             if !ctx.used_gates.contains(&r.name) {
                 continue;
             }
@@ -222,6 +225,9 @@ fn rewrite_outcome_expr(e: &mut Expr, ctx: &mut OutcomeCtx) {
                 let name = name.clone();
                 if !ctx.shadowed.contains(name.as_str()) {
                     if let Some(gate) = ctx.res_gates.get(name.as_str()).cloned() {
+                        if variant == OutcomeVariant::Idle {
+                            ctx.idle_tests.insert(name.clone());
+                        }
                         if gate.is_some()
                             && matches!(variant, OutcomeVariant::Ok | OutcomeVariant::Idle)
                         {

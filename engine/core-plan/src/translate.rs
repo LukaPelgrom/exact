@@ -1,9 +1,10 @@
 use crate::{
     binding_name, catalog,
     code::{self, Value},
-    inspect,
+    inspect, node_bindings,
     paint::{PaintField, PaintValue},
     support::{Field, Lower},
+    vocab::PropId,
     AdmissionHost, BindingKey, Declaration, Links, RegionLinks, StyleColumn, STYLE_MASK,
 };
 use alloc::{format, string::String, vec, vec::Vec};
@@ -47,19 +48,59 @@ pub fn valid_href_scheme(s: &str) -> bool {
     })
 }
 
-/// A named value that cannot produce the first revision in this catalogue.
+// Restored or fetched strings can differ from the initial value.
+fn may_supply(p: &Plan, b: &BindingsRow, test: impl Fn(&str) -> bool) -> bool {
+    let mut found = false;
+    !code::closed_string_words(p, b, |word| found |= test(word)) || found
+}
+
+/// Only external destinations need the URL launcher.
+pub fn plan_uses_hrefs(p: &Plan) -> bool {
+    let external = |s: &str| !s.is_empty() && (!s.starts_with('/') || s.starts_with("//"));
+    p.bindings
+        .iter()
+        .any(|b| b.is_prop(PropId::Href) && may_supply(p, &b, external))
+}
+
+/// An explicit role takes precedence over the role implied by a nonempty href.
+pub fn plan_uses_link_role(p: &Plan) -> bool {
+    let link = |word: &str, implicit| {
+        role_token(word).map_or(implicit, |t| t.eq_ignore_ascii_case("link"))
+    };
+    p.nodes.iter().any(|n| {
+        let property = |id| node_bindings(p, &n).filter(|b| b.is_prop(id)).last();
+        let href = property(PropId::Href);
+        let role = property(PropId::AccessibilityRole);
+        let choices = |b| code::tested_strings::<true>(p, b);
+        // Only pair arms that read the same settled Boolean on this node.
+        if let (Some((Some(x), urls)), Some((Some(y), roles))) = (
+            href.as_ref().and_then(choices),
+            role.as_ref().and_then(choices),
+        ) {
+            if x == y {
+                return (0..2).any(|i| link(roles[i].1, !urls[i].1.is_empty()));
+            }
+        }
+        let implicit = href.is_some_and(|b| may_supply(p, &b, |s| !s.is_empty()));
+        role.map_or(implicit, |b| may_supply(p, &b, |s| link(s, implicit)))
+    })
+}
+
+/// First authored role recognized by the scene catalogue.
+fn role_token(word: &str) -> Option<&str> {
+    word.split_ascii_whitespace().find(|token| {
+        catalog::ROLES
+            .iter()
+            .any(|(name, _)| name.eq_ignore_ascii_case(token))
+    })
+}
+
+/// Whether this catalogue accepts the named value on the first revision.
 #[inline(never)]
 pub(super) fn first_word(rule: Lower, word: &str) -> bool {
     use exact_core::scene_delta::StringProperty;
     match rule {
-        Lower::Property(Field::Role) => {
-            word.trim().is_empty()
-                || word.split_ascii_whitespace().any(|token| {
-                    catalog::ROLES
-                        .iter()
-                        .any(|(name, _)| name.eq_ignore_ascii_case(token))
-                })
-        }
+        Lower::Property(Field::Role) => word.trim().is_empty() || role_token(word).is_some(),
         Lower::Property(Field::String(StringProperty::NavigationBar)) if cfg!(exact_native) => {
             exact_core::scene_delta::Properties::navigation_mode(word).is_ok()
         }

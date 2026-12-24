@@ -1112,6 +1112,7 @@ pub(crate) fn attach_effect_hosts(
     let enabled = |uses: fn(&exact_plan::Plan) -> bool| !canvas && (reloadable || uses(plan));
     if enabled(exact_core_plan::uses_text_selection) {
         if reloadable || exact_core_plan::uses_selectable_paragraph(plan) {
+            sources.swift(hooks.tier2_text, "selection/MeasuredParagraph");
             let links = reloadable || exact_core_plan::presentation::uses_paragraph_links(plan);
             let file = super::swift(links, "ParagraphLinks", "NoParagraphLinks");
             sources.group(

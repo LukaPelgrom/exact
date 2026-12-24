@@ -60,6 +60,23 @@ fn seeded_script_packages_verify_the_export_on_every_load() {
             .bytes
     };
     let code = module(include_str!("../../../apps/web-fixture/data/app.ts"));
+    let split = |before: &str, after: &str| {
+        let source = include_str!("split.contract").replace(before, after);
+        let mut split = contract::compile(&source).unwrap();
+        split.app_id = plan.app_id.clone();
+        split
+    };
+    let scripted = split(
+        "component App:",
+        "component App:\n  resource answer = countLetters(\"aaa\") as shape number",
+    );
+    let app = script::describe(&dir, &scripted, false, code.clone()).unwrap();
+    script::decode(&encode(&app, &scripted).unwrap()).unwrap();
+    #[cfg(feature = "providers")]
+    {
+        let linked = split("nav = push", "copyText(\"open\")\n    nav = push");
+        exact_linux_api::providers::describe(&dir, &linked, false, [0; 32]).unwrap();
+    }
     let product = script::describe(&dir, &plan, false, code).unwrap();
     assert_eq!(product.provider(&plan), Provider::Script);
     let package = encode(&product, &plan).unwrap();

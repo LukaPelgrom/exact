@@ -63,6 +63,10 @@ pub enum Input {
     Reveal {
         target: String,
     },
+    Key {
+        target: String,
+        key: String,
+    },
     Enter {
         target: String,
     },
@@ -197,6 +201,7 @@ impl Display for Input {
                 )
             }
             Input::Reveal { target } => write!(f, "scroll {target}"),
+            Input::Key { target, key } => write!(f, "key {target} {}", quoted(key)),
             Input::Enter { target } => write!(f, "enter {target}"),
             Input::Pick { target, cancel } => {
                 write!(f, "pick {target}{}", if *cancel { " cancel" } else { "" })

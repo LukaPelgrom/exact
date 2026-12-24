@@ -17,12 +17,17 @@ fn retained_region(plan: &Plan, id: usize) -> bool {
         && !crate::list_window::contains_region(plan, id)
         && !crate::resource::range_rows::viewport_text(plan, id)
 }
-/// The two loops put their rows under the same DOM parent.
+/// The two loops put their rows under the same DOM parent. A loop at the top of a call's children
+/// counts when the component shows them in a row.
 pub(crate) fn nested_each(plan: &Plan, id: usize) -> bool {
     let mut region = &plan.regions[id];
     while let (None, Some(arm)) = (region.parent, region.arm) {
         region = plan.region(plan.arm(arm).region);
-        if region.kind == RegionKind::Each {
+        let filled = || {
+            plan.fill_call(arm)
+                .is_some_and(|call| plan.keyed_fills().contains(&call.def))
+        };
+        if region.kind == RegionKind::Each || filled() {
             return plan.regions[id].kind == RegionKind::Each;
         }
     }

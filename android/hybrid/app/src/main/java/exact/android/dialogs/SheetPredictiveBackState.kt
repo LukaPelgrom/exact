@@ -43,6 +43,9 @@ internal class SheetPredictiveBackState {
     val isActive: Boolean
         get() = phase != Phase.IDLE
 
+    val blocksInteraction: Boolean
+        get() = isActive || swipeActive
+
     fun onStarted(swipeEdge: Int, reducedMotion: Boolean, dismissable: Boolean): Boolean {
         if (phase == Phase.COMMITTING) {
             swipeActive = false
@@ -170,6 +173,22 @@ internal class SheetPredictiveBackState {
         cancelStartProgress = 0f
         cancelStartMs = 0L
     }
+}
+
+// Reduced motion skips the preview, but Back still takes the gesture from the canvas.
+internal fun SheetPredictiveBackState.startOnCanvas(
+    canvas: ExactCanvasView?, edge: Int, reducedMotion: Boolean, dismissable: Boolean,
+): Boolean {
+    val preview = onStarted(edge, reducedMotion, dismissable)
+    if (blocksInteraction) canvas?.cancelActiveInteractionForPredictiveBack()
+    return preview
+}
+
+// Back without a swipe also ends a wheel scroll before the sheet starts to leave.
+internal fun SheetPredictiveBackState.invokeOnCanvas(canvas: ExactCanvasView?): Long {
+    val token = onInvoked()
+    if (token != 0L) canvas?.cancelActiveInteractionForPredictiveBack()
+    return token
 }
 
 /**

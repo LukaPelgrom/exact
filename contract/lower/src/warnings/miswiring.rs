@@ -371,7 +371,7 @@ pub(super) fn navigation_keys(
             }) {
                 out.push(LowerError {
                     id: "lower-navigation-key",
-                    message: format!("the navigation root's `navigationKey` is the literal \"{root_literal}\", but its routes are keyed by their entry's id (`${{{entry}}}`): the root names the route to show, so a key that never changes never names a pushed one, and a push shows nothing. Key the root by the visit on top, `navigationKey=`${{top(nav).id}}``, and every route `navigationKey=`${{{entry}}}`` (docs/recipes/navigation-stack.md)"),
+                    message: format!("the navigation root's `navigationKey` is the literal \"{root_literal}\", but a route uses its visit ID (`${{{entry}}}`). A push leaves the root pointing to the same screen. Set navigationKey=`${{top(nav).id}}` on the root and navigationKey=`${{{entry}}}` on each route. See https://exact.expo.dev/docs/recipes/navigation-stack"),
                     span: root_key.span,
                 });
             }
@@ -384,7 +384,7 @@ pub(super) fn navigation_keys(
                     }
                     out.push(LowerError {
                         id: "lower-navigation-key",
-                        message: format!("this route's `navigationKey` is the literal \"{l}\", but the navigation root's is `${{top(nav).id}}`, the id of the visit on top (\"0\" at the stack's root): the root never names this route, so it is never the selected one (on iOS the screen has no native bar, and `logs` says `navigationKey \"0\" matches no route`). Key every route `navigationKey=`${{e.id}}``, or give the root an expression that names this key while the route is on top (the `rest` pattern's) (docs/agent-pitfalls.md)"),
+                        message: format!("this route's `navigationKey` is the literal \"{l}\", but the root selects a numeric visit ID with `${{top(nav).id}}`. The route never matches. On iOS the first screen can lose its bar and log `navigationKey \"0\" matches no route`. Key every route with its visit ID, as in navigationKey=`${{e.id}}`, or make the root select \"{l}\" while this route is on top. See https://exact.expo.dev/docs/reference/pitfalls/native-presentation-and-navigation-ios"),
                         span: route.span,
                     });
                 }

@@ -1,0 +1,19 @@
+component ReviewPrompt:
+  state reviews = 0
+  state paused = false
+  action review:
+    reviews = reviews + 1
+  action later:
+    paused = !paused
+  view:
+    row gap=12:
+      button "Review now" buttonStyle="bordered-prominent" press=review disabled=paused testId="review"
+      row -exact-return-presses="descendants":
+        button "Later" buttonStyle=(paused ? "filled" : "bordered") aria-pressed=paused press=later testId="later"
+      text `${reviews}` testId="reviews"
+    row gap=12:
+      button "Save" buttonStyle="filled" disabled=paused opacity=1 press=review testId="save"
+      button "Send" buttonStyle="bordered-prominent" aria-pressed=paused disabled=paused opacity=(paused ? 0.6 : 1) press=review testId="send"
+      button "Edit" buttonStyle=(paused ? "plain" : "filled") press=review testId="edit"
+      button aria-label="Red" disabled=paused press=review testId="swatch":
+        box width=24 height=24 background-color="red"

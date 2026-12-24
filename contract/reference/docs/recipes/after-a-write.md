@@ -70,6 +70,33 @@ available to retry. The pending guard covers both Enter and the Add button. If
 a successful write closes a form, check that its route is still open first.
 See [a navigation stack](navigation-stack.md).
 
+## Wait for a live read
+
+For an observed list, keep the existing subscription. A successful write
+can arrive before or after the observation. `current(page)` checks the
+request arguments. To tell which writes the rows include, advance a counter
+in the same transaction as the rename and return the committed revision.
+Read the counter and rows together in each snapshot.
+
+In the [Words example](../../../../docs/site/pages/platforms/macos.md#keep-a-rename-visible-until-the-live-query-catches-up),
+the mutation returns the revision as a number. Each edit increments
+`edits`. Save copies that number to `sent` and allows one write at a time.
+
+```text
+  derive committed = match saved { case some(r) => r, case none => 0 }
+  derive caughtUp = current(page) && page.revision >= committed
+  derive dirty = edits != sent || failed(saved)
+  derive shown = dirty || pending(saved) || !caughtUp ? draft : observed
+```
+
+| Starting at revision 40 | When to show the observed name |
+| --- | --- |
+| Save returns 41 first | Keep the draft until a snapshot reaches 41. |
+| Snapshot 41 arrives first | Keep the draft until Save returns 41. |
+| A `latest-value` stream skips to 42 | Use 42 once Save returns 41. Waiting for equality could leave the draft on screen forever. |
+| The write fails | Keep the draft, show the error and offer a retry. |
+| Another edit starts during Save | Keep the newer draft even when the earlier write and observation both arrive. |
+
 ## Write to a collection
 
 A collection write is a statement in an action. Check

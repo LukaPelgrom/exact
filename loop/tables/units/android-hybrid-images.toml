@@ -14,7 +14,13 @@ paths = [
     "engine/core-engine/src/border.rs",
     "engine/core-engine/src/publication.rs",
     "engine/core-engine/tests/fixtures/nested-reveal.contract",
+    "engine/core-link/src/predicates.rs",
+    "engine/core-plan/build.rs",
+    "engine/core-plan/src/code.rs",
+    "engine/core-plan/src/translate.rs",
     "engine/core/src/scene_delta_properties.rs",
     "kernel",
+    "scene/images/generator",
+    "scene/tables/scene.json",
 ]
 reason = "Verifies Shop item lookup through the native input and local service (LLP 1172.008.003 D7), Android hybrid symbol publication, SymbolSet::Material and app.forma icon path resolution, ImageStyle tint forwarding, plant-life HUD round trips, W1 portable_symbols seeds (LLP 1224.000 D2), native <video> EXVD delta projection (LLP 1042), native dialogs (LLP 1084), linear backgrounds (LLP 1066), and Material You dynamic colour / Table::ColourRoles resolution (LLP 1095, LLP 1115.001)."

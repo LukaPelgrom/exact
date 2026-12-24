@@ -650,6 +650,44 @@ component App:
 }
 
 #[test]
+fn textarea_owns_keyboard_dismissal_without_a_scroll_container() {
+    let plan = compile(
+        r#"component App:
+  state definition = "Acorn"
+  view:
+    textarea bind=definition keyboardDismissMode=(definition == "" ? "none" : "interactive") aria-label="Definition" testId="note"
+"#,
+    );
+    let mut engine = uikit(&plan, host(sample_at(390., 844.).viewport()));
+    engine.open("/").unwrap();
+    let mut scene = Snapshot::default();
+    sync_snapshot(&mut engine, &mut scene);
+    let node = node_id(&mut engine, "note");
+    let check = |scene: &Snapshot, mode: Option<u32>| {
+        let flags = scene.item(node).unwrap().node.flags;
+        assert_eq!(flags & exact_scene::flag::SCROLLS, 0);
+        let row = scene.row::<exact_scene::ScrollExtent>(node);
+        assert_eq!(
+            row.map(|(r, _)| (r.width, r.height, r.keyboard_dismissal)),
+            mode.map(|code| (0., 0., code))
+        );
+    };
+    check(&scene, Some(2));
+    for (text, mode) in [(String::new(), None), ("Line\n".repeat(60), Some(2))] {
+        assert_eq!(
+            engine.post(exact_engine_api::Event::Text {
+                node,
+                text: text.into()
+            }),
+            Verdict::Queued
+        );
+        assert_eq!(engine.run(), Verdict::Accepted);
+        sync_snapshot(&mut engine, &mut scene);
+        check(&scene, mode);
+    }
+}
+
+#[test]
 fn keyboard_dismissal_follows_the_scroll_owner_through_edits() {
     for (mode, code) in [
         ("on-drag", 1),

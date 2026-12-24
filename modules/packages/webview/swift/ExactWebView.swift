@@ -54,9 +54,9 @@ func webConfiguration(
 /// Navigation delegate gating every main-frame and redirect navigation against the allowlist
 /// and optional async engine policy decision (`LLP 1253.002` D2, fail-closed on nil/error).
 @MainActor
-public final class ExactWebViewNavigationGate: NSObject, WKNavigationDelegate {
+public class ExactWebViewNavigationGate: NSObject, WKNavigationDelegate {
   private let policy: ExactWebViewPolicy
-  private var detached = false
+  private(set) var detached = false
   private var local = false
   fileprivate var terminated: (() -> Void)?
   #if os(iOS)
@@ -640,6 +640,9 @@ extension WKWebView {
       policy: @escaping @MainActor () -> Bool,
       resized: @escaping @MainActor (Float, Float) -> Bool,
       loaded: (@MainActor () -> Bool)? = nil, receive: (@MainActor (String?) -> Bool)? = nil,
+      makeGate:
+        @MainActor (@escaping @MainActor () -> Bool, @escaping (Double) -> Void) ->
+        ExactWebViewNavigationGate = ExactWebViewNavigationGate.init(localPolicy:height:),
       prepared: (@MainActor (Bool, String) -> WKWebView?)? = nil,
       csp: String, rules: String
     ) {
@@ -664,7 +667,7 @@ extension WKWebView {
       self.width = width
       current = key
       var firstLoad = loaded
-      let gate = ExactWebViewNavigationGate(localPolicy: policy) { [weak self] measured in
+      let gate = makeGate(policy) { [weak self] measured in
         guard let self, self.current == key, self.width > 0, policy() else { return }
         let next = Float(measured)
         guard next.isFinite, next != self.height else { return }

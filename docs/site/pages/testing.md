@@ -154,6 +154,34 @@ supply a bearer token. Use `answer fetch` for API data. Without an
 override, `exactAccount` returns signed out, `exactSignIn` returns
 cancelled and `exactSignOut` succeeds.
 
+If `exact verify` reports `requests` as unknown and asks for a named
+failure view, give each failed call its own visible message and test ID.
+In release Notes, add these two guards inside the outer `column`, before
+the sign-in button. The verifier can then replay each failure and check
+that its message appears.
+
+```text
+if failed(account):
+  text "Account unavailable" role="status" testId="account-failed"
+if failed(signInAttempt):
+  text "Sign-in unavailable" role="status" testId="sign-in-failed"
+```
+
+To exercise both messages in `exact test`, fail one call in each case.
+
+```contract-test
+test "Account fails":
+  at "/"
+  fail call "exactAccount" as unavailable times 1
+  expect tree has "account-failed"
+
+test "Sign-in fails":
+  at "/"
+  fail call "exactSignIn" as unavailable times 1
+  tap "sign-in"
+  expect tree has "sign-in-failed"
+```
+
 ## Set up a test server
 
 Run a disposable test server on loopback. Set `EXACT_TEST_SERVER` to its

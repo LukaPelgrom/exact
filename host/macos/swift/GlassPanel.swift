@@ -9,6 +9,7 @@ private final class MacGlassPanel: NSPanel {
 
   override func cancelOperation(_ sender: Any?) {
     guard let dialogs, dialogs.inputWindow === self else { return }
+    if let host = dialogs.host, host.interest.dismiss(host) { return }
     dialogs.requestCloseDialog(dialogId)
   }
 

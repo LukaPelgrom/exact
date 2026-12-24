@@ -8,8 +8,11 @@ use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
+mod calls;
 mod motion;
 mod summary;
+pub(crate) use calls::fill_shape_field_defaults;
+pub use calls::record_call;
 use motion::{literal_roles, split_top, Part};
 pub use summary::{
     component_sources, component_sources_with_commands, sources, summary, FileRefSummary,
@@ -213,12 +216,13 @@ impl Scope {
 /// [`resolve_clock_timelines_in`](crate::clock::resolve_clock_timelines_in),
 /// which knows the bindings that shadow it.
 pub fn rescope(file: &mut File, scope: &Scope) -> Result<(), SyntaxError> {
-    walk(file, scope, None)
+    walk(file, Rewriter::new(scope, None))
 }
 
 fn collect(file: &mut File) -> Seen {
     let mut seen = Seen::default();
-    walk(file, &Scope::default(), Some(&mut seen)).expect("an empty scope refuses nothing");
+    walk(file, Rewriter::new(&Scope::default(), Some(&mut seen)))
+        .expect("an empty scope refuses nothing");
     seen
 }
 
@@ -269,8 +273,7 @@ struct Seen {
     sources: HashMap<String, Span>,
 }
 
-fn walk(file: &mut File, scope: &Scope, seen: Option<&mut Seen>) -> Result<(), SyntaxError> {
-    let mut r = Rewriter::new(scope, seen);
+fn walk(file: &mut File, mut r: Rewriter<'_>) -> R {
     let File {
         names,
         routes,
@@ -388,6 +391,9 @@ fn walk(file: &mut File, scope: &Scope, seen: Option<&mut Seen>) -> Result<(), S
             if let Some(comp) = &mut row.component {
                 r.scope.rename(Kind::Component, comp, row.span)?;
             }
+            if let Some(guard) = row.guard.as_mut().filter(|_| r.defaults.is_some()) {
+                r.expr(&mut guard.condition)?;
+            }
             for field in &mut row.fields {
                 // `pages=source(args)` names an external data source ONLY when `source`
                 // is not declared or imported in this file's `Kind::Call` scope and not
@@ -443,6 +449,7 @@ struct Rewriter<'a> {
     callable: Vec<bool>,
     /// Every binding seen, when collecting them.
     seen: Option<&'a mut Seen>,
+    defaults: Option<&'a calls::Defaults>,
     command: Option<&'a mut dyn FnMut(&str)>,
 }
 
@@ -459,6 +466,7 @@ impl<'a> Rewriter<'a> {
             bound: HashMap::new(),
             callable: Vec::new(),
             seen,
+            defaults: None,
             command: None,
         }
     }
@@ -595,6 +603,11 @@ impl<'a> Rewriter<'a> {
         }
         for t in tasks {
             self.expr(&mut t.timer.0)?;
+            if self.defaults.is_some() {
+                for (_, value, _) in &mut t.options {
+                    self.expr(value)?;
+                }
+            }
             for e in t.gate.iter_mut().chain(t.key.iter_mut()) {
                 self.expr(e)?;
             }
@@ -642,32 +655,31 @@ impl<'a> Rewriter<'a> {
             self.scope
                 .rename(Kind::Component, &mut app.root, app.span)?;
         }
-        let vocabs = std::mem::take(&mut vn.enum_vocabs);
-        for (mut name, v) in vocabs {
+        for (mut name, v) in std::mem::take(&mut vn.enum_vocabs) {
             self.scope.rename(Kind::Call, &mut name, v.span)?;
             vn.enum_vocabs.insert(name, v);
         }
-        let defaults = std::mem::take(&mut vn.prop_defaults);
-        for ((mut comp, prop), mut expr) in defaults {
-            let sp = expr.span();
-            self.scope.rename(Kind::Component, &mut comp, sp)?;
+        for ((mut owner, prop), mut expr) in std::mem::take(&mut vn.prop_defaults) {
+            self.scope
+                .rename(Kind::Component, &mut owner, expr.span())?;
             self.expr(&mut expr)?;
-            vn.prop_defaults.insert((comp, prop), expr);
+            vn.prop_defaults.insert((owner, prop), expr);
         }
-        let frags = std::mem::take(&mut vn.fragments);
-        for ((mut comp, fname), frag) in frags {
+        for ((mut owner, field), value) in std::mem::take(&mut vn.field_defaults) {
+            self.scope.rename(Kind::Call, &mut owner, value.span)?;
+            vn.field_defaults.insert((owner, field), value);
+        }
+        for ((mut comp, fname), frag) in std::mem::take(&mut vn.fragments) {
             self.scope.rename(Kind::Component, &mut comp, frag.span)?;
             vn.fragments.insert((comp, fname), frag);
         }
-        let slots = std::mem::take(&mut vn.named_slots);
-        for (mut comp, list) in slots {
+        for (mut comp, list) in std::mem::take(&mut vn.named_slots) {
             if let Some(to) = self.scope.get(Kind::Component, &comp) {
                 comp = to.to_owned();
             }
             vn.named_slots.insert(comp, list);
         }
-        let chromes = std::mem::take(&mut vn.chrome);
-        for (mut comp, ch) in chromes {
+        for (mut comp, ch) in std::mem::take(&mut vn.chrome) {
             self.scope.rename(Kind::Component, &mut comp, ch.span)?;
             vn.chrome.insert(comp, ch);
         }
@@ -902,7 +914,13 @@ impl<'a> Rewriter<'a> {
                     }
                     self.source(name, *span);
                     self.scope.rename_source(name);
-                    self.exprs(args)?
+                    for arg in args {
+                        if let Expr::Call(name, fields, at) = arg {
+                            self.call(name, fields, *at, Some(*span))?;
+                        } else {
+                            self.expr(arg)?;
+                        }
+                    }
                 }
                 Stmt::Send {
                     source, args, span, ..
@@ -1395,33 +1413,7 @@ impl<'a> Rewriter<'a> {
                 }
                 Ok(())
             }
-            Expr::Call(name, args, span) => {
-                if let Some(seen) = self.seen.as_deref_mut() {
-                    seen.called.insert(name.clone());
-                }
-                // As the type checker reads a call: this file's `fn` or
-                // shape first, then a binding, then the roster.
-                let declared = self.scope.names.contains_key(&(Kind::Call, name.clone()));
-                let roster = self.scope.roster.is_some_and(|f| f(name));
-                // `pending` and `failed` are read before any `fn`, and `t`
-                // before any but an action or prop of its name.
-                let routing = name == "path"
-                    && self
-                        .scope
-                        .get(Kind::Call, name)
-                        .is_none_or(|to| self.scope.shapes.contains(to));
-                // `t` is the strings intrinsic unless a `fn t` is in the
-                // program (this file's, renamed with it) or an action, prop or
-                // inject of the name is the innermost binding.
-                let intrinsic = routing
-                    || name == "formatId"
-                    || STATUS_CALLS.contains(&name.as_str())
-                    || (name == "t" && !declared && !self.callable_t());
-                if !intrinsic && (declared || !(self.local(name) || roster)) {
-                    self.scope.rename(Kind::Call, name, *span)?;
-                }
-                self.exprs(args)
-            }
+            Expr::Call(name, args, span) => self.call(name, args, *span, None),
             Expr::Typed(inner, ty, _) => {
                 self.expr(inner)?;
                 self.ty(ty)

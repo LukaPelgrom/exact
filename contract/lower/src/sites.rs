@@ -106,16 +106,26 @@ pub struct Sites {
     pub tool_names: Box<[Span]>,
     /// Selected sheet height fields on modal routes, for host admission.
     pub modal_detents: Box<[Span]>,
+    /// Drop handlers on fully mounted tile grids.
+    pub grid_reorder: std::collections::BTreeSet<Span>,
     /// First read of the click count, for hosts that cannot supply it.
     pub mouse_detail: Option<Span>,
+    /// First query of a split decision.
+    pub split_read: Option<Span>,
     /// Literal file paths in share requests, once per authored entry.
     pub share_paths: std::collections::BTreeSet<Span>,
+    /// First field with inline atoms, for host admission.
+    pub atoms: Option<Span>,
     /// First applied dialog backdrop declaration.
     pub backdrop: Option<Span>,
+    /// First keyboard dismissal request on a multiline editor.
+    pub textarea_dismissal: Option<Span>,
     /// Authored uses of each inline SVG filter element, before component reuse.
     pub svg_filters: std::collections::BTreeMap<&'static str, std::collections::BTreeSet<Span>>,
     /// Explicit iframe sizing declarations, including the default `auto`.
     pub frame_sizing: std::collections::BTreeSet<Span>,
+    /// First tooltip invoker for host admission.
+    pub interest: Option<Span>,
     /// Authored translation calls that contribute keys to the locale tables.
     pub translations: Option<std::collections::BTreeSet<Span>>,
     /// Authored commands and sends keyed by action and instruction offset.
@@ -425,11 +435,16 @@ impl Sites {
             } else {
                 Box::default()
             },
+            grid_reorder: Default::default(),
             mouse_detail: None,
+            split_read: None,
             share_paths: Default::default(),
+            atoms: None,
             backdrop: None,
+            textarea_dismissal: None,
             svg_filters: Default::default(),
             frame_sizing: Default::default(),
+            interest: None,
             translations: (capture == CaptureSites::Admission).then(Default::default),
             commands: matches!(
                 capture,

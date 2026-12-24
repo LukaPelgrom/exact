@@ -51,11 +51,23 @@ export function publications(shapes, referencePublisher) {
     column gap="space":
       button "Roomy" press=roomy testId="roomy"
 `;
+    // The smaller script of a page without regions takes neither two values nor a branch.
+    const picks = `component App:
+  state picked = "none"
+  action pick(row: number, name: string):
+    if row < 3:
+      picked = \`\${row} \${name}\`
+  view:
+    column:
+      for row in [1, 2, 3] key=row:
+        button \`Pick \${row}\` press=pick(row, "row")
+      text picked testId="picked"
+`;
     const buttons = Object.fromEntries(Object.entries(kinds).map(([kind,source]) =>
       [kind+"-buttons",source.split("\n").filter(line=>!line.trimStart().startsWith("input ")).join("\n")]));
     const pressAndFocus = source => source.replace('button press=revise testId', 'button press=revise focus=reject testId');
     const listeners = {buttonListeners:pressAndFocus(buttons['routed-buttons']), mixedListeners:pressAndFocus(routed)};
-    for (const [kind, source] of Object.entries(shapes ?? {...kinds, ...buttons, ...listeners, gated, literalMode, feed, members, group, unread, viewport, ordered, retained})) {
+    for (const [kind, source] of Object.entries(shapes ?? {...kinds, ...buttons, ...listeners, gated, literalMode, picks, feed, members, group, unread, viewport, ordered, retained})) {
       const app = join(work, kind);
       mkdirSync(app);
       writeFileSync(join(app, 'app.json'), '{"name":"Early controls","app":{"name":"Early controls","id":"dev.exact.early"}}');

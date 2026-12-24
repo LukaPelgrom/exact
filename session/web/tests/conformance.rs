@@ -4,6 +4,8 @@ use std::path::Path;
 
 #[test]
 fn the_web_host_conforms() {
+    use exact_session_host::{Host, Record};
+
     let scratch = tempfile::Builder::new()
         .prefix("exw-")
         .tempdir_in("/tmp")
@@ -13,6 +15,9 @@ fn the_web_host_conforms() {
         .canonicalize()
         .unwrap();
     let mut host = Web::launch(&app, scratch.path(), "notes").expect("web launch");
+    let refusal = host.send(Record::OpenLive("/".into())).result.unwrap_err();
+    assert_eq!(refusal.id, "session.refused");
+    assert!(refusal.message.contains("open ios"));
     let resources: serde_json::Value = serde_json::from_slice(
         &std::fs::read(scratch.path().join("notes/resources.json")).unwrap(),
     )

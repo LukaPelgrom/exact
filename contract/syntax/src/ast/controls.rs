@@ -157,17 +157,14 @@ pub fn input_control(tag: &str, attrs: &[Attr]) -> Option<&'static str> {
         })
 }
 
-/// [`input_control`], or `Some("field")` for a text field whose `select`
-/// is HTML's: an `input` that is no control, or a
-/// `textarea` that is not the Markdown editor (no `markup`, or literally
-/// `none`), whose `select` carries the field's `InputEvent`; or
-/// `Some("markdown")` for a textarea that may be the editor, whose `select`
-/// carries its `MarkdownSelection` and whose other field events are a text
-/// field's, over its source (LLP 1045 D6). What a handler's payload is typed by.
+/// A plain text field's `select` carries an `InputEvent`. A textarea with
+/// atoms or Markdown supplies a `MarkdownSelection` instead. Its other field
+/// events still report the source text (LLP 1045 D6).
 pub fn payload_control(tag: &str, attrs: &[Attr]) -> Option<&'static str> {
     match tag {
         "iframe" => Some("iframe"), // its `navigate=` is the guest's (LLP 1020.002 D2)
         "input" if input_control(tag, attrs).is_none() => Some("field"),
+        "textarea" if attrs.iter().any(|a| a.name == "atoms") => Some("markdown"),
         "textarea" => Some(match attrs.iter().find(|a| a.name == "markup") {
             Some(a) if !matches!(&a.value, Expr::Str(m, _) if m == "none") => "markdown",
             _ => "field",

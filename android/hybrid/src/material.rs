@@ -348,6 +348,10 @@ pub(crate) fn apply_paint_fallbacks(
             }
         }
     }
+    #[cfg(exact_dynamic_colours)]
+    if face.is_some_and(|f| f.style == 6) && *borders == [0.; 4] {
+        *borders = [1.; 4];
+    }
     if let Some(face) = face.filter(|_| *radii == [0.; 4]) {
         let r = if (face.flags & (1 << 5)) != 0 {
             face.corner_radius
@@ -357,6 +361,8 @@ pub(crate) fn apply_paint_fallbacks(
                 3 => 8.0,
                 4 => 12.0,
                 5 => node.width.min(node.height) * 0.5,
+                #[cfg(exact_dynamic_colours)]
+                _ if matches!(face.style, 2..=4 | 6..=8) => node.width.min(node.height) * 0.5,
                 _ if matches!(face.style, 9..=12) => 8.0,
                 _ => 0.0,
             }

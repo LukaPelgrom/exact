@@ -1240,6 +1240,10 @@ fn lower<
                         .ok_or("bound the member stand-in")?;
                     Ok::<Box<dyn core::any::Any>, String>(Box::new(members::Family {
                         dependent_join: dependent_joins.binary_search(&index).is_ok(),
+                        visit_inputs: plan
+                            .visit_inputs
+                            .binary_search_by_key(&(index as u32), |v| v.resource.0)
+                            .is_ok(),
                         list: lower(&plan.code_at(list))?,
                         key: lower(&plan.code_at(key))?,
                         initial,

@@ -44,6 +44,7 @@ paths = [
     "apple/motion/AppleReorder.swift",
     "apple/motion/GestureEvents.swift",
     "layout/corpus/data/flow-square.ttf",
+    "apps/apple-appearance/prominent.contract",
     "apps/apple-navigation",
     "apps/fieldbook",
     "apps/hello",

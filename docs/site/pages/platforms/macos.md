@@ -304,6 +304,111 @@ component App:
 
 In a real app, call `WordStore.signIn()` after successful authentication. On sign-out, call `signOut()` on that store, clear any private state in the UI and close the old account’s windows before the next login. Finishing a stream alone can leave its last value on screen.
 
+## Keep a rename visible until the live query catches up
+
+In this variation of [Words](#share-a-swift-store-across-mac-windows), edit the first word in a fresh database. Seed row 1 and a single revision counter in the migration after creating `words`.
+
+```swift
+try db.execute(sql: """
+  INSERT INTO words VALUES (1, 'oak');
+  CREATE TABLE counter(revision INTEGER NOT NULL);
+  INSERT INTO counter VALUES (40);
+  """)
+```
+
+Replace `insert` in `WordStore` with this method. Every writer advances the same counter inside the transaction that changes the rows. A throw rolls back both changes. Only return the revision after `write` commits.
+
+```swift
+public func rename(_ word: String) async throws -> Int64 {
+  guard let db else { throw CancellationError() }
+  return try await db.write { db in
+    try db.execute(sql: "UPDATE words SET text = ? WHERE id = 1", arguments: [word])
+    guard db.changesCount == 1,
+      let revision = try Int64.fetchOne(db, sql:
+        "UPDATE counter SET revision = revision + 1 RETURNING revision")
+    else { throw CancellationError() }
+    return revision
+  }
+}
+```
+
+Read the counter and the rows in one observation so both come from the same snapshot. Let the provider construct the generated record. Change `outputs` to `[UUID: () -> Void]` and the loop in `signOut()` to `for finish in outputs.values { finish() }`. Replace `observe` and rebuild the framework.
+
+```swift
+public func observe<Page: Sendable>(
+  _ output: AsyncStream<Page>.Continuation,
+  makePage: @escaping @Sendable (Int64, [String]) -> Page
+) {
+  guard let db else { return output.finish() }
+  let id = UUID()
+  outputs[id] = { output.finish() }
+  let token = ValueObservation.tracking { db in
+    guard let revision = try Int64.fetchOne(db, sql: "SELECT revision FROM counter")
+    else { throw CancellationError() }
+    let rows = try String.fetchAll(db, sql: "SELECT text FROM words ORDER BY id")
+    return makePage(revision, rows)
+  }.start(in: db) { _ in
+    output.finish()
+  } onChange: { output.yield($0) }
+  output.onTermination = { [weak self] _ in
+    token.cancel()
+    Task { @MainActor in self?.outputs[id] = nil }
+  }
+}
+```
+
+Keep the launch code. Use this module declaration in place of the original.
+
+```text modules/words/module.contract
+type WordPage = { revision: int, rows: string[] }
+module:
+  async rename(word: string) -> int
+  stream words: WordPage latest-value
+```
+
+In `WordsModule`, replace both occurrences of `AsyncStream<String>` with `AsyncStream<WordPage>`. Call `store.observe(continuation, makePage: WordPage.init)`. Replace `addWord` and `endLogin` with this method.
+
+```swift
+func rename(context: CallContext, args: LocalWords_RenameArgs) async throws -> Int64 {
+  guard let store else { throw CancellationError() }
+  return try await store.rename(args.word)
+}
+```
+
+The draft stays visible until both the reply and a sufficiently recent observation arrive. Capture the edit number at Save so a reply cannot hide text typed during the write.
+
+```contract app.contract
+use words, rename, WordPage from "local/words"
+
+component App:
+  resource page = words() as shape WordPage else empty()
+  mutation saved as shape number
+  state draft = ""
+  state edits = 0
+  state sent = 0
+  derive committed = match saved { case some(r) => r, case none => 0 }
+  derive caughtUp = current(page) && page.revision >= committed
+  derive observed = match first(page.rows) { case some(w) => w, case none => "" }
+  derive dirty = edits != sent || failed(saved)
+  derive shown = dirty || pending(saved) || !caughtUp ? draft : observed
+  action edit(word: string):
+    draft = word
+    edits = edits + 1
+  action save:
+    if dirty && !pending(saved):
+      sent = edits
+      send saved = rename(word=draft)
+  view:
+    column:
+      text shown testId="name"
+      input value=shown input=edit aria-label="Word" testId="word"
+      button "Save" press=save disabled=(!dirty || pending(saved)) testId="save"
+      if failed(saved):
+        text "Save failed. Try again." testId="error"
+```
+
+Use one revision sequence per store. When switching stores or rows, start a fresh editor. See [after a write](../../../@main/contract/reference/docs/recipes/after-a-write.md#wait-for-a-live-read) for the delivery orders.
+
 ## Undo a database edit in one Mac window
 
 In a Swift provider, use `self.context.displayView?.window?.undoManager`. The module’s `self.context` has the view. The operation’s `context: CallContext` describes the request. Get the manager before the write. Looking up `NSApp.keyWindow` after the write could put the edit in another window’s history.

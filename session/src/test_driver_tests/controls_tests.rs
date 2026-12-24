@@ -630,6 +630,14 @@ test "unavailable":
     else {
         panic!("missing search field")
     };
+    assert_eq!(
+        live.post(Event::Key {
+            node,
+            key: "j".into()
+        }),
+        Verdict::Queued
+    );
+    assert_eq!(live.run(), Verdict::AppRefused);
     assert_eq!(live.post(Event::Enter { node }), Verdict::Queued);
     assert_eq!(live.run(), Verdict::AppRefused);
 

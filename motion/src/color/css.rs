@@ -1,15 +1,9 @@
-//! CSS colours, parsed once for every reader (LLP 1056 D3): CSS Color 4's
-//! sRGB forms — hex, `rgb()`, `rgba()`, `hsl()`, `hsla()`, `hwb()`, the
-//! named colours, `transparent` and `currentColor` — and the canvas
-//! serialisation (`#rrggbb` when opaque, `rgba(r, g, b, a)` otherwise).
-//! The kernel's colour rows, a keyframe's colours and a canvas's styles all
-//! read with this parser. Canvas styles also compute `calc()`, `min()`,
-//! `max()` and `clamp()`. The
-//! wide forms (`lab()`, `lch()`, `oklab()`, `oklch()` and `color()` in
-//! `srgb`, `srgb-linear`, `display-p3`, `xyz`, `xyz-d50` and `xyz-d65`) are
-//! converted to sRGB and clipped, as an sRGB canvas draws them, and keep
-//! their own serialisation, as Chrome's getters return it. Parsing and
-//! arithmetic are `exact-color`'s (LLP 1100).
+//! Canvas colours and their serialisation (LLP 1056 D3).
+//!
+//! `exact-color` parses the colour and evaluates `calc()`, `min()`, `max()`
+//! and `clamp()` (LLP 1100). Canvas styles also compute `color-mix()` and
+//! relative colours. A wide colour keeps its original space alongside its
+//! clipped sRGB bytes for style getters and Display P3 drawing.
 
 use crate::property::Value;
 
@@ -102,7 +96,16 @@ pub fn parse(input: &str) -> Option<Parsed> {
     })
 }
 
-/// Motion interpolates with the original hue precision and unquantized alpha.
+/// Parse a canvas style with `currentColor` available inside a mix or relative colour.
+pub fn parse_with_current(input: &str, current: Rgba) -> Option<Parsed> {
+    parse(input).or_else(|| {
+        let Rgba { r, g, b, a } = current;
+        let current = exact_color::Rgba8 { r, g, b, a };
+        parsed(exact_color::parse_canvas_derived(input, current)?)
+    })
+}
+
+/// Parse a colour with its original hue precision and unquantized alpha.
 pub fn parse_exact(input: &str) -> Option<Parsed> {
     parsed(exact_color::parse(input)?)
 }
@@ -111,7 +114,7 @@ fn parsed(color: exact_color::Parsed) -> Option<Parsed> {
     match color {
         exact_color::Parsed::Current => Some(Parsed::Current),
         exact_color::Parsed::Legacy(c, _) => Some(Parsed::Color(rgba(c))),
-        exact_color::Parsed::Wide(w) => WIDE.get().and_then(|f| f(w)),
+        exact_color::Parsed::Wide(w) => wide(w),
     }
 }
 
@@ -124,17 +127,10 @@ fn rgba(c: exact_color::Rgba8) -> Rgba {
     }
 }
 
-/// The wide forms, once linked ([`link_wide`]).
-static WIDE: std::sync::OnceLock<fn(exact_color::Wide) -> Option<Parsed>> =
-    std::sync::OnceLock::new();
-
-/// Link the wide forms (`lab()`, `lch()`, `oklab()`, `oklch()`,
-/// `color()`): until a host calls this, they do not parse and their
-/// assignments are ignored. Native hosts link them at start; a web artifact
-/// links them when its data crate's source names one (LLP 1047 D2: linked
-/// by use; the web core's budget).
+/// Enable `lab()`, `lch()`, `oklab()`, `oklch()` and `color()` in the
+/// compiler's [motion values](crate::color::parse). Canvas [`parse`] and
+/// [`parse_exact`] accept these forms without this call.
 pub fn link_wide() {
-    let _ = WIDE.set(wide);
     let _ = WIDE_VALUE.set(wide_value);
 }
 
@@ -147,14 +143,10 @@ pub(crate) fn motion_value(w: exact_color::Wide) -> Option<Value> {
     WIDE_VALUE.get().and_then(|f| f(w))
 }
 
-/// The forms Chrome's canvas takes.
-fn admitted(w: &exact_color::Wide) -> bool {
-    !w.space.is_hdr() && w.space != exact_color::Space::DisplayP3Linear
-}
-
-/// A wide colour clipped to sRGB, with its own serialisation.
+/// A wide colour clipped to sRGB, with its own serialisation, in the spaces
+/// Chrome's canvas takes.
 fn wide(w: exact_color::Wide) -> Option<Parsed> {
-    admitted(&w).then(|| Parsed::Wide(rgba(w.srgb8()), w.css()))
+    (!w.space.is_hdr()).then(|| Parsed::Wide(rgba(w.srgb8()), w.css()))
 }
 
 /// A wide colour in premultiplied Oklab, unclipped: a modern colour
@@ -165,7 +157,8 @@ fn wide_value(w: exact_color::Wide) -> Option<Value> {
         exact_color::Space::Oklab => w.c,
         _ => exact_color::linear_to_oklab(w.linear_srgb()),
     };
-    admitted(&w).then(|| Value::oklab(l, a, b, w.alpha))
+    let admitted = !w.space.is_hdr() && w.space != exact_color::Space::DisplayP3Linear;
+    admitted.then(|| Value::oklab(l, a, b, w.alpha))
 }
 
 #[cfg(test)]
@@ -173,7 +166,6 @@ mod tests {
     use super::*;
 
     fn c(s: &str) -> String {
-        link_wide();
         match parse(s) {
             Some(Parsed::Color(c)) => c.serialize(),
             Some(Parsed::Wide(c, text)) => format!("{text} {}", c.serialize()),

@@ -1,0 +1,20 @@
+component App
+  state at = 0
+  state took = 0
+  state fired = 0
+  action tick
+    fired = performanceNow()
+  task timer mount
+    after(250, tick)
+  action moved(x: number, y: number)
+    if at == 0
+      at = performanceNow()
+    else
+      took = performanceNow() - at
+  view
+    column
+      text `${fired}` testId="fired"
+      text `${took}` testId="took"
+      scroll testId="s" scroll=moved height=300
+        for i in range(10) key=i
+          text `${i}` height=300 flex-shrink=0

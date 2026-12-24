@@ -133,22 +133,17 @@ fn datetime_utc_fast_path_parts_and_noncanon_cache_parity() {
     let mut cat = IntlCatalogue::from_postcard(&blob).unwrap();
     let utc_opts = DateTimeOptions {
         date_style: Some(StyleLength::Medium),
-        time_style: Some(StyleLength::Medium),
+        time_style: Some(StyleLength::Long),
         time_zone: Some("UTC".into()),
         ..Default::default()
     };
     let gmt_opts = DateTimeOptions {
-        date_style: Some(StyleLength::Medium),
-        time_style: Some(StyleLength::Medium),
         time_zone: Some("Etc/GMT".into()),
-        ..Default::default()
+        ..utc_opts
     };
-
     let reyk_opts = DateTimeOptions {
-        date_style: Some(StyleLength::Medium),
-        time_style: Some(StyleLength::Medium),
         time_zone: Some("Atlantic/Reykjavik".into()),
-        ..Default::default()
+        ..utc_opts
     };
 
     // Check UTC fast path across pre-1970, epoch, leap years (1900/2000/2024/2100), and DST dates.

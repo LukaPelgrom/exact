@@ -10,8 +10,8 @@ corpus/fns	5	0	0	0	0
 corpus/format	13	0	0	0	0
 corpus/lists	15	0	0	1	0
 corpus/localized	1	0	0	0	0
-corpus/localized-formats	0	0	0	0	1
-corpus/localized-formats-at	0	0	0	0	1
+corpus/localized-formats	1	0	0	0	0
+corpus/localized-formats-at	1	0	0	0	0
 corpus/logic	11	0	0	0	0
 corpus/mutations	17	0	0	0	0
 corpus/numbers	29	0	0	0	0
@@ -229,8 +229,8 @@ case	corpus/lists	"corpus/lists/range.contract: past the bound"	unverified	refus
 case	corpus/lists	"corpus/lists/sort-by.contract: stable by one key, both directions"	equal
 case	corpus/lists	"corpus/lists/sort-by.contract: a direction chosen by state, and a sorted write"	equal
 case	corpus/localized	"corpus/localized/texts.contract: texts"	equal
-case	corpus/localized-formats	"corpus/localized-formats/formats.contract: formats"	refused	header.format
-case	corpus/localized-formats-at	"corpus/localized-formats-at/formats.contract: Austrian money"	refused	header.format
+case	corpus/localized-formats	"corpus/localized-formats/formats.contract: formats"	equal
+case	corpus/localized-formats-at	"corpus/localized-formats-at/formats.contract: Austrian money"	equal
 case	corpus/logic	"corpus/logic/bool-equality.contract: bool equality"	equal
 case	corpus/logic	"corpus/logic/bool-ops.contract: ff"	equal
 case	corpus/logic	"corpus/logic/bool-ops.contract: tf"	equal

@@ -146,12 +146,23 @@ pub fn check_plan_target(
     check_target(plan, target, map.map(|m| m.parts().1), input)
 }
 
+pub(crate) fn can_read_split(target: &str) -> bool {
+    matches!(target, "ios" | "macos" | "linux" | "windows")
+}
+
 pub(crate) fn check_target(
     plan: &Plan,
     target: &str,
     sources: Option<&Sources>,
     input: &Path,
 ) -> Result<(), Vec<CompileError>> {
+    if !can_read_split(target) && plan.reads_split() {
+        return Err(vec![name_error(
+            "route-split-target",
+            Plan::SPLIT_REMEDY.into(),
+            Span::default(),
+        )]);
+    }
     check_target_with(plan, target, sources, input, |pkg, digest| {
         declaration(pkg, digest, sources, input)
     })

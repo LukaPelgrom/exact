@@ -40,9 +40,10 @@ admission! {
         NavigationSource,
         NavigationInitialDetent,
         NavigationHistory,
+        TypeSelect,
     }
     native_readers {
-        (1, [Autocapitalize, Autocomplete, Autocorrect, EnterKeyHint, InputMode, Markup, Multiple, Spellcheck, SmartQuotes, SmartDashes, TextReplacement]),
+        (1, [Autocapitalize, Autocomplete, Autocorrect, EnterKeyHint, InputMode, Markup, Maxlength, Multiple, Spellcheck, SmartQuotes, SmartDashes, TextReplacement]),
         (2, [ViewportFit, StatusBarStyle, SystemBarsHidden, ScrollInsetAdjustment, ScrollIndicatorAdjustment, ScrollContentInset, ScrollVerticalIndicatorInsets, ScrollHorizontalIndicatorInsets, LayoutMargins, DirectionalLayoutMargins, PreservesSuperviewLayoutMargins, InsetsLayoutMarginsFromSafeArea, RespectsSystemMinimumLayoutMargins]),
         (8, [DisabledStyled]),
         (16, [Closedby, NavigationDetent, NavigationGrabber]),
@@ -228,6 +229,7 @@ admission! {
         ("style.scroll_margin_bottom", Style(P::SCROLL_MARGIN[2])),
         ("style.scroll_margin_left", Style(P::SCROLL_MARGIN[3])),
         ("style.scroll_snap_type", Style(P::SCROLL_SNAP_TYPE)),
+        ("style.scroll_behavior", Metadata),
         ("style.scroll_snap_stop", Style(P::SCROLL_SNAP_STOP)),
         ("style.scroll_snap_align", Style(P::SCROLL_SNAP_ALIGN)),
         ("style.aspect_ratio", Style(P::ASPECT_RATIO)),
@@ -305,11 +307,14 @@ admission! {
         ("table.route_params", Metadata),
         ("table.redirects", Metadata),
         ("table.route_guards", Metadata),
+        // Placement alone needs no reader. The viewport projector checks each
+        // splitCollapsed result shape and its split index when loading the plan.
         ("table.route_splits", Metadata),
         ("table.route_windows", Metadata),
         ("table.route_inspectors", Metadata),
         ("table.route_sheet_sizes", Metadata),
         ("table.route_sheet_options", Metadata),
+        ("table.visit_inputs", Metadata),
         ("command.openWindow", Metadata),
         ("route_params.kind.text", Metadata),
         ("route_params.kind.safe-uint", Metadata),
@@ -475,6 +480,10 @@ admission! {
         "mutations.assigned",
     }
     native {
+    }
+    localized {
+        "header.format",
+        "command.setLocale",
     }
     appkit_selection {
         "command.setSelectionRange",

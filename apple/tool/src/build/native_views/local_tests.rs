@@ -4,6 +4,7 @@ mod cache;
 mod device;
 #[path = "name_tests.rs"]
 mod names;
+mod rebuild_tests;
 use super::*;
 use names::meter_bindings;
 
@@ -423,6 +424,7 @@ let package = Package(name:"TwoReader", products:[.library(name:"TwoReader",targ
             format!(
                 "{READING_TYPES}type Task = {{ title: string }}
 type Row = {{ id: int, exactCheckedIntegers: boolean }}
+type Deadline = {{ due: number?, day: string }}
 type exactCheckedIntegers = {{ encoder: int, fields: int, checked: int }}
 module:
   requires media.camera
@@ -432,6 +434,7 @@ module:
   async reading(self: number?) -> default
   async report(input: Report) -> Report
   async latest() -> Row
+  async deadline(present: bool) -> Deadline
   async exactCheckedIntegers(exactCheckedIntegers: exactCheckedIntegers) -> int
   value self: string
   stream init: Task latest-value
@@ -468,6 +471,7 @@ module:
         .unwrap();
     assert!(app.join("ExactModules.json").is_file());
     assert!(app.join("Shared_Shared.bundle").is_dir());
+    rebuild_tests::rebuild_provider(app);
     let main = app.join("Exercise.swift");
     fs::write(&main,r##"import AppKit
 import LocalOne
@@ -508,6 +512,11 @@ func exact_app_modules_reply(_ session: UnsafeMutableRawPointer, _ id: UInt64, _
       let actual = try JSONSerialization.jsonObject(with: reply) as! NSDictionary
       let record = try JSONSerialization.jsonObject(with: expected) as! NSDictionary
       precondition(actual == record)
+    }
+    for (present, due) in [(true, "978307200000"), (false, "null")] {
+      let request = Data(#"{"present":\#(present)}"#.utf8)
+      let reply = try await LocalOneInvoke(module, "deadline", context, request)
+      try checkRecord(reply, Data(#"{"due":\#(due),"day":"2024-02-29"}"#.utf8))
     }
     let row = try await LocalOneInvoke(module, "latest", context, Data("{}".utf8))
     try checkRecord(row, Data(#"{"id":1,"exactCheckedIntegers":true}"#.utf8))

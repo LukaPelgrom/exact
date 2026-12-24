@@ -33,6 +33,11 @@ component App:
     column:
       text item.title testId=reference
       input value=reference input=rename testId="reference" aria-label="Reference"
+      text "Step" testId="step/2"
+      text "File" testId="files/10"
+      text "Admin" testId="nav/admin"
+      text "This session" testId="session/1"
+      text "Other session" testId=`files/${reference}`
       text "Mounted" testId="list/1@2"
       button press=increment opacity=0.8 testId="increment":
         text "Increment"
@@ -92,8 +97,8 @@ fn mount_release_spelling(
 }
 
 #[test]
-fn why_finds_a_mounted_test_id_before_a_generation_reference() {
-    let scratch = Scratch::new("why-generation-id");
+fn why_finds_a_mounted_test_id_before_a_foreign_or_generation_qualified_request() {
+    let scratch = Scratch::new("why-request-id");
     let dir = why_session(&scratch);
     let mut client = Client::connect(&dir).unwrap();
     assert!(matches!(client.call(Op::Url), Ok(Answer::Url(_))));
@@ -102,14 +107,22 @@ fn why_finds_a_mounted_test_id_before_a_generation_reference() {
     let old = client.take_work().remove(0).capability;
     assert_eq!(old.ticket, 1);
     let mounted = |client: &mut Client, subject: &str| {
+        let test_id = subject.into();
+        let Ok(Answered::Node(Some(id))) = client.sync(Question::Find { test_id }) else {
+            panic!("{subject} is missing from the scene");
+        };
         let why = client.call(Op::Why(subject.into())).unwrap();
+        let Answer::Why(Ok(answer)) = why else {
+            panic!("{subject}: {why:?}");
+        };
         assert!(
-            matches!(&why, Answer::Why(Ok(why)) if matches!(why.as_ref(), Why::Node(node) if node.subject == subject)),
-            "{subject}: {why:?}"
+            matches!(answer.as_ref(), Why::Node(n) if n.subject == subject && n.node == u64::from(id)),
+            "{subject}: {answer:?}"
         );
     };
-    mounted(&mut client, "list/1@2");
-    mounted(&mut client, "1@1");
+    for id in ["step/2", "files/10", "nav/admin", "list/1@2", "1@1"] {
+        mounted(&mut client, id);
+    }
     assert!(matches!(
         client.call(Op::Reopen(before_open)),
         Ok(Answer::Url(_))
@@ -122,11 +135,14 @@ fn why_finds_a_mounted_test_id_before_a_generation_reference() {
         matches!(&why, Answer::Why(Ok(why)) if matches!(why.as_ref(), Why::Request(request) if request.ticket == old.ticket)),
         "{why:?}"
     );
-    let foreign = client.call(Op::Why(format!("other/{label}"))).unwrap();
-    assert!(
-        matches!(&foreign, Answer::Why(Err(message)) if message.contains("ask `why` in that session")),
-        "{foreign:?}"
-    );
+    for subject in ["other/3".into(), format!("other/{label}")] {
+        let foreign = client.call(Op::Why(subject)).unwrap();
+        let Answer::Why(Err(message)) = foreign else {
+            panic!("expected a refusal for another session's request, got {foreign:?}");
+        };
+        assert!(message.contains("session other's"), "{message}");
+        assert!(message.contains("ask `why` in that session"), "{message}");
+    }
 }
 
 #[test]
@@ -307,6 +323,8 @@ fn why_node_names_a_reachable_abandoned_request_reference() {
     let mut client = Client::connect(&why_session(&restored)).unwrap();
     let old = abandon_first_release(&mut client);
     let label = mount_release_spelling(&mut client, &old);
+    let foreign = read(&client, &format!("files/{label}"));
+    assert!(matches!(foreign.as_ref(), Why::Node(n) if n.abandoned_request.is_none()));
     let check = |client: &Client, subject: &str, reference: &str| {
         let why = read(client, subject);
         assert!(matches!(why.as_ref(), Why::Node(_)));

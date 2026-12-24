@@ -1,11 +1,8 @@
-//! Inline atoms: spans of the source a field draws and edits as one pill.
+//! A field draws and edits each recognized span as one pill (LLP 1045.000 D1, D2).
 //!
-//! @ref LLP 1045.000 D1, D2 — an app declares which spans are atoms by their
-//! source form (a link with a scheme it names, a relative link, a word after
-//! a prefix character) and supplies a face for each, keyed by the atom's whole
-//! source text. The styler recognizes the spans from the source on every call,
-//! so nothing is kept in step with the text: two spans with equal source are
-//! the same atom, and new text is a new key.
+//! An app declares a link scheme, relative links or a word prefix. Each face
+//! is keyed by the complete source of its span. Recognizing spans on each
+//! call lets equal spans share a face without tracking edits to the source.
 
 use crate::block::B;
 use crate::inline::Out;
@@ -35,6 +32,8 @@ pub enum AtomRole {
     Button,
     /// A link.
     Link,
+    /// Read the label as part of the surrounding text.
+    None,
 }
 
 /// One declared `atom` kind.
@@ -123,6 +122,7 @@ impl Atoms {
             };
             let role = match role.as_deref() {
                 Some("link") => AtomRole::Link,
+                Some("none") => AtomRole::None,
                 _ => AtomRole::Button,
             };
             out.kinds.push(AtomKind {
@@ -683,6 +683,39 @@ impl<'a> Reader<'a> {
     }
 }
 
+impl Atoms {
+    /// Source ranges, kind indices and default labels for a plain field.
+    /// The caller looks up each display label by the complete source span.
+    #[inline]
+    pub fn plain_tokens(
+        &self,
+        source: &str,
+    ) -> impl Iterator<Item = (crate::Range, usize, String)> {
+        let all = 0..source.len();
+        let offsets = crate::offsets::Offsets::new(source);
+        recognize(source, std::slice::from_ref(&all), &Out::default(), self)
+            .into_iter()
+            .map(move |a| (offsets.range16(&a.range), a.kind, a.default))
+    }
+}
+
 #[cfg(test)]
 #[path = "atoms_tests.rs"]
 mod tests;
+
+#[test]
+fn plain_tokens_keep_utf16_offsets_inside_literal_markdown() {
+    let atoms = Atoms::parse(
+        r#"[{"name":"mention","prefix":"@","role":"none"}]"#,
+        r#"[{"source":"@雪","label":"Snow"}]"#,
+    );
+    let source = "🐈 ` @雪 ` @unknown @雪";
+    assert_eq!(atoms.kinds[0].role, AtomRole::None);
+    let tokens: Vec<_> = atoms.plain_tokens(source).collect();
+    assert_eq!(tokens.len(), 1);
+    assert_eq!(
+        tokens[0],
+        (crate::Range { start: 5, end: 7 }, 0, "雪".into())
+    );
+    assert!(crate::style_with(source, None, &atoms).atoms.is_empty());
+}

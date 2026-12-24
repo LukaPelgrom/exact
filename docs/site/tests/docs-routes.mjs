@@ -21,7 +21,11 @@ export function registerDocsRouteTests({ visit, withPage, visitWithTools, headin
     await page.waitForURL('**/docs/agents');
     expect(await page.getByTestId('toc').isVisible()).toBe(true);
     await page.getByTestId('page-previous').click();
+    await page.waitForURL('**/docs/learn/porting-from-mobile');
+    await page.getByTestId('page-previous').click();
     await page.waitForURL('**/docs/migrate');
+    await page.getByTestId('page-next').click();
+    await page.waitForURL('**/docs/learn/porting-from-mobile');
     await page.getByTestId('page-next').click();
     await page.waitForURL('**/docs/agents');
     await page.getByTestId('page-next').click();

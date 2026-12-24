@@ -12,6 +12,7 @@ component Shortcuts:
   view:
     column position="absolute" inset=0 background-color="#aa2200":
       button "List" press=open width="100%" height=44 testId="list"
+      text (splitCollapsed(nav, "home") ? "One" : "Two") testId="layout"
 component Inbox:
   state total = 0
   action add:

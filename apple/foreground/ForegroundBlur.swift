@@ -12,6 +12,7 @@ import UIKit
 extension SessionView {
   func blurLabelType(_ id: UInt32, _ base: UIView.Type) -> UIView.Type {
     guard let _: ExactSceneForegroundBlur = snapshot?.row(id, .foregroundblur) else { return base }
+    if base == PlatformBox.self { return BlurredFill.self }
     return base is UILabel.Type ? BlurredTextLabel.self : foregroundGlyphType(base)
   }
 
@@ -36,6 +37,7 @@ extension SessionView {
       let renderer = blurRenderer
       image.imageBlur = (radius, { renderer.blurred($0, size: $1, mode: $2, radius: radius) })
     } else if let view = views[id] as? ForegroundBlurSurface {
+      (view as? BlurredFill)?.updateCorner()
       let ink = view.foregroundInk
       if radius > 0 && ink.renderer == nil { ink.renderer = blurRenderer }
       ink.updateRadius(radius, in: view)
@@ -75,7 +77,7 @@ extension CIContext {
 
 @MainActor protocol ForegroundBlurSurface: UIView {
   var foregroundInk: ForegroundBlurInk { get }
-  var hasBlurText: Bool { get }
+  var hasInk: Bool { get }
 }
 
 @MainActor final class ForegroundBlurInk {
@@ -84,7 +86,7 @@ extension CIContext {
   private let layer = CALayer()
 
   func updateRadius(_ value: CGFloat, in view: ForegroundBlurSurface) {
-    guard radius != value || (!view.hasBlurText && layer.contents != nil) else { return }
+    guard radius != value || (!view.hasInk && layer.contents != nil) else { return }
     radius = value
     if value <= 0 {
       layer.removeFromSuperlayer()
@@ -130,7 +132,7 @@ extension CIContext {
 
 private final class BlurredTextLabel: PlatformLabel, ForegroundBlurSurface {
   let foregroundInk = ForegroundBlurInk()
-  var hasBlurText: Bool { text?.isEmpty == false }
+  var hasInk: Bool { text?.isEmpty == false }
 
   override var bounds: CGRect {
     didSet {
@@ -142,6 +144,48 @@ private final class BlurredTextLabel: PlatformLabel, ForegroundBlurSurface {
   override func draw(_ rect: CGRect) {
     guard foregroundInk.renderer != nil else { return super.draw(rect) }
     foregroundInk.draw(in: self, bounds: prepareBlurBounds(self)) { super.drawText(in: bounds) }
+  }
+}
+
+private final class BlurredFill: PlatformBox, ForegroundBlurSurface {
+  let foregroundInk = ForegroundBlurInk()
+  private var fill: UIColor?
+  private var corner: CGFloat = 0
+  var hasInk: Bool { fill != nil }
+
+  // Keep the sharp fill off the backing layer underneath the blur.
+  override var backgroundColor: UIColor? {
+    get { fill }
+    set {
+      fill = newValue
+      foregroundInk.invalidate(self)
+    }
+  }
+
+  func updateCorner() {
+    if corner != layer.cornerRadius {
+      corner = layer.cornerRadius
+      foregroundInk.invalidate(self)
+    }
+  }
+
+  override var bounds: CGRect {
+    didSet {
+      if bounds.size != oldValue.size { foregroundInk.invalidate(self) }
+    }
+  }
+
+  override func traitCollectionDidChange(_ previous: UITraitCollection?) {
+    super.traitCollectionDidChange(previous)
+    foregroundInk.invalidate(self)
+  }
+
+  override func draw(_ rect: CGRect) {
+    guard let fill else { return }
+    foregroundInk.draw(in: self, bounds: bounds) {
+      fill.setFill()
+      UIBezierPath(roundedRect: bounds, cornerRadius: corner).fill()
+    }
   }
 }
 

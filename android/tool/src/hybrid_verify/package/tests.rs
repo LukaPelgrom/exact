@@ -188,12 +188,7 @@ fn write_contract(app: &Path, source: &str) {
 
 fn hello_plan(app: &Path, body: &str) -> Plan {
     write_app(app, body);
-    let contract::PortCompiled::Ordinary(plan, _) =
-        contract::compile_path_ported_for_target(&app.join("app.contract"), "android").unwrap()
-    else {
-        panic!("expected an ordinary plan");
-    };
-    plan
+    android::compile(app, Some(app), false).unwrap()
 }
 
 const CARD: &str = r##"column display="flex" padding=8:
@@ -672,9 +667,11 @@ fn seeded_kotlin_omissions_match_the_plain_hybrid_builder() {
     let expected: HashSet<_> = build
         .lines()
         .filter_map(|line| line.trim_start().strip_prefix("rm -f "))
-        .flat_map(|args| args.split('"'))
+        .flat_map(str::split_whitespace)
         .filter_map(|arg| {
-            arg.strip_prefix("$stage/classes/exact/android/")?
+            let path = arg.trim_matches('"');
+            path.strip_prefix("$stage/classes/exact/android/")
+                .unwrap_or(path)
                 .strip_suffix(".class")
         })
         .collect();
@@ -920,6 +917,8 @@ fn a_link_selects_inline_geometry_only_inside_the_paragraph() {
             .unwrap();
         let has = |name: &str| sources.iter().any(|p| p.ends_with(name));
         assert!(has("Paragraph.kt"));
+        assert!(has("links/LinkRole.kt"));
+        assert!(!has("LinkRoleStub.kt"));
         for name in ["InlineControls", "VirtualHitTest"] {
             assert_eq!(has(&format!("{name}.kt")), inline, "{body}");
             assert_eq!(has(&format!("{name}Stub.kt")), !inline, "{body}");
@@ -931,6 +930,15 @@ fn a_link_selects_inline_geometry_only_inside_the_paragraph() {
 fn seeded_source_selects_kotlin_sources_by_plan() {
     let dir = tempfile::tempdir().unwrap();
     let root = crate::workspace().unwrap().join(android::KOTLIN);
+    let scroll = r#"scroll height=72:
+      text "Row" height=144"#;
+    let list = r#"list listStyle="none":
+      for label in ["One", "Two"] key=label:
+        text label"#;
+    let overflow = r#"column height=72 overflow-y="auto":
+      text "Row" height=144"#;
+    let snap = r#"scroll height=72 scroll-snap-type="y mandatory":
+      text "Row" height=144 scroll-snap-align="start""#;
     let rounded = r#"column border-radius=12 overflow="hidden":
       text "Row""#;
     let mixed = format!("{PARAGRAPH}\n      image \"assets/sample.png\" width=96 height=48");
@@ -938,12 +946,18 @@ fn seeded_source_selects_kotlin_sources_by_plan() {
         r#"text "Card""#,
         r#"input aria-label="Name""#,
         r#"textarea aria-label="Notes""#,
+        r#"textarea aria-label="Limited notes" maxlength=0"#,
+        r#"input aria-label="Code" maxlength=4"#,
         CARD,
         THEME,
         TITLE,
         ROLE,
         PARAGRAPH,
         rounded,
+        scroll,
+        list,
+        overflow,
+        snap,
         &mixed,
     ] {
         let images = body == CARD || body == mixed;
@@ -956,11 +970,27 @@ fn seeded_source_selects_kotlin_sources_by_plan() {
             .unwrap();
         let has = |name: &str| sources.iter().any(|p| p.ends_with(name));
         let input = body.starts_with("input ");
+        assert!(has("LinkRoleStub.kt"), "{body}");
+        assert!(!has("links/LinkRole.kt"), "{body}");
+        let limited = body.contains("maxlength=");
+        assert_eq!(has("FieldLength.kt"), limited);
+        assert_eq!(has("FieldLengthStub.kt"), !limited);
         assert_eq!(has("InputEditText.kt"), input);
         assert_eq!(has("InputEditTextStub.kt"), !input);
-        for name in ["RoundedClips", "VirtualHitTest"] {
-            assert_eq!(has(&format!("{name}.kt")), body == rounded, "{body}");
-            assert_eq!(has(&format!("{name}Stub.kt")), body != rounded, "{body}");
+        let scrollable = [scroll, list, overflow, snap].contains(&body);
+        for (name, selected) in [
+            ("ScrollSnap", body == snap),
+            ("WheelScroll", scrollable),
+            ("SceneOverflow", scrollable),
+            ("RoundedClips", body == rounded),
+            ("VirtualHitTest", body == rounded),
+        ] {
+            assert_eq!(has(&format!("{name}.kt")), selected, "{name} for {body}");
+            assert_eq!(
+                has(&format!("{name}Stub.kt")),
+                !selected,
+                "{name} for {body}"
+            );
         }
         assert_eq!(has("Paragraph.kt"), paragraphs);
         assert_eq!(has("ParagraphStub.kt"), !paragraphs);

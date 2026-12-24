@@ -20,6 +20,34 @@ pub(crate) fn hint(name: &str) -> Option<PropId> {
     None
 }
 
+/// An image in a paragraph's text takes lengths alone, not the sizes it would
+/// resolve against a containing block (LLP 1011.002 §"Not built").
+pub(crate) fn check_box_in_text(expanded: &[Attr]) -> Result<(), LowerError> {
+    // A literal percentage, or one a choice may take.
+    fn percent(e: &Expr) -> bool {
+        match e {
+            Expr::Str(t, _) => t.contains('%'),
+            Expr::Ternary(_, yes, no, _) => percent(yes) || percent(no),
+            Expr::Match { some, none, .. } => percent(some) || percent(none),
+            Expr::Let { body, .. } => percent(body),
+            _ => false,
+        }
+    }
+    if let Some(a) = expanded.iter().find(|a| {
+        matches!(
+            a.name.as_str(),
+            "min-width" | "max-width" | "min-height" | "max-height"
+        ) || matches!(a.name.as_str(), "width" | "height") && percent(&a.value)
+    }) {
+        return err(
+            "lower-attr-value",
+            format!("`{}` on an `image` in a paragraph's text: its box takes a length `width` and `height`, no percentage and no min or max size", a.name),
+            a.span,
+        );
+    }
+    Ok(())
+}
+
 pub(crate) fn check_tag(tag: &str, attrs: &[Attr]) -> Result<(), LowerError> {
     if tag != "image" {
         #[cfg(test)]

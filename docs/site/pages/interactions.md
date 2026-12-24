@@ -153,8 +153,6 @@ component App:
       text picked
 ```
 
-The web refuses this example. For an app that also ships there, write each item out instead of using `for`, and [choose a literal `aria-checked` with `if`](controls.md#state-bound-attributes-on-the-web).
-
 - iOS also draws a native menu in a routed navigation bar (`header` `row role="group"` inside a `navigationKey`).
 - A long-press menu is the same column, named by `contextPopover` on the element, with a `contextmenu` action. The web, macOS and Android draw it on elements, and iOS draws it on routed `link` elements.
 - A route with `navigationPresentation="modal"` is a sheet. The web, iOS, macOS and Android present it, and Linux refuses it. `contract vocab modal` shows one.
@@ -209,6 +207,11 @@ If there is no room on the web, `position-try-fallbacks="flip-block"` opens the 
 `exact test` keeps a popover's content in the page while it is closed, so a test cannot check that one closed.
 
 ## Scrolling
+
+On iOS, `scroll-behavior="smooth"` on a `scroll` animates changes to
+`scrollLeft` and `scrollTop`. The initial position, `"auto"` and Reduce
+Motion apply the offset immediately. To reveal a mounted date by its id,
+call `scrollIntoView("week-2", block="nearest", inline="start", behavior="smooth")`.
 
 A `scroll` element scrolls its content. Its `scroll` event calls an action with the horizontal and vertical offsets, and `scrollend` fires when scrolling stops. `scrollIntoView("id")` scrolls an element into view.
 
@@ -286,6 +289,19 @@ component Groceries:
 - The web keeps every row mounted if the list snaps or the row starts with a field, a video or an absolutely positioned element. A negative or computed `margin-block` also keeps every row mounted.
 - To window rows with `min-height` or `max-height`, use literal pixel values. For a height cap, set `overflow="hidden"` if clipping is acceptable. Images can use a cap on their own. If you set `height`, use literal pixels too. A plain view or text row can also vary in height when it has no vertical margins or height limits and the list has no vertical border. Avoid percentage heights because a windowed row cannot size itself against the list.
 
+To keep a title and a source line above the card, put a column of text
+labels in the section header. Each label can have its own font and colour.
+
+```contract
+section:
+  header:
+    column:
+      text "Title"
+      text "Source" font-weight=400 font-size="0.875rem"
+  row:
+    text "Amount"
+```
+
 ### Confirm before removing a row
 
 On the web, put one `dialog` beside the `column` of repeated rows because a dialog inside a row disappears without firing `close` when that row is removed. Save the order ID before calling `showModal` so the title and the action still refer to that order if the selection changes.
@@ -351,6 +367,30 @@ To reorder rows in a virtualized list, use a stable string key for each row. Giv
 
 The web, iOS, Android, Linux and macOS support reordering within a list. On macOS, leave `reorderGroup` unset. Drag a grip toward either edge to scroll. Escape cancels the drag. With the grip focused, press Command+Option+Up or Command+Option+Down to move one row. VoiceOver offers Move up and Move down where those moves are available.
 
+### Reorder a grid of tiles on the web
+
+For a small grid, leave all the tiles mounted. Give the `list` one direct `for` with a unique string key per tile. Each iteration draws one element in normal flow. Give the tiles the same numeric width and height, inline or in a shared style. Put any padding or borders that vary by tile on a child. Leave `virtualized` and `reorderGroup` unset.
+
+```contract
+component App:
+  state tiles = ["a", "b", "c", "d", "e", "f"]
+  action move(item: string, before: string?):
+    let rest = tiles.filter(k => k != item)
+    let i = match before { case some(b) => rest.indexOf(b), case none => rest.length }
+    tiles = rest.slice(0, i).concat([item]).concat(rest.slice(i, rest.length))
+
+  view:
+    list id="tiles" width=316 display="flex" flex-wrap="wrap" gap=8 reorderdrop=move:
+      for tile in tiles key=tile:
+        column width=100 height=100:
+          button reorderFor="tiles" touch-action="none" aria-label=`Move ${tile}`:
+            text tile
+```
+
+For three fixed columns, replace `display="flex" flex-wrap="wrap"` with `display="grid" grid-template-columns="100px 100px 100px"`. Drag **b** to the first position in the second row. **c** moves left and **d** moves up to the end of the first row. Releasing calls `move("b", some("e"))` once.
+
+With a handle focused, press Space to lift, use the arrows to move, then press Enter to drop or Escape to cancel.
+
 ## Gestures and pointer events
 
 | Event | Calls its action | Web | iOS | macOS | Android | Linux |
@@ -405,6 +445,10 @@ component Talk:
 
 Call `haptic(kind)` in an action to request feedback after the action commits. Use `"selection"`, an impact such as `"impact-light"`, or an outcome such as `"success"`, `"warning"` or `"error"`.
 
-On iOS the command plays a haptic. On the web it uses `navigator.vibrate` when available. Selection and impacts request one pulse, success and warning request two, and error requests three. The browser and device decide whether to vibrate.
+On iOS the command plays a haptic.
+
+On Android the active view requests [touch feedback](https://developer.android.com/develop/ui/views/haptics/haptic-feedback) without the `VIBRATE` permission. The device and the user's touch feedback settings determine what plays.
+
+On the web the command uses `navigator.vibrate` when available. Selection and impacts request one pulse, success and warning request two, and error requests three. The browser and device decide whether to vibrate.
 
 To replace an iOS cue with your own pattern, see [Core Haptics patterns on iOS](ios-haptics.md).

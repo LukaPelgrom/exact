@@ -27,6 +27,30 @@ fn check_ordinary(header: &str, swift: &str) -> Result<(), &'static str> {
     Ok(())
 }
 
+const FIELD_APP: &str = r#"component App
+  state text = ""
+  action edit(value: string)
+    text = value
+  action focused
+    text = "focus"
+  action blurred
+    text = "blur"
+  view
+    column
+"#;
+
+#[test]
+fn maxlength_selects_the_uikit_edit_policy() {
+    for (attribute, limited) in [("", false), ("maxlength=4", true)] {
+        let plan = contract::compile(&format!(
+            r#"{FIELD_APP}      input value=text input=edit {attribute} aria-label="Draft""#
+        ))
+        .unwrap();
+        assert_eq!(crate::selection::field_length(&plan), limited);
+        assert_eq!(crate::selection::native_hints(&plan), limited);
+    }
+}
+
 #[test]
 fn uikit_field_listeners_use_the_shared_native_input_entry() {
     use exact_plan::EventKind::{Blur, Focus};
@@ -40,17 +64,6 @@ fn uikit_field_listeners_use_the_shared_native_input_entry() {
     assert!(FIELD_SWIFT.contains("endTextInputFocus(UInt32(clamping: field.tag), field)"));
     assert!(FIELD_SWIFT.contains("endTextInputFocus(id, input)"));
     assert!(FIELD_SWIFT.contains("textInputFocus(input, focused: false)"));
-    let plan_source = r#"component App
-  state text = ""
-  action edit(value: string)
-    text = value
-  action focused
-    text = "focus"
-  action blurred
-    text = "blur"
-  view
-    column
-"#;
     let marked =
         contract::compile(include_str!("../../tests/fields/composition.contract")).unwrap();
     let mut sources = Vec::new();
@@ -71,7 +84,7 @@ fn uikit_field_listeners_use_the_shared_native_input_entry() {
     ] {
         for image in [false, true] {
             let mut source =
-                format!("{plan_source}      input value=text {handlers} aria-label=\"Field\"\n");
+                format!("{FIELD_APP}      input value=text {handlers} aria-label=\"Field\"\n");
             if image {
                 source.push_str("      image \"assets/sample.png\" aria-label=\"Picture\"\n");
             }
@@ -166,7 +179,7 @@ fn uikit_field_listeners_use_the_shared_native_input_entry() {
     for field in ["input", "textarea"] {
         for handler in ["focus=focused", "blur=blurred"] {
             let plan = contract::compile(&format!(
-                "{plan_source}      {field} {handler} aria-label=\"Field\"\n"
+                "{FIELD_APP}      {field} {handler} aria-label=\"Field\"\n"
             ))
             .unwrap();
             let mut sources = Vec::new();

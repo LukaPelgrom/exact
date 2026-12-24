@@ -118,6 +118,8 @@ pub(crate) enum TxnUndo {
         key: NodeKey,
         old: Option<Box<(FragmentId, Vec<NodeKey>)>>,
     },
+    /// The held boundary answers with another fragment than this one, on the same chain.
+    PatchedFragment(NodeKey, FragmentId),
     /// A `PatchedLive` record part of the way through its rollback: the boundary has
     /// its fragment back, and is counted again on as many of these boxes, from the
     /// first, as its entry's chain holds.
@@ -150,7 +152,7 @@ impl TxnUndo {
                 arena.release(f);
             }
             TxnUndo::PatchedLive { old: Some(old), .. } => arena.release(old.0),
-            TxnUndo::AcceptedLegacy(Some(f)) => arena.release(f),
+            TxnUndo::AcceptedLegacy(Some(f)) | TxnUndo::PatchedFragment(_, f) => arena.release(f),
             _ => {}
         }
     }
@@ -260,7 +262,9 @@ pub(crate) struct TxnState {
     /// A box known to be isolated, if it is the next one read. Its walk to the root is the
     /// rest of the walk made for the box below it. That box's run wrote no record above
     /// itself, and the epoch the edit gave this box is read only in the step from below.
-    walked: Option<NodeKey>,
+    /// With `true` its height follows the box below, which changed its own: it is not laid
+    /// out alone, and the box above it is next.
+    walked: Option<(NodeKey, bool)>,
     /// Transient partial multi-question prefix matches during one revalidation pass.
     pub(crate) pending_obs: crate::no_std_collections::HashMap<NodeKey, (Epoch, u64, u8)>,
     /// The last run before the turn.
@@ -271,6 +275,8 @@ pub(crate) enum Retiring {
     Held(FragmentId),
     Fragment(FragmentId),
     Children(crate::child_list::Released),
+    /// A held boundary, forgotten once the fragment it answered with has been read.
+    Boundary(NodeKey),
 }
 
 impl Retiring {
@@ -308,6 +314,10 @@ impl TxnState {
         if let Some(removing) = self.removing.take() {
             self.undo.push(TxnUndo::Remove(removing.undo));
         }
+    }
+    /// Whether the turn still has to save the record of `key`, once.
+    fn saves_observed(&mut self, key: NodeKey) -> bool {
+        self.active && !self.inserted(key) && self.observed_saved.insert(key)
     }
     fn inserted(&self, key: NodeKey) -> bool {
         key.index as usize >= self.initial_slots || self.recycled.contains(&key)
@@ -443,7 +453,7 @@ impl LayoutJob {
 
 impl crate::job::JobState {
     pub(crate) fn save_observed_for_txn(&mut self, key: NodeKey) {
-        if !self.txn.active || self.txn.inserted(key) || !self.txn.observed_saved.insert(key) {
+        if !self.txn.saves_observed(key) {
             return;
         }
         let obs = self.caches.observation(&key);
@@ -492,13 +502,17 @@ impl LayoutJob {
         mut parent: Option<NodeKey>,
         slices: &LayoutCheckpoints,
     ) {
-        self.save_patched_for_txn(node);
         self.state.arena.retain(frag);
-        if let Some((old_f, _)) = self.state.patched_live.get_mut(&node) {
-            let prev = core::mem::replace(old_f, frag);
-            self.state.arena.release(prev);
+        if let Some((live, _)) = self.state.patched_live.get_mut(&node) {
+            let undo = TxnUndo::PatchedFragment(node, core::mem::replace(live, frag));
+            let txn = &mut self.state.txn;
+            match txn.active && !txn.patched_saved.contains(&node) {
+                true => txn.undo.push(undo),
+                false => undo.release(&self.state.arena),
+            }
             return;
         }
+        self.save_patched_for_txn(node);
         self.state.patched_live.insert(
             node,
             (frag, Vec::with_capacity(usize::from(parent.is_some()) * 8)),
@@ -524,27 +538,18 @@ impl LayoutJob {
         }
     }
 
-    /// Forgets the fragment a held boundary answered with, once the boundary is
-    /// counted on no box.
-    pub(super) fn forget_patched(&mut self, key: NodeKey) {
-        if let Some((fragment, chain)) = self.state.patched_live.remove(&key) {
-            debug_assert!(chain.is_empty());
-            self.state.arena.release(fragment);
-        }
-    }
-
-    /// Takes the boundary `key` off `LEVELS` more of the boxes it is counted on, from
-    /// the top of its chain; whether it is counted on none. A box leaves the chain as
-    /// its count is taken back, so the entry holds the boxes still counted at every
-    /// return.
-    pub(super) fn uncount_chain(&mut self, key: NodeKey) -> bool {
+    /// Takes the held boundary `key` off `LEVELS` more of the boxes it is counted on, from
+    /// the top of its chain, and forgets it once it is counted on none; whether it is
+    /// forgotten. A box leaves the chain as its count is taken back, so the entry holds
+    /// the boxes still counted at every return.
+    pub(super) fn forget_patched(&mut self, key: NodeKey) -> bool {
         let state = &mut self.state;
         let Some((_, chain)) = state.patched_live.get_mut(&key) else {
             return true;
         };
         for _ in 0..LEVELS {
             let Some(above) = chain.pop() else {
-                return true;
+                break;
             };
             if let Some(count) = state.patched_above.get_mut(&above) {
                 *count -= 1;
@@ -553,7 +558,12 @@ impl LayoutJob {
                 }
             }
         }
-        chain.is_empty()
+        if !chain.is_empty() {
+            return false;
+        }
+        let (fragment, _) = state.patched_live.remove(&key).expect("read above");
+        state.arena.release(fragment);
+        true
     }
 
     async fn consume_patched_live(&mut self, consumed: Vec<NodeKey>, slices: &LayoutCheckpoints) {
@@ -563,10 +573,9 @@ impl LayoutJob {
             }
             if self.state.patched_live.contains_key(&key) {
                 self.save_patched_for_txn(key);
-                while !self.uncount_chain(key) {
+                while !self.forget_patched(key) {
                     slices.charge().await;
                 }
-                self.forget_patched(key);
             }
         }
     }
@@ -632,31 +641,18 @@ impl LayoutJob {
             Some(Retiring::Held(root)) => self.state.arena.release(root),
             Some(_) if !report => (),
             Some(Retiring::Fragment(id)) => {
-                let mut inline_ids = [None; 4];
-                let mut inline_len = 0usize;
-                let (key, children) = self.state.arena.with(id, |fragment| {
-                    let children = if let Some(slice) = fragment.children.inline_slice() {
-                        for (dst, child) in inline_ids.iter_mut().zip(slice.iter()) {
-                            *dst = Some(child.fragment);
-                            inline_len += 1;
-                        }
-                        None
-                    } else {
-                        (!fragment.children.is_empty())
-                            .then(|| Retiring::Children(fragment.children.released()))
-                    };
-                    ((fragment.node, fragment.index), children)
+                let (key, inline, chunks) = self.state.arena.with(id, |f| {
+                    let inline = f.children.inline_slice();
+                    let ids = inline.unwrap_or_default();
+                    let ids: [_; 4] = core::array::from_fn(|i| Some(ids.get(i)?.fragment));
+                    let chunked = inline.is_none() && !f.children.is_empty();
+                    let chunks = chunked.then(|| Retiring::Children(f.children.released()));
+                    ((f.node, f.index), ids, chunks)
                 });
                 self.state.txn.retired.push(key);
-                if let Some(children) = children {
-                    self.state.txn.retiring.push(children);
-                } else {
-                    for frag in inline_ids[..inline_len].iter().flatten().copied() {
-                        let node = self.state.arena.with(frag, |f| f.node);
-                        let live = self.state.patched_live.get(&node).map(|&(live, _)| live);
-                        let next = Retiring::Fragment(live.unwrap_or(frag));
-                        self.state.txn.retiring.push(next);
-                    }
+                self.state.txn.retiring.extend(chunks);
+                for child in inline.into_iter().flatten() {
+                    self.retire_child(child);
                 }
             }
             Some(Retiring::Children(mut children)) => {
@@ -667,14 +663,29 @@ impl LayoutJob {
                     self.state.txn.retiring.push(Retiring::Children(children));
                 }
                 for child in chunk.iter() {
-                    let node = self.state.arena.with(child.fragment, |f| f.node);
-                    let live = self.state.patched_live.get(&node).map(|&(live, _)| live);
-                    let next = Retiring::Fragment(live.unwrap_or(child.fragment));
-                    self.state.txn.retiring.push(next);
+                    self.retire_child(child.fragment);
+                }
+            }
+            Some(Retiring::Boundary(key)) => {
+                self.save_patched_for_txn(key);
+                if !self.forget_patched(key) {
+                    self.state.txn.retiring.push(Retiring::Boundary(key));
                 }
             }
         }
         true
+    }
+
+    /// Queues a child of a retired fragment. A box moved to another root is laid out
+    /// there from nothing, so what a boundary of the retired layout held must not be
+    /// compared with it.
+    fn retire_child(&mut self, mut fragment: FragmentId) {
+        let node = self.state.arena.with(fragment, |f| f.node);
+        if let Some(&(live, _)) = self.state.patched_live.get(&node) {
+            fragment = live;
+            self.state.txn.retiring.push(Retiring::Boundary(node));
+        }
+        self.state.txn.retiring.push(Retiring::Fragment(fragment));
     }
 
     pub fn txn_insert(&mut self, parent: Option<NodeKey>, style: BoxStyle) -> NodeKey {

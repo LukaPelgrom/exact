@@ -1,0 +1,32 @@
+routes nav:
+  travel "/":
+    note "/note" modal
+
+component App:
+  state due = 12
+  action review:
+    due = due - 1
+  action open:
+    nav = push(nav, "/note")
+  view:
+    column navigationKey=`${top(nav).id}` width="100%" height="100%":
+      for e in stack(nav) key=e.id:
+        if e.name == "travel":
+          column navigationKey=`${e.id}` position="absolute" inset=0:
+            header:
+              h1 "Travel"
+              text `${due} due`
+            button press=review testId="review":
+              text "Review"
+            button press=open testId="note":
+              text "Note"
+            link href="/note":
+              text "Open the note"
+        if e.name == "note":
+          column navigationKey=`${e.id}` position="absolute" inset=0:
+            header:
+              button press=review:
+                h1 "Note"
+                text `${due} left`
+            button press=review testId="again":
+              text "Review from Note"

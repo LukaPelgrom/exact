@@ -27,7 +27,7 @@ const observeDocument=e=>{
   if(e.target!==document&&e.type!=='pagehide')return;
   if(r._log)r._sample?.();
   else if(e.type==='pagehide'){
-    const fields=[...r.querySelectorAll('input,select,textarea')].filter(n=>n._control&&!n._replay);
+    const fields=[...r.querySelectorAll('/*control.targets*/')].filter(n=>n._control&&!n._replay);
     for(const n of fields)n._replay=true;
     try{controlSnapshot({type:e.type});}finally{for(const n of fields)n._replay=false;}
   }else controlSnapshot(e);

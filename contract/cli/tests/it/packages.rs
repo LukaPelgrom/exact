@@ -1152,6 +1152,9 @@ theme
         "app.contract",
         r##"use Badge from "exact:content"
 component App
+  state branded = true
+  action toggle
+    branded = !branded
   view
     column testId="root" width=400 height=400
       column testId="col" width=300
@@ -1163,13 +1166,15 @@ component App
         Badge(label="Indigo", tint=some("-exact-system-indigo"))
         Badge(label="Closed", tint=some("-exact-system-red"), ink=none)
       row testId="pairs"
-        Badge(label="Requested", tint=some("low.fill"), ink=some("low.ink"))
-        Badge(label="Open", tint=some("-exact-system-green"), ink=some("#123456"))
+        Badge(label="Requested", tint=some("low.fill"), ink=(branded ? some("low.ink") : none))
+        Badge(label="Open", tint=some("-exact-system-green"), ink=(branded ? some("#123456") : none))
         Badge(label="Due", tint=some("AccentColor"), ink=some("#123456"))
         Badge(label="Idle", tint=none, ink=some("#123456"))
+      button "Toggle" testId="toggle" press=toggle
 "##,
     );
     let plan = contract::bake(contract::compile_path(&root).unwrap(), NoData).unwrap();
+    exact_core_link::emit_uikit(&plan, false, false, true, true).unwrap();
     let mut r = crate::exact_runner::Runner::boot(
         plan,
         NoData,
@@ -1276,6 +1281,26 @@ component App
     for (_, label) in &pairs[1..] {
         assert_eq!(label.style.text_color, ColorValue::Fixed(Color(0x123456ff)));
     }
+
+    let toggle = k.node_by_key(k.find_by_test_id("toggle")[0]).unwrap().id;
+    r.dispatch(toggle, crate::exact_runner::Event::Press)
+        .unwrap();
+    let pairs = capsules(r.kernel(), "pairs");
+    assert_eq!(pairs[0].0.color_scheme_dark(), None);
+    assert_eq!(pairs[0].1.color_scheme_dark(), Some(true));
+    assert_eq!(pairs[0].1.style.text_color, named("-exact-label"));
+    assert_eq!(pairs[1].0.color_scheme_dark(), Some(false));
+    assert_eq!(pairs[1].1.style.text_color, named("-exact-label"));
+    r.dispatch(toggle, crate::exact_runner::Event::Press)
+        .unwrap();
+    let pairs = capsules(r.kernel(), "pairs");
+    assert_eq!(pairs[0].1.color_scheme_dark(), None);
+    assert_eq!(pairs[0].1.style.text_color, brand_ink);
+    assert_eq!(pairs[1].0.color_scheme_dark(), None);
+    assert_eq!(
+        pairs[1].1.style.text_color,
+        ColorValue::Fixed(Color(0x123456ff))
+    );
 
     let mut preferences = r.viewport().preferences;
     preferences.contrast = crate::exact_runner::Contrast::Custom;

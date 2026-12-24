@@ -37,7 +37,8 @@ impl Handles {
             | Op::ReopenHost { host, .. }
             | Op::UndoHost { host, .. }
             | Op::EditHostToken { host, .. }
-            | Op::StartOpen { host, .. } => host,
+            | Op::StartOpen { host, .. }
+            | Op::StartLiveOpen { host, .. } => host,
             Op::Wait {
                 host: Some(host), ..
             }
@@ -73,6 +74,7 @@ impl Handles {
         hosts: &mut Running,
         host: String,
         url: String,
+        live: bool,
         calls: Sender<Msg>,
     ) -> Result<WorkHandle, Refused> {
         let mut parts = std::path::Path::new(&host).components();
@@ -117,7 +119,7 @@ impl Handles {
         );
         let worker = std::thread::spawn(move || {
             let done = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                crate::cli::open_host(&mut task, &host, url, &dir)
+                crate::cli::open_host(&mut task, &host, url, live, &dir)
             }));
             let done = done.unwrap_or_else(|_| {
                 let fix = exact_diag::Fix::command(

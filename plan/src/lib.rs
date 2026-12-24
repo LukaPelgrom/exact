@@ -33,6 +33,7 @@ extern crate alloc;
 
 use alloc::{borrow::Cow, collections::BTreeMap, string::String, vec, vec::Vec};
 mod components;
+mod defaults;
 mod mutation_failures;
 mod sheets;
 mod timers;

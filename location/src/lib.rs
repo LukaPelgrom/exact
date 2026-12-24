@@ -12,7 +12,7 @@ mod redirect;
 mod restore;
 pub mod url;
 
-pub use codec::{web_entry_query, Query, Spelling, Wire};
+pub use codec::{split_query, web_entry_query, Query, Spelling, Wire};
 pub use declared::{
     canonical, canonical_resolved, canonical_typed, canonical_with_fragment, match_route_names,
     undeclared, Declared, DeclaredParam,

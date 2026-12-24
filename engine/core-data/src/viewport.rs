@@ -59,29 +59,22 @@ impl Sample {
 
 pub type Project = fn(&Plan, TypesId, &Sample) -> Option<Value>;
 
-pub(crate) fn collect_record<const N: usize>(
+// One field loop serves every record reader. The caller owns the stack budget.
+#[inline(never)]
+fn build_record<const N: usize>(
     fields: exact_plan::FieldsRange,
-    mut build: impl FnMut(exact_plan::FieldsId) -> Option<Value>,
+    build: &mut dyn FnMut(exact_plan::FieldsId) -> Option<Value>,
 ) -> Option<Value> {
     let count = fields.len as usize;
-    // Without a scratch array, small records move straight into shared storage.
-    if N == 0 && count <= 4 {
-        let mut indices = fields.iter();
-        let mut next = || build(indices.next()?);
-        return Some(Value::Record(match count {
-            0 => Items::default(),
-            1 => [next()?].into(),
-            2 => [next()?, next()?].into(),
-            3 => [next()?, next()?, next()?].into(),
-            _ => [next()?, next()?, next()?, next()?].into(),
-        }));
+    if count == 0 {
+        return Some(Value::Record(Items::default()));
     }
-    if count <= N {
-        let mut stack = [const { Value::Unit }; N];
-        for (slot, index) in stack.iter_mut().zip(fields.iter()) {
+    let mut scratch = [const { Value::Unit }; N];
+    if let Some(slots) = scratch.get_mut(..count) {
+        for (slot, index) in slots.iter_mut().zip(fields.iter()) {
             *slot = build(index)?;
         }
-        return Some(Value::Record(Items::from(&stack[..count])));
+        return Some(Value::Record(Items::from(&*slots)));
     }
     let mut out = Vec::with_capacity(count);
     for index in fields.iter() {
@@ -90,12 +83,27 @@ pub(crate) fn collect_record<const N: usize>(
     Some(Value::record(out))
 }
 
+pub(crate) fn collect_record<const N: usize>(
+    fields: exact_plan::FieldsRange,
+    mut build: impl FnMut(exact_plan::FieldsId) -> Option<Value>,
+) -> Option<Value> {
+    build_record::<N>(fields, &mut build)
+}
+
 /// Read and validate a record in declaration order. `N` bounds stack scratch.
-/// With zero scratch, up to four fields move directly into shared storage.
 pub fn project_record<const N: usize>(
     plan: &Plan,
     ty: TypesId,
     mut read: impl FnMut(&str, TypesId) -> Option<Value>,
+) -> Option<Value> {
+    checked_record::<N>(plan, ty, &mut read)
+}
+
+#[inline(never)]
+fn checked_record<const N: usize>(
+    plan: &Plan,
+    ty: TypesId,
+    read: &mut dyn FnMut(&str, TypesId) -> Option<Value>,
 ) -> Option<Value> {
     let record = plan.type_(ty);
     let members = (record.kind == TypeKind::Record).then_some(record.fields)?;
@@ -195,5 +203,33 @@ pub fn project(plan: &Plan, ty: TypesId, sample: &Sample) -> Option<Value> {
             _ => return None,
         };
         value.conforms(plan, field.ty).then_some(value)
+    })
+}
+
+/// Split queries share the viewport transaction, including its first evaluation and rollback.
+pub fn project_splits(plan: &Plan, ty: TypesId, sample: &Sample) -> Option<Value> {
+    use exact_core::layout_seam::Constraints;
+    use exact_core_eval::routes::{SplitSpec, ViewportGeometry};
+
+    let record = plan.type_(ty);
+    if plan.str(record.name) != Plan::SPLIT_READ {
+        return project(plan, ty, sample);
+    }
+    if record.kind != TypeKind::Record || record.fields.len != 1 || plan.router.is_none() {
+        return None;
+    }
+    collect_record::<1>(record.fields, |id| {
+        let field = plan.field(id);
+        let index = plan.str(field.name).parse::<usize>().ok()?;
+        let row = plan.route_splits.get(index)?;
+        let split = SplitSpec {
+            route: row.route.0 as usize,
+            width: row.width,
+            min_width: row.min_width,
+        };
+        let [w, h] = sample.points;
+        let width = Constraints::from_points(w, h).map_or(0, |c| (c.width / 64) as u32);
+        let geometry = ViewportGeometry::for_split(width, sample.fold.cols, sample.preferences);
+        (plan.type_(field.ty).kind == TypeKind::Bool).then(|| Value::Bool(!split.is_open(geometry)))
     })
 }

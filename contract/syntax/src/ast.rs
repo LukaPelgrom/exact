@@ -646,6 +646,8 @@ pub struct ResourceDecl {
     pub keep: bool,
     /// `when cond` (LLP 1161.002): asked only while `cond` holds.
     pub gate: Option<Expr>,
+    /// Normalizing `is Idle` erases the resource name before placement is known.
+    pub tests_idle: bool,
     /// Where.
     pub span: Span,
 }

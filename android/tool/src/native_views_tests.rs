@@ -170,6 +170,9 @@ component App:
     let mut approved: serde_json::Value = serde_json::from_str(manifest).unwrap();
     approved["android"] = serde_json::json!({"permissions":["android.permission.CAMERA"]});
     std::fs::write(app.join("app.json"), approved.to_string()).unwrap();
+    // The app also requests the permission. Only the second module may prompt for it.
+    std::fs::create_dir(app.join("android")).unwrap();
+    std::fs::copy(&fragment, app.join("android/AndroidManifest.xml")).unwrap();
     assert_eq!(stage_android_native_views(&plan, &app, &out).unwrap(), 2);
     let read = |name: &str| std::fs::read_to_string(out.join(name)).unwrap();
     for slug in ["one", "two"] {
@@ -644,7 +647,7 @@ fn seeded_hybrid_verify_enforces_native_view_p9_isolation_and_presence() {
 }
 
 #[test]
-fn seeded_module_abi_edit_changes_the_emitted_dex_binding() {
+fn seeded_module_abi_and_license_text_must_match_the_provider_dex() {
     use std::fs;
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().join("app");
@@ -661,6 +664,15 @@ fn seeded_module_abi_edit_changes_the_emitted_dex_binding() {
         "package exact.local.meter\n",
     )
     .unwrap();
+    let aar = crate::tests::zip(
+        &[
+            ("AndroidManifest.xml", b"<manifest/>", 0),
+            ("third_party_licenses.txt", b"Terms", 8),
+        ],
+        false,
+        None,
+    );
+    fs::write(module.join("android/meter.aar"), aar).unwrap();
     let stage = |ty: &str| {
         fs::write(
             module.join("module.contract"),
@@ -696,27 +708,32 @@ fn seeded_module_abi_edit_changes_the_emitted_dex_binding() {
             "0000000000001100 T Java_exact_android_LocalCalls_{method}\n"
         ));
     }
-    let verify = |plan: &[u8], release: &[u8], dex: &[u8]| {
-        let apk = build_zip(
-            &[
-                ("AndroidManifest.xml", b"manifest", 0),
-                ("resources.arsc", b"res", 0),
-                ("classes.dex", dex, 0),
-                ("assets/app.plan", plan, 0),
-                ("assets/ExactModules.json", release, 0),
-                ("lib/arm64-v8a/libexact_android.so", &elf(PAGE), 0),
-            ],
-            true,
-        );
+    let verify = |plan: &[u8], release: &[u8], dex: &[u8], notices: Option<&[u8]>| {
+        let so = elf(PAGE);
+        let mut entries = vec![
+            ("AndroidManifest.xml", &b"manifest"[..], 0),
+            ("resources.arsc", b"res", 0),
+            ("classes.dex", dex, 0),
+            ("assets/app.plan", plan, 0),
+            ("assets/ExactModules.json", release, 0),
+            ("lib/arm64-v8a/libexact_android.so", &so, 0),
+        ];
+        if let Some(text) = notices {
+            entries.push(("assets/ExactNotices.txt", text, 8));
+        }
+        let apk = crate::tests::zip(&entries, true, None);
         verify_hybrid_with(&apk, &HybridVerifyOptions::default(), &expected, &tools)
     };
     let (old_plan, old, before) = stage("string");
     let (new_plan, new, after) = stage("number");
-    verify(&old_plan, &old, &before).unwrap();
-    verify(&new_plan, &new, &after).unwrap();
+    let notices = Some(&b"meter.aar\nTerms\n"[..]);
+    verify(&old_plan, &old, &before, notices).unwrap();
+    verify(&new_plan, &new, &after, notices).unwrap();
     for result in [
-        verify(&new_plan, &new, &before),
-        verify(&old_plan, &old, &after),
+        verify(&new_plan, &new, &before, notices),
+        verify(&old_plan, &old, &after, notices),
+        verify(&new_plan, &new, &after, None),
+        verify(&new_plan, &new, &after, Some(b"Other terms")),
     ] {
         let err = result.unwrap_err();
         assert!(err.contains("provider DEX disagrees"), "{err}");
@@ -847,6 +864,11 @@ fn seeded_packaged_protocol_routes_match_the_exported_activity() {
     }
     let verify = |fragment: &str| check(fragment, exports);
     verify(fragment).unwrap();
+    let private = r#"          E: activity (line=30)
+            A: http://schemas.android.com/apk/res/android:name(0x01010003)="example.Proxy"
+            A: http://schemas.android.com/apk/res/android:exported(0x01010010)=false
+"#;
+    verify(&format!("{fragment}{private}")).unwrap();
     let filters = &fragment[fragment.find("              E: intent-filter").unwrap()..];
     for bad in [
         String::new(),
@@ -856,6 +878,8 @@ fn seeded_packaged_protocol_routes_match_the_exported_activity() {
         fragment.replace("ExactActivity", "OtherActivity"),
         fragment.replace("=true", "=false"),
         format!("{fragment}{filters}"),
+        format!("{fragment}{}", private.replace("=false", "=true")),
+        format!("{fragment}{private}{filters}"),
         format!("{fragment}{}", filters.replace("shop", "other")),
     ] {
         let err = verify(&bad).unwrap_err();
@@ -863,9 +887,24 @@ fn seeded_packaged_protocol_routes_match_the_exported_activity() {
     }
     let manifest = tmp.path().join("app/app.json");
     let json = std::fs::read_to_string(&manifest).unwrap();
-    std::fs::write(manifest, json.replace("?url=", "?missing=")).unwrap();
+    std::fs::write(&manifest, json.replace("?url=", "?missing=")).unwrap();
     let error = verify(fragment).unwrap_err();
     assert!(error.contains("/open?missing=%s"), "{error}");
+
+    std::fs::write(
+        manifest,
+        r#"{"app":{"id":"dev.exact.orders","name":"Orders"}}"#,
+    )
+    .unwrap();
+    let launcher = fragment.strip_suffix(filters).unwrap();
+    verify(&format!("{launcher}{private}")).unwrap();
+    for altered in [
+        private.replace("=false", "=true"),
+        private.lines().take(2).collect::<Vec<_>>().join("\n"),
+    ] {
+        let error = verify(&format!("{launcher}{altered}")).unwrap_err();
+        assert!(error.contains("exported"), "{error}");
+    }
 }
 
 #[test]

@@ -541,3 +541,20 @@ fn a_cancelled_carrier_return_leaves_the_journal_and_can_settle_a_restored_relea
         carrier.answer(&other.source, &other.args)
     ));
 }
+
+#[test]
+fn burst_holds_a_ready_carrier_answer_until_the_data_wait() {
+    let mut state = caltrain(None);
+    let faults = crate::test_faults::Faults::default();
+    state.enable_test_work(&faults.lock());
+    state.handle(Op::Open("/".into())).unwrap();
+    let call = state.take_asked().pop().unwrap();
+    state.handle(Op::TestBurst).unwrap();
+    let reply = Adapter(caltrain_data::Caltrain).answer(&call.source, &call.args);
+    let before = state.turns();
+    assert!(!state.called(call.epoch, call.ticket, reply));
+    assert_eq!(state.turns(), before);
+    state.release_data(&crate::api::Until::TestData, &faults);
+    assert_eq!(state.turns(), before + 1);
+    assert!(!state.test_live(call.ticket));
+}

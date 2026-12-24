@@ -278,3 +278,27 @@ fn seeded_mcp_progressive_tools_includes_bounded_query() {
         json!(["exact://manifest", "exact://routes", "exact://context"])
     );
 }
+
+#[test]
+fn field_defaults_allow_omission_in_tool_inputs_only() {
+    let source = r#"type Row = { id: string, pin: bool = true, seen: bool? = false }
+component App:
+  state row = Row(id="first")
+  tool save writes "Save a row." = save
+    returns row
+  action save(next: Row):
+    row = next
+  view:
+    text row.id
+"#;
+    let plan = compile_with_faces(source, json!({}));
+    let manifest = agent_manifest(&plan).unwrap();
+    let row = manifest.shapes.iter().find(|s| s.name == "Row").unwrap();
+    assert_eq!(row.schema["required"], json!(["id"]));
+    let tool = &manifest.tools[0];
+    let input = &tool.input_schema["properties"]["next"];
+    assert_eq!(input["required"], json!(["id"]));
+    assert_eq!(input["properties"]["seen"]["anyOf"][1]["type"], "null");
+    let output = &tool.output_schema["properties"]["value"]["anyOf"][0];
+    assert_eq!(output["required"], json!(["id", "pin", "seen"]));
+}

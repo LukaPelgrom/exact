@@ -1,0 +1,38 @@
+type MapCoordinate = {
+  latitude: number,
+  longitude: number,
+}
+
+type MapPolyline = {
+  id: string,
+  coordinates: MapCoordinate[],
+  color: string,
+  width: number,
+  zIndex: number,
+}
+
+type MapPolygon = {
+  id: string,
+  coordinates: MapCoordinate[],
+  color: string,
+  width: number,
+  fillColor: string,
+  zIndex: number,
+}
+
+type MapMarker = {
+  id: string,
+  coordinate: MapCoordinate,
+  label: string,
+}
+
+module:
+  view map-view:
+    prop styleUrl: string
+    prop center: MapCoordinate
+    prop zoomLevel: number
+    prop polylines: option<MapPolyline[]> = null
+    prop polygons: option<MapPolygon[]> = null
+    prop markers: option<MapMarker[]> = null
+    event markerpress(id: string)
+    event unavailable(reason: string)

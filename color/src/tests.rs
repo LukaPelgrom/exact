@@ -1019,3 +1019,69 @@ fn color_components_use_css_number_syntax_and_rounding() {
         );
     }
 }
+
+fn derived(s: &str) -> Option<Parsed> {
+    parse_canvas_derived(
+        s,
+        Rgba8 {
+            r: 0,
+            g: 0,
+            b: 0,
+            a: 1.0,
+        },
+    )
+}
+
+/// Chrome 159's canvas gives these components for the same text.
+#[test]
+fn a_canvas_colour_is_made_from_others_in_any_space() {
+    use Space::*;
+    #[rustfmt::skip]
+    let cases = [
+        ("color-mix(red, blue)", Oklab, [0.539974, 0.0962086, -0.0928316]),
+        ("color-mix(in lab, red, blue)", Lab, [41.9277, 74.5607, -21.0676]),
+        ("color-mix(in lch, white, blue)", Lch, [64.7821, 65.6161, 301.368]),
+        ("color-mix(in oklch longer hue, red, lime)", Oklch, [0.7472, 0.276248, 265.862]),
+        ("color-mix(in display-p3, red, blue)", DisplayP3, [0.458734, 0.100055, 0.549017]),
+        ("color-mix(in prophoto-rgb, red, blue)", ProphotoRgb, [0.519249, 0.206658, 0.513153]),
+        ("color-mix(in rec2020, red, blue)", Rec2020, [0.480177, 0.141018, 0.510213]),
+        ("color-mix(in xyz-d50, red, blue)", XyzD50, [0.289566, 0.141548, 0.364006]),
+        ("color-mix(in hsl, color(display-p3 0 1 0), blue)", Srgb, [-0.380549, 1.03428, 1.13381]),
+        ("rgb(from oklch(0.7 0.3 120) r g b)", Srgb, [0.546487, 0.697955, -0.423286]),
+        ("lch(from oklch(0.5 0.1 30) l c h)", Lch, [41.0958, 37.0282, 34.8522]),
+        ("oklch(from blue calc(l * 0.5) c h)", Oklch, [0.225991, 0.31321, 264.051]),
+        ("color(from red display-p3-linear r g b)", DisplayP3Linear, [0.822547, 0.0331799, 0.0170703]),
+    ];
+    for (text, space, want) in cases {
+        let Some(Parsed::Wide(w)) = derived(text) else {
+            panic!("{text}")
+        };
+        assert_eq!(w.space, space, "{text}");
+        // Chrome's conversions differ from these in the fourth significant digit.
+        for (got, want) in w.c.iter().zip(want) {
+            assert!(
+                (got - want).abs() <= 5e-4 * want.abs().max(1.0),
+                "{text}: {w:?}"
+            );
+        }
+        assert_eq!((parse(text), parse_canvas(text)), (None, None), "{text}");
+    }
+}
+
+#[test]
+fn colours_nest_32_deep() {
+    let nested = |n: usize| format!("{}red{}", "rgb(from ".repeat(n), " r g b)".repeat(n));
+    assert_eq!(derived(&nested(32)), derived("rgb(from red r g b)"));
+    assert!(derived(&nested(32)).is_some());
+    for n in [33, 10_000] {
+        assert_eq!(derived(&nested(n)), None);
+    }
+}
+
+/// A black with only rounding noise in its channels has no saturation, which
+/// a division by a vanished range would make infinite.
+#[test]
+fn the_faintest_black_converts_to_hsl() {
+    let [_, s, _] = MixSpace::Hsl.from_linear_srgb([1e-18, 0.0, 0.0]);
+    assert_eq!(s, 0.0);
+}

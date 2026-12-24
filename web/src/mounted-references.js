@@ -1,4 +1,4 @@
-const refNames=['aria-controls','aria-describedby','aria-labelledby','aria-activedescendant','popovertarget','commandfor','data-transformdragfor'];
+const refNames=['aria-controls','aria-describedby','aria-labelledby','aria-activedescendant','popovertarget','commandfor','data-transformdragfor'/*interest{*/,'data-exact-interestfor'/*}else{*//*}interest*/];
 const refAttrs=refNames.map(name=>'data-exact-ref-'+name);
 const refSelector=refAttrs.map(name=>'['+name+']').join(',');
 

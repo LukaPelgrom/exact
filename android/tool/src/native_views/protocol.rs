@@ -77,22 +77,32 @@ pub(crate) fn verify(
 ) -> Result<()> {
     const ACTIVITY: &str = "          E: activity ";
     let invalid = "unexpected Android protocol intent filter in packaged manifest";
-    if !routes.is_empty() {
-        let name = crate::verify::attribute(tree, ACTIVITY, "name(0x01010003)");
-        let exported = crate::verify::attribute(tree, ACTIVITY, "exported(0x01010010)");
-        if !matches!(name.as_deref(),Some([value]) if quoted(value)==Some(activity))
-            || exported != Some(vec!["true"])
-        {
-            return Err("Android protocol filters require the exported launch activity".into());
-        }
-    }
-
+    let mut saw_launcher = false;
     let mut lines = tree.lines().peekable();
     let mut in_activity = false;
     while let Some(line) = lines.next() {
         let element = line.trim_start();
         if element.starts_with("E: ") && line.len() - element.len() <= 10 {
             in_activity = line.starts_with(ACTIVITY);
+            if in_activity {
+                let mut block = format!("{line}\n");
+                while let Some(attr) = lines.next_if(|s| s.starts_with("            A: ")) {
+                    block.push_str(attr);
+                    block.push('\n');
+                }
+                let name = crate::verify::attribute(&block, ACTIVITY, "name(0x01010003)");
+                let exported = crate::verify::attribute(&block, ACTIVITY, "exported(0x01010010)");
+                let Some([name]) = name.as_deref() else {
+                    return Err(invalid.into());
+                };
+                in_activity = quoted(name) == Some(activity);
+                if (in_activity && saw_launcher)
+                    || exported != Some(vec![if in_activity { "true" } else { "false" }])
+                {
+                    return Err(format!("Set android:exported to true only for {activity}, the Android protocol launcher, and to false for every other activity."));
+                }
+                saw_launcher |= in_activity;
+            }
         }
         if !element.starts_with("E: intent-filter ") {
             continue;

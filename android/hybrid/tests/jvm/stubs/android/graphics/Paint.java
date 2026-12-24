@@ -10,6 +10,11 @@ public class Paint {
         public int leading;
     }
 
+    public enum Cap { BUTT, ROUND, SQUARE }
+
+    public void setStrokeCap(Cap cap) {}
+    public void setStrokeWidth(float width) {}
+
     public enum Style {
         FILL,
         STROKE

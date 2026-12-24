@@ -23,6 +23,28 @@ pub(crate) type Key = [i32; 3];
 /// values near it, and every count of cells fits in 64 bits.
 pub(crate) const LIMIT: i32 = 1 << 18;
 
+/// The cell a coordinate is in, `floor(x / size)` in `f64`, held to one cell
+/// past the grid's limit: a function that never decreases as `x` grows, so
+/// boxes that meet are in cells that meet.
+pub(crate) fn cell(size: f32, x: f64) -> i32 {
+    let (q, limit) = (x / f64::from(size), f64::from(LIMIT + 1));
+    if q >= limit {
+        LIMIT + 1
+    } else if q <= -limit {
+        -LIMIT - 1
+    } else {
+        let t = q as i32;
+        t - i32::from(f64::from(t) > q)
+    }
+}
+
+/// Boxes outside the grid or spanning too many cells go on the coarse list.
+#[inline(always)]
+pub(crate) fn span((lo, hi): (Key, Key), coarse_cells: u64) -> Option<(Key, Key)> {
+    let far = (0..3).any(|i| lo[i] < -LIMIT || hi[i] > LIMIT);
+    (!far && crate::search::volume((lo, hi)) <= coarse_cells).then_some((lo, hi))
+}
+
 #[derive(Default)]
 struct Axis(KeyMap<i32, u32>);
 
@@ -141,25 +163,10 @@ impl Index {
         self.entries.get(index as usize)?.as_ref()
     }
 
-    /// The cell a coordinate is in, `floor(x / size)` in `f64`, held to one cell
-    /// past the grid's limit: a function that never decreases as `x` grows, so
-    /// boxes that meet are in cells that meet.
-    pub fn cell(&self, x: f64) -> i32 {
-        let (q, limit) = (x / f64::from(self.size), f64::from(LIMIT + 1));
-        if q >= limit {
-            LIMIT + 1
-        } else if q <= -limit {
-            -LIMIT - 1
-        } else {
-            let t = q as i32;
-            t - i32::from(f64::from(t) > q)
-        }
-    }
-
     /// The cells from the one `lo` is in to the one `hi` is in.
     pub fn cells_of(&self, lo: Wide, hi: Wide) -> (Key, Key) {
         let short = i32::from(self.seeded(Seed::CellRangeShort));
-        let key = |v: Wide, less: i32| axes(|i| self.cell(v[i]) - less);
+        let key = |v: Wide, less: i32| axes(|i| cell(self.size, v[i]) - less);
         (key(lo, 0), key(hi, short))
     }
 
@@ -339,11 +346,7 @@ impl Index {
 
     pub(crate) fn box_entry(&self, e: Entity, aabb: Aabb, layers: u32) -> Entry {
         let (lo, hi) = aabb.wide();
-        let (lo, hi) = self.cells_of(lo, hi);
-        let reached = (0..3).map(|i| (hi[i] as i64 - lo[i] as i64 + 1) as u64);
-        let reached = reached.fold(1u64, |n, d| n.saturating_mul(d));
-        let far = (0..3).any(|i| lo[i] < -LIMIT || hi[i] > LIMIT);
-        let span = (!far && reached <= self.coarse_cells).then_some((lo, hi));
+        let span = span(self.cells_of(lo, hi), self.coarse_cells);
         Entry {
             entity: e,
             aabb,

@@ -9,7 +9,8 @@
 use exact_game_core::math::{Pose, Quat, Vec3};
 use exact_game_core::*;
 use exact_game_spatial::{
-    self as spatial, Extent, Filter, Grid, Hit, InBox, Layers, Near, Nearest, RayRequest, Within,
+    self as spatial, Aabb, Extent, Filter, Grid, Hit, InBox, Layers, Near, Nearest, RayRequest,
+    StaticGrid, Within,
 };
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
@@ -18,33 +19,42 @@ struct Counting;
 
 thread_local! {
     static MADE: Cell<u64> = const { Cell::new(0) };
+    static REQUESTED: Cell<u64> = const { Cell::new(0) };
+    static RELEASED: Cell<u64> = const { Cell::new(0) };
 }
 
 fn made() -> u64 {
-    MADE.with(Cell::get)
+    MADE.get()
+}
+
+fn request(bytes: usize) {
+    MADE.set(made() + 1);
+    REQUESTED.set(REQUESTED.get() + bytes as u64);
 }
 
 // SAFETY: each call forwards its arguments unchanged to the system allocator,
-// which upholds `GlobalAlloc`'s contract; the count is a thread-local `Cell`
-// with a constant initializer and no destructor, so reading it allocates nothing
-// and cannot reenter the allocator.
+// which upholds `GlobalAlloc`'s contract. The thread-local counters have
+// constant initializers and no destructors, so updating them allocates
+// nothing and cannot reenter the allocator.
 unsafe impl GlobalAlloc for Counting {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        MADE.with(|c| c.set(c.get() + 1));
+        request(layout.size());
         // SAFETY: the caller's layout, passed on.
         unsafe { System.alloc(layout) }
     }
     unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
-        MADE.with(|c| c.set(c.get() + 1));
+        request(layout.size());
         // SAFETY: the caller's layout, passed on.
         unsafe { System.alloc_zeroed(layout) }
     }
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, size: usize) -> *mut u8 {
-        MADE.with(|c| c.set(c.get() + 1));
+        request(size);
+        RELEASED.set(RELEASED.get() + layout.size() as u64);
         // SAFETY: a block this allocator gave, with its layout, passed on.
         unsafe { System.realloc(ptr, layout, size) }
     }
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        RELEASED.set(RELEASED.get() + layout.size() as u64);
         // SAFETY: a block this allocator gave, with its layout, passed on.
         unsafe { System.dealloc(ptr, layout) }
     }
@@ -265,5 +275,59 @@ fn seeded_refresh_discards_capacity_and_is_refused() {
             count > n as u64 / 100,
             "fresh refresh seed at {n}: {count} allocations"
         );
+    }
+}
+
+#[test]
+fn static_grid_storage_and_warm_queries() {
+    for n in [1024, 8192] {
+        let point = Aabb {
+            min: Vec3::ZERO,
+            max: Vec3::ZERO,
+        };
+        let mut boxes = vec![point; n];
+        for mixed in [false, true] {
+            if mixed {
+                let width = side(n as u32);
+                for (i, b) in boxes.iter_mut().enumerate() {
+                    let p = spot(i as u32, width);
+                    let half = match i % 16 {
+                        0 => Vec3::new(10., 0.1, 0.),
+                        1..=4 => Vec3::new(0.4, 0.8, 0.),
+                        _ => Vec3::ZERO,
+                    };
+                    *b = Aabb {
+                        min: p - half,
+                        max: p + half,
+                    };
+                }
+            }
+            let area = Aabb {
+                min: Vec3::splat(-16.),
+                max: Vec3::splat(4096.),
+            };
+            let (start, freed) = (REQUESTED.get(), RELEASED.get());
+            let grid = StaticGrid::<Two>::new(&boxes);
+            let held = || REQUESTED.get() - start - (RELEASED.get() - freed);
+            let built = held();
+            let query = || {
+                let mut next = 0;
+                grid.query(area, |i| {
+                    assert_eq!(i, next);
+                    next += 1;
+                });
+                assert_eq!(next, n);
+            };
+            query();
+            let requested = REQUESTED.get() - start;
+            eprintln!("{n} boxes, mixed={mixed}: {built} bytes built, {} with scratch, {requested} requested", held());
+            // Count all growth, including old buffers. Coincident points need
+            // two doubling offset buffers and a one-cell directory.
+            let per_box = if mixed { 256 } else { 32 };
+            assert!(requested <= per_box * n as u64 + 1024);
+            let before = made();
+            query();
+            assert_eq!(made(), before);
+        }
     }
 }

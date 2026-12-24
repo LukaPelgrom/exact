@@ -931,6 +931,47 @@ fn seeded_a_directory_open_failure_returned_after_rename_is_refused() {
 }
 
 #[test]
+fn a_path_save_that_cannot_be_written_gives_the_systems_reason_and_one_fix() {
+    let missing = scratch("none").join("a.save");
+    let open_error = std::fs::write(&missing, []).unwrap_err();
+    let directory = scratch("directory");
+    std::fs::create_dir_all(&directory).unwrap();
+    let file = directory.with_file_name("probe");
+    std::fs::write(&file, []).unwrap();
+    let rename_error = std::fs::rename(&file, &directory).unwrap_err();
+    for (path, reason) in [(missing, open_error), (directory, rename_error)] {
+        let command = exact_game_native::Command {
+            save: Some(path.clone()),
+            ..held(1)
+        };
+        let (mut world, drawn) = held::run(&drift_with_button(), &command).unwrap();
+        let why = held::write(&command, &mut world, &drawn).unwrap_err();
+        assert_eq!(
+            why,
+            format!("{}: {reason}; fix: name a writable path", path.display())
+        );
+    }
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn a_path_save_on_a_full_disk_gives_the_systems_reason_and_one_fix() {
+    let path = scratch("full.save");
+    let command = exact_game_native::Command {
+        save: Some(path.clone()),
+        ..held(1)
+    };
+    let (mut world, drawn) = held::run(&drift_with_button(), &command).unwrap();
+    let full = Some(DirectorySeed::FullAt(Step::FileFlush));
+    let why = held::write_seeded(&command, &mut world, &drawn, full, None).unwrap_err();
+    let reason = std::io::Error::from(std::io::ErrorKind::StorageFull);
+    assert_eq!(
+        why,
+        format!("{}: {reason}; fix: name a writable path", path.display())
+    );
+}
+
+#[test]
 fn ten_the_example_continues_across_a_process_restart() {
     examples_continue(BEFORE, AFTER);
 }
@@ -1196,6 +1237,11 @@ fn the_command_line_and_the_script_refuse_what_they_cannot_read() {
     assert!(held::script("9 draw 1\n3 draw 1")
         .unwrap_err()
         .contains("order lines by tick"));
+    assert_eq!(
+        held::script("3 args 0F").unwrap(),
+        [(3, held::Line::Args(vec![15]))]
+    );
+    assert!(held::script("3 args +F").unwrap_err().contains("line 1"));
     let script = held::script("# a comment\n0 size 200x100 2\n4 pointer 10 20 down # pixels\n5 focus lost\n6 button MouseLeft up").unwrap();
     assert_eq!(script.len(), 4);
     assert_eq!(
@@ -1217,6 +1263,24 @@ fn a_script_refuses_a_key_no_binding_can_name() {
         let refused =
             format!("script line 3: `0 {step}` refused; fix: use a case-sensitive key code");
         assert!(why.starts_with(&refused) && why.contains("`KeyA`"), "{why}");
+    }
+}
+
+#[test]
+fn a_script_refuses_travel_before_any_lock_line() {
+    for step in ["motion 40 0", "wheel 0 0.75"] {
+        let why = held::script(&format!(
+            "0 key KeyD down\n# look right\n5 {step}\n5 lock granted"
+        ))
+        .unwrap_err();
+        assert!(why.starts_with(&format!("script line 3: `5 {step}` does nothing")));
+        assert!(
+            why.contains("fix: write `5 lock granted` before it"),
+            "{why}"
+        );
+        for lock in ["lock granted", "lock lost"] {
+            assert!(held::script(&format!("5 {lock}\n5 {step}")).is_ok());
+        }
     }
 }
 

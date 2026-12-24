@@ -426,6 +426,11 @@ pub trait Scope {
             capability: "geometry",
         })
     }
+    /// Enter one visit before its gate and arguments run. A local edit can skip
+    /// unchanged members. Only the selected visit reader admits this operation.
+    fn enter_visit(&mut self, _entry: &Value) -> Result<bool, Trap> {
+        Err(Trap::Malformed { pc: 0 })
+    }
     fn slot(&mut self, slot: SlotsId, pc: usize) -> Result<Value, Trap>;
     fn slot_changes(&self) -> Option<SlotChanges<'_>> {
         None

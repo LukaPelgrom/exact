@@ -205,3 +205,41 @@ component Row:
         assert_eq!(collection.rows[index], SsrCollectionRow { index, root });
     }
 }
+
+#[test]
+fn children_report_the_steps_to_the_row_that_shows_them() {
+    let plan = contract::compile(
+        r#"component App:
+  view:
+    column:
+      Rows(names=["a", "b"]):
+        text "shown" testId="shown"
+      Rows(names=["c"]):
+        text "other"
+component Rows(names: string[]):
+  slot
+  view:
+    column:
+      for name in names key=name:
+        children
+"#,
+    )
+    .unwrap();
+    let snapshot = project_static_snapshot(&plan, &[]).unwrap();
+    let mut rows = Vec::new();
+    for (view, ..) in snapshot.view_sites_all() {
+        let node = snapshot.view_node(view).unwrap();
+        if node.props.str(PropId::TestId) != Some("shown") {
+            continue;
+        }
+        let steps: Vec<_> = snapshot.view_occurrences(view).collect();
+        let [SsrOccurrence::Fill(_, shown)] = &steps[..] else {
+            panic!("children have one step in their caller");
+        };
+        let [SsrOccurrence::Component(_), SsrOccurrence::Row(_, key, 0)] = &shown[..] else {
+            panic!("the step leads through the component to its row");
+        };
+        rows.push(key.as_str().unwrap().to_owned());
+    }
+    assert_eq!(rows, ["a", "b"]);
+}

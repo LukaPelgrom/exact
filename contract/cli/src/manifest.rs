@@ -34,6 +34,53 @@ pub struct Manifest {
     pub declared: bool,
 }
 
+/// The preferred side of the control when the tooltip fits there.
+#[derive(Clone, Copy, Default, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TooltipPlacement {
+    /// Try above the control first.
+    #[default]
+    Above,
+    /// Try below the control first.
+    Below,
+}
+
+/// The web host uses all settings. AppKit shares the two optional delays.
+#[derive(Clone, Copy, Default, serde::Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct TooltipSettings {
+    /// Let each key continue to its handler after dismissing the hint.
+    pub dismiss_on_keydown: bool,
+    /// Preferred vertical position.
+    pub placement: TooltipPlacement,
+    /// Minimum distance from viewport edges in CSS pixels.
+    pub viewport_inset: u16,
+    /// Display the platform chord on visual hints.
+    pub show_shortcuts: bool,
+    /// Keyboard focus delay in milliseconds, or the host default.
+    pub focus_delay_ms: Option<u16>,
+    /// Pointer hover delay in milliseconds, or the host default.
+    pub hover_delay_ms: Option<u16>,
+    /// Center pointer hints on controls up to this width in CSS pixels.
+    pub pointer_center_max_width: u16,
+    /// Reposition a visible hint when its anchor or viewport changes size.
+    pub follow_on_resize: bool,
+    /// Suppress pointer hints while dragging.
+    pub ignore_drags: bool,
+    /// Dismiss a keyboard hint when the pointer moves onto the page background.
+    pub dismiss_on_background_move: bool,
+}
+
+impl TooltipSettings {
+    /// Check the shared `web_tooltips` object even when a host uses only its delays.
+    pub fn from_manifest(manifest: &serde_json::Value) -> Result<Self, String> {
+        let Some(value) = manifest.get("web_tooltips") else {
+            return Ok(Self::default());
+        };
+        serde::Deserialize::deserialize(value).map_err(|why| why.to_string())
+    }
+}
+
 /// Callbacks and the idle deadline for a declared web event stream (LLP 1016.000 D1).
 #[derive(Clone, serde::Deserialize)]
 #[serde(deny_unknown_fields)]

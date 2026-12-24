@@ -27,6 +27,7 @@ mod outcome;
 mod view;
 use outcome::rewrite_component_outcomes;
 use view::normalize_view_nodes;
+pub use view::STYLE_SHORTHANDS;
 
 /// Synthesized root viewport resource that `@media` rows read (`LLP 1223.001` D2).
 pub const EXACT_RM_RESOURCE: &str = "@exact_rm";
@@ -144,6 +145,7 @@ pub fn normalize_merged(file: &mut File) -> Result<(), SyntaxError> {
         )?;
     }
 
+    crate::scope::fill_shape_field_defaults(file);
     crate::inline::routes::normalize_stack_splits(file);
     Ok(())
 }
@@ -670,6 +672,7 @@ fn ensure_media_resource(file: &mut File, needed: &[(&str, &str)]) {
             transient: false,
             keep: false,
             gate: None,
+            tests_idle: false,
             span,
         });
     }

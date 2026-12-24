@@ -92,6 +92,14 @@ impl ViewportGeometry {
         }
     }
 
+    /// The window traits that decide whether a split opens, before positioning columns.
+    pub const fn for_split(width_px: u32, columns: u8, preferences: u32) -> Self {
+        Self {
+            compact_split: columns < 2 && preferences & (1 << 30) != 0,
+            ..Self::new(width_px, columns >= 2)
+        }
+    }
+
     /// Construct viewport geometry with optional physical hinge bounds (`LLP 1212.003` D1).
     /// Degenerate inputs (`hinge_w == 0`, `hinge_x == 0`, or `hinge_x + hinge_w >= width_px`)
     /// normalize cleanly to `hinge: None` so no host ever produces a zero-width column.

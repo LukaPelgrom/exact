@@ -84,6 +84,9 @@ test('a page answers at its path, and every other spelling of it redirects there
   }
   expect(await get('/docs/reference/controls')).toEqual(page);
   expect(await get('/docs/reference/contract-grammar')).toEqual(page);
+  expect(await get('/docs/reference/pitfalls')).toEqual(page);
+  expect(await get('/docs/reference/game-pitfalls')).toEqual(page);
+  expect(await get('/docs/learn/porting-from-mobile')).toEqual(page);
   expect(await get('/docs/exact2/reference/controls')).toEqual(page);
   expect(await get('/docs/start/')).toMatchObject({ status: 301, location: '/docs/start' });
   expect(await get('/docs/start.html')).toMatchObject({ status: 308, location: '/docs/start' });
@@ -106,8 +109,23 @@ test('an Exact 2 path goes to the Exact 3 page that covers it, or else to its ar
     ['/reference/controls', '/docs/reference/controls'],
     ['/reference/contract-grammar/events', '/docs/reference/contract-grammar/events'],
     ['/docs/reference/contract-grammar/keys', '/docs/reference/contract-grammar/events#keys'],
-    ['/docs/reference/pitfalls/porting-a-mobile-app', '/docs/exact2/reference/pitfalls/porting-a-mobile-app'],
-    ['/reference/pitfalls/porting-a-mobile-app', '/docs/exact2/reference/pitfalls/porting-a-mobile-app'],
+    ['/docs/reference/pitfalls/component-calculations', '/docs/reference/pitfalls/actions'],
+    ['/docs/reference/pitfalls/games', '/docs/reference/game-pitfalls'],
+    ['/docs/reference/pitfalls/gpu-surfaces', '/docs/reference/game-pitfalls'],
+    ['/docs/reference/pitfalls/media-session', '/docs/builtins#play-video-and-audio'],
+    ['/docs/reference/pitfalls/porting-a-mobile-app', '/docs/learn/porting-from-mobile'],
+    ['/docs/reference/pitfalls/porting-a-react-native-app', '/docs/learn/porting-from-mobile'],
+    ['/docs/reference/pitfalls/sound', '/docs/builtins#play-video-and-audio'],
+    ['/docs/reference/pitfalls/transformdragfor-has-one-owner-at-a-time', '/docs/reference/pitfalls/drag-handles'],
+    ['/docs/reference/pitfalls/working-on-exact-itself', '/docs/reference/pitfalls/driving-and-testing'],
+    ['/reference/game-pitfalls', '/docs/reference/game-pitfalls'],
+    ['/reference/pitfalls', '/docs/reference/pitfalls'],
+    ['/reference/pitfalls/layout', '/docs/reference/pitfalls/layout'],
+    ['/reference/pitfalls/porting-a-mobile-app', '/docs/learn/porting-from-mobile'],
+    ['/reference/pitfalls/porting-a-react-native-app.md', '/docs/learn/porting-from-mobile.md'],
+    ['/docs/exact2/reference/pitfalls/porting-a-react-native-app', '/docs/exact2/reference/pitfalls/porting-a-mobile-app'],
+    ['/reference/pitfalls/sound.md', '/docs/builtins.md#play-video-and-audio'],
+    ['/reference/pitfalls/transformdragfor-has-one-owner-at-a-time', '/docs/reference/pitfalls/drag-handles'],
     ['/docs/recipes/game', '/docs/learn/games'],
     ['/recipes/game', '/docs/learn/games'],
     ['/docs/recipes/over-the-air-updates', '/docs/updates'],
@@ -560,6 +578,7 @@ test("sitemap.md gives each page its section's type and names what to read first
     '/docs/reference/replay',
     '/docs/reference/game-effects',
     '/docs/reference/game-crates',
+    '/docs/reference/game-pitfalls',
   ]) {
     expect(entry(path)).toContain(` | Prerequisites: [${game.title}](${siteConfig.origin}/docs/learn/games.md)`);
   }

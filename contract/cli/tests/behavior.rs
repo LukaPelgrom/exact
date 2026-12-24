@@ -445,3 +445,122 @@ fn labelled_controls_follow_their_row_titles() {
     scene.apply(&update).unwrap();
     check(&scene, "Daily reminders", "Name");
 }
+
+#[test]
+fn textarea_keyboard_dismissal_requires_ios() {
+    let path = std::path::Path::new("app.contract");
+    let source = r#"component App:
+  state definition = "Acorn"
+  view:
+    textarea bind=definition keyboardDismissMode="interactive" aria-label="Definition"
+"#;
+    let mut session = contract::CompileSession::new();
+    session.set_contract_overlay(path, source);
+    for &host in contract::MODULE_TARGETS {
+        let result = session.check_target(path, Some(host), &mut Default::default());
+        if host == "ios" {
+            result.unwrap();
+        } else {
+            let errors = result.err().expect(host);
+            let error = &errors[0];
+            assert_eq!(error.span.line, 4);
+            for word in [host, "textarea", "keyboardDismissMode", "Omit", "blur()"] {
+                assert!(error.message.contains(word), "{error}");
+            }
+        }
+    }
+}
+
+#[test]
+fn keyed_child_reads_follow_the_key_until_removal() {
+    use exact_core_engine::CoreEngine;
+    use exact_engine_api::{Answered, Engine, Question, Reply, Verdict, Viewport};
+
+    let source = r#"source load() -> string:
+  url "https://example.invalid/item"
+
+component App:
+  state ids = [1, 2]
+  action swap:
+    ids = [2, 1]
+  action pop:
+    ids = [2]
+  action reopen:
+    ids = [1, 2]
+  view:
+    column:
+      for id in ids key=id:
+        Item(id=id)
+      button "Swap" press=swap testId="swap"
+      button "Pop" press=pop testId="pop"
+      button "Reopen" press=reopen testId="reopen"
+
+component Item(id: number):
+  resource name = load() as shape string
+  view:
+    text name testId=`item-${id}`
+"#;
+    let plan = contract::compile(source).unwrap();
+    let viewport = Viewport {
+        width: 390.,
+        height: 844.,
+        font: 16.,
+    };
+    let mut engine = exact_runner::from_plan_viewport(plan, 1, viewport).unwrap();
+    let text = |engine: &mut CoreEngine, id: &str| {
+        let q = Question::Find { test_id: id.into() };
+        let Answered::Node(Some(node)) = engine.sync(q).unwrap() else {
+            panic!("missing {id}")
+        };
+        let Answered::Texts(words) = engine.sync(Question::Text { node }).unwrap() else {
+            panic!("missing text for {id}")
+        };
+        words.join("")
+    };
+    let press = |engine: &mut CoreEngine, id| {
+        engine
+            .dispatch_test_id_event(id, exact_plan::EventKind::Press, None)
+            .unwrap()
+    };
+    let reply = |value| Reply::Response {
+        status: 200,
+        headers: vec![],
+        body: format!(r#""{value}""#).into_bytes(),
+    };
+    engine.open("/").unwrap();
+    let work = engine.take_work();
+    let [one, two] = work.as_slice() else {
+        panic!("{work:?}")
+    };
+    assert_eq!(one.url, two.url);
+    press(&mut engine, "swap");
+    assert!(engine.take_work().is_empty());
+    assert_eq!(
+        engine.deliver(&two.capability, reply("two")),
+        Verdict::Accepted
+    );
+    assert_eq!(text(&mut engine, "item-2"), "two");
+    assert_eq!(text(&mut engine, "item-1"), "");
+    press(&mut engine, "pop");
+    assert_eq!(engine.take_cancelled(), [one.capability.ticket()]);
+    press(&mut engine, "reopen");
+    let fresh = engine.take_work();
+    let [new] = fresh.as_slice() else {
+        panic!("{fresh:?}")
+    };
+    assert_eq!(
+        engine.deliver(&one.capability, reply("late")),
+        Verdict::Cancelled
+    );
+    assert_eq!(text(&mut engine, "item-1"), "");
+    assert_eq!(
+        engine.deliver(&new.capability, reply("new")),
+        Verdict::Accepted
+    );
+    assert_eq!(text(&mut engine, "item-1"), "new");
+    assert_eq!(text(&mut engine, "item-2"), "two");
+    press(&mut engine, "pop");
+    press(&mut engine, "reopen");
+    assert_eq!(engine.take_work().len(), 1);
+    assert_eq!(text(&mut engine, "item-1"), "");
+}

@@ -731,7 +731,7 @@ class Products(unittest.TestCase):
                 '[[package]]\nname = "shop-gpu"\nversion = "1.0.0"\ndependencies = ["decode"]\n'),
         }
         excluded = ["gpu/.cargo/config.toml", "gpu/src/.tmp/key.rs", "gpu/src/key.p12",
-                    "gpu/target/debug/build/generated.rs", "gpu/vendor/other/src/lib.rs",
+                    "gpu/target/generated.rs", "gpu/vendor/other/src/lib.rs",
                     "vendor/private/Cargo.toml", "vendor/pixel/.env", "vendor/pixel/target/lib.rs",
                     "vendor/pixel/src/table.bin", "vendor/pixel/core.rs", "vendor/Cargo.toml"]
         for name, data in {**sources, **dict.fromkeys(excluded, "private")}.items():

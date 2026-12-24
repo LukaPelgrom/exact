@@ -63,7 +63,8 @@ fn format7_table_masks_partition_tables_and_optional_edits_preserve_core_digest(
             | table_id::PAGINATED_MASK
             | table_id::FAILURE_MASK
             | table_id::REFUSAL_MASK
-            | table_id::TIMER_MASK,
+            | table_id::TIMER_MASK
+            | table_id::DEFAULT_MASK,
         table_id::ALL_MASK
     );
     assert_eq!(table_id::CORE_MASK & table_id::OPTIONAL_MASK, 0);
@@ -227,4 +228,33 @@ fn sheet_options_require_a_distinct_stop_on_the_declared_sheet() {
     let mut inspector = PlanBuilder::from_plan(plan);
     inspector.route_inspector(child);
     assert!(inspector.finish().is_err());
+}
+
+#[test]
+fn field_defaults_refuse_duplicate_mistyped_and_nonfinite_rows() {
+    use exact_plan::{builder::PlanBuilder, FieldsId, Plan, TypeKind};
+    let mut b = PlanBuilder::new(0, 0);
+    let ty = b.primitive(TypeKind::Number);
+    b.record("Row", &[("x", ty), ("y", ty)]);
+    b.field_default(FieldsId(0), TypeKind::Number, "1");
+    b.field_default(FieldsId(1), TypeKind::Number, "-0");
+    let overflow = b.str("1e400");
+    let plan = b.finish().unwrap();
+    let check = |p: Plan| {
+        let bytes = p.encode();
+        assert!(Plan::decode(&bytes).is_err());
+        assert!(Plan::decode_schema(&bytes).is_err());
+    };
+    let mut bad = plan.clone();
+    bad.field_defaults.swap(0, 1);
+    check(bad);
+    let mut bad = plan.clone();
+    bad.field_defaults[1].field = FieldsId(0);
+    check(bad);
+    let mut bad = plan.clone();
+    bad.field_defaults[0].kind = TypeKind::String;
+    check(bad);
+    let mut bad = plan;
+    bad.field_defaults[0].literal = overflow;
+    check(bad);
 }

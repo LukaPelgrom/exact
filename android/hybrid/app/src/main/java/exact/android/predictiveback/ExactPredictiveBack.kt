@@ -629,7 +629,7 @@ internal class PredictiveBackController {
     private var cachedFrameH: Float = -1f
     private var cachedFrameDensity: Float = -1f
 
-    internal val holdsStatus: Boolean
+    internal val inProgress: Boolean
         get() = swipeActive || phase != ExactPredictiveBack.Phase.IDLE
 
     val isActive: Boolean

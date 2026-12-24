@@ -123,8 +123,13 @@ pub(super) fn host_runtime(plan: &Plan, census: &Census, reply_cause: bool) -> C
     } else {
         "  mounted:sites=>[...r.querySelectorAll('[data-site]')]."
     });
-    runtime.push_str(&crate::routes::select_template(
+    let mount = crate::routes::select_template(
         include_str!("host-dev-mount.js"),
+        "slot-frames",
+        !plan.keyed_fills().is_empty(),
+    );
+    runtime.push_str(&crate::routes::select_template(
+        &mount,
         "component-frames",
         components,
     ));

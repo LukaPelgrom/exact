@@ -8,7 +8,7 @@
 //! scratch `exact_order` buffer before the render passes begin and bound as
 //! group 0 for that span so every draw uses `first_instance = 0`.
 
-use crate::frame::{whole, Plan, Writer};
+use crate::frame::{can_sort, whole, Plan, ScheduledPass, Writer};
 use crate::poses;
 use crate::records;
 use crate::renderer::Slot;
@@ -18,34 +18,42 @@ use exact_gpu_device::{
 
 const ALIGN: usize = 256;
 
-type PrepareFn = fn(&mut super::Gpu, &mut Writer, &[Slot], &[Vec<Plan>], usize);
+type Key = (usize, u32, u32);
+type PrepareFn =
+    fn(&mut super::Gpu, &mut Writer, &[Slot], &[Vec<Plan>], usize, Option<&[ScheduledPass]>);
+
+// Keep the lookup out of games that never enable the fallback.
+pub(crate) struct Hooks {
+    pub(crate) prepare: PrepareFn,
+    find: fn(&ZeroBase, Key) -> Option<Handle<BindGroup>>,
+}
 
 #[derive(Default)]
 pub(crate) struct ZeroBase {
-    pub(crate) prepare: Option<PrepareFn>,
+    pub(crate) hooks: Option<&'static Hooks>,
     scratch: Option<(Handle<Buffer>, u64)>,
-    groups: Vec<((usize, u32, u32), Handle<BindGroup>)>,
+    groups: Vec<(Key, Handle<BindGroup>)>,
 }
 
 impl ZeroBase {
     pub(crate) fn for_target() -> Self {
-        Self {
-            prepare: cfg!(target_abi = "sim").then_some(super::Gpu::prepare_zero_base),
-            scratch: None,
-            groups: Vec::new(),
-        }
+        let mut base = Self::default();
+        base.set_enabled(cfg!(target_abi = "sim"));
+        base
     }
 
     pub(crate) fn set_enabled(&mut self, enabled: bool) {
-        self.prepare = enabled.then_some(super::Gpu::prepare_zero_base);
+        self.hooks = enabled.then_some(&Hooks {
+            prepare: super::Gpu::prepare_zero_base,
+            find: |base, key| {
+                let i = base.groups.binary_search_by_key(&key, |g| g.0).ok()?;
+                Some(base.groups[i].1)
+            },
+        });
     }
 
     pub(crate) fn find(&self, producer: usize, start: u32, end: u32) -> Option<Handle<BindGroup>> {
-        self.prepare?;
-        self.groups
-            .iter()
-            .find(|((p, s, e), _)| *p == producer && *s == start && *e == end)
-            .map(|(_, g)| *g)
+        (self.hooks?.find)(self, (producer, start, end))
     }
 
     pub(crate) fn release_groups(&mut self, w: &mut Writer) {
@@ -60,37 +68,37 @@ impl ZeroBase {
 }
 
 impl super::Gpu {
-    /// Copies nonzero-start instance spans into 256-byte-aligned scratch
-    /// slices of `exact_order` and builds temporary group-0 bind groups before
-    /// the frame's render passes begin.
     pub(crate) fn prepare_zero_base(
         &mut self,
         w: &mut Writer,
         slots: &[Slot],
         planned: &[Vec<Plan>],
         now: usize,
+        blended: Option<&[ScheduledPass]>,
     ) {
         self.zero_base.release_groups(w);
-        let mut needed: Vec<(usize, u32, u32)> = Vec::new();
-        for pass in planned {
-            for plan in pass {
+        let mut needed = Vec::new();
+        for (n, plans) in planned.iter().enumerate() {
+            let sorted = blended.is_some_and(|passes| can_sort(&passes[n], plans));
+            for plan in plans {
                 for batch in &plan.batches {
                     for &(start, end) in &batch.spans {
-                        if start > 0 && start < end {
-                            let key = (plan.producer, start, end);
-                            if !needed.contains(&key) {
-                                needed.push(key);
-                            }
+                        if sorted && batch.deferred {
+                            needed.extend((start.max(1)..end).map(|i| (plan.producer, i, i + 1)));
+                        } else if start > 0 && start < end {
+                            needed.push((plan.producer, start, end));
                         }
                     }
                 }
             }
         }
+        needed.sort_unstable();
+        needed.dedup();
         if needed.is_empty() {
             return;
         }
         let mut data: Vec<u8> = Vec::new();
-        let mut ranges: Vec<((usize, u32, u32), u64, u64)> = Vec::with_capacity(needed.len());
+        let mut ranges = Vec::with_capacity(needed.len());
         for (producer, start, end) in needed {
             let offset = (data.len() + (ALIGN - 1)) & !(ALIGN - 1);
             data.resize(offset, 0);

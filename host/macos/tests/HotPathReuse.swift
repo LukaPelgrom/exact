@@ -1,9 +1,22 @@
+func macButtonFaceSpec(_ snapshot: Snapshot, _ id: UInt32) -> MacButtonFaceSpec? {
+  id == snapshot.accentButton ? MacButtonFaceSpec(style: .max) : nil
+}
+
+func macButtonBezel(_ style: UInt32) -> MacButtonFaceSpec.Bezel {
+  style == .max ? .accent : .push
+}
+
+@MainActor func macApplyButtonAccent(_ face: MacButtonFace, _ accent: Bool, _ disabled: Bool) {
+  face.applyAccent(accent, disabled: disabled)
+}
+
 struct MacFades {
   func compact(floor: Int) {}
   func retire(_ h: SessionView, _ s: Snapshot, _ r: [UInt32], _ w: Bool, _ c: (UInt32) -> Bool) {}
   func apply(_ h: SessionView, _ s: Snapshot, _ u: [UInt32]) {}
 }
 
+func syncMacSubtitles(_ host: SessionView, _ snapshot: Snapshot) {}
 func trimMacDialogCaches(_ host: SessionView) {}
 func trimMacWorkspaceCaches(_ host: SessionView) {}
 func trimMacFontCaches(_ host: SessionView) {}
@@ -101,6 +114,24 @@ private func checkLiveRecycleAndRetiredSubtreeLeaves() {
   ctrl.removeFromSuperview()
 
   var revNum: UInt64 = 0
+  // Keep the style row when a visible child takes over from the native caption.
+  // Contract refuses an explicit button style with an arbitrary child box.
+  host.snapshot = Snapshot()
+  host.snapshot?.accentButton = 1
+  for boxed in [false, true, false] {
+    try! host.apply(
+      makeRevision(&revNum, whole: true, roots: [1]) { rev, add in
+        add(1, .button, SceneFlag.disabled, 0, 0, 120, 40, [2])
+        add(2, .box, 0, 0, 0, boxed ? 20 : 0, boxed ? 20 : 0, [])
+        rev.paints[2] = rowPaint
+      })
+    let button = host.views[1] as! SceneControlView
+    let cell = button.subviews.compactMap { $0 as? MacButtonFace }.first?.cell
+    precondition(boxed ? cell == nil : cell?.isEnabled == false)
+    precondition(button.alphaValue == (boxed ? 0.45 : 1), "Dim a disabled button exactly once")
+  }
+  host.snapshot?.accentButton = nil
+
   func mountDrawer(
     open: Bool, gen: UInt32, whole: Bool, labelWidth: Float = 100, collapsed: Bool = false
   ) {

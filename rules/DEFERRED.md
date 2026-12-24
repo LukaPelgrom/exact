@@ -35,6 +35,12 @@ Without one of the two, a reviewer refuses the change.
   watchOS counter and tvOS scorekeeper to use the shared runtime without a shipping app,
   plus their focused checks. Other work and checks specific to these hosts remain deferred.
   The macOS and Windows waivers below cover staged app-host work.
+  - **Pending watchOS request, 2026-12-23.** The watch host lane requests an owner
+    waiver under LLP 1207 D8 for the companion app and its focused checks in
+    [LLP 1126.002 §4](../llp/1126.002-the-watch-app-and-its-live-driver.rfc.md#4-stages).
+    The proposed consumers are the watch entries of `apps/caltrain` and an
+    authenticator app. The target for iOS `apps/hello` is +0 B (P9). The request
+    grants no new scope and leaves tvOS and the beta release criteria unchanged.
 - **Linux desktop alpha.** An owner waiver on 2026-12-14 admits staged Linux desktop
   work and its focused checks. The first target is Ubuntu x86-64 with `apps/notes`
   ([LLP 1231 §5](../llp/1231-linux-host-on-the-flipper-one-panel.rfc.md)).
@@ -62,10 +68,9 @@ Without one of the two, a reviewer refuses the change.
   `host/web/`, `host/web-capabilities/`, `markdown/editor/`, and exact2-only `tools/browser/`
   scripts): `8f99fc310` (shared `web/serve/`, `web/motion/`, `store/collection-host/typed-slab.js`,
   `modules/web/`, and `tools/browser/` browser/schema/test helpers remain).
-- **Server rendering of web routes at request time** (LLP 1153.004, LLP 1207 D8).
-  No shipping app needs it. Reopen when a shipping app declares a `render=request` route
-  and names its serving entry point and a delivery date. Static publication keeps serving
-  the route's shell.
+- **Client adoption of server-rendered documents** (LLP 1153.004, LLP 1207 D8).
+  The owner waiver of 2026-12-23 covers anonymous, script-free request documents.
+  Reusing the server answers in an interactive client remains deferred.
 - **Further investment in Thin Hermes** (`js/hermes`, `js/hermes-sys`, `tools/hermes-thin`). Retired
   in favor of `ibex3` behind `js/api` (LLP 1207 D3, LLP 1208).
 - **The earlier custom JavaScript prototype** (`js/vm`, `js/builtins`, LLP 1189) and W3 interim
@@ -102,6 +107,13 @@ Without one of the two, a reviewer refuses the change.
 
 ## Authoring and verification
 
+- **Kept secrets from stateless TypeScript** (LLP 1172.009.000 D1–D6,
+  LLP 1209.001 D1). The beta waiver requested on 2026-12-23 is pending.
+  The watch host team proposes `exact:secrets` for the phone and watch
+  entries of an authenticator app. Stateless calls could read declared
+  `secret.keep` names. Only a one-shot `send` could write or remove them.
+  Sign-in and header credentials stay with the account door. The proposal
+  allows only reads on watchOS and excludes the web.
 - **Refusing unnamed dialogs on non-web hosts** (LLP 1172.024 V11).
   Web admission checks `dialog` elements and literal `dialog` and `alertdialog`
   roles (LLP 1172.011 E6). Extend the check to each other host once its

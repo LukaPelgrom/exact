@@ -699,9 +699,9 @@ fn only_a_used_part_is_fetched_from_the_real_origin() {
 #[test]
 fn seeded_optional_parts_share_the_origin_deadline() {
     const CHILD: &str = "EXACT_PART_DEADLINE_TEST_CHILD";
-    // Leave room for Windows scheduling under parallel load. Each reply fits alone,
-    // but the pair takes longer than one deadline.
-    const BUDGET_MS: u64 = if cfg!(windows) { 4_000 } else { 800 };
+    // Each reply fits alone, but the pair takes longer than one deadline. The other
+    // 1.6 s are for the first install, which is slow on a machine under parallel load.
+    const BUDGET_MS: u64 = 4_000;
     if std::env::var_os(CHILD).is_none() {
         let result = std::process::Command::new(std::env::current_exe().unwrap())
             .args([
@@ -907,7 +907,8 @@ fn only_explicit_verification_needs_the_retained_archive() {
 }
 
 #[test]
-fn hourly_origin_retains_complete_records_and_shared_parts() {
+#[cfg_attr(unix, ignore = "the unit toolchain-pack runs it")]
+fn packs_keep_complete_records_and_shared_parts() {
     let script = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/pack_test.py");
     assert!(
         std::process::Command::new(if cfg!(windows) { "python" } else { "python3" })

@@ -58,6 +58,8 @@ fn check_key_bytes(kind: exact_scene::NativeEvent, len: usize) -> Result<(), &'s
 pub(super) fn mask(event: &mut Event, writes: &mut [Write]) {
     match event {
         Event::Text { text, .. } | Event::Paste { text, .. } => text.clear(),
+        #[cfg(not(any(exact_core_no_std, exact_core_product)))]
+        Event::Key { key, .. } => key.clear(),
         Event::Shown { input, .. } => mask(input, &mut []),
         Event::Observed { record, value } => {
             record.value_offset = 0;
@@ -163,6 +165,8 @@ where
         use exact_scene::NativeEvent as E;
         let node = match event {
             Event::Text { node, .. } | Event::Paste { node, .. } => *node,
+            #[cfg(not(any(exact_core_no_std, exact_core_product)))]
+            Event::Key { node, .. } => *node,
             Event::Shown { input, .. } => return self.secure(input),
             Event::Native {
                 kind: E::MarkedInput | E::CompositionEnd,
@@ -196,6 +200,11 @@ where
             }
             _ => return false,
         };
+        self.secure_node(node)
+    }
+
+    #[cfg(any(exact_native, exact_engine_development))]
+    pub(super) fn secure_node(&self, node: u32) -> bool {
         let Some((session, id)) = self.mounted_node(node) else {
             return false;
         };
@@ -428,13 +437,15 @@ where
             #[cfg(exact_engine_development)]
             Event::Pick { node, wire } => self.authored_pick(*node, wire.as_deref(), writes),
             #[cfg(exact_engine_development)]
+            Event::Key { node, key } => self.authored_key(*node, key, writes),
+            #[cfg(exact_engine_development)]
             Event::Reveal { node } => self.authored_reveal(*node, writes),
             #[cfg(exact_engine_development)]
             Event::Touch(touch) => self.authored_touch(*touch, writes),
             #[cfg(all(not(exact_core_no_std), not(exact_engine_development)))]
             Event::Pick { .. } => Verdict::AppRefused,
             #[cfg(not(any(exact_core_product, exact_core_no_std, exact_engine_development)))]
-            Event::Reveal { .. } | Event::Touch(_) => Verdict::AppRefused,
+            Event::Key { .. } | Event::Reveal { .. } | Event::Touch(_) => Verdict::AppRefused,
             Event::Clock { by_ms } => {
                 if by_ms.is_none() && self.timing.clock.is_some() {
                     return Verdict::AppRefused;
@@ -630,6 +641,30 @@ where
                 let Some(id) = self.live_native_slot(target, true) else {
                     return Verdict::Dropped;
                 };
+                #[cfg(exact_reader_links)]
+                if matches!(
+                    self.view.sites.site(session.core(), id),
+                    Some((Kind::WebView, _))
+                ) {
+                    let scene = self.view.scene.snapshot();
+                    let Some((_, source)) = scene.row::<exact_scene::WebViewSource>(target.node)
+                    else {
+                        return Verdict::Dropped;
+                    };
+                    if session.handler(id, event_kind).is_none()
+                        || !self.webview_source_matches(scene.header.session, target, source)
+                    {
+                        return Verdict::Dropped;
+                    }
+                    // The sandbox already cancelled this request. Spend only this action's veto.
+                    let prior = self.session.as_mut().unwrap().drain_commands();
+                    let record = kinds::reader_link(request, value);
+                    let result = self.deliver_action(id, event_kind, Some(record), writes);
+                    let session = self.session.as_mut().unwrap();
+                    session.drain_named_commands("preventDefault");
+                    session.restore_commands(prior);
+                    return result;
+                }
                 let reader = session.reader();
                 let link_target = reader
                     .get(id)
@@ -845,7 +880,7 @@ where
         self.timing.clock.as_mut().map(|clock| clock())
     }
 
-    #[cfg(exact_native)]
+    #[cfg(any(exact_native, exact_engine_development))]
     pub(super) fn deliver_key(
         &mut self,
         id: SlotId,

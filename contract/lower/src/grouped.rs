@@ -470,7 +470,6 @@ fn section(
             stray.span,
         );
     }
-    // UIKit draws a header or footer as one text.
     for label in children[..head]
         .iter()
         .chain(&children[children.len() - tail..])
@@ -482,7 +481,7 @@ fn section(
             ..
         } = label
         {
-            if !messages::text_label(children) {
+            if !messages::text_label(tag, children) {
                 let message = messages::label(tag, children);
                 return err("lower-grouped-list", message, *span);
             }

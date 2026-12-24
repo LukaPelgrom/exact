@@ -318,20 +318,37 @@ fn a_row_reveal_keeps_urls_for_acknowledgement_and_command_only_turns() {
     assert_eq!(session.open_urls.1, urls);
 }
 
-#[cfg(not(exact_android_open_url))]
 #[test]
-fn android_open_url_needs_the_bridge_at_boot() {
-    let source = "component App\n  action go\n    openURL(\"https://example.com\")\n  view\n    button press=go\n      text \"Open\"\n";
-    let plan = contract::compile(source).unwrap().encode();
-    let viewport = Viewport {
-        width: 390.,
-        height: 844.,
-        font: 16.,
-    };
-    let error = Session::boot(&plan, 1, viewport, Default::default(), crate::FixedMeasure)
-        .err()
-        .expect("opened a URL plan without its host bridge");
-    assert!(error.contains("exact_android_open_url"), "{error}");
+fn action_commands_need_their_bridges_at_boot() {
+    for (command, linked, flag) in [
+        (
+            r#"haptic("success")"#,
+            cfg!(exact_android_haptics),
+            "exact_android_haptics",
+        ),
+        (
+            r#"openURL("https://example.com")"#,
+            cfg!(exact_android_open_url),
+            "exact_android_open_url",
+        ),
+    ] {
+        let source = format!(
+            "component App\n  action go\n    {command}\n  view\n    button \"Go\" press=go\n"
+        );
+        let plan = contract::compile(&source).unwrap().encode();
+        let viewport = Viewport {
+            width: 390.,
+            height: 844.,
+            font: 16.,
+        };
+        let session = Session::boot(&plan, 1, viewport, Default::default(), crate::FixedMeasure);
+        if linked {
+            session.unwrap();
+        } else {
+            let error = session.err().expect("booted without a command bridge");
+            assert!(error.contains(flag), "{error}");
+        }
+    }
 }
 
 #[cfg(exact_android_open_url)]
@@ -802,5 +819,74 @@ fn the_product_must_link_every_reachable_markup_mode() {
                 Some("Rebuild the Android host with Markdown for this plan.")
             );
         }
+    }
+}
+
+#[test]
+fn restored_roles_keep_the_android_link_description() {
+    for role in ["kind", "displayRole"] {
+        let plan = contract::compile(&format!(
+            r#"component App:
+  state kind = "button" persist
+  derive displayRole = kind
+  view:
+    text "Details" role={role} testId="details"
+"#
+        ))
+        .unwrap();
+        let store = Store::default();
+        store
+            .lock()
+            .unwrap()
+            .insert("kind".into(), r#""link""#.into());
+        let mut host = open_with_kept(&store, &plan, None);
+        host.take_and_acknowledge_delta().unwrap();
+        let snapshot = host.snapshot();
+        assert!(
+            snapshot
+                .all_reading_order()
+                .into_iter()
+                .any(|id| snapshot.role(id) == Some(exact_scene::Role::Link)),
+            "{role}"
+        );
+        assert!(exact_core_link::plan_uses_link_role(&plan), "{role}");
+    }
+}
+
+#[cfg(all(exact_native, exact_hrefs))]
+#[test]
+fn a_restored_destination_selects_and_reaches_the_external_launcher() {
+    for url in ["destination", "saved"] {
+        let plan = contract::compile(&format!(
+            r#"component App:
+  state destination = "/home" persist
+  derive saved = destination
+  view:
+    link href={url}:
+      text "Details"
+"#
+        ))
+        .unwrap();
+        let store = Store::default();
+        store
+            .lock()
+            .unwrap()
+            .insert("destination".into(), r#""https://example.com/help""#.into());
+        assert!(exact_core_link::plan_uses_hrefs(&plan), "{url}");
+        let mut host = open_with_kept(&store, &plan, None);
+        host.take_and_acknowledge_delta().unwrap();
+        let scene = host.snapshot();
+        let node = scene
+            .all_reading_order()
+            .into_iter()
+            .find(|&id| scene.role(id) == Some(exact_scene::Role::Link))
+            .unwrap();
+        let generation = scene.item(node).unwrap().node.generation;
+        let revision = scene.header.revision;
+        assert_eq!(
+            host.press_or_external_href(revision, node, generation, 10)
+                .as_deref(),
+            Some("https://example.com/help")
+        );
     }
 }

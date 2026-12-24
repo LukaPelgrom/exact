@@ -10,6 +10,28 @@ use std::{fs, time::Instant};
 mod ui;
 
 #[test]
+#[ignore = "reverses and completes keyboard dismissal with real touches on the iOS simulator"]
+fn textarea_dismisses_the_keyboard_on_short_and_long_notes() -> Result<()> {
+    let source = root().join("apple/tool/tests/s2_textarea/app.contract");
+    let options = Options {
+        simulator: true,
+        development: false,
+        reference: false,
+    };
+    let product = build::build_app_core_from(options, "textarea-dismissal", &source)?;
+    let observer =
+        include_str!("gestures/Drags.swift").replace("PRODUCT_IDENTIFIER", &product.identifier);
+    let name = format!("textarea-dismissal-{}", std::process::id());
+    let mut device = Simulator::named_for_automation(&name)?;
+    let result = device
+        .install(&product)
+        .and_then(|_| ui::run_xctest(&device, "testTextAreaDismissal", &observer));
+    let deleted = device.delete();
+    result?;
+    deleted
+}
+
+#[test]
 #[ignore = "interrupts settling pagers with real touches on an owned simulator"]
 fn a_list_keeps_a_drag_that_starts_while_its_pager_settles() -> Result<()> {
     let name = format!("settling-pager-{}", std::process::id());
@@ -27,7 +49,7 @@ fn a_list_keeps_a_drag_that_starts_while_its_pager_settles() -> Result<()> {
             };
             let product = build::build_app_core_from(options, "settling-pager", &source)?;
             device.install(&product)?;
-            let observer = include_str!("gestures/SettlingPager.swift")
+            let observer = include_str!("gestures/Drags.swift")
                 .replace("PRODUCT_IDENTIFIER", &product.identifier);
             let outcome = ui::run_xctest(&device, test, &observer);
             if !development {

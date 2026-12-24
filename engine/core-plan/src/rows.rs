@@ -26,7 +26,8 @@ impl crate::Links {
                 }
                 #[cfg(any(not(exact_core_product), exact_vectors))]
                 "style.transform" => false,
-                "style.visibility"
+                "style.scroll_behavior"
+                | "style.visibility"
                 | "style.filter"
                 | "style.layout_transition"
                 | "style.press_haptic"

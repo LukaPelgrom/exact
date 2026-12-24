@@ -2,7 +2,10 @@
 //! nearest a point, along a ray and inside a box, for every entity with an
 //! [`Extent`] and a world pose.
 //!
-//! A game registers it with a cell size ([`register`]), gives entities an
+//! For static level geometry outside the world, [`StaticGrid`] borrows a
+//! slice of boxes and visits matching offsets in the order they were written.
+//!
+//! A game registers the entity index with a cell size ([`register`]), gives entities an
 //! [`Extent`] (and a [`Layers`] mask where a filter needs one), and asks through
 //! the view a tick gets from its world ([`of`]):
 //!
@@ -132,12 +135,14 @@ mod near;
 mod query;
 mod search;
 mod shape;
+mod static_grid;
 
 pub use offset::Offset;
 pub use query::{Ask, Hit, InBox, Near, Nearest, RayRequest, View, Within};
 pub use shape::Aabb;
 #[doc(hidden)]
 pub use shape::Round;
+pub use static_grid::StaticGrid;
 
 use exact_game_core::data::{DecodeError, Reader as DataReader, Writer};
 use exact_game_core::engine::EngineKey;

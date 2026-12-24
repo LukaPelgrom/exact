@@ -1,0 +1,30 @@
+use { map-view, MapCoordinate, MapPolyline, MapPolygon, MapMarker } from "local/maps"
+
+component App:
+  state visible = true
+  state selected = "Choose a price"
+  derive west = MapCoordinate(latitude=10, longitude=19.99)
+  derive east = MapCoordinate(latitude=10, longitude=20.01)
+  derive north = MapCoordinate(latitude=10.01, longitude=20)
+  derive center = MapCoordinate(latitude=10, longitude=20)
+  derive route = MapPolyline(id="metro", coordinates=[west, center, east], color="#d42e12", width=6, zIndex=1)
+  derive area = MapPolygon(id="zone", coordinates=[west, north, east], color="#164985", width=2, fillColor="#64b5f6", zIndex=0)
+  derive price = MapMarker(id="flat", coordinate=center, label="$249")
+  action toggle:
+    visible = !visible
+  action select(id: string):
+    selected = id
+  view:
+    column:
+      map-view styleUrl="/style.json"
+        center=center
+        zoomLevel=13
+        polylines=(visible ? [route] : [])
+        polygons=[area]
+        markers=[price]
+        markerpress=select
+        unavailable=select
+        width=400
+        height=300
+      button "Toggle metro" press=toggle
+      text selected

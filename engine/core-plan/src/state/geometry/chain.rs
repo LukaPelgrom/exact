@@ -128,7 +128,7 @@ fn unbounded(plan: &Plan, ty: TypesId) -> Option<TypesId> {
 fn entry(fields: Projection<'_>, ty: TypesId, index: usize, band: &NativeBand) -> Option<Value> {
     let plan = fields.plan;
     let numbered = band.relation == 0;
-    project_record::<0>(plan, ty, |name, field| match name {
+    project_record::<4>(plan, ty, |name, field| match name {
         "number" => fields.optional(field, numbered, |_| Some(Value::Number((index + 1) as f64))),
         "relation" => fields.optional(field, !numbered, |_| {
             Some(Value::str(RELATIONS.get(band.relation as usize)?))
@@ -152,7 +152,7 @@ fn entry(fields: Projection<'_>, ty: TypesId, index: usize, band: &NativeBand) -
             } else {
                 (["top", "right", "bottom", "left"], band.insets)
             };
-            project_record::<0>(plan, inner, |key, _| {
+            project_record::<4>(plan, inner, |key, _| {
                 Some(Value::Number(f64::from(
                     values[names.iter().position(|&s| s == key)?],
                 )))
@@ -165,7 +165,7 @@ fn entry(fields: Projection<'_>, ty: TypesId, index: usize, band: &NativeBand) -
 pub(super) fn project(fields: Projection<'_>, ty: TypesId, reading: &Reading) -> Option<Value> {
     let plan = fields.plan;
     let entries = reading.chain.as_deref();
-    project_record::<0>(plan, ty, |name, field| match name {
+    project_record::<4>(plan, ty, |name, field| match name {
         "available" => Some(Value::Bool(entries.is_some())),
         "generation" => Some(Value::Number(reading.generation as f64)),
         "entries" => fields.optional(field, entries.is_some(), |list| {
@@ -295,7 +295,7 @@ pub(super) fn reserved(fields: Projection<'_>, ty: TypesId, reading: &Reading) -
     fields.optional(ty, rows.is_some(), |list| {
         let item = unbounded(plan, list)?;
         let read = |r: &ReservedRegion| {
-            project_record::<0>(plan, item, |name, field| match name {
+            project_record::<4>(plan, item, |name, field| match name {
                 "id" => Some(Value::Number(r.id.into())),
                 "kind" => Some(Value::str(if r.kind == 0 {
                     "division"

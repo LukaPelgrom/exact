@@ -14,6 +14,22 @@ fn emit(growing_textarea: bool, markdown: bool) -> String {
 }
 
 #[test]
+fn only_a_textarea_with_a_dismissal_mode_selects_the_adapter() {
+    for (attr, selected) in [("", false), ("keyboardDismissMode=mode", true)] {
+        let plan = contract::compile(&format!(
+            r#"component App:
+  state mode = "interactive"
+  view:
+    scroll height=240 keyboardDismissMode=mode:
+      textarea aria-label="Note" {attr}
+"#
+        ))
+        .unwrap();
+        assert_eq!(crate::selection::textarea_dismissal(&plan), selected);
+    }
+}
+
+#[test]
 fn only_content_sizing_selects_the_growing_editor() {
     for enabled in [false, true] {
         let hooks = emit(enabled, false);

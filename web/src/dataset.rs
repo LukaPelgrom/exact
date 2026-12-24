@@ -25,34 +25,23 @@ pub(crate) fn collect_dataset(
 }
 
 /// Lower `Opcode::NativeProps` for an admitted `NodeType::NativeView` into a JS object literal
-/// of stringified scalar props (omitting `Option::None`), matching `exact_core_eval::native_props`.
+/// of strings, including JSON for typed lists and records, as in `exact_core_eval::native_props`.
 pub(crate) fn collect_native_props(
     plan: &Plan,
     code: Code,
     scope: &super::Scope,
 ) -> Checked<String> {
-    if !dataset_reads_runtime(plan, code) {
-        if let Some(value) = crate::bindings::constant_value(plan, code) {
-            if let Some(raw) = value.as_str() {
-                if let Ok(map) =
-                    serde_json::from_str::<std::collections::BTreeMap<String, String>>(raw)
-                {
-                    let fields = crate::resource::comma(
-                        map.into_iter()
-                            .map(|(k, v)| format!("{}:{}", quote(&k), quote(&v))),
-                    );
-                    return Ok(format!("({{{fields}}})"));
-                }
-            }
-        }
+    if let Some(map) = constant_fields(plan, code) {
+        let fields = crate::resource::comma(
+            map.into_iter()
+                .map(|(k, v)| format!("{}:{}", quote(&k), quote(&v))),
+        );
+        return Ok(format!("({{{fields}}})"));
     }
     let mut scope = scope.clone();
     scope.authored_data = Scope::NativeView;
     let (js, errors) = collect(plan, code, &scope);
-    if let Some(first) = errors.into_iter().next() {
-        return Err(first);
-    }
-    Ok(js)
+    errors.into_iter().next().map_or(Ok(js), Err)
 }
 
 pub(crate) fn guarded_dataset_resources(plan: &Plan) -> bool {
@@ -75,13 +64,16 @@ fn dataset_reads_runtime(plan: &Plan, code: Code) -> bool {
     })
 }
 
-fn constant_dataset(plan: &Plan, code: Code) -> Option<Checked<String>> {
+fn constant_fields(plan: &Plan, code: Code) -> Option<std::collections::BTreeMap<String, String>> {
     if dataset_reads_runtime(plan, code) {
         return None;
     }
     let value = crate::bindings::constant_value(plan, code)?;
-    let fields =
-        serde_json::from_str::<std::collections::BTreeMap<String, String>>(value.as_str()?).ok()?;
+    serde_json::from_str(value.as_str()?).ok()
+}
+
+fn constant_dataset(plan: &Plan, code: Code) -> Option<Checked<String>> {
+    let fields = constant_fields(plan, code)?;
     let values = fields.into_iter().flat_map(|(word, value)| {
         [
             known(Value::str(&word)).unwrap(),
@@ -165,10 +157,48 @@ fn object(fields: Vec<String>, checked: bool) -> Entry {
     entry(js, false)
 }
 
+// NativeProps carries the field order in the key. Generate the projection once
+// so the widget sees named records even when a nested list changes.
+fn native_json(schema: &serde_json::Value, value: &str) -> Checked<String> {
+    if schema == 0 {
+        return Ok(value.into());
+    }
+    if let Some(inner) = schema.get("o") {
+        let some = native_json(inner, value)?;
+        return Ok(format!("({value}==null?undefined:{some})"));
+    }
+    if let Some(item) = schema.get("l") {
+        let body = native_json(item, "x")?;
+        return Ok(format!("{value}.map(x=>({body}))"));
+    }
+    let fields = schema["r"].as_array().ok_or("invalid native prop schema")?;
+    let mut members = Vec::new();
+    for (i, field) in fields.iter().enumerate() {
+        let name = field[0].as_str().ok_or("missing native prop field")?;
+        let member = native_json(&field[1], &format!("{value}[{i}]"))?;
+        members.push(format!("[{}]:{member}", quote(name)));
+    }
+    Ok(format!("{{{}}}", members.join(",")))
+}
+
 fn lower_native(plan: &Plan, pairs: Vec<Entry>) -> Checked<Entry> {
     let mut fields = Vec::with_capacity(pairs.len() / 2);
     let mut pairs = pairs.into_iter();
     while let (Some(key), Some(value)) = (pairs.next(), pairs.next()) {
+        if let Some(Value::List(pair)) = &key.value {
+            let [name, shape] = &pair[..] else {
+                return Err("invalid native prop key".into());
+            };
+            let name = quote(name.as_str().ok_or("missing native prop name")?);
+            let schema = serde_json::from_str(shape.as_str().ok_or("missing native prop schema")?)
+                .map_err(|e| e.to_string())?;
+            let json = native_json(&schema, "v")?;
+            fields.push(format!(
+                "...(v=>v==null?{{}}:{{[{name}]:JSON.stringify({json})}})({})",
+                value.js
+            ));
+            continue;
+        }
         let raw_key = key
             .value
             .as_ref()

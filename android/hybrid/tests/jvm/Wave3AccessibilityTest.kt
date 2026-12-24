@@ -179,7 +179,7 @@ internal object Wave3AccessibilityTest {
         vbuf.putLong(2L).putInt(1).put(0.toByte())
         vbuf.putInt(1).putInt(1).putInt(0).putInt(0).putInt(1)
         vbuf.putInt(10).put(MASK_GEOM.toByte())
-        vbuf.putInt(1).put(KIND_BOX.toByte()).put(ROLE_PROGRESSBAR.toByte())
+        vbuf.putInt(1).put(KIND_PROGRESS.toByte()).put(ROLE_PROGRESSBAR.toByte())
         vbuf.putInt(FLAG_AX_VALUED or FLAG_AX_INVALID).putInt(1)
         vbuf.putFloat(0f).putFloat(0f).putFloat(100f).putFloat(8f).put(0.toByte())
         repeat(4) { vbuf.putInt(0) }
@@ -196,12 +196,15 @@ internal object Wave3AccessibilityTest {
         v2buf.putLong(3L).putInt(1).put(0.toByte())
         v2buf.putInt(1).putInt(1).putInt(0).putInt(0).putInt(1)
         v2buf.putInt(10).put(MASK_GEOM.toByte())
-        v2buf.putInt(1).put(KIND_BOX.toByte()).put(ROLE_PROGRESSBAR.toByte())
+        v2buf.putInt(1).put(KIND_PROGRESS.toByte()).put(ROLE_PROGRESSBAR.toByte())
         v2buf.putInt(FLAG_AX_VALUED or FLAG_AX_INVALID).putInt(1)
         v2buf.putFloat(0f).putFloat(0f).putFloat(100f).putFloat(8f).put(0.toByte())
         repeat(4) { v2buf.putInt(0) }
         v2buf.putInt(AX_VALUE_TAIL_MAGIC).putInt(1).putInt(10).putInt(750_000)
+        val row = scene.nodes.getValue(1)
+        row.renderDirty = false
         scene.applyDelta(v2buf.bytes())
+        check(row.renderDirty)
         requireHybridEquals(750_000, scene.nodes[10]!!.axValue, "incremental AXVL update applied")
         requireHybridTrue(((scene.axStateChanged[10] ?: 0) and AX_CHANGE_VALUE) != 0) {
             "same-generation AXVL change records AX_CHANGE_VALUE"
@@ -211,7 +214,7 @@ internal object Wave3AccessibilityTest {
         genReuseBuf.putLong(4L).putInt(1).put(0.toByte())
         genReuseBuf.putInt(1).putInt(1).putInt(0).putInt(0).putInt(1)
         genReuseBuf.putInt(10).put(MASK_GEOM.toByte())
-        genReuseBuf.putInt(2).put(KIND_BOX.toByte()).put(ROLE_PROGRESSBAR.toByte())
+        genReuseBuf.putInt(2).put(KIND_PROGRESS.toByte()).put(ROLE_PROGRESSBAR.toByte())
         genReuseBuf.putInt(FLAG_AX_VALUED).putInt(1)
         genReuseBuf.putFloat(0f).putFloat(0f).putFloat(100f).putFloat(8f).put(0.toByte())
         repeat(4) { genReuseBuf.putInt(0) }
@@ -230,11 +233,13 @@ internal object Wave3AccessibilityTest {
         ubuf.putLong(5L).putInt(1).put(0.toByte())
         ubuf.putInt(1).putInt(1).putInt(0).putInt(0).putInt(1)
         ubuf.putInt(10).put(MASK_GEOM.toByte())
-        ubuf.putInt(1).put(KIND_BOX.toByte()).put(ROLE_PROGRESSBAR.toByte())
+        ubuf.putInt(1).put(KIND_PROGRESS.toByte()).put(ROLE_PROGRESSBAR.toByte())
         ubuf.putInt(0).putInt(1)
         ubuf.putFloat(0f).putFloat(0f).putFloat(100f).putFloat(8f).put(0.toByte())
         repeat(4) { ubuf.putInt(0) }
+        row.renderDirty = false
         scene.applyDelta(ubuf.bytes())
+        check(row.renderDirty)
         requireHybridEquals(0, scene.nodes[10]!!.axValue, "unvalued geom update resets axValue to 0")
         val progDiff = scene.axStateChanged[10] ?: 0
         requireHybridTrue((progDiff and AX_CHANGE_INVALID) != 0) { "clearing FLAG_AX_INVALID records AX_CHANGE_INVALID" }
@@ -270,18 +275,26 @@ internal object Wave3AccessibilityTest {
         requireHybridTrue(disabledScene.axStateChanged.isEmpty()) { "disabled accessibility skips axStateChanged bookkeeping" }
         requireHybridTrue(disabledScene.liveRegionIds.isEmpty()) { "disabled accessibility skips liveRegionIds bookkeeping" }
         disabledScene.nodes[2]!!.renderDirty = false
-        val ariaOnlyBuf = ByteBuffer.allocate(128).order(ByteOrder.LITTLE_ENDIAN)
-        ariaOnlyBuf.putLong(2L).putInt(1).put(0.toByte())
-        ariaOnlyBuf.putInt(1).putInt(1).putInt(0).putInt(0).putInt(1)
-        ariaOnlyBuf.putInt(2).put(MASK_GEOM.toByte())
-        ariaOnlyBuf.putInt(1).put(KIND_TEXT.toByte()).put(ROLE_TEXT.toByte())
-        ariaOnlyBuf.putInt(FLAG_AX_CHECKED or FLAG_AX_INVALID).putInt(1)
-        ariaOnlyBuf.putFloat(0f).putFloat(0f).putFloat(200f).putFloat(24f).put(0.toByte())
-        repeat(4) { ariaOnlyBuf.putInt(0) }
-        disabledScene.applyDelta(ariaOnlyBuf.bytes())
+        fun changeFlags(revision: Long, kind: Int, flags: Int) {
+            val buf = ByteBuffer.allocate(128).order(ByteOrder.LITTLE_ENDIAN)
+            buf.putLong(revision).putInt(1).put(0.toByte())
+            buf.putInt(1).putInt(1).putInt(0).putInt(0).putInt(1)
+            buf.putInt(2).put(MASK_GEOM.toByte())
+            buf.putInt(1).put(kind.toByte()).put(ROLE_TEXT.toByte())
+            buf.putInt(flags).putInt(1)
+            buf.putFloat(0f).putFloat(0f).putFloat(200f).putFloat(24f).put(0.toByte())
+            repeat(4) { buf.putInt(0) }
+            disabledScene.applyDelta(buf.bytes())
+        }
+        changeFlags(2, KIND_TEXT, FLAG_AX_CHECKED or FLAG_AX_INVALID)
         requireHybridTrue(!disabledScene.nodes[2]!!.renderDirty) {
             "pure ARIA flag flip does not dirty HWUI RenderNode"
         }
+        changeFlags(3, KIND_BUTTON, 0)
+        val cached = disabledScene.nodes.getValue(1)
+        cached.renderDirty = false
+        changeFlags(4, KIND_BUTTON, FLAG_DISABLED)
+        check(cached.renderDirty) { "disabled caption must redraw its enclosing row" }
         requireHybridEquals(0L, disabledScene.axDeltaSeq, "disabled accessibility keeps axDeltaSeq at 0")
         disabledScene.enableAccessibilityTracking()
         requireHybridTrue(disabledScene.liveRegionIds.contains(1) && disabledScene.liveRegionIds.contains(4)) {
@@ -409,7 +422,9 @@ internal object Wave3AccessibilityTest {
         requireHybridEquals(AccessibilityNodeInfo.ACTION_EXPAND, CanvasAccessibility.expandCollapseActionOf(comboboxClosed), "closed combobox -> ACTION_EXPAND")
         requireHybridEquals(0, CanvasAccessibility.expandCollapseActionOf(plainBtn), "plain button has no expand/collapse action")
         requireHybridEquals(0, CanvasAccessibility.expandCollapseActionOf(disabledExpanded), "disabled button has no expand/collapse action")
-        requireHybridEquals("android.widget.ListView", CanvasAccessibility.classNameOf(menuBox), "ROLE_MENU maps to ListView")
+        requireHybridEquals("android.widget.ListView", accessibilityClassNameOf(menuBox), "ROLE_MENU maps to ListView")
+        val link = SceneNode(39).apply { role = ROLE_LINK; flags = FLAG_PRESSABLE }
+        requireHybridEquals("android.widget.TextView", accessibilityClassNameOf(link), "ROLE_LINK maps to TextView")
         requireHybridTrue(CanvasAccessibility.isExposableNode(menuBox)) { "ROLE_MENU container is exposable" }
         requireHybridTrue(CanvasAccessibility.isExposableNode(unlabelledLiveBox)) { "unlabelled polite live box is exposable" }
         requireHybridTrue(!CanvasAccessibility.isExposableNode(unlabelledMutedBox)) { "unlabelled aria-live=off box is not exposable" }

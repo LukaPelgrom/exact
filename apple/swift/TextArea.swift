@@ -1,5 +1,7 @@
 import UIKit
 
+@inline(__always) private func syncTextAreaDismissal(_: some UITextView, reset: Bool) {}
+
 @inline(__always) private func layoutTextMaterial<T: UIView>(_: T) {}
 
 @MainActor private func creditTextPadding(_: some UIView, _: UITextView, _: inout UIEdgeInsets) {}
@@ -77,6 +79,7 @@ class SceneTextArea: UITextView, TextInputView {
   func textInputResetRecycled() {
     editingActive = false
     sceneTraits = []
+    syncTextAreaDismissal(self, reset: true)
     isEditable = true
     isUserInteractionEnabled = true
     contentOffset = .zero
@@ -98,6 +101,7 @@ class SceneTextArea: UITextView, TextInputView {
     font: UIFont, adjustsFont: Bool, color: UIColor, alignment: NSTextAlignment?
   ) {
     syncTextPadding()
+    syncTextAreaDismissal(self, reset: false)
     adjustsFontForContentSizeCategory = adjustsFont
     if self.font != font { self.font = font }
     if textColor != color { textColor = color }
@@ -141,10 +145,10 @@ class SceneTextArea: UITextView, TextInputView {
 extension SessionView: UITextViewDelegate {
   func installTextArea(_ area: SceneTextArea) { area.delegate = self }
   func textView(
-    _ textView: UITextView, shouldChangeTextIn _: NSRange, replacementText _: String
+    _ textView: UITextView, shouldChangeTextIn range: NSRange, replacementText text: String
   ) -> Bool {
     guard let area = textView as? SceneTextArea else { return false }
-    return textInputPermitsEdit(area, continuingComposition: true)
+    return textInputPermitsEdit(area, replacing: (range, text))
   }
   func textViewDidBeginEditing(_ textView: UITextView) {
     guard let area = textView as? SceneTextArea else { return }

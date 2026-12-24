@@ -7,6 +7,7 @@ paths = [
     "color",
     "contract",
     "data/storage.d.ts",
+    "docs/site/pages/platforms/macos.md",
     "engine/api",
     "engine/core",
     "engine/core-cost/src/classes/grid.rs",

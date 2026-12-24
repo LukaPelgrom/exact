@@ -8,6 +8,7 @@ platform = "macos"
 
 package = "exact-android"
 builds = "Build the Android canvas session with native pan delivery and compile its three hit-test mutations for the JVM."
+exclusive = ["build-directory"]
 requires = [
     "command -v java",
     'test -f "${ANDROID_HOME:-${ANDROID_SDK_ROOT:-$HOME/Library/Android/sdk}}/platforms/android-36/android.jar"',

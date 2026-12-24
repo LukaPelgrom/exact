@@ -71,6 +71,15 @@ private final class ResizingStrip: MountedScroll {
     FoldHostProbeMain.check(revealed == 33, "reveal restored the old inspector row")
     if #available(iOS 17.4, *), !UIAccessibility.isReduceMotionEnabled {
       print("ANIMATED_SCROLL_EXECUTED")
+      _ = roundTrip {
+        let request = Snapshot()
+        request.publish(owner, left: 0, top: 33)
+        owner.scrollInsets.beforeWindowChange[11] = .init(self)
+        request.publish(owner, left: 0, top: 14, axes: 6)
+        let saved = owner.scrollInsets.beforeWindowChange.removeValue(forKey: 11)
+        FoldHostProbeMain.check(saved?.offset.y == 14, "window saved the start of a smooth write")
+        stopScrollingAndZooming()
+      }
       let smooth = roundTrip {
         finishReveal(0, 1)
         finishReveal(0, 33)

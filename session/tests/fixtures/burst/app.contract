@@ -1,0 +1,23 @@
+component App:
+  state query = ""
+  state selected = 0
+  state current = false
+  state copied = false
+  mutation saved as shape bool then copyFocus
+  action edit(v: string):
+    query = v
+  action searchKey(k: string):
+    if k == "Escape":
+      current = true
+      focus("list")
+      send saved = leave()
+  action copyFocus:
+    copied = current
+  action listKey(k: string):
+    if k == "j" && current:
+      selected = selected + 1
+  view:
+    main:
+      input type="search" aria-label="Search" value=query input=edit keydown=searchKey testId="search" autofocus=true
+      column id="list" testId="list" tabindex=0 keydown=listKey:
+        text "Results"

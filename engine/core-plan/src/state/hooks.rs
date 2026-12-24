@@ -283,6 +283,17 @@ impl<const DATA: bool, const SELECT: u32> Session<DATA, SELECT> {
         Some((pending, failure.is_some(), current, value, failure))
     }
 
+    /// The committed option record for a view that reads `failure(resource)`.
+    pub fn resource_failure(&self, index: usize) -> Value {
+        self.state
+            .as_ref()
+            .and_then(|s| {
+                s.failure_cell(index)
+                    .map(|cell| s.graph.slots[cell].value.clone())
+            })
+            .unwrap_or(Value::NONE)
+    }
+
     /// The projection reads (pending, placeholder, current, value, failure).
     /// A released value stays in the plan until the projection reads it.
     pub fn resource_snapshot_at(

@@ -26,6 +26,8 @@ pub(crate) fn documents() -> Vec<PathBuf> {
         .filter(|path| path.extension().is_some_and(|ext| ext == "md"))
         .collect();
     docs.push(site_page("contract-grammar.md"));
+    docs.push(site_page("pitfalls.md"));
+    docs.push(site_page("porting.md"));
     docs.push(site_page("testing.md"));
     docs.push(site_page("platforms/ios.md"));
     docs.sort();
@@ -560,7 +562,7 @@ fn every_contract_example_in_the_guides_compiles_and_every_test_parses() {
     let mut termination = std::collections::BTreeMap::new();
     let all_blocks = blocks();
     examples::write_data(&dir, &all_blocks);
-    for block in &all_blocks {
+    for (index, block) in all_blocks.iter().enumerate() {
         // A diagnostic's line is the block's, so the document line is the
         // fence's plus it.
         let at = |line: u32| format!("{}:{}", block.doc.display(), block.line + line as usize);
@@ -569,7 +571,13 @@ fn every_contract_example_in_the_guides_compiles_and_every_test_parses() {
                 compiled += 1;
                 block.write_assets(&dir, &block.body);
                 let packages = block.write_modules(&dir, &all_blocks, &block.body);
-                if !packages.is_empty() {
+                // A manifest belongs only to the example immediately before it.
+                let manifest = all_blocks
+                    .get(index + 1)
+                    .filter(|next| next.doc == block.doc && next.info == "json app.json");
+                if let Some(manifest) = manifest {
+                    examples::write(&dir, "app.json", &manifest.body);
+                } else if !packages.is_empty() {
                     let manifest = serde_json::json!({
                         "app": {"id": "org.example.recipe", "name": "Recipe"},
                         "packages": packages,
@@ -604,7 +612,7 @@ fn every_contract_example_in_the_guides_compiles_and_every_test_parses() {
                         }
                     }
                 }
-                if !packages.is_empty() {
+                if manifest.is_some() || !packages.is_empty() {
                     std::fs::remove_file(dir.join("app.json")).unwrap();
                 }
             }

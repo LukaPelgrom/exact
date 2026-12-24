@@ -84,19 +84,21 @@ impl EvalScope for PureAssertScope<'_> {
     }
 }
 
-/// Leave a delay that depends on session input to the turn that arms the task.
+/// Leave a delay that depends on session input to the turn that arms the task. `tasks` is
+/// [`contract_lower::LowerCapture::delays`].
 pub(crate) fn check_delays(
     plan: &Plan,
-    root: &Component,
+    tasks: &[contract_syntax::Task],
 ) -> Result<(), Vec<contract_lower::LowerError>> {
     let mut scope = PureAssertScope::new(plan);
     scope.delay_depth = Some(0);
-    for row in &plan.timer_delays {
+    debug_assert_eq!(plan.timer_delays.len(), tasks.len());
+    for (row, task) in plan.timer_delays.iter().zip(tasks) {
         let Ok(steps) = exact_core_eval::lower(plan.code(row.delay)) else {
             continue;
         };
         if let Ok(Value::Number(ms)) = exact_core_eval::run(&steps, plan, &mut scope) {
-            contract_lower::timer_interval(&root.tasks[row.timer.0 as usize], ms)?;
+            contract_lower::timer_interval(task, ms)?;
         }
     }
     Ok(())
@@ -273,11 +275,17 @@ pub fn previews_json(file: &File) -> serde_json::Value {
     serde_json::json!({ "previews": items })
 }
 
+fn checked_types(file: &File) -> Result<contract_types::Types, Vec<contract_types::TypeError>> {
+    contract_syntax::inline::or_shared(file, |file| {
+        contract_types::check_all(file, false, contract_lower::tags::style, None).map(|c| c.types)
+    })
+}
+
 /// Answer *"why does `<query>` have its value/type?"* with structured dependency provenance
 /// over a single already-parsed [`File`].
 pub fn why_json(file: &File, query: &str) -> serde_json::Value {
-    let checked = contract_types::check_all(file, false, contract_lower::tags::style, None).ok();
-    let matches = collect_why_matches(file, checked.as_ref().map(|c| &c.types), None, query);
+    let types = checked_types(file).ok();
+    let matches = collect_why_matches(file, types.as_ref(), None, query);
     serde_json::json!({
         "query": query,
         "matches": matches,
@@ -347,29 +355,22 @@ pub fn why_path_json(path: &Path, query: &str, stdin_src: Option<&str>) -> serde
                         .unwrap_or_else(|_| serde_json::json!({ "message": e.to_string() }))
                 })
                 .collect();
-            let checked =
-                match contract_types::check_all(&file, false, contract_lower::tags::style, None) {
-                    Ok(c) => Some(c),
-                    Err(te) => {
-                        for err in te {
+            let types =
+                checked_types(&file)
+                    .map_err(|refused| {
+                        for err in refused {
                             let ce = srcs.resolve(CompileError::from(err));
                             errors.push(serde_json::from_str(&ce.to_json()).unwrap_or_else(
                                 |_| serde_json::json!({ "message": ce.to_string() }),
                             ));
                         }
-                        None
-                    }
-                };
+                    })
+                    .ok();
             let prov = ProvenanceCtx {
                 sources: &srcs,
                 app_root: &app_root,
             };
-            let matches = collect_why_matches(
-                &file,
-                checked.as_ref().map(|c| &c.types),
-                Some(&prov),
-                query,
-            );
+            let matches = collect_why_matches(&file, types.as_ref(), Some(&prov), query);
             let partial = !errors.is_empty();
             let mut out = serde_json::json!({
                 "query": query,

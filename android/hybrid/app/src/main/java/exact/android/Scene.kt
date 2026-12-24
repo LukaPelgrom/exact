@@ -20,6 +20,7 @@ const val KIND_IMAGE = 6
 const val KIND_VIDEO = 7
 const val KIND_SVG = 8
 const val KIND_NATIVE_VIEW = 9
+const val KIND_PROGRESS = 10
 
 const val FLAG_PRESSABLE = 1 shl 0
 const val FLAG_EDITABLE = 1 shl 1
@@ -52,15 +53,13 @@ const val FLAG_AX_INVALID = 1 shl 29
 const val FLAG_AX_VALUED = 1 shl 30
 const val FLAG_AX_COLLAPSED = 1 shl 31
 
-// Optional `AXVL` range-value tail magic (`"AXVL"`), range bound, and sheet presentation ordinal.
 const val AX_VALUE_TAIL_MAGIC = 0x4C565841
 const val AX_VALUE_MAX = 1_000_000
 const val PRESENTATION_SHEET = 1
 
 // Flags that affect HWUI canvas drawing so pure ARIA state flips do not dirty RenderNodes (P1).
-private const val VISUAL_FLAGS_MASK = FLAG_SCROLLS or FLAG_COVERED or FLAG_DIALOG_ROOT or FLAG_LAYOUT_RTL
-// Bitmask flags recorded in `SceneState.axStateChanged` for targeted virtual accessibility
-// state-change events when accessibility services are active.
+private const val VISUAL_FLAGS_MASK = FLAG_DISABLED or FLAG_SCROLLS or FLAG_COVERED or FLAG_DIALOG_ROOT or FLAG_LAYOUT_RTL
+// `SceneState.axStateChanged` holds these bits; each sends its own accessibility state event.
 const val AX_CHANGE_EXPANDED = 1 shl 0
 const val AX_CHANGE_INVALID = 1 shl 1
 const val AX_CHANGE_CHECKED = 1 shl 2
@@ -291,7 +290,7 @@ class SceneNode(var id: Int) : ControlNode() {
     }
 }
 
-class SceneState : ControlOwner() {
+class SceneState : ProgressOwner() {
     internal val layoutMotion = LayoutMotion(this)
     internal val transforms = ExactTransforms()
     internal val gradients = ExactGradients()
@@ -461,6 +460,7 @@ class SceneState : ControlOwner() {
     }
 
     private fun recycleNode(node: SceneNode) {
+        if (PROGRESS && node.kind == KIND_PROGRESS) trackRing(node, false)
         if (STATUS_BAR_STYLE) removeStatus(node)
         if (BOX_SHADOWS) removeShadow(node)
         if (nodePool.size < 512) {
@@ -923,7 +923,7 @@ class SceneState : ControlOwner() {
                 if (STATUS_BAR_STYLE) readStatus(node, buf)
                 if (BOX_SHADOWS) readShadow(node, buf)
                 if (DATE_PICKERS) removePicker(id)
-                node.fieldHints = when (val tag = buf.get().toInt() and 0xFF) {
+                node.fieldHints = if (FIELD_LENGTH && buf.hasLimit()) buf.readLimitedField() else when (val tag = buf.get().toInt() and 0xFF) {
                     0 -> null
                     1, 3, 5, 6, 7 -> buf.readFieldHints(tag)
                     2 -> {
@@ -1087,6 +1087,7 @@ class SceneState : ControlOwner() {
             }
 
             val visualChanged = isNew || scrolled ||
+                (PROGRESS && node.kind == KIND_PROGRESS && ((oldFlags xor node.flags) and FLAG_AX_VALUED) != 0) ||
                 oldKind != node.kind ||
                 ((oldFlags xor node.flags) and VISUAL_FLAGS_MASK) != 0 ||
                 oldW != node.width ||
@@ -1118,6 +1119,7 @@ class SceneState : ControlOwner() {
                 oldUrl != node.imageUrl
 
             if (visualChanged) {
+                if (PROGRESS && (node.kind == KIND_PROGRESS || oldKind == KIND_PROGRESS)) trackRing(node, true)
                 node.renderDirty = true
                 dirtyVisual.add(id)
             } else if (oldX != node.x || oldY != node.y) {

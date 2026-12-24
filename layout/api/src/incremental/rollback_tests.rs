@@ -1,3 +1,4 @@
+#![cfg(test)]
 use super::*;
 
 #[test]
@@ -779,6 +780,96 @@ fn kept_style_answers_follow_every_change_and_its_undoing() {
         check(&job, inserted, "inserted with the style");
         while job.rollback_txn(&mut Budget::new(1)).is_none() {}
         assert_eq!(check(&job, k, "undone"), both);
+    }
+}
+
+/// What a tree sums up of its boxes is the same after a size changes as in a tree made with the
+/// new size, whether or not only pixels changed, and is back once the change is undone.
+#[test]
+fn a_changed_size_leaves_the_summary_of_a_fresh_tree() {
+    let calculated = |calc: &mut CalcTable| {
+        [(10., "0"), (8., "10"), (-8., "20")].map(|(px, percent)| {
+            LengthValue::Calc(calc.insert(CalcExpression {
+                px,
+                percent: percent.parse().unwrap(),
+                ..Default::default()
+            }))
+        })
+    };
+    let [pixels, sum, difference] = calculated(&mut CalcTable::default());
+    let keyword = |k| LengthValue::Keyword(k);
+    let values = [
+        pixels,
+        sum,
+        difference,
+        LengthValue::Auto,
+        LengthValue::Px(0.),
+        LengthValue::Px(10.),
+        LengthValue::Px(20.),
+        LengthValue::Px(-1.),
+        LengthValue::Px(f32::NAN),
+        LengthValue::Percent(0.5),
+        LengthValue::Percent(1.),
+        keyword(SizeKeyword::MinContent),
+        keyword(SizeKeyword::Stretch),
+    ];
+    let boxes: [fn(&mut BoxStyle); 8] = [
+        |_| {},
+        |s| s.display = Display::Block,
+        |s| s.position = Position::Absolute,
+        |s| s.aspect_ratio = Some(AspectRatio::new(2., 1.)),
+        |s| s.overflow = [Overflow::Scroll; 2],
+        |s| s.leaf_sizing = LeafSizing::Button,
+        |s| s.flex_basis = LengthValue::Px(5.),
+        |s| s.writing.mode = WritingMode::VerticalRl,
+    ];
+    let sizes = |s: &mut BoxStyle, field: usize, axis: usize, value| {
+        [&mut s.size, &mut s.min_size, &mut s.max_size][field][axis] = value;
+    };
+    let column = BoxStyle {
+        display: Display::Flex,
+        flex_direction: FlexDirection::Column,
+        ..Default::default()
+    };
+    let job = |style: &BoxStyle| {
+        let mut tree = SimpleTree::default();
+        calculated(&mut tree.calc);
+        let root = tree.insert(None, column.clone());
+        let k = tree.insert(Some(root), style.clone());
+        tree.insert(Some(k), column.clone());
+        let solvers = SolverRegistry::new(|_, _| unreachable!("no box is laid out"));
+        (
+            LayoutReleases::default().into_job(1, 1, tree, solvers),
+            [root, k],
+        )
+    };
+    let summary = |(job, keys): &(LayoutSession, [NodeKey; 2])| {
+        keys.map(|key| {
+            let info = job.tree().node_info(key);
+            (*info.deps, info.hints, job.tree().check_subtree(key))
+        })
+    };
+    for (kind, edit) in boxes.into_iter().enumerate() {
+        for field in 0..3 {
+            for (from, to, axis) in values.iter().enumerate().flat_map(|(i, &from)| {
+                (values.iter().skip(i + 1)).flat_map(move |&to| [(from, to, 0), (to, from, 1)])
+            }) {
+                let [old, new] = [from, to].map(|value| {
+                    let mut style = column.clone();
+                    edit(&mut style);
+                    sizes(&mut style, field, axis, value);
+                    style
+                });
+                let mut edited = job(&old);
+                let before = summary(&edited);
+                edited.0.begin_txn();
+                edited.0.txn_set_style(edited.1[1], new.clone());
+                let step = format!("box {kind}, field {field}, axis {axis}, {from:?} to {to:?}");
+                assert_eq!(summary(&edited), summary(&job(&new)), "{step}");
+                while edited.0.rollback_txn(&mut Budget::new(1)).is_none() {}
+                assert_eq!(summary(&edited), before, "{step}, undone");
+            }
+        }
     }
 }
 

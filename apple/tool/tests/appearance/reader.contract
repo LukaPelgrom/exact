@@ -1,0 +1,17 @@
+component App:
+  state left = 0
+  action advance:
+    left = 300
+  view:
+    column:
+      button "Advance" press=advance
+      scroll width=300 height=48 scrollLeft=left overflow-x="auto" overflow-y="hidden" scroll-behavior="smooth":
+        row:
+          text "Today" width=300 flex-shrink=0
+          text "Second week" width=300 flex-shrink=0
+      scroll height=380:
+        text "word verylongunbrokentoken" width=134 user-select="text" overflow-wrap="anywhere"
+        text "https://example.org/very/long/path" width=151 user-select="text" overflow-wrap="anywhere"
+        text "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789" width=155 font-family="monospace" user-select="text" overflow-wrap="anywhere"
+        text (left == 0 ? "   word    \n  verylongunbrokentoken" : "Short") width=134 white-space="normal" user-select="text" overflow-wrap="anywhere"
+        text "😀Wide and thin iiiWWW" width=(left == 0 ? 115 : 310) font-family="monospace" user-select="text" overflow-wrap="anywhere"

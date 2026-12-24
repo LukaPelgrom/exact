@@ -359,8 +359,8 @@ entry!(exact_origin_view_open(s, url: *const u8, len: usize) -> bool {
 #[cfg(target_os = "macos")]
 entry!(exact_origin_view_refresh_wall_clock(s) -> bool {
     s.call(|engine| {
-        let (zone, _) = exact_apple_session::device_place();
-        super::clock::refresh_wall(engine, std::time::SystemTime::now, zone)
+        let (zone, locales) = exact_apple_session::collection_place();
+        super::clock::refresh_wall(engine, std::time::SystemTime::now, zone, locales)
     }).is_some()
 });
 

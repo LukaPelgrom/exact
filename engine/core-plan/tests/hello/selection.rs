@@ -304,6 +304,20 @@ fn an_inline_exclusion_checks_the_parent_of_a_conditional_arm() {
 }
 
 #[test]
+fn uikit_selects_text_wrapped_anywhere_in_a_scroller() {
+    let plan = compile(
+        r#"component App:
+  view:
+    scroll height=80:
+      text "Copy this" user-select="text" font-family="monospace" overflow-wrap="anywhere"
+"#,
+    );
+    assert!(exact_core_plan::needs_tier2_text(&plan));
+    exact_core_link::emit_uikit(&plan, false, false, true, false).unwrap();
+    assert!(exact_core_link::emit_appkit(&plan, false, false, true, false).is_err());
+}
+
+#[test]
 fn selectable_paragraph_requires_a_native_apple_presenter() {
     let source = r#"component App:
   view:
@@ -316,7 +330,7 @@ fn selectable_paragraph_requires_a_native_apple_presenter() {
         emit(&plan, false, false, true, false).unwrap();
         assert!(emit(&plan, false, false, false, false).is_err());
         for other in [
-            source.replace("user-select", "overflow-wrap=\"anywhere\" user-select"),
+            source.replace("user-select", "text-align=\"justify\" user-select"),
             source.replace(
                 "    text",
                 "    column overflow-wrap=\"anywhere\":\n      text",

@@ -48,10 +48,18 @@ fn field_property(plan: &Plan, prop: PropId, matches: impl Fn(&BindingsRow) -> b
     bindings_for(plan, NodeType::TextInput).any(|b| b.is_prop(prop) && matches(&b))
 }
 
-pub fn textarea(plan: &Plan) -> bool {
-    field_property(plan, PropId::SemanticTag, |b| {
-        literal_string(plan, b.expr).is_none_or(|tag| tag.eq_ignore_ascii_case("textarea"))
+pub(super) fn textareas(plan: &Plan) -> impl Iterator<Item = NodesRow> + '_ {
+    inputs(plan).filter(|node| {
+        node_bindings(plan, node).any(|b| {
+            b.is_prop(PropId::SemanticTag)
+                && literal_string(plan, b.expr)
+                    .is_none_or(|tag| tag.eq_ignore_ascii_case("textarea"))
+        })
     })
+}
+
+pub fn textarea(plan: &Plan) -> bool {
+    textareas(plan).next().is_some()
 }
 
 pub fn search_field(plan: &Plan) -> bool {

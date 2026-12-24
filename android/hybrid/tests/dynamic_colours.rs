@@ -853,6 +853,9 @@ mod dynamic_colour_tests {
     fn translucent_accent_resolves_painted_ancestor_backdrop_and_invalidates_on_change() {
         const APP: &str = r##"component App
   state darkBackdrop = true
+  state explicit = true
+  action clearInk
+    explicit = false
   action flipBackdrop
     darkBackdrop = !darkBackdrop
   view
@@ -862,6 +865,7 @@ mod dynamic_colour_tests {
       column background-color=(darkBackdrop ? "#000000" : "#FFFFFF") accent-color="#00000020" testId="backdrop-box"
         button background-color="AccentColor" testId="cta"
           text "OnBackdrop" color="AccentColorText" testId="ink"
+        button "Clear" press=clearInk buttonStyle="filled" color=(explicit ? "#ff0000" : "inherit") testId="filled"
 "##;
         let plan = contract::compile(APP).unwrap().encode();
         let mut session = Session::boot(
@@ -885,12 +889,20 @@ mod dynamic_colour_tests {
             "translucent dark accent over explicit black container must pick white ink"
         );
 
+        let filled = mirror.by_test_id("filled").unwrap();
+        assert_eq!(mirror.nodes[&filled].text_color, 0xffff0000);
+        assert!(session.press(mirror.revision, filled, mirror.nodes[&filled].generation, 5));
+        let cleared = mirror.apply(&session.take_and_acknowledge_delta().unwrap());
+        assert!(!cleared.whole);
+        assert_eq!(mirror.nodes[&filled].text_color, 0xffffffff);
+
         // Incremental ancestor background flip (#000000 -> #FFFFFF) must re-evaluate AccentColorText.
         let flip = mirror.by_test_id("flip-bg").unwrap();
         assert!(session.press(mirror.revision, flip, mirror.nodes[&flip].generation, 10));
         let d1 = session.take_and_acknowledge_delta().unwrap().to_vec();
         let applied = mirror.apply(&d1);
         assert!(!applied.whole, "backdrop flip must stay incremental");
+        assert_eq!(mirror.nodes[&filled].text_color, 0xff000000);
         assert_eq!(
             mirror.nodes[&ink_id].text_color, 0xFF00_0000,
             "translucent dark accent over explicit white container must flip to black ink"

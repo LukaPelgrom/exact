@@ -47,6 +47,10 @@ pub(crate) trait Numbers: Copy {
 
     const FLAT_FAILURE: bool = false;
 
+    fn omitted(&self, shape: &Shape) -> Result<Value, CoreFault> {
+        shape.default_value().ok_or(super::Bad)
+    }
+
     /// Only a page reply shares the aggregate limit with earlier replies.
     #[inline(always)]
     fn charge(&self, _nodes: usize, _bytes: usize) -> Result<(), CoreFault> {
@@ -114,6 +118,18 @@ pub(crate) struct Page<'a> {
 impl Numbers for Page<'_> {
     type Errors = Converted;
 
+    fn omitted(&self, shape: &Shape) -> Result<Value, CoreFault> {
+        let value = shape.default_value().ok_or(super::Bad)?;
+        let scalar = match &value {
+            Value::Option(Some(inner)) => inner.as_ref(),
+            value => value,
+        };
+        if let Some(text) = scalar.as_str() {
+            self.charge(0, text.len())?;
+        }
+        Ok(value)
+    }
+
     fn charge(&self, nodes: usize, bytes: usize) -> Result<(), CoreFault> {
         let next = self.left.get().and_then(|(n, b)| {
             n.checked_sub(nodes as u64)
@@ -164,6 +180,10 @@ fn converted<P: Numbers>(reader: &mut Reader<'_, P>, shape: &Shape) -> Result<Go
 impl Numbers for Spelled {
     type Errors = Checked;
     const FLAT_FAILURE: bool = true;
+
+    fn omitted(&self, shape: &Shape) -> Result<Value, CoreFault> {
+        shape.spelled_default().ok_or(super::Bad)
+    }
 
     /// The lexeme has passed the JSON number grammar and nothing more: one no `f64`
     /// holds (`1e400`) is handed over too, and the converter decides. A number where the

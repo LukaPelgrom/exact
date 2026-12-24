@@ -11,6 +11,7 @@ routes nav:
   startHere "/docs/start" render=build
   startHereSite "/docs/start-site" render=build
   migration "/docs/migrate" render=build
+  porting "/docs/learn/porting-from-mobile" render=build
   contractForHumans "/docs/learn/contract-for-humans" render=build
   docsLearnContractForHumansYourFirstComponent "/docs/learn/contract-for-humans/your-first-component" render=build
   docsLearnContractForHumansFilesIndentationAndLiterals "/docs/learn/contract-for-humans/files-indentation-and-literals" render=build
@@ -171,6 +172,16 @@ routes nav:
   docsReferenceContractGrammarBuiltInTags "/docs/reference/contract-grammar/built-in-tags" render=build
   docsReferenceContractGrammarEvents "/docs/reference/contract-grammar/events" render=build
   docsReferenceContractGrammarHostCommands "/docs/reference/contract-grammar/host-commands" render=build
+  pitfalls "/docs/reference/pitfalls" render=build
+  docsReferencePitfallsLayout "/docs/reference/pitfalls/layout" render=build
+  docsReferencePitfallsListsAndScrolling "/docs/reference/pitfalls/lists-and-scrolling" render=build
+  docsReferencePitfallsNativePresentationAndNavigationIos "/docs/reference/pitfalls/native-presentation-and-navigation-ios" render=build
+  docsReferencePitfallsActions "/docs/reference/pitfalls/actions" render=build
+  docsReferencePitfallsInput "/docs/reference/pitfalls/input" render=build
+  docsReferencePitfallsDragHandles "/docs/reference/pitfalls/drag-handles" render=build
+  docsReferencePitfallsAccessHatches "/docs/reference/pitfalls/access-hatches" render=build
+  docsReferencePitfallsWebsites "/docs/reference/pitfalls/websites" render=build
+  docsReferencePitfallsDrivingAndTesting "/docs/reference/pitfalls/driving-and-testing" render=build
   contractFunctions "/docs/reference/contract-functions" render=build
   controls "/docs/reference/controls" render=build
   elements "/docs/reference/elements" render=build
@@ -188,6 +199,7 @@ routes nav:
   replay "/docs/reference/replay" render=build
   gameEffects "/docs/reference/game-effects" render=build
   gameCrates "/docs/reference/game-crates" render=build
+  gamePitfalls "/docs/reference/game-pitfalls" render=build
   components "/dev-components" render=build
   agents "/docs/agents" render=build
   contractCard "/docs/agents/contract-card" render=build

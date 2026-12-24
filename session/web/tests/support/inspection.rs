@@ -301,7 +301,7 @@ fn mounted_keys_follow_emitted_frames_and_refuse_missing_or_reversed_keys() {
 #[test]
 fn shared_component_inspection_reads_the_mounted_caller_and_repeat_keys() {
     let app = tempfile::tempdir().unwrap();
-    let source = r#"use Card from "./card.contract"
+    let source = r#"use Card, Listed from "./card.contract"
 routes nav:
   home "/" render=build
   other "/other" render=build
@@ -312,6 +312,11 @@ component App:
       text "Edit" testId="edit" opacity=1
       Card(label="one")
       Card(label="two")
+      Listed():
+        for part in ["p"] key=part:
+          text part testId="shown"
+      Listed():
+        text "other"
       if top(nav).name == "other":
 "#;
     let source = source.to_owned() + &"        text \"Other\"\n".repeat(800);
@@ -328,6 +333,13 @@ component Head:
     name: string
   view:
     text name testId=name role="heading" aria-level=2
+
+component Listed:
+  slot
+  view:
+    column:
+      for item in ["a"] key=item:
+        children
 "#;
     std::fs::write(app.path().join("card.contract"), card).unwrap();
     std::fs::write(app.path().join("app.contract"), &source).unwrap();
@@ -420,6 +432,26 @@ component Head:
             format!("Card(label=\"{id}\")")
         );
     }
+    // Children in a row of another component keep their own caller and have the key of that row.
+    let Answered::Inspected { site, .. } = running
+        .host
+        .send(Record::Inspect("shown".into()))
+        .result
+        .unwrap()
+    else {
+        panic!("inspected children")
+    };
+    let Answered::Mounted(nodes) = running
+        .host
+        .send(Record::Mounted(vec![u64::from(site.declaration.unwrap())]))
+        .result
+        .unwrap()
+    else {
+        panic!("mounted children")
+    };
+    assert_eq!(nodes.len(), 1);
+    assert_eq!(nodes[0].use_id, None);
+    assert_eq!(nodes[0].keys.as_deref().unwrap(), [r#""a""#, r#""p""#]);
 }
 
 #[test]

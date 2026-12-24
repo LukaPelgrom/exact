@@ -123,6 +123,19 @@ fn a_record_is_built_and_copied_wherever_an_expression_goes() {
     assert_eq!(text(&r, "title"), "Inline");
 }
 
+#[test]
+fn record_defaults_reach_let_values_and_template_expressions() {
+    let source = r#"type Note = { title: string, count: number = 3 }
+fn count() -> number:
+  let item = Note(title="first")
+  item.count
+component App:
+  view:
+    text `${count()} ${Note(title="next").count} ${Note(title="last", count=0).count}` testId="counts"
+"#;
+    assert_eq!(text(&boot(source), "counts"), "3 3 0");
+}
+
 const SHAPES: &str = "type F = {\n  a: string,\n  b: number,\n  c: bool,\n}\ncomponent App:\n  state f = F(a=\"q\", b=1, c=true)\n  state s = \"x\"\n";
 
 fn refused(derive: &str) -> contract::CompileError {
@@ -135,7 +148,7 @@ fn a_record_names_every_field_once_and_nothing_else() {
     let e = refused("F(a=\"x\")");
     assert_eq!(e.id, "type-record-missing", "{e}");
     assert!(e.message.contains("`b`, `c` are missing"), "{e}");
-    assert!(e.message.contains("never defaulted"), "{e}");
+    assert!(e.message.contains("no declared default"), "{e}");
     assert_eq!((e.span.line, e.span.col), (9, 14));
     let e = refused("F(a=\"x\", b=1, c=true, d=2)");
     assert_eq!(e.id, "type-record-unknown-field", "{e}");
@@ -287,4 +300,204 @@ fn expansion_keeps_a_record_constructors_head() {
     assert_eq!(text(&r, "each-1"), "41");
     assert_eq!(text(&r, "each-3"), "43");
     assert_eq!(text(&r, "arm"), "52");
+}
+
+#[test]
+fn field_defaults_leave_a_file_function_call_intact() {
+    let source = r#"type Pick = { n: number = 7 }
+fn Pick() -> number = 1
+component App:
+  derive value = Pick()
+  view:
+    text value.toString()
+"#;
+    let file = contract_syntax::parse(source).unwrap();
+    let call = &file.components[0].derives[0].expr;
+    assert!(
+        matches!(call, contract_syntax::Expr::Call(name, args, _) if name == "Pick" && args.is_empty()),
+        "{call:?}"
+    );
+    assert_eq!(
+        contract::compile(source).unwrap_err().id,
+        "type-fn-shape-name"
+    );
+}
+
+#[test]
+fn field_defaults_leave_a_local_action_call_intact() {
+    let mut runner = boot(
+        r#"type Pick = { n: number = 7 }
+component App:
+  state n = 0
+  action Pick:
+    n = n + 1
+  view:
+    button press=Pick() testId="pick":
+      text n.toString() testId="result"
+"#,
+    );
+    press(&mut runner, "pick");
+    assert_eq!(text(&runner, "result"), "1");
+}
+
+#[test]
+fn field_defaults_leave_an_action_prop_call_intact() {
+    let mut runner = boot(
+        r#"type Pick = { n: number = 7 }
+component App:
+  state n = Pick().n
+  action bump:
+    n = n + 1
+  view:
+    Child(Pick=bump, value=n)
+component Child:
+  props:
+    Pick: action
+    value: number
+  view:
+    button press=Pick() testId="pick":
+      text value.toString() testId="result"
+"#,
+    );
+    press(&mut runner, "pick");
+    assert_eq!(text(&runner, "result"), "8");
+}
+
+#[test]
+fn field_defaults_leave_a_let_bound_call_intact() {
+    let source = r#"type Pick = { n: number = 7 }
+fn read() -> number:
+  let Pick = 1
+  Pick().n
+component App:
+  view:
+    text read().toString()
+"#;
+    assert_eq!(
+        contract::compile(source).unwrap_err().id,
+        "type-unknown-function"
+    );
+}
+
+#[test]
+fn field_defaults_settle_omitted_constructor_arguments() {
+    let app = r#"type Row = { pin: bool = true, seen: bool? = false, title: string = "x", count: number? = -12.50 }
+assert Row().pin
+component App:
+  derive row = Row()
+  derive explicit = Row(pin=false, seen=none)
+  view:
+    text "row"
+"#;
+    let runner = boot(app);
+    assert_eq!(
+        runner.derive("explicit"),
+        Some(&Value::record(vec![
+            Value::Bool(false),
+            Value::NONE,
+            Value::str("x"),
+            Value::some(Value::Number(-12.5)),
+        ]))
+    );
+    assert_eq!(
+        runner.derive("row"),
+        Some(&Value::record(vec![
+            Value::Bool(true),
+            Value::some(Value::Bool(false)),
+            Value::str("x"),
+            Value::some(Value::Number(-12.5)),
+        ]))
+    );
+}
+
+#[test]
+fn field_defaults_reach_nested_calls_sources_and_handlers() {
+    let source = r#"type Row = { n: number = 7 }
+type Box = { rows: Row[] }
+fn start() -> Box = Box(rows=[Row()])
+component App:
+  state n = Row().n
+  resource echoed = echo(Row()) as shape Row
+  derive rows = start().rows.map(r => Row())
+  action replace(next: Row):
+    n = next.n + Row().n
+  view:
+    column:
+      text `${n} ${echoed.n} ${rows.map(r => r.n.toString()).join(",")} ${(Row(n=0) with { n: Row().n }).n}` testId="result"
+      button press=replace(Row()) testId="press":
+        text "replace"
+"#;
+    let mut runner = boot(source);
+    assert_eq!(text(&runner, "result"), "7 7 7 7");
+    press(&mut runner, "press");
+    assert_eq!(text(&runner, "result"), "14 7 7 7");
+}
+
+#[test]
+fn field_defaults_are_checked_at_the_literal_even_on_unused_shapes() {
+    for (ty, value, reason) in [
+        ("bool", "true && false", "literal"),
+        ("bool", "missing", "literal"),
+        ("bool", "1", "bool"),
+        ("number", "1 + 2", "literal"),
+        ("number", "false", "number"),
+        ("string", "`hi`", "literal"),
+        ("string", "42", "string"),
+        ("number?", "none", "later"),
+        ("number[4]", "[]", "later"),
+        ("bool?", "none", "later"),
+        ("bool[]", "[]", "later"),
+        ("bool[]?", "[]", "later"),
+        ("bool[]", "[true]", "literal"),
+        ("number", "1e400", "too large"),
+    ] {
+        let prefix = format!("type Row = {{ x: {ty} = ");
+        let source = format!("{prefix}{value} }}\ncomponent App:\n  view:\n    text \"ok\"\n");
+        let error = contract::compile(&source).unwrap_err();
+        assert_eq!(
+            (error.span.line, error.span.col),
+            (1, prefix.len() as u32 + 1),
+            "{error}"
+        );
+        assert!(error.message.contains(reason), "{source}: {error}");
+    }
+}
+
+#[test]
+fn field_defaults_check_unused_refinements() {
+    for (ty, value) in [
+        ("number where 0..10", "99"),
+        ("string where !isEmpty", "\"\""),
+    ] {
+        let prefix = format!("type Row = {{ x: {ty} = ");
+        let source = format!("{prefix}{value} }}\ncomponent App:\n  view:\n    text \"ok\"\n");
+        let err = contract::compile(&source).err().expect("invalid default");
+        assert_eq!(err.id, "type-refinement-violated", "{err}");
+        assert_eq!(err.span.col, prefix.len() as u32 + 1);
+    }
+}
+
+#[test]
+fn field_defaults_reach_route_chrome_after_inlining() {
+    let source = r#"type Row = { label: string = "Inbox" }
+routes nav:
+  home "/" Home
+component App:
+  view:
+    column:
+      outlet(nav)
+component Home:
+  chrome:
+    title = Row().label
+  view:
+    column:
+      text "Mail"
+    text "More"
+"#;
+    let explicit = source.replace("Row()", "Row(label=\"Inbox\")");
+    let expected = contract::compile(&explicit).unwrap();
+    assert_eq!(
+        contract::compile(source).unwrap().encode(),
+        expected.encode()
+    );
 }

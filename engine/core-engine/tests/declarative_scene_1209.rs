@@ -9,6 +9,8 @@ use exact_engine_api::{
 use exact_plan::Plan;
 use exact_scene::Presentation;
 
+mod visit_inputs;
+
 struct Measured;
 impl StyledPlatform for Measured {
     fn measure(&self, r: &exact_scene::text::Measurement<'_>) -> Metrics {
@@ -623,7 +625,6 @@ component NoteDetail:
         text "Back"
 "#;
 
-    // Negative compile-time checks: unknown query name, wrong query type, and child state in route resource.
     let bad_query_name = src.replace("edit=false", "bogus=true");
     let err = contract::compile(&bad_query_name).unwrap_err();
     assert!(
@@ -636,16 +637,6 @@ component NoteDetail:
         err.to_string().contains("edit") || err.to_string().contains("Bool"),
         "expected mistyped query refusal, got: {err}"
     );
-    let bad_state_in_res = src.replace(
-        "resource detail = oneNote(id) as shape Note else empty()",
-        "state localId = 1\n  resource detail = oneNote(localId) as shape Note else empty()",
-    );
-    let err = contract::compile(&bad_state_in_res).unwrap_err();
-    assert!(
-        err.to_string().contains("localId") || err.to_string().contains("route-resource-state"),
-        "expected route resource state refusal, got: {err}"
-    );
-
     let subsection =
         src.replace(
             "  resource detail = oneNote(id) as shape Note else empty()\n",
@@ -697,16 +688,17 @@ component NoteSection:
             ),
             "syntax-child-request-place",
         ),
-        (
-            subsection
-                .replace("state draft", "state selection = 7\n  state draft")
-                .replace("NoteSection(item=id", "NoteSection(item=selection"),
-            "syntax-child-request-state",
-        ),
     ] {
         assert_eq!(contract::compile(&bad).unwrap_err().id, finding);
     }
-    for app in [src, subsection.as_str()] {
+    let from_screen = subsection
+        .replace("state draft", "state selection = id\n  state draft")
+        .replace("NoteSection(item=id", "NoteSection(item=selection");
+    assert_eq!(
+        contract::compile(&from_screen).unwrap().visit_inputs.len(),
+        1
+    );
+    for app in [src, subsection.as_str(), from_screen.as_str()] {
         exercise_visits(app);
     }
     let siblings = subsection.replace(

@@ -875,6 +875,97 @@ source fetchItem(id: string) -> Item:
 }
 
 #[test]
+fn split_routes_keep_the_renderer_and_keys_their_lists_need() {
+    let manifest =
+        r#"{"app":{"id":"test.shop","name":"Shop"},"grants":["net.fetch https://shop.example"]}"#;
+    let fixed = r#"        button "Next" press=next
+        column:
+          for i in range(5) key=i:
+            text `row ${i}`
+"#;
+    let shop = two_pages(
+        "",
+        r#"type Item = { id: string, name: string }
+type Shop = { name: string }
+source items() -> Item[]:
+  url "https://shop.example/items"
+source shop() -> Shop:
+  url "https://shop.example/shop"
+source save() -> Shop:
+  url "https://shop.example/save"
+  method "POST"
+"#,
+        r#"  resource goods = items()
+  resource store = shop()
+  mutation saved as shape Shop
+  action next:
+    send saved = save()
+"#,
+        fixed,
+    ) + r#"      if page == "home":
+        text store.name
+        for item in goods key=item.id:
+          text item.name
+"#;
+    let plain = two_pages(
+        "tab ",
+        "",
+        "  state count = 0\n  action next:\n    count = count + 1\n",
+        fixed,
+    );
+    let ranges = plain.clone()
+        + r#"      if page == "home":
+        column:
+          for j in range(3) key=j:
+            text `item ${j} of ${count}`
+"#;
+    // Equal keys need distinct occurrences even when the list length is fixed.
+    let repeated = ranges.replace("key=j", "key=j % 2");
+    let indexed = ranges
+        .replace("for j in", "for j, index in")
+        .replace("item ${j}", "item ${index}");
+    let component = plain.clone()
+        + r#"      if page == "home":
+        Batch()
+        Batch()
+component Batch:
+  view:
+    column:
+      for i in range(3) key=i:
+        text `item ${i}`
+"#;
+    for (source, needs_each, cache_keys) in [
+        (plain, false, [true, false]),
+        (ranges, false, [false, false]),
+        (shop, true, [true, true]),
+        (repeated, true, [true, true]),
+        (indexed, true, [true, true]),
+        (component, true, [true, true]),
+    ] {
+        let (dir, built) = crate::tests::build_app(manifest, &source, false);
+        assert_eq!(built.exit_code, 0, "{:?}", built.findings);
+        let regions = &built.result["regions"];
+        assert_eq!(regions["single_session"], true);
+        for (file, keyed) in ["index.html", "second/index.html"]
+            .into_iter()
+            .zip(cache_keys)
+        {
+            let boot = regions["entries"][file]["boot"].as_str().unwrap_or(file);
+            let js =
+                std::fs::read_to_string(dir.path().join("out").join(boot.trim_start_matches('/')))
+                    .unwrap();
+            let kept = js
+                .lines()
+                .find(|s| s.starts_with("function kept("))
+                .unwrap();
+            assert_eq!(js.contains("function each("), needs_each, "{file}");
+            assert_eq!(kept.contains("id+'|'+key"), keyed, "{file}");
+            assert_eq!(js.contains("function scopeRetire("), keyed, "{file}");
+        }
+    }
+}
+
+#[test]
 fn split_routes_keep_the_decoders_their_mutations_call() {
     let source = two_pages(
         "",

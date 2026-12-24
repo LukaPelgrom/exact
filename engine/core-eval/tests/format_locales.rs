@@ -48,6 +48,25 @@ fn rows() -> Vec<(String, Stdlib, Vec<Value>, String)> {
 }
 
 #[test]
+fn clock_uses_only_the_linked_formats() {
+    let plan = plan(&["de"]);
+    let time = |locale: &str| {
+        let args = [
+            Value::Number(46_800_000.),
+            Value::Number(0.),
+            Value::str("short"),
+            Value::str(locale),
+        ];
+        call(&plan, Stdlib::FormatTime, &args).ok()
+    };
+    assert_eq!(time(""), Some(Value::str("1:00 PM")));
+    #[cfg(all(exact_core_product, not(exact_localized)))]
+    assert_eq!(time("de"), None);
+    #[cfg(any(not(exact_core_product), exact_localized))]
+    assert_eq!(time("de"), Some(Value::str("13:00")));
+}
+
+#[test]
 fn every_formatter_is_intl_s_in_each_locale() {
     let rows = rows();
     let mut tags: Vec<&str> = rows
@@ -60,6 +79,7 @@ fn every_formatter_is_intl_s_in_each_locale() {
     for (locale, f, mut args, want) in rows.clone() {
         args.push(Value::str(&locale));
         let got = formatting(f, &args, &plan);
+        assert_eq!(call(&plan, f, &args).ok(), got, "{locale} {f:?}");
         if got != Some(Value::str(&want)) {
             wrong.push(format!(
                 "{locale} {}{args:?}: {got:?}, Intl {want:?}",
@@ -151,7 +171,7 @@ fn en_s_data_is_the_built_in_en_us() {
     let plan = plan(&["en", "de"]);
     let mut checked = 0;
     for (locale, f, args, _) in rows() {
-        if locale != "en" || f == Stdlib::FormatTime {
+        if locale != "en" {
             continue;
         }
         let mut with = args.clone();
@@ -404,4 +424,76 @@ fn short_localized_numbers_need_no_heap_buffer() {
         allocations::measure(|| formatting(Stdlib::FormatNumber, &args, &plan));
     assert_eq!(text, Some(Value::str("12,5")));
     assert_eq!(count, 0);
+}
+
+fn call(plan: &Plan, function: Stdlib, args: &[Value]) -> Result<Value, exact_core_eval::Trap> {
+    use exact_core_eval::{lower, run, Scope, Step, Trap};
+    use exact_plan::{asm::Asm, SlotsId};
+    struct Inputs<'a>(&'a [Value]);
+    impl Scope for Inputs<'_> {
+        fn executable(&self, _: u32) -> Option<std::rc::Rc<[Step]>> {
+            None
+        }
+        fn cut(&self, _: Option<u32>) -> Option<u16> {
+            Some(0)
+        }
+        fn slot(&mut self, _: SlotsId, pc: usize) -> Result<Value, Trap> {
+            Err(Trap::Malformed { pc })
+        }
+        fn param(&self, index: u16, pc: usize) -> Result<Value, Trap> {
+            self.0
+                .get(index as usize)
+                .cloned()
+                .ok_or(Trap::BadParam { pc, index })
+        }
+    }
+    let mut asm = Asm::new();
+    for i in 0..args.len() {
+        asm.load_param(i as u16);
+    }
+    asm.call(function);
+    run(&lower(&asm.finish()).unwrap(), plan, &mut Inputs(args))
+}
+
+#[test]
+fn text_calls_check_pairs_and_bound_the_expanded_utf8() {
+    use exact_core_eval::Trap;
+    let mut b = PlanBuilder::new(0, 1);
+    let string = b.primitive(TypeKind::String);
+    let init = b.constant(&Value::str("en"));
+    let locale = b.slot("#locale", string, init);
+    b.set_locale(locale);
+    let many = "{x}".repeat(1025);
+    b.locale(
+        "en",
+        false,
+        "",
+        &[("a", r"\{literal\} \\ {$x} {x}"), ("z", &many)],
+    );
+    b.locale("de", false, "", &[]);
+    let p = b.finish().unwrap();
+    let text = |key: &str, pairs| {
+        call(
+            &p,
+            Stdlib::T,
+            &[Value::str("de"), Value::str(key), Value::list(pairs)],
+        )
+    };
+    let x = Value::str("x");
+    assert_eq!(
+        text("a", vec![x.clone(), Value::str("{y}")]).unwrap(),
+        Value::str(r"{literal} \ {y} {y}")
+    );
+    for invalid in [
+        vec![x.clone()],
+        vec![x.clone(), Value::Bool(true)],
+        vec![Value::Unit, x.clone()],
+        vec![x.clone(); 4],
+    ] {
+        assert!(matches!(text("a", invalid), Err(Trap::TypeMismatch { .. })));
+    }
+    assert!(matches!(
+        text("z", vec![x, Value::str(&"é".repeat(32768))]),
+        Err(Trap::StringTooLong { .. })
+    ));
 }

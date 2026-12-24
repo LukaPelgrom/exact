@@ -2,13 +2,22 @@ use crate::harness::{Probe, Seed};
 
 pub const PROBES: &[Probe] = &[
     Probe {
+        name: "media-limit",
+        dir: "media",
+        slices: &["audio"],
+        swift: "media-limit.swift",
+        support: &["../../../packages/media/tests/ios/AudioInput.swift"],
+        rust_core: None,
+        checks: 14,
+    },
+    Probe {
         name: "media-audio",
         dir: "media",
         slices: &["audio"],
         swift: "media-audio.swift",
         support: &[],
         rust_core: None,
-        checks: 21,
+        checks: 22,
     },
     Probe {
         name: "media-camera",
@@ -49,6 +58,79 @@ pub const PROBES: &[Probe] = &[
 ];
 
 pub const SEEDS: &[Seed] = &[
+    Seed {
+        tag: "media-session-holder",
+        probe: "media-limit",
+        dir: "media",
+        file: "ExactMedia.swift",
+        edits: &[
+            (
+                "init(_ sessions: ExactMediaAudioSessions, file: URL) {",
+                "let holder: ObjectIdentifier\n      init(_ sessions: ExactMediaAudioSessions, file: URL, holder: ObjectIdentifier) {\n        self.holder = holder",
+            ),
+            (
+                "Take(audioSessions, file: fileUrl)",
+                "Take(audioSessions, file: fileUrl, holder: ObjectIdentifier(self))",
+            ),
+            ("acquire(holder: ObjectIdentifier(take))", "acquire(holder: take.holder)"),
+            ("release(holder: ObjectIdentifier(self))", "release(holder: holder)"),
+        ],
+        message: "a late close released another take",
+    },
+    Seed {
+        tag: "media-finish",
+        probe: "media-limit",
+        dir: "media",
+        file: "ExactMedia.swift",
+        edits: &[("input.delegate = self", "input.delegate = nil")],
+        message: "a finished recording held audio until Stop",
+    },
+    Seed {
+        tag: "media-interruption",
+        probe: "media-limit",
+        dir: "media",
+        file: "ExactMedia.swift",
+        edits: &[("ended(success: true)", "return")],
+        message: "an interruption left the microphone held",
+    },
+    Seed {
+        tag: "media-interruption-filter",
+        probe: "media-limit",
+        dir: "media",
+        file: "ExactMedia.swift",
+        edits: &[
+            ("guard context?.source != .app else { return }", "_ = context"),
+            ("guard kind == AVAudioSession.InterruptionType.began.rawValue else { return }", "_ = kind"),
+        ],
+        message: "a failed encoder returned a clip",
+    },
+    Seed {
+        tag: "media-encoding",
+        probe: "media-limit",
+        dir: "media",
+        file: "ExactMedia.swift",
+        edits: &[("ended(success: false)", "ended(success: true)")],
+        message: "a failed encoder returned a clip",
+    },
+    Seed {
+        tag: "media-empty-recording",
+        probe: "media-limit",
+        dir: "media",
+        file: "ExactMedia.swift",
+        edits: &[("track.length > 0, ", "")],
+        message: "Stop published an empty recording",
+    },
+    Seed {
+        tag: "media-failed-activation",
+        probe: "media-audio",
+        dir: "media",
+        file: "ExactMedia.swift",
+        edits: &[(
+            "try activation.activate()",
+            "do { try activation.activate() } catch {\n          activation.deactivate()\n          throw error\n        }",
+        )],
+        message: "a failed activation deactivated the audio session",
+    },
     // Releasing one holder deactivates the audio session another session still holds.
     Seed {
         tag: "media-shared-holder",
@@ -80,10 +162,21 @@ pub const SEEDS: &[Seed] = &[
         dir: "media",
         file: "ExactMedia.swift",
         edits: &[(
-            "          if owned {\n            st.recording = false\n",
-            "          if owned {\n",
+            "if st.starting === take { st.starting = nil }",
+            "_ = st.starting",
         )],
         message: "a failed start left the session recording",
+    },
+    Seed {
+        tag: "media-destroyed-start",
+        probe: "media-audio",
+        dir: "media",
+        file: "ExactMedia.swift",
+        edits: &[(
+            "        try st.ensureAlive()\n        try Task.checkCancellation()",
+            "        guard !st.destroyed else { throw CancellationError() }\n        try Task.checkCancellation()",
+        )],
+        message: "a start after teardown did not report SESSION_DESTROYED",
     },
     // A `destroy()` during activation does not stop the start reaching the recorder.
     Seed {
@@ -92,8 +185,8 @@ pub const SEEDS: &[Seed] = &[
         dir: "media",
         file: "ExactMedia.swift",
         edits: &[(
-            "        try lock.withLock { st in\n          guard !st.destroyed else {",
-            "        try lock.withLock { st in\n          guard true else {",
+            "        try lock.withLock { st in\n          try st.ensureAlive()",
+            "        try lock.withLock { st in",
         )],
         message: "a start destroy() overtook during activation reached the recorder",
     },
@@ -116,8 +209,8 @@ pub const SEEDS: &[Seed] = &[
         dir: "media",
         file: "ExactMedia.swift",
         edits: &[(
-            "durationMs: min(Self.maxRecordingDurationMs, elapsedMs),",
-            "durationMs: elapsedMs,",
+            "durationMs: Int64(min(Double(maxRecordingDurationMs), durationMs)),",
+            "durationMs: Int64(durationMs),",
         )],
         message: "a recording longer than the bound reported",
     },

@@ -549,3 +549,25 @@ fn popover_window(worker: bool) {
         false,
     );
 }
+
+#[test]
+#[ignore = "presents tooltip popovers in a release AppKit window"]
+fn interestfor_window() {
+    let app = tempfile::tempdir().unwrap();
+    std::fs::write(
+        app.path().join("app.contract"),
+        include_str!("interest.contract"),
+    )
+    .unwrap();
+    std::fs::write(
+        app.path().join("app.json"),
+        r#"{"app":{"name":"Hints","id":"org.example.hints"},"web_tooltips":{"hover_delay_ms":200}}"#,
+    ).unwrap();
+    exercise_window(
+        app.path(),
+        &workspace_root().join("target/macos-interest-window"),
+        "Hints",
+        include_str!("InterestWindow.swift"),
+        true,
+    );
+}

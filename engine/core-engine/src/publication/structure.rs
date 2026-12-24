@@ -1047,7 +1047,7 @@ impl<const SELECT: u32> Sites<SELECT> {
             let update = crate::native::Navigation::extract(
                 node,
                 &host.row,
-                site,
+                site.1,
                 &self.plan,
                 nav_children.map(<[u32]>::to_vec),
             )?;

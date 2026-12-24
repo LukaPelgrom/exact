@@ -182,6 +182,9 @@ final class Snapshot {
     !inert(id) && node(id)?.generation == generation
   }
   func shown(_ target: ExactSceneTarget) -> ShownTarget? { ShownTarget(target: target) }
+  func nativeTarget(_ id: UInt32) -> ExactSceneTarget? {
+    node(id).map { ExactSceneTarget(revision: 1, node: id, generation: $0.generation) }
+  }
   func row<T>(_ id: UInt32, _ table: SceneTable) -> T? {
     switch table {
     case .fieldhints: return hints[id] as? T
@@ -192,10 +195,20 @@ final class Snapshot {
   }
 }
 
+extension SessionView {
+  @discardableResult func nativeInput(
+    _ target: ExactSceneTarget, _ kind: SceneNativeEvent, request: UInt64, value: String
+  ) -> Bool {
+    if kind == .compositionend { completions.append(value) }
+    return true
+  }
+}
+
 final class SessionView: UIView {
   let textAreaSelections = TextAreaSelections()
   var session: UnsafeMutableRawPointer? { Unmanaged.passUnretained(self).toOpaque() }
   var postedTexts: [(UInt32, String)] = []
+  var completions: [String] = []
   var snapshot: Snapshot? = Snapshot()
   var views: [UInt32: UIView] = [:]
   var adoptedPromptFields = Set<UInt32>()
@@ -280,7 +293,122 @@ struct Runner {
     return h
   }
 
+  static func limits(_ field: UITextField) {
+    let host = SessionView()
+    let snap = host.snapshot!
+    snap.nodes[1] = makeNode(1, flags: SceneFlag.editable | SceneFlag.fieldPolicy | SceneFlag.fieldInput)
+    snap.hints[1] = makeHints(1, keyboard: 0, returnkey: 0, search: 0)
+    field.tag = 1
+    host.views[1] = field
+    host.addSubview(field)
+    installEditor(host, field)
+    func insert(_ text: String, marked: Bool = false) {
+      let range = field.textInputSelection!
+      check(host.textField(field, shouldChangeCharactersIn: range, replacementString: text),
+        "UIKit must be able to mark the proposed text")
+      let before = host.postedTexts.count
+      let original = field.text
+      if marked {
+        field.setMarkedText(text, selectedRange: NSRange(location: text.utf16.count, length: 0))
+      } else {
+        field.insertText(text)
+      }
+      if before == host.postedTexts.count && original != field.text { host.edit(field) }
+    }
+    snap.hints[1]!.max_length_plus_one = 5
+    field.text = "a12z"
+    field.selectedTextRange = field.textInputRange(NSRange(location: 1, length: 2))
+    insert("x😀")
+    check(field.text == "axz" && host.postedTexts.last?.1 == "axz", "paste must keep the suffix")
+    insert("😀")
+    check(field.text == "axz" && host.postedTexts.count == 1, "a refused insertion must post nothing")
+    field.text = "abcd"
+    field.selectedTextRange = field.textInputRange(NSRange(location: 2, length: 1))
+    insert("😀")
+    check(field.text == "abd" && host.postedTexts.last?.1 == "abd" && host.postedTexts.count == 2,
+      "a replacement must delete the selection even when no scalar fits")
+
+    snap.hints[1]!.max_length_plus_one = 3
+    field.text = ""
+    insert("nihao", marked: true)
+    check(field.text == "nihao" && field.markedTextRange != nil, "leave the first candidate intact")
+    insert("你好啊")
+    check(field.text == "你好" && field.markedTextRange == nil && host.postedTexts.last?.1 == "你好",
+      "limit the committed text before posting")
+
+    for (original, candidate, limit, expected) in [
+      ("ab", "nihao", 2, "ab"), ("ab", "😀", 2, "ab"), ("", "hello", 3, "hel"),
+    ] {
+      for notify in [false, true] {
+        snap.hints[1]!.max_length_plus_one = UInt32(limit + 1)
+        field.text = original
+        field.selectedTextRange = field.textRange(from: field.endOfDocument, to: field.endOfDocument)
+        host.postedTexts.removeAll()
+        insert(candidate, marked: true)
+        check(field.text == original + candidate && field.markedTextRange != nil, "keep the live mark")
+        field.unmarkText()
+        if notify { host.textInputDidChangeSelection(field) }
+        insert(" ")
+        check(field.text == expected && host.postedTexts.map { $0.1 } == [original + candidate, expected],
+          "settle the composition before the next edit")
+      }
+    }
+
+    // Blur and Return can come before the run loop settles a composition that UIKit unmarked.
+    snap.hints[1]!.max_length_plus_one = 4
+    func compose() {
+      field.text = ""
+      host.postedTexts.removeAll()
+      insert("hello", marked: true)
+      field.unmarkText()
+    }
+    compose()
+    host.textFieldDidEndEditing(field)
+    check(field.text == "hel" && host.postedTexts.map { $0.1 } == ["hello", "hel"],
+      "post the limited composition at the end of editing")
+    compose()
+    _ = host.textFieldShouldReturn(field)
+    check(field.text == "hel" && host.postedTexts.map { $0.1 } == ["hello", "hel"],
+      "post the limited composition before Return")
+    compose()
+    host.writeTextInput(1, field, "wxyz", from: nil, source: .assignment)
+    RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.1))
+    check(field.text == "wxyz", "keep a longer assignment after a composition")
+    snap.hints[1]!.editor_events = 2
+    compose()
+    host.textInputDidChangeSelection(field)
+    // After a handled source, the run loop drains the main queue before it calls the observer.
+    var context = CFRunLoopSourceContext()
+    context.perform = { _ in }
+    let source = CFRunLoopSourceCreate(nil, 0, &context)!
+    CFRunLoopAddSource(CFRunLoopGetMain(), source, .commonModes)
+    CFRunLoopSourceSignal(source)
+    RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.1))
+    CFRunLoopSourceInvalidate(source)
+    check(host.completions == ["helhel"], "report the limited composition as completed")
+    snap.hints[1]!.editor_events = 0
+
+    // UIKit can end editing in the same turn as the composition, before any callback.
+    snap.nodes[1] = makeNode(1, flags: SceneFlag.editable | SceneFlag.fieldPolicy | SceneFlag.fieldChange)
+    snap.hints[1]!.max_length_plus_one = 4
+    field.text = ""
+    host.postedTexts.removeAll()
+    let start = NSRange(location: 0, length: 0)
+    check(host.textField(field, shouldChangeCharactersIn: start, replacementString: "hello"),
+      "UIKit must be able to mark the proposed text")
+    field.setMarkedText("hello", selectedRange: NSRange(location: 5, length: 0))
+    _ = host.acceptFieldLength(field, nil)
+    field.unmarkText()
+    let owner = snap.shown(ExactSceneTarget(revision: 1, node: 1, generation: 1))
+    host.changeDrafts[1] = FieldChangeDraft(original: "", owner: owner, capture: FieldCapture())
+    host.textInputDidEnd(field)
+    check(field.text == "hel" && host.postedTexts.map { $0.1 } == ["hel"],
+      "limit the composition before the change event")
+  }
+
   static func main() {
+    limits(SessionView.PlatformTextField())
+    limits(SessionView.PlatformSearchField())
     for rtl in [false, true] {
       exercise(rtl)
       print("\(rtl ? "RTL" : "LTR") edits, drafts and adopted editors passed")
@@ -565,6 +693,9 @@ fn standalone_search_field_mounts_uisearchtextfield_with_padding_and_controlled_
             "CAPTURED_SHOWN",
         ];
         let mut source = exact_apple_tool::build::standalone_search_hooks(padded);
+        source.push_str(include_str!("../../controls/FieldLength.swift"));
+        source.push_str(include_str!("../../swift/FieldCompletionReturn.swift"));
+        source.push_str(include_str!("../../swift/CompositionEnd.swift"));
         source.push_str(include_str!("../../swift/SearchField.swift"));
         let field = swift.join("Field.swift");
         let font = swift.join("SearchFont.swift");
@@ -588,6 +719,71 @@ fn standalone_search_field_mounts_uisearchtextfield_with_padding_and_controlled_
     let padded = compile("padded", true, None);
     let plain = compile("plain", false, None);
     let seeds = [
+        (
+            compile(
+                "unmark",
+                false,
+                Some(("if edit?.observer != nil,", "if false,")),
+            ),
+            "settle the composition before the next edit",
+        ),
+        (
+            compile(
+                "end",
+                false,
+                Some((
+                    "  func acceptFieldLength(_ input: TextInputView, _ proposal: (NSRange, String)?) -> Bool {\n",
+                    "  func acceptFieldLength(_ input: TextInputView, _ proposal: (NSRange, String)?) -> Bool {\n    if proposal == nil, changeDrafts[1] != nil { return true }\n",
+                )),
+            ),
+            "limit the composition before the change event",
+        ),
+        (
+            compile(
+                "deliver",
+                false,
+                Some((
+                    "      textInputDidEdit(input)\n    }\n  }",
+                    "      _ = acceptFieldLength(input, nil)\n    }\n  }",
+                )),
+            ),
+            "post the limited composition at the end of editing",
+        ),
+        (
+            compile(
+                "completion",
+                false,
+                Some(("      self.settleFieldLength(input)\n", "")),
+            ),
+            "report the limited composition as completed",
+        ),
+        (
+            compile("return", false, Some(("    settleFieldLength(field)\n", ""))),
+            "post the limited composition before Return",
+        ),
+        (
+            compile(
+                "assignment",
+                false,
+                Some(("{ rememberReplacement(input, nil) }", "{}")),
+            ),
+            "keep a longer assignment after a composition",
+        ),
+        (
+            compile("selection", false, Some(("edit.removed > 0", "false"))),
+            "a replacement must delete the selection",
+        ),
+        (
+            compile(
+                "commit",
+                false,
+                Some((
+                    "let end = value.length - edit.tail",
+                    "let end = edit.observer == nil ? value.length - edit.tail : edit.start",
+                )),
+            ),
+            "limit the committed text",
+        ),
         (
             compile("hint", true, Some(("r.search != 0", "false"))),
             "must select PlatformSearchField",

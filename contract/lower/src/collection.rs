@@ -1,7 +1,7 @@
 //! Conservative initial flow shape for opt-in variable-size collections: a
 //! block list scrolls vertically; a flex row scrolls horizontally, CSS's
 //! carousel (LLP 1070 H2).
-use super::{err, values::numeric_literal, LowerError, Lowerer};
+use super::{err, tags, values::numeric_literal, LowerError, Lowerer};
 use contract_syntax::{Attr, Expr, Node, Span};
 use contract_types::{Scope, Ty};
 use exact_kernel_style::style::{
@@ -204,6 +204,67 @@ fn string(a: &Attr) -> Option<&str> {
     }
 }
 
+fn tile_grid(lower: &Lowerer<'_>, attrs: &[Attr], children: &[Node]) -> bool {
+    // The list already has its class rows before the inline attributes.
+    let list = |name: &str| attrs.iter().rev().find(|a| a.name == name);
+    let layout = match list("display").and_then(string) {
+        Some("grid") => list("grid-template-columns").is_some(),
+        Some("flex") => {
+            list("flex-wrap").and_then(string) == Some("wrap")
+                && list("flex-direction").is_none_or(|a| string(a) == Some("row"))
+        }
+        _ => false,
+    };
+    let [Node::Each { body, .. }] = children else {
+        return false;
+    };
+    let [Node::Element {
+        tag, attrs: tile, ..
+    }] = body.as_slice()
+    else {
+        return false;
+    };
+    let class = lower
+        .class_rows(tile)
+        .ok()
+        .flatten()
+        .map(|(_, rows)| rows)
+        .unwrap_or_default();
+    let rows = || tile.iter().rev().chain(class.iter().rev());
+    let field = |name: &str| rows().find(|a| a.name == name);
+    layout
+        && list("id").is_some_and(|id| string(id) != Some(""))
+        && tag != "dialog"
+        && field("position").is_none_or(|a| matches!(string(a), Some("static" | "relative")))
+        && field("display").is_none_or(|a| matches!(string(a), Some("flex" | "grid" | "block")))
+        && ["width", "height"].iter().all(|name| {
+            field(name)
+                .and_then(|a| numeric_literal(&a.value))
+                .is_some_and(|n| n.is_finite() && n > 0.)
+        })
+        && rows().all(|a| {
+            let name = a.name.as_str();
+            let sizes_box = name.starts_with("padding")
+                || name.starts_with("border")
+                    && (name.ends_with("-width")
+                        || name.ends_with("-style")
+                        || matches!(tags::attr(name), Some(tags::AttrTarget::Shorthand)))
+                || matches!(
+                    name,
+                    "box-sizing"
+                        | "flex"
+                        | "flex-grow"
+                        | "flex-shrink"
+                        | "flex-basis"
+                        | "min-width"
+                        | "max-width"
+                        | "min-height"
+                        | "max-height"
+                );
+            !sizes_box || matches!(a.value, Expr::Number(..) | Expr::Str(..))
+        })
+}
+
 /// Whether a virtualized list's attributes make it a row list: `display:
 /// flex`, whose `flex-direction` is CSS's default `row`. Only literals
 /// count; the collection's axis is fixed when it is created.
@@ -374,7 +435,7 @@ impl Lowerer<'_> {
     }
 
     pub(super) fn check_collection(
-        &self,
+        &mut self,
         tag: &str,
         attrs: &[Attr],
         children: &[Node],
@@ -382,9 +443,6 @@ impl Lowerer<'_> {
         scope: &Scope,
         grouped: bool,
     ) -> Result<(), LowerError> {
-        // Reorder is a collection's (LLP 1010 §6, LLP 1043.000): every host drags only a
-        // virtualized list's measured rows, so anywhere else `reorderdrop` would never fire,
-        // on any host.
         let virtualized = is_virtual_list(tag, attrs);
         if !virtualized {
             if let Some(edge) = attrs
@@ -409,25 +467,28 @@ impl Lowerer<'_> {
         }
         let reorder = literal(attrs, "reorderdrop");
         if let Some(reorder) = reorder.filter(|_| !virtualized) {
-            let message = if grouped {
-                "Grouped lists cannot be virtualized. To keep sections, remove `reorderdrop` and `reorderFor` \
-                 (and `reorderGroup` if set). \
-                 To reorder rows, use a flat `list virtualized=true` without `listStyle` or `section`. \
-                 Give it a height and one direct `for` keyed by a string. \
-                 Set each row handle's `reorderFor` to the list's `id`."
-                    .into()
-            } else {
-                let target = if tag == "list" {
-                    "a list that is not virtualized".to_string()
-                } else {
-                    format!("`{tag}`")
-                };
-                format!("`reorderdrop` reorders a virtualized list's rows, and every host drags only those: write `list virtualized=true` with one `for`, and give each row a handle with `reorderFor` naming the list's `id`; on {target} it would never fire")
-            };
-            return err("lower-reorder-collection", message, reorder.span);
+            if grouped {
+                return err("lower-reorder-collection",
+                    "Grouped lists cannot be virtualized. To keep sections, remove `reorderdrop` and `reorderFor` \
+                     (and `reorderGroup` if set). \
+                     To reorder rows, use a flat `list virtualized=true` without `listStyle` or `section`. \
+                     Give it a height and one direct `for` keyed by a string. \
+                     Set each row handle's `reorderFor` to the list's `id`.", reorder.span);
+            }
+            if tag != "list" || !tile_grid(self, attrs, children) {
+                return err("lower-reorder-collection",
+                    "Use `reorderdrop` on a vertical `list virtualized=true` or a web `list` with a wrapping flex row or grid columns. \
+                     Give the list an `id` and one direct `for` keyed by a string. \
+                     Wrap each tile in one visible in-flow element with a fixed numeric width and height. Keep its sizing and padding fixed. \
+                     Put borders with varying widths or styles on a child. \
+                     Set each handle's `reorderFor` to the list's `id`.", reorder.span);
+            }
+            if let Some(sites) = &mut self.sites {
+                sites.grid_reorder.insert(reorder.span);
+            }
         }
         self.check_group(virtualized, attrs, children, scope)?;
-        if virtualized && reorder.is_some() {
+        if reorder.is_some() {
             if let [Node::Each {
                 var,
                 index,
@@ -674,7 +735,7 @@ impl Lowerer<'_> {
             }
         }
         if let Some(reorder) = literal(attrs, "reorderdrop").filter(|_| row) {
-            return err("lower-collection-reorder", "reordering is vertical; a virtualized row list refuses `reorderdrop` until a consumer needs it (LLP 1070 §4.7)", reorder.span);
+            return err("lower-collection-reorder", "a virtualized list takes `reorderdrop` only in vertical flow. Remove `display=\"flex\"` or use a fully mounted tile grid on the web", reorder.span);
         }
         for gap in attrs
             .iter()

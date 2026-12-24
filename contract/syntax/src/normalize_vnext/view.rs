@@ -31,6 +31,84 @@ pub const WITH_STYLE_ALLOWED: &[&str] = &[
     "accent-color",
 ];
 
+/// Attributes that write several rows, and CSS shorthands that write one.
+pub const STYLE_SHORTHANDS: &[&str] = &[
+    "-exact-hit-slop",
+    "-exact-safe-area-padding",
+    "-exact-scroll-edge-effect",
+    "-webkit-text-stroke",
+    "animation",
+    "border",
+    "border-bottom",
+    "border-color",
+    "border-left",
+    "border-radius",
+    "border-right",
+    "border-style",
+    "border-top",
+    "border-width",
+    "column-rule",
+    "columns",
+    "flex",
+    "font",
+    "gap",
+    "inset",
+    "margin",
+    "margin-block",
+    "margin-inline",
+    "marker",
+    "outline",
+    "overflow",
+    "overscroll-behavior",
+    "padding",
+    "padding-block",
+    "padding-inline",
+    "rotate",
+    "scroll-margin",
+    "scroll-padding",
+    "scroll-timeline",
+    "text-box",
+    "text-decoration",
+    "text-wrap",
+    "translate",
+    "vertical-align",
+    "view-timeline",
+];
+
+/// Whether a class's `row` holds in the arm of a conditional style that omits it: a literal of a
+/// property that no other attribute writes, in a form that every element takes in a condition.
+fn outlives_condition(row: &Attr) -> bool {
+    match row.name.as_str() {
+        "background-color" | "box-sizing" | "color" => matches!(row.value, Expr::Str(..)),
+        "height" | "max-height" | "max-width" | "min-height" | "min-width" | "opacity"
+        | "width" => matches!(row.value, Expr::Number(..)),
+        _ => false,
+    }
+}
+
+/// The class rows that can hold where a conditional style omits a property. There are none unless
+/// the class is one style without states or shorthands, and none on a module tag, whose
+/// attributes can be props of its view.
+fn rows_to_keep<'s>(
+    tag: &str,
+    attrs: &[Attr],
+    styles: &'s BTreeMap<String, StyleDecl>,
+) -> &'s [Attr] {
+    let class = attrs.iter().find(|a| a.name == "class");
+    let Some(Expr::Ident(name, _)) = class.map(|a| &a.value) else {
+        return &[];
+    };
+    let plain = |a: &Attr| !a.name.starts_with(':') && !STYLE_SHORTHANDS.contains(&a.name.as_str());
+    match styles.get(name) {
+        Some(style)
+            if style.params.is_empty() && !tag.contains('-') && style.attrs.iter().all(plain) =>
+        {
+            &style.attrs
+        }
+        _ => &[],
+    }
+}
+
 fn is_host_look(attr_name: &str) -> bool {
     matches!(state_of(attr_name), Some(("hover" | "focus-visible", _)))
 }
@@ -79,7 +157,7 @@ fn normalize(
                 instance,
                 ..
             } => {
-                let expanded = expand_style_list_attrs(std::mem::take(attrs), styles)?;
+                let expanded = expand_style_list_attrs(tag, std::mem::take(attrs), styles)?;
                 if tag == "list" && children.iter().any(|ch| matches!(ch, Node::Section { .. })) {
                     let children = std::mem::take(children);
                     *node = lower_list_sections(expanded, children, *span, *instance, styles)?;
@@ -118,6 +196,7 @@ fn normalize(
 /// preserving leading static `class=Base` (`Origin::Class`), folding runner-evaluated states,
 /// and refusing differing conditional host-look rows (`lower-style-conditional-look`).
 fn expand_style_list_attrs(
+    tag: &str,
     mut attrs: Vec<Attr>,
     styles: &BTreeMap<String, StyleDecl>,
 ) -> Result<Vec<Attr>, SyntaxError> {
@@ -132,6 +211,7 @@ fn expand_style_list_attrs(
 
     let explicit = attrs;
     let has_explicit_class = explicit.iter().any(|a| a.name == "class");
+    let kept = rows_to_keep(tag, &explicit, styles);
 
     // Preserve a leading static style as `class=Base` (`Origin::Class`, `P19`).
     let mut static_class: Option<Attr> = None;
@@ -164,7 +244,7 @@ fn expand_style_list_attrs(
 
     let mut overrides: Vec<Attr> = Vec::new();
     for item in &items[start_idx..] {
-        let rows = resolve_style_item(item, &prior, styles)?;
+        let rows = resolve_style_item(item, &prior, kept, styles)?;
         // Track only rows that actually differ from `prior` when a `static_class` prefix carries `prior`.
         if static_class.is_some() {
             for r in &rows {
@@ -209,6 +289,7 @@ fn effective_host_looks(base: &[Attr], extra: &[Attr]) -> BTreeMap<String, Expr>
 fn resolve_style_item(
     expr: &Expr,
     prior: &[Attr],
+    kept: &[Attr],
     styles: &BTreeMap<String, StyleDecl>,
 ) -> Result<Vec<Attr>, SyntaxError> {
     match expr {
@@ -285,8 +366,8 @@ fn resolve_style_item(
             Ok(rows)
         }
         Expr::Ternary(cond, yes, no, span) => {
-            let yes_rows = resolve_style_item(yes, prior, styles)?;
-            let no_rows = resolve_style_item(no, prior, styles)?;
+            let yes_rows = resolve_style_item(yes, prior, kept, styles)?;
+            let no_rows = resolve_style_item(no, prior, kept, styles)?;
 
             // Compare effective merged host-look rows (`:hover`, `:focus-visible`) including
             // any leading static prefix styles (`LLP 1223.001` D2).
@@ -317,6 +398,11 @@ fn resolve_style_item(
                 let a = yes_rows.iter().rfind(|r| r.name == name);
                 let b = no_rows.iter().rfind(|r| r.name == name);
                 let prev = prior.iter().rfind(|r| r.name == name);
+                let fallback = || {
+                    let class = || kept.iter().rfind(|r| r.name == name && outlives_condition(r));
+                    let value = prev.or_else(class).map(|r| r.value.clone());
+                    Box::new(value.unwrap_or_else(|| Expr::None(*span)))
+                };
                 if is_host_look(&name) {
                     // Already proved identical in effective merged looks above; keep static value.
                     if let Some(r) = a.or(b) {
@@ -344,14 +430,11 @@ fn resolve_style_item(
                         if prev.is_some_and(|p| p.value == ra.value) {
                             (ra.value.clone(), ra.span)
                         } else {
-                            let fallback = prev
-                                .map(|p| p.value.clone())
-                                .unwrap_or_else(|| Expr::None(*span));
                             (
                                 Expr::Ternary(
                                     cond.clone(),
                                     Box::new(ra.value.clone()),
-                                    Box::new(fallback),
+                                    fallback(),
                                     *span,
                                 ),
                                 ra.span,
@@ -362,13 +445,10 @@ fn resolve_style_item(
                         if prev.is_some_and(|p| p.value == rb.value) {
                             (rb.value.clone(), rb.span)
                         } else {
-                            let fallback = prev
-                                .map(|p| p.value.clone())
-                                .unwrap_or_else(|| Expr::None(*span));
                             (
                                 Expr::Ternary(
                                     cond.clone(),
-                                    Box::new(fallback),
+                                    fallback(),
                                     Box::new(rb.value.clone()),
                                     *span,
                                 ),

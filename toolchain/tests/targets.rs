@@ -23,6 +23,7 @@ const CORE: &[u8] = b"#!/bin/sh\nprintf 'target fixture ran\\n'\n";
 
 #[cfg(unix)]
 #[test]
+#[ignore = "the unit toolchain-mobile-products runs it"]
 fn seeded_mobile_products_check_source_and_signing_inputs() {
     assert!(Command::new("python3")
         .args([

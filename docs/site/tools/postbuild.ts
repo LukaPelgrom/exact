@@ -389,6 +389,7 @@ const READ_BEFORE: Record<string, string[]> = {
     '/docs/reference/replay',
     '/docs/reference/game-effects',
     '/docs/reference/game-crates',
+    '/docs/reference/game-pitfalls',
   ],
   '/docs/platforms/ios': ['/docs/learn/ios-haptics'],
   '/docs/platforms/terminal': ['/docs/examples/terminal-harness'],

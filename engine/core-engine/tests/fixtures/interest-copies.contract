@@ -1,0 +1,20 @@
+component App:
+  state visible = true
+  view:
+    column:
+      Help(label="First")
+      Help(label="Second")
+      if visible:
+        button "Third" interestfor="tip" testId="Third"
+        text "Help Third" id="tip" popover="hint" testId="tipThird" width=120 height=40
+      if visible:
+        button "Fourth" interestfor="tip" testId="Fourth"
+        text "Help Fourth" id="tip" popover="hint" testId="tipFourth" width=120 height=40
+
+component Help:
+  props:
+    label: string
+  view:
+    row:
+      button label interestfor="tip" aria-describedby="tip" testId=label
+      text ("Help " + label) id="tip" popover="hint" testId=("tip" + label) width=120 height=40

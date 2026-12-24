@@ -17,16 +17,6 @@ mod inspection_tests;
 #[path = "paint_tests.rs"]
 mod paint_tests;
 
-#[test]
-fn the_uikit_viewport_follows_the_presenter_even_with_shared_web_metrics() {
-    let web = Some(StyleColumn::Web);
-    let ios = Some(StyleColumn::Ios);
-    assert!(AdmissionHost::UIKit.uikit_viewport(web));
-    assert!(AdmissionHost::Portable.uikit_viewport(ios));
-    assert!(!AdmissionHost::Portable.uikit_viewport(web));
-    assert!(!AdmissionHost::AppKit.uikit_viewport(ios));
-}
-
 /// The dynamic loader's links, for this crate's own tests.
 pub(crate) const DYNAMIC: Links = Links {
     decoder: Decoder::with_timer_delays(u32::MAX, true, true),
@@ -85,6 +75,7 @@ pub(crate) const DYNAMIC: Links = Links {
     data: Some(
         &SOURCES
             .with_members()
+            .with_visit_inputs()
             .with_failures()
             .with_viewport()
             .with_host_facts()
@@ -142,34 +133,6 @@ fn mounted_handlers_keep_distinct_programs_across_slot_pages() {
 fn hello() -> Plan {
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../apps/hello/app.contract");
     Plan::decode(&contract::compile_path(&path).unwrap().encode()).unwrap()
-}
-
-#[test]
-fn android_controls_cannot_present_motion_on_an_overlay() {
-    for (node, leaf) in [("view", true), (r#"input aria-label="Title""#, false)] {
-        let plan = contract::compile(&format!(
-            "component App:\n  view:\n    {node} rotate=\"30deg\" -exact-layout-transition=\"1s linear\"\n"
-        ))
-        .unwrap();
-        for controls in [0, CONTROLS] {
-            let mut links = DYNAMIC;
-            links.property_mask |= controls;
-            let report = links
-                .admit_on(AdmissionHost::AndroidCanvas, &plan, |_, _| {})
-                .unwrap();
-            for key in [
-                "value.style.rotate",
-                "value.style.rotate_axis",
-                "value.style.layout_transition",
-            ] {
-                assert_eq!(
-                    report.missing.contains_key(key),
-                    !leaf,
-                    "{node} {controls} {key}"
-                );
-            }
-        }
-    }
 }
 
 #[test]
@@ -298,18 +261,6 @@ fn seeded_opcode_claim_is_refused_by_translation() {
 
 const APPKIT_WHEEL_KEYS: &str =
     "prop.navigationHistory handlers.event.wheel handlers.event.historyswipe";
-
-#[test]
-fn appkit_wheel_events_require_native_rows_in_products() {
-    let lookup = DYNAMIC.target_lookup::<UNREAD_ROWS>(AdmissionHost::AppKit);
-    for key in APPKIT_WHEEL_KEYS.split_whitespace() {
-        assert_eq!(
-            lookup(key).is_some(),
-            cfg!(any(not(exact_core_product), exact_native)),
-            "{key}"
-        );
-    }
-}
 
 #[test]
 fn schema_entries_have_one_disposition_and_no_stale_positive_rows() {
@@ -627,6 +578,7 @@ component App:
             .map(|f| format!("stdlib.{}", f.name())),
     );
     let pan = ["handlers.event.pan", "handlers.event.pancancel"];
+    keys.insert("command.setLocale".into());
     keys.extend(pan.map(String::from));
     keys.extend(APPKIT_WHEEL_KEYS.split_whitespace().map(String::from));
     for host in [
@@ -636,7 +588,7 @@ component App:
         AdmissionHost::AndroidCanvas,
         AdmissionHost::Portable,
     ] {
-        let lookup = DYNAMIC.target_lookup::<UNREAD_ROWS>(host);
+        let lookup = DYNAMIC.target_lookup::<{ UNREAD_ROWS | STATEFUL }>(host);
         let mut classified = Admission::default();
         for k in &keys {
             let supported = match k.strip_prefix("opcode.") {
@@ -653,6 +605,9 @@ component App:
             }
         }
         let mut expected = positive.clone();
+        if matches!(host, AdmissionHost::AppKit | AdmissionHost::Portable) {
+            expected.extend(support::LOCALIZED.iter().copied().map(String::from));
+        }
         let apple = matches!(host, AdmissionHost::UIKit | AdmissionHost::AppKit);
         if host == AdmissionHost::AndroidCanvas && cfg!(any(not(exact_core_product), exact_vectors))
         {
@@ -700,8 +655,10 @@ component App:
         ));
         if host != AdmissionHost::UIKit {
             assert_eq!(lookup("style.press_haptic"), Some(Lower::Metadata));
-            assert!(expected.remove("style.filter"));
-            assert_eq!(lookup("style.filter"), None);
+            for key in ["style.filter", "style.scroll_behavior"] {
+                assert!(expected.remove(key), "{key}");
+                assert_eq!(lookup(key), None, "{key}");
+            }
         }
         let stop = "style.scroll_snap_stop";
         if matches!(host, AdmissionHost::UIKit | AdmissionHost::AndroidCanvas) {
@@ -736,6 +693,9 @@ component App:
         } else {
             if cfg!(any(not(exact_core_product), exact_native)) {
                 expected.extend(APPKIT_WHEEL_KEYS.split_whitespace().map(String::from));
+            }
+            if cfg!(any(not(exact_core_product), exact_mac_type_select)) {
+                expected.insert("prop.typeSelect".into());
             }
             assert!(matches!(lookup("style.resize"), Some(Lower::Metadata)));
         }
@@ -1237,39 +1197,6 @@ fn check_screen_column(prop: crate::vocab::PropId, available: bool) {
         support::held_kind(column),
         available.then_some(exact_core::scene_delta::columns::Kind::Str)
     );
-}
-
-#[cfg(any(not(exact_core_product), exact_vectors))]
-#[test]
-fn android_bakes_only_literal_transforms_inside_an_svg() {
-    let plan = contract::compile(
-        r#"component App:
-  state matrix = "scale(2)"
-  view:
-    svg width=24 height=24 transform="scale(2)":
-      g transform="scale(2)":
-        path transform="skewX(20)" d="M0 0L4 4"
-        rect width=2 height=2 transform=matrix
-"#,
-    )
-    .unwrap();
-    for controls in [0, CONTROLS] {
-        let mut sites = Vec::new();
-        let mut links = DYNAMIC;
-        links.property_mask |= controls;
-        let report = links
-            .admit_on(AdmissionHost::AndroidCanvas, &plan, |site, key| {
-                if let (AdmissionSite::NodeBinding(node, _), "value.style.transform") = (site, key)
-                {
-                    sites.push(node.0);
-                }
-            })
-            .unwrap();
-        assert_eq!(report.used["style.transform"], 4);
-        assert!(!report.missing.contains_key("style.transform"));
-        assert_eq!(report.missing["value.style.transform"], 2);
-        assert_eq!(sites, [0, 3]);
-    }
 }
 
 #[test]

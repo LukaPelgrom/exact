@@ -1,6 +1,8 @@
 extension ExactMacAppDelegate {
   @MainActor func exerciseWindow() {
     let first = sessionView!
+    // A single-window app releases the delegate’s plan after launch.
+    let planData = Data(referencing: bundledPlan!)
     func read(_ view: SessionView, refresh: Bool = false) -> String {
       func node(_ name: String) -> UInt32? {
         view.testIds.first { $0.value == name }?.key

@@ -10,6 +10,51 @@ use contract_syntax::inline::calls::{shown, MARK};
 use contract_syntax::{one_spelling_edit, Action, Component, Expanded, Expr, Span, Stmt, UnOp};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
+/// Root slots and guards run before the split resource settles. A file
+/// function can call other functions but cannot read the root's derives.
+pub(super) fn split_read(
+    file: &contract_syntax::File,
+    shapes: &Shapes,
+    expr: &Expr,
+) -> Option<Span> {
+    if shapes.route_splits.is_empty() || shapes.fns.contains_key("splitCollapsed") {
+        return None;
+    }
+    let derives = &file.components[0].derives;
+    let mut work = vec![(expr, true)];
+    let mut functions = BTreeSet::new();
+    let mut bindings = BTreeSet::new();
+    while let Some((expr, in_root)) = work.pop() {
+        for node in expr.walk() {
+            let Expr::Call(name, _, span) = node else {
+                continue;
+            };
+            if name == "splitCollapsed" {
+                return Some(*span);
+            }
+            if shapes.fns.contains_key(name) && functions.insert(name) {
+                work.extend(
+                    file.fns
+                        .iter()
+                        .find(|f| f.name == *name)
+                        .map(|f| (&f.body, false)),
+                );
+            }
+        }
+        if in_root && !derives.is_empty() {
+            contract_syntax::first_free(expr, &|_, _| false, &mut |name| {
+                if let Some(d) = derives.iter().find(|d| d.name == name) {
+                    if bindings.insert(&d.name) {
+                        work.push((&d.expr, true));
+                    }
+                }
+                false
+            });
+        }
+    }
+    None
+}
+
 // Keep call-specific temporaries out of the recursive frame for other expressions.
 #[inline(never)]
 pub(super) fn infer_call(
@@ -29,6 +74,20 @@ pub(super) fn infer_call(
     if name == "formatId" && !shapes.fns.contains_key(name) {
         return ids::infer_format_id(args, span, scope, shapes);
     }
+    if name == "splitCollapsed" && !shapes.fns.contains_key(name) {
+        if let [router, Expr::Str(route, _)] = args {
+            if infer(router, scope, shapes)? == Ty::Record("Router".into())
+                && shapes.route_splits.contains_key(route)
+            {
+                return Ok(Ty::Bool);
+            }
+        }
+        return err(
+            "type-argument",
+            r#"splitCollapsed takes a router and the literal name of a declared split, as in splitCollapsed(nav, "home")"#,
+            span,
+        );
+    }
     if name == "path" && !shapes.fns.contains_key(name) {
         routes::expand_path(args, span, scope, shapes)?;
         return Ok(Ty::String);
@@ -42,7 +101,7 @@ pub(super) fn infer_call(
     if let Some((target, params)) = action_binding(name, args, span, scope, shapes) {
         return component::action_call(name, target, params, args, span, scope, shapes);
     }
-    if records::is_record_call(name, shapes) {
+    if records::builds_record(name, args, span, scope, shapes) {
         return records::infer_record(name, args, span, scope, shapes);
     }
     if let Some((params, ret)) = shapes.fns.get(name) {
@@ -239,7 +298,7 @@ fn action_binding<'a>(
         return None;
     };
     if shapes.fns.contains_key(name)
-        || records::constructs(name, args, shapes)
+        || records::builds_record(name, args, span, scope, shapes)
         || routes::value_call(name, args, scope, shapes)
     {
         return None;

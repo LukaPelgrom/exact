@@ -297,6 +297,9 @@ fn write_host_headers(
         let mut workspace = include_str!("../swift/Workspace.swift").to_owned();
         exact_apple_tool::swift_sources!(workspace; plan.mac_table => [include_str!("../swift/WorkspaceColumns.swift")]
             else include_str!("../swift/WorkspaceList.swift"));
+        exact_apple_tool::swift_sources!(workspace; selected.workspace_activation => [include_str!("../swift/WorkspaceActivation.swift")]
+            else "extension MacDataTable { func installActivation() {} }\n");
+        exact_apple_tool::swift_sources!(workspace; plan.mac_type_select => [include_str!("../swift/WorkspaceTypeSelect.swift")]);
         write("Workspace.swift", &workspace)?;
     }
     if selected.tier2 {
@@ -322,6 +325,8 @@ fn write_host_headers(
     write("Links.swift", &swift)?;
     let mut bridge = String::from(if template { "#pragma once\n" } else { "" });
     for (enabled, name) in [
+        (plan.mac_type_select, "EXACT_MAC_TYPE_SELECT"),
+        (plan.interest, "EXACT_INTEREST"),
         (plan.geometry_observers, "EXACT_GEOMETRY_OBSERVERS"),
         (selected.native_hints, "NATIVE_HINTS"),
         (selected.scene_admission, "SCENE_ADMISSION"),

@@ -691,7 +691,12 @@ fn arm_flags(p: &Plan, scopes: &[ComponentScope], initializers: &[(u32, SlotsId)
                 .filter(|f| f.action_args.len > 0)
                 .filter_map(|f| p.component_use(f.use_id).arm),
         );
-    for start in roots {
+    // A read-only screen also needs its visit entry when requests read its state.
+    let visits = p
+        .visit_inputs
+        .iter()
+        .filter_map(|input| p.slot(input.slot).owner);
+    for start in roots.chain(visits) {
         for arm in core::iter::successors(Some(start), |&a| p.region(p.arm(a).region).arm) {
             if !arms.mark(arm.0 as usize, ArmFlags::SCOPED) {
                 break;

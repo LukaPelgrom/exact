@@ -79,6 +79,7 @@ pub struct Node {
     pub field_insets: [f32; 4],
     pub field_margins: [f32; 2],
     pub caret_color: Option<u32>,
+    pub max_length: Option<u32>,
     pub field_hints: Option<exact_android::fields::DecodedFieldHints>,
 }
 
@@ -123,7 +124,10 @@ pub struct Mirror {
 }
 
 pub(super) fn field_hints_len(bytes: &[u8]) -> usize {
-    let len = match bytes[0] {
+    let limit = matches!(bytes[0], 9 | 11 | 13 | 14);
+    let tag = if limit { bytes[0] - 8 } else { bytes[0] };
+    let words = &bytes[if limit { 5 } else { 1 }..];
+    let len = match tag {
         0 => 0,
         1 | 2 => 8,
         3 | 7 => 24,
@@ -131,9 +135,9 @@ pub(super) fn field_hints_len(bytes: &[u8]) -> usize {
         6 => 32,
         tag => panic!("unexpected field_hints tag {tag}"),
     };
-    let caret = matches!(bytes[0], 1 | 3 | 5 | 6)
-        && u32::from_le_bytes(bytes[1..5].try_into().unwrap()) & CARET_COLOURED_BIT != 0;
-    1 + len + if caret { 4 } else { 0 }
+    let caret = matches!(tag, 1 | 3 | 5 | 6)
+        && u32::from_le_bytes(words[..4].try_into().unwrap()) & CARET_COLOURED_BIT != 0;
+    bytes.len() - words.len() + len + if caret { 4 } else { 0 }
 }
 
 struct Reader<'a> {
@@ -357,6 +361,11 @@ impl Mirror {
                     has_hints = r.u8();
                     shadow
                 });
+                let has_limit = matches!(has_hints, 9 | 11 | 13 | 14);
+                node.max_length = has_limit.then(|| r.u32());
+                if has_limit {
+                    has_hints -= 8;
+                }
                 node.picker = None;
                 node.caret_color = None;
                 node.field_hints = match has_hints {

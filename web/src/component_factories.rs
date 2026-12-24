@@ -8,6 +8,8 @@
 //! - Uses JSON-array occurrence keys (`JSON.stringify([...JSON.parse(k||'[]'),['u',<use>]])`)
 //!   when `scope.qualified_keys` is true, or `k+':u<use>'` otherwise, matching
 //!   `web/src/resource.rs` and `web/src/route-instances.js`.
+//! - A repeated fill replaces the component step with its slot site. Its row keys stay in
+//!   order and the last component step still names the caller.
 //! - Supports dynamic numeric/length/px/color/text/prop bindings fed by component value props
 //!   (`$p[idx]`) and def-local derives.
 
@@ -19,6 +21,7 @@ use crate::{
     projection::styles::{css_name, disposition, Disposition, Printer},
     resource::quote,
 };
+use exact_core_engine::style_snapshot::SsrOccurrence;
 use exact_kernel_style::StyleId;
 use exact_plan::{BindingsRow, Code, ComponentUsesId, DerivesId, Opcode, TypeKind};
 
@@ -244,6 +247,44 @@ fn emit_action_prop_arg(
     format!("({})=>{{{inner}}}", rem_params.join(","))
 }
 
+/// The fill reads state in its caller. Replace the innermost use with the outlet so that
+/// state lookup finds the caller and repeated outlets still have distinct keys.
+pub(crate) fn fill_key(plan: &Plan, census: &mut Census, scope: &Scope, slot: usize) -> String {
+    if !plan.keyed_fills().contains(&plan.component_slots[slot].def) {
+        return String::new();
+    }
+    if !scope.qualified_keys {
+        return format!("k+':s{slot}'");
+    }
+    let fill = census.view_functions.declare(
+        "k,i",
+        "const p=JSON.parse(k);p[p.findLastIndex(s=>s[0]==='u')]=['s',i];return JSON.stringify(p)",
+    );
+    format!("{fill}(k,{slot})")
+}
+
+/// Match the factory and `fill_key` when the document publishes qualified keys.
+pub(crate) fn qualified_step(plan: &Plan, step: SsrOccurrence<'_>) -> Option<String> {
+    match step {
+        SsrOccurrence::Component(id) => Some(format!(r#"["u",{}]"#, id.0)),
+        SsrOccurrence::Row(region, key, ordinal) => {
+            let key = crate::resource::row_key(key);
+            Some(serde_json::to_string(&(region.0, format!("{key}:{ordinal}"))).unwrap())
+        }
+        SsrOccurrence::Fill(slot, shown) => plan
+            .keyed_fills()
+            .contains(&plan.component_slot(slot).def)
+            .then(|| {
+                let outlet = format!(r#"["s",{}]"#, slot.0);
+                let tail = shown
+                    .into_iter()
+                    .skip(1)
+                    .filter_map(|s| qualified_step(plan, s));
+                crate::resource::comma(std::iter::once(outlet).chain(tail))
+            }),
+    }
+}
+
 /// Emit one `component_uses` call site (`<= 96 B` for typical pure-display uses) with
 /// JSON-structured occurrence keys when `scope.qualified_keys` is active.
 pub(crate) fn emit_use_call(
@@ -333,6 +374,8 @@ pub(crate) fn emit_use_call(
                 // and item bindings) and hoist to a top-level view function when `scope.flat` is
                 // active so nested closures never accumulate across deep slot-wrapper chains.
                 let slot_body = emit_body(plan, slot_arm, census, scope, split)?;
+                let param =
+                    crate::control_emission::choose(plan.keyed_fills().contains(&u.def), "k", "()");
                 if scope.flat {
                     let env = crate::shapes::environment(plan, scope);
                     let params = crate::resource::comma(
@@ -341,9 +384,9 @@ pub(crate) fn emit_use_call(
                     let helper = census
                         .view_functions
                         .declare(&params, &format!("return {slot_body}"));
-                    format!("()=>{helper}({params})")
+                    format!("{param}=>{helper}({params})")
                 } else {
-                    format!("()=>{slot_body}")
+                    format!("{param}=>{slot_body}")
                 }
             }
             None => "null".into(),

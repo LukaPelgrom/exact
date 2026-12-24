@@ -84,6 +84,7 @@ pub(super) fn styles<'p>(
 pub(super) fn native_paragraph<const SELECT: u32>(
     mounts: &crate::Mounts<'_, SELECT>,
     id: NodesId,
+    uikit: bool,
     glyph_sites: &mut Option<alloc::collections::BTreeSet<u32>>,
 ) -> bool {
     use NodeType::{Control, Pressable, Text, TextInput};
@@ -98,7 +99,11 @@ pub(super) fn native_paragraph<const SELECT: u32>(
     });
     for at in mounts.ancestors_until(Some(id), None, None, |_, _, _| false) {
         let node = p.node(at);
-        if promoted.contains(&at.0)
+        // UIKit can wrap a long token in the frame the inline solver measured.
+        let native_wrap = uikit
+            && at == id
+            && crate::tier2::promotions(p, &node).all(|(style, _)| style == StyleId::OverflowWrap);
+        if (promoted.contains(&at.0) && !native_wrap)
             || (at != id
                 && matches!(
                     NodeType::from_wire(node.node_type),
@@ -117,6 +122,47 @@ pub(super) fn native_paragraph<const SELECT: u32>(
         }
     }
     true
+}
+
+/// UIKit paints these fills directly on one box. A border or unequal
+/// radii would put part of the paint in a separate layer.
+fn foreground_box(p: &Plan, n: &NodesRow) -> bool {
+    use PropId::{AccessibilityElementsHidden, TestId};
+    use StyleId::*;
+    if !n.handlers.is_empty() {
+        return false;
+    }
+    let mut corner = None;
+    let mut count = 0;
+    for b in node_bindings(p, n).filter(|b| b.written) {
+        match b.style_id() {
+            None if b.is_prop(TestId) || b.is_prop(AccessibilityElementsHidden) => {}
+            Some(Filter) if b.direct_text(p).is_some() => {}
+            Some(Width | Height | BackgroundColor | AlignSelf | Opacity) => {}
+            Some(
+                BorderRadiusTopLeft
+                | BorderRadiusTopRight
+                | BorderRadiusBottomRight
+                | BorderRadiusBottomLeft,
+            ) => {
+                // Percentages resolve against each axis and can produce an ellipse.
+                let Some(radius) = crate::literal_value(p, &b) else {
+                    return false;
+                };
+                if radius
+                    .as_str()
+                    .is_some_and(|s| s.contains('%') || crate::theme::any_token(p, s).is_some())
+                    || corner.as_ref().is_some_and(|prev| prev != &radius)
+                {
+                    return false;
+                }
+                corner = Some(radius);
+                count += 1;
+            }
+            _ => return false,
+        }
+    }
+    count == 0 || count == 4
 }
 
 pub(crate) struct FilterChecks {
@@ -142,7 +188,7 @@ impl crate::paint::PaintUnit {
         self.filter = Some(
             &const {
                 FilterChecks {
-                    label: foreground_text::<COMPONENTS>,
+                    label: foreground_surface::<COMPONENTS>,
                     inputs: match (CHOICES, INDIRECT) {
                         (false, _) => None,
                         (true, false) => Some(crate::paint::direct_filter_calls),
@@ -155,14 +201,17 @@ impl crate::paint::PaintUnit {
     }
 }
 
-/// A foreground text filter draws the label's own ink, including its font and colour.
-fn foreground_text<'p, const COMPONENTS: bool>(
+/// A filter draws the box’s own fill or the label’s own ink.
+fn foreground_surface<'p, const COMPONENTS: bool>(
     plan: &'p Plan,
     index: Option<&'p crate::ComponentCache<'p>>,
     mut node: NodesRow,
     opt_out: &dyn Fn(exact_plan::BindingsId, &BindingsRow) -> Option<bool>,
 ) -> bool {
     use crate::vocab::StyleId as S;
+    if node.node_type == NodeType::View as u8 {
+        return foreground_box(plan, &node);
+    }
     if node.node_type != NodeType::Text as u8 || !node.handlers.is_empty() {
         return false;
     }
@@ -251,6 +300,7 @@ pub struct Site {
     pub control: Option<StrId>,
     pub root: bool,
     pub clips: bool,
+    pub hidden: bool,
     pub placeholder_colour: Option<[u32; 2]>,
     pub press: bool,
     #[cfg(exact_native)]
@@ -320,6 +370,7 @@ impl Site {
         Self {
             declaration: id.0,
             node_type: node.node_type,
+            hidden: false,
             clips: axes(clips, p, &node) == [true, true],
             #[cfg(exact_native)]
             content_sizing: Self::growing_textarea(p, &node),

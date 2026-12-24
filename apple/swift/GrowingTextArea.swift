@@ -1,5 +1,7 @@
 import UIKit
 
+@inline(__always) private func needsDismissalPan(_: some UITextView) -> Bool { false }
+
 class GrowingTextArea: SceneTextArea {
   #if TYPOGRAPHY
     private struct Line: Equatable {
@@ -55,7 +57,9 @@ class GrowingTextArea: SceneTextArea {
     // A non-scrolling UITextView can retain its old contentSize after an assignment.
     let limit = CGSize(width: bounds.width, height: .greatestFiniteMagnitude)
     let pixel = 1 / max(1, traitCollection.displayScale)
-    let scroll = hints?.content_sizing != 1 || sizeThatFits(limit).height - bounds.height > pixel
+    let scroll =
+      hints?.content_sizing != 1 || needsDismissalPan(self)
+      || sizeThatFits(limit).height - bounds.height > pixel
     if isScrollEnabled != scroll { isScrollEnabled = scroll }
     if !scroll && contentOffset != .zero { contentOffset = .zero }
   }

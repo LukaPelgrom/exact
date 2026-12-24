@@ -215,7 +215,7 @@ test "an archived section returns to its matching Latest page":
 
 test "Agent resources links to its neighbours and falls back to the archived start guide":
   at "/agents"
-  expect state page.prev.href == "/docs/migrate"
+  expect state page.prev.href == "/docs/learn/porting-from-mobile"
   expect state page.next.href == "/docs/agents/contract-card"
   expect text "version-exact2" == "/docs/exact2/start"
 

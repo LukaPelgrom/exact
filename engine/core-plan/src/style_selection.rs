@@ -157,13 +157,6 @@ impl<'p, const SELECT: u32> StyleOptOuts<'p, SELECT> {
         }
     }
 
-    /// A paragraph can draw its descendants' glyphs. Only an independent label
-    /// can suppress its drawing and accessibility rows at its own site.
-    pub fn hidden_label(&self, node: &NodesRow) -> bool {
-        crate::visibility::passive_hidden_text(self.mounts.plan, node)
-            && self.mounts.independent(node)
-    }
-
     /// `Some(true)` means the host already honours the opt-out. For `Some(false)`,
     /// admission must find a presenter or refuse the value. Unselected and
     /// unrelated rows return `None`.
@@ -790,7 +783,7 @@ fn is_terminal_dialog(p: &Plan, links: Links, declaration: NodesId) -> bool {
 
 pub const POSITIONED_VIEWPORT_GEOMETRY: &str = "layout.positioned-viewport-geometry";
 
-fn unthemed_literal(p: &Plan, b: &BindingsRow) -> Option<Value> {
+pub(super) fn unthemed_literal(p: &Plan, b: &BindingsRow) -> Option<Value> {
     crate::literal_value(p, b).filter(|v| {
         v.as_str()
             .is_none_or(|s| crate::theme::any_token(p, s).is_none())

@@ -245,6 +245,7 @@ fn slice1a_builds_launches_and_measures_hello_appearance_and_text_against_appkit
         "MacSheetHeight",
         "MacToolbarHost",
         "MacMaterialView",
+        "setBezelColor:",
         "MacDragDropHost",
         "SceneTextField",
         "SceneSecureTextField",
@@ -1228,6 +1229,7 @@ fn build_window_fixture(
             "App.swift" => entry.clone(),
             "Input.swift" if live => mail::window_input(&root, "MailWheelWindow"),
             "Input.swift" if name == "ListWeights" => mail::window_input(&root, "LabelScaleWindow"),
+            "Input.swift" if name == "Words" => mail::window_input(&root, "WordsWindow"),
             _ => host.join(source),
         };
         compile.arg(path);
@@ -1394,6 +1396,30 @@ mod select;
 
 #[path = "buttons/mod.rs"]
 mod buttons;
+
+#[test]
+#[ignore = "reads the title bar subtitle across pages and a sheet in an offscreen AppKit window"]
+fn a_header_subtitle_follows_the_page_in_front() {
+    exercise_window(
+        &Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/subtitle"),
+        &workspace_root().join("target/macos-subtitle"),
+        "StudyDeck",
+        include_str!("subtitle/SubtitleWindow.swift"),
+        false,
+    );
+}
+
+#[test]
+#[ignore = "opens an offscreen release AppKit window with a route sheet"]
+fn a_header_subtitle_shows_without_navigation_chrome() {
+    exercise_window(
+        &Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/subtitle/plain"),
+        &workspace_root().join("target/macos-subtitle-plain"),
+        "StudyCards",
+        include_str!("subtitle/PlainWindow.swift"),
+        false,
+    );
+}
 
 #[test]
 #[ignore = "sorts a keyed Contract table in an AppKit workspace window"]

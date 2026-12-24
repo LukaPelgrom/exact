@@ -392,21 +392,25 @@ test('Waves 0-2 & Cold-Dormant Wake-Up, fast /order hydration, zero SSR destruct
       }
     }
 
-    // 4. Offline Back traversal (LLP 1177.022 I2): /order -> / -> OFFLINE -> history.back() -> /order!
+    // Let navigation wake /order without a pointer or key event. Back must
+    // restore the link even when the network is offline (LLP 1177.022 I2).
     {
       regionRequests = [];
       const {targetId, evaluate} = await openPage('/order');
       try {
-        await evaluate(`window.__SAME_DOC='live';document.querySelector('[data-testid="nav-home"]').click()`);
-        await new Promise((res) => setTimeout(res, 300));
+        const home = `document.querySelector('[data-testid="nav-home"]')`;
+        await evaluate(`window.__SAME_DOC='live'; ${home}.focus()`);
+        expect(await evaluate('window.__TX.viewCalls')).toBe(0);
+        await evaluate(`${home}.click(); ${home}.blur()`);
+        await fixtureReady({evaluate}, 'Home', 'document.querySelector("[data-testid=home-page]")');
         expect(await evaluate('location.pathname')).toBe('/');
         expect(await evaluate('document.querySelectorAll("[data-testid=featured-card]").length')).toBe(3);
 
-        // Sever network completely before pressing Back!
         offline = true;
         regionRequests = [];
         await evaluate('history.back()');
-        await new Promise((res) => setTimeout(res, 200));
+        await fixtureReady({evaluate}, 'Return to Order', 'document.querySelector("[data-testid=order-page]")');
+        expect(await evaluate(`document.activeElement === ${home}`)).toBe(true);
         const backRes = await evaluate(`(() => {
           const header = !!document.querySelector('[data-testid="site-header"]');
           const banner = !!document.querySelector('[data-testid="order-banner"]');
@@ -508,7 +512,8 @@ test('Request/resource tx_split (control-free Home -> PDP + live resource + muta
             window.__REMOVED_MARKDOWN = [];
             new MutationObserver((records) => {
               for (const {removedNodes} of records) for (const node of removedNodes) {
-                if (node.dataset?.k?.startsWith('m')) window.__REMOVED_MARKDOWN.push(node.dataset.k);
+                const markdown = '[data-k^="m"]';
+                if (node.matches?.(markdown) || node.querySelector?.(markdown)) window.__REMOVED_MARKDOWN.push(node.dataset.k);
               }
             }).observe(document, {childList: true, subtree: true});
             const orig = window.fetch.bind(window);
@@ -541,6 +546,39 @@ test('Request/resource tx_split (control-free Home -> PDP + live resource + muta
         await fixtureReady({evaluate}, route, `location.pathname + location.search === '${route}' && document.readyState === 'complete'`);
       }
       return {targetId, evaluate};
+    }
+
+    // The opening page has only a fixed range. The next page needs a distinct
+    // row for each occurrence of a key, including after a reorder.
+    currentRoot = join(dir, 'lists');
+    {
+      const {targetId, evaluate} = await openPage('/second');
+      try {
+        await evaluate("window.sameDocument = true; document.querySelector('a').click()");
+        await fixtureReady({evaluate}, 'Three rows', "document.querySelectorAll('input').length === 3");
+        expect(await evaluate(`(() => {
+          const fields = () => [...document.querySelectorAll('input')];
+          const before = fields();
+          before.forEach((field, i) => { field.value = 'draft' + i; });
+          const second = before[1];
+          second.focus();
+          second.setSelectionRange(1, 4);
+          document.querySelector('button').click();
+          return {
+            sameDocument: window.sameDocument,
+            focused: document.activeElement === second,
+            selection: [second.selectionStart, second.selectionEnd],
+            rows: fields().map(field => [before.indexOf(field), field.value]),
+          };
+        })()`)).toEqual({
+          sameDocument: true,
+          focused: true,
+          selection: [1, 4],
+          rows: [[2, 'draft2'], [0, 'draft0'], [1, 'draft1']],
+        });
+      } finally {
+        await browser.cdp.send('Target.closeTarget', {targetId});
+      }
     }
 
     // 1. Control-free cold Home -> SPA nav to /products/item-1 (live resource + controlled input + POST) -> /products/item-2 -> Back!
@@ -708,7 +746,8 @@ test('Request/resource tx_split (control-free Home -> PDP + live resource + muta
       }
     }
 
-    // 1C. A product without its own document loads the shared one, which keeps the Markdown of each row.
+    // 1C. A product without its own document loads the shared one, which keeps the Markdown of each row,
+    // also where a component shows its children in rows.
     {
       const {targetId, evaluate} = await openPage('/products/item-12', true);
       try {
@@ -716,7 +755,10 @@ test('Request/resource tx_split (control-free Home -> PDP + live resource + muta
         expect(await evaluate(`({
           text: [...document.querySelectorAll('[data-k^="m"]')].map((node) => node.textContent),
           removed: window.__REMOVED_MARKDOWN,
-        })`)).toEqual({text: ['Free', ' for members', 'Free', ' for members'], removed: []});
+        })`)).toEqual({
+          text: ['Free', ' for members', 'Free', ' for members', ...Array(4).fill(['Ask', ' us']).flat()],
+          removed: [],
+        });
       } finally {
         await browser.cdp.send('Target.closeTarget', {targetId});
       }
@@ -836,7 +878,8 @@ test('Request/resource tx_split (control-free Home -> PDP + live resource + muta
         for (const top of [600, 477]) {
           await evaluate(`window.sameDocument = true; ${box}.scrollTop = ${top}`);
           const key = await evaluate(`${box}.dataset.k`);
-          await evaluate(`document.querySelector('a[href="/"]').click()`);
+          await evaluate(`document.querySelector('a[href="/"]').focus({preventScroll: true});
+            document.querySelector('a[href="/"]').click()`);
           await fixtureReady({evaluate}, 'Home', "document.getElementById('home')");
           await evaluate(`document.querySelector('a[href="/b"]').click()`);
           await fixtureReady({evaluate}, 'B', "document.getElementById('b')");
@@ -844,6 +887,7 @@ test('Request/resource tx_split (control-free Home -> PDP + live resource + muta
           await fixtureReady({evaluate}, 'Return to A', `location.pathname === '/a' && ${box}?.scrollTop === ${top}`);
           expect(await evaluate('!!window.sameDocument')).toBe(true);
           expect(await evaluate(`${box}.dataset.k`)).not.toBe(key);
+          expect(await evaluate('document.activeElement.id')).toBe('a');
           if (top === 600) {
             await evaluate('location.reload()');
             await fixtureReady({evaluate}, 'Reload A', "!window.sameDocument && document.readyState === 'complete'");
@@ -980,7 +1024,11 @@ test('Request/resource tx_split (control-free Home -> PDP + live resource + muta
             // The table of published pages does not list the escaped address.
             const other = document.querySelector('a[href="/other"]');
             if (location.pathname === '/secret') other.href = '/%6fther';
-            if (${links} === 2) other.click();
+            if (${links} === 2) {
+              other.focus({preventScroll: true});
+              other.click();
+              document.querySelector('a').focus({preventScroll: true});
+            }
             document.querySelector('a').click()`);
           await fixtureReady({evaluate}, `${from} to ${to}`, `location.pathname === '${to}' && !${node}`);
           expect(await evaluate('navigation.currentEntry.index'), from).toBe(index + links);
@@ -991,6 +1039,7 @@ test('Request/resource tx_split (control-free Home -> PDP + live resource + muta
           await evaluate('history.back()');
           const restored = `location.pathname === '${from}' && ${node}?.scrollTop === ${top}`;
           await fixtureReady({evaluate}, `Back to ${from}`, restored);
+          if (links === 2) expect(await evaluate('document.activeElement.getAttribute("href")')).toBe('/other');
           if (from === '/secret') expect(await evaluate(`${first}.scrollTop`)).toBe(top - 100);
           expect(await evaluate('!!window.sameDocument')).toBe(true);
           expect(await evaluate('navigation.currentEntry.getState().scroll.nodes.length')).toBe(from === '/' ? 3 : 0);
@@ -1008,17 +1057,35 @@ test('Request/resource tx_split (control-free Home -> PDP + live resource + muta
       }
     }
 
-    // Back focuses the link that left the page.
+    // The first departure after reload takes precedence over the previous document's focus.
     {
       const {targetId, evaluate} = await openPage('/');
       try {
-        const link = (href) => `document.querySelector('a[href="${href}"]')`;
-        await evaluate(`${link('/secret')}.click()`);
-        await fixtureReady({evaluate}, 'Home to the form', "location.pathname === '/secret' && document.querySelector('input')");
-        await evaluate(`${link('/other')}.focus(); ${link('/other')}.click()`);
-        await fixtureReady({evaluate}, 'The form to Other', "document.getElementById('other')");
-        await evaluate('history.back()');
-        await fixtureReady({evaluate}, 'The focused link', `${link('/other')} && document.activeElement === ${link('/other')}`);
+        const follow = async (href) => {
+          const link = `document.querySelector('a[href="${href}"]')`;
+          await evaluate(`${link}.focus(); ${link}.click()`);
+          const shown = href === '/secret' ? "document.querySelector('input')" : "document.getElementById('other')";
+          await fixtureReady({evaluate}, `Follow ${href}`, `location.pathname === '${href}' && ${shown}`);
+        };
+        const back = async (path, href) => {
+          await evaluate('history.back()');
+          await fixtureReady({evaluate}, `Back to ${path}`, `location.pathname === '${path}' && document.querySelector('a[href="${href}"]')`);
+          expect(await evaluate('document.activeElement.getAttribute("href")')).toBe(href);
+        };
+        await follow('/secret');
+        await follow('/other');
+        await back('/secret', '/other');
+        await back('/', '/secret');
+        expect(await evaluate('navigation.currentEntry.getState().focus')).toBeUndefined();
+        await follow('/other');
+        await back('/', '/other');
+        expect(await evaluate('navigation.currentEntry.getState().focus.length')).toBeGreaterThan(0);
+        await evaluate('window.sameDocument = true; location.reload()');
+        await fixtureReady({evaluate}, 'Reload Home', "!window.sameDocument && document.readyState === 'complete'");
+        await follow('/secret');
+        await back('/', '/secret');
+        await follow('/other');
+        await back('/', '/other');
       } finally {
         await browser.cdp.send('Target.closeTarget', {targetId});
       }
@@ -1085,16 +1152,41 @@ test('Request/resource tx_split (control-free Home -> PDP + live resource + muta
       }
     }
 
-    // The address of a campaign has a parameter that the app does not declare.
     currentRoot = join(dir, 'pages');
+    // The cart rows keep this page's script inline. Both links in the static
+    // column have the same site key in the markup and the same destination.
+    {
+      const {targetId, evaluate} = await openPage('/second');
+      try {
+        await evaluate(`const link = document.querySelectorAll('a[href="/"]')[1];
+          link.focus();
+          link.click()`);
+        await fixtureReady({evaluate}, 'Start over', "document.getElementById('home')");
+        await evaluate('history.back()');
+        await fixtureReady({evaluate}, 'Back to the cart', "document.getElementById('second')");
+        expect(await evaluate('document.activeElement.textContent')).toBe('Start over');
+      } finally {
+        await browser.cdp.send('Target.closeTarget', {targetId});
+      }
+    }
+
+    // The address of a campaign has a parameter that the app does not declare.
     for (const [href, target] of [['/second', 'document.documentElement'], ['/second#end', "document.getElementById('end')"]]) {
       const {targetId, evaluate} = await openPage('/?campaign=mail');
       try {
-        await evaluate(`scrollTo(0, 328); document.querySelector('a[href="${href}"]').click()`);
+        // Focus can move while the router loads. Back belongs to the link that started the load.
+        await evaluate(`scrollTo(0, 328);
+          const link = document.querySelector('a[href="${href}"]');
+          link.focus({preventScroll: true});
+          link.click();
+          document.querySelector('a:not([href="${href}"])').focus({preventScroll: true})`);
         await fixtureReady({evaluate}, href, `document.getElementById('second') && Math.abs(${target}.getBoundingClientRect().top) < 1`);
         expect(await evaluate(`document.querySelector('[data-testid="shared"]').innerText`)).toBe('One\nTwo');
-        await evaluate('history.back()');
+        // The page returns with another link before the block of the one that left it.
+        await evaluate(`document.querySelector('[data-testid="add"]').click(); history.back()`);
         await fixtureReady({evaluate}, `Back from ${href}`, "location.pathname === '/' && document.getElementById('home')");
+        expect(await evaluate('document.querySelector("a").getAttribute("href")')).toBe('/second#cart');
+        expect(await evaluate('document.activeElement.getAttribute("href")')).toBe(href);
         // Back shows the first visit again, and adds none.
         expect(await evaluate('JSON.stringify(navigation.currentEntry.getState().router.stack.map((visit) => visit[2]))')).toBe('["/?campaign=mail"]');
         expect(await evaluate('location.search')).toBe('?campaign=mail');

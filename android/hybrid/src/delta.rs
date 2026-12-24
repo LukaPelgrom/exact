@@ -352,6 +352,10 @@ impl Session {
             self.prev_quiet = feedback;
             for n in &rev.nodes {
                 add_mask(n.node, MASK_GEOM | MASK_CHILDREN);
+                #[cfg(all(exact_native, exact_dynamic_colours))]
+                if n.kind == Kind::Button as u32 && snapshot.row::<ButtonFace>(n.node).is_some() {
+                    add_mask(n.node, MASK_PAINT | MASK_TEXT_STYLE);
+                }
             }
             if !inert_toggled.is_empty() {
                 let mut visited: BTreeSet<u32> = inert_toggled.keys().copied().collect();
@@ -417,7 +421,7 @@ impl Session {
             #[cfg(exact_native)]
             mark_rows!(materials, MASK_PAINT);
             #[cfg(exact_native)]
-            mark_rows!(button_faces, MASK_PAINT | MASK_META_STR);
+            mark_rows!(button_faces, MASK_PAINT | MASK_META_STR | MASK_TEXT_STYLE);
             #[cfg(all(exact_native, exact_scene_admission))]
             let track_scopes =
                 had_sent_scopes || !self.sent_scopes.is_empty() || !rev.scopes.is_empty();
@@ -569,7 +573,7 @@ impl Session {
                     #[cfg(exact_native)]
                     Some(Table::Material) => MASK_PAINT,
                     #[cfg(exact_native)]
-                    Some(Table::ButtonFace) => MASK_PAINT | MASK_META_STR,
+                    Some(Table::ButtonFace) => MASK_PAINT | MASK_META_STR | MASK_TEXT_STYLE,
                     #[cfg(exact_dynamic_colours)]
                     Some(Table::ColourRoles) => MASK_PAINT | MASK_TEXT_STYLE,
                     #[cfg(exact_canvas_images)]
@@ -630,7 +634,10 @@ impl Session {
                             .snapshot
                             .row::<ButtonFace>(id)
                             .is_some_and(|(face, _)| {
-                                face.corner_style == 5 && (face.flags & (1 << 5)) == 0
+                                (face.corner_style == 5
+                                    || cfg!(exact_dynamic_colours)
+                                        && matches!(face.style, 2..=4 | 6..=8))
+                                    && (face.flags & (1 << 5)) == 0
                             })
                     {
                         mask |= MASK_PAINT;
@@ -960,8 +967,17 @@ impl Session {
                     is_symbol,
                     &mut text_color_opt,
                 );
+                #[cfg(exact_dynamic_colours)]
+                let caption = (is_symbol || n.kind == Kind::Text as u32)
+                    && self
+                        .snapshot
+                        .parent(id)
+                        .and_then(|pid| self.snapshot.item(pid))
+                        .is_some_and(|item| item.node.kind == Kind::Button as u32);
+                #[cfg(not(exact_dynamic_colours))]
+                let caption = false;
                 #[cfg(exact_canvas_images)]
-                if text_color_opt.is_none() && is_symbol {
+                if !caption && text_color_opt.is_none() && is_symbol {
                     text_color_opt = Some(self.default_on_surface_argb(dark));
                 }
                 #[cfg(not(exact_canvas_images))]
@@ -1006,8 +1022,11 @@ impl Session {
                         text_flags |= 1 << 5;
                     }
                 }
-                if text_color_opt.is_none()
-                    && (n.kind == Kind::Text as u32 || crate::fields::field_surface(n.kind))
+                if !caption
+                    && text_color_opt.is_none()
+                    && (n.kind == Kind::Text as u32
+                        || crate::fields::field_surface(n.kind)
+                        || cfg!(exact_dynamic_colours) && n.kind == Kind::Button as u32)
                 {
                     text_color_opt = Some(self.default_on_surface_argb(dark));
                 }

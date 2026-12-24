@@ -148,6 +148,10 @@ public class Canvas {
         }
     }
 
+    public void drawArc(float left, float top, float right, float bottom, float start, float sweep, boolean useCenter, Paint paint) {
+        throw new UnsupportedOperationException("Record arcs in the test canvas");
+    }
+
     public void drawRect(float left, float top, float right, float bottom, Paint paint) {
         drawQuad(left, top, right, bottom, null, paint);
     }

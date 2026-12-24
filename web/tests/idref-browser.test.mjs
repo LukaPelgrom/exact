@@ -573,6 +573,33 @@ component App:
   }
 }, 60000);
 
+test('a link without a colour is readable in both schemes, whatever the accent', async () => {
+  const link = (id, style = '') => `link href="https://example.org" testId="${id}"${style}:\n          text "Link"`;
+  const source = `component App:
+  view:
+    column:
+      column:
+        ${link('plain')}
+      column accent-color="#654321":
+        ${link('inside')}
+        ${link('own', ' accent-color="#224466"')}
+        text "Accent" color="AccentColor" testId="accent"
+`;
+  const colour = id => evaluate(`getComputedStyle(${query(id)}).color`);
+  for (const mode of modes) {
+    for (const [scheme, pair] of [['light','rgb(11, 102, 214)'],['dark','rgb(104, 165, 254)']]) {
+      await open(accepted(await publish(mode, source, scheme)));
+      // The accent is in force here, so a link drawn in `AccentColor` would show it.
+      expect(await colour('accent')).toBe('rgb(101, 67, 33)');
+      for (const id of ['plain','inside','own']) expect(await colour(id), `${mode} ${scheme} ${id}`).toBe(pair);
+      await evaluate(`document.documentElement.style.setProperty('--exact-accent', '#010203'); true`);
+      expect(await colour('plain')).toBe('rgb(1, 2, 3)');
+      await evaluate(`document.documentElement.style.setProperty('--exact-linktext', '#040506'); true`);
+      expect(await colour('plain')).toBe('rgb(4, 5, 6)');
+    }
+  }
+}, 60000);
+
 test('a live width choice wraps at fit-content and expands at max-content', async () => {
   const source = `component App:
   state wrap = true

@@ -52,6 +52,8 @@ Write tests in `app.test.contract` and run them with `exact test`. `exact verify
 
 Before you report a change as done, `exact check` reports no errors, `exact test` reports 0 failed, and `exact verify` reports `verified (hostless)` or every unknown claim is explained. Then run the app on each host it ships to. `exact dev` serves it on the web, iOS, macOS and Linux.
 
+If an app builds but looks or acts wrong, find what you see in [Pitfalls](pitfalls.md) or [Game pitfalls](game-pitfalls.md).
+
 ## Check Contract over MCP
 
 `exact-agent-mcp` is a local MCP server that type-checks Contract files with the compiler. Build it from the checkout:

@@ -659,7 +659,8 @@ component Home:
     text "Home"
 
 component Secret:
-  resource doc = loadSecret() as shape SecretDoc else empty()
+  state enabled = true
+  resource doc = loadSecret() when enabled as shape SecretDoc else empty()
   inject:
     kickOut: action
   view:
@@ -726,8 +727,9 @@ component NotFound:
     let _ = take_and_ack(&mut engine);
     let _child = find_node(&mut engine, "secret-child");
     let after_work = engine.take_work();
+    assert_eq!(after_work.len(), 1);
     assert!(
-        after_work.iter().any(|w| w.url.contains("/secret-doc")),
+        after_work[0].url.ends_with("/secret-doc"),
         "visit-owned resource fires once guard settles Allow: {after_work:?}"
     );
 

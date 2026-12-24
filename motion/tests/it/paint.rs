@@ -405,6 +405,8 @@ fn a_keyframes_modern_colour_moves_in_oklab_unclipped() {
     let legacy = mid("#ff0000", "#0000ff");
     assert!(!legacy.oklab);
     assert_eq!(legacy.to_rgba8(), [128, 0, 128, 255]);
+    // A canvas style takes this space and a keyframe does not.
+    assert!(Keyframes::parse("from{color:color(display-p3-linear 1 0 0)}").is_err());
     // Outside sRGB, unclipped until it is read.
     let p3 = mid("color(display-p3 1 0 0)", "color(display-p3 1 0 0)");
     assert!(p3.linear_srgb().0[0] > 1.0, "{:?}", p3.linear_srgb());

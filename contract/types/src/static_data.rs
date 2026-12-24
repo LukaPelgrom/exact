@@ -59,8 +59,26 @@ pub(crate) fn declare(file: &File, shapes: &mut Shapes) -> Result<(), TypeError>
         }
     }
 
+    let mut defaults = BTreeMap::new();
+    if let Some(vn) = file.names.vnext() {
+        for ((shape, field), value) in &vn.field_defaults {
+            use contract_syntax::FieldLiteral;
+            let json = match &value.literal {
+                FieldLiteral::Bool(b) => JsonVal::Bool(*b),
+                FieldLiteral::Number(n, _) => JsonVal::Num(*n),
+                FieldLiteral::String(s) => JsonVal::Str(s.clone()),
+            };
+            defaults.insert((shape.as_str(), field.as_str()), json);
+        }
+    }
     for decl in decls {
-        validate_one(decl, shapes, &field_refinements, &data_refinements)?;
+        validate_one(
+            decl,
+            shapes,
+            &field_refinements,
+            &data_refinements,
+            &defaults,
+        )?;
     }
     Ok(())
 }
@@ -70,6 +88,7 @@ fn validate_one(
     shapes: &mut Shapes,
     field_refinements: &BTreeMap<(&str, &str), &ScalarRefinement>,
     data_refinements: &BTreeMap<&str, &ScalarRefinement>,
+    defaults: &BTreeMap<(&str, &str), JsonVal>,
 ) -> Result<(), TypeError> {
     if shapes.declared.contains(&decl.name)
         || shapes.map.contains_key(&decl.name)
@@ -161,6 +180,7 @@ fn validate_one(
             let mut parser = JsonParser::new(&loaded.text, display, decl.path_span);
             let parsed = parser.parse_root()?;
             let mut validator = Validator {
+                defaults,
                 shapes,
                 field_refinements,
                 display,
@@ -189,6 +209,7 @@ fn has_nested_option(ty: &Ty) -> bool {
 }
 
 struct Validator<'a> {
+    defaults: &'a BTreeMap<(&'a str, &'a str), JsonVal>,
     shapes: &'a Shapes,
     field_refinements: &'a BTreeMap<(&'a str, &'a str), &'a ScalarRefinement>,
     display: &'a str,
@@ -378,7 +399,11 @@ impl<'a> Validator<'a> {
         let mut out = Vec::with_capacity(fields.len());
         for (fname, fty) in fields {
             let child_ptr = append_ptr(ptr, fname);
-            let val = match by_key.get(fname.as_str()) {
+            let input = by_key
+                .get(fname.as_str())
+                .copied()
+                .or_else(|| self.defaults.get(&(shape_name, fname.as_str())));
+            let val = match input {
                 Some(jval) => self.validate(jval, fty, &child_ptr)?,
                 None => match fty {
                     Ty::Option(_) => Value::Option(None),

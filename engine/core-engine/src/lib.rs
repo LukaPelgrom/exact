@@ -162,9 +162,9 @@ use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
 use exact_core::layout_seam::{Constraints, LayoutRefusalKey, LayoutRetirement, SessionInputs};
 use exact_core::scene_delta::{StringProperty, TextNode};
 use exact_core::style_ir::BodyFont;
-use exact_core::{CoreFault, CoreVerdict, RefusalCause, SlotId};
+use exact_core::{CoreVerdict, RefusalCause, SlotId};
 use exact_core_plan::vocab::{NodeType, PropId};
-use exact_core_plan::{ActionError, Admitted, IntoPlan, Links, Session};
+use exact_core_plan::{Admitted, IntoPlan, Links, Session};
 use exact_engine_api::*;
 use exact_location::Reason;
 use exact_plan::{EventKind, Plan, SlotsId, Value};
@@ -415,13 +415,21 @@ where
     ) -> Result<Self, String> {
         // Explicit product metrics can differ from the host's typography.
         links.style_column.get_or_insert(host.column);
-        let column = exact_core_plan::vocab::column_index(host.column);
         routing::link::<ROUTES>(&mut links);
+        Self::with_admission(|| admit(shared, links), id, host)
+    }
+
+    fn with_admission(
+        admit: impl FnOnce() -> Result<Admitted<DATA, SELECT>, String>,
+        id: u64,
+        host: HostInputs,
+    ) -> Result<Self, String> {
+        let column = exact_core_plan::vocab::column_index(host.column);
         let sample = sample(host.viewport)
             .map_err(LayoutRefusalKey::key)?
             .ok_or("use a representable viewport and body font")?;
         Self::build_shell(
-            admit(shared, links)?,
+            admit()?,
             id,
             |used| {
                 let points = (DATA && used.contains_key("resource.exactViewport"))
@@ -691,65 +699,6 @@ where
         Ok(canonical)
     }
 
-    /// The refusal of the last resize, by the solver's name and with its fix, if it was
-    /// refused so: as `open` refuses the same layout at boot.
-    pub fn resize_refusal(&self) -> Option<Refusal> {
-        self.log.resize_refusal()
-    }
-
-    /// The diagnostic key for a recorded action or layout refusal.
-    pub fn refusal(&self, turn: u64) -> Option<&'static str> {
-        self.log.refusal::<SELECT>(turn)
-    }
-
-    /// The mounted handler and its original refusal, for a host to display.
-    pub fn action_refusal(&self, turn: u64) -> Option<&ActionRefusal> {
-        self.log.action_refusal(turn)
-    }
-
-    /// The last recorded turn's inset repair, when the host links it.
-    pub fn inset_error(&self) -> Option<String> {
-        let CoreFault::LayoutRefused(insets) = LayoutRefusalKey::UNSTABLE_INSETS else {
-            return None;
-        };
-        let key = self.refusal(self.recorded().checked_sub(1)?)?;
-        (key == insets.key()).then(|| {
-            let error = format!("turn CommitRefused ({key}). {}", insets.fix());
-            exact_core::layout_diagnostics! {
-                let mut error = error;
-                if let Some(session) = &self.session {
-                    refusal::describe_insets(&mut error, session);
-                }
-            }
-            error
-        })
-    }
-
-    /// Display a refused input after rollback, even when the host has no turn inspector.
-    pub fn turn_error(&self, verdict: Verdict) -> String {
-        let styles = SELECT & (exact_core_plan::MOUNTED_STYLE | exact_core_plan::BOUND_STYLE) != 0;
-        if verdict == Verdict::CommitRefused {
-            if let Some(error) = self.inset_error() {
-                return error;
-            }
-        }
-        if (styles || cfg!(not(exact_literal_timers))) && verdict == Verdict::CommitRefused {
-            let last = self.action_refusal(self.recorded().saturating_sub(1));
-            match last.map(|r| &r.error) {
-                Some(ActionError::MalformedStyle { binding }) if styles => {
-                    let detail = exact_core_plan::style_refusal(&self.plan, *binding);
-                    return format!("turn {verdict:?}. {detail}");
-                }
-                #[cfg(not(exact_literal_timers))]
-                Some(ActionError::TaskInterval) => {
-                    return "TaskInterval: use a whole delay from 1 through 4294967295 ms".into();
-                }
-                _ => {}
-            }
-        }
-        format!("turn {verdict:?}; inspect the engine record")
-    }
-
     /// The index the next recorded turn takes.
     fn recorded(&self) -> u64 {
         self.log.next_index()
@@ -762,7 +711,7 @@ where
     /// Sample Unix milliseconds, UTC offset and place at open and on host refresh.
     #[cfg(any(exact_wall_clock, feature = "development"))]
     pub fn set_wall_clock(&mut self, sample: WallClock) {
-        if !self.plan.texts.is_empty()
+        if self.plan.locale.is_some()
             || (DATA && self.admitted.used().contains_key("resource.exactTime"))
         {
             self.timing.wall_clock = Some(sample);
@@ -1049,6 +998,14 @@ where
         };
         #[cfg(exact_native)]
         let secure = queued.secure || self.secure(input);
+        #[cfg(all(exact_engine_development, not(exact_native)))]
+        let secure = matches!(input, Event::Key { node, .. } if self.secure_node(*node));
+        // A masked key cannot reproduce the action when the test reopens this turn.
+        #[cfg(exact_engine_development)]
+        if secure && matches!(input, Event::Key { .. }) {
+            self.finish_timed_arrival(false);
+            return Verdict::AppRefused;
+        }
         #[cfg(exact_engine_development)]
         let dev_aimed = self.dev_aim_input(input);
         #[cfg(exact_back_fence_active)]
@@ -1114,11 +1071,7 @@ where
         }
         #[cfg(exact_engine_development)]
         if let Some((target, handler, old)) = dev_aimed {
-            #[cfg(exact_native)]
-            let dev_secure = secure;
-            #[cfg(not(exact_native))]
-            let dev_secure = false;
-            self.describe_last_turn(target, handler, old, dev_secure);
+            self.describe_last_turn(target, handler, old, secure);
         }
         if due_verdict != Verdict::Accepted {
             due_verdict

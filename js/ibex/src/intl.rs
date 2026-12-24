@@ -261,17 +261,21 @@ fn read_locale_arg(vm: &Vm, args: &[JsValue]) -> String {
     read_locale_arg_cow(vm, args).into_owned()
 }
 
+fn read_option(vm: &mut Vm, opts: JsValue, key: &str) -> Result<JsValue, JsValue> {
+    if !opts.is_object() {
+        return Ok(JsValue::UNDEFINED);
+    }
+    let atom = vm.roots.atoms.intern(key);
+    get_prop_result(vm, opts, atom, None)
+}
+
 fn with_opt_str<T>(
     vm: &mut Vm,
     opts: JsValue,
     key: &str,
     f: impl FnOnce(Option<&str>) -> Result<T, String>,
 ) -> Result<T, JsValue> {
-    if !opts.is_object() {
-        return f(None).map_err(|e| vm.make_range_error(&e));
-    }
-    let atom = vm.roots.atoms.intern(key);
-    let val = get_prop_result(vm, opts, atom, None)?;
+    let val = read_option(vm, opts, key)?;
     if val.is_undefined() {
         return f(None).map_err(|e| vm.make_range_error(&e));
     }
@@ -286,11 +290,7 @@ fn with_opt_str<T>(
 }
 
 fn read_opt_str(vm: &mut Vm, opts: JsValue, key: &str) -> Result<Option<String>, JsValue> {
-    if !opts.is_object() {
-        return Ok(None);
-    }
-    let atom = vm.roots.atoms.intern(key);
-    let val = get_prop_result(vm, opts, atom, None)?;
+    let val = read_option(vm, opts, key)?;
     if val.is_undefined() {
         return Ok(None);
     }
@@ -301,11 +301,7 @@ fn read_opt_str(vm: &mut Vm, opts: JsValue, key: &str) -> Result<Option<String>,
 }
 
 fn read_opt_bool(vm: &mut Vm, opts: JsValue, key: &str) -> Result<Option<bool>, JsValue> {
-    if !opts.is_object() {
-        return Ok(None);
-    }
-    let atom = vm.roots.atoms.intern(key);
-    let val = get_prop_result(vm, opts, atom, None)?;
+    let val = read_option(vm, opts, key)?;
     if val.is_undefined() {
         return Ok(None);
     }
@@ -323,19 +319,13 @@ fn read_opt_bool(vm: &mut Vm, opts: JsValue, key: &str) -> Result<Option<bool>, 
     Ok(Some(truthy))
 }
 
-fn read_opt_u8(vm: &mut Vm, opts: JsValue, key: &str) -> Result<Option<u8>, JsValue> {
-    if !opts.is_object() {
-        return Ok(None);
-    }
-    let atom = vm.roots.atoms.intern(key);
-    let val = get_prop_result(vm, opts, atom, None)?;
+fn fraction_digits(vm: &mut Vm, val: JsValue, key: &str) -> Result<Option<u8>, JsValue> {
     if val.is_undefined() {
         return Ok(None);
     }
-    let n = val
-        .as_f64()
-        .ok_or_else(|| vm.make_range_error(&format!("invalid numeric option {key}")))?;
-    if !n.is_finite() || !(0.0..=21.0).contains(&n) {
+    // ECMA-402 DefaultNumberOption checks the bounds before truncation.
+    let n = to_number(vm, val)?;
+    if !(0.0..=100.0).contains(&n) {
         return Err(vm.make_range_error(&format!("out-of-range option {key}")));
     }
     Ok(Some(n as u8))
@@ -389,21 +379,15 @@ fn bind_formatter_method(
     Ok(scope.get(h_obj))
 }
 
-fn parse_number_options(vm: &mut Vm, r_opts: usize) -> Result<NumberOptions, JsValue> {
+fn parse_number_options(vm: &mut Vm, opts: JsValue) -> Result<NumberOptions, JsValue> {
+    let mut scope = vm.root_scope();
+    let r_opts = scope.root(opts).index();
+    let vm = scope.vm();
     let is_compact = with_opt_str(vm, vm.root_at(r_opts), "notation", |opt| match opt {
         None | Some("standard") => Ok(false),
         Some("compact") => Ok(true),
         Some(other) => Err(format!("unsupported NumberFormat notation: {other}")),
     })?;
-    let notation = if is_compact {
-        with_opt_str(vm, vm.root_at(r_opts), "compactDisplay", |opt| match opt {
-            None | Some("short") => Ok(NumberNotation::CompactShort),
-            Some("long") => Ok(NumberNotation::CompactLong),
-            Some(other) => Err(format!("unsupported NumberFormat compactDisplay: {other}")),
-        })?
-    } else {
-        NumberNotation::Standard
-    };
     enum StyleKind {
         Decimal,
         Percent,
@@ -436,15 +420,17 @@ fn parse_number_options(vm: &mut Vm, r_opts: usize) -> Result<NumberOptions, JsV
             NumberStyle::Currency { code, display }
         }
     };
-    let min_fraction_digits = read_opt_u8(vm, vm.root_at(r_opts), "minimumFractionDigits")?;
-    let max_fraction_digits = read_opt_u8(vm, vm.root_at(r_opts), "maximumFractionDigits")?;
-    if let (Some(min), Some(max)) = (min_fraction_digits, max_fraction_digits) {
-        if min > max {
-            return Err(
-                vm.make_range_error("minimumFractionDigits cannot exceed maximumFractionDigits")
-            );
-        }
-    }
+    // SetNumberFormatDigitOptions reads both limits before the rounding options.
+    // Keep them rooted until conversion since getters and valueOf can run JS.
+    const MIN: &str = "minimumFractionDigits";
+    const MAX: &str = "maximumFractionDigits";
+    let mut read_limit = |key| {
+        let vm = scope.vm();
+        read_option(vm, vm.root_at(r_opts), key).map(|v| scope.root(v).index())
+    };
+    let r_min = read_limit(MIN)?;
+    let r_max = read_limit(MAX)?;
+    let vm = scope.vm();
     let rounding_mode = with_opt_str(vm, vm.root_at(r_opts), "roundingMode", |opt| match opt {
         None => Ok(RoundingMode::default()),
         Some(name) => RoundingMode::from_name(name)
@@ -462,6 +448,24 @@ fn parse_number_options(vm: &mut Vm, r_opts: usize) -> Result<NumberOptions, JsV
             )),
         },
     )?;
+    let min_fraction_digits = fraction_digits(vm, vm.root_at(r_min), MIN)?;
+    let max_fraction_digits = fraction_digits(vm, vm.root_at(r_max), MAX)?;
+    if let (Some(min), Some(max)) = (min_fraction_digits, max_fraction_digits) {
+        if min > max {
+            return Err(
+                vm.make_range_error("minimumFractionDigits cannot exceed maximumFractionDigits")
+            );
+        }
+    }
+    let notation = if is_compact {
+        with_opt_str(vm, vm.root_at(r_opts), "compactDisplay", |opt| match opt {
+            None | Some("short") => Ok(NumberNotation::CompactShort),
+            Some("long") => Ok(NumberNotation::CompactLong),
+            Some(other) => Err(format!("unsupported NumberFormat compactDisplay: {other}")),
+        })?
+    } else {
+        NumberNotation::Standard
+    };
     Ok(NumberOptions {
         style,
         notation,
@@ -693,11 +697,7 @@ fn make_number_format_ctor(provider: IntlProvider) -> CapCallback {
     Box::new(move |vm: &mut Vm, _slot: CapSlot, args: &[JsValue]| {
         let locale = read_locale_arg_inline(vm, args);
         let opts_val = args.get(1).copied().unwrap_or(JsValue::UNDEFINED);
-        let opts = {
-            let mut scope = vm.root_scope();
-            let h_opts = scope.root(opts_val);
-            parse_number_options(scope.vm(), h_opts.index())?
-        };
+        let opts = parse_number_options(vm, opts_val)?;
         let resolved = Rc::new(
             provider
                 .catalogue

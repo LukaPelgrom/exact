@@ -81,8 +81,13 @@ module:
     fs::write(&source, contract).unwrap();
     let plan = contract::compile_path(&source).unwrap();
     let plan = Plan::decode(&plan.encode()).unwrap();
+    let (engine, snapshot) = boot_plan(&plan);
+    (plan, engine, snapshot)
+}
+
+fn boot_plan(plan: &Plan) -> (CoreEngine, Snapshot) {
     let mut engine = CoreEngine::new(
-        &plan,
+        plan,
         1,
         HostInputs {
             viewport: DEFAULT_VIEWPORT,
@@ -94,7 +99,7 @@ module:
     engine.open("/").unwrap();
     let mut snapshot = Snapshot::default();
     present(&mut engine, &mut snapshot);
-    (plan, engine, snapshot)
+    (engine, snapshot)
 }
 
 fn present(engine: &mut CoreEngine, snapshot: &mut Snapshot) {
@@ -425,4 +430,122 @@ component App:
         engine.publish_module_value(cap, 3, Value::str("retired")),
         Verdict::Accepted
     );
+}
+
+#[test]
+fn words_keeps_the_draft_until_the_observation_includes_the_write() {
+    use exact_engine_api::{CallFailure, CallFailureKind};
+
+    let guide = include_str!("../../../docs/site/pages/platforms/macos.md")
+        .split_once("## Keep a rename visible")
+        .unwrap()
+        .1;
+    let block = |info| {
+        guide
+            .split_once(info)
+            .unwrap()
+            .1
+            .split_once("```")
+            .unwrap()
+            .0
+    };
+    let app = tempfile::tempdir().unwrap();
+    let root = app.path();
+    let module = root.join("modules/words");
+    fs::create_dir_all(&module).unwrap();
+    fs::write(
+        root.join("app.json"),
+        r#"{"app":{"id":"sample.words","name":"Words"},"packages":["local/words"]}"#,
+    )
+    .unwrap();
+    fs::write(
+        module.join("module.contract"),
+        block("```text modules/words/module.contract\n"),
+    )
+    .unwrap();
+    let source = root.join("app.contract");
+    fs::write(&source, block("```contract app.contract\n")).unwrap();
+
+    let plan = contract::compile_path(&source).unwrap();
+    for order in ["reply", "observation", "skip", "refuse", "edit"] {
+        let (mut engine, _) = boot_plan(&plan);
+        let stream = engine.take_calls().remove(0).capability;
+        let observe = |engine: &mut CoreEngine, sequence, revision, word: &str| {
+            let page = Value::record(vec![
+                Value::Number(revision),
+                Value::list(vec![Value::str(word)]),
+            ]);
+            assert_eq!(
+                engine.publish_module_value(&stream, sequence, page),
+                Verdict::Accepted
+            );
+        };
+        let expect = |engine: &mut CoreEngine, name: &str| {
+            let node = find(engine, "name");
+            assert_eq!(
+                engine.sync(Question::Text { node }).unwrap(),
+                Answered::Texts(vec![name.into()]),
+                "{order}"
+            );
+            assert!(engine.take_calls().is_empty());
+        };
+        observe(&mut engine, 1, 40., "oak");
+        expect(&mut engine, "oak");
+        let input = find(&mut engine, "word");
+        let save = find(&mut engine, "save");
+        let edit = |engine: &mut CoreEngine, text: &str| {
+            assert_eq!(
+                engine.post(Event::Text {
+                    node: input,
+                    text: text.into()
+                }),
+                Verdict::Queued
+            );
+            assert_eq!(engine.run(), Verdict::Accepted);
+        };
+        edit(&mut engine, "elm");
+        assert_eq!(engine.post(Event::Press { node: save }), Verdict::Queued);
+        assert_eq!(engine.run(), Verdict::Accepted);
+        let write = engine.take_calls().remove(0);
+        assert_eq!(
+            Value::from_bytes(&write.args).unwrap(),
+            Value::list(vec![Value::record(vec![Value::str("elm")])])
+        );
+        // The stored spelling differs so a draft left on screen cannot pass.
+        expect(&mut engine, "elm");
+        if order == "observation" {
+            observe(&mut engine, 2, 41., "Elm");
+            expect(&mut engine, "elm");
+        }
+        if order == "edit" {
+            edit(&mut engine, "ash");
+        }
+        let reply = if order == "refuse" {
+            Err(CallFailure::new(CallFailureKind::Unavailable, "refused"))
+        } else {
+            Ok(Value::Number(41.).to_bytes())
+        };
+        assert_eq!(
+            engine.deliver(&write.capability, Reply::Called(reply)),
+            Verdict::Accepted
+        );
+        match order {
+            "observation" => expect(&mut engine, "Elm"),
+            "refuse" => {
+                expect(&mut engine, "elm");
+                find(&mut engine, "error");
+            }
+            _ => {
+                let edited = order == "edit";
+                expect(&mut engine, if edited { "ash" } else { "elm" });
+                observe(
+                    &mut engine,
+                    2,
+                    if order == "skip" { 42. } else { 41. },
+                    "Elm",
+                );
+                expect(&mut engine, if edited { "ash" } else { "Elm" });
+            }
+        }
+    }
 }

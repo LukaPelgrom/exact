@@ -10,8 +10,8 @@ mod surfaces;
 mod system;
 
 /// Every probe and every seed, when no filter is set.
-pub const PROBE_COUNT: usize = 16;
-pub const SEED_COUNT: usize = 80;
+pub const PROBE_COUNT: usize = 17;
+pub const SEED_COUNT: usize = 88;
 
 const FILTER: &str = "EXACT_BETAPKG_APPLE_PROBES";
 
@@ -37,7 +37,7 @@ fn filter() -> Option<Vec<String>> {
     Some(names)
 }
 
-/// Every probe, unconditionally (the daily qualification entry point runs all 16).
+/// Every probe, unconditionally.
 pub fn all_probes() -> Vec<&'static Probe> {
     [identity::PROBES, surfaces::PROBES, system::PROBES]
         .into_iter()

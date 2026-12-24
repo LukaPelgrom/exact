@@ -141,6 +141,16 @@ pub fn hour_cycle(extension: &str) -> Option<&str> {
     None
 }
 
+/// Literal and computed `setLocale` arguments share this bound and tag shape.
+/// The empty string restores the host language.
+pub fn valid_preference(tag: &str) -> bool {
+    tag.is_empty()
+        || (tag.len() <= 64
+            && tag
+                .split('-')
+                .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_alphanumeric())))
+}
+
 /// The hour cycle `tag`'s Unicode extension forces (`en-US-u-hc-h23`).
 fn tag_hour_cycle(tag: &str) -> Option<&str> {
     hour_cycle(tag.find("-u-").map_or("", |at| &tag[at + 3..]))

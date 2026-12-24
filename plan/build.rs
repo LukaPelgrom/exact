@@ -62,6 +62,8 @@ struct Table {
     refusal_extension: bool,
     #[serde(default)]
     timer_extension: bool,
+    #[serde(default)]
+    default_extension: bool,
     fields: Vec<Field>,
 }
 
@@ -337,7 +339,8 @@ fn validate(schema: &Schema) {
                 + usize::from(t.paginated_extension)
                 + usize::from(t.failure_extension)
                 + usize::from(t.refusal_extension)
-                + usize::from(t.timer_extension),
+                + usize::from(t.timer_extension)
+                + usize::from(t.default_extension),
             usize::from(i > base_len),
             "list_maxima is the only extension in the base decoder"
         );
@@ -491,41 +494,14 @@ fn validate(schema: &Schema) {
     assert!(schema.stdlib.len() <= 255, "format: stdlib exceeds u8");
 }
 
-#[path = "src/code_links.rs"]
-#[allow(dead_code)] // The engine reads the rest.
-mod code_links;
-
-fn code_selection() -> (bool, bool) {
-    println!("cargo:rerun-if-env-changed=EXACT_ORIGIN_CODE");
-    println!("cargo:rerun-if-env-changed=EXACT_CORE_LINKS");
-    println!("cargo:rerun-if-changed=src/code_links.rs");
-    if let Ok(storage) = std::env::var("EXACT_ORIGIN_CODE") {
-        return (
-            match storage.as_str() {
-                "flat" => true,
-                "paged" => false,
-                _ => panic!("regenerate the origin archive with flat or paged code"),
-            },
-            true,
-        );
-    }
-    let Some(path) = std::env::var_os("EXACT_CORE_LINKS") else {
-        return (false, true);
-    };
-    let path = Path::new(&path);
-    println!("cargo:rerun-if-changed={}", path.display());
-    let links = std::fs::read_to_string(path).expect("read the generated core links");
-    (
-        links.starts_with(code_links::header(false)),
-        !links.ends_with(code_links::NO_URL),
-    )
-}
+#[path = "build/product.rs"]
+mod product;
 
 fn main() {
     println!("cargo:rustc-check-cfg=cfg(exact_literal_timers)");
     println!("cargo:rustc-check-cfg=cfg(exact_flat_code)");
     println!("cargo:rustc-check-cfg=cfg(exact_text_root)");
-    let (flat, url) = code_selection();
+    let (flat, url, field_defaults) = product::selected(".");
     if flat {
         println!("cargo:rustc-cfg=exact_flat_code");
     }
@@ -544,6 +520,17 @@ fn main() {
     if std::env::var_os("CARGO_CFG_EXACT_LITERAL_TIMERS").is_some() {
         schema.tables.retain(|t| !t.timer_extension);
     }
+    // Leave the row type available to shared callers even in a product with no reader.
+    let unlinked = if field_defaults {
+        None
+    } else {
+        let index = schema
+            .tables
+            .iter()
+            .position(|t| t.default_extension)
+            .unwrap();
+        Some(schema.tables.remove(index))
+    };
     validate(&schema);
     collection::generate(&schema);
     // Only format declarations define compatibility: discard keys beginning
@@ -553,6 +540,7 @@ fn main() {
         .as_array()
         .expect("format declares tables")
         .iter()
+        .take(schema.tables.last().unwrap().wire_id + 1)
         .map(|t| format_digest::table_digest(t, &value["opcodes"]))
         .collect();
 
@@ -846,7 +834,7 @@ fn main() {
     rows(&mut w);
 
     // ---- ids, ranges, rows ------------------------------------------------
-    for t in &schema.tables {
+    for t in schema.tables.iter().chain(&unlinked) {
         let p = pascal(&t.name);
         let _ = writeln!(w, "/// Validated row index into `{}`.", t.name);
         let _ = writeln!(

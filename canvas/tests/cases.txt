@@ -912,3 +912,250 @@ beginPath()
 rect(1, 1, 4, 4)
 setLineDash([])
 stroke()
+
+## color-mix() reads back in the space it mixes in
+fillStyle = "color-mix(in srgb, red, blue)"
+? fillStyle => color(srgb 0.5 0 0.5)
+strokeStyle = "COLOR-MIX(IN sRGB ,RED 25% , Blue)"
+? strokeStyle => color(srgb 0.25 0 0.75)
+shadowColor = "color-mix(in srgb, 20% rgb(255, 0, 0), #00f)"
+? shadowColor => color(srgb 0.2 0 0.8)
+fillStyle = "color-mix(oklab(0.5 0.1 0.2), oklab(0.7 0.2 -0.1))"
+? fillStyle => oklab(0.6 0.15 0.05)
+fillStyle = "color-mix(in lab, lab(50 10 20), lab(70 -10 -20))"
+? fillStyle => lab(60 0 0)
+fillStyle = "color-mix(in lch, oklch(0.5 0 none), lch(50 10 20) 100%)"
+? fillStyle => lch(50 10 20)
+fillStyle = "color-mix(in xyz, color(xyz 0.1 0.2 0.3), color(xyz-d65 0.3 0.2 0.1))"
+? fillStyle => color(xyz-d65 0.2 0.2 0.2)
+fillStyle = "color-mix(in rec2020, color(rec2020 1 0 0) 25%, color(rec2020 0 1 0))"
+? fillStyle => color(rec2020 0.25 0.75 0)
+fillStyle = "color(display-p3-linear 1 0.5 0)"
+? fillStyle => color(display-p3-linear 1 0.5 0)
+fillStyle = "color-mix(in display-p3-linear, color(display-p3-linear 1 0 0), color(display-p3-linear 0 0 1))"
+? fillStyle => color(display-p3-linear 0.5 0 0.5)
+
+## color-mix() in hsl and hwb reads back as sRGB
+fillStyle = "color-mix(in hsl, red, blue)"
+? fillStyle => color(srgb 1 0 1)
+fillStyle = "color-mix(in hsl longer hue, red, blue)"
+? fillStyle => color(srgb 0 1 0)
+fillStyle = "color-mix(in hwb, hwb(120deg 10% 20%), hwb(30deg 30% 40%))"
+? fillStyle => color(srgb 0.575 0.7 0.2)
+fillStyle = "color-mix(in hsl, color-mix(in hsl, red, blue), blue)"
+? fillStyle => color(srgb 0.5 0 1)
+
+## color-mix() percentages share out the mix, and a sum under 100% its alpha
+fillStyle = "color-mix(in srgb, red 20%, blue 20%)"
+? fillStyle => color(srgb 0.5 0 0.5 / 0.4)
+fillStyle = "color-mix(in srgb, red 80%, blue 80%)"
+? fillStyle => color(srgb 0.5 0 0.5)
+fillStyle = "color-mix(in srgb, red 0%, blue 0%)"
+? fillStyle => color(srgb 0.5 0 0.5 / 0)
+fillStyle = "color-mix(in srgb, red, blue 100%)"
+? fillStyle => color(srgb 0 0 1)
+fillStyle = "color-mix(in srgb, 20%red, 30%rgb(0 0 255))"
+? fillStyle => color(srgb 0.4 0 0.6 / 0.5)
+
+## color-mix() goes round the hue as its method says
+fillStyle = "color-mix(in oklch, oklch(0.5 0.1 350), oklch(0.7 0.2 20))"
+? fillStyle => oklch(0.6 0.15 5)
+fillStyle = "color-mix(in oklch shorter hue, oklch(0.5 0.1 30), oklch(0.7 0.2 90))"
+? fillStyle => oklch(0.6 0.15 60)
+fillStyle = "color-mix(in oklch longer hue, oklch(0.5 0.1 30), oklch(0.7 0.2 90))"
+? fillStyle => oklch(0.6 0.15 240)
+fillStyle = "color-mix(in oklch increasing hue, oklch(0.5 0.1 90), oklch(0.7 0.2 30))"
+? fillStyle => oklch(0.6 0.15 240)
+fillStyle = "color-mix(in oklch decreasing hue, oklch(0.5 0.1 30), oklch(0.7 0.2 90))"
+? fillStyle => oklch(0.6 0.15 240)
+fillStyle = "color-mix(in hsl longer hue, hsl(none 100% 50%), hsl(none 100% 50%))"
+? fillStyle => #ff0000
+
+## a nested gray keeps its written hue
+fillStyle = "color-mix(in hsl, hsl(from red 120 0% 50%), red)"
+? fillStyle => color(srgb 0.75 0.75 0.25)
+strokeStyle = "hsl(from color-mix(in hsl, hsl(90 0% 50%), hsl(150 0% 50%)) h 100% l)"
+? strokeStyle => color(srgb 0 1 0)
+shadowColor = "hwb(from hwb(from red 120 50% 50%) h 0% 0%)"
+? shadowColor => color(srgb 0 1 0)
+
+## color-mix() premultiplies, and a missing component takes the other colour's
+fillStyle = "color-mix(in srgb, rgb(255 0 0 / 0.5), blue)"
+? fillStyle => color(srgb 0.333333 0 0.666667 / 0.75)
+fillStyle = "color-mix(in srgb, currentColor 20%, transparent)"
+? fillStyle => color(srgb 0 0 0 / 0.2)
+fillStyle = "color-mix(in srgb, transparent, transparent)"
+? fillStyle => color(srgb 0 0 0 / 0)
+fillStyle = "color-mix(in srgb, rgb(255 0 0 / none), blue)"
+? fillStyle => color(srgb 0.5 0 0.5)
+fillStyle = "color-mix(in srgb, rgb(255 0 0 / none), rgb(0 0 255 / none))"
+? fillStyle => color(srgb 0.5 0 0.5 / none)
+fillStyle = "color-mix(in oklch, oklch(0.5 0.1 none), oklch(0.7 0.2 90))"
+? fillStyle => oklch(0.6 0.15 90)
+fillStyle = "color-mix(in oklch, oklch(0.5 0.1 none), oklch(0.7 0.2 none))"
+? fillStyle => oklch(0.6 0.15 none)
+fillStyle = "color-mix(in hsl, color(srgb 0.5 0.5 0.5), blue)"
+? fillStyle => color(srgb 0.25 0.25 0.75)
+fillStyle = "color-mix(in hsl, white, black)"
+? fillStyle => #808080
+fillStyle = "color-mix(in hsl, rgb(9 9 9 / 0.5), gray)"
+? fillStyle => hsl(none 0% 34.6405% / 0.75)
+
+## a relative colour names its origin's channels
+fillStyle = "rgb(from red r g b / 50%)"
+? fillStyle => color(srgb 1 0 0 / 0.5)
+strokeStyle = "RGB(FROM #123456 B G R)"
+? strokeStyle => color(srgb 0.337255 0.203922 0.0705882)
+shadowColor = "rgba(from rgb(1 2 3 / 0.4) 20% 51 r/alpha)"
+? shadowColor => color(srgb 0.2 0.2 0.00392157 / 0.4)
+fillStyle = "rgb(from rgb(1.6 2 3 / 0.3333) r g b)"
+? fillStyle => color(srgb 0.00627451 0.00784314 0.0117647 / 0.3333)
+fillStyle = "hsl(from red 120deg s l)"
+? fillStyle => color(srgb 0 1 0)
+fillStyle = "hwb(from red h 20% 30%)"
+? fillStyle => color(srgb 0.7 0.2 0.2)
+fillStyle = "lab(from lab(50 10 20) 150 b a / none)"
+? fillStyle => lab(100 20 10 / none)
+fillStyle = "lch(from lch(50 40 30) l c 450)"
+? fillStyle => lch(50 40 90)
+fillStyle = "oklab(from oklch(none 0.1 30) l a b)"
+? fillStyle => oklab(none 0.0866025 0.05)
+fillStyle = "oklch(from oklab(0.5 0.1 0.1) l c h / 0.3)"
+? fillStyle => oklch(0.5 0.141421 45 / 0.3)
+fillStyle = "color(from color(xyz 0.1 0.2 0.3) xyz z y x)"
+? fillStyle => color(xyz-d65 0.3 0.2 0.1)
+fillStyle = "color(from red srgb 50% g b)"
+? fillStyle => color(srgb 0.5 0 0)
+fillStyle = "rgb(from currentcolor r g 255)"
+? fillStyle => color(srgb 0 0 1)
+fillStyle = "rgb(from color-mix(in srgb, red, blue) r g b)"
+? fillStyle => color(srgb 0.5 0 0.5)
+fillStyle = "color-mix(in srgb, rgb(from rgb(from red r g b) b g r), lime)"
+? fillStyle => color(srgb 0 0.5 0.5)
+
+## color-mix() and relative colours compute calc(), min(), max() and clamp()
+fillStyle = "color-mix(in srgb, red calc(10% + 10%), blue)"
+? fillStyle => color(srgb 0.2 0 0.8)
+fillStyle = "color-mix(in srgb, min(20%, 40%) red, rgb(0 0 calc(255)))"
+? fillStyle => color(srgb 0.2 0 0.8)
+fillStyle = "color-mix(in srgb, red calc(150%), blue)"
+? fillStyle => color(srgb 1 0 0)
+fillStyle = "oklch(from oklch(0.5 0.1 120) calc(l * 1.2) c calc(h - 60))"
+? fillStyle => oklch(0.6 0.1 60)
+fillStyle = "lab(from lab(50 10 30 / 0.5) calc(l / 2) a b / calc(alpha / 2))"
+? fillStyle => lab(25 10 30 / 0.25)
+fillStyle = "rgb(from red min(r, 51) calc(20%) CALC(G + 51))"
+? fillStyle => color(srgb 0.2 0.2 0.2)
+fillStyle = "hsl(from red calc(h + 120) s calc(25%))"
+? fillStyle => color(srgb 0 0.5 0)
+fillStyle = "lch(from lch(50 none none) l calc(c + 10) calc(h + 30))"
+? fillStyle => lch(50 10 30)
+fillStyle = "color-mix(in srgb, red calc(20), blue)"
+fillStyle = "color-mix(in srgb, red calc(10%) calc(10%), blue)"
+fillStyle = "rgb(from red calc(r + 10%) g b)"
+fillStyle = "rgb(from red calc(x) g b)"
+fillStyle = "rgb(from red calc(r + none) g b)"
+fillStyle = "hsl(from red calc(h + 120deg) s l)"
+? fillStyle => lch(50 10 30)
+
+## color-mix() and relative colours convert between spaces
+g = createLinearGradient(0, 0, 1, 1)
+g.addColorStop(0, "color-mix(red, blue)")
+g.addColorStop(0, "color-mix(in lab, red 30%, lime)")
+g.addColorStop(0, "color-mix(in lch longer hue, orange, blue)")
+g.addColorStop(0, "color-mix(in oklch, white, blue)")
+g.addColorStop(0, "color-mix(in srgb-linear, orange, blue)")
+g.addColorStop(0, "color-mix(in display-p3, orange, blue)")
+g.addColorStop(0, "color-mix(in display-p3-linear, orange, blue)")
+g.addColorStop(0, "color-mix(in a98-rgb, orange, blue)")
+g.addColorStop(0, "color-mix(in prophoto-rgb, orange, blue)")
+g.addColorStop(0, "color-mix(in rec2020, orange, blue)")
+g.addColorStop(0, "color-mix(in xyz, orange, blue)")
+g.addColorStop(0, "color-mix(in xyz-d50, orange, blue)")
+g.addColorStop(0, "oklch(from orange calc(l * 0.7) c h)")
+g.addColorStop(0, "hsl(from lab(50 40 30) calc(h + 90) s l)")
+g.addColorStop(0, "color-mix(in srgb, red 20%, blue 20%)")
+g.addColorStop(0, "color-mix(in hsl, white, black)")
+g.addColorStop(0, "hsl(from white h s l / 0.25)")
+g.addColorStop(0, "rgb(from red 300 g -10)")
+g.addColorStop(0, "hsl(from red h 150% l)")
+
+## a relative rgb(), hsl() or hwb() keeps what lies outside sRGB
+fillStyle = "rgb(from red 300 g -10)"
+? fillStyle => color(srgb 1.17647 0 -0.0392157)
+fillStyle = "hsl(from red h 150% l)"
+? fillStyle => color(srgb 1.25 -0.25 -0.25)
+fillStyle = "hsl(from red h s -20%)"
+? fillStyle => color(srgb -0.4 0 0)
+fillStyle = "hwb(from red h 0 -50%)"
+? fillStyle => color(srgb 1.5 0 0)
+
+## derived colours bound large channels before conversion
+fillStyle = "color-mix(in srgb, color(srgb 1e200 0 0), blue)"
+? fillStyle => color(srgb 1.70141e+38 0 0.5)
+strokeStyle = "rgb(from red 1e39 0 0)"
+? strokeStyle => color(srgb 1.33444e+36 0 0)
+shadowColor = "hsl(from red 1e308turn s l)"
+? shadowColor => color(srgb 1 0 0)
+
+## a relative colour with a missing component is 8-bit while opaque
+fillStyle = "rgb(from red 20.4 none b)"
+? fillStyle => #140000
+fillStyle = "rgb(from red none g b / 0.5)"
+? fillStyle => color(srgb none 0 0 / 0.5)
+fillStyle = "hsl(from red h none l)"
+? fillStyle => #808080
+fillStyle = "hsl(from white h s l / 0.25)"
+? fillStyle => hsl(none 0% 100% / 0.25)
+fillStyle = "hwb(from red calc(h - 330) 20% 30% / none)"
+? fillStyle => hwb(30 20% 30% / none)
+fillStyle = "color(from red srgb none g b)"
+? fillStyle => color(srgb none 0 0)
+fillStyle = "color-mix(in hsl, hsl(from red none s l), blue)"
+? fillStyle => color(srgb 0 0 1)
+
+## a malformed color-mix() or relative colour is ignored
+g = createLinearGradient(0, 0, 1, 1)
+g.addColorStop(0, "color-mix(in srgb, red, blue)")
+g.addColorStop(0, "rgb(from red b g r)")
+g.addColorStop(0, "color-mix(in srgb, red)") ! SyntaxError
+fillStyle = "#123456"
+fillStyle = "color-mix()"
+fillStyle = "color-mix (in srgb, red, blue)"
+fillStyle = "color-mix(in srgb red, blue)"
+fillStyle = "color-mix(in cmyk, red, blue)"
+fillStyle = "color-mix(in rec2100-pq, red, blue)"
+fillStyle = "color-mix(in srgb longer hue, red, blue)"
+fillStyle = "color-mix(in hsl longer, red, blue)"
+fillStyle = "color-mix(in srgb, red, blue,)"
+fillStyle = "color-mix(in srgb, red, blue))"
+fillStyle = "color-mix(in srgb, (red), blue)"
+fillStyle = "color-mix(in srgb, red 101%, blue)"
+fillStyle = "color-mix(in srgb, red -1%, blue)"
+fillStyle = "color-mix(in srgb, red 20, blue)"
+fillStyle = "color-mix(in srgb, 20%, blue)"
+fillStyle = "color-mix(in srgb, red, blue)"
+fillStyle = "color-mix(in srgb, red 20% 20%, blue)"
+fillStyle = "color-mix(in srgb, color(rec2100-pq 1 0 0), blue)"
+fillStyle = "rgb(from red)"
+fillStyle = "rgb(from red r g)"
+fillStyle = "rgb(from red r g b r)"
+fillStyle = "rgb(from red r, g, b)"
+fillStyle = "rgb(from red h g b)"
+fillStyle = "rgb(from red 90deg g b)"
+fillStyle = "rgb(from red r g b /)"
+fillStyle = "rgb(from notacolor r g b)"
+fillStyle = "hsl(from red 30% s l)"
+fillStyle = "oklch(from red l c 30%)"
+fillStyle = "color(from red r g b)"
+fillStyle = "color(from red hsl r g b)"
+fillStyle = "color(from red xyz r g b)"
+? fillStyle => #123456
+
+## derived colours keep Display P3 bytes (display-p3)
+g = createLinearGradient(0, 0, 1, 1)
+g.addColorStop(0, "color-mix(in display-p3, color(display-p3 1 0 0), color(display-p3 0 1 0))")
+g.addColorStop(0, "color(from color(display-p3 1 0.2 0) display-p3 g r b / 0.5)")
+g.addColorStop(0, "color-mix(in oklab, color(display-p3 0 1 0), orange)")
+g.addColorStop(0, "hsl(from white h s 50% / 0.5)")
+g.addColorStop(0, "rgb(from red g r b)")

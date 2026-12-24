@@ -17,6 +17,21 @@ pub fn read(app: &Path) -> Result<Vec<TestDecl>, String> {
         .map_err(|e| format!("app.test.contract: {e}"))
 }
 
+fn require_handler(input: &Input, handler: &Handler) -> Result<(), String> {
+    if matches!(
+        input,
+        Input::Press { .. }
+            | Input::Type { .. }
+            | Input::Paste { .. }
+            | Input::Key { .. }
+            | Input::Enter { .. }
+    ) && !matches!(handler, Handler::Action { .. })
+    {
+        return Err(format!("{input} did not run its input handler"));
+    }
+    Ok(())
+}
+
 pub fn check(
     test: &TestDecl,
     app: TestApp<'_>,
@@ -41,16 +56,7 @@ pub fn check(
             // A tap with no handler can otherwise satisfy a negative request assertion.
             if requests {
                 for turn in &turns {
-                    if matches!(
-                        turn.input,
-                        Input::Press { .. }
-                            | Input::Type { .. }
-                            | Input::Paste { .. }
-                            | Input::Enter { .. }
-                    ) && !matches!(turn.handler, Handler::Action { .. })
-                    {
-                        return Err(format!("{} did not run its input handler", turn.input));
-                    }
+                    require_handler(&turn.input, &turn.handler)?;
                 }
             }
             let Some(Input::Open { url }) = turns.first().map(|turn| &turn.input) else {

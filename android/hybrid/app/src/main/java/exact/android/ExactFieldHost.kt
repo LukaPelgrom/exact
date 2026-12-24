@@ -124,15 +124,21 @@ internal class ExactFieldHost(
             }
         }
 
+        private fun outsideViewport(event: MotionEvent): Boolean {
+            val clip = viewportClip ?: return false
+            return event.x < clip.left || event.x >= clip.right || event.y < clip.top || event.y >= clip.bottom
+        }
+
         override fun dispatchTouchEvent(event: MotionEvent): Boolean {
             if (event.actionMasked == MotionEvent.ACTION_DOWN) {
-                val clip = viewportClip
-                if (clip != null && (event.x < clip.left || event.x >= clip.right ||
-                        event.y < clip.top || event.y >= clip.bottom)
-                ) return false
-                if (binding?.acceptDown(event) == false) return false
+                if (outsideViewport(event) || binding?.acceptDown(event) == false) return false
             }
             return super.dispatchTouchEvent(event)
+        }
+
+        override fun dispatchGenericMotionEvent(event: MotionEvent): Boolean {
+            if (event.actionMasked == MotionEvent.ACTION_SCROLL && outsideViewport(event)) return false
+            return super.dispatchGenericMotionEvent(event)
         }
 
         private var connection: FieldConnection? = null
@@ -190,9 +196,9 @@ internal class ExactFieldHost(
             return next
         }
 
-        // Connections share the editable. Even a replaced connection can finish its
-        // composing span, but only the current connection controls the batch.
+        // Old connections can finish the shared span. Only the current one controls the batch.
         private fun changed() {
+            if (FIELD_LENGTH) finishLength()
             if (!inImeBatchEdit) onCompositionChanged?.invoke()
         }
 
@@ -688,6 +694,12 @@ internal class ExactFieldHost(
         val id = binding.id
         val edit = binding.view
         edit.binding = binding
+        if (CANVAS_SCROLL && rootLayout is FieldScrollLayout && canvasView != null) {
+            // The canvas draws editors inside scroll ports.
+            edit.setOnScrollChangeListener { _, _, _, _, _ ->
+                if (edit.drawInPort) canvasView.invalidate()
+            }
+        }
         edit.onCompositionChanged = {
             if (!isComposing(edit)) {
                 binding.deferredInputTypeHints?.let { deferred ->
@@ -710,6 +722,7 @@ internal class ExactFieldHost(
             val target = scene.nodes[id]
             if (!hasFocus) {
                 focus = null
+                if (FIELD_LENGTH) edit.commitComposition()
                 if (binding.changeOnlyMode && binding.changeDraftDirty) {
                     flushChangeDraft(id, binding)
                 } else if (target != null && !target.inert && !target.isDisabled && !target.isReadonlyField) {
@@ -816,6 +829,7 @@ internal class ExactFieldHost(
     @JvmName("flushChangeDraft")
     internal fun flushChangeDraft(id: Int, binding: FieldBinding) {
         val target = scene.nodes[id] ?: return
+        if (FIELD_LENGTH) binding.view.commitComposition()
         val value = binding.view.text?.toString() ?: ""
         binding.changeDraftDirty = false
         if (value == binding.changeDraftOriginal || target.isDisabled || target.isReadonlyField) {
@@ -832,7 +846,7 @@ internal class ExactFieldHost(
 
     private fun commitAndSubmit(id: Int, binding: FieldBinding, target: SceneNode) {
         val edit = binding.view
-        edit.clearComposingText()
+        if (FIELD_LENGTH) edit.commitComposition() else edit.clearComposingText()
         val live = edit.text?.toString() ?: ""
         val needsFlush = if (binding.changeOnlyMode) {
             binding.changeDraftDirty && live != binding.changeDraftOriginal
@@ -884,6 +898,7 @@ internal class ExactFieldHost(
         }
         if (!edit.backPreview) edit.clipBounds = edit.viewportClip
         if (binding.leftPx != lPx || binding.topPx != tPx || binding.widthPx != wPx || binding.heightPx != hPx) {
+            val resized = binding.widthPx != wPx || binding.heightPx != hPx
             binding.leftPx = lPx
             binding.topPx = tPx
             binding.widthPx = wPx
@@ -894,7 +909,8 @@ internal class ExactFieldHost(
             lp.height = hPx
             lp.leftMargin = lPx
             lp.topMargin = tPx
-            binding.view.layoutParams = lp
+            // Measuring an editor scrolls its text back to the caret. A move alone does not need it.
+            if (resized || edit.parent !== rootLayout) edit.layoutParams = lp else rootLayout.requestLayout()
         }
     }
 
@@ -1066,7 +1082,7 @@ internal class ExactFieldHost(
                 edit.setPadding(padH, 0, padH, 0)
             }
         }
-
+        if (FIELD_LENGTH) binding.syncLength(node.fieldHints)
         if (forceApply || binding.isDisabled != disabled) {
             binding.isDisabled = disabled
             edit.isEnabled = !disabled

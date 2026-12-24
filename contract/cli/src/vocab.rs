@@ -856,7 +856,7 @@ fn command_text(name: &str) -> String {
         "requestFullscreen" => ". On the web, call `requestFullscreen(id)` from a press. Bind `fullscreenchange` on that element to receive a boolean on entry and exit.",
         "exitFullscreen" => ". `exitFullscreen()` leaves full screen for the web app's element or the macOS window.",
         "setWindowOpacity" => "; `setWindowOpacity(opacity)` draws the session's window at that opacity, 0 (unseen, still key and still hearing keys) to 1, as `BrowserWindow.setOpacity`: what an app's own quit hold does before it quits. The Mac's; iOS, Linux, Windows and the web refuse it in the journal (LLP 1069.010)",
-        "setLocale" => ". All five `exact check` targets reject `setLocale` for switching languages at runtime. On iOS, Android, macOS and Linux, `t` uses the host's locale at launch",
+        "setLocale" => ". On macOS, choose the language for this session or pass an empty string to follow the system again. On other targets, omit `setLocale` and let the host choose",
         "hideWindow" => "; `hideWindow()` puts the session's window away and keeps the app running, as the person's ⌘W does under `host.macos.window.keepRunning` or while a status item is placed, and as `BrowserWindow.hide`: `exactPage().visibilityState` reads `hidden` and `persisted` `true`, and bare `focus()`, a Dock click or the status item's own press shows it again as a restore (`restores`). For the menu-bar utility whose window goes once its work is done; `close()` still closes and ends the app. The Mac's, refused in the journal where the app would not keep running (no `keepRunning`, no status item placed, a `navigate-new` app); iOS, Linux, Windows, Android and the web refuse it in the journal (LLP 1133.025 D4)",
         "setRootFontSize" => "; `setRootFontSize(px)` sets CSS's `:root { font-size }`, the size every `rem` follows (px above 0), over the host's own; `setRootFontSize(\"125%\")` sets a percentage of the host's size that keeps following it (Dynamic Type, the browser's setting); `setRootFontSize(\"medium\")` hands it back (LLP 1069.000 D3, LLP 1121 D6)",
         _ => frames::command(name).unwrap_or(""),
@@ -938,9 +938,10 @@ const APPEARANCE: &str = "Explicit none on a header or root tablist keeps the au
 fn only_on(name: &str) -> Option<&'static str> {
     if name == "atoms" || name == "atomFaces" {
         return Some(
-            "a `text` or `textarea` with `markup=\"markdown\"`. No host accepts `atomFaces`. \
-             iOS, macOS and Android accept `atoms` but show the source without pills. \
-             The Windows preview accepts `atoms` only on display text. Linux and the web refuse `atoms`.",
+            "a web `textarea`. Use `atoms=\"mention\"` with `atom mention prefix=\"@\" role=\"none\"` \
+             to read the label inline. A prefix token needs a matching `atomFaces` entry and trailing whitespace. \
+             Omit `markup` for literal text. Link atoms require `markup=\"markdown\"`. \
+             Native targets refuse `atoms` and `atomFaces`.",
         );
     }
     if name == "paragraphDirs" {

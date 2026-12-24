@@ -1,0 +1,12 @@
+check = "cargo test -p exact-toolchain --test archive packs_keep_complete_records_and_shared_parts -- --exact --ignored"
+measured_ms = 1959
+budget_ms = 4000
+readings_ms = [1754, 1665, 1741, 1959, 1715]
+
+gate = true
+
+package = "exact-toolchain"
+
+paths = ["toolchain", "modules/AUTHORING.md"]
+
+reason = "The packer's own suite: complete records, shared parts, retention, host linkage and signatures, and the refusal of incomplete inputs."

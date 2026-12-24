@@ -26,6 +26,7 @@
 
 mod atoms;
 mod block;
+mod block_move;
 mod edit;
 mod inline;
 mod offsets;
@@ -42,6 +43,7 @@ pub use block::{
     continues_table, has_fence_marker, has_table_rule, heading, heading_bytes, is_blank_line,
     source_lines, starts_list_item, starts_marked_block, SourceLine,
 };
+pub use block_move::BlockMove;
 pub use edit::{edit, Command, Edit};
 pub use pieces::{pieces, pieces_with, spoken, AtomPiece, Piece, Role};
 pub use reply::{reply_runs, ReplyRun};

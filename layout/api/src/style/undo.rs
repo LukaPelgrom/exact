@@ -699,6 +699,24 @@ impl SimpleTree {
     ) -> StyleChangeKind {
         self.set_shared_style_inner(k, style, prev_frag_size, Some(&mut |a| crossed.push(a)))
     }
+    /// What the tree holds of `k`'s own style must not depend on the pixels of its size.
+    #[cfg(debug_assertions)]
+    fn assert_same_summary(&self, k: NodeKey, next: &BoxStyle) {
+        let node = self.node(k);
+        let summary = |s: &BoxStyle| {
+            let deps = s.dependencies(&self.calc);
+            let mut hints = Self::style_hints(s, &self.calc, &deps);
+            hints.node_flags = Self::compute_node_flags(s, &node.text_style, &self.calc, &deps);
+            let refusal = s.admission(&node.text_style, node.text_class());
+            (deps, hints, refusal, excuses(s), s.has_flex_item_keywords())
+        };
+        #[cfg(test)]
+        let scans = self.calc.box_scans.get();
+        assert_eq!(summary(&node.style), summary(next));
+        #[cfg(test)]
+        self.calc.box_scans.set(scans);
+    }
+
     pub(crate) fn set_shared_style_inner(
         &mut self,
         k: NodeKey,
@@ -708,6 +726,23 @@ impl SimpleTree {
     ) -> StyleChangeKind {
         let style = computed(style);
         let local = crossed.is_some();
+        let resized = self.style(k).same_but_for_pixels(&style);
+        // Where a flex basis stands in for a pixel height, `notify_block_reader` has more to do.
+        if resized
+            && (style.flex_basis == LengthValue::Auto || !style.size[1].is_nonneg_finite_px())
+        {
+            #[cfg(debug_assertions)]
+            self.assert_same_summary(k, &style);
+            let turn = self.turn;
+            let node = self.node_mut(k);
+            node.style = style;
+            node.style_epoch = turn;
+            self.touch_mode(k, local);
+            if let Some(p) = self.parent(k).filter(|_| local) {
+                self.touch_local(p);
+            }
+            return StyleChangeKind::AffectsParent;
+        }
         let readers = self.height_readers(k);
         let excused = excuses(self.style(k));
         let kept = local && (0..2).any(|i| excused[i] && !excuses(&style)[i]);
@@ -733,7 +768,6 @@ impl SimpleTree {
                 }
             }
         }
-        let resized = old == new && self.style(k).same_but_for_pixels(&style);
         let old_h = Self::style_hints(self.style(k), &self.calc, &old);
         let new_h =
             cached_meta.map_or_else(|| Self::style_hints(&style, &self.calc, &new), |m| m.1);

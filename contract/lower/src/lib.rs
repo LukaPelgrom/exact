@@ -72,6 +72,7 @@ mod font_axes;
 mod fonts;
 pub mod formats;
 mod frames;
+mod gesture_handlers;
 mod grouped;
 mod handlers;
 mod headings;
@@ -248,6 +249,7 @@ pub(crate) struct Lowerer<'a> {
     pub b: PlanBuilder,
     window_margin_themes: std::cell::OnceCell<Vec<exact_kernel_style::style::theme::Table>>,
     margin_values: &'a BTreeMap<Span, (Span, Box<str>)>,
+    field_defaults: Option<&'a contract_syntax::FieldDefaults>,
     pub theme: Vec<theme::ThemeEntry>,
     inherited_dials: Vec<(String, exact_forma::Kind)>,
     sites: Option<Sites>,
@@ -377,6 +379,7 @@ pub(crate) struct Lowerer<'a> {
     route_entry_var: Option<String>,
     /// Active route arm name when lowering `if e.name == "<route>"` inside a route stack loop.
     route_arm_name: Option<String>,
+    hint_ids: menu_rows::HintIds,
     host_transforms: std::collections::BTreeSet<(Span, u32)>,
     pub(crate) inherited_styles: Vec<Vec<Attr>>,
     pub(crate) components: components::Compiled<'a>,
@@ -439,6 +442,7 @@ fn lower_with_sites(
         b: PlanBuilder::new(exact_kernel_style::SCHEMA_DIGEST, compiler_identity()),
         window_margin_themes: std::cell::OnceCell::new(),
         margin_values: &file.names.margin_values,
+        field_defaults: file.names.vnext().map(|vn| &vn.field_defaults),
         theme: Vec::new(),
         inherited_dials: Vec::new(),
         sites: capture.is_mapped().then(|| Sites::declared(file, ex, capture, cx.android_target)),
@@ -497,6 +501,7 @@ fn lower_with_sites(
         declared_routes: routes::DeclaredRoutesMeta::from_file(file),
         route_entry_var: None,
         route_arm_name: None,
+        hint_ids: Default::default(),
         host_transforms: Default::default(),
         inherited_styles: Vec::new(),
         arm_scopes: BTreeMap::new(),
@@ -630,6 +635,10 @@ fn lower_body<'a>(
             l.b.set_resource_transient(id);
         }
         l.resources.push(id);
+    }
+    let interest = menu_rows::interest(&full_ex.root.view, &mut l.hint_ids)?;
+    if let Some(sites) = &mut l.sites {
+        sites.interest = interest;
     }
     l.declare_module_sources(file, root_types, &full_ex.root.view)?;
     // A mutation is a slot of `option<T>`, `none` at boot, plus its row.
@@ -871,6 +880,9 @@ fn lower_body<'a>(
             }
         }
     }
+    for &(resource, slot, initial_only) in &ex.visit_inputs {
+        l.b.visit_input(l.resources[resource], l.slots[slot], initial_only);
+    }
     l.lower_component_bodies()?;
     l.bake_texts()?;
     // A refusal said after the elements' (none yet): never a plan beside it.
@@ -911,12 +923,26 @@ impl<'a> Lowerer<'a> {
                 }
                 let fields = self.types.shapes.map.get(name).cloned().unwrap_or_default();
                 let mut resolved = Vec::new();
-                for (fname, fty) in &fields {
-                    resolved.push((fname.clone(), self.ty_id(fty)?));
+                for (field, ty) in &fields {
+                    resolved.push((field.as_str(), self.ty_id(ty)?));
                 }
-                let refs: Vec<(&str, TypesId)> =
-                    resolved.iter().map(|(n, t)| (n.as_str(), *t)).collect();
-                let id = self.b.record(name, &refs);
+                let id = self.b.record(name, &resolved);
+                if let Some(defaults) = self.field_defaults.filter(|defaults| !defaults.is_empty())
+                {
+                    let ids = self.b.plan().type_(id).fields;
+                    for (field, (key, _)) in ids.iter().zip(fields) {
+                        if let Some(default) = defaults.get(&(name.clone(), key)) {
+                            use contract_syntax::FieldLiteral;
+                            let (kind, text) = match &default.literal {
+                                FieldLiteral::Bool(true) => (TypeKind::Bool, "true"),
+                                FieldLiteral::Bool(false) => (TypeKind::Bool, "false"),
+                                FieldLiteral::Number(_, text) => (TypeKind::Number, text.as_str()),
+                                FieldLiteral::String(text) => (TypeKind::String, text.as_str()),
+                            };
+                            self.b.field_default(field, kind, text);
+                        }
+                    }
+                }
                 self.ty_ids.insert(name.clone(), id);
                 id
             }

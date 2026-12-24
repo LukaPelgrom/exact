@@ -71,7 +71,7 @@ internal fun SceneNode.readTextStyle(buf: ByteBuffer) {
 }
 
 internal fun accessibilityClassNameOf(node: SceneNode): String = when (node.role) {
-    ROLE_BUTTON, ROLE_LINK, ROLE_MENUITEM -> "android.widget.Button"
+    ROLE_BUTTON, ROLE_MENUITEM -> "android.widget.Button"
     ROLE_TEXTBOX, ROLE_SEARCHBOX -> "android.widget.EditText"
     ROLE_CHECKBOX, ROLE_MENUITEM_CHECKBOX -> "android.widget.CheckBox"
     ROLE_SWITCH -> "android.widget.Switch"
@@ -82,7 +82,7 @@ internal fun accessibilityClassNameOf(node: SceneNode): String = when (node.role
     ROLE_TAB -> "android.widget.TabWidget"
     ROLE_LIST, ROLE_LISTBOX, ROLE_MENU -> "android.widget.ListView"
     ROLE_IMAGE -> "android.widget.ImageView"
-    ROLE_HEADING, ROLE_TEXT -> "android.widget.TextView"
+    ROLE_HEADING, ROLE_LINK, ROLE_TEXT -> "android.widget.TextView"
     else -> when {
         node.isEditable -> "android.widget.EditText"
         node.isPressable -> "android.widget.Button"
@@ -152,7 +152,7 @@ internal data class FieldHints(
     val left: Float = 0f,
     val scrollMarginTop: Float = 0f,
     val scrollMarginBottom: Float = 0f,
-) : CaretHint()
+) : FieldLengthHints()
 
 internal fun ByteBuffer.readFieldHints(tag: Int): FieldHints {
     if (tag == 7) {

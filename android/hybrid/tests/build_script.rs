@@ -289,36 +289,48 @@ printf '%s' "$out_apk"
 
 #[cfg(unix)]
 #[test]
-fn development_compilers_keep_release_and_unsupported_jvms_unchanged() {
+fn kotlin_launchers_preserve_the_classpath_and_development_jvm_flags() {
     let script = include_str!("../build.sh");
-    let start = script
-        .find("app_java() {")
-        .expect("app compiler JVM selection");
-    let end = script[start..].find("\n}\n").unwrap();
-    let launch = &script[start..start + end + 2];
+    let function = |name: &str| {
+        let body = &script[script.find(name).unwrap()..];
+        &body[..body.find("\n}\n").unwrap() + 2]
+    };
+    let launch = function("app_java() {");
+    let compile = function("compile_kotlin() {");
     let probe = format!(
         r#"set -eu
 {launch}
+{compile}
 java() {{
     if [ "$3" = -version ]; then return "$unsupported"; fi
     printf '<%s>' "$@"
 }}
+installed() {{ printf '<%s>' kotlinc "$@"; }}
+kotlinc=installed
+kotlin_compiler_jar=""
+args() {{ compile_kotlin "$1" -classpath 'library path' 'App file.kt'; }}
+common='<-jvm-target><17><-no-stdlib><-no-reflect><-classpath><library path><App file.kt>'
+test "$(args java)" = "<kotlinc>$common"
+test "$(args app_java)" = "<kotlinc>$common"
+
+kotlin_compiler_jar='compiler path'
+kotlin_compiler_cp="$kotlin_compiler_jar:library path"
+plain="<-cp><$kotlin_compiler_cp><org.jetbrains.kotlin.cli.jvm.K2JVMCompiler>$common"
+test "$(args java)" = "$plain"
 profile=host-dev
 has_native_views=1
 has_local_calls=0
 unsupported=0
-args() {{ app_java -cp 'jar with spaces' Main; }}
-plain='<-cp><jar with spaces><Main>'
 fast="<-XX:TieredStopAtLevel=1><-XX:+UseSerialGC>$plain"
-test "$(args)" = "$fast"
+test "$(args app_java)" = "$fast"
 has_native_views=0
-test "$(args)" = "$plain"
+test "$(args app_java)" = "$plain"
 has_local_calls=1
-test "$(args)" = "$fast"
+test "$(args app_java)" = "$fast"
 unsupported=1
-test "$(args)" = "$plain"
+test "$(args app_java)" = "$plain"
 unsupported=0
-for profile in release web; do test "$(args)" = "$plain"; done
+for profile in release web; do test "$(args app_java)" = "$plain"; done
 "#
     );
     assert!(std::process::Command::new("/bin/sh")
@@ -330,37 +342,37 @@ for profile in release web; do test "$(args)" = "$plain"; done
 
 #[cfg(unix)]
 #[test]
-fn missing_android_tools_are_refused_with_their_install_command() {
+fn android_build_selects_matching_tools_or_reports_the_install_command() {
     let script = include_str!("../build.sh");
     let start = script.find("require_build_tools() {").expect("tool checks");
     let end = start + script[start..].find("\nrequire_build_tools\n").unwrap();
     let checks = &script[start..end];
+    let selection = script[script.find("\nkotlinc=").unwrap()..start]
+        .replace("/Applications/Android Studio.app", "$root/Studio");
     let tmp = std::env::temp_dir().join(format!("exact-hybrid-tools-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&tmp);
     std::fs::create_dir_all(&tmp).unwrap();
     // Use only paths in this fixture, even on hosts with Android Studio installed.
     let probe = format!(
         r#"set -eu
-root=$PWD
+root=$(pwd -P)
 sdk="$root/sdk"
 api_level=29
 build_tools="$sdk/build-tools"
 clang="$sdk/ndk/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android29-clang"
-kotlinc="$root/Android Studio/kotlinc/bin/kotlinc"
-kotlin_compiler_jar=""
-kotlin_stdlib="$root/Android Studio/kotlinc/lib/kotlin-stdlib.jar"
 {checks}
 refused() {{
     if ("$1") 2> err; then exit 1; else test $? = 2; fi
-    grep -qF "$2" err
+    if ! grep -qF "$2" err; then
+        echo "$1 did not report '$2' on stderr" >&2
+        exit 1
+    fi
 }}
 refused require_build_tools "sdkmanager 'build-tools;37.0.0'"
 refused require_ndk "sdkmanager 'ndk;27.1.12297006'"
 api_level=36 refused require_ndk "host.android.minSdkVersion"
-refused require_kotlin "put kotlinc on PATH"
 mkdir tools
 for tool in aapt2 clang kotlinc; do printf '#!/bin/sh\n' > "tools/$tool"; chmod +x "tools/$tool"; done
-touch stdlib.jar compiler.jar
 build_tools="$root/tools"
 refused require_build_tools "zipalign"
 cp tools/aapt2 tools/zipalign
@@ -372,15 +384,88 @@ refused require_d8 "d8"
 cp tools/aapt2 tools/d8
 require_d8
 clang="$root/tools/clang"
-kotlinc="$root/tools/kotlinc"
-refused require_kotlin "set KOTLINC and KOTLIN_STDLIB"
-kotlin_stdlib="$root/stdlib.jar"
 require_build_tools
 require_ndk
+
+select_kotlin() {{
+    {selection}
+}}
+HOME="$root/cache only"
+unset KOTLINC KOTLIN_STDLIB
+studio="$root/Studio/Contents/plugins/Kotlin/kotlinc"
+pinned="$root/pinned Kotlin"
+for dist in "$studio" "$pinned"; do
+    mkdir -p "$dist/bin" "$dist/lib"
+    cp tools/kotlinc "$dist/bin/"
+    touch "$dist/lib/kotlin-stdlib.jar"
+done
+select_kotlin
+test "$kotlin_stdlib" = "$studio/lib/kotlin-stdlib.jar"
+ln -s "$pinned/bin/kotlinc" pinned
+KOTLINC="$root/pinned"
+select_kotlin
+test "$kotlin_stdlib" = "$pinned/lib/kotlin-stdlib.jar"
+KOTLIN_STDLIB="$studio/lib/kotlin-stdlib.jar"
+select_kotlin
+test "$kotlin_stdlib" = "$KOTLIN_STDLIB"
+
+cache="$HOME/.gradle/caches/modules-2/files-2.1/org.jetbrains.kotlin"
+compiler=kotlin-compiler-embeddable
+cached_jar() {{
+    mkdir -p "$cache/$1/$2/hash"
+    touch "$cache/$1/$2/hash/$1-$2$3.jar"
+}}
+cached_jar "$compiler" 2.2.9 ""
+cached_jar "$compiler" 2.2.10 ""
+cached_jar "$compiler" 2.3.0 "-sources"
+cached_jar kotlin-stdlib 2.2.10 "-sources"
+cached_jar kotlin-stdlib 2.3.0 ""
+mkdir bin
+for tool in sort head grep mkdir touch dirname; do
+    ln -s "$(command -v "$tool")" "bin/$tool"
+done
+PATH="$root/bin"
+KOTLINC="$root/absent"
+select_kotlin
 require_kotlin
-kotlinc="$root/absent"
-kotlin_compiler_jar="$root/compiler.jar"
+test "$kotlin_compiler_jar" = "$cache/$compiler/2.2.10/hash/$compiler-2.2.10.jar"
+test "$kotlin_stdlib" = "$KOTLIN_STDLIB"
+unset KOTLIN_STDLIB
+select_kotlin
+refused require_kotlin "put kotlinc on PATH"
+PATH="$root/tools:$root/bin"
+select_kotlin
+refused require_kotlin "set KOTLINC and KOTLIN_STDLIB"
+
+cached_jar kotlin-stdlib 2.2.9 ""
+# A shim on PATH has no library of its own.
+for PATH in "$root/bin" "$root/tools:$root/bin"; do
+    select_kotlin
+    require_kotlin
+    test "$kotlin_compiler_jar" = "$cache/$compiler/2.2.9/hash/$compiler-2.2.9.jar"
+    test "$kotlin_stdlib" = "$cache/kotlin-stdlib/2.2.9/hash/kotlin-stdlib-2.2.9.jar"
+    test "$kotlin_compiler_cp" = "$kotlin_compiler_jar:$kotlin_stdlib"
+done
+# A shim can redirect compilation to a cache shared with older projects.
+cached_jar kotlin-script-runtime 1.6.10 ""
+cached_jar kotlin-reflect 1.0.0 ""
+cached_jar kotlin-reflect 1.6.10 ""
+cached_jar kotlin-reflect 2.2.9 "-sources"
+select_kotlin
+pair="$kotlin_compiler_jar:$kotlin_stdlib"
+test "$kotlin_compiler_cp" = "$pair:$cache/kotlin-reflect/1.6.10/hash/kotlin-reflect-1.6.10.jar"
+cached_jar kotlin-script-runtime 2.2.9 ""
+cached_jar kotlin-reflect 2.2.9 ""
+cached_jar kotlin-reflect 2.2.10 ""
+select_kotlin
+runtime="$cache/kotlin-script-runtime/2.2.9/hash/kotlin-script-runtime-2.2.9.jar"
+test "$kotlin_compiler_cp" = "$pair:$runtime:$cache/kotlin-reflect/2.2.9/hash/kotlin-reflect-2.2.9.jar"
+KOTLIN_STDLIB="$pinned/lib/kotlin-stdlib.jar"
+select_kotlin
 require_kotlin
+test -z "$kotlin_compiler_jar"
+test "$kotlinc" = "$root/tools/kotlinc"
+test "$kotlin_stdlib" = "$KOTLIN_STDLIB"
 "#
     );
     let result = std::process::Command::new("/bin/sh")
@@ -527,7 +612,7 @@ has_tier2=0
 force_tier2=0
 has_markdown=0
 host_tool() {{ :; }}
-printf '%s\n' single_line_inputs=0 keyboard=0 child_order=0 "$1" "$2" "$4" > "$stage/providers.meta"
+printf '%s\n' single_line_inputs=0 keyboard=0 child_order=0 field_length=0 "$1" "$2" "$4" > "$stage/providers.meta"
 {metadata}
 if [ "$3" = font ]; then
     mkdir -p "$stage/assets/fonts"
@@ -555,26 +640,31 @@ echo "$stub_gestures $rustflags"
             "release",
             "",
             plain,
-            [true, true, true, false, false, false, false],
+            [true, true, true, false, false, false, false, false],
         ),
-        ("host-dev", "", plain, [false; 7]),
+        (
+            "host-dev",
+            "",
+            plain,
+            [false, false, false, false, false, false, false, true],
+        ),
         (
             "release",
             "font",
             plain,
-            [false, true, true, true, false, false, false],
+            [false, true, true, true, false, false, false, false],
         ),
         (
             "release",
             "caret",
             plain,
-            [true, true, true, false, false, true, true],
+            [true, true, true, false, false, true, true, false],
         ),
         (
             "host-dev",
             "",
             glass,
-            [false, false, false, false, true, false, false],
+            [false, false, false, false, true, false, false, true],
         ),
     ] {
         let out = select(profile, "text_root=1", "gestures=0", assets, backdrop);
@@ -593,6 +683,7 @@ echo "$stub_gestures $rustflags"
             "exact_material_backdrop",
             "exact_scene_admission",
             "exact_caret_color",
+            "exact_field_length",
         ];
         assert_eq!(
             names.map(|name| flags.split_whitespace().any(|arg| arg == name)),

@@ -259,6 +259,9 @@ fn literal_static_routes_have_their_own_documents() {
 #[path = "../tests/support/standalone-actions.rs"]
 mod standalone_actions;
 
+#[path = "../tests/support/standalone-values.rs"]
+mod standalone_values;
+
 #[test]
 fn an_app_name_titles_a_package_free_publication() {
     let dir = tempfile::tempdir().unwrap();

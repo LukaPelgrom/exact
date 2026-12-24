@@ -3,7 +3,7 @@
 //! `exact_schema::ControlKind` and `PropList` (LLP 1069.001, LLP 1116 D8).
 
 use crate::generated::{NodeType, PropId};
-use crate::props::{PropList, PropValue};
+use crate::props::PropList;
 pub use exact_schema::ControlKind;
 
 /// Classify a node as a [`ControlKind`], or `None` when it is not a `Control`.
@@ -158,18 +158,13 @@ impl Progress {
 
 /// HTML's maxlength applies to text field types and textarea, not number or controls.
 pub fn text_maxlength(props: &PropList) -> Option<usize> {
-    if props.str(PropId::SemanticTag) != Some("textarea")
-        && !matches!(
-            props.str(PropId::Type).unwrap_or("text"),
-            "text" | "search" | "url" | "tel" | "email" | "password"
-        )
-    {
-        return None;
-    }
-    props
-        .get(PropId::Maxlength)
-        .and_then(PropValue::as_int)
-        .and_then(|n| usize::try_from(n).ok())
+    let value = props.get(PropId::Maxlength)?.as_int()?;
+    let ty = if props.str(PropId::SemanticTag) == Some("textarea") {
+        "text"
+    } else {
+        props.str(PropId::Type).unwrap_or("text")
+    };
+    exact_schema::control::text_maxlength(ty, value)
 }
 
 /// A user-entered replacement truncated on a scalar boundary to the HTML UTF-16 limit.

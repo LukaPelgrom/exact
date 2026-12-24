@@ -72,6 +72,14 @@ fn is_math(f: &str) -> bool {
     matches!(f, "calc" | "min" | "max" | "clamp" | "")
 }
 
+fn finite_components(values: &[f64]) -> Result<(), FoldError> {
+    if values.iter().all(|v| v.is_finite()) {
+        Ok(())
+    } else {
+        Err(syntax("a component that is not finite"))
+    }
+}
+
 /// One component, typed for its slot, as a number (degrees for a hue, a
 /// percentage's number for a percentage slot).
 fn component(
@@ -88,11 +96,8 @@ fn component(
         (Num::N(v), Slot::Channel(_) | Slot::Hue)
         | (Num::Angle(v), Slot::Hue)
         | (Num::Pct(v), Slot::Percentage) => {
-            if v.is_finite() {
-                Ok(v)
-            } else {
-                Err(syntax("a component that is not finite"))
-            }
+            finite_components(&[v])?;
+            Ok(v)
         }
         (Num::Angle(_), _) => Err(syntax("an angle where a colour takes a number")),
         (Num::Pct(_), _) => Err(syntax(
@@ -306,22 +311,22 @@ fn in_own_space(w: Wide, space: MixSpace) -> bool {
 /// Components in `space` as a colour, hsl and hwb as sRGB. A relative
 /// colour's components stay unclamped, so a fold over it starts from them
 /// (CSS Color 5 §4); the kernel clamps what it shows when it parses them.
-fn wide_from(space: MixSpace, c: [f64; 3], alpha: f64) -> Wide {
+fn wide_from(space: MixSpace, c: [f64; 3], alpha: f64) -> Result<Half, FoldError> {
     let c = match space {
-        MixSpace::Hsl | MixSpace::Hwb => MixSpace::Srgb.from_linear_srgb(space.to_linear_srgb(c)),
+        MixSpace::Hsl | MixSpace::Hwb => {
+            // Even finite channels can overflow on the way back to sRGB.
+            let rgb = MixSpace::Srgb.from_linear_srgb(space.to_linear_srgb(c));
+            finite_components(&rgb)?;
+            rgb
+        }
+        MixSpace::Lch | MixSpace::Oklch => [c[0], c[1], c[2].rem_euclid(360.0)],
         _ => c,
     };
-    let c = if matches!(space, MixSpace::Lch | MixSpace::Oklch) {
-        [c[0], c[1], c[2].rem_euclid(360.0)]
-    } else {
-        c
-    };
-    Wide {
-        space: space_of(space),
+    Ok(Half::Wide(Wide::new(
+        space_of(space),
         c,
-        alpha: alpha.clamp(0.0, 1.0),
-        missing: [false; 4],
-    }
+        alpha.clamp(0.0, 1.0),
+    )))
 }
 
 /// The three channels and the alpha of a space-separated component list.
@@ -569,7 +574,7 @@ pub(crate) fn relative(
         if bytes {
             c = c.map(|v| v / 255.0);
         }
-        Ok(Half::Wide(wide_from(space, c, a)))
+        wide_from(space, c, a)
     })
 }
 
@@ -707,11 +712,8 @@ pub(crate) fn mix(
             let t = if total > 0.0 { w / total } else { 0.5 };
             acc = step(acc, end(h.wide(), how.space), t, how);
         }
-        Ok(Half::Wide(wide_from(
-            how.space,
-            acc.c,
-            acc.alpha * multiplier,
-        )))
+        finite_components(&acc.c)?;
+        wide_from(how.space, acc.c, acc.alpha * multiplier)
     };
     match folded.as_slice() {
         [a] => per_side(&[a], text, fold_sides),

@@ -66,6 +66,8 @@ export async function staysOpen(page, engine) {
     expect(await page.evaluate(() => moves)).toEqual([]);
   }
   expect(await text('said')).toBe('aim aim outside aim ');
+  // A browser merges the `toggle` of an opening and of a close that follows it too soon.
+  await page.waitForFunction(() => document.querySelector('[data-testid=turns]').textContent === 'closed-open ');
   await page.keyboard.press('Escape');
   expect(await open()).toBe(false);
   await page.waitForFunction(() => (document.activeElement.dataset.testid ?? 'body') === before);
@@ -234,6 +236,8 @@ export async function staysOpenInShadow(page, engine) {
     expect(await page.getByTestId('item').isVisible()).toBe(true);
     expect(await active()).toBe('item');
   }
+  // The app hears of the opening before Escape, or the browser merges the two events.
+  await page.waitForFunction(() => shadow.querySelector('[data-testid=turns]').textContent === 'closed-open ');
   await page.keyboard.press('Escape');
   expect(await page.getByTestId('item').isVisible()).toBe(false);
   await page.waitForFunction(() => shadow.querySelector('[data-testid=turns]').textContent.includes('open-closed'));

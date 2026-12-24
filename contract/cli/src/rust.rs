@@ -203,7 +203,10 @@ pub fn rust_with_options(
     let mut named = BTreeMap::new();
     for (i, row) in plan.types.iter().enumerate() {
         let name = plan.str(row.name);
-        if row.kind == TypeKind::Record && !name.is_empty() && !call_records.contains(name) {
+        if row.kind == TypeKind::Record
+            && crate::typescript::binding_name(name)
+            && !call_records.contains(name)
+        {
             reach(plan, TypesId(i as u32), &mut named)?;
         }
     }

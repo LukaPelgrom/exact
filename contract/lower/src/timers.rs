@@ -119,6 +119,7 @@ impl Lowerer<'_> {
             } else {
                 check_duration(t)?;
                 let delay = self.expr_code(&t.timer.0, scope, 0).map_err(|e| vec![e])?;
+                self.cx.delays.push(t.clone());
                 self.b.computed_after(delay, action)
             };
             let mut wait = 0;

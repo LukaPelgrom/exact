@@ -65,7 +65,7 @@ Verbs:
   symbolicate      Resolve a release fault record offline against a sidecar symbol archive.
   migrate          Inspect an Exact 2 project or migrate one Contract file.
   feedback         Capture, audit, stage, and submit Authoring Diaries v2 feedback.
-  module           Create, install or inspect app-owned native modules.
+  module           Manage app-owned native modules.
 
 Hosts: web, ios, macos, android, linux, windows, watchos, tvos. Each verb's help names the hosts it runs on.
 
@@ -1264,22 +1264,21 @@ Its result, when it passes:
 ### `module`
 
 ```text
-exact module: Create, install or inspect app-owned native modules.
+exact module: Manage app-owned native modules.
 
 Usage: exact module <action> <name> [--receipt <string>] [--app <string>]
 
 `exact module new barcode` adds local/barcode to app.json and writes
 module.contract and web, iOS, Android and macOS providers in modules/barcode.
-`exact module install NAME` adds an editable Apple provider for camera, contacts,
-reminders, scanner, speech or storage. Camera runs on web and storage
-runs on Android.
+`exact module install NAME` adds camera, contacts, reminders, scanner, speech
+or storage on Apple, camera or maps on web, or storage on Android.
 `exact module inspect ios` lists public members and grants.
-Add --receipt candidate.json to export a candidate for push.
+Use --receipt FILE to export a push candidate.
 
 Hosts: none; it takes no host.
 Target: <action>, required. Use new, install or inspect.
 Arguments:
-  <name>  required. Module name for new or install, or ios, android, macos or web for inspect.
+  <name>  required. Module name, or ios, android, macos or web for inspect.
   --receipt <string>  optional. Write the candidate to a new file.
   --app <string>  optional. The app directory.
 Global flags: --json, --strict, --help.
@@ -1682,16 +1681,17 @@ Its result, when it passes:
 ```text
 exact open: Open a URL in the app's session, starting the session if none runs.
 
-Usage: exact open [host] <url> [--handle]
+Usage: exact open [host] <url> [--handle] [--live]
 
-Opens this directory's app.contract at the URL. Later opens navigate.
-Web starts from the development publication. The session starts its
-hostless engine when an operation first needs it.
+Later opens navigate on the same clock.
+Web opens the development publication. The engine starts on demand.
+With --live, checkpoints read "live". Run exact close ios to switch clocks.
 
 Hosts: web, ios; or none, for the session's engine.
 Target: <url>, required. A URL the app's routes declare, such as /notes/2.
 Flags:
-  --handle  Return a session handle immediately; wait for its verdict with exact wait.
+  --handle  Return a handle. Read the verdict with exact wait.
+  --live    Use device time for iOS Simulator timers and performanceNow(). Disables clock, edits and replay.
 Global flags: --json, --strict, --help.
 Side effects: writes-files, spawns.
 Progress: none. Cancellation: instant.
@@ -1765,7 +1765,7 @@ Its result, when it passes:
       "type": "array"
     },
     "checkpoint": {
-      "description": "`<turns>.<digest>`: what `exact reopen` takes.",
+      "description": "`<turns>.<digest>` for `exact reopen`, or `live` on a live iOS host.",
       "type": "string"
     },
     "handle": {
@@ -1855,7 +1855,7 @@ Its result, when it passes:
       "type": "array"
     },
     "checkpoint": {
-      "description": "`<turns>.<digest>`: what `exact reopen` takes.",
+      "description": "`<turns>.<digest>` for `exact reopen`, or `live` on a live iOS host.",
       "type": "string"
     },
     "released": {
@@ -1953,7 +1953,7 @@ Its result, when it passes:
       "type": "array"
     },
     "checkpoint": {
-      "description": "`<turns>.<digest>`: what `exact reopen` takes.",
+      "description": "`<turns>.<digest>` for `exact reopen`, or `live` on a live iOS host.",
       "type": "string"
     },
     "released": {
@@ -2049,7 +2049,7 @@ Its result, when it passes:
       "type": "array"
     },
     "checkpoint": {
-      "description": "`<turns>.<digest>`: what `exact reopen` takes.",
+      "description": "`<turns>.<digest>` for `exact reopen`, or `live` on a live iOS host.",
       "type": "string"
     },
     "released": {
@@ -2083,7 +2083,7 @@ exact scroll: Scroll a container to an edge or by pixels.
 
 Usage: exact scroll [host] <test-id> [--to <string>] [--by <string>]
 
-Move the container and deliver its edge observations. Refuse a target that does not scroll. The checkpoint replays the movement.
+Set the scroll offset and report edge observations. On iOS this moves the scroll view without a touch gesture.
 
 Hosts: web, ios; or none, for the session's engine.
 Target: <test-id>, required. The scroll container test id.
@@ -2148,7 +2148,7 @@ Its result, when it passes:
       "type": "array"
     },
     "checkpoint": {
-      "description": "`<turns>.<digest>`: what `exact reopen` takes.",
+      "description": "`<turns>.<digest>` for `exact reopen`, or `live` on a live iOS host.",
       "type": "string"
     },
     "now_ms": {
@@ -2202,7 +2202,7 @@ exact clock: Advance the session clock.
 
 Usage: exact clock [host] <advance>
 
-Advance virtual time by +<ms>, firing deadlines in order, or settle to the next deadline. iOS moves its development clock.
+Advance virtual time by +<ms> or settle to the next deadline. Unavailable with open ios --live.
 
 Hosts: web, ios; or none, for the session's engine.
 Target: <advance>, required. +<ms> or settle.
@@ -2318,8 +2318,8 @@ exact wait: Wait for a condition or handle.
 
 Usage: exact wait [host] [test-id] [--state <string>] [--shows <string>] [--settled <integer>] --within <integer> [--presented]
 
-Check after each turn. A miss gives the last value or the running stage
-and elapsed time. Handles return open results or verify receipts.
+Check after each turn and poll on live iOS. A miss gives the last value
+or stage and elapsed time. Handles return open results or verify receipts.
 
 Hosts: web, ios; or none, for the session's engine.
 Target: <test-id>, optional. Handle, test id, or revision.
@@ -2613,7 +2613,7 @@ Its result, when it passes:
   "additionalProperties": false,
   "properties": {
     "checkpoint": {
-      "description": "`<turns>.<digest>`: what `exact reopen` takes.",
+      "description": "`<turns>.<digest>` for `exact reopen`, or `live` on a live iOS host.",
       "type": "string"
     },
     "selection": {
@@ -3067,14 +3067,14 @@ exact inspect: Inspect a node's source, styles and layout.
 
 Usage: exact inspect [host] [test-id] [--text-lines]
 
-Show the declaring component, inlined calls from inner to outer, shared use
-site, style tokens and the presented value and origin of text_color and
-row_gap. Omit the test id to inspect the held selection. iOS requires a test id.
+Show the declaring component, inlined calls (inner first), shared use site,
+style tokens, and the value and origin of text_color and row_gap.
+Without an id, use the held selection; iOS needs an id.
 
 Hosts: web, ios; or none, for the session's engine.
 Target: <test-id>, optional. The node's test id.
 Flags:
-  --text-lines  Add web subtree boxes and line advances in viewport CSS pixels. Engine and iOS targets report unsupported.
+  --text-lines  Add subtree boxes and line advances in CSS px (web).
 Global flags: --json, --strict, --help.
 Side effects: none.
 Progress: none. Cancellation: instant.
@@ -3121,7 +3121,7 @@ Its result, when it passes:
       "type": "array"
     },
     "checkpoint": {
-      "description": "`<turns>.<digest>`: what `exact reopen` takes.",
+      "description": "`<turns>.<digest>` for `exact reopen`, or `live` on a live iOS host.",
       "type": "string"
     },
     "component": {
@@ -3506,7 +3506,7 @@ Its result, when it passes:
       "type": "array"
     },
     "checkpoint": {
-      "description": "`<turns>.<digest>`: what `exact reopen` takes.",
+      "description": "`<turns>.<digest>` for `exact reopen`, or `live` on a live iOS host.",
       "type": "string"
     },
     "origin": {
@@ -3889,7 +3889,7 @@ Its result, when it passes:
       "type": "array"
     },
     "checkpoint": {
-      "description": "`<turns>.<digest>`: what `exact reopen` takes.",
+      "description": "`<turns>.<digest>` for `exact reopen`, or `live` on a live iOS host.",
       "type": "string"
     },
     "outstanding": {
@@ -3982,7 +3982,7 @@ Its result, when it passes:
       "type": "array"
     },
     "checkpoint": {
-      "description": "`<turns>.<digest>`: what `exact reopen` takes.",
+      "description": "`<turns>.<digest>` for `exact reopen`, or `live` on a live iOS host.",
       "type": "string"
     },
     "commit": {
@@ -4110,7 +4110,7 @@ Its result, when it passes:
   "additionalProperties": false,
   "properties": {
     "checkpoint": {
-      "description": "`<turns>.<digest>`: what `exact reopen` takes.",
+      "description": "`<turns>.<digest>` for `exact reopen`, or `live` on a live iOS host.",
       "type": "string"
     },
     "session": {
@@ -4226,7 +4226,7 @@ checkpoint. It stands only if the replay gives the same turn records; the
 session then continues from there.
 
 Hosts: web, ios; or none, for the session's engine.
-Target: <checkpoint>, required. A checkpoint id, from any session verb's result.
+Target: <checkpoint>, required. A replayable checkpoint id.
 Global flags: --json, --strict, --help.
 Side effects: none.
 Progress: none. Cancellation: instant.

@@ -30,22 +30,15 @@ height further, and the edit lays out 11 boxes one after the other. None changes
 To end these runs, an edit would write the new baselines and overflow into the layouts above without
 laying those boxes out. That changes how layouts are stored.
 
-## An edit lays out alone boxes that are sure to change
+## Passing boxes whose width follows costs more than it saves
 
-A block or a column without a height of its own grows with its children. An edit that changes a height
-could pass such a box and lay it out with the box above. A wrong guess costs a layout, never a wrong box.
+An edit that changes a box's height passes the boxes above that only add up their children's heights,
+and lays them out with the box above. The same was tried for widths: a text whose unwrapped width
+changed passes the rows and buttons above that are as wide as their content.
 
-Tried on the same 10,728 edits: 250 guesses, 4 of them wrong. It takes 33 more lines. Over
-48 edits in each tree it saves 0.16% of the instructions, nearly all of them in two trees. `rendering-sample-mac`'s edits cost 11% less on average
-and `feed-android`'s 4%, where these gain most among the dearest:
-
-| Edit in `feed-android` | Instructions | With the guess |
-|---|---|---|
-| 8 | 626,258 | 590,562 |
-| 49 | 469,766 | 389,841 |
-| 105 | 441,378 | 369,979 |
-
-It is left out for now, as the gain does not pay for the lines.
+It passes the boxes it should, but the box above mostly reuses what the failed try laid out. The three
+edits in `profile-ios` it was meant for cost about 1% less, and all edits pay for the question. Over 48 edits
+the mean rises by 0.4% in `profile-ios`, 0.8% in `rendering-sample-mac` and 0.6% in `feed-android`.
 
 ## Exact content widths in the record make edits dearer
 

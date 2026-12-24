@@ -35,10 +35,13 @@ final class Observe: XCTestCase {
     XCTAssertGreaterThan(more.frame.height, line.frame.height * 1.5)
     button.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap()
     expectCount(1)
+    XCTAssertTrue(app.staticTexts["Save failed. Try again."].exists)
+    XCTAssertTrue(app.staticTexts["Saved once."].exists)
     XCTAssertGreaterThan(hidden.frame.width, 10)
     XCTAssertLessThan(link.frame.minX, before - 10)
     XCTAssertLessThan(map.frame.height, line.frame.height * 1.5)
     more.coordinate(withNormalizedOffset: CGVector(dx: 0.15, dy: 0.75)).tap()
     expectCount(2)
+    XCTAssertTrue(app.staticTexts["Saved twice."].exists)
   }
 }

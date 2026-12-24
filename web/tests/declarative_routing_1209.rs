@@ -221,6 +221,26 @@ component NoteSection:
   view:
     text detail.title testId="title"
 "#;
+    let local = app
+        .replace(
+            r#"state draft = """#,
+            "state seed = \"\"\n  state draft = seed",
+        )
+        .replace("NoteSection(note=id)", "NoteSection(note=draft.length)");
+    let entry = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../apps/hello/app.contract");
+    let findings = exact_static_web::check_source(&entry, &local);
+    let issue = findings
+        .iter()
+        .find(|f| f.message.contains("visit state"))
+        .expect("web refusal");
+    assert!(
+        issue.message.contains("draft") && issue.message.contains("detail"),
+        "{}",
+        issue.message
+    );
+    assert!(
+        issue.fixes[0].title.contains("query parameter") && issue.fixes[0].title.contains("filter")
+    );
     let (_tmp, html) = build_contract_source("visit_owned_res", app);
     assert!(
         html.contains("routeURL") && html.contains("resourceKey"),

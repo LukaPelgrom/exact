@@ -446,7 +446,16 @@ fn hidden_text_requires_a_noninteractive_leaf_and_a_literal() {
             .contains("scene projection")
     );
     for node in [
-        r#"view visibility="hidden""#,
+        r#"column visibility="hidden":
+      button "Open""#,
+        r#"column visibility="hidden":
+      if true:
+        text "Mounted""#,
+        r#"column visibility="hidden":
+      text "Parent":
+        text "Inline""#,
+        r#"column visibility="hidden":
+      text "Selectable" user-select="text""#,
         r#"text "Hello" role="status" visibility="hidden""#,
         r#"text "Parent":
       if true:

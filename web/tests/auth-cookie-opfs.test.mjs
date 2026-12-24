@@ -251,7 +251,7 @@ const text = (tab, id) => tab.getByTestId(id).textContent();
 const until = (tab, expected, id = 'state') => tab.waitForFunction(
   ([id, text]) => document.querySelector(`[data-testid="${id}"]`)?.textContent === text, [id, expected], {timeout: patience});
 accountRefusals(test, () => ({root, work, publisher, origin: server.url.origin}), MANIFEST);
-test("static public client uses a worker without an account server", () => publicClient({publish, served, MANIFEST, until}), 60000);
+test("static public client uses a worker without an account server", () => publicClient({publish, served, MANIFEST, until, account}), 60000);
 test('static routed page uses a separate cookie backend', () => staticSite({publish, served, MANIFEST, until}), 60000);
 const HANDLE = "[...document.querySelectorAll('*')].find(n => n.exactAccount)?.exactAccount";
 const account = (tab, call, ...args) => tab.evaluate(`${HANDLE}.${call}(...${JSON.stringify(args)})`);

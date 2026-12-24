@@ -45,10 +45,14 @@ export async function appShortcuts(build, visit, engine, dev) {
       const fire = init => document.body.dispatchEvent(new KeyboardEvent('keydown', {...space, ...init}));
       const composing = fire({isComposing:true});
       const candidate = fire({keyCode:229});
+      // Autofill sends a keydown that is a plain event.
+      const errors = [];
+      addEventListener('error', e => errors.push(e.message));
+      document.querySelector('input').dispatchEvent(new Event('keydown', {bubbles:true}));
       document.body.addEventListener('keydown', e => e.preventDefault(), {once:true});
-      return [composing, candidate, fire({})];
+      return [composing, candidate, fire({}), errors];
     });
-    expect(ignored).toEqual([true,true,false]);
+    expect(ignored).toEqual([true,true,false,[]]);
     expect(await values()).toEqual([3,3,2]);
     for (const chord of ['.', ',']) await hold(chord);
     await press(['p'], [3,3,6]);

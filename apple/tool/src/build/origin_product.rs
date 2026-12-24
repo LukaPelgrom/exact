@@ -8,8 +8,9 @@ const ARCHIVE: &str = "exact_apple_origin";
 pub(super) const START: &str = "_exact_apple_origin_start";
 
 /// Both the registry reader and the nested account reader use this archive's code storage.
-pub(super) fn select_code(cargo: &mut std::process::Command, paged: bool) {
-    cargo.env("EXACT_ORIGIN_CODE", if paged { "paged" } else { "flat" });
+pub(super) fn select_code(cargo: &mut std::process::Command, archive: OriginArchive) {
+    let code = exact_plan::code_links::archive(archive.paged_code, archive.field_defaults);
+    cargo.env("EXACT_ORIGIN_CODE", code);
 }
 
 /// Link the Notebook origin product for SDK qualification and size recording.
@@ -45,6 +46,27 @@ fn link_notebook(options: Options, action: BuildAction<'_>) -> Result<Product> {
     options.link_standalone("notebook", &source, action)
 }
 
+pub(super) fn target_flags(plan: &CoreArchivePlan) -> Vec<&'static str> {
+    let mut flags = Vec::new();
+    catalogue_flags(&mut flags, &plan.catalogue, plan.images);
+    let markdown = plan.appkit_host && flags.contains(&"exact_native");
+    flags.extend(cfgs([
+        (plan.literal_colours, "exact_no_scene_colours"),
+        (plan.appkit_host, "exact_host_appkit"),
+        (
+            plan.appkit_host && plan.mac_type_select,
+            "exact_mac_type_select",
+        ),
+        (plan.localized, "exact_localized"),
+        (markdown, "exact_apple_markdown"),
+        (plan.interest, "exact_interest"),
+        (plan.interest, "exact_invokers"),
+        (plan.geometry_observers, "exact_geometry_observers"),
+        (plan.button_hints, "exact_advisory"),
+    ]));
+    flags
+}
+
 /// Build the `exact-apple-origin` staticlib archive for a specific target triple (`aarch64-apple-darwin`
 /// on macOS) with the plan's selected scene catalogue (`vectors`, `images`, `native_hints`,
 /// `typography`, `scene_admission`) and return its path (`LLP 1252` Slice 2).
@@ -55,16 +77,7 @@ pub fn build_target_origin_archive_with_options(
     plan: &CoreArchivePlan,
 ) -> Result<(PathBuf, String, String)> {
     let selected = OriginArchive::for_envelope(envelope)?;
-    let mut flags = Vec::new();
-    catalogue_flags(&mut flags, &plan.catalogue, plan.images);
-    let markdown = plan.appkit_host && flags.contains(&"exact_native");
-    flags.extend(cfgs([
-        (plan.literal_colours, "exact_no_scene_colours"),
-        (plan.appkit_host, "exact_host_appkit"),
-        (markdown, "exact_apple_markdown"),
-        (plan.geometry_observers, "exact_geometry_observers"),
-        (plan.button_hints, "exact_advisory"),
-    ]));
+    let mut flags = target_flags(plan);
     let private = std::env::var_os("EXACT_HOURLY_PRIVATE_TARGET").map(PathBuf::from);
     let mut directory =
         archive_directory(out, private.as_deref(), false, (selected.collection, timer));
@@ -73,6 +86,9 @@ pub fn build_target_origin_archive_with_options(
             (plan.images, "-img"),
             (plan.literal_colours, "-lit"),
             (plan.appkit_host, "-mac"),
+            (flags.contains(&"exact_mac_type_select"), "-type-select"),
+            (plan.localized, "-localized"),
+            (plan.interest, "-interest"),
             (plan.geometry_observers, "-geometry"),
             (plan.button_hints, "-advisory"),
             (plan.debug_info, "-dbg"),
@@ -106,7 +122,7 @@ pub fn build_target_origin_archive_with_options(
     push_rustflags(&mut args, &flags);
     args.push("--message-format=json-render-diagnostics".into());
     let mut cargo = catalogue::device_cargo(&root(), Path::new(dir_str), &mut args)?;
-    select_code(&mut cargo, selected.paged_code);
+    select_code(&mut cargo, selected);
     if let Some(deploy) = &plan.deployment_target {
         cargo.env("MACOSX_DEPLOYMENT_TARGET", deploy);
     }
@@ -141,7 +157,7 @@ pub(super) fn product_archive(
             "account-origin",
             Some(delivery::AccountArchive {
                 catalogue,
-                paged: selected.paged_code,
+                archive: selected,
                 origin,
                 button_hints: hooks.button_hints,
             }),
@@ -185,7 +201,7 @@ pub(super) fn command(
     }
     args.push("--message-format=json-render-diagnostics".into());
     let mut cargo = catalogue::device_cargo(&root(), Path::new(directory), &mut args)?;
-    select_code(&mut cargo, selected.paged_code);
+    select_code(&mut cargo, selected);
     Ok((cargo, args))
 }
 

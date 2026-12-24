@@ -228,14 +228,6 @@ pub(crate) fn is_scroller(plan: &Plan, site: usize, node: &exact_plan::NodesRow)
     scrolls(x.computed(y), PropId::ScrollLeft) || scrolls(y.computed(x), PropId::ScrollTop)
 }
 
-/// The first link remembers the entry it leaves. The router that comes with it reads the places
-/// of the scroll boxes, and records them there. A link that replaces that entry, at once or after
-/// a return to it, puts a page there that has places of its own.
-pub(crate) fn leave(plan: &Plan, event: &str) -> String {
-    let note = format!("const from=navigation.transition?.from,left=r._left??from;r._left=({event}.navigationType==='push'||left?.key!==from?.key)&&left;");
-    pick(!scroll_kinds(plan).is_empty(), note)
-}
-
 /// Who places the page that a first link opens. The browser goes to the part that the link names
 /// when the session has no scroll box to place.
 pub(crate) fn link_scroll(plan: &Plan, url: &str) -> String {

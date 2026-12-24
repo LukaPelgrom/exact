@@ -102,6 +102,18 @@ pub(super) fn host_fact_answer(
             }),
         s if s == viewport::SOURCE => {
             require_record()?;
+            if plan.str(ty.name) == Plan::SPLIT_READ {
+                use exact_core_plan::viewport_data::{project_splits, Sample};
+                let mut sample = Sample::from_points([vp.width as f32, vp.height as f32]);
+                sample.fold.cols = vp.fold.cols.min(2) as u8;
+                sample.preferences = vp.preferences.bits();
+                return project_splits(plan, row.ty, &sample)
+                    .map(Some)
+                    .ok_or_else(|| BakeRunError::Shape {
+                        resource: plan.str(row.name).into(),
+                        why: "splitCollapsed needs a declared split".into(),
+                    });
+            }
             let default_page = page::Page::default();
             let a11y = root_font_size >= 21.0;
             let mut fields = Vec::with_capacity(ty.fields.len as usize);

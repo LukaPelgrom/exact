@@ -460,6 +460,7 @@ pub(super) fn dynamic(
     local.shared_region_url = shared_route.is_some() && reads_url;
     let mut page = projection::Page::default();
     page.cold = document.cold;
+    page.stamp_keys = document.stamp_keys;
     page.deferred_href = document.deferred_href;
     crate::routes::script(&cold_plan, &mut page, &mut local)?;
     crate::control::activate(&cold_plan, &mut page)?;

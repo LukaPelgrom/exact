@@ -390,7 +390,6 @@ web = [
     "web/tests/caltrain-home/scheme.test.mjs",
     "web/tests/caltrain-home/search.test.mjs",
     "web/tests/caltrain-home/style.test.mjs",
-    "web/tests/control-returns-browser.test.mjs",
     "web/tests/form-browser.test.mjs",
     "web/tests/list-decl-browser.test.mjs",
     "web/tests/list-maximum-browser.test.mjs",

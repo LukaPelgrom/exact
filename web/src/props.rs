@@ -84,6 +84,7 @@ pub(crate) fn disposition(id: PropId) -> Disposition {
         P::AccessibilityDescribedBy => Attribute("aria-describedby", Printer::References, Target::Any),
         P::AccessibilityLabelledBy => Attribute("aria-labelledby", Printer::References, Target::Any),
         P::AccessibilityActiveDescendant => Attribute("aria-activedescendant", Printer::Reference, Target::Any),
+        P::Interestfor => Attribute("data-exact-interestfor", Printer::Reference, Target::Any),
         P::Popovertarget => Attribute("popovertarget", Printer::Reference, Target::Button),
         P::Commandfor => Attribute("commandfor", Printer::Reference, Target::Button),
         P::Popovertargetaction => Attribute("popovertargetaction", Printer::String, Target::Button),
@@ -190,6 +191,7 @@ pub(crate) fn disposition(id: PropId) -> Disposition {
         P::PathLength => Attribute("pathLength", Printer::Number, Target::Svg("path circle ellipse rect line polyline polygon")),
         P::Text => Text,
         P::Markup => Elsewhere("constant reader pieces lower into ordinary child elements"),
+        P::Atoms | P::AtomStyles | P::AtomFaces => Elsewhere("the editor projects atoms over source ranges"),
         P::SemanticTag => Element,
         P::NavigationKey => Route,
         P::NavigationSelectedDetent | P::NavigationDetentRequest | P::NavigationGrabber => Inert("the browser has no native sheet detents or grabber"),
@@ -249,6 +251,7 @@ pub(crate) fn disposition(id: PropId) -> Disposition {
         P::ContextPopover => Attribute("data-exact-context", Printer::String, Target::Any),
         P::ContextPreview => Behaviour("contextPreview needs a context-menu preview controller; use authored dialog content"),
         P::ContextTarget => Behaviour("contextTarget needs a context-menu presenter; use a button and showModal"),
+        P::TypeSelect => Behaviour("remove `-exact-type-select` and use visible search text outside macOS workspace tables"),
         P::ContextMagnify => Behaviour("contextMagnify needs native preview gesture ownership; use authored dialog content"),
         P::ToolbarPlacement => Inert("the browser lays out the authored toolbar row where it is written"),
         P::BackgroundMaterial => Behaviour("backgroundMaterial needs material and backdrop compositing; use an authored background-color"),
@@ -283,8 +286,8 @@ pub(crate) fn disposition(id: PropId) -> Disposition {
         P::SeekforwardOffset | P::ColorSpace | P::ColorType | P::StatusBarStyle | P::StatusBarAnimation |
         P::ListRows | P::Wakelock | P::MidiInputs | P::NavigationInitialDetent |
         P::Start | P::End | P::TextReservation |
-        P::Decorations | P::DecorationStyles | P::Partition | P::AppleAllowsBackForwardNavigationGestures | P::AppleAllowsMagnification | P::AppleInactiveSchedulingPolicy | P::Atoms |
-        P::AtomStyles | P::AtomFaces | P::Orientationlock |
+        P::Decorations | P::DecorationStyles | P::Partition | P::AppleAllowsBackForwardNavigationGestures | P::AppleAllowsMagnification | P::AppleInactiveSchedulingPolicy |
+        P::Orientationlock |
         P::ParagraphDirs | P::NavigationHistory | P::ReturnPresses | P::SystemBarsHidden |
         P::SvgRelativeFontWeight | P::GlassInteractive | P::Tip | P::TipMessage |
         P::TipImage | P::TipDone => Behaviour("this property needs host behaviour beyond an HTML attribute"),
@@ -538,13 +541,9 @@ function scrollOffsets(node,attrs){
 "#;
 
 pub(crate) fn offsets(plan: &Plan) -> bool {
-    plan.view_bindings().any(|b| {
-        b.kind == exact_plan::BindingKind::Prop
-            && matches!(
-                PropId::from_wire(b.id),
-                Some(PropId::ScrollTop | PropId::ScrollLeft)
-            )
-    })
+    use crate::grouped::is_prop;
+    plan.view_bindings()
+        .any(|b| is_prop(&b, PropId::ScrollTop) || is_prop(&b, PropId::ScrollLeft))
 }
 
 fn state_attribute(node: &exact_plan::NodesRow, binding: &exact_plan::BindingsRow) -> bool {
@@ -905,8 +904,7 @@ pub(crate) fn exact_link_window(target: &str) -> Option<&'static str> {
     }
 }
 
-/// Ensures `noopener` is present in an anchor `rel` token list without duplicating
-/// or clobbering authored tokens (`LLP 1212.002` D3).
+/// Keep the authored link types when adding `noopener` (LLP 1212.002 D3).
 pub(crate) fn merge_noopener(rel: Option<&str>) -> String {
     let mut tokens: Vec<_> = rel.unwrap_or_default().split_ascii_whitespace().collect();
     if !tokens.iter().any(|t| t.eq_ignore_ascii_case("noopener")) {
@@ -1305,6 +1303,9 @@ pub(crate) fn attribute_at(
         && !plan.facts.modules.file_picker
     {
         return Err(super::nodes::FILE_INPUT.into());
+    }
+    if id == PropId::Atoms {
+        return Ok(" data-exact-atoms data-exact-editor".into());
     }
     if id == PropId::Value && matches!(tag, "select" | "textarea") {
         return Ok(String::new());

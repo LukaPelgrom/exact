@@ -48,44 +48,54 @@ fn catalogue_fast_path_matches_canonicalization_and_preserves_errors() {
         .unwrap();
     assert_eq!(scratch, a);
 
-    // UTC aliases and repeated IANA time zones must agree and invalid zones must still error.
-    let dt_none = DateTimeOptions {
-        date_style: Some(StyleLength::Medium),
-        time_style: Some(StyleLength::Short),
-        time_zone: None,
-        ..Default::default()
-    };
-    let dt_utc = DateTimeOptions {
-        time_zone: Some("UTC".into()),
-        ..dt_none.clone()
-    };
-    let dt_etc = DateTimeOptions {
-        time_zone: Some("Etc/UTC".into()),
-        ..dt_none.clone()
-    };
-    let dt_ny = DateTimeOptions {
-        time_zone: Some("America/New_York".into()),
-        ..dt_none.clone()
-    };
-    let dt_bad = DateTimeOptions {
-        time_zone: Some("Mars/Olympus_Mons".into()),
-        ..dt_none.clone()
-    };
+    // A style selects the pattern. All zones share it, including the default.
     let ts = 1_700_000_000_000i64;
-    let d_none = cat.format_datetime("en-US", &dt_none, ts).unwrap();
-    let d_utc = cat.format_datetime("en-US", &dt_utc, ts).unwrap();
-    let d_etc = cat.format_datetime("en-US", &dt_etc, ts).unwrap();
-    assert!(!d_none.contains("UTC"));
-    assert_eq!(d_utc, d_etc);
-    assert!(d_utc.contains("UTC"));
-    let d_ny1 = cat.format_datetime("en-US", &dt_ny, ts).unwrap();
-    let d_ny2 = cat.format_datetime("en-US", &dt_ny, ts).unwrap();
-    assert_eq!(d_ny1, d_ny2);
-    scratch.clear();
-    cat.format_datetime_into("en-US", &dt_ny, ts, &mut scratch)
-        .unwrap();
-    assert_eq!(scratch, d_ny1);
-    assert!(cat.format_datetime("en-US", &dt_bad, ts).is_err());
+    for (style, name_count) in [
+        (StyleLength::Short, 0),
+        (StyleLength::Medium, 0),
+        (StyleLength::Long, 1),
+        (StyleLength::Full, 1),
+    ] {
+        let options = DateTimeOptions {
+            date_style: Some(StyleLength::Medium),
+            time_style: Some(style),
+            ..Default::default()
+        };
+        let in_zone = |name: &str| DateTimeOptions {
+            time_zone: Some(name.into()),
+            ..options
+        };
+        let utc = cat.format_datetime("en-US", &options, ts).unwrap();
+        let builds = cat.formatter_builds();
+        for name in ["UTC", "Etc/UTC"] {
+            assert_eq!(
+                cat.format_datetime("en-US", &in_zone(name), ts).unwrap(),
+                utc
+            );
+        }
+        let ny = in_zone("America/New_York");
+        let local = cat.format_datetime("en-US", &ny, ts).unwrap();
+        assert_ne!(local, utc);
+        assert_eq!(cat.format_datetime("en-US", &ny, ts).unwrap(), local);
+        scratch.clear();
+        cat.format_datetime_into("en-US", &ny, ts, &mut scratch)
+            .unwrap();
+        assert_eq!(scratch, local);
+        for (opts, expected) in [(&options, utc), (&ny, local)] {
+            let parts = cat.format_datetime_parts("en-US", opts, ts).unwrap();
+            let names = parts.iter().filter(|p| p.part_type == "timeZoneName");
+            assert_eq!(names.count(), name_count, "{style:?}: {parts:?}");
+            assert!(parts.iter().all(|p| !p.value.is_empty()));
+            assert_eq!(
+                parts.into_iter().map(|p| p.value).collect::<String>(),
+                expected
+            );
+        }
+        assert_eq!(cat.formatter_builds(), builds, "{style:?}");
+        assert!(cat
+            .format_datetime("en-US", &in_zone("Mars/Olympus_Mons"), ts)
+            .is_err());
+    }
 
     // Invalid locales must still be refused after warm cache hits.
     assert!(cat

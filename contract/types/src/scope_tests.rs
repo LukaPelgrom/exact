@@ -876,3 +876,70 @@ fn equality_with_an_unresolved_payload_still_checks_the_action() {
     )
     .is_empty());
 }
+
+const SPLIT_FNS: &str = r#"fn single(r: Router) -> bool = splitCollapsed(r, "home")
+fn narrow(r: Router) -> bool = single(r)"#;
+
+fn split_scope(functions: &str, bindings: &str, guard: &str, expected: &[&str]) {
+    let source = format!(
+        r#"{functions}
+routes nav:
+  home "/" split Page:
+    when {guard} else redirect login
+    item "/item" Page
+  login "/login" Page
+component App:
+  {bindings}
+  view:
+    outlet
+component Page:
+  view:
+    text "Page"
+"#
+    );
+    let file = contract_syntax::parse(&source).unwrap();
+    let errors = crate::check_all(&file, false, |_| false, None)
+        .err()
+        .unwrap_or_default();
+    let ids: Vec<_> = errors.iter().map(|e| e.id).collect();
+    assert_eq!(ids, expected, "{source}\n{errors:?}");
+    for error in errors {
+        let line = source.lines().nth(error.span.line as usize - 1).unwrap();
+        let token = &line[error.span.col as usize - 1..error.span.end_col as usize - 1];
+        assert_eq!(token, "splitCollapsed", "{error}");
+        for hint in ["splitCollapsed", "view", "derive", "no route guard"] {
+            assert!(error.message.contains(hint), "{error}");
+        }
+    }
+}
+
+#[test]
+fn split_read_in_a_root_initializer() {
+    let error = &["type-initializer-scope"];
+    let init = r#"state initial = splitCollapsed(nav, "home")"#;
+    split_scope("", init, "initial", error);
+    split_scope(SPLIT_FNS, "state initial = narrow(nav)", "true", error);
+}
+
+#[test]
+fn split_read_in_a_route_guard() {
+    let error = &["type-route-guard-scope"];
+    split_scope("", "", r#"splitCollapsed(nav, "home")"#, error);
+    split_scope(SPLIT_FNS, "", "narrow(nav)", error);
+}
+
+#[test]
+fn split_read_in_a_derive_used_by_a_guard() {
+    let error = &["type-route-guard-scope"];
+    let derives = "derive allowed = visible\n  derive visible = narrow(nav)";
+    split_scope(SPLIT_FNS, derives, "allowed", error);
+    let local = "[true].some(allowed => allowed)";
+    split_scope(SPLIT_FNS, derives, local, &[]);
+}
+
+#[test]
+fn split_read_respects_function_shadowing() {
+    let shadow = "fn splitCollapsed(r: Router, name: string) -> bool = true";
+    let call = r#"splitCollapsed(nav, "home")"#;
+    split_scope(shadow, &format!("state initial = {call}"), call, &[]);
+}

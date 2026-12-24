@@ -38,6 +38,13 @@ pub(super) fn inspect<const SELECT: u32>(
         {
             missing_resource("resources.members-unlinked");
         }
+        if !links.data.is_some_and(|link| link.visit_inputs.is_some())
+            && p.visit_inputs
+                .binary_search_by_key(&res_id.0, |v| v.resource.0)
+                .is_ok()
+        {
+            missing_resource("resources.visit-inputs-unlinked");
+        }
         let src = p.str(r.source);
         let page = SELECT & PAGINATED != 0 && p.pagination(res_id).is_some();
         if page && p.fetch_named(src).is_some() && links.fetches.is_some_and(|f| f.page.is_none()) {

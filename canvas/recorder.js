@@ -5,7 +5,9 @@
 // Chrome's answers. The same module runs in a native executor and in the
 // page's realm on the web.
 
+import { mixed, relative } from "./derived.js";
 import { M, matrixFromTransform, matrixInit } from "./matrix.js";
+import { SPACES, encoded, hsl, hwb, isFunction, isSpace, mul3, srgbOf, toLinear, turn } from "./spaces.js";
 import { double, finite, isObject, long, mustBe, need, sequence, throwDom, toNumber } from "./webidl.js";
 
 import { ANGLE, BASE_SIZE, CSS_NUMBER, F32_MAX, LENGTH, NUMBER, angle, computed, fnum, fontMath, lengthPx } from "./calc.js";
@@ -81,23 +83,20 @@ function number(t) {
   return Number.isFinite(v) ? v : null;
 }
 const channel = (v) => Math.round(Math.min(255, Math.max(0, v)));
-function alphaOf(t) {
-  let a = 1;
-  if (t !== undefined) { const c = component(t); if (!c) return null; a = c.pct !== undefined ? c.pct / 100 : c.num; }
-  return Math.round(Math.min(1, Math.max(0, a)) * 255) / 255;
+function opacityOf(t) {
+  if (t === undefined) return 1;
+  const c = component(t);
+  return c && Math.min(1, Math.max(0, c.pct !== undefined ? c.pct / 100 : c.num));
 }
-function hsl(h, s, l) {
-  h = ((h % 360) + 360) % 360;
-  const f = (n) => { const k = (n + h / 30) % 12, a = s * Math.min(l, 1 - l); return l - a * Math.min(Math.max(Math.min(k - 3, 9 - k), -1), 1); };
-  return [f(0), f(8), f(4)];
-}
+const missingOf = ([x, y, z], alpha) => [x === "none", y === "none", z === "none", alpha === "none"];
 function modernArgs(body) {
   const [main, alpha, extra] = body.split("/", 3);
   if (extra !== undefined) return null;
   const parts = main.trim().split(/\s+/, 4);
   return parts.length === 3 ? [parts, alpha?.trim()] : null;
 }
-function functional(name, body, calculated) {
+// The pixels, or with `written` the components of its own space, which a mix reads.
+function functional(name, body, calculated, written) {
   const legacy = body.includes(",");
   let parts, alpha;
   if (legacy) {
@@ -113,12 +112,15 @@ function functional(name, body, calculated) {
   const rgb = name === "rgb" || name === "rgba";
   const c = [component(parts[0], rgb ? null : number), component(parts[1]), component(parts[2])];
   if (c.some((x) => !x)) return null;
-  const a = alphaOf(alpha);
-  if (a === null) return null;
+  const opacity = opacityOf(alpha);
+  if (opacity === null) return null;
+  const a = Math.round(opacity * 255) / 255;
+  const own = (space, c) => ({ space, c, alpha: opacity, missing: missingOf(parts, alpha) });
   if (rgb) {
     const pct = c.filter((x) => x.pct !== undefined).length;
     if (legacy && pct !== 0 && pct !== 3) return null;
     const v = (x) => (x.pct !== undefined ? (x.pct * 255) / 100 : x.num);
+    if (written) return own("srgb", c.map((x) => Math.min(255, Math.max(0, v(x))) / 255));
     return [channel(v(c[0])), channel(v(c[1])), channel(v(c[2])), a];
   }
   if (name === "hsl" || name === "hsla" || name === "hwb") {
@@ -128,90 +130,114 @@ function functional(name, body, calculated) {
     const frac = (x) => (x.pct !== undefined ? Math.min(top, Math.max(0, x.pct / 100)) : !legacy ? Math.min(top, Math.max(0, x.num / 100)) : null);
     const s = frac(c[1]), l = frac(c[2]);
     if (s === null || l === null) return null;
-    let rgb;
-    if (name === "hwb") {
-      if (legacy) return null;
-      if (s + l >= 1) { const g = s / (s + l); rgb = [g, g, g]; }
-      else rgb = hsl(c[0].num, 1, 0.5).map((x) => x * (1 - s - l) + s);
-    } else rgb = hsl(c[0].num, s, l);
+    if (legacy && name === "hwb") return null;
+    if (written) return own(name.slice(0, 3), [turn(c[0].num), s * 100, l * 100]);
+    const rgb = (name === "hwb" ? hwb : hsl)(c[0].num, s, l);
     return [channel(rgb[0] * 255), channel(rgb[1] * 255), channel(rgb[2] * 255), a];
   }
   return null;
 }
 // The wide forms (canvas/src/color.rs `wide`): sRGB pixels, clipped, and
 // their own serialisation, as Chrome's getters return it.
-const mul3 = (m, v) => [0, 1, 2].map((i) => m[i][0] * v[0] + m[i][1] * v[1] + m[i][2] * v[2]);
-const XYZ_TO_SRGB = [[3.2409699419045226, -1.537383177570094, -0.4986107602930034], [-0.9692436362808796, 1.8759675015077202, 0.04155505740717559], [0.05563007969699366, -0.20397695888897652, 1.0569715142428786]];
-const D50_TO_D65 = [[0.955473421488075, -0.02309845494876471, 0.06325924320057072], [-0.0283697093338637, 1.0099953980813041, 0.021041441191917323], [0.012314014864481998, -0.020507649298898964, 1.330365926242124]];
-const P3_TO_XYZ = [[0.4865709486482162, 0.26566769316909306, 0.1982172852343625], [0.2289745640697488, 0.6917385218365064, 0.079286914093745], [0, 0.04511338185890264, 1.043944368900976]];
-const A98_TO_XYZ = [[0.5766690429101305, 0.1855582379065463, 0.1882286462349947], [0.29734497525053605, 0.6273635662554661, 0.0752914584939978], [0.02703136138641234, 0.07068885253582723, 0.9913375368376388]];
-const PROPHOTO_TO_XYZ_D50 = [[0.7977666449006423, 0.13518129740053308, 0.0313477341283922], [0.2880748288194013, 0.711835234241873, 0.00008993693872564], [0, 0, 0.8251046025104602]];
-const REC2020_TO_XYZ = [[0.6369580483012914, 0.14461690358620832, 0.1688809751641721], [0.2627002120112671, 0.6779980715188708, 0.05930171646986196], [0, 0.028072693049087428, 1.060985057710791]];
-const signed = (c, f) => Math.sign(c) * f(Math.abs(c));
-const rec2020Linear = (c) => signed(c, a => a < 0.018053968510807 * 4.5 ? a / 4.5 : ((a + 1.09929682680944 - 1) / 1.09929682680944) ** (1 / 0.45));
-const toLinear = (c) => { const a = Math.abs(c); return Math.sign(c) * (a <= 0.04045 ? a / 12.92 : ((a + 0.055) / 1.055) ** 2.4); };
-const fromLinear = (c) => { const a = Math.abs(c); return Math.min(1, Math.max(0, Math.sign(c) * (a <= 0.0031308 ? 12.92 * a : 1.055 * a ** (1 / 2.4) - 0.055))); };
-function labToLinear(l, a, b) {
-  const K = 24389 / 27, E = 216 / 24389, f1 = (l + 16) / 116, f0 = a / 500 + f1, f2 = f1 - b / 200;
-  const x = f0 ** 3 > E ? f0 ** 3 : (116 * f0 - 16) / K, y = l > K * E ? f1 ** 3 : l / K, z = f2 ** 3 > E ? f2 ** 3 : (116 * f2 - 16) / K;
-  return mul3(XYZ_TO_SRGB, mul3(D50_TO_D65, [x * 0.3457 / 0.3585, y, z * (1 - 0.3457 - 0.3585) / 0.3585]));
-}
-function oklabToLinear(l, a, b) {
-  const l_ = (l + 0.3963377774 * a + 0.2158037573 * b) ** 3, m_ = (l - 0.1055613458 * a - 0.0638541728 * b) ** 3, s_ = (l - 0.0894841775 * a - 1.2914855480 * b) ** 3;
-  return [4.0767416621 * l_ - 3.3077115913 * m_ + 0.2309699292 * s_, -1.2684380046 * l_ + 2.6097574011 * m_ - 0.3413193965 * s_, -0.0041960863 * l_ - 0.7034186147 * m_ + 1.7076147010 * s_];
-}
-const WIDE = { lab: 0, lch: 1, oklab: 2, oklch: 3 };
-const WIDE_SPACES = { srgb: 4, "srgb-linear": 5, "display-p3": 6, xyz: 7, "xyz-d65": 7, "xyz-d50": 8, "a98-rgb": 9, "prophoto-rgb": 10, rec2020: 11 };
+const fromLinear = (c) => Math.min(1, Math.max(0, encoded(c)));
+const PERCENT = new Map([["lab", [100, 125, 125]], ["lch", [100, 150, 0]], ["oklab", [1, 0.4, 0.4]], ["oklch", [1, 0.4, 0]]]);
 function wide(name, body) {
-  let space = null, kind;
+  let space = name;
   if (name === "color") {
     const t = body.trimStart(), end = t.search(/\s/);
     if (end < 0) return null;
-    space = t.slice(0, end); body = t.slice(end); kind = WIDE_SPACES[space];
-  } else kind = WIDE[name];
-  if (kind === undefined) return null;
+    space = t.slice(0, end); body = t.slice(end);
+    if (space === "xyz") space = "xyz-d65";
+    if (!isSpace(space) || isFunction(space)) return null;
+  } else if (!PERCENT.has(name)) return null;
   const args = modernArgs(body);
   if (!args) return undefined;
   const [parts, a] = args;
-  const polar = kind === 1 || kind === 3;
+  const polar = space === "lch" || space === "oklch";
   const c = [component(parts[0]), component(parts[1]), component(parts[2], polar ? fnum : null)];
   if (c.some((x) => !x)) return undefined;
-  const pct = [[100, 125, 125], [100, 150, 0], [1, 0.4, 0.4], [1, 0.4, 0], [1, 1, 1], [1, 1, 1], [1, 1, 1], [1, 1, 1], [1, 1, 1]][kind] ?? [1, 1, 1];
+  const pct = PERCENT.get(space) ?? [1, 1, 1];
   const v = [];
   for (let i = 0; i < 3; i++) {
     if (c[i].pct === undefined) v.push(c[i].num);
     else if (polar && i === 2) return undefined;
     else v.push(c[i].pct / 100 * pct[i]);
   }
-  if (kind <= 1) v[0] = Math.min(100, Math.max(0, v[0]));
-  if (kind === 2 || kind === 3) v[0] = Math.min(1, Math.max(0, v[0]));
-  if (polar) { v[1] = Math.max(0, v[1]); v[2] = ((v[2] % 360) + 360) % 360; }
-  let alpha = 1;
-  if (a !== undefined) { const x = component(a); if (!x) return undefined; alpha = x.pct !== undefined ? x.pct / 100 : x.num; }
-  alpha = Math.min(1, Math.max(0, alpha));
-  const rad = (d) => d * Math.PI / 180;
-  const lin = kind === 0 ? labToLinear(v[0], v[1], v[2]) : kind === 1 ? labToLinear(v[0], v[1] * Math.cos(rad(v[2])), v[1] * Math.sin(rad(v[2])))
-    : kind === 2 ? oklabToLinear(v[0], v[1], v[2]) : kind === 3 ? oklabToLinear(v[0], v[1] * Math.cos(rad(v[2])), v[1] * Math.sin(rad(v[2])))
-    : kind === 4 ? v.map(toLinear) : kind === 5 ? v : kind === 6 ? mul3(XYZ_TO_SRGB, mul3(P3_TO_XYZ, v.map(toLinear)))
-    : kind === 7 ? mul3(XYZ_TO_SRGB, v)
-    : kind === 9 ? mul3(XYZ_TO_SRGB, mul3(A98_TO_XYZ, v.map(c => signed(c, a => a ** (563 / 256)))))
-    : kind === 10 ? mul3(XYZ_TO_SRGB, mul3(D50_TO_D65, mul3(PROPHOTO_TO_XYZ_D50, v.map(c => signed(c, a => a <= 16 / 512 ? a / 16 : a ** 1.8)))))
-    : kind === 11 ? mul3(XYZ_TO_SRGB, mul3(REC2020_TO_XYZ, v.map(rec2020Linear)))
-    : mul3(XYZ_TO_SRGB, mul3(D50_TO_D65, v));
+  if (PERCENT.has(space)) v[0] = Math.min(pct[0], Math.max(0, v[0]));
+  if (polar) { v[1] = Math.max(0, v[1]); v[2] = turn(v[2]); }
+  const alpha = opacityOf(a);
+  return alpha === null ? undefined : { space, c: v, alpha, missing: missingOf(parts, a) };
+}
+/** A colour in its own space, as `parseColor` returns it. */
+function painted(w) {
+  const { space, c, alpha, missing } = w, lin = SPACES[space][0](c);
   const out = [...lin.map((x) => channel(fromLinear(x) * 255)), Math.round(alpha * 255) / 255];
   out.lin = lin;
-  if (space === "xyz") space = "xyz-d65";
-  const prefix = space ? `color(${space} ` : `${name}(`;
+  const prefix = isFunction(space) ? `${space}(` : `color(${space} `;
+  const unit = space === "hsl" || space === "hwb" ? "%" : "";
   function write(format, opacity) {
     // A missing component is zero in the pixels and `none` in the text (CSS Color 4 §4.4).
-    const channels = v.map((n, i) => parts[i] === "none" ? "none" : format(n));
-    const suffix = a === "none" ? " / none" : opacity < 1 ? ` / ${format(opacity)}` : "";
+    const channels = c.map((n, i) => missing[i] ? "none" : i ? format(n) + unit : format(n));
+    const suffix = missing[3] ? " / none" : opacity < 1 ? ` / ${format(opacity)}` : "";
     return prefix + channels.join(" ") + suffix + ")";
   }
   // Two Display P3 colours with the same getter text can draw different bytes.
   out.text = write(jsNumber, alpha);
   out.shown = write(writtenNumber, single(alpha));
   return out;
+}
+// Bound components before conversion so an overflowing angle cannot put NaN in the list.
+const floatRange = (v) => Number.isNaN(v) ? 0 : Math.max(-F32_MAX, Math.min(F32_MAX, v));
+// The arguments of a relative `rgb()`, `hsl()` or `hwb()`, which keep what lies outside sRGB.
+function unclamped(space, body) {
+  const args = modernArgs(body);
+  if (!args) return null;
+  const [parts, a] = args, alpha = opacityOf(a), rgb = space === "srgb";
+  const c = parts.map((part, i) => {
+    const v = component(part, i || rgb ? null : number);
+    if (!v || (v.pct !== undefined && !i && !rgb)) return null;
+    if (rgb) return floatRange(v.pct !== undefined ? v.pct * 255 / 100 : v.num) / 255;
+    return i ? floatRange(v.pct ?? v.num) : turn(floatRange(v.num));
+  });
+  return alpha === null || c.includes(null) ? null : { space, c, alpha, missing: missingOf(parts, a) };
+}
+// Held to the ranges of a literal, so that the text reads back as the same colour.
+function bounded(w) {
+  w.c = w.c.map(floatRange);
+  const hold = (v, max = Infinity) => Math.min(max, Math.max(0, v)), [x, y, z] = w.c, { space } = w;
+  if (space === "hsl") return { ...w, c: [x, hold(y, 100), hold(z, 100)] };
+  if (space === "hwb") return { ...w, c: [x, hold(y), hold(z)] };
+  return PERCENT.has(space) ? { ...w, c: [hold(x, PERCENT.get(space)[0]), y, z] } : w;
+}
+// As Chrome keeps it. An `hsl` or `hwb` colour becomes `color(srgb …)`, unless a component is
+// missing. An opaque one with a missing component, like a relative `rgb()` with one, becomes 8-bit sRGB.
+function resolved(w, rgb) {
+  if (!rgb && w.space !== "hsl" && w.space !== "hwb") return painted(bounded(w));
+  const c = srgbOf(w.space, w.c);
+  if (!w.missing.includes(true)) return painted({ ...w, space: "srgb", c });
+  if (w.alpha < 1) return painted(bounded(w));
+  return [...c.map((v) => channel(v * 255)), 1];
+}
+// A colour written as its bytes, in components.
+const plain = (c) => ({ space: "srgb", c: c.slice(0, 3).map((v) => v / 255), alpha: c[3], missing: [false, false, false, false] });
+const MAX_DEPTH = 32; // How deep colours nest.
+function derived(s, current, depth) {
+  const open = s.indexOf("(");
+  if (open < 0 || !s.endsWith(")") || depth === MAX_DEPTH) return null;
+  const name = s.slice(0, open), body = s.slice(open + 1, -1);
+  const read = (inner) => {
+    const s = inner.trim(), w = parseLiteral(s, true) ?? derived(s, current, depth + 1);
+    if (w === "current") return plain(current);
+    if (w) w.c = w.c.map(floatRange);
+    return w;
+  };
+  if (name === "color-mix") {
+    return mixed(body, read, (t) => component(t)?.pct ?? null);
+  }
+  const from = relative(name, body, read);
+  if (!from) return null;
+  const modern = name === "color" || PERCENT.has(name);
+  return modern ? wide(name, from.args) : unclamped(from.space, from.args);
 }
 // A `display-p3` canvas's colours (LLP 1100 D12a; color/src/lib.rs
 // `LINEAR_SRGB_TO_P3`, the same digits, so the two agree to the byte).
@@ -223,26 +249,39 @@ function operands(c, p3) {
   if (!p3) return c.slice(0, 4);
   return [...bytesThrough(LINEAR_SRGB_TO_P3, c.lin ?? c.slice(0, 3).map((v) => toLinear(v / 255))), c[3]];
 }
-/** A CSS colour as `[r, g, b, a]` (a wide one with its `.text`), `"current"`, or null. */
-export function parseColor(input) {
+/**
+ * A CSS colour as `[r, g, b, a]` (a wide one with its `.text`), `"current"`, or null.
+ * `current` is what `currentColor` stands for inside another colour.
+ */
+export function parseColor(input, current = BLACK) {
   const raw = String(input);
   // Reject non-CSS whitespace before trim() or split() can consume it.
   const nonCSS = /[^\S \t\n\r\f]/;
   if (nonCSS.test(raw) && nonCSS.test(raw.replace(/\/\*[\s\S]*?(?:\*\/|$)/g, ""))) return null;
   const s = raw.trim().toLowerCase();
+  const literal = parseLiteral(s);
+  if (literal) return literal;
+  // Only the outermost colour can discard the written hue of a gray.
+  const w = derived(s, current, 0);
+  return w ? resolved(w, s.startsWith("rgb")) : null;
+}
+// `written` asks for the colour in its own components instead of as pixels.
+function parseLiteral(s, written) {
+  const bytes = (c) => c && written ? plain(c) : c;
   if (s === "currentcolor") return "current";
-  if (s === "transparent") return [0, 0, 0, 0];
-  if (s.startsWith("#")) return hexColor(s.slice(1));
+  if (s === "transparent") return bytes([0, 0, 0, 0]);
+  if (s.startsWith("#")) return bytes(hexColor(s.slice(1)));
   const open = s.indexOf("(");
   if (open >= 0) {
     if (!s.endsWith(")")) return null;
     const name = s.slice(0, open), args = s.slice(open + 1, -1), body = computed(args);
     if (body === null) return null;
     const w = wide(name, body);
-    return w === null ? functional(name, body, body !== args) : w ?? null;
+    if (w === null) return functional(name, body, body !== args, written);
+    return w === undefined ? null : written ? w : painted(w);
   }
   const i = NAMED.indexOf(s);
-  return i >= 0 && i % 2 === 0 ? hexColor(NAMED[i + 1]) : null;
+  return i >= 0 && i % 2 === 0 ? bytes(hexColor(NAMED[i + 1])) : null;
 }
 function alphaText(a) {
   const byte = Math.round(a * 255);
@@ -704,9 +743,8 @@ class Inner {
     else this.op(fill ? OP.FillColor : OP.StrokeColor, operands(p.color, this.env.p3));
   }
   color(v) {
-    const c = parseColor(String(v));
-    if (c === "current") return this.env.currentColor ?? BLACK;
-    return c;
+    const current = this.env.currentColor ?? BLACK, c = parseColor(v, current);
+    return c === "current" ? current : c;
   }
   setTransform(m) {
     if (!m.every((v, i) => v === this.state.transform[i])) { this.state.transform = m; this.op(OP.SetTransform, m); }

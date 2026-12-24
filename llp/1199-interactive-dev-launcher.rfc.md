@@ -126,7 +126,7 @@ Add a dedicated interactive simulator module in `exact-apple-tool`, keeping `app
 
 ### D3 — Interactive live mode on the prebuilt iOS development host
 
-- The Core and Calls residents share one clock policy. On interactive launch, a plan that reads `exactTime()` samples the device date, time zone and locale before the first frame. A socket-driven launch keeps the fixed epoch, UTC and default locale so the same drive gives the same result on every simulator (LLP 1172.005 E13).
+- The Core and Calls residents share one clock policy. On interactive launch or `exact open ios <url> --live`, a plan that reads `exactTime()` samples the device date, time zone and locale before the first frame. An ordinary socket-driven launch keeps the fixed epoch, UTC and default locale so the same drive gives the same result on every simulator (LLP 1172.005 E13).
 - **Shared opening sequence in `apple/swift/App.swift` and `apple/development/Listener.swift`:**
   - Interactive launch and the socket listener share `sizeOpeningScene`. A root that declares cover uses its mounted view directly. For other routed plans, a temporary navigation controller measures the space below the bar.
   - On a covered launch, call `prepareOpeningViewport()` just before the engine opens the URL, including when the socket waits for its first command. For a computed fit or a later URL, sample after the engine resolves the route. Refuse a failed sample before publishing a frame. Check both launch paths with `resident_opening_child_reads_the_window_insets` (LLP 1245.000).
@@ -139,7 +139,7 @@ Add a dedicated interactive simulator module in `exact-apple-tool`, keeping `app
     6. Lend the live clock once after opening. Refuse a clock failure.
     7. Pump the transport and call `take()` to present the first frame and arm live wakes.
   - In `ScreenController.viewDidLayoutSubviews()` under `#if RESIDENT`:
-    - If `--host-socket <path>` is present, run `ResidentListener` unchanged.
+    - If `--host-socket <path>` is present, run the listener. For `OpenLive`, lend the monotonic clock before opening so mount timers and `performanceNow()` share a time base. Refuse a failed clock setup. Presenting the opening frame arms the native wake. The listener and its clock choice belong to the development build.
     - Else if `--interactive` is in `CommandLine.arguments`, call `first.openInteractive(location)` (where `location` defaults to `"exact3:///"`).
 - **Scope and honest capability boundaries:**
   - Before stamping a launch or reload, `exact dev` runs `Resident::preflight_interactive("dev-interactive", app)`. An initial `exact dev ios` refusal returns `dev.refused`. A shortcut or reload reports the error on standard error. If preflight refuses a reload, the current app keeps running. The next edit repeats the check.

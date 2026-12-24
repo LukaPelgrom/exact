@@ -19,8 +19,10 @@ use std::process::{Command, Stdio};
 mod lookup;
 pub use lookup::{lookup, provenance};
 mod selection;
+mod unsaved;
 mod web_test;
 pub use selection::{deselect, select};
+pub(crate) use unsaved::not_saved;
 
 type Done = Result<Outcome, Diagnostic>;
 
@@ -595,6 +597,12 @@ fn target(request: &Request) -> &str {
 }
 
 pub fn open(request: &Request) -> Outcome {
+    let live = request.flag("live");
+    if live && !request.host.is_some_and(crate::is_ios) {
+        return conflicting(
+            "Use `exact open ios / --live` or omit --live for a replayable session.",
+        );
+    }
     if request.flag("handle") && request.host.is_none() {
         return conflicting("--handle needs a named host, such as web or ios");
     }
@@ -603,11 +611,13 @@ pub fn open(request: &Request) -> Outcome {
     acted(request, connected, |client| {
         let url = target(request).to_string();
         if let Some(host) = request.host {
-            let op = Op::StartOpen {
-                host: host.into(),
-                url,
+            let host = host.to_owned();
+            let op = if live {
+                Op::StartLiveOpen { host, url }
+            } else {
+                Op::StartOpen { host, url }
             };
-            let info = asked(client, Some(host), op, pick!(Answer::Handle, h => h))?;
+            let info = asked(client, request.host, op, pick!(Answer::Handle, h => h))?;
             if request.flag("handle") {
                 return Ok(handle_outcome(info, client.checkpoint()));
             }
@@ -1198,88 +1208,6 @@ pub fn close(request: &Request) -> Outcome {
     })
 }
 
-/// The edits the app took that its origin collection did not save as the session ended,
-/// one finding for each way: refused by the writer (during the end, or before it and still
-/// shown), answered by a writer that could not confirm them, and not answered within the
-/// end's wait. Then, as warnings, since nothing the person did is lost: the served replies
-/// not known stored, and the store's refusal of its close.
-pub(crate) fn not_saved(left: &api::Ended) -> Vec<Diagnostic> {
-    let mut findings = edits_not_saved(left);
-    let warning = |message: String, lost: &str| {
-        let mut finding = Diagnostic::new(ids::SESSION_REFUSED, message).lost(lost);
-        finding.severity = exact_diag::Severity::Warning;
-        finding
-    };
-    if left.unstored_replies > 0 {
-        let n = left.unstored_replies;
-        let (replies, was) = if n == 1 {
-            ("reply", "was")
-        } else {
-            ("replies", "were")
-        };
-        findings.push(warning(
-            format!("{n} {replies} of the collection's source {was} not known stored when the session ended"),
-            "A reply is not an edit the app took: the next launch shows what the store holds and asks the source again.",
-        ));
-    }
-    if let Some(why) = &left.store_close {
-        findings.push(warning(
-            format!("the collection's store refused its close: {why}"),
-            "What the writer answered as saved stays saved; the next launch recovers the store.",
-        ));
-    }
-    findings
-}
-
-/// The edits the app took that its origin collection did not save, one finding a way.
-fn edits_not_saved(left: &api::Ended) -> Vec<Diagnostic> {
-    let unanswered = left.unsaved - left.refused - left.unconfirmed;
-    let within = match left.within_ms % 1000 {
-        0 => format!("{} s", left.within_ms / 1000),
-        _ => format!("{} ms", left.within_ms),
-    };
-    let ways = [
-        (
-            left.refused,
-            ("was", "were"),
-            "refused by the collection's writer".to_string(),
-            "The app's data holds none of them.",
-        ),
-        (
-            left.unconfirmed,
-            ("", ""),
-            "may or may not be saved: the writer could not confirm".into(),
-            "Open the app again to see which its data holds.",
-        ),
-        (
-            unanswered,
-            ("", ""),
-            format!("had no answer from the collection's writer within {within}"),
-            "The app's data holds none of them, unless the writer finished one as it stopped.",
-        ),
-    ];
-    let finding = |(count, verb, what, lost): (usize, (&str, &str), String, &str)| {
-        let (edits, verb) = if count == 1 {
-            ("edit", verb.0)
-        } else {
-            ("edits", verb.1)
-        };
-        let verb = if verb.is_empty() {
-            String::new()
-        } else {
-            format!("{verb} ")
-        };
-        let message = format!("{count} {edits} the app took {verb}{what}");
-        let title = format!("Read the rule for {}", ids::SESSION_REFUSED.name);
-        let explain = ["exact", "explain", ids::SESSION_REFUSED.name];
-        let fix = Fix::command(title, Applicability::None, explain);
-        Diagnostic::new(ids::SESSION_REFUSED, message)
-            .lost(lost)
-            .fix(fix)
-    };
-    ways.into_iter().filter(|w| w.0 > 0).map(finding).collect()
-}
-
 /// The session's name: its directory's, which qualifies its tickets for `why`.
 fn session_name(r: &Request) -> String {
     let dir = crate::default_dir(&r.cwd).ok();
@@ -1429,8 +1357,10 @@ pub(crate) fn open_host(
     hosts: &mut crate::hosts::Running,
     host: &str,
     url: String,
+    live: bool,
     dir: &Path,
 ) -> crate::api::OpenVerdict {
+    let first_live = live && !hosts.live(host);
     let mut on = |r| -> Result<Hosted, Diagnostic> {
         let answer = hosts.drive(host, r).map_err(|r| {
             let d = refused(r);
@@ -1443,12 +1373,20 @@ pub(crate) fn open_host(
         answer.result.map_err(|d| *d)
     };
     let result = (|| {
-        let Hosted::Requests(before) = on(Record::Requests)? else {
+        // A read launches a held host. A new live host has no prior requests.
+        let before = if first_live {
+            vec![]
+        } else if let Hosted::Requests(work) = on(Record::Requests)? {
+            work
+        } else {
             return Err(internal("no requests"));
         };
         exact_session_host::stage::write(dir, "first scene").map_err(|e| internal(&e))?;
-        if let Hosted::Opened(Err(r)) = on(Record::Open(url))? {
-            return Err(unrouted(r));
+        let open = if live { Record::OpenLive } else { Record::Open };
+        match on(open(url))? {
+            Hosted::Opened(Ok(_)) => {}
+            Hosted::Opened(Err(r)) => return Err(unrouted(r)),
+            answer => return Err(other(answer)),
         }
         let Hosted::Requests(after) = on(Record::Requests)? else {
             return Err(internal("no requests"));

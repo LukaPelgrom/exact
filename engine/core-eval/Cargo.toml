@@ -20,7 +20,7 @@ exact-motion = { path = "../../motion" }
 libm = "=0.2.16"
 
 [lints.rust]
-unexpected_cfgs = { level = "warn", check-cfg = ['cfg(exact_core_no_std)'] }
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(exact_localized)', 'cfg(exact_core_product)', 'cfg(exact_core_no_std)'] }
 
 [dev-dependencies]
 contract = { path = "../../contract/cli" }

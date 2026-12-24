@@ -323,8 +323,11 @@ impl Visit for PlanProject<'_> {
             }
         }
         let base = members.value_scratch_len();
-        for (slot, field) in slots.iter_mut().zip(fields) {
-            let v = match slot.take() {
+        for ((slot, field), id) in slots.iter_mut().zip(fields).zip(range.iter()) {
+            let v = match slot.take().or_else(|| {
+                let row = self.plan.default_for(id)?;
+                self.plan.default_value(row).map(Ok)
+            }) {
                 Some(Ok(v)) => v,
                 Some(Err(e)) => {
                     members.truncate_values(base);

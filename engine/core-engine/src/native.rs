@@ -1,5 +1,5 @@
 //! Native scene readers consume the same published properties as the other hosts.
-use super::publication::{hidden_label, insert, side};
+use super::publication::{insert, side};
 use exact_core::{
     scene_delta::{columns::Value, Properties, ReaderProjection, StringProperty, Text, TextNode},
     scene_names::{HostRow, NodeNumbers, PublishedRows},
@@ -120,7 +120,7 @@ impl Navigation {
     pub fn extract(
         node: u32,
         row: &TextNode,
-        (kind, site): (Kind, Site),
+        site: Site,
         plan: &Plan,
         children: Option<Vec<u32>>,
     ) -> Result<NavUpdate, String> {
@@ -146,7 +146,7 @@ impl Navigation {
             matches!(c.get(PropId::Popovertarget as u16), Some(Value::Str(s)) if !s.with_str(str::is_empty))
                 || matches!(c.get(PropId::Commandfor as u16), Some(Value::Str(s)) if !s.with_str(str::is_empty))
         });
-        let node_type = if hidden_label(kind, site) {
+        let node_type = if site.hidden {
             NodeType::View
         } else {
             NodeType::from_wire(site.node_type).expect("admitted node kind")
@@ -220,7 +220,7 @@ impl Navigation {
         let update = Self::extract(
             host.node,
             &host.row,
-            site,
+            site.1,
             plan,
             Some(host.children.clone()),
         )?;
@@ -910,9 +910,15 @@ impl Dialogs {
             .and_then(|e| e.part.as_ref())
             .and_then(|(props, _)| props.carried())
             .is_some_and(|cols| {
-                [PropId::Commandfor, PropId::Command, PropId::Popovertarget]
-                    .iter()
-                    .any(|p| cols.get(*p as u16).is_some())
+                [
+                    PropId::Commandfor,
+                    PropId::Command,
+                    PropId::Popovertarget,
+                    #[cfg(exact_interest)]
+                    PropId::Interestfor,
+                ]
+                .iter()
+                .any(|p| cols.get(*p as u16).is_some())
             })
     }
 
@@ -1060,17 +1066,10 @@ impl Dialogs {
                 }
             } else if let Some(Value::Str(id)) = columns.get(PropId::Commandfor as u16) {
                 #[cfg(exact_invokers)]
-                let Some(target) =
-                    command.and_then(|c| resolve(node, id, c.with_str(is_popover_command)))
-                else {
-                    continue;
-                };
-                let command = match command {
-                    Some(text) => text.with_str(exact_scene::native_command)?,
-                    None => exact_scene::native_command("")?,
-                };
+                let target =
+                    command.and_then(|c| resolve(node, id, c.with_str(is_popover_command)));
                 #[cfg(not(exact_invokers))]
-                let target = id.with_str(|id| {
+                let target = Some(id.with_str(|id| {
                     self.targets
                         .get(id)
                         .and_then(|nodes| nodes.first().copied())
@@ -1079,8 +1078,25 @@ impl Dialogs {
                                 "commandfor `{id}` has no target; give the dialog or popover that id"
                             )
                         })
-                })?;
-                side(&mut tables.sides, Invocation::new(node, target, command));
+                })?);
+                if let Some(target) = target {
+                    let command = match command {
+                        Some(text) => text.with_str(exact_scene::native_command)?,
+                        None => exact_scene::native_command("")?,
+                    };
+                    side(&mut tables.sides, Invocation::new(node, target, command));
+                }
+            }
+            #[cfg(exact_interest)]
+            if let Some(Value::Str(id)) = columns.get(PropId::Interestfor as u16) {
+                if let Some(interest) = resolve(node, id, true) {
+                    let (inv, _) = tables
+                        .sides
+                        .invocations
+                        .entry(u64::from(node))
+                        .or_insert_with(|| (Invocation::new(node, 0, 0), String::new()));
+                    inv.interest = interest;
+                }
             }
         }
         for (&node, root) in &self.roots {
@@ -1171,6 +1187,8 @@ pub(super) fn has_dialog_prop(props: &Properties) -> bool {
         PropId::Commandfor,
         PropId::Command,
         PropId::ContextPopover,
+        #[cfg(exact_interest)]
+        PropId::Interestfor,
     ]
     .into_iter()
     .any(|p| c.get(p as u16).is_some())
@@ -1276,7 +1294,8 @@ pub(super) fn present<const SELECT: u32>(
         // Leave the first request pending until a window has rows to position.
         if axes != 0 && (!cfg!(exact_host_appkit) || core.list_total_count(row.id) != Some(0)) {
             let (x, y) = (left.unwrap_or_default(), top.unwrap_or_default());
-            side(sides, exact_scene::ScrollPosition::new(node, axes, x, y));
+            let request = axes + 3 * u32::from(presentation.smooth_scroll);
+            side(sides, exact_scene::ScrollPosition::new(node, request, x, y));
         }
     }
     // A symbol-only button has no text run to carry its own foreground.

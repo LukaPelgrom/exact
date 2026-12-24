@@ -1,4 +1,5 @@
 use super::*;
+use exact_module_schema::closure::SurfaceEntry;
 use resvg::tiny_skia::Pixmap;
 
 #[test]
@@ -334,6 +335,35 @@ fn stock_dice_requires_the_features_linked_in_each_template() {
             if missing {
                 assert!(result.native_reasons.iter().any(|r| r.kind == reason));
             }
+            if sdk == SdkTarget::Device && field == "images" {
+                check_legacy_image_exports(app.path(), manifest);
+            }
+        }
+    }
+}
+
+fn check_legacy_image_exports(app: &Path, mut host: HostPackManifest) {
+    for (package, symbol, supported) in [
+        ("exact/images", "image", true),
+        ("exact/images", "other", false),
+        ("other/images", "image", false),
+    ] {
+        host.hosts[0].surface_set.entries = BTreeSet::from([SurfaceEntry {
+            package_id: package.into(),
+            provider: "ios".into(),
+            slice: "default".into(),
+            symbol_kind: "view".into(),
+            symbol_name: symbol.into(),
+            view_commands: vec![],
+            target_schema_digest: "0".repeat(64),
+        }]);
+        let result = classify_template(app, SdkTarget::Device, &host);
+        assert_eq!(result.stampable, supported, "{package} {symbol}");
+        if !supported {
+            assert!(result
+                .native_reasons
+                .iter()
+                .any(|r| r.kind == "images_unsupported"));
         }
     }
 }

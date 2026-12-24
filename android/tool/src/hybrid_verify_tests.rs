@@ -860,6 +860,12 @@ fn seeded_hybrid_verify_refuses_bad_bundled_assets_empty_deflated_and_entry_over
             "unexpected hybrid APK entry",
         ),
         (
+            "assets/ExactNotices.txt",
+            &b"Terms"[..],
+            0,
+            "ExactNotices.txt without Android providers",
+        ),
+        (
             "assets/images/photo.jpg",
             &b"jpg"[..],
             0,

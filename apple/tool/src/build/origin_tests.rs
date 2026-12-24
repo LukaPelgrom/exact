@@ -536,6 +536,28 @@ fn ordered(name: &str, order: &str) -> (App, contract::CompiledCollection) {
 }
 
 #[test]
+fn field_defaults_select_the_origin_reader_only_for_a_populated_table() -> Result<()> {
+    for (text, expected) in [
+        (ORIGIN.to_owned(), "flat"),
+        (
+            ORIGIN.replace("title: string,", r#"title: string = "New","#),
+            "flat+defaults",
+        ),
+    ] {
+        let app = App::new("field-default", &text);
+        let compiled = contract::compile_path_collection_mapped(&app.source()).unwrap();
+        let selected = crate::selection::OriginArchive::for_envelope(&compiled.envelope)?;
+        let mut cargo = std::process::Command::new("cargo");
+        super::origin_product::select_code(&mut cargo, selected);
+        assert!(cargo
+            .get_envs()
+            .any(|(key, value)| key == "EXACT_ORIGIN_CODE"
+                && value == Some(std::ffi::OsStr::new(expected))));
+    }
+    Ok(())
+}
+
+#[test]
 fn the_apple_origin_selection_is_the_one_the_native_hosts_emit() -> Result<()> {
     use crate::selection::OriginCollection;
     let orders = [

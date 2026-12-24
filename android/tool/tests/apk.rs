@@ -900,6 +900,13 @@ fn hourly_builds_and_verifies_both_apks() {
         "the routed plan must link the checked router"
     );
     hello_symbols(&build::linked_symbols(&sdk, &core_library).unwrap()).unwrap();
+    let library = fs::read(&core_library).unwrap();
+    assert!(
+        !library
+            .windows(b"table.field_defaults".len())
+            .any(|s| s == b"table.field_defaults"),
+        "Hello linked the field default reader"
+    );
 
     let (library, fresh, _) = link_test_plan(&workspace, &sdk, &cache, &core);
     assert!(!fresh, "switching to the watched plan path must rebuild");

@@ -417,7 +417,8 @@ fn own_pairs(pairs: Pairs<'_>) -> BTreeMap<String, String> {
         .map(|(k, v)| (k.into_owned(), v.into_owned()))
         .collect()
 }
-pub(crate) fn split_query(url: &str) -> Result<(String, BTreeMap<String, String>), Refusal> {
+/// Decode every pair, including external parameters that a redirect forwards.
+pub fn split_query(url: &str) -> Result<(String, BTreeMap<String, String>), Refusal> {
     let (p, pairs) = split_query_pairs(url, |_| true)?;
     Ok((p.to_owned(), own_pairs(pairs)))
 }

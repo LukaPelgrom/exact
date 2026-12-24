@@ -833,3 +833,87 @@ component App:
     assert!(!owner_policy(&standalone).reports_owners());
     assert!(!exact_apple_session::inset_readers::inset_readers(&standalone).controller);
 }
+
+#[test]
+fn split_collapsed_is_checked_before_linking_and_again_at_load() {
+    use exact_core_link::{
+        dynamic, emit_android, emit_appkit, emit_appkit_development, emit_uikit,
+        emit_uikit_development,
+    };
+    use exact_core_plan::{Admitted, StyleColumn};
+    use exact_plan::Plan;
+
+    let source = r#"
+routes nav:
+  home "/" split width=300:
+    item "/item"
+component App:
+  state name = "home"
+  view:
+    text `${splitCollapsed(nav, "home")}`
+"#;
+    let query = r#"splitCollapsed(nav, "home")"#;
+    for bad in [
+        r#"nav, "item""#,
+        r#"nav, "missing""#,
+        "nav, name",
+        r#"name, "home""#,
+    ] {
+        let err = contract::compile(&source.replace(query, &format!("splitCollapsed({bad})")))
+            .err()
+            .unwrap();
+        assert!(err.to_string().contains("splitCollapsed"), "{err}");
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let app = dir.path();
+    std::fs::write(
+        app.join("app.json"),
+        r#"{"app":{"id":"com.example.inbox","name":"Inbox"}}"#,
+    )
+    .unwrap();
+    let preflight = |src: &str| {
+        std::fs::write(app.join("app.contract"), src).unwrap();
+        crate::build::resident::Resident::preflight("inbox", app)
+    };
+    let nonreader = source.replace(query, "true");
+    preflight(&nonreader).unwrap();
+    let err = preflight(source).unwrap_err().to_string();
+    assert!(
+        err.contains("splitCollapsed") && err.contains("standalone"),
+        "{err}"
+    );
+    let plain = contract::compile(&nonreader).unwrap();
+    let reader = contract::compile(source).unwrap();
+    let plan = Plan::decode(&reader.encode()).unwrap();
+    assert!(plain.resources.is_empty());
+    assert_eq!(plan.resources.len(), 1);
+    for emit in [
+        emit_uikit,
+        emit_appkit,
+        emit_uikit_development,
+        emit_appkit_development,
+    ] {
+        for (p, reads) in [(&plain, false), (&plan, true)] {
+            let links = emit(p, false, false, true, false).unwrap();
+            assert_eq!(links.contains(".with_split_reads()"), reads);
+        }
+    }
+    assert_eq!(emit_android(&plan).unwrap_err(), Plan::SPLIT_REMEDY);
+    for host in contract::MODULE_TARGETS {
+        let result =
+            contract::check_plan_target(&plan, host, None, std::path::Path::new("app.contract"));
+        match *host {
+            "ios" | "macos" | "linux" | "windows" => result.unwrap(),
+            _ => assert_eq!(result.unwrap_err()[0].message, Plan::SPLIT_REMEDY),
+        }
+    }
+    let load = |p: &Plan, links| Admitted::<true, { u32::MAX }>::new(p, links).is_ok();
+    let links = dynamic(StyleColumn::Ios);
+    assert!(load(&plain, links));
+    assert!(!load(&plan, links));
+    let selected = exact_core_link::split_readers(links, false);
+    assert!(load(&plan, selected));
+    let mut invalid = plan;
+    invalid.route_splits.clear();
+    assert!(!load(&invalid, selected));
+}

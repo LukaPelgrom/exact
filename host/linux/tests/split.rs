@@ -66,6 +66,36 @@ fn unsplit_hello_keeps_its_storage() {
     assert!(std::mem::size_of_val(&d.host) <= 7064);
 }
 
+#[test]
+fn installed_split_checks_the_same_reader_as_source() {
+    let mut plan = contract::compile(include_str!("split.contract")).unwrap();
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let app = exact_linux_api::describe(root, &plan, true).unwrap();
+    let load = |p: &exact_plan::Plan| {
+        let bytes = exact_linux_api::encode(&app, p).unwrap();
+        exact_linux_api::decode_desktop::<false, false>(&bytes)
+    };
+    load(&plan).unwrap();
+    panes::break_split_index(&mut plan);
+    assert!(load(&plan).unwrap_err().contains("viewport-fields"));
+}
+
+#[test]
+fn split_accepts_only_the_literal_placeholder() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    for value in [
+        r#""none""#,
+        "320",
+        r#"(splitCollapsed(nav, "home") ? "none" : "placeholder")"#,
+    ] {
+        let source = include_str!("split.contract")
+            .replace("main width", &format!("main navigationSplit={value} width"));
+        let plan = contract::compile(&source).unwrap();
+        let result = exact_linux_api::describe(root, &plan, true);
+        assert!(result.is_err(), "{value}");
+    }
+}
+
 /// Hosts with native bars cover this header and tablist. Linux draws both.
 #[test]
 fn the_drawn_header_and_tabs_stay_in_reach() {

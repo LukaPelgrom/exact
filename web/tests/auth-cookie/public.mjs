@@ -4,9 +4,9 @@ import {readFileSync} from 'node:fs';
 import {join} from 'node:path';
 import {suiteBrowser} from '../../../tools/browser/launch.mjs';
 
-export async function publicClient({publish, served, MANIFEST, until}) {
+export async function publicClient({publish, served, MANIFEST, until, account}) {
   const browser = await suiteBrowser('chromium', {});
-  let out, challenge, seed = '', exchanges = 0;
+  let out, challenge, onAuthorize, seed = '', exchanges = 0;
   const requests = [], leaked = [];
   const site = Bun.serve({hostname: '127.0.0.1', port: 0, async fetch(request) {
     const path = new URL(request.url).pathname;
@@ -47,6 +47,7 @@ export async function publicClient({publish, served, MANIFEST, until}) {
       assert.equal(query.get('code_challenge_method'), 'S256');
       assert.equal(query.get('prompt'), 'select_account');
       challenge = query.get('code_challenge');
+      if (!editing) await onAuthorize?.();
       redirect.searchParams.set('state', seed === 'state' ? 'wrong' : query.get('state'));
       redirect.searchParams.set('iss', seed === 'issuer' ? site.url.origin : api.url.origin);
       redirect.searchParams.set('code', 'approved');
@@ -59,12 +60,18 @@ export async function publicClient({publish, served, MANIFEST, until}) {
       const editing = body.get('client_id') === 'editor';
       assert.equal(body.get('resource'), editing ? 'https://example.org/edits' : 'https://example.org/books');
       assert.equal(createHash('sha256').update(body.get('code_verifier')).digest('base64url'), challenge);
-      return json({access_token: editing ? 'edit-only' : 'test-only', token_type: 'Bearer', expires_in: 300});
+      return json({access_token: editing ? 'edit-only' : 'test-only', token_type: 'Bearer',
+        expires_in: editing ? 60 : 300});
     }
     if (pathname === '/userinfo') {
       const auth = request.headers.get('Authorization');
       assert.ok(['Bearer test-only', 'Bearer edit-only'].includes(auth));
-      return json({sub: seed === 'mismatch' && auth === 'Bearer edit-only' ? 'someone-else' : 'reader'});
+      if (auth === 'Bearer edit-only') {
+        if (seed === 'denied') return new Response('private response', {headers, status: 401});
+        if (seed === 'missing') return json({});
+        if (seed === 'mismatch') return json({sub: 'someone-else'});
+      }
+      return json({sub: seed === 'other' ? 'other' : 'reader'});
     }
     assert.equal(pathname, '/api/me');
     const auth = request.headers.get('Authorization');
@@ -79,6 +86,7 @@ export async function publicClient({publish, served, MANIFEST, until}) {
       web: {kind: 'oauth2-pkce', origin: api.url.origin, clientId: 'public-browser',
         additionalClients: [{clientId: 'editor', origin: editor.url.origin, resource: 'https://example.org/edits'}]}});
     const source = readFileSync(join(import.meta.dir, 'routed.contract'), 'utf8')
+      .replace('      text receipt', '      text (match signInAttempt { case some(x) => x.message, case none => "" }) testId="outcome"\n      text receipt')
       .replace('source whoAmI', 'source edits() -> Profile:\n  url "' + editor.url.origin + '/api/edits"\n\nsource whoAmI')
       .replace('  resource hello', '  resource editsList = edits() as shape Profile\n  resource hello')
       .replace('      text profile.subject', '      text editsList.subject testId="edits"\n      text profile.subject')
@@ -90,32 +98,64 @@ export async function publicClient({publish, served, MANIFEST, until}) {
     await page.goto(site.url.origin + '/profile');
     await until(page, 'signed-out');
     await until(page, 'public', 'profile');
-    for (seed of ['issuer', 'state', 'mismatch', '']) {
+    const worker = page.workers().find(w => w.url().endsWith('/exact-oauth-worker.js'));
+    const clock = await worker.evaluateHandle(workerClock);
+    const expire = () => clock.evaluate(advance => advance(60000));
+    const cancelled = 'Sign-in failed or was cancelled';
+    for (const [failure, count, message] of [
+      ['issuer', 0, cancelled],
+      ['state', 0, cancelled],
+      ['denied', 2, "Check that UserInfo accepts the API's access token and allows requests from this origin."],
+      ['missing', 2, 'UserInfo must return a nonempty sub.'],
+      ['mismatch', 2, 'Sign in to the same account for every client. UserInfo must return the same sub for each one.'],
+    ]) {
+      seed = failure;
+      const before = exchanges;
       const next = page.waitForEvent('popup');
       await page.getByTestId('sign-in').click();
       const popup = await next;
       if (!popup.isClosed()) await popup.waitForEvent('close');
-      if (seed) {
-        await until(page, 'signed-out');
-        assert.equal(exchanges, seed === 'mismatch' ? 2 : 0);
-        assert.ok([...requests, ...edits].every(a => a === null));
-      }
+      await until(page, 'public', 'profile');
+      await until(page, 'signed-out');
+      assert.equal(await page.getByTestId('outcome').textContent(), message);
+      assert.equal(exchanges - before, count);
+      assert.ok([...requests, ...edits].every(a => a === null));
     }
+    seed = '';
+    await page.getByTestId('sign-in').click();
     await until(page, 'reader', 'subject');
     await until(page, 'private', 'profile');
     await until(page, 'can edit', 'edits');
-    assert.equal(exchanges, 4);
+    assert.equal(exchanges, 8);
     assert.ok(edits.includes('Bearer edit-only'));
     assert.ok(!edits.includes('Bearer test-only') && !requests.includes('Bearer edit-only'));
     assert.ok(requests.includes('Bearer test-only'));
+    await account(page, 'write', 'draft', 'pending');
+    await expire();
+    await until(page, 'signed-out');
+    await until(page, 'public', 'profile');
+    await until(page, 'public', 'edits');
+    await assert.rejects(account(page, 'read', 'draft'), /signed out/);
+    seed = 'other';
+    await page.getByTestId('sign-in').click();
+    await until(page, 'other', 'subject');
+    assert.equal(await account(page, 'read', 'draft'), null);
     await page.getByTestId('sign-out').click();
     await until(page, 'signed-out');
     await until(page, 'public', 'profile');
     await until(page, 'public', 'edits');
     assert.equal(edits.at(-1), null);
     assert.equal(requests.at(-1), null);
+    seed = '';
     await page.getByTestId('sign-in').click();
     await until(page, 'reader', 'subject');
+    assert.equal(await account(page, 'read', 'draft'), 'pending');
+    // Expiring the old login while the popup is open must leave the new attempt intact.
+    onAuthorize = expire;
+    seed = 'other';
+    await page.getByTestId('sign-in').click();
+    await until(page, 'other', 'subject');
+    assert.equal(await account(page, 'read', 'draft'), null);
     await page.reload();
     await until(page, 'signed-out');
     await until(page, 'public', 'profile');
@@ -127,4 +167,22 @@ export async function publicClient({publish, served, MANIFEST, until}) {
     editor.stop(true);
     await browser.close();
   }
+}
+
+// Advance only the worker. A session read or an API request would itself check expiry.
+function workerClock() {
+  let now = Date.now(), id = 0;
+  const timers = new Map();
+  Date.now = () => now;
+  self.setTimeout = (run, ms) => {
+    timers.set(++id, {run, at: now + ms});
+    return id;
+  };
+  self.clearTimeout = key => timers.delete(key);
+  return ms => {
+    now += ms;
+    for (const [key, {at, run}] of [...timers]) {
+      if (at <= now && timers.delete(key)) run();
+    }
+  };
 }

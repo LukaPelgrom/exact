@@ -278,7 +278,6 @@ fn replacing_every_page_does_not_copy_more_than_a_walk() {
 }
 
 fn pager_settles(pages: usize, key: &str, content: &str) {
-    use exact_scene::{Observed, Phase};
     let width = pages * 360;
     let source = format!(
         r#"component App
@@ -296,56 +295,13 @@ fn pager_settles(pages: usize, key: &str, content: &str) {
 "#
     );
     let plan = contract::compile(&source).unwrap();
-    let boot = |seed| {
-        let mut inputs = crate::failure_tests::test_host(Viewport {
-            width: 480.,
-            height: 420.,
-            font: 16.,
-        });
-        inputs.column = exact_core_plan::StyleColumn::Ios;
-        let mut engine = CoreEngine::new(&plan, 7, inputs).unwrap();
-        #[cfg(not(target_os = "android"))]
-        engine.set_row_pairs(Some(RowPairConfig::DEFAULT));
-        engine.tests.seed = seed;
-        engine.open("/").unwrap();
-        let mut host = Host {
-            engine,
-            scene: Default::default(),
-            last: None,
-        };
-        settle(&mut host).unwrap();
-        assert_eq!(host.scene.tables().sides.snapareas.len(), pages);
-        host
-    };
-    let mut delta = boot(Seed::None);
-    let mut whole = boot(Seed::FullProjection);
+    let mut delta = boot_pager(&plan, pages, Seed::None);
+    let mut whole = boot_pager(&plan, pages, Seed::FullProjection);
     let declarations = delta.engine.view.sites.repeated_reads.get();
     for offset in ["360", "0"] {
         let turn = |host: &mut Host| {
-            let node = host.node("p");
-            let h = host.scene.header;
-            let generation = host.scene.item(node).unwrap().node.generation;
-            let engine = &mut host.engine;
-            let before = engine.table_work().unwrap();
-            for phase in [Phase::Changed, Phase::Completed] {
-                let mut record = Observation::new(
-                    h.session,
-                    h.revision,
-                    h.generation,
-                    node,
-                    generation,
-                    1,
-                    Observed::Scroll as u32,
-                    phase as u32,
-                );
-                let value = offset.as_bytes().to_vec();
-                record.value_count = value.len() as u32;
-                assert_eq!(
-                    engine.post(Event::Observed { record, value }),
-                    Verdict::Queued
-                );
-                assert_eq!(engine.run(), Verdict::Accepted);
-            }
+            let before = host.engine.table_work().unwrap();
+            scroll_pager(host, offset);
             let bytes = present_one(host);
             let after = host.engine.table_work().unwrap();
             (
@@ -368,4 +324,178 @@ fn pager_settles(pages: usize, key: &str, content: &str) {
         );
     }
     assert_eq!(delta.engine.view.sites.repeated_reads.get(), declarations);
+}
+
+fn boot_pager(plan: &Plan, pages: usize, seed: Seed) -> Host {
+    let mut inputs = crate::failure_tests::test_host(Viewport {
+        width: 480.,
+        height: 420.,
+        font: 16.,
+    });
+    inputs.column = exact_core_plan::StyleColumn::Ios;
+    let mut engine = CoreEngine::new(plan, 7, inputs).unwrap();
+    #[cfg(not(target_os = "android"))]
+    engine.set_row_pairs(Some(RowPairConfig::DEFAULT));
+    engine.tests.seed = seed;
+    engine.open("/").unwrap();
+    let mut host = Host {
+        engine,
+        scene: Default::default(),
+        last: None,
+    };
+    settle(&mut host).unwrap();
+    assert_eq!(host.scene.tables().sides.snapareas.len(), pages);
+    host
+}
+
+fn scroll_pager(host: &mut Host, offset: &str) {
+    use exact_scene::{Observed, Phase};
+    let node = host.node("p");
+    let h = host.scene.header;
+    let generation = host.scene.item(node).unwrap().node.generation;
+    let engine = &mut host.engine;
+    for phase in [Phase::Changed, Phase::Completed] {
+        let mut record = Observation::new(
+            h.session,
+            h.revision,
+            h.generation,
+            node,
+            generation,
+            1,
+            Observed::Scroll as u32,
+            phase as u32,
+        );
+        let value = offset.as_bytes().to_vec();
+        record.value_count = value.len() as u32;
+        assert_eq!(
+            engine.post(Event::Observed { record, value }),
+            Verdict::Queued
+        );
+        assert_eq!(engine.run(), Verdict::Accepted);
+    }
+}
+
+#[test]
+fn clock_and_scrollend_edits_keep_unrelated_page_rows() {
+    clock_pager("", "");
+}
+
+#[test]
+fn clock_and_scrollend_edits_keep_unrelated_navigation_rows() {
+    clock_pager(
+        "routes nav:\n  home \"/\"\n",
+        " navigationKey=`${top(nav).id}` navigationBar=\"auto\"",
+    );
+}
+
+fn clock_pager(routes: &str, bar: &str) {
+    let mut compared = None;
+    for pages in [3, 91] {
+        let width = pages * 360;
+        let source = format!(
+            r#"{routes}component App:
+  state ticks = 0
+  state page = 0
+  state title = 0
+  state aligned = true
+  action tick:
+    ticks = ticks + 1
+  action settle:
+    page = page + 1
+  action rename:
+    title = title + 1
+  action toggle:
+    aligned = !aligned
+  task clock when true key=ticks:
+    after(1000, tick)
+  view:
+    main:
+      column{bar}:
+        header:
+          text `Diary ${{title}}` role="heading" aria-level=1
+        button "Rename" press=rename testId="rename"
+        button "Toggle" press=toggle testId="toggle"
+        text `Updated ${{ticks}}s ago, page ${{page}}`
+        scroll testId="p" width=360 height=220 overflow-x="auto" overflow-y="hidden" scroll-snap-type="x mandatory" scrollend=settle:
+          row width={width} height=220 flex-shrink=0:
+            for i in range({pages}) key=i:
+              text `Day ${{i}}` width=360 height=220 flex-shrink=0 scroll-snap-align=(i != 0 || aligned ? "start" : "none")
+"#
+        );
+        let plan = contract::compile(&source).unwrap();
+        let mut delta = boot_pager(&plan, pages, Seed::None);
+        let mut whole = boot_pager(&plan, pages, Seed::FullProjection);
+        let mut areas = pages;
+        for step in ["tick", "toggle", "scrollend", "rename", "tick", "toggle"] {
+            let turn = |host: &mut Host| {
+                match step {
+                    "tick" => {
+                        assert_eq!(host.engine.clock_due(Some(1000.)), Some(Verdict::Accepted))
+                    }
+                    "scrollend" => scroll_pager(host, "360"),
+                    button => assert_eq!(host.apply(&Op::Press(button)), "(Queued, Accepted)"),
+                }
+                present_one(host)
+            };
+            let before = delta.engine.table_work().unwrap();
+            assert_eq!(turn(&mut delta), turn(&mut whole), "{step}");
+            let after = delta.engine.table_work().unwrap();
+            let tables = delta.scene.tables();
+            assert_eq!(tables, whole.scene.tables());
+            assert_eq!(
+                delta.engine.view.last.as_ref().unwrap().tables,
+                whole.engine.view.last.as_ref().unwrap().tables
+            );
+            if step == "toggle" {
+                areas = if areas == pages { pages - 1 } else { pages };
+            }
+            assert_eq!(tables.sides.snapareas.len(), areas);
+            if step == "rename" && !bar.is_empty() {
+                assert!(tables
+                    .sides
+                    .chrome
+                    .values()
+                    .any(|(_, title)| title == "Diary 1"));
+            }
+            if matches!(step, "tick" | "scrollend") && cfg!(debug_assertions) {
+                let entries = after.entries_compared - before.entries_compared;
+                assert_eq!(*compared.get_or_insert(entries), entries, "{pages} pages");
+                assert_eq!(after.sites_projected - before.sites_projected, 1);
+                assert_eq!(after.bytes_copied, before.bytes_copied);
+                assert_eq!(after.acknowledgement_visits, before.acknowledgement_visits);
+            }
+        }
+    }
+}
+
+#[test]
+fn a_label_edit_can_accompany_a_change_to_snap_padding() {
+    let plan = contract::compile(
+        r#"component App:
+  state wide = false
+  action toggle:
+    wide = !wide
+  view:
+    column:
+      button "Toggle" testId="toggle" press=toggle
+      text (wide ? "Wide" : "Narrow") width=100
+      scroll width=200 height=100 overflow-x="auto" overflow-y="hidden" scroll-snap-type="x mandatory" scroll-padding-left=(wide ? 16 : 8):
+        text "Day" width=400 scroll-snap-align="start"
+"#).unwrap();
+    let mut host = boot_pager(&plan, 1, Seed::None);
+    let padding = |host: &Host| {
+        host.scene
+            .tables()
+            .sides
+            .snapports
+            .values()
+            .next()
+            .unwrap()
+            .0
+            .padding_left
+    };
+    assert_eq!(padding(&host), 8.);
+    assert_eq!(host.apply(&Op::Press("toggle")), "(Queued, Accepted)");
+    present_one(&mut host);
+    assert_eq!(padding(&host), 16.);
 }

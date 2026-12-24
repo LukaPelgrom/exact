@@ -4,7 +4,7 @@ function editorRuns(field){
   const source=field.value,plain=()=>[[0,source.length,source,'']];
   field._pairs=[];
   if(!source)return [];
-  if(!liveReader)return plain();
+  if(!liveReader/*atoms{*/?.parse||field._atoms?.plain/*}else{*//*}atoms*/)return plain();
   const rows=liveMarkdown(source,'editor',2);
   if(!rows)return plain();
   const [syntax,pairs]=editorFacts({value:source},'projection');
@@ -42,7 +42,8 @@ function styledEditor(){
     const r=document.createRange();
     function point(offset){
       for(const [i,j,text,,node] of runs){
-        if(offset<=j)return [node.firstChild,offset<=i?0:offset===j?text.length:Math.min(offset-i,text.length)];
+/*atoms{*/        if(node._token&&offset<=j)return [n,Array.prototype.indexOf.call(n.childNodes,node)+(offset>i?1:0)];
+/*}else{*//*}atoms*/        if(offset<=j)return [node.firstChild,offset<=i?0:offset===j?text.length:Math.min(offset-i,text.length)];
       }
       const text=runs.at(-1)?.[4].firstChild;
       return text?[text,text.length]:[n,0];
@@ -68,7 +69,8 @@ function styledEditor(){
     });
   }
   function sourceAt(pos,right){
-    for(const [i,j,text] of runs){
+    for(const [i,j,text/*atoms{*/,,,kind/*}else{*//*}atoms*/] of runs){/*atoms{*/
+      if(kind&&pos>0&&pos<text.length)return right?i:j;/*}else{*//*}atoms*/
       if(pos<text.length||pos===text.length&&!right){
         if(pos===0)return i;
         if(text.length!==j-i)return j;
@@ -94,13 +96,22 @@ function styledEditor(){
     back=!r.collapsed&&(s.anchorNode!==r.startContainer||s.anchorOffset!==r.startOffset);
     notify();
   }
-  function draw(){
-    runs=editorRuns(n);
+/*atoms{*/  function normalizeTokens(){
+    for(const [i,j,,,,kind] of runs){
+      if(!kind)continue;
+      if(i<start&&start<j)start=start===end?j:i;
+      if(i<end&&end<j)end=j;
+    }
+  }
+/*}else{*//*}atoms*/  function draw(){
+    runs=/*atoms{*/n._atoms?tokenRuns(n):/*}else{*//*}atoms*/editorRuns(n);/*atoms{*/
+    if(n._atoms)normalizeTokens();/*}else{*//*}atoms*/
     const nodes=runs.map(run=>{
       const span=document.createElement('span');
       span.style.cssText=run[3];
       span.append(document.createTextNode(run[2]));
-      return run[4]=span;
+/*atoms{*/      if(run[5])drawAtom(span,run);
+/*}else{*//*}atoms*/      return run[4]=span;
     });
     if(value.endsWith('\n'))nodes.push(document.createElement('br'));
     n.replaceChildren(...nodes);
@@ -166,7 +177,13 @@ function styledEditor(){
       n.ariaReadOnly=String(n.readOnly);n.ariaDisabled=String(n.disabled);
     },
     refresh(){if(!composing){read();draw()}},
-    replace(text,a,b){
+/*atoms{*/    rewrite(text,a,b){
+      typing=before=null;
+      value=text;start=a;end=b;
+      if(a===b)back=false;
+      draw();
+    },
+/*}else{*//*}atoms*/    replace(text,a,b){
       if(overLimit(text))return;
       n.focus({preventScroll:true});
       if(document.activeElement!==n)return;
@@ -192,7 +209,8 @@ function styledEditor(){
   n.createValueRange=range;
   n.setSelectionRange=(a,b,dir)=>{
     end=Math.max(0,Math.min(b,value.length));start=Math.max(0,Math.min(a,end));back=dir==='backward';
-    restore();notify();
+/*atoms{*/    if(n._atoms)normalizeTokens();
+/*}else{*//*}atoms*/    restore();notify();
   };
   n.select=()=>{n.focus();n.setSelectionRange(0,value.length)};
   n.addEventListener('focus',()=>{focused=value;restore();notify()});
@@ -207,14 +225,37 @@ function styledEditor(){
     if(k==='a'){e.preventDefault();n.select()}
     if(k==='z'||k==='y'){e.preventDefault();history(k==='z'&&!e.shiftKey)}
   });
-  n.addEventListener('paste',e=>{
+/*atoms{*/  for(const type of ['copy','cut'])n.addEventListener(type,e=>{
+    if(!n._atoms||e.defaultPrevented||!e.clipboardData||composing)return;
+    read();
+    if(start===end)return;
+    e.preventDefault();
+    e.clipboardData.setData('text/plain',value.slice(start,end));
+    if(type==='cut'&&splice(start,end,'','deleteByCut'))input('deleteByCut');
+  });
+/*}else{*//*}atoms*/  n.addEventListener('paste',e=>{
     if(e.defaultPrevented||composing||!e.clipboardData)return;
     e.preventDefault();insert(e.clipboardData.getData('text/plain').replace(/\r\n?/g,'\n'),'insertFromPaste');
   });
   n.addEventListener('beforeinput',e=>{
     if(e.defaultPrevented||composing||e.isComposing)return;
     read();before=snapshot();
-    if(!e.cancelable)return;
+    if(!e.cancelable)return;/*atoms{*/
+    if(n._atoms){
+      if(n._atoms.plain&&(e.inputType==='insertParagraph'||e.inputType==='insertLineBreak')){
+        e.preventDefault();insert('\n',e.inputType);return;
+      }
+      const back=e.inputType==='deleteContentBackward';
+      if(back||e.inputType==='deleteContentForward'){
+        const token=runs.find(([a,b,,,,kind])=>kind&&(back?b===start:a===end));
+        if(start!==end||token){
+          e.preventDefault();
+          const [a,b]=start===end?token:[start,end];
+          if(splice(a,b,'',e.inputType))input(e.inputType);
+          return;
+        }
+      }
+    }/*}else{*//*}atoms*/
     if(e.inputType==='historyRedo'||e.inputType==='historyUndo'){
       e.preventDefault();history(e.inputType==='historyUndo');
     }else if(e.inputType==='insertText'&&e.data!=null){

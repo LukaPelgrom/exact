@@ -257,7 +257,7 @@ impl Gpu {
         let mut gpu = Gpu::new(generation, transient, self.target_format);
         gpu.newest = self.newest.max(generation);
         gpu.eager_pipelines = self.eager_pipelines;
-        gpu.zero_base.prepare = self.zero_base.prepare;
+        gpu.zero_base.hooks = self.zero_base.hooks;
         gpu
     }
 

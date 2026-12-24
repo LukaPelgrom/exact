@@ -24,6 +24,22 @@ fn wake_needs_both_sides_of_the_reader_only_when_selected() {
 }
 
 #[test]
+fn only_progress_apps_ship_the_canvas_indicator() {
+    for (control, required) in [("progress", true), ("text \"Hello\"", false)] {
+        let plan = contract::compile(&format!("component App:\n  view:\n    {control}\n")).unwrap();
+        for present in [false, true] {
+            let mut dex = std::collections::HashSet::new();
+            if present {
+                dex.insert("exact.android.ProgressKt".to_string());
+            }
+            assert_eq!(verify(&plan, false, &dex, "").is_ok(), required == present);
+            dex.insert("exact.android.ProgressStubKt".to_string());
+            assert!(verify(&plan, false, &dex, "").is_err());
+        }
+    }
+}
+
+#[test]
 fn only_date_apps_ship_the_native_picker() {
     for (control, required) in [
         ("text \"Hello\"", false),
@@ -117,30 +133,34 @@ fn launch_facts_need_both_sides_for_time_or_installed_version() {
 }
 
 #[test]
-fn open_url_requires_both_sides_of_the_bridge_and_hello_links_neither() {
-    let open = contract::compile(
-        "component App:\n  action go:\n    openURL(\"app-settings:\")\n  view:\n    button press=go:\n      text \"Settings\"\n",
-    ).unwrap();
+fn action_bridges_require_both_the_dex_class_and_jni_export_only_when_used() {
     let hello = contract::compile_path(
         &std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../apps/hello/app.contract"),
     )
     .unwrap();
-    for (plan, required) in [(&open, true), (&hello, false)] {
-        for class in [false, true] {
-            let classes = class
-                .then(|| "exact.android.OpenUrlNative".to_owned())
-                .into_iter()
-                .collect();
-            for exported in [false, true] {
-                let symbol = if exported {
-                    "00000100 T Java_exact_android_OpenUrlNative_take"
-                } else {
-                    ""
-                };
-                assert_eq!(
-                    verify(plan, false, &classes, symbol).is_ok(),
-                    required == class && required == exported
-                );
+    for (command, bridge) in [
+        (r#"haptic("impact-heavy")"#, "HapticNative"),
+        (r#"openURL("app-settings:")"#, "OpenUrlNative"),
+    ] {
+        let action = contract::compile(&format!(
+            "component App:\n  action go:\n    {command}\n  view:\n    button \"Go\" press=go\n"
+        ))
+        .unwrap();
+        for (plan, required) in [(&action, true), (&hello, false)] {
+            for class in [false, true] {
+                let classes = class
+                    .then(|| format!("exact.android.{bridge}"))
+                    .into_iter()
+                    .collect();
+                for exported in [false, true] {
+                    let kind = if exported { "T" } else { "U" };
+                    let symbol = format!("00000100 {kind} Java_exact_android_{bridge}_take");
+                    assert_eq!(
+                        verify(plan, false, &classes, &symbol).is_ok(),
+                        required == class && required == exported,
+                        "{bridge} required={required} class={class} exported={exported}"
+                    );
+                }
             }
         }
     }

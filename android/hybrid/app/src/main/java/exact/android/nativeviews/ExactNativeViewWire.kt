@@ -1456,7 +1456,7 @@ internal class ExactNativeContainer(context: Context) : FrameLayout(context) {
         if (ev.isFromSource(InputDevice.SOURCE_CLASS_POINTER) && pointOutsideClip(ev.x, ev.y)) return false
         val handled = super.dispatchGenericMotionEvent(ev)
         if (isTouchExplore) return true
-        return handled
+        return handled || action == MotionEvent.ACTION_SCROLL && forwardTouchToCanvas?.invoke(ev) == true
     }
 }
 

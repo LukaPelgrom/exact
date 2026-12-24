@@ -463,9 +463,10 @@ fn changed_range(
     if let Some((first, end)) = cold.bookmark_dirty(p.node, pf) {
         return (first, end, true);
     }
+    let laid_out = ctx.arena.with(pf, |f| f.key.1);
     let mut range = (usize::MAX, 0, false);
     for (i, (&ch, placed)) in p.info.children.iter().zip(list.iter()).enumerate() {
-        if !cold.stands(ctx, ch, placed.fragment) {
+        if !cold.stands(ctx, ch, placed.fragment, laid_out) {
             range = (range.0.min(i), i + 1, false);
         }
     }
@@ -570,6 +571,7 @@ fn try_patch_grid_lanes(
     }
     let mut run = LanesRun::resume(p, pf, rec, ctx, cold).filter(|run| run.contained)?;
     let (first_dirty, end_dirty, all_dirty) = changed_range(p, pf, &run.list, ctx, cold);
+    let laid_out = ctx.arena.with(pf, |f| f.key.1);
     // Pure overlay-only turn (no item changed outer geometry): splice overlays in O(|overlays|).
     if first_dirty >= n {
         if !splice_overlays(p, pf, n, 0..0, &mut run.list, ctx, cold) {
@@ -629,7 +631,8 @@ fn try_patch_grid_lanes(
         let at = p.pick(&run.state, cs)?;
         let old_rec = rec.items.get(i)?;
         let old_placed = *run.list.get(i)?;
-        let in_dirty = i < end_dirty && (all_dirty || !cold.stands(ctx, ch, old_placed.fragment));
+        let in_dirty =
+            i < end_dirty && (all_dirty || !cold.stands(ctx, ch, old_placed.fragment, laid_out));
         let old_lane = old_rec.start_lane as usize;
         let old_span = old_rec.span as usize;
         let same_width = at.span == old_span

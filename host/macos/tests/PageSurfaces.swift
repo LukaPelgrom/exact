@@ -12,7 +12,7 @@ func macScrollDocumentNode(_ view: NSView) -> UInt32? { view is ShiftedDocument 
 @MainActor func isExternallyHostedAppDialog(_ host: SessionView, _ id: UInt32) -> Bool {
   host.dialog == id
 }
-@MainActor func appOpenDialogsCount(_ host: SessionView) -> Int { host.dialog == nil ? 0 : 1 }
+@MainActor func appHasDialogSurfaces(_ host: SessionView) -> Bool { host.dialog != nil }
 func applyMacGroupedLines(_ host: SessionView, _ snapshot: Snapshot, _ ids: [UInt32]) {}
 func applyMacSectionHeaders(
   _ host: SessionView, _ snapshot: Snapshot, _ ids: [UInt32], changed: Set<UInt32>?

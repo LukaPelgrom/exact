@@ -10,12 +10,14 @@ import { tool } from '../../tools/browser/paths.mjs';
 import { fixtureReady } from './support/browser.mjs';
 import { once } from './support/differential.mjs';
 
-import { intrinsicWidths, tooltipContent, tooltipFixture } from './support/tooltip-content.mjs';
+import { interestCopies, interestHints, keyboardPress, intrinsicWidths, tooltipContent, tooltipFixture } from './support/tooltip-content.mjs';
 import { dialogHints, followingHints, pointerHints, pointerPolicies, shortcutHints } from './support/shortcut-hints.mjs';
 import { componentPercent, functionIcons, imageAlternatives, symbolTests } from './support/component-values.mjs';
+import { numericStyles } from './support/numeric-styles.mjs';
 import { registerPublications } from './support/publications.mjs';
 import { registerSiblingPaths } from './support/sibling-paths.mjs';
 import { unmatchedLinks } from './support/unmatched-links.mjs';
+import { registerTileReorder } from './support/tile-reorder.mjs';
 import { appShortcuts } from './support/app-shortcuts.mjs';
 
 for (const engine of ['chromium','firefox']) for (const dev of [false,true]) {
@@ -219,6 +221,7 @@ const read = (page, id) => page.getByTestId(id).textContent();
 registerPublications(build, visit, read, cli);
 registerSiblingPaths(build, visit, cli);
 unmatchedLinks(build, visit, read);
+registerTileReorder(build, visit, cli);
 for (const engine of ['chromium', 'firefox']) {
   test(`a native color well fills its cell and keeps keyboard focus in ${engine}`, async () => {
     const html = publish(`color-well-${engine}`, `component App:
@@ -505,6 +508,9 @@ for (const engine of ['chromium', 'firefox']) for (const dev of [false, true]) {
   }, 15000);
 }
 
+for (const mounted of [false, true]) test(`interestfor stays in its component and branch (mounted=${mounted})`, () =>
+  interestCopies(build, visit, mounted));
+test('keyboard presses dismiss pending and visible tooltips', () => keyboardPress(publish, visit));
 test('tooltip drag and background policies work independently', () => pointerPolicies(build, visit));
 test('opt-in tooltips follow focused controls and center small pointer targets', () => followingHints(build, visit));
 for (const engine of ['chromium', 'firefox']) {
@@ -559,6 +565,12 @@ test('keyboard records preserve native defaults except for handled shortcuts', a
   const html = publish('shortcuts', `component App:
   state last = ""
   state count = 0
+  state draft = ""
+  state saved = ""
+  action edit(value: string):
+    draft = value
+  action commit(value: string):
+    saved = value
   action shortcut(key: string, e: KeyboardEvent):
     if !e.isComposing:
       last = key + e.key + e.code
@@ -569,13 +581,16 @@ test('keyboard records preserve native defaults except for handled shortcuts', a
           count = count + 10
       elif e.repeat && e.altKey:
         count = count + 1
+  action typed(key: string):
+    count = count + 1
   action click:
     count = count + 1
   view:
     column:
       view tabindex=0 keydown=shortcut testId="canvas":
         text "Canvas"
-      input aria-label="Edit"
+      input aria-label="Edit" value=draft input=edit change=commit keydown=typed keyup=typed
+      text (draft + "/" + saved) testId="values"
       button "Apply" press=click
       text last testId="last"
       text count.toString() testId="count"
@@ -598,10 +613,20 @@ test('keyboard records preserve native defaults except for handled shortcuts', a
     expect(await read(page, 'last')).toBe('zzKeyZ');
     expect(await key({ key: 'ArrowRight', repeat: true, altKey: true })).toEqual([false, true]);
     expect(await read(page, 'count')).toBe('11');
-    await page.getByRole('textbox').press('z');
-    expect(await page.getByRole('textbox').inputValue()).toBe('z');
+    const field = page.getByRole('textbox');
+    await field.press('z');
+    expect(await field.inputValue()).toBe('z');
+    expect(await read(page, 'count')).toBe('13');
+    // Autofill surrounds its edit with plain events that carry no key.
+    await field.evaluate(node => {
+      node.dispatchEvent(new Event('keydown', { bubbles: true }));
+      node.value = 'filled';
+      for (const type of ['input', 'change', 'keyup']) node.dispatchEvent(new Event(type, { bubbles: true }));
+    });
+    expect(await read(page, 'values')).toBe('filled/filled');
+    expect(await read(page, 'count')).toBe('13');
     await page.getByRole('button').press('Space');
-    expect(await read(page, 'count')).toBe('12');
+    expect(await read(page, 'count')).toBe('14');
   });
 });
 
@@ -611,85 +636,8 @@ symbolTests(publish, visit);
 test('a function selects declared SVG artwork on startup and after a press', () => functionIcons(build, visit));
 test('file and symbol alternatives follow state through an empty label', () => imageAlternatives(publish, visit));
 
-test('numeric styles reject unknown units and keep the last valid width', async () => {
-  const source = readFileSync(join(import.meta.dir, 'numeric-lengths.contract.in'), 'utf8');
-  const { result } = build('bad-unit', source.replace('width=size', 'display="grid" grid-template-columns=\`\${size}qu 1fr\`'), false);
-  expect(result.exitCode).toBe(1);
-  expect(result.stdout.toString() + result.stderr.toString()).toContain('grid-template-columns needs numeric slots');
-  const unknown = build('bad-length-unit', source.replace('width=pct(size + delta)', 'width=\`\${size}qu\`'), false).result;
-  expect(unknown.exitCode).toBe(1);
-  expect(unknown.stdout.toString()).toContain('numeric slot followed by px, %, em, rem or a viewport unit');
-  await visit(publish('numeric-domain', source, false), async (page, url) => {
-    await page.goto(url.href);
-    const widths = () => page.getByTestId(/^(box|percent|calc|remaining|choice|columns|slider|meter)$/)
-      .evaluateAll(nodes => nodes.map(node => node.getBoundingClientRect().width));
-    const initial = [25, 50, 50, 170, 50, 70, 48, 50, 100];
-    expect(await widths()).toEqual(initial);
-    for (const label of ['Invalid', 'Overflow', 'Invalid percentage', 'Invalid gap', 'Invalid span', 'No columns']) {
-      await page.getByRole('button', { name: label, exact: true }).click();
-      expect(await widths(), label).toEqual(initial);
-    }
-    await page.getByText('Collapse').click();
-    expect(await page.getByTestId('columns').evaluate(node => node.getBoundingClientRect().width)).toBe(5);
-    await page.getByText('Recover').click();
-    expect(await widths()).toEqual([75, 150, 100, 120, 150, 151.25, 148, 150, 100]);
-    expect(await page.getByTestId('root').evaluate(node => node.getBoundingClientRect().height / innerHeight)).toBeCloseTo(0.75, 3);
-  });
-});
-
 controlAppearance(publish,visit);
-test('numeric styles project a shared transform and keyed resource values', async () => {
-  const { result, out } = build('graph', `type Point = { x: number }
-component App:
-  resource points = load() as shape Point[] else empty()
-  view:
-    column translate="10px 2px":
-      for item, i in points key=i:
-        column translate=\`\${item.x}px 2px\` scale=0.5 flex-grow=item.x testId="point":
-          svg width=10 height=10:
-            rect width=10 height=10
-          button "Node"
-`, false, { 'app.ts': 'export function load() { return [{ x: 0.5 }, { x: 20.25 }]; }' });
-  expect(result.exitCode, result.stdout.toString() + result.stderr.toString()).toBe(0);
-  await visit(readFileSync(join(out, 'index.html'), 'utf8'), async (page, url) => {
-    await page.goto(url.href);
-    const point = page.getByTestId('point').last();
-    await point.waitFor({state: 'attached'});
-    expect(await point.evaluate(n => [n.style.translate, getComputedStyle(n).scale, n.style.flexGrow, getComputedStyle(n.parentElement).translate]))
-      .toEqual(['20.25px 2px', '0.5', '20.25', '10px 2px']);
-  }, path => path.endsWith('.mjs') ? new Response(Bun.file(join(out, path))) : undefined);
-});
-
-test('numeric styles keep keyed controls mounted across fractional positions', async () => {
-  const html = publish('numeric', `component App:
-  state x = -8.5
-  state size = 100
-  state zoom = 1
-  action step:
-    x = x + 0.5
-    size = size + 1
-    zoom = 0.75
-  view:
-    column:
-      button "Step" press=step
-      column position="relative" width=size scale=zoom translate=\`\${x}px 2px\` testId="graph":
-        for item, i in range(2) key=i:
-          button "Node" position="absolute" left=x flex-grow=zoom testId="node"
-      view display="grid" grid-template-columns=\`\${size}px 1fr\` testId="grid"
-`, false);
-  await visit(html, async (page, url) => {
-    await page.goto(url.href);
-    const node = await page.getByTestId('node').last().elementHandle();
-    expect(await node.evaluate(n => n.style.left)).toBe('-8.5px');
-    await page.getByText('Step').evaluate(n => {
-      for (let i = 0; i < 20; i++) n.click();
-    });
-    expect(await node.evaluate(n => [n.isConnected, n.style.left, n.style.flexGrow])).toEqual([true, '1.5px', '0.75']);
-    expect(await page.getByTestId('graph').evaluate(n => [n.style.width, n.style.scale, n.style.translate]))
-      .toEqual(['120px', '0.75', '1.5px 2px']);
-    expect(await page.getByTestId('grid').evaluate(n => n.style.gridTemplateColumns)).toBe('120px 1fr');
-  });
-});
+numericStyles(build, publish, visit);
 
 test('backgrounds resolve finite theme names and validate hex colors in keyed rows', async () => {
   const source = readFileSync(join(import.meta.dir, 'swatch-themes.contract.in'), 'utf8');
@@ -1470,4 +1418,15 @@ for (const dev of [false, true]) {
       }
     }
   }, 30000);
+}
+
+for (const engine of ['chromium', 'firefox', 'webkit']) {
+  for (const mounted of [false, true]) test(`interestfor opens only the current row's tooltip in ${engine} (mounted=${mounted})`, async () => {
+    const host = engine === 'chromium' ? browser : await suiteBrowser(engine);
+    try {
+      await interestHints(build, (html, run) => visit(html, run, undefined, host), engine, mounted);
+    } finally {
+      if (host !== browser) await host.close();
+    }
+  }, 15000);
 }

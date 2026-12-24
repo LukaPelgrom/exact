@@ -44,9 +44,9 @@ pub fn check_colour_boot_admission(
     has_dynamic_colours: bool,
     has_colour_scopes: bool,
 ) -> Result<(), String> {
-    if !has_dynamic_colours && exact_core_link::plan_uses_colour_roles(plan) {
+    if !has_dynamic_colours && exact_core_link::plan_uses_android_palette(plan) {
         return Err(
-            "plan uses semantic colour roles or accent-color, which requires --cfg exact_dynamic_colours on android/hybrid"
+            "Android colour roles, accent-color, button faces and progress require --cfg exact_dynamic_colours on android/hybrid"
                 .into(),
         );
     }
@@ -108,6 +108,8 @@ fn check_presenters(plan: &Plan) -> Result<(), String> {
     let native = cfg!(exact_native);
     let reason = if !cfg!(exact_android_open_url) && open_url_required(plan) {
         "Android openURL requires --cfg exact_android_open_url"
+    } else if !cfg!(exact_android_haptics) && exact_core_plan::haptic_commands_required(plan) {
+        "Android haptic requires --cfg exact_android_haptics"
     } else if !cfg!(exact_canvas_images) && link::plan_uses_images(plan) {
         "node.Image requires --cfg exact_canvas_images on Android"
     } else if cfg!(exact_canvas_images) && !native && link::plan_uses_image_events(plan) {

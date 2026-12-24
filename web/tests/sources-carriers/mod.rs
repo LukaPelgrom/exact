@@ -124,7 +124,7 @@ fn seeded_graphql_reply_hook_requires_exactly_one_anchor() {
         "  graphql \"query($payload: Payload!) { answer(payload: $payload) { title } }\"",
     );
     let runtime = crate::mutation::full_transaction();
-    let hook = "try{return {value:row.decode(";
+    let hook = "try{return {value:";
     let envelope = r#"if(["read"].includes(source)&&Array.isArray(parsed?.errors)"#;
     for (source, graphql) in [(plain, false), (source.as_str(), true)] {
         let plan = contract::compile(source).unwrap();
@@ -135,7 +135,7 @@ fn seeded_graphql_reply_hook_requires_exactly_one_anchor() {
         let wired = emit(runtime.clone()).unwrap();
         assert_eq!(wired.matches(envelope).count(), graphql as usize);
         if graphql {
-            assert!(emit(runtime.replace(hook, "try{return {value:decode(")).is_err());
+            assert!(emit(runtime.replace(hook, "")).is_err());
             assert!(emit(runtime.replace(hook, &format!("{hook}{hook}"))).is_err());
         }
     }

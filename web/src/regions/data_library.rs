@@ -294,13 +294,13 @@ pub(super) fn read(source: &str) -> Result<Activation, String> {
 }
 
 /// The shared library and each route's module with what it shares removed, or `None` when
-/// fewer than two routes have modules or nothing is the same in all of them. `reserved` names
+/// nothing is the same in all of them. A client shell has one activation for all routes. `reserved` names
 /// the runtime module's own bindings, which moved code may not read as globals.
 pub(super) fn share<'a>(
     modules: &BTreeMap<&'a str, String>,
     reserved: &[&str],
 ) -> Result<Option<(String, BTreeMap<&'a str, String>)>, String> {
-    if modules.len() < 2 {
+    if modules.is_empty() {
         return Ok(None);
     }
     let mut read_all = Vec::with_capacity(modules.len());

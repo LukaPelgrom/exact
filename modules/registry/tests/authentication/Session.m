@@ -41,6 +41,11 @@
             return;
         }
         NSCAssert(state.length, @"Missing state on outgoing request");
+        NSString *query = @"login_hint=user%2Btag%40example.com&nonce=q%2B%2Fw%3D%3D&raw=caf%E9&scope=openid+email&empty=&state=";
+        if ([request.path isEqual:@"/query"] && ![request.percentEncodedQuery isEqual:[query stringByAppendingString:state]]) {
+            self->_completion(nil, [NSError errorWithDomain:NSURLErrorDomain code:NSURLErrorBadURL userInfo:nil]);
+            return;
+        }
         if ([request.path isEqual:@"/mismatch"]) state = @"wrong";
         if ([request.path isEqual:@"/route"]) base = @"org.example.auth://elsewhere";
         if ([request.path isEqual:@"/slash"]) base = @"org.example.auth://return/";

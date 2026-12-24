@@ -2,6 +2,39 @@ use super::{list, s, stored};
 use serde_json::Value;
 use std::fmt::Write;
 
+pub(super) fn select_keyboard_text(table: &mut Value) {
+    if std::env::var_os("CARGO_CFG_EXACT_MAC_TYPE_SELECT").is_some() {
+        for row in table["tables"].as_array_mut().unwrap() {
+            if let Value::Array(fields) = row["type_select_fields"].take() {
+                row["fields"].as_array_mut().unwrap().extend(fields);
+            }
+        }
+    }
+}
+
+pub(super) fn optional_record(c: &mut String, table: &Value, r: &Value, extra: &[Value]) -> bool {
+    let (flag, fields) = if let Some(fields) = r["geometry_fields"].as_array() {
+        ("EXACT_GEOMETRY_OBSERVERS", fields)
+    } else if let Some(fields) = r["type_select_fields"].as_array() {
+        ("EXACT_MAC_TYPE_SELECT", fields)
+    } else if let Some(fields) = r["interest_fields"].as_array() {
+        ("EXACT_INTEREST", fields)
+    } else {
+        return false;
+    };
+    w!(c, "#ifdef {flag}\n");
+    let expanded = [extra, fields.as_slice()].concat();
+    super::record(&mut String::new(), c, s(r), list(&r["fields"]), &expanded, &[]);
+    if flag == "EXACT_GEOMETRY_OBSERVERS" {
+        for event in list(&table["geometry_events"]) {
+            let name = s(&event[0]).to_uppercase();
+            w!(c, "#define EXACT_GEOMETRY_{name} {}U\n", event[1]);
+        }
+    }
+    w!(c, "#else\n");
+    true
+}
+
 pub(super) struct Field<'a> {
     pub name: String,
     pub ty: &'a str,

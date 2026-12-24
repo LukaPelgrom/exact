@@ -98,8 +98,14 @@ func workerTextFrame(
     }
     updates::emit(&mut swift, delivery, ibex, framed);
     if delivery && selected.archive_plan.mac_table {
+        writeln!(
+            swift,
+            "private let macTableActivation = {}\nprivate let macTableTypeSelect = {}",
+            selected.workspace_activation, selected.archive_plan.mac_type_select
+        )
+        .unwrap();
         header.push_str(
-            "bool exact_mac_table_matches(const uint8_t *, size_t, const uint8_t *, size_t);\n",
+            "bool exact_mac_table_matches(const uint8_t *, size_t, const uint8_t *, size_t, bool, bool);\n",
         );
         swift.push_str(r#"
 func deliverySessionRefusal(_ plan: Data) -> String? {
@@ -108,9 +114,12 @@ func deliverySessionRefusal(_ plan: Data) -> String? {
   else { return "Missing workspace settings" }
   var ids = ([options.rows] + macTableIDs).joined(separator: "\0")
   let matches = withDecodedPlanBytes(plan) { bytes in
-    ids.withUTF8 { exact_mac_table_matches(bytes.baseAddress, bytes.count, $0.baseAddress, $0.count) }
+    ids.withUTF8 {
+      exact_mac_table_matches(bytes.baseAddress, bytes.count, $0.baseAddress, $0.count,
+                              macTableActivation, macTableTypeSelect)
+    }
   }
-  return matches == true ? nil : "The update must match the installed workspace table columns"
+  return matches == true ? nil : "The update must match the installed workspace table columns and row actions"
 }
 "#);
     }
@@ -453,7 +462,31 @@ func closeAppTransport(_ host: SessionView) {{
     let observer = if selected.archive_plan.wall_clock {
         link_wall_clock(header, swift, selected.worker_engine, selected.origin);
         swift.push_str(include_str!("../swift/WallClock.swift"));
-        "observeWallClock(host)"
+        // The language list and regional settings can have different first choices.
+        if selected.archive_plan.localized {
+            swift.push_str(
+                r#"@_cdecl("exact_mac_locale")
+public func exactMacLocale(
+  _ language: UnsafeMutablePointer<CChar>, _ format: UnsafeMutablePointer<CChar>, _ size: Int
+) -> Bool {
+  let current = Locale.current
+  var components = Locale.Components(locale: current)
+  if current.hourCycle != Locale(identifier: current.identifier).hourCycle {
+    components.hourCycle = current.hourCycle
+  }
+  let tag = Locale.preferredLanguages.first ?? current.identifier(.bcp47)
+  let regional = Locale(components: components).identifier(.bcp47)
+  return strlcpy(language, tag, size) < size && strlcpy(format, regional, size) < size
+}
+"#,
+            );
+            r#"observeWallClock(host)
+  NotificationCenter.default.addObserver(
+    host, selector: #selector(SessionView.wallClockChanged(_:)),
+    name: NSLocale.currentLocaleDidChangeNotification, object: nil)"#
+        } else {
+            "observeWallClock(host)"
+        }
     } else {
         ""
     };

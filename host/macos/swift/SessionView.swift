@@ -40,6 +40,7 @@ final class SessionView: SessionViewBase {
   weak var firstContentStop: NSView?
   weak var lastContentStop: NSView?
   var fieldFocus: (node: UInt32, generation: UInt32, ending: Bool)?
+  let interest = MacInterest()
   var hoveredNode: UInt32?
   var currentCursor: NSCursor = .arrow
   let pointerInput = AppPointerInput()
@@ -75,6 +76,7 @@ final class SessionView: SessionViewBase {
     didSet {
       if !isWindowKey {
         editorIdle = AppEditorIdle()
+        interest.update(self, nil, keyboard: true)
         openingKeys.cancel()
         shortcutInput.cancel()
         if pointerRoot === self {
@@ -125,6 +127,7 @@ final class SessionView: SessionViewBase {
   private func retirePointerAndSheets() {
     viewport.stop()
     retireAppPresentations(self)
+    interest.dismiss(self)
     if let area = rootTrackingArea {
       pointerRoot.removeTrackingArea(area)
       rootTrackingArea = nil
@@ -252,7 +255,7 @@ final class SessionView: SessionViewBase {
     rootTrackingArea = area
   }
 
-  var pointerRoot: NSView { routeSheets.front?.contentView ?? self }
+  var pointerRoot: NSView { interest.sheet ?? routeSheets.front?.contentView ?? self }
 
   func activePointerRoot(in window: NSWindow?) -> NSView? {
     guard let window, !retired, !routeSheets.transitioning,

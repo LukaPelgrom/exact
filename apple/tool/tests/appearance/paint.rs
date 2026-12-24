@@ -236,6 +236,15 @@ fn window_appearance_repaints_inherited_layers_and_respects_a_pinned_scope() -> 
 }
 
 #[test]
+#[ignore = "checks the mounted reader and a smooth date change on an iOS simulator"]
+fn a_selectable_label_fits_its_lines_and_the_date_strip_animates() -> Result<()> {
+    check_paint_colours(include_str!("reader.contract"), "--reader", |row| {
+        assert_eq!(row["failures"], serde_json::json!([]), "{row}");
+        assert_eq!(row["offsets"].as_array().unwrap().last().unwrap(), 300);
+    })
+}
+
+#[test]
 #[ignore = "checks UIKit inline runs, gradients and inset shadows across updates"]
 fn inline_runs_keep_spacing_weight_and_ink_on_the_owning_label() -> Result<()> {
     fn check(row: &Value) {

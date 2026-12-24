@@ -1066,6 +1066,19 @@ mod xctest;
 
 #[cfg(target_os = "macos")]
 #[test]
+#[ignore = "draws through guide changes and rotation on an owned iOS simulator"]
+fn transparent_ink_keeps_strokes_and_receives_touches_above_a_button(
+) -> exact_apple_tool::Result<()> {
+    check_native_fixture(
+        "ink",
+        "appearance/ink/app.contract",
+        "testInk",
+        include_str!("appearance/ink/Observe.swift"),
+    )
+}
+
+#[cfg(target_os = "macos")]
+#[test]
 #[ignore = "taps native settings cells on an owned iOS simulator"]
 fn settings_rows_route_each_selection_once() -> exact_apple_tool::Result<()> {
     check_native_fixture(

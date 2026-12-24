@@ -85,6 +85,54 @@ test "device" on ios
 }
 
 #[test]
+fn burst_needs_the_hostless_reply_schedule() {
+    let suite = br#"test "edit"
+  burst
+    tap "go"
+    type "go" "next"
+"#;
+    let files: super::Files = &[("app.contract", b"broken"), ("app.test.contract", suite)];
+    for command in [
+        "exact test web",
+        "exact check web app.test.contract",
+        "exact check ios app.test.contract",
+    ] {
+        let (out, _) = run(command, files);
+        let refusal = out
+            .findings
+            .iter()
+            .find(|f| f.message.contains("`burst`"))
+            .unwrap_or_else(|| panic!("{command}: {out:?}"));
+        assert!(refusal.message.contains("exact test"), "{refusal:?}");
+        assert_eq!(refusal.range.as_ref().unwrap().line, 2);
+    }
+}
+
+#[test]
+fn host_checks_report_a_burst_beside_an_unrelated_syntax_error() {
+    let suite = br#"test "edit"
+  burst
+    tap "go"
+test "invalid"
+  notACommand "go"
+"#;
+    for host in ["web", "ios"] {
+        let (out, _) = run(
+            &format!("exact check {host} app.test.contract"),
+            &[("app.test.contract", suite)],
+        );
+        assert_eq!(out.result["errors"], 2, "{out:?}");
+        for (line, reason) in [(2, "do not support `burst`"), (5, "notACommand")] {
+            assert!(
+                out.findings.iter().any(|f| f.message.contains(reason)
+                    && f.range.as_ref().is_some_and(|r| r.line == line)),
+                "{out:?}"
+            );
+        }
+    }
+}
+
+#[test]
 fn only_an_explicit_web_host_selects_browser_tests() {
     let suite = b"test \"browser\" on web\n  back\n";
     for (line, root) in [("exact test", ""), ("exact test ./web", "web/")] {
@@ -216,6 +264,8 @@ expect mediasession has "play"
 expect sound has "note"
 expect wakelock held
 tap midi "keys" 90 00 08
+burst
+    tap "id"
 perf
     tap "id"
   expect perf built "id" <= 1

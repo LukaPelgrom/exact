@@ -249,6 +249,7 @@ impl CoreLayoutDriver {
                 };
                 self.save_meta(slot);
                 if let Some(meta) = self.nodes.find_mut(&slot_key(slot)) {
+                    any_moved |= meta.participates;
                     meta.participates = false;
                     meta.size = LayoutSize::default();
                     meta.placed_offset = LayoutPoint::default();

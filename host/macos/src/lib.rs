@@ -111,6 +111,7 @@ pub struct MacosAppConfig {
     /// Ordered app-owned modules to start before opening a session.
     #[serde(default)]
     pub launch: Vec<String>,
+    pub tooltip_delays: [Option<u16>; 2],
     #[serde(default)]
     pub workspace: Option<WorkspaceConfig>,
     /// Suppress heuristic OTP AutoFill popup stalls on macOS fields unless an app opts out.
@@ -175,6 +176,9 @@ impl MacosAppConfig {
         config.rust_package = value["rust"]["module"]["package"]
             .as_str()
             .map(str::to_owned);
+        let tips = contract::TooltipSettings::from_manifest(&value)
+            .map_err(|why| format!("Check web_tooltips in app.json. {why}"))?;
+        config.tooltip_delays = [tips.hover_delay_ms, tips.focus_delay_ms];
         let app = &value["app"];
         let macos = &value["host"]["macos"];
         let field = |key: &str| app.get(key).unwrap_or_else(|| &value[key]);
@@ -272,6 +276,7 @@ impl MacosAppConfig {
             rust_package: None,
             store_sources: Vec::new(),
             launch: Vec::new(),
+            tooltip_delays: [None; 2],
             workspace: None,
             worker_engine: default_worker_engine(),
             prewarm_reader: false,

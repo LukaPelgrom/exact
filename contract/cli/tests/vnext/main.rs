@@ -10,6 +10,7 @@ mod llp1223_002;
 mod llp1223_003;
 mod prop_defaults;
 mod slots;
+mod style_list;
 
 use exact_kernel_style::PropId;
 use exact_plan::{Plan, Value};

@@ -100,9 +100,17 @@ fn open_paint_and_text_bindings_parse_runtime_values() {
         Some(Declaration::Paint(_))
     ));
     assert!(parse("color_scheme", "sepia").is_none());
-    for raw in ["", "initial", "inherit", "unset", "revert", "revert-layer"] {
-        assert!(
-            matches!(parse("font_family", raw), Some(Declaration::Clear)),
+    for raw in ["", "inherit", "unset"] {
+        assert_eq!(
+            parse("font_family", raw),
+            Some(Declaration::Set(StyleValue::Auto)),
+            "{raw:?}"
+        );
+    }
+    for raw in ["initial", "revert", "revert-layer"] {
+        assert_eq!(
+            parse("font_family", raw),
+            Some(Declaration::Clear),
             "{raw:?}"
         );
     }

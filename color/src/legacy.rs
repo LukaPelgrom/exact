@@ -160,7 +160,7 @@ pub(super) fn component(t: &str) -> Option<Arg> {
 pub(super) const SPACE: [char; 5] = [' ', '\t', '\n', '\r', '\x0c'];
 
 #[inline]
-const fn is_css_space(b: u8) -> bool {
+pub(super) const fn is_css_space(b: u8) -> bool {
     matches!(b, b' ' | b'\t' | b'\n' | b'\r' | b'\x0c')
 }
 

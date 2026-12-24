@@ -44,8 +44,11 @@ pub(crate) struct Selection {
     range: bool,
     popover: bool,
     pub(crate) context: bool,
+    pub(crate) picture: bool,
     element_command: bool,
-    field_command: bool,
+    pub(crate) fields: bool,
+    pub(crate) field_command: Cell<bool>,
+    pub(crate) block_moves: Cell<bool>,
     outbound: bool,
     blur: bool,
     event_commands: bool,
@@ -186,8 +189,11 @@ pub(crate) fn selected<'a>(plan: &'a Plan) -> &'a Selection {
                     seen.module_command |= name == "saveFile";
                     seen.element_command |=
                         matches!(name, "scrollBy" | "setSelectionRange" | "showPicker");
+                    seen.picture |=
+                        matches!(name, "requestPictureInPicture" | "exitPictureInPicture");
+                    seen.focus |= name == "requestPictureInPicture";
                     seen.outbound |= matches!(name, "openURL" | "share");
-                    seen.field_command |= matches!(name, "format" | "setRangeText");
+                    seen.fields |= matches!(name, "format" | "setRangeText");
                     seen.dialog |=
                         !plan.facts.mounted_refs && matches!(name, "showModal" | "close");
                     seen.close_dialog |= name == "close";
@@ -212,7 +218,7 @@ pub(crate) fn selected<'a>(plan: &'a Plan) -> &'a Selection {
             || seen.range
             || seen.popover
             || seen.element_command
-            || seen.field_command;
+            || seen.fields;
         seen.browser |= seen.focus;
         if plan.router.is_some() && (seen.dialog || seen.open_window) {
             let fields = |e| matches!(e, EventKind::Blur | EventKind::Change);
@@ -427,6 +433,27 @@ pub(crate) fn lower(
         )
     };
     match (name, args) {
+        ("requestPictureInPicture", [id]) => {
+            crate::media::picture_target(plan, handler.map(|site| site.node), id)?;
+            return Ok(format!(
+                "browserCommands.push([requestPicture,{id},{key}]);"
+            ));
+        }
+        ("requestPictureInPicture", _) => {
+            return Err(
+                "Use requestPictureInPicture(id) for video. Remove the image window options."
+                    .into(),
+            )
+        }
+        ("exitPictureInPicture", []) => {
+            if !plan
+                .view_nodes()
+                .any(|(site, node)| crate::media::url_video(plan, site, &node))
+            {
+                return Err("Use exitPictureInPicture() on a page with a video.".into());
+            }
+            return Ok("browserCommands.push([exitCurrentPicture]);".into());
+        }
         ("openURL", [url]) => {
             return Ok(format!(
                 "browserCommands.push([outbound,['openURL',null,null,{url}]]);"
@@ -476,8 +503,25 @@ pub(crate) fn lower(
                 "browserCommands.push([moduleCommand,['app','saveFile',[{path},{file}]]]);"
             ));
         }
-        ("format", [_, _] | [_, _, _])
-        | ("setRangeText", [_, _] | [_, _, _, _] | [_, _, _, _, _]) => {
+        ("format", [id, command] | [id, command, _]) => {
+            if let Some(direction) = serde_json::from_str::<String>(command)
+                .ok()
+                .and_then(|name| exact_markdown::BlockMove::command(&name))
+            {
+                if args.len() != 2 || !plan.facts.replies.markdown_editor {
+                    return Err(format!(
+                        "Use format(id, {command}) with a Markdown textarea."
+                    ));
+                }
+                selected(plan).block_moves.set(true);
+                let down = direction == exact_markdown::BlockMove::Down;
+                return Ok(format!("queueBlockMove({id},{key},{down});"));
+            }
+            selected(plan).field_command.set(true);
+            return Ok(target_command("fieldCommand"));
+        }
+        ("setRangeText", [_, _] | [_, _, _, _] | [_, _, _, _, _]) => {
+            selected(plan).field_command.set(true);
             return Ok(target_command("fieldCommand"));
         }
         ("showPicker", [_])
@@ -582,6 +626,7 @@ impl Selection {
     fn ordered(&self) -> bool {
         self.focus
             || self.blur
+            || self.picture
             || self.exit_fullscreen
             || self.outbound
             || self.event_commands
@@ -731,16 +776,20 @@ pub(crate) fn wire(
             selection.geometry,
             selection.popover
                 || selection.context
+                || selection.picture
                 || selection.element_command
                 || selection.request_fullscreen
                 || selection.range
-                || selection.field_command,
+                || selection.fields,
             plan.facts.mounted_refs,
         )?);
-        script.push_if(
-            plan.facts.mounted_refs,
-            include_str!("mounted-references.js"),
-        );
+        if plan.facts.mounted_refs {
+            script.push_str(&crate::routes::select_template(
+                include_str!("mounted-references.js"),
+                "interest",
+                crate::tooltip::has_interest(plan),
+            ));
+        }
         if selection.seek {
             script.push_str("const seekByKey=(()=>{");
             script.push_str(include_str!("list-window-item.js"));
@@ -760,7 +809,7 @@ pub(crate) fn wire(
             });
         }
         script.push_if(selection.range, include_str!("range-frame.js"));
-        script.push_if(selection.field_command, include_str!("field-command.js"));
+        script.push_if(selection.fields, "/*field-command*/");
         script.push_if(
             selection.request_fullscreen,
             include_str!("request-fullscreen.js"),

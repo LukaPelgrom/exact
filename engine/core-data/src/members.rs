@@ -66,6 +66,7 @@ const WRITE_BLOCK: usize = 16;
 
 pub(super) struct Family {
     pub dependent_join: bool,
+    pub visit_inputs: bool,
     pub list: Vec<Step>,
     pub key: Vec<Step>,
     pub initial: Value,
@@ -489,6 +490,9 @@ impl Family {
                 unique_seen += 1;
                 id
             };
+            if self.visit_inputs && !scope.enter_visit(item)? {
+                continue;
+            }
             // Keep the list and keys' reads apart until every element has its key.
             if let Some(reads) = self.join_reads(scope) {
                 core::mem::swap(reads, &mut argument_reads);

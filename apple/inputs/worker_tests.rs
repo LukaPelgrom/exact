@@ -154,6 +154,34 @@ unsafe fn wait_revision(session: *mut c_void, wake: &WakeFlag) -> Box<Revision> 
     rev
 }
 
+#[cfg(all(
+    exact_host_appkit,
+    exact_native,
+    any(exact_geometry_observers, exact_reader_links)
+))]
+unsafe fn hold_full_queue(
+    raw: *mut c_void,
+    wake: &WakeFlag,
+) -> (std::sync::MutexGuard<'_, usize>, u64) {
+    // Hold the wake after resize. The acknowledgement and identical
+    // viewport updates fill the queue without changing the new mount.
+    let hold = wake.count.lock().unwrap();
+    let viewport = Viewport {
+        width: 410.,
+        height: 700.,
+        font: 16.,
+    };
+    let session = &mut *raw.cast::<WorkerSession>();
+    session.worker.as_ref().unwrap().resize(viewport).unwrap();
+    let resized = session.take_waiting_ms(5000).expect("resize");
+    assert!(exact_worker_acknowledge(raw, &receipt(&resized)));
+    let worker = (*raw.cast::<WorkerSession>()).worker.as_ref().unwrap();
+    for _ in 2..WORKER_QUEUE_CAPACITY {
+        worker.resize(viewport).unwrap();
+    }
+    (hold, resized.header.revision)
+}
+
 unsafe fn visible(s: *mut c_void) -> Arc<mac::Frame> {
     let session = &*s.cast::<WorkerSession>();
     let meta = session.meta.0.lock().unwrap();

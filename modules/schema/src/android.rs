@@ -1,7 +1,5 @@
-//! Android application manifest assembly from the contributions of the slices an app
-//! links (LLP 1172.008 E10): each `AndroidPermission` becomes a `<uses-permission>`, and
-//! the `<application>` children of each `AndroidManifestFragment` join the application
-//! element.
+//! Assemble Android permissions, features and package visibility before the application.
+//! Private activities, metadata and trusted package fragments go inside it (LLP 1172.008 E10).
 
 use crate::BundleContribution;
 use std::collections::BTreeSet;
@@ -23,12 +21,52 @@ pub fn assemble_android_manifest<'a>(
     let mut permissions = BTreeSet::new();
     let mut merged = BTreeSet::new();
     let mut components = String::new();
+    let mut features = String::new();
+    let mut queries = String::new();
     for contribution in contributions {
         match contribution {
             BundleContribution::AndroidPermission { name }
                 if !base.contains(&format!("<uses-permission android:name=\"{name}\"")) =>
             {
                 permissions.insert(name.as_str());
+            }
+            BundleContribution::AndroidFeature { name, required } => {
+                features.push_str(&format!(
+                    r#"<uses-feature android:name="{name}" android:required="{required}"/>"#
+                ));
+            }
+            BundleContribution::AndroidQueryAction { name } => {
+                queries.push_str(&format!(
+                    r#"<intent><action android:name="{name}"/></intent>"#
+                ));
+            }
+            BundleContribution::AndroidQueryPackage { name } => {
+                queries.push_str(&format!(r#"<package android:name="{name}"/>"#));
+            }
+            BundleContribution::AndroidMetadata { name, value } => {
+                components.push_str(&format!(
+                    r#"<meta-data android:name="{name}" android:value="{value}"/>"#
+                ));
+            }
+            BundleContribution::AndroidActivity {
+                name,
+                config_changes,
+                launch_mode,
+                theme,
+            } => {
+                components.push_str(&format!(
+                    r#"<activity android:name="{name}" android:exported="false""#
+                ));
+                for (key, value) in [
+                    ("configChanges", config_changes),
+                    ("launchMode", launch_mode),
+                    ("theme", theme),
+                ] {
+                    if let Some(value) = value {
+                        components.push_str(&format!(r#" android:{key}="{value}""#));
+                    }
+                }
+                components.push_str("/>");
             }
             BundleContribution::AndroidManifestFragment { path, xml }
                 if merged.insert((path.as_str(), xml.as_str())) =>
@@ -49,6 +87,10 @@ pub fn assemble_android_manifest<'a>(
         out.push_str(&format!(
             "<uses-permission android:name=\"{name}\" />\n    "
         ));
+    }
+    out.push_str(&features);
+    if !queries.is_empty() {
+        out.push_str(&format!("<queries>{queries}</queries>"));
     }
     out.push_str(&base[open..close]);
     out.push_str(&components);

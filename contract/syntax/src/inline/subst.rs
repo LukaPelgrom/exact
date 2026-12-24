@@ -45,6 +45,14 @@ impl SubstitutionValue for Expr {
     }
 }
 
+/// A named operation addresses the whole lifted resource. For a row use
+/// remember the first such reference, including through a slot fill.
+#[derive(Clone, Default)]
+pub(super) struct Resources {
+    pub names: BTreeMap<String, String>,
+    pub row_operation: Option<std::rc::Rc<OnceCell<String>>>,
+}
+
 /// Replacements by name, applied under the binders in force.
 pub(super) struct Subst<'m, T> {
     map: &'m BTreeMap<String, T>,
@@ -60,9 +68,7 @@ pub(super) struct Subst<'m, T> {
     /// Value props, injects, states, device facts and derives replace value
     /// reads only, even when a derive's body looks like a curried action.
     pub(super) value_only: &'m BTreeSet<String>,
-    /// The declared record constructors: shapes that are not `fn`s. A call
-    /// spelling one constructs that record ahead of any scoped name (LLP
-    /// 1035.005.000 D3), so its head is never replaced — its arguments are.
+    /// Declared constructors keep their head when called with named fields.
     records: &'m BTreeSet<String>,
     /// What a called action's body is substituted with past its parameters'
     /// `let`s (LLP 1089 D2): nothing, when this substitution is of the
@@ -73,7 +79,7 @@ pub(super) struct Subst<'m, T> {
     /// `pending(r)`, `failed(r)`, `failure(r)` and `refresh r` name the lifted
     /// resource identifier even though value reads of `r` expand to the
     /// visit-lookup expression.
-    resources: Option<&'m BTreeMap<String, String>>,
+    pub(super) resources: Option<&'m Resources>,
 }
 
 impl<'m, T: SubstitutionValue> Subst<'m, T> {
@@ -91,8 +97,8 @@ impl<'m, T: SubstitutionValue> Subst<'m, T> {
         }
     }
 
-    pub(super) fn with_resources(mut self, resources: &'m BTreeMap<String, String>) -> Self {
-        if !resources.is_empty() {
+    pub(super) fn with_resources(mut self, resources: &'m Resources) -> Self {
+        if !resources.names.is_empty() {
             self.resources = Some(resources);
         }
         self
@@ -102,7 +108,12 @@ impl<'m, T: SubstitutionValue> Subst<'m, T> {
         if self.binders.iter().any(|(b, _)| b == name) {
             return None;
         }
-        self.resources?.get(name).map(String::as_str)
+        let resources = self.resources?;
+        let root = resources.names.get(name)?;
+        if let Some(first) = &resources.row_operation {
+            first.get_or_init(|| name.to_owned());
+        }
+        Some(root)
     }
 
     /// The same substitution, and `map` into the bodies of the calls it
@@ -297,8 +308,9 @@ pub(super) fn subst_expr<T: SubstitutionValue>(e: &Expr, s: &mut Subst<'_, T>) -
             if !s.calls
                 || matches!(args.first(), Some(Expr::NamedArg(..)))
                 || s.value_only.contains(n)
-                || s.records.contains(n)
                 || s.binds_call(n)
+                || (s.records.contains(n)
+                    && crate::scope::record_call(&args, false, || s.map.contains_key(n)))
             {
                 return Expr::Call(n.clone(), args, *span);
             }

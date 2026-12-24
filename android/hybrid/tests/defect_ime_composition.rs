@@ -47,7 +47,7 @@ component App:
       button "Toggle field" press=toggle testId="toggle"
       if shown:
         input value=query input=edit autofocus=true placeholder="Search" aria-label="Search" testId="search" height=48
-      input value=draft input=onEdit submit=onSubmit autocapitalize="none" placeholder="Compose" aria-label="Compose field" width=(draft == "server-reset" ? 168 : 224) height=56 background-color="#ffffff" testId="ime-field"
+      input value=draft input=onEdit submit=onSubmit maxlength=5 autocapitalize="none" placeholder="Compose" aria-label="Compose field" width=(draft == "server-reset" ? 168 : 224) height=56 background-color="#ffffff" testId="ime-field"
       button press=preset width=240 height=56 background-color="#e2e8f0" testId="btn-preset":
         text "Server Reset"
       text `State | v=${draft} | n=${edits} | sub=${submitted} | sn=${submits}` font-size=16 testId="ime-state"
@@ -859,7 +859,7 @@ fn android_real_ime_composition_and_seeded_regressions() {
 
     // 5. Type real text into the focused native EditText, backspace one character, append a
     //    replacement character, and submit with KEYCODE_ENTER.
-    let (ok, out, err) = adb(&serial, &["shell", "input", "text", "hello"]);
+    let (ok, out, err) = adb(&serial, &["shell", "input", "text", "helloX"]);
     assert!(ok, "adb input text failed: {out} {err}");
 
     let after_hello = wait_for_tree(&serial, Duration::from_secs(10), |nodes| {

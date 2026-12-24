@@ -120,6 +120,45 @@ impl LookProvider for StubLookProvider {
 }
 
 #[test]
+fn a_sign_is_no_hex_digit() {
+    let mut s = new_session();
+    for (request, expected) in [
+        (
+            r#"{"op":"checkpoint","name":"\u0041"}"#,
+            r#""checkpoint":"A""#,
+        ),
+        (
+            r#"{"op":"checkpoint","name":"\u+041"}"#,
+            "invalid hex in \\\\u escape",
+        ),
+        (
+            r#"{"op":"input","kind":"message","topic":"t","payload_hex":"0FaBcd"}"#,
+            r#""accepted":true"#,
+        ),
+        (
+            r#"{"op":"input","kind":"message","topic":"t","payload_hex":"+F"}"#,
+            "invalid hex byte",
+        ),
+        (
+            r#"{"op":"input","kind":"message","topic":"t","payload_hex":"0F+1"}"#,
+            "invalid hex byte",
+        ),
+    ] {
+        let response = handle_json_line(&mut s, request);
+        assert!(response.contains(expected), "{request}: {response}");
+    }
+
+    let mut inputs = s.input_log.iter();
+    let exact_game_core::InputKind::Message(message) = &inputs.next().unwrap().event.kind else {
+        panic!("expected a recorded message");
+    };
+    assert!(inputs.next().is_none());
+    let expected = vec![0x0f, 0xab, 0xcd];
+    assert_eq!(message.payload, expected);
+    assert_eq!(message.payload.capacity(), expected.capacity());
+}
+
+#[test]
 fn seeded_abandoned_input_log_changes_replay_after_restore() {
     let mut s = new_session();
     s.save_checkpoint("start").unwrap();

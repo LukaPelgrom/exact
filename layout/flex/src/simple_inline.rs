@@ -63,8 +63,7 @@ fn solve_simple_flex_items(
     let wrap_limit = c_inner[a];
     let prev = cold.prev;
 
-    let mut lines = crate::layout::SmallLines::default();
-    lines.push(SimpleLine::default());
+    let mut lines = crate::layout::SmallLines::one(SimpleLine::default());
     // How far unmeasured automatic minimums could raise the hypothetical sizes.
     let mut bound_excess = 0i64;
     let mut n = 0usize;
@@ -91,13 +90,15 @@ fn solve_simple_flex_items(
         } else {
             None
         };
+        let mut own = SimpleBox::default();
+        own.resolve(cs, item_basis, item_basis[0], [false; 2], calc)?;
         let SimpleBox {
             padding,
             edges,
             min,
             max,
             size,
-        } = SimpleBox::resolve(cs, item_basis, item_basis[0], [false; 2], calc)?;
+        } = own;
         let (margin, auto_margin) = if all_zero_edges(&cs.margin) {
             ([ZERO; 4], 0u8)
         } else {
@@ -224,7 +225,7 @@ fn solve_simple_flex_items(
             cold_path();
             if opt_base.is_none()
                 && cross_known.is_none()
-                && (min[b] > edges[b] || max[b].is_some())
+                && (ratio_transfer(r, cs, edges, a, min[b]) > edges[a] || max[b].is_some())
             {
                 return None;
             }

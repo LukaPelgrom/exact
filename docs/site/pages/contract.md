@@ -111,9 +111,9 @@ target/debug/exact check web apps/web-fixture/counter/app.contract
 
 To check another host, replace `web` with `ios`, `android`, `macos` or `linux`. Keep the same file path. The check runs without launching the app. Try the app on each platform you plan to ship to as well.
 
-- The web build accepts the [record example](#records) because nothing changes `ticket`. Adding a button that changes `ticket` triggers `web.static-required`.
+- The web refuses `disabled` bound to state, such as `disabled=(count >= 3)`, with `web.static-required` on a page without routes, data or an `if` on state, whose actions take at most one value and only assign text, numbers or booleans. The other hosts accept it. See [State-bound attributes on the web](controls.md#state-bound-attributes-on-the-web).
 - iOS refuses a plain checkbox (`input(type="checkbox", ...)`), while accepting a switch (`input(type="checkbox", switch, ...)`) or `button(role="checkbox", aria-checked=...)`.
-- `exact check` accepts [translated text](#translated-text) with `t` on all five hosts. All five hosts reject `setLocale`.
+- `exact check` accepts [translated text](#translated-text) with `t` on all five hosts. Only macOS supports switching languages with `setLocale`.
 
 ## Files, indentation and literals
 
@@ -222,18 +222,18 @@ The basic types are `number`, `string` and `bool`. A number is a 64-bit floating
 
 ### Records
 
-`type` declares a record and its fields. Build a record by calling its type with a value for each field by name. `with { ... }` copies a record and replaces the named fields.
+`type` declares a record and its fields. Call the type with named arguments to build a record. You can leave out a field that declares a default. `with { ... }` copies a record and replaces the named fields.
 
 ```contract
 type Ticket = {
   id: string,
   title: string,
   points: number,
-  done: bool,
+  done: bool = false,
 }
 
 component App:
-  state ticket = Ticket(id="t1", title="Fix login", points=3, done=false)
+  state ticket = Ticket(id="t1", title="Fix login", points=3)
   derive closed = ticket with { done: true }
   derive changed = closed != ticket
   view:
@@ -241,6 +241,10 @@ component App:
       text(ticket.title)
       text(changed ? "Closing changes it" : "Already closed")
 ```
+
+Here `ticket.done` is `false`. A field can declare a matching `bool`, finite `number` or `string` literal as its default. The same rule applies to optional fields. For example, `points: number? = 3` gives an omitted field the value `some(3)`.
+
+Constructors, JSON data files, source answers and bound collections use the default only when the field is missing. An explicit JSON `null` means `none` for `T?` and fails for `T`. The generated TypeScript answer type and JSON Schema allow omission. The resulting record always has the field. Adding a default leaves stored rows subject to the usual migration checks.
 
 Two records are equal when every field is equal. A trailing comma after the last field is optional. The page shows `Fix login` and `Closing changes it` because `closed` and `ticket` differ in `done`.
 
@@ -731,6 +735,10 @@ On the web, use `replace` to change a filter in the current visit. If the visit 
 
 `path("recipe", name)` builds a location from a route's name and its parameters. To read the current screen, use `top(nav)` (its `name`, `url`, `id` and `params`), `stack(nav)`, `depth(nav)`, `searchParam(entry, "q")` for a query value, and `fragment(entry)` for the text after `#`. `tab name "/path"` lines declare tabs, each with its own stack of screens. Run `contract vocab screen` and `contract vocab tabs` for the layouts that the hosts expect.
 
+On iOS, macOS, Linux and Windows, use `splitCollapsed(nav, "home")` to tell whether the panes share one column. The second argument must be the literal name of a split route. For example, with `home "/" split Shortcuts width=320 empty=Inbox:`, show the list in `Shortcuts` when the result is true. When the panes are side by side, `empty=Inbox` supplies the detail before selection.
+
+Read the value in the view or write `derive collapsed = splitCollapsed(nav, "home")`. Root state initializers and route guards run too early to read it, even through a function or a derive. The value follows changes in window width, size class and display segments. Hiding the sidebar leaves it unchanged. On iOS, build a standalone app so UIKit links the split presenter.
+
 ### Sheets, alerts and menus
 
 - A form over the screen, with Save and Cancel, is a route with `navigationPresentation="modal"`. It opens as a native sheet on iOS, macOS and Android, and as a modal overlay on the web where Escape closes it and the screen behind it is inert. Run `contract vocab modal` for a complete sheet.
@@ -824,6 +832,35 @@ To switch servers without editing Contract, add `"env": ["API_BASE_URL"]` to `ap
 `match` on a resource has four cases: `Ok(value)` for an answer, `Pending` while it is in flight, `Failed(e)` when it failed, and `Idle` for a resource whose `when` condition is false. A resource with no `when` is never `Idle`, so the compiler refuses that case for it (`type-match-unreachable`). Reading a resource directly without `match` (as in [The date](#the-date)) reads its current value, or the type's empty default until an answer arrives (`else empty()` sets an explicit placeholder).
 
 `Failed(e)` and `failure(items)` give a `Failure` record with `code`, `message` and `reason` strings (`failure(items)` returns `Failure?`). `pending(items)` and `failed(items)` read the same states as booleans, and `current(items)` is true when the answer is for the current arguments. `refresh items` in an action asks again.
+
+### Keep a preview while the selected day loads
+
+When selecting a date removes it from a keyed resource, the resource
+drops that answer. Copy the matching day before changing the date.
+Include the account in the key so two accounts cannot share a preview.
+
+```contract
+  state preview: Day? = none
+  resource near = loadNear(account, d) for d in dates key=`${account}:${d}` as shape Day
+  resource selected = loadDay(account, date) as shape Day
+  action pick(next: string):
+    preview = near.find(d => d.account == account && d.date == next)
+    date = next
+```
+
+Use the selected answer as soon as it is current. A miss clears the
+preview. Clear it on sign-out or account change too. Only the selected
+answer should supply values for edits.
+
+```contract
+if current(selected):
+  text selected.title
+else:
+  if pending(selected) && preview?.account == some(account) && preview?.date == some(date):
+    text (preview?.title ?? "Loading")
+  else:
+    text "Loading"
+```
 
 ### Load more pages
 
@@ -1040,7 +1077,7 @@ The middle line shows “Today” because `formatDay` compares `shown` with itse
 
 ### Translated text
 
-On iOS, Android, macOS and Linux, Exact uses the host's locale at launch to choose a table of strings for `t`. Web pages update live labels when the browser language changes. All five `exact check` targets reject `setLocale`.
+On iOS, Android, macOS and Linux, Exact uses the host's locale at launch to choose a table of strings for `t`. Web pages update live labels when the browser language changes.
 
 Put one flat JSON object per locale in `strings/<locale>.json` next to `app.contract`. The first argument to `t` is the key. Named arguments fill placeholders such as `{name}`.
 
@@ -1062,7 +1099,11 @@ component App:
     text(t("greeting", name="Exact"))
 ```
 
-When the host reports `de-AT`, Exact tries `de-AT` and then `de`, so the app shows “Hallo, Exact”. For `en-US` it shows “Hello, Exact”. On macOS, a bundle that lists only English can report an English locale even when the user prefers German.
+When the host reports `de-AT`, Exact tries `de-AT` and then `de`, so the app shows “Hallo, Exact”. For `en-US` it shows “Hello, Exact”. On macOS, Exact reads the first preferred language separately from the regional settings.
+
+In a macOS action, call `setLocale("de")` to choose German for this session. Call `setLocale("")` to follow the current system language again. Live labels, localized dates, times, numbers and `exactTime().resolvedLocale` change together. An explicit 24-hour clock setting still applies when you switch to English. Text saved in a state initializer keeps its original language.
+
+For iOS, Android, Linux, Windows and the web, omit `setLocale` and let the host choose the language.
 
 If no table matches or the chosen table lacks a key, Exact uses the base text. The base is `en` unless `app.json` names another with `"strings": { "base": "de" }`. The compiler checks each `t` call against the base table. It rejects translations that add an unknown key (`strings-unknown-key`) or placeholder (`strings-placeholder`).
 

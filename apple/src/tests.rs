@@ -1413,7 +1413,7 @@ fn translations_use_the_device_place_without_exact_time() {
 fn staged_workspace_table_uses_the_installed_declaration() {
     let words = include_str!("../../host/macos/tests/words/app.contract");
     let schema = "vocabulary\0café\0cafe\u{301}\0reads\0last";
-    let accepts = |source: &str| {
+    let installed = |source: &str, activation, type_select| {
         let bytes = contract::compile(source).unwrap().encode();
         unsafe {
             core_product::exact_mac_table_matches(
@@ -1421,9 +1421,24 @@ fn staged_workspace_table_uses_the_installed_declaration() {
                 bytes.len(),
                 schema.as_ptr(),
                 schema.len(),
+                activation,
+                type_select,
             )
         }
     };
+    assert!(!installed(words, false, true));
+    assert!(!installed(words, true, false));
+    let plain = words.replace(" -exact-type-select=w.reading", "");
+    assert!(installed(&plain, true, false));
+    let accepts = |source: &str| installed(source, true, true);
+    assert!(!accepts(&words.replace(
+        "button press=sort",
+        "button dblclick=lock press=sort"
+    )));
+    assert!(!accepts(&words.replace(
+        "button press=sort",
+        r#"button -exact-type-select="bad" press=sort"#
+    )));
     assert!(accepts(&words.replace("Last Read", "Most Recent")));
     assert!(!accepts(&words.replace("id=\"last\"", "id=\"reads\"")));
     assert!(!accepts(
@@ -1435,13 +1450,21 @@ fn staged_workspace_table_uses_the_installed_declaration() {
     ));
     let fifth = words
         .replace(
-            "            tbody:",
-            "                th id=\"last\":\n                  text \"Extra\"\n            tbody:",
+            "                tbody:",
+            "                    th id=\"last\":\n                      text \"Extra\"\n                tbody:",
         )
         .replace(
             "text w.last",
-            "text w.last\n                  td:\n                    text w.last",
+            "text w.last\n                      td:\n                        text w.last",
         );
     assert!(!accepts(&fifth));
     assert!(!accepts(&words.replace("vocabulary", "other")));
+}
+
+#[test]
+fn resident_session_boots_a_split_reader() {
+    let plan = contract::compile(include_str!("../../host/linux/tests/split.contract")).unwrap();
+    let mut session =
+        Session::boot::<true>(&plan.encode(), 1, 667., 375., 17., Box::new(Measured)).unwrap();
+    presented(&mut session);
 }

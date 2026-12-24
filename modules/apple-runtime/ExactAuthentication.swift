@@ -38,7 +38,9 @@ extension ExactModuleContext {
         field: "start", detail: "Use HTTPS, a registered callback, and leave state to the host")
     }
     let token = UUID().uuidString
-    request.queryItems = (request.queryItems ?? []) + [URLQueryItem(name: "state", value: token)]
+    // Keep the provider's query as written: `queryItems` would decode and re-encode it.
+    request.percentEncodedQueryItems =
+      (request.percentEncodedQueryItems ?? []) + [URLQueryItem(name: "state", value: token)]
     guard let url = request.url else {
       throw ModuleCallError.declaredRefusal(reason: "Invalid authorization URL")
     }

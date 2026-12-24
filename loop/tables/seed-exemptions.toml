@@ -69,3 +69,18 @@ reason = "The exact filter selects only the test for the line cap, privacy rules
 file = "loop/tables/units/loop-smoke.toml"
 check = "cargo test -p exact-loop --lib -- --exact tests::receipts::disjoint_inputs_invalidate_only_their_reader receipt::tests::receipt_compatibility_is_guarded"
 reason = "The exact filters select only the two tests for receipt invalidation and compatibility."
+
+[[exemption]]
+file = "loop/tables/units/toolchain-pack.toml"
+check = "cargo test -p exact-toolchain --test archive packs_keep_complete_records_and_shared_parts -- --exact --ignored"
+reason = "The exact filter runs only the test that starts the packer's Python suite."
+
+[[exemption]]
+file = "loop/tables/units/toolchain-mobile-products.toml"
+check = "cargo test -p exact-toolchain --test targets seeded_mobile_products_check_source_and_signing_inputs -- --exact --ignored"
+reason = "The exact filter runs only the test that starts the mobile source and signing checks."
+
+[[exemption]]
+file = "loop/tables/units/windows-census.toml"
+check = "cargo test -p exact-windows-app --features script --test census -- --exact seeded_every_accepted_app_also_passes_the_runner"
+reason = "The exact filter runs only the test that checks, packs and loads every app that Windows accepts."

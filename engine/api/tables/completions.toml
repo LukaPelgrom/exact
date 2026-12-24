@@ -267,7 +267,7 @@ configuration = ["default", "exact_typography", "exact_native", "exact_typograph
 id = "e-input"
 family = "E"
 kind = "input"
-protocol = ["exact_engine_api::Event::Press", "exact_engine_api::Event::MousePress", "exact_engine_api::Event::Text", "exact_engine_api::Event::Paste", "exact_engine_api::Event::KeyboardHeight", "exact_engine_api::Event::Pick", "exact_engine_api::Event::Enter", "exact_engine_api::Event::ContextMenu", "exact_engine_api::Event::Back", "exact_engine_api::Event::DismissModal", "exact_engine_api::Event::Scroll", "exact_engine_api::Event::Reveal", "exact_engine_api::Event::Touch"]
+protocol = ["exact_engine_api::Event::Press", "exact_engine_api::Event::MousePress", "exact_engine_api::Event::Text", "exact_engine_api::Event::Paste", "exact_engine_api::Event::KeyboardHeight", "exact_engine_api::Event::Pick", "exact_engine_api::Event::Enter", "exact_engine_api::Event::ContextMenu", "exact_engine_api::Event::Back", "exact_engine_api::Event::DismissModal", "exact_engine_api::Event::Scroll", "exact_engine_api::Event::Key", "exact_engine_api::Event::Reveal", "exact_engine_api::Event::Touch"]
 compares = { session = false, generation = false, owner = false }
 in_turn = "queued"
 status = "carried"

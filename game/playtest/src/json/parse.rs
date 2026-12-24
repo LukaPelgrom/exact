@@ -284,10 +284,8 @@ impl<'a> Parser<'a> {
             .bytes
             .get(self.pos..self.pos + 4)
             .ok_or_else(|| PlaytestError::InvalidJson("truncated \\u escape".into()))?;
-        let s = std::str::from_utf8(slice)
-            .map_err(|_| PlaytestError::InvalidJson("invalid \\u escape".into()))?;
-        let val = u16::from_str_radix(s, 16)
-            .map_err(|_| PlaytestError::InvalidJson("invalid hex in \\u escape".into()))?;
+        let val = hex_value(slice)
+            .ok_or_else(|| PlaytestError::InvalidJson("invalid hex in \\u escape".into()))?;
         self.pos += 4;
         Ok(val)
     }
@@ -500,13 +498,17 @@ pub(super) fn hex_decode(s: &str) -> Result<Vec<u8>, PlaytestError> {
     if !tail.is_empty() {
         return Err(PlaytestError::InvalidJson("odd hex payload length".into()));
     }
+    let invalid = || PlaytestError::InvalidJson("invalid hex byte".into());
     let mut out = Vec::with_capacity(pairs.len());
-    for chunk in pairs {
-        let pair = std::str::from_utf8(chunk)
-            .map_err(|_| PlaytestError::InvalidJson("invalid hex UTF-8".into()))?;
-        let val = u8::from_str_radix(pair, 16)
-            .map_err(|_| PlaytestError::InvalidJson("invalid hex byte".into()))?;
-        out.push(val);
+    for pair in pairs {
+        out.push(hex_value(pair).ok_or_else(invalid)? as u8);
     }
     Ok(out)
+}
+
+/// The value of up to four hex digits.
+fn hex_value(digits: &[u8]) -> Option<u16> {
+    digits.iter().try_fold(0, |value, digit| {
+        Some(value << 4 | char::from(*digit).to_digit(16)? as u16)
+    })
 }

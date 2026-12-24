@@ -1,4 +1,4 @@
-use crate::code::{any_instruction, Scan};
+use crate::code::{action_command, any_instruction, native_action_entries, Scan};
 use crate::sites::BindingKey;
 use alloc::{collections::BTreeSet, string::String, vec::Vec};
 use exact_plan::{BindingKind, Code, EventKind, MutationMode, Opcode, Plan, Stdlib, StrId};
@@ -83,9 +83,11 @@ pub fn dialog_commands_required(plan: &Plan) -> bool {
         })
 }
 
-/// Select the native feedback carrier only for executable `haptic(kind)` calls.
+/// Select the native feedback carrier only when a native host can run a `haptic(kind)` call.
 pub fn haptic_commands_required(plan: &Plan) -> bool {
-    any_command(plan, |name, _| name == "haptic")
+    plan.strings.iter().any(|name| name == "haptic")
+        && native_action_entries(plan)
+            .any(|action| action_command(plan, action, |name, _| name == "haptic"))
 }
 
 /// Whether `plan` declares a virtualized list seek (`scrollIntoView` with 7 arguments).

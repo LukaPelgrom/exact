@@ -1,11 +1,11 @@
-type Entry = { id: string, meaning: string, reads: number, last: string, stamp: number }
+type Word = { id: string, reading: string, meaning: string, reads: number, last: string, stamp: number }
 
-data WORDS: Entry[] = [
-  Entry(id="fern", meaning="a plant", reads=10, last="Yesterday", stamp=1732924800),
-  Entry(id="rook", meaning="a bird", reads=2, last="Today", stamp=1733011200),
-]
+routes nav:
+  home "/"
 
 component App:
+  state query = ""
+  state reading = "kyou"
   state size = 650
   state current = "fern"
   state detail = "a plant"
@@ -13,48 +13,77 @@ component App:
   state descending = false
   state sorts = 0
   state selections = 0
-  derive counts = descending ? sortBy(WORDS, w => w.reads, "desc") : sortBy(WORDS, w => w.reads)
-  derive dates = descending ? sortBy(WORDS, w => w.stamp, "desc") : sortBy(WORDS, w => w.stamp)
-  derive shown = sortKey == "reads" ? counts : sortKey == "last" ? dates : WORDS
+  state edits = 0
+  state edited = ""
+  state draft = ""
+  state blurred = false
+  state locked = false
+  derive words = [Word(id="fern", reading="fern", meaning="a plant", reads=10, last="Yesterday", stamp=1732924800), Word(id="rook", reading="rook", meaning="a bird", reads=2, last="Today", stamp=1733011200), Word(id="今日", reading=reading, meaning="today", reads=20, last="Monday", stamp=1732492800)]
+  derive counts = descending ? sortBy(words, w => w.reads, "desc") : sortBy(words, w => w.reads)
+  derive dates = descending ? sortBy(words, w => w.stamp, "desc") : sortBy(words, w => w.stamp)
+  derive shown = sortKey == "reads" ? counts : sortKey == "last" ? dates : words
+  action follow(url: string):
+    nav = go(nav, url)
+  action changeReading:
+    reading = reading == "kyou" ? "kon" : ""
+  action commit(value: string):
+    draft = value
+  action leave:
+    blurred = true
   action select(key: string, meaning: string):
     selections = selections + 1
     current = key
     detail = meaning
+  action lock:
+    locked = true
+  action edit(key: string):
+    edits = edits + 1
+    edited = `${key}/${draft}/${blurred}/${selections}`
   action sort(key: string):
     descending = sortKey == key ? !descending : false
     sortKey = key
     sorts = sorts + 1
   view:
-    row(width="100%", height="100%"):
-      column(testId="list", width=size, height="100%"):
-        input(type="range", min=300, max=800, bind=size, aria-label="List width", testId="list-width", width=1, height=1)
-        scroll(testId="words", aria-label="Words", width="100%", height=320):
-          table testId="vocabulary":
-            thead:
-              tr:
-                th scope="col" id="café":
-                  text "Word"
-                th scope="col" id="café":
-                  text "Meaning"
-                th scope="col" id="reads" aria-sort=(sortKey == "reads" ? (descending ? "descending" : "ascending") : "none"):
-                  button width=0 height=0 press=sort("reads") testId="sort-reads":
-                    text "Times Read"
-                th scope="col" id="last" aria-sort=(sortKey == "last" ? (descending ? "descending" : "ascending") : "none"):
-                  button press=sort("last") testId="sort-last":
-                    text "Last Read"
-            tbody:
-              for w in shown key=w.id:
-                tr:
-                  td:
-                    button press=select(w.id, w.meaning) aria-label=w.id aria-pressed=(w.id == current ? "true" : "false") testId=`word-${w.id}`:
-                      text w.id
-                  td:
-                    text w.meaning
-                  td:
-                    text `${w.reads}`
-                  td:
-                    text w.last
-      column(testId="detail", flex=1, padding=12, gap=6):
-        input(testId="word", bind=current, aria-label="Word")
-        textarea(testId="meaning", bind=detail, aria-label="Meaning", height=90)
-        text `${sorts}/${selections}` testId="counts"
+    main navigationKey=`${top(nav).id}` navigate=follow width="100%" height="100%":
+      column navigationKey=`${top(nav).id}` width="100%" height="100%":
+        header:
+          h2 "Vocabulary"
+          input type="search" bind=query aria-label="Search" testId="search"
+        row(width="100%", height="100%"):
+          column(testId="list", width=size, height="100%"):
+            input(type="range", min=300, max=800, bind=size, aria-label="List width", testId="list-width", width=1, height=1)
+            scroll(testId="words", aria-label="Words", width="100%", height=320):
+              table testId="vocabulary":
+                thead:
+                  tr:
+                    th scope="col" id="café":
+                      text "Word"
+                    th scope="col" id="café":
+                      text "Meaning"
+                    th scope="col" id="reads" aria-sort=(sortKey == "reads" ? (descending ? "descending" : "ascending") : "none"):
+                      button width=0 height=0 press=sort("reads") testId="sort-reads":
+                        text "Times Read"
+                    th scope="col" id="last" aria-sort=(sortKey == "last" ? (descending ? "descending" : "ascending") : "none"):
+                      button press=sort("last") testId="sort-last":
+                        text "Last Read"
+                tbody:
+                  for w in shown key=w.id:
+                    tr:
+                      td:
+                        button press=select(w.id, w.meaning) -exact-type-select=w.reading dblclick=edit(w.id) disabled=(locked && w.id == "rook") aria-label=w.id aria-pressed=(w.id == current ? "true" : "false") testId=`word-${w.id}`:
+                          text w.id
+                      td:
+                        text w.meaning
+                      td:
+                        text `${w.reads}`
+                      td:
+                        text w.last
+          column(testId="detail", flex=1, padding=12, gap=6):
+            input(testId="word", bind=current, aria-label="Word")
+            textarea(testId="meaning", bind=detail, aria-label="Meaning", height=90)
+            text `${sorts}/${selections}` testId="counts"
+            text `${edits}/${edited}` testId="edits"
+            button "Lock" press=lock testId="lock" tabindex=0
+            button "Change reading" press=changeReading testId="reading"
+            text `Query ${query}` testId="query"
+            input value=draft change=commit blur=leave testId="draft" aria-label="Draft"

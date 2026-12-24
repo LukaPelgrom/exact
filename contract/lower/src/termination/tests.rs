@@ -318,6 +318,7 @@ fn plan_tables_require_a_decision_for_new_input_surfaces() {
     }
     let classified = [
         // Admission and delivery.
+        ("visit_inputs", "resource slot initial_only"),
         ("resource_pages", "resource cursor_ty query_key_expr next_expr max_pages"),
         ("resources", "name source args context ty initial initial_args reader placeholder placeholder_value each transient keep gate"),
         ("mutations", "name slot ty refreshes then mode"),
@@ -375,6 +376,7 @@ fn plan_tables_require_a_decision_for_new_input_surfaces() {
         ("types", "kind elem fields name"),
         ("list_maxima", "maximum"),
         ("fields", "name ty"),
+        ("field_defaults", "field kind literal"),
         ("faces", "source weight weight_max stretch_min stretch_max italic"),
         ("families", "name faces"),
         ("stacks", "members"),

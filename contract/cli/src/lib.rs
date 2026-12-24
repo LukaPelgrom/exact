@@ -23,7 +23,7 @@ pub use build_advice::{
 };
 pub use collection::{
     compile_path_collection_mapped, compile_path_ported, compile_path_ported_for_target,
-    CompiledCollection, PortCompiled,
+    has_mounted_reorder, CompiledCollection, PortCompiled,
 };
 mod activities;
 /// Build-time agent capability manifest and platform projections (LLP 1213.001).
@@ -132,8 +132,8 @@ pub use contract_types::strings::Strings;
 pub use exact_data_seam::DataSource;
 pub use manifest::{
     admit_external_paths, external_paths, reserved_literals_refusal, web_auth, Activity,
-    AuthManifest, CapturedManifest, Configuration, EventStream, Manifest, Parameter, WebAuth,
-    Widget, WEB_FIX, WEB_OUTPUT_DIRECTORIES, WEB_PATHS,
+    AuthManifest, CapturedManifest, Configuration, EventStream, Manifest, Parameter,
+    TooltipPlacement, TooltipSettings, WebAuth, Widget, WEB_FIX, WEB_OUTPUT_DIRECTORIES, WEB_PATHS,
 };
 pub use map::{
     binding_declarations, compile_path_mapped_inline, compile_path_mapped_with_omissions,
@@ -434,9 +434,11 @@ pub fn compile_at_tier(src: &str, tier: ComponentTier) -> Result<Plan, CompileEr
     vars(&mut file)?;
     sources::check_text_inputs(&file)?;
     check_text_profile(&file)?;
-    let checked = contract_types::check(&file, contract_lower::tags::style)?;
-    let analysis = contract_analyze::check(&checked)?;
-    contract_lower::lower_at_tier(&checked, &analysis, None, tier).map_err(CompileError::from)
+    contract_syntax::inline::or_shared(&file, |file| {
+        let checked = contract_types::check(file, contract_lower::tags::style)?;
+        let analysis = contract_analyze::check(&checked)?;
+        contract_lower::lower_at_tier(&checked, &analysis, None, tier).map_err(CompileError::from)
+    })
 }
 
 /// [`compile`] with full inline component expansion for targets not yet reading `component_defs`.
@@ -1240,21 +1242,18 @@ pub fn bake_with_warnings<D: DataSource>(
     let mut b = PlanBuilder::from_plan(plan);
     let pending: Vec<String> = runner.pending();
     let dated = runner.resources_reading_clock();
-    // A list member or page gets its request arguments at launch.
-    for (i, row) in runner.plan().resources.iter().enumerate() {
-        if matches!(
-            runner.plan().str(row.source),
-            "exactGeometry" | "exactNativeChain"
-        ) || sources.get(i).is_some_and(|source| source.account_scoped())
+    // The window supplies geometry at launch, when list and page arguments also become known.
+    let plan = runner.plan();
+    for (i, row) in plan.resources.iter().enumerate() {
+        if matches!(plan.str(row.source), "exactGeometry" | "exactNativeChain")
+            || plan.str(plan.type_(row.ty).name) == Plan::SPLIT_READ
+            || sources.get(i).is_some_and(|source| source.account_scoped())
             || !row.each.is_empty()
-            || runner.plan().pagination(ResourcesId(i as u32)).is_some()
+            || plan.pagination(ResourcesId(i as u32)).is_some()
         {
             continue;
         }
-        let name = runner
-            .plan()
-            .str(runner.plan().resources[i].name)
-            .to_string();
+        let name = plan.str(row.name).to_string();
         // A resource that observed secrets or external storage is the device's to answer,
         // not the build's (LLP 1018 D4): the bake's store is empty by
         // construction, so what is compiled for it is the empty-store answer
@@ -1410,6 +1409,10 @@ fn fact_shape(
         }
         let name = plan.str(row.name);
         let ty = plan.type_(row.ty);
+        if source == exact_plan_analysis::viewport::SOURCE && plan.str(ty.name) == Plan::SPLIT_READ
+        {
+            continue;
+        }
         if ty.kind != exact_plan::TypeKind::Record {
             return Err(BakeError::Lint {
                 site: None,
@@ -1483,6 +1486,11 @@ pub fn check_plan_target(
     }
     if let Some(map) = map {
         map.check_host_support(target)?;
+    }
+    if map.is_none() && target != "web" && has_mounted_reorder(plan) {
+        return Err(vec![
+            collection::grid_refusal(target, Span::default()).into()
+        ]);
     }
     module_targets::check_plan_target(plan, target, map, input)?;
     match map.and_then(SourceMap::unpruned) {

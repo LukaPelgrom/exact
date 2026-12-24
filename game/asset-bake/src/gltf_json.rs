@@ -247,13 +247,12 @@ impl Parser<'_> {
         }
     }
     fn hex(&mut self) -> Result<u32> {
-        let text = self
-            .bytes
-            .get(self.at..self.at + 4)
-            .ok_or("truncated unicode escape")?;
-        let text = std::str::from_utf8(text).map_err(|_| "invalid unicode escape")?;
-        self.at += 4;
-        u32::from_str_radix(text, 16).map_err(|_| "invalid unicode escape")
+        (0..4).try_fold(0, |value, _| {
+            let digit = *self.bytes.get(self.at).ok_or("truncated unicode escape")?;
+            self.at += 1;
+            let digit = char::from(digit).to_digit(16);
+            Ok(value << 4 | digit.ok_or("invalid unicode escape")?)
+        })
     }
     fn string(&mut self) -> Result<String> {
         self.take(b'"')?;

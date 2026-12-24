@@ -3,5 +3,5 @@ measured_ms = 120
 budget_ms = 300
 gate = true
 package = "exact-plan-analysis"
-paths = ["plan/analysis"]
+paths = ["plan/analysis", "plan/build/field_defaults.rs", "plan/build/product.rs", "plan/src/code_links.rs"]
 reason = "Zero-kernel static plan scanners and capability tables (LLP 1230 Wave 2)."

@@ -5,6 +5,20 @@ use std::{fs, path::Path};
 // The first source includes the fragment, the second omits or replaces it.
 pub const UIKIT: &[(&str, &str, &str, &str)] = &[
     (
+        "tested-size",
+        r#"component App:
+  state size = "space.sm"
+  action grow:
+    size = "44px"
+  view:
+    column:
+      button "Grow" press=grow testId="go"
+      text "A" testId="letter" font-size=15 height=(size == "space.sm" ? "20px" : size)
+"#,
+        r#"(size == "space.sm" ? "20px" : size)"#,
+        "20",
+    ),
+    (
         "selection-group",
         r#"component App:
   state active = true
@@ -110,6 +124,38 @@ component Panel(label: string, query: string):
 ];
 
 pub const CASES: &[(&str, &str, &str, &str)] = &[
+    (
+        "web-size",
+        r#"type Page = {
+  platform: string,
+}
+component App:
+  state n = 20
+  resource page = exactPage() as shape Page
+  action grow:
+    n = 44
+  view:
+    column:
+      button "Grow" press=grow testId="go"
+      text "A" testId="letter" font-size=15 height=(page.platform == "web" ? "calc(env(viewport-segment-width 1 0, 17px) + 1px)" : `${n}px`)
+"#,
+        r#""calc(env(viewport-segment-width 1 0, 17px) + 1px)""#,
+        r#""24px""#,
+    ),
+    (
+        "called-size",
+        r#"component App:
+  state name = "Al"
+  action rename:
+    name = name == "Al" ? "Alexandria" : "Al"
+  view:
+    column:
+      button "Rename" press=rename testId="go"
+      text name testId="letter" font-size=(name.length > 8 ? "min(1rem, 15px)" : "min(2rem, 30px)") line-height=(name.length > 8 ? "min(2rem, 20px)" : "min(3rem, 44px)")
+"#,
+        "name.length > 8",
+        r#"name == "Alexandria""#,
+    ),
     (
         "outline",
         r#"component App:
@@ -230,8 +276,8 @@ component App:
         view testId="notice" position="absolute" top=(pane ? tablet(gap) : phone(gap)) left=`calc(env(safe-area-inset-left) - ${gap}px)` width=`calc(50% - 8px - ${gap}px)` height=`calc(0% - 4px + ${gap}px)`
         view testId="end" position="absolute" right=(pane ? `calc(50% - ${gap}px)` : `min(${gap}px, 8px)`) bottom=`calc(10.3px + ${gap}px)` width=`calc(-4px + ${gap}px)` height=10
 "#,
-        "${gap}",
-        "10",
+        "(pane ? tablet(gap) : phone(gap))",
+        "16",
     ),
     (
         "route-colour",

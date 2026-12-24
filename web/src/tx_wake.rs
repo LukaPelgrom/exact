@@ -199,7 +199,7 @@ if(nv){\
 on(nv,'navigate',e=>{if(aw||!r.isConnected||!e.canIntercept||e.hashChange||e.downloadRequest!==null||!/^push|replace$/.test(e.navigationType))return;\
 const a=e.sourceElement?.closest('a');if(a?.matches('/*native-link*/'))return;\
 const u=new URL(e.destination.url);if(u.origin!==location.origin)return;/*external*/\
-e.intercept({focusReset:'manual',scroll:/*scroll*/,async handler(){/*leave*/try{const b=await wake();e.signal.throwIfAborted();await b.runLink(e,u,a);}catch{if(!e.signal.aborted)location.reload();}}});});\
+/*leave*/e.intercept({focusReset:'manual',scroll:/*scroll*/,async handler(){try{const b=await wake();e.signal.throwIfAborted();await b.runLink(e,u,a);}catch{if(!e.signal.aborted)location.reload();}}});});\
 on(nv,'currententrychange',e=>{if(!aw&&e.navigationType==='traverse')wake().then(b=>b.onEntryChange(e),()=>location.reload());});\
 }else on(self,'popstate',()=>{if(!aw)wake().then(b=>b.onEntryChange({navigationType:'traverse'}),()=>location.reload());});\
 })();";
@@ -212,6 +212,6 @@ on(nv,'currententrychange',e=>{if(!aw&&e.navigationType==='traverse')wake().then
         .replace("/*out*/", &external_guard(plan, "e.target?.closest?.('a')"))
         .replace("/*external*/", &external_guard(plan, "a"))
         .replace("/*scroll*/", &crate::route_scroll::link_scroll(plan, "u"))
-        .replace("/*leave*/", &crate::route_scroll::leave(plan, "e"));
+        .replace("/*leave*/", &crate::tx_opt::leave("e"));
     "<script>".to_owned() + &crate::sanitize::escape_inline_script(&script) + "</script>"
 }

@@ -258,3 +258,37 @@ component App:
         assert_eq!(left.get(), value.map(|_| (0, 0)).ok_or(Limit::Aggregate));
     }
 }
+
+#[test]
+fn field_defaults_charge_the_same_page_bytes_as_explicit_text() {
+    let plan = contract::compile(
+        r#"type Row = { title: string? = "π" }
+source rows() -> Row[2]:
+  url "https://example.test/rows"
+component App:
+  resource data = rows()
+  view:
+    text "ok"
+"#,
+    )
+    .unwrap();
+    let ty = plan.resources[0].ty;
+    for body in ["[{}]", r#"[{"title":"π"}]"#] {
+        for bytes in [1, 2] {
+            let left = std::cell::Cell::new(Ok((3, bytes)));
+            let (value, _) = crate::with_selection(&plan, &plan.fetches[0], ty, None, |sel| {
+                select_with(
+                    body.as_bytes(),
+                    sel,
+                    Page {
+                        plan: &plan,
+                        ty,
+                        left: &left,
+                    },
+                )
+            });
+            assert_eq!(value.is_some(), bytes == 2, "{body}, {bytes} bytes");
+            assert_eq!(left.get(), value.map(|_| (0, 0)).ok_or(Limit::Aggregate));
+        }
+    }
+}

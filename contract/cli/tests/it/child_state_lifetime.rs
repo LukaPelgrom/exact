@@ -294,6 +294,62 @@ component App
     assert_eq!(text(&r, "c"), "0", "the answer does not run it again");
 }
 
+#[test]
+fn keyed_child_reads_bind_props_gates_and_actions_per_use() {
+    let mut runner = boot(
+        r#"type Detail = {
+  title: string,
+}
+
+source load(id: number) -> Detail:
+  url "https://example.invalid/item/{id}"
+
+component App:
+  view:
+    column:
+      let id = 0
+      for id, i in [3, 4] key=id:
+        row:
+          text i.toString()
+          Group(id=id)
+          Group(id=(id + 10))
+
+component Group(id: number):
+  view:
+    Item(id=id)
+
+component Item(id: number):
+  state pinned = ""
+  resource detail = load(id) when id != 4 as shape Detail else empty()
+  derive title = detail.title
+  action pin:
+    pinned = title
+  view:
+    column:
+      text title testId=`item-${id}`
+      button `Pin ${id}` press=pin testId=`pin-${id}`
+      text pinned testId=`pinned-${id}`
+"#,
+    );
+    let work = runner.take_requests();
+    assert_eq!(work.len(), 3);
+    for id in [3, 13, 14] {
+        let url = format!("https://example.invalid/item/{id}");
+        let ticket = work.iter().find(|r| r.request.url == url).unwrap().ticket;
+        let reply = Outcome::Response(Response {
+            status: 200,
+            headers: vec![],
+            body: format!(r#"{{"title":"row {id}"}}"#).into_bytes(),
+        });
+        assert_eq!(runner.fulfill(ticket, reply).unwrap(), Some(()));
+        assert_eq!(text(&runner, &format!("item-{id}")), format!("row {id}"));
+    }
+    assert_eq!(text(&runner, "item-4"), "");
+    press(&mut runner, "pin-13").unwrap();
+    assert_eq!(text(&runner, "pinned-13"), "row 13");
+    assert_eq!(text(&runner, "pinned-3"), "");
+}
+
 /// A slot component that shows its fill under an `if` of its own, twice,
 /// and once per row of a `for` over `items()` (two rows).
 const SLOTS: &str = r#"
@@ -587,6 +643,609 @@ component Clock(step: number):
         r.advance_timed(6_500.0);
         assert_eq!(text(&r, "n"), "40");
     }
+}
+
+/// Sharing a component's body leaves its `children` closed: what they ask and time
+/// waits for the arm that shows them, as when the component expands inline.
+#[test]
+fn a_shared_components_children_ask_and_run_while_their_arm_shows() {
+    let src = r#"type P = {
+  n: number,
+}
+component App:
+  state beats = 0
+  action beat:
+    beats = beats + 1
+  view:
+    column:
+      Fold(id="a"):
+        Feed(id="a-size", beat=beat)
+      Fold(id="b"):
+        Feed(id="b-size", beat=beat)
+      Fold(id="c"):
+        text("c")
+      Fold(id="d"):
+        text("d")
+      text(beats.toString(), testId="beats")
+component Fold(id: string):
+  slot
+  state open = false
+  action turn:
+    open = !open
+  view:
+    column:
+      button(id, press=turn, testId=id)
+      if open:
+        children
+component Feed(id: string, beat: action()):
+  resource rows = wait() as shape P[]
+  action tick:
+    beat()
+  task refresh mount:
+    every(1000, tick)
+  view:
+    text(rows.length.toString(), testId=id)
+"#;
+    let plan = contract::compile(src).unwrap();
+    assert_eq!(plan.component_uses.len(), 2, "`c` and `d` share a body");
+    let mut r = boot(src);
+    assert!(r.take_requests().is_empty(), "both folds are closed");
+    assert_eq!(r.timer_due_ms(), None);
+    press(&mut r, "b").unwrap();
+    assert_eq!(r.take_requests().len(), 1);
+    r.advance_timed(2_000.0);
+    assert_eq!(text(&r, "beats"), "2");
+    press(&mut r, "b").unwrap();
+    assert_eq!(r.timer_due_ms(), None);
+}
+
+/// `Fold` places its `children` in different ways. What they own must run as it does
+/// in the inline expansion, whether one use, three or eight, which the checker can
+/// leave unexpanded. The two folds that own nothing stay shared, and so does every
+/// fold whose body shows them once, under no arm.
+#[test]
+fn what_a_fill_owns_runs_as_it_does_inline_wherever_the_body_shows_it() {
+    const REST: &str = "component Card():
+  slot
+  view:
+    column:
+      children
+component Panel(show: bool):
+  slot
+  view:
+    column:
+      if show:
+        children
+component Ask:
+  resource rows = wait() as shape P[]
+  view:
+    text(rows.length.toString())
+component Tick(beat: action()):
+  action tick:
+    beat()
+  task refresh mount:
+    every(1000, tick)
+  view:
+    text(\"tick\")
+enum Mode =
+  Shut
+  Open
+";
+    // The view under the button, how often each fold runs its child's work at first,
+    // and the shared uses left when three folds hold the child. A body that matches on
+    // an enum is never shared.
+    let views = [
+        ("if open:\n        children", 0, 2),
+        ("if !open:\n        text(\"shut\")\n      else:\n        children", 0, 2),
+        ("match mode:\n        Open:\n          children\n        Shut:\n          text(\"shut\")", 0, 0),
+        ("if open:\n        Card():\n          children", 0, 3),
+        ("Card():\n        if open:\n          children", 0, 3),
+        ("Panel(show=open):\n        children", 0, 3),
+        ("children\n      if open:\n        children", 1, 2),
+        ("children\n      children", 2, 2),
+        ("children", 1, 5),
+        ("Card():\n        children", 1, 6),
+    ];
+    let run = |plan| {
+        let kernel = Kernel::with_monospace();
+        let mut r = Runner::boot(plan, Items, kernel, Default::default(), "/").unwrap();
+        let mut seen = Vec::new();
+        for turn in 0..4 {
+            if turn > 0 {
+                press(&mut r, "f0").unwrap();
+            }
+            let asked = r.take_requests().len();
+            r.advance_timed(f64::from(turn + 1) * 1_000.0);
+            seen.push((asked, text(&r, "beats")));
+        }
+        seen
+    };
+    for (view, first, shared) in views {
+        for (child, asks) in [("Ask()", true), ("Tick(beat=beat)", false)] {
+            for uses in [1, 3, 8] {
+                let folds: String = (0..uses)
+                    .map(|i| format!("      Fold(id=\"f{i}\"):\n        {child}\n"))
+                    .collect();
+                let src = format!(
+                    "type P = {{
+  n: number,
+}}
+component App:
+  state beats = 0
+  action beat:
+    beats = beats + 1
+  view:
+    let count = beats.toString()
+    column:
+      text(count, testId=\"beats\")
+{folds}      Fold(id=\"p0\"):
+        text(\"plain\")
+      Fold(id=\"p1\"):
+        text(\"plain\")
+component Fold(id: string):
+  slot
+  state open = false
+  state mode: Mode = Mode.Shut
+  action turn:
+    open = !open
+    mode = mode == Mode.Shut ? Mode.Open : Mode.Shut
+  view:
+    column:
+      button(id, press=turn, testId=id, appearance=\"none\")
+      {view}
+{REST}"
+                );
+                let case = format!("{child} in {view}, used {uses} times");
+                let plan = contract::compile(&src).unwrap_or_else(|e| panic!("{case}: {e:?}"));
+                if uses == 3 {
+                    assert_eq!(plan.component_uses.len(), shared, "{case}");
+                }
+                let seen = run(plan);
+                assert_eq!(seen, run(contract::compile_inline(&src).unwrap()), "{case}");
+                let (asked, beats) = if asks {
+                    (first * uses, 0)
+                } else {
+                    (0, first * uses)
+                };
+                assert_eq!(seen[0], (asked, beats.to_string()), "{case}");
+            }
+        }
+    }
+}
+
+/// Inlining a call for what its `children` own can break a rule that the shared call
+/// keeps. The page then compiles with every call shared.
+#[test]
+fn a_page_that_is_refused_with_calls_inlined_compiles_with_them_shared() {
+    const REST: &str = "component Fold(start: bool):
+  slot
+  state open = start
+  action turn:
+    open = !open
+  view:
+    column:
+      button(\"turn\", press=turn, appearance=\"none\")
+      if open:
+        children
+component Panel(show: bool):
+  slot
+  view:
+    column:
+      if show:
+        children
+component Twice():
+  slot
+  view:
+    column:
+      children
+      children
+component Ask:
+  resource rows = wait() as shape P[]
+  view:
+    text(rows.length.toString())
+component Kept:
+  resource rows = notes() as shape P[] else empty() keep
+  view:
+    text(rows.length.toString())
+component Tick(beat: action()):
+  action tick:
+    beat()
+  task refresh mount:
+    every(1000, tick)
+  view:
+    text(\"tick\")
+component Late(beat: action()):
+  resource late = wait() as shape P[]
+  view:
+    column:
+      Fold(start=late.length > 0):
+        Tick(beat=beat)
+component Send:
+  mutation sent as shape P
+  action go:
+    send sent = command(\"save\")
+  view:
+    button(\"Send\", press=go, appearance=\"none\")
+";
+    let ask = "Fold(start=false):\n        Ask()";
+    let plain = "text(\"last\")";
+    // Eight uses let the checker leave a component unexpanded.
+    for (call, uses, last, shared, asked) in [
+        // Each copy of a mutation has its own answer, so this page expands.
+        (ask, 8, "Twice():\n        Send()", 0, 1),
+        // An arm cannot unmount a mutation while its answer is out.
+        (ask, 8, "Fold(start=false):\n        Send()", 9, 9),
+        // A state at the root cannot start from a view `let`.
+        (ask, 8, "Fold(start=shut):\n        Ask()", 9, 10),
+        // A state that a request reads cannot start from another request's answer.
+        (ask, 8, "Fold(start=late.length > 0):\n        Ask()", 9, 10),
+        // A request that keeps its answer cannot read the state of the arm around it.
+        ("Fold(start=false):\n        Kept()", 2, plain, 2, 3),
+        // A task's gate cannot read the clock, or a state that starts from an answer.
+        (
+            "Panel(show=performanceNow() < 5000):\n        Tick(beat=beat)",
+            8,
+            plain,
+            8,
+            1,
+        ),
+        (
+            "Fold(start=false):\n        text(\"plain\")",
+            8,
+            "Late(beat=beat)",
+            9,
+            2,
+        ),
+    ] {
+        let calls = format!("      {call}\n").repeat(uses);
+        let src = format!(
+            "source notes() as shape P[]
+  url \"https://notes.example/notes\"
+type P = {{
+  n: number,
+}}
+component App:
+  state beats = 0
+  resource late = wait() as shape P[]
+  action beat:
+    beats = beats + 1
+  view:
+    let shut = false
+    column:
+{calls}      {last}
+{REST}"
+        );
+        let case = format!("{call}, then {last}");
+        let plan = contract::compile(&src).unwrap_or_else(|e| panic!("{case}: {e:?}"));
+        assert_eq!(plan.component_uses.len(), shared, "{case}");
+        assert_eq!(boot(&src).take_requests().len(), asked, "{case}");
+
+        let frames = contract::ComponentTier::Frames;
+        let tier = contract::compile_at_tier(&src, frames).unwrap();
+        assert_eq!(tier.component_uses.len(), shared, "{case}");
+        let file = contract_syntax::parse(&src).unwrap();
+        let why = contract::why_json(&file, "App.beats");
+        assert_eq!(why["matches"][0]["type"], "number", "{case}: {why}");
+    }
+}
+
+/// `every(0, …)` is refused in an arm that a literal argument switches off, whether the
+/// call around it is inlined or shared.
+#[test]
+fn an_invalid_interval_is_refused_in_an_arm_that_is_off() {
+    // An arm cannot hold a mutation, so the second page is refused with its calls inlined.
+    let tick = "  state n = 0\n  action go:\n    n = n + 1\n";
+    let send = "  mutation sent as shape P\n  action go:\n    send sent = command(\"save\")\n";
+    for (uses, work) in [(1, tick), (2, tick), (8, tick), (8, send)] {
+        let on = "      Panel(show=true):\n        text(\"plain\")\n".repeat(uses - 1);
+        let src = format!(
+            "type P = {{
+  n: number,
+}}
+component App:
+  view:
+    column:
+{on}      Panel(show=false):
+        Again()
+component Panel(show: bool):
+  slot
+  view:
+    column:
+      if show:
+        children
+component Again:
+{work}  task again mount:
+    every(0, go)
+  view:
+    text(\"again\")
+"
+        );
+        let id = contract::compile(&src).unwrap_err().id;
+        assert_eq!(id, "lower-timer-interval", "{uses} uses, {work}");
+    }
+}
+
+/// The checker and lowering can expand different calls, so a computed delay is checked on
+/// the task that lowering read it from. They also reach the size limit apart.
+#[test]
+fn a_computed_delay_is_checked_on_its_own_task() {
+    let page = |rows: &str, delay: &str, body: &str| {
+        format!(
+            "component App:
+  state beats = 0
+  action beat:
+    beats = beats + 1
+  view:
+    column:
+{rows}      Twice():
+        Feed(beat=beat)
+component Row(name: string = \"row\"):
+  view:
+    column:
+{body}component Counter(start: number = 0):
+  state n = start
+  action up:
+    n = n + 1
+  view:
+    button(n.toString(), press=up, appearance=\"none\")
+component Twice():
+  slot
+  view:
+    column:
+      children
+      children
+component Feed(beat: action()):
+  action tick:
+    beat()
+  task refresh when true:
+    after({delay}, tick)
+  view:
+    text(\"feed\")
+"
+        )
+    };
+    let one = "      text(name)\n";
+    let many = "        text(name)\n";
+    // The row's `let` and the loop's binder have one name, as the checker writes them.
+    let named = "      row:
+        let n = 1
+        text(n.toString())
+      for n in [1, 2] key=n:
+        Counter(start=n)
+      Counter()
+";
+    // For its default, the checker inlines `Row`, and five calls pass the limit. Lowering
+    // shares them.
+    let large = "      Row()\n".repeat(5);
+    for (rows, body, timers) in [
+        (named, one.to_owned(), 2),
+        (large.as_str(), one.to_owned(), 2),
+        (
+            large.as_str(),
+            format!("      row:\n{}", many.repeat(100)).repeat(17),
+            1,
+        ),
+    ] {
+        let plan = contract::compile(&page(rows, "100 + 50", &body)).unwrap();
+        assert_eq!(plan.timers.len(), timers);
+        let zero = page(rows, "1 - 1", &body);
+        for refused in [contract::compile(&zero), contract::compile_inline(&zero)] {
+            assert_eq!(refused.unwrap_err().id, "lower-timer-interval");
+        }
+    }
+
+    // `scrollIntoView` needs its target once for each place, so lowering inlines `Twice`,
+    // which the checker shares when the rows are large.
+    let row = format!("      row:\n{}", many.repeat(100)).repeat(17);
+    for rows in [0, 8] {
+        let rows = "      button(press=jump):\n        Row(name=\"row\")\n".repeat(rows);
+        let src = |delay: &str| {
+            format!(
+                "component App:
+  state beats = 0
+  action beat:
+    beats = beats + 1
+  action jump:
+    scrollIntoView(\"box\")
+  view:
+    column:
+      button(\"jump\", press=jump)
+{rows}      Twice():
+        First(beat=beat)
+      Twice():
+        Second(beat=beat)
+component Row(name: string):
+  view:
+    column:
+{row}component Twice():
+  slot
+  view:
+    column id=\"box\":
+      children
+      children
+component First(beat: action()):
+  action tick:
+    beat()
+  task refresh when true:
+    after(100 + 50, tick)
+  view:
+    text(\"first\")
+component Second(beat: action()):
+  action tick:
+    beat()
+  task refresh when true:
+    after({delay}, tick)
+  view:
+    text(\"second\")
+"
+            )
+        };
+        assert_eq!(contract::compile(&src("150 + 50")).unwrap().timers.len(), 4);
+        let zero = src("1 - 1");
+        let error = contract::compile(&zero).unwrap_err();
+        assert_eq!(error.id, "lower-timer-interval");
+        assert_eq!(error.span.line as usize, line_of(&zero, "1 - 1"));
+    }
+
+    // The plan leaves out the arm that is off, and its task.
+    let off = "component App:
+  state beats = 0
+  action beat:
+    beats = beats + 1
+  view:
+    column:
+      Panel(show=false):
+        First(beat=beat)
+      Second(beat=beat)
+component Panel(show: bool):
+  slot
+  view:
+    column:
+      if show:
+        children
+component First(beat: action()):
+  action tick:
+    beat()
+  task refresh when true:
+    after(100 + 50, tick)
+  view:
+    text(\"first\")
+component Second(beat: action()):
+  action tick:
+    beat()
+  task refresh when true:
+    after(1 - 1, tick)
+  view:
+    text(\"second\")
+";
+    let error = contract::compile(off).unwrap_err();
+    assert_eq!(error.span.line as usize, line_of(off, "1 - 1"));
+}
+
+fn line_of(src: &str, text: &str) -> usize {
+    src.lines().position(|l| l.contains(text)).unwrap() + 1
+}
+
+/// Each wrapper shows its `children` in four arms, so inlining makes four times as many
+/// requests for each one. Past the size limit, the wrappers stay shared.
+#[test]
+fn a_page_too_large_to_expand_stays_shared() {
+    for (depth, shared, resources) in [(3, 0, 64), (6, 6, 1)] {
+        let mut calls = String::new();
+        let mut wrappers = String::new();
+        for i in 0..depth {
+            calls += &format!("{}Wrap{i}(k=k):\n", "  ".repeat(3 + i));
+            wrappers += &format!("component Wrap{i}(k: number):\n  slot\n  view:\n    column:\n");
+            for arm in 0..4 {
+                wrappers += &format!("      if k == {arm}:\n        children\n");
+            }
+        }
+        let ask = "  ".repeat(3 + depth);
+        let src = format!(
+            "type P = {{
+  n: number,
+}}
+component App:
+  state k = 0
+  view:
+    column:
+{calls}{ask}Ask()
+{wrappers}component Ask:
+  resource rows = wait() as shape P[]
+  view:
+    text(rows.length.toString())
+"
+        );
+        let plan = contract::compile(&src).unwrap();
+        assert_eq!(plan.component_uses.len(), shared, "{depth} wrappers");
+        assert_eq!(plan.resources.len(), resources, "{depth} wrappers");
+    }
+}
+
+/// `Twice` shows its `children` two times. The `Fold` it holds expands for its own
+/// child, so `Twice` expands too and each copy keeps its own state. In `Wrap`, that
+/// expansion reaches a second component with state.
+#[test]
+fn a_component_that_shows_an_expanded_child_twice_keeps_two_states() {
+    let src = r#"type P = {
+  n: number,
+}
+component App:
+  state beats = 0
+  action beat:
+    beats = beats + 1
+  view:
+    column:
+      Twice():
+        Fold(id="a"):
+          Feed(beat=beat)
+      Twice():
+        Wrap(id="b"):
+          Feed(beat=beat)
+      text(beats.toString(), testId="beats")
+component Twice():
+  slot
+  view:
+    column:
+      children
+      children
+component Wrap(id: string):
+  slot
+  view:
+    column:
+      Fold(id=id):
+        Count():
+          children
+component Count():
+  slot
+  state n = 0
+  action more:
+    n = n + 1
+  view:
+    column:
+      button("more", press=more, testId="more", appearance="none")
+      text(n.toString(), testId="count")
+      children
+component Fold(id: string):
+  slot
+  state open = false
+  action turn:
+    open = !open
+  view:
+    column:
+      button(id, press=turn, testId=id, appearance="none")
+      if open:
+        children
+component Feed(beat: action()):
+  resource rows = wait() as shape P[]
+  action tick:
+    beat()
+  task refresh when true:
+    after(100 + 50, tick)
+  view:
+    text(rows.length.toString(), testId="feed")
+"#;
+    for id in ["a", "b"] {
+        let mut r = boot(src);
+        assert!(r.take_requests().is_empty(), "every fold is closed");
+        press(&mut r, id).unwrap();
+        assert_eq!(texts(&r, "feed").len(), 1, "one copy of `{id}` opens");
+        assert_eq!(r.take_requests().len(), 1);
+        r.advance_timed(1_000.0);
+        assert_eq!(text(&r, "beats"), "1");
+    }
+    let mut r = boot(src);
+    for copy in 0..2 {
+        let key = r.kernel().find_by_test_id("b")[copy];
+        let view = r.kernel().node_by_key(key).unwrap().id;
+        r.dispatch(view, Event::Press).unwrap();
+    }
+    press(&mut r, "more").unwrap();
+    assert_eq!(
+        texts(&r, "count"),
+        ["1", "0"],
+        "each copy counts for itself"
+    );
 }
 
 #[test]

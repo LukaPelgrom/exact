@@ -229,3 +229,38 @@ fn when_allows_unicode_whitespace_around_equals() {
     let folded = check(src, &common::vocab()).unwrap();
     assert_eq!(folded.value("ink", 1).unwrap().css(), "#ffffffff");
 }
+
+#[test]
+fn a_mix_that_overflows_is_refused_like_a_relative_colour() {
+    let vocab = common::vocab();
+    for value in [
+        "color-mix(in hsl, color(srgb 1e200 0 0), red)",
+        "color-mix(in hwb, color(srgb 1e200 0 0), red)",
+        "color-mix(in lch, lab(50 1e200 0), red)",
+        "color-mix(in oklab, lab(50 1e110 0), red)",
+        "color-mix(in oklch, oklab(0.5 1e103 0), red)",
+        "color-mix(in lab, oklab(0.5 1e103 0), red)",
+        "color-mix(in srgb, color(xyz 1e308 0 0), red)",
+        "color-mix(in xyz, color(srgb 1e200 0 0), red)",
+        "color-mix(in srgb, red, color(xyz 1e308 0 0), blue)",
+        "hsl(from color(srgb 1e200 0 0) h s l)",
+        // The difference between two finite channels overflows during interpolation.
+        "color-mix(in srgb, color(srgb 0 0 1e308), color(srgb 0 0 -1e308))",
+        // Only the final conversion to sRGB overflows.
+        "color-mix(in hsl, color(srgb 1e125 0 0), color(srgb 1 -0.999999 0))",
+        "hsl(from red h 1e200 l)",
+        "hwb(from red h -1e200 b)",
+    ] {
+        let src = format!("forma t\n\ntheme\n  t = {value}\n");
+        let errors = check(&src, &vocab).unwrap_err();
+        assert_eq!(errors[0].id, "forma-syntax", "{value}");
+        assert_eq!(
+            errors[0].message, "a component that is not finite",
+            "{value}"
+        );
+    }
+    assert_eq!(
+        fold("color-mix(in srgb, color(srgb 1e30 0 0), color(srgb 0 0 0))").0,
+        "color(srgb 5e+29 0 0)"
+    );
+}

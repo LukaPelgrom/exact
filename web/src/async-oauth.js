@@ -1,16 +1,30 @@
 // This worker owns one document's public client. Only the authorization URL,
 // public account record and API replies can cross back to the page.
-let config, login = 'none', subject = '', tokens, expires, authorizing;
+let config, login = 'none', subject = '', tokens, expires, timer, authorizing;
 const base64 = bytes => btoa(String.fromCharCode(...bytes))
   .replaceAll('+', '-').replaceAll('/', '_').replaceAll('=', '');
 const random = () => base64(crypto.getRandomValues(new Uint8Array(32)));
 const redirect = self.location.origin + '/exact-oauth.html';
 function clear() {
-  authorizing?.abort();
-  authorizing = tokens = expires = undefined;
+  clearTimeout(timer);
+  tokens = expires = undefined;
   login = 'none';
   subject = '';
 }
+function watchExpiry() {
+  clearTimeout(timer);
+  if (!Number.isFinite(expires)) return;
+  const remaining = expires - Date.now();
+  if (remaining > 0) {
+    // A long lifetime can exceed the browser's signed 32-bit timer delay.
+    timer = setTimeout(watchExpiry, Math.min(remaining, 0x7fffffff));
+    return;
+  }
+  self.postMessage({expired: login});
+  clear();
+}
+// Only fixed messages may leave the worker. Provider errors can contain credentials.
+class SignInProblem extends Error {}
 function requireValue(ok) {
   if (!ok) throw Error('Sign-in failed');
 }
@@ -77,9 +91,12 @@ async function authorize(port, controller, api) {
   try {
     info = await read(config.userInfo, signal, {headers: {Authorization: 'Bearer ' + reply.access_token}});
   } catch {
-    throw Error('UserInfo');
+    throw new SignInProblem("Check that UserInfo accepts the API's access token and allows requests from this origin.");
   }
-  requireValue(typeof info.sub === 'string' && info.sub.trim() && deadline > Date.now());
+  if (typeof info?.sub !== 'string' || !info.sub.trim()) {
+    throw new SignInProblem('UserInfo must return a nonempty sub.');
+  }
+  requireValue(deadline > Date.now());
   for (const secret of [reply.access_token, reply.refresh_token, reply.id_token]) {
     requireValue(!secret || !info.sub.includes(secret));
   }
@@ -98,7 +115,9 @@ async function signIn(port, controller) {
     requireValue(!pending.has(origin));
     const result = await authorize(port, controller, api);
     owner ??= result.subject;
-    requireValue(result.subject === owner);
+    if (result.subject !== owner) {
+      throw new SignInProblem('Sign in to the same account for every client. UserInfo must return the same sub for each one.');
+    }
     pending.set(origin, result.token);
     deadline = Math.min(deadline, result.deadline);
   }
@@ -108,9 +127,10 @@ async function signIn(port, controller) {
   tokens = pending;
   expires = deadline;
   subject = owner;
+  watchExpiry();
 }
 async function dispatch(data, port, controller) {
-  if (tokens && Date.now() >= expires) clear();
+  if (tokens && Date.now() >= expires) watchExpiry();
   if (data.check) {
     port.postMessage({login, record: {state: tokens ? 'signed-in' : 'signed-out', subject, error: ''}});
     return;
@@ -118,15 +138,15 @@ async function dispatch(data, port, controller) {
   if (data.login !== login) return port.postMessage({changed: true});
   if (data.change) {
     let ok = true, message = '';
-    if (data.change === 'exactSignOut') clear();
-    else {
+    if (data.change === 'exactSignOut') {
+      authorizing?.abort();
+      clear();
+    } else {
       try {
         await signIn(port, controller);
       } catch (error) {
         ok = false;
-        message = error.message === 'UserInfo'
-          ? "Check that UserInfo accepts the API's access token and allows requests from this origin."
-          : 'Sign-in failed or was cancelled';
+        message = error instanceof SignInProblem ? error.message : 'Sign-in failed or was cancelled';
       } finally {
         if (authorizing === controller) authorizing = undefined;
       }
@@ -145,6 +165,7 @@ async function dispatch(data, port, controller) {
   const response = await fetch(target, {headers, body: data.body, method: data.method,
     signal: controller.signal, redirect: 'error', cache: 'no-store', credentials: 'omit',
     referrerPolicy: 'no-referrer'});
+  if (token && data.login === login && Date.now() >= expires) watchExpiry();
   if (token && response.status === 401 && data.login === login) clear();
   if (data.login !== login) return port.postMessage({changed: true});
   const stream = response.body;

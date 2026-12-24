@@ -37,7 +37,7 @@ pub fn reply(bytes: &[u8], shape: &Shape) -> Result<Reply, Error> {
 /// D2): records are objects keyed by field name, lists arrays, `option`
 /// `null` or the value, numbers finite.
 pub fn encode(v: &Value, shape: &Shape) -> Result<Json, String> {
-    Ok(match (shape, v) {
+    Ok(match (shape.without_default(), v) {
         (Shape::Number, Value::Number(n)) => {
             if !n.is_finite() {
                 return Err("a non-finite number".into());

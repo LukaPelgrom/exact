@@ -1427,3 +1427,35 @@ component App:
     app.write("app.contract", &source(""));
     contract::compile_path_ported_for_target(&path, "ios").unwrap();
 }
+
+#[test]
+fn interestfor_requires_host_tooltip_presentation() {
+    let app = App::new();
+    app.manifest(&json!({"app": {"id": "example.hint", "name": "Hint"}}));
+    app.write(
+        "app.contract",
+        r#"component App:
+  view:
+    column:
+      button "Help" interestfor="tip"
+      text "More" id="tip" popover="hint"
+"#,
+    );
+    let path = app.0.join("app.contract");
+    for target in ["web", "macos"] {
+        contract::compile_path_ported_for_target(&path, target).unwrap();
+    }
+    for target in ["ios", "android", "linux", "windows"] {
+        let errors = contract::compile_path_ported_for_target(&path, target)
+            .err()
+            .unwrap();
+        assert!(
+            errors.iter().any(
+                |e| ["interestfor", target, "aria-describedby", "showPopover"]
+                    .iter()
+                    .all(|word| e.message.contains(word))
+            ),
+            "{errors:?}"
+        );
+    }
+}

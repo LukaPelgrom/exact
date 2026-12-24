@@ -358,7 +358,15 @@ pub(crate) fn staged_hello_command(
     let bytes = io(fs::read(plan), "read the compiled Hello plan")?;
     let cache = link_cache(cargo())?;
     let cached = link_input(&cache, "hello-plan", &bytes, 0o444)?;
-    hello_link_command(cargo, workspace, &cache, clang, &cached)
+    let plan = exact_plan::Plan::decode(&bytes)
+        .map_err(|e| format!("decode the staged Android plan: {e}"))?;
+    let mut command = hello_link_command(cargo, workspace, &cache, clang, &cached)?;
+    // Hello uses paged code and generates its registry inside the Cargo build.
+    command.env(
+        "EXACT_ORIGIN_CODE",
+        exact_plan::code_links::archive(true, !plan.declared_defaults().is_empty()),
+    );
+    Ok(command)
 }
 
 pub(crate) fn link_cache(mut cargo: Command) -> Result<PathBuf> {

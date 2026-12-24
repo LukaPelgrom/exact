@@ -236,6 +236,10 @@ pub fn bound_vector_metrics(plan: &Plan) -> bool {
     })
 }
 
+pub fn uses_field_length(plan: &Plan) -> bool {
+    node_has(plan, NodeType::TextInput, PropId::Maxlength)
+}
+
 pub fn node_has(plan: &Plan, kind: NodeType, prop: PropId) -> bool {
     plan.nodes.iter().any(|n| {
         n.node_type == kind as u8
@@ -268,9 +272,12 @@ pub fn invocation_scope(
 
 #[cfg(exact_invokers)]
 pub fn uses_invokers(plan: &Plan) -> bool {
-    plan.bindings
-        .iter()
-        .any(|b| b.is_prop(PropId::Commandfor) || b.is_prop(PropId::Popovertarget))
+    plan.bindings.iter().any(|b| {
+        b.is_prop(PropId::Commandfor)
+            || b.is_prop(PropId::Popovertarget)
+            || (cfg!(any(not(exact_core_product), exact_interest))
+                && b.is_prop(PropId::Interestfor))
+    })
 }
 
 /// Single source of truth for UIKit popover presentation semantics (`P11`), shared
@@ -1025,15 +1032,40 @@ pub fn foreground_audio(plan: &Plan, node: &NodesRow) -> bool {
 /// A rectangular workspace page (LLP 1115.002). A scroll keeps the button-list
 /// projection. A table has a fixed header and one keyed row template.
 #[cfg(any(not(exact_core_product), exact_mac_table))]
-pub fn workspace_columns(
+#[derive(Default)]
+pub struct WorkspaceTable {
+    pub columns: alloc::vec::Vec<alloc::string::String>,
+    button: Option<NodesId>,
+}
+
+#[cfg(any(not(exact_core_product), exact_mac_table))]
+impl WorkspaceTable {
+    pub fn unsupported_type_select(&self, p: &Plan, enabled: bool) -> Option<NodesId> {
+        p.nodes.iter().enumerate().find_map(|(i, node)| {
+            let id = NodesId(i as u32);
+            ((!enabled || Some(id) != self.button)
+                && node_bindings(p, &node).any(|b| b.is_prop(PropId::TypeSelect)))
+            .then_some(id)
+        })
+    }
+
+    pub fn unsupported_double_click(&self, p: &Plan, enabled: bool) -> Option<NodesId> {
+        listeners(p, EventKind::Dblclick)
+            .find(|(id, _)| !enabled || Some(*id) != self.button)
+            .map(|(id, _)| id)
+    }
+}
+
+#[cfg(any(not(exact_core_product), exact_mac_table))]
+pub fn workspace_table(
     p: &Plan,
     table: NodesId,
-) -> Result<alloc::vec::Vec<alloc::string::String>, (NodesId, &'static str)> {
+) -> Result<WorkspaceTable, (NodesId, &'static str)> {
     use crate::sites::{enclosing_row, literal_text};
     use alloc::vec::Vec;
     let root = p.node(table);
     if root.node_type == NodeType::ScrollView as u8 {
-        return Ok(Vec::new());
+        return Ok(WorkspaceTable::default());
     }
     let tag = |id| literal_text(p, &p.node(id), PropId::SemanticTag);
     let mut children = alloc::vec![Vec::new(); p.nodes.len()];
@@ -1091,7 +1123,8 @@ pub fn workspace_columns(
     if headers.is_empty() || cells.len() != headers.len() {
         return Err((row, "give each header one matching body cell"));
     }
-    let buttons = |cell| {
+    let mut button = None;
+    let mut buttons = |cell, body| {
         let mut count = 0;
         let mut pending = children(cell).to_vec();
         while let Some(child) = pending.pop() {
@@ -1099,6 +1132,13 @@ pub fn workspace_columns(
             if crate::has_press_action(p, &node) {
                 if node.parent != Some(cell) || !crate::sites::press_handler(p, &node) {
                     return Err((child, "put each button directly inside its cell"));
+                }
+                if body
+                    && (crate::sites::button(p, &node)
+                        || node.node_type == NodeType::Pressable as u8
+                            && !node_bindings(p, &node).any(|b| b.is_prop(PropId::Href)))
+                {
+                    button = Some(child);
                 }
                 count += 1;
             }
@@ -1124,15 +1164,18 @@ pub fn workspace_columns(
             .filter(|s| !s.trim().is_empty() && !s.contains(char::is_control) && !ids.contains(s))
             .ok_or((th, "give each th a distinct, nonempty literal id"))?;
         ids.push(name);
-        if buttons(th)? > 1 {
+        if buttons(th, false)? > 1 {
             return Err((th, "give a sortable th a single button"));
         }
-        actions += buttons(td)?;
+        actions += buttons(td, true)?;
     }
     if actions != 1 {
         return Err((row, "put one selection button in a body cell"));
     }
-    Ok(ids.into_iter().map(alloc::string::String::from).collect())
+    Ok(WorkspaceTable {
+        columns: ids.into_iter().map(alloc::string::String::from).collect(),
+        button,
+    })
 }
 
 /// Two specified values among width, height and ratio determine the image box.

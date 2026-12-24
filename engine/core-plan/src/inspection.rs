@@ -7,7 +7,7 @@ mod selected;
 
 pub(super) const PAGE: usize = u16::MAX as usize + 1;
 
-pub(super) fn inspect_rows<const DATA: bool, const SELECT: u32>(
+pub(super) fn inspect_rows<const DATA: bool, const SELECT: u32, const DOCUMENT: bool>(
     p: &Plan,
     lookup: impl Fn(&str) -> Option<Lower>,
     target: AdmissionHost,
@@ -35,6 +35,25 @@ pub(super) fn inspect_rows<const DATA: bool, const SELECT: u32>(
     let words = SELECT & PROPERTY_WORDS != 0;
     let commands = SELECT & HOST_COMMANDS != 0;
     let one_way_url = commands && url_opener(host, apple, preview);
+    let support = |a: &mut Admission, duplicate_layout: bool| {
+        let control_host = controls().then_some(host);
+        for (key, &n) in &a.used {
+            if (duplicate_layout && key == "style-binding.duplicate-computed")
+                || (apple && key == "command.stopPropagation" && code::non_key_stop(p))
+                || code::conditional_wheel_veto(p, host, key)
+                || !links.supports::<DATA, SELECT>(key, &lookup, p.router.is_some(), control_host)
+            {
+                Admission::set_count(&mut a.missing, key, n);
+            }
+        }
+        if DATA
+            && !p.fetches.is_empty()
+            && needs_failure_records(&a.used)
+            && links.fetches.is_some_and(|fetch| fetch.failure.is_none())
+        {
+            a.count_str("fetches.failure-unlinked", 1, false);
+        }
+    };
     let mut a = Admission::default();
     if links.property_mask & TEXT_ROOT != 0
         && (!const { links::positions(SELECT) } || styles.is_none())
@@ -55,9 +74,11 @@ pub(super) fn inspect_rows<const DATA: bool, const SELECT: u32>(
         Default::default()
     };
     for (key, n) in catalog::section_counts(p) {
-        if !theme::skips_table(links, key) {
-            record(key, n);
+        // The publisher handles control looks in CSS, outside the session.
+        if theme::skips_table(links, key) || DOCUMENT && key == "table.looks" {
+            continue;
         }
+        record(key, n);
     }
     // A theme entry can change every node. Check even the rows no literal names.
     if let (false, Some(theme)) = (p.theme.is_empty(), links.theme) {
@@ -280,30 +301,19 @@ pub(super) fn inspect_rows<const DATA: bool, const SELECT: u32>(
             record(key, 1);
         }
     }
-    let nodes = p.nodes.len();
-    let limit = exact_core::vm::VmBudget::default().mount_limit();
-    record("nodes.empty-revision", usize::from(nodes == 0));
-    record("nodes.boot-budget", nodes.saturating_sub(limit));
-    for row in &p.derives {
-        let body = code_at(row.body);
-        let alias = state::direct(&body, Opcode::LoadSlot).map(SlotsId);
-        if row.unsettled && row.owner.is_none() {
-            scan.walk(&body, |i| {
-                if matches!(
-                    i.op,
-                    Opcode::LoadItem | Opcode::LoadIndex | Opcode::LoadBound
-                ) {
-                    record("derives.computed-or-scoped", 1);
-                }
-            });
-        } else if !row.unsettled && alias.is_some_and(|slot| p.slot(slot).ty != row.ty) {
-            record("derives.alias-type", 1);
-        }
-    }
+    crate::admission_support::check_derives(p, scan, &code_at, &mut record);
     let (order, _) = code::derive_order::<DATA, SELECT>(p, false).unwrap_or_else(|reason| {
         record(reason, 1);
         Default::default()
     });
+    if DOCUMENT {
+        support(&mut a, false);
+        return Ok(a);
+    }
+    let nodes = p.nodes.len();
+    let limit = exact_core::vm::VmBudget::default().mount_limit();
+    record("nodes.empty-revision", usize::from(nodes == 0));
+    record("nodes.boot-budget", nodes.saturating_sub(limit));
     if SELECT & COMPONENTS == 0 || links.property_mask & COMPONENTS == 0 {
         record("components.unlinked", p.component_defs.len());
     }
@@ -809,7 +819,7 @@ pub(super) fn inspect_rows<const DATA: bool, const SELECT: u32>(
             } else {
                 computed::declared_solvers::<SELECT>(p)
             };
-            let flex = flex || (!product.flex && links.sheet_headers(p).is_some());
+            let flex = flex || (!product.flex && links.sheet_headers(p, host).is_some());
             a.count_str(UnlinkedFlex.key(), usize::from(flex && !product.flex), true);
             a.count_str(UnlinkedGrid.key(), usize::from(grid && !product.grid), true);
         }
@@ -1177,19 +1187,8 @@ pub(super) fn inspect_rows<const DATA: bool, const SELECT: u32>(
                 site(at, key);
                 a.count_str(key, usize::from(count), true);
             };
-            if b.is_style(StyleId::ControlSize)
-                && rule.is_some()
-                && !sites::control_sizing::<SELECT>(p, &n, &b)
-            {
-                mark(location, "value.style.control_size", true);
-            }
-            if b.is_style(StyleId::ClipRule) {
-                let svg = n.node_type == vocab::NodeType::Svg as u8 || sites::svg_part(&n);
-                let valid = literal_value(p, &b)
-                    .is_some_and(|v| matches!(v.as_str(), Some("nonzero" | "evenodd")));
-                if !svg || !valid {
-                    mark(location, "value.style.clip_rule", true);
-                }
+            if let Some(reason) = selected::style_refusal::<SELECT>(p, &n, &b, rule.is_some()) {
+                mark(location, reason, true);
             }
             #[cfg(any(not(exact_core_product), exact_vectors))]
             if b.is_style(StyleId::Transform) && (checked.literal.is_none() || !sites::svg_part(&n))
@@ -1301,7 +1300,7 @@ pub(super) fn inspect_rows<const DATA: bool, const SELECT: u32>(
                     && selection_binding(p, &b)
                     && selectable_text::<SELECT>(p, node_id)
                     && is_leaf(i)
-                    && sites::native_paragraph(&opt_outs.mounts, node_id, &mut glyph_sites))
+                    && sites::native_paragraph(&opt_outs.mounts, node_id, uikit, &mut glyph_sites))
             {
                 mark(location, &format!("value.{bname}"), true);
             }
@@ -1347,7 +1346,9 @@ pub(super) fn inspect_rows<const DATA: bool, const SELECT: u32>(
             }
             if SELECT & links.property_mask & HIDDEN_TEXT != 0
                 && visibility::declaration(&b)
-                && (!is_leaf(i) || !opt_outs.hidden_label(&n))
+                && !opt_outs
+                    .mounts
+                    .hidden_content(node_id, &|id| is_leaf(id.0 as usize))
             {
                 mark(
                     location,
@@ -1407,16 +1408,7 @@ pub(super) fn inspect_rows<const DATA: bool, const SELECT: u32>(
         supports_colour_roles(links.style_column) && links.property_mask & LITERAL_COLOURS == 0,
         |key| a.count_str(key, 1, true),
     );
-    let control_host = controls().then_some(host);
-    for (key, &n) in &a.used {
-        if (duplicate_layout && key == "style-binding.duplicate-computed")
-            || (apple && key == "command.stopPropagation" && code::non_key_stop(p))
-            || code::conditional_wheel_veto(p, host, key)
-            || !links.supports::<DATA, SELECT>(key, &lookup, p.router.is_some(), control_host)
-        {
-            a.missing.insert(key.clone(), n);
-        }
-    }
+    support(&mut a, duplicate_layout);
     if let Some(check) = block_guard.filter(|_| has_block) {
         let choice = |id| binding(id).block_choice;
         check(p, &choice, links.style_column, &mut |id| {
@@ -1471,13 +1463,6 @@ pub(super) fn inspect_rows<const DATA: bool, const SELECT: u32>(
     #[cfg(not(any(exact_core_no_std, all(exact_native, exact_core_product))))]
     if words {
         native_tables::check_dialog_bindings(p, sheet_host, &mut a, &mut site);
-    }
-    if DATA
-        && !p.fetches.is_empty()
-        && needs_failure_records(&a.used)
-        && links.fetches.is_some_and(|fetch| fetch.failure.is_none())
-    {
-        a.count_str("fetches.failure-unlinked", 1, false);
     }
     if (SELECT & STATEFUL == 0 || links.product.is_some())
         && needs_session(p, &a.used, links.opcodes)

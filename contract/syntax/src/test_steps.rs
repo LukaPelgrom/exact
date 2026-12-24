@@ -122,6 +122,13 @@ steps! {
 /// One step of a `test`.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Step {
+    /// Inputs committed in order before the test lets replies land.
+    Burst {
+        /// Plain taps, edits and key presses.
+        steps: Vec<Step>,
+        /// The block's opening line.
+        span: Span,
+    },
     /// `tap "testId"`, or one of the driver's other forms of it
     /// (`modifiers "Shift"` for a press with keys held).
     Tap {

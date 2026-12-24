@@ -115,6 +115,8 @@ pub enum Op {
     State(exact_session_host::StateRead),
     /// Only available in an authored test session.
     TestValue(String),
+    /// Keep replies pending through the next sequence of authored inputs.
+    TestBurst,
     TestSend {
         slot: String,
         defer: bool,
@@ -176,6 +178,11 @@ pub enum Op {
     Refuse(Acknowledgement),
     Open(String),
     StartOpen {
+        host: String,
+        url: String,
+    },
+    /// A distinct request keeps an older session from ignoring a live clock flag.
+    StartLiveOpen {
         host: String,
         url: String,
     },

@@ -823,6 +823,7 @@ const NATIVE_ROWS: &[StyleId] = &[
     StyleId::JustifyContent,
     StyleId::FontSize,
     StyleId::FontWeight,
+    StyleId::FontFamily,
     StyleId::WhiteSpace,
     StyleId::LineClamp,
     StyleId::TextAlign,
@@ -979,7 +980,7 @@ impl Lowerer<'_> {
                     literals(&a.value).is_some_and(|commands| commands.iter().all(|c| matches!(*c, "close" | "show-modal" | "show-popover" | "toggle-popover")))
                 }) => {}
                 "commandfor" | "href" | "action" | "swipeContent"
-                | "swipeLeading" | "swipeTrailing" | "swipeIndicator" | "popover" => {
+                | "swipeLeading" | "swipeTrailing" | "popover" => {
                     return refuse(
                         "lower-button-context",
                         format!("a native button takes no `{name}` in this version: {alternative}"),

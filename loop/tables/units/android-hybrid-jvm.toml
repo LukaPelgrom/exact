@@ -1,14 +1,14 @@
 check = '''
 set -e
 unset CARGO_ENCODED_RUSTFLAGS
-export RUSTFLAGS='--cfg exact_android_canvas --cfg exact_android_open_url'
+export RUSTFLAGS='--cfg exact_android_canvas --cfg exact_android_open_url --cfg exact_android_haptics'
 cargo build -p exact-android --lib --target-dir target
-EXACT_ANDROID_JNI="$PWD/target/debug/libexact_android.dylib" cargo test -p exact-android --test jvm_regressions -- --ignored --nocapture --exact open_url_across_jni
+EXACT_ANDROID_JNI="$PWD/target/debug/libexact_android.dylib" cargo test -p exact-android --test jvm_regressions -- --ignored --nocapture --exact open_url_and_haptics_across_jni
 cargo test -p exact-android --test jvm_regressions -- --ignored --nocapture --exact android_hybrid_kotlin_compiles_full_and_stub_and_passes_jvm_regressions
 '''
 hourly_seconds = 148.0
 
-builds = "Build the host JNI library with the same URL bridge as the test harness."
+builds = "Build the host JNI library with the same URL and haptic bridges as the test harness."
 exclusive = ["build-directory"]
 unavailable_exit = 77
 
@@ -19,4 +19,4 @@ package = "exact-android"
 
 paths = ["android/hybrid", "android/shell/java", "scene/tables/scene.json", "modules/packages/clipboard/android/ClipboardText.kt"]
 
-reason = "Exercise URL delivery through JNI and compile the full and stub Kotlin hosts against Android 36. Run each JVM probe alone so missing tools report exit 77."
+reason = "Exercise URL and haptic delivery through JNI and compile the full and stub Kotlin hosts against Android 36. Run each JVM probe alone so missing tools report exit 77."

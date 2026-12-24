@@ -14,12 +14,17 @@ pub(crate) const KOTLIN: &str = "android/hybrid/app/src/main/java/exact/android"
 #[derive(Default)]
 pub(crate) struct Features {
     stub_inputs: bool,
+    field_length: bool,
     keyboard: bool,
     images: bool,
     image_sizes: bool,
     paragraphs: bool,
     inline_controls: bool,
+    link_role: bool,
+    progress: bool,
     decoration: bool,
+    overflow: bool,
+    scroll_snap: bool,
     rounded_clips: bool,
     gradients: bool,
     backdrop_blur: bool,
@@ -47,33 +52,23 @@ impl Features {
         let images = link::plan_uses_images(plan);
         let image_sizes = exact_core_plan::native_tables::uses_image_sizes(plan);
         let tier2 = link::plan_needs_tier2_text(plan);
-        let colours = link::plan_uses_colour_roles(plan);
+        let colours = link::plan_uses_android_palette(plan);
         let material = link::material_sp(plan);
         let decoration = link::plan_uses_text_decoration(plan);
+        let typography =
+            tier2 || images || material.is_some() || link::plan_uses_android_typography(plan);
+        let admission = link::plan_uses_color_scheme(plan) || link::plan_uses_accent_color(plan);
         let mut flags = vec!["--cfg=exact_android_canvas", "--cfg=exact_native"];
-        if !colours {
-            flags.push("--cfg=exact_no_scene_colours");
-        }
-        if tier2 || images || material.is_some() || link::plan_uses_android_typography(plan) {
-            flags.push("--cfg=exact_typography");
-        }
-        if decoration {
-            flags.push("--cfg=exact_text_decoration");
-        }
-        if tier2 {
-            flags.push("--cfg=exact_tier2_text");
-        }
-        if images {
-            flags.push("--cfg=exact_canvas_images");
-        }
-        if image_sizes {
-            flags.push("--cfg=exact_android_image_sizes");
-        }
-        if link::plan_uses_color_scheme(plan) || link::plan_uses_accent_color(plan) {
-            flags.push("--cfg=exact_scene_admission");
-        }
+        flags.extend((!colours).then_some("--cfg=exact_no_scene_colours"));
+        flags.extend(typography.then_some("--cfg=exact_typography"));
+        flags.extend(decoration.then_some("--cfg=exact_text_decoration"));
+        flags.extend(tier2.then_some("--cfg=exact_tier2_text"));
+        flags.extend(images.then_some("--cfg=exact_canvas_images"));
+        flags.extend(image_sizes.then_some("--cfg=exact_android_image_sizes"));
+        flags.extend(admission.then_some("--cfg=exact_scene_admission"));
         Self {
             stub_inputs: !crate::uses_single_line_inputs(plan),
+            field_length: exact_core_plan::native_tables::uses_field_length(plan),
             keyboard: crate::uses_ime(plan),
             images,
             image_sizes,
@@ -81,10 +76,14 @@ impl Features {
             gradients: link::plan_uses_gradient(plan),
             backdrop_blur: link::plan_uses_progressive_blur(plan),
             material_backdrop: crate::needs_material_backdrop(plan),
+            overflow: link::plan_uses_android_overflow(plan),
+            scroll_snap: exact_core_plan::native_tables::uses_scroll_snap(plan),
             rounded_clips: link::plan_uses_android_rounded_clips(plan),
             child_order: crate::needs_child_order(plan),
             paragraphs: link::plan_uses_paragraphs(plan),
             inline_controls: link::plan_uses_inline_controls(plan),
+            link_role: link::plan_uses_link_role(plan),
+            progress: link::plan_uses_android_progress(plan),
             decoration,
             colours,
             material,
@@ -118,17 +117,24 @@ impl Features {
         }
         let hit_test = self.inline_controls || self.rounded_clips;
         for (selected, directory, name) in [
+            (self.overflow, "scroll", "WheelScroll"),
+            (self.overflow, "scroll", "SceneOverflow"),
+            (self.scroll_snap, "scroll", "ScrollSnap"),
             (self.rounded_clips, "scroll", "RoundedClips"),
             (self.child_order, "order", "ChildOrder"),
             (self.gradients, "gradients", "ExactGradients"),
             (self.material_backdrop, "glass", "MaterialBackdrop"),
+            (self.progress, "controls", "Progress"),
             (self.backdrop_blur, "backdrop", "ExactBackdropBlur"),
             (self.colours, "colours", "ExactDynamicPalette"),
             (self.paragraphs, "paragraph", "Paragraph"),
             (self.inline_controls, "paragraph", "InlineControls"),
+            (self.link_role, "links", "LinkRole"),
+            (self.images && self.image_sizes, "images", "ImageSizes"),
             (hit_test, "geometry", "VirtualHitTest"),
             (self.decoration, "text", "TextDecoration"),
             (self.keyboard, "keyboard", "KeyboardMotion"),
+            (self.field_length, "fields", "FieldLength"),
         ] {
             if selected {
                 let stub = format!("{name}Stub.kt");
@@ -148,10 +154,6 @@ impl Features {
             sources.retain(|p| {
                 !p.ends_with("ExactSymbolStub.kt") && !p.ends_with("ImageStoreStub.kt")
             });
-            if self.image_sizes {
-                sources.retain(|p| !p.ends_with("ImageSizesStub.kt"));
-                sources.push(src.join("images/ImageSizes.kt"));
-            }
             sources.push(src.join("symbols/ExactSymbolRenderer.kt"));
             for name in [
                 "AppFiles.kt",
@@ -342,6 +344,7 @@ pub(crate) fn compile_rust(
         "generate Android core links",
     )?;
     for (selected, flag) in [
+        (features.field_length, "--cfg=exact_field_length"),
         (!features.stub_inputs, "--cfg=exact_single_line_inputs"),
         (features.colours, "--cfg=exact_dynamic_colours"),
         (features.child_order, "--cfg=exact_android_child_order"),
@@ -412,11 +415,12 @@ fn compile_for(
     installed: bool,
 ) -> Result<(Plan, Option<PathBuf>)> {
     let source = app.join("app.contract");
-    let Ok(contract::PortCompiled::Ordinary(plan, _)) =
+    let Ok(contract::PortCompiled::Ordinary(mut plan, map)) =
         contract::compile_path_ported_for_target(&source, "android")
     else {
         return Err("The Windows Android builder requires a plain Contract app.".into());
     };
+    map.select_native_scroll_views(&mut plan, "android", |_, _| ());
     let pack = pack.map(|root| {
         // The directory selects a candidate. Compatibility still requires the full plan check.
         if installed && link::plan_uses_images(&plan) {

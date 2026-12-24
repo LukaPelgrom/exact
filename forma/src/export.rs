@@ -416,7 +416,7 @@ pub fn dtcg(f: &Folding, vocab: &Vocab) -> Result<String, Vec<Diagnostic>> {
         return Err(errors);
     }
     let digest = crate::ir::design_digest(f);
-    let header = json!({
+    let mut header = json!({
         "export": MARK,
         "design": f.design.name,
         "digest": digest,
@@ -438,6 +438,22 @@ pub fn dtcg(f: &Folding, vocab: &Vocab) -> Result<String, Vec<Diagnostic>> {
             "range": d.range.as_ref().map(|(lo, hi)| [lo, hi]),
         })).collect::<Vec<_>>(),
     });
+    // A design digest spans both encodings. Keep the affected curves
+    // once per file so an editor can discard individual token extensions.
+    let bezier_sources: Map<_, _> = f
+        .tokens
+        .iter()
+        .filter_map(|t| {
+            let crate::Value::Easing(css) = t.values.first()? else {
+                return None;
+            };
+            let (name, _) = crate::export_kinds::bezier_call(css)?;
+            (name != "cubic-bezier").then(|| (t.name.clone(), json!(css)))
+        })
+        .collect();
+    if !bezier_sources.is_empty() {
+        header["bezierSources"] = Value::Object(bezier_sources);
+    }
     let description = format!(
         "The Forma design `{}` (LLP 1121 D14): one modifier, `mode`, whose contexts are the design's full tuples, each a complete set. Conversions: {}.",
         f.design.name,

@@ -125,6 +125,14 @@ theme
       text "DISPLAY TITLE" font-family="family.display" font-size=28 font-weight=900
       text "00:45" font-family="family.digits" font-size=20 font-style="italic"
       text "Plain" font-size=16
+      column font-family="family.display":
+        button "Default" appearance="auto"
+        button "Inherited" font-family="inherit"
+        button "Explicit" appearance="auto" font-family="inherit"
+        input aria-label="Default" value="Field"
+        input aria-label="Inherited" value="Input" font-family="inherit"
+        text "Implicit"
+        text "Reset" font-family="inherit"
 "#;
     let plan = compile_with_forma("used", forma, contract_src);
     assert!(
@@ -206,6 +214,23 @@ theme
     );
     assert!(digits_call.2, "italic bit must reach measure_styled");
     assert_eq!(plain_call.1, 0, "plain text must remain default family 0");
+    let family = |name| calls.iter().find(|c| c.0 == name).unwrap().1;
+    assert_eq!(family("Default"), 0);
+    for label in ["Inherited", "Explicit", "Implicit", "Reset"] {
+        assert_eq!(family(label), display_call.1, "{label}");
+    }
+
+    #[cfg(exact_typography)]
+    {
+        let scene = session.snapshot();
+        let fields: Vec<_> = scene
+            .all_reading_order()
+            .into_iter()
+            .filter(|&id| scene.item(id).unwrap().node.kind == exact_scene::Kind::Field as u32)
+            .map(|id| scene.row::<exact_scene::TextStyle>(id).unwrap().0.family)
+            .collect();
+        assert_eq!(fields, [0, u32::from(display_call.1)]);
+    }
 
     // Verify exact_core_link::emit_native succeeds for a product linking app.forma family.* tokens
     // and bakes the stack indices cleanly.

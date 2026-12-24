@@ -172,6 +172,17 @@ fn route(header: &str) -> String {
 }
 
 #[test]
+fn a_hidden_measurement_box_leaves_the_button_and_subtitle_in_the_bar() {
+    let spacer = "  column visibility=\"hidden\"\n    text \"Space\"";
+    for header in [
+        format!("{spacer}\n  button \"Add\" press=go"),
+        format!("  h2 \"Title\"\n{spacer}\n  text \"Subtitle\""),
+    ] {
+        assert_eq!(crate::warnings::warned(&route(&header)), [], "{header}");
+    }
+}
+
+#[test]
 fn a_header_skips_undisplayed_items_and_subtitles_after_resolving_styles() {
     for (attr, shown) in [
         ("class=Off", false),

@@ -1,6 +1,6 @@
 //! A tool call's arguments against the bound action's parameter types (LLP
 //! 1111 D4 step 1): stricter than decoding, so that a caller's mistake is
-//! named rather than guessed at. Unknown fields, missing fields and
+//! named rather than guessed at. Unknown fields, missing fields without defaults and
 //! non-finite numbers are refused; `null` is `none` for an `option<T>`,
 //! which is still written. The first failing path is reported.
 
@@ -10,6 +10,7 @@ use serde_json::Value as Json;
 /// Whether `json` is a value of `shape`, else the first failing path and
 /// why, as `page: a number, not "120"`.
 pub fn check(json: &Json, shape: &Shape, path: &str) -> Result<(), String> {
+    let shape = shape.without_default();
     let at = |why: String| {
         Err(match path.is_empty() {
             true => why,
@@ -39,6 +40,7 @@ pub fn check(json: &Json, shape: &Shape, path: &str) -> Result<(), String> {
                 };
                 match given.get(name) {
                     Some(value) => check(value, field, &inner)?,
+                    None if field.has_default() => {}
                     None => return Err(format!("{inner}: missing")),
                 }
             }
@@ -58,6 +60,8 @@ fn describe(shape: &Shape) -> &'static str {
         Shape::Option(_) => "a value or null",
         Shape::List(_) => "a list",
         Shape::Record(_) => "an object",
+        #[cfg(exact_field_defaults)]
+        Shape::Default(inner, _) => describe(inner),
     }
 }
 
@@ -77,6 +81,26 @@ pub fn sends(plan: &exact_plan::Plan, tool: usize) -> bool {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    #[cfg(exact_field_defaults)]
+    fn field_defaults_admit_omissions_in_tool_arguments() {
+        use exact_plan::{builder::PlanBuilder, FieldsId, TypeKind, Value};
+        let mut builder = PlanBuilder::new(0, 0);
+        let flag = builder.primitive(TypeKind::Bool);
+        let ty = builder.record("Row", &[("pin", flag)]);
+        builder.field_default(FieldsId(0), TypeKind::Bool, "true");
+        let shape = Shape::from_plan(&builder.finish().unwrap(), ty).unwrap();
+        let omitted = json!({});
+        check(&omitted, &shape, "row").unwrap();
+        assert_eq!(
+            exact_js_value::from_json(&omitted, &shape).unwrap(),
+            Value::record(vec![Value::Bool(true)])
+        );
+        assert!(check(&json!({"pin": null}), &shape, "row")
+            .unwrap_err()
+            .starts_with("row.pin:"));
+    }
 
     #[test]
     fn a_call_is_refused_at_its_first_bad_path() {

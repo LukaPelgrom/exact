@@ -352,6 +352,15 @@ impl<'a> Layout<'a> {
                 attached.insert(pair[1].span);
             }
         }
+        // An optional header slot keeps its `?` on its name (`@footer?: view`, LLP 1218.000).
+        for w in tokens.windows(3) {
+            if w[0].kind == TokenKind::Punct("@")
+                && matches!(w[1].kind, TokenKind::Ident(_))
+                && w[2].kind == TokenKind::Punct("?")
+            {
+                attached.insert(w[2].span);
+            }
+        }
         // Keep `parseId<Note, string>(...)` angles and `(` tight (never `parseId < Note, string > (`).
         for (i, tok) in tokens.iter().enumerate() {
             if matches!(&tok.kind, TokenKind::Ident(w) if w == "parseId")

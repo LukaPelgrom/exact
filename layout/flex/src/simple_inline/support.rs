@@ -548,6 +548,7 @@ impl Drop for PrebuiltGuard<'_> {
     }
 }
 
+#[derive(Default)]
 pub(super) struct SimpleBox {
     pub(super) padding: [U; 4],
     pub(super) edges: [U; 2],
@@ -556,14 +557,16 @@ pub(super) struct SimpleBox {
     pub(super) size: [Option<U>; 2],
 }
 
+/// Filled in place and inlined: a box returned by value is copied for each item.
 impl SimpleBox {
-    #[inline]
-    pub(super) fn container(
+    #[inline(always)]
+    pub(super) fn resolve_container(
+        &mut self,
         s: &BoxStyle,
         space: &ConstraintSpace,
         calc: &CalcTable,
-    ) -> Option<Self> {
-        Self::resolve(
+    ) -> Option<()> {
+        self.resolve(
             s,
             space.percent_basis,
             space.padding_basis(),
@@ -572,39 +575,33 @@ impl SimpleBox {
         )
     }
 
-    #[inline]
+    #[inline(always)]
     pub(super) fn resolve(
+        &mut self,
         s: &BoxStyle,
         basis: [Option<U>; 2],
         inline: Option<U>,
         ignore_bounds: [bool; 2],
         calc: &CalcTable,
-    ) -> Option<Self> {
-        let (padding, edges) = pad_and_edges(&s.padding, s.border, inline, calc).ok()?;
-        let mut min = edges;
-        let mut max = [None; 2];
-        let mut size = [None; 2];
+    ) -> Option<()> {
+        (self.padding, self.edges) = pad_and_edges(&s.padding, s.border, inline, calc).ok()?;
+        self.min = self.edges;
         for a in 0..2 {
+            let edges = self.edges[a];
             let resolve =
-                |value, basis| resolve_border_axis(value, basis, s.box_sizing, edges[a], calc);
-            size[a] = resolve(s.size[a], basis[a])?;
+                |value, basis| resolve_border_axis(value, basis, s.box_sizing, edges, calc);
+            self.size[a] = resolve(s.size[a], basis[a])?;
             if !ignore_bounds[a] {
                 if !s.min_size[a].is_zero_px() {
-                    min[a] = resolve(s.min_size[a], basis[a].or(Some(ZERO)))?.unwrap_or(edges[a]);
+                    self.min[a] = resolve(s.min_size[a], basis[a].or(Some(ZERO)))?.unwrap_or(edges);
                 }
                 if s.max_size[a] != LengthValue::Auto {
                     core::hint::cold_path();
-                    max[a] = resolve(s.max_size[a], basis[a])?;
+                    self.max[a] = resolve(s.max_size[a], basis[a])?;
                 }
             }
         }
-        Some(Self {
-            padding,
-            edges,
-            min,
-            max,
-            size,
-        })
+        Some(())
     }
 
     #[inline]

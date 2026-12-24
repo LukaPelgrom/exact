@@ -405,6 +405,14 @@ impl<V: Clone> Instances<V> {
             Some((&**address, *id, Context(Some(frame))))
         })
     }
+    /// Enumerate the mounted frames that own a slot, with their enclosing row.
+    pub fn row_owners(&self, slot: u32) -> impl Iterator<Item = (&V, Context<V>)> {
+        self.frames.iter().filter_map(move |(_, frame)| {
+            local_slot(&frame.locals, slot)?;
+            Some((frame.outer.item(0)?.0, Context(Some(frame.clone()))))
+        })
+    }
+
     pub fn bind(&mut self, key: String, site: u32, context: &Context<V>) {
         self.sites.insert(Rc::from(key), (site, context.clone()));
     }

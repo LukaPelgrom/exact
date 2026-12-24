@@ -209,6 +209,7 @@ See the [command reference](../../@main/cli/REFERENCE.md) or run `exact help bui
 
 - [Learn Contract: a guide for humans](contract.md)
 - [Build a website](../../@main/web/AUTHORING.md)
+- [Port an iOS or Android app](porting.md)
 - [Choose a platform](platforms/index.md)
 - Copy a [recipe](recipes.md) for a common task, such as tabs, a form or a timer
 - Explore an example: [Notes](notes.md), [Shop](shop.md), [Stocktake](../../@main/apps/stocktake/README.md) or [server-driven UI](sdui.md)

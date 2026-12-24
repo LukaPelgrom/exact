@@ -532,10 +532,10 @@ fn a_split_page_waits_for_its_first_link_to_load_the_router() {
         assert!(chunks.contains("fresh=false;node._k=row.key;node.dataset.k=row.key;"));
         // With a password, the router keeps private rows out of history by rules of its own.
         assert_eq!(router.contains("entryPaths="), boxes);
-        // Another link can come before the page wakes, so the sleeping page notes the entry too.
-        assert_eq!(page.contains("r._left??from"), boxes);
+        // Focus can move before the page wakes or before the router loads.
+        assert!(page.contains("node:document.activeElement"));
+        assert!(chunks.contains("node:document.activeElement"));
         let all = page + &chunks;
-        assert_eq!(all.matches("r._left??from").count() > 1, boxes);
         // The browser goes to the part that a link names. The commit places the others, and
         // every page of an app with scroll boxes.
         assert_eq!(all.contains("focusReset:'manual',scroll:'manual'"), boxes);

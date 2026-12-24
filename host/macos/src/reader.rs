@@ -37,6 +37,8 @@ pub(crate) fn emit(selected: &crate::build::SelectedPlan, header: &mut String, s
     let messages = &selected.reader_messages;
     let scripted = !messages.is_empty();
     let loads = !selected.reader_loads.is_empty();
+    let links = selected.archive_plan.reader_links;
+    swift_sources!(swift; links => [include_str!("../swift/ReaderLinkGate.swift")]);
     swift_sources!(swift; selected.prewarm_reader => [
         include_str!("../swift/ReaderPreparation.swift"),
         &format!(r#"
@@ -95,14 +97,14 @@ struct AppReaderPreparation {
   guard doc != 0 else { reader.detach(); return true }
   let source = snapshot.sideText(id, .webviewsource)
 "#);
-    swift_sources!(swift; loads || scripted => [r#"  let send: @MainActor (SceneNativeEvent, [UInt32]?, String) -> Bool = { [weak host, weak reader] kind, listeners, value in
+    swift_sources!(swift; loads || scripted || links => [r#"  let send: @MainActor (SceneNativeEvent, [UInt32]?, String, UInt64) -> Bool = { [weak host, weak reader] kind, listeners, value, request in
     guard let host, let reader, listeners?.contains(doc) != false,
       let current = host.session, !host.retired, host.views[id] === reader,
       let shown = host.snapshot, shown.header.session == sessionID,
       shown.node(id)?.generation == target.generation,
       macReaderPolicy(current, sessionID, &target) == doc else { return true }
     let event = ExactSceneTarget(revision: shown.header.revision, node: id, generation: target.generation)
-    guard postAppNativeEvent(current, event, kind.rawValue, value, shown) else {
+    guard postAppNativeEventWithRequest(current, event, kind.rawValue, request, value, shown) else {
       return !macCoreOffMain
     }
     host.take()
@@ -111,7 +113,7 @@ struct AppReaderPreparation {
 "#]);
     let close = || match selected.reader_closes.as_slice() {
         [] => "true".to_owned(),
-        ids => format!(r#"send(SceneNativeEvent.close, {ids:?}, "")"#),
+        ids => format!(r#"send(SceneNativeEvent.close, {ids:?}, "", 0)"#),
     };
     let sizes = format!("{owner}_webview_sizes(current, sessionID, &target, doc, width, height)");
     swift_sources! { swift;
@@ -120,7 +122,7 @@ struct AppReaderPreparation {
   if scripted {{
     receive = {{ value in
       guard let value else {{ return {} }}
-      return send(SceneNativeEvent.message, nil, value)
+      return send(SceneNativeEvent.message, nil, value, 0)
     }}
   }} else {{
     receive = nil
@@ -145,9 +147,18 @@ struct AppReaderPreparation {
       return true
 "#);
         true => ["    },\n"];
-        loads => [&format!("    loaded: {{ send(SceneNativeEvent.load, {:?}, \"\") }},\n", selected.reader_loads)];
+        loads => [&format!("    loaded: {{ send(SceneNativeEvent.load, {:?}, \"\", 0) }},\n", selected.reader_loads)];
         scripted && !loads => ["    loaded: nil,\n"];
         scripted => ["    receive: receive,\n"];
+        links => [&format!(r#"    makeGate: {{ policy, height in
+      guard [UInt32]({:?}).contains(doc) else {{
+        return ExactWebViewNavigationGate(localPolicy: policy, height: height)
+      }}
+      let gate = ReaderLinkGate(localPolicy: policy, height: height)
+      gate.report = {{ send(SceneNativeEvent.navigate, nil, $1, $0) }}
+      return gate
+    }},
+"#, selected.reader_navigations)];
         selected.prewarm_reader => ["    prepared: host.readerPreparation.next.take,\n"];
     }
     let csp = ARTIFACT_SANDBOX_CSP.replace("script-src 'unsafe-inline'", "script-src 'none'");

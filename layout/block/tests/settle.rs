@@ -218,6 +218,31 @@ fn a_resize_rolled_back_leaves_the_one_before() {
     assert_edit_holds(&mut job, root, rows[3][1], 210);
 }
 
+/// The turn holds a box that an earlier turn held, twice. No fragment is lost or left over.
+#[test]
+fn a_box_held_again_has_its_former_answer_after_a_rollback() {
+    let (mut job, root, rows) = settled();
+    let node = rows[3][1];
+    assert_edit_holds(&mut job, root, node, 200);
+    let before = (job.state_text(), job.arena().fragment_count());
+    for commit in [false, true] {
+        job.begin_txn();
+        for width in [30., 40.] {
+            job.txn_set_style(node, sized(width, 10.));
+            let held = revalidated_at(&mut job, root, 200);
+            assert_eq!((held.full_roots, held.short_circuits), (0, 1));
+        }
+        if commit {
+            while !job.commit_txn(&mut Budget::new(u32::MAX)) {}
+        } else {
+            while job.rollback_txn(&mut Budget::new(1)).is_none() {}
+            assert_eq!(job.state_text(), before.0);
+        }
+        assert_eq!((waiting(&job), job.arena().fragment_count()), (0, before.1));
+    }
+    assert_eq!(width_of(&job, node), px(40));
+}
+
 /// An edit after a resize in one turn, rolled back, keeps what the turns before recorded.
 #[test]
 fn an_edit_after_a_resize_in_one_turn_rolls_back() {

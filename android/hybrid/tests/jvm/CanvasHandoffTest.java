@@ -412,6 +412,24 @@ final class CanvasHandoffTest {
         expect(list.getScrollX() == 200, "second horizontal stop");
     }
 
+    // A wheel run counts the stops from its own start, not from the start of an earlier drag.
+    private void wheelAfterSnappedDrag() {
+        list.setContentHeight(1600);
+        enableSnap();
+        for (int i = 0; i < 4; i++) snapArea(4 + i, i * 100, true);
+        VelocityTracker.yForTest.put(7, -1200f);
+        drag();
+        owner(ACTION_UP, 260);
+        scrollFrame(false);
+        expect(list.getScrollY() == 100, "stop of the drag");
+        var step = MotionEvent.obtain(1L, time, ACTION_SCROLL, 80, 300, 0);
+        step.wheelForTest = -130;
+        expect(canvas.scrollByWheel$main(step, false) && list.getScrollY() == 230, "wheel step");
+        canvas.getWheelEnd$main().run();
+        scrollFrame(false);
+        expect(list.getScrollY() == 200, "stop of the wheel");
+    }
+
     private enum Interruption { FLICK, TAP, REVERSE, WRITE, ACCESSIBILITY, COAST }
 
     private void interruptedSnap(Interruption action) {
@@ -948,6 +966,7 @@ final class CanvasHandoffTest {
         new CanvasHandoffTest().snapAfterCancel();
         new CanvasHandoffTest().horizontalSnap();
         new CanvasHandoffTest(false).interruptedHorizontalSnap();
+        new CanvasHandoffTest(false).wheelAfterSnappedDrag();
         for (var action : Interruption.values()) new CanvasHandoffTest(false).interruptedSnap(action);
         new CanvasHandoffTest().sheetOverCoveredPage();
         new CanvasHandoffTest().smoothRevealInSheet();

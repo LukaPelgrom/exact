@@ -16,8 +16,14 @@ pub fn target_links(host: &str, plan: &Plan) -> (Links, AdmissionHost) {
         .with_orientationlock(host == "ios")
         .with_clipboard_writer(exact_core_plan::clipboard_writer_required(plan));
     match host {
-        "macos" => (links, AdmissionHost::AppKit),
-        "ios" => (links, AdmissionHost::UIKit),
+        "macos" => (
+            exact_core_link::split_readers(links, false),
+            AdmissionHost::AppKit,
+        ),
+        "ios" => (
+            exact_core_link::split_readers(links, false),
+            AdmissionHost::UIKit,
+        ),
         "android" => (
             exact_core_link::android_accounts(links, plan),
             AdmissionHost::AndroidHybrid,

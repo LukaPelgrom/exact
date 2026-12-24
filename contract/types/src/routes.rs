@@ -255,6 +255,9 @@ pub(super) fn declare(file: &File, shapes: &mut Shapes) -> Result<(), TypeError>
             shapes.route_tabs.insert(row.name.clone());
         }
         if row.split {
+            shapes
+                .route_splits
+                .insert(row.name.clone(), shapes.route_splits.len());
             if row.notfound || row.presentation.is_some() {
                 return err(
                     "route-split-modal",

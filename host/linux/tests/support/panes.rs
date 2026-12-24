@@ -258,3 +258,48 @@ fn a_hidden_tab_panel_leaves_the_shown_one_in_reach() {
         d.tap(&format!("tab-{other}"));
     }
 }
+
+#[test]
+fn split_read_follows_painted_clickable_and_accessible_columns() {
+    let mut d = Driver::launch(include_str!("../split.contract"), "/", 667);
+    let check = |d: &Driver, layout: &str, width: i32, detail: Option<(i32, i32)>| {
+        assert_eq!(d.host.text("layout").as_deref(), Some(layout));
+        let scene = d.host.snapshot();
+        let frame = d.host.presented().unwrap();
+        assert_eq!(frame.frame.pixel(width - 1, 150), Some(0xffaa2200));
+        if let Some((x, _)) = detail {
+            assert_eq!(frame.frame.pixel(x, 150), Some(0xff003399));
+        }
+        for (id, expected) in [("list", Some((0, width))), ("add", detail)] {
+            let node = d.host.find(id).unwrap();
+            let control = frame.controls.iter().find(|c| c.node == node);
+            assert_eq!(control.map(|c| (c.rect.x, c.rect.w)), expected);
+            assert_eq!(scene.reading_order().contains(&node), expected.is_some());
+            if let Some((x, w)) = expected {
+                assert_eq!(
+                    scene.window_frame(node),
+                    Some((x as f32, 0., w as f32, 44.))
+                );
+            }
+        }
+    };
+    check(&d, "Two", 320, Some((320, 347)));
+    d.click(600, 20);
+    assert_eq!(d.host.text("total").as_deref(), Some("Total 1"));
+    d.width(599);
+    check(&d, "One", 599, None);
+    d.fold(true);
+    check(&d, "Two", 480, Some((512, 87)));
+    d.click(550, 20);
+    assert_eq!(d.host.text("total").as_deref(), Some("Total 2"));
+    d.fold(false);
+    check(&d, "One", 599, None);
+    d.click(550, 20);
+    assert_eq!(d.host.url(), "/item");
+}
+
+pub(super) fn break_split_index(plan: &mut exact_plan::Plan) {
+    let record = plan.type_(plan.resources[0].ty);
+    let id = record.fields.iter().next().unwrap();
+    plan.fields[id.0 as usize].name = plan.routes[0].name;
+}

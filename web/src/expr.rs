@@ -888,7 +888,9 @@ fn lower_checked(
                     }
                     if scope.string_choices
                         || scope.credential_alternatives.is_some()
-                        || scope.finite_items && i.op == Opcode::List
+                        || (scope.finite_items
+                            || matches!(scope.authored_data, dataset::Scope::NativeView))
+                            && i.op == Opcode::List
                     {
                         list.value = values
                             .into_iter()

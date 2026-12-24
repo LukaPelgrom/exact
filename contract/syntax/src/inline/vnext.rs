@@ -3,8 +3,8 @@
 //! within small debug-thread stack budgets (`stack_depth`).
 
 use super::{
-    expand_prepared, inline_nodes, map_attr_value, map_positional, rename_nodes, renamed_locals,
-    subst_expr, Ctx, Instance, Subst,
+    inline_nodes, map_attr_value, map_positional, rename_nodes, renamed_locals, subst_expr, Ctx,
+    Instance, Subst,
 };
 use crate::ast::vnext::{EnumMatchArm, MatchPattern, OutcomeSubject, ViewMatchArm};
 use crate::{Attr, Expr, File, Node, Span, SyntaxError};
@@ -35,7 +35,8 @@ pub(super) fn inline_non_compiled_body_uses(
         }
         let body = c.clone();
         let root = std::mem::replace(&mut called.components[0], body);
-        let (sub_ex, mut sub_err) = expand_prepared(called, flags, Some(compiled), sites, false);
+        let (sub_ex, mut sub_err) =
+            super::owned::expand_prepared(called, flags, Some(compiled), sites, false);
         called.components[0] = root;
         let c = &mut called.components[idx];
         if sub_err.is_empty()
@@ -107,18 +108,10 @@ pub(super) fn inline_element(
         let value = map_attr_value(a, |e| subst_expr(e, subst));
         if a.name == "navigationKey" {
             has_nav_key = true;
-        } else if check_panel {
-            if !has_tabpanel_role
-                && a.name == "role"
-                && strip_literal(&value, "tabpanel") == Some("")
-            {
-                has_tabpanel_role = true;
-            } else if !has_virtualized
-                && a.name == "virtualized"
-                && !matches!(literal(&value), Expr::Bool(false, _))
-            {
-                has_virtualized = true;
-            }
+        } else if a.name == "virtualized" && !matches!(literal(&value), Expr::Bool(false, _)) {
+            has_virtualized = true;
+        } else if check_panel && a.name == "role" && strip_literal(&value, "tabpanel") == Some("") {
+            has_tabpanel_role = true;
         }
         out_attrs.push(Attr {
             name: a.name.clone(),
@@ -140,6 +133,8 @@ pub(super) fn inline_element(
     }
     let popover = ctx.popover_child;
     ctx.popover_child = ctx.compiled_sites.is_some() && is_popover(attrs);
+    let blocked = ctx.row_blocked;
+    ctx.row_blocked |= has_virtualized;
     // @ref LLP 1075.003 §9.14 — a tab panel's contents are made
     // when its tab is first selected: they are one arm, which
     // owns the state of the children used in it, as an `if`'s
@@ -159,6 +154,7 @@ pub(super) fn inline_element(
     } else {
         inline_nodes(children, subst, ctx)
     };
+    ctx.row_blocked = blocked;
     ctx.popover_child = popover;
     ctx.tabs = tabs;
     let positional = if positional.is_empty() {
@@ -220,7 +216,10 @@ pub(super) fn inline_compiled_use(
     let children = if children.is_empty() {
         Vec::new()
     } else {
-        inline_nodes(children, subst, ctx)?
+        let before = ctx.lifted_work();
+        let fill = inline_nodes(children, subst, ctx)?;
+        ctx.check_fill(name, span, before);
+        fill
     };
     out.push(Node::Use {
         name: name.to_owned(),
@@ -243,7 +242,10 @@ pub(super) fn inline_let(
     out: &mut Vec<Node>,
 ) -> Result<(), SyntaxError> {
     let value = subst_expr(value, subst);
-    let body = inline_nodes(body, subst, ctx)?;
+    ctx.binders.push(name.to_owned());
+    let body = inline_nodes(body, subst, ctx);
+    ctx.binders.pop();
+    let body = body?;
     out.push(Node::Let {
         name: name.to_owned(),
         value,
@@ -298,7 +300,11 @@ pub(super) fn inline_section(
         })
         .collect();
     let when = when.map(|w| subst_expr(w, subst));
-    let body = inline_nodes(body, subst, ctx)?;
+    let blocked = ctx.row_blocked;
+    ctx.row_blocked |= when.is_some();
+    let body = inline_nodes(body, subst, ctx);
+    ctx.row_blocked = blocked;
+    let body = body?;
     out.push(Node::Section {
         name: name.to_owned(),
         attrs,

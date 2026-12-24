@@ -100,10 +100,12 @@ fn shadows(s: &crate::Shadows, dark: bool, vocab: &Vocab) -> Option<Json> {
     })
 }
 
+pub(crate) const LINEAR: [f64; 4] = [0.0, 0.0, 1.0, 1.0];
+
 /// The curve an easing keyword is, CSS's.
 fn keyword_curve(e: &str) -> Option<[f64; 4]> {
     Some(match e {
-        "linear" => [0.0, 0.0, 1.0, 1.0],
+        "linear" => LINEAR,
         "ease" => [0.25, 0.1, 0.25, 1.0],
         "ease-in" => [0.42, 0.0, 1.0, 1.0],
         "ease-out" => [0.0, 0.0, 0.58, 1.0],
@@ -112,15 +114,20 @@ fn keyword_curve(e: &str) -> Option<[f64; 4]> {
     })
 }
 
-/// A `cubic-bezier(…)`'s four numbers.
-fn bezier(e: &str) -> Option<[f64; 4]> {
-    let inner = e.trim().strip_prefix("cubic-bezier(")?.strip_suffix(')')?;
+/// Forma keeps the original spelling of CSS function names.
+pub(crate) fn bezier_call(e: &str) -> Option<(&str, &str)> {
+    let (name, rest) = e.trim().split_once('(')?;
+    let inner = rest.strip_suffix(')')?;
+    name.eq_ignore_ascii_case("cubic-bezier")
+        .then_some((name, inner))
+}
+
+pub(crate) fn bezier(e: &str) -> Option<[f64; 4]> {
+    let (_, inner) = bezier_call(e)?;
     let mut parts = inner.split(',');
-    let a = exact_num::parse_f64(parts.next()?.trim()).ok()?;
-    let b = exact_num::parse_f64(parts.next()?.trim()).ok()?;
-    let c = exact_num::parse_f64(parts.next()?.trim()).ok()?;
-    let d = exact_num::parse_f64(parts.next()?.trim()).ok()?;
-    parts.next().is_none().then_some([a, b, c, d])
+    let mut next = || exact_num::css_f64(parts.next()?.trim());
+    let points = [next()?, next()?, next()?, next()?];
+    parts.next().is_none().then_some(points)
 }
 
 /// `members` as one string or a list, as DTCG's `fontFamily` takes them.
@@ -249,7 +256,7 @@ pub(crate) fn written(v: &Value, dark: bool, vocab: &Vocab) -> Option<Written> {
         Value::Easing(e) => {
             let curve = keyword_curve(e).or_else(|| bezier(e)).unwrap_or_else(|| {
                 exact.insert("lossy".into(), json!(e));
-                [0.0, 0.0, 1.0, 1.0]
+                LINEAR
             });
             ("cubicBezier", json!(curve))
         }

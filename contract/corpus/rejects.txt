@@ -235,21 +235,16 @@ component A:
       text "a"
 ---
 == syntax-child-request-place
-# A child owns its resources && mutations a row per use (LLP 1172.013 E9),
-# but !in a `for` row, whose instances no root row can own yet.
-type S = {
-  id: string,
-}
-component A
-  state ks = ["a"]
-  view
-    column
-      for k in ks key=k
+# A write may commit after its row leaves the list (LLP 1191 S4b).
+component App:
+  view:
+    column:
+      for id in [1, 2] key=id:
         Row()
-component Row
-  resource s = s() as shape S
-  view
-    text s.id
+component Row:
+  mutation saved as shape string
+  view:
+    text "Ready"
 ---
 == type-persist-child
 # `persist` is the root's (LLP 1116 D5): a child's state lives as long as

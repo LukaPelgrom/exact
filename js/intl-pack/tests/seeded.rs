@@ -342,7 +342,7 @@ fn seeded_all_locales_and_pruned_assets_drive_one_unchanged_catalogue() {
     let summer_ms = 1_752_600_600_000i64;
     let ny_opts = DateTimeOptions {
         date_style: Some(StyleLength::Medium),
-        time_style: Some(StyleLength::Short),
+        time_style: Some(StyleLength::Long),
         time_zone: Some("America/New_York".into()),
         ..Default::default()
     };
@@ -367,10 +367,8 @@ fn seeded_all_locales_and_pruned_assets_drive_one_unchanged_catalogue() {
         ny_winter
     );
     let tokyo_opts = DateTimeOptions {
-        date_style: Some(StyleLength::Medium),
-        time_style: Some(StyleLength::Short),
         time_zone: Some("Asia/Tokyo".into()),
-        ..Default::default()
+        ..ny_opts
     };
     let jp_tokyo = all_cat
         .format_datetime("ja-JP", &tokyo_opts, winter_ms)
@@ -383,9 +381,18 @@ fn seeded_all_locales_and_pruned_assets_drive_one_unchanged_catalogue() {
         .format_datetime("en-US", &tokyo_opts, winter_ms)
         .unwrap();
     assert!(
-        en_tokyo.contains("2:30") && (en_tokyo.contains("GMT+9") || en_tokyo.contains("JST")),
-        "en tokyo: {en_tokyo}"
+        en_tokyo.contains("2:30") && en_tokyo.ends_with("GMT+9"),
+        "{en_tokyo}"
     );
+    let parts = all_cat
+        .format_datetime_parts("en-US", &tokyo_opts, winter_ms)
+        .unwrap();
+    let names: Vec<_> = parts
+        .iter()
+        .filter(|p| p.part_type == "timeZoneName")
+        .map(|p| p.value.as_str())
+        .collect();
+    assert_eq!(names, ["GMT+9"]);
 
     // Non-Gregorian calendars reachable via CLDR default (`th` -> Buddhist) and `-u-ca-` extension
     let date_only = DateTimeOptions {
@@ -416,24 +423,17 @@ fn seeded_all_locales_and_pruned_assets_drive_one_unchanged_catalogue() {
     );
 
     // 3. PluralRules, ListFormat, RelativeTimeFormat, CaseMapper
-    assert_eq!(
-        all_cat
-            .select_plural("en-US", PluralKind::Cardinal, 1.0)
-            .unwrap(),
-        "one"
-    );
-    assert_eq!(
-        all_cat
-            .select_plural("en-US", PluralKind::Cardinal, 2.0)
-            .unwrap(),
-        "other"
-    );
-    assert_eq!(
-        all_cat
-            .select_plural("pl", PluralKind::Cardinal, 3.0)
-            .unwrap(),
-        "few"
-    );
+    for (locale, kind, value, expected) in [
+        ("en-US", PluralKind::Cardinal, 1.0, "one"),
+        ("en-US", PluralKind::Cardinal, 2.0, "other"),
+        ("pl", PluralKind::Cardinal, 3.0, "few"),
+        ("pl", PluralKind::Cardinal, 2.9995, "few"),
+        ("en-US", PluralKind::Ordinal, -2.0004, "two"),
+        ("en-US", PluralKind::Ordinal, -2.0005, "other"),
+    ] {
+        let actual = all_cat.select_plural(locale, kind, value).unwrap();
+        assert_eq!(actual, expected, "{locale} {kind:?} {value}");
+    }
 
     let en_list = all_cat
         .format_list(
@@ -454,16 +454,25 @@ fn seeded_all_locales_and_pruned_assets_drive_one_unchanged_catalogue() {
         .unwrap();
     assert_eq!(de_list, "a, b und c");
 
-    let rel = all_cat
-        .format_relative_time(
-            "en-US",
-            RelativeUnit::Day,
-            RelativeWidth::Long,
-            RelativeNumeric::Always,
-            2.0,
-        )
-        .unwrap();
-    assert_eq!(rel, "in 2 days");
+    for (numeric, value, expected) in [
+        (RelativeNumeric::Always, 2.0, "in 2 days"),
+        (RelativeNumeric::Always, 2.0005, "in 2.001 days"),
+        (RelativeNumeric::Always, -0.0, "0 days ago"),
+        (RelativeNumeric::Auto, -0.0, "today"),
+        (RelativeNumeric::Auto, -1.0, "yesterday"),
+        (RelativeNumeric::Auto, -1.0001, "1 day ago"),
+    ] {
+        let actual = all_cat
+            .format_relative_time(
+                "en-US",
+                RelativeUnit::Day,
+                RelativeWidth::Long,
+                numeric,
+                value,
+            )
+            .unwrap();
+        assert_eq!(actual, expected, "{numeric:?} {value}");
+    }
 
     // Turkish locale case mapping differs from English (`i` -> `İ`)
     assert_eq!(all_cat.to_locale_upper_case("tr", "i").unwrap(), "İ");

@@ -593,7 +593,12 @@ for(const [dev,styled] of [[false,false],[true,false],[false,true]])test('Markdo
   const app=mkdtempSync(join(tmpdir(),'exact-editor-')),out=join(app,'site');
   let browser;
   try{
-    writeFileSync(join(app,'app.json'),JSON.stringify({name:'Editor',web_styled_markdown:styled,app:{name:'Editor',id:'dev.exact.editor'},data:['markdown-source-selection','markdown-paragraphs','markdown-links','markdown-preview','markdown-tables'],web_live_markdown:true}));
+    writeFileSync(join(app,'app.json'),JSON.stringify({
+      name:'Editor',app:{name:'Editor',id:'dev.exact.editor'},
+      web_styled_markdown:styled,web_live_markdown:true,
+      web_shortcuts:{in_editors:['Control+Shift+ArrowUp','Control+Shift+ArrowDown']},
+      data:['markdown-source-selection','markdown-paragraphs','markdown-links','markdown-preview','markdown-tables']
+    }));
     writeFileSync(join(app,'app.contract'),`
 routes nav:
   tab home "/":
@@ -625,6 +630,23 @@ component App:
     openURL(body)
   action sendLink:
     share(title="Draft", url=body)
+  action up:
+    format("draft", "moveBlockUp")
+  action down:
+    format("draft", "moveBlockDown")
+  action lift:
+    format("notes", "moveBlockUp")
+  action reorder(key: string, e: KeyboardEvent):
+    if !e.isComposing && e.ctrlKey && e.shiftKey && !e.altKey && !e.metaKey:
+      if key == "ArrowUp":
+        preventDefault()
+        format("notes", "moveBlockUp")
+      elif key == "ArrowDown":
+        preventDefault()
+        format("notes", "moveBlockDown")
+  action stale:
+    setSelectionRange("draft", 10, 10)
+    format("draft", "moveBlockUp")
   action bold:
     format("draft", "bold")
   view:
@@ -634,7 +656,12 @@ component App:
         button "Edit" press=openEditor
       else:
         textarea id="draft" aria-label="Draft" value=body markup="markdown" data-markdown-paragraphs="true" input=edit select=inspect selectionchange=move
+        textarea id="notes" aria-label="Notes" markup="markdown" keydown=reorder
+      button "Lift" press=lift
       button "Bold" press=bold
+      button "Move block up" press=up aria-keyshortcuts="Control+Shift+ArrowUp"
+      button "Move block down" press=down aria-keyshortcuts="Control+Shift+ArrowDown"
+      button "Change selection" press=stale
       button "Open" press=follow
       button "Share" press=sendLink
       for name in ["reader"] key=name:
@@ -717,6 +744,85 @@ component LinkTool:
     await field.press('ControlOrMeta+Shift+z');
     expect(await value()).toBe('(**🐱**)');
     const edits=async()=>Number(await page.getByTestId('edits').textContent());
+    const draft='# 🐱\n\nTwo runs\n\n- first\n- second';
+    await field.fill(draft);
+    const move=direction=>page.keyboard.press('Control+Shift+Arrow'+direction);
+    const selection=()=>field.evaluate(n=>[n.selectionStart,n.selectionEnd,document.activeElement===n]);
+    await field.evaluate(n=>n.setSelectionRange(8,8));
+    const prior=await edits();
+    await move('Up');
+    expect(await value()).toBe('Two runs\n\n# 🐱\n\n- first\n- second');
+    expect(await selection()).toEqual([2,2,true]);
+    expect(await edits()).toBe(prior+1);
+    await move('Up');
+    expect(await edits()).toBe(prior+1);
+    await field.press('ControlOrMeta+z');
+    expect(await value()).toBe(draft);
+    await field.evaluate(n=>n.setSelectionRange(6,14));
+    await move('Down');
+    expect(await value()).toBe('# 🐱\n\n- first\n- second\n\nTwo runs');
+    expect(await selection()).toEqual([24,32,true]);
+    expect(await edits()).toBe(prior+3);
+    await field.press('ControlOrMeta+z');
+    expect(await value()).toBe(draft);
+    await field.evaluate(n=>n.setSelectionRange(0,14));
+    await move('Down');
+    expect(await edits()).toBe(prior+4);
+    await field.evaluate(n=>n.setSelectionRange(8,8));
+    const button=page.getByRole('button',{name:'Move block up'});
+    await field.evaluate(n=>n.dispatchEvent(new CompositionEvent('compositionstart')));
+    await button.evaluate(n=>n.click());
+    expect(await value()).toBe(draft);
+    expect(await edits()).toBe(prior+4);
+    await field.evaluate(n=>n.dispatchEvent(new CompositionEvent('compositionend')));
+    const settled=await edits();
+    expect(await value()).toBe(draft);
+    await page.getByRole('button',{name:'Change selection'}).evaluate(n=>n.click());
+    expect(await selection()).toEqual([10,10,true]);
+    expect(await edits()).toBe(settled);
+    await button.focus();
+    await button.press('Enter');
+    expect(await edits()).toBe(settled);
+    expect(await selection()).toEqual([10,10,false]);
+    // An editor without a binding or input action still owns its composition.
+    const notes=page.getByRole('textbox',{name:'Notes'});
+    const lift=page.getByRole('button',{name:'Lift'});
+    const readNotes=()=>notes.evaluate(n=>n.value);
+    await notes.focus();
+    await notes.evaluate(n=>{n.value='top\n\nbottom';n.setSelectionRange(6,6)});
+    await move('Up');
+    expect(await readNotes()).toBe('bottom\n\ntop');
+    await move('Down');
+    expect(await readNotes()).toBe('top\n\nbottom');
+    for(const attr of ['readonly','disabled']){
+      // A styled editor can stay focused when disabled. Refuse before reading the draft.
+      const reads=await lift.evaluate((button,attr)=>{
+        const n=document.querySelector('[aria-label="Notes"]');
+        const encode=TextEncoder.prototype.encode;
+        let count=0;
+        n.setAttribute(attr,'');
+        TextEncoder.prototype.encode=function(text){
+          if(text===n.value)count++;
+          return encode.call(this,text);
+        };
+        try{button.click()}
+        finally{TextEncoder.prototype.encode=encode;n.removeAttribute(attr)}
+        return count;
+      },attr);
+      expect(reads).toBe(0);
+      expect(await readNotes()).toBe('top\n\nbottom');
+    }
+    await notes.focus();
+    await notes.evaluate(n=>n.setSelectionRange(6,6));
+    const composition=await page.context().newCDPSession(page);
+    await composition.send('Input.imeSetComposition',{text:'に',selectionStart:1,selectionEnd:1});
+    await lift.evaluate(n=>n.click());
+    expect(await readNotes()).toBe('top\n\nbにottom');
+    await composition.send('Input.insertText',{text:'日本'});
+    await composition.detach();
+    expect(await readNotes()).toBe('top\n\nb日本ottom');
+    await lift.evaluate(n=>n.click());
+    expect(await readNotes()).toBe('b日本ottom\n\ntop');
     const rows=Array(32).fill('🐱 &lt; <em>café</em>');
     const source='('+rows.join('\n')+')',bold='('+rows.map(s=>'**'+s+'**').join('\n')+')';
     await field.fill(source);
@@ -782,6 +888,8 @@ component LinkTool:
     expect(await value()).toBe('1. one\n2. \n3. two\n4. three');
     expect(await edits()).toBe(listed+1);
     await show('offset','10');
+    // Autofill sends a keydown that is a plain event.
+    await field.evaluate(n=>{n.dispatchEvent(new Event('keydown',{bubbles:true}))});
     await field.fill('- task');
     await field.press('Enter');
     expect(await value()).toBe('- task\n- ');
@@ -1180,3 +1288,78 @@ component App:
     rmSync(app,{recursive:true,force:true});
   }
 },30000);
+
+for (const own of [false, true]) for (const dev of [false, true]) test(`typing costs the same after a refresh brings equal rows own=${own} dev=${dev}`, async () => {
+  const app = mkdtempSync(join(tmpdir(), 'exact-equal-rows-')), out = join(app, 'site');
+  let browser;
+  try {
+    writeFileSync(join(app, 'app.json'), '{"app":{"id":"dev.exact.rows","name":"Rows"}}');
+    // The app's own answer has its records at their ids, and nothing at 0.
+    const length = own ? 51 : 50;
+    if (own) writeFileSync(join(app, 'app.ts'), `export const listRows = (turn: number) => {
+  const rows: {id: string, name: string}[] = [];
+  for (let id = 1; id <= 50; id++) rows[id] = {id: String(id), name: 'Row ' + id};
+  return rows;
+};
+`);
+    writeFileSync(join(app, 'app.contract'), `type Row = { id: string, name: string }
+${own ? '' : `source listRows(turn: number) -> Row[]:
+  url "https://rows.example/rows?turn={turn}"
+`}
+component App:
+  state query = ""
+  state turn = 0
+  resource rows = listRows(turn) as shape Row[]
+  derive found = rows.filter(row => row.name.includes(query))
+  action typed(value: string):
+    query = value
+  action again:
+    turn = turn + 1
+  view:
+    column:
+      input value=query input=typed aria-label="Find"
+      button "Again" press=again
+      text \`\${pending(rows) ? "asking" : failed(rows) ? "failed" : "answer"} \${turn}: \${found.length} of \${rows.length}\` testId="status"
+      for row in found key=row.id:
+        text row.name
+`);
+    const built = Bun.spawnSync([cli, '--static-web', 'build', app, ...dev ? ['--dev'] : [], '--out', out, '--json']);
+    expect(built.exitCode, built.stdout.toString().slice(0, 1200)).toBe(0);
+    writeFileSync(out + '.json', built.stdout);
+    const serve = staticPublication(out);
+    browser = await suiteBrowser();
+    const page = await browser.newPage(), errors = [];
+    page.setDefaultTimeout(4500);
+    page.on('pageerror', e => errors.push(e.message));
+    // A comparison by content asks this of each pair of values that are not the same object.
+    await page.addInitScript(() => {
+      const isArray = Array.isArray;
+      window.looks = 0;
+      Array.isArray = value => { looks++; return isArray(value); };
+    });
+    await page.route('https://rows.example/**', async route => {
+      const {pathname} = new URL(route.request().url());
+      if (pathname === '/rows') return route.fulfill({json: Array.from({length: 50}, (_, id) => ({id: String(id), name: 'Row ' + id}))});
+      const {found} = await serve(pathname);
+      if (!found) return route.abort();
+      await route.fulfill({body: found.body, headers: {'Content-Type': pathname === '/' ? 'text/html; charset=utf-8' : 'text/javascript'}});
+    });
+    await page.goto('https://rows.example/');
+    const status = page.getByTestId('status');
+    await status.filter({hasText: `answer 0: 50 of ${length}`}).waitFor();
+    const typing = () => page.getByLabel('Find').evaluate(field => ['R', ''].map(text => {
+      looks = 0;
+      field.value = text;
+      field.dispatchEvent(new InputEvent('input', {bubbles: true}));
+      return looks;
+    }));
+    const first = await typing();
+    await page.getByRole('button', {name: 'Again'}).click();
+    await status.filter({hasText: `answer 1: 50 of ${length}`}).waitFor();
+    expect(await typing()).toEqual(first);
+    expect(errors).toEqual([]);
+  } finally {
+    await browser?.close();
+    rmSync(app, {recursive: true, force: true});
+  }
+}, 30000);

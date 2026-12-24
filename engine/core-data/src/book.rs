@@ -207,6 +207,12 @@ book! {
         self.host_facts.as_ref().map(|h| &h.sample)
     }
 
+    #[cfg(any(not(exact_core_product), exact_localized))]
+    fn replace_resolved_locale(&mut self, tag: String) -> Option<String> {
+        let sample = &mut self.host_facts.as_mut()?.sample;
+        Some(core::mem::replace(&mut sample.resolved_locale, tag))
+    }
+
     fn replace_host_facts(
         &mut self,
         facts: host_facts::HostFacts,

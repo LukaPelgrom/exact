@@ -1012,7 +1012,7 @@ pub(super) fn keyboard_hints(
     paste: bool,
     node: u32,
     sides: &mut exact_scene::Sides,
-) {
+) -> Result<(), exact_core::CoreFault> {
     let get = |id: PropId| carried?.get(id as u16);
     let (rank, explicit) = match get(PropId::TabIndex) {
         Some(Value::Int(rank)) => (*rank, 1),
@@ -1028,9 +1028,19 @@ pub(super) fn keyboard_hints(
         _ => 0,
     };
     let flags = explicit | (u32::from(retain) << 1) | (activation << 2) | (u32::from(paste) << 4);
-    if flags != 0 {
-        crate::publication::side(sides, exact_scene::KeyboardHints::new(node, flags, rank));
+    let hints = exact_scene::KeyboardHints::new(node, flags, rank);
+    #[cfg(exact_mac_type_select)]
+    if let Some(reading) = carried
+        .and_then(|set| column_text(set, PropId::TypeSelect))
+        .filter(|s| !s.with_str(str::is_empty))
+    {
+        crate::publication::insert(sides, hints, reading.try_string()?);
+        return Ok(());
     }
+    if flags != 0 {
+        crate::publication::side(sides, hints);
+    }
+    Ok(())
 }
 
 #[cfg(all(exact_native, exact_host_appkit))]

@@ -570,6 +570,9 @@ impl MeasuredBlockFrame {
         ];
         let calc = ctx.tree.calc_table();
         basis[1] = self.metrics.cell_basis(parent, child, basis[1], calc);
+        if self.intrinsic() && basis[1].is_none() {
+            basis[1] = self.metrics.cell_height(parent, calc);
+        }
         if orthogonal {
             // CSS Writing Modes §7.3.1. Only calculations needing a definite
             // inline basis use the fallback. Auto sizing still fits content.

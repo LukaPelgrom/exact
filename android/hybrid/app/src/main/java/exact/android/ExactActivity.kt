@@ -26,7 +26,7 @@ internal fun presentationHandler(looper: Looper): Handler = Handler.createAsync(
  * Android Activity hosting the hybrid HWUI canvas and native platform primitives (LLP 1207 Q2).
  * All native library loading, plan decoding, layout, and network work run off the UI thread (P2).
  */
-class ExactActivity : MotionActivity() {
+class ExactActivity : HapticActivity() {
     // One FIFO for every owner result. A pending traversal can still draw a ready scene.
     private val presentations = presentationHandler(Looper.getMainLooper())
 
@@ -489,7 +489,7 @@ class ExactActivity : MotionActivity() {
         if (NATIVE_CONTROLS) scene.controls = mountControls(rootLayout, scene, canvasView, ::dispatchPressOnOwner)
         setContentView(if (NATIVE_CONTROLS) scene.controls ?: rootLayout else rootLayout)
         canvasView.requestFocus()
-
+        if (HAPTIC_COMMANDS) bindHaptics(owner)
         foldBridge = ExactFoldBridge(this) { geom ->
             owner.execute {
                 val h = sessionHandle
@@ -1094,7 +1094,7 @@ class ExactActivity : MotionActivity() {
             dispatchWindowIntents(this, intents, appHandle, isPrimaryWindow)
         }
         if (ExactClipboardWriter.selected) clipboard?.drain()
-        if (EXACT_OPEN_URL) drainOpenUrls(h, appHandle) {
+        if (ACTION_COMMANDS) drainActions(h, appHandle) {
             activityResumed && !activityDestroyed && sessionHandle == h
         }
         worldPostQueue.drainOnOwner(h, worldHost) {

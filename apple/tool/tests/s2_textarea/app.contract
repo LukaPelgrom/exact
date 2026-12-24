@@ -1,0 +1,4 @@
+component App:
+  state definition = "Acorn"
+  view:
+    textarea bind=definition keyboardDismissMode="interactive" aria-label="Definition" testId="definition" width="100%" height="100%" font-size=20 padding=24

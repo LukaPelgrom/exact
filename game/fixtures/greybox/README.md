@@ -148,8 +148,8 @@ game type, `IDENTITY` and `SEED`. Have `window()` return the `Options` your
   an identity, and the example refuses a host whose hashes differ from the
   drive's at a pin.
 - Use only device events and `size` lines. `held`, `args` and `draw` lines are
-  refused. For mouse motion, put `0 lock granted` first. The host ignores
-  motion without pointer lock.
+  refused. For mouse motion or the wheel, put `0 lock granted` first. A
+  script with either before any `lock` line is refused.
 - Put every line before the last pin. A pin reads the world as it reaches that
   tick, before the script's lines there. To compare one with a held run, give
   that run only the lines before the pin and pass the pin as `--ticks`, as in

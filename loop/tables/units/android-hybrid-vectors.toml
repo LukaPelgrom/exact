@@ -1,0 +1,14 @@
+check = "env RUSTFLAGS='--cfg exact_native --cfg exact_android_canvas --cfg exact_typography --cfg exact_vectors' cargo test -p exact-android --test vectors"
+gate = false
+package = "exact-android"
+paths = [
+    "android/hybrid",
+    "engine/core-link/src/predicates.rs",
+    "engine/core-plan/build.rs",
+    "engine/core-plan/src/code.rs",
+    "engine/core-plan/src/translate.rs",
+    "kernel",
+    "scene/images/generator",
+    "scene/tables/scene.json",
+]
+reason = "Check Android vector symbols and link roles in a native build without bitmap support."

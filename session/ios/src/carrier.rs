@@ -474,7 +474,7 @@ impl Ios {
             if let (Verdict::Accepted, Some(probe)) = (verdict, &carrier.idle) {
                 let _ = probe.presented.send(self.at);
             }
-            if verdict.delivered() {
+            if verdict.delivered() && !self.live {
                 self.journal
                     .push(replay::Entry::AppCall(call.clone(), reply.clone(), verdict));
                 carrier.next_answer += 1;
@@ -507,6 +507,7 @@ impl Ios {
             && matches!(
                 record,
                 Record::Open(_)
+                    | Record::OpenLive(_)
                     | Record::Press(_)
                     | Record::Type { .. }
                     | Record::Back

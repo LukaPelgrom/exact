@@ -962,8 +962,15 @@ component App:
         height: 851.0,
         font: 16.0,
     };
-    let mut session =
-        Session::boot(&plan, 1, viewport, SafeAreaInsets::default(), FixedMeasure).unwrap();
+    let boot = Session::boot(&plan, 1, viewport, SafeAreaInsets::default(), FixedMeasure);
+    if !cfg!(exact_dynamic_colours) {
+        assert!(boot
+            .err()
+            .expect("progress needs the palette")
+            .contains("exact_dynamic_colours"));
+        return;
+    }
+    let mut session = boot.unwrap();
     let mut mirror = Mirror::default();
     let initial = session
         .take_and_acknowledge_delta()

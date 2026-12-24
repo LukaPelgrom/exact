@@ -393,9 +393,16 @@ Both clients must register the same browser callback.
 One press starts the authorizations in order in the same popup. The
 provider must return the same UserInfo `sub` for each client. A provider
 that assigns different subject identifiers per client cannot use this
-flow. The worker publishes a login only after every exchange succeeds.
-Each origin receives only its own token. Sign-out or expiration of any
-one token ends the whole login. This option applies to browser clients.
+flow. If sign-in fails, read the [sign-in reply](#sign-in-and-out).
+Its `message` distinguishes a failed UserInfo request, a missing or
+empty `sub` and different subjects. Try the same account in both prompts
+before checking the provider's subject settings.
+
+The worker publishes a login only after every exchange succeeds. Each
+origin receives only its own token. Sign-out or the first token expiry
+ends the whole login, even on an idle page. Exact clears private replies
+and closes access to [account files](../../@main/web/DATA.md#trusted-browser-sources).
+Signing back in to the same account reopens those files.
 
 ### Use an account server
 

@@ -260,6 +260,8 @@
   {"id": "terminal-llp", "check": "cargo test -p llp-terminal", "package": "llp-terminal"},
   {"id": "terminal-vim", "check": "cargo test -p exact-vim", "package": "exact-vim"},
   {"id": "toolchain", "check": "cargo test -p exact-toolchain", "package": "exact-toolchain"},
+  {"id": "toolchain-mobile-products", "check": "cargo test -p exact-toolchain --test targets seeded_mobile_products_check_source_and_signing_inputs -- --exact --ignored", "package": "exact-toolchain"},
+  {"id": "toolchain-pack", "check": "cargo test -p exact-toolchain --test archive packs_keep_complete_records_and_shared_parts -- --exact --ignored", "package": "exact-toolchain"},
   {"id": "vector", "check": "cargo test -p exact-vector", "package": "exact-vector", "platform": "macos"},
   {"id": "web-bake", "check": "case \"${CARGO_TARGET_DIR:-}\" in\n    \"\"|/*) ;;\n    *) export CARGO_TARGET_DIR=\"$PWD/$CARGO_TARGET_DIR\" ;;\nesac &&\ncargo test --locked -p exact-web-bake --lib --bin exact-web-bake --test refusals\n", "package": "exact-web-bake", "prepare": "cargo build --locked -p exact-web-bake && cargo run --locked -p exact-web-bake -- build apps/web-fixture/data web-fixture-rust-data countOtherLetters && cargo test --locked -p exact-web-bake --lib --bin exact-web-bake --test refusals --no-run"},
   {"id": "web-control-model", "check": "bun web/tests/controls/model/check.mjs"},

@@ -91,7 +91,7 @@ struct Probe {
     shared.release(holder: ObjectIdentifier(a))
     checks.that(activation.counts == (1, 1), "the last release did not deactivate")
 
-    // A start whose activation fails rolls back: no hold, no file, not recording.
+    // A refused activation leaves the process audio session alone.
     let failing = Activation()
     failing.fail = true
     let failingSessions = ExactMediaAudioSessions(activation: failing)
@@ -106,6 +106,7 @@ struct Probe {
     checks.that(
       first is CocoaError,
       "a refused activation did not fail the start: \(String(describing: first))")
+    checks.that(failing.counts == (0, 0), "a failed activation deactivated the audio session")
     checks.that(failingSessions.holderCount == 0, "a failed start kept its audio session hold")
     checks.that(files(dir).isEmpty, "a failed start left a file: \(files(dir))")
     var second: Error?
@@ -139,10 +140,10 @@ struct Probe {
       _ = try await recording.stopAudioRecording(
         context: context(), args: ExactMedia_StopAudioRecordingArgs())
     } catch {}
-    await recording.destroy(sessionId: 1)
     checks.that(
-      platformSessions.holderCount == 0 && platform.counts.0 == platform.counts.1,
-      "a recording session left the audio session held after destroy")
+      platformSessions.holderCount == 0 && platform.counts == (1, 1),
+      "the recorder did not release its successful activation before destroy")
+    await recording.destroy(sessionId: 1)
     checks.that(files(recDir).isEmpty, "destroy left a recording file: \(files(recDir))")
 
     // A destroyed session refuses to start.
@@ -152,11 +153,9 @@ struct Probe {
         context: context(), args: ExactMedia_StartAudioRecordingArgs())
     } catch { afterDestroy = error }
     checks.that(
-      (afterDestroy as? ModuleCallError).map {
-        if case .custom(let code, _) = $0 { return code == "SESSION_DESTROYED" }
-        return false
-      } ?? false,
-      "a destroyed session started a recording")
+      afterDestroy as? ModuleCallError
+        == .custom(code: "SESSION_DESTROYED", message: "@exact/media session is destroyed"),
+      "a start after teardown did not report SESSION_DESTROYED")
 
     // A `destroy()` while activation is held open ends the start before the recorder exists
     // (a spawned process has no microphone grant, so a recorder would refuse to start) and
@@ -199,7 +198,7 @@ struct Probe {
     // The output's length is bounded, and its framing is read from the file the platform
     // writes with the recorder's settings: one `moov`, no `moof`.
     let bounded = ExactMediaSession.recordedOutput(
-      startedNs: 0, stoppedNs: UInt64(ExactMediaSession.maxRecordingDurationMs + 5_000) * 1_000_000,
+      durationMs: Double(ExactMediaSession.maxRecordingDurationMs + 5_000),
       file: nil)
     checks.that(
       bounded.durationMs == ExactMediaSession.maxRecordingDurationMs,
@@ -212,7 +211,7 @@ struct Probe {
     checks.that(
       boxes.first == "ftyp" && boxes.filter { $0 == "moov" }.count == 1 && !boxes.contains("moof"),
       "the recorder's file has unexpected top-level boxes \(boxes)")
-    let output = ExactMediaSession.recordedOutput(startedNs: 0, stoppedNs: 1_000_000_000, file: m4a)
+    let output = ExactMediaSession.recordedOutput(durationMs: 1000, file: m4a)
     checks.that(!output.fragmentedMp4, "an MPEG-4 recording claimed fragmented MP4 framing")
     // A file with movie fragments reads as fragmented.
     let fragmentedUrl = root.appendingPathComponent("fragmented.mp4")
@@ -223,7 +222,7 @@ struct Probe {
     }
     try? fragmented.write(to: fragmentedUrl)
     checks.that(
-      ExactMediaSession.recordedOutput(startedNs: 0, stoppedNs: 0, file: fragmentedUrl)
+      ExactMediaSession.recordedOutput(durationMs: 0, file: fragmentedUrl)
         .fragmentedMp4,
       "a file with movie fragments did not read as fragmented")
 

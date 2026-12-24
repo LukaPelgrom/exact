@@ -210,9 +210,11 @@ pub(crate) fn check_source_types(
             None,
         ));
     }
-    contract_types::check_all(file, false, contract_lower::tags::style, strings)
-        .map(|checked| (checked.types, Some(checked.expanded)))
-        .map_err(|errors| errors.into_iter().take(crate::MAX_DIAGNOSTICS).collect())
+    contract_syntax::inline::or_shared(file, |file| {
+        contract_types::check_all(file, false, contract_lower::tags::style, strings.clone())
+            .map(|checked| (checked.types, Some(checked.expanded)))
+            .map_err(|errors| errors.into_iter().take(crate::MAX_DIAGNOSTICS).collect())
+    })
 }
 
 pub(crate) fn load(

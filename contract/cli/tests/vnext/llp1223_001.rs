@@ -325,6 +325,32 @@ component App:
     assert_eq!(err.id, "syntax-with-style-non-inherited", "{err}");
 }
 
+#[test]
+fn conditional_styles_keep_the_class_value_on_either_side() {
+    use exact_kernel_style::BoxSizing::{BorderBox, ContentBox};
+    let source = r#"
+style Base:
+  box-sizing="border-box"
+style Other:
+  box-sizing="content-box"
+style Pad:
+  min-height=40 padding="7px 0"
+component App:
+  state on = false
+  view:
+    column:
+      button("Select", class=Base, style=[on ? Base : Pad], testId="same")
+      column(class=Base, style=[!on ? Pad : Other], testId="omitted")
+      column(class=Base, style=[on ? Pad : Other], testId="override")
+"#;
+    let (_, r) = boot(source, EmptySource);
+    let sizing = |id| r.kernel().node(view_id(&r, id)).unwrap().style.box_sizing;
+    assert_eq!(
+        [sizing("same"), sizing("omitted"), sizing("override")],
+        [BorderBox, BorderBox, ContentBox]
+    );
+}
+
 /// `style=[cond ? A : B]` admits a host look both styles write alike, and refuses one they
 /// write differently (`LLP 1223.001` D2).
 #[test]

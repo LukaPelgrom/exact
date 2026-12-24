@@ -773,7 +773,8 @@ fn invalid_held_results_are_refused_before_effects() {
 }
 
 /// A source that draws one surface, `dot`, translating once per draw: the
-/// transform persists within a generation, as a canvas's state does.
+/// transform persists within a generation, as a canvas's state does. Nothing
+/// links the wide colour forms for a module, and its canvas reads them.
 struct Painter;
 impl DataSource for Painter {
     fn query(&mut self, source: &str, _: &[Value]) -> Result<Value, DataError> {
@@ -790,7 +791,7 @@ impl DataSource for Painter {
             return Err("no such surface".into());
         }
         ctx.translate(1.0, 0.0)?;
-        ctx.set_fill_style_str("#2980e6");
+        ctx.set_fill_style_str("oklch(0.7 0.1 200)");
         ctx.fill_rect(0.0, 0.0, frame.width, args.len() as f64);
         Ok(true)
     }
@@ -842,6 +843,10 @@ fn a_draw_crosses_the_seam_and_its_recorder_lives_for_its_generation() {
             .collect::<Vec<_>>()
     };
     assert_eq!(transforms(&first), [1.0]);
+    let records = list::records(&first.lists[0]).unwrap();
+    let fill = records.iter().find(|r| r.op == list::Op::FillColor);
+    let fill: Vec<f64> = fill.unwrap().operands().collect();
+    assert_eq!(fill, [64.0, 177.0, 183.0, 1.0]);
     // The same generation keeps the context's transform; a new one starts afresh.
     assert_eq!(transforms(&draw(&mut session, 0, "dot")), [2.0]);
     assert_eq!(transforms(&draw(&mut session, 1, "dot")), [1.0]);

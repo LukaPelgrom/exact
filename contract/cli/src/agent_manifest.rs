@@ -226,7 +226,7 @@ pub fn agent_manifest(plan: &Plan) -> Result<AgentManifest, String> {
             if !name.is_empty() {
                 shapes_by_name
                     .entry(name.to_string())
-                    .or_insert_with(|| type_schema(plan, TypesId(idx as u32), None));
+                    .or_insert_with(|| type_schema::<true>(plan, TypesId(idx as u32), None));
             }
         }
     }
@@ -306,7 +306,7 @@ pub fn agent_manifest(plan: &Plan) -> Result<AgentManifest, String> {
             {
                 parameter_entities.insert(pname.clone(), entity.to_string());
             }
-            properties.insert(pname.clone(), type_schema(plan, param.ty, pface));
+            properties.insert(pname.clone(), type_schema::<true>(plan, param.ty, pface));
             required.push(Value::String(pname));
         }
         let input_schema = json!({
@@ -652,7 +652,7 @@ fn activate_policy_str(policy: ActivatePolicy) -> &'static str {
     }
 }
 
-fn type_schema(plan: &Plan, ty: TypesId, face: Option<&Value>) -> Value {
+fn type_schema<const INPUT: bool>(plan: &Plan, ty: TypesId, face: Option<&Value>) -> Value {
     let row = &plan.types[ty.0 as usize];
     let mut obj = Map::new();
     if let Some(f) = face {
@@ -695,15 +695,17 @@ fn type_schema(plan: &Plan, ty: TypesId, face: Option<&Value>) -> Value {
             obj.insert("type".into(), Value::String("null".into()));
         }
         TypeKind::Option => {
-            let inner = row
-                .elem
-                .map_or_else(|| json!({"type": "null"}), |e| type_schema(plan, e, None));
+            let inner = row.elem.map_or_else(
+                || json!({"type": "null"}),
+                |e| type_schema::<INPUT>(plan, e, None),
+            );
             obj.insert("anyOf".into(), json!([inner, {"type": "null"}]));
         }
         TypeKind::List => {
-            let items = row
-                .elem
-                .map_or_else(|| json!({"type": "null"}), |e| type_schema(plan, e, None));
+            let items = row.elem.map_or_else(
+                || json!({"type": "null"}),
+                |e| type_schema::<INPUT>(plan, e, None),
+            );
             obj.insert("type".into(), Value::String("array".into()));
             obj.insert("items".into(), items);
             if let Some(max) = plan.list_maximum(ty) {
@@ -715,13 +717,15 @@ fn type_schema(plan: &Plan, ty: TypesId, face: Option<&Value>) -> Value {
             if !name.is_empty() && !obj.contains_key("title") {
                 obj.insert("title".into(), Value::String(name.to_string()));
             }
-            let start = row.fields.start as usize;
             let mut props = Map::new();
             let mut req = Vec::new();
-            for field in &plan.fields[start..start + row.fields.len as usize] {
+            for id in row.fields.iter() {
+                let field = plan.field(id);
                 let fname = plan.str(field.name).to_string();
-                props.insert(fname.clone(), type_schema(plan, field.ty, None));
-                req.push(Value::String(fname));
+                props.insert(fname.clone(), type_schema::<INPUT>(plan, field.ty, None));
+                if !INPUT || plan.default_for(id).is_none() {
+                    req.push(Value::String(fname));
+                }
             }
             obj.insert("type".into(), Value::String("object".into()));
             obj.insert("properties".into(), Value::Object(props));
@@ -735,7 +739,7 @@ fn type_schema(plan: &Plan, ty: TypesId, face: Option<&Value>) -> Value {
 fn tool_output_schema(plan: &Plan, returns: Option<TypesId>) -> Value {
     let value_schema = match returns {
         Some(ty) => json!({
-            "anyOf": [type_schema(plan, ty, None), { "type": "null" }],
+            "anyOf": [type_schema::<false>(plan, ty, None), { "type": "null" }],
             "description": "What the tool returns; null when refused."
         }),
         None => json!({ "type": "null" }),

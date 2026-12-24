@@ -81,7 +81,8 @@ impl DateTimeOptions {
                 } else {
                     TimePrecision::Second
                 });
-                if self.time_zone.is_some() {
+                if matches!(time, StyleLength::Long | StyleLength::Full) {
+                    // The packed data only has short zone names.
                     fields.zone_style = Some(ZoneStyle::SpecificShort);
                 }
             }
@@ -390,10 +391,14 @@ impl PartsWrite for DateParts {
     ) -> fmt::Result {
         let mut text = CoreWriteAsPartsWrite(crate::blob::StackLocale::empty());
         write(&mut text)?;
-        self.0.push(FormatPart {
-            part_type: part.value,
-            value: text.0.into_string(),
-        });
+        // ICU4X can leave an empty field before falling back to a GMT offset.
+        let value = text.0.into_string();
+        if !value.is_empty() {
+            self.0.push(FormatPart {
+                part_type: part.value,
+                value,
+            });
+        }
         Ok(())
     }
 }

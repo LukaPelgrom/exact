@@ -191,7 +191,7 @@ fn roles_css_and_platform_parser_parity() {
     reference_css(&mut ref_buf, ColorValue::Role(link_id), ColorText::Css);
     assert_eq!(
         ref_buf,
-        "var(--exact-linktext, var(--exact-accent, AccentColor))"
+        "var(--exact-linktext, var(--exact-accent, light-dark(#0b66d6ff, #68a5feff)))"
     );
 
     let parsed = parse_platform("-exact-platform-color(ios labelColor, macos labelColor, #112233)");

@@ -182,3 +182,57 @@ component App:
     let html = std::fs::read_to_string(request.out.join("index.html")).unwrap();
     assert!(html.contains("data-choice=\"red\""));
 }
+
+#[test]
+fn live_native_props_match_the_engine_for_nested_options_and_lists() {
+    use exact_plan::{asm::Asm, builder::PlanBuilder, TypeKind, Value};
+
+    let schema = r#"{"l":{"r":[["label",{"o":0}],["points",{"l":{"o":0}}]]}}"#;
+    let mut b = PlanBuilder::new(0, 1);
+    let text = b.primitive(TypeKind::String);
+    let number = b.primitive(TypeKind::Number);
+    let label = b.option(text);
+    let point = b.option(number);
+    let points = b.list(point);
+    let row = b.record("Row", &[("label", label), ("points", points)]);
+    let rows = b.list(row);
+    let empty = b.constant(&Value::list(vec![]));
+    let slot = b.slot("rows", rows, empty);
+    let mut body = Asm::new();
+    body.str(b.str("enabled"))
+        .bool(true)
+        .str(b.str("items"))
+        .str(b.str(schema))
+        .list(2)
+        .load_slot(slot)
+        .native_props(2);
+    let code = b.code(body);
+    b.derive("props", text, code);
+    let plan = b.finish().unwrap();
+    let js = super::collect_native_props(&crate::plan::Plan::new(&plan), code, &Default::default())
+        .unwrap();
+
+    let values = Value::list(vec![
+        Value::record(vec![
+            Value::NONE,
+            Value::list(vec![
+                Value::some(Value::Number(2.5)),
+                Value::NONE,
+                Value::some(Value::Number(f64::INFINITY)),
+            ]),
+        ]),
+        Value::record(vec![Value::some(Value::str("B")), Value::list(vec![])]),
+    ]);
+    let key = Value::list(vec![Value::str("items"), Value::str(schema)]);
+    let pairs = [Value::str("enabled"), Value::Bool(true), key, values];
+    let expected = exact_core_eval::native_props::serialize(&pairs).unwrap();
+    let script = format!(
+        r#"const s0 = [[null,[2.5,null,Infinity]],["B",[]]]; console.log(JSON.stringify({js}))"#
+    );
+    let result = std::process::Command::new("bun")
+        .args(["-e", &script])
+        .output()
+        .unwrap();
+    assert!(result.status.success(), "{result:?}");
+    assert_eq!(String::from_utf8(result.stdout).unwrap().trim(), expected);
+}

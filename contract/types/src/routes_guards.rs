@@ -35,6 +35,14 @@ pub(crate) fn check_route_guards(file: &File, scope: &Scope, types: &Types, sink
         let Some(guard) = &row.guard else {
             continue;
         };
+        if let Some(span) = calls::split_read(file, &types.shapes, &guard.condition) {
+            sink.push(TypeError::new(
+                "type-route-guard-scope",
+                "Route guards run before `splitCollapsed` is available. Read it in the view or in a `derive` that no route guard uses.".into(),
+                span,
+            ));
+            continue;
+        }
         let mut bound = BTreeSet::new();
         let mut idents = BTreeSet::new();
         contract_syntax::inline::routes::collect_expr_idents(

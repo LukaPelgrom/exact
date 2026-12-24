@@ -303,6 +303,7 @@ private final class MacDataTable: NSObject, NSTableViewDataSource, NSTableViewDe
     (table.allowsColumnReordering, table.allowsColumnResizing) = (true, true)
     (table.usesAlternatingRowBackgroundColors, table.allowsMultipleSelection) = (true, false)
     (table.dataSource, table.delegate) = (self, self)
+    installActivation()
     table.setAccessibilityLabel("Items")
     if let autosaveName {
       table.autosaveName = "ExactWorkspace.Columns." + autosaveName
@@ -481,12 +482,18 @@ private final class MacDataTable: NSObject, NSTableViewDataSource, NSTableViewDe
     guard rows.indices.contains(index), let snapshot = host?.snapshot else { return false }
     let row = rows[index]
     if applying { return row.selected }
-    return snapshot.acceptsTarget(row.id, generation: row.generation) && !snapshot.inert(row.id)
-      && snapshot.node(row.id).map { $0.flags & SceneFlag.disabled == 0 } == true
+    return snapshot.acceptsWorkspaceRow(row.id, generation: row.generation)
   }
   func tableViewSelectionDidChange(_ notification: Notification) {
     let index = table.selectedRow
     guard !applying, tableView(table, shouldSelectRow: index) else { return }
     _ = host?.performAccessiblePress(rows[index].id)
+  }
+}
+
+extension Snapshot {
+  fileprivate func acceptsWorkspaceRow(_ id: UInt32, generation: UInt32) -> Bool {
+    acceptsTarget(id, generation: generation) && !inert(id)
+      && node(id).map { $0.flags & SceneFlag.disabled == 0 } == true
   }
 }

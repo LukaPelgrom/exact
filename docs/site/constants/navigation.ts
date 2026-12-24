@@ -64,6 +64,12 @@ export const sections: NavSection[] = [
         source: 'site/pages/migrate.md',
         description: 'Keep an existing app on Exact 2 while you try Exact 3 in a separate checkout.',
       },
+      {
+        route: 'porting',
+        path: '/docs/learn/porting-from-mobile',
+        source: 'site/pages/porting.md',
+        description: 'Match iOS and Android features to Contract, then move a task list and test how it handles a failed request.',
+      },
     ],
   },
   {
@@ -579,6 +585,24 @@ export const sections: NavSection[] = [
         },
       },
       {
+        route: 'pitfalls',
+        path: '/docs/reference/pitfalls',
+        source: 'site/pages/pitfalls.md',
+        description: 'Look up an app problem by what you see on screen, from layout and lists to iOS navigation, input and tests.',
+        split: true,
+        sectionDescriptions: {
+          layout: 'Fix titles that push neighbours away, photos that fill a row, hidden text, collapsed widths and scroll areas that never scroll.',
+          'lists-and-scrolling': 'Keep state with the right row, scroll to a row that is not drawn yet and find out why the web refuses a list.',
+          'native-presentation-and-navigation-ios': 'Fix a missing iOS navigation bar title, overlapping screens, a skipped Cancel action, a box that stays in place instead of a sheet and a refused replace.',
+          actions: 'Find out why a press changes nothing, a clock stands still, a child component starts again or the wrong component opens.',
+          input: 'Fix a dialog that stays open after Save, Enter that does nothing, late field values and keys that never reach a phone.',
+          'drag-handles': 'Fix a photo that does not move, springs back on release, moves with its neighbours or works on only some hosts.',
+          'access-hatches': 'Change the UIKit view behind an element from Swift, and fix a hatch that does nothing or that another host refuses.',
+          websites: 'Fix static web builds that refuse an if in an action, buttons in a loop, a disabled button or a route with no page.',
+          'driving-and-testing': 'Know what a test without a host cannot see, and why a browser case is unknown or a resource stays pending.',
+        },
+      },
+      {
         route: 'contractFunctions',
         path: '/docs/reference/contract-functions',
         source: '@main/contract/reference/docs/contract-grammar.md',
@@ -644,6 +668,12 @@ export const sections: NavSection[] = [
         source: '@main/game/guide/CRATES.md',
         description: 'Add terrain, sky, scenes, music, foresight, picking or system text to a game, one crate at a time.',
       },
+      {
+        route: 'gamePitfalls',
+        path: '/docs/reference/game-pitfalls',
+        source: 'site/pages/game-pitfalls.md',
+        description: 'Fix taps that do not fire, repeated dice rolls, replays that differ, old saves with wrong values and games that stay blank on a phone.',
+      },
     ],
   },
   {
@@ -681,9 +711,9 @@ export const sections: NavSection[] = [
 ];
 
 export const searchSuggestions: { title: string; routes: string[] }[] = [
-  { title: 'Get started', routes: ['startHere', 'startHereSite', 'migration'] },
+  { title: 'Get started', routes: ['startHere', 'startHereSite', 'migration', 'porting'] },
   { title: 'Learn', routes: ['contractForHumans', 'packages', 'testing', 'platforms', 'data', 'interactions', 'forma', 'motion', 'modules'] },
-  { title: 'Reference', routes: ['commands', 'appManifest', 'contractGrammar', 'contractFunctions', 'elements', 'controls', 'webBuild', 'diagnostics', 'compilerDiagnostics', 'security'] },
+  { title: 'Reference', routes: ['commands', 'appManifest', 'contractGrammar', 'pitfalls', 'contractFunctions', 'elements', 'controls', 'webBuild', 'gamePitfalls', 'diagnostics', 'compilerDiagnostics', 'security'] },
   { title: 'For AI agents', routes: ['agents', 'contractCard'] },
 ];
 

@@ -328,7 +328,7 @@ extension ExactMacAppDelegate {
     let badgeHeight = control("largeBadge").bounds.height
     func capture(_ path: String) {
       host.layer?.backgroundColor = (host.isDarkAppearance ? NSColor.black : NSColor.white).cgColor
-      let rect = CGRect(x: 0, y: 0, width: 440, height: 420)
+      let rect = CGRect(x: 0, y: 0, width: 440, height: 570)
       let pixels = host.bitmapImageRepForCachingDisplay(in: rect)!
       host.cacheDisplay(in: rect, to: pixels)
       try! pixels.representation(using: .png, properties: [:])!.write(
@@ -401,5 +401,114 @@ extension ExactMacAppDelegate {
       checkInk(true, !open)
       if open { capture("open.png") }
     }
+    func checkProminence() {
+      let review = control("review")
+      let later = control("later")
+      let save = control("save")
+      let send = control("send")
+      let edit = control("edit")
+      let swatch = control("swatch")
+      let primary = face(review)
+      let secondary = face(later)
+      let reference = NSButton(title: "", target: nil, action: nil)
+      reference.bezelStyle = .push
+      reference.setAccessibilityElement(false)
+      host.addSubview(reference)
+      defer { reference.removeFromSuperview() }
+
+      @discardableResult func compare(
+        _ view: MacButtonFace, _ title: String, accent: Bool, pressed: Bool = false,
+        disabled: Bool = false
+      ) -> Data {
+        reference.title = title
+        reference.bezelColor = accent ? .controlAccentColor : nil
+        reference.isEnabled = !disabled
+        reference.highlight(pressed)
+        reference.frame = NSRect(origin: NSPoint(x: -300, y: 0), size: view.bounds.size)
+        window.layoutIfNeeded()
+        let natural = reference.intrinsicContentSize
+        let description =
+          "\(title), \(window.effectiveAppearance.name), highlighted \(pressed), disabled \(disabled)"
+        guard view.cell.cellSize == natural, view.bounds.width == natural.width,
+          view.bounds.height >= natural.height, view.superview?.alphaValue == 1
+        else {
+          fatalError(
+            "\(description) expected \(natural), got \(view.cell.cellSize) in \(view.bounds)")
+        }
+        view.updateLayer()
+        let image = view.layer!.contents as! CGImage
+        let expected = macDrawBitmap(reference.bounds.size, window.backingScaleFactor) { context in
+          if reference.isFlipped {
+            context.translateBy(x: 0, y: reference.bounds.height)
+            context.scaleBy(x: 1, y: -1)
+            NSGraphicsContext.current = NSGraphicsContext(cgContext: context, flipped: true)
+          }
+          reference.effectiveAppearance.performAsCurrentDrawingAppearance {
+            reference.cell!.draw(withFrame: reference.bounds, in: reference)
+          }
+        }!
+        let actual = image.dataProvider!.data! as Data
+        let native = expected.dataProvider!.data! as Data
+        guard actual == native else {
+          fatalError("\(description) differs from the native push button")
+        }
+        return actual
+      }
+      if !window.isKeyWindow { window.becomeKey() }
+      func key(_ target: SceneControlView, _ text: String, _ code: UInt16) {
+        precondition(window.makeFirstResponder(target))
+        window.sendEvent(
+          NSEvent.keyEvent(
+            with: .keyDown, location: .zero, modifierFlags: [],
+            timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
+            context: nil, characters: text, charactersIgnoringModifiers: text, isARepeat: false,
+            keyCode: code)!)
+      }
+      let count = host.testIds.first { $0.value == "reviews" }!.key
+      precondition(window.defaultButtonCell == nil)
+      key(review, "\r", 36)
+      precondition(host.snapshot?.text(count) == "0")
+      key(review, " ", 49)
+      precondition(host.snapshot?.text(count) == "1")
+      let point = review.convert(NSPoint(x: review.bounds.midX, y: review.bounds.midY), to: nil)
+      for scheme in [NSAppearance.Name.aqua, .darkAqua] {
+        window.appearance = NSAppearance(named: scheme)
+        let pixels = compare(primary, "Review now", accent: true)
+        if scheme == .aqua {
+          try! pixels.write(to: URL(fileURLWithPath: "review.pixels"))
+        }
+        compare(secondary, "Later", accent: false)
+        review.mouseDown(with: mouse(.leftMouseDown, at: point))
+        review.updateLayer()
+        compare(primary, "Review now", accent: true, pressed: true)
+        review.mouseUp(with: mouse(.leftMouseUp, at: NSPoint(x: -1, y: -1)))
+        review.updateLayer()
+        key(later, "\r", 36)
+        precondition(review.isDisabled && !review.accessibilityPerformPress())
+        compare(primary, "Review now", accent: true, disabled: true)
+        compare(face(save), "Save", accent: true, disabled: true)
+        compare(secondary, "Later", accent: true)
+        later.updateLayer()
+        precondition(later.isAccessibilitySelected() && later.layer?.borderWidth == 2)
+        precondition(send.isDisabled && abs(send.alphaValue - 0.6) < 0.001)
+        precondition(face(send).cell.isBordered && face(send).cell.isEnabled)
+        precondition(!swatch.subviews.contains { $0 is MacButtonFace })
+        precondition(swatch.isDisabled && swatch.alphaValue == 0.45)
+        let borderless = NSButton()
+        borderless.cell = face(edit).cell.copy() as! NSButtonCell
+        precondition(!borderless.isBordered && borderless.bezelColor == nil)
+        key(later, "\r", 36)
+        precondition(!review.isDisabled && primary === face(review) && secondary === face(later))
+        precondition(!swatch.isDisabled && swatch.alphaValue == 1)
+        compare(primary, "Review now", accent: true)
+        compare(secondary, "Later", accent: false)
+        later.updateLayer()
+        precondition(!later.isAccessibilitySelected() && later.layer?.borderWidth == 0)
+        compare(face(save), "Save", accent: true)
+        compare(face(edit), "Edit", accent: true)
+      }
+      precondition(host.snapshot?.text(count) == "1")
+    }
+    checkProminence()
   }
 }

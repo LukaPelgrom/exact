@@ -116,7 +116,8 @@ fn simple_flex_limits_match_the_general_solver_with_an_indefinite_height() {
                 ignore_own_bounds,
                 ..Default::default()
             };
-            let simple = SimpleBox::container(&style, &space, &calc).unwrap();
+            let mut simple = SimpleBox::default();
+            simple.resolve_container(&style, &space, &calc).unwrap();
             let fresh = Container::new(&style, &space, &calc).unwrap().metrics;
             assert_eq!(simple.padding, side_array(fresh.padding));
             assert_eq!(simple.edges, fresh.edges);

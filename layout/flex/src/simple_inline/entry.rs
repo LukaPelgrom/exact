@@ -133,7 +133,8 @@ pub(super) fn solve_simple_flex(
     }
 
     let calc = tree.calc_table();
-    let bounds = SimpleBox::container(s, space, calc)?;
+    let mut bounds = SimpleBox::default();
+    bounds.resolve_container(s, space, calc)?;
     let c_edges = bounds.edges;
     let mut c_definite = [false; 2];
     let mut c_inner = [0, 1].map(|axis| {

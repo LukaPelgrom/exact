@@ -52,6 +52,13 @@ pub(crate) struct SmallLines<T> {
 }
 
 impl<T> SmallLines<T> {
+    pub(crate) fn one(line: T) -> Self {
+        Self {
+            single: Some(line),
+            buffer: Vec::new(),
+        }
+    }
+
     fn clear(&mut self) {
         self.single = None;
         self.buffer.clear();

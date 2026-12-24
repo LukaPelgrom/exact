@@ -195,6 +195,16 @@ fn ignores_capitalization(ty: &str) -> bool {
 
 pub(super) fn field(props: &Properties, ty: &str, row: &mut FieldHints) -> Result<(), String> {
     let read = |id| word(props, id);
+    #[cfg(any(not(exact_core_product), exact_field_length))]
+    if let Some(Value::Int(n)) = props
+        .carried()
+        .as_ref()
+        .and_then(|set| set.get(PropId::Maxlength as u16))
+    {
+        if let Some(limit) = exact_schema::control::text_maxlength(ty, *n) {
+            row.max_length_plus_one = limit.min(i32::MAX as usize) as u32 + 1;
+        }
+    }
     row.markdown = if read(PropId::Markup)?.as_deref() == Some("markdown") {
         let data = read(PropId::Dataset)?.unwrap_or_default();
         let paragraphs = string_property(&data, "markdown-paragraphs");

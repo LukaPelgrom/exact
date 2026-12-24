@@ -448,6 +448,69 @@ component App:
 
 #[cfg(exact_native)]
 #[test]
+fn field_hints_omit_an_absent_limit_and_round_trip_zero() {
+    use exact_scene::FieldHints;
+    let mut hints = FieldHints::default();
+    let plain = serde_json::to_value(hints).unwrap();
+    assert!(plain.get("max_length_plus_one").is_none());
+    assert_eq!(serde_json::from_value::<FieldHints>(plain).unwrap(), hints);
+
+    hints.max_length_plus_one = 1;
+    let limited = serde_json::to_value(hints).unwrap();
+    assert_eq!(limited["max_length_plus_one"], 1);
+    assert_eq!(
+        serde_json::from_value::<FieldHints>(limited).unwrap(),
+        hints
+    );
+}
+
+#[cfg(exact_native)]
+#[test]
+fn maxlength_tracks_the_live_limit_without_truncating_the_value() {
+    let plan = compile_plan(
+        r#"component App:
+  state limit = 4
+  action reduce:
+    limit = limit - 4
+  view:
+    column:
+      input value="Assigned" maxlength=limit padding=12 aria-label="line" testId="line"
+      textarea maxlength=4096 padding=3 aria-label="area" testId="area"
+      input type="number" maxlength=2 aria-label="number" testId="number"
+      button "Reduce" press=reduce testId="reduce"
+"#,
+    );
+    let mut session = Session::boot(
+        &plan,
+        1,
+        viewport(),
+        SafeAreaInsets::default(),
+        FixedMeasure,
+    )
+    .unwrap();
+    let mut mirror = Mirror::default();
+    for (time, expected) in [Some(4), Some(0), None].into_iter().enumerate() {
+        if time > 0 {
+            let id = mirror.by_test_id("reduce").unwrap();
+            assert!(session.press(
+                mirror.revision,
+                id,
+                mirror.nodes[&id].generation,
+                time as u64
+            ));
+        }
+        mirror.apply(&session.take_and_acknowledge_delta().unwrap());
+        let field = |name| &mirror.nodes[&mirror.by_test_id(name).unwrap()];
+        assert_eq!(field("line").text, "Assigned");
+        assert_eq!(field("line").max_length, expected);
+        assert_eq!(field("line").field_insets, [12.; 4]);
+        assert_eq!(field("area").max_length, Some(4096));
+        assert_eq!(field("number").max_length, None);
+    }
+}
+
+#[cfg(exact_native)]
+#[test]
 fn field_hints_wire_projects_traits_placeholder_colour_and_refuses_seeded_drop() {
     let src = r##"
 component App

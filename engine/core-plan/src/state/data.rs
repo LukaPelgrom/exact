@@ -173,17 +173,39 @@ pub(super) fn ask(
     scope: &mut dyn Scope,
     demand: Demand,
     prior: Option<&Question>,
+    edits: Option<visits::Edits<'_>>,
 ) -> Result<Option<Question>, Trap> {
     let data = state.data.as_ref().ok_or(Trap::Malformed { pc: 0 })?;
-    data.ask(
-        resource,
-        plan,
-        state.run.ok_or(Trap::Malformed { pc: 0 })?,
-        scope,
-        demand,
-        prior,
-        state.geometry.as_ref().and_then(|g| g.answer(resource)),
-    )
+    let run = state.run.ok_or(Trap::Malformed { pc: 0 })?;
+    let ask = |scope: &mut dyn Scope| {
+        data.ask(
+            resource,
+            plan,
+            run,
+            scope,
+            demand,
+            prior,
+            state.geometry.as_ref().and_then(|g| g.answer(resource)),
+        )
+    };
+    if let Some(frame) = state.visit_inputs {
+        let start = plan
+            .visit_inputs
+            .partition_point(|v| (v.resource.0 as usize) < resource);
+        let rows = &plan.visit_inputs[start..];
+        let count = rows.partition_point(|v| v.resource.0 as usize == resource);
+        if count > 0 {
+            return ask(&mut *frame(
+                plan,
+                &rows[..count],
+                scope,
+                edits,
+                &state.bodies,
+                run,
+            ));
+        }
+    }
+    ask(scope)
 }
 
 fn tail_flags<const SELECT: u32>(question: &Question) -> Option<[Value; PAGE_CELLS]> {
@@ -203,8 +225,16 @@ pub(super) fn boot_question<const SELECT: u32>(
 ) -> Result<(), String> {
     let mut scope = Image::<true>::new(state, changes);
     scope.questions = Some(questions);
-    let question = ask(plan, state, resource, &mut scope, Demand::Observe, None)
-        .map_err(|e| format!("resource {resource}: {e:?}"))?;
+    let question = ask(
+        plan,
+        state,
+        resource,
+        &mut scope,
+        Demand::Observe,
+        None,
+        None,
+    )
+    .map_err(|e| format!("resource {resource}: {e:?}"))?;
     let reads = scope.reads;
     if let Some(question) = question {
         if let Question::Sample(value) | Question::Baked { value, .. } | Question::Unmount(value) =

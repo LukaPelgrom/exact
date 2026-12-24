@@ -2,7 +2,7 @@ use crate::delivery::ASSET;
 use crate::sdk::{run, Sdk};
 use crate::{Product, Result, Sizes, LIBRARY, MIN_SDK, PAGE, PLAN, TARGET_SDK};
 use std::collections::HashSet;
-use std::io::{Cursor, Read, Seek, SeekFrom};
+use std::io::{Cursor, Read, Seek, SeekFrom, Write};
 use std::{
     fs,
     path::{Path, PathBuf},
@@ -156,6 +156,23 @@ pub(crate) struct Entry<'a> {
 }
 
 impl<'a> Entry<'a> {
+    pub(crate) fn extract(&self, out: &mut impl Write) -> Result<()> {
+        let mut writer = flate2::CrcWriter::new(out);
+        if self.method == 8 {
+            let mut data =
+                flate2::read::DeflateDecoder::new(self.data).take(self.uncompressed_len as u64 + 1);
+            std::io::copy(&mut data, &mut writer).map(drop)
+        } else {
+            writer.write_all(self.data)
+        }
+        .map_err(|e| format!("{}: {e}.", self.name))?;
+        let crc = writer.crc();
+        if crc.sum() != self.crc || crc.amount() as usize != self.uncompressed_len {
+            bail!("Bad CRC-32 for file '{}'.", self.name);
+        }
+        Ok(())
+    }
+
     pub(crate) fn require_stored(&self, command: &str) -> Result<()> {
         if self.method != 0 {
             bail!("{} must be stored uncompressed ({command})", self.name);
@@ -319,19 +336,9 @@ pub(crate) fn aar_manifest(bytes: &[u8]) -> Result<Vec<u8>> {
         .filter(|_| entries.len() == dir.count)
         .ok_or(missing)?;
     let mut data = Vec::new();
-    if entry.method == 8 {
-        flate2::read::DeflateDecoder::new(entry.data)
-            .take(entry.uncompressed_len as u64 + 1)
-            .read_to_end(&mut data)
-            .map_err(|_| invalid)?;
-    } else {
-        data.extend_from_slice(entry.data);
-    }
-    let mut crc = flate2::Crc::new();
-    crc.update(&data);
-    if crc.sum() != entry.crc || data.len() != entry.uncompressed_len {
-        bail!("Bad CRC-32 for file 'AndroidManifest.xml'. Supply a valid AAR.");
-    }
+    entry
+        .extract(&mut data)
+        .map_err(|e| format!("{e} Supply a valid AAR."))?;
     Ok(data)
 }
 

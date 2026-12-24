@@ -211,7 +211,7 @@ fn acceptance(seed: Option<Seed>) -> Vec<&'static str> {
         verb: "open",
         host: Some("web"),
         target: Some("/".into()),
-        flags: [("handle", false)].into_iter().collect(),
+        flags: [("handle", false), ("live", false)].into_iter().collect(),
         args: Default::default(),
         argv: vec![],
         cwd: blocking_app,

@@ -637,6 +637,10 @@ fn step_json(step: &Step, s: &mut String) {
             s.push_str(",\"value\":");
             state_literal(value, s);
         }
+        Step::Burst { steps, .. } => {
+            s.push_str(r#"{"op":"burst","steps":"#);
+            steps_json(steps, s);
+        }
         Step::Perf { steps, .. } => {
             s.push_str("{\"op\":\"perf\",\"steps\":");
             steps_json(steps, s);

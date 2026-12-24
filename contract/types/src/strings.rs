@@ -48,12 +48,7 @@ pub(crate) fn set_locale_args(
         return err("type-set-locale", USAGE, arg.span());
     }
     if let Expr::Str(tag, at) = arg {
-        let fits = tag.is_empty()
-            || (tag.len() <= 64
-                && tag.split('-').all(|part| {
-                    !part.is_empty() && part.bytes().all(|b| b.is_ascii_alphanumeric())
-                }));
-        if !fits {
+        if !exact_plan::strings::valid_preference(tag) {
             return err(
                 "type-set-locale",
                 format!("\"{tag}\" is not a BCP 47 tag; {USAGE}"),

@@ -1304,6 +1304,24 @@
         {"name": "def", "codec": "idx:component_defs"},
         {"name": "timers", "codec": "range:timers"}
       ]
+    },
+    {
+      "name": "field_defaults", "format_extension": true, "default_extension": true,
+      "_comment": "LLP 1248 D4. One scalar literal per defaulted record field, in field id order.",
+      "fields": [
+        {"name": "field", "codec": "idx:fields"},
+        {"name": "kind", "codec": "enum:TypeKind"},
+        {"name": "literal", "codec": "str"}
+      ]
+    },
+    {
+      "name": "visit_inputs", "format_extension": true, "component_extension": true,
+      "_comment": "LLP 1212 D2. Each visit request reads these slots in its owning arm, in resource and slot order. An initial_only slot seeds a later input and does not invalidate the request on edit.",
+      "fields": [
+        {"name": "resource", "codec": "idx:resources"},
+        {"name": "slot", "codec": "idx:slots"},
+        {"name": "initial_only", "codec": "bool"}
+      ]
     }
   ],
   "_enums": "Wire ordinal is the 0-based index. An unknown ordinal is a typed decode rejection.",

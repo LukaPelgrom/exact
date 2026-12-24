@@ -337,7 +337,7 @@ impl Lowerer<'_> {
                 }
             }
             _ => {
-                return refuse(name, &row, "is not an atom's: an atom takes one form (`link=\"scheme:\"`, `link=\"relative\"` or `prefix=\"@\"`), an optional `role` (`button` or `link`), `color`, `background-color`, `padding-inline`, `-exact-icon-size`, `gap`, `border`, `border-radius`, `outline`, `outline-offset` and `text-decoration-line`, and the `:hover` and `:checked` states; its height and font are its line's (LLP 1045.000 D3, D4)");
+                return refuse(name, &row, "is not an atom's: an atom takes one form (`link=\"scheme:\"`, `link=\"relative\"` or `prefix=\"@\"`), an optional `role` (`button`, `link` or `none`), `color`, `background-color`, `padding-inline`, `-exact-icon-size`, `gap`, `border`, `border-radius`, `outline`, `outline-offset` and `text-decoration-line`, and the `:hover` and `:checked` states; its height and font are its line's (LLP 1045.000 D3, D4)");
             }
         }
         Ok(())

@@ -187,6 +187,8 @@ internal object NativeViewHostLifecycleTest {
         val canvasView = ExactCanvasView(ctx).apply { setSizeForTest(400, 800) }
         rootLayout.addView(canvasView)
         val scene = SceneState()
+        val motion = View.OnGenericMotionListener { _, _ -> false }
+        canvasView.setOnGenericMotionListener(motion)
         val emitted = ArrayList<String>()
         var moduleRef: TestNativeModule? = null
 
@@ -203,7 +205,7 @@ internal object NativeViewHostLifecycleTest {
             moduleContext = syncModuleContext(ctx),
         )
         requireEquals(1, am.listenerCountForTest(), "init registers AccessibilityStateChangeListener")
-        requireTrue(canvasView.getOnGenericMotionListenerForTest() != null) { "init installs OnGenericMotionListener" }
+        requireEquals(motion, canvasView.getOnGenericMotionListenerForTest(), "init keeps the canvas motion listener")
 
         // Publish scene with visible native view (2) and offscreen hidden native view (3, clipped by scroll).
         val err1 = host.publishScene(
@@ -249,7 +251,6 @@ internal object NativeViewHostLifecycleTest {
         )
         requireEquals(false, offContainer.interceptHoverForDisabledProxy, "hidden container does not intercept proxy hover")
 
-        // Verify fail-closed setProps throws out of publishScene and resets scene/retires bindings.
         mod.failNextSetProps = true
         val err2 = host.publishScene(
             rev = 2L,
@@ -268,7 +269,6 @@ internal object NativeViewHostLifecycleTest {
         requireEquals(1, rootLayout.childCount, "reset removes native containers from rootLayout")
         requireEquals(0, canvasView.hardwareLayerAcquireCount, "hardware layer released after reset")
 
-        // Sheet host shares module and cleanly unregisters accessibility listener on destroy.
         val sheetCard = FrameLayout(ctx)
         val sheetCanvas = ExactCanvasView(ctx).apply {
             setSizeForTest(300, 300)
@@ -283,7 +283,7 @@ internal object NativeViewHostLifecycleTest {
 
         host.onDestroy()
         requireEquals(0, am.listenerCountForTest(), "main host destroy unregisters accessibility listener")
-        requireEquals(null, canvasView.getOnGenericMotionListenerForTest(), "main host destroy clears generic motion listener")
+        requireEquals(motion, canvasView.getOnGenericMotionListenerForTest(), "destroy keeps the canvas motion listener")
         requireEquals(true, mod.moduleDestroyed, "main host destroy destroys owned module")
     }
 

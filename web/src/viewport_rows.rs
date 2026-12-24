@@ -22,6 +22,9 @@ pub(crate) fn viewport_admit(
     embedded: bool,
 ) -> Result<(), (exact_plan::StrId, String)> {
     for row in plan.resources.iter().filter(|r| platform(plan, r)) {
+        if plan.str(plan.type_(row.ty).name) == exact_plan::Plan::SPLIT_READ {
+            return Err((row.name, exact_plan::Plan::SPLIT_REMEDY.into()));
+        }
         if matches!(plan.str(row.source), "exactGeometry" | "exactNativeChain") {
             geometry_platform(plan, row).map_err(|why| (row.name, why))?;
             continue;
@@ -193,6 +196,9 @@ fn page_platform(plan: &Plan, row: &exact_plan::ResourcesRow) -> Checked<String>
                 "performance.getEntriesByType?.('navigation')[0]?.type??'navigate'",
                 "''",
             ),
+            ("pictureInPictureEnabled", TypeKind::Bool) => {
+                ("document.pictureInPictureEnabled===true", "false")
+            }
             ("canShare", TypeKind::Bool) => ("typeof navigator.share==='function'", "false"),
             ("hasFocus", TypeKind::Bool) => ("document.hasFocus()", "true"),
             ("onLine", TypeKind::Bool) => ("navigator.onLine", "true"),

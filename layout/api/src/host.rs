@@ -55,7 +55,7 @@ impl HostBlock {
             s.position = Position::Relative;
         }
         let basis = Some(self.extent[0]);
-        let padding = resolve_lengths(s.padding, [basis; 4], calc)?.map(Option::unwrap_or_default);
+        let padding = resolve_nonneg_edges(&s.padding, basis, calc)?;
         let edges = [
             padding[1] + padding[3] + s.border.left + s.border.right,
             padding[0] + padding[2] + s.border.top + s.border.bottom,

@@ -1007,6 +1007,92 @@ fn entry_route(inner: &Expr) -> Option<(String, String)> {
     }
 }
 
+/// A fixed subsection and its screen share one arm per visit. Walk substituted
+/// expressions so a prop or a chain of derives cannot hide a different owner.
+pub(super) fn visit_inputs(
+    root: &super::Component,
+    owners: &[super::Owner],
+    visits: &std::collections::BTreeMap<String, (super::Owner, String)>,
+    errors: &mut Vec<super::SyntaxError>,
+) -> Vec<(usize, usize, bool)> {
+    use super::Owner;
+    use std::collections::BTreeMap;
+    if visits.is_empty() {
+        return Vec::new();
+    }
+    let slots: BTreeMap<_, _> = root
+        .states
+        .iter()
+        .enumerate()
+        .map(|(i, s)| (s.name.as_str(), i))
+        .collect();
+    let settled: BTreeSet<_> = root
+        .resources
+        .iter()
+        .map(|r| r.name.as_str())
+        .chain(root.mutations.iter().map(|m| m.name.as_str()))
+        .chain(root.derives.iter().map(|d| d.name.as_str()))
+        .collect();
+    let mut inputs = Vec::new();
+    'request: for (resource, r) in root.resources.iter().enumerate() {
+        let Some((owner, entry)) = visits.get(&r.name) else {
+            continue;
+        };
+        let reads = r.request_reads();
+        let mut pending: Vec<_> = reads.iter().map(|id| (id.clone(), None)).collect();
+        let mut required = BTreeSet::new();
+        while let Some((name, before)) = pending.pop() {
+            let refuse = |why: &str| {
+                let resource = r.name.split('#').next().unwrap();
+                let input = name.split('#').next().unwrap();
+                super::SyntaxError {
+                    id: "syntax-child-request-state",
+                    message: format!(
+                        "Route resource `{resource}` cannot read `{input}` {why}. \
+                         Pass a route parameter or move the source to the root."
+                    ),
+                    span: r.span,
+                }
+            };
+            let Some(&slot) = slots.get(name.as_str()) else {
+                if visits.contains_key(&name)
+                    || (before.is_some() && settled.contains(name.as_str()))
+                {
+                    errors.push(refuse("before its input state initializes"));
+                    continue 'request;
+                }
+                if name.contains('#') && name != *entry && !settled.contains(name.as_str()) {
+                    errors.push(refuse("outside its visit"));
+                    continue 'request;
+                }
+                continue;
+            };
+            if owners[slot] == Owner::Root {
+                continue;
+            }
+            if owners[slot] != *owner || !matches!(owner, Owner::Arm { .. }) {
+                errors.push(refuse("from another owner"));
+                continue 'request;
+            }
+            if before.is_some_and(|i| slot >= i) {
+                errors.push(refuse("before it initializes"));
+                continue 'request;
+            }
+            if required.insert(slot) {
+                let mut init = BTreeSet::new();
+                collect_expr_idents(&root.states[slot].expr, &mut BTreeSet::new(), &mut init);
+                pending.extend(init.into_iter().map(|id| (id, Some(slot))));
+            }
+        }
+        inputs.extend(
+            required
+                .into_iter()
+                .map(|slot| (resource, slot, !reads.contains(&root.states[slot].name))),
+        );
+    }
+    inputs
+}
+
 /// List of all active `Entry` visits currently on route `route_name`.
 /// When `file` declares settled route guards, returns `[]` while `@route_hold` is true
 /// so lifted visit-owned `resources.each` fire 0 protected requests during `Hold`
@@ -1212,7 +1298,11 @@ fn build_zero_expr(
                 }
             }
         },
-        TypeExpr::Enum(values, _) => Expr::Str(values.first().cloned().unwrap_or_default(), span),
+        TypeExpr::Enum(values, _) => Expr::Typed(
+            Box::new(Expr::Str(values.first().cloned().unwrap_or_default(), span)),
+            ty.clone(),
+            span,
+        ),
         TypeExpr::Id(entity, carrier, _) => Expr::ParseId {
             entity: entity.clone(),
             carrier: *carrier,

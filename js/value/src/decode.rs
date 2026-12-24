@@ -219,7 +219,7 @@ fn unique_records(shape: &Shape, bytes: usize) -> bool {
             return false;
         }
         *work -= 1;
-        match shape {
+        match shape.without_default() {
             Shape::Record(fields) => {
                 if checked.contains(fields.as_ptr() as usize) {
                     return true;
@@ -279,10 +279,10 @@ impl Node<'_> {
     }
 
     fn nonnull(self, f: impl FnOnce(Node<'_>) -> Answer) -> Answer {
-        let mut shape = self.0;
+        let mut shape = self.0.map(Shape::without_default);
         let mut options = 0;
         while let Some(Shape::Option(inner)) = shape {
-            shape = Some(inner);
+            shape = Some(inner.without_default());
             options += 1;
         }
         let mut value = f(Node(shape, self.1, self.2))?;
@@ -300,9 +300,9 @@ impl Node<'_> {
     }
 
     fn inner(&self) -> Option<&Shape> {
-        let mut shape = self.0;
+        let mut shape = self.0.map(Shape::without_default);
         while let Some(Shape::Option(inner)) = shape {
-            shape = Some(inner);
+            shape = Some(inner.without_default());
         }
         shape
     }
@@ -312,7 +312,7 @@ impl Visit for Node<'_> {
     type Out = Answer;
 
     fn null(self) -> Answer {
-        match self.0 {
+        match self.0.map(Shape::without_default) {
             Some(Shape::Unit) | None => Ok(Value::Unit),
             Some(Shape::Option(_)) => Ok(Value::Option(None)),
             _ => self.mismatch("null"),
@@ -448,9 +448,10 @@ impl Visit for Node<'_> {
                 return node.mismatch("an object");
             }
             let mut values = Vec::with_capacity(fields.len());
-            for (slot, (name, _)) in slots.iter_mut().zip(fields) {
+            for (slot, (name, field_shape)) in slots.iter_mut().zip(fields) {
                 let value = slot
                     .take()
+                    .or_else(|| field_shape.default_value().map(Ok))
                     .ok_or_else(|| format!("field `{name}` is missing"))?;
                 values.push(value.map_err(|e| format!("field `{name}`: {e}"))?);
             }

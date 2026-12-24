@@ -333,7 +333,9 @@ pub(crate) fn write(root: &Path, name: &str, bytes: impl AsRef<[u8]>) {
 pub(crate) fn write_data(dir: &Path, blocks: &[Block]) {
     for block in blocks {
         if let Some(("json" | "md" | "txt", name)) = block.info.split_once(' ') {
-            write(dir, name.trim(), &block.body);
+            if name.trim() != "app.json" {
+                write(dir, name.trim(), &block.body);
+            }
         }
     }
 }

@@ -47,6 +47,10 @@ struct Resident {
 impl Resident {
     fn start(&mut self, session: &mut Session, record: Record) {
         let record = serde_json::to_vec(&record).unwrap();
+        assert_eq!(self.begin(session, &record), json!({}));
+    }
+
+    fn begin(&mut self, session: &mut Session, record: &[u8]) -> Value {
         let mut count = 0;
         unsafe {
             let bytes = exact_host_begin(
@@ -56,11 +60,13 @@ impl Resident {
                 record.len(),
                 &mut count,
             );
-            assert_eq!(
-                serde_json::from_slice::<Value>(slice::from_raw_parts(bytes, count)).unwrap(),
-                json!({})
-            );
+            serde_json::from_slice(slice::from_raw_parts(bytes, count)).unwrap()
         }
+    }
+
+    fn abort(&mut self, session: &mut Session) {
+        unsafe { exact_host_abort((&mut self.listener as *mut Listener).cast()) };
+        assert_eq!(self.end(session).unwrap_err(), "no record; begin one first");
     }
 
     fn request(&mut self, session: &mut Session, record: Record) -> Answered {
@@ -114,7 +120,7 @@ impl Resident {
 }
 
 #[test]
-fn only_interactive_open_samples_the_device_clock() {
+fn live_ios_open_and_interactive_launch_share_device_time() {
     let clock_session = || {
         let mut session = boot_fixture("tests/clock.contract");
         session.engine().unwrap().engine.set_wall_clock(|facts| {
@@ -128,12 +134,86 @@ fn only_interactive_open_samples_the_device_clock() {
     assert!(interactive.open("/"));
     shown_at(&mut interactive, "reading", "1234 | ru-RU | ru-RU");
 
+    let mut live = clock_session();
+    let mut host = Resident::default();
+    let action = host.begin(&mut live, br#"{"open_live":"/"}"#);
+    assert_eq!(action, json!({"liveOpen":true}));
+    assert!(matches!(host.end(&mut live), Ok(Answered::Opened(Ok(_)))));
+    shown_at(&mut live, "reading", "1234 | ru-RU | ru-RU");
+
     let mut driven = clock_session();
     assert!(matches!(
         Resident::default().request(&mut driven, Record::Open("/".into())),
         Answered::Opened(Ok(_))
     ));
     shown_at(&mut driven, "reading", "0 | en-US | en-US");
+}
+
+#[test]
+fn refused_live_clock_drops_the_pending_open() {
+    extern "C" fn now() -> f64 {
+        1_000.
+    }
+    let mut session = boot();
+    let mut resident = Resident::default();
+    let action = resident.begin(&mut session, br#"{"open_live":"/"}"#);
+    assert_eq!(action["liveOpen"], true);
+    session.engine().unwrap().engine.retire_step();
+    assert!(!exact_apple_images::captured::lend(
+        &mut session,
+        now,
+        |engine| engine.now_ms()
+    ));
+    resident.abort(&mut session);
+}
+
+#[test]
+fn live_ios_open_times_scroll_reports_and_wakes_the_mount_timer() {
+    use exact_engine_api::{Deadlines, ScrollMotion};
+    use std::{cell::Cell, rc::Rc};
+
+    let mut session = boot_fixture("tests/live.contract");
+    let mut resident = Resident::default();
+    let action = resident.begin(&mut session, br#"{"open_live":"/"}"#);
+    let time = Rc::new(Cell::new(1_000.));
+    if action["liveOpen"] == true {
+        let read = time.clone();
+        let engine = &mut session.engine().unwrap().engine;
+        assert_eq!(
+            engine.live_clock(Box::new(move || read.get())),
+            Verdict::Accepted
+        );
+    }
+    assert!(matches!(
+        resident.end(&mut session),
+        Ok(Answered::Opened(Ok(_)))
+    ));
+    let node = Listener::node(&mut session, "s".into()).unwrap().unwrap();
+    for at in [1_010., 1_110.] {
+        time.set(at);
+        let engine = session.engine().unwrap();
+        let scroll = Event::Scroll {
+            node,
+            motion: ScrollMotion::By(300.),
+            position: None,
+        };
+        assert_eq!(engine.post(scroll), Verdict::Queued);
+        assert_eq!(engine.run(), Verdict::Accepted);
+    }
+    shown_at(&mut session, "took", "100");
+    shown_at(&mut session, "fired", "0");
+    let arm = session.engine().unwrap().engine.armed_deadline().unwrap();
+    assert_eq!(arm.time.at_ms, 1_250.);
+    time.set(arm.time.at_ms);
+    let mut ran = false;
+    assert!(exact_apple_images::captured::run_wake(
+        &mut session,
+        arm,
+        time.get(),
+        &mut ran
+    ));
+    assert!(ran);
+    shown_at(&mut session, "fired", "1250");
 }
 
 #[test]
@@ -627,10 +707,7 @@ fn abort_preserves_the_reply_for_retry() {
     let fresh = resident.issue(&mut session);
     let count = turns(&mut session);
     resident.start(&mut session, delivery(&fresh, "Aborted answer"));
-    unsafe { exact_host_abort((&mut resident.listener as *mut Listener).cast()) };
-    assert!(
-        matches!(resident.end(&mut session), Err(error) if error == "no record; begin one first")
-    );
+    resident.abort(&mut session);
     assert_eq!(turns(&mut session), count);
     assert_eq!(
         resident.requests(&mut session).as_slice(),

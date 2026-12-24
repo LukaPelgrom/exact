@@ -11,6 +11,11 @@ public final class Bundle {
         Object v = map.get(k);
         return v instanceof Integer ? (Integer) v : def;
     }
+    public void putCharSequence(String k, CharSequence v) { map.put(k, v); }
+    public CharSequence getCharSequence(String k) {
+        Object v = map.get(k);
+        return v instanceof CharSequence ? (CharSequence) v : null;
+    }
     public void putString(String k, String v) { map.put(k, v); }
     public String getString(String k) {
         Object v = map.get(k);

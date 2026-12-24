@@ -181,7 +181,12 @@ pub(super) fn attach(graph: &mut Graph, plan: &Plan) -> Result<(), String> {
             match row.carried {
                 Carried::Selection => {
                     if let Some(p) = parameter(plan, &handler, 0) {
-                        for property in [PropId::Text, PropId::Value] {
+                        let properties: &[PropId] = if events::source_selection(plan, &node) {
+                            &[PropId::Dataset]
+                        } else {
+                            &[PropId::Text, PropId::Value]
+                        };
+                        for &property in properties {
                             if let Some(b) = props::binding(plan, site.0 as usize, property) {
                                 connect(graph, plan, site, b.expr, p)?;
                             }

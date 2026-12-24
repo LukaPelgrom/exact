@@ -5,14 +5,25 @@ Set `KOTLIN_HOME` to the compiler distribution and put the SDK build tools and
 platform tools on `PATH`.
 
 The JVM check exercises fractional offsets near the end of a page. The device
-check uses the hybrid host's no-image selection. Its activity renders a small
-shop scene in a separate process. The test reads Android's tree, presses through
-a label's parent and scrolls through the containing panel. It also checks a
-revealed item painted outside its row and status icon choices during height
-changes, clipping and predictive Back. The shadow checks cover opacity,
-spread at fitted corners and a scrolled box whose shadow stays visible.
-A hardware frame checks the edge behind
-tinted glass, its rounded clip and the foreground colour. Two more
+check uses the hybrid host's no-image selection with the production link role.
+Its activity renders a small shop in a separate process. The test reads Android's
+tree, activates a button and a link through their labels' virtual parents, and
+checks that a disabled link refuses a second click. It also scrolls the panel
+on both axes. Use an image with French system strings. Only the canvas uses
+French, so the test can check the role `lien` without changing the device
+language.
+
+The probe also checks a revealed item painted outside its row and status icon
+choices during height changes, clipping and predictive Back. It turns a mouse
+wheel over a nested list, a snapping rail, a native view and a multiline editor.
+It checks offset reports during row reveals and verifies that an aligned row
+cancels a pending snap. Back must block wheel input on the canvas of a page,
+sheet or centered modal even without a preview. The page check covers both
+direct Back and a swipe through commit.
+
+The shadow checks cover opacity, spread at fitted corners and a scrolled box
+whose shadow stays visible. A hardware frame checks the edge behind tinted
+glass, its rounded clip and the foreground colour. Two more
 panels check the solid fill with 80% opacity on the panel or its parent.
 Run with blur enabled and disabled on API 37.2 or later to check both
 paints. Older systems check the opaque fallback. The probe needs no native
@@ -44,18 +55,22 @@ probe=android/hybrid/tests/assistive
 set --
 for file in "$host"/*.kt; do
     case "$file" in
+        */ExactDialogHostStub.kt|*/ScrollSnapStub.kt|*/WheelScrollStub.kt|*/ExactNativeViewHostStub.kt) continue ;;
         */GrowingFieldStub.kt|*/LayoutMotionStub.kt) continue ;;
         */MaterialBackdropStub.kt|*/ExactPredictiveBackStub.kt|*/BoxShadowStub.kt|*/StatusBarStub.kt|*/Tier2Shaper.kt|*/InlineControlsStub.kt|*/ParagraphStub.kt|*/VirtualHitTestStub.kt|*/ListRevealsStub.kt|*/RoundedClipsStub.kt|*/SceneOverflowStub.kt) continue ;;
+        */LinkRoleStub.kt) file="$host/links/LinkRole.kt" ;;
     esac
     set -- "$@" "$file"
 done
 kotlinc -jvm-target 17 -no-stdlib -no-reflect -classpath "$sdk:$std" -d "$out/test.jar" "$@" \
+    "$host/scroll/WheelScroll.kt" "$host/scroll/ScrollSnap.kt" "$host"/nativeviews/*.kt \
     "$host"/predictiveback/*.kt \
     "$host/window/StatusBar.kt" "$host/paint/BoxShadow.kt" \
     "$host/fields/GrowingField.kt" "$host/layout/LayoutMotion.kt" \
     "$host/paragraph/Paragraph.kt" "$host/paragraph/InlineControls.kt" "$host/geometry/VirtualHitTest.kt" \
     "$host/lists/ListReveals.kt" "$host/scroll/SceneOverflow.kt" "$host/scroll/RoundedClips.kt" \
-    "$host/glass/MaterialBackdrop.kt" "$host/dialogs/SheetDetentState.kt" "$probe/CanvasProbe.kt" android/hybrid/tests/jvm/AccessibilityScrollTest.kt
+    "$host/glass/MaterialBackdrop.kt" "$host/dialogs/SheetDetentState.kt" "$host/dialogs/SheetPredictiveBackState.kt" \
+    "$host/dialogs/ExactDialogHost.kt" "$probe/CanvasProbe.kt" "$probe/WheelProbe.kt" android/hybrid/tests/jvm/AccessibilityScrollTest.kt
 java -cp "$out/test.jar:$sdk:$std" exact.android.AccessibilityScrollTest
 d8 --lib "$sdk" --min-api 29 --output "$out" "$out/test.jar" "$std"
 aapt2 link -I "$sdk" --manifest "$probe/AndroidManifest.xml" -o "$out/probe.apk"

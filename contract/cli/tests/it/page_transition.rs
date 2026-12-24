@@ -162,16 +162,19 @@ fn a_return_from_being_put_away_runs_its_task_once_and_a_minimize_none() {
 #[test]
 fn frozen_bakes_false_and_unknown_page_fields_refuse() {
     let source = "type Page = {\n  frozen: bool,\n}\ncomponent App:\n  resource page = exactPage() as shape Page\n  view:\n    text `${page.frozen}`\n";
-    let plan = contract::bake(contract::compile(source).unwrap(), NoData).unwrap();
-    assert_eq!(
-        Value::from_bytes(plan.bytes(plan.resources[0].initial)).unwrap(),
-        Value::record(vec![Value::Bool(false)])
-    );
+    for field in ["frozen", "pictureInPictureEnabled"] {
+        let page = source.replace("frozen", field);
+        let plan = contract::bake(contract::compile(&page).unwrap(), NoData).unwrap();
+        assert_eq!(
+            Value::from_bytes(plan.bytes(plan.resources[0].initial)).unwrap(),
+            Value::record(vec![Value::Bool(false)])
+        );
+    }
     let platform = source
         .replace("bool", "string")
         .replace("frozen", "platform");
     contract::compile(&platform).unwrap();
-    for field in ["unknown", "frozen"] {
+    for field in ["unknown", "frozen", "pictureInPictureEnabled"] {
         let bad = source.replace("bool", "string").replace("frozen", field);
         let error = contract::compile(&bad).unwrap_err();
         assert_eq!((error.id.as_str(), error.span.line), ("bake-page-field", 5));

@@ -9,6 +9,7 @@ mod hatches;
 mod ibex_app_calls;
 mod layout_env_1245;
 mod local_modules;
+mod locale;
 mod motion_press_keyframes;
 mod multi_window_1212;
 mod native_views;

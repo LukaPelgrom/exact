@@ -178,6 +178,10 @@ fn decode_reply(
                         format!("record({value},[])")
                     });
                 }
+                let input = value;
+                let has_defaults = row.fields.iter().any(|id| plan.default_for(id).is_some());
+                let value = if has_defaults { "v" } else { input };
+                let mut defaults = String::new();
                 let fields = row
                     .fields
                     .iter()
@@ -186,18 +190,25 @@ fn decode_reply(
                         let field = path.map(|path| format!("{path}.{}", plan.str(f.name)));
                         let name = quote(plan.str(f.name));
                         let decode = child(f.ty, "v", field.as_deref())?;
+                        let param = if let Some(row) = plan.default_for(id) {
+                            let literal = plan.default_value(row).ok_or("invalid field default")?;
+                            defaults.push_str(&format!("[{name}]:undefined,"));
+                            format!("(v={})", self::value(&literal)?)
+                        } else {
+                            "v".into()
+                        };
                         Ok(if strict {
                             let optional = plan.type_(f.ty).kind == TypeKind::Option;
-                            format!("[{name},v=>{decode},{optional}]")
+                            format!("[{name},{param}=>{decode},{optional}]")
                         } else if structured {
-                            format!("field({value},{name},v=>{decode})")
+                            format!("field({value},{name},{param}=>{decode})")
                         } else {
-                            format!("[{name},v=>{decode}]")
+                            format!("[{name},{param}=>{decode}]")
                         })
                     })
                     .collect::<Checked<Vec<_>>>()?
                     .join(",");
-                if page {
+                let record = if page {
                     format!("(charge({}),$record({value},[{fields}]))", row.fields.len)
                 } else if strict {
                     format!("$record({value},[{fields}])")
@@ -205,6 +216,18 @@ fn decode_reply(
                     format!("[{fields}]")
                 } else {
                     format!("record({value},[{fields}])")
+                };
+                if !has_defaults {
+                    record
+                } else {
+                    // Forward reads to the reply as each field is decoded. An omitted
+                    // field passes undefined to the default parameter above.
+                    let names = crate::resource::comma(
+                        row.fields
+                            .iter()
+                            .map(|id| quote(plan.str(plan.field(id).name))),
+                    );
+                    format!("((o,v)=>{{if(o&&typeof o==='object'&&!Array.isArray(o)){{for(const n of [{names}])if(Object.hasOwn(o,n))Object.defineProperty(v,n,{{get:()=>o[n]}})}}else v=o;return {record}}})({input},{{{defaults}}})")
                 }
             }
             Form::Refused(why) => return Err(why.into()),
@@ -594,7 +617,7 @@ pub(crate) fn wire(
     let operations = graphql(plan).map(quote).collect::<Vec<_>>();
     if !operations.is_empty() {
         // GraphQL can report errors with status 200. The runner uses the first one.
-        let decode = "try{return {value:row.decode(";
+        let decode = "try{return {value:";
         let codes = exact_data_seam::fetch_template::GRAPHQL_REASON_KEYS
             .map(|key| format!("own(ext,{})", quote(key)))
             .join(",");

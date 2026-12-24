@@ -21,9 +21,9 @@ use std::mem::take;
 /// The cells, and the tables that find them: each slot of the open-addressed
 /// one holds a key and its cell's place, and it is at most half full.
 #[derive(Clone, Debug, Default)]
-pub(crate) struct Cells {
+pub(crate) struct Cells<T = Members> {
     slots: Vec<(Key, u32)>,
-    held: Vec<(Key, Members)>,
+    held: Vec<(Key, T)>,
     /// The places of cells taken out, which the next cells made take; a cell
     /// kept is never moved, so no table's place of it changes.
     free: Vec<u32>,
@@ -98,19 +98,30 @@ fn home(key: &Key, mask: usize) -> usize {
     (h ^ h >> 32) as usize & mask
 }
 
-impl Cells {
+/// Only the entity grid can leave a vacant slot after a removal.
+pub(crate) trait Occupied {
+    fn occupied(&self) -> bool;
+}
+
+impl Occupied for Members {
+    fn occupied(&self) -> bool {
+        self.len() > 0
+    }
+}
+
+impl<T: Occupied> Cells<T> {
     pub fn len(&self) -> usize {
         self.held.len() - self.free.len()
     }
 
     /// Every cell, in the order they are kept.
-    pub fn iter(&self) -> impl Iterator<Item = &(Key, Members)> {
+    pub fn iter(&self) -> impl Iterator<Item = &(Key, T)> {
         self.live().map(|(_, cell)| cell)
     }
 
     /// Every cell, with its place.
-    fn live(&self) -> impl Iterator<Item = (usize, &(Key, Members))> {
-        self.held.iter().enumerate().filter(|(_, c)| c.1.len() > 0)
+    fn live(&self) -> impl Iterator<Item = (usize, &(Key, T))> {
+        self.held.iter().enumerate().filter(|(_, c)| c.1.occupied())
     }
 
     /// The slot that holds a key, or the empty one its probe ends at.
@@ -134,13 +145,15 @@ impl Cells {
     }
 
     /// A key's cell.
-    pub fn get(&self, key: &Key) -> Option<&Members> {
+    #[inline(always)]
+    pub fn get(&self, key: &Key) -> Option<&T> {
         self.place(key).map(|p| &self.held[p].1)
     }
 
     /// A key's cell, made empty when `make` and there is none; and whether it
     /// was made.
-    pub fn get_mut(&mut self, key: Key, make: impl FnOnce() -> Members) -> (&mut Members, bool) {
+    #[inline(always)]
+    pub fn get_mut(&mut self, key: Key, make: impl FnOnce() -> T) -> (&mut T, bool) {
         if self.slots.len() < 2 * (self.len() + 1) {
             self.grow();
         }
@@ -160,6 +173,32 @@ impl Cells {
         (&mut self.held[self.slots[at].1 as usize].1, !found)
     }
 
+    /// A key's slot in the dense table, to write, if the table covers it.
+    fn dense_mut(&mut self, key: &Key) -> Option<&mut Slot> {
+        let d = self.dense.as_mut()?;
+        let at = d.at(key)?;
+        Some(&mut d.slots[at])
+    }
+
+    /// Doubles the table, and places every key again.
+    #[inline(always)]
+    fn grow(&mut self) {
+        let size = (self.slots.len() * 2).max(16);
+        self.slots = vec![([0; 3], EMPTY); size];
+        for (place, (key, cell)) in self.held.iter().enumerate() {
+            if !cell.occupied() {
+                continue;
+            }
+            let mut at = home(key, size - 1);
+            while self.slots[at].1 != EMPTY {
+                at = (at + 1) & (size - 1);
+            }
+            self.slots[at] = (*key, place as u32);
+        }
+    }
+}
+
+impl Cells {
     /// Writes the union of a key's cell's masks into its dense slot, after an
     /// edit that made or took a run.
     pub fn touch(&mut self, key: &Key) {
@@ -167,13 +206,6 @@ impl Cells {
         if let Some(at) = d.at(key) {
             d.slots[at].layers = self.held[d.slots[at].place as usize].1.layers();
         }
-    }
-
-    /// A key's slot in the dense table, to write, if the table covers it.
-    fn dense_mut(&mut self, key: &Key) -> Option<&mut Slot> {
-        let d = self.dense.as_mut()?;
-        let at = d.at(key)?;
-        Some(&mut d.slots[at])
     }
 
     /// A key's slot in the dense table, if the table covers it.
@@ -320,22 +352,6 @@ impl Cells {
         self.slots[at].1 = EMPTY;
         if let Some(slot) = self.dense_mut(&key) {
             *slot = NONE;
-        }
-    }
-
-    /// Doubles the table, and places every key again.
-    fn grow(&mut self) {
-        let size = (self.slots.len() * 2).max(16);
-        self.slots = vec![([0; 3], EMPTY); size];
-        for (place, (key, cell)) in self.held.iter().enumerate() {
-            if cell.len() == 0 {
-                continue;
-            }
-            let mut at = home(key, size - 1);
-            while self.slots[at].1 != EMPTY {
-                at = (at + 1) & (size - 1);
-            }
-            self.slots[at] = (*key, place as u32);
         }
     }
 

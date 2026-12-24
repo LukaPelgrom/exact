@@ -1,7 +1,7 @@
 check = "cargo test -p exact-toolchain"
-measured_ms = 615
-budget_ms = 1300
-readings_ms = [592, 583, 580, 615, 589]
+measured_ms = 3429
+budget_ms = 6900
+readings_ms = [3429, 2201, 2181, 2008, 2428]
 
 gate = true
 

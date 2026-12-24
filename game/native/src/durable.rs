@@ -59,18 +59,18 @@ impl Writer {
         }
     }
 
-    fn stopped(&self, _step: Step) -> Result<(), Refusal> {
+    fn stopped(&self, _step: Step) -> io::Result<()> {
         #[cfg(debug_assertions)]
         if self.stop == Some(_step) {
-            return Err(Refusal::Fault);
+            return Err(io::Error::other(Refusal::Fault));
         }
         Ok(())
     }
 
-    fn full(&self, _step: Step, _size: usize) -> Result<(), Refusal> {
+    fn full(&self, _step: Step) -> io::Result<()> {
         #[cfg(debug_assertions)]
         if self.seed == Some(DirectorySeed::FullAt(_step)) {
-            return Err(Refusal::Quota { size: _size });
+            return Err(io::ErrorKind::StorageFull.into());
         }
         Ok(())
     }
@@ -80,15 +80,15 @@ impl Writer {
         self.steps.push(_step);
     }
 
-    fn sync_dir(&self, path: &Path, size: usize) -> Result<(), Refusal> {
+    fn sync_dir(&self, path: &Path) -> io::Result<()> {
         #[cfg(debug_assertions)]
         if matches!(
             self.seed,
             Some(DirectorySeed::DirectoryOpenFails | DirectorySeed::DirectoryOpenFailureReturned)
         ) {
-            return Err(Refusal::Unavailable);
+            return Err(io::ErrorKind::PermissionDenied.into());
         }
-        sync_directory(path).map_err(|e| refused(e, size))
+        sync_directory(path)
     }
 
     pub(crate) fn replace(
@@ -96,22 +96,18 @@ impl Writer {
         path: &Path,
         bytes: &[u8],
         mut through: impl FnMut(Step),
-    ) -> Result<(), Refusal> {
+    ) -> io::Result<()> {
         let parent = path
             .parent()
             .filter(|parent| !parent.as_os_str().is_empty())
             .unwrap_or_else(|| Path::new("."));
         through(Step::TemporaryWrite);
         self.stopped(Step::TemporaryWrite)?;
-        self.full(Step::TemporaryWrite, bytes.len())?;
+        self.full(Step::TemporaryWrite)?;
         #[cfg(debug_assertions)]
         if self.seed == Some(DirectorySeed::WriteInPlace) {
-            let mut file = OpenOptions::new()
-                .write(true)
-                .open(path)
-                .map_err(|e| refused(e, bytes.len()))?;
-            file.write_all(&bytes[..bytes.len() / 2])
-                .map_err(|e| refused(e, bytes.len()))?;
+            let mut file = OpenOptions::new().write(true).open(path)?;
+            file.write_all(&bytes[..bytes.len() / 2])?;
             through(Step::FileFlush);
             return self.stopped(Step::FileFlush);
         }
@@ -128,12 +124,13 @@ impl Writer {
                     break;
                 }
                 Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
-                Err(error) => return Err(refused(error, bytes.len())),
+                Err(error) => return Err(error),
             }
         }
-        let (temporary, mut file) = temporary.ok_or(Refusal::Unavailable)?;
-        let result = (|| {
-            file.write_all(bytes).map_err(|e| refused(e, bytes.len()))?;
+        let (temporary, mut file) =
+            temporary.ok_or_else(|| io::Error::other("no temporary name is free"))?;
+        let result: io::Result<()> = (|| {
+            file.write_all(bytes)?;
             self.record(Step::TemporaryWrite);
             #[cfg(debug_assertions)]
             if self.seed == Some(DirectorySeed::DoneAtWrite) {
@@ -141,19 +138,19 @@ impl Writer {
             }
             through(Step::FileFlush);
             self.stopped(Step::FileFlush)?;
-            self.full(Step::FileFlush, bytes.len())?;
-            file.sync_all().map_err(|e| refused(e, bytes.len()))?;
+            self.full(Step::FileFlush)?;
+            file.sync_all()?;
             self.record(Step::FileFlush);
             through(Step::Rename);
             self.stopped(Step::Rename)?;
-            self.full(Step::Rename, bytes.len())?;
-            fs::rename(&temporary, path).map_err(|e| refused(e, bytes.len()))?;
+            self.full(Step::Rename)?;
+            fs::rename(&temporary, path)?;
             self.record(Step::Rename);
             through(Step::DirectoryFlush);
             self.stopped(Step::DirectoryFlush)?;
             let synced = self
-                .full(Step::DirectoryFlush, bytes.len())
-                .and_then(|()| self.sync_dir(parent, bytes.len()));
+                .full(Step::DirectoryFlush)
+                .and_then(|()| self.sync_dir(parent));
             if synced.is_ok() {
                 self.record(Step::DirectoryFlush);
             }
@@ -163,7 +160,8 @@ impl Writer {
             }
             Ok(())
         })();
-        if result.is_err() && result != Err(Refusal::Fault) {
+        // An injected stop leaves the file, as a crash does.
+        if result.as_ref().is_err_and(|e| !injected_stop(e)) {
             let _ = fs::remove_file(temporary);
         }
         result
@@ -246,7 +244,10 @@ impl DirectoryStore {
             writer,
         };
         if removed {
-            store.writer.sync_dir(&store.dir, 0)?;
+            store
+                .writer
+                .sync_dir(&store.dir)
+                .map_err(|e| refused(e, 0))?;
         }
         if _seed != Some(DirectorySeed::CleanupUnlocked) {
             store.lock.unlock().map_err(|e| refused(e, 0))?;
@@ -310,14 +311,9 @@ impl DirectoryStore {
         self.lock.lock().map_err(|e| refused(e, bytes.len()))?;
         let path = self.path(name);
         let written = self.writer.replace(&path, bytes, through);
-        let unlocked = self.lock.unlock().map_err(|e| refused(e, bytes.len()));
-        match written {
-            Ok(()) => Ok(()),
-            Err(error) => {
-                let _ = unlocked;
-                Err(error)
-            }
-        }
+        // Unlocking cannot undo a committed rename.
+        let _ = self.lock.unlock();
+        written.map_err(|error| refused(error, bytes.len()))
     }
 }
 
@@ -339,21 +335,19 @@ impl Store for DirectoryStore {
         exact_game_durable::valid_name(name)?;
         self.lock.lock().map_err(|e| refused(e, 0))?;
         let removed = match fs::remove_file(self.path(name)) {
-            Ok(()) => self
-                .writer
-                .sync_dir(&self.dir, 0)
-                .map(|()| self.writer.record(Step::DirectoryFlush)),
+            Ok(()) => Ok(()),
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
                 #[cfg(debug_assertions)]
                 if self.seed == Some(DirectorySeed::SkipMissingDropFlush) {
                     return self.lock.unlock().map_err(|e| refused(e, 0));
                 }
-                self.writer
-                    .sync_dir(&self.dir, 0)
-                    .map(|()| self.writer.record(Step::DirectoryFlush))
+                Ok(())
             }
-            Err(error) => Err(refused(error, 0)),
-        };
+            Err(error) => Err(error),
+        }
+        .and_then(|()| self.writer.sync_dir(&self.dir))
+        .map(|()| self.writer.record(Step::DirectoryFlush))
+        .map_err(|e| refused(e, 0));
         let unlocked = self.lock.unlock().map_err(|e| refused(e, 0));
         removed.and(unlocked)
     }
@@ -426,16 +420,22 @@ fn create_durable(
     }
     let mut path = dir;
     while let Some(parent) = path.parent() {
-        writer.sync_dir(parent, 0)?;
+        writer.sync_dir(parent).map_err(|e| refused(e, 0))?;
         writer.record(Step::ParentDirectoryFlush);
         path = parent;
     }
     Ok(())
 }
 
+fn injected_stop(error: &io::Error) -> bool {
+    cfg!(debug_assertions)
+        && error.get_ref().and_then(|e| e.downcast_ref()) == Some(&Refusal::Fault)
+}
+
 fn refused(error: io::Error, size: usize) -> Refusal {
-    match error.raw_os_error() {
-        Some(28 | 69 | 122) => Refusal::Quota { size },
+    match error.kind() {
+        io::ErrorKind::StorageFull | io::ErrorKind::QuotaExceeded => Refusal::Quota { size },
+        _ if injected_stop(&error) => Refusal::Fault,
         _ => Refusal::Unavailable,
     }
 }

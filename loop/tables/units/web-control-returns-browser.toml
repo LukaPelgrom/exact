@@ -1,0 +1,18 @@
+prepare = "bun install --frozen-lockfile"
+tool_build = "cargo build --locked -p exact-cli --bin exact"
+check = "bun test web/tests/control-returns-browser.test.mjs"
+
+builds = "The tests use the CLI to publish the fixtures and every app in the inventory."
+
+exclusive = ["browser", "build-directory", "bun-install"]
+
+gate = false
+daily = true
+platform = "macos"
+hourly_seconds = 150.0
+
+paths = ["web", "apps", "contract", "cli", "kernel", "tools/browser", "package.json", "bun.lock"]
+
+requires = ["command -v bun"]
+
+reason = "Text fields, selects and ranges keep, deliver or drop an edit as the control session specifies, through composition, removal, route changes and history returns in Chromium, in both publication modes. Composition, overwritten drafts and context menus also run in Firefox and WebKit."

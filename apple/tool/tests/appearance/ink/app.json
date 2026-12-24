@@ -1,0 +1,5 @@
+{
+  "app": { "name": "Ink", "id": "org.exact.ink" },
+  "orientation": "any",
+  "modules": ["ink-canvas"]
+}

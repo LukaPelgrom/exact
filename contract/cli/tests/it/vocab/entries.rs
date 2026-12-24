@@ -44,7 +44,7 @@ fn screen_lock_help_reports_the_engine_admission_in_both_formats() {
 }
 
 #[test]
-fn markdown_atom_help_matches_host_admission() {
+fn atom_help_names_the_web_field_and_its_native_boundary() {
     use exact_core_plan::{AdmissionHost, StyleColumn};
 
     let text = stdout(&vocab(&["atoms", "atomFaces"]));
@@ -68,18 +68,19 @@ component App:
     ] {
         let links = exact_core_link::dynamic_images(column);
         let missing = |plan| links.admit_on(host, plan, |_, _| {}).unwrap().missing;
-        assert_eq!(
-            help.contains("No host accepts `atomFaces`"),
-            missing(&faces).contains_key("prop.atomFaces"),
-            "{name}: {help}"
-        );
-        assert_eq!(
-            help.contains("iOS, macOS and Android accept `atoms`"),
-            missing(&atoms).is_empty(),
-            "{name}: {help}"
-        );
+        // A carried string alone cannot draw a pill. Host admission must
+        // reject the field even when the underlying engine can store it.
+        assert!(missing(&atoms).is_empty(), "{name}");
+        assert!(missing(&faces).contains_key("prop.atomFaces"), "{name}");
     }
-    assert!(help.contains("without pills"), "{help}");
+    for word in [
+        "web `textarea`",
+        "role=\"none\"",
+        "Native targets refuse",
+        "trailing whitespace",
+    ] {
+        assert!(help.contains(word), "{help}");
+    }
 }
 
 #[test]

@@ -19,6 +19,14 @@ pub use decode::{
     from_json_text, reply_from_json_slice, reply_from_json_text, reply_reusing, Reply, Rows,
 };
 
+/// The encoded answer and, for a collection number, its exact decimal spelling.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg(exact_field_defaults)]
+pub struct DefaultValue {
+    bytes: Vec<u8>,
+    number: Option<Box<str>>,
+}
+
 /// A record's declared fields, shared across repeated plan references.
 #[derive(Debug, Clone)]
 pub struct RecordFields(Arc<[(String, Shape)]>);
@@ -79,6 +87,8 @@ fn shape_eq(a: &Shape, b: &Shape, seen: &mut HashSet<(usize, usize)>) -> bool {
             }
             eq
         }
+        #[cfg(exact_field_defaults)]
+        (Shape::Default(x, dx), Shape::Default(y, dy)) => dx == dy && shape_eq(x, y, seen),
         _ => false,
     }
 }
@@ -144,6 +154,9 @@ pub enum Shape {
     List(Arc<Shape>),
     /// A record: named fields in declared order.
     Record(RecordFields),
+    /// A record field with a declared literal default.
+    #[cfg(exact_field_defaults)]
+    Default(Arc<Shape>, Arc<DefaultValue>),
 }
 
 impl PartialEq for Shape {
@@ -161,6 +174,8 @@ impl PartialEq for Shape {
                 shape_eq(x, y, &mut seen)
             }
             (Shape::Record(x), Shape::Record(y)) => x == y,
+            #[cfg(exact_field_defaults)]
+            (Shape::Default(x, dx), Shape::Default(y, dy)) => dx == dy && x == y,
             _ => false,
         }
     }
@@ -256,7 +271,29 @@ impl<'a> PlanShapes<'a> {
                         let name = self.plan.strings.get(f.name.0 as usize).ok_or_else(|| {
                             "a record's field name runs past the string table".to_string()
                         })?;
-                        fields.push((name.to_string(), (*field_shape).clone()));
+                        #[cfg(exact_field_defaults)]
+                        let id = exact_plan::FieldsId((start + fields.len()) as u32);
+                        #[cfg(exact_field_defaults)]
+                        let shape = if let Some(default) = self.plan.default_for(id) {
+                            let value = self
+                                .plan
+                                .default_value(default)
+                                .ok_or_else(|| "invalid field default".to_string())?;
+                            let number = (default.kind == TypeKind::Number)
+                                .then(|| self.plan.str(default.literal).into());
+                            Shape::Default(
+                                field_shape,
+                                Arc::new(DefaultValue {
+                                    bytes: value.to_bytes(),
+                                    number,
+                                }),
+                            )
+                        } else {
+                            (*field_shape).clone()
+                        };
+                        #[cfg(not(exact_field_defaults))]
+                        let shape = (*field_shape).clone();
+                        fields.push((name.to_string(), shape));
                     }
                     Ok((Shape::Record(RecordFields::from(fields)), max_child_depth))
                 })
@@ -291,6 +328,54 @@ impl Shape {
     /// Wrap a record shape from declared `(name, shape)` pairs.
     pub fn record(fields: impl Into<Vec<(String, Shape)>>) -> Shape {
         Shape::Record(RecordFields::new(fields))
+    }
+
+    /// Unwrap a field's default wrapper to its underlying shape.
+    #[inline]
+    pub fn without_default(&self) -> &Shape {
+        #[cfg(exact_field_defaults)]
+        if let Shape::Default(inner, _) = self {
+            return inner.without_default();
+        }
+        self
+    }
+
+    /// Whether this field has a declared literal default.
+    #[inline]
+    pub fn has_default(&self) -> bool {
+        self.default_bytes().is_some()
+    }
+
+    /// The field’s declared literal, if any.
+    #[inline]
+    pub fn default_value(&self) -> Option<Value> {
+        Value::from_bytes(self.default_bytes()?).ok()
+    }
+
+    /// Bound collection decoders pass number tokens to the store before conversion.
+    pub fn spelled_default(&self) -> Option<Value> {
+        #[cfg(exact_field_defaults)]
+        if let Shape::Default(inner, value) = self {
+            if let Some(text) = &value.number {
+                let number = Value::str(text);
+                return Some(if matches!(inner.as_ref(), Shape::Option(_)) {
+                    Value::some(number)
+                } else {
+                    number
+                });
+            }
+        }
+        self.default_value()
+    }
+
+    /// Canonical bytes of the validated literal, if any.
+    #[inline]
+    pub fn default_bytes(&self) -> Option<&[u8]> {
+        #[cfg(exact_field_defaults)]
+        if let Shape::Default(_, default) = self {
+            return Some(&default.bytes);
+        }
+        None
     }
 }
 
@@ -381,6 +466,7 @@ impl Tree for serde_json::Value {
 }
 
 fn decode_tree<T: Tree>(j: &T, shape: &Shape, project: bool) -> Result<Value, String> {
+    let shape = shape.without_default();
     Ok(match (shape, j.kind()) {
         (Shape::Number, Kind::Number(n)) => {
             let n = n.ok_or("a number out of range")?;
@@ -402,15 +488,22 @@ fn decode_tree<T: Tree>(j: &T, shape: &Shape, project: bool) -> Result<Value, St
         ),
         (Shape::Record(fields), Kind::Object) => {
             let mut values = Vec::with_capacity(fields.len());
+            let mut omitted = 0usize;
             for (name, shape) in fields {
                 let v = match (j.member(name), shape) {
                     (Some(v), _) => decode_tree(v, shape, project),
+                    (None, _) if shape.has_default() => {
+                        omitted += 1;
+                        shape
+                            .default_value()
+                            .ok_or_else(|| "invalid field default".into())
+                    }
                     (None, Shape::Option(_)) if project => Ok(Value::Option(None)),
                     (None, _) => return Err(format!("field `{name}` is missing")),
                 };
                 values.push(v.map_err(|e| format!("field `{name}`: {e}"))?);
             }
-            if !project && j.members() != fields.len() {
+            if !project && j.members() != fields.len() - omitted {
                 let extra = j
                     .first_key(&|k| fields.iter().any(|(n, _)| n == k))
                     .unwrap_or_default();
@@ -444,5 +537,7 @@ fn describe(shape: &Shape) -> String {
         Shape::Option(inner) => format!("null or {}", describe(inner)),
         Shape::List(_) => "an array".into(),
         Shape::Record(_) => "an object".into(),
+        #[cfg(exact_field_defaults)]
+        Shape::Default(inner, _) => describe(inner),
     }
 }

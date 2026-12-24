@@ -9,8 +9,9 @@
 
 | Id | Statement | Check | Status |
 |---|---|---|---|
-| `1060/single-locale-manifest` | Supported locales are declared once in `app.json` (`locales`); native builds derive bundle localizations, `supportsRtl`, and Android locale config from that declaration, and single-locale apps ship zero locale tables (`P9`). | `cargo test -p exact-plan --lib i18n::tests::` | holds |
+| `1060/single-locale-manifest` | Supported locales are declared once in `app.json` (`locales`); native builds derive bundle localizations, `supportsRtl`, and Android locale config from that declaration, and single-locale apps ship zero locale tables (`P9`). | — | unmeasured |
 | `1060/core-locale` | Initializers read the launch table, and each accepted place change updates live translations and the resolved locale together (§2). | `cargo test -p exact-core-plan --test localized` | holds |
+| `1060/session-language` | The session settles the catalog, format tag and resolved time locale together, or keeps the previous choice if the action fails (§2). | `cargo test -p exact-core-engine --test all locale::` | holds |
 | `1060/compile-time-catalog-audit` | One JSON catalog per locale backs `t("key", name=value)` and is checked at compile time for missing keys, unused keys, placeholder mismatches, and untranslated accessibility labels. | `cargo test -p exact-plan --lib i18n::tests::catalog_audit_catches_missing_unused_mismatch_and_untranslated_ax_labels` | holds |
 | `1060/pre-pixel-plural-select` | Plural and select messages compile at build time into deterministic CLDR-backed match tables evaluated in Rust with zero JS before first pixel. | `cargo test -p exact-plan --lib i18n::tests::mf2_match_plural_compiles_and_evaluates_english_japanese_and_arabic` | holds |
 | `1060/pseudo-locale-verify` | Pseudo-localization applies deterministic 35% text expansion and framing while preserving interpolation placeholders strictly under `exact verify --pseudo-locale`. | `cargo test -p exact-plan --lib i18n::tests::pseudo_localize_expands_text_and_preserves_placeholders` | holds |
@@ -23,7 +24,9 @@ All catalog verification and plural/select rule compilation happen at build time
 
 ## 1. One locale manifest declaration (`app.json`)
 
-Supported locales are declared once in `app.json` under `"locales"` (`LLP 1198` D4), with the first entry naming the base fallback locale (for example, `["en", "ja", "ar"]`):
+The beta compiler discovers the available tables from `strings/<locale>.json`. The base table is `en` unless `strings.base` in `app.json` names another. The manifest checker rejects the top-level `locales` key.
+
+The 1.0 design declares supported locales once in `app.json` under `"locales"` (`LLP 1198` D4), with the first entry naming the base fallback locale (for example, `["en", "ja", "ar"]`):
 
 - **iOS and macOS:** The build derives `CFBundleLocalizations`, `CFBundleDevelopmentRegion`, and `.lproj` bundle directories from `app.json`'s `locales` so system-drawn alerts, pickers, and layout direction match app text.
 - **Android:** The build emits `android:supportsRtl="true"` when any declared locale is RTL and generates Android `localeConfig` entries from `app.json`'s `locales`.
@@ -36,7 +39,10 @@ When `strings/en.json` is the only catalog, Contract checks the key, decodes mes
 
 - **Session preference:** The active locale is a session preference initialized from OS or browser locale settings using RFC 4647 longest-prefix lookup against the declared `locales`, overridable at runtime by user preference.
 - **Core sessions** resolve the display locale before the first slot initializer. Without a place they use the base table. A place change updates live `t` calls and `exactTime().resolvedLocale` in one turn. Values already stored by initializers keep their original text. Apple and Android select the device place sample for runtime text lookups even when no resource reads `exactTime()`.
+- **AppKit sessions** take the first preferred language and the regional hour cycle separately. Standalone windows and local collections validate both tags before applying either. If one fails, both settings come from the Core Foundation locale. `setLocale(tag)` selects a table for this session. A later system language change leaves the choice in effect. `setLocale("")` returns to the current system language. Both commands update live text, the format tag and `exactTime().resolvedLocale` on commit. AppKit keeps control of window direction.
 - **Web static URL projection (`LLP 1172.007`):** On Web, per-locale static URL prefixes (such as `/ar/...` or `/ja/...`) project onto the active-locale session preference during static HTML generation and navigation so SEO indexing and zero-script first paints work cleanly while native deep links remain portable across locales.
+
+The plain Core product accepts only the empty format tag. Run `RUSTFLAGS="--cfg exact_core_product --cfg exact_android_placement" cargo test -p exact-core-eval --test format_locales clock_uses_only_the_linked_formats` to check the compiled clock against a plan with a German table. The placement flag lets the test compiler check Android targets.
 
 ## 3. JSON catalogs and compile-time checks
 

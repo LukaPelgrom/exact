@@ -6,8 +6,8 @@
 
 use super::*;
 
-/// Worlds, rounds of change in each, and requests of each of five kinds a round:
-/// 20 worlds of 5 rounds of 5 kinds of 20 requests make 10,000.
+/// Worlds, rounds of change in each, and requests of each of six kinds a round:
+/// 20 worlds of 5 rounds of 6 kinds of 20 requests make 12,000.
 const WORLDS: u64 = 20;
 const ROUNDS: u32 = 5;
 const EACH: u32 = 20;
@@ -42,6 +42,8 @@ fn answers(seeds: &[Seed]) -> Result<u32, String> {
 /// One round's requests, each compared with the brute scan.
 fn ask(w: &mut World, rng: &mut Rng, flat: bool, at: &str) -> Result<u32, String> {
     let all = boxes(w);
+    let bounds: Vec<_> = all.iter().map(|(_, b, _)| *b).collect();
+    let level = spatial::StaticGrid::<Two>::new(&bounds);
     let mut asked = 0;
     for _ in 0..EACH {
         let f = filter(w, rng);
@@ -72,6 +74,13 @@ fn ask(w: &mut World, rng: &mut Rng, flat: bool, at: &str) -> Result<u32, String
         } else {
             q
         };
+        let mut offsets = Vec::new();
+        level.query(q, |i| offsets.push(i));
+        let scan = (0..bounds.len()).filter(|&i| bounds[i].intersects(&q));
+        ensure!(
+            offsets.iter().copied().eq(scan),
+            "static query {q:?} {at}: offsets {offsets:?} differ from a scan"
+        );
         let found = spatial::of(w).in_box(q.min, q.max, f.filter);
         let brute = brute_in_box(&all, q, &f);
         ensure!(
@@ -128,7 +137,7 @@ fn ask(w: &mut World, rng: &mut Rng, flat: bool, at: &str) -> Result<u32, String
             "ray_first({o:?}, {d:?}, {max:?}) {at}: the index found {first:?}, a scan {:?}",
             brute.first()
         );
-        asked += 5;
+        asked += 6;
     }
     Ok(asked)
 }
@@ -136,7 +145,7 @@ fn ask(w: &mut World, rng: &mut Rng, flat: bool, at: &str) -> Result<u32, String
 #[test]
 fn every_query_answers_as_a_brute_scan_does() {
     let asked = answers(&[]).unwrap();
-    assert_eq!(asked, 10_000);
+    assert_eq!(asked, 12_000);
 }
 
 #[cfg(debug_assertions)]

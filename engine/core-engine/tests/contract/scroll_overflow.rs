@@ -1,5 +1,56 @@
 use super::{host, received, sample, Engine, Event, Snapshot, Text, Verdict, VIEWPORT};
 
+#[cfg(all(exact_native, not(exact_host_appkit)))]
+#[test]
+fn uikit_scroll_positions_carry_the_requested_axes_and_behavior() {
+    for (behavior, base) in [("auto", 0), ("smooth", 3)] {
+        let source = format!(
+            r#"component App:
+  state offset = 0
+  action next:
+    offset = 60
+  view:
+    column:
+      scroll scrollLeft=offset scroll-behavior="{behavior}" height=40:
+        view width=400
+      scroll scrollTop=offset scroll-behavior="{behavior}" height=40:
+        view height=160
+      scroll scrollLeft=offset scrollTop=offset scroll-behavior="{behavior}" height=40:
+        view width=400 height=160
+      button "Next" press=next
+"#
+        );
+        let plan = contract::compile(&source).unwrap();
+        let mut inputs = host(VIEWPORT);
+        inputs.column = exact_core_plan::StyleColumn::Ios;
+        let mut links = exact_core_link::dynamic(inputs.column);
+        links.native = Some(&exact_core_plan::native_tables::NativeTables::UIKIT_TEST);
+        let mut engine = exact_core_engine::CoreEngine::selected(&plan, 1, inputs, links).unwrap();
+        engine.open("/").unwrap();
+        let mut scene = Snapshot::default();
+        for offset in [0., 60.] {
+            super::present(&mut engine, &mut scene);
+            let children = &scene.item(scene.tables().roots[0]).unwrap().children;
+            for (i, left, top) in [(0, offset, 0.), (1, 0., offset), (2, offset, offset)] {
+                let (row, _) = scene
+                    .row::<exact_scene::ScrollPosition>(children[i])
+                    .unwrap();
+                assert_eq!(
+                    (row.axes, row.left, row.top),
+                    (base + i as u32 + 1, left, top)
+                );
+            }
+            if offset == 0. {
+                assert_eq!(
+                    engine.post(Event::Press { node: children[3] }),
+                    Verdict::Queued
+                );
+                assert_eq!(engine.run(), Verdict::Accepted);
+            }
+        }
+    }
+}
+
 #[test]
 fn zero_list_padding_preserves_row_width_and_scroll_extent_in_a_flex_row() {
     use exact_engine_api::{Cause, ScrollMotion};

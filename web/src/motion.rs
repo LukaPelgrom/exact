@@ -107,6 +107,8 @@ impl Motion {
             "photo",
             motion.photo_geometry,
         );
+        let tiles = motion.reorder && contract::has_mounted_reorder(plan);
+        let module = crate::routes::select_template(&module, "tiles", tiles);
         let module = crate::routes::select_template(&module, "order", motion.reorder);
         let module = crate::routes::select_template(&module, "release", motion.photo_release);
         assets.insert("exact-motion.mjs".into(), module.into_bytes());

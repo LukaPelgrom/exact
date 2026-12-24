@@ -291,6 +291,25 @@ impl Plan {
     }
 
     pub(crate) fn validate_components(&self) -> Result<(), PlanError> {
+        for (i, input) in self.visit_inputs.iter().enumerate() {
+            let owner = self.slot(input.slot).owner;
+            let previous = i.checked_sub(1).map(|j| &self.visit_inputs[j]);
+            if self.router.is_none()
+                || self.resource(input.resource).each.len != 2
+                || owner.is_none()
+                || previous.is_some_and(|p| {
+                    p.resource.0 > input.resource.0
+                        || (p.resource == input.resource
+                            && (p.slot.0 >= input.slot.0 || self.slot(p.slot).owner != owner))
+                })
+            {
+                return Err(PlanError::BadReference {
+                    table: "visit_inputs",
+                    row: i as u32,
+                    field: "slot",
+                });
+            }
+        }
         if self.component_defs.is_empty()
             && self.component_uses.is_empty()
             && self.component_def_frames.is_empty()

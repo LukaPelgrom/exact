@@ -26,7 +26,7 @@ pub(crate) struct ActivationInput {
     unreachable_destructive: BTreeSet<u32>,
     viewport_bake_keys: Vec<(u32, bool)>,
     tx_constant_derives_hash: [u8; 32],
-    flags: [bool; 20],
+    flags: [bool; 21],
 }
 
 /// Complete output written by `resource::script` onto `Page` and `Census`.
@@ -155,6 +155,8 @@ impl ActivationCache {
                 page.cold_control.is_some(),
                 page.initial_read,
                 page.window_baked,
+                // A control writer already removes the script on every document.
+                page.stamp_keys && !crate::projection::nodes::controlled(plan),
                 plan.facts.live_style_choice,
                 plan.facts.live_length,
                 census.row_markup.is_some(),

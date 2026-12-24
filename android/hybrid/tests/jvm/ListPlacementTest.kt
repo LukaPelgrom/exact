@@ -154,6 +154,19 @@ object ListPlacementTest {
             check(reports.single { it.completed }.offset == 600f)
         }
 
+        with(Trace()) {
+            publish()
+            val wheel = CanvasHitResult()
+            scene.holdForWheel(node, ExactCanvasView.SCROLL_AXIS_Y, wheel)
+            for (y in listOf(10f, 20f)) {
+                node.scrollY = y
+                check(scene.placements.move(scene, node, false))
+            }
+            check(reports.none { it.completed }) { "a wheel step fired scrollend" }
+            rest(wheel)
+            check(reports.single { it.completed }.offset == 20f)
+        }
+
         for (renewed in listOf(false, true)) with(Trace()) {
             publish()
             val drag = Any()

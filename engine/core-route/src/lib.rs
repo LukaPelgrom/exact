@@ -538,6 +538,33 @@ impl Routes {
         })
     }
 
+    /// Keep the HTTP status when resolving a declared redirect for a document load.
+    pub fn web_request(&self, raw: &str) -> Result<(String, Option<u16>), loc::Refusal> {
+        self.with_declared(None, true, |(r, p, q, t, rd, _)| {
+            let url = loc::web_entry_query(raw, |name| q.contains(&name))?;
+            let canonical = loc::canonical_resolved(r, p, q, t, rd, false, Some(&url))?;
+            if !rd.is_empty() {
+                let redirect = self.rewrite_redirect(raw)?;
+                // A target outside its pages= set falls back to the original URL with notfound.
+                if redirect.1.is_some() && self.table.matches_pattern_index(&redirect.0).is_some() {
+                    // Location also forwards the external parameters filtered out above.
+                    loc::split_query(raw)?;
+                    return Ok(redirect);
+                }
+            }
+            Ok((canonical, None))
+        })
+    }
+
+    fn rewrite_redirect(&self, raw: &str) -> Result<(String, Option<u16>), loc::Refusal> {
+        self.with_redirects(|rules| {
+            loc::RedirectTable::rewrite(rules, raw, |name| {
+                let i = self.table.index_named(name).ok_or_else(loc::undeclared)?;
+                Ok(self.table.routes[i].pattern.as_str())
+            })
+        })
+    }
+
     fn fast_chain<'a>(&self, raw: &'a str) -> Option<(Cow<'a, str>, [usize; 16], usize)> {
         if raw.contains("_context") || raw.contains("_outlet.") {
             return None;
@@ -556,14 +583,7 @@ impl Routes {
             Some(idx) => (Cow::Borrowed(raw), idx),
             None if no_rd => return None,
             None => {
-                let (out, _) = self
-                    .with_redirects(|rules| {
-                        loc::RedirectTable::rewrite(rules, raw, |name| {
-                            let i = self.table.index_named(name).ok_or_else(loc::undeclared)?;
-                            Ok(self.table.routes[i].pattern.as_str())
-                        })
-                    })
-                    .ok()?;
+                let (out, _) = self.rewrite_redirect(raw).ok()?;
                 let idx = match_url(&out)?;
                 (Cow::Owned(out), idx)
             }
@@ -1023,7 +1043,8 @@ fn tab_fields(value: &Value) -> Option<(&str, &[Value])> {
     };
     Some((name.as_str()?, stack))
 }
-fn visit_id(value: &Value) -> Option<u64> {
+/// The stable visit key of a routed entry.
+pub fn visit_id(value: &Value) -> Option<u64> {
     fields(value)?.first().and_then(integer)
 }
 fn fields(value: &Value) -> Option<&[Value]> {

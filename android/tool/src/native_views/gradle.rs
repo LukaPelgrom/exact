@@ -81,7 +81,9 @@ gradle.projectsEvaluated {
             visit = { node, route ->
                 node.dependencies.each { dep ->
                     if (dep instanceof ResolvedDependencyResult && !dep.constraint && !routes.containsKey(dep.selected.id)) {
-                        def next = route + [dep.requested.displayName]
+                        def request = dep.requested.displayName
+                        def selected = dep.selected.id.displayName
+                        def next = route + [request == selected ? request : "$request (selected $selected)"]
                         routes[dep.selected.id] = next.join(' -> ')
                         visit(dep.selected, next)
                     }
@@ -95,7 +97,7 @@ gradle.projectsEvaluated {
                 }
                 [module: id.group + ':' + id.module, version: id.version,
                  via: routes[id] ?: id.displayName, file: artifact.file.path]
-            }
+            }.sort { a, b -> a.module <=> b.module ?: a.file <=> b.file }
             def files = product.get().outputs.files.files.findAll {
                 it.name.endsWith(android ? '.aar' : '.jar')
             }

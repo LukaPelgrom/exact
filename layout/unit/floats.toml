@@ -371,6 +371,11 @@ reason = "The flex factors are tested against zero and one to find the one growi
 "content_height" = "comparison 2, constant 2, field 2"
 "lays_out_once" = "comparison 1, constant 1, field 1"
 
+["layout/flex/src/simple_inline/patch.rs"]
+class = "distribution"
+reason = "An edited column of given height keeps its earlier layout only if no item grows and none shrinks, so the flex factors are tested against zero; no share is computed from a float."
+"lines_overflow" = "comparison 2, constant 2, field 2"
+
 ["layout/flex/src/simple_inline/record.rs"]
 class = "distribution"
 reason = "An item's grow factor is tested against zero to decide what the parent read of it."

@@ -526,6 +526,43 @@ for (const engine of ['chromium','firefox']) for (const mode of ['release','deve
 }
 
 for (const engine of ['chromium','firefox']) for (const mode of ['release','development']) {
+  test([engine,mode,'fixed rows whose action takes two values and has a branch'].join('/'), async () => {
+    const origin=site(published.dirs.get('picks/'+mode)), page=await (await browserFor(engine,'none')).newPage();
+    try {
+      await page.goto(origin.url);
+      const buttons=page.getByRole('button'), picked=page.getByTestId('picked');
+      for (const [i, text] of [[1,'2 row'], [2,'2 row'], [0,'1 row']]) {
+        await buttons.nth(i).click();
+        expect(await picked.textContent()).toBe(text);
+      }
+      expect(await buttons.count()).toBe(3);
+    } finally { await page.context().close().finally(origin.close); }
+  });
+}
+
+for (const engine of ['chromium','firefox']) for (const [mode, seeded] of [['release',false],['development',false],['release',true]]) {
+  test([engine,mode,...(seeded ? ['seed'] : []),'a press before activation keeps the elements of fixed rows'].join('/'), async () => {
+    const adopt='if(r._log?.length)adopt(';
+    const origin=site(published.dirs.get('picks/'+mode),'script',html => {
+      if (!seeded) return html;
+      expect(html.split(adopt).length).toBe(2);
+      return html.replace(adopt,'if(false)adopt(');
+    });
+    const page=await (await browserFor(engine,'none')).newPage();
+    try {
+      await page.goto(origin.url,{waitUntil:'commit'});
+      const button=await page.getByRole('button').nth(1).elementHandle();
+      await button.click();
+      expect(await page.getByTestId('picked').textContent()).toBe('none');
+      origin.release();
+      await page.waitForLoadState();
+      expect(await button.evaluate(node => node.isConnected)).toBe(!seeded);
+      if (!seeded) expect(await page.getByTestId('picked').textContent()).toBe('2 row');
+    } finally { await page.context().close().finally(origin.close); }
+  });
+}
+
+for (const engine of ['chromium','firefox']) for (const mode of ['release','development']) {
   // This fixture also aborts on pagehide in development. The suffix selects the abort in release().
   const reload = mode === 'release' ? 'ask(0,true);' : 'forced.add(0);';
   const afterAbort = mode === 'release' ? '' : '}for(const entry of wanted)';

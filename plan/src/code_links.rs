@@ -10,6 +10,19 @@ pub const fn header(paged: bool) -> &'static str {
     }
 }
 
+/// This decoder selection also links the optional table into the product's plan type.
+pub const FIELD_DEFAULTS: &str = ".with_field_defaults()";
+
+/// Archives select their reader before the product links are available.
+pub const fn archive(paged: bool, defaults: bool) -> &'static str {
+    match (paged, defaults) {
+        (false, false) => "flat",
+        (false, true) => "flat+defaults",
+        (true, false) => "paged",
+        (true, true) => "paged+defaults",
+    }
+}
+
 /// A fixed program can omit the URL binding. A replaceable program keeps it.
 pub const NO_URL: &str = "\n// Ibex prelude without URL\n";
 

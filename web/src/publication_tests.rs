@@ -161,6 +161,74 @@ fn hello_and_notes_build_without_a_runtime_on_path() {
 }
 
 #[test]
+fn an_action_beyond_the_small_script_brings_the_script_with_turns() {
+    let scale = "action pick(n: number, by: number):\n    count = n * by";
+    for (action, button, turns) in [
+        (
+            "action pick(n: number):\n    count = n",
+            "button `${count}` press=pick(2)",
+            false,
+        ),
+        (scale, "button `${count}` press=pick(2, 3)", true),
+        (
+            "action pick:\n    if count < 2:\n      count = count + 1",
+            "button `${count}` press=pick",
+            true,
+        ),
+        // The page leaves out this arm, and the action with it.
+        (
+            scale,
+            "if false:\n        button `${count}` press=pick(2, 3)",
+            false,
+        ),
+    ] {
+        let (_dir, mut request) = crate::regressions_tests::fixture(&format!(
+            r#"component App:
+  state count = 0
+  state width = 100
+  {action}
+  view:
+    column width=width:
+      text "Count"
+      {button}
+"#
+        ));
+        request.development = false;
+        let site = crate::prepare(&request).unwrap();
+        let html = std::str::from_utf8(&site.files["index.html"]).unwrap();
+        assert_eq!(html.contains("function turn("), turns, "{button}");
+    }
+}
+
+#[test]
+fn a_record_change_or_an_event_record_alone_brings_the_script_with_turns() {
+    for app in [
+        r#"type Book = { rating: number }
+component App:
+  state book = Book(rating=1)
+  action rate:
+    book = book with { rating: 5 }
+  view:
+    button `${book.rating}` press=rate
+"#,
+        r#"component App:
+  state x = 0
+  action open(event: PointerEvent):
+    x = event.offsetX
+  view:
+    column contextmenu=open:
+      text x
+"#,
+    ] {
+        let (_dir, mut request) = crate::regressions_tests::fixture(app);
+        request.development = false;
+        let site = crate::prepare(&request).unwrap();
+        let html = std::str::from_utf8(&site.files["index.html"]).unwrap();
+        assert!(html.contains("function turn("), "{app}");
+    }
+}
+
+#[test]
 fn development_documents_share_the_inspector_and_activation() {
     let mut source = String::from(
         "routes nav:\n  home \"/\" render=build\n  about \"/about\" render=build\n  notfound render=build\n\
@@ -269,6 +337,29 @@ fn markdown_publication_selects_marker_styles_once_per_document() {
     let quoted = publish("> - one\n> - two");
     assert!(quoted.contains("list-style-position:inside"));
     assert!(!quoted.contains("color-mix("));
+}
+
+/// Without the page's own link or accent colour, a link is a pair that meets WCAG AA as text. A fill
+/// keeps the browser's accent, which its ink, `AccentColorText`, belongs to.
+#[test]
+fn a_link_without_a_colour_is_readable_and_a_fill_keeps_the_browsers_accent() {
+    let page = crate::expr_tests::build(
+        r##"component App:
+  view:
+    column accent-color="#224466":
+      link href="https://example.org":
+        text "Link"
+      text "Fill" background-color="AccentColor" color="AccentColorText"
+"##,
+    )
+    .unwrap();
+    for css in [
+        "accent-color:#224466ff;",
+        "color:var(--exact-linktext, var(--exact-accent, light-dark(#0b66d6ff, #68a5feff)));",
+        "background-color:var(--exact-accent, AccentColor);color:var(--exact-accent-text, AccentColorText);",
+    ] {
+        assert!(page.contains(css), "{css} in {page}");
+    }
 }
 
 #[test]
@@ -444,6 +535,50 @@ fn server_driven_documents_do_not_copy_the_hoisted_background() {
 }
 
 #[test]
+fn only_a_markdown_move_command_selects_the_block_editor() {
+    use base64::Engine;
+    let publish = |action: &str, markup: &str| {
+        crate::expr_tests::build(&format!(
+            r#"component App:
+  state body = "moveBlockUp"
+  action apply:
+    {action}
+  view:
+    column:
+      textarea {markup} aria-label="Draft" id="draft" bind=body
+      button "Format" press=apply
+"#
+        ))
+    };
+    let markup = r#"markup="markdown""#;
+    let ordinary = publish(r#"format("draft", "quote")"#, markup).unwrap();
+    let down = r#"format("draft", "moveBlockDown")"#;
+    let moves = publish(down, markup).unwrap();
+    let both = publish(
+        &format!("{down}\n    setRangeText(\"draft\", \"x\")"),
+        markup,
+    )
+    .unwrap();
+    assert!(both.contains("move_block") && both.contains("fieldCommand"));
+    for result in [
+        publish(r#"format("draft", "moveBlockUp", "extra")"#, markup),
+        publish(r#"format("draft", "moveBlockUp")"#, ""),
+    ] {
+        assert!(result.is_err_and(
+            |error| error.contains(r#"Use format(id, "moveBlockUp") with a Markdown textarea"#)
+        ));
+    }
+    let editor = base64::engine::general_purpose::STANDARD
+        .encode(include_bytes!(concat!(env!("OUT_DIR"), "/editor.wasm")));
+    assert!(ordinary.contains(&editor));
+    assert!(!ordinary.contains("move_block"));
+    assert!(ordinary.contains("fieldCommand"));
+    assert!(!moves.contains(&editor));
+    assert!(moves.contains("move_block"));
+    assert!(!moves.contains("fieldCommand"));
+}
+
+#[test]
 fn a_match_that_joins_string_cases_publishes() {
     let html = crate::expr_tests::build(
         r#"component App:
@@ -491,5 +626,63 @@ fn each_string_of_a_match_case_takes_one_test() {
             .filter(|step| step.op == exact_plan::Opcode::JumpIfFalse)
             .count();
         assert_eq!(jumps, tests, "{case}");
+    }
+}
+
+pub(crate) const COMPARED: &str = r#"component App:
+  state picked = 1
+  state same = [picked] == [1]
+  state seen = false
+  action run:
+    picked = 5
+    seen = true
+  view:
+    column:
+      button "Run" press=run testId="run"
+      text same.toString() testId="same"
+      text picked.toString() testId="picked"
+      if seen:
+        text "Seen" testId="seen"
+"#;
+
+#[test]
+fn a_comparison_at_the_start_of_a_page_finds_its_helper() {
+    let later = COMPARED
+        .replace("same = [picked] == [1]", "same = true")
+        .replace(
+            "picked = 5\n    seen = true",
+            "seen = [picked] == [1]\n    picked = 5",
+        );
+    let guarded = r#"routes nav:
+  home "/"
+  private "/private":
+    when [draft] == [saved] else redirect home
+  notfound render=build
+component App:
+  state draft = 1
+  state saved = 1
+  action edit:
+    draft = 2
+  view:
+    column:
+      for tab in nav.tabs key=tab.name:
+        for entry in tab.stack key=entry.id:
+          column navigationKey=`${entry.id}`:
+            button "Edit" press=edit
+"#;
+    for (app, first, early) in [
+        (COMPARED, "let s0=", true),
+        (&later, "let s0=", false),
+        (guarded, "routeGuardEnforce();", true),
+    ] {
+        for development in [false, true] {
+            let (_dir, mut request) = crate::regressions_tests::fixture(app);
+            request.development = development;
+            let site = crate::prepare(&request).unwrap();
+            let html = std::str::from_utf8(&site.files["index.html"]).unwrap();
+            assert_eq!(html.matches("const equal=").count(), 1);
+            let helper = html.find("const equal=").unwrap();
+            assert_eq!(helper < html.find(first).unwrap(), early, "{app}");
+        }
     }
 }

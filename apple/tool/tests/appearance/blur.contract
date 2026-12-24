@@ -13,12 +13,17 @@ component App:
           text "Ág Ép Åj" font-size=36 line-height=0.75 color="#000000" filter=(clean.isEmpty() ? "blur(2px)" : "none")
         column width="50%" align-items="center":
           text "Ág Ép Åj" font-size=36 line-height=1.5 color="#000000"
-      column width="100%" height="50%" justify-content="center" gap=44:
+      column width="100%" height="50%" justify-content="center" gap=24:
         row width="100%":
           column width="50%" align-items="center":
             text "Meal" text-align="justify" font-size=32 color="#000000" filter=(switched ? "blur(2px)" : "")
           column width="50%" align-items="center":
             text "Meal" text-align="justify" font-size=32 color="#000000" filter=(switched ? "unset" : "blur(2px)")
+        row width="100%":
+          column width="50%" align-items="center":
+            column width=30 height=30 background-color="#ff0000" border-radius=15 filter="blur(6px)"
+          column width="50%" align-items="center":
+            column width=30 height=30 background-color="#ff0000" border-radius=15
         row width="100%":
           column width="50%" align-items="center":
             text (switched ? "Meal" : "") width=104 height=44 text-align="justify" font-size=32 color="#000000" filter="blur(2px)"

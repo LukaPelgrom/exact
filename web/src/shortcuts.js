@@ -17,7 +17,7 @@ function matches(chord, event) {
   return (key === 'Space' ? ' ' : key === 'Plus' ? '+' : key.toLowerCase()) === event.key.toLowerCase();
 }
 function claim(event) {
-  if (event.defaultPrevented || event.isComposing || event.keyCode === 229 || event.getModifierState('AltGraph')) return;
+  if (event.key == null || event.defaultPrevented || event.isComposing || event.keyCode === 229 || event.getModifierState('AltGraph')) return;
   const target = event.target;
   if (!(target instanceof Element) || !root.contains(target) && target !== document.body && target !== document.documentElement) return;
   const plain = !(event.ctrlKey || event.altKey || event.metaKey || event.shiftKey);

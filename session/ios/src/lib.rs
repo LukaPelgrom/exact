@@ -30,6 +30,7 @@ pub struct Ios {
     product: Publication,
     active: Option<Publication>,
     open_reused: Option<bool>,
+    live: bool,
     reinstalled: bool,
     retiring: Option<(String, i32)>,
     journal: Vec<replay::Entry>,
@@ -261,6 +262,7 @@ impl Ios {
             product,
             active: None,
             open_reused: None,
+            live: false,
             reinstalled: false,
             retiring: None,
             journal: vec![],
@@ -640,6 +642,16 @@ impl Host for Ios {
             Err(refused("iOS host is closed; launch a new host"))
         } else {
             match record {
+                Record::Clock { .. }
+                | Record::Relaunch
+                | Record::SetStyle { .. }
+                | Record::SetToken { .. }
+                    if self.live =>
+                {
+                    Err(refused(
+                        "Close the live iOS host and reopen without --live.",
+                    ))
+                }
                 Record::Build => self.why_build(),
                 Record::Relaunch => self.relaunch().map_err(refused),
                 Record::ReplayDrafts => {

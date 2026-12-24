@@ -70,8 +70,9 @@ fn selected_archive_keeps_other_session_features_and_isolates_the_cache() {
         }
     }
     let mut directories = std::collections::BTreeSet::new();
-    for mask in 1..2048 {
+    for mask in 1..4096 {
         let selected = SessionArchive {
+            field_defaults: mask & 2048 != 0,
             app_http: mask & 1024 != 0,
             bundle_version: mask & 128 != 0,
             development: mask & 256 != 0,
@@ -112,6 +113,10 @@ fn selected_archive_keeps_other_session_features_and_isolates_the_cache() {
             .unwrap();
         assert_eq!(flags.contains("exact_app_http"), selected.app_http);
         assert!(flags.contains("exact_literal_timers"), "{flags}");
+        assert_eq!(
+            flags.contains("exact_no_field_defaults"),
+            !selected.field_defaults
+        );
         for flag in [
             "exact_vectors",
             "exact_typography",

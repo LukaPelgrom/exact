@@ -60,7 +60,8 @@ pub(super) fn try_answer_cold_block_intrinsic(
         metrics.inner(0),
         sp.block_measurement_target()
             .map(|target| (target - metrics.edges[1]).max(Z))
-            .or_else(|| metrics.inner(1).filter(|_| metrics.definite[1])),
+            .or_else(|| metrics.inner(1).filter(|_| metrics.definite[1]))
+            .or_else(|| metrics.cell_height(s, calc)),
     ];
     let avail = [
         basis[0].map_or(sp.available[0], Available::Definite),

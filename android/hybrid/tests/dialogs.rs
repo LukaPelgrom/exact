@@ -1374,12 +1374,14 @@ fn android_dialog_source_contracts_p9_selection_and_line_caps_hold() {
     #[cfg(unix)]
     {
         let start = build_sh.find("jni_map_file=").unwrap();
-        let (select, _) = build_sh[start..].split_once("\n{\n").unwrap();
+        let (select, _) = build_sh[start..].split_once("\nif ! cmp").unwrap();
+        let stage = std::path::Path::new(env!("CARGO_TARGET_TMPDIR"));
         for (dialogs, name) in [("0", "jni.map"), ("1", "jni-dialogs.map")] {
             let result = std::process::Command::new("/bin/sh")
                 .args(["-ec", &format!("{select}\necho \"$jni_map_file\"")])
                 .env_clear()
                 .env("storage", "maps")
+                .env("stage", stage)
                 .env("has_dialogs", dialogs)
                 .output()
                 .unwrap();
@@ -1388,6 +1390,9 @@ fn android_dialog_source_contracts_p9_selection_and_line_caps_hold() {
                 String::from_utf8(result.stdout).unwrap(),
                 format!("maps/{name}\n")
             );
+            let map = std::fs::read_to_string(stage.join("jni.map")).unwrap();
+            assert!(map.contains("Java_exact_android_Native_*;"));
+            assert_eq!(map.contains("DialogNative_*;"), dialogs == "1", "{map}");
         }
     }
     assert!(build_sh.contains("ExactDialogHostStub.kt"));

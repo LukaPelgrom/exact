@@ -1,4 +1,4 @@
-//! Inline atoms' declarations and a Markdown node's `atoms` and `atomFaces`
+//! Inline atom declarations and a field's `atoms` and `atomFaces`
 //! (LLP 1045.000 D3): the forms and paint as compiled tables, the faces as
 //! a typed record list.
 use super::*;
@@ -14,8 +14,7 @@ pub(crate) struct Declared {
     paint: Vec<(&'static str, Vec<Value>)>,
 }
 
-/// Refuse `atoms` and `atomFaces` except on a `text` or `textarea` with a
-/// literal `markup="markdown"` (`lower-atom-field`).
+/// Readers require Markdown. An editor can also recognize tokens in plain text.
 pub(super) fn check_field(tag: &str, attrs: &[Attr]) -> Result<(), LowerError> {
     let Some(atom) = attrs
         .iter()
@@ -23,14 +22,25 @@ pub(super) fn check_field(tag: &str, attrs: &[Attr]) -> Result<(), LowerError> {
     else {
         return Ok(());
     };
+    if !attrs.iter().any(|a| a.name == "atoms") {
+        return err(
+            "lower-atom-field",
+            "`atomFaces` needs `atoms` on the same field. Name the declared kinds in `atoms`.",
+            atom.span,
+        );
+    }
     let markdown = attrs.iter().any(|a| {
         a.name == "markup" && matches!(&a.value, Expr::Str(word, _) if word == "markdown")
     });
-    if !matches!(tag, "text" | "textarea") || !markdown {
+    let plain = attrs
+        .iter()
+        .filter(|a| a.name == "markup")
+        .all(|a| matches!(&a.value, Expr::Str(word, _) if word == "none"));
+    if !(markdown && matches!(tag, "text" | "textarea") || plain && tag == "textarea") {
         return err(
             "lower-atom-field",
             format!(
-                "`{}` belongs on a `text` or `textarea` with `markup=\"markdown\"`: an atom is a span of Markdown source (LLP 1045.000)",
+                "`{}` needs a plain `textarea` or a `text` or `textarea` with `markup=\"markdown\"`",
                 atom.name
             ),
             atom.span,
@@ -105,14 +115,14 @@ impl Lowerer<'_> {
                         row.insert(attr.name.clone(), json!(value));
                     }
                     "role" => match text {
-                        Some(role @ ("button" | "link")) => {
+                        Some(role @ ("button" | "link" | "none")) => {
                             row.insert("role".into(), json!(role));
                         }
                         _ => {
                             return err(
                                 "lower-atom-style",
                                 format!(
-                                    "`atom {name}`'s `role` is `button` (the default) or `link`"
+                                    "Use `button` (the default), `link` or `none` for `atom {name}`. For inline text use `role=\"none\"`. ARIA has no `text` role."
                                 ),
                                 attr.span,
                             )
@@ -163,6 +173,9 @@ impl Lowerer<'_> {
                 attr.span,
             );
         };
+        if let Some(sites) = &mut self.sites {
+            sites.atoms.get_or_insert(attr.span);
+        }
         let visible = self.atom_scopes.get(&attr.span.source_id);
         let mut rows = Vec::new();
         let mut paint = Map::new();

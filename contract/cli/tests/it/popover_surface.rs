@@ -153,3 +153,72 @@ component App
         }
     }
 }
+
+#[test]
+fn interestfor_resolves_each_match_arm_separately() {
+    let app = r#"enum Mode = Edit | View
+component App:
+  state mode: Mode = Mode.Edit
+  view:
+    main:
+      match mode:
+        Edit:
+          column:
+            button "Edit" interestfor="tip"
+            text "Change" id="tip" popover="hint"
+        View:
+          column:
+            button "View" interestfor="tip"
+            text "Inspect" id="tip" popover="hint"
+"#;
+    contract::compile(app).unwrap();
+    let sibling = app.replace(r#""Inspect" id="tip""#, r#""Inspect" id="other""#);
+    let error = contract::compile(&sibling).unwrap_err();
+    assert!(error.message.contains("interestfor"), "{error}");
+}
+
+#[test]
+fn interestfor_names_a_tooltip_in_the_same_row() {
+    let app = r#"component App:
+  view:
+    column:
+      for label in ["a", "b"] key=label:
+        Row(label=label)
+component Row(label: string):
+  view:
+    column:
+      button label interestfor="tip"
+      text label id="tip" popover="hint"
+"#;
+    for trigger in [
+        "button",
+        "a href=\"https://example.org\"",
+        "link href=\"/save\"",
+    ] {
+        contract::compile(&app.replace(
+            "button label",
+            &format!("{trigger} aria-label=label width=100 height=24"),
+        ))
+        .unwrap_or_else(|why| panic!("{trigger}: {why}"));
+    }
+    contract::compile(&app.replace("popover=\"hint\"", "role=\"tooltip\" popover=\"manual\""))
+        .unwrap();
+    for bad in [
+        app.replace("button label", "view"),
+        app.replace("id=\"tip\"", "id=\"other\""),
+        app.replace("popover=\"hint\"", ""),
+        app.replace("popover=\"hint\"", "popover=\"auto\""),
+        app.replace("interestfor=\"tip\"", "interestfor=label"),
+        app.replace("      text label id=\"tip\" popover=\"hint\"", "")
+            .replace(
+                "      for label",
+                "      text \"Other\" id=\"tip\" popover=\"hint\"\n      for label",
+            ),
+    ] {
+        let err = contract::compile(&bad).unwrap_err();
+        assert!(
+            err.message.contains("interestfor") && err.message.contains("hint"),
+            "{err}"
+        );
+    }
+}

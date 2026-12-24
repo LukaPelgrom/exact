@@ -147,3 +147,29 @@ fn a_refused_declaration_leaves_scrolling_and_slots_unchanged() {
     assert_eq!(pid.0 as usize, MAX_RECOGNIZERS - 2);
     assert_eq!(rt.primary_gesture_id(pid).unwrap().0, pid.0);
 }
+
+/// `scroll=block` clears every pan bit of the CSS `touch-action` the web
+/// host writes (LLP 1215.000 D3), as the native hosts block the scroller: a
+/// tap that needs a second tap keeps pinch zoom, not `manipulation`.
+#[test]
+fn a_block_scroll_tap_lets_no_pan_through_on_the_web() {
+    for (dsl, css) in [
+        ("tap(taps=2, scroll=block)", "pinch-zoom"),
+        ("tap(taps=3, scroll=block)", "pinch-zoom"),
+        ("tap(taps=5, scroll=block)", "pinch-zoom"),
+        ("tap(scroll=block)", "none"),
+        ("long-press()", "none"),
+        ("pan(x, scroll=block)", "pinch-zoom"),
+        ("pan(any, scroll=block)", "none"),
+        ("tap(taps=2)", "manipulation"),
+        ("tap(taps=2, scroll=yield)", "manipulation"),
+        (
+            "tap(taps=1); tap(taps=2, scroll=block); require-failure(0, 1)",
+            "pinch-zoom",
+        ),
+    ] {
+        let mut rt = GestureRuntime::new();
+        rt.register_dsl(1, dsl).expect(dsl);
+        assert_eq!(rt.touch_action_for_node(1).as_css(), css, "{dsl}");
+    }
+}

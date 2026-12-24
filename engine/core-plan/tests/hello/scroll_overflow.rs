@@ -907,3 +907,31 @@ fn uikit_and_android_present_authored_snap_stops() {
         );
     }
 }
+
+#[test]
+fn only_uikit_animates_literal_scroll_positions() {
+    use exact_core_plan::AdmissionHost::*;
+    for value in ["smooth", "auto"] {
+        let source = format!(
+            r#"component App:
+  state left = 0
+  view:
+    scroll height=100 scrollLeft=left scroll-behavior="{value}":
+      text "Today"
+"#
+        );
+        let plan = compile(&source);
+        exact_core_link::emit_uikit(&plan, false, false, true, false).unwrap();
+        for host in [AppKit, AndroidCanvas, Gtk, Portable] {
+            let report = exact_core_link::DYNAMIC
+                .admit_on(host, &plan, |_, _| {})
+                .unwrap();
+            assert_eq!(report.missing.get("style.scroll_behavior"), Some(&1));
+        }
+        let dynamic = compile(&source.replace(
+            &format!("\"{value}\""),
+            r#"(left == 0 ? "auto" : "smooth")"#,
+        ));
+        assert!(exact_core_link::admit_ios(&dynamic, false).is_err());
+    }
+}

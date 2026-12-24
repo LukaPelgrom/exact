@@ -380,7 +380,7 @@ impl<'p> Notes<'p> {
         else {
             return 0;
         };
-        (list.iter().filter_map(note_of))
+        (list.iter().filter_map(|v| note_of(&e.plan, v)))
             .filter(|(id, _)| session.target(&format!("row-{id}")).is_some())
             .count()
     }
@@ -525,22 +525,26 @@ fn offline() -> Reply {
     }
 }
 
-/// A note record's id and title, as a reply carries them.
-fn note_of(v: &exact_plan::Value) -> Option<(String, String)> {
-    let exact_plan::Value::Record(fields) = v else {
+/// A note record's id and the reply that carries it. The reply names each field the plan
+/// declares, so a field added to `Note` reaches the rebuilt session.
+fn note_of(plan: &Plan, v: &exact_plan::Value) -> Option<(String, String)> {
+    let exact_plan::Value::Record(values) = v else {
         return None;
     };
-    let [exact_plan::Value::Number(id), title] = &fields[..] else {
+    let note = (plan.types.iter()).find(|t| plan.str(t.name) == "Note")?;
+    if values.len() != note.fields.len as usize {
         return None;
-    };
-    Some((format!("{id}"), title.as_str()?.to_string()))
-}
-
-fn json_body(id: &str, title: &str) -> String {
-    format!(
-        "{{\"id\":{id},\"title\":{}}}",
-        serde_json::to_string(title).unwrap()
-    )
+    }
+    let (mut id, mut members) = (None, vec![]);
+    for (field, value) in note.fields.iter().zip(values.iter()) {
+        let (name, mut json) = (plan.str(plan.field(field).name), String::new());
+        exact_plan::value::untyped_json(value, &mut json);
+        members.push(format!("\"{name}\":{json}"));
+        if name == "id" {
+            id = Some(json);
+        }
+    }
+    Some((id?, format!("{{{}}}", members.join(","))))
 }
 
 /// A fresh session built from `state`'s committed values rather than its history: opened,
@@ -593,7 +597,7 @@ fn canonical(plan: &Plan, state: &mut Host) -> Result<Option<Host>, String> {
         return Err("the list is not a list".into());
     };
     let rows: Vec<String> = (rows.iter())
-        .map(|r| note_of(r).map(|(id, title)| json_body(&id, &title)))
+        .map(|r| note_of(plan, r).map(|(_, body)| body))
         .collect::<Option<_>>()
         .ok_or("a listed note is not a note")?;
     let body = format!("[{}]", rows.join(",")).into_bytes();
@@ -617,7 +621,7 @@ fn canonical(plan: &Plan, state: &mut Host) -> Result<Option<Host>, String> {
     // The detail holds what its last reply carried, whichever note that names.
     let note = detail
         .as_ref()
-        .and_then(note_of)
+        .and_then(|v| note_of(plan, v))
         .filter(|_| !open.is_empty());
     let send = |h: &mut Host, test_id: &str, text| {
         let event =
@@ -628,17 +632,12 @@ fn canonical(plan: &Plan, state: &mut Host) -> Result<Option<Host>, String> {
             v => Err(format!("{test_id}: {v:?}")),
         }
     };
-    if let Some((id, title)) = &note {
+    if let Some((_, body)) = note {
         let path = format!("/notes/{open}");
         let get = (work.iter())
             .position(|w| w.method == "GET" && w.url.ends_with(&path))
             .ok_or("no request for the open note")?;
-        answer(
-            &mut h,
-            work.remove(get),
-            "note",
-            json_body(id, title).into_bytes(),
-        )?;
+        answer(&mut h, work.remove(get), "note", body.into_bytes())?;
     }
     // Both reads keep the last value on failure. Refresh after restoring that value.
     for (target, retry, request) in [
@@ -868,11 +867,13 @@ fn a_fresh_notes_session_keeps_failed_reads_and_their_retry_controls() {
     use NotesStep::*;
     let plan = plan();
     let mut notes = Notes::new(&plan, &Config::default());
+    // The rebuilt session must hold a field that differs from its declared default.
+    let pinned = br#"[{"id":1,"title":"Hello","pinned":true}]"#.to_vec();
     for step in [
         Fail(0),
         Settle,
         Press("retry-list".into()),
-        Reply(0, "list", list_body(&[(1, "Hello".into())]), "fresh"),
+        Reply(0, "list", pinned, "fresh"),
         Press("row-1".into()),
         Fail(0),
         Settle,

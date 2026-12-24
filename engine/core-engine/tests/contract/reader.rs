@@ -132,3 +132,71 @@ fn seeded_reader_messages_require_the_live_source_and_fit_the_byte_limit() {
     let _ = received(&mut engine, &mut scene);
     assert_eq!(scene.row::<Text>(label).unwrap().1, boundary);
 }
+
+#[cfg(all(exact_native, exact_host_appkit))]
+#[test]
+fn reader_link_reports_the_destination_without_navigating_the_app() {
+    use exact_engine_api::ShownInputs;
+    use exact_scene::NativeEvent;
+    let plan = contract::compile(
+        r#"component App
+  state last = ""
+  state message = "data:text/html,Hello"
+  action replace
+    message = "data:text/html,Other"
+  action went(e: FrameNavigation)
+    last = `${e.url}|${e.destination}|${e.navigationId}|${e.navigationType}|${e.loading}|${e.partitioned}`
+    preventDefault()
+    openURL(e.destination)
+  view
+    column
+      iframe src=message sandbox="" navigate=went width="100%"
+      text last
+      button "Next" press=replace
+"#,
+    )
+    .unwrap();
+    let mut engine = exact_core_engine::CoreEngine::new(&plan, 12, host(VIEWPORT)).unwrap();
+    let mut scene = Snapshot::default();
+    engine.open("/").unwrap();
+    let shown = received(&mut engine, &mut scene);
+    assert_eq!(engine.acknowledge(shown), Verdict::Accepted);
+    let row = scene.item(scene.tables().roots[0]).unwrap();
+    let (page, label, button) = (row.children[0], row.children[1], row.children[2]);
+    let (target, _, _) = engine.webview_grant(page).unwrap();
+    let url = "https://example.com/mail?q=1#reply";
+    let event = |target| Event::Native {
+        target,
+        kind: NativeEvent::Navigate,
+        request: 7,
+        value: url.into(),
+    };
+    let identity = engine.shown_identity();
+    assert_eq!(
+        engine.post_shown(identity, target.revision, target.generation, event(target)),
+        Verdict::Queued
+    );
+    assert_eq!(engine.run(), Verdict::Accepted);
+    let shown = received(&mut engine, &mut scene);
+    assert_eq!(
+        scene.row::<Text>(label).unwrap().1,
+        format!("about:blank|{url}|7|push|false|false")
+    );
+    assert_eq!(engine.url(), "/");
+    assert!(engine.take_host_commands().is_empty());
+    assert_eq!(engine.acknowledge(shown), Verdict::Accepted);
+    assert_eq!(
+        engine.take_acknowledged_host_commands(shown),
+        [exact_core_engine::HostCommand::OpenUrl(url.into())]
+    );
+    // The delegate still displays the first document while the next one awaits projection.
+    let (target, _, _) = engine.webview_grant(page).unwrap();
+    assert_eq!(engine.post(Event::Press { node: button }), Verdict::Queued);
+    assert_eq!(engine.run(), Verdict::Accepted);
+    assert_eq!(
+        engine.post_shown(identity, target.revision, target.generation, event(target)),
+        Verdict::Queued
+    );
+    assert_eq!(engine.run(), Verdict::Dropped);
+    assert!(engine.take_host_commands().is_empty());
+}

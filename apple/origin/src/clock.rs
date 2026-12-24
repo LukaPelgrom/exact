@@ -24,18 +24,22 @@ fn seed_wall(
     launch: &mut Launch,
     sample: impl FnOnce() -> (SystemTime, f64),
 ) -> Result<(), String> {
-    if launch.time.is_some() {
-        return Ok(());
+    if launch.time.is_none() {
+        let (date, elapsed) = sample();
+        launch.time = Some(wall_time(date, launch.clock.unwrap_or(0.) + elapsed)?);
     }
-    let (date, elapsed) = sample();
-    launch.time = Some(wall_time(date, launch.clock.unwrap_or(0.) + elapsed)?);
     #[cfg(target_os = "macos")]
-    launch
-        .place
-        .get_or_insert_with(|| exact_origin_state::time::Place {
-            time_zone: exact_apple_session::device_place().0,
+    launch.place.get_or_insert_with(|| {
+        let (time_zone, locales) = exact_apple_session::collection_place();
+        let mut place = exact_origin_state::time::Place {
+            time_zone,
             ..Default::default()
-        });
+        };
+        if let Some(pair) = locales {
+            (place.locale, place.format_locale) = pair;
+        }
+        place
+    });
     Ok(())
 }
 
@@ -44,12 +48,13 @@ pub(super) fn refresh_wall(
     engine: &mut Collecting,
     mut date: impl FnMut() -> SystemTime,
     zone: String,
+    locales: Option<(String, String)>,
 ) -> Result<(), String> {
     let (date, elapsed) = bracket_wall(&mut || engine.sample_elapsed(), &mut date);
     let time = wall_time(date, elapsed)?;
     time.validate().map_err(|_| "invalid wall time")?;
     let sample = exact_origin_state::time::WallSample { time, zone };
-    if engine.refresh_wall_clock(&sample) != Verdict::Accepted {
+    if engine.refresh_wall_and_locale(&sample, locales) != Verdict::Accepted {
         return Err("could not refresh the collection clock".into());
     }
     Ok(())

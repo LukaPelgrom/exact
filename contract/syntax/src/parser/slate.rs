@@ -37,6 +37,72 @@ impl Parser<'_> {
         self.newline()
     }
 
+    fn field_default(&mut self, ty: &TypeExpr) -> R<FieldDefault> {
+        let span = self.peek().span;
+        let (scalar, optional) = match ty {
+            TypeExpr::Option(inner, _) => (inner.as_ref(), true),
+            _ => (ty, false),
+        };
+        let refuse = |message: &str| SyntaxError {
+            id: "syntax-expected",
+            message: message.into(),
+            span,
+        };
+        let expected = "use a bool, finite number or string literal of the field's type";
+        let negative = self.eat_punct("-");
+        let token = self.next();
+        let (name, literal) = match token.kind {
+            TokenKind::Number(n) => {
+                let digits = self.number_spelling(token.span);
+                let (value, text) = if negative {
+                    (-n, format!("-{digits}"))
+                } else {
+                    (n, digits.to_owned())
+                };
+                ("number", FieldLiteral::Number(value, text))
+            }
+            _ if negative => return Err(refuse(expected)),
+            TokenKind::Ident(t) if t == "true" || t == "false" => {
+                ("bool", FieldLiteral::Bool(t == "true"))
+            }
+            TokenKind::Str(s) => ("string", FieldLiteral::String(s)),
+            TokenKind::Ident(t) if t == "none" && optional => {
+                return Err(refuse(
+                    "`none` defaults are reserved for a later release. Omit the default.",
+                ));
+            }
+            TokenKind::Punct("[")
+                if self.at_punct("]")
+                    && matches!(scalar, TypeExpr::List(..) | TypeExpr::BoundedList(..)) =>
+            {
+                return Err(refuse(
+                    "`[]` defaults are reserved for a later release. Omit the default.",
+                ));
+            }
+            _ => return Err(refuse(expected)),
+        };
+        if !matches!(
+            self.peek_kind(),
+            TokenKind::Punct("," | ";" | "}") | TokenKind::Newline
+        ) {
+            return Err(refuse(expected));
+        }
+        match scalar {
+            TypeExpr::Named(t, _) if t == name => {}
+            TypeExpr::Named(t, _) => {
+                return Err(refuse(&format!(
+                    "expected a `{t}` default, found a `{name}` literal"
+                )))
+            }
+            _ => return Err(refuse(expected)),
+        }
+        Ok(FieldDefault {
+            literal,
+            optional,
+            span,
+        })
+    }
+
     /// Parse Slate `type Name = { field: T [where ...], ... }` into `ShapeDecl` (`LLP 1248` D1).
     pub(super) fn slate_type_decl(&mut self) -> R<ShapeDecl> {
         let span = self.expect_word("type")?;
@@ -62,13 +128,16 @@ impl Parser<'_> {
                 let _ = self.discarding(|p| {
                     let _ = p.field_name()?;
                     p.expect_punct(":")?;
-                    let _ = p.type_expr()?;
+                    let ty = p.type_expr()?;
                     let _ = p.parse_optional_refinement(
                         crate::ast::vnext::RefinementTarget::ShapeField {
                             shape: shape_name.clone(),
                             field: String::new(),
                         },
                     )?;
+                    if p.eat_punct("=") {
+                        p.field_default(&ty)?;
+                    }
                     Ok(())
                 })?;
                 self.finish(sm, crate::cst::SyntaxKind::SlashdashItem);
@@ -81,6 +150,13 @@ impl Parser<'_> {
                 shape: shape_name.clone(),
                 field: fname.clone(),
             })?;
+            if self.eat_punct("=") {
+                let def = self.field_default(&ty)?;
+                self.names
+                    .vnext_mut()
+                    .field_defaults
+                    .insert((shape_name.clone(), fname.clone()), def);
+            }
             fields.push(Field {
                 name: fname,
                 ty,

@@ -11,4 +11,6 @@ public class ViewConfiguration {
     public int getScaledMinimumFlingVelocity() { return 50; }
     public int getScaledMaximumFlingVelocity() { return 8000; }
     public int getScaledTouchSlop() { return touchSlop; }
+    public float getScaledHorizontalScrollFactor() { return 1; }
+    public float getScaledVerticalScrollFactor() { return 1; }
 }

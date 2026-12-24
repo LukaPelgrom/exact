@@ -315,6 +315,29 @@ func suppressLayerActions(_ layer: CALayer) {}
 }
 
 #[test]
+fn release_scroll_behavior_does_not_link_appearance() {
+    for behavior in ["smooth", "auto"] {
+        for offset in ["", " scrollLeft=10"] {
+            let source = format!(
+                r#"component App:
+  view:
+    scroll height=100 scroll-behavior="{behavior}"{offset}:
+      text "Today"
+"#
+            );
+            let plan = contract::compile(&source).unwrap();
+            let mut sources = Vec::new();
+            let hooks = SwiftHooks::default();
+            assert!(
+                !hooks.select_appearance(&plan, false, &mut sources),
+                "{sources:?}"
+            );
+            assert!(sources.is_empty());
+        }
+    }
+}
+
+#[test]
 fn scroll_position_reads_require_scroll_and_native_hints() {
     for scroll in [false, true] {
         for native_hints in [false, true] {

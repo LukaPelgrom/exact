@@ -59,3 +59,13 @@ impl ControlKind {
         })
     }
 }
+
+/// HTML limits user edits in text fields and text areas, in UTF-16 units.
+/// Pass "text" for a text area. A negative limit leaves the field unrestricted.
+#[inline]
+pub fn text_maxlength(input_type: &str, value: i64) -> Option<usize> {
+    match input_type {
+        "text" | "search" | "url" | "tel" | "email" | "password" => usize::try_from(value).ok(),
+        _ => None,
+    }
+}

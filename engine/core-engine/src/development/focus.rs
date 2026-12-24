@@ -40,11 +40,33 @@ where
 
     /// A replacement in the same slot cannot inherit the previous node's focus.
     pub fn authored_focus(&self) -> Option<u32> {
+        self.focused_node().map(|(_, node)| node)
+    }
+
+    fn focused_node(&self) -> Option<(SlotId, u32)> {
         let (id, _) = self.live_focus()?;
-        self.view
+        let node = self
+            .view
             .numbers
             .held(id)
-            .or_else(|| self.session.as_ref()?.reader().number(id))
+            .or_else(|| self.session.as_ref()?.reader().number(id))?;
+        Some((id, node))
+    }
+
+    pub(crate) fn authored_key(
+        &mut self,
+        node: u32,
+        key: &str,
+        writes: &mut Vec<Write>,
+    ) -> Verdict {
+        if !self.authored_test() || key.is_empty() || key.len() > MAX_NATIVE_KEY_BYTES {
+            return Verdict::AppRefused;
+        }
+        let Some((id, _)) = self.focused_node().filter(|&(_, n)| n == node) else {
+            return Verdict::Dropped;
+        };
+        let (key, record) = crate::carried::keyboard_event(key, None);
+        self.deliver_key(id, EventKind::Key, (key.to_owned(), record), writes)
     }
 
     pub(super) fn transfer_focus(

@@ -408,3 +408,28 @@ fn launch_admits_flat_and_projected_account_envelopes_before_refusing_the_direct
         }
     }
 }
+
+#[test]
+fn burst_holds_a_collection_wake_until_the_data_wait() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut host = launched(dir.path(), Counting).unwrap();
+    host.typed("Draft");
+    let node = host.node("add");
+    let mut state = state::State::new(
+        host.engine,
+        Box::new(|| unreachable!()),
+        None,
+        "notes".into(),
+    );
+    let faults = test_faults::Faults::default();
+    state.enable_test_work(&faults.lock());
+    state.handle(Op::TestBurst).unwrap();
+    let pressed = state.handle(Op::Input(Event::Press { node })).unwrap();
+    assert!(matches!(pressed, api::Answer::Verdict(Verdict::Accepted)));
+    assert!(matches!(host.inbox.recv_timeout(BOUND), Ok(Msg::Collected)));
+    let pumps = host.count.get().pumps;
+    state.collected();
+    assert_eq!(host.count.get().pumps, pumps);
+    state.release_data(&api::Until::TestData, &faults);
+    assert_eq!(host.count.get().pumps, pumps + 1);
+}

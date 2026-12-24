@@ -401,12 +401,11 @@ fn picture_path(path: &str, uri: &str) -> Result<String> {
     let mut bytes = uri.as_bytes().iter().copied();
     while let Some(b) = bytes.next() {
         if b == b'%' {
-            let hex = [
-                bytes.next().ok_or("truncated URI escape")?,
-                bytes.next().ok_or("truncated URI escape")?,
-            ];
-            let hex = std::str::from_utf8(&hex).map_err(|_| "invalid URI escape")?;
-            decoded.push(u8::from_str_radix(hex, 16).map_err(|_| "invalid URI escape")?);
+            let mut digit = || {
+                let digit = bytes.next().ok_or("truncated URI escape")?;
+                char::from(digit).to_digit(16).ok_or("invalid URI escape")
+            };
+            decoded.push((digit()? << 4 | digit()?) as u8);
         } else {
             decoded.push(b);
         }

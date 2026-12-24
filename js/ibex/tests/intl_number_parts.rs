@@ -267,3 +267,78 @@ fn number_format_to_parts_preserves_locale_and_style() {
         );
     }
 }
+
+#[test]
+fn fraction_digit_options_follow_ecma402() {
+    let blob = pack_base(&PackFilter {
+        locales: Some(&["en"]),
+        calendars: Some(&["gregory"]),
+    })
+    .unwrap();
+    let mut engine = IbexEngine::new(EngineConfig::default())
+        .unwrap()
+        .with_intl_postcard(&blob)
+        .unwrap();
+    let module = compile_module(
+        "digits.js",
+        r#"
+        function check(options, value, expected) {
+            const actual = new Intl.NumberFormat("en", options).format(value);
+            if (actual !== expected) throw Error(`expected ${expected}, got ${actual}`);
+        }
+
+        function rejects(options, error) {
+            try { new Intl.NumberFormat("en", options); }
+            catch (e) {
+                if (e instanceof error) return;
+                throw e;
+            }
+            throw Error(`expected ${error.name}`);
+        }
+
+        export function digits() {
+            check({ maximumFractionDigits: 25 }, 0.1, "0.1");
+            check({ minimumFractionDigits: 22 }, 1, "1." + "0".repeat(22));
+            check({ maximumFractionDigits: 100 }, 1.5, "1.5");
+            check({ minimumFractionDigits: 100 }, 1, "1." + "0".repeat(100));
+            check({ maximumFractionDigits: 100 }, 1e-100, "0." + "0".repeat(99) + "1");
+            check({ minimumFractionDigits: "2" }, 1, "1.00");
+            check({ maximumFractionDigits: null }, 1.25, "1");
+            check({ maximumFractionDigits: true }, 1.25, "1.3");
+            check({ maximumFractionDigits: { valueOf() { return 2; } } }, 1.23456, "1.23");
+            check({ minimumFractionDigits: [] }, 1.5, "1.5");
+            check({ maximumFractionDigits: 2.9 }, 1.23456, "1.23");
+            check({ minimumFractionDigits: 2.9, maximumFractionDigits: 2.1 }, 1, "1.00");
+            for (const maximumFractionDigits of [101, -1, -0.5, "abc", 100.5, Infinity]) {
+                rejects({ maximumFractionDigits }, RangeError);
+            }
+            rejects({ minimumFractionDigits: "3", maximumFractionDigits: "2" }, RangeError);
+            rejects({ minimumFractionDigits: 2n }, TypeError);
+            rejects({ maximumFractionDigits: Symbol() }, TypeError);
+            rejects({ maximumFractionDigits: { valueOf() { throw new SyntaxError(); } } }, SyntaxError);
+
+            const order = [];
+            function digit(name, value) {
+                order.push("get " + name);
+                return { valueOf() { order.push("convert " + name); return value; } };
+            }
+            check({
+                notation: "compact",
+                get minimumFractionDigits() { return digit("min", 1); },
+                get maximumFractionDigits() { return digit("max", 2); },
+                get roundingMode() { order.push("roundingMode"); return "ceil"; },
+                get trailingZeroDisplay() { order.push("trailingZeroDisplay"); return "auto"; },
+                get compactDisplay() { order.push("compactDisplay"); return "short"; },
+                get useGrouping() { order.push("useGrouping"); return false; }
+            }, 1231, "1.24K");
+            return order.join(", ");
+        }
+        "#,
+    )
+    .unwrap();
+    let out = engine.call_stateless(&module, "digits", &[], None).unwrap();
+    assert_eq!(
+        Value::from_bytes(&out.value_bytes).unwrap().text(),
+        "get min, get max, roundingMode, trailingZeroDisplay, convert min, convert max, compactDisplay, useGrouping"
+    );
+}

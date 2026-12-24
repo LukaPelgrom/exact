@@ -261,7 +261,12 @@ impl Projection<'_> {
         let inner = (row.kind == TypeKind::Option)
             .then_some(row.elem)
             .flatten()?;
-        let value = read(inner)?;
+        self.wrap(inner, available, read(inner)?)
+    }
+
+    // All optional fields share one validation and allocation path.
+    #[inline(never)]
+    fn wrap(self, inner: TypesId, available: bool, value: Value) -> Option<Value> {
         if available {
             Some(Value::some(value))
         } else {
@@ -270,13 +275,14 @@ impl Projection<'_> {
     }
 }
 
+#[inline(never)]
 fn numbers<const N: usize>(
     plan: &Plan,
     ty: TypesId,
     names: [&str; N],
     values: [f64; N],
 ) -> Option<Value> {
-    project_record::<0>(plan, ty, |name, _| {
+    project_record::<4>(plan, ty, |name, _| {
         let i = names.iter().position(|&key| key == name)?;
         Some(Value::Number(values[i]))
     })
@@ -297,7 +303,7 @@ fn keyboard(fields: Projection<'_>, ty: TypesId, keys: Option<Keyboard>) -> Opti
             keys.and_then(|k| k.guide),
             keys.and_then(|k| k.tracking),
         );
-        project_record::<0>(p, inner, |name, field| match name {
+        project_record::<4>(p, inner, |name, field| match name {
             "docked" => fields.optional(field, true, |_| {
                 Some(Value::Bool(keys.is_some_and(|k| k.docked)))
             }),
@@ -307,7 +313,7 @@ fn keyboard(fields: Projection<'_>, ty: TypesId, keys: Option<Keyboard>) -> Opti
             "occupancy" => fields.optional(field, true, |t| numbers(p, t, AXES, rect.map(points))),
             "near" | "away" => fields.optional(field, tracking.is_some(), |t| {
                 let mask = tracking.unwrap_or_default()[usize::from(name == "away")];
-                project_record::<0>(p, t, |edge, _| {
+                project_record::<4>(p, t, |edge, _| {
                     let i = EDGES.iter().position(|&key| key == edge)?;
                     Some(Value::Bool(mask & (1 << i) != 0))
                 })
@@ -330,7 +336,7 @@ pub(crate) fn project(plan: &Plan, row: &ResourcesRow, reading: Option<&Reading>
     }
     let available = reading.frame.is_some();
     let frame = reading.frame.unwrap_or_default();
-    project_record::<0>(plan, ty, |name, ty| match name {
+    project_record::<4>(plan, ty, |name, ty| match name {
         "available" => Some(Value::Bool(available)),
         "generation" => Some(Value::Number(reading.generation as f64)),
         "frame" => fields.optional(ty, available, |ty| numbers(plan, ty, AXES, frame)),
@@ -343,7 +349,7 @@ pub(crate) fn project(plan: &Plan, row: &ResourcesRow, reading: Option<&Reading>
             numbers(plan, ty, ["width", "height"], size.map(points))
         }),
         "observations" => fields.optional(ty, available, |inner| {
-            project_record::<0>(plan, inner, |family, edges| {
+            project_record::<4>(plan, inner, |family, edges| {
                 let band = match family {
                     "safeArea" => reading.safe,
                     "safeAreaCorners" => reading.safe_corners,
@@ -365,7 +371,7 @@ pub(crate) fn project(plan: &Plan, row: &ResourcesRow, reading: Option<&Reading>
         "keyboard" => keyboard(fields, ty, reading.keyboard),
         "scroll" => fields.optional(ty, reading.scroll.is_some(), |ty| {
             let [insets, frame, content] = reading.scroll.unwrap_or_default();
-            project_record::<0>(plan, ty, |field, ty| {
+            project_record::<4>(plan, ty, |field, ty| {
                 let (keys, values) = match field {
                     "adjustedContentInset" => (EDGES, insets),
                     "frameLayoutGuide" => (AXES, frame),
@@ -382,7 +388,7 @@ pub(crate) fn project(plan: &Plan, row: &ResourcesRow, reading: Option<&Reading>
                 || reading.auxiliary.is_some(),
             |ty| {
                 let edges = ["", "unspecified", "leading", "trailing"];
-                project_record::<0>(plan, ty, |field, ty| match field {
+                project_record::<4>(plan, ty, |field, ty| match field {
                     "verticalBarEdge" => {
                         fields.optional(ty, reading.vertical_bar_edge != 0, |_| {
                             Some(Value::str(edges.get(reading.vertical_bar_edge as usize)?))

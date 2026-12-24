@@ -522,6 +522,19 @@ unsafe fn window_font(env: JNIEnv, words: JWindowFont) -> Option<exact_core::sty
     font
 }
 
+#[cfg(exact_android_haptics)]
+session_jni!(Java_exact_android_HapticNative_take(
+    env, session: &mut Session
+) -> JByteArray, fallback(ptr::null_mut()) {
+    let mut kinds = Vec::new();
+    session.engine.take_haptics(|kind| kinds.push(kind));
+    if kinds.is_empty() {
+        ptr::null_mut()
+    } else {
+        new_byte_array(env, &kinds)
+    }
+});
+
 session_jni!(Java_exact_android_Native_takeKept(
     env, session: &mut Session
 ) -> JByteArray, fallback(ptr::null_mut()) {

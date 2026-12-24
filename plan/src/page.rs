@@ -27,6 +27,7 @@ pub const FIELDS: &[&str] = &[
     "canShareFiles",
     "canSharePictures",
     "canOpenFiles",
+    "pictureInPictureEnabled",
     "hasFocus",
     "navigationType",
     "persisted",
@@ -212,6 +213,8 @@ impl Page {
             "canShareFiles" => Some(Value::Bool(self.can_share_files)),
             "canSharePictures" => Some(Value::Bool(self.can_share_pictures)),
             "canOpenFiles" => Some(Value::Bool(self.can_open_files)),
+            // A live browser samples its document. No native host offers the app command.
+            "pictureInPictureEnabled" => Some(Value::Bool(false)),
             "hasFocus" => Some(Value::Bool(self.has_focus)),
             "navigationType" => Some(Value::str(self.navigation_type())),
             "persisted" => Some(Value::Bool(self.persisted)),

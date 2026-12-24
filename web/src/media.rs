@@ -7,27 +7,70 @@ use crate::{
     projection::props,
 };
 use exact_kernel_style::{NodeType, PropId};
-use exact_plan::{BindingKind, NodesRow};
+use exact_plan::{BindingKind, EventKind, NodesRow};
 
 #[derive(Clone, Default)]
 pub(crate) struct Media {
     pub(crate) enabled: bool,
+    picture_events: bool,
 }
 
 impl Media {
     pub(crate) fn init(plan: &mut Plan, census: &mut crate::census::Census) {
-        if plan
-            .nodes
-            .iter()
-            .any(|node| node.node_type == NodeType::Video as u8)
-        {
-            plan.facts.media.enabled = true;
-            census.media.enabled = true;
+        let mut media = Self::default();
+        for (site, node) in plan.view_nodes() {
+            media.enabled |= node.node_type == NodeType::Video as u8;
+            for event in plan.events(&node) {
+                if matches!(
+                    event,
+                    EventKind::Enterpictureinpicture
+                        | EventKind::Leavepictureinpicture
+                        | EventKind::Pictureinpictureerror
+                ) {
+                    if !url_video(plan, site, &node) {
+                        census.refuse(
+                            format!("node:{site}"),
+                            format!("Use {} on a video with a URL source.", event.name()),
+                        );
+                    }
+                    media.picture_events = true;
+                }
+            }
         }
+        census.media = media.clone();
+        plan.facts.media = media;
     }
 
     pub(crate) fn enabled(&self) -> bool {
         self.enabled
+    }
+}
+
+pub(crate) fn url_video(plan: &Plan, site: usize, node: &NodesRow) -> bool {
+    node.node_type == NodeType::Video as u8
+        && props::has_prop(plan, site, PropId::Src)
+        && props::direct(plan, site, PropId::SemanticTag) != Some("audio")
+}
+
+pub(crate) fn picture_target(
+    plan: &Plan,
+    from: Option<usize>,
+    argument: &str,
+) -> Result<(), String> {
+    let literal = serde_json::from_str::<String>(argument).ok();
+    if let Some(id) = &literal {
+        crate::focus::validate(plan, from, id, "requestPictureInPicture")?;
+    }
+    if plan.view_nodes().any(|(site, node)| {
+        url_video(plan, site, &node)
+            && props::has_prop(plan, site, PropId::Id)
+            && literal.as_ref().is_none_or(|id| {
+                props::literal(plan, site, PropId::Id).is_none_or(|target| &target == id)
+            })
+    }) {
+        Ok(())
+    } else {
+        Err("requestPictureInPicture needs a URL video. Pass the id of a video with a src.".into())
     }
 }
 
@@ -75,7 +118,14 @@ pub(crate) fn runtime(plan: &Plan) -> String {
     if !plan.facts.media.enabled() {
         return String::new();
     }
-    crate::events::compact_script(include_str!("media.js"))
+    let commands = crate::commands::selected(plan).picture;
+    let picture = commands || plan.facts.media.picture_events;
+    let source = crate::routes::select_template(include_str!("media.js"), "picture", picture);
+    crate::events::compact_script(&crate::routes::select_template(
+        &source,
+        "picture-command",
+        commands,
+    ))
 }
 
 /// Wire `pagehide` teardown into the transactional runtime when media is active.
@@ -187,6 +237,8 @@ mod tests {
         let out = temp.path().join("site");
         let html = crate::tests::publish(&app, &out);
         assert!(html.contains("<video"), "{html}");
+        assert!(!html.contains("requestPictureInPicture"));
+        assert!(!html.contains("pictureInPictureElement"));
         assert!(html.contains("mediaSync("), "{html}");
         assert!(html.contains("mediaDestroyAll()"), "{html}");
         assert!(html.contains("mediaUnmount("), "{html}");
@@ -232,5 +284,10 @@ mod tests {
         let app = std::path::PathBuf::from(std::env::var("EXACT_BROWSER_APP").unwrap());
         let out = std::path::PathBuf::from(std::env::var("EXACT_BROWSER_OUT").unwrap());
         crate::tests::publish(&app, &out);
+        if std::env::var("EXACT_BROWSER_EMBED").as_deref() == Ok("true") {
+            let build = crate::tests::options(&app, &out.join("embed"));
+            let result = crate::build_embed(&build, &Default::default());
+            assert_eq!(result.exit_code, 0, "{:?}", result.findings);
+        }
     }
 }

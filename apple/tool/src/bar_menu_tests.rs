@@ -321,6 +321,11 @@ fn bar_menu_checks_retained_spacers_and_slot_fills() {
         .replace("column id=", "Space()\n          column id=")
         + space;
     check_mounts(&both, 2, false);
+    check_mounts(
+        &header("column visibility=\"hidden\":\n              text \"Space\""),
+        0,
+        true,
+    );
     let hidden = header(r#"text "Space" visibility="hidden""#);
     for child in [
         "text \"Visible\"",

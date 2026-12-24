@@ -31,7 +31,7 @@ impl Patterns {
     ) -> Result<Self, String> {
         let patterns = Self::read(app, manifest)?;
         reject_if!(!patterns.cues.is_empty()
-            && !exact_core_plan::haptic_commands_required(plan)
+            && !exact_core_plan::any_command(plan, |name, _| name == "haptic")
             && !crate::selection::press_haptics(plan)
             && !super::swift_hooks::needs_gesture_bridge(plan)
             && super::publication::worlds(manifest)?.is_empty() =>

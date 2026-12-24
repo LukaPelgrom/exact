@@ -1040,6 +1040,13 @@ impl Turn<'_> {
                 s.layout.edit(id, j)?.kind = kind;
                 if let Some(driver) = s.layout_links.driver.as_mut() {
                     driver.set_kind(id, kind)?;
+                    // The driver puts a box that leaves the top layer after its siblings.
+                    if on.is_top_layer() && !enable {
+                        let row = s.layout.row(id)?;
+                        if let Some(parent) = row.parent {
+                            driver.place_before(id, parent, s.layout.in_flow(row.next))?;
+                        }
+                    }
                 }
                 // A computed href can change the alignment inherited by the label.
                 if off == LayoutKind::ButtonBox {

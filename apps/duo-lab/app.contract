@@ -237,6 +237,9 @@ component DuoLab:
   // The header already pads each side by 16. Keep that much beyond the strip.
   derive panePadLeft = twoAcross ? "0px" : "max(0px, calc(max(env(-exact-safe-area-corners-inset-left), calc(env(-exact-layout-margins-corners-inset-left) - 16px)) - max(0px, calc((100% - 480px) / 2))))"
   derive panePadRight = twoAcross ? "max(env(-exact-safe-area-corners-inset-right), calc(env(-exact-layout-margins-corners-inset-right) - 16px))" : "max(0px, calc(max(env(-exact-safe-area-corners-inset-right), calc(env(-exact-layout-margins-corners-inset-right) - 16px)) - max(0px, calc((100% - 480px) / 2))))"
+  // The sheet spans the pane. Name each whole calculation, so every host can link both.
+  derive sheetPadLeft = twoAcross ? "calc(max(0px, env(-exact-safe-area-corners-inset-left) - env(viewport-segment-left 1 0)) + 16px)" : "calc(max(0px, env(-exact-safe-area-corners-inset-left) - max(0px, calc((100% - 480px) / 2))) + 16px)"
+  derive sheetPadRight = twoAcross ? "calc(max(0px, env(-exact-safe-area-corners-inset-right) - 0px) + 16px)" : "calc(max(0px, env(-exact-safe-area-corners-inset-right) - max(0px, calc((100% - 480px) / 2))) + 16px)"
   action choose(id: number):
     selected = id
   action selectTab(name: string):
@@ -787,7 +790,7 @@ component DuoLab:
                         text "Note" font-size=20 font-weight=700 testId="note-title"
                       text "This pushed route hides the tab bar on purpose, to test a route without one; Back shows it again. The sheet below holds a textarea; its keyboard shortens the viewport (resizes-content)." class=Note
                         padding-top=8
-                    column id="note-sheet" testId="note-sheet" position="absolute" bottom=0 left=paneLeft right=paneRight height=sheetPx max-height=(twoDown ? "min(calc(100% - env(-exact-safe-area-corners-inset-top) - 72px), max(calc(100% - env(viewport-segment-top 0 1)), calc((env(viewport-segment-top 0 1) - 100%) * 1000)))" : "calc(100% - 72px)") box-sizing="border-box" padding=16 padding-right=`calc(max(0px, env(-exact-safe-area-corners-inset-right) - ${paneRight}) + 16px)` padding-bottom="calc(env(-exact-safe-area-corners-inset-bottom) + 16px)" padding-left=`calc(max(0px, env(-exact-safe-area-corners-inset-left) - ${paneLeft}) + 16px)` gap=12 background-color="-exact-secondary-background" border-top-left-radius=20 border-top-right-radius=20 transition="height -exact-spring(300, 30, 1)":
+                    column id="note-sheet" testId="note-sheet" position="absolute" bottom=0 left=paneLeft right=paneRight height=sheetPx max-height=(twoDown ? "min(calc(100% - env(-exact-safe-area-corners-inset-top) - 72px), max(calc(100% - env(viewport-segment-top 0 1)), calc((env(viewport-segment-top 0 1) - 100%) * 1000)))" : "calc(100% - 72px)") box-sizing="border-box" padding=16 padding-right=sheetPadRight padding-bottom="calc(env(-exact-safe-area-corners-inset-bottom) + 16px)" padding-left=sheetPadLeft gap=12 background-color="-exact-secondary-background" border-top-left-radius=20 border-top-right-radius=20 transition="height -exact-spring(300, 30, 1)":
                       column heightDragFor="note-sheet" heightrelease=snapSheet touch-action="none" testId="sheet-handle" aria-label="Resize the note sheet" gap=3:
                         text "Note" font-size=18 font-weight=600
                         text "Drag to resize" font-size=11 color="-exact-secondary-label"

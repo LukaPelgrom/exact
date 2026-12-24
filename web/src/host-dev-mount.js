@@ -9,7 +9,8 @@ filter(n=>sites.includes(+n.dataset.site)).map(n=>{
         for(const frame of frames){
           if(!Array.isArray(frame)||frame.length!==2)throw invalid();
           const [kind,key]=frame;
-          if(kind==='u'&&Number.isSafeInteger(key)&&key>=0){
+/*slot-frames{*/          if(kind==='s'&&Number.isSafeInteger(key)&&key>=0)continue;
+/*}else{*//*}slot-frames*/          if(kind==='u'&&Number.isSafeInteger(key)&&key>=0){
             if(e===n)use_id=key;
           }else if(Number.isSafeInteger(kind)&&kind>=0&&typeof key==='string'&&/:\d+$/.test(key)){
             keys.push(key.slice(0,key.lastIndexOf(':')));

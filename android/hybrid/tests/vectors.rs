@@ -247,3 +247,273 @@ fn unlinked_vector_plan_fails_closed_without_exact_vectors_cfg() {
         "expected exact_vectors refusal, got: {err}"
     );
 }
+
+#[test]
+fn android_link_role_keeps_its_wire_number_with_or_without_vectors() {
+    use exact_android::{FixedMeasure, Session};
+    use exact_engine_api::{SafeAreaInsets, Viewport};
+    let icon = if cfg!(exact_vectors) {
+        "      svg width=24 height=24 viewBox=\"0 0 24 24\"\n        path d=\"M4 12 L20 12\"\n"
+    } else {
+        ""
+    };
+    let plan = contract::compile(&format!(
+        "component App\n  view\n    column\n{icon}      text \"Details\" role=\"link\" testId=\"link\"\n"
+    )).unwrap();
+    assert!(!exact_core_link::plan_uses_images(&plan));
+    assert_eq!(
+        exact_core_link::plan_uses_vectors(&plan),
+        cfg!(exact_vectors)
+    );
+    let viewport = Viewport {
+        width: 390.,
+        height: 844.,
+        font: 16.,
+    };
+    let mut host = Session::boot(
+        &plan.encode(),
+        1,
+        viewport,
+        SafeAreaInsets::default(),
+        FixedMeasure,
+    )
+    .unwrap();
+    let mut view = wire::Mirror::default();
+    view.apply(&host.take_and_acknowledge_delta().unwrap());
+    let node = view.by_test_id("link").unwrap();
+    assert_eq!(host.snapshot().role(node), Some(exact_scene::Role::Link));
+    assert_eq!(view.nodes[&node].role, 39);
+}
+
+#[test]
+fn image_and_link_fallbacks_are_independent_of_drawing_support() {
+    let bitmap = "      image \"symbol:check\" width=24 height=24\n";
+    let svg =
+        "      svg width=24 height=24 viewBox=\"0 0 24 24\"\n        path d=\"M4 12 L20 12\"\n";
+    for (image, vector) in [(false, false), (true, false), (false, true), (true, true)] {
+        let icon = [
+            if image { bitmap } else { "" },
+            if vector { svg } else { "" },
+        ]
+        .concat();
+        for role in ["img link", "IMAGE link", "future img link", "link image"] {
+            let plan = contract::compile(&format!(
+                "component App\n  view\n    column\n{icon}      text \"Details\" role=\"{role}\" testId=\"target\"\n"
+            )).unwrap();
+            assert_eq!(exact_core_link::plan_uses_images(&plan), image);
+            assert_eq!(exact_core_link::plan_uses_vectors(&plan), vector);
+            let link = role == "link image";
+            assert_eq!(
+                exact_core_link::plan_uses_link_role(&plan),
+                link,
+                "{role} {icon}"
+            );
+            if cfg!(exact_canvas_images) == image && cfg!(exact_vectors) == vector {
+                let (role, tag) = published_role(&plan.encode());
+                if link {
+                    assert_eq!((role, tag), (exact_scene::Role::Link, 39));
+                } else {
+                    assert_eq!((role, tag), (exact_scene::Role::Image, 6));
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn role_and_href_choices_respect_a_shared_condition() {
+    for (href_guard, guard, yes, no, link) in [
+        ("active", "active", "button", "", false),
+        ("active", "active", "", "button", true),
+        ("active", "active", "button", "link", true),
+        ("active", "separate", "button", "", true),
+        ("enabled", "enabled", "button", "", false),
+        ("negated", "negated", "button", "", false),
+        ("ready", "active", "button", "", false),
+        ("active", "ready", "button", "", false),
+        ("enabled", "active", "button", "", false),
+        ("active", "enabled", "button", "", false),
+        ("enabled", "enabled", "", "button", true),
+        ("enabled", "other", "button", "", true),
+        ("active", "other", "button", "", true),
+    ] {
+        for (url, role) in [
+            (
+                format!(r#"({href_guard} ? "https://example.com" : "")"#),
+                format!(r#"({guard} ? "{yes}" : "{no}")"#),
+            ),
+            (
+                format!(r#"({href_guard} ? "https://example.com" : "")"#),
+                "displayRole".into(),
+            ),
+            ("address".into(), "displayRole".into()),
+        ] {
+            let plan = contract::compile(&format!(
+                r#"component App
+  state active = true
+  state separate = false
+  derive other = separate
+  derive enabled = active
+  derive ready = enabled
+  derive negated = !active
+  derive displayRole = {guard} ? "{yes}" : "{no}"
+  derive address = {href_guard} ? "https://example.com" : ""
+  view
+    link href={url} role={role} testId="target"
+      text "Details"
+"#
+            ))
+            .unwrap();
+            assert!(exact_core_link::plan_uses_hrefs(&plan));
+            assert_eq!(
+                exact_core_link::plan_uses_link_role(&plan),
+                link,
+                "{href_guard} {guard} {yes} {no} {url} {role}"
+            );
+            #[cfg(all(exact_native, exact_hrefs))]
+            check_role(
+                &plan.encode(),
+                matches!(guard, "separate" | "other") || yes.is_empty(),
+            );
+        }
+    }
+}
+
+#[cfg(all(exact_native, exact_hrefs))]
+#[test]
+fn shared_guard_updates_android_link_presentation_and_activation() {
+    use exact_scene::Role::{Button, Link};
+
+    const URL: &str = "https://example.com/details";
+    for (yes, no, inactive_url, initial, inactive) in [
+        ("button", "", None, Button, Button),
+        ("", "button", None, Link, Button),
+        ("button", "link", None, Button, Link),
+        // With a fixed destination only the role changes on the wire.
+        ("button", "", Some(URL), Button, Link),
+    ] {
+        let plan = contract::compile(&format!(
+            r#"component App
+  state active = true
+  derive address = active ? "{URL}" : "{}"
+  derive displayRole = active ? "{yes}" : "{no}"
+  action toggle
+    active = !active
+  view
+    column
+      button press=toggle testId="toggle"
+        text "Toggle"
+      link href=address role=displayRole testId="target"
+        text "Details"
+"#,
+            inactive_url.unwrap_or_default()
+        ))
+        .unwrap();
+        assert!(exact_core_link::plan_uses_hrefs(&plan));
+        assert_eq!(
+            exact_core_link::plan_uses_link_role(&plan),
+            initial == Link || inactive == Link
+        );
+
+        let mut host = role_session(&plan.encode());
+        let mut view = wire::Mirror::default();
+        let mut mounted = None;
+        for (time, role, destination) in [
+            (0, initial, Some(URL)),
+            (16, inactive, inactive_url),
+            (32, initial, Some(URL)),
+        ] {
+            if time != 0 {
+                let toggle = view.by_test_id("toggle").unwrap();
+                assert!(host.press(view.revision, toggle, view.nodes[&toggle].generation, time));
+            }
+            let change = view.apply(&host.take_and_acknowledge_delta().unwrap());
+            assert_eq!(change.whole, time == 0);
+            let id = view.by_test_id("target").unwrap();
+            let node = &view.nodes[&id];
+            let identity = (id, node.generation);
+            assert_eq!(*mounted.get_or_insert(identity), identity);
+            assert_eq!(host.snapshot().role(id), Some(role));
+            assert_eq!(node.role, exact_android::wire_role(role));
+            let href = host.snapshot().row::<exact_scene::Href>(id);
+            assert_eq!(href.map(|(_, url)| url.as_str()), destination);
+            if destination.is_some() {
+                assert_ne!(node.flags & wire::PRESSABLE, 0);
+            }
+            assert_eq!(
+                host.press_or_external_href(view.revision, id, node.generation, time + 1)
+                    .as_deref(),
+                destination
+            );
+        }
+    }
+}
+
+#[test]
+fn role_overrides_only_its_own_implicit_link() {
+    for (role, link) in [
+        (r#""button""#, false),
+        (r#""button link""#, false),
+        (r#""link""#, true),
+        (r#""""#, true),
+        (r#"(active ? "button" : "")"#, true),
+    ] {
+        let plan = contract::compile(&format!(
+            r#"component App
+  state active = true
+  view
+    link href="https://example.com" role={role} testId="target"
+      text "Details"
+"#
+        ))
+        .unwrap();
+        assert!(exact_core_link::plan_uses_hrefs(&plan));
+        assert_eq!(exact_core_link::plan_uses_link_role(&plan), link, "{role}");
+        #[cfg(all(exact_native, exact_hrefs))]
+        check_role(&plan.encode(), role == r#""link""# || role == r#""""#);
+    }
+    let mixed = contract::compile(
+        r#"component App
+  view
+    column
+      link href="https://example.com" role="button"
+        text "Button"
+      link href="https://example.org" testId="target"
+        text "Details"
+"#,
+    )
+    .unwrap();
+    assert!(exact_core_link::plan_uses_link_role(&mixed));
+    #[cfg(all(exact_native, exact_hrefs))]
+    check_role(&mixed.encode(), true);
+}
+
+#[cfg(all(exact_native, exact_hrefs))]
+fn check_role(plan: &[u8], link: bool) {
+    let (role, tag) = published_role(plan);
+    assert_eq!(role == exact_scene::Role::Link, link);
+    assert_eq!(tag == 39, link);
+}
+
+fn role_session(plan: &[u8]) -> exact_android::Session {
+    use exact_android::{FixedMeasure, Session};
+    use exact_engine_api::{SafeAreaInsets, Viewport};
+    let viewport = Viewport {
+        width: 390.,
+        height: 844.,
+        font: 16.,
+    };
+    Session::boot(plan, 1, viewport, SafeAreaInsets::default(), FixedMeasure).unwrap()
+}
+
+fn published_role(plan: &[u8]) -> (exact_scene::Role, u8) {
+    let mut session = role_session(plan);
+    let mut view = wire::Mirror::default();
+    view.apply(&session.take_and_acknowledge_delta().unwrap());
+    let id = view.by_test_id("target").expect("mounted role");
+    let scene = session.snapshot();
+    (
+        scene.role(id).expect("published role"),
+        view.nodes[&id].role,
+    )
+}

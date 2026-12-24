@@ -7,10 +7,12 @@
 //! Cubes use explicit multiplication rather than `powi`'s unspecified precision.
 
 pub mod calc;
+mod derived;
 mod legacy;
 mod mix;
 mod srgb_lut;
 use calc::Kind;
+pub use derived::parse_canvas_derived;
 use exact_num::css_f64 as number;
 use legacy::{
     alpha_arg, alpha_value, args, component, hsl, hwb, trim, trim_start, words, Arg, SPACE,
@@ -41,10 +43,11 @@ pub enum Space {
     Rec2100Hlg,
     Rec2100Linear,
     /// An `hsl()` colour as written: hue in degrees, saturation and
-    /// lightness in percent. Only [`Parsed::Legacy`] holds one.
+    /// lightness in percent. [`Parsed::Legacy`] holds one, or a
+    /// [`Parsed::Wide`] from [`parse_canvas_derived`] with a missing component.
     Hsl,
     /// An `hwb()` colour as written: hue in degrees, whiteness and blackness
-    /// in percent, unclamped above. Only [`Parsed::Legacy`] holds one.
+    /// in percent, unclamped above. Held where an `hsl()` colour is.
     Hwb,
 }
 
@@ -161,13 +164,16 @@ pub fn parse_canvas(input: &str) -> Option<Parsed> {
 
 /// Replace each math function in a colour with its value and canonical unit.
 fn computed(input: &str) -> Option<String> {
-    let (name, mut rest) = input.split_once('(')?;
+    let (prefix, rest) = input.split_at(input.find('(')? + 1);
     if !rest.contains('(') {
         return None;
     }
-    let mut out = String::with_capacity(input.len());
-    out.push_str(name);
-    out.push('(');
+    computed_args(prefix, rest)
+}
+
+fn computed_args(prefix: &str, mut rest: &str) -> Option<String> {
+    let mut out = String::with_capacity(prefix.len() + rest.len());
+    out.push_str(prefix);
     while let Some(open) = rest.find('(') {
         let ident = |b: u8| b.is_ascii_alphanumeric() || b == b'-' || b == b'_';
         let start = rest.as_bytes()[..open]
@@ -198,7 +204,7 @@ fn parse_inner(input: &str, polar_hue: fn(&str) -> Option<Arg>, computed: bool) 
         return None;
     }
     if b[0] == b'#' {
-        return legacy::hex_color(&s[1..]).map(bytes);
+        return legacy::hex_color(&s[1..]).map(from_bytes);
     }
     if b[b.len() - 1] == b')' {
         let (name, body) = s[..b.len() - 1].split_once('(')?;
@@ -237,17 +243,17 @@ fn parse_inner(input: &str, polar_hue: fn(&str) -> Option<Arg>, computed: bool) 
     if b.len() == 12 && s.eq_ignore_ascii_case("currentcolor") {
         return Some(Parsed::Current);
     }
-    legacy::simple(s).map(bytes)
+    legacy::simple(s).map(from_bytes)
 }
 
 /// A colour written as its bytes (hex, named, `transparent`).
-fn bytes(c: Rgba8) -> Parsed {
-    let w = Wide::new(
-        Space::Srgb,
-        [c.r, c.g, c.b].map(|v| f64::from(v) / 255.0),
-        c.a,
-    );
-    Parsed::Legacy(c, w)
+fn from_bytes(c: Rgba8) -> Parsed {
+    Parsed::Legacy(c, bytes(c))
+}
+
+fn bytes(c: Rgba8) -> Wide {
+    let c3 = [c.r, c.g, c.b].map(|v| f64::from(v) / 255.0);
+    Wide::new(Space::Srgb, c3, c.a)
 }
 
 /// The CSS rule a colour function [`parse`] refuses breaks, for a

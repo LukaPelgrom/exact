@@ -75,7 +75,7 @@ internal object ExactPredictiveBack {
 
 internal class PredictiveBackController {
     val phase: ExactPredictiveBack.Phase = ExactPredictiveBack.Phase.IDLE
-    val holdsStatus get() = false
+    val inProgress get() = false
     val isActive: Boolean = false
     val outgoingNodeId: Int = 0
     val lastInvokedExpectedVisit: Long = ExactPredictiveBack.UNSET_VISIT

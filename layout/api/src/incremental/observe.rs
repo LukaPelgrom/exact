@@ -273,13 +273,22 @@ impl Default for ObservedNode {
 
 const MIXED: u8 = 1;
 const GAPS: u8 = 2;
+const NAMELESS: u8 = 4;
 
 impl ObservedNode {
     /// Whether the layouts among the answers are not all of the run `run_serial`, so that
     /// the records of the children do not cover them.
     #[inline(always)]
     pub(crate) fn mixed(&self) -> bool {
-        self.flags & MIXED != 0
+        self.flags & (MIXED | NAMELESS) != 0
+    }
+    /// Sets the serial of the run that made the accepted layout. Where that run is not known
+    /// the serial is a new one, which no child's record has until another run answers.
+    pub(super) fn set_run(&mut self, serial: u64, known: bool) {
+        if serial != self.run_serial {
+            self.run_serial = serial;
+            self.flags = self.flags & !NAMELESS | if known { 0 } else { NAMELESS };
+        }
     }
     #[inline(always)]
     pub(crate) fn set_mixed(&mut self, mixed: bool) {
@@ -760,10 +769,11 @@ impl<T: LayoutTree> crate::job::Asking<'_, T> {
             }
             mixed |= made.is_none_or(|run| run != obs.run_serial && (had || !placed));
             if placed {
-                obs.run_serial = made.unwrap_or_else(|| {
+                let serial = made.unwrap_or_else(|| {
                     self.state.pass_serial = self.state.pass_serial.wrapping_add(1).max(1);
                     self.state.pass_serial
                 });
+                obs.set_run(serial, made.is_some());
             }
         }
         obs.set_mixed(mixed);

@@ -13,6 +13,26 @@ fn short_circuit_chains_print_each_operand_once() {
 }
 
 #[test]
+fn badge_ink_tests_presence_without_structural_equality() {
+    let html = crate::expr_tests::build(
+        r#"component App:
+  state ink: string? = none
+  action change:
+    ink = some("low.ink")
+  view:
+    column:
+      button "Change" press=change
+      text "Fixed" color-scheme=(match some("low.ink") { case some(_) => none, case none => "dark" })
+      text "Live" color-scheme=(match ink { case some(_) => none, case none => "light" })
+"#,
+    )
+    .unwrap();
+    assert!(html.contains("color-scheme:light;"));
+    assert!(!html.contains("color-scheme:dark;"));
+    assert!(!html.contains("const equal="));
+}
+
+#[test]
 fn seeded_option_matches_read_each_subject_once() {
     let compiled = contract::compile(
         r#"fn part(s: string) -> string = match s.split("/").at(0) { case some(x) => x, case none => "missing" }

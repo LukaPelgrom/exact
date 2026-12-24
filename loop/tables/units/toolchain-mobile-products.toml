@@ -1,0 +1,12 @@
+check = "cargo test -p exact-toolchain --test targets seeded_mobile_products_check_source_and_signing_inputs -- --exact --ignored"
+measured_ms = 3161
+budget_ms = 6400
+readings_ms = [2817, 3161, 2451, 2555, 2686]
+
+gate = true
+
+package = "exact-toolchain"
+
+paths = ["toolchain"]
+
+reason = "A store build archives only the sources that the app selects, its profile grants what the app declares under one identity, and a copied or signed file that differs from its receipt is refused."

@@ -92,19 +92,29 @@ impl<'a> App<'a> {
 
     /// The root's names an expression reads, through derives.
     fn reads(&self, e: &Expr) -> Reads {
-        let mut names = Vec::new();
-        idents(e, &mut names);
+        let mut pending = vec![e];
         let mut seen = BTreeSet::new();
         let mut reads = Reads::default();
-        while let Some(name) = names.pop() {
-            if !seen.insert(name.clone()) {
+        while let Some(expr) = pending.pop() {
+            if matches!(expr, Expr::Call(name, _, _) if name == "splitCollapsed")
+                && !self.file.fns.iter().any(|f| f.name == "splitCollapsed")
+            {
+                reads.viewport = true;
+                continue;
+            }
+            let Expr::Ident(name, _) = expr else {
+                pending.extend(expr.operands());
+                continue;
+            };
+            let name = name.as_str();
+            if !seen.insert(name) {
                 continue;
             }
             let r = self.root;
             if let Some(d) = r.derives.iter().find(|d| d.name == name) {
-                idents(&d.expr, &mut names);
-            } else if self.states.contains(name.as_str()) {
-                reads.states.insert(name);
+                pending.push(&d.expr);
+            } else if self.states.contains(name) {
+                reads.states.insert(name.to_owned());
             } else if let Some(resource) = r.resources.iter().find(|x| x.name == name) {
                 if resource.source == "exactViewport" {
                     reads.viewport = true;

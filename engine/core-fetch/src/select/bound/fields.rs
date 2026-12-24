@@ -36,7 +36,7 @@ struct Mapped<'a> {
 }
 
 fn scalar(shape: &Shape) -> &Shape {
-    match shape {
+    match shape.without_default() {
         Shape::Option(inner) => inner,
         shape => shape,
     }
@@ -89,9 +89,12 @@ impl Numbers for Mapped<'_> {
             values.try_reserve(fields.len())?;
             for (slot, (value, (_, shape))) in found.into_iter().zip(fields).enumerate() {
                 let (value, actual) = value.unwrap_or((None, "missing"));
-                match (value, shape, actual) {
+                match (value, shape.without_default(), actual) {
                     (Some(v), Shape::Option(_), _) => values.push(Value::some(v)),
                     (Some(v), _, _) => values.push(v),
+                    (None, _, "missing") if shape.has_default() => {
+                        values.push(shape.spelled_default().ok_or(Bad)?);
+                    }
                     (None, Shape::Option(_), "missing" | "null") => values.push(Value::NONE),
                     _ => {
                         let expected = scalar_kind(shape);

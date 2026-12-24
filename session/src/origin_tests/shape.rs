@@ -46,7 +46,7 @@ fn refused(data: &Path) -> String {
 }
 
 /// Each edit of the base source, as replacements that must each match exactly once.
-const EDITS: [(&str, &[(&str, &str)]); 7] = [
+const EDITS: [(&str, &[(&str, &str)]); 8] = [
     (
         "reorder",
         &[(
@@ -74,6 +74,13 @@ const EDITS: [(&str, &[(&str, &str)]); 7] = [
             ("  body: string,\n", "  body: string,\n  more: string,\n"),
             ("body=\"b\"", "body=\"b\", more=\"m\""),
         ],
+    ),
+    (
+        "defaulted",
+        &[(
+            "  body: string,\n",
+            "  body: string,\n  pinned: bool = false,\n",
+        )],
     ),
     (
         "removed",

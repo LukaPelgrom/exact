@@ -911,8 +911,8 @@ struct Waiting {
     seq: u64,
     /// The host it reads; `None` for the engine.
     host: Option<String>,
-    /// Checked once since it arrived.
-    asked: bool,
+    /// Next observation if no driver or carrier record arrives first.
+    next: Instant,
     until: api::Until,
     by: Instant,
     tell: mpsc::Sender<Reply>,
@@ -940,8 +940,12 @@ fn is_web(name: &str) -> bool {
     name.split('#').next() == Some("web")
 }
 
+fn is_ios(name: &str) -> bool {
+    name.split('#').next() == Some("ios")
+}
+
 fn work_checkpoint(local: &Option<Live>, hosts: &hosts::Running, host: &str) -> String {
-    if is_web(host) {
+    if is_web(host) || is_ios(host) {
         hosts.checkpoint(host)
     } else {
         engine_checkpoint(local)
@@ -967,7 +971,7 @@ fn serve(begun: Begun, mut local: Option<Live>, demand: Option<&Deferred>) {
         result,
     };
     loop {
-        let soonest = (waiting.iter().map(|w| w.by))
+        let soonest = (waiting.iter().map(|w| w.next))
             .chain(held.iter().map(|h| h.by))
             .chain(handles.deadline())
             .min();
@@ -1028,11 +1032,20 @@ fn serve(begun: Begun, mut local: Option<Live>, demand: Option<&Deferred>) {
                 let host = handles::Handles::target(&op).expect("blocked host");
                 let _ = tell.send(reply(checkpoint(host), seq, err));
             }
-            Ok(Msg::Call(seq, Ok(Op::StartOpen { host, url }), tell)) => {
+            Ok(Msg::Call(
+                seq,
+                Ok(op @ (Op::StartOpen { .. } | Op::StartLiveOpen { .. })),
+                tell,
+            )) => {
+                let (host, url, live) = match op {
+                    Op::StartOpen { host, url } => (host, url, false),
+                    Op::StartLiveOpen { host, url } => (host, url, true),
+                    _ => unreachable!(),
+                };
                 let checkpoint = checkpoint(&host);
                 let owner = hosts.owner();
                 let result = handles
-                    .start(&mut hosts, host, url, owner)
+                    .start(&mut hosts, host, url, live, owner)
                     .map(api::Answer::Handle);
                 let _ = tell.send(reply(checkpoint, seq, result));
             }
@@ -1092,7 +1105,7 @@ fn serve(begun: Begun, mut local: Option<Live>, demand: Option<&Deferred>) {
                         waiting.push(Waiting {
                             seq,
                             host,
-                            asked: false,
+                            next: Instant::now(),
                             until,
                             by,
                             tell,
@@ -1211,6 +1224,7 @@ fn serve(begun: Begun, mut local: Option<Live>, demand: Option<&Deferred>) {
                 if let Some(host) = w.host.as_deref() {
                     if let Some(busy) = handles.blocked_host(host) {
                         if w.by > now {
+                            w.next = w.by;
                             return true;
                         }
                         let _ = w.tell.send(reply(hosts.checkpoint(host), w.seq, Err(busy)));
@@ -1219,10 +1233,16 @@ fn serve(begun: Begun, mut local: Option<Live>, demand: Option<&Deferred>) {
                 }
                 // A deferred reply can finish the last call without committing a turn.
                 let data_ready = quiet && matches!(w.until, api::Until::TestData);
-                if w.asked && !moved && !data_ready && w.by > now {
+                if !moved && !data_ready && w.next > now {
                     return true;
                 }
-                w.asked = true;
+                // Native wakes have no socket notification. Poll only while a
+                // client is waiting on a live host.
+                w.next = if w.host.as_deref().is_some_and(|host| hosts.live(host)) {
+                    w.by.min(now + Duration::from_millis(50))
+                } else {
+                    w.by
+                };
                 let held = match &w.host {
                     None => match local.as_mut().expect("engine wait").holds(&w.until) {
                         Ok(seen) => hosts::Hold::Met(seen),
@@ -1334,8 +1354,8 @@ fn ask<E: Carries + Resolved + Provenance>(
                         return vec![];
                     }
                     let mut table = faults.lock();
-                    if table.deliver(Release::Call(&asked.source), |reply| {
-                        state.test_delivery(asked.ticket, reply)
+                    if table.deliver(Release::Call(&asked.source), |reply, fixture| {
+                        state.test_delivery(asked.ticket, reply, fixture)
                     }) {
                         return vec![];
                     }

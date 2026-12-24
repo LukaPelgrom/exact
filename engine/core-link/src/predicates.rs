@@ -165,6 +165,27 @@ pub fn plan_uses_button_face(p: &Plan) -> bool {
     })
 }
 
+pub fn plan_uses_android_progress(p: &Plan) -> bool {
+    p.nodes.iter().any(|n| {
+        n.node_type == NodeType::Control as u8
+            && node_bindings(p, &n)
+                .any(|b| b.is_prop(PropId::Type) && b.direct_text(p) == Some("progress"))
+    })
+}
+
+/// Native control defaults read the same palette as authored colour roles.
+pub fn plan_uses_android_palette(p: &Plan) -> bool {
+    plan_uses_colour_roles(p)
+        || plan_uses_android_progress(p)
+        || p.bindings.iter().any(|b| {
+            b.is_prop(PropId::ButtonStyle)
+                && word_binding_active(p, &b, |name| {
+                    exact_kernel_style::generated::button_style(name)
+                        .is_some_and(|style| matches!(style.look, "fill" | "soft" | "ua"))
+                })
+        })
+}
+
 /// A clip and its corners must belong to the same node. A bound overflow can change at runtime.
 pub fn plan_uses_android_rounded_clips(plan: &Plan) -> bool {
     use crate::paint::PaintValue::{Em, Percent, Points, Rem};
@@ -583,22 +604,7 @@ pub fn plan_uses_vectors(p: &Plan) -> bool {
     p.nodes.iter().any(|n| n.node_type == NodeType::Svg as u8)
 }
 
-/// Whether `p` declares any `href` property binding that can resolve to an external URL
-/// (matching `core-engine` `publication.rs`: non-empty and not a single-leading-slash app path).
-pub fn plan_uses_hrefs(p: &Plan) -> bool {
-    p.bindings.iter().any(|b| {
-        if !b.is_prop(PropId::Href) {
-            return false;
-        }
-        let mut may_be_external = false;
-        let closed = exact_core_plan::closed_words(p, &b, |val| {
-            if !val.is_empty() && (!val.starts_with('/') || val.starts_with("//")) {
-                may_be_external = true;
-            }
-        });
-        !closed || may_be_external
-    })
-}
+pub use exact_core_plan::{plan_uses_hrefs, plan_uses_link_role};
 
 /// The only member of a constant gesture dataset. Conditional values and
 /// additional properties require a host that can rebind the whole program.

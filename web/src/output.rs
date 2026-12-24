@@ -540,7 +540,7 @@ pub(crate) fn publish_recorded(
 
 #[cfg(test)]
 #[path = "publication_tests.rs"]
-mod tests;
+pub(crate) mod tests;
 
 #[cfg(test)]
 #[path = "output_tests.rs"]

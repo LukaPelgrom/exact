@@ -1,7 +1,10 @@
 //! A refusal belongs to the recorded turn. An action keeps the evaluator's diagnostic,
 //! including the operand and byte offset when the fault came from its body.
+use crate::{data::DataPath, CoreEngine};
 use alloc::{format, string::String};
+use exact_core::{layout_seam::LayoutRefusalKey, CoreFault};
 use exact_core_plan::{ActionError, ReadSite, Trap};
+use exact_engine_api::{Refusal, Verdict};
 use exact_plan::{ActionsId, Plan};
 
 exact_core::layout_diagnostics! {
@@ -30,6 +33,71 @@ pub struct ActionRefusal {
     pub retry: bool,
     #[cfg(feature = "development")]
     pub detail: Option<String>,
+}
+
+impl<const DATA: bool, const EDITS: bool, const ROUTES: bool, const SELECT: u32>
+    CoreEngine<DATA, EDITS, ROUTES, SELECT>
+where
+    Self: DataPath,
+{
+    /// The refusal of the last resize, by the solver's name and with its fix, if it was
+    /// refused so: as `open` refuses the same layout at boot.
+    pub fn resize_refusal(&self) -> Option<Refusal> {
+        self.log.resize_refusal()
+    }
+
+    /// The diagnostic key for a recorded action or layout refusal.
+    pub fn refusal(&self, turn: u64) -> Option<&'static str> {
+        self.log.refusal::<SELECT>(turn)
+    }
+
+    /// The mounted handler and its original refusal, for a host to display.
+    pub fn action_refusal(&self, turn: u64) -> Option<&ActionRefusal> {
+        self.log.action_refusal(turn)
+    }
+
+    /// The last recorded turn's inset repair, when the host links it.
+    pub fn inset_error(&self) -> Option<String> {
+        let CoreFault::LayoutRefused(insets) = LayoutRefusalKey::UNSTABLE_INSETS else {
+            return None;
+        };
+        let key = self.refusal(self.recorded().checked_sub(1)?)?;
+        (key == insets.key()).then(|| {
+            let error = format!("turn CommitRefused ({key}). {}", insets.fix());
+            exact_core::layout_diagnostics! {
+                let mut error = error;
+                if let Some(session) = &self.session {
+                    describe_insets(&mut error, session);
+                }
+            }
+            error
+        })
+    }
+
+    /// Display a refused input after rollback, even when the host has no turn inspector.
+    pub fn turn_error(&self, verdict: Verdict) -> String {
+        let styles = SELECT & (exact_core_plan::MOUNTED_STYLE | exact_core_plan::BOUND_STYLE) != 0;
+        if verdict == Verdict::CommitRefused {
+            if let Some(error) = self.inset_error() {
+                return error;
+            }
+        }
+        if (styles || cfg!(not(exact_literal_timers))) && verdict == Verdict::CommitRefused {
+            let last = self.action_refusal(self.recorded().saturating_sub(1));
+            match last.map(|r| &r.error) {
+                Some(ActionError::MalformedStyle { binding }) if styles => {
+                    let detail = exact_core_plan::style_refusal(&self.plan, *binding);
+                    return format!("turn {verdict:?}. {detail}");
+                }
+                #[cfg(not(exact_literal_timers))]
+                Some(ActionError::TaskInterval) => {
+                    return "TaskInterval: use a whole delay from 1 through 4294967295 ms".into();
+                }
+                _ => {}
+            }
+        }
+        format!("turn {verdict:?}; inspect the engine record")
+    }
 }
 
 impl ActionRefusal {

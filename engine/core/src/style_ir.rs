@@ -205,7 +205,7 @@ impl StylePropId {
         }
         match self {
             Self::FONT_STYLE | Self::FONT_VARIANT_NUMERIC => matches!(v, Keyword(0..=1)),
-            Self::FONT_FAMILY => matches!(v, Keyword(_)),
+            Self::FONT_FAMILY => matches!(v, Keyword(_) | Auto),
             Self::GRID_COLUMNS => matches!(v, GridColumns(1..)),
             Self::GRID_COLUMN | Self::GRID_ROW => match v {
                 GridPlacement([start, end]) => {
@@ -1398,6 +1398,8 @@ impl ComputedStyle {
                 self.text.face.numeric = k as u8;
                 self.inherits &= !(1 << 8);
             }
+            // Explicit inheritance keeps both the parent's family and its dependency bit.
+            (P::FONT_FAMILY, StyleValue::Auto) => {}
             (P::FONT_FAMILY, StyleValue::Keyword(k)) => {
                 self.text.face.family = k;
                 self.inherits &= !(1 << 9);

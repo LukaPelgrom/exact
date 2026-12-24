@@ -946,10 +946,12 @@ fn touch_action_for_spec(spec: &GestureSpec, scroll: ScrollPolicy) -> TouchActio
             }
             | GestureSpec::Pinch { .. }
             | GestureSpec::Rotate { .. } => TouchAction::NONE,
-            GestureSpec::Pan { .. } => TouchAction::from_bits(TouchAction::PINCH_ZOOM),
-            GestureSpec::Tap { required_taps, .. } if *required_taps >= 2 => {
-                TouchAction::MANIPULATION
-            }
+            // No pan bit survives `BlockScroll` (LLP 1215.000 D3), so a
+            // double tap keeps only pinch zoom, never `manipulation`.
+            GestureSpec::Pan { .. }
+            | GestureSpec::Tap {
+                required_taps: 2.., ..
+            } => TouchAction::from_bits(TouchAction::PINCH_ZOOM),
             _ => TouchAction::NONE,
         },
         ScrollPolicy::DirectionalLock | ScrollPolicy::HandoffScroll => match spec {

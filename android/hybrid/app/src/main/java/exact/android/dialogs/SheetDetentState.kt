@@ -811,6 +811,11 @@ internal class SheetCardLayout(
         }
     }
 
+    override fun dispatchGenericMotionEvent(ev: MotionEvent): Boolean {
+        if (ev.actionMasked == MotionEvent.ACTION_SCROLL && isBlockedByPredictiveBack()) return true
+        return super.dispatchGenericMotionEvent(ev)
+    }
+
     override fun onInterceptTouchEvent(ev: MotionEvent): Boolean {
         if (detentState == null || isBlockedByPredictiveBack() || !canDrag()) {
             if (trackingDrag || isDraggingDetent) cancelDragToCurrentDetent()

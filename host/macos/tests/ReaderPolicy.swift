@@ -38,5 +38,57 @@ struct ReaderPolicy {
     precondition(late == .cancel)
     let missing = await detached.decision(blank, .other, mainFrame: true)
     precondition(missing == .cancel)
+    await readerLinks()
+  }
+
+  @MainActor static func readerLinks() async {
+    let gate = ReaderLinkGate(localPolicy: { true }, height: { _ in })
+    let link = "https://example.invalid/"
+    func check(
+      _ href: String, _ type: WKNavigationType = .linkActivated,
+      fromMain: Bool = true, toMain: Bool? = true, current: String = "about:blank"
+    ) async {
+      let policy = await gate.decision(
+        URL(string: href), type, fromMain: fromMain, toMain: toMain, current: URL(string: current))
+      precondition(policy == .cancel)
+    }
+    var busy = true
+    var attempts = 0
+    var delivered: [String] = []
+    gate.report = { id, href in
+      attempts += 1
+      precondition(id == UInt64(delivered.count + 1))
+      guard !busy && attempts > 1 else { return false }
+      delivered.append(href)
+      return true
+    }
+    for href in [
+      "file:///tmp/body", "mailto:example", "data:,hello", "ftp://example.invalid/",
+      "http:/missing",
+    ] {
+      await check(href)
+    }
+    await check(link, .formSubmitted)
+    await check(link, .other)
+    await check(link, toMain: nil)
+    await check(link, fromMain: false)
+    await check(link, toMain: false)
+    await check(link, current: link)
+    precondition(gate.waiting.isEmpty && attempts == 0)
+    let links = ["http://example.invalid/"] + (1..<64).map { link + String($0) }
+    for href in links { await check(href) }
+    await check(link + "overflow")
+    precondition(gate.waiting == links)
+    busy = false
+    await gate.retry?.value
+    precondition(delivered == links && gate.retry == nil)
+    busy = true
+    await check(link)
+    let pending = gate.retry
+    precondition(gate.waiting == [link])
+    let web = WKWebView(frame: .zero, configuration: WKWebViewConfiguration())
+    gate.webViewWebContentProcessDidTerminate(web)
+    precondition(pending?.isCancelled == true && gate.waiting.isEmpty && gate.detached)
+    await pending?.value
   }
 }

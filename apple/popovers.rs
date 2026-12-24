@@ -665,8 +665,7 @@ fn menu_nodes(mounts: &Mounts<'_>, inactive_site: fn(&Plan, NodesId) -> bool) ->
     let leaf = crate::classify::leaf_test(plan);
     let read = |n| {
         let node = plan.node(n);
-        return_if!(exact_core_plan::visibility::passive_hidden_text(plan, &node) && leaf(n) =>
-            fact::HIDDEN);
+        return_if!(mounts.hidden_content(n, &leaf) => fact::HIDDEN);
         fact::from_attrs(BarAttrs {
             node_type: NodeType::from_wire(node.node_type),
             role: word(n, AccessibilityRole).as_deref(),

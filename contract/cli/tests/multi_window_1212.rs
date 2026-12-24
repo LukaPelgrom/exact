@@ -1002,3 +1002,74 @@ component Other
         "expected warn-open-window-activation, got: {warnings:?}"
     );
 }
+
+const SPLIT_READER: &str = r#"
+routes nav:
+  home "/" split Home empty=Leaf:
+    item "/item" split Detail minWidth=1000:
+      leaf "/item/leaf" Leaf
+component App:
+  view:
+    main:
+      outlet
+component Home:
+  derive collapsed = splitCollapsed(nav, "home")
+  view:
+    text (collapsed ? "List" : "Shortcuts")
+component Detail:
+  view:
+    text (splitCollapsed(nav, "item") ? "Item" : "Items")
+component Leaf:
+  view:
+    text "Leaf"
+"#;
+
+#[test]
+fn split_reader_passes_first_frame_checks() {
+    let report = contract::check_path_source(std::path::Path::new("app.contract"), SPLIT_READER);
+    assert!(report.ok, "{report:?}");
+    contract::check(&contract::compile(SPLIT_READER).unwrap()).unwrap();
+}
+
+#[test]
+fn split_reader_bakes_without_stamping_a_window_size() {
+    let plan = contract::bake(contract::compile(SPLIT_READER).unwrap(), ()).unwrap();
+    assert_eq!(plan.resources.len(), 2);
+    assert!(plan.resources.iter().all(|r| r.initial.len == 0));
+}
+
+#[test]
+fn split_reader_previews_use_the_declared_threshold_and_preview_width() {
+    let source = format!(
+        r#"{SPLIT_READER}
+preview "Phone" (width=390):
+  Home()
+preview "Wide" (width=667):
+  Home()
+preview "Nested" (width=667):
+  Detail()
+"#
+    );
+    let result = contract::verify_previews_path_json(
+        std::path::Path::new("app.contract"),
+        None,
+        Some(&source),
+    )
+    .unwrap();
+    assert_eq!(result["ok"], true, "{result}");
+    for (i, label) in ["List", "Shortcuts", "Item"].iter().enumerate() {
+        assert_eq!(result["previews"][i]["a11y_tree"][0]["label"], *label);
+    }
+}
+
+#[test]
+fn split_reader_records_are_private_to_the_plan() {
+    let source = SPLIT_READER.replace(
+        "component App:",
+        "type Size = { width: number }\ncomponent App:\n  resource size = exactViewport() as shape Size",
+    );
+    let plan = contract::compile(&source).unwrap();
+    let bindings = contract::rust(&plan, &Default::default()).unwrap();
+    assert!(bindings.contains("pub struct Size"));
+    assert!(!bindings.contains("splitCollapsed"));
+}

@@ -246,19 +246,20 @@ fn a_navigation_key_that_never_meets_its_route_is_named_with_its_repair() {
     let m = &messages(&src)[0];
     assert!(
         m.contains("the navigation root's `navigationKey` is the literal \"rooms\"")
-            && m.contains("its routes are keyed by their entry's id (`${e.id}`)")
-            && m.contains("navigationKey=`${top(nav).id}`"),
+            && m.contains("a route uses its visit ID (`${e.id}`)")
+            && m.contains("navigationKey=`${top(nav).id}`")
+            && m.contains("https://exact.expo.dev/docs/recipes/navigation-stack"),
         "{m}"
     );
-    // The same app's final wiring: a root of the visit's id over a route keyed by a
-    // word, which the root never names ("0" at the stack's root; agent-pitfalls).
+    // A word cannot match a numeric visit ID.
     let src = stack("`${top(nav).id}`", "\"rooms\"", "`${e.id}`");
     assert_eq!(warned(&src), [(KEY.to_string(), 9)]);
     let m = &messages(&src)[0];
     assert!(
         m.contains("this route's `navigationKey` is the literal \"rooms\"")
             && m.contains("`navigationKey \"0\" matches no route`")
-            && m.contains("Key every route `navigationKey=`${e.id}``"),
+            && m.contains("navigationKey=`${e.id}`")
+            && m.contains("https://exact.expo.dev/docs/reference/pitfalls/native-presentation-and-navigation-ios"),
         "{m}"
     );
 }

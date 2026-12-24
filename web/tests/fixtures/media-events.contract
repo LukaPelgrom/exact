@@ -18,7 +18,7 @@ component App:
     err = data
   view:
     column:
-      video src="https://example.com/clip.mp4" muted=true playsinline=true loadedmetadata=onSimple durationchange=onDur timeupdate=onTime play=onSimple playing=onSimple pause=onSimple ended=onSimple waiting=onSimple seeking=onSimple seeked=onSimple ratechange=onSimple volumechange=onSimple error=onErr canplay=onSimple fullscreenchange=onFs
+      video src="https://example.com/clip.mp4" muted=true playsinline=true loadedmetadata=onSimple durationchange=onDur timeupdate=onTime play=onSimple playing=onSimple pause=onSimple ended=onSimple waiting=onSimple seeking=onSimple seeked=onSimple ratechange=onSimple volumechange=onSimple error=onErr canplay=onSimple fullscreenchange=onFs enterpictureinpicture=onSimple leavepictureinpicture=onSimple pictureinpictureerror=onErr
       demo-view caption="hi" load=onSimple message=onMsg width=100 height=40
       column width=100 height=40 drop=onSimple
       scroll height=40 refresh=onSimple:

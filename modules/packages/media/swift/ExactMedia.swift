@@ -38,10 +38,8 @@ public struct ExactMediaSystemAudioSession: ExactMediaAudioSessionActivation {
   }
 }
 
-/// The recording sessions holding an audio session, so destroying an idle session or stopping
-/// one recording never deactivates another session's recording. Activation and its rollback
-/// run inside the same lock as the holder-count transition, so a release that empties the set
-/// cannot deactivate after a later acquire has activated: activation always follows the count.
+/// Each recording attempt holds audio independently. Serialize the first activation
+/// and last deactivation so a late release cannot silence the next recording.
 public final class ExactMediaAudioSessions: Sendable {
   /// The holders of the platform audio session. `AVAudioSession` is one per process, so its
   /// holders are counted once per process: every media session not given another coordinator
@@ -55,14 +53,14 @@ public final class ExactMediaAudioSessions: Sendable {
     self.activation = activation
   }
 
-  /// How many sessions hold the audio session.
+  /// How many recording attempts hold the audio session.
   public var holderCount: Int { holders.withLock { $0.count } }
 
   func acquire(holder: ObjectIdentifier) throws {
     try holders.withLock { set in
       guard !set.contains(holder) else { return }
       if set.isEmpty {
-        // Throws before the insert: a failed activation leaves the count unchanged.
+        // A failed activation must never deactivate audio the recorder did not acquire.
         try activation.activate()
       }
       set.insert(holder)
@@ -84,29 +82,127 @@ public final class ExactMediaSession: ExactMediaAudioSlice, Sendable {
   public static let maxRecordingDurationMs: Int64 = 10 * 60 * 1000
 
   #if canImport(AVFoundation) && !os(tvOS)
-    private struct RecorderBox: @unchecked Sendable {
-      let recorder: AVAudioRecorder
+    // A recorder may finish after Stop or after another take starts. Give each
+    // attempt its own holder so a late release can only retire that attempt.
+    private final class Take: NSObject, AVAudioRecorderDelegate {
+      let file: URL
+      private let sessions: ExactMediaAudioSessions
+      private let recorder = OSAllocatedUnfairLock<AVAudioRecorder?>(uncheckedState: nil)
+      private let outcome = OSAllocatedUnfairLock<Bool?>(initialState: nil)
+
+      init(_ sessions: ExactMediaAudioSessions, file: URL) {
+        self.sessions = sessions
+        self.file = file
+      }
+
+      func start() throws {
+        try recorder.withLockUnchecked { active in
+          let input = try AVAudioRecorder(url: file, settings: ExactMediaSession.recorderSettings())
+          active = input
+          input.delegate = self
+          #if os(iOS)
+            let notification: Notification.Name
+            if #available(iOS 27, *) {
+              notification = AVAudioSession.didBecomeInactiveNotification
+            } else {
+              notification = AVAudioSession.interruptionNotification
+            }
+            NotificationCenter.default.addObserver(
+              self, selector: #selector(interrupted), name: notification,
+              object: AVAudioSession.sharedInstance())
+          #endif
+          let seconds = Double(ExactMediaSession.maxRecordingDurationMs) / 1000
+          guard input.record(forDuration: seconds) else {
+            throw ModuleCallError.custom(
+              code: "RecordStartFailed",
+              message: "AVAudioRecorder failed to start"
+            )
+          }
+        }
+      }
+
+      #if os(iOS)
+        // An interruption does not deliver audioRecorderDidFinishRecording.
+        @objc private func interrupted(_ note: Notification) {
+          if #available(iOS 27, *) {
+            let context =
+              note.userInfo?[AVAudioSession.deactivationContextKey]
+              as? AVAudioSession.DeactivationContext
+            // A previous take's deactivation can arrive after the next start.
+            guard context?.source != .app else { return }
+          } else {
+            let kind = note.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt
+            guard kind == AVAudioSession.InterruptionType.began.rawValue else { return }
+          }
+          ended(success: true)
+        }
+      #endif
+
+      func audioRecorderDidFinishRecording(
+        _ recorder: AVFoundation.AVAudioRecorder, successfully flag: Bool
+      ) {
+        ended(success: flag)
+      }
+
+      func audioRecorderEncodeErrorDidOccur(
+        _ recorder: AVFoundation.AVAudioRecorder, error: Error?
+      ) {
+        ended(success: false)
+      }
+
+      private func ended(success: Bool) {
+        let first = outcome.withLock { result in
+          guard result == nil else { return false }
+          result = success
+          return true
+        }
+        // Closing the file and deactivating AVAudioSession can block.
+        if first { DispatchQueue.global().async { self.close() } }
+      }
+
+      func close() {
+        recorder.withLockUnchecked { active in
+          guard let input = active else { return }
+          #if os(iOS)
+            NotificationCenter.default.removeObserver(self)
+          #endif
+          input.delegate = nil
+          input.stop()
+          active = nil
+          // Seal a manual stop before a queued delegate callback can change its result.
+          outcome.withLock { if $0 == nil { $0 = true } }
+          if failed { try? FileManager.default.removeItem(at: file) }
+        }
+        sessions.release(holder: ObjectIdentifier(self))
+      }
+
+      var failed: Bool { outcome.withLock { $0 == false } }
     }
   #endif
 
   private struct State: Sendable {
     var destroyed: Bool = false
-    var recording: Bool = false
-    var recordingToken: UInt64 = 0
-    var holdsAudioSession: Bool = false
-    var startedAtNs: UInt64 = 0
     var tempFiles: [String: URL] = [:]
     #if canImport(AVFoundation) && !os(tvOS)
-      var audioRecorder: RecorderBox?
+      var starting: Take?
+      var recording: Take?
     #endif
+
+    func ensureAlive() throws {
+      if destroyed {
+        throw ModuleCallError.custom(
+          code: "SESSION_DESTROYED",
+          message: "@exact/media session is destroyed"
+        )
+      }
+    }
   }
 
   private let lock: OSAllocatedUnfairLock<State>
   private let tempDirectory: URL
   let audioSessions: ExactMediaAudioSessions
 
-  /// A session counted among `audioSessions`' holders: the process's platform audio session
-  /// unless a test gives it an isolated coordinator.
+  /// Recordings share the process's audio session unless given an isolated coordinator.
   public init(
     audioSessions: ExactMediaAudioSessions = .process,
     tempDirectory: URL = FileManager.default.temporaryDirectory
@@ -124,90 +220,54 @@ public final class ExactMediaSession: ExactMediaAudioSlice, Sendable {
     context _: CallContext,
     args: ExactMedia_StartAudioRecordingArgs
   ) async throws {
-    try ensureAlive()
     try args.validate()
     #if os(tvOS)
+      try lock.withLock { try $0.ensureAlive() }
       throw ModuleCallError.declaredRefusal(
         reason: "No local camera or microphone capture on tvOS."
       )
     #elseif canImport(AVFoundation)
-      try Task.checkCancellation()
       let fileUrl = tempDirectory.appendingPathComponent("exact-media-\(UUID().uuidString).m4a")
-      let token: UInt64 = try lock.withLock { st in
-        if st.destroyed {
-          throw ModuleCallError.custom(
-            code: "SESSION_DESTROYED",
-            message: "@exact/media session is destroyed"
-          )
-        }
-        if st.recording {
+      let take = Take(audioSessions, file: fileUrl)
+      try lock.withLock { st in
+        try st.ensureAlive()
+        try Task.checkCancellation()
+        guard st.starting == nil && st.recording == nil else {
           throw ModuleCallError.custom(
             code: "AlreadyRecording",
-            message: "audio recording already active in session"
+            message: "Collect the previous recording before starting another"
           )
         }
-        st.recording = true
-        st.recordingToken &+= 1
-        st.startedAtNs = DispatchTime.now().uptimeNanoseconds
-        return st.recordingToken
+        st.starting = take
       }
 
-      let holderId = ObjectIdentifier(self)
-      var acquiredAudioSession = false
       do {
-        try audioSessions.acquire(holder: holderId)
-        acquiredAudioSession = true
-        // Activation can wait; hold `lock` across the destroyed check, recording token fence,
-        // recorder creation, start, and publication so `destroy()` or `stopAudioRecording()`
-        // cannot slip between activation and publication.
+        try audioSessions.acquire(holder: ObjectIdentifier(take))
+        // Stop and teardown can both overtake activation.
         try lock.withLock { st in
-          guard !st.destroyed else {
-            throw ModuleCallError.custom(
-              code: "SESSION_DESTROYED",
-              message: "@exact/media session is destroyed"
-            )
-          }
-          guard st.recording && st.recordingToken == token else {
+          try st.ensureAlive()
+          guard st.starting === take else {
             throw ModuleCallError.custom(
               code: "Cancelled",
               message: "audio recording was stopped while activating audio session"
             )
           }
           try Task.checkCancellation()
-          st.holdsAudioSession = true
-          let recorder = try AVAudioRecorder(url: fileUrl, settings: Self.recorderSettings())
-          let maxDurationSec = Double(Self.maxRecordingDurationMs) / 1000.0
-          guard recorder.record(forDuration: maxDurationSec) else {
-            throw ModuleCallError.custom(
-              code: "RecordStartFailed",
-              message: "AVAudioRecorder failed to start"
-            )
-          }
-          if Task.isCancelled {
-            recorder.stop()
-            throw CancellationError()
-          }
-          st.audioRecorder = RecorderBox(recorder: recorder)
+          try take.start()
+          try Task.checkCancellation()
+          st.starting = nil
+          st.recording = take
         }
       } catch {
-        let shouldRelease = lock.withLock { st -> Bool in
-          let owned = st.recordingToken == token
-          if owned {
-            st.recording = false
-            st.audioRecorder = nil
-            let held = st.holdsAudioSession
-            st.holdsAudioSession = false
-            return held
-          }
-          return false
+        lock.withLock { st in
+          if st.starting === take { st.starting = nil }
         }
-        if (acquiredAudioSession && !lock.withLock({ $0.holdsAudioSession })) || shouldRelease {
-          audioSessions.release(holder: holderId)
-        }
+        take.close()
         try? FileManager.default.removeItem(at: fileUrl)
         throw error
       }
     #else
+      try lock.withLock { try $0.ensureAlive() }
       throw ModuleCallError.declaredRefusal(
         reason: "AVFoundation is unavailable on this platform"
       )
@@ -218,31 +278,29 @@ public final class ExactMediaSession: ExactMediaAudioSlice, Sendable {
     context _: CallContext,
     args: ExactMedia_StopAudioRecordingArgs
   ) async throws -> RecordingOutput {
-    try ensureAlive()
+    try lock.withLock { try $0.ensureAlive() }
     try args.validate()
     #if canImport(AVFoundation) && !os(tvOS)
-      let (recorder, startedNs, heldSession) = try lock.withLock {
-        st -> (RecorderBox?, UInt64, Bool) in
-        guard st.recording else {
+      let recording = try lock.withLock { st -> Take in
+        if st.starting != nil {
+          st.starting = nil
+          throw CancellationError()
+        }
+        guard let recording = st.recording else {
           throw ModuleCallError.custom(
             code: "NotRecording",
             message: "no active recording in session"
           )
         }
-        st.recording = false
-        st.recordingToken &+= 1
-        let rec = st.audioRecorder
-        st.audioRecorder = nil
-        let held = st.holdsAudioSession
-        st.holdsAudioSession = false
-        return (rec, st.startedAtNs, held)
+        st.recording = nil
+        return recording
       }
-      recorder?.recorder.stop()
-      if heldSession {
-        audioSessions.release(holder: ObjectIdentifier(self))
+      recording.close()
+      let file = recording.file
+      guard !recording.failed else {
+        throw ModuleCallError.custom(code: "RecordingFailed", message: "Audio encoding failed")
       }
-      guard let file = recorder?.recorder.url else { throw CancellationError() }
-      return try finish(file, startedNs: startedNs, stoppedNs: DispatchTime.now().uptimeNanoseconds)
+      return try finish(file)
     #else
       throw ModuleCallError.declaredRefusal(
         reason: "AVFoundation is unavailable on this platform"
@@ -252,19 +310,21 @@ public final class ExactMediaSession: ExactMediaAudioSlice, Sendable {
 
   #if canImport(AVFoundation) && !os(tvOS)
     /// Publish a file only after the recorder has finalized a readable audio track.
-    func finish(_ file: URL, startedNs: UInt64, stoppedNs: UInt64) throws -> RecordingOutput {
+    private func finish(_ file: URL) throws -> RecordingOutput {
       let path = "app:/tmp/\(UUID().uuidString).m4a"
       do {
+        // A capped take may sit uncollected long after its last frame.
+        let track = try AVAudioFile(forReading: file)
+        guard track.length > 0, track.processingFormat.sampleRate > 0 else {
+          throw ModuleCallError.declaredRefusal(reason: "The recording has no audio frames")
+        }
+        let duration = 1000 * Double(track.length) / track.processingFormat.sampleRate
         #if os(iOS)
-          guard try AVAudioFile(forReading: file).length > 0 else {
-            throw ModuleCallError.declaredRefusal(reason: "The recording has no audio frames")
-          }
           let lease: String? = path
         #else
           let lease: String? = nil
         #endif
-        let result = Self.recordedOutput(
-          startedNs: startedNs, stoppedNs: stoppedNs, file: file, path: lease)
+        let result = Self.recordedOutput(durationMs: duration, file: file, path: lease)
         try lock.withLock { st in
           guard !st.destroyed, !Task.isCancelled else { throw CancellationError() }
           st.tempFiles[path] = file
@@ -290,14 +350,12 @@ public final class ExactMediaSession: ExactMediaAudioSlice, Sendable {
   /// A stopped recording's output: its length, bounded by `maxRecordingDurationMs`, and
   /// whether the file holds fragmented framing, read from its top-level boxes. A recorder
   /// writes one `moov` box when it stops, so its file is not fragmented.
-  static func recordedOutput(startedNs: UInt64, stoppedNs: UInt64, file: URL?, path: String? = nil)
+  static func recordedOutput(durationMs: Double, file: URL?, path: String? = nil)
     -> RecordingOutput
   {
-    let elapsedNs = stoppedNs >= startedNs ? stoppedNs - startedNs : 0
-    let elapsedMs = Int64(clamping: elapsedNs / 1_000_000)
     let fragmented = file.map { topLevelBoxes(of: $0).contains("moof") } ?? false
     return RecordingOutput(
-      durationMs: min(Self.maxRecordingDurationMs, elapsedMs),
+      durationMs: Int64(min(Double(maxRecordingDurationMs), durationMs)),
       fragmentedMp4: fragmented,
       path: path
     )
@@ -351,48 +409,23 @@ public final class ExactMediaSession: ExactMediaAudioSlice, Sendable {
 
   private func teardownInternal() {
     #if canImport(AVFoundation) && !os(tvOS)
-      let snapshot = lock.withLock { st -> (RecorderBox?, [URL], Bool) in
+      let (recording, files) = lock.withLock { st -> (Take?, [URL]) in
         st.destroyed = true
-        st.recording = false
-        st.recordingToken &+= 1
-        let rec = st.audioRecorder
+        st.starting = nil
+        let recording = st.recording
+        st.recording = nil
         var files = Array(st.tempFiles.values)
-        if let rec { files.append(rec.recorder.url) }
-        let held = st.holdsAudioSession
-        st.audioRecorder = nil
-        st.holdsAudioSession = false
+        if let recording { files.append(recording.file) }
         st.tempFiles.removeAll()
-        return (rec, files, held)
+        return (recording, files)
       }
-      snapshot.0?.recorder.stop()
-      if snapshot.2 {
-        audioSessions.release(holder: ObjectIdentifier(self))
-      }
-      for url in snapshot.1 {
-        try? FileManager.default.removeItem(at: url)
-      }
-    #else
-      let files = lock.withLock { st -> [URL] in
-        st.destroyed = true
-        st.recording = false
-        st.holdsAudioSession = false
-        let all = Array(st.tempFiles.values)
-        st.tempFiles.removeAll()
-        return all
-      }
+      recording?.close()
       for url in files {
         try? FileManager.default.removeItem(at: url)
       }
+    #else
+      lock.withLock { $0.destroyed = true }
     #endif
   }
 
-  private func ensureAlive() throws {
-    let destroyed = lock.withLock { $0.destroyed }
-    if destroyed {
-      throw ModuleCallError.custom(
-        code: "SESSION_DESTROYED",
-        message: "@exact/media session is destroyed"
-      )
-    }
-  }
 }

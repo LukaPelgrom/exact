@@ -5,10 +5,8 @@
 //! input), D8 (linked by use, the router's way); LLP 1116 D8 (decimal,
 //! currency and percent numbers); LLP 1116.020 D8 (a day's label)
 //!
-//! [`formatting`] selects the locale from the plan's baked tables.
-//! Generated call steps use individual `en-US` helpers directly. Keeping those
-//! helpers inside the evaluator avoids exporting them alongside the steps
-//! in release products (LLP 1190 C7).
+//! An empty tag uses the built-in US English rules. Each generated step
+//! selects one formatter so a plain clock links no catalog data.
 
 use alloc::{borrow::ToOwned, format, string::String};
 mod locale;
@@ -23,6 +21,7 @@ use exact_stdlib::time::{iso_day, wall_ms};
 /// don't fit it (a style the compiler would have refused). A localized
 /// entry's last argument is the format locale: `""` (or none) is `en-US`,
 /// else a table of `plan` whose format data it reads.
+#[inline(always)]
 pub fn formatting(f: Stdlib, args: &[Value], plan: &Plan) -> Option<Value> {
     if f.localized() {
         let locale = match args.get(f.arity() - 1) {
@@ -30,11 +29,27 @@ pub fn formatting(f: Stdlib, args: &[Value], plan: &Plan) -> Option<Value> {
             None => "",
         };
         if !locale.is_empty() {
+            // A plain clock must not pull the catalog reader into its product.
+            if cfg!(all(exact_core_product, not(exact_localized))) {
+                return None;
+            }
             let (data, cycle) = plan.format_data(locale)?;
             return locale::formatting(f, args, data, cycle);
         }
     }
     match f {
+        Stdlib::FormatTime => {
+            let two_digit = match style(args, 2)? {
+                "short" => false,
+                "2-digit" => true,
+                _ => return None,
+            };
+            Some(Value::str(&exact_stdlib::time::format_time(
+                num(args, 0)?,
+                num(args, 1)?,
+                two_digit,
+            )))
+        }
         Stdlib::FormatDate => format_date(args),
         Stdlib::FormatDay => format_day(args),
         Stdlib::FormatNumber => format_number(args),

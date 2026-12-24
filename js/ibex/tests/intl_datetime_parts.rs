@@ -9,7 +9,7 @@ use exact_plan::Value;
 #[test]
 fn datetime_parts_preserve_local_fields_and_literals() {
     let blob = pack_base(&PackFilter {
-        locales: Some(&["en-US", "fr-FR", "ja-JP"]),
+        locales: Some(&["en-US", "fr-FR", "ja-JP", "de-DE"]),
         calendars: Some(&["gregory"]),
     })
     .unwrap();
@@ -51,6 +51,28 @@ fn datetime_parts_preserve_local_fields_and_literals() {
                 parts("fr-FR", { timeStyle: "short" }, 0),
                 parts("en-US", { dateStyle: "full", timeStyle: "long",
                     timeZone: "America/New_York" }, 0),
+            ].join("\n");
+        }
+
+        export function offsetZones() {
+            const long = (locale, timeZone) => parts(locale, { timeStyle: "long", timeZone }, 0);
+            return [
+                long("en-US", "Asia/Tokyo"),
+                long("en-US", "Asia/Kolkata"),
+                long("en-US", "Etc/GMT+5"),
+                long("de-DE", "Asia/Tokyo"),
+                long("en-US", "America/New_York"),
+            ].join("\n");
+        }
+
+        export function timeStyles() {
+            return [
+                parts("en-US", { timeStyle: "short", timeZone: "UTC" }, 0),
+                parts("en-US", { timeStyle: "medium", timeZone: "America/New_York" }, 0),
+                parts("en-US", { dateStyle: "long", timeStyle: "short",
+                    timeZone: "America/Los_Angeles" }, 0),
+                parts("de-DE", { timeStyle: "short", timeZone: "Europe/Berlin" }, 0),
+                parts("en-US", { timeStyle: "long" }, 0),
             ].join("\n");
         }
 
@@ -97,6 +119,31 @@ fn datetime_parts_preserve_local_fields_and_literals() {
                 "year:1969|literal: at |hour:7|literal::|minute:00|literal::|second:00|",
                 "literal:\u{202f}|dayPeriod:PM|literal: |timeZoneName:EST"
             ),
+        ]
+        .join("\n")
+    );
+    // Node 24 uses a narrow no-break space before the day period.
+    let am = "literal:\u{202f}|dayPeriod:AM";
+    let pm = "literal:\u{202f}|dayPeriod:PM";
+    assert_eq!(
+        call("offsetZones"),
+        [
+            format!("hour:9|literal::|minute:00|literal::|second:00|{am}|literal: |timeZoneName:GMT+9"),
+            format!("hour:5|literal::|minute:30|literal::|second:00|{am}|literal: |timeZoneName:GMT+5:30"),
+            format!("hour:7|literal::|minute:00|literal::|second:00|{pm}|literal: |timeZoneName:GMT-5"),
+            "hour:09|literal::|minute:00|literal::|second:00|literal: |timeZoneName:GMT+9".to_owned(),
+            format!("hour:7|literal::|minute:00|literal::|second:00|{pm}|literal: |timeZoneName:EST"),
+        ]
+        .join("\n")
+    );
+    assert_eq!(
+        call("timeStyles"),
+        [
+            format!("hour:12|literal::|minute:00|{am}"),
+            format!("hour:7|literal::|minute:00|literal::|second:00|{pm}"),
+            format!("month:December|literal: |day:31|literal:, |year:1969|literal: at |hour:4|literal::|minute:00|{pm}"),
+            "hour:01|literal::|minute:00".to_owned(),
+            format!("hour:12|literal::|minute:00|literal::|second:00|{am}|literal: |timeZoneName:UTC"),
         ]
         .join("\n")
     );

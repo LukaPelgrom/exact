@@ -266,7 +266,7 @@ extension SessionView {
       }
     }
     var transitions = MacTransitions(self, snapshot, revision)
-    var focusTopologyChanged = whole || !removed.isEmpty || macTabRanksChanged(revision)
+    var focusTopologyChanged = whole || !removed.isEmpty || macTabRanksChanged(revision, snapshot)
     var inertRoots = [UInt32]()
     var accessibilityRoots = [UInt32]()
     var reorderedParents = [UInt32]()
@@ -281,7 +281,7 @@ extension SessionView {
     var scrollExtentDirty = Set<UInt32>()
     let grid = PixelGrid(scale: textScale)
     let newScale = grid.scale != placementScale
-    let hasSurfaces = routeOwners.hasMounts || (macosHasDialogs && appOpenDialogsCount(self) > 0)
+    let hasSurfaces = routeOwners.hasMounts || appHasDialogSurfaces(self)
     var resnapRoots: [UInt32] = []
     func markScrollAncestors(_ ids: some Sequence<UInt32>) {
       var seen = Set<UInt32>()
@@ -778,6 +778,7 @@ extension SessionView {
       let title = snapshotDocumentTitle(self, snapshot)
       if !title.isEmpty, window.title != title { window.title = title }
     }
+    syncMacSubtitles(self, snapshot)
     if retiring.count >= 64 { compactSessionTables(floor: 128) }
     if idleTrim != nil || retiring.count >= 32 || !retiredViews.isEmpty { scheduleMacIdleTrim() }
   }
@@ -1195,9 +1196,9 @@ extension SessionView {
       box.headerFace = MacHeaderFace()
       configureBoxCommon(box, paint: paint)
       box.listensContextMenu = appContextTarget(snapshot, node)
-      if disabled && opacity == 1 && (pressable || node.kind == SceneKind.button.rawValue) {
-        view.alphaValue = 0.45
-      }
+      let button = node.kind == SceneKind.button.rawValue
+      let dim = disabled && opacity == 1
+      var dimBox = dim && (pressable || button)
       if !(hadReusable && box.canReusePaint && macPaintMatches(previous, paint)) {
         box.needsDisplay = true
       }
@@ -1217,7 +1218,7 @@ extension SessionView {
         role = value == nil ? .busyIndicator : .progressIndicator
         subrole = nil
       }
-      let caption = node.kind == SceneKind.button.rawValue ? buttonCaption(id, in: snapshot) : nil
+      let caption = button ? buttonCaption(id, in: snapshot) : nil
       let label =
         caption.flatMap { (snapshot.row(id, .label) as ExactSceneLabel?) == nil ? $0.title : nil }
         ?? snapshot.name(id)
@@ -1244,16 +1245,19 @@ extension SessionView {
           let font = fonts.resolve(size: size, weight: ts?.weight ?? 0, slant: 0, numeric: 0)
           let hasBackdrop =
             macosHasMaterial && control.subviews.first.map(isAppBackdropSubview) == true
-          let borderless = faceSpec?.style == 1 || faceSpec?.style == 5
+          let bezel = faceSpec?.bezel
+          let drawBezel = paint == nil && !hasBackdrop && bezel != .borderless
+          if drawBezel && bezel == .accent { dimBox = false }
           let face = control.applyNativeButton(
             title: caption.title, font: font, ink: snapshot.row(owner, .textcolour),
-            drawBezel: paint == nil && !hasBackdrop && !borderless, bezels: buttonBezels,
-            spec: faceSpec, isRtl: (node.flags & SceneFlag.layoutRtl) != 0)
+            drawBezel: drawBezel, bezels: buttonBezels, spec: faceSpec,
+            isRtl: (node.flags & SceneFlag.layoutRtl) != 0, disabled: dim)
           configureMacButtonSymbol(face, caption.symbol, leading: caption.leading, snapshot, self)
         } else {
           control.clearNativeButton()
         }
       }
+      if dimBox { view.alphaValue = 0.45 }
     }
     return z
   }

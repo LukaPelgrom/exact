@@ -10,8 +10,9 @@
 # A later held press gets back only the edits made since the press before it, which moves the
 # runtime's integrity digest in each import map: raw unchanged, Brotli 0 B, -1 B, +3 B, +1 B.
 # Per-route static proving (#228) strips about/index.html and 404.html to zero script; live routes carry CSS hoisting + keep hydration (#228, #256).
+# The default link colour is a light and dark pair in place of `AccentColor`: +21 B raw wherever a page writes it.
 [words_beside_live]
-"404.html" = { raw = 694, brotli = 278 }
-"about/index.html" = { raw = 705, brotli = 280 }
+"404.html" = { raw = 715, brotli = 322 }
+"about/index.html" = { raw = 726, brotli = 305 }
 "index.html" = { raw = 8345, brotli = 3054 }
 "routes/2.html" = { raw = 9101, brotli = 3296 }

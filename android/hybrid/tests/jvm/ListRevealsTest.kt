@@ -114,9 +114,9 @@ private fun testListRevealMoves(commands: (Array<out IntArray>) -> ByteBuffer) {
     val owners = mutableListOf<Int>()
     var landing: ListLanding? = null
     val reports = mutableListOf<Int>()
-    var stops = 0
+    val targets = mutableListOf<Boolean>()
     fun run(vararg rows: IntArray, finger: Boolean = false, drag: Int = 0, glide: Int = 0) {
-        scene.revealRows(commands(rows), finger, drag, { reports.add(it.id) }, glide, { stops++ }) { owner, x, y, end ->
+        scene.revealRows(commands(rows), finger, drag, { reports.add(it.id) }, glide, { targets.add(it) }) { owner, x, y, end ->
             check(x == 0f)
             moves.add(y to (end != null))
             owners.add(owner.id)
@@ -136,9 +136,9 @@ private fun testListRevealMoves(commands: (Array<out IntArray>) -> ByteBuffer) {
     requireHybridEquals(750f to false, moves.last(), "instant chapter four")
     run(align(3))
     run(align(0), glide = 3)
-    requireHybridEquals(0, stops, "stationary row leaves another glide alone")
+    check(targets.isEmpty()) { "stationary row interrupted another glide" }
     run(align(0, 1), glide = 1)
-    requireHybridEquals(1, stops, "a replacement at the current position stops the previous glide")
+    requireHybridEquals(listOf(false), targets, "a reveal at the current offset stops the glide")
     requireHybridEquals(2, moves.size, "aligned rows need no new move")
     run(align(1, 1), align(2))
     requireHybridEquals(listOf(700f to false, 650f to false), moves.takeLast(2), "ordered alignment")
@@ -222,7 +222,8 @@ private fun testListRevealMoves(commands: (Array<out IntArray>) -> ByteBuffer) {
     requireHybridEquals(listOf(1000f to false, 500f to false), moves.takeLast(2), "touch keeps the scroller")
     list.scrollY = 0f
     outer.scrollY = 0f
-    run(align(0, 1))
+    run(align(0, 1), glide = outer.id)
+    requireHybridEquals(listOf(false, true), targets, "the reveal replaces the outer offset")
     requireHybridEquals(listOf(1, 3), owners.takeLast(2), "inner scroll precedes outer")
     requireHybridEquals(listOf(1000f to false, 500f to true), moves.takeLast(2), "only outer scroll glides")
     val end = checkNotNull(landing)

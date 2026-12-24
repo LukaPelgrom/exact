@@ -31,18 +31,24 @@ fn main() {
             .success(),
         "Install the workspace wasm32-unknown-unknown target"
     );
-    for mode in ["reader", "editor"] {
-        assert!(compile()
-            .args([
-                "--crate-type=cdylib",
-                "--cfg",
-                mode,
-                "src/live_reader.rs",
-                "--extern"
-            ])
+    for (name, parts) in [
+        ("reader", &["reader"][..]),
+        ("mapped", &["mapped"]),
+        ("editor", &["editor"]),
+        ("moves", &["editor", "moves"]),
+        ("atoms", &["editor", "atoms"]),
+        ("atom-moves", &["editor", "atoms", "moves"]),
+        ("plain", &["plain", "atoms"]),
+    ] {
+        let mut host = compile();
+        for part in parts {
+            host.args(["--cfg", part]);
+        }
+        assert!(host
+            .args(["--crate-type=cdylib", "src/live_reader.rs", "--extern"])
             .arg(format!("exact_markdown={}", library.display()))
             .arg("-o")
-            .arg(out.join(format!("{mode}.wasm")))
+            .arg(out.join(format!("{name}.wasm")))
             .status()
             .expect("compile Markdown host")
             .success());

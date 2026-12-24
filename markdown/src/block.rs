@@ -558,7 +558,18 @@ fn blocks(source: &str, lines: &[Line]) -> Vec<Block> {
             put_marker(&mut block.markers, item);
             block.content.push(base + marker..end);
             open = true;
-        } else if let Some(m) = maybe_marked.then(|| list_marker(rest, offset)).flatten() {
+        } else if let Some(m) = maybe_marked
+            .then(|| list_marker(rest, offset))
+            .flatten()
+            // On a paragraph's later line, a bare marker or a number other than
+            // 1 is text (CommonMark 0.31.2 §5.2). So is an empty item there, but
+            // a marker with a space after it is one that an editor is filling in.
+            .filter(|m| {
+                let paragraph = blocks.last().filter(|b| open && b.quote == quote);
+                !paragraph.is_some_and(|b| b.kind == BlockKind::Body)
+                    || m.number.is_none_or(|n| n == 1) && m.symbol.end < rest.len()
+            })
+        {
             block.depth = (m.columns / 2).min(u8::MAX as usize) as u8;
             match (&m.task, m.number) {
                 (Some((task, checked)), _) => {

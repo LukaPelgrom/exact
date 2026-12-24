@@ -3,15 +3,15 @@ use super::*;
 #[test]
 fn plain_label_styles_agree_in_per_app_and_stamped_hosts() {
     let exclusion = r#"user-select="none""#;
-    for (style, accepts_passive_view) in [
-        (r#"visibility="hidden""#, false),
-        (exclusion, true),
-        (r#"outline-style="none""#, true),
-        (r#"outline="none""#, true),
+    for style in [
+        r#"visibility="hidden""#,
+        exclusion,
+        r#"outline-style="none""#,
+        r#"outline="none""#,
     ] {
         for (element, accepted) in [
             (r#"text "hello""#, true),
-            ("view", accepts_passive_view),
+            ("view", true),
             ("view tabindex=0", false),
             (r#"button "Save" appearance="none""#, style == exclusion),
             (r#"link "Read" href="/""#, style == exclusion),

@@ -111,6 +111,8 @@ impl Session {
                 k if k == Kind::Date as u32 => 3,
                 k if k == Kind::Field as u32 => 4,
                 k if k == Kind::Scroll as u32 => 5,
+                #[cfg(exact_dynamic_colours)]
+                k if k == Kind::Progress as u32 => 10,
                 #[cfg(exact_canvas_images)]
                 k if k == Kind::Image as u32 => 6,
                 #[cfg(exact_vectors)]

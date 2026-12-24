@@ -261,3 +261,125 @@ assert.deepEqual(walk(root), ['Switch', 'One', 'Second']);
 "#,
     );
 }
+
+/// Children shown in a list row belong to that row: their nodes move with it, a component among
+/// them keeps its own state, and they still read the state of the component that wrote them.
+#[test]
+fn children_shown_in_rows_keep_their_row() {
+    use super::component_dom::{extract_scripts, run};
+    let source = r#"component App:
+  view:
+    column:
+      Card(name="A")
+      Card(name="B")
+
+component Card(name: string):
+  state items = ["1", "2", "3"]
+  state count = 0
+  action flip:
+    items = items.length == 3 ? ["3", "1"] : ["1", "2", "3"]
+  action add:
+    count = count + 1
+  view:
+    column:
+      button "flip" press=flip
+      button "add" press=add
+      Outer(rows=items):
+        Tally()
+        for part in ["p", "q"] key=part:
+          text `${name}${count}${part}`
+      Outer(rows=["x"]):
+        Tally()
+
+component Outer(rows: string[]):
+  slot
+  view:
+    column:
+      Rows(rows=rows):
+        children
+      Rows(rows=["y"]):
+        text "-"
+
+component Rows(rows: string[]):
+  slot
+  view:
+    column:
+      for row in rows key=row:
+        if row != "":
+          text row
+          children
+
+component Tally:
+  state taps = 0
+  action tap:
+    taps = taps + 1
+  view:
+    button `${taps}` press=tap
+"#;
+    // An element around the children keeps the fields apart, but not the state of a component.
+    let wrapped = source.replace(
+        "          text row\n          children",
+        "          column:\n            text row\n            children",
+    );
+    assert_ne!(source, wrapped);
+    for source in [source, &wrapped] {
+        let js = extract_scripts(&crate::expr_tests::build(source).unwrap());
+        assert!(js.contains("...($s?$s("), "Rows must be shared");
+        run(
+            &js,
+            r#"
+const assert = require('node:assert/strict');
+const read = () => walk(root).join(' ');
+const unique = node => {
+  const keys = node.children.map(child => child.dataset.k).filter(Boolean);
+  assert.equal(new Set(keys).size, keys.length, keys.join('\n'));
+  node.children.forEach(unique);
+};
+const rest = 'y - x 0 y -';
+const other = `flip add 1 0 B0p B0q 2 0 B0p B0q 3 0 B0p B0q ${rest}`;
+assert.equal(read(), `flip add 1 0 A0p A0q 2 0 A0p A0q 3 0 A0p A0q ${rest} ${other}`);
+unique(root);
+const tally = buttons(root).slice(2, 5);
+tally[2].onclick(ev());
+buttons(root)[1].onclick(ev());
+assert.equal(read(), `flip add 1 0 A1p A1q 2 0 A1p A1q 3 1 A1p A1q ${rest} ${other}`);
+buttons(root)[0].onclick(ev());
+assert.equal(read(), `flip add 3 1 A1p A1q 1 0 A1p A1q ${rest} ${other}`);
+assert.ok(buttons(root)[2] === tally[2] && buttons(root)[3] === tally[0]);
+unique(root);
+"#,
+        );
+    }
+}
+
+/// Code in a list row of a component reads and writes the one state of that component.
+#[test]
+fn rows_share_the_state_of_their_component() {
+    use super::component_dom::{extract_scripts, run};
+    let source = r#"component App:
+  view:
+    column:
+      Card()
+      Card()
+
+component Card:
+  state count = 0
+  action add:
+    count = count + 1
+  view:
+    column:
+      for row in ["1", "2"] key=row:
+        button `${row}:${count}` press=add
+      text `${count}`
+"#;
+    let js = extract_scripts(&crate::expr_tests::build(source).unwrap());
+    assert!(js.contains("function _c0("), "Card must be shared");
+    run(
+        &js,
+        r#"
+const assert = require('node:assert/strict');
+buttons(root)[1].onclick(ev());
+assert.deepEqual(walk(root), ['1:1', '2:1', '1', '1:0', '2:0', '0']);
+"#,
+    );
+}

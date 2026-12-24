@@ -3,7 +3,7 @@ bun install --frozen-lockfile &&
 CARGO_INCREMENTAL=0 cargo build --locked -p exact-cli --bin exact &&
 CARGO_INCREMENTAL=0 cargo test --locked -p exact-static-web --lib --test tx_split_adoption --no-run
 """
-check = "CARGO_INCREMENTAL=0 CHROME_NO_SANDBOX=1 bun test web/tests/keyframes-browser.test.mjs web/tests/live-replies-browser.test.mjs web/tests/media-native-views-browser.test.mjs web/tests/mounted-taps-browser.test.mjs web/tests/opening-answers-browser.test.mjs web/tests/routed-input-mutation-browser.test.mjs web/tests/tx-split-adoption-browser.test.mjs web/tests/viewport-composition-browser.test.mjs web/tests/world-bundle-browser.test.mjs"
+check = "CARGO_INCREMENTAL=0 CHROME_NO_SANDBOX=1 bun test web/tests/atoms-browser.test.mjs web/tests/keyframes-browser.test.mjs web/tests/live-replies-browser.test.mjs web/tests/markdown-selection-browser.test.mjs web/tests/media-native-views-browser.test.mjs web/tests/mounted-taps-browser.test.mjs web/tests/opening-answers-browser.test.mjs web/tests/routed-input-mutation-browser.test.mjs web/tests/tx-split-adoption-browser.test.mjs web/tests/viewport-composition-browser.test.mjs web/tests/world-bundle-browser.test.mjs"
 
 builds = "Build the publishers before the browser fixtures start. The gesture publisher manages its own motion.wasm cache."
 exclusive = ["build-directory", "browser", "bun-install"]
@@ -16,15 +16,19 @@ package = "exact-static-web"
 paths = [
     "apps/hello/app.json",
     "cli",
+    "modules/schema/src/local/install/maps",
     "motion",
     "web/motion",
     "web/serve",
     "web/src",
+    "web/tests/adoption/sites.mjs",
+    "web/tests/atoms-browser.test.mjs",
     "web/tests/fixtures/live-replies",
     "web/tests/fixtures/mounted-taps.contract",
     "web/tests/fixtures/viewport",
     "web/tests/keyframes-browser.test.mjs",
     "web/tests/live-replies-browser.test.mjs",
+    "web/tests/markdown-selection-browser.test.mjs",
     "web/tests/media-native-views-browser.test.mjs",
     "web/tests/mounted-taps-browser.test.mjs",
     "web/tests/opening-answers",

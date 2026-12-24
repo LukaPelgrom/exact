@@ -507,11 +507,24 @@ impl Collecting {
 
     /// Publish one desktop wall sample without changing the elapsed clock or launch seed.
     pub fn refresh_wall_clock(&mut self, sample: &time::WallSample) -> Verdict {
+        self.refresh_wall_and_locale(sample, None)
+    }
+
+    /// Publish the sampled language and regional format in the same turn as the clock.
+    pub fn refresh_wall_and_locale(
+        &mut self,
+        sample: &time::WallSample,
+        locales: Option<(String, String)>,
+    ) -> Verdict {
         self.turn(|engine| {
             engine.update_host_facts(|facts| {
                 facts.epoch_at_zero = sample.time.epoch_at_zero;
                 facts.utc_offset = sample.time.utc_offset;
                 facts.time_zone.clone_from(&sample.zone);
+                if let Some((language, format)) = locales {
+                    facts.locale = language;
+                    facts.format_locale = format;
+                }
             })
         })
     }

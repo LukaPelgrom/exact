@@ -21,6 +21,7 @@ paths = [
   "modules/packages/local-auth/swift",
   "modules/packages/local-server/swift",
   "modules/packages/media/swift",
+  "modules/packages/media/tests/ios/AudioInput.swift",
   "modules/packages/notifications/swift",
   "modules/packages/oauth/swift",
   "modules/packages/photos/swift",

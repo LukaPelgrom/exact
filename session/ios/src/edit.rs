@@ -176,6 +176,11 @@ impl Ios {
         source_digest: Option<&str>,
         accept: impl FnOnce(&mut Self, Answered, replay::Reached) -> Result<T, Box<Diagnostic>>,
     ) -> Result<T, Box<Diagnostic>> {
+        if self.live {
+            return Err(refused(
+                "Close the live iOS host and reopen without --live.",
+            ));
+        }
         let source = self.private_source();
         let design = self
             .design

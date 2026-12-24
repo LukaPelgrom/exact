@@ -46,7 +46,7 @@ impl ColumnKind {
     }
 
     fn from_shape(shape: &Shape) -> Option<Self> {
-        match shape {
+        match shape.without_default() {
             Shape::Number => Some(Self::F64),
             Shape::Bool => Some(Self::Bool),
             Shape::String => Some(Self::String),
@@ -75,15 +75,15 @@ pub struct SlabLayout {
 impl SlabLayout {
     /// Compile scalar Contract fields, including nullable scalars, in declared order.
     pub fn compile(shape: &Shape) -> Result<Self, String> {
-        let Shape::Record(fields) = shape else {
+        let Shape::Record(fields) = shape.without_default() else {
             return Err("TypedSlab requires a flat record shape".into());
         };
         let fields = fields
             .iter()
             .map(|(name, shape)| {
-                let (scalar, nullable) = match shape {
+                let (scalar, nullable) = match shape.without_default() {
                     Shape::Option(inner) => (inner.as_ref(), true),
-                    _ => (shape, false),
+                    other => (other, false),
                 };
                 let kind = ColumnKind::from_shape(scalar)
                     .ok_or_else(|| format!("field `{name}` is not a TypedSlab scalar"))?;

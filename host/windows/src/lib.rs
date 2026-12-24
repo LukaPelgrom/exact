@@ -354,18 +354,22 @@ impl Program {
             }
         }
         let bare = !C::DATA && C::NAMES.is_empty() && offline;
-        let links = if bare {
-            LINKS
-        } else {
+        let mut links = LINKS;
+        if !bare {
             #[cfg(feature = "artwork")]
-            let links = exact_core_link::dynamic_desktop(StyleColumn::Neutral);
+            let window = exact_core_link::dynamic_desktop(StyleColumn::Neutral);
             #[cfg(not(feature = "artwork"))]
-            let links = match pictures {
+            let window = match pictures {
                 true => exact_core_link::dynamic_images(StyleColumn::Neutral),
                 false => exact_core_link::dynamic(StyleColumn::Neutral),
             };
-            links
-        };
+            links = exact_core_link::split_readers(window, false);
+        } else if plan.mutations.is_empty()
+            && matches!(&*plan.sources, [s] if plan.split_source(s.name)
+                && plan.resources.iter().all(|r| r.source == s.name))
+        {
+            links.data = Some(&const { exact_core_plan::READS.with_split_reads() });
+        }
         #[cfg(any(feature = "copy-text", feature = "global-shortcuts"))]
         let output_manifest = _calls.output_manifest();
         #[cfg(feature = "global-shortcuts")]
@@ -457,11 +461,7 @@ impl Program {
         } else {
             links
         };
-        let admission = if bare {
-            links.admit_selected::<false>(&plan)?
-        } else {
-            links.admit_selected::<true>(&plan)?
-        };
+        let admission = links.admit(&plan)?;
         #[cfg(feature = "fields")]
         if C::INPUTS != 0 {
             field::admit::inputs(&plan, C::INPUTS, C::FIND_KEYS)?;

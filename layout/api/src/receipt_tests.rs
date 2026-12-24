@@ -220,3 +220,70 @@ fn a_finished_diff_hands_its_unmatched_directory_to_the_arena() {
         println!("{leaves} leaves: {live} live at drop, {steps} release steps");
     }
 }
+
+/// The first charge finds what the job it saves would, and leaves the rest to one, whatever
+/// a charge admits: lists longer than one, chains deeper, and boxes without a partner.
+#[test]
+fn the_first_charge_compares_as_a_job_does() {
+    let arena = FragmentArena::default();
+    let placed = |index: u32, width: i32, children: &[(FragmentId, i32)]| {
+        arena.insert(Fragment {
+            node: NodeKey {
+                index,
+                generation: 1,
+            },
+            size: LayoutSize {
+                width: LayoutUnit::from_raw(width),
+                ..Default::default()
+            },
+            children: children
+                .iter()
+                .map(|&(fragment, x)| PlacedChild {
+                    fragment,
+                    offset: LayoutPoint {
+                        x: LayoutUnit::from_raw(x),
+                        ..Default::default()
+                    },
+                })
+                .collect(),
+            ..Default::default()
+        })
+    };
+    let leaves: Vec<_> = (0..600).map(|i| placed(1000 + i, 1, &[])).collect();
+    let list = |range: core::ops::Range<usize>, x| -> Vec<_> {
+        leaves[range].iter().map(|&leaf| (leaf, x)).collect()
+    };
+    let row = |children: &[_]| placed(0, 9, &[(placed(1, 9, children), 0), (leaves[599], 0)]);
+    let chain = |width| {
+        (1..400)
+            .rev()
+            .fold(placed(0, width, &[]), |f, i| placed(i, 9, &[(f, 0)]))
+    };
+    let mut swapped = list(0..40, 0);
+    swapped.swap(3, 30);
+    for (old, new) in [
+        (row(&list(0..200, 0)), row(&list(0..200, 1))),
+        (row(&list(0..500, 0)), row(&list(0..500, 1))),
+        (row(&list(0..40, 0)), row(&swapped)),
+        (row(&list(0..40, 0)), row(&list(1..40, 0))),
+        (row(&list(0..40, 0)), row(&list(0..590, 0))),
+        (row(&list(0..590, 0)), row(&[])),
+        (chain(1), chain(2)),
+    ] {
+        for units in [1, 64, u32::MAX] {
+            let finish = |mut job: ReceiptDiffJob| loop {
+                if let Some(receipt) = job.step(&mut Budget::new(units)) {
+                    break receipt;
+                }
+            };
+            let whole = finish(ReceiptDiffJob::new(&arena, Some(old), new));
+            let budget = &mut Budget::new(units);
+            let begun = ReceiptDiffJob::begin(&arena, Some(old), new, false, &mut None, budget);
+            assert_eq!(budget.spent, 1);
+            assert_eq!(begun.unwrap_or_else(|job| finish(*job)), whole);
+            let mut scene = fresh_walk(&arena, old);
+            apply_receipt(&mut scene, &whole).unwrap();
+            assert_eq!(scene, fresh_walk(&arena, new));
+        }
+    }
+}

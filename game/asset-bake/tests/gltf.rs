@@ -173,6 +173,24 @@ fn embedded_images_get_different_advice_than_missing_or_malformed_uris() {
 }
 
 #[test]
+fn a_sign_is_no_hex_digit_in_a_picture_uri() {
+    let bake = |uri| exact_game_asset_bake::gltf::bake(&models::textured(uri, true), "a/t.glb");
+    for uri in ["p%41.png", r"p\u0041.png"] {
+        assert_eq!(bake(uri).unwrap().pictures[0].path, "a/pA.png");
+    }
+    for (uri, why) in [
+        ("p%+1.png", "invalid URI escape"),
+        (r"p\u+041.png", "invalid unicode escape"),
+    ] {
+        assert_eq!(
+            bake(uri).err().map(|e| e.message),
+            Some(why.into()),
+            "{uri}"
+        );
+    }
+}
+
+#[test]
 #[cfg(debug_assertions)]
 fn missing_bad_and_unmapped_pictures_refuse_with_file_and_fix() {
     let mut input = inputs();

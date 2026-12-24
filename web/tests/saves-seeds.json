@@ -180,7 +180,7 @@
     "edits": [
       {
         "to": "value:entry.mutation===undefined?row.decode(parsed):['a','Wrong']",
-        "from": "value:row.decode(parsed)"
+        "from": "value:$retain(row.value,row.decode(parsed))"
       }
     ]
   },

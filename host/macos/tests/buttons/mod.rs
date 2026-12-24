@@ -303,6 +303,7 @@ fn appkit_symbol_captions_without_navigation() {
 }
 
 fn caption_window(output: &str, routes: &str, root: &str) {
+    let prompt = include_str!("../../../../apps/apple-appearance/prominent.contract");
     let app = tempfile::tempdir().unwrap();
     fs::write(
         app.path().join("app.json"),
@@ -363,16 +364,32 @@ fn caption_window(output: &str, routes: &str, root: &str) {
           row:
             button press=toggle testId="largeBadge" aria-label="Mark complete":
               image "symbol:sf/checkmark.circle.fill" font-size=(open ? 14 : 44)
+          ReviewPrompt()
+{prompt}
 "#),
     )
     .unwrap();
     let out = workspace_root().join("target").join(output);
-    let home = exercise_window(
+    let home = build_window_fixture(
         app.path(),
         &out,
         "Captions",
         include_str!("ButtonWindow.swift"),
-        false,
+        WindowMode::Offscreen,
+    );
+    let pixels = |accent: &str| {
+        run_window(
+            &home,
+            "Captions",
+            ["--exact-background", "-AppleAccentColor", accent],
+        );
+        fs::read(home.path().join("review.pixels")).unwrap()
+    };
+    let red = pixels("0");
+    fs::copy(home.path().join("light.png"), out.join("red.png")).unwrap();
+    assert!(
+        red != pixels("5"),
+        "red and purple accents drew the same button"
     );
     for name in ["light.png", "dark.png", "open.png"] {
         fs::copy(home.path().join(name), out.join(name)).unwrap();

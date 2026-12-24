@@ -34,6 +34,26 @@ test('colours serialise as Chrome serialises them', () => {
   expect(c('color(srgb none 0.5 0.5)')).toBe('color(srgb none 0.5 0.5)');
 });
 
+test("currentColor inside a colour is the node's", () => {
+  const ctx = new Recorder();
+  for (const [currentColor, mixed] of [[[255, 0, 0, 1], 'color(srgb 0.5 0 0.5)'], [[0, 255, 0, 1], 'color(srgb 0 0.5 0.5)']]) {
+    ctx._.env.currentColor = currentColor;
+    ctx.fillStyle = 'color-mix(in srgb, currentColor, blue)';
+    expect(ctx.fillStyle).toBe(mixed);
+    ctx.strokeStyle = 'rgb(from color-mix(in srgb, currentColor, blue) r g b)';
+    expect(ctx.strokeStyle).toBe(mixed);
+  }
+  // A gradient has no node, so its currentColor is black.
+  ctx.createLinearGradient(0, 0, 1, 0).addColorStop(0, 'color-mix(in srgb, currentColor, blue)');
+  expect(records(ctx._.take()[0]).find(([code]) => code === 32)[1].slice(2)).toEqual([0, 0, 128, 1]);
+});
+
+test('colours nest 32 deep, as in the Rust recorder', () => {
+  const nested = (n) => 'rgb(from '.repeat(n) + 'red' + ' r g b)'.repeat(n);
+  expect(parseColor(nested(32)).text).toBe('color(srgb 1 0 0)');
+  for (const n of [33, 10_000]) expect(parseColor(nested(n))).toBe(null);
+});
+
 test('math functions nest 32 deep, as in the Rust recorder', () => {
   const nested = (n, v) => 'calc('.repeat(n) + v + ')'.repeat(n);
   expect(parseColor(`rgb(${nested(32, 9)} 0 0)`)).toEqual([9, 0, 0, 1]);

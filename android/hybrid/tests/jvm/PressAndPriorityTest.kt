@@ -3,6 +3,7 @@ package exact.android
 import android.content.res.Resources
 import android.graphics.Bitmap
 import android.graphics.Canvas
+import android.graphics.Paint
 
 internal object PressAndPriorityTest {
     private class RecordingRippleHost : RippleHost {
@@ -67,6 +68,63 @@ internal object PressAndPriorityTest {
         testReducedMotionToggleMidRippleTakesEffectAtOnce()
         testAnimationsEnabledMidPressKeepTheWholeLayer()
         testButtonCaptionRippleColour()
+        testProgress()
+    }
+
+    private fun testProgress() {
+        val (scene, node) = buildContainerWithButton(1200f)
+        node.kind = KIND_PROGRESS
+        val root = scene.nodes.getValue(1)
+        val row = SceneNode(3).apply {
+            parentId = root.id
+            width = 360f
+            height = 1200f
+            children = intArrayOf(node.id)
+        }
+        scene.nodes[row.id] = row
+        root.children = intArrayOf(row.id)
+        node.parentId = row.id
+        node.y = 600f
+        scene.trackRing(node, true)
+        fun frame(visible: Boolean, enabled: Boolean = true, dialog: Int = 0) {
+            row.renderDirty = false
+            check(scene.prepareRings(360f, 600f, dialog, enabled) == visible)
+            check(row.renderDirty == visible)
+        }
+        frame(false)
+        root.scrollY = 100f
+        frame(true)
+        frame(true)
+        frame(false, enabled = false)
+        frame(true)
+        root.y = 740f
+        root.flags = root.flags or FLAG_DIALOG_ROOT
+        frame(false)
+        frame(true, dialog = root.id)
+        scene.trackRing(node, false)
+        frame(false, dialog = root.id)
+        node.axValue = 300000
+        node.textColor = 0xff1253a9.toInt()
+        val angles = mutableListOf<Float>()
+        val ring = object : Canvas() {
+            override fun drawArc(l: Float, t: Float, r: Float, b: Float, start: Float, sweep: Float, center: Boolean, paint: Paint) {
+                check(sweep == 280f && !center && paint.color == node.textColor && paint.style == Paint.Style.STROKE)
+                angles.add(start)
+            }
+        }
+        val paint = Paint()
+        for (time in listOf(0L, 300L)) ring.drawProgress(node, 40f, 40f, 1f, paint, time)
+        check(angles == listOf(-90f, 0f) && paint.style == Paint.Style.FILL)
+        for (rtl in listOf(false, true)) {
+            node.flags = FLAG_AX_VALUED or (if (rtl) FLAG_LAYOUT_RTL else 0)
+            val pixels = Bitmap.createBitmap(100, 16, Bitmap.Config.ARGB_8888)
+            Canvas(pixels).drawProgress(node, 100f, 16f, 1f, paint, 0L)
+            check(pixels.getPixel(if (rtl) 69 else 30, 6) == 0x331253a9)
+            for (i in 0 until 100) {
+                val pixel = pixels.getPixel(if (rtl) 99 - i else i, 8)
+                check(pixel == if (i < 30) node.textColor else 0x331253a9)
+            }
+        }
     }
 
     private fun sampleCenterAlpha(
@@ -569,7 +627,12 @@ internal object PressAndPriorityTest {
             primitives.contentColour(scene, btn, fallbackInk),
             "native button ripple must take its unmeasured caption text colour",
         )
+        btn.textFlags = 16
+        btn.textColor = 0xff1253a9.toInt()
+        check(primitives.contentColour(scene, btn, fallbackInk) == white)
         caption.textFlags = 0
+        check(primitives.contentColour(scene, btn, fallbackInk) == btn.textColor)
+        btn.textFlags = 0
         requireHybridEquals(
             fallbackInk,
             primitives.contentColour(scene, btn, fallbackInk),

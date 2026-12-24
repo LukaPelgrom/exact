@@ -827,7 +827,7 @@ impl SpaceInterner {
             Entry::Vacant(vac) => {
                 let id = self.next;
                 self.next = id.checked_add(1).expect("interner exhausted");
-                values.insert_fresh(id, make());
+                values.insert_fresh_with(id, make);
                 vac.insert(id);
                 SpaceId(id)
             }

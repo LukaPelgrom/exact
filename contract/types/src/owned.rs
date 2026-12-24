@@ -34,9 +34,8 @@ pub(crate) fn host_rows_by_placement(
     }
 }
 
-#[test]
-fn a_keyed_row_reports_only_the_child_request_placement() {
-    let source = "component App:
+#[cfg(test)]
+const ROW: &str = "component App:
   view:
     column:
       for id in [1, 2] key=id:
@@ -49,21 +48,129 @@ component Row:
   view:
     text name
 ";
-    let diagnostics = |source: &str| {
-        let file = contract_syntax::parse(source).unwrap();
-        crate::check_all(&file, false, |_| false, None)
-            .err()
-            .expect("a row cannot own a request")
-            .into_iter()
-            .map(|e| (e.id, e.span.line, e.span.col))
-            .collect::<Vec<_>>()
-    };
+
+#[cfg(test)]
+fn diagnostics(source: &str) -> Vec<(&'static str, u32, u32)> {
+    let file = contract_syntax::parse(source).unwrap();
+    crate::check_all(&file, false, |_| false, None)
+        .err()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|e| (e.id, e.span.line, e.span.col))
+        .collect()
+}
+
+#[test]
+fn a_keyed_row_allows_independent_reads_and_reports_unsafe_uses_once() {
+    let source = ROW;
     let placement = ("syntax-child-request-place", 5, 9);
-    assert_eq!(diagnostics(source), [placement]);
+    assert_eq!(diagnostics(source), []);
+    let mutation = source.replace("  resource", "  mutation saved as shape string\n  resource");
+    assert_eq!(diagnostics(&mutation), [placement]);
     assert_eq!(
-        diagnostics(&source.replace("Row(id=id)", "Row(id=id)\n      text missing")),
+        diagnostics(&mutation.replace("Row(id=id)", "Row(id=id)\n      text missing")),
         [placement, ("type-unknown-name", 6, 12)]
     );
+    for app in [
+        source.replace("column:", "list virtualized=true:"),
+        source.replace("Row(id=id)", "if id == 1:\n          Row(id=id)"),
+        source.replace("Row(id=id)", "for x in [1] key=x:\n          Row(id=id)"),
+        source.replace(
+            "Row(id=id)",
+            "Frame():\n          @header when id == 1:\n            Row(id=id)",
+        ) + "component Frame:\n  slot header\n  view:\n    column:\n      @header\n",
+    ] {
+        let errors = diagnostics(&app);
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert_eq!(errors[0].0, placement.0);
+    }
+    let indexed = source.replace("for id in", "for id, i in");
+    for app in [
+        indexed.replace("key=id", "key=i"),
+        indexed.replace("Row(id=id)", "Row(id=i)"),
+        source.replace("for id in [1, 2]", "let ids = [1, 2]\n      for id in ids"),
+        source.replace("Row(id=id)", "let v = id\n        Row(id=v)"),
+        source.replace(
+            "resource name = getName(id)",
+            "resource first = lookup(id) as shape number\n  resource name = getName(first)",
+        ),
+        source.replace(
+            "resource name = getName(id)",
+            "state local = 1\n  resource name = getName(local)",
+        ),
+    ] {
+        let errors = diagnostics(&app);
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert_eq!(errors[0].0, "syntax-child-request-state");
+    }
+    for usage in [
+        "view:\n    text (pending(name) ? \"Wait\" : name)",
+        "view:\n    text (failed(name) ? \"Error\" : name)",
+        "view:\n    text (failure(name)?.code ?? name)",
+        "view:\n    text (current(name) ? name : \"Wait\")",
+        "view:\n    match name:\n      case Ok(value):\n        text value\n      case _:\n        text \"Wait\"",
+        "view:\n    Frame():\n      text (pending(name) ? \"Wait\" : name)\ncomponent Frame:\n  slot\n  view:\n    column:\n      children",
+        "derive busy = name is Pending\n  view:\n    text (busy ? \"Wait\" : name)",
+        "action reload:\n    refresh name\n  view:\n    button name press=reload",
+    ] {
+        let app = source.replace("view:\n    text name", usage);
+        assert_eq!(diagnostics(&app), [placement], "{usage}");
+    }
+}
+
+#[test]
+fn keyed_row_enum_keeps_its_type_through_a_local() {
+    let app = ROW
+        .replace("shape string", r#"shape enum<"a", "b">"#)
+        .replace("text name", "let value = name\n    Label(value=value)")
+        + "component Label(value: enum<\"a\", \"b\">):\n  view:\n    text value\n";
+    assert_eq!(diagnostics(&app), []);
+}
+
+#[test]
+fn keyed_row_device_facts_must_be_shared() {
+    let app = "type VP = {\n  width: number,\n}\n".to_owned()
+        + &ROW
+            .replace("getName(id) as shape string", "exactViewport() as shape VP")
+            .replace("text name", "text name.width.toString()");
+    assert_eq!(diagnostics(&app), []);
+    let gated = app.replace("exactViewport()", "exactViewport() when id == 1");
+    assert_eq!(diagnostics(&gated), [("syntax-child-request-place", 13, 3)]);
+}
+
+#[test]
+fn keyed_row_idle_is_an_outcome_even_when_it_only_reads_the_gate() {
+    for gate in [" when id == 1", ""] {
+        let app = ROW
+            .replace("getName(id)", &format!("getName(id){gate}"))
+            .replace("text name", "text (name is Idle ? \"Idle\" : name)");
+        assert_eq!(diagnostics(&app), [("syntax-child-request-place", 10, 3)]);
+    }
+}
+
+#[test]
+fn a_refused_keyed_child_leaves_no_partial_requests() {
+    let two = ROW.replace(
+        "  resource name",
+        "  resource first = lookup(id) as shape number\n  resource name",
+    );
+    for read in [
+        "getName(id) with 1 as shape string",
+        "getName(id) as shape string keep",
+        "getName(id) as shape string else fallback()",
+        "getName(id, cursor)\n    pages cursor: string\n    next page => none\n    limit 3\n    as shape string",
+    ] {
+        let app = two.replace("getName(id) as shape string", read);
+        let file = contract_syntax::parse(&app).unwrap();
+        let (expanded, errors) = contract_syntax::inline::expand_all(&file, false);
+        let [error] = errors.as_slice() else {
+            panic!("{read}: {errors:?}");
+        };
+        assert_eq!(error.id, "syntax-child-request-place");
+        assert_eq!(error.span, file.components[1].resources[1].span);
+        assert!(expanded.owned.is_empty(), "{:?}", expanded.owned);
+        assert!(expanded.root.resources.is_empty());
+    }
 }
 
 #[test]

@@ -57,7 +57,35 @@ places content in their safe area and resizes the engine to that content rectang
 ## Styles and handles shared with web
 
 In a standalone iOS app, `overflow-wrap="anywhere"` selects Tier 2 for text
-measurement and drawing. A single `corner-shape="squircle"` or
+measurement and drawing. On a standalone selectable label, UIKit uses
+each run’s measured font. An emoji can use a fallback font without
+changing the text beside it. Copy preserves the displayed text after
+whitespace processing and adds no line breaks where the label wraps.
+
+```contract
+text "Copy this" user-select="text" font-family="monospace" overflow-wrap="anywhere"
+```
+
+With `anywhere`, a long token can shrink to a single character at minimum
+width. With `break-word`, the token can still wrap but contributes its
+unbroken width to the minimum.
+
+Use `visibility="hidden"` on a passive measurement box to keep its
+frame and the frames of its direct text children. Leave paint and
+transform styles off those nodes. They can add code to the app even
+though the hidden box draws nothing.
+
+For a recording halo, blur a solid, childless box. Give it a literal
+filter and one fixed radius for all four corners. A percentage can draw
+an ellipse on a rectangular box and is refused. Set margins and
+positioning on the parent. A parent with
+`overflow="hidden"` clips the blur.
+
+```contract
+column width=30 height=30 background-color="#ff0000" border-radius=15 filter="blur(10px)" aria-hidden=true
+```
+
+A single `corner-shape="squircle"` or
 `corner-shape="-exact-continuous"` uses UIKit’s continuous corner curve with
 the authored radius. Use `round` for circular arcs. The continuous curve
 approximates a CSS squircle.

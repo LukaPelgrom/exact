@@ -81,6 +81,99 @@ final class AppearanceChecks {
     guard c.getRed(&r, green: &g, blue: &b, alpha: &a) else { return nil }
     return [r, g, b, a]
   }
+  private var observation: NSKeyValueObservation?
+  private func readSelection(_ host: SessionView) {
+    let readers = host.views.values.compactMap { $0 as? UITextView }
+    let token = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
+    let words = "word verylongunbrokentoken"
+    let mixed = "😀Wide and thin iiiWWW"
+    let labels = [words, "https://example.org/very/long/path", token, words, mixed]
+    check(readers.compactMap(\.text).sorted() == labels.sorted(), "changed selectable text")
+    var samples: [String] = []
+    var wordBreaks: [Int]?
+    for reader in readers {
+      guard let manager = reader.textLayoutManager, let delegate = manager.delegate else {
+        check(false, "missing measured breaks")
+        continue
+      }
+      if reader.text == words {
+        let breaks = (0..<reader.textStorage.length).filter { offset in
+          let location = manager.location(manager.documentRange.location, offsetBy: offset)!
+          return delegate.textLayoutManager?(
+            manager, shouldBreakLineBefore: location, hyphenating: false) == true
+        }
+        samples.append("word breaks \(breaks)")
+        check(breaks.first == 5, "first break at \(breaks)")
+        if let wordBreaks { check(wordBreaks == breaks, "whitespace shifted later breaks") }
+        wordBreaks = breaks
+      }
+      if reader.text == mixed {
+        let font = reader.textStorage.attribute(.font, at: 2, effectiveRange: nil) as? UIFont
+        samples.append("Latin font \(font?.fontName ?? "")")
+        check(
+          font?.fontDescriptor.symbolicTraits.contains(.traitMonoSpace) == true,
+          "lost monospace after emoji")
+      }
+      if reader.text == token {
+        let board = UIPasteboard.general
+        let before = board.changeCount
+        reader.selectedRange = NSRange(location: 0, length: reader.textStorage.length)
+        reader.copy(nil)
+        check(board.changeCount != before && board.string == token, "Copy changed the token")
+        reader.selectedRange = NSRange()
+      }
+      reader.layoutIfNeeded()
+      let size = reader.sizeThatFits(
+        CGSize(width: reader.bounds.width, height: .greatestFiniteMagnitude))
+      let end = reader.endOfDocument
+      guard let start = reader.position(from: end, offset: -1),
+        let last = reader.textRange(from: start, to: end)
+      else {
+        check(false, "missing final character")
+        continue
+      }
+      let rect = reader.firstRect(for: last)
+      samples.append("\(reader.text!) \(reader.bounds) \(size) \(rect)")
+      check(abs(size.height - reader.bounds.height) < 1, "rendered line count differs from layout")
+      check(
+        !rect.isEmpty && rect.maxY <= reader.bounds.height + 1
+          && rect.maxX <= reader.bounds.width + 1, "clipped final glyph")
+    }
+    guard let advance = button("Advance"),
+      let strip = host.views.values.compactMap({ $0 as? UIScrollView }).first(where: {
+        $0.contentSize.width >= 600
+      })
+    else {
+      check(false, "date strip missing")
+      finish()
+      return
+    }
+    check(strip.contentOffset.x == 0, "initial date")
+    var offsets: [CGFloat] = []
+    observation = strip.observe(\.contentOffset, options: [.new]) { [weak self] scroll, _ in
+      guard let self else { return }
+      let x = scroll.contentOffset.x
+      offsets.append(x)
+      if x == 300 {
+        self.observation = nil
+        let short = readers.first { $0.text == "Short" }
+        let wide = readers.first { $0.text == mixed }
+        self.check(
+          short != nil && short?.textLayoutManager?.delegate == nil, "old breaks on replacement")
+        self.check(
+          wide?.bounds.width == 310 && wide?.textLayoutManager?.delegate == nil,
+          "old breaks after widening")
+        let moved = offsets.contains { $0 > 0 && $0 < 300 }
+        self.check(moved != UIAccessibility.isReduceMotionEnabled, "date strip motion")
+        self.writePaint([
+          "refusal": self.host?.failure?.text ?? "", "failures": self.failures, "samples": samples,
+          "offsets": offsets, "reduced": UIAccessibility.isReduceMotionEnabled,
+        ])
+      }
+    }
+    advance.sendActions(for: .touchUpInside)
+  }
+
   func next() {
     guard let host = host else { return }
     if host.snapshot == nil || host.acknowledgement != nil {
@@ -94,6 +187,10 @@ final class AppearanceChecks {
       return
     }
     ticks = 0
+    if CommandLine.arguments.contains("--reader") {
+      readSelection(host)
+      return
+    }
     if CommandLine.arguments.contains("--paint-shadow-owners")
       || CommandLine.arguments.contains("--paint-shadow-route")
     {

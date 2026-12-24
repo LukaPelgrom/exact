@@ -101,3 +101,35 @@ fn card_inset_requires_a_nonnegative_literal_on_a_grouped_list() {
         assert!(error.message.contains("cardInset"), "{attrs}: {error}");
     }
 }
+
+#[test]
+fn grouped_headers_can_stack_text_above_the_card() {
+    let source = r#"component App:
+  view:
+    list listStyle="inset-grouped":
+      section:
+        header:
+          column:
+            text "Title"
+            text "Source" font-weight=400
+        row:
+          text "Amount"
+"#;
+    contract::compile(source).unwrap();
+    for other in [
+        source.replace("text \"Title\"", "button \"Edit\""),
+        source.replace("column:", "row:"),
+        source
+            .replace("header:", "footer:")
+            .replace("        row:\n          text \"Amount\"\n", "")
+            .replace(
+                "      section:",
+                "      section:\n        row:\n          text \"Amount\"",
+            ),
+    ] {
+        assert_eq!(
+            contract::compile(&other).unwrap_err().id,
+            "lower-grouped-list"
+        );
+    }
+}
