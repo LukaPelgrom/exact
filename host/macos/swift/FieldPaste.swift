@@ -69,9 +69,9 @@ final class MacAreaView: MacPasteBase {
   static func offers(
     _ item: any NSValidatedUserInterfaceItem, _ editor: NSTextView, to field: (any MacTextDraft)?
   ) -> Bool {
-    let plain = item.action == #selector(NSTextView.pasteAsPlainText(_:))
-    return (plain || item.action == #selector(NSText.paste(_:))) && accepts(editor, field)
-      && !contents(.general, editor, plain: plain, reading: false).sources.isEmpty
+    (item.action == #selector(NSTextView.pasteAsPlainText(_:))
+      || item.action == #selector(NSText.paste(_:))) && accepts(editor, field)
+      && NSPasteboard.general.availableType(from: [.fileURL, .png, .tiff]) != nil
   }
 
   /// Returns whether the handler took files, which leaves AppKit nothing to insert.
@@ -114,7 +114,7 @@ final class MacAreaView: MacPasteBase {
   }
 
   private static func contents(
-    _ board: NSPasteboard, _ editor: NSTextView, plain: Bool, reading: Bool = true
+    _ board: NSPasteboard, _ editor: NSTextView, plain: Bool
   ) -> (text: String, sources: [Source]) {
     let text =
       board.string(forType: .string) ?? (plain ? nil : macMarkdownText(editor, board)) ?? ""
@@ -126,9 +126,18 @@ final class MacAreaView: MacPasteBase {
     }
     if !files.isEmpty { return (text, files.map(Source.file)) }
     // Office apps add a picture of the text they copy. A browser adds an image's address as text.
-    guard text.isEmpty || text == NSURL(from: board)?.absoluteString,
-      let type = board.availableType(from: [.png, .tiff]),
-      let data = reading ? board.data(forType: type) : Data()
+    func matchesAddress() -> Bool {
+      guard let address = NSURL(from: board) as URL?, let readable = URL(string: text) else {
+        return false
+      }
+      func normalized(_ url: URL) -> String {
+        url.absoluteString.replacing(#/%[0-9a-fA-F]{2}/#) { $0.output.uppercased() }
+      }
+      return normalized(address) == normalized(readable)
+    }
+    guard let type = board.availableType(from: [.png, .tiff]),
+      text.isEmpty || matchesAddress(),
+      let data = board.data(forType: type)
     else { return (text, []) }
     return (text, [.bitmap(data)])
   }

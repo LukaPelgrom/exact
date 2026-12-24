@@ -608,9 +608,8 @@ pub(super) fn inspect_rows<const DATA: bool, const SELECT: u32, const DOCUMENT: 
                     let paint = matches!(rule, Lower::Paint(_) | Lower::PlaceholderColour);
                     let edge_missing = SELECT & BOUND_STYLE != 0
                         && links.product.is_some_and(|product| {
-                            style.is_some_and(|p| {
-                                p.border_width_side().is_some() || p.border_style_side().is_some()
-                            }) && !product.bound_edges.contains(&b.id)
+                            style.is_some_and(P::paints_edge)
+                                && !product.bound_edges.contains(&b.id)
                         });
                     // The entry's own selection reads the guard, whatever binder its links name.
                     let unchecked_environment = style.zip(styles).filter(|(prop, unit)| {

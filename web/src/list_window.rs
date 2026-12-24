@@ -379,9 +379,10 @@ pub(crate) fn pitch(plan: &Plan, id: NodesId) -> Option<Window> {
     windows(plan).get(&(id.0 as usize)).copied()
 }
 
-/// A row is a block in its slot, also when its element is inline in a page.
-pub(crate) fn block_row(plan: &Plan, site: usize) -> bool {
-    first_style(plan, &plan.node(NodesId(site as u32)), StyleId::Display).is_none()
+/// Inline row roots need an explicit block display in their slots.
+pub(crate) fn block_row(plan: &Plan, site: usize, tag: &str) -> bool {
+    matches!(tag, "a" | "button" | "img" | "svg")
+        && first_style(plan, &plan.node(NodesId(site as u32)), StyleId::Display).is_none()
         && windows(plan).values().any(|w| w.row_root == site)
 }
 

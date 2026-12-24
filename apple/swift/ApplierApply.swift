@@ -417,13 +417,26 @@ extension SessionView {
     #else
       let trackViews = trackReadouts || tracksFieldSwaps(self)
     #endif
+    // A lower paint rank can flatten a wrapper. Detaching it before its children
+    // move within the window makes UIKit resign the first responder.
+    #if APPEARANCE
+      var wrappers: [(UInt32, UIView)] = []
+    #endif
     for id in touched {
       let gated = gates.contains(id)
       #if SCROLL || NOTES
         if stableTree && !gated && translated.contains(id) { continue }
       #endif
       let prev = trackViews ? views[id] : nil
-      update(id, skipAccess: gated) {
+      update(id, skipAccess: gated) { view in
+        #if APPEARANCE
+          guard !view.subviews.isEmpty else { return false }
+          wrappers.append((id, view))
+          return true
+        #else
+          return false
+        #endif
+      } onBlurSwap: {
         guard !whole else { return }
         gates.insert(id)
         geometry.append(id)
@@ -613,6 +626,12 @@ extension SessionView {
       orderIndex = nil
       orderKeeps.removeAll(keepingCapacity: true)
     }
+    #if APPEARANCE
+      for (id, view) in wrappers {
+        removeEmptyMaterial(from: view)
+        if view.subviews.isEmpty { detachView(id, view) } else { view.removeFromSuperview() }
+      }
+    #endif
     #if SCROLL || NOTES
       syncScrollExtents(&scrolls, removals: removals, snapshot: snapshot) {
         scroll, id, size in
@@ -835,7 +854,12 @@ extension SessionView {
     retireAccess(id)
     removePresentation(id)
   }
-  private func removePresentation(_ id: UInt32) {
+  private func detachView(_ id: UInt32, _ view: UIView) {
+    if chromeOwnsReadoutView(self, id, view) || !poolRemovedView(id, view) {
+      view.removeFromSuperview()
+    }
+  }
+  private func removePresentation(_ id: UInt32, hold: (UIView) -> Bool = { _ in false }) {
     prepareExitMotionHook(self, id)
     #if IMAGES
       #if !(NAVIGATION || ALERTS)
@@ -855,7 +879,11 @@ extension SessionView {
     #else
       let departing = false
     #endif
+    var detach = false
     if let view = views[id] {
+      let removable = !departing && !nativeSearchField(view)
+      let held = removable && hold(view)
+      detach = removable && !held
       containerAccess.remove(ObjectIdentifier(view))
       bindSpringLink(self, view, nil)
       bindDragLink(self, view, nil)
@@ -865,7 +893,7 @@ extension SessionView {
       retireTextSelection(self, view)
       retireVideo(self, view, keepingDisplay: departing)
       retireNativeView(self, view)
-      retireMaterial(self, id, view, keepingDisplay: departing)
+      retireMaterial(self, id, view, keepingDisplay: departing || held)
       retireBoxShadowHook(self, id)
       retireTransformHook(self, id)
       retireTabBarAccessoryHook(self, id)
@@ -881,12 +909,7 @@ extension SessionView {
       retireScrollInset(id, view, keepingDisplay: departing)
     #endif
     retireScrollEdgeHook(self, id, view, departing)
-    if let view,
-      !nativeSearchField(view) && !departing
-        && (chromeOwnsReadoutView(self, id, view) || !poolRemovedView(id, view))
-    {
-      view.removeFromSuperview()
-    }
+    if let view, detach { detachView(id, view) }
     if let view { retireHatch(self, view) }
     #if APPEARANCE
       groupedLines.retire(id, departing)
@@ -947,7 +970,10 @@ extension SessionView {
       return n.tier
     #endif
   }
-  func update(_ id: UInt32, skipAccess: Bool = false, onBlurSwap: () -> Void = {}) {
+  func update(
+    _ id: UInt32, skipAccess: Bool = false, hold: (UIView) -> Bool = { _ in false },
+    onBlurSwap: () -> Void = {}
+  ) {
     guard let snapshot = snapshot, let n = snapshot.node(id) else { return }
     if let editor = views[id], nativeSearchField(editor) {
       editor.accessibilityLabel = snapshot.name(id)
@@ -960,10 +986,10 @@ extension SessionView {
     applyViewlessHint(n, snapshot)
     switch presentationTier(n, snapshot) {
     case .nothing:
-      removePresentation(id)
+      removePresentation(id, hold: hold)
     case .layer:
       #if APPEARANCE
-        if views[id] != nil { removePresentation(id) }
+        if views[id] != nil { removePresentation(id, hold: hold) }
         let item = layers[id] ?? takePooledLayer() ?? CALayer()
         suppressLayerActions(item)
         layers[id] = item
@@ -1127,7 +1153,7 @@ extension SessionView {
     for (i, child) in children.enumerated() { index[ObjectIdentifier(child)] = i }
     return index
   }
-  private func behind(
+  func behind(
     _ item: AnyObject, _ previous: AnyObject?, in container: AnyObject,
     _ children: @autoclosure () -> [AnyObject]
   ) -> Bool {
@@ -1142,11 +1168,11 @@ extension SessionView {
     guard let previous else { return i != 0 }
     return position(previous).map { i <= $0 } ?? true
   }
-  private func reordered(_ view: UIView) {
+  func reordered(_ view: UIView) {
     orderIndex?[ObjectIdentifier(view)] = nil
     orderIndex?[ObjectIdentifier(view.layer)] = nil
   }
-  private func keeping(_ target: UIView) -> Set<ObjectIdentifier> {
+  func keeping(_ target: UIView) -> Set<ObjectIdentifier> {
     let key = ObjectIdentifier(target)
     if let held = orderKeeps[key] { return held }
     let roots = target === self ? mountedRoots : (snapshot?.children(UInt32(target.tag)) ?? [])
@@ -1303,32 +1329,9 @@ extension SessionView {
     }
     #if APPEARANCE
       if let layer = layers[id], !groupedPaint(self, id) {
-        if let view {
-          if moved || layer.superlayer !== target.layer {
-            placeLayer(layer, below: view.layer, in: target.layer)
-            reordered(target)
-          }
-        } else if ordering && !tail {
-          let prevL = lastLayer[key]
-          let keeps = layer.superlayer === target.layer && orderIndex != nil ? keeping(target) : []
-          if !keeps.contains(ObjectIdentifier(layer))
-            && (!keeps.isEmpty || layer.superlayer !== target.layer
-              || behind(layer, prevL, in: target.layer, target.layer.sublayers ?? []))
-          {
-            if let prevL, prevL.superlayer === target.layer {
-              target.layer.insertSublayer(layer, above: prevL)
-            } else {
-              target.layer.insertSublayer(layer, at: 0)
-              refreshGradient(target)
-            }
-            reordered(target)
-          }
-          lastLayer[key] = layer
-        } else if tail || layer.superlayer !== target.layer {
-          target.layer.addSublayer(layer)
-          reordered(target)
-          moved = true
-        }
+        stackLayer(
+          layer, for: view, in: target, ordering: ordering, tail: tail,
+          previous: &lastLayer[key], moved: &moved)
         frameLayer(layer, frame)
       }
       // Updates may precede their parent. At mount all view boundaries
@@ -1376,6 +1379,7 @@ private func frameNewNativeView(_: some UIView, _: UIView, _: CGRect) -> Bool { 
 private func retireNativeView(_: some UIView, _: UIView) {}
 private func isNativeViewHook(_: some UIView, _: UIView) -> Bool { false }
 private func affectsNativeRootScroll(_: some UIView, _: UIView) -> Bool { false }
+private func removeEmptyMaterial<T>(from _: T) {}
 private func materialFace(_: some UIView, _: UInt32) {}
 private func materialMountTargetHook(_: some UIView, _ view: UIView) -> UIView { view }
 private func retireMaterial(_: some UIView, _: UInt32, _: UIView, keepingDisplay: Bool) {}

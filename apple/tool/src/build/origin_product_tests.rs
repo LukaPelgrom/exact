@@ -1001,3 +1001,31 @@ fn archive_argument(args: &mut [String]) -> Result<&mut String> {
         .map_err(|_| "the link needs one origin archive")?;
     Ok(archive)
 }
+
+#[test]
+#[ignore = "links the origin field and dialog sources against the iOS simulator SDK"]
+fn origin_input_and_modal_blur_link_together() -> Result<()> {
+    let seed = SeedDirectory::new("modal")?;
+    let notebook = root().join("apps/notes/release/app.contract");
+    let source = seed.0.join("app.contract");
+    fs::copy(notebook.with_file_name("app.json"), seed.0.join("app.json"))?;
+    let body = fs::read_to_string(notebook)?.replace(
+        "  view:\n    column gap=8:",
+        r#"  action review:
+    blur()
+    showModal("review")
+  view:
+    column gap=8:
+      button "Review" press=review
+      dialog id="review" aria-label="Review":
+        text draft"#,
+    );
+    fs::write(&source, body)?;
+    build_seed_of("notebook", &source, true, &seed.0, &|args| {
+        assert!(args.iter().any(|p| p.ends_with("/Field.swift")));
+        assert!(args.iter().any(|p| p == "DIALOG_COMMANDS"));
+        assert!(!args.iter().any(|p| p.ends_with("/ModalBlur.swift")));
+        Ok(())
+    })?;
+    Ok(())
+}

@@ -111,6 +111,7 @@ component App:
         exact_macos::admit::admit_plan(&plan, dir.path(), false).unwrap();
         let (_, swift) = emit_links(&select_for_plan(&plan, &config, true));
         assert_eq!(swift.contains("enum MotionWire"), expected);
+        assert!(swift.contains("let macScaleKeyframes: Bool = false"));
         assert_eq!(swift.contains("CAKeyframeAnimation"), expected);
     }
     let bad = contract::compile(
@@ -155,6 +156,7 @@ component App:
     assert!(
         swift.contains("CAValueFunction(name: .rotateZ)") && swift.contains("CAKeyframeAnimation")
     );
+    assert!(swift.contains("let macScaleKeyframes: Bool = true"));
     for unsupported in [
         source.replace("scale=0.5", "background-color=\"green\""),
         source.replace("to opacity=0", "to opacity=0 background-color=\"red\""),

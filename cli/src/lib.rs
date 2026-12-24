@@ -152,11 +152,7 @@ pub fn run(args: &[String], cwd: &Path) -> Envelope {
             env
         }
         Err(findings) => {
-            let verb = args
-                .iter()
-                .find(|a| !a.starts_with('-'))
-                .and_then(|w| operation(w))
-                .map(|o| o.verb);
+            let verb = parse::verb(&grammar(), args).map(|o| o.verb);
             let argv = parse::argv_with_exact(args);
             let strict = args.iter().any(|a| a == "--strict");
             Envelope::new(

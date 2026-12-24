@@ -730,13 +730,16 @@ fn focus_rings_follow_the_shape_a_button_shows() {
     changed = !changed
   view:
     column width="100%" height="100%" padding=20 gap=12:
+      button testId="quiet" aria-label="Quiet" press=toggle outline="none" width=96 height=32 border-radius=(changed ? 0 : 16) background-color="#336699"
       button testId="pill" aria-label="Pill" press=toggle width=96 height=32 border-radius=(changed ? 0 : 16) background-color="#336699"
       button testId="soft" aria-label="Soft" press=toggle width=120 height=48 border-radius=12 background-color="#336699"
       button testId="corners" aria-label="Corners" press=toggle width=120 height=48 border-top-left-radius=24 border-bottom-right-radius=8 background-color="#336699"
+      button testId="thick" aria-label="Thick" press=toggle width=120 height=48 box-sizing="border-box" border-width=8 border-style="solid" border-color="blue" border-top-left-radius=24 border-bottom-right-radius=8
       button testId="panel" aria-label="Panel" press=toggle width=120 height=48 border-top-right-radius=20 overflow="hidden" backgroundMaterial="sidebar":
         text "Panel"
+      button testId="backdrop" aria-label="Backdrop" press=toggle width=120 height=48 border-radius=24 border-top-right-radius=(changed ? 24 : 0) border-bottom-right-radius=(changed ? 24 : 8) backgroundMaterial="sidebar"
       button testId="clear" aria-label="Clear" press=toggle width=32 height=32 border-radius=16 background-color="transparent"
-      button "Capsule" testId="capsule" press=toggle appearance="auto" buttonStyle="glass" -exact-corner-style="capsule" width=96 height=32
+      button "Capsule" testId="capsule" press=toggle appearance="auto" buttonStyle="glass" -exact-corner-style=(changed ? "small" : "capsule") width=96 height=32
       button "Glass" testId="glass" press=toggle appearance="auto" buttonStyle="glass" border-radius=(changed ? 4 : 12) width=96 height=32
       button "Open" testId="open" commandfor="sheet" command="show-modal"
       dialog id="sheet" width=320 height=180 aria-label="Sheet":

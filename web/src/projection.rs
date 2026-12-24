@@ -80,6 +80,9 @@ pub(crate) struct Page {
     pub split_style: String,
     pub grouped_style: String,
     pub part_style: String,
+    pub tooltip: bool,
+    dialog_popover: bool,
+    popover_display: bool,
     pub animation_style: String,
     pub paired_paint: bool,
     pub destructive_ink: props::destructive::Ink,
@@ -475,17 +478,23 @@ pub(crate) fn project_plan<'p>(
     // The cold doors write only scripts.
     page.has_inline_script |= page.html.len() > before;
     let tail = page.html.len();
-    if plan
-        .facts
-        .part_rules
-        .borrow()
-        .iter()
-        .any(|rule| rule.starts_with("input[data-exact-slider-fill="))
-    {
+    let slider = |rule: &String| rule.starts_with("input[data-exact-slider-fill=");
+    if plan.facts.part_rules.borrow().iter().any(slider) {
         page.html.push_str("<script>");
         page.html.push_str(include_str!("slider.js"));
         page.html.push_str("</script>");
         page.has_inline_script = true;
+    }
+    // Route templates reuse the opening document's styles and tooltip handler.
+    if live {
+        let shared = plan.facts.tx_split || context.census.shared_region_url;
+        for (site, node) in plan.view_nodes() {
+            if props::has_prop(plan, site, PropId::Popover)
+                && (shared || crate::regions::emitted_node(plan, &node))
+            {
+                page.note_popover(plan, site);
+            }
+        }
     }
     crate::tooltip::publish(plan, &mut page);
     page.press_haptic = plan.facts.emitted_press_haptic.get();
@@ -508,9 +517,12 @@ pub(crate) fn project_plan<'p>(
     page.part_style = plan.facts.part_rules.borrow().iter().cloned().collect();
     page.part_style
         .extend(plan.facts.materials.borrow().iter().cloned());
-    if crate::commands::popovers(plan, false) {
+    if page.popover_display {
+        page.part_style.push_str("[popover]:not(");
         page.part_style
-            .push_str("[popover]:not(:popover-open):not(dialog[open]){display:none!important}");
+            .push_if(page.dialog_popover, "dialog[open],");
+        page.part_style
+            .push_str(":popover-open){display:none!important}");
     }
     context.census.local_insets |= plan.facts.local_insets.get();
     if split {
@@ -628,6 +640,9 @@ fn open(
         return Ok(None);
     }
     let authored = plan.node(site);
+    if !*live && node.props.contains(PropId::Popover) {
+        page.note_popover(plan, site.0 as usize);
+    }
     if census.native {
         for key in authored
             .bindings
@@ -1118,6 +1133,11 @@ fn open(
                     }
                     if tag == "img" && id == PropId::ImageSource {
                         img_src_at = Some(attrs.len());
+                        if let Some(path) =
+                            crate::assets::image_paths::unmapped(plan, value.as_str())
+                        {
+                            census.unmapped_images.insert((path, site.0 as usize));
+                        }
                     }
                     if id == PropId::TestId && label.is_some_and(|l| l.fixed) {
                         row_id = attr;

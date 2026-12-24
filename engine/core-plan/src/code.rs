@@ -764,6 +764,10 @@ mod domain {
                     op,
                     Opcode::Jump | Opcode::JumpIfFalse | Opcode::JumpIfNone | Opcode::Map
                 ) {
+                    if SELECT == u32::MAX && b.is_prop(crate::vocab::PropId::NavigationBar) {
+                        keywords::stores(p, b, slot, &code, &mut add)?;
+                        continue 'writers;
+                    }
                     if const { SELECT & crate::DISPLAY_TOGGLE != 0 }
                         && op == Opcode::JumpIfFalse
                         && b.expr == expr

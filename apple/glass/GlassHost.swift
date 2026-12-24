@@ -126,6 +126,13 @@ private final class GlassEffectView: UIVisualEffectView {
 }
 private func layoutProgressiveBlurHook(_: some UIView) {}
 
+@MainActor
+func removeEmptyMaterial(from view: UIView) {
+  guard let effect = view.subviews.first as? GlassEffectView, effect.contentView.subviews.isEmpty
+  else { return }
+  effect.removeFromSuperview()
+}
+
 // A text view scrolls and can move its subviews by the text inset during rotation.
 // Only the backdrop follows the visible bounds.
 @MainActor

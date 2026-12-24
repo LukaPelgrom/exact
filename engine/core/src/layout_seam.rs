@@ -385,6 +385,11 @@ impl Extended {
 const _: () = assert!(core::mem::size_of::<LayoutOutput>() <= 88);
 
 impl LayoutOutput {
+    // Bits 4 and 5 distinguish ordinary sticky boxes, a field at zero top,
+    // and a box that also meets the drawn header constraints (LLP 1263.004).
+    const STICKY: u8 = 1 << 4;
+    const STICKY_FIELD_TOP: u8 = 1 << 5;
+    const STICKY_BOX_TOP: u8 = Self::STICKY | Self::STICKY_FIELD_TOP;
     const PINNED_BOTTOM: u8 = 1 << 6;
     /// Keep demand changes visible even when the image frame stays the same.
     pub const IMAGE_SIZE: u8 = 1 << 7;
@@ -434,11 +439,15 @@ impl LayoutOutput {
     }
     #[inline]
     pub fn sticky_top_edge(self) -> bool {
-        self.appearance & (1 << 5) != 0
+        self.appearance & Self::STICKY_BOX_TOP == Self::STICKY_BOX_TOP
+    }
+    #[cfg(exact_native)]
+    pub fn sticky_field_top(self) -> bool {
+        self.appearance & Self::STICKY_FIELD_TOP != 0
     }
     #[inline]
     pub fn sticky(self) -> bool {
-        self.appearance & (1 << 4) != 0
+        self.appearance & Self::STICKY_BOX_TOP != 0
     }
 }
 /// A product with a border-style declaration retains its painted sides.

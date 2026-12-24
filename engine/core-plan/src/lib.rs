@@ -152,6 +152,10 @@ pub use state::{
     ReservedRegion, Session, TabGuardVerdict, TerminalCarry, WindowFeedback, MAX_CLOCK,
 };
 pub use state::{PLACEMENT_PIXEL, PLACES};
+
+/// Internal command carrying the dialog that follows a committed blur.
+#[cfg(any(exact_modal_blur, not(exact_core_product)))]
+pub const BLUR_BEFORE_MODAL: &str = "blurBeforeModal";
 pub use vocab::Column as StyleColumn;
 
 /// The iOS column needs literal colours even when the build host can carry roles.

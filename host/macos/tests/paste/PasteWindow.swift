@@ -3,6 +3,21 @@ extension NSPasteboard {
   @objc class var fixtureBoard: NSPasteboard { fixture }
 }
 
+private final class PromisedFile: NSObject, NSPasteboardItemDataProvider {
+  let url: URL
+  var read = false
+
+  init(_ url: URL) { self.url = url }
+
+  func pasteboard(
+    _ pasteboard: NSPasteboard?, item: NSPasteboardItem,
+    provideDataForType type: NSPasteboard.PasteboardType
+  ) {
+    read = true
+    item.setString(url.absoluteString, forType: type)
+  }
+}
+
 extension FileManager {
   @MainActor static var copied = 0
   @objc func fixtureCopy(at source: URL, to target: URL) throws {
@@ -96,6 +111,19 @@ extension ExactMacAppDelegate {
       else { fatalError("focus \(label)") }
       var typed = ""
 
+      let promise = PromisedFile(chart)
+      let file = NSPasteboardItem()
+      precondition(file.setDataProvider(promise, forTypes: [.fileURL]))
+      put { precondition(board.writeObjects([file])) }
+      let command = NSMenuItem(
+        title: "Paste", action: #selector(NSText.paste(_:)), keyEquivalent: "")
+      guard editor.validateUserInterfaceItem(command), !promise.read else {
+        fatalError("validating Paste requested the file")
+      }
+      guard paste(editor, "", files: 1).count == 1, promise.read else {
+        fatalError("Paste did not read the promised file")
+      }
+
       put { board.setData(picture.tiffRepresentation!, forType: .tiff) }
       _ = paste(editor, "", files: 1, with: #selector(NSTextView.pasteAsPlainText(_:)))
       let shot = paste(editor, "", files: 1)
@@ -115,13 +143,17 @@ extension ExactMacAppDelegate {
         try! Data(contentsOf: files[0]) == Data("report".utf8)
       else { fatalError("\(label) files \(files)") }
 
-      put {
-        board.writeObjects([NSURL(string: "https://example.test/cat.png")!])
-        board.setString("https://example.test/cat.png", forType: .string)
-        board.setData(try! Data(contentsOf: chart), forType: .png)
-      }
-      guard paste(editor, "https://example.test/cat.png", files: 1).count == 1 else {
-        fatalError("\(label) browser image")
+      for name in ["cat", "café", "caf%c3%a9"] {
+        let url = URL(string: "https://example.test/\(name).png")!
+        let address = url.absoluteString.removingPercentEncoding!
+        put {
+          board.writeObjects([url as NSURL])
+          board.setString(address, forType: .string)
+          board.setData(try! Data(contentsOf: chart), forType: .png)
+        }
+        guard paste(editor, address, files: 1).count == 1 else {
+          fatalError("\(label) browser image \(address)")
+        }
       }
       guard editor.string == typed, text("\(label)State") == typed else {
         fatalError("\(label) typed \(editor.string) for a file")

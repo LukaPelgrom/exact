@@ -9,7 +9,7 @@ pub fn compile(app: &Path, expression: &str) -> Result<Until, String> {
 
 fn compile_checked(app: &Path, expression: &str, boolean: bool) -> Result<Until, String> {
     let path = app.join("app.contract");
-    let source = std::fs::read_to_string(&path).map_err(|e| e.to_string())?;
+    let mut source = std::fs::read_to_string(&path).map_err(|e| e.to_string())?;
     // Parse the one expression first, so it cannot introduce declarations.
     let probe =
         format!("component Probe\n  derive observation = {expression}\n  view\n    text \"\"\n");
@@ -29,28 +29,31 @@ fn compile_checked(app: &Path, expression: &str, boolean: bool) -> Result<Until,
         expressions.extend(operands(expression)?);
     }
     let parsed = contract_syntax::parse(&source).map_err(|e| e.to_string())?;
-    let next = parsed
+    let root = parsed
         .components
-        .get(1)
-        .map(|c| c.span.line as usize - 1)
-        .unwrap_or(source.lines().count());
-    let offset = source
-        .split_inclusive('\n')
-        .take(next)
-        .map(str::len)
-        .sum::<usize>();
+        .first()
+        .ok_or("add a root component to app.contract")?;
+    // Derives can read later members. Insert them at the opening indent
+    // because a continued expression can reach column one inside the block.
+    let tokens = Lexer::tokenize(&source, 1).map_err(|e| e.message)?;
+    let body = tokens
+        .windows(2)
+        .find(|pair| pair[0].kind == TokenKind::Indent && pair[0].span.line > root.span.line)
+        .ok_or("indent the root component's body in app.contract")?;
+    let [offset, _] = crate::authored::Shift::range(&source, body[0].span);
+    let indent = " ".repeat(body[1].span.col as usize - 1);
     let mut names = vec![];
-    let mut declarations = String::from("\n");
+    let mut declarations = String::new();
     for (i, expr) in expressions.iter().enumerate() {
         let name = format!("sessionWaitObservation{i}");
         if source.contains(&name) {
             return Err(format!("reserved observation name `{name}`; rename it"));
         }
-        declarations += &format!("  derive {name} = {expr}\n");
+        declarations += &format!("{indent}derive {name} = {expr}\n");
         names.push(name);
     }
-    let augmented = format!("{}{}{}", &source[..offset], declarations, &source[offset..]);
-    let plan = contract::compile_path_source(&path, &augmented).map_err(|e| e.to_string())?;
+    source.insert_str(offset as usize, &declarations);
+    let plan = contract::compile_path_source(&path, &source).map_err(|e| e.to_string())?;
     let derive = plan
         .derives
         .iter()

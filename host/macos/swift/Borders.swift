@@ -261,7 +261,7 @@ func macPaintMatches(_ row: ExactScenePaint?, _ p: ExactScenePaint?) -> Bool {
     (owner, bounds, scale) = (nil, .null, 0)
   }
 
-  func layout(_ view: NSView, applying next: MacBoxBorder? = nil) {
+  func layout(_ view: NSView, applying next: MacBoxBorder? = nil, maskOnly: Bool = false) {
     if let next, border != next {
       border = next
       bounds = .null
@@ -284,7 +284,7 @@ func macPaintMatches(_ row: ExactScenePaint?, _ p: ExactScenePaint?) -> Bool {
       if layer.mask === mask { layer.mask = nil }
       self.mask = nil
     }
-    border.draw(on: layer, bounds: bounds, scale: scale, layers: &layers)
+    if !maskOnly { border.draw(on: layer, bounds: bounds, scale: scale, layers: &layers) }
   }
 }
 

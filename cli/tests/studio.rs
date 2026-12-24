@@ -478,3 +478,32 @@ fn one_carrier_runs_under_several_registry_names() {
         })
         .is_err());
 }
+
+/// A parser refusal of a two-word verb names it, as the parser reads the
+/// longest declared verb, so its envelope answers to that verb's schema
+/// (`exact` checks each envelope against it); no verb stays `null`.
+#[test]
+fn a_refused_studio_verb_names_itself_in_its_envelope() {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR"));
+    for words in [
+        &["studio", "declare"][..],
+        &["studio", "select"],
+        &["studio", "deselect"],
+        &["studio", "edit"],
+        &["studio", "input", "s1", "--bogus"],
+        &["studio", "tick", "--wait", "x"],
+        &["studio", "show", "web"],
+    ] {
+        let envelope = exact(dir, words);
+        assert_eq!(envelope["verdict"], "usage", "{words:?}: {envelope}");
+        assert_eq!(
+            envelope["verb"],
+            words[..2].join(" "),
+            "{words:?}: {envelope}"
+        );
+    }
+    for words in [&["studio"][..], &["frob"], &["--bogus"]] {
+        assert_eq!(exact(dir, words)["verb"], Value::Null, "{words:?}");
+    }
+    assert_eq!(exact(dir, &["open", "--bogus"])["verb"], "open");
+}

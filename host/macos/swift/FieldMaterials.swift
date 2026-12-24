@@ -42,6 +42,8 @@
     let rank = field.layer?.zPosition ?? 0
     if background.layer?.zPosition != rank { background.layer?.zPosition = rank }
     let paint: ExactScenePaint? = snapshot.row(id, .paint)
-    background.configure(material, row: row, radius: CGFloat(paint?.top_left_x ?? 0), active: false)
+    background.configure(
+      material, row: row, radius: background.shape(paint),
+      active: false)
   }
 }

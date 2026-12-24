@@ -206,6 +206,12 @@ pub fn unknown_verb(grammar: &Grammar, line: &CommandLine, i: usize) -> Diagnost
     suggest(d, line, i, nearest(word, names)).fix(help_fix(None))
 }
 
+/// The row a command line names, as `parse` reads it: the longest declared verb,
+/// such as `studio declare`, also when the rest of the line is refused.
+pub(crate) fn verb(grammar: &Grammar, raw: &[String]) -> Option<&'static OpSpec> {
+    scan(grammar, &argv_with_exact(raw)[1..], raw).0
+}
+
 /// Longest declared verb, including table-declared subcommands.
 fn operation(grammar: &Grammar, args: &[String], at: usize) -> Option<&'static OpSpec> {
     grammar

@@ -3,6 +3,25 @@ use super::*;
 use exact_core_data::cell;
 use exact_core_eval::ResourcePart;
 
+// One reply or clock sample can commit several actions before the two host drains.
+#[cfg(any(exact_modal_blur, not(exact_core_product)))]
+fn pair_modal_blurs(commands: &mut [(String, Vec<Value>)]) {
+    let mut modal = None;
+    for (name, args) in commands.iter_mut().rev() {
+        match name.as_str() {
+            "showModal" => modal = args.first(),
+            "focus" | "selectText" | "setRangeText" if !args.is_empty() => modal = None,
+            "blur" if args.is_empty() => {
+                if let Some(target) = modal.take() {
+                    *name = crate::BLUR_BEFORE_MODAL.to_owned();
+                    args.push(target.clone());
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
 impl StyleTarget {
     pub(super) fn publish(
         &self,
@@ -836,7 +855,7 @@ impl<const DATA: bool, const SELECT: u32> Session<DATA, SELECT> {
             };
             // Every write, reader, ticket, cancellation and writer count is staged here.
             before_settlement(turn, state)?;
-            if state.validate_dialog_commands {
+            if state.dialog_host.is_some() {
                 use exact_core::DialogTarget::{Anchor, Modal, Popover};
                 let prop = crate::vocab::PropId::Popover as u16;
                 let ok = |v: &Value, k| {
@@ -859,6 +878,10 @@ impl<const DATA: bool, const SELECT: u32> Session<DATA, SELECT> {
                     })
                 {
                     return Err(CoreFault::InvalidPlan);
+                }
+                #[cfg(any(exact_modal_blur, not(exact_core_product)))]
+                if state.dialog_host == Some(crate::AdmissionHost::UIKit) {
+                    pair_modal_blurs(&mut commands);
                 }
             }
             if let Some((_, link)) = state.routing() {

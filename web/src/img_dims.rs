@@ -251,7 +251,7 @@ pub(crate) fn resolve(plan: &Plan, site: usize, tag: &str) -> Option<ImgPolicy> 
 
 /// Defaults that make an inline element a row or give its image one automatic side.
 pub(crate) fn auto_css(plan: &Plan, site: usize, tag: &str) -> String {
-    let row = matches!(tag, "a" | "button" | "img" | "svg") && block_row(plan, site);
+    let row = block_row(plan, site, tag);
     pick(row, "display:block;").to_owned() + resolve(plan, site, tag).map_or("", |p| p.auto_css)
 }
 

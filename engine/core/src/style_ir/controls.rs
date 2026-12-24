@@ -4,6 +4,13 @@ impl StylePropId {
     pub const CONTROL_SIZE: Self = Self(88);
     pub const BUTTON_STYLE: Self = Self(89);
     pub const CONTROL_CORNER_STYLE: Self = Self(91);
+
+    /// A bound edge can change the painted shape without moving the box.
+    pub fn paints_edge(self) -> bool {
+        self == Self::CONTROL_CORNER_STYLE
+            || self.border_width_side().is_some()
+            || self.border_style_side().is_some()
+    }
 }
 
 impl ComputedStyle {

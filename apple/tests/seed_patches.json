@@ -40,6 +40,7 @@
     "css-pointer-auto",
     "css-snap",
     "cuts-curved-border",
+    "detach-wrapper",
     "dialog-behind-reachable",
     "dialog-keeps-stale-request",
     "dialog-labels-retirement-refusal",
@@ -740,6 +741,15 @@
     {
       "file": "ApplierApply.swift",
       "seeds": [
+        "detach-wrapper"
+      ],
+      "infrastructure": false,
+      "find": "let held = removable && hold(view)",
+      "replace": "let held = removable && !seeded(\"detach-wrapper\") && hold(view)"
+    },
+    {
+      "file": "ApplierApply.swift",
+      "seeds": [
         "keeps-class"
       ],
       "infrastructure": false,
@@ -858,15 +868,15 @@
       "file": "ApplierTake.swift",
       "seeds": [],
       "infrastructure": true,
-      "find": "            self.usesDialogCommands\n            ? self.dialogues.acknowledge(session, &ack)\n            : exact_session_acknowledge(session, &ack)\n",
-      "replace": "            self.usesDialogCommands\n            ? earlyDialogAck || self.dialogues.acknowledge(session, &ack)\n            : exact_session_acknowledge(session, &ack)\n"
+      "find": "            self.usesDialogCommands\n            ? self.dialogues.acknowledge(session, &ack, beforeModal: beforeModal)\n            : exact_session_acknowledge(session, &ack)\n",
+      "replace": "            self.usesDialogCommands\n            ? earlyDialogAck || self.dialogues.acknowledge(session, &ack, beforeModal: beforeModal)\n            : exact_session_acknowledge(session, &ack)\n"
     },
     {
       "file": "ApplierTake.swift",
       "seeds": [],
       "infrastructure": true,
       "find": "          }\n        #else\n",
-      "replace": "          }\n        #elseif DEVELOPMENT\n          let accepted = earlyDialogAck || self.dialogues.acknowledge(session, &ack)\n        #else\n"
+      "replace": "          }\n        #elseif DEVELOPMENT\n          let accepted = earlyDialogAck || self.dialogues.acknowledge(session, &ack, beforeModal: beforeModal)\n        #else\n"
     },
     {
       "file": "ApplierTake.swift",
@@ -1073,8 +1083,8 @@
         "presents-dialog-twice"
       ],
       "infrastructure": false,
-      "find": "          guard presented[node] == nil || controllers[node].map(isRetiring) == true else {\n            continue\n          }\n          if source == 0 { show(node) } else { show(node, invoker: source, invokerGen: mount) }\n        } else {\n          removePendingShow(node)\n          if presented[node] != nil, controllers[node].map(isRetiring) != true {\n            close(node, timing: .afterPostedTurn)\n          }\n",
-      "replace": "          guard presented[node] == nil || controllers[node].map(isRetiring) == true else {\n            continue\n          }\n          #if DEVELOPMENT\n            if host?.seeded(\"presents-dialog-twice\") == true { duplicateAfterPresentation = node }\n          #endif\n          if source == 0 { show(node) } else { show(node, invoker: source, invokerGen: mount) }\n        } else {\n          removePendingShow(node)\n          if presented[node] != nil, controllers[node].map(isRetiring) != true {\n            #if DEVELOPMENT\n              if host?.seeded(\"ignores-dialog-close\") == true { continue }\n            #endif\n            close(node, timing: .afterPostedTurn)\n          }\n"
+      "find": "          guard presented[node] == nil || controllers[node].map(isRetiring) == true else {\n            continue\n          }\n          if code == 1 && !beforeModal(node) { return true }\n          if source == 0 { show(node) } else { show(node, invoker: source, invokerGen: mount) }\n        } else {\n          removePendingShow(node)\n          if presented[node] != nil, controllers[node].map(isRetiring) != true {\n            close(node, timing: .afterPostedTurn)\n          }\n",
+      "replace": "          guard presented[node] == nil || controllers[node].map(isRetiring) == true else {\n            continue\n          }\n          if code == 1 && !beforeModal(node) { return true }\n          #if DEVELOPMENT\n            if host?.seeded(\"presents-dialog-twice\") == true { duplicateAfterPresentation = node }\n          #endif\n          if source == 0 { show(node) } else { show(node, invoker: source, invokerGen: mount) }\n        } else {\n          removePendingShow(node)\n          if presented[node] != nil, controllers[node].map(isRetiring) != true {\n            #if DEVELOPMENT\n              if host?.seeded(\"ignores-dialog-close\") == true { continue }\n            #endif\n            close(node, timing: .afterPostedTurn)\n          }\n"
     },
     {
       "file": "Dialogs.swift",

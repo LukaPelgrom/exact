@@ -4,6 +4,7 @@ use super::{emit_links, select_for_plan, MacosAppConfig};
 fn only_authored_mac_focus_rings_select_the_override() {
     let config = MacosAppConfig::defaults_for("Focus");
     for (node, expected) in [
+        (r#"button "Send""#, false),
         (r#"text "Hello""#, false),
         (r#"text "Hello" outline="none""#, false),
         (r#"view outline="none""#, true),
@@ -21,7 +22,9 @@ fn only_authored_mac_focus_rings_select_the_override() {
         assert_eq!(selected.focus_ring_override, expected, "{node}");
         let (_, swift) = emit_links(&selected);
         assert_eq!(
-            swift.contains("SceneFlag.suppressFocusRing"),
+            swift.contains("SceneFlag.suppressFocusRing")
+                || include_str!("../../swift/Applier.swift")
+                    .contains("SceneFlag.suppressFocusRing"),
             expected,
             "{node}"
         );

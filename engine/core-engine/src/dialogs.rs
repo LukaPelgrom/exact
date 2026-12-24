@@ -67,7 +67,7 @@ where
             self.select_declared_back_guards();
         }
         if let Some(session) = self.session.as_mut().filter(|_| required) {
-            session.set_validate_dialog_commands(true);
+            session.select_dialog_commands(&self.links);
         }
         Ok(required)
     }
@@ -80,7 +80,7 @@ where
     pub(super) fn sync_dialog_open(&mut self) {
         self.view.dialogs.clear_open();
         if let Some(session) = self.session.as_mut().filter(|_| self.view.dialogs.selected) {
-            session.set_validate_dialog_commands(true);
+            session.select_dialog_commands(&self.links);
         }
     }
 

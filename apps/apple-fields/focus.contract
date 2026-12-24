@@ -1,0 +1,54 @@
+component App:
+  state query = ""
+  state blurs = 0
+  state rank = 10
+  action edit(next: string):
+    query = next
+  action blurred:
+    blurs = blurs + 1
+  action reorder:
+    rank = rank == 10 ? 1 : rank == 1 ? 0 : 10
+  action preview:
+    showModal("pick")
+  action pick:
+    blur()
+    showModal("pick")
+  action late:
+    showModal("pick")
+    blur()
+  action confirm:
+    blur()
+    showModal("confirm")
+  action choose:
+    blur()
+    focus()
+    setSelectionRange("query", 0, 1)
+    showModal("choices")
+  action done:
+    close("pick")
+  view:
+    column:
+      column testId="stack" width=200 height=44 background-color="#ffffff":
+        column position="relative" z-index=(query == "" ? 0 : rank):
+          column position="relative" z-index=(rank == 1 ? 1 : 0) backgroundMaterial=(rank == 1 ? "regular" : "none"):
+            input id="query" aria-label="Query" value=query input=edit blur=blurred width=200 height=44
+        view position="relative" margin-top=-44 width=200 height=44 box-shadow="inset 0 0 0 2px #14673d"
+        input position="relative" z-index=2 margin-top=-44 width=200 height=44 padding=6 aria-label="Peer"
+      text `Query[${query}] blurs ${blurs}`
+      button "Reorder" press=reorder
+      button "Preview" press=preview
+      button "Pick" press=pick
+      button "Late" press=late
+      button "Confirm" press=confirm
+      button "Choose" press=choose
+      dialog id="choices" role="alertdialog" closedby="any" aria-label="Choose":
+        text "Select an option."
+        button "Cancel" commandfor="choices" command="close"
+      dialog id="confirm" role="alertdialog" aria-label="Continue?":
+        text "Review the entry."
+        button "Continue" commandfor="confirm" command="close"
+      list virtualized=true height=44 width=200 estimated-item-height=44:
+        for row in range(10) key=row:
+          text row.toString() height=44
+      dialog id="pick" aria-label="Pick":
+        button "Done" press=done

@@ -80,15 +80,46 @@ extension ExactMacAppDelegate {
       _ = host.performAccessiblePress(view.nodeId)
       owner.layoutIfNeeded()
       require(owner.firstResponder === view && control(name) === view, "\(name) lost focus")
-      require(ringUpdates > 0, "\(name) changed shape without a new focus ring")
+      require(
+        (ringUpdates > 0) == (name != "quiet"),
+        "\(name) sent \(ringUpdates) ring updates")
     }
     window.layoutIfNeeded()
     for name in ["pill", "soft", "corners"] { checkPainted(name) }
+    require(control("thick").paint?.top == 8, "missing border")
+    check("thick", ring(control("corners")))
     checkClipped("panel")
+    func checkBackdrop(_ uniform: Bool) {
+      let view = control("backdrop")
+      let backdrop = view.subviews.first!
+      let effect = backdrop.subviews.first!
+      require(view.layer?.mask == nil, "the material clipped the button")
+      require(effect.layer?.cornerCurve == .continuous, "the blur lost its continuous curve")
+      if uniform {
+        require(backdrop.layer?.mask == nil && effect.layer?.cornerRadius == 24, "stale mask")
+      } else {
+        guard let mask = backdrop.layer?.mask else { fatalError("missing backdrop mask") }
+        require(effect.layer?.cornerRadius == 0, "the effect clips a square corner")
+        check("backdrop", alpha(view.bounds.size) { mask.render(in: $0) })
+      }
+    }
+    checkBackdrop(false)
     checkRadius("clear", 16, .continuous)
     checkRadius("open", 5, .circular)
     checkRadius("capsule", 16, .continuous)
+    if let blur = control("capsule").subviews.first?.subviews.first as? NSVisualEffectView {
+      require(
+        blur.layer?.cornerRadius == 16 && blur.layer?.cornerCurve == .continuous,
+        "the blur fallback lost the capsule curve")
+    }
     checkRadius("glass", 12, .continuous)
+    press("quiet")
+    checkRadius("capsule", 4, .continuous)
+    checkBackdrop(true)
+    checkRadius("pill", 0, .continuous)
+    press("quiet")
+    checkRadius("capsule", 16, .continuous)
+    checkBackdrop(false)
     press("pill")
     checkPainted("pill")
     checkRadius("pill", 0, .continuous)

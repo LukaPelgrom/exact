@@ -149,6 +149,7 @@ struct MacShare {
         include_str!("../swift/Fades.swift")
     ] else r#"
 struct MacFades {
+  @inline(__always) func scale(_ id: UInt32, at time: Double? = nil, resting: CGFloat) -> CGFloat? { nil }
   @inline(__always) func compact(floor: Int) {}
   @inline(__always) func retire(_ host: SessionView, _ snapshot: Snapshot, _ removed: [UInt32], _ whole: Bool, _ recycled: (UInt32) -> Bool) {}
   @inline(__always) func apply(_ host: SessionView, _ snapshot: Snapshot, _ updates: [UInt32]) {}
@@ -184,6 +185,12 @@ struct MacLayoutViewport {
 "#];
     }
     swift_sources!(swift; selected.transitions => [
+        optional(selected.scale_keyframes, "struct MacScaleSample { let value: CGFloat? }\n"),
+        optional(!selected.scale_keyframes, r#"struct MacScaleSample {
+  init(value: CGFloat?) {}
+  var value: CGFloat? { nil }
+}
+"#),
         include_str!("../../../apple/transform/TransitionTiming.swift"),
         include_str!("../swift/Transitions.swift")
     ] else r#"

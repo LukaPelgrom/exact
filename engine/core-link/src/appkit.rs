@@ -29,13 +29,22 @@ pub fn appkit_workspace_refusal(
     })
 }
 
-fn admitted_keyframes(plan: &Plan, binding: &BindingsRow) -> bool {
+pub fn appkit_scale_keyframes(plan: &Plan) -> bool {
+    crate::animation_bindings(plan)
+        .any(|id| !all_stops(plan, &plan.binding(id), |s| s.scale.is_none()))
+}
+
+fn all_stops(
+    plan: &Plan,
+    binding: &BindingsRow,
+    accepts: impl Fn(&exact_core_plan::paint::AnimStop) -> bool,
+) -> bool {
     use exact_core_plan::Declaration;
     let supported = |d: &Declaration| match d {
         Declaration::EmptyAnim(_) => true,
         Declaration::KeyframeAnims(list) => (list.entries().iter())
             .flat_map(|entry| entry.stops.iter())
-            .all(|s| s.background.is_none()),
+            .all(&accepts),
         _ => false,
     };
     let parse = crate::parse_style;
@@ -167,7 +176,7 @@ pub fn appkit_presenter_refusals(plan: &Plan, is_origin: bool) -> (Vec<Presenter
     );
     let animations = report(
         crate::animation_bindings(plan)
-            .filter(|id| !admitted_keyframes(plan, &plan.binding(*id)))
+            .filter(|id| !all_stops(plan, &plan.binding(*id), |s| s.background.is_none()))
             .map(AdmissionSite::Binding)
             .collect(),
         "host.macos.keyframe-animations",

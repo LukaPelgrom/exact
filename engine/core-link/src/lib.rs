@@ -16,7 +16,7 @@ mod android_url;
 mod android_url_tests;
 pub use android_url::android_open_url;
 mod appkit;
-pub use appkit::{appkit_presenter_refusals, appkit_workspace_refusal};
+pub use appkit::{appkit_presenter_refusals, appkit_scale_keyframes, appkit_workspace_refusal};
 mod development;
 #[cfg(feature = "desktop")]
 mod dynamic_desktop;
@@ -1105,7 +1105,7 @@ fn style_entries<const EMIT: bool>(
             painted_edges.insert(b.id);
             open_edge = true;
         }
-        let edge = border_style || operand.is_some_and(|p| p.border_width_side().is_some());
+        let edge = operand.is_some_and(|p| p.paints_edge());
         let forms = native::product_forms(p, &b, base_links).or_else(|| {
             paint::optional_scheme(p, &b, parse_fn).inspect(|_| selection |= paint::OPTIONAL_SCHEME)
         });

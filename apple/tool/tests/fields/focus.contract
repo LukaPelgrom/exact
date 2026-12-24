@@ -1,0 +1,19 @@
+component App:
+  action finish:
+    blur()
+  action pick:
+    showModal("pick")
+  view:
+    column:
+      input aria-label="Query"
+      Control(label="A", finish=finish, present=pick)
+      Control(label="B", finish=finish, present=pick)
+      dialog id="pick" aria-label="Pick":
+        text "Pick"
+
+component Control(label: string, finish: action(), present: action()):
+  action open:
+    finish()
+    present()
+  view:
+    button label press=open

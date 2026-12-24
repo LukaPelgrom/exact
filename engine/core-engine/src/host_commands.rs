@@ -38,6 +38,9 @@ pub enum HostCommand<Id = u32, Target = u32> {
     TextRange(Id, Box<TextRange>),
     RemoveAllRanges,
     Blur,
+    /// The next modal in the same action must see the editor resigned.
+    #[cfg(any(exact_modal_blur, not(exact_core_product)))]
+    BlurBeforeModal(Id),
     #[cfg(exact_field_commands)]
     BlurField(Id),
     FocusWindow,
@@ -346,9 +349,11 @@ where
             return;
         };
         let appkit = cfg!(exact_host_appkit);
-        let apple = appkit || cfg!(target_os = "ios");
+        let apple = appkit || self.links.uikit_scene();
         let hostless_lists = reveal_targets && session.hostless_lists();
         let drained = session.drain_command_overloads(|name, n| match name {
+            #[cfg(any(exact_modal_blur, not(exact_core_product)))]
+            exact_core_plan::BLUR_BEFORE_MODAL => true,
             "setScheme" | "blur" => true,
             // The test viewport handles field focus but cannot present a window or a selection.
             "focus" => n != 0 || !authored,
@@ -407,6 +412,10 @@ where
                 }
                 ("focus", []) if appkit => FocusWindow,
                 ("removeAllRanges", []) => RemoveAllRanges,
+                #[cfg(any(exact_modal_blur, not(exact_core_product)))]
+                (exact_core_plan::BLUR_BEFORE_MODAL, [id]) => {
+                    BlurBeforeModal(id.as_str().expect("validated modal target").to_owned())
+                }
                 ("blur", args) if args.is_empty() || !cfg!(exact_field_commands) => Blur,
                 ("hideWindow", []) => HideWindow,
                 ("exitFullscreen", []) => ExitFullscreen,
@@ -579,6 +588,8 @@ where
                 TextExport(token, request) => Some(TextExport(token, request)),
                 SetScheme(s) => Some(SetScheme(s)),
                 Blur => Some(Blur),
+                #[cfg(any(exact_modal_blur, not(exact_core_product)))]
+                BlurBeforeModal(id) => Some(node(&id).map_or(Blur, BlurBeforeModal)),
                 FocusWindow => Some(FocusWindow),
                 HideWindow => Some(HideWindow),
                 SetPageZoom(bits) => Some(SetPageZoom(bits)),

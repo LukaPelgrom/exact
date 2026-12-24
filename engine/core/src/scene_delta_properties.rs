@@ -472,7 +472,7 @@ impl PropertyStorage {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Field {
     HostStyle(u16),
-    /// One bound border on a repeated node. The high bit carries its written bit.
+    /// One bound edge on a repeated node. The high bit carries its written bit.
     Border {
         ordinal: u16,
         property: u8,
@@ -500,7 +500,7 @@ impl Field {
     }
 
     pub fn border(ordinal: u16, p: StylePropId, written: bool) -> Option<Self> {
-        if p.border_width_side().is_none() && p.border_style_side().is_none() {
+        if !p.paints_edge() {
             return None;
         }
         Some(Self::Border {

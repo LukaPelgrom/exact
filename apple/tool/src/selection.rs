@@ -1054,7 +1054,7 @@ pub fn pinned_headers(plan: &Plan) -> bool {
 }
 
 pub(crate) fn may_return_word(plan: &Plan, binding: &exact_plan::BindingsRow, word: &str) -> bool {
-    use exact_apple_stamp::popovers::all_closed_words;
+    use exact_core_plan::binding_closed_values_with;
     use exact_plan::{Opcode::*, StrId};
 
     // A literal replaces any condition value. A jump carries the arm's
@@ -1074,7 +1074,11 @@ pub(crate) fn may_return_word(plan: &Plan, binding: &exact_plan::BindingsRow, wo
         };
     }
     // A slot or derive can itself have a closed set of values.
-    possible && !all_closed_words(plan, binding, |s| s != word)
+    possible
+        && binding_closed_values_with::<{ u32::MAX }>(plan, binding, true, |value| {
+            (value.as_str()? != word).then_some(())
+        })
+        .is_none()
 }
 
 pub(crate) fn leading_titles(plan: &Plan) -> bool {

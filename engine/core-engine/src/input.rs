@@ -835,7 +835,7 @@ where
             }
             #[cfg(exact_host_appkit)]
             NativeEvent::HistorySwipe => self.history_swipe(target, request, value, writes),
-            #[cfg(exact_host_appkit)]
+            #[cfg(exact_mac_paste)]
             NativeEvent::Paste => {
                 let Some(record) = controls::clipboard_event(value).filter(|_| request == 0) else {
                     return Verdict::AppRefused;

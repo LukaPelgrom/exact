@@ -172,7 +172,7 @@ func deliverySessionRefusal(_ plan: Data) -> String? {
         } else {
             "SceneTextAreaView"
         };
-        if selected.field_paste {
+        if selected.archive_plan.mac_paste {
             swift.push_str(&format!("typealias MacPasteBase = {area}\n"));
             swift.push_str(include_str!("../swift/FieldPaste.swift"));
         } else {
@@ -704,7 +704,7 @@ fn emit_field_cells(selected: &SelectedPlan, swift: &mut String) {
 "#;
     swift_sources! { swift;
         selected.field => [
-            optional(!selected.field_paste, "final "),
+            optional(!selected.archive_plan.mac_paste, "final "),
             r#"class SceneTextFieldCell: NSTextFieldCell, MacInsetCell {
   // The first keystroke can precede controlTextDidBeginEditing.
   override func setUpFieldEditorAttributes(_ textObj: NSText) -> NSText {

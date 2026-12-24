@@ -309,7 +309,20 @@ fn check_search_title_after_inline_header(device: &mut Simulator) -> Result<()> 
         "search-title",
         &source,
     )?;
-    let record = walk(device, &product, "/", &[json!({"press":"Continue"})], "")?;
+    let steps = [
+        json!({"check-search":"stacked"}),
+        json!({"press":"Continue", "wait-for-label":"Search"}),
+        json!({"scroll":"end"}),
+        json!({"scroll":"start"}),
+        json!({"press-bar":"Toggle pin"}),
+        json!({"scroll":"end"}),
+        json!({"scroll":"start"}),
+        json!({"press-bar":"Toggle pin"}),
+        json!({"scroll":"end"}),
+    ];
+    let automatic = walk(device, &product, "/", &[json!({"press":"Continue"})], "")?;
+    let record = walk(device, &product, "/", &steps, "")?;
+    let states = &record["walk"];
     let top = |state: &Value, text: &str| {
         assert_eq!(state["refusal"], "");
         state["labels"]
@@ -321,11 +334,36 @@ fn check_search_title_after_inline_header(device: &mut Simulator) -> Result<()> 
             .as_f64()
             .unwrap()
     };
-    let inline = top(&record["walk"][0], "Continue");
-    let expanded = top(last(&record), "First row");
-    assert!(
-        expanded > inline + 20.,
-        "expected room for a large title above the list, got {expanded} after {inline}"
-    );
+    for (start, list) in [
+        (&automatic["walk"][0], last(&automatic)),
+        (&states[0], &states[2]),
+    ] {
+        let inline = top(start, "Continue");
+        let expanded = top(list, "First row");
+        assert!(
+            expanded > inline + 20.,
+            "expected room for a large title above the list, got {expanded} after {inline}"
+        );
+    }
+    assert_eq!(states[2]["hits"]["Search"], "Search");
+    assert!(states[2]["searchController"].is_string());
+    assert!(states[2]["searchEditor"].is_string());
+    for (index, pinned) in [(3, false), (6, true), (9, false)] {
+        let state = &states[index];
+        assert_eq!(state["searchStacked"], true);
+        assert_eq!(state["searchHides"], !pinned);
+        assert_eq!(state["searchController"], states[2]["searchController"]);
+        assert_eq!(state["searchEditor"], states[2]["searchEditor"]);
+        assert!(state["contentScroll"]["offset"].as_f64().unwrap() > 0.);
+        assert_eq!(state["hits"]["Search"] == "Search", pinned);
+        let height = state["searchField"][3].as_f64().unwrap_or(0.);
+        assert_eq!(height > 0., pinned, "step {index}: {state}");
+    }
+    for index in [2, 4, 5, 7, 8] {
+        let scroll = &states[index]["contentScroll"];
+        let y = scroll["offset"].as_f64().unwrap();
+        let inset = scroll["adjusted"][0].as_f64().unwrap();
+        assert!((y + inset).abs() < 0.5, "step {index}: {scroll}");
+    }
     Ok(())
 }

@@ -8,6 +8,7 @@ use contract::forma_params::AppParams;
 use contract_syntax::DesignSource;
 use exact_forma::Op;
 use serde_json::{json, Value};
+use std::io::ErrorKind;
 
 /// The package designs, read-only: each its package, its file as a token's
 /// identity names it (`@exact/reading/reading.forma`) and its text's digest.
@@ -249,11 +250,13 @@ pub(crate) fn read_only<'a>(
 
 /// The package a file is in, as a component's identity finds one (the
 /// nearest directory above it, below the app's, whose `package.json` has a
-/// name; one under a `node_modules`; or one a link anywhere in a
-/// `node_modules`, in the app's tree or above it, points to, a manifest there
-/// or not), whatever the app's load says: as `forma_contract::owned` judges
-/// a Contract source. `Err` when there are too many directories to tell
-/// (refused, not taken for none).
+/// name; one under a `node_modules`; or one a link points to, a manifest
+/// there or not: a link anywhere in a `node_modules` in the app's tree, or
+/// an entry or `@scope` entry of the app's own `node_modules` or one above
+/// it, those folders links or not, the packages' insides not read), whatever
+/// the app's load says: as `forma_contract::owned` judges a Contract source.
+/// `Err` when there are too many directories to tell (refused, not taken
+/// for none).
 fn in_package(dir: &std::path::Path, file: &std::path::Path) -> Result<Option<String>, String> {
     const LIMIT: usize = 400_000;
     let Ok(app) = dir.canonicalize() else {
@@ -262,21 +265,46 @@ fn in_package(dir: &std::path::Path, file: &std::path::Path) -> Result<Option<St
     // A directory listed: none when it isn't there; one that can't be listed (or an entry read) refuses.
     let read = |d: &std::path::Path| -> Result<Vec<std::fs::DirEntry>, String> {
         match std::fs::read_dir(d) {
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+            Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {
+                Ok(Vec::new())
+            }
             Err(e) => Err(format!("{} can't be listed: {e}", d.display())),
             Ok(entries) => entries
                 .map(|e| e.map_err(|e| format!("{}: {e}", d.display())))
                 .collect(),
         }
     };
-    // Every directory in the app's tree and each node_modules above it, links not followed: each link
-    // inside a node_modules (at any depth) is a package's root, and any directory under one a package's.
+    // A link in a node_modules is a package's root, and any directory under one a package's; a link back
+    // to the app or above it (a workspace's own) is no package.
+    let linked = |path: &std::path::Path| {
+        path.canonicalize()
+            .ok()
+            .filter(|root| !app.starts_with(root) && file.starts_with(root))
+            .map(|root| root.display().to_string())
+    };
+    // The app's node_modules and each above it: its entries and its @scope entries, where a workspace's
+    // hoisted links are, not the packages' insides (a Bun store there holds every package's sources).
+    // Either folder may itself be a link, which the walk of the app's tree does not follow.
+    for modules in app.ancestors().map(|a| a.join("node_modules")) {
+        let mut entries = read(&modules)?;
+        while let Some(e) = entries.pop() {
+            let path = e.path();
+            let kind = e
+                .file_type()
+                .map_err(|err| format!("{}: {err}", path.display()))?;
+            if let Some(root) = kind.is_symlink().then(|| linked(&path)).flatten() {
+                return Ok(Some(root));
+            }
+            let scope = e.file_name().to_string_lossy().starts_with('@')
+                && path.parent() == Some(modules.as_path());
+            if scope {
+                entries.extend(read(&path)?);
+            }
+        }
+    }
+    // Every directory in the app's tree, links not followed: each link inside a node_modules (at any
+    // depth) a package's root.
     let mut stack: Vec<(std::path::PathBuf, bool)> = vec![(app.clone(), false)];
-    stack.extend(
-        app.ancestors()
-            .skip(1)
-            .map(|a| (a.join("node_modules"), true)),
-    );
     let mut seen = 0;
     while let Some((d, modules)) = stack.pop() {
         seen += 1;
@@ -290,13 +318,8 @@ fn in_package(dir: &std::path::Path, file: &std::path::Path) -> Result<Option<St
             let name = e.file_name();
             let path = e.path();
             if kind.is_symlink() {
-                if modules {
-                    // A link back to the app or above it (a workspace's own) is no package.
-                    if let Ok(root) = path.canonicalize() {
-                        if !app.starts_with(&root) && file.starts_with(&root) {
-                            return Ok(Some(root.display().to_string()));
-                        }
-                    }
+                if let Some(root) = modules.then(|| linked(&path)).flatten() {
+                    return Ok(Some(root));
                 }
             } else if kind.is_dir() && !matches!(name.to_str(), Some(".git" | "target" | ".exact"))
             {
@@ -310,7 +333,7 @@ fn in_package(dir: &std::path::Path, file: &std::path::Path) -> Result<Option<St
         }
         // A manifest there that can't be read refuses (fail closed); one not there is none.
         let text = match std::fs::read_to_string(d.join("package.json")) {
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) if e.kind() == ErrorKind::NotFound => None,
             Err(e) => return Err(format!("{}: {e}", d.join("package.json").display())),
             Ok(t) => Some(t),
         };

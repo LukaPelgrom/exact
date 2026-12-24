@@ -546,17 +546,21 @@ impl Navigation {
         route: u32,
         header: u32,
     ) -> (u32, u32, Option<String>) {
-        let Some(props) = numbers
+        let Some(row) = numbers
             .resolve(reader, field)
             .and_then(|slot| reader.get(slot))
-            .and_then(|row| row.properties.carried())
         else {
             return (0, 0, None);
+        };
+        let sticky = u32::from(row.layout.is_some_and(|layout| layout.sticky_field_top())) << 8;
+        let Some(props) = row.properties.carried() else {
+            return (sticky, 0, None);
         };
         // The resolved field hints alone cannot distinguish inputmode="search"
         // from the implicit keyboard of an ordinary search input.
         let authored = |id: PropId| u32::from(matches!(props.get(id as u16), Some(Value::Str(_))));
-        let flags = (authored(PropId::InputMode) << 3) | (authored(PropId::Autocorrect) << 4);
+        let flags =
+            sticky | (authored(PropId::InputMode) << 3) | (authored(PropId::Autocorrect) << 4);
         if !matches!(props.get(PropId::SearchResultsPlacement as u16), Some(Value::Str(s)) if *s == "detail")
         {
             return (flags, 0, None);

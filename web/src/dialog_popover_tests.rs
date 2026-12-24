@@ -162,6 +162,72 @@ fn dialog_can_clear_both_browser_size_limits() {
     assert!(page.contains("max-height:none;"));
 }
 
+#[test]
+fn closed_popover_css_follows_the_elements_that_can_open() {
+    // The surrounding view already has a flex column and a separate dialog.
+    let page = |view| crate::expr_tests::build(&source(view)).unwrap();
+    let menu = "[popover]:not(:popover-open){display:none!important}";
+    let dialog = "[popover]:not(dialog[open],:popover-open){display:none!important}";
+    assert!(!page(r#"      view popover="auto""#).contains("[popover]:not("));
+    for view in [
+        r#"      column popover="auto""#,
+        r#"      text "Hint" popover="manual" line-clamp=2"#,
+        r#"      if count > 0
+        view popover="auto" display=(count == 1 ? "grid" : "flex")"#,
+    ] {
+        assert!(page(view).contains(menu), "{view}");
+    }
+    let mixed = r#"      column popover="auto"
+      dialog popover="manual" aria-label="Edit""#;
+    assert!(page(mixed).contains(dialog));
+}
+
+#[test]
+fn a_plain_static_popover_needs_no_visibility_rule() {
+    let html =
+        crate::expr_tests::build("component App\n  view\n    view popover=\"auto\"\n").unwrap();
+    assert!(html.contains("popover=\"auto\""));
+    assert!(!html.contains("<script") && !html.contains("[popover]:not("));
+}
+
+#[test]
+fn a_windowed_popover_needs_the_rule_only_when_the_row_sets_display() {
+    for (row, block) in [
+        ("view", false),
+        (r#"link href="https://example.org/""#, true),
+    ] {
+        let html = crate::expr_tests::build(&format!(
+            r#"component App
+  view
+    list virtualized=true height=100
+      for i in range(10) key=i
+        {row} popover="auto" height=20
+          text i.toString()
+"#
+        ))
+        .unwrap();
+        assert!(html.contains("window-rail") && html.contains("popover=\"auto\""));
+        assert_eq!(html.contains("display:block;"), block, "{row}");
+        assert_eq!(html.contains("[popover]:not("), block, "{row}");
+    }
+}
+
+#[test]
+fn a_managed_preview_supplies_display_on_a_popover() {
+    let html = crate::expr_tests::build(
+        r#"component App
+  state count = 0
+  action loaded
+    count = count + 1
+  view
+    iframe src="https://preview.example.org/" sandbox="allow-scripts" title="Preview" popover="manual" load=loaded
+"#,
+    )
+    .unwrap();
+    assert!(html.contains("<exact-preview") && html.contains("display:inline-block"));
+    assert!(html.contains("[popover]:not(:popover-open){display:none!important}"));
+}
+
 /// A dialog page with no popover ships none of the stack, nor does one whose menu is not a
 /// popover; a `popover` on any node, or a fragment build, ships all of it, in release and
 /// development.

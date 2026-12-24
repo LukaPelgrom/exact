@@ -8,6 +8,11 @@ final class FieldChecks {
     DispatchQueue.main.async { self.next() }
   }
   @MainActor func next() {
+    let sheet = CommandLine.arguments.contains("--sheet")
+    if let host, sheet || CommandLine.arguments.contains("--stack") {
+      Task { @MainActor in await checkFocus(host, sheet: sheet) }
+      return
+    }
     if let host, CommandLine.arguments.contains("--composition") {
       return checkWord(host, step: 0)
     }
@@ -263,6 +268,138 @@ final class FieldChecks {
       DispatchQueue.main.async { self.checkWord(host, step: step + 1) }
     }
     CFRunLoopAddObserver(CFRunLoopGetMain(), afterCommit, .commonModes)
+  }
+
+  @MainActor private func checkFocus(_ host: SessionView, sheet: Bool) async {
+    defer { finish() }
+    func settled(_ ready: () -> Bool = { true }) async -> Bool {
+      let deadline = Date().addingTimeInterval(10)
+      while host.acknowledgement != nil || host.postedRuns != 0 || !ready() {
+        guard Date() < deadline else {
+          failures.append("field did not settle at check \(comparisons)")
+          return false
+        }
+        try? await Task.sleep(nanoseconds: 20_000_000)
+      }
+      return true
+    }
+    func field(_ name: String) -> UITextField? {
+      host.views.values.compactMap { $0 as? UITextField }.first { $0.accessibilityLabel == name }
+    }
+    func press(_ label: String) {
+      guard
+        let button = host.views.values.compactMap({ $0 as? UIButton }).first(where: {
+          $0.accessibilityLabel == label
+        })
+      else {
+        failures.append("missing \(label)")
+        return
+      }
+      host.press(button)
+    }
+    guard await settled({ host.window?.isKeyWindow == true && field("Query") != nil }),
+      let editor = field("Query"), editor.becomeFirstResponder(), await settled()
+    else {
+      failures.append("could not focus Query")
+      return
+    }
+    if sheet {
+      guard let root = host.window?.rootViewController else { return failures.append("no window") }
+      for label in ["Preview", "Pick", "Confirm", "Choose"] {
+        if !editor.isFirstResponder {
+          guard editor.becomeFirstResponder(), await settled() else {
+            return failures.append("could not refocus Query")
+          }
+        }
+        let token = NotificationCenter.default.addObserver(
+          forName: UITextField.textDidEndEditingNotification, object: editor, queue: .main
+        ) { [weak self] _ in
+          if label != "Preview" && root.presentedViewController != nil {
+            self?.failures.append("blur after presenting \(label)")
+          }
+        }
+        defer { NotificationCenter.default.removeObserver(token) }
+        press(label == "Pick" && host.seeded("late-blur") ? "Late" : label)
+        guard await settled({ root.presentedViewController?.isBeingPresented == false }),
+          let controller = root.presentedViewController
+        else { return }
+        if label == "Confirm" || label == "Choose" {
+          let style: UIAlertController.Style = label == "Choose" ? .actionSheet : .alert
+          if (controller as? UIAlertController)?.preferredStyle != style {
+            failures.append("wrong presentation for \(label)")
+          }
+          controller.dismiss(animated: false)
+        } else {
+          press("Done")
+        }
+        guard
+          await settled({
+            controller.presentingViewController == nil && root.presentedViewController == nil
+          })
+        else { return }
+        comparisons += 1
+        if editor.isFirstResponder != (label == "Preview") {
+          failures.append("\(label) returned with focus \(editor.isFirstResponder)")
+        }
+      }
+      return
+    }
+    guard let peer = field("Peer"), let stack = peer.superview else {
+      return failures.append("missing stacked fields")
+    }
+    func check(_ value: String, rank: Int, marked: Bool = false) async -> Bool {
+      guard await settled() else { return false }
+      let selection =
+        marked ? NSRange(location: 2, length: 1) : NSRange(location: value.utf16.count, length: 0)
+      let raised = rank > 2
+      let top = raised ? editor : peer
+      let hit = stack.hitTest(CGPoint(x: stack.bounds.midX, y: stack.bounds.midY), with: nil)
+      let labels = host.views.values.compactMap { ($0 as? UILabel)?.text }
+      guard let box = stack.subviews.first(where: { editor.isDescendant(of: $0) }),
+        let layers = stack.layer.sublayers,
+        let shadow = layers.first(where: { $0 !== box.layer && $0 !== peer.layer })
+      else {
+        failures.append("missing stacked view or layer")
+        return false
+      }
+      let order =
+        raised
+        ? [shadow, peer.layer, box.layer]
+        : rank == 0 ? [box.layer, shadow, peer.layer] : [shadow, box.layer, peer.layer]
+      if layers != order || stack.subviews != (raised ? [peer, box] : [box, peer]) {
+        failures.append("wrong stacking order for \(value) at rank \(rank)")
+      }
+      comparisons += 1
+      guard editor === field("Query"), editor.isFirstResponder, editor.text == value,
+        editor.textInputSelection == selection,
+        editor.markedTextRange.flatMap({ editor.text(in: $0) }) == (marked ? "かな" : nil),
+        labels.contains("Query[\(value)] blurs 0")
+      else {
+        failures.append(
+          "lost edit \(value) at rank \(rank), focused \(editor.isFirstResponder), selection \(String(describing: editor.textInputSelection)), labels \(labels)"
+        )
+        return false
+      }
+      if hit?.isDescendant(of: top) != true { failures.append("wrong hit for \(value)") }
+      return true
+    }
+    editor.insertText("a")
+    guard await check("a", rank: 10) else { return }
+    editor.deleteBackward()
+    guard await check("", rank: 0) else { return }
+    editor.insertText("b")
+    guard await check("b", rank: 10) else { return }
+    editor.setMarkedText("かな", selectedRange: NSRange(location: 1, length: 1))
+    guard await check("bかな", rank: 10, marked: true) else { return }
+    weak var materialBox: UIView?
+    for rank in [1, 0, 10] {
+      press("Reorder")
+      guard await check("bかな", rank: rank, marked: true) else { return }
+      if rank == 1 { materialBox = stack.subviews.first?.subviews.first }
+      if rank == 0 && materialBox?.subviews.isEmpty != true {
+        failures.append("material wrapper did not return empty to the pool")
+      }
+    }
   }
 
   private func finish() {

@@ -246,8 +246,8 @@ fn readout_applier_lifecycle_and_refuses_seeds() -> Result<()> {
             "pool-bar-readout",
             0,
             0,
-            "&& (chromeOwnsReadoutView(self, id, view) || !poolRemovedView(id, view))",
-            "&& !poolRemovedView(id, view)",
+            "chromeOwnsReadoutView(self, id, view) || !poolRemovedView(id, view)",
+            "!poolRemovedView(id, view)",
             "bar-owned readout view was pooled",
         ),
     ];

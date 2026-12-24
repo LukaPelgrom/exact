@@ -21,7 +21,9 @@ private enum MacMaterial {
 }
 
 private final class MacMaterialView: NSView {
+  override var isFlipped: Bool { true }
   var behindField = false
+  fileprivate private(set) var corners: MacBorderLayers?
   fileprivate private(set) var effect: NSView?
   private var tint: (UInt32, UInt32)?
   private var accent = false
@@ -40,6 +42,21 @@ private final class MacMaterialView: NSView {
     addSubview(next)
     effect = next
     return next
+  }
+
+  // Only the decoration follows this mask. Children can overhang the box.
+  func shape(_ paint: ExactScenePaint?) -> CGFloat {
+    guard let border = paint.map({ MacBoxBorder(p: $0, dark: false) }), !border.sameRadius else {
+      corners?.clear()
+      corners = nil
+      return CGFloat(paint?.top_left_x ?? 0)
+    }
+    if corners == nil {
+      wantsLayer = true
+      corners = MacBorderLayers(border)
+    }
+    corners?.layout(self, applying: border, maskOnly: true)
+    return 0
   }
 
   func configure(_ material: MacMaterial, row: ExactSceneMaterial, radius: CGFloat, active: Bool) {
@@ -85,6 +102,7 @@ private final class MacMaterialView: NSView {
 
   override func layout() {
     super.layout()
+    corners?.layout(self, maskOnly: true)
     guard capsule else { return }
     let r = min(bounds.width, bounds.height) * 0.5
     if #available(macOS 26.0, *), let glass = effect as? NSGlassEffectView {
@@ -101,12 +119,12 @@ private final class MacMaterialView: NSView {
       view.blendingMode = .withinWindow
       view.state = .followsWindowActiveState
       view.wantsLayer = true
+      view.layer?.cornerCurve = .continuous
       return view
     }
     if blur.material != style { blur.material = style }
     if let layer = blur.layer, layer.cornerRadius != radius {
       layer.cornerRadius = radius
-      layer.cornerCurve = .continuous
       layer.masksToBounds = radius > 0
     }
   }
@@ -154,7 +172,8 @@ func isAppBackdropSubview(_ view: NSView) -> Bool {
 
 // The corner radius of a backdrop that does not take it from the box's border.
 func macBackdropRadius(_ box: SceneBoxView) -> CGFloat? {
-  guard let backdrop = box.subviews.first as? MacMaterialView, !backdrop.behindField
+  guard let backdrop = box.subviews.first as? MacMaterialView, backdrop.corners == nil,
+    !backdrop.behindField
   else { return nil }
   var radius = backdrop.effect?.layer?.cornerRadius
   if #available(macOS 26.0, *), let glass = backdrop.effect as? NSGlassEffectView {
@@ -274,20 +293,20 @@ func macHasMaterial(_ snapshot: Snapshot, _ id: UInt32) -> Bool {
     box.addSubview(background, positioned: .below, relativeTo: box.subviews.first)
   }
   let active = box.isPressable && !box.isDisabled
+  let paintRadius = background.shape(box.paint)
   if let row {
     background.configure(
-      material, row: row, radius: CGFloat(box.paint?.top_left_x ?? 0), active: active)
+      material, row: row, radius: paintRadius, active: active)
   } else if let face {
     let fixed = (face.flags & (1 << 5)) != 0
-    let paintRadius = CGFloat(box.paint?.top_left_x ?? 0)
     let radius =
       fixed
       ? CGFloat(face.corner_radius)
       : paintRadius > 0 ? paintRadius : CGFloat([2: 4, 3: 8, 4: 12][face.corner_style] ?? 8)
     background.configure(
       material, tinted: (face.flags & (1 << 6)) != 0, tintLight: face.tint_light,
-      tintDark: face.tint_dark, interactive: 0, radius: radius,
-      capsule: !fixed && face.corner_style == 5, active: active)
+      tintDark: face.tint_dark, interactive: 0, radius: background.corners == nil ? radius : 0,
+      capsule: background.corners == nil && !fixed && face.corner_style == 5, active: active)
   }
 }
 

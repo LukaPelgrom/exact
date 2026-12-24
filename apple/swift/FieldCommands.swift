@@ -14,6 +14,12 @@ extension SessionView {
     -> Bool
   {
     guard session == owner else { return false }
+    return applyFieldCommands(owner, fieldCommands(owner, ack))
+  }
+
+  func fieldCommands(_ owner: UnsafeMutableRawPointer, _ ack: ExactSceneAcknowledgement?)
+    -> ArraySlice<(UInt32, UInt32)>
+  {
     // Responder changes may reenter the host. Finish borrowing Core first.
     var commands: [(UInt32, UInt32)] = []
     let receive: @convention(c) (UnsafeMutableRawPointer?, UInt32, UInt32) -> Void = {
@@ -23,10 +29,19 @@ extension SessionView {
       if var ack { return acknowledgeFieldCommands(owner, &ack, buffer, receive) }
       return takeFieldCommands(owner, buffer, receive)
     }
+    return commands[...]
+  }
+
+  func applyFieldCommands(
+    _ owner: UnsafeMutableRawPointer, _ commands: ArraySlice<(UInt32, UInt32)>
+  )
+    -> Bool
+  {
     var sharing = shareCommands(self)
     var explicit = false
     var start = commands.startIndex
-    for (index, (kind, argument)) in commands.enumerated() {
+    for index in commands.indices {
+      let (kind, argument) = commands[index]
       guard session == owner else { return true }
       let batch = commands[start...index]
       switch kind {

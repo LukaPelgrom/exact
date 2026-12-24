@@ -63,7 +63,12 @@ test('parameter shells share an authenticated URL module and retain edits throug
   const marker = 'text "Item" testId="item"';
   assert.equal(contract.split(marker).length, 2);
   const source = contract.replace(anchor, [anchor, ...routes].join('\n'))
-    .replace(marker, 'text "Item /*region.data*/ /*integrity{*/" testId="item"');
+    .replace(marker, 'text "Item /*region.data*/ /*integrity{*/" testId="item"')
+    .replace('text "About" testId="about"', `text "About" testId="about"
+        dialog id="panel" popover="manual" aria-label="Options" display="grid"
+          text "Options"
+        button "Help" aria-describedby="hint"
+        text "Details" id="hint" role="tooltip" popover="manual"`);
   const {out, regions} = publishSite('shared-url', source, true);
   const shell = n => readFileSync(join(out, `routes/${n}.html`), 'utf8');
   const opening = shell(1);
@@ -190,6 +195,17 @@ test('parameter shells share an authenticated URL module and retain edits throug
       await page.getByTestId('about-link').click();
       await page.getByTestId('about').waitFor();
       assert.equal(await page.getByTestId('count').textContent(), '1');
+      assert.deepEqual(await page.locator('#panel').evaluate(panel => {
+        const states = [getComputedStyle(panel).display];
+        for (const action of ['showPopover', 'hidePopover', 'showModal', 'close']) {
+          panel[action]();
+          states.push(getComputedStyle(panel).display);
+        }
+        return states;
+      }), ['none', 'grid', 'none', 'grid', 'none']);
+      await page.getByTestId('about').hover();
+      await page.getByRole('button', {name: 'Help'}).hover();
+      await page.locator('#hint:popover-open').waitFor({timeout: 5000});
       await page.goto(new URL('/extra7/fresh', origin).href);
       await page.waitForFunction(() => self.doors > 0);
       await page.getByTestId('increment').click();

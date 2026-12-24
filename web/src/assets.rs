@@ -15,6 +15,8 @@ use std::{
 
 #[path = "app_head.rs"]
 mod head;
+#[path = "image_paths.rs"]
+pub(crate) mod image_paths;
 
 pub(crate) type FileKey = (u64, u64, i64, i64);
 

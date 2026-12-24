@@ -3,6 +3,9 @@ routes nav:
 component App:
   state ready = false
   state query = ""
+  state pinned = false
+  action toggle:
+    pinned = !pinned
   action edit(value: string):
     query = value
   action enter:
@@ -21,6 +24,7 @@ component App:
           column navigationKey=`${e.id}` navigationScroll="places" navigationBar="auto" position="absolute" inset=0 background-color="#ffffff":
             header:
               h1 "Places"
-              input type="search" position="sticky" top=0 value=query input=edit aria-label="Search" placeholder="Search places"
+              input type="search" position=(pinned ? "sticky" : "static") top=0 margin-top=8 value=query input=edit aria-label="Search" placeholder="Search places"
+              button "Toggle pin" press=toggle
             scroll id="places" flex=1 min-height=0 width="100%":
               text "First row" height=1200

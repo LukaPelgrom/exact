@@ -80,11 +80,36 @@ pub(super) fn select(
     Ok(Commands {
         field,
         field_drain,
+        modal_blur: !limited && field_drain && (reloadable || modal_blur(plan)),
         editor_sources,
         share,
         open_url,
         ..Default::default()
     })
+}
+
+// An action prop can run another body in the same turn. Keep the handler
+// when either command may cross that call. Core pairs the executed commands.
+fn modal_blur(plan: &Plan) -> bool {
+    use exact_plan::{bytecode::instructions_of, Opcode, StrId};
+    let (mut prop, mut blur, mut modal) = (false, false, false);
+    for action in plan.actions.iter() {
+        let mut local_blur = false;
+        for step in instructions_of(plan.code_at(action.body)).flatten() {
+            match step.op {
+                Opcode::CallActionProp => prop = true,
+                Opcode::Command => match plan.str(StrId(step.args[0] as u32)) {
+                    "blur" if step.args[1] == 0 => local_blur = true,
+                    "showModal" if local_blur => return true,
+                    "showModal" => modal = true,
+                    _ => {}
+                },
+                _ => {}
+            }
+        }
+        blur |= local_blur;
+    }
+    prop && blur && modal
 }
 
 pub(super) fn emit_drain(
@@ -123,12 +148,21 @@ pub(super) struct Commands {
     pub origin: Option<&'static str>,
     pub companion: bool,
     pub field_drain: bool,
+    pub modal_blur: bool,
     pub field: bool,
     pub editor_sources: Vec<&'static str>,
     pub share: bool,
     pub reveal: bool,
     pub scheme: bool,
     pub open_url: bool,
+}
+
+impl Commands {
+    pub fn link_modal_blur(&self, dialogs: bool, sources: &mut Vec<PathBuf>) -> bool {
+        let selected = dialogs && self.modal_blur;
+        sources.swift(selected, "swift/ModalBlur");
+        selected
+    }
 }
 
 pub(super) fn emit(

@@ -179,6 +179,7 @@ extension SessionView: UITextFieldDelegate {
   func fieldFace(_ id: UInt32) {}
   func textInputDidBegin(_ input: UITextField) {}
   func textInputDidEnd(_ input: UITextField) {}
+  func forgetMarkedRange(_ input: UITextField) {}
   func textInputDidChangeSelection(_ field: UITextField) {}
   func observe(_ field: UITextField) { selectionSource = field }
   func edit(_ field: UITextField) {
@@ -256,6 +257,15 @@ func checkSearchClear() {
   precondition(field.delegate?.textFieldShouldClear?(field) == false)
   host.editable = true
   enter("e")
+  let item = source.navigationItem
+  precondition(item.hidesSearchBarWhenScrolling, "plain search stayed pinned")
+  for sticky in [true, false] {
+    scene.searchFlags = 4 | (sticky ? 1 << 8 : 0)
+    prepareHeaderSearch(host, scene, Revision(), true, &touched, &gates, &geometry)
+    precondition(item.hidesSearchBarWhenScrolling == !sticky, "retained search ignored sticky")
+    precondition(item.searchController === controller && bar.searchTextField === field)
+    precondition(field.text == "e", "changing sticky lost the edit")
+  }
   // The sidebar clear button asks for a clear, then cancels presentation
   // before the bar reports its empty value. A separate Cancel skips the ask.
   precondition(field.delegate?.textFieldShouldClear?(field) != false)

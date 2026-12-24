@@ -831,10 +831,8 @@ pub fn bind_painted_style(
     at: Option<Mounted<'_>>,
 ) -> Option<Binding> {
     let property = crate::rule_of(b, None)?.style()?;
-    let is_border =
-        property.border_width_side().is_some() || property.border_style_side().is_some();
     let dimension = at.is_some_and(|at| crate::native_tables::tracks_dimension(p, b, at));
-    let tracked = (is_border || dimension).then_some((b.id, dimension));
+    let tracked = (property.paints_edge() || dimension).then_some((b.id, dimension));
     if let Some(table) =
         alternatives::<{ GUARD_CALLS | DISPLAY_TOGGLE | OPTIONAL_DISPLAY }>(p, b, parse)
     {

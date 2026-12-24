@@ -1075,9 +1075,9 @@ component App
                   text n
 ```
 
-- On iOS the field scrolls away with the content while it is empty, as UIKit's does;
-  `position="sticky" top=0` on the `input` keeps it shown (`hidesSearchBarWhenScrolling =
-  false`, `hideWhenScrolling={false}`).
+- When iOS places search below the title, the empty field scrolls away with the list.
+  Add `position="sticky" top=0` to the `input` to keep it visible. UIKit ignores this
+  setting when it integrates search into a bar.
 - `flex-wrap` and `width="100%"` give the field its own line on the web; iOS places it
   itself. A field in the content with a Search button beside it is a web form's, a tell.
 - While the person searches, iOS hides the bar and its buttons

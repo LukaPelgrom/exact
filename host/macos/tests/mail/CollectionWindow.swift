@@ -385,6 +385,16 @@ extension ExactMacAppDelegate {
       }
       let layoutKey = "exact.layout.position.x"
       precondition(start.minX < target.minX && card.animation(forKey: layoutKey) == nil)
+      let dim = view("dim")!.layer!
+      let signed = view("signed")!.layer!
+      if let invert = signed.animation(forKey: "exact.keyframe.0.transform.scale.x") {
+        root.timeOffset = invert.beginTime + invert.duration / 2
+      }
+      present()
+      let beforeSign = signed.presentation()!
+      let signedEdge = beforeSign.position.x
+      let signedScale = beforeSign.affineTransform().a
+      let fadeClock = dim.animation(forKey: opacityKey)
       let turning = spinner.animation(forKey: overrideTurn)?.beginTime
       precondition(host.performAccessiblePress(reorder.key))
       wait("first reorder \(park.frame) \(lake.frame)") {
@@ -400,6 +410,14 @@ extension ExactMacAppDelegate {
           abs(spring.stiffness - 438.6) < 0.01, abs(spring.damping - 41.9) < 0.01,
           spring.mass == 1
         else { fatalError("missing favorite spring \(String(describing: card.animationKeys()))") }
+        guard let fadeClock, dim.animation(forKey: opacityKey) === fadeClock,
+          abs(dim.affineTransform().a - 0.5) < 0.01
+        else { fatalError("a static scale reinstalled an opacity animation") }
+        present()
+        guard abs(signedScale - 0.125) < 0.01, let live = signed.presentation(),
+          abs(live.affineTransform().a - signedScale) < 0.01,
+          abs(live.position.x - signedEdge) < 0.5
+        else { fatalError("changing the implicit scale flipped a running keyframe") }
         // The reorder halved the spinner. Its pivot follows and its turn stays in phase.
         let pin = spinner.animation(forKey: "\(overrideTurn).1.0") as? CAKeyframeAnimation
         guard let pin, let turning,
@@ -418,6 +436,29 @@ extension ExactMacAppDelegate {
         guard scale > 0.5 && scale < 1,
           abs(edge + 30 * scale - (start.midX + target.minX - live)) < 0.5
         else { fatalError("scale moved the spring centre") }
+        guard let released = view("removed")?.layer?.presentation(),
+          abs(released.affineTransform().a - 0.9) < 0.01
+        else { fatalError("removing a held keyframe interrupted the scale transition") }
+        let names = [
+          "held", "scaling", "combined", "removed", "finishedPivot", "heldPivot", "activePivot",
+        ]
+        let moving = names.map { view($0)!.layer! }
+        let poses = moving.map {
+          ($0.presentation()!.position, $0.presentation()!.affineTransform().a)
+        }
+        guard abs(poses[0].1 + 0.75) < 0.01, abs(poses[1].1 + 0.75) < 0.01,
+          moving[0].animation(forKey: layoutKey) != nil,
+          moving[2].animation(forKey: "exact.transform.scale.x") != nil,
+          abs(poses[0].0.x - 15 - poses[2].0.x - 20 * poses[2].1) < 0.5
+        else { fatalError("scale keyframes lost the centre during a transition") }
+        // At 70 of 350 ms each centre is still 8 points left and 4 above
+        // its destination, independently of the keyframe.
+        for (layer, pose) in zip(moving.suffix(3), poses.suffix(3)) {
+          let end = layer.frame
+          guard abs(pose.0.x + 20 * pose.1 - end.midX + 8) < 0.5,
+            abs(pose.0.y + 10 * pose.1 - end.midY + 4) < 0.5
+          else { fatalError("the centre moved off the pivot transition") }
+        }
         precondition(host.performAccessiblePress(reorder.key))
         wait("reversed favorites") { park.frame == start && lake.frame == target }
         // An older worker frame can be snapped to a new display scale
@@ -428,6 +469,15 @@ extension ExactMacAppDelegate {
         guard host.layoutViewport.changed(host) else { fatalError("animated backing scale") }
         host.placementScale = previousScale
         present()
+        for (i, (layer, pose)) in zip(moving, poses).enumerated() {
+          guard let live = layer.presentation(), abs(live.position.x - pose.0.x) < 0.5,
+            abs(live.position.y - pose.0.y) < 0.5, abs(live.affineTransform().a - pose.1) < 0.01
+          else {
+            fatalError(
+              "\(names[i]) jumped from \(pose) to \(layer.presentation()!.position), \(layer.presentation()!.affineTransform().a)"
+            )
+          }
+        }
         guard let reversed = card.presentation(), abs(reversed.position.x - live) < 0.5,
           let peer = other.presentation(), abs(peer.position.x - edge) < 0.5,
           abs(peer.affineTransform().a - scale) < 0.01

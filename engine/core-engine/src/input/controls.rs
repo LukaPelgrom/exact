@@ -107,7 +107,7 @@ fn picked_files(wire: &str, multiple: bool) -> Option<exact_plan::Value> {
     ),
     exact_file_input,
     feature = "form-controls",
-    all(exact_native, exact_host_appkit)
+    all(exact_native, exact_mac_paste)
 ))]
 fn picked_path(path: &str) -> bool {
     path.strip_prefix("app:/tmp/picked/")
@@ -115,7 +115,7 @@ fn picked_path(path: &str) -> bool {
 }
 
 /// A host sends the copied files, one path a line, then a NUL and the pasted text.
-#[cfg(any(test, all(exact_native, exact_host_appkit)))]
+#[cfg(any(test, all(exact_native, exact_mac_paste)))]
 pub(super) fn clipboard_event(wire: &str) -> Option<exact_plan::Value> {
     use exact_plan::Value;
     let (paths, text) = wire.split_once('\0')?;

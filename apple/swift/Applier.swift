@@ -940,6 +940,39 @@ final class SessionView: UIView {
     let base = bodyTextFont(self, body, size)
     return resolveFontFamilyHook(self, id, styledFont(id, base))
   }
+  #if APPEARANCE
+    func stackLayer(
+      _ layer: CALayer, for view: UIView?, in target: UIView, ordering: Bool, tail: Bool,
+      previous: inout CALayer?, moved: inout Bool
+    ) {
+      if let view {
+        if moved || layer.superlayer !== target.layer {
+          placeLayer(layer, below: view.layer, in: target.layer)
+          reordered(target)
+        }
+      } else if ordering && !tail {
+        let prevL = previous
+        let keeps = layer.superlayer === target.layer && orderIndex != nil ? keeping(target) : []
+        if !keeps.contains(ObjectIdentifier(layer))
+          && (!keeps.isEmpty || layer.superlayer !== target.layer
+            || behind(layer, prevL, in: target.layer, target.layer.sublayers ?? []))
+        {
+          if let prevL, prevL.superlayer === target.layer {
+            target.layer.insertSublayer(layer, above: prevL)
+          } else {
+            target.layer.insertSublayer(layer, at: 0)
+            refreshGradient(target)
+          }
+          reordered(target)
+        }
+        previous = layer
+      } else if tail || layer.superlayer !== target.layer {
+        target.layer.addSublayer(layer)
+        reordered(target)
+        moved = true
+      }
+    }
+  #endif
   func placeLayer(_ layer: CALayer, below upper: CALayer, in parent: CALayer) {
     guard
       layer.superlayer !== parent

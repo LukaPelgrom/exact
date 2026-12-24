@@ -611,7 +611,7 @@ extension SessionView {
       if !whole && (previous !== view || (checkGlass && glass !== macGlassContent(view))) {
         movedParents.insert(id)
       }
-      if !fresh || (node.flags & SceneFlag.suppressFocusRing) != 0 {
+      if !fresh || macSuppressesFocusRing(node.flags) {
         syncMacFocusRing(view, node.flags)
       }
       if !fresh || macHasTitle(snapshot, id) { applyMacTitle(view, snapshot, id) }
@@ -747,8 +747,9 @@ extension SessionView {
       ? 0
       : reorderSubviews(
         in: snapshot, revision: revision, onlyParents: whole ? nil : dirtyParentViews)
-    transitions.apply(self, snapshot)
+    // Install the incoming keyframe before adding the transition to its scale.
     fades.apply(self, snapshot, updates)
+    transitions.apply(self, snapshot)
     let reordered = !reorderedParents.isEmpty
     syncAppMenuCommands(
       self, snapshot, revision, whole: whole, changed: touched.union(resnapRoots), removed: removed,
@@ -1228,7 +1229,9 @@ extension SessionView {
 
       if let control = box as? SceneControlView {
         // AppKit keeps the focus ring's shape until the view moves or resizes.
-        if control.window?.firstResponder === control { control.noteFocusRingMaskChanged() }
+        if control.window?.firstResponder === control, !macSuppressesFocusRing(node.flags) {
+          control.noteFocusRingMaskChanged()
+        }
         bindDragLink(control, node, snapshot)
         bindSpringLink(control, node, snapshot)
         syncMacChoice(control, snapshot)

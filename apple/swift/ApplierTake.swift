@@ -228,18 +228,25 @@ extension SessionView {
       #endif
       CFRunLoopObserverInvalidate(observer)
       guard hatchObserverAlive(self, session, snapshot, observer) else { return }
+      var fields = modalFields(self)
       let h = snapshot.header
       var ack = ExactSceneAcknowledgement(
         session: h.session, revision: h.revision, generation: h.generation)
       #if CANVAS
         let accepted = settleCanvasPublication(session, &ack, refused: false)
       #elseif DIALOG_COMMANDS
+        let receipt = ack
+        @MainActor func beforeModal(_ id: UInt32) -> Bool {
+          fields.beforeModal(id, self, session, receipt) {
+            self.session == session && hatchObserverAlive(self, session, snapshot, observer)
+          }
+        }
         #if RESIDENT
           let unselectedStart =
             self.dialogWitness != nil && !self.usesDialogCommands ? CACurrentMediaTime() : 0
           let accepted =
             self.usesDialogCommands
-            ? self.dialogues.acknowledge(session, &ack)
+            ? self.dialogues.acknowledge(session, &ack, beforeModal: beforeModal)
             : exact_session_acknowledge(session, &ack)
           if accepted, !self.usesDialogCommands {
             if self.usesNativeDialogInvokers { self.dialogues.publishRetiredStack() }
@@ -250,7 +257,7 @@ extension SessionView {
             }
           }
         #else
-          let accepted = self.dialogues.acknowledge(session, &ack)
+          let accepted = self.dialogues.acknowledge(session, &ack, beforeModal: beforeModal)
         #endif
       #else
         let accepted = exact_session_acknowledge(session, &ack)
@@ -267,10 +274,10 @@ extension SessionView {
         if !accepted { self.refuse(self.sessionError()) }
       #endif
       // Placement precedes the turn's reveals, which supersede it (LLP 1172.002.001).
-      if accepted { applyListPlacementsHook(self) }
+      if accepted && !fields.placed { applyListPlacementsHook(self) }
       guard hatchObserverAlive(self, session, snapshot, observer) else { return }
       #if !CANVAS
-        if accepted, !self.applyFieldCommands(session, ack) {
+        if accepted, !(fields.finish(self, session) ?? self.applyFieldCommands(session, ack)) {
           self.applyAutofocus(autofocus, owner: session)
         }
       #endif
@@ -501,7 +508,7 @@ private func drainHapticCommands(_: some UIView) {}
 @MainActor private func reconcileRefreshHost(_: some UIView, _: UInt64) {}
 private func sampleScrollGeometry(_: some UIView) {}
 private func renewNearbyImagesHook(_: some UIView) {}
-private func applyListPlacementsHook(_: some UIView) {}
+func applyListPlacementsHook(_: some UIView) {}
 @MainActor private func finishListRestHook(_: some UIView) {}
 
 private func drainClipboardWrites(_: some UIView) {}
@@ -528,3 +535,14 @@ private func sampleViewGeometry(_: some UIView) -> Bool { false }
 private func pendingSheetStops(_: some UIView, _: Revision) -> ((SessionView) -> Void)? { nil }
 
 @MainActor private func settleSheetReturn(_: some UIView, _: Bool) {}
+
+private struct NoModalFields {
+  let placed = false
+  @inline(__always) func beforeModal(
+    _: UInt32, _: SessionView, _: UnsafeMutableRawPointer, _: ExactSceneAcknowledgement,
+    _: () -> Bool
+  ) -> Bool { true }
+  @inline(__always) func finish(_: SessionView, _: UnsafeMutableRawPointer) -> Bool? { nil }
+}
+
+@inline(__always) private func modalFields(_: some UIView) -> NoModalFields { .init() }
