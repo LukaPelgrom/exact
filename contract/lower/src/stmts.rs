@@ -8,13 +8,132 @@
 //! (LLP 1005 §2).
 
 use crate::{expr, LowerError, Lowerer};
-use contract_syntax::{Expr, Node, Span, Stmt, TemplatePart};
+use contract_syntax::{inline::calls, Expr, Node, Span, Stmt, TemplatePart};
 use contract_types::{Ref, Scope, Shapes, Ty};
 use exact_plan::asm::Asm;
 use exact_plan::{ActionsId, Opcode};
-use std::collections::BTreeSet;
+use std::borrow::Cow;
+use std::collections::{BTreeMap, BTreeSet};
 
 const EFFECTS: &str = "@local/effects";
+
+/// Combine self-updates after analysis has proved their fields disjoint (LLP 1249 D3).
+/// Both the Plan and Lean consume this block.
+pub fn merge_updates<'a>(
+    body: &'a [Stmt],
+    shapes: &Shapes,
+    is_slot: impl Fn(&str) -> bool,
+) -> Cow<'a, [Stmt]> {
+    let steps = || calls::straight_line(body);
+    let choices: BTreeMap<_, _> = steps()
+        .enumerate()
+        .filter_map(|(i, s)| calls::field_choice(s, &is_slot).map(|update| (i, update)))
+        .collect();
+    let mut groups = BTreeMap::new();
+    for (i, original) in steps().enumerate() {
+        let stmt = choices.get(&i).unwrap_or(original);
+        let Stmt::Assign { target, expr, .. } = stmt else {
+            continue;
+        };
+        if let Some((base, fields)) = calls::self_update(target, expr, &is_slot) {
+            groups.entry(target).or_insert_with(Vec::new).push((
+                i,
+                base,
+                fields,
+                expr.span(),
+                stmt.span(),
+            ));
+        }
+    }
+    groups.retain(|_, updates| updates.len() > 1);
+    if groups.is_empty() {
+        return Cow::Borrowed(body);
+    }
+
+    let mut edits = BTreeMap::new();
+    for (target, updates) in groups {
+        let &(last, base, _, span, store) = updates.last().unwrap();
+        let shape = shapes.record_update_shape(span);
+        // Record construction evaluates in declaration order. Only adjacent
+        // updates already in that order can use their expressions directly.
+        let inline = last + 1 == updates[0].0 + updates.len()
+            && shape.as_ref().is_some_and(|shape| {
+                updates
+                    .iter()
+                    .flat_map(|u| u.2)
+                    .map(|field| {
+                        let Expr::NamedArg(name, ..) = field else {
+                            unreachable!()
+                        };
+                        shapes.field(shape, name).unwrap().0
+                    })
+                    .is_sorted()
+            });
+        let mut fields = Vec::new();
+        for (i, _, args, _, _) in updates {
+            let at = edits.entry(i).or_insert_with(Vec::new);
+            for arg in args {
+                if inline {
+                    fields.push(arg.clone());
+                    continue;
+                }
+                let Expr::NamedArg(key, value, site) = arg else {
+                    unreachable!()
+                };
+                let name = format!("@field{i}_{}", at.len());
+                at.push(Stmt::Let {
+                    name: name.clone(),
+                    expr: *value.clone(),
+                    span: *site,
+                });
+                fields.push(Expr::NamedArg(
+                    key.clone(),
+                    Box::new(Expr::Ident(name, *site)),
+                    *site,
+                ));
+            }
+        }
+        let expr = match shape {
+            Some(name) if shapes.map[&name].len() == fields.len() => Expr::Call(name, fields, span),
+            _ => Expr::RecordUpdate {
+                base: Box::new(base.clone()),
+                fields,
+                span,
+            },
+        };
+        edits.get_mut(&last).unwrap().push(Stmt::Assign {
+            target: target.clone(),
+            expr,
+            span: store,
+        });
+    }
+    // Number leaves as straight_line does. Only open a call if a replacement
+    // needs its bindings. Other calls keep their own scope and Lean callee.
+    fn apply(
+        body: &[Stmt],
+        edits: &mut BTreeMap<usize, Vec<Stmt>>,
+        step: &mut usize,
+    ) -> Option<Vec<Stmt>> {
+        let mut out = None;
+        for (i, stmt) in body.iter().enumerate() {
+            let change = if let Stmt::Call { body, .. } = stmt {
+                apply(body, edits, step)
+            } else {
+                let change = edits.remove(step);
+                *step += 1;
+                change
+            };
+            if let Some(replacement) = change {
+                out.get_or_insert_with(|| body[..i].to_vec())
+                    .extend(replacement);
+            } else if let Some(out) = &mut out {
+                out.push(stmt.clone());
+            }
+        }
+        out
+    }
+    Cow::Owned(apply(body, &mut edits, &mut 0).expect("a group replaces at least one statement"))
+}
 
 impl Lowerer<'_> {
     pub(crate) fn action_body(
@@ -28,7 +147,7 @@ impl Lowerer<'_> {
             origin.set_action(action);
         }
         let mut asm = Asm::new();
-        self.block(action, &mut asm, body, scope, &mut 0, 0)?;
+        self.block(action, &mut asm, body, scope, &mut 0, None)?;
         let code = self.b.code(asm);
         if let Some(sites) = &mut self.sites {
             // The runtime identifies a write by its action and instruction offset.
@@ -62,15 +181,22 @@ impl Lowerer<'_> {
         stmts: &[Stmt],
         scope: &Scope,
         locals: &mut u16,
-        param_count: usize,
+        call_params: Option<usize>,
     ) -> Result<(), LowerError> {
+        // The enclosing block already considered every expanded call.
+        let stmts = match call_params {
+            Some(_) => Cow::Borrowed(stmts),
+            None => merge_updates(stmts, &self.types.shapes, |name| {
+                matches!(scope.lookup(name), Some((Ref::Slot(_), _)))
+            }),
+        };
         let mut scope = scope.clone();
         let mut bound = 0;
         for (i, stmt) in stmts.iter().enumerate() {
             if let Stmt::Let { name, expr, .. } = stmt {
                 // Expanded calls start with a let for each capture and argument.
                 // Collection write sites address those locals outside the plan.
-                if i < param_count && self.origin.is_none() {
+                if i < call_params.unwrap_or(0) && self.origin.is_none() {
                     if let Some((source, ty)) = expr::immutable_binding(self, expr, &scope, *locals)
                     {
                         scope.push(vec![(name.clone(), source, ty.clone())]);
@@ -265,7 +391,7 @@ impl Lowerer<'_> {
             // A statically bound call expands to a block whose locals drop
             // before the next statement (LLP 1089 D8).
             Stmt::Call { args, body, .. } => {
-                self.block(action, asm, body, scope, locals, args.len())?
+                self.block(action, asm, body, scope, locals, Some(args.len()))?
             }
             // Hosts receive records positionally, so the field names are sent
             // as arguments: `observe(name, Shape(a=x), sev)` becomes
@@ -380,10 +506,10 @@ impl Lowerer<'_> {
                 let els = asm.label();
                 let end = asm.label();
                 asm.jump_if_false(els);
-                self.block(action, asm, then, scope, locals, 0)?;
+                self.block(action, asm, then, scope, locals, None)?;
                 asm.jump(end);
                 asm.place(els);
-                self.block(action, asm, otherwise, scope, locals, 0)?;
+                self.block(action, asm, otherwise, scope, locals, None)?;
                 asm.place(end);
             }
             Stmt::Match {
@@ -408,13 +534,13 @@ impl Lowerer<'_> {
                     Ref::Local(u32::from(index)),
                     bound_ty,
                 )]);
-                self.block(action, asm, &some.1, &inner, locals, 0)?;
+                self.block(action, asm, &some.1, &inner, locals, None)?;
                 *locals -= 1;
                 asm.drop_local();
                 asm.jump(end);
                 asm.place(is_none);
                 asm.simple(Opcode::Pop);
-                self.block(action, asm, none, scope, locals, 0)?;
+                self.block(action, asm, none, scope, locals, None)?;
                 asm.place(end);
             }
             Stmt::MatchArms {
@@ -481,7 +607,7 @@ impl Lowerer<'_> {
                     if !bound_entries.is_empty() {
                         inner.push(bound_entries);
                     }
-                    self.block(action, asm, &arm.body, &inner, locals, 0)?;
+                    self.block(action, asm, &arm.body, &inner, locals, None)?;
                     for _ in 0..bound_count {
                         *locals -= 1;
                         asm.drop_local();

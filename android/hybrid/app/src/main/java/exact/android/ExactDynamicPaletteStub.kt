@@ -9,7 +9,7 @@ import android.graphics.Color
  * zero palette storage, arrays, or JNI methods. Replaced by `colours/ExactDynamicPalette.kt` when
  * `--has-colour-roles` is `1`.
  */
-class ExactThemeState {
+class ExactThemeState : WindowScheme() {
     fun initFrom(@Suppress("UNUSED_PARAMETER") context: Context) {}
 
     fun updateFrom(@Suppress("UNUSED_PARAMETER") context: Context): Boolean = false

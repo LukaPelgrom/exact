@@ -84,6 +84,104 @@ impl Cost {
     }
 }
 
+/// The statements executed in sequence after hygiene, including each
+/// call's argument bindings. A branch stays intact and owns its arms.
+pub fn straight_line(body: &[Stmt]) -> impl Iterator<Item = &Stmt> {
+    let mut rest = body.iter();
+    let mut callers = Vec::new();
+    std::iter::from_fn(move || loop {
+        match rest.next() {
+            Some(Stmt::Call { body, .. }) => {
+                callers.push(std::mem::replace(&mut rest, body.iter()));
+            }
+            Some(stmt) => return Some(stmt),
+            None => rest = callers.pop()?,
+        }
+    })
+}
+
+/// The base and overrides in `slot = slot with { … }` when the base names the assigned slot.
+pub fn self_update<'a>(
+    target: &str,
+    expr: &'a Expr,
+    is_slot: impl FnOnce(&str) -> bool,
+) -> Option<(&'a Expr, &'a [Expr])> {
+    let Expr::RecordUpdate { base, fields, .. } = expr else {
+        return None;
+    };
+    matches!(base.as_ref(), Expr::Ident(n, _) if n == target && is_slot(n))
+        .then_some((base, fields))
+}
+
+/// A branch that always edits the same field can choose its value instead.
+/// Keep each arm's arguments and locals inside that arm of the expression.
+pub fn field_choice(stmt: &Stmt, is_slot: impl Fn(&str) -> bool) -> Option<Stmt> {
+    let Stmt::If {
+        cond,
+        then,
+        otherwise,
+        span,
+    } = stmt
+    else {
+        return None;
+    };
+    if then.is_empty() || otherwise.is_empty() {
+        return None;
+    }
+    let arm = |body: &[Stmt]| {
+        let mut locals = Vec::new();
+        let mut steps = straight_line(body);
+        while let Some(step) = steps.next() {
+            match step {
+                Stmt::Let { name, expr, span } if locals.len() < crate::parser::MAX_TREE_DEPTH => {
+                    locals.push((name, expr, *span));
+                }
+                Stmt::Assign { target, expr, .. } if steps.next().is_none() => {
+                    let (base, [Expr::NamedArg(key, value, site)]) =
+                        self_update(target, expr, &is_slot)?
+                    else {
+                        return None;
+                    };
+                    let mut value = value.clone();
+                    for (name, init, span) in locals.into_iter().rev() {
+                        value = Box::new(Expr::Let {
+                            name: name.clone(),
+                            value: Box::new(init.clone()),
+                            body: value,
+                            span,
+                        });
+                    }
+                    return Some((
+                        target.clone(),
+                        base.clone(),
+                        expr.span(),
+                        key.clone(),
+                        value,
+                        *site,
+                    ));
+                }
+                _ => return None,
+            }
+        }
+        None
+    };
+    let (target, base, update, key, yes, site) = arm(then)?;
+    let (other, _, _, field, no, _) = arm(otherwise)?;
+    if target != other || key != field {
+        return None;
+    }
+    let choice = Expr::Ternary(Box::new(cond.clone()), yes, no, *span);
+    Some(Stmt::Assign {
+        target,
+        expr: Expr::RecordUpdate {
+            base: Box::new(base),
+            fields: vec![Expr::NamedArg(key, Box::new(choice), site)],
+            span: update,
+        },
+        span: *span,
+    })
+}
+
 /// Every statement node in `body`, including generated argument bindings.
 pub fn size(body: &[Stmt]) -> usize {
     let mut cost = Cost::default();
@@ -203,7 +301,7 @@ fn calls_own(c: &Component, name: &str) -> bool {
 
 /// Whether any statement of `body`, in a call's body too, is a call `want`
 /// accepts.
-fn any_call(body: &[Stmt], want: &dyn Fn(&Stmt) -> bool) -> bool {
+fn any_call(body: &[Stmt], want: &mut dyn FnMut(&Stmt) -> bool) -> bool {
     body.iter().any(|s| {
         want(s)
             || match s {
@@ -218,14 +316,41 @@ fn any_call(body: &[Stmt], want: &dyn Fn(&Stmt) -> bool) -> bool {
     })
 }
 
+/// A frame dispatches each action prop separately. Keep the caller inline
+/// if different calls can supply fields of one record store.
+pub fn joins_record_edits(action: &Action) -> bool {
+    fn walk<'a>(body: &'a [Stmt], call: Option<Span>, first: &mut BTreeMap<&'a str, Span>) -> bool {
+        let arm = |body| walk(body, call, &mut BTreeMap::new());
+        body.iter().any(|stmt| match stmt {
+            Stmt::Call { body, span, .. } => walk(body, call.or(Some(*span)), first),
+            Stmt::Assign { target, expr, .. } => call.is_some_and(|site| {
+                self_update(target, expr, |_| true).is_some()
+                    && *first.entry(target).or_insert(site) != site
+            }),
+            // A field choice contributes one edit to this block. Either arm
+            // represents it. All other arms merge only within their own block.
+            Stmt::If { then, .. } if field_choice(stmt, |_| true).is_some() => {
+                walk(then, call, first)
+            }
+            Stmt::If {
+                then, otherwise, ..
+            } => arm(then) || arm(otherwise),
+            Stmt::Match { some, none, .. } => arm(&some.1) || arm(none),
+            Stmt::MatchArms { arms, .. } => arms.iter().any(|a| arm(&a.body)),
+            _ => false,
+        })
+    }
+    walk(&action.body, None, &mut BTreeMap::new())
+}
+
 /// The file with every same-component call expanded, each component's in
 /// its own scope, and what could not be. Running it again changes nothing.
 pub fn expand_file(file: &File) -> (Cow<'_, File>, Vec<SyntaxError>) {
     let mut checked = Vec::new();
     let records = std::cell::LazyCell::new(|| super::record_constructors(file));
     for (ci, c) in file.components.iter().enumerate() {
-        let own = |s: &Stmt| matches!(s, Stmt::Command { name, .. } if calls_own(c, name));
-        if c.actions.iter().any(|a| any_call(&a.body, &own)) {
+        let mut own = |s: &Stmt| matches!(s, Stmt::Command { name, .. } if calls_own(c, name));
+        if c.actions.iter().any(|a| any_call(&a.body, &mut own)) {
             match Cx::checked(&c.actions, true, file, &records) {
                 Ok(cx) => checked.push((ci, cx)),
                 Err(error) => return (Cow::Borrowed(file), vec![error]),
@@ -253,8 +378,8 @@ pub(super) fn resolve(
     curried_args: &mut BTreeMap<String, (Expr, super::Owner)>,
     errors: &mut Vec<SyntaxError>,
 ) {
-    let marked = |s: &Stmt| matches!(s, Stmt::Call { action, .. } if action.starts_with(MARK));
-    if !actions.iter().any(|a| any_call(&a.body, &marked)) {
+    let mut marked = |s: &Stmt| matches!(s, Stmt::Call { action, .. } if action.starts_with(MARK));
+    if !actions.iter().any(|a| any_call(&a.body, &mut marked)) {
         curried_args.clear();
         return;
     }
@@ -827,11 +952,25 @@ impl<'a> Cx<'a> {
                     );
                 }
                 Stmt::Call { body, .. } if !self.local => {
+                    // Local expansion numbers each component independently.
+                    // Give its bindings fresh names in the lifted caller before
+                    // a record merge can put two components in the same block.
+                    self.rename_locals(body);
                     self.block(body);
                 }
                 _ => {}
             }
         }
+    }
+
+    fn rename_locals(&mut self, body: &mut [Stmt]) {
+        apart(
+            body,
+            self.tags.1,
+            self.records,
+            &mut self.fresh,
+            BTreeMap::new(),
+        );
     }
 
     /// The call of `target` with `args` (`authored` of them the call's own,
@@ -912,13 +1051,7 @@ impl<'a> Cx<'a> {
             &mut Subst::values(&map, self.records),
             &BTreeMap::new(),
         );
-        apart(
-            &mut own,
-            self.tags.1,
-            self.records,
-            &mut self.fresh,
-            BTreeMap::new(),
-        );
+        self.rename_locals(&mut own);
         self.block(&mut own);
         let mut body: Vec<Stmt> = callee
             .params

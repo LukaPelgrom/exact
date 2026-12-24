@@ -15,7 +15,7 @@ object HapticsTest {
         val waker = object : AuthFenceWaker {
             override fun onAuthFenceWake() {}
         }
-        val h = Native.createInApp(app, 1, true, false, "/", null, null, 390f, 844f, 16f, 0f, 0f, 0f, 0f, Measurer, waker)
+        val h = Native.createInApp(app, 1, true, false, "/", null, null, 390f, 844f, 16f, 0f, 0f, 0f, 0f, true, Measurer, waker)
         try {
             val activity = ExactActivity()
             activity.onResume()

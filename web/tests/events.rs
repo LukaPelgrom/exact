@@ -274,10 +274,10 @@ fn seeded_missing_or_duplicate_event_hook_is_refused() {
     let runtime = include_str!("../src/resource.js");
     let anchor = "node.onclick=row.press||null;";
     let multi = plan.nodes.iter().any(|node| node.handlers.len > 1);
-    assert!(events::wire(&plan, multi, runtime, anchor).is_ok());
+    assert!(events::wire(&plan, multi, runtime, anchor, String::new()).is_ok());
     for replacement in [String::new(), anchor.repeat(2)] {
         let seeded = events::replace_once(runtime, anchor, &replacement).unwrap();
-        assert!(events::wire(&plan, multi, &seeded, anchor).is_err());
+        assert!(events::wire(&plan, multi, &seeded, anchor, String::new()).is_err());
     }
 }
 
@@ -1008,7 +1008,7 @@ fn check_mechanism_costs(html: &str, plan: &exact_plan::Plan) {
         let mut single = plan.clone();
         single.handlers.retain(|h| h.event == kind);
         let multi = single.nodes.iter().any(|node| node.handlers.len > 1);
-        let helper = events::runtime_for_plan(&single, multi, input);
+        let helper = events::runtime_for_plan(&single, multi, input, String::new());
         let (raw, brotli) = bytes(helper.as_bytes());
         assert!(
             raw as i64 <= limits[name]["raw"].as_integer().unwrap(),

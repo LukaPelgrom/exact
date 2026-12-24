@@ -125,7 +125,12 @@ const INTL_UNAVAILABLE: &str = "Native app.ts calls have no Intl provider. Retur
 
 /// Standalone app entries have neither a trap rewriter nor an Intl provider.
 pub fn check_standalone(src: &str, grants: GrantedCapabilities) -> Result<(), Finding> {
-    let bundle = Bundle::new(src);
+    // The compiler reads app.ts as TypeScript even when a generic call would
+    // also parse as JavaScript comparisons.
+    let bundle = Bundle {
+        src,
+        locals: OnceCell::from(locals::analyze_typescript(src, &Default::default())),
+    };
     let report = inspect(&bundle, 0..src.len(), ModuleOrigin::AppAuthored, grants);
     match report
         .findings
@@ -155,9 +160,10 @@ fn inspect(
 ) -> AdmissionReport {
     let base = range.start;
     let src = &bundle.src[range];
+    let whole_module = src.len() == bundle.src.len();
     let segment = OnceCell::new();
     let locals = || {
-        if src.len() == bundle.src.len() {
+        if whole_module {
             bundle.locals()
         } else {
             segment.get_or_init(|| locals::analyze(src, locals::Scope::Segment))
@@ -177,29 +183,14 @@ fn inspect(
         }
     };
 
-    if src.len() == bundle.src.len() && may_have_ts_type_annotation(&tokens) {
-        if bundle.locals.get().is_none() {
-            if let Some(ts_locals) = locals::parses_as_js_or_analyze_ts(src) {
-                let _ = bundle.locals.set(ts_locals);
-            }
+    if whole_module && bundle.locals.get().is_none() && may_have_ts_type_annotation(&tokens) {
+        if let Some(ts_locals) = locals::parses_as_js_or_analyze_ts(src) {
+            let _ = bundle.locals.set(ts_locals);
         }
-        if let Some(locals) = bundle.locals.get() {
-            let annotations = &locals.annotations;
-            if !annotations.is_empty() {
-                let mut cursor = 0usize;
-                let mut end = 0usize;
-                tokens.retain(|tok| {
-                    while cursor < annotations.len() && annotations[cursor].0 < tok.start {
-                        cursor += 1;
-                    }
-                    while cursor < annotations.len() && annotations[cursor].0 == tok.start {
-                        end = end.max(annotations[cursor].1);
-                        cursor += 1;
-                    }
-                    tok.start >= end
-                });
-            }
-        }
+    }
+    let parsed = bundle.locals.get().filter(|_| whole_module);
+    if let Some(parsed) = parsed {
+        parsed.erase_types(&mut tokens);
     }
 
     const BRACE_FN: u8 = 1 << 0;
@@ -343,8 +334,9 @@ fn inspect(
         let in_obj_literal = top_brace & BRACE_OBJ != 0;
         let in_class_body = top_brace & BRACE_CLASS != 0;
         let prev_is_member = i > 0 && is_member_op(&tokens[i - 1].kind);
-        let prev_is_typeof =
-            i > 0 && matches!(&tokens[i - 1].kind, TokKind::Ident(id) if id == "typeof");
+        let prev_is_typeof = i > 0
+            && matches!(&tokens[i - 1].kind, TokKind::Ident(id) if id == "typeof")
+            && !parsed.is_some_and(|p| p.asserted_typeof.contains(&tokens[i - 1].start));
         let in_prop_key_pos =
             i > 0 && matches!(tokens[i - 1].kind, TokKind::LBrace | TokKind::Other(','));
 
@@ -377,7 +369,8 @@ fn inspect(
                         if matches!(
                             key.as_ref(),
                             "eval" | "Function" | "constructor" | "require"
-                        ) {
+                        ) && !locals().safe_brackets.contains(&tokens[close].end)
+                        {
                             report.findings.push(Finding {
                                 symbol: format!("[\"{key}\"]"),
                                 line: tok.line,
@@ -393,6 +386,7 @@ fn inspect(
                         }
                     }
                     ConstStrEval::Dynamic => {
+                        let end = tokens[close].end;
                         let in_for_of_lhs =
                             paren_for_state.last().copied().flatten() == Some(false);
                         let in_async_context = !in_fn
@@ -408,15 +402,16 @@ fn inspect(
                             in_for_of_lhs,
                             in_async_context,
                             last_rbrace_was_expr,
-                        ) || is_computed_prop_key)
+                        ) || is_computed_prop_key
+                            || parsed.is_some_and(|p| p.unproved_members.contains(&end)))
                             && !is_provably_numeric_bracket(&tokens, i, close)
-                            && !locals().numeric_members.contains(&tokens[close].end)
+                            && !locals().safe_brackets.contains(&end)
                         {
                             report.findings.push(Finding {
                                 symbol: "[<dynamic>]".into(),
                                 line: tok.line,
                                 byte_start: tok.start,
-                                byte_end: tokens[close].end,
+                                byte_end: end,
                                 in_function: in_fn,
                                 shorthand_key: false,
                                 disposition: Disposition::Refused,

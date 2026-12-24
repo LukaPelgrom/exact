@@ -123,7 +123,7 @@ object OpenUrlTest {
             val plan = File(args[1], if (mode == "command") "command.plan" else "update.plan").readBytes()
             val app = urlApp(plan, null)
             check(app != 0L && urlApp(plan, app) == app && Native.appAuthEpoch(app) == 0L)
-            val h = Native.createInApp(app, 1, true, false, "/", null, null, 390f, 844f, 16f, 0f, 0f, 0f, 0f, Measurer, waker)
+            val h = Native.createInApp(app, 1, true, false, "/", null, null, 390f, 844f, 16f, 0f, 0f, 0f, 0f, true, Measurer, waker)
             try {
                 check(h != 0L)
                 val activity = ExactActivity()

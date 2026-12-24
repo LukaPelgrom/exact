@@ -34,6 +34,7 @@ object Native {
         insetRight: Float,
         insetBottom: Float,
         insetLeft: Float,
+        dark: Boolean,
         measurer: TextMeasurer,
     ): Long
     @JvmStatic external fun takeKept(handle: Long): ByteArray?
@@ -160,6 +161,7 @@ object Native {
         insetRight: Float,
         insetBottom: Float,
         insetLeft: Float,
+        dark: Boolean,
         measurer: TextMeasurer,
         waker: AuthFenceWaker,
     ): Long

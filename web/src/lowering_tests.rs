@@ -43,6 +43,100 @@ fn live_number_math_publishes_with_the_runners_labels() {
     }
 }
 
+// A number that rounds by its binary value, letters with special case mappings, a `$&`
+// replacement, an empty search over a surrogate pair, and reserved characters.
+pub(crate) const TEXT_CALLS: &str = r#"component App:
+  state n = 1.005
+  state name = "Straße 😀, Σίσυφος"
+  derive slug = name.toLowerCase().replaceAll(" ", "-")
+  action edit:
+    n = n * -1000.5
+    name = `${name.toUpperCase()} & ${encodeURIComponent(name)}`.replaceAll(",", ";")
+  view:
+    column:
+      text n.toFixed(2) testId="fixed"
+      text name.toUpperCase() testId="upper"
+      text slug testId="slug"
+      text name.replaceAll("t", "[$&]") testId="marked"
+      text name.replaceAll("", "|") testId="split"
+      text encodeURIComponent(name) testId="encoded"
+      button "Edit" press=edit testId="run"
+"#;
+
+pub(crate) const TEXT_CALL_LABELS: [&str; 6] =
+    ["fixed", "upper", "slug", "marked", "split", "encoded"];
+
+#[test]
+fn live_text_calls_publish_with_the_runners_labels() {
+    let ids = TEXT_CALL_LABELS.map(String::from);
+    for route in ["", BUILD_ROUTE] {
+        let source = format!("{route}{TEXT_CALLS}");
+        let html = build(&source).unwrap_or_else(|e| panic!("{e}\n{source}"));
+        let labels = engine(&source, &ids);
+        assert_eq!(labels["fixed"], "1.00");
+        assert_eq!(labels["upper"], "STRASSE 😀, ΣΊΣΥΦΟΣ");
+        assert_eq!(labels["slug"], "straße-😀,-σίσυφος");
+        for id in &ids {
+            assert!(html.contains(&format!(">{}<", labels[id])), "{id}: {html}");
+        }
+        assert_eq!(html.matches("const $fixed=").count(), 1, "{html}");
+    }
+    let plain = build(&TEXT_CALLS.replace("n.toFixed(2)", "n.toString()")).unwrap();
+    assert!(!plain.contains("$fixed"), "{plain}");
+}
+
+/// A page keeps the script it had when one of these calls sits beside something the small
+/// script cannot print, and a routed page keeps its length check.
+#[test]
+fn text_calls_leave_the_scripts_of_other_pages_alone() {
+    let count = |body: &str| {
+        format!(
+            "component App:\n  state word = \"a b\"\n  state n = 0\n{body}      text `${{n}}`\n"
+        )
+    };
+    let add = "  action add(v: string):\n    n = n + 1\n    word = v\n";
+    let only_n = "  action add:\n    n = n + 1\n";
+    let fixed = count(&format!("{only_n}  view:\n    column:\n      button \"Add\" press=add aria-label=word.toUpperCase()\n"));
+    assert!(build(&fixed).unwrap().contains("aria-label=\"A B\""));
+    let derive = "  derive caption = word.toUpperCase() + word\n";
+    let field = "  view:\n    column:\n      input value=word input=add aria-label=\"Word\"\n      text caption\n";
+    let split = "      text word.split(\" \").length.toString()\n";
+    for source in [
+        count(&format!("{derive}{add}{field}{split}")),
+        format!("{BUILD_ROUTE}{}", count(&format!("{derive}{add}{field}"))),
+    ] {
+        let html = build(&source).unwrap_or_else(|e| panic!("{e}\n{source}"));
+        assert!(html.contains("67108864"), "{html}");
+    }
+}
+
+// Stored text can feed its own growth on the next turn. A label cannot.
+#[test]
+fn only_stored_text_carries_the_size_check() {
+    let source = r#"component App:
+  state name = "a"
+  action add:
+    name = "b"
+  view:
+    column:
+      text name.toUpperCase()
+      button "Add" press=add
+"#;
+    let label = build(source).unwrap();
+    assert!(!label.contains("$concat"), "{label}");
+    for (call, measured) in [
+        ("name.toLowerCase()", true),
+        ("name.toUpperCase()", true),
+        (r#"name.replaceAll("a", "aa")"#, true),
+        ("encodeURIComponent(name)", true),
+        ("name.length.toFixed(2)", false),
+    ] {
+        let stored = build(&source.replace("\"b\"", call)).unwrap();
+        let check = stored.contains("=$concat(") && stored.contains(r#","",67108864);"#);
+        assert_eq!(check, measured, "{call}: {stored}");
+    }
+}
+
 #[test]
 fn seeded_live_sine_is_still_refused() {
     let source = MATH_BUTTON.replace("ceil(cents / 100)", "sin(cents / 100)");

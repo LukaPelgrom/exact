@@ -6,7 +6,6 @@ use crate::{
 };
 use alloc::vec::Vec;
 use exact_core::{
-    keyed::tree::Node,
     layout_seam::LayoutKind,
     scene_delta::Field,
     style_ir::{literal::Literal, StylePropId},
@@ -37,8 +36,7 @@ const SEARCHED: usize = 16;
 /// is long enough to search. The plan itself keeps the declared order, which generated
 /// types and pages follow.
 pub struct SessionTheme {
-    rows: fn(&Plan, &[u32], &mut [Node<Value>]),
-    themed: fn(&Plan, &[u32], Field, Value) -> Value,
+    resolve: fn(&Plan, &[u32], Field, &Value) -> Option<Value>,
     order: Vec<u32>,
 }
 
@@ -61,18 +59,17 @@ impl SessionTheme {
             }
         }
         Self {
-            rows: rows::<FULL>,
-            themed: themed::<FULL>,
+            resolve: resolve::<FULL>,
             order,
         }
     }
 
-    pub(crate) fn rows(&self, p: &Plan, rows: &mut [Node<Value>]) {
-        (self.rows)(p, &self.order, rows);
+    pub(crate) fn themed(&self, p: &Plan, field: Field, v: Value) -> Value {
+        self.resolve(p, field, &v).unwrap_or(v)
     }
 
-    pub(crate) fn themed(&self, p: &Plan, field: Field, v: Value) -> Value {
-        (self.themed)(p, &self.order, field, v)
+    pub(crate) fn resolve(&self, p: &Plan, field: Field, v: &Value) -> Option<Value> {
+        (self.resolve)(p, &self.order, field, v)
     }
 }
 
@@ -245,33 +242,26 @@ pub(crate) fn line_height(p: &Plan, value: &Value) -> Option<Value> {
 
 /// Resolve a mounted field using the product's fixed tokens or the contextual theme.
 pub fn themed<const FULL: bool>(p: &Plan, order: &[u32], field: Field, v: Value) -> Value {
+    resolve::<FULL>(p, order, field, &v).unwrap_or(v)
+}
+
+fn resolve<const FULL: bool>(p: &Plan, order: &[u32], field: Field, v: &Value) -> Option<Value> {
     let number = match field {
         // Field sizing takes a keyword. Line height matches the authored spelling
         // before its reader can distinguish a number token from numeric text.
-        Field::Style(StylePropId::FIELD_SIZING | StylePropId::LINE_HEIGHT, _) => return v,
+        Field::Style(StylePropId::FIELD_SIZING | StylePropId::LINE_HEIGHT, _) => return None,
         Field::Style(id, _) => matches!(id, StylePropId::OPACITY | StylePropId::FLEX_GROW),
+        Field::Border { .. } => false,
         Field::HostStyle(id) => takes_number(id),
-        _ => return v,
+        _ => return None,
     };
-    let Some(row) = v.as_str().and_then(|s| find(p, order, s)) else {
-        return v;
-    };
+    let row = find(p, order, v.as_str()?)?;
     match field {
         Field::Style(StylePropId::COLOR, _) if !FULL => fixed_colour(p, row).map(Value::str),
         Field::Style(StylePropId::FONT_FAMILY, _) if !FULL => {
             fixed_family(p, row).map(|idx| Value::Number(f64::from(idx)))
         }
         _ => read_token(p, row, FULL).map(|t| value(t, number)),
-    }
-    .unwrap_or(v)
-}
-
-fn rows<const FULL: bool>(p: &Plan, order: &[u32], rows: &mut [Node<Value>]) {
-    for row in rows {
-        for (field, value) in &mut row.fields {
-            *value = value.take().map(|v| themed::<FULL>(p, order, *field, v));
-        }
-        self::rows::<FULL>(p, order, &mut row.children);
     }
 }
 

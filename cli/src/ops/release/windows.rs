@@ -2,6 +2,8 @@
 use super::*;
 use std::{fs, process::Command};
 
+pub(super) const DEFAULT_OUT: &str = ".exact/build/windows";
+
 /// Whether this is the checkout's own Hello. Every other app copies an
 /// installed program (LLP 1271.001).
 pub(super) fn source_hello(request: &Request) -> bool {
@@ -34,9 +36,19 @@ pub(super) fn input(root: &Path, app: &Path) -> Result<Vec<u8>, String> {
     let source = fs::read_to_string(&entry).map_err(|e| format!("app.contract: {e}"))?;
     // Refuse what `contract build --target windows` refuses. The host compiles the source alone.
     contract::compile_path_ported_for_target(&entry, "windows").map_err(|e| e[0].to_string())?;
-    contract::compile(&source)
+    contract::compile_native(&source)
         .map(|p| p.encode())
         .map_err(|e| format!("app.contract:{e}"))
+}
+
+fn cargo_path() -> Option<PathBuf> {
+    let path = std::env::var_os("PATH")?;
+    let name = format!("cargo{}", std::env::consts::EXE_SUFFIX);
+    std::env::split_paths(&path)
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .map(|dir| dir.join(&name))
+        .find(|file| file.is_file())
+        .and_then(|file| std::path::absolute(file).ok())
 }
 
 pub(super) fn build(request: &Request, profile: DistributionProfile) -> Outcome {
@@ -57,6 +69,10 @@ pub(super) fn build(request: &Request, profile: DistributionProfile) -> Outcome 
     } else {
         None
     };
+    let cargo = plan.as_ref().and_then(|_| cargo_path());
+    if plan.is_some() && cargo.is_none() {
+        blockers.push("Cargo is missing. Install Rust and add Cargo to PATH.".into());
+    }
     let mode = plan_host(ReleasePlatform::Windows, None, None)
         .map_err(|e| blockers.push(e.reason))
         .ok();
@@ -80,13 +96,13 @@ pub(super) fn build(request: &Request, profile: DistributionProfile) -> Outcome 
         };
         return outcome;
     }
-    let Some(plan) = plan.filter(|_| blockers.is_empty()) else {
+    let Some((plan, cargo)) = plan.zip(cargo).filter(|_| blockers.is_empty()) else {
         return package_refusal("windows", profile, release, finding(blockers.join(" ")));
     };
     let out = request
         .cwd
-        .join(request.string("out").unwrap_or(".exact/build/windows"));
-    match package(&root, &request.cwd, &out, &plan) {
+        .join(request.string("out").unwrap_or(DEFAULT_OUT));
+    match package(&cargo, &root, &request.cwd, &out, &plan) {
         Ok(artifact) => {
             outcome.text = format!("Unsigned Windows development app: {}", artifact.path);
             outcome.result["bundle"] = json!(artifact.path);
@@ -103,8 +119,14 @@ pub(super) fn build(request: &Request, profile: DistributionProfile) -> Outcome 
     }
 }
 
-fn package(root: &Path, app: &Path, out: &Path, plan: &[u8]) -> Result<exact_op::Artifact, String> {
-    let build = Command::new("cargo")
+fn package(
+    cargo: &Path,
+    root: &Path,
+    app: &Path,
+    out: &Path,
+    plan: &[u8],
+) -> Result<exact_op::Artifact, String> {
+    let build = Command::new(cargo)
         .current_dir(root)
         .args([
             "rustc",
@@ -152,10 +174,7 @@ fn package(root: &Path, app: &Path, out: &Path, plan: &[u8]) -> Result<exact_op:
         .output()
         .map_err(|e| format!("Cannot run Hello: {e}"))?;
     let admitted = verified_plan(check)?;
-    if input(root, app)? != plan {
-        return Err("app.contract changed while building Hello. Rebuild it.".into());
-    }
-    publish_exe(out, &bytes, plan, &admitted)
+    publish_exe(root, app, out, &bytes, plan, &admitted)
         .map_err(|e| format!("Cannot publish Hello.exe in {}: {e}", out.display()))
 }
 
@@ -173,6 +192,8 @@ pub(super) fn verified_plan(check: std::process::Output) -> Result<Vec<u8>, Stri
 }
 
 pub(super) fn publish_exe(
+    root: &Path,
+    app: &Path,
     out: &Path,
     bytes: &[u8],
     expected: &[u8],
@@ -194,6 +215,11 @@ pub(super) fn publish_exe(
     if fs::read(file.path())? != bytes {
         return Err(std::io::Error::other(
             "Windows package changed during staging",
+        ));
+    }
+    if input(root, app).map_err(std::io::Error::other)? != expected {
+        return Err(std::io::Error::other(
+            "app.contract changed while building Hello. Rebuild it.",
         ));
     }
     file.persist(&dest)?;

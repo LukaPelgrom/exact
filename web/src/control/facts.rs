@@ -34,6 +34,19 @@ pub(super) fn tested(tests: &[(bool, &str)], joiner: &str, then: &str) -> String
 }
 
 impl ColdControls {
+    /// Keeps what a document outside admission needs. It has no log.
+    pub(crate) fn leave(&mut self) {
+        *self = Self {
+            routed: self.routed,
+            discrete: self.discrete,
+            login: self.login,
+            mounted_reader: self.mounted_reader,
+            mounted: self.mounted,
+            persisted_text: self.persisted_text,
+            ..Default::default()
+        };
+    }
+
     /// Takes the facts of an admitted document's structure that cut its recorder and drain
     /// (LLP 1172.011.000 §7) from the hooks' reading of the plan.
     pub(crate) fn cut(&mut self, plan: &Plan, facts: &Hooks) {

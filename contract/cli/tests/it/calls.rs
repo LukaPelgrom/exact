@@ -9,6 +9,7 @@ use crate::exact_runner::{DataError, DataSource, Event, Runner};
 use exact_kernel_style::PropValue;
 use exact_plan::Value;
 
+mod updates;
 mod values;
 
 /// `items()` answers two `Item`s, `x` and `y`; nothing else answers.

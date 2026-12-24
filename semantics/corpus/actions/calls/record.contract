@@ -1,0 +1,24 @@
+type Draft = { front: string, back: string, tag: string }
+component App:
+  state draft = Draft(front=" Cat ", back=" 猫 ", tag="animals")
+  state result = ""
+  action save(value: string):
+    let trimmed = value.trim()
+    result = trimmed
+  action trimFront:
+    draft = draft with { front: draft.front.trim() }
+  action trimBack:
+    draft = draft with { back: draft.back.trim() }
+  action clean(value: string):
+    trimFront()
+    save(value)
+    save(value)
+    trimBack()
+  view:
+    column:
+      button "Trim" press=clean(" Dog ") testId="clean"
+      text `[${draft.front}][${draft.back}][${draft.tag}][${result}]` testId="result"
+
+test "Calls between edits keep the untouched field":
+  tap "clean"
+  expect text "result" == "[Cat][猫][animals][Dog]"

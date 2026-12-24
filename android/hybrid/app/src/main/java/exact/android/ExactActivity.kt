@@ -184,6 +184,7 @@ open class ExactActivity : HapticActivity() {
         windowInsets = ExactWindowInsets(this, density, ::resizeWindow)
         val initialWindow = windowInsets.current
         val bootDark = darkMode
+        if (VIEWPORT_SCHEME) themeState.startScheme(bootDark)
         val launchSpec = resolveLaunchIntent(intent, savedInstanceState, appHost)
         isPrimaryWindow = launchSpec.isPrimary
         isRootedWindow = launchSpec.isRooted
@@ -237,7 +238,7 @@ open class ExactActivity : HapticActivity() {
             val keptBytes = if (primaryArg && !rootedArg) keptStore.read() else null
             val h = ExactIbexBoot.createSessionHandle(
                 this@ExactActivity, sharedApp, sidArg, primaryArg, rootedArg, initialUrl, savedNav,
-                plan, keptBytes, initialWindow, measurer, waker,
+                plan, keptBytes, initialWindow, bootDark, measurer, waker,
             )
             if (EXACT_OPEN_URL) check(h != 0L) { "Could not open the URL app session" }
             if (h != 0L) {
@@ -249,9 +250,6 @@ open class ExactActivity : HapticActivity() {
                 sized = initialWindow
                 // Before the first revision is taken: a plan without cover is laid out in the safe area.
                 syncViewportFit(h)
-                if (bootDark) {
-                    Native.setDark(h, true)
-                }
                 themeState.applyToSession(h)
                 val initialWorld = worldHost.latestRecord()
                 if (initialWorld != null) {
@@ -695,7 +693,10 @@ open class ExactActivity : HapticActivity() {
         worldHost.onResume()
         deadlineWake.onResume()
         if (EXACT_WALL_CLOCK) wallClock?.onResume()
-        syncDynamicPalette()
+        val paletteChanged = themeState.updateFrom(this)
+        if (VIEWPORT_SCHEME || paletteChanged) {
+            requestTheme(if (VIEWPORT_SCHEME) isNightMode(resources.configuration) else darkMode, paletteChanged)
+        }
         syncAuthFenceAsync()
     }
 
@@ -894,15 +895,26 @@ open class ExactActivity : HapticActivity() {
     private fun isNightMode(config: Configuration): Boolean =
         (config.uiMode and Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES
 
-    private fun syncDynamicPalette() {
-        if (themeState.updateFrom(this)) {
-            applyThemeUpdate(darkMode, paletteChanged = true)
+    private fun requestTheme(nextDark: Boolean, paletteChanged: Boolean) {
+        val darkChanged = !VIEWPORT_SCHEME && nextDark != darkMode
+        if (!VIEWPORT_SCHEME) {
+            if (!darkChanged && !paletteChanged) return
+            showTheme(nextDark, syncingDialogs = false)
+        }
+        themeState.sampleScheme(nextDark, paletteChanged) { dark ->
+            owner.execute {
+                val h = sessionHandle
+                if (h == 0L) return@execute
+                val palette = paletteChanged && themeState.applyToSession(h)
+                val changed = if (VIEWPORT_SCHEME) themeState.requestScheme(dark, palette)
+                    else (darkChanged && Native.setDark(h, dark)) || palette
+                if (changed) drainOwner()
+            }
         }
     }
 
-    private fun applyThemeUpdate(nextDark: Boolean, paletteChanged: Boolean) {
+    private fun showTheme(nextDark: Boolean, syncingDialogs: Boolean) {
         val darkChanged = nextDark != darkMode
-        if (!darkChanged && !paletteChanged) return
         darkMode = nextDark
         if (::canvasView.isInitialized) {
             if (darkChanged) canvasView.isDarkMode = nextDark
@@ -912,27 +924,17 @@ open class ExactActivity : HapticActivity() {
             window.decorView.setBackgroundColor(themeState.surfaceArgb(nextDark))
         }
         if (::dialogHost.isInitialized) {
-            dialogHost.onThemeChanged(nextDark)
+            dialogHost.onThemeChanged(nextDark, syncingDialogs)
         }
         if (darkChanged) window.applySystemBarAppearance(nextDark)
         windowInsets.padded?.let(::padSafeArea)
-        owner.execute {
-            val h = sessionHandle
-            if (h == 0L) return@execute
-            var changed = false
-            if (darkChanged && Native.setDark(h, nextDark)) changed = true
-            if (paletteChanged && themeState.applyToSession(h)) changed = true
-            if (changed) drainOwner()
-        }
     }
 
     override fun onConfigurationChanged(newConfig: Configuration) {
         super.onConfigurationChanged(newConfig)
         updateRefreshRate(displayChanged = true)
         windowInsets.resample()
-        val nextDark = isNightMode(newConfig)
-        val paletteChanged = themeState.updateFrom(this)
-        applyThemeUpdate(nextDark, paletteChanged)
+        requestTheme(isNightMode(newConfig), themeState.updateFrom(this))
         if (EXACT_WALL_CLOCK) wallClock?.onConfigurationChanged()
         scene.tier2.onConfigChanged(
             newConfig.fontScale,
@@ -1049,7 +1051,9 @@ open class ExactActivity : HapticActivity() {
     private fun drainOwner(settledFlightSeq: Long = 0L, retry: Boolean = true): DrainOutcome {
         val h = sessionHandle
         if (h == 0L) return DrainOutcome.IDLE
-        val delta = if (SCREEN_WAKE) takeWakeDelta(h) else Native.takeDelta(h)
+        val delta = themeState.drainScheme({ themeState.setDark(h, it, nowMs()) }) {
+            if (SCREEN_WAKE) takeWakeDelta(h) else Native.takeDelta(h)
+        }
         val flightSeq = if (delta != null) Native.inFlightSeq(h) else 0L
         if (flightSeq > lastIssuedFlightSeq) lastIssuedFlightSeq = flightSeq
         val err = Native.lastError(h)
@@ -1122,6 +1126,7 @@ open class ExactActivity : HapticActivity() {
             val frameKind = if (delta.size >= 13) headerBuf.get().toInt() and 0xFF else 1
             val whole = frameKind == 1
             val isPosOnly = frameKind == 2
+            val scheme = if (VIEWPORT_SCHEME) themeState.takeScheme(whole) else null
             val layoutWindow = sized
             postOwnerResult {
                 if (activityDestroyed) return@postOwnerResult
@@ -1130,9 +1135,7 @@ open class ExactActivity : HapticActivity() {
                 if (::dialogHost.isInitialized) dialogHost.syncAccessibilityTrackingBeforeDelta()
                 val nvHost = if (EXACT_NATIVE_VIEWS_ENABLED) nativeViewHost else null
                 var applied = true
-                val commands = try {
-                    scene.applyDelta(delta)
-                } catch (e: Throwable) {
+                val commands = decodeScene(scheme, { scene.applyDelta(delta) }, ::showTheme) { e ->
                     android.util.Log.e("Exact", "scene applyDelta failed seq=$flightSeq rev=$rev gen=$gen whole=$whole", e)
                     if (e is PositionsRefused) {
                         // Nothing changed, so local scroll offsets stay while whole recovery runs.
@@ -1263,6 +1266,7 @@ open class ExactActivity : HapticActivity() {
                         },
                     )
                 } else {
+                    if (IMAGE_EVENTS && scene.revision == 0L) images.suspendImageEvents()
                     owner.post {
                         val cur = sessionHandle
                         if (cur != 0L) {
@@ -1279,6 +1283,9 @@ open class ExactActivity : HapticActivity() {
             return DrainOutcome.DELTA
         }
         val withheld = Native.hasPendingRevision(h)
+        if (VIEWPORT_SCHEME) themeState.takeScheme(!withheld)?.let { scheme ->
+            postOwnerResult { if (!activityDestroyed) showTheme(scheme, syncingDialogs = false) }
+        }
         if (!withheld && settledFlightSeq > 0L) {
             val releaseSeq = settledFlightSeq + 1L
             postOwnerResult {

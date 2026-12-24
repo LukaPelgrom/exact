@@ -6,7 +6,10 @@
 
 use super::sends::{exclusive, forget_where, scoped_facts, Guard};
 use super::{AnalyzeError, Related};
-use contract_syntax::inline::{calls::shown, Expanded};
+use contract_syntax::inline::{
+    calls::{field_choice, self_update, shown},
+    Expanded,
+};
 use contract_syntax::{BinOp, Component, Expr, File, Span, Stmt};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
@@ -17,28 +20,9 @@ struct Write<'a> {
     guard: Guard,
     calls: Vec<(&'a str, Span)>,
     fields: Option<BTreeSet<&'a str>>,
+    block: &'a [Stmt],
 }
 type Written<'a> = BTreeMap<&'a str, Vec<Write<'a>>>;
-
-/// The fields a record update replaces. Other fields retain their value.
-fn copied<'a>(target: &str, expr: &'a Expr, bound: &[&str]) -> Option<BTreeSet<&'a str>> {
-    let Expr::RecordUpdate { base, fields, .. } = expr else {
-        return None;
-    };
-    let Expr::Ident(from, _) = base.as_ref() else {
-        return None;
-    };
-    if from != target || bound.contains(&from.as_str()) {
-        return None;
-    }
-    fields
-        .iter()
-        .map(|a| match a {
-            Expr::NamedArg(field, _, _) => Some(field.as_str()),
-            _ => None,
-        })
-        .collect()
-}
 
 struct Walk<'a> {
     derives: &'a BTreeMap<&'a str, &'a contract_syntax::Binding>,
@@ -47,6 +31,7 @@ struct Walk<'a> {
     calls: Vec<(&'a str, Span)>,
     binders: Vec<(&'a str, Span)>,
     statement: Span,
+    updating: Option<&'a str>,
     /// Substituted child derives retain their declaration spans.
     origins: &'a BTreeMap<Span, String>,
     uses: &'a BTreeMap<(Span, Span), Span>,
@@ -64,10 +49,22 @@ impl<'a> Walk<'a> {
         written: &mut Written<'a>,
         bound: &mut Vec<&'a str>,
     ) {
+        self.sequence(stmts, stmts, guard, written, bound);
+    }
+
+    fn sequence(
+        &mut self,
+        block: &'a [Stmt],
+        stmts: &'a [Stmt],
+        guard: &mut Guard,
+        written: &mut Written<'a>,
+        bound: &mut Vec<&'a str>,
+    ) {
         let depth = bound.len();
         let bind_depth = self.binders.len();
         for stmt in stmts {
             self.statement = stmt.span();
+            self.updating = None;
             self.derived.clear();
             match stmt {
                 Stmt::Let { name, expr, span } => {
@@ -83,9 +80,43 @@ impl<'a> Walk<'a> {
                             guard: guard.clone(),
                             calls: self.calls.clone(),
                             fields: None,
+                            block,
                         });
                     }
-                    self.reads(expr, guard, written, bound, None, &[], None);
+                    let fields = if let Some((base, args)) = self_update(target, expr, |n| {
+                        self.slots.contains(n) && !bound.contains(&n)
+                    }) {
+                        self.updating = Some(target);
+                        let names = args
+                            .iter()
+                            .map(|arg| {
+                                let Expr::NamedArg(name, ..) = arg else {
+                                    unreachable!()
+                                };
+                                name.as_str()
+                            })
+                            .collect();
+                        // The implicit copy is shared only within one straight-line block.
+                        // Authored values still read the snapshot at their own sites.
+                        let conflict = |w: &&Write<'_>| {
+                            let disjoint = std::ptr::eq(w.block, block)
+                                && w.fields.as_ref().is_some_and(|fs| fs.is_disjoint(&names));
+                            !disjoint && !exclusive(&w.guard, guard)
+                        };
+                        if let Some(w) = written
+                            .get(target.as_str())
+                            .and_then(|ws| ws.iter().rev().find(conflict))
+                        {
+                            self.report(target, base.span(), w, &[]);
+                        }
+                        for arg in args {
+                            self.reads(arg, guard, written, bound, None, &[], None);
+                        }
+                        Some(names)
+                    } else {
+                        self.reads(expr, guard, written, bound, None, &[], None);
+                        None
+                    };
                     // Assigning the snapshot value to itself cannot change any read.
                     if matches!(expr, Expr::Ident(n, _) if n == target && !bound.contains(&n.as_str()))
                     {
@@ -101,7 +132,8 @@ impl<'a> Walk<'a> {
                         span: *span,
                         guard: guard.clone(),
                         calls: self.calls.clone(),
-                        fields: copied(target, expr, bound),
+                        fields,
+                        block,
                     });
                 }
                 Stmt::Command { args, .. } | Stmt::Send { args, .. } => {
@@ -116,7 +148,7 @@ impl<'a> Walk<'a> {
                     self.calls.push((action, *span));
                     #[cfg(test)]
                     let saved = written.clone();
-                    self.block(body, guard, written, bound);
+                    self.sequence(block, body, guard, written, bound);
                     #[cfg(test)]
                     if self.fault == Fault::CalledWrite {
                         *written = saved;
@@ -136,8 +168,23 @@ impl<'a> Walk<'a> {
                     inner.extend(scoped_facts(cond, &self.binders));
                     let mut other = written.clone();
                     let mut outer = guard.clone();
-                    self.block(then, &mut inner, written, bound);
-                    self.block(otherwise, &mut outer, &mut other, bound);
+                    let choice =
+                        field_choice(stmt, |n| self.slots.contains(n) && !bound.contains(&n))
+                            .is_some();
+                    self.sequence(
+                        if choice { block } else { then },
+                        then,
+                        &mut inner,
+                        written,
+                        bound,
+                    );
+                    self.sequence(
+                        if choice { block } else { otherwise },
+                        otherwise,
+                        &mut outer,
+                        &mut other,
+                        bound,
+                    );
                     merge(written, other);
                     guard.retain(|f| inner.contains(f) && outer.contains(f));
                 }
@@ -317,6 +364,7 @@ impl<'a> Walk<'a> {
         {
             return;
         }
+        let combining = self.updating == Some(slot);
         let slot = shown(slot);
         let via = self
             .calls
@@ -346,9 +394,27 @@ impl<'a> Walk<'a> {
             .iter()
             .map(|(n, _)| format!(" through action `{}`", shown(n)))
             .collect::<String>();
+        let message = if w.fields.is_some() {
+            let hint = if combining {
+                " To combine field edits, list them in a single `with`."
+            } else {
+                ""
+            };
+            format!(
+                "`{slot}` is read{via} after its assignment at line {}{writer}. \
+                 Reads see the starting record. For the new value, bind `let next = {slot} with {{ … }}` \
+                 before assigning `{slot} = next` and read `next`. For the original, bind `let was = {slot}` \
+                 before the first edit.{hint}",
+                w.span.line
+            )
+        } else {
+            format!("`{slot}` is read{via} after its assignment at line {}{writer}. Reads see the state before the action; writes publish together. Bind the intended value before assigning and read the binding: for the new value, ``let next = count + 1; count = next; label = `n=${{next}}` ``; for the old value, ``let was = count; count = count + 1; label = `n=${{was}}` ``.", w.span.line)
+        };
         self.out.push(AnalyzeError {
-            id: "analyze-read-after-assign", span: at, related,
-            message: format!("`{slot}` is read{via} after its assignment at line {}{writer}. Reads see the state before the action; writes publish together. Bind the intended value before assigning and read the binding: for the new value, ``let next = count + 1; count = next; label = `n=${{next}}` ``; for the old value, ``let was = count; count = count + 1; label = `n=${{was}}` ``.", w.span.line),
+            id: "analyze-read-after-assign",
+            span: at,
+            related,
+            message,
         });
     }
 }
@@ -601,6 +667,7 @@ fn check_component_rereads(
             calls: Vec::new(),
             binders: Vec::new(),
             statement: a.span,
+            updating: None,
             origins: &origins,
             uses: &uses,
             out: Vec::new(),

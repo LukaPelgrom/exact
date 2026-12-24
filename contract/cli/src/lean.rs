@@ -34,7 +34,8 @@ pub fn lean_path(path: &Path, name: &str) -> Result<String, CompileError> {
 
 /// The component expansion before row-delete lowering, with its uses'
 /// arguments not ascribed (`difftest expansion` compares it with the Lean
-/// expander).
+/// expander). `<name>Expanded` retains calls and assignments before
+/// lowering, and `<name>` runs the lowered actions.
 pub fn lean_plain(src: &str, name: &str) -> Result<String, CompileError> {
     lean_source(src, name, false)
 }
@@ -117,10 +118,20 @@ fn emit_file(
             out: String::new(),
             checked: &checked,
             root: checked.expanded.root.clone(),
+            merged: Some(Default::default()),
             format_used: Default::default(),
             records: Default::default(),
         };
         e.program(name)?;
+        // Compare expansion before coalescing writes. Only the executable
+        // program needs the cross-call rewrite.
+        let expanded = if e.merged.take().is_some_and(|flag| flag.get()) {
+            let actions = e.actions_list(&e.root.actions, &checked.types.components[0])?;
+            format!("{{ {name} with actions := {actions} }}")
+        } else {
+            name.to_owned()
+        };
+        let _ = writeln!(e.out, "def {name}Expanded : Contract.Program := {expanded}");
         Ok(e.out)
     }
 }
@@ -139,6 +150,7 @@ pub fn emit_checked(checked: &Checked, name: &str) -> Result<String, CompileErro
         out: String::new(),
         checked,
         root: typed.root,
+        merged: Some(Default::default()),
         format_used: Default::default(),
         records: Default::default(),
     };
@@ -152,6 +164,9 @@ struct Emitter<'a> {
     /// The expanded root with its uses' arguments ascribed
     /// (`contract_syntax::expand_typed`).
     root: Component,
+    /// Executable embeddings track whether any record assignments merged.
+    /// Component and structural embeddings keep the original statements.
+    merged: Option<std::cell::Cell<bool>>,
     /// Whether a localized formatter's call read the format slot.
     format_used: std::cell::Cell<bool>,
     /// [`Emitter::format_records`], once asked.
@@ -693,7 +708,10 @@ impl Emitter<'_> {
                 "{{ name := {}, params := [{}], body := {} }}",
                 string(&a.name),
                 ps.join(", "),
-                self.stmts(&a.body)?
+                self.stmts(
+                    &a.body,
+                    &a.params.iter().map(|p| p.name.as_str()).collect::<Vec<_>>()
+                )?
             ));
         }
         Ok(format!("[{}]", out.join(",\n    ")))
@@ -1133,11 +1151,20 @@ impl Emitter<'_> {
         })
     }
 
-    fn stmts(&self, body: &[Stmt]) -> Result<String, CompileError> {
-        list(body, |s| self.stmt(s))
+    fn stmts(&self, body: &[Stmt], bound: &[&str]) -> Result<String, CompileError> {
+        let Some(merged) = &self.merged else {
+            return list(body, |s| self.stmt(s, bound));
+        };
+        let body = contract_lower::merge_updates(body, &self.checked.types.shapes, |name| {
+            !bound.contains(&name) && self.root.states.iter().any(|s| s.name == name)
+        });
+        if matches!(body, std::borrow::Cow::Owned(_)) {
+            merged.set(true);
+        }
+        list(&body, |s| self.stmt(s, bound))
     }
 
-    fn stmt(&self, s: &Stmt) -> Result<String, CompileError> {
+    fn stmt(&self, s: &Stmt, bound: &[&str]) -> Result<String, CompileError> {
         Ok(match s {
             Stmt::Let { name, expr, .. } => {
                 format!("(.letS {} {})", string(name), self.expr(expr)?)
@@ -1173,10 +1200,8 @@ impl Emitter<'_> {
                 return Err(refuse("resource pagination is outside the model", *span))
             }
             Stmt::Refresh { target, .. } => format!("(.refresh {})", string(target)),
-            // A call by its callee's name and whole argument list (LLP 1089
-            // D9), never the body the Rust compiler expanded: the semantics
-            // gives the call its own meaning, so difftest checks the
-            // expansion against it.
+            // Outside a merged record edit, emit the call by name so
+            // difftest checks expansion against the Lean semantics (LLP 1089 D9).
             Stmt::Call { action, args, .. } => format!(
                 "(.call {} {})",
                 string(action),
@@ -1190,8 +1215,8 @@ impl Emitter<'_> {
             } => format!(
                 "(.ifS {} {} {})",
                 self.expr(cond)?,
-                self.stmts(then)?,
-                self.stmts(otherwise)?
+                self.stmts(then, bound)?,
+                self.stmts(otherwise, bound)?
             ),
             Stmt::Match {
                 subject,
@@ -1202,8 +1227,8 @@ impl Emitter<'_> {
                 "(.matchS {} {} {} {})",
                 self.expr(subject)?,
                 string(&some.0),
-                self.stmts(&some.1)?,
-                self.stmts(none)?
+                self.stmts(&some.1, &[bound, &[some.0.as_str()]].concat())?,
+                self.stmts(none, bound)?
             ),
             Stmt::MatchArms { span, .. } => {
                 return Err(refuse(

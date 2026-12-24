@@ -45,7 +45,7 @@ internal class ExactDialogHost(
     fun layoutFrame() {}
     fun sheetCanvasFor(@Suppress("UNUSED_PARAMETER") node: SceneNode): ExactCanvasView? = null
     fun invalidateCanvases() {}
-    fun onThemeChanged(@Suppress("UNUSED_PARAMETER") darkMode: Boolean) {}
+    @Suppress("UNUSED_PARAMETER") fun onThemeChanged(darkMode: Boolean, syncingDialogs: Boolean) {}
     fun onPausePredictiveBack() {}
     fun onResumePredictiveBack() {}
     fun cancelPredictiveBackImmediate() {}

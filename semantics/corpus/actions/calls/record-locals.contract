@@ -1,0 +1,40 @@
+type Draft = { front: string, back: string }
+component App:
+  state draft = Draft(front=" Cat ", back=" 猫 ")
+  action setFront(v: string):
+    draft = draft with { front: v }
+  action setBack(v: string):
+    draft = draft with { back: v }
+  view:
+    column:
+      Host(onFront=setFront, onBack=setBack)
+      text `[${draft.front}][${draft.back}]` testId="result"
+
+component Host:
+  props:
+    onFront: action(string)
+    onBack: action(string)
+  action doA:
+    let x = "FRONT"
+    onFront(x)
+  action runA:
+    doA()
+  view:
+    Runner(first=runA, onBack=onBack)
+
+component Runner:
+  props:
+    first: action()
+    onBack: action(string)
+  action doB:
+    let x = "BACK"
+    first()
+    onBack(x)
+  action run:
+    doB()
+  view:
+    button "Go" press=run testId="go"
+
+test "A nested call leaves the caller's local intact":
+  tap "go"
+  expect text "result" == "[FRONT][BACK]"

@@ -110,6 +110,7 @@ fn page_zoom_preserves_the_scroll_anchor_native_geometry_and_window_insets() {
         "let grid = PixelGrid(scale: textScale); let node = snapshot.node(id)", surfaces, cached, snapping,
         "_ = targetParent", "return snapped", "}", "}",
         "@MainActor func auxiliarySize(_ host: SessionView) -> NSSize {", auxiliary, "}",
+        "extension NSWindow { func keepTop(of _: NSRect) {} }",
         "@MainActor func toolbar(_ win: NSWindow, _ th: Toolbar, showBack: Bool) {",
         "let items: [Int] = [], search: Int? = nil", toolbar, "}",
         "extension SceneNativeViewContainer {", prepare, "_ = (generation, deferMount)", "}", "}",

@@ -25,6 +25,9 @@ fn every_read_after_write_shape_has_a_positive_and_negative_fixture() {
         match (refuse, result) {
             (true, Err(e)) if e.id == "analyze-read-after-assign" => {
                 assert!(!e.is_warning());
+                if name == "field.refuse.contract" {
+                    assert!(!e.message.contains("single `with`"), "{e}");
+                }
                 assert!(!e.related.is_empty(), "{name}: {e}");
                 assert!(
                     e.message.contains("let next") && e.message.contains("let was"),
@@ -163,4 +166,32 @@ fn a_named_prior_value_survives_a_write_and_an_action_call() {
     );
     let unchecked = reread.replace("action increment:", "action increment snapshot:");
     assert!(contract::compile(&unchecked).is_err());
+}
+
+#[test]
+fn self_updates_exempt_only_the_base_of_a_disjoint_write() {
+    let source = r#"type Draft = { front: string, back: string }
+component App:
+  state draft = Draft(front=" Cat ", back=" 猫 ")
+  derive label = draft.front
+  action clean:
+    draft = draft with { front: draft.front.trim() }
+    draft = draft with { back: draft.back.trim() }
+  view:
+    button "Trim both" press=clean
+"#;
+    contract::compile(source).unwrap();
+    for second in [
+        r#"draft = draft with { front: "twice" }"#,
+        "draft = draft with { back: draft.front }",
+        "draft = draft with { back: label }",
+        "let copy = draft",
+        "let copy = draft with { back: draft.back.trim() }",
+        "draft = draft with { back: draft.back }\n    let changed = draft.front",
+    ] {
+        let changed = source.replace("draft = draft with { back: draft.back.trim() }", second);
+        let error = contract::compile(&changed).unwrap_err();
+        assert_eq!(error.id, "analyze-read-after-assign", "{second}");
+        assert_eq!(error.related[0].span.line, 6, "{second}");
+    }
 }

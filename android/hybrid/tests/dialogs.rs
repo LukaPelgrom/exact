@@ -1440,6 +1440,7 @@ fn android_dialog_source_contracts_p9_selection_and_line_caps_hold() {
     let (before_redraw, _) = theme.split_once("for (").unwrap();
     assert!(before_redraw.contains("lastDarkMode = darkMode"));
     assert!(before_redraw.contains("pendingThemeRebuild = true"));
+    assert!(before_redraw.contains("if (syncingDialogs) return"));
     // 4. presentSheet constructs PresentedDialog before attaching OnApplyWindowInsetsListener (no lateinit race).
     let sheet_fn = &real[real.find("private fun presentSheet(").unwrap()..];
     assert!(

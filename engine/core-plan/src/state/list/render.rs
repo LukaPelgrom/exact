@@ -169,10 +169,7 @@ impl List {
                 if let Some(style) = &window.style {
                     scope.reads().unwrap().extend(&style.reads);
                 }
-                let mut r = result?;
-                if let Some(theme) = program.theme {
-                    theme.rows(p, &mut r.nodes)
-                }
+                let r = result?;
                 (r.nodes, r.reads, r.bytes)
             }
         };

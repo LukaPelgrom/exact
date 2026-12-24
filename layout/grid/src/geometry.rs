@@ -1021,6 +1021,7 @@ impl GridFrame {
         sizing_axis: Option<usize>,
     ) -> Result<ItemGeometry, UnitDiagnostic> {
         let parent = self.geometry.as_ref().unwrap();
+        let child = ctx.tree.style(item.node);
         let areas = core::array::from_fn(|axis| {
             // The track being sized cannot supply its own percentage
             // padding or margins (CSS Sizing 3 §5.2.1).
@@ -1032,9 +1033,11 @@ impl GridFrame {
             if matches!(self.phase, Phase::ReviewInline) {
                 size = sizing.review_extent(self.range(item, axis));
             }
+            if child.part == Some(BoxPart::TableCaption) {
+                return (offset, size + self.caption_extra(item, axis));
+            }
             (offset + i64::from(parent.start[axis].raw()), size)
         });
-        let child = ctx.tree.style(item.node);
         ItemGeometry::new(
             (parent, ctx.tree.style(ctx.node)),
             (child, ctx.tree.has_measured_leaf(item.node)),

@@ -572,21 +572,25 @@ macro_rules! create_jni {
             inset_right: JFloat,
             inset_bottom: JFloat,
             inset_left: JFloat,
+            dark: JBoolean,
             measurer: JObject,
             $($wake: JObject,)?
         ) -> JLong {
             $create(
                 env,
                 $($input,)+
-                kept_bytes,
-                create_jni!(@ibc $($ibc)?),
-                #[cfg(exact_wall_clock)]
-                None,
-                width,
-                height,
-                font,
-                safe_area(inset_top, inset_right, inset_bottom, inset_left),
-                measurer,
+                WindowArgs {
+                    kept: kept_bytes,
+                    ibc: create_jni!(@ibc $($ibc)?),
+                    #[cfg(exact_wall_clock)]
+                    wall_clock: None,
+                    width,
+                    height,
+                    font,
+                    insets: safe_area(inset_top, inset_right, inset_bottom, inset_left),
+                    dark,
+                    measurer,
+                },
                 $($wake,)?
             )
         }
@@ -613,76 +617,83 @@ fn safe_area(top: f32, right: f32, bottom: f32, left: f32) -> SafeAreaInsets {
     }
 }
 
-unsafe fn boot_inputs(
-    env: JNIEnv,
-    kept: &[u8],
+struct WindowArgs {
+    kept: JByteArray,
     ibc: Option<JByteArray>,
-    font: JWindowFont,
-    measurer: JObject,
-) -> Option<(crate::BootInputs<'_>, JFloat, JniMeasure)> {
-    let code = read_byte_array(env, ibc.unwrap_or(ptr::null_mut()))?;
-    if ibc.is_some() && code.is_empty() {
-        throw_refusal(env, "empty app.ibc bytecode");
-        return None;
-    }
-    #[cfg(exact_material_type)]
-    let material = window_font(env, font)?;
-    #[cfg(exact_material_type)]
-    let font = material.points();
-    let inputs = crate::BootInputs {
-        kept: (!kept.is_empty()).then_some(kept),
-        ibc: ibc.map(|_| code),
-        #[cfg(exact_material_type)]
-        material: Some(material),
-        #[cfg(exact_reduced_motion)]
-        reduced_motion: raw::reduced_motion(env),
-        ..Default::default()
-    };
-    Some((inputs, font, JniMeasure::new(env, measurer)?))
-}
-
-#[allow(clippy::too_many_arguments)]
-unsafe fn create_with_kept_and_ibc_inner(
-    env: JNIEnv,
-    plan_bytes: JByteArray,
-    kept_bytes: JByteArray,
-    ibc_bytes: Option<JByteArray>,
-    #[cfg(exact_wall_clock)] wall_clock: Option<crate::WallClockSample>,
+    #[cfg(exact_wall_clock)]
+    wall_clock: Option<crate::WallClockSample>,
     width: JFloat,
     height: JFloat,
     font: JWindowFont,
     insets: SafeAreaInsets,
+    dark: JBoolean,
     measurer: JObject,
+}
+
+impl WindowArgs {
+    unsafe fn read(
+        self,
+        env: JNIEnv,
+        kept: &[u8],
+    ) -> Option<(crate::BootInputs<'_>, Viewport, JniMeasure)> {
+        let ibc = self.ibc;
+        let code = read_byte_array(env, ibc.unwrap_or(ptr::null_mut()))?;
+        if ibc.is_some() && code.is_empty() {
+            throw_refusal(env, "empty app.ibc bytecode");
+            return None;
+        }
+        #[cfg(exact_material_type)]
+        let material = window_font(env, self.font)?;
+        #[cfg(exact_material_type)]
+        let font = material.points();
+        #[cfg(not(exact_material_type))]
+        let font = self.font;
+        let inputs = crate::BootInputs {
+            dark: self.dark != 0,
+            #[cfg(exact_wall_clock)]
+            wall_clock: self.wall_clock,
+            kept: (!kept.is_empty()).then_some(kept),
+            ibc: ibc.map(|_| code),
+            #[cfg(exact_material_type)]
+            material: Some(material),
+            #[cfg(exact_reduced_motion)]
+            reduced_motion: raw::reduced_motion(env),
+            ..Default::default()
+        };
+        let viewport = Viewport {
+            width: self.width,
+            height: self.height,
+            font,
+        };
+        Some((inputs, viewport, JniMeasure::new(env, self.measurer)?))
+    }
+}
+
+unsafe fn create_with_kept_and_ibc_inner(
+    env: JNIEnv,
+    plan_bytes: JByteArray,
+    window: WindowArgs,
 ) -> JLong {
     let Some(plan) = read_byte_array(env, plan_bytes) else {
         return 0;
     };
-    let Some(kept) = read_byte_array(env, kept_bytes) else {
+    let Some(kept) = read_byte_array(env, window.kept) else {
         return 0;
     };
-    let Some((inputs, font, measure)) = boot_inputs(env, &kept, ibc_bytes, font, measurer) else {
+    let insets = window.insets;
+    let Some((inputs, viewport, measure)) = window.read(env, &kept) else {
         return 0;
-    };
-    #[cfg(exact_wall_clock)]
-    let inputs = crate::BootInputs {
-        wall_clock,
-        ..inputs
-    };
-    let viewport = Viewport {
-        width,
-        height,
-        font,
     };
     #[cfg(all(feature = "tier2-text", exact_tier2_text))]
     let booted = {
-        let vm = measure.vm;
+        let (vm, measurer) = (measure.vm, measure.measurer);
         let platform = Box::new(crate::CachedMeasure::new(measure));
         crate::core_engine::boot_with_plan(&plan, 1, platform, viewport).and_then(
             |(mut engine, decoded)| {
                 if !crate::tier2_text::install_jni(&mut engine, Some(&decoded), vm, env, measurer) {
                     return Err("failed to initialize Android Tier-2 JNI shaper bridge".into());
                 }
-                Session::finish_boot(engine, viewport, insets, inputs)
+                Session::open_window(engine, viewport, insets, inputs, "/", None)
             },
         )
     };
@@ -1050,6 +1061,19 @@ session_jni!(Java_exact_android_Native_setDark(
     dark: JBoolean,
 ) -> JBoolean, fallback(0) {
     u8::from(session.set_dark(dark != 0))
+});
+
+#[cfg(all(target_os = "android", not(exact_core_product)))]
+#[no_mangle]
+pub static EXACT_RELOADABLE: u8 = 1;
+
+#[cfg(any(exact_viewport_scheme, not(exact_core_product)))]
+session_jni!(Java_exact_android_WindowScheme_setDark(
+    _env, session: &mut Session,
+    dark: JBoolean,
+    now_ms: JLong,
+) -> JBoolean, fallback(0) {
+    u8::from(session.set_dark_at(dark != 0, now_ms.max(0) as u64))
 });
 
 session_jni!(Java_exact_android_Native_lastError(

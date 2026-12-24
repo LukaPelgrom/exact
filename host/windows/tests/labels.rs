@@ -17,6 +17,21 @@ fn compile(source: &str) -> Program {
 }
 
 #[test]
+fn seeded_hello_admits_a_wide_colour_in_the_embedded_theme() {
+    let source = r#"theme:
+  brand="oklch(0 0 0)"
+component Hello:
+  view:
+    text "Hello world" color="brand"
+"#;
+    let raw = contract::compile(source).unwrap();
+    let error = Program::admit(raw, "/").err().expect("unconverted palette");
+    assert!(error.contains("theme.contextual"), "{error}");
+    let plan = contract::compile_native(source).unwrap();
+    Program::decode(&plan.encode(), "/").unwrap();
+}
+
+#[test]
 fn multilingual_plan_is_admitted() {
     program();
     compile(BLOCKS);

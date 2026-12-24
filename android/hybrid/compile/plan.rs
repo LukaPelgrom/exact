@@ -61,6 +61,13 @@ pub fn uses_ime(plan: &Plan) -> bool {
     plan.nodes.iter().any(|n| n.node_type == TextInput as u8)
 }
 
+pub fn reads_viewport_scheme(plan: &Plan) -> bool {
+    plan.resources.iter().any(|row| {
+        plan.str(row.source) == "exactViewport"
+            && plan.field_index(row.ty, "prefersColorScheme").is_some()
+    })
+}
+
 pub fn read_plan(path: &Path) -> crate::Result<Plan> {
     let bytes = std::fs::read(path).map_err(|e| format!("read plan {}: {e}", path.display()))?;
     Plan::decode(&bytes).map_err(|e| format!("decode plan {}: {e}", path.display()))
@@ -76,6 +83,15 @@ pub(crate) fn check_scene_wire(
     if has("EXACT_CHILD_ORDER") != dex.contains("exact.android.ChildOrder") {
         return Err(
             "Android library and DEX disagree on child order. Rebuild both together.".into(),
+        );
+    }
+    let scheme = reads_viewport_scheme(plan) || has("EXACT_RELOADABLE");
+    if scheme != has("Java_exact_android_WindowScheme_setDark")
+        || scheme != dex.contains("exact.android.WindowScheme")
+        || dex.contains("exact.android.WindowSchemeStubKt")
+    {
+        return Err(
+            "Rebuild the Android library and DEX together for this plan's colour scheme.".into(),
         );
     }
     let glass = needs_material_backdrop(plan);

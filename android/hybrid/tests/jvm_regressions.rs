@@ -72,17 +72,31 @@ fn native_event_tags() -> [u64; 3] {
 }
 
 #[test]
-fn preview_and_product_select_layout_pan_listeners() {
+fn preview_and_product_select_pan_and_viewport_scheme() {
     // Exercise the plan-to-host branch used to build the Android library and its Kotlin facade.
     let script = include_str!("../build.sh");
     let start = script.find("links=\"\"\n").unwrap();
     let end = script[start..].find("sysroot=\"\"\n").unwrap();
+    let cases = script
+        .split_once("case \"$base\" in")
+        .unwrap()
+        .1
+        .split_once("esac")
+        .unwrap()
+        .0;
     let select = format!(
-        "{}\nprintf '%s\\n' \"$has_pan\" \"$rustflags\"",
+        r#"{}
+host_dir=host
+base=WindowSchemeStub.kt
+f=$base
+case "$base" in
+{cases}
+esac
+printf '%s\n' "$has_pan" "$f" "$rustflags""#,
         &script[start..start + end]
     );
     for product in [false, true] {
-        for pan in [false, true] {
+        for (pan, scheme) in [(false, false), (false, true), (true, false), (true, true)] {
             let bit = |value: bool| if value { "1" } else { "0" };
             let out = Command::new("sh")
                 .args(["-eu", "-c", &select])
@@ -100,16 +114,24 @@ fn preview_and_product_select_layout_pan_listeners() {
                 .env("export_kit", "")
                 .env("rustflags", "")
                 .env("has_pan", bit(pan))
+                .env("viewport_scheme", bit(scheme))
                 .output()
                 .unwrap();
             assert!(out.status.success(), "{:?}", out.stderr);
             let output = String::from_utf8(out.stdout).unwrap();
             let mut lines = output.lines();
             assert_eq!(lines.next(), Some(bit(!product || pan)));
+            let file = if !product || scheme {
+                "host/scheme/WindowScheme.kt"
+            } else {
+                "WindowSchemeStub.kt"
+            };
+            assert_eq!(lines.next(), Some(file));
             let flags = lines.next().unwrap();
             let includes = |cfg| flags.split_ascii_whitespace().any(|flag| flag == cfg);
             assert_eq!(includes("exact_core_product"), product);
             assert_eq!(includes("exact_canvas_pans"), product && pan);
+            assert_eq!(includes("exact_viewport_scheme"), product && scheme);
         }
     }
 }
@@ -632,6 +654,7 @@ object PlainStubParityTest {
             "PageNative.class",
             "MotionNative.class",
             "MotionActivity.class",
+            "WindowScheme.class",
             "ExactDocumentActivity.class",
         ] {
             assert_eq!(host.join(name).exists(), selected, "{name} in {classes:?}");
@@ -689,6 +712,9 @@ object PlainStubParityTest {
         assert_eq!(activity.contains("Method bindPage"), selected);
         assert!(!activity.contains("ExactPageStubKt."));
         assert!(!activity.contains("MotionPreferenceStubKt."));
+        assert!(!activity.contains("WindowSchemeStubKt."));
+        assert_eq!(activity.contains(".setDark:(JZJ)Z"), selected);
+        assert_eq!(activity.contains("Native.setDark:(JZ)Z"), !selected);
         assert!(!activity.contains("java.lang.Object page;"));
         let provider = run_checked(
             jdk.command("javap")
@@ -715,6 +741,7 @@ object PlainStubParityTest {
         "exact/android/ExactPageStubKt.class",
         "exact/android/ExactDocumentActivityStubKt.class",
         "exact/android/MotionPreferenceStubKt.class",
+        "exact/android/WindowSchemeStubKt.class",
         "exact/android/GrowingFieldStubKt.class",
     ] {
         let path = stub_classes.join(facade);

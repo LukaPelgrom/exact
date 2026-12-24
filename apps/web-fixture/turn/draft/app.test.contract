@@ -1,0 +1,24 @@
+test "Two helpers publish one draft":
+  expect text "result" == "[ Cat ][ 猫 ]"
+  tap "clean"
+  expect text "result" == "[Cat][猫]"
+
+test "A nested call shares the draft":
+  tap "nested"
+  expect text "result" == "[Cat][猫]"
+
+test "Reversed helpers keep their arguments":
+  tap "reverse"
+  expect text "result" == "[Cat][猫]"
+
+test "An exclusive choice keeps the other edit":
+  tap "choose"
+  expect text "result" == "[Dog][猫]"
+
+test "Two action props edit the same record":
+  tap "one"
+  expect text "result" == "[Cat][猫]"
+
+test "The other editor reverses the action props":
+  tap "two"
+  expect text "result" == "[Cat][猫]"

@@ -57,6 +57,12 @@ pub(crate) struct Census {
     pub(crate) shell_codec: Option<String>,
     /// A route module hands the loader a continuation after preparing its first view.
     pub(crate) cooperative_boot: bool,
+    /// What the early input and media events of each document of a data split need.
+    pub(crate) cold_documents: BTreeMap<String, crate::control::ColdControls>,
+    /// The documents being projected all keep a log, and whether it has the edits of a choice.
+    pub(crate) shared_log: Option<bool>,
+    /// The documents being projected keep their scripts, although others share modules.
+    pub(crate) own_scripts: bool,
     pub(crate) route_targets: crate::regions::RouteTargets,
     /// The region that emitted each (test, arm function) pair.
     pub(crate) route_selectors: BTreeMap<(String, String), usize>,

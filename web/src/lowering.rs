@@ -345,6 +345,7 @@ struct Lowering {
     used: BTreeMap<usize, usize>,
     // Include depth so reuse cannot bypass the expansion limit.
     pure: HashMap<(u32, usize), Expr>,
+    live: bool,
 }
 
 pub(crate) fn lower(plan: &Plan, code: Code) -> Checked<Body> {
@@ -360,6 +361,15 @@ pub(crate) fn text(plan: &Plan, code: Code) -> Checked<Option<String>> {
 
 pub(crate) fn parameters(plan: &Plan, code: Code, args: &[Expr]) -> Checked<Body> {
     lower_at(plan, code, Some(args), 0, &mut Lowering::default())
+}
+
+/// Lower for the script of a page without a router, which also prints the calls in `live_call`.
+pub(crate) fn live(plan: &Plan, code: Code, args: Option<&[Expr]>) -> Checked<Body> {
+    let mut ctx = Lowering {
+        live: plan.router.is_none(),
+        ..Lowering::default()
+    };
+    lower_at(plan, code, args, 0, &mut ctx)
 }
 
 fn scalar_slot(plan: &Plan, id: u32) -> bool {
@@ -383,6 +393,16 @@ fn callable(f: Stdlib) -> bool {
     (scalar || f.localized()) && matches!(expr::function(f), Disposition::Lowered(_))
 }
 
+/// Calls that `lower` refuses and `live` prints. What `lower` refuses also decides which script
+/// a page gets, so accepting them there would refuse pages that publish.
+fn live_call(f: Stdlib) -> bool {
+    use Stdlib::*;
+    matches!(
+        f,
+        ToLowerCase | ToUpperCase | ReplaceAll | EncodeURIComponent | ToFixed
+    )
+}
+
 pub(crate) fn extended(plan: &Plan, code: Code) -> bool {
     crate::active::walk(plan, vec![code])
         .iter()
@@ -403,7 +423,7 @@ pub(crate) fn extended(plan: &Plan, code: Code) -> bool {
         })
 }
 
-fn known_refusal(plan: &Plan, i: &Instruction) -> Option<String> {
+fn known_refusal(plan: &Plan, i: &Instruction, live: bool) -> Option<String> {
     match i.op {
         Opcode::Number if !i.number.is_finite() => Some("nonfinite literal".into()),
         Opcode::LoadSlot | Opcode::StoreSlot if !scalar_slot(plan, i.args[0] as u32) => {
@@ -411,7 +431,7 @@ fn known_refusal(plan: &Plan, i: &Instruction) -> Option<String> {
         }
         Opcode::Call => {
             let f = Stdlib::from_wire(i.args[0] as u8)?;
-            (!callable(f)).then(|| format!("Call lowering ({f:?})"))
+            (!callable(f) && !(live && live_call(f))).then(|| format!("Call lowering ({f:?})"))
         }
         Opcode::Number
         | Opcode::Str
@@ -441,7 +461,7 @@ pub(crate) fn refusals(plan: &Plan, code: Code, first: String) -> String {
     reasons.extend(
         crate::active::walk(plan, vec![code])
             .iter()
-            .filter_map(|i| known_refusal(plan, i)),
+            .filter_map(|i| known_refusal(plan, i, plan.router.is_none())),
     );
     reasons.into_iter().collect::<Vec<_>>().join("; ")
 }
@@ -532,7 +552,7 @@ fn operands(stack: &mut Args, count: usize) -> Checked<Args> {
     Ok(stack.split_off(start))
 }
 
-fn call(plan: &Plan, f: Stdlib, args: Args) -> Expr {
+fn call(plan: &Plan, f: Stdlib, args: Args, checked: bool) -> Expr {
     // Keep the existing standalone spelling for scalar string conversion.
     if f != Stdlib::ToString {
         let constant = args
@@ -546,7 +566,12 @@ fn call(plan: &Plan, f: Stdlib, args: Args) -> Expr {
             return value;
         }
     }
-    Expr::Function(f, args)
+    let value = Expr::Function(f, args);
+    // $escapeHtml measures its own result. Joining empty text measures the others.
+    if checked && f != Stdlib::EscapeHtml && expr::call_check(f) == expr::CallCheck::StringExtent {
+        return Expr::CheckedConcat(vec![Rc::new(value), Rc::new(Expr::Text(String::new()))]);
+    }
+    value
 }
 
 fn lower_at(
@@ -577,7 +602,7 @@ fn lower_at(
                 next.op == Opcode::Call && next.args[0] == Stdlib::Length as u64
             });
         if !list_length {
-            if let Some(why) = known_refusal(plan, i) {
+            if let Some(why) = known_refusal(plan, i, ctx.live) {
                 return Err(why);
             }
         }
@@ -660,7 +685,7 @@ fn lower_at(
                 let f = Stdlib::from_wire(id as u8).ok_or("unknown standard function")?;
                 let args = operands(&mut frame.stack, f.arity())?;
                 expr::check_format(f, |i| args[i].text())?;
-                call(plan, f, args)
+                call(plan, f, args, checked)
             }
             Opcode::List => Expr::List(operands(&mut frame.stack, id as usize)?),
             Opcode::StoreSlot => {
@@ -693,12 +718,9 @@ fn lower_at(
                 }
             }
         };
-        let stage = match i.op {
-            Opcode::Call => matches!(value, Expr::Function(Stdlib::EscapeHtml, _)),
-            Opcode::Concat => matches!(value, Expr::CheckedConcat(_)),
-            Opcode::Div | Opcode::Rem => true,
-            _ => false,
-        };
+        let stage = matches!(i.op, Opcode::Div | Opcode::Rem)
+            || matches!(value, Expr::CheckedConcat(_))
+            || matches!(value, Expr::Function(Stdlib::EscapeHtml, _));
         if checked && stage {
             let id = temporary(&mut ctx.used, i.pc);
             frame.staging.push(Stage::Value(id, value.clone()));

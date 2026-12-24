@@ -4,7 +4,7 @@ pub(crate) mod events;
 use crate::control_emission::choose;
 use crate::diagnostic::reject_if;
 use crate::events::Template;
-use crate::lowering::{lower, parameters, Expr, Stage};
+use crate::lowering::{live, lower, Expr, Stage};
 use crate::plan::Plan;
 use crate::projection::props::{disposition, Disposition};
 use exact_kernel_style::{NodeType, PropId, PropList};
@@ -337,7 +337,8 @@ impl Active {
         let body = match lower(plan, binding.expr) {
             Ok(body) => body,
             Err(_) if !reads_changing_state(plan, binding.expr) => return Ok(None),
-            Err(why) => return Err(crate::lowering::refusals(plan, binding.expr, why)),
+            Err(_) => live(plan, binding.expr, None)
+                .map_err(|why| crate::lowering::refusals(plan, binding.expr, why))?,
         };
         let mut slots = BTreeSet::new();
         body.value.slots(&mut slots);
@@ -394,7 +395,7 @@ impl Active {
             (0, 0, false) => vec![],
             (1, 1, false) => {
                 let code = plan.arg(handler.args.iter().next().unwrap()).expr;
-                let body = parameters(plan, code, &[]).map_err(|why| {
+                let body = live(plan, code, Some(&[])).map_err(|why| {
                     format!(
                         "an event handler argument: {}",
                         crate::lowering::refusals(plan, code, why)
@@ -446,7 +447,7 @@ impl Active {
             }
             _ => return Err("an event handler beyond one scalar parameter".into()),
         };
-        let body = parameters(plan, action.body, &args).map_err(|why| {
+        let body = live(plan, action.body, Some(&args)).map_err(|why| {
             format!(
                 "an event handler: {}",
                 crate::lowering::refusals(plan, action.body, why)
@@ -463,7 +464,7 @@ impl Active {
                 .enumerate()
                 .filter(|(id, _)| crate::derive::may_need_root_guard(plan, *id))
                 .filter_map(|(id, d)| {
-                    let body = parameters(plan, d.body, &[]).ok()?;
+                    let body = live(plan, d.body, Some(&[])).ok()?;
                     let numeric = numeric(plan, d.ty) && body.value.arithmetic();
                     if !numeric && !body.temporaries {
                         return None;
@@ -571,7 +572,8 @@ impl Active {
         let single = buttons
             .next()
             .map(|((id, _), _)| *id)
-            .filter(|_| cold.press && !cold.reader && !cold.submit && buttons.next().is_none());
+            .filter(|_| cold.press && !cold.reader && !cold.submit && !cold.media)
+            .filter(|_| buttons.next().is_none());
         if single.is_none() {
             js.push_str(&cold.activation());
         }
@@ -625,6 +627,7 @@ impl Active {
                 plan,
                 plan.multiple_handlers(),
                 false,
+                cold.sent(),
             ));
         }
         let mut attribute_writer = "";

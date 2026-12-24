@@ -10,6 +10,9 @@
 -keep class exact.android.ExactFoldBridge {
     public *;
 }
+-keep class exact.android.WindowScheme {
+    public native <methods>;
+}
 -keep class exact.android.ChildOrder
 -keep class exact.android.MaterialBackdrop
 -keep class exact.android.GestureController$StyleSlot

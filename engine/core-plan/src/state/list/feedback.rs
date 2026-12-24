@@ -918,6 +918,7 @@ impl<const DATA: bool, const SELECT: u32> Session<DATA, SELECT> {
             &self.plan,
             state.columns::<SELECT>(),
             self.styles.as_deref(),
+            state.theme.as_ref(),
             region.descriptions,
             &refused_style,
         );

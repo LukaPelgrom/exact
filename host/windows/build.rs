@@ -41,7 +41,7 @@ fn main() {
 fn bake(name: &str, path: &str) -> exact_plan::Plan {
     println!("cargo:rerun-if-changed={path}");
     let source = build_input::require(path, std::fs::read_to_string(path));
-    let plan = build_input::require(path, contract::compile(&source));
+    let plan = build_input::require(path, contract::compile_native(&source));
     let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
     std::fs::write(out.join(format!("{name}.plan")), plan.encode()).expect("write plan");
     plan

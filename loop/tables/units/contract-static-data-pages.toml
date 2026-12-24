@@ -10,6 +10,7 @@ package = "contract"
 paths = [
   "apps/caltrain/watch.contract",
   "apps/web-fixture/data/app.contract",
+  "apps/web-fixture/turn/draft/app.contract",
   "canvas/types.d.ts",
   "contract/corpus",
   "contract/lib",

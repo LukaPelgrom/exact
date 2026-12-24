@@ -1060,6 +1060,7 @@ fn prepare_inner(
         mut region_scripts,
         long_list_hints,
         tx_docs,
+        colds,
     } = out;
     census.css_sheet.finalize_files(
         &document_files,
@@ -1068,6 +1069,16 @@ fn prepare_inner(
         &mut activations,
         &mut census.boots,
     );
+    census.cold_documents = colds;
+    route_documents::project_again(
+        &shared,
+        &plan,
+        census,
+        snapshot.as_ref(),
+        without_drawing.as_ref(),
+        &mut files,
+        &mut activations,
+    )?;
     if cache_session && census.shell_codec.is_none() {
         census.data_regions = false;
         output::cache_session(&mut files, &activations);

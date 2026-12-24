@@ -87,6 +87,14 @@ pub(crate) fn in_forest(
     }
 }
 
+/// A computed border also needs the authored edge ordinal to select its reader.
+pub(crate) fn computed_field(ordinal: u16, field: Field) -> Field {
+    match field {
+        Field::Style(p, written) => Field::border(ordinal, p, written).unwrap_or(field),
+        _ => field,
+    }
+}
+
 fn unread<const ROWS: u32>(b: &exact_plan::BindingsRow) -> bool {
     ROWS & crate::UNREAD_ROWS != 0
         && b.kind == exact_plan::BindingKind::Style
@@ -143,7 +151,7 @@ fn classify_binding<const LISTS: bool, const ROWS: u32>(
                     {
                         return Err("regions.style-binding.computed");
                     }
-                    f = Field::border(b.id, property, b.written).unwrap_or(f);
+                    f = computed_field(b.id, f);
                 }
             }
             Ok(Some(f))

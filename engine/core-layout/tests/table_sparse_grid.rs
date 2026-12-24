@@ -1074,3 +1074,84 @@ fn a_table_whose_parts_change_their_display_matches_a_fresh_one() {
         assert_eq!(rects(&session, &slots), rects(&fresh, &new), "turn {turn}");
     }
 }
+
+#[test]
+fn caption_percentages_follow_the_used_columns_after_an_edit() {
+    use StylePropId as P;
+    let (mut session, ids) = mounted(&[
+        (None, LayoutKind::Table, &[px(P::WIDTH, 80)], 1),
+        (Some(0), LayoutKind::TableCaption, &[px(P::HEIGHT, 20)], 1),
+        (Some(0), LayoutKind::TableRow, &[], 1),
+        (
+            Some(2),
+            LayoutKind::TableCell,
+            &[
+                px(P::WIDTH, 150),
+                rule(P::BOX_SIZING, StyleValue::Keyword(1)),
+            ],
+            1,
+        ),
+    ]);
+    let pad = StyleValue::Calc(CalcExpr {
+        length: 6 * 64,
+        basis_points: 1000,
+    });
+    let percent = StyleValue::Percent;
+    let length = |v| StyleValue::Length(v * 64);
+    // The cell can shrink to 76 px until its minimum forces the table wider.
+    for (item, prop, value, width, x, y) in [
+        (1, P::MARGIN_LEFT, percent(5000), 80, 40, 0),
+        (3, P::MIN_WIDTH, length(150), 154, 77, 0),
+        (0, P::PAD_LEFT, pad, 200, 100, 0),
+        (0, P::PAD_TOP, percent(500), 200, 100, 0),
+        (1, P::MARGIN_TOP, percent(1000), 200, 100, 20),
+        (1, P::MARGIN_LEFT, length(0), 200, 0, 20),
+        (1, P::MARGIN_LEFT, percent(5000), 200, 100, 20),
+        (3, P::MIN_WIDTH, length(0), 80, 40, 8),
+    ] {
+        session
+            .turn(|t| t.set_style_value(ids[item], prop, Some(StyleOperand::Value(value))))
+            .unwrap();
+        let frames = rects(&session, &ids);
+        let caption = frames[1];
+        assert_eq!(
+            [
+                frames[0].width,
+                caption.x,
+                caption.y,
+                caption.width,
+                caption.height
+            ],
+            [width, x, y, width - x, 20].map(|v| v * 64),
+            "{prop:?}"
+        );
+    }
+}
+
+#[test]
+fn a_caption_alone_sets_the_minimum_width_before_its_percentage_margin() {
+    use StylePropId as P;
+    let (mut session, ids) = mounted(&[
+        (
+            None,
+            LayoutKind::Table,
+            &[px(P::PAD_LEFT, 16), px(P::PAD_RIGHT, 5)],
+            1,
+        ),
+        (
+            Some(0),
+            LayoutKind::TableCaption,
+            &[px(P::WIDTH, 125), px(P::HEIGHT, 20)],
+            1,
+        ),
+    ]);
+    for margin in [5000, -5000, 10000] {
+        let value = StyleOperand::Value(StyleValue::Percent(margin));
+        session
+            .turn(|t| t.set_style_value(ids[1], P::MARGIN_LEFT, Some(value)))
+            .unwrap();
+        let frames = rects(&session, &ids);
+        assert_eq!(frames[0].width, 125 * 64);
+        assert_eq!(frames[1].x, 125 * 64 * margin / 10000);
+    }
+}

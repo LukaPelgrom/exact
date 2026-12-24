@@ -1,22 +1,27 @@
 //! Pay-for-use HTML `<video>` / `<audio>` playback and gallery/route transition support.
 //! Emits zero bytes on plans with no `NodeType::Video` nodes (`P9`, `P12`).
-use crate::events::Template;
+use crate::control_emission::{choose, optional, pick};
+use crate::events::{Carried, Lowered, Template};
 use crate::{
+    census::Census,
+    control::ColdControls,
     expr::{lower, Scope},
-    plan::Plan,
+    plan::{first_prop, Plan},
     projection::props,
 };
-use exact_kernel_style::{NodeType, PropId};
+use exact_kernel_style::{NodeType, PropId, PropList};
 use exact_plan::{BindingKind, EventKind, NodesRow};
+use std::collections::BTreeSet;
 
 #[derive(Clone, Default)]
 pub(crate) struct Media {
     pub(crate) enabled: bool,
+    pub(crate) recorded: Recorded,
     picture_events: bool,
 }
 
 impl Media {
-    pub(crate) fn init(plan: &mut Plan, census: &mut crate::census::Census) {
+    pub(crate) fn init(plan: &mut Plan, census: &mut Census) {
         let mut media = Self::default();
         for (site, node) in plan.view_nodes() {
             media.enabled |= node.node_type == NodeType::Video as u8;
@@ -113,19 +118,279 @@ pub(crate) fn row_field(plan: &Plan, node: &NodesRow, scope: &Scope) -> Result<S
     Ok(format!(",media:{{{}}}", entries.join(",")))
 }
 
-/// Inline media controller runtime emitted only when `plan.facts.media.enabled()`.
-pub(crate) fn runtime(plan: &Plan) -> String {
+/// The media events that a document's own nodes hear, and what their recorder carries for them.
+#[derive(Default)]
+pub(crate) struct Early {
+    pub(crate) kinds: BTreeSet<&'static str>,
+    pub(crate) needs: Needs,
+    /// A managed frame has an action, whose event only a script in a module can miss.
+    frames: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub(crate) struct Needs {
+    /// A command can undo a later play or pause.
+    playback: bool,
+    /// Such an element can start without anyone's choice, and the page can stop it.
+    autoplay: bool,
+    /// A command can undo a later seek.
+    times: bool,
+    /// An element can take another source.
+    pub(crate) sources: bool,
+    pub(crate) recorded: Recorded,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub(crate) struct Recorded {
+    time: bool,
+    duration: bool,
+    error: bool,
+}
+
+impl Recorded {
+    pub(crate) fn player_event(self, mut row: Lowered) -> Lowered {
+        row.carried = match row.dom {
+            "timeupdate" if self.time => {
+                Carried::Fixed(&["(v=>Number.isFinite(v)?v:0)((e._media??e.target)?.currentTime)"])
+            }
+            "durationchange" if self.duration => {
+                Carried::Fixed(&["(v=>Number.isFinite(v)?v:0)((e._media??e.target)?.duration)"])
+            }
+            "error" if self.error => {
+                Carried::Fixed(&["e.message??e.mediaError??mediaErrorCode(e._media??e.target)"])
+            }
+            _ => row.carried,
+        };
+        row
+    }
+}
+
+impl Needs {
+    /// An element gets commands, which leave what a person chose later. The recorder counts
+    /// those choices for the load they are of.
+    fn commands(&self) -> bool {
+        self.playback || self.times
+    }
+
+    fn loads(&self) -> bool {
+        self.commands() && self.sources
+    }
+}
+
+impl Early {
+    /// `props` are what the document prints for the element.
+    pub(crate) fn hear(&mut self, plan: &Plan, node: &NodesRow, props: &PropList, census: &Census) {
+        let heard = crate::active::events::media(plan, node);
+        // A module of its own fills a managed frame, after an inline script has run.
+        let frame = !heard.is_empty() && crate::preview::managed(plan, node);
+        self.frames |= frame;
+        let silent = heard.is_empty();
+        if silent && node.node_type != NodeType::Video as u8
+            || frame && (census.own_scripts || !census.data_regions)
+        {
+            return;
+        }
+        let changes = |prop| {
+            first_prop(plan, node, prop)
+                .is_some_and(|row| !crate::bindings::settled(plan, row.expr, node.arm))
+        };
+        let sources = changes(PropId::Src) || changes(PropId::ImageSource);
+        let paused = first_prop(plan, node, PropId::Paused).is_some();
+        let needs = &mut self.needs;
+        needs.autoplay |= props.bool(PropId::Autoplay) == Some(true)
+            && (props.bool(PropId::Paused) == Some(true) || changes(PropId::Paused));
+        // A metadata or image action can control a player with no actions of its own.
+        let times = changes(PropId::CurrentTime);
+        needs.sources |= sources && (!silent || paused || times);
+        if node.node_type == NodeType::Video as u8 {
+            needs.recorded.time |= heard.contains(&"timeupdate");
+            needs.recorded.duration |= heard.contains(&"durationchange");
+            needs.recorded.error |= heard.contains(&"error");
+        }
+        needs.times |= times;
+        needs.playback |= paused;
+        self.kinds.extend(heard);
+    }
+}
+
+/// The boot of a data split keeps an event that follows a press it holds.
+pub(crate) const HELD: &str = "r._boot?.(send)||";
+/// A submit that follows one also waits, and the browser then sends it again.
+pub(crate) const HELD_SUBMIT: &str = "r._boot?.(()=>n.form?.requestSubmit())||";
+
+/// Sends the events of a page that logs no press, after the elements have their listeners. The
+/// first listener schedules it for all of them.
+const SEND: &str = "if(r._media&&!r._media.due){r._media.due=1;queueMicrotask(()=>{const early=r._media;r._media=null;for(const [,send] of early)send();});}";
+
+/// Whether to keep each marked part of a script, whose documents can record media events. The
+/// runtime module of a data split sends what no log delivers; an `inline` script does it itself.
+pub(crate) fn parts(records: bool, inline: bool, sources: bool) -> [(&'static str, bool); 3] {
+    [
+        ("media.log", records),
+        ("media.send", records && inline),
+        ("media.sources", sources),
+    ]
+}
+
+// Native controls can hide the pointer event. A key sent to another field also
+// activates the document, even while the pointer rests over the player.
+fn user_start(element: &str) -> String {
+    format!("navigator.userActivation?.isActive&&({element}.matches(':focus-within')||document.activeElement===document.body&&{element}.matches(':hover'))")
+}
+
+impl ColdControls {
+    /// Takes what the script needs for the media events in `early`. In a module, the script has
+    /// the parts of every document between marks, so that all documents write the same one.
+    pub(crate) fn hear(&mut self, plan: &Plan, early: &mut Early, census: &Census) {
+        // An embedding module writes the markup and attaches the actions in one task.
+        if census.embed.is_some() {
+            *early = Early::default();
+        }
+
+        let hears = |node: &NodesRow| !crate::active::events::media(plan, node).is_empty();
+        self.shared = census.data_regions
+            && plan.facts.cold_region.is_none()
+            && plan.view_nodes().any(|(_, node)| hears(&node));
+        self.media = !early.kinds.is_empty();
+        self.media_log = self.media || census.shared_log.is_some();
+        self.choice_reader |= census.shared_log.unwrap_or_default();
+        self.early = pick(self.media, early.needs);
+        self.frames = early.frames;
+    }
+
+    fn part(self, name: &str, text: &str) -> String {
+        if self.shared {
+            format!("/*{name}{{*/{text}/*}}{name}*/")
+        } else {
+            pick(self.media, text).into()
+        }
+    }
+
+    /// A part of the script that delivers the log.
+    pub(crate) fn logged(self, text: &str) -> String {
+        self.part("media.log", text)
+    }
+
+    /// Finish recording after the listeners attach. A page without an input log also replays here.
+    pub(crate) fn sent(self) -> String {
+        let mut send = optional(!self.actions(), || self.part("media.send", SEND));
+        // Source changes still matter during replay, including the last held press.
+        if self.shared || self.early.sources {
+            send += &self.part("media.sources", "if(r._sources){const observer=r._sources;r._sources=null;queueMicrotask(()=>observer.disconnect());}");
+        }
+        send
+    }
+
+    /// The listeners that keep the document's media events, in `early`, for the script.
+    /// `module` says that the actions come in modules.
+    pub(crate) fn recorder(self, early: &Early, module: bool) -> String {
+        let (kinds, early) = (&early.kinds, early.needs);
+        // An event keeps the values it carried. Where an action can change a source, or
+        // change it away and back, it counts while its element keeps the load that sent it.
+        let read = [
+            ("timeupdate", "currentTime"),
+            ("durationchange", "duration"),
+            ("error", "error"),
+        ]
+        .into_iter()
+        .filter_map(|(kind, value)| kinds.contains(kind).then_some(value));
+        let values = crate::resource::comma(read);
+        let (read, values) = if values.is_empty() {
+            Default::default()
+        } else {
+            (
+                format!(",{{{values}}}=n"),
+                format!("e._media={{{values}}};"),
+            )
+        };
+        // A command from before a choice that a person made would undo it, so the choices that
+        // wait in the log are counted. A first `play` can come from `autoplay`, unless a person
+        // just used the player after the browser blocked the automatic start.
+        // Before the script, `_early` tells whether the element stopped. While an event is sent,
+        // it is what that event tells.
+        let mut types = kinds.clone();
+        let (mut choice, mut chosen) = Default::default();
+        if early.commands() {
+            let manual = optional(early.autoplay, || {
+                format!("&&(!n.autoplay||n._early!==undefined||{})", user_start("n"))
+            });
+            let plays = format!("halted||type==='play'{manual}?'plays':");
+            types.extend(["pause", "play"].into_iter().filter(|_| early.playback));
+            types.extend(early.times.then_some("seeking"));
+            choice = format!(
+                "{}const choice={}{}0;if(choice)load[choice]=(load[choice]|0)+1;{}",
+                pick(
+                    early.playback,
+                    "const halted={play:false,playing:false,pause:true,ended:true}[type];"
+                ),
+                pick(early.times, "type==='seeking'?'moves':"),
+                pick(early.playback, plays.as_str()),
+                pick(early.playback, "if(halted!==undefined)n._early=halted;"),
+            );
+            chosen = "if(choice)load[choice]--;";
+        }
+        // A seek can supersede an earlier command even without a timeupdate action.
+        let time_event = early.times && kinds.contains("timeupdate");
+        let undone = pick(
+            early.playback,
+            "&&(halted!==false||load.stop!==(load.plays|0))",
+        )
+        .to_owned()
+            + pick(
+                time_event,
+                "&&(type!=='timeupdate'||load.moves||!n.seeking)",
+            );
+        let load = match (early.commands(), early.sources) {
+            (true, true) => ",load=n._load??={src:n.getAttribute('src')}",
+            (true, false) => ",load=n._load??={}",
+            (false, sources) => pick(sources, ",load=n._load"),
+        };
+        let hold = match (early.playback, time_event) {
+            (true, true) => "n._early=halted??currentTime;",
+            (true, false) => "n._early=halted;",
+            (false, times) => pick(times, "n._early=currentTime;"),
+        };
+        let sample = pick(self.edits(), "log.sample();");
+        let push = pick(module, HELD).to_owned() + "log.push([n,send]);";
+        let source = include_str!("control/early-media.js");
+        crate::routes::select_template(source, "control.sources", early.sources)
+            .replace("/*control.types*/", &format!("{:?}", Vec::from_iter(types)))
+            .replace("/*control.log*/", choose(self.actions(), "_log", "_media"))
+            .replace("/*control.read*/", &read)
+            .replace("/*control.values*/", &values)
+            .replace("/*control.load*/", load)
+            .replace("/*control.choice*/", &choice)
+            .replace("/*control.chosen*/", chosen)
+            .replace("/*control.undone*/", &undone)
+            .replace("/*control.hold*/", hold)
+            .replace(
+                "/*control.free*/",
+                pick(!hold.is_empty(), "n._early=undefined;"),
+            )
+            .replace("/*control.sample*/", sample)
+            .replace("/*control.push*/", &push)
+    }
+}
+
+/// Inline media controller runtime emitted only when `plan.facts.media.enabled()`, with what the
+/// document's early events need.
+pub(crate) fn runtime(plan: &Plan, cold: ColdControls) -> String {
     if !plan.facts.media.enabled() {
         return String::new();
     }
+    let early = cold.early;
     let commands = crate::commands::selected(plan).picture;
     let picture = commands || plan.facts.media.picture_events;
+    // The part for early events contains parts for pictures and for `autoplay`, so choose
+    // those first.
     let source = crate::routes::select_template(include_str!("media.js"), "picture", picture);
-    crate::events::compact_script(&crate::routes::select_template(
-        &source,
-        "picture-command",
-        commands,
-    ))
+    let source = crate::routes::select_template(&source, "picture-command", commands);
+    let source = crate::routes::select_template(&source, "media.auto", early.autoplay)
+        .replace("/*media.user-start*/", &user_start("el"));
+    let source = crate::routes::select_template(&source, "media.early", early.playback);
+    let source = crate::routes::select_template(&source, "media.times", early.times);
+    let source = crate::routes::select_template(&source, "media.loads", early.loads());
+    crate::events::compact_script(&source)
 }
 
 /// Wire `pagehide` teardown into the transactional runtime when media is active.

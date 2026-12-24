@@ -1370,51 +1370,72 @@ source rows(page: number, tick: number) as shape Row[]:
 component App:
   state page = 1
   state tick = 0
-  resource list = rows(page) with tick as shape Row[] else empty()
-  action again:
-    refresh list
+  resource cards = rows(page) with tick as shape Row[] else empty()
+  action retry:
+    refresh cards
   action later:
     tick = tick + 1
   action next:
     page = page + 1
   view:
     column:
-      text (current(list) ? "CURRENT" : "STALE") testId="status"
+      text (current(cards) ? "CURRENT" : "STALE") testId="status"
+      text (failed(cards) ? "FAILED" : "OK") testId="failed"
+      text (match failure(cards) { case some(e) => e.code, case none => "" }) testId="cause"
       column testId="rows":
-        for item in list key=item.id
+        for item in cards key=item.id
           text item.title
 "#,
     );
     assert!(crate::delivers(&plan));
-    let mut s = boot_plan(&plan, LINKED, DELIVERING);
-    let check = |s: &Session, current| {
+    let fetches = exact_core_fetch::listing(exact_core_fetch::FAILURE_RECORDS, linked);
+    let mut s = boot_plan(&plan, fetches, DELIVERING);
+    let check = |s: &Session, current, code: &str| {
         assert_eq!(s.is_resource_current(0), current);
-        let node = s.reader().get(s.target("status").unwrap()).unwrap();
+        let text = |id| s.reader().get(s.target(id).unwrap()).unwrap().text;
+        assert_eq!(text("status"), if current { "CURRENT" } else { "STALE" });
+        assert_eq!(text("cause"), code);
         assert_eq!(
-            node.text.try_string().unwrap(),
-            if current { "CURRENT" } else { "STALE" }
+            text("failed"),
+            if code.is_empty() { "OK" } else { "FAILED" }
         );
     };
-    check(&s, false);
-    assert!(land(&mut s, &body(&base(3))).taken);
-    check(&s, true);
+    check(&s, false, "");
+    let cards = base(12);
+    let reply = body(&cards);
+    let expected = titles(&cards);
+    assert!(land(&mut s, &reply).taken);
+    check(&s, true, "");
 
-    // Both refresh and a new context ask again for the same page.
-    for action in [0, 1] {
+    let fail = |s: &mut Session, action| {
         s.action(ActionsId(action), &[]).unwrap();
-        shown(&mut s);
-        check(&s, true);
+        shown(s);
+        check(s, true, "");
         let cap = s.take_http().pop().unwrap().capability;
         s.deliver_answer_unlanded(
             cap,
-            Err(exact_core_data::Failure::new("http", "500", "")),
+            Err(exact_core_data::Failure::new("error", "HTTP 503", "BUSY")),
             None,
         )
         .unwrap();
-        shown(&mut s);
-        check(&s, true);
-    }
+        shown(s);
+        check(s, true, "BUSY");
+        assert_eq!(texts(s), expected);
+    };
+    fail(&mut s, 0);
+    s.action(ActionsId(0), &[]).unwrap();
+    shown(&mut s);
+    check(&s, true, "");
+    let cap = s.take_http().pop().unwrap().capability;
+    let answer = s.decode_http(cap, &reply).unwrap();
+    s.settle_answer(cap, Some(answer)).unwrap();
+    shown(&mut s);
+    check(&s, true, "");
+    assert_eq!(texts(&s), expected);
+
+    fail(&mut s, 1);
     s.action(ActionsId(2), &[]).unwrap();
     shown(&mut s);
-    check(&s, false);
+    check(&s, false, "");
+    assert_eq!(texts(&s), expected);
 }

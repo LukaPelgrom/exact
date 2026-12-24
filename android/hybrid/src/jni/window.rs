@@ -6,10 +6,10 @@ use super::{
     call_void_method_a, clear_exception, create_jni, delete_global_ref, delete_local_ref, env_fn,
     get_method_id, get_object_class, new_global_ref, new_string_array, read_jstring, safe_area,
     try_read_jstring, JBoolean, JByteArray, JClass, JFloat, JInt, JLong, JMethodId, JNIEnv,
-    JObject, JObjectArray, JString, JWindowFont, JavaVM, ScopedEnv, FN_GET_JAVA_VM, JNI_OK,
+    JObject, JObjectArray, JString, JWindowFont, JavaVM, ScopedEnv, WindowArgs, FN_GET_JAVA_VM,
+    JNI_OK,
 };
 use crate::Session;
-use exact_engine_api::{SafeAreaInsets, Viewport};
 use std::ptr;
 
 struct JniCallback {
@@ -245,14 +245,7 @@ pub(super) unsafe fn create_in_app_with_kept_and_ibc_inner(
     rooted: JBoolean,
     initial_url: JString,
     saved_nav: JByteArray,
-    kept_bytes: JByteArray,
-    ibc_bytes: Option<JByteArray>,
-    #[cfg(exact_wall_clock)] wall_clock: Option<crate::WallClockSample>,
-    width: JFloat,
-    height: JFloat,
-    font: JWindowFont,
-    insets: SafeAreaInsets,
-    measurer: JObject,
+    window: WindowArgs,
     wake_obj: JObject,
 ) -> JLong {
     if app_handle == 0 {
@@ -273,31 +266,21 @@ pub(super) unsafe fn create_in_app_with_kept_and_ibc_inner(
     let Some(nav) = read_byte_array(env, saved_nav) else {
         return 0;
     };
-    let Some(kept) = read_byte_array(env, kept_bytes) else {
+    let Some(kept) = read_byte_array(env, window.kept) else {
         return 0;
     };
-    let Some((inputs, font, measure)) = super::boot_inputs(env, &kept, ibc_bytes, font, measurer)
-    else {
+    let insets = window.insets;
+    let Some((inputs, viewport, measure)) = window.read(env, &kept) else {
         return 0;
-    };
-    #[cfg(exact_wall_clock)]
-    let inputs = crate::BootInputs {
-        wall_clock,
-        ..inputs
     };
     let wake_box = JniCallback::new(env, wake_obj, b"onAuthFenceWake\0", b"()V\0");
-    let viewport = Viewport {
-        width,
-        height,
-        font,
-    };
     let wake_fn = move || {
         if let Some(ref w) = wake_box {
             w.wake();
         }
     };
     #[cfg(all(feature = "tier2-text", exact_tier2_text))]
-    let vm = measure.vm;
+    let (vm, measurer) = (measure.vm, measure.measurer);
     let booted = Session::new_in_app_with_hook(
         app,
         session_id as u64,

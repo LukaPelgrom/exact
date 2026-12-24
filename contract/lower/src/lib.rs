@@ -153,6 +153,7 @@ pub use native_typed::{DeclaredView, EVENT_MARKER};
 pub use selection::{AttributeArms, Selection};
 pub use sites::{ButtonSite, CaptureSites, Declared, NodeSite, Origin, Sites, Written};
 pub use states::PRESS_OPACITY_TO;
+pub use stmts::merge_updates;
 pub use swipe_rows::expand_row_deletes;
 pub use theme::{lint_folding, native_palette, vocab as forma_vocab};
 

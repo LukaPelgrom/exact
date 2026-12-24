@@ -186,15 +186,59 @@ fn seeded_development_publication() {
 }
 
 #[test]
+fn windows_hello_build_output_is_ignored() {
+    let status = std::process::Command::new("git")
+        .current_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/../apps/hello"))
+        .args(["check-ignore", "--no-index", "--quiet"])
+        .arg(Path::new(windows::DEFAULT_OUT).join("Hello.exe"))
+        .status()
+        .unwrap();
+    assert!(
+        status.success(),
+        "the default Hello.exe would appear in git status"
+    );
+}
+
+fn windows_hello() -> (tempfile::TempDir, PathBuf) {
+    let root = tempfile::tempdir().unwrap();
+    let app = root.path().join("apps/hello");
+    let host = root.path().join("host/windows");
+    std::fs::create_dir_all(&host).unwrap();
+    std::fs::create_dir_all(&app).unwrap();
+    std::fs::write(host.join("hello.rs"), "").unwrap();
+    std::fs::write(
+        app.join("app.json"),
+        include_str!("../../../../apps/hello/app.json"),
+    )
+    .unwrap();
+    (root, app)
+}
+
+#[test]
 fn seeded_windows_publication_keeps_the_last_verified_app() {
-    let dir = tempfile::tempdir().unwrap();
-    let out = dir.path();
+    let (root, app) = windows_hello();
+    let source = app.join("app.contract");
+    let hello = include_str!("../../../../apps/hello/app.contract");
+    std::fs::write(&source, hello).unwrap();
+    let current = windows::input(root.path(), &app).unwrap();
+    let out = app.join("out");
     let exe = out.join("Hello.exe");
-    let publish =
-        |bytes: &[u8], admitted: &[u8]| windows::publish_exe(out, bytes, b"current", admitted);
+    std::fs::create_dir(&out).unwrap();
     std::fs::write(&exe, b"previous").unwrap();
-    assert!(publish(b"candidate", b"stale").is_err());
+    let publish = |admitted: &[u8]| {
+        windows::publish_exe(root.path(), &app, &out, b"candidate", &current, admitted)
+    };
+    assert!(publish(b"stale").is_err());
     assert_eq!(std::fs::read(&exe).unwrap(), b"previous");
+
+    std::fs::write(&source, hello.replace("Hello world", "Changed")).unwrap();
+    let error = publish(&current).err().expect("edited source");
+    assert!(
+        error.to_string().contains("app.contract changed"),
+        "{error}"
+    );
+    assert_eq!(std::fs::read(&exe).unwrap(), b"previous");
+    std::fs::write(&source, hello).unwrap();
     #[cfg(windows)]
     {
         use std::os::windows::fs::OpenOptionsExt;
@@ -203,11 +247,11 @@ fn seeded_windows_publication_keeps_the_last_verified_app() {
             .share_mode(1)
             .open(&exe)
             .unwrap();
-        assert!(publish(b"candidate", b"current").is_err());
+        assert!(publish(&current).is_err());
         drop(held);
         assert_eq!(std::fs::read(&exe).unwrap(), b"previous");
     }
-    let artifact = publish(b"candidate", b"current").unwrap();
+    let artifact = publish(&current).unwrap();
     assert_eq!(artifact.revision, exact_toolchain::digest(b"candidate"));
     assert_eq!(std::fs::read(&exe).unwrap(), b"candidate");
     assert_eq!(out.read_dir().unwrap().count(), 1);
@@ -215,16 +259,10 @@ fn seeded_windows_publication_keeps_the_last_verified_app() {
 
 #[test]
 fn seeded_windows_inputs_reject_another_app_and_unsupported_resources() {
-    let root = tempfile::tempdir().unwrap();
-    let app = root.path().join("apps/hello");
-    let host = root.path().join("host/windows");
-    std::fs::create_dir_all(&host).unwrap();
-    std::fs::create_dir_all(&app).unwrap();
-    std::fs::write(host.join("hello.rs"), "").unwrap();
+    let (root, app) = windows_hello();
     let input = |path: &Path| windows::input(root.path(), path);
     assert!(input(root.path()).is_err());
     let manifest = include_str!("../../../../apps/hello/app.json");
-    std::fs::write(app.join("app.json"), manifest).unwrap();
     let source = app.join("app.contract");
     std::fs::write(&source, "invalid").unwrap();
     assert!(input(&app).unwrap_err().contains("app.contract:"));
@@ -232,6 +270,15 @@ fn seeded_windows_inputs_reject_another_app_and_unsupported_resources() {
     std::fs::write(&source, clicks).unwrap();
     contract::compile(clicks).unwrap();
     assert!(input(&app).unwrap_err().contains("mouse-detail-target"));
+    let themed = r#"theme:
+  brand="oklch(0 0 0)"
+component Hello:
+  view:
+    text "Hello world" color="brand"
+"#;
+    std::fs::write(&source, themed).unwrap();
+    let plan = exact_plan::Plan::decode(&input(&app).unwrap()).unwrap();
+    assert_eq!(plan.str(plan.theme[0].value), "#000000ff");
     std::fs::write(source, include_str!("../../../../apps/hello/app.contract")).unwrap();
     assert!(!input(&app).unwrap().is_empty());
     let mut store: serde_json::Value = serde_json::from_str(manifest).unwrap();

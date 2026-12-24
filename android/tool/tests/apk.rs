@@ -1069,3 +1069,69 @@ fn refuses_checkout_output_before_sdk_lookup_or_creation() {
     }
     assert!(!link.join("new-output").exists());
 }
+
+#[test]
+fn viewport_scheme_selection_matches_the_plan_and_the_packaged_bridge() {
+    let tmp = tempfile::tempdir().unwrap();
+    let app = tmp.path();
+    fs::write(app.join("app.json"), "{}").unwrap();
+    for (field, ty, reads) in [
+        ("safeAreaTop", "number", false),
+        ("prefersColorScheme", "string", true),
+    ] {
+        let plan = contract::compile(&format!(
+            "type Media = {{ {field}: {ty} }}\ncomponent App:\n  resource vp = exactViewport() as shape Media\n  view:\n    text `${{vp.{field}}}`\n"
+        )).unwrap();
+        fs::write(app.join("app.plan"), plan.encode()).unwrap();
+        let result = std::process::Command::new(env!("CARGO_BIN_EXE_exact-android-tool"))
+            .current_dir(app)
+            .args(["stage-native-views", "app.plan", ".", "providers"])
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        let flag = format!("viewport_scheme={}", u8::from(reads));
+        assert!(String::from_utf8(result.stdout)
+            .unwrap()
+            .lines()
+            .any(|s| s == flag));
+        let host = windows_host::Features::for_plan(&plan);
+        let kotlin =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../hybrid/app/src/main/java/exact/android");
+        let sources = host.kotlin_sources(&kotlin, app).unwrap();
+        assert_eq!(
+            sources.contains(&kotlin.join("scheme/WindowScheme.kt")),
+            reads
+        );
+        assert_eq!(
+            sources.contains(&kotlin.join("WindowSchemeStub.kt")),
+            !reads
+        );
+        assert_eq!(host.jni_map().contains("WindowScheme_setDark"), reads);
+        for mask in 0..8 {
+            let reload = mask & 4 != 0;
+            let mut exports = String::new();
+            if reload {
+                exports.push_str("EXACT_RELOADABLE R\n");
+            }
+            if mask & 2 != 0 {
+                exports.push_str("Java_exact_android_WindowScheme_setDark T\n");
+            }
+            let dex = (mask & 1 != 0)
+                .then(|| "exact.android.WindowScheme".to_string())
+                .into_iter()
+                .collect();
+            let expected = if reads || reload { 3 } else { 0 };
+            assert_eq!(
+                plan::check_scene_wire(&plan, &dex, &exports).is_ok(),
+                mask & 3 == expected,
+                "{field} {mask}"
+            );
+        }
+        let stub = ["exact.android.WindowSchemeStubKt".to_owned()].into();
+        assert!(plan::check_scene_wire(&plan, &stub, "").is_err());
+    }
+}

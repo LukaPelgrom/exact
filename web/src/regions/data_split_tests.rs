@@ -7,6 +7,9 @@ use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
+#[path = "data_split_media_tests.rs"]
+mod media;
+
 const NOTES: &str = "apps/notes";
 const ROUTED: &str = "apps/web-fixture/routes";
 const READ: &str = "web/tests/route-loading/read-routes";
@@ -28,13 +31,13 @@ fn only_a_moved_view_needs_the_arrival_guard() {
     let label = format!("const label={hook:?};");
     let source = format!("{label}{hook}()=>0;");
     for moved in [false, true] {
-        let read = super::select_waits(&source, moved).unwrap();
+        let read = super::select_parts(&source, moved, &[]).unwrap();
         let prefix = if moved { "turn.receive=" } else { "" };
         assert_eq!(read, format!("{label}{prefix}()=>0;"));
     }
     let broken = source.replace("/*}split-blur*/", "");
     assert_eq!(
-        super::select_waits(&broken, false).unwrap_err(),
+        super::select_parts(&broken, false, &[]).unwrap_err(),
         "Missing end of split-blur"
     );
 }
@@ -45,10 +48,10 @@ fn field_retries_survive_only_in_the_shared_runtime_of_a_moved_view() {
     let body = format!("function turn(){{{entry}}}");
     let plain = crate::routes::split_hooks(&body, false);
     let deferred = crate::routes::split_hooks(&body, true);
-    let inline = super::select_waits(&deferred, false).unwrap();
+    let inline = super::select_parts(&deferred, false, &[]).unwrap();
     assert_eq!(inline, plain);
     assert!(!inline.contains("routeBlur.pending"));
-    let moved = super::select_waits(&deferred, true).unwrap();
+    let moved = super::select_parts(&deferred, true, &[]).unwrap();
     assert!(moved.contains("routeBlur.pending"));
     assert!(moved.contains("routeBlur.steps.push"));
     for source in [inline, moved] {
@@ -352,7 +355,14 @@ fn site(temp: &tempfile::TempDir) -> PathBuf {
 fn boot_samples_only_opening_field_types() {
     let boot = |markup| {
         let drawings = super::Pressed::default();
-        super::boot("runtime", &[("home", "home")], false, drawings, markup)
+        super::boot(
+            "runtime",
+            &[("home", "home")],
+            false,
+            drawings,
+            Default::default(),
+            markup,
+        )
     };
     assert!(!boot(b"<p>text</p>").contains("querySelectorAll"));
     assert!(boot(b"<input><input>").contains("querySelectorAll('input:not([type=file])')"));

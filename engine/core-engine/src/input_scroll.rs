@@ -20,6 +20,55 @@ impl<const DATA: bool, const EDITS: bool, const ROUTES: bool, const SELECT: u32>
 where
     Self: DataPath,
 {
+    /// Read the retained host offset after a refused scroll without sending another input.
+    #[cfg(debug_assertions)]
+    #[doc(hidden)]
+    pub fn probe_window_position(&self, node: u32) -> Option<ScrollPosition> {
+        let (session, id) = self.mounted_node(node)?;
+        let (offset, maximum) = session.observed_window_position(id)?;
+        Some(ScrollPosition { offset, maximum })
+    }
+
+    /// A desktop host with no pending input can move a buffered list in place.
+    #[cfg(not(exact_core_no_std))]
+    pub fn move_quiet_window(&mut self, node: u32, offset: f64) -> bool {
+        if const { SELECT & WINDOWS == 0 } {
+            return false;
+        }
+        let Some((session, id)) = self.mounted_node(node) else {
+            return false;
+        };
+        let within = |(_, max)| (0.0..=max).contains(&offset);
+        if self.covers(id, node) || !session.window_position(id).is_some_and(within) {
+            return false;
+        }
+        let moved = self.session.as_mut().unwrap().move_quiet_window(id, offset);
+        if moved {
+            self.view.forget_frames();
+        }
+        moved
+    }
+
+    /// Safe scroll-offset interval over which active drag/deceleration frames
+    /// need not wake the engine.
+    pub fn scroll_quiet_interval(&self, node: u32) -> Option<(f64, f64)> {
+        let (session, id) = self.mounted_node(node)?;
+        let (kind, _) = self.view.sites.site(session.core(), id)?;
+        if kind != Kind::Scroll || session.handler(id, EventKind::Scroll).is_some() {
+            return None;
+        }
+        if const { SELECT & WINDOWS != 0 } && session.window_position(id).is_some() {
+            return session.window_quiet_interval(id);
+        }
+        Some((f64::NEG_INFINITY, f64::INFINITY))
+    }
+
+    #[cfg(exact_native)]
+    pub fn scroll_coast_interval(&self, node: u32) -> Option<(f64, f64)> {
+        let (session, id) = self.mounted_node(node)?;
+        session.window_coast_interval(id)
+    }
+
     /// Resolve one freshly mounted button in a keyed list. A recycled
     /// position alone cannot identify the row the user pressed.
     #[cfg(not(exact_core_no_std))]

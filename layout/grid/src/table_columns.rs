@@ -104,6 +104,10 @@ impl TableColumns {
     }
 
     pub fn caption(&mut self, min: LayoutUnit) {
+        // A caption alone spans one implicit track. No cell starts it.
+        if let [only] = self.columns.as_mut_slice() {
+            only.starts = true;
+        }
         self.floor = self.floor.max(min);
     }
 

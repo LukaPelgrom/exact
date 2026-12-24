@@ -429,6 +429,8 @@ grow = [
   [193, "The static web publisher checks computed image URLs against published assets and routes so an app can catch missing images at build time while keeping working redirects."],
   [231, "Web sign-in fields share a form for saved logins and preserve each field’s Enter action through page activation, navigation, repeated rows and embedded views."],
   [140, "Routed pages keep the first button press through script loading, including browser commands and presses on icons drawn by shared components."],
+  [636, "Deliver early image, frame and player events in order with presses and edits while preserving the user's playback choices."],
+  [17, "Publish toFixed, case mapping, replaceAll and encodeURIComponent over changing web state. A small release page refused these five calls when their value could change, although pages with a route or a text field already publish them."],
 ]
 
 [[piece]]
@@ -577,6 +579,7 @@ grow = [
   [7, "A standalone iOS app can receive plain text through the share sheet, keep it in a shared App Group and open its declared route on foreground entry."],
   [11, "Apps can load iOS select options from data and preserve choices by value, while fixed iOS builds and hosts without changing menus refuse lists they cannot display."],
   [18, "Apps get the source location and remedy for each unsupported video setting while Mac builds preserve other linker errors and iOS plans distinguish a missing player from an unsupported setting."],
+  [24, "The Windows Hello source build locates Cargo offline and rechecks the source after staging so an edit cannot replace the previous executable with a stale build."],
 ]
 
 [[piece]]
@@ -1564,7 +1567,6 @@ grow = [
   [20, "The iOS builder and installed SDK include background audio for linked app-owned players, explain incompatible requests and show the selected mode in module inspection."],
   [48, "An iOS or macOS app can accept input while a live query snapshot encodes and retire the subscription without waiting for the provider to produce another value."],
   [264, "Apple providers and the Mac release host can import Swift packages that depend on C libraries by using the selected destination’s module maps, header paths and system links."],
-  [248, "iOS apps can keep a live heading beside Back and show accessible menu sections with symbols and subtitles while macOS omits the UIKit presenter."],
 ]
 
 [[piece]]
@@ -2455,7 +2457,8 @@ grow = [
   [17, "Mac apps follow the outer corners of buttons and materials, keep motion continuous when a scale keyframe changes and include focus, navigation and paste handling only where needed."],
   [47, "A card can tilt and move from one drag sample while the Windows checker tells authors to omit rotation where it cannot be drawn."],
   [90, "Apps get the source location and remedy for each unsupported video setting while Mac builds preserve other linker errors and iOS plans distinguish a missing player from an unsupported setting."],
-  [32, "iOS apps can keep a live heading beside Back and show accessible menu sections with symbols and subtitles while macOS omits the UIKit presenter."],
+  [20, "Android apps receive one load or error for the bitmap still requested after a timer, dialog change, file retry or scene recovery."],
+  [32, "Keyed rows keep their own line heights, widths and borders through list and theme edits, and a refused edit preserves the last committed style choices."],
 ]
 
 [[piece]]
@@ -3460,6 +3463,7 @@ grow = [
   [212, "Choose the breaks of balanced flex lines, and resolve the gaps and limits of ordinary wrapping at the fitted width as Chromium does (LLP 1186.000 S5.3)."],
   [11, "Pass, on a text edit, the boxes that only add up the heights of their children, and write a changed pixel size without deriving what cannot change (LLP 1186.006)."],
   [52, "Lay out only the changed items of a long column of given height after an edit, answer an automatic size where a flex item's box is read, and keep the former answer of a held box without a copy (LLP 1186.006)."],
+  [26, "Tables size captions against the used columns, padding, borders and spacing so percentage margins stay aligned when the table changes width."],
 ]
 
 [[piece]]
@@ -3788,6 +3792,7 @@ grow = [
   [15, "Android has no callback for a composition that ends without replacing text, so the field filter follows what the composition typed and trims only that when it ends."],
   [83, "Android apps draw progress, keep button captions legible as backgrounds change, inherit requested fonts and detect unreadable animation bindings before launch."],
   [14, "An app's haptic(kind) actions play touch feedback on Android, through a class, a JNI call and a package check that only an app with such an action carries."],
+  [17, "Android apps receive one load or error for the bitmap still requested after a timer, dialog change, file retry or scene recovery."],
 ]
 
 [[piece]]
@@ -5074,6 +5079,7 @@ grow = [
   [124, "Mac apps follow the outer corners of buttons and materials, keep motion continuous when a scale keyframe changes and include focus, navigation and paste handling only where needed."],
   [146, "Mac apps can bundle a stdio helper and serve local MCP calls over a private socket with separate consent for connections and approval for writes."],
   [16, "Apps get the source location and remedy for each unsupported video setting while Mac builds preserve other linker errors and iOS plans distinguish a missing player from an unsupported setting."],
+  [32, "Stores where a window opened with a target name was closed, and keeps a window's top edge when its page covers the title bar or attaches a toolbar, so that the window reopens in the same place."],
 ]
 
 [[piece]]

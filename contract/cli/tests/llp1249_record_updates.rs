@@ -468,3 +468,37 @@ impl<T, E> ResultExt<T, E> for Result<T, E> {
         }
     }
 }
+
+#[test]
+fn self_updates_evaluate_once_in_source_order_and_store_one_record() {
+    let source = r#"type Draft = { front: string, back: string }
+component App:
+  state draft = Draft(front=" Cat ", back=" 猫 ")
+  action clean:
+    draft = draft with { back: draft.back.trim() }
+    let next = draft.front.trim()
+    draft = draft with { front: next }
+  view:
+    button "Trim both" press=clean
+"#;
+    let plan = contract::compile(source).unwrap();
+    assert_eq!(count_op(&plan, "clean", Opcode::StoreSlot), 1);
+    assert_eq!(count_op(&plan, "clean", Opcode::Record), 1);
+    assert_eq!(count_op(&plan, "clean", Opcode::Call), 2);
+    let reads: Vec<_> = exact_plan::bytecode::instructions(plan.code(plan.actions[0].body))
+        .map(Result::unwrap)
+        .filter(|op| op.op == Opcode::Field)
+        .map(|op| op.args[0])
+        .collect();
+    assert_eq!(reads, [1, 0]);
+    let lean = contract::lean::lean(source, "DraftUpdate").unwrap();
+    assert_eq!(lean.matches("(.assign \"draft\"").count(), 1);
+
+    let copied = source
+        .replace("action clean:", "action clean(draft: Draft):")
+        .replace("press=clean", "press=clean(draft)");
+    let plan = contract::compile(&copied).unwrap();
+    assert_eq!(count_op(&plan, "clean", Opcode::StoreSlot), 2);
+    let lean = contract::lean::lean(&copied, "DraftCopy").unwrap();
+    assert_eq!(lean.matches("(.assign \"draft\"").count(), 2);
+}

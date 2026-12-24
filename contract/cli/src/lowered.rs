@@ -19,6 +19,13 @@ pub(crate) struct CheckedDiagnostics {
     pub(crate) texts: BTreeMap<PathBuf, std::sync::Arc<str>>,
 }
 
+/// Compile one source text with the fixed sRGB palette used by native hosts.
+pub fn compile_native(src: &str) -> Result<Plan, CompileError> {
+    let mut plan = compile(src)?;
+    contract_lower::native_palette(&mut plan);
+    Ok(plan)
+}
+
 pub(crate) fn compile_path_warned(
     path: &Path,
     src: &str,

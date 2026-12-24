@@ -1,0 +1,46 @@
+type Draft = { front: string, back: string }
+
+component App:
+  state draft = Draft(front=" Cat ", back=" 猫 ")
+  action trimFront:
+    draft = draft with { front: draft.front.trim() }
+  action trimBack:
+    draft = draft with { back: draft.back.trim() }
+  action clean:
+    trimFront()
+    trimBack()
+  action front(value: string):
+    let trimmed = value.trim()
+    draft = draft with { front: trimmed }
+  action nested(reverse: bool):
+    if reverse:
+      trimBack()
+      front(draft.front)
+    else:
+      clean()
+  action choose(original: bool):
+    if original:
+      trimFront()
+    else:
+      front(" Dog ")
+    trimBack()
+  view:
+    column:
+      button "Trim both" press=clean testId="clean"
+      button "Reverse" press=nested(true) testId="reverse"
+      button "Nested" press=nested(false) testId="nested"
+      button "Choose" press=choose(false) testId="choose"
+      text `[${draft.front}][${draft.back}]` testId="result"
+      Editor(label="one", first=trimFront, second=trimBack)
+      Editor(label="two", first=trimBack, second=trimFront)
+
+component Editor:
+  props:
+    label: string
+    first: action()
+    second: action()
+  action edit:
+    first()
+    second()
+  view:
+    button "Trim" press=edit testId=label

@@ -66,7 +66,6 @@ pub fn compile_app_entry(source: &str) -> Result<AppEntry, RuntimeFault> {
         }
     }
 
-    check_forbidden_globals(source)?;
     let opts = CompileOptions {
         filename: "app.ts".into(),
         is_typescript: true,
@@ -83,7 +82,11 @@ pub fn compile_app_entry(source: &str) -> Result<AppEntry, RuntimeFault> {
             exact_js_prelude::admit_standalone(source)?.append_to(&mut bytes);
             Ok(AppEntry::Standalone(bytes))
         }
-        (Err(_), Some(path)) => Ok(AppEntry::NeedsBundle(path)),
+        (Err(_), Some(path)) => {
+            // Standalone entries already get the full check in TypeScript mode.
+            check_forbidden_globals(source)?;
+            Ok(AppEntry::NeedsBundle(path))
+        }
         (Err(e), None) => Err(invalid_bytecode(format!(
             "ibex-compile failed for app.ts: {e}"
         ))),
@@ -308,14 +311,37 @@ mod tests {
 
     #[test]
     fn seeded_standalone_entry_checks_app_admission() {
-        for expr in [
-            "Date.now()",
-            "crypto.randomUUID()",
-            "Math.random()",
-            "a[key]",
+        for (expr, symbol) in [
+            ("Date.now()", "Date.now"),
+            ("crypto.randomUUID()", "crypto.randomUUID"),
+            ("Math.random()", "Math.random"),
+            ("a[key]", "[<dynamic>]"),
+            ("a[key as number]", "[<dynamic>]"),
+            ("a![key]", "[<dynamic>]"),
+            ("document.title", "document"),
         ] {
-            let src = format!("export function run(a: any, key: string) {{ return {expr}; }}");
-            assert!(compile_app_entry(&src).is_err(), "{expr}");
+            let src = format!("export function run(a: any, key: any) {{ return {expr}; }}");
+            let error = compile_app_entry(&src).expect_err(expr);
+            assert!(
+                matches!(&error, RuntimeFault::ForbiddenGlobal { name } if name.split_whitespace().next() == Some(symbol)),
+                "{expr}: {error}"
+            );
+        }
+        let typed = "export const run = () => Array<typeof document.title>(1);";
+        assert!(matches!(
+            compile_app_entry(typed),
+            Ok(AppEntry::Standalone(_))
+        ));
+        for body in [
+            "return a[a.length - 1];",
+            "for (let i = 0; i < a.length; i++) if (a[i]) return a[i];",
+            "const document = a; return document.title;",
+        ] {
+            let src = format!("export function run(a: any): string {{ {body} }}");
+            assert!(
+                matches!(compile_app_entry(&src), Ok(AppEntry::Standalone(_))),
+                "{body}"
+            );
         }
 
         let granted = r#"export const grants = `clock

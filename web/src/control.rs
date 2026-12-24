@@ -95,15 +95,42 @@ pub(crate) struct ColdControls {
     pub text_inputs: bool,
     /// The plan has no multi-line field, so a sample need not select one.
     pub no_textarea: bool,
+    /// The document has an action for a media event, which can happen before the script runs.
+    pub media: bool,
+    /// This page or another page sharing its script needs edits ordered with media events.
+    pub media_log: bool,
+    pub early: crate::media::Needs,
+    /// Documents that record different media events share the script (`crate::media::parts`).
+    pub shared: bool,
+    /// The document has an action for a frame, which a module fills.
+    pub frames: bool,
+    /// The module schedules activation in a later task while the boot holds input.
+    pub deferred_media: bool,
 }
 
 impl ColdControls {
+    /// The document logs its presses and submits, or keeps its edits in order with its media events.
     pub fn actions(self) -> bool {
+        self.gestures() || self.media_log && (self.reader || self.choice_reader)
+    }
+
+    /// The document has a choice whose edits go in that log.
+    pub fn choices(self) -> bool {
+        let checked = self.checked_reader || self.select_reader;
+        self.actions() && (checked || self.range_reader || self.calendar_reader)
+    }
+
+    fn gestures(self) -> bool {
         self.press || self.submit
     }
 
     pub fn ordered(self) -> bool {
         self.actions() && self.reader
+    }
+
+    /// The log keeps edits.
+    pub fn edits(self) -> bool {
+        self.ordered() || self.choices()
     }
 
     fn choice_values(self) -> String {
@@ -134,7 +161,7 @@ impl ColdControls {
     }
 
     pub fn bind_action(self, plan: &Plan, shaped: bool) -> String {
-        if !self.actions() {
+        if !self.gestures() {
             return String::new();
         }
         admission::writer();
@@ -177,28 +204,44 @@ impl ColdControls {
             pick(self.submit, "r.onsubmit="),
             pick(self.choice_reader, "r.oninput=r._before="),
         );
-        let choices = pick(self.choice_reader, "function replayChoice(n,p){for(const type of ['input','change'])if(n['_'+type])controlRun(n,{type,stopPropagation(){}},n['_'+type],p);}");
+        // A media event's action can disable or remove a control. An edit that the control took
+        // before still reaches its reader, as in a text field.
+        let choices = optional(self.choice_reader, || {
+            format!(
+                "function replayChoice(n,p){{for(const type of ['input','change'])if(n['_'+type]){}controlRun(n,{{type,{}stopPropagation(){{}}}},n['_'+type],p){};}}",
+                self.logged("if("),
+                self.logged("target:p,"),
+                self.logged("==='Dropped'&&p.open)n['_'+type]({type,target:p,stopPropagation(){}})"),
+            )
+        });
         let clear = pick(
             self.routed && (self.reader || self.choice_reader || self.unread),
             "r._watch?.abort();r._watch=r._sample=null;",
         )
         .to_owned()
-            + &clear;
+            + &clear
+            + &optional(self.choice_reader, || {
+                self.logged("for(const [n,e,p] of log)if(e===0)p.open=!n.matches(':disabled,[inert],[inert] *');")
+            });
         let drain = if self.ordered() {
             include_str!("control/drain.js").replace("/*control.clear*/", &clear)
                 .replace("/*control.staged*/", if self.single { "staged" } else { "[...staged].sort(([a],[b])=>(a===focus)-(b===focus))" })
                 .replace("/*control.declined*/", pick(self.routed, "if(refused)for(const n of readers.keys())n._declined=[n.value,n.model];"))
-                .replace("/*control.choice*/", pick(self.choice_reader, "if(e===0){jobs.set(entry,()=>{if(!refused)replayChoice(n,entry[2]);});continue;}"))
+                .replace("/*control.choice*/", &(pick(self.choice_reader, "if(e===0){jobs.set(entry,()=>{if(!refused)replayChoice(n,entry[2]);});continue;}").to_owned()
+                    + &self.logged("if(e.call){jobs.set(entry,e);continue;}")))
         } else {
             let item = choose(self.choice_reader, "[n,e,p]", "[n,e]");
             let choice = pick(self.choice_reader, "if(e===0){replayChoice(n,p);continue;}");
-            format!("function drain(refused){{const log=r._log||[];{clear}if(!refused)for(const {item} of log){{{choice}if(e instanceof Event&&e.isTrusted){{const action=acts.get(n);action?.call(n,e);}}}}acts=null;}}")
+            let refuse = self.logged("if(refused)for(const [,e] of log)if(e.call)e(refused);");
+            let send = self.logged("if(e.call){e();continue;}");
+            format!("function drain(refused){{const log=r._log||[];{clear}{refuse}if(!refused)for(const {item} of log){{{send}{choice}if(e instanceof Event&&e.isTrusted){{const action=acts.get(n);action?.call(n,e);}}}}acts=null;}}")
         };
-        // Only a routed document's recorder installs the sample.
-        let handoff = pick(
-            self.routed && (self.reader || self.choice_reader),
-            "if(r._log?.length||performance.getEntriesByType('navigation')[0]?.type==='back_forward')r._sample?.();",
-        );
+        // Restoration can change a field without firing input after the last recorded event.
+        let handoff = if self.routed && (self.reader || self.choice_reader) {
+            "if(r._log?.length||performance.getEntriesByType('navigation')[0]?.type==='back_forward')r._sample?.();"
+        } else {
+            pick(self.media && self.edits(), "r._log?.sample();")
+        };
         format!("{handoff}let acts=new Map();{choices}")
             + &drain.lines().map(str::trim).collect::<String>()
     }
@@ -214,11 +257,16 @@ pub(crate) fn restore_held() -> std::borrow::Cow<'static, str> {
     owned("n.value=value;n.checked=checked;")
 }
 
+/// Opens the script that keeps early input and media events.
+pub(crate) const RECORDER: &str = "<script>{const s=document.currentScript,r=s.parentNode;";
+
 pub(crate) fn cold_doors(
     html: &mut String,
     cold: ColdControls,
+    media: &crate::media::Early,
     unread: &[u32],
     active: bool,
+    module: bool,
     retain_focus: bool,
     fragment: Option<&str>,
 ) {
@@ -230,12 +278,24 @@ pub(crate) fn cold_doors(
     if active && cold.persisted_text {
         html.insert_str(0, ordinary::RELOAD_EDITS);
     }
-    if active && (cold.actions() || cold.reader) {
-        admission::writer();
-        let parent = escape_inline_script(root.as_deref().unwrap_or("s.parentNode"));
-        let mut script = format!("<script>{{const s=document.currentScript,r={parent};");
+    let recording = !media.kinds.is_empty();
+    if active && (cold.actions() || cold.reader || recording) {
+        (cold.actions() || cold.reader).then(admission::writer);
+        let mut script = match &root {
+            Some(root) => RECORDER.replace("s.parentNode", &escape_inline_script(root)),
+            None => RECORDER.to_owned(),
+        };
+        // The listener of the media events stays on the root, so it closes over nothing of the
+        // log, which has a block of its own.
+        if recording {
+            script.push_script(&cold.recorder(media, module));
+        }
+        let apart = recording && cold.actions();
+        script.push_if(apart, "{");
         script.push_if(cold.actions(), "const q=r._log=[];");
+        script.push_if(recording && !cold.actions(), "r._media=[];");
         let sample = pick(cold.ordered(), "sample();");
+        let choices = cold.choices();
         if cold.ordered() {
             let fields = format!(
                 "{}{}",
@@ -266,7 +326,6 @@ pub(crate) fn cold_doors(
                     .replace("/*control.last*/", last),
             );
         }
-        let choices = cold.actions() && cold.choice_reader;
         if choices {
             let targets = crate::resource::comma(
                 [
@@ -305,9 +364,15 @@ pub(crate) fn cold_doors(
                 &include_str!("control/early-composition.js").replace("/*control.edit*/", edit),
             );
         }
-        if cold.routed && (cold.ordered() || choices) {
+        let watched = cold.routed && cold.edits();
+        if watched || apart && cold.edits() {
             let discrete = pick(choices, "sampleChoices();");
-            script.push_str(&format!("r._sample=()=>{{{sample}{discrete}}};const watch=r._watch=new AbortController();for(const type of ['beforeinput','pointerdown','keydown','compositionstart'])r.addEventListener(type,r._sample,{{capture:true,signal:watch.signal}});"));
+            let of_log = pick(apart, "q.sample=");
+            let of_root = pick(watched, "r._sample=");
+            script.push_str(&format!("{of_log}{of_root}()=>{{{sample}{discrete}}};"));
+        }
+        if watched {
+            script.push_str("const watch=r._watch=new AbortController();for(const type of ['beforeinput','pointerdown','keydown','compositionstart'])r.addEventListener(type,r._sample,{capture:true,signal:watch.signal});");
             script.push_str("const input=r.oninput;r.oninput=null;addEventListener('input',e=>{if(e.target instanceof Node&&r.contains(e.target))input(e);},{capture:true,signal:watch.signal});");
         }
         if cold.actions() && !unread.is_empty() {
@@ -333,15 +398,17 @@ pub(crate) fn cold_doors(
             );
         }
         if cold.submit {
+            let held = pick(recording && module, crate::media::HELD_SUBMIT);
             script.push_script(
                 &include_str!("control/early-submit.js")
                     .replace("/*control.event*/", event)
                     .replace("/*control.target*/", if choices { "mark(n)" } else { "n" })
-                    .replace("/*control.sample*/", sample),
+                    .replace("/*control.sample*/", &format!("{sample}{held}")),
             );
         }
         script.push_script(&login);
         script.push_script(focus);
+        script.push_if(apart, "}");
         // Native history restoration counts this position, even if scripts were blocked.
         script.push_str(choose(
             root.is_some(),

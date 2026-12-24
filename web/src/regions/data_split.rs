@@ -5,15 +5,17 @@
 //! A document keeps an import map and a small inline boot where its activation was. The boot
 //! fetches the shared runtime module and the modules of its document's routes at once, holds
 //! the presses that arrive before activation, and leaves typing to the fields, whose text the
-//! activation adopts (LLP 1177.022 I2). The route manifest starts the runtime, or the boot
-//! in a client shell where the browser selects the opening route. The runtime runs the
-//! document's, and delivers the held presses in order, once, to the controls still present.
-//! A navigation fetches any missing views of its route, including shared views
-//! (`data_arms`). Every module is authenticated by the import map's integrity
+//! activation adopts (LLP 1177.022 I2). A media event that follows a held press is held with
+//! it, and so is a submit in a document that records such events. The route manifest starts
+//! the runtime, or the boot in a client shell where the browser selects the opening route.
+//! The runtime runs the document's, and delivers the held presses in order, once, to the
+//! controls still present. A navigation fetches any missing views of its route, including
+//! shared views (`data_arms`). Every module is authenticated by the import map's integrity
 //! before it runs (I8). A failed fetch refuses the presses held for it, and the next press
 //! fetches again (I1).
 use super::{chunk, cold, data_arms::GROUP, Files};
-use crate::control_emission::pick;
+use crate::control::ColdControls;
+use crate::control_emission::{optional, pick};
 use crate::projection::props::artwork::{pressed, Pressed};
 use crate::{census::Census, plan::Plan, resource};
 use exact_kernel_style::PropId;
@@ -35,13 +37,16 @@ const SCRIPT_END: &str = "})();</script>";
 /// change delivered as the input it was. Any other field keeps what the presses left in it.
 /// The browser toggles a checkbox before dispatching its click and rolls it back when the boot
 /// cancels the click. Undo the toggle in the saved fields too, so only replay delivers the change.
+/// The media events from before the first held press come first.
 fn runtime(
     library: Option<&str>,
     mouse: bool,
     drawings: Pressed,
     checkbox: bool,
+    media: bool,
     groups: &BTreeMap<&str, Vec<&str>>,
     cooperative: bool,
+    deferred: bool,
     shell: bool,
 ) -> String {
     let restore = if groups.is_empty() {
@@ -68,11 +73,59 @@ fn runtime(
     let open = format!("m.default(r{argument})");
     // Keep the capture listener installed between tasks. Read the last draft
     // after the last yield, before activation can publish a new field value.
-    let (before, after) = if cooperative {
-        let start = format!(";{YIELD_BOOT}{remove}const [match,resume]={open}??[];if(background&&match)await pause();const ");
-        (start, "if(resume?.()===false)return;".to_owned())
+    let prepare = format!("const [match,resume]={open}??[];if(background&&match)await pause();");
+    // A large route can attach its listeners in a later task. Keep the door open until
+    // then and take the final snapshot in the same task as the first turn.
+    let (before, after, finish) = if deferred {
+        let pause = pick(cooperative, YIELD_BOOT);
+        let start = format!(";{pause}{remove}const deliver=activate=>{{const ");
+        let immediate = if cooperative {
+            format!("{{{prepare}deliver(resume);}}")
+        } else {
+            format!("deliver(()=>{open});")
+        };
+        let end = format!("}};if(door.defer){{r._boot.start=deliver;{open};}}else {immediate}");
+        let resume = "r._boot=null;if(activate?.()===false)return;";
+        (start, resume.to_owned(), end)
+    } else if cooperative {
+        let start = format!(";{YIELD_BOOT}{remove}{prepare}const ");
+        (
+            start,
+            "if(resume?.()===false)return;".to_owned(),
+            String::new(),
+        )
     } else {
-        (",".to_owned(), format!("{remove}{open};"))
+        (",".to_owned(), format!("{remove}{open};"), String::new())
+    };
+    let write = crate::control::restore_held();
+    let unclicked = pick(
+        checkbox,
+        "if(n.type==='checkbox')for(const v of values)if(v[0]===n)v[2]=!v[2];",
+    );
+    // A later edit can replace the source of an earlier image. Let activation see only the
+    // edits up to the first held entry. Its field snapshot carries the matching log position
+    // even when a failed fetch has dropped the first press.
+    let rewind = optional(media, || {
+        let unclicked = optional(checkbox, || {
+            format!("for(const[n,values]of held){unclicked}")
+        });
+        format!(
+            "{unclicked}const first=held[0]?.[1];if(first){{put(first);if(first.end>=0)r._log.length=first.end;}}"
+        )
+    });
+    // A media event's action can disable or remove a field that the person changed after it.
+    // The change still reaches the field's action.
+    let (opens, change) = if media {
+        let tell = "if(live)n.dispatchEvent(new Event(type,{bubbles:true}));else n['_'+type]?.({type,target:n,stopPropagation(){}});";
+        let open = "n.isConnected&&!n.matches(':disabled,[inert],[inert] *')";
+        (
+            format!("open=n=>{open},change=(n,value,checked)=>{{{write}const live=open(n);for(const type of['input','change']){tell}}},"),
+            "change(n,value,checked);".to_owned(),
+        )
+    } else {
+        let fire =
+            "for(const type of['input','change'])n.dispatchEvent(new Event(type,{bubbles:true}));";
+        (String::new(), format!("{write}{fire}"))
     };
     format!(
         concat!(
@@ -86,26 +139,38 @@ fn runtime(
             "add(rs?.stack);if(Array.isArray(rs?.tabs))for(const t of rs.tabs)if(t?.[0]===rs.tab)add(t?.[1]);",
             "{restore}return regionOpening??=Promise.all(routes.map(regionModule)).then({wait}([m])=>{{",
             "const r=regionScript.parentElement,held=door.held,map=regionScript.previousElementSibling{before}",
-            "now=door.values(),put=(values,was)=>{{for(const[i,[n,value,checked]]of values.entries())",
-            "if(n.isConnected&&(n.value!==value||n.checked!==checked)&&!(was?.[i]?.[1]===value&&was[i][2]===checked)){{",
-            "{write}",
-            "for(const type of['input','change'])n.dispatchEvent(new Event(type,{{bubbles:true}}));}}}};",
+            "now=door.values(),{opens}put=(values,was)=>{{for(const[i,[n,value,checked]]of values.entries())",
+            "if({present}(n.value!==value||n.checked!==checked)&&!(was?.[i]?.[1]===value&&was[i][2]===checked)){{",
+            "{change}}}}};",
             "r.removeEventListener('click',door,true);door.held=null;",
-            "{after}",
-            "{redrawn}let last;for(const[n,values{event}]of held){{{unclicked}put(values,last);last=values;if(n.isConnected&&r.contains(n){enabled})n.{click};}}",
-            "if(last)put(now,last);}},error=>{{regionOpening=null;throw error;}});}}"
+            "{rewind}{after}{redrawn}{early}",
+            "let last{initial};for(const[n,values{event}]of held){{{unclicked}put(values,last);last=values;{send}{closed}if(n.isConnected&&r.contains(n){enabled})n.{click};}}",
+            "if(last)put(now,last);{finish}}},error=>{{regionOpening=null;throw error;}});}}"
         ),
-        write = crate::control::restore_held(),
-        event = if mouse { ",e" } else { "" },
+        finish = finish,
+        opens = opens,
+        present = pick(!media, "n.isConnected&&"),
+        change = change,
+        early = pick(
+            media,
+            "const early=r._media;r._media=null;for(const[,send]of early??[])send();"
+        ),
+        event = pick(mouse || media, ",e"),
         // The activation can draw an icon again, under the same parent. The new icon has the
         // printed one's key with a prefix.
+        // Find it before a media event or a press can change the image again.
         redrawn = pick(
             drawings.redrawn,
             "for(const h of held)if(!h[0].isConnected)h[0]=[...h[3].children].find(c=>c.dataset.k==='svg:'+h[0].dataset.k)??h[0];"
         ),
-        unclicked = pick(
-            checkbox,
-            "if(n.type==='checkbox')for(const v of values)if(v[0]===n)v[2]=!v[2];"
+        send = pick(media, "if(e?.call)e();else "),
+        // The first snapshot was restored before activation. Keep any writes its actions made.
+        initial = pick(media, "=first"),
+        rewind = rewind,
+        unclicked = pick(!media, unclicked),
+        closed = pick(
+            checkbox && media,
+            "if(n.type==='checkbox'&&!open(n))change(n,n.value,!n.checked);else "
         ),
         enabled = if drawings.in_control {
             "&&!n.closest(':disabled,[inert]')"
@@ -172,11 +237,15 @@ pub(crate) fn tab_panel_active_expr(
 /// it was pressed, and a failed fetch refuses the presses held until then. Artwork can be
 /// replaced when a shared component mounts or an earlier press changes an image source.
 /// Keep its original control. An HTML element inside a drawing keeps its own press.
+/// The boot keeps the media events, which do not happen again. A callback carries its own
+/// target. Hold it on the root so replay never looks for a replacement when its original
+/// element is gone.
 fn boot(
     runtime: &str,
     routes: &[(&str, &str)],
     mouse: bool,
     drawings: Pressed,
+    cold: ColdControls,
     markup: &[u8],
 ) -> String {
     let imports: String = routes
@@ -188,10 +257,19 @@ fn boot(
     let runtime = resource::quote(runtime);
     let open =
         format!("Promise.all([import({runtime}){imports}]).then(([m])=>m.default(s,{names},d))");
-    capture("", &open, mouse, drawings, markup)
+    capture("", &open, mouse, drawings, cold, markup)
 }
 
-fn capture(setup: &str, open: &str, mouse: bool, drawings: Pressed, markup: &[u8]) -> String {
+fn capture(
+    setup: &str,
+    open: &str,
+    mouse: bool,
+    drawings: Pressed,
+    cold: ColdControls,
+    markup: &[u8],
+) -> String {
+    let media = cold.media;
+    let logged = cold.media_log && cold.edits();
     // Only fields in the opening markup can receive edits before activation.
     let mut fields = BTreeSet::new();
     for tag in markup.split(|&b| b == b'<').skip(1) {
@@ -213,11 +291,20 @@ fn capture(setup: &str, open: &str, mouse: bool, drawings: Pressed, markup: &[u8
             "<script>{{{setup}const s=document.currentScript,r=s.parentNode,d=e=>{{",
             "if(e){{if(e.target.closest('a[href]'))return;",
             "e.preventDefault();e.stopImmediatePropagation();{icon}d.held.push([{pressed},d.values(){event}]);}}",
-            "{open}.catch(e=>{{d.held=[];console.error(e)}})}};",
-            "d.values=()=>{values};",
-            "d.held=[];r.addEventListener('click',d,true);d()}}",
+            "{open}.catch(e=>{{{refuse};console.error(e)}})}};",
+            "d.values=()=>{snapshot}{values}{end};",
+            "{take}{defer}d.held=[];r.addEventListener('click',d,true);d()}}",
             "</script>"
         ),
+        refuse = if media {
+            "d.held&&=d.held.filter(x=>x[2]?.call)"
+        } else {
+            "d.held=[]"
+        },
+        snapshot = pick(logged, "Object.assign("),
+        end = pick(logged, ",{end:r._log.length})"),
+        defer = pick(cold.deferred_media, "d.defer=true;"),
+        take = pick(media, "r._boot=send=>d.held?.[0]&&d.held.push([r,d.values(),send]);"),
         icon = pick(
             drawings.fallback,
             "const t=e.target,a=t.click?t.matches('img')&&t:t.closest('svg[data-k]'),n=a&&a.closest('button,[role]:not([role=img])')||a||t;"
@@ -258,6 +345,7 @@ fn shell_boot(
     codec: &str,
     mouse: bool,
     drawings: Pressed,
+    cold: ColdControls,
     markup: &[u8],
 ) -> String {
     let continuation = super::continuation_declaration(runtime);
@@ -284,7 +372,7 @@ fn shell_boot(
         "return Promise.all([import(regionContinuation),...names.map(n=>import(regionPaths[n]))])",
         ".then(([m])=>m.default(s,names,d,regionPaths))})"
     );
-    capture(&setup, open, mouse, drawings, markup)
+    capture(&setup, open, mouse, drawings, cold, markup)
 }
 
 /// The routes a cold entry of `route` stands on, itself first: its parents, and the root under
@@ -364,10 +452,14 @@ fn route_module(body: &str, _census: &Census) -> String {
 
 // The listener stays in each module and the capture and stamp functions can
 // move to the library. Match comments so a field's label can quote a hook.
-fn select_waits(source: &str, moved: bool) -> Result<std::borrow::Cow<'_, str>, String> {
-    const START: &str = "/*split-blur{*/";
-    const END: &str = "/*}split-blur*/";
-    if !source.contains(START) {
+// The documents tell which parts for early media events they need (`crate::media::parts`).
+fn select_parts<'a>(
+    source: &'a str,
+    moved: bool,
+    media: &[(&str, bool)],
+) -> Result<std::borrow::Cow<'a, str>, String> {
+    let parts = || media.iter().copied().chain([("split-blur", moved)]);
+    if !parts().any(|(name, _)| source.contains(&format!("/*{name}{{*/"))) {
         return Ok(source.into());
     }
     let allocator = oxc_allocator::Allocator::default();
@@ -384,15 +476,17 @@ fn select_waits(source: &str, moved: bool) -> Result<std::borrow::Cow<'_, str>, 
     for comment in &parsed.program.comments {
         let start = comment.span.start as usize;
         let body = comment.span.end as usize;
-        if &source[start..body] == START {
-            let end = body
-                + source[body..]
-                    .find(END)
-                    .ok_or("Missing end of split-blur")?;
-            if moved {
-                cuts.extend([start..body, end..end + END.len()]);
+        let mark = &source[start..body];
+        if let Some((name, keep)) = parts().find(|(name, _)| mark == format!("/*{name}{{*/")) {
+            let close = format!("/*}}{name}*/");
+            let end = source[body..]
+                .find(&close)
+                .ok_or_else(|| format!("Missing end of {name}"))?;
+            let end = body + end..body + end + close.len();
+            if keep {
+                cuts.extend([start..body, end]);
             } else {
-                cuts.push(start..end + END.len());
+                cuts.push(start..end.end);
             }
         }
     }
@@ -469,9 +563,22 @@ pub(crate) fn split(
             .map(|r| (plan.str(r.name), start.clone()))
             .collect();
     }
+    let mut media = false;
+    let mut sources = false;
+    let mut deferred = false;
+    for (file, index, _) in &placed {
+        if modules.contains_key(plan.str(plan.routes[*index].name)) {
+            if let Some(cold) = census.cold_documents.get(file) {
+                media |= cold.media;
+                deferred |= cold.deferred_media;
+                sources |= cold.early.sources;
+            }
+        }
+    }
+    let early = crate::media::parts(media, false, sources);
     let library = library
         .as_deref()
-        .map(|text| select_waits(text, moved))
+        .map(|text| select_parts(text, moved, &early))
         .transpose()?;
     let mut region_files = Files::new();
     let mut templates = BTreeMap::new();
@@ -481,7 +588,10 @@ pub(crate) fn split(
         }
         templates.insert(
             *route,
-            chunk(&mut region_files, select_waits(module, moved)?.into_owned()),
+            chunk(
+                &mut region_files,
+                select_parts(module, moved, &early)?.into_owned(),
+            ),
         );
     }
     let mut groups = BTreeMap::<_, Vec<_>>::new();
@@ -490,7 +600,10 @@ pub(crate) fn split(
         if let Some(group) = name.strip_prefix(GROUP) {
             templates.insert(
                 name,
-                chunk(&mut region_files, select_waits(view, true)?.into_owned()),
+                chunk(
+                    &mut region_files,
+                    select_parts(view, true, &early)?.into_owned(),
+                ),
             );
             for member in group.split('+') {
                 groups.entry(member).or_default().push(name);
@@ -510,8 +623,10 @@ pub(crate) fn split(
         mouse,
         drawings,
         checkbox,
+        media,
         &groups,
         cooperative,
+        deferred,
         shell,
     );
     if !shell {
@@ -532,16 +647,36 @@ pub(crate) fn split(
     for (file, index, range) in placed {
         let html = files.get_mut(&file).ok_or("Missing data split document")?;
         let route = plan.str(plan.routes[index].name);
+        let cold = census
+            .cold_documents
+            .get(&file)
+            .copied()
+            .unwrap_or_default();
         let Some(template) = templates.get(route) else {
             // Give the inline activation the same root as the module.
+            let parts = crate::media::parts(cold.media, true, cold.early.sources);
             let body = activation_body(html, range.clone(), &file)?;
             let inline = format!(
                 "{}const r=document.currentScript.parentElement;document.currentScript.remove();{}{}",
                 crate::expr::SCRIPT_START,
-                select_waits(body, false)?,
+                select_parts(body, false, &parts)?,
                 SCRIPT_END
             );
             html.splice(range, inline.bytes());
+            if cold.media {
+                // The rest of the document can quote the hooks that go with the boot.
+                let text = std::str::from_utf8(html).map_err(|error| error.to_string())?;
+                let (before, rest) = text
+                    .split_once(crate::control::RECORDER)
+                    .ok_or("Missing recorder of early media events")?;
+                let recorder = rest.split("</script>").next().unwrap_or_default();
+                let start = before.len() + crate::control::RECORDER.len();
+                let range = start..start + recorder.len();
+                let recorder = recorder
+                    .replace(crate::media::HELD, "")
+                    .replace(crate::media::HELD_SUBMIT, "");
+                html.splice(range, recorder.bytes());
+            }
             continue;
         };
         // Its own module, and the module of each route below it that holds a view of its own.
@@ -561,9 +696,11 @@ pub(crate) fn split(
         }
         let markup = &html[..range.start];
         let boot = if let Some(codec) = &census.shell_codec {
-            shell_boot(plan, &runtime, &manifest, codec, mouse, drawings, markup)
+            shell_boot(
+                plan, &runtime, &manifest, codec, mouse, drawings, cold, markup,
+            )
         } else {
-            boot(&runtime, &routes, mouse, drawings, markup)
+            boot(&runtime, &routes, mouse, drawings, cold, markup)
         };
         map.attach(import_map, &file, range.start);
         html.splice(range, map.markup.bytes().chain(boot.bytes()));

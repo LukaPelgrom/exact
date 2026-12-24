@@ -79,8 +79,6 @@ struct Formed {
     context: Option<Context>,
     parts: Vec<SlotId>,
     anon: Vec<Anonymous>,
-    /// The table's padding and borders, which its caption covers.
-    edges: Option<([LengthValue; 4], LayoutSides)>,
     nested: bool,
 }
 
@@ -758,12 +756,8 @@ impl CoreLayoutDriver {
         };
         let (mut formed, placed) = self.form(table);
         let laid = formed.context == Some(Context::Table);
-        let table_meta = self.nodes.find(&slot_key(table)).unwrap();
-        let table_kind = table_meta.kind;
-        let table_style = table_meta.style.clone();
-        let table_base = self.box_style(table_kind, &table_style)?;
+        let writing = self.job.tree().style(table_key).writing;
         let spacing = self.spacing();
-        formed.edges = laid.then_some((table_base.padding, table_base.border));
         formed.nested = self.is_nested(table);
 
         let prior_anon: Vec<NodeKey> = self
@@ -780,10 +774,10 @@ impl CoreLayoutDriver {
                 was.insert(slot, tables.placed.remove(&slot).unwrap());
             }
         }
-        self.tables_mut().placed.extend(placed);
+        tables.placed.extend(placed.iter().copied());
         for (i, grid) in formed.anon.iter_mut().enumerate() {
             let mut anon_style = BoxStyle {
-                writing: table_base.writing,
+                writing,
                 ..Default::default()
             };
             if grid.cell {
@@ -877,107 +871,50 @@ impl CoreLayoutDriver {
             self.tables_mut().stale.extend(child_contexts);
         }
 
-        let edged = before.edges != formed.edges;
-        // Write the table owner's own style.
-        let mut table_out = table_base;
-        if laid {
-            set_table_tracks(formed.columns, spacing, &mut table_out);
-            table_out.part = formed.nested.then_some(BoxPart::NestedTable);
-            if !table_style.written(StylePropId::BOX_SIZING) {
-                table_out.box_sizing = BoxSizing::BorderBox;
-            }
-        }
-        table_out.overflow = Overflow::computed_pair(table_out.overflow);
-        if !is_part && self.job.tree().style(table_key) != &table_out {
-            self.job.txn_set_shared_style(table_key, Rc::new(table_out));
-        }
-
-        // Write each placed part's style when newly placed, moved, dirtied, or caption on pad change.
-        for &slot in &formed.parts {
-            let p = self.tables_mut().placed[&slot];
-            let moved = was.get(&slot) != Some(&p);
-            let edged = edged && self.part_of(slot) == Some(Part::Caption);
-            if !self.tables_mut().dirty_parts.remove(&slot) && !moved && !edged {
-                continue;
-            }
-            let Some(key) = self.key_of(slot) else {
-                continue;
-            };
-            let meta = self.nodes.find(&slot_key(slot)).unwrap();
-            let (kind, style) = (meta.kind, meta.style.clone());
-            let mut out = self.box_style(kind, &style)?;
-            if p.cell.is_none() {
-                self.apply_part_style(kind, &style, formed.edges, p.area, p.columns, &mut out);
-            }
-            out.overflow = Overflow::computed_pair(out.overflow);
-            if self.job.tree().style(key) != &out {
-                self.job.txn_set_shared_style(key, Rc::new(out));
-            }
-        }
         if formed.context.is_some() {
             self.tables_mut().formed.insert(table, formed);
         }
-
+        if !is_part {
+            self.restyle_slot(table)?;
+        }
+        for (slot, placement) in placed {
+            if self.tables_mut().dirty_parts.remove(&slot) || was.get(&slot) != Some(&placement) {
+                self.restyle_slot(slot)?;
+            }
+        }
         Ok(())
     }
 
-    fn apply_part_style(
-        &mut self,
+    /// A change of environment or visibility can restyle a box without reforming its grid.
+    pub(super) fn apply_table_style(
+        &self,
+        id: SlotId,
         kind: LayoutKind,
         style: &ComputedStyle,
-        edges: Option<([LengthValue; 4], LayoutSides)>,
-        area: TableArea,
-        grid_cols: u32,
         out: &mut BoxStyle,
     ) {
+        if out.display == Display::None {
+            return;
+        }
+        let tables = self.tables.as_deref().unwrap();
+        if let Some(grid) = tables
+            .formed
+            .get(&id)
+            .filter(|g| g.context == Some(Context::Table))
+        {
+            set_table_tracks(grid.columns, self.spacing(), out);
+            out.part = grid.nested.then_some(BoxPart::NestedTable);
+            if !style.written(StylePropId::BOX_SIZING) {
+                out.box_sizing = BoxSizing::BorderBox;
+            }
+            return;
+        }
+        let Some(p) = tables.placed.get(&id).filter(|p| p.cell.is_none()) else {
+            return;
+        };
         let Some(part) = Part::of(kind) else { return };
         match part {
-            Part::Caption => {
-                out.part = Some(BoxPart::TableCaption);
-                let [across, down] = self.spacing();
-                let (padding, border) = edges.unwrap_or_default();
-                let inset = |side: usize, border: LayoutUnit, spacing: f32| {
-                    let padding = match padding[side] {
-                        LengthValue::Px(px) => px.max(0.),
-                        _ => 0.,
-                    };
-                    f64::from(padding) + border.to_f64() + f64::from(spacing)
-                };
-                let left = inset(3, border.left, across);
-                let right = inset(1, border.right, across);
-                let top = inset(0, border.top, down);
-                // An unsaid margin is zero; `auto` has no value.
-                let said = |prop: StylePropId, v: LengthValue| {
-                    let sum = v.sum(self.job.tree().calc_table());
-                    if style.written(prop) {
-                        sum.map(|e| (e.percent.fraction() + e.fraction, e.px))
-                    } else {
-                        Some((0., 0.))
-                    }
-                };
-                let sides = [
-                    (StylePropId::MARGIN_LEFT, 3, left),
-                    (StylePropId::MARGIN_RIGHT, 1, right),
-                    (StylePropId::MARGIN_TOP, 0, top),
-                    // The table's border and padding are below the caption.
-                    (StylePropId::MARGIN_BOTTOM, 2, f64::from(down) - top),
-                ];
-                let margins = sides.map(|(prop, side, _)| said(prop, out.margin[side]));
-                for ((_, side, at), m) in sides.into_iter().zip(margins) {
-                    if let Some((p, v)) = m {
-                        let px = v + p * (left + right) - at;
-                        out.margin[side] = if p == 0. {
-                            LengthValue::Px(px as f32)
-                        } else {
-                            LengthValue::Calc(self.job.intern_calc(CalcExpression {
-                                px,
-                                fraction: p,
-                                percent: AuthoredPercentage::default(),
-                            }))
-                        };
-                    }
-                }
-            }
+            Part::Caption => out.part = Some(BoxPart::TableCaption),
             Part::Group | Part::Row | Part::Cell => {
                 let part = match kind {
                     LayoutKind::TableRow => BoxPart::TableRow,
@@ -998,7 +935,7 @@ impl CoreLayoutDriver {
             }
             Part::Table => return,
         }
-        area.place(grid_cols, out);
+        p.area.place(p.columns, out);
     }
 }
 

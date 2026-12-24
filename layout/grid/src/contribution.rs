@@ -223,16 +223,25 @@ impl GridFrame {
         let item = self.item(index);
         let parent = self.geometry.as_ref().unwrap();
         let style = ctx.tree.style(item.node);
+        let caption = style.part == Some(BoxPart::TableCaption);
         let inline_basis = if axis == 0 {
             None
         } else {
-            Some(self.axes[0].as_ref().unwrap().area(self.range(item, 0)).1)
+            let width = self.axes[0].as_ref().unwrap().area(self.range(item, 0)).1;
+            Some(if caption {
+                width + parent.edges[0]
+            } else {
+                width
+            })
         };
         let margin = logical_edges(
             parent.writing,
             resolve_signed_edges(&style.margin, inline_basis, ctx.tree.calc_table())?,
         )[axis];
-        let margins = margin[0] + margin[1];
+        let mut margins = margin[0] + margin[1];
+        if caption {
+            margins = margins - self.caption_extra(item, axis);
+        }
         let calc = ctx.tree.calc_table();
         let orthogonal = parent.writing.mode.is_vertical() != style.writing.mode.is_vertical();
         let axis_edges = box_edges(style, inline_basis, calc)?;

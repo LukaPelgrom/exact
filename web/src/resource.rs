@@ -946,6 +946,9 @@ impl<'a> NodeContext<'a> {
                     event.carried = crate::active::events::Carried::ImageError;
                     event
                 }
+                Ok(event) if node.node_type == NodeType::Video as u8 => {
+                    census.media.recorded.player_event(event)
+                }
                 Ok(event) if node.node_type == NodeType::Control as u8 => {
                     let kind = props::literal(plan, node_site.0 as usize, PropId::Type)
                         .unwrap_or_default();
@@ -1454,9 +1457,9 @@ pub(crate) fn script(plan: &Plan, page: &mut Page, census: &mut Census) -> Check
         plan.multiple_handlers(),
         &runtime,
         "node.onclick=row.press||null;",
+        page.cold.sent(),
     )?;
     crate::projection::nodes::specialize(plan, page, &mut runtime)?;
-    let runtime = runtime.as_str();
     if plan
         .nodes
         .iter()
@@ -1467,7 +1470,7 @@ pub(crate) fn script(plan: &Plan, page: &mut Page, census: &mut Census) -> Check
             "node._press=row.press;node._door=e=>r.contains(node)?(node._press(e),'Accepted'):'Dropped';node.onclick=row.press?node._door:null;",
         ));
     } else {
-        js.push_str(runtime);
+        js.push_str(&runtime);
     }
     if page.cold.actions() {
         js.push_str(choose(turned, "drain(verdict!=='Accepted');", "drain();"));

@@ -1,6 +1,6 @@
 use exact_android_tool::{
-    build, build_game, generate_world_table, needs_child_order, parse_verify_hybrid_args,
-    preflight, read_plan, stage_hybrid, verify_hybrid_apk, Baker, Product, Result,
+    self as host, build, build_game, generate_world_table, parse_verify_hybrid_args, preflight,
+    read_plan, stage_hybrid, verify_hybrid_apk, Baker, Product, Result,
 };
 use std::path::Path;
 use std::process::ExitCode;
@@ -82,36 +82,32 @@ fn run() -> Result<()> {
             let (count, min_sdk) = stage_hybrid(&plan, Path::new(app_dir), Path::new(out_dir))?;
             println!("staged_native_views={count}");
             println!("min_sdk={min_sdk}");
-            let inputs = exact_android_tool::uses_single_line_inputs(&plan);
-            println!("single_line_inputs={}", u8::from(inputs));
+            let flag = |name: &str, value: bool| println!("{name}={}", u8::from(value));
+            flag("single_line_inputs", host::uses_single_line_inputs(&plan));
             let limited = exact_core_plan::native_tables::uses_field_length(&plan);
-            println!("field_length={}", u8::from(limited));
-            println!("keyboard={}", u8::from(exact_android_tool::uses_ime(&plan)));
-            println!("child_order={}", u8::from(needs_child_order(&plan)));
-            let backdrop = exact_android_tool::needs_material_backdrop(&plan);
-            println!("material_backdrop={}", u8::from(backdrop));
-            println!(
-                "gestures={}",
-                u8::from(exact_android_tool::needs_gestures(&plan))
-            );
+            flag("field_length", limited);
+            flag("keyboard", host::uses_ime(&plan));
+            flag("child_order", host::needs_child_order(&plan));
+            flag("material_backdrop", host::needs_material_backdrop(&plan));
+            flag("gestures", host::needs_gestures(&plan));
             use exact_plan::{input::TEXT_ROOT_TABLES, Plan};
             let fixed = exact_core_plan::plain_text_root(&plan)
                 && Plan::decode_product::<TEXT_ROOT_TABLES, false>(&plan.encode()).is_ok();
-            println!("text_root={}", u8::from(fixed));
-            let offset = exact_android_tool::reads_utc_offset(&plan);
-            println!("offset_wake={}", u8::from(offset));
+            flag("text_root", fixed);
+            flag("viewport_scheme", host::reads_viewport_scheme(&plan));
+            flag("offset_wake", host::reads_utc_offset(&plan));
         }
         #[cfg(windows)]
         [command, stage, app] if command == "package-hybrid" => {
             let stage = Path::new(stage);
-            let sizes = exact_android_tool::package_hybrid(stage, Path::new(app))?;
+            let sizes = host::package_hybrid(stage, Path::new(app))?;
             println!("{} {sizes:?}", stage.join("signed.apk").display());
         }
         [command, flag, stage] if command == "check-hybrid-entries" && flag == "--play-input" => {
-            exact_android_tool::check_play_input(Path::new(stage))?;
+            host::check_play_input(Path::new(stage))?;
         }
         [command, apk] if command == "check-hybrid-entries" => {
-            exact_android_tool::check_hybrid_entries(Path::new(apk))?;
+            host::check_hybrid_entries(Path::new(apk))?;
         }
         [command, rest @ ..] if command == "verify-hybrid" => {
             let opts = parse_verify_hybrid_args(rest, USAGE)?;

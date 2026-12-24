@@ -43,16 +43,16 @@ impl super::SwiftHooks {
         resident: Option<&Recipe>,
     ) {
         let template = own.is_stamp_device() || resident.is_some_and(|recipe| recipe.stampable);
-        let reloadable = resident.is_some() || own.is_dynamic_core();
         self.gestures = template || super::needs_gesture_bridge(plan);
         self.gesture_commits = template || plan_uses_gesture_commits(plan);
-        self.layout_pan = if template {
+        // A resident UIKit host can admit its first pan after linking the text seed.
+        self.layout_pan = if template || resident.is_some_and(|recipe| !recipe.kind.draws()) {
             Some(LayoutPan {
                 axis: true,
                 selection: true,
             })
         } else {
-            super::layout_pan(plan, reloadable)
+            super::layout_pan(plan)
         };
     }
 }

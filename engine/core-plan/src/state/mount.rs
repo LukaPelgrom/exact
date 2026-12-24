@@ -1,6 +1,25 @@
 //! A stateful mount builds the graph and installs its first settled transaction.
 use super::*;
 
+pub(super) fn prepare_style(
+    links: &crate::Links,
+    plan: &Plan,
+    binding: &exact_plan::BindingsRow,
+    paint: bool,
+    at: crate::Mounted<'_>,
+) -> Result<Box<dyn crate::BoundStyle>, String> {
+    links
+        .styles
+        .ok_or("link the computed style")?
+        .prepare(plan, binding, paint, Some(at))
+        .ok_or_else(|| {
+            format!(
+                "unrepresented style alternative for {}",
+                crate::binding_name(binding)
+            )
+        })
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn boot_admitted<const DATA: bool, const SELECT: u32, const CARRY: bool>(
     admitted: &Admitted<DATA, SELECT>,
@@ -244,7 +263,6 @@ fn stateful<const DATA: bool, const SELECT: u32, const CARRY: bool>(
         routes,
         split_geometry: (p.router.is_some()).then_some(split_geom),
         run: Some(evaluator),
-        theme: crate::theme::SessionTheme::of(links.theme, p),
         columns: links.selected_columns::<SELECT>(),
         derives: vec![None; settled_len],
         mutation_start: p.slots.len() + resource_slots,
@@ -600,10 +618,12 @@ fn stateful<const DATA: bool, const SELECT: u32, const CARRY: bool>(
     let headers = crate::baked::sheet_headers::<SELECT>(session.styles.as_deref());
     let refused_style = crate::field::RefusedStyle::default();
     let paint = session.styles.as_ref().and_then(|s| s.paint());
+    let theme = crate::theme::SessionTheme::of(links.theme, p);
     let publish_row = crate::field::repeated::<SELECT>(
         p,
         links.selected_columns::<SELECT>(),
         session.styles.as_deref(),
+        theme.as_ref(),
         links.regions.and_then(|r| r.descriptions),
         &refused_style,
     );
@@ -718,10 +738,10 @@ fn stateful<const DATA: bool, const SELECT: u32, const CARRY: bool>(
     for &id in order {
         let mut bindings = Vec::new();
         let node = p.node(id);
-        let at = Some(crate::Mounted {
+        let at = crate::Mounted {
             node: &node,
             datasets: &datasets,
-        });
+        };
         for index in node.bindings.iter() {
             let b = p.binding(index);
             let Some(field) = crate::rule_of(&b, links.selected_columns::<SELECT>())
@@ -765,18 +785,7 @@ fn stateful<const DATA: bool, const SELECT: u32, const CARRY: bool>(
                 && (paint || matches!(field, Field::Style(..)))
                 && crate::code::Scan::scalar(&p.code_at(b.expr)).is_none()
             {
-                Some(
-                    links
-                        .styles
-                        .ok_or("link the computed style")?
-                        .prepare(p, &b, paint, at)
-                        .ok_or_else(|| {
-                            format!(
-                                "unrepresented style alternative for {}",
-                                crate::binding_name(&b)
-                            )
-                        })?,
-                )
+                Some(prepare_style(&links, p, &b, paint, at)?)
             } else {
                 None
             };
@@ -809,7 +818,7 @@ fn stateful<const DATA: bool, const SELECT: u32, const CARRY: bool>(
                     style.publish(p, paint, turn, value.as_ref(), &mut journal, &refused_style)?;
                     Destination::Style(Box::new(style))
                 } else {
-                    let value = match &state.theme {
+                    let value = match &theme {
                         Some(t) => value.map(|v| t.themed(p, field, v)),
                         None => value,
                     };
@@ -905,7 +914,7 @@ fn stateful<const DATA: bool, const SELECT: u32, const CARRY: bool>(
                         &mut live,
                         None,
                         &publish_row,
-                        crate::baked::row_literals::<SELECT>(),
+                        state.row_literals::<SELECT>(),
                     )?;
                     program
                 }
@@ -993,6 +1002,7 @@ fn stateful<const DATA: bool, const SELECT: u32, const CARRY: bool>(
     {
         state.alias_cells = alias_cells;
     }
+    state.theme = theme;
     session.state = if const { SELECT & crate::ROOT_FONT != 0 } {
         let forward = links.property_mask & crate::CONTROLS != 0;
         let font = crate::sets_root_font(used)

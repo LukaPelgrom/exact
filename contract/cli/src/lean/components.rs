@@ -42,6 +42,7 @@ fn emit_file(
         out: String::new(),
         checked: &checked,
         root: checked.expanded.root.clone(),
+        merged: None,
         format_used: Default::default(),
         records: Default::default(),
     };

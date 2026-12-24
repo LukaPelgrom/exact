@@ -139,7 +139,6 @@ pub(crate) struct Program<'a> {
         &'a BTreeMap<usize, exact_core_data::Question>,
     )>,
     pub page_append: Option<append::Link>,
-    pub theme: Option<&'a crate::theme::SessionTheme>,
     /// Some body of the plan reads an occurrence's index.
     pub positions: bool,
     /// The publisher of a row's field.
@@ -393,9 +392,8 @@ impl<'a> Program<'a> {
             program,
             positions,
             publish,
-            literals: crate::baked::row_literals::<SELECT>(),
+            literals: state.row_literals::<SELECT>(),
             bodies: &state.bodies,
-            theme: state.theme.as_ref(),
             member_questions: None,
             page_append: None,
             hook: None,
@@ -465,10 +463,7 @@ impl<'a> Program<'a> {
             writes,
             found: Vec::new(),
         };
-        let mut r = (self.links.occurrence)(self.program, &row, scope, live, &mut Some(&mut hook))?;
-        if let Some(theme) = self.theme {
-            theme.rows(p, &mut r.nodes);
-        }
+        let r = (self.links.occurrence)(self.program, &row, scope, live, &mut Some(&mut hook))?;
         Ok((r, hook.found))
     }
 

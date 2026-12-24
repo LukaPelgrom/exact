@@ -279,10 +279,11 @@ internal class ExactDialogHost(
 
     private var pendingThemeRebuild: Boolean = false
 
-    fun onThemeChanged(darkMode: Boolean) {
+    fun onThemeChanged(darkMode: Boolean, syncingDialogs: Boolean) {
         // Insets and local scroll can run before sync rebuilds the alerts.
         lastDarkMode = darkMode
         pendingThemeRebuild = true
+        if (syncingDialogs) return
         for ((id, held) in presented) {
             if (held.isAlert) continue
             held.sheetCanvas?.let { cv ->

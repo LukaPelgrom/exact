@@ -137,7 +137,7 @@ class LineHeightTest : Instrumentation() {
     }
 
     private fun measure(plan: ByteArray, measurer: TextMeasurer): SceneState {
-        val handle = Native.createWithKept(plan, null, 390f, 5000f, 16f, 0f, 0f, 0f, 0f, measurer)
+        val handle = Native.createWithKept(plan, null, 390f, 5000f, 16f, 0f, 0f, 0f, 0f, false, measurer)
         check(handle != 0L)
         try {
             return SceneState().apply { applyDelta(checkNotNull(Native.takeDelta(handle))) }

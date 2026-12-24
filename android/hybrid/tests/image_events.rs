@@ -49,10 +49,27 @@ fn only_image_handlers_select_android_image_events() {
 }
 
 #[cfg(all(exact_android_canvas, exact_native, exact_canvas_images))]
-#[test]
-fn android_image_results_reach_only_the_displayed_source() {
+fn boot(plan: &[u8]) -> exact_android::Session {
     use exact_android::{FixedMeasure, Session};
     use exact_engine_api::{SafeAreaInsets, Viewport};
+    Session::boot(
+        plan,
+        1,
+        Viewport {
+            width: 390.0,
+            height: 844.0,
+            font: 16.0,
+        },
+        SafeAreaInsets::default(),
+        FixedMeasure,
+    )
+    .unwrap()
+}
+
+#[cfg(all(exact_android_canvas, exact_native, exact_canvas_images))]
+#[test]
+fn android_image_results_reach_only_the_displayed_source() {
+    use exact_android::Session;
     use exact_scene::NativeEvent;
     use wire::Mirror;
 
@@ -66,18 +83,7 @@ fn android_image_results_reach_only_the_displayed_source() {
         .unwrap();
     assert!(admission.missing.is_empty(), "{:?}", admission.missing);
     exact_core_link::emit_images(&plan).expect("Android product links");
-    let mut session = Session::boot(
-        &plan.encode(),
-        1,
-        Viewport {
-            width: 390.0,
-            height: 844.0,
-            font: 16.0,
-        },
-        SafeAreaInsets::default(),
-        FixedMeasure,
-    )
-    .unwrap();
+    let mut session = boot(&plan.encode());
     let mut scene = Mirror::default();
     let apply = |session: &mut Session, scene: &mut Mirror| {
         scene.apply(&session.take_and_acknowledge_delta().expect("scene delta"));
@@ -143,5 +149,146 @@ fn android_image_results_reach_only_the_displayed_source() {
         ("IMAGE_LOAD", NativeEvent::Load),
     ] {
         assert!(kotlin.contains(&format!("const val {name} = {}\n", event as u32)));
+    }
+}
+
+#[cfg(all(exact_android_canvas, exact_native, exact_canvas_images))]
+mod deferred {
+    use super::{boot, wire::Mirror};
+    use exact_android::Session;
+    use exact_scene::NativeEvent::{self, ImageError, Load};
+
+    fn publish(session: &mut Session, scene: &mut Mirror) {
+        while let Some(bytes) = session.take_and_acknowledge_delta() {
+            scene.apply(&bytes);
+        }
+        assert_eq!(session.last_error(), "");
+    }
+
+    fn timed(change: &str, dialog: bool) -> (Session, Mirror) {
+        let (present, container) = if dialog {
+            (
+                r#"action present:
+    showModal("sheet")"#,
+                r#"      button press=present testId="open":
+        text "Open"
+      dialog id="sheet" closedby="any" testId="sheet":"#,
+            )
+        } else {
+            ("", "      column:")
+        };
+        let source = format!(
+            r#"component App:
+  state url = "assets/a.png"
+  state count = 0
+  state keyNum = 1
+  action change:
+    {change}
+  action loaded:
+    count = count + 1
+  action failed(message: string):
+    count = count + 1
+  task expire mount:
+    after(100, change)
+  task keyed when keyNum != 1 key=keyNum:
+    every(100, change)
+  {present}
+  view:
+    column z-index=keyNum:
+      text `Results: ${{count}}` testId="count"
+{container}
+        image url width=40 height=40 load=loaded error=failed testId="image"
+"#,
+        );
+        let mut session = boot(&contract::compile(&source).unwrap().encode());
+        let mut scene = Mirror::default();
+        publish(&mut session, &mut scene);
+        session.set_test_clock_ms(0.);
+        if dialog {
+            let button = scene.by_test_id("open").unwrap();
+            assert!(session.press(scene.revision, button, scene.nodes[&button].generation, 1));
+            publish(&mut session, &mut scene);
+            assert_eq!(
+                scene.dialogs.as_ref().unwrap().open_stack,
+                [scene.any_by_test_id("sheet")[0]]
+            );
+        }
+        let deadline = session.next_deadline().expect("timer armed");
+        session.set_test_clock_ms(deadline.at_ms);
+        (session, scene)
+    }
+
+    fn post(session: &mut Session, scene: &Mirror, kind: NativeEvent) -> bool {
+        let id = scene.any_by_test_id("image")[0];
+        session.native_event(
+            scene.revision,
+            id,
+            scene.nodes[&id].generation,
+            kind as u32,
+            String::new(),
+            100,
+        )
+    }
+
+    fn count(scene: &Mirror) -> &str {
+        &scene.nodes[&scene.any_by_test_id("count")[0]].text
+    }
+
+    #[test]
+    fn timer_replaces_the_source_without_renewing_the_node() {
+        for kind in [ImageError, Load] {
+            let (mut session, mut scene) = timed(r#"url = "assets/b.png""#, false);
+            let id = scene.by_test_id("image").unwrap();
+            let generation = scene.nodes[&id].generation;
+            let accepted = post(&mut session, &scene, kind);
+            publish(&mut session, &mut scene);
+            assert_eq!(scene.nodes[&id].generation, generation);
+            assert_eq!(scene.nodes[&id].image_url, "assets/b.png");
+            assert_eq!(count(&scene), "Results: 0");
+            assert!(!accepted);
+            assert!(post(&mut session, &scene, kind));
+            publish(&mut session, &mut scene);
+            assert_eq!(count(&scene), "Results: 1");
+        }
+    }
+
+    #[test]
+    fn refusal_of_a_due_timer_does_not_hide_an_accepted_callback() {
+        for kind in [ImageError, Load] {
+            let (mut session, mut scene) = timed("keyNum = 1 / 0", false);
+            let accepted = post(&mut session, &scene, kind);
+            publish(&mut session, &mut scene);
+            assert_eq!(count(&scene), "Results: 1");
+            assert!(accepted);
+        }
+    }
+
+    #[test]
+    fn retry_after_projection_without_a_new_revision() {
+        for kind in [ImageError, Load] {
+            let (mut session, mut scene) = timed("keyNum = 2", false);
+            let revision = scene.revision;
+            assert!(!post(&mut session, &scene, kind));
+            assert!(session.has_pending_revision());
+            publish(&mut session, &mut scene);
+            assert_eq!(scene.revision, revision);
+            assert!(!session.has_pending_revision());
+            assert!(post(&mut session, &scene, kind));
+            publish(&mut session, &mut scene);
+            assert_eq!(count(&scene), "Results: 1");
+        }
+    }
+
+    #[cfg(exact_dialogs)]
+    #[test]
+    fn command_alone_can_close_the_image_dialog() {
+        for kind in [ImageError, Load] {
+            let (mut session, mut scene) = timed(r#"close("sheet")"#, true);
+            let accepted = post(&mut session, &scene, kind);
+            publish(&mut session, &mut scene);
+            assert!(scene.dialogs.as_ref().unwrap().open_stack.is_empty());
+            assert_eq!(count(&scene), "Results: 0");
+            assert!(!accepted);
+        }
     }
 }

@@ -152,7 +152,7 @@ internal object ExactDynamicPalette {
  * `ExactActivity`, `ExactCanvasView`, and `ExactDialogHost`. Replaced by the zero-field stub in
  * `ExactDynamicPaletteStub.kt` when `--has-colour-roles == 0` (`P9`).
  */
-class ExactThemeState {
+class ExactThemeState : WindowScheme() {
     @Volatile
     private var palette: IntArray = ExactDynamicPalette.baseline()
 

@@ -7,8 +7,8 @@ use oxc_ast::{
     AstKind,
 };
 use oxc_parser::{Parser, ParserReturn};
-use oxc_semantic::{NodeId, ReferenceId, Semantic, SemanticBuilder};
-use oxc_span::{GetSpan, SourceType};
+use oxc_semantic::{NodeId, ReferenceId, Semantic, SemanticBuilder, SymbolFlags, SymbolId};
+use oxc_span::{GetSpan, SourceType, Span};
 use std::collections::HashSet;
 
 #[derive(Default)]
@@ -16,10 +16,36 @@ pub(crate) struct Locals {
     pub uses_intl: bool,
     pub native_intl: Option<super::Finding>,
     pub names: HashSet<(usize, usize)>,
-    // Each computed member ends at its own closing bracket.
-    pub numeric_members: HashSet<usize>,
-    /// Sorted `(start, end)` spans of TypeScript type annotations.
-    pub annotations: Vec<(usize, usize)>,
+    // Closing brackets of proven numeric members and of arrays, which have no key.
+    pub safe_brackets: HashSet<usize>,
+    // Erasing a type can make a receiver look like a declaration or block.
+    pub unproved_members: HashSet<usize>,
+    // Ibex evaluates an asserted operand even in `typeof window!`.
+    pub asserted_typeof: HashSet<usize>,
+    // Erased spans in source order and whether they end a statement.
+    types: Vec<(Span, bool)>,
+}
+
+impl Locals {
+    pub fn erase_types(&self, tokens: &mut Vec<super::Tok<'_>>) {
+        if self.types.is_empty() {
+            return;
+        }
+        let mut spans = self.types.iter().copied().peekable();
+        let mut end = 0;
+        tokens.retain_mut(|tok| {
+            while let Some((span, statement)) =
+                spans.next_if(|(s, _)| s.start as usize <= tok.start)
+            {
+                end = end.max(span.end as usize);
+                if statement && tok.start < span.end as usize {
+                    tok.kind = super::TokKind::Other(';');
+                    return true;
+                }
+            }
+            tok.start >= end
+        });
+    }
 }
 
 pub(crate) enum Scope {
@@ -48,8 +74,12 @@ pub(crate) fn parses_as_js_or_analyze_ts(src: &str) -> Option<Locals> {
     }
     drop(parsed);
     allocator.reset();
-    let mut parsed = Parser::new(&allocator, src, SourceType::ts()).parse();
-    Some(build_locals(src, Scope::Module, &mut parsed))
+    Some(analyze_typescript(src, &allocator))
+}
+
+pub(crate) fn analyze_typescript(src: &str, allocator: &Allocator) -> Locals {
+    let mut parsed = Parser::new(allocator, src, SourceType::ts()).parse();
+    build_locals(src, Scope::Module, &mut parsed)
 }
 
 // Origin segments can be incomplete JavaScript. Require a complete parse
@@ -60,7 +90,7 @@ pub(crate) fn analyze(src: &str, scope: Scope) -> Locals {
     if !parsed.diagnostics.is_empty() && matches!(scope, Scope::Module) {
         drop(parsed);
         allocator.reset();
-        parsed = Parser::new(&allocator, src, SourceType::ts()).parse();
+        return analyze_typescript(src, &allocator);
     }
     build_locals(src, scope, &mut parsed)
 }
@@ -91,40 +121,90 @@ fn build_locals(src: &str, scope: Scope, parsed: &mut ParserReturn<'_>) -> Local
     if matches!(scope, Scope::Module) && might_use_intl(src) {
         intl_usage(src, &built.semantic, &mut locals);
     }
-    if parsed.program.source_type.is_typescript() {
-        // A type-only declaration cannot establish a runtime binding.
-        for node in built.semantic.nodes().iter() {
-            if let AstKind::TSTypeAnnotation(annotation) = node.kind() {
-                locals
-                    .annotations
-                    .push((annotation.span.start as usize, annotation.span.end as usize));
-            }
+    let typescript = parsed.program.source_type.is_typescript();
+    let nodes = built.semantic.nodes();
+    if typescript {
+        for node in nodes.iter() {
+            // An assertion can end a statement without a semicolon, or sit
+            // inside a test such as `typeof window as string !== "undefined"`.
+            let suffix = |operand: Span| {
+                let end = node.span().end;
+                let boundary = nodes
+                    .ancestor_kinds(node.id())
+                    .take_while(|parent| parent.span().end == end)
+                    .any(AstKind::is_statement);
+                (Span::new(operand.end, end), boundary)
+            };
+            let erased = match node.kind() {
+                AstKind::UnaryExpression(e)
+                    if e.operator == UnaryOperator::Typeof && e.argument.is_typescript_syntax() =>
+                {
+                    locals.asserted_typeof.insert(e.span.start as usize);
+                    continue;
+                }
+                AstKind::TSTypeAliasDeclaration(_) | AstKind::TSInterfaceDeclaration(_) => {
+                    (node.span(), true)
+                }
+                AstKind::TSTypeAnnotation(_)
+                | AstKind::TSTypeParameterDeclaration(_)
+                | AstKind::TSTypeParameterInstantiation(_) => (node.span(), false),
+                AstKind::TSAsExpression(e) => suffix(e.expression.span()),
+                AstKind::TSSatisfiesExpression(e) => suffix(e.expression.span()),
+                AstKind::TSTypeAssertion(e) => {
+                    (Span::new(e.span.start, e.expression.span().start), false)
+                }
+                // In `typeof x!.p`, the member still evaluates x.
+                AstKind::TSNonNullExpression(e) => suffix(e.expression.span()),
+                _ => continue,
+            };
+            locals.types.push(erased);
         }
-        locals.annotations.sort_unstable_by_key(|&(start, _)| start);
-        return locals;
+        locals.types.sort_unstable_by_key(|(span, _)| span.start);
     }
     let scoping = built.semantic.scoping();
     let mut numbers: Option<HashSet<ReferenceId>> = None;
     let checked_name = |name: &str| name == "crypto" || super::is_foreign_global(name);
-    for node in built.semantic.nodes().iter() {
+    let bound = |symbol: Option<SymbolId>, node: NodeId| {
+        symbol.is_some_and(|symbol| {
+            !typescript
+                || (runtime_binding(&built.semantic, symbol) && !in_merged(&built.semantic, node))
+        })
+    };
+    for node in nodes.iter() {
         let span = match node.kind() {
             AstKind::ComputedMemberExpression(member) => {
-                let nums = numbers.get_or_insert_with(|| numeric_references(&built.semantic));
-                if numeric(&member.expression, Some(nums), 0) {
-                    locals.numeric_members.insert(member.span.end as usize);
+                let nums = if typescript && in_merged(&built.semantic, node.id()) {
+                    None
+                } else {
+                    Some(&*numbers.get_or_insert_with(|| numeric_references(&built.semantic)))
+                };
+                if numeric(&member.expression, nums, 0) {
+                    locals.safe_brackets.insert(member.span.end as usize);
+                } else if typescript {
+                    locals.unproved_members.insert(member.span.end as usize);
                 }
                 continue;
             }
+            // Without semicolons an array can follow what looks like its receiver.
+            AstKind::ArrayExpression(_) | AstKind::ArrayAssignmentTarget(_) => {
+                locals.safe_brackets.insert(node.kind().span().end as usize);
+                continue;
+            }
+            // An enum member is emitted as a string key.
+            AstKind::TSEnumMember(member) => member.id.span(),
             AstKind::ExportSpecifier(spec) if spec.exported.name() == "crypto" => {
                 spec.exported.span()
             }
-            AstKind::BindingIdentifier(id) if checked_name(&id.name) => id.span,
+            AstKind::BindingIdentifier(id)
+                if checked_name(&id.name) && bound(id.symbol_id.get(), node.id()) =>
+            {
+                id.span
+            }
             AstKind::IdentifierReference(id)
                 if checked_name(&id.name)
-                    && id
-                        .reference_id
-                        .get()
-                        .is_some_and(|r| scoping.has_binding(r)) =>
+                    && id.reference_id.get().is_some_and(|r| {
+                        bound(scoping.get_reference(r).symbol_id(), node.id())
+                    }) =>
             {
                 id.span
             }
@@ -135,6 +215,36 @@ fn build_locals(src: &str, scope: Scope, parsed: &mut ParserReturn<'_>) -> Local
             .insert((span.start as usize, span.end as usize));
     }
     locals
+}
+
+/// Whether a TypeScript declaration still binds its name once types are erased.
+/// `declare`, types and overload signatures leave a read of the host global.
+fn runtime_binding(semantic: &Semantic<'_>, symbol: SymbolId) -> bool {
+    let scopes = semantic.scoping();
+    let flags = scopes.symbol_flags(symbol);
+    let first = semantic.nodes().kind(scopes.symbol_declaration(symbol));
+    // A parameter property also emits a class field, whose name is not a local.
+    if flags.is_ambient() || matches!(first, AstKind::FormalParameter(p) if p.has_modifier()) {
+        return false;
+    }
+    let has_body = |kind| matches!(kind, AstKind::Function(f) if f.body.is_some());
+    flags.intersects(SymbolFlags::Variable | SymbolFlags::Class)
+        || has_body(first)
+        || scopes
+            .symbol_redeclarations(symbol)
+            .iter()
+            .any(|again| has_body(semantic.nodes().kind(again.declaration)))
+}
+
+/// A name in a namespace or enum body can be a member of another declaration
+/// that merges with it, so its lexical binding proves nothing.
+fn in_merged(semantic: &Semantic<'_>, node: NodeId) -> bool {
+    semantic.nodes().ancestor_kinds(node).any(|kind| {
+        matches!(
+            kind,
+            AstKind::TSNamespaceDeclaration(_) | AstKind::TSEnumDeclaration(_)
+        )
+    })
 }
 
 /// The manifest records possible uses. Only a runtime dependency on the
@@ -234,7 +344,8 @@ fn numeric(expr: &Expression<'_>, numbers: Option<&HashSet<ReferenceId>>, depth:
     let known =
         |id: Option<ReferenceId>| numbers.is_some_and(|set| id.is_some_and(|r| set.contains(&r)));
     let operand = |expr| numeric(expr, numbers, depth + 1);
-    match expr.without_parentheses() {
+    // A type assertion returns its operand unchanged and proves nothing itself.
+    match expr.get_inner_expression() {
         Expression::NumericLiteral(_) => true,
         Expression::Identifier(id) => known(id.reference_id.get()),
         Expression::UpdateExpression(_) => true,
@@ -310,6 +421,7 @@ fn numeric_references(semantic: &Semantic<'_>) -> HashSet<ReferenceId> {
         let scope = scopes.symbol_scope_id(symbol);
         if !matches!(decl.id, BindingPattern::BindingIdentifier(_))
             || !scopes.symbol_redeclarations(symbol).is_empty()
+            || scopes.symbol_flags(symbol).is_ambient()
             || !decl.init.as_ref().is_some_and(independent_number)
             // Other segments can write a mutable module binding.
             || (scope == scopes.root_scope_id() && vars.kind != VariableDeclarationKind::Const)

@@ -21,6 +21,7 @@ pub fn shared_expressions(
         out: String::new(),
         root: checked.expanded.root.clone(),
         checked: &checked,
+        merged: None,
         format_used: Default::default(),
         records: Default::default(),
     };

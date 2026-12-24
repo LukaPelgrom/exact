@@ -79,6 +79,18 @@ impl<const DATA: bool, const EDITS: bool, const ROUTES: bool, const SELECT: u32>
 where
     Self: DataPath,
 {
+    /// The canvas must project even changes that may leave the revision unchanged.
+    #[cfg(exact_android_image_events)]
+    pub fn image_scene_pending(&self) -> bool {
+        #[cfg(exact_dialogs)]
+        if self.has_pending_dialog_commands() {
+            return true;
+        }
+        self.session
+            .as_ref()
+            .is_some_and(|session| self.view.status.has_scene(session.core()))
+    }
+
     pub(super) fn refused_at_posting(&self, event: &Event) -> Option<Verdict> {
         match event {
             Event::MousePress {
@@ -751,6 +763,14 @@ where
                     Some((k, n)) => (Some(k), n.node_type == NodeType::Image as u8),
                     None => (None, false),
                 };
+                // An earlier timer can change the source or close a dialog in this turn.
+                #[cfg(exact_android_image_events)]
+                if image
+                    && matches!(kind, NativeEvent::Load | NativeEvent::ImageError)
+                    && self.image_scene_pending()
+                {
+                    return Verdict::Dropped;
+                }
                 if (kind == NativeEvent::ImageError && !image)
                     || node == Some(Kind::Field)
                     || (kind == NativeEvent::Submit && node != Some(Kind::NativeView))
@@ -1303,55 +1323,6 @@ where
         }
         #[cfg(all(exact_native, not(exact_core_no_std)))]
         self.collect_dialog_commands();
-    }
-
-    /// Read the retained host offset after a refused scroll without sending another input.
-    #[cfg(debug_assertions)]
-    #[doc(hidden)]
-    pub fn probe_window_position(&self, node: u32) -> Option<ScrollPosition> {
-        let (session, id) = self.mounted_node(node)?;
-        let (offset, maximum) = session.observed_window_position(id)?;
-        Some(ScrollPosition { offset, maximum })
-    }
-
-    /// A desktop host with no pending input can move a buffered list in place.
-    #[cfg(not(exact_core_no_std))]
-    pub fn move_quiet_window(&mut self, node: u32, offset: f64) -> bool {
-        if const { SELECT & WINDOWS == 0 } {
-            return false;
-        }
-        let Some((session, id)) = self.mounted_node(node) else {
-            return false;
-        };
-        let within = |(_, max)| (0.0..=max).contains(&offset);
-        if self.covers(id, node) || !session.window_position(id).is_some_and(within) {
-            return false;
-        }
-        let moved = self.session.as_mut().unwrap().move_quiet_window(id, offset);
-        if moved {
-            self.view.forget_frames();
-        }
-        moved
-    }
-
-    /// Safe scroll-offset interval over which active drag/deceleration frames
-    /// need not wake the engine.
-    pub fn scroll_quiet_interval(&self, node: u32) -> Option<(f64, f64)> {
-        let (session, id) = self.mounted_node(node)?;
-        let (kind, _) = self.view.sites.site(session.core(), id)?;
-        if kind != Kind::Scroll || session.handler(id, EventKind::Scroll).is_some() {
-            return None;
-        }
-        if const { SELECT & WINDOWS != 0 } && session.window_position(id).is_some() {
-            return session.window_quiet_interval(id);
-        }
-        Some((f64::NEG_INFINITY, f64::INFINITY))
-    }
-
-    #[cfg(exact_native)]
-    pub fn scroll_coast_interval(&self, node: u32) -> Option<(f64, f64)> {
-        let (session, id) = self.mounted_node(node)?;
-        session.window_coast_interval(id)
     }
 
     /// Live views renewed in place by row rebinding since the previous read.

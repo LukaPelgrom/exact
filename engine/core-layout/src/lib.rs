@@ -769,7 +769,17 @@ impl CoreLayoutDriver {
             return Ok(false);
         };
         let space = meta.root_space().unwrap_or_default();
-        let next = match self.solve_uncached(id, kind, &style, space)? {
+        let mut solved = self.solve_uncached(id, kind, &style, space)?;
+        if self.tables.is_some() && kind.is_table_part() {
+            let mut out = match solved {
+                Some(out) => out,
+                None => self.box_style(kind, &style)?,
+            };
+            self.apply_table_style(id, kind, &style, &mut out);
+            out.overflow = Overflow::computed_pair(out.overflow);
+            solved = Some(out);
+        }
+        let next = match solved {
             Some(solved) if self.job.tree().style(key) == &solved => return Ok(false),
             Some(solved) => Rc::new(solved),
             None => {

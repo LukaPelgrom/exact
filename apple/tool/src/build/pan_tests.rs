@@ -36,7 +36,13 @@ fn seeded_a_layout_pan_only_covers_its_own_pan_handlers() {
 
 #[test]
 fn a_pan_without_styles_selects_input_and_the_uikit_scroll_policy() {
-    let plan = contract::compile("component App:\n  state x = 0\n  action shift(dx: number, dy: number):\n    x = x + dx\n  view:\n    view pan=shift\n").unwrap();
+    let app = crate::root().join("apple/development");
+    let (plan, map) = contract::compile_path_source_mapped(
+        &app.join("app.contract"),
+        "component App:\n  state x = 0\n  action shift(dx: number, dy: number):\n    x = x + dx\n  view:\n    view pan=shift\n",
+    )
+    .unwrap();
+    crate::build::resident::admit(&plan, &map, &app, &app, None).unwrap();
     assert!(crate::selection::uses_box_transforms(&plan));
     assert!(super::super::plan_uses_gesture_commits(&plan));
     assert!(!exact_apple_stamp::gesture::needs_gesture_bridge(&plan));
@@ -51,7 +57,7 @@ fn a_pan_without_styles_selects_input_and_the_uikit_scroll_policy() {
     let mut wired = String::new();
     SwiftHooks {
         transform: true,
-        layout_pan: layout_pan(&plan, false),
+        layout_pan: layout_pan(&plan),
         ..Default::default()
     }
     .emit(&mut wired);
@@ -197,38 +203,34 @@ fn check_pan_links(view: &str, axis: bool, selection: bool) {
     if view.contains("component Frame") {
         assert!(!plan.component_slots.is_empty());
     }
-    for reloadable in [false, true] {
-        let mut hooks = SwiftHooks {
-            transform: crate::selection::uses_box_transforms(&plan),
-            layout_pan: layout_pan(&plan, reloadable),
-            ..Default::default()
-        };
-        let mut sources = Vec::new();
-        hooks.attach_optional_bridges(
-            &crate::root(),
-            false,
-            &plan,
-            reloadable,
-            &mut String::new(),
-            &mut sources,
-        );
-        let mut links = String::new();
-        hooks.emit(&mut links);
-        let pan = exact_core_plan::presentation::hears_pan(&plan);
-        let selected = selection || (reloadable && pan);
-        let linked = |file: &str| sources.iter().any(|path| path.ends_with(file));
-        let case = format!("{view}, reloadable={reloadable}");
-        assert_eq!(linked("AxisLayoutPan.swift"), axis, "{case}");
-        assert_eq!(
-            links.contains("func scrollDirection("),
-            pan && !axis,
-            "{case}"
-        );
-        assert_eq!(linked("PanSelection.swift"), selected, "{case}");
-        assert_eq!(
-            links.contains("typealias PanSelection = ScrollPolicyPan"),
-            pan && !selected,
-            "{case}"
-        );
-    }
+    let mut hooks = SwiftHooks {
+        transform: crate::selection::uses_box_transforms(&plan),
+        layout_pan: layout_pan(&plan),
+        ..Default::default()
+    };
+    let mut sources = Vec::new();
+    hooks.attach_optional_bridges(
+        &crate::root(),
+        false,
+        &plan,
+        false,
+        &mut String::new(),
+        &mut sources,
+    );
+    let mut links = String::new();
+    hooks.emit(&mut links);
+    let pan = exact_core_plan::presentation::hears_pan(&plan);
+    let linked = |file: &str| sources.iter().any(|path| path.ends_with(file));
+    assert_eq!(linked("AxisLayoutPan.swift"), axis, "{view}");
+    assert_eq!(
+        links.contains("func scrollDirection("),
+        pan && !axis,
+        "{view}"
+    );
+    assert_eq!(linked("PanSelection.swift"), selection, "{view}");
+    assert_eq!(
+        links.contains("typealias PanSelection = ScrollPolicyPan"),
+        pan && !selection,
+        "{view}"
+    );
 }

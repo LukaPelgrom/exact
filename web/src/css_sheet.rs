@@ -280,6 +280,7 @@ pub(crate) struct Sheet {
     mark: String,
     slot: String,
     finalized: bool,
+    named: bool,
     current_doc: usize,
     index: BTreeMap<Arc<str>, usize>,
     entries: Vec<Entry>,
@@ -505,9 +506,14 @@ impl Sheet {
         }
     }
 
+    /// Lets documents projected again take the classes of the finalized table.
+    pub(crate) fn resume(&mut self) {
+        self.finalized = false;
+    }
+
     pub(crate) fn finalize(&mut self) {
         self.finalized = true;
-        if !self.enabled {
+        if !self.enabled || std::mem::replace(&mut self.named, true) {
             return;
         }
         let mut candidates: Vec<(usize, usize)> = self

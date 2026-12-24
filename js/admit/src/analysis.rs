@@ -294,7 +294,11 @@ pub(crate) fn is_computed_member_bracket(
     in_async_context: bool,
     last_rbrace_was_expr: bool,
 ) -> bool {
-    let Some(prev_idx) = open_idx.checked_sub(1) else {
+    // A non-null assertion (`recv![key]`) leaves the receiver before it.
+    let Some(prev_idx) = tokens[..open_idx]
+        .iter()
+        .rposition(|t| t.kind != TokKind::Other('!'))
+    else {
         return false;
     };
     let prev_after_dot = prev_idx

@@ -136,6 +136,22 @@ internal fun fastCoreMask(capacities: List<Int>): Long {
     return if (mask.countOneBits() in 2 until capacities.size) mask else 0L
 }
 
+// A decoded whole frame will sync its dialogs before the UI can draw.
+internal inline fun <T> decodeScene(
+    scheme: Boolean?,
+    decode: () -> T,
+    show: (dark: Boolean, syncingDialogs: Boolean) -> Unit,
+    refuse: (Throwable) -> T,
+): T {
+    val commands = try {
+        decode()
+    } catch (error: Throwable) {
+        return refuse(error)
+    }
+    if (scheme != null) show(scheme, true)
+    return commands
+}
+
 internal enum class DrainOutcome {
     IDLE,
     WITHHELD,

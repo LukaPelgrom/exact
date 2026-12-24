@@ -217,6 +217,20 @@ impl TableTracks {
 }
 
 impl GridFrame {
+    /// A top caption covers the table's inline edges and the spacing before the next row.
+    /// Deduct that much during track sizing and restore it when laying out the caption.
+    pub(super) fn caption_extra(&self, item: Item, axis: usize) -> LayoutUnit {
+        if axis == 0 {
+            return self.geometry.as_ref().unwrap().edges[0];
+        }
+        let rows = self.axes[1].as_ref().unwrap();
+        if self.range(item, 1).end < rows.count() {
+            rows.gap()
+        } else {
+            LayoutUnit::ZERO
+        }
+    }
+
     /// Returns whether the item's height still counts towards a table's rows.
     #[cold]
     pub(crate) fn read_table_item(

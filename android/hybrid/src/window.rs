@@ -126,17 +126,7 @@ impl Session {
         if (preferences & 1 != 0) == reduced {
             return false;
         }
-        // A change can start a timer without changing the scene.
-        match self.engine.resize_preferences(preferences ^ 1) {
-            exact_engine_api::Verdict::Accepted | exact_engine_api::Verdict::Idle => {
-                self.pump_loader(now_ms);
-            }
-            verdict => {
-                let why = self.engine.resize_refusal().map(|r| r.detail);
-                let why = why.unwrap_or_default();
-                self.error = format!("reduced motion refused: {verdict:?} {why}");
-            }
-        }
+        self.update_preferences(preferences ^ 1, "reduced motion", now_ms);
         true
     }
 
@@ -226,7 +216,7 @@ impl Session {
         rooted: bool,
         initial_url: &str,
         saved_nav: Option<&[u8]>,
-        inputs: crate::BootInputs<'_>,
+        mut inputs: crate::BootInputs<'_>,
         viewport: Viewport,
         insets: SafeAreaInsets,
         measure: M,
@@ -243,62 +233,20 @@ impl Session {
             wake,
         )
         .map_err(|r| format!("the session refused the plan: {r}"))?;
-        let crate::BootInputs { kept, ibc, .. } = inputs;
-        #[cfg(any(exact_wall_clock, not(exact_core_product)))]
-        let wall_clock = crate::wall_clock::launch_facts(&mut engine, inputs.wall_clock);
         #[cfg(any(test, exact_root_settings))]
         if let Some(settings) = &app.settings {
             engine.set_root_settings(settings.clone());
         }
-        #[cfg(exact_material_type)]
-        engine.stage_window_font(inputs.material);
-        #[cfg(any(test, exact_reduced_motion))]
-        engine.resize_preferences(inputs.reduced_motion.into());
         before_open(&mut engine)?;
-        #[cfg(feature = "ibex-carrier")]
-        let carrier = crate::core_engine::open_ibc_carrier(&engine, ibc)?;
-        #[cfg(not(feature = "ibex-carrier"))]
-        crate::core_engine::refuse_unlinked_ibc(&engine, ibc)?;
+        if !is_primary || rooted {
+            inputs.kept = None;
+        }
         let url = if initial_url.is_empty() {
             "/"
         } else {
             initial_url
         };
-        #[cfg(exact_native)]
-        if insets != SafeAreaInsets::default() {
-            let _ =
-                exact_engine_api::InsetViewport::resize_with_insets(&mut engine, viewport, insets);
-        }
-        #[cfg(not(exact_native))]
-        let _ = insets;
-        let open_res = match kept.filter(|b| is_primary && !rooted && !b.is_empty()) {
-            Some(bytes) => exact_engine_api::KeptAnswers::open_kept(&mut engine, url, bytes),
-            None => engine.open(url),
-        };
-        open_res.map_err(|r| {
-            #[cfg(exact_android_diagnostics)]
-            crate::log_warning(crate::style_warning("launch", &r.detail));
-            format!(
-                "the window refused to open {}: {:?} ({})",
-                url_named(url),
-                r.reason,
-                r.fix
-            )
-        })?;
-        if let Some(bytes) = saved_nav.filter(|b| !b.is_empty()) {
-            let _ = engine.restore_nav_snapshot(bytes);
-        }
-        let mut session = Self::from_engine(
-            engine,
-            #[cfg(any(exact_wall_clock, not(exact_core_product)))]
-            wall_clock,
-        );
-        #[cfg(feature = "ibex-carrier")]
-        {
-            session.ibex = carrier;
-        }
-        session.pump_loader(0);
-        Ok(session)
+        Self::open_window(engine, viewport, insets, inputs, url, saved_nav)
     }
 
     /// Drain the owner for changed subscriptions and report any refusal.

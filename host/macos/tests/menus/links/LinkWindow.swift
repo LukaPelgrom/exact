@@ -138,16 +138,90 @@ extension ExactMacAppDelegate {
     precondition(registry.liveCount == 3)
     checkName(registry.findWindow(sessionId: 5, targetId: nil)!, "")
     window.setFrame(NSRect(x: 80, y: 90, width: 600, height: 400), display: false)
+    // No display shows this frame.
+    UserDefaults.standard.set("{{90000, 90000}, {900, 640}}", forKey: "exact:window:compose")
     click("compose")
-    guard registry.liveCount == 4, let compose = registry.findWindow(sessionId: 6, targetId: nil)
+    guard registry.liveCount == 4, var compose = registry.findWindow(sessionId: 6, targetId: nil)
     else { fatalError("expected a distinct named window at the same URL") }
     checkName(compose, "compose")
     precondition(compose.contentView?.bounds.size == minimum)
+    guard NSScreen.main!.visibleFrame.intersects(compose.frame)
+    else { fatalError("Compose opened at \(compose.frame)") }
     precondition(compose.styleMask.contains(.miniaturizable))
     click("compose")
     precondition(registry.liveCount == 4)
     precondition(registry.findWindow(sessionId: 6, targetId: nil) === compose)
     checkMinimum(compose)
+    // Each page changes its title bar after the window opens.
+    var id: UInt64 = 6
+    func reopen(_ name: String, _ first: ExactWindow) -> ExactWindow {
+      var current = first
+      let count = registry.liveCount
+      let size = NSSize(width: 900, height: 640)
+      let dock = NSScreen.main!.visibleFrame.minY
+      for left in [
+        NSRect(origin: NSPoint(x: 120, y: 240), size: first.minSize),
+        NSRect(origin: NSPoint(x: 120, y: 240), size: size),
+        NSRect(origin: NSPoint(x: 120, y: dock), size: size),
+      ] {
+        current.setFrame(left, display: false)
+        for _ in 0..<2 {
+          id += 1
+          current.close()
+          click(name)
+          let next = registry.findWindow(sessionId: id, targetId: nil)
+          guard registry.liveCount == count, let next, next.frame == left else {
+            fatalError("\(name) left at \(left) reopened at \(next?.frame ?? .zero)")
+          }
+          current = next
+        }
+      }
+      return current
+    }
+    compose = reopen("compose", compose)
+    precondition(compose.toolbar != nil)
+    // This frame fits the screen until the toolbar attaches.
+    let visible = NSScreen.main!.visibleFrame
+    let low = NSRect(x: 120, y: visible.minY, width: 900, height: 640)
+    compose.close()
+    UserDefaults.standard.set(NSStringFromRect(low), forKey: "exact:window:compose")
+    click("compose")
+    id += 1
+    compose = registry.findWindow(sessionId: id, targetId: nil)!
+    guard compose.frame.height > low.height, visible.contains(compose.frame)
+    else { fatalError("the toolbar left Compose at \(compose.frame)") }
+    checkMinimum(compose)
+    click("cover")
+    id += 1
+    let cover = reopen("cover", registry.findWindow(sessionId: id, targetId: nil)!)
+    guard cover.styleMask.contains(.fullSizeContentView), cover.toolbar != nil
+    else { fatalError("the page did not cover its toolbar") }
+    // The window rests on the Dock, and a plain title bar makes it taller.
+    let page = cover.sessionView!
+    guard page.performAccessiblePress(page.testIds.first { $0.value == "done" }!.key),
+      !cover.styleMask.contains(.fullSizeContentView), cover.frame.height > 640,
+      visible.contains(cover.frame)
+    else { fatalError("the plain title bar left the page at \(cover.frame)") }
+    cover.close()
+    click("fresh")
+    let unnamed = registry.findWindow(sessionId: id + 1, targetId: nil)!
+    let placed = unnamed.frame
+    unnamed.setFrameOrigin(NSPoint(x: 40, y: 50))
+    unnamed.close()
+    click("fresh")
+    let another = registry.findWindow(sessionId: id + 2, targetId: nil)!
+    precondition(another.frame == placed)
+    another.close()
+    func stored(_ name: String) -> NSRect? {
+      UserDefaults.standard.string(forKey: "exact:window:\(name)").map(NSRectFromString)
+    }
+    // A changed login closes the window before its first page.
+    let late = registry.openAuxiliaryWindow(
+      planData: planData, url: "/preferences", title: "", size: minimum,
+      targetId: "exact:window:late",
+      reuse: false, epoch: exact_app_auth_epoch(appHandle) + 1)
+    guard registry.liveCount == 4, late.sessionView?.snapshot == nil, stored("late") == nil
+    else { fatalError("a window without a page stored \(stored("late") ?? .zero)") }
     window.resignKey()
     compose.becomeKey()
     let share = NSEvent.keyEvent(
@@ -255,5 +329,16 @@ extension ExactMacAppDelegate {
     precondition(host.retired)
     precondition(NSApp.delegate?.applicationDockMenu?(NSApp) == nil)
     choose(beforeClose, pinned: true)
+    // Quitting closes no window, so it records the frames itself.
+    let quit = NSRect(x: 160, y: 180, width: 920, height: 660)
+    let settings = quit.offsetBy(dx: 40, dy: 30)
+    compose.setFrame(quit, display: false)
+    fromMenu.setFrame(settings, display: false)
+    closeAuxiliarySessions(self)
+    guard compose.frame == quit, let frame = stored("compose"), frame.width == quit.width,
+      frame.minX == quit.minX, frame.maxY == quit.maxY, stored("settings") == settings
+    else {
+      fatalError("quit stored \(stored("compose") ?? .zero), \(stored("settings") ?? .zero)")
+    }
   }
 }

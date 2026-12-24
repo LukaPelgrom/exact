@@ -917,3 +917,6 @@ fn local_scheme_updates_auto_icons_and_shadow_ink() {
         [dark, paint(false, 0xff123456), dark]
     );
 }
+
+#[path = "session/scheme.rs"]
+mod scheme;

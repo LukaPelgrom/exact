@@ -9,6 +9,8 @@ internal const val IMAGE_EVENTS = false
 
 internal fun ImageDemandSpec.captureImageNode(id: Int) {}
 
+internal fun ImageStore.suspendImageEvents() {}
+
 internal fun ImageStore.bindImageEvents(
     scene: SceneState,
     owner: OwnerGate,

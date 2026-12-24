@@ -16,6 +16,7 @@ internal fun syncSceneImageDemands(
     vpH: Float,
     isDialogOpen: (Int) -> Boolean = { false },
 ) {
+    if (IMAGE_EVENTS && scene.revision == 0L) return
     if (scene.imageNodesByUrl.isEmpty()) {
         images.syncSceneNodes(emptyList())
         return

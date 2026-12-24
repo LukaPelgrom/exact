@@ -1091,9 +1091,12 @@ func refreshNavigationInsets(_ host: SessionView, route: UInt32? = nil) {
     {
       win.toolbarStyle = .unifiedCompact
     }
+    let before = win.frame
     win.toolbar = toolbar
     if prevSize.width > 0 && prevSize.height > 0 {
       win.setContentSize(prevSize)
+      // The window was too tall until its content shrank back, and AppKit lifts it off the Dock.
+      win.keepTop(of: before)
     }
 }
 "#,

@@ -573,7 +573,16 @@ fn admitted_writer(plan: &Plan, hooks: &Hooks, render: Render) -> String {
     let mut cold = ColdControls::default();
     (cold.press, cold.reader) = (render.press, true);
     cold.cut(plan, hooks);
-    cold_doors(&mut recorder, cold, &[], true, false, None);
+    cold_doors(
+        &mut recorder,
+        cold,
+        &Default::default(),
+        &[],
+        true,
+        false,
+        false,
+        None,
+    );
     [
         recorder,
         cold.activation(),
@@ -769,7 +778,16 @@ fn recorder_samples_the_kinds_of_field_its_plan_has() {
     let mut cold = ColdControls::default();
     (cold.press, cold.reader) = (true, true);
     let mut uncut = String::new();
-    cold_doors(&mut uncut, cold, &[], true, false, None);
+    cold_doors(
+        &mut uncut,
+        cold,
+        &Default::default(),
+        &[],
+        true,
+        false,
+        false,
+        None,
+    );
     assert_eq!(sampled(&uncut), format!("{NOT_TEXT},textarea"));
     assert!(
         uncut.contains("if(n===active)last=n;else edit(n);"),

@@ -1,60 +1,74 @@
 use super::SwiftHooks;
 
 #[test]
-fn stamp_templates_link_gesture_readers_even_for_a_text_placeholder() {
-    let plan = contract::compile(include_str!("../../../development/app.contract")).unwrap();
+fn a_text_seed_links_the_gesture_readers_each_host_can_use_later() {
     use crate::build::{
         core_product::{Own, Selected},
         prebuilt::Recipe,
-        BuildAction, ResidentKind,
+        swift_link, BuildAction, ResidentKind,
     };
+    let app = crate::root().join("apple/development");
+    let plan = contract::compile(include_str!("../../../development/app.contract")).unwrap();
     let pack = Recipe::SIMULATOR_PACK;
-    let interactive = Recipe::new(ResidentKind::Core);
-    for (action, resident, template) in [
-        (BuildAction::LinkOwn(Own::DynamicCore), None, true),
-        (BuildAction::Compile, Some(&pack), true),
-        (BuildAction::Compile, Some(&interactive), false),
+    let core = Recipe::new(ResidentKind::Core);
+    let calls = Recipe::new(ResidentKind::Calls);
+    let canvas = Recipe::new(ResidentKind::Canvas);
+    let canvas_calls = Recipe::new(ResidentKind::CanvasCalls);
+    for (action, resident, pan, bridge) in [
+        (BuildAction::LinkOwn(Own::DynamicCore), None, true, true),
+        (BuildAction::Compile, Some(&pack), true, true),
+        (BuildAction::Compile, Some(&core), true, false),
+        (BuildAction::Compile, Some(&calls), true, false),
+        (BuildAction::Compile, Some(&canvas), false, false),
+        (BuildAction::Compile, Some(&canvas_calls), false, false),
         (
             BuildAction::ModuleHost(std::path::Path::new("kit")),
             None,
             false,
+            false,
         ),
-        (BuildAction::LinkOwn(Own::Core), None, false),
+        (BuildAction::LinkOwn(Own::Core), None, false, false),
     ] {
-        let mut hooks = SwiftHooks {
-            transform: true,
-            ..Default::default()
-        };
-        hooks.select_gestures(&plan, &Selected::of(&action), resident);
+        let own = Selected::of(&action);
         let mut sources = Vec::new();
+        let mut hooks = swift_link::select_opt_in_hosts(
+            &plan,
+            &app,
+            resident.is_some_and(|r| r.kind.draws()),
+            resident.is_some(),
+            own.is_dynamic_core(),
+            &mut sources,
+            &own,
+        )
+        .unwrap();
+        hooks.select_gestures(&plan, &own, resident);
         hooks.attach_optional_bridges(
-            &crate::root(),
+            &app,
             false,
             &plan,
-            true,
+            resident.is_some() || own.is_dynamic_core(),
             &mut String::new(),
             &mut sources,
         );
-        for reader in [
-            "AxisLayoutPan.swift",
-            "PanSelection.swift",
-            "AppleReorder.swift",
+        for (reader, expected) in [
+            ("LayoutPan.swift", pan),
+            ("AxisLayoutPan.swift", pan),
+            ("PanSelection.swift", pan),
+            ("GestureBridge.swift", bridge),
+            ("AppleReorder.swift", bridge),
         ] {
             assert_eq!(
                 sources.iter().any(|path| path.ends_with(reader)),
-                template,
+                expected,
                 "{reader}"
             );
         }
         let mut links = String::new();
         hooks.emit(&mut links);
-        for reader in [
-            "ExactGestureBridge.sync(",
-            "func dispatchGestureCommit(",
-            "return LayoutPan",
-        ] {
-            assert_eq!(links.contains(reader), template, "{reader}");
-        }
+        assert_eq!(links.contains("return LayoutPan"), pan);
+        assert_eq!(links.contains("ExactGestureBridge.sync("), bridge);
+        assert_eq!(links.contains("func dispatchGestureCommit("), bridge);
+        assert_eq!(hooks.gesture_commits, bridge);
     }
 }
 

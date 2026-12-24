@@ -304,7 +304,7 @@ impl crate::Session {
             viewport,
         )?;
         install_with_bridge(&mut engine, Some(&decoded_plan), bridge);
-        Self::finish_boot(
+        Self::open_window(
             engine,
             viewport,
             insets,
@@ -312,6 +312,8 @@ impl crate::Session {
                 kept,
                 ..Default::default()
             },
+            "/",
+            None,
         )
     }
 

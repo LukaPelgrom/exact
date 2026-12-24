@@ -6,17 +6,18 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
 #[test]
-fn reduced_motion_is_known_when_the_first_state_is_initialized() {
+fn window_preferences_are_known_when_the_first_state_is_initialized() {
     let plan = contract::compile(
-        r#"type Media = { prefersReducedMotion: bool }
+        r#"type Media = { prefersReducedMotion: bool, prefersColorScheme: string }
 component App:
   resource media = exactViewport() as shape Media
   view:
-    Intro(still=media.prefersReducedMotion)
-component Intro(still: bool):
+    Intro(still=media.prefersReducedMotion, scheme=media.prefersColorScheme)
+component Intro(still: bool, scheme: string):
   state launch = still
+  state initial = scheme
   view:
-    text (launch ? "still" : "animate")
+    text `${initial}:${launch ? "still" : "animate"}`
 "#,
     )
     .unwrap()
@@ -27,8 +28,13 @@ component Intro(still: bool):
         font: 16.,
     };
     let app = super::AndroidApp::from_bytes(&plan).unwrap();
-    for (reduced_motion, expected) in [(true, "still"), (false, "animate")] {
+    for (dark, reduced_motion, expected) in [
+        (true, true, "dark:still"),
+        (false, false, "light:animate"),
+        (true, false, "dark:animate"),
+    ] {
         let inputs = || crate::BootInputs {
+            dark,
             reduced_motion,
             ..Default::default()
         };
@@ -123,6 +129,7 @@ component App:
     )
     .unwrap();
     let mut session = open_with_kept(&Store::default(), &plan, None);
+    assert!(session.set_dark(true));
     let mut sample = session.engine().viewport_sample();
     sample.preferences = 16 | 2;
     sample.safe_area.top = 24.;
@@ -138,6 +145,12 @@ component App:
         );
         sample.preferences = 16 | 2 | u32::from(reduced);
         assert_eq!(session.engine().viewport_sample(), sample);
+        for dark in [false, true] {
+            assert!(session.set_dark(dark));
+            sample.preferences ^= 16;
+            assert_eq!(session.engine().viewport_sample(), sample);
+            session.take_and_acknowledge_delta().unwrap();
+        }
         assert!(!session.set_reduced_motion(reduced, 0));
         assert!(session.take_delta().is_none());
     }

@@ -18,7 +18,7 @@ component Links:
   action pin:
     pinned = !pinned
   view:
-    main navigationKey=`${top(nav).id}` navigate=follow width=360 height=240 -exact-menu-remove="minimize back" -exact-menu-keys="close-window=none":
+    main navigationKey=`${top(nav).id}` navigate=follow viewport-fit=(page.name == "cover" && moves == 0 ? "cover" : "auto") width=360 height=280 -exact-menu-remove="minimize back" -exact-menu-keys="close-window=none":
       text `Name ${page.name}.`
       if top(nav).name == "home":
         link href="/preferences" aria-keyshortcuts="Meta+," width=160 height=40 testId="preferences":
@@ -27,6 +27,8 @@ component Links:
           text "New window"
         link href="/preferences" target="compose" width=160 height=40 testId="compose":
           text "Compose"
+        link href="/preferences" target="cover" width=160 height=40 testId="cover":
+          text "Cover"
         link href="/privacy" target="settings" width=160 height=40 testId="privacy":
           text "Edit privacy"
         button -exact-menu="dock" aria-label="Pin" press=pin:
@@ -35,6 +37,8 @@ component Links:
         column navigationKey=`${top(nav).id}` width=360 height=150:
           header display="flex":
             text (top(nav).name == "privacy" ? "Privacy" : "General") role="heading" aria-level=1
+            if page.name == "cover":
+              button "Done" testId="done" press=move
             if page.name == "compose":
               button "Share" aria-label="Share" -exact-menu="file" aria-keyshortcuts="Meta+Shift+S" disabled=(shares > 0) press=share
               button "Archive" -exact-menu="file" press=move

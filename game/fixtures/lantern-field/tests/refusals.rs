@@ -1024,54 +1024,63 @@ fn all_cases() -> Vec<Case> {
 }
 
 fn expected_fixture() -> std::collections::BTreeMap<&'static str, String> {
-    include_str!("refusals_bb9d1e53.txt")
-        .lines()
-        .filter(|l| !l.is_empty())
-        .map(|l| {
-            let (k, v) = l.split_once('\t').expect("tab-separated fixture row");
-            (k, unescape(v))
-        })
-        .collect()
+    let mut expected = std::collections::BTreeMap::new();
+    for line in include_str!("refusals_bb9d1e53.txt").lines() {
+        let (name, text) = line.split_once('\t').expect("tab-separated fixture row");
+        let previous = expected.insert(name, unescape(text));
+        assert!(previous.is_none(), "duplicate fixture {name}");
+    }
+    expected
 }
 
-fn check_sentence(name: &str, got: &str, want: &str) -> Result<(), String> {
-    if got != want {
-        return Err(format!("{name}:\n  got:  {got:?}\n  want: {want:?}"));
+fn sentence_differences<'a>(sentences: impl IntoIterator<Item = (&'a str, String)>) -> String {
+    let mut expected = expected_fixture();
+    let mut differences = Vec::new();
+    for (name, got) in sentences {
+        match expected.remove(name) {
+            None => differences.push(format!("unexpected or repeated refusal {name}")),
+            Some(want) if got != want => {
+                differences.push(format!("{name}:\n  got:  {got:?}\n  want: {want:?}"));
+            }
+            _ => {}
+        }
     }
-    Ok(())
+    for name in expected.keys() {
+        differences.push(format!("missing refusal {name}"));
+    }
+    differences.join("\n")
 }
 
 #[cfg(not(exact_delivery_refusals))]
 #[test]
 fn development_refusals_match_bb9d1e53_word_for_word() {
-    let expected = expected_fixture();
-    let mut mismatches = Vec::new();
-    let cases = all_cases();
-    assert_eq!(cases.len(), expected.len(), "case count matches fixture");
-    for (name, call) in cases {
-        let got = panic_text(call);
-        let want = expected
-            .get(name)
-            .unwrap_or_else(|| panic!("missing fixture {name}"));
-        if let Err(diff) = check_sentence(name, &got, want) {
-            mismatches.push(diff);
-        }
-    }
-    assert!(
-        mismatches.is_empty(),
-        "{} refusal sentence(s) differed from bb9d1e53:\n{}",
-        mismatches.len(),
-        mismatches.join("\n")
-    );
+    let sentences = all_cases()
+        .into_iter()
+        .map(|(name, call)| (name, panic_text(call)));
+    let diff = sentence_differences(sentences);
+    assert!(diff.is_empty(), "{diff}");
 }
 
 #[cfg(not(exact_delivery_refusals))]
 #[test]
 fn seeded_altered_sentence_is_refused() {
-    let expected = expected_fixture();
-    let want = &expected["lantern.moths_range"];
-    let altered = "moths (199) must be in 200..=400; fix: choose a supported swarm size";
-    assert!(check_sentence("lantern.moths_range", altered, want).is_err());
+    let mut sentences = expected_fixture();
+    sentences.get_mut("lantern.moths_range").unwrap().push('!');
+    let diff = sentence_differences(sentences);
+    assert!(diff.contains("lantern.moths_range"), "{diff}");
+}
+
+#[cfg(not(exact_delivery_refusals))]
+#[test]
+fn seeded_repeated_refusal_cannot_replace_another() {
+    let missing = "lantern.field_scale_zero";
+    let repeated = "lantern.moths_range";
+    let mut sentences = expected_fixture();
+    sentences.remove(missing).unwrap();
+    let duplicate = (repeated, sentences[repeated].clone());
+    let diff = sentence_differences(sentences.into_iter().chain([duplicate]));
+    assert!(diff.contains(repeated), "{diff}");
+    assert!(diff.contains(missing), "{diff}");
 }
 
 #[cfg(exact_delivery_refusals)]
@@ -1081,13 +1090,8 @@ fn delivery_refusals_render_identically_to_bb9d1e53_via_sidecar() {
     use std::io::Write;
     use std::process::{Command, Stdio};
 
-    let expected = expected_fixture();
-    let cases = all_cases();
-    assert_eq!(cases.len(), expected.len(), "case count matches fixture");
-
     let mut payload_json = String::from("[");
-    let mut encoded_list: Vec<(&'static str, Vec<u8>)> = Vec::with_capacity(cases.len());
-    for (idx, (name, call)) in cases.into_iter().enumerate() {
+    for (idx, (name, call)) in all_cases().into_iter().enumerate() {
         let err = catch_unwind(AssertUnwindSafe(call)).expect_err("expected refusal panic");
         let refusal = err
             .downcast_ref::<Refusal>()
@@ -1104,7 +1108,6 @@ fn delivery_refusals_render_identically_to_bb9d1e53_via_sidecar() {
             payload_json.push(',');
         }
         payload_json.push_str(&format!("{{\"name\":{name:?},\"bytes\":{wire:?}}}"));
-        encoded_list.push((name, wire));
     }
     payload_json.push(']');
 
@@ -1114,9 +1117,10 @@ fn delivery_refusals_render_identically_to_bb9d1e53_via_sidecar() {
         .unwrap();
     let script = r#"
 import { readFile } from 'node:fs/promises';
-import { refusalSources, refusalTable } from './game/web/build.mjs';
+import { games, refusalSources, refusalTable } from './game/web/build.mjs';
 import { decodeRefusal } from './game/web/refusal.mjs';
-const tables = await Promise.all(refusalSources.map(async ([p, n]) => refusalTable(await readFile(p, 'utf8'), n)));
+const sources = refusalSources(games['lantern-field']);
+const tables = await Promise.all(sources.map(async ([p, n]) => refusalTable(await readFile(p, 'utf8'), n)));
 const table = Object.assign({}, ...tables);
 const items = JSON.parse(await Bun.stdin.text());
 for (const { name, bytes } of items) {
@@ -1142,24 +1146,10 @@ for (const { name, bytes } of items) {
     let out = child.wait_with_output().unwrap();
     assert!(out.status.success(), "bun sidecar decode failed");
     let stdout = String::from_utf8(out.stdout).unwrap();
-    let mut mismatches = Vec::new();
-    let mut count = 0usize;
-    for line in stdout.lines().filter(|l| !l.is_empty()) {
+    let sentences = stdout.lines().filter(|l| !l.is_empty()).map(|line| {
         let (name, rendered_esc) = line.split_once('\t').unwrap();
-        let rendered = unescape(rendered_esc);
-        let want = expected
-            .get(name)
-            .unwrap_or_else(|| panic!("missing fixture {name}"));
-        if let Err(diff) = check_sentence(name, &rendered, want) {
-            mismatches.push(diff);
-        }
-        count += 1;
-    }
-    assert_eq!(count, encoded_list.len());
-    assert!(
-        mismatches.is_empty(),
-        "{} delivery refusal rendering(s) differed from bb9d1e53:\n{}",
-        mismatches.len(),
-        mismatches.join("\n")
-    );
+        (name, unescape(rendered_esc))
+    });
+    let diff = sentence_differences(sentences);
+    assert!(diff.is_empty(), "{diff}");
 }

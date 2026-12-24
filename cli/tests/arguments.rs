@@ -188,7 +188,6 @@ fn installed(args: &[impl AsRef<std::ffi::OsStr>]) -> (i32, Value) {
 }
 
 #[test]
-#[cfg(all(windows, target_arch = "x86_64", target_env = "msvc"))]
 fn seeded_windows_hello_plan_requires_a_source_build() {
     let out = tempfile::tempdir().unwrap();
     let mut command = Command::new(env!("CARGO_BIN_EXE_exact"));
@@ -203,8 +202,21 @@ fn seeded_windows_hello_plan_requires_a_source_build() {
         assert!(output.status.success(), "{value}");
         value["result"].clone()
     };
-    let result = plan(&mut command);
-    assert_eq!(result["state"], "prepared", "{result}");
+    let missing = plan(command.env("PATH", out.path()));
+    assert_eq!(missing["state"], "blocked", "{missing}");
+    let needs_cargo = |result: &Value| {
+        result["blockers"].as_array().unwrap().iter().any(|b| {
+            let why = b.as_str().unwrap();
+            why.contains("Cargo") && why.contains("PATH")
+        })
+    };
+    assert!(needs_cargo(&missing), "{missing}");
+
+    let result = plan(command.env("PATH", std::env::var_os("PATH").unwrap()));
+    assert!(!needs_cargo(&result), "{result}");
+    if cfg!(all(windows, target_arch = "x86_64", target_env = "msvc")) {
+        assert_eq!(result["state"], "prepared", "{result}");
+    }
     assert_eq!(result["distributable"], false);
     assert_eq!(result["signed"], false);
     assert_eq!(result["permits_native_code_ota"], false);
@@ -248,7 +260,7 @@ fn windows_hello_runs_alone_with_the_admitted_plan() {
     assert!(verify.status.success());
     assert_eq!(
         verify.stdout,
-        contract::compile(include_str!("../../apps/hello/app.contract"))
+        contract::compile_native(include_str!("../../apps/hello/app.contract"))
             .unwrap()
             .encode()
     );

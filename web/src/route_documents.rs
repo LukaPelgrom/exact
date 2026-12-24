@@ -5,6 +5,7 @@
 use super::*;
 use crate::control_emission::pick;
 use std::collections::BTreeSet;
+use std::ops::Range;
 
 /// What every route of one publication reads.
 pub(crate) struct Shared<'a> {
@@ -52,10 +53,11 @@ pub(crate) struct Out {
     pub(crate) control_needs: BTreeMap<String, control::Needs>,
     pub(crate) elements: BTreeMap<String, exact_diag::Range>,
     pub(crate) region_links: BTreeMap<String, Vec<String>>,
-    pub(crate) activations: BTreeMap<String, std::ops::Range<usize>>,
+    pub(crate) activations: BTreeMap<String, Range<usize>>,
     pub(crate) region_scripts: BTreeMap<String, regions::Document>,
     pub(crate) long_list_hints: BTreeMap<String, list_hint::Hint>,
     pub(crate) tx_docs: Vec<region_tx::TxDoc>,
+    pub(crate) colds: BTreeMap<String, control::ColdControls>,
 }
 
 /// What only the sequential projection reads.
@@ -591,6 +593,10 @@ pub(crate) fn project(
         if (page.activation_module || shared.cache_session) && !page.activation.is_empty() {
             out.activations
                 .insert(file.clone(), html.len() - page.activation.len()..html.len());
+            if page.activation_module {
+                page.cold.deferred_media = page.cold.media && page.boot.startup.is_some();
+                out.colds.insert(file.clone(), page.cold);
+            }
         }
         if census.split_regions {
             if let Some(view) = page.activation_view {
@@ -637,6 +643,81 @@ pub(crate) fn project(
             plan.facts.replies.enabled(),
         );
     }
+    Ok(())
+}
+
+/// When early media events prevent a route from sharing one script, try logging edits on
+/// every page of the route. If the scripts still differ, inline scripts run before managed
+/// frames load, so pages with frames can omit the recorder for them.
+pub(crate) fn project_again(
+    shared: &Shared<'_>,
+    plan: &plan::Plan<'_>,
+    census: &mut census::Census,
+    snapshot: Option<&snapshot::Snapshot>,
+    without_drawing: Option<&plan::Plan<'_>>,
+    files: &mut BTreeMap<String, Vec<u8>>,
+    activations: &mut BTreeMap<String, Range<usize>>,
+) -> Result<(), Box<Diagnostic>> {
+    if !census.cold_documents.values().any(|cold| cold.media) {
+        return Ok(());
+    }
+    let mut routes = BTreeMap::<_, (Vec<_>, Vec<_>)>::new();
+    for (url, file) in shared.routes {
+        let Some(cold) = census.cold_documents.get(file) else {
+            continue;
+        };
+        let route = plan.route_pattern(url);
+        let route = route.or_else(|| plan.route_index().fallback());
+        let (docs, colds) = routes.entry(route).or_default();
+        docs.push((url.clone(), file.clone()));
+        colds.push(*cold);
+    }
+    for (docs, colds) in routes.into_values() {
+        let agree = |files: &BTreeMap<_, Vec<u8>>, activations: &BTreeMap<_, Range<usize>>| {
+            let mut scripts = docs.iter().map(|(_, file)| {
+                let range = activations.get(file)?;
+                Some(&files[file][range.clone()])
+            });
+            let first = scripts.next().flatten();
+            scripts.all(|script| script == first)
+        };
+        let log = |cold: &control::ColdControls| (cold.actions(), cold.choice_reader);
+        // A press or a submit keeps a log of its own, which the other documents would not have.
+        let logged = colds.iter().any(|cold| cold.actions())
+            && !colds.iter().any(|cold| cold.press || cold.submit)
+            && !colds.windows(2).all(|pair| log(&pair[0]) == log(&pair[1]));
+        let choices = colds.iter().any(|cold| cold.choice_reader);
+        let frames = colds.iter().any(|cold| cold.frames);
+        for (logged, wanted) in [(true, logged), (false, frames)] {
+            if !wanted || agree(files, activations) {
+                continue;
+            }
+            census.shared_log = logged.then_some(choices);
+            census.own_scripts = !logged;
+            census.css_sheet.resume();
+            let alone = Alone {
+                snapshot,
+                without_drawing,
+                readers: &mut Default::default(),
+            };
+            let mut out = Out::default();
+            project(shared, plan, census, &docs, alone, &mut out)?;
+            census.css_sheet.finalize_files(
+                &out.document_files,
+                &mut out.files,
+                &mut out.region_scripts,
+                &mut out.activations,
+                &mut census.boots,
+            );
+            if agree(&out.files, &out.activations) == logged {
+                files.extend(out.files);
+                activations.extend(out.activations);
+                census.cold_documents.extend(out.colds);
+            }
+        }
+    }
+    census.shared_log = None;
+    census.own_scripts = false;
     Ok(())
 }
 
@@ -782,5 +863,6 @@ impl Out {
         self.region_scripts.extend(part.region_scripts);
         self.long_list_hints.extend(part.long_list_hints);
         self.tx_docs.extend(part.tx_docs);
+        self.colds.extend(part.colds);
     }
 }

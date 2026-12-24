@@ -120,6 +120,8 @@ row_hooks! {
     modal_keys: bool = false,
     client_shell: bool = false,
     menu_pointer: bool = false,
+    /// Delivers the document's early media events, where no log of early presses does.
+    early_media: String = String::new(),
     layout_pan: bool = false,
     source_selection: bool = false,
     retain_events: bool = false,

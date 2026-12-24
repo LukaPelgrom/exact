@@ -1,0 +1,9 @@
+check = "RUSTFLAGS='--cfg exact_delivery_refusals' cargo test -j 4 --manifest-path game/Cargo.toml -p exact-game-lantern-field -p exact-game-collide -p exact-game-steer --test refusals --test delivery_refusals"
+
+gate = false
+
+requires = ["command -v bun"]
+
+paths = ["game", "gpu/device", "gpu/manifest", "gpu/ring/tests/wasm-bytes.mjs", "package.json", "bun.lock", "rust-toolchain.toml"]
+
+reason = "The delivery flag makes collision and steering send refusal codes and arguments. Lantern Field checks the sentences its page builds from them against the development fixture."

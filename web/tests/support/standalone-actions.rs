@@ -14,6 +14,9 @@ use core_engine::{TestEvent as Event, TestRunner as Runner};
 #[path = "standalone-apps.rs"]
 mod generated_apps;
 
+#[path = "standalone-calls.rs"]
+mod calls;
+
 pub(super) struct Case<'a> {
     name: &'a str,
     source: &'a str,
@@ -1138,16 +1141,6 @@ fn standalone_action_updates_the_day_label() {
         "day_label",
         crate::regressions_tests::DAY_BUTTON,
         &["label"],
-    ));
-}
-
-#[test]
-#[ignore = "Chrome compares floor, ceil, round, max and min labels with the runner across a press."]
-fn standalone_action_updates_number_math_labels() {
-    compare_in_browser(press(
-        "number_math",
-        crate::lowering::tests::MATH_BUTTON,
-        &["price", "rounded", "bounds"],
     ));
 }
 

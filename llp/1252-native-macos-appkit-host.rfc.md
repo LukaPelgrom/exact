@@ -2338,8 +2338,9 @@ The Settings shortcut on an internal link without a target opens
 link. An explicit target takes precedence. An action keeps its own handler.
 Show the active pane heading in the title bar. Disable minimize, zoom and
 tabbing. Repeating the Settings command keeps the shown pane. Remember
-its frame and pane for the same entry route and authorization epoch
-during this run. Closing the window still retires its session.
+its pane for the same entry route and authorization epoch during this
+run. Its frame is stored like that of any named window (LLP 1253.001 D2).
+Closing the window still retires its session.
 
 The four dimensions in `host.macos.window` measure content in points.
 `width` and `height` set the main window's opening size. Apply `minWidth`

@@ -41,6 +41,8 @@ component App:
   action afterAdd:
     if match added { case some(r) => r.ok, case none => false }:
       draft = ""
+  action retry:
+    refresh tags
   view:
     column:
       input value=draft
@@ -54,6 +56,9 @@ component App:
         text "Add"
       if shownError != "":
         text shownError testId="add-error"
+      if failed(tags):
+        text "Couldn't load tags."
+        button "Retry" press=retry
       for t in tags key=t.name:
         text t.name
 ```
@@ -65,10 +70,42 @@ returns `{"ok":true,"error":""}`. For a duplicate, return HTTP 200 with
 display the reason.
 
 A shaped reply refreshes the list and runs `afterAdd`. Only an accepted tag
-clears the draft. A transport failure sets `failed(added)` and leaves the draft
+clears the draft. A failed POST sets `failed(added)` and leaves the draft
 available to retry. The pending guard covers both Enter and the Add button. If
 a successful write closes a form, check that its route is still open first.
 See [a navigation stack](navigation-stack.md).
+
+## Retry the read after a successful save
+
+If the POST succeeds and the next GET fails, `failed(tags)` becomes true
+and `tags` keeps its last answer. Keep the loop outside the `if` so the
+rows stay visible. Retry sends only the GET.
+
+The example offers Retry after a failed first load too. Use this pattern
+on the web, where `current(tags)` is unavailable for an HTTP resource
+without pagination.
+
+For a native one-shot read, `current` lets you distinguish a failed
+refresh from a failed first load. Suppose a Swift query on iOS or macOS
+loads `cards` for a selected deck. Add this action to the component.
+
+```text
+action retry:
+  refresh cards
+```
+
+Place the button beside the list. It appears only if the read failed
+and the visible cards belong to the selected deck.
+
+```text
+if current(cards) && failed(cards):
+  button "Retry" press=retry
+```
+
+Read the cause with `match failure(cards) { case some(e) => e.code, case none => "" }`.
+Starting the retry clears the failure, even if the same cards come back.
+When the deck is a query argument, switching decks also clears the error
+as soon as the new request starts.
 
 ## Wait for a live read
 

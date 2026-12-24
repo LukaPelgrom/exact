@@ -26,7 +26,10 @@ mod ledger;
 mod native_views;
 #[path = "../../hybrid/compile/plan.rs"]
 mod plan;
-pub use plan::{needs_child_order, needs_gestures, needs_material_backdrop, read_plan, uses_ime};
+pub use plan::{
+    needs_child_order, needs_gestures, needs_material_backdrop, read_plan, reads_viewport_scheme,
+    uses_ime,
+};
 mod verify;
 mod world_table;
 

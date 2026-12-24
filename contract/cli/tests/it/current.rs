@@ -1,24 +1,26 @@
 //! LLP 1161.001: `current(x)`, whether a resource shows an answer to its
 //! current call arguments, through each row of D1's table.
 
-use crate::exact_runner::Kernel;
 use crate::exact_runner::{
-    Answer, DataError, DataSource, FailureKind, Outcome, Request, Response, Runner, Store, Value,
+    Answer, DataError, DataSource, Event, FailureKind, Kernel, Outcome, Request, Response, Runner,
+    Store, Value,
 };
 use exact_kernel_style::PropId;
 
-/// `search(q)` answers later, one request per query; `fail` makes the next
-/// replies failures.
 #[derive(Default)]
 struct Search {
-    fail: bool,
+    saves: usize,
 }
 
 impl DataSource for Search {
     fn query(&mut self, _: &str, _: &[Value]) -> Result<Value, DataError> {
         unreachable!()
     }
-    fn answer(&mut self, _: &mut Store, _: &str, args: &[Value]) -> Result<Answer, DataError> {
+    fn answer(&mut self, _: &mut Store, source: &str, args: &[Value]) -> Result<Answer, DataError> {
+        if source == "saveEdit" {
+            self.saves += 1;
+            return Ok(Answer::Now(Value::str("saved")));
+        }
         let q = args[0].as_str().unwrap_or("");
         Ok(Answer::Later(Request::get(&format!(
             "https://search.test/?q={q}"
@@ -29,10 +31,10 @@ impl DataSource for Search {
         _: &mut Store,
         _: &str,
         args: &[Value],
-        _: Outcome,
+        outcome: Outcome,
     ) -> Result<Answer, DataError> {
-        if self.fail {
-            return Err(DataError::Unavailable("offline".into()));
+        if let Outcome::Failed { message, .. } = outcome {
+            return Err(DataError::Unavailable(message));
         }
         Ok(Answer::Now(Value::str(&format!(
             "for {}",
@@ -41,20 +43,28 @@ impl DataSource for Search {
     }
 }
 
-const SRC: &str = "component App
-  state query = \"a\"
+const SRC: &str = r#"component App:
+  state query = "a"
   state tick = 0
   resource results = search(query) with tick as shape string else empty()
+  mutation saved as shape string refreshes results
   derive shown = current(results)
-  action search(q: string)
+  derive readFailed = failed(results)
+  derive code = match failure(results) { case some(e) => e.code, case none => "" }
+  action save:
+    send saved = saveEdit()
+  action search(q: string):
     query = q
-  action again
+  action retry:
     refresh results
-  action later
+  action later:
     tick = tick + 1
-  view
-    text (current(results) ? results : \"loading\") testId=\"out\"
-";
+  view:
+    column:
+      text (current(results) ? results : "loading") testId="out"
+      if current(results) && failed(results):
+        button "Retry" press=retry testId="retry"
+"#;
 
 fn boot() -> Runner<Search> {
     Runner::boot(
@@ -88,7 +98,7 @@ fn current<D: DataSource>(r: &Runner<D>) -> bool {
 
 fn text<D: DataSource>(r: &Runner<D>) -> String {
     let k = r.kernel();
-    let key = k.find_by_test_id("out").into_iter().next().unwrap();
+    let key = k.find_first_by_test_id("out").unwrap();
     k.node_by_key(key)
         .unwrap()
         .props
@@ -131,7 +141,7 @@ fn new_arguments_are_not_current_until_their_answer_lands() {
 fn a_refresh_and_a_with_value_leave_it_current() {
     let mut r = boot();
     land(&mut r, ok());
-    r.act("again", vec![]).unwrap();
+    r.act("retry", vec![]).unwrap();
     assert!(current(&r), "a refresh of the same arguments");
     assert_eq!(text(&r), "for a");
     land(&mut r, ok());
@@ -145,17 +155,35 @@ fn a_refresh_and_a_with_value_leave_it_current() {
 fn a_failure_for_new_arguments_is_not_current_and_a_failed_refresh_is() {
     let mut r = boot();
     land(&mut r, ok());
-    r.data().fail = true;
-    r.act("again", vec![]).unwrap();
+
+    r.act("save", vec![]).unwrap();
     land(&mut r, offline());
+    assert_eq!(r.slot("saved"), Some(&Value::some(Value::str("saved"))));
     assert!(current(&r), "a's answer still answers a");
+    assert_eq!(text(&r), "for a");
+    assert_eq!(r.derive("readFailed"), Some(&Value::Bool(true)));
+    assert_eq!(r.derive("code"), Some(&Value::str("error")));
+
+    let retry = r.kernel().find_first_by_test_id("retry").unwrap();
+    r.dispatch(retry, Event::Press).unwrap();
+    assert_eq!(r.data_ref().saves, 1);
+    assert_eq!(r.derive("readFailed"), Some(&Value::Bool(false)));
+    assert_eq!(r.derive("code"), Some(&Value::str("")));
+    land(&mut r, ok());
+    assert_eq!(text(&r), "for a");
+    assert_eq!(r.derive("code"), Some(&Value::str("")));
+    assert!(r.kernel().find_by_test_id("retry").is_empty());
+
     r.act("search", vec![Value::str("b")]).unwrap();
     land(&mut r, offline());
     assert!(!current(&r), "a's answer kept, b failed");
+    assert_eq!(r.derive("readFailed"), Some(&Value::Bool(true)));
+    assert!(r.kernel().find_by_test_id("retry").is_empty());
     assert_eq!(text(&r), "loading");
-    r.data().fail = false;
+
     r.act("search", vec![Value::str("a")]).unwrap();
     assert!(current(&r), "back to the arguments the kept answer answers");
+    assert_eq!(r.derive("code"), Some(&Value::str("")));
 }
 
 #[test]

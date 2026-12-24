@@ -51,7 +51,7 @@ object Native {
     @JvmStatic external fun appAuthEpoch(app: Long): Long
     @JvmStatic external fun createInApp(app: Long, session: Long, primary: Boolean, rooted: Boolean, url: String,
         nav: ByteArray?, kept: ByteArray?, width: Float, height: Float, font: Float,
-        top: Float, right: Float, bottom: Float, left: Float, measurer: Any, waker: AuthFenceWaker): Long
+        top: Float, right: Float, bottom: Float, left: Float, dark: Boolean, measurer: Any, waker: AuthFenceWaker): Long
 }
 
 object Measurer {

@@ -129,7 +129,7 @@ fn module(cases: &[(usize, Prepared)]) -> String {
     s.push_str("def main : IO Unit := do\n");
     for (i, _) in cases {
         s.push_str(&format!(
-            "  IO.println \"#case {i}\"\n  for l in ExpandCheck.report c{i} p{i} o{i} e{i} do IO.println l\n"
+            "  IO.println \"#case {i}\"\n  for l in ExpandCheck.report c{i} p{i}Expanded p{i} o{i} e{i} do IO.println l\n"
         ));
     }
     if cases.is_empty() {
