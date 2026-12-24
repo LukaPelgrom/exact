@@ -38,7 +38,8 @@ applier_lines = 21000
 # One step covers native UIKit popover light-dismissal and queue draining.
 # That step also covers whole-face UIKit symbol button measurement and its acknowledgement flush.
 # One step covers composition end events and marked text on UIKit fields.
-swift_lines = 29500
+# One step covers leading titles, sectioned menus and their handoff to arranged panes in the full host.
+swift_lines = 30000
 
 [device.hello]
 owed = 3781968
