@@ -37,6 +37,13 @@ fn publish(app: &Path, out: &Path, development: bool, cold_entries: ColdEntries)
         },
         cold_entries,
     );
+    if matches!(cold_entries, ColdEntries::Full) {
+        assert!(
+            result.result["regions"].is_null(),
+            "The full publication of {} must include every route at startup",
+            app.display()
+        );
+    }
     let mut files = result.result["files"].clone();
     if std::env::var_os("EXACT_COLD_ENTRY_EVIDENCE").is_some() {
         if let Some(files) = files.as_array_mut() {

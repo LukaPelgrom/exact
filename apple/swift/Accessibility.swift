@@ -104,10 +104,11 @@ import UIKit
       object.accessibilityElements = nil
       setAutomationElements(object, nil)
     }
+    private func retireAccessObject(_ id: UInt32) {
+      if let element = accessObjects.removeValue(forKey: id)?.1 { clearContainerElements(element) }
+    }
     func retireAccess(_ id: UInt32) {
-      if let element = accessObjects.removeValue(forKey: id)?.1 {
-        containerAccess.remove(ObjectIdentifier(element))
-      }
+      retireAccessObject(id)
       presentedStates.removeValue(forKey: id)
       liveRegionCadence.removeValue(forKey: id)
     }
@@ -176,6 +177,7 @@ import UIKit
         }
       #endif
       if let access = role.access, !access.element {
+        retireAccessObject(id)
         let silent = access.container == .none && access.traits.isEmpty && !access.modal
         let active = !silent && !(access.named && name.isEmpty)
         view.isAccessibilityElement = false
@@ -320,7 +322,7 @@ import UIKit
           && frame.size.height.isFinite ? frame : .zero
       let held = accessObjects[id].flatMap {
         if $0.0 == n.generation { return $0.1 }
-        containerAccess.remove(ObjectIdentifier($0.1))
+        clearContainerElements($0.1)
         return nil
       }
       let element = held ?? UIAccessibilityElement(accessibilityContainer: parent)

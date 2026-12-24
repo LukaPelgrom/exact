@@ -1313,3 +1313,90 @@ fn account_plan_stages_a_browser_session_and_rejects_missing_userinfo() {
     let error = stage_android_native_views(&plan, &root, &dir.path().join("bad")).unwrap_err();
     assert!(error.contains("userInfoEndpoint"), "{error}");
 }
+
+fn stage_recording(app: &std::path::Path, out: &std::path::Path) {
+    let compile = contract::compile_path_for_build(
+        &app.join("app.contract"),
+        Default::default(),
+        Some("android"),
+    )
+    .unwrap();
+    let (plan, _) = compile.compiled.0.unwrap();
+    stage_android_native_views(&plan, app, out).unwrap();
+}
+
+#[test]
+fn recording_level_uses_the_packaged_recorder_and_no_camera() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../modules/packages/media/tests/meter");
+    let out = dir.path().join("meter");
+    stage_recording(&app, &out);
+    assert!(out.join("RecordingLevel.kt").is_file());
+    assert!(!std::fs::read_to_string(out.join("MediaBindings.kt"))
+        .unwrap()
+        .contains("pcmTap"));
+    let manifest = std::fs::read_to_string(out.join("AndroidManifest.xml")).unwrap();
+    assert!(manifest.contains("android.permission.RECORD_AUDIO"));
+    assert!(!manifest.contains("android.permission.CAMERA"));
+
+    let voice = dir.path().join("voice");
+    std::fs::create_dir(&voice).unwrap();
+    std::fs::copy(app.join("app.json"), voice.join("app.json")).unwrap();
+    std::fs::write(
+        voice.join("app.contract"),
+        r#"use startAudioRecording from "@exact/media"
+component App:
+  action record:
+    startAudioRecording()
+  view:
+    button "Record" press=record
+"#,
+    )
+    .unwrap();
+    let plain = dir.path().join("plain");
+    stage_recording(&voice, &plain);
+    assert!(plain.join("RecordingProvider.kt").is_file());
+    assert!(!plain.join("RecordingLevel.kt").exists());
+}
+
+#[path = "../../hybrid/tests/jvm/tools.rs"]
+mod tools;
+
+#[test]
+#[ignore = "requires the Android SDK, Kotlin and Java 17 or newer"]
+fn recording_level_through_generated_calls() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let fixtures = root.join("../../modules/packages/media/tests");
+    let host = root.join("../hybrid/app/src/main/java/exact/android");
+    let staged = dir.path().join("meter");
+    stage_recording(&fixtures.join("meter"), &staged);
+    let jdk = tools::Jdk::resolve(&["java"]);
+    let sdk = tools::android_jar(36, true);
+    let (kotlinc, stdlib) = tools::kotlin(&jdk);
+    let classes = dir.path().join("classes");
+    let mut compile = kotlinc();
+    compile
+        .args(["-jvm-target", "17", "-no-stdlib", "-no-reflect", "-cp"])
+        .arg(std::env::join_paths([&sdk, &stdlib]).unwrap())
+        .arg("-d")
+        .arg(&classes)
+        .arg(staged)
+        .arg(host.join("nativeviews/ExactNativeApi.kt"))
+        .arg(host.join("localcalls/ExactLocalCalls.kt"))
+        .arg(fixtures.join("android"));
+    let mut run = jdk.command("java");
+    run.current_dir(dir.path())
+        .arg("-cp")
+        .arg(std::env::join_paths([&classes, &stdlib, &sdk]).unwrap())
+        .arg("exact.android.RecordingTestKt");
+    for mut command in [compile, run] {
+        let output = command.output().unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            tools::diagnostic(&output.stderr)
+        );
+    }
+}

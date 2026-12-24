@@ -437,6 +437,7 @@ impl Lowerer<'_> {
                 } else {
                     None
                 };
+                let mut load_subject = crate::match_view::subject_loader(subject, subj_local);
                 let end = asm.label();
                 for (idx, arm) in arms.iter().enumerate() {
                     let is_last = idx + 1 == arms.len();
@@ -449,12 +450,7 @@ impl Lowerer<'_> {
                             &arm.pattern,
                             scope,
                             locals,
-                            &mut |_, asm, _, _| {
-                                if let Some(slot) = subj_local {
-                                    asm.load_local(slot);
-                                }
-                                Ok(())
-                            },
+                            &mut load_subject,
                         )?;
                         asm.jump_if_false(next);
                     }
@@ -475,12 +471,7 @@ impl Lowerer<'_> {
                             &bty,
                             scope,
                             locals,
-                            &mut |_, asm, _, _| {
-                                if let Some(slot) = subj_local {
-                                    asm.load_local(slot);
-                                }
-                                Ok(())
-                            },
+                            &mut load_subject,
                         )?;
                         asm.bind_local();
                         let slot_idx = crate::next_local(locals, arm.span)?;

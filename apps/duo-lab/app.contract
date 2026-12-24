@@ -1,3 +1,4 @@
+use guide-segments, guide-search from "local/guide-list"
 use Bars from "./bars.contract"
 use NativeViews from "./native-views.contract"
 use Reach from "./reach.contract"
@@ -61,6 +62,7 @@ routes nav:
     composer "/safe-areas/composer"
     bars "/safe-areas/bars"
     native-views "/safe-areas/native-views"
+    scroll-owner "/safe-areas/scroll-owner"
     reach "/safe-areas/reach"
     feedback "/safe-areas/feedback"
     captures "/safe-areas/captures"
@@ -290,6 +292,8 @@ component DuoLab:
     nav = push(nav, path("bars"))
   action openNativeViews:
     nav = push(nav, path("native-views"))
+  action openScrollOwner:
+    nav = push(nav, path("scroll-owner"))
   action openReach:
     nav = push(nav, path("reach"))
   action openFeedback:
@@ -401,7 +405,7 @@ component DuoLab:
   action checkSearchBlur:
     checkBlurs = checkBlurs + 1
   view:
-    main testId="root" navigationKey=`${current.id}` navigationBack="back" navigate=navigate viewport-fit=(current.name == "edge-art" || current.name == "extend" || current.name == "ignore" || current.name == "padding" || current.name == "additional" || current.name == "geometry" || current.name == "popover" || current.name == "dialog" || current.name == "captures" || current.name == "native-views" || current.name == "reach" || current.name == "bars" ? "auto" : "cover") interactive-widget="resizes-content" width="100%" height="100%" display="flex" flex-direction="column" overflow="hidden" font-family="system-ui":
+    main testId="root" navigationKey=`${current.id}` navigationBack="back" navigate=navigate viewport-fit=(current.name == "edge-art" || current.name == "extend" || current.name == "ignore" || current.name == "padding" || current.name == "additional" || current.name == "geometry" || current.name == "popover" || current.name == "dialog" || current.name == "captures" || current.name == "native-views" || current.name == "scroll-owner" || current.name == "reach" || current.name == "bars" ? "auto" : "cover") interactive-widget="resizes-content" width="100%" height="100%" display="flex" flex-direction="column" overflow="hidden" font-family="system-ui":
       column flex=1 min-height=0 position="relative":
         for t in nav.tabs key=t.name:
           column role="tabpanel" id=`panel-${t.name}` position="absolute" inset=0:
@@ -688,6 +692,8 @@ component DuoLab:
                 Bars(routeKey=`${entry.id}`)
               if entry.name == "native-views":
                 NativeViews(routeKey=`${entry.id}`)
+              if entry.name == "scroll-owner":
+                ScrollOwner(routeKey=`${entry.id}`)
               if entry.name == "reach":
                 Reach(routeKey=`${entry.id}`)
               if entry.name == "feedback":
@@ -769,6 +775,7 @@ component DuoLab:
                         button "Composer" press=openComposer buttonStyle="bordered" testId="open-composer"
                         button "Bars" press=openBars buttonStyle="bordered" testId="open-bars"
                         button "Native Views" press=openNativeViews buttonStyle="bordered" testId="open-native-views"
+                        button "Scroll owner" press=openScrollOwner buttonStyle="bordered" testId="open-scroll-owner"
                         button "Reach" press=openReach buttonStyle="bordered" testId="open-reach"
                         button "Feedback" press=openFeedback buttonStyle="bordered" testId="open-feedback"
                         button "Captures" press=openCaptures buttonStyle="bordered" testId="open-captures"
@@ -920,3 +927,29 @@ component Detail:
             column gap=12 testId="detail-body":
               for paragraph, i in item.body key=i:
                 text paragraph font-size=16 line-height="24px"
+
+type SearchViewport = { keyboardHeight: number }
+
+component ScrollOwner:
+  props:
+    routeKey: string
+  resource viewport = exactViewport() as shape SearchViewport
+  state summary = false
+  state count = 0
+  action choose(value: bool):
+    summary = value
+  action increment:
+    count = count + 1
+  view:
+    column navigationKey=routeKey navigationScroll=(summary ? "summary" : "") position="absolute" inset=0:
+      header:
+        text "Scroll owner" role="heading" aria-level=2
+      guide-segments(summary=summary, picked=choose, height=44)
+      text `Keyboard ${round(viewport.keyboardHeight)} pt` testId="owner-keyboard"
+      if summary:
+        scroll id="summary" flex=1 min-height=0 aria-label="Summary body":
+          column height=1400 padding=16 gap=12:
+            button "Count" press=increment buttonStyle="bordered"
+            text `Count ${count}`
+      else:
+        guide-search(prompt="Search", flex=1, min-height=0)

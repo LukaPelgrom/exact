@@ -3,8 +3,8 @@ import ExactModules
 
 @_spi(Recorder) extension ExactMediaSession: ExactTemporaryFiles {}
 
-final class ExactMediaModule: ExactModule {
-  private let session = ExactMediaSession()
+class ExactMediaModule: ExactModule {
+  let session = ExactMediaSession()
   private var sessionId: UInt64?
   private var starting: Task<Void, Error>?
 

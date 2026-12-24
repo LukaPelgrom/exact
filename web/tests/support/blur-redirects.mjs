@@ -584,7 +584,7 @@ export function blurRedirectTests(page,once){
  for(const name of ['blur-coldview-release','blur-coldflat-release']){
   test(name+' settles a browser arrival when the blur destination fails to load',async()=>{
    const run=(kind,mutate=s=>s)=>page(name,e=>e(`(${failedImport})(${JSON.stringify(kind)})`),
-    s=>once(mutate(s),'load=import(regionPaths[name])',"load=(name==='redirected'?window.redirectLoad:import(regionPaths[name]))"),
+    s=>once(mutate(s),'import(regionPaths[name])',"(name==='redirected'?window.redirectLoad:import(regionPaths[name]))"),
     "!!navigation.currentEntry?.getState()?.router");
    const view=path=>[path,path,path,'0',false];
    const home=view('/'),detail=view('/detail'),other=view('/other');
@@ -627,8 +627,8 @@ export function blurRedirectTests(page,once){
     await e(`holds.${route}.resolve()`);
     await fixtureReady({evaluate:e},name,`__exactLoaded.has('${route}')`);
    },send);
-  },s=>once(mutate(s),'load=import(regionPaths[name])',
-   "load=(window.holds?.[name]?(window.waiting=name,holds[name].promise):Promise.resolve()).then(()=>import(regionPaths[name]))"),
+  },s=>once(mutate(s),'import(regionPaths[name])',
+   "(window.holds?.[name]?(window.waiting=name,holds[name].promise):Promise.resolve()).then(()=>import(regionPaths[name]))"),
   "globalThis.navigation ? !!navigation.currentEntry?.getState()?.router : !!history.state?.router",init,options);
  }
  for(const kind of ['back','link','link-replace','fallback']){
@@ -1105,7 +1105,7 @@ export function blurRedirectTests(page,once){
     await e(`(${focusWhileLoading})()`);
     await fixtureReady({evaluate:e},name,"__exactLoaded.has('redirected')");
     return e('afterLoad()');
-   },s=>once(mutate(s),'load=import(regionPaths[name])',"load=(name==='redirected'?window.allow:Promise.resolve()).then(()=>import(regionPaths[name]))"),
+   },s=>once(mutate(s),'import(regionPaths[name])',"(name==='redirected'?window.allow:Promise.resolve()).then(()=>import(regionPaths[name]))"),
    "!!navigation.currentEntry?.getState()?.router");
    const expected=[[true,'/'],'/redirect','1',true,[['/redirect',false,1]],['/'],['/redirect'],[]];
    expect(await run(s=>s)).toEqual(expected);

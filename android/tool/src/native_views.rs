@@ -59,11 +59,12 @@ fn codec(t: &TypeRef, value: &str, depth: usize) -> Result<(String, String, Stri
     })
 }
 
-fn bindings(schema: &ModuleSchema, pkg: &str) -> Result<Option<String>> {
+fn bindings(schema: &ModuleSchema, pkg: &str, provider: Option<&str>) -> Result<Option<String>> {
     // Generate the whole selected slice in wire name order, including unused operations.
     fn arg(f: &exact_module_schema::FieldDecl) -> (&str, &TypeRef) {
         (&f.name, &f.ty)
     }
+    let receiver = if provider.is_some() { "this" } else { pkg };
     let mut calls = BTreeMap::new();
     for op in &schema.operations {
         let args = op.args.iter().map(arg).collect();
@@ -77,7 +78,7 @@ fn bindings(schema: &ModuleSchema, pkg: &str) -> Result<Option<String>> {
         let (ty, _, encode) = codec(&stream.item, "sample", 0)?;
         use exact_module_schema::StreamContract;
         let latest = matches!(stream.contract, StreamContract::LatestValue { .. });
-        let call = format!("{pkg}.`{name}`(context) {{ sample: {ty} ->\n            val out = Answer()\n            {encode}\n            emit(out.finish(), {latest})\n        }}");
+        let call = format!("{receiver}.`{name}`(context) {{ sample: {ty} ->\n            val out = Answer()\n            {encode}\n            emit(out.finish(), {latest})\n        }}");
         calls.insert(name.clone(), (Vec::new(), &stream.item, Some(call)));
     }
     for view in &schema.views {
@@ -102,6 +103,9 @@ fn bindings(schema: &ModuleSchema, pkg: &str) -> Result<Option<String>> {
         return Ok(None);
     }
     let mut src = format!("package {pkg}\n\nimport exact.android.ExactModuleContext\nimport exact.android.ExactCommand\nimport exact.android.app.Arguments\nimport exact.android.app.Answer\n\n");
+    if provider.is_some() {
+        src.push_str("import exact.modules.exact_media.*\n\n");
+    }
     for shape in &schema.shapes {
         let name = &shape.name;
         let count = shape.fields.len();
@@ -116,13 +120,20 @@ fn bindings(schema: &ModuleSchema, pkg: &str) -> Result<Option<String>> {
             read.push(get);
             write.push(put);
         }
-        let class = if count == 0 { "class" } else { "data class" };
+        if provider.is_none() {
+            let class = if count == 0 { "class" } else { "data class" };
+            src.push_str(&format!(
+                "{class} `{name}`({})\nprivate fun get_{name}(args: Arguments) = args.record({count}) {{ `{name}`({}) }}\n",
+                fields.join(", "), read.join(", ")
+            ));
+        }
         src.push_str(&format!(
-            "{class} `{name}`({})\nprivate fun get_{name}(args: Arguments) = args.record({count}) {{ `{name}`({}) }}\nprivate fun put_{name}(out: Answer, v: `{name}`) = out.record({count}) {{\n    {}\n}}\n",
-            fields.join(", "), read.join(", "), write.join("\n    ")
+            "private fun put_{name}(out: Answer, v: `{name}`) = out.record({count}) {{\n    {}\n}}\n",
+            write.join("\n    ")
         ));
     }
-    src.push_str("internal suspend fun invokeExact(context: ExactModuleContext, operation: String, bytes: ByteArray, command: ExactCommand, emit: suspend (ByteArray, Boolean) -> Unit): ByteArray {\n    val args = Arguments(bytes)\n    val out = Answer()\n    when (operation) {\n");
+    let owner = provider.map(|name| format!("{name}.")).unwrap_or_default();
+    src.push_str(&format!("internal suspend fun {owner}invokeExact(context: ExactModuleContext, operation: String, bytes: ByteArray, command: ExactCommand, emit: suspend (ByteArray, Boolean) -> Unit): ByteArray {{\n    val args = Arguments(bytes)\n    val out = Answer()\n    when (operation) {{\n"));
     for (name, (args, result, command)) in calls {
         let count = args.len();
         src.push_str(&format!(
@@ -137,7 +148,8 @@ fn bindings(schema: &ModuleSchema, pkg: &str) -> Result<Option<String>> {
             src.push_str(&format!("            val a{i}: {ty} = {read}\n"));
         }
         params.extend((0..args.len()).map(|i| format!("a{i}")));
-        let invoke = command.unwrap_or_else(|| format!("{pkg}.`{name}`({})", params.join(", ")));
+        let invoke =
+            command.unwrap_or_else(|| format!("{receiver}.`{name}`({})", params.join(", ")));
         let (ty, _, put) = codec(result, "value", 0)?;
         src.push_str(&format!(
             "            args.end()\n            val value: {ty} = {invoke}\n            {put}\n        }}\n"
@@ -213,15 +225,55 @@ fn needs_window_extensions(plan: &exact_plan::Plan) -> bool {
     false
 }
 
+fn recording(plan: &exact_plan::Plan, id: &str, root: &Path) -> Result<(ModuleSchema, String)> {
+    let mut schema = local::recording_schema(plan, id, exact_pkg_media::schema())?;
+    let config = crate::hybrid_verify::app_config(root)?;
+    let slice = &schema.slices[0];
+    let permission = slice
+        .contributions
+        .iter()
+        .find_map(|entry| match entry {
+            BundleContribution::AndroidPermission { name } => Some(name.clone()),
+            _ => None,
+        })
+        .ok_or("Missing audio permission declaration")?;
+    for grant in &slice.grants {
+        if let exact_module_schema::GrantSpec::Capability { name } = grant {
+            reject_if!(!config["grants"].as_array().is_some_and(|v| v.iter().any(|g| g == name)) =>
+                "Add {name} to app.json grants for {id}");
+        }
+    }
+    reject_if!(!config["permissions"][&permission].as_str().is_some_and(|v| !v.trim().is_empty()) =>
+        "Explain {permission} in app.json permissions for {id}");
+    // The app call codec represents optional fields as option values.
+    for field in schema.shapes.iter_mut().flat_map(|shape| &mut shape.fields) {
+        if field.optional {
+            field.ty = TypeRef::Option {
+                inner: Box::new(field.ty.clone()),
+            };
+            field.optional = false;
+        }
+    }
+    Ok((schema, permission))
+}
+
 /// Inspect selected modules without running Gradle or publishing provider files.
 pub fn check_manifests(plan: &exact_plan::Plan, app: &Path, min_sdk: u32) -> Result<()> {
     let root = app.canonicalize().map_err(|e| e.to_string())?;
     let packages = plan.package_extensions();
-    if !packages.values().any(|id| local::app_owned(id)) {
-        return Ok(());
-    }
-    let mut libraries = libraries::Libraries::for_app(&root)?;
-    for id in packages.into_values().filter(|id| local::app_owned(id)) {
+    let mut libraries = if packages.values().any(|id| local::app_owned(id)) {
+        libraries::Libraries::for_app(&root)?
+    } else {
+        Default::default()
+    };
+    for id in packages.into_values().filter(|id| id.starts_with("local/")) {
+        if local::provider_interface(id) == local::media::PACKAGE_ID {
+            recording(plan, id, &root)?;
+            continue;
+        }
+        if !local::app_owned(id) {
+            continue;
+        }
         let module = root.join("modules").join(local::slug(id)?);
         let mut schema = local::load(&root, id, Target::Android)?;
         if let Err(error) = libraries.inspect(&root, &module, None, &mut schema, min_sdk) {
@@ -284,6 +336,7 @@ pub fn stage_hybrid(plan: &exact_plan::Plan, app: &Path, out: &Path) -> Result<(
     };
     let mut custom_tabs = false;
     let mut permissions = BTreeSet::new();
+    let mut header = " {".to_string();
     let mut libraries = if packages.values().any(|id| local::app_owned(id)) {
         libraries::Libraries::for_app(&root)?
     } else {
@@ -291,6 +344,50 @@ pub fn stage_hybrid(plan: &exact_plan::Plan, app: &Path, out: &Path) -> Result<(
     };
     for (idx, (&ext, &id)) in packages.iter().enumerate() {
         if !id.starts_with("local/") {
+            continue;
+        }
+        if local::provider_interface(id) == local::media::PACKAGE_ID {
+            let (schema, permission) = recording(plan, id, &root)?;
+            let interface =
+                exact_module_schema::codegen::generate_kotlin(&schema, local::media::AUDIO)?;
+            write(dir, "MediaSlice.kt", &interface.content)?;
+            write(
+                dir,
+                "MediaRuntime.kt",
+                include_str!("../../../modules/android-runtime/ExactModules.kt"),
+            )?;
+            write(
+                dir,
+                "ExactMedia.kt",
+                include_str!("../../../modules/packages/media/android/ExactMedia.kt"),
+            )?;
+            write(
+                dir,
+                "RecordingProvider.kt",
+                include_str!("../../../modules/packages/media/android/RecordingProvider.kt"),
+            )?;
+            let metered = !schema.streams.is_empty();
+            let class = if metered {
+                write(
+                    dir,
+                    "RecordingLevel.kt",
+                    include_str!("../../../modules/packages/media/android/RecordingLevel.kt"),
+                )?;
+                "MeteredRecordingProvider"
+            } else {
+                "RecordingProvider"
+            };
+            header = format!(", AutoCloseable {{\n    private val recorder = exact.modules.exact_media.{class}()\n    override fun close() = recorder.close()\n");
+            let bindings = bindings(&schema, "exact.android.app", Some(class))?
+                .ok_or("Missing recording operations")?;
+            write(dir, "MediaBindings.kt", &bindings)?;
+            sources += 5 + usize::from(metered);
+            let start = local::media::START;
+            presentations.push_str(&format!(
+                "        \"{id}/{start}\" -> setOf(\"{permission}\")\n"
+            ));
+            permissions.insert(permission);
+            calls.push_str(&format!("        \"{id}\" -> recorder.invokeExact(context, operation, arguments, command) {{ bytes, latest -> emitSample(context, bytes, latest) }}\n"));
             continue;
         }
         let (schema, pkg, approved) = if local::provider_interface(id) == browser::PACKAGE_ID {
@@ -349,7 +446,7 @@ pub fn stage_hybrid(plan: &exact_plan::Plan, app: &Path, out: &Path) -> Result<(
             ));
             destroy.push_str(&format!("            if (m{idx}.isInitialized()) runCatching {{ m{idx}.value.destroy() }}\n"));
         }
-        if let Some(src) = bindings(&schema, &pkg)? {
+        if let Some(src) = bindings(&schema, &pkg, None)? {
             write(dir, &format!("bindings_{idx}.kt"), &src)?;
             calls.push_str(&format!(
                 "        \"{id}\" -> {pkg}.invokeExact(context, operation, arguments, command) {{ bytes, latest -> emitSample(context, bytes, latest) }}\n"
@@ -367,7 +464,7 @@ pub fn stage_hybrid(plan: &exact_plan::Plan, app: &Path, out: &Path) -> Result<(
     }
     if !calls.is_empty() {
         write(dir, "LocalValues.kt", include_str!("LocalValues.kt"))?;
-        write(dir, "calls.kt", &format!("{API}class GeneratedLocalCalls : ExactOperationEntry {{\n{account}    override fun presentation(packageId: String, operation: String): Set<String>? = when (\"$packageId/$operation\") {{\n{presentations}        else -> null\n    }}\n    override suspend fun invoke(context: ExactModuleContext, packageId: String, operation: String, arguments: ByteArray, command: ExactCommand): ByteArray = when (packageId) {{\n{calls}        else -> error(\"Unknown local package\")\n    }}\n}}\n"))?;
+        write(dir, "calls.kt", &format!("{API}class GeneratedLocalCalls : ExactOperationEntry{header}\n{account}    override fun presentation(packageId: String, operation: String): Set<String>? = when (\"$packageId/$operation\") {{\n{presentations}        else -> null\n    }}\n    override suspend fun invoke(context: ExactModuleContext, packageId: String, operation: String, arguments: ByteArray, command: ExactCommand): ByteArray = when (packageId) {{\n{calls}        else -> error(\"Unknown local package\")\n    }}\n}}\n"))?;
     }
     if has_local && views.is_empty() && calls.is_empty() {
         return Err("no supported Android call or view for the selected local package".into());

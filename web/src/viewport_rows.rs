@@ -212,7 +212,14 @@ fn page_platform(plan: &Plan, row: &exact_plan::ResourcesRow) -> Checked<String>
             valid.push_str(&format!("&&typeof v[{i}]===typeof {default}"));
         }
     }
-    Ok(format!("{{platform:{{read:()=>[{}],key:JSON.stringify,valid:v=>{valid}}},value:[{}],enabled:true,pending:false,failed:false,failure:null,active:null,gate:()=>true}}",read.join(","),defaults.join(",")))
+    let mut initial = format!("[{}]", defaults.join(","));
+    if let Some((baked, _)) = plan.facts.viewport_bake.get(&row.name.0) {
+        let inputs = crate::viewport_list::adoption(plan);
+        if inputs.platform || inputs.initialize {
+            initial = value(baked)?;
+        }
+    }
+    Ok(format!("{{platform:{{read:()=>[{}],key:JSON.stringify,valid:v=>{valid}}},value:{initial},enabled:true,pending:false,failed:false,failure:null,active:null,gate:()=>true}}",read.join(",")))
 }
 
 // A document has no native view hierarchy. Preserve absent readings and
@@ -397,6 +404,12 @@ pub(super) fn platform_wire(plan: &Plan, mut runtime: String) -> Checked<String>
         runtime.after("do{changed=false;", "for(const i of platformRows){const row=resources[i],before=row.enabled;platformGate(row,forced.has(i));if(row.enabled!==before)changed=true;}",
         )?;
     }
+    let initialize =
+        !plan.facts.route_blur.get() && crate::viewport_list::adoption(plan).initialize;
+    if initialize {
+        runtime.push_str("let awaitingSample=true;");
+        runtime.after("commitView();", "awaitingSample=false;")?;
+    }
     let lists = crate::viewport_list::enabled(plan);
     if lists || transactional_sample {
         let mut save = String::from("const saved=snapshot();");
@@ -565,9 +578,16 @@ pub(super) fn platform_wire(plan: &Plan, mut runtime: String) -> Checked<String>
     } else {
         "commitView();"
     };
+    // Install handlers on a refused first paint without committing its
+    // component scopes or initializing locals in the restored snapshot.
+    let mut rollback = format!("prepared=view();{repaint}");
+    if initialize {
+        rollback =
+            format!("if(awaitingSample){{patch(r,prepared=publishedView());}}else{{{rollback}}}");
+    }
     runtime.patch(
         "putBack(saved);forced.clear();",
-        &format!("putBack(saved);prepared=view();{repaint}forced.clear();"),
+        &format!("putBack(saved);{rollback}forced.clear();"),
     )?;
     Ok(runtime)
 }

@@ -71,6 +71,7 @@ final class AccessibilityChecks {
     else { return poll() }
     if visibilityWork { return measureVisibility(host, snapshot) }
     if CommandLine.arguments.contains("--inline-controls") { return checkInline(host, snapshot) }
+    if CommandLine.arguments.contains("--editor-hints") { return checkEditors(host, snapshot) }
     if CommandLine.arguments.contains("--tab-hints") { return checkTabHints(host, snapshot) }
     if reference == nil, let parent = host.superview {
       let screen = ReferenceScreen(frame: host.frame)
@@ -131,6 +132,28 @@ final class AccessibilityChecks {
     reference.press(press)
     poll()
   }
+  private func checkEditors(_ host: SessionView, _ snapshot: Snapshot) {
+    func record(_ field: UITextField) {
+      records.append(["text": field.text ?? "", "hint": field.accessibilityHint ?? ""])
+    }
+    if step == 0 {
+      guard let search = host.views.values.compactMap({ $0 as? UISearchTextField }).first,
+        let id = snapshot.order.first(where: { snapshot.name($0) == "Choose" }),
+        let open = host.views[id] as? UIControl, open.window != nil
+      else { return poll() }
+      record(search)
+      waitingFor = snapshot.header.revision
+      step += 1
+      open.sendActions(for: .touchUpInside)
+      return poll()
+    }
+    guard
+      let alert = host.window?.rootViewController?.presentedViewController as? UIAlertController,
+      let field = alert.textFields?.first, field.window != nil
+    else { return poll() }
+    record(field)
+    finish()
+  }
   private func checkTabHints(_ host: SessionView, _ snapshot: Snapshot) {
     guard
       let controller = host.window?.rootViewController?.children.compactMap({
@@ -142,7 +165,11 @@ final class AccessibilityChecks {
       return finish()
     }
     let item = items[0]
-    let hint: String? = ["Resumes your last session", "Starts a new session", nil][step]
+    let initial = "Resumes your last session"
+    let hint: String? = [initial, initial, "Starts a new session", nil][step]
+    if items[1].title != (step == 0 ? "Saved" : "Bookmarks") {
+      failures.append("wrong sibling title at step \(step)")
+    }
     var matches = item.accessibilityHint == hint
     if #available(iOS 18.0, *) {
       let tab = controller.tabs[0]
@@ -165,10 +192,10 @@ final class AccessibilityChecks {
     }
     records.append([
       "step": step, "hint": item.accessibilityHint ?? "", "badge": item.badgeValue ?? "",
-      "title": item.title ?? "", "identities": identity,
+      "title": item.title ?? "", "sibling": items[1].title ?? "", "identities": identity,
     ])
-    guard failures.isEmpty, step < 2 else { return finish() }
-    let id = step == 0 ? "filter-2" : "filter-3"
+    guard step < 3 else { return finish() }
+    let id = "filter-\(step + 1)"
     guard
       let button = host.views.values.first(where: { $0.accessibilityIdentifier == id })
         as? UIControl

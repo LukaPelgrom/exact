@@ -1,8 +1,0 @@
-{
-  "regions/qPtriMwUgWFE4uGa68cYDeBBeiHrjan4pVlSu6oHiX0.js": {
-    "brotli": 5081,
-    "file": "regions/qPtriMwUgWFE4uGa68cYDeBBeiHrjan4pVlSu6oHiX0.js",
-    "raw": 17496,
-    "reason": "The detail view offers separate retries for the list and the note. Its module reads the adopted response within the size limit and cancels input transitions when the pane is covered."
-  }
-}

@@ -1068,3 +1068,31 @@ component App
     assert!(!html.contains("min-height:unset;"));
     assert!(!html.contains("text-align:unset;"));
 }
+
+#[test]
+fn web_platform_selects_the_same_arm_before_activation_and_in_url_snapshots() {
+    let source = r#"enum Host = *"ios" | "web"
+type Page = { platform: Host }
+component App:
+  resource page = exactPage() as shape Page
+  view:
+    column:
+      if page.platform == "web":
+        text "Web arm"
+      else:
+        text "Other arm"
+"#;
+    for (name, routes) in [
+        ("ordinary", ""),
+        ("snapshot-page", "routes nav:\n  home \"/\" render=build\n"),
+    ] {
+        for dev in [false, true] {
+            let (tmp, result) = publish(name, &format!("{routes}{source}"), false, dev);
+            assert_eq!(result.exit_code, 0, "{:?}", result.findings);
+            let html = std::fs::read_to_string(tmp.path().join(name).join("index.html")).unwrap();
+            let markup = html.split("<script").next().unwrap();
+            assert!(markup.contains(">Web arm<"));
+            assert!(!markup.contains(">Other arm<"));
+        }
+    }
+}

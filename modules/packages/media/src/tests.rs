@@ -803,3 +803,42 @@ fn audio_files_declare_recording_output_and_camera_files_declare_no_media_type()
         }
     }
 }
+
+#[test]
+fn audio_level_coalesces_and_resets_between_recordings() {
+    let tick = |state| {
+        let (_, events) = step_pcm_reducer(
+            &MediaReducer,
+            state,
+            ReducerInput::StreamTick {
+                stream_name: LEVEL.into(),
+            },
+        );
+        let [ReducerEffect::EmitStream { stream_name, item }] = events.as_slice() else {
+            panic!("expected one peak, got {events:?}");
+        };
+        assert_eq!(stream_name, LEVEL);
+        item.as_f64().unwrap()
+    };
+    let peak = |state, value| {
+        step_pcm_reducer(
+            &MediaReducer,
+            state,
+            ReducerInput::Stimulus {
+                kind: "pcmChunk".into(),
+                payload: json!({"peak_permille": value}),
+            },
+        )
+        .0
+    };
+    let idle = MediaReducer.initial_state();
+    assert_eq!(tick(idle.clone()), 0.0);
+    let recording = reply_at(&idle, START, 1).0;
+    let half = peak(peak(recording, 125), 500);
+    assert_eq!(tick(half.clone()), 0.5);
+    let loud = peak(half, 1200);
+    assert_eq!(tick(loud.clone()), 1.0);
+    let stopped = reply_at(&loud, STOP, 120).0;
+    assert_eq!(tick(stopped.clone()), 0.0);
+    assert_eq!(tick(reply_at(&peak(stopped, 700), START, 121).0), 0.0);
+}

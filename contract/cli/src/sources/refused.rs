@@ -2,6 +2,7 @@
 //! checked (`contract_syntax::Partial`): one run reports a refused line and
 //! what the later passes find in the declarations around it.
 
+use super::{Loader, Unit};
 use crate::CompileError;
 use contract_syntax::Hidden;
 
@@ -164,5 +165,29 @@ fn caused(e: &CompileError, source: u32, h: &Hidden) -> bool {
         }
         "type-arity" => callable && message.starts_with(&format!("`{name}` takes ")),
         _ => false,
+    }
+}
+
+impl Loader<'_, '_> {
+    /// Refuse more collections than one program may declare, at the first one too many.
+    pub(super) fn check_collection_count<'b>(
+        &self,
+        units: impl Iterator<Item = &'b Unit>,
+    ) -> Result<(), Vec<CompileError>> {
+        let declarations = units.flat_map(|unit| unit.file.collections());
+        if let Some((error, first)) = contract_types::collection_count_error(declarations) {
+            let mut error = CompileError::from(error);
+            let file = self.shown(first.source_id as usize);
+            error
+                .message
+                .push_str(&format!(" (first declared in `{file}`)"));
+            error.related = Box::new([crate::RelatedLocation {
+                span: first,
+                file: None,
+                note: "first collection declared here".into(),
+            }]);
+            return Err(vec![self.sources.resolve(error)]);
+        }
+        Ok(())
     }
 }

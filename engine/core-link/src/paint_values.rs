@@ -302,7 +302,9 @@ pub(super) fn parse_keyframe_anim(
                         ];
                         stop.translate = Some(coords.map(f32::to_bits));
                     }
-                    Property::Scale => stop.scale = Some(finite(val.x)?.to_bits()),
+                    Property::Scale if val.x == val.y => {
+                        stop.scale = Some(finite(val.x)?.to_bits())
+                    }
                     Property::Rotate => stop.rotate = Some(finite(val.x)?.to_bits()),
                     Property::BackgroundColor => {
                         let light = u32::from_be_bytes(val.to_rgba8());

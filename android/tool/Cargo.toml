@@ -15,6 +15,7 @@ exact-origin-state = { path = "../../engine/origin-state" }
 exact-delivery = { path = "../../delivery" }
 exact-js-ibex = { path = "../../js/ibex" }
 exact-loader = { path = "../../loader" }
+exact-pkg-media = { path = "../../modules/packages/media" }
 exact-module-schema = { path = "../../modules/schema" }
 exact-plan = { path = "../../plan" }
 exact-vector = { path = "../../vector" }

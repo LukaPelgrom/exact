@@ -125,3 +125,32 @@ extension Observe {
       forDuration: 0.05, thenDragTo: point(0.86, 0.48), withVelocity: 1340, thenHoldForDuration: 0)
   }
 }
+
+extension Observe {
+  @MainActor
+  func testSheetCancelAfterEdit() async throws {
+    let settings: Settings = try await control("config")
+    for profile in settings.profiles
+    where ["back-8-release", "back-8-guard-control"].contains(profile.name) {
+      let app = XCUIApplication(bundleIdentifier: profile.identifier)
+      app.launch()
+      defer { app.terminate() }
+      try press(app, "Open editor", "open-editor")
+      try press(app, "Make edit", "edit")
+      try visible(app.staticTexts["Edited"], "edit", "Editor did not change")
+      try press(app, "Cancel", "edited-cancel")
+      _ = try chooseDiscard(app, keep: true)
+      let bar = app.navigationBars.firstMatch
+      let start = bar.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5))
+      start.press(
+        forDuration: 0.1,
+        thenDragTo: app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.95)))
+      _ = try chooseDiscard(app, keep: false)
+      try press(app, "Open editor", "reopen")
+      try press(app, "Cancel", "clean-cancel")
+      try require(
+        button(app, "Open editor").isHittable && presentation(app) == nil,
+        "clean-cancel", "Clean Cancel did not return directly to Home")
+    }
+  }
+}

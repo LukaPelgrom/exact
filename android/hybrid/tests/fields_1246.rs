@@ -1016,3 +1016,51 @@ fn caret_colour_follows_the_nearest_scope_and_the_fields_scheme() {
         }
     }
 }
+
+#[cfg(all(exact_native, exact_scene_admission))]
+#[test]
+fn field_scheme_tracks_its_scope_across_window_and_local_changes() {
+    let plan = compile_plan(
+        r#"component App:
+  state night = true
+  action switchTheme:
+    night = !night
+  view:
+    column color-scheme=(night ? "dark" : "light"):
+      input type="search" aria-label="Search" testId="field"
+      button "Switch" press=switchTheme testId="switch"
+"#,
+    );
+    let mut session = Session::boot(
+        &plan,
+        1,
+        viewport(),
+        SafeAreaInsets::default(),
+        FixedMeasure,
+    )
+    .unwrap();
+    let mut scene = Mirror::default();
+    scene.apply(&session.take_and_acknowledge_delta().unwrap());
+    let id = scene.by_test_id("field").unwrap();
+    let switch = scene.by_test_id("switch").unwrap();
+    let generation = scene.nodes[&id].generation;
+    assert!(scene.nodes[&id].field_dark, "dark scope in a light window");
+    assert!(session.set_dark(true));
+    scene.apply(&session.take_and_acknowledge_delta().unwrap());
+    assert!(scene.nodes[&id].field_dark);
+    for (time, dark) in [(1, false), (2, true)] {
+        assert!(session.press(
+            scene.revision,
+            switch,
+            scene.nodes[&switch].generation,
+            time
+        ));
+        let delta = scene.apply(&session.take_and_acknowledge_delta().unwrap());
+        assert!(!delta.whole);
+        let field = &scene.nodes[&id];
+        assert_eq!(field.field_dark, dark);
+        assert_eq!(field.generation, generation);
+        assert_eq!(field.field_hints.unwrap().keyboard, 7);
+        assert_eq!(field.caret_color, None);
+    }
+}

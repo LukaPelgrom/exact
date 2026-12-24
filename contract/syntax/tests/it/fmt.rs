@@ -290,6 +290,25 @@ test "é test":
 }
 
 #[test]
+fn formatting_and_migration_report_reserved_screenshot_names_as_written() {
+    for name in ["or", "and", "not"] {
+        let source = format!(
+            r#"fn check() -> bool = true && true
+test "read":
+  remember screenshot "stage" at 0 0 size 1 1 as {name} // original
+"#
+        );
+        let error = format_canonical(&source).unwrap_err();
+        assert!(error.message.contains(&format!("`{name}` is reserved")));
+        let legacy = source.replace("&&", "and");
+        assert_eq!(
+            contract_syntax::migrate::migrate(&legacy).unwrap_err(),
+            [error]
+        );
+    }
+}
+
+#[test]
 fn numeric_path_indices_stay_tight() {
     let src = "test \"indexed path\"\n  expect state nav.tabs.0.stack.3.name == \"home\"\n  expect state matrix.0.1 == \"x\"\n  expect state rows.1.0 == 3\n  clock until state rows.0.ready == true within 1000\n";
     assert_eq!(preserved(src), src);

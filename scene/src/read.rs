@@ -744,6 +744,32 @@ impl Snapshot {
         self.target_refusal(target, None, None).is_none()
     }
 
+    /// A platform Back button represents the named control without a ChromeItem.
+    /// Only the cover of its own visible header can be crossed.
+    #[cfg(exact_native)]
+    pub fn accepts_back_target(&self, target: &Target) -> bool {
+        let id = target.node;
+        match self.target_refusal(target, None, None) {
+            None => true,
+            Some(TargetRefusal::Inert) if self.item(id).is_some_and(|i| takes(i.node.flags)) => {
+                self.rows::<Chrome>().values().any(|(bar, _)| {
+                    bar.back == id
+                        && bar.bar != 2
+                        && bar.header != 0
+                        && (!self.presenter_blocked() || self.modals.contains(&bar.node))
+                        && !self.inert_reading_skipping(
+                            id,
+                            None,
+                            self.has_authored_inert(),
+                            true,
+                            Some(bar.header),
+                        )
+                })
+            }
+            _ => false,
+        }
+    }
+
     pub(crate) fn target_refusal(
         &self,
         target: &Target,

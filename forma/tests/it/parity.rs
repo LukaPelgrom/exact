@@ -22,6 +22,12 @@ const LITERALS: &[&str] = &[
     "rgba(255, 0, 0, 0.25)",
     "hsl(210 50% 40%)",
     "hsl(210, 50%, 40%)",
+    "hsl(120 120 30)",
+    "hsl(120 120% 30)",
+    "hsl(120 120% 30%)",
+    "hsl(120, 120%, 30%)",
+    "hsl(120 120% 30% / 0.5)",
+    "hsl(120 120% 30% / 50%)",
     "hwb(210 10% 20%)",
     "oklch(0.7 0.1 200)",
     "oklab(0.5 0.1 -0.1 / 0.3)",
@@ -48,6 +54,28 @@ fn a_literal_folds_to_the_kernels_own_form() {
         let folded = folding.value("t", 0).unwrap().css();
         let want = kernel(literal).unwrap_or_else(|| panic!("the kernel reads {literal}"));
         assert_eq!(kernel(&folded), Some(want), "{literal} folded to {folded}");
+    }
+}
+
+/// `exact_color` caps an `hsl()` percentage above 100% where it is a literal, not
+/// where a calculation gives it, except in the comma syntax.
+#[test]
+fn a_calculated_hsl_folds_to_the_color_chrome_computes() {
+    let vocab = common::vocab();
+    for (written, same) in [
+        ("hsl(120 calc(120%) 30%)", "hsl(120 120 30)"),
+        ("hsl(calc(120) 120% 30%)", "hsl(120 120 30)"),
+        ("hsl(120 120% 30% / calc(0.5))", "hsl(120 120 30 / 0.5)"),
+        ("hsl(120, calc(120%), 30%)", "hsl(120, 120%, 30%)"),
+    ] {
+        let src = format!("forma parity\n\ntheme\n  t = {written}\n");
+        let folding = check(&src, &vocab).unwrap_or_else(|e| panic!("{written}: {e:?}"));
+        let folded = folding.value("t", 0).unwrap().css();
+        assert_eq!(
+            kernel(&folded),
+            kernel(same),
+            "{written} folded to {folded}"
+        );
     }
 }
 

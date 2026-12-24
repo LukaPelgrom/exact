@@ -120,6 +120,26 @@
     }
   },
   "streams": {
+    "audioLevel": {
+      "contract": {
+        "kind": "latest-value",
+        "window_ms": 60
+      },
+      "doc": "Linear peak amplitude of the active recording, zero while idle.",
+      "grants": [
+        {
+          "kind": "capability",
+          "name": "media.microphone"
+        }
+      ],
+      "item": {
+        "kind": "float",
+        "max": 1.0,
+        "min": 0.0
+      },
+      "name": "audioLevel",
+      "slice": "audio"
+    },
     "pcmTap": {
       "contract": {
         "capacity": 32,

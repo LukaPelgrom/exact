@@ -22,7 +22,8 @@ function oklabToLinear([l, a, b]) {
   return [4.0767416621 * l_ - 3.3077115913 * m_ + 0.2309699292 * s_, -1.2684380046 * l_ + 2.6097574011 * m_ - 0.3413193965 * s_, -0.0041960863 * l_ - 0.7034186147 * m_ + 1.7076147010 * s_];
 }
 export function hsl(h, s, l) {
-  h = ((h % 360) + 360) % 360;
+  h %= 360;
+  if (h < 0) h += 360; // Adding a turn to a positive hue would round it.
   const f = (n) => { const k = (n + h / 30) % 12, a = s * Math.min(l, 1 - l); return l - a * Math.min(Math.max(Math.min(k - 3, 9 - k), -1), 1); };
   return [f(0), f(8), f(4)];
 }

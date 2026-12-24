@@ -475,6 +475,26 @@ fn step_json(step: &Step, s: &mut String) {
             s.push_str("{\"op\":\"screenshot\",\"path\":");
             q(path, s);
         }
+        Step::ScreenshotRegion {
+            target,
+            rect,
+            name,
+            within,
+            ..
+        } => {
+            let op = if within.is_some() {
+                "expect"
+            } else {
+                "remember"
+            };
+            s.push_str(&format!(r#"{{"op":"{op}-screenshot","target":"#));
+            q(target, s);
+            s.push_str(&format!(r#","rect":{rect:?},"name":"#));
+            q(name, s);
+            if let Some(n) = within {
+                s.push_str(&format!(r#","within":{n}"#));
+            }
+        }
         Step::ExpectRefusal { target, .. } => {
             s.push_str("{\"op\":\"expect-refusal\",\"target\":");
             q(target, s);

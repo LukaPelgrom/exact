@@ -224,7 +224,7 @@ impl Scroll {
         let placed = rows.clone();
         document.connect_get_child_position(move |view, _| {
             let y = placed.shift.get();
-            (y != 0).then(|| gdk::Rectangle::new(0, y, view.width(), view.height()))
+            Some(gdk::Rectangle::new(0, y, view.width(), view.height()))
         });
         let live = rows.clone();
         let layer = document.downgrade();

@@ -470,7 +470,15 @@ fn run<B: LeasedBackend + 'static>(
     let row = font.row;
     let opener: exact_auth_door::Opener = Rc::new(move |selection, launch| {
         let links = api::account::links(selection.plan().plan());
-        origin::open_collecting(selection, &font, size, links, launch)
+        origin::open_collecting(
+            selection,
+            &font,
+            size,
+            links,
+            launch,
+            #[cfg(test)]
+            |_| {},
+        )
     });
     let tx = channels.input.clone();
     let wake = Arc::new(move || {

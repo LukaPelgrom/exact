@@ -294,20 +294,21 @@ impl PackageRequirements {
     }
 }
 
+pub(crate) fn admits_source(package: &str, group: &str, name: &str) -> bool {
+    package.starts_with("local/")
+        || (package == local::media::PACKAGE_ID
+            && group == "streams"
+            && name == local::media::LEVEL)
+}
+
 impl ModuleRequirements {
     pub(crate) fn read(value: &Value) -> Result<Self, String> {
         let refuse = |error| format!("repair the module-schema admission metadata: {error}");
         let mut metadata = Self::deserialize(value).map_err(refuse)?;
-        if value["name"]
-            .as_str()
-            .is_some_and(|n| n.starts_with("local/"))
-        {
-            for field in ["streams", "publishedValues", "views"] {
-                for row in value[field]
-                    .as_object()
-                    .into_iter()
-                    .flat_map(|rows| rows.values())
-                {
+        let package = value["name"].as_str().unwrap_or_default();
+        for field in ["streams", "publishedValues", "views"] {
+            for (name, row) in value[field].as_object().into_iter().flatten() {
+                if admits_source(package, field, name) {
                     metadata
                         .operations
                         .push(ModuleOperation::deserialize(row).map_err(refuse)?);
@@ -696,14 +697,16 @@ impl ModuleRequirements {
         }
         for target in targets {
             if let Some(reason) = self.target_refusals.get(*target) {
-                issues.named(
-                    "contract-module-target-unsupported",
-                    pointer,
-                    name,
+                let remedy = if name == local::media::PACKAGE_ID
+                    && package.operations.contains_key(local::media::LEVEL)
+                {
                     format!(
-                        "Remove `{name}` for `{target}` or choose a supported target. {reason}"
-                    ),
-                );
+                        "`audioLevel` is unavailable on `{target}`. Remove `{name}` and its imports for this target or use iOS, macOS, Android or the web."
+                    )
+                } else {
+                    format!("Remove `{name}` for `{target}` or choose a supported target. {reason}")
+                };
+                issues.named("contract-module-target-unsupported", pointer, name, remedy);
             }
         }
         let mut reached = BTreeSet::new();

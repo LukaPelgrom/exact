@@ -1,8 +1,15 @@
 routes nav:
-  home "/"
+  home "/":
+    editor "/editor" modal
   visit "/visit/:number"
 
 component App:
+  state dirty = false
+  action openEditor:
+    dirty = false
+    nav = push(nav, "/editor")
+  action edit:
+    dirty = true
   state guarded = true
   state quiet = 0
   action retainVisits:
@@ -21,13 +28,28 @@ component App:
   action discard:
     nav = back(nav)
   view:
-    main navigationKey=`${top(nav).id}` navigationBack="back" position="absolute" inset=0 background-color="#9d20d8":
+    main navigationKey=`${top(nav).id}` navigationBack="cancel" position="absolute" inset=0 background-color="#9d20d8":
       for entry in stack(nav) key=entry.id:
-        column navigationKey=`${entry.id}` position="absolute" inset=0:
+        column navigationKey=`${entry.id}` navigationBar="auto" position="absolute" inset=0:
           if entry.name == "home":
             header:
               text "Home"
             button "Retain visits" press=retainVisits
+            button "Open editor" press=openEditor
+          if entry.name == "editor":
+            header:
+              if dirty:
+                button "Cancel" id="cancel" testId="cancel" commandfor="discard" command="show-modal"
+              else:
+                button "Cancel" id="cancel" testId="cancel" press=discard
+              h1 "Editor"
+              button "Done" testId="done" press=discard
+            button "Make edit" press=edit
+            if dirty:
+              text "Edited"
+            dialog id="discard" role="alertdialog" aria-label="Discard changes?":
+              button "Keep editing" commandfor="discard" command="close"
+              button "Discard changes" press=discard commandfor="discard" command="close"
           if entry.name == "visit":
             if entry.params.number == "6":
               column position="absolute"
@@ -49,7 +71,7 @@ component App:
             header:
               text `Visit ${entry.params.number}`
               if entry.id == top(nav).id:
-                button id=(guarded ? "back" : "inactive-back") press=keep:
+                button id=(guarded ? "cancel" : "inactive-back") press=keep:
                   text "Stay"
             if entry.id == top(nav).id:
               text `Quiet ${quiet}`

@@ -91,6 +91,8 @@ leaves!(
     f64,
     u16,
     [u16; 2],
+    [u32; 4],
+    u8,
     u32,
     usize,
     BinOp,
@@ -320,6 +322,7 @@ record_variants! {
         Pick { target, paths, span }, Authorize { cancel, span }, Clipboard { target, edit, text, span },
         Clock { arg, span }, Reload { span }, Close { span }, Back { span }, Resize { width, height, span }, Screenshot { path, span }, ExpectRefusal { target, span }, ExpectTree { target, present, span }, ExpectDisabled { target, disabled, span }, ExpectFocused { target, span },
         Fold { degrees, span }, Rotate { orientation, span }, KeyboardHeight { points, span }, AwaitKeyboard { overlap, span },
+        ScreenshotRegion { target, rect, name, within, span },
         ExpectLayout { target, dimension, comparison, value, tolerance, span },
         ExpectDrag { target, kind, present, value, name, span },
         DismissBrowser { span }, Scroll { target, span }, ExpectSent { path, value, span },
@@ -636,6 +639,7 @@ impl Step {
             | Step::ExpectLayout { span, .. }
             | Step::Resize { span, .. }
             | Step::Screenshot { span, .. }
+            | Step::ScreenshotRegion { span, .. }
             | Step::ExpectRefusal { span, .. }
             | Step::ExpectTree { span, .. }
             | Step::ExpectDisabled { span, .. }

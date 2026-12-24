@@ -42,7 +42,7 @@ pub enum Failure {
     },
     /// A defect in the tool or in the sources it builds.
     Internal(String),
-    /// The compiler refused the app source for a resident product.
+    /// The resident edit host needs the compiler's path to name an unreadable app input.
     Compile(Box<contract::CompileError>),
 }
 
@@ -80,13 +80,12 @@ impl Failure {
     }
 
     pub fn class(&self) -> Class {
+        use Failure::*;
         match self {
-            Failure::Usage(..) => Class::Usage,
-            Failure::Environment(_) => Class::Environment,
-            Failure::Check(_) | Failure::Findings(_) | Failure::Admission(_) => Class::Finding,
-            Failure::ResidentSwift { .. } | Failure::Internal(_) | Failure::Compile(_) => {
-                Class::Internal
-            }
+            Usage(..) => Class::Usage,
+            Environment(_) => Class::Environment,
+            Check(_) | Compile(_) | Findings(_) | Admission(_) => Class::Finding,
+            ResidentSwift { .. } | Internal(_) => Class::Internal,
         }
     }
 
@@ -117,16 +116,14 @@ impl Failure {
                 "The operation could not run on this machine.",
                 "Install what the message names and run the operation again",
             ),
-            Failure::Check(message) => record(
+            failure @ (Failure::Check(_) | Failure::Compile(_)) => record(
                 CHECK_FAILED,
-                message,
+                failure.to_string(),
                 "This check does not qualify.",
                 "Repair what the check names and rerun it",
             ),
             Failure::Findings(findings) | Failure::Admission(findings) => findings,
-            failure @ (Failure::ResidentSwift { .. }
-            | Failure::Internal(_)
-            | Failure::Compile(_)) => record(
+            failure @ (Failure::ResidentSwift { .. } | Failure::Internal(_)) => record(
                 ids::CLI_INTERNAL,
                 failure.to_string(),
                 "The operation stopped on a defect in the tool or its sources.",
@@ -156,7 +153,7 @@ impl fmt::Display for Failure {
             | Failure::Internal(m) => f.write_str(m),
             Failure::ResidentSwift { provider, .. } => write!(f,
                 "The prebuilt iOS development host cannot load Swift provider `{provider}`. Build a standalone simulator app."),
-            Failure::Compile(error) => write!(f, "app compilation refused: {error:?}"),
+            Failure::Compile(error) => write!(f, "app compilation refused: {error}"),
             Failure::Findings(findings) | Failure::Admission(findings) => {
                 let separator = if matches!(self, Failure::Admission(_)) {
                     "\n"

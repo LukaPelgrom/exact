@@ -252,7 +252,10 @@ fn resolve_packages(
             provider.sources.push(app.join("AudioInput.swift"));
         }
         let module = codegen::pascal_slug(&schema.package_id);
-        let provider_type = codegen::swift_provider(&module);
+        let mut provider_type = codegen::swift_provider(&module);
+        if schema.package_id == local::media::PACKAGE_ID && !schema.streams.is_empty() {
+            provider_type.insert_str(0, "Metered");
+        }
         if let Some(first) = seen.insert(module.clone(), id) {
             return Err(format!("Swift target {module} belongs to both {first} and {id}").into());
         }

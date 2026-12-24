@@ -73,7 +73,13 @@ final class MixedChecks {
     if photo?.accessibilityTraits.contains(.image) != true {
       failures.append("image accessibility at step \(step)")
     }
-    records.append(["selected": selected, "pixels": image.image != nil, "elements": elements.count])
+    if photo?.accessibilityHint != (step == 0 ? "Starred photo" : nil) {
+      failures.append("image hint at step \(step)")
+    }
+    records.append([
+      "selected": selected, "pixels": image.image != nil, "elements": elements.count,
+      "hint": photo?.accessibilityHint ?? "",
+    ])
     guard step == 0 else { return finish() }
     guard
       let control = host.views.values.compactMap({ $0 as? UIControl }).first(where: {

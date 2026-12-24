@@ -130,3 +130,18 @@ fn run_task(session: &mut Session) {
         exact_android::WakeOutcome::Ran
     );
 }
+
+#[test]
+fn portable_page_uses_android_before_the_first_focus_callback() {
+    let (mut session, mut mirror) = boot(
+        r#"type Page = { platform: string }
+component App:
+  resource page = exactPage() as shape Page
+  view:
+    text page.platform testId="state"
+"#,
+    );
+    assert_eq!(state(&mut session, &mut mirror), "android");
+    session.set_window_visibility(true, false, 0);
+    assert_eq!(state(&mut session, &mut mirror), "android");
+}

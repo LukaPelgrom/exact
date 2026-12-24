@@ -654,6 +654,21 @@ extension ExactMacAppDelegate {
       else { fatalError("unreachable toolbar control \(label)") }
       return control
     }
+    for escape in [false, true] {
+      if escape {
+        precondition(paneWindow.makeFirstResponder(nil))
+        sendKey("\u{1B}", code: 53, to: paneWindow)
+      } else {
+        button(paneWindow, "Cancel").performClick(nil)
+      }
+      until("one discard prompt") {
+        if find("editor") == nil { fatalError("Lost the edited sheet on escape=\(escape)") }
+        return appOpenDialogsCount(host) == 1
+      }
+      precondition(host.performAccessiblePress(find("keep-editing")!))
+      until("keep the draft") { appOpenDialogsCount(host) == 0 }
+      precondition(field.string == draft + "jk")
+    }
     mouse(.leftMouseDown)
     expectMore("D")
     precondition(host.performAccessiblePress(find("review-send")!))
@@ -877,7 +892,9 @@ extension ExactMacAppDelegate {
     checkPresentation(host.performNavigationBack())
     until("proof restored") { find("page") == nil && !proof.isHidden && labels() == ["Finish"] }
     button(paneWindow, "Finish").performClick(nil)
-    until("editor after proof") { find("proof") == nil && !editor.isHidden && labels() == ["Save"] }
+    until("editor after proof") {
+      find("proof") == nil && !editor.isHidden && labels() == ["Cancel", "Save"]
+    }
     checkPresentation(editor.superview === pane && paneWindow.title == "Compose")
     checkEdges(23, proofSize)
     checkPresentation(paneWindow.firstResponder === opener)
@@ -1232,6 +1249,11 @@ extension ExactMacAppDelegate {
     checkCapture(host)
     precondition(host.performAccessiblePress(find("compose")!))
     until("new sheet") { mounted("editor")?.window?.sheetParent === window }
+    let clean = mounted("editor")!.window!
+    button(clean, "Cancel").performClick(nil)
+    until("clean Cancel") { clean.sheetParent == nil && macInputWindow(host) === window }
+    precondition(appOpenDialogsCount(host) == 0 && host.performAccessiblePress(find("compose")!))
+    until("compose again") { mounted("editor")?.window?.sheetParent === window }
     let dialogs = MacDialogHost(background: false)
     dialogs.host = host
     host.dialogHostStorage = dialogs

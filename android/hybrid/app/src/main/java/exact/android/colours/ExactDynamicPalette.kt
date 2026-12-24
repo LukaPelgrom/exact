@@ -172,6 +172,8 @@ class ExactThemeState {
         return DynamicPaletteNative.setDynamicPalette(handle, palette)
     }
 
+    internal fun primaryArgb(dark: Boolean): Int = palette[if (dark) ExactDynamicPalette.ROLES_PER_SCHEME else 0]
+
     fun surfaceArgb(dark: Boolean): Int =
         palette[(if (dark) ExactDynamicPalette.ROLES_PER_SCHEME else 0) + ExactDynamicPalette.IDX_SURFACE]
 

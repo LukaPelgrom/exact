@@ -8,5 +8,5 @@ component ImageTabs:
         button role="tab" aria-selected=chosen press=toggle width=300 height=44:
           text "Photo"
       column role="tabpanel" aria-label="Photo panel" width=300 height=196:
-        image "symbol:sf/star.fill" aria-label="Favourite" width=80 height=80
+        image "symbol:sf/star.fill" alt="Favourite" aria-description=(chosen ? "Starred photo" : "") width=80 height=80
         progress value=(chosen ? "0.4" : "0.8") aria-label="Upload" width=200 height=44

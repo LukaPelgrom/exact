@@ -205,18 +205,19 @@ pub fn apple_provider(
         impl FnOnce() -> ModuleSchema,
     ),
 ) -> Result<AppleProvider, AppleAccessError> {
-    let recording = target == Target::Ios && provider_interface(id) == media::PACKAGE_ID;
+    let recording = matches!(target, Target::Ios | Target::Macos)
+        && provider_interface(id) == media::PACKAGE_ID;
     let (schema, folder, sources) = if recording {
-        let schema = linked_slice(
-            plan,
-            id,
-            media_schema(),
-            &[(media::AUDIO, &[media::START, media::STOP])],
-            include_bytes!("../../../registry/declarations/media.json"),
-        )?;
+        let schema = recording_schema(plan, id, media_schema())?;
         let folder = root.join("modules/packages/media/swift");
-        let sources = ["ExactMedia.swift", "RecordingProvider.swift"].map(|name| folder.join(name));
-        (schema, folder, sources.into())
+        let mut sources = vec![
+            folder.join("ExactMedia.swift"),
+            folder.join("RecordingProvider.swift"),
+        ];
+        if !schema.streams.is_empty() {
+            sources.push(folder.join("RecordingLevel.swift"));
+        }
+        (schema, folder, sources)
     } else if provider_interface(id) == browser::PACKAGE_ID {
         let schema = browser_provider(plan, id, browser_schema())?;
         let folder = root.join("modules/packages/in-app-browser");

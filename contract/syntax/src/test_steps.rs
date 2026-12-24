@@ -480,6 +480,19 @@ pub enum Step {
         /// Where.
         span: Span,
     },
+    /// Save a crop for this test or compare it with a saved one.
+    ScreenshotRegion {
+        /// The node whose top left anchors the crop.
+        target: String,
+        /// Left, top, width and height in logical pixels.
+        rect: [u32; 4],
+        /// The reference local to this test.
+        name: String,
+        /// None saves the reference. Some compares each channel with this tolerance.
+        within: Option<u8>,
+        /// Where.
+        span: Span,
+    },
     /// `expect refusal "mutation"`: the named send must be refused.
     ExpectRefusal {
         /// Mutation name, as reported by the runner.

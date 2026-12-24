@@ -19,12 +19,12 @@ pub(super) fn static_resources(plan: &Plan) -> (Vec<Option<Value>>, Vec<bool>) {
                     .flatten()
             });
         if let Some(val) = initial {
-            values.push(Some(val));
+            values.push(Some(plan.page_default(row, val, true)));
             is_placeholder.push(false);
         } else {
             let placeholder = exact_plan_analysis::resource_placeholder(plan, row, &values, false);
             is_placeholder.push(placeholder.is_some());
-            values.push(placeholder);
+            values.push(placeholder.map(|v| plan.page_default(row, v, false)));
         }
     }
     (values, is_placeholder)

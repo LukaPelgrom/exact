@@ -7,6 +7,11 @@ use exact_engine_api::{Verdict, Write};
 pub(crate) enum BackGuard {
     Disabled,
     Press(exact_core::SlotId),
+    #[cfg(all(exact_native, exact_invokers))]
+    Modal {
+        source: (u32, u32),
+        target: (u32, u32),
+    },
 }
 
 pub(super) fn enabled(back_guards: bool, plan: &exact_plan::Plan) -> bool {
@@ -32,11 +37,52 @@ where
             Some(BackGuard::Press(slot)) => {
                 self.deliver_action(slot, exact_plan::EventKind::Press, None, writes)
             }
+            #[cfg(all(exact_native, exact_invokers))]
+            Some(BackGuard::Modal { source, target }) => {
+                self.view.dialogs.queue_back(source, target);
+                Verdict::Accepted
+            }
             None => self.back(writes),
         }
     }
 
+    #[cfg(all(exact_native, exact_invokers))]
+    fn back_invocation(&self, slot: exact_core::SlotId, dispatch: bool) -> Option<BackGuard> {
+        if !self.view.sites.modal_back {
+            return None;
+        }
+        let node = self.session.as_ref()?.reader().number(slot)?;
+        let resolve = |scene: &exact_scene::Snapshot| {
+            let target = crate::native::modal_target(scene.rows(), node)?;
+            Some((
+                (node, scene.item(node)?.node.generation),
+                (target, scene.item(target)?.node.generation),
+            ))
+        };
+        let shown = self.view.scene.snapshot();
+        let current = self.with_input_scene(resolve).flatten();
+        if dispatch && resolve(shown) != current {
+            return Some(BackGuard::Disabled);
+        }
+        let (source, target) = current?;
+        if !self.view.dialogs.selected
+            || self.view.status.in_flight()
+            || (dispatch && shown.header.revision != self.view.scene.acknowledged_revision())
+            || self
+                .shown_node(node, source.1)
+                .is_none_or(|(_, id)| id != slot)
+            || self.shown_node(target.0, target.1).is_none()
+        {
+            return Some(BackGuard::Disabled);
+        }
+        Some(BackGuard::Modal { source, target })
+    }
+
     pub(crate) fn find_active_back_guard(&self) -> Option<BackGuard> {
+        self.resolve_back_guard(true)
+    }
+
+    pub(super) fn resolve_back_guard(&self, _dispatch: bool) -> Option<BackGuard> {
         if !ROUTES {
             return None;
         }
@@ -109,15 +155,19 @@ where
                     .properties
                     .string(StringProperty::Id)
                     .is_some_and(|id| id == back_id.as_str())
-                    && session
-                        .handler(slot, exact_plan::EventKind::Press)
-                        .is_some()
                 {
-                    return Some(if row.properties.flag(disabled) == Some(true) {
-                        BackGuard::Disabled
-                    } else {
-                        BackGuard::Press(slot)
-                    });
+                    let guard = session
+                        .handler(slot, exact_plan::EventKind::Press)
+                        .map(|_| BackGuard::Press(slot));
+                    #[cfg(all(exact_native, exact_invokers))]
+                    let guard = guard.or_else(|| self.back_invocation(slot, _dispatch));
+                    if let Some(guard) = guard {
+                        return Some(if row.properties.flag(disabled) == Some(true) {
+                            BackGuard::Disabled
+                        } else {
+                            guard
+                        });
+                    }
                 }
                 let order = reader.child_order(slot);
                 for i in (0..order.len()).rev() {

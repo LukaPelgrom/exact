@@ -73,6 +73,7 @@ component Save:
       text "Saving" animation=(saving ? "breathe 1.6s ease-in-out infinite" : "none")
 ```
 
+- In a web keyframe, `scale="0.4 0.55"` scales width to 40% and height to 55%. One number scales both axes. Use one number on native hosts and outside keyframes.
 - A node takes at most 8 animations, and a rule at most 32 keyframes. A computed value, such as a delay worked out from a row's index, is refused on every host.
 - Android accepts keyframes, exit animations and press feedback (`:active` or `-exact-press-opacity`) in checks and builds. It shows the resting styles and runs the press action without playing those effects.
 - The web prints CSS `@keyframes` that the browser runs, so a page with only constant animations can ship no JavaScript. iOS animates `opacity`, `translate`, `scale`, `rotate` and `background-color` tracks. macOS plays `opacity`, `translate`, `scale` and planar `rotate` tracks. Scale keyframes on macOS use the layer center. A view with a static scale of zero stays hidden. On macOS, do not run a `scale` transition or a layout transition on a view while its `scale` keyframes play: both move the layer, and the view can leave its center. Linux refuses an app that declares any `keyframes`.
@@ -178,12 +179,41 @@ component Banner:
 
 | Style | Web | iOS | macOS | Android | Linux |
 | --- | --- | --- | --- | --- | --- |
-| `-exact-exit-animation` | Not yet | Yes | Yes | Not yet | Refused |
+| `-exact-exit-animation` | Two-factor scale exits | Yes | Yes | Not yet | Refused |
 | `-exact-layout-transition` | Not yet | Yes | Yes | Yes | Refused |
 
-- `exact check web` warns about both declarations (`web.motion-ignored`). In the example above, the browser removes the text and moves the box immediately.
+- In the banner example, `exact check web` warns about both declarations (`web.motion-ignored`). The browser removes the text and moves the box immediately.
 - macOS supports the same tracks on entry and exit. iOS skips an exit animation under Reduce Motion, when the view is not in a window, and when the element is in a screen that is closing or under an alert.
 - Android plays a layout transition only on an element with no children, such as the `box` above, and refuses it elsewhere with `value.style.layout_transition`. `sharedElement` passes `exact check` on iOS, macOS and Android, but no host animates it yet.
+
+### Shrink a departing box on the web
+
+The call pill takes the place of the composer immediately. The composer, including its text and button, shrinks from 300 × 80 to 120 × 44 as it fades. With reduced motion enabled, the browser skips the fade and scale.
+
+```contract
+keyframes shrink:
+  from scale=1 opacity=1
+  to scale="0.4 0.55" opacity=0
+
+component App:
+  state calling = false
+  action start:
+    calling = true
+  view:
+    column:
+      button "Call" press=start
+      if calling:
+        box width=120 height=44:
+          text "In call"
+      else:
+        row width=300 height=80 -exact-exit-animation="shrink 200ms linear both":
+          text "Draft"
+          button "Send" press=start
+```
+
+Use a literal exit on a plain box directly inside an outer `if` that changes with local state on a standalone page without a router. A page that only reads a GET resource cannot play the exit.
+
+Keep the box and its parents free of other animations and transforms. Place it outside `scroll` and `list` containers and parents that clip, mask, filter, set opacity or use `backgroundMaterial`. The exit can animate `scale` and `opacity` and needs at least one stop with unequal scale factors. The box can contain plain boxes, text, buttons and text fields. Use `animation` for a box that stays mounted.
 
 ## Press feedback
 

@@ -193,6 +193,7 @@ component App
     }
     for (label, css) in [
         ("scale overflow", "from{scale:1}to{scale:1e40}"),
+        ("nonuniform native scale", "from{scale:1}to{scale:0.4 0.55}"),
         (
             "translate overflow",
             "from{translate:0 0}to{translate:1e40px 0}",

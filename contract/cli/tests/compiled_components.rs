@@ -345,6 +345,7 @@ fn passive(step: &contract_syntax::Step) -> bool {
         || matches!(
             kind,
             "Screenshot"
+                | "ScreenshotRegion"
                 | "Size"
                 | "Epoch"
                 | "TimeZone"

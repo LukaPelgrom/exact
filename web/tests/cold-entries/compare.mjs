@@ -100,11 +100,14 @@ function resourceServer() {
   return {origin:server.url.origin, log:origin => seen.get(origin) ?? [], close:() => server.stop(true)};
 }
 
-async function checkpoint(page, errors, requests) {
-  const state = await page.evaluate(async () => {
+async function checkpoint(page, errors, requests, timed) {
+  await page.evaluate(async timed => {
     const transition = navigation.transition;
     if (transition) await transition.finished.catch(() => {});
-    await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+    if (!timed) await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+  }, timed);
+  if (timed) await page.clock.runFor(32);
+  const state = await page.evaluate(() => {
     const focus = document.activeElement;
     return {
       text: document.body.innerText,
@@ -122,7 +125,7 @@ async function checkpoint(page, errors, requests) {
   return {...visible, errors: [...errors], ...(requests ? {gets:requests(entryKey)} : {})};
 }
 
-async function drive(browser, origin, address, steps, resource) {
+async function drive(browser, origin, address, steps, {resource, timed}) {
   const context = await browser.newContext();
   const page = await context.newPage();
   const errors = [];
@@ -147,7 +150,7 @@ async function drive(browser, origin, address, steps, resource) {
         return {...tally};
       };
     }
-    const value = await checkpoint(page, errors, requests);
+    const value = await checkpoint(page, errors, requests, timed);
     if (typeof value.entry?.scope === 'string') {
       const scope = value.entry.scope;
       if (!scopes.has(scope)) scopes.set(scope, scopes.size);
@@ -155,16 +158,22 @@ async function drive(browser, origin, address, steps, resource) {
     }
     return value;
   };
-  page.on('pageerror', error => errors.push(['uncaught', error.message]));
-  page.on('console', line => { if (line.type() === 'error') errors.push(['console', line.text()]); });
+  // The two servers use different ports. Keep the path and position of each stack frame.
+  const record = (kind, message) => errors.push([kind, message.replaceAll(origin + '/', '<origin>/')]);
+  page.on('pageerror', error => record('uncaught', error.message));
+  page.on('console', line => { if (line.type() === 'error') record('console', line.text()); });
   try {
+    if (timed) {
+      await page.clock.install({time:new Date(0)});
+      await page.clock.pauseAt(new Date(10000));
+    }
     await page.goto(origin + address, {waitUntil:'load'});
     const frames = [await frame(0)];
     for (const step of steps) {
       if (step === 'reload') await page.reload({waitUntil:'load'});
       else if (step === 'back') await page.goBack({waitUntil:'load'});
       else if (step === 'forward') await page.goForward({waitUntil:'load'});
-      else if (step === 'wait') await page.waitForTimeout(680);
+      else if (step === 'wait') await page.clock.runFor(680);
       else if (step === 'focus-link') await page.getByTestId('link').focus();
       else if (step === 'scroll') {
         await page.mouse.move(400, 400);
@@ -198,7 +207,8 @@ function differences(cold, full) {
     .map(field => ({field, cold:cold[field], full:full[field]}));
 }
 
-async function compare(browser, cold, full, address, walks, mutate, resource) {
+async function compare(browser, cold, full, address, walks, options = {}) {
+  const {mutate, resource} = options;
   if (!cold.ok || !full.ok) return cold.ok === full.ok ? [] : [
     {walk:'publish', step:'publish', fields:[{field:'publication', cold:cold.ok || cold.errors, full:full.ok || full.errors}]},
   ];
@@ -206,7 +216,7 @@ async function compare(browser, cold, full, address, walks, mutate, resource) {
     const rows = [];
     for (const [walk, steps] of walks) {
       const outcomes = await Promise.allSettled([
-        drive(browser, coldOrigin, address, steps, resource), drive(browser, fullOrigin, address, steps, resource),
+        drive(browser, coldOrigin, address, steps, options), drive(browser, fullOrigin, address, steps, options),
       ]);
       if (outcomes.some(result => result.status === 'rejected')) {
         const values = outcomes.map(result => result.reason?.message ?? null);
@@ -270,7 +280,7 @@ try {
     const capture = seedChunk(shallowPair.cold.site, shallowPair.cold.regions.press, source =>
       once(source, 'const path=routePath(document.activeElement),fields=', 'const path=[],fields='));
     const losingFocus = (path, bytes) => path === capture.path ? capture.body : bytes;
-    const focus = await compare(browser, shallowPair.cold, shallowPair.full, '/', focusWalk, losingFocus);
+    const focus = await compare(browser, shallowPair.cold, shallowPair.full, '/', focusWalk, {mutate:losingFocus});
     assert.deepEqual(focus.find(row => row.step === 'back')?.fields, [
       {field:'focus', cold:'body', full:'link'},
     ]);
@@ -283,7 +293,7 @@ try {
       assert.equal(parts.length, 2, 'One document receives the scroll seed');
       const script = '<script>navigation.addEventListener("currententrychange",event=>{if(event.navigationType==="traverse")requestAnimationFrame(()=>scrollTo(0,0))})</script>';
       const resetScroll = (path, bytes) => path === '/' ? parts.join(script + '</body>') : bytes;
-      const frames = await compare(browser, document, document, '/', [['scroll/link/back', scripts['scroll/link/back']]], resetScroll);
+      const frames = await compare(browser, document, document, '/', [['scroll/link/back', scripts['scroll/link/back']]], {mutate:resetScroll});
       assert.deepEqual(frames.find(row => row.step === 'back')?.fields, [
         {field:'scroll', cold:[0, 0], full:[0, 700]},
       ]);
@@ -306,7 +316,7 @@ try {
         }
         try {
           const address = axes.read === 'search' ? '/?q=chosen' : axes.read === 'fragment' ? '/#chosen' : '/';
-          const differences = await compare(browser, cold, full, address, inputs);
+          const differences = await compare(browser, cold, full, address, inputs, {timed:hasTimer(axes)});
           if (differences.length) rows.push({axes, findings, mode, differences});
         } catch (error) {
           rows.push({axes, findings, mode, differences:[{walk:'driver',step:'driver',fields:[{field:'driver',cold:error.message}]}]});
@@ -329,7 +339,7 @@ try {
       const differences = [];
       for (const {name, steps, addresses} of requestWalks) {
         const resource = {server:resources, addresses, mode};
-        differences.push(...await compare(browser, cold, full, addresses[0], [[name, steps]], undefined, resource));
+        differences.push(...await compare(browser, cold, full, addresses[0], [[name, steps]], {resource}));
         covered.add(group(requestCase.axes, mode, name));
         walks++;
         checkpoints += addresses.length;
@@ -344,8 +354,9 @@ try {
         assert.equal(segments.length, 2, 'one early request script receives the duplicate');
         return segments.join(launchTag + 'fetch(' + JSON.stringify(url) + ');');
       };
-      const seeded = await compare(browser, cold, full, addresses[0], [[name, steps]], doubleGet,
-        {server:resources, addresses, mode:mode + ' seed'});
+      const seeded = await compare(browser, cold, full, addresses[0], [[name, steps]], {
+        mutate:doubleGet, resource:{server:resources, addresses, mode:mode + ' seed'},
+      });
       assert.deepEqual(seeded.find(row => row.step === 'open')?.fields.find(row => row.field === 'gets'),
         {field:'gets', cold:{'/test-resource/cold':2}, full:{'/test-resource/cold':1}, expected:{'/test-resource/cold':1}});
       console.log(mode + ' duplicate early GET seed refused at the cold-open checkpoint');

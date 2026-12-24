@@ -78,6 +78,7 @@ pub struct Node {
     pub picker: Option<(u8, i32, i32)>,
     pub field_insets: [f32; 4],
     pub field_margins: [f32; 2],
+    pub field_dark: bool,
     pub caret_color: Option<u32>,
     pub max_length: Option<u32>,
     pub field_hints: Option<exact_android::fields::DecodedFieldHints>,
@@ -367,12 +368,14 @@ impl Mirror {
                     has_hints -= 8;
                 }
                 node.picker = None;
+                node.field_dark = false;
                 node.caret_color = None;
                 node.field_hints = match has_hints {
                     0 | 4 => None,
                     1 | 3 | 5 | 6 => {
                         let traits = r.u32();
                         let hints = exact_android::fields::unpack_traits(traits, r.u32());
+                        node.field_dark = traits & (1 << 21) != 0;
                         node.caret_color = (traits & CARET_COLOURED_BIT != 0).then(|| r.u32());
                         Some(hints)
                     }

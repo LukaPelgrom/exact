@@ -237,6 +237,11 @@ impl Animation {
 }
 
 impl Keyframes {
+    /// Does this scale declaration need separate tracks after resolving percentages?
+    pub fn is_scale_pair(value: &str) -> bool {
+        keyframe_value(Property::Scale, value).is_ok_and(|v| v.x != v.y)
+    }
+
     /// Parse a keyframes body: `<selectors>{<property>:<value>;…}…`. Keyframes
     /// sharing an offset and timing function merge (a later value wins); the
     /// result is in offset order, stable for equal offsets.
@@ -419,6 +424,9 @@ impl Keyframes {
                 };
                 match p {
                     p if p.is_color() => write_colour(&mut out, p, v),
+                    Property::Scale if v.x != v.y => {
+                        let _ = write!(out, "{} {}", Shortest(v.x), Shortest(v.y));
+                    }
                     Property::BoxShadow => {
                         let shade = frame
                             .values
@@ -916,7 +924,21 @@ fn keyframe_value(property: Property, value: &str) -> Result<Value, ParseError> 
             let n = word::strip_unit(value, "deg").unwrap_or(value);
             Value::scalar(word::number(n.trim()).ok_or_else(bad)?)
         }
-        Property::Scale | Property::Opacity => {
+        Property::Scale => {
+            let factor = |s: &str| match s.strip_suffix('%') {
+                Some(n) => word::number(n).map(|p| p / 100.0),
+                None => word::number(s),
+            };
+            let mut parts = value.split_ascii_whitespace();
+            let x = parts.next().and_then(factor).ok_or_else(bad)?;
+            let y = match parts.next() {
+                Some(s) if parts.next().is_none() => factor(s).ok_or_else(bad)?,
+                Some(_) => return Err(bad()),
+                None => x,
+            };
+            Value::new(x, y)
+        }
+        Property::Opacity => {
             let v = match value.strip_suffix('%') {
                 Some(n) => word::number(n.trim()).ok_or_else(bad)? / 100.0,
                 None => word::number(value).ok_or_else(bad)?,

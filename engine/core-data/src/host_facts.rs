@@ -249,12 +249,10 @@ pub fn project_page(plan: &Plan, row: &ResourcesRow, facts: &HostFacts) -> Optio
         Some(match name {
             "name" => Value::str(window_name),
             "canShare" if NATIVE_SHARE => Value::Bool(true),
-            "platform" if cfg!(target_os = "ios") => Value::str("ios"),
-            "platform" if cfg!(target_os = "macos") => Value::str("macos"),
-            "platform" if cfg!(target_os = "android") => Value::str("android"),
-            #[cfg(not(exact_core_no_std))]
-            "platform" if !cfg!(target_arch = "wasm32") => Value::str(std::env::consts::OS),
-            "platform" if !cfg!(target_arch = "wasm32") => return None,
+            "platform" => Value::str(
+                plan.page_platform()
+                    .unwrap_or(exact_plan::page::HOST_PLATFORM),
+            ),
             _ => page.field(name)?,
         })
     })

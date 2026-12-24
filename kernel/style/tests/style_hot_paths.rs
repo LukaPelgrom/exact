@@ -144,6 +144,44 @@ fn relative_lengths_follow_the_new_parent_before_the_old_list_is_cleared() {
     assert_eq!(child.style.padding_top, Dimension::Points(18.0));
 }
 
+/// `Q`, a quarter-millimetre (CSS Values 4 §6.2), is a length on a dimension
+/// row as `mm` is, in either case, signed and with an exponent, and the same
+/// length as `calc(…Q)`; a row that takes no negative length refuses `-40Q`.
+#[test]
+fn a_q_length_is_a_quarter_millimetre() {
+    let set = |id: StyleId, raw: &str| {
+        let mut s = StyleProps::default();
+        s.set_dynamic(id, &StyleValue::Text(raw.into())).map(|_| s)
+    };
+    let px = |d: Dimension| match d {
+        Dimension::Points(v) => v,
+        other => panic!("not a length: {other:?}"),
+    };
+    let padding = |raw: &str| {
+        let s = set(StyleId::PaddingLeft, raw).unwrap_or_else(|e| panic!("{raw}: {e:?}"));
+        px(s.padding_left.clone())
+    };
+    let ten_mm = padding("10mm");
+    for raw in ["40Q", "40q", " 40Q ", "+40Q", "4e1Q", "4E1q", "40.0Q"] {
+        assert!(
+            (padding(raw) - ten_mm).abs() < 1e-4,
+            "{raw}: {}",
+            padding(raw)
+        );
+    }
+    assert_eq!(padding("0q"), 0.0);
+    assert!((padding(".5Q") - 96.0 / 203.2).abs() < 1e-6);
+    let margin = set(StyleId::MarginLeft, "-40Q").expect("-40Q margin");
+    assert!((px(margin.margin_left.clone()) + ten_mm).abs() < 1e-4);
+    assert!(set(StyleId::PaddingLeft, "-40Q").is_err());
+    for raw in ["40Q", "2250Q", "562.5mm", "2.5cm", "7pt"] {
+        assert_eq!(padding(raw), padding(&format!("calc({raw})")), "{raw}");
+    }
+    for bad in ["Q", "40 Q", "40Qx", "40QQ", "40cq"] {
+        assert!(set(StyleId::Width, bad).is_err(), "{bad}");
+    }
+}
+
 #[test]
 #[ignore = "release measurement"]
 fn bench_kernel_style_hot_paths() {

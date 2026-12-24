@@ -1,5 +1,5 @@
 //! Build-time input sets bound the walk before it enters a retained subtree.
-use crate::control_emission::{choose, optional, pick};
+use crate::control_emission::{choose, pick};
 use crate::events::Template;
 use crate::{expr::Scope, plan::Plan};
 use exact_plan::{ArmsId, BindingsId, Code, NodesId, Opcode};
@@ -1174,7 +1174,10 @@ const SCOPE_INSTANCE_HOOKS: &[(&str, &str)] = &[
         "routeSeen=new Set()",
         "routeSeen=scopeNew(),acceptedScope=null",
     ),
-    ("routeSeen.add(identity)", "routeSeen.locals.add(identity)"),
+    (
+        "routeSeen.add(identity)",
+        "(routeSeen.locals??=new Set()).add(identity)",
+    ),
     (
         "routeLocal(slot,key).value=value;",
         "const local=routeLocal(slot,key);if(!cacheEqual(local.value,value)){local.value=value;bindingVersions[slot]++;}",
@@ -1245,17 +1248,12 @@ fn membership_reader(source: &str, flat: bool, narrow: bool) -> Result<String, S
 // Only the fixed scope templates pass through these hooks. Cache entries
 // still need owners even when no instance can read or write local state.
 const ENTRY_SCOPES: &[(&str, &str)] = &[
-    ("locals:new Set(),", ""),
     ("scopeRefs=new Map(),", ""),
     ("locals=new Map(),", ""),
-    ("for(const [field,changes]of [['locals',locals],['entries',entries]]){",
-     "{const field='entries',changes=entries;"),
-    ("for(const [key,n]of locals){const count=(scopeRefs.get(key)||0)+n;if(count)scopeRefs.set(key,count);else{scopeRefs.delete(key);routeLocals.delete(key);}}", ""),
+    ("diff(a?.locals,b?.locals,locals);", ""),
+    ("for(const [k,n]of locals){const c=(scopeRefs.get(k)||0)+n;if(c)scopeRefs.set(k,c);else{scopeRefs.delete(k);routeLocals.delete(k);}}", ""),
 ];
-const ENTRY_MEMBERS: &[(&str, &str)] = &[
-    ("for(const key of old.locals)if(!locals.has(key)&&!within(owner(key),paths))next.locals.add(key);", ""),
-    ("next.locals.size!==old.locals.size||", ""),
-];
+const LOCAL_MEMBERS: &str = "if(a.locals)for(const k of a.locals)if(locals.has(k)||within(owner(k),paths))changed=true;else(b.locals??=new Set()).add(k);";
 
 pub(crate) fn scope_runtime(
     plan: &Plan,
@@ -1287,7 +1285,7 @@ pub(crate) fn scope_runtime(
         format!("let bindingVersions=Array({slots}).fill(0);{runtime}")
     } else {
         if covered {
-            membership.patch_all(ENTRY_MEMBERS)?;
+            membership.patch(LOCAL_MEMBERS, "")?;
         }
         scopes.patch_all(ENTRY_SCOPES)?;
         "let routeSeen=scopeNew(),acceptedScope=null;".into()
@@ -1297,28 +1295,27 @@ pub(crate) fn scope_runtime(
 }
 
 fn scope_header(plan: &Plan, locals: bool) -> Result<String, String> {
-    let fast = locals && !plan.facts.development && crate::tx_opt::fast_scopes(plan);
-    let (retire, key) = if fast {
-        (include_str!("scope-retire-fast.js"), "k")
-    } else {
-        (include_str!("scope-retire.js"), "key")
-    };
-    let forget = optional(crate::viewport_list::enabled(plan), || {
-        format!("if({key}.startsWith('b|viewport-list:'))viewportForget({key}.slice(2));")
-    });
+    let mut retire = include_str!("scope-retire.js").to_owned();
+    if locals && !plan.facts.development && crate::tx_opt::fast_scopes(plan) {
+        retire.after(
+            "function scopeRetire(old,next){",
+            include_str!("scope-retire-fast.js").trim(),
+        )?;
+    }
+    let forget = pick(
+        crate::viewport_list::enabled(plan),
+        "if(k.startsWith('b|viewport-list:'))viewportForget(k.slice(2));",
+    );
     // Visiting each prepared scope includes keys created and dropped in the same turn.
     let walk = if plan.facts.cache_journal.get() && plan.facts.route_blur.get() {
         "for(const scope of cacheUndo?.via||[]){walk(old,scope);old=scope}walk(old,next);"
     } else {
         "walk(old,next);"
     };
-    let retire = hooks(
-        retire,
-        &[
-            ("/*scope.entry.retired*/", &forget),
-            ("walk(old,next);", walk),
-        ],
-    )?;
+    retire.patch_all(&[
+        ("/*scope.entry.retired*/", forget),
+        ("walk(old,next);", walk),
+    ])?;
     Ok(format!("{}{retire}", include_str!("binding-scopes.js")))
 }
 pub(crate) fn scope_wire(
@@ -1340,13 +1337,13 @@ pub(crate) fn scope_wire(
     Ok(source)
 }
 
-const PRUNED_CHILD: &str = "if(id.startsWith('n'))next.entries.delete('b|'+id);else{const entry=regionCache.get(id);if(entry)regionCache.set(id,{...entry,scope:kept,invalid:true});}";
+const PRUNED_CHILD: &str = "if(id.startsWith('n'))b.entries?.delete('b|'+id);else{const entry=regionCache.get(id);if(entry)regionCache.set(id,{...entry,scope:kept,invalid:true});}";
 
 fn viewport_members(source: &str) -> Result<String, String> {
     crate::active::events::replace_once(
         source,
         PRUNED_CHILD,
-        "const entry=regionCache.get(id);if(entry)regionCache.set(id,{...entry,scope:kept,invalid:true});else{next.entries.delete('b|'+id);if(viewportRegions.has(id)){bindingCache.delete(id);viewportForget(id);}}",
+        "const entry=regionCache.get(id);if(entry)regionCache.set(id,{...entry,scope:kept,invalid:true});else{b.entries?.delete('b|'+id);if(viewportRegions.has(id)){bindingCache.delete(id);viewportForget(id);}}",
     )
 }
 

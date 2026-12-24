@@ -265,7 +265,7 @@ impl Site<'_> {
                     return Ok(());
                 }
             }
-            if matches!(disposition(style), Disposition::IgnoredMotion) {
+            if matches!(disposition(style), Disposition::RemovalOrLayout) {
                 return Ok(());
             }
             return Err(crate::projection::styles::unsupported(style));

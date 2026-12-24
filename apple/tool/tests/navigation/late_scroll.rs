@@ -400,3 +400,40 @@ fn an_impossible_literal_navigation_scroll_is_a_build_diagnostic() {
     let open = closed.replace(r#""results""#, "e.name");
     contract::compile(&open.replace(name, missing)).unwrap();
 }
+
+#[test]
+#[ignore = "switches a focused table and a Contract scroller on UIKit"]
+fn search_and_summary_share_one_navigation_entry() -> Result<()> {
+    let app = "navigation-late-scroll-duo-lab";
+    let source = root().join("apps/duo-lab/app.contract");
+    let mut device = Simulator::named(app)?;
+    for development in [true, false] {
+        let options = Options {
+            simulator: true,
+            development,
+            reference: false,
+        };
+        let product = build::build_app_from(options, app, &source)?;
+        device.install(&product)?;
+        let mut run = |mode, seed, expected| -> Result<()> {
+            let url = "exact3:///safe-areas/scroll-owner";
+            let args = ["--url", url, "--segments", mode, "--applier-seed", seed];
+            let row = super::read_navigation(&mut device, &product, &args)?;
+            eprintln!("development={development} {mode} {seed}: {row}");
+            assert_eq!(row["failures"], expected, "{row}");
+            assert_eq!(row["geometry"].as_array().map(Vec::len), Some(3), "{row}");
+            Ok(())
+        };
+        run("focused", "control", json!([]))?;
+        run("dismissed", "control", json!([]))?;
+        if development {
+            let missing = json!([
+                "stage 0 follows table",
+                "stage 1 follows summary",
+                "stage 2 follows table"
+            ]);
+            run("focused", "chrome-scroll", missing)?;
+        }
+    }
+    device.delete()
+}

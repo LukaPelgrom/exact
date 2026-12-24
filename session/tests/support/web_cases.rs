@@ -45,7 +45,7 @@ component Probe:
       column role="button" testId="parent" press=under width="12rem" height=42:
         text "Label" testId="label" width="12rem" height=42
       column testId="box":
-        input input=edit aria-label="Unbound" testId="free"
+        input input=edit submit=under aria-label="Unbound" testId="free"
       column testId="group":
         text "Control"
         input type="range" value=amount min=0 max=9 step=3 change=slide testId="range" aria-label="Range"
@@ -81,7 +81,86 @@ fn run_files(seed: &str, suite: &str, files: &[(&str, &str)]) -> Value {
     let mut helper = include_str!("../../../session/web/helper.mjs")
         .replace("'../../tools/browser/launch.mjs'", &json!(transport).to_string())
         .replace("emit({port:resources()", "resources();writeFileSync('started',readFileSync(join(dir,'resources.json')));emit({port:resources()");
+    if seed == "paint" {
+        helper = helper.replace(
+            "'--headless=new'",
+            "'--headless=new','--force-device-scale-factor=1.5'",
+        );
+    }
     let (anchor, mutation) = match seed {
+        "blur" => (
+            "const result=await act(record,receipt);",
+            r#"if(record.enter)await evaluate("addEventListener('focus',e=>e.target.blur(),true)");
+            const result=await act(record,receipt).catch(async error=>{
+              if(await evaluate('!!document.body.sessionHost.delivery'))throw Error('delivery still active');
+              throw error;
+            });"#,
+        ),
+        "cancel-enter" => (
+            "if(verb==='enter'){",
+            "if(verb==='enter'){node.onkeydown=e=>e.preventDefault();",
+        ),
+        "move-crop" => (
+            "const after=await observe(op,value);",
+            r#"await evaluate("document.body.sessionHost.node('top').style.left='5px'");
+            const after=await observe(op,value);"#,
+        ),
+        "change-frame" => (
+            "const after=await observe(op,value);",
+            r#"await evaluate(`(()=>{
+              const h=document.body.sessionHost,frame=h.frame;
+              h.frame=()=>({...frame(),at:{applied:1000,presented:1000}});
+            })()`);
+            const after=await observe(op,value);"#,
+        ),
+        "shadow-password" => (
+            "const before=await observe(op,value);",
+            r#"await evaluate(`(()=>{
+              const h=document.body.sessionHost,slot=document.createElement('span');
+              slot.style.cssText='position:absolute;inset:0';
+              h.node('top').append(slot);
+              const field=document.createElement('input');
+              field.type='password';
+              field.style.cssText='position:absolute;inset:0;width:100%;height:100%';
+              slot.attachShadow({mode:'closed'}).append(field);
+            })()`);
+            const before=await observe(op,value);"#,
+        ),
+        "failed-search" => (
+            "const before=await observe(op,value);",
+            r#"const send=cdp.send.bind(cdp);
+            let disabled=false;
+            cdp.send=async(method,...args)=>{
+              if(method==='DOM.performSearch')throw Error('search failed');
+              const result=await send(method,...args);
+              if(method==='DOM.disable')disabled=true;
+              return result;
+            };
+            const before=await observe(op,value).finally(()=>{
+              if(!disabled)throw Error('DOM still enabled');
+            });"#,
+        ),
+        // The browser publication has no Rust surface. Paint on a real canvas
+        // after the input's submit handler has removed it.
+        "paint" => (
+            "const result=await act(record,receipt);",
+            r#"const result=await act(record,receipt);
+            if(record.enter)await evaluate(`(()=>{
+              const host=document.body.sessionHost, canvas=document.createElement('canvas');
+              canvas.width=400;
+              canvas.height=200;
+              host.node('stage').append(canvas);
+              // Match the opaque input background for the same text antialiasing.
+              const ctx=canvas.getContext('2d',{alpha:false});
+              ctx.fillStyle='white';
+              ctx.fillRect(0,0,canvas.width,canvas.height);
+              ctx.fillStyle='black';
+              ctx.font='600 24px system-ui';
+              const m=ctx.measureText('Hi');
+              const baseline=100+(24+m.fontBoundingBoxAscent-m.fontBoundingBoxDescent)/2;
+              ctx.fillText('Hi',100+Number(host.node('dx').textContent),baseline+Number(host.node('dy').textContent));
+            })()`);"#,
+        ),
         "inert" => (
             "const result=await act(record,receipt);",
             "if(record.press)await evaluate(`document.body.sessionHost.node('top').inert=true`);const result=await act(record,receipt);",
@@ -300,7 +379,17 @@ export function load(): string { return greeting() }"#,
 #[test]
 #[ignore = "real Chrome and development publications"]
 fn seeded_web_inputs_need_the_intended_control_and_value() {
+    let enter = r#"  type "free" key "Enter""#;
     for (seed, steps, reason) in [
+        ("", r#"  expect tree has "absent""#, "is missing"),
+        ("", r#"  expect tree missing "now""#, "still mounted"),
+        ("", r#"  type "q" key "Enter""#, "accepts this input"),
+        ("cancel-enter", enter, "did not submit"),
+        (
+            "blur",
+            enter,
+            "enter `free`: the target did not receive focus",
+        ),
         (
             "",
             "  tap \"bottom\"\n  expect text \"hit\" == \"top\"",
@@ -472,7 +561,12 @@ fn seeded_web_cleanup_keeps_the_failed_step() {
 #[test]
 #[ignore = "real Chrome and private browser helpers"]
 fn seeded_web_incomplete_observations() {
+    let crop = r#"  remember screenshot "top" at 8 8 size 4 4 as image"#;
     for (seed, steps, why) in [
+        ("move-crop", crop, "changed during capture"),
+        ("change-frame", crop, "changed during capture"),
+        ("shadow-password", crop, "password"),
+        ("failed-search", crop, "search failed"),
         (
             "",
             r#"  type "pin" "Ω"
@@ -537,4 +631,93 @@ fn seeded_web_encoded_launch() {
         "",
     );
     assert_eq!(out["exit_code"], 0, "{out}");
+}
+
+#[test]
+#[ignore = "real Chromium input and canvas pixels"]
+fn seeded_web_screenshot_catches_a_one_pixel_shift_after_submit() {
+    let source = r#"component App:
+  state writing = true
+  action put:
+    writing = false
+  view:
+    column:
+      box testId="stage" position="relative" width=400 height=200 margin=12:
+        if writing
+          input aria-label="Words" testId="words" value="Hi" submit=put
+            position="absolute" left=100 top=(100 - 24 * 0.1) height=(24 * 1.2) padding=0 border="none"
+            font-family="system-ui" font-size=24 font-weight=600 line-height=1.2
+      text "DX" testId="dx"
+      text "DY" testId="dy"
+test "handoff" on web:
+  expect tree has "words"
+  expect text "words" == "Hi"
+  remember screenshot "stage" at 96 88 size 120 40 as typed
+  type "words" key "Enter"
+  expect tree missing "words"
+  expect screenshot "stage" at 96 88 size 120 40 matches typed within 2
+"#;
+    for (dx, dy) in [("0", "0"), ("1", "0"), ("0", "1")] {
+        let case = source.replace("DX", dx).replace("DY", dy);
+        let out = run_files("paint", "App.contract", &[("App.contract", &case)]);
+        let row = &out["result"]["tests"][0];
+        assert_eq!(row["inputs"], json!(["open /", "enter words"]), "{out}");
+        if dx == "0" && dy == "0" {
+            assert_eq!(out["exit_code"], 0, "{out}");
+        } else {
+            assert_eq!(out["findings"][0]["id"], "verify.false", "{out}");
+            assert!(
+                row["failures"][0].as_str().unwrap().contains("typed"),
+                "{out}"
+            );
+        }
+    }
+}
+
+#[test]
+#[ignore = "real Chromium screenshot colors and clipping"]
+fn seeded_web_screenshot_checks_each_channel_only_inside_the_crop() {
+    let source = r##"component App:
+  state up = false
+  action change:
+    up = true
+  view:
+    column:
+      box testId="stage" position="relative" width=30 height=30 margin=10 background-color=(up ? "#000000" : "#ffffff"):
+        box position="absolute" left=20 top=10 width=10 height=10 background-color=(up ? "#050302" : "#050300")
+      button "Press" testId="go" press=change
+      input testId="pin" aria-label="PIN" type="PASSWORD"
+      box testId="edge" position="absolute" left=10.6 top=100 width=10 height=10
+      input aria-label="Hidden" type="password" opacity=0 position="absolute" left=10 top=10 width=30 height=30
+test "channel boundary":
+  remember screenshot "stage" at 20 10 size 10 10 as swatch
+  expect screenshot "stage" at 20 10 size 10 10 matches swatch
+  tap "go"
+  expect screenshot "stage" at 20 10 size 10 10 matches swatch within 2
+  expect screenshot "stage" at 20 10 size 10 10 matches swatch within 1
+test "outside":
+  remember screenshot "stage" at 21 10 size 10 10 as swatch
+test "secure":
+  remember screenshot "pin" at 0 0 size 1 1 as swatch
+test "fractional edge":
+  remember screenshot "edge" at 0 0 size 10 10 as swatch
+"##;
+    let out = run_files("", "Swatch.contract", &[("Swatch.contract", source)]);
+    let findings = &out["findings"];
+    for (i, (line, why)) in [
+        (18, "(0, 0)"),
+        (20, "visible target"),
+        (22, "password"),
+        (24, "visible target"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        assert_eq!(findings[i]["range"]["line"], line, "{out}");
+        assert!(
+            findings[i]["message"].as_str().unwrap().contains(why),
+            "{out}"
+        );
+    }
+    assert_eq!(findings[2]["id"], "verify.incomplete", "{out}");
 }

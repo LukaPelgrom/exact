@@ -6,6 +6,8 @@
 mod android;
 #[path = "process/android_host_pack.rs"]
 mod android_host_pack;
+#[path = "process/stdin.rs"]
+mod stdin;
 #[path = "process/windows.rs"]
 mod windows;
 

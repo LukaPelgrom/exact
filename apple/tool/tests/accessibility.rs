@@ -104,6 +104,38 @@ fn radio_segments_follow_their_buttons_across_rotation_and_remount() -> Result<(
 }
 
 #[test]
+#[ignore = "reads the fields owned by a search bar and an alert on a simulator"]
+fn native_editors_keep_their_descriptions() -> Result<()> {
+    let product = build::build_app_core_from(
+        Options {
+            simulator: true,
+            development: true,
+            reference: false,
+        },
+        "editor-hints",
+        &root().join("apple/tool/tests/accessibility/editor-hints.contract"),
+    )?;
+    let mut device =
+        Simulator::named_for_automation(&format!("editor-hints-{}", std::process::id()))?;
+    device.install(&product)?;
+    let report = device.launch_once(
+        &product,
+        "accessibility.json",
+        &["--accessibility-suite", "--editor-hints"],
+    )?;
+    eprintln!("{report}");
+    assert_eq!(report["failures"], serde_json::json!([]), "{report}");
+    assert_eq!(
+        report["steps"],
+        serde_json::json!([
+            {"text": "Bags", "hint": "Find products"},
+            {"text": "Blue", "hint": "Enter a color"}
+        ])
+    );
+    device.delete()
+}
+
+#[test]
 #[ignore = "activates inline controls in UIKit and taps the displayed words through XCTest"]
 fn inline_controls_follow_their_words_across_reflow() -> Result<()> {
     let fixture = root().join("apple/tool/tests/accessibility/inline.contract");
@@ -329,7 +361,6 @@ fn open_resident(_pid: i32, fixture: &str) -> Result<std::os::unix::net::UnixStr
 #[test]
 #[ignore = "presents an image inside a tab panel in release and in the shared development host"]
 fn images_and_accessibility_share_the_published_state() -> Result<()> {
-    hourly::catalogue(true)?;
     let source = mixed_source()?;
     let release = build::build_app_from(
         Options {
@@ -968,8 +999,18 @@ func runChecks(_ rootView: UIView) -> [String] {
                 let footer = UIButton(type: .system); footer.accessibilityLabel = "Footer"; footer.isAccessibilityElement = true
                 host.views = [2: header, 4: insideBefore, 6: msg, 7: cancel, 8: insideAfter, 9: footer]
                 if containerHasView {
+                    _ = host.accessibleTree(nil)
+                    _ = host.accessibleTree(nil, forAutomation: true)
+                    guard let old = host.accessObjects[3]?.1 else {
+                        failures.append("\(tag): missing viewless container")
+                        continue
+                    }
                     let cv = UIView(); cv.accessibilityLabel = "Section"
                     host.views[3] = cv; host.presentAccess(cv, 3)
+                    check(host.accessObjects[3] == nil && !host.containerAccess.contains(ObjectIdentifier(old)),
+                          "\(tag): retained viewless container after mounting a view")
+                    check(old.accessibilityElements == nil, "\(tag): retired container retained children")
+                    checkAutomation(old, [], "\(tag): retired container")
                 }
                 if dialogHasView {
                     let dv = UIView(); dv.accessibilityLabel = "Delete item?"

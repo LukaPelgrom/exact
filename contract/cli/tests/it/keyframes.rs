@@ -58,7 +58,7 @@ fn a_named_animation_reaches_the_row_with_its_keyframes_and_a_condition_can_stop
         a.keyframes.0[0].values,
         [
             (Property::Opacity, Value::scalar(0.4)),
-            (Property::Scale, Value::scalar(0.9)),
+            (Property::Scale, Value::new(0.9, 0.9)),
         ]
     );
     // From a `style`, through `class`: the keyframe's own easing and a
@@ -615,8 +615,7 @@ fn translate_takes_percentages_of_the_box_everywhere_it_takes_lengths() {
 
 /// A design token in a colour keyframe is the colour it stands for, a
 /// `light-dark()` pair whole (sample's chip relight, `c.chipDim`), as a row's
-/// colour is; one that varies by an app axis, and a two-value `scale`, are
-/// refused by name.
+/// colour is. A token that varies by an app axis is refused by name.
 #[test]
 fn a_colour_keyframe_takes_the_designs_tokens() {
     let source = "theme\n  chipDim=\"light-dark(#cfced4, #45454b)\"\n  glow=\"#ff000080\"\nkeyframes relight\n  from background-color=\"chipDim\" box-shadow=\"0 0 6px glow\"\n  to background-color=\"transparent\" box-shadow=\"none\"\ncomponent App\n  view\n    text \"a\" testId=\"a\" animation=\"relight 1s\"\n";
@@ -679,15 +678,31 @@ fn a_colour_keyframe_takes_the_designs_tokens() {
         error.message.contains("`c.chip` varies by an app axis"),
         "{error}"
     );
-    let scale = contract::compile(
-        "keyframes fill\n  from scale=\"0 1\"\ncomponent App\n  view\n    text \"a\" animation=\"fill 1s\"\n",
-    )
-    .unwrap_err();
-    assert_eq!(scale.id, "lower-keyframes");
-    assert!(
-        scale.message.contains("one factor for both axes"),
-        "{scale}"
-    );
+}
+
+#[test]
+fn two_scale_factors_need_a_presenter_for_both_axes() {
+    let source = r#"keyframes fill:
+  from scale="1 100%"
+  to scale="0 1"
+component App:
+  view:
+    box animation="fill 1s"
+"#;
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../corpus/keyframes.contract");
+    let mut session = contract::CompileSession::new();
+    session.set_contract_overlay(&path, source);
+    for target in ["web", "ios", "macos", "android", "linux", "windows"] {
+        let result = session.check_target(&path, Some(target), &mut Default::default());
+        if target == "web" {
+            result.unwrap();
+        } else {
+            let errors = result.err().expect(target);
+            assert_eq!(errors[0].id, "lower-keyframes");
+            assert!(errors[0].message.contains("one factor for both axes"));
+            assert_eq!(errors[0].span.line, 3);
+        }
+    }
 }
 
 /// A class choice whose one side sets animation longhands and whose other

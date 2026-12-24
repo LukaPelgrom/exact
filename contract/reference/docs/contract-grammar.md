@@ -361,7 +361,7 @@ the first component on its own. It must take no props.
 | --- | --- |
 | `exact test` | Each test without `on` in a fresh hostless session. It accepts every step below except [those that need a host](#steps-that-need-a-host). |
 | `exact verify` | The same tests in `app.test.contract`, under the same rules, as one claim each. |
-| [`exact test web`](../../../docs/site/pages/testing.md#run-a-file-in-a-browser) | Each test without `on` or with `web` in its list, in a fresh browser context. It accepts only a leading `at`, plain `tap "<id>"`, `type "<id>" "<text>"`, `back` and `expect text`. Any other step makes the whole test `unknown`. |
+| [`exact test web`](../../../docs/site/pages/testing.md#run-a-file-in-a-browser) | Each test without `on` or with `web` in its list, in a fresh browser context. It accepts only a leading `at`, plain `tap "<id>"`, `type "<id>" "<text>"`, `type "<id>" key "Enter"`, `back`, `expect text`, `expect tree` and [screenshot comparisons](#steps-that-need-a-host). Any other step makes the whole test `unknown`. |
 
 In this example, `exact test web` runs both tests. The tap opens a detail page so the
 browser has a page to go back to. The two hostless commands report the first test as
@@ -472,7 +472,30 @@ field is present, and cannot compare or print the value.
 
 ### Steps that need a host
 
-These forms parse, but none of the three commands runs them. `exact test` reports a
+Use `exact test web` to compare two regions of the presented page in one test.
+Here the stage stays mounted while a drawing replaces the input.
+
+```contract-test
+test "The label stays in place" on web:
+  expect text "words" == "Hi"
+  remember screenshot "stage" at 96 88 size 120 40 as typed
+  type "words" key "Enter"
+  expect tree missing "words"
+  expect screenshot "stage" at 96 88 size 120 40 matches typed within 2
+```
+
+`at X Y` gives nonnegative offsets from the top left of the target’s bounding box.
+`size WIDTH HEIGHT` gives positive dimensions. Use whole CSS pixels. The browser
+runs at 1× and rounds the crop’s origin to the nearest pixel. Keep both the
+requested and rounded regions inside the visible part of the target. For a box
+at a fractional position, leave a pixel of space at each edge.
+Give the first crop a unique name with `as NAME`.
+`matches NAME` compares an equally sized crop with that earlier one pixel by pixel.
+Optional `within N` permits a difference of up to N in each 8-bit channel, from 0
+(the default) through 255. It never shifts the images to improve the match.
+The hostless commands report the test as `unknown`.
+
+The remaining forms parse, but none of the three commands runs them. `exact test` reports a
 test as `unknown` before launch if it has an `on` list, a gesture listed below or a
 held key or key phase. The other forms below fail when the test reaches
 them. Both `exact verify` and `exact test web` report unsupported steps as `unknown`.

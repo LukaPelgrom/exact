@@ -1,4 +1,4 @@
-//! Out-of-band W1 fault-seed patches for `apple/swift/*.swift` (LLP 1210.000 D4).
+//! Out-of-band W1 fault-seed patches relative to `apple/swift` (LLP 1210.000 D4).
 //!
 //! Production Swift files stay free of runtime `seeded(...)` / `seed ==` / `var seed`
 //! branches. Development and simulator test builds stage patched copies into their
@@ -100,9 +100,17 @@ fn stage_file_with(
 ) -> Result<PathBuf> {
     let_or_return!(Some(file_name) = source.file_name().and_then(|n| n.to_str()) =>
         Ok(source.to_path_buf()));
-    return_if!(!reg.patches.iter().any(|p| p.file == file_name) => Ok(source.to_path_buf()));
+    let key = if source
+        .parent()
+        .is_some_and(|dir| dir.ends_with("apple/tabs"))
+    {
+        format!("../tabs/{file_name}")
+    } else {
+        file_name.to_owned()
+    };
+    return_if!(!reg.patches.iter().any(|p| p.file == key) => Ok(source.to_path_buf()));
     let clean = fs::read_to_string(source)?;
-    let patched = reg.apply_to_source(file_name, &clean, selection)?;
+    let patched = reg.apply_to_source(&key, &clean, selection)?;
     return_if!(patched == clean => Ok(source.to_path_buf()));
     fs::create_dir_all(out_dir)?;
     let staged = out_dir.join(file_name);
@@ -119,7 +127,7 @@ pub fn stage_sources(
     for path in sources.iter_mut() {
         if path
             .parent()
-            .is_some_and(|dir| dir.ends_with("apple/swift"))
+            .is_some_and(|dir| dir.ends_with("apple/swift") || dir.ends_with("apple/tabs"))
         {
             *path = stage_file_with(&reg, path, out_dir, selection)?;
         }

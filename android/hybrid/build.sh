@@ -461,6 +461,11 @@ fi
 if [ "$has_scene_admission" = "1" ]; then
     rustflags="--cfg exact_scene_admission $rustflags"
 fi
+field_scheme=0
+if [ "$has_color_scheme$has_keyboard" = 11 ]; then
+    field_scheme=1
+    rustflags="--cfg exact_field_scheme $rustflags"
+fi
 if [ "$has_caret_color" = "1" ]; then
     rustflags="--cfg exact_caret_color $rustflags"
 fi
@@ -907,6 +912,7 @@ for f in "$host_dir"/*.kt; do
         "$has_transforms:transforms/ExactTransforms.kt" \
         "$has_gradients:gradients/ExactGradients.kt" \
         "$has_backdrop_blur:backdrop/ExactBackdropBlur.kt" \
+        "$field_scheme:fields/FieldScheme.kt" \
         "$field_length:fields/FieldLength.kt" \
         "$has_hrefs:ExactExternalLinkStub.kt" \
         "$has_ibc:ExactIbexBootStub.kt" \
@@ -1175,6 +1181,7 @@ compile_host() {
             ExactPageStubKt.class MotionPreferenceStubKt.class KeyboardMotionStubKt.class \
             ProgressStubKt.class \
             MaterialBackdropStubKt.class ChildOrderStubKt.class ExactControlsStubKt.class \
+            FieldSchemeStubKt.class ExactDynamicPaletteStubKt.class \
             InputEditTextStubKt.class GrowingFieldStubKt.class FieldLengthStubKt.class \
             WheelScrollStubKt.class ExactDocumentActivityStubKt.class
     )

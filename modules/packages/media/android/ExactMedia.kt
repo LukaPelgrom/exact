@@ -22,6 +22,7 @@ class ExactMediaSession(
     private val tempDir: File = context.cacheDir,
 ) : ExactMediaAudioSlice, AutoCloseable {
     companion object {
+        internal const val NOT_RECORDING = "NotRecording: no active recording in session"
         const val PACKAGE_ID: String = "@exact/media"
         const val SLICE_NAME: String = "audio"
         const val MAX_RECORDING_DURATION_MS: Int = 10 * 60 * 1000
@@ -39,6 +40,10 @@ class ExactMediaSession(
         args: ExactMedia_StartAudioRecordingArgs,
     ) {
         args.validate()
+        start()
+    }
+
+    internal fun start(isCurrent: () -> Boolean = { true }): MediaRecorder {
         synchronized(lock) {
             ensureAlive()
             check(activeRecorder == null) {
@@ -61,9 +66,11 @@ class ExactMediaSession(
                 recorder.setMaxFileSize(MAX_CAPTURE_BYTES)
                 recorder.setOutputFile(outFile.absolutePath)
                 recorder.prepare()
+                check(isCurrent()) { "Cancelled: stopped while preparing the recorder" }
                 recorder.start()
                 activeRecorder = recorder
                 startedAtMs = SystemClock.elapsedRealtime()
+                return recorder
             } catch (t: Throwable) {
                 runCatching { recorder.release() }
                 outFile.delete()
@@ -78,9 +85,13 @@ class ExactMediaSession(
         args: ExactMedia_StopAudioRecordingArgs,
     ): RecordingOutput {
         args.validate()
+        return stop()
+    }
+
+    internal fun stop(): RecordingOutput {
         synchronized(lock) {
             ensureAlive()
-            val recorder = activeRecorder ?: error("NotRecording: no active recording in session")
+            val recorder = activeRecorder ?: error(NOT_RECORDING)
             activeRecorder = null
             runCatching { recorder.stop() }
             runCatching { recorder.release() }

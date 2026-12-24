@@ -585,6 +585,26 @@ fn attribute_lengths_refuse_finished_bare_exponents() {
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
+/// A unit apart from its number is no length (CSS Values 4 §6): a browser and
+/// the native hosts draw `x1="3 px"` at 0, so the check names the space.
+#[test]
+fn attribute_lengths_refuse_a_unit_apart_from_its_number() {
+    for (child, unit) in [
+        ("line x1=\"3 px\"", "` px`"),
+        ("line x1=\"3 PX\"", "` PX`"),
+        ("line x2=\"50 %\"", "` %`"),
+        ("line x1=`${n} in`", "` in`"),
+        ("text x=\"10px, 20 %\"", "` %`"),
+    ] {
+        let src = format!("component A\n  state n = 2\n  view\n    svg\n      {child}\n");
+        let error = refused(&src);
+        for expected in ["lower-svg-length", unit, "with no space before the unit"] {
+            assert!(error.contains(expected), "{child}: {error}");
+        }
+    }
+    contract::compile("component A\n  view\n    svg\n      line x1=\" 3px \"\n").unwrap();
+}
+
 #[test]
 fn text_path_refusal_points_to_positioned_svg_text() {
     let svg =

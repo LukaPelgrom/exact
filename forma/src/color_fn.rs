@@ -480,7 +480,14 @@ pub(crate) fn absolute(
         None => 1.0,
     };
     let mut canonical = String::with_capacity(64);
-    let pct_ch = matches!(space, MixSpace::Hsl | MixSpace::Hwb);
+    // `hsl()` caps a percentage in the comma syntax and in Chrome's fast path (see
+    // `exact_color`). Any other form is written with numbers, which it does not cap.
+    let math = |i: &Item| matches!(i, Item::Func(..));
+    let capped = args.len() > 1
+        || matches!(main_items[1..], [Item::Percent(_), Item::Percent(_)])
+            && !math(main_items[0])
+            && !alpha.is_some_and(|a| math(a) || matches!(a, Item::Percent(_)));
+    let pct_ch = space == MixSpace::Hwb || space == MixSpace::Hsl && capped;
     push_canonical(&mut canonical, name, color_id, c, pct_ch, a);
     match exact_color::parse(&canonical) {
         // The unquantised colour as written, which a further fold starts

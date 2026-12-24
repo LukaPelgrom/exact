@@ -378,6 +378,7 @@ export function implementation({storage}) {
     expect(denied).toContain("fs.write app:/tmp");
     const result = publish("app:/tmp");
     expect(result.verdict, JSON.stringify(result.findings)).toBe("pass");
+    expect(readFileSync(join(site, "exact-pkg/media/audio.mjs"), "utf8")).not.toContain("AudioContext");
     writeFileSync(site + ".json", JSON.stringify(result));
     await withStaticHandler(site, async origin => {
       const page = await browser.newPage({permissions: ["microphone"]});
@@ -548,5 +549,76 @@ component App:
   } finally {
     await browser.close();
     rmSync(app, {recursive: true, force: true});
+  }
+}, 30000);
+
+test("the published meter shows 28 bars from one microphone and resets on stop", async () => {
+  const exact = tool(ROOT, "exact", ["-p", "exact-cli", "--bin", "exact"]);
+  const app = join(ROOT, "modules/packages/media/tests/meter");
+  const dir = mkdtempSync(join(tmpdir(), "exact-meter-"));
+  const site = join(dir, "release");
+  const browser = await suiteBrowser("chromium", ENGINES.chromium.launch);
+  try {
+    const build = Bun.spawnSync([exact, "--static-web", "build", app, "--out", site, "--json"], {cwd: ROOT});
+    expect(build.exitCode, build.stdout.toString()).toBe(0);
+    writeFileSync(site + ".json", build.stdout);
+    await withStaticHandler(site, async origin => {
+      const page = await browser.newPage({permissions: ["microphone"]});
+      try {
+        await page.addInitScript(() => {
+          const devices = navigator.mediaDevices;
+          const open = devices.getUserMedia.bind(devices);
+          window.opens = 0;
+          devices.getUserMedia = async options => {
+            window.opens++;
+            const stream = await open(options);
+            window.track = stream.getAudioTracks()[0];
+            return stream;
+          };
+        });
+        await page.goto(origin);
+        const record = page.getByRole("button", {name: "Record"});
+        for (let take = 1; take <= 2; take++) {
+          await record.click();
+          if (take === 2) await page.waitForFunction(() =>
+            document.querySelector('[data-testid="bars"]').children.length < 28);
+          await page.waitForFunction(() => {
+            const bars = document.querySelector('[data-testid="bars"]')?.children;
+            return bars?.length === 28 && [...bars].some(bar => bar.getBoundingClientRect().height > 2);
+          });
+          expect(await page.evaluate(() => window.opens)).toBe(take);
+          await page.getByRole("button", {name: "Stop"}).click();
+          await page.getByText("Level 0", {exact: true}).waitFor();
+        }
+
+        // Subscribe before the host has a root, then retire just the observer.
+        const result = await page.evaluate(async () => {
+          const {modules} = await import("/exact-modules.mjs");
+          const host = modules({}, {media: () => import("/exact-pkg/media/audio.mjs")});
+          const controller = new AbortController();
+          try {
+            const levels = host.call("media", "audioLevel", [], controller.signal, null, value => {
+              if (value > 0) controller.abort();
+            }).catch(error => error.message);
+            await host.call("media", "startAudioRecording");
+            const ended = await levels;
+            const live = window.track.readyState;
+            await host.call("media", "stopAudioRecording");
+            return [ended, live, window.track.readyState];
+          } finally {
+            host.destroy();
+          }
+        });
+        expect(result).toEqual(["module-cancelled", "live", "ended"]);
+        const runtime = readFileSync(join(site, "exact-modules.mjs"), "utf8");
+        for (const helper of ["function pinned", "function $href", "function mapFields", "unknown view command"])
+          expect(runtime).not.toContain(helper);
+      } finally {
+        await page.close();
+      }
+    });
+  } finally {
+    await browser.close();
+    rmSync(dir, {recursive: true, force: true});
   }
 }, 30000);

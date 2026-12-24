@@ -360,8 +360,25 @@ where
             }
             _ => self.view.project::<EDITS>(core)?,
         };
-        #[cfg(exact_host_appkit)]
+        #[cfg(any(exact_host_appkit, exact_invokers))]
         let mut projection = projection;
+        // A staged delta reads the held invocations. Rebuilding a dialog
+        // can change the guard even if its button did not change.
+        #[cfg(exact_invokers)]
+        if sites.back_guards
+            && sites.modal_back
+            && self.view.last.as_ref().is_some_and(|last| {
+                last.tables.sides.invocations != projection.tables.sides.invocations
+            })
+        {
+            let sides = &mut projection.tables.sides;
+            sites.apply_back_guards(
+                core,
+                |n| numbers.id(n),
+                &sides.invocations,
+                &mut sides.entries,
+            );
+        }
         #[cfg(exact_host_appkit)]
         if history {
             self.publish_history(&mut projection.tables, &numbers);

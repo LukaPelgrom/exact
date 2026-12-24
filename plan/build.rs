@@ -341,8 +341,8 @@ fn validate(schema: &Schema) {
                 + usize::from(t.refusal_extension)
                 + usize::from(t.timer_extension)
                 + usize::from(t.default_extension),
-            usize::from(i > base_len),
-            "list_maxima is the only extension in the base decoder"
+            usize::from(i > base_len && t.name != "page_targets"),
+            "only list_maxima and page_targets extend the base decoder"
         );
         assert!(!t.component_frames_extension || t.component_extension);
         assert!(
@@ -498,10 +498,15 @@ fn validate(schema: &Schema) {
 mod product;
 
 fn main() {
+    println!(
+        "cargo:rustc-env=EXACT_PLAN_OS={}",
+        std::env::var("CARGO_CFG_TARGET_OS").unwrap()
+    );
     println!("cargo:rustc-check-cfg=cfg(exact_literal_timers)");
     println!("cargo:rustc-check-cfg=cfg(exact_flat_code)");
     println!("cargo:rustc-check-cfg=cfg(exact_text_root)");
-    let (flat, url, field_defaults) = product::selected(".");
+    println!("cargo:rustc-check-cfg=cfg(exact_no_page)");
+    let (flat, url, page, field_defaults) = product::selected(".");
     if flat {
         println!("cargo:rustc-cfg=exact_flat_code");
     }
@@ -519,6 +524,10 @@ fn main() {
     }
     if std::env::var_os("CARGO_CFG_EXACT_LITERAL_TIMERS").is_some() {
         schema.tables.retain(|t| !t.timer_extension);
+    }
+    if !page {
+        println!("cargo:rustc-cfg=exact_no_page");
+        schema.tables.retain(|t| t.name != "page_targets");
     }
     // Leave the row type available to shared callers even in a product with no reader.
     let unlinked = if field_defaults {
@@ -948,6 +957,20 @@ fn main() {
     let _ = writeln!(w, "pub const MAGIC: &[u8; 4] = b\"EXPL\";");
     let _ = writeln!(w);
     let _ = writeln!(w, "impl Plan {{");
+    let sections = schema.tables.len() + 3;
+    w.push_str("    /// Admission counts for the linked tables and pools.\n");
+    let _ = writeln!(
+        w,
+        "    pub fn section_counts(&self) -> [(&'static str, usize); {sections}] {{ ["
+    );
+    for t in &schema.tables {
+        let name = &t.name;
+        writeln!(w, r#"("table.{name}", self.{name}.len()),"#).unwrap();
+    }
+    for key in ["strings", "code", "data"] {
+        writeln!(w, r#"("pool.{key}", self.{key}.len()),"#).unwrap();
+    }
+    writeln!(w, "    ] }}").unwrap();
     for t in &schema.tables {
         let p = pascal(&t.name);
         let _ = writeln!(w, "    /// One `{}` row by validated id.", t.name);

@@ -83,7 +83,7 @@ extension SessionView {
     argument("--host-seed") != "unmasks-captured-field" && capturesPrivately(field)
   }
   func capturesPrivately(_ field: ObservedEditor) -> Bool {
-    #if FIELD
+    #if FIELD && DEVELOPMENT
       let id = UInt32(clamping: field.tag)
       if views[id] === field && privateFieldCaptures.contains(id) { return true }
     #endif

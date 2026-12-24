@@ -184,8 +184,10 @@ pub fn multisampled_depth_only_draw_resolves_written_samples_on_both_executors()
     let observed = pixels(&mut vulkan, &draw.frame, 1);
     let expected = pixels(&mut reference, &source, 1);
     assert_eq!(parity(&expected, &observed, draw.colour), Ok(true));
-    assert!(observed.chunks_exact(4).any(|p| p == [0, 255, 0, 255]));
-    assert!(observed.chunks_exact(4).any(|p| p == [255, 0, 255, 255]));
+    let (rgba, remainder) = observed.as_chunks::<4>();
+    assert!(remainder.is_empty());
+    assert!(rgba.contains(&[0, 255, 0, 255]));
+    assert!(rgba.contains(&[255, 0, 255, 255]));
 
     let first_draw = omitted
         .commands

@@ -783,10 +783,12 @@ impl Rows {
                         if let Some(updates) =
                             self.retained_styles(forest, p, turn, scope, previous)?
                         {
-                            if let Some(offsets) = self.offsets(&updates) {
-                                patch.staged.offsets = Some(offsets);
-                            } else {
-                                self.publish_styles(updates, turn, previous, program, &mut patch)?;
+                            match updates {
+                                leaves::Update::Offsets(offsets) => {
+                                    patch.staged.offsets = Some(offsets)
+                                }
+                                leaves::Update::Fields(fields) => self
+                                    .publish_styles(fields, turn, previous, program, &mut patch)?,
                             }
                             return Ok(Some(patch));
                         }

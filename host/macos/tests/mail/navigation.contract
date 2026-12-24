@@ -87,11 +87,13 @@ component App:
     fixed = !fixed
   state rows = range(80)
   action follow(url: string):
+    if url == "/compose":
+      draft = ""
     nav = push(nav, url)
   action cover:
     covered = !covered
   view:
-    main navigationBack="back" navigationKey=`${top(nav).id}` navigate=follow viewport-fit=(covered ? "cover" : "auto") width="100%" height="100%":
+    main navigationBack="cancel" navigationKey=`${top(nav).id}` navigate=follow viewport-fit=(covered ? "cover" : "auto") width="100%" height="100%":
       for e in stack(nav) key=e.id:
         if e.name == "home":
           column navigationKey=`${e.id}` position="absolute" inset=0 navigationBar="auto" navigationScroll="messages" testId="inbox":
@@ -139,8 +141,12 @@ component App:
                 text "Close"
             column width=4 height="var(--exact-safe-area-inset-top, 0px)" testId="tool-top"
         if e.name == "compose":
-          column navigationKey=`${e.id}` position="absolute" inset=0 testId="editor" keydown=editorKey:
+          column navigationKey=`${e.id}` position="absolute" inset=0 navigationBar="auto" testId="editor" keydown=editorKey:
             header:
+              if draft == "":
+                button "Cancel" id="cancel" press=previous testId="cancel-edit"
+              else:
+                button "Cancel" id="cancel" commandfor="discard" command="show-modal" testId="cancel-edit"
               h1 "Compose"
               button press=previous testId="save":
                 text "Save"
@@ -159,6 +165,9 @@ component App:
               text "Select landmark"
             text edges testId="sheet-edges" position="absolute" left=220 top=220
             textarea(id="message", value=draft, input=compose, keydown=messageKey, aria-label="Message", testId="sheet-draft", width=180, height=36)
+            dialog id="discard" role="dialog" aria-label="Discard changes?":
+              button "Keep editing" commandfor="discard" command="close" testId="keep-editing"
+              button "Discard" commandfor="discard" command="close" press=previous
             dialog id="send-review" role="dialog" aria-label="Send message?" testId="review-dialog":
               button commandfor="send-review" command="close" press=send testId="send-message":
                 text "Send"
@@ -176,7 +185,7 @@ component App:
         if e.name == "page":
           column navigationKey=`${e.id}` position="absolute" inset=0 testId="page":
             header:
-              button id="back" press=previous testId="proof-back":
+              button id="cancel" press=previous testId="proof-back":
                 text "Proof"
               h1 "Page"
             link href="/compose/proof/page/options" testId="open-options":
@@ -225,7 +234,7 @@ component App:
         if e.name == "address" && !recent:
           column navigationKey=`${e.id}` position="absolute" top=0 bottom=0 left=0.3125 width="100%" testId="address" keydown=addressKey:
             header:
-              button id="back" press=previous disabled=paused testId="cancel":
+              button id="cancel" press=previous disabled=paused testId="cancel":
                 text "Compose"
               h1 "Address"
               button press=previous testId="accept":
@@ -263,7 +272,7 @@ component App:
         if e.name == "detail":
           column navigationKey=`${e.id}` position="absolute" inset=0 navigationBar="auto" navigationScroll="conversation" testId="detail":
             header inert=paused testId="detail-header":
-              button id="back" press=previous disabled=editing testId="previous" aria-label=(ranked ? "Return to Library" : minimum ? " " : ""):
+              button id="cancel" press=previous disabled=editing testId="previous" aria-label=(ranked ? "Return to Library" : minimum ? " " : ""):
                 text "Inbox"
               h1 "Conversation"
               if editing:

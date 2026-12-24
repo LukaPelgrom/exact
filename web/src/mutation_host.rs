@@ -678,6 +678,69 @@ pub(super) fn draft(runtime: &str) -> Checked<String> {
     Ok(runtime)
 }
 
+/// Remove what this page never reads from its turn, or count the work of a development turn.
+pub(super) fn trim(
+    plan: &Plan,
+    runtime: String,
+    development: bool,
+    local: bool,
+) -> Checked<String> {
+    let numeric = plan.fetches.iter().any(|f| {
+        plan.sources[f.source.0 as usize]
+            .params
+            .iter()
+            .any(|p| plan.type_(plan.source_params[p.0 as usize].ty).kind == TypeKind::Number)
+    });
+    let strip_finite = !(crate::resource::guarded(plan, None) && numeric);
+    let runtime = if !development && local && plan.resources.is_empty() && plan.mutations.is_empty()
+    {
+        runtime
+            .replace(",forced=new Set()", "")
+            .replace("forced=new Set();", "")
+            .replace("forced.clear();", "")
+    } else {
+        runtime
+    };
+    if development {
+        let runtime = crate::turn_work::instrument(runtime)?;
+        Ok(if strip_finite {
+            replace_many(&runtime, &[("args.forEach(finite);", "")], false).unwrap_or(runtime)
+        } else {
+            runtime
+        })
+    } else {
+        // Retire entries now to keep release scans O(live) (LLP 1247.002 D1).
+        const RELEASE_PAIRS: &[(&str, &str)] = &[
+            (",capabilities=[],work=[],cancelled=[],deliveries=[]", ""),
+            ("capabilities.push(capability);", ""),
+            ("cancelled.push(entry.capability.ticket);", ""),
+            ("work.push({ticket,forced,method:request.method,url:request.url,body:request.body,headers:request.headers});", ""),
+            ("function complete(capability,reply){const result=deliver(capability,reply);deliveries.push({ticket:capability.ticket,kind:reply.kind||'Response',verdict:result});return result;}", "const complete=deliver;"),
+            ("deliveries.push({ticket:capability.ticket,kind:reply.kind||'Response',verdict:result});", ""),
+            ("function complete(capability,reply){const result=deliver(capability,reply);return result;}", "const complete=deliver;"),
+            ("defer=false,", ""),
+            ("defer?'Accepted':", ""),
+            ("hidden||defer||pumping", "hidden||pumping"),
+            (
+                "for(const entry of book.values())if(entry.status==='Pending'&&!wanted.includes(entry)){entry.status='Cancelled';",
+                "for(const entry of book.values())if(entry.status==='Pending'&&!wanted.includes(entry)){book.delete(entry.capability);",
+            ),
+            ("entry.status='Consumed';", "book.delete(capability);"),
+            (
+                "for(const entry of book.values())if(entry.status==='Pending'){entry.status='OwnerGone';",
+                "for(const entry of book.values())if(entry.status==='Pending'){book.delete(entry.capability);",
+            ),
+            ("args.forEach(finite);", ""),
+        ];
+        Ok(replace_many(
+            &runtime,
+            &RELEASE_PAIRS[..RELEASE_PAIRS.len() - usize::from(!strip_finite)],
+            false,
+        )
+        .unwrap_or(runtime))
+    }
+}
+
 /// Match only the original source. At the same position a complete hook wins over its prefix.
 pub(crate) fn replace_many(src: &str, pairs: &[(&str, &str)], once: bool) -> Option<String> {
     let mut spans = Vec::new();

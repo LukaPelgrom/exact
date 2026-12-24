@@ -752,8 +752,8 @@ describe('covered collection membership', () => {
 
   test('retaining a pruned viewport cache restores the stale draft', async () => {
     const readings = await retirementReadings((source, kind) => kind === 'window'
-      ? once(source, "next.entries.delete('b|'+id);if(viewportRegions.has(id)){bindingCache.delete(id);viewportForget(id);}",
-        "if(!viewportRegions.has(id))next.entries.delete('b|'+id);")
+      ? once(source, "b.entries?.delete('b|'+id);if(viewportRegions.has(id)){bindingCache.delete(id);viewportForget(id);}",
+        "if(!viewportRegions.has(id))b.entries?.delete('b|'+id);")
       : source);
     console.info('COVERED_VIEWPORT_CACHE_SEED=' + JSON.stringify(readings));
     expect(readings.map(({ drafts }) => drafts)).toEqual(modes.flatMap(() => [['edited0', 'edited7'], ['edited0', '']]));

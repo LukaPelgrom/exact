@@ -1162,3 +1162,71 @@ fn android_bakes_only_literal_transforms_inside_an_svg() {
         assert_eq!(sites, [0, 3]);
     }
 }
+
+#[test]
+fn page_target_needs_a_declared_platform_and_a_matching_provider() {
+    let source = r#"type Facts = { platform: string }
+component App:
+  resource page = exactPage() as shape Facts
+  view:
+    text "Ready"
+"#;
+    let mut plan = contract::compile(source).unwrap();
+    plan.bind_page_target(exact_plan::page::HOST_PLATFORM)
+        .unwrap();
+    let plan = Plan::decode(&plan.encode()).unwrap();
+    assert_eq!(plan.page_platform(), Some(std::env::consts::OS));
+    assert_eq!(DYNAMIC.admit(&plan).unwrap().used["table.page_targets"], 1);
+    let mut foreign = contract::compile(source).unwrap();
+    let target = if cfg!(target_os = "android") {
+        "ios"
+    } else {
+        "android"
+    };
+    foreign.bind_page_target(target).unwrap();
+    assert_eq!(DYNAMIC.admit(&foreign).is_err(), cfg!(exact_core_product));
+    let links = Links {
+        data: Some(SOURCES),
+        ..DYNAMIC
+    };
+    assert_eq!(links.admit(&plan).unwrap().missing["table.page_targets"], 1);
+
+    let mut builder = PlanBuilder::from_plan(
+        contract::compile(&source.replace("platform: string", "onLine: bool")).unwrap(),
+    );
+    let platform = builder.str("android");
+    let mut stray = builder.finish().unwrap();
+    stray
+        .page_targets
+        .push(exact_plan::PageTargetsRow { platform });
+    assert!(matches!(
+        Plan::decode(&stray.encode()),
+        Err(exact_plan::PlanError::BadReference {
+            table: "page_targets",
+            ..
+        })
+    ));
+}
+
+#[test]
+fn a_portable_page_refuses_an_incompatible_target_before_binding() {
+    let mut plan = contract::compile(
+        r#"enum Browser = *"web" | "ios"
+type Facts = { platform: Browser }
+component App:
+  resource page = exactPage() as shape Facts
+  view:
+    text page.platform
+"#,
+    )
+    .unwrap();
+    let bytes = plan.encode();
+    assert!(plan.bind_page_target("android").is_err());
+    assert_eq!(bytes, plan.encode());
+    assert!(
+        PlanInput::decode::<{ exact_plan::table_id::BASE_MASK }>(&bytes)
+            .unwrap()
+            .for_page_target("android")
+            .is_err()
+    );
+}

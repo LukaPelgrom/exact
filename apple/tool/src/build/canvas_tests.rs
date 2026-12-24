@@ -2,6 +2,19 @@ use super::*;
 use serde_json::json;
 
 #[test]
+fn unreadable_caltrain_fixture_is_internal() {
+    let fixture = tempfile::tempdir().unwrap();
+    fs::write(
+        fixture.path().join("app.contract"),
+        "data items: string[] from \"./missing.json\"\ncomponent App\n  view\n    text \"Ready\"\n",
+    )
+    .unwrap();
+    let error = typecheck_caltrain(fixture.path(), &fixture.path().join("out")).unwrap_err();
+    assert_eq!(error.class(), exact_diag::Class::Internal);
+    assert!(error.to_string().contains("[data-unreadable]"), "{error}");
+}
+
+#[test]
 fn canvas_button_hints_follow_the_plan_or_reload_capability() {
     for (attribute, hints) in [("", false), (r#"aria-description="Sends a copy""#, true)] {
         let plan = contract::compile(&format!(

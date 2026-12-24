@@ -82,7 +82,8 @@ function number(t) {
   const v = Number(t);
   return Number.isFinite(v) ? v : null;
 }
-const channel = (v) => Math.round(Math.min(255, Math.max(0, v)));
+// An overflowing hsl() can give NaN, which is 0 in a channel.
+const channel = (v) => Math.round(Math.min(255, Math.max(0, v))) || 0;
 function opacityOf(t) {
   if (t === undefined) return 1;
   const c = component(t);
@@ -125,8 +126,12 @@ function functional(name, body, calculated, written) {
   }
   if (name === "hsl" || name === "hsla" || name === "hwb") {
     if (c[0].pct !== undefined) return null;
-    // Chrome converts computed, space-separated hsl() to RGB before clipping.
-    const top = name === "hwb" || (calculated && !legacy) ? Infinity : 1;
+    // Chrome caps both percentages only on its fast path: the comma syntax,
+    // or literal percentages after a hue with a number alpha. A number, a
+    // `none`, a percentage alpha or a computed value converts to RGB before
+    // clipping; CSS Color 4 §7.1 sets no upper bound.
+    const fast = parts[0] !== "none" && c[1].pct !== undefined && c[2].pct !== undefined && !(alpha === "none" || alpha?.endsWith("%"));
+    const top = name === "hwb" || !(legacy || (fast && !calculated)) ? Infinity : 1;
     const frac = (x) => (x.pct !== undefined ? Math.min(top, Math.max(0, x.pct / 100)) : !legacy ? Math.min(top, Math.max(0, x.num / 100)) : null);
     const s = frac(c[1]), l = frac(c[2]);
     if (s === null || l === null) return null;

@@ -24,3 +24,8 @@ class ExactThemeState {
 
     fun onSurfaceArgb(dark: Boolean): Int = if (dark) 0xFFF8FAFC.toInt() else 0xFF0F172A.toInt()
 }
+
+// A local scheme can use the Material baseline without loading the dynamic palette.
+@Suppress("NOTHING_TO_INLINE")
+internal inline fun ExactThemeState.primaryArgb(dark: Boolean): Int =
+    if (dark) 0xFFD0BCFF.toInt() else 0xFF6750A4.toInt()

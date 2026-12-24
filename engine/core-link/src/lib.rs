@@ -1,7 +1,5 @@
-//! The build-time and dynamic side of the core: emit a plan's selected links at build
-//! time, and admit and boot any plan with every link. The kernel's style parser is a
-//! dependency of this crate only, so a generated product, which names only
-//! `exact-core-plan` and its own links, compiles neither.
+//! Admit plans at runtime or emit their links at build time. Generated products use
+//! `exact-core-plan` and the selected links, so they omit this crate and the kernel style parser.
 #![forbid(unsafe_code)]
 use exact_core::layout_seam::Constraints;
 use exact_core_plan::{
@@ -240,8 +238,7 @@ const APPKIT_LITERAL_COLOURS: Links = Links {
     ..DYNAMIC_LITERAL_COLOURS
 };
 
-/// The regions of a delivered list and their resources, found in the plan as it runs: the
-/// links of a product name its plan's own.
+/// Dynamic links find fetched lists at runtime. Product links name them at build time.
 fn delivered(p: &Plan) -> impl Iterator<Item = (u32, u32)> {
     exact_core_plan::delivered_regions(p).into_iter()
 }
@@ -491,9 +488,8 @@ fn link_product<const EMIT: bool>(
     if has_components {
         rows |= COMPONENTS;
     }
-    // The keyed regions that match at the places of a fetched list, and the resources they
-    // read, are named here, in the decoder and the occurrences: a plan that has none selects
-    // neither, and no product decides which it has.
+    // The decoder and row matcher must agree on which fetched lists can report
+    // changed positions. Select each eligible keyed region with its resource.
     let delivered = exact_core_plan::delivered_regions(p);
     let resources: BTreeSet<_> = delivered.iter().map(|fed| fed.1.to_string()).collect();
     let delivers = !delivered.is_empty();

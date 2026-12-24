@@ -1073,9 +1073,10 @@ Reserve the terminal report in queue order (LLP 1250.001 D2). A replacement
 tracker starts fresh when the old target retires. A publication that makes
 the root inert or disabled cancels tracking even if its final sample cannot
 reach Core. Commit the release handler and its navigation together.
-A router write by the handler owns the step. For an implicit Back, check
-the named Back press before calling the root's navigation handler. A disabled
-press blocks the gesture. An implicit Forward without a navigation handler
+A router write by the handler owns the step even when the visit keeps its ID.
+For an implicit Back, give the named control priority over the root’s
+navigation handler. Run its press or open its discard dialog once. A disabled
+control blocks the gesture. An implicit Forward without a navigation handler
 appends the next destination to the current stack even if its URL occurs
 earlier. The root's `navigationHistory` also governs the agent, keyboard and
 toolbar Back command, including on roots without a swipe listener.

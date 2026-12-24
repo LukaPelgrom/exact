@@ -1,6 +1,7 @@
 //! Incremental core session for Android products and hostless tests.
 use exact_core_engine::HostInputs;
-use exact_core_plan::StyleColumn;
+use exact_core_plan::vocab::{NodeType, PropId};
+use exact_core_plan::{native_tables, StyleColumn};
 use exact_engine_api::{StyledPlatform, Viewport};
 use exact_plan::input::{PlanInput, PlanRef};
 #[cfg(not(exact_core_product))]
@@ -77,14 +78,10 @@ pub(crate) fn decode_with_markdown(bytes: &[u8], markdown: bool) -> Result<PlanI
     #[cfg(not(exact_core_product))]
     let decode = PlanInput::decode_product::<{ exact_plan::table_id::ALL_MASK }, false>;
     let input = decode(bytes).map_err(|e| e.to_string())?;
-    if !markdown {
-        use exact_core_plan::{
-            native_tables,
-            vocab::{NodeType, PropId},
-        };
-        if native_tables::node_has(input.plan(), NodeType::Text, PropId::Markup) {
-            return Err("Rebuild the Android host with Markdown for this plan.".into());
-        }
+    #[cfg(not(exact_core_product))]
+    let input = input.for_page_target("android")?;
+    if !markdown && native_tables::node_has(input.plan(), NodeType::Text, PropId::Markup) {
+        return Err("Rebuild the Android host with Markdown for this plan.".into());
     }
     Ok(input)
 }

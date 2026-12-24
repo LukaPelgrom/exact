@@ -256,26 +256,23 @@ pub(super) fn check_source(
     stdin: bool,
     overlays: Option<contract::CompileSession>,
 ) -> Outcome {
-    let mut session = overlays;
     let path = request.cwd.join(target);
-
-    let mut report = if let Some(session) = session.as_mut() {
-        let source = session
+    let read_stdin = stdin && overlays.is_none();
+    let mut session = overlays.unwrap_or_default();
+    let source = if read_stdin {
+        match check_stdin() {
+            Ok(s) => Some(s),
+            Err(out) => return out,
+        }
+    } else {
+        session
             .contract_overlay(&path)
             .map(str::to_owned)
-            .or_else(|| std::fs::read_to_string(&path).ok());
-        match source {
-            Some(text) => session.check_path_source(&path, &text),
-            None => contract::check_path(&path),
-        }
-    } else if stdin {
-        let buf = match check_stdin() {
-            Ok(s) => s,
-            Err(out) => return out,
-        };
-        contract::check_path_source(&path, &buf)
-    } else {
-        contract::check_path(&path)
+            .or_else(|| std::fs::read_to_string(&path).ok())
+    };
+    let mut report = match source {
+        Some(text) => session.check_path_source_for_target(&path, &text, request.host),
+        None => contract::check_path(&path),
     };
 
     let is_error = |d: &Diagnostic| d.severity == exact_diag::Severity::Error;
@@ -293,11 +290,10 @@ pub(super) fn check_source(
         if !report.ok && (preview || report.diagnostics.iter().any(blocks_admission)) {
             return None;
         }
-        let session = session.get_or_insert_with(contract::CompileSession::new);
         // Admission needs the same entry the editor checked, even before the first save.
         session.set_contract_overlay(&path, report.files[&report.file].as_str());
         if host == "web" {
-            target_findings = exact_static_web::check_session(&path, session);
+            target_findings = exact_static_web::check_session(&path, &mut session);
             if !report.ok && target_findings.iter().any(is_error) {
                 report.diagnostics.retain(|d| d.error.is_warning());
             }
@@ -802,11 +798,14 @@ fn unsupported_bursts(text: &str, target: &str, host: &str) -> Vec<contract_synt
 }
 
 fn check_stdin() -> Result<String, Outcome> {
+    // Input that is not UTF-8 or is over the bound is the caller's, as for
+    // `--overlays-stdin`: a usage refusal, never `cli.internal`.
     read_bounded_stdin(std::io::stdin(), MAX_CHECK_STDIN_BYTES).map_err(|e| {
         Outcome::refused(vec![Diagnostic::new(
-            ids::CLI_INTERNAL,
+            ids::CLI_ARGUMENT_MALFORMED,
             format!("cannot read stdin: {e}"),
-        )])
+        )
+        .expected("UTF-8 text of at most 16 MiB")])
     })
 }
 

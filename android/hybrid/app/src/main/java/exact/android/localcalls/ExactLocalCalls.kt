@@ -44,9 +44,10 @@ internal class LocalCalls(context: Activity) {
     private val moduleContext = ExactModuleContext(androidContext = context)
     private val leases = ConcurrentHashMap<Long, ExactModuleContext>()
     private val worker = Executors.newSingleThreadExecutor()
-    private val entry by lazy {
+    private val provider = lazy {
         Class.forName("exact.android.app.GeneratedLocalCalls").getDeclaredConstructor().newInstance() as ExactOperationEntry
     }
+    private val entry by provider
     private var published: CommandTargets = emptyMap()
     private val deferred = ArrayList<(CommandTargets?) -> Unit>()
 
@@ -148,6 +149,7 @@ internal class LocalCalls(context: Activity) {
     }
     fun closeCalls() {
         worker.shutdownNow()
+        if (provider.isInitialized()) (entry as? AutoCloseable)?.close()
         moduleContext.close()
         for (lease in leases.values) lease.close()
         leases.clear()

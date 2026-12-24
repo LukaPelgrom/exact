@@ -1,9 +1,175 @@
 //! Platform turns retain list regions as DOM ranges; no element wraps their rows.
+use crate::active::{placement, reads_resource, view_inputs};
 use crate::control_emission::{choose, optional, pick};
 use crate::events::Template;
 use crate::{expr::Scope, plan::Plan};
-use exact_plan::RegionKind;
+use exact_plan::{Opcode, RegionKind};
+use std::collections::BTreeSet;
+
 type Checked<T> = Result<T, String>;
+
+#[derive(Clone, Default)]
+pub(crate) struct Adoption {
+    pub platform: bool,
+    pub defaults: BTreeSet<u32>,
+    pub current: BTreeSet<u32>,
+    pub pending: BTreeSet<u32>,
+    pub initialize: bool,
+    pub locals: bool,
+}
+
+/// Keep the local writes of early actions so a refused paint can undo them.
+pub(crate) fn undo_early(runtime: &mut String) -> Result<(), String> {
+    runtime.patch(
+        "/*mode.body*/",
+        "if(replaying)undoLocal=saved.early=[];try{/*mode.body*/}finally{undoLocal=null;}",
+    )?;
+    runtime.after(
+        "function putBack(saved){",
+        "if(saved.early)for(const undo of saved.early)undo();",
+    )
+}
+
+/// Only inputs to site selection, key order or local state need a cold projection.
+pub(crate) fn adoption<'a>(plan: &'a Plan) -> &'a Adoption {
+    plan.facts.adoption.get_or_init(|| {
+        let mut a = Adoption::default();
+        let page =
+            |r: &exact_plan::ResourcesRow| plan.str(r.source) == exact_plan_analysis::page::SOURCE;
+        let pages = plan.resources.iter().any(page);
+        if !pages && !crate::web_persist::has_persisted_slots(plan) {
+            return a;
+        }
+        let sampled =
+            |id: u32| crate::resource::sources::platform(plan, &plan.resources[id as usize]);
+        view_inputs(plan, placement(plan), true, |op, id| match op {
+            Opcode::LoadSlot if plan.slots[id as usize].persist => {
+                a.defaults.insert(id);
+            }
+            Opcode::CurrentResource if pages => {
+                a.current.insert(id);
+            }
+            Opcode::PendingResource if pages => {
+                a.pending.insert(id);
+            }
+            op if pages && reads_resource(op) => a.platform |= sampled(id),
+            _ => {}
+        });
+        // Root initializers read earlier slots. Recompute only those that
+        // would otherwise retain a value restored from storage.
+        if !a.defaults.is_empty() {
+            for &id in crate::resource::slots(plan) {
+                let slot = &plan.slots[id as usize];
+                if slot.owner.is_none()
+                    && !crate::resource::sources::delayed(plan, slot)
+                    && !crate::derive::dependencies(plan, slot.init).is_disjoint(&a.defaults)
+                {
+                    a.defaults.insert(id);
+                }
+            }
+        }
+        if pages {
+            let mut init = Vec::new();
+            for slot in &plan.slots {
+                if crate::resource::sources::delayed(plan, slot) {
+                    init.push(slot.init);
+                    a.locals |= slot.owner.is_some();
+                }
+            }
+            view_inputs(plan, init, true, |op, id| match op {
+                Opcode::LoadItem | Opcode::LoadBound | Opcode::LoadIndex => {
+                    a.initialize |= a.platform
+                }
+                op if reads_resource(op) => a.initialize |= sampled(id),
+                _ => {}
+            });
+        }
+        a
+    })
+}
+
+impl Adoption {
+    pub(crate) fn projection(&self, plan: &Plan, mut init: String) -> String {
+        use std::fmt::Write;
+        for (i, row) in plan.resources.iter().enumerate() {
+            let Some((_, current)) = plan.facts.viewport_bake.get(&row.name.0) else {
+                continue;
+            };
+            if *current && self.current.contains(&(i as u32)) {
+                write!(init, "resources[{i}].platform.sequence=1;").unwrap();
+            }
+            if !*current && self.pending.contains(&(i as u32)) {
+                write!(init, "resources[{i}].pending=true;").unwrap();
+            }
+        }
+        init
+    }
+
+    /// Build the descriptors for the published tree in a separate transaction.
+    /// Only the first live turn may retain component state and cached rows.
+    pub(crate) fn wire(
+        &self,
+        plan: &Plan,
+        js: &mut String,
+        head: &mut String,
+        init: &str,
+        defer: bool,
+        capture: Option<&crate::routes::InstanceSlots>,
+    ) -> Checked<()> {
+        if defer {
+            js.push_str("let adopted=false;function adoptOnce(rows){if(!adopted){adopt(r,rows);adopted=true;}}");
+            js.after("function commitView(){", "adoptOnce(prepared);")?;
+            js.push_if(
+                plan.facts.development,
+                "if(globalThis.exactSessionCold)adoptOnce(view());",
+            );
+        }
+        // Only a committed early write supersedes its published argument.
+        js.push_if(
+            capture.is_some(),
+            "let publishedLocals,replaying,undoLocal;",
+        );
+        if capture.is_some_and(|slots| slots.ordinary) {
+            head.patch("routeLocal(slot,key)", "routeLocal(slot,key,false)")?;
+            head.before(
+                "if(!routeLocals.has(identity))routeLocals.set(identity,",
+                concat!(
+                    "if(undoLocal&&publishedLocals.has(identity)){const old=publishedLocals.get(identity);",
+                    "if(init===undefined)return old;",
+                    "if(init===false){undoLocal.push(()=>publishedLocals.set(identity,old));publishedLocals.delete(identity);}}"
+                ),
+            )?;
+        }
+        js.push_str("function publishedView(){const saved=snapshot();");
+        js.push_str(init);
+        js.push_str("const rows=view();");
+        js.push_if(
+            capture.is_some(),
+            "if(publishedLocals===undefined){publishedLocals=routeLocals;",
+        );
+        if capture.is_some_and(|slots| slots.keeps()) {
+            // Visit ids are numbers. Ordinary local keys are strings.
+            js.push_str("for(const id in keptRows)publishedLocals.set(+id,keptRows[id].slice());");
+            head.before(
+                "if(!writing){",
+                concat!(
+                    "if(undoLocal&&publishedLocals.has(id)){const old=publishedLocals.get(id);",
+                    "if(position in old){const prior=old[position];",
+                    "if(writing){undoLocal.push(()=>old[position]=prior);delete old[position];}",
+                    "else if(init===undefined)return prior;}}"
+                ),
+            )?;
+        }
+        js.push_if(capture.is_some(), "}");
+        js.push_str("putBack(saved);");
+        js.push_if(enabled(plan), "viewportRegions.clear();");
+        js.push_if(plan.facts.cache_journal.get(),"bindingCache.clear();regionCache.clear();if(typeof deriveCache!=='undefined')deriveCache.clear();");
+        js.push_if(defer, "adoptOnce(rows);");
+        js.push_str("return rows;}");
+        Ok(())
+    }
+}
+
 pub(crate) fn enabled(plan: &Plan) -> bool {
     crate::resource::sources::platforms(plan)
         && plan
@@ -120,8 +286,9 @@ pub(crate) fn dom(plan: &Plan, mut source: String, retire: &str) -> Checked<Stri
         &format!("cursor=viewportCursor(parent,{placed}.nextSibling)"),
     );
     // Only a range directly inside a repeated row can change places with another.
-    let moved = focused
-        && (0..plan.regions.len()).any(|id| nested_each(plan, id) && retained_region(plan, id));
+    let nested =
+        (0..plan.regions.len()).any(|id| nested_each(plan, id) && retained_region(plan, id));
+    let moved = focused && nested;
     if moved {
         source.patch(
             "unit.start!==cursor)",
@@ -133,6 +300,24 @@ pub(crate) fn dom(plan: &Plan, mut source: String, retire: &str) -> Checked<Stri
     } else {
         RUNTIME.to_owned()
     };
+    let cold = adoption(plan);
+    if cold.platform
+        || !cold.defaults.is_empty()
+        || !cold.current.is_empty()
+        || !cold.pending.is_empty()
+    {
+        // A newly marked range can already have siblings on both sides.
+        // Find its physical ends before placing the rows in live key order.
+        runtime.patch("const first=slots.values().next().value,last=Array.from(slots.values()).at(-1);",concat!(
+            "let first=slots.values().next().value,last=first;",
+            "while(first&&slots.has(first.previousElementSibling?.dataset.k))first=first.previousElementSibling;",
+            "while(last&&slots.has(last.nextElementSibling?.dataset.k))last=last.nextElementSibling;"
+        ))?;
+        if nested {
+            source.before("next.set(row.key,unit);","if(fresh&&(unit.start.nextSibling===cursor||unit.start.nextSibling===unit.end))cursor=unit.start;")?;
+            source.patch("if(!fresh&&unit.start!==cursor", "if(unit.start!==cursor")?;
+        }
+    }
     runtime.push_if(moved, "function viewportHolds(unit,node){return node&&unit.start.compareDocumentPosition(node)&4&&unit.end.compareDocumentPosition(node)&2;}\n");
     if !plan.facts.compared_rows.borrow().is_empty() {
         use crate::resource::range_rows::{ATTRIBUTE_KEYS, PRESS, WRITE_KEY};
@@ -363,7 +548,7 @@ function adopt(parent,rows){
 "#;
 
 pub(crate) fn adopt_rows(plan: &Plan, development: bool, startup: bool) -> &'static str {
-    if startup {
+    if startup || !enabled(plan) && !adoption(plan).defaults.is_empty() {
         if development {
             "const children=parent===r?Array.from(parent.children).filter(n=>n.dataset.k!==undefined):parent.children;if(children.length!==rows.length){hostAdoptionAgrees=false;return;}rows.forEach((row,i)=>{const node=children[i];"
         } else {

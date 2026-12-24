@@ -370,6 +370,12 @@ impl Interim {
                 property,
                 value,
             } => self.styled(&test_id, &property, &value, None, None)?.0,
+            Record::Screenshot { .. } | Record::Enter(_) | Record::Has(_) => {
+                return Err(explained(
+                    ids::SESSION_REFUSED,
+                    "Run screenshot, tree and Enter browser steps with `exact test web`",
+                ))
+            }
             Record::Revisions => Answered::Revisions,
             Record::ReplayDrafts => {
                 return Err(explained(

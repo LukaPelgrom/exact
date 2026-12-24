@@ -7,12 +7,10 @@
 //! same in every route module moves into `regionLibrary`, a function of the runtime module:
 //! a constant when no code reassigns it, a `let` when no route destructures into it. A route
 //! module calls it first with `$c`, the explicit context of its own bindings that the moved
-//! code reads (a getter each, or the value of a hoisted function) or writes (a setter). It
-//! binds the moved constants it uses from the result, `$l`, and reads and writes each moved
-//! `let` through `$l`'s accessors. Moved code reads its siblings directly and its route only
-//! through `$c`, so a route module keeps what differs and the runtime, fetched once per
-//! document, holds the rest. Running nothing, a moved declaration means the same declared
-//! first as where it stood.
+//! code reads (a getter each, or the root or a hoisted function) or writes (a setter). It
+//! reads moved constants and accesses each moved `let` through the same handle, `$`.
+//! Moved code reads its siblings directly and its route only through `$c`. Moving a
+//! declaration ahead of the route body is safe because its initializer runs no code.
 use crate::chunk_api::CONTEXT;
 use oxc_ast::{ast, AstKind};
 use oxc_span::GetSpan;
@@ -22,9 +20,9 @@ use std::collections::{BTreeMap, BTreeSet};
 pub(super) const LIBRARY: &str = "regionLibrary";
 /// The setter parameter of a written context name.
 const VALUE: &str = "$v";
-/// A route's handle on the library, through which it reaches each moved `let`.
-const SHARED: &str = "$l";
-const HEAD: &str = "export default function(regionScript){";
+/// The route's handle on the shared library.
+const SHARED: &str = "$";
+const HEAD: &str = "export default function(r){";
 
 /// One use of a binding of the activation's scope.
 pub(super) struct Use {
@@ -72,7 +70,7 @@ impl Activation {
             .flat_map(|(i, s)| s.names.iter().map(move |n| (n.as_str(), i)))
     }
 
-    /// Pass a hoisted function by value if nothing reassigns it. Other bindings
+    /// Pass the root or a hoisted function by value if nothing reassigns it. Other bindings
     /// may still be uninitialized when the library and route exchange handles.
     pub(super) fn context_fields(
         &self,
@@ -80,10 +78,10 @@ impl Activation {
         context: &BTreeMap<String, bool>,
     ) -> String {
         crate::resource::comma(context.iter().map(|(name, written)| {
-            let hoisted = declarations
+            let initialized = declarations
                 .get(name.as_str())
-                .is_some_and(|&i| self.statements[i].hoisted);
-            if hoisted && !self.bound[name].iter().any(|u| u.write) {
+                .map_or(name == "r", |&i| self.statements[i].hoisted);
+            if initialized && !self.bound[name].iter().any(|u| u.write) {
                 name.clone()
             } else {
                 accessor((name, written))
@@ -164,7 +162,7 @@ fn inert(e: &ast::Expression, source: &str, bound: &BTreeSet<&str>) -> bool {
     }
 }
 
-/// Reads a route module (`export default function(regionScript){...}`) as the browser will.
+/// Reads a route module (`export default function(r){...}`) as the browser will.
 pub(super) fn read(source: &str) -> Result<Activation, String> {
     let allocator = oxc_allocator::Allocator::default();
     let parsed = oxc_parser::Parser::new(&allocator, source, oxc_span::SourceType::mjs()).parse();
@@ -409,33 +407,26 @@ pub(super) fn share<'a>(
     for (route, activation, declarations, _) in &indexed {
         let fields = activation.context_fields(declarations, &context);
         let binding = format!("{LIBRARY}({{{fields}}})");
-        // What a route uses of the library outside it: the stable names it binds once, and each
-        // live name with whether it writes it.
         let moved = |at| {
             activation
                 .within(at)
                 .is_some_and(|i| moves(&activation.statements[i]))
         };
-        let (mut stable, mut written) = (BTreeSet::new(), BTreeMap::new());
+        let mut points = Vec::new();
         for name in &shared {
             for u in activation.bound[name].iter().filter(|u| !moved(u.at)) {
                 if live.contains(name) {
-                    *written.entry(name.clone()).or_insert(false) |= u.write;
+                    *accessors.entry(name.clone()).or_insert(false) |= u.write;
                 } else {
-                    stable.insert(name.clone());
+                    returned.insert(name.clone());
                 }
+                points.extend(through(SHARED, name, u));
             }
         }
-        returned.extend(stable.iter().cloned());
-        for (name, w) in &written {
-            *accessors.entry(name.clone()).or_insert(false) |= w;
-        }
-        let names = crate::resource::comma(stable);
-        let head = match (names.is_empty(), written.is_empty()) {
-            (true, true) => String::new(),
-            (false, true) => format!("const{{{names}}}={binding};"),
-            (true, false) => format!("const {SHARED}={binding};"),
-            (false, false) => format!("const {SHARED}={binding},{{{names}}}={SHARED};"),
+        let head = if points.is_empty() {
+            String::new()
+        } else {
+            format!("const {SHARED}={binding};")
         };
         let cuts: Vec<_> = activation
             .statements
@@ -443,22 +434,13 @@ pub(super) fn share<'a>(
             .filter(|s| moves(s))
             .map(|s| s.start..s.end)
             .collect();
-        let points: Vec<_> = written
-            .keys()
-            .flat_map(|name| {
-                activation.bound[name]
-                    .iter()
-                    .filter(|u| !moved(u.at))
-                    .flat_map(move |u| through(SHARED, name, u))
-            })
-            .collect();
         let body = splice(
             &activation.source,
             activation.body.0..activation.body.1,
             &points,
             &cuts,
         );
-        let module = format!("export default function(regionScript,{LIBRARY}){{{head}{body}}}");
+        let module = format!("export default function(r,{LIBRARY}){{{head}{body}}}");
         let kept = activation.statements.len() + usize::from(!head.is_empty()) - cuts.len();
         if read(&module)?.statements.len() != kept {
             return Err(format!(

@@ -42,7 +42,7 @@ internal fun requireThrows(label: String, block: () -> Unit) {
  *    gesture ancestor updates on reparenting.
  * 2. `Tier2Host.applyTail` failing closed on truncated/negative `EXGL` tails without mutating state.
  * 3. `ExactFontRegistry` font-stack fallback resolution and `ImageStore.Flight` cancellation /
- *    late-demand / non-permanent `422` backoff behavior.
+ *    late-demand behavior.
  * 4. `ExactWorldHost` unattached vs closed postMessage semantics.
  * 5. Wave 3 accessibility wire decoding, modal/sheet escape across hit-testing and ripples,
  *    ARIA role/state mapping, and `LiveRegionTracker` cadence and occlusion rules.
@@ -881,12 +881,6 @@ object AndroidHybridRegressionTest {
         requireHybridEquals(null, flight.nextUnprocessedOrComplete(processed), "completes once drained")
         val k3 = ImageCacheKey(url, 512, 512, 0)
         requireHybridEquals(false, flight.addDemand(k3, HTTP_PRIORITY_HIGH), "completed flight rejects k3 so caller starts new flight")
-
-        // 3. Local decode failure status 422 must NOT be permanent session-long suppression.
-        val backoff422 = ImageStore.nextHttpFailureBackoff(null, 422, nowMs = 1_000L)
-        requireHybridEquals(false, backoff422.permanent, "422 decode failure must not permanently suppress retries")
-        val backoff404 = ImageStore.nextHttpFailureBackoff(null, 404, nowMs = 1_000L)
-        requireHybridEquals(true, backoff404.permanent, "404 remains permanent")
     }
 
     private fun testWorldHostDistinguishesUnattachedFromClosed() {

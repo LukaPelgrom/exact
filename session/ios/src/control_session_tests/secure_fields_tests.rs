@@ -199,6 +199,8 @@ fn secure_platform_reply_cells() {
             | Answered::Input { .. }
             | Answered::Scrolled { .. }
             | Answered::Clocked { .. }
+            | Answered::Screenshot(_)
+            | Answered::Has(_)
             | Answered::Url(_)
             | Answered::Requests(_)
             | Answered::Cancelled(_)

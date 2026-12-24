@@ -73,6 +73,8 @@ pub(super) fn inspect_selected<const DATA: bool, const SELECT: u32, const DOCUME
 ) -> Result<Admission, String> {
     let p = (links.decoder.validate)(input, links.admits_pages::<SELECT>())
         .map_err(|e| format!("invalid format-7 plan: {e}"))?;
+    #[cfg(exact_core_product)]
+    p.check_page_target(exact_plan::page::HOST_PLATFORM)?;
     if p.kernel_schema_digest != catalog::KERNEL_DIGEST {
         return Err("kernel schema digest differs; recompile the plan".into());
     }

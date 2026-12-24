@@ -29,7 +29,7 @@ export function createMediaSession(context = {}) {
 
   return {
     packageId: PACKAGE_ID,
-
+/*levels{*/    audioLevel: audio.audioLevel,/*}else{*//*}levels*/
     async startAudioRecording() {
       return audio.startAudioRecording();
     },

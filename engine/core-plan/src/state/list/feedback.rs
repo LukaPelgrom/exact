@@ -565,6 +565,33 @@ impl<const DATA: bool, const SELECT: u32> Session<DATA, SELECT> {
         self.list(id).is_some_and(|l| l.remeasure)
     }
 
+    /// An earlier refill for slow UIKit samples inside the ordinary quiet interval.
+    /// Edge retention can keep the same mounted rows through the next refill.
+    pub fn window_coast_interval(&self, id: SlotId) -> Option<(f64, f64)> {
+        let list = self.list(id)?;
+        let (height, _, _) = list.port?;
+        let [above, below] = list.lead_mult;
+        if above == below
+            || above.min(below) != 1.
+            || list.retain_rows
+            || list.options.estimate > height - height * QUIET_MARGIN
+            || !self.state.as_ref()?.region.as_ref()?.uikit
+        {
+            return None;
+        }
+        let index = list.index.borrow();
+        let at = list.quiet_origin.unwrap_or(list.offset) + index.leading();
+        let travel = height * crate::lists::quiet_fling_travel(above.max(below));
+        let mut rows = list.mounted_row_indices();
+        if above > below && rows.next()? > 0 {
+            Some((at - travel, f64::INFINITY))
+        } else if below > above && rows.next_back()? + 1 < index.len() {
+            Some((f64::NEG_INFINITY, at + travel))
+        } else {
+            None
+        }
+    }
+
     /// Scroll offset interval along the main axis over which the currently mounted,
     /// measured window keeps its buffer and crosses no active end-edge threshold.
     pub fn window_quiet_interval(&self, id: SlotId) -> Option<(f64, f64)> {

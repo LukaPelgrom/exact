@@ -359,6 +359,11 @@ impl Listener {
                 Answered::Located(located)
             }
             Record::Mounted(sites) => Answered::Mounted(s.engine()?.engine.mounted(&sites)),
+            Record::Screenshot { .. } | Record::Enter(_) | Record::Has(_) => {
+                return Err(
+                    "Run screenshot, tree and Enter browser steps with `exact test web`".into(),
+                )
+            }
             Record::Revisions => Answered::Revisions,
             Record::ReplayDrafts => {
                 Answered::ReplayDrafts(serde_json::from_value(shown).map_err(|e| e.to_string())?)

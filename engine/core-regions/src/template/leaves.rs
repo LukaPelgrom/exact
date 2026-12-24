@@ -265,28 +265,34 @@ impl Styles<'_> {
     }
 
     /// A complete projection has one prepared expression per binding, in order.
+    /// On early exit, report how many bindings ran on the unfinished row.
     pub fn refresh_numbers<'a>(
         &self,
         p: &Plan,
         scope: &mut dyn Scope,
         items: impl Iterator<Item = &'a Value>,
         numbers: &[(BindingsId, exact_core_eval::RowNumber)],
-        values: &mut Vec<f64>,
-    ) -> Result<bool, Trap> {
+        mut visit: impl FnMut(usize, &[f64]) -> bool,
+    ) -> Result<Option<usize>, Trap> {
         let mut frame = super::super::Item::row(scope, Some(self.region), &Value::Unit, 0);
+        let mut values = Vec::with_capacity(numbers.len());
         for (index, item) in items.enumerate() {
+            values.clear();
             frame.index = Some(index);
             frame.value = Some(item);
             for (bid, number) in numbers {
                 let value =
                     number(p, &mut frame, item).map_err(|e| e.at(ReadSite::Binding(*bid)))?;
                 let Value::Number(n) = value else {
-                    return Ok(false);
+                    return Ok(Some(values.len() + 1));
                 };
                 values.push(f64::from_bits(exact_core_eval::held_bits(n)));
             }
+            if !visit(index, &values) {
+                return Ok(Some(values.len()));
+            }
         }
-        Ok(true)
+        Ok(None)
     }
 
     /// Numeric changes preserve the receipt for the row's rendered bytes.

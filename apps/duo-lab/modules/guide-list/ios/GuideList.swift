@@ -4,7 +4,11 @@ import WebKit
 
 final class GuideListModule: ExactModule {
   override class var views: [String: ExactNativeFactory] {
-    [GuideList.tag: GuideList.factory { _, events in GuideList(events: events) }]
+    [
+      GuideList.tag: GuideList.factory { _, events in GuideList(events: events) },
+      GuideSegments.tag: GuideSegments.factory { _, events in GuideSegments(events: events) },
+      GuideSearch.tag: GuideSearch.factory { _, events in GuideSearch(events: events) },
+    ]
   }
 }
 
@@ -131,4 +135,54 @@ private final class GuideRows: NSObject, UICollectionViewDataSource, UICollectio
     collectionView.deselectItem(at: path, animated: true)
     picked?(choices[path.item].key)
   }
+}
+
+private final class GuideSegments: LocalGuideList_GuideSegments {
+  private let hint = SearchHint()
+  override var view: UIView { hint }
+
+  override init(events: ExactNativeEvents) {
+    super.init(events: events)
+    hint.textAlignment = .center
+    hint.segments.addAction(
+      UIAction { [weak self] _ in
+        guard let self else { return }
+        try? emitPicked(hint.segments.selectedSegmentIndex == 1)
+      }, for: .valueChanged)
+  }
+
+  override func update(_ props: Props) {
+    hint.segments.selectedSegmentIndex = props.summary ? 1 : 0
+    hint.text = props.summary ? "Tap Count, then List." : "Type in Search, then tap Summary."
+  }
+}
+
+private final class SearchHint: UILabel {
+  let segments = UISegmentedControl(items: ["List", "Summary"])
+  private weak var item: UINavigationItem?
+
+  override func didMoveToWindow() {
+    super.didMoveToWindow()
+    if item?.titleView === segments { item?.titleView = nil }
+    guard window != nil else { return }
+    let chain = sequence(first: self as UIResponder, next: \.next)
+    let page = chain.first { $0 is UIViewController } as? UIViewController
+    item = page?.navigationItem
+    item?.titleView = segments
+  }
+}
+
+private final class GuideSearch: LocalGuideList_GuideSearch {
+  private let table = UITableView()
+  private let search = UISearchBar()
+  override var view: UIView { table }
+
+  override init(events: ExactNativeEvents) {
+    super.init(events: events)
+    search.sizeToFit()
+    table.keyboardDismissMode = .onDrag
+    table.tableHeaderView = search
+  }
+
+  override func update(_ props: Props) { search.placeholder = props.prompt }
 }

@@ -18,6 +18,7 @@ use exact_scene::Snapshot;
 /// - bit  `18`     (1 bit):  `placeholder_coloured` (`0..=1`)
 /// - bit  `19`     (1 bit):  `content_sizing` (`0..=1`)
 /// - bit  `20`     (1 bit):  resolved caret colour follows the placeholder
+/// - bit  `21`     (1 bit):  effective dark scheme for the native editor
 pub const CAP_MASK: u32 = 0x7;
 pub const KEYBOARD_SHIFT: u32 = 3;
 pub const KEYBOARD_MASK: u32 = 0x7;
@@ -31,6 +32,7 @@ pub const SECURE_BIT: u32 = 1 << 17;
 pub const PLACEHOLDER_COLOURED_BIT: u32 = 1 << 18;
 pub const CONTENT_SIZING_BIT: u32 = 1 << 19;
 pub const CARET_COLOURED_BIT: u32 = 1 << 20;
+pub const DARK_FIELD_BIT: u32 = 1 << 21;
 
 /// Unpacked editor traits carried over `delta_buf` (`MASK_META_STR`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -206,6 +208,8 @@ pub fn encode_field_hints(
                 #[cfg(not(all(exact_scene_admission, exact_caret_color)))]
                 let caret: Option<u32> = None;
                 let packed = packed | (u32::from(caret.is_some()) * CARET_COLOURED_BIT);
+                #[cfg(any(exact_field_scheme, not(target_os = "android")))]
+                let packed = packed | (u32::from(dark) * DARK_FIELD_BIT);
                 let argb = if coloured {
                     rgba_to_argb(if dark { h.dark } else { h.light })
                 } else {

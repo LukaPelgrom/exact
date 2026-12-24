@@ -1322,6 +1322,13 @@
         {"name": "slot", "codec": "idx:slots"},
         {"name": "initial_only", "codec": "bool"}
       ]
+    },
+    {
+      "name": "page_targets", "format_extension": true,
+      "_comment": "LLP 1258.003 D4. One publication target for all exactPage platform fields, absent on portable plans.",
+      "fields": [
+        {"name": "platform", "codec": "str"}
+      ]
     }
   ],
   "_enums": "Wire ordinal is the 0-based index. An unknown ordinal is a typed decode rejection.",

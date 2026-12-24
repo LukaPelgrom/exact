@@ -14,12 +14,14 @@ use exact_apple_tool::{
 use std::fs;
 #[test]
 fn alert_fixture_selects_native_presentation() {
-    let plan = contract::compile_path(&root().join("apps/apple-alerts/app.contract")).unwrap();
-    assert!(exact_apple_tool::selection::alerts(&plan));
-    let nested =
-        contract::compile_path(&root().join("apple/tool/tests/alerts/nested_sheet.contract"))
-            .unwrap();
-    assert!(exact_apple_tool::selection::alerts(&nested));
+    for source in [
+        "apps/apple-alerts/app.contract",
+        "apple/tool/tests/alerts/nested_sheet.contract",
+        "apple/tool/tests/alerts/rename.contract",
+    ] {
+        let plan = contract::compile_path(&root().join(source)).unwrap();
+        assert!(exact_apple_tool::selection::alerts(&plan), "{source}");
+    }
 }
 #[test]
 #[ignore = "presents native alerts and sheets on a dedicated simulator"]
@@ -29,14 +31,12 @@ fn alerts_equal_independent_controllers_and_actions_return_through_the_door() ->
     run(false)
 }
 fn run(development: bool) -> Result<()> {
-    let product = build::build_app(
-        Options {
-            simulator: true,
-            development,
-            reference: false,
-        },
-        "apple-alerts",
-    )?;
+    let options = Options {
+        simulator: true,
+        development,
+        reference: false,
+    };
+    let product = build::build_app(options, "apple-alerts")?;
     let mut device = Simulator::named(&format!("native-alerts-{}", std::process::id()))?;
     let result = (|| -> Result<()> {
         device.install(&product)?;
@@ -112,23 +112,24 @@ fn run(development: bool) -> Result<()> {
                 failures.len()
             );
         }
-        let nested = build::build_app_core_from(
-            Options {
-                simulator: true,
-                development,
-                reference: false,
-            },
-            "apple-alerts",
-            &root().join("apple/tool/tests/alerts/nested_sheet.contract"),
-        )?;
-        device.install(&nested)?;
-        let _ = fs::remove_file(device.documents(&nested)?.join("alerts.json"));
-        let pid = device.start(&nested, &["--alerts-suite", "--nested-sheet"])?;
-        let row = device.tree(&nested, "alerts.json", pid);
-        device.stop(pid)?;
-        let row = row?;
-        assert_eq!(row["failures"], serde_json::json!([]), "{row}");
-        assert_eq!(row["comparisons"], 33, "{row}");
+        for (fixture, mode, comparisons) in [
+            ("nested_sheet", "--nested-sheet", 33),
+            ("rename", "--rename", 15),
+        ] {
+            let product = build::build_app_core_from(
+                options,
+                "apple-alerts",
+                &root().join(format!("apple/tool/tests/alerts/{fixture}.contract")),
+            )?;
+            device.install(&product)?;
+            let _ = fs::remove_file(device.documents(&product)?.join("alerts.json"));
+            let pid = device.start(&product, &["--alerts-suite", mode])?;
+            let row = device.tree(&product, "alerts.json", pid);
+            device.stop(pid)?;
+            let row = row?;
+            assert_eq!(row["failures"], serde_json::json!([]), "{fixture}: {row}");
+            assert_eq!(row["comparisons"], comparisons, "{fixture}: {row}");
+        }
         Ok(())
     })();
     let deleted = device.delete();

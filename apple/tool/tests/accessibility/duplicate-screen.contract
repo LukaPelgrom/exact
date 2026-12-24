@@ -63,7 +63,7 @@ component App:
             text "12"
         button role="tab" aria-selected=(nav.tab == "saved") press=selectTab("saved") width=116 height=44 testId="tab-saved":
           image "symbol:star"
-          text "Saved"
+          text (stripChanges == 0 ? "Saved" : "Bookmarks")
         button role="tab" aria-selected=(nav.tab == "account") press=selectTab("account") width=116 height=44 testId="tab-account":
           image "symbol:sf/person"
           text "Account"

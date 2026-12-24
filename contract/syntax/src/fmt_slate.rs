@@ -1270,6 +1270,7 @@ fn is_opaque_word_line(raw: &[RawToken], i: usize, src: &str) -> bool {
             | "pointer"
             | "keep"
             | "expect"
+            | "remember"
             | "tap"
             | "type"
             | "press"

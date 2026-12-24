@@ -98,7 +98,16 @@ impl<'a> Startup<'a> {
                 LIMIT,
                 move || notify.wake(),
                 move |launch, selection| {
-                    open_collecting(selection, &font, size, api::desktop_links(), launch).map(Local)
+                    open_collecting(
+                        selection,
+                        &font,
+                        size,
+                        api::desktop_links(),
+                        launch,
+                        #[cfg(test)]
+                        |_| {},
+                    )
+                    .map(Local)
                 },
             );
             let why = match start {

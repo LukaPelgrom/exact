@@ -480,6 +480,7 @@ final class NavigationChecks {
       emptyFirstScroll(h)
       return
     }
+    if let mode = argument("--segments") { return searchSwitch(h, mode) }
     if argument("--late-navigation-scroll") != nil {
       lateScroll(h)
       return

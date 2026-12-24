@@ -158,7 +158,8 @@ internal fun CanvasProbe.checkWheel() {
             page.scrollFlags = 2
             val port = ByteBuffer.allocate(18).put(1).put(1)
             scene.readSnap(page.id, 32, port.apply { rewind() })
-            val card = ByteBuffer.allocate(22).putInt(page.id).put(1).put(0).putFloat(2 * notch)
+            val card = ByteBuffer.allocate(23)
+                .putInt(page.id).put(1).put(0).put(0).putFloat(2 * notch)
             scene.readSnap(3, 64, card.apply { rewind() })
             check(turnWheel(view, -1f, 150f, KeyEvent.META_SHIFT_ON) && page.scrollX == notch)
         }

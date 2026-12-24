@@ -1,0 +1,25 @@
+component Rename:
+  state saved = "Practice"
+  state draft = "Practice"
+  state selected = false
+
+  action selectOnce:
+    if !selected:
+      selected = true
+      selectText("name")
+
+  action save:
+    saved = draft
+
+  action reset:
+    draft = saved
+    selected = false
+
+  view:
+    column:
+      text saved
+      button "Rename" command="show-modal" commandfor="rename"
+      dialog id="rename" role="alertdialog" aria-label="Rename deck" close=reset:
+        input id="name" bind=draft focus=selectOnce aria-label="Deck name"
+        button "Save" press=save command="close" commandfor="rename"
+        button "Cancel" command="close" commandfor="rename"

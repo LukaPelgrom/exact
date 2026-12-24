@@ -58,24 +58,29 @@ pub(super) fn read(json: &Value, digest: &str, span: Span, file: &mut File) -> R
                 add(&entry, slice)?;
             }
         }
-        for (group, field) in [("streams", "item"), ("publishedValues", "type")] {
-            for (name, export) in super::object(&json[group]) {
-                let wire =
-                    serde_json::from_value(export[field].clone()).map_err(|e| e.to_string())?;
-                let ty = exact_module_schema::export::type_string(&wire, &Default::default())?;
-                let slice = export["slice"].as_str().ok_or("source missing `slice`")?;
-                let mut descriptor = json!({"schemaWire": {}, "schemaShapes":json["shapes"]});
-                if group == "streams" {
-                    descriptor["stream"] = export["contract"].clone();
-                } else {
-                    descriptor["publishedValue"] = true.into();
-                }
-                let entry = json!({
-                    "source": name, "answers": ty, "live": group == "streams",
-                    "substitute": descriptor,
-                });
-                add(&entry, slice)?;
+    }
+    for (group, field) in [("streams", "item"), ("publishedValues", "type")] {
+        for (name, export) in super::object(&json[group]) {
+            if !crate::preflight::admits_source(package, group, name) {
+                continue;
             }
+            let wire = serde_json::from_value(export[field].clone()).map_err(|e| e.to_string())?;
+            let ty = exact_module_schema::export::type_string(&wire, &Default::default())?;
+            let slice = export["slice"].as_str().ok_or("source missing `slice`")?;
+            let mut descriptor = json!({"schemaWire": {}, "schemaShapes":json["shapes"]});
+            if group == "streams" {
+                descriptor["stream"] = export["contract"].clone();
+                if !local {
+                    descriptor["streamItem"] = export[field].clone();
+                }
+            } else {
+                descriptor["publishedValue"] = true.into();
+            }
+            let entry = json!({
+                "source": name, "answers": ty, "live": group == "streams",
+                "substitute": descriptor,
+            });
+            add(&entry, slice)?;
         }
     }
     Ok(())

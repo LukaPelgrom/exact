@@ -528,6 +528,40 @@ fillStyle = "hsl(120deg 50% 50%)"
 fillStyle = "oklch(0.7 0.1 0.5turn)"
 ? fillStyle => oklch(0.7 0.1 180)
 
+## hsl() caps a percentage only on Chrome's fast path
+fillStyle = "hsl(120 120 30)"
+? fillStyle => #00a800
+fillStyle = "hsl(30 150 40)"
+? fillStyle => #ff6600
+fillStyle = "hsl(0 200 140)"
+? fillStyle => #99ffff
+fillStyle = "hsl(120 101 30)"
+? fillStyle => #009a00
+fillStyle = "hsla(120deg 120 30 / 0.5)"
+? fillStyle => rgba(0, 168, 0, 0.5)
+fillStyle = "hsl(120 120% 30)"
+? fillStyle => #00a800
+fillStyle = "hsl(120 120 30%)"
+? fillStyle => #00a800
+fillStyle = "hsl(none 120% 30%)"
+? fillStyle => #a80000
+fillStyle = "hsl(120 120% 30% / 50%)"
+? fillStyle => rgba(0, 168, 0, 0.5)
+fillStyle = "hsl(120 120% 30%)"
+? fillStyle => #009900
+fillStyle = "hsl(120deg 120% 30% / 0.5)"
+? fillStyle => rgba(0, 153, 0, 0.5)
+fillStyle = "hsl(120, 120%, 30%)"
+? fillStyle => #009900
+fillStyle = "hsl(17.2 125 50)"
+? fillStyle => #ff3c00
+fillStyle = "hsl(120 200 -20)"
+? fillStyle => #000000
+fillStyle = "hsl(120 -20 30)"
+? fillStyle => #4d4d4d
+fillStyle = "hsl(120 50 -10)"
+? fillStyle => #000000
+
 ## fillStyle computes calc(), min(), max() and clamp()
 fillStyle = "rgb(calc(10 + 20) 0 0)"
 ? fillStyle => #1e0000

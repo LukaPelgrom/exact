@@ -1,1 +1,16 @@
-function scopeRetire(old,next){const locals=new Map(),entries=new Map(),add=(map,key,n)=>map.set(key,(map.get(key)||0)+n);function walk(a,b){if(a===b)return;for(const [field,changes]of [['locals',locals],['entries',entries]]){for(const key of a?.[field]||[])if(!b?.[field].has(key))add(changes,key,-1);for(const key of b?.[field]||[])if(!a?.[field].has(key))add(changes,key,1);}for(const [id,scope]of a?.children||[])walk(scope,b?.children.get(id));for(const [id,scope]of b?.children||[])if(!a?.children.has(id))walk(null,scope);}walk(old,next);for(const [key,n]of locals){const count=(scopeRefs.get(key)||0)+n;if(count)scopeRefs.set(key,count);else{scopeRefs.delete(key);routeLocals.delete(key);}}for(const [key,n]of entries){const count=(cacheRefs.get(key)||0)+n;if(count)cacheRefs.set(key,count);else{cacheRefs.delete(key);const cache=key[0]==='b'?bindingCache:key[0]==='r'?regionCache:deriveCache;cache.delete(key.slice(2));/*scope.entry.retired*/}}}
+function scopeRetire(old,next){const locals=new Map(),entries=new Map();
+function diff(a,b,m){
+if(a)for(const k of a)if(!b?.has(k))m.set(k,(m.get(k)||0)-1);
+if(b)for(const k of b)if(!a?.has(k))m.set(k,(m.get(k)||0)+1);
+}
+function walk(a,b){
+if(a===b)return;
+diff(a?.locals,b?.locals,locals);
+diff(a?.entries,b?.entries,entries);
+if(a?.children)for(const [id,s]of a.children)walk(s,b?.children?.get(id));
+if(b?.children)for(const [id,s]of b.children)if(!a?.children?.has(id))walk(null,s);
+}
+walk(old,next);
+for(const [k,n]of locals){const c=(scopeRefs.get(k)||0)+n;if(c)scopeRefs.set(k,c);else{scopeRefs.delete(k);routeLocals.delete(k);}}
+for(const [k,n]of entries){const c=(cacheRefs.get(k)||0)+n;if(c)cacheRefs.set(k,c);else{cacheRefs.delete(k);(k[0]==='b'?bindingCache:k[0]==='r'?regionCache:deriveCache).delete(k.slice(2));/*scope.entry.retired*/}}
+}

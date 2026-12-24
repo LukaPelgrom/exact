@@ -304,32 +304,18 @@ fn main() {
         StyleId::ALL.map(|v| (v as u16, v.name())),
     );
     let tables = format["tables"].as_array_mut().unwrap();
-    let (_, _, field_defaults) = product::selected("../../plan");
+    let (_, _, _, field_defaults) = product::selected("../../plan");
     if !field_defaults {
         tables.retain(|t| t["default_extension"] != true);
     }
     if env::var_os("CARGO_CFG_EXACT_LITERAL_TIMERS").is_some() {
         tables.retain(|t| t["timer_extension"] != true);
     }
-    writeln!(
-        out,
-        "pub fn section_counts(p: &Plan) -> [(&'static str, usize); {}] {{ [",
-        tables.len() + 3
-    )
-    .unwrap();
-    let mut page_tables = Vec::new();
-    for row in tables.iter() {
-        let name = row["name"].as_str().unwrap();
-        let key = format!("table.{name}");
-        writeln!(out, "({key:?}, p.{name}.len()),").unwrap();
-        if row["paginated_extension"] == true {
-            page_tables.push(key);
-        }
-    }
-    for key in ["strings", "code", "data"] {
-        writeln!(out, "(\"pool.{key}\", p.{key}.len()),").unwrap();
-    }
-    out.push_str("] }\n");
+    let page_tables: Vec<_> = tables
+        .iter()
+        .filter(|row| row["paginated_extension"] == true)
+        .map(|row| format!("table.{}", row["name"].as_str().unwrap()))
+        .collect();
     writeln!(out, "pub const PAGE_TABLES: &[&str] = &{page_tables:?};").unwrap();
     out.push_str("pub fn header(p: &Plan, visit: &mut dyn FnMut(&str)) {\n");
     for field in rows(&format["header"]) {

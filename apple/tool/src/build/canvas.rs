@@ -304,15 +304,18 @@ impl Options {
 
 #[doc(hidden)]
 pub fn typecheck_caltrain_canvas_inputs(compiler: &Path) -> Result<()> {
-    let app = root().join("apps/caltrain");
+    typecheck_caltrain(&root().join("apps/caltrain"), compiler)
+}
+
+fn typecheck_caltrain(app: &Path, compiler: &Path) -> Result<()> {
     let (plan, map) = contract::compile_path_mapped(&app.join("app.contract"))
-        .map_err(|error| Failure::Compile(Box::new(error)))?;
-    let (canvas, _) = resident::admit(&plan, &map, &app, &app, Some(compiler))?;
+        .map_err(|error| Failure::Internal(format!("Caltrain fixture: {error}")))?;
+    let (canvas, _) = resident::admit(&plan, &map, app, app, Some(compiler))?;
     let kind = ResidentKind::for_plan(&plan.encode(), !canvas.drawers.is_empty())?;
     let configuration = Configuration::for_plan(&plan);
     reject_if!(!kind.draws() || !configuration.clock =>
         "Caltrain type-check requires its Canvas field and deadline selection".into());
-    let (manifest, _) = write_shim(&app, compiler, Host::Resident(kind), canvas.has_undrawn)?;
+    let (manifest, _) = write_shim(app, compiler, Host::Resident(kind), canvas.has_undrawn)?;
     let clockless = Configuration {
         clock: false,
         ..configuration
@@ -333,11 +336,8 @@ pub fn typecheck_caltrain_canvas_inputs(compiler: &Path) -> Result<()> {
             Err(error) => failures.push(format!("Caltrain {name}: {error}")),
         }
     }
-    if failures.is_empty() {
-        Ok(())
-    } else {
-        Err(failures.join("\n").into())
-    }
+    reject_if!(!failures.is_empty() => failures.join("\n").into());
+    Ok(())
 }
 
 fn product_archive(output: &str, manifest: &Path) -> Result<PathBuf> {

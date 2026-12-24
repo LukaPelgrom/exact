@@ -223,6 +223,15 @@ pub enum Record {
     /// The texts under the first node with this test id, in tree order; none when no node
     /// has it.
     Texts(String),
+    /// Authored tests read the presented crop in logical pixels relative to the target.
+    Screenshot {
+        test_id: String,
+        rect: [u32; 4],
+    },
+    /// A complete Enter key press on a field.
+    Enter(String),
+    /// Whether a node with this test ID is mounted.
+    Has(String),
     Url,
     /// Released requests not yet answered or cancelled, in release order.
     Requests,
@@ -349,6 +358,7 @@ impl Record {
             Record::Scroll { .. } => "scroll",
             Record::Clock { .. } => "clock",
             Record::Texts(_) => "show",
+            Record::Screenshot { .. } | Record::Enter(_) | Record::Has(_) => "test",
             Record::State(_) => "wait",
             Record::Requests => "requests",
             Record::Reply { .. } => "answer",
@@ -409,6 +419,9 @@ pub enum Answered {
         now_ms: f64,
     },
     Texts(Vec<String>),
+    /// A base64 PNG of the requested crop, one pixel per logical pixel.
+    Screenshot(String),
+    Has(bool),
     Url(String),
     Requests(Vec<Work<CapabilityInfo>>),
     Cancelled(Vec<Ticket>),

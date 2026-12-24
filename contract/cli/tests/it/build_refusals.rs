@@ -10,6 +10,29 @@ const BUILD: &[&str] = &["app.contract", "--json", "-o", "out.plan", "--map"];
 const MAP: &str = "out.plan.map.json";
 
 #[test]
+fn native_build_refuses_inline_screenshot_steps_before_writing_a_plan() {
+    let app = App::new("screenshot-target");
+    let source = r#"component App:
+  view:
+    box testId="stage"
+test "read":
+  remember screenshot "stage" at 0 0 size 1 1 as original
+"#;
+    let mut args = PLAIN.to_vec();
+    args.extend(["--target", "ios"]);
+    app.write("app.contract", source);
+    let errors = diagnostics(&app.run(&args), 1);
+    assert_eq!(errors[0]["id"], "screenshot-target");
+    assert_eq!(errors[0]["line"], 5);
+    assert!(errors[0]["message"].as_str().unwrap().contains("on web"));
+    assert!(!app.0.join("out.plan").exists());
+    let web = source.replace("\"read\":", "\"read\" on web:");
+    app.write("app.contract", &web);
+    assert!(diagnostics(&app.run(&args), 0).is_empty());
+    assert!(app.0.join("out.plan").is_file());
+}
+
+#[test]
 fn typescript_requires_tools_and_names_the_entry_that_refuses_the_module() {
     let app = App::new("typescript-unsupported");
     app.write(

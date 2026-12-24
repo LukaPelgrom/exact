@@ -145,7 +145,6 @@ impl Census {
         // Each pipeline set under each mount format it is recorded for.
         let mut recorded_for = BTreeSet::new();
         let mut shaders = String::new();
-        let effects = sources::effects_recipes(self);
         for (digest, m) in &self.0 {
             let mut by_mount = BTreeMap::<&str, BTreeMap<String, Vec<String>>>::new();
             let mut requests = Vec::new();
@@ -191,10 +190,7 @@ impl Census {
                     sets.push(set);
                 }
             }
-            let paths = sources::paths(m, &effects)
-                .split('+')
-                .map(str::to_owned)
-                .collect();
+            let paths = sources::paths(m).into_iter().map(str::to_owned).collect();
             requests.sort();
             shaders.push_str(&format!(
                 "{}\t{}\t{}\t{}\t{}\tsources {}\tpipelines {}\t{}\n",

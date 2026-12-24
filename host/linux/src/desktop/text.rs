@@ -162,15 +162,20 @@ impl Font {
                 )
             })
             .then(|| {
-                let mut measure = self.measurer();
-                if exact_core_plan::lists::uses_window(plan) {
-                    measure.labels = Some(Box::default());
-                }
+                let measure = self.for_plan(plan);
                 if let Some(face) = &self.theme {
                     let _ = measure.context.load_font(face);
                 }
                 measure
             })
+    }
+
+    pub(super) fn for_plan(&self, plan: &exact_plan::Plan) -> Measurer {
+        let mut measure = self.measurer();
+        if exact_core_plan::lists::uses_window(plan) {
+            measure.labels = Some(Box::default());
+        }
+        measure
     }
 
     pub fn measurer(&self) -> Measurer {

@@ -35,6 +35,7 @@ mod parts;
 mod properties;
 #[path = "routes.rs"]
 mod routes;
+mod screenshot;
 mod sequence;
 mod slate;
 mod sounds;

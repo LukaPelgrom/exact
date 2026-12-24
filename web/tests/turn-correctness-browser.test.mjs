@@ -1490,7 +1490,7 @@ test('covered retirement invalidates cached enclosing rows before equal reinsert
 });
 
 test('retaining a cached ancestor fails the same covered reinsertion check',async()=>{
- expect(await coveredModes('covered-nested',s=>once(s,"next.entries.delete('b|'+id);",'void 0;'))).toEqual([['edited0','edited1'],['edited0','edited1']]);
+ expect(await coveredModes('covered-nested',s=>once(s,"b.entries?.delete('b|'+id);",'void 0;'))).toEqual([['edited0','edited1'],['edited0','edited1']]);
 });
 
 });

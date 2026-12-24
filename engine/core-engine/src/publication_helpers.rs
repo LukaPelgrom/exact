@@ -64,6 +64,28 @@ pub(super) fn mount_view_reader(
 }
 
 impl<const SELECT: u32> Sites<SELECT> {
+    #[cfg(exact_native)]
+    pub(super) fn publish_controls(
+        &self,
+        projection: &mut Projection,
+        core: &exact_core::CoreSession,
+        numbers: &NodeNumbers,
+        entries: &routing::Entries,
+    ) -> Result<(), String> {
+        projection.publish_bars_and_dialogs(
+            core,
+            numbers,
+            &entries.pushed,
+            &self.plan,
+            self.dialogs,
+            self.native.copied(),
+        )?;
+        if let Some(nav) = &projection.nav {
+            self.publish_tab_bars(&core.reader(), numbers, &mut projection.tables, nav.tabbed);
+        }
+        Ok(())
+    }
+
     pub(crate) fn repeated_site(&self, declaration: u32) -> Option<(Kind, Site)> {
         if const { SELECT & exact_core_plan::WINDOWS != 0 }
             && declaration == exact_core_plan::lists::VIEW

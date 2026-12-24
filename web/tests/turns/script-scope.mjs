@@ -36,7 +36,7 @@ function cacheTag(test, tag) {
   const {left, right, operator} = test;
   return test.type === 'BinaryExpression' && operator === '===' && right.value === tag &&
     left.type === 'MemberExpression' && left.computed &&
-    left.object.name === 'key' && left.property.value === 0;
+    left.object.name === 'k' && left.property.value === 0;
 }
 
 function emptyArray(node) {

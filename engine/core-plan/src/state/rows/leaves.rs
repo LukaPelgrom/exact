@@ -2,6 +2,11 @@
 //! Only the ordinary publisher touches the style cascade (LLP 1190 C9.2).
 use super::*;
 
+pub(super) enum Update {
+    Offsets(Vec<Position>),
+    Fields(Refresh),
+}
+
 pub(super) struct Refresh {
     bindings: Vec<(usize, Field)>,
     values: Vec<f64>,
@@ -18,57 +23,78 @@ impl Rows {
         turn: &Turn<'_>,
         scope: &mut dyn Scope,
         previous: &Instances<Value>,
-    ) -> Result<Option<Refresh>, Failure> {
+    ) -> Result<Option<Update>, Failure> {
         let Some(mut plan) = forest.retained_styles(self.region, p) else {
             return Ok(None);
         };
         let mut updates = Refresh {
             bindings: plan.bindings().collect(),
-            values: Vec::with_capacity(self.kept.len() * plan.bindings().len()),
+            values: Vec::new(),
             changed_reads: Vec::new(),
         };
         let projection = self.projection.as_deref();
         let numbers = projection.map_or(&[][..], |p| &p.numbers);
-        let values = &mut updates.values;
         let at_region = |e: Trap| e.at(exact_core_eval::ReadSite::Region(self.region));
-        // Projection setup checked each row has a single leaf and one shared slot.
-        if plan.prepared(numbers) {
+        // Complete projections read one fixed slot. Only the displacements
+        // survive each row. A failed conversion discards the entire group.
+        if let Some(group) = projection.filter(|_| plan.prepared(numbers)) {
+            let mut offsets = Vec::with_capacity(group.bases.len());
             let items = self.kept.iter().map(|k| &k.item);
-            if !plan
-                .refresh_numbers(p, scope, items, numbers, values)
-                .map_err(at_region)?
-            {
+            let stopped = plan
+                .refresh_numbers(p, scope, items, numbers, |i, values| {
+                    let Some(offset) = updates.displacement(group.bases[i], values) else {
+                        return false;
+                    };
+                    offsets.push(offset);
+                    true
+                })
+                .map_err(at_region)?;
+            turn.table_work().count(|c| {
+                c.bindings_run += (offsets.len() * numbers.len() + stopped.unwrap_or(0)) as u64;
+                c.rows_visited += (offsets.len() + usize::from(stopped.is_some())) as u64;
+            });
+            return Ok(stopped.is_none().then_some(Update::Offsets(offsets)));
+        }
+        let values = &mut updates.values;
+        values.reserve_exact(self.kept.len() * updates.bindings.len());
+        let mut empty = BTreeSet::new();
+        for (index, kept) in self.kept.iter().enumerate() {
+            let ([slot], []) = (kept.slots.as_slice(), kept.nested.as_slice()) else {
+                return Ok(None);
+            };
+            let fields = Some(previous.fields(*slot));
+            let refresh = |scope: &mut dyn Scope| {
+                plan.refresh(p, scope, &kept.item, index, fields, values, numbers)
+            };
+            let (ready, mut reads) =
+                reading_with(scope, core::mem::take(&mut empty), refresh).map_err(at_region)?;
+            if !ready {
                 return Ok(None);
             }
-        } else {
-            let mut empty = BTreeSet::new();
-            for (index, kept) in self.kept.iter().enumerate() {
-                let ([slot], []) = (kept.slots.as_slice(), kept.nested.as_slice()) else {
-                    return Ok(None);
-                };
-                let fields = Some(previous.fields(*slot));
-                let refresh = |scope: &mut dyn Scope| {
-                    plan.refresh(p, scope, &kept.item, index, fields, values, numbers)
-                };
-                let (ready, mut reads) =
-                    reading_with(scope, core::mem::take(&mut empty), refresh).map_err(at_region)?;
-                if !ready {
-                    return Ok(None);
-                }
-                if reads != *kept.reads {
-                    updates.changed_reads.push((index, reads));
-                } else if reads.len() <= 1 {
-                    // Removing the single shared input keeps the root allocation.
-                    reads.pop_first();
-                    empty = reads;
-                }
+            if reads != *kept.reads {
+                updates.changed_reads.push((index, reads));
+            } else if reads.len() <= 1 {
+                // Removing the single shared input keeps the root allocation.
+                reads.pop_first();
+                empty = reads;
             }
         }
         turn.table_work().count(|c| {
             c.bindings_run += updates.values.len() as u64;
             c.rows_visited += self.kept.len() as u64;
         });
-        Ok(Some(updates))
+        if let Some(group) = projection.filter(|_| updates.changed_reads.is_empty()) {
+            let rows = updates.values.chunks_exact(updates.bindings.len());
+            let mut offsets = Vec::with_capacity(group.bases.len());
+            for (&base, values) in group.bases.iter().zip(rows) {
+                let Some(offset) = updates.displacement(base, values) else {
+                    return Ok(Some(Update::Fields(updates)));
+                };
+                offsets.push(offset);
+            }
+            return Ok(Some(Update::Offsets(offsets)));
+        }
+        Ok(Some(Update::Fields(updates)))
     }
 
     pub(super) fn publish_styles(
@@ -692,27 +718,18 @@ impl<const DATA: bool, const SELECT: u32> Session<DATA, SELECT> {
     }
 }
 
-impl Rows {
-    pub(super) fn offsets(&self, updates: &Refresh) -> Option<Vec<Position>> {
-        let projection = self.projection.as_ref()?;
-        if !updates.changed_reads.is_empty() {
-            return None;
-        }
-        let mut offsets = Vec::with_capacity(projection.bases.len());
-        let rows = updates.values.chunks_exact(updates.bindings.len());
-        for (&(id, x, y), values) in projection.bases.iter().zip(rows) {
-            // Invariant axes stay at their original solver coordinates.
-            let (mut dx, mut dy) = (0, 0);
-            for (&(_, field), &n) in updates.bindings.iter().zip(values) {
-                match field {
-                    Field::Style(P::LEFT, true) => dx = pixel(n)?.checked_sub(x)?,
-                    Field::Style(P::TOP, true) => dy = pixel(n)?.checked_sub(y)?,
-                    _ => return None,
-                }
+impl Refresh {
+    fn displacement(&self, (id, x, y): Position, values: &[f64]) -> Option<Position> {
+        // Invariant axes stay at their original solver coordinates.
+        let (mut dx, mut dy) = (0, 0);
+        for (&(_, field), &n) in self.bindings.iter().zip(values) {
+            match field {
+                Field::Style(P::LEFT, true) => dx = pixel(n)?.checked_sub(x)?,
+                Field::Style(P::TOP, true) => dy = pixel(n)?.checked_sub(y)?,
+                _ => return None,
             }
-            offsets.push((id, dx, dy));
         }
-        Some(offsets)
+        Some((id, dx, dy))
     }
 }
 

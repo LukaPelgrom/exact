@@ -77,7 +77,7 @@ internal class ExactVideoHost(
         var appliedRate: Float = 1f
         /** The host asked for playback. On a stream `isPlaying` can lag behind a pause. */
         var started: Boolean = false
-        /** Playback reached the end. A seek leaves the end, and the video still waits for Play. */
+        /** Playback finished. A seek can move the playhead, but the video still waits for Play. */
         var ended: Boolean = false
         var appliedPaused: Boolean = true
         var appliedLifecyclePaused: Boolean = false
@@ -637,7 +637,7 @@ internal class ExactVideoHost(
         withPreparedPlayer(binding, Unit) { mp ->
             val dur = mp.duration
             val clamped = if (dur > 0) targetMs.coerceIn(0, dur) else targetMs.coerceAtLeast(0)
-            if (dur > 0 && clamped < dur) binding.completed = false
+            binding.completed = binding.ended && atEnd(clamped, dur)
             mp.seekTo(clamped)
         }
     }
@@ -761,7 +761,7 @@ internal class ExactVideoHost(
                 binding.appliedMuted = spec.muted
             }
             if (seekToMs != null) {
-                binding.completed = false
+                binding.completed = binding.ended && atEnd(seekToMs, mp.duration)
                 mp.seekTo(seekToMs.toLong(), MediaPlayer.SEEK_CLOSEST)
             }
             if (pausedChanged || (loopChanged && spec.loop)) {
@@ -804,14 +804,11 @@ internal class ExactVideoHost(
         val posMs: Int
         val completed: Boolean
         var ended = binding.ended
+        val durationMs: Int
         if (mp != null && binding.prepared) {
             posMs = try {
-                val position = mp.currentPosition.coerceAtLeast(0)
-                if (EXACT_VIDEO_CONTROLS_ENABLED && binding.completed && position == 0) {
-                    mp.duration.coerceAtLeast(0)
-                } else {
-                    position
-                }
+                durationMs = if (ended) mp.duration else 0
+                if (binding.completed && durationMs > 0) durationMs else mp.currentPosition
             } catch (_: Throwable) {
                 return
             }
@@ -821,22 +818,8 @@ internal class ExactVideoHost(
             posMs = existing?.positionMs ?: 0
             completed = existing?.completed ?: binding.completed
             ended = existing?.ended ?: ended
+            durationMs = existing?.durationMs ?: 0
         } else {
-            return
-        }
-        if (!EXACT_VIDEO_CONTROLS_ENABLED) {
-            savedPositions.save(
-                nodeId = binding.nodeId,
-                generation = binding.generation,
-                src = spec.src,
-                bundled = spec.bundled,
-                positionMs = posMs,
-                completed = completed,
-                ended = ended,
-                authoredPaused = spec.paused,
-                authoredPosition = spec.position,
-                current = specs[binding.nodeId],
-            )
             return
         }
         savedPositions.save(
@@ -847,9 +830,10 @@ internal class ExactVideoHost(
             positionMs = posMs,
             completed = completed,
             ended = ended,
-            controls = spec.controls,
-            userPausedOverride = if (spec.controls) binding.userPausedOverride else null,
-            userMutedOverride = if (spec.controls) binding.userMutedOverride else null,
+            durationMs = durationMs,
+            controls = EXACT_VIDEO_CONTROLS_ENABLED && spec.controls,
+            userPausedOverride = binding.userPausedOverride,
+            userMutedOverride = binding.userMutedOverride,
             authoredPaused = spec.paused,
             authoredMuted = spec.muted,
             authoredPosition = spec.position,
@@ -1074,6 +1058,7 @@ internal class ExactVideoHost(
         var positionMs: Int,
         var completed: Boolean,
         var ended: Boolean,
+        val durationMs: Int,
         var userPausedOverride: Boolean? = null,
         var userMutedOverride: Boolean? = null,
         var authoredPaused: Boolean = true,
@@ -1092,6 +1077,7 @@ internal class ExactVideoHost(
             positionMs: Int,
             completed: Boolean,
             ended: Boolean = completed,
+            durationMs: Int = 0,
             controls: Boolean = false,
             userPausedOverride: Boolean? = null,
             userMutedOverride: Boolean? = null,
@@ -1108,6 +1094,7 @@ internal class ExactVideoHost(
                 positionMs = positionMs.coerceAtLeast(0),
                 completed = completed,
                 ended = ended,
+                durationMs = durationMs,
                 userPausedOverride = if (controls) userPausedOverride else null,
                 userMutedOverride = if (controls) userMutedOverride else null,
                 authoredPaused = authoredPaused,
@@ -1137,15 +1124,15 @@ internal class ExactVideoHost(
             }
             if (!spec.controls || saved.authoredPaused != spec.paused) saved.userPausedOverride = null
             if (!spec.controls || saved.authoredMuted != spec.muted) saved.userMutedOverride = null
-            // An authored Play leaves the end, and a finished video starts over.
+            if (saved.authoredPosition != spec.position) spec.positionMs?.let {
+                saved.positionMs = it
+                saved.completed = saved.ended && atEnd(it, saved.durationMs)
+            }
+            // Play starts over only if the seek left the playhead at the end.
             if (saved.authoredPaused && !spec.paused) {
                 if (saved.completed) saved.positionMs = 0
                 saved.completed = false
                 saved.ended = false
-            }
-            if (saved.authoredPosition != spec.position) spec.positionMs?.let {
-                saved.positionMs = it
-                saved.completed = false
             }
             saved.authoredPaused = spec.paused
             saved.authoredMuted = spec.muted
@@ -1178,6 +1165,8 @@ internal class ExactVideoHost(
     }
 
     internal companion object {
+        private fun atEnd(positionMs: Int, durationMs: Int) = durationMs > 0 && positionMs >= durationMs
+
         const val VIDEO_TAIL_MAGIC: Int = 0x45585644
         const val FLAG_CONTROLS: Int = 1 shl 5
 

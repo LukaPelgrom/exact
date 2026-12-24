@@ -62,7 +62,7 @@ struct Revision { let presented: [UInt32] = [7] }
 enum Table { case scrollplacement }
 final class Snapshot {
   struct Node { var generation: UInt32 = 1 }
-  let header = (session: UInt64(1), generation: UInt32(1), revision: UInt64(1))
+  var header = (session: UInt64(1), generation: UInt32(1), revision: UInt64(1))
   var mounted: Node? = Node()
   var row: ExactSceneScrollPlacement?
   var size = CGSize(width: 200, height: 600)
@@ -116,6 +116,13 @@ var answers = [(sequence: UInt32, run: UInt32, offset: Double, cancelled: Bool)]
   return true
 }
 
+@MainActor func exact_session_list_coast(
+  _ session: UnsafeMutableRawPointer, _ id: UInt32, _ lo: inout Double, _ hi: inout Double
+) -> Bool {
+  (lo, hi) = (-.infinity, 888.9)
+  return true
+}
+
 @MainActor func check(_ condition: Bool, _ reason: String) {
   if !condition {
     print(reason)
@@ -139,6 +146,13 @@ var answers = [(sequence: UInt32, run: UInt32, offset: Double, cancelled: Bool)]
   scroll.isDragging = true
   beginListGestureHook(view, scroll)
   check(hasGesture(), "travel before the first request included prefetch lead")
+  check(!listCoastHook(view, 7, 2, 890, 0), "recycled list used a previous gesture")
+  check(!listCoastHook(view, 7, 1, 890, 1125), "a projection consumed the coast report")
+  check(!listCoastHook(view, 7, 1, 880, 0), "reported inside the coast interval")
+  check(listCoastHook(view, 7, 1, 890, 0), "missed the first slow sample outside the interval")
+  check(!listCoastHook(view, 7, 1, 900, 0), "an unchanged revision triggered a second report")
+  snapshot.header.revision += 1
+  check(listCoastHook(view, 7, 1, 900, 0), "a new revision lost its coast report")
   place(1, kind: 1)
   check(scroll.contentOffset.y == 0, "a drag must defer the correction")
   scroll.isDragging = false

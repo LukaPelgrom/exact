@@ -255,7 +255,7 @@ export async function readCounts(page, {scriptId, scriptSource}, scopeBlocks = t
   if (sites.scopeUse < sites.kept + sites.derived + sites.region) {
     throw Error('A scheduled cache visit was absent from the scope probe');
   }
-  // Count scope-entry and child comparisons inside walk as well as its calls.
+  // Count entry comparisons in diff and child comparisons in walk.
   // This reads V8 block ranges and does not attach any hooks to block text.
   const walk = coverageFunction(functions, 'walk');
   if (sites.scopeRetire && (!walk || walk.ranges[0].count < sites.scopeRetire)) {
@@ -263,13 +263,14 @@ export async function readCounts(page, {scriptId, scriptSource}, scopeBlocks = t
   }
   if (walk && scopeBlocks) {
     sites.walk = walk.ranges[0].count;
-    for (const [name, statement] of [
-      ['oldEntries', 'if(!b?.[field].has(key))'],
-      ['newEntries', 'if(!a?.[field].has(key))'],
-      ['oldChildren', 'walk(scope,b?.children.get(id))'],
-      ['newChildren', 'if(!a?.children.has(id))'],
+    const diff = coverageFunction(functions, 'diff');
+    for (const [fn, name, statement] of [
+      [diff, 'oldEntries', 'if(!b?.has(k))'],
+      [diff, 'newEntries', 'if(!a?.has(k))'],
+      [walk, 'oldChildren', 'walk(s,b?.children?.get(id))'],
+      [walk, 'newChildren', 'if(!a?.children?.has(id))'],
     ]) {
-      sites['walk.' + name] = blockCount(walk, scriptSource, statement);
+      sites['walk.' + name] = blockCount(fn, scriptSource, statement);
     }
   }
   const patch = coverageFunction(functions, 'patch');

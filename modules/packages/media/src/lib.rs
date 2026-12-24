@@ -20,7 +20,7 @@ use exact_module_schema::*;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value as Json};
 
-pub use exact_module_schema::local::media::{AUDIO, PACKAGE_ID, START, STOP};
+pub use exact_module_schema::local::media::{AUDIO, LEVEL, PACKAGE_ID, START, STOP};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -391,20 +391,35 @@ pub fn schema() -> ModuleSchema {
             },
         ],
         published_values: vec![],
-        streams: vec![StreamDecl {
-            name: "pcmTap".into(),
-            slice: AUDIO.into(),
-            item: TypeRef::Bytes {
-                max_bytes: Some(65536),
+        streams: vec![
+            StreamDecl {
+                name: LEVEL.into(),
+                slice: AUDIO.into(),
+                item: TypeRef::Float {
+                    min: Some(0.0),
+                    max: Some(1.0),
+                },
+                contract: StreamContract::LatestValue { window_ms: 60 },
+                grants: vec![GrantSpec::Capability {
+                    name: "media.microphone".into(),
+                }],
+                doc: "Linear peak amplitude of the active recording, zero while idle.".into(),
             },
-            contract: StreamContract::LossTolerant {
-                capacity: PCM_TAP_CAPACITY,
+            StreamDecl {
+                name: "pcmTap".into(),
+                slice: AUDIO.into(),
+                item: TypeRef::Bytes {
+                    max_bytes: Some(65536),
+                },
+                contract: StreamContract::LossTolerant {
+                    capacity: PCM_TAP_CAPACITY,
+                },
+                grants: vec![GrantSpec::Capability {
+                    name: "media.microphone".into(),
+                }],
+                doc: "Zero-blocking raw PCM ring tap with explicit Gap records on overrun.".into(),
             },
-            grants: vec![GrantSpec::Capability {
-                name: "media.microphone".into(),
-            }],
-            doc: "Zero-blocking raw PCM ring tap with explicit Gap records on overrun.".into(),
-        }],
+        ],
         views: vec![ViewDecl {
             name: "Viewfinder".into(),
             slice: "camera".into(),
@@ -475,6 +490,7 @@ impl L1Reducer for MediaReducer {
                     next.session["recording"] = json!(true);
                     next.session["startedAtMs"] = json!(env.now_ms);
                     next.session["recordedBoxes"] = Json::Null;
+                    next.session[LEVEL] = json!(0.0);
                     Ok(Json::Null)
                 };
                 (
@@ -547,6 +563,10 @@ impl L1Reducer for MediaReducer {
                 (next, vec![])
             }
             ReducerInput::Stimulus { kind, payload } if kind == "pcmChunk" => {
+                if next.session["recording"] == true {
+                    let peak = payload["peak_permille"].as_u64().unwrap_or(0);
+                    next.session[LEVEL] = json!(peak.min(1000) as f64 / 1000.0);
+                }
                 let cap = next.session["pcmCapacity"]
                     .as_u64()
                     .unwrap_or(u64::from(PCM_TAP_CAPACITY))
@@ -575,6 +595,20 @@ impl L1Reducer for MediaReducer {
                 }));
                 next.session["pcmRing"] = Json::Array(ring);
                 (next, vec![])
+            }
+            ReducerInput::StreamTick { stream_name } if stream_name == LEVEL => {
+                let item = if next.session["recording"] == true {
+                    next.session[LEVEL].clone()
+                } else {
+                    json!(0.0)
+                };
+                (
+                    next,
+                    vec![ReducerEffect::EmitStream {
+                        stream_name: LEVEL.into(),
+                        item,
+                    }],
+                )
             }
             ReducerInput::StreamTick { stream_name } if stream_name == "pcmTap" => {
                 let mut delivery_seq = next.session["nextDeliverySeq"].as_u64().unwrap_or(1);

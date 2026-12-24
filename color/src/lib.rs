@@ -480,7 +480,10 @@ impl Wide {
             text.push_str(self.space.name());
             text.push(' ');
         }
-        let pct_tail = matches!(self.space, Space::Hsl | Space::Hwb);
+        // A literal percentage over 100% would be capped when `hsl()` is read back; a
+        // number is not.
+        let pct_tail = self.space == Space::Hwb
+            || self.space == Space::Hsl && self.c[1].max(self.c[2]) <= 100.0;
         for i in 0..3 {
             if i > 0 {
                 text.push(' ');

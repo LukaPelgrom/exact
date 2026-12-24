@@ -549,10 +549,9 @@ pub(super) fn stamp_with<'a>(
     mut stage: impl FnMut(&str) -> Result<()>,
     edit: Option<Edit<'_>>,
 ) -> Result<Publication> {
-    let (previous, compile_session, input) = match edit {
-        Some(edit) => (Some(edit.previous), edit.compiler, edit.input),
-        None => (None, None, None),
-    };
+    let (previous, compile_session, input) = edit
+        .map(|edit| (Some(edit.previous), edit.compiler, edit.input))
+        .unwrap_or_default();
     let app = source.parent().ok_or("app source needs a directory")?;
     if previous.is_none() {
         resident::Resident::validate(session, app)?;
@@ -563,9 +562,14 @@ pub(super) fn stamp_with<'a>(
     let plan_started = Instant::now();
     let editing = compile_session.is_some();
     let failure = |mut errors: Vec<contract::CompileError>| {
-        // The edit host needs the input path to give a relative name and a repair.
-        return_if!(editing && errors.len() == 1 && errors[0].id.ends_with("-unreadable") =>
-            Failure::Compile(Box::new(errors.remove(0))));
+        // A single diagnostic can name its input directly. For a group, require
+        // a related file for each error so an outside path cannot hide another error.
+        let unreadable = |e: &contract::CompileError| {
+            e.id.ends_with("-unreadable")
+                && (errors.len() == 1 || e.related.iter().any(|r| r.file.is_some()))
+        };
+        return_if!(editing && !errors.is_empty() && errors.iter().all(unreadable) =>
+            Failure::Compile(Box::new(errors.swap_remove(0))));
         let checks = errors
             .into_iter()
             .map(|e| crate::failure::check_failed(e.to_string(), &["exact", "build", "ios"]));

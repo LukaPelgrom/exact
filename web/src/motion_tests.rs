@@ -250,3 +250,71 @@ component App:
         }
     }
 }
+
+const FOLD: &str = r#"keyframes fold:
+  to scale="0.5 0" opacity=0
+component App:
+  state shown = true
+  action hide:
+    shown = false
+  view:
+    column:
+      button "Hide" press=hide
+      if shown:
+        box -exact-exit-animation="fold 200ms linear"
+"#;
+
+#[test]
+fn web_scale_exit_overrides_a_uniform_class_exit_without_a_warning() {
+    let source = format!(
+        "keyframes fade:\n  to opacity=0\nstyle Fade:\n  {EXIT}=\"fade 1s\"\n{}",
+        FOLD.replace("box ", "box class=Fade ")
+    );
+    let (_dir, request) = fixture(&source);
+    let check = crate::check_source(&request.app.join("app.contract"), &source);
+    for findings in [check, crate::prepare(&request).unwrap().warnings] {
+        assert!(findings.is_empty(), "{findings:?}");
+    }
+}
+
+#[test]
+fn web_scale_exits_require_a_literal_on_a_leaving_box() {
+    let source = FOLD;
+    let (_dir, request) = fixture(source);
+    let entry = request.app.join("app.contract");
+    assert!(crate::check_source(&entry, source).is_empty());
+    refuses_motion(&source.replace("      if shown:\n  ", ""), "two-factor");
+    refuses_motion(
+        &source.replace(
+            "\"fold 200ms linear\"",
+            "(shown ? \"fold 200ms linear\" : \"none\")",
+        ),
+        "literal",
+    );
+    refuses_motion(&source.replace("opacity=0", "rotate=90"), "opacity");
+    for parent in ["scroll height=55", r#"list height=55 listStyle="none""#] {
+        refuses_motion(
+            &source.replace("column:", &format!("{parent}:")),
+            "scroll area",
+        );
+    }
+    for style in [
+        "scale=2",
+        r#"backgroundMaterial="regular""#,
+        r#"mask-image="linear-gradient(#000, transparent)""#,
+        r#"filter="blur(4px)""#,
+        r#"backdrop-filter="blur(4px)""#,
+    ] {
+        refuses_motion(
+            &source.replace("column:", &format!("column {style}:")),
+            "untransformed",
+        );
+    }
+    refuses_motion(
+        &source.replace("box -exact", "text \"Caption\" -exact"),
+        "plain box",
+    );
+    let result = crate::build_embed(&request, &Default::default());
+    assert_eq!(result.exit_code, 1);
+    assert!(result.findings[0].message.contains("--embed"));
+}

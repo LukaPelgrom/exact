@@ -1,20 +1,30 @@
 component App:
   state draft = "Practice"
   state saved = "Practice"
+  state selected = false
+  state focuses = 0
+  action selectOnce:
+    focuses = focuses + 1
+    if !selected:
+      selected = true
+      selectText("name")
   action edit(value: string):
     draft = value
   action save:
     saved = draft
   action reset:
     draft = saved
+    selected = false
+    focuses = 0
   view:
     column:
       text saved testId="saved"
+      text `${focuses}|${selected}` testId="focus"
       text draft testId="draft"
       button "Rename" testId="open" command="show-modal" commandfor="rename"
       dialog id="rename" role="alertdialog" aria-label="Rename deck" close=reset:
         if draft != "":
-          input bind=draft testId="name" aria-label="Deck name"
+          input id="name" bind=draft focus=selectOnce testId="name" aria-label="Deck name"
         button "Save" press=save command="close" commandfor="rename"
         button "Cancel" command="close" commandfor="rename"
       button "Rename on commit" testId="commit" command="show-modal" commandfor="deferred"

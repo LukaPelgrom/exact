@@ -5,9 +5,9 @@
 //! v1 animates the four CSS properties a compositor applies without relayout:
 //! the individual transform properties `translate`, `scale`, `rotate`, and
 //! `opacity`. Names, units, identity values, and interpolation are CSS's:
-//! `translate` is two lengths in points, `scale` one number, `rotate` an angle
-//! in degrees, `opacity` a number; each interpolates componentwise and
-//! linearly (CSS Transitions §4, "animation type: by computed value"). The
+//! `translate` is two lengths in points, `rotate` an angle in degrees and
+//! `opacity` a number. A style supplies one scale factor. Keyframes store a
+//! factor for each axis. Each component interpolates linearly (CSS Transitions §4). The
 //! numeric `height` trial adds a scalar in pixels, with host-owned admission
 //! and layout (LLP 1041 §8.12). Its CSS initial `auto` has no numeric value.
 //! SVG 2's `stroke-dashoffset` and `r` are scalars in user units (LLP 1055 D6),
@@ -48,7 +48,7 @@
 pub enum Property {
     /// `translate: <x> <y>`, in points.
     Translate = 0,
-    /// `scale: <n>`, uniform; one is the natural size.
+    /// `scale` is uniform in styles and can vary by axis in keyframes.
     Scale = 1,
     /// `rotate: <angle>`, in degrees.
     Rotate = 2,

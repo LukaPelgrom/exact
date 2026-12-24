@@ -7,7 +7,11 @@ use exact_plan_analysis::{
 };
 use std::collections::BTreeMap;
 
-pub(crate) fn page_answer(plan: &Plan, shape: exact_plan::TypesId) -> Result<Value, String> {
+pub(crate) fn page_answer(
+    plan: &Plan,
+    shape: exact_plan::TypesId,
+    target: Option<&str>,
+) -> Result<Value, String> {
     let ty = plan.type_(shape);
     if ty.kind != TypeKind::Record {
         return Err("exactPage() answers a record".into());
@@ -19,6 +23,7 @@ pub(crate) fn page_answer(plan: &Plan, shape: exact_plan::TypesId) -> Result<Val
         let name = plan.str(field.name);
         let value = match name {
             "name" => Value::str(""),
+            "platform" => Value::str(target.unwrap_or("web")),
             _ => page.field(name).ok_or_else(|| {
                 format!(
                     "exactPage() has no field `{name}`. Choose from {}.",
@@ -27,6 +32,9 @@ pub(crate) fn page_answer(plan: &Plan, shape: exact_plan::TypesId) -> Result<Val
             })?,
         };
         if !value.conforms(plan, field.ty) {
+            if name == "platform" && plan.type_(field.ty).kind == TypeKind::String {
+                return Err(format!("exactPage().platform can return {:?}. Include it in the enum or declare the field as string.", value.text()));
+            }
             let expected = match value {
                 Value::Bool(_) => "bool",
                 Value::Number(_) => "number",
@@ -151,7 +159,9 @@ pub(super) fn host_fact_answer(
         }
         s if s == page::SOURCE => {
             require_record()?;
-            page_answer(plan, row.ty).map(Some).map_err(unavailable)
+            page_answer(plan, row.ty, plan.page_platform())
+                .map(Some)
+                .map_err(unavailable)
         }
         "exactActivities" => {
             require_record()?;

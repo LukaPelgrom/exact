@@ -15,10 +15,12 @@ On **iOS, Android, macOS and Linux**, Contract can call
 - Standalone iOS, Android and macOS apps without collections can call
   [`openBrowser`](#exactin-app-browser) from a button press. On iOS,
   the app must also omit Canvas drawers and `worlds`.
+- Standalone iOS, macOS and Android apps without collections can record
+  audio and read the level with [`@exact/media`](#exactmedia).
+  On iOS this requires an app without Canvas drawers or `worlds`.
 - Standalone iOS apps without collections, Canvas drawers or `worlds`
-  can also call `startAudioRecording` and `stopAudioRecording` from
-  [`@exact/media`](#exactmedia) and `scheduleLocal`, `subscribePush` and
-  `unsubscribePush` from [`@exact/notifications`](#exactnotifications).
+  can also call `scheduleLocal`, `subscribePush` and `unsubscribePush`
+  from [`@exact/notifications`](#exactnotifications).
 - Standalone macOS apps without collections can also call `scheduleLocal`.
 
 Standalone macOS apps and standalone iOS apps without collections, Canvas drawers or `worlds` can display a [map](#exactmaps) with MapKit.
@@ -47,16 +49,17 @@ Check each package's entry for browser requirements.
 | [`@exact/local-auth`](#exactlocal-auth) | Biometric or passcode check | Refused |
 | [`@exact/local-server`](#exactlocal-server) | Listen on a local port | Refused |
 | [`@exact/maps`](#exactmaps) | Pan and zoom a map and read its bounds | Refused |
-| [`@exact/media`](#exactmedia) | Record audio and take photos | `startAudioRecording`, `stopAudioRecording`, `takePhoto` |
+| [`@exact/media`](#exactmedia) | Record audio and take photos | `startAudioRecording`, `stopAudioRecording`, `audioLevel`, `takePhoto` |
 | [`@exact/notifications`](#exactnotifications) | Local reminders and iOS push registration | `scheduleLocal` |
 | [`@exact/oauth`](#exactoauth) | OAuth 2.0 and OpenID Connect | Refused |
 | [`@exact/photos`](#exactphotos) | Pick photos and videos | `pickMedia` |
 | [`@exact/sign-in`](#exactsign-in) | Sign in with Apple or Google | `signInWithApple` and `signInWithGoogle` with the provider's SDK, plus `getAppleCredentialState` |
 | [`@exact/webview`](#exactwebview) | Web view storage partitions | Refused |
 
-Contract imports operations, result shapes and the `Map` view.
-It refuses other standard package views and streams, such as
-`networkChanges` or `Viewfinder`. `exact check` refuses the import with
+Contract imports operations, result shapes, the `Map` view from
+`@exact/maps` and the `audioLevel` stream from `@exact/media`.
+For other standard streams and views, such as `networkChanges` or
+`Viewfinder`, `exact check` reports
 `contract-module-stream-unsupported` or
 `contract-module-view-unsupported`. `app.ts` cannot call a standard
 package: the web build refuses the import with `web.static-required`.
@@ -339,9 +342,9 @@ them from each settled region, then set them to the starting values.
 ### `@exact/media`
 
 Records audio from the microphone and takes photos with the camera. The
-web runs all three operations. A standalone iOS app without collections,
-Canvas drawers or `worlds` runs `startAudioRecording` and
-`stopAudioRecording`.
+web runs all three operations. Standalone iOS, Android and macOS apps
+can use the two audio operations [where packages run](#where-packages-run).
+All four hosts support the [`audioLevel` stream](#show-a-live-recording-level).
 
 | Operation | Options | Result | Grants |
 |---|---|---|---|
@@ -375,6 +378,52 @@ deletes any remaining clips when it ends.
 `takePhoto` returns a `blob:` URL for the photo. It fails with
 `CameraUnavailable` when the browser refuses camera access or finds no
 camera.
+
+#### Show a live recording level
+
+Add `@exact/media` to `packages` and `media.microphone` to `grants`.
+Explain the microphone use in `apple.permissions.NSMicrophoneUsageDescription`
+on iOS and macOS and in `permissions["android.permission.RECORD_AUDIO"]`
+on Android. Start recording from a foreground button press.
+
+`audioLevel()` reads the recorder's linear peak amplitude every 60 ms.
+Silence is 0 and full scale is 1. A slow view gets the latest peak.
+Subscribing never opens the microphone. Stopping returns the level to 0.
+Cancelling the resource stops observation and leaves the recording alone.
+If the browser blocks Web Audio, the level resource fails and the recorder
+can still finish the clip.
+
+The voice meter keeps the last 28 readings. Each tick keeps at most 27 old
+bars and adds the latest peak. Starting a new recording clears the old bars.
+
+```contract
+use audioLevel, startAudioRecording, stopAudioRecording, RecordingOutput from "@exact/media"
+
+component App:
+  resource level = audioLevel() as shape number
+  mutation clip as shape RecordingOutput
+  state active = false
+  state bars: number[28] = []
+  action record:
+    bars = []
+    active = true
+    startAudioRecording()
+  action stop:
+    active = false
+    send clip = stopAudioRecording()
+  action sample:
+    bars = bars.slice(-27).concat([level])
+  task history when active:
+    every(60, sample)
+  view:
+    column:
+      button "Record" disabled=active press=record
+      button "Stop" disabled=(!active) press=stop
+      text `Level ${level}`
+      row testId="bars" align-items="center" gap=2 height=60:
+        for peak, i in bars key=i:
+          row width=6 height=max(2, peak * 60) background-color="AccentColor"
+```
 
 ### `@exact/notifications`
 

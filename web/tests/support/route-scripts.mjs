@@ -17,7 +17,7 @@ function reference(html) {
   const script = html.match(/<script defer src="(\/regions\/[\w-]{43}\.js)" integrity="(sha256-[^"]+)">/);
   if (script) return {path: script[1], integrity: script[2], encoding: 'base64'};
   // A split publication imports the runtime first, followed by the route data.
-  const runtime = html.match(/open=\(\)=>Promise\.all\(\[import\("(regions\/[\w-]{43}\.js)"\)/);
+  const runtime = html.match(/Promise\.all\(\[import\("(regions\/[\w-]{43}\.js)"\)/);
   if (!runtime) return;
   const path = '/' + runtime[1];
   const map = html.match(/<script type="importmap">([^<]+)<\/script>/);

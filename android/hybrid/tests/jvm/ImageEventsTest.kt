@@ -3,6 +3,7 @@ package exact.android
 import android.content.ContextWrapper
 import exact.android.images.IMAGE_ERROR
 import exact.android.images.IMAGE_LOAD
+import exact.android.images.ImageCacheKey
 import exact.android.images.ImageResults
 import exact.android.images.ImageStore
 import java.awt.image.BufferedImage
@@ -13,7 +14,54 @@ import java.util.concurrent.TimeUnit
 import javax.imageio.ImageIO
 
 internal object ImageEventsTest {
+    private fun retryDelays() {
+        val failures = ImageStore.FailureHistory()
+        val small = ImageCacheKey("https://example.invalid/photo", 32, 32, FIT_FILL)
+        val large = small.copy(bucketH = 64)
+        failures.decoded(small, loaded = false, asset = false, now = 0)
+        failures.decoded(large, loaded = true, asset = false, now = 0)
+        check(!failures.suppressed(large, 1))
+        check(failures.suppressed(small, 4999) && !failures.suppressed(small, 5000))
+        failures.decoded(small, loaded = false, asset = false, now = 5000)
+        check(failures.suppressed(small, 14999) && !failures.suppressed(small, 15000))
+        failures.decoded(small, loaded = true, asset = false, now = 15000)
+        failures.decoded(small, loaded = false, asset = false, now = 15001)
+        check(!failures.suppressed(small, 20001)) { "Recovery must reset the delay" }
+
+        failures.transport(small.url, 503, 20001)
+        check(failures.suppressed(large, 25000) && !failures.suppressed(small, 25001))
+        failures.decoded(large, loaded = false, asset = false, now = 25001)
+        failures.transport(small.url, 422, 25002)
+        check(!failures.suppressed(large, 30002)) { "A successful fetch resets transport backoff" }
+        failures.transport(small.url, 404, 30002)
+        check(failures.suppressed(large, 1_000_000))
+    }
+
+    private fun evictOldFailures() {
+        val failures = ImageStore.FailureHistory()
+        fun asset(i: Int) = ImageCacheKey("assets/$i.png", 32, 32, FIT_COVER)
+        fun remote(i: Int) = asset(i).copy(url = "https://example.invalid/$i")
+        fun fail(i: Int) {
+            failures.decoded(asset(i), loaded = false, asset = true, now = 0)
+            failures.transport(remote(i).url, 404, 0)
+        }
+        fun expect(i: Int, suppressed: Boolean) {
+            check(failures.suppressed(asset(i), 1_000_000) == suppressed) { "asset $i" }
+            check(failures.suppressed(remote(i), 1_000_000) == suppressed) { "source $i" }
+        }
+        repeat(1024, ::fail)
+        expect(0, true)
+        fail(1024)
+        expect(1024, true)
+        expect(0, true)
+        expect(1, false)
+        failures.clear()
+        expect(1024, false)
+    }
+
     fun run() {
+        retryDelays()
+        evictOldFailures()
         val root = Files.createTempDirectory("image-events").toFile()
         val context = object : ContextWrapper(null) {
             override fun getCacheDir(): File = root
@@ -53,7 +101,13 @@ internal object ImageEventsTest {
                 delivered.add("$rev/$id/$gen/$event")
                 pending.addLast(settle)
             }
-            fun show(vararg nodes: Pair<Int, String>, generation: Int = 1, transparentParent: Boolean = false) {
+            fun show(
+                vararg nodes: Pair<Int, String>,
+                generation: Int = 1,
+                transparentParent: Boolean = false,
+                width: Float = 32f,
+                fit: Int = FIT_FILL,
+            ) {
                 scene.revision++
                 scene.nodes.clear()
                 scene.imageNodesByUrl.clear()
@@ -62,7 +116,8 @@ internal object ImageEventsTest {
                         it.kind = KIND_IMAGE
                         it.generation = generation
                         it.imageUrl = url
-                        it.width = 32f
+                        it.width = width
+                        it.objectFit = fit
                         it.height = 32f
                     }
                     scene.imageNodesByUrl.getOrPut(url) { linkedSetOf() }.add(id)
@@ -310,6 +365,49 @@ internal object ImageEventsTest {
             redisplay("control", "private, max-age=600", blue)
             redisplay("late", "private, no-store", orange)
             redisplay("visible", "private, No-Store", orange)
+
+            // A failed decode belongs to one bitmap, even after another variant succeeds.
+            fun outcome(kind: Int) {
+                drain()
+                expect("${scene.revision}/1/1/$kind")
+            }
+            show(1 to remote, width = 64f)
+            outcome(IMAGE_ERROR)
+            check(replies.isEmpty()) { "A 404 must cover every size" }
+
+            png.copyTo(File(assets, "broken.png"), overwrite = true)
+            show(broken, width = 33f)
+            outcome(IMAGE_LOAD)
+            show()
+            show(broken)
+            outcome(IMAGE_ERROR)
+
+            // The owner may have published a new size while settling the error.
+            for (retry in listOf(true, false)) {
+                show()
+                show(broken)
+                drain()
+                val revision = scene.revision
+                show(broken, width = 33f)
+                expect("$revision/1/1/$IMAGE_ERROR", retry)
+                if (retry) expect("${scene.revision}/1/1/$IMAGE_LOAD")
+                drain()
+                check(delivered.isEmpty())
+            }
+
+            val resized = 1 to "https://example.invalid/resize.png"
+            show(resized)
+            checkNotNull(replies.poll(5, TimeUnit.SECONDS))(HttpReply(200, emptyList(), byteArrayOf(1)))
+            outcome(IMAGE_ERROR)
+            show()
+            show(resized, fit = FIT_COVER)
+            val coverReply = checkNotNull(replies.poll(5, TimeUnit.SECONDS)) { "decode failure blocked another fit" }
+            coverReply(reply(blue, "no-store"))
+            outcome(IMAGE_LOAD)
+            show()
+            show(resized)
+            outcome(IMAGE_ERROR)
+            check(replies.isEmpty())
 
             show(missing)
             store.shutdown()

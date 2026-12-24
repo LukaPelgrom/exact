@@ -1075,7 +1075,7 @@ const lostTyped = reading => {
 };
 test('the typing check refuses a boot that refuses typed text', async () => {
   lostTyped(await typedEarly(await suiteBrowser('chromium', engines.chromium), page => seedDocument(page, html =>
-    replaceOnce(html, 'd.held=[];', "d.held=[];self.regionSeeded=1;r.addEventListener('beforeinput',e=>e.preventDefault(),true);"))));
+    replaceOnce(html, 'd.held=[];r.addEventListener', "d.held=[];self.regionSeeded=1;r.addEventListener('beforeinput',e=>e.preventDefault(),true);r.addEventListener"))));
 }, 120000);
 test('the typing check refuses an activation that cannot adopt the typed field', async () => {
   lostTyped(await typedEarly(await suiteBrowser('chromium', engines.chromium), page => seedRuntime(page, sites.notes, text =>
@@ -1119,6 +1119,6 @@ test('the Back check refuses a runtime that runs a superseded navigation', async
 test('the held-press check refuses a boot that keeps the presses of a failed fetch', async () => {
   const {regions} = sites.read;
   const reading = await heldPress(await suiteBrowser('chromium', engines.chromium), regions.templates.item, page => seedDocument(page, html =>
-    replaceOnce(html, 'd.held?.splice(0);', '')));
+    replaceOnce(html, 'd.held=[];console.error(e)', 'console.error(e)')));
   assert.throws(() => landedOnce(reading));
 }, 120000);

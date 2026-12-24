@@ -28,7 +28,7 @@ pub(crate) struct LoweredKey {
     pub(crate) capture: contract_lower::CaptureSites,
     pub(crate) profile: contract_lower::Profile,
     pub(crate) tier: contract_lower::ComponentTier,
-    pub(crate) android_target: bool,
+    pub(crate) host: Option<String>,
     pub(crate) web_target: bool,
     pub(crate) declared_views: std::collections::BTreeMap<String, contract_lower::DeclaredView>,
 }

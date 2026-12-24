@@ -1,0 +1,7 @@
+{
+  "app": {"name": "Voice", "id": "dev.exact.meter"},
+  "packages": ["@exact/media"],
+  "grants": ["media.microphone"],
+  "apple": {"permissions": {"NSMicrophoneUsageDescription": "Record a voice note."}},
+  "permissions": {"android.permission.RECORD_AUDIO": "Record a voice note."}
+}

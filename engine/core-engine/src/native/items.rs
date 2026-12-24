@@ -4,6 +4,33 @@ const TOOL: u32 = 1 << 6;
 const SPACE: u32 = 1 << 7;
 
 impl Navigation {
+    pub(super) fn find_back_control(&self, route: u32, back_name: &str, sides: &Sides) -> u32 {
+        if !self.names.contains_key(back_name) {
+            return 0;
+        }
+        let mut stack = vec![route];
+        while let Some(cur) = stack.pop() {
+            let Some(node) = self.nodes.get(&cur) else {
+                continue;
+            };
+            if cur != route
+                && (self.routes.contains_key(&cur) || node.props.facts & fact::HIDDEN != 0)
+            {
+                continue;
+            }
+            if node.props.name.as_deref() == Some(back_name)
+                && (node.props.facts & fact::PRESS != 0
+                    || (cfg!(exact_invokers)
+                        && self.modal_back
+                        && super::modal_target(&sides.invocations, cur).is_some()))
+            {
+                return cur;
+            }
+            stack.extend(node.children.iter().rev().copied());
+        }
+        0
+    }
+
     pub(super) fn publish_toolbar(&self, sides: &mut Sides, route: u32) {
         let Some(&bar) = self.nodes[&route].children.last() else {
             return;

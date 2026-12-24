@@ -80,6 +80,7 @@ internal object VideoPlaybackTest {
         whilePaused()
         whilePlaying()
         afterTheEnd()
+        replayFromTheEnd()
         beforePreparation()
         fromTheAppsFolders()
         if (ExactVideoControls.ENABLED) {
@@ -171,6 +172,32 @@ internal object VideoPlaybackTest {
         clip.told("volume 1.0,1.0 start", "Play in the background before the surface is lost")
     }
 
+    private fun replayFromTheEnd() {
+        val clip = Clip { row(PLAYING) }
+        clip.player.prepare()
+        clip.player.take()
+        for (millis in listOf(60_000, 75_000, 59_999)) {
+            val target = millis / 1000f
+            clip.player.complete()
+            clip.row(PAUSED, position = target)
+            clip.told("seek $millis closest", "seek after completion")
+            clip.row(PLAYING, position = target)
+            val replay = millis >= clip.player.duration
+            clip.told(if (replay) "seek 0 start" else "start", "Play after seeking to $target")
+        }
+        fun playOffScreen(target: Float, expected: String) {
+            clip.player.complete()
+            clip.leaveAndReturn(offScreen = {
+                clip.row(PAUSED, position = target)
+                clip.row(PLAYING, position = target)
+            })
+            clip.player.prepare()
+            clip.told("volume 1.0,1.0 $expected", "Play after seeking to $target off screen")
+        }
+        playOffScreen(75f, "start")
+        playOffScreen(5f, "seek 5000 closest start")
+    }
+
     private fun beforePreparation() {
         val clip = Clip()
         clip.row(PAUSED, volume = 0.5f, rate = 4f, position = 7f)
@@ -254,6 +281,11 @@ internal object VideoPlaybackTest {
         controls.onTogglePlayPause()
         clip.host.onResume()
         clip.told("seek 0 start", "a tap on Play that arrives after the app pauses")
+        clip.player.complete()
+        controls.onSeekTo(4_000)
+        controls.onSeekTo(60_000)
+        controls.onTogglePlayPause()
+        clip.told("seek 4000 seek 60000 seek 0 start", "scrub back to the end before Play")
     }
 
     private fun levelsFromTheControls() {

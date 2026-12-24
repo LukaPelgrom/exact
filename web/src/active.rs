@@ -1419,12 +1419,31 @@ pub(crate) fn focus_placement(plan: &Plan) -> bool {
     if plan.regions.is_empty() || !can_hold_focus(plan) {
         return false;
     }
-    let inputs = plan
-        .regions
+    let mut changes = false;
+    view_inputs(plan, placement(plan), false, |op, id| match op {
+        Opcode::LoadSlot => changes |= !crate::bindings::fixed_slot(plan, id),
+        op => changes |= reads_request_state(op),
+    });
+    changes
+}
+
+pub(crate) fn placement(plan: &Plan) -> Vec<Code> {
+    plan.regions
         .iter()
         .filter(|r| crate::regions::included(plan, r.parent, r.arm))
         .flat_map(|r| [r.subject, r.key])
-        .collect();
+        .collect()
+}
+
+pub(crate) fn view_inputs(
+    plan: &Plan,
+    inputs: Vec<Code>,
+    initializers: bool,
+    mut read: impl FnMut(Opcode, u32),
+) {
+    if inputs.is_empty() {
+        return;
+    }
     // A shared component's prop reads the corresponding argument at each call.
     let mut args = BTreeMap::<_, Vec<_>>::new();
     for site in &plan.component_uses {
@@ -1435,18 +1454,19 @@ pub(crate) fn focus_placement(plan: &Plan) -> bool {
             }
         }
     }
-    let mut changes = false;
     visit(plan, inputs, |ops, pending| {
         for op in ops {
             let id = op.args[0] as u32;
             match op.op {
                 Opcode::LoadDerive => pending.extend(args.remove(&id).unwrap_or_default()),
-                Opcode::LoadSlot => changes |= !crate::bindings::fixed_slot(plan, id),
-                op => changes |= reads_request_state(op),
+                Opcode::LoadSlot if initializers => {
+                    read(op.op, id);
+                    pending.push(plan.slots[id as usize].init);
+                }
+                op => read(op, id),
             }
         }
     });
-    changes
 }
 
 // A static document settles its own route. Live navigation has a separate runtime.

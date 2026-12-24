@@ -83,7 +83,7 @@ final class GuardedPresenterVC: UIViewController {
   }
 }
 
-#if DIALOG_COMMANDS
+#if DIALOG_COMMANDS && !ACCEPTANCE
   enum SceneTable: UInt32 {
     case dialog = 1
     case dialogpart = 2

@@ -1348,6 +1348,12 @@ where
         Some((f64::NEG_INFINITY, f64::INFINITY))
     }
 
+    #[cfg(exact_native)]
+    pub fn scroll_coast_interval(&self, node: u32) -> Option<(f64, f64)> {
+        let (session, id) = self.mounted_node(node)?;
+        session.window_coast_interval(id)
+    }
+
     /// Live views renewed in place by row rebinding since the previous read.
     /// The incremental core retires and creates row slots rather than rebinding in place.
     pub fn take_renewed_views(&mut self) -> Vec<u32> {

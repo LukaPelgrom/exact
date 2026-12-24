@@ -6,6 +6,7 @@ typealias ListPlacementRow = ExactSceneScrollPlacement
 /// Keep UIKit's content range and mounted rows stable until the request settles.
 private final class UIKitPlacement: AppliedPlacement {
   var pendingHeight: CGFloat?
+  var coast: (revision: UInt64, range: ClosedRange<Double>?)?
   private var shifted: [(layer: CALayer, y: CGFloat)] = []
 
   // Move only the mounted content. UIKit positions the scroll indicator separately.
@@ -133,6 +134,26 @@ extension SessionView {
     guard let snapshot, let state = ListPlacementHost.existing(on: snapshot)?.existingState(id)
     else { return false }
     return state.gesture && state.generation == generation
+  }
+
+  // Velocity projections use the full quiet interval. A slow sample may
+  // request one earlier refill even if it produces no scene revision.
+  func refillCoastingList(
+    _ id: UInt32, _ generation: UInt32, _ offset: Double, _ lead: Double,
+    query: (UnsafeMutableRawPointer, UInt32, inout Double, inout Double) -> Bool
+  ) -> Bool {
+    guard lead == 0, let snapshot, let session,
+      let state = ListPlacementHost.existing(on: snapshot)?.existingState(id),
+      state.gesture, state.generation == generation
+    else { return false }
+    let revision = snapshot.header.revision
+    if state.coast?.revision != revision {
+      var (lo, hi) = (0.0, 0.0)
+      state.coast = (revision, query(session, id, &lo, &hi) ? lo...hi : nil)
+    }
+    guard let range = state.coast?.range, !range.contains(offset) else { return false }
+    state.coast = (revision, nil)
+    return true
   }
 
   /// A gesture begins a new input epoch for its list, which core stamps on later requests.

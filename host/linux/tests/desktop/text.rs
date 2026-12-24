@@ -199,6 +199,61 @@ fn seeded_label_measurements_require_a_virtual_list() {
     }
 }
 
+#[cfg(feature = "origin")]
+#[test]
+fn seeded_label_measurements_follow_the_selected_collection() {
+    use exact_engine_origin::CollectionLinks;
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../apps/notes/fixtures/local/app.contract");
+    let font = Font {
+        row: 36.,
+        round: true,
+        theme: None,
+    };
+    let style = ResolvedStyle::initial();
+    let runs = [TextRun::new("Shopping list", style)];
+    let request = Measurement {
+        runs: &runs,
+        paragraph: Paragraph::initial(style),
+        width: AxisOffer::MaxContent,
+        height: AxisOffer::MaxContent,
+        exclusions: &[],
+        atoms: Default::default(),
+    };
+    let app = contract::compile_path_collection_mapped(&path).unwrap();
+    let links = CollectionLinks::for_admitted_plan(&app.plan);
+    let next = links
+        .decode(&app.envelope, exact_plan::collection::Admission::Open)
+        .unwrap();
+    for plan in [app.plan, next] {
+        let launch = exact_origin_start::Launched {
+            app_id: plan.plan().app_id.clone(),
+            epoch: 1,
+        };
+        let mut inspected = false;
+        origin::open_collecting(
+            links.select(plan).unwrap(),
+            &font,
+            (540, 480),
+            api::desktop_links(),
+            launch,
+            |worker| {
+                inspected = true;
+                let labels = worker
+                    .labels
+                    .as_ref()
+                    .expect("virtual list needs a caption cache");
+                assert!(labels.borrow().pages.iter().all(HashMap::is_empty));
+                let first = worker.measure(&request);
+                assert_eq!(worker.label(&request, || panic!("reshaped caption")), first);
+            },
+        )
+        .unwrap();
+        assert!(inspected);
+    }
+    assert!(font.for_plan(&list_plan("scroll")).labels.is_none());
+}
+
 #[test]
 fn seeded_text_projection_sizes_the_leaf_and_keeps_run_order() {
     let plan = contract::compile(

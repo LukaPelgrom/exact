@@ -833,7 +833,7 @@ fn a_missing_component_takes_the_other_colours() {
 }
 
 /// `hwb()` clamps no whiteness or blackness above 100% (CSS Color 4 §8),
-/// scaling a sum over 100% down; `hsl()` clamps. Chrome paints
+/// scaling a sum over 100% down; `hsl()` caps two literal percentages. Chrome paints
 /// `hwb(0 200% 100%)` as rgb(170, 170, 170), 200 / 300.
 #[test]
 fn hwb_whiteness_and_blackness_are_not_clamped_above_100() {
@@ -1084,4 +1084,31 @@ fn colours_nest_32_deep() {
 fn the_faintest_black_converts_to_hsl() {
     let [_, s, _] = MixSpace::Hsl.from_linear_srgb([1e-18, 0.0, 0.0]);
     assert_eq!(s, 0.0);
+}
+
+#[test]
+fn an_hsl_percentage_over_100_reads_back_as_the_same_color() {
+    for (text, rgb, css) in [
+        ("hsl(120 120 30)", [0, 168, 0], "hsl(120 120 30)"),
+        ("hsl(120 120% 30%)", [0, 153, 0], "hsl(120 100% 30%)"),
+        (
+            "hsl(120 120% 30% / none)",
+            [0, 168, 0],
+            "hsl(120 120 30 / none)",
+        ),
+        (
+            "hsl(120 120% 30% / 50%)",
+            [0, 168, 0],
+            "hsl(120 120 30 / 0.5)",
+        ),
+        ("hsl(17.2 125 50)", [255, 60, 0], "hsl(17.2 125 50)"),
+        ("hsl(120 200 -20)", [0, 0, 0], "hsl(120 200 0)"),
+    ] {
+        let Some(Parsed::Legacy(c, w)) = parse(text) else {
+            panic!("{text}")
+        };
+        assert_eq!([c.r, c.g, c.b], rgb, "{text}");
+        assert_eq!(w.css(), css, "{text}");
+        assert_eq!(parse(css), Some(Parsed::Legacy(c, w)), "{text}");
+    }
 }

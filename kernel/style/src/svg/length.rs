@@ -105,9 +105,11 @@ impl Length {
     }
 }
 
-fn number(text: &str) -> Option<f32> {
-    let t = text.trim();
-    if t.is_empty() {
+/// The number before a unit or `%`, which follows it with no space between
+/// (CSS Values 4 §6, dimensions and percentages). [`Length::parse`] trims the
+/// whole text first.
+fn number(t: &str) -> Option<f32> {
+    if t.is_empty() || t.ends_with(char::is_whitespace) {
         return None;
     }
     let v = exact_num::parse_f64(t).ok()? as f32;
@@ -172,4 +174,32 @@ impl Viewport<'_> {
 pub fn prop(text: Option<&str>, basis: f32) -> f32 {
     text.and_then(Length::parse)
         .map_or(0.0, |l| l.resolve(basis))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Length;
+
+    /// A unit or `%` follows its number with no space (CSS Values 4 §6), as
+    /// a browser reads an SVG length: `x1="3 px"` is no length there, so it
+    /// is refused rather than drawn at 3 on a native host and at 0 on the web.
+    #[test]
+    fn a_unit_follows_its_number_with_no_space() {
+        for (text, want) in [
+            ("3px", Length::Units(3.0)),
+            (" 3px ", Length::Units(3.0)),
+            ("3", Length::Units(3.0)),
+            ("50%", Length::Percent(50.0)),
+            ("1in", Length::Units(96.0)),
+            ("1e1px", Length::Units(10.0)),
+        ] {
+            assert_eq!(Length::parse(text), Some(want), "{text}");
+        }
+        for unit in ["px", "in", "cm", "mm", "pt", "pc", "%"] {
+            for space in [" ", "\t", "\n"] {
+                let text = format!("3{space}{unit}");
+                assert_eq!(Length::parse(&text), None, "{text:?}");
+            }
+        }
+    }
 }

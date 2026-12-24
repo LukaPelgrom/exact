@@ -457,6 +457,20 @@ macro_rules! host_entries {
                 e.engine.set_list_placement(true, pixel);
             }
         }
+        /// # Safety
+        /// Supply the live, exclusive session and two writable, disjoint bounds.
+        #[cfg(exact_native)]
+        #[export_name = concat!($prefix, "list_coast")]
+        pub unsafe extern "C" fn list_coast(
+            raw: *mut c_void, node: u32, lo: *mut f64, hi: *mut f64,
+        ) -> bool {
+            let s = &mut *raw.cast::<Session<$e>>();
+            let Some(bounds) = s.engine().ok().and_then(|e| e.engine.scroll_coast_interval(node)) else {
+                return false;
+            };
+            (*lo, *hi) = bounds;
+            true
+        }
         crate::entries::scroll_entries!(
             $prefix, Session<$e>, all(), scroll_quiet, scroll_interactive, take_renewed
         );

@@ -112,7 +112,8 @@ pub struct Keyframe {
     /// This keyframe's `animation-timing-function`, applying to the interval
     /// that starts here; `None` takes the animation's.
     pub easing: Option<Easing>,
-    /// The declared values, one per property.
+    /// The declared values, one per property. A scale stop carries both
+    /// factors in x and y, even when the author supplied one number.
     pub values: Vec<(Property, Value)>,
     /// A `light-dark()` colour's value under a dark appearance, for each of
     /// `values` that has one; `values` holds the light one (LLP 1062 D9).
@@ -317,6 +318,14 @@ impl Keyframes {
         properties_in_mask(self.property_mask()).collect()
     }
 
+    /// Whether a presenter needs two independent scale tracks.
+    pub fn has_scale_pair(&self) -> bool {
+        self.0
+            .iter()
+            .flat_map(|f| &f.values)
+            .any(|(p, v)| *p == Property::Scale && v.x != v.y)
+    }
+
     /// Check the rule's shape.
     pub fn validate(&self) -> Result<(), AnimationError> {
         if self.0.len() > MAX_KEYFRAMES {
@@ -354,7 +363,11 @@ impl Keyframes {
                 if !v.is_finite() {
                     return Err(AnimationError::NonFinite("keyframe value"));
                 }
-                if !v.fits(*p) {
+                let fits = match p {
+                    Property::Scale => v.z == 0. && v.w == 0.,
+                    _ => v.fits(*p),
+                };
+                if !fits {
                     return Err(AnimationError::ValueShape);
                 }
                 // `box-shadow` is one declaration: its geometry and colour
@@ -455,6 +468,11 @@ impl Keyframes {
         easing: &'a Easing,
         track: &mut [(f64, &'a Easing, Value)],
     ) -> (usize, bool) {
+        // The resting style still supplies one scale for both axes.
+        let underlying = match property {
+            Property::Scale => Value::new(underlying.x, underlying.x),
+            _ => underlying,
+        };
         let mut len = 0;
         for f in self.0.iter() {
             let Some(v) = f.get(property, dark) else {

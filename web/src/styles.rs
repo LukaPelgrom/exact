@@ -694,8 +694,8 @@ pub(crate) enum Disposition {
     Print(Printer),
     /// Printing it would not reproduce what it does; the reason says what does.
     Behaviour(&'static str),
-    /// Accepted on ordinary elements without playback during the beta.
-    IgnoredMotion,
+    /// Checked by motion admission. The row patcher plays eligible exits.
+    RemovalOrLayout,
     /// Part of the declaration printed by another row.
     MergedInto(StyleId),
     /// Not printed yet; the reason says what printing it waits on.
@@ -738,7 +738,7 @@ pub(crate) const fn disposition(id: StyleId) -> Disposition {
         S::PositionArea => Print(Keyword),
         S::PositionTryFallbacks => Print(Text),
         S::Transition | S::Animation => Print(Text),
-        S::ExitAnimation | S::LayoutTransition => IgnoredMotion,
+        S::ExitAnimation | S::LayoutTransition => RemovalOrLayout,
         S::DragTimeline | S::TranslateVelocity => Behaviour(MOTION),
         S::PressScale | S::PressOpacity | S::PressOpacityTo | S::PressBackgroundColor | S::PressColor | S::PressCursor => Behaviour(PRESS),
         S::PressHaptic => Print(Keyword),
@@ -869,8 +869,8 @@ pub(crate) fn declaration(
     id: StyleId,
     plan: &crate::plan::Plan,
 ) -> Result<String, String> {
-    use Disposition::{IgnoredMotion, MergedInto};
-    if matches!(disposition(id), MergedInto(_) | IgnoredMotion) {
+    use Disposition::{MergedInto, RemovalOrLayout};
+    if matches!(disposition(id), MergedInto(_) | RemovalOrLayout) {
         return Ok(String::new());
     }
     let Disposition::Print(printer) = disposition(id) else {

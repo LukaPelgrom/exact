@@ -9,7 +9,7 @@ platform = "macos"
 
 package = "exact-apple-tool"
 
-paths = ["apple", "scene", "engine", "apps/apple-navigation", "apps/apple-tabs"]
+paths = ["apple", "scene", "engine", "apps/apple-navigation", "apps/apple-tabs", "apps/duo-lab"]
 
 requires = ["xcrun --find simctl"]
 

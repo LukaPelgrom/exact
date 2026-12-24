@@ -114,6 +114,22 @@ pub(crate) fn classify_subject(
     }
 }
 
+/// Push the subject of an expression or action `match` onto the stack: `local` if
+/// the `match` evaluated it once, or the resource itself, which has no local.
+pub(crate) fn subject_loader(
+    subject: &Expr,
+    local: Option<u16>,
+) -> impl FnMut(&mut Lowerer<'_>, &mut Asm, &Scope, &mut u16) -> Result<(), LowerError> + '_ {
+    move |l, asm, scope, locals| {
+        if let Some(slot) = local {
+            asm.load_local(slot);
+        } else {
+            expr::compile(l, asm, subject, scope, locals)?;
+        }
+        Ok(())
+    }
+}
+
 /// Emit bytecode leaving a `bool` on top of the stack indicating whether `pattern` matches `kind`.
 /// For `TaggedEnum`/`StringEnum`, `load_subject` emits bytecode pushing the subject value onto the stack.
 pub(crate) fn emit_pattern_cond(

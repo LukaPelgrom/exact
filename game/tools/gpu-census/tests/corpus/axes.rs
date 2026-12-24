@@ -1,7 +1,7 @@
 //! Each renderer type's public methods, against how the census covers each one. A
 //! method the engine adds to any of these types fails here until it is classified;
 //! the sprite sweep applies each kind the engine lists (`Sprites::KINDS`).
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// How the census covers a method:
 /// `swept`, the option sweep registers each choice it makes;
@@ -212,22 +212,30 @@ pub fn methods_in(source: &str, ty: &str) -> Vec<String> {
 }
 
 /// The sources of a crate under the game workspace.
-pub fn read(dir: &str) -> Vec<String> {
-    fn walk(path: &Path, out: &mut Vec<std::path::PathBuf>) {
+pub(super) fn source_files(dir: &str, extension: &str) -> Vec<PathBuf> {
+    fn walk(path: &Path, extension: &str, out: &mut Vec<PathBuf>) {
         for entry in std::fs::read_dir(path).unwrap() {
             let path = entry.unwrap().path();
             if path.is_dir() {
-                walk(&path, out);
-            } else if path.extension().is_some_and(|e| e == "rs") {
+                walk(&path, extension, out);
+            } else if path.extension().is_some_and(|e| e == extension) {
                 out.push(path);
             }
         }
     }
     let mut files = Vec::new();
-    walk(&Path::new("../..").join(dir).join("src"), &mut files);
+    walk(
+        &Path::new("../..").join(dir).join("src"),
+        extension,
+        &mut files,
+    );
     files.sort();
     files
-        .iter()
+}
+
+pub fn read(dir: &str) -> Vec<String> {
+    source_files(dir, "rs")
+        .into_iter()
         .map(|f| std::fs::read_to_string(f).unwrap())
         .collect()
 }

@@ -68,6 +68,17 @@ impl PlanInput {
         Ok(Self(PlanRef::new(plan), Some(TABLES)))
     }
 
+    /// Keep the validation proof unless a portable page needs a host binding.
+    pub fn for_page_target(mut self, target: &str) -> Result<Self, &'static str> {
+        if self.0.needs_page_target() {
+            PlanRef::make_mut(&mut self.0).bind_page_target(target)?;
+            self.1 = None;
+        } else {
+            self.0.check_page_target(target)?;
+        }
+        Ok(self)
+    }
+
     /// Borrow the shared allocation. A copy-on-write edit detaches the caller.
     pub fn plan(&self) -> &PlanRef {
         &self.0

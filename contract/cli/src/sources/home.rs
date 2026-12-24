@@ -2,7 +2,9 @@
 //! assets (stage 13): where a file is alone, never the route a `use`
 //! reached it by.
 
-use crate::resolve::Origin;
+use super::{unreadable_target, Loader};
+use crate::resolve::{Origin, Unreadable};
+use crate::CompileError;
 use std::path::{Path, PathBuf};
 
 /// A source's file as a component's identity names it (LLP 1121 D15),
@@ -101,4 +103,25 @@ pub(super) fn linked_home(given: &Path, origin: &Origin, app_root: &Path) -> Opt
     at.strip_prefix(&app)
         .ok()
         .map(|p| p.to_string_lossy().replace('\\', "/"))
+}
+
+impl Loader<'_, '_> {
+    /// The error of a `use` that did not resolve, with the public name of what it could not read.
+    pub(super) fn reference_error(
+        &self,
+        error: CompileError,
+        from: &Origin,
+        unreadable: Option<Unreadable>,
+    ) -> Vec<CompileError> {
+        let target = unreadable
+            .and_then(|target| match target {
+                Unreadable::Path(path) if path.starts_with(from.root(self.app_root)?) => {
+                    home(&path, from, self.app_root)
+                }
+                Unreadable::Path(_) => None,
+                Unreadable::Export(name) => Some(name),
+            })
+            .filter(|name| crate::map::public_path(name));
+        vec![unreadable_target(error, target)]
+    }
 }

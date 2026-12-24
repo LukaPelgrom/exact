@@ -70,6 +70,10 @@ fn an_image_list_opens_at_the_end_with_its_own_publisher() {
     super::emit(inputs.unwrap(), companion, &mut header, &mut swift);
     assert!(header.contains("bool exact_images_clock_shown_placed("));
     assert!(swift.contains("let exact_snapshot_row = exact_images_snapshot_row\n"));
+    assert!(
+        header.contains("bool exact_clock_shown_list_coast(void *, uint32_t, double *, double *);")
+    );
+    assert!(swift.contains("let exact_session_list_coast = exact_clock_shown_list_coast"));
     assert!(swift.contains("let exact_session_placed = exact_images_clock_shown_placed\n"));
     assert!(swift.contains("let exact_session_place_lists = exact_clock_shown_place_lists\n"));
 }

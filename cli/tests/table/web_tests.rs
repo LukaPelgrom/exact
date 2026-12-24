@@ -250,7 +250,6 @@ await keyboard overlap
 resize 500x700
 screenshot "file.png"
 expect refusal "edit"
-expect tree has "id"
 expect disabled "id"
 expect focused "id"
 expect layout "id" left == 0
@@ -296,7 +295,15 @@ tap "id" mediasession "play"
         suite.push('\n');
     }
     let tests = contract::tests(&suite).unwrap();
-    let mut kinds = BTreeSet::from(["At", "Back", "ExpectText", "Tap", "Type"]);
+    let mut kinds = BTreeSet::from([
+        "At",
+        "Back",
+        "ExpectText",
+        "ExpectTree",
+        "ScreenshotRegion",
+        "Tap",
+        "Type",
+    ]);
     kinds.extend(tests.iter().flat_map(|t| t.steps.iter().map(Step::kind)));
     assert_eq!(kinds, Step::KINDS.iter().copied().collect());
     let (out, _) = run(
@@ -372,4 +379,75 @@ fn the_grammar_reference_separates_the_steps_exact_test_cannot_run() {
                 .any(|f| f.as_str().unwrap().contains("the hostless test cannot"));
         assert_eq!(refused, index >= hostless, "{source}{test}");
     }
+}
+
+#[test]
+fn screenshots_are_local_to_a_case_and_need_a_presenter() {
+    let save = r#"remember screenshot "stage" at 96 88 size 120 40 as typed"#;
+    let check = r#"expect screenshot "stage" at 96 88 size 120 40 matches typed"#;
+    let case = format!("test \"put\"\n  {save}\n  {check} within 2\n");
+    let (out, _) = run(
+        "exact test",
+        &[
+            ("app.contract", b"broken"),
+            ("app.test.contract", case.as_bytes()),
+        ],
+    );
+    let row = &out.result["tests"][0];
+    assert_eq!(out.findings[0].id, "verify.incomplete", "{out:?}");
+    assert!(row["unknown"].as_str().unwrap().contains("exact test web"));
+    assert_eq!(row["inputs"], serde_json::json!([]));
+    let steps: serde_json::Value =
+        serde_json::from_str(&contract::tests_json(&contract::tests(&case).unwrap())).unwrap();
+    assert_eq!(
+        steps[0]["steps"],
+        serde_json::json!([
+            {"op":"remember-screenshot","target":"stage","rect":[96,88,120,40],"name":"typed","line":2},
+            {"op":"expect-screenshot","target":"stage","rect":[96,88,120,40],"name":"typed","within":2,"line":3}
+        ])
+    );
+    for bad in [
+        format!("{case}test \"next\"\n  {check}\n"),
+        case.replace(check, save).replace(" within 2", ""),
+        case.replace("96 88", "-1 88"),
+        case.replace("120 40", "120 0"),
+        case.replace("within 2", "within 256"),
+        case.replace("within 2", "within 1.5"),
+        case.replacen("120 40", "40 120", 1),
+    ] {
+        assert!(contract::tests(&bad).is_err(), "{bad}");
+    }
+}
+
+#[test]
+fn check_names_the_host_for_an_inline_screenshot_test() {
+    let source = r#"component App:
+  view:
+    box testId="stage" width=20 height=20
+test "read":
+  remember screenshot "stage" at 0 0 size 1 1 as original
+  expect screenshot "stage" at 0 0 size 1 1 matches original
+"#;
+    let manifest = br#"{"name":"Stage","app":{"id":"test.stage","name":"Stage"}}"#;
+    let check = |host, text: &str| {
+        run(
+            host,
+            &[("app.contract", text.as_bytes()), ("app.json", manifest)],
+        )
+        .0
+    };
+    let out = check("exact check ios", source);
+    assert_eq!(out.exit_code, 1, "{out:?}");
+    assert!(out.findings[0].message.contains("exact test web"));
+    assert_eq!(out.findings[0].range.as_ref().unwrap().line, 5);
+    assert_eq!(check("exact check web", source).exit_code, 0);
+    let app = Scratch::new(&[("app.contract", source.as_bytes()), ("app.json", manifest)]);
+    for host in ["ios", "windows"] {
+        let errors = contract::compile_path_ported_for_target(&app.0.join("app.contract"), host)
+            .err()
+            .expect("native publication must agree with admission");
+        assert_eq!(errors[0].id, "screenshot-target");
+    }
+    let web = source.replace("\"read\":", "\"read\" on web:");
+    assert_eq!(check("exact check ios", &web).exit_code, 0);
 }

@@ -1287,14 +1287,13 @@ mod material_tests;
 #[cfg(exact_advisory)]
 pub(super) fn control_hint(
     kind: exact_scene::Kind,
-    role: Option<u32>,
+    role: u32,
     set: Option<&dyn Set>,
 ) -> Result<Option<String>, exact_core::CoreFault> {
     use exact_scene::{Kind, Role};
     let Some(hint) = set.and_then(|s| column_text(s, PropId::AccessibilityHint)) else {
         return Ok(None);
     };
-    let role = role.unwrap_or(kind.role() as u32);
     match kind {
         Kind::Button | Kind::Pressable | Kind::Field | Kind::Switch => {}
         Kind::NativeView => return Ok(None),

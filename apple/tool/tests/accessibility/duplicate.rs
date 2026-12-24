@@ -27,11 +27,10 @@ fn projected_tab_hints_follow_the_selected_tab() -> Result<()> {
     )?;
     let mut device = Simulator::named_for_automation(&format!("tab-hints-{}", std::process::id()))?;
     device.install(&product)?;
-    let path = device.documents(&product)?.join("accessibility.json");
     for seed in ["control", "omit-replacement"] {
-        let _ = fs::remove_file(&path);
-        let pid = device.start(
+        let report = device.launch_once(
             &product,
+            "accessibility.json",
             &[
                 "--accessibility-suite",
                 "--tab-hints",
@@ -39,20 +38,17 @@ fn projected_tab_hints_follow_the_selected_tab() -> Result<()> {
                 seed,
             ],
         )?;
-        let report = device.tree(&product, "accessibility.json", pid);
-        device.stop(pid)?;
-        let report = report?;
         eprintln!("{report}");
+        assert_eq!(report["steps"].as_array().unwrap().len(), 4, "{report}");
         if seed == "control" {
             assert_eq!(report["failures"], serde_json::json!([]), "{report}");
-            assert_eq!(report["steps"].as_array().unwrap().len(), 3, "{report}");
         } else {
             assert_eq!(
                 report["failures"],
-                serde_json::json!(["wrong tab hint at step 1"]),
+                serde_json::json!(["wrong tab hint at step 2"]),
                 "{report}"
             );
-            assert_eq!(report["steps"][1]["hint"], "Resumes your last session");
+            assert_eq!(report["steps"][2]["hint"], "Resumes your last session");
         }
     }
     device.delete()

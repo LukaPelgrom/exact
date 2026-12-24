@@ -114,6 +114,38 @@ component Notes:
         text "Deleted" role="status"
 ```
 
+On iOS and macOS, add one input to turn the alert into a rename prompt. Call `selectText("name")` when the field first gets focus. At that point the native editor is ready. Typing replaces the name, and placing the caret between letters lets you edit it.
+
+```contract
+component Rename:
+  state saved = "Practice"
+  state draft = "Practice"
+  state selected = false
+
+  action selectOnce:
+    if !selected:
+      selected = true
+      selectText("name")
+
+  action save:
+    saved = draft
+
+  action reset:
+    draft = saved
+    selected = false
+
+  view:
+    column:
+      text saved
+      button "Rename" command="show-modal" commandfor="rename"
+      dialog id="rename" role="alertdialog" aria-label="Rename deck" close=reset:
+        input id="name" bind=draft focus=selectOnce aria-label="Deck name"
+        button "Save" press=save command="close" commandfor="rename"
+        button "Cancel" command="close" commandfor="rename"
+```
+
+The `selected` flag keeps a later focus in the same prompt from selecting the name again. Save copies the draft before `close` runs. Both Save and Cancel reset the flag and restore the draft from the saved name, ready for the next opening.
+
 A menu is a `column popover="auto" role="menu"` of buttons, which a button's `popovertarget` opens. Each item closes it with `popovertarget` and `popovertargetaction="hide"`.
 
 ```contract

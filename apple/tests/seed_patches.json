@@ -544,13 +544,13 @@
       "replace": "      if !covered, let error = prepareOpeningViewport() { return refuse(refusal ?? error) }\n      if let refusal, seeded(\"skip-refused-cold-frame\") { return refuse(refusal) }\n    #endif\n"
     },
     {
-      "file": "ApplierApply.swift",
+      "file": "../tabs/TabBarHost.swift",
       "seeds": [
         "omit-replacement"
       ],
       "infrastructure": false,
-      "find": "    syncTabBarHostHook(self)\n",
-      "replace": "    if whole || !seeded(\"omit-replacement\") { syncTabBarHostHook(self) }\n"
+      "find": "        let next = hint(spec.node)\n",
+      "replace": "        let next = hint(spec.node)\n        if session.seeded(\"omit-replacement\"), next != nil, let visible, visible.indices.contains(index), visible[index].accessibilityHint != nil { continue }\n"
     },
     {
       "file": "ApplierApply.swift",

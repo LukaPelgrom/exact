@@ -10,14 +10,13 @@ internal const val IMAGE_LOAD = 21
 internal const val IMAGE_ERROR = 38
 
 /** A new object for each mount or source change, including A -> B -> A. */
-internal class ImageRequest(
+internal class ImageMount(
     val id: Int,
     val generation: Int,
     val sceneGeneration: Int,
     val url: String,
 ) {
-    val completed = AtomicBoolean(false)
-    var deferred: Int? = null
+    var accepted = false
     var demanded = false
 
     fun blocked(scene: SceneState): Boolean {
@@ -32,6 +31,12 @@ internal class ImageRequest(
     }
 }
 
+/** A resize can replace a pending outcome, but cannot reopen an accepted mount. */
+internal class ImageRequest(val mount: ImageMount, val key: ImageCacheKey?) {
+    val completed = AtomicBoolean(false)
+    var deferred: Int? = null
+}
+
 /** Workers claim a single completion per request. The UI owns the displayed targets. */
 internal class ImageResults(
     private val scene: SceneState,
@@ -41,29 +46,29 @@ internal class ImageResults(
     private val ready = ConcurrentLinkedQueue<Pair<ImageRequest, Int>>()
     private var posting = false
 
-    fun sync(specs: List<ImageDemandSpec>): Boolean {
+    fun beginScene() {
         // Covered routes and closed dialogs keep their mounts but leave the demand list.
         active.values.removeAll {
-            it.demanded = false
-            !it.current(scene)
+            it.mount.demanded = false
+            !it.mount.current(scene)
         }
-        var resumed = false
-        for (spec in specs) {
-            val node = scene.nodes[spec.nodeId] ?: continue
-            if (node.kind != KIND_IMAGE || node.imageUrl != spec.url) continue
-            val request = active.getOrPut(node.id) {
-                ImageRequest(node.id, node.generation, scene.generation, spec.url)
-            }
-            request.demanded = true
-            spec.request = request.takeUnless { it.completed.get() }
-            val kind = request.deferred
-            if (kind != null && !request.blocked(scene)) {
-                request.deferred = null
-                ready.add(request to kind)
-                resumed = true
-            }
-        }
-        return resumed
+    }
+
+    fun demand(spec: ImageDemandSpec, key: ImageCacheKey?): Boolean {
+        spec.request = null
+        val node = scene.nodes[spec.nodeId] ?: return false
+        if (node.kind != KIND_IMAGE || node.imageUrl != spec.url) return false
+        val old = active[node.id]
+        val mount = old?.mount ?: ImageMount(node.id, node.generation, scene.generation, spec.url)
+        mount.demanded = true
+        if (mount.accepted) return false
+        val request = old?.takeIf { it.key == key } ?: ImageRequest(mount, key).also { active[node.id] = it }
+        spec.request = request.takeUnless { it.completed.get() }
+        val kind = request.deferred ?: return false
+        if (mount.blocked(scene)) return false
+        request.deferred = null
+        ready.add(request to kind)
+        return true
     }
 
     fun complete(request: ImageRequest, loaded: Boolean) {
@@ -76,12 +81,13 @@ internal class ImageResults(
         if (posting) return
         while (true) {
             val (request, kind) = ready.peek() ?: return
-            if (active[request.id] !== request || !request.current(scene)) {
+            val mount = request.mount
+            if (mount.accepted || active[mount.id] !== request || !mount.current(scene)) {
                 ready.remove()
                 continue
             }
             // Hold this outcome without blocking its siblings.
-            if (request.blocked(scene)) {
+            if (mount.blocked(scene)) {
                 request.deferred = kind
                 ready.remove()
                 continue
@@ -89,8 +95,11 @@ internal class ImageResults(
             // One handler can replace the next image. Wait for its publication and
             // retry the head only if another publication preceded us on the owner.
             posting = true
-            post(scene.revision, request.id, request.generation, kind) { retry ->
-                if (!retry) ready.remove()
+            post(scene.revision, mount.id, mount.generation, kind) { retry ->
+                if (!retry) {
+                    mount.accepted = true
+                    ready.remove()
+                }
                 posting = false
                 flush()
             }
@@ -107,7 +116,8 @@ open class ImageTarget {
 open class ImageEventHost {
     internal var results: ImageResults? = null
 
-    internal fun syncTargets(specs: List<ImageDemandSpec>) = results?.sync(specs) == true
+    internal fun beginTargets() = results?.beginScene()
+    internal fun demandTarget(spec: ImageDemandSpec, key: ImageCacheKey?) = results?.demand(spec, key) == true
     internal fun flushTargets() = results?.flush()
 
     internal fun reportCached(spec: ImageDemandSpec?, loaded: Boolean): Boolean {
@@ -124,13 +134,13 @@ open class ImageEventHost {
 }
 
 internal open class FlightTargets {
-    private var listeners: MutableMap<ImageRequest, ImageCacheKey>? = null
+    private var listeners: MutableMap<ImageMount, ImageRequest>? = null
     private val decoded = HashSet<ImageCacheKey>()
 
-    internal fun listen(spec: ImageDemandSpec?, key: ImageCacheKey) {
+    internal fun listen(spec: ImageDemandSpec?) {
         val request = spec?.request ?: return
-        val targets = listeners ?: LinkedHashMap<ImageRequest, ImageCacheKey>().also { listeners = it }
-        targets[request] = key
+        val targets = listeners ?: LinkedHashMap<ImageMount, ImageRequest>().also { listeners = it }
+        targets[request.mount] = request
     }
 
     // A listener can join the flight after its size has decoded.
@@ -141,7 +151,7 @@ internal open class FlightTargets {
     internal fun report(results: ImageResults): Boolean {
         val targets = listeners ?: return false
         listeners = null
-        for ((request, key) in targets) results.complete(request, key in decoded)
+        for (request in targets.values) results.complete(request, request.key in decoded)
         return true
     }
 }

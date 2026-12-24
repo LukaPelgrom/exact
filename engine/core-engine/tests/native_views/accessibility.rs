@@ -15,10 +15,20 @@ fn advisory_updates_use_the_selected_property() {
       input type="checkbox" switch bind=enabled aria-label="Daily reminder" testId="switch" aria-description=hint
       text "Guide" href="/guide" testId="link" aria-description=hint
       column role="img" aria-label="Chart" testId="image" aria-description=hint
+      image "symbol:star" alt="Star" testId="star" aria-description=hint
+      image "symbol:star" alt="" testId="decoration" aria-description=hint
 "#,
     )
     .unwrap();
-    let names = ["button", "field", "switch", "link", "image"];
+    let names = [
+        "button",
+        "field",
+        "switch",
+        "link",
+        "image",
+        "star",
+        "decoration",
+    ];
     let (mut engine, mut scene, nodes) = mount(plan, &names);
     for (step, hint) in [Some("First"), Some("Second"), None]
         .into_iter()
@@ -34,6 +44,7 @@ fn advisory_updates_use_the_selected_property() {
         }
         for (&node, name) in nodes.iter().zip(names) {
             let expected = match name {
+                "decoration" => None,
                 _ if cfg!(exact_advisory) => hint,
                 "button" => Some(if step == 0 { "Share" } else { "Send" }),
                 "field" => Some("Editor"),

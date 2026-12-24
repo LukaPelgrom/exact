@@ -180,6 +180,7 @@ impl CompileSession {
             retention: None,
             authored_test: false,
             verification_entry: None,
+            page_target: None,
             diagnostic_sources: None,
             observed_paths: self.observed_paths.as_mut(),
         };
@@ -335,7 +336,24 @@ impl CompileSession {
         value: &str,
         publish: impl FnOnce(Plan, SourceMap) -> Result<(), String>,
     ) -> Result<exact_forma::FileEdit, String> {
-        self.with_cx(|cx| crate::forma_params::edit_design_token_in(cx, app, name, value, publish))
+        self.edit_design_token_for_target(app, name, value, None, false, publish)
+    }
+
+    /// Recompile with the platform used for the current design.
+    pub fn edit_design_token_for_target(
+        &mut self,
+        app: &Path,
+        name: &str,
+        value: &str,
+        target: Option<&str>,
+        verification: bool,
+        publish: impl FnOnce(Plan, SourceMap) -> Result<(), String>,
+    ) -> Result<exact_forma::FileEdit, String> {
+        self.with_cx(|cx| {
+            cx.page_target = target.map(str::to_owned);
+            cx.verification_entry = verification.then(|| app.to_owned());
+            crate::forma_params::edit_design_token_in(cx, app, name, value, publish)
+        })
     }
 
     /// Run a design-server retention build inside this session.
@@ -379,7 +397,20 @@ impl CompileSession {
     /// Check `src` at `path` under this session's workspace policy, overlays, and Layer 1 cache
     /// (`LLP 1238.001`, `LLP 1243.003` D3).
     pub fn check_path_source(&mut self, path: &Path, src: &str) -> CheckReport {
-        self.with_cx(|cx| crate::edits::check_path_source_in(cx, path, src))
+        self.check_path_source_for_target(path, src, None)
+    }
+
+    /// Check the same page answers as the target's subsequent admission.
+    pub fn check_path_source_for_target(
+        &mut self,
+        path: &Path,
+        src: &str,
+        host: Option<&str>,
+    ) -> CheckReport {
+        self.with_cx(|cx| {
+            cx.page_target = host.map(str::to_owned);
+            crate::edits::check_path_source_in(cx, path, src)
+        })
     }
 
     /// Run `check_path_source` with a temporary per-call overlay map merged on top of the

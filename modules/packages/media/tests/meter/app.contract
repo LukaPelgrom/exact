@@ -1,0 +1,26 @@
+use audioLevel, startAudioRecording, stopAudioRecording, RecordingOutput from "@exact/media"
+
+component App:
+  resource level = audioLevel() as shape number
+  mutation clip as shape RecordingOutput
+  state active = false
+  state bars: number[28] = []
+  action record:
+    bars = []
+    active = true
+    startAudioRecording()
+  action stop:
+    active = false
+    send clip = stopAudioRecording()
+  action sample:
+    bars = bars.slice(-27).concat([level])
+  task history when active:
+    every(60, sample)
+  view:
+    column:
+      button "Record" disabled=active press=record
+      button "Stop" disabled=(!active) press=stop
+      text `Level ${level}`
+      row testId="bars" align-items="center" gap=2 height=60:
+        for peak, i in bars key=i:
+          row width=6 height=max(2, peak * 60) background-color="AccentColor"

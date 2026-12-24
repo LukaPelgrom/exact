@@ -29,6 +29,13 @@ extension ExactMacAppDelegate {
         sheet.firstResponder === editor, editor.string == expected,
         field.accessibilityLabel() == "Deck name"
       else { fatalError("expected focus on \(expected)") }
+      if fieldID == "name" {
+        // AppKit can select the name before the worker delivers selectText.
+        until("first focus selected \(expected)") {
+          host.snapshot?.text(find("focus")!) == "1|true" && macEditsSettled(host)
+            && editor.selectedRange() == NSRange(location: 0, length: expected.utf16.count)
+        }
+      }
       return editor
     }
     func click(_ label: String, fieldID: String = "name") {
@@ -41,6 +48,9 @@ extension ExactMacAppDelegate {
       }
       action.performClick(nil)
       until("dismissal") { window.attachedSheet == nil && dialogs.openDialogCount == 0 }
+      if fieldID == "name" {
+        until("reset selection on close") { host.snapshot?.text(find("focus")!) == "0|false" }
+      }
       guard let field = host.views[find(fieldID)!], field.window === window,
         field.isHiddenOrHasHiddenAncestor
       else { fatalError("prompt field left outside the closed dialog") }
@@ -48,30 +58,45 @@ extension ExactMacAppDelegate {
     let parent = host.views[find("name")!]!.superview!
     let order = parent.subviews
     let editor = open("Practice")
-    editor.selectAll(nil)
     editor.insertText("Lesson", replacementRange: editor.selectedRange())
     editor.insertText("s", replacementRange: editor.selectedRange())
     click("Save")
     precondition(parent.subviews == order, "Save changed the field’s sibling order")
     until("saved last character") { host.snapshot?.text(find("saved")!) == "Lessons" }
     let next = open("Lessons")
-    next.selectAll(nil)
-    next.insertText("discard", replacementRange: next.selectedRange())
-    until("draft edit") { host.snapshot?.text(find("draft")!) == "discard" }
+    let sheet = next.window!
+    let name = host.views[find("name")!] as! NSTextField
+    // Programmatic focus selects the whole field in AppKit. Click between letters instead.
+    let caret = NSRange(location: 3, length: 0)
+    let rect = next.firstRect(forCharacterRange: caret, actualRange: nil)
+    let point = sheet.convertPoint(fromScreen: NSPoint(x: rect.midX, y: rect.midY))
+    func mouse(_ type: NSEvent.EventType) -> NSEvent {
+      NSEvent.mouseEvent(
+        with: type, location: point, modifierFlags: [],
+        timestamp: ProcessInfo.processInfo.systemUptime,
+        windowNumber: sheet.windowNumber, context: nil, eventNumber: 1, clickCount: 1, pressure: 1)!
+    }
+    precondition(sheet.makeFirstResponder(nil))
+    NSApp.postEvent(mouse(.leftMouseUp), atStart: true)
+    sheet.sendEvent(mouse(.leftMouseDown))
+    until("refocus") { host.snapshot?.text(find("focus")!) == "2|true" && macEditsSettled(host) }
+    let refocused = name.currentEditor() as! NSTextView
+    precondition(refocused.selectedRange() == caret)
+    refocused.insertText("!", replacementRange: refocused.selectedRange())
+    until("edit at caret") { host.snapshot?.text(find("draft")!) == "Les!sons" }
     click("Cancel")
     _ = open("Lessons")
     click("Cancel")
 
     let pending = open("Lessons", button: "commit", fieldID: "pending")
-    pending.selectAll(nil)
-    pending.insertText("Review", replacementRange: pending.selectedRange())
+    pending.insertText(
+      "Review", replacementRange: NSRange(location: 0, length: pending.string.utf16.count))
     precondition(host.snapshot?.text(find("draft")!) == "Lessons")
     click("Save", fieldID: "pending")
     until("change before Save") { host.snapshot?.text(find("saved")!) == "Review" }
 
     let retiring = open("Review")
     let opening = dialogs.openAlerts.values.first!
-    retiring.selectAll(nil)
     retiring.deleteBackward(nil)
     until("removed field") { find("name") == nil }
     until("retired prompt") { window.attachedSheet == nil && dialogs.openDialogCount == 0 }

@@ -109,6 +109,13 @@ impl SourceMap {
                 ),
             ));
         }
+        if let Some(span) = sites.scale_pair {
+            errors.push(refusal(
+                "lower-keyframes",
+                span,
+                format!("`{target}` cannot play two-factor `scale` keyframes. Use one factor for both axes or target web."),
+            ));
+        }
         if let Some(span) = sites.backdrop {
             errors.push(refusal(
                 "lower-attr-tag",

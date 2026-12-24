@@ -94,7 +94,7 @@ pub(super) fn write_table_ids(w: &mut String, schema: &Schema, table_digests: &[
     let _ = writeln!(w, "    /// Mask admitting mutation failure handlers.\n    pub const FAILURE_MASK: u128 = {failure_mask:#034x};");
     let _ = writeln!(
         w,
-        "    /// Mask admitting core tables and `list_maxima`.\n    pub const BASE_MASK: u128 = {base_mask:#034x};"
+        "    /// Mask admitting core tables and the selected base extensions.\n    pub const BASE_MASK: u128 = {base_mask:#034x};"
     );
     let _ = writeln!(
         w,

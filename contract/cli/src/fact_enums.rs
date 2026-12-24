@@ -27,7 +27,6 @@ fn answers(source: &str, field: &str) -> &'static [&'static str] {
         (page::SOURCE, "navigationType") => &page::NAVIGATION_TYPES,
         (page::SOURCE, "visibilityState") => &["visible", "hidden"],
         // These providers currently expose only their bake answers here.
-        (page::SOURCE, "platform") => &["web"],
         (midi::SOURCE, "state") => &["denied", "granted"],
         (transport::SOURCE, "state") => &["stopped"],
         (transport::SOURCE, "reason" | "clock") => &[""],

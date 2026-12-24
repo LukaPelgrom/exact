@@ -211,6 +211,56 @@ final class AlertChecks {
     }
     DispatchQueue.main.async { self.next() }
   }
+  private func checkRename(_ host: SessionView) {
+    let field = (host.dialogues.owner() as? UIAlertController)?.textFields?.first
+    switch stage {
+    case 0, 3, 8:
+      let saved = stage == 0 ? "Practice" : "Lessons"
+      check(host.views.values.contains { ($0 as? UILabel)?.text == saved }, "saved name \(saved)")
+      press("Rename")
+    case 1, 4, 9:
+      let name = stage == 1 ? "Practice" : "Lessons"
+      guard let field, field.isFirstResponder, field.text == name,
+        let range = field.selectedTextRange
+      else {
+        check(false, "expected focus on \(name)")
+        return finish()
+      }
+      check(field.text(in: range) == name, "expected \(name) selected")
+      if stage == 1 {
+        field.insertText("Lesson")
+        field.insertText("s")
+      } else if stage == 4 {
+        if let caret = field.position(from: field.beginningOfDocument, offset: 3) {
+          field.selectedTextRange = field.textRange(from: caret, to: caret)
+        }
+        field.insertText("!")
+      } else {
+        action("Cancel")
+      }
+    case 2:
+      check(field?.text == "Lessons", "typing did not replace Practice")
+      action("Save")
+    case 5:
+      check(field?.text == "Les!sons", "edit at the caret")
+      check(
+        field?.resignFirstResponder() == true && field?.becomeFirstResponder() == true, "refocus")
+    case 6:
+      check(field?.selectedTextRange?.isEmpty == true, "refocus selected the draft again")
+      field?.insertText("?")
+    case 7:
+      let draft = field?.text ?? ""
+      check(
+        draft.contains("?") && draft.filter { $0 != "?" } == "Les!sons",
+        "edit after refocus replaced the draft")
+      action("Cancel")
+    default:
+      check(field == nil, "rename prompt still open")
+      return finish()
+    }
+    stage += 1
+    DispatchQueue.main.async { self.next() }
+  }
   func next() {
     guard let host = host else { return }
     #if FIELD
@@ -231,6 +281,7 @@ final class AlertChecks {
       return
     }
     ticks = 0
+    if CommandLine.arguments.contains("--rename") { return checkRename(host) }
     if CommandLine.arguments.contains("--nested-sheet") {
       checkPresenter(host)
       return

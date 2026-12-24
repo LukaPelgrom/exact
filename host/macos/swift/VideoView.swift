@@ -21,8 +21,9 @@ final class SceneVideoView: NSView, MacBorderSurface {
   private var looper: AVPlayerLooper?
   private var currentItemObserver: NSKeyValueObservation?
   private var sizeObserver: NSKeyValueObservation?
-  /// The playhead to give the next current item after a change to `loop` or `src`.
-  private var resumeAt: CMTime?
+  /// A seek waits for the first item, then belongs to that pass until it completes.
+  private var resumeAt: (time: CMTime, item: AVPlayerItem?)?
+  private var seekID: UInt64 = 0
   private(set) var source = ""
   private struct Playback {
     var flags: UInt32 = 0b101  // paused, muted
@@ -126,23 +127,27 @@ final class SceneVideoView: NSView, MacBorderSurface {
     let previous = playback
     playback = Playback(flags: flags, fit: fit, volume: volume, rate: rate, position: position)
     let layoutChanged = previous.fit != fit || previous.showsControls != playback.showsControls
-    if self.source != source || previous.bundled != playback.bundled {
+    let sourceChanged = self.source != source || previous.bundled != playback.bundled
+    if sourceChanged {
       self.source = source
       rebuildPlayer()
-      return
+    } else if previous.looping != playback.looping {
+      requeue()
     }
-    if previous.looping != playback.looping { requeue() }
-    if layoutChanged { updateVideoLayout() }
+    if sourceChanged || layoutChanged { updateVideoLayout() }
     // The transport owns play state and volume between authored changes.
     guard let player else { return }
-    if previous.muted != playback.muted { player.isMuted = playback.muted }
-    if previous.volume != volume { player.volume = volume }
-    if previous.rate != rate {
+    if sourceChanged || previous.muted != playback.muted { player.isMuted = playback.muted }
+    if sourceChanged || previous.volume != volume { player.volume = volume }
+    if sourceChanged || previous.rate != rate {
       player.defaultRate = rate
       if player.rate != 0 { player.rate = rate }
     }
-    if previous.position != position { seek(player) }
-    if previous.paused != playback.paused {
+    if position >= 0 && (sourceChanged || previous.position != position) {
+      let time = CMTime(seconds: Double(position), preferredTimescale: 600)
+      seek(to: time, on: player.currentItem)
+    }
+    if sourceChanged || previous.paused != playback.paused {
       playback.paused ? player.pause() : player.play()
     }
   }
@@ -208,10 +213,7 @@ final class SceneVideoView: NSView, MacBorderSurface {
     sizeObserver?.invalidate()
     sizeObserver = nil
     guard let item else { return }
-    if let resumeAt {
-      self.resumeAt = nil
-      item.seek(to: resumeAt, toleranceBefore: .zero, toleranceAfter: .zero, completionHandler: nil)
-    }
+    if let resumeAt, resumeAt.item == nil { seek(to: resumeAt.time, on: item) }
     sizeObserver = item.observe(\.presentationSize, options: [.initial, .new]) { [weak self] _, _ in
       DispatchQueue.main.async { self?.updateVideoLayout() }
     }
@@ -222,11 +224,7 @@ final class SceneVideoView: NSView, MacBorderSurface {
     resolvedAssetURL = resolveURL()
     guard let url = resolvedAssetURL else { return }
     let queuePlayer = AVQueuePlayer()
-    queuePlayer.isMuted = playback.muted
-    queuePlayer.volume = playback.volume
-    queuePlayer.defaultRate = playback.rate
     fillQueue(queuePlayer, url)
-    seek(queuePlayer)
     player = queuePlayer
     currentItemObserver = queuePlayer.observe(\.currentItem, options: [.initial, .new]) {
       [weak self] qPlayer, _ in
@@ -235,18 +233,17 @@ final class SceneVideoView: NSView, MacBorderSurface {
         self.observeItem(qPlayer.currentItem)
       }
     }
-    updateVideoLayout()
-    if !playback.paused { queuePlayer.play() }
   }
 
-  /// Seek to the authored `currentTime`, now or when a looper delivers its item.
-  private func seek(_ player: AVQueuePlayer) {
-    guard playback.position >= 0 else { return }
-    let time = CMTime(seconds: Double(playback.position), preferredTimescale: 600)
-    if resumeAt != nil || player.currentItem == nil {
-      resumeAt = time
-    } else {
-      player.seek(to: time, toleranceBefore: .zero, toleranceAfter: .zero)
+  private func seek(to time: CMTime, on item: AVPlayerItem?) {
+    seekID &+= 1
+    resumeAt = (time, item)
+    guard let item else { return }
+    item.seek(to: time, toleranceBefore: .zero, toleranceAfter: .zero) { [weak self, seekID] _ in
+      DispatchQueue.main.async {
+        guard let self, self.seekID == seekID else { return }
+        self.resumeAt = nil
+      }
     }
   }
 
@@ -261,13 +258,12 @@ final class SceneVideoView: NSView, MacBorderSurface {
     }
   }
 
-  /// Change looping under the live player, which keeps its rate, mute and volume. A looper
-  /// fills the queue later, so the item that becomes current takes the playhead. A change
-  /// that arrives before that item keeps the playhead already held for it.
+  /// Keep the live player's rate, mute and volume while the looper replaces its items.
   private func requeue() {
     guard let player, let url = resolvedAssetURL else { return }
-    let time = player.currentTime()
-    if resumeAt == nil, time.isNumeric { resumeAt = time }
+    let held = resumeAt.flatMap { $0.item == nil || $0.item === player.currentItem ? $0.time : nil }
+    let time = held ?? player.currentTime()
+    if time.isNumeric { seek(to: time, on: nil) }
     looper?.disableLooping()
     looper = nil
     player.removeAllItems()
